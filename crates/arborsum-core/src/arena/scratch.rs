@@ -12,27 +12,90 @@ use crate::types::{GradHess, HistBin};
 /// Number of 16-byte [`HistBin`] entries per 64-byte cache line.
 const HIST_BINS_PER_CACHE_LINE: usize = 64 / core::mem::size_of::<HistBin>();
 
+/// Number of 4-byte `u32` bin-count entries per 64-byte cache line.
+const COUNTS_PER_CACHE_LINE: usize = 64 / core::mem::size_of::<u32>();
+
 const _: () = {
     assert!(core::mem::size_of::<HistBin>() == 16);
     assert!(HIST_BINS_PER_CACHE_LINE == 4);
+    assert!(core::mem::size_of::<u32>() == 4);
+    assert!(COUNTS_PER_CACHE_LINE == 16);
 };
 
-/// Contiguous 64-byte aligned pool of fixed-width histogram slots.
+/// Shared `(bins, counts)` slice pair for one slot in [`HistogramPool`].
+pub type HistSlotRef<'a> = (&'a [HistBin], &'a [u32]);
+
+/// Mutable `(bins, counts)` slice pair for one slot in [`HistogramPool`].
+pub type HistSlotMut<'a> = (&'a mut [HistBin], &'a mut [u32]);
+
+#[inline]
+fn split_two_disjoint_mut<T>(
+    slice: &mut [T],
+    stride: usize,
+    len: usize,
+    slot_a: usize,
+    slot_b: usize,
+) -> (&mut [T], &mut [T]) {
+    if slot_a < slot_b {
+        let (left, right) = slice.split_at_mut(slot_b * stride);
+        let start_a = slot_a * stride;
+        (&mut left[start_a..start_a + len], &mut right[..len])
+    } else {
+        let (left, right) = slice.split_at_mut(slot_a * stride);
+        let start_b = slot_b * stride;
+        (&mut right[..len], &mut left[start_b..start_b + len])
+    }
+}
+
+#[inline]
+fn split_three_for_subtract<T>(
+    slice: &mut [T],
+    stride: usize,
+    len: usize,
+    parent: usize,
+    sibling: usize,
+    dst: usize,
+) -> (&[T], &[T], &mut [T]) {
+    let (before_dst, from_dst) = slice.split_at_mut(dst * stride);
+    let (dst_region, after_dst) = from_dst.split_at_mut(stride);
+
+    let before: &[T] = before_dst;
+    let after: &[T] = after_dst;
+    let pick = |idx: usize| -> &[T] {
+        if idx < dst {
+            let start = idx * stride;
+            &before[start..start + len]
+        } else {
+            let start = (idx - dst - 1) * stride;
+            &after[start..start + len]
+        }
+    };
+
+    (pick(parent), pick(sibling), &mut dst_region[..len])
+}
+
+/// Contiguous 64-byte aligned dual-plane pool of fixed-width histogram slots.
 ///
-/// Each slot's physical stride is rounded up to a multiple of 4 [`HistBin`]s (64 bytes),
-/// guaranteeing every slot begins on an exact 64-byte cache-line boundary to prevent
+/// Each slot stores two 64-byte cache-line-aligned planes:
+/// - `HistBin` `(sum_grad, sum_hess)` accumulators (physical stride rounded up to a multiple
+///   of 4 [`HistBin`]s = 64 bytes), and
+/// - exact `u32` sample counts (physical stride rounded up to a multiple of 16 `u32`s = 64 bytes).
+///
+/// Every slot in both planes begins on an exact 64-byte cache-line boundary to prevent
 /// cross-slot false sharing.
 #[derive(Clone, Debug)]
 pub struct HistogramPool {
     buf: AlignedVec<HistBin, 64>,
+    counts: AlignedVec<u32, 64>,
     num_slots: usize,
     bins_per_slot: usize,
     slot_stride: usize,
+    count_slot_stride: usize,
 }
 
 impl HistogramPool {
-    /// Allocates a zero-initialized pool with `num_slots` slots and `bins_per_slot` logical
-    /// [`HistBin`]s per slot.
+    /// Allocates a zero-initialized dual-plane pool with `num_slots` slots and `bins_per_slot`
+    /// logical [`HistBin`]s and `u32` counts per slot.
     ///
     /// Rejects `num_slots == 0`, `bins_per_slot == 0`, or size overflow with
     /// [`ArborError::InvalidConfig`].
@@ -58,6 +121,14 @@ impl HistogramPool {
                 reason: format!("slot stride for {bins_per_slot} bins overflows usize"),
             })?;
 
+        let count_slot_stride = bins_per_slot
+            .div_ceil(COUNTS_PER_CACHE_LINE)
+            .checked_mul(COUNTS_PER_CACHE_LINE)
+            .ok_or_else(|| ArborError::InvalidConfig {
+                field: "bins_per_slot",
+                reason: format!("count slot stride for {bins_per_slot} bins overflows usize"),
+            })?;
+
         let total_bins =
             num_slots
                 .checked_mul(slot_stride)
@@ -68,12 +139,25 @@ impl HistogramPool {
                     ),
                 })?;
 
+        let total_counts =
+            num_slots
+                .checked_mul(count_slot_stride)
+                .ok_or_else(|| ArborError::InvalidConfig {
+                    field: "num_slots",
+                    reason: format!(
+                        "{num_slots} slots with count stride {count_slot_stride} overflows total count buffer"
+                    ),
+                })?;
+
         let buf = AlignedVec::<HistBin, 64>::try_zeroed(total_bins)?;
+        let counts = AlignedVec::<u32, 64>::try_zeroed(total_counts)?;
         Ok(Self {
             buf,
+            counts,
             num_slots,
             bins_per_slot,
             slot_stride,
+            count_slot_stride,
         })
     }
 
@@ -95,17 +179,26 @@ impl HistogramPool {
         self.slot_stride
     }
 
-    /// Zeroes all slots in-place without reallocating.
+    /// Physical stride (in `u32` elements) between adjacent count slots (multiple of 16 = 64B).
+    #[inline]
+    pub fn count_slot_stride(&self) -> usize {
+        self.count_slot_stride
+    }
+
+    /// Zeroes all slots in both `HistBin` and `u32` count planes in-place without reallocating.
     #[inline]
     pub fn zero_all(&mut self) {
         self.buf.zero_fill();
+        self.counts.zero_fill();
     }
 
-    /// Zeroes a single slot (including its alignment padding tail) in-place.
+    /// Zeroes a single slot (including its alignment padding tail) across both planes in-place.
     pub fn zero_slot(&mut self, slot: usize) -> Result<()> {
         self.check_slot_bounds(slot)?;
         let start = slot * self.slot_stride;
         self.buf.as_mut_slice()[start..start + self.slot_stride].fill(HistBin::zero());
+        let count_start = slot * self.count_slot_stride;
+        self.counts.as_mut_slice()[count_start..count_start + self.count_slot_stride].fill(0);
         Ok(())
     }
 
@@ -121,6 +214,42 @@ impl HistogramPool {
         self.check_slot_bounds(slot)?;
         let start = slot * self.slot_stride;
         Ok(&mut self.buf.as_mut_slice()[start..start + self.bins_per_slot])
+    }
+
+    /// Shared slice over slot `slot`'s logical bin counts (`len == bins_per_slot`).
+    pub fn get_counts(&self, slot: usize) -> Result<&[u32]> {
+        self.check_slot_bounds(slot)?;
+        let start = slot * self.count_slot_stride;
+        Ok(&self.counts.as_slice()[start..start + self.bins_per_slot])
+    }
+
+    /// Mutable slice over slot `slot`'s logical bin counts (`len == bins_per_slot`).
+    pub fn get_counts_mut(&mut self, slot: usize) -> Result<&mut [u32]> {
+        self.check_slot_bounds(slot)?;
+        let start = slot * self.count_slot_stride;
+        Ok(&mut self.counts.as_mut_slice()[start..start + self.bins_per_slot])
+    }
+
+    /// Shared `(bins, counts)` slices for `slot`.
+    pub fn get_slot_and_counts(&self, slot: usize) -> Result<HistSlotRef<'_>> {
+        self.check_slot_bounds(slot)?;
+        let bin_start = slot * self.slot_stride;
+        let count_start = slot * self.count_slot_stride;
+        Ok((
+            &self.buf.as_slice()[bin_start..bin_start + self.bins_per_slot],
+            &self.counts.as_slice()[count_start..count_start + self.bins_per_slot],
+        ))
+    }
+
+    /// Mutable `(bins, counts)` slices for `slot`.
+    pub fn get_slot_and_counts_mut(&mut self, slot: usize) -> Result<HistSlotMut<'_>> {
+        self.check_slot_bounds(slot)?;
+        let bin_start = slot * self.slot_stride;
+        let count_start = slot * self.count_slot_stride;
+        Ok((
+            &mut self.buf.as_mut_slice()[bin_start..bin_start + self.bins_per_slot],
+            &mut self.counts.as_mut_slice()[count_start..count_start + self.bins_per_slot],
+        ))
     }
 
     /// Returns two disjoint mutable slot slices for in-place histogram subtraction
@@ -141,17 +270,47 @@ impl HistogramPool {
             });
         }
 
-        let stride = self.slot_stride;
-        let bins = self.bins_per_slot;
-        if slot_a < slot_b {
-            let (left, right) = self.buf.as_mut_slice().split_at_mut(slot_b * stride);
-            let start_a = slot_a * stride;
-            Ok((&mut left[start_a..start_a + bins], &mut right[..bins]))
-        } else {
-            let (left, right) = self.buf.as_mut_slice().split_at_mut(slot_a * stride);
-            let start_b = slot_b * stride;
-            Ok((&mut right[..bins], &mut left[start_b..start_b + bins]))
+        Ok(split_two_disjoint_mut(
+            self.buf.as_mut_slice(),
+            self.slot_stride,
+            self.bins_per_slot,
+            slot_a,
+            slot_b,
+        ))
+    }
+
+    /// Two disjoint mutable `(bins, counts)` slot pairs (for in-place `parent -= built`).
+    ///
+    /// Rejects out-of-bounds indices or `slot_a == slot_b` with [`ArborError::InvalidData`].
+    pub fn get_two_slots_and_counts_mut(
+        &mut self,
+        slot_a: usize,
+        slot_b: usize,
+    ) -> Result<(HistSlotMut<'_>, HistSlotMut<'_>)> {
+        self.check_slot_bounds(slot_a)?;
+        self.check_slot_bounds(slot_b)?;
+        if slot_a == slot_b {
+            return Err(ArborError::InvalidData {
+                context: "HistogramPool",
+                reason: format!("aliased mutable slot index {slot_a}"),
+            });
         }
+
+        let (bins_a, bins_b) = split_two_disjoint_mut(
+            self.buf.as_mut_slice(),
+            self.slot_stride,
+            self.bins_per_slot,
+            slot_a,
+            slot_b,
+        );
+        let (counts_a, counts_b) = split_two_disjoint_mut(
+            self.counts.as_mut_slice(),
+            self.count_slot_stride,
+            self.bins_per_slot,
+            slot_a,
+            slot_b,
+        );
+        Ok(((bins_a, counts_a), (bins_b, counts_b)))
     }
 
     /// Returns two shared source slots and one disjoint mutable destination slot for
@@ -176,24 +335,54 @@ impl HistogramPool {
             });
         }
 
-        let stride = self.slot_stride;
-        let bins = self.bins_per_slot;
-        let (before_dst, from_dst) = self.buf.as_mut_slice().split_at_mut(dst * stride);
-        let (dst_region, after_dst) = from_dst.split_at_mut(stride);
+        Ok(split_three_for_subtract(
+            self.buf.as_mut_slice(),
+            self.slot_stride,
+            self.bins_per_slot,
+            parent,
+            sibling,
+            dst,
+        ))
+    }
 
-        let before: &[HistBin] = before_dst;
-        let after: &[HistBin] = after_dst;
-        let pick = |idx: usize| -> &[HistBin] {
-            if idx < dst {
-                let start = idx * stride;
-                &before[start..start + bins]
-            } else {
-                let start = (idx - dst - 1) * stride;
-                &after[start..start + bins]
-            }
-        };
+    /// Two shared source slots and one disjoint mutable destination slot with counts.
+    ///
+    /// Rejects out-of-bounds or duplicate indices with [`ArborError::InvalidData`].
+    pub fn get_three_slots_and_counts_for_subtract(
+        &mut self,
+        parent: usize,
+        sibling: usize,
+        dst: usize,
+    ) -> Result<(HistSlotRef<'_>, HistSlotRef<'_>, HistSlotMut<'_>)> {
+        self.check_slot_bounds(parent)?;
+        self.check_slot_bounds(sibling)?;
+        self.check_slot_bounds(dst)?;
+        if parent == sibling || parent == dst || sibling == dst {
+            return Err(ArborError::InvalidData {
+                context: "HistogramPool",
+                reason: format!(
+                    "histogram subtraction requires distinct slots, got parent={parent}, sibling={sibling}, dst={dst}"
+                ),
+            });
+        }
 
-        Ok((pick(parent), pick(sibling), &mut dst_region[..bins]))
+        let (p_bins, s_bins, d_bins) = split_three_for_subtract(
+            self.buf.as_mut_slice(),
+            self.slot_stride,
+            self.bins_per_slot,
+            parent,
+            sibling,
+            dst,
+        );
+        let (p_counts, s_counts, d_counts) = split_three_for_subtract(
+            self.counts.as_mut_slice(),
+            self.count_slot_stride,
+            self.bins_per_slot,
+            parent,
+            sibling,
+            dst,
+        );
+        Ok(((p_bins, p_counts), (s_bins, s_counts), (d_bins, d_counts)))
     }
 
     #[inline]
@@ -1494,5 +1683,174 @@ mod tests {
         assert_send_sync::<PerThreadScratch<u64>>();
         assert_send_sync::<TrainingScratchArena<u64>>();
         assert_send_sync::<TrainingScratchArena<()>>();
+    }
+
+    // M3-T01
+    #[test]
+    fn histogram_pool_dual_plane_alignment_disjoint_borrows_and_zeroing() {
+        for bins_per_slot in [1usize, 7, 16, 255, 257] {
+            let pool = HistogramPool::try_new(5, bins_per_slot).unwrap();
+            assert!(pool.slot_stride().is_multiple_of(4));
+            assert!(pool.count_slot_stride().is_multiple_of(16));
+            assert!(pool.count_slot_stride() >= bins_per_slot);
+            assert!(pool.count_slot_stride() < bins_per_slot + 16);
+
+            for s in 0..5 {
+                let (bins, counts) = pool.get_slot_and_counts(s).unwrap();
+                assert_eq!(bins.len(), bins_per_slot);
+                assert_eq!(counts.len(), bins_per_slot);
+                assert!(
+                    bins.as_ptr().addr().is_multiple_of(64),
+                    "bins slot {s} for bins_per_slot={bins_per_slot} not 64B-aligned"
+                );
+                assert!(
+                    counts.as_ptr().addr().is_multiple_of(64),
+                    "counts slot {s} for bins_per_slot={bins_per_slot} not 64B-aligned"
+                );
+                assert_eq!(pool.get_counts(s).unwrap(), counts);
+            }
+        }
+
+        let mut pool = HistogramPool::try_new(5, 7).unwrap();
+        {
+            let ((b0, c0), (b3, c3)) = pool.get_two_slots_and_counts_mut(0, 3).unwrap();
+            b0[2] = HistBin {
+                sum_grad: 4.5,
+                sum_hess: 9.0,
+            };
+            c0[2] = 11;
+            b3[6] = HistBin {
+                sum_grad: -1.5,
+                sum_hess: 3.0,
+            };
+            c3[6] = 7;
+        }
+        {
+            let ((b3, c3), (b1, c1)) = pool.get_two_slots_and_counts_mut(3, 1).unwrap();
+            assert_eq!(c3[6], 7);
+            b1[0] = HistBin {
+                sum_grad: 2.0,
+                sum_hess: 5.0,
+            };
+            c1[0] = 4;
+            b3[0] = HistBin {
+                sum_grad: 6.0,
+                sum_hess: 10.0,
+            };
+            c3[0] = 9;
+        }
+
+        // Verify all 6 distinct orderings for get_three_slots_and_counts_for_subtract.
+        for (parent, sibling, dst) in [
+            (0, 1, 2),
+            (0, 2, 1),
+            (1, 0, 2),
+            (1, 2, 0),
+            (2, 0, 1),
+            (2, 1, 0),
+        ] {
+            pool.zero_all();
+            {
+                let (pb, pc) = pool.get_slot_and_counts_mut(parent).unwrap();
+                for i in 0..7 {
+                    pb[i] = HistBin {
+                        sum_grad: 100.0 + i as f64,
+                        sum_hess: 50.0 + (i as f64) * 2.0,
+                    };
+                    pc[i] = 20 + i as u32;
+                }
+            }
+            {
+                let (sb, sc) = pool.get_slot_and_counts_mut(sibling).unwrap();
+                for i in 0..7 {
+                    sb[i] = HistBin {
+                        sum_grad: 40.0,
+                        sum_hess: 15.0,
+                    };
+                    sc[i] = 8;
+                }
+            }
+            {
+                let ((pb, pc), (sb, sc), (db, dc)) = pool
+                    .get_three_slots_and_counts_for_subtract(parent, sibling, dst)
+                    .unwrap();
+                for i in 0..7 {
+                    db[i] = HistBin::subtract(pb[i], sb[i]);
+                    dc[i] = pc[i] - sc[i];
+                }
+            }
+            let (db, dc) = pool.get_slot_and_counts(dst).unwrap();
+            for i in 0..7 {
+                assert_eq!(db[i].sum_grad, 60.0 + i as f64);
+                assert_eq!(db[i].sum_hess, 35.0 + (i as f64) * 2.0);
+                assert_eq!(dc[i], 12 + i as u32);
+            }
+        }
+
+        // Aliasing and out-of-bounds rejection.
+        assert!(matches!(
+            pool.get_counts(5),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            pool.get_counts_mut(5),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            pool.get_slot_and_counts(5),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            pool.get_slot_and_counts_mut(5),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            pool.get_two_slots_and_counts_mut(2, 2),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            pool.get_two_slots_and_counts_mut(5, 0),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            pool.get_three_slots_and_counts_for_subtract(1, 1, 2),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            pool.get_three_slots_and_counts_for_subtract(1, 2, 1),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            pool.get_three_slots_and_counts_for_subtract(0, 1, 5),
+            Err(ArborError::InvalidData { .. })
+        ));
+
+        // zero_slot clears both planes of target slot only; zero_all clears all slots in both planes.
+        for s in 0..5 {
+            let (b, c) = pool.get_slot_and_counts_mut(s).unwrap();
+            b[0] = HistBin {
+                sum_grad: (s + 1) as f64,
+                sum_hess: (s + 10) as f64,
+            };
+            c[0] = (s + 1) as u32;
+        }
+        pool.zero_slot(2).unwrap();
+        assert!(
+            pool.get_slot(2)
+                .unwrap()
+                .iter()
+                .all(|&b| b == HistBin::zero())
+        );
+        assert!(pool.get_counts(2).unwrap().iter().all(|&c| c == 0));
+        assert_eq!(pool.get_slot(1).unwrap()[0].sum_grad, 2.0);
+        assert_eq!(pool.get_counts(1).unwrap()[0], 2);
+        assert_eq!(pool.get_counts(3).unwrap()[0], 4);
+
+        pool.zero_all();
+        for s in 0..5 {
+            let (b, c) = pool.get_slot_and_counts(s).unwrap();
+            assert!(b.iter().all(|&x| x == HistBin::zero()));
+            assert!(c.iter().all(|&x| x == 0));
+        }
     }
 }

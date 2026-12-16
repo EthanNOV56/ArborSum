@@ -142,7 +142,7 @@ impl Xoshiro256PlusPlus {
     ///
     /// Panics if `bound == 0`.
     #[inline]
-    pub(crate) fn next_usize_below(&mut self, bound: usize) -> usize {
+    pub fn next_usize_below(&mut self, bound: usize) -> usize {
         assert!(bound > 0, "upper bound must be > 0");
         let bound_u64 = bound as u64;
         let threshold = bound_u64.wrapping_neg() % bound_u64;

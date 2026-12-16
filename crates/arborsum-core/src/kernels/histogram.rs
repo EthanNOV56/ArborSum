@@ -1,0 +1,3063 @@
+//! Histogram layout, gradient gather, dense/sparse accumulation, merge, and guarded subtraction.
+//!
+//! This module is 100% safe Rust (`#![deny(unsafe_code)]`) and acts as both the authoritative
+//! scalar reference oracle and the runtime dispatcher into the internal `simd_x86` AVX2 kernels
+//! on `x86_64`.
+
+#![deny(unsafe_code)]
+
+use core::ops::Range;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+use crate::arena::OrderedGradBuf;
+use crate::dataset::{FeatureColumn, FeatureColumnMeta};
+use crate::error::{ArborError, Result};
+use crate::parallel::{CacheLineAligned, ThreadPool};
+use crate::partition::is_avx2_available;
+use crate::types::{GradHess, HistBin};
+
+/// Per-feature cache-line isolation stride in bins:
+/// 16 `HistBin`s = `256` bytes (4 cache lines / 2 spatial-prefetcher sectors) and
+/// 16 `u32` counts = `64` bytes (1 exact cache line).
+const FEATURE_BIN_STRIDE: usize = 16;
+
+/// Minimum element count to dispatch parallel leaf gradient gather across `ThreadPool`.
+const PARALLEL_GATHER_MIN_ROWS: usize = 4096;
+
+/// Maximum stack-allocated worker slots for zero-allocation parallel gather.
+const MAX_GATHER_SLOTS: usize = 64;
+
+/// 2^20 magnitude cancellation threshold (~32+ valid `f64` mantissa bits retained).
+const CANCELLATION_RATIO_LIMIT: f64 = 1_048_576.0;
+
+/// Execution backend selector for histogram and objective micro-kernels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KernelBackend {
+    /// Automatically dispatches to `Avx2` on `x86_64` when supported at runtime, else `Scalar`.
+    #[default]
+    Auto,
+    /// Forces the 100% safe scalar reference implementation.
+    Scalar,
+    /// Explicitly requires the `x86_64` AVX2 implementation (returns [`ArborError::InvalidConfig`]
+    /// if runtime AVX2 is unavailable).
+    Avx2,
+}
+
+impl KernelBackend {
+    /// Resolves `Auto` to a concrete backend (`Avx2` when available, else `Scalar`) and validates
+    /// explicit `Avx2` availability.
+    #[inline]
+    pub fn resolve(self) -> Result<Self> {
+        match self {
+            Self::Auto => {
+                if is_avx2_available() {
+                    Ok(Self::Avx2)
+                } else {
+                    Ok(Self::Scalar)
+                }
+            }
+            Self::Scalar => Ok(Self::Scalar),
+            Self::Avx2 => {
+                if is_avx2_available() {
+                    Ok(Self::Avx2)
+                } else {
+                    Err(ArborError::InvalidConfig {
+                        field: "backend",
+                        reason: "KernelBackend::Avx2 requested, but runtime AVX2 is unavailable"
+                            .to_string(),
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// Outcome of `parent - built` histogram subtraction under the numerical cancellation guard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubtractionStatus {
+    /// Subtracted `(bins, counts)` are numerically sound (`>= 32` bits of valid `f64` mantissa
+    /// and zero negative Hessians); empty bins (`count == 0`) have been zeroed cleanly.
+    Exact,
+    /// At least one non-empty bin (`count > 0`) suffered negative Hessian or `> 20`-bit (`2^20`)
+    /// magnitude cancellation; caller MUST recompute this leaf's histogram directly from rows.
+    NeedsRecompute,
+}
+
+/// 16-bin cache-line padded slot offset descriptor for one feature in a `QuantizedDataset`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FeatureHistSlotMeta {
+    /// Zero-based logical feature index.
+    pub feature: usize,
+    /// Starting bin offset inside a [`crate::arena::HistogramPool`] slot (always a multiple of 16).
+    pub slot_offset: usize,
+    /// Logical bin count (`meta.num_bins`; `1` if `is_trivial`).
+    pub num_bins: u16,
+    /// Padded bin stride (`0` if `is_trivial`, else `usize::from(num_bins).div_ceil(16) * 16`).
+    pub padded_bins: usize,
+    /// True when `num_bins <= 1` (occupies 0 slot bins and cannot be split).
+    pub is_trivial: bool,
+}
+
+/// Precomputed cache-line-isolated histogram slot layout for all features of a dataset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeafHistLayout {
+    features: Vec<FeatureHistSlotMeta>,
+    /// Sum of `padded_bins` across all features (minimum `16` so `HistogramPool::try_new`
+    /// always receives `bins_per_slot >= 16`, a multiple of 16).
+    total_padded_bins: usize,
+}
+
+impl LeafHistLayout {
+    /// Constructs a cache-line-isolated [`LeafHistLayout`] from per-feature column metadata.
+    ///
+    /// Rejects empty `metas`, invalid metadata entries, or bin-count overflow.
+    pub fn from_metas(metas: &[FeatureColumnMeta]) -> Result<Self> {
+        const CTX: &str = "LeafHistLayout::from_metas";
+        if metas.is_empty() {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: "feature metadata slice must be non-empty".to_string(),
+            });
+        }
+
+        let mut features = Vec::with_capacity(metas.len());
+        let mut cursor = 0usize;
+        for (feature, meta) in metas.iter().enumerate() {
+            meta.validate()?;
+            if meta.is_trivial {
+                features.push(FeatureHistSlotMeta {
+                    feature,
+                    slot_offset: cursor,
+                    num_bins: meta.num_bins,
+                    padded_bins: 0,
+                    is_trivial: true,
+                });
+            } else {
+                let nb = usize::from(meta.num_bins);
+                let padded_bins = nb.div_ceil(FEATURE_BIN_STRIDE) * FEATURE_BIN_STRIDE;
+                let next_cursor =
+                    cursor
+                        .checked_add(padded_bins)
+                        .ok_or_else(|| ArborError::InvalidConfig {
+                            field: "total_padded_bins",
+                            reason: "histogram layout total padded bin count overflows usize"
+                                .to_string(),
+                        })?;
+                features.push(FeatureHistSlotMeta {
+                    feature,
+                    slot_offset: cursor,
+                    num_bins: meta.num_bins,
+                    padded_bins,
+                    is_trivial: false,
+                });
+                cursor = next_cursor;
+            }
+        }
+
+        let total_padded_bins = cursor.max(FEATURE_BIN_STRIDE);
+        Ok(Self {
+            features,
+            total_padded_bins,
+        })
+    }
+
+    /// Number of logical features described by this layout.
+    #[inline]
+    pub fn num_features(&self) -> usize {
+        self.features.len()
+    }
+
+    /// All per-feature slot descriptors in feature-index order.
+    #[inline]
+    pub fn features(&self) -> &[FeatureHistSlotMeta] {
+        &self.features
+    }
+
+    /// Returns the [`FeatureHistSlotMeta`] for `feature`.
+    #[inline]
+    pub fn feature_meta(&self, feature: usize) -> Result<FeatureHistSlotMeta> {
+        self.features
+            .get(feature)
+            .copied()
+            .ok_or_else(|| ArborError::InvalidData {
+                context: "LeafHistLayout::feature_meta",
+                reason: format!(
+                    "feature index {feature} out of bounds for {} features",
+                    self.features.len()
+                ),
+            })
+    }
+
+    /// Total padded bin count per leaf slot (always `>= 16` and a multiple of `16`).
+    #[inline]
+    pub fn total_padded_bins(&self) -> usize {
+        self.total_padded_bins
+    }
+
+    /// Returns shared `(bins, counts)` sub-slices for `feature` within a leaf slot.
+    ///
+    /// For `Trivial` features (`padded_bins == 0`), returns empty slices `(&[], &[])`.
+    pub fn slice_feature<'a>(
+        &self,
+        feature: usize,
+        slot_bins: &'a [HistBin],
+        slot_counts: &'a [u32],
+    ) -> Result<(&'a [HistBin], &'a [u32])> {
+        const CTX: &str = "LeafHistLayout::slice_feature";
+        let meta = self.feature_meta(feature)?;
+        if slot_bins.len() < self.total_padded_bins {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: self.total_padded_bins,
+                actual: slot_bins.len(),
+            });
+        }
+        if slot_counts.len() < self.total_padded_bins {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: self.total_padded_bins,
+                actual: slot_counts.len(),
+            });
+        }
+        if meta.is_trivial {
+            return Ok((&[], &[]));
+        }
+        let start = meta.slot_offset;
+        let end = start + usize::from(meta.num_bins);
+        Ok((&slot_bins[start..end], &slot_counts[start..end]))
+    }
+
+    /// Returns mutable `(bins, counts)` sub-slices for `feature` within a leaf slot.
+    ///
+    /// For `Trivial` features (`padded_bins == 0`), returns empty slices `(&mut [], &mut [])`.
+    pub fn slice_feature_mut<'a>(
+        &self,
+        feature: usize,
+        slot_bins: &'a mut [HistBin],
+        slot_counts: &'a mut [u32],
+    ) -> Result<(&'a mut [HistBin], &'a mut [u32])> {
+        const CTX: &str = "LeafHistLayout::slice_feature_mut";
+        let meta = self.feature_meta(feature)?;
+        if slot_bins.len() < self.total_padded_bins {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: self.total_padded_bins,
+                actual: slot_bins.len(),
+            });
+        }
+        if slot_counts.len() < self.total_padded_bins {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: self.total_padded_bins,
+                actual: slot_counts.len(),
+            });
+        }
+        if meta.is_trivial {
+            return Ok((&mut [], &mut []));
+        }
+        let start = meta.slot_offset;
+        let end = start + usize::from(meta.num_bins);
+        Ok((&mut slot_bins[start..end], &mut slot_counts[start..end]))
+    }
+}
+
+/// Evaluates the exact 3-trigger numerical cancellation guard on a single non-empty (`dc > 0`) bin.
+///
+/// Returns `true` (`NeedsRecompute`) iff:
+/// 1. `!dg.is_finite() || !dh.is_finite() || dh < 0.0` (non-finite or negative Hessian),
+/// 2. `parent.sum_hess > 0.0 && parent.sum_hess > 2^20 * dh` (`> 20`-bit Hessian cancellation), or
+/// 3. `max(|parent.sum_grad|, |sibling.sum_grad|) > 2^20 * max(|dg|, sqrt(max(dh, 0)))`
+///    (zero-mean-safe `> 20`-bit outlier-gradient cancellation).
+#[inline]
+pub(crate) fn check_bin_cancellation(parent: HistBin, sibling: HistBin, diff: HistBin) -> bool {
+    let dg = diff.sum_grad;
+    let dh = diff.sum_hess;
+    if !dg.is_finite() || !dh.is_finite() || dh < 0.0 {
+        return true;
+    }
+    if parent.sum_hess > 0.0 && parent.sum_hess > CANCELLATION_RATIO_LIMIT * dh {
+        return true;
+    }
+    let mg = parent.sum_grad.abs().max(sibling.sum_grad.abs());
+    mg > CANCELLATION_RATIO_LIMIT * dg.abs().max(dh.max(0.0).sqrt())
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn oob_row_error(context: &'static str, rid: u32, num_rows: usize) -> ArborError {
+    ArborError::InvalidData {
+        context,
+        reason: format!("sample index {rid} out of bounds for num_rows={num_rows}"),
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn invalid_bin_error(
+    context: &'static str,
+    row_pos: usize,
+    bin: u8,
+    num_bins: u16,
+) -> ArborError {
+    ArborError::InvalidData {
+        context,
+        reason: format!(
+            "bin value {bin} at position {row_pos} out of bounds for num_bins={num_bins}"
+        ),
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn count_overflow_error(
+    context: &'static str,
+    bin_idx: usize,
+    dst: u32,
+    src: u32,
+) -> ArborError {
+    ArborError::InvalidData {
+        context,
+        reason: format!("bin count overflow at bin {bin_idx}: {dst} + {src} exceeds u32::MAX"),
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn count_underflow_error(
+    context: &'static str,
+    bin_idx: usize,
+    parent: u32,
+    built: u32,
+) -> ArborError {
+    ArborError::InvalidData {
+        context,
+        reason: format!(
+            "bin count underflow at bin {bin_idx}: parent_count ({parent}) < built_count ({built})"
+        ),
+    }
+}
+
+/// Type alias for a cache-line-aligned per-worker mutable gradient output chunk.
+type GradChunkSlot<'a> = CacheLineAligned<Mutex<Option<(usize, &'a mut [GradHess])>>>;
+
+/// Gathers leaf `(grad, hess)` pairs into `ordered_buf[..indices.len()]` with zero heap
+/// allocations and deterministic earliest-index out-of-bounds detection across `pool`.
+pub fn gather_ordered_grads<'a>(
+    ordered_buf: &'a mut OrderedGradBuf,
+    source_grads: &[GradHess],
+    indices: &[u32],
+    pool: &ThreadPool,
+) -> Result<&'a [GradHess]> {
+    if indices.len() > ordered_buf.len() {
+        return Err(ArborError::ShapeMismatch {
+            context: "OrderedGradBuf",
+            expected: ordered_buf.len(),
+            actual: indices.len(),
+        });
+    }
+
+    if indices.len() < PARALLEL_GATHER_MIN_ROWS || pool.num_threads() <= 1 {
+        return ordered_buf.gather_from_indices(source_grads, indices);
+    }
+
+    let parts = pool
+        .num_threads()
+        .min(indices.len() / PARALLEL_GATHER_MIN_ROWS)
+        .clamp(1, MAX_GATHER_SLOTS);
+    if parts <= 1 {
+        return ordered_buf.gather_from_indices(source_grads, indices);
+    }
+
+    let slots: [GradChunkSlot<'_>; MAX_GATHER_SLOTS] =
+        [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_GATHER_SLOTS];
+
+    let total = indices.len();
+    let base = total / parts;
+    let rem = total % parts;
+    let mut rest = &mut ordered_buf.as_mut_slice()[..total];
+    let mut offset = 0usize;
+    for (t, slot) in slots.iter().take(parts).enumerate() {
+        let len = base + usize::from(t < rem);
+        let (head, tail) = rest.split_at_mut(len);
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((offset, head));
+        offset += len;
+        rest = tail;
+    }
+
+    let first_oob_pos = AtomicUsize::new(usize::MAX);
+    pool.broadcast(|tid, _| {
+        if tid < parts
+            && let Some((start, dst_chunk)) =
+                slots[tid].lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
+            let chunk_len = dst_chunk.len();
+            for (local_i, (dst, &raw_idx)) in dst_chunk
+                .iter_mut()
+                .zip(indices[start..start + chunk_len].iter())
+                .enumerate()
+            {
+                if let Some(&gh) = source_grads.get(raw_idx as usize) {
+                    *dst = gh;
+                } else {
+                    first_oob_pos.fetch_min(start + local_i, Ordering::Relaxed);
+                    return;
+                }
+            }
+        }
+    });
+
+    let bad_pos = first_oob_pos.load(Ordering::Relaxed);
+    if bad_pos != usize::MAX {
+        let bad_idx = indices[bad_pos] as usize;
+        return Err(ArborError::InvalidData {
+            context: "OrderedGradBuf",
+            reason: format!(
+                "sample index {bad_idx} out of bounds for source length {}",
+                source_grads.len()
+            ),
+        });
+    }
+
+    Ok(&ordered_buf.as_slice()[..total])
+}
+
+/// Safe scalar 4-buffer stack unrolled contiguous `DenseU8` histogram builder (0-ULP reference).
+fn build_histogram_dense_u8_contiguous_scalar(
+    bins: &[u8],
+    grads: &[GradHess],
+    num_bins: u16,
+    out_hist: &mut [HistBin],
+    out_counts: &mut [u32],
+) -> Result<()> {
+    const CTX: &str = "build_histogram_dense_u8_contiguous";
+    let nb = usize::from(num_bins);
+    let n = bins.len();
+
+    out_hist[..nb].fill(HistBin::zero());
+    out_counts[..nb].fill(0);
+
+    let multi_buf_threshold = (4 * nb).max(256);
+    let (bin_chunks, bin_tail) = bins.as_chunks::<4>();
+    let (gh_chunks, gh_tail) = grads.as_chunks::<4>();
+
+    if n >= multi_buf_threshold {
+        let mut buf0 = CacheLineAligned::new([HistBin::zero(); 256]);
+        let mut buf1 = CacheLineAligned::new([HistBin::zero(); 256]);
+        let mut buf2 = CacheLineAligned::new([HistBin::zero(); 256]);
+        let mut buf3 = CacheLineAligned::new([HistBin::zero(); 256]);
+        let mut cnt0 = CacheLineAligned::new([0u32; 256]);
+        let mut cnt1 = CacheLineAligned::new([0u32; 256]);
+        let mut cnt2 = CacheLineAligned::new([0u32; 256]);
+        let mut cnt3 = CacheLineAligned::new([0u32; 256]);
+
+        for (chunk_idx, (&b4, &gh4)) in bin_chunks.iter().zip(gh_chunks.iter()).enumerate() {
+            if num_bins < 256 {
+                for (k, b) in b4.into_iter().enumerate() {
+                    if u16::from(b) >= num_bins {
+                        return Err(invalid_bin_error(CTX, chunk_idx * 4 + k, b, num_bins));
+                    }
+                }
+            }
+            let i0 = usize::from(b4[0]);
+            let i1 = usize::from(b4[1]);
+            let i2 = usize::from(b4[2]);
+            let i3 = usize::from(b4[3]);
+
+            buf0.value[i0].accumulate(gh4[0]);
+            cnt0.value[i0] += 1;
+            buf1.value[i1].accumulate(gh4[1]);
+            cnt1.value[i1] += 1;
+            buf2.value[i2].accumulate(gh4[2]);
+            cnt2.value[i2] += 1;
+            buf3.value[i3].accumulate(gh4[3]);
+            cnt3.value[i3] += 1;
+        }
+
+        for b in 0..nb {
+            let mut sum = buf0.value[b];
+            sum.add_assign(buf1.value[b]);
+            sum.add_assign(buf2.value[b]);
+            sum.add_assign(buf3.value[b]);
+            out_hist[b] = sum;
+            out_counts[b] = cnt0.value[b] + cnt1.value[b] + cnt2.value[b] + cnt3.value[b];
+        }
+    } else {
+        for (chunk_idx, (&b4, &gh4)) in bin_chunks.iter().zip(gh_chunks.iter()).enumerate() {
+            if num_bins < 256 {
+                for (k, b) in b4.into_iter().enumerate() {
+                    if u16::from(b) >= num_bins {
+                        return Err(invalid_bin_error(CTX, chunk_idx * 4 + k, b, num_bins));
+                    }
+                }
+            }
+            let i0 = usize::from(b4[0]);
+            let i1 = usize::from(b4[1]);
+            let i2 = usize::from(b4[2]);
+            let i3 = usize::from(b4[3]);
+
+            out_hist[i0].accumulate(gh4[0]);
+            out_counts[i0] += 1;
+            out_hist[i1].accumulate(gh4[1]);
+            out_counts[i1] += 1;
+            out_hist[i2].accumulate(gh4[2]);
+            out_counts[i2] += 1;
+            out_hist[i3].accumulate(gh4[3]);
+            out_counts[i3] += 1;
+        }
+    }
+
+    let tail_base = bin_chunks.len() * 4;
+    for (k, (&b, &gh)) in bin_tail.iter().zip(gh_tail.iter()).enumerate() {
+        if u16::from(b) >= num_bins {
+            return Err(invalid_bin_error(CTX, tail_base + k, b, num_bins));
+        }
+        let idx = usize::from(b);
+        out_hist[idx].accumulate(gh);
+        out_counts[idx] += 1;
+    }
+
+    Ok(())
+}
+
+/// Safe scalar 4-buffer stack unrolled indexed `DenseU8` histogram builder (0-ULP reference).
+fn build_histogram_dense_u8_indexed_scalar(
+    bins: &[u8],
+    indices: &[u32],
+    ordered_grads: &[GradHess],
+    num_bins: u16,
+    out_hist: &mut [HistBin],
+    out_counts: &mut [u32],
+) -> Result<()> {
+    const CTX: &str = "build_histogram_dense_u8_indexed";
+    let nb = usize::from(num_bins);
+    let n = indices.len();
+    let bins_len = bins.len();
+
+    out_hist[..nb].fill(HistBin::zero());
+    out_counts[..nb].fill(0);
+
+    let multi_buf_threshold = (4 * nb).max(256);
+    let (idx_chunks, idx_tail) = indices.as_chunks::<4>();
+    let (gh_chunks, gh_tail) = ordered_grads.as_chunks::<4>();
+
+    if n >= multi_buf_threshold {
+        let mut buf0 = CacheLineAligned::new([HistBin::zero(); 256]);
+        let mut buf1 = CacheLineAligned::new([HistBin::zero(); 256]);
+        let mut buf2 = CacheLineAligned::new([HistBin::zero(); 256]);
+        let mut buf3 = CacheLineAligned::new([HistBin::zero(); 256]);
+        let mut cnt0 = CacheLineAligned::new([0u32; 256]);
+        let mut cnt1 = CacheLineAligned::new([0u32; 256]);
+        let mut cnt2 = CacheLineAligned::new([0u32; 256]);
+        let mut cnt3 = CacheLineAligned::new([0u32; 256]);
+
+        for (chunk_idx, (&idx4, &gh4)) in idx_chunks.iter().zip(gh_chunks.iter()).enumerate() {
+            let mut b4 = [0u8; 4];
+            for k in 0..4 {
+                let rid = idx4[k];
+                let Some(&b) = bins.get(rid as usize) else {
+                    return Err(oob_row_error(CTX, rid, bins_len));
+                };
+                if u16::from(b) >= num_bins {
+                    return Err(invalid_bin_error(CTX, chunk_idx * 4 + k, b, num_bins));
+                }
+                b4[k] = b;
+            }
+
+            let i0 = usize::from(b4[0]);
+            let i1 = usize::from(b4[1]);
+            let i2 = usize::from(b4[2]);
+            let i3 = usize::from(b4[3]);
+
+            buf0.value[i0].accumulate(gh4[0]);
+            cnt0.value[i0] += 1;
+            buf1.value[i1].accumulate(gh4[1]);
+            cnt1.value[i1] += 1;
+            buf2.value[i2].accumulate(gh4[2]);
+            cnt2.value[i2] += 1;
+            buf3.value[i3].accumulate(gh4[3]);
+            cnt3.value[i3] += 1;
+        }
+
+        for b in 0..nb {
+            let mut sum = buf0.value[b];
+            sum.add_assign(buf1.value[b]);
+            sum.add_assign(buf2.value[b]);
+            sum.add_assign(buf3.value[b]);
+            out_hist[b] = sum;
+            out_counts[b] = cnt0.value[b] + cnt1.value[b] + cnt2.value[b] + cnt3.value[b];
+        }
+    } else {
+        for (chunk_idx, (&idx4, &gh4)) in idx_chunks.iter().zip(gh_chunks.iter()).enumerate() {
+            let mut b4 = [0u8; 4];
+            for k in 0..4 {
+                let rid = idx4[k];
+                let Some(&b) = bins.get(rid as usize) else {
+                    return Err(oob_row_error(CTX, rid, bins_len));
+                };
+                if u16::from(b) >= num_bins {
+                    return Err(invalid_bin_error(CTX, chunk_idx * 4 + k, b, num_bins));
+                }
+                b4[k] = b;
+            }
+
+            let i0 = usize::from(b4[0]);
+            let i1 = usize::from(b4[1]);
+            let i2 = usize::from(b4[2]);
+            let i3 = usize::from(b4[3]);
+
+            out_hist[i0].accumulate(gh4[0]);
+            out_counts[i0] += 1;
+            out_hist[i1].accumulate(gh4[1]);
+            out_counts[i1] += 1;
+            out_hist[i2].accumulate(gh4[2]);
+            out_counts[i2] += 1;
+            out_hist[i3].accumulate(gh4[3]);
+            out_counts[i3] += 1;
+        }
+    }
+
+    let tail_base = idx_chunks.len() * 4;
+    for (k, (&rid, &gh)) in idx_tail.iter().zip(gh_tail.iter()).enumerate() {
+        let Some(&b) = bins.get(rid as usize) else {
+            return Err(oob_row_error(CTX, rid, bins_len));
+        };
+        if u16::from(b) >= num_bins {
+            return Err(invalid_bin_error(CTX, tail_base + k, b, num_bins));
+        }
+        let idx = usize::from(b);
+        out_hist[idx].accumulate(gh);
+        out_counts[idx] += 1;
+    }
+
+    Ok(())
+}
+
+/// Builds a histogram `(out_hist, out_counts)` over a contiguous `DenseU8` bin slice and
+/// aligned `grads` slice with 0-ULP `Scalar == Avx2` bit identity.
+pub fn build_histogram_dense_u8_contiguous(
+    bins: &[u8],
+    grads: &[GradHess],
+    num_bins: u16,
+    out_hist: &mut [HistBin],
+    out_counts: &mut [u32],
+    backend: KernelBackend,
+) -> Result<()> {
+    const CTX: &str = "build_histogram_dense_u8_contiguous";
+    let resolved = backend.resolve()?;
+    if num_bins == 0 || num_bins > 256 {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!("num_bins for DenseU8 must be in 1..=256, got {num_bins}"),
+        });
+    }
+    if bins.len() != grads.len() {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: bins.len(),
+            actual: grads.len(),
+        });
+    }
+    if u32::try_from(bins.len()).is_err() {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!("row count {} exceeds u32::MAX", bins.len()),
+        });
+    }
+    let nb = usize::from(num_bins);
+    if out_hist.len() < nb {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: nb,
+            actual: out_hist.len(),
+        });
+    }
+    if out_counts.len() < nb {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: nb,
+            actual: out_counts.len(),
+        });
+    }
+
+    match resolved {
+        KernelBackend::Scalar | KernelBackend::Auto => {
+            build_histogram_dense_u8_contiguous_scalar(bins, grads, num_bins, out_hist, out_counts)
+        }
+        KernelBackend::Avx2 => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                crate::kernels::simd_x86::build_histogram_dense_u8_contiguous_avx2(
+                    bins, grads, num_bins, out_hist, out_counts,
+                )
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                unreachable!("KernelBackend::resolve rejects Avx2 on non-x86_64 targets")
+            }
+        }
+    }
+}
+
+/// Builds a histogram `(out_hist, out_counts)` over an indexed leaf (`indices`, pre-gathered
+/// `ordered_grads`) on a `DenseU8` column with 0-ULP `Scalar == Avx2` bit identity.
+pub fn build_histogram_dense_u8_indexed(
+    bins: &[u8],
+    indices: &[u32],
+    ordered_grads: &[GradHess],
+    num_bins: u16,
+    out_hist: &mut [HistBin],
+    out_counts: &mut [u32],
+    backend: KernelBackend,
+) -> Result<()> {
+    const CTX: &str = "build_histogram_dense_u8_indexed";
+    let resolved = backend.resolve()?;
+    if num_bins == 0 || num_bins > 256 {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!("num_bins for DenseU8 must be in 1..=256, got {num_bins}"),
+        });
+    }
+    if indices.len() != ordered_grads.len() {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: indices.len(),
+            actual: ordered_grads.len(),
+        });
+    }
+    if u32::try_from(indices.len()).is_err() {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!("index count {} exceeds u32::MAX", indices.len()),
+        });
+    }
+    let nb = usize::from(num_bins);
+    if out_hist.len() < nb {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: nb,
+            actual: out_hist.len(),
+        });
+    }
+    if out_counts.len() < nb {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: nb,
+            actual: out_counts.len(),
+        });
+    }
+
+    match resolved {
+        KernelBackend::Scalar | KernelBackend::Auto => build_histogram_dense_u8_indexed_scalar(
+            bins,
+            indices,
+            ordered_grads,
+            num_bins,
+            out_hist,
+            out_counts,
+        ),
+        KernelBackend::Avx2 => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                crate::kernels::simd_x86::build_histogram_dense_u8_indexed_avx2(
+                    bins,
+                    indices,
+                    ordered_grads,
+                    num_bins,
+                    out_hist,
+                    out_counts,
+                )
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                unreachable!("KernelBackend::resolve rejects Avx2 on non-x86_64 targets")
+            }
+        }
+    }
+}
+
+/// Private helper trait unifying `u8` and `u16` sparse bin elements without code duplication.
+trait SparseBinVal: Copy {
+    fn as_usize(self) -> usize;
+}
+
+impl SparseBinVal for u8 {
+    #[inline]
+    fn as_usize(self) -> usize {
+        usize::from(self)
+    }
+}
+
+impl SparseBinVal for u16 {
+    #[inline]
+    fn as_usize(self) -> usize {
+        usize::from(self)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sparse_contiguous_impl<B: SparseBinVal>(
+    num_rows: usize,
+    row_indices: &[u32],
+    sparse_bins: &[B],
+    most_freq_bin: usize,
+    num_bins: u16,
+    row_range: Range<usize>,
+    grads: &[GradHess],
+    leaf_total: HistBin,
+    out_hist: &mut [HistBin],
+    out_counts: &mut [u32],
+) -> Result<()> {
+    const CTX: &str = "build_histogram_sparse_contiguous";
+    let nb = usize::from(num_bins);
+    if num_bins == 0 {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: "num_bins must be >= 1, got 0".to_string(),
+        });
+    }
+    if most_freq_bin >= nb {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!("most_freq_bin {most_freq_bin} out of bounds for num_bins={num_bins}"),
+        });
+    }
+    if row_indices.len() != sparse_bins.len() {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: row_indices.len(),
+            actual: sparse_bins.len(),
+        });
+    }
+    if row_range.start > row_range.end || row_range.end > num_rows {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!(
+                "row_range {}..{} out of bounds for num_rows={num_rows}",
+                row_range.start, row_range.end
+            ),
+        });
+    }
+    if grads.len() != row_range.len() {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: row_range.len(),
+            actual: grads.len(),
+        });
+    }
+    let Ok(leaf_count) = u32::try_from(row_range.len()) else {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!("row_range length {} exceeds u32::MAX", row_range.len()),
+        });
+    };
+    if out_hist.len() < nb {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: nb,
+            actual: out_hist.len(),
+        });
+    }
+    if out_counts.len() < nb {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: nb,
+            actual: out_counts.len(),
+        });
+    }
+
+    out_hist[..nb].fill(HistBin::zero());
+    out_counts[..nb].fill(0);
+
+    if leaf_count == 0 {
+        return Ok(());
+    }
+
+    let lo = row_indices.partition_point(|&r| (r as usize) < row_range.start);
+    let hi = lo + row_indices[lo..].partition_point(|&r| (r as usize) < row_range.end);
+
+    if lo == hi {
+        out_hist[most_freq_bin] = leaf_total;
+        out_counts[most_freq_bin] = leaf_count;
+        return Ok(());
+    }
+
+    let mut non_mfb_sum = HistBin::zero();
+    let mut non_mfb_count = 0u32;
+    for p in lo..hi {
+        let rid = row_indices[p] as usize;
+        let b = sparse_bins[p].as_usize();
+        if b >= nb {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "sparse bin {b} at entry {p} out of bounds for num_bins={num_bins}"
+                ),
+            });
+        }
+        if b == most_freq_bin {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "sparse entry {p} (row {rid}) explicitly stores omitted most_freq_bin={most_freq_bin}"
+                ),
+            });
+        }
+        let gh = grads[rid - row_range.start];
+        out_hist[b].accumulate(gh);
+        out_counts[b] += 1;
+        non_mfb_sum.accumulate(gh);
+        non_mfb_count += 1;
+    }
+
+    let Some(mfb_count) = leaf_count.checked_sub(non_mfb_count) else {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!(
+                "sparse non-default count ({non_mfb_count}) exceeds leaf_count ({leaf_count})"
+            ),
+        });
+    };
+    out_counts[most_freq_bin] = mfb_count;
+    if mfb_count == 0 {
+        out_hist[most_freq_bin] = HistBin::zero();
+    } else {
+        let diff = HistBin::subtract(leaf_total, non_mfb_sum);
+        if !check_bin_cancellation(leaf_total, non_mfb_sum, diff) {
+            out_hist[most_freq_bin] = diff;
+        } else {
+            // Exact recomputation over omitted `most_freq_bin` rows on cancellation.
+            let mut mfb_hist = HistBin::zero();
+            let mut sp = lo;
+            for (offset, &gh) in grads.iter().enumerate() {
+                let r = (row_range.start + offset) as u32;
+                while sp < hi && row_indices[sp] < r {
+                    sp += 1;
+                }
+                if sp < hi && row_indices[sp] == r {
+                    sp += 1;
+                } else {
+                    mfb_hist.accumulate(gh);
+                }
+            }
+            out_hist[most_freq_bin] = mfb_hist;
+        }
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sparse_indexed_impl<B: SparseBinVal>(
+    num_rows: usize,
+    row_indices: &[u32],
+    sparse_bins: &[B],
+    most_freq_bin: usize,
+    num_bins: u16,
+    indices: &[u32],
+    ordered_grads: &[GradHess],
+    indices_known_sorted: Option<bool>,
+    leaf_total: HistBin,
+    out_hist: &mut [HistBin],
+    out_counts: &mut [u32],
+) -> Result<()> {
+    const CTX: &str = "build_histogram_sparse_indexed";
+    let nb = usize::from(num_bins);
+    if num_bins == 0 {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: "num_bins must be >= 1, got 0".to_string(),
+        });
+    }
+    if most_freq_bin >= nb {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!("most_freq_bin {most_freq_bin} out of bounds for num_bins={num_bins}"),
+        });
+    }
+    if row_indices.len() != sparse_bins.len() {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: row_indices.len(),
+            actual: sparse_bins.len(),
+        });
+    }
+    if indices.len() != ordered_grads.len() {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: indices.len(),
+            actual: ordered_grads.len(),
+        });
+    }
+    let Ok(leaf_count) = u32::try_from(indices.len()) else {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!("index count {} exceeds u32::MAX", indices.len()),
+        });
+    };
+    if out_hist.len() < nb {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: nb,
+            actual: out_hist.len(),
+        });
+    }
+    if out_counts.len() < nb {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: nb,
+            actual: out_counts.len(),
+        });
+    }
+
+    out_hist[..nb].fill(HistBin::zero());
+    out_counts[..nb].fill(0);
+
+    if leaf_count == 0 {
+        return Ok(());
+    }
+
+    let is_sorted = match indices_known_sorted {
+        Some(true) => {
+            if let Some(&last) = indices.last()
+                && (last as usize) >= num_rows
+            {
+                return Err(oob_row_error(CTX, last, num_rows));
+            }
+            true
+        }
+        Some(false) => false,
+        None => {
+            let mut sorted = true;
+            let mut prev = 0u32;
+            for (pos, &rid) in indices.iter().enumerate() {
+                if (rid as usize) >= num_rows {
+                    return Err(oob_row_error(CTX, rid, num_rows));
+                }
+                if pos > 0 && rid < prev {
+                    sorted = false;
+                }
+                prev = rid;
+            }
+            sorted
+        }
+    };
+
+    if !is_sorted {
+        // Exact O(k log nnz) fallback: every row is looked up directly so omitted `most_freq_bin`
+        // rows are accumulated without subtraction or cancellation.
+        for (&rid, &gh) in indices.iter().zip(ordered_grads.iter()) {
+            if (rid as usize) >= num_rows {
+                return Err(oob_row_error(CTX, rid, num_rows));
+            }
+            match row_indices.binary_search(&rid) {
+                Ok(p) => {
+                    let b = sparse_bins[p].as_usize();
+                    if b >= nb {
+                        return Err(ArborError::InvalidData {
+                            context: CTX,
+                            reason: format!(
+                                "sparse bin {b} at entry {p} out of bounds for num_bins={num_bins}"
+                            ),
+                        });
+                    }
+                    if b == most_freq_bin {
+                        return Err(ArborError::InvalidData {
+                            context: CTX,
+                            reason: format!(
+                                "sparse entry {p} (row {rid}) explicitly stores omitted most_freq_bin={most_freq_bin}"
+                            ),
+                        });
+                    }
+                    out_hist[b].accumulate(gh);
+                    out_counts[b] += 1;
+                }
+                Err(_) => {
+                    out_hist[most_freq_bin].accumulate(gh);
+                    out_counts[most_freq_bin] += 1;
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    // Sorted `indices` path (monotone non-decreasing, supporting duplicate bagged indices).
+    let first_rid = indices[0];
+    let last_rid = indices[indices.len() - 1];
+    let lo = row_indices.partition_point(|&r| r < first_rid);
+    let hi = lo + row_indices[lo..].partition_point(|&r| r <= last_rid);
+
+    if lo == hi {
+        // O(log nnz) fast path: zero non-mfb entries intersect this leaf!
+        out_hist[most_freq_bin] = leaf_total;
+        out_counts[most_freq_bin] = leaf_count;
+        return Ok(());
+    }
+
+    let mut non_mfb_sum = HistBin::zero();
+    let mut non_mfb_count = 0u32;
+
+    if (hi - lo).saturating_mul(16) < indices.len() {
+        // Tier 2: galloping binary search when sparse entries are much rarer than leaf rows.
+        let mut cursor = 0usize;
+        for p in lo..hi {
+            let sp_row = row_indices[p];
+            let pos = cursor + indices[cursor..].partition_point(|&r| r < sp_row);
+            cursor = pos;
+            if cursor >= indices.len() {
+                break;
+            }
+            if indices[cursor] == sp_row {
+                let b = sparse_bins[p].as_usize();
+                if b >= nb {
+                    return Err(ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!(
+                            "sparse bin {b} at entry {p} out of bounds for num_bins={num_bins}"
+                        ),
+                    });
+                }
+                if b == most_freq_bin {
+                    return Err(ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!(
+                            "sparse entry {p} (row {sp_row}) explicitly stores omitted most_freq_bin={most_freq_bin}"
+                        ),
+                    });
+                }
+                while cursor < indices.len() && indices[cursor] == sp_row {
+                    let gh = ordered_grads[cursor];
+                    out_hist[b].accumulate(gh);
+                    out_counts[b] += 1;
+                    non_mfb_sum.accumulate(gh);
+                    non_mfb_count += 1;
+                    cursor += 1;
+                }
+            }
+        }
+    } else {
+        // Tier 3: O(k + m) two-pointer merge.
+        let mut i = 0usize;
+        let mut p = lo;
+        while i < indices.len() && p < hi {
+            let rid = indices[i];
+            let sp_row = row_indices[p];
+            if rid < sp_row {
+                i += 1;
+            } else if rid > sp_row {
+                p += 1;
+            } else {
+                let b = sparse_bins[p].as_usize();
+                if b >= nb {
+                    return Err(ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!(
+                            "sparse bin {b} at entry {p} out of bounds for num_bins={num_bins}"
+                        ),
+                    });
+                }
+                if b == most_freq_bin {
+                    return Err(ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!(
+                            "sparse entry {p} (row {sp_row}) explicitly stores omitted most_freq_bin={most_freq_bin}"
+                        ),
+                    });
+                }
+                let gh = ordered_grads[i];
+                out_hist[b].accumulate(gh);
+                out_counts[b] += 1;
+                non_mfb_sum.accumulate(gh);
+                non_mfb_count += 1;
+                i += 1;
+                if i == indices.len() || indices[i] != sp_row {
+                    p += 1;
+                }
+            }
+        }
+    }
+
+    let Some(mfb_count) = leaf_count.checked_sub(non_mfb_count) else {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!(
+                "sparse non-default count ({non_mfb_count}) exceeds leaf_count ({leaf_count})"
+            ),
+        });
+    };
+    out_counts[most_freq_bin] = mfb_count;
+    if mfb_count == 0 {
+        out_hist[most_freq_bin] = HistBin::zero();
+    } else if non_mfb_count == 0 {
+        out_hist[most_freq_bin] = leaf_total;
+    } else {
+        let diff = HistBin::subtract(leaf_total, non_mfb_sum);
+        if !check_bin_cancellation(leaf_total, non_mfb_sum, diff) {
+            out_hist[most_freq_bin] = diff;
+        } else {
+            // Exact recomputation over omitted `most_freq_bin` rows on cancellation.
+            let mut mfb_hist = HistBin::zero();
+            let mut sp = lo;
+            for (&rid, &gh) in indices.iter().zip(ordered_grads.iter()) {
+                while sp < hi && row_indices[sp] < rid {
+                    sp += 1;
+                }
+                if sp < hi && row_indices[sp] == rid {
+                    // Omitted only if not in sparse array; do not advance `sp` to support duplicates.
+                } else {
+                    mfb_hist.accumulate(gh);
+                }
+            }
+            out_hist[most_freq_bin] = mfb_hist;
+        }
+    }
+
+    Ok(())
+}
+
+/// Builds a histogram for a [`FeatureColumn::SparseU8`] or [`FeatureColumn::SparseU16`] column
+/// over a contiguous `row_range` with `O(1)` `most_freq_bin` reconstruction and cancellation fallback.
+pub fn build_histogram_sparse_contiguous(
+    column: &FeatureColumn,
+    num_bins: u16,
+    row_range: Range<usize>,
+    grads: &[GradHess],
+    leaf_total: HistBin,
+    out_hist: &mut [HistBin],
+    out_counts: &mut [u32],
+) -> Result<()> {
+    match column {
+        FeatureColumn::SparseU8 {
+            num_rows,
+            row_indices,
+            bins,
+            most_freq_bin,
+        } => {
+            if num_bins > 256 {
+                return Err(ArborError::InvalidData {
+                    context: "build_histogram_sparse_contiguous",
+                    reason: format!("num_bins for SparseU8 must be <= 256, got {num_bins}"),
+                });
+            }
+            sparse_contiguous_impl(
+                *num_rows,
+                row_indices.as_slice(),
+                bins.as_slice(),
+                usize::from(*most_freq_bin),
+                num_bins,
+                row_range,
+                grads,
+                leaf_total,
+                out_hist,
+                out_counts,
+            )
+        }
+        FeatureColumn::SparseU16 {
+            num_rows,
+            row_indices,
+            bins,
+            most_freq_bin,
+        } => sparse_contiguous_impl(
+            *num_rows,
+            row_indices.as_slice(),
+            bins.as_slice(),
+            usize::from(*most_freq_bin),
+            num_bins,
+            row_range,
+            grads,
+            leaf_total,
+            out_hist,
+            out_counts,
+        ),
+        _ => Err(ArborError::InvalidData {
+            context: "build_histogram_sparse_contiguous",
+            reason: "expected FeatureColumn::SparseU8 or SparseU16".to_string(),
+        }),
+    }
+}
+
+/// Builds a histogram for a [`FeatureColumn::SparseU8`] or [`FeatureColumn::SparseU16`] column
+/// over an indexed leaf (`indices`, `ordered_grads`) using 3-tier sorted dispatch + unsorted
+/// binary-search fallback and `O(1)` `most_freq_bin` cancellation-guarded reconstruction.
+#[allow(clippy::too_many_arguments)]
+pub fn build_histogram_sparse_indexed(
+    column: &FeatureColumn,
+    num_bins: u16,
+    indices: &[u32],
+    ordered_grads: &[GradHess],
+    indices_known_sorted: Option<bool>,
+    leaf_total: HistBin,
+    out_hist: &mut [HistBin],
+    out_counts: &mut [u32],
+) -> Result<()> {
+    match column {
+        FeatureColumn::SparseU8 {
+            num_rows,
+            row_indices,
+            bins,
+            most_freq_bin,
+        } => {
+            if num_bins > 256 {
+                return Err(ArborError::InvalidData {
+                    context: "build_histogram_sparse_indexed",
+                    reason: format!("num_bins for SparseU8 must be <= 256, got {num_bins}"),
+                });
+            }
+            sparse_indexed_impl(
+                *num_rows,
+                row_indices.as_slice(),
+                bins.as_slice(),
+                usize::from(*most_freq_bin),
+                num_bins,
+                indices,
+                ordered_grads,
+                indices_known_sorted,
+                leaf_total,
+                out_hist,
+                out_counts,
+            )
+        }
+        FeatureColumn::SparseU16 {
+            num_rows,
+            row_indices,
+            bins,
+            most_freq_bin,
+        } => sparse_indexed_impl(
+            *num_rows,
+            row_indices.as_slice(),
+            bins.as_slice(),
+            usize::from(*most_freq_bin),
+            num_bins,
+            indices,
+            ordered_grads,
+            indices_known_sorted,
+            leaf_total,
+            out_hist,
+            out_counts,
+        ),
+        _ => Err(ArborError::InvalidData {
+            context: "build_histogram_sparse_indexed",
+            reason: "expected FeatureColumn::SparseU8 or SparseU16".to_string(),
+        }),
+    }
+}
+
+/// Unified contiguous column histogram dispatcher covering `Trivial`, `DenseU8`, `SparseU8`, and
+/// `SparseU16`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_column_histogram_contiguous(
+    column: &FeatureColumn,
+    meta: &FeatureColumnMeta,
+    row_range: Range<usize>,
+    grads: &[GradHess],
+    leaf_total: HistBin,
+    out_hist: &mut [HistBin],
+    out_counts: &mut [u32],
+    backend: KernelBackend,
+) -> Result<()> {
+    const CTX: &str = "build_column_histogram_contiguous";
+    let _ = backend.resolve()?;
+    meta.validate()?;
+
+    match column {
+        FeatureColumn::Trivial { num_rows } => {
+            if !meta.is_trivial {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: "Trivial column paired with non-trivial FeatureColumnMeta".to_string(),
+                });
+            }
+            if row_range.start > row_range.end || row_range.end > *num_rows {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "row_range {}..{} out of bounds for num_rows={num_rows}",
+                        row_range.start, row_range.end
+                    ),
+                });
+            }
+            if grads.len() != row_range.len() {
+                return Err(ArborError::ShapeMismatch {
+                    context: CTX,
+                    expected: row_range.len(),
+                    actual: grads.len(),
+                });
+            }
+            let Ok(leaf_count) = u32::try_from(row_range.len()) else {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!("row_range length {} exceeds u32::MAX", row_range.len()),
+                });
+            };
+            if out_hist.is_empty() && out_counts.is_empty() {
+                return Ok(());
+            }
+            if out_hist.is_empty() || out_counts.is_empty() {
+                return Err(ArborError::ShapeMismatch {
+                    context: CTX,
+                    expected: out_hist.len().max(1),
+                    actual: out_counts.len(),
+                });
+            }
+            out_hist[0] = leaf_total;
+            out_counts[0] = leaf_count;
+            Ok(())
+        }
+        FeatureColumn::DenseU8 { bins } => {
+            if row_range.start > row_range.end || row_range.end > bins.len() {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "row_range {}..{} out of bounds for num_rows={}",
+                        row_range.start,
+                        row_range.end,
+                        bins.len()
+                    ),
+                });
+            }
+            build_histogram_dense_u8_contiguous(
+                &bins.as_slice()[row_range],
+                grads,
+                meta.num_bins,
+                out_hist,
+                out_counts,
+                backend,
+            )
+        }
+        FeatureColumn::SparseU8 { most_freq_bin, .. } => {
+            if u16::from(*most_freq_bin) != meta.most_freq_bin {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "SparseU8 most_freq_bin ({most_freq_bin}) != meta.most_freq_bin ({})",
+                        meta.most_freq_bin
+                    ),
+                });
+            }
+            build_histogram_sparse_contiguous(
+                column,
+                meta.num_bins,
+                row_range,
+                grads,
+                leaf_total,
+                out_hist,
+                out_counts,
+            )
+        }
+        FeatureColumn::SparseU16 { most_freq_bin, .. } => {
+            if *most_freq_bin != meta.most_freq_bin {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "SparseU16 most_freq_bin ({most_freq_bin}) != meta.most_freq_bin ({})",
+                        meta.most_freq_bin
+                    ),
+                });
+            }
+            build_histogram_sparse_contiguous(
+                column,
+                meta.num_bins,
+                row_range,
+                grads,
+                leaf_total,
+                out_hist,
+                out_counts,
+            )
+        }
+    }
+}
+
+/// Unified indexed column histogram dispatcher covering `Trivial`, `DenseU8`, `SparseU8`, and
+/// `SparseU16`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_column_histogram_indexed(
+    column: &FeatureColumn,
+    meta: &FeatureColumnMeta,
+    indices: &[u32],
+    ordered_grads: &[GradHess],
+    indices_known_sorted: Option<bool>,
+    leaf_total: HistBin,
+    out_hist: &mut [HistBin],
+    out_counts: &mut [u32],
+    backend: KernelBackend,
+) -> Result<()> {
+    const CTX: &str = "build_column_histogram_indexed";
+    let _ = backend.resolve()?;
+    meta.validate()?;
+
+    match column {
+        FeatureColumn::Trivial { num_rows } => {
+            if !meta.is_trivial {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: "Trivial column paired with non-trivial FeatureColumnMeta".to_string(),
+                });
+            }
+            if indices.len() != ordered_grads.len() {
+                return Err(ArborError::ShapeMismatch {
+                    context: CTX,
+                    expected: indices.len(),
+                    actual: ordered_grads.len(),
+                });
+            }
+            let Ok(leaf_count) = u32::try_from(indices.len()) else {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!("index count {} exceeds u32::MAX", indices.len()),
+                });
+            };
+            if indices_known_sorted == Some(true) {
+                if let Some(&last) = indices.last()
+                    && (last as usize) >= *num_rows
+                {
+                    return Err(oob_row_error(CTX, last, *num_rows));
+                }
+            } else {
+                for &rid in indices {
+                    if (rid as usize) >= *num_rows {
+                        return Err(oob_row_error(CTX, rid, *num_rows));
+                    }
+                }
+            }
+            if out_hist.is_empty() && out_counts.is_empty() {
+                return Ok(());
+            }
+            if out_hist.is_empty() || out_counts.is_empty() {
+                return Err(ArborError::ShapeMismatch {
+                    context: CTX,
+                    expected: out_hist.len().max(1),
+                    actual: out_counts.len(),
+                });
+            }
+            out_hist[0] = leaf_total;
+            out_counts[0] = leaf_count;
+            Ok(())
+        }
+        FeatureColumn::DenseU8 { bins } => build_histogram_dense_u8_indexed(
+            bins.as_slice(),
+            indices,
+            ordered_grads,
+            meta.num_bins,
+            out_hist,
+            out_counts,
+            backend,
+        ),
+        FeatureColumn::SparseU8 { most_freq_bin, .. } => {
+            if u16::from(*most_freq_bin) != meta.most_freq_bin {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "SparseU8 most_freq_bin ({most_freq_bin}) != meta.most_freq_bin ({})",
+                        meta.most_freq_bin
+                    ),
+                });
+            }
+            build_histogram_sparse_indexed(
+                column,
+                meta.num_bins,
+                indices,
+                ordered_grads,
+                indices_known_sorted,
+                leaf_total,
+                out_hist,
+                out_counts,
+            )
+        }
+        FeatureColumn::SparseU16 { most_freq_bin, .. } => {
+            if *most_freq_bin != meta.most_freq_bin {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "SparseU16 most_freq_bin ({most_freq_bin}) != meta.most_freq_bin ({})",
+                        meta.most_freq_bin
+                    ),
+                });
+            }
+            build_histogram_sparse_indexed(
+                column,
+                meta.num_bins,
+                indices,
+                ordered_grads,
+                indices_known_sorted,
+                leaf_total,
+                out_hist,
+                out_counts,
+            )
+        }
+    }
+}
+
+/// Safe scalar histogram merge (`dst_hist[i] += src_hist[i]`, `dst_counts[i] += src_counts[i]`).
+fn merge_histograms_scalar(
+    dst_hist: &mut [HistBin],
+    dst_counts: &mut [u32],
+    src_hist: &[HistBin],
+    src_counts: &[u32],
+) -> Result<()> {
+    for (idx, (&a, &b)) in dst_counts.iter().zip(src_counts.iter()).enumerate() {
+        if a.checked_add(b).is_none() {
+            return Err(count_overflow_error("merge_histograms", idx, a, b));
+        }
+    }
+    for (d, &s) in dst_hist.iter_mut().zip(src_hist.iter()) {
+        d.add_assign(s);
+    }
+    for (d, &s) in dst_counts.iter_mut().zip(src_counts.iter()) {
+        *d += s;
+    }
+    Ok(())
+}
+
+/// In-place accumulation: `dst_hist[i] += src_hist[i]` and `dst_counts[i] += src_counts[i]`.
+pub fn merge_histograms(
+    dst_hist: &mut [HistBin],
+    dst_counts: &mut [u32],
+    src_hist: &[HistBin],
+    src_counts: &[u32],
+    backend: KernelBackend,
+) -> Result<()> {
+    const CTX: &str = "merge_histograms";
+    let resolved = backend.resolve()?;
+    let len = dst_hist.len();
+    if dst_counts.len() != len {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: len,
+            actual: dst_counts.len(),
+        });
+    }
+    if src_hist.len() != len {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: len,
+            actual: src_hist.len(),
+        });
+    }
+    if src_counts.len() != len {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: len,
+            actual: src_counts.len(),
+        });
+    }
+
+    match resolved {
+        KernelBackend::Scalar | KernelBackend::Auto => {
+            merge_histograms_scalar(dst_hist, dst_counts, src_hist, src_counts)
+        }
+        KernelBackend::Avx2 => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                crate::kernels::simd_x86::merge_histograms_avx2(
+                    dst_hist, dst_counts, src_hist, src_counts,
+                )
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                unreachable!("KernelBackend::resolve rejects Avx2 on non-x86_64 targets")
+            }
+        }
+    }
+}
+
+/// Safe scalar out-of-place guarded subtraction (`dst = parent - built`).
+fn subtract_histograms_scalar(
+    parent_hist: &[HistBin],
+    parent_counts: &[u32],
+    built_hist: &[HistBin],
+    built_counts: &[u32],
+    dst_hist: &mut [HistBin],
+    dst_counts: &mut [u32],
+) -> Result<SubtractionStatus> {
+    for (idx, (&p, &b)) in parent_counts.iter().zip(built_counts.iter()).enumerate() {
+        if p < b {
+            return Err(count_underflow_error("subtract_histograms", idx, p, b));
+        }
+    }
+
+    let mut needs_recompute = false;
+    for i in 0..dst_hist.len() {
+        let dc = parent_counts[i] - built_counts[i];
+        dst_counts[i] = dc;
+        if dc == 0 {
+            dst_hist[i] = HistBin::zero();
+        } else {
+            let p = parent_hist[i];
+            let s = built_hist[i];
+            let diff = HistBin::subtract(p, s);
+            dst_hist[i] = diff;
+            if check_bin_cancellation(p, s, diff) {
+                needs_recompute = true;
+            }
+        }
+    }
+
+    Ok(if needs_recompute {
+        SubtractionStatus::NeedsRecompute
+    } else {
+        SubtractionStatus::Exact
+    })
+}
+
+/// Out-of-place guarded subtraction (`dst = parent - built`).
+pub fn subtract_histograms(
+    parent_hist: &[HistBin],
+    parent_counts: &[u32],
+    built_hist: &[HistBin],
+    built_counts: &[u32],
+    dst_hist: &mut [HistBin],
+    dst_counts: &mut [u32],
+    backend: KernelBackend,
+) -> Result<SubtractionStatus> {
+    const CTX: &str = "subtract_histograms";
+    let resolved = backend.resolve()?;
+    let len = parent_hist.len();
+    for actual in [
+        parent_counts.len(),
+        built_hist.len(),
+        built_counts.len(),
+        dst_hist.len(),
+        dst_counts.len(),
+    ] {
+        if actual != len {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: len,
+                actual,
+            });
+        }
+    }
+
+    match resolved {
+        KernelBackend::Scalar | KernelBackend::Auto => subtract_histograms_scalar(
+            parent_hist,
+            parent_counts,
+            built_hist,
+            built_counts,
+            dst_hist,
+            dst_counts,
+        ),
+        KernelBackend::Avx2 => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                crate::kernels::simd_x86::subtract_histograms_avx2(
+                    parent_hist,
+                    parent_counts,
+                    built_hist,
+                    built_counts,
+                    dst_hist,
+                    dst_counts,
+                )
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                unreachable!("KernelBackend::resolve rejects Avx2 on non-x86_64 targets")
+            }
+        }
+    }
+}
+
+/// Safe scalar in-place guarded subtraction (`parent_in_out -= built`).
+fn subtract_histograms_in_place_scalar(
+    parent_hist: &mut [HistBin],
+    parent_counts: &mut [u32],
+    built_hist: &[HistBin],
+    built_counts: &[u32],
+) -> Result<SubtractionStatus> {
+    for (idx, (&p, &b)) in parent_counts.iter().zip(built_counts.iter()).enumerate() {
+        if p < b {
+            return Err(count_underflow_error(
+                "subtract_histograms_in_place",
+                idx,
+                p,
+                b,
+            ));
+        }
+    }
+
+    let mut needs_recompute = false;
+    for i in 0..parent_hist.len() {
+        let dc = parent_counts[i] - built_counts[i];
+        parent_counts[i] = dc;
+        if dc == 0 {
+            parent_hist[i] = HistBin::zero();
+        } else {
+            let p = parent_hist[i];
+            let s = built_hist[i];
+            let diff = HistBin::subtract(p, s);
+            parent_hist[i] = diff;
+            if check_bin_cancellation(p, s, diff) {
+                needs_recompute = true;
+            }
+        }
+    }
+
+    Ok(if needs_recompute {
+        SubtractionStatus::NeedsRecompute
+    } else {
+        SubtractionStatus::Exact
+    })
+}
+
+/// In-place guarded subtraction (`parent_in_out -= built`, transforming parent slot into sibling slot).
+pub fn subtract_histograms_in_place(
+    parent_hist: &mut [HistBin],
+    parent_counts: &mut [u32],
+    built_hist: &[HistBin],
+    built_counts: &[u32],
+    backend: KernelBackend,
+) -> Result<SubtractionStatus> {
+    const CTX: &str = "subtract_histograms_in_place";
+    let resolved = backend.resolve()?;
+    let len = parent_hist.len();
+    for actual in [parent_counts.len(), built_hist.len(), built_counts.len()] {
+        if actual != len {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: len,
+                actual,
+            });
+        }
+    }
+
+    match resolved {
+        KernelBackend::Scalar | KernelBackend::Auto => subtract_histograms_in_place_scalar(
+            parent_hist,
+            parent_counts,
+            built_hist,
+            built_counts,
+        ),
+        KernelBackend::Avx2 => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                crate::kernels::simd_x86::subtract_histograms_in_place_avx2(
+                    parent_hist,
+                    parent_counts,
+                    built_hist,
+                    built_counts,
+                )
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                unreachable!("KernelBackend::resolve rejects Avx2 on non-x86_64 targets")
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arena::{AlignedVec, HistogramPool};
+    use crate::rng::Xoshiro256PlusPlus;
+    use crate::types::FeatureKind;
+
+    fn assert_hist_bit_exact(a: &[HistBin], b: &[HistBin], ctx: &str) {
+        assert_eq!(a.len(), b.len(), "{ctx}: length mismatch");
+        for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+            assert_eq!(
+                x.sum_grad.to_bits(),
+                y.sum_grad.to_bits(),
+                "{ctx}: sum_grad bit mismatch at bin {i}: {} vs {}",
+                x.sum_grad,
+                y.sum_grad
+            );
+            assert_eq!(
+                x.sum_hess.to_bits(),
+                y.sum_hess.to_bits(),
+                "{ctx}: sum_hess bit mismatch at bin {i}: {} vs {}",
+                x.sum_hess,
+                y.sum_hess
+            );
+        }
+    }
+
+    fn make_diverse_grads(n: usize, seed: u64) -> Vec<GradHess> {
+        let mut rng = Xoshiro256PlusPlus::from_seed(seed);
+        let specials: [f32; 8] = [
+            0.0,
+            -0.0,
+            f32::MIN_POSITIVE * 0.25, // subnormal
+            -f32::MIN_POSITIVE * 0.5, // negative subnormal
+            1e-6,
+            -1e6,
+            1e12,
+            -1e12,
+        ];
+        (0..n)
+            .map(|i| {
+                if i % 37 == 0 {
+                    let g = specials[i % specials.len()];
+                    let h = if i % 74 == 0 {
+                        f32::MIN_POSITIVE * 0.5
+                    } else {
+                        1.0 + (i % 5) as f32
+                    };
+                    GradHess::new(g, h)
+                } else {
+                    let g = (rng.next_f32() - 0.5) * 10.0;
+                    let h = rng.next_f32() * 4.0 + 1e-4;
+                    GradHess::new(g, h)
+                }
+            })
+            .collect()
+    }
+
+    fn make_meta(num_bins: u16, most_freq_bin: u16, has_missing: bool) -> FeatureColumnMeta {
+        FeatureColumnMeta {
+            kind: FeatureKind::Numerical,
+            num_bins,
+            default_bin: 0,
+            most_freq_bin,
+            missing_bin: if has_missing {
+                Some(num_bins - 1)
+            } else {
+                None
+            },
+            has_missing,
+            is_trivial: num_bins == 1,
+            sparse_rate: if num_bins == 1 { 1.0 } else { 0.5 },
+        }
+    }
+
+    // M3-T02
+    #[test]
+    fn leaf_hist_layout_16_bin_padding_and_trivial_zero_footprint() {
+        let metas = vec![
+            make_meta(1, 0, false),   // Trivial -> 0 bins
+            make_meta(2, 0, false),   // -> 16 padded bins
+            make_meta(17, 0, true),   // -> 32 padded bins
+            make_meta(1, 0, false),   // Trivial -> 0 bins
+            make_meta(255, 0, true),  // -> 256 padded bins
+            make_meta(256, 0, false), // -> 256 padded bins
+        ];
+        let layout = LeafHistLayout::from_metas(&metas).unwrap();
+        assert_eq!(layout.num_features(), 6);
+        assert_eq!(layout.total_padded_bins(), 16 + 32 + 256 + 256);
+        assert!(layout.total_padded_bins().is_multiple_of(16));
+
+        assert!(layout.feature_meta(0).unwrap().is_trivial);
+        assert_eq!(layout.feature_meta(0).unwrap().padded_bins, 0);
+        assert_eq!(layout.feature_meta(1).unwrap().slot_offset, 0);
+        assert_eq!(layout.feature_meta(1).unwrap().padded_bins, 16);
+        assert_eq!(layout.feature_meta(2).unwrap().slot_offset, 16);
+        assert_eq!(layout.feature_meta(2).unwrap().padded_bins, 32);
+        assert!(layout.feature_meta(3).unwrap().is_trivial);
+        assert_eq!(layout.feature_meta(3).unwrap().padded_bins, 0);
+        assert_eq!(layout.feature_meta(4).unwrap().slot_offset, 48);
+        assert_eq!(layout.feature_meta(4).unwrap().padded_bins, 256);
+        assert_eq!(layout.feature_meta(5).unwrap().slot_offset, 304);
+        assert_eq!(layout.feature_meta(5).unwrap().padded_bins, 256);
+
+        let mut pool = HistogramPool::try_new(2, layout.total_padded_bins()).unwrap();
+        let (slot_bins, slot_counts) = pool.get_slot_and_counts(0).unwrap();
+        // Verify 256B `HistBin` and 64B `u32` alignment on every non-trivial feature sub-slice.
+        let base_bin_addr = slot_bins.as_ptr().addr();
+        let base_cnt_addr = slot_counts.as_ptr().addr();
+        assert!(base_bin_addr.is_multiple_of(64));
+        assert!(base_cnt_addr.is_multiple_of(64));
+
+        for f in 0..layout.num_features() {
+            let fm = layout.feature_meta(f).unwrap();
+            assert!(fm.slot_offset.is_multiple_of(16));
+            let (fb, fc) = layout.slice_feature(f, slot_bins, slot_counts).unwrap();
+            if fm.is_trivial {
+                assert!(fb.is_empty());
+                assert!(fc.is_empty());
+            } else {
+                assert_eq!(fb.len(), usize::from(fm.num_bins));
+                assert_eq!(fc.len(), usize::from(fm.num_bins));
+                // Relative offset from slot base is exact multiple of 256B (`HistBin`) and 64B (`u32`).
+                assert!((fb.as_ptr().addr() - base_bin_addr).is_multiple_of(256));
+                assert!((fc.as_ptr().addr() - base_cnt_addr).is_multiple_of(64));
+                assert!(fb.as_ptr().addr().is_multiple_of(64));
+                assert!(fc.as_ptr().addr().is_multiple_of(64));
+            }
+        }
+
+        // Mutable slicing isolates non-trivial features cleanly.
+        {
+            let (mb, mc) = pool.get_slot_and_counts_mut(1).unwrap();
+            let (tb, tc) = layout.slice_feature_mut(0, mb, mc).unwrap();
+            assert!(tb.is_empty() && tc.is_empty());
+            let (fb, fc) = layout.slice_feature_mut(2, mb, mc).unwrap();
+            fb[16] = HistBin {
+                sum_grad: 3.5,
+                sum_hess: 7.0,
+            };
+            fc[16] = 9;
+        }
+        let (sb, sc) = pool.get_slot_and_counts(1).unwrap();
+        let (fb, fc) = layout.slice_feature(2, sb, sc).unwrap();
+        assert_eq!(fb[16].sum_grad, 3.5);
+        assert_eq!(fc[16], 9);
+
+        // All-trivial layout still reserves minimum 16 bins.
+        let all_triv =
+            LeafHistLayout::from_metas(&[make_meta(1, 0, false), make_meta(1, 0, false)]).unwrap();
+        assert_eq!(all_triv.total_padded_bins(), 16);
+
+        // Error cases.
+        assert!(matches!(
+            LeafHistLayout::from_metas(&[]),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            layout.feature_meta(6),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            layout.slice_feature(1, &sb[..4], sc),
+            Err(ArborError::ShapeMismatch { .. })
+        ));
+    }
+
+    // M3-T03
+    #[test]
+    fn dense_u8_contiguous_scalar_vs_avx2_zero_ulp_parity() {
+        let avx2_ok = is_avx2_available();
+
+        #[cfg(not(miri))]
+        let configs: &[(u16, &[usize])] = &[
+            (
+                2,
+                &[0, 1, 3, 4, 7, 15, 255, 256, 257, 1023, 1024, 1025, 4099],
+            ),
+            (
+                17,
+                &[0, 1, 3, 4, 7, 15, 255, 256, 257, 1023, 1024, 1025, 4099],
+            ),
+            (
+                255,
+                &[0, 1, 3, 4, 7, 15, 255, 256, 257, 1023, 1024, 1025, 4099],
+            ),
+            (
+                256,
+                &[0, 1, 3, 4, 7, 15, 255, 256, 257, 1023, 1024, 1025, 4099],
+            ),
+        ];
+        #[cfg(miri)]
+        let configs: &[(u16, &[usize])] = &[
+            (2, &[0, 3, 256, 259]),
+            (17, &[1, 7, 255, 261]),
+            (256, &[5, 1025]),
+        ];
+
+        for &(num_bins, lengths) in configs {
+            let nb = usize::from(num_bins);
+            for &n in lengths {
+                for heavy_dup in [false, true] {
+                    let mut rng = Xoshiro256PlusPlus::from_seed(
+                        0xC001_0000
+                            ^ (n as u64)
+                            ^ (u64::from(num_bins) << 20)
+                            ^ u64::from(heavy_dup),
+                    );
+                    let bins: Vec<u8> = (0..n)
+                        .map(|_| {
+                            if heavy_dup && rng.next_usize_below(10) < 9 {
+                                0u8
+                            } else {
+                                rng.next_usize_below(nb) as u8
+                            }
+                        })
+                        .collect();
+                    let grads = make_diverse_grads(n, 0xD00D_0000 ^ (n as u64));
+
+                    let mut h_scalar = vec![
+                        HistBin {
+                            sum_grad: 99.0,
+                            sum_hess: 99.0
+                        };
+                        nb
+                    ];
+                    let mut c_scalar = vec![77u32; nb];
+                    build_histogram_dense_u8_contiguous(
+                        &bins,
+                        &grads,
+                        num_bins,
+                        &mut h_scalar,
+                        &mut c_scalar,
+                        KernelBackend::Scalar,
+                    )
+                    .unwrap();
+
+                    // Verify total sample count conservation.
+                    assert_eq!(c_scalar.iter().copied().sum::<u32>() as usize, n);
+
+                    let mut h_auto = vec![HistBin::zero(); nb];
+                    let mut c_auto = vec![0u32; nb];
+                    build_histogram_dense_u8_contiguous(
+                        &bins,
+                        &grads,
+                        num_bins,
+                        &mut h_auto,
+                        &mut c_auto,
+                        KernelBackend::Auto,
+                    )
+                    .unwrap();
+                    assert_hist_bit_exact(&h_scalar, &h_auto, "contiguous Auto vs Scalar");
+                    assert_eq!(c_scalar, c_auto);
+
+                    if avx2_ok {
+                        let mut h_avx2 = vec![
+                            HistBin {
+                                sum_grad: -1.0,
+                                sum_hess: -1.0
+                            };
+                            nb
+                        ];
+                        let mut c_avx2 = vec![55u32; nb];
+                        build_histogram_dense_u8_contiguous(
+                            &bins,
+                            &grads,
+                            num_bins,
+                            &mut h_avx2,
+                            &mut c_avx2,
+                            KernelBackend::Avx2,
+                        )
+                        .unwrap();
+                        assert_hist_bit_exact(
+                            &h_scalar,
+                            &h_avx2,
+                            &format!(
+                                "contiguous Avx2 vs Scalar nb={num_bins} n={n} dup={heavy_dup}"
+                            ),
+                        );
+                        assert_eq!(c_scalar, c_avx2);
+                    } else {
+                        let mut h_avx2 = vec![HistBin::zero(); nb];
+                        let mut c_avx2 = vec![0u32; nb];
+                        assert!(matches!(
+                            build_histogram_dense_u8_contiguous(
+                                &bins,
+                                &grads,
+                                num_bins,
+                                &mut h_avx2,
+                                &mut c_avx2,
+                                KernelBackend::Avx2,
+                            ),
+                            Err(ArborError::InvalidConfig { .. })
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // M3-T04
+    #[test]
+    fn dense_u8_indexed_scalar_vs_avx2_zero_ulp_parity_and_parallel_gather() {
+        let avx2_ok = is_avx2_available();
+
+        #[cfg(not(miri))]
+        let n_rows = 4500usize;
+        #[cfg(miri)]
+        let n_rows = 1100usize;
+
+        #[cfg(not(miri))]
+        let configs: &[(u16, &[usize])] = &[
+            (2, &[0, 1, 3, 4, 7, 15, 255, 256, 257, 1025, 4101]),
+            (17, &[1, 4, 7, 255, 256, 261, 1024, 4101]),
+            (255, &[3, 255, 1023, 1024, 1025]),
+            (256, &[1, 3, 15, 1023, 1024, 1025, 4101]),
+        ];
+        #[cfg(miri)]
+        let configs: &[(u16, &[usize])] = &[(17, &[0, 1, 7, 261]), (256, &[3, 1025])];
+
+        let source_grads = make_diverse_grads(n_rows, 0xFACE_B00C);
+        let mut rng = Xoshiro256PlusPlus::from_seed(0x5EED_1234);
+
+        for &(num_bins, lengths) in configs {
+            let nb = usize::from(num_bins);
+            let bins: Vec<u8> = (0..n_rows)
+                .map(|_| rng.next_usize_below(nb) as u8)
+                .collect();
+
+            for &k in lengths {
+                // Mode 0: sorted unique; Mode 1: shuffled; Mode 2: bagged duplicates.
+                for mode in 0..3 {
+                    let mut indices: Vec<u32> = match mode {
+                        0 => (0..k).map(|i| ((i * n_rows) / k.max(1)) as u32).collect(),
+                        1 => {
+                            let mut v: Vec<u32> = (0..k).map(|i| (i % n_rows) as u32).collect();
+                            for i in (1..v.len()).rev() {
+                                let j = rng.next_usize_below(i + 1);
+                                v.swap(i, j);
+                            }
+                            v
+                        }
+                        _ => (0..k)
+                            .map(|_| rng.next_usize_below(n_rows.min(64)) as u32)
+                            .collect(),
+                    };
+                    if mode == 0 {
+                        indices.sort_unstable();
+                    }
+                    let ordered_grads: Vec<GradHess> =
+                        indices.iter().map(|&r| source_grads[r as usize]).collect();
+
+                    let mut h_scalar = vec![HistBin::zero(); nb];
+                    let mut c_scalar = vec![0u32; nb];
+                    build_histogram_dense_u8_indexed(
+                        &bins,
+                        &indices,
+                        &ordered_grads,
+                        num_bins,
+                        &mut h_scalar,
+                        &mut c_scalar,
+                        KernelBackend::Scalar,
+                    )
+                    .unwrap();
+                    assert_eq!(c_scalar.iter().copied().sum::<u32>() as usize, k);
+
+                    if avx2_ok {
+                        let mut h_avx2 = vec![HistBin::zero(); nb];
+                        let mut c_avx2 = vec![0u32; nb];
+                        build_histogram_dense_u8_indexed(
+                            &bins,
+                            &indices,
+                            &ordered_grads,
+                            num_bins,
+                            &mut h_avx2,
+                            &mut c_avx2,
+                            KernelBackend::Avx2,
+                        )
+                        .unwrap();
+                        assert_hist_bit_exact(
+                            &h_scalar,
+                            &h_avx2,
+                            &format!("indexed Avx2 vs Scalar nb={num_bins} k={k} mode={mode}"),
+                        );
+                        assert_eq!(c_scalar, c_avx2);
+                    }
+                }
+            }
+        }
+
+        // Verify gather_ordered_grads 1T vs multi-thread parity and earliest OOB detection.
+        #[cfg(not(miri))]
+        let gather_n = 10_000usize;
+        #[cfg(miri)]
+        let gather_n = 64usize;
+
+        let src = make_diverse_grads(gather_n, 0x1122_3344);
+        let idx_ok: Vec<u32> = (0..gather_n).rev().map(|i| i as u32).collect();
+        let pool1 = ThreadPool::new(1).unwrap();
+        let pool4 = ThreadPool::new(if cfg!(miri) { 2 } else { 4 }).unwrap();
+        let mut buf1 = OrderedGradBuf::try_new(gather_n).unwrap();
+        let mut buf4 = OrderedGradBuf::try_new(gather_n).unwrap();
+        let g1 = gather_ordered_grads(&mut buf1, &src, &idx_ok, &pool1)
+            .unwrap()
+            .to_vec();
+        let g4 = gather_ordered_grads(&mut buf4, &src, &idx_ok, &pool4)
+            .unwrap()
+            .to_vec();
+        assert_eq!(g1, g4);
+
+        let mut idx_bad = idx_ok;
+        let bad_early = gather_n / 3;
+        let bad_late = (2 * gather_n) / 3;
+        idx_bad[bad_early] = (gather_n + 5) as u32;
+        idx_bad[bad_late] = (gather_n + 99) as u32;
+        let err1 = gather_ordered_grads(&mut buf1, &src, &idx_bad, &pool1).unwrap_err();
+        let err4 = gather_ordered_grads(&mut buf4, &src, &idx_bad, &pool4).unwrap_err();
+        assert_eq!(err1, err4);
+        assert!(err1.to_string().contains(&format!("{}", gather_n + 5)));
+    }
+
+    // M3-T05
+    #[test]
+    fn sparse_u8_and_u16_contiguous_indexed_and_cancellation_fallback() {
+        #[cfg(not(miri))]
+        const N: usize = 2048;
+        #[cfg(miri)]
+        const N: usize = 128;
+
+        // Well-conditioned gradients for exact <1e-12 subtraction parity; extreme 1e12 outlier
+        // cancellation fallback is explicitly verified in sub-test (c) below.
+        let mut rng = Xoshiro256PlusPlus::from_seed(0x59A5_E001);
+        let grads: Vec<GradHess> = (0..N)
+            .map(|_| GradHess::new((rng.next_f32() - 0.5) * 10.0, rng.next_f32() * 4.0 + 0.1))
+            .collect();
+
+        // Helper: exact dense oracle on `u16` bins.
+        let dense_oracle = |dense_bins: &[u16], nb: usize, indices: &[u32], ograds: &[GradHess]| {
+            let mut h = vec![HistBin::zero(); nb];
+            let mut c = vec![0u32; nb];
+            for (&rid, &gh) in indices.iter().zip(ograds.iter()) {
+                let b = usize::from(dense_bins[rid as usize]);
+                h[b].accumulate(gh);
+                c[b] += 1;
+            }
+            (h, c)
+        };
+
+        let check_hist_close = |got: &[HistBin], exp: &[HistBin], mfb: usize, mfb_cnt: u32| {
+            for b in 0..got.len() {
+                if b == mfb {
+                    if mfb_cnt == 0 {
+                        assert_eq!(got[b].sum_grad.to_bits(), 0.0f64.to_bits());
+                        assert_eq!(got[b].sum_hess.to_bits(), 0.0f64.to_bits());
+                    } else {
+                        let g_tol = 1e-12 * exp[b].sum_grad.abs().max(1.0);
+                        let h_tol = 1e-12 * exp[b].sum_hess.abs().max(1.0);
+                        assert!(
+                            (got[b].sum_grad - exp[b].sum_grad).abs() <= g_tol,
+                            "mfb grad mismatch: got={}, exp={}",
+                            got[b].sum_grad,
+                            exp[b].sum_grad
+                        );
+                        assert!(
+                            (got[b].sum_hess - exp[b].sum_hess).abs() <= h_tol,
+                            "mfb hess mismatch: got={}, exp={}",
+                            got[b].sum_hess,
+                            exp[b].sum_hess
+                        );
+                    }
+                } else {
+                    assert_eq!(got[b].sum_grad.to_bits(), exp[b].sum_grad.to_bits());
+                    assert_eq!(got[b].sum_hess.to_bits(), exp[b].sum_hess.to_bits());
+                }
+            }
+        };
+
+        // 1. SparseU8 (mfb = 3, num_bins = 12, non-mfb only in rows divisible by 37 or in [N/2..N/2+8]).
+        let num_bins_u8 = 12u16;
+        let mfb_u8 = 3u8;
+        let mut dense_u8 = vec![u16::from(mfb_u8); N];
+        let mut r_idx8 = AlignedVec::<u32, 64>::new();
+        let mut b_val8 = AlignedVec::<u8, 64>::new();
+        for (r, slot) in dense_u8.iter_mut().enumerate() {
+            // Keep [10..26] completely empty of non-mfb entries for `lo == hi` test!
+            if (10..26).contains(&r) {
+                continue;
+            }
+            if r % 37 == 0 || (N / 2..N / 2 + 8).contains(&r) {
+                let mut bin = ((r * 5 + 1) % usize::from(num_bins_u8)) as u8;
+                if bin == mfb_u8 {
+                    bin = (bin + 1) % (num_bins_u8 as u8);
+                }
+                *slot = u16::from(bin);
+                r_idx8.try_push(r as u32).unwrap();
+                b_val8.try_push(bin).unwrap();
+            }
+        }
+        let col_u8 =
+            FeatureColumn::try_new_sparse_u8(N, num_bins_u8, r_idx8, b_val8, mfb_u8).unwrap();
+        let meta_u8 = make_meta(num_bins_u8, u16::from(mfb_u8), false);
+
+        // 2. SparseU16 (num_bins = 300 > 256, mfb = 200).
+        let num_bins_u16 = 300u16;
+        let mfb_u16 = 200u16;
+        let mut dense_u16 = vec![mfb_u16; N];
+        let mut r_idx16 = AlignedVec::<u32, 64>::new();
+        let mut b_val16 = AlignedVec::<u16, 64>::new();
+        for (r, slot) in dense_u16.iter_mut().enumerate() {
+            if (10..26).contains(&r) {
+                continue;
+            }
+            if r % 23 == 0 {
+                let mut bin = ((r * 13 + 7) % usize::from(num_bins_u16)) as u16;
+                if bin == mfb_u16 {
+                    bin = 299;
+                }
+                *slot = bin;
+                r_idx16.try_push(r as u32).unwrap();
+                b_val16.try_push(bin).unwrap();
+            }
+        }
+        let col_u16 =
+            FeatureColumn::try_new_sparse_u16(N, num_bins_u16, r_idx16, b_val16, mfb_u16).unwrap();
+        let meta_u16 = make_meta(num_bins_u16, mfb_u16, false);
+
+        let sum_grads = |gs: &[GradHess]| {
+            let mut tot = HistBin::zero();
+            for &g in gs {
+                tot.accumulate(g);
+            }
+            tot
+        };
+
+        for (col, meta, dense) in [
+            (&col_u8, &meta_u8, &dense_u8),
+            (&col_u16, &meta_u16, &dense_u16),
+        ] {
+            let nb = usize::from(meta.num_bins);
+            let mfb = usize::from(meta.most_freq_bin);
+
+            // (a) Contiguous full range + subrange + `lo == hi` range + all-non-mfb (`mfb_count == 0`).
+            for range in [0..N, 10..26, (N / 2)..(N / 2 + 8), 5..5] {
+                let sub_grads = &grads[range.clone()];
+                let leaf_total = sum_grads(sub_grads);
+                let mut h = vec![HistBin::zero(); nb];
+                let mut c = vec![0u32; nb];
+                build_column_histogram_contiguous(
+                    col,
+                    meta,
+                    range.clone(),
+                    sub_grads,
+                    leaf_total,
+                    &mut h,
+                    &mut c,
+                    KernelBackend::Auto,
+                )
+                .unwrap();
+                let idxs: Vec<u32> = range.map(|r| r as u32).collect();
+                let (exp_h, exp_c) = dense_oracle(dense, nb, &idxs, sub_grads);
+                assert_eq!(c, exp_c);
+                check_hist_close(&h, &exp_h, mfb, exp_c[mfb]);
+            }
+
+            // (b) Indexed: (1) `lo == hi`, (2) galloping `m*16 < k`, (3) two-pointer `m*16 >= k`,
+            //     (4) unsorted shuffled, (5) sorted bagged duplicates, (6) all-non-mfb (`mfb_count == 0`).
+            let lo_eq_hi: Vec<u32> = (10..26).map(|r| r as u32).collect();
+            let full_sorted: Vec<u32> = (0..N as u32).collect();
+            let dense_sub: Vec<u32> = (0..N as u32)
+                .filter(|r| r % 23 == 0 || r % 37 == 0)
+                .collect();
+            let mut shuffled: Vec<u32> = (0..N as u32).step_by(3).collect();
+            shuffled.reverse();
+            let mut bagged: Vec<u32> = vec![0, 0, 10, 23, 23, 37, 37, 37, (N - 1) as u32];
+            bagged.sort_unstable();
+            let all_non_mfb: Vec<u32> = (N / 2..N / 2 + 8).map(|r| r as u32).collect();
+
+            for (case_name, idxs, known_sorted) in [
+                ("lo==hi", lo_eq_hi, Some(true)),
+                ("gallop", full_sorted, Some(true)),
+                ("two_ptr", dense_sub, None),
+                ("unsorted", shuffled, None),
+                ("bagged_sorted", bagged, Some(true)),
+                ("all_non_mfb", all_non_mfb, Some(true)),
+            ] {
+                let ograds: Vec<GradHess> = idxs.iter().map(|&r| grads[r as usize]).collect();
+                let leaf_total = sum_grads(&ograds);
+                let mut h = vec![HistBin::zero(); nb];
+                let mut c = vec![0u32; nb];
+                build_column_histogram_indexed(
+                    col,
+                    meta,
+                    &idxs,
+                    &ograds,
+                    known_sorted,
+                    leaf_total,
+                    &mut h,
+                    &mut c,
+                    KernelBackend::Auto,
+                )
+                .unwrap();
+                let (exp_h, exp_c) = dense_oracle(dense, nb, &idxs, &ograds);
+                assert_eq!(c, exp_c, "count mismatch on sparse case {case_name}");
+                check_hist_close(&h, &exp_h, mfb, exp_c[mfb]);
+            }
+        }
+
+        // (c) Sparse `most_freq_bin` cancellation fallback: non-mfb row has weight `1e12`,
+        //     mfb rows have weight `1.0` -> triggers exact recomputation over omitted mfb rows!
+        let mut extreme_grads = vec![GradHess::new(1.5, 1.0); N];
+        extreme_grads[0] = GradHess::new(1e12, 1e12);
+        let leaf_total = sum_grads(&extreme_grads);
+        let nb = usize::from(num_bins_u8);
+        let mfb = usize::from(mfb_u8);
+
+        let mut h_contig = vec![HistBin::zero(); nb];
+        let mut c_contig = vec![0u32; nb];
+        build_histogram_sparse_contiguous(
+            &col_u8,
+            num_bins_u8,
+            0..N,
+            &extreme_grads,
+            leaf_total,
+            &mut h_contig,
+            &mut c_contig,
+        )
+        .unwrap();
+
+        let all_idx: Vec<u32> = (0..N as u32).collect();
+        let mut h_idx = vec![HistBin::zero(); nb];
+        let mut c_idx = vec![0u32; nb];
+        build_histogram_sparse_indexed(
+            &col_u8,
+            num_bins_u8,
+            &all_idx,
+            &extreme_grads,
+            Some(true),
+            leaf_total,
+            &mut h_idx,
+            &mut c_idx,
+        )
+        .unwrap();
+
+        let (exp_h, exp_c) = dense_oracle(&dense_u8, nb, &all_idx, &extreme_grads);
+        assert_eq!(c_contig, exp_c);
+        assert_eq!(c_idx, exp_c);
+        // Exact recomputation recovers full precision (0 ULP vs direct dense sum)!
+        assert_eq!(
+            h_contig[mfb].sum_grad.to_bits(),
+            exp_h[mfb].sum_grad.to_bits()
+        );
+        assert_eq!(
+            h_contig[mfb].sum_hess.to_bits(),
+            exp_h[mfb].sum_hess.to_bits()
+        );
+        assert_eq!(h_idx[mfb].sum_grad.to_bits(), exp_h[mfb].sum_grad.to_bits());
+        assert_eq!(h_idx[mfb].sum_hess.to_bits(), exp_h[mfb].sum_hess.to_bits());
+
+        // (d) Unified dispatcher for Trivial column (both empty slice and 1-bin slice).
+        let triv_col = FeatureColumn::try_new_trivial(N).unwrap();
+        let triv_meta = make_meta(1, 0, false);
+        build_column_histogram_contiguous(
+            &triv_col,
+            &triv_meta,
+            0..N,
+            &grads,
+            sum_grads(&grads),
+            &mut [],
+            &mut [],
+            KernelBackend::Auto,
+        )
+        .unwrap();
+        let mut th = [HistBin::zero(); 1];
+        let mut tc = [0u32; 1];
+        build_column_histogram_indexed(
+            &triv_col,
+            &triv_meta,
+            &[0, 5, 9],
+            &grads[0..3],
+            Some(true),
+            sum_grads(&grads[0..3]),
+            &mut th,
+            &mut tc,
+            KernelBackend::Auto,
+        )
+        .unwrap();
+        assert_eq!(tc[0], 3);
+        assert_eq!(th[0], sum_grads(&grads[0..3]));
+    }
+
+    // M3-T06
+    #[test]
+    fn oob_indices_and_corrupted_bins_rejected_in_scalar_and_avx2() {
+        let mut backends = vec![KernelBackend::Scalar];
+        if is_avx2_available() {
+            backends.push(KernelBackend::Avx2);
+        }
+
+        for backend in backends {
+            // Test both Case B (small leaf, n=11) and Case A (4-buffer fast path, n=261),
+            // placing corruption in a 4-row chunk AND in the 0..3 tail.
+            for (n, bad_pos) in [(11usize, 5usize), (11, 10), (261, 100), (261, 260)] {
+                let mut bins = vec![0u8; n];
+                bins[bad_pos] = 17; // >= num_bins (17)
+                let grads = vec![GradHess::new(1.0, 1.0); n];
+                let mut h = vec![HistBin::zero(); 17];
+                let mut c = vec![0u32; 17];
+
+                assert!(matches!(
+                    build_histogram_dense_u8_contiguous(&bins, &grads, 17, &mut h, &mut c, backend),
+                    Err(ArborError::InvalidData { .. })
+                ));
+
+                // Corrupted bin on indexed path.
+                let idxs: Vec<u32> = (0..n as u32).collect();
+                assert!(matches!(
+                    build_histogram_dense_u8_indexed(
+                        &bins, &idxs, &grads, 17, &mut h, &mut c, backend
+                    ),
+                    Err(ArborError::InvalidData { .. })
+                ));
+
+                // Out-of-bounds row index on indexed path.
+                let valid_bins = vec![1u8; n];
+                let mut bad_idxs: Vec<u32> = (0..n as u32).collect();
+                bad_idxs[bad_pos] = n as u32;
+                assert!(matches!(
+                    build_histogram_dense_u8_indexed(
+                        &valid_bins,
+                        &bad_idxs,
+                        &grads,
+                        17,
+                        &mut h,
+                        &mut c,
+                        backend
+                    ),
+                    Err(ArborError::InvalidData { .. })
+                ));
+            }
+        }
+
+        // Sparse OOB index rejection (both sorted and unsorted).
+        let col = FeatureColumn::try_new_sparse_u8(10, 8, AlignedVec::new(), AlignedVec::new(), 0)
+            .unwrap();
+        let grads = vec![GradHess::new(1.0, 1.0); 3];
+        let mut h = vec![HistBin::zero(); 8];
+        let mut c = vec![0u32; 8];
+        assert!(matches!(
+            build_histogram_sparse_indexed(
+                &col,
+                8,
+                &[0, 5, 10],
+                &grads,
+                Some(true),
+                HistBin::zero(),
+                &mut h,
+                &mut c,
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            build_histogram_sparse_indexed(
+                &col,
+                8,
+                &[5, 10, 0],
+                &grads,
+                None,
+                HistBin::zero(),
+                &mut h,
+                &mut c,
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+    }
+
+    // M3-T07
+    #[test]
+    fn merge_and_subtract_scalar_vs_avx2_zero_ulp_parity() {
+        let avx2_ok = is_avx2_available();
+
+        #[cfg(not(miri))]
+        let lengths = [0usize, 1, 2, 3, 7, 8, 9, 15, 16, 17, 255, 256, 1031];
+        #[cfg(miri)]
+        let lengths = [0usize, 1, 2, 3, 7, 8, 9, 15, 16, 17];
+
+        for len in lengths {
+            let mut rng = Xoshiro256PlusPlus::from_seed(0xABCD_0000 ^ (len as u64));
+            let mut parent_h = Vec::with_capacity(len);
+            let mut built_h = Vec::with_capacity(len);
+            let mut parent_c = Vec::with_capacity(len);
+            let mut built_c = Vec::with_capacity(len);
+
+            for i in 0..len {
+                let bc = rng.next_usize_below(50) as u32;
+                let extra = if i % 5 == 0 {
+                    0
+                } else {
+                    1 + rng.next_usize_below(50) as u32
+                };
+                let bh = HistBin {
+                    sum_grad: (rng.next_f64() - 0.5) * 20.0,
+                    sum_hess: (bc as f64) * 1.25 + 0.1,
+                };
+                let rh = HistBin {
+                    sum_grad: (rng.next_f64() - 0.5) * 20.0,
+                    sum_hess: (extra as f64) * 1.25 + if extra > 0 { 0.1 } else { 0.0 },
+                };
+                let mut ph = bh;
+                ph.add_assign(rh);
+                parent_h.push(ph);
+                built_h.push(bh);
+                parent_c.push(bc + extra);
+                built_c.push(bc);
+            }
+
+            // 1. merge_histograms parity
+            let mut m_hs = parent_h.clone();
+            let mut m_cs = parent_c.clone();
+            merge_histograms(
+                &mut m_hs,
+                &mut m_cs,
+                &built_h,
+                &built_c,
+                KernelBackend::Scalar,
+            )
+            .unwrap();
+
+            if avx2_ok {
+                let mut m_ha = parent_h.clone();
+                let mut m_ca = parent_c.clone();
+                merge_histograms(
+                    &mut m_ha,
+                    &mut m_ca,
+                    &built_h,
+                    &built_c,
+                    KernelBackend::Avx2,
+                )
+                .unwrap();
+                assert_hist_bit_exact(&m_hs, &m_ha, &format!("merge len={len}"));
+                assert_eq!(m_cs, m_ca);
+            }
+
+            // 2. out-of-place subtract_histograms parity
+            let mut d_hs = vec![
+                HistBin {
+                    sum_grad: 9.0,
+                    sum_hess: 9.0
+                };
+                len
+            ];
+            let mut d_cs = vec![99u32; len];
+            let st_s = subtract_histograms(
+                &parent_h,
+                &parent_c,
+                &built_h,
+                &built_c,
+                &mut d_hs,
+                &mut d_cs,
+                KernelBackend::Scalar,
+            )
+            .unwrap();
+
+            // 3. in-place subtract_histograms_in_place matches out-of-place bit-for-bit
+            let mut ip_hs = parent_h.clone();
+            let mut ip_cs = parent_c.clone();
+            let st_ips = subtract_histograms_in_place(
+                &mut ip_hs,
+                &mut ip_cs,
+                &built_h,
+                &built_c,
+                KernelBackend::Scalar,
+            )
+            .unwrap();
+            assert_eq!(st_s, st_ips);
+            assert_hist_bit_exact(&d_hs, &ip_hs, &format!("scalar oop vs ip len={len}"));
+            assert_eq!(d_cs, ip_cs);
+
+            if avx2_ok {
+                let mut d_ha = vec![
+                    HistBin {
+                        sum_grad: -9.0,
+                        sum_hess: -9.0
+                    };
+                    len
+                ];
+                let mut d_ca = vec![88u32; len];
+                let st_a = subtract_histograms(
+                    &parent_h,
+                    &parent_c,
+                    &built_h,
+                    &built_c,
+                    &mut d_ha,
+                    &mut d_ca,
+                    KernelBackend::Avx2,
+                )
+                .unwrap();
+                assert_eq!(st_s, st_a);
+                assert_hist_bit_exact(&d_hs, &d_ha, &format!("subtract oop len={len}"));
+                assert_eq!(d_cs, d_ca);
+
+                let mut ip_ha = parent_h.clone();
+                let mut ip_ca = parent_c.clone();
+                let st_ipa = subtract_histograms_in_place(
+                    &mut ip_ha,
+                    &mut ip_ca,
+                    &built_h,
+                    &built_c,
+                    KernelBackend::Avx2,
+                )
+                .unwrap();
+                assert_eq!(st_s, st_ipa);
+                assert_hist_bit_exact(&d_hs, &ip_ha, &format!("subtract ip len={len}"));
+                assert_eq!(d_cs, ip_ca);
+            }
+        }
+
+        // Verify count overflow (merge) and count underflow (subtract) rejected cleanly on both backends.
+        let mut backends = vec![KernelBackend::Scalar];
+        if avx2_ok {
+            backends.push(KernelBackend::Avx2);
+        }
+        for backend in backends {
+            for bad_idx in [3usize, 10usize] {
+                let len = 11usize;
+                let mut dst_h = vec![HistBin::zero(); len];
+                let mut dst_c = vec![0u32; len];
+                dst_c[bad_idx] = u32::MAX;
+                let src_h = vec![HistBin::zero(); len];
+                let mut src_c = vec![0u32; len];
+                src_c[bad_idx] = 1;
+                assert!(matches!(
+                    merge_histograms(&mut dst_h, &mut dst_c, &src_h, &src_c, backend),
+                    Err(ArborError::InvalidData { .. })
+                ));
+
+                let mut pc = vec![5u32; len];
+                let mut bc = vec![5u32; len];
+                pc[bad_idx] = 4;
+                bc[bad_idx] = 5;
+                let ph = vec![HistBin::zero(); len];
+                let bh = vec![HistBin::zero(); len];
+                let mut dh = vec![HistBin::zero(); len];
+                let mut dc = vec![0u32; len];
+                assert!(matches!(
+                    subtract_histograms(&ph, &pc, &bh, &bc, &mut dh, &mut dc, backend),
+                    Err(ArborError::InvalidData { .. })
+                ));
+                let mut ph_ip = ph;
+                assert!(matches!(
+                    subtract_histograms_in_place(&mut ph_ip, &mut pc, &bh, &bc, backend),
+                    Err(ArborError::InvalidData { .. })
+                ));
+            }
+        }
+    }
+
+    // M3-T08
+    #[test]
+    fn subtract_eliminates_empty_bin_ulp_ghosts_to_exact_zero() {
+        let mut backends = vec![KernelBackend::Scalar];
+        if is_avx2_available() {
+            backends.push(KernelBackend::Avx2);
+        }
+
+        // Include both paired bins (indices 0, 1) and odd tail bin (index 2).
+        let parent_h = [
+            HistBin {
+                sum_grad: 10.0 + 1e-13,
+                sum_hess: 50.0 - 1e-13,
+            },
+            HistBin {
+                sum_grad: -3.0,
+                sum_hess: 20.0,
+            },
+            HistBin {
+                sum_grad: -7.0 - 1e-13,
+                sum_hess: 50.0 + 1e-13,
+            },
+        ];
+        let parent_c = [50u32, 20, 50];
+        let built_h = [
+            HistBin {
+                sum_grad: 10.0,
+                sum_hess: 50.0,
+            },
+            HistBin {
+                sum_grad: -1.0,
+                sum_hess: 10.0,
+            },
+            HistBin {
+                sum_grad: -7.0,
+                sum_hess: 50.0,
+            },
+        ];
+        let built_c = [50u32, 10, 50];
+
+        for backend in backends {
+            let mut dst_h = [HistBin {
+                sum_grad: 1.0,
+                sum_hess: 1.0,
+            }; 3];
+            let mut dst_c = [1u32; 3];
+            let st = subtract_histograms(
+                &parent_h, &parent_c, &built_h, &built_c, &mut dst_h, &mut dst_c, backend,
+            )
+            .unwrap();
+            assert_eq!(st, SubtractionStatus::Exact);
+            assert_eq!(dst_c, [0, 10, 0]);
+            for empty_bin in [0usize, 2] {
+                assert_eq!(dst_h[empty_bin].sum_grad.to_bits(), 0.0f64.to_bits());
+                assert_eq!(dst_h[empty_bin].sum_hess.to_bits(), 0.0f64.to_bits());
+            }
+
+            let mut ip_h = parent_h;
+            let mut ip_c = parent_c;
+            let st_ip =
+                subtract_histograms_in_place(&mut ip_h, &mut ip_c, &built_h, &built_c, backend)
+                    .unwrap();
+            assert_eq!(st_ip, SubtractionStatus::Exact);
+            assert_eq!(ip_c, [0, 10, 0]);
+            for empty_bin in [0usize, 2] {
+                assert_eq!(ip_h[empty_bin].sum_grad.to_bits(), 0.0f64.to_bits());
+                assert_eq!(ip_h[empty_bin].sum_hess.to_bits(), 0.0f64.to_bits());
+            }
+        }
+    }
+
+    // M3-T09
+    #[test]
+    fn cancellation_guard_trigger_matrix_and_zero_mean_safety() {
+        let mut backends = vec![KernelBackend::Scalar];
+        if is_avx2_available() {
+            backends.push(KernelBackend::Avx2);
+        }
+
+        struct CancelCase {
+            name: &'static str,
+            ph: [HistBin; 3],
+            pc: [u32; 3],
+            bh: [HistBin; 3],
+            bc: [u32; 3],
+            expected: SubtractionStatus,
+        }
+
+        let cases = [
+            // (a) Negative dh < 0.0 on non-empty bin (dc > 0) -> NeedsRecompute
+            CancelCase {
+                name: "negative_hess",
+                ph: [
+                    HistBin {
+                        sum_grad: 1.0,
+                        sum_hess: 10.0,
+                    },
+                    HistBin {
+                        sum_grad: 0.0,
+                        sum_hess: 5.0,
+                    },
+                    HistBin {
+                        sum_grad: 2.0,
+                        sum_hess: 20.0,
+                    },
+                ],
+                pc: [10, 10, 10],
+                bh: [
+                    HistBin {
+                        sum_grad: 0.5,
+                        sum_hess: 10.001,
+                    },
+                    HistBin {
+                        sum_grad: 0.0,
+                        sum_hess: 2.0,
+                    },
+                    HistBin {
+                        sum_grad: 1.0,
+                        sum_hess: 10.0,
+                    },
+                ],
+                bc: [5, 5, 5],
+                expected: SubtractionStatus::NeedsRecompute,
+            },
+            // (b) 10 rows with weight 1e12 in built vs 100 rows with weight 1.0 in sub -> H_P / dh > 2^20
+            CancelCase {
+                name: "hess_cancellation_2p20",
+                ph: [
+                    HistBin {
+                        sum_grad: 5.0,
+                        sum_hess: 50.0,
+                    },
+                    HistBin {
+                        sum_grad: 0.0,
+                        sum_hess: 10.0 * 1e12 + 100.0,
+                    },
+                    HistBin {
+                        sum_grad: 1.0,
+                        sum_hess: 10.0,
+                    },
+                ],
+                pc: [50, 110, 10],
+                bh: [
+                    HistBin {
+                        sum_grad: 2.0,
+                        sum_hess: 25.0,
+                    },
+                    HistBin {
+                        sum_grad: 0.0,
+                        sum_hess: 10.0 * 1e12,
+                    },
+                    HistBin {
+                        sum_grad: 0.5,
+                        sum_hess: 5.0,
+                    },
+                ],
+                bc: [25, 10, 5],
+                expected: SubtractionStatus::NeedsRecompute,
+            },
+            // (c) Uniform weights 1.0 with built outlier gradient 1e12 vs sub gradient 1.0 (in odd tail!)
+            CancelCase {
+                name: "outlier_grad_cancellation_tail",
+                ph: [
+                    HistBin {
+                        sum_grad: 2.0,
+                        sum_hess: 20.0,
+                    },
+                    HistBin {
+                        sum_grad: 3.0,
+                        sum_hess: 30.0,
+                    },
+                    HistBin {
+                        sum_grad: 1e12 + 1.0,
+                        sum_hess: 100.0,
+                    },
+                ],
+                pc: [20, 30, 100],
+                bh: [
+                    HistBin {
+                        sum_grad: 1.0,
+                        sum_hess: 10.0,
+                    },
+                    HistBin {
+                        sum_grad: 1.5,
+                        sum_hess: 15.0,
+                    },
+                    HistBin {
+                        sum_grad: 1e12,
+                        sum_hess: 50.0,
+                    },
+                ],
+                bc: [10, 15, 50],
+                expected: SubtractionStatus::NeedsRecompute,
+            },
+            // (d) Normal zero-mean balanced bin (G_B = 5.0, dg = 0.0, dh = 25.0) + zero-weight bin -> Exact!
+            CancelCase {
+                name: "zero_mean_balanced_and_zero_weight",
+                ph: [
+                    HistBin {
+                        sum_grad: 5.0,
+                        sum_hess: 50.0,
+                    },
+                    HistBin {
+                        sum_grad: 0.0,
+                        sum_hess: 0.0,
+                    },
+                    HistBin {
+                        sum_grad: -10.0,
+                        sum_hess: 40.0,
+                    },
+                ],
+                pc: [50, 10, 40],
+                bh: [
+                    HistBin {
+                        sum_grad: 5.0,
+                        sum_hess: 25.0,
+                    },
+                    HistBin {
+                        sum_grad: 0.0,
+                        sum_hess: 0.0,
+                    },
+                    HistBin {
+                        sum_grad: -10.0,
+                        sum_hess: 20.0,
+                    },
+                ],
+                bc: [25, 5, 20],
+                expected: SubtractionStatus::Exact,
+            },
+        ];
+
+        for c in &cases {
+            for &backend in &backends {
+                let mut dh = [HistBin::zero(); 3];
+                let mut dc = [0u32; 3];
+                let got =
+                    subtract_histograms(&c.ph, &c.pc, &c.bh, &c.bc, &mut dh, &mut dc, backend)
+                        .unwrap();
+                assert_eq!(
+                    got, c.expected,
+                    "oop mismatch on case {} ({backend:?})",
+                    c.name
+                );
+
+                let mut ip_h = c.ph;
+                let mut ip_c = c.pc;
+                let got_ip =
+                    subtract_histograms_in_place(&mut ip_h, &mut ip_c, &c.bh, &c.bc, backend)
+                        .unwrap();
+                assert_eq!(
+                    got_ip, c.expected,
+                    "ip mismatch on case {} ({backend:?})",
+                    c.name
+                );
+                assert_hist_bit_exact(&dh, &ip_h, c.name);
+                assert_eq!(dc, ip_c);
+            }
+        }
+    }
+}
