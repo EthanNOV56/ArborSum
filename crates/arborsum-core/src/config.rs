@@ -590,6 +590,12 @@ impl BoostingConfig {
             }
         }
         if let Some(ic) = &self.interaction_constraints {
+            if ic.is_empty() {
+                return Err(invalid_config(
+                    "interaction_constraints",
+                    "must contain at least one group when Some; use None for unconstrained",
+                ));
+            }
             for (idx, group) in ic.iter().enumerate() {
                 if group.is_empty() {
                     return Err(invalid_config(
@@ -1260,6 +1266,14 @@ mod tests {
             ..BoostingConfig::default()
         };
         assert_invalid_field(bad_ic.validate(), "interaction_constraints");
+
+        // F2-1A: `Some(vec![])` (zero groups) is rejected rather than silently building
+        // single-feature paths.
+        let empty_ic = BoostingConfig {
+            interaction_constraints: Some(Vec::new()),
+            ..BoostingConfig::default()
+        };
+        assert_invalid_field(empty_ic.validate(), "interaction_constraints");
 
         // Early stopping rounds: must be >= 1 when Some.
         assert!(

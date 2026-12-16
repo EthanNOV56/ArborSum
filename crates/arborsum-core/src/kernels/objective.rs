@@ -3315,7 +3315,11 @@ fn compute_lambdarank_single_query(
             .then_with(|| a.cmp(&b))
     });
 
-    for r_a in 0..m {
+    // Truncate the outer rank loop at `ndcg_cut` (LightGBM `rank_objective.hpp:209`, XGBoost
+    // `topk`): only pairs with at least one document inside the top-K receive lambdas, while both
+    // ranks keep the full untruncated discount `1 / log2(r + 2)`.
+    let outer_limit = m.min(ndcg_cut);
+    for r_a in 0..outer_limit {
         let a = order[r_a] as usize;
         let y_a = q_targets[a] as u32;
         let d_a = discounts[r_a];
@@ -5656,7 +5660,7 @@ mod tests {
                         .then_with(|| a.cmp(&b))
                 });
                 let w_q = w_opt.map_or(1.0, |ws| f64::from(ws[offset]));
-                for ra in 0..m {
+                for ra in 0..m.min(ndcg_cut) {
                     let a = order[ra];
                     let ya = qt[a] as u32;
                     for (rb, &b) in order.iter().enumerate().take(m).skip(ra + 1) {
@@ -5985,6 +5989,104 @@ mod tests {
                 }
                 assert!((loss1 - lossn).abs() <= 1e-12);
             }
+        }
+    }
+
+    // F1-1A regression: LambdaRank outer pair loop is truncated at `ndcg_truncation` (top-K).
+    #[test]
+    fn f1_1a_lambdarank_truncates_outer_pairs_at_ndcg_k() {
+        let pool = ThreadPool::new(1).unwrap();
+        // Scores strictly descending => rank r == local index r.
+        let scores = [5.0_f64, 4.0, 3.0, 2.0, 1.0, 0.0];
+        // Top-2 docs have relevance 2. Doc 2 and doc 5 (relevance 2, ranked >= K) only form
+        // differing-relevance pairs with docs 3 and 4, which are ALSO ranked >= K.
+        let targets = [2.0_f32, 2.0, 2.0, 0.0, 1.0, 2.0];
+        let groups = [6u32];
+        let k = 2u32;
+
+        let mut gh_k = [GradHess::default(); 6];
+        compute_lambdarank_gradients(&scores, &targets, None, &groups, k, &mut gh_k, &pool)
+            .unwrap();
+        for idx in [2usize, 5] {
+            assert_eq!(
+                gh_k[idx].grad.to_bits(),
+                0.0_f32.to_bits(),
+                "doc {idx} grad"
+            );
+            assert_eq!(
+                gh_k[idx].hess.to_bits(),
+                0.0_f32.to_bits(),
+                "doc {idx} hess"
+            );
+        }
+        // Docs 3 and 4 still pair with the top-K docs.
+        assert!(gh_k[3].grad > 0.0 && gh_k[3].hess > 0.0);
+        assert!(gh_k[4].grad > 0.0 && gh_k[4].hess > 0.0);
+        assert!(gh_k[0].grad < 0.0 && gh_k[1].grad < 0.0);
+
+        // Untruncated K = m: pairs below rank 2 now contribute, so doc 2 gets a nonzero lambda.
+        let mut gh_full = [GradHess::default(); 6];
+        compute_lambdarank_gradients(&scores, &targets, None, &groups, 6, &mut gh_full, &pool)
+            .unwrap();
+        assert!(gh_full[2].grad < 0.0 && gh_full[2].hess > 0.0);
+
+        // Finite-difference exactness against the truncated pair potential
+        // Phi(s) = sum_{r_a < K, r_b > r_a, y differ} dNDCG * ln(1 + exp(-(s_h - s_l))).
+        let m = scores.len();
+        let (idcg, _, _) = lambdarank_query_idcg_and_range(&targets, k as usize);
+        let inv_idcg = 1.0 / idcg;
+        let potential = |s: &[f64]| -> f64 {
+            let mut total = 0.0_f64;
+            for ra in 0..m.min(k as usize) {
+                let ya = targets[ra] as u32;
+                for (rb, &yb_f) in targets.iter().enumerate().skip(ra + 1) {
+                    let yb = yb_f as u32;
+                    if ya == yb {
+                        continue;
+                    }
+                    let (h, l, yh, yl) = if ya > yb {
+                        (ra, rb, ya, yb)
+                    } else {
+                        (rb, ra, yb, ya)
+                    };
+                    let d_ndcg = (lambdarank_gain_f64(yh) - lambdarank_gain_f64(yl))
+                        * (lambdarank_discount_f64(ra) - lambdarank_discount_f64(rb)).abs()
+                        * inv_idcg;
+                    let ds = LAMBDARANK_SIGMA * (s[h] - s[l]);
+                    let pair_loss = if ds >= 0.0 {
+                        (-ds).exp().ln_1p()
+                    } else {
+                        -ds + ds.exp().ln_1p()
+                    };
+                    total += d_ndcg * pair_loss;
+                }
+            }
+            total
+        };
+        let eps_g = 1e-6_f64;
+        let eps_h = 2e-4_f64;
+        for i in 0..m {
+            let mut sp = scores;
+            let mut sm = scores;
+            sp[i] += eps_g;
+            sm[i] -= eps_g;
+            let fd_g = (potential(&sp) - potential(&sm)) / (2.0 * eps_g);
+            let mut shp = scores;
+            let mut shm = scores;
+            shp[i] += eps_h;
+            shm[i] -= eps_h;
+            let fd_h =
+                (potential(&shp) - 2.0 * potential(&scores) + potential(&shm)) / (eps_h * eps_h);
+            assert!(
+                (f64::from(gh_k[i].grad) - fd_g).abs() < 1e-6,
+                "truncated grad FD mismatch i={i}: got {}, fd={fd_g}",
+                gh_k[i].grad
+            );
+            assert!(
+                (0.5 * f64::from(gh_k[i].hess) - fd_h).abs() < 1e-5,
+                "truncated hess FD mismatch i={i}: 0.5*hess={}, fd={fd_h}",
+                0.5 * f64::from(gh_k[i].hess)
+            );
         }
     }
 }
