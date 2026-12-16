@@ -20,13 +20,14 @@
 use std::fmt::Write as _;
 use std::hint::black_box;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use arborsum_core::{
     AlignedVec, ArborError, ArenaSpec, CachePadded, CpuTopology, DEFAULT_SPIN_ITERS, GradHess,
-    HistBin, OrderedGradBuf, ParallelMode, ParallelismConfig, PerThreadScratch, Result, SplitMix64,
-    ThreadPool, TrainingScratchArena,
+    HistBin, OrderedGradBuf, ParallelMode, ParallelismConfig, Result, SplitMix64, ThreadPool,
+    TrainingScratchArena,
 };
 use serde::{Deserialize, Serialize};
 
@@ -748,22 +749,38 @@ impl LeafReference {
     fn expected_timed_checksum(&self, timed_iters: usize) -> u64 {
         let mut acc = 0u64;
         for iter in 0..timed_iters {
-            for (f, hist) in self.hists.iter().enumerate() {
-                let probe_idx = (f.wrapping_add(iter)) & (M1_NUM_BINS - 1);
-                acc = acc.wrapping_add(mix_probe_tag(f, iter, hist[probe_idx]));
+            let f = iter & (M1_NUM_FEATURES - 1);
+            let b = iter & (M1_NUM_BINS - 1);
+            if let Some(hist) = self.hists.get(f) {
+                acc = acc.wrapping_add(mix_probe_tag(f, iter, hist[b]));
             }
         }
         acc
     }
 }
 
-/// Per-thread 64-byte aligned L1d-resident histogram workspace stored inside [`PerThreadScratch`].
-struct ThreadLeafScratch {
-    hist: AlignedVec<HistBin, 64>,
-    checksum_acc: u64,
-    verify_mask: u64,
-    verify_max_err: f64,
-    verify_conservation_err: f64,
+/// Shared 256 KiB (`64` features x `256` bins) 64-byte aligned leaf histogram store with
+/// 128-byte isolated mutex headers to eliminate lock-word false sharing across features.
+type FeatureHistStore = Vec<CachePadded<Mutex<AlignedVec<HistBin, 64>>>>;
+
+fn allocate_feature_hists() -> Result<FeatureHistStore> {
+    let mut store = Vec::with_capacity(M1_NUM_FEATURES);
+    for _ in 0..M1_NUM_FEATURES {
+        let buf = AlignedVec::<HistBin, 64>::try_zeroed(M1_NUM_BINS)?;
+        store.push(CachePadded::new(Mutex::new(buf)));
+    }
+    Ok(store)
+}
+
+fn zero_feature_hists(store: &mut FeatureHistStore) -> Result<()> {
+    for (f, slot) in store.iter_mut().enumerate() {
+        let hist = slot.get_mut().map_err(|_| ArborError::InvalidData {
+            context: "zero_feature_hists",
+            reason: format!("feature {f} histogram mutex poisoned"),
+        })?;
+        hist.zero_fill();
+    }
+    Ok(())
 }
 
 #[inline]
@@ -789,118 +806,122 @@ fn mix_probe_tag(feature: usize, iter: usize, bin: HistBin) -> u64 {
 }
 
 #[inline]
-fn balanced_feature_range(tid: usize, num_threads: usize) -> Range<usize> {
-    let active = num_threads.min(M1_NUM_FEATURES);
-    if tid >= active {
-        return 0..0;
-    }
-    let base = M1_NUM_FEATURES / active;
-    let rem = M1_NUM_FEATURES % active;
-    let start = tid * base + tid.min(rem);
-    let end = start + base + usize::from(tid < rem);
-    start..end
-}
-
-#[inline]
-fn process_feature_range(
+fn build_feature_range(
     feat_range: Range<usize>,
     bins: &[u8],
     gh: &[GradHess],
     nrows: usize,
-    iter: usize,
-    local: &mut ThreadLeafScratch,
+    feature_hists: &FeatureHistStore,
+    lock_error: &AtomicBool,
 ) {
     for f in feat_range {
         let col_start = f * nrows;
-        let Some(col) = bins.get(col_start..col_start + nrows) else {
+        let (Some(col), Some(slot_lock)) =
+            (bins.get(col_start..col_start + nrows), feature_hists.get(f))
+        else {
+            lock_error.store(true, Ordering::Relaxed);
             continue;
         };
-        local.hist.zero_fill();
-        let Ok(hist_arr) = <&mut [HistBin; M1_NUM_BINS]>::try_from(local.hist.as_mut_slice())
-        else {
+        let Ok(mut guard) = slot_lock.try_lock() else {
+            lock_error.store(true, Ordering::Relaxed);
+            continue;
+        };
+        guard.zero_fill();
+        let Ok(hist_arr) = <&mut [HistBin; M1_NUM_BINS]>::try_from(guard.as_mut_slice()) else {
+            lock_error.store(true, Ordering::Relaxed);
             continue;
         };
         accumulate_feature_bins(col, gh, hist_arr);
-        let probe_idx = (f.wrapping_add(iter)) & (M1_NUM_BINS - 1);
-        let probe = hist_arr[probe_idx];
-        local.checksum_acc = local
-            .checksum_acc
-            .wrapping_add(mix_probe_tag(f, iter, probe));
     }
 }
 
-fn verify_feature_range(
-    feat_range: Range<usize>,
+fn dispatch_leaf_pass(
+    is_dynamic: bool,
+    pool: &ThreadPool,
+    bins: &[u8],
+    gh: &[GradHess],
+    nrows: usize,
+    feature_hists: &FeatureHistStore,
+    lock_error: &AtomicBool,
+) {
+    if is_dynamic {
+        pool.for_each_dynamic(M1_NUM_FEATURES, 1, |_tid, range| {
+            build_feature_range(range, bins, gh, nrows, feature_hists, lock_error);
+        });
+    } else {
+        pool.for_each_range(M1_NUM_FEATURES, 1, |range| {
+            build_feature_range(range, bins, gh, nrows, feature_hists, lock_error);
+        });
+    }
+}
+
+fn verify_materialized_hists(
+    bench_name: &str,
     data: &LeafBenchData,
     reference: &LeafReference,
-    local: &mut ThreadLeafScratch,
-) {
-    let bins = data.bins.as_slice();
-    let gh = data.gh.as_slice();
-    let nrows = data.nrows;
-    let ref_hists = reference.hists.as_slice();
+    feature_hists: &mut FeatureHistStore,
+) -> Result<f64> {
+    if feature_hists.len() != M1_NUM_FEATURES {
+        return Err(ArborError::InvalidData {
+            context: "verify_materialized_hists",
+            reason: format!(
+                "{bench_name}: expected {M1_NUM_FEATURES} feature slots, got {}",
+                feature_hists.len()
+            ),
+        });
+    }
 
-    for f in feat_range {
-        let col_start = f * nrows;
-        let (Some(col), Some(expected_hist)) =
-            (bins.get(col_start..col_start + nrows), ref_hists.get(f))
-        else {
-            continue;
-        };
-        local.hist.zero_fill();
-        let Ok(hist_arr) = <&mut [HistBin; M1_NUM_BINS]>::try_from(local.hist.as_mut_slice())
-        else {
-            continue;
-        };
-        accumulate_feature_bins(col, gh, hist_arr);
+    let mut max_ref_err = 0.0f64;
+    let mut max_conservation_err = 0.0f64;
+
+    for (f, (slot, expected_hist)) in feature_hists
+        .iter_mut()
+        .zip(reference.hists.iter())
+        .enumerate()
+    {
+        let hist = slot.get_mut().map_err(|_| ArborError::InvalidData {
+            context: "verify_materialized_hists",
+            reason: format!("{bench_name}: feature {f} histogram mutex poisoned"),
+        })?;
+        let slice = hist.as_slice();
+        if slice.len() != M1_NUM_BINS {
+            return Err(ArborError::InvalidData {
+                context: "verify_materialized_hists",
+                reason: format!(
+                    "{bench_name}: feature {f} expected {M1_NUM_BINS} bins, got {}",
+                    slice.len()
+                ),
+            });
+        }
 
         let mut sg = 0.0f64;
         let mut sh = 0.0f64;
-        for (obs, exp) in hist_arr.iter().zip(expected_hist.iter()) {
+        for (obs, exp) in slice.iter().zip(expected_hist.iter()) {
             let dg = (obs.sum_grad - exp.sum_grad).abs();
             let dh = (obs.sum_hess - exp.sum_hess).abs();
             if !dg.is_finite() || !dh.is_finite() {
-                local.verify_max_err = f64::INFINITY;
+                max_ref_err = f64::INFINITY;
             } else {
-                local.verify_max_err = local.verify_max_err.max(dg).max(dh);
+                max_ref_err = max_ref_err.max(dg).max(dh);
             }
             sg += obs.sum_grad;
             sh += obs.sum_hess;
         }
         let cg = (sg - data.expected_g).abs();
         let ch = (sh - data.expected_h).abs();
-        local.verify_conservation_err = local.verify_conservation_err.max(cg).max(ch);
-        if f < 64 {
-            local.verify_mask |= 1u64 << f;
-        }
+        max_conservation_err = max_conservation_err.max(cg).max(ch);
     }
-}
 
-fn allocate_leaf_scratch(num_threads: usize) -> Result<PerThreadScratch<ThreadLeafScratch>> {
-    let mut prealloc = Vec::with_capacity(num_threads);
-    for _ in 0..num_threads {
-        prealloc.push(AlignedVec::<HistBin, 64>::try_zeroed(M1_NUM_BINS)?);
+    if max_ref_err != 0.0 || !max_ref_err.is_finite() || max_conservation_err > CONSERVATION_TOL {
+        return Err(ArborError::InvalidData {
+            context: "verify_materialized_hists",
+            reason: format!(
+                "{bench_name}: numerical verification failed (max_ref_err={max_ref_err:.3e}, conservation_err={max_conservation_err:.3e})"
+            ),
+        });
     }
-    let mut iter = prealloc.into_iter();
-    let scratch = PerThreadScratch::try_new_with(num_threads, |_| ThreadLeafScratch {
-        hist: iter.next().unwrap_or_else(AlignedVec::new),
-        checksum_acc: 0,
-        verify_mask: 0,
-        verify_max_err: 0.0,
-        verify_conservation_err: 0.0,
-    })?;
-    for slot in scratch.iter() {
-        if slot.hist.len() != M1_NUM_BINS {
-            return Err(ArborError::InvalidData {
-                context: "allocate_leaf_scratch",
-                reason: format!(
-                    "expected {M1_NUM_BINS}-bin thread scratch, got {}",
-                    slot.hist.len()
-                ),
-            });
-        }
-    }
-    Ok(scratch)
+
+    Ok(max_ref_err)
 }
 
 struct LeafSuiteSpec {
@@ -951,8 +972,9 @@ fn run_leaf_suite(
     Ok(())
 }
 
-/// Benchmarks a single leaf-histogram scheduling mode (`static` vs `dynamic`) and verifies
-/// exact `0.0` error against the sequential reference oracle.
+/// Benchmarks a single leaf-histogram scheduling mode (`static` via [`ThreadPool::for_each_range`]
+/// vs `dynamic` via [`ThreadPool::for_each_dynamic`]) over a simultaneously materialized `256 KiB`
+/// (`64` x `256` [`HistBin`]) output store, and verifies exact `0.0` error against [`LeafReference`].
 fn bench_leaf_variant(
     spec: &LeafSuiteSpec,
     is_dynamic: bool,
@@ -963,57 +985,92 @@ fn bench_leaf_variant(
     let bench_name = spec.bench_name;
     let warmup_iters = spec.warmup_iters;
     let timed_iters = spec.timed_iters;
+    if timed_iters == 0 {
+        return Err(ArborError::InvalidConfig {
+            field: "timed_iters",
+            reason: "must be >= 1".to_string(),
+        });
+    }
+
     let num_threads = pool.num_threads();
-    let mut scratch = allocate_leaf_scratch(num_threads)?;
+    let mut feature_hists = allocate_feature_hists()?;
+    let lock_error = AtomicBool::new(false);
     let bins = black_box(data.bins.as_slice());
     let gh = black_box(data.gh.as_slice());
     let nrows = data.nrows;
 
     // Warmup pass.
-    for iter in 0..warmup_iters {
-        if is_dynamic {
-            scratch.for_each_dynamic(pool, M1_NUM_FEATURES, 1, |_tid, local, range| {
-                process_feature_range(range, bins, gh, nrows, iter, local);
-            })?;
-        } else {
-            scratch.for_each_thread(pool, |tid, local| {
-                let range = balanced_feature_range(tid, num_threads);
-                process_feature_range(range, bins, gh, nrows, iter, local);
-            })?;
-        }
+    for _ in 0..warmup_iters {
+        dispatch_leaf_pass(
+            is_dynamic,
+            pool,
+            bins,
+            gh,
+            nrows,
+            &feature_hists,
+            &lock_error,
+        );
+    }
+    if lock_error.swap(false, Ordering::Relaxed) {
+        return Err(ArborError::InvalidData {
+            context: "bench_leaf_variant",
+            reason: format!("{bench_name}: unexpected feature lock contention during warmup"),
+        });
     }
 
-    // Reset per-thread accumulators before timed loop.
-    for local in scratch.iter_mut() {
-        local.checksum_acc = 0;
-    }
+    // Clear materialized histograms before timed pass so post-loop verification cannot observe
+    // stale warmup contents.
+    zero_feature_hists(&mut feature_hists)?;
 
-    // Timed pass.
+    // Timed pass: one post-barrier caller-side probe at `(iter & 63, iter & 255)` per iteration.
+    let mut observed_checksum = 0u64;
     let mut marks = vec![0u128; timed_iters + 1];
     let origin = Instant::now();
     if let Some(first) = marks.first_mut() {
         *first = origin.elapsed().as_nanos();
     }
     for (iter, mark) in marks.iter_mut().skip(1).enumerate() {
-        if is_dynamic {
-            scratch.for_each_dynamic(pool, M1_NUM_FEATURES, 1, |_tid, local, range| {
-                process_feature_range(range, bins, gh, nrows, iter, local);
-            })?;
-        } else {
-            scratch.for_each_thread(pool, |tid, local| {
-                let range = balanced_feature_range(tid, num_threads);
-                process_feature_range(range, bins, gh, nrows, iter, local);
-            })?;
-        }
-        black_box(scratch.as_padded_slice().as_ptr());
+        dispatch_leaf_pass(
+            is_dynamic,
+            pool,
+            bins,
+            gh,
+            nrows,
+            &feature_hists,
+            &lock_error,
+        );
+
+        let probe_f = iter & (M1_NUM_FEATURES - 1);
+        let probe_b = iter & (M1_NUM_BINS - 1);
+        let Some(probe_slot) = feature_hists.get_mut(probe_f) else {
+            return Err(ArborError::InvalidData {
+                context: "bench_leaf_variant",
+                reason: format!("{bench_name}: probe feature {probe_f} out of bounds"),
+            });
+        };
+        let probe_hist = probe_slot.get_mut().map_err(|_| ArborError::InvalidData {
+            context: "bench_leaf_variant",
+            reason: format!("{bench_name}: feature {probe_f} mutex poisoned"),
+        })?;
+        let Some(&probe_bin) = probe_hist.as_slice().get(probe_b) else {
+            return Err(ArborError::InvalidData {
+                context: "bench_leaf_variant",
+                reason: format!("{bench_name}: probe bin {probe_b} out of bounds"),
+            });
+        };
+        observed_checksum = observed_checksum.wrapping_add(mix_probe_tag(probe_f, iter, probe_bin));
+        black_box(probe_hist.as_ptr());
         *mark = origin.elapsed().as_nanos();
     }
 
-    // Verify exact timed-loop checksum across all (iter, feature) pairs.
-    let mut observed_checksum = 0u64;
-    for local in scratch.iter() {
-        observed_checksum = observed_checksum.wrapping_add(local.checksum_acc);
+    if lock_error.load(Ordering::Relaxed) {
+        return Err(ArborError::InvalidData {
+            context: "bench_leaf_variant",
+            reason: format!("{bench_name}: unexpected feature lock contention during timed pass"),
+        });
     }
+
+    // Verify timed-loop post-barrier probe checksum against the sequential reference oracle.
     let expected_checksum = reference.expected_timed_checksum(timed_iters);
     if observed_checksum != expected_checksum {
         return Err(ArborError::InvalidData {
@@ -1025,53 +1082,9 @@ fn bench_leaf_variant(
         });
     }
 
-    // Full 64 x 256 bin verification epoch against the sequential reference oracle (exact 0.0 error).
-    for local in scratch.iter_mut() {
-        local.verify_mask = 0;
-        local.verify_max_err = 0.0;
-        local.verify_conservation_err = 0.0;
-    }
-    if is_dynamic {
-        scratch.for_each_dynamic(pool, M1_NUM_FEATURES, 1, |_tid, local, range| {
-            verify_feature_range(range, data, reference, local);
-        })?;
-    } else {
-        scratch.for_each_thread(pool, |tid, local| {
-            let range = balanced_feature_range(tid, num_threads);
-            verify_feature_range(range, data, reference, local);
-        })?;
-    }
-
-    let mut combined_mask = 0u64;
-    let mut max_ref_err = 0.0f64;
-    let mut max_conservation_err = 0.0f64;
-    for local in scratch.iter() {
-        if (combined_mask & local.verify_mask) != 0 {
-            return Err(ArborError::InvalidData {
-                context: "bench_leaf_variant",
-                reason: format!("{bench_name}: duplicate feature ownership detected"),
-            });
-        }
-        combined_mask |= local.verify_mask;
-        max_ref_err = max_ref_err.max(local.verify_max_err);
-        max_conservation_err = max_conservation_err.max(local.verify_conservation_err);
-    }
-    if combined_mask != u64::MAX {
-        return Err(ArborError::InvalidData {
-            context: "bench_leaf_variant",
-            reason: format!(
-                "{bench_name}: incomplete feature coverage mask 0x{combined_mask:016x}"
-            ),
-        });
-    }
-    if max_ref_err != 0.0 || !max_ref_err.is_finite() || max_conservation_err > CONSERVATION_TOL {
-        return Err(ArborError::InvalidData {
-            context: "bench_leaf_variant",
-            reason: format!(
-                "{bench_name}: numerical verification failed (max_ref_err={max_ref_err:.3e}, conservation_err={max_conservation_err:.3e})"
-            ),
-        });
-    }
+    // Verify all 64 simultaneously materialized histograms (16,384 HistBins = 256 KiB) directly
+    // against LeafReference with exact 0.0 error.
+    let max_ref_err = verify_materialized_hists(bench_name, data, reference, &mut feature_hists)?;
 
     let checksum = black_box(observed_checksum);
     let stats = compute_latency_stats(&marks, 1)?;
@@ -1445,4 +1458,113 @@ fn run_arena_iter(
     black_box(probe_slot.as_ptr());
     black_box(arena.ordered_grads.as_slice().as_ptr());
     Ok(mix_probe_tag(probe_f, iter, probe) ^ u64::from(idx_sample))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn materialized_feature_hists_are_64_distinct_256kib_bit_exact_across_schedules_and_threads() {
+        for nrows in [M1_SMALL_LEAF_ROWS, M1_MED_LEAF_ROWS] {
+            let data = LeafBenchData::generate(nrows).expect("generate leaf bench data");
+            let reference = LeafReference::compute(&data).expect("compute sequential reference");
+
+            for threads in [1usize, 3, 4] {
+                let pool = ThreadPool::new(threads).expect("create thread pool");
+
+                for is_dynamic in [false, true] {
+                    let mut feature_hists =
+                        allocate_feature_hists().expect("allocate 64-feature store");
+                    assert_eq!(feature_hists.len(), M1_NUM_FEATURES);
+
+                    // Verify 128B header isolation across adjacent feature mutexes.
+                    for pair in feature_hists.windows(2) {
+                        let a = core::ptr::from_ref(&pair[0]).addr();
+                        let b = core::ptr::from_ref(&pair[1]).addr();
+                        assert!(
+                            b.saturating_sub(a) >= 128,
+                            "feature mutex headers must be separated by >= 128B"
+                        );
+                    }
+
+                    // Verify 64 distinct 64B-aligned backing buffers (64 * 256 = 16,384 HistBins = 256 KiB).
+                    let mut distinct_ptrs = HashSet::with_capacity(M1_NUM_FEATURES);
+                    let mut total_bins = 0usize;
+                    for slot in &mut feature_hists {
+                        let hist = slot.get_mut().expect("unpoisoned mutex");
+                        assert_eq!(hist.len(), M1_NUM_BINS);
+                        let addr = hist.as_ptr().addr();
+                        assert_eq!(addr % 64, 0, "feature histogram buffer must be 64B-aligned");
+                        assert!(distinct_ptrs.insert(addr), "feature buffers must not alias");
+                        total_bins += hist.len();
+                    }
+                    assert_eq!(total_bins, M1_NUM_FEATURES * M1_NUM_BINS);
+                    assert_eq!(
+                        total_bins * core::mem::size_of::<HistBin>(),
+                        256 * 1024,
+                        "simultaneous leaf output store must be 256 KiB"
+                    );
+
+                    let lock_error = AtomicBool::new(false);
+                    dispatch_leaf_pass(
+                        is_dynamic,
+                        &pool,
+                        data.bins.as_slice(),
+                        data.gh.as_slice(),
+                        nrows,
+                        &feature_hists,
+                        &lock_error,
+                    );
+                    assert!(
+                        !lock_error.load(Ordering::Relaxed),
+                        "zero lock contention allowed across disjoint features"
+                    );
+
+                    // Verify all 16,384 simultaneously materialized HistBins are bit-for-bit exact.
+                    let mut feature_signatures = HashSet::with_capacity(M1_NUM_FEATURES);
+                    for (f, (slot, exp_hist)) in feature_hists
+                        .iter_mut()
+                        .zip(reference.hists.iter())
+                        .enumerate()
+                    {
+                        let hist = slot.get_mut().expect("unpoisoned mutex");
+                        let mut sig = 0u64;
+                        for (b, (obs, exp)) in
+                            hist.as_slice().iter().zip(exp_hist.iter()).enumerate()
+                        {
+                            assert_eq!(
+                                obs.sum_grad.to_bits(),
+                                exp.sum_grad.to_bits(),
+                                "grad bit mismatch at feature {f}, bin {b} (nrows={nrows}, threads={threads}, dynamic={is_dynamic})"
+                            );
+                            assert_eq!(
+                                obs.sum_hess.to_bits(),
+                                exp.sum_hess.to_bits(),
+                                "hess bit mismatch at feature {f}, bin {b} (nrows={nrows}, threads={threads}, dynamic={is_dynamic})"
+                            );
+                            sig = sig.wrapping_add(mix_probe_tag(f, b, *obs));
+                        }
+                        feature_signatures.insert(sig);
+                    }
+                    assert_eq!(
+                        feature_signatures.len(),
+                        M1_NUM_FEATURES,
+                        "all 64 features must materialize distinct histograms"
+                    );
+
+                    let max_err = verify_materialized_hists(
+                        "regression_test",
+                        &data,
+                        &reference,
+                        &mut feature_hists,
+                    )
+                    .expect("verify_materialized_hists must succeed");
+                    assert_eq!(max_err, 0.0);
+                }
+            }
+        }
+    }
 }

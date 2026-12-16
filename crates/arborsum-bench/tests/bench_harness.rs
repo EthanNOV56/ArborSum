@@ -1308,6 +1308,9 @@ fn m1_bench_leaf_static_dynamic_and_sequential_reference_exact_parity() {
     let med_ref = compute_leaf_reference_checksum(M1_MED_LEAF_ROWS, 10)
         .expect("med-leaf sequential reference checksum");
 
+    let mut small_seen = Vec::new();
+    let mut med_seen = Vec::new();
+
     for threads in [1usize, 3, 4] {
         let small_report = run_m1_bench(&M1BenchConfig {
             suite: M1Suite::SmallLeaf,
@@ -1318,14 +1321,17 @@ fn m1_bench_leaf_static_dynamic_and_sequential_reference_exact_parity() {
         })
         .expect("small-leaf run");
         assert_eq!(small_report.entries.len(), 2);
+        assert_eq!(small_report.ratios.len(), 1);
         let st = &small_report.entries[0];
         let dy = &small_report.entries[1];
         assert_eq!(st.variant, "static");
         assert_eq!(dy.variant, "dynamic");
         assert_eq!(st.checksum_u64, small_ref);
         assert_eq!(dy.checksum_u64, small_ref);
+        assert_eq!(st.checksum_u64, dy.checksum_u64);
         assert_eq!(st.max_ref_error, Some(0.0));
         assert_eq!(dy.max_ref_error, Some(0.0));
+        small_seen.push((st.checksum_u64, dy.checksum_u64));
 
         let med_report = run_m1_bench(&M1BenchConfig {
             suite: M1Suite::MedLeaf,
@@ -1336,15 +1342,25 @@ fn m1_bench_leaf_static_dynamic_and_sequential_reference_exact_parity() {
         })
         .expect("med-leaf run");
         assert_eq!(med_report.entries.len(), 2);
+        assert_eq!(med_report.ratios.len(), 1);
         let mst = &med_report.entries[0];
         let mdy = &med_report.entries[1];
         assert_eq!(mst.variant, "static");
         assert_eq!(mdy.variant, "dynamic");
         assert_eq!(mst.checksum_u64, med_ref);
         assert_eq!(mdy.checksum_u64, med_ref);
+        assert_eq!(mst.checksum_u64, mdy.checksum_u64);
         assert_eq!(mst.max_ref_error, Some(0.0));
         assert_eq!(mdy.max_ref_error, Some(0.0));
+        med_seen.push((mst.checksum_u64, mdy.checksum_u64));
     }
+
+    assert!(
+        small_seen
+            .iter()
+            .all(|&(s, d)| s == small_ref && d == small_ref)
+    );
+    assert!(med_seen.iter().all(|&(s, d)| s == med_ref && d == med_ref));
 }
 
 #[test]
