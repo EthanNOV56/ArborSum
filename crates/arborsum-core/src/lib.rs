@@ -16,6 +16,7 @@
 
 pub mod arena;
 pub mod config;
+pub mod dataset;
 pub mod error;
 pub mod parallel;
 pub mod rng;

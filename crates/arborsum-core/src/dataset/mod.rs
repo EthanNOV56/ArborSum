@@ -1,0 +1,19 @@
+//! Zero-copy validated matrix views and 64-byte aligned quantized dataset storage.
+//!
+//! This module provides:
+//! - [`views`]: Validated zero-copy [`RowMajorView`], [`ColMajorView`], [`CsrView`]
+//!   (with relative `indptr[0]` base offset for `O(1)` zero-copy row slicing), and
+//!   [`RowBlockView`].
+//! - [`column`](mod@column): [`FeatureColumnMeta`], [`ColumnChunkWriter`], and polymorphic 64-byte aligned
+//!   [`FeatureColumn`] storage (`Trivial`, `DenseU8`, `SparseU8`, `SparseU16`).
+//! - [`quantized`]: Validated column-major [`QuantizedDataset`] container.
+
+#![deny(unsafe_code)]
+
+pub mod column;
+pub mod quantized;
+pub mod views;
+
+pub use column::{ColumnChunkWriter, FeatureColumn, FeatureColumnMeta};
+pub use quantized::QuantizedDataset;
+pub use views::{ColMajorView, CsrView, FloatElement, RowBlockView, RowMajorView};
