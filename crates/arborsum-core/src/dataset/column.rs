@@ -788,7 +788,9 @@ impl ColumnChunkWriter {
     /// 1. `meta.is_trivial` -> `Trivial` (0 backing bytes).
     /// 2. `meta.num_bins > 256` -> `SparseU16` (omitting `most_freq_bin`).
     /// 3. `meta.sparse_rate >= sparse_threshold` -> `SparseU8` (omitting `most_freq_bin`).
-    /// 4. Otherwise -> `DenseU8` pre-allocated once to `AlignedVec::<u8, 64>::try_zeroed(num_rows)`.
+    /// 4. Otherwise -> `DenseU8` pre-allocated once to `AlignedVec::<u8, 64>::try_zeroed(num_rows)`
+    ///    and pre-filled with `meta.most_freq_bin` when non-zero so unwritten rows match sparse
+    ///    default semantics polymorphically.
     pub fn try_new_for_meta(
         num_rows: usize,
         meta: &FeatureColumnMeta,
@@ -823,9 +825,11 @@ impl ColumnChunkWriter {
                 most_freq_bin: meta.most_freq_bin as u8,
             }
         } else {
-            WriterStorage::DenseU8 {
-                bins: AlignedVec::try_zeroed(num_rows)?,
+            let mut bins = AlignedVec::try_zeroed(num_rows)?;
+            if meta.most_freq_bin != 0 {
+                bins.as_mut_slice().fill(meta.most_freq_bin as u8);
             }
+            WriterStorage::DenseU8 { bins }
         };
 
         Ok(Self {
@@ -1488,10 +1492,7 @@ mod tests {
         let mut w = ColumnChunkWriter::try_new_for_meta(6, &dense_meta, 0.7).unwrap();
         assert!(w.is_dense_u8());
         w.write_dense_slice(0, &[4, 0, 7]).unwrap();
-        {
-            let slice = w.dense_u8_slice_mut(3, 3).unwrap().unwrap();
-            slice.fill(4);
-        }
+        // Row 3 stays unwritten and inherits `most_freq_bin == 4` without manual pre-filling.
         w.push_non_default(4, 2).unwrap();
         w.extend_non_default(&[(5, 6)]).unwrap();
         let col = w.finish().unwrap();
@@ -1668,5 +1669,71 @@ mod tests {
         assert_eq!(cols[1].bin_at(0).unwrap(), 1);
         assert_eq!(cols[1].bin_at(15).unwrap(), 2);
         assert_eq!(cols[1].bin_at(31).unwrap(), 15);
+    }
+
+    #[test]
+    fn column_chunk_writer_push_and_extend_are_representation_independent_for_nonzero_mfb() {
+        let num_rows = 24;
+        let meta_u8 = FeatureColumnMeta {
+            kind: FeatureKind::Numerical,
+            num_bins: 16,
+            default_bin: 4,
+            most_freq_bin: 4,
+            missing_bin: Some(15),
+            has_missing: true,
+            is_trivial: false,
+            sparse_rate: 0.75,
+        };
+        let meta_u16 = FeatureColumnMeta {
+            kind: FeatureKind::Numerical,
+            num_bins: 300,
+            default_bin: 4,
+            most_freq_bin: 4,
+            missing_bin: Some(299),
+            has_missing: true,
+            is_trivial: false,
+            sparse_rate: 0.75,
+        };
+
+        let mut w_sparse_u8 =
+            ColumnChunkWriter::try_new_for_meta(num_rows, &meta_u8, 0.50).unwrap();
+        let mut w_dense_u8 = ColumnChunkWriter::try_new_for_meta(num_rows, &meta_u8, 0.99).unwrap();
+        let mut w_sparse_u16 =
+            ColumnChunkWriter::try_new_for_meta(num_rows, &meta_u16, 0.50).unwrap();
+
+        assert!(w_sparse_u8.is_sparse());
+        assert!(w_dense_u8.is_dense_u8());
+        assert!(w_sparse_u16.is_sparse());
+
+        // Identical polymorphic writes with ZERO manual `dense_u8_slice_mut` pre-filling.
+        for w in [&mut w_sparse_u8, &mut w_dense_u8, &mut w_sparse_u16] {
+            w.push_non_default(0, 0).unwrap();
+            w.push_non_default(3, 4).unwrap(); // explicit most_freq_bin
+            w.push_non_default(7, 11).unwrap();
+            w.extend_non_default(&[(10, 4), (14, 1), (19, 15), (23, 2)])
+                .unwrap();
+        }
+
+        let col_sparse_u8 = w_sparse_u8.finish().unwrap();
+        let col_dense_u8 = w_dense_u8.finish().unwrap();
+        let col_sparse_u16 = w_sparse_u16.finish().unwrap();
+
+        assert!(matches!(col_sparse_u8, FeatureColumn::SparseU8 { .. }));
+        assert!(matches!(col_dense_u8, FeatureColumn::DenseU8 { .. }));
+        assert!(matches!(col_sparse_u16, FeatureColumn::SparseU16 { .. }));
+        assert_eq!(col_sparse_u8.nnz(), 5);
+        assert_eq!(col_sparse_u16.nnz(), 5);
+
+        for row in 0..num_rows {
+            let b_su8 = col_sparse_u8.bin_at(row).unwrap();
+            let b_du8 = col_dense_u8.bin_at(row).unwrap();
+            let b_su16 = col_sparse_u16.bin_at(row).unwrap();
+            assert_eq!(b_du8, b_su8, "DenseU8 mismatch at row {row}");
+            assert_eq!(b_su16, b_su8, "SparseU16 mismatch at row {row}");
+        }
+        // Unwritten rows all carry `most_freq_bin == 4`.
+        for unwritten in [1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 15, 22] {
+            assert_eq!(col_dense_u8.bin_at(unwritten).unwrap(), 4);
+        }
     }
 }

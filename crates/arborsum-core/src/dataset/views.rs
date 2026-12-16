@@ -195,12 +195,59 @@ impl<'a, T: FloatElement> RowMajorView<'a, T> {
     }
 }
 
-/// Validated zero-copy column-major matrix view (`data[col * n_rows + row]`).
+/// Iterator over contiguous column slices of a [`ColMajorView`], respecting strided row slicing.
+#[derive(Clone, Debug)]
+pub struct ColMajorColsIter<'a, T: FloatElement> {
+    chunks: core::slice::ChunksExact<'a, T>,
+    row_offset: usize,
+    n_rows: usize,
+}
+
+impl<'a, T: FloatElement> Iterator for ColMajorColsIter<'a, T> {
+    type Item = &'a [T];
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.chunks
+            .next()
+            .map(|col_buf| &col_buf[self.row_offset..self.row_offset + self.n_rows])
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.chunks.size_hint()
+    }
+}
+
+impl<'a, T: FloatElement> DoubleEndedIterator for ColMajorColsIter<'a, T> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.chunks
+            .next_back()
+            .map(|col_buf| &col_buf[self.row_offset..self.row_offset + self.n_rows])
+    }
+}
+
+impl<'a, T: FloatElement> ExactSizeIterator for ColMajorColsIter<'a, T> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.chunks.len()
+    }
+}
+
+impl<'a, T: FloatElement> core::iter::FusedIterator for ColMajorColsIter<'a, T> {}
+
+/// Validated zero-copy column-major matrix view (`data[col * col_stride + row_offset + row]`).
+///
+/// Supports `O(1)` zero-copy [`ColMajorView::slice_rows`] via strided `(col_stride, row_offset)`
+/// indexing while keeping each column slice strictly contiguous in memory.
 #[derive(Clone, Copy, Debug)]
 pub struct ColMajorView<'a, T: FloatElement> {
     data: &'a [T],
     n_rows: usize,
     n_cols: usize,
+    col_stride: usize,
+    row_offset: usize,
 }
 
 impl<'a, T: FloatElement> ColMajorView<'a, T> {
@@ -214,6 +261,8 @@ impl<'a, T: FloatElement> ColMajorView<'a, T> {
             data,
             n_rows,
             n_cols,
+            col_stride: n_rows,
+            row_offset: 0,
         })
     }
 
@@ -229,10 +278,22 @@ impl<'a, T: FloatElement> ColMajorView<'a, T> {
         self.n_cols
     }
 
-    /// Returns the underlying column-major slice of length `n_rows * n_cols`.
+    /// Returns the element stride between consecutive columns (`>= n_rows`).
     #[inline]
-    pub const fn data(&self) -> &'a [T] {
-        self.data
+    pub const fn col_stride(&self) -> usize {
+        self.col_stride
+    }
+
+    /// Returns the flat contiguous column-major slice of length `n_rows * n_cols` if this view
+    /// is unstrided (`col_stride == n_rows && row_offset == 0`), or `None` for row-sliced
+    /// strided sub-views.
+    #[inline]
+    pub const fn contiguous_data(&self) -> Option<&'a [T]> {
+        if self.col_stride == self.n_rows && self.row_offset == 0 {
+            Some(self.data)
+        } else {
+            None
+        }
     }
 
     /// Returns the contiguous slice for column `col` (`0..n_cols`).
@@ -244,7 +305,7 @@ impl<'a, T: FloatElement> ColMajorView<'a, T> {
                 reason: format!("col index {col} out of bounds for n_cols={}", self.n_cols),
             });
         }
-        let start = col * self.n_rows;
+        let start = col * self.col_stride + self.row_offset;
         Ok(&self.data[start..start + self.n_rows])
     }
 
@@ -266,7 +327,7 @@ impl<'a, T: FloatElement> ColMajorView<'a, T> {
                 ),
             });
         }
-        let col_base = col * self.n_rows;
+        let col_base = col * self.col_stride + self.row_offset;
         Ok(&self.data[col_base + rows.start..col_base + rows.end])
     }
 
@@ -285,13 +346,45 @@ impl<'a, T: FloatElement> ColMajorView<'a, T> {
                 reason: format!("col index {col} out of bounds for n_cols={}", self.n_cols),
             });
         }
-        Ok(self.data[col * self.n_rows + row])
+        Ok(self.data[col * self.col_stride + self.row_offset + row])
     }
 
-    /// Returns an iterator over contiguous column slices of length `n_rows`.
+    /// Returns an iterator over contiguous column slices of length `n_rows`, respecting strided
+    /// row slicing.
     #[inline]
-    pub fn cols_iter(&self) -> core::slice::ChunksExact<'a, T> {
-        self.data.chunks_exact(self.n_rows)
+    pub fn cols_iter(&self) -> ColMajorColsIter<'a, T> {
+        ColMajorColsIter {
+            chunks: self.data.chunks_exact(self.col_stride),
+            row_offset: self.row_offset,
+            n_rows: self.n_rows,
+        }
+    }
+
+    /// Returns an `O(1)` zero-copy strided sub-view covering the non-empty row range `range`.
+    pub fn slice_rows(&self, range: Range<usize>) -> Result<Self> {
+        if range.start > range.end || range.end > self.n_rows {
+            return Err(ArborError::InvalidData {
+                context: "ColMajorView::slice_rows",
+                reason: format!(
+                    "row range {}..{} out of bounds for n_rows={}",
+                    range.start, range.end, self.n_rows
+                ),
+            });
+        }
+        let sub_rows = range.end - range.start;
+        if sub_rows == 0 {
+            return Err(ArborError::InvalidData {
+                context: "ColMajorView::slice_rows",
+                reason: "row slice range must be non-empty".to_string(),
+            });
+        }
+        Ok(Self {
+            data: self.data,
+            n_rows: sub_rows,
+            n_cols: self.n_cols,
+            col_stride: self.col_stride,
+            row_offset: self.row_offset + range.start,
+        })
     }
 }
 
@@ -627,6 +720,19 @@ impl<'a> RowBlockView<'a> {
             Self::CsrF64(v) => v.get_or_zero(row, col),
         }
     }
+
+    /// Returns an `O(1)` zero-copy sub-block covering the non-empty row range `range`.
+    #[inline]
+    pub fn slice_rows(&self, range: Range<usize>) -> Result<Self> {
+        match self {
+            Self::RowMajorF32(v) => Ok(Self::RowMajorF32(v.slice_rows(range)?)),
+            Self::RowMajorF64(v) => Ok(Self::RowMajorF64(v.slice_rows(range)?)),
+            Self::ColMajorF32(v) => Ok(Self::ColMajorF32(v.slice_rows(range)?)),
+            Self::ColMajorF64(v) => Ok(Self::ColMajorF64(v.slice_rows(range)?)),
+            Self::CsrF32(v) => Ok(Self::CsrF32(v.slice_rows(range)?)),
+            Self::CsrF64(v) => Ok(Self::CsrF64(v.slice_rows(range)?)),
+        }
+    }
 }
 
 impl<'a> From<RowMajorView<'a, f32>> for RowBlockView<'a> {
@@ -683,6 +789,8 @@ mod tests {
         assert_send_sync::<RowMajorView<'_, f64>>();
         assert_send_sync::<ColMajorView<'_, f32>>();
         assert_send_sync::<ColMajorView<'_, f64>>();
+        assert_send_sync::<ColMajorColsIter<'_, f32>>();
+        assert_send_sync::<ColMajorColsIter<'_, f64>>();
         assert_send_sync::<CsrView<'_, f32>>();
         assert_send_sync::<CsrView<'_, f64>>();
         assert_send_sync::<RowBlockView<'_>>();
@@ -806,14 +914,19 @@ mod tests {
         let view = ColMajorView::try_new(&data, 3, 2).unwrap();
         assert_eq!(view.n_rows(), 3);
         assert_eq!(view.n_cols(), 2);
-        assert_eq!(view.data(), &data);
+        assert_eq!(view.col_stride(), 3);
+        assert_eq!(view.contiguous_data(), Some(&data[..]));
         assert_eq!(view.col(0).unwrap(), &[1.0, 2.0, 3.0]);
         assert_eq!(view.col(1).unwrap(), &[4.0, 5.0, 6.0]);
         assert_eq!(view.col_slice(1, 1..3).unwrap(), &[5.0, 6.0]);
         assert_eq!(view.col_slice(0, 2..2).unwrap(), &[] as &[f64]);
         assert_eq!(view.get(2, 0).unwrap(), 3.0);
         assert_eq!(view.get(1, 1).unwrap(), 5.0);
-        assert_eq!(view.cols_iter().count(), 2);
+        assert_eq!(view.cols_iter().len(), 2);
+        assert_eq!(
+            view.cols_iter().collect::<Vec<_>>(),
+            vec![&[1.0, 2.0, 3.0][..], &[4.0, 5.0, 6.0][..]]
+        );
 
         // Validation errors.
         assert!(matches!(
@@ -1110,5 +1223,179 @@ mod tests {
         assert_eq!(csr_blk_f64.get_f64(0, 0).unwrap(), 0.0);
         assert_eq!(csr_blk_f64.get_f64(0, 1).unwrap(), 2.0);
         assert_eq!(csr_blk_f64.get_f64(1, 0).unwrap(), 3.0);
+    }
+
+    #[test]
+    fn col_major_view_strided_nested_slice_rows_and_contiguous_data() {
+        // 5 rows x 3 cols in column-major layout:
+        // col 0: [10, 11, 12, 13, 14]
+        // col 1: [20, 21, 22, 23, 24]
+        // col 2: [30, 31, 32, 33, 34]
+        let data = [
+            10.0f64, 11.0, 12.0, 13.0, 14.0, 20.0, 21.0, 22.0, 23.0, 24.0, 30.0, 31.0, 32.0, 33.0,
+            34.0,
+        ];
+        let view = ColMajorView::try_new(&data, 5, 3).unwrap();
+        assert_eq!(view.contiguous_data(), Some(&data[..]));
+
+        // Full-range slice stays unstrided and keeps `contiguous_data() == Some(...)`.
+        let full = view.slice_rows(0..5).unwrap();
+        assert_eq!(full.contiguous_data(), Some(&data[..]));
+
+        // Strided slice: rows 1..4 -> `contiguous_data()` MUST be `None`!
+        let sub = view.slice_rows(1..4).unwrap();
+        assert_eq!(sub.n_rows(), 3);
+        assert_eq!(sub.n_cols(), 3);
+        assert_eq!(sub.col_stride(), 5);
+        assert_eq!(sub.contiguous_data(), None);
+        assert_eq!(sub.col(0).unwrap(), &[11.0, 12.0, 13.0]);
+        assert_eq!(sub.col(1).unwrap(), &[21.0, 22.0, 23.0]);
+        assert_eq!(sub.col(2).unwrap(), &[31.0, 32.0, 33.0]);
+        // Zero-copy pointer identity into original backing slice.
+        assert!(core::ptr::eq(sub.col(0).unwrap().as_ptr(), &data[1]));
+        assert!(core::ptr::eq(sub.col(2).unwrap().as_ptr(), &data[11]));
+        assert_eq!(sub.col_slice(1, 1..3).unwrap(), &[22.0, 23.0]);
+        assert_eq!(sub.get(2, 1).unwrap(), 23.0);
+        assert_eq!(sub.cols_iter().len(), 3);
+        assert_eq!(
+            sub.cols_iter().collect::<Vec<_>>(),
+            vec![
+                &[11.0, 12.0, 13.0][..],
+                &[21.0, 22.0, 23.0][..],
+                &[31.0, 32.0, 33.0][..],
+            ]
+        );
+        assert_eq!(
+            sub.cols_iter().rev().collect::<Vec<_>>(),
+            vec![
+                &[31.0, 32.0, 33.0][..],
+                &[21.0, 22.0, 23.0][..],
+                &[11.0, 12.0, 13.0][..],
+            ]
+        );
+
+        // Nested strided slice: rows 1..3 of `sub` (original rows 2..4).
+        let nested = sub.slice_rows(1..3).unwrap();
+        assert_eq!(nested.n_rows(), 2);
+        assert_eq!(nested.col_stride(), 5);
+        assert_eq!(nested.contiguous_data(), None);
+        assert_eq!(nested.col(0).unwrap(), &[12.0, 13.0]);
+        assert_eq!(nested.col(2).unwrap(), &[32.0, 33.0]);
+        assert_eq!(nested.col_slice(0, 1..2).unwrap(), &[13.0]);
+        assert_eq!(nested.get(1, 2).unwrap(), 33.0);
+        assert!(matches!(
+            nested.get(2, 0),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            nested.col_slice(0, 0..3),
+            Err(ArborError::InvalidData { .. })
+        ));
+
+        // Invalid slices (empty, inverted, OOB).
+        assert!(matches!(
+            view.slice_rows(2..2),
+            Err(ArborError::InvalidData { .. })
+        ));
+        #[allow(clippy::reversed_empty_ranges)]
+        let inverted = view.slice_rows(4..2);
+        assert!(matches!(inverted, Err(ArborError::InvalidData { .. })));
+        assert!(matches!(
+            sub.slice_rows(0..4),
+            Err(ArborError::InvalidData { .. })
+        ));
+    }
+
+    #[test]
+    fn row_block_view_slice_rows_parity_across_all_six_variants_and_nesting() {
+        // Logical 5x3 matrix with explicit zeros, negatives, and NaN:
+        // row 0: [ 1.0,  0.0, -2.0]
+        // row 1: [ 0.0,  0.0,  0.0]
+        // row 2: [ 3.5,  NaN,  0.0]
+        // row 3: [ 0.0, -4.0,  5.0]
+        // row 4: [ 6.0,  7.0,  8.0]
+        let rm_f64 = [
+            1.0f64,
+            0.0,
+            -2.0,
+            0.0,
+            0.0,
+            0.0,
+            3.5,
+            f64::NAN,
+            0.0,
+            0.0,
+            -4.0,
+            5.0,
+            6.0,
+            7.0,
+            8.0,
+        ];
+        let rm_f32: Vec<f32> = rm_f64.iter().map(|&v| v as f32).collect();
+
+        let mut cm_f64 = vec![0.0f64; 15];
+        for r in 0..5 {
+            for c in 0..3 {
+                cm_f64[c * 5 + r] = rm_f64[r * 3 + c];
+            }
+        }
+        let cm_f32: Vec<f32> = cm_f64.iter().map(|&v| v as f32).collect();
+
+        let csr_indptr = [10usize, 12, 12, 14, 16, 19];
+        let csr_indices = [0u32, 2, 0, 1, 1, 2, 0, 1, 2];
+        let csr_vals_f64 = [1.0f64, -2.0, 3.5, f64::NAN, -4.0, 5.0, 6.0, 7.0, 8.0];
+        let csr_vals_f32: Vec<f32> = csr_vals_f64.iter().map(|&v| v as f32).collect();
+
+        let blocks = [
+            RowBlockView::from(RowMajorView::try_new(&rm_f32, 5, 3).unwrap()),
+            RowBlockView::from(RowMajorView::try_new(&rm_f64, 5, 3).unwrap()),
+            RowBlockView::from(ColMajorView::try_new(&cm_f32, 5, 3).unwrap()),
+            RowBlockView::from(ColMajorView::try_new(&cm_f64, 5, 3).unwrap()),
+            RowBlockView::from(
+                CsrView::try_new(5, 3, &csr_indptr, &csr_indices, &csr_vals_f32).unwrap(),
+            ),
+            RowBlockView::from(
+                CsrView::try_new(5, 3, &csr_indptr, &csr_indices, &csr_vals_f64).unwrap(),
+            ),
+        ];
+
+        for blk in blocks {
+            // Outer slice: rows 1..5 -> 4 rows.
+            let sub = blk.slice_rows(1..5).unwrap();
+            assert_eq!(sub.n_rows(), 4);
+            assert_eq!(sub.n_cols(), 3);
+            for r in 0..4 {
+                for c in 0..3 {
+                    let expected = rm_f64[(r + 1) * 3 + c];
+                    let actual = sub.get_f64(r, c).unwrap();
+                    if expected.is_nan() {
+                        assert!(actual.is_nan());
+                    } else {
+                        assert_eq!(actual, expected);
+                    }
+                }
+            }
+
+            // Nested slice: rows 1..3 of `sub` -> original rows 2..4.
+            let nested = sub.slice_rows(1..3).unwrap();
+            assert_eq!(nested.n_rows(), 2);
+            assert_eq!(nested.n_cols(), 3);
+            assert_eq!(nested.get_f64(0, 0).unwrap(), 3.5);
+            assert!(nested.get_f64(0, 1).unwrap().is_nan());
+            assert_eq!(nested.get_f64(0, 2).unwrap(), 0.0);
+            assert_eq!(nested.get_f64(1, 0).unwrap(), 0.0);
+            assert_eq!(nested.get_f64(1, 1).unwrap(), -4.0);
+            assert_eq!(nested.get_f64(1, 2).unwrap(), 5.0);
+
+            // Reject empty / OOB slices uniformly across all 6 variants.
+            assert!(matches!(
+                nested.slice_rows(1..1),
+                Err(ArborError::InvalidData { .. })
+            ));
+            assert!(matches!(
+                nested.slice_rows(0..3),
+                Err(ArborError::InvalidData { .. })
+            ));
+        }
     }
 }

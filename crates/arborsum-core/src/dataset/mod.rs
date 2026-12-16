@@ -16,4 +16,6 @@ pub mod views;
 
 pub use column::{ColumnChunkWriter, FeatureColumn, FeatureColumnMeta};
 pub use quantized::QuantizedDataset;
-pub use views::{ColMajorView, CsrView, FloatElement, RowBlockView, RowMajorView};
+pub use views::{
+    ColMajorColsIter, ColMajorView, CsrView, FloatElement, RowBlockView, RowMajorView,
+};
