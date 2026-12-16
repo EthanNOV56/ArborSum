@@ -1389,6 +1389,7 @@ fn bench_wide_sparse_csr_stream(scale: M2Scale, pool: &ThreadPool) -> Result<Qua
 
     let binning = BinningConfig {
         subsample_for_bin,
+        enable_efb: false,
         ..BinningConfig::default()
     };
     let det_cfg = DeterminismConfig {

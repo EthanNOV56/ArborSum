@@ -891,4 +891,105 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn m4_model_fit_block_view_invariance_with_efb_and_row_major_modes() {
+        use arborsum_core::config::{BinningConfig, ParallelMode, ParallelismConfig};
+
+        let synth = SyntheticDataset::generate(&SyntheticSpec {
+            kind: WorkloadKind::WideSparseEfb,
+            scale: WorkloadScale::Smoke,
+            n_rows: 400,
+            n_cols: 64,
+            seed: 2026,
+        })
+        .unwrap();
+        let csr = synth.to_csr().unwrap();
+        let rm_view = RowMajorView::try_new(&synth.features, synth.n_rows, synth.n_cols).unwrap();
+        let csr_view = csr.as_view().unwrap();
+
+        let mut cfg_auto = BoostingConfig {
+            objective: ObjectiveSpec::L2,
+            n_estimators: 8,
+            learning_rate: 0.1,
+            subsample: 0.8,
+            colsample_bytree: 0.8,
+            colsample_bynode: 0.8,
+            binning: BinningConfig {
+                max_bin: 64,
+                min_data_in_bin: 2,
+                subsample_for_bin: synth.n_rows,
+                enable_efb: true,
+                max_efb_conflict_rate: 1e-4,
+                sparse_threshold: 0.7,
+            },
+            determinism: DeterminismConfig {
+                seed: 88,
+                deterministic: true,
+                deterministic_row_block_size: 128,
+            },
+            parallelism: ParallelismConfig {
+                num_threads: Some(2),
+                mode: ParallelMode::Auto,
+            },
+            ..BoostingConfig::default()
+        };
+        cfg_auto.growth.min_child_samples = 4;
+
+        let mut cfg_row = cfg_auto.clone();
+        cfg_row.parallelism.mode = ParallelMode::ForceRowWise;
+
+        let m_rm_auto = GbdtBooster::new(cfg_auto)
+            .unwrap()
+            .fit_row_major_f32(rm_view, &synth.targets)
+            .unwrap();
+        let m_csr_row = GbdtBooster::new(cfg_row)
+            .unwrap()
+            .fit_block(RowBlockView::from(csr_view), &synth.targets)
+            .unwrap();
+
+        assert_eq!(m_rm_auto.ensemble(), m_csr_row.ensemble());
+        assert_eq!(m_rm_auto.mappers(), m_csr_row.mappers());
+        assert_eq!(
+            m_rm_auto.feature_importance_split(),
+            m_csr_row.feature_importance_split()
+        );
+        for (f, (&ga, &gb)) in m_rm_auto
+            .feature_importance_gain()
+            .iter()
+            .zip(m_csr_row.feature_importance_gain())
+            .enumerate()
+        {
+            assert_eq!(
+                ga.to_bits(),
+                gb.to_bits(),
+                "gain importance bit mismatch at feature {f}"
+            );
+        }
+        assert_eq!(
+            m_rm_auto.training_metrics().len(),
+            m_csr_row.training_metrics().len()
+        );
+        for (i, (ma, mb)) in m_rm_auto
+            .training_metrics()
+            .iter()
+            .zip(m_csr_row.training_metrics())
+            .enumerate()
+        {
+            assert_eq!(ma.iteration, mb.iteration);
+            assert_eq!(ma.metric_name, mb.metric_name);
+            assert_eq!(
+                ma.loss.to_bits(),
+                mb.loss.to_bits(),
+                "training metric bit mismatch at iter {i}"
+            );
+        }
+        let p_rm = m_rm_auto.predict_row_major_f32(rm_view).unwrap();
+        let p_csr = m_csr_row
+            .predict_block(RowBlockView::from(csr_view))
+            .unwrap();
+        for (r, (&a, &b)) in p_rm.iter().zip(&p_csr).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "bit mismatch at row {r}");
+        }
+    }
 }

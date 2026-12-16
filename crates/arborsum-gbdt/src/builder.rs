@@ -21,12 +21,15 @@ use std::sync::Mutex;
 use arborsum_core::arena::{AlignedVec, ArenaSpec, TrainingScratchArena};
 use arborsum_core::binning::BinMappers;
 use arborsum_core::config::{BoostingConfig, ParallelMode, TreeGrowthPolicy};
-use arborsum_core::dataset::QuantizedDataset;
+use arborsum_core::dataset::{
+    ExecutionGroup, INACTIVE_BUNDLE_BIN_SLOT, QuantizedDataset, RowMajorMultiValBin,
+};
 use arborsum_core::error::{ArborError, Result};
 use arborsum_core::kernels::{
-    KernelBackend, LeafHistLayout, SubtractionStatus, build_column_histogram_contiguous,
-    build_column_histogram_indexed, gather_ordered_grads, merge_histograms,
-    subtract_histograms_in_place,
+    FeatureHistSlotMeta, KernelBackend, LeafHistLayout, SubtractionStatus,
+    build_column_histogram_contiguous, build_column_histogram_det_block_contiguous,
+    build_column_histogram_det_block_indexed, build_column_histogram_indexed, gather_ordered_grads,
+    merge_histograms, subtract_histograms_in_place,
 };
 use arborsum_core::parallel::{CacheLineAligned, ThreadPool};
 use arborsum_core::partition::{DataPartition, FeatureSplit, NodeRange, SplitDecision, SplitKind};
@@ -48,9 +51,16 @@ const DEFAULT_MAX_HIST_SUB_DEPTH: u8 = 8;
 /// Soft RAM budget (`256 MiB`) capping the number of pre-allocated leaf histogram pool slots.
 const HIST_POOL_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 
-/// Minimum leaf rows before `ParallelMode::Auto` switches to row-block-parallel mode when
-/// active features are fewer than worker threads.
-const ROW_WISE_AUTO_MIN_ROWS: usize = 8_192;
+/// 64-entry L1 dTLB & per-core L2 working-set ceiling for row-wise histograms
+/// (`64 * 4 KiB = 256 KiB`, corresponding to `B_slot <= 13_104` padded bins).
+const ROW_WISE_MAX_HIST_BYTES: usize = 262_144;
+
+/// Maximum active execution groups for `ParallelMode::Auto` to favor `RowMajorMultiValBin`
+/// (`G_act <= max(2 * T, 24)`).
+const ROW_WISE_MAX_AUTO_GROUPS: usize = 24;
+
+/// Minimum leaf row count before `ParallelMode::Auto` switches to `RowMajorMultiValBin`.
+const ROW_WISE_AUTO_MIN_ROWS: usize = 4_096;
 
 /// Minimum active histogram bins before parallelizing whole-slot merge or subtraction across `pool`.
 const PARALLEL_BIN_WORK_THRESHOLD: usize = 2_048;
@@ -463,11 +473,52 @@ fn compute_max_tree_leaves(config: &BoostingConfig, n_rows: usize) -> usize {
     policy_cap.min(sample_cap).max(1)
 }
 
+/// Precomputed contiguous `LeafHistLayout` bin span for one [`ExecutionGroup`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ExecGroupSpan {
+    /// Starting 16-bin-aligned offset inside a `HistogramPool` slot.
+    slot_start: usize,
+    /// Total padded bin span covering all features in this execution group.
+    slot_len: usize,
+}
+
+/// Pre-allocated per-bundle lookup and sub-feature masking workspace (`0` per-tree allocations).
+#[derive(Debug)]
+struct BundleWorkspace {
+    /// Starting 16-bin-aligned offset of this bundle's contiguous sub-feature range.
+    slot_start: usize,
+    /// Padded bin length of this bundle's contiguous sub-feature range.
+    slot_len: usize,
+    /// Immutable base LUT (`len == bundle.total_bins()`) mapping `eb -> rel_slot_bin`.
+    base_lut: AlignedVec<u32, 64>,
+    /// Pre-allocated working LUT masked per tree when `colsample_bytree < 1.0` (empty otherwise).
+    masked_lut: AlignedVec<u32, 64>,
+    /// Per-tree active flags aligned 1:1 with `bundle.sub_features()`.
+    active_sub_flags: Vec<bool>,
+    /// True iff every constituent sub-feature in this bundle is active in the current tree.
+    all_subs_active: bool,
+}
+
+impl BundleWorkspace {
+    #[inline]
+    fn active_lut_and_flags(&self) -> (&[u32], Option<&[bool]>) {
+        if self.all_subs_active {
+            (self.base_lut.as_slice(), None)
+        } else {
+            (
+                self.masked_lut.as_slice(),
+                Some(self.active_sub_flags.as_slice()),
+            )
+        }
+    }
+}
+
 /// Pre-allocated zero-iteration-allocation GBDT training workspace.
 ///
 /// Allocates all histogram slots, 128-byte padded per-thread scratch buffers, sample partitioner
-/// state, gradients, scores, tree-build arenas, and subsampling buffers once prior to tree `0`.
-/// Subsequent calls to [`Self::build_next_tree_into_buffer`] execute with **zero heap allocations**.
+/// state, gradients, scores, tree-build arenas, EFB bundle LUTs, optional [`RowMajorMultiValBin`]
+/// table, and subsampling buffers once prior to tree `0`. Subsequent calls to
+/// [`Self::build_next_tree_into_buffer`] execute with **zero heap allocations**.
 #[derive(Debug)]
 pub struct GbdtWorkspace {
     config: BoostingConfig,
@@ -478,6 +529,10 @@ pub struct GbdtWorkspace {
     max_tree_leaves: usize,
     max_sub_depth: u8,
     layout: LeafHistLayout,
+    row_major_bin: Option<RowMajorMultiValBin>,
+    execution_groups: Vec<ExecutionGroup>,
+    exec_group_spans: Vec<ExecGroupSpan>,
+    bundle_workspaces: Vec<BundleWorkspace>,
     arena: TrainingScratchArena<ThreadBuildScratch>,
     partitioner: DataPartition,
     slot_mgr: HistSlotManager,
@@ -490,7 +545,14 @@ pub struct GbdtWorkspace {
     bfs_remap: Vec<u32>,
     quant_nodes: Vec<QuantTreeNode>,
     valid_features: Vec<usize>,
+    valid_features_slot_ordered: Vec<usize>,
+    feature_active_flag: Vec<bool>,
     tree_features: Vec<usize>,
+    tree_features_slot_ordered: Vec<usize>,
+    active_exec_groups: Vec<u32>,
+    active_chunk_mask: Vec<u64>,
+    all_features_active: bool,
+    total_active_bins: usize,
     node_features: Vec<usize>,
     feature_split_counts: Vec<u64>,
     feature_gain_sums: Vec<f64>,
@@ -512,16 +574,15 @@ impl GbdtWorkspace {
         let n_rows = dataset.n_rows();
         let n_features = dataset.n_features();
         let max_threads = pool.num_threads();
-        let layout = LeafHistLayout::from_metas(dataset.column_metas())?;
+        let layout = dataset.build_leaf_hist_layout()?;
         let total_padded_bins = layout.total_padded_bins();
 
         let max_tree_leaves = compute_max_tree_leaves(config, n_rows);
         let max_nodes = max_tree_leaves.saturating_mul(2).saturating_sub(1).max(1);
 
-        let bytes_per_slot = total_padded_bins
-            .saturating_mul(core::mem::size_of::<HistBin>() + core::mem::size_of::<u32>())
-            .max(1);
-        let max_budget_slots = (HIST_POOL_BUDGET_BYTES / bytes_per_slot).max(64);
+        let bytes_per_slot_raw = total_padded_bins
+            .saturating_mul(core::mem::size_of::<HistBin>() + core::mem::size_of::<u32>());
+        let max_budget_slots = (HIST_POOL_BUDGET_BYTES / bytes_per_slot_raw.max(1)).max(64);
         let hist_slots = max_tree_leaves.clamp(3, max_budget_slots);
 
         let valid_features: Vec<usize> = dataset
@@ -531,33 +592,102 @@ impl GbdtWorkspace {
             .filter_map(|(f, m)| (!m.is_trivial).then_some(f))
             .collect();
 
-        let min_active_features = if valid_features.is_empty() {
+        let layout_feats = layout.features();
+        let mut valid_features_slot_ordered = valid_features.clone();
+        valid_features_slot_ordered.sort_unstable_by_key(|&f| layout_feats[f].slot_offset);
+
+        let mut bundle_workspaces = Vec::with_capacity(dataset.bundles().len());
+        for bundle in dataset.bundles() {
+            let (slot_start, slot_len, base_lut) = bundle.build_group_rel_slot_lut(&layout)?;
+            let masked_lut = if config.colsample_bytree < 1.0 {
+                let mut cloned = AlignedVec::<u32, 64>::try_with_capacity(base_lut.len())?;
+                cloned.try_resize(base_lut.len(), INACTIVE_BUNDLE_BIN_SLOT)?;
+                cloned.as_mut_slice().copy_from_slice(base_lut.as_slice());
+                cloned
+            } else {
+                AlignedVec::new()
+            };
+            bundle_workspaces.push(BundleWorkspace {
+                slot_start,
+                slot_len,
+                base_lut,
+                masked_lut,
+                active_sub_flags: vec![true; bundle.sub_features().len()],
+                all_subs_active: true,
+            });
+        }
+
+        let execution_groups = dataset.execution_groups().to_vec();
+        let mut exec_group_spans = Vec::with_capacity(execution_groups.len());
+        let mut prev_end = 0usize;
+        for &group in &execution_groups {
+            let span = match group {
+                ExecutionGroup::Single { feature } => {
+                    let fm = layout.feature_meta(feature as usize)?;
+                    ExecGroupSpan {
+                        slot_start: fm.slot_offset,
+                        slot_len: fm.padded_bins,
+                    }
+                }
+                ExecutionGroup::Bundle { bundle_id } => {
+                    let bw = &bundle_workspaces[bundle_id as usize];
+                    ExecGroupSpan {
+                        slot_start: bw.slot_start,
+                        slot_len: bw.slot_len,
+                    }
+                }
+            };
+            if span.slot_start < prev_end {
+                return Err(ArborError::InvalidData {
+                    context: "GbdtWorkspace::try_new",
+                    reason: format!(
+                        "execution group slot_start ({}) overlaps previous group end ({prev_end})",
+                        span.slot_start
+                    ),
+                });
+            }
+            prev_end = span.slot_start + span.slot_len;
+            exec_group_spans.push(span);
+        }
+
+        let n_exec_groups = execution_groups.len();
+        let min_active_groups = if n_exec_groups == 0 {
             0
         } else if config.colsample_bytree < 1.0 {
-            ((valid_features.len() as f64 * config.colsample_bytree).round() as usize)
-                .clamp(1, valid_features.len())
+            1
         } else {
-            valid_features.len()
+            n_exec_groups
         };
 
-        let needs_row_wise_buf = match config.parallelism.mode {
+        let materialize_row_major = match config.parallelism.mode {
             ParallelMode::ForceColWise => false,
-            ParallelMode::ForceRowWise => true,
+            ParallelMode::ForceRowWise => n_exec_groups > 0,
             ParallelMode::Auto => {
                 max_threads > 1
-                    && min_active_features > 0
-                    && min_active_features < max_threads
-                    && n_rows > ROW_WISE_AUTO_MIN_ROWS
+                    && n_rows >= ROW_WISE_AUTO_MIN_ROWS
+                    && bytes_per_slot_raw <= ROW_WISE_MAX_HIST_BYTES
+                    && min_active_groups > 0
+                    && min_active_groups <= (2 * max_threads).max(ROW_WISE_MAX_AUTO_GROUPS)
             }
         };
 
-        let max_feature_bins = dataset
-            .column_metas()
-            .iter()
-            .map(|m| usize::from(m.num_bins))
-            .max()
-            .unwrap_or(1)
-            .max(16);
+        let row_major_bin = if materialize_row_major {
+            Some(dataset.build_row_major_bin(&layout, config.binning.sparse_threshold, pool)?)
+        } else {
+            None
+        };
+        let needs_row_wise_buf = row_major_bin.is_some();
+
+        let max_group_slot_bins = if config.determinism.deterministic {
+            exec_group_spans
+                .iter()
+                .map(|s| s.slot_len)
+                .max()
+                .unwrap_or(16)
+                .max(16)
+        } else {
+            0
+        };
 
         let spec = ArenaSpec {
             num_rows: n_rows,
@@ -594,23 +724,31 @@ impl GbdtWorkspace {
             } else {
                 AlignedVec::new()
             };
-            let col_block_hist = match AlignedVec::<HistBin, 64>::try_zeroed(max_feature_bins) {
-                Ok(v) => v,
-                Err(e) => {
-                    if init_err.is_none() {
-                        init_err = Some(e);
+            let col_block_hist = if max_group_slot_bins > 0 {
+                match AlignedVec::<HistBin, 64>::try_zeroed(max_group_slot_bins) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if init_err.is_none() {
+                            init_err = Some(e);
+                        }
+                        AlignedVec::new()
                     }
-                    AlignedVec::new()
                 }
+            } else {
+                AlignedVec::new()
             };
-            let col_block_counts = match AlignedVec::<u32, 64>::try_zeroed(max_feature_bins) {
-                Ok(v) => v,
-                Err(e) => {
-                    if init_err.is_none() {
-                        init_err = Some(e);
+            let col_block_counts = if max_group_slot_bins > 0 {
+                match AlignedVec::<u32, 64>::try_zeroed(max_group_slot_bins) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if init_err.is_none() {
+                            init_err = Some(e);
+                        }
+                        AlignedVec::new()
                     }
-                    AlignedVec::new()
                 }
+            } else {
+                AlignedVec::new()
             };
             ThreadBuildScratch {
                 local_hist,
@@ -633,6 +771,7 @@ impl GbdtWorkspace {
             .div_ceil(config.determinism.deterministic_row_block_size)
             .max(max_threads)
             .max(1);
+        let chunk_mask_words = (total_padded_bins / 16).div_ceil(64).max(1);
 
         Ok(Self {
             config: config.clone(),
@@ -643,6 +782,10 @@ impl GbdtWorkspace {
             max_tree_leaves,
             max_sub_depth: DEFAULT_MAX_HIST_SUB_DEPTH,
             layout,
+            row_major_bin,
+            execution_groups,
+            exec_group_spans,
+            bundle_workspaces,
             arena,
             partitioner,
             slot_mgr,
@@ -655,11 +798,64 @@ impl GbdtWorkspace {
             bfs_remap: vec![0; max_nodes],
             quant_nodes: Vec::with_capacity(max_nodes),
             valid_features,
+            valid_features_slot_ordered,
+            feature_active_flag: vec![false; n_features],
             tree_features: Vec::with_capacity(n_features),
+            tree_features_slot_ordered: Vec::with_capacity(n_features),
+            active_exec_groups: Vec::with_capacity(n_exec_groups),
+            active_chunk_mask: vec![0u64; chunk_mask_words],
+            all_features_active: true,
+            total_active_bins: 0,
             node_features: Vec::with_capacity(n_features),
             feature_split_counts: vec![0; n_features],
             feature_gain_sums: vec![0.0; n_features],
         })
+    }
+
+    /// Returns `true` if this workspace materialized a [`RowMajorMultiValBin`] table according
+    /// to the configured [`ParallelMode`] and L1-dTLB cost model.
+    #[inline]
+    pub fn has_row_major_bin(&self) -> bool {
+        self.row_major_bin.is_some()
+    }
+
+    /// Returns active payload bytes of the materialized [`RowMajorMultiValBin`] table (`0` when
+    /// running column-wise only).
+    #[inline]
+    pub fn row_major_storage_bytes(&self) -> usize {
+        self.row_major_bin
+            .as_ref()
+            .map_or(0, RowMajorMultiValBin::storage_bytes)
+    }
+
+    /// Evaluates the per-leaf col-wise vs row-wise cost model for `leaf_rows` on `n_threads`.
+    #[inline]
+    pub(crate) fn should_use_row_wise(&self, leaf_rows: usize, n_threads: usize) -> bool {
+        match self.config.parallelism.mode {
+            ParallelMode::ForceColWise => false,
+            ParallelMode::ForceRowWise => self.row_major_bin.is_some(),
+            ParallelMode::Auto => {
+                if self.row_major_bin.is_none() || n_threads <= 1 {
+                    return false;
+                }
+                let bytes_per_slot = self
+                    .layout
+                    .total_padded_bins()
+                    .saturating_mul(core::mem::size_of::<HistBin>() + core::mem::size_of::<u32>());
+                if bytes_per_slot > ROW_WISE_MAX_HIST_BYTES {
+                    return false;
+                }
+                let g_act = self.active_exec_groups.len();
+                if g_act == 0 || g_act > (2 * n_threads).max(ROW_WISE_MAX_AUTO_GROUPS) {
+                    return false;
+                }
+                let merge_floor = 4usize
+                    .saturating_mul(n_threads)
+                    .saturating_mul(self.total_active_bins)
+                    / g_act;
+                leaf_rows >= ROW_WISE_AUTO_MIN_ROWS.max(merge_floor)
+            }
+        }
     }
 
     /// Overrides the maximum chained histogram subtraction depth (`0` forces exact recomputation
@@ -819,8 +1015,8 @@ impl GbdtWorkspace {
             });
         }
 
-        // O(n_features) zero-allocation schema verification guarding against mismatched
-        // `dataset` / `mappers` instances passed after `GbdtWorkspace::try_new`.
+        // O(n_features + n_groups) zero-allocation schema verification guarding against
+        // mismatched `dataset` / `mappers` instances passed after `GbdtWorkspace::try_new`.
         let layout_feats = self.layout.features();
         for (f, (meta, mapper)) in dataset
             .column_metas()
@@ -853,6 +1049,36 @@ impl GbdtWorkspace {
                 });
             }
         }
+        if dataset.execution_groups() != self.execution_groups.as_slice() {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: "dataset execution_groups do not match workspace layout".to_string(),
+            });
+        }
+        if dataset.bundles().len() != self.bundle_workspaces.len() {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: self.bundle_workspaces.len(),
+                actual: dataset.bundles().len(),
+            });
+        }
+        for (b_idx, (bundle, bw)) in dataset
+            .bundles()
+            .iter()
+            .zip(self.bundle_workspaces.iter())
+            .enumerate()
+        {
+            if usize::from(bundle.total_bins()) != bw.base_lut.len()
+                || bundle.sub_features().len() != bw.active_sub_flags.len()
+            {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "dataset bundle {b_idx} shape does not match workspace bundle LUT"
+                    ),
+                });
+            }
+        }
 
         // 1. Sample-level (grad, hess) computation (zero heap allocations).
         self.objective.compute_gradients(
@@ -870,6 +1096,7 @@ impl GbdtWorkspace {
 
         let (bag_rows, is_root_contiguous) = self.sample_rows_for_tree(&tree_rng);
         self.sample_features_for_tree(&tree_rng);
+        self.prepare_tree_execution_state(dataset);
 
         // 3. Reset transient per-tree arenas (zero allocations).
         self.slot_mgr.reset();
@@ -1311,6 +1538,92 @@ impl GbdtWorkspace {
         }
     }
 
+    /// Updates pre-allocated per-tree slot-ordered feature lists, active execution groups,
+    /// per-bundle LUT masks, and 16-bin `RowMajorMultiValBin` chunk bitmasks with zero allocations.
+    fn prepare_tree_execution_state(&mut self, dataset: &QuantizedDataset) {
+        self.feature_active_flag.fill(false);
+        let layout_feats = self.layout.features();
+        let mut total_active_bins = 0usize;
+        for &f in &self.tree_features {
+            self.feature_active_flag[f] = true;
+            total_active_bins += usize::from(layout_feats[f].num_bins);
+        }
+        self.total_active_bins = total_active_bins;
+        self.all_features_active = self.tree_features.len() == self.valid_features.len();
+
+        self.tree_features_slot_ordered.clear();
+        if self.all_features_active {
+            self.tree_features_slot_ordered
+                .extend_from_slice(&self.valid_features_slot_ordered);
+        } else {
+            for &f in &self.valid_features_slot_ordered {
+                if self.feature_active_flag[f] {
+                    self.tree_features_slot_ordered.push(f);
+                }
+            }
+        }
+
+        self.active_exec_groups.clear();
+        let bundles = dataset.bundles();
+        for (g_idx, &group) in self.execution_groups.iter().enumerate() {
+            match group {
+                ExecutionGroup::Single { feature } => {
+                    if self.feature_active_flag[feature as usize] {
+                        self.active_exec_groups.push(g_idx as u32);
+                    }
+                }
+                ExecutionGroup::Bundle { bundle_id } => {
+                    let b_idx = bundle_id as usize;
+                    let bundle = &bundles[b_idx];
+                    let bw = &mut self.bundle_workspaces[b_idx];
+                    if self.all_features_active {
+                        bw.all_subs_active = true;
+                        bw.active_sub_flags.fill(true);
+                        self.active_exec_groups.push(g_idx as u32);
+                    } else {
+                        let mut any_active = false;
+                        let mut all_active = true;
+                        for (sub_idx, sub) in bundle.sub_features().iter().enumerate() {
+                            let act = self.feature_active_flag[sub.feature as usize];
+                            bw.active_sub_flags[sub_idx] = act;
+                            any_active |= act;
+                            all_active &= act;
+                        }
+                        bw.all_subs_active = all_active;
+                        if any_active {
+                            self.active_exec_groups.push(g_idx as u32);
+                            if !all_active {
+                                bw.masked_lut
+                                    .as_mut_slice()
+                                    .copy_from_slice(bw.base_lut.as_slice());
+                                let masked = bw.masked_lut.as_mut_slice();
+                                for (sub_idx, sub) in bundle.sub_features().iter().enumerate() {
+                                    if !bw.active_sub_flags[sub_idx] {
+                                        let start = usize::from(sub.bin_offset);
+                                        let end = start + usize::from(sub.span());
+                                        masked[start..end].fill(INACTIVE_BUNDLE_BIN_SLOT);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !self.all_features_active && self.row_major_bin.is_some() {
+            self.active_chunk_mask.fill(0);
+            for &f in &self.tree_features_slot_ordered {
+                let fm = layout_feats[f];
+                let start_chunk = fm.slot_offset / 16;
+                let end_chunk = (fm.slot_offset + fm.padded_bins) / 16;
+                for chunk in start_chunk..end_chunk {
+                    self.active_chunk_mask[chunk >> 6] |= 1u64 << (chunk & 63);
+                }
+            }
+        }
+    }
+
     /// Selects `node_features` in strictly ascending order from `tree_features` via Knuth Algorithm S.
     fn sample_features_for_node(&mut self, build_node_id: usize, tree_rng: &Xoshiro256PlusPlus) {
         self.node_features.clear();
@@ -1487,15 +1800,7 @@ impl GbdtWorkspace {
             )?;
         }
 
-        let n_active = self.tree_features.len();
-        let n_threads = pool.num_threads();
-        let use_row_wise = match self.config.parallelism.mode {
-            ParallelMode::ForceColWise => false,
-            ParallelMode::ForceRowWise => true,
-            ParallelMode::Auto => {
-                n_threads > 1 && n_active < n_threads && leaf_rows > ROW_WISE_AUTO_MIN_ROWS
-            }
-        };
+        let use_row_wise = self.should_use_row_wise(leaf_rows, pool.num_threads());
 
         if self.config.determinism.deterministic {
             self.build_leaf_histogram_deterministic(
@@ -1520,7 +1825,8 @@ impl GbdtWorkspace {
     }
 
     /// Deterministic leaf histogram builder guaranteeing 0-ULP bit-for-bit identity across
-    /// `1..=N` threads AND across `ForceColWise`, `ForceRowWise`, and `Auto`.
+    /// `1..=N` threads, across `ForceColWise`/`ForceRowWise`/`Auto`, and between unbundled vs
+    /// lossless EFB datasets.
     fn build_leaf_histogram_deterministic(
         &mut self,
         slot: usize,
@@ -1541,23 +1847,29 @@ impl GbdtWorkspace {
         let (leaf_total, num_blocks) =
             Self::compute_fixed_block_totals(&mut self.block_totals, leaf_grads, b_row, pool);
 
-        if self.tree_features.is_empty() {
+        if self.active_exec_groups.is_empty() {
             return Ok(leaf_total);
         }
 
         // Single-block leaves (`leaf_rows <= b_row`) build directly into `slot` in both ColWise
-        // and RowWise with identical per-feature calls (`0`-ULP identical, zero merges!).
+        // (1-buffer deterministic block kernels) and RowWise (`RowMajorMultiValBin`) with zero
+        // intermediate merges and `0`-ULP bit identity.
         if num_blocks == 1 {
-            self.build_single_pass_col_wise(
-                slot,
-                range,
-                is_contiguous,
-                true,
-                leaf_total,
-                !use_row_wise,
-                dataset,
-                pool,
-            )?;
+            if use_row_wise {
+                self.build_single_pass_row_wise(slot, range, is_contiguous, leaf_total)?;
+            } else {
+                self.build_single_pass_col_wise(
+                    slot,
+                    range,
+                    is_contiguous,
+                    true,
+                    leaf_total,
+                    true,
+                    true,
+                    dataset,
+                    pool,
+                )?;
+            }
             return Ok(leaf_total);
         }
 
@@ -1578,7 +1890,6 @@ impl GbdtWorkspace {
                 is_contiguous,
                 num_blocks,
                 b_row,
-                dataset,
                 pool,
             )?;
         }
@@ -1602,7 +1913,7 @@ impl GbdtWorkspace {
         let n_threads = pool.num_threads();
         let block_size = self.config.determinism.deterministic_row_block_size;
 
-        if !use_row_wise || n_threads <= 1 || leaf_rows <= block_size {
+        if !use_row_wise {
             let leaf_grads = if is_contiguous {
                 &self.grads.as_slice()[range.as_range()]
             } else {
@@ -1614,14 +1925,15 @@ impl GbdtWorkspace {
                 block_size,
                 pool,
             );
-            if !self.tree_features.is_empty() {
+            if !self.active_exec_groups.is_empty() {
                 self.build_single_pass_col_wise(
                     slot,
                     range,
                     is_contiguous,
                     range_sorted,
                     leaf_total,
-                    !use_row_wise,
+                    false,
+                    true,
                     dataset,
                     pool,
                 )?;
@@ -1629,19 +1941,48 @@ impl GbdtWorkspace {
             return Ok(leaf_total);
         }
 
-        // Fast 1-wave row-parallel build across `parts` balanced chunks.
+        if n_threads <= 1 || leaf_rows <= block_size {
+            let leaf_grads = if is_contiguous {
+                &self.grads.as_slice()[range.as_range()]
+            } else {
+                &self.arena.ordered_grads.as_slice()[..leaf_rows]
+            };
+            let (leaf_total, _) = Self::compute_fixed_block_totals(
+                &mut self.block_totals,
+                leaf_grads,
+                block_size,
+                pool,
+            );
+            if !self.active_exec_groups.is_empty() {
+                self.build_single_pass_row_wise(slot, range, is_contiguous, leaf_total)?;
+            }
+            return Ok(leaf_total);
+        }
+
+        // Fast 1-wave row-parallel `RowMajorMultiValBin` build across `parts` balanced chunks.
+        let rmb = self
+            .row_major_bin
+            .as_ref()
+            .ok_or_else(|| ArborError::InvalidData {
+                context: "build_leaf_histogram_fast",
+                reason: "row-wise mode selected without materialized RowMajorMultiValBin"
+                    .to_string(),
+            })?;
         let parts = n_threads
             .min(leaf_rows.div_ceil(block_size))
             .min(MAX_PARALLEL_SLOTS);
 
-        let columns = dataset.columns();
-        let col_metas = dataset.column_metas();
-        let layout = &self.layout;
-        let tree_features = &self.tree_features;
+        let (act_groups, act_mask) = if self.all_features_active {
+            (None, None)
+        } else {
+            (
+                Some(self.active_exec_groups.as_slice()),
+                Some(self.active_chunk_mask.as_slice()),
+            )
+        };
         let grads_all = self.grads.as_slice();
         let ordered_grads = &self.arena.ordered_grads.as_slice()[..leaf_rows];
         let leaf_indices = &self.arena.indices.active()[range.as_range()];
-        let known_sorted = if range_sorted { Some(true) } else { None };
 
         let first_err_idx = AtomicUsize::new(usize::MAX);
         let first_err: Mutex<Option<ArborError>> = Mutex::new(None);
@@ -1667,44 +2008,34 @@ impl GbdtWorkspace {
                 }
                 scratch.chunk_total = chunk_total;
 
-                let layout_feats = layout.features();
                 let local_bins = scratch.local_hist.as_mut_slice();
                 let local_counts = scratch.local_counts.as_mut_slice();
 
-                for &f in tree_features {
-                    let fm = layout_feats[f];
-                    let off = fm.slot_offset;
-                    let nb = usize::from(fm.num_bins);
-                    let res = if is_contiguous {
-                        build_column_histogram_contiguous(
-                            &columns[f],
-                            &col_metas[f],
-                            (range.start + c_start)..(range.start + c_end),
-                            chunk_grads,
-                            chunk_total,
-                            &mut local_bins[off..off + nb],
-                            &mut local_counts[off..off + nb],
-                            KernelBackend::Auto,
-                        )
-                    } else {
-                        build_column_histogram_indexed(
-                            &columns[f],
-                            &col_metas[f],
-                            &leaf_indices[c_start..c_end],
-                            chunk_grads,
-                            known_sorted,
-                            chunk_total,
-                            &mut local_bins[off..off + nb],
-                            &mut local_counts[off..off + nb],
-                            KernelBackend::Auto,
-                        )
-                    };
-                    if let Err(err) = res {
-                        if tid < first_err_idx.fetch_min(tid, Ordering::Relaxed) {
-                            *first_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
-                        }
-                        return;
-                    }
+                let res = if is_contiguous {
+                    rmb.build_block_contiguous(
+                        (range.start + c_start)..(range.start + c_end),
+                        chunk_grads,
+                        chunk_total,
+                        act_groups,
+                        act_mask,
+                        local_bins,
+                        local_counts,
+                    )
+                } else {
+                    rmb.build_block_indexed(
+                        &leaf_indices[c_start..c_end],
+                        chunk_grads,
+                        chunk_total,
+                        act_groups,
+                        act_mask,
+                        local_bins,
+                        local_counts,
+                    )
+                };
+                if let Err(err) = res
+                    && tid < first_err_idx.fetch_min(tid, Ordering::Relaxed)
+                {
+                    *first_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
                 }
             })?;
 
@@ -1717,18 +2048,18 @@ impl GbdtWorkspace {
             leaf_total.add_assign(scratch.chunk_total);
         }
 
-        if !self.tree_features.is_empty() {
+        if !self.tree_features_slot_ordered.is_empty() {
             let (dst_bins, dst_counts) = self.arena.histograms.get_slot_and_counts_mut(slot)?;
             Self::zero_active_features_in_slot(
                 &self.layout,
-                &self.tree_features,
+                &self.tree_features_slot_ordered,
                 dst_bins,
                 dst_counts,
             );
             let scratches = self.arena.thread_scratch.as_padded_slice();
             Self::merge_wave_into_slot(
                 &self.layout,
-                &self.tree_features,
+                &self.tree_features_slot_ordered,
                 dst_bins,
                 dst_counts,
                 scratches,
@@ -1740,8 +2071,64 @@ impl GbdtWorkspace {
         Ok(leaf_total)
     }
 
-    /// Single-pass column histogram build directly into `slot` (optionally parallelized across
-    /// `tree_features` via disjoint monotonic `slot_offset` stack slots).
+    /// Single-pass `RowMajorMultiValBin` build directly into `slot` (zero merge, zero copy).
+    fn build_single_pass_row_wise(
+        &mut self,
+        slot: usize,
+        range: NodeRange,
+        is_contiguous: bool,
+        leaf_total: HistBin,
+    ) -> Result<()> {
+        let leaf_rows = range.len;
+        let rmb = self
+            .row_major_bin
+            .as_ref()
+            .ok_or_else(|| ArborError::InvalidData {
+                context: "build_single_pass_row_wise",
+                reason: "row-wise mode selected without materialized RowMajorMultiValBin"
+                    .to_string(),
+            })?;
+        let (act_groups, act_mask) = if self.all_features_active {
+            (None, None)
+        } else {
+            (
+                Some(self.active_exec_groups.as_slice()),
+                Some(self.active_chunk_mask.as_slice()),
+            )
+        };
+        let leaf_grads = if is_contiguous {
+            &self.grads.as_slice()[range.as_range()]
+        } else {
+            &self.arena.ordered_grads.as_slice()[..leaf_rows]
+        };
+        let leaf_indices = &self.arena.indices.active()[range.as_range()];
+        let (dst_bins, dst_counts) = self.arena.histograms.get_slot_and_counts_mut(slot)?;
+
+        if is_contiguous {
+            rmb.build_block_contiguous(
+                range.as_range(),
+                leaf_grads,
+                leaf_total,
+                act_groups,
+                act_mask,
+                dst_bins,
+                dst_counts,
+            )
+        } else {
+            rmb.build_block_indexed(
+                leaf_indices,
+                leaf_grads,
+                leaf_total,
+                act_groups,
+                act_mask,
+                dst_bins,
+                dst_counts,
+            )
+        }
+    }
+
+    /// Single-pass column/bundle histogram build directly into `slot` (optionally parallelized
+    /// across `active_exec_groups` via disjoint monotonic `ExecGroupSpan` stack slots).
     #[allow(clippy::too_many_arguments)]
     fn build_single_pass_col_wise(
         &mut self,
@@ -1750,22 +2137,29 @@ impl GbdtWorkspace {
         is_contiguous: bool,
         range_sorted: bool,
         leaf_total: HistBin,
+        deterministic_1buf: bool,
         allow_parallel: bool,
         dataset: &QuantizedDataset,
         pool: &ThreadPool,
     ) -> Result<()> {
         let leaf_rows = range.len;
-        let n_active = self.tree_features.len();
-        let parts = if !allow_parallel || n_active <= 1 || pool.num_threads() <= 1 {
+        let n_active_groups = self.active_exec_groups.len();
+        let parts = if !allow_parallel || n_active_groups <= 1 || pool.num_threads() <= 1 {
             1
         } else {
-            pool.num_threads().min(n_active).min(MAX_PARALLEL_SLOTS)
+            pool.num_threads()
+                .min(n_active_groups)
+                .min(MAX_PARALLEL_SLOTS)
         };
 
         let columns = dataset.columns();
         let col_metas = dataset.column_metas();
+        let bundles = dataset.bundles();
         let layout_feats = self.layout.features();
-        let tree_features = &self.tree_features;
+        let execution_groups = &self.execution_groups;
+        let exec_group_spans = &self.exec_group_spans;
+        let active_exec_groups = &self.active_exec_groups;
+        let bundle_workspaces = &self.bundle_workspaces;
         let leaf_grads = if is_contiguous {
             &self.grads.as_slice()[range.as_range()]
         } else {
@@ -1776,43 +2170,34 @@ impl GbdtWorkspace {
         let (dst_bins, dst_counts) = self.arena.histograms.get_slot_and_counts_mut(slot)?;
 
         if parts <= 1 {
-            for &f in tree_features {
-                let fm = layout_feats[f];
-                let off = fm.slot_offset;
-                let nb = usize::from(fm.num_bins);
-                if is_contiguous {
-                    build_column_histogram_contiguous(
-                        &columns[f],
-                        &col_metas[f],
-                        range.as_range(),
-                        leaf_grads,
-                        leaf_total,
-                        &mut dst_bins[off..off + nb],
-                        &mut dst_counts[off..off + nb],
-                        KernelBackend::Auto,
-                    )?;
-                } else {
-                    build_column_histogram_indexed(
-                        &columns[f],
-                        &col_metas[f],
-                        leaf_indices,
-                        leaf_grads,
-                        known_sorted,
-                        leaf_total,
-                        &mut dst_bins[off..off + nb],
-                        &mut dst_counts[off..off + nb],
-                        KernelBackend::Auto,
-                    )?;
-                }
+            for &g_u32 in active_exec_groups {
+                build_exec_group_single_pass(
+                    execution_groups[g_u32 as usize],
+                    columns,
+                    col_metas,
+                    bundles,
+                    bundle_workspaces,
+                    layout_feats,
+                    0,
+                    range,
+                    is_contiguous,
+                    leaf_indices,
+                    leaf_grads,
+                    known_sorted,
+                    leaf_total,
+                    deterministic_1buf,
+                    dst_bins,
+                    dst_counts,
+                )?;
             }
             return Ok(());
         }
 
         let slots: [FeatureHistChunkSlot<'_>; MAX_PARALLEL_SLOTS] =
             [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_PARALLEL_SLOTS];
-        distribute_feature_hist_chunks(
-            layout_feats,
-            tree_features,
+        distribute_exec_group_hist_chunks(
+            exec_group_spans,
+            active_exec_groups,
             dst_bins,
             dst_counts,
             parts,
@@ -1826,41 +2211,33 @@ impl GbdtWorkspace {
             if tid >= parts {
                 return;
             }
-            let Some((f_range, base_off, bins_chunk, counts_chunk)) =
+            let Some((g_range, base_off, bins_chunk, counts_chunk)) =
                 slots[tid].lock().unwrap_or_else(|e| e.into_inner()).take()
             else {
                 return;
             };
-            for &f in &tree_features[f_range] {
-                let fm = layout_feats[f];
-                let rel_off = fm.slot_offset - base_off;
-                let nb = usize::from(fm.num_bins);
-                let res = if is_contiguous {
-                    build_column_histogram_contiguous(
-                        &columns[f],
-                        &col_metas[f],
-                        range.as_range(),
-                        leaf_grads,
-                        leaf_total,
-                        &mut bins_chunk[rel_off..rel_off + nb],
-                        &mut counts_chunk[rel_off..rel_off + nb],
-                        KernelBackend::Auto,
-                    )
-                } else {
-                    build_column_histogram_indexed(
-                        &columns[f],
-                        &col_metas[f],
-                        leaf_indices,
-                        leaf_grads,
-                        known_sorted,
-                        leaf_total,
-                        &mut bins_chunk[rel_off..rel_off + nb],
-                        &mut counts_chunk[rel_off..rel_off + nb],
-                        KernelBackend::Auto,
-                    )
-                };
+            for &g_u32 in &active_exec_groups[g_range] {
+                let g = g_u32 as usize;
+                let res = build_exec_group_single_pass(
+                    execution_groups[g],
+                    columns,
+                    col_metas,
+                    bundles,
+                    bundle_workspaces,
+                    layout_feats,
+                    base_off,
+                    range,
+                    is_contiguous,
+                    leaf_indices,
+                    leaf_grads,
+                    known_sorted,
+                    leaf_total,
+                    deterministic_1buf,
+                    bins_chunk,
+                    counts_chunk,
+                );
                 if let Err(err) = res {
-                    if f < first_err_idx.fetch_min(f, Ordering::Relaxed) {
+                    if g < first_err_idx.fetch_min(g, Ordering::Relaxed) {
                         *first_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
                     }
                     return;
@@ -1874,8 +2251,9 @@ impl GbdtWorkspace {
         Ok(())
     }
 
-    /// Deterministic multi-block column-parallel build accumulating `(((0 + H_0) + H_1) + ...)`
-    /// per feature for exact `0`-ULP bit identity with [`Self::build_det_multi_block_row_wise`].
+    /// Deterministic multi-block column/bundle-parallel build accumulating
+    /// `(((0 + H_0) + H_1) + ...)` per group using 1-buffer deterministic block kernels for
+    /// exact `0`-ULP bit identity with [`Self::build_det_multi_block_row_wise`] and unbundled EFB.
     #[allow(clippy::too_many_arguments)]
     fn build_det_multi_block_col_wise(
         &mut self,
@@ -1888,17 +2266,23 @@ impl GbdtWorkspace {
         pool: &ThreadPool,
     ) -> Result<()> {
         let leaf_rows = range.len;
-        let n_active = self.tree_features.len();
-        let parts = if n_active <= 1 || pool.num_threads() <= 1 {
+        let n_active_groups = self.active_exec_groups.len();
+        let parts = if n_active_groups <= 1 || pool.num_threads() <= 1 {
             1
         } else {
-            pool.num_threads().min(n_active).min(MAX_PARALLEL_SLOTS)
+            pool.num_threads()
+                .min(n_active_groups)
+                .min(MAX_PARALLEL_SLOTS)
         };
 
         let columns = dataset.columns();
         let col_metas = dataset.column_metas();
+        let bundles = dataset.bundles();
         let layout_feats = self.layout.features();
-        let tree_features = &self.tree_features;
+        let execution_groups = &self.execution_groups;
+        let exec_group_spans = &self.exec_group_spans;
+        let active_exec_groups = &self.active_exec_groups;
+        let bundle_workspaces = &self.bundle_workspaces;
         let block_totals = &self.block_totals[..num_blocks];
         let grads_all = self.grads.as_slice();
         let ordered_grads = &self.arena.ordered_grads.as_slice()[..leaf_rows];
@@ -1917,59 +2301,36 @@ impl GbdtWorkspace {
             let tmp_bins = scratch0.col_block_hist.as_mut_slice();
             let tmp_counts = scratch0.col_block_counts.as_mut_slice();
 
-            for &f in tree_features {
-                let fm = layout_feats[f];
-                let off = fm.slot_offset;
-                let nb = usize::from(fm.num_bins);
-                let feat_bins = &mut dst_bins[off..off + nb];
-                let feat_counts = &mut dst_counts[off..off + nb];
-                feat_bins.fill(HistBin::zero());
-                feat_counts.fill(0);
-
-                for (b, &bt) in block_totals.iter().enumerate() {
-                    let b_start = b * b_row;
-                    let b_end = (b_start + b_row).min(leaf_rows);
-                    if is_contiguous {
-                        build_column_histogram_contiguous(
-                            &columns[f],
-                            &col_metas[f],
-                            (range.start + b_start)..(range.start + b_end),
-                            &grads_all[range.start + b_start..range.start + b_end],
-                            bt,
-                            &mut tmp_bins[..nb],
-                            &mut tmp_counts[..nb],
-                            KernelBackend::Auto,
-                        )?;
-                    } else {
-                        build_column_histogram_indexed(
-                            &columns[f],
-                            &col_metas[f],
-                            &leaf_indices[b_start..b_end],
-                            &ordered_grads[b_start..b_end],
-                            Some(true),
-                            bt,
-                            &mut tmp_bins[..nb],
-                            &mut tmp_counts[..nb],
-                            KernelBackend::Auto,
-                        )?;
-                    }
-                    merge_histograms(
-                        feat_bins,
-                        feat_counts,
-                        &tmp_bins[..nb],
-                        &tmp_counts[..nb],
-                        KernelBackend::Auto,
-                    )?;
-                }
+            for &g_u32 in active_exec_groups {
+                build_exec_group_det_multi_block(
+                    execution_groups[g_u32 as usize],
+                    columns,
+                    col_metas,
+                    bundles,
+                    bundle_workspaces,
+                    layout_feats,
+                    0,
+                    range,
+                    is_contiguous,
+                    leaf_indices,
+                    grads_all,
+                    ordered_grads,
+                    block_totals,
+                    b_row,
+                    tmp_bins,
+                    tmp_counts,
+                    dst_bins,
+                    dst_counts,
+                )?;
             }
             return Ok(());
         }
 
         let slots: [FeatureHistChunkSlot<'_>; MAX_PARALLEL_SLOTS] =
             [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_PARALLEL_SLOTS];
-        distribute_feature_hist_chunks(
-            layout_feats,
-            tree_features,
+        distribute_exec_group_hist_chunks(
+            exec_group_spans,
+            active_exec_groups,
             dst_bins,
             dst_counts,
             parts,
@@ -1985,7 +2346,7 @@ impl GbdtWorkspace {
                 if tid >= parts {
                     return;
                 }
-                let Some((f_range, base_off, bins_chunk, counts_chunk)) =
+                let Some((g_range, base_off, bins_chunk, counts_chunk)) =
                     slots[tid].lock().unwrap_or_else(|e| e.into_inner()).take()
                 else {
                     return;
@@ -1993,60 +2354,32 @@ impl GbdtWorkspace {
                 let tmp_bins = scratch.col_block_hist.as_mut_slice();
                 let tmp_counts = scratch.col_block_counts.as_mut_slice();
 
-                for &f in &tree_features[f_range] {
-                    let fm = layout_feats[f];
-                    let rel_off = fm.slot_offset - base_off;
-                    let nb = usize::from(fm.num_bins);
-                    let feat_bins = &mut bins_chunk[rel_off..rel_off + nb];
-                    let feat_counts = &mut counts_chunk[rel_off..rel_off + nb];
-                    feat_bins.fill(HistBin::zero());
-                    feat_counts.fill(0);
-
-                    for (b, &bt) in block_totals.iter().enumerate() {
-                        let b_start = b * b_row;
-                        let b_end = (b_start + b_row).min(leaf_rows);
-                        let res = if is_contiguous {
-                            build_column_histogram_contiguous(
-                                &columns[f],
-                                &col_metas[f],
-                                (range.start + b_start)..(range.start + b_end),
-                                &grads_all[range.start + b_start..range.start + b_end],
-                                bt,
-                                &mut tmp_bins[..nb],
-                                &mut tmp_counts[..nb],
-                                KernelBackend::Auto,
-                            )
-                        } else {
-                            build_column_histogram_indexed(
-                                &columns[f],
-                                &col_metas[f],
-                                &leaf_indices[b_start..b_end],
-                                &ordered_grads[b_start..b_end],
-                                Some(true),
-                                bt,
-                                &mut tmp_bins[..nb],
-                                &mut tmp_counts[..nb],
-                                KernelBackend::Auto,
-                            )
-                        };
-                        if let Err(err) = res {
-                            if f < first_err_idx.fetch_min(f, Ordering::Relaxed) {
-                                *first_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
-                            }
-                            return;
+                for &g_u32 in &active_exec_groups[g_range] {
+                    let g = g_u32 as usize;
+                    if let Err(err) = build_exec_group_det_multi_block(
+                        execution_groups[g],
+                        columns,
+                        col_metas,
+                        bundles,
+                        bundle_workspaces,
+                        layout_feats,
+                        base_off,
+                        range,
+                        is_contiguous,
+                        leaf_indices,
+                        grads_all,
+                        ordered_grads,
+                        block_totals,
+                        b_row,
+                        tmp_bins,
+                        tmp_counts,
+                        bins_chunk,
+                        counts_chunk,
+                    ) {
+                        if g < first_err_idx.fetch_min(g, Ordering::Relaxed) {
+                            *first_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
                         }
-                        if let Err(err) = merge_histograms(
-                            feat_bins,
-                            feat_counts,
-                            &tmp_bins[..nb],
-                            &tmp_counts[..nb],
-                            KernelBackend::Auto,
-                        ) {
-                            if f < first_err_idx.fetch_min(f, Ordering::Relaxed) {
-                                *first_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
-                            }
-                            return;
-                        }
+                        return;
                     }
                 }
             })?;
@@ -2060,7 +2393,7 @@ impl GbdtWorkspace {
         Ok(())
     }
 
-    /// Wave-deterministic row-block-parallel build accumulating `(((0 + H_0) + H_1) + ...)`
+    /// Wave-deterministic `RowMajorMultiValBin` build accumulating `(((0 + H_0) + H_1) + ...)`
     /// in waves of `T` blocks (`0`-ULP identical across `1T == NT` and `ForceColWise`).
     #[allow(clippy::too_many_arguments)]
     fn build_det_multi_block_row_wise(
@@ -2070,19 +2403,16 @@ impl GbdtWorkspace {
         is_contiguous: bool,
         num_blocks: usize,
         b_row: usize,
-        dataset: &QuantizedDataset,
         pool: &ThreadPool,
     ) -> Result<()> {
         let leaf_rows = range.len;
         let wave_width = pool.num_threads().min(MAX_PARALLEL_SLOTS);
-        let columns = dataset.columns();
-        let col_metas = dataset.column_metas();
 
         {
             let (dst_bins, dst_counts) = self.arena.histograms.get_slot_and_counts_mut(slot)?;
             Self::zero_active_features_in_slot(
                 &self.layout,
-                &self.tree_features,
+                &self.tree_features_slot_ordered,
                 dst_bins,
                 dst_counts,
             );
@@ -2091,8 +2421,22 @@ impl GbdtWorkspace {
         let mut wave_start = 0usize;
         while wave_start < num_blocks {
             let wave_len = (num_blocks - wave_start).min(wave_width);
-            let layout_feats = self.layout.features();
-            let tree_features = &self.tree_features;
+            let rmb = self
+                .row_major_bin
+                .as_ref()
+                .ok_or_else(|| ArborError::InvalidData {
+                    context: "build_det_multi_block_row_wise",
+                    reason: "row-wise mode selected without materialized RowMajorMultiValBin"
+                        .to_string(),
+                })?;
+            let (act_groups, act_mask) = if self.all_features_active {
+                (None, None)
+            } else {
+                (
+                    Some(self.active_exec_groups.as_slice()),
+                    Some(self.active_chunk_mask.as_slice()),
+                )
+            };
             let block_totals = &self.block_totals[..num_blocks];
             let grads_all = self.grads.as_slice();
             let ordered_grads = &self.arena.ordered_grads.as_slice()[..leaf_rows];
@@ -2113,34 +2457,26 @@ impl GbdtWorkspace {
                 let local_bins = scratch0.local_hist.as_mut_slice();
                 let local_counts = scratch0.local_counts.as_mut_slice();
 
-                for &f in tree_features {
-                    let fm = layout_feats[f];
-                    let off = fm.slot_offset;
-                    let nb = usize::from(fm.num_bins);
-                    if is_contiguous {
-                        build_column_histogram_contiguous(
-                            &columns[f],
-                            &col_metas[f],
-                            (range.start + b_start)..(range.start + b_end),
-                            &grads_all[range.start + b_start..range.start + b_end],
-                            bt,
-                            &mut local_bins[off..off + nb],
-                            &mut local_counts[off..off + nb],
-                            KernelBackend::Auto,
-                        )?;
-                    } else {
-                        build_column_histogram_indexed(
-                            &columns[f],
-                            &col_metas[f],
-                            &leaf_indices[b_start..b_end],
-                            &ordered_grads[b_start..b_end],
-                            Some(true),
-                            bt,
-                            &mut local_bins[off..off + nb],
-                            &mut local_counts[off..off + nb],
-                            KernelBackend::Auto,
-                        )?;
-                    }
+                if is_contiguous {
+                    rmb.build_block_contiguous(
+                        (range.start + b_start)..(range.start + b_end),
+                        &grads_all[range.start + b_start..range.start + b_end],
+                        bt,
+                        act_groups,
+                        act_mask,
+                        local_bins,
+                        local_counts,
+                    )?;
+                } else {
+                    rmb.build_block_indexed(
+                        &leaf_indices[b_start..b_end],
+                        &ordered_grads[b_start..b_end],
+                        bt,
+                        act_groups,
+                        act_mask,
+                        local_bins,
+                        local_counts,
+                    )?;
                 }
             } else {
                 let first_err_idx = AtomicUsize::new(usize::MAX);
@@ -2159,41 +2495,31 @@ impl GbdtWorkspace {
                         let local_bins = scratch.local_hist.as_mut_slice();
                         let local_counts = scratch.local_counts.as_mut_slice();
 
-                        for &f in tree_features {
-                            let fm = layout_feats[f];
-                            let off = fm.slot_offset;
-                            let nb = usize::from(fm.num_bins);
-                            let res = if is_contiguous {
-                                build_column_histogram_contiguous(
-                                    &columns[f],
-                                    &col_metas[f],
-                                    (range.start + b_start)..(range.start + b_end),
-                                    &grads_all[range.start + b_start..range.start + b_end],
-                                    bt,
-                                    &mut local_bins[off..off + nb],
-                                    &mut local_counts[off..off + nb],
-                                    KernelBackend::Auto,
-                                )
-                            } else {
-                                build_column_histogram_indexed(
-                                    &columns[f],
-                                    &col_metas[f],
-                                    &leaf_indices[b_start..b_end],
-                                    &ordered_grads[b_start..b_end],
-                                    Some(true),
-                                    bt,
-                                    &mut local_bins[off..off + nb],
-                                    &mut local_counts[off..off + nb],
-                                    KernelBackend::Auto,
-                                )
-                            };
-                            if let Err(err) = res {
-                                if tid < first_err_idx.fetch_min(tid, Ordering::Relaxed) {
-                                    *first_err.lock().unwrap_or_else(|e| e.into_inner()) =
-                                        Some(err);
-                                }
-                                return;
-                            }
+                        let res = if is_contiguous {
+                            rmb.build_block_contiguous(
+                                (range.start + b_start)..(range.start + b_end),
+                                &grads_all[range.start + b_start..range.start + b_end],
+                                bt,
+                                act_groups,
+                                act_mask,
+                                local_bins,
+                                local_counts,
+                            )
+                        } else {
+                            rmb.build_block_indexed(
+                                &leaf_indices[b_start..b_end],
+                                &ordered_grads[b_start..b_end],
+                                bt,
+                                act_groups,
+                                act_mask,
+                                local_bins,
+                                local_counts,
+                            )
+                        };
+                        if let Err(err) = res
+                            && tid < first_err_idx.fetch_min(tid, Ordering::Relaxed)
+                        {
+                            *first_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
                         }
                     })?;
 
@@ -2210,7 +2536,7 @@ impl GbdtWorkspace {
             let scratches = self.arena.thread_scratch.as_padded_slice();
             Self::merge_wave_into_slot(
                 &self.layout,
-                &self.tree_features,
+                &self.tree_features_slot_ordered,
                 dst_bins,
                 dst_counts,
                 scratches,
@@ -2383,11 +2709,8 @@ impl GbdtWorkspace {
         pool: &ThreadPool,
     ) -> Result<SubtractionStatus> {
         let layout_feats = self.layout.features();
-        let tree_features = &self.tree_features;
-        let total_active_bins: usize = tree_features
-            .iter()
-            .map(|&f| usize::from(layout_feats[f].num_bins))
-            .sum();
+        let tree_features = &self.tree_features_slot_ordered;
+        let total_active_bins = self.total_active_bins;
 
         let ((p_bins, p_counts), (s_bins, s_counts)) = self
             .arena
@@ -2874,10 +3197,313 @@ fn eval_quant_tree(
     }
 }
 
+/// Builds a single-pass histogram for one [`ExecutionGroup`] (either unbundled `Single` or
+/// multi-feature EFB `Bundle`) directly into `(bins_chunk, counts_chunk)` starting at `base_off`.
+#[allow(clippy::too_many_arguments)]
+fn build_exec_group_single_pass(
+    group: ExecutionGroup,
+    columns: &[arborsum_core::dataset::FeatureColumn],
+    col_metas: &[arborsum_core::dataset::FeatureColumnMeta],
+    bundles: &[arborsum_core::dataset::FeatureBundle],
+    bundle_workspaces: &[BundleWorkspace],
+    layout_feats: &[FeatureHistSlotMeta],
+    base_off: usize,
+    range: NodeRange,
+    is_contiguous: bool,
+    leaf_indices: &[u32],
+    leaf_grads: &[GradHess],
+    known_sorted: Option<bool>,
+    leaf_total: HistBin,
+    deterministic_1buf: bool,
+    bins_chunk: &mut [HistBin],
+    counts_chunk: &mut [u32],
+) -> Result<()> {
+    match group {
+        ExecutionGroup::Single { feature } => {
+            let f = feature as usize;
+            let fm = layout_feats[f];
+            let rel_off = fm.slot_offset - base_off;
+            let nb = usize::from(fm.num_bins);
+            let dst_b = &mut bins_chunk[rel_off..rel_off + nb];
+            let dst_c = &mut counts_chunk[rel_off..rel_off + nb];
+            if deterministic_1buf {
+                if is_contiguous {
+                    build_column_histogram_det_block_contiguous(
+                        &columns[f],
+                        &col_metas[f],
+                        range.as_range(),
+                        leaf_grads,
+                        leaf_total,
+                        dst_b,
+                        dst_c,
+                    )
+                } else {
+                    build_column_histogram_det_block_indexed(
+                        &columns[f],
+                        &col_metas[f],
+                        leaf_indices,
+                        leaf_grads,
+                        known_sorted,
+                        leaf_total,
+                        dst_b,
+                        dst_c,
+                    )
+                }
+            } else if is_contiguous {
+                build_column_histogram_contiguous(
+                    &columns[f],
+                    &col_metas[f],
+                    range.as_range(),
+                    leaf_grads,
+                    leaf_total,
+                    dst_b,
+                    dst_c,
+                    KernelBackend::Auto,
+                )
+            } else {
+                build_column_histogram_indexed(
+                    &columns[f],
+                    &col_metas[f],
+                    leaf_indices,
+                    leaf_grads,
+                    known_sorted,
+                    leaf_total,
+                    dst_b,
+                    dst_c,
+                    KernelBackend::Auto,
+                )
+            }
+        }
+        ExecutionGroup::Bundle { bundle_id } => {
+            let b_id = bundle_id as usize;
+            let bundle = &bundles[b_id];
+            let bw = &bundle_workspaces[b_id];
+            let rel_off = bw.slot_start - base_off;
+            let (lut, active_flags) = bw.active_lut_and_flags();
+            let dst_b = &mut bins_chunk[rel_off..rel_off + bw.slot_len];
+            let dst_c = &mut counts_chunk[rel_off..rel_off + bw.slot_len];
+            if is_contiguous {
+                bundle.build_histograms_contiguous(
+                    range.as_range(),
+                    leaf_grads,
+                    leaf_total,
+                    bw.slot_start,
+                    lut,
+                    active_flags,
+                    deterministic_1buf,
+                    dst_b,
+                    dst_c,
+                )
+            } else {
+                bundle.build_histograms_indexed(
+                    leaf_indices,
+                    leaf_grads,
+                    known_sorted,
+                    leaf_total,
+                    bw.slot_start,
+                    lut,
+                    active_flags,
+                    deterministic_1buf,
+                    dst_b,
+                    dst_c,
+                )
+            }
+        }
+    }
+}
+
+/// Builds a deterministic multi-block histogram `(((0 + H_0) + H_1) + ...)` for one
+/// [`ExecutionGroup`] using 1-buffer deterministic block kernels.
+#[allow(clippy::too_many_arguments)]
+fn build_exec_group_det_multi_block(
+    group: ExecutionGroup,
+    columns: &[arborsum_core::dataset::FeatureColumn],
+    col_metas: &[arborsum_core::dataset::FeatureColumnMeta],
+    bundles: &[arborsum_core::dataset::FeatureBundle],
+    bundle_workspaces: &[BundleWorkspace],
+    layout_feats: &[FeatureHistSlotMeta],
+    base_off: usize,
+    range: NodeRange,
+    is_contiguous: bool,
+    leaf_indices: &[u32],
+    grads_all: &[GradHess],
+    ordered_grads: &[GradHess],
+    block_totals: &[HistBin],
+    b_row: usize,
+    tmp_bins: &mut [HistBin],
+    tmp_counts: &mut [u32],
+    bins_chunk: &mut [HistBin],
+    counts_chunk: &mut [u32],
+) -> Result<()> {
+    let leaf_rows = range.len;
+    match group {
+        ExecutionGroup::Single { feature } => {
+            let f = feature as usize;
+            let fm = layout_feats[f];
+            let rel_off = fm.slot_offset - base_off;
+            let nb = usize::from(fm.num_bins);
+            let feat_bins = &mut bins_chunk[rel_off..rel_off + nb];
+            let feat_counts = &mut counts_chunk[rel_off..rel_off + nb];
+            feat_bins.fill(HistBin::zero());
+            feat_counts.fill(0);
+
+            for (b, &bt) in block_totals.iter().enumerate() {
+                let b_start = b * b_row;
+                let b_end = (b_start + b_row).min(leaf_rows);
+                if is_contiguous {
+                    build_column_histogram_det_block_contiguous(
+                        &columns[f],
+                        &col_metas[f],
+                        (range.start + b_start)..(range.start + b_end),
+                        &grads_all[range.start + b_start..range.start + b_end],
+                        bt,
+                        &mut tmp_bins[..nb],
+                        &mut tmp_counts[..nb],
+                    )?;
+                } else {
+                    build_column_histogram_det_block_indexed(
+                        &columns[f],
+                        &col_metas[f],
+                        &leaf_indices[b_start..b_end],
+                        &ordered_grads[b_start..b_end],
+                        Some(true),
+                        bt,
+                        &mut tmp_bins[..nb],
+                        &mut tmp_counts[..nb],
+                    )?;
+                }
+                merge_histograms(
+                    feat_bins,
+                    feat_counts,
+                    &tmp_bins[..nb],
+                    &tmp_counts[..nb],
+                    KernelBackend::Auto,
+                )?;
+            }
+            Ok(())
+        }
+        ExecutionGroup::Bundle { bundle_id } => {
+            let b_id = bundle_id as usize;
+            let bundle = &bundles[b_id];
+            let bw = &bundle_workspaces[b_id];
+            let rel_off = bw.slot_start - base_off;
+            let (lut, active_flags) = bw.active_lut_and_flags();
+            let group_bins = &mut bins_chunk[rel_off..rel_off + bw.slot_len];
+            let group_counts = &mut counts_chunk[rel_off..rel_off + bw.slot_len];
+
+            for (sub_idx, sub) in bundle.sub_features().iter().enumerate() {
+                if !bw.all_subs_active && !bw.active_sub_flags[sub_idx] {
+                    continue;
+                }
+                let sub_rel = layout_feats[sub.feature as usize].slot_offset - bw.slot_start;
+                let nb = usize::from(sub.num_bins);
+                group_bins[sub_rel..sub_rel + nb].fill(HistBin::zero());
+                group_counts[sub_rel..sub_rel + nb].fill(0);
+            }
+
+            let blk_bins = &mut tmp_bins[..bw.slot_len];
+            let blk_counts = &mut tmp_counts[..bw.slot_len];
+
+            for (b, &bt) in block_totals.iter().enumerate() {
+                let b_start = b * b_row;
+                let b_end = (b_start + b_row).min(leaf_rows);
+                if is_contiguous {
+                    bundle.build_histograms_contiguous(
+                        (range.start + b_start)..(range.start + b_end),
+                        &grads_all[range.start + b_start..range.start + b_end],
+                        bt,
+                        bw.slot_start,
+                        lut,
+                        active_flags,
+                        true,
+                        blk_bins,
+                        blk_counts,
+                    )?;
+                } else {
+                    bundle.build_histograms_indexed(
+                        &leaf_indices[b_start..b_end],
+                        &ordered_grads[b_start..b_end],
+                        Some(true),
+                        bt,
+                        bw.slot_start,
+                        lut,
+                        active_flags,
+                        true,
+                        blk_bins,
+                        blk_counts,
+                    )?;
+                }
+                for (sub_idx, sub) in bundle.sub_features().iter().enumerate() {
+                    if !bw.all_subs_active && !bw.active_sub_flags[sub_idx] {
+                        continue;
+                    }
+                    let sub_rel = layout_feats[sub.feature as usize].slot_offset - bw.slot_start;
+                    let nb = usize::from(sub.num_bins);
+                    merge_histograms(
+                        &mut group_bins[sub_rel..sub_rel + nb],
+                        &mut group_counts[sub_rel..sub_rel + nb],
+                        &blk_bins[sub_rel..sub_rel + nb],
+                        &blk_counts[sub_rel..sub_rel + nb],
+                        KernelBackend::Auto,
+                    )?;
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Splits `(dst_bins, dst_counts)` into `parts` strictly disjoint mutable sub-slices aligned to
-/// ascending `tree_features` `slot_offset` boundaries, storing them in stack `slots`.
+/// ascending `active_exec_groups` `slot_start` boundaries, storing them in stack `slots`.
+fn distribute_exec_group_hist_chunks<'a>(
+    exec_group_spans: &[ExecGroupSpan],
+    active_exec_groups: &[u32],
+    dst_bins: &'a mut [HistBin],
+    dst_counts: &'a mut [u32],
+    parts: usize,
+    slots: &[FeatureHistChunkSlot<'a>; MAX_PARALLEL_SLOTS],
+) {
+    let n_active = active_exec_groups.len();
+    let base = n_active / parts;
+    let rem = n_active % parts;
+
+    let mut rest_bins = dst_bins;
+    let mut rest_counts = dst_counts;
+    let mut cur_bin_offset = 0usize;
+    let mut g_pos = 0usize;
+
+    for (tid, slot) in slots.iter().take(parts).enumerate() {
+        let len = base + usize::from(tid < rem);
+        let g_end = g_pos + len;
+        let first_g = active_exec_groups[g_pos] as usize;
+        let start_off = exec_group_spans[first_g].slot_start;
+
+        let skip = start_off - cur_bin_offset;
+        let (_, aligned_bins) = rest_bins.split_at_mut(skip);
+        let (_, aligned_counts) = rest_counts.split_at_mut(skip);
+
+        let end_off = if tid + 1 < parts {
+            exec_group_spans[active_exec_groups[g_end] as usize].slot_start
+        } else {
+            let last_span = exec_group_spans[active_exec_groups[g_end - 1] as usize];
+            last_span.slot_start + last_span.slot_len
+        };
+        let chunk_bins_len = end_off - start_off;
+        let (hb, tb) = aligned_bins.split_at_mut(chunk_bins_len);
+        let (hc, tc) = aligned_counts.split_at_mut(chunk_bins_len);
+
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((g_pos..g_end, start_off, hb, hc));
+        cur_bin_offset = end_off;
+        rest_bins = tb;
+        rest_counts = tc;
+        g_pos = g_end;
+    }
+}
+
+/// Splits `(dst_bins, dst_counts)` into `parts` strictly disjoint mutable sub-slices aligned to
+/// ascending `tree_features_slot_ordered` `slot_offset` boundaries, storing them in stack `slots`.
 fn distribute_feature_hist_chunks<'a>(
-    layout_feats: &[arborsum_core::kernels::FeatureHistSlotMeta],
+    layout_feats: &[FeatureHistSlotMeta],
     tree_features: &[usize],
     dst_bins: &'a mut [HistBin],
     dst_counts: &'a mut [u32],
@@ -3648,6 +4274,1210 @@ mod tests {
                             "bit mismatch at row {r} for {kind:?} mode={mode:?} threads={n_threads}"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    /// Helper fitting a workspace directly to collect exact `TreeEnsemble`, training scores,
+    /// feature importances, and held-out predictions.
+    #[allow(clippy::type_complexity)]
+    fn fit_workspace_and_predict(
+        cfg: &BoostingConfig,
+        dataset: &QuantizedDataset,
+        mappers: &BinMappers,
+        train_y: &[f32],
+        test_view: RowMajorView<'_, f32>,
+        pool: &ThreadPool,
+    ) -> (
+        arborsum_core::tree::TreeEnsemble,
+        Vec<f64>,
+        Vec<u64>,
+        Vec<f64>,
+        Vec<f64>,
+    ) {
+        let mut ws = GbdtWorkspace::try_new(cfg, dataset, mappers, pool).unwrap();
+        let mut buf = ws.allocate_tree_buffer();
+        let targets = TrainingTargets::new(train_y);
+        let base_score = ws.init_scores_from_targets(&targets, None, pool).unwrap();
+        let post = match cfg.objective {
+            ObjectiveSpec::L2 => arborsum_core::tree::PostTransform::Identity,
+            ObjectiveSpec::BinaryLogLoss => arborsum_core::tree::PostTransform::Sigmoid,
+            _ => unreachable!(),
+        };
+        let mut ens = arborsum_core::tree::TreeEnsemble::try_empty(
+            dataset.n_features(),
+            vec![base_score],
+            post,
+        )
+        .unwrap();
+        for it in 0..cfg.n_estimators as usize {
+            let tree = ws
+                .build_next_tree(it, 0, dataset, mappers, &targets, pool, &mut buf)
+                .unwrap();
+            ens.push_tree(tree).unwrap();
+        }
+        let mut preds = vec![0.0_f64; test_view.n_rows()];
+        ens.predict_row_major_f32_into(test_view, false, &mut preds, pool)
+            .unwrap();
+        (
+            ens,
+            ws.scores().to_vec(),
+            ws.feature_importance_split().to_vec(),
+            ws.feature_importance_gain().to_vec(),
+            preds,
+        )
+    }
+
+    fn assert_f64_slices_bit_exact(actual: &[f64], expected: &[f64], label: &str) {
+        assert_eq!(actual.len(), expected.len(), "{label}: length mismatch");
+        for (i, (&a, &b)) in actual.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "{label}: bit mismatch at index {i}: actual={a} expected={b}"
+            );
+        }
+    }
+
+    // M4-T14: Lossless EFB end-to-end 0-ULP bit identity across all 4 BundledColumn variants
+    // (`DenseU8`, `DenseU16`, `SparseU8`, `SparseU16`), `WideSparseEfb`, `1T` & `4T`, and
+    // `ForceColWise` & `ForceRowWise`.
+    #[test]
+    fn m4_t14_lossless_efb_end_to_end_zero_ulp_bit_identity() {
+        use arborsum_core::dataset::BundledColumn;
+
+        let n_rows = 2_000usize;
+        let train_rows = 1_600usize;
+        let test_rows = n_rows - train_rows;
+
+        // Schema:
+        // - 2 dense cols (col 0: 8 bins -> DenseU4; col 1: 32 bins -> DenseU8, with NaNs)
+        // - 6 dense-bundle u8 blocks: 16 disjoint cols x 8 vals, 94% active -> BundledColumn::DenseU8
+        // - 2 dense-bundle u16 blocks: 16 disjoint cols x 20 vals, 90% active -> BundledColumn::DenseU16
+        // - 1 sparse-bundle u8 block: 12 disjoint cols x 8 vals, 20% active (r % 5 == 0) -> BundledColumn::SparseU8
+        // - 1 sparse-bundle u16 block: 24 disjoint cols x 14 vals, 20% active (r % 5 == 0) -> BundledColumn::SparseU16
+        // Both sparse blocks activate on the exact same `r % 5 == 0` rows so 0-conflict EFB keeps
+        // them in separate `SparseU8` and `SparseU16` bundles!
+        let n_dense = 2usize;
+        let d8_blocks = 8usize;
+        let d8_width = 16usize;
+        let d16_blocks = 2usize;
+        let d16_width = 16usize;
+        let s8_width = 12usize;
+        let s16_width = 24usize;
+        let n_cols = n_dense + d8_blocks * d8_width + d16_blocks * d16_width + s8_width + s16_width;
+
+        let mut rng = Xoshiro256PlusPlus::from_seed(202_604);
+        let mut features = vec![0.0_f32; n_rows * n_cols];
+        let mut targets = vec![0.0_f32; n_rows];
+
+        let d8_start = n_dense;
+        let d16_start = d8_start + d8_blocks * d8_width;
+        let s8_start = d16_start + d16_blocks * d16_width;
+        let s16_start = s8_start + s8_width;
+
+        for (r, target_slot) in targets.iter_mut().enumerate() {
+            let base = r * n_cols;
+            let x0 = (r % 8) as f32;
+            let x1 = if r.is_multiple_of(41) {
+                f32::NAN
+            } else {
+                ((r * 13) % 32) as f32 - 16.0
+            };
+            features[base] = x0;
+            features[base + 1] = x1;
+
+            let mut signal = 0.2 * f64::from(x0)
+                + if x1.is_nan() {
+                    1.5
+                } else {
+                    -0.1 * f64::from(x1)
+                };
+
+            for blk in 0..d8_blocks {
+                if rng.next_f64() < 0.94 {
+                    let slot = rng.next_usize_below(d8_width);
+                    let v = ((rng.next_usize_below(7) + 1) as f32)
+                        * if (blk + slot).is_multiple_of(2) {
+                            1.0
+                        } else {
+                            -1.0
+                        };
+                    features[base + d8_start + blk * d8_width + slot] = v;
+                    signal += 0.25 * f64::from(v) * if slot < 8 { 1.0 } else { -0.5 };
+                }
+            }
+            for blk in 0..d16_blocks {
+                if rng.next_f64() < 0.90 {
+                    let slot = rng.next_usize_below(d16_width);
+                    let v = (rng.next_usize_below(19) + 1) as f32;
+                    features[base + d16_start + blk * d16_width + slot] = v;
+                    signal += 0.08 * f64::from(v) * if blk == 0 { 1.0 } else { -1.0 };
+                }
+            }
+            if r.is_multiple_of(5) {
+                let k = r / 5;
+                let slot8 = k % s8_width;
+                let v8 = ((k / s8_width) % 7 + 1) as f32;
+                features[base + s8_start + slot8] = v8;
+                signal += 0.4 * f64::from(v8);
+
+                let slot16 = k % s16_width;
+                let v16 = ((k / s16_width) % 13 + 1) as f32;
+                features[base + s16_start + slot16] = v16;
+                signal -= 0.15 * f64::from(v16);
+            }
+            *target_slot = (signal + (rng.next_f64() - 0.5) * 0.4) as f32;
+        }
+
+        let kinds = vec![FeatureKind::Numerical; n_cols];
+        let train_view =
+            RowMajorView::try_new(&features[..train_rows * n_cols], train_rows, n_cols).unwrap();
+        let test_view =
+            RowMajorView::try_new(&features[train_rows * n_cols..], test_rows, n_cols).unwrap();
+        let train_y = &targets[..train_rows];
+
+        let binning_off = BinningConfig {
+            max_bin: 64,
+            min_data_in_bin: 1,
+            subsample_for_bin: train_rows,
+            enable_efb: false,
+            max_efb_conflict_rate: 0.0,
+            sparse_threshold: 0.7,
+        };
+        let binning_on = BinningConfig {
+            enable_efb: true,
+            ..binning_off
+        };
+        let det = DeterminismConfig {
+            seed: 42,
+            deterministic: true,
+            deterministic_row_block_size: 128,
+        };
+
+        let pool1 = ThreadPool::new(1).unwrap();
+        let pool4 = ThreadPool::new(4).unwrap();
+
+        let (ds_off, m_off) =
+            QuantizedDataset::from_row_major_f32(train_view, &kinds, &binning_off, &det, &pool4)
+                .unwrap();
+        let (ds_on_1t, m_on_1t) =
+            QuantizedDataset::from_row_major_f32(train_view, &kinds, &binning_on, &det, &pool1)
+                .unwrap();
+        let (ds_on_4t, m_on_4t) =
+            QuantizedDataset::from_row_major_f32(train_view, &kinds, &binning_on, &det, &pool4)
+                .unwrap();
+
+        assert_eq!(m_off, m_on_1t);
+        assert_eq!(m_on_1t, m_on_4t);
+        assert_eq!(ds_on_1t, ds_on_4t);
+        assert!(ds_on_4t.num_bundles() >= 4);
+
+        let mut has_d8 = false;
+        let mut has_d16 = false;
+        let mut has_s8 = false;
+        let mut has_s16 = false;
+        for bundle in ds_on_4t.bundles() {
+            assert_eq!(bundle.conflict_count(), 0);
+            match bundle.column() {
+                BundledColumn::DenseU8 { .. } => has_d8 = true,
+                BundledColumn::DenseU16 { .. } => has_d16 = true,
+                BundledColumn::SparseU8 { .. } => has_s8 = true,
+                BundledColumn::SparseU16 { .. } => has_s16 = true,
+            }
+        }
+        assert!(
+            has_d8 && has_d16 && has_s8 && has_s16,
+            "expected all 4 BundledColumn variants (d8={has_d8}, d16={has_d16}, s8={has_s8}, s16={has_s16})"
+        );
+
+        assert!(
+            ds_on_4t.storage_bytes() * 3 < ds_off.storage_bytes(),
+            "expected >3x EFB storage reduction: bundled={} B vs unbundled={} B",
+            ds_on_4t.storage_bytes(),
+            ds_off.storage_bytes()
+        );
+        for f in 0..n_cols {
+            if ds_on_4t.feature_bundle_location(f).is_some() {
+                assert!(ds_on_4t.column(f).unwrap().is_trivial());
+            }
+        }
+
+        let mut base_cfg = BoostingConfig {
+            objective: ObjectiveSpec::L2,
+            n_estimators: 12,
+            learning_rate: 0.1,
+            subsample: 0.8,
+            colsample_bytree: 0.75,
+            colsample_bynode: 0.75,
+            binning: binning_off,
+            ..BoostingConfig::default()
+        };
+        base_cfg.growth = TreeGrowthConfig {
+            policy: TreeGrowthPolicy::LeafWise {
+                num_leaves: 15,
+                max_depth: Some(6),
+            },
+            min_child_samples: 5,
+            min_child_weight: 1e-3,
+            min_split_gain: 0.0,
+        };
+        base_cfg.regularization.reg_lambda = 1.0;
+        base_cfg.determinism = det;
+
+        let mut ref_cfg = base_cfg.clone();
+        ref_cfg.parallelism = ParallelismConfig {
+            num_threads: Some(1),
+            mode: ParallelMode::ForceColWise,
+        };
+        let (ref_ens, ref_scores, ref_imp_split, ref_imp_gain, ref_preds) =
+            fit_workspace_and_predict(&ref_cfg, &ds_off, &m_off, train_y, test_view, &pool1);
+
+        for (label, ds, mappers, pool, mode) in [
+            (
+                "efb-1t-col",
+                &ds_on_1t,
+                &m_on_1t,
+                &pool1,
+                ParallelMode::ForceColWise,
+            ),
+            (
+                "efb-4t-col",
+                &ds_on_4t,
+                &m_on_4t,
+                &pool4,
+                ParallelMode::ForceColWise,
+            ),
+            (
+                "efb-4t-row",
+                &ds_on_4t,
+                &m_on_4t,
+                &pool4,
+                ParallelMode::ForceRowWise,
+            ),
+            (
+                "efb-4t-auto",
+                &ds_on_4t,
+                &m_on_4t,
+                &pool4,
+                ParallelMode::Auto,
+            ),
+        ] {
+            let mut cfg = base_cfg.clone();
+            cfg.binning = binning_on;
+            cfg.parallelism = ParallelismConfig {
+                num_threads: Some(pool.num_threads()),
+                mode,
+            };
+            let (ens, scores, imp_split, imp_gain, preds) =
+                fit_workspace_and_predict(&cfg, ds, mappers, train_y, test_view, pool);
+
+            assert_eq!(ens, ref_ens, "{label}: FlatTree / TreeNodeStat mismatch");
+            assert_eq!(
+                imp_split, ref_imp_split,
+                "{label}: split importance mismatch"
+            );
+            assert_f64_slices_bit_exact(&imp_gain, &ref_imp_gain, &format!("{label} gain_imp"));
+            assert_f64_slices_bit_exact(&scores, &ref_scores, &format!("{label} train scores"));
+            assert_f64_slices_bit_exact(&preds, &ref_preds, &format!("{label} test preds"));
+            let max_abs_diff = preds
+                .iter()
+                .zip(&ref_preds)
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            assert_eq!(max_abs_diff, 0.0, "{label}: max_abs_diff != 0.0");
+        }
+
+        // Also confirm 0-ULP lossless EFB parity on canonical `WideSparseEfb` Smoke workload.
+        let wide = SyntheticDataset::generate(&SyntheticSpec::for_workload(
+            WorkloadKind::WideSparseEfb,
+            WorkloadScale::Smoke,
+            77,
+        ))
+        .unwrap();
+        let w_view = RowMajorView::try_new(&wide.features, wide.n_rows, wide.n_cols).unwrap();
+        let mut w_cfg_off = BoostingConfig {
+            objective: ObjectiveSpec::L2,
+            n_estimators: 8,
+            learning_rate: 0.1,
+            subsample: 0.8,
+            colsample_bytree: 0.8,
+            colsample_bynode: 0.8,
+            binning: BinningConfig {
+                enable_efb: false,
+                max_efb_conflict_rate: 0.0,
+                ..BinningConfig::default()
+            },
+            determinism: DeterminismConfig {
+                seed: 77,
+                deterministic: true,
+                deterministic_row_block_size: 256,
+            },
+            parallelism: ParallelismConfig {
+                num_threads: Some(4),
+                mode: ParallelMode::Auto,
+            },
+            ..BoostingConfig::default()
+        };
+        let mut w_cfg_on = w_cfg_off.clone();
+        w_cfg_on.binning.enable_efb = true;
+        w_cfg_off.growth.min_child_samples = 5;
+        w_cfg_on.growth.min_child_samples = 5;
+
+        let (w_ds_off, w_m_off) = QuantizedDataset::from_row_major_f32(
+            w_view,
+            &wide.feature_kinds,
+            &w_cfg_off.binning,
+            &w_cfg_off.determinism,
+            &pool4,
+        )
+        .unwrap();
+        let (w_ds_on, w_m_on) = QuantizedDataset::from_row_major_f32(
+            w_view,
+            &wide.feature_kinds,
+            &w_cfg_on.binning,
+            &w_cfg_on.determinism,
+            &pool4,
+        )
+        .unwrap();
+        assert!(w_ds_on.num_bundles() >= 2);
+        let m_w_off = GbdtBooster::new(w_cfg_off)
+            .unwrap()
+            .fit_quantized_with_pool(
+                &w_ds_off,
+                &w_m_off,
+                &wide.targets,
+                FitOptions::default(),
+                &pool4,
+            )
+            .unwrap();
+        let m_w_on = GbdtBooster::new(w_cfg_on)
+            .unwrap()
+            .fit_quantized_with_pool(
+                &w_ds_on,
+                &w_m_on,
+                &wide.targets,
+                FitOptions::default(),
+                &pool4,
+            )
+            .unwrap();
+        assert_eq!(m_w_off.ensemble(), m_w_on.ensemble());
+        let pw_off = m_w_off.predict_row_major_f32(w_view).unwrap();
+        let pw_on = m_w_on.predict_row_major_f32(w_view).unwrap();
+        assert_f64_slices_bit_exact(&pw_on, &pw_off, "WideSparseEfb lossless EFB preds");
+    }
+
+    // M4-T15: End-to-end GBDT training on `DenseU4` (`max_bin = 16`, `most_freq_bin > 0`),
+    // `DenseU16` (`max_bin = 512`), lossy EFB (`max_efb_conflict_rate = 0.01` structural
+    // consistency & bounded error <= 1.5% MSE with >= 4x storage compression), and
+    // `WideSparseEfb` (`max_efb_conflict_rate = 1e-4`).
+    #[test]
+    fn m4_t15_dense_u4_u16_and_lossy_efb_consistency_and_convergence() {
+        let pool1 = ThreadPool::new(1).unwrap();
+        let pool4 = ThreadPool::new(4).unwrap();
+        let det = DeterminismConfig {
+            seed: 2026,
+            deterministic: true,
+            deterministic_row_block_size: 256,
+        };
+
+        // Part A1: `DenseU4` (`max_bin = 16` with `most_freq_bin > 0` on half the columns!).
+        {
+            let n_rows = 1_500usize;
+            let n_cols = 8usize;
+            let mut rng = Xoshiro256PlusPlus::from_seed(111);
+            let mut x = vec![0.0_f32; n_rows * n_cols];
+            let mut y = vec![0.0_f32; n_rows];
+            for r in 0..n_rows {
+                let mut s = 0.0_f64;
+                for c in 0..n_cols {
+                    // For even cols, center 16 discrete values around 0.0 (-7..=8) so bin 7
+                    // (`default_bin == most_freq_bin == 7 > 0`, `sparse_rate < 0.7`) keeps all
+                    // 16 bins strictly inside `DenseU4`!
+                    let v = if c % 2 == 0 {
+                        if rng.next_f64() < 0.40 {
+                            0.0_f32
+                        } else {
+                            (rng.next_usize_below(16) as i32 - 7) as f32
+                        }
+                    } else {
+                        (rng.next_usize_below(16)) as f32
+                    };
+                    x[r * n_cols + c] = v;
+                    s += if c % 2 == 0 { 0.35 } else { -0.25 } * f64::from(v);
+                }
+                y[r] = (s + 0.05 * f64::from(x[r * n_cols]) * f64::from(x[r * n_cols + 1])) as f32;
+            }
+            let view = RowMajorView::try_new(&x, n_rows, n_cols).unwrap();
+            let kinds = vec![FeatureKind::Numerical; n_cols];
+            let binning = BinningConfig {
+                max_bin: 16,
+                min_data_in_bin: 1,
+                subsample_for_bin: n_rows,
+                enable_efb: false,
+                max_efb_conflict_rate: 0.0,
+                sparse_threshold: 0.7,
+            };
+            let (qds, mappers) =
+                QuantizedDataset::from_row_major_f32(view, &kinds, &binning, &det, &pool4).unwrap();
+            for f in 0..n_cols {
+                assert!(
+                    qds.column(f).unwrap().is_dense_u4(),
+                    "col {f} must be DenseU4"
+                );
+            }
+            assert!(qds.column_meta(0).unwrap().most_freq_bin > 0);
+            assert_eq!(qds.storage_bytes(), n_cols * n_rows.div_ceil(2));
+
+            let mut cfg = BoostingConfig {
+                objective: ObjectiveSpec::L2,
+                n_estimators: 20,
+                learning_rate: 0.15,
+                binning,
+                determinism: det,
+                parallelism: ParallelismConfig {
+                    num_threads: Some(4),
+                    mode: ParallelMode::ForceColWise,
+                },
+                ..BoostingConfig::default()
+            };
+            cfg.regularization.reg_lambda = 1.0;
+            let m_col_4t = GbdtBooster::new(cfg.clone())
+                .unwrap()
+                .fit_quantized_with_pool(&qds, &mappers, &y, FitOptions::default(), &pool4)
+                .unwrap();
+            cfg.parallelism.mode = ParallelMode::ForceRowWise;
+            let m_row_4t = GbdtBooster::new(cfg.clone())
+                .unwrap()
+                .fit_quantized_with_pool(&qds, &mappers, &y, FitOptions::default(), &pool4)
+                .unwrap();
+            cfg.parallelism.num_threads = Some(1);
+            let m_row_1t = GbdtBooster::new(cfg)
+                .unwrap()
+                .fit_quantized_with_pool(&qds, &mappers, &y, FitOptions::default(), &pool1)
+                .unwrap();
+
+            assert_eq!(m_col_4t.ensemble(), m_row_4t.ensemble());
+            assert_eq!(m_col_4t.ensemble(), m_row_1t.ensemble());
+            let preds = m_col_4t.predict_row_major_f32(view).unwrap();
+            let r2 = metrics::r2_score(&preds, &y, None).unwrap();
+            assert!(r2 > 0.85, "DenseU4 R^2 expected > 0.85, got {r2}");
+        }
+
+        // Part A2: `DenseU16` (`max_bin = 512`, exercising > 384-bin 1-buffer prefetch path).
+        {
+            let n_rows = 2_000usize;
+            let n_cols = 4usize;
+            let mut rng = Xoshiro256PlusPlus::from_seed(222);
+            let mut x = vec![0.0_f32; n_rows * n_cols];
+            let mut y = vec![0.0_f32; n_rows];
+            for r in 0..n_rows {
+                let x0 = (rng.next_f64() * 100.0 - 50.0) as f32;
+                let x1 = (rng.next_f64() * 100.0 - 50.0) as f32;
+                let x2 = (rng.next_f64() * 10.0 - 5.0) as f32;
+                let x3 = (rng.next_f64() * 10.0 - 5.0) as f32;
+                x[r * n_cols] = x0;
+                x[r * n_cols + 1] = x1;
+                x[r * n_cols + 2] = x2;
+                x[r * n_cols + 3] = x3;
+                y[r] = (0.04 * f64::from(x0) * f64::from(x2) - 0.03 * f64::from(x1)
+                    + 0.5 * f64::from(x3).abs()) as f32;
+            }
+            let view = RowMajorView::try_new(&x, n_rows, n_cols).unwrap();
+            let kinds = vec![FeatureKind::Numerical; n_cols];
+            let binning = BinningConfig {
+                max_bin: 512,
+                min_data_in_bin: 1,
+                subsample_for_bin: n_rows,
+                enable_efb: false,
+                max_efb_conflict_rate: 0.0,
+                sparse_threshold: 0.7,
+            };
+            let (qds, mappers) =
+                QuantizedDataset::from_row_major_f32(view, &kinds, &binning, &det, &pool4).unwrap();
+            for f in 0..n_cols {
+                assert!(
+                    qds.column(f).unwrap().is_dense_u16(),
+                    "col {f} must be DenseU16"
+                );
+                assert!(qds.column_meta(f).unwrap().num_bins > 384);
+            }
+            assert_eq!(qds.storage_bytes(), n_cols * n_rows * 2);
+
+            let mut cfg = BoostingConfig {
+                objective: ObjectiveSpec::L2,
+                n_estimators: 25,
+                learning_rate: 0.15,
+                binning,
+                determinism: det,
+                parallelism: ParallelismConfig {
+                    num_threads: Some(4),
+                    mode: ParallelMode::ForceColWise,
+                },
+                ..BoostingConfig::default()
+            };
+            cfg.regularization.reg_lambda = 1.0;
+            let m_col_4t = GbdtBooster::new(cfg.clone())
+                .unwrap()
+                .fit_quantized_with_pool(&qds, &mappers, &y, FitOptions::default(), &pool4)
+                .unwrap();
+            cfg.parallelism.mode = ParallelMode::ForceRowWise;
+            let m_row_4t = GbdtBooster::new(cfg.clone())
+                .unwrap()
+                .fit_quantized_with_pool(&qds, &mappers, &y, FitOptions::default(), &pool4)
+                .unwrap();
+            cfg.parallelism.num_threads = Some(1);
+            let m_col_1t = GbdtBooster::new(cfg)
+                .unwrap()
+                .fit_quantized_with_pool(&qds, &mappers, &y, FitOptions::default(), &pool1)
+                .unwrap();
+
+            assert_eq!(m_col_4t.ensemble(), m_row_4t.ensemble());
+            assert_eq!(m_col_4t.ensemble(), m_col_1t.ensemble());
+            let preds = m_col_4t.predict_row_major_f32(view).unwrap();
+            let r2 = metrics::r2_score(&preds, &y, None).unwrap();
+            assert!(r2 > 0.85, "DenseU16 R^2 expected > 0.85, got {r2}");
+        }
+
+        // Part B: Lossy EFB (`max_efb_conflict_rate = 0.01`) on noisy multi-hot dataset with ~0.4%
+        // within-block row overlaps -> 1T == 4T 0-ULP identity, exact split sample-count
+        // conservation, >= 4x storage compression, and held-out validation MSE within <= 1.5%
+        // of unbundled baseline.
+        {
+            let n_rows = 2_400usize;
+            let train_rows = 1_920usize;
+            let test_rows = n_rows - train_rows;
+            // 16 blocks x 8 sparse cols (12% active each -> 88% sparse -> SparseU8; cross-block
+            // overlap ~1.44% > 1.0% budget while within-block noise ~0.4% < 1.0% budget -> each
+            // block packs cleanly into a 1 B/row BundledColumn::DenseU8 vs 4.8 B/row unbundled!).
+            let n_blocks = 16usize;
+            let width = 8usize;
+            let n_cols = 1 + n_blocks * width;
+
+            let mut rng = Xoshiro256PlusPlus::from_seed(333);
+            let mut features = vec![0.0_f32; n_rows * n_cols];
+            let mut targets = vec![0.0_f32; n_rows];
+
+            for (r, target_slot) in targets.iter_mut().enumerate() {
+                let base = r * n_cols;
+                let x0 = (rng.next_f64() * 4.0 - 2.0) as f32;
+                features[base] = x0;
+                let mut sig = 2.0 * f64::from(x0);
+
+                for blk in 0..n_blocks {
+                    if rng.next_f64() < 0.96 {
+                        let slot = rng.next_usize_below(width);
+                        let val = ((rng.next_usize_below(6) + 1) as f32)
+                            * if slot.is_multiple_of(2) { 1.0 } else { -1.0 };
+                        features[base + 1 + blk * width + slot] = val;
+                        sig += 0.25 * f64::from(val) * if blk < 8 { 1.0 } else { -0.8 };
+
+                        // Inject ~0.4% conflict noise within each block (`conflict_count > 0`).
+                        if rng.next_f64() < 0.004 {
+                            let alt = (slot + 1 + rng.next_usize_below(width - 1)) % width;
+                            let c_val = (rng.next_usize_below(4) + 1) as f32;
+                            features[base + 1 + blk * width + alt] = c_val;
+                        }
+                    }
+                }
+                *target_slot = (sig + (rng.next_f64() - 0.5) * 0.5) as f32;
+            }
+
+            let kinds = vec![FeatureKind::Numerical; n_cols];
+            let train_view =
+                RowMajorView::try_new(&features[..train_rows * n_cols], train_rows, n_cols)
+                    .unwrap();
+            let test_view =
+                RowMajorView::try_new(&features[train_rows * n_cols..], test_rows, n_cols).unwrap();
+            let train_y = &targets[..train_rows];
+            let test_y = &targets[train_rows..];
+
+            let binning_off = BinningConfig {
+                max_bin: 32,
+                min_data_in_bin: 2,
+                subsample_for_bin: train_rows,
+                enable_efb: false,
+                max_efb_conflict_rate: 0.0,
+                sparse_threshold: 0.7,
+            };
+            let binning_lossy = BinningConfig {
+                enable_efb: true,
+                max_efb_conflict_rate: 0.01,
+                ..binning_off
+            };
+
+            let (ds_off, m_off) = QuantizedDataset::from_row_major_f32(
+                train_view,
+                &kinds,
+                &binning_off,
+                &det,
+                &pool4,
+            )
+            .unwrap();
+            let (ds_lossy_1t, m_lossy_1t) = QuantizedDataset::from_row_major_f32(
+                train_view,
+                &kinds,
+                &binning_lossy,
+                &det,
+                &pool1,
+            )
+            .unwrap();
+            let (ds_lossy_4t, m_lossy_4t) = QuantizedDataset::from_row_major_f32(
+                train_view,
+                &kinds,
+                &binning_lossy,
+                &det,
+                &pool4,
+            )
+            .unwrap();
+
+            assert_eq!(ds_lossy_1t, ds_lossy_4t);
+            assert_eq!(m_lossy_1t, m_lossy_4t);
+            assert!(ds_lossy_4t.num_bundles() >= n_blocks);
+            let total_conflicts: usize = ds_lossy_4t
+                .bundles()
+                .iter()
+                .map(|b| b.conflict_count())
+                .sum();
+            assert!(
+                total_conflicts > 0,
+                "expected nonzero conflicts in lossy EFB test"
+            );
+            assert!(
+                ds_lossy_4t.storage_bytes() * 4 <= ds_off.storage_bytes(),
+                "expected >=4x column storage compression: lossy={} B vs unbundled={} B",
+                ds_lossy_4t.storage_bytes(),
+                ds_off.storage_bytes()
+            );
+
+            let mut cfg_off = BoostingConfig {
+                objective: ObjectiveSpec::L2,
+                n_estimators: 25,
+                learning_rate: 0.1,
+                binning: binning_off,
+                determinism: det,
+                parallelism: ParallelismConfig {
+                    num_threads: Some(4),
+                    mode: ParallelMode::Auto,
+                },
+                ..BoostingConfig::default()
+            };
+            cfg_off.regularization.reg_lambda = 1.0;
+
+            let mut cfg_lossy_1t = cfg_off.clone();
+            cfg_lossy_1t.binning = binning_lossy;
+            cfg_lossy_1t.parallelism = ParallelismConfig {
+                num_threads: Some(1),
+                mode: ParallelMode::ForceColWise,
+            };
+
+            let mut cfg_lossy_4t = cfg_lossy_1t.clone();
+            cfg_lossy_4t.parallelism = ParallelismConfig {
+                num_threads: Some(4),
+                mode: ParallelMode::ForceRowWise,
+            };
+
+            let model_off = GbdtBooster::new(cfg_off)
+                .unwrap()
+                .fit_quantized_with_pool(&ds_off, &m_off, train_y, FitOptions::default(), &pool4)
+                .unwrap();
+            let model_lossy_1t = GbdtBooster::new(cfg_lossy_1t)
+                .unwrap()
+                .fit_quantized_with_pool(
+                    &ds_lossy_1t,
+                    &m_lossy_1t,
+                    train_y,
+                    FitOptions::default(),
+                    &pool1,
+                )
+                .unwrap();
+            let model_lossy_4t = GbdtBooster::new(cfg_lossy_4t)
+                .unwrap()
+                .fit_quantized_with_pool(
+                    &ds_lossy_4t,
+                    &m_lossy_4t,
+                    train_y,
+                    FitOptions::default(),
+                    &pool4,
+                )
+                .unwrap();
+
+            assert_eq!(model_lossy_1t.ensemble(), model_lossy_4t.ensemble());
+            let preds_1t = model_lossy_1t.predict_row_major_f32(test_view).unwrap();
+            let preds_4t = model_lossy_4t.predict_row_major_f32(test_view).unwrap();
+            assert_f64_slices_bit_exact(&preds_1t, &preds_4t, "lossy EFB 1T vs 4T preds");
+
+            // Exact structural consistency across every internal split (no root/child/partition desync).
+            for tree in model_lossy_4t.ensemble().trees() {
+                let stats = tree.stats().unwrap();
+                let nodes = tree.nodes();
+                let mut leaf_samples = 0u64;
+                for (idx, (node, stat)) in nodes.iter().zip(stats.iter()).enumerate() {
+                    if node.is_leaf() {
+                        leaf_samples += u64::from(stat.sample_count);
+                    } else {
+                        let lc = stats[node.left_child as usize].sample_count;
+                        let rc = stats[node.right_child() as usize].sample_count;
+                        assert_eq!(
+                            lc + rc,
+                            stat.sample_count,
+                            "tree node {idx} sample_count desync: {lc} + {rc} != {}",
+                            stat.sample_count
+                        );
+                    }
+                }
+                assert_eq!(leaf_samples, train_rows as u64);
+            }
+
+            let preds_off = model_off.predict_row_major_f32(test_view).unwrap();
+            let mse_off = metrics::mse(&preds_off, test_y, None).unwrap();
+            let mse_lossy = metrics::mse(&preds_4t, test_y, None).unwrap();
+            assert!(
+                mse_lossy <= mse_off * 1.015,
+                "lossy EFB MSE ({mse_lossy:.6}) exceeded 1.5% over unbundled ({mse_off:.6})"
+            );
+        }
+
+        // Part C: `WideSparseEfb` with `max_efb_conflict_rate = 1e-4` converges cleanly with huge
+        // bundle compression.
+        {
+            let wide = SyntheticDataset::generate(&SyntheticSpec::for_workload(
+                WorkloadKind::WideSparseEfb,
+                WorkloadScale::Smoke,
+                42,
+            ))
+            .unwrap();
+            let view = RowMajorView::try_new(&wide.features, wide.n_rows, wide.n_cols).unwrap();
+            let binning = BinningConfig {
+                enable_efb: true,
+                max_efb_conflict_rate: 1e-4,
+                ..BinningConfig::default()
+            };
+            let (qds, mappers) = QuantizedDataset::from_row_major_f32(
+                view,
+                &wide.feature_kinds,
+                &binning,
+                &det,
+                &pool4,
+            )
+            .unwrap();
+            assert!(
+                qds.execution_groups().len() * 3 <= wide.n_cols,
+                "expected >=3x group compression on WideSparseEfb: {} groups from {} cols",
+                qds.execution_groups().len(),
+                wide.n_cols
+            );
+            let mut cfg = BoostingConfig {
+                objective: ObjectiveSpec::L2,
+                n_estimators: 25,
+                learning_rate: 0.1,
+                binning,
+                determinism: det,
+                parallelism: ParallelismConfig {
+                    num_threads: Some(4),
+                    mode: ParallelMode::Auto,
+                },
+                ..BoostingConfig::default()
+            };
+            cfg.regularization.reg_lambda = 1.0;
+            let model = GbdtBooster::new(cfg)
+                .unwrap()
+                .fit_quantized_with_pool(
+                    &qds,
+                    &mappers,
+                    &wide.targets,
+                    FitOptions::default(),
+                    &pool4,
+                )
+                .unwrap();
+            let preds = model.predict_row_major_f32(view).unwrap();
+            let r2 = metrics::r2_score(&preds, &wide.targets, None).unwrap();
+            assert!(r2 > 0.70, "WideSparseEfb EFB R^2 expected > 0.70, got {r2}");
+        }
+    }
+
+    // M4-T16: Cost-model conditional materialization (`W_hist <= 256 KiB` L1-dTLB guard,
+    // `G_act <= max(2*T, 24)`, `N_leaf >= N_min_row`) and per-leaf switching verification.
+    #[test]
+    fn m4_t16_cost_model_dispatch_and_conditional_materialization() {
+        let pool1 = ThreadPool::new(1).unwrap();
+        let pool4 = ThreadPool::new(4).unwrap();
+        let det = DeterminismConfig {
+            seed: 55,
+            deterministic: true,
+            ..DeterminismConfig::default()
+        };
+
+        // Helper building a dense `n_rows x n_cols` dataset with 255 distinct bins per column.
+        let make_dense_255 = |n_rows: usize, n_cols: usize| -> (QuantizedDataset, BinMappers) {
+            let mut data = vec![0.0_f32; n_rows * n_cols];
+            for r in 0..n_rows {
+                for c in 0..n_cols {
+                    data[r * n_cols + c] = ((r + c * 17) % 255) as f32;
+                }
+            }
+            let view = RowMajorView::try_new(&data, n_rows, n_cols).unwrap();
+            let kinds = vec![FeatureKind::Numerical; n_cols];
+            let binning = BinningConfig {
+                max_bin: 255,
+                min_data_in_bin: 1,
+                subsample_for_bin: n_rows,
+                enable_efb: false,
+                max_efb_conflict_rate: 0.0,
+                sparse_threshold: 0.7,
+            };
+            QuantizedDataset::from_row_major_f32(view, &kinds, &binning, &det, &pool4).unwrap()
+        };
+
+        // (a) 8192 x 8 dense (255 bins): W_hist = 8 * 256 * 20 = 40,960 B <= 256 KiB, G = 8 <= 24.
+        let (ds_narrow, m_narrow) = make_dense_255(8_192, 8);
+        let base_cfg = BoostingConfig {
+            objective: ObjectiveSpec::L2,
+            n_estimators: 1,
+            determinism: det,
+            ..BoostingConfig::default()
+        };
+
+        let mut cfg_auto_4t = base_cfg.clone();
+        cfg_auto_4t.parallelism = ParallelismConfig {
+            num_threads: Some(4),
+            mode: ParallelMode::Auto,
+        };
+        let mut ws_auto_narrow =
+            GbdtWorkspace::try_new(&cfg_auto_4t, &ds_narrow, &m_narrow, &pool4).unwrap();
+        assert!(ws_auto_narrow.has_row_major_bin());
+        assert!(ws_auto_narrow.row_major_storage_bytes() > 0);
+
+        // Verify per-leaf switching on `Auto`: upper leaves use RowWise, small deep leaves use ColWise.
+        let rng = Xoshiro256PlusPlus::from_seed(1);
+        ws_auto_narrow.sample_features_for_tree(&rng);
+        ws_auto_narrow.prepare_tree_execution_state(&ds_narrow);
+        // For T=4, G_act=8, B_act=8*255=2040 -> N_min_row = max(4096, 4*4*2040/8) = 4096.
+        assert!(ws_auto_narrow.should_use_row_wise(8_192, 4));
+        assert!(ws_auto_narrow.should_use_row_wise(4_096, 4));
+        assert!(!ws_auto_narrow.should_use_row_wise(2_048, 4));
+        assert!(!ws_auto_narrow.should_use_row_wise(512, 4));
+
+        // ForceColWise on narrow dataset must NOT allocate RowMajorMultiValBin (0 B).
+        let mut cfg_col_4t = base_cfg.clone();
+        cfg_col_4t.parallelism = ParallelismConfig {
+            num_threads: Some(4),
+            mode: ParallelMode::ForceColWise,
+        };
+        let ws_col_narrow =
+            GbdtWorkspace::try_new(&cfg_col_4t, &ds_narrow, &m_narrow, &pool4).unwrap();
+        assert!(!ws_col_narrow.has_row_major_bin());
+        assert_eq!(ws_col_narrow.row_major_storage_bytes(), 0);
+        assert!(!ws_col_narrow.should_use_row_wise(8_192, 4));
+
+        // Auto on 1T must NOT allocate RowMajorMultiValBin (0 B).
+        let mut cfg_auto_1t = base_cfg.clone();
+        cfg_auto_1t.parallelism = ParallelismConfig {
+            num_threads: Some(1),
+            mode: ParallelMode::Auto,
+        };
+        let ws_auto_1t =
+            GbdtWorkspace::try_new(&cfg_auto_1t, &ds_narrow, &m_narrow, &pool1).unwrap();
+        assert!(!ws_auto_1t.has_row_major_bin());
+        assert_eq!(ws_auto_1t.row_major_storage_bytes(), 0);
+
+        // ForceRowWise on 1T MUST materialize and dispatch RowMajorMultiValBin on every leaf.
+        let mut cfg_row_1t = base_cfg.clone();
+        cfg_row_1t.parallelism = ParallelismConfig {
+            num_threads: Some(1),
+            mode: ParallelMode::ForceRowWise,
+        };
+        let ws_row_1t = GbdtWorkspace::try_new(&cfg_row_1t, &ds_narrow, &m_narrow, &pool1).unwrap();
+        assert!(ws_row_1t.has_row_major_bin());
+        assert!(ws_row_1t.should_use_row_wise(64, 1));
+
+        // (b) 8192 x 80 dense (255 bins): W_hist = 80 * 256 * 20 = 409,600 B > 256 KiB!
+        let (ds_wide, m_wide) = make_dense_255(8_192, 80);
+        let ws_auto_wide = GbdtWorkspace::try_new(&cfg_auto_4t, &ds_wide, &m_wide, &pool4).unwrap();
+        assert!(
+            !ws_auto_wide.has_row_major_bin(),
+            "Auto must keep row_major_bin == None when W_hist > 256 KiB"
+        );
+        assert_eq!(ws_auto_wide.row_major_storage_bytes(), 0);
+
+        // ForceRowWise on 8192 x 80 MUST materialize RowMajorMultiValBin explicitly.
+        let mut cfg_row_4t = base_cfg.clone();
+        cfg_row_4t.parallelism = ParallelismConfig {
+            num_threads: Some(4),
+            mode: ParallelMode::ForceRowWise,
+        };
+        let ws_row_wide = GbdtWorkspace::try_new(&cfg_row_4t, &ds_wide, &m_wide, &pool4).unwrap();
+        assert!(ws_row_wide.has_row_major_bin());
+        assert!(ws_row_wide.row_major_storage_bytes() > 0);
+
+        // (c) WideSparseEfb with W_hist > 256 KiB: Auto keeps row_major_bin == None (0 B).
+        let wide_efb = SyntheticDataset::generate(&SyntheticSpec {
+            kind: WorkloadKind::WideSparseEfb,
+            scale: WorkloadScale::Smoke,
+            n_rows: 4_200,
+            n_cols: 320,
+            seed: 42,
+        })
+        .unwrap();
+        let wide_efb_view =
+            RowMajorView::try_new(&wide_efb.features, wide_efb.n_rows, wide_efb.n_cols).unwrap();
+        let wide_binning = BinningConfig {
+            max_bin: 255,
+            min_data_in_bin: 1,
+            subsample_for_bin: wide_efb.n_rows,
+            enable_efb: true,
+            max_efb_conflict_rate: 1e-4,
+            sparse_threshold: 0.7,
+        };
+        let (ds_efb_wide, m_efb_wide) = QuantizedDataset::from_row_major_f32(
+            wide_efb_view,
+            &wide_efb.feature_kinds,
+            &wide_binning,
+            &det,
+            &pool4,
+        )
+        .unwrap();
+        let layout_efb_wide = ds_efb_wide.build_leaf_hist_layout().unwrap();
+        assert!(
+            layout_efb_wide.total_padded_bins() * 20 > ROW_WISE_MAX_HIST_BYTES,
+            "test fixture must exceed 256 KiB L1-dTLB threshold"
+        );
+        let ws_efb_auto =
+            GbdtWorkspace::try_new(&cfg_auto_4t, &ds_efb_wide, &m_efb_wide, &pool4).unwrap();
+        assert!(!ws_efb_auto.has_row_major_bin());
+        assert_eq!(ws_efb_auto.row_major_storage_bytes(), 0);
+    }
+
+    // M4-T17: Strict 0-ULP `ForceColWise == ForceRowWise == Auto == 1T == 2T == 4T == 8T` across
+    // a single mixed dataset exercising ALL layouts simultaneously (`DenseU4`, `DenseU8`,
+    // `DenseU16` (both <= 384 and > 384 bins), `SparseU8`, `SparseU16`, and EFB bundles), both
+    // `LeafWise`/`DepthWise`, both `L2`/`BinaryLogLoss`, and `subsample`/`colsample_* < 1.0`.
+    #[test]
+    fn m4_t17_all_mode_all_layout_zero_ulp_bit_identity() {
+        use arborsum_core::dataset::FeatureColumn;
+
+        let n_rows = 1_500usize;
+        let train_rows = 1_200usize;
+        let test_rows = n_rows - train_rows;
+        // Column layout plan (31 cols total, quantized end-to-end with `max_bin = 512, enable_efb = true`):
+        //  0..2 : DenseU4 (12 bins; col 0 has missing_bin, col 1 has most_freq_bin > 0)
+        //  2..4 : DenseU8 (64 bins; col 2 has missing_bin)
+        //  4    : DenseU16 (300 bins <= 384, 4-buf regime)
+        //  5    : DenseU16 (420 bins > 384, 1-buf prefetch regime, with missing_bin)
+        //  6..8 : unbundled SparseU8 (overlapping non-zeros on r % 4 == 0 so they stay unbundled)
+        //  8    : unbundled SparseU16 (280 non-zero distinct values on r % 4 == 0 -> 281 bins, sparse_rate=0.75)
+        //  9..15: EFB Bundle 0 (6 disjoint SparseU8 cols, 12 bins each, 85% active -> BundledDenseU8)
+        // 15..31: EFB Bundle 1 (16 disjoint SparseU8 cols, 20 bins each, 25% active -> BundledSparseU16)
+        let n_cols = 31usize;
+
+        let mut rng = Xoshiro256PlusPlus::from_seed(9090);
+        let mut features = vec![0.0_f32; n_rows * n_cols];
+        let mut targets_l2 = vec![0.0_f32; n_rows];
+        let mut targets_bin = vec![0.0_f32; n_rows];
+
+        let mut sparse_active_counter = 0usize;
+        for r in 0..n_rows {
+            let base = r * n_cols;
+            // Col 0: DenseU4 (11 finite values + NaN = 12 bins)
+            features[base] = if r.is_multiple_of(19) {
+                f32::NAN
+            } else {
+                (r % 11) as f32
+            };
+            // Col 1: DenseU4 centered around 0.0 (-5..=6 -> default_bin == most_freq_bin == 5 > 0)
+            features[base + 1] = if rng.next_f64() < 0.40 {
+                0.0
+            } else {
+                ((r % 12) as i32 - 5) as f32
+            };
+            // Col 2..4: DenseU8 (64 bins)
+            features[base + 2] = if r.is_multiple_of(23) {
+                f32::NAN
+            } else {
+                (r % 63) as f32
+            };
+            features[base + 3] = (r % 64) as f32;
+            // Col 4: DenseU16 (300 distinct values -> 300 bins <= 384)
+            features[base + 4] = (r % 300) as f32;
+            // Col 5: DenseU16 (419 distinct finite values + NaN -> 420 bins > 384)
+            features[base + 5] = if r.is_multiple_of(29) {
+                f32::NAN
+            } else {
+                (r % 419) as f32
+            };
+            // Cols 6, 7, 8: overlapping sparse cols active on `r % 5 == 0 || r % 20 == 1`
+            // (25% active => sparse_rate = 0.75 >= 0.7; overlaps Bundle 0 (`r % 7 != 0`),
+            // Bundle 1 (`r % 4 == 1`), AND each other so all 3 stay unbundled `SparseU8`/`SparseU16`!).
+            if r.is_multiple_of(5) || r % 20 == 1 {
+                let k = sparse_active_counter;
+                sparse_active_counter += 1;
+                features[base + 6] = ((k % 31) + 1) as f32;
+                features[base + 7] = if k.is_multiple_of(15) {
+                    f32::NAN
+                } else {
+                    ((k % 30) + 1) as f32
+                };
+                features[base + 8] = ((k % 280) + 1) as f32;
+            }
+            // Bundle 0 (cols 9..15): 6 disjoint sparse cols, active on 85% of rows (r % 7 != 0)
+            if r % 7 != 0 {
+                let s = r % 6;
+                features[base + 9 + s] = (((r / 6) % 11) + 1) as f32;
+            }
+            // Bundle 1 (cols 15..31): 16 disjoint sparse cols, active on 25% of rows (r % 4 == 1)
+            if r % 4 == 1 {
+                let k = r / 4;
+                let s = k % 16;
+                features[base + 15 + s] = (((k / 16) % 19) + 1) as f32;
+            }
+
+            let v0 = if features[base].is_nan() {
+                4.0
+            } else {
+                f64::from(features[base])
+            };
+            let v1 = f64::from(features[base + 1]);
+            let v4 = f64::from(features[base + 4]) / 100.0;
+            let v5 = if features[base + 5].is_nan() {
+                -2.0
+            } else {
+                f64::from(features[base + 5]) / 100.0
+            };
+            let v8 = f64::from(features[base + 8]) / 100.0;
+            let b0_sum: f64 = (9..15).map(|c| f64::from(features[base + c])).sum();
+            let b1_sum: f64 = (15..31).map(|c| f64::from(features[base + c])).sum();
+            let eta = 0.25 * (v0 - 5.0) - 0.3 * (v1 - 5.0) + 0.9 * (v4 - 1.5) - 0.7 * (v5 - 2.0)
+                + 0.8 * v8
+                + 0.15 * b0_sum
+                - 0.10 * b1_sum;
+            targets_l2[r] = (eta + (rng.next_f64() - 0.5) * 0.5) as f32;
+            targets_bin[r] = if eta + (rng.next_f64() - 0.5) > 0.0 {
+                1.0
+            } else {
+                0.0
+            };
+        }
+
+        let kinds = vec![FeatureKind::Numerical; n_cols];
+        let train_view =
+            RowMajorView::try_new(&features[..train_rows * n_cols], train_rows, n_cols).unwrap();
+        let test_view =
+            RowMajorView::try_new(&features[train_rows * n_cols..], test_rows, n_cols).unwrap();
+
+        let binning = BinningConfig {
+            max_bin: 512,
+            min_data_in_bin: 1,
+            subsample_for_bin: train_rows,
+            enable_efb: true,
+            max_efb_conflict_rate: 0.0,
+            sparse_threshold: 0.7,
+        };
+        let quant_det = DeterminismConfig {
+            seed: 4242,
+            deterministic: true,
+            deterministic_row_block_size: 128,
+        };
+        let pool4 = ThreadPool::new(4).unwrap();
+        let (dataset, mappers) =
+            QuantizedDataset::from_row_major_f32(train_view, &kinds, &binning, &quant_det, &pool4)
+                .unwrap();
+
+        // Verify ALL storage variants coexist in `dataset`!
+        assert!(dataset.column(0).unwrap().is_dense_u4());
+        assert!(dataset.column(1).unwrap().is_dense_u4());
+        assert!(dataset.column_meta(1).unwrap().most_freq_bin > 0);
+        assert!(dataset.column(2).unwrap().is_dense_u8());
+        assert!(dataset.column(3).unwrap().is_dense_u8());
+        assert!(dataset.column(4).unwrap().is_dense_u16());
+        assert!(dataset.column_meta(4).unwrap().num_bins <= 384);
+        assert!(dataset.column(5).unwrap().is_dense_u16());
+        assert!(dataset.column_meta(5).unwrap().num_bins > 384);
+        assert!(matches!(
+            dataset.column(6).unwrap(),
+            FeatureColumn::SparseU8 { .. }
+        ));
+        assert!(matches!(
+            dataset.column(7).unwrap(),
+            FeatureColumn::SparseU8 { .. }
+        ));
+        assert!(matches!(
+            dataset.column(8).unwrap(),
+            FeatureColumn::SparseU16 { .. }
+        ));
+        assert!(dataset.num_bundles() >= 2);
+
+        let combos = [
+            (
+                "LeafWise-L2",
+                ObjectiveSpec::L2,
+                TreeGrowthPolicy::LeafWise {
+                    num_leaves: 15,
+                    max_depth: Some(6),
+                },
+                &targets_l2[..train_rows],
+            ),
+            (
+                "DepthWise-BinaryLogLoss",
+                ObjectiveSpec::BinaryLogLoss,
+                TreeGrowthPolicy::DepthWise {
+                    max_depth: 4,
+                    max_leaves: Some(15),
+                },
+                &targets_bin[..train_rows],
+            ),
+        ];
+
+        for (combo_label, objective, policy, train_y) in combos {
+            let mut base_cfg = BoostingConfig {
+                objective,
+                n_estimators: 20,
+                learning_rate: 0.1,
+                subsample: 0.8,
+                colsample_bytree: 0.7,
+                colsample_bynode: 0.8,
+                binning,
+                determinism: quant_det,
+                ..BoostingConfig::default()
+            };
+            base_cfg.growth = TreeGrowthConfig {
+                policy,
+                min_child_samples: 5,
+                min_child_weight: 1e-3,
+                min_split_gain: 0.0,
+            };
+            base_cfg.regularization.reg_lambda = 1.0;
+
+            let pool1 = ThreadPool::new(1).unwrap();
+            let mut ref_cfg = base_cfg.clone();
+            ref_cfg.parallelism = ParallelismConfig {
+                num_threads: Some(1),
+                mode: ParallelMode::ForceColWise,
+            };
+            let (ref_ens, ref_scores, ref_split, ref_gain, ref_preds) =
+                fit_workspace_and_predict(&ref_cfg, &dataset, &mappers, train_y, test_view, &pool1);
+
+            for mode in [
+                ParallelMode::ForceColWise,
+                ParallelMode::ForceRowWise,
+                ParallelMode::Auto,
+            ] {
+                for n_threads in [1usize, 2, 4, 8] {
+                    let pool = ThreadPool::new(n_threads).unwrap();
+                    let mut cfg = base_cfg.clone();
+                    cfg.parallelism = ParallelismConfig {
+                        num_threads: Some(n_threads),
+                        mode,
+                    };
+                    let (ens, scores, imp_split, imp_gain, preds) = fit_workspace_and_predict(
+                        &cfg, &dataset, &mappers, train_y, test_view, &pool,
+                    );
+                    let tag = format!("{combo_label} mode={mode:?} threads={n_threads}");
+                    assert_eq!(ens, ref_ens, "{tag}: TreeEnsemble mismatch");
+                    assert_eq!(imp_split, ref_split, "{tag}: split importance mismatch");
+                    assert_f64_slices_bit_exact(&imp_gain, &ref_gain, &format!("{tag} gain_imp"));
+                    assert_f64_slices_bit_exact(&scores, &ref_scores, &format!("{tag} scores"));
+                    assert_f64_slices_bit_exact(&preds, &ref_preds, &format!("{tag} preds"));
                 }
             }
         }

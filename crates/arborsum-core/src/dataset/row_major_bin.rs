@@ -29,7 +29,7 @@ use std::sync::Mutex;
 
 use crate::arena::{AlignedVec, Zeroable};
 use crate::error::{ArborError, Result};
-use crate::kernels::histogram::check_bin_cancellation;
+use crate::kernels::histogram::reconstruct_most_freq_bin_from_hist;
 use crate::parallel::{CacheLineAligned, ThreadPool};
 use crate::types::{GradHess, HistBin};
 
@@ -1305,90 +1305,6 @@ fn fill_sparse_strip<P: CsrPtrElem, E: CsrEntryElem>(
 
         tile_start = tile_end;
     }
-}
-
-/// Reconstructs `out_hist[most_freq_bin]` and `out_counts[most_freq_bin]` from the already
-/// populated non-`most_freq_bin` entries of `out_hist[..num_bins]` and `block_total`,
-/// invoking `fallback_sum_mfb_rows()` iff the M3 3-trigger cancellation guard fires.
-///
-/// Mirrors the exact ascending-bin IEEE-754 summation order of `reconstruct_most_freq_bin_from_hist`
-/// to guarantee `0`-ULP (`to_bits()`) parity between row-wise and column-wise deterministic blocks.
-#[allow(clippy::too_many_arguments)]
-fn reconstruct_most_freq_bin_local<F>(
-    context: &'static str,
-    out_hist: &mut [HistBin],
-    out_counts: &mut [u32],
-    num_bins: u16,
-    most_freq_bin: u16,
-    block_count: u32,
-    block_total: HistBin,
-    fallback_sum_mfb_rows: F,
-) -> Result<()>
-where
-    F: FnOnce() -> Result<HistBin>,
-{
-    let nb = usize::from(num_bins);
-    let mfb = usize::from(most_freq_bin);
-    if nb == 0 || mfb >= nb {
-        return Err(ArborError::InvalidData {
-            context,
-            reason: format!(
-                "most_freq_bin ({most_freq_bin}) out of bounds for num_bins={num_bins}"
-            ),
-        });
-    }
-    if out_hist.len() < nb {
-        return Err(ArborError::ShapeMismatch {
-            context,
-            expected: nb,
-            actual: out_hist.len(),
-        });
-    }
-    if out_counts.len() < nb {
-        return Err(ArborError::ShapeMismatch {
-            context,
-            expected: nb,
-            actual: out_counts.len(),
-        });
-    }
-
-    let mut non_mfb_sum = HistBin::zero();
-    let mut non_mfb_count = 0u32;
-    for b in 0..nb {
-        if b != mfb {
-            non_mfb_sum.add_assign(out_hist[b]);
-            non_mfb_count = non_mfb_count.checked_add(out_counts[b]).ok_or_else(|| {
-                ArborError::InvalidData {
-                    context,
-                    reason: format!(
-                        "non-most_freq_bin count overflow at bin {b}: {non_mfb_count} + {}",
-                        out_counts[b]
-                    ),
-                }
-            })?;
-        }
-    }
-
-    let Some(mfb_count) = block_count.checked_sub(non_mfb_count) else {
-        return Err(ArborError::InvalidData {
-            context,
-            reason: format!(
-                "non-most_freq_bin count ({non_mfb_count}) exceeds block_count ({block_count})"
-            ),
-        });
-    };
-    out_counts[mfb] = mfb_count;
-    if mfb_count == 0 {
-        out_hist[mfb] = HistBin::zero();
-    } else {
-        let diff = HistBin::subtract(block_total, non_mfb_sum);
-        if !check_bin_cancellation(block_total, non_mfb_sum, diff) {
-            out_hist[mfb] = diff;
-        } else {
-            out_hist[mfb] = fallback_sum_mfb_rows()?;
-        }
-    }
-    Ok(())
 }
 
 /// Branch-free 4x-column-unrolled streaming scatter for dense unmasked rows.
@@ -2965,7 +2881,7 @@ impl RowMajorMultiValBin {
                 }
                 let start = feat.slot_offset;
                 let end = start + usize::from(feat.num_bins);
-                reconstruct_most_freq_bin_local(
+                reconstruct_most_freq_bin_from_hist(
                     CTX,
                     &mut out_hist[start..end],
                     &mut out_counts[start..end],
@@ -3092,7 +3008,7 @@ impl RowMajorMultiValBin {
                 }
                 let start = feat.slot_offset;
                 let end = start + usize::from(feat.num_bins);
-                reconstruct_most_freq_bin_local(
+                reconstruct_most_freq_bin_from_hist(
                     CTX,
                     &mut out_hist[start..end],
                     &mut out_counts[start..end],
@@ -3113,6 +3029,7 @@ impl RowMajorMultiValBin {
 mod tests {
     use super::*;
     use crate::dataset::FeatureColumn;
+    use crate::kernels::histogram::check_bin_cancellation;
     use crate::kernels::{
         build_histogram_sparse_contiguous, build_histogram_sparse_indexed, merge_histograms,
     };
@@ -3324,7 +3241,7 @@ mod tests {
                             }
                         }
                         if block_count > 0 {
-                            reconstruct_most_freq_bin_local(
+                            reconstruct_most_freq_bin_from_hist(
                                 "oracle_bundled_dense_u8",
                                 &mut out_hist[s..s + nb],
                                 &mut out_counts[s..s + nb],
@@ -3369,7 +3286,7 @@ mod tests {
                             }
                         }
                         if block_count > 0 {
-                            reconstruct_most_freq_bin_local(
+                            reconstruct_most_freq_bin_from_hist(
                                 "oracle_bundled_dense_u16",
                                 &mut out_hist[s..s + nb],
                                 &mut out_counts[s..s + nb],
@@ -3413,7 +3330,7 @@ mod tests {
                         }
                     }
                     if block_count > 0 {
-                        reconstruct_most_freq_bin_local(
+                        reconstruct_most_freq_bin_from_hist(
                             "oracle_sparse_u8",
                             &mut out_hist[slot_offset..slot_offset + nb],
                             &mut out_counts[slot_offset..slot_offset + nb],
@@ -3459,7 +3376,7 @@ mod tests {
                             }
                         }
                         if block_count > 0 {
-                            reconstruct_most_freq_bin_local(
+                            reconstruct_most_freq_bin_from_hist(
                                 "oracle_bundled_sparse_u8",
                                 &mut out_hist[s..s + nb],
                                 &mut out_counts[s..s + nb],
@@ -3505,7 +3422,7 @@ mod tests {
                         }
                     }
                     if block_count > 0 {
-                        reconstruct_most_freq_bin_local(
+                        reconstruct_most_freq_bin_from_hist(
                             "oracle_sparse_u16",
                             &mut out_hist[slot_offset..slot_offset + nb],
                             &mut out_counts[slot_offset..slot_offset + nb],
@@ -3549,7 +3466,7 @@ mod tests {
                             }
                         }
                         if block_count > 0 {
-                            reconstruct_most_freq_bin_local(
+                            reconstruct_most_freq_bin_from_hist(
                                 "oracle_bundled_sparse_u16",
                                 &mut out_hist[s..s + nb],
                                 &mut out_counts[s..s + nb],

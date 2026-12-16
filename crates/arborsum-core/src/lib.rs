@@ -48,8 +48,11 @@ pub use config::{
     ParallelismConfig, RegularizationConfig, TreeGrowthConfig, TreeGrowthPolicy,
 };
 pub use dataset::{
-    ColMajorColsIter, ColMajorView, ColumnChunkWriter, CsrView, FeatureColumn, FeatureColumnMeta,
-    FloatElement, QuantizedDataset, RowBlockView, RowMajorView,
+    BundledColumn, ColMajorColsIter, ColMajorView, ColumnChunkWriter, CsrView,
+    DEFAULT_MAX_BUNDLE_BINS, EfbBundleSet, EfbSpec, EfbSubFeature, ExecutionGroup, FeatureBundle,
+    FeatureColumn, FeatureColumnMeta, FloatElement, INACTIVE_BUNDLE_BIN_SLOT, QuantizedDataset,
+    RowBlockView, RowMajorGroupSource, RowMajorMultiValBin, RowMajorStorage,
+    RowMajorSubFeatureSpec, RowMajorView, build_efb_bundles, decode_bundle_bin, encode_bundle_bin,
 };
 pub use error::{ArborError, Result};
 pub use kernels::{

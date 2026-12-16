@@ -2927,6 +2927,7 @@ mod tests {
             max_bin: 64,
             min_data_in_bin: 2,
             subsample_for_bin: 1_024,
+            enable_efb: false,
             sparse_threshold: 0.7,
             ..BinningConfig::default()
         };

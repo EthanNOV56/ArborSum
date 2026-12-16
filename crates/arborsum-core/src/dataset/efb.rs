@@ -29,8 +29,9 @@ use crate::arena::AlignedVec;
 use crate::config::BinningConfig;
 use crate::dataset::column::{FeatureColumn, FeatureColumnMeta};
 use crate::error::{ArborError, Result};
-use crate::kernels::histogram::{LeafHistLayout, check_bin_cancellation};
+use crate::kernels::histogram::{LeafHistLayout, reconstruct_most_freq_bin_from_hist};
 use crate::parallel::{CacheLineAligned, ThreadPool};
+use crate::partition::{BundledSubFeatureWindow, PartitionColumn};
 use crate::types::{GradHess, HistBin};
 
 /// Default maximum encoded bins per EFB bundle (`u16::MAX = 65_535`, enabling up to
@@ -538,88 +539,6 @@ fn validate_sorted_index_endpoints(
     Ok(())
 }
 
-/// Reconstructs `out_hist[most_freq_bin]` and `out_counts[most_freq_bin]` from the already
-/// populated non-`most_freq_bin` entries of `out_hist[..num_bins]` and `block_total`,
-/// invoking `fallback_sum_mfb_rows()` iff the 3-trigger M3 cancellation guard fires.
-///
-/// Matches `m4_spec.md` §3.1.3 (`reconstruct_most_freq_bin_from_hist`) to `0` ULPs: sums
-/// non-`most_freq_bin` bins in strict ascending `b` order `0..num_bins`.
-#[allow(clippy::too_many_arguments)]
-fn reconstruct_most_freq_bin<F>(
-    context: &'static str,
-    out_hist: &mut [HistBin],
-    out_counts: &mut [u32],
-    num_bins: u16,
-    most_freq_bin: u16,
-    block_count: u32,
-    block_total: HistBin,
-    fallback_sum_mfb_rows: F,
-) -> Result<()>
-where
-    F: FnOnce() -> Result<HistBin>,
-{
-    let nb = usize::from(num_bins);
-    let mfb = usize::from(most_freq_bin);
-    if nb == 0 || mfb >= nb {
-        return Err(ArborError::InvalidData {
-            context,
-            reason: format!("invalid most_freq_bin={most_freq_bin} for num_bins={num_bins}"),
-        });
-    }
-    if out_hist.len() < nb {
-        return Err(ArborError::ShapeMismatch {
-            context,
-            expected: nb,
-            actual: out_hist.len(),
-        });
-    }
-    if out_counts.len() < nb {
-        return Err(ArborError::ShapeMismatch {
-            context,
-            expected: nb,
-            actual: out_counts.len(),
-        });
-    }
-
-    let mut non_mfb_sum = HistBin::zero();
-    let mut non_mfb_count = 0u32;
-    for b in 0..nb {
-        if b != mfb {
-            non_mfb_sum.add_assign(out_hist[b]);
-            non_mfb_count =
-                non_mfb_count
-                    .checked_add(out_counts[b])
-                    .ok_or_else(|| ArborError::InvalidData {
-                        context,
-                        reason: format!(
-                            "non-default bin count overflow at bin {b} while reconstructing most_freq_bin"
-                        ),
-                    })?;
-        }
-    }
-
-    let Some(mfb_count) = block_count.checked_sub(non_mfb_count) else {
-        return Err(ArborError::InvalidData {
-            context,
-            reason: format!(
-                "non-default bin count ({non_mfb_count}) exceeds block_count ({block_count})"
-            ),
-        });
-    };
-    out_counts[mfb] = mfb_count;
-    if mfb_count == 0 {
-        out_hist[mfb] = HistBin::zero();
-    } else {
-        let diff = HistBin::subtract(block_total, non_mfb_sum);
-        if !check_bin_cancellation(block_total, non_mfb_sum, diff) {
-            out_hist[mfb] = diff;
-        } else {
-            out_hist[mfb] = fallback_sum_mfb_rows()?;
-        }
-    }
-    Ok(())
-}
-
 /// Zero-allocation stack lookup filter handling both pre-masked LUTs and unmodified base LUTs
 /// when `active_sub_flags` masks out one or more sub-features.
 enum EffectiveLut<'a> {
@@ -739,6 +658,64 @@ impl FeatureBundle {
             });
         }
         Ok(sub.decode_bin(eb))
+    }
+
+    /// Borrows this bundle as a zero-copy [`PartitionColumn`] (`BundledDenseU8`,
+    /// `BundledSparseU8`, `BundledDenseU16`, or `BundledSparseU16`) targeting constituent
+    /// sub-feature `sub_idx`.
+    ///
+    /// Returns [`ArborError::InvalidData`] if `sub_idx` is out of bounds or if the underlying
+    /// column/window invariants fail validation.
+    #[inline]
+    pub fn as_partition_column_for_sub(&self, sub_idx: usize) -> Result<PartitionColumn<'_>> {
+        const CTX: &str = "FeatureBundle::as_partition_column_for_sub";
+        let Some(&sub) = self.sub_features.get(sub_idx) else {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "sub_idx {sub_idx} out of bounds for bundle with {} sub-features",
+                    self.sub_features.len()
+                ),
+            });
+        };
+        let window = BundledSubFeatureWindow {
+            total_bundle_bins: self.total_bins,
+            bin_offset: sub.bin_offset,
+            num_bins: sub.num_bins,
+            most_freq_bin: sub.most_freq_bin,
+        };
+        let col = match &self.column {
+            BundledColumn::DenseU8 { bins } => PartitionColumn::BundledDenseU8 {
+                bins: bins.as_slice(),
+                window,
+            },
+            BundledColumn::DenseU16 { bins } => PartitionColumn::BundledDenseU16 {
+                bins: bins.as_slice(),
+                window,
+            },
+            BundledColumn::SparseU8 {
+                num_rows,
+                row_indices,
+                bins,
+            } => PartitionColumn::BundledSparseU8 {
+                num_rows: *num_rows,
+                row_indices: row_indices.as_slice(),
+                bins: bins.as_slice(),
+                window,
+            },
+            BundledColumn::SparseU16 {
+                num_rows,
+                row_indices,
+                bins,
+            } => PartitionColumn::BundledSparseU16 {
+                num_rows: *num_rows,
+                row_indices: row_indices.as_slice(),
+                bins: bins.as_slice(),
+                window,
+            },
+        };
+        col.validate()?;
+        Ok(col)
     }
 
     /// Precomputes a 64-byte aligned lookup table of length `self.total_bins() as usize` mapping
@@ -1696,7 +1673,7 @@ impl FeatureBundle {
                 group_bins.len(),
                 group_counts.len(),
             )?;
-            reconstruct_most_freq_bin(
+            reconstruct_most_freq_bin_from_hist(
                 context,
                 &mut group_bins[rel_off..rel_end],
                 &mut group_counts[rel_off..rel_end],
@@ -1746,7 +1723,7 @@ impl FeatureBundle {
                 group_bins.len(),
                 group_counts.len(),
             )?;
-            reconstruct_most_freq_bin(
+            reconstruct_most_freq_bin_from_hist(
                 context,
                 &mut group_bins[rel_off..rel_end],
                 &mut group_counts[rel_off..rel_end],
@@ -1877,7 +1854,7 @@ impl FeatureBundle {
                 group_bins.len(),
                 group_counts.len(),
             )?;
-            reconstruct_most_freq_bin(
+            reconstruct_most_freq_bin_from_hist(
                 context,
                 &mut group_bins[rel_off..rel_end],
                 &mut group_counts[rel_off..rel_end],
@@ -2001,7 +1978,7 @@ impl FeatureBundle {
                     group_bins.len(),
                     group_counts.len(),
                 )?;
-                reconstruct_most_freq_bin(
+                reconstruct_most_freq_bin_from_hist(
                     context,
                     &mut group_bins[rel_off..rel_end],
                     &mut group_counts[rel_off..rel_end],
@@ -2227,7 +2204,7 @@ impl FeatureBundle {
                 group_bins.len(),
                 group_counts.len(),
             )?;
-            reconstruct_most_freq_bin(
+            reconstruct_most_freq_bin_from_hist(
                 context,
                 &mut group_bins[rel_off..rel_end],
                 &mut group_counts[rel_off..rel_end],
@@ -3047,7 +3024,7 @@ mod tests {
                 counts[idx] += 1;
             }
         }
-        reconstruct_most_freq_bin(
+        reconstruct_most_freq_bin_from_hist(
             "oracle_contiguous",
             &mut hist,
             &mut counts,
@@ -3087,7 +3064,7 @@ mod tests {
                 counts[idx] += 1;
             }
         }
-        reconstruct_most_freq_bin(
+        reconstruct_most_freq_bin_from_hist(
             "oracle_indexed",
             &mut hist,
             &mut counts,
@@ -4669,10 +4646,14 @@ mod tests {
         let pool1 = ThreadPool::new(1).unwrap();
         let pool4 = ThreadPool::new(4).unwrap();
 
+        let unbundled_binning = BinningConfig {
+            enable_efb: false,
+            ..binning
+        };
         let (qds, _) = QuantizedDataset::from_row_major_f32(
             view,
             &synth.feature_kinds,
-            &binning,
+            &unbundled_binning,
             &det,
             &pool4,
         )
@@ -4713,5 +4694,128 @@ mod tests {
             bundled_feature_count,
             set_1t.bundles.len()
         );
+    }
+
+    #[test]
+    fn as_partition_column_for_sub_matches_unbundled_data_partition_across_all_variants() {
+        use crate::arena::DoubleIndexBuf;
+        use crate::config::DeterminismConfig;
+        use crate::partition::{
+            DataPartition, NodeRange, PartitionBackend, SplitDecision, SplitKind,
+        };
+
+        let n_rows = 64usize;
+        let pool = ThreadPool::new(2).unwrap();
+        let det = DeterminismConfig {
+            seed: 7,
+            deterministic: true,
+            deterministic_row_block_size: 32,
+        };
+
+        // Construct 4 disjoint pairs covering all 4 BundledColumn layouts:
+        // (sparse_threshold, num_bins, dense_fill) -> DenseU8, SparseU8, DenseU16, SparseU16.
+        let cases: [(&str, f64, u16, bool); 4] = [
+            ("DenseU8", 0.7, 10, true),
+            ("SparseU8", 0.7, 10, false),
+            ("DenseU16", 0.7, 180, true),
+            ("SparseU16", 0.7, 180, false),
+        ];
+
+        for (label, sparse_threshold, num_bins, dense_bundle) in cases {
+            let mfb0 = 0u16;
+            let mfb1 = num_bins / 2;
+            let meta0 = make_meta(num_bins, mfb0, mfb0, true, 0.85);
+            let meta1 = make_meta(num_bins, mfb1, mfb1, true, 0.85);
+
+            let mut e0 = Vec::new();
+            let mut e1 = Vec::new();
+            for r in 0..n_rows {
+                let keep = if dense_bundle { r % 5 != 0 } else { r % 6 == 0 };
+                if !keep {
+                    continue;
+                }
+                if r % 2 == 0 {
+                    let b = ((r / 2) as u16) % (num_bins - 1) + 1;
+                    e0.push((r as u32, b));
+                } else {
+                    let raw = ((r / 2) as u16) % (num_bins - 1);
+                    let b = raw + u16::from(raw >= mfb1);
+                    e1.push((r as u32, b));
+                }
+            }
+            let cols = vec![
+                make_sparse_col(n_rows, &meta0, &e0),
+                make_sparse_col(n_rows, &meta1, &e1),
+            ];
+            let metas = vec![meta0, meta1];
+            let spec = EfbSpec {
+                max_conflict_rate: 0.0,
+                sparse_threshold,
+                max_bundle_bins: DEFAULT_MAX_BUNDLE_BINS,
+            };
+            let set = build_efb_bundles(n_rows, &cols, &metas, spec, &pool).unwrap();
+            assert_eq!(set.bundles.len(), 1, "{label}: expected 1 bundle");
+            let bundle = &set.bundles[0];
+
+            match (dense_bundle, num_bins > 128) {
+                (true, false) => assert!(matches!(bundle.column(), BundledColumn::DenseU8 { .. })),
+                (false, false) => {
+                    assert!(matches!(bundle.column(), BundledColumn::SparseU8 { .. }))
+                }
+                (true, true) => assert!(matches!(bundle.column(), BundledColumn::DenseU16 { .. })),
+                (false, true) => {
+                    assert!(matches!(bundle.column(), BundledColumn::SparseU16 { .. }))
+                }
+            }
+
+            // OOB sub_idx must return InvalidData.
+            assert!(matches!(
+                bundle.as_partition_column_for_sub(2),
+                Err(ArborError::InvalidData { .. })
+            ));
+
+            for sub_idx in 0..2 {
+                let bundled_pc = bundle.as_partition_column_for_sub(sub_idx).unwrap();
+                let raw_pc = cols[sub_idx]
+                    .as_partition_column_with_bins(metas[sub_idx].num_bins)
+                    .unwrap();
+                assert_eq!(bundled_pc.num_rows(), n_rows);
+                assert_eq!(bundled_pc.num_bins(), metas[sub_idx].num_bins);
+
+                for default_left in [false, true] {
+                    let dec = SplitDecision {
+                        kind: SplitKind::Numerical {
+                            threshold: metas[sub_idx].num_bins / 3,
+                        },
+                        missing_bin: metas[sub_idx].missing_bin,
+                        default_left,
+                    };
+                    for backend in [PartitionBackend::Scalar, PartitionBackend::Auto] {
+                        let mut part_b = DataPartition::try_new(n_rows, 2)
+                            .unwrap()
+                            .with_backend(backend);
+                        let mut part_r = DataPartition::try_new(n_rows, 2)
+                            .unwrap()
+                            .with_backend(backend);
+                        let mut idx_b = DoubleIndexBuf::try_new(n_rows).unwrap();
+                        let mut idx_r = DoubleIndexBuf::try_new(n_rows).unwrap();
+                        let range = NodeRange::new(0, n_rows);
+                        let (lb, rb) = part_b
+                            .split(&mut idx_b, range, bundled_pc, dec, &det, &pool)
+                            .unwrap();
+                        let (lr, rr) = part_r
+                            .split(&mut idx_r, range, raw_pc, dec, &det, &pool)
+                            .unwrap();
+                        assert_eq!(lb, lr, "{label} sub={sub_idx} backend={backend:?}");
+                        assert_eq!(rb, rr, "{label} sub={sub_idx} backend={backend:?}");
+                        assert_eq!(
+                            idx_b.active(),
+                            idx_r.active(),
+                            "{label} sub={sub_idx} backend={backend:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

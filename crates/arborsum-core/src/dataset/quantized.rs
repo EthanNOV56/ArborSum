@@ -5,21 +5,39 @@
 use crate::binning::{BinMappers, DEFAULT_STREAMING_BLOCK_ROWS, StreamingRowBlockBuilder};
 use crate::config::{BinningConfig, DeterminismConfig};
 use crate::dataset::column::{FeatureColumn, FeatureColumnMeta};
+use crate::dataset::efb::{BundledColumn, EfbSpec, FeatureBundle, build_efb_bundles};
+use crate::dataset::row_major_bin::{
+    RowMajorGroupSource, RowMajorMultiValBin, RowMajorSubFeatureSpec,
+};
 use crate::dataset::views::{ColMajorView, CsrView, RowBlockView, RowMajorView};
 use crate::error::{ArborError, Result};
+use crate::kernels::LeafHistLayout;
 use crate::parallel::ThreadPool;
 use crate::partition::PartitionColumn;
 use crate::types::FeatureKind;
 
-/// Validated column-major quantized tabular dataset (Stage 1A).
+/// Physical column/bundle unit scanned during column-wise or row-major histogram construction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecutionGroup {
+    /// Unbundled non-trivial logical feature (`columns[feature]`).
+    Single {
+        /// Zero-based logical feature index in [`QuantizedDataset`].
+        feature: u32,
+    },
+    /// Multi-feature EFB bundle (`bundles[bundle_id]`).
+    Bundle {
+        /// Zero-based bundle index in [`QuantizedDataset::bundles`].
+        bundle_id: u32,
+    },
+}
+
+/// Validated column-major quantized tabular dataset (Stage 1B).
 ///
-/// Stores each feature in its optimal 64-byte aligned [`FeatureColumn`] representation
-/// (`Trivial`, `DenseU8`, `SparseU8`, or `SparseU16`) alongside its [`FeatureColumnMeta`].
-///
-/// # M4 (Stage 1B) Extension Plan
-/// Future milestones can attach an optional row-major `MultiValBin` cache and Exclusive
-/// Feature Bundling (EFB) logical-feature-to-group mappings inside this struct without
-/// breaking `column(f)`, `column_meta(f)`, or `bin_at(row, feature)` callers.
+/// Stores each unbundled feature in its optimal 64-byte aligned [`FeatureColumn`] representation
+/// (`Trivial`, `DenseU4`, `DenseU8`, `DenseU16`, `SparseU8`, or `SparseU16`) alongside its
+/// [`FeatureColumnMeta`], and stores Exclusive Feature Bundling (EFB) groups in
+/// [`FeatureBundle`]s while reclaiming bundled `columns[f]` to zero-byte
+/// [`FeatureColumn::Trivial`] placeholders.
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuantizedDataset {
     n_rows: usize,
@@ -27,10 +45,14 @@ pub struct QuantizedDataset {
     feature_kinds: Vec<FeatureKind>,
     column_meta: Vec<FeatureColumnMeta>,
     columns: Vec<FeatureColumn>,
+    bundles: Vec<FeatureBundle>,
+    feature_to_bundle: Vec<Option<(u32, u16)>>,
+    execution_groups: Vec<ExecutionGroup>,
 }
 
 impl QuantizedDataset {
-    /// Constructs a validated [`QuantizedDataset`] from column storage and per-feature metadata.
+    /// Constructs a validated unbundled [`QuantizedDataset`] from column storage and per-feature
+    /// metadata.
     ///
     /// Enforces:
     /// - `1 <= n_rows <= u32::MAX` and `1 <= columns.len() <= u32::MAX`,
@@ -43,7 +65,23 @@ impl QuantizedDataset {
         columns: Vec<FeatureColumn>,
         column_meta: Vec<FeatureColumnMeta>,
     ) -> Result<Self> {
-        const CTX: &str = "QuantizedDataset::try_new";
+        Self::try_new_with_bundles(n_rows, columns, column_meta, Vec::new())
+    }
+
+    /// Constructs a validated [`QuantizedDataset`] from column storage, per-feature metadata,
+    /// and optional Exclusive Feature Bundling [`FeatureBundle`]s.
+    ///
+    /// Any feature claimed by a bundle in `bundles` has its underlying `columns[f]` storage
+    /// reclaimed immediately to [`FeatureColumn::Trivial`] (zero payload bytes), while callers
+    /// that already replaced bundled `columns[f]` with `FeatureColumn::Trivial { num_rows: n_rows }`
+    /// are also accepted.
+    pub fn try_new_with_bundles(
+        n_rows: usize,
+        mut columns: Vec<FeatureColumn>,
+        column_meta: Vec<FeatureColumnMeta>,
+        bundles: Vec<FeatureBundle>,
+    ) -> Result<Self> {
+        const CTX: &str = "QuantizedDataset::try_new_with_bundles";
         if n_rows == 0 {
             return Err(ArborError::InvalidData {
                 context: CTX,
@@ -75,12 +113,161 @@ impl QuantizedDataset {
                 actual: column_meta.len(),
             });
         }
-
-        for (col, meta) in columns.iter().zip(column_meta.iter()) {
-            col.validate_against_meta(n_rows, meta)?;
+        if u32::try_from(bundles.len()).is_err() {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!("bundles length ({}) exceeds u32::MAX", bundles.len()),
+            });
         }
 
         let n_features = columns.len();
+        for meta in &column_meta {
+            meta.validate()?;
+        }
+
+        let mut feature_to_bundle: Vec<Option<(u32, u16)>> = vec![None; n_features];
+        for (bundle_idx, bundle) in bundles.iter().enumerate() {
+            let bundle_rows = bundle.num_rows();
+            if bundle_rows != n_rows {
+                return Err(ArborError::ShapeMismatch {
+                    context: CTX,
+                    expected: n_rows,
+                    actual: bundle_rows,
+                });
+            }
+            let subs = bundle.sub_features();
+            if subs.len() < 2 {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "bundle {bundle_idx} must contain >= 2 sub-features, got {}",
+                        subs.len()
+                    ),
+                });
+            }
+            if u16::try_from(subs.len()).is_err() {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "bundle {bundle_idx} sub-feature count ({}) exceeds u16::MAX",
+                        subs.len()
+                    ),
+                });
+            }
+            // Validate bundle backing column & window header invariants in O(1).
+            let _ = bundle.as_partition_column_for_sub(0)?;
+
+            let mut prev_feat: Option<usize> = None;
+            let mut bin_cursor = 1usize;
+            for (sub_idx, &sub) in subs.iter().enumerate() {
+                let feat = sub.feature as usize;
+                if feat >= n_features {
+                    return Err(ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!(
+                            "bundle {bundle_idx} sub-feature {sub_idx} references feature {feat} out of bounds for n_features={n_features}"
+                        ),
+                    });
+                }
+                if let Some(prev) = prev_feat
+                    && feat <= prev
+                {
+                    return Err(ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!(
+                            "bundle {bundle_idx} sub-features are not strictly ascending: {prev} followed by {feat}"
+                        ),
+                    });
+                }
+                prev_feat = Some(feat);
+
+                if feature_to_bundle[feat].is_some() {
+                    return Err(ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!("feature {feat} is assigned to multiple EFB bundles"),
+                    });
+                }
+
+                let meta = &column_meta[feat];
+                if meta.is_trivial {
+                    return Err(ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!(
+                            "bundle {bundle_idx} cannot contain trivial feature {feat}"
+                        ),
+                    });
+                }
+                if sub.num_bins != meta.num_bins || sub.most_freq_bin != meta.most_freq_bin {
+                    return Err(ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!(
+                            "bundle {bundle_idx} sub-feature {feat} (num_bins={}, most_freq_bin={}) mismatches column_meta (num_bins={}, most_freq_bin={})",
+                            sub.num_bins, sub.most_freq_bin, meta.num_bins, meta.most_freq_bin
+                        ),
+                    });
+                }
+                if usize::from(sub.bin_offset) != bin_cursor {
+                    return Err(ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!(
+                            "bundle {bundle_idx} sub-feature {feat} has bin_offset={}, expected {bin_cursor}",
+                            sub.bin_offset
+                        ),
+                    });
+                }
+                bin_cursor = bin_cursor
+                    .checked_add(usize::from(sub.num_bins - 1))
+                    .ok_or_else(|| ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!("bundle {bundle_idx} encoded bin cursor overflows usize"),
+                    })?;
+
+                feature_to_bundle[feat] = Some((bundle_idx as u32, sub_idx as u16));
+            }
+
+            if bin_cursor != usize::from(bundle.total_bins()) {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "bundle {bundle_idx} sub-features cover {bin_cursor} bins, expected total_bins={}",
+                        bundle.total_bins()
+                    ),
+                });
+            }
+        }
+
+        for f in 0..n_features {
+            if feature_to_bundle[f].is_some() {
+                if let FeatureColumn::Trivial { num_rows } = columns[f] {
+                    if num_rows != n_rows {
+                        return Err(ArborError::ShapeMismatch {
+                            context: CTX,
+                            expected: n_rows,
+                            actual: num_rows,
+                        });
+                    }
+                } else {
+                    columns[f].validate_against_meta(n_rows, &column_meta[f])?;
+                    // Immediately reclaim unbundled sparse storage now represented by `bundles`.
+                    columns[f] = FeatureColumn::Trivial { num_rows: n_rows };
+                }
+            } else {
+                columns[f].validate_against_meta(n_rows, &column_meta[f])?;
+            }
+        }
+
+        let mut execution_groups = Vec::with_capacity(n_features);
+        for (f, meta) in column_meta.iter().enumerate() {
+            if !meta.is_trivial && feature_to_bundle[f].is_none() {
+                execution_groups.push(ExecutionGroup::Single { feature: f as u32 });
+            }
+        }
+        for bundle_id in 0..bundles.len() {
+            execution_groups.push(ExecutionGroup::Bundle {
+                bundle_id: bundle_id as u32,
+            });
+        }
+
         let feature_kinds = column_meta.iter().map(|m| m.kind).collect();
 
         Ok(Self {
@@ -89,6 +276,9 @@ impl QuantizedDataset {
             feature_kinds,
             column_meta,
             columns,
+            bundles,
+            feature_to_bundle,
+            execution_groups,
         })
     }
 
@@ -156,36 +346,316 @@ impl QuantizedDataset {
         &self.columns
     }
 
-    /// Returns the canonical bin index at `(row, feature)`.
+    /// Returns the slice of all EFB [`FeatureBundle`]s (empty when EFB is disabled or no
+    /// multi-feature bundles were formed).
+    #[inline]
+    pub fn bundles(&self) -> &[FeatureBundle] {
+        &self.bundles
+    }
+
+    /// Returns the number of multi-feature EFB bundles stored in this dataset.
+    #[inline]
+    pub fn num_bundles(&self) -> usize {
+        self.bundles.len()
+    }
+
+    /// Returns the physical [`ExecutionGroup`]s (ascending unbundled non-trivial features
+    /// followed by ascending EFB bundles).
+    #[inline]
+    pub fn execution_groups(&self) -> &[ExecutionGroup] {
+        &self.execution_groups
+    }
+
+    /// Returns `Some((bundle_id, sub_idx))` if logical `feature` is stored inside an EFB
+    /// [`FeatureBundle`], or `None` if it is stored unbundled or out of bounds.
+    #[inline]
+    pub fn feature_bundle_location(&self, feature: usize) -> Option<(u32, u16)> {
+        self.feature_to_bundle.get(feature).copied().flatten()
+    }
+
+    /// Returns the canonical bin index at `(row, feature)`, transparently decoding bundled
+    /// sub-features when `feature` resides inside an EFB [`FeatureBundle`].
     #[inline]
     pub fn bin_at(&self, row: usize, feature: usize) -> Result<u16> {
-        self.column(feature)?.bin_at(row)
+        if feature >= self.n_features {
+            return Err(ArborError::InvalidData {
+                context: "QuantizedDataset::bin_at",
+                reason: format!(
+                    "feature index {feature} out of bounds for n_features={}",
+                    self.n_features
+                ),
+            });
+        }
+        if let Some((bundle_id, sub_idx)) = self.feature_to_bundle[feature] {
+            self.bundles[bundle_id as usize].bin_at_sub(row, sub_idx as usize)
+        } else {
+            self.columns[feature].bin_at(row)
+        }
     }
 
-    /// Returns exact allocated column payload bytes across all [`FeatureColumn`] buffers.
+    /// Returns exact active column payload bytes across all unbundled [`FeatureColumn`] buffers
+    /// plus all EFB [`FeatureBundle`] buffers (`0` for trivial and reclaimed bundled slots).
+    #[inline]
+    pub fn storage_bytes(&self) -> usize {
+        let col_bytes: usize = self.columns.iter().map(FeatureColumn::storage_bytes).sum();
+        let bundle_bytes: usize = self.bundles.iter().map(FeatureBundle::storage_bytes).sum();
+        col_bytes + bundle_bytes
+    }
+
+    /// Returns exact allocated column payload bytes across all [`FeatureColumn`] and
+    /// [`FeatureBundle`] buffers.
     #[inline]
     pub fn column_data_bytes(&self) -> usize {
-        self.columns.iter().map(FeatureColumn::memory_bytes).sum()
+        let col_bytes: usize = self.columns.iter().map(FeatureColumn::memory_bytes).sum();
+        let bundle_bytes: usize = self.bundles.iter().map(FeatureBundle::memory_bytes).sum();
+        col_bytes + bundle_bytes
     }
 
-    /// Returns total allocated heap bytes across all [`FeatureColumn`] buffers plus metadata
-    /// storage vectors.
+    /// Returns total allocated heap bytes across all [`FeatureColumn`] and [`FeatureBundle`]
+    /// buffers plus metadata storage vectors.
     #[inline]
     pub fn memory_bytes(&self) -> usize {
         let col_bytes = self.column_data_bytes();
         let meta_bytes = self.feature_kinds.capacity() * core::mem::size_of::<FeatureKind>()
             + self.column_meta.capacity() * core::mem::size_of::<FeatureColumnMeta>()
-            + self.columns.capacity() * core::mem::size_of::<FeatureColumn>();
+            + self.columns.capacity() * core::mem::size_of::<FeatureColumn>()
+            + self.bundles.capacity() * core::mem::size_of::<FeatureBundle>()
+            + self.feature_to_bundle.capacity() * core::mem::size_of::<Option<(u32, u16)>>()
+            + self.execution_groups.capacity() * core::mem::size_of::<ExecutionGroup>();
         col_bytes + meta_bytes
     }
 
     /// Borrows feature `feature` as a zero-copy [`PartitionColumn`] carrying its exact
-    /// [`FeatureColumnMeta::num_bins`] bound for [`crate::partition::DataPartition`].
+    /// [`FeatureColumnMeta::num_bins`] bound (or [`crate::partition::BundledSubFeatureWindow`]
+    /// when EFB-bundled) for [`crate::partition::DataPartition`].
     #[inline]
     pub fn partition_column(&self, feature: usize) -> Result<PartitionColumn<'_>> {
-        let col = self.column(feature)?;
-        let meta = self.column_meta(feature)?;
-        col.as_partition_column_with_bins(meta.num_bins)
+        if feature >= self.n_features {
+            return Err(ArborError::InvalidData {
+                context: "QuantizedDataset::partition_column",
+                reason: format!(
+                    "feature index {feature} out of bounds for n_features={}",
+                    self.n_features
+                ),
+            });
+        }
+        if let Some((bundle_id, sub_idx)) = self.feature_to_bundle[feature] {
+            self.bundles[bundle_id as usize].as_partition_column_for_sub(sub_idx as usize)
+        } else {
+            self.columns[feature].as_partition_column_with_bins(self.column_meta[feature].num_bins)
+        }
+    }
+
+    /// Builds a [`LeafHistLayout`] ordered by [`Self::execution_groups`] so every unbundled
+    /// feature and every EFB bundle's constituent sub-features occupy a contiguous, strictly
+    /// ascending range of 16-bin-aligned histogram slots.
+    ///
+    /// When `self.bundles().is_empty()`, this matches [`LeafHistLayout::from_metas`] identically.
+    pub fn build_leaf_hist_layout(&self) -> Result<LeafHistLayout> {
+        if self.bundles.is_empty() {
+            return LeafHistLayout::from_metas(&self.column_meta);
+        }
+
+        let mut order = Vec::with_capacity(self.n_features);
+        for &group in &self.execution_groups {
+            match group {
+                ExecutionGroup::Single { feature } => order.push(feature as usize),
+                ExecutionGroup::Bundle { bundle_id } => {
+                    for sub in self.bundles[bundle_id as usize].sub_features() {
+                        order.push(sub.feature as usize);
+                    }
+                }
+            }
+        }
+        for (f, meta) in self.column_meta.iter().enumerate() {
+            if meta.is_trivial {
+                order.push(f);
+            }
+        }
+
+        LeafHistLayout::from_metas_with_order(&self.column_meta, &order)
+    }
+
+    /// Materializes a 64-byte aligned [`RowMajorMultiValBin`] aligned with `layout` across all
+    /// [`Self::execution_groups`] in parallel via `pool`.
+    pub fn build_row_major_bin(
+        &self,
+        layout: &LeafHistLayout,
+        sparse_threshold: f64,
+        pool: &ThreadPool,
+    ) -> Result<RowMajorMultiValBin> {
+        const CTX: &str = "QuantizedDataset::build_row_major_bin";
+        if layout.num_features() != self.n_features {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: self.n_features,
+                actual: layout.num_features(),
+            });
+        }
+        if self.execution_groups.is_empty() {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: "cannot build RowMajorMultiValBin for dataset with 0 non-trivial features"
+                    .to_string(),
+            });
+        }
+
+        let mut bundle_specs: Vec<Vec<RowMajorSubFeatureSpec>> =
+            Vec::with_capacity(self.bundles.len());
+        for bundle in &self.bundles {
+            let mut specs = Vec::with_capacity(bundle.sub_features().len());
+            for &sub in bundle.sub_features() {
+                let fm = layout.feature_meta(sub.feature as usize)?;
+                if fm.is_trivial || fm.num_bins != sub.num_bins {
+                    return Err(ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!(
+                            "LeafHistLayout mismatch for bundled feature {} (layout num_bins={}, is_trivial={}, bundle num_bins={})",
+                            sub.feature, fm.num_bins, fm.is_trivial, sub.num_bins
+                        ),
+                    });
+                }
+                specs.push(RowMajorSubFeatureSpec {
+                    feature: sub.feature,
+                    slot_offset: fm.slot_offset,
+                    bin_offset: sub.bin_offset,
+                    num_bins: sub.num_bins,
+                    most_freq_bin: sub.most_freq_bin,
+                });
+            }
+            bundle_specs.push(specs);
+        }
+
+        let mut sources: Vec<RowMajorGroupSource<'_>> =
+            Vec::with_capacity(self.execution_groups.len());
+        for &group in &self.execution_groups {
+            match group {
+                ExecutionGroup::Single { feature } => {
+                    let f = feature as usize;
+                    let fm = layout.feature_meta(f)?;
+                    let meta = &self.column_meta[f];
+                    if fm.is_trivial || fm.num_bins != meta.num_bins {
+                        return Err(ArborError::InvalidData {
+                            context: CTX,
+                            reason: format!(
+                                "LeafHistLayout mismatch for feature {f} (layout num_bins={}, is_trivial={}, meta num_bins={})",
+                                fm.num_bins, fm.is_trivial, meta.num_bins
+                            ),
+                        });
+                    }
+                    let src = match &self.columns[f] {
+                        FeatureColumn::DenseU4 {
+                            num_rows,
+                            packed_bins,
+                        } => RowMajorGroupSource::DenseU4 {
+                            num_rows: *num_rows,
+                            packed_bins: packed_bins.as_slice(),
+                            num_bins: meta.num_bins,
+                            slot_offset: fm.slot_offset,
+                        },
+                        FeatureColumn::DenseU8 { bins } => RowMajorGroupSource::DenseU8 {
+                            bins: bins.as_slice(),
+                            num_bins: meta.num_bins,
+                            bundled_subs: None,
+                            slot_offset: fm.slot_offset,
+                        },
+                        FeatureColumn::DenseU16 { bins } => RowMajorGroupSource::DenseU16 {
+                            bins: bins.as_slice(),
+                            num_bins: meta.num_bins,
+                            bundled_subs: None,
+                            slot_offset: fm.slot_offset,
+                        },
+                        FeatureColumn::SparseU8 {
+                            num_rows,
+                            row_indices,
+                            bins,
+                            most_freq_bin,
+                        } => RowMajorGroupSource::SparseU8 {
+                            num_rows: *num_rows,
+                            row_indices: row_indices.as_slice(),
+                            bins: bins.as_slice(),
+                            num_bins: meta.num_bins,
+                            unbundled: Some((*most_freq_bin, fm.slot_offset)),
+                            bundled_subs: None,
+                        },
+                        FeatureColumn::SparseU16 {
+                            num_rows,
+                            row_indices,
+                            bins,
+                            most_freq_bin,
+                        } => RowMajorGroupSource::SparseU16 {
+                            num_rows: *num_rows,
+                            row_indices: row_indices.as_slice(),
+                            bins: bins.as_slice(),
+                            num_bins: meta.num_bins,
+                            unbundled: Some((*most_freq_bin, fm.slot_offset)),
+                            bundled_subs: None,
+                        },
+                        FeatureColumn::Trivial { .. } => {
+                            return Err(ArborError::InvalidData {
+                                context: CTX,
+                                reason: format!(
+                                    "execution group Single({f}) unexpectedly references a Trivial column"
+                                ),
+                            });
+                        }
+                    };
+                    sources.push(src);
+                }
+                ExecutionGroup::Bundle { bundle_id } => {
+                    let b_id = bundle_id as usize;
+                    let bundle = &self.bundles[b_id];
+                    let subs = bundle_specs[b_id].as_slice();
+                    let src = match bundle.column() {
+                        BundledColumn::DenseU8 { bins } => RowMajorGroupSource::DenseU8 {
+                            bins: bins.as_slice(),
+                            num_bins: bundle.total_bins(),
+                            bundled_subs: Some(subs),
+                            slot_offset: 0,
+                        },
+                        BundledColumn::DenseU16 { bins } => RowMajorGroupSource::DenseU16 {
+                            bins: bins.as_slice(),
+                            num_bins: bundle.total_bins(),
+                            bundled_subs: Some(subs),
+                            slot_offset: 0,
+                        },
+                        BundledColumn::SparseU8 {
+                            num_rows,
+                            row_indices,
+                            bins,
+                        } => RowMajorGroupSource::SparseU8 {
+                            num_rows: *num_rows,
+                            row_indices: row_indices.as_slice(),
+                            bins: bins.as_slice(),
+                            num_bins: bundle.total_bins(),
+                            unbundled: None,
+                            bundled_subs: Some(subs),
+                        },
+                        BundledColumn::SparseU16 {
+                            num_rows,
+                            row_indices,
+                            bins,
+                        } => RowMajorGroupSource::SparseU16 {
+                            num_rows: *num_rows,
+                            row_indices: row_indices.as_slice(),
+                            bins: bins.as_slice(),
+                            num_bins: bundle.total_bins(),
+                            unbundled: None,
+                            bundled_subs: Some(subs),
+                        },
+                    };
+                    sources.push(src);
+                }
+            }
+        }
+
+        RowMajorMultiValBin::try_from_sources(
+            self.n_rows,
+            layout.total_padded_bins(),
+            &sources,
+            sparse_threshold,
+            pool,
+        )
     }
 
     /// Quantizes any zero-copy [`RowBlockView`] into a [`QuantizedDataset`] and fitted
@@ -228,7 +698,35 @@ impl QuantizedDataset {
             start = end;
         }
 
-        quantizer.finish()
+        let (dataset, mappers) = quantizer.finish()?;
+        if binning.enable_efb && dataset.n_features >= 2 {
+            let efb_spec = EfbSpec::from_binning_config(binning)?;
+            let efb_set = build_efb_bundles(
+                dataset.n_rows,
+                &dataset.columns,
+                &dataset.column_meta,
+                efb_spec,
+                pool,
+            )?;
+            if !efb_set.bundles.is_empty() {
+                let QuantizedDataset {
+                    n_rows,
+                    mut columns,
+                    column_meta,
+                    ..
+                } = dataset;
+                // Immediate memory reclamation: drop bundled sparse AlignedVec allocations.
+                for (f, loc) in efb_set.feature_to_bundle.iter().enumerate() {
+                    if loc.is_some() {
+                        columns[f] = FeatureColumn::Trivial { num_rows: n_rows };
+                    }
+                }
+                let bundled =
+                    Self::try_new_with_bundles(n_rows, columns, column_meta, efb_set.bundles)?;
+                return Ok((bundled, mappers));
+            }
+        }
+        Ok((dataset, mappers))
     }
 
     /// Quantizes a validated row-major `f32` matrix view via [`Self::from_block`].
@@ -695,6 +1193,303 @@ mod tests {
                 actual: 1,
                 ..
             })
+        ));
+    }
+
+    // M4-T14 (dataset layer): QuantizedDataset EFB immediate memory reclamation, transparent
+    // `bin_at` & `partition_column` parity, `build_leaf_hist_layout`, and `build_row_major_bin`.
+    #[test]
+    fn m4_t14_quantized_dataset_efb_reclamation_and_transparent_access() {
+        use crate::arena::DoubleIndexBuf;
+        use crate::kernels::build_column_histogram_det_block_contiguous;
+        use crate::partition::{DataPartition, NodeRange, SplitDecision, SplitKind};
+        use crate::types::{GradHess, HistBin};
+
+        #[cfg(miri)]
+        let (n_rows, n_blocks, block_width) = (48usize, 2usize, 6usize);
+        #[cfg(not(miri))]
+        let (n_rows, n_blocks, block_width) = (640usize, 4usize, 12usize);
+
+        let n_dense = 2usize;
+        let n_cols = n_dense + n_blocks * block_width;
+        let mut features = vec![0.0_f32; n_rows * n_cols];
+        for r in 0..n_rows {
+            // Dense feature 0 (low-cardinality -> DenseU4) and dense feature 1 (medium -> DenseU8).
+            features[r * n_cols] = (r % 8) as f32;
+            features[r * n_cols + 1] = ((r * 7) % 31) as f32 - 15.0;
+            // Disjoint multi-hot sparse blocks (zero conflicts -> 100% lossless EFB).
+            for blk in 0..n_blocks {
+                if (r + blk) % 10 != 0 {
+                    let active_slot = (r + blk * 3) % block_width;
+                    let col = n_dense + blk * block_width + active_slot;
+                    features[r * n_cols + col] = (((r * 5 + blk) % 6) + 1) as f32;
+                }
+            }
+        }
+        let kinds = vec![FeatureKind::Numerical; n_cols];
+        let view = RowMajorView::try_new(&features, n_rows, n_cols).unwrap();
+
+        let binning_unbundled = BinningConfig {
+            max_bin: 32,
+            min_data_in_bin: 1,
+            subsample_for_bin: n_rows,
+            enable_efb: false,
+            max_efb_conflict_rate: 0.0,
+            sparse_threshold: 0.7,
+        };
+        let binning_efb = BinningConfig {
+            enable_efb: true,
+            ..binning_unbundled
+        };
+        let det = DeterminismConfig {
+            seed: 42,
+            deterministic: true,
+            deterministic_row_block_size: 32,
+        };
+        let pool1 = ThreadPool::new(1).unwrap();
+        let pool2 = ThreadPool::new(2).unwrap();
+
+        let (ds_raw, m_raw) =
+            QuantizedDataset::from_row_major_f32(view, &kinds, &binning_unbundled, &det, &pool2)
+                .unwrap();
+        let (ds_efb_1t, m_efb_1t) =
+            QuantizedDataset::from_row_major_f32(view, &kinds, &binning_efb, &det, &pool1).unwrap();
+        let (ds_efb_2t, m_efb_2t) =
+            QuantizedDataset::from_row_major_f32(view, &kinds, &binning_efb, &det, &pool2).unwrap();
+
+        assert_eq!(m_raw, m_efb_1t);
+        assert_eq!(m_efb_1t, m_efb_2t);
+        assert_eq!(ds_efb_1t, ds_efb_2t);
+
+        assert_eq!(ds_raw.num_bundles(), 0);
+        assert!(ds_efb_2t.num_bundles() >= 2);
+        assert!(ds_efb_2t.execution_groups().len() < ds_raw.execution_groups().len());
+
+        // Immediate memory reclamation: bundled columns are replaced by 0-byte Trivial placeholders
+        // and overall storage_bytes() drops sharply.
+        let mut bundled_feats = 0usize;
+        for f in 0..n_cols {
+            if ds_efb_2t.feature_bundle_location(f).is_some() {
+                bundled_feats += 1;
+                assert!(
+                    ds_efb_2t.column(f).unwrap().is_trivial(),
+                    "bundled feature {f} must have its column reclaimed to Trivial"
+                );
+                assert_eq!(ds_efb_2t.column(f).unwrap().storage_bytes(), 0);
+            }
+        }
+        assert!(bundled_feats >= n_blocks * block_width);
+        assert!(
+            ds_efb_2t.storage_bytes() * 2 < ds_raw.storage_bytes(),
+            "expected sharp EFB storage drop: bundled={} B vs unbundled={} B",
+            ds_efb_2t.storage_bytes(),
+            ds_raw.storage_bytes()
+        );
+
+        // Transparent `bin_at` parity on every (row, feature).
+        for r in 0..n_rows {
+            for f in 0..n_cols {
+                assert_eq!(
+                    ds_efb_2t.bin_at(r, f).unwrap(),
+                    ds_raw.bin_at(r, f).unwrap(),
+                    "bin_at mismatch at row={r} feature={f}"
+                );
+            }
+        }
+
+        // Transparent `partition_column` parity via DataPartition::split across unbundled & bundled.
+        let sample_feats = [0usize, 1, n_dense, n_dense + block_width - 1, n_cols - 1];
+        for f in sample_feats {
+            let meta = ds_efb_2t.column_meta(f).unwrap();
+            let dec = SplitDecision {
+                kind: SplitKind::Numerical {
+                    threshold: meta.num_bins / 2,
+                },
+                missing_bin: meta.missing_bin,
+                default_left: false,
+            };
+            let mut p_raw = DataPartition::try_new(n_rows, 2).unwrap();
+            let mut p_efb = DataPartition::try_new(n_rows, 2).unwrap();
+            let mut idx_raw = DoubleIndexBuf::try_new(n_rows).unwrap();
+            let mut idx_efb = DoubleIndexBuf::try_new(n_rows).unwrap();
+            let range = NodeRange::new(0, n_rows);
+            let (lr, rr) = p_raw
+                .split(
+                    &mut idx_raw,
+                    range,
+                    ds_raw.partition_column(f).unwrap(),
+                    dec,
+                    &det,
+                    &pool2,
+                )
+                .unwrap();
+            let (le, re) = p_efb
+                .split(
+                    &mut idx_efb,
+                    range,
+                    ds_efb_2t.partition_column(f).unwrap(),
+                    dec,
+                    &det,
+                    &pool2,
+                )
+                .unwrap();
+            assert_eq!((le, re), (lr, rr));
+            assert_eq!(idx_efb.active(), idx_raw.active());
+        }
+
+        // `build_leaf_hist_layout` groups bundled sub-features contiguously and `build_row_major_bin`
+        // matches unbundled `build_column_histogram_det_block_contiguous` to 0 ULPs.
+        let layout_efb = ds_efb_2t.build_leaf_hist_layout().unwrap();
+        for bundle in ds_efb_2t.bundles() {
+            let subs = bundle.sub_features();
+            for pair in subs.windows(2) {
+                let fm0 = layout_efb.feature_meta(pair[0].feature as usize).unwrap();
+                let fm1 = layout_efb.feature_meta(pair[1].feature as usize).unwrap();
+                assert_eq!(fm0.slot_offset + fm0.padded_bins, fm1.slot_offset);
+            }
+        }
+
+        let rmb = ds_efb_2t
+            .build_row_major_bin(&layout_efb, binning_efb.sparse_threshold, &pool2)
+            .unwrap();
+        let grads: Vec<GradHess> = (0..n_rows)
+            .map(|r| GradHess::new(((r as f32) * 0.13) - 3.5, 1.0 + ((r % 5) as f32) * 0.25))
+            .collect();
+        let mut total = HistBin::zero();
+        for &gh in &grads {
+            total.accumulate(gh);
+        }
+        let mut rm_hist = vec![HistBin::zero(); layout_efb.total_padded_bins()];
+        let mut rm_counts = vec![0u32; layout_efb.total_padded_bins()];
+        rmb.build_block_contiguous(
+            0..n_rows,
+            &grads,
+            total,
+            None,
+            None,
+            &mut rm_hist,
+            &mut rm_counts,
+        )
+        .unwrap();
+
+        for f in 0..n_cols {
+            let fm = layout_efb.feature_meta(f).unwrap();
+            let nb = usize::from(fm.num_bins);
+            let mut ref_h = vec![HistBin::zero(); nb];
+            let mut ref_c = vec![0u32; nb];
+            build_column_histogram_det_block_contiguous(
+                ds_raw.column(f).unwrap(),
+                ds_raw.column_meta(f).unwrap(),
+                0..n_rows,
+                &grads,
+                total,
+                &mut ref_h,
+                &mut ref_c,
+            )
+            .unwrap();
+            for b in 0..nb {
+                let s = fm.slot_offset + b;
+                assert_eq!(rm_counts[s], ref_c[b]);
+                assert_eq!(rm_hist[s].sum_grad.to_bits(), ref_h[b].sum_grad.to_bits());
+                assert_eq!(rm_hist[s].sum_hess.to_bits(), ref_h[b].sum_hess.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn quantized_dataset_try_new_with_bundles_validation_and_reclamation() {
+        let n_rows = 16usize;
+        let meta = FeatureColumnMeta {
+            kind: FeatureKind::Numerical,
+            num_bins: 6,
+            default_bin: 0,
+            most_freq_bin: 0,
+            missing_bin: None,
+            has_missing: false,
+            is_trivial: false,
+            sparse_rate: 0.875,
+        };
+        let mut w0 = ColumnChunkWriter::try_new_for_meta(n_rows, &meta, 0.7).unwrap();
+        w0.extend_non_default(&[(0, 1), (4, 2)]).unwrap();
+        let col0 = w0.finish().unwrap();
+
+        let mut w1 = ColumnChunkWriter::try_new_for_meta(n_rows, &meta, 0.7).unwrap();
+        w1.extend_non_default(&[(1, 3), (5, 4)]).unwrap();
+        let col1 = w1.finish().unwrap();
+
+        let pool = ThreadPool::new(1).unwrap();
+        let efb_set = build_efb_bundles(
+            n_rows,
+            &[col0.clone(), col1.clone()],
+            &[meta, meta],
+            EfbSpec {
+                max_conflict_rate: 0.0,
+                sparse_threshold: 0.7,
+                max_bundle_bins: 256,
+            },
+            &pool,
+        )
+        .unwrap();
+        assert_eq!(efb_set.bundles.len(), 1);
+
+        // Passing original unbundled columns to try_new_with_bundles reclaims them immediately.
+        let ds = QuantizedDataset::try_new_with_bundles(
+            n_rows,
+            vec![col0.clone(), col1.clone()],
+            vec![meta, meta],
+            efb_set.bundles.clone(),
+        )
+        .unwrap();
+        assert!(ds.column(0).unwrap().is_trivial());
+        assert!(ds.column(1).unwrap().is_trivial());
+        assert_eq!(ds.storage_bytes(), ds.bundles()[0].storage_bytes());
+        assert_eq!(ds.bin_at(0, 0).unwrap(), 1);
+        assert_eq!(ds.bin_at(5, 1).unwrap(), 4);
+
+        // Duplicate bundle claiming the same features must be rejected.
+        let dup_bundles = vec![efb_set.bundles[0].clone(), efb_set.bundles[0].clone()];
+        assert!(matches!(
+            QuantizedDataset::try_new_with_bundles(
+                n_rows,
+                vec![col0.clone(), col1.clone()],
+                vec![meta, meta],
+                dup_bundles,
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+
+        // Mismatched metadata (`most_freq_bin` differs from bundle) must be rejected.
+        let mut bad_meta = meta;
+        bad_meta.most_freq_bin = 1;
+        assert!(matches!(
+            QuantizedDataset::try_new_with_bundles(
+                n_rows,
+                vec![
+                    FeatureColumn::Trivial { num_rows: n_rows },
+                    FeatureColumn::Trivial { num_rows: n_rows },
+                ],
+                vec![bad_meta, meta],
+                efb_set.bundles.clone(),
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+
+        // Mismatched n_rows vs bundle.num_rows() must be rejected.
+        assert!(matches!(
+            QuantizedDataset::try_new_with_bundles(
+                n_rows + 1,
+                vec![
+                    FeatureColumn::Trivial {
+                        num_rows: n_rows + 1
+                    },
+                    FeatureColumn::Trivial {
+                        num_rows: n_rows + 1
+                    },
+                ],
+                vec![meta, meta],
+                efb_set.bundles,
+            ),
+            Err(ArborError::ShapeMismatch { .. })
         ));
     }
 }
