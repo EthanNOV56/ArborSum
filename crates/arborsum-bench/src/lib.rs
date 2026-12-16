@@ -11,6 +11,8 @@
 //!   and Linux hybrid-PMU `perf stat -x, --no-scale` CSV parsing.
 //! - [`m1_bench`]: Milestone M1 parallel barrier, leaf-histogram, false-sharing, and
 //!   scratch-arena micro-benchmarks (`arborsum-bench bench-m1`).
+//! - [`m2_bench`]: Milestone M2 streaming quantization and SIMD/branchless sample partitioning
+//!   micro-benchmarks (`arborsum-bench bench-m2`).
 //! - [`oracle`]: OSS-clean binary discovery and aligned LightGBM + `xgb_oracle` benchmarking.
 //! - [`report`]: Structured `serde_json` and GitHub-Flavored Markdown report rendering.
 
@@ -18,6 +20,7 @@
 
 pub mod csv_io;
 pub mod m1_bench;
+pub mod m2_bench;
 pub mod oracle;
 pub mod parity;
 pub mod perf;

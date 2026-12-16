@@ -15,6 +15,10 @@ use arborsum_bench::m1_bench::{
     LeafSchedule, M1_MED_LEAF_ROWS, M1_SMALL_LEAF_ROWS, M1BenchConfig, M1BenchReport, M1Suite,
     compute_leaf_reference_checksum, render_m1_bench_markdown, run_m1_bench,
 };
+use arborsum_bench::m2_bench::{
+    M2BackendMode, M2BenchConfig, M2BenchReport, M2DeterminismMode, M2Scale, M2Suite,
+    render_m2_bench_markdown, run_m2_bench,
+};
 use arborsum_bench::oracle::{
     DEFAULT_LIGHTGBM_EXE, DEFAULT_XGBOOST_EXE, ENV_LIGHTGBM_BIN, ENV_XGBOOST_BIN, GroundTruthEval,
     OracleCompareConfig, OracleCompareReport, OracleDiscoverySource, OracleEngine, OracleRunStatus,
@@ -34,7 +38,7 @@ use arborsum_bench::report::{
 };
 use arborsum_core::{
     ArborError, DEFAULT_SPIN_ITERS, FeatureKind, MAX_POOL_THREADS, SyntheticDataset, SyntheticSpec,
-    WorkloadKind, WorkloadScale,
+    WorkloadKind, WorkloadScale, is_avx2_available,
 };
 
 static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1493,4 +1497,569 @@ fn m1_bench_spin_zero_passive_mode_completes_cleanly() {
     assert_eq!(report.spin_iters, 0);
     assert_eq!(report.effective_threads, 3);
     assert_eq!(report.entries.len(), 9);
+}
+
+#[test]
+fn m2_bench_cli_parses_all_options_and_emits_json_and_markdown() {
+    let tmp = TempDirGuard::new("m2_cli");
+    let json_path = tmp.path().join("reports/m2.json");
+    let md_path = tmp.path().join("reports/m2.md");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_arborsum-bench"))
+        .args([
+            "bench-m2",
+            "--suite",
+            "all",
+            "--scale",
+            "standard",
+            "--threads",
+            "2",
+            "--spin-iters",
+            "64",
+            "--deterministic",
+            "both",
+            "--backend",
+            "both",
+            "--smoke",
+            "--json-out",
+        ])
+        .arg(&json_path)
+        .arg("--md-out")
+        .arg(&md_path)
+        .output()
+        .expect("execute arborsum-bench bench-m2");
+
+    assert!(
+        output.status.success(),
+        "bench-m2 CLI failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("valid utf8 stdout");
+    assert!(stdout.contains("# ArborSum M2 Micro-Benchmark Report"));
+    assert!(stdout.contains("`dense_row_stream`"));
+    assert!(stdout.contains("`wide_sparse_csr_stream`"));
+    assert!(stdout.contains("`root_contiguous_50_50`"));
+    assert!(stdout.contains("`scattered_leaf_32k_50_50`"));
+    assert!(stdout.contains("`categorical_bitset_50_50`"));
+    assert!(stdout.contains("`sparse_95_active`"));
+    assert!(stdout.contains("`sparse_999_active`"));
+    assert!(stdout.contains("`sparse_999_omitted_leaf`"));
+
+    let md_file = fs::read_to_string(&md_path).expect("read markdown output");
+    assert_eq!(md_file, stdout);
+
+    let json_text = fs::read_to_string(&json_path).expect("read json output");
+    let report: M2BenchReport = serde_json::from_str(&json_text).expect("parse bench-m2 json");
+    assert_eq!(report.suite, "all");
+    assert_eq!(report.scale, "smoke");
+    assert_eq!(report.requested_threads, Some(2));
+    assert_eq!(report.effective_threads, 2);
+    assert_eq!(report.spin_iters, 64);
+    assert_eq!(report.deterministic_mode, "both");
+    assert_eq!(report.backend_mode, "both");
+    assert_eq!(report.avx2_available, is_avx2_available());
+    assert!(report.smoke);
+    assert_eq!(report.quantize_entries.len(), 2);
+    assert!(!report.partition_entries.is_empty());
+    assert!(!report.speedups.is_empty());
+}
+
+#[test]
+fn m2_bench_cli_rejects_zero_threads_excessive_threads_and_invalid_pin_cpus() {
+    let output = Command::new(env!("CARGO_BIN_EXE_arborsum-bench"))
+        .args([
+            "bench-m2",
+            "--suite",
+            "quantize-dense",
+            "--smoke",
+            "--threads",
+            "0",
+        ])
+        .output()
+        .expect("execute arborsum-bench bench-m2 --threads 0");
+
+    assert!(!output.status.success(), "--threads 0 must fail cleanly");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("arborsum-bench error") && stderr.contains("num_threads"),
+        "unexpected stderr: {stderr}"
+    );
+
+    let err_zero = run_m2_bench(&M2BenchConfig {
+        suite: M2Suite::QuantizeDense,
+        threads: Some(0),
+        smoke: true,
+        ..M2BenchConfig::default()
+    })
+    .expect_err("threads=Some(0) must return InvalidConfig");
+    assert!(matches!(
+        err_zero,
+        ArborError::InvalidConfig {
+            field: "num_threads",
+            ..
+        }
+    ));
+
+    let err_too_many = run_m2_bench(&M2BenchConfig {
+        suite: M2Suite::QuantizeDense,
+        threads: Some(MAX_POOL_THREADS + 1),
+        smoke: true,
+        ..M2BenchConfig::default()
+    })
+    .expect_err("threads > MAX_POOL_THREADS must return InvalidConfig");
+    assert!(matches!(
+        err_too_many,
+        ArborError::InvalidConfig {
+            field: "num_threads",
+            ..
+        }
+    ));
+
+    let err_pin = run_m2_bench(&M2BenchConfig {
+        suite: M2Suite::QuantizeDense,
+        threads: Some(2),
+        smoke: true,
+        pin_cpus: Some("7-2".to_string()),
+        ..M2BenchConfig::default()
+    })
+    .expect_err("reversed pin_cpus must return InvalidConfig");
+    assert!(matches!(
+        err_pin,
+        ArborError::InvalidConfig {
+            field: "pin_cpus",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn m2_bench_smoke_full_suite_auto_topology_verifies_all_metrics_and_parity() {
+    let cfg = M2BenchConfig {
+        suite: M2Suite::All,
+        scale: M2Scale::Smoke,
+        threads: None,
+        spin_iters: DEFAULT_SPIN_ITERS,
+        deterministic: M2DeterminismMode::Both,
+        backend: M2BackendMode::Both,
+        smoke: true,
+        perf_stat: false,
+        pin_cpus: None,
+    };
+    let report = run_m2_bench(&cfg).expect("m2 full smoke suite");
+
+    assert_eq!(report.requested_threads, None);
+    assert_eq!(
+        report.effective_threads,
+        report.topology.default_num_threads
+    );
+    assert!(report.effective_threads >= 1);
+    assert_eq!(report.quantize_entries.len(), 2);
+
+    for q in &report.quantize_entries {
+        assert!(q.parity_verified);
+        assert!(q.pass1_median_ms.is_finite() && q.pass1_median_ms >= 0.0);
+        assert!(q.pass2_median_ms.is_finite() && q.pass2_median_ms >= 0.0);
+        assert!(q.total_stats.min_ns.is_finite() && q.total_stats.min_ns >= 0.0);
+        assert!(q.total_stats.median_ns >= q.total_stats.min_ns);
+        assert!(q.total_stats.p95_ns <= q.total_stats.max_ns);
+        assert!(q.throughput_mrows_per_sec.is_finite() && q.throughput_mrows_per_sec > 0.0);
+        assert!(q.logical_gb_per_sec.is_finite() && q.logical_gb_per_sec > 0.0);
+        assert!(q.physical_gb_per_sec.is_finite() && q.physical_gb_per_sec > 0.0);
+        assert_eq!(q.checksum_hex, format!("0x{:016x}", q.checksum_u64));
+    }
+
+    for p in &report.partition_entries {
+        assert!(p.stats.min_ns.is_finite() && p.stats.min_ns >= 0.0);
+        assert!(p.stats.median_ns >= p.stats.min_ns);
+        assert!(p.stats.p95_ns <= p.stats.max_ns);
+        assert!(p.stats.mean_ns.is_finite() && p.stats.mean_ns >= 0.0);
+        assert!(p.throughput_mrows_per_sec.is_finite() && p.throughput_mrows_per_sec > 0.0);
+        assert!(p.throughput_gb_per_sec.is_finite() && p.throughput_gb_per_sec > 0.0);
+        assert_eq!(p.left_count + p.right_count, p.partitioned_rows);
+        assert_eq!(
+            p.ordered_checksum_hex,
+            format!("0x{:016x}", p.ordered_checksum_u64)
+        );
+        assert_eq!(
+            p.multiset_checksum_hex,
+            format!("0x{:016x}", p.multiset_checksum_u64)
+        );
+    }
+
+    assert!(!report.speedups.is_empty());
+    for s in &report.speedups {
+        assert!(s.median_speedup_ratio.is_finite() && s.median_speedup_ratio > 0.0);
+        assert!(s.mean_speedup_ratio.is_finite() && s.mean_speedup_ratio > 0.0);
+    }
+}
+
+#[test]
+fn m2_bench_scalar_vs_avx2_and_deterministic_1t_vs_nt_exact_checksum_parity() {
+    let mut reference_by_workload: Vec<(&'static str, u64, u64, usize, usize)> = Vec::new();
+    let workloads = [
+        "root_contiguous_50_50",
+        "scattered_leaf_32k_50_50",
+        "categorical_bitset_50_50",
+    ];
+
+    for threads in [1usize, 3, 4] {
+        let report = run_m2_bench(&M2BenchConfig {
+            suite: M2Suite::PartitionDense,
+            scale: M2Scale::Smoke,
+            threads: Some(threads),
+            spin_iters: 64,
+            deterministic: M2DeterminismMode::Both,
+            backend: M2BackendMode::Both,
+            smoke: true,
+            perf_stat: false,
+            pin_cpus: None,
+        })
+        .expect("partition-dense parity run");
+
+        for &wl in &workloads {
+            let entries: Vec<_> = report
+                .partition_entries
+                .iter()
+                .filter(|e| e.workload == wl)
+                .collect();
+            let branchy = entries
+                .iter()
+                .find(|e| e.variant == "scalar_branchy_1t")
+                .expect("scalar_branchy_1t entry");
+            let scalar1 = entries
+                .iter()
+                .find(|e| e.variant == "scalar_branchless_1t")
+                .expect("scalar_branchless_1t entry");
+
+            assert_eq!(branchy.ordered_checksum_u64, scalar1.ordered_checksum_u64);
+            assert_eq!(branchy.multiset_checksum_u64, scalar1.multiset_checksum_u64);
+            assert_eq!(branchy.left_count, scalar1.left_count);
+            assert_eq!(branchy.right_count, scalar1.right_count);
+
+            for e in &entries {
+                assert_eq!(e.multiset_checksum_u64, scalar1.multiset_checksum_u64);
+                assert_eq!(e.left_count, scalar1.left_count);
+                assert_eq!(e.right_count, scalar1.right_count);
+                if e.deterministic {
+                    assert_eq!(e.ordered_checksum_u64, scalar1.ordered_checksum_u64);
+                }
+            }
+
+            if is_avx2_available() {
+                let avx1 = entries
+                    .iter()
+                    .find(|e| e.variant == "avx2_det_1t")
+                    .expect("avx2_det_1t entry");
+                assert_eq!(avx1.ordered_checksum_u64, scalar1.ordered_checksum_u64);
+                assert!(report.speedups.iter().any(|s| {
+                    s.workload == wl
+                        && s.baseline_variant == "scalar_branchless_1t"
+                        && s.optimized_variant == "avx2_det_1t"
+                }));
+                if threads > 1 {
+                    let avx_nt = entries
+                        .iter()
+                        .find(|e| e.variant == "avx2_det_nt")
+                        .expect("avx2_det_nt entry");
+                    assert_eq!(avx_nt.ordered_checksum_u64, avx1.ordered_checksum_u64);
+                    assert!(report.speedups.iter().any(|s| {
+                        s.workload == wl
+                            && s.baseline_variant == "scalar_det_nt"
+                            && s.optimized_variant == "avx2_det_nt"
+                    }));
+                }
+            }
+
+            if threads == 1 {
+                reference_by_workload.push((
+                    wl,
+                    scalar1.ordered_checksum_u64,
+                    scalar1.multiset_checksum_u64,
+                    scalar1.left_count,
+                    scalar1.right_count,
+                ));
+            } else {
+                let &(_, exp_ord, exp_ms, exp_l, exp_r) = reference_by_workload
+                    .iter()
+                    .find(|(name, ..)| *name == wl)
+                    .expect("saved 1T reference");
+                assert_eq!(scalar1.ordered_checksum_u64, exp_ord);
+                assert_eq!(scalar1.multiset_checksum_u64, exp_ms);
+                assert_eq!(scalar1.left_count, exp_l);
+                assert_eq!(scalar1.right_count, exp_r);
+            }
+        }
+    }
+}
+
+#[test]
+fn m2_bench_quantization_compression_ratio_and_zero_dummy_gap_sanity() {
+    let report = run_m2_bench(&M2BenchConfig {
+        suite: M2Suite::StreamingQuantize,
+        scale: M2Scale::Smoke,
+        threads: Some(2),
+        spin_iters: 64,
+        smoke: true,
+        ..M2BenchConfig::default()
+    })
+    .expect("streaming-quantize smoke run");
+
+    assert_eq!(report.quantize_entries.len(), 2);
+    assert!(report.partition_entries.is_empty());
+
+    let dense = &report.quantize_entries[0];
+    assert_eq!(dense.benchmark, "dense_row_stream");
+    assert_eq!(dense.n_rows, 2_000);
+    assert_eq!(dense.n_cols, 24);
+    assert_eq!(dense.num_dense_u8_cols, 24);
+    assert_eq!(dense.num_sparse_u8_cols, 0);
+    assert_eq!(dense.sparse_total_nnz, 0);
+    assert!(dense.parity_verified);
+    assert!(dense.quantized_memory_bytes >= dense.column_data_bytes);
+    assert!(
+        dense.compression_vs_f32 > 3.5 && dense.compression_vs_f32 <= 4.1,
+        "unexpected dense f32 compression ratio: {}",
+        dense.compression_vs_f32
+    );
+    assert!(
+        dense.compression_vs_f64 > 7.0 && dense.compression_vs_f64 <= 8.2,
+        "unexpected dense f64 compression ratio: {}",
+        dense.compression_vs_f64
+    );
+
+    let sparse = &report.quantize_entries[1];
+    assert_eq!(sparse.benchmark, "wide_sparse_csr_stream");
+    assert_eq!(sparse.n_rows, 2_000);
+    assert_eq!(sparse.n_cols, 120);
+    assert!(sparse.csr_nnz.is_some_and(|nnz| nnz > 0));
+    assert!(sparse.csr_density.is_some_and(|d| d > 0.0 && d < 0.5));
+    assert!(sparse.num_sparse_u8_cols > 0);
+    assert!(sparse.parity_verified);
+    assert!(
+        sparse.compression_vs_f32 > 4.0,
+        "expected > 4.0x compression on wide sparse matrix, got {:.2}x",
+        sparse.compression_vs_f32
+    );
+    assert!(sparse.compression_vs_f64 > 8.0);
+
+    // Determinism across repeated runs.
+    let repeat = run_m2_bench(&M2BenchConfig {
+        suite: M2Suite::StreamingQuantize,
+        scale: M2Scale::Smoke,
+        threads: Some(4),
+        spin_iters: 64,
+        smoke: true,
+        ..M2BenchConfig::default()
+    })
+    .expect("streaming-quantize 4T repeat");
+    assert_eq!(dense.checksum_u64, repeat.quantize_entries[0].checksum_u64);
+    assert_eq!(sparse.checksum_u64, repeat.quantize_entries[1].checksum_u64);
+}
+
+#[test]
+fn m2_bench_partition_sparse_matches_dense_reference_and_omitted_leaf_parity() {
+    let report = run_m2_bench(&M2BenchConfig {
+        suite: M2Suite::PartitionSparse,
+        scale: M2Scale::Smoke,
+        threads: Some(4),
+        spin_iters: 64,
+        deterministic: M2DeterminismMode::Both,
+        smoke: true,
+        ..M2BenchConfig::default()
+    })
+    .expect("partition-sparse smoke run");
+
+    assert!(report.quantize_entries.is_empty());
+    assert_eq!(report.partition_entries.len(), 12);
+    assert_eq!(report.speedups.len(), 9);
+
+    for wl in [
+        "sparse_95_active",
+        "sparse_999_active",
+        "sparse_999_omitted_leaf",
+    ] {
+        let dense_ref = report
+            .partition_entries
+            .iter()
+            .find(|e| e.workload == wl && e.variant == "dense_ref_1t")
+            .expect("dense_ref_1t");
+        let sp1 = report
+            .partition_entries
+            .iter()
+            .find(|e| e.workload == wl && e.variant == "sparse_det_1t")
+            .expect("sparse_det_1t");
+        let sp_nt = report
+            .partition_entries
+            .iter()
+            .find(|e| e.workload == wl && e.variant == "sparse_det_nt")
+            .expect("sparse_det_nt");
+        let sp_fast = report
+            .partition_entries
+            .iter()
+            .find(|e| e.workload == wl && e.variant == "sparse_fast_nt")
+            .expect("sparse_fast_nt");
+
+        assert_eq!(sp1.ordered_checksum_u64, dense_ref.ordered_checksum_u64);
+        assert_eq!(sp_nt.ordered_checksum_u64, dense_ref.ordered_checksum_u64);
+        assert_eq!(
+            sp_fast.multiset_checksum_u64,
+            dense_ref.multiset_checksum_u64
+        );
+        assert_eq!(sp_fast.left_count, dense_ref.left_count);
+        assert_eq!(sp_fast.right_count, dense_ref.right_count);
+
+        if wl == "sparse_999_omitted_leaf" {
+            assert_eq!(sp1.left_count, sp1.partitioned_rows);
+            assert_eq!(sp1.right_count, 0);
+            assert!(sp1.batch_size > 1);
+        }
+    }
+}
+
+#[test]
+fn m2_bench_suite_backend_and_determinism_filters_run_exact_subsets() {
+    let q_dense = run_m2_bench(&M2BenchConfig {
+        suite: M2Suite::QuantizeDense,
+        threads: Some(2),
+        smoke: true,
+        ..M2BenchConfig::default()
+    })
+    .expect("quantize-dense only");
+    assert_eq!(q_dense.quantize_entries.len(), 1);
+    assert_eq!(q_dense.quantize_entries[0].benchmark, "dense_row_stream");
+    assert!(q_dense.partition_entries.is_empty());
+
+    let q_sparse = run_m2_bench(&M2BenchConfig {
+        suite: M2Suite::QuantizeSparse,
+        threads: Some(2),
+        smoke: true,
+        ..M2BenchConfig::default()
+    })
+    .expect("quantize-sparse only");
+    assert_eq!(q_sparse.quantize_entries.len(), 1);
+    assert_eq!(
+        q_sparse.quantize_entries[0].benchmark,
+        "wide_sparse_csr_stream"
+    );
+    assert!(q_sparse.partition_entries.is_empty());
+
+    let scalar_det = run_m2_bench(&M2BenchConfig {
+        suite: M2Suite::PartitionDense,
+        threads: Some(2),
+        deterministic: M2DeterminismMode::True,
+        backend: M2BackendMode::Scalar,
+        smoke: true,
+        ..M2BenchConfig::default()
+    })
+    .expect("partition-dense scalar deterministic only");
+    assert!(!scalar_det.partition_entries.is_empty());
+    assert!(
+        scalar_det
+            .partition_entries
+            .iter()
+            .all(|e| e.deterministic && e.backend.starts_with("scalar"))
+    );
+
+    let fast_only = run_m2_bench(&M2BenchConfig {
+        suite: M2Suite::PartitionDense,
+        threads: Some(2),
+        deterministic: M2DeterminismMode::False,
+        backend: M2BackendMode::Scalar,
+        smoke: true,
+        ..M2BenchConfig::default()
+    })
+    .expect("partition-dense scalar fast only");
+    assert_eq!(fast_only.partition_entries.len(), 3);
+    assert!(
+        fast_only
+            .partition_entries
+            .iter()
+            .all(|e| !e.deterministic && e.variant == "scalar_fast_nt")
+    );
+
+    if is_avx2_available() {
+        let avx2_only = run_m2_bench(&M2BenchConfig {
+            suite: M2Suite::PartitionDense,
+            threads: Some(2),
+            deterministic: M2DeterminismMode::True,
+            backend: M2BackendMode::Avx2,
+            smoke: true,
+            ..M2BenchConfig::default()
+        })
+        .expect("partition-dense avx2 deterministic only");
+        assert_eq!(avx2_only.partition_entries.len(), 6);
+        assert!(
+            avx2_only
+                .partition_entries
+                .iter()
+                .all(|e| e.deterministic && e.backend == "avx2")
+        );
+    }
+}
+
+#[test]
+fn m2_bench_json_and_markdown_report_roundtrip() {
+    let tmp = TempDirGuard::new("m2_roundtrip");
+    let json_path = tmp.path().join("m2_report.json");
+    let md_path = tmp.path().join("m2_report.md");
+
+    let report = run_m2_bench(&M2BenchConfig {
+        suite: M2Suite::All,
+        scale: M2Scale::Smoke,
+        threads: Some(3),
+        spin_iters: 128,
+        deterministic: M2DeterminismMode::Both,
+        backend: M2BackendMode::Both,
+        smoke: true,
+        perf_stat: false,
+        pin_cpus: None,
+    })
+    .expect("m2 smoke run");
+
+    write_json_file(&report, &json_path).expect("write m2 json");
+    let md = render_m2_bench_markdown(&report);
+    write_text_file(&md, &md_path).expect("write m2 markdown");
+
+    let loaded: M2BenchReport =
+        serde_json::from_str(&fs::read_to_string(&json_path).expect("read json"))
+            .expect("deserialize m2 json");
+    assert_eq!(loaded.arborsum_version, report.arborsum_version);
+    assert_eq!(loaded.suite, report.suite);
+    assert_eq!(loaded.scale, report.scale);
+    assert_eq!(loaded.effective_threads, report.effective_threads);
+    assert_eq!(loaded.topology, report.topology);
+    assert_eq!(loaded.quantize_entries.len(), report.quantize_entries.len());
+    assert_eq!(
+        loaded.partition_entries.len(),
+        report.partition_entries.len()
+    );
+    assert_eq!(loaded.speedups.len(), report.speedups.len());
+
+    for (a, b) in loaded
+        .quantize_entries
+        .iter()
+        .zip(report.quantize_entries.iter())
+    {
+        assert_eq!(a.benchmark, b.benchmark);
+        assert_eq!(a.checksum_u64, b.checksum_u64);
+        assert_eq!(a.quantized_memory_bytes, b.quantized_memory_bytes);
+        assert!((a.compression_vs_f32 - b.compression_vs_f32).abs() < 1e-12);
+    }
+    for (a, b) in loaded
+        .partition_entries
+        .iter()
+        .zip(report.partition_entries.iter())
+    {
+        assert_eq!(a.workload, b.workload);
+        assert_eq!(a.variant, b.variant);
+        assert_eq!(a.ordered_checksum_u64, b.ordered_checksum_u64);
+        assert_eq!(a.multiset_checksum_u64, b.multiset_checksum_u64);
+        assert!((a.stats.median_ns - b.stats.median_ns).abs() < 1e-12);
+    }
+
+    let md_back = fs::read_to_string(&md_path).expect("read markdown");
+    assert!(md_back.contains("## Streaming Quantization Throughput"));
+    assert!(md_back.contains("## Quantized Memory Footprint & Compression"));
+    assert!(md_back.contains("## Sample Partitioning Throughput & Latency"));
+    assert!(md_back.contains("## Speedup Ratios (AVX2 vs Scalar & Sparse vs Dense)"));
 }

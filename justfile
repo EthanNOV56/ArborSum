@@ -55,6 +55,10 @@ msrv:
 miri:
     MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p arborsum-core --lib -- --skip synthetic:: --skip marsaglia_normal_pair
 
+# Run Miri with strict provenance and AVX2 enabled across arborsum-core partition SIMD kernels
+miri-avx2:
+    RUSTFLAGS="-C target-feature=+avx2" MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p arborsum-core --lib partition::
+
 # Build the optimized release benchmark and differential oracle harness
 bench-build:
     cargo build --release -p arborsum-bench
@@ -70,6 +74,10 @@ bench-oracle *args:
 # Run Milestone M1 parallel, cache-padding, and scratch-arena micro-benchmarks (pass CLI flags, e.g. `--suite all --smoke`)
 bench-m1 *args:
     cargo run --release -p arborsum-bench -- bench-m1 {{args}}
+
+# Run Milestone M2 streaming quantization and AVX2 vs scalar partition micro-benchmarks (pass CLI flags, e.g. `--suite all --smoke`)
+bench-m2 *args:
+    cargo run --release -p arborsum-bench -- bench-m2 {{args}}
 
 # Run full local CI verification sequentially
 ci: fmt-check clippy test doc deny
