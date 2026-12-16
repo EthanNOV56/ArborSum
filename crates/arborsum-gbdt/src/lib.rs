@@ -1,18 +1,42 @@
 //! Histogram gradient boosted decision trees (GBDT) for ArborSum.
 //!
-//! `arborsum-gbdt` is a safe-Rust L1 algorithm crate built strictly atop
-//! `arborsum-core`. Planned Phase 1 functionality includes leaf-wise and
-//! depth-wise histogram builders, built-in and extensible objectives/metrics,
-//! Fisher categorical partitioning, GOSS, monotone and interaction constraints,
-//! and cross-framework model codecs.
+//! `arborsum-gbdt` is a 100% safe-Rust (`#![forbid(unsafe_code)]`), zero-external-dependency L1
+//! algorithm crate built strictly atop `arborsum-core`:
 //!
-//! Milestone M0 establishes the crate boundary, core boosting type re-exports,
-//! and the validated [`validate_gbdt_config`] entry point.
+//! - [`objective`]: Extensible [`Objective`] trait, [`TrainingTargets`], and built-in
+//!   [`L2Objective`] & [`BinaryLogLossObjective`].
+//! - [`split`]: Exact `-2 * obj(w)` gain evaluation, L1/L2/`max_delta_step`/`path_smooth`
+//!   regularization, single-pass missing-value routing, `{all finite} vs {NaN}` isolation,
+//!   exact integer `u32` bin counts, and strict total-order tie-breaking.
+//! - [`builder`]: Zero-allocation [`GbdtWorkspace`] implementing unified leaf-wise & depth-wise
+//!   tree growth, `sub_depth < 8` cancellation-guarded histogram subtraction, Knuth Algorithm S
+//!   row/feature subsampling, quantized OOB score updates, and `0`-ULP `1T == NT` /
+//!   `ForceColWise == ForceRowWise == Auto` determinism.
+//! - [`model`]: User-facing [`GbdtBooster`], [`FitOptions`], and [`GbdtModel`] fit/predict APIs.
+//! - [`metrics`]: Weighted & unweighted regression (`mse`, `rmse`, `r2_score`) and binary
+//!   classification (`binary_logloss`, `binary_logloss_from_raw`, `accuracy`) evaluation metrics.
 
 #![forbid(unsafe_code)]
 
+pub mod builder;
+pub mod metrics;
+pub mod model;
+pub mod objective;
+pub mod split;
+
 pub use arborsum_core::{
     ArborError, BoostingConfig, ObjectiveSpec, Result, TreeGrowthConfig, TreeGrowthPolicy,
+};
+pub use builder::{CompiledTreeBuffer, GbdtWorkspace};
+pub use metrics::TrainingMetric;
+pub use model::{FitOptions, GbdtBooster, GbdtModel};
+pub use objective::{
+    BinaryLogLossObjective, L2Objective, Objective, TrainingTargets, objective_from_spec,
+    validate_supported_objective,
+};
+pub use split::{
+    CandidateSplit, compute_leaf_weight, evaluate_numerical_feature_split, leaf_gain,
+    leaf_gain_given_weight, leaf_gain_unconstrained, soft_threshold_l1,
 };
 
 /// Validates a [`BoostingConfig`] for GBDT training without silent clamping.
