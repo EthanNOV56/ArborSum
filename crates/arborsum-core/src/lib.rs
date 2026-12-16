@@ -15,6 +15,7 @@
 //! - [`partition`]: Branchless scalar and AVX2 zero-allocation sample partitioning.
 //! - [`rng`]: Bit-exact deterministic PRNGs ([`SplitMix64`], [`Xoshiro256PlusPlus`]).
 //! - [`synthetic`]: Five canonical deterministic synthetic benchmark workloads.
+//! - [`tree`]: Cache-aligned flat decision-tree IR and zero-allocation tiled CPU inference.
 //! - [`types`]: Cache- and SIMD-friendly numeric primitives ([`GradHess`], [`HistBin`],
 //!   [`FeatureKind`]).
 
@@ -30,6 +31,7 @@ pub mod parallel;
 pub mod partition;
 pub mod rng;
 pub mod synthetic;
+pub mod tree;
 pub mod types;
 
 pub use arena::{
@@ -70,4 +72,8 @@ pub use partition::{
 };
 pub use rng::{SplitMix64, Xoshiro256PlusPlus};
 pub use synthetic::{CsrMatrix, SyntheticDataset, SyntheticSpec, WorkloadKind, WorkloadScale};
+pub use tree::{
+    FlatTree, INFER_ROW_TILE, INFER_TREE_TILE, LEAF_NODE_INDEX, NODE_FLAG_CATEGORICAL,
+    NODE_FLAG_DEFAULT_LEFT, NODE_FLAG_IS_LEAF, PostTransform, TreeEnsemble, TreeNode, TreeNodeStat,
+};
 pub use types::{FeatureKind, GradHess, HistBin};
