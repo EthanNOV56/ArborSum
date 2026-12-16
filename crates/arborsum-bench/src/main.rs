@@ -16,6 +16,10 @@ use arborsum_bench::m3_bench::{
     M3_NUMERICAL_WORKLOADS, M3BackendMode, M3BenchConfig, M3Scale, M3Suite,
     render_m3_bench_markdown, run_m3_bench, run_m3_perf_worker,
 };
+use arborsum_bench::m4_bench::{
+    M4BackendMode, M4BenchConfig, M4OracleWorkload, M4Scale, M4Suite, render_m4_bench_markdown,
+    run_m4_bench, run_m4_perf_worker,
+};
 use arborsum_bench::oracle::{OracleCompareConfig, run_oracle_compare};
 use arborsum_bench::report::{
     render_generate_markdown, render_oracle_compare_markdown, run_generate, write_json_file,
@@ -50,6 +54,9 @@ enum Command {
     /// Run Milestone M3 histogram micro-kernels, C++ oracle parity, and CPU inference benchmarks.
     #[command(name = "bench-m3")]
     BenchM3(BenchM3Args),
+    /// Run Milestone M4 compression kernels, mode-switching crossover, and flagship C++ oracle benchmarks.
+    #[command(name = "bench-m4")]
+    BenchM4(BenchM4Args),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -117,6 +124,16 @@ impl From<ScaleArg> for M2Scale {
 }
 
 impl From<ScaleArg> for M3Scale {
+    fn from(value: ScaleArg) -> Self {
+        match value {
+            ScaleArg::Smoke => Self::Smoke,
+            ScaleArg::Standard => Self::Standard,
+            ScaleArg::Full => Self::Full,
+        }
+    }
+}
+
+impl From<ScaleArg> for M4Scale {
     fn from(value: ScaleArg) -> Self {
         match value {
             ScaleArg::Smoke => Self::Smoke,
@@ -597,6 +614,153 @@ struct BenchM3Args {
     perf_worker: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum M4SuiteArg {
+    /// Run all three Milestone M4 suites (`compression-kernels`, `mode-switching`, `oracle-parity`).
+    #[value(name = "all")]
+    All,
+    /// Run only Suite 1 (`DenseU4`/`DenseU16`, `DataPartition` tuning, and `WideSparseEfb` EFB bundling).
+    #[value(name = "compression-kernels")]
+    CompressionKernels,
+    /// Run only Suite 2 (`RowMajorMultiValBin` vs `ColWise` crossover and `WideSparseEfb` cost model).
+    #[value(name = "mode-switching")]
+    ModeSwitching,
+    /// Run only Suite 3 (flagship M4 workloads vs native C++ LightGBM and XGBoost).
+    #[value(name = "oracle-parity")]
+    OracleParity,
+}
+
+impl From<M4SuiteArg> for M4Suite {
+    fn from(value: M4SuiteArg) -> Self {
+        match value {
+            M4SuiteArg::All => Self::All,
+            M4SuiteArg::CompressionKernels => Self::CompressionKernels,
+            M4SuiteArg::ModeSwitching => Self::ModeSwitching,
+            M4SuiteArg::OracleParity => Self::OracleParity,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum M4WorkloadArg {
+    /// Run all three flagship Milestone M4 workloads.
+    #[value(name = "all")]
+    All,
+    /// Low-cardinality `<= 16`-bin dense regression highlighting `DenseU4`.
+    #[value(name = "dense-u4-lowcard")]
+    DenseU4Lowcard,
+    /// Wide sparse multi-hot regression highlighting EFB bundling.
+    #[value(name = "wide-sparse-efb")]
+    WideSparseEfb,
+    /// Low-feature high-row dense regression highlighting `RowMajorMultiValBin` + `Auto`.
+    #[value(name = "low-feat-high-row")]
+    LowFeatHighRow,
+}
+
+impl M4WorkloadArg {
+    fn resolve(self) -> Vec<M4OracleWorkload> {
+        match self {
+            Self::All => M4OracleWorkload::ALL.to_vec(),
+            Self::DenseU4Lowcard => vec![M4OracleWorkload::DenseU4Lowcard],
+            Self::WideSparseEfb => vec![M4OracleWorkload::WideSparseEfb],
+            Self::LowFeatHighRow => vec![M4OracleWorkload::LowFeatHighRow],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum M4BackendArg {
+    /// Benchmark both Scalar and AVX2 kernels head-to-head.
+    #[value(name = "both")]
+    Both,
+    /// Benchmark only safe Scalar kernels.
+    #[value(name = "scalar")]
+    Scalar,
+    /// Benchmark only AVX2 kernels.
+    #[value(name = "avx2")]
+    Avx2,
+}
+
+impl From<M4BackendArg> for M4BackendMode {
+    fn from(value: M4BackendArg) -> Self {
+        match value {
+            M4BackendArg::Both => Self::Both,
+            M4BackendArg::Scalar => Self::Scalar,
+            M4BackendArg::Avx2 => Self::Avx2,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct BenchM4Args {
+    /// Benchmark suite selector (`all`, `compression-kernels`, `mode-switching`, `oracle-parity`).
+    #[arg(long, value_enum, default_value_t = M4SuiteArg::All)]
+    suite: M4SuiteArg,
+    /// Dataset scale tier (`--smoke` overrides this to `smoke`).
+    #[arg(long, value_enum, default_value_t = ScaleArg::Full)]
+    scale: ScaleArg,
+    /// Flagship M4 workload selector for `oracle-parity`.
+    #[arg(long, value_enum, default_value_t = M4WorkloadArg::All)]
+    workload: M4WorkloadArg,
+    /// Master deterministic PRNG seed for dataset generation and model training.
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    /// Explicit thread count (omitted auto-detects L3-coherent cores via `CpuTopology::detect()`).
+    #[arg(long)]
+    threads: Option<usize>,
+    /// Measurement repeat count (defaults to `1` in smoke, `3` in standard, `5` in full; `0` rejected).
+    #[arg(long)]
+    repeats: Option<usize>,
+    /// Busy-wait spin iterations before OS condition-variable parking.
+    #[arg(long, default_value_t = DEFAULT_SPIN_ITERS)]
+    spin_iters: u32,
+    /// Micro-kernel backend filter (`both`, `scalar`, `avx2`).
+    #[arg(long, value_enum, default_value_t = M4BackendArg::Both)]
+    backend: M4BackendArg,
+    /// Number of boosting iterations for `oracle-parity` (defaults to `10` smoke, `50` standard, `100` full).
+    #[arg(long)]
+    n_estimators: Option<u32>,
+    /// Boosting learning rate (`eta`).
+    #[arg(long, default_value_t = 0.05)]
+    learning_rate: f64,
+    /// Maximum leaves per tree (`num_leaves` / `max_leaves`).
+    #[arg(long, default_value_t = 63)]
+    num_leaves: u32,
+    /// Enforce bit-exact `1T == NT` and `ColWise == RowWise == Auto` determinism.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    deterministic: bool,
+    /// Run fast smoke dimensions and iteration counts for CI and verification.
+    #[arg(long, default_value_t = false)]
+    smoke: bool,
+    /// Collect Linux `perf stat -x, --no-scale` hardware counters during kernel and oracle runs.
+    #[arg(long, default_value_t = false)]
+    perf_stat: bool,
+    /// Optional CPU list passed to `taskset -c <LIST>` outside `perf stat` (e.g. `0-5`, `0-5,12-19`).
+    #[arg(long)]
+    pin_cpus: Option<String>,
+    /// Optional persistent working directory for oracle CSVs, models, and prediction files.
+    #[arg(long)]
+    work_dir: Option<PathBuf>,
+    /// Explicit path to the `lightgbm` executable (overrides `ARBORSUM_LIGHTGBM_BIN` and `PATH`).
+    #[arg(long)]
+    lightgbm_bin: Option<PathBuf>,
+    /// Explicit path to the `xgb_oracle` executable (overrides `ARBORSUM_XGBOOST_BIN` and `PATH`).
+    #[arg(long)]
+    xgboost_bin: Option<PathBuf>,
+    /// Exit with an error if either LightGBM or `xgb_oracle` cannot be located.
+    #[arg(long, default_value_t = false)]
+    require_oracles: bool,
+    /// Optional path to write structured JSON report.
+    #[arg(long)]
+    json_out: Option<PathBuf>,
+    /// Optional path to write GitHub-Flavored Markdown report.
+    #[arg(long)]
+    md_out: Option<PathBuf>,
+    /// Internal single-target worker used when `--perf-stat` spawns monitored subprocesses.
+    #[arg(long, hide = true)]
+    perf_worker: Option<String>,
+}
+
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Generate(args) => {
@@ -731,6 +895,43 @@ fn run(cli: Cli) -> Result<()> {
             }
             let report = run_m3_bench(&cfg)?;
             let md = render_m3_bench_markdown(&report);
+            print!("{md}");
+            if let Some(md_path) = &args.md_out {
+                write_text_file(&md, md_path)?;
+            }
+            if let Some(json_path) = &args.json_out {
+                write_json_file(&report, json_path)?;
+            }
+            Ok(())
+        }
+        Command::BenchM4(args) => {
+            let cfg = M4BenchConfig {
+                suite: args.suite.into(),
+                scale: args.scale.into(),
+                workloads: args.workload.resolve(),
+                seed: args.seed,
+                threads: args.threads,
+                repeats: args.repeats,
+                spin_iters: args.spin_iters,
+                backend: args.backend.into(),
+                smoke: args.smoke,
+                n_estimators: args.n_estimators,
+                learning_rate: args.learning_rate,
+                num_leaves: args.num_leaves,
+                deterministic: args.deterministic,
+                train_fraction: 0.8,
+                pin_cpus: args.pin_cpus,
+                work_dir: args.work_dir,
+                lightgbm_bin: args.lightgbm_bin,
+                xgboost_bin: args.xgboost_bin,
+                perf_stat: args.perf_stat,
+                require_oracles: args.require_oracles,
+            };
+            if let Some(worker_spec) = args.perf_worker {
+                return run_m4_perf_worker(&cfg, &worker_spec);
+            }
+            let report = run_m4_bench(&cfg)?;
+            let md = render_m4_bench_markdown(&report);
             print!("{md}");
             if let Some(md_path) = &args.md_out {
                 write_text_file(&md, md_path)?;

@@ -85,6 +85,7 @@ The default build covers the production crates. The workspace tests also cover t
 - **M1** added a topology-aware thread pool, cache-aligned storage, and reusable training buffers.
 - **M2** added two-pass streaming quantization, dense and CSR input views, and scalar and AVX2 sample partitioning.
 - **M3** added [histogram and objective kernels](crates/arborsum-core/src/kernels/mod.rs), [flat trees and ensembles](crates/arborsum-core/src/tree/ir.rs), [tiled CPU inference](crates/arborsum-core/src/tree/predict.rs), and the [`arborsum-gbdt`](crates/arborsum-gbdt/src/lib.rs) leaf-wise and depth-wise trainer.
+- **M4** added [4-bit `DenseU4` and 16-bit `DenseU16` columns](crates/arborsum-core/src/dataset/column.rs), [Exclusive Feature Bundling (EFB)](crates/arborsum-core/src/dataset/efb.rs), and [`RowMajorMultiValBin`](crates/arborsum-core/src/dataset/row_major_bin.rs) cost-model switching in [`arborsum-gbdt`](crates/arborsum-gbdt/src/builder.rs).
 
 ## Development and benchmarks
 
@@ -97,6 +98,7 @@ just bench-generate --workload all --scale smoke
 just bench-m1 --suite all --smoke --threads 4
 just bench-m2 --suite all --smoke --threads 4
 just bench-m3 --suite all --smoke --threads 4
+just bench-m4 --suite all --smoke --threads 4
 ```
 
 For live comparisons, put `lightgbm` and [`xgb_oracle`](crates/arborsum-bench/tools/xgb_oracle.cpp) on `PATH`, or set `ARBORSUM_LIGHTGBM_BIN` and `ARBORSUM_XGBOOST_BIN`. The following command requires both executables.

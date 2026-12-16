@@ -83,5 +83,9 @@ bench-m2 *args:
 bench-m3 *args:
     cargo run --release -p arborsum-bench -- bench-m3 {{args}}
 
+# Run Milestone M4 compression kernels, mode-switching crossover, and flagship C++ oracle benchmarks (pass CLI flags, e.g. `--suite all --smoke`)
+bench-m4 *args:
+    cargo run --release -p arborsum-bench -- bench-m4 {{args}}
+
 # Run full local CI verification sequentially
 ci: fmt-check clippy test doc deny

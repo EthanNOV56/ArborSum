@@ -24,6 +24,11 @@ use arborsum_bench::m3_bench::{
     M3OracleRunStatus, M3Scale, M3Suite, render_m3_bench_markdown, run_m3_bench_with_env,
     run_m3_perf_worker,
 };
+use arborsum_bench::m4_bench::{
+    M4BackendMode, M4BenchConfig, M4BenchReport, M4OracleEngine, M4OracleRunStatus,
+    M4OracleWorkload, M4Scale, M4Suite, render_m4_bench_markdown, run_m4_bench_with_env,
+    run_m4_perf_worker,
+};
 use arborsum_bench::oracle::{
     DEFAULT_LIGHTGBM_EXE, DEFAULT_XGBOOST_EXE, ENV_LIGHTGBM_BIN, ENV_XGBOOST_BIN, GroundTruthEval,
     OracleCompareConfig, OracleCompareReport, OracleDiscoverySource, OracleEngine, OracleRunStatus,
@@ -2806,4 +2811,693 @@ fn m3_bench_json_and_markdown_full_report_roundtrip() {
     assert!(md_back.contains("## Micro-Kernel Speedup Ratios"));
     assert!(md_back.contains("## End-to-End GBDT & C++ Oracle Quality, Timing & Peak RSS"));
     assert!(md_back.contains("## CPU Inference Latency & Zero-Alloc Batch Scaling"));
+}
+
+#[test]
+fn m4_bench_cli_smoke_emits_valid_json_and_markdown() {
+    let tmp = TempDirGuard::new("m4_cli_smoke");
+    let json_path = tmp.path().join("reports/m4.json");
+    let md_path = tmp.path().join("reports/m4.md");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_arborsum-bench"))
+        .env_remove(ENV_LIGHTGBM_BIN)
+        .env_remove(ENV_XGBOOST_BIN)
+        .env("PATH", "")
+        .args([
+            "bench-m4",
+            "--suite",
+            "all",
+            "--threads",
+            "2",
+            "--repeats",
+            "1",
+            "--smoke",
+            "--json-out",
+        ])
+        .arg(&json_path)
+        .arg("--md-out")
+        .arg(&md_path)
+        .output()
+        .expect("execute arborsum-bench bench-m4");
+
+    assert!(
+        output.status.success(),
+        "bench-m4 CLI smoke failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("valid utf8 stdout");
+    assert!(stdout.contains("# ArborSum M4 Compression, Mode-Switching & C++ Parity Report"));
+    assert!(stdout.contains("## Storage Footprint Compression (`DenseU4` & `DenseU16`)"));
+    assert!(stdout.contains("## Compression Histogram Micro-Kernels (`DenseU4` & `DenseU16`)"));
+    assert!(stdout.contains("## `DataPartition` `DenseU4` & M4 Tuning Benchmarks"));
+    assert!(stdout.contains("## Exclusive Feature Bundling (`WideSparseEfb`"));
+    assert!(
+        stdout.contains("## Col-Wise vs Row-Wise (`RowMajorMultiValBin`) Cost-Model Crossover")
+    );
+    assert!(stdout.contains("## Mode-Switching `WideSparseEfb`"));
+    assert!(stdout.contains("## Flagship M4 Workloads vs Native C++ LightGBM & XGBoost"));
+
+    let md_file = fs::read_to_string(&md_path).expect("read m4 markdown output");
+    assert_eq!(md_file, stdout);
+
+    let json_text = fs::read_to_string(&json_path).expect("read m4 json output");
+    let report: M4BenchReport = serde_json::from_str(&json_text).expect("parse bench-m4 json");
+    assert_eq!(report.suite, "all");
+    assert_eq!(report.scale, "smoke");
+    assert_eq!(report.requested_threads, Some(2));
+    assert_eq!(report.effective_threads, 2);
+    assert_eq!(report.requested_repeats, Some(1));
+    assert_eq!(report.effective_repeats, 1);
+    assert!(report.smoke);
+    assert_eq!(report.avx2_available, is_avx2_available());
+
+    // Suite 1: storage footprints, kernels, partitions, EFB
+    assert_eq!(report.storage_footprints.len(), 4);
+    assert!(
+        report
+            .storage_footprints
+            .iter()
+            .all(|s| s.quantizer_layout_verified && s.compression_ratio >= 2.0)
+    );
+    let u4_fp = report
+        .storage_footprints
+        .iter()
+        .find(|s| s.benchmark == "dense_u4_vs_dense_u8")
+        .expect("dense_u4_vs_dense_u8 footprint");
+    assert!((u4_fp.compact_bytes_per_row - 0.5).abs() < 1e-12);
+    assert!((u4_fp.baseline_bytes_per_row - 1.0).abs() < 1e-12);
+    assert!((u4_fp.compression_ratio - 2.0).abs() < 1e-12);
+
+    assert!(!report.histogram_kernels.is_empty());
+    assert!(
+        report
+            .histogram_kernels
+            .iter()
+            .all(|k| k.bit_exact_verified)
+    );
+    assert!(!report.partition_kernels.is_empty());
+    assert!(
+        report
+            .partition_kernels
+            .iter()
+            .all(|p| p.bit_exact_verified)
+    );
+
+    let efb = report.efb_compression.as_ref().expect("efb_compression");
+    assert!(efb.lossless_num_bundles >= 1);
+    assert!(efb.lossy_num_bundles >= 1);
+    assert!(efb.efb_lossy_exec_groups < efb.unbundled_exec_groups);
+    assert!(efb.lossless_train_predict_bit_exact);
+    assert_eq!(efb.lossless_max_abs_pred_diff, 0.0);
+
+    // Suite 2: mode switching sweep + wide sparse Auto==ColWise
+    assert_eq!(report.mode_switching_sweep.len(), 3);
+    for entry in &report.mode_switching_sweep {
+        assert!(entry.auto_cost_model_verified);
+        assert!(entry.bit_exact_all_modes_and_threads);
+        assert_eq!(entry.col_wise_row_major_bytes, 0);
+        assert!(entry.row_wise_row_major_bytes > 0);
+        if entry.n_features <= 16 {
+            assert!(entry.auto_has_row_major_bin);
+            assert!(entry.auto_row_major_bytes > 0);
+        } else {
+            assert!(!entry.auto_has_row_major_bin);
+            assert_eq!(entry.auto_row_major_bytes, 0);
+        }
+    }
+    let ws = report
+        .mode_switching_wide_sparse
+        .as_ref()
+        .expect("mode_switching_wide_sparse");
+    assert!(ws.auto_zero_row_major_verified);
+    assert!(ws.lossless_bit_exact_verified);
+    assert_eq!(ws.unbundled_row_major_bytes, 0);
+    assert_eq!(ws.efb_lossless_row_major_bytes, 0);
+    assert_eq!(ws.efb_lossy_row_major_bytes, 0);
+
+    // Suite 3: oracle parity graceful skips when C++ binaries absent
+    assert_eq!(report.oracle_parity.len(), M4OracleWorkload::ALL.len());
+    for wl in &report.oracle_parity {
+        assert!(wl.internal_bit_exact_verified);
+        for run in &wl.runs {
+            let is_arborsum = matches!(
+                run.engine,
+                M4OracleEngine::ArborsumAuto
+                    | M4OracleEngine::ArborsumColwise
+                    | M4OracleEngine::ArborsumUnbundled
+                    | M4OracleEngine::ArborsumEfbLossless
+                    | M4OracleEngine::ArborsumEfbLossy
+            );
+            if is_arborsum {
+                assert!(matches!(run.outcome, M4OracleRunStatus::Completed(_)));
+            } else {
+                assert!(matches!(run.outcome, M4OracleRunStatus::Skipped { .. }));
+            }
+        }
+    }
+}
+
+#[test]
+fn m4_bench_cli_and_config_reject_invalid_flags_without_clamping() {
+    // CLI non-clamping rejections (`--threads 0`, `--repeats 0`, unknown suite, unknown flag)
+    for (args, expected_substr) in [
+        (
+            vec![
+                "bench-m4",
+                "--suite",
+                "compression-kernels",
+                "--smoke",
+                "--threads",
+                "0",
+            ],
+            "num_threads",
+        ),
+        (
+            vec![
+                "bench-m4",
+                "--suite",
+                "compression-kernels",
+                "--smoke",
+                "--repeats",
+                "0",
+            ],
+            "repeats",
+        ),
+        (
+            vec!["bench-m4", "--suite", "unknown-suite", "--smoke"],
+            "unknown-suite",
+        ),
+        (
+            vec!["bench-m4", "--suite", "all", "--unknown-flag"],
+            "--unknown-flag",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_arborsum-bench"))
+            .args(&args)
+            .output()
+            .expect("execute arborsum-bench bench-m4 invalid args");
+        assert!(
+            !output.status.success(),
+            "expected failure for args {args:?}, got exit 0"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(expected_substr),
+            "expected '{expected_substr}' in stderr for {args:?}, got: {stderr}"
+        );
+    }
+
+    let base = M4BenchConfig {
+        suite: M4Suite::CompressionKernels,
+        scale: M4Scale::Smoke,
+        smoke: true,
+        threads: Some(2),
+        repeats: Some(1),
+        ..M4BenchConfig::default()
+    };
+
+    for (bad_cfg, expected_field) in [
+        (
+            M4BenchConfig {
+                threads: Some(0),
+                ..base.clone()
+            },
+            "num_threads",
+        ),
+        (
+            M4BenchConfig {
+                threads: Some(MAX_POOL_THREADS + 1),
+                ..base.clone()
+            },
+            "num_threads",
+        ),
+        (
+            M4BenchConfig {
+                repeats: Some(0),
+                ..base.clone()
+            },
+            "repeats",
+        ),
+        (
+            M4BenchConfig {
+                n_estimators: Some(0),
+                ..base.clone()
+            },
+            "n_estimators",
+        ),
+        (
+            M4BenchConfig {
+                learning_rate: 0.0,
+                ..base.clone()
+            },
+            "learning_rate",
+        ),
+        (
+            M4BenchConfig {
+                learning_rate: f64::NAN,
+                ..base.clone()
+            },
+            "learning_rate",
+        ),
+        (
+            M4BenchConfig {
+                num_leaves: 1,
+                ..base.clone()
+            },
+            "num_leaves",
+        ),
+        (
+            M4BenchConfig {
+                train_fraction: 1.0,
+                ..base.clone()
+            },
+            "train_fraction",
+        ),
+        (
+            M4BenchConfig {
+                pin_cpus: Some("6-2".to_string()),
+                ..base.clone()
+            },
+            "pin_cpus",
+        ),
+        (
+            M4BenchConfig {
+                suite: M4Suite::OracleParity,
+                workloads: Vec::new(),
+                ..base.clone()
+            },
+            "workloads",
+        ),
+        (
+            M4BenchConfig {
+                suite: M4Suite::OracleParity,
+                require_oracles: true,
+                ..base
+            },
+            "require_oracles",
+        ),
+    ] {
+        let err = run_m4_bench_with_env(&bad_cfg, None, None, Some(OsStr::new("")))
+            .expect_err("invalid M4 config must fail");
+        match err {
+            ArborError::InvalidConfig { field, .. } => assert_eq!(field, expected_field),
+            other => panic!("expected InvalidConfig({expected_field}), got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn m4_bench_compression_kernels_zero_ulp_parity_and_backend_filters() {
+    let report = run_m4_bench_with_env(
+        &M4BenchConfig {
+            suite: M4Suite::CompressionKernels,
+            scale: M4Scale::Smoke,
+            smoke: true,
+            threads: Some(2),
+            repeats: Some(1),
+            backend: M4BackendMode::Both,
+            ..M4BenchConfig::default()
+        },
+        None,
+        None,
+        Some(OsStr::new("")),
+    )
+    .expect("m4 compression-kernels smoke");
+
+    assert!(report.mode_switching_sweep.is_empty());
+    assert!(report.mode_switching_wide_sparse.is_none());
+    assert!(report.oracle_parity.is_empty());
+
+    // Every histogram benchmark must match to 0 ULPs across all variants (DenseU4 == DenseU8, Scalar == Avx2).
+    for bench in [
+        "hist_dense_u4_contiguous",
+        "hist_dense_u4_indexed_250k",
+        "hist_dense_u4_indexed_32k",
+        "hist_dense_u16_384_contiguous",
+        "hist_dense_u16_384_indexed",
+        "hist_dense_u16_2048_contiguous",
+        "hist_dense_u16_2048_indexed",
+    ] {
+        let entries: Vec<_> = report
+            .histogram_kernels
+            .iter()
+            .filter(|e| e.benchmark == bench)
+            .collect();
+        assert!(!entries.is_empty(), "missing histogram benchmark {bench}");
+        let ref_csum = entries[0].checksum_u64;
+        for e in &entries {
+            assert!(e.bit_exact_verified);
+            assert_eq!(e.checksum_u64, ref_csum, "0-ULP mismatch on {bench}");
+            assert!(e.throughput_mrows_per_sec.is_finite() && e.throughput_mrows_per_sec > 0.0);
+        }
+    }
+
+    // Every partition benchmark must match exact ordered checksums across Scalar/AVX2 and 1T/NT.
+    for bench in [
+        "partition_dense_u4_1m",
+        "partition_dense_u4_scattered_leaf_32k",
+        "partition_dense_u8_scattered_leaf_32k",
+        "partition_sparse_95_active",
+        "partition_sparse_999_active",
+        "partition_sparse_999_omitted_leaf_64k",
+    ] {
+        let entries: Vec<_> = report
+            .partition_kernels
+            .iter()
+            .filter(|e| e.benchmark == bench)
+            .collect();
+        assert!(!entries.is_empty(), "missing partition benchmark {bench}");
+        let ref_csum = entries[0].ordered_checksum_u64;
+        for e in &entries {
+            assert!(e.bit_exact_verified);
+            assert_eq!(
+                e.ordered_checksum_u64, ref_csum,
+                "ordered index checksum mismatch on {bench}"
+            );
+            assert_eq!(e.left_count + e.right_count, e.leaf_rows);
+        }
+    }
+
+    assert!(!report.partition_tuning_checks.is_empty());
+
+    // Scalar-only filter must omit AVX2 entries.
+    let scalar_only = run_m4_bench_with_env(
+        &M4BenchConfig {
+            suite: M4Suite::CompressionKernels,
+            scale: M4Scale::Smoke,
+            smoke: true,
+            threads: Some(2),
+            repeats: Some(1),
+            backend: M4BackendMode::Scalar,
+            ..M4BenchConfig::default()
+        },
+        None,
+        None,
+        Some(OsStr::new("")),
+    )
+    .expect("m4 compression-kernels scalar-only");
+    assert!(
+        scalar_only
+            .histogram_kernels
+            .iter()
+            .all(|k| k.backend == "scalar")
+    );
+    assert!(
+        scalar_only
+            .partition_kernels
+            .iter()
+            .all(|p| p.backend == "scalar")
+    );
+}
+
+#[test]
+fn m4_bench_mode_switching_cost_model_and_bit_exact_1t_vs_nt() {
+    let report_1t = run_m4_bench_with_env(
+        &M4BenchConfig {
+            suite: M4Suite::ModeSwitching,
+            scale: M4Scale::Smoke,
+            smoke: true,
+            threads: Some(1),
+            repeats: Some(1),
+            ..M4BenchConfig::default()
+        },
+        None,
+        None,
+        Some(OsStr::new("")),
+    )
+    .expect("m4 mode-switching 1T");
+
+    let report_3t = run_m4_bench_with_env(
+        &M4BenchConfig {
+            suite: M4Suite::ModeSwitching,
+            scale: M4Scale::Smoke,
+            smoke: true,
+            threads: Some(3),
+            repeats: Some(1),
+            ..M4BenchConfig::default()
+        },
+        None,
+        None,
+        Some(OsStr::new("")),
+    )
+    .expect("m4 mode-switching 3T");
+
+    assert_eq!(report_1t.mode_switching_sweep.len(), 3);
+    assert_eq!(report_3t.mode_switching_sweep.len(), 3);
+
+    // On 1T, Auto never materializes RowMajorMultiValBin (0 B).
+    for e1 in &report_1t.mode_switching_sweep {
+        assert!(!e1.auto_has_row_major_bin);
+        assert_eq!(e1.auto_row_major_bytes, 0);
+        assert!(e1.auto_cost_model_verified);
+        assert!(e1.bit_exact_all_modes_and_threads);
+    }
+
+    // On 3T, Auto materializes RowMajorMultiValBin for F in {4, 16} and allocates 0 B for F=64;
+    // every feature count produces the exact same 0-ULP checksum as 1T!
+    for (e1, e3) in report_1t
+        .mode_switching_sweep
+        .iter()
+        .zip(report_3t.mode_switching_sweep.iter())
+    {
+        assert_eq!(e1.n_features, e3.n_features);
+        assert_eq!(
+            e1.checksum_u64, e3.checksum_u64,
+            "1T vs 3T 0-ULP divergence at F={}",
+            e1.n_features
+        );
+        assert!(e3.auto_cost_model_verified);
+        assert!(e3.bit_exact_all_modes_and_threads);
+        if e3.n_features <= 16 {
+            assert!(e3.auto_has_row_major_bin);
+            assert!(e3.auto_row_major_bytes > 0);
+        } else {
+            assert!(!e3.auto_has_row_major_bin);
+            assert_eq!(e3.auto_row_major_bytes, 0);
+        }
+    }
+
+    let ws3 = report_3t
+        .mode_switching_wide_sparse
+        .as_ref()
+        .expect("wide sparse mode-switching");
+    assert!(ws3.auto_zero_row_major_verified);
+    assert!(ws3.lossless_bit_exact_verified);
+    assert!(ws3.lossy_num_bundles >= 1);
+    assert!(ws3.efb_lossy_exec_groups < ws3.unbundled_exec_groups);
+}
+
+#[test]
+fn m4_bench_oracle_parity_mock_oracles_perf_workers_and_json_roundtrip() {
+    let tmp = TempDirGuard::new("m4_mock_oracles");
+    let work_dir = tmp.path().join("work");
+    let json_path = tmp.path().join("m4_oracle.json");
+    let md_path = tmp.path().join("m4_oracle.md");
+
+    let mock_lgb_script = r#"#!/bin/sh
+set -eu
+task=""
+data=""
+out_model=""
+in_model=""
+out_result=""
+mode="col"
+bundle="true"
+
+for arg in "$@"; do
+  case "$arg" in
+    task=*) task="${arg#task=}" ;;
+    data=*) data="${arg#data=}" ;;
+    output_model=*) out_model="${arg#output_model=}" ;;
+    input_model=*) in_model="${arg#input_model=}" ;;
+    output_result=*) out_result="${arg#output_result=}" ;;
+    force_row_wise=true) mode="row" ;;
+    force_col_wise=true) mode="col" ;;
+    enable_bundle=*) bundle="${arg#enable_bundle=}" ;;
+  esac
+done
+
+if [ "$task" = "train" ]; then
+  printf '%s %s\n' "$mode" "$bundle" > "$out_model"
+  exit 0
+fi
+
+if [ "$task" = "predict" ]; then
+  read -r m b < "$in_model"
+  awk -F, -v m="$m" -v b="$b" '
+    {
+      v = $1 * 0.92
+      if (m == "row") v = v + 0.002
+      if (b == "false") v = v - 0.001
+      printf "%.12f\n", v
+    }
+  ' "$data" > "$out_result"
+  exit 0
+fi
+
+exit 2
+"#;
+
+    let mock_xgb_script = r#"#!/bin/sh
+set -eu
+train_csv=""
+test_csv=""
+pred_out=""
+metrics_out=""
+n_est="10"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --train-csv) train_csv="$2"; shift 2 ;;
+    --test-csv) test_csv="$2"; shift 2 ;;
+    --pred-out) pred_out="$2"; shift 2 ;;
+    --metrics-json-out) metrics_out="$2"; shift 2 ;;
+    --n-estimators) n_est="$2"; shift 2 ;;
+    *) shift 2 ;;
+  esac
+done
+
+n_train=$(wc -l < "$train_csv")
+n_test=$(wc -l < "$test_csv")
+
+awk -F, '{ printf "%.12f\n", ($1 * 0.91 + 0.01) }' "$test_csv" > "$pred_out"
+
+cat > "$metrics_out" <<EOF
+{
+  "xgboost_version": "3.5.0",
+  "n_train": $n_train,
+  "n_test": $n_test,
+  "n_features": 16,
+  "n_estimators": $n_est,
+  "csv_parse_ms": 0.90,
+  "dmatrix_init_ms": 0.50,
+  "iter0_ms": 1.20,
+  "iter1_to_n_ms": 3.80,
+  "train_wall_ms": 5.00,
+  "predict_wall_ms": 0.25,
+  "peak_rss_kb": 18432
+}
+EOF
+"#;
+
+    let mock_lgb = write_executable_script(tmp.path(), "mock_m4_lgb", mock_lgb_script);
+    let mock_xgb = write_executable_script(tmp.path(), "mock_m4_xgb", mock_xgb_script);
+
+    let cfg = M4BenchConfig {
+        suite: M4Suite::OracleParity,
+        scale: M4Scale::Smoke,
+        workloads: M4OracleWorkload::ALL.to_vec(),
+        seed: 42,
+        threads: Some(2),
+        repeats: Some(1),
+        n_estimators: Some(8),
+        smoke: true,
+        work_dir: Some(work_dir),
+        require_oracles: true,
+        ..M4BenchConfig::default()
+    };
+
+    let report = run_m4_bench_with_env(
+        &cfg,
+        Some(mock_lgb.as_os_str()),
+        Some(mock_xgb.as_os_str()),
+        Some(OsStr::new("")),
+    )
+    .expect("m4 oracle-parity mock run");
+
+    assert_eq!(report.oracle_parity.len(), 3);
+
+    // 1. dense-u4-lowcard: all 32 cols DenseU4 + 4 engines completed
+    let u4_wl = &report.oracle_parity[0];
+    assert_eq!(u4_wl.workload, "dense-u4-lowcard");
+    assert_eq!(u4_wl.max_bin, 16);
+    assert_eq!(u4_wl.runs.len(), 4);
+    assert!(u4_wl.internal_bit_exact_verified);
+    match &u4_wl.runs[0].outcome {
+        M4OracleRunStatus::Completed(m) => {
+            assert_eq!(m.dense_u4_columns, Some(32));
+            assert_eq!(m.determinism_1t_vs_nt_verified, Some(true));
+            assert!(matches!(m.eval, GroundTruthEval::Regression(ref r) if r.rmse < r.null_rmse));
+        }
+        M4OracleRunStatus::Skipped { reason } => panic!("unexpected skip: {reason}"),
+    }
+
+    // 2. wide-sparse-efb: 0-ULP Unbundled vs Lossless EFB + LightGBM bundle on/off + XGBoost
+    let efb_wl = &report.oracle_parity[1];
+    assert_eq!(efb_wl.workload, "wide-sparse-efb");
+    assert_eq!(efb_wl.runs.len(), 7);
+    assert!(efb_wl.internal_bit_exact_verified);
+    let unb_vs_l0 = efb_wl
+        .parity
+        .iter()
+        .find(|p| {
+            p.lhs_engine == M4OracleEngine::ArborsumUnbundled
+                && p.rhs_engine == M4OracleEngine::ArborsumEfbLossless
+        })
+        .expect("unbundled vs lossless parity");
+    assert_eq!(unb_vs_l0.metrics.max_abs_diff, 0.0);
+
+    // 3. low-feat-high-row: Auto uses RowMajorMultiValBin (> 0 B), ColWise uses 0 B, 0-ULP match!
+    let lf_wl = &report.oracle_parity[2];
+    assert_eq!(lf_wl.workload, "low-feat-high-row");
+    assert_eq!(lf_wl.runs.len(), 5);
+    assert!(lf_wl.internal_bit_exact_verified);
+    match &lf_wl.runs[0].outcome {
+        M4OracleRunStatus::Completed(m) => {
+            assert!(m.row_major_storage_bytes.is_some_and(|b| b > 0));
+        }
+        M4OracleRunStatus::Skipped { reason } => panic!("unexpected skip: {reason}"),
+    }
+    match &lf_wl.runs[1].outcome {
+        M4OracleRunStatus::Completed(m) => {
+            assert_eq!(m.row_major_storage_bytes, Some(0));
+        }
+        M4OracleRunStatus::Skipped { reason } => panic!("unexpected skip: {reason}"),
+    }
+    let auto_vs_col = lf_wl
+        .parity
+        .iter()
+        .find(|p| {
+            p.lhs_engine == M4OracleEngine::ArborsumAuto
+                && p.rhs_engine == M4OracleEngine::ArborsumColwise
+        })
+        .expect("auto vs colwise parity");
+    assert_eq!(auto_vs_col.metrics.max_abs_diff, 0.0);
+
+    // JSON & Markdown roundtrip
+    write_json_file(&report, &json_path).expect("write m4 json");
+    let md = render_m4_bench_markdown(&report);
+    write_text_file(&md, &md_path).expect("write m4 md");
+
+    let loaded: M4BenchReport =
+        serde_json::from_str(&fs::read_to_string(&json_path).expect("read json"))
+            .expect("deserialize m4 report");
+    assert_eq!(loaded.arborsum_version, report.arborsum_version);
+    assert_eq!(loaded.oracle_parity.len(), 3);
+    assert!(md.contains("`dense-u4-lowcard`"));
+    assert!(md.contains("`wide-sparse-efb`"));
+    assert!(md.contains("`low-feat-high-row`"));
+    assert!(md.contains("`lightgbm-col-nobundle`"));
+    assert!(md.contains("## Cross-Engine Numerical Parity"));
+
+    // Verify perf-worker execution and error handling
+    let worker_cfg = M4BenchConfig {
+        scale: M4Scale::Smoke,
+        smoke: true,
+        threads: Some(2),
+        repeats: Some(1),
+        n_estimators: Some(4),
+        ..M4BenchConfig::default()
+    };
+    run_m4_perf_worker(&worker_cfg, "hist:hist_dense_u4_contiguous:dense_u4_scalar")
+        .expect("hist perf-worker");
+    run_m4_perf_worker(&worker_cfg, "part:partition_dense_u4_1m:dense_u4_scalar_1t")
+        .expect("part perf-worker");
+    run_m4_perf_worker(&worker_cfg, "oracle:dense-u4-lowcard:arborsum-auto")
+        .expect("oracle perf-worker");
+
+    assert!(run_m4_perf_worker(&worker_cfg, "invalid").is_err());
+    assert!(run_m4_perf_worker(&worker_cfg, "hist:unknown:scalar").is_err());
+    assert!(run_m4_perf_worker(&worker_cfg, "part:unknown:1t").is_err());
+    assert!(run_m4_perf_worker(&worker_cfg, "oracle:dense-u4-lowcard:unknown").is_err());
 }
