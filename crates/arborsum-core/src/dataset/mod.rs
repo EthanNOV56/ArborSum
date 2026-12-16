@@ -14,8 +14,14 @@ pub mod column;
 pub mod quantized;
 pub mod views;
 
+pub mod row_major_bin;
+
 pub use column::{ColumnChunkWriter, FeatureColumn, FeatureColumnMeta};
 pub use quantized::QuantizedDataset;
 pub use views::{
     ColMajorColsIter, ColMajorView, CsrView, FloatElement, RowBlockView, RowMajorView,
+};
+
+pub use row_major_bin::{
+    RowMajorGroupSource, RowMajorMultiValBin, RowMajorStorage, RowMajorSubFeatureSpec,
 };
