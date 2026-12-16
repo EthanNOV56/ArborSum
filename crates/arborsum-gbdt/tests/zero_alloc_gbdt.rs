@@ -221,6 +221,7 @@ fn twenty_boosting_iterations_allocate_zero_heap_bytes_across_all_modes() {
                 deterministic: sc.deterministic,
                 deterministic_row_block_size: 256,
             },
+            ..BoostingConfig::default()
         };
 
         let mut workspace = GbdtWorkspace::try_new(&cfg, ds, mappers, &pool).unwrap();
@@ -531,6 +532,7 @@ fn verify_m4_zero_alloc_scenarios(pool4: &ThreadPool) {
                 deterministic: case.deterministic,
                 deterministic_row_block_size: 256,
             },
+            ..BoostingConfig::default()
         };
 
         let mut workspace = GbdtWorkspace::try_new(&cfg, case.ds, case.mappers, pool).unwrap();

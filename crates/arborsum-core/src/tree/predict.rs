@@ -264,6 +264,13 @@ fn sigmoid_f64(raw_score: f64) -> f64 {
     }
 }
 
+/// Overflow-safe exponential inverse link `exp(clamp(raw_margin, -500.0, 500.0))` for log-link
+/// GLM objectives (`Poisson`, `Tweedie`), guaranteeing strictly positive finite `f64` outputs.
+#[inline]
+pub fn exp_link_f64(raw_margin: f64) -> f64 {
+    raw_margin.clamp(-500.0, 500.0).exp()
+}
+
 /// Overflow-free max-shifted row-wise softmax in place.
 #[inline]
 fn softmax_in_place(scores: &mut [f64]) {
@@ -296,6 +303,11 @@ fn apply_post_transform_scalar(post_transform: PostTransform, values: &mut [f64]
                 *v = sigmoid_f64(*v);
             }
         }
+        PostTransform::Exp => {
+            for v in values.iter_mut() {
+                *v = exp_link_f64(*v);
+            }
+        }
         PostTransform::Softmax => {
             debug_assert!(false, "PostTransform::Softmax requires num_outputs >= 3");
         }
@@ -310,6 +322,11 @@ fn apply_post_transform_row(post_transform: PostTransform, row_out: &mut [f64]) 
         PostTransform::Sigmoid => {
             for v in row_out.iter_mut() {
                 *v = sigmoid_f64(*v);
+            }
+        }
+        PostTransform::Exp => {
+            for v in row_out.iter_mut() {
+                *v = exp_link_f64(*v);
             }
         }
         PostTransform::Softmax => softmax_in_place(row_out),
@@ -1110,6 +1127,7 @@ impl TreeEnsemble {
         Ok(match self.post_transform() {
             PostTransform::Identity => raw,
             PostTransform::Sigmoid => sigmoid_f64(raw),
+            PostTransform::Exp => exp_link_f64(raw),
             PostTransform::Softmax => raw,
         })
     }
@@ -1120,6 +1138,7 @@ impl TreeEnsemble {
         Ok(match self.post_transform() {
             PostTransform::Identity => raw,
             PostTransform::Sigmoid => sigmoid_f64(raw),
+            PostTransform::Exp => exp_link_f64(raw),
             PostTransform::Softmax => raw,
         })
     }
@@ -1924,9 +1943,10 @@ mod tests {
                 );
             } else {
                 let diff = (got - exp).abs();
+                let tol = 1e-13 * exp.abs().max(1.0);
                 assert!(
-                    diff <= 1e-13,
-                    "{ctx}: transcendental mismatch under Miri: got={got:?}, exp={exp:?}, diff={diff:e}"
+                    diff <= tol,
+                    "{ctx}: transcendental mismatch under Miri: got={got:?}, exp={exp:?}, diff={diff:e}, tol={tol:e}"
                 );
             }
         }
@@ -2374,5 +2394,98 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    // M5-T01
+    #[test]
+    fn m5_t01_post_transform_exp_extreme_margins_and_batch_parity() {
+        // Extreme margin clamping in exp_link_f64: strictly positive and finite everywhere.
+        let min_exp = (-500.0_f64).exp();
+        let max_exp = 500.0_f64.exp();
+        for &margin in &[-10_000.0_f64, -500.0, -5.0, 0.0, 2.5, 500.0, 10_000.0] {
+            let v = exp_link_f64(margin);
+            assert!(v.is_finite() && v > 0.0, "exp_link_f64({margin}) = {v}");
+            let ens = TreeEnsemble::try_empty(2, vec![margin], PostTransform::Exp).unwrap();
+            let got = ens.predict_row_f64(&[0.0, 0.0]).unwrap();
+            assert_pred_match(got, v, true, &format!("exp empty margin={margin}"));
+            let mut buf = [0.0_f64; 1];
+            ens.predict_row_f32_into(&[0.0, 0.0], &mut buf).unwrap();
+            assert_pred_match(buf[0], v, true, &format!("exp into margin={margin}"));
+        }
+        assert_pred_match(exp_link_f64(-10_000.0), min_exp, true, "exp lower clamp");
+        assert_pred_match(exp_link_f64(10_000.0), max_exp, true, "exp upper clamp");
+
+        // Single-row vs RowMajor / ColMajor / CSR batch parity on 1T & 4T.
+        #[cfg(miri)]
+        const N_ROWS: usize = 24;
+        #[cfg(miri)]
+        const N_TREES: usize = 8;
+        #[cfg(not(miri))]
+        const N_ROWS: usize = 160;
+        #[cfg(not(miri))]
+        const N_TREES: usize = 40;
+        const N_COLS: usize = 6;
+
+        let mut rng = Xoshiro256PlusPlus::from_seed(0x004D_3545_5850_u64);
+        let trees: Vec<FlatTree> = (0..N_TREES)
+            .map(|t| build_random_numerical_tree(&mut rng, N_COLS, 3 + (t % 5)))
+            .collect();
+        let ens = TreeEnsemble::try_new(N_COLS, vec![0.4], PostTransform::Exp, trees).unwrap();
+
+        let mut rm_f64 = Vec::with_capacity(N_ROWS * N_COLS);
+        for _ in 0..(N_ROWS * N_COLS) {
+            let v = if rng.next_u64().is_multiple_of(4) {
+                0.0
+            } else {
+                (rng.next_f64() - 0.5) * 4.0
+            };
+            rm_f64.push(v);
+        }
+        let rm_f32: Vec<f32> = rm_f64.iter().map(|&v| v as f32).collect();
+        let cm_f64 = dense_to_col_major(&rm_f64, N_ROWS, N_COLS);
+        let (ip64, idx64, val64) = dense_to_csr(&rm_f64, N_ROWS, N_COLS);
+
+        let ref_f64: Vec<f64> = (0..N_ROWS)
+            .map(|r| {
+                ens.predict_row_f64(&rm_f64[r * N_COLS..(r + 1) * N_COLS])
+                    .unwrap()
+            })
+            .collect();
+        let ref_f32: Vec<f64> = (0..N_ROWS)
+            .map(|r| {
+                ens.predict_row_f32(&rm_f32[r * N_COLS..(r + 1) * N_COLS])
+                    .unwrap()
+            })
+            .collect();
+        assert!(ref_f64.iter().all(|&v| v.is_finite() && v > 0.0));
+
+        let pool1 = ThreadPool::new(1).unwrap();
+        let pool4 = ThreadPool::new(if cfg!(miri) { 2 } else { 4 }).unwrap();
+
+        for pool in [&pool1, &pool4] {
+            let got_f32 = ens
+                .predict_block(
+                    RowBlockView::from(RowMajorView::try_new(&rm_f32, N_ROWS, N_COLS).unwrap()),
+                    false,
+                    pool,
+                )
+                .unwrap();
+            for (r, (&g, &e)) in got_f32.iter().zip(&ref_f32).enumerate() {
+                assert_pred_match(g, e, true, &format!("exp f32 row={r}"));
+            }
+
+            for block in [
+                RowBlockView::from(RowMajorView::try_new(&rm_f64, N_ROWS, N_COLS).unwrap()),
+                RowBlockView::from(ColMajorView::try_new(&cm_f64, N_ROWS, N_COLS).unwrap()),
+                RowBlockView::from(
+                    CsrView::try_new(N_ROWS, N_COLS, &ip64, &idx64, &val64).unwrap(),
+                ),
+            ] {
+                let got = ens.predict_block(block, false, pool).unwrap();
+                for (r, (&g, &e)) in got.iter().zip(&ref_f64).enumerate() {
+                    assert_pred_match(g, e, true, &format!("exp f64 row={r}"));
+                }
+            }
+        }
     }
 }

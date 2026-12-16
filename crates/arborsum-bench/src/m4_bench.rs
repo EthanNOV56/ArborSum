@@ -531,6 +531,7 @@ impl M4BenchConfig {
                 deterministic: self.deterministic,
                 ..DeterminismConfig::default()
             },
+            ..BoostingConfig::default()
         }
     }
 }

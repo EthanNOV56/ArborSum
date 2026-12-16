@@ -8,7 +8,8 @@
 //! - [`TreeNodeStat`]: Cold per-node training, serialization, and TreeSHAP metadata stored
 //!   separately from hot traversal nodes.
 //! - [`FlatTree`] & [`TreeEnsemble`]: Validated, cycle-free topological flat trees backed by
-//!   64-byte aligned storage with [`PostTransform`] link support (`Identity`, `Sigmoid`, `Softmax`).
+//!   64-byte aligned storage with [`PostTransform`] link support (`Identity`, `Sigmoid`, `Exp`,
+//!   `Softmax`).
 //! - Single-row and zero-allocation 64-row × 32-tree cache-tiled 4x-unrolled parallel inference
 //!   guaranteeing exact `fval <= threshold` parity with [`NumericalBinMapper`](crate::binning::NumericalBinMapper),
 //!   unconditional `NaN -> default_left` routing, deterministic `±inf` rejection, and `0`-ULP
@@ -23,4 +24,4 @@ pub use ir::{
     FlatTree, LEAF_NODE_INDEX, NODE_FLAG_CATEGORICAL, NODE_FLAG_DEFAULT_LEFT, NODE_FLAG_IS_LEAF,
     PostTransform, TreeEnsemble, TreeNode, TreeNodeStat,
 };
-pub use predict::{INFER_ROW_TILE, INFER_TREE_TILE};
+pub use predict::{INFER_ROW_TILE, INFER_TREE_TILE, exp_link_f64};

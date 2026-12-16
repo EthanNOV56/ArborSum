@@ -296,6 +296,53 @@ impl TreeGrowthConfig {
     }
 }
 
+/// Gradient-based One-Side Sampling (GOSS) configuration (Ke et al., NeurIPS 2017).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GossConfig {
+    /// Fraction `a in (0.0, 1.0)` of largest-`|grad|` rows retained verbatim every iteration.
+    pub top_rate: f64,
+    /// Fraction `b in (0.0, 1.0 - top_rate)` of all rows uniformly sampled from the remaining
+    /// `(1 - top_rate)` small-gradient pool and amplified by `(1.0 - top_rate) / other_rate`.
+    pub other_rate: f64,
+}
+
+impl Default for GossConfig {
+    fn default() -> Self {
+        Self {
+            top_rate: 0.2,
+            other_rate: 0.1,
+        }
+    }
+}
+
+impl GossConfig {
+    /// Validates GOSS sampling rates without clamping.
+    pub fn validate(&self) -> Result<()> {
+        if !self.top_rate.is_finite() || self.top_rate <= 0.0 || self.top_rate >= 1.0 {
+            return Err(invalid_config(
+                "goss.top_rate",
+                format!("must be finite and in (0.0, 1.0), got {}", self.top_rate),
+            ));
+        }
+        if !self.other_rate.is_finite() || self.other_rate <= 0.0 || self.other_rate >= 1.0 {
+            return Err(invalid_config(
+                "goss.other_rate",
+                format!("must be finite and in (0.0, 1.0), got {}", self.other_rate),
+            ));
+        }
+        if self.top_rate + self.other_rate >= 1.0 {
+            return Err(invalid_config(
+                "goss",
+                format!(
+                    "top_rate ({}) + other_rate ({}) must be < 1.0",
+                    self.top_rate, self.other_rate
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Leaf weight and categorical split regularization hyperparameters.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RegularizationConfig {
@@ -313,6 +360,10 @@ pub struct RegularizationConfig {
     pub cat_smooth: f64,
     /// Maximum category cardinality evaluated via one-vs-rest splits (`>= 1`).
     pub max_cat_to_onehot: u32,
+    /// Minimum sample count required in each categorical split group (`>= 1`).
+    pub min_data_per_group: u32,
+    /// Maximum prefix split cuts evaluated in Fisher categorical sorting (`>= 1`).
+    pub max_cat_threshold: u32,
 }
 
 impl Default for RegularizationConfig {
@@ -325,6 +376,8 @@ impl Default for RegularizationConfig {
             cat_l2: 10.0,
             cat_smooth: 10.0,
             max_cat_to_onehot: 4,
+            min_data_per_group: 1,
+            max_cat_threshold: 32,
         }
     }
 }
@@ -342,6 +395,12 @@ impl RegularizationConfig {
         validate_non_negative_finite("cat_smooth", self.cat_smooth)?;
         if self.max_cat_to_onehot == 0 {
             return Err(invalid_config("max_cat_to_onehot", "must be >= 1, got 0"));
+        }
+        if self.min_data_per_group == 0 {
+            return Err(invalid_config("min_data_per_group", "must be >= 1, got 0"));
+        }
+        if self.max_cat_threshold == 0 {
+            return Err(invalid_config("max_cat_threshold", "must be >= 1, got 0"));
         }
         Ok(())
     }
@@ -462,6 +521,14 @@ pub struct BoostingConfig {
     pub parallelism: ParallelismConfig,
     /// Seed and determinism controls.
     pub determinism: DeterminismConfig,
+    /// Optional Gradient-based One-Side Sampling configuration (mutually exclusive with `subsample < 1.0`).
+    pub goss: Option<GossConfig>,
+    /// Optional per-feature monotone constraints in `{-1, 0, +1}`.
+    pub monotone_constraints: Option<Vec<i8>>,
+    /// Optional feature interaction constraint groups (each group must be non-empty).
+    pub interaction_constraints: Option<Vec<Vec<usize>>>,
+    /// Optional validation early-stopping patience in boosting rounds (`>= 1` when `Some`).
+    pub early_stopping_rounds: Option<u32>,
 }
 
 impl Default for BoostingConfig {
@@ -478,6 +545,10 @@ impl Default for BoostingConfig {
             regularization: RegularizationConfig::default(),
             parallelism: ParallelismConfig::default(),
             determinism: DeterminismConfig::default(),
+            goss: None,
+            monotone_constraints: None,
+            interaction_constraints: None,
+            early_stopping_rounds: None,
         }
     }
 }
@@ -498,6 +569,44 @@ impl BoostingConfig {
         self.regularization.validate()?;
         self.parallelism.validate()?;
         self.determinism.validate()?;
+
+        if let Some(goss) = &self.goss {
+            goss.validate()?;
+            if self.subsample < 1.0 {
+                return Err(invalid_config(
+                    "goss",
+                    "cannot combine goss with stochastic subsample < 1.0",
+                ));
+            }
+        }
+        if let Some(mc) = &self.monotone_constraints {
+            for (idx, &c) in mc.iter().enumerate() {
+                if !(-1..=1).contains(&c) {
+                    return Err(invalid_config(
+                        "monotone_constraints",
+                        format!("entry at index {idx} must be in {{-1, 0, 1}}, got {c}"),
+                    ));
+                }
+            }
+        }
+        if let Some(ic) = &self.interaction_constraints {
+            for (idx, group) in ic.iter().enumerate() {
+                if group.is_empty() {
+                    return Err(invalid_config(
+                        "interaction_constraints",
+                        format!("interaction constraint group {idx} must not be empty"),
+                    ));
+                }
+            }
+        }
+        if let Some(rounds) = self.early_stopping_rounds
+            && rounds == 0
+        {
+            return Err(invalid_config(
+                "early_stopping_rounds",
+                "must be >= 1 when Some, got 0",
+            ));
+        }
 
         if self.regularization.path_smooth > 0.0 && self.growth.min_child_samples < 2 {
             return Err(invalid_config(
@@ -1035,6 +1144,139 @@ mod tests {
         assert_invalid_field(
             ObjectiveSpec::LambdaRank { ndcg_truncation: 0 }.validate(),
             "ndcg_truncation",
+        );
+    }
+
+    // M5-T01
+    #[test]
+    fn m5_t01_goss_regularization_and_boosting_config_validation() {
+        // Default values and valid configs.
+        let default_reg = RegularizationConfig::default();
+        assert_eq!(default_reg.min_data_per_group, 1);
+        assert_eq!(default_reg.max_cat_threshold, 32);
+        assert!(default_reg.validate().is_ok());
+
+        let default_goss = GossConfig::default();
+        assert_eq!(default_goss.top_rate, 0.2);
+        assert_eq!(default_goss.other_rate, 0.1);
+        assert!(default_goss.validate().is_ok());
+
+        // Invalid RegularizationConfig categorical group / threshold fields.
+        assert_invalid_field(
+            RegularizationConfig {
+                min_data_per_group: 0,
+                ..RegularizationConfig::default()
+            }
+            .validate(),
+            "min_data_per_group",
+        );
+        assert_invalid_field(
+            RegularizationConfig {
+                max_cat_threshold: 0,
+                ..RegularizationConfig::default()
+            }
+            .validate(),
+            "max_cat_threshold",
+        );
+
+        // Invalid GossConfig rates and sum >= 1.0.
+        for bad in [
+            0.0,
+            -0.1,
+            1.0,
+            1.5,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            assert_invalid_field(
+                GossConfig {
+                    top_rate: bad,
+                    other_rate: 0.1,
+                }
+                .validate(),
+                "goss.top_rate",
+            );
+            assert_invalid_field(
+                GossConfig {
+                    top_rate: 0.1,
+                    other_rate: bad,
+                }
+                .validate(),
+                "goss.other_rate",
+            );
+        }
+        for (a, b) in [(0.5, 0.5), (0.6, 0.4), (0.7, 0.5)] {
+            assert_invalid_field(
+                GossConfig {
+                    top_rate: a,
+                    other_rate: b,
+                }
+                .validate(),
+                "goss",
+            );
+        }
+
+        // BoostingConfig: GOSS mutually exclusive with subsample < 1.0.
+        let valid_goss_cfg = BoostingConfig {
+            goss: Some(GossConfig::default()),
+            subsample: 1.0,
+            ..BoostingConfig::default()
+        };
+        assert!(valid_goss_cfg.validate().is_ok());
+
+        let bad_goss_subsample = BoostingConfig {
+            goss: Some(GossConfig::default()),
+            subsample: 0.8,
+            ..BoostingConfig::default()
+        };
+        assert_invalid_field(bad_goss_subsample.validate(), "goss");
+
+        // Monotone constraints: only {-1, 0, 1} allowed.
+        let valid_mc = BoostingConfig {
+            objective: ObjectiveSpec::MulticlassSoftmax { num_classes: 3 },
+            monotone_constraints: Some(vec![-1, 0, 1, 0]),
+            ..BoostingConfig::default()
+        };
+        assert!(valid_mc.validate().is_ok());
+
+        for bad_c in [-128i8, -2, 2, 127] {
+            let bad_mc = BoostingConfig {
+                monotone_constraints: Some(vec![0, bad_c, 1]),
+                ..BoostingConfig::default()
+            };
+            assert_invalid_field(bad_mc.validate(), "monotone_constraints");
+        }
+
+        // Interaction constraints: every group must be non-empty.
+        let valid_ic = BoostingConfig {
+            interaction_constraints: Some(vec![vec![0, 1], vec![1, 2]]),
+            ..BoostingConfig::default()
+        };
+        assert!(valid_ic.validate().is_ok());
+
+        let bad_ic = BoostingConfig {
+            interaction_constraints: Some(vec![vec![0, 1], Vec::new()]),
+            ..BoostingConfig::default()
+        };
+        assert_invalid_field(bad_ic.validate(), "interaction_constraints");
+
+        // Early stopping rounds: must be >= 1 when Some.
+        assert!(
+            BoostingConfig {
+                early_stopping_rounds: Some(1),
+                ..BoostingConfig::default()
+            }
+            .validate()
+            .is_ok()
+        );
+        assert_invalid_field(
+            BoostingConfig {
+                early_stopping_rounds: Some(0),
+                ..BoostingConfig::default()
+            }
+            .validate(),
+            "early_stopping_rounds",
         );
     }
 }

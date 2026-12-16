@@ -216,6 +216,9 @@ pub enum PostTransform {
     Identity,
     /// Logistic sigmoid `1 / (1 + exp(-margin))` (`BinaryLogLoss`, `num_outputs == 1`).
     Sigmoid,
+    /// Overflow-safe exponential inverse link `exp(clamp(margin, -500.0, 500.0))`
+    /// (`Poisson`, `Tweedie`, `num_outputs == 1`).
+    Exp,
     /// Row-wise normalized softmax across `num_outputs >= 3` (`MulticlassSoftmax`).
     Softmax,
 }
@@ -787,6 +790,16 @@ impl TreeEnsemble {
                     });
                 }
             }
+            PostTransform::Exp => {
+                if num_outputs != 1 {
+                    return Err(ArborError::InvalidConfig {
+                        field: "post_transform",
+                        reason: format!(
+                            "PostTransform::Exp requires num_outputs == 1, got {num_outputs}"
+                        ),
+                    });
+                }
+            }
             PostTransform::Softmax => {
                 if num_outputs < 3 {
                     return Err(ArborError::InvalidConfig {
@@ -849,6 +862,32 @@ impl TreeEnsemble {
     /// Reserves capacity for at least `additional` more trees without changing logical length.
     pub fn reserve_trees(&mut self, additional: usize) {
         self.trees.reserve(additional);
+    }
+
+    /// Truncates the ensemble in-place to the first `keep_trees` trees (`keep_trees <= num_trees()`),
+    /// requiring `keep_trees % num_outputs == 0` so multi-output iterations are never split.
+    pub fn truncate_trees(&mut self, keep_trees: usize) -> Result<()> {
+        if keep_trees > self.trees.len() {
+            return Err(ArborError::InvalidConfig {
+                field: "keep_trees",
+                reason: format!(
+                    "keep_trees ({keep_trees}) exceeds num_trees ({})",
+                    self.trees.len()
+                ),
+            });
+        }
+        if !keep_trees.is_multiple_of(self.num_outputs) {
+            return Err(ArborError::InvalidConfig {
+                field: "keep_trees",
+                reason: format!(
+                    "keep_trees ({keep_trees}) must be a multiple of num_outputs ({})",
+                    self.num_outputs
+                ),
+            });
+        }
+        self.trees.truncate(keep_trees);
+        self.has_categorical = self.trees.iter().any(FlatTree::has_categorical_splits);
+        Ok(())
     }
 
     /// Expected input feature count (`>= 1`).
@@ -1379,5 +1418,109 @@ mod tests {
         assert_eq!(ens.max_depth(), 2);
         assert_eq!(ens.total_nodes(), 5);
         assert_eq!(ens.total_leaves(), 3);
+    }
+
+    // M5-T01
+    #[test]
+    fn m5_t01_post_transform_exp_and_truncate_trees() {
+        // PostTransform::Exp requires num_outputs == 1.
+        assert!(TreeEnsemble::try_empty(3, vec![0.25], PostTransform::Exp).is_ok());
+        for bad_bases in [vec![0.0, 0.0], vec![0.0, 0.0, 0.0]] {
+            assert!(matches!(
+                TreeEnsemble::try_empty(3, bad_bases, PostTransform::Exp),
+                Err(ArborError::InvalidConfig {
+                    field: "post_transform",
+                    ..
+                })
+            ));
+        }
+
+        // Scalar ensemble truncation recomputes has_categorical accurately.
+        let num_tree = FlatTree::try_new(3, &sample_three_leaf_nodes(), None, Vec::new()).unwrap();
+        let cat_tree = FlatTree::try_new(
+            3,
+            &[
+                TreeNode::categorical_split(0, 0, 1, 1, 2, false, 0),
+                TreeNode::leaf(-0.5, 0, 1),
+                TreeNode::leaf(0.5, 1, 1),
+            ],
+            None,
+            vec![0b101],
+        )
+        .unwrap();
+
+        let mut ens = TreeEnsemble::try_new(
+            3,
+            vec![0.0],
+            PostTransform::Exp,
+            vec![num_tree.clone(), num_tree.clone(), cat_tree.clone()],
+        )
+        .unwrap();
+        assert!(ens.has_categorical_splits());
+        assert_eq!(ens.num_trees(), 3);
+
+        // Out-of-bounds keep_trees rejected without mutating ensemble.
+        assert!(matches!(
+            ens.truncate_trees(4),
+            Err(ArborError::InvalidConfig {
+                field: "keep_trees",
+                ..
+            })
+        ));
+        assert_eq!(ens.num_trees(), 3);
+        assert!(ens.has_categorical_splits());
+
+        // Dropping trailing categorical tree clears has_categorical.
+        ens.truncate_trees(2).unwrap();
+        assert_eq!(ens.num_trees(), 2);
+        assert!(!ens.has_categorical_splits());
+
+        ens.truncate_trees(0).unwrap();
+        assert_eq!(ens.num_trees(), 0);
+        assert!(!ens.has_categorical_splits());
+
+        // Retained early categorical tree keeps has_categorical = true.
+        let mut ens_early_cat = TreeEnsemble::try_new(
+            3,
+            vec![0.0],
+            PostTransform::Identity,
+            vec![cat_tree.clone(), num_tree.clone(), num_tree.clone()],
+        )
+        .unwrap();
+        ens_early_cat.truncate_trees(2).unwrap();
+        assert_eq!(ens_early_cat.num_trees(), 2);
+        assert!(ens_early_cat.has_categorical_splits());
+
+        // Multi-output (K = 3) ensemble rejects non-multiples of num_outputs.
+        let mut multi = TreeEnsemble::try_new(
+            3,
+            vec![0.0, 0.0, 0.0],
+            PostTransform::Softmax,
+            vec![
+                num_tree.clone(),
+                num_tree.clone(),
+                num_tree.clone(),
+                num_tree.clone(),
+                cat_tree,
+                num_tree,
+            ],
+        )
+        .unwrap();
+        assert!(multi.has_categorical_splits());
+        for bad_keep in [1usize, 2, 4, 5, 7, 9] {
+            assert!(matches!(
+                multi.truncate_trees(bad_keep),
+                Err(ArborError::InvalidConfig {
+                    field: "keep_trees",
+                    ..
+                })
+            ));
+        }
+        assert_eq!(multi.num_trees(), 6);
+        multi.truncate_trees(3).unwrap();
+        assert_eq!(multi.num_trees(), 3);
+        assert!(!multi.has_categorical_splits());
+        multi.truncate_trees(0).unwrap();
+        assert_eq!(multi.num_trees(), 0);
     }
 }

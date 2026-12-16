@@ -525,6 +525,7 @@ impl M3BenchConfig {
                 deterministic: self.deterministic,
                 ..DeterminismConfig::default()
             },
+            ..BoostingConfig::default()
         }
     }
 }
