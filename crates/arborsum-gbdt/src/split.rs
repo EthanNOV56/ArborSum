@@ -3080,6 +3080,7 @@ mod tests {
             cat_l2: 100.0,
             cat_smooth: 0.0,
             max_cat_to_onehot: 4,
+            ..RegularizationConfig::default()
         };
         let pw_const = compute_leaf_weight(p_const, 20, &RegularizationConfig::default(), None);
         let bounds_tight = MonotoneBounds::try_new(0.0, 0.5).unwrap();

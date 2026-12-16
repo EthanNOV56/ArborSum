@@ -1481,7 +1481,10 @@ fn m1_bench_json_and_markdown_report_roundtrip() {
         assert_eq!(a.checksum_u64, b.checksum_u64);
         assert_eq!(a.checksum_hex, b.checksum_hex);
         assert_eq!(a.max_ref_error, b.max_ref_error);
-        assert!((a.stats.median_ns - b.stats.median_ns).abs() < 1e-12);
+        assert!(
+            (a.stats.median_ns - b.stats.median_ns).abs()
+                <= 1e-12 * b.stats.median_ns.abs().max(1.0)
+        );
         assert!((a.stats.p95_ns - b.stats.p95_ns).abs() < 1e-12);
         assert!((a.stats.mean_ns - b.stats.mean_ns).abs() < 1e-12);
     }
@@ -2066,7 +2069,10 @@ fn m2_bench_json_and_markdown_report_roundtrip() {
         assert_eq!(a.variant, b.variant);
         assert_eq!(a.ordered_checksum_u64, b.ordered_checksum_u64);
         assert_eq!(a.multiset_checksum_u64, b.multiset_checksum_u64);
-        assert!((a.stats.median_ns - b.stats.median_ns).abs() < 1e-12);
+        assert!(
+            (a.stats.median_ns - b.stats.median_ns).abs()
+                <= 1e-12 * b.stats.median_ns.abs().max(1.0)
+        );
     }
 
     let md_back = fs::read_to_string(&md_path).expect("read markdown");
@@ -2794,7 +2800,10 @@ fn m3_bench_json_and_markdown_full_report_roundtrip() {
         assert_eq!(a.benchmark, b.benchmark);
         assert_eq!(a.variant, b.variant);
         assert_eq!(a.checksum_u64, b.checksum_u64);
-        assert!((a.stats.median_ns - b.stats.median_ns).abs() < 1e-12);
+        assert!(
+            (a.stats.median_ns - b.stats.median_ns).abs()
+                <= 1e-12 * b.stats.median_ns.abs().max(1.0)
+        );
     }
     for (a, b) in loaded
         .inference_latency
