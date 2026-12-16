@@ -1,10 +1,13 @@
-//! Exact split-gain mathematics, `path_smooth`, missing-value routing, and total-order tie-breaking.
+//! Exact split-gain mathematics, `path_smooth`, missing-value routing, Fisher optimal categorical
+//! partitioning, complement-aware `FlatTree` bitset encoding, monotone constraints, feature
+//! interaction constraints, and total-order tie-breaking.
 //!
 //! Neutralizes upstream C++ split-finding defects:
-//! - **Trap T2:** Uses exact integer `u32` bin sample counts (never Hessian-interpolated `RoundInt`).
+//! - **Trap T2 / M5-Trap-07:** Uses exact integer `u32` bin sample counts for both numerical
+//!   `min_child_samples` and categorical `min_data_per_group` (never Hessian-interpolated `RoundInt`).
 //! - **Trap T5:** Evaluates exact `-2 * obj(w) = -(2 G w + (H + lambda) w^2 + 2 alpha |w|)` when
-//!   `max_delta_step` or `path_smooth` is active, and evaluates parent gain at the parent's actual
-//!   weight `w_parent` without double-smoothing.
+//!   `max_delta_step`, `path_smooth`, or monotone clamping is active, and evaluates parent gain
+//!   consistently without double-smoothing or spurious `cat_l2` baseline drift.
 //! - **Trap T6:** Rejects non-finite gains and relative floating-point noise
 //!   `<= min_split_gain.max(64 * EPS * |J_parent|)` with a strict total-order tie-breaker
 //!   `(gain DESC, feature ASC, threshold_bin ASC, default_left DESC)`.
@@ -12,15 +15,29 @@
 //!   majority unseen-`NaN` routing (`default_left = left_cnt >= right_cnt`) when `miss_cnt == 0`,
 //!   and explicit `{all finite} vs {NaN}` isolation at `threshold_bin = k_fin - 1` (`threshold = +inf`,
 //!   `default_left = false`).
+//! - **M5-Trap-08:** Complement-aware `FlatTree::cat_bitsets` encoding (`0`-init + set Left when
+//!   `!default_left`; `!0`-init + clear Right when `default_left`) guarantees 100% bit-identical
+//!   routing between quantized `CategoricalBinMapper` + `SplitDecision` and raw-float `FlatTree`
+//!   inference across mapped, inactive, rare-folded, unseen, negative, and `NaN` inputs.
+//! - **M5-Trap-10:** Flat pre-allocated packed-`u64` [`InteractionTracker`] bitmasks perform `O(1)`
+//!   feature eligibility tests and zero-allocation ancestor group union propagation.
 
 #![forbid(unsafe_code)]
 
 use arborsum_core::config::{RegularizationConfig, TreeGrowthConfig};
 use arborsum_core::dataset::FeatureColumnMeta;
-use arborsum_core::types::HistBin;
+use arborsum_core::error::{ArborError, Result};
+use arborsum_core::types::{FeatureKind, HistBin};
 
 /// `2^20` magnitude cancellation threshold matching `arborsum_core::kernels::histogram`.
 const SCALAR_CANCELLATION_RATIO: f64 = 1_048_576.0;
+
+/// Default maximum sorted Fisher prefix cuts evaluated per categorical feature (matches LightGBM).
+pub const DEFAULT_MAX_CAT_THRESHOLD: u32 = 32;
+
+/// Maximum raw integer category ID representable inside a `FlatTree` categorical bitset
+/// (`u16::MAX` words * 64 bits - 1 = `4_194_239`).
+pub const MAX_RAW_CAT_BITSET_ID: u32 = (u16::MAX as u32) * 64 - 1;
 
 /// Winning split candidate for a single leaf node.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -118,6 +135,248 @@ pub fn compute_leaf_weight(
     canonicalize_zero(w)
 }
 
+/// Closed feasible leaf-step interval `[min, max]` (unscaled, prior to `learning_rate`)
+/// propagated from root (`[-inf, +inf]`) to children to guarantee global monotonicity.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MonotoneBounds {
+    /// Inclusive lower bound on unshrunk leaf weight (`-inf` when unbounded below).
+    pub min: f64,
+    /// Inclusive upper bound on unshrunk leaf weight (`+inf` when unbounded above).
+    pub max: f64,
+}
+
+impl Default for MonotoneBounds {
+    #[inline]
+    fn default() -> Self {
+        Self::UNCONSTRAINED
+    }
+}
+
+impl MonotoneBounds {
+    /// Unconstrained interval `[-inf, +inf]` used at tree root and when no monotone ancestor exists.
+    pub const UNCONSTRAINED: Self = Self {
+        min: f64::NEG_INFINITY,
+        max: f64::INFINITY,
+    };
+
+    /// Constructs a validated closed interval `[min, max]`, rejecting `NaN` or `min > max`.
+    pub fn try_new(min: f64, max: f64) -> Result<Self> {
+        if min.is_nan() || max.is_nan() || min > max {
+            return Err(ArborError::InvalidConfig {
+                field: "monotone_bounds",
+                reason: format!(
+                    "invalid monotone bounds [{min}, {max}]: require non-NaN min <= max"
+                ),
+            });
+        }
+        Ok(Self {
+            min: canonicalize_zero(min),
+            max: canonicalize_zero(max),
+        })
+    }
+
+    /// Returns `true` iff this interval is `[-inf, +inf]`.
+    #[inline]
+    pub fn is_unconstrained(self) -> bool {
+        self.min == f64::NEG_INFINITY && self.max == f64::INFINITY
+    }
+
+    /// Returns `true` iff neither bound is `NaN` and `self.min <= self.max`.
+    #[inline]
+    pub fn is_valid(self) -> bool {
+        !self.min.is_nan() && !self.max.is_nan() && self.min <= self.max
+    }
+
+    /// Clamps `weight` into `[self.min, self.max]`, canonicalizing `-0.0` to `+0.0`.
+    ///
+    /// If `self` is invalid (`NaN` or `min > max`), returns `canonicalize_zero(weight)` without
+    /// panicking.
+    #[inline]
+    pub fn clamp(self, weight: f64) -> f64 {
+        if !self.is_valid() || self.is_unconstrained() || !weight.is_finite() {
+            canonicalize_zero(weight)
+        } else {
+            canonicalize_zero(weight.clamp(self.min, self.max))
+        }
+    }
+
+    /// Propagates parent bounds `[L, U]` to `(left_bounds, right_bounds)` after splitting on a
+    /// feature with constraint `monotone_sign in {-1, 0, +1}` and feasible child weights
+    /// `(left_weight, right_weight)`.
+    ///
+    /// - `monotone_sign == 0` (unconstrained numerical or categorical): preserves `[L, U]`
+    ///   identically to BOTH children.
+    /// - `monotone_sign == +1` (`left_weight <= right_weight`): sets `mid = 0.5 * (w_L + w_R)`,
+    ///   `left = [L, mid]`, `right = [mid, U]`.
+    /// - `monotone_sign == -1` (`left_weight >= right_weight`): sets `mid = 0.5 * (w_L + w_R)`,
+    ///   `left = [mid, U]`, `right = [L, mid]`.
+    pub fn propagate(
+        self,
+        monotone_sign: i8,
+        left_weight: f64,
+        right_weight: f64,
+    ) -> Result<(Self, Self)> {
+        if !self.is_valid() {
+            return Err(ArborError::InvalidConfig {
+                field: "monotone_bounds",
+                reason: format!(
+                    "invalid parent monotone bounds [{}, {}]",
+                    self.min, self.max
+                ),
+            });
+        }
+        if !left_weight.is_finite() {
+            return Err(ArborError::InvalidFloat {
+                context: "MonotoneBounds::propagate",
+                index: 0,
+                value: left_weight,
+            });
+        }
+        if !right_weight.is_finite() {
+            return Err(ArborError::InvalidFloat {
+                context: "MonotoneBounds::propagate",
+                index: 1,
+                value: right_weight,
+            });
+        }
+        if left_weight < self.min
+            || left_weight > self.max
+            || right_weight < self.min
+            || right_weight > self.max
+        {
+            return Err(ArborError::InvalidData {
+                context: "MonotoneBounds::propagate",
+                reason: format!(
+                    "child weights ({left_weight}, {right_weight}) lie outside parent bounds [{}, {}]",
+                    self.min, self.max
+                ),
+            });
+        }
+
+        match monotone_sign {
+            0 => Ok((self, self)),
+            1 => {
+                if left_weight > right_weight {
+                    return Err(ArborError::InvalidData {
+                        context: "MonotoneBounds::propagate",
+                        reason: format!(
+                            "positive monotone split requires left_weight ({left_weight}) <= right_weight ({right_weight})"
+                        ),
+                    });
+                }
+                let mid = safe_midpoint_in_bounds(left_weight, right_weight, self);
+                Ok((
+                    Self {
+                        min: self.min,
+                        max: mid,
+                    },
+                    Self {
+                        min: mid,
+                        max: self.max,
+                    },
+                ))
+            }
+            -1 => {
+                if left_weight < right_weight {
+                    return Err(ArborError::InvalidData {
+                        context: "MonotoneBounds::propagate",
+                        reason: format!(
+                            "negative monotone split requires left_weight ({left_weight}) >= right_weight ({right_weight})"
+                        ),
+                    });
+                }
+                let mid = safe_midpoint_in_bounds(right_weight, left_weight, self);
+                Ok((
+                    Self {
+                        min: mid,
+                        max: self.max,
+                    },
+                    Self {
+                        min: self.min,
+                        max: mid,
+                    },
+                ))
+            }
+            other => Err(ArborError::InvalidConfig {
+                field: "monotone_constraints",
+                reason: format!("monotone constraint must be in {{-1, 0, +1}}, got {other}"),
+            }),
+        }
+    }
+}
+
+/// Computes an overflow-free midpoint of `lo <= hi` guaranteed to lie inside both `[lo, hi]`
+/// and `bounds`.
+#[inline]
+fn safe_midpoint_in_bounds(lo: f64, hi: f64, bounds: MonotoneBounds) -> f64 {
+    debug_assert!(lo <= hi && bounds.is_valid());
+    let mid = (0.5 * lo + 0.5 * hi)
+        .clamp(lo, hi)
+        .clamp(bounds.min, bounds.max);
+    canonicalize_zero(mid)
+}
+
+/// Propagates parent [`MonotoneBounds`] to `(left_bounds, right_bounds)` using the midpoint rule.
+#[inline]
+pub fn propagate_monotone_bounds(
+    parent: MonotoneBounds,
+    monotone_sign: i8,
+    left_weight: f64,
+    right_weight: f64,
+) -> Result<(MonotoneBounds, MonotoneBounds)> {
+    parent.propagate(monotone_sign, left_weight, right_weight)
+}
+
+/// Validates a per-feature `monotone_constraints` slice against dataset `feature_kinds`.
+///
+/// Rejects length mismatches with [`ArborError::ShapeMismatch`], values outside `{-1, 0, +1}`
+/// with [`ArborError::InvalidConfig`], and non-zero constraints on [`FeatureKind::Categorical`]
+/// features with [`ArborError::InvalidConfig`].
+pub fn validate_monotone_constraints(
+    constraints: &[i8],
+    feature_kinds: &[FeatureKind],
+) -> Result<()> {
+    if constraints.len() != feature_kinds.len() {
+        return Err(ArborError::ShapeMismatch {
+            context: "monotone_constraints",
+            expected: feature_kinds.len(),
+            actual: constraints.len(),
+        });
+    }
+    for (feat, (&sign, &kind)) in constraints.iter().zip(feature_kinds.iter()).enumerate() {
+        if !matches!(sign, -1..=1) {
+            return Err(ArborError::InvalidConfig {
+                field: "monotone_constraints",
+                reason: format!(
+                    "monotone constraint at feature {feat} must be in {{-1, 0, +1}}, got {sign}"
+                ),
+            });
+        }
+        if sign != 0 && matches!(kind, FeatureKind::Categorical { .. }) {
+            return Err(ArborError::InvalidConfig {
+                field: "monotone_constraints",
+                reason: format!(
+                    "cannot apply non-zero monotone constraint ({sign}) to categorical feature {feat}"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Computes the unshrunk optimal/clamped/path-smoothed leaf weight `w`, projected onto `bounds`.
+#[inline]
+pub fn compute_leaf_weight_with_bounds(
+    sum: HistBin,
+    count: u32,
+    reg: &RegularizationConfig,
+    parent_weight: Option<f64>,
+    bounds: MonotoneBounds,
+) -> f64 {
+    let w = compute_leaf_weight(sum, count, reg, parent_weight);
+    bounds.clamp(w)
+}
+
 /// Closed-form unconstrained leaf gain `T_alpha(G)^2 / (H + lambda)` (exact when
 /// `max_delta_step.is_none() && path_smooth == 0.0`).
 #[inline]
@@ -133,13 +392,34 @@ pub fn leaf_gain_unconstrained(sum: HistBin, reg: &RegularizationConfig) -> f64 
 /// Exact `-2 * obj(w) = -(2 G w + (H + lambda) w^2 + 2 alpha |w|)` leaf gain evaluated at
 /// the actual leaf weight `weight`.
 ///
-/// Exact under arbitrary combinations of `reg_alpha`, `reg_lambda`, `max_delta_step`, and
-/// `path_smooth`, avoiding LightGBM's L1 + `path_smooth` sign/zero-drop defect (Trap T5).
+/// Exact under arbitrary combinations of `reg_alpha`, `reg_lambda`, `max_delta_step`,
+/// `path_smooth`, and monotone clamping, avoiding LightGBM's L1 + `path_smooth` sign/zero-drop
+/// defect (Trap T5).
 #[inline]
 pub fn leaf_gain_given_weight(sum: HistBin, reg: &RegularizationConfig, weight: f64) -> f64 {
     -(2.0 * sum.sum_grad * weight
         + (sum.sum_hess + reg.reg_lambda) * weight * weight
         + 2.0 * reg.reg_alpha * weight.abs())
+}
+
+/// Exact `-2 * obj(w)` leaf score evaluated at an arbitrary weight `weight` with explicit
+/// `reg_alpha` and `reg_lambda` penalties (returning `0.0` immediately when `weight == 0.0`).
+#[inline]
+pub fn compute_node_score_at_weight(
+    sum_grad: f64,
+    sum_hess: f64,
+    weight: f64,
+    reg_alpha: f64,
+    reg_lambda: f64,
+) -> f64 {
+    if weight == 0.0 {
+        return 0.0;
+    }
+    canonicalize_zero(
+        -(2.0 * sum_grad * weight
+            + (sum_hess + reg_lambda) * weight * weight
+            + 2.0 * reg_alpha * weight.abs()),
+    )
 }
 
 /// Evaluates leaf gain using the closed-form formula when unconstrained and the exact
@@ -148,6 +428,25 @@ pub fn leaf_gain_given_weight(sum: HistBin, reg: &RegularizationConfig, weight: 
 pub fn leaf_gain(sum: HistBin, reg: &RegularizationConfig, weight: f64) -> f64 {
     if reg.max_delta_step.is_none() && reg.path_smooth == 0.0 {
         leaf_gain_unconstrained(sum, reg)
+    } else {
+        leaf_gain_given_weight(sum, reg, weight)
+    }
+}
+
+/// Evaluates leaf gain respecting optional monotone interval clamping (`bounds`).
+///
+/// When `bounds.is_unconstrained()`, delegates directly to [`leaf_gain`] to preserve bit-for-bit
+/// `0`-ULP parity with unconstrained M3/M4 models. Whenever `bounds` is active, always evaluates
+/// exact `-2 * obj(weight)` at the clamped `weight`.
+#[inline]
+pub fn leaf_gain_with_bounds(
+    sum: HistBin,
+    reg: &RegularizationConfig,
+    weight: f64,
+    bounds: MonotoneBounds,
+) -> f64 {
+    if bounds.is_unconstrained() {
+        leaf_gain(sum, reg, weight)
     } else {
         leaf_gain_given_weight(sum, reg, weight)
     }
@@ -199,9 +498,9 @@ fn right_sum_guarded(
 
 /// Evaluates all valid numerical thresholds for `feature` in a single forward finite prefix pass.
 ///
-/// Returns `Some(best)` iff at least one split satisfies exact `min_child_samples`,
-/// `min_child_weight`, finite positive Hessians, and exceeds the relative floating-point noise
-/// floor `min_split_gain.max(64 * f64::EPSILON * |parent_gain|)`.
+/// Preserves the exact M3 signature by delegating to
+/// [`evaluate_numerical_feature_split_with_bounds`] with `monotone_sign = 0` and
+/// [`MonotoneBounds::UNCONSTRAINED`].
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_numerical_feature_split(
     feature: usize,
@@ -214,6 +513,48 @@ pub fn evaluate_numerical_feature_split(
     growth: &TreeGrowthConfig,
     reg: &RegularizationConfig,
 ) -> Option<CandidateSplit> {
+    evaluate_numerical_feature_split_with_bounds(
+        feature,
+        meta,
+        hist,
+        counts,
+        parent_sum,
+        parent_count,
+        parent_weight,
+        growth,
+        reg,
+        0,
+        MonotoneBounds::UNCONSTRAINED,
+    )
+}
+
+/// Evaluates all valid numerical thresholds for `feature` under optional monotone constraint
+/// `monotone_sign in {-1, 0, +1}` and ancestor interval `bounds`.
+///
+/// Returns `Some(best)` iff at least one split satisfies exact `min_child_samples`,
+/// `min_child_weight`, finite positive Hessians, monotone ordering (`w_L <= w_R` for `+1`,
+/// `w_L >= w_R` for `-1`) after clamping into `bounds`, and exceeds the relative floating-point
+/// noise floor `min_split_gain.max(64 * f64::EPSILON * |parent_gain|)`.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_numerical_feature_split_with_bounds(
+    feature: usize,
+    meta: &FeatureColumnMeta,
+    hist: &[HistBin],
+    counts: &[u32],
+    parent_sum: HistBin,
+    parent_count: u32,
+    parent_weight: f64,
+    growth: &TreeGrowthConfig,
+    reg: &RegularizationConfig,
+    monotone_sign: i8,
+    bounds: MonotoneBounds,
+) -> Option<CandidateSplit> {
+    if !matches!(monotone_sign, -1..=1) || !bounds.is_valid() {
+        return None;
+    }
+    if bounds.min == bounds.max {
+        return None;
+    }
     if meta.is_trivial || meta.num_bins <= 1 {
         return None;
     }
@@ -242,7 +583,7 @@ pub fn evaluate_numerical_feature_split(
     };
     let total_fin_cnt = parent_count.saturating_sub(miss_cnt);
 
-    let parent_gain = leaf_gain(parent_sum, reg, parent_weight);
+    let parent_gain = leaf_gain_with_bounds(parent_sum, reg, parent_weight, bounds);
     if !parent_gain.is_finite() {
         return None;
     }
@@ -277,14 +618,22 @@ pub fn evaluate_numerical_feature_split(
             return;
         }
 
-        let left_weight = compute_leaf_weight(left_sum, left_cnt, reg, Some(parent_weight));
-        let right_weight = compute_leaf_weight(right_sum, right_cnt, reg, Some(parent_weight));
+        let left_weight =
+            compute_leaf_weight_with_bounds(left_sum, left_cnt, reg, Some(parent_weight), bounds);
+        let right_weight =
+            compute_leaf_weight_with_bounds(right_sum, right_cnt, reg, Some(parent_weight), bounds);
         if !left_weight.is_finite() || !right_weight.is_finite() {
             return;
         }
 
-        let left_gain = leaf_gain(left_sum, reg, left_weight);
-        let right_gain = leaf_gain(right_sum, reg, right_weight);
+        if (monotone_sign == 1 && left_weight > right_weight)
+            || (monotone_sign == -1 && left_weight < right_weight)
+        {
+            return;
+        }
+
+        let left_gain = leaf_gain_with_bounds(left_sum, reg, left_weight, bounds);
+        let right_gain = leaf_gain_with_bounds(right_sum, reg, right_weight, bounds);
         let gain = left_gain + right_gain - parent_gain;
         if !gain.is_finite() || gain <= gain_threshold {
             return;
@@ -406,6 +755,1085 @@ pub fn evaluate_numerical_feature_split(
     }
 
     best
+}
+
+/// Explicit categorical split hyperparameters passed alongside [`RegularizationConfig`]
+/// (`min_data_per_group`, `max_cat_threshold`, and standalone missing-branch control).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CategoricalSplitParams {
+    /// Minimum exact integer sample count required on each side of a categorical split (`>= 1`).
+    pub min_data_per_group: u32,
+    /// Maximum number of sorted Fisher prefix cut boundaries evaluated when
+    /// `active_bins > reg.max_cat_to_onehot` (`>= 1`, default `32`).
+    pub max_cat_threshold: u32,
+    /// Whether standalone `{missing_bin} vs {all active non-missing}` splits are allowed when
+    /// missing samples exist in the node (default `true`).
+    pub allow_missing_branch: bool,
+}
+
+impl Default for CategoricalSplitParams {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            min_data_per_group: 1,
+            max_cat_threshold: DEFAULT_MAX_CAT_THRESHOLD,
+            allow_missing_branch: true,
+        }
+    }
+}
+
+impl CategoricalSplitParams {
+    /// Constructs categorical split parameters with `allow_missing_branch = true`.
+    #[inline]
+    pub const fn new(min_data_per_group: u32, max_cat_threshold: u32) -> Self {
+        Self {
+            min_data_per_group,
+            max_cat_threshold,
+            allow_missing_branch: true,
+        }
+    }
+
+    /// Validates that `min_data_per_group >= 1` and `max_cat_threshold >= 1`.
+    pub fn validate(&self) -> Result<()> {
+        if self.min_data_per_group == 0 {
+            return Err(ArborError::InvalidConfig {
+                field: "min_data_per_group",
+                reason: "must be >= 1, got 0".to_string(),
+            });
+        }
+        if self.max_cat_threshold == 0 {
+            return Err(ArborError::InvalidConfig {
+                field: "max_cat_threshold",
+                reason: "must be >= 1, got 0".to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Active non-missing categorical histogram bin entry sorted during Fisher optimal partitioning.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CatBinEntry {
+    /// Quantized bin index in `0..num_non_missing_bins`.
+    pub bin_id: u16,
+    /// Exact integer sample count in this bin (`>= 1`).
+    pub count: u32,
+    /// Exact `f64` sum of gradients and hessians in this bin.
+    pub sum: HistBin,
+    /// Empirical-Bayes smoothed Fisher ordering ratio `sum_grad / (sum_hess + cat_smooth)`.
+    pub ratio: f64,
+}
+
+/// Pre-allocated zero-allocation scratch workspace for Fisher categorical split evaluation
+/// and quantized left-bitset construction.
+///
+/// Once allocated with [`SplitWorkspace::with_max_bins`], repeated calls to
+/// [`evaluate_categorical_feature_split`] and [`SplitWorkspace::save_current_as_best_categorical`]
+/// perform zero heap allocations across all nodes and boosting iterations.
+#[derive(Clone, Debug, Default)]
+pub struct SplitWorkspace {
+    cat_entries: Vec<CatBinEntry>,
+    cat_left_bins: Vec<u16>,
+    quant_left_bitset: Vec<u64>,
+    best_cat_left_bins: Vec<u16>,
+    best_quant_left_bitset: Vec<u64>,
+}
+
+impl SplitWorkspace {
+    /// Creates an empty [`SplitWorkspace`] (allocating lazily on first use).
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Pre-allocates all scratch buffers for features with up to `max_bins` discrete bins so
+    /// hot split-finding loops perform zero heap allocations.
+    pub fn with_max_bins(max_bins: usize) -> Self {
+        let max_words = max_bins.div_ceil(64);
+        Self {
+            cat_entries: Vec::with_capacity(max_bins),
+            cat_left_bins: Vec::with_capacity(max_bins),
+            quant_left_bitset: Vec::with_capacity(max_words),
+            best_cat_left_bins: Vec::with_capacity(max_bins),
+            best_quant_left_bitset: Vec::with_capacity(max_words),
+        }
+    }
+
+    /// Clears the saved best categorical split state at the start of a node's feature scan.
+    #[inline]
+    pub fn clear_best_categorical(&mut self) {
+        self.best_cat_left_bins.clear();
+        self.best_quant_left_bitset.clear();
+    }
+
+    /// Copies the most recently evaluated categorical split's left bins and quantized bitset
+    /// into the saved best-split buffers without reallocating.
+    #[inline]
+    pub fn save_current_as_best_categorical(&mut self) {
+        self.best_cat_left_bins.clear();
+        self.best_cat_left_bins
+            .extend_from_slice(&self.cat_left_bins);
+        self.best_quant_left_bitset.clear();
+        self.best_quant_left_bitset
+            .extend_from_slice(&self.quant_left_bitset);
+    }
+
+    /// Non-missing quantized bin IDs assigned to the Left child by the most recent
+    /// [`evaluate_categorical_feature_split`] call (strictly ascending; empty for pure
+    /// missingness splits or `None`).
+    #[inline]
+    pub fn cat_left_bins(&self) -> &[u16] {
+        &self.cat_left_bins
+    }
+
+    /// Packed `u64` non-missing quantized bin bitset corresponding to [`Self::cat_left_bins`].
+    #[inline]
+    pub fn quant_left_bitset(&self) -> &[u64] {
+        &self.quant_left_bitset
+    }
+
+    /// Non-missing quantized bin IDs saved by [`Self::save_current_as_best_categorical`].
+    #[inline]
+    pub fn best_cat_left_bins(&self) -> &[u16] {
+        &self.best_cat_left_bins
+    }
+
+    /// Packed `u64` non-missing quantized bin bitset saved by
+    /// [`Self::save_current_as_best_categorical`].
+    #[inline]
+    pub fn best_quant_left_bitset(&self) -> &[u64] {
+        &self.best_quant_left_bitset
+    }
+
+    /// Current capacity of the internal Fisher sort scratch buffer.
+    #[inline]
+    pub fn cat_entries_capacity(&self) -> usize {
+        self.cat_entries.capacity()
+    }
+}
+
+/// Internal winning categorical subset descriptor avoiding allocations inside candidate loops.
+#[derive(Clone, Copy, Debug)]
+enum CatWinnerKind {
+    OneHot(u16),
+    PureMissing,
+    FisherPrefix(usize),
+}
+
+/// Guarded right-child sum for one-hot categorical candidates (`parent - left`, falling back to
+/// exact remaining-entry summation on `> 20`-bit cancellation).
+#[inline]
+fn right_sum_cat_onehot_guarded(
+    parent_sum: HistBin,
+    left_sum: HistBin,
+    entries: &[CatBinEntry],
+    skip_idx: usize,
+    right_miss: Option<HistBin>,
+) -> HistBin {
+    let diff = HistBin::subtract(parent_sum, left_sum);
+    if !scalar_diff_cancelled(parent_sum, left_sum, diff) {
+        return diff;
+    }
+    let mut exact = HistBin::zero();
+    for (idx, entry) in entries.iter().enumerate() {
+        if idx != skip_idx {
+            exact.add_assign(entry.sum);
+        }
+    }
+    if let Some(mb) = right_miss {
+        exact.add_assign(mb);
+    }
+    exact
+}
+
+/// Guarded right-child sum for Fisher sorted categorical prefix candidates (`parent - left`,
+/// falling back to exact suffix summation on `> 20`-bit cancellation).
+#[inline]
+fn right_sum_cat_fisher_guarded(
+    parent_sum: HistBin,
+    left_sum: HistBin,
+    entries: &[CatBinEntry],
+    right_start: usize,
+    right_miss: Option<HistBin>,
+) -> HistBin {
+    let diff = HistBin::subtract(parent_sum, left_sum);
+    if !scalar_diff_cancelled(parent_sum, left_sum, diff) {
+        return diff;
+    }
+    let mut exact = HistBin::zero();
+    for entry in &entries[right_start..] {
+        exact.add_assign(entry.sum);
+    }
+    if let Some(mb) = right_miss {
+        exact.add_assign(mb);
+    }
+    exact
+}
+
+/// Evaluates optimal categorical partitioning for `feature` using exact one-vs-rest splits when
+/// `active_bins <= reg.max_cat_to_onehot` and exact Fisher `O(K log K)` sorted prefix scanning
+/// when `active_bins > reg.max_cat_to_onehot`.
+///
+/// # Invariants
+/// - Uses exact integer `counts[b]` (`u32`) for `min_child_samples.max(cat_params.min_data_per_group)`
+///   (never Hessian-interpolated fake counts).
+/// - Rejects non-categorical columns, non-zero `monotone_sign`, invalid `MonotoneBounds`, and
+///   invalid `CategoricalSplitParams` / categorical regularization fields with structured
+///   [`ArborError::InvalidConfig`].
+/// - Preserves ancestor monotone interval `bounds` identically on both children by clamping child
+///   weights into `bounds` and evaluating exact `-2 * obj(w)`.
+/// - Populates `workspace.cat_left_bins()` (strictly ascending non-missing left bin IDs) and
+///   `workspace.quant_left_bitset()` with zero heap allocations when `workspace` is pre-sized via
+///   [`SplitWorkspace::with_max_bins`].
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_categorical_feature_split(
+    feature: usize,
+    meta: &FeatureColumnMeta,
+    hist: &[HistBin],
+    counts: &[u32],
+    parent_sum: HistBin,
+    parent_count: u32,
+    parent_weight: f64,
+    growth: &TreeGrowthConfig,
+    reg: &RegularizationConfig,
+    cat_params: CategoricalSplitParams,
+    monotone_sign: i8,
+    bounds: MonotoneBounds,
+    workspace: &mut SplitWorkspace,
+) -> Result<Option<CandidateSplit>> {
+    workspace.cat_left_bins.clear();
+    workspace.quant_left_bitset.clear();
+
+    if !matches!(meta.kind, FeatureKind::Categorical { .. }) {
+        return Err(ArborError::InvalidConfig {
+            field: "feature_kind",
+            reason: format!(
+                "evaluate_categorical_feature_split requires FeatureKind::Categorical at feature {feature}"
+            ),
+        });
+    }
+    if !matches!(monotone_sign, -1..=1) {
+        return Err(ArborError::InvalidConfig {
+            field: "monotone_constraints",
+            reason: format!(
+                "monotone constraint at feature {feature} must be in {{-1, 0, +1}}, got {monotone_sign}"
+            ),
+        });
+    }
+    if monotone_sign != 0 {
+        return Err(ArborError::InvalidConfig {
+            field: "monotone_constraints",
+            reason: format!(
+                "cannot apply non-zero monotone constraint ({monotone_sign}) to categorical feature {feature}"
+            ),
+        });
+    }
+    cat_params.validate()?;
+    if !bounds.is_valid() {
+        return Err(ArborError::InvalidConfig {
+            field: "monotone_bounds",
+            reason: format!(
+                "invalid monotone bounds [{}, {}]: require non-NaN min <= max",
+                bounds.min, bounds.max
+            ),
+        });
+    }
+    if !reg.cat_l2.is_finite() || reg.cat_l2 < 0.0 {
+        return Err(ArborError::InvalidConfig {
+            field: "cat_l2",
+            reason: format!("must be finite and >= 0.0, got {}", reg.cat_l2),
+        });
+    }
+    if !reg.cat_smooth.is_finite() || reg.cat_smooth < 0.0 {
+        return Err(ArborError::InvalidConfig {
+            field: "cat_smooth",
+            reason: format!("must be finite and >= 0.0, got {}", reg.cat_smooth),
+        });
+    }
+    if reg.max_cat_to_onehot == 0 {
+        return Err(ArborError::InvalidConfig {
+            field: "max_cat_to_onehot",
+            reason: "must be >= 1, got 0".to_string(),
+        });
+    }
+
+    if meta.is_trivial || meta.num_bins <= 1 || bounds.min == bounds.max {
+        return Ok(None);
+    }
+    let nb = usize::from(meta.num_bins);
+    if hist.len() < nb || counts.len() < nb {
+        return Ok(None);
+    }
+    let k_non_missing = usize::from(meta.num_non_missing_bins());
+    if k_non_missing == 0 {
+        return Ok(None);
+    }
+
+    let eff_min_samples = growth.min_child_samples.max(cat_params.min_data_per_group);
+    if parent_count < eff_min_samples.saturating_mul(2)
+        || !parent_sum.sum_grad.is_finite()
+        || !parent_sum.sum_hess.is_finite()
+        || parent_sum.sum_hess <= 0.0
+        || !parent_weight.is_finite()
+    {
+        return Ok(None);
+    }
+
+    let (miss_bin, miss_cnt, miss_bin_id) = if meta.has_missing {
+        let mb = meta.missing_bin.map_or(nb - 1, usize::from);
+        if mb >= nb {
+            return Ok(None);
+        }
+        (hist[mb], counts[mb], mb as u16)
+    } else {
+        (HistBin::zero(), 0, k_non_missing as u16)
+    };
+    if miss_cnt > 0
+        && (!miss_bin.sum_grad.is_finite()
+            || !miss_bin.sum_hess.is_finite()
+            || miss_bin.sum_hess < 0.0)
+    {
+        return Ok(None);
+    }
+
+    workspace.cat_entries.clear();
+    let mut active_total_sum = HistBin::zero();
+    let mut active_total_cnt = 0u32;
+    for b in 0..k_non_missing {
+        let c = counts[b];
+        if c == 0 {
+            continue;
+        }
+        let bin = hist[b];
+        if !bin.sum_grad.is_finite() || !bin.sum_hess.is_finite() || bin.sum_hess < 0.0 {
+            return Ok(None);
+        }
+        let denom = bin.sum_hess + reg.cat_smooth;
+        let ratio = if denom > 0.0 {
+            canonicalize_zero(bin.sum_grad / denom)
+        } else {
+            0.0
+        };
+        workspace.cat_entries.push(CatBinEntry {
+            bin_id: b as u16,
+            count: c,
+            sum: bin,
+            ratio,
+        });
+        active_total_sum.add_assign(bin);
+        active_total_cnt = active_total_cnt.saturating_add(c);
+    }
+
+    let k_act = workspace.cat_entries.len();
+    if k_act == 0 {
+        return Ok(None);
+    }
+    if k_act == 1 && (miss_cnt == 0 || !cat_params.allow_missing_branch) {
+        return Ok(None);
+    }
+
+    let cat_reg = RegularizationConfig {
+        reg_lambda: reg.reg_lambda + reg.cat_l2,
+        ..*reg
+    };
+    let parent_eval_weight = if reg.cat_l2 > 0.0 {
+        compute_leaf_weight_with_bounds(parent_sum, parent_count, &cat_reg, None, bounds)
+    } else {
+        parent_weight
+    };
+    let parent_gain = leaf_gain_with_bounds(parent_sum, &cat_reg, parent_eval_weight, bounds);
+    if !parent_gain.is_finite() {
+        return Ok(None);
+    }
+    let gain_threshold = growth
+        .min_split_gain
+        .max(64.0 * f64::EPSILON * parent_gain.abs());
+
+    let mut best: Option<(CandidateSplit, CatWinnerKind)> = None;
+
+    let eval_candidate = |best: &mut Option<(CandidateSplit, CatWinnerKind)>,
+                          cut_rank: u16,
+                          default_left: bool,
+                          left_sum: HistBin,
+                          left_cnt: u32,
+                          right_sum: HistBin,
+                          right_cnt: u32,
+                          kind: CatWinnerKind| {
+        if left_cnt < eff_min_samples || right_cnt < eff_min_samples {
+            return;
+        }
+        if !left_sum.sum_grad.is_finite()
+            || !left_sum.sum_hess.is_finite()
+            || !right_sum.sum_grad.is_finite()
+            || !right_sum.sum_hess.is_finite()
+        {
+            return;
+        }
+        if left_sum.sum_hess <= 0.0
+            || right_sum.sum_hess <= 0.0
+            || left_sum.sum_hess < growth.min_child_weight
+            || right_sum.sum_hess < growth.min_child_weight
+        {
+            return;
+        }
+
+        let left_weight = compute_leaf_weight_with_bounds(
+            left_sum,
+            left_cnt,
+            &cat_reg,
+            Some(parent_weight),
+            bounds,
+        );
+        let right_weight = compute_leaf_weight_with_bounds(
+            right_sum,
+            right_cnt,
+            &cat_reg,
+            Some(parent_weight),
+            bounds,
+        );
+        if !left_weight.is_finite() || !right_weight.is_finite() {
+            return;
+        }
+
+        let left_gain = leaf_gain_with_bounds(left_sum, &cat_reg, left_weight, bounds);
+        let right_gain = leaf_gain_with_bounds(right_sum, &cat_reg, right_weight, bounds);
+        let gain = left_gain + right_gain - parent_gain;
+        if !gain.is_finite() || gain <= gain_threshold {
+            return;
+        }
+
+        let cand = CandidateSplit {
+            gain,
+            feature,
+            threshold_bin: cut_rank,
+            default_left,
+            left_weight,
+            right_weight,
+            left_sum,
+            right_sum,
+            left_count: left_cnt,
+            right_count: right_cnt,
+        };
+        if best.as_ref().is_none_or(|(b, _)| cand.is_better_than(b)) {
+            *best = Some((cand, kind));
+        }
+    };
+
+    if k_act <= reg.max_cat_to_onehot as usize {
+        // Regime A: Exact one-vs-rest splits with bidirectional missing routing.
+        let entries = workspace.cat_entries.as_slice();
+        for (idx, entry) in entries.iter().enumerate() {
+            let cut_rank = entry.bin_id;
+
+            // Direction 1: `default_left = false` (missing -> Right).
+            if let Some(right_cnt) = parent_count.checked_sub(entry.count) {
+                let right_sum = right_sum_cat_onehot_guarded(
+                    parent_sum,
+                    entry.sum,
+                    entries,
+                    idx,
+                    (miss_cnt > 0).then_some(miss_bin),
+                );
+                eval_candidate(
+                    &mut best,
+                    cut_rank,
+                    false,
+                    entry.sum,
+                    entry.count,
+                    right_sum,
+                    right_cnt,
+                    CatWinnerKind::OneHot(entry.bin_id),
+                );
+            }
+
+            // Direction 2: `default_left = true` (missing -> Left), evaluated iff `miss_cnt > 0`.
+            if miss_cnt > 0 {
+                let left_cnt_dl = entry.count.saturating_add(miss_cnt);
+                if let Some(right_cnt_dl) = parent_count.checked_sub(left_cnt_dl) {
+                    let mut left_sum_dl = entry.sum;
+                    left_sum_dl.add_assign(miss_bin);
+                    let right_sum_dl =
+                        right_sum_cat_onehot_guarded(parent_sum, left_sum_dl, entries, idx, None);
+                    eval_candidate(
+                        &mut best,
+                        cut_rank,
+                        true,
+                        left_sum_dl,
+                        left_cnt_dl,
+                        right_sum_dl,
+                        right_cnt_dl,
+                        CatWinnerKind::OneHot(entry.bin_id),
+                    );
+                }
+            }
+        }
+
+        // Pure missingness branch: `Left = {missing_bin}` (`default_left = true`) vs `Right = {all active}`.
+        if cat_params.allow_missing_branch && miss_cnt > 0 && active_total_cnt > 0 {
+            eval_candidate(
+                &mut best,
+                miss_bin_id,
+                true,
+                miss_bin,
+                miss_cnt,
+                active_total_sum,
+                active_total_cnt,
+                CatWinnerKind::PureMissing,
+            );
+        }
+    } else {
+        // Regime B: Exact Fisher `O(K log K)` sorted prefix scan.
+        workspace.cat_entries.sort_unstable_by(|a, b| {
+            a.ratio
+                .total_cmp(&b.ratio)
+                .then_with(|| a.bin_id.cmp(&b.bin_id))
+        });
+        let entries = workspace.cat_entries.as_slice();
+
+        // Pure missingness branch (`p = 0, default_left = true`): `Left = {missing}` vs `Right = {all active}`.
+        if cat_params.allow_missing_branch && miss_cnt > 0 && active_total_cnt > 0 {
+            eval_candidate(
+                &mut best,
+                0,
+                true,
+                miss_bin,
+                miss_cnt,
+                active_total_sum,
+                active_total_cnt,
+                CatWinnerKind::PureMissing,
+            );
+        }
+
+        let max_thr = cat_params.max_cat_threshold as usize;
+        let scan_all = k_act - 1 <= max_thr;
+        let left_cuts = max_thr / 2;
+        let right_cuts = max_thr - left_cuts;
+
+        let mut prefix_sum = HistBin::zero();
+        let mut prefix_cnt = 0u32;
+
+        for p in 1..k_act {
+            let e = entries[p - 1];
+            prefix_sum.add_assign(e.sum);
+            prefix_cnt = prefix_cnt.saturating_add(e.count);
+
+            if !scan_all && p > left_cuts && p < k_act - right_cuts {
+                continue;
+            }
+
+            let cut_rank = p as u16;
+
+            // Direction 1: `default_left = false` (missing -> Right).
+            if let Some(right_cnt) = parent_count.checked_sub(prefix_cnt) {
+                let right_sum = right_sum_cat_fisher_guarded(
+                    parent_sum,
+                    prefix_sum,
+                    entries,
+                    p,
+                    (miss_cnt > 0).then_some(miss_bin),
+                );
+                eval_candidate(
+                    &mut best,
+                    cut_rank,
+                    false,
+                    prefix_sum,
+                    prefix_cnt,
+                    right_sum,
+                    right_cnt,
+                    CatWinnerKind::FisherPrefix(p),
+                );
+            }
+
+            // Direction 2: `default_left = true` (missing -> Left), evaluated iff `miss_cnt > 0`.
+            if miss_cnt > 0 {
+                let left_cnt_dl = prefix_cnt.saturating_add(miss_cnt);
+                if let Some(right_cnt_dl) = parent_count.checked_sub(left_cnt_dl) {
+                    let mut left_sum_dl = prefix_sum;
+                    left_sum_dl.add_assign(miss_bin);
+                    let right_sum_dl =
+                        right_sum_cat_fisher_guarded(parent_sum, left_sum_dl, entries, p, None);
+                    eval_candidate(
+                        &mut best,
+                        cut_rank,
+                        true,
+                        left_sum_dl,
+                        left_cnt_dl,
+                        right_sum_dl,
+                        right_cnt_dl,
+                        CatWinnerKind::FisherPrefix(p),
+                    );
+                }
+            }
+        }
+    }
+
+    let Some((winner, kind)) = best else {
+        return Ok(None);
+    };
+
+    match kind {
+        CatWinnerKind::OneHot(bin_id) => {
+            workspace.cat_left_bins.push(bin_id);
+        }
+        CatWinnerKind::PureMissing => {}
+        CatWinnerKind::FisherPrefix(p) => {
+            for entry in &workspace.cat_entries[..p] {
+                workspace.cat_left_bins.push(entry.bin_id);
+            }
+            workspace.cat_left_bins.sort_unstable();
+        }
+    }
+
+    fill_quantized_categorical_bitset(
+        &workspace.cat_left_bins,
+        k_non_missing as u16,
+        &mut workspace.quant_left_bitset,
+    );
+
+    Ok(Some(winner))
+}
+
+/// Returns `true` iff bit `idx` is set inside packed `u64` bitset `words`.
+#[inline]
+fn bitset_contains(words: &[u64], idx: usize) -> bool {
+    let w = idx >> 6;
+    words
+        .get(w)
+        .is_some_and(|&word| ((word >> (idx & 63)) & 1) != 0)
+}
+
+/// Populates `out_words` with a packed `u64` bitset over `0..num_non_missing_bins` setting bit
+/// `b` to `1` for every `b` in `left_bins` (`b < num_non_missing_bins`).
+///
+/// Performs zero heap allocations when `out_words.capacity() >= num_non_missing_bins.div_ceil(64)`.
+pub fn fill_quantized_categorical_bitset(
+    left_bins: &[u16],
+    num_non_missing_bins: u16,
+    out_words: &mut Vec<u64>,
+) {
+    let n = usize::from(num_non_missing_bins);
+    let words = n.div_ceil(64).max(1);
+    out_words.clear();
+    out_words.resize(words, 0u64);
+    for &b in left_bins {
+        let idx = usize::from(b);
+        if idx < n {
+            out_words[idx >> 6] |= 1u64 << (idx & 63);
+        }
+    }
+}
+
+/// Populates `out_words` with a packed `u64` bitset over `0..num_bins` combining `left_bins`
+/// and optional `missing_bin` routing (`default_left`), suitable for `O(1)` quantized OOB /
+/// incremental validation traversal.
+///
+/// Performs zero heap allocations when `out_words.capacity() >= num_bins.div_ceil(64)`.
+pub fn fill_quantized_categorical_bitset_with_missing(
+    left_bins: &[u16],
+    missing_bin: Option<u16>,
+    default_left: bool,
+    num_bins: u16,
+    out_words: &mut Vec<u64>,
+) {
+    let n = usize::from(num_bins);
+    let words = n.div_ceil(64).max(1);
+    out_words.clear();
+    out_words.resize(words, 0u64);
+    for &b in left_bins {
+        let idx = usize::from(b);
+        if idx < n {
+            out_words[idx >> 6] |= 1u64 << (idx & 63);
+        }
+    }
+    if let Some(mb) = missing_bin {
+        let idx = usize::from(mb);
+        if idx < n {
+            let bit = 1u64 << (idx & 63);
+            if default_left {
+                out_words[idx >> 6] |= bit;
+            } else {
+                out_words[idx >> 6] &= !bit;
+            }
+        }
+    }
+}
+
+/// Encodes a quantized categorical split (`quant_left_bitset` + `default_left`) into
+/// complement-aware raw-category `u64` bitset words appended to `out_cat_bitsets`, returning
+/// `(cat_bitset_offset, cat_bitset_words)` for [`arborsum_core::tree::TreeNode::categorical_split`].
+///
+/// # Complement-Aware Bit-Identical Alignment Contract
+/// Let `k = bin_to_category.len()` be the number of mapped non-missing bins (`0..k`), where bit
+/// `b` of `quant_left_bitset` is `1` iff non-missing bin `b` routes LEFT:
+/// - When `default_left == false`: allocates `num_words` zero-initialized words (`0` => Right)
+///   and sets bit `bin_to_category[b]` to `1` (Left) for every `b` with `is_left(b) == true`.
+/// - When `default_left == true`: allocates `num_words` all-ones words (`u64::MAX` => Left) and
+///   clears bit `bin_to_category[b]` to `0` (Right) for every `b` with `is_left(b) == false`.
+///
+/// Guarantees 100% bit-identical routing between quantized `CategoricalBinMapper::lookup` +
+/// `SplitDecision` and raw-float `FlatTree::predict_row_f64` across mapped, inactive, rare-folded,
+/// unseen (in-range and out-of-range), negative, and `NaN` inputs.
+pub fn encode_raw_categorical_bitset(
+    bin_to_category: &[u32],
+    quant_left_bitset: &[u64],
+    default_left: bool,
+    out_cat_bitsets: &mut Vec<u64>,
+) -> Result<(u32, u16)> {
+    const CTX: &str = "encode_raw_categorical_bitset";
+
+    let mut max_cat = 0u32;
+    if !default_left {
+        for (b, &cat_id) in bin_to_category.iter().enumerate() {
+            if bitset_contains(quant_left_bitset, b) && cat_id > max_cat {
+                max_cat = cat_id;
+            }
+        }
+    } else {
+        for (b, &cat_id) in bin_to_category.iter().enumerate() {
+            if !bitset_contains(quant_left_bitset, b) && cat_id > max_cat {
+                max_cat = cat_id;
+            }
+        }
+    }
+
+    if max_cat > MAX_RAW_CAT_BITSET_ID {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!(
+                "raw category ID {max_cat} exceeds maximum FlatTree bitset category ID {MAX_RAW_CAT_BITSET_ID}"
+            ),
+        });
+    }
+
+    let num_words = ((max_cat as usize) >> 6) + 1;
+    let num_words_u16 = u16::try_from(num_words).map_err(|_| ArborError::InvalidData {
+        context: CTX,
+        reason: format!("categorical bitset word count {num_words} exceeds u16::MAX"),
+    })?;
+
+    let start = out_cat_bitsets.len();
+    let offset = u32::try_from(start).map_err(|_| ArborError::InvalidData {
+        context: CTX,
+        reason: format!("cat_bitsets offset {start} exceeds u32::MAX"),
+    })?;
+    let end = start
+        .checked_add(num_words)
+        .filter(|&e| u32::try_from(e).is_ok())
+        .ok_or_else(|| ArborError::InvalidData {
+            context: CTX,
+            reason: format!("cat_bitsets end ({start} + {num_words}) exceeds u32::MAX"),
+        })?;
+
+    let fill_word = if default_left { u64::MAX } else { 0u64 };
+    out_cat_bitsets.resize(end, fill_word);
+    let slice = &mut out_cat_bitsets[start..end];
+
+    if !default_left {
+        for (b, &cat_id) in bin_to_category.iter().enumerate() {
+            if bitset_contains(quant_left_bitset, b) {
+                slice[(cat_id >> 6) as usize] |= 1u64 << (cat_id & 63);
+            }
+        }
+    } else {
+        for (b, &cat_id) in bin_to_category.iter().enumerate() {
+            if !bitset_contains(quant_left_bitset, b) {
+                slice[(cat_id >> 6) as usize] &= !(1u64 << (cat_id & 63));
+            }
+        }
+    }
+
+    Ok((offset, num_words_u16))
+}
+
+/// Zero-allocation flat packed-`u64` feature interaction constraint tracker.
+///
+/// Precomputes for each feature `f` its group union bitmask `U(f) = {f} U union_{G: f in G} G`
+/// across `words_per_mask = n_features.div_ceil(64)` words, and maintains per-node allowed masks
+/// `Allowed(child) = Allowed(parent) & U(split_feature)` inside a flat pre-allocated buffer so
+/// every root-to-leaf path guarantees all co-occurring feature pairs share a common constraint
+/// group with zero per-split heap allocations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InteractionTracker {
+    active: bool,
+    n_features: usize,
+    max_nodes: usize,
+    words_per_mask: usize,
+    last_word_mask: u64,
+    feature_union_masks: Vec<u64>,
+    node_allowed_masks: Vec<u64>,
+}
+
+impl InteractionTracker {
+    /// Creates an inactive (unconstrained) tracker that allows all features `0..n_features`
+    /// with zero allocated memory.
+    #[inline]
+    pub fn unconstrained(n_features: usize) -> Self {
+        Self {
+            active: false,
+            n_features,
+            max_nodes: 0,
+            words_per_mask: 0,
+            last_word_mask: 0,
+            feature_union_masks: Vec::new(),
+            node_allowed_masks: Vec::new(),
+        }
+    }
+
+    /// Constructs and validates an active packed-`u64` [`InteractionTracker`] for `n_features`
+    /// features and up to `max_nodes` tree-build nodes.
+    ///
+    /// - Rejects `n_features == 0` or `max_nodes == 0` with [`ArborError::InvalidData`].
+    /// - Rejects any empty group (`group.is_empty()`) or out-of-bounds feature index
+    ///   (`feat >= n_features`) with [`ArborError::InvalidConfig`].
+    /// - Any feature not mentioned in `groups` is implicitly placed in its own singleton group
+    ///   `{f}` (cannot interact with any other feature).
+    pub fn try_new(n_features: usize, max_nodes: usize, groups: &[Vec<usize>]) -> Result<Self> {
+        const CTX: &str = "InteractionTracker::try_new";
+        if n_features == 0 {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: "n_features must be >= 1, got 0".to_string(),
+            });
+        }
+        if max_nodes == 0 {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: "max_nodes must be >= 1, got 0".to_string(),
+            });
+        }
+        for (g_idx, group) in groups.iter().enumerate() {
+            if group.is_empty() {
+                return Err(ArborError::InvalidConfig {
+                    field: "interaction_constraints",
+                    reason: format!("interaction constraint group {g_idx} must not be empty"),
+                });
+            }
+            for &feat in group {
+                if feat >= n_features {
+                    return Err(ArborError::InvalidConfig {
+                        field: "interaction_constraints",
+                        reason: format!(
+                            "feature index {feat} in group {g_idx} out of bounds for n_features={n_features}"
+                        ),
+                    });
+                }
+            }
+        }
+
+        let words_per_mask = n_features.div_ceil(64);
+        let feat_table_len =
+            n_features
+                .checked_mul(words_per_mask)
+                .ok_or_else(|| ArborError::InvalidData {
+                    context: CTX,
+                    reason: "feature_union_masks size overflow".to_string(),
+                })?;
+        let node_table_len =
+            max_nodes
+                .checked_mul(words_per_mask)
+                .ok_or_else(|| ArborError::InvalidData {
+                    context: CTX,
+                    reason: "node_allowed_masks size overflow".to_string(),
+                })?;
+
+        let rem_bits = n_features & 63;
+        let last_word_mask = if rem_bits == 0 {
+            u64::MAX
+        } else {
+            (1u64 << rem_bits) - 1
+        };
+
+        let mut feature_union_masks = vec![0u64; feat_table_len];
+        let mut node_allowed_masks = vec![0u64; node_table_len];
+
+        // Every feature is always allowed to interact with itself (implicit singleton `{f}`).
+        for f in 0..n_features {
+            feature_union_masks[f * words_per_mask + (f >> 6)] |= 1u64 << (f & 63);
+        }
+
+        // Reuse `node_allowed_masks[0..words_per_mask]` as zero-extra-allocation scratch per group.
+        for group in groups {
+            let group_mask = &mut node_allowed_masks[..words_per_mask];
+            group_mask.fill(0);
+            for &feat in group {
+                group_mask[feat >> 6] |= 1u64 << (feat & 63);
+            }
+            for &feat in group {
+                let dst =
+                    &mut feature_union_masks[feat * words_per_mask..(feat + 1) * words_per_mask];
+                for (d, &m) in dst.iter_mut().zip(group_mask.iter()) {
+                    *d |= m;
+                }
+            }
+        }
+
+        let mut tracker = Self {
+            active: true,
+            n_features,
+            max_nodes,
+            words_per_mask,
+            last_word_mask,
+            feature_union_masks,
+            node_allowed_masks,
+        };
+        tracker.reset_tree();
+        Ok(tracker)
+    }
+
+    /// Resets root node `0`'s allowed mask to all valid features `0..n_features` (`0` allocations).
+    #[inline]
+    pub fn reset_tree(&mut self) {
+        if !self.active {
+            return;
+        }
+        let w = self.words_per_mask;
+        let root = &mut self.node_allowed_masks[..w];
+        root.fill(u64::MAX);
+        root[w - 1] &= self.last_word_mask;
+    }
+
+    /// Returns `true` when interaction constraints are active.
+    #[inline]
+    pub const fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Number of logical features covered by this tracker.
+    #[inline]
+    pub const fn n_features(&self) -> usize {
+        self.n_features
+    }
+
+    /// Maximum node capacity pre-allocated in this tracker (`0` when inactive).
+    #[inline]
+    pub const fn max_nodes(&self) -> usize {
+        self.max_nodes
+    }
+
+    /// Number of `u64` words per feature bitmask (`n_features.div_ceil(64)` when active, `0` when inactive).
+    #[inline]
+    pub const fn words_per_mask(&self) -> usize {
+        self.words_per_mask
+    }
+
+    /// `O(1)` bit test returning `true` iff `feature` is permitted to split at `node_id`.
+    #[inline]
+    pub fn is_feature_allowed(&self, node_id: usize, feature: usize) -> bool {
+        if feature >= self.n_features {
+            return false;
+        }
+        if !self.active {
+            return true;
+        }
+        if node_id >= self.max_nodes {
+            return false;
+        }
+        let word = self.node_allowed_masks[node_id * self.words_per_mask + (feature >> 6)];
+        ((word >> (feature & 63)) & 1) != 0
+    }
+
+    /// Returns the packed `u64` allowed feature bitmask for `node_id` (or `None` if inactive/OOB).
+    #[inline]
+    pub fn node_allowed_mask(&self, node_id: usize) -> Option<&[u64]> {
+        if !self.active || node_id >= self.max_nodes {
+            return None;
+        }
+        let start = node_id * self.words_per_mask;
+        Some(&self.node_allowed_masks[start..start + self.words_per_mask])
+    }
+
+    /// Returns the precomputed packed `u64` group-union bitmask `U(feature)` (or `None` if inactive/OOB).
+    #[inline]
+    pub fn feature_union_mask(&self, feature: usize) -> Option<&[u64]> {
+        if !self.active || feature >= self.n_features {
+            return None;
+        }
+        let start = feature * self.words_per_mask;
+        Some(&self.feature_union_masks[start..start + self.words_per_mask])
+    }
+
+    /// Propagates `Allowed(child) = Allowed(parent_id) & U(split_feature)` to both `left_id` and
+    /// `right_id` with zero heap allocations.
+    ///
+    /// Rejects out-of-bounds node/feature indices or splitting on a feature forbidden at
+    /// `parent_id` with [`ArborError::InvalidData`].
+    pub fn propagate_split(
+        &mut self,
+        parent_id: usize,
+        split_feature: usize,
+        left_id: usize,
+        right_id: usize,
+    ) -> Result<()> {
+        const CTX: &str = "InteractionTracker::propagate_split";
+        if !self.active {
+            if split_feature >= self.n_features {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "split_feature {split_feature} out of bounds for n_features={}",
+                        self.n_features
+                    ),
+                });
+            }
+            return Ok(());
+        }
+        if split_feature >= self.n_features {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "split_feature {split_feature} out of bounds for n_features={}",
+                    self.n_features
+                ),
+            });
+        }
+        if parent_id >= self.max_nodes || left_id >= self.max_nodes || right_id >= self.max_nodes {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "node IDs (parent={parent_id}, left={left_id}, right={right_id}) out of bounds for max_nodes={}",
+                    self.max_nodes
+                ),
+            });
+        }
+        if !self.is_feature_allowed(parent_id, split_feature) {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "feature {split_feature} is forbidden by interaction constraints at node {parent_id}"
+                ),
+            });
+        }
+
+        let w = self.words_per_mask;
+        let p_off = parent_id * w;
+        let f_off = split_feature * w;
+        let l_off = left_id * w;
+        let r_off = right_id * w;
+        for idx in 0..w {
+            let child_word =
+                self.node_allowed_masks[p_off + idx] & self.feature_union_masks[f_off + idx];
+            self.node_allowed_masks[l_off + idx] = child_word;
+            self.node_allowed_masks[r_off + idx] = child_word;
+        }
+        Ok(())
+    }
+
+    /// Copies every feature in `candidates` that is allowed at `node_id` into `out` (clearing
+    /// `out` first; zero heap allocations when `out.capacity() >= candidates.len()`).
+    #[inline]
+    pub fn filter_allowed_features(
+        &self,
+        node_id: usize,
+        candidates: &[usize],
+        out: &mut Vec<usize>,
+    ) {
+        out.clear();
+        for &feat in candidates {
+            if self.is_feature_allowed(node_id, feat) {
+                out.push(feat);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1002,5 +2430,2186 @@ mod tests {
                 reference = Some(winner);
             }
         }
+    }
+
+    fn categorical_meta(cardinality: u32, num_bins: u16, has_missing: bool) -> FeatureColumnMeta {
+        FeatureColumnMeta {
+            kind: FeatureKind::Categorical { cardinality },
+            num_bins,
+            default_bin: 0,
+            most_freq_bin: 0,
+            missing_bin: if has_missing {
+                Some(num_bins - 1)
+            } else {
+                None
+            },
+            has_missing,
+            is_trivial: num_bins == 1,
+            sparse_rate: 0.5,
+        }
+    }
+
+    /// Brute-force subset oracle enumerating ALL non-empty bipartitions of `active_bins` (plus
+    /// optional `miss_bin`) for unconstrained Fisher optimality verification.
+    #[allow(clippy::too_many_arguments)]
+    fn brute_force_best_categorical_gain(
+        hist: &[HistBin],
+        counts: &[u32],
+        k_non_missing: usize,
+        miss: Option<(HistBin, u32)>,
+        parent_sum: HistBin,
+        parent_count: u32,
+        growth: &TreeGrowthConfig,
+        reg: &RegularizationConfig,
+        min_data_per_group: u32,
+        one_hot_only: bool,
+    ) -> Option<f64> {
+        let active: Vec<usize> = (0..k_non_missing).filter(|&b| counts[b] > 0).collect();
+        let k = active.len();
+        if k == 0 {
+            return None;
+        }
+        let eff_min = growth.min_child_samples.max(min_data_per_group);
+        let cat_reg = RegularizationConfig {
+            reg_lambda: reg.reg_lambda + reg.cat_l2,
+            ..*reg
+        };
+        let parent_w = compute_leaf_weight(parent_sum, parent_count, &cat_reg, None);
+        let parent_gain = leaf_gain(parent_sum, &cat_reg, parent_w);
+        let gain_threshold = growth
+            .min_split_gain
+            .max(64.0 * f64::EPSILON * parent_gain.abs());
+
+        let has_miss_rows = miss.is_some_and(|(_, c)| c > 0);
+        let (miss_sum, miss_cnt) = miss.unwrap_or((HistBin::zero(), 0));
+
+        let mut best_gain: Option<f64> = None;
+        let mut eval = |left_sum: HistBin, left_cnt: u32, right_sum: HistBin, right_cnt: u32| {
+            if left_cnt < eff_min
+                || right_cnt < eff_min
+                || left_sum.sum_hess <= 0.0
+                || right_sum.sum_hess <= 0.0
+                || left_sum.sum_hess < growth.min_child_weight
+                || right_sum.sum_hess < growth.min_child_weight
+            {
+                return;
+            }
+            let lw = compute_leaf_weight(left_sum, left_cnt, &cat_reg, Some(parent_w));
+            let rw = compute_leaf_weight(right_sum, right_cnt, &cat_reg, Some(parent_w));
+            let g = leaf_gain(left_sum, &cat_reg, lw) + leaf_gain(right_sum, &cat_reg, rw)
+                - parent_gain;
+            if g.is_finite() && g > gain_threshold && best_gain.is_none_or(|b| g > b) {
+                best_gain = Some(g);
+            }
+        };
+
+        if one_hot_only {
+            for &b in &active {
+                let mut r_sum = HistBin::zero();
+                let mut r_cnt = 0u32;
+                for &o in &active {
+                    if o != b {
+                        r_sum.add_assign(hist[o]);
+                        r_cnt += counts[o];
+                    }
+                }
+                if has_miss_rows {
+                    let mut r_with_m = r_sum;
+                    r_with_m.add_assign(miss_sum);
+                    eval(hist[b], counts[b], r_with_m, r_cnt + miss_cnt);
+
+                    let mut l_with_m = hist[b];
+                    l_with_m.add_assign(miss_sum);
+                    eval(l_with_m, counts[b] + miss_cnt, r_sum, r_cnt);
+                } else {
+                    eval(hist[b], counts[b], r_sum, r_cnt);
+                }
+            }
+            if has_miss_rows {
+                let mut act_sum = HistBin::zero();
+                let mut act_cnt = 0u32;
+                for &b in &active {
+                    act_sum.add_assign(hist[b]);
+                    act_cnt += counts[b];
+                }
+                eval(miss_sum, miss_cnt, act_sum, act_cnt);
+            }
+            return best_gain;
+        }
+
+        // Exhaustive subset enumeration over all 2^(k + has_miss) - 2 bipartitions.
+        let total_items = k + usize::from(has_miss_rows);
+        let max_mask = 1u32 << (total_items - 1);
+        for mask in 1..max_mask {
+            let mut l_sum = HistBin::zero();
+            let mut l_cnt = 0u32;
+            let mut r_sum = HistBin::zero();
+            let mut r_cnt = 0u32;
+            for (bit, &b) in active.iter().enumerate() {
+                if ((mask >> bit) & 1) != 0 {
+                    l_sum.add_assign(hist[b]);
+                    l_cnt += counts[b];
+                } else {
+                    r_sum.add_assign(hist[b]);
+                    r_cnt += counts[b];
+                }
+            }
+            if has_miss_rows {
+                if ((mask >> k) & 1) != 0 {
+                    l_sum.add_assign(miss_sum);
+                    l_cnt += miss_cnt;
+                } else {
+                    r_sum.add_assign(miss_sum);
+                    r_cnt += miss_cnt;
+                }
+            }
+            eval(l_sum, l_cnt, r_sum, r_cnt);
+        }
+        best_gain
+    }
+
+    // M5-T08: Exact Fisher O(K log K) categorical split parity vs exhaustive 2^(K-1)-1 / 2^K-1
+    // subset enumeration across K in {2, 3, 4, 5, 8, 12}, missing payloads, cat_l2 >= 0,
+    // both one-hot and sorted regimes, cancellation guard, and zero workspace reallocations.
+    #[test]
+    fn m5_t08_fisher_categorical_exact_bruteforce_oracle_parity() {
+        use arborsum_core::rng::SplitMix64;
+
+        let mut rng = SplitMix64::new(0x5EED_F15E_0000_0008);
+        let next_f64 = |r: &mut SplitMix64| -> f64 {
+            let bits = r.next_u64() >> 11;
+            (bits as f64) * (1.0 / ((1u64 << 53) as f64))
+        };
+
+        let growth = permissive_growth(1, 0.0);
+        let mut ws = SplitWorkspace::with_max_bins(64);
+        let initial_cap = ws.cat_entries_capacity();
+        let initial_ptr = ws.cat_entries.as_ptr();
+
+        for &k in &[2usize, 3, 4, 5, 8, 12] {
+            for &has_missing in &[false, true] {
+                for &cat_l2 in &[0.0_f64, 2.5, 10.0] {
+                    for trial in 0..4 {
+                        let nb = k + usize::from(has_missing);
+                        let meta = categorical_meta((k + 4) as u32, nb as u16, has_missing);
+                        let mut hist = vec![HistBin::zero(); nb];
+                        let mut counts = vec![0u32; nb];
+                        let mut parent_sum = HistBin::zero();
+                        let mut parent_cnt = 0u32;
+
+                        for b in 0..nb {
+                            let c = 2 + ((rng.next_u64() % 18) as u32);
+                            let h = (c as f64) * (0.2 + 2.0 * next_f64(&mut rng));
+                            let g = if trial == 3 && b == 1 {
+                                // Inject an exact Fisher ratio tie with bin 0.
+                                (hist[0].sum_grad / hist[0].sum_hess) * h
+                            } else {
+                                (next_f64(&mut rng) * 2.0 - 1.0) * 5.0 * h
+                            };
+                            hist[b] = HistBin {
+                                sum_grad: g,
+                                sum_hess: h,
+                            };
+                            counts[b] = c;
+                            parent_sum.add_assign(hist[b]);
+                            parent_cnt += c;
+                        }
+
+                        // (a) Fisher sorted regime (`max_cat_to_onehot = 1`): exact global 2^K parity.
+                        let reg_fisher = RegularizationConfig {
+                            reg_alpha: 0.0,
+                            reg_lambda: if trial % 2 == 0 { 0.0 } else { 1.0 },
+                            cat_l2,
+                            cat_smooth: 0.0,
+                            max_cat_to_onehot: 1,
+                            ..RegularizationConfig::default()
+                        };
+                        let params = CategoricalSplitParams::new(1, 64);
+                        let pw = compute_leaf_weight(parent_sum, parent_cnt, &reg_fisher, None);
+
+                        let got = evaluate_categorical_feature_split(
+                            0,
+                            &meta,
+                            &hist,
+                            &counts,
+                            parent_sum,
+                            parent_cnt,
+                            pw,
+                            &growth,
+                            &reg_fisher,
+                            params,
+                            0,
+                            MonotoneBounds::UNCONSTRAINED,
+                            &mut ws,
+                        )
+                        .unwrap();
+
+                        let miss_opt = has_missing.then_some((hist[nb - 1], counts[nb - 1]));
+                        let oracle = brute_force_best_categorical_gain(
+                            &hist,
+                            &counts,
+                            k,
+                            miss_opt,
+                            parent_sum,
+                            parent_cnt,
+                            &growth,
+                            &reg_fisher,
+                            1,
+                            false,
+                        );
+
+                        match (got, oracle) {
+                            (Some(split), Some(expected_gain)) => {
+                                assert!(
+                                    (split.gain - expected_gain).abs()
+                                        < 1e-11 * expected_gain.abs().max(1.0),
+                                    "Fisher mismatch for K={k}, has_missing={has_missing}, cat_l2={cat_l2}, trial={trial}: got={}, oracle={expected_gain}",
+                                    split.gain
+                                );
+                                // Verify workspace left_bins + default_left exactly reconstruct left/right sums and counts.
+                                let mut recon_l_sum = HistBin::zero();
+                                let mut recon_l_cnt = 0u32;
+                                let mut prev_b: Option<u16> = None;
+                                for &b in ws.cat_left_bins() {
+                                    if let Some(pb) = prev_b {
+                                        assert!(pb < b, "cat_left_bins must be strictly ascending");
+                                    }
+                                    prev_b = Some(b);
+                                    assert!(bitset_contains(
+                                        ws.quant_left_bitset(),
+                                        usize::from(b)
+                                    ));
+                                    recon_l_sum.add_assign(hist[usize::from(b)]);
+                                    recon_l_cnt += counts[usize::from(b)];
+                                }
+                                if has_missing && split.default_left {
+                                    recon_l_sum.add_assign(hist[nb - 1]);
+                                    recon_l_cnt += counts[nb - 1];
+                                }
+                                assert_eq!(recon_l_cnt, split.left_count);
+                                assert_eq!(parent_cnt - recon_l_cnt, split.right_count);
+                                assert!(
+                                    (recon_l_sum.sum_grad - split.left_sum.sum_grad).abs() < 1e-11
+                                );
+                                assert!(
+                                    (recon_l_sum.sum_hess - split.left_sum.sum_hess).abs() < 1e-11
+                                );
+                            }
+                            (None, None) => {}
+                            (g, o) => panic!(
+                                "Fisher Some/None mismatch for K={k}, has_missing={has_missing}, cat_l2={cat_l2}: got={g:?}, oracle={o:?}"
+                            ),
+                        }
+
+                        // (b) One-hot regime (`max_cat_to_onehot = 4`) for K <= 4.
+                        if k <= 4 {
+                            let reg_oh = RegularizationConfig {
+                                max_cat_to_onehot: 4,
+                                ..reg_fisher
+                            };
+                            let got_oh = evaluate_categorical_feature_split(
+                                0,
+                                &meta,
+                                &hist,
+                                &counts,
+                                parent_sum,
+                                parent_cnt,
+                                pw,
+                                &growth,
+                                &reg_oh,
+                                params,
+                                0,
+                                MonotoneBounds::UNCONSTRAINED,
+                                &mut ws,
+                            )
+                            .unwrap();
+                            let oracle_oh = brute_force_best_categorical_gain(
+                                &hist, &counts, k, miss_opt, parent_sum, parent_cnt, &growth,
+                                &reg_oh, 1, true,
+                            );
+                            match (got_oh, oracle_oh) {
+                                (Some(s), Some(exp)) => {
+                                    assert!(
+                                        (s.gain - exp).abs() < 1e-11 * exp.abs().max(1.0),
+                                        "One-hot mismatch for K={k}: got={}, oracle={exp}",
+                                        s.gain
+                                    );
+                                    assert!(ws.cat_left_bins().len() <= 1);
+                                    // For K in {2, 3}, one-hot MUST equal full 2^K optimum.
+                                    if k <= 3
+                                        && let Some(full_opt) = oracle
+                                    {
+                                        assert!(
+                                            (s.gain - full_opt).abs()
+                                                < 1e-11 * full_opt.abs().max(1.0)
+                                        );
+                                    }
+                                }
+                                (None, None) => {}
+                                (g, o) => {
+                                    panic!("One-hot Some/None mismatch: got={g:?}, oracle={o:?}")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Planted K=4 2-vs-2 split: max_cat_to_onehot=4 picks 1-vs-3, max_cat_to_onehot=3 uses Fisher
+        // and recovers the exact optimal 2-vs-2 split {0, 2} vs {1, 3}.
+        let meta4 = categorical_meta(4, 4, false);
+        let hist4 = [
+            HistBin {
+                sum_grad: -100.0,
+                sum_hess: 10.0,
+            },
+            HistBin {
+                sum_grad: 100.0,
+                sum_hess: 10.0,
+            },
+            HistBin {
+                sum_grad: -100.0,
+                sum_hess: 10.0,
+            },
+            HistBin {
+                sum_grad: 100.0,
+                sum_hess: 10.0,
+            },
+        ];
+        let cnt4 = [10u32; 4];
+        let p4 = HistBin {
+            sum_grad: 0.0,
+            sum_hess: 40.0,
+        };
+        let reg_oh4 = RegularizationConfig {
+            cat_l2: 0.0,
+            cat_smooth: 0.0,
+            max_cat_to_onehot: 4,
+            ..RegularizationConfig::default()
+        };
+        let split_oh4 = evaluate_categorical_feature_split(
+            0,
+            &meta4,
+            &hist4,
+            &cnt4,
+            p4,
+            40,
+            0.0,
+            &growth,
+            &reg_oh4,
+            CategoricalSplitParams::default(),
+            0,
+            MonotoneBounds::UNCONSTRAINED,
+            &mut ws,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ws.cat_left_bins().len(), 1);
+
+        let reg_fisher4 = RegularizationConfig {
+            max_cat_to_onehot: 3,
+            ..reg_oh4
+        };
+        let split_f4 = evaluate_categorical_feature_split(
+            0,
+            &meta4,
+            &hist4,
+            &cnt4,
+            p4,
+            40,
+            0.0,
+            &growth,
+            &reg_fisher4,
+            CategoricalSplitParams::default(),
+            0,
+            MonotoneBounds::UNCONSTRAINED,
+            &mut ws,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ws.cat_left_bins(), &[0, 2]);
+        assert!((split_f4.gain - 4000.0).abs() < 1e-11);
+        assert!(split_f4.gain > split_oh4.gain * 2.5);
+
+        // Cancellation guard test: extreme 1e12 weight in bin 0 vs 1.0 weight in bins 1..3.
+        let meta_cancel = categorical_meta(4, 4, false);
+        let hist_cancel = [
+            HistBin {
+                sum_grad: -1e12,
+                sum_hess: 1e12,
+            },
+            HistBin {
+                sum_grad: 1.0,
+                sum_hess: 1.0,
+            },
+            HistBin {
+                sum_grad: 2.0,
+                sum_hess: 1.0,
+            },
+            HistBin {
+                sum_grad: 3.0,
+                sum_hess: 1.0,
+            },
+        ];
+        let p_cancel = HistBin {
+            sum_grad: -1e12 + 6.0,
+            sum_hess: 1e12 + 3.0,
+        };
+        let pw_cancel = compute_leaf_weight(p_cancel, 40, &reg_fisher4, None);
+        let s_cancel = evaluate_categorical_feature_split(
+            0,
+            &meta_cancel,
+            &hist_cancel,
+            &cnt4,
+            p_cancel,
+            40,
+            pw_cancel,
+            &growth,
+            &reg_fisher4,
+            CategoricalSplitParams::default(),
+            0,
+            MonotoneBounds::UNCONSTRAINED,
+            &mut ws,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ws.cat_left_bins(), &[0]);
+        assert!((s_cancel.right_sum.sum_grad - 6.0).abs() < 1e-12);
+        assert!((s_cancel.right_sum.sum_hess - 3.0).abs() < 1e-12);
+
+        // Zero workspace reallocation invariant across all trials.
+        assert_eq!(ws.cat_entries_capacity(), initial_cap);
+        assert_eq!(ws.cat_entries.as_ptr(), initial_ptr);
+    }
+
+    // M5-T09: Categorical regularization (`cat_smooth`, `cat_l2`, `min_data_per_group`,
+    // `max_cat_threshold`), bidirectional `missing_bin` routing, `allow_missing_branch`,
+    // multi-thread total-order tie-breaking, and strict invalid-input rejection.
+    #[test]
+    fn m5_t09_categorical_regularization_missing_routing_and_tie_breaking() {
+        let mut ws = SplitWorkspace::with_max_bins(64);
+        let growth1 = permissive_growth(1, 0.0);
+
+        // (a) `cat_smooth` suppresses a 1-sample extreme-ratio outlier bin.
+        // Bin 0: 1 noisy outlier (g = -10.0, h = 0.1 -> raw ratio = -100.0, smoothed(100) = -0.1)
+        // Bin 1: 50 clean negative-grad samples (g = -100.0, h = 50.0 -> raw ratio = -2.0, smoothed(100) = -0.667)
+        // Bin 2: 50 clean positive-grad samples (g = +100.0, h = 50.0 -> raw ratio = +2.0, smoothed(100) = +0.667)
+        // Bin 3: 50 clean positive-grad samples (g = +110.0, h = 50.0 -> raw ratio = +2.2, smoothed(100) = +0.733)
+        // Bin 4: 50 neutral samples (g = 0.0, h = 50.0 -> ratio = 0.0)
+        // Under cat_smooth=0, sorted order is [0 (-100), 1 (-2), 4 (0), 2 (+2), 3 (+2.2)] => bin 0 grouped with bin 1.
+        // Under cat_smooth=100, sorted order is [1 (-0.667), 0 (-0.1), 4 (0), 2 (+0.667), 3 (+0.733)] => bin 1 isolated first!
+        let meta5 = categorical_meta(5, 5, false);
+        let hist_sm = [
+            HistBin {
+                sum_grad: -10.0,
+                sum_hess: 0.1,
+            },
+            HistBin {
+                sum_grad: -100.0,
+                sum_hess: 50.0,
+            },
+            HistBin {
+                sum_grad: 100.0,
+                sum_hess: 50.0,
+            },
+            HistBin {
+                sum_grad: 110.0,
+                sum_hess: 50.0,
+            },
+            HistBin {
+                sum_grad: 0.0,
+                sum_hess: 50.0,
+            },
+        ];
+        let cnt_sm = [1u32, 50, 50, 50, 50];
+        let p_sm = HistBin {
+            sum_grad: 100.0,
+            sum_hess: 200.1,
+        };
+        let reg_no_smooth = RegularizationConfig {
+            cat_l2: 0.0,
+            cat_smooth: 0.0,
+            max_cat_to_onehot: 1,
+            ..RegularizationConfig::default()
+        };
+        let pw_sm = compute_leaf_weight(p_sm, 201, &reg_no_smooth, None);
+        // Require max_cat_threshold=2 so only cut p=1 and p=4 are evaluated, highlighting ordering.
+        let s_no_sm = evaluate_categorical_feature_split(
+            0,
+            &meta5,
+            &hist_sm,
+            &cnt_sm,
+            p_sm,
+            201,
+            pw_sm,
+            &permissive_growth(10, 0.0),
+            &reg_no_smooth,
+            CategoricalSplitParams::new(10, 2),
+            0,
+            MonotoneBounds::UNCONSTRAINED,
+            &mut ws,
+        )
+        .unwrap()
+        .unwrap();
+        // With cat_smooth=0, p=1 has count 1 < 10 (rejected!), so p=4 wins (bin 3 goes right).
+        assert_eq!(ws.cat_left_bins(), &[0, 1, 2, 4]);
+
+        let reg_high_smooth = RegularizationConfig {
+            cat_smooth: 100.0,
+            ..reg_no_smooth
+        };
+        let s_hi_sm = evaluate_categorical_feature_split(
+            0,
+            &meta5,
+            &hist_sm,
+            &cnt_sm,
+            p_sm,
+            201,
+            pw_sm,
+            &permissive_growth(10, 0.0),
+            &reg_high_smooth,
+            CategoricalSplitParams::new(10, 2),
+            0,
+            MonotoneBounds::UNCONSTRAINED,
+            &mut ws,
+        )
+        .unwrap()
+        .unwrap();
+        // With cat_smooth=100, bin 1 (count=50) moves ahead of noisy 1-sample bin 0 to p=1 and wins!
+        assert_eq!(ws.cat_left_bins(), &[1]);
+        assert!(s_hi_sm.gain > s_no_sm.gain);
+
+        // (b) `cat_l2` strictly penalizes gain AND never produces fake positive gain on a constant
+        // target even when `bounds` / `max_delta_step` / `path_smooth` are active!
+        let meta2 = categorical_meta(2, 2, false);
+        let hist_const = [
+            HistBin {
+                sum_grad: -10.0,
+                sum_hess: 10.0,
+            },
+            HistBin {
+                sum_grad: -10.0,
+                sum_hess: 10.0,
+            },
+        ];
+        let cnt_const = [10u32, 10];
+        let p_const = HistBin {
+            sum_grad: -20.0,
+            sum_hess: 20.0,
+        };
+        let reg_high_cat_l2 = RegularizationConfig {
+            reg_alpha: 0.5,
+            reg_lambda: 0.0,
+            max_delta_step: Some(2.0),
+            path_smooth: 5.0,
+            cat_l2: 100.0,
+            cat_smooth: 0.0,
+            max_cat_to_onehot: 4,
+        };
+        let pw_const = compute_leaf_weight(p_const, 20, &RegularizationConfig::default(), None);
+        let bounds_tight = MonotoneBounds::try_new(0.0, 0.5).unwrap();
+        assert!(
+            evaluate_categorical_feature_split(
+                0,
+                &meta2,
+                &hist_const,
+                &cnt_const,
+                p_const,
+                20,
+                pw_const,
+                &growth1,
+                &reg_high_cat_l2,
+                CategoricalSplitParams::default(),
+                0,
+                bounds_tight,
+                &mut ws,
+            )
+            .unwrap()
+            .is_none(),
+            "constant target with cat_l2=100 + bounds + path_smooth must NEVER emit fake positive gain"
+        );
+
+        // Higher cat_l2 strictly reduces gain on a real signal.
+        let hist_sig = [
+            HistBin {
+                sum_grad: -20.0,
+                sum_hess: 10.0,
+            },
+            HistBin {
+                sum_grad: 20.0,
+                sum_hess: 10.0,
+            },
+        ];
+        let p_sig = HistBin {
+            sum_grad: 0.0,
+            sum_hess: 20.0,
+        };
+        let reg_l2_0 = RegularizationConfig {
+            cat_l2: 0.0,
+            ..RegularizationConfig::default()
+        };
+        let reg_l2_20 = RegularizationConfig {
+            cat_l2: 20.0,
+            ..RegularizationConfig::default()
+        };
+        let g0 = evaluate_categorical_feature_split(
+            0,
+            &meta2,
+            &hist_sig,
+            &cnt_const,
+            p_sig,
+            20,
+            0.0,
+            &growth1,
+            &reg_l2_0,
+            CategoricalSplitParams::default(),
+            0,
+            MonotoneBounds::UNCONSTRAINED,
+            &mut ws,
+        )
+        .unwrap()
+        .unwrap()
+        .gain;
+        let g20 = evaluate_categorical_feature_split(
+            0,
+            &meta2,
+            &hist_sig,
+            &cnt_const,
+            p_sig,
+            20,
+            0.0,
+            &growth1,
+            &reg_l2_20,
+            CategoricalSplitParams::default(),
+            0,
+            MonotoneBounds::UNCONSTRAINED,
+            &mut ws,
+        )
+        .unwrap()
+        .unwrap()
+        .gain;
+        assert!((g0 - 80.0).abs() < 1e-12);
+        assert!((g20 - (800.0 / 30.0)).abs() < 1e-12);
+        assert!(g20 < g0);
+
+        // (c) Exact integer `u32` `min_data_per_group` (Trap M5-Trap-07: heterogeneous Hessians).
+        // Bin 0: 99 confident rows (H=0.0099); Bin 1: 1 uncertain row (H=0.25, huge Hessian fraction).
+        let hist_het = [
+            HistBin {
+                sum_grad: 0.0099,
+                sum_hess: 0.0099,
+            },
+            HistBin {
+                sum_grad: -0.5,
+                sum_hess: 0.25,
+            },
+        ];
+        let cnt_het = [99u32, 1];
+        let p_het = HistBin {
+            sum_grad: 0.0099 - 0.5,
+            sum_hess: 0.2599,
+        };
+        let pw_het = compute_leaf_weight(p_het, 100, &reg_l2_0, None);
+        assert!(
+            evaluate_categorical_feature_split(
+                0,
+                &meta2,
+                &hist_het,
+                &cnt_het,
+                p_het,
+                100,
+                pw_het,
+                &growth1,
+                &reg_l2_0,
+                CategoricalSplitParams::new(10, 32),
+                0,
+                MonotoneBounds::UNCONSTRAINED,
+                &mut ws,
+            )
+            .unwrap()
+            .is_none(),
+            "1-sample bin must be rejected by exact min_data_per_group=10 despite 96% Hessian mass"
+        );
+
+        // Strict boundary check: min_data_per_group=50 rejects 49 vs 51, accepts 50 vs 50.
+        let cnt_49_51 = [49u32, 51];
+        let cnt_50_50 = [50u32, 50];
+        assert!(
+            evaluate_categorical_feature_split(
+                0,
+                &meta2,
+                &hist_sig,
+                &cnt_49_51,
+                p_sig,
+                100,
+                0.0,
+                &growth1,
+                &reg_l2_0,
+                CategoricalSplitParams::new(50, 32),
+                0,
+                MonotoneBounds::UNCONSTRAINED,
+                &mut ws,
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            evaluate_categorical_feature_split(
+                0,
+                &meta2,
+                &hist_sig,
+                &cnt_50_50,
+                p_sig,
+                100,
+                0.0,
+                &growth1,
+                &reg_l2_0,
+                CategoricalSplitParams::new(50, 32),
+                0,
+                MonotoneBounds::UNCONSTRAINED,
+                &mut ws,
+            )
+            .unwrap()
+            .is_some()
+        );
+
+        // (d) `max_cat_threshold` scans negative/positive ratio ends when K_act - 1 > max_cat_threshold.
+        let k_big = 20usize;
+        let meta_big = categorical_meta(20, 20, false);
+        let mut hist_big = Vec::with_capacity(k_big);
+        let mut cnt_big = vec![10u32; k_big];
+        let mut p_big = HistBin::zero();
+        for i in 0..k_big {
+            // Bins 0..10 have g = -10 - 0.01*(10-i); bins 10..20 have g = +10 + 0.01*(i-10).
+            // Unique global peak is at middle cut p = 10.
+            let g = if i < 10 {
+                -10.0 - 0.01 * ((10 - i) as f64)
+            } else {
+                10.0 + 0.01 * ((i - 10) as f64)
+            };
+            let b = HistBin {
+                sum_grad: g,
+                sum_hess: 10.0,
+            };
+            hist_big.push(b);
+            p_big.add_assign(b);
+        }
+        let reg_f = RegularizationConfig {
+            cat_l2: 0.0,
+            cat_smooth: 0.0,
+            max_cat_to_onehot: 1,
+            ..RegularizationConfig::default()
+        };
+        let s_capped = evaluate_categorical_feature_split(
+            0,
+            &meta_big,
+            &hist_big,
+            &cnt_big,
+            p_big,
+            200,
+            0.0,
+            &growth1,
+            &reg_f,
+            CategoricalSplitParams::new(1, 6),
+            0,
+            MonotoneBounds::UNCONSTRAINED,
+            &mut ws,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            ws.cat_left_bins().len() == 3 || ws.cat_left_bins().len() == 17,
+            "max_cat_threshold=6 must restrict cuts to p<=3 or p>=17, got len={}",
+            ws.cat_left_bins().len()
+        );
+        let s_full = evaluate_categorical_feature_split(
+            0,
+            &meta_big,
+            &hist_big,
+            &cnt_big,
+            p_big,
+            200,
+            0.0,
+            &growth1,
+            &reg_f,
+            CategoricalSplitParams::new(1, 32),
+            0,
+            MonotoneBounds::UNCONSTRAINED,
+            &mut ws,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ws.cat_left_bins().len(), 10);
+        assert!(s_full.gain > s_capped.gain);
+        cnt_big.clear();
+
+        // (e) Bidirectional `missing_bin` routing + `allow_missing_branch`.
+        let meta3m = categorical_meta(4, 4, true); // bins 0,1,2 non-missing, bin 3 missing
+        let p_m = HistBin {
+            sum_grad: 0.0,
+            sum_hess: 40.0,
+        };
+        // Missing matches bin 0 (negative grad) -> default_left = true.
+        let hist_ml = [
+            HistBin {
+                sum_grad: -30.0,
+                sum_hess: 10.0,
+            },
+            HistBin {
+                sum_grad: 30.0,
+                sum_hess: 10.0,
+            },
+            HistBin {
+                sum_grad: 30.0,
+                sum_hess: 10.0,
+            },
+            HistBin {
+                sum_grad: -30.0,
+                sum_hess: 10.0,
+            },
+        ];
+        let cnt_m = [10u32, 10, 10, 10];
+        let s_ml = evaluate_categorical_feature_split(
+            0,
+            &meta3m,
+            &hist_ml,
+            &cnt_m,
+            p_m,
+            40,
+            0.0,
+            &growth1,
+            &reg_f,
+            CategoricalSplitParams::default(),
+            0,
+            MonotoneBounds::UNCONSTRAINED,
+            &mut ws,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(s_ml.default_left);
+        assert_eq!(ws.cat_left_bins(), &[0]);
+        assert_eq!(s_ml.left_count, 20);
+
+        // Missing matches bins 1,2 (positive grad) -> default_left = false.
+        let hist_mr = [
+            HistBin {
+                sum_grad: -60.0,
+                sum_hess: 10.0,
+            },
+            HistBin {
+                sum_grad: 20.0,
+                sum_hess: 10.0,
+            },
+            HistBin {
+                sum_grad: 20.0,
+                sum_hess: 10.0,
+            },
+            HistBin {
+                sum_grad: 20.0,
+                sum_hess: 10.0,
+            },
+        ];
+        let s_mr = evaluate_categorical_feature_split(
+            0,
+            &meta3m,
+            &hist_mr,
+            &cnt_m,
+            p_m,
+            40,
+            0.0,
+            &growth1,
+            &reg_f,
+            CategoricalSplitParams::default(),
+            0,
+            MonotoneBounds::UNCONSTRAINED,
+            &mut ws,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!s_mr.default_left);
+        assert_eq!(ws.cat_left_bins(), &[0]);
+        assert_eq!(s_mr.left_count, 10);
+        assert_eq!(s_mr.right_count, 30);
+
+        // Pure missingness split: all active categories have g=+10, missing has g=-30.
+        let hist_pm = [
+            HistBin {
+                sum_grad: 10.0,
+                sum_hess: 10.0,
+            },
+            HistBin {
+                sum_grad: 10.0,
+                sum_hess: 10.0,
+            },
+            HistBin {
+                sum_grad: 10.0,
+                sum_hess: 10.0,
+            },
+            HistBin {
+                sum_grad: -30.0,
+                sum_hess: 10.0,
+            },
+        ];
+        let s_pm = evaluate_categorical_feature_split(
+            0,
+            &meta3m,
+            &hist_pm,
+            &cnt_m,
+            p_m,
+            40,
+            0.0,
+            &growth1,
+            &reg_f,
+            CategoricalSplitParams::default(),
+            0,
+            MonotoneBounds::UNCONSTRAINED,
+            &mut ws,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(s_pm.default_left);
+        assert!(ws.cat_left_bins().is_empty());
+        assert_eq!(s_pm.left_count, 10);
+        assert_eq!(s_pm.right_count, 30);
+
+        // With `allow_missing_branch = false`, pure missingness is suppressed; K_act==1 + missing -> None.
+        let no_miss_branch = CategoricalSplitParams {
+            allow_missing_branch: false,
+            ..CategoricalSplitParams::default()
+        };
+        let meta1m = categorical_meta(2, 2, true);
+        let hist_1m = [
+            HistBin {
+                sum_grad: 30.0,
+                sum_hess: 10.0,
+            },
+            HistBin {
+                sum_grad: -30.0,
+                sum_hess: 10.0,
+            },
+        ];
+        let cnt_1m = [10u32, 10];
+        let p_1m = HistBin {
+            sum_grad: 0.0,
+            sum_hess: 20.0,
+        };
+        assert!(
+            evaluate_categorical_feature_split(
+                0,
+                &meta1m,
+                &hist_1m,
+                &cnt_1m,
+                p_1m,
+                20,
+                0.0,
+                &growth1,
+                &reg_f,
+                CategoricalSplitParams::default(),
+                0,
+                MonotoneBounds::UNCONSTRAINED,
+                &mut ws,
+            )
+            .unwrap()
+            .is_some()
+        );
+        assert!(
+            evaluate_categorical_feature_split(
+                0,
+                &meta1m,
+                &hist_1m,
+                &cnt_1m,
+                p_1m,
+                20,
+                0.0,
+                &growth1,
+                &reg_f,
+                no_miss_branch,
+                0,
+                MonotoneBounds::UNCONSTRAINED,
+                &mut ws,
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // (f) Total-order tie-breaking across 1, 2, 4, 8 threads + `save_current_as_best_categorical`.
+        let num_features = 12usize;
+        let mut ref_winner: Option<(CandidateSplit, Vec<u16>)> = None;
+        for n_threads in [1usize, 2, 4, 8] {
+            let pool = ThreadPool::new(n_threads).unwrap();
+            let mut scratch =
+                PerThreadScratch::<(Option<CandidateSplit>, SplitWorkspace)>::try_new_with(
+                    n_threads,
+                    |_| (None, SplitWorkspace::with_max_bins(16)),
+                )
+                .unwrap();
+            scratch
+                .for_each_thread(&pool, |tid, (slot_best, tws)| {
+                    *slot_best = None;
+                    tws.clear_best_categorical();
+                    let base = num_features / n_threads;
+                    let rem = num_features % n_threads;
+                    let start = tid * base + tid.min(rem);
+                    let end = start + base + usize::from(tid < rem);
+                    for f in start..end {
+                        if let Some(cand) = evaluate_categorical_feature_split(
+                            f,
+                            &meta3m,
+                            &hist_ml,
+                            &cnt_m,
+                            p_m,
+                            40,
+                            0.0,
+                            &growth1,
+                            &reg_f,
+                            CategoricalSplitParams::default(),
+                            0,
+                            MonotoneBounds::UNCONSTRAINED,
+                            tws,
+                        )
+                        .unwrap()
+                            && slot_best.as_ref().is_none_or(|b| cand.is_better_than(b))
+                        {
+                            *slot_best = Some(cand);
+                            tws.save_current_as_best_categorical();
+                        }
+                    }
+                })
+                .unwrap();
+
+            let mut best: Option<(CandidateSplit, Vec<u16>)> = None;
+            for (cand_opt, tws) in scratch.iter() {
+                if let Some(cand) = *cand_opt
+                    && best.as_ref().is_none_or(|(b, _)| cand.is_better_than(b))
+                {
+                    best = Some((cand, tws.best_cat_left_bins().to_vec()));
+                }
+            }
+            let best = best.unwrap();
+            assert_eq!(best.0.feature, 0);
+            if let Some(ref r) = ref_winner {
+                assert_eq!(&best, r);
+            } else {
+                ref_winner = Some(best);
+            }
+        }
+
+        // (g) Explicit structured error rejections on invalid categorical inputs.
+        assert!(matches!(
+            evaluate_categorical_feature_split(
+                0,
+                &numerical_meta(4, false),
+                &hist_ml,
+                &cnt_m,
+                p_m,
+                40,
+                0.0,
+                &growth1,
+                &reg_f,
+                CategoricalSplitParams::default(),
+                0,
+                MonotoneBounds::UNCONSTRAINED,
+                &mut ws,
+            ),
+            Err(ArborError::InvalidConfig {
+                field: "feature_kind",
+                ..
+            })
+        ));
+        for bad_sign in [-1i8, 1i8, 2i8] {
+            assert!(matches!(
+                evaluate_categorical_feature_split(
+                    0,
+                    &meta3m,
+                    &hist_ml,
+                    &cnt_m,
+                    p_m,
+                    40,
+                    0.0,
+                    &growth1,
+                    &reg_f,
+                    CategoricalSplitParams::default(),
+                    bad_sign,
+                    MonotoneBounds::UNCONSTRAINED,
+                    &mut ws,
+                ),
+                Err(ArborError::InvalidConfig {
+                    field: "monotone_constraints",
+                    ..
+                })
+            ));
+        }
+        assert!(matches!(
+            evaluate_categorical_feature_split(
+                0,
+                &meta3m,
+                &hist_ml,
+                &cnt_m,
+                p_m,
+                40,
+                0.0,
+                &growth1,
+                &reg_f,
+                CategoricalSplitParams::new(0, 32),
+                0,
+                MonotoneBounds::UNCONSTRAINED,
+                &mut ws,
+            ),
+            Err(ArborError::InvalidConfig {
+                field: "min_data_per_group",
+                ..
+            })
+        ));
+        assert!(matches!(
+            evaluate_categorical_feature_split(
+                0,
+                &meta3m,
+                &hist_ml,
+                &cnt_m,
+                p_m,
+                40,
+                0.0,
+                &growth1,
+                &reg_f,
+                CategoricalSplitParams::new(1, 0),
+                0,
+                MonotoneBounds::UNCONSTRAINED,
+                &mut ws,
+            ),
+            Err(ArborError::InvalidConfig {
+                field: "max_cat_threshold",
+                ..
+            })
+        ));
+        assert!(matches!(
+            evaluate_categorical_feature_split(
+                0,
+                &meta3m,
+                &hist_ml,
+                &cnt_m,
+                p_m,
+                40,
+                0.0,
+                &growth1,
+                &reg_f,
+                CategoricalSplitParams::default(),
+                0,
+                MonotoneBounds { min: 2.0, max: 1.0 },
+                &mut ws,
+            ),
+            Err(ArborError::InvalidConfig {
+                field: "monotone_bounds",
+                ..
+            })
+        ));
+        assert!(matches!(
+            evaluate_categorical_feature_split(
+                0,
+                &meta3m,
+                &hist_ml,
+                &cnt_m,
+                p_m,
+                40,
+                0.0,
+                &growth1,
+                &RegularizationConfig {
+                    cat_l2: -1.0,
+                    ..reg_f
+                },
+                CategoricalSplitParams::default(),
+                0,
+                MonotoneBounds::UNCONSTRAINED,
+                &mut ws,
+            ),
+            Err(ArborError::InvalidConfig {
+                field: "cat_l2",
+                ..
+            })
+        ));
+        assert!(matches!(
+            evaluate_categorical_feature_split(
+                0,
+                &meta3m,
+                &hist_ml,
+                &cnt_m,
+                p_m,
+                40,
+                0.0,
+                &growth1,
+                &RegularizationConfig {
+                    cat_smooth: f64::NAN,
+                    ..reg_f
+                },
+                CategoricalSplitParams::default(),
+                0,
+                MonotoneBounds::UNCONSTRAINED,
+                &mut ws,
+            ),
+            Err(ArborError::InvalidConfig {
+                field: "cat_smooth",
+                ..
+            })
+        ));
+        assert!(matches!(
+            evaluate_categorical_feature_split(
+                0,
+                &meta3m,
+                &hist_ml,
+                &cnt_m,
+                p_m,
+                40,
+                0.0,
+                &growth1,
+                &RegularizationConfig {
+                    max_cat_to_onehot: 0,
+                    ..reg_f
+                },
+                CategoricalSplitParams::default(),
+                0,
+                MonotoneBounds::UNCONSTRAINED,
+                &mut ws,
+            ),
+            Err(ArborError::InvalidConfig {
+                field: "max_cat_to_onehot",
+                ..
+            })
+        ));
+
+        // Zero-Hessian active bin with `cat_smooth == 0.0` must never produce NaN ratios or NaN gains.
+        let hist_zero_h = [
+            HistBin {
+                sum_grad: 0.0,
+                sum_hess: 0.0,
+            },
+            HistBin {
+                sum_grad: -20.0,
+                sum_hess: 10.0,
+            },
+            HistBin {
+                sum_grad: 20.0,
+                sum_hess: 10.0,
+            },
+            HistBin::zero(),
+        ];
+        let cnt_zero_h = [5u32, 10, 10, 0];
+        let p_zero_h = HistBin {
+            sum_grad: 0.0,
+            sum_hess: 20.0,
+        };
+        let s_zh = evaluate_categorical_feature_split(
+            0,
+            &meta3m,
+            &hist_zero_h,
+            &cnt_zero_h,
+            p_zero_h,
+            25,
+            0.0,
+            &growth1,
+            &reg_f,
+            CategoricalSplitParams::default(),
+            0,
+            MonotoneBounds::UNCONSTRAINED,
+            &mut ws,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            s_zh.gain.is_finite() && s_zh.left_weight.is_finite() && s_zh.right_weight.is_finite()
+        );
+        assert!(
+            !s_zh.default_left,
+            "miss_cnt == 0 must emit canonical default_left = false"
+        );
+    }
+
+    // M5-T10: Exhaustive differential parity proof between quantized `CategoricalBinMapper` +
+    // `SplitDecision` and raw-float `FlatTree::predict_row_f64` / `predict_row_f32` via
+    // complement-aware `encode_raw_categorical_bitset` across mapped, inactive, rare-folded,
+    // unseen (in-range and out-of-range), negative, fractional, and `NaN` inputs.
+    #[test]
+    fn m5_t10_complement_aware_raw_cat_bitset_flattree_exhaustive_parity() {
+        use arborsum_core::binning::{BinLookup, BinMapper, BinMapperKind};
+        use arborsum_core::config::BinningConfig;
+        use arborsum_core::partition::{SplitDecision, SplitKind};
+        use arborsum_core::tree::{FlatTree, TreeNode};
+
+        let bin_cfg = BinningConfig {
+            max_bin: 64,
+            min_data_in_bin: 3,
+            ..BinningConfig::default()
+        };
+
+        // Dataset 1 (`has_missing = true`): frequent categories across multiple u64 words
+        // (0, 1, 5, 63, 64, 65, 127, 128, 150), rare categories folded into missing_bin
+        // (2, 66, 130 with count=1 < min_data_in_bin=3), plus explicit NaN and -1.0.
+        let mut train_with_miss = Vec::new();
+        for &cat in &[0.0_f64, 1.0, 5.0, 63.0, 64.0, 65.0, 127.0, 128.0, 150.0] {
+            for _ in 0..5 {
+                train_with_miss.push(cat);
+            }
+        }
+        train_with_miss.extend_from_slice(&[2.0, 66.0, 130.0, f64::NAN, -1.0]);
+        let mapper_with_miss = BinMapper::fit_column(
+            &train_with_miss,
+            FeatureKind::Categorical { cardinality: 200 },
+            &bin_cfg,
+        )
+        .unwrap();
+        assert!(mapper_with_miss.has_missing());
+        assert!(mapper_with_miss.missing_bin().is_some());
+
+        // Dataset 2 (`has_missing = false`): all observed categories frequent, zero missing values.
+        let mut train_no_miss = Vec::new();
+        for &cat in &[0.0_f64, 3.0, 64.0, 129.0] {
+            for _ in 0..5 {
+                train_no_miss.push(cat);
+            }
+        }
+        let mapper_no_miss = BinMapper::fit_column(
+            &train_no_miss,
+            FeatureKind::Categorical { cardinality: 200 },
+            &bin_cfg,
+        )
+        .unwrap();
+        assert!(!mapper_no_miss.has_missing());
+        assert!(mapper_no_miss.missing_bin().is_none());
+
+        let verify_parity = |mapper: &BinMapper, left_bins: &[u16], default_left: bool| {
+            let BinMapperKind::Categorical(cat_mapper) = mapper.kind() else {
+                panic!("expected categorical mapper");
+            };
+            let bin_to_cat = cat_mapper.bin_to_category();
+            let k_non_missing = mapper.num_non_missing_bins();
+
+            let mut quant_words = Vec::new();
+            fill_quantized_categorical_bitset(left_bins, k_non_missing, &mut quant_words);
+            let decision = SplitDecision {
+                kind: SplitKind::CategoricalBitset {
+                    left_bitset: &quant_words,
+                },
+                missing_bin: mapper.missing_bin(),
+                default_left,
+            };
+
+            let mut quant_with_miss = Vec::new();
+            fill_quantized_categorical_bitset_with_missing(
+                left_bins,
+                mapper.missing_bin(),
+                default_left,
+                mapper.num_bins(),
+                &mut quant_with_miss,
+            );
+
+            let mut raw_cat_bitsets = Vec::new();
+            let (offset, num_words) = encode_raw_categorical_bitset(
+                bin_to_cat,
+                &quant_words,
+                default_left,
+                &mut raw_cat_bitsets,
+            )
+            .unwrap();
+            assert_eq!(offset, 0);
+            assert!(num_words >= 1);
+
+            let nodes = [
+                TreeNode::categorical_split(0, offset, num_words, 1, 2, default_left, 0),
+                TreeNode::leaf(1.0, 0, 1),
+                TreeNode::leaf(-1.0, 1, 1),
+            ];
+            let tree = FlatTree::try_new(1, &nodes, None, raw_cat_bitsets).unwrap();
+
+            // Build exhaustive probe list: all 0..250 integers, -0.0, huge unseen, negative, NaN.
+            let mut probes: Vec<f64> = (0..250).map(f64::from).collect();
+            probes.extend_from_slice(&[
+                -0.0,
+                10_000.0,
+                1_000_000.0,
+                f64::from(u32::MAX) + 5.0,
+                -1.0,
+                -42.0,
+                f64::NAN,
+            ]);
+
+            for &val in &probes {
+                let quant_go_left = match mapper.lookup(val).unwrap() {
+                    BinLookup::Bin(b) => {
+                        let d_res = decision.eval_bin(b);
+                        let qwm_res = bitset_contains(&quant_with_miss, usize::from(b));
+                        assert_eq!(
+                            d_res, qwm_res,
+                            "quant_with_miss mismatch at val={val}, bin={b}"
+                        );
+                        d_res
+                    }
+                    BinLookup::UnseenMissing => default_left,
+                };
+                let raw_pred_f64 = tree.predict_row_f64(&[val]).unwrap();
+                let raw_go_left = raw_pred_f64 > 0.0;
+                assert_eq!(
+                    quant_go_left,
+                    raw_go_left,
+                    "PARITY FAILURE for val={val:?}, default_left={default_left}, has_missing={}: quant={quant_go_left}, raw={raw_go_left}",
+                    mapper.has_missing()
+                );
+
+                // Also verify f32 inference path for values representable in f32 without precision loss.
+                if val.is_nan() || val.abs() <= 1_000_000.0 {
+                    let raw_pred_f32 = tree.predict_row_f32(&[val as f32]).unwrap();
+                    assert_eq!(raw_pred_f32, raw_pred_f64);
+                }
+            }
+
+            // Fractional floats MUST fail with InvalidData on both quantized and raw paths.
+            assert!(matches!(
+                mapper.lookup(2.5),
+                Err(ArborError::InvalidData { .. })
+            ));
+            assert!(matches!(
+                tree.predict_row_f64(&[2.5]),
+                Err(ArborError::InvalidData { .. })
+            ));
+
+            // ±inf MUST fail with InvalidFloat on both quantized and raw paths.
+            for inf in [f64::INFINITY, f64::NEG_INFINITY] {
+                assert!(matches!(
+                    mapper.lookup(inf),
+                    Err(ArborError::InvalidFloat { .. })
+                ));
+                assert!(matches!(
+                    tree.predict_row_f64(&[inf]),
+                    Err(ArborError::InvalidFloat { .. })
+                ));
+            }
+        };
+
+        // Pick a subset leaving some mapped bins inactive/right across multiple u64 words.
+        verify_parity(&mapper_with_miss, &[0, 3, 5, 8], false);
+        verify_parity(&mapper_with_miss, &[0, 3, 5, 8], true);
+        // Pure missingness split (`left_bins = []`, `default_left = true`).
+        verify_parity(&mapper_with_miss, &[], true);
+        // Single-bin left split & all-non-missing left split.
+        verify_parity(&mapper_with_miss, &[1], false);
+        verify_parity(&mapper_with_miss, &[1], true);
+        // Mapper without missing_bin (`has_missing = false`).
+        verify_parity(&mapper_no_miss, &[0, 2], false);
+        verify_parity(&mapper_no_miss, &[0, 2], true);
+
+        // End-to-end chain: `evaluate_categorical_feature_split` with inactive (count=0) mapped
+        // bins -> `ws.quant_left_bitset()` -> `encode_raw_categorical_bitset` -> `FlatTree` parity!
+        let meta_chain = FeatureColumnMeta {
+            kind: mapper_with_miss.feature_kind(),
+            num_bins: mapper_with_miss.num_bins(),
+            default_bin: mapper_with_miss.default_bin(),
+            most_freq_bin: mapper_with_miss.most_freq_bin(),
+            missing_bin: mapper_with_miss.missing_bin(),
+            has_missing: mapper_with_miss.has_missing(),
+            is_trivial: mapper_with_miss.is_trivial(),
+            sparse_rate: mapper_with_miss.sparse_rate(),
+        };
+        let nb_c = usize::from(meta_chain.num_bins);
+        let k_nm_c = usize::from(meta_chain.num_non_missing_bins());
+        let mut ws_c = SplitWorkspace::with_max_bins(nb_c);
+        let reg_c = RegularizationConfig {
+            cat_l2: 0.0,
+            cat_smooth: 0.0,
+            max_cat_to_onehot: 1,
+            ..RegularizationConfig::default()
+        };
+        let growth_c = permissive_growth(1, 0.0);
+        for &miss_sign in &[-1.0_f64, 1.0_f64] {
+            let mut hist_c = vec![HistBin::zero(); nb_c];
+            let mut cnt_c = vec![0u32; nb_c];
+            let mut p_c = HistBin::zero();
+            let mut pc_c = 0u32;
+            for b in 0..k_nm_c {
+                // Leave bins 1 and 4 completely inactive (`counts == 0`) in this node!
+                if b == 1 || b == 4 {
+                    continue;
+                }
+                let g = if b % 2 == 0 { -25.0 } else { 25.0 };
+                hist_c[b] = HistBin {
+                    sum_grad: g,
+                    sum_hess: 10.0,
+                };
+                cnt_c[b] = 10;
+                p_c.add_assign(hist_c[b]);
+                pc_c += 10;
+            }
+            // Missing bin matches either negative-grad (Left) or positive-grad (Right) group.
+            hist_c[nb_c - 1] = HistBin {
+                sum_grad: 25.0 * miss_sign,
+                sum_hess: 10.0,
+            };
+            cnt_c[nb_c - 1] = 10;
+            p_c.add_assign(hist_c[nb_c - 1]);
+            pc_c += 10;
+
+            let pw_c = compute_leaf_weight(p_c, pc_c, &reg_c, None);
+            let split_c = evaluate_categorical_feature_split(
+                0,
+                &meta_chain,
+                &hist_c,
+                &cnt_c,
+                p_c,
+                pc_c,
+                pw_c,
+                &growth_c,
+                &reg_c,
+                CategoricalSplitParams::default(),
+                0,
+                MonotoneBounds::UNCONSTRAINED,
+                &mut ws_c,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(split_c.default_left, miss_sign < 0.0);
+            verify_parity(
+                &mapper_with_miss,
+                ws_c.cat_left_bins(),
+                split_c.default_left,
+            );
+        }
+
+        // Overflow rejection: raw category ID exceeding MAX_RAW_CAT_BITSET_ID must return InvalidData.
+        let mut out = Vec::new();
+        assert!(matches!(
+            encode_raw_categorical_bitset(&[MAX_RAW_CAT_BITSET_ID + 1], &[1u64], false, &mut out),
+            Err(ArborError::InvalidData { .. })
+        ));
+    }
+
+    // M5-T11: Monotone split enforcement (`{-1, 0, +1}`), midpoint child bound propagation,
+    // compatibility with `reg_alpha`/`reg_lambda`/`max_delta_step`/`path_smooth`, ancestor bound
+    // clamping on numerical + categorical splits, and deep tree induction proof.
+    #[test]
+    fn m5_t11_monotone_bounds_enforcement_midpoint_propagation_and_regularization() {
+        let meta = numerical_meta(4, false);
+        let growth = permissive_growth(5, 0.0);
+        let reg0 = RegularizationConfig::default();
+
+        // Decreasing target across bins: w_L > w_R (bin 0..1: y = +4 -> g = -40; bin 2..3: y = -4 -> g = +40).
+        let hist_dec = [
+            HistBin {
+                sum_grad: -20.0,
+                sum_hess: 5.0,
+            },
+            HistBin {
+                sum_grad: -20.0,
+                sum_hess: 5.0,
+            },
+            HistBin {
+                sum_grad: 20.0,
+                sum_hess: 5.0,
+            },
+            HistBin {
+                sum_grad: 20.0,
+                sum_hess: 5.0,
+            },
+        ];
+        let cnt4 = [5u32; 4];
+        let p4 = HistBin {
+            sum_grad: 0.0,
+            sum_hess: 20.0,
+        };
+
+        // Positive monotone (+1) MUST reject every split of a decreasing signal.
+        assert!(
+            evaluate_numerical_feature_split_with_bounds(
+                0,
+                &meta,
+                &hist_dec,
+                &cnt4,
+                p4,
+                20,
+                0.0,
+                &growth,
+                &reg0,
+                1,
+                MonotoneBounds::UNCONSTRAINED,
+            )
+            .is_none()
+        );
+        // Negative monotone (-1) MUST accept the optimal cut t=1 with w_L = +4.0 >= w_R = -4.0.
+        let s_dec = evaluate_numerical_feature_split_with_bounds(
+            0,
+            &meta,
+            &hist_dec,
+            &cnt4,
+            p4,
+            20,
+            0.0,
+            &growth,
+            &reg0,
+            -1,
+            MonotoneBounds::UNCONSTRAINED,
+        )
+        .unwrap();
+        assert_eq!(s_dec.threshold_bin, 1);
+        assert!((s_dec.left_weight - 4.0).abs() < 1e-14);
+        assert!((s_dec.right_weight - (-4.0)).abs() < 1e-14);
+
+        let (lb_neg, rb_neg) = propagate_monotone_bounds(
+            MonotoneBounds::UNCONSTRAINED,
+            -1,
+            s_dec.left_weight,
+            s_dec.right_weight,
+        )
+        .unwrap();
+        assert_eq!(
+            lb_neg,
+            MonotoneBounds {
+                min: 0.0,
+                max: f64::INFINITY
+            }
+        );
+        assert_eq!(
+            rb_neg,
+            MonotoneBounds {
+                min: f64::NEG_INFINITY,
+                max: 0.0
+            }
+        );
+        assert!(lb_neg.min >= rb_neg.max);
+
+        // Increasing target across bins: w_L < w_R.
+        let hist_inc = [
+            HistBin {
+                sum_grad: 20.0,
+                sum_hess: 5.0,
+            },
+            HistBin {
+                sum_grad: 20.0,
+                sum_hess: 5.0,
+            },
+            HistBin {
+                sum_grad: -20.0,
+                sum_hess: 5.0,
+            },
+            HistBin {
+                sum_grad: -20.0,
+                sum_hess: 5.0,
+            },
+        ];
+        assert!(
+            evaluate_numerical_feature_split_with_bounds(
+                0,
+                &meta,
+                &hist_inc,
+                &cnt4,
+                p4,
+                20,
+                0.0,
+                &growth,
+                &reg0,
+                -1,
+                MonotoneBounds::UNCONSTRAINED,
+            )
+            .is_none()
+        );
+        let s_inc = evaluate_numerical_feature_split_with_bounds(
+            0,
+            &meta,
+            &hist_inc,
+            &cnt4,
+            p4,
+            20,
+            0.0,
+            &growth,
+            &reg0,
+            1,
+            MonotoneBounds::UNCONSTRAINED,
+        )
+        .unwrap();
+        assert!((s_inc.left_weight - (-4.0)).abs() < 1e-14);
+        assert!((s_inc.right_weight - 4.0).abs() < 1e-14);
+        let (lb_pos, rb_pos) = propagate_monotone_bounds(
+            MonotoneBounds::UNCONSTRAINED,
+            1,
+            s_inc.left_weight,
+            s_inc.right_weight,
+        )
+        .unwrap();
+        assert_eq!(
+            lb_pos,
+            MonotoneBounds {
+                min: f64::NEG_INFINITY,
+                max: 0.0
+            }
+        );
+        assert_eq!(
+            rb_pos,
+            MonotoneBounds {
+                min: 0.0,
+                max: f64::INFINITY
+            }
+        );
+        assert!(lb_pos.max <= rb_pos.min);
+
+        // Clamped gain exactness with reg_alpha + reg_lambda + max_delta_step + path_smooth + bounds.
+        let reg_combo = RegularizationConfig {
+            reg_alpha: 2.0,
+            reg_lambda: 1.5,
+            max_delta_step: Some(3.0),
+            path_smooth: 4.0,
+            ..RegularizationConfig::default()
+        };
+        let bounds_box = MonotoneBounds::try_new(-1.0, 2.0).unwrap();
+        let pw_box = compute_leaf_weight_with_bounds(p4, 20, &reg_combo, None, bounds_box);
+        assert_eq!(pw_box, 0.0);
+        let s_box = evaluate_numerical_feature_split_with_bounds(
+            0, &meta, &hist_inc, &cnt4, p4, 20, pw_box, &growth, &reg_combo, 1, bounds_box,
+        )
+        .unwrap();
+        assert!(s_box.left_weight >= bounds_box.min && s_box.left_weight <= bounds_box.max);
+        assert!(s_box.right_weight >= bounds_box.min && s_box.right_weight <= bounds_box.max);
+        assert!(s_box.left_weight <= s_box.right_weight);
+        let expected_gain = compute_node_score_at_weight(
+            s_box.left_sum.sum_grad,
+            s_box.left_sum.sum_hess,
+            s_box.left_weight,
+            reg_combo.reg_alpha,
+            reg_combo.reg_lambda,
+        ) + compute_node_score_at_weight(
+            s_box.right_sum.sum_grad,
+            s_box.right_sum.sum_hess,
+            s_box.right_weight,
+            reg_combo.reg_alpha,
+            reg_combo.reg_lambda,
+        ) - compute_node_score_at_weight(
+            p4.sum_grad,
+            p4.sum_hess,
+            pw_box,
+            reg_combo.reg_alpha,
+            reg_combo.reg_lambda,
+        );
+        assert!((s_box.gain - expected_gain).abs() < 1e-13);
+
+        // Regression test: when `bounds` clamps BOTH children to the exact same boundary value
+        // (e.g. both unconstrained weights > 2.0, bounds = [-1.0, 0.5]), clamped gain MUST be <= 0 -> None!
+        let meta2 = numerical_meta(2, false);
+        let hist_all_pos = [
+            HistBin {
+                sum_grad: -20.0,
+                sum_hess: 10.0,
+            }, // w_unconstrained = 2.0
+            HistBin {
+                sum_grad: -40.0,
+                sum_hess: 10.0,
+            }, // w_unconstrained = 4.0
+        ];
+        let p_all_pos = HistBin {
+            sum_grad: -60.0,
+            sum_hess: 20.0,
+        };
+        let cap_bounds = MonotoneBounds::try_new(-1.0, 0.5).unwrap();
+        let pw_cap = compute_leaf_weight_with_bounds(p_all_pos, 20, &reg0, None, cap_bounds);
+        assert_eq!(pw_cap, 0.5);
+        assert!(
+            evaluate_numerical_feature_split_with_bounds(
+                0,
+                &meta2,
+                &hist_all_pos,
+                &[10, 10],
+                p_all_pos,
+                20,
+                pw_cap,
+                &growth,
+                &reg0,
+                1,
+                cap_bounds,
+            )
+            .is_none(),
+            "clamping both children to same bound must give zero gain, not leak unconstrained gain"
+        );
+
+        // Zero-width bounds [c, c] must return None.
+        let deg_bounds = MonotoneBounds::try_new(1.5, 1.5).unwrap();
+        assert!(
+            evaluate_numerical_feature_split_with_bounds(
+                0, &meta, &hist_inc, &cnt4, p4, 20, 1.5, &growth, &reg0, 0, deg_bounds,
+            )
+            .is_none()
+        );
+
+        // Categorical split respects ancestor bounds `[L, U]` and propagates `[L, U]` unchanged to both children.
+        let cat_meta = categorical_meta(3, 3, false);
+        let cat_hist = [
+            HistBin {
+                sum_grad: -50.0,
+                sum_hess: 10.0,
+            },
+            HistBin {
+                sum_grad: 50.0,
+                sum_hess: 10.0,
+            },
+            HistBin {
+                sum_grad: 0.0,
+                sum_hess: 10.0,
+            },
+        ];
+        let cat_p = HistBin {
+            sum_grad: 0.0,
+            sum_hess: 30.0,
+        };
+        let mut ws = SplitWorkspace::with_max_bins(8);
+        let reg_cat = RegularizationConfig {
+            cat_l2: 0.0,
+            cat_smooth: 0.0,
+            ..reg0
+        };
+        let cat_s = evaluate_categorical_feature_split(
+            2,
+            &cat_meta,
+            &cat_hist,
+            &[10, 10, 10],
+            cat_p,
+            30,
+            0.0,
+            &growth,
+            &reg_cat,
+            CategoricalSplitParams::default(),
+            0,
+            bounds_box,
+            &mut ws,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(cat_s.left_weight >= bounds_box.min && cat_s.left_weight <= bounds_box.max);
+        assert!(cat_s.right_weight >= bounds_box.min && cat_s.right_weight <= bounds_box.max);
+        let (clb, crb) =
+            propagate_monotone_bounds(bounds_box, 0, cat_s.left_weight, cat_s.right_weight)
+                .unwrap();
+        assert_eq!(clb, bounds_box);
+        assert_eq!(crb, bounds_box);
+
+        // Deep multi-level simulated split tree induction test:
+        // Root splits on +1 -> children split on -1 and categorical(0) -> grandchildren split on +1.
+        // Verify every descendant leaf satisfies every ancestor's midpoint inequality.
+        let root_b = MonotoneBounds::UNCONSTRAINED;
+        let (n1_b, n2_b) = propagate_monotone_bounds(root_b, 1, -2.0, 6.0).unwrap(); // mid = 2.0
+        assert_eq!(n1_b.max, 2.0);
+        assert_eq!(n2_b.min, 2.0);
+        let (n3_b, n4_b) = propagate_monotone_bounds(n1_b, -1, 1.0, -3.0).unwrap(); // mid = -1.0, n3=[-1, 2], n4=[-inf, -1]
+        let (n5_b, n6_b) = propagate_monotone_bounds(n2_b, 0, 5.0, 3.0).unwrap(); // categorical preserves [2, +inf]
+        let (n7_b, n8_b) = propagate_monotone_bounds(n5_b, 1, 2.5, 5.5).unwrap(); // mid = 4.0
+        let left_descendants = [n3_b, n4_b];
+        let right_descendants = [n6_b, n7_b, n8_b];
+        for lb in left_descendants {
+            for rb in right_descendants {
+                assert!(
+                    lb.max <= rb.min,
+                    "all left descendants ({lb:?}) must stay <= all right descendants ({rb:?})"
+                );
+            }
+        }
+        assert!(n3_b.min >= n4_b.max);
+        assert!(n7_b.max <= n8_b.min);
+
+        // Near-f64::MAX midpoint must not overflow.
+        let huge = f64::MAX * 0.75;
+        let (hb_l, hb_r) =
+            propagate_monotone_bounds(MonotoneBounds::UNCONSTRAINED, 1, huge * 0.8, huge).unwrap();
+        assert!(hb_l.max.is_finite() && hb_r.min.is_finite() && hb_l.max == hb_r.min);
+
+        // Numerical split with missing_bin + monotone_sign = +1:
+        // Bin 0: w = -1 (g=+10, h=10), Bin 1: w = +1 (g=-10, h=10), Missing: w = +5 (g=-50, h=10).
+        // Routing missing LEFT yields w_L = (-10+50)/20 = +2.0 > w_R = +1.0 (VIOLATES +1 -> rejected!).
+        // Routing missing RIGHT yields w_L = -1.0 <= w_R = +3.0 (VALID -> accepted with default_left=false!).
+        let meta_3m = numerical_meta(3, true);
+        let hist_3m = [
+            HistBin {
+                sum_grad: 10.0,
+                sum_hess: 10.0,
+            },
+            HistBin {
+                sum_grad: -10.0,
+                sum_hess: 10.0,
+            },
+            HistBin {
+                sum_grad: -50.0,
+                sum_hess: 10.0,
+            },
+        ];
+        let cnt_3m = [10u32, 10, 10];
+        let p_3m = HistBin {
+            sum_grad: -50.0,
+            sum_hess: 30.0,
+        };
+        let pw_3m = compute_leaf_weight(p_3m, 30, &reg0, None);
+        let s_3m = evaluate_numerical_feature_split_with_bounds(
+            0,
+            &meta_3m,
+            &hist_3m,
+            &cnt_3m,
+            p_3m,
+            30,
+            pw_3m,
+            &growth,
+            &reg0,
+            1,
+            MonotoneBounds::UNCONSTRAINED,
+        )
+        .unwrap();
+        assert!(!s_3m.default_left);
+        assert!(s_3m.left_weight <= s_3m.right_weight);
+
+        // Bit-for-bit delegation equivalence between M3 `evaluate_numerical_feature_split` and
+        // `evaluate_numerical_feature_split_with_bounds(..., 0, MonotoneBounds::UNCONSTRAINED)`.
+        let legacy = evaluate_numerical_feature_split(
+            0, &meta_3m, &hist_3m, &cnt_3m, p_3m, 30, pw_3m, &growth, &reg0,
+        );
+        let bounded0 = evaluate_numerical_feature_split_with_bounds(
+            0,
+            &meta_3m,
+            &hist_3m,
+            &cnt_3m,
+            p_3m,
+            30,
+            pw_3m,
+            &growth,
+            &reg0,
+            0,
+            MonotoneBounds::UNCONSTRAINED,
+        );
+        assert_eq!(legacy, bounded0);
+
+        // Validation error checks.
+        assert!(matches!(
+            MonotoneBounds::try_new(2.0, 1.0),
+            Err(ArborError::InvalidConfig {
+                field: "monotone_bounds",
+                ..
+            })
+        ));
+        assert!(matches!(
+            MonotoneBounds::try_new(f64::NAN, 1.0),
+            Err(ArborError::InvalidConfig {
+                field: "monotone_bounds",
+                ..
+            })
+        ));
+        assert!(matches!(
+            propagate_monotone_bounds(MonotoneBounds::UNCONSTRAINED, 1, 2.0, 1.0),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            propagate_monotone_bounds(MonotoneBounds::UNCONSTRAINED, 2, 1.0, 2.0),
+            Err(ArborError::InvalidConfig {
+                field: "monotone_constraints",
+                ..
+            })
+        ));
+        let kinds = [
+            FeatureKind::Numerical,
+            FeatureKind::Numerical,
+            FeatureKind::Categorical { cardinality: 5 },
+        ];
+        assert!(validate_monotone_constraints(&[1, -1, 0], &kinds).is_ok());
+        assert!(matches!(
+            validate_monotone_constraints(&[1, -1], &kinds),
+            Err(ArborError::ShapeMismatch { .. })
+        ));
+        assert!(matches!(
+            validate_monotone_constraints(&[1, 2, 0], &kinds),
+            Err(ArborError::InvalidConfig {
+                field: "monotone_constraints",
+                ..
+            })
+        ));
+        assert!(matches!(
+            validate_monotone_constraints(&[0, 0, 1], &kinds),
+            Err(ArborError::InvalidConfig {
+                field: "monotone_constraints",
+                ..
+            })
+        ));
+    }
+
+    // M5-T12: Packed-u64 `InteractionTracker` overlapping groups, unmentioned singletons,
+    // multi-word bit boundaries (200 features), exhaustive path legality proof, zero loop
+    // reallocations, and explicit validation rejections.
+    #[test]
+    fn m5_t12_interaction_tracker_packed_u64_zero_alloc_and_validation() {
+        // (a) Overlapping groups [[0, 1], [1, 2]], unmentioned singleton 3, disjoint [4, 5].
+        let groups = vec![vec![0, 1], vec![1, 2], vec![4, 5]];
+        let mut tracker = InteractionTracker::try_new(6, 32, &groups).unwrap();
+        assert!(tracker.is_active());
+        assert_eq!(tracker.words_per_mask(), 1);
+        assert_eq!(tracker.n_features(), 6);
+
+        // Root allows all 6 features (and rejects OOB feature 6).
+        for f in 0..6 {
+            assert!(tracker.is_feature_allowed(0, f));
+        }
+        assert!(!tracker.is_feature_allowed(0, 6));
+        assert_eq!(tracker.node_allowed_mask(0), Some(&[0b0011_1111u64][..]));
+
+        // Root splits on feature 1 -> children 1, 2 allow U(1) = {0, 1, 2}.
+        tracker.propagate_split(0, 1, 1, 2).unwrap();
+        assert_eq!(tracker.node_allowed_mask(1), Some(&[0b0000_0111u64][..]));
+        assert_eq!(tracker.node_allowed_mask(2), Some(&[0b0000_0111u64][..]));
+
+        // Node 1 splits on feature 0 -> children 3, 4 allow {0, 1, 2} & {0, 1} = {0, 1} (2 now forbidden!).
+        tracker.propagate_split(1, 0, 3, 4).unwrap();
+        assert_eq!(tracker.node_allowed_mask(3), Some(&[0b0000_0011u64][..]));
+        assert!(!tracker.is_feature_allowed(3, 2));
+        // Attempting to split on forbidden feature 2 at node 3 must return Err(InvalidData).
+        assert!(matches!(
+            tracker.propagate_split(3, 2, 5, 6),
+            Err(ArborError::InvalidData { .. })
+        ));
+
+        // Node 2 splits on feature 2 -> children 5, 6 allow {0, 1, 2} & {1, 2} = {1, 2} (0 now forbidden!).
+        tracker.propagate_split(2, 2, 5, 6).unwrap();
+        assert_eq!(tracker.node_allowed_mask(5), Some(&[0b0000_0110u64][..]));
+        assert!(!tracker.is_feature_allowed(5, 0));
+
+        // Reset tree and split root on unmentioned singleton 3 -> child allows ONLY {3}.
+        tracker.reset_tree();
+        tracker.propagate_split(0, 3, 1, 2).unwrap();
+        assert_eq!(tracker.node_allowed_mask(1), Some(&[0b0000_1000u64][..]));
+
+        // Exhaustive path verification up to depth 4: every legal path's feature pairs MUST share a group!
+        let shares_group = |a: usize, b: usize| -> bool {
+            a == b || groups.iter().any(|g| g.contains(&a) && g.contains(&b))
+        };
+        fn check_all_paths(
+            tracker: &mut InteractionTracker,
+            node_id: usize,
+            depth: usize,
+            path: &mut Vec<usize>,
+            shares_group: &dyn Fn(usize, usize) -> bool,
+        ) {
+            for &fa in path.iter() {
+                for &fb in path.iter() {
+                    assert!(
+                        shares_group(fa, fb),
+                        "illegal feature pair ({fa}, {fb}) co-occurred on path {path:?}"
+                    );
+                }
+            }
+            if depth == 0 {
+                return;
+            }
+            let child_l = node_id * 2 + 1;
+            let child_r = node_id * 2 + 2;
+            for f in 0..tracker.n_features() {
+                if tracker.is_feature_allowed(node_id, f) {
+                    tracker
+                        .propagate_split(node_id, f, child_l, child_r)
+                        .unwrap();
+                    path.push(f);
+                    check_all_paths(tracker, child_l, depth - 1, path, shares_group);
+                    path.pop();
+                }
+            }
+        }
+        tracker.reset_tree();
+        let mut path = Vec::new();
+        check_all_paths(&mut tracker, 0, 4, &mut path, &shares_group);
+
+        // (b) Multi-word high-dimensional test (n_features = 200 -> words_per_mask = 4),
+        // crossing word boundaries 63/64, 127/128, and checking tail bit masking (200..256 == 0).
+        let big_groups = vec![vec![0, 63, 64, 199], vec![64, 127, 128]];
+        let mut big = InteractionTracker::try_new(200, 16, &big_groups).unwrap();
+        assert_eq!(big.words_per_mask(), 4);
+        let root_mask = big.node_allowed_mask(0).unwrap();
+        assert_eq!(root_mask[0], u64::MAX);
+        assert_eq!(root_mask[1], u64::MAX);
+        assert_eq!(root_mask[2], u64::MAX);
+        // Word 3 covers bits 192..200 (8 bits => 0xFF); bits 200..256 MUST be zero!
+        assert_eq!(root_mask[3], 0xFFu64);
+
+        let mask_ptr = big.node_allowed_masks.as_ptr();
+        let mask_cap = big.node_allowed_masks.capacity();
+        let all_feats: Vec<usize> = (0..200).collect();
+        let mut filtered = Vec::with_capacity(200);
+        let filt_ptr = filtered.as_ptr();
+        let filt_cap = filtered.capacity();
+
+        for _ in 0..50 {
+            big.reset_tree();
+            big.propagate_split(0, 64, 1, 2).unwrap();
+            big.filter_allowed_features(1, &all_feats, &mut filtered);
+            assert_eq!(filtered, vec![0, 63, 64, 127, 128, 199]);
+
+            big.propagate_split(1, 199, 3, 4).unwrap();
+            big.filter_allowed_features(3, &all_feats, &mut filtered);
+            assert_eq!(filtered, vec![0, 63, 64, 199]);
+        }
+        // Zero reallocation proof on both tracker and filter output buffer.
+        assert_eq!(big.node_allowed_masks.as_ptr(), mask_ptr);
+        assert_eq!(big.node_allowed_masks.capacity(), mask_cap);
+        assert_eq!(filtered.as_ptr(), filt_ptr);
+        assert_eq!(filtered.capacity(), filt_cap);
+
+        // (c) Exact word-boundary `n_features = 64` & `n_features = 65`, duplicate entries in a group,
+        // and self-overwrite `left_id == parent_id` aliasing safety.
+        let mut t64 = InteractionTracker::try_new(64, 4, &[vec![0, 0, 63, 63]]).unwrap();
+        assert_eq!(t64.words_per_mask(), 1);
+        assert_eq!(t64.node_allowed_mask(0), Some(&[u64::MAX][..]));
+        t64.propagate_split(0, 63, 0, 1).unwrap();
+        assert_eq!(
+            t64.node_allowed_mask(0),
+            Some(&[(1u64 << 0) | (1u64 << 63)][..])
+        );
+        assert_eq!(
+            t64.node_allowed_mask(1),
+            Some(&[(1u64 << 0) | (1u64 << 63)][..])
+        );
+
+        let t65 = InteractionTracker::try_new(65, 4, &[vec![63, 64]]).unwrap();
+        assert_eq!(t65.words_per_mask(), 2);
+        assert_eq!(t65.node_allowed_mask(0), Some(&[u64::MAX, 1u64][..]));
+        assert!(t65.is_feature_allowed(0, 64));
+        assert!(!t65.is_feature_allowed(0, 65));
+
+        // (d) Empty groups slice => every feature is an isolated singleton `{f}`.
+        let mut all_singletons = InteractionTracker::try_new(4, 8, &[]).unwrap();
+        all_singletons.propagate_split(0, 2, 1, 2).unwrap();
+        for f in 0..4 {
+            assert_eq!(all_singletons.is_feature_allowed(1, f), f == 2);
+        }
+
+        // (d) Unconstrained tracker => 0 allocated memory, allows all features in 0..n_features.
+        let mut uncon = InteractionTracker::unconstrained(10);
+        assert!(!uncon.is_active());
+        assert_eq!(uncon.words_per_mask(), 0);
+        assert!(uncon.is_feature_allowed(0, 9));
+        assert!(!uncon.is_feature_allowed(0, 10));
+        uncon.propagate_split(0, 5, 1, 2).unwrap();
+        assert!(matches!(
+            uncon.propagate_split(0, 10, 1, 2),
+            Err(ArborError::InvalidData { .. })
+        ));
+
+        // (e) Validation rejections.
+        assert!(matches!(
+            InteractionTracker::try_new(0, 8, &[]),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            InteractionTracker::try_new(4, 0, &[]),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            InteractionTracker::try_new(4, 8, &[vec![]]),
+            Err(ArborError::InvalidConfig {
+                field: "interaction_constraints",
+                ..
+            })
+        ));
+        assert!(matches!(
+            InteractionTracker::try_new(4, 8, &[vec![0, 4]]),
+            Err(ArborError::InvalidConfig {
+                field: "interaction_constraints",
+                ..
+            })
+        ));
+        assert!(matches!(
+            tracker.propagate_split(0, 0, 1, 32),
+            Err(ArborError::InvalidData { .. })
+        ));
     }
 }
