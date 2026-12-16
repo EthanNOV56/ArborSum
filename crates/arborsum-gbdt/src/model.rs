@@ -744,6 +744,120 @@ pub struct GbdtModel {
 }
 
 impl GbdtModel {
+    /// Constructs a validated [`GbdtModel`] from deserialized components, enforcing every
+    /// configuration, feature-count, constraint, importance, and metric invariant.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_validated_parts(
+        config: BoostingConfig,
+        ensemble: TreeEnsemble,
+        mappers: BinMappers,
+        feature_importance_split: Vec<u64>,
+        feature_importance_gain: Vec<f64>,
+        training_metrics: Vec<TrainingMetric>,
+        eval_metrics: Vec<TrainingMetric>,
+        best_iteration: Option<usize>,
+        best_score: Option<f64>,
+    ) -> Result<Self> {
+        const CTX: &str = "GbdtModel::from_validated_parts";
+        config.validate()?;
+
+        let n_features = ensemble.n_features();
+        if mappers.len() != n_features {
+            return Err(ArborError::ShapeMismatch {
+                context: "GbdtModel::mappers",
+                expected: n_features,
+                actual: mappers.len(),
+            });
+        }
+        if feature_importance_split.len() != n_features {
+            return Err(ArborError::ShapeMismatch {
+                context: "GbdtModel::feature_importance_split",
+                expected: n_features,
+                actual: feature_importance_split.len(),
+            });
+        }
+        if feature_importance_gain.len() != n_features {
+            return Err(ArborError::ShapeMismatch {
+                context: "GbdtModel::feature_importance_gain",
+                expected: n_features,
+                actual: feature_importance_gain.len(),
+            });
+        }
+        for (idx, &gain) in feature_importance_gain.iter().enumerate() {
+            if !gain.is_finite() {
+                return Err(ArborError::InvalidFloat {
+                    context: "GbdtModel::feature_importance_gain",
+                    index: idx,
+                    value: gain,
+                });
+            }
+            if gain < 0.0 {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!("feature_importance_gain[{idx}] must be >= 0.0, got {gain}"),
+                });
+            }
+        }
+
+        if let Some(mc) = &config.monotone_constraints {
+            let kinds: Vec<FeatureKind> = mappers.iter().map(BinMapper::feature_kind).collect();
+            validate_monotone_constraints(mc, &kinds)?;
+        }
+        if let Some(ic) = &config.interaction_constraints {
+            let _ = InteractionTracker::try_new(n_features, 1, ic)?;
+        }
+
+        for (idx, m) in training_metrics.iter().enumerate() {
+            if !m.loss.is_finite() {
+                return Err(ArborError::InvalidFloat {
+                    context: "GbdtModel::training_metrics",
+                    index: idx,
+                    value: m.loss,
+                });
+            }
+        }
+        for (idx, m) in eval_metrics.iter().enumerate() {
+            if !m.loss.is_finite() {
+                return Err(ArborError::InvalidFloat {
+                    context: "GbdtModel::eval_metrics",
+                    index: idx,
+                    value: m.loss,
+                });
+            }
+        }
+        match (best_iteration, best_score) {
+            (None, None) => {}
+            (Some(_), Some(score)) => {
+                if !score.is_finite() {
+                    return Err(ArborError::InvalidFloat {
+                        context: "GbdtModel::best_score",
+                        index: 0,
+                        value: score,
+                    });
+                }
+            }
+            _ => {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: "best_iteration and best_score must both be Some or both be None"
+                        .to_string(),
+                });
+            }
+        }
+
+        Ok(Self {
+            config,
+            ensemble,
+            mappers,
+            feature_importance_split,
+            feature_importance_gain,
+            training_metrics,
+            eval_metrics,
+            best_iteration,
+            best_score,
+        })
+    }
+
     /// Training configuration used to fit this model.
     #[inline]
     pub fn config(&self) -> &BoostingConfig {

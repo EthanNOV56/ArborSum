@@ -21,7 +21,8 @@ mod ir;
 mod predict;
 
 pub use ir::{
-    FlatTree, LEAF_NODE_INDEX, NODE_FLAG_CATEGORICAL, NODE_FLAG_DEFAULT_LEFT, NODE_FLAG_IS_LEAF,
-    PostTransform, TreeEnsemble, TreeNode, TreeNodeStat,
+    FlatTree, LEAF_NODE_INDEX, LGB_ZERO_AS_MISSING_THRESHOLD, NODE_FLAG_CAT_RIGHT_BITSET,
+    NODE_FLAG_CATEGORICAL, NODE_FLAG_DEFAULT_LEFT, NODE_FLAG_IS_LEAF, NODE_FLAG_STRICT_LT,
+    NODE_FLAG_ZERO_AS_MISSING, PostTransform, TreeEnsemble, TreeNode, TreeNodeStat,
 };
 pub use predict::{INFER_ROW_TILE, INFER_TREE_TILE, exp_link_f64};

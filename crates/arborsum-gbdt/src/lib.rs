@@ -18,22 +18,26 @@
 //!   `1T == NT` / `ForceColWise == ForceRowWise == Auto` determinism.
 //! - [`model`]: User-facing [`GbdtBooster`], [`FitOptions`], [`EvalSet`], [`EvalFeatures`],
 //!   and [`GbdtModel`] fit/predict/early-stopping APIs.
+//! - [`io`]: Zero-dependency `.arbor` v1 binary, strict RFC-8259 JSON, and LightGBM/XGBoost
+//!   export codecs for [`GbdtModel`].
 //! - [`metrics`]: Extensible [`Metric`] trait, 10 built-in deterministic metrics,
 //!   [`EarlyStoppingTracker`], and weighted regression/classification evaluation helpers.
 
 #![forbid(unsafe_code)]
 
 pub mod builder;
+pub mod io;
 pub mod metrics;
 pub mod model;
 pub mod objective;
 pub mod split;
 
 pub use arborsum_core::{
-    ArborError, BoostingConfig, FeatureKind, GossConfig, ObjectiveSpec, Result, TreeGrowthConfig,
-    TreeGrowthPolicy,
+    ArborError, BoostingConfig, FeatureKind, FlatTree, GossConfig, ObjectiveSpec, PostTransform,
+    Result, TreeEnsemble, TreeGrowthConfig, TreeGrowthPolicy,
 };
 pub use builder::{CompiledTreeBuffer, GbdtWorkspace};
+pub use io::{GBDT_MODEL_JSON_FORMAT, GBDT_MODEL_JSON_VERSION, GBDT_SECTION_VERSION};
 pub use metrics::{
     BinaryAuc, BinaryLogLoss, BuiltinMetric, EarlyStopAction, EarlyStoppingTracker, EvalTargets,
     HuberLoss, Mae, Metric, MulticlassLogLoss, NdcgAtK, PoissonDeviance, QuantileLoss, Rmse,

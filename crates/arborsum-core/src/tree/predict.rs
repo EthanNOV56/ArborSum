@@ -23,7 +23,10 @@ use crate::binning::canonicalize_f64;
 use crate::dataset::{ColMajorView, CsrView, FloatElement, RowBlockView, RowMajorView};
 use crate::error::{ArborError, Result};
 use crate::parallel::ThreadPool;
-use crate::tree::ir::{FlatTree, NODE_FLAG_IS_LEAF, PostTransform, TreeEnsemble, TreeNode};
+use crate::tree::ir::{
+    FlatTree, LGB_ZERO_AS_MISSING_THRESHOLD, NODE_FLAG_IS_LEAF, PostTransform, TreeEnsemble,
+    TreeNode,
+};
 
 /// Row tile height for cache-tiled batch inference (`64` rows keep output accumulators and
 /// active feature slices resident in L1d).
@@ -500,6 +503,59 @@ fn step_categorical_val_fast(node: &TreeNode, cat_bitsets: &[u64], raw_val: f64)
     })
 }
 
+/// Evaluates one numerical split with extended routing semantics (`FLAG_STRICT_LT` and/or
+/// `FLAG_ZERO_AS_MISSING`, used exclusively for imported XGBoost / LightGBM trees).
+#[inline(always)]
+fn step_numerical_val_ext(node: &TreeNode, val: f64) -> usize {
+    let is_missing =
+        val.is_nan() || (node.is_zero_as_missing() && val.abs() <= LGB_ZERO_AS_MISSING_THRESHOLD);
+    let go_left = if is_missing {
+        node.default_left()
+    } else if node.is_strict_lt() {
+        val < node.threshold_or_value
+    } else {
+        val <= node.threshold_or_value
+    };
+    if go_left {
+        node.left_child as usize
+    } else {
+        node.right_child_or_leaf_id as usize
+    }
+}
+
+/// Evaluates one categorical split with extended routing semantics (`FLAG_CAT_RIGHT_BITSET`,
+/// XGBoost `kCategorical` inverted right-going bitset where `NaN -> default_left` while any
+/// non-`NaN` integer outside the right-going bitset, including `< 0` and OOB, routes left).
+#[inline]
+fn step_categorical_val_ext(node: &TreeNode, cat_bitsets: &[u64], raw_val: f64) -> Option<usize> {
+    if !node.is_cat_right_bitset() {
+        return step_categorical_val_fast(node, cat_bitsets, raw_val);
+    }
+    let go_left = if raw_val.is_nan() {
+        node.default_left()
+    } else {
+        let v = canonicalize_f64(raw_val);
+        if v.fract() != 0.0 {
+            return None;
+        }
+        if v < 0.0 || v > f64::from(u32::MAX) {
+            true
+        } else {
+            let code = v as u32;
+            let word_idx = (code >> 6) as usize;
+            let in_right = word_idx < usize::from(node.cat_bitset_words)
+                && ((cat_bitsets[(node.cat_bitset_offset as usize) + word_idx] >> (code & 63)) & 1)
+                    != 0;
+            !in_right
+        }
+    };
+    Some(if go_left {
+        node.left_child as usize
+    } else {
+        node.right_child_or_leaf_id as usize
+    })
+}
+
 /// Compact 16-byte internal split descriptor inside [`FlatArrayTree`].
 #[derive(Clone, Copy)]
 struct ArrayInternalSlot {
@@ -909,8 +965,27 @@ fn eval_tree_general_leaf<R: RowHandle>(
     row: R,
 ) -> core::result::Result<TreeNode, (u32, f64)> {
     let nodes = tree.nodes();
-    if !tree.has_categorical_splits() {
-        return Ok(finish_numerical_leaf_from_idx(nodes, 0, row));
+    if !tree.has_extended_routing() {
+        if !tree.has_categorical_splits() {
+            return Ok(finish_numerical_leaf_from_idx(nodes, 0, row));
+        }
+        let cat_bitsets = tree.cat_bitsets();
+        let mut idx = 0usize;
+        loop {
+            let node = &nodes[idx];
+            if node.is_leaf() {
+                return Ok(*node);
+            }
+            let val = row.feature_f64(node.feature as usize);
+            if node.is_categorical() {
+                match step_categorical_val_fast(node, cat_bitsets, val) {
+                    Some(next) => idx = next,
+                    None => return Err((node.feature, canonicalize_f64(val))),
+                }
+            } else {
+                idx = step_numerical_val(node, val);
+            }
+        }
     }
     let cat_bitsets = tree.cat_bitsets();
     let mut idx = 0usize;
@@ -921,12 +996,12 @@ fn eval_tree_general_leaf<R: RowHandle>(
         }
         let val = row.feature_f64(node.feature as usize);
         if node.is_categorical() {
-            match step_categorical_val_fast(node, cat_bitsets, val) {
+            match step_categorical_val_ext(node, cat_bitsets, val) {
                 Some(next) => idx = next,
                 None => return Err((node.feature, canonicalize_f64(val))),
             }
         } else {
-            idx = step_numerical_val(node, val);
+            idx = step_numerical_val_ext(node, val);
         }
     }
 }
@@ -1703,7 +1778,7 @@ fn eval_tile_categorical<M: MatrixRows>(
             }
         }
 
-        if !tree.has_categorical_splits() {
+        if !tree.has_categorical_splits() && !tree.has_extended_routing() {
             // Once any thread records a categorical error, the batch call will return Err and
             // pure-numerical trees cannot discover an earlier failing row.
             if global_err != usize::MAX {
@@ -1949,7 +2024,7 @@ impl TreeEnsemble {
         }
         validate_single_row(row, self.n_features(), context)?;
         let mut acc = self.base_scores()[0];
-        if !self.has_categorical_splits() {
+        if !self.has_categorical_splits() && !self.has_extended_routing() {
             for tree in self.trees() {
                 acc += eval_tree_numerical_1(tree.nodes(), row);
             }
@@ -1987,7 +2062,7 @@ impl TreeEnsemble {
         }
         validate_single_row(row, self.n_features(), context)?;
         out.copy_from_slice(self.base_scores());
-        if !self.has_categorical_splits() {
+        if !self.has_categorical_splits() && !self.has_extended_routing() {
             for (tree_idx, tree) in self.trees().iter().enumerate() {
                 out[tree_idx % num_outputs] += eval_tree_numerical_1(tree.nodes(), row);
             }
@@ -2112,7 +2187,7 @@ impl TreeEnsemble {
         let min_grain = infer_min_grain(n_rows, trees.len());
         let row_tile = matrix.preferred_row_tile(num_outputs);
 
-        if !self.has_categorical_splits() {
+        if !self.has_categorical_splits() && !self.has_extended_routing() {
             if num_outputs == 1 {
                 let base_score = base_scores[0];
                 parallel_for_each_row_out(pool, n_rows, 1, min_grain, out, |chunk_start, chunk| {
@@ -2248,7 +2323,7 @@ impl TreeEnsemble {
         // Round down to a multiple of 8 so full tiles consist of clean 8-row octads.
         let tile_rows_cap = (max_rows_in_buf & !7).max(COL_MAJOR_TILE_ROWS);
 
-        if !self.has_categorical_splits() {
+        if !self.has_categorical_splits() && !self.has_extended_routing() {
             if num_outputs == 1 {
                 let base_score = base_scores[0];
                 parallel_for_each_row_out(pool, n_rows, 1, min_grain, out, |chunk_start, chunk| {
@@ -4460,6 +4535,535 @@ mod tests {
                         if index == expected_sliced_inf && value == f64::INFINITY
                 ));
                 assert!(out_sub.iter().all(|&x| x == 88.0_f64));
+            }
+        }
+    }
+
+    // M6-T19: End-to-end TreeEnsemble::predict_* on extended routing flags
+    // (FLAG_STRICT_LT, FLAG_ZERO_AS_MISSING, FLAG_CAT_RIGHT_BITSET) across single-row,
+    // 1T/4T batch, RowMajor, ColMajor (transposed & direct, contiguous & strided), and CSR,
+    // including imported LightGBM .txt and XGBoost .json ensembles (0-ULP parity).
+    #[test]
+    fn m6_t19_extended_routing_flags_and_imported_codecs_zero_ulp() {
+        // 1. Direct extended-flag tree truth tables on FlatTree + TreeEnsemble:
+        //    - f0: strict `< 1.0` (FLAG_STRICT_LT), default_left = false
+        //    - f1: zero-as-missing (`|x| <= LGB_ZERO_AS_MISSING_THRESHOLD`, FLAG_ZERO_AS_MISSING),
+        //          threshold = -10.0, default_left = true (so 0.0 / 1e-35f route LEFT despite 0.0 > -10.0!)
+        //    - f2: XGBoost right-going categorical bitset R = {1, 3} (FLAG_CAT_RIGHT_BITSET),
+        //          default_left = false (so NaN -> RIGHT, while -1 / 0 / 2 / 9999 -> LEFT!)
+        let t_strict = FlatTree::try_new(
+            4,
+            &[
+                TreeNode::numerical_split_with_flags(0, 1.0, 1, 2, false, true, false, 0),
+                TreeNode::leaf(-2.0, 0, 1),
+                TreeNode::leaf(2.0, 1, 1),
+            ],
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(t_strict.has_extended_routing());
+        assert!(!t_strict.has_categorical_splits());
+        // Strict `<`: 1.0.next_down() -> left (-2.0), exact 1.0 -> right (+2.0), NaN -> right (+2.0).
+        assert_eq!(
+            t_strict
+                .predict_row_f64(&[1.0_f64.next_down(), 0.0, 0.0, 0.0])
+                .unwrap(),
+            -2.0
+        );
+        assert_eq!(
+            t_strict.predict_row_f64(&[1.0, 0.0, 0.0, 0.0]).unwrap(),
+            2.0
+        );
+        assert_eq!(
+            t_strict
+                .predict_row_f64(&[f64::NAN, 0.0, 0.0, 0.0])
+                .unwrap(),
+            2.0
+        );
+
+        let t_zero_miss = FlatTree::try_new(
+            4,
+            &[
+                TreeNode::numerical_split_with_flags(1, -10.0, 1, 2, true, false, true, 0),
+                TreeNode::leaf(-5.0, 0, 1),
+                TreeNode::leaf(5.0, 1, 1),
+            ],
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(t_zero_miss.has_extended_routing());
+        let z_thr = LGB_ZERO_AS_MISSING_THRESHOLD;
+        // Zero-as-missing: 0.0, -0.0, ±z_thr, NaN all route via default_left=true -> -5.0;
+        // z_thr.next_up() is non-missing and > -10.0 -> right (+5.0).
+        for v in [0.0, -0.0, z_thr, -z_thr, f64::NAN, -10.0] {
+            assert_eq!(
+                t_zero_miss.predict_row_f64(&[0.0, v, 0.0, 0.0]).unwrap(),
+                -5.0,
+                "zero-as-missing expected LEFT for v={v:e}"
+            );
+        }
+        assert_eq!(
+            t_zero_miss
+                .predict_row_f64(&[0.0, z_thr.next_up(), 0.0, 0.0])
+                .unwrap(),
+            5.0
+        );
+        assert_eq!(
+            t_zero_miss
+                .predict_row_f64(&[0.0, -z_thr.next_up(), 0.0, 0.0])
+                .unwrap(),
+            5.0
+        );
+
+        let t_cat_right = FlatTree::try_new(
+            4,
+            &[
+                TreeNode::categorical_split_right_bitset(2, 0, 1, 1, 2, false, 0),
+                TreeNode::leaf(-3.0, 0, 1),
+                TreeNode::leaf(3.0, 1, 1),
+            ],
+            None,
+            vec![(1u64 << 1) | (1u64 << 3)],
+        )
+        .unwrap();
+        assert!(t_cat_right.has_extended_routing());
+        assert!(t_cat_right.has_categorical_splits());
+        // Categories in R={1,3} and NaN (default_left=false) -> right (+3.0);
+        // non-NaN integers outside R (0, -0.0, 2, -1, 9999, 1e12) -> left (-3.0).
+        for v in [1.0, 3.0, f64::NAN] {
+            assert_eq!(
+                t_cat_right.predict_row_f64(&[0.0, 0.0, v, 0.0]).unwrap(),
+                3.0,
+                "cat right-bitset expected RIGHT for v={v:?}"
+            );
+        }
+        for v in [0.0, -0.0, 2.0, -1.0, 9999.0, 1e12] {
+            assert_eq!(
+                t_cat_right.predict_row_f64(&[0.0, 0.0, v, 0.0]).unwrap(),
+                -3.0,
+                "cat right-bitset expected LEFT for v={v:?}"
+            );
+        }
+        assert!(matches!(
+            t_cat_right.predict_row_f64(&[0.0, 0.0, 1.5, 0.0]),
+            Err(ArborError::InvalidData { .. })
+        ));
+
+        // 2. Imported LightGBM .txt (MissingType::Zero + categorical) AND imported XGBoost .json
+        //    (strict `<`, inverted categorical bitset, binary:logistic ProbToMargin).
+        let lgb_txt = "\
+tree
+version=v4
+num_class=1
+num_tree_per_iteration=1
+label_index=0
+max_feature_idx=3
+objective=binary sigmoid:1
+feature_names=f0 f1 f2 f3
+feature_infos=none none none none
+
+Tree=0
+num_leaves=3
+num_cat=1
+split_feature=1 2
+split_gain=10.0 5.0
+threshold=-10.0 0
+decision_type=6 1
+left_child=1 -1
+right_child=-2 -3
+leaf_value=-0.75 0.5 1.25
+cat_boundaries=0 1
+cat_threshold=10
+shrinkage=1
+
+end of trees
+";
+        // decision_type=6 = 0b0110 -> default_left=true, MissingType::Zero (1 << 2).
+        // decision_type=1 = 0b0001 -> categorical, cat_threshold=10 (0b1010 -> cats {1, 3} go left).
+        let lgb_ens = TreeEnsemble::from_lightgbm_text(lgb_txt).unwrap();
+        assert!(lgb_ens.has_extended_routing());
+        assert!(lgb_ens.has_categorical_splits());
+
+        let xgb_json = r#"{
+            "version": [3, 5, 0],
+            "learner": {
+                "learner_model_param": {
+                    "base_score": "[5E-1]",
+                    "num_class": "0",
+                    "num_feature": "4",
+                    "num_target": "1"
+                },
+                "objective": { "name": "binary:logistic" },
+                "gradient_booster": {
+                    "name": "gbtree",
+                    "model": {
+                        "gbtree_model_param": { "num_parallel_tree": "1", "num_trees": "2" },
+                        "tree_info": [0, 0],
+                        "trees": [
+                            {
+                                "tree_param": { "num_nodes": "3", "num_deleted": "0", "size_leaf_vector": "0", "num_feature": "4" },
+                                "left_children": [1, -1, -1],
+                                "right_children": [2, -1, -1],
+                                "parents": [2147483647, 0, 0],
+                                "split_indices": [0, 0, 0],
+                                "split_conditions": [1.0, -0.6, 0.8],
+                                "default_left": [0, 0, 0],
+                                "split_type": [0, 0, 0],
+                                "base_weights": [0.0, -6.0, 8.0],
+                                "sum_hessian": [10.0, 5.0, 5.0],
+                                "loss_changes": [1.0, 0.0, 0.0],
+                                "categories": [],
+                                "categories_nodes": [],
+                                "categories_segments": [],
+                                "categories_sizes": []
+                            },
+                            {
+                                "tree_param": { "num_nodes": "3", "num_deleted": "0", "size_leaf_vector": "0", "num_feature": "4" },
+                                "left_children": [1, -1, -1],
+                                "right_children": [2, -1, -1],
+                                "parents": [2147483647, 0, 0],
+                                "split_indices": [2, 0, 0],
+                                "split_conditions": [0.0, -0.4, 0.9],
+                                "default_left": [0, 0, 0],
+                                "split_type": [1, 0, 0],
+                                "base_weights": [0.0, -4.0, 9.0],
+                                "sum_hessian": [10.0, 5.0, 5.0],
+                                "loss_changes": [1.0, 0.0, 0.0],
+                                "categories": [1, 3],
+                                "categories_nodes": [0],
+                                "categories_segments": [0],
+                                "categories_sizes": [2]
+                            }
+                        ]
+                    }
+                }
+            }
+        }"#;
+        let xgb_ens = TreeEnsemble::from_xgboost_json(xgb_json).unwrap();
+        assert!(xgb_ens.has_extended_routing());
+        assert!(xgb_ens.has_categorical_splits());
+
+        // Mixed ensemble: standard numerical tree (depth <= 6 -> FlatArrayTree fast path)
+        // + strict_< pure-numerical tree + zero-as-missing pure-numerical tree + cat right-bitset tree.
+        let std_num = FlatTree::try_new(
+            4,
+            &[
+                TreeNode::numerical_split(3, 0.25, 1, 2, true, 0),
+                TreeNode::leaf(0.125, 0, 1),
+                TreeNode::leaf(-0.25, 1, 1),
+            ],
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        let mixed_scalar = TreeEnsemble::try_new(
+            4,
+            vec![0.1],
+            PostTransform::Sigmoid,
+            vec![
+                std_num.clone(),
+                t_strict.clone(),
+                t_zero_miss.clone(),
+                t_cat_right.clone(),
+            ],
+        )
+        .unwrap();
+        // Pure-numerical extended ensemble (no categorical splits, HAS extended routing!).
+        let num_ext_scalar = TreeEnsemble::try_new(
+            4,
+            vec![-0.2],
+            PostTransform::Exp,
+            vec![std_num.clone(), t_strict.clone(), t_zero_miss.clone()],
+        )
+        .unwrap();
+        // Multi-output Softmax extended ensemble (K = 3).
+        let ext_multi = TreeEnsemble::try_new(
+            4,
+            vec![0.1, -0.2, 0.05],
+            PostTransform::Softmax,
+            vec![
+                t_strict,
+                t_zero_miss,
+                t_cat_right,
+                std_num.clone(),
+                std_num.clone(),
+                std_num,
+            ],
+        )
+        .unwrap();
+
+        #[cfg(miri)]
+        const N_ROWS: usize = 36;
+        #[cfg(not(miri))]
+        const N_ROWS: usize = 160;
+        const N_COLS: usize = 4;
+
+        let mut rm64 = Vec::with_capacity(N_ROWS * N_COLS);
+        let f0_vals = [
+            1.0_f64.next_down(),
+            1.0,
+            1.0_f64.next_up(),
+            0.0,
+            f64::NAN,
+            -2.0,
+        ];
+        let f1_vals = [
+            0.0,
+            -0.0,
+            z_thr,
+            z_thr.next_up(),
+            -10.0,
+            -10.5,
+            f64::NAN,
+            5.0,
+        ];
+        let f2_vals = [0.0, 1.0, 2.0, 3.0, -1.0, 9999.0, f64::NAN];
+        let f3_vals = [0.0, 0.25, 0.5, f64::NAN, -1.0];
+        for r in 0..N_ROWS {
+            rm64.push(f0_vals[r % f0_vals.len()]);
+            rm64.push(f1_vals[(r / 2) % f1_vals.len()]);
+            rm64.push(f2_vals[(r / 3) % f2_vals.len()]);
+            rm64.push(f3_vals[(r / 5) % f3_vals.len()]);
+        }
+        let rm32: Vec<f32> = rm64.iter().map(|&v| v as f32).collect();
+        let cm64 = dense_to_col_major(&rm64, N_ROWS, N_COLS);
+        let cm32 = dense_to_col_major(&rm32, N_ROWS, N_COLS);
+        let (ip64, idx64, val64) = dense_to_csr(&rm64, N_ROWS, N_COLS);
+        let (ip32, idx32, val32) = dense_to_csr(&rm32, N_ROWS, N_COLS);
+
+        let v_rm64 = RowMajorView::try_new(&rm64, N_ROWS, N_COLS).unwrap();
+        let v_rm32 = RowMajorView::try_new(&rm32, N_ROWS, N_COLS).unwrap();
+        let v_cm64 = ColMajorView::try_new(&cm64, N_ROWS, N_COLS).unwrap();
+        let v_cm32 = ColMajorView::try_new(&cm32, N_ROWS, N_COLS).unwrap();
+        let v_csr64 = CsrView::try_new(N_ROWS, N_COLS, &ip64, &idx64, &val64).unwrap();
+        let v_csr32 = CsrView::try_new(N_ROWS, N_COLS, &ip32, &idx32, &val32).unwrap();
+
+        let pool1 = ThreadPool::new(1).unwrap();
+        let pool4 = ThreadPool::new(4).unwrap();
+
+        let scalar_ensembles = [
+            ("lgb_imported", &lgb_ens),
+            ("xgb_imported", &xgb_ens),
+            ("mixed_scalar", &mixed_scalar),
+            ("num_ext_scalar", &num_ext_scalar),
+        ];
+
+        for (name, ens) in scalar_ensembles {
+            for raw_margin in [true, false] {
+                let uses_exp = !raw_margin && ens.post_transform() != PostTransform::Identity;
+                let ref64: Vec<f64> = (0..N_ROWS)
+                    .map(|r| {
+                        let row = &rm64[r * N_COLS..(r + 1) * N_COLS];
+                        if raw_margin {
+                            ens.predict_row_raw_f64(row).unwrap()
+                        } else {
+                            ens.predict_row_f64(row).unwrap()
+                        }
+                    })
+                    .collect();
+                let ref32: Vec<f64> = (0..N_ROWS)
+                    .map(|r| {
+                        let row = &rm32[r * N_COLS..(r + 1) * N_COLS];
+                        if raw_margin {
+                            ens.predict_row_raw_f32(row).unwrap()
+                        } else {
+                            ens.predict_row_f32(row).unwrap()
+                        }
+                    })
+                    .collect();
+
+                // Single-row `_into` must match scalar single-row to 0 ULP.
+                let mut single_buf = [0.0_f64; 1];
+                for r in 0..N_ROWS {
+                    let row = &rm64[r * N_COLS..(r + 1) * N_COLS];
+                    if raw_margin {
+                        ens.predict_row_raw_f64_into(row, &mut single_buf).unwrap();
+                    } else {
+                        ens.predict_row_f64_into(row, &mut single_buf).unwrap();
+                    }
+                    assert_pred_match(
+                        single_buf[0],
+                        ref64[r],
+                        uses_exp,
+                        &format!("{name} into64 raw={raw_margin} r={r}"),
+                    );
+                }
+
+                for pool in [&pool1, &pool4] {
+                    for (tag, block, expected) in [
+                        ("rm64", RowBlockView::from(v_rm64), &ref64),
+                        ("cm64", RowBlockView::from(v_cm64), &ref64),
+                        ("csr64", RowBlockView::from(v_csr64), &ref64),
+                        ("rm32", RowBlockView::from(v_rm32), &ref32),
+                        ("cm32", RowBlockView::from(v_cm32), &ref32),
+                        ("csr32", RowBlockView::from(v_csr32), &ref32),
+                    ] {
+                        let got = ens.predict_block(block, raw_margin, pool).unwrap();
+                        for (r, (&g, &e)) in got.iter().zip(expected).enumerate() {
+                            assert_pred_match(
+                                g,
+                                e,
+                                uses_exp,
+                                &format!(
+                                    "{name} {tag} raw={raw_margin} t={} r={r}",
+                                    pool.num_threads()
+                                ),
+                            );
+                        }
+                    }
+
+                    // Strided ColMajor slice verification.
+                    let cm_slice = v_cm64.slice_rows(3..N_ROWS).unwrap();
+                    let got_sub = ens
+                        .predict_block(cm_slice.into(), raw_margin, pool)
+                        .unwrap();
+                    for (i, (&g, &e)) in got_sub.iter().zip(&ref64[3..]).enumerate() {
+                        assert_pred_match(
+                            g,
+                            e,
+                            uses_exp,
+                            &format!("{name} cm64_strided raw={raw_margin} i={i}"),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Verify exact analytical predictions on XGBoost imported model for tricky rows:
+        // base_score = 0.5 -> logit(0.5) = 0.0.
+        // Row [1.0, 0.0, 1.0, 0.0]: tree0 (1.0 < 1.0 false -> +0.8), tree1 (cat 1 in {1,3} -> right +0.9) => raw = 1.7.
+        assert_eq!(
+            xgb_ens
+                .predict_row_raw_f64(&[1.0, 0.0, 1.0, 0.0])
+                .unwrap()
+                .to_bits(),
+            (f64::from(0.8_f32) + f64::from(0.9_f32)).to_bits()
+        );
+        // Row [0.9999999, 0.0, -1.0, 0.0]: tree0 (<1.0 -> -0.6), tree1 (-1 not in {1,3} -> left -0.4) => raw = -1.0.
+        assert_eq!(
+            xgb_ens
+                .predict_row_raw_f64(&[1.0_f64.next_down(), 0.0, -1.0, 0.0])
+                .unwrap()
+                .to_bits(),
+            (f64::from(-0.6_f32) + f64::from(-0.4_f32)).to_bits()
+        );
+        // Row [NaN, 0.0, NaN, 0.0]: tree0 (default_left=0 -> +0.8), tree1 (default_left=0 -> +0.9).
+        assert_eq!(
+            xgb_ens
+                .predict_row_raw_f64(&[f64::NAN, 0.0, f64::NAN, 0.0])
+                .unwrap()
+                .to_bits(),
+            (f64::from(0.8_f32) + f64::from(0.9_f32)).to_bits()
+        );
+
+        // Verify exact analytical predictions on LightGBM imported model:
+        // Root node 0: f1 zero-as-missing, thresh=-10.0, default_left=true -> left=node 1, right=leaf1 (0.5).
+        // Node 1: f2 categorical, cats {1, 3} -> left=leaf0 (-0.75), right=leaf2 (1.25).
+        assert_eq!(
+            lgb_ens
+                .predict_row_raw_f64(&[0.0, 0.0, 1.0, 0.0])
+                .unwrap()
+                .to_bits(),
+            (-0.75_f64).to_bits()
+        );
+        assert_eq!(
+            lgb_ens
+                .predict_row_raw_f64(&[0.0, z_thr, 2.0, 0.0])
+                .unwrap()
+                .to_bits(),
+            (1.25_f64).to_bits()
+        );
+        assert_eq!(
+            lgb_ens
+                .predict_row_raw_f64(&[0.0, z_thr.next_up(), 1.0, 0.0])
+                .unwrap()
+                .to_bits(),
+            (0.5_f64).to_bits()
+        );
+
+        // Verify wide ColMajor (n_cols > COL_MAJOR_TILE_MAX_COLS) non-transposed extended routing.
+        let wide_cols = COL_MAJOR_TILE_MAX_COLS + 4;
+        let wide_tree = FlatTree::try_new(
+            wide_cols,
+            &[
+                TreeNode::numerical_split_with_flags(
+                    (wide_cols - 1) as u32,
+                    1.0,
+                    1,
+                    2,
+                    false,
+                    true,
+                    false,
+                    0,
+                ),
+                TreeNode::leaf(-1.5, 0, 1),
+                TreeNode::leaf(1.5, 1, 1),
+            ],
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        let wide_ens = TreeEnsemble::try_new(
+            wide_cols,
+            vec![0.25],
+            PostTransform::Identity,
+            vec![wide_tree],
+        )
+        .unwrap();
+        let wide_rows = 24usize;
+        let mut wide_rm = vec![0.0_f64; wide_rows * wide_cols];
+        for r in 0..wide_rows {
+            wide_rm[r * wide_cols + (wide_cols - 1)] = match r % 3 {
+                0 => 1.0_f64.next_down(),
+                1 => 1.0,
+                _ => f64::NAN,
+            };
+        }
+        let wide_cm = dense_to_col_major(&wide_rm, wide_rows, wide_cols);
+        let wide_v_cm = ColMajorView::try_new(&wide_cm, wide_rows, wide_cols).unwrap();
+        let wide_got = wide_ens
+            .predict_block(wide_v_cm.into(), true, &pool4)
+            .unwrap();
+        for (r, &g) in wide_got.iter().enumerate() {
+            let exp = wide_ens
+                .predict_row_raw_f64(&wide_rm[r * wide_cols..(r + 1) * wide_cols])
+                .unwrap();
+            assert_eq!(g.to_bits(), exp.to_bits(), "wide cm extended r={r}");
+        }
+
+        // Multi-output Softmax extended routing across single-row and 1T/4T RowMajor/ColMajor/CSR.
+        for raw_margin in [true, false] {
+            let mut ref_m = vec![0.0_f64; N_ROWS * 3];
+            for r in 0..N_ROWS {
+                let row = &rm64[r * N_COLS..(r + 1) * N_COLS];
+                if raw_margin {
+                    ext_multi
+                        .predict_row_raw_f64_into(row, &mut ref_m[r * 3..(r + 1) * 3])
+                        .unwrap();
+                } else {
+                    ext_multi
+                        .predict_row_f64_into(row, &mut ref_m[r * 3..(r + 1) * 3])
+                        .unwrap();
+                }
+            }
+            for pool in [&pool1, &pool4] {
+                for block in [
+                    RowBlockView::from(v_rm64),
+                    RowBlockView::from(v_cm64),
+                    RowBlockView::from(v_csr64),
+                ] {
+                    let got = ext_multi.predict_block(block, raw_margin, pool).unwrap();
+                    for (i, (&g, &e)) in got.iter().zip(&ref_m).enumerate() {
+                        assert_pred_match(
+                            g,
+                            e,
+                            !raw_margin,
+                            &format!("ext_multi raw={raw_margin} t={} i={i}", pool.num_threads()),
+                        );
+                    }
+                }
             }
         }
     }

@@ -13,10 +13,11 @@ use arborsum::gbdt::{metrics, validate_gbdt_config};
 use arborsum::shap::ShapOutputLayout;
 use arborsum::{
     ArborError, BinaryAuc, BinaryLogLoss, BoostingConfig, BuiltinMetric, EarlyStopAction,
-    EarlyStoppingTracker, EvalFeatures, EvalSet, EvalTargets, FeatureKind, FitOptions, GbdtBooster,
+    EarlyStoppingTracker, EvalFeatures, EvalSet, EvalTargets, FeatureKind, FitOptions,
+    GBDT_MODEL_JSON_FORMAT, GBDT_MODEL_JSON_VERSION, GBDT_SECTION_VERSION, GbdtBooster, GbdtModel,
     GossConfig, HuberLoss, Mae, Metric, MulticlassLogLoss, NdcgAtK, Objective, ObjectiveSpec,
-    PoissonDeviance, QuantileLoss, Result, Rmse, RowMajorView, TrainingTargets, TreeGrowthPolicy,
-    TweedieDeviance, VERSION,
+    PoissonDeviance, QuantileLoss, Result, Rmse, RowMajorView, TrainingTargets, TreeEnsemble,
+    TreeGrowthPolicy, TweedieDeviance, VERSION, io,
 };
 
 #[test]
@@ -498,4 +499,214 @@ fn m5_t23_custom_objective_and_custom_higher_is_better_metric_with_early_stoppin
         batch_score.to_bits(),
         "custom metric incremental best_score must match batch evaluation bit-for-bit"
     );
+
+    // Custom objective/metric model also serializes cleanly via .arbor & JSON without leaking.
+    let bin_bytes = model.to_arbor_bytes();
+    let dec_bin = GbdtModel::from_arbor_bytes(&bin_bytes).unwrap();
+    assert_eq!(dec_bin.ensemble(), model.ensemble());
+    assert_eq!(dec_bin.training_metrics()[0].metric_name, "custom");
+    assert_eq!(dec_bin.eval_metrics()[0].metric_name, "custom");
+
+    let json_str = model.to_json_string().unwrap();
+    let dec_json = GbdtModel::from_json_str(&json_str).unwrap();
+    assert_eq!(dec_json.ensemble(), model.ensemble());
+    assert_eq!(dec_json.training_metrics()[0].metric_name, "custom");
+    assert_eq!(dec_json.eval_metrics()[0].metric_name, "custom");
+}
+
+// M6 Facade End-to-End Test: .arbor v1 binary, RFC-8259 JSON, LightGBM .txt & XGBoost .json
+// round-trips, imported extended-routing inference, and 0-ULP 1T == NT determinism on WideSparseEfb.
+#[test]
+fn m6_facade_codecs_cross_framework_interop_extended_routing_and_determinism() {
+    assert_eq!(io::ARBOR_FORMAT_VERSION, 1);
+    assert_eq!(GBDT_SECTION_VERSION, 1);
+    assert_eq!(GBDT_MODEL_JSON_FORMAT, "arborsum.gbdt_model.v1");
+    assert_eq!(GBDT_MODEL_JSON_VERSION, 1);
+
+    // 1. Train categorical + NaN binary model with early stopping and round-trip via .arbor & JSON.
+    let cat_ds = SyntheticDataset::generate(&SyntheticSpec {
+        kind: WorkloadKind::CategoricalRich,
+        scale: WorkloadScale::Smoke,
+        n_rows: 500,
+        n_cols: 12,
+        seed: 6001,
+    })
+    .unwrap();
+    let split = 380usize;
+    let mut feats = cat_ds.features.clone();
+    for r in (0..cat_ds.n_rows).step_by(11) {
+        feats[r * cat_ds.n_cols] = f32::NAN;
+    }
+    let tr = RowMajorView::try_new(&feats[..split * cat_ds.n_cols], split, cat_ds.n_cols).unwrap();
+    let va = RowMajorView::try_new(
+        &feats[split * cat_ds.n_cols..],
+        cat_ds.n_rows - split,
+        cat_ds.n_cols,
+    )
+    .unwrap();
+    let va_f64: Vec<f64> = feats[split * cat_ds.n_cols..]
+        .iter()
+        .map(|&v| f64::from(v))
+        .collect();
+    let va_view_f64 = RowMajorView::try_new(&va_f64, cat_ds.n_rows - split, cat_ds.n_cols).unwrap();
+
+    let mut cfg = BoostingConfig {
+        objective: ObjectiveSpec::BinaryLogLoss,
+        n_estimators: 12,
+        learning_rate: 0.12,
+        early_stopping_rounds: Some(5),
+        ..BoostingConfig::default()
+    };
+    cfg.growth.policy = TreeGrowthPolicy::LeafWise {
+        num_leaves: 9,
+        max_depth: Some(4),
+    };
+    cfg.growth.min_child_samples = 6;
+    cfg.regularization.reg_lambda = 1.0;
+    cfg.parallelism.num_threads = Some(2);
+    cfg.determinism.deterministic = true;
+
+    let eval_set =
+        EvalSet::from_row_major_f32(va, &cat_ds.targets[split..]).with_metric(&BinaryAuc);
+    let model = GbdtBooster::new(cfg)
+        .unwrap()
+        .fit_row_major_f32_with_options(
+            tr,
+            &cat_ds.targets[..split],
+            FitOptions::new()
+                .with_feature_kinds(&cat_ds.feature_kinds)
+                .with_eval_set(eval_set),
+        )
+        .unwrap();
+
+    // .arbor v1 binary round-trip + TreeEnsemble::from_arbor_bytes skip.
+    let arbor_bytes = model.to_arbor_bytes();
+    let dec_bin = GbdtModel::from_arbor_bytes(&arbor_bytes).unwrap();
+    assert_eq!(dec_bin, model);
+    let dec_ens_only = TreeEnsemble::from_arbor_bytes(&arbor_bytes).unwrap();
+    assert_eq!(&dec_ens_only, model.ensemble());
+
+    // RFC-8259 JSON round-trip.
+    let json_str = model.to_json_string().unwrap();
+    let dec_json = GbdtModel::from_json_str(&json_str).unwrap();
+    assert_eq!(dec_json, model);
+
+    let orig_preds = model.predict_row_major_f32(va).unwrap();
+    let bin_preds = dec_bin.predict_row_major_f32(va).unwrap();
+    let json_preds = dec_json.predict_row_major_f32(va).unwrap();
+    for (i, ((&o, &b), &j)) in orig_preds
+        .iter()
+        .zip(&bin_preds)
+        .zip(&json_preds)
+        .enumerate()
+    {
+        assert_eq!(o.to_bits(), b.to_bits(), "arbor pred[{i}] mismatch");
+        assert_eq!(o.to_bits(), j.to_bits(), "json pred[{i}] mismatch");
+    }
+
+    // 2. LightGBM .txt export -> TreeEnsemble::from_lightgbm_text -> 0-ULP parity on f64.
+    let pool = ThreadPool::new(2).unwrap();
+    let lgb_txt = model.to_lightgbm_text().unwrap();
+    let lgb_ens = TreeEnsemble::from_lightgbm_text(&lgb_txt).unwrap();
+    let native_f64 = model
+        .ensemble()
+        .predict_block(va_view_f64.into(), false, &pool)
+        .unwrap();
+    let lgb_f64 = lgb_ens
+        .predict_block(va_view_f64.into(), false, &pool)
+        .unwrap();
+    for (i, (&n, &l)) in native_f64.iter().zip(&lgb_f64).enumerate() {
+        assert_eq!(n.to_bits(), l.to_bits(), "lgb pred[{i}] mismatch");
+    }
+
+    // 3. XGBoost .json export -> TreeEnsemble::from_xgboost_json (extended routing: STRICT_LT +
+    //    CAT_RIGHT_BITSET) -> tight f32 parity.
+    let xgb_json = model.to_xgboost_json().unwrap();
+    let xgb_ens = TreeEnsemble::from_xgboost_json(&xgb_json).unwrap();
+    assert!(xgb_ens.has_extended_routing());
+    let xgb_preds = xgb_ens.predict_block(va.into(), false, &pool).unwrap();
+    for (i, (&n, &x)) in orig_preds.iter().zip(&xgb_preds).enumerate() {
+        assert!(
+            (n - x).abs() <= 1e-5,
+            "xgb pred[{i}] diff={} > 1e-5 (native={n}, xgb={x})",
+            (n - x).abs()
+        );
+    }
+
+    // 4. Imported LightGBM MissingType::Zero extended routing end-to-end through facade.
+    let lgb_zero_txt = "\
+tree
+version=v4
+num_class=1
+num_tree_per_iteration=1
+label_index=0
+max_feature_idx=1
+objective=regression
+feature_names=f0 f1
+feature_infos=none none
+
+Tree=0
+num_leaves=2
+num_cat=0
+split_feature=0
+split_gain=1.0
+threshold=-5.0
+decision_type=6
+left_child=-1
+right_child=-2
+leaf_value=-10.0 10.0
+shrinkage=1
+
+end of trees
+";
+    let lgb_zero_ens = TreeEnsemble::from_lightgbm_text(lgb_zero_txt).unwrap();
+    assert!(lgb_zero_ens.has_extended_routing());
+    assert_eq!(lgb_zero_ens.predict_row_f64(&[0.0, 0.0]).unwrap(), -10.0);
+    assert_eq!(
+        lgb_zero_ens.predict_row_f64(&[f64::NAN, 0.0]).unwrap(),
+        -10.0
+    );
+    assert_eq!(lgb_zero_ens.predict_row_f64(&[1.0, 0.0]).unwrap(), 10.0);
+
+    // 5. 0-ULP 1T == 4T determinism on WideSparseEfb through top-level `arborsum::GbdtBooster`.
+    let wide = SyntheticDataset::generate(&SyntheticSpec {
+        kind: WorkloadKind::WideSparseEfb,
+        scale: WorkloadScale::Smoke,
+        n_rows: 1_000,
+        n_cols: 64,
+        seed: 6002,
+    })
+    .unwrap();
+    let wide_view = RowMajorView::try_new(&wide.features, wide.n_rows, wide.n_cols).unwrap();
+    let mut det_cfg = BoostingConfig {
+        objective: ObjectiveSpec::L2,
+        n_estimators: 8,
+        learning_rate: 0.1,
+        ..BoostingConfig::default()
+    };
+    det_cfg.determinism.seed = 6002;
+    det_cfg.determinism.deterministic = true;
+    det_cfg.determinism.deterministic_row_block_size = 256;
+    det_cfg.growth.min_child_samples = 4;
+
+    let mut cfg1 = det_cfg.clone();
+    cfg1.parallelism.num_threads = Some(1);
+    let m1 = GbdtBooster::new(cfg1)
+        .unwrap()
+        .fit_row_major_f32(wide_view, &wide.targets)
+        .unwrap();
+
+    let mut cfg4 = det_cfg;
+    cfg4.parallelism.num_threads = Some(4);
+    let m4 = GbdtBooster::new(cfg4)
+        .unwrap()
+        .fit_row_major_f32(wide_view, &wide.targets)
+        .unwrap();
+
+    assert_eq!(m1.ensemble(), m4.ensemble());
+    let p1 = m1.predict_row_major_f32(wide_view).unwrap();
+    let p4 = m4.predict_row_major_f32(wide_view).unwrap();
+    for (i, (&a, &b)) in p1.iter().zip(&p4).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "WideSparseEfb 1T vs 4T row {i}");
+    }
 }
