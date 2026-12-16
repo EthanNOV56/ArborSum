@@ -1,0 +1,2220 @@
+//! Zero-allocation parallel sample partitioner operating over [`DoubleIndexBuf`].
+
+#![deny(unsafe_code)]
+
+use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::Mutex;
+
+use crate::arena::{DoubleIndexBuf, PerThreadScratch};
+use crate::config::DeterminismConfig;
+use crate::error::{ArborError, Result};
+use crate::parallel::{CacheLineAligned, MAX_POOL_THREADS, ThreadPool};
+use crate::partition::scalar::{
+    DECISION_BLOCK_ROWS, compress_block_from_bitmap_scalar, eval_dense_u8_block_scalar,
+    eval_sparse_block_scalar, partition_dense_u8_inplace_left_scalar,
+    partition_sparse_inplace_left_scalar, scan_indices_bounds_and_sorted,
+};
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+use crate::partition::simd_x86::{
+    compress_block_from_bitmap_avx2, eval_dense_u8_block_avx2, partition_dense_u8_inplace_left_avx2,
+};
+use crate::partition::{
+    NodeRange, PartitionBackend, PartitionColumn, ScatterCursor, SplitDecision, is_avx2_available,
+    oob_index_error,
+};
+
+/// Number of 512-row decision blocks grouped into one dynamic chunk in fast non-deterministic mode
+/// (`8 * 512 = 4,096` rows = `16 KiB` of `u32` indices, fitting cleanly in L1d/L2).
+#[cfg(not(miri))]
+const FAST_CHUNK_BLOCKS: usize = 8;
+
+/// Reduced chunk granularity under Miri so multi-chunk fast parallel paths execute quickly.
+#[cfg(miri)]
+const FAST_CHUNK_BLOCKS: usize = 1;
+
+/// Row count threshold below which non-deterministic splits run inline with zero barrier overhead.
+#[cfg(not(miri))]
+const FAST_SERIAL_THRESHOLD: usize = 16_384;
+
+/// Reduced parallel threshold under Miri so `split_parallel_fast` is exercised under Miri.
+#[cfg(miri)]
+const FAST_SERIAL_THRESHOLD: usize = 64;
+
+/// Maximum concurrent stack-allocated scatter slots per Pass-2 broadcast wave (`0` heap allocations).
+const MAX_SCATTER_SLOTS: usize = 64;
+
+/// Sentinel value in `oob_sentinel: AtomicU64` indicating no out-of-bounds index was observed.
+const NO_OOB_SENTINEL: u64 = u64::MAX;
+
+/// Per-thread pre-allocated scratch state for hybrid-locality (`deterministic = false`) splits.
+#[derive(Debug)]
+struct ThreadPartitionState {
+    /// Pre-reserved chunk IDs claimed by this thread during Pass 1 (`0` reallocations).
+    claimed_chunks: Vec<u32>,
+    /// Sum of left-going rows across all chunks claimed by this thread.
+    left_total: usize,
+    /// Sum of right-going rows across all chunks claimed by this thread.
+    right_total: usize,
+}
+
+impl ThreadPartitionState {
+    fn with_chunk_capacity(max_chunks: usize) -> Self {
+        Self {
+            claimed_chunks: Vec::with_capacity(max_chunks),
+            left_total: 0,
+            right_total: 0,
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.claimed_chunks.clear();
+        self.left_total = 0;
+        self.right_total = 0;
+    }
+}
+
+/// Stack-allocated per-worker Pass-2 scatter assignment for deterministic prefix-sum splits.
+struct DetScatterSlot<'a> {
+    block_start: usize,
+    block_end: usize,
+    left_out: &'a mut [u32],
+    right_out: &'a mut [u32],
+}
+
+/// Stack-allocated per-worker Pass-2 scatter assignment for hybrid-locality fast splits.
+struct FastScatterSlot<'a> {
+    left_out: &'a mut [u32],
+    right_out: &'a mut [u32],
+}
+
+/// Stack-allocated per-worker slice pair for parallel copy-back.
+struct CopyBackSlot<'a> {
+    dst: &'a mut [u32],
+    src: &'a [u32],
+}
+
+/// Pre-allocated zero-iteration-allocation sample partitioner operating over [`DoubleIndexBuf`].
+#[derive(Debug)]
+pub struct DataPartition {
+    num_rows: usize,
+    backend: PartitionBackend,
+    /// Pre-allocated 64B-aligned 512-row decision bitmap blocks (`125 KiB` per `1M` rows).
+    decision_blocks: Vec<CacheLineAligned<[AtomicU64; 8]>>,
+    /// Pre-allocated per-512-row-block left sample counts (`3.9 KiB` per `1M` rows).
+    block_left_counts: Vec<AtomicU16>,
+    /// Pre-allocated 128B-padded per-thread partition workspaces (`claimed_chunks` + totals).
+    thread_scratch: PerThreadScratch<ThreadPartitionState>,
+}
+
+impl DataPartition {
+    /// Pre-allocates reusable partition scratch structures for up to `num_rows` samples
+    /// and `max_threads` worker threads.
+    ///
+    /// Rejects `num_rows == 0`, `num_rows > u32::MAX as usize`, `max_threads == 0`, or
+    /// `max_threads > MAX_POOL_THREADS` with [`ArborError::InvalidConfig`].
+    pub fn try_new(num_rows: usize, max_threads: usize) -> Result<Self> {
+        if num_rows == 0 || u32::try_from(num_rows).is_err() {
+            return Err(ArborError::InvalidConfig {
+                field: "num_rows",
+                reason: format!("must be in 1..={}, got {num_rows}", u32::MAX),
+            });
+        }
+        if max_threads == 0 || max_threads > MAX_POOL_THREADS {
+            return Err(ArborError::InvalidConfig {
+                field: "max_threads",
+                reason: format!("must be in 1..={MAX_POOL_THREADS}, got {max_threads}"),
+            });
+        }
+
+        let num_blocks = num_rows.div_ceil(DECISION_BLOCK_ROWS);
+        let max_chunks = num_blocks.div_ceil(FAST_CHUNK_BLOCKS);
+
+        let mut decision_blocks = Vec::with_capacity(num_blocks);
+        for _ in 0..num_blocks {
+            decision_blocks.push(CacheLineAligned::new([const { AtomicU64::new(0) }; 8]));
+        }
+
+        let mut block_left_counts = Vec::with_capacity(num_blocks);
+        for _ in 0..num_blocks {
+            block_left_counts.push(AtomicU16::new(0));
+        }
+
+        let thread_scratch = PerThreadScratch::try_new_with(max_threads, |_| {
+            ThreadPartitionState::with_chunk_capacity(max_chunks)
+        })?;
+
+        Ok(Self {
+            num_rows,
+            backend: PartitionBackend::Auto,
+            decision_blocks,
+            block_left_counts,
+            thread_scratch,
+        })
+    }
+
+    /// Logical number of rows this partitioner was allocated for.
+    #[inline]
+    pub fn num_rows(&self) -> usize {
+        self.num_rows
+    }
+
+    /// Maximum thread-pool size supported without reallocation.
+    #[inline]
+    pub fn max_threads(&self) -> usize {
+        self.thread_scratch.num_threads()
+    }
+
+    /// Currently configured execution backend ([`PartitionBackend::Auto`] by default).
+    #[inline]
+    pub fn backend(&self) -> PartitionBackend {
+        self.backend
+    }
+
+    /// Configures the execution backend for subsequent [`Self::split`] calls without reallocating.
+    #[inline]
+    pub fn set_backend(&mut self, backend: PartitionBackend) {
+        self.backend = backend;
+    }
+
+    /// Builder-style helper configuring the execution backend on construction.
+    #[inline]
+    pub fn with_backend(mut self, backend: PartitionBackend) -> Self {
+        self.backend = backend;
+        self
+    }
+
+    /// Full root [`NodeRange`] covering `0..self.num_rows()`.
+    #[inline]
+    pub fn root_range(&self) -> NodeRange {
+        NodeRange::new(0, self.num_rows)
+    }
+
+    /// Partitions `indices.active()[range]` into contiguous `(left_range, right_range)` child
+    /// slices with zero heap allocations, dispatching according to [`Self::backend`].
+    ///
+    /// - Under `determinism.deterministic == true`, preserves exact relative sample order and
+    ///   produces bit-for-bit identical `indices.active()` across `1..=max_threads` threads.
+    /// - Under `determinism.deterministic == false`, uses hybrid-locality dynamic chunking so
+    ///   fast cores naturally claim and scatter more L2-warm work.
+    /// - Returns [`ArborError::InvalidConfig`] if [`PartitionBackend::Avx2`] is selected on a
+    ///   platform or runtime (such as Miri) where AVX2 is unavailable.
+    pub fn split(
+        &mut self,
+        indices: &mut DoubleIndexBuf,
+        range: NodeRange,
+        column: PartitionColumn<'_>,
+        decision: SplitDecision<'_>,
+        determinism: &DeterminismConfig,
+        pool: &ThreadPool,
+    ) -> Result<(NodeRange, NodeRange)> {
+        let use_avx2 = resolve_use_avx2(self.backend)?;
+        determinism.validate()?;
+        column.validate()?;
+
+        if indices.len() != self.num_rows {
+            return Err(ArborError::ShapeMismatch {
+                context: "DataPartition::indices",
+                expected: self.num_rows,
+                actual: indices.len(),
+            });
+        }
+        if column.num_rows() != self.num_rows {
+            return Err(ArborError::ShapeMismatch {
+                context: "DataPartition::column",
+                expected: self.num_rows,
+                actual: column.num_rows(),
+            });
+        }
+        if pool.num_threads() > self.max_threads() {
+            return Err(ArborError::ShapeMismatch {
+                context: "DataPartition::pool",
+                expected: self.max_threads(),
+                actual: pool.num_threads(),
+            });
+        }
+
+        range.validate(self.num_rows)?;
+        decision.validate(column.num_bins())?;
+
+        if range.len == 0 {
+            return Ok((
+                NodeRange::new(range.start, 0),
+                NodeRange::new(range.start, 0),
+            ));
+        }
+
+        if let PartitionColumn::Trivial { .. } = column {
+            let _ =
+                scan_indices_bounds_and_sorted(&indices.active()[range.as_range()], self.num_rows)?;
+            return Ok(degenerate_ranges(range, decision.eval_bin(0)));
+        }
+
+        let run_serial = pool.num_threads() == 1
+            || (determinism.deterministic && range.len <= determinism.deterministic_row_block_size)
+            || (!determinism.deterministic && range.len <= FAST_SERIAL_THRESHOLD);
+
+        if run_serial {
+            return split_serial(indices, range, column, decision, use_avx2);
+        }
+
+        if determinism.deterministic {
+            self.split_parallel_deterministic(indices, range, column, decision, pool, use_avx2)
+        } else {
+            self.split_parallel_fast(indices, range, column, decision, pool, use_avx2)
+        }
+    }
+
+    /// Order-preserving two-pass parallel prefix-sum split (`1T == NT` bit-for-bit identical).
+    fn split_parallel_deterministic(
+        &mut self,
+        indices: &mut DoubleIndexBuf,
+        range: NodeRange,
+        column: PartitionColumn<'_>,
+        decision: SplitDecision<'_>,
+        pool: &ThreadPool,
+        use_avx2: bool,
+    ) -> Result<(NodeRange, NodeRange)> {
+        let num_blocks = range.len.div_ceil(DECISION_BLOCK_ROWS);
+        let lut = decision.build_u8_lut();
+        let oob_sentinel = AtomicU64::new(NO_OOB_SENTINEL);
+
+        let chunk_blocks = if num_blocks >= pool.num_threads().saturating_mul(16) {
+            FAST_CHUNK_BLOCKS
+        } else {
+            (num_blocks / (pool.num_threads().saturating_mul(2))).max(1)
+        };
+
+        // Pass 1: Dynamically claim 512-row blocks and populate cache-line-aligned decision bitmaps.
+        {
+            let active_range = &indices.active()[range.as_range()];
+            let decision_blocks = &self.decision_blocks[..num_blocks];
+            let block_left_counts = &self.block_left_counts[..num_blocks];
+
+            pool.for_each_dynamic(num_blocks, chunk_blocks, |_tid, block_range| {
+                for b in block_range {
+                    if oob_sentinel.load(Ordering::Relaxed) != NO_OOB_SENTINEL {
+                        return;
+                    }
+                    let row_start = b * DECISION_BLOCK_ROWS;
+                    let row_end = (row_start + DECISION_BLOCK_ROWS).min(range.len);
+                    let slice = &active_range[row_start..row_end];
+                    match eval_block_dispatch(slice, column, decision, &lut, use_avx2) {
+                        Ok((words, left_cnt)) => {
+                            store_decision_block(&decision_blocks[b], &words);
+                            block_left_counts[b].store(left_cnt, Ordering::Relaxed);
+                        }
+                        Err(bad_rid) => {
+                            let _ = oob_sentinel.compare_exchange(
+                                NO_OOB_SENTINEL,
+                                u64::from(bad_rid),
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                            );
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+
+        let observed_oob = oob_sentinel.load(Ordering::Relaxed);
+        if observed_oob != NO_OOB_SENTINEL {
+            return Err(oob_index_error(observed_oob as u32, self.num_rows));
+        }
+
+        // Prefix reduction over compact `AtomicU16` block counts (L1d-resident).
+        let mut total_left = 0usize;
+        for cnt in &self.block_left_counts[..num_blocks] {
+            total_left += usize::from(cnt.load(Ordering::Relaxed));
+        }
+        if total_left == 0 || total_left == range.len {
+            return Ok(degenerate_ranges(range, total_left == range.len));
+        }
+
+        let total_right = range.len - total_left;
+        let parts = pool.num_threads().min(num_blocks).min(MAX_SCATTER_SLOTS);
+
+        // Pass 2: Pre-split `&mut scratch[range]` into `parts` disjoint super-ranges in strict
+        // ascending block order `0..num_blocks` and scatter in parallel with zero allocations.
+        {
+            let (active_all, scratch_all) = indices.active_and_scratch_mut();
+            let active_range = &active_all[range.as_range()];
+            let scratch_range = &mut scratch_all[range.as_range()];
+            let (mut rem_left, mut rem_right) = scratch_range.split_at_mut(total_left);
+
+            let slots: [CacheLineAligned<Mutex<Option<DetScatterSlot<'_>>>>; MAX_SCATTER_SLOTS] =
+                [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_SCATTER_SLOTS];
+
+            let base = num_blocks / parts;
+            let rem = num_blocks % parts;
+            for (t, slot) in slots.iter().take(parts).enumerate() {
+                let b_start = t * base + t.min(rem);
+                let b_end = b_start + base + usize::from(t < rem);
+                let row_start = b_start * DECISION_BLOCK_ROWS;
+                let row_end = (b_end * DECISION_BLOCK_ROWS).min(range.len);
+                let sub_rows = row_end - row_start;
+
+                let mut sub_left = 0usize;
+                for cnt in &self.block_left_counts[b_start..b_end] {
+                    sub_left += usize::from(cnt.load(Ordering::Relaxed));
+                }
+                let sub_right = sub_rows - sub_left;
+
+                let (my_left, rest_l) = rem_left.split_at_mut(sub_left);
+                let (my_right, rest_r) = rem_right.split_at_mut(sub_right);
+                rem_left = rest_l;
+                rem_right = rest_r;
+
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(DetScatterSlot {
+                    block_start: b_start,
+                    block_end: b_end,
+                    left_out: my_left,
+                    right_out: my_right,
+                });
+            }
+
+            let decision_blocks = &self.decision_blocks[..num_blocks];
+            let block_left_counts = &self.block_left_counts[..num_blocks];
+
+            pool.broadcast(|tid, _| {
+                if tid < parts
+                    && let Some(task) = slots[tid].lock().unwrap_or_else(|e| e.into_inner()).take()
+                {
+                    let mut cursor = ScatterCursor::new(task.left_out, task.right_out);
+                    for b in task.block_start..task.block_end {
+                        let row_start = b * DECISION_BLOCK_ROWS;
+                        let row_end = (row_start + DECISION_BLOCK_ROWS).min(range.len);
+                        let slice = &active_range[row_start..row_end];
+                        let words = load_decision_block(&decision_blocks[b]);
+                        let block_left = usize::from(block_left_counts[b].load(Ordering::Relaxed));
+                        compress_block_dispatch(slice, &words, block_left, &mut cursor, use_avx2);
+                    }
+                    debug_assert_eq!(cursor.n_left, cursor.left_out.len());
+                    debug_assert_eq!(cursor.n_right, cursor.right_out.len());
+                }
+            });
+        }
+
+        parallel_copy_back(indices, range, pool);
+
+        Ok((
+            NodeRange::new(range.start, total_left),
+            NodeRange::new(range.start + total_left, total_right),
+        ))
+    }
+
+    /// Hybrid-locality unordered parallel split (`deterministic = false`).
+    ///
+    /// Workers dynamically claim `4,096`-row (`8 * 512`) chunks in Pass 1 and scatter their
+    /// own L2-warm claimed chunks directly into disjoint per-thread output segments in Pass 2.
+    fn split_parallel_fast(
+        &mut self,
+        indices: &mut DoubleIndexBuf,
+        range: NodeRange,
+        column: PartitionColumn<'_>,
+        decision: SplitDecision<'_>,
+        pool: &ThreadPool,
+        use_avx2: bool,
+    ) -> Result<(NodeRange, NodeRange)> {
+        let num_threads = pool.num_threads();
+        let num_blocks = range.len.div_ceil(DECISION_BLOCK_ROWS);
+        let num_chunks = num_blocks.div_ceil(FAST_CHUNK_BLOCKS);
+        let lut = decision.build_u8_lut();
+        let oob_sentinel = AtomicU64::new(NO_OOB_SENTINEL);
+
+        for state in self.thread_scratch.iter_mut().take(num_threads) {
+            state.reset();
+        }
+
+        // Pass 1: Dynamic chunk claiming with per-thread chunk recording (zero heap allocations).
+        {
+            let active_range = &indices.active()[range.as_range()];
+            let decision_blocks = &self.decision_blocks[..num_blocks];
+            let block_left_counts = &self.block_left_counts[..num_blocks];
+
+            self.thread_scratch.for_each_dynamic(
+                pool,
+                num_chunks,
+                1,
+                |_tid, state, chunk_range| {
+                    for chunk_id in chunk_range {
+                        if oob_sentinel.load(Ordering::Relaxed) != NO_OOB_SENTINEL {
+                            return;
+                        }
+                        let b_start = chunk_id * FAST_CHUNK_BLOCKS;
+                        let b_end = (b_start + FAST_CHUNK_BLOCKS).min(num_blocks);
+                        let mut chunk_left = 0usize;
+                        let mut chunk_rows = 0usize;
+
+                        for b in b_start..b_end {
+                            let row_start = b * DECISION_BLOCK_ROWS;
+                            let row_end = (row_start + DECISION_BLOCK_ROWS).min(range.len);
+                            let slice = &active_range[row_start..row_end];
+                            match eval_block_dispatch(slice, column, decision, &lut, use_avx2) {
+                                Ok((words, left_cnt)) => {
+                                    store_decision_block(&decision_blocks[b], &words);
+                                    block_left_counts[b].store(left_cnt, Ordering::Relaxed);
+                                    chunk_left += usize::from(left_cnt);
+                                    chunk_rows += slice.len();
+                                }
+                                Err(bad_rid) => {
+                                    let _ = oob_sentinel.compare_exchange(
+                                        NO_OOB_SENTINEL,
+                                        u64::from(bad_rid),
+                                        Ordering::Relaxed,
+                                        Ordering::Relaxed,
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+
+                        state.claimed_chunks.push(chunk_id as u32);
+                        state.left_total += chunk_left;
+                        state.right_total += chunk_rows - chunk_left;
+                    }
+                },
+            )?;
+        }
+
+        let observed_oob = oob_sentinel.load(Ordering::Relaxed);
+        if observed_oob != NO_OOB_SENTINEL {
+            return Err(oob_index_error(observed_oob as u32, self.num_rows));
+        }
+
+        let mut total_left = 0usize;
+        for state in self.thread_scratch.iter().take(num_threads) {
+            total_left += state.left_total;
+        }
+        if total_left == 0 || total_left == range.len {
+            return Ok(degenerate_ranges(range, total_left == range.len));
+        }
+
+        let total_right = range.len - total_left;
+
+        // Pass 2: Each worker scatters its own Pass-1 claimed chunks into disjoint slices of
+        // `scratch[range]` in waves of up to `MAX_SCATTER_SLOTS` (1 wave for <= 64 threads).
+        {
+            let (active_all, scratch_all) = indices.active_and_scratch_mut();
+            let active_range = &active_all[range.as_range()];
+            let scratch_range = &mut scratch_all[range.as_range()];
+            let (mut rem_left, mut rem_right) = scratch_range.split_at_mut(total_left);
+
+            let decision_blocks = &self.decision_blocks[..num_blocks];
+            let block_left_counts = &self.block_left_counts[..num_blocks];
+            let thread_scratch = &self.thread_scratch;
+
+            let mut wave_start = 0usize;
+            while wave_start < num_threads {
+                let wave_end = (wave_start + MAX_SCATTER_SLOTS).min(num_threads);
+                let wave_len = wave_end - wave_start;
+
+                let slots: [CacheLineAligned<Mutex<Option<FastScatterSlot<'_>>>>;
+                    MAX_SCATTER_SLOTS] =
+                    [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_SCATTER_SLOTS];
+
+                for (offset, slot) in slots.iter().take(wave_len).enumerate() {
+                    let tid = wave_start + offset;
+                    if let Some(state) = thread_scratch.get(tid) {
+                        let (my_left, rest_l) = rem_left.split_at_mut(state.left_total);
+                        let (my_right, rest_r) = rem_right.split_at_mut(state.right_total);
+                        rem_left = rest_l;
+                        rem_right = rest_r;
+                        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(FastScatterSlot {
+                            left_out: my_left,
+                            right_out: my_right,
+                        });
+                    }
+                }
+
+                pool.broadcast(|tid, _| {
+                    if tid >= wave_start
+                        && tid < wave_end
+                        && let Some(task) = slots[tid - wave_start]
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                        && let Some(state) = thread_scratch.get(tid)
+                    {
+                        let mut cursor = ScatterCursor::new(task.left_out, task.right_out);
+                        for &chunk_id_u32 in &state.claimed_chunks {
+                            let chunk_id = chunk_id_u32 as usize;
+                            let b_start = chunk_id * FAST_CHUNK_BLOCKS;
+                            let b_end = (b_start + FAST_CHUNK_BLOCKS).min(num_blocks);
+                            for b in b_start..b_end {
+                                let row_start = b * DECISION_BLOCK_ROWS;
+                                let row_end = (row_start + DECISION_BLOCK_ROWS).min(range.len);
+                                let slice = &active_range[row_start..row_end];
+                                let words = load_decision_block(&decision_blocks[b]);
+                                let block_left =
+                                    usize::from(block_left_counts[b].load(Ordering::Relaxed));
+                                compress_block_dispatch(
+                                    slice,
+                                    &words,
+                                    block_left,
+                                    &mut cursor,
+                                    use_avx2,
+                                );
+                            }
+                        }
+                        debug_assert_eq!(cursor.n_left, cursor.left_out.len());
+                        debug_assert_eq!(cursor.n_right, cursor.right_out.len());
+                    }
+                });
+
+                wave_start = wave_end;
+            }
+        }
+
+        parallel_copy_back(indices, range, pool);
+
+        Ok((
+            NodeRange::new(range.start, total_left),
+            NodeRange::new(range.start + total_left, total_right),
+        ))
+    }
+}
+
+/// Resolves whether AVX2 should be used for this split call, rejecting explicit `Avx2` requests
+/// on non-AVX2 or Miri targets.
+#[inline]
+fn resolve_use_avx2(backend: PartitionBackend) -> Result<bool> {
+    match backend {
+        PartitionBackend::Auto => Ok(is_avx2_available()),
+        PartitionBackend::Scalar => Ok(false),
+        PartitionBackend::Avx2 => {
+            if is_avx2_available() {
+                Ok(true)
+            } else {
+                Err(ArborError::InvalidConfig {
+                    field: "backend",
+                    reason: "PartitionBackend::Avx2 requested, but AVX2 is unavailable on this target/runtime"
+                        .to_string(),
+                })
+            }
+        }
+    }
+}
+
+/// Constructs child `(left_range, right_range)` for a degenerate all-left or all-right split.
+#[inline]
+const fn degenerate_ranges(range: NodeRange, all_left: bool) -> (NodeRange, NodeRange) {
+    if all_left {
+        (
+            NodeRange::new(range.start, range.len),
+            NodeRange::new(range.start + range.len, 0),
+        )
+    } else {
+        (
+            NodeRange::new(range.start, 0),
+            NodeRange::new(range.start, range.len),
+        )
+    }
+}
+
+/// Serial single-pass in-place-left / scratch-right partition with zero barrier overhead.
+fn split_serial(
+    indices: &mut DoubleIndexBuf,
+    range: NodeRange,
+    column: PartitionColumn<'_>,
+    decision: SplitDecision<'_>,
+    use_avx2: bool,
+) -> Result<(NodeRange, NodeRange)> {
+    let (active_all, scratch_all) = indices.both_mut();
+    let active = &mut active_all[range.as_range()];
+    let scratch = &mut scratch_all[range.as_range()];
+
+    match column {
+        PartitionColumn::Trivial { .. } => Ok(degenerate_ranges(range, decision.eval_bin(0))),
+        PartitionColumn::DenseU8 { bins, .. } => {
+            let (n_left, n_right) =
+                partition_dense_u8_dispatch(active, scratch, bins, decision, use_avx2)?;
+            if n_right > 0 {
+                active[n_left..range.len].copy_from_slice(&scratch[..n_right]);
+            }
+            Ok((
+                NodeRange::new(range.start, n_left),
+                NodeRange::new(range.start + n_left, n_right),
+            ))
+        }
+        PartitionColumn::SparseU8 {
+            num_rows,
+            row_indices,
+            bins,
+            most_freq_bin,
+            ..
+        } => {
+            let (n_left, n_right, modified) = partition_sparse_inplace_left_scalar(
+                active,
+                scratch,
+                num_rows,
+                row_indices,
+                bins,
+                most_freq_bin,
+                decision,
+            )?;
+            if modified && n_right > 0 {
+                active[n_left..range.len].copy_from_slice(&scratch[..n_right]);
+            }
+            Ok((
+                NodeRange::new(range.start, n_left),
+                NodeRange::new(range.start + n_left, n_right),
+            ))
+        }
+        PartitionColumn::SparseU16 {
+            num_rows,
+            row_indices,
+            bins,
+            most_freq_bin,
+            ..
+        } => {
+            let (n_left, n_right, modified) = partition_sparse_inplace_left_scalar(
+                active,
+                scratch,
+                num_rows,
+                row_indices,
+                bins,
+                most_freq_bin,
+                decision,
+            )?;
+            if modified && n_right > 0 {
+                active[n_left..range.len].copy_from_slice(&scratch[..n_right]);
+            }
+            Ok((
+                NodeRange::new(range.start, n_left),
+                NodeRange::new(range.start + n_left, n_right),
+            ))
+        }
+    }
+}
+
+#[inline]
+fn partition_dense_u8_dispatch(
+    active: &mut [u32],
+    right_scratch: &mut [u32],
+    bins: &[u8],
+    decision: SplitDecision<'_>,
+    use_avx2: bool,
+) -> Result<(usize, usize)> {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if use_avx2 {
+        return partition_dense_u8_inplace_left_avx2(active, right_scratch, bins, decision);
+    }
+    let _ = use_avx2;
+    partition_dense_u8_inplace_left_scalar(active, right_scratch, bins, decision)
+}
+
+/// Evaluates one `<= 512`-row decision bitmap block, returning the offending `u32` row index
+/// on out-of-bounds access so workers avoid formatting strings inside parallel epochs.
+#[inline]
+fn eval_block_dispatch(
+    indices: &[u32],
+    column: PartitionColumn<'_>,
+    decision: SplitDecision<'_>,
+    lut: &[u64; 4],
+    use_avx2: bool,
+) -> core::result::Result<([u64; 8], u16), u32> {
+    let res = match column {
+        PartitionColumn::Trivial { .. } => unreachable!("Trivial handled before parallel dispatch"),
+        PartitionColumn::DenseU8 { bins, .. } => {
+            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            if use_avx2 {
+                eval_dense_u8_block_avx2(indices, bins, decision, lut)
+            } else {
+                eval_dense_u8_block_scalar(indices, bins, lut)
+            }
+            #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+            {
+                let _ = use_avx2;
+                eval_dense_u8_block_scalar(indices, bins, lut)
+            }
+        }
+        PartitionColumn::SparseU8 {
+            num_rows,
+            row_indices,
+            bins,
+            most_freq_bin,
+            ..
+        } => eval_sparse_block_scalar(
+            indices,
+            num_rows,
+            row_indices,
+            bins,
+            most_freq_bin,
+            decision,
+        ),
+        PartitionColumn::SparseU16 {
+            num_rows,
+            row_indices,
+            bins,
+            most_freq_bin,
+            ..
+        } => eval_sparse_block_scalar(
+            indices,
+            num_rows,
+            row_indices,
+            bins,
+            most_freq_bin,
+            decision,
+        ),
+    };
+
+    match res {
+        Ok(val) => Ok(val),
+        Err(_) => {
+            let num_rows = column.num_rows();
+            for &rid in indices {
+                if (rid as usize) >= num_rows {
+                    return Err(rid);
+                }
+            }
+            Err(indices.first().copied().unwrap_or(u32::MAX))
+        }
+    }
+}
+
+#[inline]
+fn compress_block_dispatch(
+    indices: &[u32],
+    words: &[u64; 8],
+    block_left: usize,
+    dst: &mut ScatterCursor<'_>,
+    use_avx2: bool,
+) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if use_avx2 {
+        compress_block_from_bitmap_avx2(indices, words, block_left, dst);
+        return;
+    }
+    let _ = use_avx2;
+    compress_block_from_bitmap_scalar(indices, words, block_left, dst);
+}
+
+#[inline]
+fn store_decision_block(slot: &CacheLineAligned<[AtomicU64; 8]>, words: &[u64; 8]) {
+    for (dst, &w) in slot.value.iter().zip(words.iter()) {
+        dst.store(w, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn load_decision_block(slot: &CacheLineAligned<[AtomicU64; 8]>) -> [u64; 8] {
+    let mut words = [0u64; 8];
+    for (dst, src) in words.iter_mut().zip(slot.value.iter()) {
+        *dst = src.load(Ordering::Relaxed);
+    }
+    words
+}
+
+/// Moves partitioned `scratch[range]` into `active[range]`, using O(1) ping-pong swap on full
+/// root splits and parallel disjoint slice copy-back on leaf subranges.
+fn parallel_copy_back(indices: &mut DoubleIndexBuf, range: NodeRange, pool: &ThreadPool) {
+    if range.start == 0 && range.len == indices.len() {
+        indices.swap();
+        return;
+    }
+
+    let parts = pool
+        .num_threads()
+        .min(MAX_SCATTER_SLOTS)
+        .min(range.len.div_ceil(4096).max(1));
+
+    if parts <= 1 {
+        let (active_all, scratch_all) = indices.both_mut();
+        active_all[range.as_range()].copy_from_slice(&scratch_all[range.as_range()]);
+        return;
+    }
+
+    let (active_all, scratch_all) = indices.both_mut();
+    let mut rem_dst = &mut active_all[range.as_range()];
+    let mut rem_src = &scratch_all[range.as_range()];
+
+    let slots: [CacheLineAligned<Mutex<Option<CopyBackSlot<'_>>>>; MAX_SCATTER_SLOTS] =
+        [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_SCATTER_SLOTS];
+
+    let base = range.len / parts;
+    let rem = range.len % parts;
+    for (t, slot) in slots.iter().take(parts).enumerate() {
+        let take = base + usize::from(t < rem);
+        let (my_dst, rest_dst) = rem_dst.split_at_mut(take);
+        let (my_src, rest_src) = rem_src.split_at(take);
+        rem_dst = rest_dst;
+        rem_src = rest_src;
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(CopyBackSlot {
+            dst: my_dst,
+            src: my_src,
+        });
+    }
+
+    pool.broadcast(|tid, _| {
+        if tid < parts
+            && let Some(copy_slot) = slots[tid].lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
+            copy_slot.dst.copy_from_slice(copy_slot.src);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::partition::SplitKind;
+    use crate::rng::Xoshiro256PlusPlus;
+
+    fn make_dense_bins(n: usize, num_bins: u16, seed: u64) -> Vec<u8> {
+        let mut rng = Xoshiro256PlusPlus::from_seed(seed);
+        (0..n)
+            .map(|_| rng.next_usize_below(usize::from(num_bins)) as u8)
+            .collect()
+    }
+
+    fn expand_sparse_u8(
+        num_rows: usize,
+        row_indices: &[u32],
+        bins: &[u8],
+        most_freq_bin: u8,
+    ) -> Vec<u8> {
+        let mut dense = vec![most_freq_bin; num_rows];
+        for (&r, &b) in row_indices.iter().zip(bins.iter()) {
+            dense[r as usize] = b;
+        }
+        dense
+    }
+
+    fn make_sparse_u8(
+        num_rows: usize,
+        num_bins: u16,
+        most_freq_bin: u8,
+        density_denom: usize,
+        seed: u64,
+    ) -> (Vec<u32>, Vec<u8>) {
+        let mut rng = Xoshiro256PlusPlus::from_seed(seed);
+        let mut row_indices = Vec::new();
+        let mut bins = Vec::new();
+        for r in 0..num_rows {
+            if rng.next_usize_below(density_denom) == 0 {
+                let mut b = rng.next_usize_below(usize::from(num_bins)) as u8;
+                if b == most_freq_bin {
+                    b = ((u16::from(b) + 1) % num_bins) as u8;
+                }
+                row_indices.push(r as u32);
+                bins.push(b);
+            }
+        }
+        (row_indices, bins)
+    }
+
+    fn make_sparse_u16(
+        num_rows: usize,
+        num_bins: u16,
+        most_freq_bin: u16,
+        density_denom: usize,
+        seed: u64,
+    ) -> (Vec<u32>, Vec<u16>) {
+        let mut rng = Xoshiro256PlusPlus::from_seed(seed);
+        let mut row_indices = Vec::new();
+        let mut bins = Vec::new();
+        for r in 0..num_rows {
+            if rng.next_usize_below(density_denom) == 0 {
+                let mut b = rng.next_usize_below(usize::from(num_bins)) as u16;
+                if b == most_freq_bin {
+                    b = (b + 1) % num_bins;
+                }
+                row_indices.push(r as u32);
+                bins.push(b);
+            }
+        }
+        (row_indices, bins)
+    }
+
+    fn reference_split_u16(
+        input: &[u32],
+        dense_bins: &[u16],
+        decision: SplitDecision<'_>,
+    ) -> (Vec<u32>, Vec<u32>) {
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        for &rid in input {
+            if decision.eval_bin(dense_bins[rid as usize]) {
+                left.push(rid);
+            } else {
+                right.push(rid);
+            }
+        }
+        (left, right)
+    }
+
+    fn shuffle_u32(slice: &mut [u32], seed: u64) {
+        let mut rng = Xoshiro256PlusPlus::from_seed(seed);
+        for i in (1..slice.len()).rev() {
+            let j = rng.next_usize_below(i + 1);
+            slice.swap(i, j);
+        }
+    }
+
+    #[test]
+    fn split_decision_build_u8_lut_matches_eval_bin_exhaustively() {
+        let thresholds = [0u16, 1, 62, 63, 64, 65, 127, 128, 191, 192, 254, 255];
+        let missing_opts = [None, Some(0u16), Some(63), Some(64), Some(127), Some(255)];
+
+        for th in thresholds {
+            for mb in missing_opts {
+                for default_left in [false, true] {
+                    let dec = SplitDecision {
+                        kind: SplitKind::Numerical { threshold: th },
+                        missing_bin: mb,
+                        default_left,
+                    };
+                    let lut = dec.build_u8_lut();
+                    for b in 0u16..=255 {
+                        let lut_val = ((lut[(b >> 6) as usize] >> (b & 63)) & 1) != 0;
+                        assert_eq!(
+                            lut_val,
+                            dec.eval_bin(b),
+                            "numerical lut mismatch for th={th} mb={mb:?} dl={default_left} b={b}"
+                        );
+                    }
+                }
+            }
+        }
+
+        let bitsets: [&[u64]; 5] = [
+            &[],
+            &[0xAAAA_AAAA_AAAA_AAAA],
+            &[u64::MAX, 0],
+            &[
+                0x0123_4567_89AB_CDEF,
+                0xFEDC_BA98_7654_3210,
+                0x5555_5555_5555_5555,
+                0xAAAA_AAAA_AAAA_AAAA,
+            ],
+            &[u64::MAX; 4],
+        ];
+        for bs in bitsets {
+            for mb in missing_opts {
+                for default_left in [false, true] {
+                    let dec = SplitDecision {
+                        kind: SplitKind::CategoricalBitset { left_bitset: bs },
+                        missing_bin: mb,
+                        default_left,
+                    };
+                    let lut = dec.build_u8_lut();
+                    for b in 0u16..=255 {
+                        let lut_val = ((lut[(b >> 6) as usize] >> (b & 63)) & 1) != 0;
+                        assert_eq!(
+                            lut_val,
+                            dec.eval_bin(b),
+                            "categorical lut mismatch for len={} mb={mb:?} dl={default_left} b={b}",
+                            bs.len()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn validation_rejects_invalid_configs_columns_ranges_and_decisions() {
+        assert!(matches!(
+            DataPartition::try_new(0, 1),
+            Err(ArborError::InvalidConfig {
+                field: "num_rows",
+                ..
+            })
+        ));
+        assert!(matches!(
+            DataPartition::try_new(16, 0),
+            Err(ArborError::InvalidConfig {
+                field: "max_threads",
+                ..
+            })
+        ));
+        assert!(matches!(
+            DataPartition::try_new(16, MAX_POOL_THREADS + 1),
+            Err(ArborError::InvalidConfig {
+                field: "max_threads",
+                ..
+            })
+        ));
+
+        let mut part = DataPartition::try_new(16, 2).unwrap();
+        assert_eq!(part.num_rows(), 16);
+        assert_eq!(part.max_threads(), 2);
+        assert_eq!(part.root_range(), NodeRange::new(0, 16));
+        assert_eq!(part.backend(), PartitionBackend::Auto);
+
+        let pool1 = ThreadPool::new(1).unwrap();
+        let pool4 = ThreadPool::new(4).unwrap();
+        let mut idx16 = DoubleIndexBuf::try_new(16).unwrap();
+        let mut idx8 = DoubleIndexBuf::try_new(8).unwrap();
+        let bins16 = vec![0u8; 16];
+        let col16 = PartitionColumn::DenseU8 {
+            bins: &bins16,
+            num_bins: 4,
+        };
+        let dec = SplitDecision {
+            kind: SplitKind::Numerical { threshold: 1 },
+            missing_bin: None,
+            default_left: false,
+        };
+        let det = DeterminismConfig::default();
+
+        // Shape mismatches on indices, column, and pool thread count.
+        assert!(matches!(
+            part.split(&mut idx8, NodeRange::new(0, 8), col16, dec, &det, &pool1),
+            Err(ArborError::ShapeMismatch {
+                context: "DataPartition::indices",
+                ..
+            })
+        ));
+        assert!(matches!(
+            part.split(
+                &mut idx16,
+                NodeRange::new(0, 16),
+                PartitionColumn::Trivial { num_rows: 8 },
+                SplitDecision {
+                    kind: SplitKind::Numerical { threshold: 0 },
+                    missing_bin: None,
+                    default_left: false,
+                },
+                &det,
+                &pool1
+            ),
+            Err(ArborError::ShapeMismatch {
+                context: "DataPartition::column",
+                ..
+            })
+        ));
+        assert!(matches!(
+            part.split(&mut idx16, NodeRange::new(0, 16), col16, dec, &det, &pool4),
+            Err(ArborError::ShapeMismatch {
+                context: "DataPartition::pool",
+                ..
+            })
+        ));
+
+        // NodeRange overflow & out-of-bounds.
+        assert!(matches!(
+            part.split(
+                &mut idx16,
+                NodeRange::new(usize::MAX, 1),
+                col16,
+                dec,
+                &det,
+                &pool1
+            ),
+            Err(ArborError::InvalidData {
+                context: "NodeRange",
+                ..
+            })
+        ));
+        assert!(matches!(
+            part.split(&mut idx16, NodeRange::new(10, 7), col16, dec, &det, &pool1),
+            Err(ArborError::InvalidData {
+                context: "NodeRange",
+                ..
+            })
+        ));
+
+        // Invalid SplitDecision thresholds & missing_bin.
+        assert!(matches!(
+            part.split(
+                &mut idx16,
+                NodeRange::new(0, 16),
+                col16,
+                SplitDecision {
+                    kind: SplitKind::Numerical { threshold: 4 },
+                    missing_bin: None,
+                    default_left: false,
+                },
+                &det,
+                &pool1
+            ),
+            Err(ArborError::InvalidData {
+                context: "SplitDecision::validate",
+                ..
+            })
+        ));
+        assert!(matches!(
+            part.split(
+                &mut idx16,
+                NodeRange::new(0, 16),
+                col16,
+                SplitDecision {
+                    kind: SplitKind::Numerical { threshold: 1 },
+                    missing_bin: Some(4),
+                    default_left: true,
+                },
+                &det,
+                &pool1
+            ),
+            Err(ArborError::InvalidData {
+                context: "SplitDecision::validate",
+                ..
+            })
+        ));
+
+        // Invalid PartitionColumn invariants.
+        assert!(matches!(
+            PartitionColumn::DenseU8 {
+                bins: &bins16,
+                num_bins: 257,
+            }
+            .validate(),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            PartitionColumn::SparseU8 {
+                num_rows: 16,
+                num_bins: 4,
+                row_indices: &[0, 2],
+                bins: &[1],
+                most_freq_bin: 0,
+            }
+            .validate(),
+            Err(ArborError::ShapeMismatch { .. })
+        ));
+        assert!(matches!(
+            PartitionColumn::SparseU8 {
+                num_rows: 16,
+                num_bins: 4,
+                row_indices: &[0, 16],
+                bins: &[1, 2],
+                most_freq_bin: 0,
+            }
+            .validate(),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            PartitionColumn::SparseU16 {
+                num_rows: 16,
+                num_bins: 0,
+                row_indices: &[],
+                bins: &[],
+                most_freq_bin: 0,
+            }
+            .validate(),
+            Err(ArborError::InvalidData { .. })
+        ));
+
+        // Empty NodeRange short-circuits cleanly.
+        let (l, r) = part
+            .split(&mut idx16, NodeRange::new(5, 0), col16, dec, &det, &pool1)
+            .unwrap();
+        assert_eq!(l, NodeRange::new(5, 0));
+        assert_eq!(r, NodeRange::new(5, 0));
+        assert!(l.is_empty());
+
+        // Trivial column routes all-left or all-right without reordering.
+        let trivial = PartitionColumn::Trivial { num_rows: 16 };
+        let (tl, tr) = part
+            .split(
+                &mut idx16,
+                NodeRange::new(2, 10),
+                trivial,
+                SplitDecision {
+                    kind: SplitKind::Numerical { threshold: 0 },
+                    missing_bin: None,
+                    default_left: false,
+                },
+                &det,
+                &pool1,
+            )
+            .unwrap();
+        assert_eq!(tl, NodeRange::new(2, 10));
+        assert_eq!(tr, NodeRange::new(12, 0));
+
+        let (tl2, tr2) = part
+            .split(
+                &mut idx16,
+                NodeRange::new(2, 10),
+                trivial,
+                SplitDecision {
+                    kind: SplitKind::Numerical { threshold: 0 },
+                    missing_bin: Some(0),
+                    default_left: false,
+                },
+                &det,
+                &pool1,
+            )
+            .unwrap();
+        assert_eq!(tl2, NodeRange::new(2, 0));
+        assert_eq!(tr2, NodeRange::new(2, 10));
+
+        // On targets without AVX2 (including Miri), requesting explicit Avx2 returns InvalidConfig.
+        if !is_avx2_available() {
+            part.set_backend(PartitionBackend::Avx2);
+            assert!(matches!(
+                part.split(&mut idx16, NodeRange::new(0, 16), col16, dec, &det, &pool1),
+                Err(ArborError::InvalidConfig {
+                    field: "backend",
+                    ..
+                })
+            ));
+        }
+    }
+
+    // T12: Differential AVX2 vs Scalar equivalence across all tail lengths, unaligned offsets,
+    // numerical extreme thresholds, missing routing (including `missing_bin <= threshold && !default_left`),
+    // and categorical bitsets (empty, full, short, alternating, multi-word).
+    #[test]
+    fn t12_avx2_vs_scalar_differential_equivalence_all_lengths_and_offsets() {
+        let total_rows: usize = if cfg!(miri) { 515 + 64 } else { 1025 + 64 };
+        let bins = make_dense_bins(total_rows, 256, 0x1234_5678_9ABC_DEF0);
+        let col = PartitionColumn::DenseU8 {
+            bins: &bins,
+            num_bins: 256,
+        };
+
+        let pool1 = ThreadPool::new(1).unwrap();
+        let pool4 = ThreadPool::new(4).unwrap();
+        let det_serial = DeterminismConfig {
+            seed: 1,
+            deterministic: true,
+            deterministic_row_block_size: 2048,
+        };
+        let det_par = DeterminismConfig {
+            seed: 1,
+            deterministic: true,
+            deterministic_row_block_size: 32,
+        };
+
+        let second_backend = if is_avx2_available() {
+            PartitionBackend::Avx2
+        } else {
+            PartitionBackend::Auto
+        };
+        let mut scalar_part = DataPartition::try_new(total_rows, 4)
+            .unwrap()
+            .with_backend(PartitionBackend::Scalar);
+        let mut simd_part = DataPartition::try_new(total_rows, 4)
+            .unwrap()
+            .with_backend(second_backend);
+
+        // Sweep every tail length (0..=1025 on native, 0..=129 + 511..=515 under Miri) with
+        // unaligned `NodeRange::start` offsets in `0..=63`.
+        let lengths: Vec<usize> = if cfg!(miri) {
+            (0..=129).chain(511..=515).collect()
+        } else {
+            (0..=1025).collect()
+        };
+
+        let num_decisions = [
+            SplitDecision {
+                kind: SplitKind::Numerical { threshold: 0 },
+                missing_bin: None,
+                default_left: false,
+            },
+            SplitDecision {
+                kind: SplitKind::Numerical { threshold: 127 },
+                missing_bin: Some(255),
+                default_left: true,
+            },
+            SplitDecision {
+                kind: SplitKind::Numerical { threshold: 127 },
+                missing_bin: Some(0),
+                default_left: false, // missing_bin <= threshold && !default_left
+            },
+            SplitDecision {
+                kind: SplitKind::Numerical { threshold: 127 },
+                missing_bin: Some(127),
+                default_left: false, // missing_bin == threshold && !default_left
+            },
+            SplitDecision {
+                kind: SplitKind::Numerical { threshold: 254 },
+                missing_bin: Some(255),
+                default_left: false,
+            },
+            SplitDecision {
+                kind: SplitKind::Numerical { threshold: 255 },
+                missing_bin: Some(255),
+                default_left: false,
+            },
+        ];
+
+        let mut base_indices = DoubleIndexBuf::try_new(total_rows).unwrap();
+        shuffle_u32(base_indices.active_mut(), 0xCAFE_BABE);
+
+        for (step, &len) in lengths.iter().enumerate() {
+            let start = step % 64;
+            let range = NodeRange::new(start, len);
+            let dec = num_decisions[step % num_decisions.len()];
+
+            let mut idx_scalar = base_indices.clone();
+            let mut idx_simd = base_indices.clone();
+
+            let (sl, sr) = scalar_part
+                .split(&mut idx_scalar, range, col, dec, &det_serial, &pool1)
+                .unwrap();
+            let (al, ar) = simd_part
+                .split(&mut idx_simd, range, col, dec, &det_serial, &pool1)
+                .unwrap();
+
+            assert_eq!(sl, al, "left range mismatch for start={start} len={len}");
+            assert_eq!(sr, ar, "right range mismatch for start={start} len={len}");
+            assert_eq!(
+                idx_scalar.active(),
+                idx_simd.active(),
+                "serial active mismatch for start={start} len={len}"
+            );
+            // Sibling slices outside `range` must remain completely untouched.
+            assert_eq!(&idx_simd.active()[..start], &base_indices.active()[..start]);
+            assert_eq!(
+                &idx_simd.active()[start + len..],
+                &base_indices.active()[start + len..]
+            );
+        }
+
+        // Exhaustive matrix over numerical thresholds/missing/default_left + categorical bitsets,
+        // testing BOTH serial 1T and parallel 4T Pass-1 + Pass-2 paths.
+        let matrix_rows = if cfg!(miri) { 520 } else { 1031 };
+        let matrix_bins = make_dense_bins(matrix_rows, 256, 0xFACE_FEED);
+        let matrix_col = PartitionColumn::DenseU8 {
+            bins: &matrix_bins,
+            num_bins: 256,
+        };
+        let mut s_part = DataPartition::try_new(matrix_rows, 4)
+            .unwrap()
+            .with_backend(PartitionBackend::Scalar);
+        let mut a_part = DataPartition::try_new(matrix_rows, 4)
+            .unwrap()
+            .with_backend(second_backend);
+
+        let mut matrix_base = DoubleIndexBuf::try_new(matrix_rows).unwrap();
+        shuffle_u32(matrix_base.active_mut(), 0x1122_3344);
+
+        let thresholds = if cfg!(miri) {
+            &[0u16, 127, 255][..]
+        } else {
+            &[0u16, 1, 127, 254, 255][..]
+        };
+        let missing_opts = if cfg!(miri) {
+            &[None, Some(255u16), Some(0)][..]
+        } else {
+            &[None, Some(255u16), Some(0), Some(127)][..]
+        };
+
+        let subrange = NodeRange::new(7, matrix_rows - 13);
+        for &th in thresholds {
+            for &mb in missing_opts {
+                for default_left in [false, true] {
+                    let dec = SplitDecision {
+                        kind: SplitKind::Numerical { threshold: th },
+                        missing_bin: mb,
+                        default_left,
+                    };
+                    let mut idx_s = matrix_base.clone();
+                    let mut idx_a1 = matrix_base.clone();
+                    let mut idx_a4 = matrix_base.clone();
+
+                    let res_s = s_part
+                        .split(&mut idx_s, subrange, matrix_col, dec, &det_serial, &pool1)
+                        .unwrap();
+                    let res_a1 = a_part
+                        .split(&mut idx_a1, subrange, matrix_col, dec, &det_serial, &pool1)
+                        .unwrap();
+                    let res_a4 = a_part
+                        .split(&mut idx_a4, subrange, matrix_col, dec, &det_par, &pool4)
+                        .unwrap();
+
+                    assert_eq!(res_s, res_a1);
+                    assert_eq!(res_s, res_a4);
+                    assert_eq!(idx_s.active(), idx_a1.active());
+                    assert_eq!(idx_s.active(), idx_a4.active());
+                }
+            }
+        }
+
+        // Categorical bitsets: empty, full, alternating, short slice (len = 1 with bins >= 64),
+        // multi-word [u64; 4], and extreme skewed counts (1 left element out of 1031) to stress
+        // exact-length Pass-2 AVX2 tail staging!
+        let short_bs = [0x5555_5555_5555_5555u64];
+        let alt_bs = [
+            0xAAAA_AAAA_AAAA_AAAAu64,
+            0x5555_5555_5555_5555,
+            0x0F0F_0F0F_0F0F_0F0F,
+            0xF0F0_F0F0_F0F0_F0F0,
+        ];
+        let full_bs = [u64::MAX; 4];
+        let single_bit_bs = [1u64];
+        let cat_bitsets: [&[u64]; 5] = [&[], &full_bs, &alt_bs, &short_bs, &single_bit_bs];
+
+        for &bs in &cat_bitsets {
+            for &mb in &[None, Some(255u16), Some(0)] {
+                for default_left in [false, true] {
+                    let dec = SplitDecision {
+                        kind: SplitKind::CategoricalBitset { left_bitset: bs },
+                        missing_bin: mb,
+                        default_left,
+                    };
+                    let mut idx_s = matrix_base.clone();
+                    let mut idx_a1 = matrix_base.clone();
+                    let mut idx_a4 = matrix_base.clone();
+
+                    let res_s = s_part
+                        .split(&mut idx_s, subrange, matrix_col, dec, &det_serial, &pool1)
+                        .unwrap();
+                    let res_a1 = a_part
+                        .split(&mut idx_a1, subrange, matrix_col, dec, &det_serial, &pool1)
+                        .unwrap();
+                    let res_a4 = a_part
+                        .split(&mut idx_a4, subrange, matrix_col, dec, &det_par, &pool4)
+                        .unwrap();
+
+                    assert_eq!(res_s, res_a1);
+                    assert_eq!(res_s, res_a4);
+                    assert_eq!(idx_s.active(), idx_a1.active());
+                    assert_eq!(idx_s.active(), idx_a4.active());
+                }
+            }
+        }
+
+        // Skewed exact-quota Pass-2 tail test: 0..=17 left elements (and 0..=17 right elements)
+        // across multi-block 4T splits to exercise exact tail staging in both AVX2 and scalar.
+        let skew_rows = if cfg!(miri) { 520 } else { 1033 };
+        let mut skew_scalar = DataPartition::try_new(skew_rows, 4)
+            .unwrap()
+            .with_backend(PartitionBackend::Scalar);
+        let mut skew_simd = DataPartition::try_new(skew_rows, 4)
+            .unwrap()
+            .with_backend(second_backend);
+        let skew_counts: Vec<usize> = if cfg!(miri) {
+            vec![0, 1, 7, 8, 9, skew_rows - 1, skew_rows]
+        } else {
+            (0..=17).chain((skew_rows - 17)..=skew_rows).collect()
+        };
+        let dec_zero = SplitDecision {
+            kind: SplitKind::Numerical { threshold: 0 },
+            missing_bin: None,
+            default_left: false,
+        };
+        for left_cnt in skew_counts {
+            let mut skew_bins = vec![1u8; skew_rows];
+            // Spread the `left_cnt` zero bins across blocks and within 8-row lanes.
+            for k in 0..left_cnt {
+                let pos = (k * 37 + 3) % skew_rows;
+                let mut cur = pos;
+                while skew_bins[cur] == 0 {
+                    cur = (cur + 1) % skew_rows;
+                }
+                skew_bins[cur] = 0;
+            }
+            let skew_col = PartitionColumn::DenseU8 {
+                bins: &skew_bins,
+                num_bins: 2,
+            };
+            let mut idx_s = DoubleIndexBuf::try_new(skew_rows).unwrap();
+            let mut idx_a = DoubleIndexBuf::try_new(skew_rows).unwrap();
+            let (sl, sr) = skew_scalar
+                .split(
+                    &mut idx_s,
+                    NodeRange::new(0, skew_rows),
+                    skew_col,
+                    dec_zero,
+                    &det_par,
+                    &pool4,
+                )
+                .unwrap();
+            let (al, ar) = skew_simd
+                .split(
+                    &mut idx_a,
+                    NodeRange::new(0, skew_rows),
+                    skew_col,
+                    dec_zero,
+                    &det_par,
+                    &pool4,
+                )
+                .unwrap();
+            assert_eq!(sl.len, left_cnt);
+            assert_eq!(sl, al);
+            assert_eq!(sr, ar);
+            assert_eq!(idx_s.active(), idx_a.active());
+        }
+    }
+
+    // T13: SparseU8 & SparseU16 differential parity vs expanded dense oracle across
+    // `lo == hi` omitted bypass, `m * 16 < k` galloping, `m * 16 >= k` linear merge,
+    // `most_freq_bin == missing_bin`, duplicate sorted indices, and unsorted/shuffled indices.
+    #[test]
+    fn t13_sparse_u8_and_u16_differential_parity_sorted_and_unsorted() {
+        let num_rows = if cfg!(miri) { 600 } else { 4096 };
+        let pool1 = ThreadPool::new(1).unwrap();
+        let pool4 = ThreadPool::new(4).unwrap();
+        let det_serial = DeterminismConfig {
+            seed: 7,
+            deterministic: true,
+            deterministic_row_block_size: 8192,
+        };
+        let det_par = DeterminismConfig {
+            seed: 7,
+            deterministic: true,
+            deterministic_row_block_size: 32,
+        };
+        let mut part = DataPartition::try_new(num_rows, 4).unwrap();
+
+        // 1) SparseU8: empty, ultra-sparse (galloping + omitted subrange), moderate-sparse (merge).
+        let (ultra_idx, ultra_bins) = make_sparse_u8(num_rows, 64, 5, 100, 101);
+        let (mod_idx, mod_bins) = make_sparse_u8(num_rows, 64, 63, 4, 202); // mfb == missing_bin
+        let gap_idx = vec![0u32, (num_rows - 1) as u32];
+        let gap_bins = vec![7u8, 12u8];
+
+        struct SparseU8Case<'a> {
+            row_indices: &'a [u32],
+            bins: &'a [u8],
+            most_freq_bin: u8,
+            missing_bin: Option<u16>,
+        }
+
+        let sparse_u8_cases = [
+            SparseU8Case {
+                row_indices: &[],
+                bins: &[],
+                most_freq_bin: 0,
+                missing_bin: None,
+            },
+            SparseU8Case {
+                row_indices: &gap_idx,
+                bins: &gap_bins,
+                most_freq_bin: 3,
+                missing_bin: None,
+            }, // middle subrange hits `lo == hi`
+            SparseU8Case {
+                row_indices: &ultra_idx,
+                bins: &ultra_bins,
+                most_freq_bin: 5,
+                missing_bin: Some(63),
+            },
+            SparseU8Case {
+                row_indices: &mod_idx,
+                bins: &mod_bins,
+                most_freq_bin: 63,
+                missing_bin: Some(63),
+            }, // most_freq_bin == missing_bin
+        ];
+
+        for case in &sparse_u8_cases {
+            let sp_idx = case.row_indices;
+            let sp_bins = case.bins;
+            let mfb = case.most_freq_bin;
+            let mb = case.missing_bin;
+            let dense_u8 = expand_sparse_u8(num_rows, sp_idx, sp_bins, mfb);
+            let dense_col = PartitionColumn::DenseU8 {
+                bins: &dense_u8,
+                num_bins: 64,
+            };
+            let sparse_col = PartitionColumn::SparseU8 {
+                num_rows,
+                num_bins: 64,
+                row_indices: sp_idx,
+                bins: sp_bins,
+                most_freq_bin: mfb,
+            };
+
+            let decisions = [
+                SplitDecision {
+                    kind: SplitKind::Numerical { threshold: 2 },
+                    missing_bin: mb,
+                    default_left: false,
+                },
+                SplitDecision {
+                    kind: SplitKind::Numerical { threshold: 10 },
+                    missing_bin: mb,
+                    default_left: true,
+                },
+                SplitDecision {
+                    kind: SplitKind::CategoricalBitset {
+                        left_bitset: &[0x5555_5555_5555_5555],
+                    },
+                    missing_bin: mb,
+                    default_left: true,
+                },
+            ];
+
+            for dec in decisions {
+                for mode in 0..4usize {
+                    let mut base = DoubleIndexBuf::try_new(num_rows).unwrap();
+                    let range = match mode {
+                        0 => NodeRange::new(0, num_rows),       // sorted full
+                        1 => NodeRange::new(10, num_rows - 20), // sorted subrange (hits lo==hi on gap!)
+                        2 => {
+                            // Sorted with duplicates (bagging/bootstrap pattern).
+                            for (i, slot) in base.active_mut().iter_mut().enumerate() {
+                                *slot = ((i / 2) * 2) as u32;
+                            }
+                            NodeRange::new(5, num_rows - 15)
+                        }
+                        _ => {
+                            // Shuffled/unsorted indices! Must NEVER silently misclassify like LightGBM!
+                            shuffle_u32(base.active_mut(), 0xDEAD_BEEF ^ (mode as u64));
+                            NodeRange::new(3, num_rows - 9)
+                        }
+                    };
+
+                    let mut idx_dense = base.clone();
+                    let mut idx_sp1 = base.clone();
+                    let mut idx_sp4 = base.clone();
+
+                    let res_d = part
+                        .split(&mut idx_dense, range, dense_col, dec, &det_serial, &pool1)
+                        .unwrap();
+                    let res_s1 = part
+                        .split(&mut idx_sp1, range, sparse_col, dec, &det_serial, &pool1)
+                        .unwrap();
+                    let res_s4 = part
+                        .split(&mut idx_sp4, range, sparse_col, dec, &det_par, &pool4)
+                        .unwrap();
+
+                    assert_eq!(res_d, res_s1);
+                    assert_eq!(res_d, res_s4);
+                    assert_eq!(idx_dense.active(), idx_sp1.active());
+                    assert_eq!(idx_dense.active(), idx_sp4.active());
+                }
+            }
+        }
+
+        // 2) SparseU16 with > 256 bins (`num_bins = 1024`), numerical & multi-word categorical.
+        let (sp16_idx, sp16_bins) = make_sparse_u16(num_rows, 1024, 512, 12, 303);
+        let mut dense16 = vec![512u16; num_rows];
+        for (&r, &b) in sp16_idx.iter().zip(sp16_bins.iter()) {
+            dense16[r as usize] = b;
+        }
+        let sp16_col = PartitionColumn::SparseU16 {
+            num_rows,
+            num_bins: 1024,
+            row_indices: &sp16_idx,
+            bins: &sp16_bins,
+            most_freq_bin: 512,
+        };
+        let cat16_words = [0x3333_3333_3333_3333u64; 16];
+        let u16_decisions = [
+            SplitDecision {
+                kind: SplitKind::Numerical { threshold: 511 },
+                missing_bin: Some(1023),
+                default_left: true,
+            },
+            SplitDecision {
+                kind: SplitKind::Numerical { threshold: 600 },
+                missing_bin: Some(1023),
+                default_left: false,
+            },
+            SplitDecision {
+                kind: SplitKind::CategoricalBitset {
+                    left_bitset: &cat16_words,
+                },
+                missing_bin: Some(1023),
+                default_left: false,
+            },
+        ];
+
+        for dec in u16_decisions {
+            for unsorted in [false, true] {
+                let mut base = DoubleIndexBuf::try_new(num_rows).unwrap();
+                if unsorted {
+                    shuffle_u32(base.active_mut(), 0x9999_8888);
+                }
+                let range = NodeRange::new(11, num_rows - 23);
+                let (exp_l, exp_r) =
+                    reference_split_u16(&base.active()[range.as_range()], &dense16, dec);
+
+                let mut idx1 = base.clone();
+                let mut idx4 = base.clone();
+                let (l1, r1) = part
+                    .split(&mut idx1, range, sp16_col, dec, &det_serial, &pool1)
+                    .unwrap();
+                let (l4, r4) = part
+                    .split(&mut idx4, range, sp16_col, dec, &det_par, &pool4)
+                    .unwrap();
+
+                assert_eq!(l1, l4);
+                assert_eq!(r1, r4);
+                assert_eq!(&idx1.active()[l1.as_range()], exp_l.as_slice());
+                assert_eq!(&idx1.active()[r1.as_range()], exp_r.as_slice());
+                assert_eq!(idx1.active(), idx4.active());
+            }
+        }
+    }
+
+    // T14: `deterministic = true` 1T vs NT bit-for-bit `DoubleIndexBuf` identity across
+    // multi-level simulated tree growth (`depth = 4`, `15` internal splits).
+    #[test]
+    fn t14_deterministic_1t_vs_nt_bit_identical_multi_level_tree() {
+        let configs: &[(usize, usize, &[usize])] = if cfg!(miri) {
+            &[(600, 32, &[1, 2, 3, 4])]
+        } else {
+            &[
+                (4096, 32, &[1, 2, 3, 4, 8, 14, 16]),
+                (32_768, 2048, &[1, 2, 3, 4, 8, 14, 16]),
+            ]
+        };
+
+        for &(num_rows, block_size, thread_counts) in configs {
+            let dense_num = make_dense_bins(num_rows, 256, 0xA1B2_C3D4);
+            let dense_cat = make_dense_bins(num_rows, 128, 0x5E6F_7081);
+            let (sp8_idx, sp8_bins) = make_sparse_u8(num_rows, 64, 0, 20, 0x1020_3040);
+            let (sp16_idx, sp16_bins) = make_sparse_u16(num_rows, 512, 10, 15, 0x5060_7080);
+
+            let cat_bs = [0x0F0F_F0F0_3333_CCCCu64, 0xAAAA_5555_1234_5678];
+            let det = DeterminismConfig {
+                seed: 42,
+                deterministic: true,
+                deterministic_row_block_size: block_size,
+            };
+
+            let run_tree = |nt: usize| -> (Vec<u32>, Vec<NodeRange>) {
+                let pool = ThreadPool::new(nt).unwrap();
+                let mut part = DataPartition::try_new(num_rows, nt).unwrap();
+                let mut indices = DoubleIndexBuf::try_new(num_rows).unwrap();
+                let mut leaves = vec![part.root_range()];
+
+                for depth in 0usize..4 {
+                    let mut next_leaves = Vec::with_capacity(leaves.len() * 2);
+                    for (node_idx, range) in leaves.into_iter().enumerate() {
+                        let split_id = depth * 8 + node_idx;
+                        let (l, r) = match split_id % 4 {
+                            0 => part
+                                .split(
+                                    &mut indices,
+                                    range,
+                                    PartitionColumn::DenseU8 {
+                                        bins: &dense_num,
+                                        num_bins: 256,
+                                    },
+                                    SplitDecision {
+                                        kind: SplitKind::Numerical {
+                                            threshold: ((split_id * 37 + 90) % 240) as u16,
+                                        },
+                                        missing_bin: Some(255),
+                                        default_left: split_id.is_multiple_of(2),
+                                    },
+                                    &det,
+                                    &pool,
+                                )
+                                .unwrap(),
+                            1 => part
+                                .split(
+                                    &mut indices,
+                                    range,
+                                    PartitionColumn::DenseU8 {
+                                        bins: &dense_cat,
+                                        num_bins: 128,
+                                    },
+                                    SplitDecision {
+                                        kind: SplitKind::CategoricalBitset {
+                                            left_bitset: &cat_bs,
+                                        },
+                                        missing_bin: Some(127),
+                                        default_left: split_id.is_multiple_of(3),
+                                    },
+                                    &det,
+                                    &pool,
+                                )
+                                .unwrap(),
+                            2 => part
+                                .split(
+                                    &mut indices,
+                                    range,
+                                    PartitionColumn::SparseU8 {
+                                        num_rows,
+                                        num_bins: 64,
+                                        row_indices: &sp8_idx,
+                                        bins: &sp8_bins,
+                                        most_freq_bin: 0,
+                                    },
+                                    SplitDecision {
+                                        kind: SplitKind::Numerical {
+                                            threshold: ((split_id * 11) % 60) as u16,
+                                        },
+                                        missing_bin: Some(63),
+                                        default_left: true,
+                                    },
+                                    &det,
+                                    &pool,
+                                )
+                                .unwrap(),
+                            _ => part
+                                .split(
+                                    &mut indices,
+                                    range,
+                                    PartitionColumn::SparseU16 {
+                                        num_rows,
+                                        num_bins: 512,
+                                        row_indices: &sp16_idx,
+                                        bins: &sp16_bins,
+                                        most_freq_bin: 10,
+                                    },
+                                    SplitDecision {
+                                        kind: SplitKind::Numerical {
+                                            threshold: ((split_id * 43 + 5) % 500) as u16,
+                                        },
+                                        missing_bin: Some(511),
+                                        default_left: false,
+                                    },
+                                    &det,
+                                    &pool,
+                                )
+                                .unwrap(),
+                        };
+                        next_leaves.push(l);
+                        next_leaves.push(r);
+                    }
+                    leaves = next_leaves;
+                }
+                (indices.active().to_vec(), leaves)
+            };
+
+            let (ref_active, ref_leaves) = run_tree(thread_counts[0]);
+            // Verify permutation integrity: every sample 0..num_rows appears exactly once.
+            let mut sorted_check = ref_active.clone();
+            sorted_check.sort_unstable();
+            assert_eq!(
+                sorted_check,
+                (0..num_rows as u32).collect::<Vec<u32>>(),
+                "1T tree lost or duplicated sample indices"
+            );
+
+            for &nt in &thread_counts[1..] {
+                let (nt_active, nt_leaves) = run_tree(nt);
+                assert_eq!(
+                    ref_leaves, nt_leaves,
+                    "leaf NodeRanges diverged for num_rows={num_rows} block_size={block_size} nt={nt}"
+                );
+                assert_eq!(
+                    ref_active, nt_active,
+                    "indices.active() was not bit-identical for num_rows={num_rows} block_size={block_size} nt={nt}"
+                );
+            }
+        }
+    }
+
+    // T15: `deterministic = false` multiset & predicate exactness (including both full-root
+    // `indices.swap()` and non-root subrange `parallel_copy_back` above `FAST_SERIAL_THRESHOLD`).
+    #[test]
+    fn t15_fast_nondeterministic_multiset_and_predicate_exactness() {
+        let num_rows = if cfg!(miri) { 600 } else { 40_960 };
+        let thread_counts: &[usize] = if cfg!(miri) {
+            &[1, 2, 4]
+        } else {
+            &[1, 2, 4, 14, 16]
+        };
+
+        let bins_root = make_dense_bins(num_rows, 256, 0x7777_1111);
+        let bins_child = make_dense_bins(num_rows, 256, 0x8888_2222);
+        let (sp_idx, sp_bins) = make_sparse_u8(num_rows, 64, 0, 16, 0x9999_3333);
+        let sp_dense = expand_sparse_u8(num_rows, &sp_idx, &sp_bins, 0);
+
+        let dec_root = SplitDecision {
+            kind: SplitKind::Numerical { threshold: 150 },
+            missing_bin: Some(255),
+            default_left: true,
+        };
+        let dec_child = SplitDecision {
+            kind: SplitKind::CategoricalBitset {
+                left_bitset: &[0xAAAA_5555_AAAA_5555, 0xF0F0_0F0F_F0F0_0F0F],
+            },
+            missing_bin: Some(255),
+            default_left: false,
+        };
+        let dec_sparse = SplitDecision {
+            kind: SplitKind::Numerical { threshold: 10 },
+            missing_bin: Some(63),
+            default_left: false,
+        };
+        let fast = DeterminismConfig {
+            seed: 99,
+            deterministic: false,
+            deterministic_row_block_size: 2048,
+        };
+
+        for &nt in thread_counts {
+            let pool = ThreadPool::new(nt).unwrap();
+            let mut part = DataPartition::try_new(num_rows, nt).unwrap();
+            let mut indices = DoubleIndexBuf::try_new(num_rows).unwrap();
+
+            // Root split (`indices.swap()` path when parallel).
+            let (rl, rr) = part
+                .split(
+                    &mut indices,
+                    part.root_range(),
+                    PartitionColumn::DenseU8 {
+                        bins: &bins_root,
+                        num_bins: 256,
+                    },
+                    dec_root,
+                    &fast,
+                    &pool,
+                )
+                .unwrap();
+            assert_eq!(rl.start, 0);
+            assert_eq!(rl.len + rr.len, num_rows);
+            assert_eq!(rr.start, rl.len);
+
+            for &rid in &indices.active()[rl.as_range()] {
+                assert!(dec_root.eval_bin(u16::from(bins_root[rid as usize])));
+            }
+            for &rid in &indices.active()[rr.as_range()] {
+                assert!(!dec_root.eval_bin(u16::from(bins_root[rid as usize])));
+            }
+
+            // Left child split (`parallel_copy_back` non-root subrange path, > FAST_SERIAL_THRESHOLD).
+            let (ll, lr) = part
+                .split(
+                    &mut indices,
+                    rl,
+                    PartitionColumn::DenseU8 {
+                        bins: &bins_child,
+                        num_bins: 256,
+                    },
+                    dec_child,
+                    &fast,
+                    &pool,
+                )
+                .unwrap();
+            assert_eq!(ll.len + lr.len, rl.len);
+
+            // Right child split on SparseU8 (now unsorted after fast parallel root split!).
+            let (r_sp_l, r_sp_r) = part
+                .split(
+                    &mut indices,
+                    rr,
+                    PartitionColumn::SparseU8 {
+                        num_rows,
+                        num_bins: 64,
+                        row_indices: &sp_idx,
+                        bins: &sp_bins,
+                        most_freq_bin: 0,
+                    },
+                    dec_sparse,
+                    &fast,
+                    &pool,
+                )
+                .unwrap();
+            assert_eq!(r_sp_l.len + r_sp_r.len, rr.len);
+
+            for &rid in &indices.active()[ll.as_range()] {
+                assert!(dec_root.eval_bin(u16::from(bins_root[rid as usize])));
+                assert!(dec_child.eval_bin(u16::from(bins_child[rid as usize])));
+            }
+            for &rid in &indices.active()[lr.as_range()] {
+                assert!(dec_root.eval_bin(u16::from(bins_root[rid as usize])));
+                assert!(!dec_child.eval_bin(u16::from(bins_child[rid as usize])));
+            }
+            for &rid in &indices.active()[r_sp_l.as_range()] {
+                assert!(!dec_root.eval_bin(u16::from(bins_root[rid as usize])));
+                assert!(dec_sparse.eval_bin(u16::from(sp_dense[rid as usize])));
+            }
+            for &rid in &indices.active()[r_sp_r.as_range()] {
+                assert!(!dec_root.eval_bin(u16::from(bins_root[rid as usize])));
+                assert!(!dec_sparse.eval_bin(u16::from(sp_dense[rid as usize])));
+            }
+
+            // Exact multiset conservation across all 4 leaves.
+            let mut all = indices.active().to_vec();
+            all.sort_unstable();
+            assert_eq!(all, (0..num_rows as u32).collect::<Vec<u32>>());
+        }
+    }
+
+    // T16: Adversarial OOB `DoubleIndexBuf::active_mut()` soundness verification across
+    // every SIMD lane 0..8, tail positions, multi-thread Pass-1 blocks, Dense, Sparse, and Trivial.
+    #[test]
+    fn t16_adversarial_oob_indices_rejected_cleanly_without_ub() {
+        let num_rows = if cfg!(miri) { 141 } else { 1037 };
+        let bins = make_dense_bins(num_rows, 256, 0xABCD_EF01);
+        let sp_idx = vec![0u32, (num_rows - 1) as u32];
+        let sp_bins = vec![1u8, 2u8];
+        let sp16_bins = vec![10u16, 300u16];
+
+        let pool1 = ThreadPool::new(1).unwrap();
+        let pool4 = ThreadPool::new(4).unwrap();
+        let det_serial = DeterminismConfig {
+            seed: 1,
+            deterministic: true,
+            deterministic_row_block_size: 4096,
+        };
+        let det_par = DeterminismConfig {
+            seed: 1,
+            deterministic: true,
+            deterministic_row_block_size: 32,
+        };
+        let fast_par = DeterminismConfig {
+            seed: 1,
+            deterministic: false,
+            deterministic_row_block_size: 2048,
+        };
+
+        let backends: Vec<PartitionBackend> = if is_avx2_available() {
+            vec![PartitionBackend::Scalar, PartitionBackend::Avx2]
+        } else {
+            vec![PartitionBackend::Scalar, PartitionBackend::Auto]
+        };
+
+        let num_dec = SplitDecision {
+            kind: SplitKind::Numerical { threshold: 127 },
+            missing_bin: Some(255),
+            default_left: true,
+        };
+        let cat_dec = SplitDecision {
+            kind: SplitKind::CategoricalBitset {
+                left_bitset: &[0xAAAA_AAAA_AAAA_AAAA; 4],
+            },
+            missing_bin: Some(255),
+            default_left: false,
+        };
+        let trivial_dec = SplitDecision {
+            kind: SplitKind::Numerical { threshold: 0 },
+            missing_bin: None,
+            default_left: false,
+        };
+
+        // Test every SIMD lane 0..8, middle parallel block, and every tail position.
+        let mut corrupt_positions: Vec<usize> = (0..8).collect();
+        corrupt_positions.push(num_rows / 2);
+        for tail_off in 1..=8 {
+            if num_rows >= tail_off {
+                corrupt_positions.push(num_rows - tail_off);
+            }
+        }
+
+        for backend in backends {
+            let mut part = DataPartition::try_new(num_rows, 4)
+                .unwrap()
+                .with_backend(backend);
+            let dense_col = PartitionColumn::DenseU8 {
+                bins: &bins,
+                num_bins: 256,
+            };
+
+            for &pos in &corrupt_positions {
+                for bad_val in [num_rows as u32, u32::MAX] {
+                    for dec in [num_dec, cat_dec] {
+                        // Serial 1T path.
+                        let mut idx = DoubleIndexBuf::try_new(num_rows).unwrap();
+                        idx.active_mut()[pos] = bad_val;
+                        let err = part.split(
+                            &mut idx,
+                            part.root_range(),
+                            dense_col,
+                            dec,
+                            &det_serial,
+                            &pool1,
+                        );
+                        assert!(
+                            matches!(
+                                err,
+                                Err(ArborError::InvalidData {
+                                    context: "DataPartition",
+                                    ..
+                                })
+                            ),
+                            "expected OOB InvalidData for backend={backend:?} pos={pos} bad={bad_val}, got {err:?}"
+                        );
+
+                        // Parallel deterministic 4T path.
+                        let mut idx_p = DoubleIndexBuf::try_new(num_rows).unwrap();
+                        idx_p.active_mut()[pos] = bad_val;
+                        let err_p = part.split(
+                            &mut idx_p,
+                            part.root_range(),
+                            dense_col,
+                            dec,
+                            &det_par,
+                            &pool4,
+                        );
+                        assert!(matches!(
+                            err_p,
+                            Err(ArborError::InvalidData {
+                                context: "DataPartition",
+                                ..
+                            })
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Also test OOB rejection on Trivial, SparseU8 (including lo == hi subrange), SparseU16,
+        // and fast non-deterministic parallel path!
+        let mut part = DataPartition::try_new(num_rows, 4).unwrap();
+        let columns: [(PartitionColumn<'_>, SplitDecision<'_>); 3] = [
+            (PartitionColumn::Trivial { num_rows }, trivial_dec),
+            (
+                PartitionColumn::SparseU8 {
+                    num_rows,
+                    num_bins: 64,
+                    row_indices: &sp_idx,
+                    bins: &sp_bins,
+                    most_freq_bin: 0,
+                },
+                SplitDecision {
+                    kind: SplitKind::Numerical { threshold: 1 },
+                    missing_bin: None,
+                    default_left: false,
+                },
+            ),
+            (
+                PartitionColumn::SparseU16 {
+                    num_rows,
+                    num_bins: 512,
+                    row_indices: &sp_idx,
+                    bins: &sp16_bins,
+                    most_freq_bin: 0,
+                },
+                SplitDecision {
+                    kind: SplitKind::Numerical { threshold: 20 },
+                    missing_bin: None,
+                    default_left: false,
+                },
+            ),
+        ];
+
+        for (col, dec) in columns {
+            let mut idx = DoubleIndexBuf::try_new(num_rows).unwrap();
+            idx.active_mut()[15] = num_rows as u32;
+            let err = part.split(
+                &mut idx,
+                NodeRange::new(10, num_rows - 20),
+                col,
+                dec,
+                &det_par,
+                &pool4,
+            );
+            assert!(matches!(
+                err,
+                Err(ArborError::InvalidData {
+                    context: "DataPartition",
+                    ..
+                })
+            ));
+        }
+
+        // Fast parallel path OOB rejection (`range.len > FAST_SERIAL_THRESHOLD`).
+        let fast_rows = FAST_SERIAL_THRESHOLD + 128;
+        let fast_bins = make_dense_bins(fast_rows, 16, 0x55AA);
+        let mut fast_part = DataPartition::try_new(fast_rows, 4).unwrap();
+        let mut fast_idx = DoubleIndexBuf::try_new(fast_rows).unwrap();
+        fast_idx.active_mut()[fast_rows - 3] = u32::MAX;
+        let err_fast = fast_part.split(
+            &mut fast_idx,
+            fast_part.root_range(),
+            PartitionColumn::DenseU8 {
+                bins: &fast_bins,
+                num_bins: 16,
+            },
+            SplitDecision {
+                kind: SplitKind::Numerical { threshold: 7 },
+                missing_bin: None,
+                default_left: false,
+            },
+            &fast_par,
+            &pool4,
+        );
+        assert!(matches!(
+            err_fast,
+            Err(ArborError::InvalidData {
+                context: "DataPartition",
+                ..
+            })
+        ));
+    }
+}

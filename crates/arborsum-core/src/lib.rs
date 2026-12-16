@@ -9,6 +9,7 @@
 //!   [`FeatureKind`]).
 //! - [`config`]: Strict, non-clamping validated configuration types.
 //! - [`parallel`]: Topology-aware spin-then-park thread pool and cache-line padding.
+//! - [`partition`]: Branchless scalar and AVX2 zero-allocation sample partitioning.
 //! - [`rng`]: Bit-exact deterministic PRNGs ([`SplitMix64`], [`Xoshiro256PlusPlus`]).
 //! - [`synthetic`]: Five canonical deterministic synthetic benchmark workloads.
 
@@ -20,6 +21,7 @@ pub mod config;
 pub mod dataset;
 pub mod error;
 pub mod parallel;
+pub mod partition;
 pub mod rng;
 pub mod synthetic;
 pub mod types;
