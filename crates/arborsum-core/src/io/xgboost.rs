@@ -910,7 +910,15 @@ fn write_f32_json_array(out: &mut String, vals: &[f32]) -> Result<()> {
         if idx > 0 {
             out.push(',');
         }
+        let start = out.len();
         write_json_f32(out, v, CTX_EXPORT)?;
+        // XGBoost v3.5.0's strict `JsonReader` distinguishes `JsonInteger` from `JsonNumber`
+        // and rejects integer-formatted tokens inside float arrays (`base_weights`,
+        // `loss_changes`, `split_conditions`, `sum_hessian`) with
+        // `Invalid cast, from Integer to Number`. Always emit a fractional/exponent marker.
+        if !out[start..].contains(['.', 'e', 'E']) {
+            out.push_str(".0");
+        }
     }
     out.push(']');
     Ok(())
@@ -1485,5 +1493,61 @@ impl TreeEnsemble {
             ",\"boost_from_average\":\"1\",\"num_class\":\"{num_class_str}\",\"num_feature\":\"{n_features}\",\"num_target\":\"1\"}},\"objective\":{obj_json}}},\"version\":[3,5,0]}}"
         );
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::write_f32_json_array;
+    use crate::tree::{FlatTree, PostTransform, TreeEnsemble, TreeNode, TreeNodeStat};
+
+    #[test]
+    fn xgb_export_emits_float_tokens_for_integer_valued_f32s() {
+        let mut s = String::new();
+        write_f32_json_array(&mut s, &[0.0_f32, 1.0, -5.0, 320.0, 1.25, 1e-6]).unwrap();
+        assert_eq!(s, "[0.0,1.0,-5.0,320.0,1.25,1e-6]");
+
+        // Full tree export with exact integer leaf values, thresholds, gains, and hessians
+        let tree = FlatTree::try_new(
+            2,
+            &[
+                TreeNode::numerical_split_with_flags(0, 2.0, 1, 2, false, true, false, 0),
+                TreeNode::leaf(0.0, 0, 1),
+                TreeNode::leaf(1.0, 1, 1),
+            ],
+            Some(vec![
+                TreeNodeStat {
+                    sum_hess: 320.0,
+                    base_value: 0.0,
+                    split_gain: 4.0,
+                    sample_count: 320,
+                    parent: u32::MAX,
+                },
+                TreeNodeStat {
+                    sum_hess: 160.0,
+                    base_value: 0.0,
+                    split_gain: 0.0,
+                    sample_count: 160,
+                    parent: 0,
+                },
+                TreeNodeStat {
+                    sum_hess: 160.0,
+                    base_value: 1.0,
+                    split_gain: 0.0,
+                    sample_count: 160,
+                    parent: 0,
+                },
+            ]),
+            Vec::new(),
+        )
+        .unwrap();
+        let ens = TreeEnsemble::try_new(2, vec![0.0], PostTransform::Identity, vec![tree]).unwrap();
+        let exported = ens.to_xgboost_json().unwrap();
+        assert!(exported.contains("\"base_weights\":[0.0,0.0,1.0]"));
+        assert!(exported.contains("\"loss_changes\":[4.0,0.0,0.0]"));
+        assert!(exported.contains("\"split_conditions\":[2.0,0.0,1.0]"));
+        assert!(exported.contains("\"sum_hessian\":[320.0,160.0,160.0]"));
+        let reloaded = TreeEnsemble::from_xgboost_json(&exported).unwrap();
+        assert_eq!(reloaded.num_trees(), 1);
     }
 }
