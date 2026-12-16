@@ -8,9 +8,10 @@
 #![deny(unsafe_code)]
 
 use core::arch::x86_64::{
-    __m128i, __m256i, _mm_andnot_si128, _mm_cmpeq_epi8, _mm_cmpeq_epi16, _mm_cvtsi64_si128,
-    _mm_loadu_si128, _mm_min_epu8, _mm_min_epu16, _mm_movemask_epi8, _mm_or_si128, _mm_packs_epi16,
-    _mm_set_epi64x, _mm_set1_epi8, _mm_set1_epi16, _mm_setzero_si128, _mm_shuffle_epi8,
+    __m128i, __m256i, _mm_and_si128, _mm_andnot_si128, _mm_blendv_epi8, _mm_cmpeq_epi8,
+    _mm_cmpeq_epi16, _mm_cvtsi64_si128, _mm_loadu_si128, _mm_min_epu8, _mm_min_epu16,
+    _mm_movemask_epi8, _mm_or_si128, _mm_packs_epi16, _mm_set_epi64x, _mm_set1_epi8,
+    _mm_set1_epi16, _mm_setr_epi8, _mm_setzero_si128, _mm_shuffle_epi8, _mm_srli_epi16,
     _mm256_cmpgt_epi32, _mm256_cvtepu8_epi32, _mm256_loadu_si256, _mm256_movemask_epi8,
     _mm256_permutevar8x32_epi32, _mm256_set1_epi32, _mm256_storeu_si256, _mm256_xor_si256,
 };
@@ -84,18 +85,54 @@ const fn classify_numerical_missing(
     }
 }
 
-/// Evaluates an 8-bit `left_mask` from 8 validated `u8` bins via a pre-folded 256-bit LUT.
-#[inline]
-const fn eval_8_bins_lut(bytes: [u8; 8], lut: &[u64; 4]) -> usize {
-    let mut left_mask = 0usize;
-    let mut k = 0usize;
-    while k < 8 {
-        let b = bytes[k];
-        let go = ((lut[(b >> 6) as usize] >> (b & 63)) & 1) as usize;
-        left_mask |= go << k;
-        k += 1;
+/// Hoisted 2-register (`vpshufb` + `pblendvb`) 256-bit LUT evaluator for 8 packed `u8` bins.
+///
+/// Hoists `lut: &[u64; 4]` (32 bytes = 256 bits) once per partition/block call into two XMM
+/// registers (`lut_lo` covering bins `0..128` and `lut_hi` covering bins `128..256`), evaluating
+/// all 8 bins in 9 register-only SIMD ops with zero memory loads, zero branches, and exact bit
+/// identity to `(lut[(b >> 6) as usize] >> (b & 63)) & 1`.
+#[derive(Clone, Copy)]
+struct U8BitsetLutAvx2 {
+    lut_lo: __m128i,
+    lut_hi: __m128i,
+    bit_mask_lut: __m128i,
+    mask_0f: __m128i,
+    mask_07: __m128i,
+    zero: __m128i,
+}
+
+impl U8BitsetLutAvx2 {
+    /// Hoists a 256-bit `[u64; 4]` split LUT into XMM registers before the row loop.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn from_u64x4(lut: &[u64; 4]) -> Self {
+        Self {
+            lut_lo: _mm_set_epi64x(lut[1] as i64, lut[0] as i64),
+            lut_hi: _mm_set_epi64x(lut[3] as i64, lut[2] as i64),
+            bit_mask_lut: _mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128),
+            mask_0f: _mm_set1_epi8(0x0F),
+            mask_07: _mm_set1_epi8(0x07),
+            zero: _mm_setzero_si128(),
+        }
     }
-    left_mask
+
+    /// Evaluates an 8-bit `left_mask` (`0..256`) for the 8 `u8` bins in the low 64 bits of `v_bins`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn eval_8_bins(&self, v_bins: __m128i) -> usize {
+        // `(b >> 3) & 0x0F` selects byte `0..15` inside `lut_lo` (b < 128) or `lut_hi` (b >= 128).
+        // Masking with `0x0F` discards any cross-byte bits shifted down by `_mm_srli_epi16` and
+        // guarantees bit 7 is 0 so `_mm_shuffle_epi8` never zeroes a lane.
+        let byte_idx = _mm_and_si128(_mm_srli_epi16(v_bins, 3), self.mask_0f);
+        let selected_lo = _mm_shuffle_epi8(self.lut_lo, byte_idx);
+        let selected_hi = _mm_shuffle_epi8(self.lut_hi, byte_idx);
+        // Bit 7 of `b` is 1 iff `b >= 128`, selecting `selected_hi` for bins `128..=255`.
+        let lut_bytes = _mm_blendv_epi8(selected_lo, selected_hi, v_bins);
+        let bit_idx = _mm_and_si128(v_bins, self.mask_07);
+        let bit_masks = _mm_shuffle_epi8(self.bit_mask_lut, bit_idx);
+        let is_zero = _mm_cmpeq_epi8(_mm_and_si128(lut_bytes, bit_masks), self.zero);
+        ((!_mm_movemask_epi8(is_zero)) as usize) & 0xFF
+    }
 }
 
 /// Loads 8 `u32` sample indices from an exact 8-element array into a 256-bit AVX2 register.
@@ -361,6 +398,7 @@ fn partition_dense_u8_inplace_left_cat_avx2(
     lut: &[u64; 4],
 ) -> Result<(usize, usize)> {
     let num_rows = bins.len();
+    let v_lut = U8BitsetLutAvx2::from_u64x4(lut);
     let cnt = active.len();
     let mut i = 0usize;
     let mut n_left = 0usize;
@@ -368,7 +406,8 @@ fn partition_dense_u8_inplace_left_cat_avx2(
 
     while let Some(&lanes) = active[i..].first_chunk::<8>() {
         let (v_idx, bytes) = checked_load_and_gather_8_bins_avx2(bins, lanes)?;
-        let left_mask = eval_8_bins_lut(bytes, lut);
+        let v_bins = _mm_cvtsi64_si128(i64::from_le_bytes(bytes));
+        let left_mask = v_lut.eval_8_bins(v_bins);
 
         if let (Some(left_dst), Some(right_dst)) = (
             active[n_left..].first_chunk_mut::<8>(),
@@ -498,6 +537,7 @@ fn eval_dense_u8_block_cat_avx2(
     lut: &[u64; 4],
 ) -> Result<([u64; 8], u16)> {
     let num_rows = bins.len();
+    let v_lut = U8BitsetLutAvx2::from_u64x4(lut);
     let mut words = [0u64; 8];
     let mut left_count = 0u32;
 
@@ -506,7 +546,8 @@ fn eval_dense_u8_block_cat_avx2(
         let mut pos = 0usize;
         while let Some(&lanes) = chunk[pos..].first_chunk::<8>() {
             let (_, bytes) = checked_load_and_gather_8_bins_avx2(bins, lanes)?;
-            let left_mask = eval_8_bins_lut(bytes, lut);
+            let v_bins = _mm_cvtsi64_si128(i64::from_le_bytes(bytes));
+            let left_mask = v_lut.eval_8_bins(v_bins);
             word |= (left_mask as u64) << pos;
             pos += 8;
         }
@@ -769,6 +810,7 @@ fn partition_bundled_dense_u8_inplace_left_avx2_inner(
     total_bundle_bins: u16,
 ) -> Result<(usize, usize)> {
     let num_rows = bins.len();
+    let v_lut = U8BitsetLutAvx2::from_u64x4(lut);
     let check_bins = total_bundle_bins < 256;
     let v_max_valid = _mm_set1_epi8((total_bundle_bins.saturating_sub(1)) as i8);
     let cnt = active.len();
@@ -778,8 +820,8 @@ fn partition_bundled_dense_u8_inplace_left_avx2_inner(
 
     while let Some(&lanes) = active[i..].first_chunk::<8>() {
         let (v_idx, bytes) = checked_load_and_gather_8_bins_avx2(bins, lanes)?;
+        let v_bins = _mm_cvtsi64_si128(i64::from_le_bytes(bytes));
         if check_bins {
-            let v_bins = _mm_cvtsi64_si128(i64::from_le_bytes(bytes));
             let v_ok = _mm_cmpeq_epi8(_mm_min_epu8(v_bins, v_max_valid), v_bins);
             if (_mm_movemask_epi8(v_ok) & 0xFF) != 0xFF {
                 return Err(
@@ -787,7 +829,7 @@ fn partition_bundled_dense_u8_inplace_left_avx2_inner(
                 );
             }
         }
-        let left_mask = eval_8_bins_lut(bytes, lut);
+        let left_mask = v_lut.eval_8_bins(v_bins);
         if let (Some(left_dst), Some(right_dst)) = (
             active[n_left..].first_chunk_mut::<8>(),
             right_scratch[n_right..].first_chunk_mut::<8>(),
@@ -837,6 +879,7 @@ fn eval_bundled_dense_u8_block_avx2_inner(
     lut: &[u64; 4],
     total_bundle_bins: u16,
 ) -> core::result::Result<([u64; 8], u16), PartitionEvalError> {
+    let v_lut = U8BitsetLutAvx2::from_u64x4(lut);
     let check_bins = total_bundle_bins < 256;
     let v_max_valid = _mm_set1_epi8((total_bundle_bins.saturating_sub(1)) as i8);
     let mut words = [0u64; 8];
@@ -851,14 +894,14 @@ fn eval_bundled_dense_u8_block_avx2_inner(
             for k in 0..8 {
                 bytes[k] = bins[lanes[k] as usize];
             }
+            let v_bins = _mm_cvtsi64_si128(i64::from_le_bytes(bytes));
             if check_bins {
-                let v_bins = _mm_cvtsi64_si128(i64::from_le_bytes(bytes));
                 let v_ok = _mm_cmpeq_epi8(_mm_min_epu8(v_bins, v_max_valid), v_bins);
                 if (_mm_movemask_epi8(v_ok) & 0xFF) != 0xFF {
                     return Err(find_first_invalid_u8(bytes, total_bundle_bins));
                 }
             }
-            let left_mask = eval_8_bins_lut(bytes, lut);
+            let left_mask = v_lut.eval_8_bins(v_bins);
             word |= (left_mask as u64) << pos;
             pos += 8;
         }
@@ -1673,21 +1716,213 @@ mod tests {
         );
     }
 
-    #[test]
-    fn eval_8_bins_lut_matches_bit_extraction() {
-        let lut = [
-            0xAAAA_AAAA_AAAA_AAAAu64,
-            0x5555_5555_5555_5555u64,
-            0x0F0F_0F0F_0F0F_0F0Fu64,
-            0xF0F0_F0F0_F0F0_F0F0u64,
-        ];
-        let bytes = [0u8, 1, 64, 65, 128, 132, 192, 196];
-        let mask = eval_8_bins_lut(bytes, &lut);
-        let mut expected = 0usize;
-        for (k, b) in bytes.into_iter().enumerate() {
-            let bit = ((lut[(b >> 6) as usize] >> (b & 63)) & 1) as usize;
-            expected |= bit << k;
+    const fn eval_8_bins_lut_scalar(bytes: [u8; 8], lut: &[u64; 4]) -> usize {
+        let mut left_mask = 0usize;
+        let mut k = 0usize;
+        while k < 8 {
+            let b = bytes[k];
+            let go = ((lut[(b >> 6) as usize] >> (b & 63)) & 1) as usize;
+            left_mask |= go << k;
+            k += 1;
         }
-        assert_eq!(mask, expected);
+        left_mask
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn eval_8_bins_lut_avx2_helper(bytes: [u8; 8], lut: &[u64; 4]) -> usize {
+        let v_lut = U8BitsetLutAvx2::from_u64x4(lut);
+        let v_bins = _mm_cvtsi64_si128(i64::from_le_bytes(bytes));
+        v_lut.eval_8_bins(v_bins)
+    }
+
+    // M6-T16: Exhaustive 256-bin parity of hoisted 2-register `vpshufb` + `_mm_blendv_epi8`
+    // LUT against scalar bit extraction across single-bit, adversarial, and random masks plus
+    // unaligned partition/block lengths.
+    #[test]
+    #[allow(unsafe_code)]
+    fn m6_t16_hoisted_vpshufb_256bit_lut_exhaustive_parity() {
+        use crate::rng::Xoshiro256PlusPlus;
+
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+
+        let mut rng = Xoshiro256PlusPlus::from_seed(0x0616_5007);
+        let mut test_luts: Vec<[u64; 4]> = vec![
+            [0, 0, 0, 0],
+            [u64::MAX, u64::MAX, u64::MAX, u64::MAX],
+            [
+                0xAAAA_AAAA_AAAA_AAAA,
+                0x5555_5555_5555_5555,
+                0x0F0F_0F0F_0F0F_0F0F,
+                0xF0F0_F0F0_F0F0_F0F0,
+            ],
+            [
+                0x0101_0101_0101_0101,
+                0x8080_8080_8080_8080,
+                0x8181_8181_8181_8181,
+                0x7E7E_7E7E_7E7E_7E7E,
+            ],
+            [u64::MAX, u64::MAX, 0, 0], // bins < 128 only
+            [0, 0, u64::MAX, u64::MAX], // bins >= 128 only
+        ];
+        let n_rand_luts = if cfg!(miri) { 4 } else { 32 };
+        for _ in 0..n_rand_luts {
+            test_luts.push([
+                rng.next_u64(),
+                rng.next_u64(),
+                rng.next_u64(),
+                rng.next_u64(),
+            ]);
+        }
+
+        // 1. Exhaustive sweep over all 256 bin values (contiguous octets + cross-128 pairs).
+        for lut in &test_luts {
+            for group in 0u8..32 {
+                let base = group * 8;
+                let bytes = [
+                    base,
+                    base + 1,
+                    base + 2,
+                    base + 3,
+                    base + 4,
+                    base + 5,
+                    base + 6,
+                    base + 7,
+                ];
+                let expected = eval_8_bins_lut_scalar(bytes, lut);
+                // SAFETY: Runtime `is_x86_feature_detected!("avx2")` was verified above.
+                let actual = unsafe { eval_8_bins_lut_avx2_helper(bytes, lut) };
+                assert_eq!(
+                    actual, expected,
+                    "octet mismatch at base={base} lut={lut:x?}"
+                );
+            }
+            // Cross-128 & odd/even adjacent byte-shift hazard octets (testing `_mm_srli_epi16` mask).
+            for offset in [0u8, 1, 7, 8, 63, 64, 120, 127] {
+                let bytes = [
+                    offset,
+                    offset.wrapping_add(128),
+                    offset.wrapping_add(1),
+                    offset.wrapping_add(129),
+                    255u8.wrapping_sub(offset),
+                    127u8.wrapping_sub(offset),
+                    offset.wrapping_add(64),
+                    offset.wrapping_add(192),
+                ];
+                let expected = eval_8_bins_lut_scalar(bytes, lut);
+                // SAFETY: Runtime `is_x86_feature_detected!("avx2")` was verified above.
+                let actual = unsafe { eval_8_bins_lut_avx2_helper(bytes, lut) };
+                assert_eq!(
+                    actual, expected,
+                    "cross-128 mismatch for bytes={bytes:?} lut={lut:x?}"
+                );
+            }
+        }
+
+        // 2. Single-bit isolation test: verify every single bit b in 0..256 activates ONLY bin b.
+        let bit_step = if cfg!(miri) { 17usize } else { 1usize };
+        for b in (0usize..256).step_by(bit_step) {
+            let mut lut = [0u64; 4];
+            lut[b >> 6] = 1u64 << (b & 63);
+            let b_u8 = b as u8;
+            for lane in 0usize..8 {
+                let mut bytes = [b_u8.wrapping_add(1); 8];
+                bytes[lane] = b_u8;
+                // SAFETY: Runtime `is_x86_feature_detected!("avx2")` was verified above.
+                let actual = unsafe { eval_8_bins_lut_avx2_helper(bytes, &lut) };
+                assert_eq!(
+                    actual,
+                    1usize << lane,
+                    "single-bit isolation failed at b={b}, lane={lane}"
+                );
+            }
+        }
+
+        // 3. End-to-end categorical & bundled DenseU8 partition/eval parity across unaligned lengths.
+        let n_rows = 256usize;
+        let bins: Vec<u8> = (0..n_rows).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+        let cat_lut = [
+            0x9123_4567_89AB_CDEFu64,
+            0xFEDC_BA98_7654_3210u64,
+            0x0F1E_2D3C_4B5A_6978u64,
+            0x8040_2010_0804_0201u64,
+        ];
+        let decision = SplitDecision {
+            kind: SplitKind::CategoricalBitset {
+                left_bitset: &cat_lut,
+            },
+            missing_bin: Some(255),
+            default_left: true,
+        };
+        let eff_lut = decision.build_u8_lut();
+
+        let lengths: &[usize] = if cfg!(miri) {
+            &[0, 1, 7, 8, 9, 17]
+        } else {
+            &[0, 1, 3, 7, 8, 9, 15, 16, 17, 63, 64, 65, 131, 256]
+        };
+        for &len in lengths {
+            let src_indices: Vec<u32> = (0..len as u32)
+                .map(|i| (i * 19 + 5) % (n_rows as u32))
+                .collect();
+
+            // Scalar reference partition.
+            let mut exp_left = Vec::new();
+            let mut exp_right = Vec::new();
+            let mut exp_words = [0u64; 8];
+            for (pos, &rid) in src_indices.iter().enumerate() {
+                let b = bins[rid as usize];
+                let go_left = ((eff_lut[(b >> 6) as usize] >> (b & 63)) & 1) != 0;
+                if go_left {
+                    exp_left.push(rid);
+                    exp_words[pos / 64] |= 1u64 << (pos % 64);
+                } else {
+                    exp_right.push(rid);
+                }
+            }
+
+            // Categorical DenseU8 single-pass partition.
+            let mut active = src_indices.clone();
+            let mut right_scratch = vec![0u32; len];
+            let (nl, nr) = partition_dense_u8_inplace_left_avx2(
+                &mut active,
+                &mut right_scratch,
+                &bins,
+                decision,
+            )
+            .unwrap();
+            assert_eq!(nl, exp_left.len());
+            assert_eq!(nr, exp_right.len());
+            assert_eq!(&active[..nl], exp_left.as_slice());
+            assert_eq!(&right_scratch[..nr], exp_right.as_slice());
+
+            // Categorical DenseU8 Pass-1 block eval.
+            let (got_words, got_left) =
+                eval_dense_u8_block_avx2(&src_indices, &bins, decision, &eff_lut).unwrap();
+            assert_eq!(got_left as usize, exp_left.len());
+            assert_eq!(got_words, exp_words);
+
+            // BundledDenseU8 single-pass & Pass-1 block eval (both full 256 and checked 255).
+            let mut active_b = src_indices.clone();
+            let mut right_b = vec![0u32; len];
+            let (nl_b, nr_b) = partition_bundled_dense_u8_inplace_left_avx2(
+                &mut active_b,
+                &mut right_b,
+                &bins,
+                &eff_lut,
+                256,
+            )
+            .unwrap();
+            assert_eq!(nl_b, exp_left.len());
+            assert_eq!(nr_b, exp_right.len());
+            assert_eq!(&active_b[..nl_b], exp_left.as_slice());
+            assert_eq!(&right_b[..nr_b], exp_right.as_slice());
+
+            let (got_words_b, got_left_b) =
+                eval_bundled_dense_u8_block_avx2(&src_indices, &bins, &eff_lut, 256).unwrap();
+            assert_eq!(got_left_b as usize, exp_left.len());
+            assert_eq!(got_words_b, exp_words);
+        }
     }
 }

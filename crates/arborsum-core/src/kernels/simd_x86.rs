@@ -9,22 +9,28 @@
 #![deny(unsafe_code)]
 
 use core::arch::x86_64::{
-    __m128d, __m128i, __m256d, __m256i, _mm_add_pd, _mm_and_si128, _mm_castsi128_ps,
-    _mm_cmpeq_epi8, _mm_cvtps_pd, _mm_cvtsi64_si128, _mm_load_pd, _mm_loadu_si128, _mm_max_epu8,
-    _mm_min_epu8, _mm_movemask_epi8, _mm_set1_epi8, _mm_srli_epi16, _mm_store_pd, _mm_storeu_si128,
-    _mm_unpackhi_epi8, _mm_unpacklo_epi8, _mm256_add_epi32, _mm256_add_pd, _mm256_cmpgt_epi32,
-    _mm256_loadu_pd, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_or_si256, _mm256_set1_epi32,
+    __m128d, __m128i, __m256d, __m256i, _CMP_LE_OQ, _CMP_LT_OQ, _mm_add_pd, _mm_and_si128,
+    _mm_castsi128_ps, _mm_cmpeq_epi8, _mm_cvtps_pd, _mm_load_pd, _mm_loadl_epi64, _mm_loadu_si128,
+    _mm_max_epu8, _mm_min_epu8, _mm_movemask_epi8, _mm_set1_epi8, _mm_srli_epi16, _mm_store_pd,
+    _mm_storeu_si128, _mm_unpackhi_epi8, _mm_unpackhi_epi32, _mm_unpacklo_epi8, _mm_unpacklo_epi32,
+    _mm256_add_epi32, _mm256_add_pd, _mm256_and_pd, _mm256_andnot_pd, _mm256_castsi256_pd,
+    _mm256_castsi256_si128, _mm256_cmp_pd, _mm256_cmpeq_epi32, _mm256_cmpgt_epi32,
+    _mm256_cvtepi32_epi64, _mm256_extracti128_si256, _mm256_loadu_pd, _mm256_loadu_si256,
+    _mm256_max_pd, _mm256_movemask_epi8, _mm256_movemask_pd, _mm256_mul_pd, _mm256_or_pd,
+    _mm256_or_si256, _mm256_set_epi64x, _mm256_set1_epi32, _mm256_set1_pd, _mm256_setzero_pd,
     _mm256_setzero_si256, _mm256_storeu_pd, _mm256_storeu_si256, _mm256_sub_epi32, _mm256_sub_pd,
-    _mm256_xor_si256,
+    _mm256_testz_si256, _mm256_xor_si256,
 };
 #[cfg(not(miri))]
 use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
 use core::ops::Range;
 
+use crate::dataset::efb::INACTIVE_BUNDLE_BIN_SLOT;
 use crate::error::{ArborError, Result};
 use crate::kernels::histogram::{
-    DENSE_U16_MAX_4BUF_BINS, SubtractionStatus, check_bin_cancellation, count_overflow_error,
-    count_underflow_error, invalid_bin_error, oob_row_error, unpack_u4_nibble,
+    CANCELLATION_RATIO_LIMIT, DENSE_U16_MAX_4BUF_BINS, SubtractionStatus, check_bin_cancellation,
+    count_overflow_error, count_underflow_error, invalid_bin_error, oob_row_error,
+    unpack_u4_nibble,
 };
 use crate::parallel::CacheLineAligned;
 use crate::types::{GradHess, HistBin};
@@ -140,16 +146,63 @@ fn prefetch_t0(ptr: *const u8) {
     }
 }
 
-/// Accumulates one `GradHess` pair (`f32, f32`) into a `HistBin` (`f64, f64`) using `vcvtps2pd`
-/// + `vaddpd`, producing IEEE-754 0-ULP bit-identical results to `HistBin::accumulate`.
+/// Loads one [`GradHess`] (`(f32, f32)`, 8 bytes) directly into the low 64 bits of an XMM
+/// register via `movq` (`_mm_loadl_epi64`) and widens to `[f64; 2]` via `vcvtps2pd` with zero
+/// GPR<->XMM domain crossings.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn accumulate_hist_bin_avx2(bin: &mut HistBin, gh: GradHess) {
-    let packed = ((u64::from(gh.hess.to_bits()) << 32) | u64::from(gh.grad.to_bits())) as i64;
-    let gh_f64 = _mm_cvtps_pd(_mm_castsi128_ps(_mm_cvtsi64_si128(packed)));
+#[allow(unsafe_code)]
+fn load_grad_hess_f64(gh: &GradHess) -> __m128d {
+    let ptr = core::ptr::from_ref(gh).cast::<__m128i>();
+    // SAFETY: `gh` is a live shared reference to `GradHess` (`#[repr(C)]`, two contiguous
+    // initialized `f32` fields = 8 bytes with full 8B provenance); `_mm_loadl_epi64` reads
+    // exactly 8 bytes without requiring 16-byte alignment.
+    let raw64 = unsafe { _mm_loadl_epi64(ptr) };
+    _mm_cvtps_pd(_mm_castsi128_ps(raw64))
+}
+
+/// Widens 4 contiguous [`GradHess`] pairs (`32` bytes) into 4 `[f64; 2]` XMM registers using
+/// 4 direct 128-bit memory-operand `vcvtps2pd xmm, qword ptr [mem]` loads (zero GPR<->XMM domain
+/// crossings and zero Port-5 `vextractf128` shuffle bottlenecks).
+#[inline]
+#[target_feature(enable = "avx2")]
+fn load_grad_hess_4_f64(gh4: &[GradHess; 4]) -> [__m128d; 4] {
+    [
+        load_grad_hess_f64(&gh4[0]),
+        load_grad_hess_f64(&gh4[1]),
+        load_grad_hess_f64(&gh4[2]),
+        load_grad_hess_f64(&gh4[3]),
+    ]
+}
+
+/// Accumulates an already-widened `[f64; 2]` `(grad, hess)` vector into a [`HistBin`] using
+/// `vaddpd`, producing IEEE-754 0-ULP bit-identical results to `HistBin::accumulate`.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn accumulate_hist_vec_avx2(bin: &mut HistBin, gh_f64: __m128d) {
     let acc = load_hist_bin(bin);
     let sum = _mm_add_pd(acc, gh_f64);
     store_hist_bin(bin, sum);
+}
+
+/// Accumulates one `GradHess` pair (`f32, f32`) into a `HistBin` (`f64, f64`) using direct
+/// `_mm_loadl_epi64` + `vcvtps2pd` + `vaddpd` (zero GPR crossings, 0-ULP bit-identical).
+#[inline]
+#[target_feature(enable = "avx2")]
+fn accumulate_hist_bin_avx2(bin: &mut HistBin, gh: &GradHess) {
+    accumulate_hist_vec_avx2(bin, load_grad_hess_f64(gh));
+}
+
+/// Accumulates 4 contiguous `GradHess` pairs into `out_hist` at `bins4` in exact ascending
+/// lane order `0, 1, 2, 3` using two 4-wide `_mm256_cvtps_pd` conversions (0-ULP identical).
+#[inline]
+#[target_feature(enable = "avx2")]
+fn accumulate_hist_4_avx2(out_hist: &mut [HistBin], bins4: [usize; 4], gh4: &[GradHess; 4]) {
+    let [g0, g1, g2, g3] = load_grad_hess_4_f64(gh4);
+    accumulate_hist_vec_avx2(&mut out_hist[bins4[0]], g0);
+    accumulate_hist_vec_avx2(&mut out_hist[bins4[1]], g1);
+    accumulate_hist_vec_avx2(&mut out_hist[bins4[2]], g2);
+    accumulate_hist_vec_avx2(&mut out_hist[bins4[3]], g3);
 }
 
 /// 1.25 KiB L1d-resident 4-way stack accumulator for `DenseU4` (`<= 16` bins).
@@ -368,8 +421,8 @@ fn build_dense_u8_contiguous_monomorph<const FULL_U8: bool>(
     if n >= multi_buf_threshold {
         let mut acc = FourBufAccum::zeroed();
 
-        for (chunk_idx, (&b4, &gh4)) in bin_chunks.iter().zip(gh_chunks.iter()).enumerate() {
-            if !FULL_U8 && b4[0].max(b4[1]).max(b4[2]).max(b4[3]) >= nb_u8 {
+        for (chunk_idx, (&b4, gh4)) in bin_chunks.iter().zip(gh_chunks.iter()).enumerate() {
+            if !FULL_U8 && (b4[0] >= nb_u8 || b4[1] >= nb_u8 || b4[2] >= nb_u8 || b4[3] >= nb_u8) {
                 return Err(first_invalid_bin_4(b4, chunk_idx * 4, num_bins));
             }
             let i0 = usize::from(b4[0]);
@@ -377,20 +430,21 @@ fn build_dense_u8_contiguous_monomorph<const FULL_U8: bool>(
             let i2 = usize::from(b4[2]);
             let i3 = usize::from(b4[3]);
 
-            accumulate_hist_bin_avx2(&mut acc.hist[0].value[i0], gh4[0]);
+            let [g0, g1, g2, g3] = load_grad_hess_4_f64(gh4);
+            accumulate_hist_vec_avx2(&mut acc.hist[0].value[i0], g0);
             acc.cnt[0].value[i0] += 1;
-            accumulate_hist_bin_avx2(&mut acc.hist[1].value[i1], gh4[1]);
+            accumulate_hist_vec_avx2(&mut acc.hist[1].value[i1], g1);
             acc.cnt[1].value[i1] += 1;
-            accumulate_hist_bin_avx2(&mut acc.hist[2].value[i2], gh4[2]);
+            accumulate_hist_vec_avx2(&mut acc.hist[2].value[i2], g2);
             acc.cnt[2].value[i2] += 1;
-            accumulate_hist_bin_avx2(&mut acc.hist[3].value[i3], gh4[3]);
+            accumulate_hist_vec_avx2(&mut acc.hist[3].value[i3], g3);
             acc.cnt[3].value[i3] += 1;
         }
 
         merge_4bufs_avx2(&acc, nb, out_hist, out_counts);
     } else {
-        for (chunk_idx, (&b4, &gh4)) in bin_chunks.iter().zip(gh_chunks.iter()).enumerate() {
-            if !FULL_U8 && b4[0].max(b4[1]).max(b4[2]).max(b4[3]) >= nb_u8 {
+        for (chunk_idx, (&b4, gh4)) in bin_chunks.iter().zip(gh_chunks.iter()).enumerate() {
+            if !FULL_U8 && (b4[0] >= nb_u8 || b4[1] >= nb_u8 || b4[2] >= nb_u8 || b4[3] >= nb_u8) {
                 return Err(first_invalid_bin_4(b4, chunk_idx * 4, num_bins));
             }
             let i0 = usize::from(b4[0]);
@@ -398,19 +452,16 @@ fn build_dense_u8_contiguous_monomorph<const FULL_U8: bool>(
             let i2 = usize::from(b4[2]);
             let i3 = usize::from(b4[3]);
 
-            accumulate_hist_bin_avx2(&mut out_hist[i0], gh4[0]);
+            accumulate_hist_4_avx2(out_hist, [i0, i1, i2, i3], gh4);
             out_counts[i0] += 1;
-            accumulate_hist_bin_avx2(&mut out_hist[i1], gh4[1]);
             out_counts[i1] += 1;
-            accumulate_hist_bin_avx2(&mut out_hist[i2], gh4[2]);
             out_counts[i2] += 1;
-            accumulate_hist_bin_avx2(&mut out_hist[i3], gh4[3]);
             out_counts[i3] += 1;
         }
     }
 
     let tail_base = bin_chunks.len() * 4;
-    for (k, (&b, &gh)) in bin_tail.iter().zip(gh_tail.iter()).enumerate() {
+    for (k, (&b, gh)) in bin_tail.iter().zip(gh_tail.iter()).enumerate() {
         if !FULL_U8 && b >= nb_u8 {
             return Err(invalid_bin_error(
                 "build_histogram_dense_u8_contiguous",
@@ -452,56 +503,96 @@ fn build_dense_u8_indexed_monomorph<const FULL_U8: bool>(
     if n >= multi_buf_threshold {
         let mut acc = FourBufAccum::zeroed();
 
-        let bins_base = bins.as_ptr();
-        let n_chunks = idx_chunks.len();
-        for (chunk_idx, (&idx4, &gh4)) in idx_chunks.iter().zip(gh_chunks.iter()).enumerate() {
-            // Software prefetch `PF_DIST = 32` rows (8 chunks) ahead.
-            if chunk_idx + 8 < n_chunks {
-                let pf = idx_chunks[chunk_idx + 8];
-                prefetch_t0(bins_base.wrapping_add(pf[0] as usize));
-                prefetch_t0(bins_base.wrapping_add(pf[1] as usize));
-                prefetch_t0(bins_base.wrapping_add(pf[2] as usize));
-                prefetch_t0(bins_base.wrapping_add(pf[3] as usize));
+        if bins_len > 1_048_576 {
+            let bins_base = bins.as_ptr();
+            let n_chunks = idx_chunks.len();
+            for (chunk_idx, (&idx4, gh4)) in idx_chunks.iter().zip(gh_chunks.iter()).enumerate() {
+                // Software prefetch `PF_DIST = 32` rows (8 chunks) ahead when `bins` > 1 MiB.
+                if chunk_idx + 8 < n_chunks {
+                    let pf = idx_chunks[chunk_idx + 8];
+                    prefetch_t0(bins_base.wrapping_add(pf[0] as usize));
+                    prefetch_t0(bins_base.wrapping_add(pf[1] as usize));
+                    prefetch_t0(bins_base.wrapping_add(pf[2] as usize));
+                    prefetch_t0(bins_base.wrapping_add(pf[3] as usize));
+                }
+
+                let r0 = idx4[0] as usize;
+                let r1 = idx4[1] as usize;
+                let r2 = idx4[2] as usize;
+                let r3 = idx4[3] as usize;
+                if r0 >= bins_len || r1 >= bins_len || r2 >= bins_len || r3 >= bins_len {
+                    return Err(first_oob_row_4(idx4, bins_len));
+                }
+
+                let b0 = bins[r0];
+                let b1 = bins[r1];
+                let b2 = bins[r2];
+                let b3 = bins[r3];
+                if !FULL_U8 && (b0 >= nb_u8 || b1 >= nb_u8 || b2 >= nb_u8 || b3 >= nb_u8) {
+                    return Err(first_invalid_bin_4(
+                        [b0, b1, b2, b3],
+                        chunk_idx * 4,
+                        num_bins,
+                    ));
+                }
+
+                let i0 = usize::from(b0);
+                let i1 = usize::from(b1);
+                let i2 = usize::from(b2);
+                let i3 = usize::from(b3);
+
+                let [g0, g1, g2, g3] = load_grad_hess_4_f64(gh4);
+                accumulate_hist_vec_avx2(&mut acc.hist[0].value[i0], g0);
+                acc.cnt[0].value[i0] += 1;
+                accumulate_hist_vec_avx2(&mut acc.hist[1].value[i1], g1);
+                acc.cnt[1].value[i1] += 1;
+                accumulate_hist_vec_avx2(&mut acc.hist[2].value[i2], g2);
+                acc.cnt[2].value[i2] += 1;
+                accumulate_hist_vec_avx2(&mut acc.hist[3].value[i3], g3);
+                acc.cnt[3].value[i3] += 1;
             }
+        } else {
+            for (chunk_idx, (&idx4, gh4)) in idx_chunks.iter().zip(gh_chunks.iter()).enumerate() {
+                let r0 = idx4[0] as usize;
+                let r1 = idx4[1] as usize;
+                let r2 = idx4[2] as usize;
+                let r3 = idx4[3] as usize;
+                if r0 >= bins_len || r1 >= bins_len || r2 >= bins_len || r3 >= bins_len {
+                    return Err(first_oob_row_4(idx4, bins_len));
+                }
 
-            let r0 = idx4[0] as usize;
-            let r1 = idx4[1] as usize;
-            let r2 = idx4[2] as usize;
-            let r3 = idx4[3] as usize;
-            if r0 >= bins_len || r1 >= bins_len || r2 >= bins_len || r3 >= bins_len {
-                return Err(first_oob_row_4(idx4, bins_len));
+                let b0 = bins[r0];
+                let b1 = bins[r1];
+                let b2 = bins[r2];
+                let b3 = bins[r3];
+                if !FULL_U8 && (b0 >= nb_u8 || b1 >= nb_u8 || b2 >= nb_u8 || b3 >= nb_u8) {
+                    return Err(first_invalid_bin_4(
+                        [b0, b1, b2, b3],
+                        chunk_idx * 4,
+                        num_bins,
+                    ));
+                }
+
+                let i0 = usize::from(b0);
+                let i1 = usize::from(b1);
+                let i2 = usize::from(b2);
+                let i3 = usize::from(b3);
+
+                let [g0, g1, g2, g3] = load_grad_hess_4_f64(gh4);
+                accumulate_hist_vec_avx2(&mut acc.hist[0].value[i0], g0);
+                acc.cnt[0].value[i0] += 1;
+                accumulate_hist_vec_avx2(&mut acc.hist[1].value[i1], g1);
+                acc.cnt[1].value[i1] += 1;
+                accumulate_hist_vec_avx2(&mut acc.hist[2].value[i2], g2);
+                acc.cnt[2].value[i2] += 1;
+                accumulate_hist_vec_avx2(&mut acc.hist[3].value[i3], g3);
+                acc.cnt[3].value[i3] += 1;
             }
-
-            let b0 = bins[r0];
-            let b1 = bins[r1];
-            let b2 = bins[r2];
-            let b3 = bins[r3];
-            if !FULL_U8 && b0.max(b1).max(b2).max(b3) >= nb_u8 {
-                return Err(first_invalid_bin_4(
-                    [b0, b1, b2, b3],
-                    chunk_idx * 4,
-                    num_bins,
-                ));
-            }
-
-            let i0 = usize::from(b0);
-            let i1 = usize::from(b1);
-            let i2 = usize::from(b2);
-            let i3 = usize::from(b3);
-
-            accumulate_hist_bin_avx2(&mut acc.hist[0].value[i0], gh4[0]);
-            acc.cnt[0].value[i0] += 1;
-            accumulate_hist_bin_avx2(&mut acc.hist[1].value[i1], gh4[1]);
-            acc.cnt[1].value[i1] += 1;
-            accumulate_hist_bin_avx2(&mut acc.hist[2].value[i2], gh4[2]);
-            acc.cnt[2].value[i2] += 1;
-            accumulate_hist_bin_avx2(&mut acc.hist[3].value[i3], gh4[3]);
-            acc.cnt[3].value[i3] += 1;
         }
 
         merge_4bufs_avx2(&acc, nb, out_hist, out_counts);
     } else {
-        for (chunk_idx, (&idx4, &gh4)) in idx_chunks.iter().zip(gh_chunks.iter()).enumerate() {
+        for (chunk_idx, (&idx4, gh4)) in idx_chunks.iter().zip(gh_chunks.iter()).enumerate() {
             let r0 = idx4[0] as usize;
             let r1 = idx4[1] as usize;
             let r2 = idx4[2] as usize;
@@ -514,7 +605,7 @@ fn build_dense_u8_indexed_monomorph<const FULL_U8: bool>(
             let b1 = bins[r1];
             let b2 = bins[r2];
             let b3 = bins[r3];
-            if !FULL_U8 && b0.max(b1).max(b2).max(b3) >= nb_u8 {
+            if !FULL_U8 && (b0 >= nb_u8 || b1 >= nb_u8 || b2 >= nb_u8 || b3 >= nb_u8) {
                 return Err(first_invalid_bin_4(
                     [b0, b1, b2, b3],
                     chunk_idx * 4,
@@ -523,23 +614,22 @@ fn build_dense_u8_indexed_monomorph<const FULL_U8: bool>(
             }
 
             let i0 = usize::from(b0);
-            let i1 = usize::from(b1);
-            let i2 = usize::from(b2);
-            let i3 = usize::from(b3);
-
-            accumulate_hist_bin_avx2(&mut out_hist[i0], gh4[0]);
+            accumulate_hist_bin_avx2(&mut out_hist[i0], &gh4[0]);
             out_counts[i0] += 1;
-            accumulate_hist_bin_avx2(&mut out_hist[i1], gh4[1]);
+            let i1 = usize::from(b1);
+            accumulate_hist_bin_avx2(&mut out_hist[i1], &gh4[1]);
             out_counts[i1] += 1;
-            accumulate_hist_bin_avx2(&mut out_hist[i2], gh4[2]);
+            let i2 = usize::from(b2);
+            accumulate_hist_bin_avx2(&mut out_hist[i2], &gh4[2]);
             out_counts[i2] += 1;
-            accumulate_hist_bin_avx2(&mut out_hist[i3], gh4[3]);
+            let i3 = usize::from(b3);
+            accumulate_hist_bin_avx2(&mut out_hist[i3], &gh4[3]);
             out_counts[i3] += 1;
         }
     }
 
     let tail_base = idx_chunks.len() * 4;
-    for (k, (&rid, &gh)) in idx_tail.iter().zip(gh_tail.iter()).enumerate() {
+    for (k, (&rid, gh)) in idx_tail.iter().zip(gh_tail.iter()).enumerate() {
         let Some(&b) = bins.get(rid as usize) else {
             return Err(oob_row_error(
                 "build_histogram_dense_u8_indexed",
@@ -670,42 +760,44 @@ fn build_dense_u4_contiguous_monomorph<const FULL_U4: bool>(
                 store_u8x16(&mut u0, rows_0_15);
                 store_u8x16(&mut u1, rows_16_31);
 
+                let (gh_blk, _) = grads[pos_base..pos_base + 32].as_chunks::<4>();
                 for q in 0..4 {
-                    let p = pos_base + q * 4;
                     let i0 = usize::from(u0[q * 4]);
                     let i1 = usize::from(u0[q * 4 + 1]);
                     let i2 = usize::from(u0[q * 4 + 2]);
                     let i3 = usize::from(u0[q * 4 + 3]);
 
-                    accumulate_hist_bin_avx2(&mut acc.hist[0].value[i0], grads[p]);
+                    let [g0, g1, g2, g3] = load_grad_hess_4_f64(&gh_blk[q]);
+                    accumulate_hist_vec_avx2(&mut acc.hist[0].value[i0], g0);
                     acc.cnt[0].value[i0] += 1;
-                    accumulate_hist_bin_avx2(&mut acc.hist[1].value[i1], grads[p + 1]);
+                    accumulate_hist_vec_avx2(&mut acc.hist[1].value[i1], g1);
                     acc.cnt[1].value[i1] += 1;
-                    accumulate_hist_bin_avx2(&mut acc.hist[2].value[i2], grads[p + 2]);
+                    accumulate_hist_vec_avx2(&mut acc.hist[2].value[i2], g2);
                     acc.cnt[2].value[i2] += 1;
-                    accumulate_hist_bin_avx2(&mut acc.hist[3].value[i3], grads[p + 3]);
+                    accumulate_hist_vec_avx2(&mut acc.hist[3].value[i3], g3);
                     acc.cnt[3].value[i3] += 1;
                 }
                 for q in 0..4 {
-                    let p = pos_base + 16 + q * 4;
                     let i0 = usize::from(u1[q * 4]);
                     let i1 = usize::from(u1[q * 4 + 1]);
                     let i2 = usize::from(u1[q * 4 + 2]);
                     let i3 = usize::from(u1[q * 4 + 3]);
 
-                    accumulate_hist_bin_avx2(&mut acc.hist[0].value[i0], grads[p]);
+                    let [g0, g1, g2, g3] = load_grad_hess_4_f64(&gh_blk[4 + q]);
+                    accumulate_hist_vec_avx2(&mut acc.hist[0].value[i0], g0);
                     acc.cnt[0].value[i0] += 1;
-                    accumulate_hist_bin_avx2(&mut acc.hist[1].value[i1], grads[p + 1]);
+                    accumulate_hist_vec_avx2(&mut acc.hist[1].value[i1], g1);
                     acc.cnt[1].value[i1] += 1;
-                    accumulate_hist_bin_avx2(&mut acc.hist[2].value[i2], grads[p + 2]);
+                    accumulate_hist_vec_avx2(&mut acc.hist[2].value[i2], g2);
                     acc.cnt[2].value[i2] += 1;
-                    accumulate_hist_bin_avx2(&mut acc.hist[3].value[i3], grads[p + 3]);
+                    accumulate_hist_vec_avx2(&mut acc.hist[3].value[i3], g3);
                     acc.cnt[3].value[i3] += 1;
                 }
             }
 
-            let mut pos = n_blocks32 * 32;
-            while pos < tail_base {
+            let (gh_rem_quads, _) = grads[n_blocks32 * 32..tail_base].as_chunks::<4>();
+            for (q_idx, gh4) in gh_rem_quads.iter().enumerate() {
+                let pos = n_blocks32 * 32 + q_idx * 4;
                 let byte_idx = (start + pos) >> 1;
                 let byte0 = packed_bins[byte_idx];
                 let byte1 = packed_bins[byte_idx + 1];
@@ -726,21 +818,22 @@ fn build_dense_u4_contiguous_monomorph<const FULL_U4: bool>(
                 let i2 = usize::from(b2);
                 let i3 = usize::from(b3);
 
-                accumulate_hist_bin_avx2(&mut acc.hist[0].value[i0], grads[pos]);
+                let [g0, g1, g2, g3] = load_grad_hess_4_f64(gh4);
+                accumulate_hist_vec_avx2(&mut acc.hist[0].value[i0], g0);
                 acc.cnt[0].value[i0] += 1;
-                accumulate_hist_bin_avx2(&mut acc.hist[1].value[i1], grads[pos + 1]);
+                accumulate_hist_vec_avx2(&mut acc.hist[1].value[i1], g1);
                 acc.cnt[1].value[i1] += 1;
-                accumulate_hist_bin_avx2(&mut acc.hist[2].value[i2], grads[pos + 2]);
+                accumulate_hist_vec_avx2(&mut acc.hist[2].value[i2], g2);
                 acc.cnt[2].value[i2] += 1;
-                accumulate_hist_bin_avx2(&mut acc.hist[3].value[i3], grads[pos + 3]);
+                accumulate_hist_vec_avx2(&mut acc.hist[3].value[i3], g3);
                 acc.cnt[3].value[i3] += 1;
-                pos += 4;
             }
         } else {
             // Odd `row_range.start`: preserve exact `pos % 4 -> buf_{pos % 4}` lane-to-buffer
             // mapping so `Avx2 == Scalar` to 0 ULPs.
-            let mut pos = 0usize;
-            while pos < tail_base {
+            let (gh_quads, _) = grads[..tail_base].as_chunks::<4>();
+            for (q_idx, gh4) in gh_quads.iter().enumerate() {
+                let pos = q_idx * 4;
                 let r = start + pos;
                 let b0 = unpack_u4_nibble(packed_bins, r);
                 let b1 = unpack_u4_nibble(packed_bins, r + 1);
@@ -759,15 +852,15 @@ fn build_dense_u4_contiguous_monomorph<const FULL_U4: bool>(
                 let i2 = usize::from(b2);
                 let i3 = usize::from(b3);
 
-                accumulate_hist_bin_avx2(&mut acc.hist[0].value[i0], grads[pos]);
+                let [g0, g1, g2, g3] = load_grad_hess_4_f64(gh4);
+                accumulate_hist_vec_avx2(&mut acc.hist[0].value[i0], g0);
                 acc.cnt[0].value[i0] += 1;
-                accumulate_hist_bin_avx2(&mut acc.hist[1].value[i1], grads[pos + 1]);
+                accumulate_hist_vec_avx2(&mut acc.hist[1].value[i1], g1);
                 acc.cnt[1].value[i1] += 1;
-                accumulate_hist_bin_avx2(&mut acc.hist[2].value[i2], grads[pos + 2]);
+                accumulate_hist_vec_avx2(&mut acc.hist[2].value[i2], g2);
                 acc.cnt[2].value[i2] += 1;
-                accumulate_hist_bin_avx2(&mut acc.hist[3].value[i3], grads[pos + 3]);
+                accumulate_hist_vec_avx2(&mut acc.hist[3].value[i3], g3);
                 acc.cnt[3].value[i3] += 1;
-                pos += 4;
             }
         }
 
@@ -789,7 +882,7 @@ fn build_dense_u4_contiguous_monomorph<const FULL_U4: bool>(
             out_counts,
         );
 
-        for (k, &gh) in grads[tail_base..].iter().enumerate() {
+        for (k, gh) in grads[tail_base..].iter().enumerate() {
             let b = unpack_u4_nibble(packed_bins, start + tail_base + k);
             if !FULL_U4 && b >= nb_u8 {
                 return Err(invalid_bin_error(
@@ -804,7 +897,7 @@ fn build_dense_u4_contiguous_monomorph<const FULL_U4: bool>(
             out_counts[idx] += 1;
         }
     } else {
-        for (pos, &gh) in grads.iter().enumerate() {
+        for (pos, gh) in grads.iter().enumerate() {
             let b = unpack_u4_nibble(packed_bins, start + pos);
             if !FULL_U4 && b >= nb_u8 {
                 return Err(invalid_bin_error(CTX, pos, u16::from(b), num_bins));
@@ -849,7 +942,7 @@ fn build_dense_u4_indexed_monomorph<const FULL_U4: bool>(
         let packed_base = packed_bins.as_ptr();
         let n_chunks = idx_chunks.len();
 
-        for (chunk_idx, (&idx4, &gh4)) in idx_chunks.iter().zip(gh_chunks.iter()).enumerate() {
+        for (chunk_idx, (&idx4, gh4)) in idx_chunks.iter().zip(gh_chunks.iter()).enumerate() {
             if chunk_idx + 8 < n_chunks {
                 let pf = idx_chunks[chunk_idx + 8];
                 prefetch_t0(packed_base.wrapping_add((pf[0] as usize) >> 1));
@@ -883,13 +976,14 @@ fn build_dense_u4_indexed_monomorph<const FULL_U4: bool>(
             let i2 = usize::from(b2);
             let i3 = usize::from(b3);
 
-            accumulate_hist_bin_avx2(&mut acc.hist[0].value[i0], gh4[0]);
+            let [g0, g1, g2, g3] = load_grad_hess_4_f64(gh4);
+            accumulate_hist_vec_avx2(&mut acc.hist[0].value[i0], g0);
             acc.cnt[0].value[i0] += 1;
-            accumulate_hist_bin_avx2(&mut acc.hist[1].value[i1], gh4[1]);
+            accumulate_hist_vec_avx2(&mut acc.hist[1].value[i1], g1);
             acc.cnt[1].value[i1] += 1;
-            accumulate_hist_bin_avx2(&mut acc.hist[2].value[i2], gh4[2]);
+            accumulate_hist_vec_avx2(&mut acc.hist[2].value[i2], g2);
             acc.cnt[2].value[i2] += 1;
-            accumulate_hist_bin_avx2(&mut acc.hist[3].value[i3], gh4[3]);
+            accumulate_hist_vec_avx2(&mut acc.hist[3].value[i3], g3);
             acc.cnt[3].value[i3] += 1;
         }
 
@@ -912,7 +1006,7 @@ fn build_dense_u4_indexed_monomorph<const FULL_U4: bool>(
         );
 
         let tail_base = idx_chunks.len() * 4;
-        for (k, (&rid, &gh)) in idx_tail.iter().zip(gh_tail.iter()).enumerate() {
+        for (k, (&rid, gh)) in idx_tail.iter().zip(gh_tail.iter()).enumerate() {
             if (rid as usize) >= num_rows {
                 return Err(oob_row_error(CTX, rid, num_rows));
             }
@@ -930,7 +1024,7 @@ fn build_dense_u4_indexed_monomorph<const FULL_U4: bool>(
             out_counts[idx] += 1;
         }
     } else {
-        for (pos, (&rid, &gh)) in indices.iter().zip(ordered_grads.iter()).enumerate() {
+        for (pos, (&rid, gh)) in indices.iter().zip(ordered_grads.iter()).enumerate() {
             if (rid as usize) >= num_rows {
                 return Err(oob_row_error(CTX, rid, num_rows));
             }
@@ -1031,8 +1125,8 @@ fn build_dense_u16_contiguous_4buf_avx2(
         cnt: [CacheLineAligned::new([0u32; DENSE_U16_MAX_4BUF_BINS]); 4],
     };
 
-    for (chunk_idx, (&b4, &gh4)) in bin_chunks.iter().zip(gh_chunks.iter()).enumerate() {
-        if b4[0].max(b4[1]).max(b4[2]).max(b4[3]) >= num_bins {
+    for (chunk_idx, (&b4, gh4)) in bin_chunks.iter().zip(gh_chunks.iter()).enumerate() {
+        if b4[0] >= num_bins || b4[1] >= num_bins || b4[2] >= num_bins || b4[3] >= num_bins {
             return Err(first_invalid_bin_4_u16(CTX, b4, chunk_idx * 4, num_bins));
         }
         let i0 = usize::from(b4[0]);
@@ -1040,13 +1134,14 @@ fn build_dense_u16_contiguous_4buf_avx2(
         let i2 = usize::from(b4[2]);
         let i3 = usize::from(b4[3]);
 
-        accumulate_hist_bin_avx2(&mut acc.hist[0].value[i0], gh4[0]);
+        let [g0, g1, g2, g3] = load_grad_hess_4_f64(gh4);
+        accumulate_hist_vec_avx2(&mut acc.hist[0].value[i0], g0);
         acc.cnt[0].value[i0] += 1;
-        accumulate_hist_bin_avx2(&mut acc.hist[1].value[i1], gh4[1]);
+        accumulate_hist_vec_avx2(&mut acc.hist[1].value[i1], g1);
         acc.cnt[1].value[i1] += 1;
-        accumulate_hist_bin_avx2(&mut acc.hist[2].value[i2], gh4[2]);
+        accumulate_hist_vec_avx2(&mut acc.hist[2].value[i2], g2);
         acc.cnt[2].value[i2] += 1;
-        accumulate_hist_bin_avx2(&mut acc.hist[3].value[i3], gh4[3]);
+        accumulate_hist_vec_avx2(&mut acc.hist[3].value[i3], g3);
         acc.cnt[3].value[i3] += 1;
     }
 
@@ -1069,7 +1164,7 @@ fn build_dense_u16_contiguous_4buf_avx2(
     );
 
     let tail_base = bin_chunks.len() * 4;
-    for (k, (&b, &gh)) in bin_tail.iter().zip(gh_tail.iter()).enumerate() {
+    for (k, (&b, gh)) in bin_tail.iter().zip(gh_tail.iter()).enumerate() {
         if b >= num_bins {
             return Err(invalid_bin_error(CTX, tail_base + k, b, num_bins));
         }
@@ -1102,38 +1197,51 @@ fn build_histogram_dense_u16_contiguous_avx2_inner(
 
     let (bin_chunks, bin_tail) = slice.as_chunks::<4>();
     let (gh_chunks, gh_tail) = grads.as_chunks::<4>();
-    let n_chunks = bin_chunks.len();
-
-    for (chunk_idx, (&b4, &gh4)) in bin_chunks.iter().zip(gh_chunks.iter()).enumerate() {
-        if chunk_idx + 4 < n_chunks {
-            let pf = bin_chunks[chunk_idx + 4];
-            for b in pf {
-                let bi = usize::from(b);
-                if bi < nb {
-                    prefetch_t0(core::ptr::from_ref(&out_hist[bi]).cast::<u8>());
-                }
+    if nb > 2048 {
+        let n_chunks = bin_chunks.len();
+        let out_base = out_hist.as_ptr();
+        for (chunk_idx, (&b4, gh4)) in bin_chunks.iter().zip(gh_chunks.iter()).enumerate() {
+            if chunk_idx + 4 < n_chunks {
+                let pf = bin_chunks[chunk_idx + 4];
+                prefetch_t0(out_base.wrapping_add(usize::from(pf[0])).cast::<u8>());
+                prefetch_t0(out_base.wrapping_add(usize::from(pf[1])).cast::<u8>());
+                prefetch_t0(out_base.wrapping_add(usize::from(pf[2])).cast::<u8>());
+                prefetch_t0(out_base.wrapping_add(usize::from(pf[3])).cast::<u8>());
             }
-        }
-        if b4[0].max(b4[1]).max(b4[2]).max(b4[3]) >= num_bins {
-            return Err(first_invalid_bin_4_u16(CTX, b4, chunk_idx * 4, num_bins));
-        }
-        let i0 = usize::from(b4[0]);
-        let i1 = usize::from(b4[1]);
-        let i2 = usize::from(b4[2]);
-        let i3 = usize::from(b4[3]);
+            if b4[0] >= num_bins || b4[1] >= num_bins || b4[2] >= num_bins || b4[3] >= num_bins {
+                return Err(first_invalid_bin_4_u16(CTX, b4, chunk_idx * 4, num_bins));
+            }
+            let i0 = usize::from(b4[0]);
+            let i1 = usize::from(b4[1]);
+            let i2 = usize::from(b4[2]);
+            let i3 = usize::from(b4[3]);
 
-        accumulate_hist_bin_avx2(&mut out_hist[i0], gh4[0]);
-        out_counts[i0] += 1;
-        accumulate_hist_bin_avx2(&mut out_hist[i1], gh4[1]);
-        out_counts[i1] += 1;
-        accumulate_hist_bin_avx2(&mut out_hist[i2], gh4[2]);
-        out_counts[i2] += 1;
-        accumulate_hist_bin_avx2(&mut out_hist[i3], gh4[3]);
-        out_counts[i3] += 1;
+            accumulate_hist_4_avx2(out_hist, [i0, i1, i2, i3], gh4);
+            out_counts[i0] += 1;
+            out_counts[i1] += 1;
+            out_counts[i2] += 1;
+            out_counts[i3] += 1;
+        }
+    } else {
+        for (chunk_idx, (&b4, gh4)) in bin_chunks.iter().zip(gh_chunks.iter()).enumerate() {
+            if b4[0] >= num_bins || b4[1] >= num_bins || b4[2] >= num_bins || b4[3] >= num_bins {
+                return Err(first_invalid_bin_4_u16(CTX, b4, chunk_idx * 4, num_bins));
+            }
+            let i0 = usize::from(b4[0]);
+            let i1 = usize::from(b4[1]);
+            let i2 = usize::from(b4[2]);
+            let i3 = usize::from(b4[3]);
+
+            accumulate_hist_4_avx2(out_hist, [i0, i1, i2, i3], gh4);
+            out_counts[i0] += 1;
+            out_counts[i1] += 1;
+            out_counts[i2] += 1;
+            out_counts[i3] += 1;
+        }
     }
 
     let tail_base = bin_chunks.len() * 4;
-    for (k, (&b, &gh)) in bin_tail.iter().zip(gh_tail.iter()).enumerate() {
+    for (k, (&b, gh)) in bin_tail.iter().zip(gh_tail.iter()).enumerate() {
         if b >= num_bins {
             return Err(invalid_bin_error(CTX, tail_base + k, b, num_bins));
         }
@@ -1162,56 +1270,97 @@ fn build_dense_u16_indexed_4buf_avx2(
     let bins_len = bins.len();
     let (idx_chunks, idx_tail) = indices.as_chunks::<4>();
     let (gh_chunks, gh_tail) = ordered_grads.as_chunks::<4>();
-    let n_chunks = idx_chunks.len();
 
     let mut acc = FourBufAccum384 {
         hist: [CacheLineAligned::new([HistBin::zero(); DENSE_U16_MAX_4BUF_BINS]); 4],
         cnt: [CacheLineAligned::new([0u32; DENSE_U16_MAX_4BUF_BINS]); 4],
     };
 
-    for (chunk_idx, (&idx4, &gh4)) in idx_chunks.iter().zip(gh_chunks.iter()).enumerate() {
-        if chunk_idx + 8 < n_chunks {
-            let pf = idx_chunks[chunk_idx + 8];
-            for rid in pf {
-                if let Some(elem) = bins.get(rid as usize) {
-                    prefetch_t0(core::ptr::from_ref(elem).cast::<u8>());
-                }
+    if bins_len > 1_048_576 {
+        let bins_base = bins.as_ptr();
+        let n_chunks = idx_chunks.len();
+        for (chunk_idx, (&idx4, gh4)) in idx_chunks.iter().zip(gh_chunks.iter()).enumerate() {
+            if chunk_idx + 8 < n_chunks {
+                let pf = idx_chunks[chunk_idx + 8];
+                prefetch_t0(bins_base.wrapping_add(pf[0] as usize).cast::<u8>());
+                prefetch_t0(bins_base.wrapping_add(pf[1] as usize).cast::<u8>());
+                prefetch_t0(bins_base.wrapping_add(pf[2] as usize).cast::<u8>());
+                prefetch_t0(bins_base.wrapping_add(pf[3] as usize).cast::<u8>());
             }
-        }
-        let r0 = idx4[0] as usize;
-        let r1 = idx4[1] as usize;
-        let r2 = idx4[2] as usize;
-        let r3 = idx4[3] as usize;
-        if r0 >= bins_len || r1 >= bins_len || r2 >= bins_len || r3 >= bins_len {
-            return Err(first_oob_row_4_ctx(CTX, idx4, bins_len));
-        }
+            let r0 = idx4[0] as usize;
+            let r1 = idx4[1] as usize;
+            let r2 = idx4[2] as usize;
+            let r3 = idx4[3] as usize;
+            if r0 >= bins_len || r1 >= bins_len || r2 >= bins_len || r3 >= bins_len {
+                return Err(first_oob_row_4_ctx(CTX, idx4, bins_len));
+            }
 
-        let b0 = bins[r0];
-        let b1 = bins[r1];
-        let b2 = bins[r2];
-        let b3 = bins[r3];
-        if b0.max(b1).max(b2).max(b3) >= num_bins {
-            return Err(first_invalid_bin_4_u16(
-                CTX,
-                [b0, b1, b2, b3],
-                chunk_idx * 4,
-                num_bins,
-            ));
+            let b0 = bins[r0];
+            let b1 = bins[r1];
+            let b2 = bins[r2];
+            let b3 = bins[r3];
+            if b0 >= num_bins || b1 >= num_bins || b2 >= num_bins || b3 >= num_bins {
+                return Err(first_invalid_bin_4_u16(
+                    CTX,
+                    [b0, b1, b2, b3],
+                    chunk_idx * 4,
+                    num_bins,
+                ));
+            }
+
+            let i0 = usize::from(b0);
+            let i1 = usize::from(b1);
+            let i2 = usize::from(b2);
+            let i3 = usize::from(b3);
+
+            let [g0, g1, g2, g3] = load_grad_hess_4_f64(gh4);
+            accumulate_hist_vec_avx2(&mut acc.hist[0].value[i0], g0);
+            acc.cnt[0].value[i0] += 1;
+            accumulate_hist_vec_avx2(&mut acc.hist[1].value[i1], g1);
+            acc.cnt[1].value[i1] += 1;
+            accumulate_hist_vec_avx2(&mut acc.hist[2].value[i2], g2);
+            acc.cnt[2].value[i2] += 1;
+            accumulate_hist_vec_avx2(&mut acc.hist[3].value[i3], g3);
+            acc.cnt[3].value[i3] += 1;
         }
+    } else {
+        for (chunk_idx, (&idx4, gh4)) in idx_chunks.iter().zip(gh_chunks.iter()).enumerate() {
+            let r0 = idx4[0] as usize;
+            let r1 = idx4[1] as usize;
+            let r2 = idx4[2] as usize;
+            let r3 = idx4[3] as usize;
+            if r0 >= bins_len || r1 >= bins_len || r2 >= bins_len || r3 >= bins_len {
+                return Err(first_oob_row_4_ctx(CTX, idx4, bins_len));
+            }
 
-        let i0 = usize::from(b0);
-        let i1 = usize::from(b1);
-        let i2 = usize::from(b2);
-        let i3 = usize::from(b3);
+            let b0 = bins[r0];
+            let b1 = bins[r1];
+            let b2 = bins[r2];
+            let b3 = bins[r3];
+            if b0 >= num_bins || b1 >= num_bins || b2 >= num_bins || b3 >= num_bins {
+                return Err(first_invalid_bin_4_u16(
+                    CTX,
+                    [b0, b1, b2, b3],
+                    chunk_idx * 4,
+                    num_bins,
+                ));
+            }
 
-        accumulate_hist_bin_avx2(&mut acc.hist[0].value[i0], gh4[0]);
-        acc.cnt[0].value[i0] += 1;
-        accumulate_hist_bin_avx2(&mut acc.hist[1].value[i1], gh4[1]);
-        acc.cnt[1].value[i1] += 1;
-        accumulate_hist_bin_avx2(&mut acc.hist[2].value[i2], gh4[2]);
-        acc.cnt[2].value[i2] += 1;
-        accumulate_hist_bin_avx2(&mut acc.hist[3].value[i3], gh4[3]);
-        acc.cnt[3].value[i3] += 1;
+            let i0 = usize::from(b0);
+            let i1 = usize::from(b1);
+            let i2 = usize::from(b2);
+            let i3 = usize::from(b3);
+
+            let [g0, g1, g2, g3] = load_grad_hess_4_f64(gh4);
+            accumulate_hist_vec_avx2(&mut acc.hist[0].value[i0], g0);
+            acc.cnt[0].value[i0] += 1;
+            accumulate_hist_vec_avx2(&mut acc.hist[1].value[i1], g1);
+            acc.cnt[1].value[i1] += 1;
+            accumulate_hist_vec_avx2(&mut acc.hist[2].value[i2], g2);
+            acc.cnt[2].value[i2] += 1;
+            accumulate_hist_vec_avx2(&mut acc.hist[3].value[i3], g3);
+            acc.cnt[3].value[i3] += 1;
+        }
     }
 
     merge_4bufs_slices_avx2(
@@ -1233,7 +1382,7 @@ fn build_dense_u16_indexed_4buf_avx2(
     );
 
     let tail_base = idx_chunks.len() * 4;
-    for (k, (&rid, &gh)) in idx_tail.iter().zip(gh_tail.iter()).enumerate() {
+    for (k, (&rid, gh)) in idx_tail.iter().zip(gh_tail.iter()).enumerate() {
         let Some(&b) = bins.get(rid as usize) else {
             return Err(oob_row_error(CTX, rid, bins_len));
         };
@@ -1278,67 +1427,94 @@ fn build_histogram_dense_u16_indexed_avx2_inner(
 
     let (idx_chunks, idx_tail) = indices.as_chunks::<4>();
     let (gh_chunks, gh_tail) = ordered_grads.as_chunks::<4>();
-    let n_chunks = idx_chunks.len();
 
-    for (chunk_idx, (&idx4, &gh4)) in idx_chunks.iter().zip(gh_chunks.iter()).enumerate() {
-        if chunk_idx + 8 < n_chunks {
-            let pf = idx_chunks[chunk_idx + 8];
-            for rid in pf {
-                if let Some(elem) = bins.get(rid as usize) {
-                    prefetch_t0(core::ptr::from_ref(elem).cast::<u8>());
-                }
+    if bins_len > 1_048_576 {
+        let bins_base = bins.as_ptr();
+        let n_chunks = idx_chunks.len();
+        for (chunk_idx, (&idx4, gh4)) in idx_chunks.iter().zip(gh_chunks.iter()).enumerate() {
+            // Branchless `PF_DIST = 32` rows ahead prefetch on `bins` when `bins` exceeds L2 (`> 2 MiB`).
+            if chunk_idx + 8 < n_chunks {
+                let pf = idx_chunks[chunk_idx + 8];
+                prefetch_t0(bins_base.wrapping_add(pf[0] as usize).cast::<u8>());
+                prefetch_t0(bins_base.wrapping_add(pf[1] as usize).cast::<u8>());
+                prefetch_t0(bins_base.wrapping_add(pf[2] as usize).cast::<u8>());
+                prefetch_t0(bins_base.wrapping_add(pf[3] as usize).cast::<u8>());
             }
-        }
-        if chunk_idx + 4 < n_chunks {
-            let pf = idx_chunks[chunk_idx + 4];
-            for rid in pf {
-                if let Some(&b) = bins.get(rid as usize) {
-                    let bi = usize::from(b);
-                    if bi < nb {
-                        prefetch_t0(core::ptr::from_ref(&out_hist[bi]).cast::<u8>());
-                    }
-                }
+
+            let r0 = idx4[0] as usize;
+            let r1 = idx4[1] as usize;
+            let r2 = idx4[2] as usize;
+            let r3 = idx4[3] as usize;
+            if r0 >= bins_len || r1 >= bins_len || r2 >= bins_len || r3 >= bins_len {
+                return Err(first_oob_row_4_ctx(CTX, idx4, bins_len));
             }
+
+            let b0 = bins[r0];
+            let b1 = bins[r1];
+            let b2 = bins[r2];
+            let b3 = bins[r3];
+            if b0 >= num_bins || b1 >= num_bins || b2 >= num_bins || b3 >= num_bins {
+                return Err(first_invalid_bin_4_u16(
+                    CTX,
+                    [b0, b1, b2, b3],
+                    chunk_idx * 4,
+                    num_bins,
+                ));
+            }
+
+            let i0 = usize::from(b0);
+            accumulate_hist_bin_avx2(&mut out_hist[i0], &gh4[0]);
+            out_counts[i0] += 1;
+            let i1 = usize::from(b1);
+            accumulate_hist_bin_avx2(&mut out_hist[i1], &gh4[1]);
+            out_counts[i1] += 1;
+            let i2 = usize::from(b2);
+            accumulate_hist_bin_avx2(&mut out_hist[i2], &gh4[2]);
+            out_counts[i2] += 1;
+            let i3 = usize::from(b3);
+            accumulate_hist_bin_avx2(&mut out_hist[i3], &gh4[3]);
+            out_counts[i3] += 1;
         }
+    } else {
+        for (chunk_idx, (&idx4, gh4)) in idx_chunks.iter().zip(gh_chunks.iter()).enumerate() {
+            let r0 = idx4[0] as usize;
+            let r1 = idx4[1] as usize;
+            let r2 = idx4[2] as usize;
+            let r3 = idx4[3] as usize;
+            if r0 >= bins_len || r1 >= bins_len || r2 >= bins_len || r3 >= bins_len {
+                return Err(first_oob_row_4_ctx(CTX, idx4, bins_len));
+            }
 
-        let r0 = idx4[0] as usize;
-        let r1 = idx4[1] as usize;
-        let r2 = idx4[2] as usize;
-        let r3 = idx4[3] as usize;
-        if r0 >= bins_len || r1 >= bins_len || r2 >= bins_len || r3 >= bins_len {
-            return Err(first_oob_row_4_ctx(CTX, idx4, bins_len));
+            let b0 = bins[r0];
+            let b1 = bins[r1];
+            let b2 = bins[r2];
+            let b3 = bins[r3];
+            if b0 >= num_bins || b1 >= num_bins || b2 >= num_bins || b3 >= num_bins {
+                return Err(first_invalid_bin_4_u16(
+                    CTX,
+                    [b0, b1, b2, b3],
+                    chunk_idx * 4,
+                    num_bins,
+                ));
+            }
+
+            let i0 = usize::from(b0);
+            accumulate_hist_bin_avx2(&mut out_hist[i0], &gh4[0]);
+            out_counts[i0] += 1;
+            let i1 = usize::from(b1);
+            accumulate_hist_bin_avx2(&mut out_hist[i1], &gh4[1]);
+            out_counts[i1] += 1;
+            let i2 = usize::from(b2);
+            accumulate_hist_bin_avx2(&mut out_hist[i2], &gh4[2]);
+            out_counts[i2] += 1;
+            let i3 = usize::from(b3);
+            accumulate_hist_bin_avx2(&mut out_hist[i3], &gh4[3]);
+            out_counts[i3] += 1;
         }
-
-        let b0 = bins[r0];
-        let b1 = bins[r1];
-        let b2 = bins[r2];
-        let b3 = bins[r3];
-        if b0.max(b1).max(b2).max(b3) >= num_bins {
-            return Err(first_invalid_bin_4_u16(
-                CTX,
-                [b0, b1, b2, b3],
-                chunk_idx * 4,
-                num_bins,
-            ));
-        }
-
-        let i0 = usize::from(b0);
-        let i1 = usize::from(b1);
-        let i2 = usize::from(b2);
-        let i3 = usize::from(b3);
-
-        accumulate_hist_bin_avx2(&mut out_hist[i0], gh4[0]);
-        out_counts[i0] += 1;
-        accumulate_hist_bin_avx2(&mut out_hist[i1], gh4[1]);
-        out_counts[i1] += 1;
-        accumulate_hist_bin_avx2(&mut out_hist[i2], gh4[2]);
-        out_counts[i2] += 1;
-        accumulate_hist_bin_avx2(&mut out_hist[i3], gh4[3]);
-        out_counts[i3] += 1;
     }
 
     let tail_base = idx_chunks.len() * 4;
-    for (k, (&rid, &gh)) in idx_tail.iter().zip(gh_tail.iter()).enumerate() {
+    for (k, (&rid, gh)) in idx_tail.iter().zip(gh_tail.iter()).enumerate() {
         let Some(&b) = bins.get(rid as usize) else {
             return Err(oob_row_error(CTX, rid, bins_len));
         };
@@ -1452,7 +1628,115 @@ fn validate_counts_ge_avx2(
     Ok(())
 }
 
+/// Hoisted 4-constant AVX2 cancellation guard (`abs_mask`, `abs_g_mask`, `r`, `inf`).
+///
+/// Fits entirely in YMM registers alongside streaming subtraction (`0` spills, `0` shuffles,
+/// `0` `vsqrtsd` instructions on the common fast path).
+#[derive(Clone, Copy)]
+struct SubtractGuardConstsAvx2 {
+    abs_mask: __m256d,
+    abs_g_mask: __m256d,
+    r: __m256d,
+    inf: __m256d,
+    zero_pd: __m256d,
+    zero_i: __m256i,
+}
+
+impl SubtractGuardConstsAvx2 {
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn new() -> Self {
+        Self {
+            abs_mask: _mm256_set1_pd(f64::from_bits(0x7FFF_FFFF_FFFF_FFFF)),
+            // Even lanes (`g`): clear sign bit (`|dg|`); odd lanes (`h`): preserve sign (`dh`).
+            abs_g_mask: _mm256_castsi256_pd(_mm256_set_epi64x(-1i64, i64::MAX, -1i64, i64::MAX)),
+            r: _mm256_set1_pd(CANCELLATION_RATIO_LIMIT),
+            inf: _mm256_set1_pd(f64::INFINITY),
+            zero_pd: _mm256_setzero_pd(),
+            zero_i: _mm256_setzero_si256(),
+        }
+    }
+
+    /// Expands 4 `i32` zero-count masks (`-1` iff `dc == 0`, else `0`) into two 4-`f64` lane masks
+    /// covering `[bin0_g, bin0_h, bin1_g, bin1_h]` and `[bin2_g, bin2_h, bin3_g, bin3_h]`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn expand_zero_masks_4(z4: __m128i) -> (__m256d, __m256d) {
+        let z01_pd = _mm256_castsi256_pd(_mm256_cvtepi32_epi64(_mm_unpacklo_epi32(z4, z4)));
+        let z23_pd = _mm256_castsi256_pd(_mm256_cvtepi32_epi64(_mm_unpackhi_epi32(z4, z4)));
+        (z01_pd, z23_pd)
+    }
+
+    /// Zero-shuffle, 5-op provably sound linear fast-accept check over 2 `HistBin`s
+    /// `[g0, h0, g1, h1]`, given the already zero-masked difference `d_masked = andnot(z, p - s)`.
+    ///
+    /// Returns `(lin_ok, d_abs_g)` where:
+    /// - `d_abs_g = [|dg0|, dh0, |dg1|, dh1]` on non-empty lanes and `0.0` on empty lanes,
+    /// - `lin_ok` is all-1s on empty lanes (`z`) OR non-empty lanes satisfying
+    ///   `max(|p|, |s|) <= R * d_abs_g` (which rejects `NaN`, `dh < 0`, `dh = -inf`, and Trigger 2/3).
+    ///
+    /// Combining `lin_ok` across 4 pairs with a single `(max(d_abs_g) < +inf)` check per 8 bins
+    /// also rejects `+inf` on any non-empty lane.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn fast_lin_pair(
+        &self,
+        p: __m256d,
+        s: __m256d,
+        d_masked: __m256d,
+        z: __m256d,
+    ) -> (__m256d, __m256d) {
+        let m = _mm256_max_pd(
+            _mm256_and_pd(p, self.abs_mask),
+            _mm256_and_pd(s, self.abs_mask),
+        );
+        let d_abs_g = _mm256_and_pd(d_masked, self.abs_g_mask);
+        let lin_ok = _mm256_cmp_pd::<_CMP_LE_OQ>(m, _mm256_mul_pd(self.r, d_abs_g));
+        (_mm256_or_pd(lin_ok, z), d_abs_g)
+    }
+}
+
+/// Secondary squared-guard / exact-fallback check over an 8-bin block when any lane falls outside
+/// the linear `fast_lin_safe_2` region (e.g., near-zero-mean gradients or mixed empty bins).
+/// Still avoids `sqrt()` on `>99.99%` of zero-mean bins via `check_bin_cancellation`.
+#[cold]
+#[inline(never)]
+fn check_8bins_cancellation_fallback(
+    parent: &[HistBin; 8],
+    sibling: &[HistBin; 8],
+    diff: &[HistBin; 8],
+    dc: &[u32; 8],
+) -> bool {
+    for k in 0..8 {
+        if dc[k] != 0 && check_bin_cancellation(parent[k], sibling[k], diff[k]) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Secondary squared-guard / exact-fallback check over a 2-bin pair for in-place subtraction
+/// before overwriting `parent`.
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+fn check_2bins_cancellation_fallback(
+    parent: &[HistBin; 2],
+    sibling: &[HistBin; 2],
+    d_pair: __m256d,
+    dc: [u32; 2],
+) -> bool {
+    let mut diff = [HistBin::zero(); 2];
+    store_hist_pair(&mut diff, d_pair);
+    (dc[0] != 0 && check_bin_cancellation(parent[0], sibling[0], diff[0]))
+        || (dc[1] != 0 && check_bin_cancellation(parent[1], sibling[1], diff[1]))
+}
+
 /// Out-of-place guarded AVX2 histogram subtraction (`dst = parent - built`).
+///
+/// Streams 8 bins per iteration with `_mm256_testz_si256` empty-block skip, zero-shuffle /
+/// zero-spill `fast_lin_safe_2` cancellation fast-accept on dense non-empty blocks, branchless
+/// empty-bin ghost zeroing on mixed blocks, and squared-guard + exact `sqrt()` cold fallback.
 #[target_feature(enable = "avx2")]
 fn subtract_histograms_avx2_inner(
     parent_hist: &[HistBin],
@@ -1464,50 +1748,165 @@ fn subtract_histograms_avx2_inner(
 ) -> Result<SubtractionStatus> {
     validate_counts_ge_avx2("subtract_histograms", parent_counts, built_counts)?;
 
-    // Subtract counts 8 lanes at a time.
+    let g = SubtractGuardConstsAvx2::new();
+    let mut needs_recompute = false;
+
     let (pc8, pcrem) = parent_counts.as_chunks::<8>();
     let (bc8, bcrem) = built_counts.as_chunks::<8>();
     let (dc8, dcrem) = dst_counts.as_chunks_mut::<8>();
-    for idx in 0..dc8.len() {
-        let diff = _mm256_sub_epi32(load_u32x8(&pc8[idx]), load_u32x8(&bc8[idx]));
-        store_u32x8(&mut dc8[idx], diff);
-    }
-    for idx in 0..dcrem.len() {
-        dcrem[idx] = pcrem[idx] - bcrem[idx];
-    }
+    let (ph8, phrem) = parent_hist.as_chunks::<8>();
+    let (bh8, bhrem) = built_hist.as_chunks::<8>();
+    let (dh8, dhrem) = dst_hist.as_chunks_mut::<8>();
 
-    // Subtract `HistBin` pairs with `_mm256_sub_pd`, zeroing empty bins and applying the
-    // exact 3-trigger cancellation predicate.
-    let mut needs_recompute = false;
-    let (p_pairs, p_rem) = parent_hist.as_chunks::<2>();
-    let (s_pairs, s_rem) = built_hist.as_chunks::<2>();
-    let (d_pairs, d_rem) = dst_hist.as_chunks_mut::<2>();
-    let (dc_pairs, dc_rem) = dst_counts.as_chunks::<2>();
+    let n_blk = pc8
+        .len()
+        .min(bc8.len())
+        .min(dc8.len())
+        .min(ph8.len())
+        .min(bh8.len())
+        .min(dh8.len());
+    let pc8 = &pc8[..n_blk];
+    let bc8 = &bc8[..n_blk];
+    let dc8 = &mut dc8[..n_blk];
+    let ph8 = &ph8[..n_blk];
+    let bh8 = &bh8[..n_blk];
+    let dh8 = &mut dh8[..n_blk];
 
-    for idx in 0..d_pairs.len() {
-        let vdiff = _mm256_sub_pd(load_hist_pair(&p_pairs[idx]), load_hist_pair(&s_pairs[idx]));
-        store_hist_pair(&mut d_pairs[idx], vdiff);
+    // Phase 1: stream guarded 8-bin blocks while `needs_recompute == false`.
+    // Splitting the loop keeps `needs_recompute` out of the hot block so LLVM schedules each
+    // 2-bin `fast_lin_pair` immediately after its `vsubpd` with zero YMM register spills,
+    // zero constant re-broadcasts, and a single amortized `max_d < +inf` check per 8 bins.
+    let mut blk = 0usize;
+    while blk < n_blk && !needs_recompute {
+        let vp_cnt = load_u32x8(&pc8[blk]);
+        let vb_cnt = load_u32x8(&bc8[blk]);
+        let vd_cnt = _mm256_sub_epi32(vp_cnt, vb_cnt);
+        store_u32x8(&mut dc8[blk], vd_cnt);
 
-        if dc_pairs[idx][0] == 0 {
-            d_pairs[idx][0] = HistBin::zero();
-        } else if check_bin_cancellation(p_pairs[idx][0], s_pairs[idx][0], d_pairs[idx][0]) {
-            needs_recompute = true;
+        let (d_pairs, _) = dh8[blk].as_chunks_mut::<2>();
+        if _mm256_testz_si256(vd_cnt, vd_cnt) != 0 {
+            store_hist_pair(&mut d_pairs[0], g.zero_pd);
+            store_hist_pair(&mut d_pairs[1], g.zero_pd);
+            store_hist_pair(&mut d_pairs[2], g.zero_pd);
+            store_hist_pair(&mut d_pairs[3], g.zero_pd);
+            blk += 1;
+            continue;
         }
 
-        if dc_pairs[idx][1] == 0 {
-            d_pairs[idx][1] = HistBin::zero();
-        } else if check_bin_cancellation(p_pairs[idx][1], s_pairs[idx][1], d_pairs[idx][1]) {
+        let (p_pairs, _) = ph8[blk].as_chunks::<2>();
+        let (s_pairs, _) = bh8[blk].as_chunks::<2>();
+        let v_dc_zero = _mm256_cmpeq_epi32(vd_cnt, g.zero_i);
+
+        let (z01, z23) =
+            SubtractGuardConstsAvx2::expand_zero_masks_4(_mm256_castsi256_si128(v_dc_zero));
+
+        let p01 = load_hist_pair(&p_pairs[0]);
+        let s01 = load_hist_pair(&s_pairs[0]);
+        let d01 = _mm256_andnot_pd(z01, _mm256_sub_pd(p01, s01));
+        store_hist_pair(&mut d_pairs[0], d01);
+        let (ok01, da01) = g.fast_lin_pair(p01, s01, d01, z01);
+
+        let p23 = load_hist_pair(&p_pairs[1]);
+        let s23 = load_hist_pair(&s_pairs[1]);
+        let d23 = _mm256_andnot_pd(z23, _mm256_sub_pd(p23, s23));
+        store_hist_pair(&mut d_pairs[1], d23);
+        let (ok23, da23) = g.fast_lin_pair(p23, s23, d23, z23);
+
+        let mut all_ok = _mm256_and_pd(ok01, ok23);
+        let mut max_d = _mm256_max_pd(da01, da23);
+
+        let (z45, z67) =
+            SubtractGuardConstsAvx2::expand_zero_masks_4(_mm256_extracti128_si256::<1>(v_dc_zero));
+
+        let p45 = load_hist_pair(&p_pairs[2]);
+        let s45 = load_hist_pair(&s_pairs[2]);
+        let d45 = _mm256_andnot_pd(z45, _mm256_sub_pd(p45, s45));
+        store_hist_pair(&mut d_pairs[2], d45);
+        let (ok45, da45) = g.fast_lin_pair(p45, s45, d45, z45);
+        all_ok = _mm256_and_pd(all_ok, ok45);
+        max_d = _mm256_max_pd(max_d, da45);
+
+        let p67 = load_hist_pair(&p_pairs[3]);
+        let s67 = load_hist_pair(&s_pairs[3]);
+        let d67 = _mm256_andnot_pd(z67, _mm256_sub_pd(p67, s67));
+        store_hist_pair(&mut d_pairs[3], d67);
+        let (ok67, da67) = g.fast_lin_pair(p67, s67, d67, z67);
+        all_ok = _mm256_and_pd(all_ok, ok67);
+        max_d = _mm256_max_pd(max_d, da67);
+
+        let fin_ok = _mm256_cmp_pd::<_CMP_LT_OQ>(max_d, g.inf);
+        if _mm256_movemask_pd(_mm256_and_pd(all_ok, fin_ok)) != 0xF
+            && check_8bins_cancellation_fallback(&ph8[blk], &bh8[blk], &dh8[blk], &dc8[blk])
+        {
             needs_recompute = true;
         }
+        blk += 1;
     }
 
-    if let Some(d_last) = d_rem.first_mut() {
-        if dc_rem[0] == 0 {
-            *d_last = HistBin::zero();
+    // Phase 2: once cancellation is already flagged, finish remaining blocks without guard checks.
+    while blk < n_blk {
+        let vp_cnt = load_u32x8(&pc8[blk]);
+        let vb_cnt = load_u32x8(&bc8[blk]);
+        let vd_cnt = _mm256_sub_epi32(vp_cnt, vb_cnt);
+        store_u32x8(&mut dc8[blk], vd_cnt);
+
+        let (d_pairs, _) = dh8[blk].as_chunks_mut::<2>();
+        if _mm256_testz_si256(vd_cnt, vd_cnt) != 0 {
+            store_hist_pair(&mut d_pairs[0], g.zero_pd);
+            store_hist_pair(&mut d_pairs[1], g.zero_pd);
+            store_hist_pair(&mut d_pairs[2], g.zero_pd);
+            store_hist_pair(&mut d_pairs[3], g.zero_pd);
         } else {
-            let diff = HistBin::subtract(p_rem[0], s_rem[0]);
-            *d_last = diff;
-            if check_bin_cancellation(p_rem[0], s_rem[0], diff) {
+            let (p_pairs, _) = ph8[blk].as_chunks::<2>();
+            let (s_pairs, _) = bh8[blk].as_chunks::<2>();
+            let v_dc_zero = _mm256_cmpeq_epi32(vd_cnt, g.zero_i);
+            let (z01, z23) =
+                SubtractGuardConstsAvx2::expand_zero_masks_4(_mm256_castsi256_si128(v_dc_zero));
+            let (z45, z67) = SubtractGuardConstsAvx2::expand_zero_masks_4(
+                _mm256_extracti128_si256::<1>(v_dc_zero),
+            );
+            store_hist_pair(
+                &mut d_pairs[0],
+                _mm256_andnot_pd(
+                    z01,
+                    _mm256_sub_pd(load_hist_pair(&p_pairs[0]), load_hist_pair(&s_pairs[0])),
+                ),
+            );
+            store_hist_pair(
+                &mut d_pairs[1],
+                _mm256_andnot_pd(
+                    z23,
+                    _mm256_sub_pd(load_hist_pair(&p_pairs[1]), load_hist_pair(&s_pairs[1])),
+                ),
+            );
+            store_hist_pair(
+                &mut d_pairs[2],
+                _mm256_andnot_pd(
+                    z45,
+                    _mm256_sub_pd(load_hist_pair(&p_pairs[2]), load_hist_pair(&s_pairs[2])),
+                ),
+            );
+            store_hist_pair(
+                &mut d_pairs[3],
+                _mm256_andnot_pd(
+                    z67,
+                    _mm256_sub_pd(load_hist_pair(&p_pairs[3]), load_hist_pair(&s_pairs[3])),
+                ),
+            );
+        }
+        blk += 1;
+    }
+
+    // Exact scalar tail for remaining `0..7` bins.
+    for idx in 0..dcrem.len() {
+        let dc = pcrem[idx] - bcrem[idx];
+        dcrem[idx] = dc;
+        if dc == 0 {
+            dhrem[idx] = HistBin::zero();
+        } else {
+            let diff = HistBin::subtract(phrem[idx], bhrem[idx]);
+            dhrem[idx] = diff;
+            if !needs_recompute && check_bin_cancellation(phrem[idx], bhrem[idx], diff) {
                 needs_recompute = true;
             }
         }
@@ -1530,50 +1929,104 @@ fn subtract_histograms_in_place_avx2_inner(
 ) -> Result<SubtractionStatus> {
     validate_counts_ge_avx2("subtract_histograms_in_place", parent_counts, built_counts)?;
 
-    // Subtract counts in-place 8 lanes at a time.
+    let g = SubtractGuardConstsAvx2::new();
+    let mut needs_recompute = false;
+
     let (pc8, pcrem) = parent_counts.as_chunks_mut::<8>();
     let (bc8, bcrem) = built_counts.as_chunks::<8>();
-    for idx in 0..pc8.len() {
-        let diff = _mm256_sub_epi32(load_u32x8(&pc8[idx]), load_u32x8(&bc8[idx]));
-        store_u32x8(&mut pc8[idx], diff);
-    }
-    for idx in 0..pcrem.len() {
-        pcrem[idx] -= bcrem[idx];
-    }
+    let (ph8, phrem) = parent_hist.as_chunks_mut::<8>();
+    let (bh8, bhrem) = built_hist.as_chunks::<8>();
 
-    // Subtract `HistBin` pairs in-place while retaining original parent values for cancellation checks.
-    let mut needs_recompute = false;
-    let (p_pairs, p_rem) = parent_hist.as_chunks_mut::<2>();
-    let (s_pairs, s_rem) = built_hist.as_chunks::<2>();
-    let (dc_pairs, dc_rem) = parent_counts.as_chunks::<2>();
+    let n_blk = pc8.len().min(bc8.len()).min(ph8.len()).min(bh8.len());
+    let pc8 = &mut pc8[..n_blk];
+    let bc8 = &bc8[..n_blk];
+    let ph8 = &mut ph8[..n_blk];
+    let bh8 = &bh8[..n_blk];
 
-    for idx in 0..p_pairs.len() {
-        let orig_p0 = p_pairs[idx][0];
-        let orig_p1 = p_pairs[idx][1];
-        let vdiff = _mm256_sub_pd(load_hist_pair(&p_pairs[idx]), load_hist_pair(&s_pairs[idx]));
-        store_hist_pair(&mut p_pairs[idx], vdiff);
+    let mut blk = 0usize;
+    while blk < n_blk && !needs_recompute {
+        let vp_cnt = load_u32x8(&pc8[blk]);
+        let vb_cnt = load_u32x8(&bc8[blk]);
+        let vd_cnt = _mm256_sub_epi32(vp_cnt, vb_cnt);
+        store_u32x8(&mut pc8[blk], vd_cnt);
 
-        if dc_pairs[idx][0] == 0 {
-            p_pairs[idx][0] = HistBin::zero();
-        } else if check_bin_cancellation(orig_p0, s_pairs[idx][0], p_pairs[idx][0]) {
-            needs_recompute = true;
+        let (p_pairs, _) = ph8[blk].as_chunks_mut::<2>();
+        if _mm256_testz_si256(vd_cnt, vd_cnt) != 0 {
+            store_hist_pair(&mut p_pairs[0], g.zero_pd);
+            store_hist_pair(&mut p_pairs[1], g.zero_pd);
+            store_hist_pair(&mut p_pairs[2], g.zero_pd);
+            store_hist_pair(&mut p_pairs[3], g.zero_pd);
+            blk += 1;
+            continue;
         }
 
-        if dc_pairs[idx][1] == 0 {
-            p_pairs[idx][1] = HistBin::zero();
-        } else if check_bin_cancellation(orig_p1, s_pairs[idx][1], p_pairs[idx][1]) {
-            needs_recompute = true;
+        let (s_pairs, _) = bh8[blk].as_chunks::<2>();
+        let v_dc_zero = _mm256_cmpeq_epi32(vd_cnt, g.zero_i);
+        let (z01, z23) =
+            SubtractGuardConstsAvx2::expand_zero_masks_4(_mm256_castsi256_si128(v_dc_zero));
+        let (z45, z67) =
+            SubtractGuardConstsAvx2::expand_zero_masks_4(_mm256_extracti128_si256::<1>(v_dc_zero));
+        let zs = [z01, z23, z45, z67];
+
+        for k in 0..4 {
+            let p = load_hist_pair(&p_pairs[k]);
+            let s = load_hist_pair(&s_pairs[k]);
+            let d = _mm256_andnot_pd(zs[k], _mm256_sub_pd(p, s));
+            let (ok, da) = g.fast_lin_pair(p, s, d, zs[k]);
+            let safe = _mm256_and_pd(ok, _mm256_cmp_pd::<_CMP_LT_OQ>(da, g.inf));
+            if !needs_recompute && _mm256_movemask_pd(safe) != 0xF {
+                let dc_pair = [pc8[blk][2 * k], pc8[blk][2 * k + 1]];
+                if check_2bins_cancellation_fallback(&p_pairs[k], &s_pairs[k], d, dc_pair) {
+                    needs_recompute = true;
+                }
+            }
+            store_hist_pair(&mut p_pairs[k], d);
         }
+        blk += 1;
     }
 
-    if let Some(p_last) = p_rem.first_mut() {
-        if dc_rem[0] == 0 {
-            *p_last = HistBin::zero();
+    while blk < n_blk {
+        let vp_cnt = load_u32x8(&pc8[blk]);
+        let vb_cnt = load_u32x8(&bc8[blk]);
+        let vd_cnt = _mm256_sub_epi32(vp_cnt, vb_cnt);
+        store_u32x8(&mut pc8[blk], vd_cnt);
+
+        let (p_pairs, _) = ph8[blk].as_chunks_mut::<2>();
+        if _mm256_testz_si256(vd_cnt, vd_cnt) != 0 {
+            store_hist_pair(&mut p_pairs[0], g.zero_pd);
+            store_hist_pair(&mut p_pairs[1], g.zero_pd);
+            store_hist_pair(&mut p_pairs[2], g.zero_pd);
+            store_hist_pair(&mut p_pairs[3], g.zero_pd);
         } else {
-            let orig_p = *p_last;
-            let diff = HistBin::subtract(orig_p, s_rem[0]);
-            *p_last = diff;
-            if check_bin_cancellation(orig_p, s_rem[0], diff) {
+            let (s_pairs, _) = bh8[blk].as_chunks::<2>();
+            let v_dc_zero = _mm256_cmpeq_epi32(vd_cnt, g.zero_i);
+            let (z01, z23) =
+                SubtractGuardConstsAvx2::expand_zero_masks_4(_mm256_castsi256_si128(v_dc_zero));
+            let (z45, z67) = SubtractGuardConstsAvx2::expand_zero_masks_4(
+                _mm256_extracti128_si256::<1>(v_dc_zero),
+            );
+            let zs = [z01, z23, z45, z67];
+            for k in 0..4 {
+                let d = _mm256_andnot_pd(
+                    zs[k],
+                    _mm256_sub_pd(load_hist_pair(&p_pairs[k]), load_hist_pair(&s_pairs[k])),
+                );
+                store_hist_pair(&mut p_pairs[k], d);
+            }
+        }
+        blk += 1;
+    }
+
+    for idx in 0..pcrem.len() {
+        let dc = pcrem[idx] - bcrem[idx];
+        pcrem[idx] = dc;
+        if dc == 0 {
+            phrem[idx] = HistBin::zero();
+        } else {
+            let orig_p = phrem[idx];
+            let diff = HistBin::subtract(orig_p, bhrem[idx]);
+            phrem[idx] = diff;
+            if !needs_recompute && check_bin_cancellation(orig_p, bhrem[idx], diff) {
                 needs_recompute = true;
             }
         }
@@ -1807,6 +2260,752 @@ pub(crate) fn build_histogram_dense_u16_indexed_avx2(
             num_bins,
             out_hist,
             out_counts,
+        )
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn bundle_invalid_bin_error(
+    context: &'static str,
+    pos: usize,
+    eb: usize,
+    total_bins: u16,
+) -> ArborError {
+    ArborError::InvalidData {
+        context,
+        reason: format!(
+            "encoded bundle bin {eb} at position {pos} out of bounds for total_bins={total_bins}"
+        ),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn bundle_first_invalid_bin_4_u8(
+    context: &'static str,
+    b4: [u8; 4],
+    pos_base: usize,
+    total_bins: u16,
+) -> ArborError {
+    for (k, b) in b4.into_iter().enumerate() {
+        if u16::from(b) >= total_bins {
+            return bundle_invalid_bin_error(context, pos_base + k, usize::from(b), total_bins);
+        }
+    }
+    bundle_invalid_bin_error(context, pos_base, usize::from(b4[0]), total_bins)
+}
+
+#[cold]
+#[inline(never)]
+fn bundle_first_invalid_bin_4_u16(
+    context: &'static str,
+    b4: [u16; 4],
+    pos_base: usize,
+    total_bins: u16,
+) -> ArborError {
+    for (k, b) in b4.into_iter().enumerate() {
+        if b >= total_bins {
+            return bundle_invalid_bin_error(context, pos_base + k, usize::from(b), total_bins);
+        }
+    }
+    bundle_invalid_bin_error(context, pos_base, usize::from(b4[0]), total_bins)
+}
+
+#[cold]
+#[inline(never)]
+fn bundle_invalid_lut_dst_error(
+    context: &'static str,
+    eb: usize,
+    dst: usize,
+    group_len: usize,
+) -> ArborError {
+    ArborError::InvalidData {
+        context,
+        reason: format!(
+            "eb_to_rel_slot_bin[{eb}] = {dst} out of bounds for group slice length {group_len}"
+        ),
+    }
+}
+
+/// Scatters one pre-widened `[f64; 2]` `(grad, hess)` lane into `group_bins[dst]` via `lut`
+/// if `eb != 0` and `lut[eb] != INACTIVE_BUNDLE_BIN_SLOT`.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn scatter_bundle_lane_avx2(
+    context: &'static str,
+    eb: usize,
+    gh_f64: __m128d,
+    lut: &[u32],
+    group_len: usize,
+    group_bins: &mut [HistBin],
+    group_counts: &mut [u32],
+) -> Result<()> {
+    if eb != 0 {
+        let raw_dst = lut[eb];
+        if raw_dst != INACTIVE_BUNDLE_BIN_SLOT {
+            let dst = raw_dst as usize;
+            if dst >= group_len {
+                return Err(bundle_invalid_lut_dst_error(context, eb, dst, group_len));
+            }
+            accumulate_hist_vec_avx2(&mut group_bins[dst], gh_f64);
+            group_counts[dst] += 1;
+        }
+    }
+    Ok(())
+}
+
+/// AVX2 contiguous scatter for `BundledColumn::DenseU8` (`0`-ULP identical to scalar in both
+/// 4-buffer `!deterministic_1buf` and 1-buffer `deterministic_1buf` modes).
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+fn build_bundle_hist_dense_u8_contiguous_avx2_inner(
+    context: &'static str,
+    bins: &[u8],
+    grads: &[GradHess],
+    total_bins: u16,
+    lut: &[u32],
+    deterministic_1buf: bool,
+    group_bins: &mut [HistBin],
+    group_counts: &mut [u32],
+) -> Result<()> {
+    let total = usize::from(total_bins);
+    let full_u8 = total_bins == 256;
+    let total_u8 = if full_u8 { 0u8 } else { total_bins as u8 };
+    let group_len = group_bins.len().min(group_counts.len());
+    let (bin_chunks, bin_tail) = bins.as_chunks::<4>();
+    let (gh_chunks, gh_tail) = grads.as_chunks::<4>();
+
+    if !deterministic_1buf && bins.len() >= 4 * total {
+        let mut acc = FourBufAccum::zeroed();
+        for (chunk_idx, (&b4, gh4)) in bin_chunks.iter().zip(gh_chunks.iter()).enumerate() {
+            if !full_u8 && b4[0].max(b4[1]).max(b4[2]).max(b4[3]) >= total_u8 {
+                return Err(bundle_first_invalid_bin_4_u8(
+                    context,
+                    b4,
+                    chunk_idx * 4,
+                    total_bins,
+                ));
+            }
+            let i0 = usize::from(b4[0]);
+            let i1 = usize::from(b4[1]);
+            let i2 = usize::from(b4[2]);
+            let i3 = usize::from(b4[3]);
+
+            let [g0, g1, g2, g3] = load_grad_hess_4_f64(gh4);
+            accumulate_hist_vec_avx2(&mut acc.hist[0].value[i0], g0);
+            acc.cnt[0].value[i0] += 1;
+            accumulate_hist_vec_avx2(&mut acc.hist[1].value[i1], g1);
+            acc.cnt[1].value[i1] += 1;
+            accumulate_hist_vec_avx2(&mut acc.hist[2].value[i2], g2);
+            acc.cnt[2].value[i2] += 1;
+            accumulate_hist_vec_avx2(&mut acc.hist[3].value[i3], g3);
+            acc.cnt[3].value[i3] += 1;
+        }
+
+        let mut merged_h = CacheLineAligned::new([HistBin::zero(); 256]);
+        let mut merged_c = CacheLineAligned::new([0u32; 256]);
+        merge_4bufs_avx2(&acc, total, &mut merged_h.value, &mut merged_c.value);
+
+        for eb in 1..total {
+            let raw_dst = lut[eb];
+            if raw_dst == INACTIVE_BUNDLE_BIN_SLOT {
+                continue;
+            }
+            let dst = raw_dst as usize;
+            if dst >= group_len {
+                return Err(bundle_invalid_lut_dst_error(context, eb, dst, group_len));
+            }
+            group_bins[dst] = merged_h.value[eb];
+            group_counts[dst] = merged_c.value[eb];
+        }
+    } else {
+        for (chunk_idx, (&b4, gh4)) in bin_chunks.iter().zip(gh_chunks.iter()).enumerate() {
+            if !full_u8 && b4[0].max(b4[1]).max(b4[2]).max(b4[3]) >= total_u8 {
+                return Err(bundle_first_invalid_bin_4_u8(
+                    context,
+                    b4,
+                    chunk_idx * 4,
+                    total_bins,
+                ));
+            }
+            let [g0, g1, g2, g3] = load_grad_hess_4_f64(gh4);
+            scatter_bundle_lane_avx2(
+                context,
+                usize::from(b4[0]),
+                g0,
+                lut,
+                group_len,
+                group_bins,
+                group_counts,
+            )?;
+            scatter_bundle_lane_avx2(
+                context,
+                usize::from(b4[1]),
+                g1,
+                lut,
+                group_len,
+                group_bins,
+                group_counts,
+            )?;
+            scatter_bundle_lane_avx2(
+                context,
+                usize::from(b4[2]),
+                g2,
+                lut,
+                group_len,
+                group_bins,
+                group_counts,
+            )?;
+            scatter_bundle_lane_avx2(
+                context,
+                usize::from(b4[3]),
+                g3,
+                lut,
+                group_len,
+                group_bins,
+                group_counts,
+            )?;
+        }
+    }
+
+    let tail_base = bin_chunks.len() * 4;
+    for (k, (&raw_eb, gh)) in bin_tail.iter().zip(gh_tail.iter()).enumerate() {
+        let eb = usize::from(raw_eb);
+        if eb >= total {
+            return Err(bundle_invalid_bin_error(
+                context,
+                tail_base + k,
+                eb,
+                total_bins,
+            ));
+        }
+        scatter_bundle_lane_avx2(
+            context,
+            eb,
+            load_grad_hess_f64(gh),
+            lut,
+            group_len,
+            group_bins,
+            group_counts,
+        )?;
+    }
+
+    Ok(())
+}
+
+/// AVX2 indexed scatter for `BundledColumn::DenseU8` with branchless `PF_DIST = 32` prefetch
+/// (`0`-ULP identical to scalar in both 4-buffer and 1-buffer modes).
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+fn build_bundle_hist_dense_u8_indexed_avx2_inner(
+    context: &'static str,
+    bins: &[u8],
+    indices: &[u32],
+    ordered_grads: &[GradHess],
+    total_bins: u16,
+    lut: &[u32],
+    deterministic_1buf: bool,
+    group_bins: &mut [HistBin],
+    group_counts: &mut [u32],
+) -> Result<()> {
+    let total = usize::from(total_bins);
+    let full_u8 = total_bins == 256;
+    let total_u8 = if full_u8 { 0u8 } else { total_bins as u8 };
+    let num_rows = bins.len();
+    let bins_base = bins.as_ptr();
+    let group_len = group_bins.len().min(group_counts.len());
+    let (idx_chunks, idx_tail) = indices.as_chunks::<4>();
+    let (gh_chunks, gh_tail) = ordered_grads.as_chunks::<4>();
+    let n_chunks = idx_chunks.len();
+
+    if !deterministic_1buf && indices.len() >= 4 * total {
+        let mut acc = FourBufAccum::zeroed();
+        for (chunk_idx, (&idx4, gh4)) in idx_chunks.iter().zip(gh_chunks.iter()).enumerate() {
+            if chunk_idx + 8 < n_chunks {
+                let pf = idx_chunks[chunk_idx + 8];
+                prefetch_t0(bins_base.wrapping_add(pf[0] as usize));
+                prefetch_t0(bins_base.wrapping_add(pf[1] as usize));
+                prefetch_t0(bins_base.wrapping_add(pf[2] as usize));
+                prefetch_t0(bins_base.wrapping_add(pf[3] as usize));
+            }
+            let r0 = idx4[0] as usize;
+            let r1 = idx4[1] as usize;
+            let r2 = idx4[2] as usize;
+            let r3 = idx4[3] as usize;
+            if r0 >= num_rows || r1 >= num_rows || r2 >= num_rows || r3 >= num_rows {
+                return Err(first_oob_row_4_ctx(context, idx4, num_rows));
+            }
+            let b0 = bins[r0];
+            let b1 = bins[r1];
+            let b2 = bins[r2];
+            let b3 = bins[r3];
+            if !full_u8 && b0.max(b1).max(b2).max(b3) >= total_u8 {
+                return Err(bundle_first_invalid_bin_4_u8(
+                    context,
+                    [b0, b1, b2, b3],
+                    chunk_idx * 4,
+                    total_bins,
+                ));
+            }
+            let i0 = usize::from(b0);
+            let i1 = usize::from(b1);
+            let i2 = usize::from(b2);
+            let i3 = usize::from(b3);
+
+            let [g0, g1, g2, g3] = load_grad_hess_4_f64(gh4);
+            accumulate_hist_vec_avx2(&mut acc.hist[0].value[i0], g0);
+            acc.cnt[0].value[i0] += 1;
+            accumulate_hist_vec_avx2(&mut acc.hist[1].value[i1], g1);
+            acc.cnt[1].value[i1] += 1;
+            accumulate_hist_vec_avx2(&mut acc.hist[2].value[i2], g2);
+            acc.cnt[2].value[i2] += 1;
+            accumulate_hist_vec_avx2(&mut acc.hist[3].value[i3], g3);
+            acc.cnt[3].value[i3] += 1;
+        }
+
+        let mut merged_h = CacheLineAligned::new([HistBin::zero(); 256]);
+        let mut merged_c = CacheLineAligned::new([0u32; 256]);
+        merge_4bufs_avx2(&acc, total, &mut merged_h.value, &mut merged_c.value);
+
+        for eb in 1..total {
+            let raw_dst = lut[eb];
+            if raw_dst == INACTIVE_BUNDLE_BIN_SLOT {
+                continue;
+            }
+            let dst = raw_dst as usize;
+            if dst >= group_len {
+                return Err(bundle_invalid_lut_dst_error(context, eb, dst, group_len));
+            }
+            group_bins[dst] = merged_h.value[eb];
+            group_counts[dst] = merged_c.value[eb];
+        }
+    } else {
+        for (chunk_idx, (&idx4, gh4)) in idx_chunks.iter().zip(gh_chunks.iter()).enumerate() {
+            if chunk_idx + 8 < n_chunks {
+                let pf = idx_chunks[chunk_idx + 8];
+                prefetch_t0(bins_base.wrapping_add(pf[0] as usize));
+                prefetch_t0(bins_base.wrapping_add(pf[1] as usize));
+                prefetch_t0(bins_base.wrapping_add(pf[2] as usize));
+                prefetch_t0(bins_base.wrapping_add(pf[3] as usize));
+            }
+            let r0 = idx4[0] as usize;
+            let r1 = idx4[1] as usize;
+            let r2 = idx4[2] as usize;
+            let r3 = idx4[3] as usize;
+            if r0 >= num_rows || r1 >= num_rows || r2 >= num_rows || r3 >= num_rows {
+                return Err(first_oob_row_4_ctx(context, idx4, num_rows));
+            }
+            let b0 = bins[r0];
+            let b1 = bins[r1];
+            let b2 = bins[r2];
+            let b3 = bins[r3];
+            if !full_u8 && b0.max(b1).max(b2).max(b3) >= total_u8 {
+                return Err(bundle_first_invalid_bin_4_u8(
+                    context,
+                    [b0, b1, b2, b3],
+                    chunk_idx * 4,
+                    total_bins,
+                ));
+            }
+            let [g0, g1, g2, g3] = load_grad_hess_4_f64(gh4);
+            scatter_bundle_lane_avx2(
+                context,
+                usize::from(b0),
+                g0,
+                lut,
+                group_len,
+                group_bins,
+                group_counts,
+            )?;
+            scatter_bundle_lane_avx2(
+                context,
+                usize::from(b1),
+                g1,
+                lut,
+                group_len,
+                group_bins,
+                group_counts,
+            )?;
+            scatter_bundle_lane_avx2(
+                context,
+                usize::from(b2),
+                g2,
+                lut,
+                group_len,
+                group_bins,
+                group_counts,
+            )?;
+            scatter_bundle_lane_avx2(
+                context,
+                usize::from(b3),
+                g3,
+                lut,
+                group_len,
+                group_bins,
+                group_counts,
+            )?;
+        }
+    }
+
+    let tail_base = idx_chunks.len() * 4;
+    for (k, (&rid, gh)) in idx_tail.iter().zip(gh_tail.iter()).enumerate() {
+        let Some(&raw_eb) = bins.get(rid as usize) else {
+            return Err(oob_row_error(context, rid, num_rows));
+        };
+        let eb = usize::from(raw_eb);
+        if eb >= total {
+            return Err(bundle_invalid_bin_error(
+                context,
+                tail_base + k,
+                eb,
+                total_bins,
+            ));
+        }
+        scatter_bundle_lane_avx2(
+            context,
+            eb,
+            load_grad_hess_f64(gh),
+            lut,
+            group_len,
+            group_bins,
+            group_counts,
+        )?;
+    }
+
+    Ok(())
+}
+
+/// AVX2 contiguous ascending-order scatter for `BundledColumn::DenseU16` (`0`-ULP identical).
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+fn build_bundle_hist_dense_u16_contiguous_avx2_inner(
+    context: &'static str,
+    bins: &[u16],
+    grads: &[GradHess],
+    total_bins: u16,
+    lut: &[u32],
+    group_bins: &mut [HistBin],
+    group_counts: &mut [u32],
+) -> Result<()> {
+    let total = usize::from(total_bins);
+    let group_len = group_bins.len().min(group_counts.len());
+    let (bin_chunks, bin_tail) = bins.as_chunks::<4>();
+    let (gh_chunks, gh_tail) = grads.as_chunks::<4>();
+
+    for (chunk_idx, (&b4, gh4)) in bin_chunks.iter().zip(gh_chunks.iter()).enumerate() {
+        if b4[0].max(b4[1]).max(b4[2]).max(b4[3]) >= total_bins {
+            return Err(bundle_first_invalid_bin_4_u16(
+                context,
+                b4,
+                chunk_idx * 4,
+                total_bins,
+            ));
+        }
+        let [g0, g1, g2, g3] = load_grad_hess_4_f64(gh4);
+        scatter_bundle_lane_avx2(
+            context,
+            usize::from(b4[0]),
+            g0,
+            lut,
+            group_len,
+            group_bins,
+            group_counts,
+        )?;
+        scatter_bundle_lane_avx2(
+            context,
+            usize::from(b4[1]),
+            g1,
+            lut,
+            group_len,
+            group_bins,
+            group_counts,
+        )?;
+        scatter_bundle_lane_avx2(
+            context,
+            usize::from(b4[2]),
+            g2,
+            lut,
+            group_len,
+            group_bins,
+            group_counts,
+        )?;
+        scatter_bundle_lane_avx2(
+            context,
+            usize::from(b4[3]),
+            g3,
+            lut,
+            group_len,
+            group_bins,
+            group_counts,
+        )?;
+    }
+
+    let tail_base = bin_chunks.len() * 4;
+    for (k, (&raw_eb, gh)) in bin_tail.iter().zip(gh_tail.iter()).enumerate() {
+        let eb = usize::from(raw_eb);
+        if eb >= total {
+            return Err(bundle_invalid_bin_error(
+                context,
+                tail_base + k,
+                eb,
+                total_bins,
+            ));
+        }
+        scatter_bundle_lane_avx2(
+            context,
+            eb,
+            load_grad_hess_f64(gh),
+            lut,
+            group_len,
+            group_bins,
+            group_counts,
+        )?;
+    }
+
+    Ok(())
+}
+
+/// AVX2 indexed ascending-order scatter for `BundledColumn::DenseU16` with branchless `PF_DIST = 32`
+/// prefetch (`0`-ULP identical).
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+fn build_bundle_hist_dense_u16_indexed_avx2_inner(
+    context: &'static str,
+    bins: &[u16],
+    indices: &[u32],
+    ordered_grads: &[GradHess],
+    total_bins: u16,
+    lut: &[u32],
+    group_bins: &mut [HistBin],
+    group_counts: &mut [u32],
+) -> Result<()> {
+    let total = usize::from(total_bins);
+    let num_rows = bins.len();
+    let bins_base = bins.as_ptr();
+    let group_len = group_bins.len().min(group_counts.len());
+    let (idx_chunks, idx_tail) = indices.as_chunks::<4>();
+    let (gh_chunks, gh_tail) = ordered_grads.as_chunks::<4>();
+    let n_chunks = idx_chunks.len();
+
+    for (chunk_idx, (&idx4, gh4)) in idx_chunks.iter().zip(gh_chunks.iter()).enumerate() {
+        if chunk_idx + 8 < n_chunks {
+            let pf = idx_chunks[chunk_idx + 8];
+            prefetch_t0(bins_base.wrapping_add(pf[0] as usize).cast::<u8>());
+            prefetch_t0(bins_base.wrapping_add(pf[1] as usize).cast::<u8>());
+            prefetch_t0(bins_base.wrapping_add(pf[2] as usize).cast::<u8>());
+            prefetch_t0(bins_base.wrapping_add(pf[3] as usize).cast::<u8>());
+        }
+        let r0 = idx4[0] as usize;
+        let r1 = idx4[1] as usize;
+        let r2 = idx4[2] as usize;
+        let r3 = idx4[3] as usize;
+        if r0 >= num_rows || r1 >= num_rows || r2 >= num_rows || r3 >= num_rows {
+            return Err(first_oob_row_4_ctx(context, idx4, num_rows));
+        }
+        let b0 = bins[r0];
+        let b1 = bins[r1];
+        let b2 = bins[r2];
+        let b3 = bins[r3];
+        if b0.max(b1).max(b2).max(b3) >= total_bins {
+            return Err(bundle_first_invalid_bin_4_u16(
+                context,
+                [b0, b1, b2, b3],
+                chunk_idx * 4,
+                total_bins,
+            ));
+        }
+        let [g0, g1, g2, g3] = load_grad_hess_4_f64(gh4);
+        scatter_bundle_lane_avx2(
+            context,
+            usize::from(b0),
+            g0,
+            lut,
+            group_len,
+            group_bins,
+            group_counts,
+        )?;
+        scatter_bundle_lane_avx2(
+            context,
+            usize::from(b1),
+            g1,
+            lut,
+            group_len,
+            group_bins,
+            group_counts,
+        )?;
+        scatter_bundle_lane_avx2(
+            context,
+            usize::from(b2),
+            g2,
+            lut,
+            group_len,
+            group_bins,
+            group_counts,
+        )?;
+        scatter_bundle_lane_avx2(
+            context,
+            usize::from(b3),
+            g3,
+            lut,
+            group_len,
+            group_bins,
+            group_counts,
+        )?;
+    }
+
+    let tail_base = idx_chunks.len() * 4;
+    for (k, (&rid, gh)) in idx_tail.iter().zip(gh_tail.iter()).enumerate() {
+        let Some(&raw_eb) = bins.get(rid as usize) else {
+            return Err(oob_row_error(context, rid, num_rows));
+        };
+        let eb = usize::from(raw_eb);
+        if eb >= total {
+            return Err(bundle_invalid_bin_error(
+                context,
+                tail_base + k,
+                eb,
+                total_bins,
+            ));
+        }
+        scatter_bundle_lane_avx2(
+            context,
+            eb,
+            load_grad_hess_f64(gh),
+            lut,
+            group_len,
+            group_bins,
+            group_counts,
+        )?;
+    }
+
+    Ok(())
+}
+
+/// Safe runtime-dispatched contiguous `DenseU8` EFB bundle histogram scatter entry point.
+#[inline]
+#[allow(unsafe_code, clippy::too_many_arguments)]
+pub(crate) fn build_bundle_hist_dense_u8_contiguous_avx2(
+    context: &'static str,
+    bins: &[u8],
+    grads: &[GradHess],
+    total_bins: u16,
+    lut: &[u32],
+    deterministic_1buf: bool,
+    group_bins: &mut [HistBin],
+    group_counts: &mut [u32],
+) -> Result<()> {
+    assert!(
+        std::arch::is_x86_feature_detected!("avx2"),
+        "AVX2 bundle histogram kernel requires runtime AVX2 support"
+    );
+    // SAFETY: The immediately preceding `assert!` verified runtime AVX2 support on this `x86_64` host.
+    unsafe {
+        build_bundle_hist_dense_u8_contiguous_avx2_inner(
+            context,
+            bins,
+            grads,
+            total_bins,
+            lut,
+            deterministic_1buf,
+            group_bins,
+            group_counts,
+        )
+    }
+}
+
+/// Safe runtime-dispatched indexed `DenseU8` EFB bundle histogram scatter entry point.
+#[inline]
+#[allow(unsafe_code, clippy::too_many_arguments)]
+pub(crate) fn build_bundle_hist_dense_u8_indexed_avx2(
+    context: &'static str,
+    bins: &[u8],
+    indices: &[u32],
+    ordered_grads: &[GradHess],
+    total_bins: u16,
+    lut: &[u32],
+    deterministic_1buf: bool,
+    group_bins: &mut [HistBin],
+    group_counts: &mut [u32],
+) -> Result<()> {
+    assert!(
+        std::arch::is_x86_feature_detected!("avx2"),
+        "AVX2 bundle histogram kernel requires runtime AVX2 support"
+    );
+    // SAFETY: The immediately preceding `assert!` verified runtime AVX2 support on this `x86_64` host.
+    unsafe {
+        build_bundle_hist_dense_u8_indexed_avx2_inner(
+            context,
+            bins,
+            indices,
+            ordered_grads,
+            total_bins,
+            lut,
+            deterministic_1buf,
+            group_bins,
+            group_counts,
+        )
+    }
+}
+
+/// Safe runtime-dispatched contiguous `DenseU16` EFB bundle histogram scatter entry point.
+#[inline]
+#[allow(unsafe_code, clippy::too_many_arguments)]
+pub(crate) fn build_bundle_hist_dense_u16_contiguous_avx2(
+    context: &'static str,
+    bins: &[u16],
+    grads: &[GradHess],
+    total_bins: u16,
+    lut: &[u32],
+    group_bins: &mut [HistBin],
+    group_counts: &mut [u32],
+) -> Result<()> {
+    assert!(
+        std::arch::is_x86_feature_detected!("avx2"),
+        "AVX2 bundle histogram kernel requires runtime AVX2 support"
+    );
+    // SAFETY: The immediately preceding `assert!` verified runtime AVX2 support on this `x86_64` host.
+    unsafe {
+        build_bundle_hist_dense_u16_contiguous_avx2_inner(
+            context,
+            bins,
+            grads,
+            total_bins,
+            lut,
+            group_bins,
+            group_counts,
+        )
+    }
+}
+
+/// Safe runtime-dispatched indexed `DenseU16` EFB bundle histogram scatter entry point.
+#[inline]
+#[allow(unsafe_code, clippy::too_many_arguments)]
+pub(crate) fn build_bundle_hist_dense_u16_indexed_avx2(
+    context: &'static str,
+    bins: &[u16],
+    indices: &[u32],
+    ordered_grads: &[GradHess],
+    total_bins: u16,
+    lut: &[u32],
+    group_bins: &mut [HistBin],
+    group_counts: &mut [u32],
+) -> Result<()> {
+    assert!(
+        std::arch::is_x86_feature_detected!("avx2"),
+        "AVX2 bundle histogram kernel requires runtime AVX2 support"
+    );
+    // SAFETY: The immediately preceding `assert!` verified runtime AVX2 support on this `x86_64` host.
+    unsafe {
+        build_bundle_hist_dense_u16_indexed_avx2_inner(
+            context,
+            bins,
+            indices,
+            ordered_grads,
+            total_bins,
+            lut,
+            group_bins,
+            group_counts,
         )
     }
 }

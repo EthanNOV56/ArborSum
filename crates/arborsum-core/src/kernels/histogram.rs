@@ -29,7 +29,16 @@ const PARALLEL_GATHER_MIN_ROWS: usize = 4096;
 const MAX_GATHER_SLOTS: usize = 64;
 
 /// 2^20 magnitude cancellation threshold (~32+ valid `f64` mantissa bits retained).
-const CANCELLATION_RATIO_LIMIT: f64 = 1_048_576.0;
+pub(crate) const CANCELLATION_RATIO_LIMIT: f64 = 1_048_576.0;
+
+/// Guarded squared cancellation threshold (`R^2 * 0.999_999_999`), strictly below
+/// `R^2 * (1 - 2^-52)^3` so `mg * mg <= CANCELLATION_R2_SAFE * dh` (for `mg <= 1e150`,
+/// `dh >= f64::MIN_POSITIVE`) provably implies `mg <= R * sqrt(dh)` across all IEEE-754 `f64`s.
+pub(crate) const CANCELLATION_R2_SAFE: f64 =
+    CANCELLATION_RATIO_LIMIT * CANCELLATION_RATIO_LIMIT * 0.999_999_999;
+
+/// Magnitude ceiling ensuring `mg * mg <= 1e300 < f64::MAX` never overflows in the fast squared guard.
+pub(crate) const CANCELLATION_MG_SQ_LIMIT: f64 = 1.0e150;
 
 /// Maximum `num_bins` using 4-buffer stack unrolling for `DenseU16`
 /// (`4 * 384 * 20 B = 30.0 KiB < 32 KiB` L1d).
@@ -317,7 +326,32 @@ impl LeafHistLayout {
     }
 }
 
-/// Evaluates the exact 3-trigger numerical cancellation guard on a single non-empty (`dc > 0`) bin.
+/// Exact 3-trigger numerical cancellation oracle using `sqrt()`.
+///
+/// Called only on the ultra-rare borderline, subnormal, extreme-magnitude, or true-cancellation
+/// fallback path (and as the authoritative reference oracle in differential tests).
+#[cold]
+#[inline(never)]
+pub(crate) fn check_bin_cancellation_exact(
+    parent: HistBin,
+    sibling: HistBin,
+    diff: HistBin,
+) -> bool {
+    let dg = diff.sum_grad;
+    let dh = diff.sum_hess;
+    if !dg.is_finite() || !dh.is_finite() || dh < 0.0 {
+        return true;
+    }
+    if parent.sum_hess > 0.0 && parent.sum_hess > CANCELLATION_RATIO_LIMIT * dh {
+        return true;
+    }
+    let mg = parent.sum_grad.abs().max(sibling.sum_grad.abs());
+    mg > CANCELLATION_RATIO_LIMIT * dg.abs().max(dh.max(0.0).sqrt())
+}
+
+/// Evaluates the exact 3-trigger numerical cancellation guard on a single non-empty (`dc > 0`) bin,
+/// provably boolean-identical to [`check_bin_cancellation_exact`] while eliminating `sqrt()` on
+/// `>99.99%` of bins via a two-sided IEEE-754 squared fast-accept check.
 ///
 /// Returns `true` (`NeedsRecompute`) iff:
 /// 1. `!dg.is_finite() || !dh.is_finite() || dh < 0.0` (non-finite or negative Hessian),
@@ -335,7 +369,16 @@ pub(crate) fn check_bin_cancellation(parent: HistBin, sibling: HistBin, diff: Hi
         return true;
     }
     let mg = parent.sum_grad.abs().max(sibling.sum_grad.abs());
-    mg > CANCELLATION_RATIO_LIMIT * dg.abs().max(dh.max(0.0).sqrt())
+    if mg <= CANCELLATION_RATIO_LIMIT * dg.abs() {
+        return false;
+    }
+    if mg <= CANCELLATION_MG_SQ_LIMIT
+        && dh >= f64::MIN_POSITIVE
+        && mg * mg <= CANCELLATION_R2_SAFE * dh
+    {
+        return false;
+    }
+    check_bin_cancellation_exact(parent, sibling, diff)
 }
 
 #[cold]
@@ -2882,6 +2925,16 @@ fn sparse_det_block_contiguous_impl<B: SparseBinVal>(
     let lo = row_indices.partition_point(|&r| (r as usize) < row_range.start);
     let hi = lo + row_indices[lo..].partition_point(|&r| (r as usize) < row_range.end);
 
+    if lo == hi
+        && block_total.sum_grad.is_finite()
+        && block_total.sum_hess.is_finite()
+        && block_total.sum_hess >= 0.0
+    {
+        out_hist[mfb] = block_total;
+        out_counts[mfb] = block_count;
+        return Ok(());
+    }
+
     if lo < hi {
         if lo > 0 && row_indices[lo] <= row_indices[lo - 1] {
             return Err(ArborError::InvalidData {
@@ -3089,6 +3142,16 @@ fn sparse_det_block_indexed_impl<B: SparseBinVal>(
     let last_rid = indices[indices.len() - 1];
     let lo = row_indices.partition_point(|&r| r < first_rid);
     let hi = lo + row_indices[lo..].partition_point(|&r| r <= last_rid);
+
+    if lo == hi
+        && block_total.sum_grad.is_finite()
+        && block_total.sum_hess.is_finite()
+        && block_total.sum_hess >= 0.0
+    {
+        out_hist[mfb] = block_total;
+        out_counts[mfb] = block_count;
+        return Ok(());
+    }
 
     if lo < hi {
         if lo > 0 && row_indices[lo] <= row_indices[lo - 1] {
@@ -3881,6 +3944,1367 @@ pub fn build_column_histogram_det_block_indexed(
             )
         }
     }
+}
+
+/// Maximum distinct non-`most_freq_bin` touched bins handled via the zero-scan touched-bin path
+/// in deterministic multi-block sparse accumulation (`64 B` on stack).
+const SPARSE_MULTI_BLOCK_TOUCHED_CAP: usize = 32;
+
+/// Insertion-sorts a small slice of `u16` bin indices in strictly ascending order.
+#[inline]
+fn insertion_sort_u16(slice: &mut [u16]) {
+    for i in 1..slice.len() {
+        let key = slice[i];
+        let mut j = i;
+        while j > 0 && slice[j - 1] > key {
+            slice[j] = slice[j - 1];
+            j -= 1;
+        }
+        slice[j] = key;
+    }
+}
+
+/// Adds an empty-non-mfb block (`non_mfb_count == 0`) into `(out_hist[mfb], out_counts[mfb])`
+/// with exact `0`-ULP equivalence to `reconstruct_most_freq_bin_from_hist` + `merge_histograms`.
+#[inline]
+fn add_empty_block_mfb_to_out<F>(
+    context: &'static str,
+    mfb: usize,
+    block_count: u32,
+    block_total: HistBin,
+    out_hist: &mut [HistBin],
+    out_counts: &mut [u32],
+    fallback_sum_mfb_rows: F,
+) -> Result<()>
+where
+    F: FnOnce() -> Result<HistBin>,
+{
+    if block_count == 0 {
+        return Ok(());
+    }
+    let mfb_hist = if block_total.sum_grad.is_finite()
+        && block_total.sum_hess.is_finite()
+        && block_total.sum_hess >= 0.0
+    {
+        block_total
+    } else {
+        let diff = HistBin::subtract(block_total, HistBin::zero());
+        if !check_bin_cancellation(block_total, HistBin::zero(), diff) {
+            diff
+        } else {
+            fallback_sum_mfb_rows()?
+        }
+    };
+    let next_cnt = out_counts[mfb]
+        .checked_add(block_count)
+        .ok_or_else(|| count_overflow_error(context, mfb, out_counts[mfb], block_count))?;
+    out_hist[mfb].add_assign(mfb_hist);
+    out_counts[mfb] = next_cnt;
+    Ok(())
+}
+
+/// Finalizes a touched-bin sparse block (`1 <= touched.len() <= SPARSE_MULTI_BLOCK_TOUCHED_CAP`)
+/// into `(out_hist, out_counts)` and resets only the touched slots in `(tmp_bins, tmp_counts)`.
+#[allow(clippy::too_many_arguments)]
+fn flush_sparse_touched_block<F>(
+    context: &'static str,
+    mfb: usize,
+    block_count: u32,
+    block_total: HistBin,
+    touched: &mut [u16],
+    tmp_bins: &mut [HistBin],
+    tmp_counts: &mut [u32],
+    out_hist: &mut [HistBin],
+    out_counts: &mut [u32],
+    fallback_sum_mfb_rows: F,
+) -> Result<()>
+where
+    F: FnOnce() -> Result<HistBin>,
+{
+    insertion_sort_u16(touched);
+    let mut non_mfb_sum = HistBin::zero();
+    let mut non_mfb_count = 0u32;
+    for &b_u16 in touched.iter() {
+        let b = usize::from(b_u16);
+        let c = tmp_counts[b];
+        non_mfb_count = non_mfb_count
+            .checked_add(c)
+            .ok_or_else(|| count_overflow_error(context, b, non_mfb_count, c))?;
+        if c > 0 {
+            non_mfb_sum.add_assign(tmp_bins[b]);
+        }
+    }
+
+    let Some(mfb_count) = block_count.checked_sub(non_mfb_count) else {
+        return Err(ArborError::InvalidData {
+            context,
+            reason: format!(
+                "non-default bin count ({non_mfb_count}) exceeds block_count ({block_count})"
+            ),
+        });
+    };
+    let mfb_hist = if mfb_count == 0 {
+        HistBin::zero()
+    } else if non_mfb_count == 0
+        && block_total.sum_grad.is_finite()
+        && block_total.sum_hess.is_finite()
+        && block_total.sum_hess >= 0.0
+    {
+        block_total
+    } else {
+        let diff = HistBin::subtract(block_total, non_mfb_sum);
+        if !check_bin_cancellation(block_total, non_mfb_sum, diff) {
+            diff
+        } else {
+            fallback_sum_mfb_rows()?
+        }
+    };
+
+    // Validate count overflow on all modified bins before mutating `out_*`.
+    if out_counts[mfb].checked_add(mfb_count).is_none() {
+        return Err(count_overflow_error(
+            context,
+            mfb,
+            out_counts[mfb],
+            mfb_count,
+        ));
+    }
+    for &b_u16 in touched.iter() {
+        let b = usize::from(b_u16);
+        if out_counts[b].checked_add(tmp_counts[b]).is_none() {
+            return Err(count_overflow_error(
+                context,
+                b,
+                out_counts[b],
+                tmp_counts[b],
+            ));
+        }
+    }
+
+    out_hist[mfb].add_assign(mfb_hist);
+    out_counts[mfb] += mfb_count;
+    for &b_u16 in touched.iter() {
+        let b = usize::from(b_u16);
+        out_hist[b].add_assign(tmp_bins[b]);
+        out_counts[b] += tmp_counts[b];
+        tmp_bins[b] = HistBin::zero();
+        tmp_counts[b] = 0;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sparse_det_multi_block_contiguous_impl<B: SparseBinVal>(
+    context: &'static str,
+    num_rows: usize,
+    row_indices: &[u32],
+    sparse_bins: &[B],
+    most_freq_bin: u16,
+    num_bins: u16,
+    row_range: Range<usize>,
+    grads: &[GradHess],
+    block_totals: &[HistBin],
+    b_row: usize,
+    tmp_bins: &mut [HistBin],
+    tmp_counts: &mut [u32],
+    out_hist: &mut [HistBin],
+    out_counts: &mut [u32],
+) -> Result<()> {
+    let nb = usize::from(num_bins);
+    let mfb = usize::from(most_freq_bin);
+    validate_sparse_header(context, num_rows, row_indices, sparse_bins.len())?;
+    if row_range.start > row_range.end || row_range.end > num_rows {
+        return Err(ArborError::InvalidData {
+            context,
+            reason: format!(
+                "row_range {}..{} out of bounds for num_rows={num_rows}",
+                row_range.start, row_range.end
+            ),
+        });
+    }
+    let leaf_rows = row_range.len();
+    if grads.len() != leaf_rows {
+        return Err(ArborError::ShapeMismatch {
+            context,
+            expected: leaf_rows,
+            actual: grads.len(),
+        });
+    }
+    if u32::try_from(leaf_rows).is_err() {
+        return Err(ArborError::InvalidData {
+            context,
+            reason: format!("row_range length {leaf_rows} exceeds u32::MAX"),
+        });
+    }
+
+    out_hist[..nb].fill(HistBin::zero());
+    out_counts[..nb].fill(0);
+    if leaf_rows == 0 {
+        return Ok(());
+    }
+
+    let lo_leaf = row_indices.partition_point(|&r| (r as usize) < row_range.start);
+    let hi_leaf =
+        lo_leaf + row_indices[lo_leaf..].partition_point(|&r| (r as usize) < row_range.end);
+
+    if lo_leaf == hi_leaf {
+        // O(log nnz + num_blocks) whole-leaf zero-NNZ fast path: zero `tmp_bins` touches!
+        for (b, &bt) in block_totals.iter().enumerate() {
+            let b_start = b * b_row;
+            let b_end = (b_start + b_row).min(leaf_rows);
+            let block_count = (b_end - b_start) as u32;
+            let blk_grads = &grads[b_start..b_end];
+            add_empty_block_mfb_to_out(
+                context,
+                mfb,
+                block_count,
+                bt,
+                out_hist,
+                out_counts,
+                || {
+                    let mut sum = HistBin::zero();
+                    for &gh in blk_grads {
+                        sum.accumulate(gh);
+                    }
+                    Ok(sum)
+                },
+            )?;
+        }
+        return Ok(());
+    }
+
+    let use_touched_mode = nb >= 64;
+    let mut tmp_zeroed = false;
+    let mut sp_cur = lo_leaf;
+
+    for (b, &bt) in block_totals.iter().enumerate() {
+        let b_start = b * b_row;
+        let b_end = (b_start + b_row).min(leaf_rows);
+        let block_count = (b_end - b_start) as u32;
+        let blk_start = row_range.start + b_start;
+        let blk_end = row_range.start + b_end;
+        let blk_grads = &grads[b_start..b_end];
+
+        let lo =
+            sp_cur + row_indices[sp_cur..hi_leaf].partition_point(|&r| (r as usize) < blk_start);
+        let hi = lo + row_indices[lo..hi_leaf].partition_point(|&r| (r as usize) < blk_end);
+        sp_cur = hi;
+
+        if lo == hi {
+            add_empty_block_mfb_to_out(
+                context,
+                mfb,
+                block_count,
+                bt,
+                out_hist,
+                out_counts,
+                || {
+                    let mut sum = HistBin::zero();
+                    for &gh in blk_grads {
+                        sum.accumulate(gh);
+                    }
+                    Ok(sum)
+                },
+            )?;
+            continue;
+        }
+
+        if lo > 0 && row_indices[lo] <= row_indices[lo - 1] {
+            return Err(ArborError::InvalidData {
+                context,
+                reason: format!(
+                    "sparse row_indices are not strictly ascending at entry {lo}: {} followed by {}",
+                    row_indices[lo - 1],
+                    row_indices[lo]
+                ),
+            });
+        }
+
+        if !tmp_zeroed {
+            tmp_bins[..nb].fill(HistBin::zero());
+            tmp_counts[..nb].fill(0);
+            tmp_zeroed = true;
+        }
+
+        let mut touched = [0u16; SPARSE_MULTI_BLOCK_TOUCHED_CAP];
+        let mut n_touched = 0usize;
+        let mut overflowed = !use_touched_mode;
+
+        for p in lo..hi {
+            let sp_row = row_indices[p];
+            if p > lo && sp_row <= row_indices[p - 1] {
+                return Err(ArborError::InvalidData {
+                    context,
+                    reason: format!(
+                        "sparse row_indices are not strictly ascending at entry {p}: {} followed by {sp_row}",
+                        row_indices[p - 1]
+                    ),
+                });
+            }
+            let rid = sp_row as usize;
+            if rid < blk_start || rid >= blk_end {
+                return Err(ArborError::InvalidData {
+                    context,
+                    reason: format!(
+                        "sparse row index {rid} at entry {p} outside row_range {blk_start}..{blk_end}"
+                    ),
+                });
+            }
+            let bin = sparse_bins[p].as_usize();
+            if bin >= nb {
+                return Err(ArborError::InvalidData {
+                    context,
+                    reason: format!(
+                        "sparse bin {bin} at entry {p} out of bounds for num_bins={num_bins}"
+                    ),
+                });
+            }
+            if bin == mfb {
+                return Err(ArborError::InvalidData {
+                    context,
+                    reason: format!(
+                        "sparse entry {p} (row {rid}) explicitly stores omitted most_freq_bin={most_freq_bin}"
+                    ),
+                });
+            }
+            if !overflowed && tmp_counts[bin] == 0 {
+                if n_touched < SPARSE_MULTI_BLOCK_TOUCHED_CAP {
+                    touched[n_touched] = bin as u16;
+                    n_touched += 1;
+                } else {
+                    overflowed = true;
+                }
+            }
+            let gh = blk_grads[rid - blk_start];
+            tmp_bins[bin].accumulate(gh);
+            tmp_counts[bin] += 1;
+        }
+
+        if !overflowed {
+            flush_sparse_touched_block(
+                context,
+                mfb,
+                block_count,
+                bt,
+                &mut touched[..n_touched],
+                &mut tmp_bins[..nb],
+                &mut tmp_counts[..nb],
+                &mut out_hist[..nb],
+                &mut out_counts[..nb],
+                || {
+                    let mut mfb_hist = HistBin::zero();
+                    let mut sp = lo;
+                    for (offset, &gh) in blk_grads.iter().enumerate() {
+                        let r = (blk_start + offset) as u32;
+                        while sp < hi && row_indices[sp] < r {
+                            sp += 1;
+                        }
+                        if sp < hi && row_indices[sp] == r {
+                            sp += 1;
+                        } else {
+                            mfb_hist.accumulate(gh);
+                        }
+                    }
+                    Ok(mfb_hist)
+                },
+            )?;
+        } else {
+            reconstruct_most_freq_bin_from_hist(
+                context,
+                &mut tmp_bins[..nb],
+                &mut tmp_counts[..nb],
+                num_bins,
+                most_freq_bin,
+                block_count,
+                bt,
+                || {
+                    let mut mfb_hist = HistBin::zero();
+                    let mut sp = lo;
+                    for (offset, &gh) in blk_grads.iter().enumerate() {
+                        let r = (blk_start + offset) as u32;
+                        while sp < hi && row_indices[sp] < r {
+                            sp += 1;
+                        }
+                        if sp < hi && row_indices[sp] == r {
+                            sp += 1;
+                        } else {
+                            mfb_hist.accumulate(gh);
+                        }
+                    }
+                    Ok(mfb_hist)
+                },
+            )?;
+            merge_histograms(
+                &mut out_hist[..nb],
+                &mut out_counts[..nb],
+                &tmp_bins[..nb],
+                &tmp_counts[..nb],
+                KernelBackend::Auto,
+            )?;
+            tmp_zeroed = false;
+        }
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sparse_det_multi_block_indexed_impl<B: SparseBinVal>(
+    context: &'static str,
+    num_rows: usize,
+    row_indices: &[u32],
+    sparse_bins: &[B],
+    most_freq_bin: u16,
+    num_bins: u16,
+    indices: &[u32],
+    ordered_grads: &[GradHess],
+    indices_known_sorted: Option<bool>,
+    block_totals: &[HistBin],
+    b_row: usize,
+    tmp_bins: &mut [HistBin],
+    tmp_counts: &mut [u32],
+    out_hist: &mut [HistBin],
+    out_counts: &mut [u32],
+) -> Result<()> {
+    let nb = usize::from(num_bins);
+    let mfb = usize::from(most_freq_bin);
+    validate_sparse_header(context, num_rows, row_indices, sparse_bins.len())?;
+    let leaf_rows = indices.len();
+    if ordered_grads.len() != leaf_rows {
+        return Err(ArborError::ShapeMismatch {
+            context,
+            expected: leaf_rows,
+            actual: ordered_grads.len(),
+        });
+    }
+    if u32::try_from(leaf_rows).is_err() {
+        return Err(ArborError::InvalidData {
+            context,
+            reason: format!("index count {leaf_rows} exceeds u32::MAX"),
+        });
+    }
+
+    out_hist[..nb].fill(HistBin::zero());
+    out_counts[..nb].fill(0);
+    if leaf_rows == 0 {
+        return Ok(());
+    }
+
+    let is_sorted = match indices_known_sorted {
+        Some(true) => {
+            validate_sorted_index_endpoints(context, indices, num_rows)?;
+            true
+        }
+        Some(false) => false,
+        None => {
+            let mut sorted = true;
+            let mut prev = 0u32;
+            for (pos, &rid) in indices.iter().enumerate() {
+                if (rid as usize) >= num_rows {
+                    return Err(oob_row_error(context, rid, num_rows));
+                }
+                if pos > 0 && rid < prev {
+                    sorted = false;
+                }
+                prev = rid;
+            }
+            sorted
+        }
+    };
+
+    if !is_sorted {
+        for (b, &bt) in block_totals.iter().enumerate() {
+            let b_start = b * b_row;
+            let b_end = (b_start + b_row).min(leaf_rows);
+            sparse_det_block_indexed_impl(
+                num_rows,
+                row_indices,
+                sparse_bins,
+                most_freq_bin,
+                num_bins,
+                &indices[b_start..b_end],
+                &ordered_grads[b_start..b_end],
+                Some(false),
+                bt,
+                &mut tmp_bins[..nb],
+                &mut tmp_counts[..nb],
+            )?;
+            merge_histograms(
+                &mut out_hist[..nb],
+                &mut out_counts[..nb],
+                &tmp_bins[..nb],
+                &tmp_counts[..nb],
+                KernelBackend::Auto,
+            )?;
+        }
+        return Ok(());
+    }
+
+    let first_leaf = indices[0];
+    let last_leaf = indices[leaf_rows - 1];
+    let lo_leaf = row_indices.partition_point(|&r| r < first_leaf);
+    let hi_leaf = lo_leaf + row_indices[lo_leaf..].partition_point(|&r| r <= last_leaf);
+
+    if lo_leaf == hi_leaf {
+        // O(log nnz + num_blocks) whole-leaf zero-NNZ fast path!
+        for (b, &bt) in block_totals.iter().enumerate() {
+            let b_start = b * b_row;
+            let b_end = (b_start + b_row).min(leaf_rows);
+            let block_count = (b_end - b_start) as u32;
+            let blk_grads = &ordered_grads[b_start..b_end];
+            add_empty_block_mfb_to_out(
+                context,
+                mfb,
+                block_count,
+                bt,
+                out_hist,
+                out_counts,
+                || {
+                    let mut sum = HistBin::zero();
+                    for &gh in blk_grads {
+                        sum.accumulate(gh);
+                    }
+                    Ok(sum)
+                },
+            )?;
+        }
+        return Ok(());
+    }
+
+    let use_touched_mode = nb >= 64;
+    let mut tmp_zeroed = false;
+    let mut sp_cur = lo_leaf;
+
+    for (b, &bt) in block_totals.iter().enumerate() {
+        let b_start = b * b_row;
+        let b_end = (b_start + b_row).min(leaf_rows);
+        let blk_indices = &indices[b_start..b_end];
+        let blk_grads = &ordered_grads[b_start..b_end];
+        let block_count = blk_indices.len() as u32;
+
+        validate_sorted_index_endpoints(context, blk_indices, num_rows)?;
+        let first_rid = blk_indices[0];
+        let last_rid = blk_indices[blk_indices.len() - 1];
+        let lo = sp_cur + row_indices[sp_cur..hi_leaf].partition_point(|&r| r < first_rid);
+        let hi = lo + row_indices[lo..hi_leaf].partition_point(|&r| r <= last_rid);
+        // Retain boundary row if `row_indices[hi - 1] == last_rid` so duplicate bagged indices
+        // straddling the boundary between block `b` and block `b + 1` still match cleanly.
+        sp_cur = if hi > lo && row_indices[hi - 1] == last_rid {
+            hi - 1
+        } else {
+            hi
+        };
+
+        if lo == hi {
+            add_empty_block_mfb_to_out(
+                context,
+                mfb,
+                block_count,
+                bt,
+                out_hist,
+                out_counts,
+                || {
+                    let mut sum = HistBin::zero();
+                    for &gh in blk_grads {
+                        sum.accumulate(gh);
+                    }
+                    Ok(sum)
+                },
+            )?;
+            continue;
+        }
+
+        if lo > 0 && row_indices[lo] <= row_indices[lo - 1] {
+            return Err(ArborError::InvalidData {
+                context,
+                reason: format!(
+                    "sparse row_indices are not strictly ascending at entry {lo}: {} followed by {}",
+                    row_indices[lo - 1],
+                    row_indices[lo]
+                ),
+            });
+        }
+
+        if !tmp_zeroed {
+            tmp_bins[..nb].fill(HistBin::zero());
+            tmp_counts[..nb].fill(0);
+            tmp_zeroed = true;
+        }
+
+        let mut touched = [0u16; SPARSE_MULTI_BLOCK_TOUCHED_CAP];
+        let mut n_touched = 0usize;
+        let mut overflowed = !use_touched_mode;
+        let mut any_hit = false;
+
+        if (hi - lo).saturating_mul(16) < blk_indices.len() {
+            let mut cursor = 0usize;
+            for p in lo..hi {
+                let sp_row = row_indices[p];
+                if p > lo && sp_row <= row_indices[p - 1] {
+                    return Err(ArborError::InvalidData {
+                        context,
+                        reason: format!(
+                            "sparse row_indices are not strictly ascending at entry {p}: {} followed by {sp_row}",
+                            row_indices[p - 1]
+                        ),
+                    });
+                }
+                if (sp_row as usize) >= num_rows {
+                    return Err(ArborError::InvalidData {
+                        context,
+                        reason: format!(
+                            "sparse row index {sp_row} at entry {p} out of bounds for num_rows={num_rows}"
+                        ),
+                    });
+                }
+                let pos = cursor + blk_indices[cursor..].partition_point(|&r| r < sp_row);
+                cursor = pos;
+                if cursor < blk_indices.len() && blk_indices[cursor] == sp_row {
+                    let bin = sparse_bins[p].as_usize();
+                    if bin >= nb {
+                        return Err(ArborError::InvalidData {
+                            context,
+                            reason: format!(
+                                "sparse bin {bin} at entry {p} out of bounds for num_bins={num_bins}"
+                            ),
+                        });
+                    }
+                    if bin == mfb {
+                        return Err(ArborError::InvalidData {
+                            context,
+                            reason: format!(
+                                "sparse entry {p} (row {sp_row}) explicitly stores omitted most_freq_bin={most_freq_bin}"
+                            ),
+                        });
+                    }
+                    if !overflowed && tmp_counts[bin] == 0 {
+                        if n_touched < SPARSE_MULTI_BLOCK_TOUCHED_CAP {
+                            touched[n_touched] = bin as u16;
+                            n_touched += 1;
+                        } else {
+                            overflowed = true;
+                        }
+                    }
+                    any_hit = true;
+                    while cursor < blk_indices.len() && blk_indices[cursor] == sp_row {
+                        tmp_bins[bin].accumulate(blk_grads[cursor]);
+                        tmp_counts[bin] += 1;
+                        cursor += 1;
+                    }
+                }
+            }
+        } else {
+            let mut i = 0usize;
+            let mut p = lo;
+            while i < blk_indices.len() && p < hi {
+                let rid = blk_indices[i];
+                if i > 0 && rid < blk_indices[i - 1] {
+                    return Err(ArborError::InvalidData {
+                        context,
+                        reason: format!(
+                            "indices_known_sorted=Some(true) violated at position {i}: {} followed by {rid}",
+                            blk_indices[i - 1]
+                        ),
+                    });
+                }
+                if (rid as usize) >= num_rows {
+                    return Err(oob_row_error(context, rid, num_rows));
+                }
+                let sp_row = row_indices[p];
+                if p > lo && sp_row <= row_indices[p - 1] {
+                    return Err(ArborError::InvalidData {
+                        context,
+                        reason: format!(
+                            "sparse row_indices are not strictly ascending at entry {p}: {} followed by {sp_row}",
+                            row_indices[p - 1]
+                        ),
+                    });
+                }
+                if (sp_row as usize) >= num_rows {
+                    return Err(ArborError::InvalidData {
+                        context,
+                        reason: format!(
+                            "sparse row index {sp_row} at entry {p} out of bounds for num_rows={num_rows}"
+                        ),
+                    });
+                }
+                if rid < sp_row {
+                    i += 1;
+                } else if rid > sp_row {
+                    p += 1;
+                } else {
+                    let bin = sparse_bins[p].as_usize();
+                    if bin >= nb {
+                        return Err(ArborError::InvalidData {
+                            context,
+                            reason: format!(
+                                "sparse bin {bin} at entry {p} out of bounds for num_bins={num_bins}"
+                            ),
+                        });
+                    }
+                    if bin == mfb {
+                        return Err(ArborError::InvalidData {
+                            context,
+                            reason: format!(
+                                "sparse entry {p} (row {sp_row}) explicitly stores omitted most_freq_bin={most_freq_bin}"
+                            ),
+                        });
+                    }
+                    if !overflowed && tmp_counts[bin] == 0 {
+                        if n_touched < SPARSE_MULTI_BLOCK_TOUCHED_CAP {
+                            touched[n_touched] = bin as u16;
+                            n_touched += 1;
+                        } else {
+                            overflowed = true;
+                        }
+                    }
+                    any_hit = true;
+                    tmp_bins[bin].accumulate(blk_grads[i]);
+                    tmp_counts[bin] += 1;
+                    i += 1;
+                    if i == blk_indices.len() || blk_indices[i] != sp_row {
+                        p += 1;
+                    }
+                }
+            }
+            while p < hi {
+                let sp_row = row_indices[p];
+                if p > lo && sp_row <= row_indices[p - 1] {
+                    return Err(ArborError::InvalidData {
+                        context,
+                        reason: format!(
+                            "sparse row_indices are not strictly ascending at entry {p}: {} followed by {sp_row}",
+                            row_indices[p - 1]
+                        ),
+                    });
+                }
+                p += 1;
+            }
+        }
+
+        if !any_hit {
+            // `tmp_bins`/`tmp_counts` remain cleanly zeroed; O(1) mfb update!
+            add_empty_block_mfb_to_out(
+                context,
+                mfb,
+                block_count,
+                bt,
+                out_hist,
+                out_counts,
+                || {
+                    let mut sum = HistBin::zero();
+                    for &gh in blk_grads {
+                        sum.accumulate(gh);
+                    }
+                    Ok(sum)
+                },
+            )?;
+        } else if !overflowed {
+            flush_sparse_touched_block(
+                context,
+                mfb,
+                block_count,
+                bt,
+                &mut touched[..n_touched],
+                &mut tmp_bins[..nb],
+                &mut tmp_counts[..nb],
+                &mut out_hist[..nb],
+                &mut out_counts[..nb],
+                || {
+                    let mut mfb_hist = HistBin::zero();
+                    let mut sp = lo;
+                    for (&rid, &gh) in blk_indices.iter().zip(blk_grads.iter()) {
+                        while sp < hi && row_indices[sp] < rid {
+                            sp += 1;
+                        }
+                        if sp >= hi || row_indices[sp] != rid {
+                            mfb_hist.accumulate(gh);
+                        }
+                    }
+                    Ok(mfb_hist)
+                },
+            )?;
+        } else {
+            reconstruct_most_freq_bin_from_hist(
+                context,
+                &mut tmp_bins[..nb],
+                &mut tmp_counts[..nb],
+                num_bins,
+                most_freq_bin,
+                block_count,
+                bt,
+                || {
+                    let mut mfb_hist = HistBin::zero();
+                    let mut sp = lo;
+                    for (&rid, &gh) in blk_indices.iter().zip(blk_grads.iter()) {
+                        while sp < hi && row_indices[sp] < rid {
+                            sp += 1;
+                        }
+                        if sp >= hi || row_indices[sp] != rid {
+                            mfb_hist.accumulate(gh);
+                        }
+                    }
+                    Ok(mfb_hist)
+                },
+            )?;
+            merge_histograms(
+                &mut out_hist[..nb],
+                &mut out_counts[..nb],
+                &tmp_bins[..nb],
+                &tmp_counts[..nb],
+                KernelBackend::Auto,
+            )?;
+            tmp_zeroed = false;
+        }
+    }
+
+    Ok(())
+}
+
+/// Deterministic multi-block contiguous column histogram builder (`(((0 + H_0) + H_1) + ...)`),
+/// providing `O(log nnz)` whole-leaf empty-sparse skip, `O(1)` per-block empty-sparse skip, and
+/// stack touched-bin sparse merging (`0` heap allocations, `0`-ULP identical to calling
+/// [`build_column_histogram_det_block_contiguous`] + [`merge_histograms`] per block).
+#[allow(clippy::too_many_arguments)]
+pub fn build_column_histogram_det_multi_block_contiguous(
+    column: &FeatureColumn,
+    meta: &FeatureColumnMeta,
+    row_range: Range<usize>,
+    grads: &[GradHess],
+    block_totals: &[HistBin],
+    b_row: usize,
+    tmp_bins: &mut [HistBin],
+    tmp_counts: &mut [u32],
+    out_hist: &mut [HistBin],
+    out_counts: &mut [u32],
+) -> Result<()> {
+    const CTX: &str = "build_column_histogram_det_multi_block_contiguous";
+    meta.validate()?;
+    if b_row == 0 {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: "b_row must be >= 1, got 0".to_string(),
+        });
+    }
+    let leaf_rows = row_range.len();
+    if grads.len() != leaf_rows {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: leaf_rows,
+            actual: grads.len(),
+        });
+    }
+    let expected_blocks = if leaf_rows == 0 {
+        0
+    } else {
+        leaf_rows.div_ceil(b_row)
+    };
+    if block_totals.len() != expected_blocks {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: expected_blocks,
+            actual: block_totals.len(),
+        });
+    }
+
+    let nb = usize::from(meta.num_bins);
+    if !meta.is_trivial {
+        if out_hist.len() < nb {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: nb,
+                actual: out_hist.len(),
+            });
+        }
+        if out_counts.len() < nb {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: nb,
+                actual: out_counts.len(),
+            });
+        }
+        if tmp_bins.len() < nb {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: nb,
+                actual: tmp_bins.len(),
+            });
+        }
+        if tmp_counts.len() < nb {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: nb,
+                actual: tmp_counts.len(),
+            });
+        }
+    }
+
+    match column {
+        FeatureColumn::SparseU8 {
+            num_rows,
+            row_indices,
+            bins,
+            most_freq_bin,
+        } => {
+            if meta.num_bins > 256 {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "num_bins for SparseU8 must be <= 256, got {}",
+                        meta.num_bins
+                    ),
+                });
+            }
+            if u16::from(*most_freq_bin) != meta.most_freq_bin {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "SparseU8 most_freq_bin ({most_freq_bin}) != meta.most_freq_bin ({})",
+                        meta.most_freq_bin
+                    ),
+                });
+            }
+            sparse_det_multi_block_contiguous_impl(
+                CTX,
+                *num_rows,
+                row_indices.as_slice(),
+                bins.as_slice(),
+                meta.most_freq_bin,
+                meta.num_bins,
+                row_range,
+                grads,
+                block_totals,
+                b_row,
+                tmp_bins,
+                tmp_counts,
+                out_hist,
+                out_counts,
+            )
+        }
+        FeatureColumn::SparseU16 {
+            num_rows,
+            row_indices,
+            bins,
+            most_freq_bin,
+        } => {
+            if *most_freq_bin != meta.most_freq_bin {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "SparseU16 most_freq_bin ({most_freq_bin}) != meta.most_freq_bin ({})",
+                        meta.most_freq_bin
+                    ),
+                });
+            }
+            sparse_det_multi_block_contiguous_impl(
+                CTX,
+                *num_rows,
+                row_indices.as_slice(),
+                bins.as_slice(),
+                meta.most_freq_bin,
+                meta.num_bins,
+                row_range,
+                grads,
+                block_totals,
+                b_row,
+                tmp_bins,
+                tmp_counts,
+                out_hist,
+                out_counts,
+            )
+        }
+        _ => {
+            let eff_nb = if meta.is_trivial {
+                out_hist.len().min(out_counts.len()).min(1)
+            } else {
+                nb
+            };
+            out_hist[..eff_nb].fill(HistBin::zero());
+            out_counts[..eff_nb].fill(0);
+            for (b, &bt) in block_totals.iter().enumerate() {
+                let b_start = b * b_row;
+                let b_end = (b_start + b_row).min(leaf_rows);
+                build_column_histogram_det_block_contiguous(
+                    column,
+                    meta,
+                    (row_range.start + b_start)..(row_range.start + b_end),
+                    &grads[b_start..b_end],
+                    bt,
+                    &mut tmp_bins[..eff_nb],
+                    &mut tmp_counts[..eff_nb],
+                )?;
+                merge_histograms(
+                    &mut out_hist[..eff_nb],
+                    &mut out_counts[..eff_nb],
+                    &tmp_bins[..eff_nb],
+                    &tmp_counts[..eff_nb],
+                    KernelBackend::Auto,
+                )?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Deterministic multi-block indexed column histogram builder (`(((0 + H_0) + H_1) + ...)`),
+/// providing `O(log nnz)` whole-leaf empty-sparse skip, `O(1)` per-block empty-sparse skip, and
+/// stack touched-bin sparse merging (`0` heap allocations, `0`-ULP identical to calling
+/// [`build_column_histogram_det_block_indexed`] + [`merge_histograms`] per block).
+#[allow(clippy::too_many_arguments)]
+pub fn build_column_histogram_det_multi_block_indexed(
+    column: &FeatureColumn,
+    meta: &FeatureColumnMeta,
+    indices: &[u32],
+    ordered_grads: &[GradHess],
+    indices_known_sorted: Option<bool>,
+    block_totals: &[HistBin],
+    b_row: usize,
+    tmp_bins: &mut [HistBin],
+    tmp_counts: &mut [u32],
+    out_hist: &mut [HistBin],
+    out_counts: &mut [u32],
+) -> Result<()> {
+    const CTX: &str = "build_column_histogram_det_multi_block_indexed";
+    meta.validate()?;
+    if b_row == 0 {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: "b_row must be >= 1, got 0".to_string(),
+        });
+    }
+    let leaf_rows = indices.len();
+    if ordered_grads.len() != leaf_rows {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: leaf_rows,
+            actual: ordered_grads.len(),
+        });
+    }
+    let expected_blocks = if leaf_rows == 0 {
+        0
+    } else {
+        leaf_rows.div_ceil(b_row)
+    };
+    if block_totals.len() != expected_blocks {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: expected_blocks,
+            actual: block_totals.len(),
+        });
+    }
+
+    let nb = usize::from(meta.num_bins);
+    if !meta.is_trivial {
+        if out_hist.len() < nb {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: nb,
+                actual: out_hist.len(),
+            });
+        }
+        if out_counts.len() < nb {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: nb,
+                actual: out_counts.len(),
+            });
+        }
+        if tmp_bins.len() < nb {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: nb,
+                actual: tmp_bins.len(),
+            });
+        }
+        if tmp_counts.len() < nb {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: nb,
+                actual: tmp_counts.len(),
+            });
+        }
+    }
+
+    match column {
+        FeatureColumn::SparseU8 {
+            num_rows,
+            row_indices,
+            bins,
+            most_freq_bin,
+        } => {
+            if meta.num_bins > 256 {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "num_bins for SparseU8 must be <= 256, got {}",
+                        meta.num_bins
+                    ),
+                });
+            }
+            if u16::from(*most_freq_bin) != meta.most_freq_bin {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "SparseU8 most_freq_bin ({most_freq_bin}) != meta.most_freq_bin ({})",
+                        meta.most_freq_bin
+                    ),
+                });
+            }
+            sparse_det_multi_block_indexed_impl(
+                CTX,
+                *num_rows,
+                row_indices.as_slice(),
+                bins.as_slice(),
+                meta.most_freq_bin,
+                meta.num_bins,
+                indices,
+                ordered_grads,
+                indices_known_sorted,
+                block_totals,
+                b_row,
+                tmp_bins,
+                tmp_counts,
+                out_hist,
+                out_counts,
+            )
+        }
+        FeatureColumn::SparseU16 {
+            num_rows,
+            row_indices,
+            bins,
+            most_freq_bin,
+        } => {
+            if *most_freq_bin != meta.most_freq_bin {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "SparseU16 most_freq_bin ({most_freq_bin}) != meta.most_freq_bin ({})",
+                        meta.most_freq_bin
+                    ),
+                });
+            }
+            sparse_det_multi_block_indexed_impl(
+                CTX,
+                *num_rows,
+                row_indices.as_slice(),
+                bins.as_slice(),
+                meta.most_freq_bin,
+                meta.num_bins,
+                indices,
+                ordered_grads,
+                indices_known_sorted,
+                block_totals,
+                b_row,
+                tmp_bins,
+                tmp_counts,
+                out_hist,
+                out_counts,
+            )
+        }
+        _ => {
+            let eff_nb = if meta.is_trivial {
+                out_hist.len().min(out_counts.len()).min(1)
+            } else {
+                nb
+            };
+            out_hist[..eff_nb].fill(HistBin::zero());
+            out_counts[..eff_nb].fill(0);
+            for (b, &bt) in block_totals.iter().enumerate() {
+                let b_start = b * b_row;
+                let b_end = (b_start + b_row).min(leaf_rows);
+                build_column_histogram_det_block_indexed(
+                    column,
+                    meta,
+                    &indices[b_start..b_end],
+                    &ordered_grads[b_start..b_end],
+                    indices_known_sorted,
+                    bt,
+                    &mut tmp_bins[..eff_nb],
+                    &mut tmp_counts[..eff_nb],
+                )?;
+                merge_histograms(
+                    &mut out_hist[..eff_nb],
+                    &mut out_counts[..eff_nb],
+                    &tmp_bins[..eff_nb],
+                    &tmp_counts[..eff_nb],
+                    KernelBackend::Auto,
+                )?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Dispatches contiguous `BundledColumn::DenseU8` scatter to the AVX2 kernel when `resolved` is
+/// [`KernelBackend::Avx2`] on `x86_64`. Returns `Ok(true)` if executed, `Ok(false)` otherwise.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_build_bundle_hist_dense_u8_contiguous_avx2(
+    resolved: KernelBackend,
+    context: &'static str,
+    bins: &[u8],
+    grads: &[GradHess],
+    total_bins: u16,
+    lut: &[u32],
+    deterministic_1buf: bool,
+    group_bins: &mut [HistBin],
+    group_counts: &mut [u32],
+) -> Result<bool> {
+    #[cfg(target_arch = "x86_64")]
+    if resolved == KernelBackend::Avx2 {
+        super::simd_x86::build_bundle_hist_dense_u8_contiguous_avx2(
+            context,
+            bins,
+            grads,
+            total_bins,
+            lut,
+            deterministic_1buf,
+            group_bins,
+            group_counts,
+        )?;
+        return Ok(true);
+    }
+    let _ = (
+        resolved,
+        context,
+        bins,
+        grads,
+        total_bins,
+        lut,
+        deterministic_1buf,
+        group_bins,
+        group_counts,
+    );
+    Ok(false)
+}
+
+/// Dispatches contiguous `BundledColumn::DenseU16` scatter to the AVX2 kernel when `resolved` is
+/// [`KernelBackend::Avx2`] on `x86_64`. Returns `Ok(true)` if executed, `Ok(false)` otherwise.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_build_bundle_hist_dense_u16_contiguous_avx2(
+    resolved: KernelBackend,
+    context: &'static str,
+    bins: &[u16],
+    grads: &[GradHess],
+    total_bins: u16,
+    lut: &[u32],
+    group_bins: &mut [HistBin],
+    group_counts: &mut [u32],
+) -> Result<bool> {
+    #[cfg(target_arch = "x86_64")]
+    if resolved == KernelBackend::Avx2 {
+        super::simd_x86::build_bundle_hist_dense_u16_contiguous_avx2(
+            context,
+            bins,
+            grads,
+            total_bins,
+            lut,
+            group_bins,
+            group_counts,
+        )?;
+        return Ok(true);
+    }
+    let _ = (
+        resolved,
+        context,
+        bins,
+        grads,
+        total_bins,
+        lut,
+        group_bins,
+        group_counts,
+    );
+    Ok(false)
+}
+
+/// Dispatches indexed `BundledColumn::DenseU8` scatter to the AVX2 kernel when `resolved` is
+/// [`KernelBackend::Avx2`] on `x86_64`. Returns `Ok(true)` if executed, `Ok(false)` otherwise.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_build_bundle_hist_dense_u8_indexed_avx2(
+    resolved: KernelBackend,
+    context: &'static str,
+    bins: &[u8],
+    indices: &[u32],
+    ordered_grads: &[GradHess],
+    total_bins: u16,
+    lut: &[u32],
+    deterministic_1buf: bool,
+    group_bins: &mut [HistBin],
+    group_counts: &mut [u32],
+) -> Result<bool> {
+    #[cfg(target_arch = "x86_64")]
+    if resolved == KernelBackend::Avx2 {
+        super::simd_x86::build_bundle_hist_dense_u8_indexed_avx2(
+            context,
+            bins,
+            indices,
+            ordered_grads,
+            total_bins,
+            lut,
+            deterministic_1buf,
+            group_bins,
+            group_counts,
+        )?;
+        return Ok(true);
+    }
+    let _ = (
+        resolved,
+        context,
+        bins,
+        indices,
+        ordered_grads,
+        total_bins,
+        lut,
+        deterministic_1buf,
+        group_bins,
+        group_counts,
+    );
+    Ok(false)
+}
+
+/// Dispatches indexed `BundledColumn::DenseU16` scatter to the AVX2 kernel when `resolved` is
+/// [`KernelBackend::Avx2`] on `x86_64`. Returns `Ok(true)` if executed, `Ok(false)` otherwise.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_build_bundle_hist_dense_u16_indexed_avx2(
+    resolved: KernelBackend,
+    context: &'static str,
+    bins: &[u16],
+    indices: &[u32],
+    ordered_grads: &[GradHess],
+    total_bins: u16,
+    lut: &[u32],
+    group_bins: &mut [HistBin],
+    group_counts: &mut [u32],
+) -> Result<bool> {
+    #[cfg(target_arch = "x86_64")]
+    if resolved == KernelBackend::Avx2 {
+        super::simd_x86::build_bundle_hist_dense_u16_indexed_avx2(
+            context,
+            bins,
+            indices,
+            ordered_grads,
+            total_bins,
+            lut,
+            group_bins,
+            group_counts,
+        )?;
+        return Ok(true);
+    }
+    let _ = (
+        resolved,
+        context,
+        bins,
+        indices,
+        ordered_grads,
+        total_bins,
+        lut,
+        group_bins,
+        group_counts,
+    );
+    Ok(false)
 }
 
 /// Safe scalar histogram merge (`dst_hist[i] += src_hist[i]`, `dst_counts[i] += src_counts[i]`).
@@ -6169,5 +7593,944 @@ mod tests {
         .unwrap();
         assert_eq!(c_sp, c_dn);
         assert_hist_bit_exact(&h_sp, &h_dn, "det_block unsorted indexed cancellation");
+    }
+
+    // M6-T13: `subtract_histograms` fast squared cancellation guard vs `sqrt()` oracle boolean
+    // equivalence and `0`-ULP `Scalar == Avx2` parity across all edge cases, ±1-ULP boundaries,
+    // all-empty 8-bin blocks, and mixed empty-bin ghost zeroing.
+    #[test]
+    fn m6_t13_subtract_fast_squared_guard_oracle_equivalence_and_avx2_parity() {
+        let avx2_ok = is_avx2_available();
+
+        // 1. Exhaustive boolean identity: `check_bin_cancellation == check_bin_cancellation_exact`.
+        let dh_values: &[f64] = if cfg!(miri) {
+            &[
+                -1.0,
+                -0.0,
+                0.0,
+                f64::from_bits(1),
+                f64::MIN_POSITIVE,
+                1e-20,
+                0.25,
+                25.0,
+                1e200,
+                f64::MAX,
+                f64::INFINITY,
+                f64::NAN,
+            ]
+        } else {
+            &[
+                f64::NEG_INFINITY,
+                -1.0,
+                -f64::MIN_POSITIVE,
+                -0.0,
+                0.0,
+                f64::from_bits(1),
+                f64::MIN_POSITIVE * 0.5,
+                f64::MIN_POSITIVE,
+                1e-300,
+                1e-100,
+                1e-20,
+                1e-6,
+                0.25,
+                1.0,
+                25.0,
+                1e12,
+                1e100,
+                1e200,
+                1e300,
+                f64::MAX,
+                f64::INFINITY,
+                f64::NAN,
+            ]
+        };
+
+        for &dh in dh_values {
+            let sq_thresh = if dh.is_finite() && dh >= 0.0 {
+                CANCELLATION_RATIO_LIMIT * dh.sqrt()
+            } else {
+                1.0
+            };
+            let mut mg_candidates = vec![
+                0.0,
+                1e-300,
+                1e-10,
+                1.0,
+                100.0,
+                CANCELLATION_MG_SQ_LIMIT,
+                CANCELLATION_MG_SQ_LIMIT.next_up(),
+                1e200,
+                f64::MAX,
+                f64::INFINITY,
+                f64::NAN,
+            ];
+            if sq_thresh.is_finite() && sq_thresh > 0.0 {
+                mg_candidates.extend_from_slice(&[
+                    (sq_thresh * 0.999_999_99),
+                    sq_thresh.next_down().next_down(),
+                    sq_thresh.next_down(),
+                    sq_thresh,
+                    sq_thresh.next_up(),
+                    sq_thresh.next_up().next_up(),
+                    (sq_thresh * 1.000_000_01),
+                ]);
+            }
+
+            let ph_candidates: [f64; 5] = if dh.is_finite() && dh >= 0.0 {
+                let lim = CANCELLATION_RATIO_LIMIT * dh;
+                [0.0, dh, lim.next_down(), lim, lim.next_up()]
+            } else {
+                [0.0, 1.0, -1.0, f64::INFINITY, f64::NAN]
+            };
+
+            for &ph in &ph_candidates {
+                let sh = ph - dh;
+                for &mg in &mg_candidates {
+                    let dg_cases: [f64; 4] = if mg.is_finite() {
+                        let dg_lim = mg / CANCELLATION_RATIO_LIMIT;
+                        [0.0, dg_lim.next_down(), dg_lim, dg_lim.next_up()]
+                    } else {
+                        [0.0, 1.0, f64::INFINITY, f64::NAN]
+                    };
+                    for dg in dg_cases {
+                        let p = HistBin {
+                            sum_grad: mg,
+                            sum_hess: ph,
+                        };
+                        let s = HistBin {
+                            sum_grad: mg - dg,
+                            sum_hess: sh,
+                        };
+                        let d = HistBin {
+                            sum_grad: dg,
+                            sum_hess: dh,
+                        };
+                        assert_eq!(
+                            check_bin_cancellation(p, s, d),
+                            check_bin_cancellation_exact(p, s, d),
+                            "guard mismatch: p={p:?} s={s:?} d={d:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. End-to-end `Scalar == Avx2` parity across all-empty 8-bin blocks, ghost values,
+        //    borderline ±1-ULP triggers placed at every lane `0..8` & tail, and unaligned lengths.
+        let lengths: &[usize] = if cfg!(miri) {
+            &[0, 1, 7, 8, 9, 17]
+        } else {
+            &[0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 23, 24, 31, 64]
+        };
+        let mut rng = Xoshiro256PlusPlus::from_seed(0x0613_C4CE);
+
+        for &len in lengths {
+            // (a) All-empty blocks (`pc == bc`) containing adversarial non-zero ghost floats + NaN.
+            let mut ph_empty = vec![
+                HistBin {
+                    sum_grad: 1e-13,
+                    sum_hess: -1e-13,
+                };
+                len
+            ];
+            let mut bh_empty = vec![
+                HistBin {
+                    sum_grad: -1e-13,
+                    sum_hess: 1e-13,
+                };
+                len
+            ];
+            if len > 0 {
+                ph_empty[0] = HistBin {
+                    sum_grad: f64::NAN,
+                    sum_hess: f64::INFINITY,
+                };
+                bh_empty[len - 1] = HistBin {
+                    sum_grad: -0.0,
+                    sum_hess: f64::NEG_INFINITY,
+                };
+            }
+            let pc_empty = vec![7u32; len];
+            let bc_empty = vec![7u32; len];
+
+            let mut dh_sc = vec![
+                HistBin {
+                    sum_grad: 42.0,
+                    sum_hess: 42.0,
+                };
+                len
+            ];
+            let mut dc_sc = vec![99u32; len];
+            let st_sc = subtract_histograms(
+                &ph_empty,
+                &pc_empty,
+                &bh_empty,
+                &bc_empty,
+                &mut dh_sc,
+                &mut dc_sc,
+                KernelBackend::Scalar,
+            )
+            .unwrap();
+            assert_eq!(st_sc, SubtractionStatus::Exact);
+            assert!(dc_sc.iter().all(|&c| c == 0));
+            for bin in &dh_sc {
+                assert_eq!(bin.sum_grad.to_bits(), 0.0_f64.to_bits());
+                assert_eq!(bin.sum_hess.to_bits(), 0.0_f64.to_bits());
+            }
+
+            if avx2_ok {
+                let mut dh_ax = vec![
+                    HistBin {
+                        sum_grad: -42.0,
+                        sum_hess: -42.0,
+                    };
+                    len
+                ];
+                let mut dc_ax = vec![88u32; len];
+                let st_ax = subtract_histograms(
+                    &ph_empty,
+                    &pc_empty,
+                    &bh_empty,
+                    &bc_empty,
+                    &mut dh_ax,
+                    &mut dc_ax,
+                    KernelBackend::Avx2,
+                )
+                .unwrap();
+                assert_eq!(st_ax, st_sc);
+                assert_eq!(dc_ax, dc_sc);
+                assert_hist_bit_exact(&dh_sc, &dh_ax, &format!("empty-block oop len={len}"));
+
+                let mut ip_h = ph_empty.clone();
+                let mut ip_c = pc_empty.clone();
+                let st_ip = subtract_histograms_in_place(
+                    &mut ip_h,
+                    &mut ip_c,
+                    &bh_empty,
+                    &bc_empty,
+                    KernelBackend::Avx2,
+                )
+                .unwrap();
+                assert_eq!(st_ip, st_sc);
+                assert_eq!(ip_c, dc_sc);
+                assert_hist_bit_exact(&dh_sc, &ip_h, &format!("empty-block ip len={len}"));
+            }
+
+            // (b) Mixed empty/non-empty + exact ±1-ULP borderline trigger planted at every lane.
+            if len == 0 {
+                continue;
+            }
+            let base_dh = 25.0_f64;
+            let exact_lim = CANCELLATION_RATIO_LIMIT * base_dh.sqrt(); // 2^20 * 5 = 5_242_880.0
+            let plant_positions: Vec<usize> = if cfg!(miri) {
+                vec![0, len / 2, len - 1]
+            } else {
+                (0..len.min(9)).chain(core::iter::once(len - 1)).collect()
+            };
+
+            for &plant_pos in &plant_positions {
+                for (label, mg_val, expect_cancel) in [
+                    ("just_below_R_sqrt_dh", exact_lim.next_down(), false),
+                    ("exact_R_sqrt_dh", exact_lim, false),
+                    ("just_above_R_sqrt_dh", exact_lim.next_up(), true),
+                    ("subnormal_dh_safe", 1e-160, false),
+                    ("subnormal_dh_cancel", 1.0, true),
+                ] {
+                    let mut ph = Vec::with_capacity(len);
+                    let mut bh = Vec::with_capacity(len);
+                    let mut pc = Vec::with_capacity(len);
+                    let mut bc = Vec::with_capacity(len);
+                    for i in 0..len {
+                        if i == plant_pos {
+                            let use_subnormal = label.starts_with("subnormal");
+                            let dh_i = if use_subnormal {
+                                f64::from_bits(16)
+                            } else {
+                                base_dh
+                            };
+                            ph.push(HistBin {
+                                sum_grad: mg_val,
+                                sum_hess: dh_i * 2.0,
+                            });
+                            bh.push(HistBin {
+                                sum_grad: mg_val,
+                                sum_hess: dh_i,
+                            });
+                            pc.push(10);
+                            bc.push(5);
+                        } else if i % 3 == 0 {
+                            // Empty result bin with non-zero ghost floats.
+                            ph.push(HistBin {
+                                sum_grad: 3.0 + 1e-12,
+                                sum_hess: 9.0 - 1e-12,
+                            });
+                            bh.push(HistBin {
+                                sum_grad: 3.0,
+                                sum_hess: 9.0,
+                            });
+                            pc.push(4);
+                            bc.push(4);
+                        } else {
+                            let sg = (rng.next_f64() - 0.5) * 20.0;
+                            let sh = 1.0 + rng.next_f64() * 5.0;
+                            let rg = (rng.next_f64() - 0.5) * 20.0;
+                            let rh = 1.0 + rng.next_f64() * 5.0;
+                            ph.push(HistBin {
+                                sum_grad: sg + rg,
+                                sum_hess: sh + rh,
+                            });
+                            bh.push(HistBin {
+                                sum_grad: sg,
+                                sum_hess: sh,
+                            });
+                            pc.push(20);
+                            bc.push(10);
+                        }
+                    }
+
+                    let mut dh_s = vec![HistBin::zero(); len];
+                    let mut dc_s = vec![0u32; len];
+                    let st_s = subtract_histograms(
+                        &ph,
+                        &pc,
+                        &bh,
+                        &bc,
+                        &mut dh_s,
+                        &mut dc_s,
+                        KernelBackend::Scalar,
+                    )
+                    .unwrap();
+                    let expected_st = if expect_cancel {
+                        SubtractionStatus::NeedsRecompute
+                    } else {
+                        SubtractionStatus::Exact
+                    };
+                    assert_eq!(
+                        st_s, expected_st,
+                        "scalar status mismatch: {label} len={len} pos={plant_pos}"
+                    );
+
+                    if avx2_ok {
+                        let mut dh_a = vec![HistBin::zero(); len];
+                        let mut dc_a = vec![0u32; len];
+                        let st_a = subtract_histograms(
+                            &ph,
+                            &pc,
+                            &bh,
+                            &bc,
+                            &mut dh_a,
+                            &mut dc_a,
+                            KernelBackend::Avx2,
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            st_a, st_s,
+                            "avx2 oop status mismatch: {label} len={len} pos={plant_pos}"
+                        );
+                        assert_eq!(dc_a, dc_s);
+                        assert_hist_bit_exact(
+                            &dh_s,
+                            &dh_a,
+                            &format!("m6_t13 oop {label} len={len} pos={plant_pos}"),
+                        );
+
+                        let mut ip_h = ph.clone();
+                        let mut ip_c = pc.clone();
+                        let st_ip = subtract_histograms_in_place(
+                            &mut ip_h,
+                            &mut ip_c,
+                            &bh,
+                            &bc,
+                            KernelBackend::Avx2,
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            st_ip, st_s,
+                            "avx2 ip status mismatch: {label} len={len} pos={plant_pos}"
+                        );
+                        assert_eq!(ip_c, dc_s);
+                        assert_hist_bit_exact(
+                            &dh_s,
+                            &ip_h,
+                            &format!("m6_t13 ip {label} len={len} pos={plant_pos}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // M6-T14: Zero-GPR `GradHess` loads (`_mm_loadl_epi64` / `_mm256_cvtps_pd`) and cleaned
+    // `DenseU16 (>512)` indexed kernel parity (`0`-ULP `Scalar == Avx2`) across unaligned tail
+    // lengths, extreme float values, and all bin regimes.
+    #[test]
+    fn m6_t14_zero_gpr_grad_hess_loads_and_large_dense_u16_indexed_parity() {
+        if !is_avx2_available() {
+            return;
+        }
+
+        let extreme_pool: [GradHess; 10] = [
+            GradHess::new(0.0, 0.0),
+            GradHess::new(-0.0, f32::MIN_POSITIVE),
+            GradHess::new(f32::from_bits(1), f32::from_bits(3)), // subnormal
+            GradHess::new(-f32::from_bits(7), f32::MIN_POSITIVE * 0.5),
+            GradHess::new(1e-30, 1e-20),
+            GradHess::new(-1e-30, 1.0),
+            GradHess::new(1e20, 1e15),
+            GradHess::new(-1e20, 1e15),
+            GradHess::new(f32::MAX / 16.0, f32::MAX / 32.0),
+            GradHess::new(-f32::MAX / 16.0, 0.125),
+        ];
+
+        let build_extreme_grads = |n: usize, seed: u64| -> Vec<GradHess> {
+            let mut rng = Xoshiro256PlusPlus::from_seed(seed);
+            (0..n)
+                .map(|i| {
+                    if i % 5 == 0 || i + 4 >= n {
+                        extreme_pool[i % extreme_pool.len()]
+                    } else {
+                        GradHess::new((rng.next_f32() - 0.5) * 100.0, rng.next_f32() * 10.0 + 1e-5)
+                    }
+                })
+                .collect()
+        };
+
+        // 1. DenseU4 & DenseU8 unaligned tail lengths (including last-element 8B `_mm_loadl_epi64`
+        //    and 16B `_mm_loadu_ps` Miri provenance checks).
+        let tail_lens: &[usize] = if cfg!(miri) {
+            &[0, 1, 2, 3, 4, 5, 7, 15, 31, 65]
+        } else {
+            &[
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 15, 16, 17, 31, 64, 65, 259, 1031,
+            ]
+        };
+
+        for &n in tail_lens {
+            let grads = build_extreme_grads(n, 0x0614_0000 ^ (n as u64));
+            let u8_bins: Vec<u8> = (0..n).map(|i| ((i * 29 + 7) % 64) as u8).collect();
+            let idx: Vec<u32> = (0..n as u32)
+                .map(|i| {
+                    if n == 0 {
+                        0
+                    } else {
+                        (i.wrapping_mul(17) + 3) % (n as u32)
+                    }
+                })
+                .collect();
+
+            // DenseU8 contiguous & indexed (num_bins = 64 and 256).
+            for &nb in &[64u16, 256u16] {
+                let nb_u = usize::from(nb);
+                let mut hs = vec![HistBin::zero(); nb_u];
+                let mut cs = vec![0u32; nb_u];
+                let mut ha = vec![HistBin::zero(); nb_u];
+                let mut ca = vec![0u32; nb_u];
+
+                build_histogram_dense_u8_contiguous(
+                    &u8_bins,
+                    &grads,
+                    nb,
+                    &mut hs,
+                    &mut cs,
+                    KernelBackend::Scalar,
+                )
+                .unwrap();
+                build_histogram_dense_u8_contiguous(
+                    &u8_bins,
+                    &grads,
+                    nb,
+                    &mut ha,
+                    &mut ca,
+                    KernelBackend::Avx2,
+                )
+                .unwrap();
+                assert_eq!(cs, ca);
+                assert_hist_bit_exact(&hs, &ha, &format!("m6_t14 u8 contig nb={nb} n={n}"));
+
+                build_histogram_dense_u8_indexed(
+                    &u8_bins,
+                    &idx,
+                    &grads,
+                    nb,
+                    &mut hs,
+                    &mut cs,
+                    KernelBackend::Scalar,
+                )
+                .unwrap();
+                build_histogram_dense_u8_indexed(
+                    &u8_bins,
+                    &idx,
+                    &grads,
+                    nb,
+                    &mut ha,
+                    &mut ca,
+                    KernelBackend::Avx2,
+                )
+                .unwrap();
+                assert_eq!(cs, ca);
+                assert_hist_bit_exact(&hs, &ha, &format!("m6_t14 u8 indexed nb={nb} n={n}"));
+            }
+
+            // DenseU4 contiguous (even & odd row_range.start) & indexed.
+            if n > 0 {
+                let packed_len = n.div_ceil(2);
+                let mut packed = vec![0u8; packed_len];
+                for r in 0..n {
+                    let b = ((r * 7 + 3) % 16) as u8;
+                    if (r & 1) == 0 {
+                        packed[r >> 1] |= b;
+                    } else {
+                        packed[r >> 1] |= b << 4;
+                    }
+                }
+                let start = usize::from(n > 3); // exercises odd start when n > 3
+                let mut hs = vec![HistBin::zero(); 16];
+                let mut cs = vec![0u32; 16];
+                let mut ha = vec![HistBin::zero(); 16];
+                let mut ca = vec![0u32; 16];
+                build_histogram_dense_u4_contiguous(
+                    &packed,
+                    n,
+                    start..n,
+                    &grads[start..n],
+                    16,
+                    &mut hs,
+                    &mut cs,
+                    KernelBackend::Scalar,
+                )
+                .unwrap();
+                build_histogram_dense_u4_contiguous(
+                    &packed,
+                    n,
+                    start..n,
+                    &grads[start..n],
+                    16,
+                    &mut ha,
+                    &mut ca,
+                    KernelBackend::Avx2,
+                )
+                .unwrap();
+                assert_eq!(cs, ca);
+                assert_hist_bit_exact(&hs, &ha, &format!("m6_t14 u4 contig n={n}"));
+
+                build_histogram_dense_u4_indexed(
+                    &packed,
+                    n,
+                    &idx,
+                    &grads,
+                    16,
+                    &mut hs,
+                    &mut cs,
+                    KernelBackend::Scalar,
+                )
+                .unwrap();
+                build_histogram_dense_u4_indexed(
+                    &packed,
+                    n,
+                    &idx,
+                    &grads,
+                    16,
+                    &mut ha,
+                    &mut ca,
+                    KernelBackend::Avx2,
+                )
+                .unwrap();
+                assert_eq!(cs, ca);
+                assert_hist_bit_exact(&hs, &ha, &format!("m6_t14 u4 indexed n={n}"));
+            }
+        }
+
+        // 2. DenseU16 across 4-buffer (<=384) and 1-buffer (>384, including 513, 2048, 4096) regimes.
+        let u16_configs: &[(u16, usize)] = if cfg!(miri) {
+            &[(16, 71), (384, 37), (513, 41)]
+        } else {
+            &[
+                (16, 131),
+                (64, 307),
+                (256, 1103),
+                (384, 1603),
+                (513, 1031),
+                (2048, 4103),
+                (4096, 4107),
+            ]
+        };
+        for &(num_bins, n_rows) in u16_configs {
+            let nb = usize::from(num_bins);
+            let bins: Vec<u16> = (0..n_rows).map(|r| ((r * 131 + 17) % nb) as u16).collect();
+            let grads = build_extreme_grads(n_rows, 0x0614_1616 ^ u64::from(num_bins));
+            let idx: Vec<u32> = (0..n_rows as u32)
+                .map(|i| (i.wrapping_mul(31) + 11) % (n_rows as u32))
+                .collect();
+
+            let mut hs = vec![HistBin::zero(); nb];
+            let mut cs = vec![0u32; nb];
+            let mut ha = vec![HistBin::zero(); nb];
+            let mut ca = vec![0u32; nb];
+
+            build_histogram_dense_u16_contiguous(
+                &bins,
+                0..n_rows,
+                &grads,
+                num_bins,
+                &mut hs,
+                &mut cs,
+                KernelBackend::Scalar,
+            )
+            .unwrap();
+            build_histogram_dense_u16_contiguous(
+                &bins,
+                0..n_rows,
+                &grads,
+                num_bins,
+                &mut ha,
+                &mut ca,
+                KernelBackend::Avx2,
+            )
+            .unwrap();
+            assert_eq!(cs, ca);
+            assert_hist_bit_exact(&hs, &ha, &format!("m6_t14 u16 contig nb={num_bins}"));
+
+            build_histogram_dense_u16_indexed(
+                &bins,
+                &idx,
+                &grads,
+                num_bins,
+                &mut hs,
+                &mut cs,
+                KernelBackend::Scalar,
+            )
+            .unwrap();
+            build_histogram_dense_u16_indexed(
+                &bins,
+                &idx,
+                &grads,
+                num_bins,
+                &mut ha,
+                &mut ca,
+                KernelBackend::Avx2,
+            )
+            .unwrap();
+            assert_eq!(cs, ca);
+            assert_hist_bit_exact(&hs, &ha, &format!("m6_t14 u16 indexed nb={num_bins}"));
+        }
+    }
+
+    #[test]
+    fn m6_t15_det_multi_block_column_sparse_parity() {
+        let n_rows = if cfg!(miri) { 120usize } else { 320usize };
+        let b_row = 11usize;
+
+        let grads: Vec<GradHess> = (0..n_rows)
+            .map(|r| {
+                let g = if r == 77 {
+                    1.0e9f32
+                } else if r == 78 {
+                    -1.0e9f32
+                } else {
+                    ((r as f32) * 0.29 - 9.25) * if r % 2 == 0 { 1.0 } else { -1.0 }
+                };
+                let h = ((r % 19) as f32) * 0.04 + 0.01;
+                GradHess::new(g, h)
+            })
+            .collect();
+
+        // Build 5 column cases:
+        // 1) SparseU8 small (nb=24 < 64 -> full-block mode)
+        // 2) SparseU8 touched (nb=128 >= 64 -> touched-bin + overflow blocks)
+        // 3) SparseU16 touched (nb=300 >= 64 -> touched-bin + overflow blocks)
+        // 4) DenseU8 (nb=16)
+        // 5) Trivial (nb=1)
+        let make_sparse_u8 = |nb: u16, mfb: u16| -> (FeatureColumn, FeatureColumnMeta) {
+            let mut rids = AlignedVec::<u32, 64>::try_with_capacity(n_rows).unwrap();
+            let mut bins = AlignedVec::<u8, 64>::try_with_capacity(n_rows).unwrap();
+            for r in 0..n_rows {
+                // Leave [0..20) and [40..60) empty; create sparse hits in [20..40) and
+                // dense >32 distinct bin hits in [60..n_rows) to trigger both touched and overflow!
+                if r < 20 || (40..60).contains(&r) {
+                    continue;
+                }
+                let hit = if r < 40 {
+                    r % 5 == 0
+                } else {
+                    r % 2 == 0 || (70..115).contains(&r)
+                };
+                if hit {
+                    let raw = ((r * 3 + 1) % usize::from(nb - 1)) as u16;
+                    let b = raw + u16::from(raw >= mfb);
+                    rids.try_push(r as u32).unwrap();
+                    bins.try_push(b as u8).unwrap();
+                }
+            }
+            let meta = make_meta(nb, mfb, false);
+            (
+                FeatureColumn::SparseU8 {
+                    num_rows: n_rows,
+                    row_indices: rids,
+                    bins,
+                    most_freq_bin: mfb as u8,
+                },
+                meta,
+            )
+        };
+
+        let make_sparse_u16 = |nb: u16, mfb: u16| -> (FeatureColumn, FeatureColumnMeta) {
+            let mut rids = AlignedVec::<u32, 64>::try_with_capacity(n_rows).unwrap();
+            let mut bins = AlignedVec::<u16, 64>::try_with_capacity(n_rows).unwrap();
+            for r in 0..n_rows {
+                if r < 20 || (40..60).contains(&r) {
+                    continue;
+                }
+                let hit = if r < 40 {
+                    r % 6 == 0
+                } else {
+                    r % 2 == 0 || (70..115).contains(&r)
+                };
+                if hit {
+                    let raw = ((r * 7 + 5) % usize::from(nb - 1)) as u16;
+                    let b = raw + u16::from(raw >= mfb);
+                    rids.try_push(r as u32).unwrap();
+                    bins.try_push(b).unwrap();
+                }
+            }
+            let meta = make_meta(nb, mfb, false);
+            (
+                FeatureColumn::SparseU16 {
+                    num_rows: n_rows,
+                    row_indices: rids,
+                    bins,
+                    most_freq_bin: mfb,
+                },
+                meta,
+            )
+        };
+
+        let mut dense_bins = AlignedVec::<u8, 64>::try_with_capacity(n_rows).unwrap();
+        for r in 0..n_rows {
+            dense_bins.try_push((r % 16) as u8).unwrap();
+        }
+        let dense_col = FeatureColumn::DenseU8 { bins: dense_bins };
+        let dense_meta = make_meta(16, 0, false);
+        let trivial_col = FeatureColumn::Trivial { num_rows: n_rows };
+        let trivial_meta = make_meta(1, 0, true);
+
+        let (sp8_sm, sp8_sm_m) = make_sparse_u8(24, 3);
+        let (sp8_lg, sp8_lg_m) = make_sparse_u8(128, 7);
+        let (sp16, sp16_m) = make_sparse_u16(300, 150);
+
+        let cases: [(&str, &FeatureColumn, &FeatureColumnMeta); 5] = [
+            ("SparseU8_24", &sp8_sm, &sp8_sm_m),
+            ("SparseU8_128", &sp8_lg, &sp8_lg_m),
+            ("SparseU16_300", &sp16, &sp16_m),
+            ("DenseU8_16", &dense_col, &dense_meta),
+            ("Trivial", &trivial_col, &trivial_meta),
+        ];
+
+        // Sorted indices with duplicate bagged rows straddling block boundary `b_row = 11`.
+        let mut dup_sorted: Vec<u32> = Vec::new();
+        for r in 0..n_rows {
+            if r % 2 == 0 || r == 77 || r == 78 {
+                dup_sorted.push(r as u32);
+            }
+            #[allow(clippy::manual_is_multiple_of)]
+            if dup_sorted.len() % b_row == 0 && !dup_sorted.is_empty() {
+                let last = dup_sorted[dup_sorted.len() - 1];
+                dup_sorted.push(last);
+                dup_sorted.push(last);
+            }
+        }
+        let empty_sorted: Vec<u32> = (0..18u32).collect();
+        let unsorted: Vec<u32> = (0..n_rows.min(80))
+            .map(|k| ((k * 19 + 5) % n_rows) as u32)
+            .collect();
+
+        for (label, col, meta) in cases {
+            let nb = usize::from(meta.num_bins);
+
+            // Error checks: b_row == 0 and bad block_totals length.
+            let mut tmp_h = vec![HistBin::zero(); nb];
+            let mut tmp_c = vec![0u32; nb];
+            let mut out_h = vec![HistBin::zero(); nb];
+            let mut out_c = vec![0u32; nb];
+            assert!(
+                build_column_histogram_det_multi_block_contiguous(
+                    col,
+                    meta,
+                    0..5,
+                    &grads[0..5],
+                    &[],
+                    0,
+                    &mut tmp_h,
+                    &mut tmp_c,
+                    &mut out_h,
+                    &mut out_c,
+                )
+                .is_err()
+            );
+            assert!(
+                build_column_histogram_det_multi_block_indexed(
+                    col,
+                    meta,
+                    &[0, 1],
+                    &grads[0..2],
+                    Some(true),
+                    &[],
+                    b_row,
+                    &mut tmp_h,
+                    &mut tmp_c,
+                    &mut out_h,
+                    &mut out_c,
+                )
+                .is_err()
+            );
+
+            // Contiguous multi-block parity: empty leaf, whole-leaf sparse empty, full.
+            for range in [0..0, 0..18, 0..n_rows] {
+                let sub_grads = &grads[range.clone()];
+                let n_blk = if sub_grads.is_empty() {
+                    0
+                } else {
+                    sub_grads.len().div_ceil(b_row)
+                };
+                let block_totals: Vec<HistBin> = (0..n_blk)
+                    .map(|b| {
+                        let s = b * b_row;
+                        let e = (s + b_row).min(sub_grads.len());
+                        let mut tot = HistBin::zero();
+                        for &gh in &sub_grads[s..e] {
+                            tot.accumulate(gh);
+                        }
+                        tot
+                    })
+                    .collect();
+
+                let mut ref_h = vec![HistBin::zero(); nb];
+                let mut ref_c = vec![0u32; nb];
+                let mut ref_tmp_h = vec![HistBin::zero(); nb];
+                let mut ref_tmp_c = vec![0u32; nb];
+                for (b, &bt) in block_totals.iter().enumerate() {
+                    let s = b * b_row;
+                    let e = (s + b_row).min(sub_grads.len());
+                    build_column_histogram_det_block_contiguous(
+                        col,
+                        meta,
+                        (range.start + s)..(range.start + e),
+                        &sub_grads[s..e],
+                        bt,
+                        &mut ref_tmp_h,
+                        &mut ref_tmp_c,
+                    )
+                    .unwrap();
+                    merge_histograms(
+                        &mut ref_h,
+                        &mut ref_c,
+                        &ref_tmp_h,
+                        &ref_tmp_c,
+                        KernelBackend::Scalar,
+                    )
+                    .unwrap();
+                }
+
+                let dirty = HistBin {
+                    sum_grad: -999.0,
+                    sum_hess: 999.0,
+                };
+                let mut got_h = vec![dirty; nb];
+                let mut got_c = vec![999u32; nb];
+                let mut got_tmp_h = vec![dirty; nb];
+                let mut got_tmp_c = vec![888u32; nb];
+                build_column_histogram_det_multi_block_contiguous(
+                    col,
+                    meta,
+                    range.clone(),
+                    sub_grads,
+                    &block_totals,
+                    b_row,
+                    &mut got_tmp_h,
+                    &mut got_tmp_c,
+                    &mut got_h,
+                    &mut got_c,
+                )
+                .unwrap();
+
+                assert_eq!(ref_c, got_c, "{label} contig {range:?} counts");
+                assert_hist_bit_exact(&ref_h, &got_h, &format!("{label} contig {range:?}"));
+            }
+
+            // Indexed multi-block parity: dup_sorted, empty_sorted, unsorted_false, unsorted_auto.
+            for (idx_label, idxs, known_sorted) in [
+                ("dup_sorted", dup_sorted.as_slice(), Some(true)),
+                ("empty_sorted", empty_sorted.as_slice(), Some(true)),
+                ("unsorted_false", unsorted.as_slice(), Some(false)),
+                ("unsorted_auto", unsorted.as_slice(), None),
+            ] {
+                let ord_grads: Vec<GradHess> = idxs.iter().map(|&r| grads[r as usize]).collect();
+                let n_blk = idxs.len().div_ceil(b_row);
+                let block_totals: Vec<HistBin> = (0..n_blk)
+                    .map(|b| {
+                        let s = b * b_row;
+                        let e = (s + b_row).min(idxs.len());
+                        let mut tot = HistBin::zero();
+                        for &gh in &ord_grads[s..e] {
+                            tot.accumulate(gh);
+                        }
+                        tot
+                    })
+                    .collect();
+
+                let mut ref_h = vec![HistBin::zero(); nb];
+                let mut ref_c = vec![0u32; nb];
+                let mut ref_tmp_h = vec![HistBin::zero(); nb];
+                let mut ref_tmp_c = vec![0u32; nb];
+                for (b, &bt) in block_totals.iter().enumerate() {
+                    let s = b * b_row;
+                    let e = (s + b_row).min(idxs.len());
+                    build_column_histogram_det_block_indexed(
+                        col,
+                        meta,
+                        &idxs[s..e],
+                        &ord_grads[s..e],
+                        known_sorted,
+                        bt,
+                        &mut ref_tmp_h,
+                        &mut ref_tmp_c,
+                    )
+                    .unwrap();
+                    merge_histograms(
+                        &mut ref_h,
+                        &mut ref_c,
+                        &ref_tmp_h,
+                        &ref_tmp_c,
+                        KernelBackend::Scalar,
+                    )
+                    .unwrap();
+                }
+
+                let dirty = HistBin {
+                    sum_grad: -444.0,
+                    sum_hess: 444.0,
+                };
+                let mut got_h = vec![dirty; nb];
+                let mut got_c = vec![777u32; nb];
+                let mut got_tmp_h = vec![dirty; nb];
+                let mut got_tmp_c = vec![666u32; nb];
+                build_column_histogram_det_multi_block_indexed(
+                    col,
+                    meta,
+                    idxs,
+                    &ord_grads,
+                    known_sorted,
+                    &block_totals,
+                    b_row,
+                    &mut got_tmp_h,
+                    &mut got_tmp_c,
+                    &mut got_h,
+                    &mut got_c,
+                )
+                .unwrap();
+
+                assert_eq!(ref_c, got_c, "{label} idx {idx_label} counts");
+                assert_hist_bit_exact(&ref_h, &got_h, &format!("{label} idx {idx_label}"));
+            }
+        }
     }
 }
