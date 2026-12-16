@@ -1,0 +1,13 @@
+[package]
+name = "arborsum-shap"
+description = "Exact TreeSHAP and Linear TreeSHAP interpretability algorithms for ArborSum"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+arborsum-core = { workspace = true }
+
+[lints]
+workspace = true

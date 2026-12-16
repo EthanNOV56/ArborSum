@@ -1,0 +1,18 @@
+[package]
+name = "arborsum-bench"
+description = "Synthetic benchmark runner, hardware-counter wrapper, and C++ differential oracle harness for ArborSum"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+arborsum = { workspace = true }
+arborsum-core = { workspace = true }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

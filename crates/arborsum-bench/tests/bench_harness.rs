@@ -1,0 +1,1128 @@
+//! Comprehensive unit and integration tests for `arborsum-bench`.
+
+#![forbid(unsafe_code)]
+
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use arborsum_bench::csv_io::{
+    parse_dataset_csv, parse_predictions, write_dataset_csv, write_dataset_csv_file,
+};
+use arborsum_bench::oracle::{
+    DEFAULT_LIGHTGBM_EXE, DEFAULT_XGBOOST_EXE, ENV_LIGHTGBM_BIN, ENV_XGBOOST_BIN, GroundTruthEval,
+    OracleCompareConfig, OracleCompareReport, OracleDiscoverySource, OracleEngine, OracleRunStatus,
+    categorical_feature_indices, resolve_oracle_binary_with, run_oracle_compare_with_env,
+};
+use arborsum_bench::parity::{
+    compute_midranks, compute_parity, eval_binary_metrics, eval_regression_metrics,
+    eval_regression_rmse,
+};
+use arborsum_bench::perf::{
+    CommandRunOptions, PerfAvailability, build_command_plan, classify_perf_probe_output,
+    parse_perf_stat_csv, parse_vm_hwm_kb, validate_cpu_list,
+};
+use arborsum_bench::report::{
+    render_generate_markdown, render_oracle_compare_markdown, run_generate, write_json_file,
+    write_text_file,
+};
+use arborsum_core::{
+    ArborError, FeatureKind, SyntheticDataset, SyntheticSpec, WorkloadKind, WorkloadScale,
+};
+
+static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(label: &str) -> Self {
+        let id = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("arborsum_bench_test_{label}_{pid}_{id}"));
+        fs::create_dir_all(&path).expect("create test temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn write_executable_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, body).expect("write mock executable script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&path).expect("stat script").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).expect("chmod +x script");
+    }
+    path
+}
+
+#[test]
+fn csv_roundtrip_preserves_nan_neg_zero_subnormals_and_large_floats() {
+    let subnormal: f32 = 1.0e-40_f32;
+    assert!(subnormal.is_subnormal());
+    let large: f32 = 1.0e30_f32;
+
+    let ds = SyntheticDataset {
+        name: "edge-cases",
+        kind: WorkloadKind::DenseRegression,
+        n_rows: 2,
+        n_cols: 5,
+        feature_kinds: vec![FeatureKind::Numerical; 5],
+        features: vec![
+            f32::NAN,
+            -0.0_f32,
+            subnormal,
+            large,
+            -2.751_234_5_f32,
+            0.0_f32,
+            f32::MIN_POSITIVE,
+            -1.0e-40_f32,
+            42.0_f32,
+            f32::NAN,
+        ],
+        targets: vec![-0.0_f32, 12.75_f32],
+        weights: None,
+    };
+
+    let mut bytes = Vec::new();
+    let written = write_dataset_csv(&ds, &mut bytes).expect("serialize csv");
+    assert_eq!(written as usize, bytes.len());
+    let text = String::from_utf8(bytes).expect("valid utf8 csv");
+
+    // Verify `-0.0` was canonicalized to `0` (never `-0`) and `NaN` emitted verbatim.
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].starts_with("0,NaN,0,"));
+    assert!(!text.contains("-0,"));
+
+    let parsed = parse_dataset_csv(&text).expect("parse csv roundtrip");
+    assert_eq!(parsed.n_rows, 2);
+    assert_eq!(parsed.n_cols, 5);
+    assert_eq!(parsed.targets[0].to_bits(), 0.0_f32.to_bits());
+    assert_eq!(parsed.targets[1].to_bits(), 12.75_f32.to_bits());
+
+    for (orig, rec) in ds.features.iter().zip(parsed.features.iter()) {
+        if orig.is_nan() {
+            assert!(rec.is_nan());
+        } else if *orig == 0.0 {
+            assert_eq!(rec.to_bits(), 0.0_f32.to_bits());
+        } else {
+            assert_eq!(orig.to_bits(), rec.to_bits());
+        }
+    }
+}
+
+#[test]
+fn csv_writer_rejects_non_finite_targets_and_infinite_features() {
+    let bad_feat = SyntheticDataset {
+        name: "bad-inf",
+        kind: WorkloadKind::DenseRegression,
+        n_rows: 1,
+        n_cols: 2,
+        feature_kinds: vec![FeatureKind::Numerical; 2],
+        features: vec![1.0, f32::INFINITY],
+        targets: vec![0.5],
+        weights: None,
+    };
+    let err = write_dataset_csv(&bad_feat, Vec::new()).expect_err("must reject +inf feature");
+    assert!(matches!(err, ArborError::InvalidFloat { index: 1, .. }));
+
+    let bad_target = SyntheticDataset {
+        name: "bad-target",
+        kind: WorkloadKind::DenseRegression,
+        n_rows: 1,
+        n_cols: 2,
+        feature_kinds: vec![FeatureKind::Numerical; 2],
+        features: vec![1.0, 2.0],
+        targets: vec![f32::NAN],
+        weights: None,
+    };
+    let err2 = write_dataset_csv(&bad_target, Vec::new()).expect_err("must reject NaN target");
+    assert!(matches!(err2, ArborError::InvalidFloat { index: 0, .. }));
+}
+
+#[test]
+fn parse_predictions_accepts_single_and_multiclass_and_canonicalizes_neg_zero() {
+    let single = "0.25\n-0.0\n1.5e-4\n";
+    let parsed = parse_predictions(single, 3, 1, true).expect("parse 1-col");
+    assert_eq!(parsed.len(), 3);
+    assert_eq!(parsed[0], 0.25);
+    assert_eq!(parsed[1].to_bits(), 0.0_f64.to_bits());
+    assert!((parsed[2] - 1.5e-4).abs() < 1e-15);
+
+    let multi = "0.1\t0.2\t0.7\n0.8\t0.15\t0.05\n";
+    let parsed_m = parse_predictions(multi, 2, 3, true).expect("parse 3-col");
+    assert_eq!(parsed_m, vec![0.1, 0.2, 0.7, 0.8, 0.15, 0.05]);
+}
+
+#[test]
+fn parse_predictions_rejects_malformed_truncated_wrong_cols_and_non_finite() {
+    assert!(parse_predictions("", 1, 1, true).is_err());
+
+    let trunc = parse_predictions("0.1\n0.2\n", 3, 1, true).expect_err("truncated rows");
+    assert!(matches!(
+        trunc,
+        ArborError::ShapeMismatch {
+            expected: 3,
+            actual: 2,
+            ..
+        }
+    ));
+
+    let wrong_cols = parse_predictions("0.1\t0.2\n0.3\n", 2, 2, true).expect_err("wrong col count");
+    assert!(wrong_cols.to_string().contains("row 1"));
+
+    let extra_cols = parse_predictions("0.1\t0.2\t0.3\n", 1, 2, true).expect_err("extra col count");
+    assert!(extra_cols.to_string().contains("row 0"));
+
+    let bad_tok = parse_predictions("0.1\nnot_a_float\n", 2, 1, true).expect_err("malformed token");
+    let msg = bad_tok.to_string();
+    assert!(msg.contains("row 1") && msg.contains("col 0"));
+
+    let nan_err =
+        parse_predictions("0.1\t0.9\n0.4\tNaN\n", 2, 2, true).expect_err("reject NaN prediction");
+    let nan_msg = nan_err.to_string();
+    assert!(nan_msg.contains("row 1") && nan_msg.contains("col 1"));
+
+    let inf_err = parse_predictions("-inf\n", 1, 1, true).expect_err("reject -inf prediction");
+    assert!(inf_err.to_string().contains("row 0, col 0"));
+
+    // Explicit opt-out (`reject_non_finite = false`) permits parsing NaN/inf.
+    let allowed = parse_predictions("NaN\ninf\n", 2, 1, false).expect("allow non-finite");
+    assert!(allowed[0].is_nan());
+    assert!(allowed[1].is_infinite());
+}
+
+#[test]
+fn compute_parity_identical_and_constant_vectors() {
+    let xs = vec![-2.5, 0.0, 1.25, 4.75, 9.0];
+    let p = compute_parity(&xs, &xs).expect("identical parity");
+    assert_eq!(p.count, 5);
+    assert_eq!(p.max_abs_diff, 0.0);
+    assert_eq!(p.mean_abs_diff, 0.0);
+    assert_eq!(p.rmse, 0.0);
+    assert!((p.pearson_r - 1.0).abs() < 1e-12);
+    assert!((p.spearman_rho - 1.0).abs() < 1e-12);
+
+    // Identical constant vectors yield correlation 1.0; one constant / one varying yields 0.0.
+    let c = vec![3.0; 4];
+    let pc = compute_parity(&c, &c).expect("constant identical");
+    assert_eq!(pc.pearson_r, 1.0);
+    assert_eq!(pc.spearman_rho, 1.0);
+
+    let v = vec![1.0, 2.0, 3.0, 4.0];
+    let pcv = compute_parity(&c, &v).expect("constant vs varying");
+    assert_eq!(pcv.pearson_r, 0.0);
+    assert_eq!(pcv.spearman_rho, 0.0);
+}
+
+#[test]
+fn compute_parity_affine_and_monotone_nonlinear_transforms() {
+    let xs: Vec<f64> = (1..=8).map(|k| k as f64).collect();
+    let affine: Vec<f64> = xs.iter().map(|&x| 3.0 * x - 7.0).collect();
+    let pa = compute_parity(&xs, &affine).expect("affine parity");
+    assert!((pa.pearson_r - 1.0).abs() < 1e-12);
+    assert!((pa.spearman_rho - 1.0).abs() < 1e-12);
+    assert!(pa.rmse > 0.0);
+    assert_eq!(pa.max_abs_diff_index, 7);
+    assert!((pa.max_abs_diff - 9.0).abs() < 1e-12);
+
+    let nonlinear: Vec<f64> = xs.iter().map(|&x| x.powi(4) + (0.5 * x).exp()).collect();
+    let pn = compute_parity(&xs, &nonlinear).expect("nonlinear monotone parity");
+    assert!((pn.spearman_rho - 1.0).abs() < 1e-12);
+    assert!(pn.pearson_r < 0.99);
+}
+
+#[test]
+fn compute_parity_exact_tie_averaged_midranks() {
+    // Values with ties: [10, 20, 20, 30, 30, 30] -> midranks [1.0, 2.5, 2.5, 5.0, 5.0, 5.0]
+    let vals = vec![30.0, 10.0, 20.0, 30.0, 20.0, 30.0];
+    let ranks = compute_midranks(&vals);
+    assert_eq!(ranks, vec![5.0, 1.0, 2.5, 5.0, 2.5, 5.0]);
+
+    // Compare `lhs = [1, 2, 2, 4]` (ranks [1, 2.5, 2.5, 4]) against
+    // `rhs = [10, 30, 20, 40]` (ranks [1, 3, 2, 4]):
+    // Mean of both rank vectors is 2.5.
+    // dx = [-1.5, 0, 0, 1.5], dy = [-1.5, 0.5, -0.5, 1.5]
+    // cov = 4.5, var_x = 4.5, var_y = 5.0 -> rho = 4.5 / sqrt(22.5) = sqrt(0.9)
+    let lhs = vec![1.0, 2.0, 2.0, 4.0];
+    let rhs = vec![10.0, 30.0, 20.0, 40.0];
+    let p = compute_parity(&lhs, &rhs).expect("tied spearman");
+    let expected_rho = 0.9_f64.sqrt();
+    assert!((p.spearman_rho - expected_rho).abs() < 1e-12);
+}
+
+#[test]
+fn compute_parity_rejects_empty_mismatched_and_non_finite() {
+    assert!(compute_parity(&[], &[]).is_err());
+    assert!(matches!(
+        compute_parity(&[1.0, 2.0], &[1.0]),
+        Err(ArborError::ShapeMismatch {
+            expected: 2,
+            actual: 1,
+            ..
+        })
+    ));
+    assert!(matches!(
+        compute_parity(&[1.0, f64::NAN], &[1.0, 2.0]),
+        Err(ArborError::InvalidFloat { index: 1, .. })
+    ));
+    assert!(matches!(
+        compute_parity(&[1.0, 2.0], &[f64::NEG_INFINITY, 2.0]),
+        Err(ArborError::InvalidFloat { index: 0, .. })
+    ));
+}
+
+#[test]
+fn ground_truth_regression_and_binary_metrics_and_rejections() {
+    let y_reg = vec![1.0_f32, 2.0, 3.0, 4.0];
+    let p_reg = vec![1.5, 1.5, 3.5, 3.5];
+    let rmse = eval_regression_rmse(&y_reg, &p_reg).expect("regression rmse");
+    assert!((rmse - 0.5).abs() < 1e-12);
+    let reg_full = eval_regression_metrics(&y_reg, &p_reg).expect("regression metrics");
+    // Var(y) = 1.25, MSE = 0.25 -> R2 = 1 - 0.25/1.25 = 0.8
+    assert!((reg_full.r2 - 0.8).abs() < 1e-12);
+
+    let y_bin = vec![0.0_f32, 1.0, 1.0, 0.0];
+    let p_bin = vec![0.2, 0.8, 0.6, 0.7];
+    let bm = eval_binary_metrics(&y_bin, &p_bin).expect("binary metrics");
+    assert!((bm.accuracy - 0.75).abs() < 1e-12);
+    assert!((bm.positive_rate - 0.5).abs() < 1e-12);
+    let expected_ll = -(0.8_f64.ln() + 0.8_f64.ln() + 0.6_f64.ln() + 0.3_f64.ln()) / 4.0;
+    assert!((bm.logloss - expected_ll).abs() < 1e-12);
+
+    // Reject invalid probability > 1.0 and non-binary label 2.0.
+    assert!(eval_binary_metrics(&y_bin, &[0.2, 1.1, 0.5, 0.5]).is_err());
+    assert!(eval_binary_metrics(&[0.0, 2.0], &[0.5, 0.5]).is_err());
+}
+
+#[test]
+fn parse_perf_stat_csv_three_tier_hybrid_and_core_only_l1d_rate() {
+    let csv = "\
+# started on Wed Dec 16 20:28:45 2026
+
+2013541501,,cpu_atom/cycles/,1176605780,54.00,,
+840910529,,cpu_core/cycles/,444598493,23.00,,
+599151046,,cpu_lowpower/cycles/,553067476,25.00,,
+2791957006,,cpu_atom/instructions/,1176605780,54.00,,
+1080025731,,cpu_core/instructions/,444598493,23.00,,
+668585346,,cpu_lowpower/instructions/,553067476,25.00,,
+26871799,,cpu_atom/cache-references/,1176605780,54.00,,
+16730385,,cpu_core/cache-references/,444598493,23.00,,
+31989832,,cpu_lowpower/cache-references/,553067476,25.00,,
+8713498,,cpu_atom/cache-misses/,1176605780,54.00,,
+2653525,,cpu_core/cache-misses/,444598493,23.00,,
+9091464,,cpu_lowpower/cache-misses/,553067476,25.00,,
+774266896,,cpu_atom/L1-dcache-loads/,1176605780,54.00,,
+299894623,,cpu_core/L1-dcache-loads/,444598493,23.00,,
+187631715,,cpu_lowpower/L1-dcache-loads/,553067476,25.00,,
+<not supported>,,cpu_atom/L1-dcache-load-misses/,0,100.00,,
+4804297,,cpu_core/L1-dcache-load-misses/,444598493,23.00,,
+<not supported>,,cpu_lowpower/L1-dcache-load-misses/,0,100.00,,
+513615262,,cpu_atom/branch-instructions/,1176605780,54.00,,
+192017540,,cpu_core/branch-instructions/,444598493,23.00,,
+118008002,,cpu_lowpower/branch-instructions/,553067476,25.00,,
+5853532,,cpu_atom/branch-misses/,1176605780,54.00,,
+2426298,,cpu_core/branch-misses/,444598493,23.00,,
+1321239,,cpu_lowpower/branch-misses/,553067476,25.00,,
+";
+
+    let summary =
+        parse_perf_stat_csv(csv, Some("0-15".to_string()), true).expect("parse 3-tier hybrid csv");
+    assert_eq!(summary.per_pmu.len(), 3);
+    assert_eq!(
+        summary.totals.cycles,
+        Some(2_013_541_501 + 840_910_529 + 599_151_046)
+    );
+    assert_eq!(
+        summary.totals.instructions,
+        Some(2_791_957_006 + 1_080_025_731 + 668_585_346)
+    );
+    assert_eq!(summary.not_supported_events.len(), 2);
+    assert!(summary.per_pmu["cpu_atom"].l1d_load_misses.is_none());
+    assert!(summary.per_pmu["cpu_lowpower"].l1d_load_misses.is_none());
+    assert_eq!(summary.per_pmu["cpu_core"].l1d_load_misses, Some(4_804_297));
+
+    // Critical check: `l1d_miss_rate_core` MUST use strictly `cpu_core` loads (299,894,623),
+    // NOT total loads across atom+core+lowpower (1,261,793,234).
+    let expected_l1d_core = 4_804_297.0 / 299_894_623.0;
+    let observed = summary
+        .derived
+        .l1d_miss_rate_core
+        .expect("core l1d miss rate");
+    assert!((observed - expected_l1d_core).abs() < 1e-12);
+
+    let expected_ipc = (2_791_957_006.0 + 1_080_025_731.0 + 668_585_346.0)
+        / (2_013_541_501.0 + 840_910_529.0 + 599_151_046.0);
+    assert!((summary.derived.ipc.expect("ipc") - expected_ipc).abs() < 1e-12);
+}
+
+#[test]
+fn parse_perf_stat_csv_pinned_single_tier_and_non_hybrid_events() {
+    let pinned_csv = "\
+<not counted>,,cpu_atom/cycles/,0,0.00,,
+735038913,,cpu_core/cycles/,219629252,100.00,,
+<not counted>,,cpu_lowpower/cycles/,0,0.00,,
+<not counted>,,cpu_atom/instructions/,0,0.00,,
+1979361631,,cpu_core/instructions/,219629252,100.00,,
+<not counted>,,cpu_lowpower/instructions/,0,0.00,,
+<not supported>,,cpu_atom/L1-dcache-load-misses/,0,100.00,,
+1809623,,cpu_core/L1-dcache-load-misses/,219629252,100.00,,
+<not supported>,,cpu_lowpower/L1-dcache-load-misses/,0,100.00,,
+621030733,,cpu_core/L1-dcache-loads/,219629252,100.00,,
+";
+    let pinned = parse_perf_stat_csv(pinned_csv, Some("0".to_string()), true).expect("pinned csv");
+    assert_eq!(pinned.totals.cycles, Some(735_038_913));
+    assert!(pinned.per_pmu["cpu_atom"].cycles.is_none());
+    assert!(pinned.per_pmu["cpu_lowpower"].cycles.is_none());
+    assert_eq!(pinned.not_counted_events.len(), 4);
+    assert_eq!(pinned.not_supported_events.len(), 2);
+    assert!((pinned.derived.ipc.expect("ipc") - (1_979_361_631.0 / 735_038_913.0)).abs() < 1e-12);
+
+    let non_hybrid_csv = "\
+1000000,,cycles:u,500000,100.00,,
+2500000,,instructions:u,500000,100.00,,
+500000,,L1-dcache-loads:u,500000,100.00,,
+10000,,L1-dcache-load-misses:u,500000,100.00,,
+40000,,cache-references,500000,100.00,,
+4000,,cache-misses,500000,100.00,,
+200000,,branch-instructions,500000,100.00,,
+2000,,branch-misses,500000,100.00,,
+";
+    let nh = parse_perf_stat_csv(non_hybrid_csv, None, true).expect("non-hybrid csv");
+    assert!(nh.per_pmu.contains_key("default"));
+    assert!((nh.derived.ipc.expect("ipc") - 2.5).abs() < 1e-12);
+    assert!((nh.derived.l1d_miss_rate_core.expect("l1d") - 0.02).abs() < 1e-12);
+    assert!((nh.derived.cache_miss_rate.expect("llc") - 0.10).abs() < 1e-12);
+    assert!((nh.derived.branch_miss_rate.expect("br") - 0.01).abs() < 1e-12);
+
+    // Malformed row rejected cleanly.
+    assert!(parse_perf_stat_csv("badline\n", None, true).is_err());
+}
+
+#[test]
+fn command_plan_places_taskset_outside_perf_stat_with_no_scale() {
+    let opts = CommandRunOptions {
+        pin_cpus: Some("0-5".to_string()),
+        perf_stat: true,
+        measure_rss_via_time: false,
+        scratch_dir: None,
+    };
+    let plan = build_command_plan(Path::new("/usr/bin/env"), &["true".to_string()], &opts)
+        .expect("build plan");
+
+    assert_eq!(plan.program, OsStr::new("taskset"));
+    let arg_strs: Vec<String> = plan
+        .args
+        .iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(arg_strs[0], "-c");
+    assert_eq!(arg_strs[1], "0-5");
+    assert_eq!(arg_strs[2], "perf");
+    assert_eq!(arg_strs[3], "stat");
+    assert_eq!(arg_strs[4], "-x,");
+    assert_eq!(arg_strs[5], "--no-scale");
+
+    // Verify `taskset` does NOT appear after `perf`.
+    let perf_pos = arg_strs.iter().position(|a| a == "perf").expect("perf arg");
+    assert!(!arg_strs[perf_pos..].iter().any(|a| a == "taskset"));
+
+    // Validate CPU list parser edge cases.
+    assert!(validate_cpu_list("0").is_ok());
+    assert!(validate_cpu_list("0-5,14-15").is_ok());
+    assert!(validate_cpu_list("").is_err());
+    assert!(validate_cpu_list("5-2").is_err());
+    assert!(validate_cpu_list("0,abc").is_err());
+}
+
+#[test]
+fn parse_proc_status_vm_hwm_kb() {
+    let sample = "Name:\tarborsum-bench\nVmPeak:\t   98304 kB\nVmHWM:\t   24576 kB\n";
+    assert_eq!(parse_vm_hwm_kb(sample), Some(24_576));
+    assert_eq!(parse_vm_hwm_kb("Name:\tfoo\n"), None);
+}
+
+#[test]
+fn oracle_binary_discovery_precedence_and_errors() {
+    let tmp = TempDirGuard::new("discovery");
+    let cli_bin = write_executable_script(tmp.path(), "cli_lgb", "#!/bin/sh\nexit 0\n");
+    let env_bin = write_executable_script(tmp.path(), "env_lgb", "#!/bin/sh\nexit 0\n");
+    let path_bin = write_executable_script(tmp.path(), DEFAULT_LIGHTGBM_EXE, "#!/bin/sh\nexit 0\n");
+
+    // 1. CLI flag overrides env var and PATH.
+    let res1 = resolve_oracle_binary_with(
+        Some(&cli_bin),
+        Some(env_bin.as_os_str()),
+        Some(tmp.path().as_os_str()),
+        ENV_LIGHTGBM_BIN,
+        DEFAULT_LIGHTGBM_EXE,
+    )
+    .expect("cli precedence")
+    .expect("found");
+    assert_eq!(res1.path, cli_bin);
+    assert_eq!(res1.source, OracleDiscoverySource::CliFlag);
+
+    // 2. Env var overrides PATH.
+    let res2 = resolve_oracle_binary_with(
+        None,
+        Some(env_bin.as_os_str()),
+        Some(tmp.path().as_os_str()),
+        ENV_LIGHTGBM_BIN,
+        DEFAULT_LIGHTGBM_EXE,
+    )
+    .expect("env precedence")
+    .expect("found");
+    assert_eq!(res2.path, env_bin);
+    assert_eq!(res2.source, OracleDiscoverySource::EnvVar);
+
+    // 3. PATH lookup finds default executable name.
+    let res3 = resolve_oracle_binary_with(
+        None,
+        None,
+        Some(tmp.path().as_os_str()),
+        ENV_LIGHTGBM_BIN,
+        DEFAULT_LIGHTGBM_EXE,
+    )
+    .expect("path precedence")
+    .expect("found");
+    assert_eq!(res3.path, path_bin);
+    assert_eq!(res3.source, OracleDiscoverySource::PathLookup);
+
+    // 4. Empty PATH yields Ok(None).
+    let res4 = resolve_oracle_binary_with(
+        None,
+        None,
+        Some(OsStr::new("")),
+        ENV_XGBOOST_BIN,
+        DEFAULT_XGBOOST_EXE,
+    )
+    .expect("missing on empty PATH");
+    assert!(res4.is_none());
+
+    // 5. Explicit broken CLI or env path fails loudly.
+    let missing_path = tmp.path().join("does_not_exist");
+    assert!(
+        resolve_oracle_binary_with(
+            Some(&missing_path),
+            None,
+            None,
+            ENV_LIGHTGBM_BIN,
+            DEFAULT_LIGHTGBM_EXE,
+        )
+        .is_err()
+    );
+    assert!(
+        resolve_oracle_binary_with(
+            None,
+            Some(missing_path.as_os_str()),
+            None,
+            ENV_XGBOOST_BIN,
+            DEFAULT_XGBOOST_EXE,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn missing_oracles_skip_gracefully_by_default_and_fail_when_required() {
+    let base_cfg = OracleCompareConfig {
+        workloads: vec![WorkloadKind::DenseRegression],
+        scale: WorkloadScale::Smoke,
+        n_estimators: 5,
+        threads: 2,
+        require_oracles: false,
+        ..OracleCompareConfig::default()
+    };
+
+    // Default mode: records Skipped for all engines and produces valid JSON + Markdown.
+    let report = run_oracle_compare_with_env(&base_cfg, None, None, Some(OsStr::new("")))
+        .expect("graceful skipped run");
+    assert_eq!(report.workloads.len(), 1);
+    assert_eq!(report.workloads[0].runs.len(), 3);
+    assert!(report.workloads[0].parity.is_empty());
+    for run in &report.workloads[0].runs {
+        assert!(matches!(run.outcome, OracleRunStatus::Skipped { .. }));
+    }
+
+    let md = render_oracle_compare_markdown(&report);
+    assert!(md.contains("skipped"));
+    let json = serde_json::to_string(&report).expect("serialize report");
+    let roundtrip: OracleCompareReport = serde_json::from_str(&json).expect("deserialize report");
+    assert_eq!(roundtrip.arborsum_version, report.arborsum_version);
+    assert_eq!(roundtrip.workloads.len(), 1);
+    assert_eq!(
+        roundtrip.workloads[0].dataset_checksum_hex,
+        report.workloads[0].dataset_checksum_hex
+    );
+    assert_eq!(roundtrip.workloads[0].runs, report.workloads[0].runs);
+
+    // `--require-oracles`: fails immediately with clear diagnostic.
+    let req_cfg = OracleCompareConfig {
+        require_oracles: true,
+        ..base_cfg
+    };
+    let err = run_oracle_compare_with_env(&req_cfg, None, None, Some(OsStr::new("")))
+        .expect_err("must fail with require_oracles");
+    assert!(matches!(
+        err,
+        ArborError::InvalidConfig {
+            field: "require_oracles",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn end_to_end_mock_oracles_regression_and_categorical_binary_reports() {
+    let tmp = TempDirGuard::new("mock_oracles");
+    let work_dir = tmp.path().join("work");
+
+    // Portable POSIX shell mock for LightGBM CLI (`task=train` & `task=predict`).
+    // Verifies `categorical_feature=` is supplied for binary categorical runs, records
+    // objective in the model file, and emits deterministic predictions matching row count.
+    let mock_lgb_script = r#"#!/bin/sh
+set -eu
+task=""
+data=""
+out_model=""
+in_model=""
+out_result=""
+objective=""
+cat_feat=""
+mode="col"
+
+for arg in "$@"; do
+  case "$arg" in
+    task=*) task="${arg#task=}" ;;
+    data=*) data="${arg#data=}" ;;
+    output_model=*) out_model="${arg#output_model=}" ;;
+    input_model=*) in_model="${arg#input_model=}" ;;
+    output_result=*) out_result="${arg#output_result=}" ;;
+    objective=*) objective="${arg#objective=}" ;;
+    categorical_feature=*) cat_feat="${arg#categorical_feature=}" ;;
+    force_row_wise=true) mode="row" ;;
+    force_col_wise=true) mode="col" ;;
+  esac
+done
+
+if [ "$task" = "train" ]; then
+  if [ "$objective" = "binary" ] && [ -z "$cat_feat" ]; then
+    echo "missing categorical_feature for categorical-rich test" >&2
+    exit 9
+  fi
+  printf '%s %s %s\n' "$objective" "$mode" "$cat_feat" > "$out_model"
+  exit 0
+fi
+
+if [ "$task" = "predict" ]; then
+  read -r obj m _ < "$in_model"
+  awk -F, -v obj="$obj" -v m="$m" '
+    {
+      if (obj == "binary") {
+        p = ($1 > 0.5) ? 0.80 : 0.20
+        if (m == "row") p = p + 0.001
+        printf "%.12f\n", p
+      } else {
+        v = $1 * 0.95
+        if (m == "row") v = v + 0.002
+        printf "%.12f\n", v
+      }
+    }
+  ' "$data" > "$out_result"
+  exit 0
+fi
+
+echo "unexpected task=$task" >&2
+exit 2
+"#;
+
+    // Portable POSIX shell mock for `xgb_oracle` C-API driver.
+    let mock_xgb_script = r#"#!/bin/sh
+set -eu
+train_csv=""
+test_csv=""
+pred_out=""
+metrics_out=""
+objective=""
+cat_cols=""
+n_est="10"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --train-csv) train_csv="$2"; shift 2 ;;
+    --test-csv) test_csv="$2"; shift 2 ;;
+    --pred-out) pred_out="$2"; shift 2 ;;
+    --metrics-json-out) metrics_out="$2"; shift 2 ;;
+    --objective) objective="$2"; shift 2 ;;
+    --cat-cols) cat_cols="$2"; shift 2 ;;
+    --n-estimators) n_est="$2"; shift 2 ;;
+    *) shift 2 ;;
+  esac
+done
+
+if [ "$objective" = "binary:logistic" ] && [ -z "$cat_cols" ]; then
+  echo "missing --cat-cols for categorical-rich test" >&2
+  exit 9
+fi
+
+n_train=$(wc -l < "$train_csv")
+n_test=$(wc -l < "$test_csv")
+
+awk -F, -v obj="$objective" '
+  {
+    if (obj == "binary:logistic") {
+      p = ($1 > 0.5) ? 0.78 : 0.22
+      printf "%.12f\n", p
+    } else {
+      printf "%.12f\n", ($1 * 0.94 + 0.01)
+    }
+  }
+' "$test_csv" > "$pred_out"
+
+cat > "$metrics_out" <<EOF
+{
+  "xgboost_version": "3.5.0",
+  "n_train": $n_train,
+  "n_test": $n_test,
+  "n_features": 20,
+  "n_estimators": $n_est,
+  "csv_parse_ms": 1.25,
+  "dmatrix_init_ms": 0.85,
+  "iter0_ms": 2.10,
+  "iter1_to_n_ms": 6.40,
+  "train_wall_ms": 8.50,
+  "predict_wall_ms": 0.45,
+  "peak_rss_kb": 16384
+}
+EOF
+"#;
+
+    let mock_lgb = write_executable_script(tmp.path(), "mock_lightgbm", mock_lgb_script);
+    let mock_xgb = write_executable_script(tmp.path(), "mock_xgb_oracle", mock_xgb_script);
+
+    let cfg = OracleCompareConfig {
+        workloads: vec![WorkloadKind::DenseRegression, WorkloadKind::CategoricalRich],
+        scale: WorkloadScale::Smoke,
+        seed: 42,
+        threads: 2,
+        n_estimators: 10,
+        include_xgb_depthwise: true,
+        work_dir: Some(work_dir.clone()),
+        require_oracles: true,
+        ..OracleCompareConfig::default()
+    };
+
+    let report = run_oracle_compare_with_env(
+        &cfg,
+        Some(mock_lgb.as_os_str()),
+        Some(mock_xgb.as_os_str()),
+        Some(OsStr::new("")),
+    )
+    .expect("end-to-end mock oracle run");
+
+    assert_eq!(report.workloads.len(), 2);
+
+    // Check DenseRegression report.
+    let reg_wl = &report.workloads[0];
+    assert_eq!(reg_wl.workload, "dense-regression");
+    assert!(reg_wl.categorical_cols.is_empty());
+    assert_eq!(reg_wl.runs.len(), 4);
+    assert_eq!(reg_wl.parity.len(), 4);
+    for run in &reg_wl.runs {
+        match &run.outcome {
+            OracleRunStatus::Completed(m) => match &m.eval {
+                GroundTruthEval::Regression(r) => assert!(r.r2 > 0.95),
+                GroundTruthEval::Binary(_) => panic!("expected regression eval"),
+            },
+            OracleRunStatus::Skipped { reason } => panic!("unexpected skip: {reason}"),
+        }
+    }
+
+    // Check CategoricalRich report passed categorical columns and evaluated binary metrics.
+    let cat_wl = &report.workloads[1];
+    assert_eq!(cat_wl.workload, "categorical-rich");
+    assert!(!cat_wl.categorical_cols.is_empty());
+    assert_eq!(cat_wl.runs.len(), 4);
+    let xgb_run = cat_wl
+        .runs
+        .iter()
+        .find(|r| r.engine == OracleEngine::XgboostLossguide)
+        .expect("xgb lossguide run");
+    match &xgb_run.outcome {
+        OracleRunStatus::Completed(m) => {
+            assert_eq!(m.peak_rss_kb, Some(16_384));
+            assert!(m.xgb_phases.is_some());
+            match &m.eval {
+                GroundTruthEval::Binary(b) => assert!((b.accuracy - 1.0).abs() < 1e-12),
+                GroundTruthEval::Regression(_) => panic!("expected binary eval"),
+            }
+        }
+        OracleRunStatus::Skipped { reason } => panic!("unexpected skip: {reason}"),
+    }
+
+    // Verify cross-oracle parity metrics and JSON + Markdown output writing.
+    let lgb_vs_xgb = reg_wl
+        .parity
+        .iter()
+        .find(|p| {
+            p.lhs_engine == OracleEngine::LightgbmCol
+                && p.rhs_engine == OracleEngine::XgboostLossguide
+        })
+        .expect("lgb vs xgb parity");
+    assert!(lgb_vs_xgb.metrics.pearson_r > 0.9999);
+
+    let json_path = tmp.path().join("out/report.json");
+    let md_path = tmp.path().join("out/report.md");
+    write_json_file(&report, &json_path).expect("write json report");
+    let md = render_oracle_compare_markdown(&report);
+    write_text_file(&md, &md_path).expect("write md report");
+
+    let json_back: OracleCompareReport =
+        serde_json::from_str(&fs::read_to_string(&json_path).expect("read json"))
+            .expect("roundtrip json");
+    assert_eq!(json_back.arborsum_version, report.arborsum_version);
+    assert_eq!(json_back.workloads.len(), report.workloads.len());
+    for (a, b) in json_back.workloads.iter().zip(report.workloads.iter()) {
+        assert_eq!(a.workload, b.workload);
+        assert_eq!(a.dataset_checksum_hex, b.dataset_checksum_hex);
+        assert_eq!(a.categorical_cols, b.categorical_cols);
+        assert_eq!(a.runs.len(), b.runs.len());
+        assert_eq!(a.parity.len(), b.parity.len());
+        for (pa, pb) in a.parity.iter().zip(b.parity.iter()) {
+            assert_eq!(pa.lhs_engine, pb.lhs_engine);
+            assert_eq!(pa.rhs_engine, pb.rhs_engine);
+            assert!((pa.metrics.rmse - pb.metrics.rmse).abs() < 1e-14);
+            assert!((pa.metrics.pearson_r - pb.metrics.pearson_r).abs() < 1e-14);
+            assert!((pa.metrics.spearman_rho - pb.metrics.spearman_rho).abs() < 1e-14);
+        }
+    }
+    assert!(md.contains("Cross-Oracle Numerical Parity"));
+    assert!(md.contains("`lightgbm-col` vs `xgboost-lossguide`"));
+}
+
+#[test]
+fn generate_report_and_csv_file_materialization_are_deterministic() {
+    let tmp = TempDirGuard::new("generate");
+    let out_dir = tmp.path().join("csvs");
+
+    let report1 = run_generate(
+        &[WorkloadKind::DenseRegression, WorkloadKind::CategoricalRich],
+        WorkloadScale::Smoke,
+        42,
+        Some(&out_dir),
+    )
+    .expect("generate run 1");
+
+    let report2 = run_generate(
+        &[WorkloadKind::DenseRegression, WorkloadKind::CategoricalRich],
+        WorkloadScale::Smoke,
+        42,
+        None,
+    )
+    .expect("generate run 2");
+
+    assert_eq!(report1.workloads.len(), 2);
+    assert_eq!(
+        report1.workloads[0].checksum_hex,
+        report2.workloads[0].checksum_hex
+    );
+    assert_eq!(
+        report1.workloads[1].checksum_hex,
+        report2.workloads[1].checksum_hex
+    );
+
+    let csv_file = out_dir.join("dense-regression.csv");
+    assert!(csv_file.is_file());
+    let text = fs::read_to_string(&csv_file).expect("read generated csv");
+    let parsed = parse_dataset_csv(&text).expect("parse generated csv");
+    assert_eq!(parsed.n_rows, 2_000);
+    assert_eq!(parsed.n_cols, 24);
+
+    // Check categorical_feature_indices helper directly on generated CategoricalRich dataset.
+    let cat_ds =
+        SyntheticSpec::for_workload(WorkloadKind::CategoricalRich, WorkloadScale::Smoke, 42)
+            .generate()
+            .expect("cat ds");
+    let cat_idx = categorical_feature_indices(&cat_ds.feature_kinds);
+    assert_eq!(cat_idx, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(report1.workloads[1].categorical_cols, cat_idx);
+
+    // Verify buffered file writer helper directly as well.
+    let single_csv = tmp.path().join("cat_only.csv");
+    let bytes = write_dataset_csv_file(&cat_ds, &single_csv).expect("write cat csv");
+    assert!(bytes > 0);
+
+    let md = render_generate_markdown(&report1);
+    assert!(md.contains("`dense-regression`"));
+    assert!(md.contains("`categorical-rich`"));
+}
+
+#[test]
+fn oracle_compare_config_validation_rejects_invalid_fields() {
+    let base = OracleCompareConfig::default();
+    assert!(base.validate().is_ok());
+
+    let mut bad = base.clone();
+    bad.workloads.clear();
+    assert!(bad.validate().is_err());
+
+    let mut bad = base.clone();
+    bad.threads = 0;
+    assert!(bad.validate().is_err());
+
+    let mut bad = base.clone();
+    bad.n_estimators = 0;
+    assert!(bad.validate().is_err());
+
+    let mut bad = base.clone();
+    bad.learning_rate = f64::NAN;
+    assert!(bad.validate().is_err());
+
+    let mut bad = base.clone();
+    bad.num_leaves = 1;
+    assert!(bad.validate().is_err());
+
+    let mut bad = base.clone();
+    bad.max_bin = 1;
+    assert!(bad.validate().is_err());
+
+    let mut bad = base.clone();
+    bad.max_depth = Some(0);
+    assert!(bad.validate().is_err());
+
+    let mut bad = base.clone();
+    bad.min_data_in_leaf = 0;
+    assert!(bad.validate().is_err());
+
+    let mut bad = base.clone();
+    bad.train_fraction = 1.0;
+    assert!(bad.validate().is_err());
+
+    let mut bad = base;
+    bad.pin_cpus = Some("7-2".to_string());
+    assert!(bad.validate().is_err());
+}
+
+#[test]
+fn compute_parity_handles_non_dyadic_constants_and_extreme_scales() {
+    // Non-dyadic constant vectors must never turn mean-rounding noise into bogus correlation.
+    let c01 = vec![0.1_f64; 3];
+    let c07 = vec![0.7_f64; 3];
+    let p_const_diff = compute_parity(&c01, &c07).expect("non-dyadic constants");
+    assert_eq!(p_const_diff.pearson_r, 0.0);
+    assert_eq!(p_const_diff.spearman_rho, 0.0);
+
+    let p_const_same = compute_parity(&c01, &c01).expect("identical non-dyadic constants");
+    assert_eq!(p_const_same.pearson_r, 1.0);
+    assert_eq!(p_const_same.spearman_rho, 1.0);
+
+    let near_const = vec![0.3_f64, 0.3, 0.3 + 1e-16];
+    let p_const_near = compute_parity(&c01, &near_const).expect("constant vs tiny perturbation");
+    assert_eq!(p_const_near.pearson_r, 0.0);
+    assert_eq!(p_const_near.spearman_rho, 0.0);
+
+    // Large finite inputs (|x| >= 1e155) must not overflow dx*dx into NaN/+inf.
+    let big = vec![1e200_f64, -1e200];
+    let p_big = compute_parity(&big, &big).expect("large finite identical");
+    assert!(p_big.rmse.is_finite() && p_big.rmse == 0.0);
+    assert!(p_big.pearson_r.is_finite() && (p_big.pearson_r - 1.0).abs() < 1e-12);
+    assert!(p_big.spearman_rho.is_finite() && (p_big.spearman_rho - 1.0).abs() < 1e-12);
+
+    let big_neg = vec![-1e200_f64, 1e200];
+    let p_big_neg = compute_parity(&big, &big_neg).expect("large finite anti-correlated");
+    assert!(p_big_neg.rmse.is_finite() && (p_big_neg.rmse - 2e200).abs() / 2e200 < 1e-12);
+    assert!((p_big_neg.pearson_r + 1.0).abs() < 1e-12);
+
+    // Tiny finite inputs (|x| <= 1e-163) must not underflow dx*dx / diff*diff to 0.
+    let tiny_a = vec![1e-200_f64, 2e-200, 3e-200];
+    let tiny_b = vec![3e-200_f64, 2e-200, 1e-200];
+    let p_tiny = compute_parity(&tiny_a, &tiny_b).expect("tiny finite anti-correlated");
+    assert!((p_tiny.pearson_r + 1.0).abs() < 1e-12);
+    assert!((p_tiny.spearman_rho + 1.0).abs() < 1e-12);
+    assert!(p_tiny.mean_abs_diff > 0.0);
+    assert!(p_tiny.rmse >= p_tiny.mean_abs_diff);
+
+    // Overflowing pairwise difference (1e308 - (-1e308) == +inf) must fail explicitly.
+    let overflow_err =
+        compute_parity(&[1e308_f64], &[-1e308_f64]).expect_err("must reject overflowing diff");
+    assert!(matches!(
+        overflow_err,
+        ArborError::InvalidFloat {
+            context: "compute_parity::diff",
+            index: 0,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn oracle_high_bit_u64_seed_is_masked_to_signed_bounds() {
+    const HIGH_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
+    let expected_xgb_seed = HIGH_SEED & (i64::MAX as u64);
+    let expected_lgb_seed = (HIGH_SEED & (i32::MAX as u64)) as i32;
+
+    let tmp = TempDirGuard::new("high_seed");
+    let lgb_seed_log = tmp.path().join("lgb_seed.txt");
+    let xgb_seed_log = tmp.path().join("xgb_seed.txt");
+
+    let mock_lgb_body = format!(
+        r#"#!/bin/sh
+set -eu
+task=""
+data=""
+out_model=""
+out_result=""
+for arg in "$@"; do
+  case "$arg" in
+    task=*) task="${{arg#task=}}" ;;
+    data=*) data="${{arg#data=}}" ;;
+    output_model=*) out_model="${{arg#output_model=}}" ;;
+    output_result=*) out_result="${{arg#output_result=}}" ;;
+    seed=*) printf '%s\n' "${{arg#seed=}}" > "{lgb_log}" ;;
+  esac
+done
+if [ "$task" = "train" ]; then
+  echo ok > "$out_model"
+  exit 0
+fi
+awk -F, '{{ printf "%.6f\n", $1 }}' "$data" > "$out_result"
+"#,
+        lgb_log = lgb_seed_log.display()
+    );
+
+    let mock_xgb_body = format!(
+        r#"#!/bin/sh
+set -eu
+train_csv=""
+test_csv=""
+pred_out=""
+metrics_out=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --train-csv) train_csv="$2"; shift 2 ;;
+    --test-csv) test_csv="$2"; shift 2 ;;
+    --pred-out) pred_out="$2"; shift 2 ;;
+    --metrics-json-out) metrics_out="$2"; shift 2 ;;
+    --seed) printf '%s\n' "$2" > "{xgb_log}"; shift 2 ;;
+    *) shift 2 ;;
+  esac
+done
+n_train=$(wc -l < "$train_csv")
+n_test=$(wc -l < "$test_csv")
+awk -F, '{{ printf "%.6f\n", $1 }}' "$test_csv" > "$pred_out"
+cat > "$metrics_out" <<EOF
+{{
+  "xgboost_version": "3.5.0",
+  "n_train": $n_train,
+  "n_test": $n_test,
+  "n_features": 24,
+  "n_estimators": 5,
+  "csv_parse_ms": 0.5,
+  "dmatrix_init_ms": 0.5,
+  "iter0_ms": 1.0,
+  "iter1_to_n_ms": 2.0,
+  "train_wall_ms": 3.0,
+  "predict_wall_ms": 0.2,
+  "peak_rss_kb": 8192
+}}
+EOF
+"#,
+        xgb_log = xgb_seed_log.display()
+    );
+
+    let mock_lgb = write_executable_script(tmp.path(), "mock_lgb_seed", &mock_lgb_body);
+    let mock_xgb = write_executable_script(tmp.path(), "mock_xgb_seed", &mock_xgb_body);
+
+    let cfg = OracleCompareConfig {
+        workloads: vec![WorkloadKind::DenseRegression],
+        scale: WorkloadScale::Smoke,
+        seed: HIGH_SEED,
+        threads: 2,
+        n_estimators: 5,
+        require_oracles: true,
+        ..OracleCompareConfig::default()
+    };
+
+    let _ = run_oracle_compare_with_env(
+        &cfg,
+        Some(mock_lgb.as_os_str()),
+        Some(mock_xgb.as_os_str()),
+        Some(OsStr::new("")),
+    )
+    .expect("high-seed oracle compare");
+
+    let recorded_xgb: u64 = fs::read_to_string(&xgb_seed_log)
+        .expect("read xgb seed log")
+        .trim()
+        .parse()
+        .expect("parse xgb seed");
+    assert!(recorded_xgb <= i64::MAX as u64);
+    assert_eq!(recorded_xgb, expected_xgb_seed);
+
+    let recorded_lgb: i32 = fs::read_to_string(&lgb_seed_log)
+        .expect("read lgb seed log")
+        .trim()
+        .parse()
+        .expect("parse lgb seed");
+    assert_eq!(recorded_lgb, expected_lgb_seed);
+}
+
+#[test]
+fn perf_probe_classification_rejects_not_supported_and_not_counted_cycles() {
+    let not_supported = "<not supported>,,cycles,0,100.00,,\n";
+    let res1 = classify_perf_probe_output(true, "exit status: 0", not_supported, Some(1), vec![]);
+    assert!(matches!(res1, PerfAvailability::Unavailable { .. }));
+
+    let all_not_counted = "\
+<not counted>,,cpu_atom/cycles/,0,0.00,,
+<not counted>,,cpu_core/cycles/,0,0.00,,
+<not counted>,,cpu_lowpower/cycles/,0,0.00,,
+";
+    let res2 = classify_perf_probe_output(
+        true,
+        "exit status: 0",
+        all_not_counted,
+        Some(1),
+        vec!["cpu_core".to_string()],
+    );
+    assert!(matches!(res2, PerfAvailability::Unavailable { .. }));
+
+    let valid_hybrid = "\
+<not counted>,,cpu_atom/cycles/,0,0.00,,
+2827019,,cpu_core/cycles/,2076168,100.00,,
+<not counted>,,cpu_lowpower/cycles/,0,0.00,,
+";
+    let res3 = classify_perf_probe_output(
+        true,
+        "exit status: 0",
+        valid_hybrid,
+        Some(1),
+        vec!["cpu_core".to_string()],
+    );
+    assert_eq!(
+        res3,
+        PerfAvailability::Available {
+            paranoid_level: Some(1),
+            hybrid_pmus: vec!["cpu_core".to_string()],
+        }
+    );
+
+    let blocked = "Access to performance monitoring and observability operations is limited.\n";
+    let res4 = classify_perf_probe_output(false, "exit status: 255", blocked, Some(4), vec![]);
+    assert_eq!(res4, PerfAvailability::BlockedByParanoid { level: 4 });
+}

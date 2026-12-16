@@ -1,0 +1,13 @@
+[package]
+name = "arborsum-forest"
+description = "Decision tree ensemble algorithms (CART, Random Forest, ExtraTrees, Isolation Forest) for ArborSum"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+arborsum-core = { workspace = true }
+
+[lints]
+workspace = true

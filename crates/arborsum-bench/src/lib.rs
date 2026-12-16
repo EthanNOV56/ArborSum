@@ -1,0 +1,21 @@
+//! Benchmark runner, hardware-counter instrumentation, and C++ differential oracle harness
+//! for ArborSum.
+//!
+//! `arborsum-bench` is a non-published development crate (`publish = false`) built entirely
+//! in safe Rust (`#![forbid(unsafe_code)]`) for:
+//!
+//! - [`csv_io`]: Buffered `1 MiB` headerless CSV serialization and strict prediction parsing.
+//! - [`parity`]: `f64` prediction parity diagnostics (`max_abs_diff`, `mean_abs_diff`, `rmse`,
+//!   `pearson_r`, exact tie-averaged midrank `spearman_rho`) and ground-truth evaluation metrics.
+//! - [`perf`]: Wall-clock timing, peak RSS capture, `taskset` CPU pinning outside `perf stat`,
+//!   and Linux hybrid-PMU `perf stat -x, --no-scale` CSV parsing.
+//! - [`oracle`]: OSS-clean binary discovery and aligned LightGBM + `xgb_oracle` benchmarking.
+//! - [`report`]: Structured `serde_json` and GitHub-Flavored Markdown report rendering.
+
+#![forbid(unsafe_code)]
+
+pub mod csv_io;
+pub mod oracle;
+pub mod parity;
+pub mod perf;
+pub mod report;

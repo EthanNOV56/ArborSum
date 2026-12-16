@@ -1,0 +1,250 @@
+//! Command-line entrypoint for `arborsum-bench`.
+
+#![forbid(unsafe_code)]
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use arborsum_bench::oracle::{OracleCompareConfig, run_oracle_compare};
+use arborsum_bench::report::{
+    render_generate_markdown, render_oracle_compare_markdown, run_generate, write_json_file,
+    write_text_file,
+};
+use arborsum_core::{Result, WorkloadKind, WorkloadScale};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "arborsum-bench",
+    version = arborsum::VERSION,
+    about = "Synthetic benchmark generator and C++ differential oracle harness for ArborSum"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Generate deterministic synthetic workloads, print checksums/throughput, and optionally write CSVs.
+    Generate(GenerateArgs),
+    /// Run aligned LightGBM and XGBoost (`xgb_oracle`) differential benchmarks over shared splits.
+    OracleCompare(OracleCompareArgs),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum WorkloadArg {
+    /// Run all five canonical workloads.
+    All,
+    /// Dense numerical regression with informative missingness.
+    #[value(name = "dense-reg", alias = "dense-regression")]
+    DenseReg,
+    /// Dense numerical binary classification.
+    #[value(name = "dense-bin", alias = "dense-binary")]
+    DenseBin,
+    /// Time-ordered streaming quantitative panel.
+    #[value(name = "quant-panel", alias = "streaming-quant-panel")]
+    QuantPanel,
+    /// Wide sparse matrix with mutually-exclusive feature bundles.
+    #[value(name = "wide-sparse", alias = "wide-sparse-efb")]
+    WideSparse,
+    /// Mixed Zipf-skewed categorical and numerical binary classification.
+    #[value(name = "cat-rich", alias = "categorical-rich")]
+    CatRich,
+}
+
+impl WorkloadArg {
+    fn resolve(self) -> Vec<WorkloadKind> {
+        match self {
+            Self::All => WorkloadKind::ALL.to_vec(),
+            Self::DenseReg => vec![WorkloadKind::DenseRegression],
+            Self::DenseBin => vec![WorkloadKind::DenseBinary],
+            Self::QuantPanel => vec![WorkloadKind::StreamingQuantPanel],
+            Self::WideSparse => vec![WorkloadKind::WideSparseEfb],
+            Self::CatRich => vec![WorkloadKind::CategoricalRich],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum ScaleArg {
+    /// Fast smoke scale for CI and quick verification.
+    Smoke,
+    /// Medium scale for iterative benchmarking.
+    Standard,
+    /// Full scale for bandwidth, cache, and C++ parity benchmarks.
+    Full,
+}
+
+impl From<ScaleArg> for WorkloadScale {
+    fn from(value: ScaleArg) -> Self {
+        match value {
+            ScaleArg::Smoke => Self::Smoke,
+            ScaleArg::Standard => Self::Standard,
+            ScaleArg::Full => Self::Full,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct GenerateArgs {
+    /// Canonical workload selector.
+    #[arg(long, value_enum, default_value_t = WorkloadArg::All)]
+    workload: WorkloadArg,
+    /// Preset dataset scale tier.
+    #[arg(long, value_enum, default_value_t = ScaleArg::Smoke)]
+    scale: ScaleArg,
+    /// Deterministic PRNG seed.
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    /// Optional output directory for materialized headerless CSV files.
+    #[arg(long)]
+    out_dir: Option<PathBuf>,
+    /// Optional path to write structured JSON report.
+    #[arg(long)]
+    json_out: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct OracleCompareArgs {
+    /// Canonical workload selector.
+    #[arg(long, value_enum, default_value_t = WorkloadArg::All)]
+    workload: WorkloadArg,
+    /// Preset dataset scale tier.
+    #[arg(long, value_enum, default_value_t = ScaleArg::Smoke)]
+    scale: ScaleArg,
+    /// Deterministic PRNG seed for dataset generation and oracle runs.
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    /// Thread count passed to LightGBM and `xgb_oracle`.
+    #[arg(long, default_value_t = 4)]
+    threads: usize,
+    /// Number of boosting iterations.
+    #[arg(long, default_value_t = 50)]
+    n_estimators: u32,
+    /// Boosting learning rate (`eta`).
+    #[arg(long, default_value_t = 0.1)]
+    learning_rate: f64,
+    /// Maximum leaves per tree (`num_leaves` / `max_leaves`).
+    #[arg(long, default_value_t = 31)]
+    num_leaves: u32,
+    /// Maximum histogram bins per feature.
+    #[arg(long, default_value_t = 255)]
+    max_bin: u16,
+    /// Optional explicit tree depth cap.
+    #[arg(long)]
+    max_depth: Option<u32>,
+    /// LightGBM `min_data_in_leaf` (`1` matches XGBoost's hessian-only eligibility).
+    #[arg(long, default_value_t = 1)]
+    min_data_in_leaf: u32,
+    /// Minimum child hessian sum (`min_sum_hessian_in_leaf` / `min_child_weight`).
+    #[arg(long, default_value_t = 1.0)]
+    min_child_weight: f64,
+    /// L2 leaf weight regularization (`lambda_l2` / `reg_lambda`).
+    #[arg(long, default_value_t = 1.0)]
+    reg_lambda: f64,
+    /// L1 leaf weight regularization (`lambda_l1` / `reg_alpha`).
+    #[arg(long, default_value_t = 0.0)]
+    reg_alpha: f64,
+    /// Minimum split loss reduction (`min_gain_to_split` / `min_split_loss`).
+    #[arg(long, default_value_t = 0.0)]
+    min_split_gain: f64,
+    /// Pass `deterministic=true` to LightGBM.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    deterministic: bool,
+    /// Also evaluate `xgb_oracle` with `--grow-policy depthwise`.
+    #[arg(long, default_value_t = false)]
+    include_xgb_depthwise: bool,
+    /// Optional CPU list passed to `taskset -c <LIST>` outside `perf stat` (e.g. `0`, `0-5`, `0-15`).
+    #[arg(long)]
+    pin_cpus: Option<String>,
+    /// Optional persistent working directory for CSVs, models, and predictions.
+    #[arg(long)]
+    work_dir: Option<PathBuf>,
+    /// Explicit path to the `lightgbm` executable (overrides `ARBORSUM_LIGHTGBM_BIN` and `PATH`).
+    #[arg(long)]
+    lightgbm_bin: Option<PathBuf>,
+    /// Explicit path to the `xgb_oracle` executable (overrides `ARBORSUM_XGBOOST_BIN` and `PATH`).
+    #[arg(long)]
+    xgboost_bin: Option<PathBuf>,
+    /// Collect Linux `perf stat -x, --no-scale` hardware counters during training.
+    #[arg(long, default_value_t = false)]
+    perf_stat: bool,
+    /// Exit with an error if either LightGBM or `xgb_oracle` cannot be located.
+    #[arg(long, default_value_t = false)]
+    require_oracles: bool,
+    /// Optional path to write structured JSON report.
+    #[arg(long)]
+    json_out: Option<PathBuf>,
+    /// Optional path to write GitHub-Flavored Markdown report.
+    #[arg(long)]
+    md_out: Option<PathBuf>,
+}
+
+fn run(cli: Cli) -> Result<()> {
+    match cli.command {
+        Command::Generate(args) => {
+            let workloads = args.workload.resolve();
+            let report = run_generate(
+                &workloads,
+                args.scale.into(),
+                args.seed,
+                args.out_dir.as_deref(),
+            )?;
+            let md = render_generate_markdown(&report);
+            print!("{md}");
+            if let Some(json_path) = &args.json_out {
+                write_json_file(&report, json_path)?;
+            }
+            Ok(())
+        }
+        Command::OracleCompare(args) => {
+            let cfg = OracleCompareConfig {
+                workloads: args.workload.resolve(),
+                scale: args.scale.into(),
+                seed: args.seed,
+                threads: args.threads,
+                n_estimators: args.n_estimators,
+                learning_rate: args.learning_rate,
+                num_leaves: args.num_leaves,
+                max_bin: args.max_bin,
+                max_depth: args.max_depth,
+                min_data_in_leaf: args.min_data_in_leaf,
+                min_child_weight: args.min_child_weight,
+                reg_lambda: args.reg_lambda,
+                reg_alpha: args.reg_alpha,
+                min_split_gain: args.min_split_gain,
+                deterministic: args.deterministic,
+                train_fraction: 0.8,
+                include_xgb_depthwise: args.include_xgb_depthwise,
+                pin_cpus: args.pin_cpus,
+                work_dir: args.work_dir,
+                lightgbm_bin: args.lightgbm_bin,
+                xgboost_bin: args.xgboost_bin,
+                perf_stat: args.perf_stat,
+                require_oracles: args.require_oracles,
+            };
+            let report = run_oracle_compare(&cfg)?;
+            let md = render_oracle_compare_markdown(&report);
+            print!("{md}");
+            if let Some(md_path) = &args.md_out {
+                write_text_file(&md, md_path)?;
+            }
+            if let Some(json_path) = &args.json_out {
+                write_json_file(&report, json_path)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("arborsum-bench error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}

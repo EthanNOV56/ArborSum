@@ -1,0 +1,56 @@
+# ArborSum
+
+Pure-Rust, CPU-first tree-model workspace targeting numerical rigor, predictable memory behavior, and explicit CPU performance engineering.
+
+## Workspace Topology
+
+ArborSum is organized as an acyclic Cargo workspace (Rust 2024, MSRV 1.85):
+
+| Layer | Crate | Role |
+| :--- | :--- | :--- |
+| L0 | `crates/arborsum-core` | Structured errors, cache-aligned gradient/histogram primitives, validated configurations, deterministic PRNG (`SplitMix64` / `Xoshiro256PlusPlus`), and canonical synthetic workloads |
+| L1 | `crates/arborsum-gbdt` | Histogram GBDT crate (M0 validated configuration entry point; full trainer in upcoming milestones) |
+| L1 | `crates/arborsum-forest` | Tree ensemble crate (M0 validated `ForestConfig`; Phase 2 CART / Random Forest / ExtraTrees / Isolation Forest) |
+| L1 | `crates/arborsum-shap` | TreeSHAP crate (M0 checked `ShapOutputLayout`; Phase 2 exact and linear TreeSHAP) |
+| L2 | `crates/arborsum` | Public facade crate re-exporting `core`, `gbdt`, `forest`, `shap`, and `VERSION` |
+| Dev | `crates/arborsum-bench` | Non-published synthetic workload generator, Linux `perf stat` wrapper, and LightGBM/XGBoost differential oracle harness (plus companion [xgb_oracle.cpp](crates/arborsum-bench/tools/xgb_oracle.cpp)) |
+
+## Current Status (Milestone M0)
+
+Milestone M0 establishes the virtual Cargo workspace, zero-dependency `arborsum-core` primitives, strict non-clamping configuration validation, bit-exact deterministic PRNGs, five reproducible synthetic benchmark workloads, minimal L1/L2 crate boundaries, and the `arborsum-bench` differential oracle harness.
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full multi-milestone roadmap and [AGENTS.md](AGENTS.md) for engineering invariants and verification gates.
+
+## Development Commands
+
+This repository uses [`just`](https://github.com/casey/just) for common workspace tasks:
+
+```sh
+just --list        # Show available recipes
+just fmt           # Format all workspace crates
+just fmt-check     # Verify formatting without modifying files
+just check-prod    # Type-check production crates only (default-members)
+just test-prod     # Run tests on production crates only
+just build-prod    # Build release artifacts for production crates only
+just build-profiling # Build profiling artifacts with DWARF line tables
+just check         # Type-check all workspace targets
+just test          # Run all workspace unit and integration tests
+just clippy        # Run clippy with -D warnings across all targets
+just doc           # Build workspace documentation with -D warnings
+just deny          # Audit dependencies, licenses, and advisories via cargo-deny
+just bench-build   # Build optimized release arborsum-bench binary
+just bench-generate --workload all --scale smoke
+just bench-oracle --workload all --scale smoke --threads 4
+just ci            # Run fmt-check, clippy, test, doc, and deny sequentially
+```
+
+To enable live C++ baseline comparisons in `bench-oracle`, place `lightgbm` and `xgb_oracle` on `PATH`, set `ARBORSUM_LIGHTGBM_BIN` / `ARBORSUM_XGBOOST_BIN`, or pass `--lightgbm-bin` / `--xgboost-bin`.
+
+## License
+
+Dual-licensed under either:
+
+- MIT License ([LICENSE-MIT](LICENSE-MIT))
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+
+at your option.

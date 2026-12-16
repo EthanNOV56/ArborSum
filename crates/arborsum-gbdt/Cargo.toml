@@ -1,0 +1,13 @@
+[package]
+name = "arborsum-gbdt"
+description = "Histogram gradient boosted decision trees for ArborSum"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+arborsum-core = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,63 @@
+# ArborSum workspace task runner
+
+default:
+    @just --list
+
+# Format all workspace crates
+fmt:
+    cargo fmt --all
+
+# Check formatting across the workspace
+fmt-check:
+    cargo fmt --all -- --check
+
+# Type-check production crates only (workspace default-members)
+check-prod:
+    cargo check --all-targets
+
+# Run tests on production crates only (workspace default-members)
+test-prod:
+    cargo test
+
+# Build optimized release artifacts for production crates only
+build-prod:
+    cargo build --release
+
+# Build profiling artifacts with DWARF line tables for perf/flamegraphs
+build-profiling:
+    cargo build --profile profiling
+
+# Type-check all workspace crates (including dev/bench crates)
+check:
+    cargo check --workspace --all-targets
+
+# Run all workspace unit and integration tests
+test:
+    cargo test --workspace
+
+# Run Clippy across all workspace targets, denying warnings
+clippy:
+    cargo clippy --workspace --all-targets -- -D warnings
+
+# Build workspace documentation without dependencies, denying warnings
+doc:
+    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+
+# Audit dependencies, licenses, advisories, and sources with cargo-deny
+deny:
+    cargo deny check
+
+# Build the optimized release benchmark and differential oracle harness
+bench-build:
+    cargo build --release -p arborsum-bench
+
+# Generate canonical synthetic datasets (pass CLI flags, e.g. `--workload all --scale smoke`)
+bench-generate *args:
+    cargo run --release -p arborsum-bench -- generate {{args}}
+
+# Run LightGBM / XGBoost differential oracle comparison (pass CLI flags, e.g. `--scale smoke`)
+bench-oracle *args:
+    cargo run --release -p arborsum-bench -- oracle-compare {{args}}
+
+# Run full local CI verification sequentially
+ci: fmt-check clippy test doc deny
