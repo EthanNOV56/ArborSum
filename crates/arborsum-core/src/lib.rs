@@ -7,6 +7,7 @@
 //! - [`types`]: Cache- and SIMD-friendly numeric primitives ([`GradHess`], [`HistBin`],
 //!   [`FeatureKind`]).
 //! - [`config`]: Strict, non-clamping validated configuration types.
+//! - [`parallel`]: Topology-aware spin-then-park thread pool and cache-line padding.
 //! - [`rng`]: Bit-exact deterministic PRNGs ([`SplitMix64`], [`Xoshiro256PlusPlus`]).
 //! - [`synthetic`]: Five canonical deterministic synthetic benchmark workloads.
 
@@ -15,6 +16,7 @@
 pub mod arena;
 pub mod config;
 pub mod error;
+pub mod parallel;
 pub mod rng;
 pub mod synthetic;
 pub mod types;
@@ -24,6 +26,9 @@ pub use config::{
     ParallelismConfig, RegularizationConfig, TreeGrowthConfig, TreeGrowthPolicy,
 };
 pub use error::{ArborError, Result};
+pub use parallel::{
+    CacheLineAligned, CachePadded, CpuTopology, DEFAULT_SPIN_ITERS, MAX_POOL_THREADS, ThreadPool,
+};
 pub use rng::{SplitMix64, Xoshiro256PlusPlus};
 pub use synthetic::{CsrMatrix, SyntheticDataset, SyntheticSpec, WorkloadKind, WorkloadScale};
 pub use types::{FeatureKind, GradHess, HistBin};
