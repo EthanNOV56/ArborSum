@@ -7,6 +7,7 @@ use std::sync::Mutex;
 
 use crate::arena::{DoubleIndexBuf, PerThreadScratch};
 use crate::config::DeterminismConfig;
+use crate::dataset::QuantizedDataset;
 use crate::error::{ArborError, Result};
 use crate::parallel::{CacheLineAligned, MAX_POOL_THREADS, ThreadPool};
 use crate::partition::scalar::{
@@ -92,6 +93,23 @@ struct FastScatterSlot<'a> {
 struct CopyBackSlot<'a> {
     dst: &'a mut [u32],
     src: &'a [u32],
+}
+
+/// Feature index paired with its [`SplitDecision`] for [`DataPartition::split_feature`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FeatureSplit<'a> {
+    /// Zero-based feature index inside a [`QuantizedDataset`].
+    pub feature: usize,
+    /// Threshold or categorical bitset routing rule for `feature`.
+    pub decision: SplitDecision<'a>,
+}
+
+impl<'a> FeatureSplit<'a> {
+    /// Constructs a new [`FeatureSplit`] pairing `feature` with `decision`.
+    #[inline]
+    pub const fn new(feature: usize, decision: SplitDecision<'a>) -> Self {
+        Self { feature, decision }
+    }
 }
 
 /// Pre-allocated zero-iteration-allocation sample partitioner operating over [`DoubleIndexBuf`].
@@ -263,6 +281,22 @@ impl DataPartition {
         } else {
             self.split_parallel_fast(indices, range, column, decision, pool, use_avx2)
         }
+    }
+
+    /// Convenience bridge partitioning `indices.active()[range]` directly against
+    /// `split.feature` of a [`QuantizedDataset`], enforcing exact per-feature `num_bins`
+    /// validation with zero heap allocations.
+    pub fn split_feature(
+        &mut self,
+        indices: &mut DoubleIndexBuf,
+        range: NodeRange,
+        dataset: &QuantizedDataset,
+        split: FeatureSplit<'_>,
+        determinism: &DeterminismConfig,
+        pool: &ThreadPool,
+    ) -> Result<(NodeRange, NodeRange)> {
+        let column = dataset.partition_column(split.feature)?;
+        self.split(indices, range, column, split.decision, determinism, pool)
     }
 
     /// Order-preserving two-pass parallel prefix-sum split (`1T == NT` bit-for-bit identical).
@@ -2216,5 +2250,142 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn split_feature_enforces_exact_meta_num_bins_and_matches_split() {
+        use crate::config::BinningConfig;
+        use crate::dataset::RowMajorView;
+        use crate::types::FeatureKind;
+
+        const N: usize = 96;
+        let mut data = Vec::with_capacity(N * 2);
+        for r in 0..N {
+            data.push((r % 6) as f32);
+            data.push(if r % 8 == 0 {
+                (r % 3) as f32 + 1.0
+            } else {
+                0.0
+            });
+        }
+
+        let kinds = [FeatureKind::Numerical, FeatureKind::Numerical];
+        let binning = BinningConfig {
+            max_bin: 16,
+            min_data_in_bin: 2,
+            subsample_for_bin: 128,
+            sparse_threshold: 0.7,
+            ..BinningConfig::default()
+        };
+        let det = DeterminismConfig {
+            seed: 9,
+            deterministic: true,
+            deterministic_row_block_size: 32,
+        };
+        let pool1 = ThreadPool::new(1).unwrap();
+        let pool4 = ThreadPool::new(4).unwrap();
+
+        let (ds, _) = QuantizedDataset::from_row_major_f32(
+            RowMajorView::try_new(&data, N, 2).unwrap(),
+            &kinds,
+            &binning,
+            &det,
+            &pool4,
+        )
+        .unwrap();
+
+        let meta0 = ds.column_meta(0).unwrap();
+        assert!(meta0.num_bins < 256);
+
+        let mut part = DataPartition::try_new(N, 4).unwrap();
+        let mut idx1 = DoubleIndexBuf::try_new(N).unwrap();
+        let mut idx4 = DoubleIndexBuf::try_new(N).unwrap();
+
+        // Out-of-bounds threshold == meta0.num_bins (< 256) MUST be rejected by split_feature!
+        let bad_dec = SplitDecision {
+            kind: SplitKind::Numerical {
+                threshold: meta0.num_bins,
+            },
+            missing_bin: None,
+            default_left: false,
+        };
+        assert!(matches!(
+            part.split_feature(
+                &mut idx1,
+                part.root_range(),
+                &ds,
+                FeatureSplit::new(0, bad_dec),
+                &det,
+                &pool1
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+
+        // Out-of-bounds feature index rejected.
+        let valid_dec = SplitDecision {
+            kind: SplitKind::Numerical { threshold: 2 },
+            missing_bin: None,
+            default_left: false,
+        };
+        assert!(matches!(
+            part.split_feature(
+                &mut idx1,
+                part.root_range(),
+                &ds,
+                FeatureSplit::new(2, valid_dec),
+                &det,
+                &pool1
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+
+        // Valid split_feature matches direct split and is 1T == 4T bit-identical.
+        let (l1, r1) = part
+            .split_feature(
+                &mut idx1,
+                part.root_range(),
+                &ds,
+                FeatureSplit::new(0, valid_dec),
+                &det,
+                &pool1,
+            )
+            .unwrap();
+        let (l4, r4) = part
+            .split_feature(
+                &mut idx4,
+                part.root_range(),
+                &ds,
+                FeatureSplit::new(0, valid_dec),
+                &det,
+                &pool4,
+            )
+            .unwrap();
+        assert_eq!((l1, r1), (l4, r4));
+        assert_eq!(idx1.active(), idx4.active());
+
+        // Sparse feature 1 also partitions cleanly via split_feature.
+        assert!(ds.column(1).unwrap().is_sparse());
+        let sparse_dec = SplitDecision {
+            kind: SplitKind::Numerical { threshold: 0 },
+            missing_bin: None,
+            default_left: false,
+        };
+        let (sl, sr) = part
+            .split_feature(
+                &mut idx4,
+                part.root_range(),
+                &ds,
+                FeatureSplit::new(1, sparse_dec),
+                &det,
+                &pool4,
+            )
+            .unwrap();
+        assert_eq!(sl.len + sr.len, N);
+        for &rid in &idx4.active()[sl.as_range()] {
+            assert_eq!(ds.bin_at(rid as usize, 1).unwrap(), 0);
+        }
+        for &rid in &idx4.active()[sr.as_range()] {
+            assert!(ds.bin_at(rid as usize, 1).unwrap() > 0);
+        }
     }
 }

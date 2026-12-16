@@ -2,8 +2,13 @@
 
 #![deny(unsafe_code)]
 
+use crate::binning::{BinMappers, DEFAULT_STREAMING_BLOCK_ROWS, StreamingRowBlockBuilder};
+use crate::config::{BinningConfig, DeterminismConfig};
 use crate::dataset::column::{FeatureColumn, FeatureColumnMeta};
+use crate::dataset::views::{ColMajorView, CsrView, RowBlockView, RowMajorView};
 use crate::error::{ArborError, Result};
+use crate::parallel::ThreadPool;
+use crate::partition::PartitionColumn;
 use crate::types::FeatureKind;
 
 /// Validated column-major quantized tabular dataset (Stage 1A).
@@ -172,6 +177,166 @@ impl QuantizedDataset {
             + self.column_meta.capacity() * core::mem::size_of::<FeatureColumnMeta>()
             + self.columns.capacity() * core::mem::size_of::<FeatureColumn>();
         col_bytes + meta_bytes
+    }
+
+    /// Borrows feature `feature` as a zero-copy [`PartitionColumn`] carrying its exact
+    /// [`FeatureColumnMeta::num_bins`] bound for [`crate::partition::DataPartition`].
+    #[inline]
+    pub fn partition_column(&self, feature: usize) -> Result<PartitionColumn<'_>> {
+        let col = self.column(feature)?;
+        let meta = self.column_meta(feature)?;
+        col.as_partition_column_with_bins(meta.num_bins)
+    }
+
+    /// Quantizes any zero-copy [`RowBlockView`] into a [`QuantizedDataset`] and fitted
+    /// [`BinMappers`] by streaming internal `16,384`-row sub-blocks through
+    /// [`StreamingRowBlockBuilder`] without ever materializing a full dense `f64` matrix.
+    pub fn from_block(
+        view: RowBlockView<'_>,
+        feature_kinds: &[FeatureKind],
+        binning: &BinningConfig,
+        determinism: &DeterminismConfig,
+        pool: &ThreadPool,
+    ) -> Result<(Self, BinMappers)> {
+        if feature_kinds.len() != view.n_cols() {
+            return Err(ArborError::ShapeMismatch {
+                context: "QuantizedDataset::from_block",
+                expected: view.n_cols(),
+                actual: feature_kinds.len(),
+            });
+        }
+
+        let n_rows = view.n_rows();
+        let mut builder =
+            StreamingRowBlockBuilder::try_new(feature_kinds.to_vec(), *binning, *determinism)?;
+
+        let mut start = 0usize;
+        while start < n_rows {
+            let end = (start + DEFAULT_STREAMING_BLOCK_ROWS).min(n_rows);
+            let sub = view.slice_rows(start..end)?;
+            builder.push_pass1(sub, pool)?;
+            start = end;
+        }
+
+        let mut quantizer = builder.finish_pass1(pool)?;
+
+        let mut start = 0usize;
+        while start < n_rows {
+            let end = (start + DEFAULT_STREAMING_BLOCK_ROWS).min(n_rows);
+            let sub = view.slice_rows(start..end)?;
+            quantizer.push_pass2(sub, pool)?;
+            start = end;
+        }
+
+        quantizer.finish()
+    }
+
+    /// Quantizes a validated row-major `f32` matrix view via [`Self::from_block`].
+    #[inline]
+    pub fn from_row_major_f32(
+        view: RowMajorView<'_, f32>,
+        feature_kinds: &[FeatureKind],
+        binning: &BinningConfig,
+        determinism: &DeterminismConfig,
+        pool: &ThreadPool,
+    ) -> Result<(Self, BinMappers)> {
+        Self::from_block(
+            RowBlockView::from(view),
+            feature_kinds,
+            binning,
+            determinism,
+            pool,
+        )
+    }
+
+    /// Quantizes a validated row-major `f64` matrix view via [`Self::from_block`].
+    #[inline]
+    pub fn from_row_major_f64(
+        view: RowMajorView<'_, f64>,
+        feature_kinds: &[FeatureKind],
+        binning: &BinningConfig,
+        determinism: &DeterminismConfig,
+        pool: &ThreadPool,
+    ) -> Result<(Self, BinMappers)> {
+        Self::from_block(
+            RowBlockView::from(view),
+            feature_kinds,
+            binning,
+            determinism,
+            pool,
+        )
+    }
+
+    /// Quantizes a validated column-major `f32` matrix view via [`Self::from_block`].
+    #[inline]
+    pub fn from_col_major_f32(
+        view: ColMajorView<'_, f32>,
+        feature_kinds: &[FeatureKind],
+        binning: &BinningConfig,
+        determinism: &DeterminismConfig,
+        pool: &ThreadPool,
+    ) -> Result<(Self, BinMappers)> {
+        Self::from_block(
+            RowBlockView::from(view),
+            feature_kinds,
+            binning,
+            determinism,
+            pool,
+        )
+    }
+
+    /// Quantizes a validated column-major `f64` matrix view via [`Self::from_block`].
+    #[inline]
+    pub fn from_col_major_f64(
+        view: ColMajorView<'_, f64>,
+        feature_kinds: &[FeatureKind],
+        binning: &BinningConfig,
+        determinism: &DeterminismConfig,
+        pool: &ThreadPool,
+    ) -> Result<(Self, BinMappers)> {
+        Self::from_block(
+            RowBlockView::from(view),
+            feature_kinds,
+            binning,
+            determinism,
+            pool,
+        )
+    }
+
+    /// Quantizes a validated CSR `f32` matrix view via [`Self::from_block`].
+    #[inline]
+    pub fn from_csr_f32(
+        view: CsrView<'_, f32>,
+        feature_kinds: &[FeatureKind],
+        binning: &BinningConfig,
+        determinism: &DeterminismConfig,
+        pool: &ThreadPool,
+    ) -> Result<(Self, BinMappers)> {
+        Self::from_block(
+            RowBlockView::from(view),
+            feature_kinds,
+            binning,
+            determinism,
+            pool,
+        )
+    }
+
+    /// Quantizes a validated CSR `f64` matrix view via [`Self::from_block`].
+    #[inline]
+    pub fn from_csr_f64(
+        view: CsrView<'_, f64>,
+        feature_kinds: &[FeatureKind],
+        binning: &BinningConfig,
+        determinism: &DeterminismConfig,
+        pool: &ThreadPool,
+    ) -> Result<(Self, BinMappers)> {
+        Self::from_block(
+            RowBlockView::from(view),
+            feature_kinds,
+            binning,
+            determinism,
+            pool,
+        )
     }
 }
 
@@ -376,6 +541,160 @@ mod tests {
         assert!(matches!(
             QuantizedDataset::try_new(4, vec![bad_dense], vec![valid_meta]),
             Err(ArborError::InvalidData { .. })
+        ));
+    }
+
+    #[test]
+    fn quantized_dataset_from_views_and_partition_column_bridge() {
+        #[cfg(miri)]
+        const N: usize = 64;
+        #[cfg(not(miri))]
+        const N: usize = DEFAULT_STREAMING_BLOCK_ROWS + 517;
+
+        let kinds = [
+            FeatureKind::Numerical,
+            FeatureKind::Categorical { cardinality: 8 },
+        ];
+        let mut rm_f32 = Vec::with_capacity(N * 2);
+        for r in 0..N {
+            rm_f32.push(if r % 20 == 0 {
+                f32::NAN
+            } else if r % 10 == 0 {
+                0.0
+            } else {
+                ((r % 17) as f32) - 8.0
+            });
+            rm_f32.push(if r % 15 == 0 {
+                0.0
+            } else {
+                ((r % 5) + 1) as f32
+            });
+        }
+        let rm_f64: Vec<f64> = rm_f32.iter().map(|&v| f64::from(v)).collect();
+
+        let mut cm_f32 = Vec::with_capacity(N * 2);
+        let mut cm_f64 = Vec::with_capacity(N * 2);
+        for c in 0..2 {
+            for r in 0..N {
+                cm_f32.push(rm_f32[r * 2 + c]);
+                cm_f64.push(rm_f64[r * 2 + c]);
+            }
+        }
+
+        let mut indptr = Vec::with_capacity(N + 1);
+        let mut indices = Vec::new();
+        let mut csr_f32_vals = Vec::new();
+        let mut csr_f64_vals = Vec::new();
+        indptr.push(0);
+        for r in 0..N {
+            for c in 0..2 {
+                let v = rm_f32[r * 2 + c];
+                if v.is_nan() || v != 0.0 {
+                    indices.push(c as u32);
+                    csr_f32_vals.push(v);
+                    csr_f64_vals.push(f64::from(v));
+                }
+            }
+            indptr.push(csr_f32_vals.len());
+        }
+
+        let binning = BinningConfig {
+            max_bin: 32,
+            min_data_in_bin: 2,
+            subsample_for_bin: 256,
+            sparse_threshold: 0.7,
+            ..BinningConfig::default()
+        };
+        let det = DeterminismConfig {
+            seed: 77,
+            deterministic: true,
+            ..DeterminismConfig::default()
+        };
+        let pool = ThreadPool::new(2).unwrap();
+
+        let (ds_rm32, m_rm32) = QuantizedDataset::from_row_major_f32(
+            RowMajorView::try_new(&rm_f32, N, 2).unwrap(),
+            &kinds,
+            &binning,
+            &det,
+            &pool,
+        )
+        .unwrap();
+        let (ds_rm64, m_rm64) = QuantizedDataset::from_row_major_f64(
+            RowMajorView::try_new(&rm_f64, N, 2).unwrap(),
+            &kinds,
+            &binning,
+            &det,
+            &pool,
+        )
+        .unwrap();
+        let (ds_cm32, m_cm32) = QuantizedDataset::from_col_major_f32(
+            ColMajorView::try_new(&cm_f32, N, 2).unwrap(),
+            &kinds,
+            &binning,
+            &det,
+            &pool,
+        )
+        .unwrap();
+        let (ds_cm64, m_cm64) = QuantizedDataset::from_col_major_f64(
+            ColMajorView::try_new(&cm_f64, N, 2).unwrap(),
+            &kinds,
+            &binning,
+            &det,
+            &pool,
+        )
+        .unwrap();
+        let (ds_csr32, m_csr32) = QuantizedDataset::from_csr_f32(
+            CsrView::try_new(N, 2, &indptr, &indices, &csr_f32_vals).unwrap(),
+            &kinds,
+            &binning,
+            &det,
+            &pool,
+        )
+        .unwrap();
+        let (ds_csr64, m_csr64) = QuantizedDataset::from_csr_f64(
+            CsrView::try_new(N, 2, &indptr, &indices, &csr_f64_vals).unwrap(),
+            &kinds,
+            &binning,
+            &det,
+            &pool,
+        )
+        .unwrap();
+
+        assert_eq!(m_rm32, m_rm64);
+        assert_eq!(m_rm32, m_cm32);
+        assert_eq!(m_rm32, m_cm64);
+        assert_eq!(m_rm32, m_csr32);
+        assert_eq!(m_rm32, m_csr64);
+
+        assert_eq!(ds_rm32, ds_rm64);
+        assert_eq!(ds_rm32, ds_cm32);
+        assert_eq!(ds_rm32, ds_cm64);
+        assert_eq!(ds_rm32, ds_csr32);
+        assert_eq!(ds_rm32, ds_csr64);
+
+        let pc0 = ds_rm32.partition_column(0).unwrap();
+        assert_eq!(pc0.num_rows(), N);
+        assert_eq!(pc0.num_bins(), ds_rm32.column_meta(0).unwrap().num_bins);
+        assert!(matches!(
+            ds_rm32.partition_column(2),
+            Err(ArborError::InvalidData { .. })
+        ));
+
+        // Feature-kind length mismatch rejected explicitly.
+        assert!(matches!(
+            QuantizedDataset::from_row_major_f32(
+                RowMajorView::try_new(&rm_f32, N, 2).unwrap(),
+                &[FeatureKind::Numerical],
+                &binning,
+                &det,
+                &pool,
+            ),
+            Err(ArborError::ShapeMismatch {
+                expected: 2,
+                actual: 1,
+                ..
+            })
         ));
     }
 }

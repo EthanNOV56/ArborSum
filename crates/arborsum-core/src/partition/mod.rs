@@ -22,7 +22,7 @@ use core::ops::Range;
 
 use crate::error::{ArborError, Result};
 
-pub use data_partition::DataPartition;
+pub use data_partition::{DataPartition, FeatureSplit};
 
 /// Contiguous `[start .. start + len)` node slice inside [`crate::arena::DoubleIndexBuf::active`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

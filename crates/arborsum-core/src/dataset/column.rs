@@ -12,6 +12,7 @@
 
 use crate::arena::AlignedVec;
 use crate::error::{ArborError, Result};
+use crate::partition::PartitionColumn;
 use crate::types::FeatureKind;
 
 /// Maximum number of bins representable in `u8` (`0..=255`).
@@ -645,6 +646,122 @@ impl FeatureColumn {
             } => {
                 row_indices.len() * core::mem::size_of::<u32>()
                     + bins.len() * core::mem::size_of::<u16>()
+            }
+        }
+    }
+
+    /// Borrows this column as a zero-copy [`PartitionColumn`] using the storage layout's maximum
+    /// bin capacity (`1` for [`Self::Trivial`], `256` for [`Self::DenseU8`]/[`Self::SparseU8`],
+    /// and `u16::MAX` for [`Self::SparseU16`]).
+    ///
+    /// To enforce exact per-feature `num_bins` validation against [`FeatureColumnMeta::num_bins`],
+    /// use [`Self::as_partition_column_with_bins`] or
+    /// [`crate::dataset::QuantizedDataset::partition_column`].
+    #[inline]
+    pub fn as_partition_column(&self) -> PartitionColumn<'_> {
+        match self {
+            Self::Trivial { num_rows } => PartitionColumn::Trivial {
+                num_rows: *num_rows,
+            },
+            Self::DenseU8 { bins } => PartitionColumn::DenseU8 {
+                bins: bins.as_slice(),
+                num_bins: MAX_U8_BINS,
+            },
+            Self::SparseU8 {
+                num_rows,
+                row_indices,
+                bins,
+                most_freq_bin,
+            } => PartitionColumn::SparseU8 {
+                num_rows: *num_rows,
+                num_bins: MAX_U8_BINS,
+                row_indices: row_indices.as_slice(),
+                bins: bins.as_slice(),
+                most_freq_bin: *most_freq_bin,
+            },
+            Self::SparseU16 {
+                num_rows,
+                row_indices,
+                bins,
+                most_freq_bin,
+            } => PartitionColumn::SparseU16 {
+                num_rows: *num_rows,
+                num_bins: u16::MAX,
+                row_indices: row_indices.as_slice(),
+                bins: bins.as_slice(),
+                most_freq_bin: *most_freq_bin,
+            },
+        }
+    }
+
+    /// Borrows this column as a zero-copy [`PartitionColumn`] carrying an explicit validated
+    /// `num_bins` upper bound (e.g., from [`FeatureColumnMeta::num_bins`]).
+    pub fn as_partition_column_with_bins(&self, num_bins: u16) -> Result<PartitionColumn<'_>> {
+        const CTX: &str = "FeatureColumn::as_partition_column_with_bins";
+        match self {
+            Self::Trivial { num_rows } => {
+                if num_bins != 1 {
+                    return Err(ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!("Trivial column requires num_bins == 1, got {num_bins}"),
+                    });
+                }
+                Ok(PartitionColumn::Trivial {
+                    num_rows: *num_rows,
+                })
+            }
+            Self::DenseU8 { bins } => {
+                validate_u8_num_bins(CTX, num_bins)?;
+                Ok(PartitionColumn::DenseU8 {
+                    bins: bins.as_slice(),
+                    num_bins,
+                })
+            }
+            Self::SparseU8 {
+                num_rows,
+                row_indices,
+                bins,
+                most_freq_bin,
+            } => {
+                validate_u8_num_bins(CTX, num_bins)?;
+                if u16::from(*most_freq_bin) >= num_bins {
+                    return Err(ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!(
+                            "SparseU8 most_freq_bin ({most_freq_bin}) out of bounds for num_bins={num_bins}"
+                        ),
+                    });
+                }
+                Ok(PartitionColumn::SparseU8 {
+                    num_rows: *num_rows,
+                    num_bins,
+                    row_indices: row_indices.as_slice(),
+                    bins: bins.as_slice(),
+                    most_freq_bin: *most_freq_bin,
+                })
+            }
+            Self::SparseU16 {
+                num_rows,
+                row_indices,
+                bins,
+                most_freq_bin,
+            } => {
+                validate_u16_num_bins(CTX, num_bins)?;
+                if *most_freq_bin >= num_bins {
+                    return Err(ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!(
+                            "SparseU16 most_freq_bin ({most_freq_bin}) out of bounds for num_bins={num_bins}"
+                        ),
+                    });
+                }
+                Ok(PartitionColumn::SparseU16 {
+                    num_rows: *num_rows,
+                    num_bins,
+                    row_indices: row_indices.as_slice(),
+                    bins: bins.as_slice(),
+                    most_freq_bin: *most_freq_bin,
+                })
             }
         }
     }
@@ -1735,5 +1852,85 @@ mod tests {
         for unwritten in [1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 15, 22] {
             assert_eq!(col_dense_u8.bin_at(unwritten).unwrap(), 4);
         }
+    }
+
+    #[test]
+    fn feature_column_as_partition_column_bridges_all_layouts() {
+        let trivial = FeatureColumn::try_new_trivial(8).unwrap();
+        let dense =
+            FeatureColumn::try_new_dense_u8(AlignedVec::try_zeroed(8).unwrap(), 12).unwrap();
+
+        let mut ri8 = AlignedVec::new();
+        ri8.try_push(2).unwrap();
+        let mut b8 = AlignedVec::new();
+        b8.try_push(5).unwrap();
+        let sparse8 = FeatureColumn::try_new_sparse_u8(8, 12, ri8, b8, 3).unwrap();
+
+        let mut ri16 = AlignedVec::new();
+        ri16.try_push(6).unwrap();
+        let mut b16 = AlignedVec::new();
+        b16.try_push(290).unwrap();
+        let sparse16 = FeatureColumn::try_new_sparse_u16(8, 300, ri16, b16, 4).unwrap();
+
+        // Zero-copy default-domain views.
+        let pt = trivial.as_partition_column();
+        assert_eq!(pt.num_rows(), 8);
+        assert_eq!(pt.num_bins(), 1);
+        assert!(pt.validate().is_ok());
+
+        let pd = dense.as_partition_column();
+        assert_eq!(pd.num_rows(), 8);
+        assert_eq!(pd.num_bins(), 256);
+        assert!(pd.validate().is_ok());
+
+        let ps8 = sparse8.as_partition_column();
+        assert_eq!(ps8.num_rows(), 8);
+        assert_eq!(ps8.num_bins(), 256);
+        assert!(ps8.validate().is_ok());
+
+        let ps16 = sparse16.as_partition_column();
+        assert_eq!(ps16.num_rows(), 8);
+        assert_eq!(ps16.num_bins(), u16::MAX);
+        assert!(ps16.validate().is_ok());
+
+        // Exact num_bins views & invalid num_bins rejections.
+        assert_eq!(
+            trivial.as_partition_column_with_bins(1).unwrap().num_bins(),
+            1
+        );
+        assert!(matches!(
+            trivial.as_partition_column_with_bins(2),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert_eq!(
+            dense.as_partition_column_with_bins(12).unwrap().num_bins(),
+            12
+        );
+        assert!(matches!(
+            dense.as_partition_column_with_bins(257),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert_eq!(
+            sparse8
+                .as_partition_column_with_bins(12)
+                .unwrap()
+                .num_bins(),
+            12
+        );
+        assert!(matches!(
+            sparse8.as_partition_column_with_bins(3),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert_eq!(
+            sparse16
+                .as_partition_column_with_bins(300)
+                .unwrap()
+                .num_bins(),
+            300
+        );
+        assert!(matches!(
+            sparse16.as_partition_column_with_bins(4),
+            Err(ArborError::InvalidData { .. })
+        ));
     }
 }
