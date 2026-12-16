@@ -2752,10 +2752,10 @@ pub fn build_efb_bundles(
             usize::MAX
         };
 
-        let search_len = open.len().min(MAX_SEARCH_BUNDLES);
+        let search_start = open.len().saturating_sub(MAX_SEARCH_BUNDLES);
         let mut best: Option<(usize, usize)> = None;
 
-        for (b_idx, bundle) in open.iter().enumerate().take(search_len) {
+        for (b_idx, bundle) in open.iter().enumerate().skip(search_start) {
             // 1. Overflow-proof bin capacity guard in `usize`.
             if bundle.total_bins_usize + span_f > max_bundle_bins_usize {
                 continue;
@@ -2809,8 +2809,19 @@ pub fn build_efb_bundles(
             bundle.unique_occupied += nnz_f - best_new_conflicts;
             bundle.conflict_count += best_new_conflicts;
             bundle.members.push(cand.feature);
-        } else if open.len() < MAX_SEARCH_BUNDLES {
-            let mut occ_bits = vec![0u64; bitmap_words];
+        } else {
+            // Reclaim and recycle the bitmap of the bundle leaving the trailing `MAX_SEARCH_BUNDLES`
+            // window (`materialize_bundle` never reads `occ_bits`), capping live bitmap RAM at
+            // `<= MAX_SEARCH_BUNDLES` bitmaps while allowing unlimited output bundles and immunity
+            // to leading high-degree singleton poisoning.
+            let mut occ_bits = if open.len() >= MAX_SEARCH_BUNDLES {
+                let evict_idx = open.len() - MAX_SEARCH_BUNDLES;
+                let mut recycled = core::mem::take(&mut open[evict_idx].occ_bits);
+                recycled.fill(0);
+                recycled
+            } else {
+                vec![0u64; bitmap_words]
+            };
             for &r in cand.row_indices {
                 let idx = r as usize;
                 occ_bits[idx >> 6] |= 1u64 << (idx & 63);
@@ -4543,6 +4554,91 @@ mod tests {
             build_efb_bundles(n_rows, &conflict_cols, &conflict_metas, spec, &pool).unwrap();
         assert!(set_c.bundles.is_empty());
         assert!(set_c.feature_to_bundle.iter().all(Option::is_none));
+
+        // 3. F1-1B regression (singleton-poisoning immunity): 135 high-degree conflicting hubs
+        //    (occupying rows 0..8, sorted first) + 16 one-hot columns (2 mutually exclusive blocks
+        //    of 8 cols on rows {c, 16+c} and {c, 24+c}) MUST still produce 2 bundles of 8 cols!
+        let hub_meta = make_meta(2, 0, 0, false, 56.0 / 64.0);
+        let onehot_meta = make_meta(2, 0, 0, false, 62.0 / 64.0);
+        let hub_entries: Vec<(u32, u16)> = (0..8u32).map(|r| (r, 1)).collect();
+        let mut poison_cols = Vec::with_capacity(n_conflict + 16);
+        let mut poison_metas = Vec::with_capacity(n_conflict + 16);
+        for _ in 0..n_conflict {
+            poison_cols.push(make_sparse_col(n_rows, &hub_meta, &hub_entries));
+            poison_metas.push(hub_meta);
+        }
+        for c in 0..8u32 {
+            poison_cols.push(make_sparse_col(
+                n_rows,
+                &onehot_meta,
+                &[(c, 1), (16 + c, 1)],
+            ));
+            poison_metas.push(onehot_meta);
+        }
+        for c in 0..8u32 {
+            poison_cols.push(make_sparse_col(
+                n_rows,
+                &onehot_meta,
+                &[(c, 1), (24 + c, 1)],
+            ));
+            poison_metas.push(onehot_meta);
+        }
+        let set_poison =
+            build_efb_bundles(n_rows, &poison_cols, &poison_metas, spec, &pool).unwrap();
+        assert_eq!(set_poison.bundles.len(), 2);
+        for bundle in &set_poison.bundles {
+            assert_eq!(bundle.sub_features().len(), 8);
+            assert_eq!(bundle.conflict_count(), 0);
+        }
+        assert!(
+            set_poison.feature_to_bundle[..n_conflict]
+                .iter()
+                .all(Option::is_none),
+            "conflicting hubs must remain unbundled singletons"
+        );
+        assert!(
+            set_poison.feature_to_bundle[n_conflict..]
+                .iter()
+                .all(Option::is_some),
+            "all 16 one-hot columns must bundle cleanly without singleton poisoning"
+        );
+
+        // 4. F1-1B regression (> 128 output bundles): 150 disjoint 2-feature blocks (300 cols,
+        //    num_bins = 129, max_bundle_bins = 257 => at most 2 cols/bundle) MUST produce 150 bundles!
+        let n_blocks = 150usize;
+        let n_block_rows = n_blocks * 2;
+        let block_meta = make_meta(
+            129,
+            0,
+            0,
+            false,
+            (n_block_rows - 1) as f64 / n_block_rows as f64,
+        );
+        let mut block_cols = Vec::with_capacity(n_blocks * 2);
+        let mut block_metas = Vec::with_capacity(n_blocks * 2);
+        for f in 0..(n_blocks * 2) {
+            block_cols.push(make_sparse_col(n_block_rows, &block_meta, &[(f as u32, 1)]));
+            block_metas.push(block_meta);
+        }
+        let set_150 = build_efb_bundles(
+            n_block_rows,
+            &block_cols,
+            &block_metas,
+            EfbSpec {
+                max_conflict_rate: 0.0,
+                sparse_threshold: 0.7,
+                max_bundle_bins: 257,
+            },
+            &pool,
+        )
+        .unwrap();
+        assert_eq!(set_150.bundles.len(), n_blocks);
+        assert!(set_150.feature_to_bundle.iter().all(Option::is_some));
+        for bundle in &set_150.bundles {
+            assert_eq!(bundle.sub_features().len(), 2);
+            assert_eq!(bundle.total_bins(), 257);
+            assert_eq!(bundle.conflict_count(), 0);
+        }
     }
 
     // Real WideSparseEfb synthetic workload compression & 1T == 4T verification (skipped under Miri).
