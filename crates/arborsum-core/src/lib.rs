@@ -12,6 +12,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod arena;
 pub mod config;
 pub mod error;
 pub mod rng;
