@@ -3,18 +3,23 @@
 //! `arborsum-gbdt` is a 100% safe-Rust (`#![forbid(unsafe_code)]`), zero-external-dependency L1
 //! algorithm crate built strictly atop `arborsum-core`:
 //!
-//! - [`objective`]: Extensible [`Objective`] trait, [`TrainingTargets`], and built-in
-//!   [`L2Objective`] & [`BinaryLogLossObjective`].
+//! - [`objective`]: Extensible [`Objective`] trait, [`TrainingTargets`], [`LeafRenewalContext`],
+//!   and all 9 built-in objectives (`L2`, `L1`, `Huber`, `Quantile`, `Poisson`, `Tweedie`,
+//!   `BinaryLogLoss`, `MulticlassSoftmax`, `LambdaRank`).
 //! - [`split`]: Exact `-2 * obj(w)` gain evaluation, L1/L2/`max_delta_step`/`path_smooth`
 //!   regularization, single-pass missing-value routing, `{all finite} vs {NaN}` isolation,
+//!   exact Fisher `O(K log K)` optimal categorical partitioning with complement-aware raw-category
+//!   bitset encoding, monotone bound propagation, packed-`u64` whole-path interaction constraints,
 //!   exact integer `u32` bin counts, and strict total-order tie-breaking.
 //! - [`builder`]: Zero-allocation [`GbdtWorkspace`] implementing unified leaf-wise & depth-wise
-//!   tree growth, `sub_depth < 8` cancellation-guarded histogram subtraction, Knuth Algorithm S
-//!   row/feature subsampling, quantized OOB score updates, and `0`-ULP `1T == NT` /
-//!   `ForceColWise == ForceRowWise == Auto` determinism.
-//! - [`model`]: User-facing [`GbdtBooster`], [`FitOptions`], and [`GbdtModel`] fit/predict APIs.
-//! - [`metrics`]: Weighted & unweighted regression (`mse`, `rmse`, `r2_score`) and binary
-//!   classification (`binary_logloss`, `binary_logloss_from_raw`, `accuracy`) evaluation metrics.
+//!   tree growth, multi-output softmax workspaces, `O(N)` GOSS sampling, `L1`/`Quantile` leaf
+//!   renewal, `sub_depth < 8` cancellation-guarded histogram subtraction, Knuth Algorithm S
+//!   row/feature subsampling, quantized OOB & incremental validation score updates, and `0`-ULP
+//!   `1T == NT` / `ForceColWise == ForceRowWise == Auto` determinism.
+//! - [`model`]: User-facing [`GbdtBooster`], [`FitOptions`], [`EvalSet`], [`EvalFeatures`],
+//!   and [`GbdtModel`] fit/predict/early-stopping APIs.
+//! - [`metrics`]: Extensible [`Metric`] trait, 10 built-in deterministic metrics,
+//!   [`EarlyStoppingTracker`], and weighted regression/classification evaluation helpers.
 
 #![forbid(unsafe_code)]
 
@@ -25,18 +30,30 @@ pub mod objective;
 pub mod split;
 
 pub use arborsum_core::{
-    ArborError, BoostingConfig, ObjectiveSpec, Result, TreeGrowthConfig, TreeGrowthPolicy,
+    ArborError, BoostingConfig, FeatureKind, GossConfig, ObjectiveSpec, Result, TreeGrowthConfig,
+    TreeGrowthPolicy,
 };
 pub use builder::{CompiledTreeBuffer, GbdtWorkspace};
-pub use metrics::TrainingMetric;
-pub use model::{FitOptions, GbdtBooster, GbdtModel};
+pub use metrics::{
+    BinaryAuc, BinaryLogLoss, BuiltinMetric, EarlyStopAction, EarlyStoppingTracker, EvalTargets,
+    HuberLoss, Mae, Metric, MulticlassLogLoss, NdcgAtK, PoissonDeviance, QuantileLoss, Rmse,
+    TrainingMetric, TweedieDeviance,
+};
+pub use model::{EvalFeatures, EvalSet, FitOptions, GbdtBooster, GbdtModel};
 pub use objective::{
-    BinaryLogLossObjective, L2Objective, Objective, TrainingTargets, objective_from_spec,
-    validate_supported_objective,
+    BinaryLogLossObjective, HuberObjective, L1Objective, L2Objective, LambdaRankObjective,
+    LeafRenewalContext, MulticlassSoftmaxObjective, Objective, PoissonObjective, QuantileObjective,
+    TrainingTargets, TweedieObjective, objective_from_spec, validate_supported_objective,
 };
 pub use split::{
-    CandidateSplit, compute_leaf_weight, evaluate_numerical_feature_split, leaf_gain,
-    leaf_gain_given_weight, leaf_gain_unconstrained, soft_threshold_l1,
+    CandidateSplit, CatBinEntry, CategoricalSplitParams, DEFAULT_MAX_CAT_THRESHOLD,
+    InteractionTracker, MAX_RAW_CAT_BITSET_ID, MonotoneBounds, SplitWorkspace, compute_leaf_weight,
+    compute_leaf_weight_with_bounds, compute_node_score_at_weight, encode_raw_categorical_bitset,
+    evaluate_categorical_feature_split, evaluate_numerical_feature_split,
+    evaluate_numerical_feature_split_with_bounds, fill_quantized_categorical_bitset,
+    fill_quantized_categorical_bitset_with_missing, leaf_gain, leaf_gain_given_weight,
+    leaf_gain_unconstrained, leaf_gain_with_bounds, propagate_monotone_bounds, soft_threshold_l1,
+    validate_monotone_constraints,
 };
 
 /// Validates a [`BoostingConfig`] for GBDT training without silent clamping.

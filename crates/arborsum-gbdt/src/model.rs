@@ -4,39 +4,176 @@
 
 #![forbid(unsafe_code)]
 
-use arborsum_core::binning::BinMappers;
+use core::ops::Range;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+use arborsum_core::binning::{BinLookup, BinMapper, BinMappers};
 use arborsum_core::config::BoostingConfig;
 use arborsum_core::dataset::{QuantizedDataset, RowBlockView, RowMajorView};
 use arborsum_core::error::{ArborError, Result};
-use arborsum_core::parallel::ThreadPool;
+use arborsum_core::parallel::{CacheLineAligned, ThreadPool};
 use arborsum_core::tree::TreeEnsemble;
 use arborsum_core::types::FeatureKind;
 
-use crate::builder::{GbdtWorkspace, validate_dataset_and_mappers};
-use crate::metrics::TrainingMetric;
+use crate::builder::{
+    EVAL_UNSEEN_MISSING_BIN, GbdtWorkspace, ObjectiveDispatch, validate_dataset_and_mappers,
+    validate_feature_kinds,
+};
+use crate::metrics::{
+    BuiltinMetric, EarlyStopAction, EarlyStoppingTracker, EvalTargets, Metric, TrainingMetric,
+};
 use crate::objective::{
     BuiltinObjective, Objective, TrainingTargets, validate_supported_objective,
 };
+use crate::split::{InteractionTracker, validate_monotone_constraints};
 
 /// Minimum `(rows * trees)` work threshold before spawning a multi-thread pool for convenience
 /// allocating batch predictions when the caller does not supply an existing [`ThreadPool`].
 const CONVENIENCE_PARALLEL_PREDICT_WORK: usize = 8_192;
+
+/// Minimum `(rows * cols)` cell count before parallelizing upfront validation-block quantization.
+const PARALLEL_EVAL_QUANT_CELLS: usize = 16_384;
+
+/// Maximum stack-allocated worker slots for parallel upfront validation quantization.
+const MAX_EVAL_QUANT_SLOTS: usize = 64;
+
+/// Feature matrix source for an [`EvalSet`] passed via [`FitOptions::eval_set`].
+#[derive(Clone, Copy, Debug)]
+pub enum EvalFeatures<'a> {
+    /// Raw `f32`/`f64` feature block quantized once upfront using the fitted training [`BinMappers`].
+    Block(RowBlockView<'a>),
+    /// Pre-quantized validation dataset sharing the training [`BinMappers`] schema.
+    Quantized(&'a QuantizedDataset),
+}
+
+impl EvalFeatures<'_> {
+    /// Number of validation rows.
+    #[inline]
+    pub fn n_rows(&self) -> usize {
+        match self {
+            Self::Block(b) => b.n_rows(),
+            Self::Quantized(q) => q.n_rows(),
+        }
+    }
+
+    /// Number of validation feature columns.
+    #[inline]
+    pub fn n_cols(&self) -> usize {
+        match self {
+            Self::Block(b) => b.n_cols(),
+            Self::Quantized(q) => q.n_features(),
+        }
+    }
+}
+
+/// Validation dataset and optional evaluation metric used for incremental per-iteration validation
+/// tracking and optional early stopping during GBDT training.
+#[derive(Clone, Copy, Debug)]
+pub struct EvalSet<'a> {
+    /// Validation feature matrix (raw block or pre-quantized dataset).
+    pub features: EvalFeatures<'a>,
+    /// Validation target values of length `n_val_rows`.
+    pub targets: &'a [f32],
+    /// Optional non-negative finite validation sample weights of length `n_val_rows`.
+    pub sample_weight: Option<&'a [f32]>,
+    /// Optional finite validation initial raw margins of length `n_val_rows * num_outputs`.
+    pub init_score: Option<&'a [f64]>,
+    /// Optional validation ranking query groups (required for ranking metrics like `NdcgAtK`).
+    pub groups: Option<&'a [u32]>,
+    /// Optional explicit or custom [`Metric`]; when `None`, defaults to the canonical built-in
+    /// metric matching `BoostingConfig::objective`.
+    pub metric: Option<&'a dyn Metric>,
+}
+
+impl<'a> EvalSet<'a> {
+    /// Constructs an [`EvalSet`] from any zero-copy [`RowBlockView`] and target slice.
+    #[inline]
+    pub const fn from_block(features: RowBlockView<'a>, targets: &'a [f32]) -> Self {
+        Self {
+            features: EvalFeatures::Block(features),
+            targets,
+            sample_weight: None,
+            init_score: None,
+            groups: None,
+            metric: None,
+        }
+    }
+
+    /// Constructs an [`EvalSet`] from a row-major `f32` matrix view and target slice.
+    #[inline]
+    pub const fn from_row_major_f32(features: RowMajorView<'a, f32>, targets: &'a [f32]) -> Self {
+        Self::from_block(RowBlockView::RowMajorF32(features), targets)
+    }
+
+    /// Constructs an [`EvalSet`] from a row-major `f64` matrix view and target slice.
+    #[inline]
+    pub const fn from_row_major_f64(features: RowMajorView<'a, f64>, targets: &'a [f32]) -> Self {
+        Self::from_block(RowBlockView::RowMajorF64(features), targets)
+    }
+
+    /// Constructs an [`EvalSet`] directly from a pre-quantized [`QuantizedDataset`].
+    #[inline]
+    pub const fn from_quantized(dataset: &'a QuantizedDataset, targets: &'a [f32]) -> Self {
+        Self {
+            features: EvalFeatures::Quantized(dataset),
+            targets,
+            sample_weight: None,
+            init_score: None,
+            groups: None,
+            metric: None,
+        }
+    }
+
+    /// Attaches validation sample weights of length `n_val_rows`.
+    #[inline]
+    pub const fn with_sample_weight(mut self, sample_weight: &'a [f32]) -> Self {
+        self.sample_weight = Some(sample_weight);
+        self
+    }
+
+    /// Attaches validation initial raw margins of length `n_val_rows * num_outputs`.
+    #[inline]
+    pub const fn with_init_score(mut self, init_score: &'a [f64]) -> Self {
+        self.init_score = Some(init_score);
+        self
+    }
+
+    /// Attaches validation ranking query groups.
+    #[inline]
+    pub const fn with_groups(mut self, groups: &'a [u32]) -> Self {
+        self.groups = Some(groups);
+        self
+    }
+
+    /// Attaches an explicit built-in or custom [`Metric`] for validation scoring & early stopping.
+    #[inline]
+    pub const fn with_metric(mut self, metric: &'a dyn Metric) -> Self {
+        self.metric = Some(metric);
+        self
+    }
+}
 
 /// Optional training modifiers passed to [`GbdtBooster`] `*_with_options` and `*_with_pool` APIs.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FitOptions<'a> {
     /// Optional non-negative finite per-sample weights of length `n_rows`.
     pub sample_weight: Option<&'a [f32]>,
-    /// Optional finite initial raw margins of length `n_rows`.
+    /// Optional finite initial raw margins of length `n_rows * num_outputs` (row-major).
     ///
-    /// When supplied, boosting starts from `init_score[i]` and the resulting [`TreeEnsemble`]
-    /// stores `base_scores = [0.0]` (predicting the additive residual correction).
+    /// When supplied, boosting starts from `init_score` and the resulting [`TreeEnsemble`]
+    /// stores `base_scores = vec![0.0; num_outputs]` (predicting the additive residual correction).
     pub init_score: Option<&'a [f64]>,
     /// Optional per-column feature domains of length `n_cols` (defaults to all
-    /// [`FeatureKind::Numerical`]; [`FeatureKind::Categorical`] is explicitly rejected in M3).
+    /// [`FeatureKind::Numerical`]; supports both numerical and [`FeatureKind::Categorical`]).
     pub feature_kinds: Option<&'a [FeatureKind]>,
-    /// Optional ranking query group sizes (explicitly rejected in M3; planned for M5 `LambdaRank`).
+    /// Optional ranking query group sizes (required by `LambdaRank`; rejected by non-ranking
+    /// objectives).
     pub groups: Option<&'a [u32]>,
+    /// Optional validation set for incremental per-iteration scoring and early stopping.
+    pub eval_set: Option<EvalSet<'a>>,
+    /// Optional user-defined custom [`Objective`] overriding `BoostingConfig::objective`.
+    pub custom_objective: Option<&'a dyn Objective>,
 }
 
 impl<'a> FitOptions<'a> {
@@ -48,6 +185,8 @@ impl<'a> FitOptions<'a> {
             init_score: None,
             feature_kinds: None,
             groups: None,
+            eval_set: None,
+            custom_objective: None,
         }
     }
 
@@ -58,7 +197,7 @@ impl<'a> FitOptions<'a> {
         self
     }
 
-    /// Attaches custom per-row initial raw margins of length `n_rows`.
+    /// Attaches custom per-row initial raw margins of length `n_rows * num_outputs` (row-major).
     #[inline]
     pub const fn with_init_score(mut self, init_score: &'a [f64]) -> Self {
         self.init_score = Some(init_score);
@@ -72,26 +211,40 @@ impl<'a> FitOptions<'a> {
         self
     }
 
-    /// Attaches ranking query group sizes (rejected with [`ArborError::InvalidConfig`] in M3).
+    /// Attaches ranking query group sizes (required by `LambdaRank`).
     #[inline]
     pub const fn with_groups(mut self, groups: &'a [u32]) -> Self {
         self.groups = Some(groups);
         self
     }
+
+    /// Attaches a validation [`EvalSet`] for incremental validation scoring and early stopping.
+    #[inline]
+    pub const fn with_eval_set(mut self, eval_set: EvalSet<'a>) -> Self {
+        self.eval_set = Some(eval_set);
+        self
+    }
+
+    /// Attaches a user-defined custom [`Objective`] implementation.
+    #[inline]
+    pub const fn with_custom_objective(mut self, objective: &'a dyn Objective) -> Self {
+        self.custom_objective = Some(objective);
+        self
+    }
 }
 
-/// Validated GBDT training driver supporting `L2` regression and `BinaryLogLoss` classification
-/// across leaf-wise and depth-wise tree growth policies.
+/// Validated GBDT training driver supporting all 9 built-in objectives (`L2`, `L1`, `Huber`,
+/// `Quantile`, `Poisson`, `Tweedie`, `BinaryLogLoss`, `MulticlassSoftmax`, `LambdaRank`), custom
+/// `&dyn Objective`, Fisher optimal categorical splits, GOSS, monotone & interaction constraints,
+/// and incremental `EvalSet` early stopping.
 #[derive(Clone, Debug)]
 pub struct GbdtBooster {
     config: BoostingConfig,
 }
 
 impl GbdtBooster {
-    /// Creates a validated [`GbdtBooster`] from `config`.
-    ///
-    /// Explicitly rejects invalid hyperparameters and M5 objectives (`L1`, `Huber`, `Quantile`,
-    /// `Poisson`, `Tweedie`, `MulticlassSoftmax`, `LambdaRank`) with [`ArborError::InvalidConfig`].
+    /// Creates a validated [`GbdtBooster`] from `config`, rejecting invalid hyperparameters with
+    /// [`ArborError::InvalidConfig`].
     pub fn new(config: BoostingConfig) -> Result<Self> {
         config.validate()?;
         validate_supported_objective(config.objective)?;
@@ -172,20 +325,36 @@ impl GbdtBooster {
         let n_rows = features.n_rows();
         let n_cols = features.n_cols();
 
-        // Fail fast on unsupported options / invalid targets before quantizing the raw matrix.
-        let objective = BuiltinObjective::from_spec(self.config.objective)?;
+        // Fail fast on unsupported options / invalid targets / invalid constraints before
+        // quantizing the raw matrix.
+        if self.config.early_stopping_rounds.is_some() && options.eval_set.is_none() {
+            return Err(ArborError::InvalidConfig {
+                field: "early_stopping_rounds",
+                reason: "early_stopping_rounds requires FitOptions::eval_set to be provided"
+                    .to_string(),
+            });
+        }
+
+        let objective = self.resolve_objective(options.custom_objective)?;
+        let num_outputs = objective.num_outputs();
+        if num_outputs == 0 {
+            return Err(ArborError::InvalidConfig {
+                field: "objective",
+                reason: "objective num_outputs must be >= 1, got 0".to_string(),
+            });
+        }
         let train_targets = TrainingTargets {
             targets,
             weights: options.sample_weight,
             groups: options.groups,
         };
         objective.validate_targets(&train_targets, n_rows)?;
-        validate_optional_init_score(options.init_score, n_rows)?;
+        validate_optional_init_score(options.init_score, n_rows, num_outputs)?;
 
         let kinds_buf: Vec<FeatureKind>;
         let feature_kinds: &[FeatureKind] = match options.feature_kinds {
             Some(kinds) => {
-                validate_numerical_feature_kinds(kinds, n_cols)?;
+                validate_feature_kinds(kinds, n_cols)?;
                 kinds
             }
             None => {
@@ -193,6 +362,15 @@ impl GbdtBooster {
                 &kinds_buf
             }
         };
+        if let Some(mc) = &self.config.monotone_constraints {
+            validate_monotone_constraints(mc, feature_kinds)?;
+        }
+        if let Some(ic) = &self.config.interaction_constraints {
+            let _ = InteractionTracker::try_new(n_cols, 1, ic)?;
+        }
+        if let Some(eval_set) = options.eval_set {
+            let _ = self.validate_eval_set_header(eval_set, n_cols, num_outputs)?;
+        }
 
         let (dataset, mappers) = QuantizedDataset::from_block(
             features,
@@ -236,68 +414,322 @@ impl GbdtBooster {
         options: FitOptions<'_>,
         pool: &ThreadPool,
     ) -> Result<GbdtModel> {
+        if self.config.early_stopping_rounds.is_some() && options.eval_set.is_none() {
+            return Err(ArborError::InvalidConfig {
+                field: "early_stopping_rounds",
+                reason: "early_stopping_rounds requires FitOptions::eval_set to be provided"
+                    .to_string(),
+            });
+        }
+
         if let Some(kinds) = options.feature_kinds {
-            validate_numerical_feature_kinds(kinds, dataset.n_features())?;
+            validate_feature_kinds(kinds, dataset.n_features())?;
+            if kinds != dataset.feature_kinds() {
+                return Err(ArborError::InvalidData {
+                    context: "GbdtBooster::fit_quantized_with_pool",
+                    reason:
+                        "FitOptions::feature_kinds disagree with QuantizedDataset feature_kinds"
+                            .to_string(),
+                });
+            }
         }
         validate_dataset_and_mappers(dataset, mappers)?;
 
-        let objective = BuiltinObjective::from_spec(self.config.objective)?;
+        let objective = self.resolve_objective(options.custom_objective)?;
+        let num_outputs = objective.num_outputs();
+        if num_outputs == 0 {
+            return Err(ArborError::InvalidConfig {
+                field: "objective",
+                reason: "objective num_outputs must be >= 1, got 0".to_string(),
+            });
+        }
         let train_targets = TrainingTargets {
             targets,
             weights: options.sample_weight,
             groups: options.groups,
         };
         objective.validate_targets(&train_targets, dataset.n_rows())?;
-        validate_optional_init_score(options.init_score, dataset.n_rows())?;
+        validate_optional_init_score(options.init_score, dataset.n_rows(), num_outputs)?;
 
-        let mut workspace = GbdtWorkspace::try_new(&self.config, dataset, mappers, pool)?;
-        let base_score =
-            workspace.init_scores_from_targets(&train_targets, options.init_score, pool)?;
+        let mut workspace = match objective {
+            ObjectiveDispatch::Builtin(_) => {
+                GbdtWorkspace::try_new(&self.config, dataset, mappers, pool)?
+            }
+            ObjectiveDispatch::Custom(custom_obj) => GbdtWorkspace::try_new_for_objective(
+                &self.config,
+                custom_obj,
+                dataset,
+                mappers,
+                pool,
+            )?,
+        };
+        let base_scores =
+            workspace.init_scores_impl(objective, &train_targets, options.init_score, pool)?;
         let mut tree_buf = workspace.allocate_tree_buffer();
 
         let n_estimators = self.config.n_estimators as usize;
+        let total_trees_cap =
+            n_estimators
+                .checked_mul(num_outputs)
+                .ok_or_else(|| ArborError::InvalidData {
+                    context: "GbdtBooster::fit_quantized_with_pool",
+                    reason: "n_estimators * num_outputs overflows usize".to_string(),
+                })?;
         let mut ensemble = TreeEnsemble::try_empty(
             dataset.n_features(),
-            vec![base_score],
+            base_scores.clone(),
             objective.post_transform(),
         )?;
-        ensemble.reserve_trees(n_estimators);
+        ensemble.reserve_trees(total_trees_cap);
+
+        let mut eval_state = match options.eval_set {
+            Some(eval_set) => Some(self.prepare_eval_state(
+                eval_set,
+                dataset.n_features(),
+                num_outputs,
+                &base_scores,
+                mappers,
+                pool,
+            )?),
+            None => None,
+        };
 
         let mut training_metrics = Vec::with_capacity(n_estimators);
-        let metric_name = workspace.metric_name();
+        let mut eval_metrics = if eval_state.is_some() {
+            Vec::with_capacity(n_estimators)
+        } else {
+            Vec::new()
+        };
+        let metric_name = objective.default_metric_name();
+        let n_features = dataset.n_features();
+        let mut stopped_early = false;
 
         for iter_idx in 0..n_estimators {
-            let tree = workspace.build_next_tree(
+            workspace.prepare_iteration_gradients_impl(
                 iter_idx,
-                0,
-                dataset,
-                mappers,
+                objective,
                 &train_targets,
                 pool,
-                &mut tree_buf,
             )?;
-            ensemble.push_tree(tree)?;
-            let loss = workspace.eval_training_loss(&train_targets, pool)?;
-            training_metrics.push(TrainingMetric {
-                iteration: iter_idx,
-                metric_name,
-                loss,
-            });
+            for output_idx in 0..num_outputs {
+                workspace.build_tree_for_output_impl(
+                    iter_idx,
+                    output_idx,
+                    objective,
+                    dataset,
+                    mappers,
+                    &train_targets,
+                    pool,
+                    &mut tree_buf,
+                )?;
+                let tree = tree_buf.to_flat_tree(n_features)?;
+                ensemble.push_tree(tree)?;
+
+                if let Some(ref mut es) = eval_state {
+                    match &es.features {
+                        PreparedEvalFeatures::Quantized(qd) => {
+                            workspace.update_quantized_scores_for_last_tree(
+                                qd,
+                                output_idx,
+                                &mut es.scores,
+                                pool,
+                            )?;
+                        }
+                        PreparedEvalFeatures::BlockBins { bins, n_rows } => {
+                            workspace.update_eval_block_scores_for_last_tree(
+                                bins,
+                                *n_rows,
+                                output_idx,
+                                &mut es.scores,
+                                pool,
+                            )?;
+                        }
+                    }
+                }
+            }
+
+            match workspace.eval_training_loss_impl(objective, &train_targets, pool) {
+                Ok(loss) => training_metrics.push(TrainingMetric {
+                    iteration: iter_idx,
+                    metric_name,
+                    loss,
+                }),
+                Err(ArborError::InvalidConfig {
+                    field: "objective", ..
+                }) if matches!(objective, ObjectiveDispatch::Custom(_)) => {}
+                Err(err) => return Err(err),
+            }
+
+            if let Some(ref mut es) = eval_state {
+                let val_score = es.metric.evaluate_with_scratch(
+                    &es.scores,
+                    &es.targets,
+                    &mut es.order_scratch,
+                    pool,
+                )?;
+                eval_metrics.push(TrainingMetric {
+                    iteration: iter_idx,
+                    metric_name: es.metric.name(),
+                    loss: val_score,
+                });
+                let action = es.tracker.record(iter_idx, val_score)?;
+                if self.config.early_stopping_rounds.is_some()
+                    && let EarlyStopAction::Stop { best_iteration, .. } = action
+                {
+                    let keep_trees = (best_iteration + 1) * num_outputs;
+                    ensemble.truncate_trees(keep_trees)?;
+                    stopped_early = true;
+                    break;
+                }
+            }
         }
+
+        let (feature_importance_split, feature_importance_gain) = if stopped_early {
+            recompute_feature_importance(&ensemble)
+        } else {
+            (
+                workspace.feature_importance_split().to_vec(),
+                workspace.feature_importance_gain().to_vec(),
+            )
+        };
+        let (best_iteration, best_score) = match eval_state {
+            Some(es) => (es.tracker.best_iteration(), es.tracker.best_score()),
+            None => (None, None),
+        };
 
         Ok(GbdtModel {
             config: self.config.clone(),
             ensemble,
             mappers: mappers.clone(),
-            feature_importance_split: workspace.feature_importance_split().to_vec(),
-            feature_importance_gain: workspace.feature_importance_gain().to_vec(),
+            feature_importance_split,
+            feature_importance_gain,
             training_metrics,
+            eval_metrics,
+            best_iteration,
+            best_score,
+        })
+    }
+
+    fn resolve_objective<'a>(
+        &self,
+        custom_objective: Option<&'a dyn Objective>,
+    ) -> Result<ObjectiveDispatch<'a>> {
+        match custom_objective {
+            Some(obj) => Ok(ObjectiveDispatch::Custom(obj)),
+            None => Ok(ObjectiveDispatch::Builtin(BuiltinObjective::from_spec(
+                self.config.objective,
+            )?)),
+        }
+    }
+
+    fn validate_eval_set_header<'a>(
+        &self,
+        eval_set: EvalSet<'a>,
+        n_features: usize,
+        num_outputs: usize,
+    ) -> Result<(MetricDispatch<'a>, EvalTargets<'a>, usize)> {
+        let n_val_rows = eval_set.features.n_rows();
+        let n_val_cols = eval_set.features.n_cols();
+        if n_val_cols != n_features {
+            return Err(ArborError::ShapeMismatch {
+                context: "eval_set.features",
+                expected: n_features,
+                actual: n_val_cols,
+            });
+        }
+        if n_val_rows == 0 {
+            return Err(ArborError::InvalidData {
+                context: "eval_set.features",
+                reason: "validation set must contain at least 1 row".to_string(),
+            });
+        }
+        let metric = match eval_set.metric {
+            Some(m) => MetricDispatch::Custom(m),
+            None => MetricDispatch::Builtin(BuiltinMetric::default_for_objective(
+                &self.config.objective,
+            )?),
+        };
+        if metric.num_outputs() != num_outputs {
+            return Err(ArborError::InvalidConfig {
+                field: "eval_set.metric",
+                reason: format!(
+                    "validation metric '{}' expects {} outputs, but objective produces {num_outputs}",
+                    metric.name(),
+                    metric.num_outputs()
+                ),
+            });
+        }
+        let targets = EvalTargets {
+            targets: eval_set.targets,
+            weights: eval_set.sample_weight,
+            groups: eval_set.groups,
+        };
+        metric.validate_targets(&targets, n_val_rows)?;
+        validate_optional_init_score(eval_set.init_score, n_val_rows, num_outputs)?;
+        Ok((metric, targets, n_val_rows))
+    }
+
+    fn prepare_eval_state<'a>(
+        &self,
+        eval_set: EvalSet<'a>,
+        n_features: usize,
+        num_outputs: usize,
+        base_scores: &[f64],
+        mappers: &BinMappers,
+        pool: &ThreadPool,
+    ) -> Result<PreparedEvalState<'a>> {
+        let (metric, targets, n_val_rows) =
+            self.validate_eval_set_header(eval_set, n_features, num_outputs)?;
+
+        let features = match eval_set.features {
+            EvalFeatures::Quantized(qd) => {
+                validate_dataset_and_mappers(qd, mappers)?;
+                PreparedEvalFeatures::Quantized(qd)
+            }
+            EvalFeatures::Block(block) => {
+                let bins = quantize_eval_block(block, mappers, pool)?;
+                PreparedEvalFeatures::BlockBins {
+                    bins,
+                    n_rows: n_val_rows,
+                }
+            }
+        };
+
+        let total_scores =
+            n_val_rows
+                .checked_mul(num_outputs)
+                .ok_or_else(|| ArborError::InvalidData {
+                    context: "eval_set.scores",
+                    reason: "n_val_rows * num_outputs overflow".to_string(),
+                })?;
+        let mut scores = vec![0.0_f64; total_scores];
+        if let Some(val_init) = eval_set.init_score {
+            scores.copy_from_slice(val_init);
+        } else if num_outputs == 1 {
+            scores.fill(base_scores[0]);
+        } else {
+            for row_chunk in scores.chunks_exact_mut(num_outputs) {
+                row_chunk.copy_from_slice(base_scores);
+            }
+        }
+
+        let patience = self.config.early_stopping_rounds.unwrap_or(u32::MAX);
+        let tracker = EarlyStoppingTracker::new(patience, metric.higher_is_better())?;
+
+        Ok(PreparedEvalState {
+            features,
+            targets,
+            metric,
+            scores,
+            order_scratch: vec![0_u32; n_val_rows],
+            tracker,
         })
     }
 }
 
 /// Fitted GBDT model holding the validated [`TreeEnsemble`], training [`BinMappers`], feature
-/// importance statistics, and per-iteration training loss history.
+/// importance statistics, per-iteration training loss history, and optional validation history /
+/// early-stopping metadata.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GbdtModel {
     config: BoostingConfig,
@@ -306,6 +738,9 @@ pub struct GbdtModel {
     feature_importance_split: Vec<u64>,
     feature_importance_gain: Vec<f64>,
     training_metrics: Vec<TrainingMetric>,
+    eval_metrics: Vec<TrainingMetric>,
+    best_iteration: Option<usize>,
+    best_score: Option<f64>,
 }
 
 impl GbdtModel {
@@ -333,19 +768,27 @@ impl GbdtModel {
         self.ensemble.n_features()
     }
 
-    /// Number of trees in the ensemble.
+    /// Number of raw/post-transformed outputs per sample (`1` for scalar tasks, `K >= 3` for multiclass).
+    #[inline]
+    pub fn num_outputs(&self) -> usize {
+        self.ensemble.num_outputs()
+    }
+
+    /// Number of trees in the ensemble (equals `(best_iteration + 1) * num_outputs` when truncated
+    /// by early stopping).
     #[inline]
     pub fn num_trees(&self) -> usize {
         self.ensemble.num_trees()
     }
 
-    /// Total number of internal tree splits performed on each feature across the ensemble.
+    /// Total number of internal tree splits performed on each feature across the retained ensemble.
     #[inline]
     pub fn feature_importance_split(&self) -> &[u64] {
         &self.feature_importance_split
     }
 
-    /// Cumulative split loss reduction (`-2 * delta_obj`) attributed to each feature across the ensemble.
+    /// Cumulative split loss reduction (`-2 * delta_obj`) attributed to each feature across the
+    /// retained ensemble.
     #[inline]
     pub fn feature_importance_gain(&self) -> &[f64] {
         &self.feature_importance_gain
@@ -357,29 +800,78 @@ impl GbdtModel {
         &self.training_metrics
     }
 
-    /// Predicts the raw additive margin for a single `f32` feature row.
+    /// Per-iteration validation evaluation metrics across all executed iterations (empty when no
+    /// [`EvalSet`] was supplied).
+    #[inline]
+    pub fn eval_metrics(&self) -> &[TrainingMetric] {
+        &self.eval_metrics
+    }
+
+    /// Zero-based iteration index achieving the best validation score (`Some` whenever an
+    /// [`EvalSet`] was provided; `None` otherwise).
+    #[inline]
+    pub fn best_iteration(&self) -> Option<usize> {
+        self.best_iteration
+    }
+
+    /// Best validation metric value observed at [`Self::best_iteration`] (`Some` whenever an
+    /// [`EvalSet`] was provided; `None` otherwise).
+    #[inline]
+    pub fn best_score(&self) -> Option<f64> {
+        self.best_score
+    }
+
+    /// Predicts the raw additive margin for a single `f32` feature row (scalar single-output models).
     #[inline]
     pub fn predict_row_raw_f32(&self, row: &[f32]) -> Result<f64> {
         self.ensemble.predict_row_raw_f32(row)
     }
 
-    /// Predicts the raw additive margin for a single `f64` feature row.
+    /// Predicts the raw additive margin for a single `f64` feature row (scalar single-output models).
     #[inline]
     pub fn predict_row_raw_f64(&self, row: &[f64]) -> Result<f64> {
         self.ensemble.predict_row_raw_f64(row)
     }
 
-    /// Predicts the post-transformed output (identity for `L2`, sigmoid probability for
-    /// `BinaryLogLoss`) for a single `f32` feature row.
+    /// Predicts the post-transformed output (identity, sigmoid, exp) for a single `f32` feature row
+    /// (scalar single-output models).
     #[inline]
     pub fn predict_row_f32(&self, row: &[f32]) -> Result<f64> {
         self.ensemble.predict_row_f32(row)
     }
 
-    /// Predicts the post-transformed output for a single `f64` feature row.
+    /// Predicts the post-transformed output for a single `f64` feature row (scalar single-output models).
     #[inline]
     pub fn predict_row_f64(&self, row: &[f64]) -> Result<f64> {
         self.ensemble.predict_row_f64(row)
+    }
+
+    /// Predicts raw additive margins into `out` (`len == self.num_outputs()`) for a single `f32`
+    /// feature row (supports both scalar and multi-output models with zero allocations).
+    #[inline]
+    pub fn predict_row_raw_into_f32(&self, row: &[f32], out: &mut [f64]) -> Result<()> {
+        self.ensemble.predict_row_raw_f32_into(row, out)
+    }
+
+    /// Predicts raw additive margins into `out` (`len == self.num_outputs()`) for a single `f64`
+    /// feature row (supports both scalar and multi-output models with zero allocations).
+    #[inline]
+    pub fn predict_row_raw_into_f64(&self, row: &[f64], out: &mut [f64]) -> Result<()> {
+        self.ensemble.predict_row_raw_f64_into(row, out)
+    }
+
+    /// Predicts post-transformed outputs (identity, sigmoid, exp, or softmax simplex) into `out`
+    /// (`len == self.num_outputs()`) for a single `f32` feature row with zero allocations.
+    #[inline]
+    pub fn predict_row_into_f32(&self, row: &[f32], out: &mut [f64]) -> Result<()> {
+        self.ensemble.predict_row_f32_into(row, out)
+    }
+
+    /// Predicts post-transformed outputs into `out` (`len == self.num_outputs()`) for a single
+    /// `f64` feature row with zero allocations.
+    #[inline]
+    pub fn predict_row_into_f64(&self, row: &[f64], out: &mut [f64]) -> Result<()> {
+        self.ensemble.predict_row_f64_into(row, out)
     }
 
     /// Zero-allocation batch raw-margin prediction over a row-major `f32` view into `out`.
@@ -493,35 +985,282 @@ impl GbdtModel {
     }
 }
 
-fn validate_numerical_feature_kinds(kinds: &[FeatureKind], expected_cols: usize) -> Result<()> {
-    if kinds.len() != expected_cols {
-        return Err(ArborError::ShapeMismatch {
-            context: "GbdtBooster::feature_kinds",
-            expected: expected_cols,
-            actual: kinds.len(),
-        });
-    }
-    for (col, &kind) in kinds.iter().enumerate() {
-        if matches!(kind, FeatureKind::Categorical { .. }) {
-            return Err(ArborError::InvalidConfig {
-                field: "feature_kinds",
-                reason: format!(
-                    "FeatureKind::Categorical at column {col} is not yet supported in M3 (planned for M5)"
-                ),
-            });
-        }
-    }
-    Ok(())
+#[derive(Clone, Copy, Debug)]
+enum MetricDispatch<'a> {
+    Builtin(BuiltinMetric),
+    Custom(&'a dyn Metric),
 }
 
-fn validate_optional_init_score(init_score: Option<&[f64]>, expected_rows: usize) -> Result<()> {
+impl MetricDispatch<'_> {
+    #[inline]
+    fn name(self) -> &'static str {
+        match self {
+            Self::Builtin(m) => m.name(),
+            Self::Custom(m) => m.name(),
+        }
+    }
+
+    #[inline]
+    fn higher_is_better(self) -> bool {
+        match self {
+            Self::Builtin(m) => m.higher_is_better(),
+            Self::Custom(m) => m.higher_is_better(),
+        }
+    }
+
+    #[inline]
+    fn num_outputs(self) -> usize {
+        match self {
+            Self::Builtin(m) => m.num_outputs(),
+            Self::Custom(m) => m.num_outputs(),
+        }
+    }
+
+    #[inline]
+    fn validate_targets(self, eval: &EvalTargets<'_>, n_rows: usize) -> Result<()> {
+        match self {
+            Self::Builtin(m) => m.validate_targets(eval, n_rows),
+            Self::Custom(m) => m.validate_targets(eval, n_rows),
+        }
+    }
+
+    #[inline]
+    fn evaluate_with_scratch(
+        self,
+        raw_scores: &[f64],
+        eval: &EvalTargets<'_>,
+        order_scratch: &mut [u32],
+        pool: &ThreadPool,
+    ) -> Result<f64> {
+        match self {
+            Self::Builtin(m) => m.evaluate_with_scratch(raw_scores, eval, order_scratch, pool),
+            Self::Custom(m) => m.evaluate_with_scratch(raw_scores, eval, order_scratch, pool),
+        }
+    }
+}
+
+enum PreparedEvalFeatures<'a> {
+    Quantized(&'a QuantizedDataset),
+    BlockBins { bins: Vec<u16>, n_rows: usize },
+}
+
+struct PreparedEvalState<'a> {
+    features: PreparedEvalFeatures<'a>,
+    targets: EvalTargets<'a>,
+    metric: MetricDispatch<'a>,
+    scores: Vec<f64>,
+    order_scratch: Vec<u32>,
+    tracker: EarlyStoppingTracker,
+}
+
+fn recompute_feature_importance(ensemble: &TreeEnsemble) -> (Vec<u64>, Vec<f64>) {
+    let n_features = ensemble.n_features();
+    let mut split_counts = vec![0_u64; n_features];
+    let mut gain_sums = vec![0.0_f64; n_features];
+    for tree in ensemble.trees() {
+        let nodes = tree.nodes();
+        let stats = tree.stats();
+        for (idx, node) in nodes.iter().enumerate() {
+            if !node.is_leaf() {
+                let feat = node.feature as usize;
+                split_counts[feat] += 1;
+                if let Some(st) = stats {
+                    gain_sums[feat] += st[idx].split_gain;
+                }
+            }
+        }
+    }
+    (split_counts, gain_sums)
+}
+
+#[inline]
+fn lookup_to_eval_bin(mapper: &BinMapper, val: f64) -> Result<u16> {
+    match mapper.lookup(val)? {
+        BinLookup::Bin(b) => Ok(b),
+        BinLookup::UnseenMissing => Ok(EVAL_UNSEEN_MISSING_BIN),
+    }
+}
+
+type EvalQuantChunkSlot<'a> = CacheLineAligned<Mutex<Option<(Range<usize>, &'a mut [u16])>>>;
+
+/// Quantizes a raw validation [`RowBlockView`] once upfront into a row-major `Vec<u16>` bin matrix
+/// using the fitted training [`BinMappers`], preserving bit-exact `FlatTree` routing for unseen
+/// `NaN`s, rare-folded categories, and out-of-range categories via [`EVAL_UNSEEN_MISSING_BIN`].
+fn quantize_eval_block(
+    block: RowBlockView<'_>,
+    mappers: &BinMappers,
+    pool: &ThreadPool,
+) -> Result<Vec<u16>> {
+    const CTX: &str = "GbdtBooster::quantize_eval_block";
+    let n_rows = block.n_rows();
+    let n_cols = block.n_cols();
+    if n_cols != mappers.len() {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: mappers.len(),
+            actual: n_cols,
+        });
+    }
+    let total_cells = n_rows
+        .checked_mul(n_cols)
+        .ok_or_else(|| ArborError::InvalidData {
+            context: CTX,
+            reason: "n_val_rows * n_features overflow".to_string(),
+        })?;
+    let mut out = vec![0_u16; total_cells];
+    let mapper_slice = mappers.as_slice();
+
+    let zero_bins: Vec<u16> = match block {
+        RowBlockView::CsrF32(_) | RowBlockView::CsrF64(_) => {
+            let mut zb = Vec::with_capacity(n_cols);
+            for m in mapper_slice {
+                zb.push(lookup_to_eval_bin(m, 0.0)?);
+            }
+            zb
+        }
+        _ => Vec::new(),
+    };
+
+    let quantize_chunk = |row_range: Range<usize>, dst: &mut [u16]| -> Result<()> {
+        let base_row = row_range.start;
+        match block {
+            RowBlockView::RowMajorF32(v) => {
+                for r in row_range {
+                    let src = v.row(r)?;
+                    let row_dst = &mut dst[(r - base_row) * n_cols..(r - base_row + 1) * n_cols];
+                    for (c, (&val, slot)) in src.iter().zip(row_dst.iter_mut()).enumerate() {
+                        *slot = lookup_to_eval_bin(&mapper_slice[c], f64::from(val))?;
+                    }
+                }
+            }
+            RowBlockView::RowMajorF64(v) => {
+                for r in row_range {
+                    let src = v.row(r)?;
+                    let row_dst = &mut dst[(r - base_row) * n_cols..(r - base_row + 1) * n_cols];
+                    for (c, (&val, slot)) in src.iter().zip(row_dst.iter_mut()).enumerate() {
+                        *slot = lookup_to_eval_bin(&mapper_slice[c], val)?;
+                    }
+                }
+            }
+            RowBlockView::ColMajorF32(v) => {
+                for c in 0..n_cols {
+                    let col = v.col(c)?;
+                    let mapper = &mapper_slice[c];
+                    for r in row_range.clone() {
+                        dst[(r - base_row) * n_cols + c] =
+                            lookup_to_eval_bin(mapper, f64::from(col[r]))?;
+                    }
+                }
+            }
+            RowBlockView::ColMajorF64(v) => {
+                for c in 0..n_cols {
+                    let col = v.col(c)?;
+                    let mapper = &mapper_slice[c];
+                    for r in row_range.clone() {
+                        dst[(r - base_row) * n_cols + c] = lookup_to_eval_bin(mapper, col[r])?;
+                    }
+                }
+            }
+            RowBlockView::CsrF32(v) => {
+                for r in row_range {
+                    let row_dst = &mut dst[(r - base_row) * n_cols..(r - base_row + 1) * n_cols];
+                    row_dst.copy_from_slice(&zero_bins);
+                    let (cols, vals) = v.row(r)?;
+                    for (&c_u32, &val) in cols.iter().zip(vals.iter()) {
+                        let c = c_u32 as usize;
+                        row_dst[c] = lookup_to_eval_bin(&mapper_slice[c], f64::from(val))?;
+                    }
+                }
+            }
+            RowBlockView::CsrF64(v) => {
+                for r in row_range {
+                    let row_dst = &mut dst[(r - base_row) * n_cols..(r - base_row + 1) * n_cols];
+                    row_dst.copy_from_slice(&zero_bins);
+                    let (cols, vals) = v.row(r)?;
+                    for (&c_u32, &val) in cols.iter().zip(vals.iter()) {
+                        let c = c_u32 as usize;
+                        row_dst[c] = lookup_to_eval_bin(&mapper_slice[c], val)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+
+    if total_cells < PARALLEL_EVAL_QUANT_CELLS || pool.num_threads() <= 1 || n_rows <= 1 {
+        quantize_chunk(0..n_rows, &mut out)?;
+        return Ok(out);
+    }
+
+    let parts = pool
+        .num_threads()
+        .min(n_rows)
+        .clamp(1, MAX_EVAL_QUANT_SLOTS);
+    let slots: [EvalQuantChunkSlot<'_>; MAX_EVAL_QUANT_SLOTS] =
+        [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_EVAL_QUANT_SLOTS];
+    let base = n_rows / parts;
+    let rem = n_rows % parts;
+    let mut rest: &mut [u16] = &mut out;
+    let mut row_off = 0usize;
+
+    for (tid, slot) in slots.iter().take(parts).enumerate() {
+        let len = base + usize::from(tid < rem);
+        let (head, tail) = rest.split_at_mut(len * n_cols);
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((row_off..row_off + len, head));
+        row_off += len;
+        rest = tail;
+    }
+
+    let first_err_tid = AtomicUsize::new(usize::MAX);
+    let first_err: Mutex<Option<ArborError>> = Mutex::new(None);
+
+    pool.broadcast(|tid, _| {
+        if tid >= parts {
+            return;
+        }
+        let Some((row_range, dst)) = slots[tid].lock().unwrap_or_else(|e| e.into_inner()).take()
+        else {
+            return;
+        };
+        if let Err(err) = quantize_chunk(row_range, dst)
+            && tid < first_err_tid.fetch_min(tid, Ordering::Relaxed)
+        {
+            *first_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+        }
+    });
+
+    if first_err_tid.load(Ordering::Relaxed) != usize::MAX {
+        return Err(first_err
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_else(|| ArborError::InvalidData {
+                context: CTX,
+                reason: "parallel validation quantization failed".to_string(),
+            }));
+    }
+    Ok(out)
+}
+
+fn validate_optional_init_score(
+    init_score: Option<&[f64]>,
+    expected_rows: usize,
+    num_outputs: usize,
+) -> Result<()> {
     let Some(scores) = init_score else {
         return Ok(());
     };
-    if scores.len() != expected_rows {
+    let expected_len =
+        expected_rows
+            .checked_mul(num_outputs)
+            .ok_or_else(|| ArborError::InvalidData {
+                context: "init_score",
+                reason: "expected_rows * num_outputs overflow".to_string(),
+            })?;
+    if scores.len() != expected_len {
         return Err(ArborError::ShapeMismatch {
             context: "init_score",
-            expected: expected_rows,
+            expected: expected_len,
             actual: scores.len(),
         });
     }
@@ -666,10 +1405,14 @@ mod tests {
         }
     }
 
-    // M3-T29: Explicit unsupported-feature rejection (M5 objectives, groups, Categorical).
+    // M3-T29 (updated for M5): All 9 built-in objectives & Categorical features are live, while
+    // invalid hyperparameters, mismatched groups/constraints/early-stopping, and out-of-range
+    // categorical cardinalities fail explicitly with structured errors (zero silent clamping).
     #[test]
-    fn m3_t29_explicit_unsupported_feature_rejection() {
-        let unsupported_objectives = [
+    fn m3_t29_explicit_invalid_config_and_domain_rejection() {
+        // 1. All 9 valid built-in objectives instantiate cleanly.
+        let valid_objectives = [
+            ObjectiveSpec::L2,
             ObjectiveSpec::L1,
             ObjectiveSpec::Huber { delta: 1.5 },
             ObjectiveSpec::Quantile { alpha: 0.5 },
@@ -679,35 +1422,52 @@ mod tests {
             ObjectiveSpec::Tweedie {
                 variance_power: 1.5,
             },
+            ObjectiveSpec::BinaryLogLoss,
             ObjectiveSpec::MulticlassSoftmax { num_classes: 4 },
             ObjectiveSpec::LambdaRank {
                 ndcg_truncation: 10,
             },
         ];
-
-        for obj in unsupported_objectives {
+        for obj in valid_objectives {
             let cfg = BoostingConfig {
                 objective: obj,
                 ..BoostingConfig::default()
             };
             assert!(
-                matches!(
-                    GbdtBooster::new(cfg),
-                    Err(ArborError::InvalidConfig {
-                        field: "objective",
-                        ..
-                    })
-                ),
-                "expected InvalidConfig for unsupported objective {obj:?}"
+                GbdtBooster::new(cfg).is_ok(),
+                "expected valid objective {obj:?} to succeed"
             );
         }
 
-        // Valid booster rejecting `groups: Some(..)` and `FeatureKind::Categorical`.
-        let booster = GbdtBooster::new(BoostingConfig::default()).unwrap();
+        // 2. Invalid objective parameters fail explicitly.
+        for bad_obj in [
+            ObjectiveSpec::Huber { delta: 0.0 },
+            ObjectiveSpec::Quantile { alpha: 1.0 },
+            ObjectiveSpec::Poisson {
+                max_delta_step: 0.0,
+            },
+            ObjectiveSpec::Tweedie {
+                variance_power: 2.0,
+            },
+            ObjectiveSpec::MulticlassSoftmax { num_classes: 2 },
+            ObjectiveSpec::LambdaRank { ndcg_truncation: 0 },
+        ] {
+            let cfg = BoostingConfig {
+                objective: bad_obj,
+                ..BoostingConfig::default()
+            };
+            assert!(
+                matches!(GbdtBooster::new(cfg), Err(ArborError::InvalidConfig { .. })),
+                "expected InvalidConfig for invalid objective {bad_obj:?}"
+            );
+        }
+
         let feats = [0.0_f32, 1.0, 2.0, 3.0, 1.0, 0.0, 2.0, 1.0];
         let targets = [1.0_f32, 2.0, 3.0, 4.0];
         let view = RowMajorView::try_new(&feats, 4, 2).unwrap();
 
+        // 3. Non-ranking objective rejects `groups: Some(..)`; LambdaRank rejects `groups: None`.
+        let booster = GbdtBooster::new(BoostingConfig::default()).unwrap();
         let groups = [2_u32, 2];
         assert!(matches!(
             booster.fit_row_major_f32_with_options(
@@ -720,16 +1480,45 @@ mod tests {
                 ..
             })
         ));
+        let rank_booster = GbdtBooster::new(BoostingConfig {
+            objective: ObjectiveSpec::LambdaRank { ndcg_truncation: 5 },
+            ..BoostingConfig::default()
+        })
+        .unwrap();
+        assert!(matches!(
+            rank_booster.fit_row_major_f32(view, &[0.0, 1.0, 2.0, 0.0]),
+            Err(ArborError::InvalidConfig {
+                field: "groups",
+                ..
+            })
+        ));
 
-        let cat_kinds = [
+        // 4. `early_stopping_rounds: Some(..)` without `eval_set` fails explicitly.
+        let es_booster = GbdtBooster::new(BoostingConfig {
+            early_stopping_rounds: Some(5),
+            ..BoostingConfig::default()
+        })
+        .unwrap();
+        assert!(matches!(
+            es_booster.fit_row_major_f32(view, &targets),
+            Err(ArborError::InvalidConfig {
+                field: "early_stopping_rounds",
+                ..
+            })
+        ));
+
+        // 5. Out-of-range categorical cardinality (> MAX_RAW_CAT_BITSET_ID + 1) fails explicitly.
+        let bad_cat_kinds = [
             FeatureKind::Numerical,
-            FeatureKind::Categorical { cardinality: 4 },
+            FeatureKind::Categorical {
+                cardinality: crate::split::MAX_RAW_CAT_BITSET_ID + 2,
+            },
         ];
         assert!(matches!(
             booster.fit_row_major_f32_with_options(
                 view,
                 &targets,
-                FitOptions::new().with_feature_kinds(&cat_kinds),
+                FitOptions::new().with_feature_kinds(&bad_cat_kinds),
             ),
             Err(ArborError::InvalidConfig {
                 field: "feature_kinds",
@@ -737,21 +1526,58 @@ mod tests {
             })
         ));
 
-        // Also reject pre-quantized dataset carrying a categorical column!
-        let pool = ThreadPool::new(1).unwrap();
-        let (cat_ds, cat_mappers) = QuantizedDataset::from_row_major_f32(
-            view,
-            &cat_kinds,
-            &booster.config().binning,
-            &booster.config().determinism,
-            &pool,
-        )
+        // 6. Non-zero monotone constraint on categorical column fails explicitly.
+        let cat_kinds = [
+            FeatureKind::Numerical,
+            FeatureKind::Categorical { cardinality: 4 },
+        ];
+        let mono_cat_booster = GbdtBooster::new(BoostingConfig {
+            monotone_constraints: Some(vec![0, 1]),
+            ..BoostingConfig::default()
+        })
         .unwrap();
         assert!(matches!(
-            booster.fit_quantized(&cat_ds, &cat_mappers, &targets),
+            mono_cat_booster.fit_row_major_f32_with_options(
+                view,
+                &targets,
+                FitOptions::new().with_feature_kinds(&cat_kinds),
+            ),
             Err(ArborError::InvalidConfig {
-                field: "feature_kinds",
+                field: "monotone_constraints",
                 ..
+            })
+        ));
+
+        // 7. Out-of-bounds feature index in interaction_constraints fails explicitly.
+        let ic_oob_booster = GbdtBooster::new(BoostingConfig {
+            interaction_constraints: Some(vec![vec![0, 9]]),
+            ..BoostingConfig::default()
+        })
+        .unwrap();
+        assert!(matches!(
+            ic_oob_booster.fit_row_major_f32(view, &targets),
+            Err(ArborError::InvalidConfig {
+                field: "interaction_constraints",
+                ..
+            })
+        ));
+
+        // 8. Wrong init_score length for MulticlassSoftmax fails with ShapeMismatch.
+        let mc_booster = GbdtBooster::new(BoostingConfig {
+            objective: ObjectiveSpec::MulticlassSoftmax { num_classes: 3 },
+            ..BoostingConfig::default()
+        })
+        .unwrap();
+        assert!(matches!(
+            mc_booster.fit_row_major_f32_with_options(
+                view,
+                &[0.0, 1.0, 2.0, 0.0],
+                FitOptions::new().with_init_score(&[0.0; 4]),
+            ),
+            Err(ArborError::ShapeMismatch {
+                context: "init_score",
+                expected: 12,
+                actual: 4,
             })
         ));
     }
@@ -991,5 +1817,1679 @@ mod tests {
         for (r, (&a, &b)) in p_rm.iter().zip(&p_csr).enumerate() {
             assert_eq!(a.to_bits(), b.to_bits(), "bit mismatch at row {r}");
         }
+    }
+
+    // ========================================================================
+    // Milestone M5 End-to-End Integration Tests (M5-T14 .. M5-T22, M5-T25)
+    // ========================================================================
+
+    fn assert_models_bit_exact(a: &GbdtModel, b: &GbdtModel, label: &str) {
+        assert_eq!(a.ensemble(), b.ensemble(), "{label}: TreeEnsemble mismatch");
+        assert_eq!(a.mappers(), b.mappers(), "{label}: BinMappers mismatch");
+        assert_eq!(
+            a.feature_importance_split(),
+            b.feature_importance_split(),
+            "{label}: split importance mismatch"
+        );
+        for (f, (&ga, &gb)) in a
+            .feature_importance_gain()
+            .iter()
+            .zip(b.feature_importance_gain())
+            .enumerate()
+        {
+            assert_eq!(
+                ga.to_bits(),
+                gb.to_bits(),
+                "{label}: gain importance bit mismatch at feature {f}"
+            );
+        }
+        assert_eq!(
+            a.training_metrics().len(),
+            b.training_metrics().len(),
+            "{label}: training_metrics len mismatch"
+        );
+        for (i, (ma, mb)) in a
+            .training_metrics()
+            .iter()
+            .zip(b.training_metrics())
+            .enumerate()
+        {
+            assert_eq!(ma.iteration, mb.iteration);
+            assert_eq!(ma.metric_name, mb.metric_name);
+            assert_eq!(
+                ma.loss.to_bits(),
+                mb.loss.to_bits(),
+                "{label}: training metric bit mismatch at iter {i}"
+            );
+        }
+        assert_eq!(
+            a.eval_metrics().len(),
+            b.eval_metrics().len(),
+            "{label}: eval_metrics len mismatch"
+        );
+        for (i, (ma, mb)) in a.eval_metrics().iter().zip(b.eval_metrics()).enumerate() {
+            assert_eq!(ma.iteration, mb.iteration);
+            assert_eq!(ma.metric_name, mb.metric_name);
+            assert_eq!(
+                ma.loss.to_bits(),
+                mb.loss.to_bits(),
+                "{label}: eval metric bit mismatch at iter {i}"
+            );
+        }
+        assert_eq!(
+            a.best_iteration(),
+            b.best_iteration(),
+            "{label}: best_iteration mismatch"
+        );
+        match (a.best_score(), b.best_score()) {
+            (Some(sa), Some(sb)) => assert_eq!(
+                sa.to_bits(),
+                sb.to_bits(),
+                "{label}: best_score bit mismatch"
+            ),
+            (None, None) => {}
+            _ => panic!("{label}: best_score presence mismatch"),
+        }
+    }
+
+    // M5-T14: End-to-end 1-tree exact leaf median / quantile recovery under 1e6 outlier
+    // + multi-tree Quantile(0.1) < Quantile(0.5) < Quantile(0.9) ordering.
+    #[test]
+    fn m5_t14_l1_and_quantile_exact_leaf_renewal_and_ordering() {
+        // Part A: 1-tree exact recovery with learning_rate=1.0, reg_lambda=0.0, reg_alpha=0.0
+        // on 2 crisp step leaves where leaf 0 has a massive 1e6 outlier.
+        // Leaf 0 (x <= 0.0): 11 samples sorted: [-10, -8, -6, -5, -4, -3, -2, -1, 0, 1, 1e6]
+        //   -> median = -3.0, 0.25-quantile = -6.0 (rank 0.25*11 = 2.75 -> idx 2 = -6.0),
+        //      0.75-quantile = 0.0 (rank 0.75*11 = 8.25 -> idx 8 = 0.0)
+        // Leaf 1 (x > 0.0):  11 samples sorted: [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+        //   -> median = 15.0, 0.25-quantile = 12.0, 0.75-quantile = 18.0
+        let leaf0_y = [
+            -10.0_f32, -8.0, -6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.0, 1.0e6,
+        ];
+        let leaf1_y = [
+            10.0_f32, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0, 20.0,
+        ];
+        let mut features = Vec::with_capacity(22);
+        let mut targets = Vec::with_capacity(22);
+        for &y in &leaf0_y {
+            features.push(-1.0_f32);
+            targets.push(y);
+        }
+        for &y in &leaf1_y {
+            features.push(1.0_f32);
+            targets.push(y);
+        }
+        let view = RowMajorView::try_new(&features, 22, 1).unwrap();
+
+        let make_1tree_cfg = |objective: ObjectiveSpec| {
+            let mut cfg = BoostingConfig {
+                objective,
+                n_estimators: 1,
+                learning_rate: 1.0,
+                ..BoostingConfig::default()
+            };
+            cfg.growth.policy = TreeGrowthPolicy::LeafWise {
+                num_leaves: 2,
+                max_depth: Some(1),
+            };
+            cfg.growth.min_child_samples = 5;
+            cfg.growth.min_child_weight = 1e-6;
+            cfg.regularization.reg_lambda = 0.0;
+            cfg.regularization.reg_alpha = 0.0;
+            cfg.parallelism.num_threads = Some(2);
+            cfg
+        };
+
+        let l1_model = GbdtBooster::new(make_1tree_cfg(ObjectiveSpec::L1))
+            .unwrap()
+            .fit_row_major_f32(view, &targets)
+            .unwrap();
+        let pred_l0 = l1_model.predict_row_f32(&[-1.0]).unwrap();
+        let pred_l1 = l1_model.predict_row_f32(&[1.0]).unwrap();
+        assert!(
+            (pred_l0 - (-3.0)).abs() < 1e-6,
+            "L1 leaf 0 median expected -3.0 (immune to 1e6 outlier), got {pred_l0}"
+        );
+        assert!(
+            (pred_l1 - 15.0).abs() < 1e-6,
+            "L1 leaf 1 median expected 15.0, got {pred_l1}"
+        );
+
+        for (alpha, exp0, exp1) in [(0.25, -6.0, 12.0), (0.5, -3.0, 15.0), (0.75, 0.0, 18.0)] {
+            let q_model = GbdtBooster::new(make_1tree_cfg(ObjectiveSpec::Quantile { alpha }))
+                .unwrap()
+                .fit_row_major_f32(view, &targets)
+                .unwrap();
+            let p0 = q_model.predict_row_f32(&[-1.0]).unwrap();
+            let p1 = q_model.predict_row_f32(&[1.0]).unwrap();
+            assert!(
+                (p0 - exp0).abs() < 1e-6,
+                "Quantile({alpha}) leaf 0 expected {exp0}, got {p0}"
+            );
+            assert!(
+                (p1 - exp1).abs() < 1e-6,
+                "Quantile({alpha}) leaf 1 expected {exp1}, got {p1}"
+            );
+        }
+
+        // Part B: Multi-tree heteroscedastic Quantile(0.1) < Quantile(0.5) < Quantile(0.9) ordering.
+        let mut rng = arborsum_core::rng::Xoshiro256PlusPlus::from_seed(514);
+        let n_rows = 600usize;
+        let n_cols = 4usize;
+        let mut x = vec![0.0_f32; n_rows * n_cols];
+        let mut y = vec![0.0_f32; n_rows];
+        for r in 0..n_rows {
+            let x0 = rng.next_f64() * 4.0 - 2.0;
+            let x1 = rng.next_f64() * 2.0 - 1.0;
+            let x2 = rng.next_f64();
+            let x3 = rng.next_f64();
+            x[r * n_cols] = x0 as f32;
+            x[r * n_cols + 1] = x1 as f32;
+            x[r * n_cols + 2] = x2 as f32;
+            x[r * n_cols + 3] = x3 as f32;
+            let (z, _) = rng.next_normal_pair();
+            let sigma = 0.5 + 0.6 * x0.abs();
+            y[r] = (2.0 * x0 - 1.5 * x1 + sigma * z) as f32;
+        }
+        let h_view = RowMajorView::try_new(&x, n_rows, n_cols).unwrap();
+
+        let fit_q = |alpha: f64| {
+            let mut cfg = BoostingConfig {
+                objective: ObjectiveSpec::Quantile { alpha },
+                n_estimators: 25,
+                learning_rate: 0.1,
+                ..BoostingConfig::default()
+            };
+            cfg.growth.policy = TreeGrowthPolicy::LeafWise {
+                num_leaves: 8,
+                max_depth: Some(4),
+            };
+            cfg.growth.min_child_samples = 10;
+            cfg.parallelism.num_threads = Some(2);
+            let m = GbdtBooster::new(cfg)
+                .unwrap()
+                .fit_row_major_f32(h_view, &y)
+                .unwrap();
+            assert!(
+                m.training_metrics().last().unwrap().loss
+                    < m.training_metrics().first().unwrap().loss,
+                "Quantile({alpha}) training loss must decrease"
+            );
+            m.predict_row_major_f32(h_view).unwrap()
+        };
+
+        let p10 = fit_q(0.1);
+        let p50 = fit_q(0.5);
+        let p90 = fit_q(0.9);
+        let ordered_10_50 = p10.iter().zip(&p50).filter(|&(&a, &b)| a < b).count();
+        let ordered_50_90 = p50.iter().zip(&p90).filter(|&(&a, &b)| a < b).count();
+        assert!(
+            ordered_10_50 >= (n_rows * 95) / 100,
+            "expected >=95% p10 < p50 ordering, got {ordered_10_50}/{n_rows}"
+        );
+        assert!(
+            ordered_50_90 >= (n_rows * 95) / 100,
+            "expected >=95% p50 < p90 ordering, got {ordered_50_90}/{n_rows}"
+        );
+    }
+
+    // M5-T15: End-to-end Huber, Poisson, and Tweedie convergence, outlier robustness,
+    // PostTransform::Exp link-scale inference, and Poisson effective_max_delta_step.
+    #[test]
+    fn m5_t15_huber_poisson_and_tweedie_convergence_and_exp_link() {
+        let mut rng = arborsum_core::rng::Xoshiro256PlusPlus::from_seed(515);
+        let n_rows = 600usize;
+        let n_cols = 4usize;
+        let mut x = vec![0.0_f32; n_rows * n_cols];
+        let mut y_huber = vec![0.0_f32; n_rows];
+        let mut y_pois = vec![0.0_f32; n_rows];
+        let mut y_tweedie = vec![0.0_f32; n_rows];
+
+        for r in 0..n_rows {
+            let x0 = rng.next_f64() * 2.0 - 1.0;
+            let x1 = rng.next_f64() * 2.0 - 1.0;
+            let x2 = rng.next_f64() * 2.0 - 1.0;
+            let x3 = rng.next_f64() * 2.0 - 1.0;
+            x[r * n_cols] = x0 as f32;
+            x[r * n_cols + 1] = x1 as f32;
+            x[r * n_cols + 2] = x2 as f32;
+            x[r * n_cols + 3] = x3 as f32;
+
+            let lin = 0.8 * x0 - 0.6 * x1 + 0.35 * x2;
+            // Inject massive target outlier at row 0 for Huber robustness.
+            y_huber[r] = if r == 0 {
+                1.0e6_f32
+            } else {
+                (3.0 * lin) as f32
+            };
+            // Smooth log-link count/positive targets for Poisson & Tweedie.
+            let mu = (0.7 + lin).exp();
+            y_pois[r] = (mu.round().max(0.0)) as f32;
+            y_tweedie[r] = if r % 11 == 0 {
+                0.0_f32
+            } else {
+                (mu * (0.9 + 0.2 * rng.next_f64())) as f32
+            };
+        }
+        let view = RowMajorView::try_new(&x, n_rows, n_cols).unwrap();
+
+        // 1. Huber
+        let mut huber_cfg = BoostingConfig {
+            objective: ObjectiveSpec::Huber { delta: 1.0 },
+            n_estimators: 35,
+            learning_rate: 0.1,
+            ..BoostingConfig::default()
+        };
+        huber_cfg.growth.min_child_samples = 8;
+        huber_cfg.parallelism.num_threads = Some(2);
+        let huber_model = GbdtBooster::new(huber_cfg)
+            .unwrap()
+            .fit_row_major_f32(view, &y_huber)
+            .unwrap();
+        assert!(
+            huber_model.training_metrics().last().unwrap().loss
+                < huber_model.training_metrics().first().unwrap().loss,
+            "Huber training loss must decrease"
+        );
+        let huber_preds = huber_model.predict_row_major_f32(view).unwrap();
+        let inlier_r2 = metrics::r2_score(&huber_preds[1..], &y_huber[1..], None).unwrap();
+        assert!(
+            inlier_r2 > 0.85,
+            "Huber must stay accurate despite 1e6 outlier (inlier R^2={inlier_r2})"
+        );
+
+        // 2. Poisson (verifying PostTransform::Exp & effective_max_delta_step clamping)
+        let mut pois_cfg = BoostingConfig {
+            objective: ObjectiveSpec::Poisson {
+                max_delta_step: 0.5,
+            },
+            n_estimators: 40,
+            learning_rate: 0.1,
+            ..BoostingConfig::default()
+        };
+        pois_cfg.growth.min_child_samples = 8;
+        pois_cfg.regularization.max_delta_step = None;
+        pois_cfg.parallelism.num_threads = Some(2);
+        let pois_model = GbdtBooster::new(pois_cfg)
+            .unwrap()
+            .fit_row_major_f32(view, &y_pois)
+            .unwrap();
+        assert!(
+            pois_model.training_metrics().last().unwrap().loss
+                < pois_model.training_metrics().first().unwrap().loss
+        );
+        // Every leaf value must obey |leaf_val| <= learning_rate * effective_max_delta_step.
+        for tree in pois_model.ensemble().trees() {
+            for node in tree.nodes() {
+                if node.is_leaf() {
+                    assert!(
+                        node.leaf_value().abs() <= 0.1 * 0.5 + 1e-12,
+                        "Poisson leaf {} exceeded lr * max_delta_step",
+                        node.leaf_value()
+                    );
+                }
+            }
+        }
+        let pois_preds = pois_model.predict_row_major_f32(view).unwrap();
+        let pois_raw = pois_model.predict_raw_row_major_f32(view).unwrap();
+        for (r, (&p, &raw)) in pois_preds.iter().zip(&pois_raw).enumerate() {
+            assert!(p.is_finite() && p > 0.0);
+            assert_eq!(
+                p.to_bits(),
+                arborsum_core::exp_link_f64(raw).to_bits(),
+                "Poisson Exp link mismatch at row {r}"
+            );
+        }
+        let pois_r2 = metrics::r2_score(&pois_preds, &y_pois, None).unwrap();
+        assert!(
+            pois_r2 > 0.85,
+            "Poisson R^2 on log-link count targets must be > 0.85, got {pois_r2}"
+        );
+
+        // 3. Tweedie (variance_power = 1.5)
+        let mut tw_cfg = BoostingConfig {
+            objective: ObjectiveSpec::Tweedie {
+                variance_power: 1.5,
+            },
+            n_estimators: 40,
+            learning_rate: 0.1,
+            ..BoostingConfig::default()
+        };
+        tw_cfg.growth.min_child_samples = 8;
+        tw_cfg.parallelism.num_threads = Some(2);
+        let tw_model = GbdtBooster::new(tw_cfg)
+            .unwrap()
+            .fit_row_major_f32(view, &y_tweedie)
+            .unwrap();
+        assert!(
+            tw_model.training_metrics().last().unwrap().loss
+                < tw_model.training_metrics().first().unwrap().loss
+        );
+        let tw_preds = tw_model.predict_row_major_f32(view).unwrap();
+        assert!(tw_preds.iter().all(|&p| p.is_finite() && p > 0.0));
+        let tw_r2 = metrics::r2_score(&tw_preds, &y_tweedie, None).unwrap();
+        assert!(
+            tw_r2 > 0.70,
+            "Tweedie R^2 on zero-inflated compound targets must be > 0.70, got {tw_r2}"
+        );
+        // Verify pure non-zero subset achieves > 0.85 R^2.
+        let nz_preds: Vec<f64> = tw_preds
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i % 11 != 0)
+            .map(|(_, &v)| v)
+            .collect();
+        let nz_y: Vec<f32> = y_tweedie
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i % 11 != 0)
+            .map(|(_, &v)| v)
+            .collect();
+        let tw_nz_r2 = metrics::r2_score(&nz_preds, &nz_y, None).unwrap();
+        assert!(
+            tw_nz_r2 > 0.85,
+            "Tweedie positive-claim R^2 must be > 0.85, got {tw_nz_r2}"
+        );
+    }
+
+    // M5-T16: End-to-end MulticlassSoftmax (K = 4) training, row-major probability simplex,
+    // single-row into-buffer parity, monotonic multi_logloss, and > 92% held-out accuracy.
+    #[test]
+    fn m5_t16_multiclass_softmax_simplex_and_accuracy() {
+        const K: usize = 4;
+        const N_TRAIN: usize = 600;
+        const N_TEST: usize = 200;
+        const N_COLS: usize = 6;
+        let centers: [[f64; 4]; K] = [
+            [-2.2, -2.2, 0.5, -0.5],
+            [-2.2, 2.2, -0.5, 0.5],
+            [2.2, -2.2, 0.5, 0.5],
+            [2.2, 2.2, -0.5, -0.5],
+        ];
+        let mut rng = arborsum_core::rng::Xoshiro256PlusPlus::from_seed(516);
+        let make_data = |n: usize, rng: &mut arborsum_core::rng::Xoshiro256PlusPlus| {
+            let mut x = vec![0.0_f32; n * N_COLS];
+            let mut y = vec![0.0_f32; n];
+            for r in 0..n {
+                let cls = r % K;
+                y[r] = cls as f32;
+                for c in 0..4 {
+                    let (z, _) = rng.next_normal_pair();
+                    x[r * N_COLS + c] = (centers[cls][c] + 0.65 * z) as f32;
+                }
+                let (z1, z2) = rng.next_normal_pair();
+                x[r * N_COLS + 4] = z1 as f32;
+                x[r * N_COLS + 5] = z2 as f32;
+            }
+            (x, y)
+        };
+        let (x_tr, y_tr) = make_data(N_TRAIN, &mut rng);
+        let (x_te, y_te) = make_data(N_TEST, &mut rng);
+        let tr_view = RowMajorView::try_new(&x_tr, N_TRAIN, N_COLS).unwrap();
+        let te_view = RowMajorView::try_new(&x_te, N_TEST, N_COLS).unwrap();
+
+        let mut cfg = BoostingConfig {
+            objective: ObjectiveSpec::MulticlassSoftmax {
+                num_classes: K as u32,
+            },
+            n_estimators: 30,
+            learning_rate: 0.12,
+            ..BoostingConfig::default()
+        };
+        cfg.growth.policy = TreeGrowthPolicy::LeafWise {
+            num_leaves: 8,
+            max_depth: Some(4),
+        };
+        cfg.growth.min_child_samples = 6;
+        cfg.parallelism.num_threads = Some(2);
+
+        let model = GbdtBooster::new(cfg)
+            .unwrap()
+            .fit_row_major_f32(tr_view, &y_tr)
+            .unwrap();
+        assert_eq!(model.num_outputs(), K);
+        assert_eq!(model.num_trees(), 30 * K);
+
+        // Monotonically decreasing training multi_logloss.
+        let t_metrics = model.training_metrics();
+        assert_eq!(t_metrics.len(), 30);
+        assert_eq!(t_metrics[0].metric_name, "multi_logloss");
+        for w in t_metrics.windows(2) {
+            assert!(
+                w[1].loss <= w[0].loss + 1e-12,
+                "MulticlassSoftmax training loss increased: {} -> {}",
+                w[0].loss,
+                w[1].loss
+            );
+        }
+
+        let probs = model.predict_row_major_f32(te_view).unwrap();
+        let raw = model.predict_raw_row_major_f32(te_view).unwrap();
+        assert_eq!(probs.len(), N_TEST * K);
+        assert_eq!(raw.len(), N_TEST * K);
+
+        let mut correct = 0usize;
+        let mut row_probs = [0.0_f64; K];
+        let mut row_raw = [0.0_f64; K];
+        let mut row_f64 = [0.0_f64; N_COLS];
+        let mut row_probs_f64 = [0.0_f64; K];
+        let mut row_raw_f64 = [0.0_f64; K];
+
+        for r in 0..N_TEST {
+            let p_row = &probs[r * K..(r + 1) * K];
+            let r_row = &raw[r * K..(r + 1) * K];
+            let sum_p: f64 = p_row.iter().sum();
+            assert!(
+                (sum_p - 1.0).abs() < 1e-12,
+                "simplex sum mismatch at row {r}: {sum_p}"
+            );
+            assert!(p_row.iter().all(|&p| p > 0.0 && p < 1.0));
+
+            let x_row = &x_te[r * N_COLS..(r + 1) * N_COLS];
+            for c in 0..N_COLS {
+                row_f64[c] = f64::from(x_row[c]);
+            }
+            model.predict_row_into_f32(x_row, &mut row_probs).unwrap();
+            model.predict_row_raw_into_f32(x_row, &mut row_raw).unwrap();
+            model
+                .predict_row_into_f64(&row_f64, &mut row_probs_f64)
+                .unwrap();
+            model
+                .predict_row_raw_into_f64(&row_f64, &mut row_raw_f64)
+                .unwrap();
+            for c in 0..K {
+                assert_eq!(row_probs[c].to_bits(), p_row[c].to_bits());
+                assert_eq!(row_raw[c].to_bits(), r_row[c].to_bits());
+                assert_eq!(row_probs_f64[c].to_bits(), p_row[c].to_bits());
+                assert_eq!(row_raw_f64[c].to_bits(), r_row[c].to_bits());
+            }
+
+            let pred_cls = p_row
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0;
+            if pred_cls == (y_te[r] as usize) {
+                correct += 1;
+            }
+        }
+
+        let acc = (correct as f64) / (N_TEST as f64);
+        assert!(
+            acc > 0.92,
+            "expected MulticlassSoftmax K=4 held-out accuracy > 0.92, got {acc}"
+        );
+    }
+
+    // M5-T17: End-to-end LambdaRank (ndcg_at: 5 & 100) with mixed normal + 1-row + all-equal
+    // + all-zero degenerate query groups and zero NaNs.
+    #[test]
+    fn m5_t17_lambdarank_with_degenerate_query_groups_and_zero_nans() {
+        let mut rng = arborsum_core::rng::Xoshiro256PlusPlus::from_seed(517);
+        const N_COLS: usize = 5;
+        let mut features = Vec::new();
+        let mut targets = Vec::new();
+        let mut groups = Vec::new();
+
+        // 40 normal queries (size 10) + embedded degenerate groups (1-row, all-zero, all-equal).
+        for q in 0..46usize {
+            if q == 5 {
+                // 1-row query
+                groups.push(1_u32);
+                for _ in 0..N_COLS {
+                    features.push(rng.next_f32());
+                }
+                targets.push(2.0_f32);
+                continue;
+            }
+            if q == 15 {
+                // All-zero relevance query (IDCG == 0)
+                groups.push(6_u32);
+                for _ in 0..6 {
+                    for _ in 0..N_COLS {
+                        features.push(rng.next_f32());
+                    }
+                    targets.push(0.0_f32);
+                }
+                continue;
+            }
+            if q == 25 {
+                // All-equal positive relevance query
+                groups.push(5_u32);
+                for _ in 0..5 {
+                    for _ in 0..N_COLS {
+                        features.push(rng.next_f32());
+                    }
+                    targets.push(2.0_f32);
+                }
+                continue;
+            }
+            groups.push(10_u32);
+            for _ in 0..10 {
+                let x0 = rng.next_f64() * 2.0 - 1.0;
+                let x1 = rng.next_f64() * 2.0 - 1.0;
+                let x2 = rng.next_f64() * 2.0 - 1.0;
+                let x3 = rng.next_f64();
+                let x4 = rng.next_f64();
+                let sig = 1.6 * x0 - 1.1 * x1 + 0.5 * x2;
+                let rel = if sig > 1.2 {
+                    3.0_f32
+                } else if sig > 0.2 {
+                    2.0_f32
+                } else if sig > -0.7 {
+                    1.0_f32
+                } else {
+                    0.0_f32
+                };
+                features
+                    .extend_from_slice(&[x0 as f32, x1 as f32, x2 as f32, x3 as f32, x4 as f32]);
+                targets.push(rel);
+            }
+        }
+        let n_rows = targets.len();
+        let view = RowMajorView::try_new(&features, n_rows, N_COLS).unwrap();
+        let pool = ThreadPool::new(2).unwrap();
+
+        for ndcg_truncation in [5_u32, 100_u32] {
+            let mut cfg = BoostingConfig {
+                objective: ObjectiveSpec::LambdaRank { ndcg_truncation },
+                n_estimators: 35,
+                learning_rate: 0.12,
+                ..BoostingConfig::default()
+            };
+            cfg.growth.policy = TreeGrowthPolicy::LeafWise {
+                num_leaves: 8,
+                max_depth: Some(4),
+            };
+            cfg.growth.min_child_samples = 6;
+            cfg.parallelism.num_threads = Some(2);
+
+            let model = GbdtBooster::new(cfg)
+                .unwrap()
+                .fit_row_major_f32_with_options(
+                    view,
+                    &targets,
+                    FitOptions::new().with_groups(&groups),
+                )
+                .unwrap();
+
+            let preds = model.predict_row_major_f32(view).unwrap();
+            assert!(preds.iter().all(|v| v.is_finite()));
+            assert!(
+                model
+                    .feature_importance_gain()
+                    .iter()
+                    .all(|v| v.is_finite())
+            );
+            assert!(model.training_metrics().iter().all(|m| m.loss.is_finite()));
+            for tree in model.ensemble().trees() {
+                for node in tree.nodes() {
+                    if node.is_leaf() {
+                        assert!(node.leaf_value().is_finite());
+                    }
+                }
+            }
+
+            let eval_targets = EvalTargets::new(&targets).with_groups(&groups);
+            let ndcg_metric = metrics::NdcgAtK::new(Some(ndcg_truncation)).unwrap();
+            let base_zeros = vec![0.0_f64; n_rows];
+            let base_ndcg = ndcg_metric
+                .evaluate(&base_zeros, &eval_targets, &pool)
+                .unwrap();
+            let fit_ndcg = ndcg_metric.evaluate(&preds, &eval_targets, &pool).unwrap();
+            assert!(
+                fit_ndcg > 0.90 && fit_ndcg > base_ndcg + 0.15,
+                "LambdaRank(ndcg@{ndcg_truncation}) expected NDCG > 0.90 (baseline={base_ndcg:.4}, fit={fit_ndcg:.4})"
+            );
+        }
+    }
+
+    // M5-T18: End-to-end Fisher Categorical GBDT on WorkloadKind::CategoricalRich beats numerical
+    // baseline AND achieves 0-ULP raw-float vs quantized routing parity across mapped, rare-folded,
+    // unseen (code=9999), negative (-1.0), and NaN categorical entries.
+    #[test]
+    fn m5_t18_fisher_categorical_rich_beats_numerical_and_zero_ulp_raw_vs_quant_parity() {
+        let ds = SyntheticDataset::generate(&SyntheticSpec {
+            kind: WorkloadKind::CategoricalRich,
+            scale: WorkloadScale::Smoke,
+            n_rows: 1_600,
+            n_cols: 16,
+            seed: 518,
+        })
+        .unwrap();
+        let split_row = 1_200usize;
+        let tr_view =
+            RowMajorView::try_new(&ds.features[..split_row * ds.n_cols], split_row, ds.n_cols)
+                .unwrap();
+        let te_view = RowMajorView::try_new(
+            &ds.features[split_row * ds.n_cols..],
+            ds.n_rows - split_row,
+            ds.n_cols,
+        )
+        .unwrap();
+
+        let make_cfg = || {
+            let mut cfg = BoostingConfig {
+                objective: ObjectiveSpec::BinaryLogLoss,
+                n_estimators: 30,
+                learning_rate: 0.1,
+                ..BoostingConfig::default()
+            };
+            cfg.growth.policy = TreeGrowthPolicy::LeafWise {
+                num_leaves: 15,
+                max_depth: Some(5),
+            };
+            cfg.growth.min_child_samples = 8;
+            cfg.regularization.cat_smooth = 5.0;
+            cfg.regularization.cat_l2 = 2.0;
+            cfg.parallelism.num_threads = Some(2);
+            cfg
+        };
+
+        let cat_model = GbdtBooster::new(make_cfg())
+            .unwrap()
+            .fit_row_major_f32_with_options(
+                tr_view,
+                &ds.targets[..split_row],
+                FitOptions::new().with_feature_kinds(&ds.feature_kinds),
+            )
+            .unwrap();
+        assert!(
+            cat_model
+                .ensemble()
+                .trees()
+                .iter()
+                .any(arborsum_core::FlatTree::has_categorical_splits),
+            "expected Fisher categorical splits on CategoricalRich"
+        );
+
+        // Numerical baseline treating every column as FeatureKind::Numerical.
+        let num_kinds = vec![FeatureKind::Numerical; ds.n_cols];
+        let num_model = GbdtBooster::new(make_cfg())
+            .unwrap()
+            .fit_row_major_f32_with_options(
+                tr_view,
+                &ds.targets[..split_row],
+                FitOptions::new().with_feature_kinds(&num_kinds),
+            )
+            .unwrap();
+
+        let cat_raw_te = cat_model.predict_raw_row_major_f32(te_view).unwrap();
+        let num_raw_te = num_model.predict_raw_row_major_f32(te_view).unwrap();
+        let cat_ll =
+            metrics::binary_logloss_from_raw(&cat_raw_te, &ds.targets[split_row..], None).unwrap();
+        let num_ll =
+            metrics::binary_logloss_from_raw(&num_raw_te, &ds.targets[split_row..], None).unwrap();
+        assert!(
+            cat_ll < num_ll,
+            "Fisher categorical logloss ({cat_ll:.6}) should beat numerical baseline ({num_ll:.6})"
+        );
+
+        // Construct adversarial test block containing mapped, rare-folded, unseen (9999),
+        // negative (-1.0), and NaN categorical entries, and verify 0-ULP exact equivalence
+        // between incremental EvalSet QuantTreeNode scoring and FlatTree::predict_raw_row_major_f32!
+        let n_adv = 120usize;
+        let mut adv_feats =
+            ds.features[split_row * ds.n_cols..(split_row + n_adv) * ds.n_cols].to_vec();
+        let adv_targets = ds.targets[split_row..split_row + n_adv].to_vec();
+        let cat_cols: Vec<usize> = ds
+            .feature_kinds
+            .iter()
+            .enumerate()
+            .filter_map(|(c, k)| matches!(k, FeatureKind::Categorical { .. }).then_some(c))
+            .collect();
+        assert!(!cat_cols.is_empty());
+        for r in 0..n_adv {
+            for (ci, &col) in cat_cols.iter().enumerate() {
+                match (r + ci) % 7 {
+                    0 => adv_feats[r * ds.n_cols + col] = 9999.0_f32, // unseen out-of-range
+                    1 => adv_feats[r * ds.n_cols + col] = -1.0_f32,   // negative -> missing
+                    2 => adv_feats[r * ds.n_cols + col] = f32::NAN,   // NaN -> missing
+                    _ => {}                                           // mapped or rare-folded
+                }
+            }
+        }
+        let adv_view = RowMajorView::try_new(&adv_feats, n_adv, ds.n_cols).unwrap();
+        let eval_set = EvalSet::from_row_major_f32(adv_view, &adv_targets);
+        let cat_with_eval = GbdtBooster::new(make_cfg())
+            .unwrap()
+            .fit_row_major_f32_with_options(
+                tr_view,
+                &ds.targets[..split_row],
+                FitOptions::new()
+                    .with_feature_kinds(&ds.feature_kinds)
+                    .with_eval_set(eval_set),
+            )
+            .unwrap();
+        let raw_adv = cat_with_eval.predict_raw_row_major_f32(adv_view).unwrap();
+        let pool = ThreadPool::new(2).unwrap();
+        let batch_ll = metrics::BinaryLogLoss
+            .evaluate(&raw_adv, &EvalTargets::new(&adv_targets), &pool)
+            .unwrap();
+        let incr_ll = cat_with_eval.eval_metrics().last().unwrap().loss;
+        assert_eq!(
+            incr_ll.to_bits(),
+            batch_ll.to_bits(),
+            "0-ULP parity failed between incremental QuantTreeNode EvalSet ({incr_ll}) and raw FlatTree ({batch_ll}) on adversarial categoricals"
+        );
+    }
+
+    // M5-T19: Global Monotonicity Proof across 10,000 random test pairs across L2, L1,
+    // Quantile, Poisson, BinaryLogLoss, and MulticlassSoftmax (including reg_alpha > 0,
+    // max_delta_step, path_smooth, and mixed unconstrained categorical feature!).
+    #[test]
+    fn m5_t19_global_monotonicity_proof_10000_pairs_all_objectives() {
+        const N_ROWS: usize = 360;
+        const N_COLS: usize = 6;
+        let mono = vec![1_i8, -1, 0, 1, -1, 0];
+        let kinds = [
+            FeatureKind::Numerical,
+            FeatureKind::Numerical,
+            FeatureKind::Categorical { cardinality: 8 },
+            FeatureKind::Numerical,
+            FeatureKind::Numerical,
+            FeatureKind::Numerical,
+        ];
+
+        let mut rng = arborsum_core::rng::Xoshiro256PlusPlus::from_seed(519);
+        let mut x = vec![0.0_f32; N_ROWS * N_COLS];
+        let mut y_reg = vec![0.0_f32; N_ROWS];
+        let mut y_pos = vec![0.0_f32; N_ROWS];
+        let mut y_bin = vec![0.0_f32; N_ROWS];
+        let mut y_mc = vec![0.0_f32; N_ROWS];
+
+        for r in 0..N_ROWS {
+            let x0 = rng.next_f64() * 4.0 - 2.0;
+            let x1 = rng.next_f64() * 4.0 - 2.0;
+            let cat2 = (r % 8) as f64;
+            let x3 = rng.next_f64() * 4.0 - 2.0;
+            let x4 = rng.next_f64() * 4.0 - 2.0;
+            let x5 = rng.next_f64() * 4.0 - 2.0;
+            x[r * N_COLS] = x0 as f32;
+            x[r * N_COLS + 1] = x1 as f32;
+            x[r * N_COLS + 2] = cat2 as f32;
+            x[r * N_COLS + 3] = x3 as f32;
+            x[r * N_COLS + 4] = x4 as f32;
+            x[r * N_COLS + 5] = x5 as f32;
+
+            // Deliberately add conflicting noise/non-monotonicity to stress constraint enforcement.
+            let (noise, _) = rng.next_normal_pair();
+            let base = 1.2 * x0 - 1.0 * x1 + 0.8 * x3 - 0.7 * x4 - 0.4 * x0 * x4
+                + if ((cat2 as usize) & 1) == 0 {
+                    0.5
+                } else {
+                    -0.5
+                }
+                + 0.8 * noise;
+            y_reg[r] = base as f32;
+            y_pos[r] = (0.3 * base).exp().clamp(0.01, 50.0) as f32;
+            y_bin[r] = if base > 0.0 { 1.0_f32 } else { 0.0_f32 };
+            y_mc[r] = if base < -1.0 {
+                0.0_f32
+            } else if base < 1.0 {
+                1.0_f32
+            } else {
+                2.0_f32
+            };
+        }
+        let view = RowMajorView::try_new(&x, N_ROWS, N_COLS).unwrap();
+
+        let cases: [(&str, ObjectiveSpec, &[f32]); 6] = [
+            ("L2", ObjectiveSpec::L2, &y_reg),
+            ("L1", ObjectiveSpec::L1, &y_reg),
+            (
+                "Quantile(0.7)",
+                ObjectiveSpec::Quantile { alpha: 0.7 },
+                &y_reg,
+            ),
+            (
+                "Poisson",
+                ObjectiveSpec::Poisson {
+                    max_delta_step: 0.7,
+                },
+                &y_pos,
+            ),
+            ("BinaryLogLoss", ObjectiveSpec::BinaryLogLoss, &y_bin),
+            (
+                "MulticlassSoftmax(3)",
+                ObjectiveSpec::MulticlassSoftmax { num_classes: 3 },
+                &y_mc,
+            ),
+        ];
+
+        let constrained_feats = [(0usize, 1_i8), (1, -1), (3, 1), (4, -1)];
+        let mut test_rng = arborsum_core::rng::Xoshiro256PlusPlus::from_seed(5190);
+        // Generate 2,500 random base points x 4 constrained features = 10,000 test pairs!
+        let mut base_pts = Vec::with_capacity(2_500);
+        for _ in 0..2_500 {
+            let mut pt = [0.0_f32; N_COLS];
+            pt[0] = (test_rng.next_f64() * 5.0 - 2.5) as f32;
+            pt[1] = (test_rng.next_f64() * 5.0 - 2.5) as f32;
+            pt[2] = (test_rng.next_usize_below(9)) as f32; // includes unseen cat 8
+            pt[3] = (test_rng.next_f64() * 5.0 - 2.5) as f32;
+            pt[4] = (test_rng.next_f64() * 5.0 - 2.5) as f32;
+            pt[5] = (test_rng.next_f64() * 5.0 - 2.5) as f32;
+            let delta = (0.05 + test_rng.next_f64() * 2.5) as f32;
+            base_pts.push((pt, delta));
+        }
+
+        for (label, obj, y) in cases {
+            let mut cfg = BoostingConfig {
+                objective: obj,
+                n_estimators: 12,
+                learning_rate: 0.15,
+                monotone_constraints: Some(mono.clone()),
+                ..BoostingConfig::default()
+            };
+            cfg.growth.policy = TreeGrowthPolicy::LeafWise {
+                num_leaves: 10,
+                max_depth: Some(5),
+            };
+            cfg.growth.min_child_samples = 6;
+            cfg.regularization.reg_alpha = 0.25;
+            cfg.regularization.reg_lambda = 1.0;
+            cfg.regularization.max_delta_step = Some(1.5);
+            cfg.regularization.path_smooth = 1.5;
+            cfg.parallelism.num_threads = Some(2);
+
+            let model = GbdtBooster::new(cfg)
+                .unwrap()
+                .fit_row_major_f32_with_options(
+                    view,
+                    y,
+                    FitOptions::new().with_feature_kinds(&kinds),
+                )
+                .unwrap();
+
+            let k = model.num_outputs();
+            let mut out_lo = vec![0.0_f64; k];
+            let mut out_hi = vec![0.0_f64; k];
+            let mut checked_pairs = 0usize;
+
+            for &(pt, delta) in &base_pts {
+                // Verify on raw margins for multi-output (softmax couples classes) and post-transformed
+                // output for scalar (Identity/Sigmoid/Exp are strictly monotone).
+                if k == 1 {
+                    let f_lo = model.predict_row_f32(&pt).unwrap();
+                    for &(feat, sign) in &constrained_feats {
+                        let mut pt_hi = pt;
+                        pt_hi[feat] += delta;
+                        let f_hi = model.predict_row_f32(&pt_hi).unwrap();
+                        if sign > 0 {
+                            assert!(
+                                f_hi >= f_lo,
+                                "{label}: +1 monotonicity violation on feat {feat}: f({pt:?})={f_lo} > f({pt_hi:?})={f_hi}"
+                            );
+                        } else {
+                            assert!(
+                                f_hi <= f_lo,
+                                "{label}: -1 monotonicity violation on feat {feat}: f({pt:?})={f_lo} < f({pt_hi:?})={f_hi}"
+                            );
+                        }
+                        checked_pairs += 1;
+                    }
+                } else {
+                    model.predict_row_raw_into_f32(&pt, &mut out_lo).unwrap();
+                    for &(feat, sign) in &constrained_feats {
+                        let mut pt_hi = pt;
+                        pt_hi[feat] += delta;
+                        model.predict_row_raw_into_f32(&pt_hi, &mut out_hi).unwrap();
+                        for c in 0..k {
+                            if sign > 0 {
+                                assert!(
+                                    out_hi[c] >= out_lo[c],
+                                    "{label} class {c}: +1 raw monotonicity violation on feat {feat}: {} > {}",
+                                    out_lo[c],
+                                    out_hi[c]
+                                );
+                            } else {
+                                assert!(
+                                    out_hi[c] <= out_lo[c],
+                                    "{label} class {c}: -1 raw monotonicity violation on feat {feat}: {} < {}",
+                                    out_lo[c],
+                                    out_hi[c]
+                                );
+                            }
+                        }
+                        checked_pairs += 1;
+                    }
+                }
+            }
+            assert_eq!(checked_pairs, 10_000);
+        }
+    }
+
+    // M5-T20: Whole-path single-group interaction constraints structural proof across entire
+    // fitted TreeEnsemble, including both disjoint groups + unlisted singletons AND the
+    // Erratum E1 triangle counter-example `[[0, 1], [1, 2], [0, 2]]`.
+    #[test]
+    fn m5_t20_structural_whole_path_interaction_constraints_proof() {
+        fn assert_ensemble_obeys_interaction_groups(
+            ensemble: &TreeEnsemble,
+            groups: &[Vec<usize>],
+            label: &str,
+        ) {
+            let mut total_paths = 0usize;
+            for (t_idx, tree) in ensemble.trees().iter().enumerate() {
+                let nodes = tree.nodes();
+                let mut stack: Vec<(usize, Vec<usize>)> = vec![(0, Vec::new())];
+                while let Some((idx, mut path_feats)) = stack.pop() {
+                    let node = nodes[idx];
+                    if node.is_leaf() {
+                        path_feats.sort_unstable();
+                        path_feats.dedup();
+                        if path_feats.len() > 1 {
+                            let valid = groups
+                                .iter()
+                                .any(|g| path_feats.iter().all(|f| g.contains(f)));
+                            assert!(
+                                valid,
+                                "{label}: tree {t_idx} leaf {idx} has illegal path feature set {path_feats:?} not contained in any single group of {groups:?}"
+                            );
+                        }
+                        total_paths += 1;
+                    } else {
+                        let f = node.feature as usize;
+                        let mut left_path = path_feats.clone();
+                        left_path.push(f);
+                        path_feats.push(f);
+                        stack.push((node.left_child as usize, left_path));
+                        stack.push((node.right_child_or_leaf_id as usize, path_feats));
+                    }
+                }
+            }
+            assert!(total_paths > 0);
+        }
+
+        let mut rng = arborsum_core::rng::Xoshiro256PlusPlus::from_seed(520);
+        let n_rows = 500usize;
+
+        // Part A: Disjoint groups [[0, 1], [2, 3]] with unlisted singleton features 4 and 5.
+        let n_cols_a = 6usize;
+        let mut x_a = vec![0.0_f32; n_rows * n_cols_a];
+        let mut y_a = vec![0.0_f32; n_rows];
+        for r in 0..n_rows {
+            let mut f = [0.0_f64; 6];
+            for c in 0..6 {
+                f[c] = rng.next_f64() * 2.0 - 1.0;
+                x_a[r * n_cols_a + c] = f[c] as f32;
+            }
+            // Deliberately include illegal cross-group terms (x0*x2, x4*x5) to ensure
+            // constraints actively prune them!
+            y_a[r] = (2.0 * f[0] * f[1]
+                + 2.0 * f[2] * f[3]
+                + 1.5 * f[0] * f[2]
+                + 1.5 * f[4] * f[5]
+                + f[4]) as f32;
+        }
+        let groups_a = vec![vec![0, 1], vec![2, 3]];
+        let mut cfg_a = BoostingConfig {
+            objective: ObjectiveSpec::L2,
+            n_estimators: 25,
+            learning_rate: 0.1,
+            interaction_constraints: Some(groups_a.clone()),
+            ..BoostingConfig::default()
+        };
+        cfg_a.growth.policy = TreeGrowthPolicy::LeafWise {
+            num_leaves: 15,
+            max_depth: Some(6),
+        };
+        cfg_a.growth.min_child_samples = 5;
+        cfg_a.parallelism.num_threads = Some(2);
+
+        let model_a = GbdtBooster::new(cfg_a)
+            .unwrap()
+            .fit_row_major_f32(RowMajorView::try_new(&x_a, n_rows, n_cols_a).unwrap(), &y_a)
+            .unwrap();
+        assert_ensemble_obeys_interaction_groups(model_a.ensemble(), &groups_a, "disjoint-6feat");
+
+        // Part B: Erratum E1 triangle counter-example [[0, 1], [1, 2], [0, 2]] on pure 3-way
+        // interaction y = x0 * x1 * x2 (pairwise intersection would illegally allow 0 -> 1 -> 2!).
+        let n_cols_b = 3usize;
+        let mut x_b = vec![0.0_f32; n_rows * n_cols_b];
+        let mut y_b = vec![0.0_f32; n_rows];
+        for r in 0..n_rows {
+            let x0 = if rng.next_f64() < 0.5 { -1.0 } else { 1.0 };
+            let x1 = if rng.next_f64() < 0.5 { -1.0 } else { 1.0 };
+            let x2 = if rng.next_f64() < 0.5 { -1.0 } else { 1.0 };
+            x_b[r * 3] = (x0 + 0.1 * rng.next_f64()) as f32;
+            x_b[r * 3 + 1] = (x1 + 0.1 * rng.next_f64()) as f32;
+            x_b[r * 3 + 2] = (x2 + 0.1 * rng.next_f64()) as f32;
+            y_b[r] = (3.0 * x0 * x1 * x2 + 0.5 * x0 * x1 + 0.5 * x1 * x2) as f32;
+        }
+        let groups_b = vec![vec![0, 1], vec![1, 2], vec![0, 2]];
+        let mut cfg_b = BoostingConfig {
+            objective: ObjectiveSpec::L2,
+            n_estimators: 25,
+            learning_rate: 0.15,
+            interaction_constraints: Some(groups_b.clone()),
+            ..BoostingConfig::default()
+        };
+        cfg_b.growth.policy = TreeGrowthPolicy::LeafWise {
+            num_leaves: 15,
+            max_depth: Some(6),
+        };
+        cfg_b.growth.min_child_samples = 5;
+        cfg_b.parallelism.num_threads = Some(2);
+
+        let model_b = GbdtBooster::new(cfg_b)
+            .unwrap()
+            .fit_row_major_f32(RowMajorView::try_new(&x_b, n_rows, n_cols_b).unwrap(), &y_b)
+            .unwrap();
+        assert_ensemble_obeys_interaction_groups(model_b.ensemble(), &groups_b, "triangle-E1");
+    }
+
+    // M5-T21: GOSS accuracy, exact top_k + other_k tie-explosion immunity on L1 iteration 0,
+    // small-N fallback, and BinaryLogLoss + L1 + MulticlassSoftmax compatibility.
+    #[test]
+    fn m5_t21_goss_tie_immunity_accuracy_and_multi_output_compatibility() {
+        let ds = SyntheticDataset::generate(&SyntheticSpec {
+            kind: WorkloadKind::DenseRegression,
+            scale: WorkloadScale::Smoke,
+            n_rows: 1_200,
+            n_cols: 12,
+            seed: 521,
+        })
+        .unwrap();
+        let split = 960usize;
+        let tr_view =
+            RowMajorView::try_new(&ds.features[..split * ds.n_cols], split, ds.n_cols).unwrap();
+        let te_view = RowMajorView::try_new(
+            &ds.features[split * ds.n_cols..],
+            ds.n_rows - split,
+            ds.n_cols,
+        )
+        .unwrap();
+
+        // 1. Tie-explosion immunity on L1 iteration 0 where ALL |g_i| == 1.0:
+        //    must select exact top_k + other_k rows (never 100% of rows!).
+        let pool = ThreadPool::new(2).unwrap();
+        let (qds, mappers) = QuantizedDataset::from_row_major_f32(
+            tr_view,
+            &ds.feature_kinds,
+            &BoostingConfig::default().binning,
+            &BoostingConfig::default().determinism,
+            &pool,
+        )
+        .unwrap();
+        let goss = arborsum_core::GossConfig {
+            top_rate: 0.2,
+            other_rate: 0.1,
+        };
+        let mut l1_goss_cfg = BoostingConfig {
+            objective: ObjectiveSpec::L1,
+            n_estimators: 5,
+            learning_rate: 0.1,
+            goss: Some(goss),
+            ..BoostingConfig::default()
+        };
+        l1_goss_cfg.growth.min_child_samples = 5;
+        l1_goss_cfg.parallelism.num_threads = Some(2);
+        let mut ws = GbdtWorkspace::try_new(&l1_goss_cfg, &qds, &mappers, &pool).unwrap();
+        let tt = TrainingTargets::new(&ds.targets[..split]);
+        let _ = ws.init_scores_from_targets(&tt, None, &pool).unwrap();
+        let mut tbuf = ws.allocate_tree_buffer();
+        ws.build_next_tree_into_buffer(0, 0, &qds, &mappers, &tt, &pool, &mut tbuf)
+            .unwrap();
+        let expected_top = ((split as f64) * 0.2).floor() as usize;
+        let expected_other = ((split as f64) * 0.1).floor() as usize;
+        assert_eq!(
+            ws.last_bag_rows(),
+            expected_top + expected_other,
+            "GOSS on L1 iter 0 must select exact top_k + other_k rows even when all |g_i| == 1.0"
+        );
+
+        // 2. L2 GOSS vs Full-Data validation RMSE within 3%.
+        let make_l2_cfg = |use_goss: bool| {
+            let mut cfg = BoostingConfig {
+                objective: ObjectiveSpec::L2,
+                n_estimators: 40,
+                learning_rate: 0.1,
+                goss: use_goss.then_some(arborsum_core::GossConfig {
+                    top_rate: 0.25,
+                    other_rate: 0.15,
+                }),
+                ..BoostingConfig::default()
+            };
+            cfg.growth.policy = TreeGrowthPolicy::LeafWise {
+                num_leaves: 15,
+                max_depth: Some(5),
+            };
+            cfg.growth.min_child_samples = 6;
+            cfg.parallelism.num_threads = Some(2);
+            cfg
+        };
+        let full_m = GbdtBooster::new(make_l2_cfg(false))
+            .unwrap()
+            .fit_row_major_f32(tr_view, &ds.targets[..split])
+            .unwrap();
+        let goss_m = GbdtBooster::new(make_l2_cfg(true))
+            .unwrap()
+            .fit_row_major_f32(tr_view, &ds.targets[..split])
+            .unwrap();
+        let full_rmse = metrics::rmse(
+            &full_m.predict_row_major_f32(te_view).unwrap(),
+            &ds.targets[split..],
+            None,
+        )
+        .unwrap();
+        let goss_rmse = metrics::rmse(
+            &goss_m.predict_row_major_f32(te_view).unwrap(),
+            &ds.targets[split..],
+            None,
+        )
+        .unwrap();
+        assert!(
+            goss_rmse <= full_rmse * 1.03,
+            "GOSS validation RMSE ({goss_rmse:.4}) exceeded full-data RMSE ({full_rmse:.4}) by > 3%"
+        );
+
+        // 3. GOSS works cleanly with BinaryLogLoss, L1, and MulticlassSoftmax(K=4).
+        let y_bin: Vec<f32> = ds.targets[..split]
+            .iter()
+            .map(|&v| if v > 0.0 { 1.0 } else { 0.0 })
+            .collect();
+        let mut bin_cfg = make_l2_cfg(true);
+        bin_cfg.objective = ObjectiveSpec::BinaryLogLoss;
+        bin_cfg.n_estimators = 15;
+        let bin_m = GbdtBooster::new(bin_cfg)
+            .unwrap()
+            .fit_row_major_f32(tr_view, &y_bin)
+            .unwrap();
+        assert!(
+            bin_m.training_metrics().last().unwrap().loss
+                < bin_m.training_metrics().first().unwrap().loss
+        );
+
+        let mut l1_cfg = make_l2_cfg(true);
+        l1_cfg.objective = ObjectiveSpec::L1;
+        l1_cfg.n_estimators = 15;
+        let l1_m = GbdtBooster::new(l1_cfg)
+            .unwrap()
+            .fit_row_major_f32(tr_view, &ds.targets[..split])
+            .unwrap();
+        assert!(
+            l1_m.training_metrics().last().unwrap().loss
+                < l1_m.training_metrics().first().unwrap().loss
+        );
+
+        let y_mc: Vec<f32> = ds.targets[..split]
+            .iter()
+            .map(|&v| {
+                if v < -1.0 {
+                    0.0
+                } else if v < 0.0 {
+                    1.0
+                } else if v < 1.0 {
+                    2.0
+                } else {
+                    3.0
+                }
+            })
+            .collect();
+        let mut mc_cfg = make_l2_cfg(true);
+        mc_cfg.objective = ObjectiveSpec::MulticlassSoftmax { num_classes: 4 };
+        mc_cfg.n_estimators = 12;
+        let mc_m = GbdtBooster::new(mc_cfg)
+            .unwrap()
+            .fit_row_major_f32(tr_view, &y_mc)
+            .unwrap();
+        assert_eq!(mc_m.num_trees(), 48);
+        assert!(
+            mc_m.training_metrics().last().unwrap().loss
+                < mc_m.training_metrics().first().unwrap().loss
+        );
+
+        // 4. Small-N degenerate fallback (N=8 -> top_k=1, other_k=0 -> full dataset cleanly).
+        let tiny_view = RowMajorView::try_new(&ds.features[..8 * ds.n_cols], 8, ds.n_cols).unwrap();
+        let mut tiny_cfg = make_l2_cfg(true);
+        tiny_cfg.goss = Some(arborsum_core::GossConfig {
+            top_rate: 0.2,
+            other_rate: 0.1,
+        });
+        tiny_cfg.n_estimators = 3;
+        tiny_cfg.growth.min_child_samples = 2;
+        let tiny_m = GbdtBooster::new(tiny_cfg)
+            .unwrap()
+            .fit_row_major_f32(tiny_view, &ds.targets[..8])
+            .unwrap();
+        assert_eq!(tiny_m.num_trees(), 3);
+    }
+
+    // M5-T22: Incremental EvalSet early stopping, 0-ULP batch parity, ensemble truncation,
+    // retained-tree feature-importance consistency, EvalFeatures::Quantized, and multi-output ES.
+    #[test]
+    fn m5_t22_incremental_eval_set_early_stopping_truncation_and_importance_consistency() {
+        let mut rng = arborsum_core::rng::Xoshiro256PlusPlus::from_seed(522);
+        const N_TRAIN: usize = 300;
+        const N_VAL: usize = 200;
+        const N_COLS: usize = 10;
+
+        let make_data = |n: usize, rng: &mut arborsum_core::rng::Xoshiro256PlusPlus| {
+            let mut x = vec![0.0_f32; n * N_COLS];
+            let mut y = vec![0.0_f32; n];
+            for r in 0..n {
+                for c in 0..N_COLS {
+                    let (z, _) = rng.next_normal_pair();
+                    x[r * N_COLS + c] = z as f32;
+                }
+                let (noise, _) = rng.next_normal_pair();
+                // High noise so aggressive overfit triggers clear validation degradation!
+                y[r] = (1.5 * f64::from(x[r * N_COLS]) - 1.2 * f64::from(x[r * N_COLS + 1])
+                    + 2.2 * noise) as f32;
+            }
+            (x, y)
+        };
+        let (x_tr, y_tr) = make_data(N_TRAIN, &mut rng);
+        let (x_va, y_va) = make_data(N_VAL, &mut rng);
+        let tr_view = RowMajorView::try_new(&x_tr, N_TRAIN, N_COLS).unwrap();
+        let va_view = RowMajorView::try_new(&x_va, N_VAL, N_COLS).unwrap();
+
+        let make_es_cfg = |n_estimators: u32, patience: Option<u32>| {
+            let mut cfg = BoostingConfig {
+                objective: ObjectiveSpec::L2,
+                n_estimators,
+                learning_rate: 0.25,
+                early_stopping_rounds: patience,
+                ..BoostingConfig::default()
+            };
+            cfg.growth.policy = TreeGrowthPolicy::LeafWise {
+                num_leaves: 16,
+                max_depth: Some(6),
+            };
+            cfg.growth.min_child_samples = 4;
+            cfg.regularization.reg_lambda = 0.1;
+            cfg.parallelism.num_threads = Some(2);
+            cfg
+        };
+
+        let es_model = GbdtBooster::new(make_es_cfg(150, Some(10)))
+            .unwrap()
+            .fit_row_major_f32_with_options(
+                tr_view,
+                &y_tr,
+                FitOptions::new().with_eval_set(EvalSet::from_row_major_f32(va_view, &y_va)),
+            )
+            .unwrap();
+
+        let best_iter = es_model
+            .best_iteration()
+            .expect("best_iteration must be Some");
+        let best_score = es_model.best_score().expect("best_score must be Some");
+        assert!(
+            es_model.num_trees() < 150,
+            "expected early stopping before 150 trees, got {}",
+            es_model.num_trees()
+        );
+        assert_eq!(es_model.num_trees(), best_iter + 1);
+        assert_eq!(es_model.eval_metrics().len(), best_iter + 1 + 10);
+        assert_eq!(
+            es_model.eval_metrics()[best_iter].loss.to_bits(),
+            best_score.to_bits()
+        );
+
+        // 0-ULP parity between incremental eval_metrics[best_iter] and batch Rmse on truncated model.
+        let pool = ThreadPool::new(2).unwrap();
+        let raw_val_preds = es_model.predict_raw_row_major_f32(va_view).unwrap();
+        let batch_rmse = metrics::Rmse
+            .evaluate(&raw_val_preds, &EvalTargets::new(&y_va), &pool)
+            .unwrap();
+        assert_eq!(
+            best_score.to_bits(),
+            batch_rmse.to_bits(),
+            "0-ULP parity mismatch: incremental best_score={best_score} vs batch={batch_rmse}"
+        );
+
+        // Retained-tree feature importance matches a fresh model trained for exact `best_iter + 1` rounds!
+        let ref_model = GbdtBooster::new(make_es_cfg((best_iter + 1) as u32, None))
+            .unwrap()
+            .fit_row_major_f32(tr_view, &y_tr)
+            .unwrap();
+        assert_eq!(es_model.ensemble(), ref_model.ensemble());
+        assert_eq!(
+            es_model.feature_importance_split(),
+            ref_model.feature_importance_split()
+        );
+        for (f, (&a, &b)) in es_model
+            .feature_importance_gain()
+            .iter()
+            .zip(ref_model.feature_importance_gain())
+            .enumerate()
+        {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "truncated feature_importance_gain mismatch at feature {f}"
+            );
+        }
+
+        // Also test EvalFeatures::Quantized matches EvalFeatures::Block bit-for-bit!
+        let (tr_qds, mappers) = QuantizedDataset::from_row_major_f32(
+            tr_view,
+            &[FeatureKind::Numerical; N_COLS],
+            &make_es_cfg(150, Some(10)).binning,
+            &make_es_cfg(150, Some(10)).determinism,
+            &pool,
+        )
+        .unwrap();
+        let mut sq = arborsum_core::StreamingQuantizer::try_from_mappers(
+            mappers.clone(),
+            N_VAL,
+            make_es_cfg(150, Some(10)).binning.sparse_threshold,
+        )
+        .unwrap();
+        sq.push_pass2(RowBlockView::from(va_view), &pool).unwrap();
+        let (va_qds, _) = sq.finish().unwrap();
+        let es_q_model = GbdtBooster::new(make_es_cfg(150, Some(10)))
+            .unwrap()
+            .fit_quantized_with_pool(
+                &tr_qds,
+                &mappers,
+                &y_tr,
+                FitOptions::new().with_eval_set(EvalSet::from_quantized(&va_qds, &y_va)),
+                &pool,
+            )
+            .unwrap();
+        assert_models_bit_exact(&es_model, &es_q_model, "EvalFeatures::Block vs Quantized");
+
+        // Multi-output MulticlassSoftmax (K=3) early stopping truncates cleanly to `(best_iter + 1) * 3`.
+        let y_tr_mc: Vec<f32> = y_tr
+            .iter()
+            .map(|&v| {
+                if v < -1.0 {
+                    0.0
+                } else if v < 1.0 {
+                    1.0
+                } else {
+                    2.0
+                }
+            })
+            .collect();
+        let y_va_mc: Vec<f32> = y_va
+            .iter()
+            .map(|&v| {
+                if v < -1.0 {
+                    0.0
+                } else if v < 1.0 {
+                    1.0
+                } else {
+                    2.0
+                }
+            })
+            .collect();
+        let mut mc_cfg = make_es_cfg(120, Some(6));
+        mc_cfg.objective = ObjectiveSpec::MulticlassSoftmax { num_classes: 3 };
+        let mc_es = GbdtBooster::new(mc_cfg)
+            .unwrap()
+            .fit_row_major_f32_with_options(
+                tr_view,
+                &y_tr_mc,
+                FitOptions::new().with_eval_set(EvalSet::from_row_major_f32(va_view, &y_va_mc)),
+            )
+            .unwrap();
+        let mc_best = mc_es.best_iteration().unwrap();
+        assert!(mc_es.num_trees() < 120 * 3);
+        assert_eq!(mc_es.num_trees(), (mc_best + 1) * 3);
+        let mc_raw_va = mc_es.predict_raw_row_major_f32(va_view).unwrap();
+        let mc_batch = metrics::MulticlassLogLoss::new(3)
+            .unwrap()
+            .evaluate(&mc_raw_va, &EvalTargets::new(&y_va_mc), &pool)
+            .unwrap();
+        assert_eq!(
+            mc_es.best_score().unwrap().to_bits(),
+            mc_batch.to_bits(),
+            "0-ULP multiclass early-stop metric mismatch"
+        );
+    }
+
+    // M5-T25: 1T == NT (4T) 0-ULP Bit-for-Bit Determinism across ALL M5 features:
+    // all 9 objectives, Fisher categoricals, GOSS, Monotone + Interaction constraints,
+    // and incremental EvalSet early stopping (BinaryAuc, MulticlassLogLoss, NdcgAtK).
+    #[test]
+    fn m5_t25_1t_eq_4t_zero_ulp_determinism_across_all_m5_features() {
+        let mut rng = arborsum_core::rng::Xoshiro256PlusPlus::from_seed(525);
+        const N_TR: usize = 320;
+        const N_VA: usize = 120;
+        const N_COLS: usize = 8;
+
+        let kinds = [
+            FeatureKind::Numerical,
+            FeatureKind::Numerical,
+            FeatureKind::Categorical { cardinality: 12 },
+            FeatureKind::Numerical,
+            FeatureKind::Numerical,
+            FeatureKind::Categorical { cardinality: 40 },
+            FeatureKind::Numerical,
+            FeatureKind::Numerical,
+        ];
+
+        let make_data = |n: usize, rng: &mut arborsum_core::rng::Xoshiro256PlusPlus| {
+            let mut x = vec![0.0_f32; n * N_COLS];
+            let mut y_reg = vec![0.0_f32; n];
+            let mut y_pos = vec![0.0_f32; n];
+            let mut y_bin = vec![0.0_f32; n];
+            let mut y_mc = vec![0.0_f32; n];
+            let mut y_rank = vec![0.0_f32; n];
+            for r in 0..n {
+                for c in 0..N_COLS {
+                    x[r * N_COLS + c] = match kinds[c] {
+                        FeatureKind::Numerical => {
+                            if (r + c * 5) % 23 == 0 {
+                                f32::NAN
+                            } else {
+                                (rng.next_f64() * 4.0 - 2.0) as f32
+                            }
+                        }
+                        FeatureKind::Categorical { cardinality } => {
+                            if (r + c) % 19 == 0 {
+                                f32::NAN
+                            } else {
+                                (rng.next_usize_below(cardinality as usize)) as f32
+                            }
+                        }
+                    };
+                }
+                let x0 = if x[r * N_COLS].is_nan() {
+                    0.5
+                } else {
+                    f64::from(x[r * N_COLS])
+                };
+                let x1 = if x[r * N_COLS + 1].is_nan() {
+                    -0.5
+                } else {
+                    f64::from(x[r * N_COLS + 1])
+                };
+                let c2 = if x[r * N_COLS + 2].is_nan() {
+                    0.0
+                } else {
+                    f64::from(x[r * N_COLS + 2])
+                };
+                let (noise, _) = rng.next_normal_pair();
+                let sig = 1.1 * x0 - 0.9 * x1
+                    + if matches!((c2 as usize) % 3, 0) {
+                        0.8
+                    } else {
+                        -0.4
+                    }
+                    + 0.5 * noise;
+                y_reg[r] = sig as f32;
+                y_pos[r] = (0.3 * sig).exp().clamp(0.05, 40.0) as f32;
+                y_bin[r] = if sig > 0.0 { 1.0 } else { 0.0 };
+                y_mc[r] = if sig < -1.0 {
+                    0.0
+                } else if sig < 0.0 {
+                    1.0
+                } else if sig < 1.0 {
+                    2.0
+                } else {
+                    3.0
+                };
+                y_rank[r] = if sig < -1.0 {
+                    0.0
+                } else if sig < 0.0 {
+                    1.0
+                } else if sig < 1.0 {
+                    2.0
+                } else {
+                    3.0
+                };
+            }
+            (x, y_reg, y_pos, y_bin, y_mc, y_rank)
+        };
+
+        let (x_tr, y_tr_reg, y_tr_pos, y_tr_bin, y_tr_mc, y_tr_rank) = make_data(N_TR, &mut rng);
+        let (x_va, y_va_reg, y_va_pos, y_va_bin, y_va_mc, y_va_rank) = make_data(N_VA, &mut rng);
+        let tr_view = RowMajorView::try_new(&x_tr, N_TR, N_COLS).unwrap();
+        let va_view = RowMajorView::try_new(&x_va, N_VA, N_COLS).unwrap();
+        let groups_tr = vec![10_u32; N_TR / 10];
+        let groups_va = vec![10_u32; N_VA / 10];
+
+        let run_and_compare =
+            |label: &str, mut base_cfg: BoostingConfig, y_tr: &[f32], opts: FitOptions<'_>| {
+                base_cfg.determinism = DeterminismConfig {
+                    seed: 202605,
+                    deterministic: true,
+                    deterministic_row_block_size: 64,
+                };
+                let mut cfg_1t = base_cfg.clone();
+                cfg_1t.parallelism.num_threads = Some(1);
+                let mut cfg_4t = base_cfg;
+                cfg_4t.parallelism.num_threads = Some(4);
+
+                let m1 = GbdtBooster::new(cfg_1t)
+                    .unwrap()
+                    .fit_row_major_f32_with_options(tr_view, y_tr, opts)
+                    .unwrap();
+                let m4 = GbdtBooster::new(cfg_4t)
+                    .unwrap()
+                    .fit_row_major_f32_with_options(tr_view, y_tr, opts)
+                    .unwrap();
+
+                assert_models_bit_exact(&m1, &m4, label);
+                let p1 = m1.predict_row_major_f32(va_view).unwrap();
+                let p4 = m4.predict_row_major_f32(va_view).unwrap();
+                for (i, (&a, &b)) in p1.iter().zip(&p4).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "{label}: pred bit mismatch at {i}"
+                    );
+                }
+            };
+
+        let base_cfg = |obj: ObjectiveSpec| {
+            let mut c = BoostingConfig {
+                objective: obj,
+                n_estimators: 8,
+                learning_rate: 0.12,
+                ..BoostingConfig::default()
+            };
+            c.growth.policy = TreeGrowthPolicy::LeafWise {
+                num_leaves: 8,
+                max_depth: Some(4),
+            };
+            c.growth.min_child_samples = 5;
+            c
+        };
+
+        // All 9 objectives + Fisher categoricals + EvalSet!
+        let opts_cat = FitOptions::new().with_feature_kinds(&kinds);
+        run_and_compare(
+            "L2+Cat",
+            base_cfg(ObjectiveSpec::L2),
+            &y_tr_reg,
+            opts_cat.with_eval_set(EvalSet::from_row_major_f32(va_view, &y_va_reg)),
+        );
+        run_and_compare(
+            "L1+Cat+Mono+Inter+GOSS",
+            {
+                let mut c = base_cfg(ObjectiveSpec::L1);
+                c.goss = Some(arborsum_core::GossConfig {
+                    top_rate: 0.25,
+                    other_rate: 0.15,
+                });
+                c.monotone_constraints = Some(vec![1, -1, 0, 1, 0, 0, -1, 0]);
+                c.interaction_constraints = Some(vec![vec![0, 1, 2], vec![3, 4, 5], vec![6, 7]]);
+                c.regularization.reg_alpha = 0.2;
+                c.regularization.path_smooth = 1.0;
+                c
+            },
+            &y_tr_reg,
+            opts_cat.with_eval_set(EvalSet::from_row_major_f32(va_view, &y_va_reg)),
+        );
+        run_and_compare(
+            "Huber+Cat",
+            base_cfg(ObjectiveSpec::Huber { delta: 1.0 }),
+            &y_tr_reg,
+            opts_cat.with_eval_set(EvalSet::from_row_major_f32(va_view, &y_va_reg)),
+        );
+        run_and_compare(
+            "Quantile+Cat+Mono",
+            {
+                let mut c = base_cfg(ObjectiveSpec::Quantile { alpha: 0.3 });
+                c.monotone_constraints = Some(vec![1, -1, 0, 0, 0, 0, 0, 0]);
+                c
+            },
+            &y_tr_reg,
+            opts_cat.with_eval_set(EvalSet::from_row_major_f32(va_view, &y_va_reg)),
+        );
+        run_and_compare(
+            "Poisson+Cat",
+            base_cfg(ObjectiveSpec::Poisson {
+                max_delta_step: 0.7,
+            }),
+            &y_tr_pos,
+            opts_cat.with_eval_set(EvalSet::from_row_major_f32(va_view, &y_va_pos)),
+        );
+        run_and_compare(
+            "Tweedie+Cat",
+            base_cfg(ObjectiveSpec::Tweedie {
+                variance_power: 1.5,
+            }),
+            &y_tr_pos,
+            opts_cat.with_eval_set(EvalSet::from_row_major_f32(va_view, &y_va_pos)),
+        );
+        run_and_compare(
+            "BinaryLogLoss+Cat+BinaryAuc+ES",
+            {
+                let mut c = base_cfg(ObjectiveSpec::BinaryLogLoss);
+                c.n_estimators = 16;
+                c.early_stopping_rounds = Some(4);
+                c
+            },
+            &y_tr_bin,
+            opts_cat.with_eval_set(
+                EvalSet::from_row_major_f32(va_view, &y_va_bin).with_metric(&metrics::BinaryAuc),
+            ),
+        );
+        run_and_compare(
+            "MulticlassSoftmax+Cat+GOSS+ES",
+            {
+                let mut c = base_cfg(ObjectiveSpec::MulticlassSoftmax { num_classes: 4 });
+                c.n_estimators = 12;
+                c.early_stopping_rounds = Some(4);
+                c.goss = Some(arborsum_core::GossConfig {
+                    top_rate: 0.3,
+                    other_rate: 0.2,
+                });
+                c
+            },
+            &y_tr_mc,
+            opts_cat.with_eval_set(EvalSet::from_row_major_f32(va_view, &y_va_mc)),
+        );
+        run_and_compare(
+            "LambdaRank+Cat+NdcgAtK+ES",
+            {
+                let mut c = base_cfg(ObjectiveSpec::LambdaRank { ndcg_truncation: 5 });
+                c.n_estimators = 12;
+                c.early_stopping_rounds = Some(4);
+                c
+            },
+            &y_tr_rank,
+            opts_cat.with_groups(&groups_tr).with_eval_set(
+                EvalSet::from_row_major_f32(va_view, &y_va_rank).with_groups(&groups_va),
+            ),
+        );
     }
 }

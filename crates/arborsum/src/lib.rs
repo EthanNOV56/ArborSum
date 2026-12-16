@@ -16,10 +16,15 @@ pub use arborsum_gbdt as gbdt;
 pub use arborsum_shap as shap;
 
 pub use arborsum_core::{
-    ArborError, BoostingConfig, ObjectiveSpec, Result, RowBlockView, RowMajorView,
-    TreeGrowthConfig, TreeGrowthPolicy,
+    ArborError, BoostingConfig, FeatureKind, GossConfig, ObjectiveSpec, Result, RowBlockView,
+    RowMajorView, TreeGrowthConfig, TreeGrowthPolicy,
 };
-pub use arborsum_gbdt::{FitOptions, GbdtBooster, GbdtModel, TrainingMetric};
+pub use arborsum_gbdt::{
+    BinaryAuc, BinaryLogLoss, BuiltinMetric, EarlyStopAction, EarlyStoppingTracker, EvalFeatures,
+    EvalSet, EvalTargets, FitOptions, GbdtBooster, GbdtModel, HuberLoss, LeafRenewalContext, Mae,
+    Metric, MulticlassLogLoss, NdcgAtK, Objective, PoissonDeviance, QuantileLoss, Rmse,
+    TrainingMetric, TrainingTargets, TweedieDeviance,
+};
 
 /// Semantic version of the ArborSum workspace crate.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -270,6 +270,12 @@ fn twenty_boosting_iterations_allocate_zero_heap_bytes_across_all_modes() {
     // M4-T18: Extend zero-allocation verification to `DenseU4`, `DenseU16`, EFB-bundled
     // `WideSparseEfb`, and `RowMajorMultiValBin` (`ForceRowWise` & `Auto`) on 1T & 4T.
     verify_m4_zero_alloc_scenarios(&pool);
+
+    // M5-T24: Extend zero-allocation verification across ALL M5 features: L1/Quantile renewal,
+    // MulticlassSoftmax (K=4), LambdaRank, Fisher Categorical (DenseU8 + DenseU16), GOSS,
+    // Monotone + Interaction constraints, and incremental EvalSet (BinaryAuc, NdcgAtK,
+    // MulticlassLogLoss).
+    verify_m5_zero_alloc_scenarios(&pool);
 }
 
 fn verify_m4_zero_alloc_scenarios(pool4: &ThreadPool) {
@@ -584,5 +590,327 @@ fn verify_m4_zero_alloc_scenarios(pool4: &ThreadPool) {
             case.label, realloc_calls, M4_ITERS
         );
         assert!(total_leaves > M4_ITERS as u32);
+    }
+}
+
+fn verify_m5_zero_alloc_scenarios(pool4: &ThreadPool) {
+    use arborsum_core::GossConfig;
+    use arborsum_core::StreamingQuantizer;
+    use arborsum_core::dataset::RowBlockView;
+    use arborsum_core::rng::Xoshiro256PlusPlus;
+    use arborsum_core::types::FeatureKind;
+    use arborsum_gbdt::{
+        BinaryAuc, EarlyStoppingTracker, EvalTargets, Metric, MulticlassLogLoss, NdcgAtK,
+    };
+
+    const M5_ITERS: usize = 8;
+    pool4.broadcast(|_tid, _n| {});
+
+    // Mixed numerical + DenseU8 categorical + DenseU16 categorical dataset (n_rows = 800, n_cols = 8)
+    // plus a held-out quantized validation set sharing the exact training BinMappers!
+    let n_train = 800usize;
+    let n_val = 240usize;
+    let n_cols = 8usize;
+    let kinds = [
+        FeatureKind::Numerical,
+        FeatureKind::Numerical,
+        FeatureKind::Categorical { cardinality: 24 }, // DenseU8 categorical
+        FeatureKind::Numerical,
+        FeatureKind::Numerical,
+        FeatureKind::Categorical { cardinality: 320 }, // DenseU16 categorical (> 256 bins!)
+        FeatureKind::Numerical,
+        FeatureKind::Numerical,
+    ];
+
+    let mut rng = Xoshiro256PlusPlus::from_seed(524);
+    let make_data = |n: usize, rng: &mut Xoshiro256PlusPlus| {
+        let mut x = vec![0.0_f32; n * n_cols];
+        let mut y_reg = vec![0.0_f32; n];
+        let mut y_bin = vec![0.0_f32; n];
+        let mut y_mc = vec![0.0_f32; n];
+        let mut y_rank = vec![0.0_f32; n];
+        for r in 0..n {
+            let x0 = rng.next_f64() * 4.0 - 2.0;
+            let x1 = rng.next_f64() * 4.0 - 2.0;
+            let c2 = if r % 19 == 0 {
+                f32::NAN
+            } else {
+                (r % 24) as f32
+            };
+            let x3 = if r % 23 == 0 {
+                f32::NAN
+            } else {
+                (rng.next_f64() * 4.0 - 2.0) as f32
+            };
+            let x4 = (rng.next_f64() * 4.0 - 2.0) as f32;
+            let c5 = if r % 29 == 0 {
+                f32::NAN
+            } else {
+                (r % 320) as f32
+            };
+            let x6 = (rng.next_f64() * 2.0 - 1.0) as f32;
+            let x7 = (rng.next_f64() * 2.0 - 1.0) as f32;
+
+            let base = r * n_cols;
+            x[base] = x0 as f32;
+            x[base + 1] = x1 as f32;
+            x[base + 2] = c2;
+            x[base + 3] = x3;
+            x[base + 4] = x4;
+            x[base + 5] = c5;
+            x[base + 6] = x6;
+            x[base + 7] = x7;
+
+            let sig = 1.2 * x0 - 0.9 * x1
+                + if (r % 24) < 12 { 0.8 } else { -0.8 }
+                + if (r % 320) < 160 { 0.6 } else { -0.6 }
+                + 0.4 * f64::from(x4);
+            y_reg[r] = sig as f32;
+            y_bin[r] = if sig > 0.0 { 1.0 } else { 0.0 };
+            y_mc[r] = if sig < -1.2 {
+                0.0
+            } else if sig < 0.0 {
+                1.0
+            } else if sig < 1.2 {
+                2.0
+            } else {
+                3.0
+            };
+            y_rank[r] = y_mc[r];
+        }
+        (x, y_reg, y_bin, y_mc, y_rank)
+    };
+
+    let (x_tr, y_tr_reg, y_tr_bin, y_tr_mc, y_tr_rank) = make_data(n_train, &mut rng);
+    let (x_va, _y_va_reg, y_va_bin, y_va_mc, y_va_rank) = make_data(n_val, &mut rng);
+    let groups_tr = vec![20_u32; n_train / 20];
+    let groups_va = vec![20_u32; n_val / 20];
+
+    let binning = BinningConfig {
+        max_bin: 512,
+        min_data_in_bin: 1,
+        subsample_for_bin: n_train,
+        enable_efb: false,
+        max_efb_conflict_rate: 0.0,
+        sparse_threshold: 0.7,
+    };
+    let det = DeterminismConfig {
+        seed: 524,
+        deterministic: true,
+        deterministic_row_block_size: 128,
+    };
+
+    let tr_view = RowMajorView::try_new(&x_tr, n_train, n_cols).unwrap();
+    let va_view = RowMajorView::try_new(&x_va, n_val, n_cols).unwrap();
+    let (tr_ds, mappers) =
+        QuantizedDataset::from_row_major_f32(tr_view, &kinds, &binning, &det, pool4).unwrap();
+    assert!(tr_ds.column(2).unwrap().is_dense_u8());
+    assert!(tr_ds.column(5).unwrap().is_dense_u16());
+
+    let mut sq =
+        StreamingQuantizer::try_from_mappers(mappers.clone(), n_val, binning.sparse_threshold)
+            .unwrap();
+    sq.push_pass2(RowBlockView::from(va_view), pool4).unwrap();
+    let (va_ds, _) = sq.finish().unwrap();
+
+    let run_zero_alloc_case =
+        |label: &str,
+         cfg: BoostingConfig,
+         targets: TrainingTargets<'_>,
+         eval_metric: Option<(&dyn Metric, EvalTargets<'_>)>| {
+            let mut ws = GbdtWorkspace::try_new(&cfg, &tr_ds, &mappers, pool4).unwrap();
+            let mut tree_buf = ws.allocate_tree_buffer();
+            let base_scores = ws
+                .init_scores_vec_from_targets(&targets, None, pool4)
+                .unwrap();
+            let k = ws.num_outputs();
+
+            let mut val_scores = vec![0.0_f64; n_val * k];
+            for row_chunk in val_scores.chunks_exact_mut(k) {
+                row_chunk.copy_from_slice(&base_scores);
+            }
+            let mut val_order_scratch = vec![0_u32; n_val];
+            let mut tracker = eval_metric
+                .as_ref()
+                .map(|(m, _)| EarlyStoppingTracker::new(100, m.higher_is_better()).unwrap());
+
+            ALLOC_CALLS.store(0, Ordering::SeqCst);
+            REALLOC_CALLS.store(0, Ordering::SeqCst);
+            TRACKING.store(true, Ordering::SeqCst);
+
+            let mut total_leaves = 0_u32;
+            let mut total_cat_words = 0_usize;
+            for iter in 0..M5_ITERS {
+                ws.prepare_iteration_gradients(iter, &targets, pool4)
+                    .unwrap();
+                for out_idx in 0..k {
+                    ws.build_next_tree_into_buffer(
+                        iter,
+                        out_idx,
+                        &tr_ds,
+                        &mappers,
+                        &targets,
+                        pool4,
+                        &mut tree_buf,
+                    )
+                    .unwrap();
+                    total_leaves += tree_buf.num_leaves;
+                    total_cat_words += tree_buf.cat_bitsets.len();
+                    if eval_metric.is_some() {
+                        ws.update_quantized_scores_for_last_tree(
+                            &va_ds,
+                            out_idx,
+                            &mut val_scores,
+                            pool4,
+                        )
+                        .unwrap();
+                    }
+                }
+                let loss = ws.eval_training_loss(&targets, pool4).unwrap();
+                assert!(loss.is_finite());
+
+                if let (Some((metric, eval_targets)), Some(tr)) = (&eval_metric, tracker.as_mut()) {
+                    let v_score = metric
+                        .evaluate_with_scratch(
+                            &val_scores,
+                            eval_targets,
+                            &mut val_order_scratch,
+                            pool4,
+                        )
+                        .unwrap();
+                    let _ = tr.record(iter, v_score).unwrap();
+                }
+            }
+
+            TRACKING.store(false, Ordering::SeqCst);
+            let allocs = ALLOC_CALLS.load(Ordering::SeqCst);
+            let reallocs = REALLOC_CALLS.load(Ordering::SeqCst);
+            assert_eq!(
+                allocs, 0,
+                "M5 scenario '{label}' performed {allocs} heap allocations inside iteration loop"
+            );
+            assert_eq!(
+                reallocs, 0,
+                "M5 scenario '{label}' performed {reallocs} heap reallocations inside iteration loop"
+            );
+            assert!(total_leaves > (M5_ITERS * k) as u32);
+            assert!(
+                total_cat_words > 0,
+                "M5 scenario '{label}' must actually exercise Fisher categorical bitset encoding inside zero-alloc loop"
+            );
+            let flat = tree_buf.to_flat_tree(n_cols).unwrap();
+            assert_eq!(flat.num_leaves(), tree_buf.num_leaves);
+        };
+
+    let make_m5_cfg = |objective: ObjectiveSpec, mode: ParallelMode| BoostingConfig {
+        objective,
+        n_estimators: M5_ITERS as u32,
+        learning_rate: 0.1,
+        subsample: 1.0,
+        colsample_bytree: 1.0,
+        colsample_bynode: 1.0,
+        binning,
+        growth: TreeGrowthConfig {
+            policy: TreeGrowthPolicy::LeafWise {
+                num_leaves: 12,
+                max_depth: Some(5),
+            },
+            min_child_samples: 5,
+            min_child_weight: 1e-4,
+            min_split_gain: 0.0,
+        },
+        regularization: RegularizationConfig {
+            reg_alpha: 0.1,
+            reg_lambda: 1.0,
+            max_delta_step: Some(2.0),
+            path_smooth: 1.0,
+            cat_l2: 2.0,
+            cat_smooth: 5.0,
+            max_cat_to_onehot: 4,
+            min_data_per_group: 4,
+            max_cat_threshold: 32,
+        },
+        parallelism: ParallelismConfig {
+            num_threads: Some(4),
+            mode,
+        },
+        determinism: det,
+        ..BoostingConfig::default()
+    };
+
+    // (a)+(d)+(e)+(f): L1 leaf renewal + Fisher Categorical (DenseU8 + DenseU16) + GOSS + Monotone + Interaction
+    {
+        let mut cfg = make_m5_cfg(ObjectiveSpec::L1, ParallelMode::ForceColWise);
+        cfg.goss = Some(GossConfig {
+            top_rate: 0.2,
+            other_rate: 0.1,
+        });
+        cfg.monotone_constraints = Some(vec![1, -1, 0, 1, 0, 0, -1, 0]);
+        cfg.interaction_constraints = Some(vec![vec![0, 1, 2], vec![3, 4, 5], vec![6, 7]]);
+        run_zero_alloc_case(
+            "L1 renewal + Fisher Cat (U8+U16) + GOSS + Monotone + Interaction (ColWise)",
+            cfg,
+            TrainingTargets::new(&y_tr_reg),
+            None,
+        );
+    }
+
+    // (a)+(d): Quantile(0.3) leaf renewal + Fisher Categorical (ForceRowWise!)
+    {
+        let cfg = make_m5_cfg(
+            ObjectiveSpec::Quantile { alpha: 0.3 },
+            ParallelMode::ForceRowWise,
+        );
+        run_zero_alloc_case(
+            "Quantile(0.3) renewal + Fisher Cat (U8+U16) (RowWise)",
+            cfg,
+            TrainingTargets::new(&y_tr_reg),
+            None,
+        );
+    }
+
+    // (b)+(d)+(e)+(g): MulticlassSoftmax(K=4) + GOSS + Fisher Cat + Incremental MulticlassLogLoss EvalSet
+    {
+        let mut cfg = make_m5_cfg(
+            ObjectiveSpec::MulticlassSoftmax { num_classes: 4 },
+            ParallelMode::ForceColWise,
+        );
+        cfg.goss = Some(GossConfig {
+            top_rate: 0.25,
+            other_rate: 0.15,
+        });
+        let mc_metric = MulticlassLogLoss::new(4).unwrap();
+        run_zero_alloc_case(
+            "MulticlassSoftmax(K=4) + GOSS + Fisher Cat + MulticlassLogLoss EvalSet",
+            cfg,
+            TrainingTargets::new(&y_tr_mc),
+            Some((&mc_metric, EvalTargets::new(&y_va_mc))),
+        );
+    }
+
+    // (c)+(d)+(g): LambdaRank + LambdaRankScratch + Fisher Cat + Incremental NdcgAtK EvalSet
+    {
+        let cfg = make_m5_cfg(
+            ObjectiveSpec::LambdaRank { ndcg_truncation: 5 },
+            ParallelMode::ForceColWise,
+        );
+        let ndcg = NdcgAtK::new(Some(5)).unwrap();
+        run_zero_alloc_case(
+            "LambdaRank (LambdaRankScratch) + Fisher Cat + NdcgAtK EvalSet",
+            cfg,
+            TrainingTargets::new(&y_tr_rank).with_groups(&groups_tr),
+            Some((&ndcg, EvalTargets::new(&y_va_rank).with_groups(&groups_va))),
+        );
+    }
+
+    // (d)+(g): BinaryLogLoss + Fisher Cat + Incremental BinaryAuc EvalSet
+    {
+        let cfg = make_m5_cfg(ObjectiveSpec::BinaryLogLoss, ParallelMode::ForceColWise);
+        run_zero_alloc_case(
+            "BinaryLogLoss + Fisher Cat + BinaryAuc EvalSet",
+            cfg,
+            TrainingTargets::new(&y_tr_bin),
+            Some((&BinaryAuc, EvalTargets::new(&y_va_bin))),
+        );
     }
 }

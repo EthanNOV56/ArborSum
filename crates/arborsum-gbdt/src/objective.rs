@@ -1183,50 +1183,10 @@ impl Objective for LambdaRankObjective {
     }
 }
 
-/// Validates that `spec` is supported by Milestone M3 (`L2` or `BinaryLogLoss`).
-///
-/// All Milestone M5 objectives (`L1`, `Huber`, `Quantile`, `Poisson`, `Tweedie`,
-/// `MulticlassSoftmax`, `LambdaRank`) are rejected explicitly with [`ArborError::InvalidConfig`].
+/// Validates that `spec` is a supported built-in [`ObjectiveSpec`] (`L2`, `L1`, `Huber`,
+/// `Quantile`, `Poisson`, `Tweedie`, `BinaryLogLoss`, `MulticlassSoftmax`, `LambdaRank`).
 pub fn validate_supported_objective(spec: ObjectiveSpec) -> Result<()> {
-    spec.validate()?;
-    match spec {
-        ObjectiveSpec::L2 | ObjectiveSpec::BinaryLogLoss => Ok(()),
-        ObjectiveSpec::L1 => Err(ArborError::InvalidConfig {
-            field: "objective",
-            reason: "ObjectiveSpec::L1 is not yet implemented in M3 (planned for M5)".to_string(),
-        }),
-        ObjectiveSpec::Huber { .. } => Err(ArborError::InvalidConfig {
-            field: "objective",
-            reason: "ObjectiveSpec::Huber is not yet implemented in M3 (planned for M5)"
-                .to_string(),
-        }),
-        ObjectiveSpec::Quantile { .. } => Err(ArborError::InvalidConfig {
-            field: "objective",
-            reason: "ObjectiveSpec::Quantile is not yet implemented in M3 (planned for M5)"
-                .to_string(),
-        }),
-        ObjectiveSpec::Poisson { .. } => Err(ArborError::InvalidConfig {
-            field: "objective",
-            reason: "ObjectiveSpec::Poisson is not yet implemented in M3 (planned for M5)"
-                .to_string(),
-        }),
-        ObjectiveSpec::Tweedie { .. } => Err(ArborError::InvalidConfig {
-            field: "objective",
-            reason: "ObjectiveSpec::Tweedie is not yet implemented in M3 (planned for M5)"
-                .to_string(),
-        }),
-        ObjectiveSpec::MulticlassSoftmax { .. } => Err(ArborError::InvalidConfig {
-            field: "objective",
-            reason:
-                "ObjectiveSpec::MulticlassSoftmax is not yet implemented in M3 (planned for M5)"
-                    .to_string(),
-        }),
-        ObjectiveSpec::LambdaRank { .. } => Err(ArborError::InvalidConfig {
-            field: "objective",
-            reason: "ObjectiveSpec::LambdaRank is not yet implemented in M3 (planned for M5)"
-                .to_string(),
-        }),
-    }
+    spec.validate()
 }
 
 /// Instantiates a boxed [`Objective`] implementation for any validated [`ObjectiveSpec`].
@@ -1310,61 +1270,6 @@ impl BuiltinObjective {
     }
 
     #[inline]
-    pub(crate) fn init_scalar_score(
-        self,
-        data: &TrainingTargets<'_>,
-        determinism: &DeterminismConfig,
-        pool: &ThreadPool,
-    ) -> Result<f64> {
-        match self {
-            Self::L2(obj) => {
-                reject_groups(data, obj.name())?;
-                l2_init_score(data.targets, data.weights, determinism, pool)
-            }
-            Self::L1(obj) => {
-                reject_groups(data, obj.name())?;
-                l1_init_score(data.targets, data.weights, determinism, pool)
-            }
-            Self::Huber(obj) => {
-                reject_groups(data, obj.name())?;
-                huber_init_score(data.targets, data.weights, obj.delta, determinism, pool)
-            }
-            Self::Quantile(obj) => {
-                reject_groups(data, obj.name())?;
-                quantile_init_score(data.targets, data.weights, obj.alpha, determinism, pool)
-            }
-            Self::Poisson(obj) => {
-                reject_groups(data, obj.name())?;
-                poisson_init_score(data.targets, data.weights, determinism, pool)
-            }
-            Self::Tweedie(obj) => {
-                reject_groups(data, obj.name())?;
-                tweedie_init_score(
-                    data.targets,
-                    data.weights,
-                    obj.variance_power,
-                    determinism,
-                    pool,
-                )
-            }
-            Self::BinaryLogLoss(obj) => {
-                reject_groups(data, obj.name())?;
-                binary_logloss_init_score(data.targets, data.weights, determinism, pool)
-            }
-            Self::MulticlassSoftmax(_) => Err(ArborError::InvalidData {
-                context: "BuiltinObjective::init_scalar_score",
-                reason: "MulticlassSoftmax is multi-output; use init_scores instead".to_string(),
-            }),
-            Self::LambdaRank(obj) => {
-                determinism.validate()?;
-                obj.validate_targets(data, data.targets.len())?;
-                Ok(0.0)
-            }
-        }
-    }
-
-    #[allow(dead_code)]
-    #[inline]
     pub(crate) fn compute_all_gradients_with_scratch(
         self,
         scores: &[f64],
@@ -1384,18 +1289,6 @@ impl BuiltinObjective {
         }
     }
 
-    #[inline]
-    pub(crate) fn eval_loss(
-        self,
-        scores: &[f64],
-        data: &TrainingTargets<'_>,
-        determinism: &DeterminismConfig,
-        pool: &ThreadPool,
-    ) -> Result<f64> {
-        Objective::eval_loss(&self, scores, data, determinism, pool)
-    }
-
-    #[allow(dead_code)]
     #[inline]
     pub(crate) fn eval_loss_with_scratch(
         self,
@@ -1595,7 +1488,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_nine_objectives_instantiate_and_m3_gate_is_preserved() {
+    fn all_nine_objectives_instantiate_and_validate_cleanly() {
         let specs = [
             (
                 ObjectiveSpec::L2,
@@ -1678,6 +1571,8 @@ mod tests {
         ];
 
         for (spec, name, metric, outputs, transform, renewal) in specs {
+            assert!(validate_supported_objective(spec).is_ok());
+
             let boxed = objective_from_spec(spec).unwrap();
             assert_eq!(boxed.name(), name);
             assert_eq!(boxed.default_metric_name(), metric);
@@ -1693,30 +1588,21 @@ mod tests {
             assert_eq!(builtin.needs_leaf_renewal(), renewal);
         }
 
-        // Wave 1A preservation: M3 gate stays intact until Wave 2A removes it.
-        assert!(validate_supported_objective(ObjectiveSpec::L2).is_ok());
-        assert!(validate_supported_objective(ObjectiveSpec::BinaryLogLoss).is_ok());
-        for m5_spec in [
-            ObjectiveSpec::L1,
-            ObjectiveSpec::Huber { delta: 1.0 },
-            ObjectiveSpec::Quantile { alpha: 0.5 },
+        for invalid_spec in [
+            ObjectiveSpec::Huber { delta: 0.0 },
+            ObjectiveSpec::Quantile { alpha: 1.0 },
             ObjectiveSpec::Poisson {
-                max_delta_step: 0.7,
+                max_delta_step: 0.0,
             },
             ObjectiveSpec::Tweedie {
-                variance_power: 1.5,
+                variance_power: 2.0,
             },
-            ObjectiveSpec::MulticlassSoftmax { num_classes: 3 },
-            ObjectiveSpec::LambdaRank {
-                ndcg_truncation: 10,
-            },
+            ObjectiveSpec::MulticlassSoftmax { num_classes: 2 },
+            ObjectiveSpec::LambdaRank { ndcg_truncation: 0 },
         ] {
             assert!(matches!(
-                validate_supported_objective(m5_spec),
-                Err(ArborError::InvalidConfig {
-                    field: "objective",
-                    ..
-                })
+                validate_supported_objective(invalid_spec),
+                Err(ArborError::InvalidConfig { .. })
             ));
         }
     }
@@ -1906,10 +1792,6 @@ mod tests {
         let mc_data = TrainingTargets::new(&mc_y);
         let init = mc.init_scores(&mc_data, &det, &pool).unwrap();
         assert_eq!(init.len(), 3);
-        assert!(matches!(
-            mc.init_scalar_score(&mc_data, &det, &pool),
-            Err(ArborError::InvalidData { .. })
-        ));
         let mc_scores: Vec<f64> = (0..mc_y.len() * 3)
             .map(|i| ((i % 7) as f64 - 3.0) * 0.4)
             .collect();

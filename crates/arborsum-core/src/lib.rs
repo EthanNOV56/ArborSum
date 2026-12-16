@@ -44,7 +44,7 @@ pub use binning::{
     StreamingQuantizer, StreamingRowBlockBuilder, canonicalize_f64, safe_upper_bound_midpoint,
 };
 pub use config::{
-    BinningConfig, BoostingConfig, DeterminismConfig, ObjectiveSpec, ParallelMode,
+    BinningConfig, BoostingConfig, DeterminismConfig, GossConfig, ObjectiveSpec, ParallelMode,
     ParallelismConfig, RegularizationConfig, TreeGrowthConfig, TreeGrowthPolicy,
 };
 pub use dataset::{
@@ -57,17 +57,34 @@ pub use dataset::{
 pub use error::{ArborError, Result};
 pub use kernels::{
     BINARY_INIT_PROB_EPS, BINARY_LOGLOSS_HESS_FLOOR, DENSE_U16_MAX_4BUF_BINS, FeatureHistSlotMeta,
-    KernelBackend, LeafHistLayout, SubtractionStatus, binary_logloss_grad_hess_f64,
+    GLM_HESS_FLOOR, KernelBackend, LAMBDARANK_MAX_RELEVANCE, LAMBDARANK_SIGMA, LambdaRankScratch,
+    LeafHistLayout, MULTICLASS_INIT_PROB_EPS, POISSON_SCORE_CLAMP, QuantileRenewalParams,
+    SubtractionStatus, TWEEDIE_SCORE_CLAMP, binary_logloss_grad_hess_f64,
     binary_logloss_init_score, binary_logloss_sample, build_column_histogram_contiguous,
     build_column_histogram_det_block_contiguous, build_column_histogram_det_block_indexed,
     build_column_histogram_indexed, build_histogram_dense_u4_contiguous,
     build_histogram_dense_u4_indexed, build_histogram_dense_u8_contiguous,
     build_histogram_dense_u8_indexed, build_histogram_dense_u16_contiguous,
     build_histogram_dense_u16_indexed, build_histogram_sparse_contiguous,
-    build_histogram_sparse_indexed, compute_binary_logloss_gradients, compute_l2_gradients,
-    eval_binary_logloss_raw, eval_l2_mse, gather_ordered_grads, l2_init_score, merge_histograms,
-    reconstruct_most_freq_bin_from_hist, sigmoid_f64, sigmoid_pair_f64, subtract_histograms,
-    subtract_histograms_in_place, validate_binary_targets, validate_l2_targets, validate_weights,
+    build_histogram_sparse_indexed, compute_binary_logloss_gradients, compute_huber_gradients,
+    compute_l1_gradients, compute_l2_gradients, compute_lambdarank_gradients,
+    compute_lambdarank_gradients_with_scratch, compute_multiclass_softmax_gradients,
+    compute_multiclass_softmax_gradients_for_class, compute_poisson_gradients,
+    compute_quantile_gradients, compute_tweedie_gradients, eval_binary_logloss_raw,
+    eval_huber_loss, eval_l1_mae, eval_l2_mse, eval_lambdarank_ndcg_loss,
+    eval_lambdarank_ndcg_loss_with_scratch, eval_multiclass_softmax_loss, eval_poisson_loss,
+    eval_quantile_loss, eval_tweedie_loss, gather_ordered_grads, huber_grad_hess_f64,
+    huber_init_score, huber_loss_sample, l1_grad_hess_f64, l1_init_score, l1_loss_sample,
+    l2_init_score, lambdarank_discount_f64, lambdarank_gain_f64, merge_histograms,
+    multiclass_softmax_init_scores, multiclass_softmax_loss_sample,
+    multiclass_softmax_row_grad_hess_f64, poisson_grad_hess_f64, poisson_init_score,
+    poisson_loss_sample, quantile_grad_hess_f64, quantile_init_score, quantile_loss_sample,
+    reconstruct_most_freq_bin_from_hist, sigmoid_f64, sigmoid_pair_f64,
+    solve_regularized_weighted_quantile_in_place, subtract_histograms,
+    subtract_histograms_in_place, tweedie_grad_hess_f64, tweedie_init_score, tweedie_loss_sample,
+    validate_binary_targets, validate_l2_targets, validate_lambdarank_query_weights,
+    validate_lambdarank_targets_and_groups, validate_multiclass_targets,
+    validate_non_negative_targets, validate_weights,
 };
 pub use parallel::{
     CacheLineAligned, CachePadded, CpuTopology, DEFAULT_SPIN_ITERS, MAX_POOL_THREADS, ThreadPool,
@@ -81,5 +98,6 @@ pub use synthetic::{CsrMatrix, SyntheticDataset, SyntheticSpec, WorkloadKind, Wo
 pub use tree::{
     FlatTree, INFER_ROW_TILE, INFER_TREE_TILE, LEAF_NODE_INDEX, NODE_FLAG_CATEGORICAL,
     NODE_FLAG_DEFAULT_LEFT, NODE_FLAG_IS_LEAF, PostTransform, TreeEnsemble, TreeNode, TreeNodeStat,
+    exp_link_f64,
 };
 pub use types::{FeatureKind, GradHess, HistBin};
