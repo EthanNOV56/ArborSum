@@ -2228,6 +2228,26 @@ impl RowMajorMultiValBin {
                     actual: mask.len(),
                 });
             }
+            for feat in &self.features_by_slot {
+                if usize::from(feat.num_bins) > FEATURE_BIN_STRIDE {
+                    let start_c = feat.slot_offset / FEATURE_BIN_STRIDE;
+                    let end_c = (feat.slot_offset + usize::from(feat.num_bins))
+                        .div_ceil(FEATURE_BIN_STRIDE);
+                    let first_active = is_chunk_active(mask, start_c);
+                    for c in (start_c + 1)..end_c {
+                        if is_chunk_active(mask, c) != first_active {
+                            return Err(ArborError::InvalidData {
+                                context,
+                                reason: format!(
+                                    "split active_chunk_mask across multi-chunk feature at slot {}..{} (chunk {start_c} is {first_active}, chunk {c} differs)",
+                                    feat.slot_offset,
+                                    feat.slot_offset + usize::from(feat.num_bins),
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -5552,6 +5572,128 @@ mod tests {
                 ),
                 Err(ArborError::ShapeMismatch { .. })
             ));
+        }
+
+        // F1-1C regression: split active_chunk_mask across multi-chunk features (num_bins > 16)
+        // MUST be rejected cleanly with `ArborError::InvalidData` (both chunk_0=0/chunk_1=1 and
+        // chunk_0=1/chunk_1=0) on dense, sparse, and bundled multi-chunk features.
+        let mc_dense_bins = [0u8, 17, 2, 23, 5];
+        let rmb_mc_dense = RowMajorMultiValBin::try_from_sources(
+            5,
+            32,
+            &[RowMajorGroupSource::DenseU8 {
+                bins: &mc_dense_bins,
+                num_bins: 24, // spans 16-bin chunks 0 and 1
+                bundled_subs: None,
+                slot_offset: 0,
+            }],
+            0.7,
+            &pool,
+        )
+        .unwrap();
+        let rmb_mc_sparse = RowMajorMultiValBin::try_from_sources(
+            5,
+            32,
+            &[RowMajorGroupSource::SparseU8 {
+                num_rows: 5,
+                row_indices: &[1, 3],
+                bins: &[17, 23],
+                num_bins: 24, // spans 16-bin chunks 0 and 1
+                unbundled: Some((0, 0)),
+                bundled_subs: None,
+            }],
+            0.5,
+            &pool,
+        )
+        .unwrap();
+        let mc_subs = [
+            RowMajorSubFeatureSpec {
+                feature: 0,
+                slot_offset: 0,
+                bin_offset: 1,
+                num_bins: 20, // spans chunks 0 and 1
+                most_freq_bin: 0,
+            },
+            RowMajorSubFeatureSpec {
+                feature: 1,
+                slot_offset: 32,
+                bin_offset: 20,
+                num_bins: 4, // chunk 2
+                most_freq_bin: 0,
+            },
+        ];
+        let rmb_mc_bundled = RowMajorMultiValBin::try_from_sources(
+            5,
+            48,
+            &[RowMajorGroupSource::SparseU8 {
+                num_rows: 5,
+                row_indices: &[1],
+                bins: &[18],
+                num_bins: 23,
+                unbundled: None,
+                bundled_subs: Some(&mc_subs),
+            }],
+            0.5,
+            &pool,
+        )
+        .unwrap();
+
+        let mut h48 = vec![HistBin::zero(); 48];
+        let mut c48 = vec![0u32; 48];
+        for rmb in [&rmb_mc_dense, &rmb_mc_sparse, &rmb_mc_bundled] {
+            // chunk_0 == 0, chunk_1 == 1
+            let split_01 = [0b10u64];
+            // chunk_0 == 1, chunk_1 == 0
+            let split_10 = [0b01u64];
+            for bad_mask in [&split_01[..], &split_10[..]] {
+                assert!(matches!(
+                    rmb.build_block_contiguous(
+                        0..5,
+                        &grads,
+                        tot,
+                        None,
+                        Some(bad_mask),
+                        &mut h48,
+                        &mut c48
+                    ),
+                    Err(ArborError::InvalidData { .. })
+                ));
+                assert!(matches!(
+                    rmb.build_block_indexed(
+                        &[0, 1, 2, 3, 4],
+                        &grads,
+                        tot,
+                        None,
+                        Some(bad_mask),
+                        &mut h48,
+                        &mut c48
+                    ),
+                    Err(ArborError::InvalidData { .. })
+                ));
+            }
+            // Uniform masks (both chunks 0 or both chunks 1) succeed cleanly.
+            for good_mask in [&[0b00u64][..], &[0b11u64][..]] {
+                rmb.build_block_contiguous(
+                    0..5,
+                    &grads,
+                    tot,
+                    None,
+                    Some(good_mask),
+                    &mut h48,
+                    &mut c48,
+                )
+                .unwrap();
+                rmb.build_block_indexed(
+                    &[0, 1, 2, 3, 4],
+                    &grads,
+                    tot,
+                    None,
+                    Some(good_mask),
+                    &mut h48,
+                    &mut c48,
+                )
+                .unwrap();
+            }
         }
     }
 }
