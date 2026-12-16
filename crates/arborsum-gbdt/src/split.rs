@@ -20,7 +20,8 @@
 //!   routing between quantized `CategoricalBinMapper` + `SplitDecision` and raw-float `FlatTree`
 //!   inference across mapped, inactive, rare-folded, unseen, negative, and `NaN` inputs.
 //! - **M5-Trap-10:** Flat pre-allocated packed-`u64` [`InteractionTracker`] bitmasks perform `O(1)`
-//!   feature eligibility tests and zero-allocation ancestor group union propagation.
+//!   feature eligibility tests and zero-allocation whole-path single-group propagation (every
+//!   root-to-leaf path's feature set lies inside one constraint group, matching XGBoost/LightGBM).
 
 #![forbid(unsafe_code)]
 
@@ -1545,22 +1546,55 @@ pub fn encode_raw_categorical_bitset(
     Ok((offset, num_words_u16))
 }
 
-/// Zero-allocation flat packed-`u64` feature interaction constraint tracker.
+/// Zero-allocation flat packed-`u64` feature interaction constraint tracker with exact
+/// whole-path single-group semantics (matching XGBoost `FeatureInteractionConstraintHost` and
+/// LightGBM `ColSampler` interaction constraints).
 ///
-/// Precomputes for each feature `f` its group union bitmask `U(f) = {f} U union_{G: f in G} G`
-/// across `words_per_mask = n_features.div_ceil(64)` words, and maintains per-node allowed masks
-/// `Allowed(child) = Allowed(parent) & U(split_feature)` inside a flat pre-allocated buffer so
-/// every root-to-leaf path guarantees all co-occurring feature pairs share a common constraint
-/// group with zero per-split heap allocations.
+/// For every node, the tracker keeps three flat packed bitmasks:
+/// - `P` (path features): distinct features split on along the root-to-node path,
+/// - `R` (relevant groups): constraint groups `G_m` containing every feature in `P`,
+/// - `Allowed = P ∪ ⋃_{m ∈ R} G_m`: features eligible to split at this node.
+///
+/// Splitting on feature `f` sets `P' = P ∪ {f}`, `R' = R ∩ groups(f)`, and
+/// `Allowed' = P' ∪ ⋃_{m ∈ R'} G_m`. Hence the full feature set of every root-to-leaf path either
+/// has at most one distinct feature or lies entirely inside a single constraint group. A feature
+/// listed in no group has `groups(f) = ∅`, so once it is split on, only itself remains allowed.
+///
+/// All tables are pre-allocated in [`InteractionTracker::try_new`]; [`Self::reset_tree`] and
+/// [`Self::propagate_split`] perform zero heap allocations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InteractionTracker {
     active: bool,
     n_features: usize,
+    n_groups: usize,
     max_nodes: usize,
     words_per_mask: usize,
+    group_words: usize,
     last_word_mask: u64,
-    feature_union_masks: Vec<u64>,
+    last_group_word_mask: u64,
+    /// `n_features * group_words`: bit `m` of row `f` set iff `f ∈ G_m`.
+    feature_group_masks: Vec<u64>,
+    /// `n_groups * words_per_mask`: bit `f` of row `m` set iff `f ∈ G_m`.
+    group_feature_masks: Vec<u64>,
+    /// `max_nodes * words_per_mask`: per-node path feature set `P`.
+    node_path_masks: Vec<u64>,
+    /// `max_nodes * group_words`: per-node relevant group set `R`.
+    node_relevant_groups: Vec<u64>,
+    /// `max_nodes * words_per_mask`: per-node allowed feature set.
     node_allowed_masks: Vec<u64>,
+}
+
+/// Returns the valid-bit mask of the final word covering `n_bits` bits (`u64::MAX` when
+/// `n_bits` is a multiple of 64, `0` when `n_bits == 0`).
+#[inline]
+const fn tail_word_mask(n_bits: usize) -> u64 {
+    if n_bits == 0 {
+        0
+    } else if n_bits & 63 == 0 {
+        u64::MAX
+    } else {
+        (1u64 << (n_bits & 63)) - 1
+    }
 }
 
 impl InteractionTracker {
@@ -1571,10 +1605,16 @@ impl InteractionTracker {
         Self {
             active: false,
             n_features,
+            n_groups: 0,
             max_nodes: 0,
             words_per_mask: 0,
+            group_words: 0,
             last_word_mask: 0,
-            feature_union_masks: Vec::new(),
+            last_group_word_mask: 0,
+            feature_group_masks: Vec::new(),
+            group_feature_masks: Vec::new(),
+            node_path_masks: Vec::new(),
+            node_relevant_groups: Vec::new(),
             node_allowed_masks: Vec::new(),
         }
     }
@@ -1585,8 +1625,7 @@ impl InteractionTracker {
     /// - Rejects `n_features == 0` or `max_nodes == 0` with [`ArborError::InvalidData`].
     /// - Rejects any empty group (`group.is_empty()`) or out-of-bounds feature index
     ///   (`feat >= n_features`) with [`ArborError::InvalidConfig`].
-    /// - Any feature not mentioned in `groups` is implicitly placed in its own singleton group
-    ///   `{f}` (cannot interact with any other feature).
+    /// - Any feature not mentioned in `groups` cannot interact with any other feature.
     pub fn try_new(n_features: usize, max_nodes: usize, groups: &[Vec<usize>]) -> Result<Self> {
         const CTX: &str = "InteractionTracker::try_new";
         if n_features == 0 {
@@ -1620,76 +1659,74 @@ impl InteractionTracker {
             }
         }
 
+        let n_groups = groups.len();
         let words_per_mask = n_features.div_ceil(64);
-        let feat_table_len =
-            n_features
-                .checked_mul(words_per_mask)
-                .ok_or_else(|| ArborError::InvalidData {
-                    context: CTX,
-                    reason: "feature_union_masks size overflow".to_string(),
-                })?;
-        let node_table_len =
-            max_nodes
-                .checked_mul(words_per_mask)
-                .ok_or_else(|| ArborError::InvalidData {
-                    context: CTX,
-                    reason: "node_allowed_masks size overflow".to_string(),
-                })?;
-
-        let rem_bits = n_features & 63;
-        let last_word_mask = if rem_bits == 0 {
-            u64::MAX
-        } else {
-            (1u64 << rem_bits) - 1
+        let group_words = n_groups.div_ceil(64).max(1);
+        let overflow = |what: &str| ArborError::InvalidData {
+            context: CTX,
+            reason: format!("{what} size overflow"),
         };
+        let fg_len = n_features
+            .checked_mul(group_words)
+            .ok_or_else(|| overflow("feature_group_masks"))?;
+        let gf_len = n_groups
+            .checked_mul(words_per_mask)
+            .ok_or_else(|| overflow("group_feature_masks"))?;
+        let node_feat_len = max_nodes
+            .checked_mul(words_per_mask)
+            .ok_or_else(|| overflow("node feature masks"))?;
+        let node_group_len = max_nodes
+            .checked_mul(group_words)
+            .ok_or_else(|| overflow("node_relevant_groups"))?;
 
-        let mut feature_union_masks = vec![0u64; feat_table_len];
-        let mut node_allowed_masks = vec![0u64; node_table_len];
-
-        // Every feature is always allowed to interact with itself (implicit singleton `{f}`).
-        for f in 0..n_features {
-            feature_union_masks[f * words_per_mask + (f >> 6)] |= 1u64 << (f & 63);
-        }
-
-        // Reuse `node_allowed_masks[0..words_per_mask]` as zero-extra-allocation scratch per group.
-        for group in groups {
-            let group_mask = &mut node_allowed_masks[..words_per_mask];
-            group_mask.fill(0);
+        let mut feature_group_masks = vec![0u64; fg_len];
+        let mut group_feature_masks = vec![0u64; gf_len];
+        for (m, group) in groups.iter().enumerate() {
             for &feat in group {
-                group_mask[feat >> 6] |= 1u64 << (feat & 63);
-            }
-            for &feat in group {
-                let dst =
-                    &mut feature_union_masks[feat * words_per_mask..(feat + 1) * words_per_mask];
-                for (d, &m) in dst.iter_mut().zip(group_mask.iter()) {
-                    *d |= m;
-                }
+                feature_group_masks[feat * group_words + (m >> 6)] |= 1u64 << (m & 63);
+                group_feature_masks[m * words_per_mask + (feat >> 6)] |= 1u64 << (feat & 63);
             }
         }
 
         let mut tracker = Self {
             active: true,
             n_features,
+            n_groups,
             max_nodes,
             words_per_mask,
-            last_word_mask,
-            feature_union_masks,
-            node_allowed_masks,
+            group_words,
+            last_word_mask: tail_word_mask(n_features),
+            last_group_word_mask: tail_word_mask(n_groups),
+            feature_group_masks,
+            group_feature_masks,
+            node_path_masks: vec![0u64; node_feat_len],
+            node_relevant_groups: vec![0u64; node_group_len],
+            node_allowed_masks: vec![0u64; node_feat_len],
         };
         tracker.reset_tree();
         Ok(tracker)
     }
 
-    /// Resets root node `0`'s allowed mask to all valid features `0..n_features` (`0` allocations).
+    /// Resets root node `0` to `P = ∅`, `R = all groups`, `Allowed = all features`
+    /// (`0` allocations).
     #[inline]
     pub fn reset_tree(&mut self) {
         if !self.active {
             return;
         }
         let w = self.words_per_mask;
-        let root = &mut self.node_allowed_masks[..w];
-        root.fill(u64::MAX);
-        root[w - 1] &= self.last_word_mask;
+        let gw = self.group_words;
+        self.node_path_masks[..w].fill(0);
+        let allowed = &mut self.node_allowed_masks[..w];
+        allowed.fill(u64::MAX);
+        allowed[w - 1] &= self.last_word_mask;
+        let relevant = &mut self.node_relevant_groups[..gw];
+        if self.n_groups == 0 {
+            relevant.fill(0);
+        } else {
+            relevant.fill(u64::MAX);
+            relevant[gw - 1] &= self.last_group_word_mask;
+        }
     }
 
     /// Returns `true` when interaction constraints are active.
@@ -1702,6 +1739,12 @@ impl InteractionTracker {
     #[inline]
     pub const fn n_features(&self) -> usize {
         self.n_features
+    }
+
+    /// Number of interaction constraint groups (`0` when inactive).
+    #[inline]
+    pub const fn n_groups(&self) -> usize {
+        self.n_groups
     }
 
     /// Maximum node capacity pre-allocated in this tracker (`0` when inactive).
@@ -1742,21 +1785,23 @@ impl InteractionTracker {
         Some(&self.node_allowed_masks[start..start + self.words_per_mask])
     }
 
-    /// Returns the precomputed packed `u64` group-union bitmask `U(feature)` (or `None` if inactive/OOB).
+    /// Returns the packed `u64` path feature set `P` for `node_id` (or `None` if inactive/OOB).
     #[inline]
-    pub fn feature_union_mask(&self, feature: usize) -> Option<&[u64]> {
-        if !self.active || feature >= self.n_features {
+    pub fn node_path_mask(&self, node_id: usize) -> Option<&[u64]> {
+        if !self.active || node_id >= self.max_nodes {
             return None;
         }
-        let start = feature * self.words_per_mask;
-        Some(&self.feature_union_masks[start..start + self.words_per_mask])
+        let start = node_id * self.words_per_mask;
+        Some(&self.node_path_masks[start..start + self.words_per_mask])
     }
 
-    /// Propagates `Allowed(child) = Allowed(parent_id) & U(split_feature)` to both `left_id` and
-    /// `right_id` with zero heap allocations.
+    /// Propagates `P' = P ∪ {f}`, `R' = R ∩ groups(f)`, `Allowed' = P' ∪ ⋃_{m ∈ R'} G_m` from
+    /// `parent_id` to both `left_id` and `right_id` with zero heap allocations.
     ///
-    /// Rejects out-of-bounds node/feature indices or splitting on a feature forbidden at
-    /// `parent_id` with [`ArborError::InvalidData`].
+    /// `left_id` or `right_id` may alias `parent_id` (in-place overwrite), but `left_id` and
+    /// `right_id` must be distinct. Rejects out-of-bounds node/feature indices, `left_id ==
+    /// right_id`, or splitting on a feature forbidden at `parent_id` with
+    /// [`ArborError::InvalidData`].
     pub fn propagate_split(
         &mut self,
         parent_id: usize,
@@ -1765,18 +1810,6 @@ impl InteractionTracker {
         right_id: usize,
     ) -> Result<()> {
         const CTX: &str = "InteractionTracker::propagate_split";
-        if !self.active {
-            if split_feature >= self.n_features {
-                return Err(ArborError::InvalidData {
-                    context: CTX,
-                    reason: format!(
-                        "split_feature {split_feature} out of bounds for n_features={}",
-                        self.n_features
-                    ),
-                });
-            }
-            return Ok(());
-        }
         if split_feature >= self.n_features {
             return Err(ArborError::InvalidData {
                 context: CTX,
@@ -1786,6 +1819,9 @@ impl InteractionTracker {
                 ),
             });
         }
+        if !self.active {
+            return Ok(());
+        }
         if parent_id >= self.max_nodes || left_id >= self.max_nodes || right_id >= self.max_nodes {
             return Err(ArborError::InvalidData {
                 context: CTX,
@@ -1793,6 +1829,12 @@ impl InteractionTracker {
                     "node IDs (parent={parent_id}, left={left_id}, right={right_id}) out of bounds for max_nodes={}",
                     self.max_nodes
                 ),
+            });
+        }
+        if left_id == right_id {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!("left_id and right_id must be distinct (both {left_id})"),
             });
         }
         if !self.is_feature_allowed(parent_id, split_feature) {
@@ -1804,17 +1846,49 @@ impl InteractionTracker {
             });
         }
 
+        // Compute into the child that does not alias the parent, then copy to the other child.
+        let (dst, other) = if left_id == parent_id {
+            (right_id, left_id)
+        } else {
+            (left_id, right_id)
+        };
+
         let w = self.words_per_mask;
-        let p_off = parent_id * w;
-        let f_off = split_feature * w;
-        let l_off = left_id * w;
-        let r_off = right_id * w;
+        let gw = self.group_words;
+        let (p_off, d_off, o_off) = (parent_id * w, dst * w, other * w);
+        let (pg_off, dg_off, og_off) = (parent_id * gw, dst * gw, other * gw);
+        let fg_off = split_feature * gw;
+
+        // P' = P ∪ {f}; Allowed' initialized to P'.
         for idx in 0..w {
-            let child_word =
-                self.node_allowed_masks[p_off + idx] & self.feature_union_masks[f_off + idx];
-            self.node_allowed_masks[l_off + idx] = child_word;
-            self.node_allowed_masks[r_off + idx] = child_word;
+            let word = self.node_path_masks[p_off + idx];
+            self.node_path_masks[d_off + idx] = word;
+            self.node_allowed_masks[d_off + idx] = word;
         }
+        let f_bit = 1u64 << (split_feature & 63);
+        self.node_path_masks[d_off + (split_feature >> 6)] |= f_bit;
+        self.node_allowed_masks[d_off + (split_feature >> 6)] |= f_bit;
+
+        // R' = R ∩ groups(f); Allowed' |= G_m for every m ∈ R'.
+        for gidx in 0..gw {
+            let r_word =
+                self.node_relevant_groups[pg_off + gidx] & self.feature_group_masks[fg_off + gidx];
+            self.node_relevant_groups[dg_off + gidx] = r_word;
+            let mut bits = r_word;
+            while bits != 0 {
+                let m = (gidx << 6) + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let g_off = m * w;
+                for idx in 0..w {
+                    self.node_allowed_masks[d_off + idx] |= self.group_feature_masks[g_off + idx];
+                }
+            }
+        }
+
+        self.node_path_masks.copy_within(d_off..d_off + w, o_off);
+        self.node_allowed_masks.copy_within(d_off..d_off + w, o_off);
+        self.node_relevant_groups
+            .copy_within(dg_off..dg_off + gw, og_off);
         Ok(())
     }
 
@@ -4470,25 +4544,19 @@ mod tests {
         tracker.propagate_split(0, 3, 1, 2).unwrap();
         assert_eq!(tracker.node_allowed_mask(1), Some(&[0b0000_1000u64][..]));
 
-        // Exhaustive path verification up to depth 4: every legal path's feature pairs MUST share a group!
-        let shares_group = |a: usize, b: usize| -> bool {
-            a == b || groups.iter().any(|g| g.contains(&a) && g.contains(&b))
-        };
+        // Exhaustive path verification up to depth 4: every legal path's distinct feature set MUST
+        // have at most one feature or lie entirely inside a single group (whole-path semantics).
         fn check_all_paths(
             tracker: &mut InteractionTracker,
+            groups: &[Vec<usize>],
             node_id: usize,
             depth: usize,
             path: &mut Vec<usize>,
-            shares_group: &dyn Fn(usize, usize) -> bool,
         ) {
-            for &fa in path.iter() {
-                for &fb in path.iter() {
-                    assert!(
-                        shares_group(fa, fb),
-                        "illegal feature pair ({fa}, {fb}) co-occurred on path {path:?}"
-                    );
-                }
-            }
+            assert!(
+                path_fits_single_group(path, groups),
+                "illegal multi-group interaction on path {path:?}"
+            );
             if depth == 0 {
                 return;
             }
@@ -4500,14 +4568,14 @@ mod tests {
                         .propagate_split(node_id, f, child_l, child_r)
                         .unwrap();
                     path.push(f);
-                    check_all_paths(tracker, child_l, depth - 1, path, shares_group);
+                    check_all_paths(tracker, groups, child_l, depth - 1, path);
                     path.pop();
                 }
             }
         }
         tracker.reset_tree();
         let mut path = Vec::new();
-        check_all_paths(&mut tracker, 0, 4, &mut path, &shares_group);
+        check_all_paths(&mut tracker, &groups, 0, 4, &mut path);
 
         // (b) Multi-word high-dimensional test (n_features = 200 -> words_per_mask = 4),
         // crossing word boundaries 63/64, 127/128, and checking tail bit masking (200..256 == 0).
@@ -4611,5 +4679,118 @@ mod tests {
             tracker.propagate_split(0, 0, 1, 32),
             Err(ArborError::InvalidData { .. })
         ));
+        assert!(matches!(
+            tracker.propagate_split(0, 0, 1, 1),
+            Err(ArborError::InvalidData { .. })
+        ));
+    }
+
+    /// Brute-force oracle: `true` iff the distinct features of `path` number at most one or all
+    /// lie inside a single constraint group.
+    fn path_fits_single_group(path: &[usize], groups: &[Vec<usize>]) -> bool {
+        let mut distinct: Vec<usize> = path.to_vec();
+        distinct.sort_unstable();
+        distinct.dedup();
+        distinct.len() <= 1
+            || groups
+                .iter()
+                .any(|g| distinct.iter().all(|f| g.contains(f)))
+    }
+
+    // F1-1B regression: whole-path single-group interaction semantics (XGBoost `constraints.cc`,
+    // LightGBM `col_sampler.hpp`). Triangle counter-example plus randomized brute-force
+    // allowed-set equivalence across multi-word features (> 64) and multi-word groups (> 64).
+    #[test]
+    fn f1_1b_interaction_tracker_whole_path_single_group_semantics() {
+        use arborsum_core::rng::SplitMix64;
+
+        // (a) Triangle counter-example: pairwise semantics would allow {0, 1, 2}; whole-path forbids it.
+        let tri = vec![vec![0, 1], vec![1, 2], vec![0, 2]];
+        let mut t = InteractionTracker::try_new(3, 8, &tri).unwrap();
+        t.propagate_split(0, 0, 1, 2).unwrap();
+        assert!(t.is_feature_allowed(1, 0));
+        assert!(t.is_feature_allowed(1, 1));
+        assert!(t.is_feature_allowed(1, 2));
+        t.propagate_split(1, 1, 3, 4).unwrap();
+        assert!(t.is_feature_allowed(3, 0));
+        assert!(t.is_feature_allowed(3, 1));
+        assert!(
+            !t.is_feature_allowed(3, 2),
+            "path {{0, 1}} must forbid feature 2 (no single group contains {{0, 1, 2}})"
+        );
+        assert_eq!(t.node_path_mask(3), Some(&[0b011u64][..]));
+        assert!(matches!(
+            t.propagate_split(3, 2, 5, 6),
+            Err(ArborError::InvalidData { .. })
+        ));
+        // Re-splitting on a path feature keeps the allowed set unchanged.
+        t.propagate_split(3, 0, 5, 6).unwrap();
+        assert_eq!(t.node_allowed_mask(5), Some(&[0b011u64][..]));
+
+        // (b) Unlisted feature split at a non-root node collapses to the path itself.
+        let mut u = InteractionTracker::try_new(4, 8, &[vec![0, 1, 2]]).unwrap();
+        u.propagate_split(0, 3, 1, 2).unwrap();
+        assert_eq!(u.node_allowed_mask(1), Some(&[0b1000u64][..]));
+        u.propagate_split(1, 3, 3, 4).unwrap();
+        assert_eq!(u.node_allowed_mask(3), Some(&[0b1000u64][..]));
+
+        // (c) Randomized brute-force equivalence: allowed(node, g) <=> P ∪ {g} fits a single group,
+        // over 130 features (3 words) and 70 groups (2 group words), with aliasing children.
+        let mut rng = SplitMix64::new(0xF11B_0000_0000_0001);
+        let n_features = 130usize;
+        let depth = 8usize;
+        let mut random_groups: Vec<Vec<usize>> = Vec::with_capacity(70);
+        for m in 0..70usize {
+            let size = 1 + (rng.next_u64() % 6) as usize;
+            let mut g: Vec<usize> = (0..size)
+                .map(|_| (rng.next_u64() % (n_features as u64 - 10)) as usize)
+                .collect();
+            // Cluster a few groups across word boundaries 63/64 and 127/128.
+            if m % 7 == 0 {
+                g.extend_from_slice(&[63, 64, 127, 128]);
+            }
+            random_groups.push(g);
+        }
+        // Features 120..130 are never listed in any group (singletons), except via the boundary cluster.
+        let max_nodes = depth + 2;
+        let mut rt = InteractionTracker::try_new(n_features, max_nodes, &random_groups).unwrap();
+        assert_eq!(rt.n_groups(), 70);
+        let mut path: Vec<usize> = Vec::with_capacity(depth);
+        let mut allowed_buf: Vec<usize> = Vec::with_capacity(n_features);
+        let all_feats: Vec<usize> = (0..n_features).collect();
+
+        for walk in 0..400usize {
+            rt.reset_tree();
+            path.clear();
+            let mut node = 0usize;
+            for step in 0..depth {
+                // Brute-force allowed-set equivalence at the current node.
+                for g in 0..n_features {
+                    path.push(g);
+                    let expected = path_fits_single_group(&path, &random_groups);
+                    path.pop();
+                    assert_eq!(
+                        rt.is_feature_allowed(node, g),
+                        expected,
+                        "walk {walk}, step {step}: allowed({g}) mismatch on path {path:?}"
+                    );
+                }
+                rt.filter_allowed_features(node, &all_feats, &mut allowed_buf);
+                assert!(!allowed_buf.is_empty());
+                let f = allowed_buf[(rng.next_u64() % allowed_buf.len() as u64) as usize];
+                // Alternate child-aliasing patterns: (node+1, scratch) and (node, scratch) in-place.
+                let scratch = max_nodes - 1;
+                if walk % 2 == 0 {
+                    rt.propagate_split(node, f, node + 1, scratch).unwrap();
+                    node += 1;
+                } else {
+                    rt.propagate_split(node, f, node, scratch).unwrap();
+                    assert_eq!(rt.node_allowed_mask(node), rt.node_allowed_mask(scratch));
+                    assert_eq!(rt.node_path_mask(node), rt.node_path_mask(scratch));
+                }
+                path.push(f);
+                assert!(path_fits_single_group(&path, &random_groups));
+            }
+        }
     }
 }
