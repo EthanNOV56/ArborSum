@@ -1,63 +1,125 @@
-# ArborSum
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/dark/logo.svg">
+    <img src="assets/light/logo.svg" alt="ArborSum" width="480">
+  </picture>
+</h1>
 
-Pure-Rust, CPU-first tree-model workspace targeting numerical rigor, predictable memory behavior, and explicit CPU performance engineering.
+<p align="center"><em>It all comes down to a leaf.</em></p>
 
-## Workspace Topology
+**ArborSum** is a pure-Rust library for tree models. It aims to be a reference implementation for training, inference, and explanation across algorithms and hardware backends. The first backend targets CPUs, with an emphasis on numerical accuracy, predictable memory use, and speed.
 
-ArborSum is organized as an acyclic Cargo workspace (Rust 2024, MSRV 1.88):
+Today you can build and validate trees, run single-row or batched inference, and quantize dense or sparse data. The core also includes histogram kernels and objectives for regression and binary classification. End-to-end training and TreeSHAP are on the roadmap.
 
-| Layer | Crate | Role |
-| :--- | :--- | :--- |
-| L0 | `crates/arborsum-core` | Structured errors, cache-aligned gradient/histogram primitives, validated configurations, deterministic PRNG (`SplitMix64` / `Xoshiro256PlusPlus`), topology-aware spin-then-park `ThreadPool`, 64B/128B aligned `AlignedVec` & `TrainingScratchArena`, numerically hardened `BinMapper` & two-pass `StreamingRowBlockBuilder`, 64B-aligned `QuantizedDataset`, zero-allocation AVX2/scalar `DataPartition`, and canonical synthetic workloads |
-| L1 | `crates/arborsum-gbdt` | Histogram GBDT crate (M0 validated configuration entry point; full trainer in upcoming milestones) |
-| L1 | `crates/arborsum-forest` | Tree ensemble crate (M0 validated `ForestConfig`; Phase 2 CART / Random Forest / ExtraTrees / Isolation Forest) |
-| L1 | `crates/arborsum-shap` | TreeSHAP crate (M0 checked `ShapOutputLayout`; Phase 2 exact and linear TreeSHAP) |
-| L2 | `crates/arborsum` | Public facade crate re-exporting `core`, `gbdt`, `forest`, `shap`, and `VERSION` |
-| Dev | `crates/arborsum-bench` | Non-published synthetic workload generator, Linux `perf stat` wrapper, and LightGBM/XGBoost differential oracle harness (plus companion [xgb_oracle.cpp](crates/arborsum-bench/tools/xgb_oracle.cpp)) |
+[Architecture and roadmap](docs/ARCHITECTURE.md) · [Engineering guidelines](AGENTS.md) · [Brand assets](assets/README.md)
 
-## Current Status (Milestone M2)
+## A classification tree for the logo
 
-- **M0:** Virtual Cargo workspace, zero-dependency `arborsum-core` primitives, strict non-clamping configuration validation, bit-exact deterministic PRNGs, five reproducible synthetic workloads, L1/L2 crate boundaries, and the `arborsum-bench` LightGBM/XGBoost differential oracle harness.
-- **M1:** Topology-aware scoped spin-then-park `ThreadPool` (`CpuTopology`, 128B `CachePadded` / 64B `CacheLineAligned`, static & dynamic work-claiming), Strict-Provenance `AlignedVec` and zero-iteration-allocation `TrainingScratchArena` (`HistogramPool`, `DoubleIndexBuf`, `OrderedGradBuf`, `PerThreadScratch`), GitHub Actions CI/release workflows, MSRV 1.88 + Miri Strict-Provenance gates, and `arborsum-bench bench-m1`.
-- **M2:** Numerically hardened `BinMapper` (overflow-free 1-ULP midpoint cuts, subnormal preservation, `-0.0` canonicalization, unseen-`NaN` routing without silent `0.0` coercion), deterministic `ReservoirSampler`, two-pass `StreamingRowBlockBuilder`, zero-copy dense/CSR ingestion views & 64B-aligned `QuantizedDataset` (`Trivial`, `DenseU8`, `SparseU8`, `SparseU16`), zero-allocation branchless scalar & runtime-dispatched AVX2 `DataPartition` (verified under `miri-avx2`), and `arborsum-bench bench-m2`.
+The name comes from *arboretum*, a collection of living trees, with a nod to Rust in Arbo**rS**um. Four leaves frame a [summation sign (Σ)](assets/construction.svg), and their [veins trace different tree models](assets/leaf-models.svg).
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full multi-milestone roadmap and [AGENTS.md](AGENTS.md) for engineering invariants and verification gates.
+Pick a leaf from the logo and answer two questions. For example, the gold leaf has a notched tip and a fan shape. Following **Yes → Yes** takes you to the ginkgo.
 
-## Development Commands
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/dark/classification-tree.svg">
+    <img src="assets/light/classification-tree.svg" width="900" alt="A classification tree for the four illustrated leaves. With no tip notch, three leaflets indicate maple and a single blade indicates zelkova. With a notched tip, a fan shape indicates ginkgo and the other shape indicates Chinese tulip tree.">
+  </picture>
+</p>
 
-This repository uses [`just`](https://github.com/casey/just) for common workspace tasks:
+<details>
+<summary>Follow the same branches in Rust</summary>
 
-```sh
-just --list        # Show available recipes
-just fmt           # Format all workspace crates
-just fmt-check     # Verify formatting without modifying files
-just check-prod    # Type-check production crates only (default-members)
-just test-prod     # Run tests on production crates only
-just build-prod    # Build release artifacts for production crates only
-just build-profiling # Build profiling artifacts with DWARF line tables
-just check         # Type-check all workspace targets
-just test          # Run all workspace unit and integration tests
-just clippy        # Run clippy with -D warnings across all targets
-just doc           # Build workspace documentation with -D warnings
-just deny          # Audit dependencies, licenses, and advisories via cargo-deny
-just msrv          # Verify MSRV 1.88 compatibility on production crates
-just miri          # Run Miri Strict Provenance checks on arborsum-core logic & unsafe primitives
-just miri-avx2     # Run Miri Strict Provenance checks with AVX2 enabled on arborsum-core partition SIMD kernels
-just bench-build   # Build optimized release arborsum-bench binary
-just bench-generate --workload all --scale smoke
-just bench-oracle --workload all --scale smoke --threads 4
-just bench-m1 --suite all --smoke --threads 4
-just bench-m2 --suite all --smoke --threads 4
-just ci            # Run fmt-check, clippy, test, doc, and deny sequentially
+This hand-built `FlatTree` illustrates inference on the four drawings. Each row encodes three features in order — notched tip, three leaflets, fan shape. A value of `0.0` follows the left branch and `1.0` follows the right. Each prediction visits only two of the three splits.
+
+```rust
+use arborsum::core::{FlatTree, Result, TreeNode};
+
+fn main() -> Result<()> {
+    let nodes = [
+        TreeNode::numerical_split(0, 0.5, 1, 2, true, 0), // Notched tip?
+        TreeNode::numerical_split(1, 0.5, 3, 4, true, 1), // Three leaflets?
+        TreeNode::numerical_split(2, 0.5, 5, 6, true, 1), // Fan-shaped?
+        TreeNode::leaf(0.0, 0, 2), // Zelkova
+        TreeNode::leaf(1.0, 1, 2), // Three-flowered maple
+        TreeNode::leaf(2.0, 2, 2), // Chinese tulip tree
+        TreeNode::leaf(3.0, 3, 2), // Ginkgo
+    ];
+    let tree = FlatTree::try_new(3, &nodes, None, vec![])?;
+
+    assert_eq!(tree.predict_leaf_f32(&[0.0, 0.0, 0.0])?, 0);
+    assert_eq!(tree.predict_leaf_f32(&[0.0, 1.0, 0.0])?, 1);
+    assert_eq!(tree.predict_leaf_f32(&[1.0, 0.0, 0.0])?, 2);
+    assert_eq!(tree.predict_leaf_f32(&[1.0, 0.0, 1.0])?, 3);
+    Ok(())
+}
 ```
 
-To enable live C++ baseline comparisons in `bench-oracle`, place `lightgbm` and `xgb_oracle` on `PATH`, set `ARBORSUM_LIGHTGBM_BIN` / `ARBORSUM_XGBOOST_BIN`, or pass `--lightgbm-bin` / `--xgboost-bin`.
+</details>
+
+## Build and test
+
+The workspace uses Rust 2024 and requires Rust 1.88 or later. Run these commands from the repository root.
+
+```sh
+cargo build --release
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+The default build covers the production crates. The workspace tests also cover the benchmark harness.
+
+## Workspace
+
+| Layer | Crate | Current scope |
+| --- | --- | --- |
+| L0 | [`arborsum-core`](crates/arborsum-core/src/lib.rs) | Dependency-free numeric primitives, parallel runtime, aligned buffers, quantization, partitioning, histograms, objectives, and flat-tree inference |
+| L1 | [`arborsum-gbdt`](crates/arborsum-gbdt/src/lib.rs) | Validated boosting configuration for the planned histogram-based trainer |
+| L1 | [`arborsum-forest`](crates/arborsum-forest/src/lib.rs) | Configuration for CART, random forests, ExtraTrees, and isolation forests |
+| L1 | [`arborsum-shap`](crates/arborsum-shap/src/lib.rs) | Checked output layout for TreeSHAP |
+| L2 | [`arborsum`](crates/arborsum/src/lib.rs) | Public entry point re-exporting the core and algorithm crates |
+| Dev | [`arborsum-bench`](crates/arborsum-bench/src/main.rs) | Synthetic workloads, microbenchmarks, Linux performance counters, and comparison runs against LightGBM and XGBoost |
+
+### Implementation status
+
+- **M0** established the crate boundaries, configuration checks, deterministic random number generators, five synthetic workloads, and the benchmark harness.
+- **M1** added a topology-aware thread pool, cache-aligned storage, and reusable training buffers.
+- **M2** added two-pass streaming quantization, dense and CSR input views, and scalar and AVX2 sample partitioning.
+- **M3 is in progress.** The core now includes [histogram and objective kernels](crates/arborsum-core/src/kernels/mod.rs), [flat trees and ensembles](crates/arborsum-core/src/tree/ir.rs), and [tiled CPU inference](crates/arborsum-core/src/tree/predict.rs). The GBDT trainer is still pending.
+
+## Development and benchmarks
+
+The [justfile](justfile) provides shortcuts for local checks and benchmarks. Install [just](https://github.com/casey/just) to use them.
+
+```sh
+just --list
+just ci
+just bench-generate --workload all --scale smoke
+just bench-m1 --suite all --smoke --threads 4
+just bench-m2 --suite all --smoke --threads 4
+```
+
+For live comparisons, put `lightgbm` and [`xgb_oracle`](crates/arborsum-bench/tools/xgb_oracle.cpp) on `PATH`, or set `ARBORSUM_LIGHTGBM_BIN` and `ARBORSUM_XGBOOST_BIN`. The following command requires both executables.
+
+```sh
+just bench-oracle --workload all --scale smoke --threads 4 --require-oracles
+```
+
+<details>
+<summary>More development commands</summary>
+
+| Task | Command |
+| --- | --- |
+| Format or check formatting | `just fmt`, `just fmt-check` |
+| Check or test production crates | `just check-prod`, `just test-prod` |
+| Build release or profiling binaries | `just build-prod`, `just build-profiling` |
+| Check, test, or lint the workspace | `just check`, `just test`, `just clippy` |
+| Build documentation | `just doc` |
+| Audit dependencies or check the minimum Rust version | `just deny`, `just msrv` |
+| Check core logic and AVX2 partition kernels under Miri | `just miri`, `just miri-avx2` |
+| Build the benchmark binary | `just bench-build` |
+
+</details>
 
 ## License
 
-Dual-licensed under either:
-
-- MIT License ([LICENSE-MIT](LICENSE-MIT))
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
-
-at your option.
+ArborSum is available under the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE), at your option.
