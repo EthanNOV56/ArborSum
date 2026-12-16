@@ -33,6 +33,45 @@ pub const INFER_ROW_TILE: usize = 64;
 /// L1d/L2 across all rows in the active row tile).
 pub const INFER_TREE_TILE: usize = 32;
 
+/// Maximum tree depth supported by the stack-resident complete-binary [`FlatArrayTree`].
+const ARRAY_TREE_MAX_DEPTH: usize = 6;
+
+/// Maximum internal heap slots in [`FlatArrayTree`] (`2^6 - 1 = 63`).
+const ARRAY_TREE_MAX_INTERNAL: usize = (1usize << ARRAY_TREE_MAX_DEPTH) - 1;
+
+/// Maximum terminal leaf value slots in [`FlatArrayTree`] (`2^6 = 64`).
+const ARRAY_TREE_MAX_LEAVES: usize = 1usize << ARRAY_TREE_MAX_DEPTH;
+
+/// Total heap slots used when materializing [`FlatArrayTree`] (`63 + 64 = 127`).
+const ARRAY_TREE_MAX_HEAP_NODES: usize = ARRAY_TREE_MAX_INTERNAL + ARRAY_TREE_MAX_LEAVES;
+
+/// Minimum active tile rows required before amortizing [`FlatArrayTree`] stack materialization.
+const ARRAY_TREE_MIN_TILE_ROWS: usize = 16;
+
+/// Base row tile height for stack-transposed [`ColMajorView`] inference (`64` on native; `16`
+/// under Miri to keep interpreter frames compact while still exercising [`FlatArrayTree`]).
+#[cfg(not(miri))]
+const COL_MAJOR_TILE_ROWS: usize = INFER_ROW_TILE;
+#[cfg(miri)]
+const COL_MAJOR_TILE_ROWS: usize = 16;
+
+/// Maximum row tile height when transposing narrow [`ColMajorView`] matrices into the stack tile.
+#[cfg(not(miri))]
+const COL_MAJOR_TILE_MAX_ROWS: usize = 256;
+#[cfg(miri)]
+const COL_MAJOR_TILE_MAX_ROWS: usize = 32;
+
+/// Maximum feature count eligible for zero-allocation stack [`ColMajorView`] row-tile transpose
+/// (`64` on native -> `~32.5 KiB` L1d-resident buffer; `16` under Miri -> `~2.1 KiB`).
+#[cfg(not(miri))]
+const COL_MAJOR_TILE_MAX_COLS: usize = 64;
+#[cfg(miri)]
+const COL_MAJOR_TILE_MAX_COLS: usize = 16;
+
+/// Capacity of the stack-resident [`ColMajorView`] transpose buffer (`+1` stride slack allows
+/// odd row strides on multiples of 8 to avoid L1d set conflicts and 4K store-forwarding stalls).
+const COL_MAJOR_TILE_BUF_LEN: usize = COL_MAJOR_TILE_ROWS * (COL_MAJOR_TILE_MAX_COLS + 1);
+
 /// Stack-allocated parallel worker slot capacity (zero heap allocations up to this many active
 /// threads).
 #[cfg(not(miri))]
@@ -93,6 +132,40 @@ trait MatrixRows: Sync {
 
     fn n_rows(&self) -> usize;
     fn row(&self, r: usize) -> Self::Row<'_>;
+
+    /// Fetches 4 consecutive rows `r .. r + 4`. Implementations with contiguous row storage can
+    /// override this to emit a single bounds check instead of 4 per-row multiplications/checks.
+    #[inline(always)]
+    fn rows4(&self, r: usize) -> [Self::Row<'_>; 4] {
+        [
+            self.row(r),
+            self.row(r + 1),
+            self.row(r + 2),
+            self.row(r + 3),
+        ]
+    }
+
+    /// Fetches 8 consecutive rows `r .. r + 8`. Implementations with contiguous row storage can
+    /// override this to emit a single bounds check instead of 8 per-row multiplications/checks.
+    #[inline(always)]
+    fn rows8(&self, r: usize) -> [Self::Row<'_>; 8] {
+        [
+            self.row(r),
+            self.row(r + 1),
+            self.row(r + 2),
+            self.row(r + 3),
+            self.row(r + 4),
+            self.row(r + 5),
+            self.row(r + 6),
+            self.row(r + 7),
+        ]
+    }
+
+    /// Preferred row-tile height for cache-resident evaluation and [`FlatArrayTree`] amortization.
+    #[inline]
+    fn preferred_row_tile(&self, _num_outputs: usize) -> usize {
+        INFER_ROW_TILE
+    }
 }
 
 impl<T: InferFloat> RowHandle for &[T] {
@@ -123,6 +196,52 @@ impl<T: InferFloat> MatrixRows for RowMajorSource<'_, T> {
     fn row(&self, r: usize) -> Self::Row<'_> {
         let start = r * self.n_cols;
         &self.data[start..start + self.n_cols]
+    }
+
+    #[inline(always)]
+    fn rows4(&self, r: usize) -> [Self::Row<'_>; 4] {
+        let n = self.n_cols;
+        let start = r * n;
+        let block = &self.data[start..start + 4 * n];
+        let (r0, rest) = block.split_at(n);
+        let (r1, rest) = rest.split_at(n);
+        let (r2, r3) = rest.split_at(n);
+        [r0, r1, r2, r3]
+    }
+
+    #[inline(always)]
+    fn rows8(&self, r: usize) -> [Self::Row<'_>; 8] {
+        let n = self.n_cols;
+        let start = r * n;
+        let block = &self.data[start..start + 8 * n];
+        let (r0, rest) = block.split_at(n);
+        let (r1, rest) = rest.split_at(n);
+        let (r2, rest) = rest.split_at(n);
+        let (r3, rest) = rest.split_at(n);
+        let (r4, rest) = rest.split_at(n);
+        let (r5, rest) = rest.split_at(n);
+        let (r6, r7) = rest.split_at(n);
+        [r0, r1, r2, r3, r4, r5, r6, r7]
+    }
+
+    #[inline]
+    fn preferred_row_tile(&self, num_outputs: usize) -> usize {
+        #[cfg(miri)]
+        {
+            let _ = num_outputs;
+            INFER_ROW_TILE
+        }
+        #[cfg(not(miri))]
+        {
+            let row_bytes = self.n_cols.saturating_mul(core::mem::size_of::<T>()).max(1);
+            let out_bytes = num_outputs
+                .saturating_mul(core::mem::size_of::<f64>())
+                .max(1);
+            let max_by_feat = 131_072 / row_bytes;
+            let max_by_out = 32_768 / out_bytes;
+            let raw = max_by_feat.min(max_by_out).clamp(INFER_ROW_TILE, 512);
+            (raw / INFER_ROW_TILE) * INFER_ROW_TILE
+        }
     }
 }
 
@@ -381,15 +500,302 @@ fn step_categorical_val_fast(node: &TreeNode, cat_bitsets: &[u64], raw_val: f64)
     })
 }
 
-/// Finishes numerical traversal starting from an already-loaded `TreeNode`, returning the leaf node.
-#[inline(always)]
-fn finish_numerical_leaf<R: RowHandle>(nodes: &[TreeNode], mut node: TreeNode, row: R) -> TreeNode {
-    loop {
-        if node.is_leaf() {
-            return node;
+/// Compact 16-byte internal split descriptor inside [`FlatArrayTree`].
+#[derive(Clone, Copy)]
+struct ArrayInternalSlot {
+    threshold: f64,
+    feature: u32,
+    /// `true` iff `NaN` routes to the right child (`!node.default_left()`).
+    default_right: bool,
+}
+
+impl ArrayInternalSlot {
+    /// Dummy split slot used to pad short-branch leaves downward to `max_depth`.
+    ///
+    /// Routes every finite `f64` (`val > +inf` is `false`) and `NaN` (`default_right == false`)
+    /// to the left child, while all descendant leaf slots also carry the terminal leaf value.
+    const DUMMY: Self = Self {
+        threshold: f64::INFINITY,
+        feature: 0,
+        default_right: false,
+    };
+}
+
+/// Zero-allocation L1d-resident complete binary tree array (`1520` bytes) for pure-numerical
+/// trees with `1 <= max_depth <= 6`.
+///
+/// Uses 0-indexed heap layout: root lives at `internal[0]`, children of slot `idx` live at
+/// `2 * idx + 1` (left) and `2 * idx + 2` (right), and after exactly `D = max_depth` branchless
+/// hops the terminal leaf value lives at `leaves[idx - ((1 << D) - 1)]`.
+struct FlatArrayTree {
+    internal: [ArrayInternalSlot; ARRAY_TREE_MAX_INTERNAL],
+    leaves: [f64; ARRAY_TREE_MAX_LEAVES],
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<ArrayInternalSlot>() == 16);
+    assert!(core::mem::size_of::<FlatArrayTree>() == 1520);
+};
+
+/// Reusable per-worker stack scratch holding [`FlatArrayTree`] and its BFS node-index mapping so
+/// successive shallow trees overwrite only the active `2^D - 1` internal slots and `2^D` leaves.
+struct ArrayTreeScratch {
+    tree: FlatArrayTree,
+    src_nodes: [u32; ARRAY_TREE_MAX_HEAP_NODES],
+}
+
+impl ArrayTreeScratch {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            tree: FlatArrayTree {
+                internal: [ArrayInternalSlot::DUMMY; ARRAY_TREE_MAX_INTERNAL],
+                leaves: [0.0; ARRAY_TREE_MAX_LEAVES],
+            },
+            src_nodes: [0; ARRAY_TREE_MAX_HEAP_NODES],
         }
-        let next = step_numerical_val(&node, row.feature_f64(node.feature as usize));
-        node = nodes[next];
+    }
+
+    /// Materializes a validated pure-numerical [`FlatTree`] with `1 <= max_depth <= 6` into
+    /// `self.tree`, padding any short-branch leaves downward so every root-to-leaf path executes
+    /// exactly `max_depth` branchless hops.
+    #[inline(never)]
+    fn load_from_flat_tree(&mut self, nodes: &[TreeNode], max_depth: usize) {
+        debug_assert!((1..=ARRAY_TREE_MAX_DEPTH).contains(&max_depth));
+        let num_internal = (1usize << max_depth) - 1;
+        let num_leaves = 1usize << max_depth;
+        self.src_nodes[0] = 0;
+
+        for h in 0..num_internal {
+            let src = self.src_nodes[h] as usize;
+            let node = &nodes[src];
+            let left_h = (h << 1) + 1;
+            let right_h = left_h + 1;
+            if node.is_leaf() {
+                self.tree.internal[h] = ArrayInternalSlot::DUMMY;
+                self.src_nodes[left_h] = src as u32;
+                self.src_nodes[right_h] = src as u32;
+            } else {
+                self.tree.internal[h] = ArrayInternalSlot {
+                    threshold: node.threshold_or_value,
+                    feature: node.feature,
+                    default_right: !node.default_left(),
+                };
+                self.src_nodes[left_h] = node.left_child;
+                self.src_nodes[right_h] = node.right_child_or_leaf_id;
+            }
+        }
+
+        for (leaf_dst, &src) in self.tree.leaves[..num_leaves]
+            .iter_mut()
+            .zip(&self.src_nodes[num_internal..num_internal + num_leaves])
+        {
+            let node = &nodes[src as usize];
+            debug_assert!(node.is_leaf());
+            *leaf_dst = node.threshold_or_value;
+        }
+    }
+}
+
+/// Evaluates whether a validated `val` (`finite` or `NaN`) routes to the right child of a
+/// [`FlatArrayTree`] split node whose threshold is non-`NaN` (`finite` or `+inf`).
+///
+/// Intentionally uses `!(val <= threshold)` for `default_right == true` so IEEE-754 unordered
+/// `NaN` evaluates to `true` via a single `ucomisd` + `setb` without a separate `is_nan()` test.
+#[inline(always)]
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
+fn eval_array_go_right(val: f64, threshold: f64, default_right: bool) -> bool {
+    if default_right {
+        !(val <= threshold)
+    } else {
+        val > threshold
+    }
+}
+
+/// Evaluates one branchless hop inside [`FlatArrayTree`].
+#[inline(always)]
+fn step_array_slot<R: RowHandle>(slot: &ArrayInternalSlot, row: R, idx: usize) -> usize {
+    let val = row.feature_f64(slot.feature as usize);
+    let go_right = eval_array_go_right(val, slot.threshold, slot.default_right);
+    (idx << 1) + 1 + usize::from(go_right)
+}
+
+/// Traverses [`FlatArrayTree`] of exact compile-time depth `D` (`1..=6`) for 1 row.
+///
+/// Levels `0..D` are explicitly unrolled on `const D` so LLVM proves `idx < 63` statically at
+/// every level and eliminates all internal-array bounds checks.
+#[inline(always)]
+fn eval_array_tree_1_const<const D: usize, R: RowHandle>(arr: &FlatArrayTree, row: R) -> f64 {
+    let mut idx = step_array_slot(&arr.internal[0], row, 0);
+    if D > 1 {
+        idx = step_array_slot(&arr.internal[idx], row, idx);
+    }
+    if D > 2 {
+        idx = step_array_slot(&arr.internal[idx], row, idx);
+    }
+    if D > 3 {
+        idx = step_array_slot(&arr.internal[idx], row, idx);
+    }
+    if D > 4 {
+        idx = step_array_slot(&arr.internal[idx], row, idx);
+    }
+    if D > 5 {
+        idx = step_array_slot(&arr.internal[idx], row, idx);
+    }
+    let leaf_base = (1usize << D) - 1;
+    arr.leaves[idx.wrapping_sub(leaf_base) & leaf_base]
+}
+
+/// Advances 4 rows by one level inside [`FlatArrayTree`].
+#[inline(always)]
+fn step_array_level_4<R: RowHandle>(arr: &FlatArrayTree, idx: &mut [usize; 4], rows: &[R; 4]) {
+    idx[0] = step_array_slot(&arr.internal[idx[0]], rows[0], idx[0]);
+    idx[1] = step_array_slot(&arr.internal[idx[1]], rows[1], idx[1]);
+    idx[2] = step_array_slot(&arr.internal[idx[2]], rows[2], idx[2]);
+    idx[3] = step_array_slot(&arr.internal[idx[3]], rows[3], idx[3]);
+}
+
+/// Traverses [`FlatArrayTree`] of exact compile-time depth `D` (`1..=6`) for 4 rows in lockstep.
+#[inline(always)]
+fn eval_array_tree_4_const<const D: usize, R: RowHandle>(
+    arr: &FlatArrayTree,
+    rows: [R; 4],
+) -> [f64; 4] {
+    let root = arr.internal[0];
+    let feat0 = root.feature as usize;
+    let thresh0 = root.threshold;
+    let dr0 = root.default_right;
+
+    let mut idx = [0usize; 4];
+    for (slot_idx, &row) in idx.iter_mut().zip(&rows) {
+        let val = row.feature_f64(feat0);
+        *slot_idx = 1 + usize::from(eval_array_go_right(val, thresh0, dr0));
+    }
+
+    if D > 1 {
+        step_array_level_4(arr, &mut idx, &rows);
+    }
+    if D > 2 {
+        step_array_level_4(arr, &mut idx, &rows);
+    }
+    if D > 3 {
+        step_array_level_4(arr, &mut idx, &rows);
+    }
+    if D > 4 {
+        step_array_level_4(arr, &mut idx, &rows);
+    }
+    if D > 5 {
+        step_array_level_4(arr, &mut idx, &rows);
+    }
+
+    let leaf_base = (1usize << D) - 1;
+    [
+        arr.leaves[idx[0].wrapping_sub(leaf_base) & leaf_base],
+        arr.leaves[idx[1].wrapping_sub(leaf_base) & leaf_base],
+        arr.leaves[idx[2].wrapping_sub(leaf_base) & leaf_base],
+        arr.leaves[idx[3].wrapping_sub(leaf_base) & leaf_base],
+    ]
+}
+
+/// Advances 8 rows by one level inside [`FlatArrayTree`].
+#[inline(always)]
+fn step_array_level_8<R: RowHandle>(arr: &FlatArrayTree, idx: &mut [usize; 8], rows: &[R; 8]) {
+    idx[0] = step_array_slot(&arr.internal[idx[0]], rows[0], idx[0]);
+    idx[1] = step_array_slot(&arr.internal[idx[1]], rows[1], idx[1]);
+    idx[2] = step_array_slot(&arr.internal[idx[2]], rows[2], idx[2]);
+    idx[3] = step_array_slot(&arr.internal[idx[3]], rows[3], idx[3]);
+    idx[4] = step_array_slot(&arr.internal[idx[4]], rows[4], idx[4]);
+    idx[5] = step_array_slot(&arr.internal[idx[5]], rows[5], idx[5]);
+    idx[6] = step_array_slot(&arr.internal[idx[6]], rows[6], idx[6]);
+    idx[7] = step_array_slot(&arr.internal[idx[7]], rows[7], idx[7]);
+}
+
+/// Traverses [`FlatArrayTree`] of exact compile-time depth `D` (`1..=6`) for 8 rows in lockstep.
+#[inline(always)]
+fn eval_array_tree_8_const<const D: usize, R: RowHandle>(
+    arr: &FlatArrayTree,
+    rows: [R; 8],
+) -> [f64; 8] {
+    let root = arr.internal[0];
+    let feat0 = root.feature as usize;
+    let thresh0 = root.threshold;
+    let dr0 = root.default_right;
+
+    let mut idx = [0usize; 8];
+    for (slot_idx, &row) in idx.iter_mut().zip(&rows) {
+        let val = row.feature_f64(feat0);
+        *slot_idx = 1 + usize::from(eval_array_go_right(val, thresh0, dr0));
+    }
+
+    if D > 1 {
+        step_array_level_8(arr, &mut idx, &rows);
+    }
+    if D > 2 {
+        step_array_level_8(arr, &mut idx, &rows);
+    }
+    if D > 3 {
+        step_array_level_8(arr, &mut idx, &rows);
+    }
+    if D > 4 {
+        step_array_level_8(arr, &mut idx, &rows);
+    }
+    if D > 5 {
+        step_array_level_8(arr, &mut idx, &rows);
+    }
+
+    let leaf_base = (1usize << D) - 1;
+    [
+        arr.leaves[idx[0].wrapping_sub(leaf_base) & leaf_base],
+        arr.leaves[idx[1].wrapping_sub(leaf_base) & leaf_base],
+        arr.leaves[idx[2].wrapping_sub(leaf_base) & leaf_base],
+        arr.leaves[idx[3].wrapping_sub(leaf_base) & leaf_base],
+        arr.leaves[idx[4].wrapping_sub(leaf_base) & leaf_base],
+        arr.leaves[idx[5].wrapping_sub(leaf_base) & leaf_base],
+        arr.leaves[idx[6].wrapping_sub(leaf_base) & leaf_base],
+        arr.leaves[idx[7].wrapping_sub(leaf_base) & leaf_base],
+    ]
+}
+
+/// Finishes numerical traversal starting from node index `idx`, returning the terminal leaf node.
+#[inline(always)]
+fn finish_numerical_leaf_from_idx<R: RowHandle>(
+    nodes: &[TreeNode],
+    mut idx: usize,
+    row: R,
+) -> TreeNode {
+    loop {
+        let node = &nodes[idx];
+        if node.is_leaf() {
+            return *node;
+        }
+        idx = step_numerical_val(node, row.feature_f64(node.feature as usize));
+    }
+}
+
+/// Finishes 4-row lockstep numerical traversal starting from already-advanced node indices `idx`.
+#[inline]
+fn finish_numerical_4_from_idx<R: RowHandle>(
+    nodes: &[TreeNode],
+    mut idx: [usize; 4],
+    rows: [R; 4],
+) -> [f64; 4] {
+    loop {
+        let n0 = &nodes[idx[0]];
+        let n1 = &nodes[idx[1]];
+        let n2 = &nodes[idx[2]];
+        let n3 = &nodes[idx[3]];
+        if ((n0.flags | n1.flags | n2.flags | n3.flags) & NODE_FLAG_IS_LEAF) != 0 {
+            return [
+                finish_numerical_leaf_from_idx(nodes, idx[0], rows[0]).threshold_or_value,
+                finish_numerical_leaf_from_idx(nodes, idx[1], rows[1]).threshold_or_value,
+                finish_numerical_leaf_from_idx(nodes, idx[2], rows[2]).threshold_or_value,
+                finish_numerical_leaf_from_idx(nodes, idx[3], rows[3]).threshold_or_value,
+            ];
+        }
+        idx[0] = step_numerical_val(n0, rows[0].feature_f64(n0.feature as usize));
+        idx[1] = step_numerical_val(n1, rows[1].feature_f64(n1.feature as usize));
+        idx[2] = step_numerical_val(n2, rows[2].feature_f64(n2.feature as usize));
+        idx[3] = step_numerical_val(n3, rows[3].feature_f64(n3.feature as usize));
     }
 }
 
@@ -398,45 +804,100 @@ fn finish_numerical_leaf<R: RowHandle>(nodes: &[TreeNode], mut node: TreeNode, r
 fn eval_tree_numerical_1<R: RowHandle>(nodes: &[TreeNode], row: R) -> f64 {
     let mut idx = 0usize;
     loop {
-        let node = nodes[idx];
+        let node = &nodes[idx];
         if node.is_leaf() {
             return node.threshold_or_value;
         }
-        idx = step_numerical_val(&node, row.feature_f64(node.feature as usize));
+        idx = step_numerical_val(node, row.feature_f64(node.feature as usize));
     }
 }
 
 /// Traverses a pure-numerical tree for four validated rows simultaneously in lockstep to overlap
 /// four independent cache-line pointer chains and branchless `cmov` evaluations in flight.
 #[inline]
-fn eval_tree_numerical_4<R: RowHandle>(
-    nodes: &[TreeNode],
-    row0: R,
-    row1: R,
-    row2: R,
-    row3: R,
-) -> (f64, f64, f64, f64) {
-    let mut i0 = 0usize;
-    let mut i1 = 0usize;
-    let mut i2 = 0usize;
-    let mut i3 = 0usize;
+fn eval_tree_numerical_4<R: RowHandle>(nodes: &[TreeNode], rows: [R; 4]) -> [f64; 4] {
+    let root = &nodes[0];
+    if root.is_leaf() {
+        return [root.threshold_or_value; 4];
+    }
+    let feat0 = root.feature as usize;
+    let idx = [
+        step_numerical_val(root, rows[0].feature_f64(feat0)),
+        step_numerical_val(root, rows[1].feature_f64(feat0)),
+        step_numerical_val(root, rows[2].feature_f64(feat0)),
+        step_numerical_val(root, rows[3].feature_f64(feat0)),
+    ];
+    finish_numerical_4_from_idx(nodes, idx, rows)
+}
+
+/// Traverses a pure-numerical tree (`max_depth > 6` or small tiles) for eight validated rows
+/// simultaneously in lockstep, degrading gracefully to 4-row lockstep per half on early leaf hits.
+#[inline(always)]
+fn eval_tree_numerical_8<R: RowHandle>(nodes: &[TreeNode], rows: [R; 8]) -> [f64; 8] {
+    let root = &nodes[0];
+    if root.is_leaf() {
+        return [root.threshold_or_value; 8];
+    }
+    let feat0 = root.feature as usize;
+    let mut i0 = step_numerical_val(root, rows[0].feature_f64(feat0));
+    let mut i1 = step_numerical_val(root, rows[1].feature_f64(feat0));
+    let mut i2 = step_numerical_val(root, rows[2].feature_f64(feat0));
+    let mut i3 = step_numerical_val(root, rows[3].feature_f64(feat0));
+    let mut i4 = step_numerical_val(root, rows[4].feature_f64(feat0));
+    let mut i5 = step_numerical_val(root, rows[5].feature_f64(feat0));
+    let mut i6 = step_numerical_val(root, rows[6].feature_f64(feat0));
+    let mut i7 = step_numerical_val(root, rows[7].feature_f64(feat0));
 
     loop {
-        let n0 = nodes[i0];
-        let n1 = nodes[i1];
-        let n2 = nodes[i2];
-        let n3 = nodes[i3];
-        if ((n0.flags | n1.flags | n2.flags | n3.flags) & NODE_FLAG_IS_LEAF) != 0 {
-            let v0 = finish_numerical_leaf(nodes, n0, row0).threshold_or_value;
-            let v1 = finish_numerical_leaf(nodes, n1, row1).threshold_or_value;
-            let v2 = finish_numerical_leaf(nodes, n2, row2).threshold_or_value;
-            let v3 = finish_numerical_leaf(nodes, n3, row3).threshold_or_value;
-            return (v0, v1, v2, v3);
+        let n0 = &nodes[i0];
+        let n1 = &nodes[i1];
+        let n2 = &nodes[i2];
+        let n3 = &nodes[i3];
+        let n4 = &nodes[i4];
+        let n5 = &nodes[i5];
+        let n6 = &nodes[i6];
+        let n7 = &nodes[i7];
+        let lo_flags = n0.flags | n1.flags | n2.flags | n3.flags;
+        let hi_flags = n4.flags | n5.flags | n6.flags | n7.flags;
+        if ((lo_flags | hi_flags) & NODE_FLAG_IS_LEAF) != 0 {
+            let [v0, v1, v2, v3] = if (lo_flags & NODE_FLAG_IS_LEAF) == 0 {
+                finish_numerical_4_from_idx(
+                    nodes,
+                    [i0, i1, i2, i3],
+                    [rows[0], rows[1], rows[2], rows[3]],
+                )
+            } else {
+                [
+                    finish_numerical_leaf_from_idx(nodes, i0, rows[0]).threshold_or_value,
+                    finish_numerical_leaf_from_idx(nodes, i1, rows[1]).threshold_or_value,
+                    finish_numerical_leaf_from_idx(nodes, i2, rows[2]).threshold_or_value,
+                    finish_numerical_leaf_from_idx(nodes, i3, rows[3]).threshold_or_value,
+                ]
+            };
+            let [v4, v5, v6, v7] = if (hi_flags & NODE_FLAG_IS_LEAF) == 0 {
+                finish_numerical_4_from_idx(
+                    nodes,
+                    [i4, i5, i6, i7],
+                    [rows[4], rows[5], rows[6], rows[7]],
+                )
+            } else {
+                [
+                    finish_numerical_leaf_from_idx(nodes, i4, rows[4]).threshold_or_value,
+                    finish_numerical_leaf_from_idx(nodes, i5, rows[5]).threshold_or_value,
+                    finish_numerical_leaf_from_idx(nodes, i6, rows[6]).threshold_or_value,
+                    finish_numerical_leaf_from_idx(nodes, i7, rows[7]).threshold_or_value,
+                ]
+            };
+            return [v0, v1, v2, v3, v4, v5, v6, v7];
         }
-        i0 = step_numerical_val(&n0, row0.feature_f64(n0.feature as usize));
-        i1 = step_numerical_val(&n1, row1.feature_f64(n1.feature as usize));
-        i2 = step_numerical_val(&n2, row2.feature_f64(n2.feature as usize));
-        i3 = step_numerical_val(&n3, row3.feature_f64(n3.feature as usize));
+        i0 = step_numerical_val(n0, rows[0].feature_f64(n0.feature as usize));
+        i1 = step_numerical_val(n1, rows[1].feature_f64(n1.feature as usize));
+        i2 = step_numerical_val(n2, rows[2].feature_f64(n2.feature as usize));
+        i3 = step_numerical_val(n3, rows[3].feature_f64(n3.feature as usize));
+        i4 = step_numerical_val(n4, rows[4].feature_f64(n4.feature as usize));
+        i5 = step_numerical_val(n5, rows[5].feature_f64(n5.feature as usize));
+        i6 = step_numerical_val(n6, rows[6].feature_f64(n6.feature as usize));
+        i7 = step_numerical_val(n7, rows[7].feature_f64(n7.feature as usize));
     }
 }
 
@@ -449,23 +910,23 @@ fn eval_tree_general_leaf<R: RowHandle>(
 ) -> core::result::Result<TreeNode, (u32, f64)> {
     let nodes = tree.nodes();
     if !tree.has_categorical_splits() {
-        return Ok(finish_numerical_leaf(nodes, nodes[0], row));
+        return Ok(finish_numerical_leaf_from_idx(nodes, 0, row));
     }
     let cat_bitsets = tree.cat_bitsets();
     let mut idx = 0usize;
     loop {
-        let node = nodes[idx];
+        let node = &nodes[idx];
         if node.is_leaf() {
-            return Ok(node);
+            return Ok(*node);
         }
         let val = row.feature_f64(node.feature as usize);
         if node.is_categorical() {
-            match step_categorical_val_fast(&node, cat_bitsets, val) {
+            match step_categorical_val_fast(node, cat_bitsets, val) {
                 Some(next) => idx = next,
                 None => return Err((node.feature, canonicalize_f64(val))),
             }
         } else {
-            idx = step_numerical_val(&node, val);
+            idx = step_numerical_val(node, val);
         }
     }
 }
@@ -815,8 +1276,311 @@ fn parallel_for_each_row_out<F>(
     }
 }
 
-/// Evaluates one `<= INFER_ROW_TILE` row tile for a scalar (`num_outputs == 1`), pure-numerical
-/// ensemble using 32-tree tiles and 4x row-unrolled lockstep traversal.
+/// Evaluates one compile-time depth `D` [`FlatArrayTree`] across a scalar (`num_outputs == 1`)
+/// output tile using 8-row, 4-row, and 1-row unrolling.
+#[inline(never)]
+fn eval_array_tree_tile_scalar_const<const D: usize, M: MatrixRows>(
+    arr: &FlatArrayTree,
+    matrix: &M,
+    row_start: usize,
+    tile_out: &mut [f64],
+) {
+    let tile_rows = tile_out.len();
+    let mut lr = 0usize;
+    while lr + 8 <= tile_rows {
+        let vals = eval_array_tree_8_const::<D, _>(arr, matrix.rows8(row_start + lr));
+        for (dst, val) in tile_out[lr..lr + 8].iter_mut().zip(vals) {
+            *dst += val;
+        }
+        lr += 8;
+    }
+    if lr + 4 <= tile_rows {
+        let vals = eval_array_tree_4_const::<D, _>(arr, matrix.rows4(row_start + lr));
+        for (dst, val) in tile_out[lr..lr + 4].iter_mut().zip(vals) {
+            *dst += val;
+        }
+        lr += 4;
+    }
+    while lr < tile_rows {
+        tile_out[lr] += eval_array_tree_1_const::<D, _>(arr, matrix.row(row_start + lr));
+        lr += 1;
+    }
+}
+
+/// Evaluates one pure-numerical [`FlatTree`] via pointer chasing across a scalar
+/// (`num_outputs == 1`) output tile using 8-row, 4-row, and 1-row unrolling.
+#[inline(never)]
+fn eval_pointer_tree_tile_scalar<M: MatrixRows>(
+    nodes: &[TreeNode],
+    matrix: &M,
+    row_start: usize,
+    tile_out: &mut [f64],
+) {
+    let tile_rows = tile_out.len();
+    let mut lr = 0usize;
+    while lr + 8 <= tile_rows {
+        let vals = eval_tree_numerical_8(nodes, matrix.rows8(row_start + lr));
+        for (dst, val) in tile_out[lr..lr + 8].iter_mut().zip(vals) {
+            *dst += val;
+        }
+        lr += 8;
+    }
+    if lr + 4 <= tile_rows {
+        let vals = eval_tree_numerical_4(nodes, matrix.rows4(row_start + lr));
+        for (dst, val) in tile_out[lr..lr + 4].iter_mut().zip(vals) {
+            *dst += val;
+        }
+        lr += 4;
+    }
+    while lr < tile_rows {
+        tile_out[lr] += eval_tree_numerical_1(nodes, matrix.row(row_start + lr));
+        lr += 1;
+    }
+}
+
+/// Dispatches one validated pure-numerical [`FlatTree`] across a scalar (`num_outputs == 1`) tile:
+/// 0-depth stump vector add, L1d-resident [`FlatArrayTree`] (`1 <= max_depth <= 6`, `tile >= 16`),
+/// or 8-row interleaved deep pointer chasing (`max_depth > 6` / small tails).
+#[inline]
+fn eval_numerical_tree_tile_scalar<M: MatrixRows>(
+    tree: &FlatTree,
+    matrix: &M,
+    row_start: usize,
+    tile_out: &mut [f64],
+    scratch: &mut ArrayTreeScratch,
+) {
+    let tile_rows = tile_out.len();
+    if tile_rows == 0 {
+        return;
+    }
+    let nodes = tree.nodes();
+    let max_depth = tree.max_depth();
+
+    if max_depth == 0 {
+        let leaf_val = nodes[0].threshold_or_value;
+        for acc in tile_out.iter_mut() {
+            *acc += leaf_val;
+        }
+        return;
+    }
+
+    if tile_rows >= ARRAY_TREE_MIN_TILE_ROWS && max_depth <= ARRAY_TREE_MAX_DEPTH as u32 {
+        let depth = max_depth as usize;
+        scratch.load_from_flat_tree(nodes, depth);
+        match depth {
+            1 => eval_array_tree_tile_scalar_const::<1, M>(
+                &scratch.tree,
+                matrix,
+                row_start,
+                tile_out,
+            ),
+            2 => eval_array_tree_tile_scalar_const::<2, M>(
+                &scratch.tree,
+                matrix,
+                row_start,
+                tile_out,
+            ),
+            3 => eval_array_tree_tile_scalar_const::<3, M>(
+                &scratch.tree,
+                matrix,
+                row_start,
+                tile_out,
+            ),
+            4 => eval_array_tree_tile_scalar_const::<4, M>(
+                &scratch.tree,
+                matrix,
+                row_start,
+                tile_out,
+            ),
+            5 => eval_array_tree_tile_scalar_const::<5, M>(
+                &scratch.tree,
+                matrix,
+                row_start,
+                tile_out,
+            ),
+            _ => eval_array_tree_tile_scalar_const::<6, M>(
+                &scratch.tree,
+                matrix,
+                row_start,
+                tile_out,
+            ),
+        }
+        return;
+    }
+
+    eval_pointer_tree_tile_scalar(nodes, matrix, row_start, tile_out);
+}
+
+/// Evaluates one compile-time depth `D` [`FlatArrayTree`] into output channel `out_idx` of a
+/// multi-output tile (`num_outputs > 1`) using 8-row, 4-row, and 1-row unrolling.
+#[inline(never)]
+fn eval_array_tree_tile_multi_const<const D: usize, M: MatrixRows>(
+    arr: &FlatArrayTree,
+    matrix: &M,
+    row_start: usize,
+    tile_out: &mut [f64],
+    num_outputs: usize,
+    out_idx: usize,
+) {
+    let tile_rows = tile_out.len() / num_outputs;
+    let mut lr = 0usize;
+    while lr + 8 <= tile_rows {
+        let vals = eval_array_tree_8_const::<D, _>(arr, matrix.rows8(row_start + lr));
+        for (row_out, val) in tile_out[lr * num_outputs..(lr + 8) * num_outputs]
+            .chunks_exact_mut(num_outputs)
+            .zip(vals)
+        {
+            row_out[out_idx] += val;
+        }
+        lr += 8;
+    }
+    if lr + 4 <= tile_rows {
+        let vals = eval_array_tree_4_const::<D, _>(arr, matrix.rows4(row_start + lr));
+        for (row_out, val) in tile_out[lr * num_outputs..(lr + 4) * num_outputs]
+            .chunks_exact_mut(num_outputs)
+            .zip(vals)
+        {
+            row_out[out_idx] += val;
+        }
+        lr += 4;
+    }
+    while lr < tile_rows {
+        tile_out[lr * num_outputs + out_idx] +=
+            eval_array_tree_1_const::<D, _>(arr, matrix.row(row_start + lr));
+        lr += 1;
+    }
+}
+
+/// Evaluates one pure-numerical [`FlatTree`] via pointer chasing into output channel `out_idx` of
+/// a multi-output tile (`num_outputs > 1`) using 8-row, 4-row, and 1-row unrolling.
+#[inline(never)]
+fn eval_pointer_tree_tile_multi<M: MatrixRows>(
+    nodes: &[TreeNode],
+    matrix: &M,
+    row_start: usize,
+    tile_out: &mut [f64],
+    num_outputs: usize,
+    out_idx: usize,
+) {
+    let tile_rows = tile_out.len() / num_outputs;
+    let mut lr = 0usize;
+    while lr + 8 <= tile_rows {
+        let vals = eval_tree_numerical_8(nodes, matrix.rows8(row_start + lr));
+        for (row_out, val) in tile_out[lr * num_outputs..(lr + 8) * num_outputs]
+            .chunks_exact_mut(num_outputs)
+            .zip(vals)
+        {
+            row_out[out_idx] += val;
+        }
+        lr += 8;
+    }
+    if lr + 4 <= tile_rows {
+        let vals = eval_tree_numerical_4(nodes, matrix.rows4(row_start + lr));
+        for (row_out, val) in tile_out[lr * num_outputs..(lr + 4) * num_outputs]
+            .chunks_exact_mut(num_outputs)
+            .zip(vals)
+        {
+            row_out[out_idx] += val;
+        }
+        lr += 4;
+    }
+    while lr < tile_rows {
+        tile_out[lr * num_outputs + out_idx] +=
+            eval_tree_numerical_1(nodes, matrix.row(row_start + lr));
+        lr += 1;
+    }
+}
+
+/// Dispatches one validated pure-numerical [`FlatTree`] into output channel `out_idx` of a
+/// multi-output tile (`num_outputs > 1`): 0-depth stump, [`FlatArrayTree`] (`1..=6`), or 8-row
+/// interleaved pointer chasing.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_numerical_tree_tile_multi<M: MatrixRows>(
+    tree: &FlatTree,
+    matrix: &M,
+    row_start: usize,
+    tile_out: &mut [f64],
+    num_outputs: usize,
+    out_idx: usize,
+    scratch: &mut ArrayTreeScratch,
+) {
+    let tile_rows = tile_out.len() / num_outputs;
+    if tile_rows == 0 {
+        return;
+    }
+    let nodes = tree.nodes();
+    let max_depth = tree.max_depth();
+
+    if max_depth == 0 {
+        let leaf_val = nodes[0].threshold_or_value;
+        for row_out in tile_out.chunks_exact_mut(num_outputs) {
+            row_out[out_idx] += leaf_val;
+        }
+        return;
+    }
+
+    if tile_rows >= ARRAY_TREE_MIN_TILE_ROWS && max_depth <= ARRAY_TREE_MAX_DEPTH as u32 {
+        let depth = max_depth as usize;
+        scratch.load_from_flat_tree(nodes, depth);
+        match depth {
+            1 => eval_array_tree_tile_multi_const::<1, M>(
+                &scratch.tree,
+                matrix,
+                row_start,
+                tile_out,
+                num_outputs,
+                out_idx,
+            ),
+            2 => eval_array_tree_tile_multi_const::<2, M>(
+                &scratch.tree,
+                matrix,
+                row_start,
+                tile_out,
+                num_outputs,
+                out_idx,
+            ),
+            3 => eval_array_tree_tile_multi_const::<3, M>(
+                &scratch.tree,
+                matrix,
+                row_start,
+                tile_out,
+                num_outputs,
+                out_idx,
+            ),
+            4 => eval_array_tree_tile_multi_const::<4, M>(
+                &scratch.tree,
+                matrix,
+                row_start,
+                tile_out,
+                num_outputs,
+                out_idx,
+            ),
+            5 => eval_array_tree_tile_multi_const::<5, M>(
+                &scratch.tree,
+                matrix,
+                row_start,
+                tile_out,
+                num_outputs,
+                out_idx,
+            ),
+            _ => eval_array_tree_tile_multi_const::<6, M>(
+                &scratch.tree,
+                matrix,
+                row_start,
+                tile_out,
+                num_outputs,
+                out_idx,
+            ),
+        }
+        return;
+    }
+
+    eval_pointer_tree_tile_multi(nodes, matrix, row_start, tile_out, num_outputs, out_idx);
+}
+
+/// Evaluates one row tile for a scalar (`num_outputs == 1`), pure-numerical ensemble in exact
+/// ascending tree order (`0`-ULP parity with single-row evaluation).
 #[allow(clippy::too_many_arguments)]
 fn eval_tile_scalar_numerical<M: MatrixRows>(
     trees: &[FlatTree],
@@ -826,47 +1590,16 @@ fn eval_tile_scalar_numerical<M: MatrixRows>(
     matrix: &M,
     row_start: usize,
     tile_out: &mut [f64],
+    scratch: &mut ArrayTreeScratch,
 ) {
+    if tile_out.is_empty() {
+        return;
+    }
     tile_out.fill(base_score);
-    let tile_rows = tile_out.len();
-    let full_quads = tile_rows / 4;
 
     for tree_tile in trees.chunks(INFER_TREE_TILE) {
-        for q in 0..full_quads {
-            let lr = q * 4;
-            let gr = row_start + lr;
-            let row0 = matrix.row(gr);
-            let row1 = matrix.row(gr + 1);
-            let row2 = matrix.row(gr + 2);
-            let row3 = matrix.row(gr + 3);
-
-            let mut a0 = tile_out[lr];
-            let mut a1 = tile_out[lr + 1];
-            let mut a2 = tile_out[lr + 2];
-            let mut a3 = tile_out[lr + 3];
-
-            for tree in tree_tile {
-                let (v0, v1, v2, v3) = eval_tree_numerical_4(tree.nodes(), row0, row1, row2, row3);
-                a0 += v0;
-                a1 += v1;
-                a2 += v2;
-                a3 += v3;
-            }
-
-            tile_out[lr] = a0;
-            tile_out[lr + 1] = a1;
-            tile_out[lr + 2] = a2;
-            tile_out[lr + 3] = a3;
-        }
-
-        let tail_start = full_quads * 4;
-        for (off, out_slot) in tile_out[tail_start..].iter_mut().enumerate() {
-            let row = matrix.row(row_start + tail_start + off);
-            let mut acc = *out_slot;
-            for tree in tree_tile {
-                acc += eval_tree_numerical_1(tree.nodes(), row);
-            }
-            *out_slot = acc;
+        for tree in tree_tile {
+            eval_numerical_tree_tile_scalar(tree, matrix, row_start, tile_out, scratch);
         }
     }
 
@@ -875,8 +1608,8 @@ fn eval_tile_scalar_numerical<M: MatrixRows>(
     }
 }
 
-/// Evaluates one `<= INFER_ROW_TILE` row tile for a multi-output (`num_outputs > 1`),
-/// pure-numerical ensemble using 32-tree tiles and 4x row-unrolled lockstep traversal.
+/// Evaluates one row tile for a multi-output (`num_outputs > 1`), pure-numerical ensemble in exact
+/// ascending tree order (`0`-ULP parity with single-row evaluation).
 #[allow(clippy::too_many_arguments)]
 fn eval_tile_multi_numerical<M: MatrixRows>(
     trees: &[FlatTree],
@@ -886,46 +1619,29 @@ fn eval_tile_multi_numerical<M: MatrixRows>(
     matrix: &M,
     row_start: usize,
     tile_out: &mut [f64],
+    scratch: &mut ArrayTreeScratch,
 ) {
     let num_outputs = base_scores.len();
-    let tile_rows = tile_out.len() / num_outputs;
+    if tile_out.is_empty() {
+        return;
+    }
     for row_slice in tile_out.chunks_exact_mut(num_outputs) {
         row_slice.copy_from_slice(base_scores);
     }
-    let full_quads = tile_rows / 4;
 
     for (tile_idx, tree_tile) in trees.chunks(INFER_TREE_TILE).enumerate() {
         let tree_base = tile_idx * INFER_TREE_TILE;
-        for q in 0..full_quads {
-            let lr = q * 4;
-            let gr = row_start + lr;
-            let row0 = matrix.row(gr);
-            let row1 = matrix.row(gr + 1);
-            let row2 = matrix.row(gr + 2);
-            let row3 = matrix.row(gr + 3);
-
-            let o0 = lr * num_outputs;
-            let o1 = (lr + 1) * num_outputs;
-            let o2 = (lr + 2) * num_outputs;
-            let o3 = (lr + 3) * num_outputs;
-
-            for (local_t, tree) in tree_tile.iter().enumerate() {
-                let out_idx = (tree_base + local_t) % num_outputs;
-                let (v0, v1, v2, v3) = eval_tree_numerical_4(tree.nodes(), row0, row1, row2, row3);
-                tile_out[o0 + out_idx] += v0;
-                tile_out[o1 + out_idx] += v1;
-                tile_out[o2 + out_idx] += v2;
-                tile_out[o3 + out_idx] += v3;
-            }
-        }
-
-        for lr in (full_quads * 4)..tile_rows {
-            let row = matrix.row(row_start + lr);
-            let base_off = lr * num_outputs;
-            for (local_t, tree) in tree_tile.iter().enumerate() {
-                let out_idx = (tree_base + local_t) % num_outputs;
-                tile_out[base_off + out_idx] += eval_tree_numerical_1(tree.nodes(), row);
-            }
+        for (local_t, tree) in tree_tile.iter().enumerate() {
+            let out_idx = (tree_base + local_t) % num_outputs;
+            eval_numerical_tree_tile_multi(
+                tree,
+                matrix,
+                row_start,
+                tile_out,
+                num_outputs,
+                out_idx,
+                scratch,
+            );
         }
     }
 
@@ -936,42 +1652,225 @@ fn eval_tile_multi_numerical<M: MatrixRows>(
     }
 }
 
-/// Evaluates a row chunk for an ensemble containing at least one categorical split, recording
-/// the earliest failing global row index in `earliest_err_row` without allocating.
+/// Evaluates one row tile for an ensemble containing at least one categorical split.
+///
+/// Pure-numerical trees (`!tree.has_categorical_splits()`) still dispatch through the fast
+/// stump / [`FlatArrayTree`] / 8-row numerical path, while categorical trees evaluate per-row
+/// and record the lexicographically earliest failing global row in `earliest_err_row`.
 #[allow(clippy::too_many_arguments)]
-fn eval_chunk_categorical<M: MatrixRows>(
+fn eval_tile_categorical<M: MatrixRows>(
     trees: &[FlatTree],
     base_scores: &[f64],
     post_transform: PostTransform,
     raw_margin: bool,
     matrix: &M,
-    chunk_row_start: usize,
-    chunk_out: &mut [f64],
+    tile_row_start: usize,
+    global_row_start: usize,
+    tile_out: &mut [f64],
     earliest_err_row: &AtomicUsize,
+    scratch: &mut ArrayTreeScratch,
 ) {
     let num_outputs = base_scores.len();
-    for (local_r, row_out) in chunk_out.chunks_exact_mut(num_outputs).enumerate() {
-        let gr = chunk_row_start + local_r;
-        if gr >= earliest_err_row.load(Ordering::Relaxed) {
-            break;
+    let tile_rows = tile_out.len() / num_outputs;
+    if tile_rows == 0 {
+        return;
+    }
+    if global_row_start >= earliest_err_row.load(Ordering::Relaxed) {
+        return;
+    }
+
+    if num_outputs == 1 {
+        tile_out.fill(base_scores[0]);
+    } else {
+        for row_slice in tile_out.chunks_exact_mut(num_outputs) {
+            row_slice.copy_from_slice(base_scores);
         }
-        row_out.copy_from_slice(base_scores);
-        let row = matrix.row(gr);
-        let mut failed = false;
-        for (tree_idx, tree) in trees.iter().enumerate() {
-            match eval_tree_general_leaf(tree, row) {
-                Ok(leaf) => {
-                    row_out[tree_idx % num_outputs] += leaf.threshold_or_value;
-                }
-                Err(_) => {
-                    earliest_err_row.fetch_min(gr, Ordering::Relaxed);
-                    failed = true;
-                    break;
-                }
+    }
+
+    let mut active_rows = tile_rows;
+    for (tree_idx, tree) in trees.iter().enumerate() {
+        let global_err = earliest_err_row.load(Ordering::Relaxed);
+        if global_err != usize::MAX {
+            if global_row_start >= global_err {
+                return;
+            }
+            let cap = global_err - global_row_start;
+            if cap < active_rows {
+                active_rows = cap;
+            }
+            if active_rows == 0 {
+                return;
             }
         }
-        if !failed && !raw_margin {
-            apply_post_transform_row(post_transform, row_out);
+
+        if !tree.has_categorical_splits() {
+            // Once any thread records a categorical error, the batch call will return Err and
+            // pure-numerical trees cannot discover an earlier failing row.
+            if global_err != usize::MAX {
+                continue;
+            }
+            if num_outputs == 1 {
+                eval_numerical_tree_tile_scalar(
+                    tree,
+                    matrix,
+                    tile_row_start,
+                    &mut tile_out[..active_rows],
+                    scratch,
+                );
+            } else {
+                eval_numerical_tree_tile_multi(
+                    tree,
+                    matrix,
+                    tile_row_start,
+                    &mut tile_out[..active_rows * num_outputs],
+                    num_outputs,
+                    tree_idx % num_outputs,
+                    scratch,
+                );
+            }
+        } else {
+            let out_idx = tree_idx % num_outputs;
+            for lr in 0..active_rows {
+                let gr = global_row_start + lr;
+                if gr >= earliest_err_row.load(Ordering::Relaxed) {
+                    active_rows = lr;
+                    break;
+                }
+                match eval_tree_general_leaf(tree, matrix.row(tile_row_start + lr)) {
+                    Ok(leaf) => {
+                        tile_out[lr * num_outputs + out_idx] += leaf.threshold_or_value;
+                    }
+                    Err(_) => {
+                        earliest_err_row.fetch_min(gr, Ordering::Relaxed);
+                        active_rows = lr;
+                        break;
+                    }
+                }
+            }
+            if active_rows == 0 {
+                return;
+            }
+        }
+    }
+
+    if active_rows == tile_rows
+        && !raw_margin
+        && earliest_err_row.load(Ordering::Relaxed) == usize::MAX
+    {
+        if num_outputs == 1 {
+            apply_post_transform_scalar(post_transform, tile_out);
+        } else {
+            for row_slice in tile_out.chunks_exact_mut(num_outputs) {
+                apply_post_transform_row(post_transform, row_slice);
+            }
+        }
+    }
+}
+
+/// Computes an L1d-conflict-free row stride for the stack [`ColMajorView`] transpose tile.
+///
+/// Multiples of 8 (`>= 8`) are padded by `+1` `f64` element (`64 -> 65` = `520 B`) so consecutive
+/// rows spread uniformly across L1d sets without 4K store-forwarding aliasing.
+#[inline(always)]
+const fn col_major_tile_stride(n_cols: usize) -> usize {
+    if n_cols >= 8 && (n_cols & 7) == 0 {
+        n_cols + 1
+    } else {
+        n_cols
+    }
+}
+
+/// Transposes `tile_rows` rows (`row_start .. row_start + tile_rows`) and all `n_cols` columns
+/// from `view` into `tile_rm` (row stride `row_stride >= n_cols`) in 4-column blocks so each
+/// input column is read sequentially and each output row receives contiguous 32-byte writes.
+#[inline]
+fn transpose_col_major_tile<T: InferFloat>(
+    view: ColMajorView<'_, T>,
+    row_start: usize,
+    tile_rows: usize,
+    row_stride: usize,
+    tile_rm: &mut [f64],
+) {
+    let n_cols = view.n_cols();
+    let row_end = row_start + tile_rows;
+    debug_assert!(n_cols <= COL_MAJOR_TILE_MAX_COLS);
+    debug_assert!(row_stride >= n_cols);
+    debug_assert!(tile_rows * row_stride <= tile_rm.len());
+
+    let out_rows = &mut tile_rm[..tile_rows * row_stride];
+
+    if let Some(data) = view.contiguous_data() {
+        let total_rows = view.n_rows();
+        let mut c = 0usize;
+        while c + 4 <= n_cols {
+            let s0 = &data[c * total_rows + row_start..c * total_rows + row_end];
+            let s1 = &data[(c + 1) * total_rows + row_start..(c + 1) * total_rows + row_end];
+            let s2 = &data[(c + 2) * total_rows + row_start..(c + 2) * total_rows + row_end];
+            let s3 = &data[(c + 3) * total_rows + row_start..(c + 3) * total_rows + row_end];
+            for (lr, row_dst) in out_rows.chunks_exact_mut(row_stride).enumerate() {
+                let dst = &mut row_dst[c..c + 4];
+                dst[0] = s0[lr].to_f64();
+                dst[1] = s1[lr].to_f64();
+                dst[2] = s2[lr].to_f64();
+                dst[3] = s3[lr].to_f64();
+            }
+            c += 4;
+        }
+        while c < n_cols {
+            let s = &data[c * total_rows + row_start..c * total_rows + row_end];
+            for (lr, row_dst) in out_rows.chunks_exact_mut(row_stride).enumerate() {
+                row_dst[c] = s[lr].to_f64();
+            }
+            c += 1;
+        }
+    } else {
+        let mut c = 0usize;
+        while c + 4 <= n_cols {
+            if let (Ok(s0), Ok(s1), Ok(s2), Ok(s3)) = (
+                view.col_slice(c, row_start..row_end),
+                view.col_slice(c + 1, row_start..row_end),
+                view.col_slice(c + 2, row_start..row_end),
+                view.col_slice(c + 3, row_start..row_end),
+            ) {
+                for (lr, row_dst) in out_rows.chunks_exact_mut(row_stride).enumerate() {
+                    let dst = &mut row_dst[c..c + 4];
+                    dst[0] = s0[lr].to_f64();
+                    dst[1] = s1[lr].to_f64();
+                    dst[2] = s2[lr].to_f64();
+                    dst[3] = s3[lr].to_f64();
+                }
+            }
+            c += 4;
+        }
+        while c < n_cols {
+            if let Ok(s) = view.col_slice(c, row_start..row_end) {
+                for (lr, row_dst) in out_rows.chunks_exact_mut(row_stride).enumerate() {
+                    row_dst[c] = s[lr].to_f64();
+                }
+            }
+            c += 1;
+        }
+    }
+}
+
+/// Computes the minimum parallel row grain balancing thread wake overhead and work distribution.
+#[inline]
+fn infer_min_grain(n_rows: usize, n_trees: usize) -> usize {
+    let trees = n_trees.max(1);
+    #[cfg(not(miri))]
+    {
+        if n_rows.saturating_mul(trees) < PARALLEL_EVAL_WORK {
+            n_rows
+        } else {
+            (PARALLEL_EVAL_WORK / trees).clamp(INFER_ROW_TILE, 256)
+        }
+    }
+    #[cfg(miri)]
+    {
+        if n_rows.saturating_mul(trees) < PARALLEL_EVAL_WORK {
+            n_rows
+        } else {
+            16
         }
     }
 }
@@ -1210,28 +2109,17 @@ impl TreeEnsemble {
         let trees = self.trees();
         let base_scores = self.base_scores();
         let post_transform = self.post_transform();
-
-        let n_trees = trees.len().max(1);
-        #[cfg(not(miri))]
-        let min_grain = if n_rows.saturating_mul(n_trees) < PARALLEL_EVAL_WORK {
-            n_rows
-        } else {
-            (PARALLEL_EVAL_WORK / n_trees).clamp(INFER_ROW_TILE, 256)
-        };
-        #[cfg(miri)]
-        let min_grain = if n_rows.saturating_mul(n_trees) < PARALLEL_EVAL_WORK {
-            n_rows
-        } else {
-            16
-        };
+        let min_grain = infer_min_grain(n_rows, trees.len());
+        let row_tile = matrix.preferred_row_tile(num_outputs);
 
         if !self.has_categorical_splits() {
             if num_outputs == 1 {
                 let base_score = base_scores[0];
                 parallel_for_each_row_out(pool, n_rows, 1, min_grain, out, |chunk_start, chunk| {
+                    let mut scratch = ArrayTreeScratch::new();
                     let mut tile_off = 0usize;
                     while tile_off < chunk.len() {
-                        let tile_len = (chunk.len() - tile_off).min(INFER_ROW_TILE);
+                        let tile_len = (chunk.len() - tile_off).min(row_tile);
                         let tile_out = &mut chunk[tile_off..tile_off + tile_len];
                         eval_tile_scalar_numerical(
                             trees,
@@ -1241,6 +2129,7 @@ impl TreeEnsemble {
                             matrix,
                             chunk_start + tile_off,
                             tile_out,
+                            &mut scratch,
                         );
                         tile_off += tile_len;
                     }
@@ -1253,10 +2142,11 @@ impl TreeEnsemble {
                     min_grain,
                     out,
                     |chunk_start, chunk| {
+                        let mut scratch = ArrayTreeScratch::new();
                         let chunk_rows = chunk.len() / num_outputs;
                         let mut tile_off = 0usize;
                         while tile_off < chunk_rows {
-                            let tile_len = (chunk_rows - tile_off).min(INFER_ROW_TILE);
+                            let tile_len = (chunk_rows - tile_off).min(row_tile);
                             let tile_out = &mut chunk
                                 [tile_off * num_outputs..(tile_off + tile_len) * num_outputs];
                             eval_tile_multi_numerical(
@@ -1267,6 +2157,7 @@ impl TreeEnsemble {
                                 matrix,
                                 chunk_start + tile_off,
                                 tile_out,
+                                &mut scratch,
                             );
                             tile_off += tile_len;
                         }
@@ -1284,22 +2175,221 @@ impl TreeEnsemble {
             min_grain,
             out,
             |chunk_start, chunk| {
-                eval_chunk_categorical(
-                    trees,
-                    base_scores,
-                    post_transform,
-                    raw_margin,
-                    matrix,
-                    chunk_start,
-                    chunk,
-                    &earliest_err_row,
-                );
+                let mut scratch = ArrayTreeScratch::new();
+                let chunk_rows = chunk.len() / num_outputs;
+                let mut tile_off = 0usize;
+                while tile_off < chunk_rows {
+                    let global_start = chunk_start + tile_off;
+                    if global_start >= earliest_err_row.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let tile_len = (chunk_rows - tile_off).min(row_tile);
+                    let tile_out =
+                        &mut chunk[tile_off * num_outputs..(tile_off + tile_len) * num_outputs];
+                    eval_tile_categorical(
+                        trees,
+                        base_scores,
+                        post_transform,
+                        raw_margin,
+                        matrix,
+                        global_start,
+                        global_start,
+                        tile_out,
+                        &earliest_err_row,
+                        &mut scratch,
+                    );
+                    tile_off += tile_len;
+                }
             },
         );
 
         let failed_row = earliest_err_row.load(Ordering::Relaxed);
         if failed_row != usize::MAX {
             let row = matrix.row(failed_row);
+            for tree in trees {
+                if let Err((feat, val)) = eval_tree_general_leaf(tree, row) {
+                    return Err(ArborError::InvalidData {
+                        context,
+                        reason: format!(
+                            "categorical feature {feat} at row {failed_row} requires an integer value, got {val}"
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Zero-allocation stack-transposed batch evaluation for validated [`ColMajorView`] matrices
+    /// with `n_cols <= COL_MAJOR_TILE_MAX_COLS`.
+    ///
+    /// Transposes each row tile once from sequential column slices into an L1d-resident row-major
+    /// `f64` stack scratch buffer so every tree traversal enjoys sequential row loads and full
+    /// [`FlatArrayTree`] / 8-row ILP acceleration.
+    fn eval_validated_col_major_transposed_into<T: InferFloat>(
+        &self,
+        view: ColMajorView<'_, T>,
+        raw_margin: bool,
+        out: &mut [f64],
+        pool: &ThreadPool,
+        context: &'static str,
+    ) -> Result<()> {
+        let n_rows = view.n_rows();
+        let n_cols = view.n_cols();
+        let num_outputs = self.num_outputs();
+        let trees = self.trees();
+        let base_scores = self.base_scores();
+        let post_transform = self.post_transform();
+        let min_grain = infer_min_grain(n_rows, trees.len());
+
+        let row_stride = col_major_tile_stride(n_cols);
+        let max_rows_in_buf = (COL_MAJOR_TILE_BUF_LEN / row_stride)
+            .clamp(COL_MAJOR_TILE_ROWS, COL_MAJOR_TILE_MAX_ROWS);
+        // Round down to a multiple of 8 so full tiles consist of clean 8-row octads.
+        let tile_rows_cap = (max_rows_in_buf & !7).max(COL_MAJOR_TILE_ROWS);
+
+        if !self.has_categorical_splits() {
+            if num_outputs == 1 {
+                let base_score = base_scores[0];
+                parallel_for_each_row_out(pool, n_rows, 1, min_grain, out, |chunk_start, chunk| {
+                    let mut tile_rm = [0.0_f64; COL_MAJOR_TILE_BUF_LEN];
+                    let mut scratch = ArrayTreeScratch::new();
+                    let mut tile_off = 0usize;
+                    while tile_off < chunk.len() {
+                        let tile_len = (chunk.len() - tile_off).min(tile_rows_cap);
+                        if !trees.is_empty() {
+                            transpose_col_major_tile(
+                                view,
+                                chunk_start + tile_off,
+                                tile_len,
+                                row_stride,
+                                &mut tile_rm,
+                            );
+                        }
+                        let tile_src = RowMajorSource {
+                            data: &tile_rm[..tile_len * row_stride],
+                            n_rows: tile_len,
+                            n_cols: row_stride,
+                        };
+                        let tile_out = &mut chunk[tile_off..tile_off + tile_len];
+                        eval_tile_scalar_numerical(
+                            trees,
+                            base_score,
+                            post_transform,
+                            raw_margin,
+                            &tile_src,
+                            0,
+                            tile_out,
+                            &mut scratch,
+                        );
+                        tile_off += tile_len;
+                    }
+                });
+            } else {
+                parallel_for_each_row_out(
+                    pool,
+                    n_rows,
+                    num_outputs,
+                    min_grain,
+                    out,
+                    |chunk_start, chunk| {
+                        let mut tile_rm = [0.0_f64; COL_MAJOR_TILE_BUF_LEN];
+                        let mut scratch = ArrayTreeScratch::new();
+                        let chunk_rows = chunk.len() / num_outputs;
+                        let mut tile_off = 0usize;
+                        while tile_off < chunk_rows {
+                            let tile_len = (chunk_rows - tile_off).min(tile_rows_cap);
+                            if !trees.is_empty() {
+                                transpose_col_major_tile(
+                                    view,
+                                    chunk_start + tile_off,
+                                    tile_len,
+                                    row_stride,
+                                    &mut tile_rm,
+                                );
+                            }
+                            let tile_src = RowMajorSource {
+                                data: &tile_rm[..tile_len * row_stride],
+                                n_rows: tile_len,
+                                n_cols: row_stride,
+                            };
+                            let tile_out = &mut chunk
+                                [tile_off * num_outputs..(tile_off + tile_len) * num_outputs];
+                            eval_tile_multi_numerical(
+                                trees,
+                                base_scores,
+                                post_transform,
+                                raw_margin,
+                                &tile_src,
+                                0,
+                                tile_out,
+                                &mut scratch,
+                            );
+                            tile_off += tile_len;
+                        }
+                    },
+                );
+            }
+            return Ok(());
+        }
+
+        let earliest_err_row = AtomicUsize::new(usize::MAX);
+        parallel_for_each_row_out(
+            pool,
+            n_rows,
+            num_outputs,
+            min_grain,
+            out,
+            |chunk_start, chunk| {
+                let mut tile_rm = [0.0_f64; COL_MAJOR_TILE_BUF_LEN];
+                let mut scratch = ArrayTreeScratch::new();
+                let chunk_rows = chunk.len() / num_outputs;
+                let mut tile_off = 0usize;
+                while tile_off < chunk_rows {
+                    let global_start = chunk_start + tile_off;
+                    if global_start >= earliest_err_row.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let tile_len = (chunk_rows - tile_off).min(tile_rows_cap);
+                    if !trees.is_empty() {
+                        transpose_col_major_tile(
+                            view,
+                            global_start,
+                            tile_len,
+                            row_stride,
+                            &mut tile_rm,
+                        );
+                    }
+                    let tile_src = RowMajorSource {
+                        data: &tile_rm[..tile_len * row_stride],
+                        n_rows: tile_len,
+                        n_cols: row_stride,
+                    };
+                    let tile_out =
+                        &mut chunk[tile_off * num_outputs..(tile_off + tile_len) * num_outputs];
+                    eval_tile_categorical(
+                        trees,
+                        base_scores,
+                        post_transform,
+                        raw_margin,
+                        &tile_src,
+                        0,
+                        global_start,
+                        tile_out,
+                        &earliest_err_row,
+                        &mut scratch,
+                    );
+                    tile_off += tile_len;
+                }
+            },
+        );
+
+        let failed_row = earliest_err_row.load(Ordering::Relaxed);
+        if failed_row != usize::MAX {
+            let row = ColMajorStridedRow {
+                view,
+                row: failed_row,
+            };
             for tree in trees {
                 if let Err((feat, val)) = eval_tree_general_leaf(tree, row) {
                     return Err(ArborError::InvalidData {
@@ -1342,6 +2432,10 @@ impl TreeEnsemble {
     ) -> Result<()> {
         self.validate_batch_shapes(view.n_rows(), view.n_cols(), out.len(), context)?;
         validate_col_major_no_inf(view, pool, context)?;
+        if view.n_cols() <= COL_MAJOR_TILE_MAX_COLS {
+            return self
+                .eval_validated_col_major_transposed_into(view, raw_margin, out, pool, context);
+        }
         if let Some(data) = view.contiguous_data() {
             let src = ColMajorContigSource {
                 data,
@@ -2485,6 +3579,887 @@ mod tests {
                 for (r, (&g, &e)) in got.iter().zip(&ref_f64).enumerate() {
                     assert_pred_match(g, e, true, &format!("exp f64 row={r}"));
                 }
+            }
+        }
+    }
+
+    /// Builds a valid pure-numerical [`FlatTree`] with exact `max_depth() == exact_depth`
+    /// (`0..=12`), optionally leaving short-branch leaves at shallower depths alongside deep paths.
+    fn build_exact_depth_numerical_tree(
+        rng: &mut Xoshiro256PlusPlus,
+        n_features: usize,
+        exact_depth: usize,
+        skewed: bool,
+    ) -> FlatTree {
+        if exact_depth == 0 {
+            let val = (rng.next_f64() - 0.5) * 0.5;
+            return FlatTree::try_stump(n_features, val, None).unwrap();
+        }
+
+        struct TempNode {
+            is_leaf: bool,
+            feature: u32,
+            threshold: f64,
+            default_left: bool,
+            left: usize,
+            right: usize,
+            leaf_value: f64,
+            depth: usize,
+        }
+
+        let mut temp = vec![TempNode {
+            is_leaf: true,
+            feature: 0,
+            threshold: 0.0,
+            default_left: true,
+            left: 0,
+            right: 0,
+            leaf_value: (rng.next_f64() - 0.5) * 0.3,
+            depth: 0,
+        }];
+
+        let split_node = |nodes: &mut Vec<TempNode>,
+                          node_idx: usize,
+                          rng: &mut Xoshiro256PlusPlus|
+         -> (usize, usize) {
+            let left_idx = nodes.len();
+            let right_idx = left_idx + 1;
+            let child_depth = nodes[node_idx].depth + 1;
+            let feat = ((rng.next_u64() as usize) % n_features) as u32;
+            let default_left = (rng.next_u64() & 1) == 0;
+            let draw = rng.next_u64() % 16;
+            let threshold = match draw {
+                0 => f64::INFINITY,
+                1 => 0.0,
+                2 => -0.0,
+                3 => f64::from_bits(1),
+                _ => (rng.next_f64() - 0.5) * 4.0,
+            };
+            nodes[node_idx].is_leaf = false;
+            nodes[node_idx].feature = feat;
+            nodes[node_idx].threshold = threshold;
+            nodes[node_idx].default_left = default_left;
+            nodes[node_idx].left = left_idx;
+            nodes[node_idx].right = right_idx;
+            for _ in 0..2 {
+                nodes.push(TempNode {
+                    is_leaf: true,
+                    feature: 0,
+                    threshold: 0.0,
+                    default_left: true,
+                    left: 0,
+                    right: 0,
+                    leaf_value: (rng.next_f64() - 0.5) * 0.35,
+                    depth: child_depth,
+                });
+            }
+            (left_idx, right_idx)
+        };
+
+        // Always grow one spine to exact_depth so tree.max_depth() == exact_depth.
+        let mut spine_idx = 0usize;
+        let mut side_leaves = Vec::new();
+        for _ in 0..exact_depth {
+            let (lc, rc) = split_node(&mut temp, spine_idx, rng);
+            if (rng.next_u64() & 1) == 0 {
+                spine_idx = lc;
+                side_leaves.push(rc);
+            } else {
+                spine_idx = rc;
+                side_leaves.push(lc);
+            }
+        }
+
+        // For non-skewed trees, expand some side branches up to exact_depth (still keeping a mix
+        // of short branches and full-depth branches to stress FlatArrayTree short-branch padding).
+        if !skewed {
+            let extra_splits = (exact_depth * 3).min(24);
+            let mut count = 0usize;
+            while count < extra_splits && !side_leaves.is_empty() {
+                let pos = (rng.next_u64() as usize) % side_leaves.len();
+                let cand = side_leaves.swap_remove(pos);
+                if temp[cand].depth < exact_depth {
+                    let (lc, rc) = split_node(&mut temp, cand, rng);
+                    if temp[lc].depth < exact_depth {
+                        side_leaves.push(lc);
+                        side_leaves.push(rc);
+                    }
+                    count += 1;
+                }
+            }
+        }
+
+        let mut next_leaf_id = 0u32;
+        let nodes: Vec<TreeNode> = temp
+            .iter()
+            .map(|tn| {
+                let d = tn.depth.min(usize::from(u8::MAX)) as u8;
+                if tn.is_leaf {
+                    let id = next_leaf_id;
+                    next_leaf_id += 1;
+                    TreeNode::leaf(tn.leaf_value, id, d)
+                } else {
+                    TreeNode::numerical_split(
+                        tn.feature,
+                        tn.threshold,
+                        tn.left as u32,
+                        tn.right as u32,
+                        tn.default_left,
+                        d,
+                    )
+                }
+            })
+            .collect();
+
+        let tree = FlatTree::try_new(n_features, &nodes, None, Vec::new()).unwrap();
+        assert_eq!(tree.max_depth(), exact_depth as u32);
+        tree
+    }
+
+    /// Builds a valid categorical + numerical tree splitting categorically on `cat_feat` (and
+    /// numerically on `(cat_feat + 1) % n_features`).
+    fn build_categorical_tree(
+        rng: &mut Xoshiro256PlusPlus,
+        n_features: usize,
+        cat_feat: u32,
+        default_left: bool,
+    ) -> FlatTree {
+        let num_feat = ((cat_feat as usize + 1) % n_features) as u32;
+        let w0 = (rng.next_u64() | 1u64) & !(1u64 << 63);
+        let w1 = (rng.next_u64() & 0xFFFF_FFFF) | 1u64;
+        let thresh = (rng.next_f64() - 0.5) * 2.0;
+        let v0 = (rng.next_f64() - 0.5) * 0.4;
+        let v1 = (rng.next_f64() - 0.5) * 0.4;
+        let v2 = (rng.next_f64() - 0.5) * 0.4;
+        let nodes = [
+            TreeNode::categorical_split(cat_feat, 0, 2, 1, 2, default_left, 0),
+            TreeNode::leaf(v0, 0, 1),
+            TreeNode::numerical_split(num_feat, thresh, 3, 4, !default_left, 1),
+            TreeNode::leaf(v1, 1, 2),
+            TreeNode::leaf(v2, 2, 2),
+        ];
+        FlatTree::try_new(n_features, &nodes, None, vec![w0, w1]).unwrap()
+    }
+
+    /// Generates an adversarial feature row-major matrix containing `0.0`, `-0.0`, subnormals,
+    /// `NaN`, extremes, and random finite values (no `±inf`).
+    fn generate_adversarial_features_f64(
+        rng: &mut Xoshiro256PlusPlus,
+        n_rows: usize,
+        n_cols: usize,
+    ) -> Vec<f64> {
+        let mut rm = Vec::with_capacity(n_rows * n_cols);
+        for _ in 0..(n_rows * n_cols) {
+            let val = match rng.next_u64() % 20 {
+                0..=7 => 0.0,
+                8 => -0.0,
+                9 => f64::NAN,
+                10 => f64::from_bits(1),
+                11 => -f64::from_bits(1),
+                12 => 1e-30,
+                _ => (rng.next_f64() - 0.5) * 6.0,
+            };
+            rm.push(val);
+        }
+        rm
+    }
+
+    // M6-T17
+    #[test]
+    fn m6_t17_flat_array_tree_stump_and_8x_deep_numerical_parity() {
+        let mut rng = Xoshiro256PlusPlus::from_seed(0x004D_3654_3137_u64);
+        const N_COLS: usize = 8;
+
+        // 1. Direct unit parity of FlatArrayTree<1..=6> (1x, 4x, 8x) vs scalar oracle across
+        //    both balanced and skewed short-branch trees, NaN, -0.0, subnormals, and +inf splits.
+        let direct_rows_data = generate_adversarial_features_f64(&mut rng, 16, N_COLS);
+        let row_slices: Vec<&[f64]> = (0..16)
+            .map(|r| &direct_rows_data[r * N_COLS..(r + 1) * N_COLS])
+            .collect();
+        let mut scratch = ArrayTreeScratch::new();
+        for depth in 1..=ARRAY_TREE_MAX_DEPTH {
+            for skewed in [false, true] {
+                let tree = build_exact_depth_numerical_tree(&mut rng, N_COLS, depth, skewed);
+                let nodes = tree.nodes();
+                scratch.load_from_flat_tree(nodes, depth);
+
+                let expected: Vec<f64> = row_slices
+                    .iter()
+                    .map(|&r| eval_tree_numerical_1(nodes, r))
+                    .collect();
+
+                for (r_idx, &row) in row_slices.iter().enumerate() {
+                    let got1 = match depth {
+                        1 => eval_array_tree_1_const::<1, _>(&scratch.tree, row),
+                        2 => eval_array_tree_1_const::<2, _>(&scratch.tree, row),
+                        3 => eval_array_tree_1_const::<3, _>(&scratch.tree, row),
+                        4 => eval_array_tree_1_const::<4, _>(&scratch.tree, row),
+                        5 => eval_array_tree_1_const::<5, _>(&scratch.tree, row),
+                        _ => eval_array_tree_1_const::<6, _>(&scratch.tree, row),
+                    };
+                    assert_eq!(
+                        got1.to_bits(),
+                        expected[r_idx].to_bits(),
+                        "FlatArrayTree 1x mismatch depth={depth} skewed={skewed} row={r_idx}"
+                    );
+                }
+
+                let rows4 = [row_slices[0], row_slices[1], row_slices[2], row_slices[3]];
+                let got4 = match depth {
+                    1 => eval_array_tree_4_const::<1, _>(&scratch.tree, rows4),
+                    2 => eval_array_tree_4_const::<2, _>(&scratch.tree, rows4),
+                    3 => eval_array_tree_4_const::<3, _>(&scratch.tree, rows4),
+                    4 => eval_array_tree_4_const::<4, _>(&scratch.tree, rows4),
+                    5 => eval_array_tree_4_const::<5, _>(&scratch.tree, rows4),
+                    _ => eval_array_tree_4_const::<6, _>(&scratch.tree, rows4),
+                };
+                for k in 0..4 {
+                    assert_eq!(got4[k].to_bits(), expected[k].to_bits());
+                }
+
+                let rows8 = [
+                    row_slices[0],
+                    row_slices[1],
+                    row_slices[2],
+                    row_slices[3],
+                    row_slices[4],
+                    row_slices[5],
+                    row_slices[6],
+                    row_slices[7],
+                ];
+                let got8 = match depth {
+                    1 => eval_array_tree_8_const::<1, _>(&scratch.tree, rows8),
+                    2 => eval_array_tree_8_const::<2, _>(&scratch.tree, rows8),
+                    3 => eval_array_tree_8_const::<3, _>(&scratch.tree, rows8),
+                    4 => eval_array_tree_8_const::<4, _>(&scratch.tree, rows8),
+                    5 => eval_array_tree_8_const::<5, _>(&scratch.tree, rows8),
+                    _ => eval_array_tree_8_const::<6, _>(&scratch.tree, rows8),
+                };
+                for k in 0..8 {
+                    assert_eq!(got8[k].to_bits(), expected[k].to_bits());
+                }
+            }
+        }
+
+        // 2. Direct unit parity of eval_tree_numerical_8 and eval_tree_numerical_4 on depths 0..=12.
+        for depth in 0..=12 {
+            for skewed in [false, true] {
+                let tree = build_exact_depth_numerical_tree(&mut rng, N_COLS, depth, skewed);
+                let nodes = tree.nodes();
+                let expected: Vec<f64> = row_slices[..8]
+                    .iter()
+                    .map(|&r| eval_tree_numerical_1(nodes, r))
+                    .collect();
+                let got8 = eval_tree_numerical_8(
+                    nodes,
+                    [
+                        row_slices[0],
+                        row_slices[1],
+                        row_slices[2],
+                        row_slices[3],
+                        row_slices[4],
+                        row_slices[5],
+                        row_slices[6],
+                        row_slices[7],
+                    ],
+                );
+                let got4 = eval_tree_numerical_4(
+                    nodes,
+                    [row_slices[0], row_slices[1], row_slices[2], row_slices[3]],
+                );
+                for k in 0..8 {
+                    assert_eq!(
+                        got8[k].to_bits(),
+                        expected[k].to_bits(),
+                        "eval_tree_numerical_8 mismatch depth={depth} skewed={skewed} k={k}"
+                    );
+                }
+                for k in 0..4 {
+                    assert_eq!(got4[k].to_bits(), expected[k].to_bits());
+                }
+            }
+        }
+
+        // 3. Build ensemble containing EVERY max_depth in 0..=12 (stumps, FlatArrayTree 1..=6,
+        //    and deep 7..=12 trees).
+        #[cfg(miri)]
+        let depths: &[usize] = &[0, 1, 2, 3, 4, 5, 6, 7, 10];
+        #[cfg(not(miri))]
+        let depths: &[usize] = &[
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0,
+            6, 8, 10, 3, 5, 1, 4, 2, 6, 7, 9, 12,
+        ];
+        let trees: Vec<FlatTree> = depths
+            .iter()
+            .enumerate()
+            .map(|(idx, &d)| build_exact_depth_numerical_tree(&mut rng, N_COLS, d, idx % 2 == 1))
+            .collect();
+
+        let pool1 = ThreadPool::new(1).unwrap();
+        let pool_mt = ThreadPool::new(if cfg!(miri) { 2 } else { 4 }).unwrap();
+
+        // Verify 0-row public view rejection and 0-row internal tile zero-panic invariants.
+        let ens_id =
+            TreeEnsemble::try_new(N_COLS, vec![-0.25], PostTransform::Identity, trees.clone())
+                .unwrap();
+        assert!(RowMajorView::<f64>::try_new(&[], 0, N_COLS).is_err());
+        let empty_src = RowMajorSource::<f64> {
+            data: &[],
+            n_rows: 0,
+            n_cols: N_COLS,
+        };
+        let mut empty_out: [f64; 0] = [];
+        ens_id
+            .eval_validated_matrix_into(&empty_src, false, &mut empty_out, &pool1, "zero_rows")
+            .unwrap();
+        eval_tile_scalar_numerical(
+            ens_id.trees(),
+            -0.25,
+            PostTransform::Identity,
+            false,
+            &empty_src,
+            0,
+            &mut empty_out,
+            &mut scratch,
+        );
+        eval_tile_multi_numerical(
+            ens_id.trees(),
+            &[0.1, 0.2, 0.3],
+            PostTransform::Softmax,
+            false,
+            &empty_src,
+            0,
+            &mut empty_out,
+            &mut scratch,
+        );
+        let empty_err = AtomicUsize::new(usize::MAX);
+        eval_tile_categorical(
+            ens_id.trees(),
+            &[0.1],
+            PostTransform::Identity,
+            false,
+            &empty_src,
+            0,
+            0,
+            &mut empty_out,
+            &empty_err,
+            &mut scratch,
+        );
+        assert_eq!(empty_err.load(Ordering::Relaxed), usize::MAX);
+
+        // 4. Unaligned row-count differential sweep across RowMajor/ColMajor/Csr (f32 & f64),
+        //    all PostTransforms, 1T & 4T, checking 0-ULP single == 1T == NT parity.
+        #[cfg(miri)]
+        let row_counts: &[usize] = &[1, 4, 9, 16, 33];
+        #[cfg(not(miri))]
+        let row_counts: &[usize] = &[1, 3, 4, 7, 8, 9, 15, 16, 17, 63, 64, 65, 131, 259];
+
+        let max_rows = *row_counts.last().unwrap();
+        let master_rm_f64 = generate_adversarial_features_f64(&mut rng, max_rows, N_COLS);
+        let master_rm_f32: Vec<f32> = master_rm_f64.iter().map(|&v| v as f32).collect();
+
+        // Scalar Identity, Sigmoid, Exp + Multi-output (K=3) Softmax.
+        let ens_sig =
+            TreeEnsemble::try_new(N_COLS, vec![0.125], PostTransform::Sigmoid, trees.clone())
+                .unwrap();
+        #[cfg(not(miri))]
+        let ens_exp =
+            TreeEnsemble::try_new(N_COLS, vec![-0.4], PostTransform::Exp, trees.clone()).unwrap();
+        let ens_soft = TreeEnsemble::try_new(
+            N_COLS,
+            vec![0.1, -0.2, 0.3],
+            PostTransform::Softmax,
+            trees.clone(),
+        )
+        .unwrap();
+
+        #[cfg(miri)]
+        let ensembles: [(&TreeEnsemble, bool, bool); 2] =
+            [(&ens_id, true, false), (&ens_soft, false, true)];
+        #[cfg(miri)]
+        let _ = &ens_sig;
+        #[cfg(not(miri))]
+        let ensembles: [(&TreeEnsemble, bool, bool); 6] = [
+            (&ens_id, true, false),
+            (&ens_id, false, false),
+            (&ens_sig, false, true),
+            (&ens_exp, false, true),
+            (&ens_soft, true, false),
+            (&ens_soft, false, true),
+        ];
+
+        for (ens, raw_margin, uses_exp) in ensembles {
+            let num_outputs = ens.num_outputs();
+            let mut single_ref_f64 = vec![0.0_f64; max_rows * num_outputs];
+            let mut single_ref_f32 = vec![0.0_f64; max_rows * num_outputs];
+            for r in 0..max_rows {
+                let out64 = &mut single_ref_f64[r * num_outputs..(r + 1) * num_outputs];
+                let out32 = &mut single_ref_f32[r * num_outputs..(r + 1) * num_outputs];
+                let r64 = &master_rm_f64[r * N_COLS..(r + 1) * N_COLS];
+                let r32 = &master_rm_f32[r * N_COLS..(r + 1) * N_COLS];
+                if raw_margin {
+                    ens.predict_row_raw_f64_into(r64, out64).unwrap();
+                    ens.predict_row_raw_f32_into(r32, out32).unwrap();
+                } else {
+                    ens.predict_row_f64_into(r64, out64).unwrap();
+                    ens.predict_row_f32_into(r32, out32).unwrap();
+                }
+            }
+
+            for &n_rows in row_counts {
+                let rm64 = &master_rm_f64[..n_rows * N_COLS];
+                let rm32 = &master_rm_f32[..n_rows * N_COLS];
+                #[cfg(not(miri))]
+                let cm64 = dense_to_col_major(rm64, n_rows, N_COLS);
+                let cm32 = dense_to_col_major(rm32, n_rows, N_COLS);
+                let (ip64, idx64, val64) = dense_to_csr(rm64, n_rows, N_COLS);
+                #[cfg(not(miri))]
+                let (ip32, idx32, val32) = dense_to_csr(rm32, n_rows, N_COLS);
+
+                let exp64 = &single_ref_f64[..n_rows * num_outputs];
+                let exp32 = &single_ref_f32[..n_rows * num_outputs];
+
+                for pool in [&pool1, &pool_mt] {
+                    #[cfg(miri)]
+                    let blocks: [(RowBlockView<'_>, &[f64], &str); 3] = [
+                        (
+                            RowBlockView::from(
+                                RowMajorView::try_new(rm64, n_rows, N_COLS).unwrap(),
+                            ),
+                            exp64,
+                            "rm64",
+                        ),
+                        (
+                            RowBlockView::from(
+                                ColMajorView::try_new(&cm32, n_rows, N_COLS).unwrap(),
+                            ),
+                            exp32,
+                            "cm32",
+                        ),
+                        (
+                            RowBlockView::from(
+                                CsrView::try_new(n_rows, N_COLS, &ip64, &idx64, &val64).unwrap(),
+                            ),
+                            exp64,
+                            "csr64",
+                        ),
+                    ];
+                    #[cfg(not(miri))]
+                    let blocks: [(RowBlockView<'_>, &[f64], &str); 6] = [
+                        (
+                            RowBlockView::from(
+                                RowMajorView::try_new(rm64, n_rows, N_COLS).unwrap(),
+                            ),
+                            exp64,
+                            "rm64",
+                        ),
+                        (
+                            RowBlockView::from(
+                                RowMajorView::try_new(rm32, n_rows, N_COLS).unwrap(),
+                            ),
+                            exp32,
+                            "rm32",
+                        ),
+                        (
+                            RowBlockView::from(
+                                ColMajorView::try_new(&cm64, n_rows, N_COLS).unwrap(),
+                            ),
+                            exp64,
+                            "cm64",
+                        ),
+                        (
+                            RowBlockView::from(
+                                ColMajorView::try_new(&cm32, n_rows, N_COLS).unwrap(),
+                            ),
+                            exp32,
+                            "cm32",
+                        ),
+                        (
+                            RowBlockView::from(
+                                CsrView::try_new(n_rows, N_COLS, &ip64, &idx64, &val64).unwrap(),
+                            ),
+                            exp64,
+                            "csr64",
+                        ),
+                        (
+                            RowBlockView::from(
+                                CsrView::try_new(n_rows, N_COLS, &ip32, &idx32, &val32).unwrap(),
+                            ),
+                            exp32,
+                            "csr32",
+                        ),
+                    ];
+
+                    let mut out = vec![0.0_f64; n_rows * num_outputs];
+                    for (block, expected, tag) in blocks {
+                        out.fill(f64::NAN);
+                        ens.predict_block_into(block, raw_margin, &mut out, pool)
+                            .unwrap();
+                        for (i, (&g, &e)) in out.iter().zip(expected).enumerate() {
+                            assert_pred_match(
+                                g,
+                                e,
+                                uses_exp,
+                                &format!(
+                                    "M6-T17 {tag} n_rows={n_rows} k={num_outputs} raw={raw_margin} t={} idx={i}",
+                                    pool.num_threads()
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // M6-T18
+    #[test]
+    fn m6_t18_col_major_stack_transpose_wide_direct_and_mixed_categorical_parity() {
+        let mut rng = Xoshiro256PlusPlus::from_seed(0x004D_3654_3138_u64);
+        let pool1 = ThreadPool::new(1).unwrap();
+        let pool_mt = ThreadPool::new(if cfg!(miri) { 2 } else { 4 }).unwrap();
+
+        // 1. ColMajor stack transpose (n_cols <= COL_MAJOR_TILE_MAX_COLS, testing odd-stride
+        //    multiples of 8 and exact boundary) vs wide direct ColMajor (n_cols > max), both
+        //    contiguous and row-sliced strided, f32 & f64, scalar & multi-output.
+        #[cfg(miri)]
+        let col_widths: &[usize] = &[1, 8, 16, 17];
+        #[cfg(not(miri))]
+        let col_widths: &[usize] = &[1, 3, 4, 7, 8, 20, 64, 65, 80];
+        #[cfg(miri)]
+        const CM_N_ROWS: usize = 21;
+        #[cfg(not(miri))]
+        const CM_N_ROWS: usize = 131;
+
+        for &n_cols in col_widths {
+            let trees = vec![
+                build_exact_depth_numerical_tree(&mut rng, n_cols, 0, false),
+                build_exact_depth_numerical_tree(&mut rng, n_cols, 3, true),
+                build_exact_depth_numerical_tree(&mut rng, n_cols, 6, false),
+                build_exact_depth_numerical_tree(&mut rng, n_cols, 8, true),
+                build_exact_depth_numerical_tree(&mut rng, n_cols, 1, false),
+                build_exact_depth_numerical_tree(&mut rng, n_cols, 5, true),
+            ];
+            let ens_scalar =
+                TreeEnsemble::try_new(n_cols, vec![0.25], PostTransform::Identity, trees.clone())
+                    .unwrap();
+            let ens_multi =
+                TreeEnsemble::try_new(n_cols, vec![-0.1, 0.2, 0.3], PostTransform::Softmax, trees)
+                    .unwrap();
+
+            let rm64 = generate_adversarial_features_f64(&mut rng, CM_N_ROWS, n_cols);
+            let rm32: Vec<f32> = rm64.iter().map(|&v| v as f32).collect();
+            let cm64 = dense_to_col_major(&rm64, CM_N_ROWS, n_cols);
+            let cm32 = dense_to_col_major(&rm32, CM_N_ROWS, n_cols);
+            let v_cm64 = ColMajorView::try_new(&cm64, CM_N_ROWS, n_cols).unwrap();
+            let v_cm32 = ColMajorView::try_new(&cm32, CM_N_ROWS, n_cols).unwrap();
+
+            let ref64_s: Vec<f64> = (0..CM_N_ROWS)
+                .map(|r| {
+                    ens_scalar
+                        .predict_row_f64(&rm64[r * n_cols..(r + 1) * n_cols])
+                        .unwrap()
+                })
+                .collect();
+            let ref32_s: Vec<f64> = (0..CM_N_ROWS)
+                .map(|r| {
+                    ens_scalar
+                        .predict_row_f32(&rm32[r * n_cols..(r + 1) * n_cols])
+                        .unwrap()
+                })
+                .collect();
+
+            let mut ref64_m = vec![0.0_f64; CM_N_ROWS * 3];
+            for r in 0..CM_N_ROWS {
+                ens_multi
+                    .predict_row_raw_f64_into(
+                        &rm64[r * n_cols..(r + 1) * n_cols],
+                        &mut ref64_m[r * 3..(r + 1) * 3],
+                    )
+                    .unwrap();
+            }
+
+            let sub_range = 3..(CM_N_ROWS - 2);
+            for pool in [&pool1, &pool_mt] {
+                let got64 = ens_scalar
+                    .predict_block(v_cm64.into(), false, pool)
+                    .unwrap();
+                let got32 = ens_scalar
+                    .predict_block(v_cm32.into(), false, pool)
+                    .unwrap();
+                for (r, (&g, &e)) in got64.iter().zip(&ref64_s).enumerate() {
+                    assert_eq!(g.to_bits(), e.to_bits(), "cm64 n_cols={n_cols} row={r}");
+                }
+                for (r, (&g, &e)) in got32.iter().zip(&ref32_s).enumerate() {
+                    assert_eq!(g.to_bits(), e.to_bits(), "cm32 n_cols={n_cols} row={r}");
+                }
+
+                // Strided ColMajorView (f64 & f32) + multi-output raw margin.
+                let got64_sub = ens_scalar
+                    .predict_block(
+                        v_cm64.slice_rows(sub_range.clone()).unwrap().into(),
+                        false,
+                        pool,
+                    )
+                    .unwrap();
+                let got32_sub = ens_scalar
+                    .predict_block(
+                        v_cm32.slice_rows(sub_range.clone()).unwrap().into(),
+                        false,
+                        pool,
+                    )
+                    .unwrap();
+                for (i, (&g, &e)) in got64_sub
+                    .iter()
+                    .zip(&ref64_s[sub_range.clone()])
+                    .enumerate()
+                {
+                    assert_eq!(
+                        g.to_bits(),
+                        e.to_bits(),
+                        "strided cm64 n_cols={n_cols} i={i}"
+                    );
+                }
+                for (i, (&g, &e)) in got32_sub
+                    .iter()
+                    .zip(&ref32_s[sub_range.clone()])
+                    .enumerate()
+                {
+                    assert_eq!(
+                        g.to_bits(),
+                        e.to_bits(),
+                        "strided cm32 n_cols={n_cols} i={i}"
+                    );
+                }
+
+                let got_m = ens_multi.predict_block(v_cm64.into(), true, pool).unwrap();
+                for (i, (&g, &e)) in got_m.iter().zip(&ref64_m).enumerate() {
+                    assert_eq!(g.to_bits(), e.to_bits(), "multi cm64 n_cols={n_cols} i={i}");
+                }
+            }
+        }
+
+        // 2. Mixed numerical + categorical ensembles (both scalar and multi-output K=3),
+        //    testing both transposed (n_cols <= max) and direct wide (n_cols > max) ColMajor,
+        //    plus RowMajor and CSR, AND earliest-row fractional-categorical error determinism
+        //    when a later row fails in an earlier tree and an earlier row fails in a later tree!
+        #[cfg(miri)]
+        let mixed_col_widths: &[usize] = &[6, 17];
+        #[cfg(not(miri))]
+        let mixed_col_widths: &[usize] = &[8, 70];
+        #[cfg(miri)]
+        const MIX_N_ROWS: usize = 21;
+        #[cfg(not(miri))]
+        const MIX_N_ROWS: usize = 131;
+
+        for &n_cols in mixed_col_widths {
+            // Interleave stumps, FlatArrayTree (depth 1..=6), deep numerical (depth 8), and
+            // two categorical trees splitting on features 0 and 2.
+            let mixed_trees = vec![
+                build_exact_depth_numerical_tree(&mut rng, n_cols, 0, false),
+                build_exact_depth_numerical_tree(&mut rng, n_cols, 4, true),
+                build_categorical_tree(&mut rng, n_cols, 0, false), // tree 2: cat feat 0
+                build_exact_depth_numerical_tree(&mut rng, n_cols, 6, false),
+                build_exact_depth_numerical_tree(&mut rng, n_cols, 8, true),
+                build_exact_depth_numerical_tree(&mut rng, n_cols, 2, false),
+                build_exact_depth_numerical_tree(&mut rng, n_cols, 5, true),
+                build_exact_depth_numerical_tree(&mut rng, n_cols, 0, false),
+                build_exact_depth_numerical_tree(&mut rng, n_cols, 7, false),
+                build_categorical_tree(&mut rng, n_cols, 2, true), // tree 9: cat feat 2
+                build_exact_depth_numerical_tree(&mut rng, n_cols, 3, false),
+                build_exact_depth_numerical_tree(&mut rng, n_cols, 6, true),
+            ];
+            let ens_mix_s = TreeEnsemble::try_new(
+                n_cols,
+                vec![-0.15],
+                PostTransform::Sigmoid,
+                mixed_trees.clone(),
+            )
+            .unwrap();
+            let ens_mix_m = TreeEnsemble::try_new(
+                n_cols,
+                vec![0.2, -0.3, 0.1],
+                PostTransform::Softmax,
+                mixed_trees,
+            )
+            .unwrap();
+
+            // Build valid feature matrix where categorical columns 0 and 2 hold valid integers
+            // (including -0.0, 0.0, 64.0, 127.0, OOB 200.0, negative -2.0, and NaN).
+            let mut rm64 = generate_adversarial_features_f64(&mut rng, MIX_N_ROWS, n_cols);
+            let cat_pool = [-2.0, -0.0, 0.0, 1.0, 5.0, 63.0, 64.0, 95.0, 200.0, f64::NAN];
+            for r in 0..MIX_N_ROWS {
+                rm64[r * n_cols] = cat_pool[(rng.next_u64() as usize) % cat_pool.len()];
+                rm64[r * n_cols + 2] = cat_pool[(rng.next_u64() as usize) % cat_pool.len()];
+            }
+            let rm32: Vec<f32> = rm64.iter().map(|&v| v as f32).collect();
+            let cm64 = dense_to_col_major(&rm64, MIX_N_ROWS, n_cols);
+            let cm32 = dense_to_col_major(&rm32, MIX_N_ROWS, n_cols);
+            let (ip64, idx64, val64) = dense_to_csr(&rm64, MIX_N_ROWS, n_cols);
+
+            let ref64_s_raw: Vec<f64> = (0..MIX_N_ROWS)
+                .map(|r| {
+                    ens_mix_s
+                        .predict_row_raw_f64(&rm64[r * n_cols..(r + 1) * n_cols])
+                        .unwrap()
+                })
+                .collect();
+            let ref64_s_prob: Vec<f64> = (0..MIX_N_ROWS)
+                .map(|r| {
+                    ens_mix_s
+                        .predict_row_f64(&rm64[r * n_cols..(r + 1) * n_cols])
+                        .unwrap()
+                })
+                .collect();
+            let ref32_s_raw: Vec<f64> = (0..MIX_N_ROWS)
+                .map(|r| {
+                    ens_mix_s
+                        .predict_row_raw_f32(&rm32[r * n_cols..(r + 1) * n_cols])
+                        .unwrap()
+                })
+                .collect();
+            let mut ref64_m_prob = vec![0.0_f64; MIX_N_ROWS * 3];
+            for r in 0..MIX_N_ROWS {
+                ens_mix_m
+                    .predict_row_f64_into(
+                        &rm64[r * n_cols..(r + 1) * n_cols],
+                        &mut ref64_m_prob[r * 3..(r + 1) * 3],
+                    )
+                    .unwrap();
+            }
+
+            let v_rm64 = RowMajorView::try_new(&rm64, MIX_N_ROWS, n_cols).unwrap();
+            let v_cm64 = ColMajorView::try_new(&cm64, MIX_N_ROWS, n_cols).unwrap();
+            let v_cm32 = ColMajorView::try_new(&cm32, MIX_N_ROWS, n_cols).unwrap();
+            let v_csr64 = CsrView::try_new(MIX_N_ROWS, n_cols, &ip64, &idx64, &val64).unwrap();
+
+            for pool in [&pool1, &pool_mt] {
+                for (block, tag) in [
+                    (RowBlockView::from(v_rm64), "rm64"),
+                    (RowBlockView::from(v_cm64), "cm64"),
+                    (RowBlockView::from(v_csr64), "csr64"),
+                ] {
+                    let got_raw = ens_mix_s.predict_block(block, true, pool).unwrap();
+                    let got_prob = ens_mix_s.predict_block(block, false, pool).unwrap();
+                    let got_m = ens_mix_m.predict_block(block, false, pool).unwrap();
+                    for (r, (&g, &e)) in got_raw.iter().zip(&ref64_s_raw).enumerate() {
+                        assert_eq!(
+                            g.to_bits(),
+                            e.to_bits(),
+                            "mix raw {tag} n_cols={n_cols} r={r}"
+                        );
+                    }
+                    for (r, (&g, &e)) in got_prob.iter().zip(&ref64_s_prob).enumerate() {
+                        assert_pred_match(
+                            g,
+                            e,
+                            true,
+                            &format!("mix prob {tag} n_cols={n_cols} r={r}"),
+                        );
+                    }
+                    for (i, (&g, &e)) in got_m.iter().zip(&ref64_m_prob).enumerate() {
+                        assert_pred_match(
+                            g,
+                            e,
+                            true,
+                            &format!("mix multi {tag} n_cols={n_cols} i={i}"),
+                        );
+                    }
+                }
+                let got_cm32 = ens_mix_s.predict_block(v_cm32.into(), true, pool).unwrap();
+                for (r, (&g, &e)) in got_cm32.iter().zip(&ref32_s_raw).enumerate() {
+                    assert_eq!(g.to_bits(), e.to_bits(), "mix cm32 n_cols={n_cols} r={r}");
+                }
+            }
+
+            // Adversarial cross-tree earliest-row categorical error:
+            // - Row `later_row` fails EARLIER in tree 2 (cat feat 0 = 1.5).
+            // - Row `earlier_row` succeeds in tree 2, then fails LATER in tree 9 (cat feat 2 = 2.75).
+            // Both reside in the SAME row tile on 1T and may span tiles/threads on MT; every layout
+            // and thread count MUST report `earlier_row` (cat feature 2, value 2.75)!
+            let earlier_row = 5usize;
+            let later_row = 12usize;
+            let mut bad_rm = rm64.clone();
+            bad_rm[later_row * n_cols] = 1.5;
+            bad_rm[earlier_row * n_cols + 2] = 2.75;
+            let bad_cm = dense_to_col_major(&bad_rm, MIX_N_ROWS, n_cols);
+            let (bip, bidx, bval) = dense_to_csr(&bad_rm, MIX_N_ROWS, n_cols);
+
+            let bv_rm = RowMajorView::try_new(&bad_rm, MIX_N_ROWS, n_cols).unwrap();
+            let bv_cm = ColMajorView::try_new(&bad_cm, MIX_N_ROWS, n_cols).unwrap();
+            let bv_csr = CsrView::try_new(MIX_N_ROWS, n_cols, &bip, &bidx, &bval).unwrap();
+
+            let expected_err = ens_mix_s
+                .predict_block(bv_rm.into(), false, &pool1)
+                .unwrap_err();
+            assert!(
+                matches!(
+                    expected_err,
+                    ArborError::InvalidData { ref reason, .. }
+                        if reason.contains(&format!("row {earlier_row}"))
+                            && reason.contains("feature 2")
+                ),
+                "expected earliest categorical error at row {earlier_row} feature 2, got {expected_err:?}"
+            );
+
+            for pool in [&pool1, &pool_mt] {
+                for block in [
+                    RowBlockView::from(bv_rm),
+                    RowBlockView::from(bv_cm),
+                    RowBlockView::from(bv_csr),
+                ] {
+                    let err = ens_mix_s.predict_block(block, false, pool).unwrap_err();
+                    assert_eq!(err, expected_err);
+                }
+            }
+
+            // Earliest-cell ±inf rejection on ColMajor (both transposed and wide direct, contiguous
+            // & strided, f32 & f64) leaving `out` untouched.
+            let mut inf_rm64 = rm64.clone();
+            let inf_early_row = 7usize;
+            let inf_early_col = 1usize;
+            inf_rm64[inf_early_row * n_cols + inf_early_col] = f64::INFINITY;
+            inf_rm64[inf_early_row * n_cols + (n_cols - 1)] = f64::NEG_INFINITY;
+            inf_rm64[(MIX_N_ROWS - 1) * n_cols] = f64::NEG_INFINITY;
+            let inf_rm32: Vec<f32> = inf_rm64.iter().map(|&v| v as f32).collect();
+            let inf_cm64 = dense_to_col_major(&inf_rm64, MIX_N_ROWS, n_cols);
+            let inf_cm32 = dense_to_col_major(&inf_rm32, MIX_N_ROWS, n_cols);
+            let iv_cm64 = ColMajorView::try_new(&inf_cm64, MIX_N_ROWS, n_cols).unwrap();
+            let iv_cm32 = ColMajorView::try_new(&inf_cm32, MIX_N_ROWS, n_cols).unwrap();
+            let expected_inf_idx = inf_early_row * n_cols + inf_early_col;
+
+            for pool in [&pool1, &pool_mt] {
+                for block in [RowBlockView::from(iv_cm64), RowBlockView::from(iv_cm32)] {
+                    let mut out = vec![77.0_f64; MIX_N_ROWS];
+                    let err = ens_mix_s
+                        .predict_block_into(block, false, &mut out, pool)
+                        .unwrap_err();
+                    assert!(matches!(
+                        err,
+                        ArborError::InvalidFloat { index, value, .. }
+                            if index == expected_inf_idx && value == f64::INFINITY
+                    ));
+                    assert!(out.iter().all(|&x| x == 77.0_f64));
+                }
+
+                // Strided ColMajor slice starting at row 2.
+                let slice_start = 2usize;
+                let expected_sliced_inf = (inf_early_row - slice_start) * n_cols + inf_early_col;
+                let mut out_sub = vec![88.0_f64; MIX_N_ROWS - slice_start];
+                let err_sub = ens_mix_s
+                    .predict_block_into(
+                        iv_cm64.slice_rows(slice_start..MIX_N_ROWS).unwrap().into(),
+                        false,
+                        &mut out_sub,
+                        pool,
+                    )
+                    .unwrap_err();
+                assert!(matches!(
+                    err_sub,
+                    ArborError::InvalidFloat { index, value, .. }
+                        if index == expected_sliced_inf && value == f64::INFINITY
+                ));
+                assert!(out_sub.iter().all(|&x| x == 88.0_f64));
             }
         }
     }
