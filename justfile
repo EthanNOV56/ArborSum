@@ -67,5 +67,9 @@ bench-generate *args:
 bench-oracle *args:
     cargo run --release -p arborsum-bench -- oracle-compare {{args}}
 
+# Run Milestone M1 parallel, cache-padding, and scratch-arena micro-benchmarks (pass CLI flags, e.g. `--suite all --smoke`)
+bench-m1 *args:
+    cargo run --release -p arborsum-bench -- bench-m1 {{args}}
+
 # Run full local CI verification sequentially
 ci: fmt-check clippy test doc deny

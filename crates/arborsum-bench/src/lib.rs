@@ -9,12 +9,15 @@
 //!   `pearson_r`, exact tie-averaged midrank `spearman_rho`) and ground-truth evaluation metrics.
 //! - [`perf`]: Wall-clock timing, peak RSS capture, `taskset` CPU pinning outside `perf stat`,
 //!   and Linux hybrid-PMU `perf stat -x, --no-scale` CSV parsing.
+//! - [`m1_bench`]: Milestone M1 parallel barrier, leaf-histogram, false-sharing, and
+//!   scratch-arena micro-benchmarks (`arborsum-bench bench-m1`).
 //! - [`oracle`]: OSS-clean binary discovery and aligned LightGBM + `xgb_oracle` benchmarking.
 //! - [`report`]: Structured `serde_json` and GitHub-Flavored Markdown report rendering.
 
 #![forbid(unsafe_code)]
 
 pub mod csv_io;
+pub mod m1_bench;
 pub mod oracle;
 pub mod parity;
 pub mod perf;

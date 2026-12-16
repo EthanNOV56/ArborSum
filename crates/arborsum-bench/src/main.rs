@@ -5,12 +5,15 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use arborsum_bench::m1_bench::{
+    LeafSchedule, M1BenchConfig, M1Suite, render_m1_bench_markdown, run_m1_bench,
+};
 use arborsum_bench::oracle::{OracleCompareConfig, run_oracle_compare};
 use arborsum_bench::report::{
     render_generate_markdown, render_oracle_compare_markdown, run_generate, write_json_file,
     write_text_file,
 };
-use arborsum_core::{Result, WorkloadKind, WorkloadScale};
+use arborsum_core::{DEFAULT_SPIN_ITERS, Result, WorkloadKind, WorkloadScale};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 #[derive(Debug, Parser)]
@@ -30,6 +33,9 @@ enum Command {
     Generate(GenerateArgs),
     /// Run aligned LightGBM and XGBoost (`xgb_oracle`) differential benchmarks over shared splits.
     OracleCompare(OracleCompareArgs),
+    /// Run Milestone M1 parallel barrier, leaf-histogram, false-sharing, and scratch-arena micro-benchmarks.
+    #[command(name = "bench-m1")]
+    BenchM1(BenchM1Args),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -181,6 +187,89 @@ struct OracleCompareArgs {
     md_out: Option<PathBuf>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum M1SuiteArg {
+    /// Run all five Milestone M1 micro-benchmarks.
+    #[value(name = "all")]
+    All,
+    /// Empty fork-join barrier latency.
+    #[value(name = "empty-barrier")]
+    EmptyBarrier,
+    /// Small leaf (64 features x 256 rows) histogram construction.
+    #[value(name = "small-leaf")]
+    SmallLeaf,
+    /// Medium leaf (64 features x 4,096 rows) histogram construction.
+    #[value(name = "med-leaf")]
+    MedLeaf,
+    /// Unpadded vs 128B cache-padded atomic counter contention.
+    #[value(name = "false-sharing")]
+    FalseSharing,
+    /// Fresh per-iteration heap Vecs vs TrainingScratchArena reuse.
+    #[value(name = "arena-reuse")]
+    ArenaReuse,
+}
+
+impl From<M1SuiteArg> for M1Suite {
+    fn from(value: M1SuiteArg) -> Self {
+        match value {
+            M1SuiteArg::All => Self::All,
+            M1SuiteArg::EmptyBarrier => Self::EmptyBarrier,
+            M1SuiteArg::SmallLeaf => Self::SmallLeaf,
+            M1SuiteArg::MedLeaf => Self::MedLeaf,
+            M1SuiteArg::FalseSharing => Self::FalseSharing,
+            M1SuiteArg::ArenaReuse => Self::ArenaReuse,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum LeafScheduleArg {
+    /// Benchmark both static and dynamic schedules.
+    #[value(name = "both")]
+    Both,
+    /// Benchmark balanced static feature scheduling only.
+    #[value(name = "static")]
+    Static,
+    /// Benchmark dynamic work-claiming feature scheduling only.
+    #[value(name = "dynamic")]
+    Dynamic,
+}
+
+impl From<LeafScheduleArg> for LeafSchedule {
+    fn from(value: LeafScheduleArg) -> Self {
+        match value {
+            LeafScheduleArg::Both => Self::Both,
+            LeafScheduleArg::Static => Self::Static,
+            LeafScheduleArg::Dynamic => Self::Dynamic,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct BenchM1Args {
+    /// Micro-benchmark suite selector.
+    #[arg(long, value_enum, default_value_t = M1SuiteArg::All)]
+    suite: M1SuiteArg,
+    /// Scheduling policy for leaf-histogram benchmarks (`small-leaf`, `med-leaf`).
+    #[arg(long, value_enum, default_value_t = LeafScheduleArg::Both)]
+    schedule: LeafScheduleArg,
+    /// Explicit thread count (omitted auto-detects L3-coherent cores via `CpuTopology::detect()`).
+    #[arg(long)]
+    threads: Option<usize>,
+    /// Busy-wait spin iterations before OS condition-variable parking.
+    #[arg(long, default_value_t = DEFAULT_SPIN_ITERS)]
+    spin_iters: u32,
+    /// Run fast smoke iteration counts (< 50 ms) for CI and verification.
+    #[arg(long, default_value_t = false)]
+    smoke: bool,
+    /// Optional path to write structured JSON report.
+    #[arg(long)]
+    json_out: Option<PathBuf>,
+    /// Optional path to write GitHub-Flavored Markdown report.
+    #[arg(long)]
+    md_out: Option<PathBuf>,
+}
+
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Generate(args) => {
@@ -226,6 +315,25 @@ fn run(cli: Cli) -> Result<()> {
             };
             let report = run_oracle_compare(&cfg)?;
             let md = render_oracle_compare_markdown(&report);
+            print!("{md}");
+            if let Some(md_path) = &args.md_out {
+                write_text_file(&md, md_path)?;
+            }
+            if let Some(json_path) = &args.json_out {
+                write_json_file(&report, json_path)?;
+            }
+            Ok(())
+        }
+        Command::BenchM1(args) => {
+            let cfg = M1BenchConfig {
+                suite: args.suite.into(),
+                schedule: args.schedule.into(),
+                threads: args.threads,
+                spin_iters: args.spin_iters,
+                smoke: args.smoke,
+            };
+            let report = run_m1_bench(&cfg)?;
+            let md = render_m1_bench_markdown(&report);
             print!("{md}");
             if let Some(md_path) = &args.md_out {
                 write_text_file(&md, md_path)?;

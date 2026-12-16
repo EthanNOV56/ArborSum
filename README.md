@@ -41,6 +41,7 @@ just deny          # Audit dependencies, licenses, and advisories via cargo-deny
 just bench-build   # Build optimized release arborsum-bench binary
 just bench-generate --workload all --scale smoke
 just bench-oracle --workload all --scale smoke --threads 4
+just bench-m1 --suite all --smoke --threads 4
 just ci            # Run fmt-check, clippy, test, doc, and deny sequentially
 ```
 

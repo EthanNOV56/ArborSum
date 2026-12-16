@@ -5,10 +5,15 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use arborsum_bench::csv_io::{
     parse_dataset_csv, parse_predictions, write_dataset_csv, write_dataset_csv_file,
+};
+use arborsum_bench::m1_bench::{
+    LeafSchedule, M1_MED_LEAF_ROWS, M1_SMALL_LEAF_ROWS, M1BenchConfig, M1BenchReport, M1Suite,
+    compute_leaf_reference_checksum, render_m1_bench_markdown, run_m1_bench,
 };
 use arborsum_bench::oracle::{
     DEFAULT_LIGHTGBM_EXE, DEFAULT_XGBOOST_EXE, ENV_LIGHTGBM_BIN, ENV_XGBOOST_BIN, GroundTruthEval,
@@ -28,7 +33,8 @@ use arborsum_bench::report::{
     write_text_file,
 };
 use arborsum_core::{
-    ArborError, FeatureKind, SyntheticDataset, SyntheticSpec, WorkloadKind, WorkloadScale,
+    ArborError, DEFAULT_SPIN_ITERS, FeatureKind, MAX_POOL_THREADS, SyntheticDataset, SyntheticSpec,
+    WorkloadKind, WorkloadScale,
 };
 
 static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1125,4 +1131,350 @@ fn perf_probe_classification_rejects_not_supported_and_not_counted_cycles() {
     let blocked = "Access to performance monitoring and observability operations is limited.\n";
     let res4 = classify_perf_probe_output(false, "exit status: 255", blocked, Some(4), vec![]);
     assert_eq!(res4, PerfAvailability::BlockedByParanoid { level: 4 });
+}
+
+#[test]
+fn m1_bench_cli_parses_all_options_and_emits_json_and_markdown() {
+    let tmp = TempDirGuard::new("m1_cli");
+    let json_path = tmp.path().join("reports/m1.json");
+    let md_path = tmp.path().join("reports/m1.md");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_arborsum-bench"))
+        .args([
+            "bench-m1",
+            "--suite",
+            "all",
+            "--schedule",
+            "both",
+            "--threads",
+            "2",
+            "--spin-iters",
+            "64",
+            "--smoke",
+            "--json-out",
+        ])
+        .arg(&json_path)
+        .arg("--md-out")
+        .arg(&md_path)
+        .output()
+        .expect("execute arborsum-bench bench-m1");
+
+    assert!(
+        output.status.success(),
+        "bench-m1 CLI failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("valid utf8 stdout");
+    assert!(stdout.contains("# ArborSum M1 Micro-Benchmark Report"));
+    assert!(stdout.contains("`empty_barrier`"));
+    assert!(stdout.contains("`small_leaf_64x256`"));
+    assert!(stdout.contains("`med_leaf_64x4096`"));
+    assert!(stdout.contains("`false_sharing`"));
+    assert!(stdout.contains("`arena_reuse`"));
+
+    let md_file = fs::read_to_string(&md_path).expect("read markdown output");
+    assert_eq!(md_file, stdout);
+
+    let json_text = fs::read_to_string(&json_path).expect("read json output");
+    let report: M1BenchReport = serde_json::from_str(&json_text).expect("parse bench-m1 json");
+    assert_eq!(report.suite, "all");
+    assert_eq!(report.schedule, "both");
+    assert_eq!(report.requested_threads, Some(2));
+    assert_eq!(report.effective_threads, 2);
+    assert_eq!(report.spin_iters, 64);
+    assert!(report.smoke);
+    assert_eq!(report.entries.len(), 9);
+    assert_eq!(report.ratios.len(), 4);
+}
+
+#[test]
+fn m1_bench_cli_rejects_zero_threads_and_excessive_threads_cleanly() {
+    let output = Command::new(env!("CARGO_BIN_EXE_arborsum-bench"))
+        .args([
+            "bench-m1",
+            "--suite",
+            "empty-barrier",
+            "--smoke",
+            "--threads",
+            "0",
+        ])
+        .output()
+        .expect("execute arborsum-bench bench-m1 --threads 0");
+
+    assert!(!output.status.success(), "--threads 0 must fail cleanly");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("arborsum-bench error") && stderr.contains("num_threads"),
+        "unexpected stderr: {stderr}"
+    );
+
+    let err_zero = run_m1_bench(&M1BenchConfig {
+        suite: M1Suite::EmptyBarrier,
+        threads: Some(0),
+        smoke: true,
+        ..M1BenchConfig::default()
+    })
+    .expect_err("threads=Some(0) must return InvalidConfig");
+    assert!(matches!(
+        err_zero,
+        ArborError::InvalidConfig {
+            field: "num_threads",
+            ..
+        }
+    ));
+
+    let err_too_many = run_m1_bench(&M1BenchConfig {
+        suite: M1Suite::EmptyBarrier,
+        threads: Some(MAX_POOL_THREADS + 1),
+        smoke: true,
+        ..M1BenchConfig::default()
+    })
+    .expect_err("threads > MAX_POOL_THREADS must return InvalidConfig");
+    assert!(matches!(
+        err_too_many,
+        ArborError::InvalidConfig {
+            field: "num_threads",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn m1_bench_smoke_full_suite_auto_topology_reports_all_five_benchmarks() {
+    let cfg = M1BenchConfig {
+        suite: M1Suite::All,
+        schedule: LeafSchedule::Both,
+        threads: None,
+        spin_iters: DEFAULT_SPIN_ITERS,
+        smoke: true,
+    };
+    let report = run_m1_bench(&cfg).expect("full smoke suite");
+
+    assert_eq!(report.requested_threads, None);
+    assert_eq!(
+        report.effective_threads,
+        report.topology.default_num_threads
+    );
+    assert!(report.effective_threads >= 1);
+    assert!(!report.topology.online_cpus.is_empty());
+    assert!(!report.topology.allowed_cpus.is_empty());
+    assert_eq!(report.entries.len(), 9);
+    assert_eq!(report.ratios.len(), 4);
+
+    for entry in &report.entries {
+        assert!(entry.stats.min_ns.is_finite() && entry.stats.min_ns >= 0.0);
+        assert!(entry.stats.median_ns.is_finite() && entry.stats.median_ns >= entry.stats.min_ns);
+        assert!(entry.stats.p95_ns.is_finite() && entry.stats.p95_ns <= entry.stats.max_ns);
+        assert!(entry.stats.p99_ns.is_finite() && entry.stats.p99_ns <= entry.stats.max_ns);
+        assert!(entry.stats.mean_ns.is_finite() && entry.stats.mean_ns >= 0.0);
+        assert!(entry.stats.total_ms.is_finite() && entry.stats.total_ms >= 0.0);
+        assert_eq!(entry.checksum_hex, format!("0x{:016x}", entry.checksum_u64));
+    }
+
+    let unpadded = report
+        .entries
+        .iter()
+        .find(|e| e.benchmark == "false_sharing" && e.variant == "unpadded")
+        .expect("unpadded entry");
+    let padded = report
+        .entries
+        .iter()
+        .find(|e| e.benchmark == "false_sharing" && e.variant == "cache_padded_128b")
+        .expect("padded entry");
+    assert_eq!(unpadded.checksum_u64, padded.checksum_u64);
+
+    let heap = report
+        .entries
+        .iter()
+        .find(|e| e.benchmark == "arena_reuse" && e.variant == "per_iter_heap_vec")
+        .expect("heap_vec entry");
+    let arena = report
+        .entries
+        .iter()
+        .find(|e| e.benchmark == "arena_reuse" && e.variant == "scratch_arena_reuse")
+        .expect("arena_reuse entry");
+    assert_eq!(heap.checksum_u64, arena.checksum_u64);
+
+    for ratio in &report.ratios {
+        assert!(ratio.median_speedup_ratio.is_finite() && ratio.median_speedup_ratio >= 0.0);
+        assert!(ratio.mean_speedup_ratio.is_finite() && ratio.mean_speedup_ratio >= 0.0);
+    }
+}
+
+#[test]
+fn m1_bench_leaf_static_dynamic_and_sequential_reference_exact_parity() {
+    let small_ref = compute_leaf_reference_checksum(M1_SMALL_LEAF_ROWS, 20)
+        .expect("small-leaf sequential reference checksum");
+    let med_ref = compute_leaf_reference_checksum(M1_MED_LEAF_ROWS, 10)
+        .expect("med-leaf sequential reference checksum");
+
+    for threads in [1usize, 3, 4] {
+        let small_report = run_m1_bench(&M1BenchConfig {
+            suite: M1Suite::SmallLeaf,
+            schedule: LeafSchedule::Both,
+            threads: Some(threads),
+            spin_iters: DEFAULT_SPIN_ITERS,
+            smoke: true,
+        })
+        .expect("small-leaf run");
+        assert_eq!(small_report.entries.len(), 2);
+        let st = &small_report.entries[0];
+        let dy = &small_report.entries[1];
+        assert_eq!(st.variant, "static");
+        assert_eq!(dy.variant, "dynamic");
+        assert_eq!(st.checksum_u64, small_ref);
+        assert_eq!(dy.checksum_u64, small_ref);
+        assert_eq!(st.max_ref_error, Some(0.0));
+        assert_eq!(dy.max_ref_error, Some(0.0));
+
+        let med_report = run_m1_bench(&M1BenchConfig {
+            suite: M1Suite::MedLeaf,
+            schedule: LeafSchedule::Both,
+            threads: Some(threads),
+            spin_iters: DEFAULT_SPIN_ITERS,
+            smoke: true,
+        })
+        .expect("med-leaf run");
+        assert_eq!(med_report.entries.len(), 2);
+        let mst = &med_report.entries[0];
+        let mdy = &med_report.entries[1];
+        assert_eq!(mst.variant, "static");
+        assert_eq!(mdy.variant, "dynamic");
+        assert_eq!(mst.checksum_u64, med_ref);
+        assert_eq!(mdy.checksum_u64, med_ref);
+        assert_eq!(mst.max_ref_error, Some(0.0));
+        assert_eq!(mdy.max_ref_error, Some(0.0));
+    }
+}
+
+#[test]
+fn m1_bench_suite_and_schedule_filters_run_exact_subsets() {
+    let st_only = run_m1_bench(&M1BenchConfig {
+        suite: M1Suite::SmallLeaf,
+        schedule: LeafSchedule::Static,
+        threads: Some(2),
+        spin_iters: 64,
+        smoke: true,
+    })
+    .expect("small-leaf static only");
+    assert_eq!(st_only.entries.len(), 1);
+    assert_eq!(st_only.entries[0].benchmark, "small_leaf_64x256");
+    assert_eq!(st_only.entries[0].variant, "static");
+    assert!(st_only.ratios.is_empty());
+
+    let dy_only = run_m1_bench(&M1BenchConfig {
+        suite: M1Suite::MedLeaf,
+        schedule: LeafSchedule::Dynamic,
+        threads: Some(2),
+        spin_iters: 64,
+        smoke: true,
+    })
+    .expect("med-leaf dynamic only");
+    assert_eq!(dy_only.entries.len(), 1);
+    assert_eq!(dy_only.entries[0].benchmark, "med_leaf_64x4096");
+    assert_eq!(dy_only.entries[0].variant, "dynamic");
+    assert!(dy_only.ratios.is_empty());
+
+    let barrier_only = run_m1_bench(&M1BenchConfig {
+        suite: M1Suite::EmptyBarrier,
+        schedule: LeafSchedule::Both,
+        threads: Some(2),
+        spin_iters: 64,
+        smoke: true,
+    })
+    .expect("empty-barrier only");
+    assert_eq!(barrier_only.entries.len(), 1);
+    assert_eq!(barrier_only.entries[0].benchmark, "empty_barrier");
+    assert_eq!(barrier_only.entries[0].batch_size, 10);
+    assert!(barrier_only.ratios.is_empty());
+
+    let fs_only = run_m1_bench(&M1BenchConfig {
+        suite: M1Suite::FalseSharing,
+        schedule: LeafSchedule::Both,
+        threads: Some(2),
+        spin_iters: 64,
+        smoke: true,
+    })
+    .expect("false-sharing only");
+    assert_eq!(fs_only.entries.len(), 2);
+    assert_eq!(fs_only.ratios.len(), 1);
+    assert_eq!(fs_only.ratios[0].benchmark, "false_sharing");
+
+    let arena_only = run_m1_bench(&M1BenchConfig {
+        suite: M1Suite::ArenaReuse,
+        schedule: LeafSchedule::Both,
+        threads: Some(2),
+        spin_iters: 64,
+        smoke: true,
+    })
+    .expect("arena-reuse only");
+    assert_eq!(arena_only.entries.len(), 2);
+    assert_eq!(arena_only.ratios.len(), 1);
+    assert_eq!(arena_only.ratios[0].benchmark, "arena_reuse");
+}
+
+#[test]
+fn m1_bench_json_and_markdown_report_roundtrip() {
+    let tmp = TempDirGuard::new("m1_roundtrip");
+    let json_path = tmp.path().join("m1_report.json");
+    let md_path = tmp.path().join("m1_report.md");
+
+    let report = run_m1_bench(&M1BenchConfig {
+        suite: M1Suite::All,
+        schedule: LeafSchedule::Both,
+        threads: Some(3),
+        spin_iters: 128,
+        smoke: true,
+    })
+    .expect("m1 smoke run");
+
+    write_json_file(&report, &json_path).expect("write m1 json");
+    let md = render_m1_bench_markdown(&report);
+    write_text_file(&md, &md_path).expect("write m1 markdown");
+
+    let loaded: M1BenchReport =
+        serde_json::from_str(&fs::read_to_string(&json_path).expect("read json"))
+            .expect("deserialize m1 json");
+    assert_eq!(loaded.arborsum_version, report.arborsum_version);
+    assert_eq!(loaded.suite, report.suite);
+    assert_eq!(loaded.schedule, report.schedule);
+    assert_eq!(loaded.requested_threads, report.requested_threads);
+    assert_eq!(loaded.effective_threads, report.effective_threads);
+    assert_eq!(loaded.spin_iters, report.spin_iters);
+    assert_eq!(loaded.smoke, report.smoke);
+    assert_eq!(loaded.topology, report.topology);
+    assert_eq!(loaded.entries.len(), report.entries.len());
+    assert_eq!(loaded.ratios.len(), report.ratios.len());
+    for (a, b) in loaded.entries.iter().zip(report.entries.iter()) {
+        assert_eq!(a.benchmark, b.benchmark);
+        assert_eq!(a.variant, b.variant);
+        assert_eq!(a.checksum_u64, b.checksum_u64);
+        assert_eq!(a.checksum_hex, b.checksum_hex);
+        assert_eq!(a.max_ref_error, b.max_ref_error);
+        assert!((a.stats.median_ns - b.stats.median_ns).abs() < 1e-12);
+        assert!((a.stats.p95_ns - b.stats.p95_ns).abs() < 1e-12);
+        assert!((a.stats.mean_ns - b.stats.mean_ns).abs() < 1e-12);
+    }
+
+    let md_back = fs::read_to_string(&md_path).expect("read markdown");
+    assert!(md_back.contains("## Micro-Benchmark Latencies"));
+    assert!(md_back.contains("## Speedup & Schedule Ratios"));
+    assert!(md_back.contains("- **CPU Topology:**"));
+    assert!(md_back.contains("`per_iter_heap_vec`"));
+    assert!(md_back.contains("`scratch_arena_reuse`"));
+}
+
+#[test]
+fn m1_bench_spin_zero_passive_mode_completes_cleanly() {
+    let report = run_m1_bench(&M1BenchConfig {
+        suite: M1Suite::All,
+        schedule: LeafSchedule::Both,
+        threads: Some(3),
+        spin_iters: 0,
+        smoke: true,
+    })
+    .expect("spin_iters=0 smoke run");
+    assert_eq!(report.spin_iters, 0);
+    assert_eq!(report.effective_threads, 3);
+    assert_eq!(report.entries.len(), 9);
 }
