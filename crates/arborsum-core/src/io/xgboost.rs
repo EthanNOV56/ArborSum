@@ -781,9 +781,30 @@ fn build_flat_tree_from_xgb(
     FlatTree::try_new(n_features, &nodes, None, cat_bitsets)
 }
 
-fn convert_threshold_to_xgb_f32(node: &TreeNode, tree_idx: usize, node_idx: usize) -> Result<f32> {
+fn convert_threshold_to_xgb_f32(
+    node: &TreeNode,
+    tree_idx: usize,
+    node_idx: usize,
+) -> Result<(f32, bool)> {
     let tau = node.threshold();
     let max_f32_as_f64 = f64::from(f32::MAX);
+
+    // Pure `{all finite} vs {NaN}` isolation split (`threshold == +inf`):
+    // In IEEE-754 `f32`, NO finite value satisfies `x < -f32::MAX` (`-f32::MAX` is the
+    // minimum finite `f32`), so swapping `(left, right)`, inverting `default_left`, and
+    // emitting `split_condition = -f32::MAX` preserves routing bit-for-bit across all
+    // `4,278,190,078` finite `f32` values and `NaN` without emitting non-JSON `Infinity`.
+    if tau.is_infinite() && tau.is_sign_positive() {
+        if node.is_zero_as_missing() && !node.default_left() {
+            return Err(ArborError::InvalidData {
+                context: CTX_EXPORT,
+                reason: format!(
+                    "tree {tree_idx} node {node_idx} uses FLAG_ZERO_AS_MISSING with threshold +inf and default_left=false, which is unsupported by XGBoost JSON"
+                ),
+            });
+        }
+        return Ok((-f32::MAX, true));
+    }
 
     let cond_f32 = if node.is_strict_lt() {
         if tau > max_f32_as_f64 {
@@ -854,7 +875,7 @@ fn convert_threshold_to_xgb_f32(node: &TreeNode, tree_idx: usize, node_idx: usiz
         }
     }
 
-    Ok(if cond_f32 == 0.0 { 0.0_f32 } else { cond_f32 })
+    Ok((if cond_f32 == 0.0 { 0.0_f32 } else { cond_f32 }, false))
 }
 
 fn extract_bitset_categories(words: &[u64], complement: bool) -> Vec<i32> {
@@ -1035,10 +1056,17 @@ fn write_xgb_tree_json(out: &mut String, tree_idx: usize, tree: &FlatTree) -> Re
                 default_left[idx] = xgb_dft_left;
                 split_conditions[idx] = 0.0_f32;
             } else {
-                left_children[idx] = lc as i32;
-                right_children[idx] = rc as i32;
-                default_left[idx] = u8::from(node.default_left());
-                split_conditions[idx] = convert_threshold_to_xgb_f32(node, tree_idx, idx)?;
+                let (cond_f32, swap_children) = convert_threshold_to_xgb_f32(node, tree_idx, idx)?;
+                if swap_children {
+                    left_children[idx] = rc as i32;
+                    right_children[idx] = lc as i32;
+                    default_left[idx] = u8::from(!node.default_left());
+                } else {
+                    left_children[idx] = lc as i32;
+                    right_children[idx] = rc as i32;
+                    default_left[idx] = u8::from(node.default_left());
+                }
+                split_conditions[idx] = cond_f32;
             }
         }
     }

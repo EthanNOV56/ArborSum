@@ -1509,8 +1509,8 @@ mod tests {
             TreeEnsemble::from_xgboost_json(&strict_ens.to_xgboost_json().unwrap()).unwrap();
         assert_eq!(re_strict.trees()[0].nodes()[0].threshold(), 1.5);
 
-        // Reject tau >= f64::from(f32::MAX) and +inf on `<=` export.
-        for bad_tau in [f64::from(f32::MAX), f64::MAX, f64::INFINITY] {
+        // Reject finite tau >= f64::from(f32::MAX) on `<=` export.
+        for bad_tau in [f64::from(f32::MAX), f64::MAX] {
             let t = FlatTree::try_new(
                 1,
                 &[
@@ -1528,6 +1528,64 @@ mod tests {
                 Err(ArborError::InvalidData { .. })
             ));
         }
+
+        // Pure `{all finite} vs {NaN}` isolation (`+inf` threshold) exports losslessly via
+        // child-swap + `split_condition = -f32::MAX` across every finite `f32` and `NaN`.
+        for dft_left in [false, true] {
+            let t = FlatTree::try_new(
+                1,
+                &[
+                    TreeNode::numerical_split(0, f64::INFINITY, 1, 2, dft_left, 0),
+                    TreeNode::leaf(-3.5, 0, 1),
+                    TreeNode::leaf(7.25, 1, 1),
+                ],
+                None,
+                Vec::new(),
+            )
+            .unwrap();
+            let orig =
+                TreeEnsemble::try_new(1, vec![0.0], PostTransform::Identity, vec![t]).unwrap();
+            let xgb_json = orig.to_xgboost_json().unwrap();
+            let roundtrip = TreeEnsemble::from_xgboost_json(&xgb_json).unwrap();
+            for probe in [
+                -f32::MAX,
+                (-f32::MAX).next_up(),
+                -1.0_f32,
+                -0.0_f32,
+                0.0_f32,
+                1.0_f32,
+                f32::MAX.next_down(),
+                f32::MAX,
+                f32::NAN,
+            ] {
+                let x = f64::from(probe);
+                assert_eq!(
+                    eval_reference_raw(&orig, &[x], true).unwrap()[0].to_bits(),
+                    eval_reference_raw(&roundtrip, &[x], true).unwrap()[0].to_bits(),
+                    "pure missing-isolation mismatch for dft_left={dft_left}, probe={probe:?}"
+                );
+            }
+        }
+
+        // Reject `+inf` with FLAG_ZERO_AS_MISSING and default_left=false (0.0 vs non-zero conflict).
+        let zm_inf_conflict = FlatTree::try_new(
+            1,
+            &[
+                TreeNode::numerical_split_with_flags(0, f64::INFINITY, 1, 2, false, false, true, 0),
+                TreeNode::leaf(0.0, 0, 1),
+                TreeNode::leaf(1.0, 1, 1),
+            ],
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        let zm_inf_ens =
+            TreeEnsemble::try_new(1, vec![0.0], PostTransform::Identity, vec![zm_inf_conflict])
+                .unwrap();
+        assert!(matches!(
+            zm_inf_ens.to_xgboost_json(),
+            Err(ArborError::InvalidData { .. })
+        ));
 
         // Reject FLAG_ZERO_AS_MISSING when zero-band conflicts with `< cond_f32`.
         let zm_conflict = FlatTree::try_new(
