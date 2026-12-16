@@ -15,6 +15,7 @@
 #![deny(unsafe_code)]
 
 pub mod arena;
+pub mod binning;
 pub mod config;
 pub mod dataset;
 pub mod error;

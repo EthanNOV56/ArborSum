@@ -1,0 +1,2312 @@
+//! Deterministic, adaptive sparse-safe Algorithm R reservoir sampler for quantile binning.
+
+#![deny(unsafe_code)]
+
+use std::collections::BTreeSet;
+use std::sync::Mutex;
+
+use crate::binning::mapper::{
+    BinMapper, BinMappers, CategoricalSampleStats, GlobalCatCoverage, NumericalSampleStats,
+    validate_categorical_training_value, validate_feature_kind,
+};
+use crate::binning::math::canonicalize_f64;
+use crate::config::BinningConfig;
+use crate::error::{ArborError, Result};
+use crate::parallel::ThreadPool;
+use crate::rng::Xoshiro256PlusPlus;
+use crate::types::FeatureKind;
+
+/// Maximum dense reservoir cell count (`4,194,304` `f64`s = `32 MiB`) before switching
+/// automatically to the sparse row reservoir layout.
+pub const MAX_DENSE_RESERVOIR_CELLS: usize = 4_194_304;
+
+/// Domain-separation stream ID passed to [`Xoshiro256PlusPlus::fork_stream`] so reservoir
+/// row selection never correlates with raw `from_seed(seed)` streams used elsewhere.
+const RESERVOIR_STREAM_ID: u64 = 0x5245_5345_5256_4F49;
+
+/// Maximum categorical cardinality tracked with a compact bitset (`<= 512 B` per column).
+const SMALL_CAT_BITSET_LIMIT: u32 = 4_096;
+
+/// Minimum element count in a block before dispatching parallel validation across [`ThreadPool`].
+#[cfg(not(miri))]
+const PARALLEL_CELL_THRESHOLD: usize = 8_192;
+
+/// Reduced threshold under Miri so parallel validation and fill paths execute quickly in the
+/// interpreter.
+#[cfg(miri)]
+const PARALLEL_CELL_THRESHOLD: usize = 64;
+
+/// Private sealed trait abstracting lossless widening of `f32` and `f64` block slices.
+trait SampleFloat: Copy + Sync {
+    fn to_f64(self) -> f64;
+}
+
+impl SampleFloat for f32 {
+    #[inline]
+    fn to_f64(self) -> f64 {
+        f64::from(self)
+    }
+}
+
+impl SampleFloat for f64 {
+    #[inline]
+    fn to_f64(self) -> f64 {
+        self
+    }
+}
+
+type IndexedError = (usize, usize, ArborError);
+
+#[inline]
+fn merge_earliest_error(best: &mut Option<IndexedError>, candidate: Option<IndexedError>) {
+    if let Some(cand) = candidate {
+        let replace = match best {
+            None => true,
+            Some((br, bc, _)) => (cand.0, cand.1) < (*br, *bc),
+        };
+        if replace {
+            *best = Some(cand);
+        }
+    }
+}
+
+/// Deterministic tracker of positive (`> 0`) distinct categories observed across all streamed rows.
+///
+/// Category `0` is tracked separately via `global_zero_counts` so dense and CSR streams record
+/// identical tracker state without ever scanning omitted CSR zeros.
+#[derive(Clone, Debug)]
+enum GlobalCatTracker {
+    None,
+    Bitset {
+        words: Vec<u64>,
+    },
+    CappedSet {
+        cats: BTreeSet<u32>,
+        max_tracked: usize,
+        overflowed: bool,
+    },
+}
+
+impl GlobalCatTracker {
+    fn new(kind: FeatureKind, max_bin: u16) -> Self {
+        match kind {
+            FeatureKind::Numerical => Self::None,
+            FeatureKind::Categorical { cardinality } => {
+                if cardinality <= SMALL_CAT_BITSET_LIMIT {
+                    let num_words = (cardinality as usize).div_ceil(64);
+                    Self::Bitset {
+                        words: vec![0u64; num_words],
+                    }
+                } else {
+                    Self::CappedSet {
+                        cats: BTreeSet::new(),
+                        max_tracked: usize::from(max_bin),
+                        overflowed: false,
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn mark_positive(&mut self, cat: u32) {
+        debug_assert!(cat > 0);
+        match self {
+            Self::None => {}
+            Self::Bitset { words } => {
+                let word = (cat >> 6) as usize;
+                let bit = cat & 63;
+                if let Some(slot) = words.get_mut(word) {
+                    *slot |= 1u64 << bit;
+                }
+            }
+            Self::CappedSet {
+                cats,
+                max_tracked,
+                overflowed,
+            } => {
+                if !*overflowed {
+                    cats.insert(cat);
+                    if cats.len() > *max_tracked {
+                        *overflowed = true;
+                        cats.clear();
+                    }
+                }
+            }
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        match (self, other) {
+            (Self::None, Self::None) => {}
+            (Self::Bitset { words }, Self::Bitset { words: other_words }) => {
+                for (dst, &src) in words.iter_mut().zip(other_words.iter()) {
+                    *dst |= src;
+                }
+            }
+            (
+                Self::CappedSet {
+                    cats,
+                    max_tracked,
+                    overflowed,
+                },
+                Self::CappedSet {
+                    cats: other_cats,
+                    overflowed: other_overflowed,
+                    ..
+                },
+            ) => {
+                if *overflowed {
+                    return;
+                }
+                if *other_overflowed {
+                    *overflowed = true;
+                    cats.clear();
+                    return;
+                }
+                for &c in other_cats {
+                    cats.insert(c);
+                    if cats.len() > *max_tracked {
+                        *overflowed = true;
+                        cats.clear();
+                        break;
+                    }
+                }
+            }
+            _ => {
+                debug_assert!(false, "mismatched GlobalCatTracker variants");
+            }
+        }
+    }
+
+    fn coverage(&self, global_zero_count: usize) -> GlobalCatCoverage {
+        match self {
+            Self::None => GlobalCatCoverage::Complete,
+            Self::Bitset { words } => {
+                let pos_distinct: usize = words.iter().map(|w| w.count_ones() as usize).sum();
+                GlobalCatCoverage::ExactCount(pos_distinct + usize::from(global_zero_count > 0))
+            }
+            Self::CappedSet {
+                cats, overflowed, ..
+            } => {
+                if *overflowed {
+                    GlobalCatCoverage::Overflowed
+                } else {
+                    GlobalCatCoverage::ExactCount(cats.len() + usize::from(global_zero_count > 0))
+                }
+            }
+        }
+    }
+}
+
+/// Adaptive storage backend for sampled reservoir rows.
+#[derive(Clone, Debug)]
+enum ReservoirStorage {
+    /// Column-major dense storage (`n_features` columns, each of length `sampled_rows <= K`).
+    DenseCol { cols: Vec<Vec<f64>> },
+    /// Sparse row-major storage (`sampled_rows <= K` slots storing strictly ascending
+    /// `(col_idx, canonical_f64)` pairs with exact `0.0` entries omitted).
+    SparseRow { slots: Vec<Vec<(u32, f64)>> },
+}
+
+type ChunkSlot<'a, T> = Mutex<Option<(usize, &'a mut [T])>>;
+
+/// Safe parallel mutable-slice chunk executor backed by [`ThreadPool::broadcast`].
+fn parallel_for_each_mut_chunk<T: Send, F>(pool: &ThreadPool, slice: &mut [T], f: F)
+where
+    F: Fn(usize, &mut [T]) + Sync,
+{
+    if slice.is_empty() {
+        return;
+    }
+    let n_threads = pool.num_threads().min(slice.len());
+    if n_threads <= 1 {
+        f(0, slice);
+        return;
+    }
+    let base_size = slice.len() / n_threads;
+    let remainder = slice.len() % n_threads;
+    let mut chunks: Vec<ChunkSlot<'_, T>> = Vec::with_capacity(n_threads);
+    let mut rest = slice;
+    let mut offset = 0usize;
+    for tid in 0..n_threads {
+        let len = base_size + usize::from(tid < remainder);
+        let (head, tail) = rest.split_at_mut(len);
+        chunks.push(Mutex::new(Some((offset, head))));
+        offset += len;
+        rest = tail;
+    }
+    pool.broadcast(|tid, _| {
+        if let Some(slot) = chunks.get(tid) {
+            let taken = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some((start, chunk)) = taken {
+                f(start, chunk);
+            }
+        }
+    });
+}
+
+/// Deduplicates `(slot, local_row)` hits generated in ascending `local_row` order so each
+/// overwritten slot appears at most once with its final surviving `local_row`, sorted by `slot`.
+fn deduplicate_slot_hits(hits: &mut Vec<(usize, usize)>, has_possible_overwrites: bool) {
+    if !has_possible_overwrites || hits.len() <= 1 {
+        return;
+    }
+    hits.sort_unstable();
+    let mut write = 0usize;
+    for read in 0..hits.len() {
+        if read + 1 < hits.len() && hits[read].0 == hits[read + 1].0 {
+            continue;
+        }
+        hits[write] = hits[read];
+        write += 1;
+    }
+    hits.truncate(write);
+}
+
+/// Per-column fitting payload extracted from the completed reservoir.
+enum ColFitInput {
+    DenseCol {
+        values: Vec<f64>,
+    },
+    SparseNumerical {
+        non_zero: Vec<f64>,
+        sampled_nan: usize,
+    },
+    SparseCategorical {
+        non_zero_cats: Vec<u32>,
+        sampled_missing: usize,
+    },
+}
+
+/// Adaptive sparse-safe, bit-exact deterministic Algorithm R reservoir sampler.
+///
+/// Guarantees three simultaneous invariances when producing [`BinMappers`]:
+/// 1. **Thread-count invariance (`1T == NT`)**: Row selection depends strictly on global row
+///    index and `seed`; parallel validation and per-column fitting write disjoint slots.
+/// 2. **Chunk-size invariance**: Streaming `N` rows in arbitrary chunk sizes executes identical
+///    [`Xoshiro256PlusPlus`] state transitions and produces bit-identical [`BinMappers`].
+/// 3. **Format invariance (`RowMajor == ColMajor == Csr`)**: Explicit and omitted `0.0` / `-0.0`
+///    entries yield identical sampled multisets and global missing/zero counts.
+#[derive(Clone, Debug)]
+pub struct ReservoirSampler {
+    feature_kinds: Vec<FeatureKind>,
+    config: BinningConfig,
+    rng: Xoshiro256PlusPlus,
+    max_sample_rows: usize,
+    total_rows: usize,
+    sampled_rows: usize,
+    global_missing_counts: Vec<usize>,
+    global_zero_counts: Vec<usize>,
+    global_cat_trackers: Vec<GlobalCatTracker>,
+    storage: ReservoirStorage,
+}
+
+impl ReservoirSampler {
+    /// Creates a new [`ReservoirSampler`] for `feature_kinds`, validated `config`, and `seed`.
+    ///
+    /// Automatically selects the sparse row reservoir whenever
+    /// `config.subsample_for_bin * feature_kinds.len() > MAX_DENSE_RESERVOIR_CELLS` (32 MiB).
+    pub fn try_new(
+        feature_kinds: Vec<FeatureKind>,
+        config: BinningConfig,
+        seed: u64,
+    ) -> Result<Self> {
+        config.validate()?;
+        if feature_kinds.is_empty() {
+            return Err(ArborError::InvalidData {
+                context: "ReservoirSampler::try_new",
+                reason: "feature_kinds must contain at least 1 feature".to_string(),
+            });
+        }
+        if feature_kinds.len() > u32::MAX as usize {
+            return Err(ArborError::InvalidData {
+                context: "ReservoirSampler::try_new",
+                reason: format!(
+                    "feature count {} exceeds u32::MAX ({})",
+                    feature_kinds.len(),
+                    u32::MAX
+                ),
+            });
+        }
+        for &kind in &feature_kinds {
+            validate_feature_kind(kind)?;
+        }
+
+        let n_features = feature_kinds.len();
+        let max_sample_rows = config.subsample_for_bin;
+        let use_dense = max_sample_rows
+            .checked_mul(n_features)
+            .is_some_and(|cells| cells <= MAX_DENSE_RESERVOIR_CELLS);
+
+        let storage = if use_dense {
+            ReservoirStorage::DenseCol {
+                cols: (0..n_features).map(|_| Vec::new()).collect(),
+            }
+        } else {
+            ReservoirStorage::SparseRow { slots: Vec::new() }
+        };
+
+        let global_cat_trackers = feature_kinds
+            .iter()
+            .map(|&kind| GlobalCatTracker::new(kind, config.max_bin))
+            .collect();
+
+        let rng = Xoshiro256PlusPlus::from_seed(seed).fork_stream(RESERVOIR_STREAM_ID);
+
+        Ok(Self {
+            feature_kinds,
+            config,
+            rng,
+            max_sample_rows,
+            total_rows: 0,
+            sampled_rows: 0,
+            global_missing_counts: vec![0usize; n_features],
+            global_zero_counts: vec![0usize; n_features],
+            global_cat_trackers,
+            storage,
+        })
+    }
+
+    /// Number of features tracked by this sampler.
+    #[inline]
+    pub fn n_features(&self) -> usize {
+        self.feature_kinds.len()
+    }
+
+    /// Total number of rows validated and ingested across all pushed blocks.
+    #[inline]
+    pub fn total_rows(&self) -> usize {
+        self.total_rows
+    }
+
+    /// Number of rows currently retained in the reservoir (`min(total_rows, max_sample_rows)`).
+    #[inline]
+    pub fn sampled_rows(&self) -> usize {
+        self.sampled_rows
+    }
+
+    /// Configured reservoir capacity (`config.subsample_for_bin`).
+    #[inline]
+    pub fn max_sample_rows(&self) -> usize {
+        self.max_sample_rows
+    }
+
+    /// Logical feature kinds for all columns.
+    #[inline]
+    pub fn feature_kinds(&self) -> &[FeatureKind] {
+        &self.feature_kinds
+    }
+
+    /// Binning configuration used to fit final [`BinMappers`].
+    #[inline]
+    pub fn config(&self) -> &BinningConfig {
+        &self.config
+    }
+
+    /// Exact full-stream missing counts per feature (`NaN` for numerical; `NaN` or `< 0` integer
+    /// for categorical) across all `total_rows`.
+    #[inline]
+    pub fn global_missing_counts(&self) -> &[usize] {
+        &self.global_missing_counts
+    }
+
+    /// Exact full-stream canonical `0.0` counts per feature across all `total_rows`.
+    #[inline]
+    pub fn global_zero_counts(&self) -> &[usize] {
+        &self.global_zero_counts
+    }
+
+    /// Returns `true` when the sampler is currently backed by the sparse row reservoir.
+    #[inline]
+    pub fn is_sparse_storage(&self) -> bool {
+        matches!(self.storage, ReservoirStorage::SparseRow { .. })
+    }
+
+    /// Validates and ingests a row-major `f32` block (`data[row * n_cols + col]`).
+    pub fn push_row_major_f32(
+        &mut self,
+        data: &[f32],
+        n_rows: usize,
+        n_cols: usize,
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        self.push_row_major(data, n_rows, n_cols, pool)
+    }
+
+    /// Validates and ingests a row-major `f64` block (`data[row * n_cols + col]`).
+    pub fn push_row_major_f64(
+        &mut self,
+        data: &[f64],
+        n_rows: usize,
+        n_cols: usize,
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        self.push_row_major(data, n_rows, n_cols, pool)
+    }
+
+    /// Validates and ingests a column-major `f32` block (`data[col * n_rows + row]`).
+    pub fn push_col_major_f32(
+        &mut self,
+        data: &[f32],
+        n_rows: usize,
+        n_cols: usize,
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        self.push_col_major_contiguous(data, n_rows, n_cols, pool)
+    }
+
+    /// Validates and ingests a column-major `f64` block (`data[col * n_rows + row]`).
+    pub fn push_col_major_f64(
+        &mut self,
+        data: &[f64],
+        n_rows: usize,
+        n_cols: usize,
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        self.push_col_major_contiguous(data, n_rows, n_cols, pool)
+    }
+
+    /// Validates and ingests a strided column-major `f32` row sub-block where column `c`
+    /// occupies `data[c * col_stride + row_offset .. c * col_stride + row_offset + n_rows]`.
+    pub fn push_col_major_strided_f32(
+        &mut self,
+        data: &[f32],
+        n_rows: usize,
+        n_cols: usize,
+        col_stride: usize,
+        row_offset: usize,
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        self.push_col_major_strided(data, n_rows, n_cols, col_stride, row_offset, pool)
+    }
+
+    /// Validates and ingests a strided column-major `f64` row sub-block where column `c`
+    /// occupies `data[c * col_stride + row_offset .. c * col_stride + row_offset + n_rows]`.
+    pub fn push_col_major_strided_f64(
+        &mut self,
+        data: &[f64],
+        n_rows: usize,
+        n_cols: usize,
+        col_stride: usize,
+        row_offset: usize,
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        self.push_col_major_strided(data, n_rows, n_cols, col_stride, row_offset, pool)
+    }
+
+    /// Validates and ingests a CSR `f32` block (supports non-zero `indptr[0]` base offset for
+    /// zero-copy sliced CSR views).
+    pub fn push_csr_f32(
+        &mut self,
+        n_rows: usize,
+        n_cols: usize,
+        indptr: &[usize],
+        indices: &[u32],
+        values: &[f32],
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        self.push_csr(n_rows, n_cols, indptr, indices, values, pool)
+    }
+
+    /// Validates and ingests a CSR `f64` block (supports non-zero `indptr[0]` base offset for
+    /// zero-copy sliced CSR views).
+    pub fn push_csr_f64(
+        &mut self,
+        n_rows: usize,
+        n_cols: usize,
+        indptr: &[usize],
+        indices: &[u32],
+        values: &[f64],
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        self.push_csr(n_rows, n_cols, indptr, indices, values, pool)
+    }
+
+    /// Fits all per-feature [`BinMapper`]s in parallel across `pool` from the completed reservoir.
+    pub fn finish(self, pool: &ThreadPool) -> Result<BinMappers> {
+        if self.total_rows == 0 {
+            return Err(ArborError::InvalidData {
+                context: "ReservoirSampler::finish",
+                reason: "cannot fit BinMappers on 0 ingested rows".to_string(),
+            });
+        }
+
+        let n_features = self.feature_kinds.len();
+        let total_rows = self.total_rows;
+        let sampled_rows = self.sampled_rows;
+        let feature_kinds = self.feature_kinds;
+        let config = self.config;
+        let global_missing = self.global_missing_counts;
+        let global_zero = self.global_zero_counts;
+        let global_trackers = self.global_cat_trackers;
+
+        let inputs: Vec<ColFitInput> = match self.storage {
+            ReservoirStorage::DenseCol { cols } => cols
+                .into_iter()
+                .map(|values| ColFitInput::DenseCol { values })
+                .collect(),
+            ReservoirStorage::SparseRow { slots } => {
+                let mut missing_counts = vec![0usize; n_features];
+                let mut nz_counts = vec![0usize; n_features];
+                for row in &slots {
+                    for &(col_u32, v) in row {
+                        let c = col_u32 as usize;
+                        match feature_kinds[c] {
+                            FeatureKind::Numerical => {
+                                if v.is_nan() {
+                                    missing_counts[c] += 1;
+                                } else {
+                                    nz_counts[c] += 1;
+                                }
+                            }
+                            FeatureKind::Categorical { .. } => {
+                                if v.is_nan() || v < 0.0 {
+                                    missing_counts[c] += 1;
+                                } else {
+                                    nz_counts[c] += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let mut buckets: Vec<ColFitInput> = (0..n_features)
+                    .map(|c| match feature_kinds[c] {
+                        FeatureKind::Numerical => ColFitInput::SparseNumerical {
+                            non_zero: Vec::with_capacity(nz_counts[c]),
+                            sampled_nan: missing_counts[c],
+                        },
+                        FeatureKind::Categorical { .. } => ColFitInput::SparseCategorical {
+                            non_zero_cats: Vec::with_capacity(nz_counts[c]),
+                            sampled_missing: missing_counts[c],
+                        },
+                    })
+                    .collect();
+
+                for row in slots {
+                    for (col_u32, v) in row {
+                        let c = col_u32 as usize;
+                        match &mut buckets[c] {
+                            ColFitInput::SparseNumerical { non_zero, .. } => {
+                                if !v.is_nan() {
+                                    non_zero.push(v);
+                                }
+                            }
+                            ColFitInput::SparseCategorical { non_zero_cats, .. } => {
+                                if !v.is_nan() && v > 0.0 {
+                                    non_zero_cats.push(v as u32);
+                                }
+                            }
+                            ColFitInput::DenseCol { .. } => {}
+                        }
+                    }
+                }
+                buckets
+            }
+        };
+
+        let input_slots: Vec<Mutex<Option<ColFitInput>>> = inputs
+            .into_iter()
+            .map(|inp| Mutex::new(Some(inp)))
+            .collect();
+        let output_slots: Vec<Mutex<Option<Result<BinMapper>>>> =
+            (0..n_features).map(|_| Mutex::new(None)).collect();
+
+        let fit_ctx = ColumnFitContext {
+            total_rows,
+            sampled_rows,
+            config: &config,
+        };
+        pool.for_each_dynamic(n_features, 1, |_, range| {
+            for c in range {
+                let Some(input) = input_slots[c]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                else {
+                    continue;
+                };
+                let res = fit_single_column(
+                    feature_kinds[c],
+                    input,
+                    global_missing[c],
+                    global_zero[c],
+                    &global_trackers[c],
+                    &fit_ctx,
+                );
+                *output_slots[c].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+            }
+        });
+
+        let mut mappers = Vec::with_capacity(n_features);
+        for (c, slot) in output_slots.into_iter().enumerate() {
+            let res = slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .ok_or_else(|| ArborError::InvalidData {
+                    context: "ReservoirSampler::finish",
+                    reason: format!("missing fitted mapper output for feature {c}"),
+                })?;
+            mappers.push(res?);
+        }
+
+        BinMappers::try_new(mappers)
+    }
+
+    fn validate_block_dims(
+        &self,
+        n_rows: usize,
+        n_cols: usize,
+        context: &'static str,
+    ) -> Result<()> {
+        if n_cols != self.n_features() {
+            return Err(ArborError::ShapeMismatch {
+                context,
+                expected: self.n_features(),
+                actual: n_cols,
+            });
+        }
+        if n_rows == 0 {
+            return Err(ArborError::InvalidData {
+                context,
+                reason: "block must contain at least 1 row".to_string(),
+            });
+        }
+        let next_total =
+            self.total_rows
+                .checked_add(n_rows)
+                .ok_or_else(|| ArborError::InvalidData {
+                    context,
+                    reason: "total row count overflow".to_string(),
+                })?;
+        if next_total > u32::MAX as usize {
+            return Err(ArborError::InvalidData {
+                context,
+                reason: format!(
+                    "total row count {next_total} exceeds u32::MAX ({})",
+                    u32::MAX
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    fn select_block_hits(&mut self, n_rows: usize) -> (Vec<(usize, usize)>, usize) {
+        let prev_total = self.total_rows;
+        let k = self.max_sample_rows;
+        let mut hits = Vec::new();
+        for r in 0..n_rows {
+            let global_row = prev_total + r;
+            if global_row < k {
+                hits.push((global_row, r));
+            } else {
+                let slot = self.rng.next_usize_below(global_row + 1);
+                if slot < k {
+                    hits.push((slot, r));
+                }
+            }
+        }
+        let has_overwrites = prev_total + n_rows > k;
+        deduplicate_slot_hits(&mut hits, has_overwrites);
+        let new_sampled = (prev_total + n_rows).min(k);
+        (hits, new_sampled)
+    }
+
+    fn ensure_sparse_storage(&mut self) {
+        if let ReservoirStorage::DenseCol { cols } = &mut self.storage {
+            let sampled_rows = self.sampled_rows;
+            let n_features = self.feature_kinds.len();
+            let mut slots: Vec<Vec<(u32, f64)>> = (0..sampled_rows).map(|_| Vec::new()).collect();
+            for (c, col_vals) in cols.iter().enumerate().take(n_features) {
+                let col_u32 = c as u32;
+                for (slot_idx, &v) in col_vals.iter().enumerate().take(sampled_rows) {
+                    if v.is_nan() || v != 0.0 {
+                        slots[slot_idx].push((col_u32, v));
+                    }
+                }
+            }
+            self.storage = ReservoirStorage::SparseRow { slots };
+        }
+    }
+
+    fn push_row_major<T: SampleFloat>(
+        &mut self,
+        data: &[T],
+        n_rows: usize,
+        n_cols: usize,
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        const CTX: &str = "ReservoirSampler::push_row_major";
+        self.validate_block_dims(n_rows, n_cols, CTX)?;
+        let expected_len = n_rows
+            .checked_mul(n_cols)
+            .ok_or_else(|| ArborError::InvalidData {
+                context: CTX,
+                reason: "row-major matrix dimensions overflow usize".to_string(),
+            })?;
+        if data.len() != expected_len {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: expected_len,
+                actual: data.len(),
+            });
+        }
+
+        let prev_total = self.total_rows;
+        let run_parallel = pool.num_threads() > 1 && expected_len >= PARALLEL_CELL_THRESHOLD;
+
+        if !run_parallel {
+            // Read-only validation pass first for strong error atomicity (zero allocations).
+            for r in 0..n_rows {
+                let row_slice = &data[r * n_cols..(r + 1) * n_cols];
+                let global_row = prev_total + r;
+                for (c, &raw) in row_slice.iter().enumerate() {
+                    validate_cell(raw.to_f64(), self.feature_kinds[c], CTX, global_row)?;
+                }
+            }
+            // Infallible stats accumulation.
+            for r in 0..n_rows {
+                let row_slice = &data[r * n_cols..(r + 1) * n_cols];
+                for (c, &raw) in row_slice.iter().enumerate() {
+                    accumulate_validated_dense_cell(
+                        raw.to_f64(),
+                        self.feature_kinds[c],
+                        &mut self.global_missing_counts[c],
+                        &mut self.global_zero_counts[c],
+                        &mut self.global_cat_trackers[c],
+                    );
+                }
+            }
+        } else {
+            let n_parts = pool.num_threads().min(n_rows);
+            let mut partials: Vec<BlockStats> = (0..n_parts)
+                .map(|_| BlockStats::new(&self.feature_kinds, self.config.max_bin))
+                .collect();
+            let base_rows = n_rows / n_parts;
+            let rem_rows = n_rows % n_parts;
+            let feature_kinds = &self.feature_kinds;
+
+            parallel_for_each_mut_chunk(pool, &mut partials, |part_idx, chunk| {
+                for (off, stats) in chunk.iter_mut().enumerate() {
+                    let p = part_idx + off;
+                    let start_r = p * base_rows + p.min(rem_rows);
+                    let len_r = base_rows + usize::from(p < rem_rows);
+                    'rows: for r in start_r..(start_r + len_r) {
+                        let row_slice = &data[r * n_cols..(r + 1) * n_cols];
+                        let global_row = prev_total + r;
+                        for (c, &raw) in row_slice.iter().enumerate() {
+                            let val = raw.to_f64();
+                            if let Err(err) = validate_cell(val, feature_kinds[c], CTX, global_row)
+                            {
+                                stats.first_err = Some((r, c, err));
+                                break 'rows;
+                            }
+                            accumulate_validated_dense_cell(
+                                val,
+                                feature_kinds[c],
+                                &mut stats.missing[c],
+                                &mut stats.zero[c],
+                                &mut stats.trackers[c],
+                            );
+                        }
+                    }
+                }
+            });
+
+            let mut earliest: Option<IndexedError> = None;
+            for part in &mut partials {
+                merge_earliest_error(&mut earliest, part.first_err.take());
+            }
+            if let Some((_, _, err)) = earliest {
+                return Err(err);
+            }
+
+            for part in &partials {
+                for c in 0..n_cols {
+                    self.global_missing_counts[c] += part.missing[c];
+                    self.global_zero_counts[c] += part.zero[c];
+                    self.global_cat_trackers[c].merge(&part.trackers[c]);
+                }
+            }
+        }
+
+        // Validation succeeded — now update RNG and reservoir atomically.
+        let (hits, new_sampled) = self.select_block_hits(n_rows);
+        if !hits.is_empty() {
+            match &mut self.storage {
+                ReservoirStorage::DenseCol { cols } => {
+                    for col_buf in cols.iter_mut() {
+                        if col_buf.len() < new_sampled {
+                            col_buf.resize(new_sampled, 0.0);
+                        }
+                    }
+                    if pool.num_threads() > 1 && hits.len() * n_cols >= PARALLEL_CELL_THRESHOLD {
+                        parallel_for_each_mut_chunk(pool, cols, |start_c, col_chunk| {
+                            for (off, col_buf) in col_chunk.iter_mut().enumerate() {
+                                let c = start_c + off;
+                                for &(slot, local_row) in &hits {
+                                    col_buf[slot] =
+                                        canonicalize_f64(data[local_row * n_cols + c].to_f64());
+                                }
+                            }
+                        });
+                    } else {
+                        for &(slot, local_row) in &hits {
+                            let row_slice = &data[local_row * n_cols..(local_row + 1) * n_cols];
+                            for (c, &raw) in row_slice.iter().enumerate() {
+                                cols[c][slot] = canonicalize_f64(raw.to_f64());
+                            }
+                        }
+                    }
+                }
+                ReservoirStorage::SparseRow { slots } => {
+                    if slots.len() < new_sampled {
+                        slots.resize_with(new_sampled, Vec::new);
+                    }
+                    let update_slots = |base_slot: usize, slot_chunk: &mut [Vec<(u32, f64)>]| {
+                        let end_slot = base_slot + slot_chunk.len();
+                        let lo = hits.partition_point(|&(s, _)| s < base_slot);
+                        let hi = hits.partition_point(|&(s, _)| s < end_slot);
+                        for &(slot, local_row) in &hits[lo..hi] {
+                            let dst = &mut slot_chunk[slot - base_slot];
+                            dst.clear();
+                            let row_slice = &data[local_row * n_cols..(local_row + 1) * n_cols];
+                            for (c, &raw) in row_slice.iter().enumerate() {
+                                let v = canonicalize_f64(raw.to_f64());
+                                if v.is_nan() || v != 0.0 {
+                                    dst.push((c as u32, v));
+                                }
+                            }
+                        }
+                    };
+                    if pool.num_threads() > 1 && hits.len() * n_cols >= PARALLEL_CELL_THRESHOLD {
+                        parallel_for_each_mut_chunk(pool, slots, update_slots);
+                    } else {
+                        update_slots(0, slots);
+                    }
+                }
+            }
+        }
+        self.sampled_rows = new_sampled;
+        self.total_rows = prev_total + n_rows;
+        Ok(())
+    }
+
+    fn push_col_major_contiguous<T: SampleFloat>(
+        &mut self,
+        data: &[T],
+        n_rows: usize,
+        n_cols: usize,
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        const CTX: &str = "ReservoirSampler::push_col_major";
+        self.validate_block_dims(n_rows, n_cols, CTX)?;
+        let expected_len = n_rows
+            .checked_mul(n_cols)
+            .ok_or_else(|| ArborError::InvalidData {
+                context: CTX,
+                reason: "column-major matrix dimensions overflow usize".to_string(),
+            })?;
+        if data.len() != expected_len {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: expected_len,
+                actual: data.len(),
+            });
+        }
+        self.push_col_major_strided(data, n_rows, n_cols, n_rows, 0, pool)
+    }
+
+    fn push_col_major_strided<T: SampleFloat>(
+        &mut self,
+        data: &[T],
+        n_rows: usize,
+        n_cols: usize,
+        col_stride: usize,
+        row_offset: usize,
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        const CTX: &str = "ReservoirSampler::push_col_major";
+        self.validate_block_dims(n_rows, n_cols, CTX)?;
+        let row_end = row_offset
+            .checked_add(n_rows)
+            .ok_or_else(|| ArborError::InvalidData {
+                context: CTX,
+                reason: "column-major row_offset + n_rows overflows usize".to_string(),
+            })?;
+        if row_end > col_stride {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "column-major row slice {row_offset}..{row_end} exceeds col_stride={col_stride}"
+                ),
+            });
+        }
+        let min_len = n_cols
+            .checked_mul(col_stride)
+            .ok_or_else(|| ArborError::InvalidData {
+                context: CTX,
+                reason: "column-major n_cols * col_stride overflows usize".to_string(),
+            })?;
+        if data.len() < min_len {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: min_len,
+                actual: data.len(),
+            });
+        }
+        let logical_cells = n_rows
+            .checked_mul(n_cols)
+            .ok_or_else(|| ArborError::InvalidData {
+                context: CTX,
+                reason: "column-major matrix dimensions overflow usize".to_string(),
+            })?;
+
+        let prev_total = self.total_rows;
+        let run_parallel =
+            pool.num_threads() > 1 && n_cols > 1 && logical_cells >= PARALLEL_CELL_THRESHOLD;
+
+        if !run_parallel {
+            // Validate recording lexicographically earliest `(local_row, col)` error.
+            let mut earliest: Option<IndexedError> = None;
+            for (c, &kind) in self.feature_kinds.iter().enumerate() {
+                let col_start = c * col_stride + row_offset;
+                let col_slice = &data[col_start..col_start + n_rows];
+                let row_limit = earliest.as_ref().map_or(n_rows, |&(br, _, _)| br + 1);
+                for (r, &raw) in col_slice.iter().enumerate().take(row_limit) {
+                    if let Err(err) = validate_cell(raw.to_f64(), kind, CTX, prev_total + r) {
+                        merge_earliest_error(&mut earliest, Some((r, c, err)));
+                        break;
+                    }
+                }
+            }
+            if let Some((_, _, err)) = earliest {
+                return Err(err);
+            }
+            for c in 0..n_cols {
+                let col_start = c * col_stride + row_offset;
+                let col_slice = &data[col_start..col_start + n_rows];
+                let kind = self.feature_kinds[c];
+                for &raw in col_slice {
+                    accumulate_validated_dense_cell(
+                        raw.to_f64(),
+                        kind,
+                        &mut self.global_missing_counts[c],
+                        &mut self.global_zero_counts[c],
+                        &mut self.global_cat_trackers[c],
+                    );
+                }
+            }
+        } else {
+            let mut col_stats: Vec<ColStats> = self
+                .feature_kinds
+                .iter()
+                .map(|&kind| ColStats {
+                    missing: 0,
+                    zero: 0,
+                    tracker: GlobalCatTracker::new(kind, self.config.max_bin),
+                    first_err: None,
+                })
+                .collect();
+            let feature_kinds = &self.feature_kinds;
+
+            parallel_for_each_mut_chunk(pool, &mut col_stats, |start_c, chunk| {
+                for (off, stats) in chunk.iter_mut().enumerate() {
+                    let c = start_c + off;
+                    let col_start = c * col_stride + row_offset;
+                    let col_slice = &data[col_start..col_start + n_rows];
+                    let kind = feature_kinds[c];
+                    for (r, &raw) in col_slice.iter().enumerate() {
+                        let val = raw.to_f64();
+                        if let Err(err) = validate_cell(val, kind, CTX, prev_total + r) {
+                            stats.first_err = Some((r, c, err));
+                            break;
+                        }
+                        accumulate_validated_dense_cell(
+                            val,
+                            kind,
+                            &mut stats.missing,
+                            &mut stats.zero,
+                            &mut stats.tracker,
+                        );
+                    }
+                }
+            });
+
+            let mut earliest: Option<IndexedError> = None;
+            for stats in &mut col_stats {
+                merge_earliest_error(&mut earliest, stats.first_err.take());
+            }
+            if let Some((_, _, err)) = earliest {
+                return Err(err);
+            }
+
+            for (c, stats) in col_stats.iter().enumerate() {
+                self.global_missing_counts[c] += stats.missing;
+                self.global_zero_counts[c] += stats.zero;
+                self.global_cat_trackers[c].merge(&stats.tracker);
+            }
+        }
+
+        let (hits, new_sampled) = self.select_block_hits(n_rows);
+        if !hits.is_empty() {
+            match &mut self.storage {
+                ReservoirStorage::DenseCol { cols } => {
+                    for col_buf in cols.iter_mut() {
+                        if col_buf.len() < new_sampled {
+                            col_buf.resize(new_sampled, 0.0);
+                        }
+                    }
+                    let fill_cols = |start_c: usize, col_chunk: &mut [Vec<f64>]| {
+                        for (off, col_buf) in col_chunk.iter_mut().enumerate() {
+                            let c = start_c + off;
+                            let col_start = c * col_stride + row_offset;
+                            let col_slice = &data[col_start..col_start + n_rows];
+                            for &(slot, local_row) in &hits {
+                                col_buf[slot] = canonicalize_f64(col_slice[local_row].to_f64());
+                            }
+                        }
+                    };
+                    if pool.num_threads() > 1 && hits.len() * n_cols >= PARALLEL_CELL_THRESHOLD {
+                        parallel_for_each_mut_chunk(pool, cols, fill_cols);
+                    } else {
+                        fill_cols(0, cols);
+                    }
+                }
+                ReservoirStorage::SparseRow { slots } => {
+                    if slots.len() < new_sampled {
+                        slots.resize_with(new_sampled, Vec::new);
+                    }
+                    let update_slots = |base_slot: usize, slot_chunk: &mut [Vec<(u32, f64)>]| {
+                        let end_slot = base_slot + slot_chunk.len();
+                        let lo = hits.partition_point(|&(s, _)| s < base_slot);
+                        let hi = hits.partition_point(|&(s, _)| s < end_slot);
+                        for &(slot, local_row) in &hits[lo..hi] {
+                            let dst = &mut slot_chunk[slot - base_slot];
+                            dst.clear();
+                            for c in 0..n_cols {
+                                let v = canonicalize_f64(
+                                    data[c * col_stride + row_offset + local_row].to_f64(),
+                                );
+                                if v.is_nan() || v != 0.0 {
+                                    dst.push((c as u32, v));
+                                }
+                            }
+                        }
+                    };
+                    if pool.num_threads() > 1 && hits.len() * n_cols >= PARALLEL_CELL_THRESHOLD {
+                        parallel_for_each_mut_chunk(pool, slots, update_slots);
+                    } else {
+                        update_slots(0, slots);
+                    }
+                }
+            }
+        }
+        self.sampled_rows = new_sampled;
+        self.total_rows = prev_total + n_rows;
+        Ok(())
+    }
+
+    fn push_csr<T: SampleFloat>(
+        &mut self,
+        n_rows: usize,
+        n_cols: usize,
+        indptr: &[usize],
+        indices: &[u32],
+        values: &[T],
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        const CTX: &str = "ReservoirSampler::push_csr";
+        self.validate_block_dims(n_rows, n_cols, CTX)?;
+        if indptr.len() != n_rows + 1 {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: n_rows + 1,
+                actual: indptr.len(),
+            });
+        }
+        if indices.len() != values.len() {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: values.len(),
+                actual: indices.len(),
+            });
+        }
+        let base = indptr[0];
+        for r in 0..n_rows {
+            if indptr[r] > indptr[r + 1] {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "CSR indptr not monotonic at row {r}: {} > {}",
+                        indptr[r],
+                        indptr[r + 1]
+                    ),
+                });
+            }
+        }
+        let total_nnz = indptr[n_rows] - base;
+        if total_nnz != values.len() {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: total_nnz,
+                actual: values.len(),
+            });
+        }
+
+        let prev_total = self.total_rows;
+        let run_parallel = pool.num_threads() > 1 && values.len() >= PARALLEL_CELL_THRESHOLD;
+
+        let mut block_non_zero_or_missing = vec![0usize; n_cols];
+        if !run_parallel {
+            // Read-only validation first for strong error atomicity.
+            for r in 0..n_rows {
+                let start = indptr[r] - base;
+                let end = indptr[r + 1] - base;
+                let global_row = prev_total + r;
+                let mut prev_col: Option<u32> = None;
+                for k in start..end {
+                    let col = indices[k];
+                    if (col as usize) >= n_cols {
+                        return Err(ArborError::InvalidData {
+                            context: CTX,
+                            reason: format!(
+                                "CSR column index {col} out of bounds for n_cols={n_cols} at row {global_row}"
+                            ),
+                        });
+                    }
+                    if let Some(prev) = prev_col
+                        && col <= prev
+                    {
+                        return Err(ArborError::InvalidData {
+                            context: CTX,
+                            reason: format!(
+                                "CSR column indices must be strictly increasing at row {global_row}: {prev} then {col}"
+                            ),
+                        });
+                    }
+                    prev_col = Some(col);
+                    validate_cell(
+                        values[k].to_f64(),
+                        self.feature_kinds[col as usize],
+                        CTX,
+                        global_row,
+                    )?;
+                }
+            }
+            // Infallible stats accumulation.
+            for r in 0..n_rows {
+                let start = indptr[r] - base;
+                let end = indptr[r + 1] - base;
+                for k in start..end {
+                    let c = indices[k] as usize;
+                    accumulate_validated_csr_cell(
+                        values[k].to_f64(),
+                        self.feature_kinds[c],
+                        &mut self.global_missing_counts[c],
+                        &mut block_non_zero_or_missing[c],
+                        &mut self.global_cat_trackers[c],
+                    );
+                }
+            }
+            for (z_slot, &nz) in self
+                .global_zero_counts
+                .iter_mut()
+                .zip(block_non_zero_or_missing.iter())
+            {
+                *z_slot += n_rows - nz;
+            }
+        } else {
+            let n_parts = pool.num_threads().min(n_rows);
+            let mut partials: Vec<BlockStats> = (0..n_parts)
+                .map(|_| BlockStats::new(&self.feature_kinds, self.config.max_bin))
+                .collect();
+            let base_rows = n_rows / n_parts;
+            let rem_rows = n_rows % n_parts;
+            let feature_kinds = &self.feature_kinds;
+
+            parallel_for_each_mut_chunk(pool, &mut partials, |part_idx, chunk| {
+                for (off, stats) in chunk.iter_mut().enumerate() {
+                    let p = part_idx + off;
+                    let start_r = p * base_rows + p.min(rem_rows);
+                    let len_r = base_rows + usize::from(p < rem_rows);
+                    'rows: for r in start_r..(start_r + len_r) {
+                        let start = indptr[r] - base;
+                        let end = indptr[r + 1] - base;
+                        let global_row = prev_total + r;
+                        let mut prev_col: Option<u32> = None;
+                        for k in start..end {
+                            let col = indices[k];
+                            if (col as usize) >= n_cols {
+                                stats.first_err = Some((
+                                    r,
+                                    col as usize,
+                                    ArborError::InvalidData {
+                                        context: CTX,
+                                        reason: format!(
+                                            "CSR column index {col} out of bounds for n_cols={n_cols} at row {global_row}"
+                                        ),
+                                    },
+                                ));
+                                break 'rows;
+                            }
+                            if let Some(prev) = prev_col
+                                && col <= prev
+                            {
+                                stats.first_err = Some((
+                                    r,
+                                    col as usize,
+                                    ArborError::InvalidData {
+                                        context: CTX,
+                                        reason: format!(
+                                            "CSR column indices must be strictly increasing at row {global_row}: {prev} then {col}"
+                                        ),
+                                    },
+                                ));
+                                break 'rows;
+                            }
+                            prev_col = Some(col);
+                            let c = col as usize;
+                            let val = values[k].to_f64();
+                            if let Err(err) = validate_cell(val, feature_kinds[c], CTX, global_row)
+                            {
+                                stats.first_err = Some((r, c, err));
+                                break 'rows;
+                            }
+                            accumulate_validated_csr_cell(
+                                val,
+                                feature_kinds[c],
+                                &mut stats.missing[c],
+                                &mut stats.zero[c],
+                                &mut stats.trackers[c],
+                            );
+                        }
+                    }
+                }
+            });
+
+            let mut earliest: Option<IndexedError> = None;
+            for part in &mut partials {
+                merge_earliest_error(&mut earliest, part.first_err.take());
+            }
+            if let Some((_, _, err)) = earliest {
+                return Err(err);
+            }
+
+            for part in &partials {
+                for c in 0..n_cols {
+                    self.global_missing_counts[c] += part.missing[c];
+                    block_non_zero_or_missing[c] += part.zero[c];
+                    self.global_cat_trackers[c].merge(&part.trackers[c]);
+                }
+            }
+            for (z_slot, &nz) in self
+                .global_zero_counts
+                .iter_mut()
+                .zip(block_non_zero_or_missing.iter())
+            {
+                *z_slot += n_rows - nz;
+            }
+        }
+
+        // Validation succeeded — switch to SparseRow if needed and apply Algorithm R updates.
+        self.ensure_sparse_storage();
+        let (hits, new_sampled) = self.select_block_hits(n_rows);
+        if !hits.is_empty()
+            && let ReservoirStorage::SparseRow { slots } = &mut self.storage
+        {
+            if slots.len() < new_sampled {
+                slots.resize_with(new_sampled, Vec::new);
+            }
+            let update_slots = |base_slot: usize, slot_chunk: &mut [Vec<(u32, f64)>]| {
+                let end_slot = base_slot + slot_chunk.len();
+                let lo = hits.partition_point(|&(s, _)| s < base_slot);
+                let hi = hits.partition_point(|&(s, _)| s < end_slot);
+                for &(slot, local_row) in &hits[lo..hi] {
+                    let dst = &mut slot_chunk[slot - base_slot];
+                    dst.clear();
+                    let start = indptr[local_row] - base;
+                    let end = indptr[local_row + 1] - base;
+                    for k in start..end {
+                        let v = canonicalize_f64(values[k].to_f64());
+                        if v.is_nan() || v != 0.0 {
+                            dst.push((indices[k], v));
+                        }
+                    }
+                }
+            };
+            if pool.num_threads() > 1 && values.len() >= PARALLEL_CELL_THRESHOLD {
+                parallel_for_each_mut_chunk(pool, slots, update_slots);
+            } else {
+                update_slots(0, slots);
+            }
+        }
+
+        self.sampled_rows = new_sampled;
+        self.total_rows = prev_total + n_rows;
+        Ok(())
+    }
+}
+
+struct BlockStats {
+    missing: Vec<usize>,
+    /// Holds zero counts for dense blocks, or non-zero-or-missing counts for CSR blocks.
+    zero: Vec<usize>,
+    trackers: Vec<GlobalCatTracker>,
+    first_err: Option<IndexedError>,
+}
+
+impl BlockStats {
+    fn new(feature_kinds: &[FeatureKind], max_bin: u16) -> Self {
+        let n = feature_kinds.len();
+        Self {
+            missing: vec![0usize; n],
+            zero: vec![0usize; n],
+            trackers: feature_kinds
+                .iter()
+                .map(|&k| GlobalCatTracker::new(k, max_bin))
+                .collect(),
+            first_err: None,
+        }
+    }
+}
+
+struct ColStats {
+    missing: usize,
+    zero: usize,
+    tracker: GlobalCatTracker,
+    first_err: Option<IndexedError>,
+}
+
+#[inline]
+fn validate_cell(
+    val: f64,
+    kind: FeatureKind,
+    context: &'static str,
+    global_row: usize,
+) -> Result<()> {
+    match kind {
+        FeatureKind::Numerical => {
+            if val.is_infinite() {
+                return Err(ArborError::InvalidFloat {
+                    context,
+                    index: global_row,
+                    value: val,
+                });
+            }
+            Ok(())
+        }
+        FeatureKind::Categorical { cardinality } => {
+            let _ = validate_categorical_training_value(val, cardinality, context, global_row)?;
+            Ok(())
+        }
+    }
+}
+
+#[inline]
+fn accumulate_validated_dense_cell(
+    val: f64,
+    kind: FeatureKind,
+    missing_count: &mut usize,
+    zero_count: &mut usize,
+    tracker: &mut GlobalCatTracker,
+) {
+    let v = canonicalize_f64(val);
+    match kind {
+        FeatureKind::Numerical => {
+            if v.is_nan() {
+                *missing_count += 1;
+            } else if v == 0.0 {
+                *zero_count += 1;
+            }
+        }
+        FeatureKind::Categorical { .. } => {
+            if v.is_nan() || v < 0.0 {
+                *missing_count += 1;
+            } else if v == 0.0 {
+                *zero_count += 1;
+            } else {
+                tracker.mark_positive(v as u32);
+            }
+        }
+    }
+}
+
+#[inline]
+fn accumulate_validated_csr_cell(
+    val: f64,
+    kind: FeatureKind,
+    missing_count: &mut usize,
+    non_zero_or_missing_count: &mut usize,
+    tracker: &mut GlobalCatTracker,
+) {
+    let v = canonicalize_f64(val);
+    match kind {
+        FeatureKind::Numerical => {
+            if v.is_nan() {
+                *missing_count += 1;
+                *non_zero_or_missing_count += 1;
+            } else if v != 0.0 {
+                *non_zero_or_missing_count += 1;
+            }
+        }
+        FeatureKind::Categorical { .. } => {
+            if v.is_nan() || v < 0.0 {
+                *missing_count += 1;
+                *non_zero_or_missing_count += 1;
+            } else if v > 0.0 {
+                *non_zero_or_missing_count += 1;
+                tracker.mark_positive(v as u32);
+            }
+        }
+    }
+}
+
+struct ColumnFitContext<'a> {
+    total_rows: usize,
+    sampled_rows: usize,
+    config: &'a BinningConfig,
+}
+
+fn fit_single_column(
+    kind: FeatureKind,
+    input: ColFitInput,
+    global_missing: usize,
+    global_zero: usize,
+    global_tracker: &GlobalCatTracker,
+    ctx: &ColumnFitContext<'_>,
+) -> Result<BinMapper> {
+    let total_rows = ctx.total_rows;
+    let sampled_rows = ctx.sampled_rows;
+    let config = ctx.config;
+    match (kind, input) {
+        (FeatureKind::Numerical, ColFitInput::DenseCol { values }) => {
+            let mut sampled_nan = 0usize;
+            let mut sampled_zero = 0usize;
+            let mut non_zero = Vec::new();
+            for v in values {
+                if v.is_nan() {
+                    sampled_nan += 1;
+                } else if v == 0.0 {
+                    sampled_zero += 1;
+                } else {
+                    non_zero.push(v);
+                }
+            }
+            BinMapper::fit_numerical_from_sample(
+                NumericalSampleStats {
+                    total_rows,
+                    global_nan_count: global_missing,
+                    sampled_rows,
+                    sampled_nan_count: sampled_nan,
+                    sampled_zero_count: sampled_zero,
+                    sampled_non_zero: &mut non_zero,
+                },
+                config,
+            )
+        }
+        (
+            FeatureKind::Numerical,
+            ColFitInput::SparseNumerical {
+                mut non_zero,
+                sampled_nan,
+            },
+        ) => {
+            let sampled_zero = sampled_rows - sampled_nan - non_zero.len();
+            BinMapper::fit_numerical_from_sample(
+                NumericalSampleStats {
+                    total_rows,
+                    global_nan_count: global_missing,
+                    sampled_rows,
+                    sampled_nan_count: sampled_nan,
+                    sampled_zero_count: sampled_zero,
+                    sampled_non_zero: &mut non_zero,
+                },
+                config,
+            )
+        }
+        (FeatureKind::Categorical { cardinality }, ColFitInput::DenseCol { values }) => {
+            let mut sampled_missing = 0usize;
+            let mut sampled_zero = 0usize;
+            let mut non_zero_cats = Vec::new();
+            for v in values {
+                if v.is_nan() || v < 0.0 {
+                    sampled_missing += 1;
+                } else if v == 0.0 {
+                    sampled_zero += 1;
+                } else {
+                    non_zero_cats.push(v as u32);
+                }
+            }
+            let global_coverage = if sampled_rows == total_rows {
+                GlobalCatCoverage::Complete
+            } else {
+                global_tracker.coverage(global_zero)
+            };
+            BinMapper::fit_categorical_from_sample(
+                CategoricalSampleStats {
+                    cardinality,
+                    total_rows,
+                    global_missing_count: global_missing,
+                    sampled_rows,
+                    sampled_missing_count: sampled_missing,
+                    sampled_zero_count: sampled_zero,
+                    sampled_non_zero_cats: &mut non_zero_cats,
+                    global_coverage,
+                },
+                config,
+            )
+        }
+        (
+            FeatureKind::Categorical { cardinality },
+            ColFitInput::SparseCategorical {
+                mut non_zero_cats,
+                sampled_missing,
+            },
+        ) => {
+            let sampled_zero = sampled_rows - sampled_missing - non_zero_cats.len();
+            let global_coverage = if sampled_rows == total_rows {
+                GlobalCatCoverage::Complete
+            } else {
+                global_tracker.coverage(global_zero)
+            };
+            BinMapper::fit_categorical_from_sample(
+                CategoricalSampleStats {
+                    cardinality,
+                    total_rows,
+                    global_missing_count: global_missing,
+                    sampled_rows,
+                    sampled_missing_count: sampled_missing,
+                    sampled_zero_count: sampled_zero,
+                    sampled_non_zero_cats: &mut non_zero_cats,
+                    global_coverage,
+                },
+                config,
+            )
+        }
+        _ => Err(ArborError::InvalidData {
+            context: "ReservoirSampler::finish",
+            reason: "internal feature kind / reservoir bucket mismatch".to_string(),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dense_to_col_major<T: Copy>(row_major: &[T], n_rows: usize, n_cols: usize) -> Vec<T> {
+        let mut out = Vec::with_capacity(row_major.len());
+        for c in 0..n_cols {
+            for r in 0..n_rows {
+                out.push(row_major[r * n_cols + c]);
+            }
+        }
+        out
+    }
+
+    fn dense_to_csr(
+        row_major: &[f32],
+        n_rows: usize,
+        n_cols: usize,
+    ) -> (Vec<usize>, Vec<u32>, Vec<f32>) {
+        let mut indptr = Vec::with_capacity(n_rows + 1);
+        let mut indices = Vec::new();
+        let mut values = Vec::new();
+        indptr.push(0);
+        for r in 0..n_rows {
+            for c in 0..n_cols {
+                let v = row_major[r * n_cols + c];
+                if v.is_nan() || v != 0.0 {
+                    indices.push(c as u32);
+                    values.push(v);
+                }
+            }
+            indptr.push(values.len());
+        }
+        (indptr, indices, values)
+    }
+
+    fn build_mixed_matrix(n_rows: usize, seed: u64) -> (Vec<FeatureKind>, Vec<f32>) {
+        // 6 diverse columns:
+        // 0: continuous numerical with ~5% NaNs and -0.0s
+        // 1: numerical constructed with most_freq_bin != default_bin & sparse_rate >= 0.7 (85% value 5.0, 15% 0.0)
+        // 2: all-NaN numerical
+        // 3: constant numerical (7.5)
+        // 4: categorical (cardinality 12) with -0.0, 0.0, rare & missing (< 0 / NaN)
+        // 5: high-cardinality sparse categorical (cardinality 1_000_000) with codes 0, 500_000, 999_999
+        let kinds = vec![
+            FeatureKind::Numerical,
+            FeatureKind::Numerical,
+            FeatureKind::Numerical,
+            FeatureKind::Numerical,
+            FeatureKind::Categorical { cardinality: 12 },
+            FeatureKind::Categorical {
+                cardinality: 1_000_000,
+            },
+        ];
+        let n_cols = kinds.len();
+        let mut rng = Xoshiro256PlusPlus::from_seed(seed);
+        let mut data = vec![0.0f32; n_rows * n_cols];
+
+        for r in 0..n_rows {
+            let u0 = rng.next_f64();
+            data[r * n_cols] = if u0 < 0.05 {
+                f32::NAN
+            } else if u0 < 0.15 {
+                -0.0
+            } else if u0 < 0.25 {
+                0.0
+            } else {
+                ((rng.next_f64() - 0.5) * 100.0) as f32
+            };
+
+            // Col 1: 85% equal to 5.0, 10% equal to 0.0, 5% equal to -2.0.
+            // Ensures most_freq_bin (bin of 5.0) != default_bin (bin of 0.0) and sparse_rate >= 0.7!
+            let u1 = rng.next_f64();
+            data[r * n_cols + 1] = if u1 < 0.85 {
+                5.0
+            } else if u1 < 0.95 {
+                0.0
+            } else {
+                -2.0
+            };
+
+            // Col 2: all-NaN
+            data[r * n_cols + 2] = f32::NAN;
+
+            // Col 3: constant
+            data[r * n_cols + 3] = 7.5;
+
+            // Col 4: categorical 0..12 with missing
+            let u4 = rng.next_f64();
+            data[r * n_cols + 4] = if u4 < 0.04 {
+                f32::NAN
+            } else if u4 < 0.08 {
+                -1.0
+            } else if u4 < 0.20 {
+                -0.0
+            } else {
+                (rng.next_u64() % 8) as f32
+            };
+
+            // Col 5: high-code categorical (exact in f32: 0, 500_000, 999_999 < 2^24)
+            let u5 = rng.next_f64();
+            data[r * n_cols + 5] = if u5 < 0.75 {
+                0.0
+            } else if u5 < 0.90 {
+                500_000.0
+            } else {
+                999_999.0
+            };
+        }
+
+        (kinds, data)
+    }
+
+    #[test]
+    fn t01_reservoir_rejects_infinities_across_row_col_csr_and_preserves_state_on_error() {
+        let kinds = vec![
+            FeatureKind::Numerical,
+            FeatureKind::Categorical { cardinality: 8 },
+        ];
+        let cfg = BinningConfig::default();
+        let pool = ThreadPool::new(2).unwrap();
+
+        for (col_idx, _kind) in kinds.iter().enumerate() {
+            for inf_val in [f64::INFINITY, f64::NEG_INFINITY] {
+                for row_pos in [0usize, 5usize, 9usize] {
+                    let n_rows = 10;
+                    let n_cols = 2;
+                    let mut rm = vec![0.0f64; n_rows * n_cols];
+                    rm[row_pos * n_cols + col_idx] = inf_val;
+
+                    // Push 1 valid prefix row first to verify global_row index reporting & atomicity.
+                    let mut s_rm = ReservoirSampler::try_new(kinds.clone(), cfg, 7).unwrap();
+                    s_rm.push_row_major_f64(&[1.0, 2.0], 1, 2, &pool).unwrap();
+                    let err = s_rm
+                        .push_row_major_f64(&rm, n_rows, n_cols, &pool)
+                        .unwrap_err();
+                    assert!(matches!(
+                        err,
+                        ArborError::InvalidFloat { index, value, .. }
+                            if index == 1 + row_pos && value == inf_val
+                    ));
+                    assert_eq!(s_rm.total_rows(), 1);
+                    assert_eq!(s_rm.sampled_rows(), 1);
+
+                    // Col-major
+                    let cm = dense_to_col_major(&rm, n_rows, n_cols);
+                    let mut s_cm = ReservoirSampler::try_new(kinds.clone(), cfg, 7).unwrap();
+                    s_cm.push_col_major_f64(&[1.0, 2.0], 1, 2, &pool).unwrap();
+                    let err_cm = s_cm
+                        .push_col_major_f64(&cm, n_rows, n_cols, &pool)
+                        .unwrap_err();
+                    assert!(matches!(
+                        err_cm,
+                        ArborError::InvalidFloat { index, value, .. }
+                            if index == 1 + row_pos && value == inf_val
+                    ));
+                    assert_eq!(s_cm.total_rows(), 1);
+
+                    // CSR
+                    let rm_f32: Vec<f32> = rm.iter().map(|&v| v as f32).collect();
+                    let (indptr, indices, values) = dense_to_csr(&rm_f32, n_rows, n_cols);
+                    let mut s_csr = ReservoirSampler::try_new(kinds.clone(), cfg, 7).unwrap();
+                    s_csr.push_row_major_f64(&[1.0, 2.0], 1, 2, &pool).unwrap();
+                    let err_csr = s_csr
+                        .push_csr_f32(n_rows, n_cols, &indptr, &indices, &values, &pool)
+                        .unwrap_err();
+                    assert!(matches!(
+                        err_csr,
+                        ArborError::InvalidFloat { index, value, .. }
+                            if index == 1 + row_pos && value == inf_val
+                    ));
+                    assert_eq!(s_csr.total_rows(), 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn t07_unsampled_nan_and_unsampled_rare_category_allocate_missing_bin() {
+        #[cfg(miri)]
+        const N: usize = 512;
+        #[cfg(miri)]
+        const K: usize = 32;
+        #[cfg(not(miri))]
+        const N: usize = 50_000;
+        #[cfg(not(miri))]
+        const K: usize = 512;
+
+        let seed = 2026_u64;
+        // Determine a row index in K..N that Algorithm R does NOT select for this (seed, K, N).
+        let mut probe_rng = Xoshiro256PlusPlus::from_seed(seed).fork_stream(RESERVOIR_STREAM_ID);
+        let mut in_reservoir = vec![false; N];
+        for flag in in_reservoir.iter_mut().take(K) {
+            *flag = true;
+        }
+        let mut slots: Vec<usize> = (0..K).collect();
+        for global_row in K..N {
+            let slot = probe_rng.next_usize_below(global_row + 1);
+            if slot < K {
+                in_reservoir[slots[slot]] = false;
+                slots[slot] = global_row;
+                in_reservoir[global_row] = true;
+            }
+        }
+        let unsampled_row = (K..N)
+            .find(|&r| !in_reservoir[r])
+            .expect("must have at least one unsampled row");
+
+        let cfg = BinningConfig {
+            max_bin: 32,
+            min_data_in_bin: 3,
+            subsample_for_bin: K,
+            ..BinningConfig::default()
+        };
+
+        // 1. Numerical: single NaN on unsampled_row MUST still allocate missing_bin!
+        let mut num_col: Vec<f64> = (0..N).map(|i| (i % 64) as f64).collect();
+        num_col[unsampled_row] = f64::NAN;
+        let pool = ThreadPool::new(2).unwrap();
+        let mut sampler =
+            ReservoirSampler::try_new(vec![FeatureKind::Numerical], cfg, seed).unwrap();
+        sampler.push_col_major_f64(&num_col, N, 1, &pool).unwrap();
+        assert_eq!(sampler.global_missing_counts(), &[1]);
+        let mappers = sampler.finish(&pool).unwrap();
+        let m_num = &mappers[0];
+        assert!(m_num.has_missing());
+        assert_eq!(m_num.missing_bin(), Some(m_num.num_bins() - 1));
+        assert_eq!(
+            m_num
+                .value_to_bin_training(f64::NAN, unsampled_row)
+                .unwrap(),
+            m_num.num_bins() - 1
+        );
+
+        // Also check BinMapper::fit_column_sampled matches bit-for-bit!
+        let m_direct =
+            BinMapper::fit_column_sampled(&num_col, FeatureKind::Numerical, &cfg, seed).unwrap();
+        assert_eq!(*m_num, m_direct);
+
+        // 2. Categorical: single valid rare category on unsampled_row MUST allocate missing_bin
+        // so Pass-2 quantization succeeds without error, whereas complete coverage allocates none!
+        let cat_kind = FeatureKind::Categorical { cardinality: 100 };
+        let mut cat_col: Vec<f64> = (0..N).map(|i| ((i % 3) + 1) as f64).collect();
+        cat_col[unsampled_row] = 99.0; // unsampled valid category
+        let m_cat = BinMapper::fit_column_sampled(&cat_col, cat_kind, &cfg, seed).unwrap();
+        assert!(m_cat.has_missing());
+        assert_eq!(
+            m_cat.value_to_bin_training(99.0, unsampled_row).unwrap(),
+            m_cat.missing_bin().unwrap()
+        );
+
+        // Same with single unsampled 0.0 category!
+        cat_col[unsampled_row] = 0.0;
+        let m_cat_zero = BinMapper::fit_column_sampled(&cat_col, cat_kind, &cfg, seed).unwrap();
+        assert!(m_cat_zero.has_missing());
+        assert_eq!(
+            m_cat_zero
+                .value_to_bin_training(0.0, unsampled_row)
+                .unwrap(),
+            m_cat_zero.missing_bin().unwrap()
+        );
+
+        // When ALL global categories {1, 2, 3} are present in the sample and no NaNs exist:
+        cat_col[unsampled_row] = 1.0;
+        let m_cat_clean = BinMapper::fit_column_sampled(&cat_col, cat_kind, &cfg, seed).unwrap();
+        assert!(!m_cat_clean.has_missing());
+        assert_eq!(m_cat_clean.missing_bin(), None);
+        assert_eq!(m_cat_clean.num_bins(), 3);
+    }
+
+    #[test]
+    fn t09_streaming_invariance_triad_threads_chunks_and_formats() {
+        #[cfg(miri)]
+        const N: usize = 320;
+        #[cfg(miri)]
+        const K: usize = 128;
+        #[cfg(not(miri))]
+        const N: usize = 4_500;
+        #[cfg(not(miri))]
+        const K: usize = 1_024;
+
+        let (kinds, rm_f32) = build_mixed_matrix(N, 0xABCD_1234);
+        let n_cols = kinds.len();
+        let rm_f64: Vec<f64> = rm_f32.iter().map(|&v| f64::from(v)).collect();
+        let cm_f32 = dense_to_col_major(&rm_f32, N, n_cols);
+        let cm_f64 = dense_to_col_major(&rm_f64, N, n_cols);
+        let (indptr, indices, csr_f32) = dense_to_csr(&rm_f32, N, n_cols);
+        let csr_f64: Vec<f64> = csr_f32.iter().map(|&v| f64::from(v)).collect();
+
+        let cfg = BinningConfig {
+            max_bin: 32,
+            min_data_in_bin: 3,
+            subsample_for_bin: K,
+            sparse_threshold: 0.7,
+            ..BinningConfig::default()
+        };
+        let seed = 999_u64;
+
+        // Baseline: 1T RowMajor f32 single chunk.
+        let pool1 = ThreadPool::new(1).unwrap();
+        let mut s_base = ReservoirSampler::try_new(kinds.clone(), cfg, seed).unwrap();
+        assert!(!s_base.is_sparse_storage());
+        s_base
+            .push_row_major_f32(&rm_f32, N, n_cols, &pool1)
+            .unwrap();
+        let baseline = s_base.finish(&pool1).unwrap();
+
+        // Verify col 1 specifically exercises `most_freq_bin != default_bin && sparse_rate >= 0.7`!
+        let m1 = &baseline[1];
+        assert_ne!(m1.most_freq_bin(), m1.default_bin());
+        assert!(m1.sparse_rate() >= 0.7);
+        assert!(baseline[2].is_trivial() && baseline[2].has_missing());
+        assert!(baseline[3].is_trivial() && !baseline[3].has_missing());
+
+        // 1. Thread-count invariance (1T == 2T == 4T [== 8T non-Miri]).
+        #[cfg(miri)]
+        let thread_counts = [2usize, 4usize];
+        #[cfg(not(miri))]
+        let thread_counts = [2usize, 4usize, 8usize];
+        for &nt in &thread_counts {
+            let pool = ThreadPool::new(nt).unwrap();
+            let mut s_rm = ReservoirSampler::try_new(kinds.clone(), cfg, seed).unwrap();
+            s_rm.push_row_major_f32(&rm_f32, N, n_cols, &pool).unwrap();
+            assert_eq!(s_rm.finish(&pool).unwrap(), baseline, "RM 1T != {nt}T");
+
+            let mut s_cm = ReservoirSampler::try_new(kinds.clone(), cfg, seed).unwrap();
+            s_cm.push_col_major_f32(&cm_f32, N, n_cols, &pool).unwrap();
+            assert_eq!(s_cm.finish(&pool).unwrap(), baseline, "CM 1T != {nt}T");
+
+            let mut s_csr = ReservoirSampler::try_new(kinds.clone(), cfg, seed).unwrap();
+            s_csr
+                .push_csr_f32(N, n_cols, &indptr, &indices, &csr_f32, &pool)
+                .unwrap();
+            assert!(s_csr.is_sparse_storage());
+            assert_eq!(s_csr.finish(&pool).unwrap(), baseline, "CSR 1T != {nt}T");
+        }
+
+        // 2. Chunk-size invariance across RowMajor, ColMajor, CSR (with non-zero indptr[0]!),
+        // and mixed Dense -> CSR format switching mid-stream.
+        #[cfg(miri)]
+        let chunk_sizes = [1usize, 13usize, 64usize, N];
+        #[cfg(not(miri))]
+        let chunk_sizes = [1usize, 13usize, 256usize, 4_096usize, N];
+        let pool4 = ThreadPool::new(4).unwrap();
+        for &chunk in &chunk_sizes {
+            let mut s_rm = ReservoirSampler::try_new(kinds.clone(), cfg, seed).unwrap();
+            let mut s_cm = ReservoirSampler::try_new(kinds.clone(), cfg, seed).unwrap();
+            let mut s_csr = ReservoirSampler::try_new(kinds.clone(), cfg, seed).unwrap();
+            let mut s_mix = ReservoirSampler::try_new(kinds.clone(), cfg, seed).unwrap();
+
+            let mut r0 = 0usize;
+            let mut block_idx = 0usize;
+            while r0 < N {
+                let r1 = (r0 + chunk).min(N);
+                let len = r1 - r0;
+                let rm_slice = &rm_f64[r0 * n_cols..r1 * n_cols];
+                s_rm.push_row_major_f64(rm_slice, len, n_cols, &pool4)
+                    .unwrap();
+
+                // Zero-copy strided ColMajor row sub-block!
+                s_cm.push_col_major_strided_f32(&cm_f32, len, n_cols, N, r0, &pool4)
+                    .unwrap();
+
+                // Sliced CSR with non-zero indptr[0] base offset!
+                let base = indptr[r0];
+                let end = indptr[r1];
+                s_csr
+                    .push_csr_f64(
+                        len,
+                        n_cols,
+                        &indptr[r0..=r1],
+                        &indices[base..end],
+                        &csr_f64[base..end],
+                        &pool4,
+                    )
+                    .unwrap();
+
+                // Alternate dense and CSR chunks to test live DenseCol -> SparseRow transition.
+                if block_idx.is_multiple_of(2) {
+                    s_mix
+                        .push_col_major_strided_f64(&cm_f64, len, n_cols, N, r0, &pool4)
+                        .unwrap();
+                } else {
+                    s_mix
+                        .push_csr_f64(
+                            len,
+                            n_cols,
+                            &indptr[r0..=r1],
+                            &indices[base..end],
+                            &csr_f64[base..end],
+                            &pool4,
+                        )
+                        .unwrap();
+                }
+
+                r0 = r1;
+                block_idx += 1;
+            }
+            assert_eq!(s_rm.finish(&pool4).unwrap(), baseline, "RM chunk={chunk}");
+            assert_eq!(s_cm.finish(&pool4).unwrap(), baseline, "CM chunk={chunk}");
+            assert_eq!(s_csr.finish(&pool4).unwrap(), baseline, "CSR chunk={chunk}");
+            assert_eq!(s_mix.finish(&pool4).unwrap(), baseline, "Mix chunk={chunk}");
+        }
+
+        // 3. Explicit ColMajor f64 parity.
+        let mut s_cm64 = ReservoirSampler::try_new(kinds, cfg, seed).unwrap();
+        s_cm64
+            .push_col_major_f64(&cm_f64, N, n_cols, &pool4)
+            .unwrap();
+        assert_eq!(s_cm64.finish(&pool4).unwrap(), baseline);
+    }
+
+    #[test]
+    fn adaptive_sparse_reservoir_triggers_above_32mib_budget() {
+        // K * F = 200_000 * 32 = 6,400,000 > MAX_DENSE_RESERVOIR_CELLS (4,194,304)
+        let n_cols = 32;
+        let kinds = vec![FeatureKind::Numerical; n_cols];
+        let cfg = BinningConfig {
+            subsample_for_bin: 200_000,
+            ..BinningConfig::default()
+        };
+        let mut sampler = ReservoirSampler::try_new(kinds, cfg, 42).unwrap();
+        assert!(sampler.is_sparse_storage());
+
+        // Push a tiny dense block; must remain in SparseRow without ever allocating 200k*32*8B!
+        let n_rows = 16;
+        let mut data = vec![0.0f64; n_rows * n_cols];
+        for r in 0..n_rows {
+            data[r * n_cols + (r % n_cols)] = (r + 1) as f64;
+        }
+        let pool = ThreadPool::new(2).unwrap();
+        sampler
+            .push_row_major_f64(&data, n_rows, n_cols, &pool)
+            .unwrap();
+        assert!(sampler.is_sparse_storage());
+        let mappers = sampler.finish(&pool).unwrap();
+        assert_eq!(mappers.len(), n_cols);
+    }
+
+    #[test]
+    fn reservoir_algorithm_r_inclusion_probabilities_are_unbiased() {
+        const N: usize = 60;
+        const K: usize = 10;
+        #[cfg(miri)]
+        const TRIALS: usize = 120;
+        #[cfg(not(miri))]
+        const TRIALS: usize = 6_000;
+
+        let mut inclusion = [0usize; N];
+        for trial in 0..TRIALS {
+            let mut rng =
+                Xoshiro256PlusPlus::from_seed(trial as u64).fork_stream(RESERVOIR_STREAM_ID);
+            let mut slots = [0usize; K];
+            for (i, slot) in slots.iter_mut().enumerate() {
+                *slot = i;
+            }
+            for global_row in K..N {
+                let s = rng.next_usize_below(global_row + 1);
+                if s < K {
+                    slots[s] = global_row;
+                }
+            }
+            for &row in &slots {
+                inclusion[row] += 1;
+            }
+        }
+
+        let expected = (TRIALS as f64) * (K as f64) / (N as f64);
+        let std_dev = (expected * (1.0 - (K as f64) / (N as f64))).sqrt();
+        // 5-sigma bound per row catches any systematic LCG/index bias while avoiding flakes.
+        let tol = 5.0 * std_dev;
+        for (row, &cnt) in inclusion.iter().enumerate() {
+            let diff = ((cnt as f64) - expected).abs();
+            assert!(
+                diff <= tol,
+                "row {row} inclusion count {cnt} deviated from expected {expected:.1} by {diff:.1} (> {tol:.1})"
+            );
+        }
+    }
+
+    #[test]
+    fn csr_and_empty_error_validation_contracts() {
+        let pool = ThreadPool::new(1).unwrap();
+        let cfg = BinningConfig::default();
+        let kinds = vec![FeatureKind::Numerical; 4];
+
+        // Empty finish rejected.
+        let empty = ReservoirSampler::try_new(kinds.clone(), cfg, 1).unwrap();
+        assert!(matches!(
+            empty.finish(&pool),
+            Err(ArborError::InvalidData { .. })
+        ));
+
+        let mut sampler = ReservoirSampler::try_new(kinds, cfg, 1).unwrap();
+        // Unsorted column indices [3, 1].
+        assert!(matches!(
+            sampler.push_csr_f32(1, 4, &[0, 2], &[3, 1], &[1.0, 2.0], &pool),
+            Err(ArborError::InvalidData { .. })
+        ));
+        // Duplicate column indices [2, 2].
+        assert!(matches!(
+            sampler.push_csr_f32(1, 4, &[0, 2], &[2, 2], &[1.0, 2.0], &pool),
+            Err(ArborError::InvalidData { .. })
+        ));
+        // Out-of-bounds column index 4 >= n_cols.
+        assert!(matches!(
+            sampler.push_csr_f32(1, 4, &[0, 1], &[4], &[1.0], &pool),
+            Err(ArborError::InvalidData { .. })
+        ));
+        // Non-monotonic indptr.
+        assert!(matches!(
+            sampler.push_csr_f32(2, 4, &[0, 2, 1], &[0, 1], &[1.0, 2.0], &pool),
+            Err(ArborError::InvalidData { .. })
+        ));
+        // Wrong n_cols.
+        assert!(matches!(
+            sampler.push_row_major_f32(&[1.0, 2.0], 1, 2, &pool),
+            Err(ArborError::ShapeMismatch { .. })
+        ));
+        // Zero rows.
+        assert!(matches!(
+            sampler.push_row_major_f32(&[], 0, 4, &pool),
+            Err(ArborError::InvalidData { .. })
+        ));
+        // Invalid strided ColMajor bounds.
+        assert!(matches!(
+            sampler.push_col_major_strided_f32(&[0.0; 16], 3, 4, 4, 2, &pool),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            sampler.push_col_major_strided_f64(&[0.0; 12], 2, 4, 4, 0, &pool),
+            Err(ArborError::ShapeMismatch { .. })
+        ));
+        assert_eq!(sampler.total_rows(), 0);
+    }
+
+    #[test]
+    fn csr_all_zero_and_explicit_negative_zero_match_dense() {
+        let pool = ThreadPool::new(2).unwrap();
+        let kinds = vec![
+            FeatureKind::Numerical,
+            FeatureKind::Categorical { cardinality: 8 },
+        ];
+        let cfg = BinningConfig::default();
+
+        // All-zero CSR block (indptr with non-zero base offset [7, 7, 7, 7, 7]).
+        let mut s_csr_zero = ReservoirSampler::try_new(kinds.clone(), cfg, 11).unwrap();
+        s_csr_zero
+            .push_csr_f64(4, 2, &[7, 7, 7, 7, 7], &[], &[], &pool)
+            .unwrap();
+        let mut s_dense_zero = ReservoirSampler::try_new(kinds.clone(), cfg, 11).unwrap();
+        s_dense_zero
+            .push_row_major_f64(&[-0.0; 8], 4, 2, &pool)
+            .unwrap();
+        assert_eq!(
+            s_csr_zero.global_zero_counts(),
+            s_dense_zero.global_zero_counts()
+        );
+        assert_eq!(
+            s_csr_zero.finish(&pool).unwrap(),
+            s_dense_zero.finish(&pool).unwrap()
+        );
+
+        // Explicit -0.0 and +0.0 stored inside CSR values must equal omitted zeros.
+        let mut s_explicit = ReservoirSampler::try_new(kinds.clone(), cfg, 12).unwrap();
+        s_explicit
+            .push_csr_f64(
+                4,
+                2,
+                &[0, 2, 4, 6, 8],
+                &[0, 1, 0, 1, 0, 1, 0, 1],
+                &[-0.0, -0.0, 0.0, 0.0, 1.0, 2.0, 1.0, 2.0],
+                &pool,
+            )
+            .unwrap();
+        let mut s_omitted = ReservoirSampler::try_new(kinds, cfg, 12).unwrap();
+        s_omitted
+            .push_csr_f64(
+                4,
+                2,
+                &[0, 0, 0, 2, 4],
+                &[0, 1, 0, 1],
+                &[1.0, 2.0, 1.0, 2.0],
+                &pool,
+            )
+            .unwrap();
+        assert_eq!(
+            s_explicit.global_zero_counts(),
+            s_omitted.global_zero_counts()
+        );
+        assert_eq!(
+            s_explicit.finish(&pool).unwrap(),
+            s_omitted.finish(&pool).unwrap()
+        );
+    }
+
+    #[test]
+    fn high_cardinality_capped_set_tracks_unsampled_and_overflow_categories() {
+        let pool = ThreadPool::new(2).unwrap();
+        let kind = FeatureKind::Categorical {
+            cardinality: u32::MAX,
+        };
+        let cfg = BinningConfig {
+            max_bin: 4,
+            min_data_in_bin: 2,
+            subsample_for_bin: 16,
+            ..BinningConfig::default()
+        };
+        let seed = 77_u64;
+
+        // Find an unsampled row for N = 128, K = 16.
+        let mut probe_rng = Xoshiro256PlusPlus::from_seed(seed).fork_stream(RESERVOIR_STREAM_ID);
+        let mut in_res = [false; 128];
+        for flag in in_res.iter_mut().take(16) {
+            *flag = true;
+        }
+        let mut slots: Vec<usize> = (0..16).collect();
+        for global_row in 16..128 {
+            let s = probe_rng.next_usize_below(global_row + 1);
+            if s < 16 {
+                in_res[slots[s]] = false;
+                slots[s] = global_row;
+                in_res[global_row] = true;
+            }
+        }
+        let unsampled: Vec<usize> = (16..128).filter(|&r| !in_res[r]).collect();
+
+        // Case 1: ExactCount branch (3 global cats, 2 sampled, 1 unsampled u32::MAX - 1).
+        let mut col = vec![100_000.0; 128];
+        for (i, v) in col.iter_mut().enumerate() {
+            if i % 2 == 1 {
+                *v = 200_000.0;
+            }
+        }
+        col[unsampled[0]] = f64::from(u32::MAX - 1);
+        let mut s1 = ReservoirSampler::try_new(vec![kind], cfg, seed).unwrap();
+        s1.push_col_major_f64(&col, 128, 1, &pool).unwrap();
+        let m1 = s1.finish(&pool).unwrap();
+        assert!(m1[0].has_missing());
+        assert_eq!(
+            m1[0]
+                .value_to_bin_training(f64::from(u32::MAX - 1), unsampled[0])
+                .unwrap(),
+            m1[0].missing_bin().unwrap()
+        );
+
+        // Case 2: Overflowed branch (> max_bin distinct global categories on unsampled rows).
+        for (k, &row) in unsampled.iter().take(6).enumerate() {
+            col[row] = (500_000 + k) as f64;
+        }
+        let mut s2 = ReservoirSampler::try_new(vec![kind], cfg, seed).unwrap();
+        s2.push_col_major_f64(&col, 128, 1, &pool).unwrap();
+        let m2 = s2.finish(&pool).unwrap();
+        assert!(m2[0].has_missing());
+        assert_eq!(
+            m2[0]
+                .value_to_bin_training(500_005.0, unsampled[5])
+                .unwrap(),
+            m2[0].missing_bin().unwrap()
+        );
+    }
+
+    #[test]
+    fn parallel_multi_error_selection_is_deterministic_across_threads_and_formats() {
+        #[cfg(miri)]
+        const N: usize = 40;
+        #[cfg(not(miri))]
+        const N: usize = 2_500;
+
+        let kinds = vec![
+            FeatureKind::Numerical,
+            FeatureKind::Numerical,
+            FeatureKind::Categorical { cardinality: 16 },
+            FeatureKind::Numerical,
+        ];
+        let n_cols = kinds.len();
+        let cfg = BinningConfig::default();
+
+        let mut rm = vec![1.0f32; N * n_cols];
+        // Plant TWO errors in different chunks: earlier row `r_early` col `2` (fractional cat)
+        // and later row `r_late` col `0` (+inf). Lexicographically smallest `(r, c)` must win!
+        let r_early = N / 5;
+        let r_late = (4 * N) / 5;
+        rm[r_early * n_cols + 2] = 1.5;
+        rm[r_late * n_cols] = f32::INFINITY;
+
+        let cm = dense_to_col_major(&rm, N, n_cols);
+        let (indptr, indices, csr_vals) = dense_to_csr(&rm, N, n_cols);
+
+        let pool1 = ThreadPool::new(1).unwrap();
+        let pool4 = ThreadPool::new(4).unwrap();
+
+        let mut s1 = ReservoirSampler::try_new(kinds.clone(), cfg, 5).unwrap();
+        let err_1t = s1.push_row_major_f32(&rm, N, n_cols, &pool1).unwrap_err();
+        assert!(matches!(err_1t, ArborError::InvalidData { .. }));
+
+        let mut s4_rm = ReservoirSampler::try_new(kinds.clone(), cfg, 5).unwrap();
+        assert_eq!(
+            s4_rm
+                .push_row_major_f32(&rm, N, n_cols, &pool4)
+                .unwrap_err(),
+            err_1t
+        );
+
+        let mut s4_cm = ReservoirSampler::try_new(kinds.clone(), cfg, 5).unwrap();
+        let err_cm = s4_cm
+            .push_col_major_f32(&cm, N, n_cols, &pool4)
+            .unwrap_err();
+        assert!(matches!(err_cm, ArborError::InvalidData { .. }));
+
+        let mut s4_csr = ReservoirSampler::try_new(kinds, cfg, 5).unwrap();
+        let err_csr = s4_csr
+            .push_csr_f32(N, n_cols, &indptr, &indices, &csr_vals, &pool4)
+            .unwrap_err();
+        assert!(matches!(err_csr, ArborError::InvalidData { .. }));
+    }
+}
