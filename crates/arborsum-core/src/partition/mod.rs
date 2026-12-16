@@ -403,8 +403,8 @@ impl PartitionColumn<'_> {
 /// [`PartitionBackend::Avx2`] enable direct differential testing and micro-benchmarking.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PartitionBackend {
-    /// Automatically dispatches to the runtime AVX2 kernel on `x86_64` when supported
-    /// (and not running under Miri), falling back transparently to the safe scalar kernel.
+    /// Automatically dispatches to the runtime AVX2 kernel on `x86_64` when supported,
+    /// falling back transparently to the safe scalar kernel otherwise.
     #[default]
     Auto,
     /// Forces the 100% safe branchless scalar reference kernel.
@@ -416,14 +416,14 @@ pub enum PartitionBackend {
     Avx2,
 }
 
-/// Returns `true` when the runtime CPU supports AVX2 and execution is not under Miri.
+/// Returns `true` when the runtime CPU supports AVX2.
 #[inline]
 pub fn is_avx2_available() -> bool {
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[cfg(target_arch = "x86_64")]
     {
         std::arch::is_x86_feature_detected!("avx2")
     }
-    #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+    #[cfg(not(target_arch = "x86_64"))]
     {
         false
     }

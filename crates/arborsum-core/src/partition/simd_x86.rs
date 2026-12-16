@@ -7,9 +7,6 @@
 
 #![deny(unsafe_code)]
 
-use crate::parallel::CacheLineAligned;
-
-#[cfg(not(miri))]
 use core::arch::x86_64::{
     __m128i, __m256i, _mm_andnot_si128, _mm_cmpeq_epi8, _mm_cvtsi64_si128, _mm_min_epu8,
     _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8, _mm256_cmpgt_epi32, _mm256_cvtepu8_epi32,
@@ -17,9 +14,8 @@ use core::arch::x86_64::{
     _mm256_storeu_si256, _mm256_xor_si256,
 };
 
-#[cfg(not(miri))]
 use crate::error::{ArborError, Result};
-#[cfg(not(miri))]
+use crate::parallel::CacheLineAligned;
 use crate::partition::{ScatterCursor, SplitDecision, SplitKind, oob_index_error};
 
 /// Missing-bin adjustment mode for numerical `DenseU8` AVX2 comparisons.
@@ -61,7 +57,6 @@ const _: () = {
 };
 
 /// Classifies whether numerical `bin <= threshold` needs an explicit missing-bin override.
-#[cfg(any(not(miri), test))]
 #[inline]
 const fn classify_numerical_missing(
     threshold: u8,
@@ -86,7 +81,6 @@ const fn classify_numerical_missing(
 }
 
 /// Evaluates an 8-bit `left_mask` from 8 validated `u8` bins via a pre-folded 256-bit LUT.
-#[cfg(any(not(miri), test))]
 #[inline]
 const fn eval_8_bins_lut(bytes: [u8; 8], lut: &[u64; 4]) -> usize {
     let mut left_mask = 0usize;
@@ -101,7 +95,6 @@ const fn eval_8_bins_lut(bytes: [u8; 8], lut: &[u64; 4]) -> usize {
 }
 
 /// Loads 8 `u32` sample indices from an exact 8-element array into a 256-bit AVX2 register.
-#[cfg(not(miri))]
 #[inline]
 #[target_feature(enable = "avx2")]
 #[allow(unsafe_code)]
@@ -112,7 +105,6 @@ fn load_u32x8(src: &[u32; 8]) -> __m256i {
 }
 
 /// Stores 8 `u32` sample indices from a 256-bit AVX2 register into an exact 8-element array.
-#[cfg(not(miri))]
 #[inline]
 #[target_feature(enable = "avx2")]
 #[allow(unsafe_code)]
@@ -123,7 +115,6 @@ fn store_u32x8(dst: &mut [u32; 8], v: __m256i) {
 }
 
 /// Locates the first out-of-bounds lane in `lanes` to construct a structured [`ArborError`].
-#[cfg(not(miri))]
 #[cold]
 #[inline(never)]
 fn find_first_oob_error(lanes: [u32; 8], bins_len: usize) -> ArborError {
@@ -140,7 +131,6 @@ fn find_first_oob_error(lanes: [u32; 8], bins_len: usize) -> ArborError {
 ///
 /// Self-contained safe abstraction: it is impossible to reach `bins.get_unchecked` without the
 /// preceding vectorized bounds proof succeeding for all 8 lanes.
-#[cfg(not(miri))]
 #[inline]
 #[target_feature(enable = "avx2")]
 #[allow(unsafe_code)]
@@ -177,7 +167,6 @@ fn checked_load_and_gather_8_bins_avx2(bins: &[u8], lanes: [u32; 8]) -> Result<(
 }
 
 /// Computes an 8-bit `left_mask` (`0..256`) for 8 packed `u8` bins using unsigned SSE2/AVX2 ops.
-#[cfg(not(miri))]
 #[inline]
 #[target_feature(enable = "avx2")]
 fn numerical_8_mask<const MISSING_MODE: u8>(
@@ -199,7 +188,6 @@ fn numerical_8_mask<const MISSING_MODE: u8>(
 
 /// Compresses 8 `u32` lanes in `v_idx` into `left_dst` (for `left_mask`) and `right_dst`
 /// (for `left_mask ^ 0xFF`) in exact ascending lane order using the 2 KiB L1d LUT.
-#[cfg(not(miri))]
 #[inline]
 #[target_feature(enable = "avx2")]
 fn compress_store_8_avx2(
@@ -221,7 +209,6 @@ fn compress_store_8_avx2(
 }
 
 /// Monomorphized numerical single-pass in-place-left / scratch-right AVX2 kernel.
-#[cfg(not(miri))]
 #[target_feature(enable = "avx2")]
 fn partition_dense_u8_inplace_left_numerical_avx2<const MISSING_MODE: u8>(
     active: &mut [u32],
@@ -283,7 +270,6 @@ fn partition_dense_u8_inplace_left_numerical_avx2<const MISSING_MODE: u8>(
 }
 
 /// Categorical bitset single-pass in-place-left / scratch-right AVX2 kernel.
-#[cfg(not(miri))]
 #[target_feature(enable = "avx2")]
 fn partition_dense_u8_inplace_left_cat_avx2(
     active: &mut [u32],
@@ -337,7 +323,6 @@ fn partition_dense_u8_inplace_left_cat_avx2(
 }
 
 /// Unified AVX2 single-pass dispatcher (inside `#[target_feature(enable = "avx2")]`).
-#[cfg(not(miri))]
 #[target_feature(enable = "avx2")]
 fn partition_dense_u8_inplace_left_avx2_inner(
     active: &mut [u32],
@@ -382,7 +367,6 @@ fn partition_dense_u8_inplace_left_avx2_inner(
 }
 
 /// Monomorphized Pass-1 decision bitmap evaluation for numerical `DenseU8` (`<= 512` rows).
-#[cfg(not(miri))]
 #[target_feature(enable = "avx2")]
 fn eval_dense_u8_block_numerical_avx2<const MISSING_MODE: u8>(
     indices: &[u32],
@@ -424,7 +408,6 @@ fn eval_dense_u8_block_numerical_avx2<const MISSING_MODE: u8>(
 }
 
 /// Pass-1 decision bitmap evaluation for categorical `DenseU8` (`<= 512` rows).
-#[cfg(not(miri))]
 #[target_feature(enable = "avx2")]
 fn eval_dense_u8_block_cat_avx2(
     indices: &[u32],
@@ -461,7 +444,6 @@ fn eval_dense_u8_block_cat_avx2(
 }
 
 /// Unified AVX2 Pass-1 block evaluator (inside `#[target_feature(enable = "avx2")]`).
-#[cfg(not(miri))]
 #[target_feature(enable = "avx2")]
 fn eval_dense_u8_block_avx2_inner(
     indices: &[u32],
@@ -495,7 +477,6 @@ fn eval_dense_u8_block_avx2_inner(
 /// Exact-length safe: uses full 8-wide `_mm256_storeu_si256` whenever both output slices have
 /// at least 8 remaining elements, and cleanly handles the final `<= 7` elements via a stack
 /// staging array without ever writing past `dst.left_out.len()` or `dst.right_out.len()`.
-#[cfg(not(miri))]
 #[target_feature(enable = "avx2")]
 fn compress_block_from_bitmap_avx2_inner(
     indices: &[u32],
@@ -590,8 +571,7 @@ fn compress_block_from_bitmap_avx2_inner(
 
 /// Safe runtime-dispatched single-pass in-place-left / scratch-right AVX2 entry point.
 ///
-/// Caller must have verified [`crate::partition::is_avx2_available()`] is `true`.
-#[cfg(not(miri))]
+/// Panics if invoked on a CPU without runtime AVX2 support.
 #[inline]
 #[allow(unsafe_code)]
 pub(crate) fn partition_dense_u8_inplace_left_avx2(
@@ -600,15 +580,19 @@ pub(crate) fn partition_dense_u8_inplace_left_avx2(
     bins: &[u8],
     decision: SplitDecision<'_>,
 ) -> Result<(usize, usize)> {
-    debug_assert!(crate::partition::is_avx2_available());
-    // SAFETY: Caller verified runtime AVX2 support via `is_avx2_available()`.
+    assert!(
+        std::arch::is_x86_feature_detected!("avx2"),
+        "AVX2 partition kernel requires runtime AVX2 support"
+    );
+    // SAFETY: The immediately preceding `assert!` verified `is_x86_feature_detected!("avx2")`
+    // at runtime on this `x86_64` host before invoking the `#[target_feature(enable = "avx2")]`
+    // kernel.
     unsafe { partition_dense_u8_inplace_left_avx2_inner(active, right_scratch, bins, decision) }
 }
 
 /// Safe runtime-dispatched Pass-1 `DenseU8` decision bitmap evaluation entry point.
 ///
-/// Caller must have verified [`crate::partition::is_avx2_available()`] is `true`.
-#[cfg(not(miri))]
+/// Panics if invoked on a CPU without runtime AVX2 support.
 #[inline]
 #[allow(unsafe_code)]
 pub(crate) fn eval_dense_u8_block_avx2(
@@ -617,15 +601,19 @@ pub(crate) fn eval_dense_u8_block_avx2(
     decision: SplitDecision<'_>,
     lut: &[u64; 4],
 ) -> Result<([u64; 8], u16)> {
-    debug_assert!(crate::partition::is_avx2_available());
-    // SAFETY: Caller verified runtime AVX2 support via `is_avx2_available()`.
+    assert!(
+        std::arch::is_x86_feature_detected!("avx2"),
+        "AVX2 partition kernel requires runtime AVX2 support"
+    );
+    // SAFETY: The immediately preceding `assert!` verified `is_x86_feature_detected!("avx2")`
+    // at runtime on this `x86_64` host before invoking the `#[target_feature(enable = "avx2")]`
+    // kernel.
     unsafe { eval_dense_u8_block_avx2_inner(indices, bins, decision, lut) }
 }
 
 /// Safe runtime-dispatched Pass-2 bitmap-driven LUT-compress entry point.
 ///
-/// Caller must have verified [`crate::partition::is_avx2_available()`] is `true`.
-#[cfg(not(miri))]
+/// Panics if invoked on a CPU without runtime AVX2 support.
 #[inline]
 #[allow(unsafe_code)]
 pub(crate) fn compress_block_from_bitmap_avx2(
@@ -634,8 +622,13 @@ pub(crate) fn compress_block_from_bitmap_avx2(
     block_left: usize,
     dst: &mut ScatterCursor<'_>,
 ) {
-    debug_assert!(crate::partition::is_avx2_available());
-    // SAFETY: Caller verified runtime AVX2 support via `is_avx2_available()`.
+    assert!(
+        std::arch::is_x86_feature_detected!("avx2"),
+        "AVX2 partition kernel requires runtime AVX2 support"
+    );
+    // SAFETY: The immediately preceding `assert!` verified `is_x86_feature_detected!("avx2")`
+    // at runtime on this `x86_64` host before invoking the `#[target_feature(enable = "avx2")]`
+    // kernel.
     unsafe { compress_block_from_bitmap_avx2_inner(indices, words, block_left, dst) };
 }
 

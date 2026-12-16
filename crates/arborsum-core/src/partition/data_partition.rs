@@ -14,7 +14,7 @@ use crate::partition::scalar::{
     eval_sparse_block_scalar, partition_dense_u8_inplace_left_scalar,
     partition_sparse_inplace_left_scalar, scan_indices_bounds_and_sorted,
 };
-#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[cfg(target_arch = "x86_64")]
 use crate::partition::simd_x86::{
     compress_block_from_bitmap_avx2, eval_dense_u8_block_avx2, partition_dense_u8_inplace_left_avx2,
 };
@@ -198,7 +198,7 @@ impl DataPartition {
     /// - Under `determinism.deterministic == false`, uses hybrid-locality dynamic chunking so
     ///   fast cores naturally claim and scatter more L2-warm work.
     /// - Returns [`ArborError::InvalidConfig`] if [`PartitionBackend::Avx2`] is selected on a
-    ///   platform or runtime (such as Miri) where AVX2 is unavailable.
+    ///   platform or runtime where AVX2 is unavailable.
     pub fn split(
         &mut self,
         indices: &mut DoubleIndexBuf,
@@ -697,7 +697,7 @@ fn partition_dense_u8_dispatch(
     decision: SplitDecision<'_>,
     use_avx2: bool,
 ) -> Result<(usize, usize)> {
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[cfg(target_arch = "x86_64")]
     if use_avx2 {
         return partition_dense_u8_inplace_left_avx2(active, right_scratch, bins, decision);
     }
@@ -718,13 +718,13 @@ fn eval_block_dispatch(
     let res = match column {
         PartitionColumn::Trivial { .. } => unreachable!("Trivial handled before parallel dispatch"),
         PartitionColumn::DenseU8 { bins, .. } => {
-            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            #[cfg(target_arch = "x86_64")]
             if use_avx2 {
                 eval_dense_u8_block_avx2(indices, bins, decision, lut)
             } else {
                 eval_dense_u8_block_scalar(indices, bins, lut)
             }
-            #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+            #[cfg(not(target_arch = "x86_64"))]
             {
                 let _ = use_avx2;
                 eval_dense_u8_block_scalar(indices, bins, lut)
@@ -782,7 +782,7 @@ fn compress_block_dispatch(
     dst: &mut ScatterCursor<'_>,
     use_avx2: bool,
 ) {
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[cfg(target_arch = "x86_64")]
     if use_avx2 {
         compress_block_from_bitmap_avx2(indices, words, block_left, dst);
         return;
