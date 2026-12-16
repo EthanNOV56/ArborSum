@@ -87,5 +87,9 @@ bench-m3 *args:
 bench-m4 *args:
     cargo run --release -p arborsum-bench -- bench-m4 {{args}}
 
+# Run Milestone M5 categorical parity, 7 new objectives, GOSS, constraints, and early-stopping benchmarks (pass CLI flags, e.g. `--suite all --smoke`)
+bench-m5 *args:
+    cargo run --release -p arborsum-bench -- bench-m5 {{args}}
+
 # Run full local CI verification sequentially
 ci: fmt-check clippy test doc deny

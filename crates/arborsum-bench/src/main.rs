@@ -20,6 +20,9 @@ use arborsum_bench::m4_bench::{
     M4BackendMode, M4BenchConfig, M4OracleWorkload, M4Scale, M4Suite, render_m4_bench_markdown,
     run_m4_bench, run_m4_perf_worker,
 };
+use arborsum_bench::m5_bench::{
+    M5BenchConfig, M5Scale, M5Suite, render_m5_bench_markdown, run_m5_bench, run_m5_perf_worker,
+};
 use arborsum_bench::oracle::{OracleCompareConfig, run_oracle_compare};
 use arborsum_bench::report::{
     render_generate_markdown, render_oracle_compare_markdown, run_generate, write_json_file,
@@ -57,6 +60,9 @@ enum Command {
     /// Run Milestone M4 compression kernels, mode-switching crossover, and flagship C++ oracle benchmarks.
     #[command(name = "bench-m4")]
     BenchM4(BenchM4Args),
+    /// Run Milestone M5 categorical parity, 7 new objectives, GOSS, constraints, and early-stopping benchmarks.
+    #[command(name = "bench-m5")]
+    BenchM5(BenchM5Args),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -134,6 +140,16 @@ impl From<ScaleArg> for M3Scale {
 }
 
 impl From<ScaleArg> for M4Scale {
+    fn from(value: ScaleArg) -> Self {
+        match value {
+            ScaleArg::Smoke => Self::Smoke,
+            ScaleArg::Standard => Self::Standard,
+            ScaleArg::Full => Self::Full,
+        }
+    }
+}
+
+impl From<ScaleArg> for M5Scale {
     fn from(value: ScaleArg) -> Self {
         match value {
             ScaleArg::Smoke => Self::Smoke,
@@ -761,6 +777,97 @@ struct BenchM4Args {
     perf_worker: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum M5SuiteArg {
+    /// Run all three Milestone M5 suites (`categorical-parity`, `objectives-suite`, `constraints-early-stop`).
+    #[value(name = "all")]
+    All,
+    /// Run only Suite 1 (`CategoricalRich` Fisher categorical parity vs LightGBM and XGBoost).
+    #[value(name = "categorical-parity")]
+    CategoricalParity,
+    /// Run only Suite 2 (all 7 new M5 objectives vs LightGBM and XGBoost).
+    #[value(name = "objectives-suite")]
+    ObjectivesSuite,
+    /// Run only Suite 3 (GOSS, monotone & interaction constraints, and incremental early stopping).
+    #[value(name = "constraints-early-stop")]
+    ConstraintsEarlyStop,
+}
+
+impl From<M5SuiteArg> for M5Suite {
+    fn from(value: M5SuiteArg) -> Self {
+        match value {
+            M5SuiteArg::All => Self::All,
+            M5SuiteArg::CategoricalParity => Self::CategoricalParity,
+            M5SuiteArg::ObjectivesSuite => Self::ObjectivesSuite,
+            M5SuiteArg::ConstraintsEarlyStop => Self::ConstraintsEarlyStop,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct BenchM5Args {
+    /// Benchmark suite selector (`all`, `categorical-parity`, `objectives-suite`, `constraints-early-stop`).
+    #[arg(long, value_enum, default_value_t = M5SuiteArg::All)]
+    suite: M5SuiteArg,
+    /// Dataset scale tier (`--smoke` overrides this to `smoke`).
+    #[arg(long, value_enum, default_value_t = ScaleArg::Standard)]
+    scale: ScaleArg,
+    /// Explicit thread count (omitted auto-detects L3-coherent cores via `CpuTopology::detect()`).
+    #[arg(long)]
+    threads: Option<usize>,
+    /// Measurement repeat count (defaults to `1` in smoke, `3` in standard, `5` in full; `0` rejected).
+    #[arg(long)]
+    repeats: Option<usize>,
+    /// Busy-wait spin iterations before OS condition-variable parking.
+    #[arg(long, default_value_t = DEFAULT_SPIN_ITERS)]
+    spin_iters: u32,
+    /// Number of boosting iterations (defaults to `10` smoke, `50` standard, `100` full; `0` rejected).
+    #[arg(long)]
+    n_estimators: Option<u32>,
+    /// Boosting learning rate (`eta`).
+    #[arg(long, default_value_t = 0.1)]
+    learning_rate: f64,
+    /// Maximum leaves per tree (`num_leaves` / `max_leaves`).
+    #[arg(long, default_value_t = 31)]
+    num_leaves: u32,
+    /// Master deterministic PRNG seed for dataset generation and model training.
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    /// Enforce bit-exact `1T == NT` determinism in ArborSum and `deterministic=true` in LightGBM.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    deterministic: bool,
+    /// Run fast smoke dimensions and iteration counts for CI and verification.
+    #[arg(long, default_value_t = false)]
+    smoke: bool,
+    /// Collect Linux `perf stat -x, --no-scale` hardware counters during benchmark runs.
+    #[arg(long, default_value_t = false)]
+    perf_stat: bool,
+    /// Optional CPU list passed to `taskset -c <LIST>` outside `perf stat` (e.g. `0-5`, `0-15`).
+    #[arg(long)]
+    pin_cpus: Option<String>,
+    /// Optional persistent working directory for oracle CSVs, models, and prediction files.
+    #[arg(long)]
+    work_dir: Option<PathBuf>,
+    /// Explicit path to the `lightgbm` executable (overrides `ARBORSUM_LIGHTGBM_BIN` and `PATH`).
+    #[arg(long)]
+    lightgbm_bin: Option<PathBuf>,
+    /// Explicit path to the `xgb_oracle` executable (overrides `ARBORSUM_XGBOOST_BIN` and `PATH`).
+    #[arg(long)]
+    xgboost_bin: Option<PathBuf>,
+    /// Exit with an error if required LightGBM or `xgb_oracle` binaries cannot be located.
+    #[arg(long, default_value_t = false)]
+    require_oracles: bool,
+    /// Optional path to write structured JSON report.
+    #[arg(long)]
+    json_out: Option<PathBuf>,
+    /// Optional path to write GitHub-Flavored Markdown report.
+    #[arg(long)]
+    md_out: Option<PathBuf>,
+    /// Internal single-target worker used when `--perf-stat` spawns monitored subprocesses.
+    #[arg(long, hide = true)]
+    perf_worker: Option<String>,
+}
+
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Generate(args) => {
@@ -932,6 +1039,41 @@ fn run(cli: Cli) -> Result<()> {
             }
             let report = run_m4_bench(&cfg)?;
             let md = render_m4_bench_markdown(&report);
+            print!("{md}");
+            if let Some(md_path) = &args.md_out {
+                write_text_file(&md, md_path)?;
+            }
+            if let Some(json_path) = &args.json_out {
+                write_json_file(&report, json_path)?;
+            }
+            Ok(())
+        }
+        Command::BenchM5(args) => {
+            let cfg = M5BenchConfig {
+                suite: args.suite.into(),
+                scale: args.scale.into(),
+                seed: args.seed,
+                threads: args.threads,
+                repeats: args.repeats,
+                spin_iters: args.spin_iters,
+                n_estimators: args.n_estimators,
+                learning_rate: args.learning_rate,
+                num_leaves: args.num_leaves,
+                deterministic: args.deterministic,
+                train_fraction: 0.8,
+                smoke: args.smoke,
+                perf_stat: args.perf_stat,
+                pin_cpus: args.pin_cpus,
+                work_dir: args.work_dir,
+                lightgbm_bin: args.lightgbm_bin,
+                xgboost_bin: args.xgboost_bin,
+                require_oracles: args.require_oracles,
+            };
+            if let Some(worker_spec) = args.perf_worker {
+                return run_m5_perf_worker(&cfg, &worker_spec);
+            }
+            let report = run_m5_bench(&cfg)?;
+            let md = render_m5_bench_markdown(&report);
             print!("{md}");
             if let Some(md_path) = &args.md_out {
                 write_text_file(&md, md_path)?;

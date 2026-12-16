@@ -29,6 +29,10 @@ use arborsum_bench::m4_bench::{
     M4OracleWorkload, M4Scale, M4Suite, render_m4_bench_markdown, run_m4_bench_with_env,
     run_m4_perf_worker,
 };
+use arborsum_bench::m5_bench::{
+    M5_MONOTONE_CHECK_PAIRS, M5BenchConfig, M5BenchReport, M5Engine, M5RunStatus, M5Scale, M5Suite,
+    render_m5_bench_markdown, run_m5_bench_with_env, run_m5_perf_worker,
+};
 use arborsum_bench::oracle::{
     DEFAULT_LIGHTGBM_EXE, DEFAULT_XGBOOST_EXE, ENV_LIGHTGBM_BIN, ENV_XGBOOST_BIN, GroundTruthEval,
     OracleCompareConfig, OracleCompareReport, OracleDiscoverySource, OracleEngine, OracleRunStatus,
@@ -3509,4 +3513,638 @@ EOF
     assert!(run_m4_perf_worker(&worker_cfg, "hist:unknown:scalar").is_err());
     assert!(run_m4_perf_worker(&worker_cfg, "part:unknown:1t").is_err());
     assert!(run_m4_perf_worker(&worker_cfg, "oracle:dense-u4-lowcard:unknown").is_err());
+}
+
+fn assert_rel_close(a: f64, b: f64, label: &str) {
+    assert!(
+        (a - b).abs() <= 1e-12 * b.abs().max(1.0),
+        "{label}: relative mismatch a={a:e}, b={b:e}"
+    );
+}
+
+#[test]
+fn m5_bench_cli_smoke_emits_valid_json_and_markdown() {
+    let tmp = TempDirGuard::new("m5_cli_smoke");
+    let json_path = tmp.path().join("reports/m5.json");
+    let md_path = tmp.path().join("reports/m5.md");
+
+    let t0 = std::time::Instant::now();
+    let output = Command::new(env!("CARGO_BIN_EXE_arborsum-bench"))
+        .env_remove(ENV_LIGHTGBM_BIN)
+        .env_remove(ENV_XGBOOST_BIN)
+        .env("PATH", "")
+        .args([
+            "bench-m5",
+            "--suite",
+            "all",
+            "--threads",
+            "2",
+            "--repeats",
+            "1",
+            "--smoke",
+            "--json-out",
+        ])
+        .arg(&json_path)
+        .arg("--md-out")
+        .arg(&md_path)
+        .output()
+        .expect("execute arborsum-bench bench-m5");
+    let elapsed = t0.elapsed();
+
+    assert!(
+        output.status.success(),
+        "bench-m5 CLI smoke failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        elapsed.as_secs_f64() < 10.0,
+        "bench-m5 --smoke took {:.2}s (expected < 10s)",
+        elapsed.as_secs_f64()
+    );
+
+    let stdout = String::from_utf8(output.stdout).expect("valid utf8 stdout");
+    assert!(stdout.contains("# ArborSum M5 Full Industrial GBDT & C++ Parity Report"));
+    assert!(stdout.contains("## Suite 1: Categorical Parity (`WorkloadKind::CategoricalRich`)"));
+    assert!(stdout.contains("## Suite 2: All 7 New M5 Objectives vs LightGBM & XGBoost"));
+    assert!(
+        stdout.contains("## Suite 3: GOSS, Monotone & Interaction Constraints, and Early Stopping")
+    );
+
+    let md_file = fs::read_to_string(&md_path).expect("read m5 markdown output");
+    assert_eq!(md_file, stdout);
+
+    let json_text = fs::read_to_string(&json_path).expect("read m5 json output");
+    let report: M5BenchReport = serde_json::from_str(&json_text).expect("parse bench-m5 json");
+    assert_eq!(report.suite, "all");
+    assert_eq!(report.scale, "smoke");
+    assert_eq!(report.requested_threads, Some(2));
+    assert_eq!(report.effective_threads, 2);
+    assert_eq!(report.requested_repeats, Some(1));
+    assert_eq!(report.effective_repeats, 1);
+    assert!(report.smoke);
+
+    // Suite 1: CategoricalRich binary + regression
+    assert_eq!(report.categorical_parity.len(), 2);
+    for task in &report.categorical_parity {
+        assert!(!task.categorical_cols.is_empty());
+        assert!(task.max_cardinality >= 256);
+        assert!(task.fisher_beats_numerical_baseline);
+        assert!(task.determinism_1t_vs_nt_verified);
+        assert!(task.raw_vs_quant_zero_ulp_verified);
+        assert_eq!(task.raw_vs_quant_max_abs_diff, 0.0);
+        assert!(task.raw_vs_quant_adversarial_rows >= 100);
+        assert_eq!(task.runs.len(), 4);
+        for run in &task.runs {
+            match run.engine {
+                M5Engine::ArborsumFisher => match &run.outcome {
+                    M5RunStatus::Completed(m) => {
+                        assert!(m.categorical_split_count.is_some_and(|c| c > 0));
+                        assert_eq!(m.determinism_1t_vs_nt_verified, Some(true));
+                        assert!(m.validation.primary_value.is_finite());
+                    }
+                    M5RunStatus::Skipped { reason } => panic!("unexpected skip: {reason}"),
+                },
+                M5Engine::ArborsumNumericalBaseline => {
+                    assert!(matches!(run.outcome, M5RunStatus::Completed(_)));
+                }
+                M5Engine::Lightgbm | M5Engine::Xgboost => {
+                    assert!(matches!(run.outcome, M5RunStatus::Skipped { .. }));
+                }
+                other => panic!("unexpected engine in Suite 1: {other:?}"),
+            }
+        }
+    }
+
+    // Suite 2: All 7 new M5 objectives (8 cases including Quantile 0.1 and 0.9)
+    assert_eq!(report.objectives_suite.len(), 8);
+    let expected_cases = [
+        "l1",
+        "huber",
+        "quantile-p10",
+        "quantile-p90",
+        "poisson",
+        "tweedie-p15",
+        "multiclass-k4",
+        "lambdarank-ndcg5",
+    ];
+    for (case, expected_id) in report.objectives_suite.iter().zip(expected_cases.iter()) {
+        assert_eq!(case.case_id, *expected_id);
+        assert!(case.determinism_1t_vs_nt_verified);
+        assert!(case.zero_nan_verified);
+        if *expected_id == "lambdarank-ndcg5" {
+            assert!(
+                case.degenerate_groups_embedded > 0,
+                "expected embedded 1-row/all-zero/all-equal degenerate groups"
+            );
+        }
+        assert_eq!(case.runs.len(), 3);
+        match &case.runs[0].outcome {
+            M5RunStatus::Completed(m) => {
+                assert!(m.validation.primary_value.is_finite());
+                assert!(m.train_total_ms.is_finite() && m.train_total_ms >= 0.0);
+                if *expected_id == "multiclass-k4" {
+                    let acc = m.validation.secondary_value.expect("multiclass accuracy");
+                    assert!((0.0..=1.0).contains(&acc) && acc > 0.25);
+                }
+            }
+            M5RunStatus::Skipped { reason } => panic!("unexpected skip: {reason}"),
+        }
+        assert!(matches!(case.runs[1].outcome, M5RunStatus::Skipped { .. }));
+        assert!(matches!(case.runs[2].outcome, M5RunStatus::Skipped { .. }));
+    }
+
+    // Suite 3: GOSS, Monotone (L2 + L1), Interaction, Incremental Early Stopping
+    let s3 = report
+        .constraints_early_stop
+        .as_ref()
+        .expect("constraints_early_stop");
+    assert!(s3.goss.determinism_1t_vs_nt_verified);
+    assert!(s3.goss.goss_boost_speedup.is_finite() && s3.goss.goss_boost_speedup > 0.0);
+    assert!(matches!(s3.goss.lightgbm_goss, M5RunStatus::Skipped { .. }));
+
+    assert_eq!(s3.monotone.len(), 2);
+    assert_eq!(s3.monotone[0].objective, "l2");
+    assert_eq!(s3.monotone[1].objective, "l1");
+    for m in &s3.monotone {
+        assert_eq!(m.checked_pairs, M5_MONOTONE_CHECK_PAIRS);
+        assert_eq!(m.violations, 0);
+        assert!(m.determinism_1t_vs_nt_verified);
+        assert!(m.constrained_metric.is_finite());
+    }
+
+    assert!(s3.interaction.total_paths_checked > 0);
+    assert_eq!(s3.interaction.illegal_paths, 0);
+    assert!(s3.interaction.determinism_1t_vs_nt_verified);
+
+    assert_eq!(s3.early_stopping.len(), 3);
+    for es in &s3.early_stopping {
+        assert!(
+            es.stopped_early,
+            "{}: expected early stopping before max_estimators={}",
+            es.case_id, es.max_estimators
+        );
+        assert_eq!(es.retained_trees, es.best_iteration + 1);
+        assert!(es.retained_trees < es.max_estimators as usize);
+        assert!(es.incremental_vs_batch_zero_ulp);
+        assert_eq!(es.incremental_vs_batch_max_abs_diff, 0.0);
+        assert!(es.determinism_1t_vs_nt_verified);
+        assert!(es.best_score.is_finite());
+    }
+}
+
+#[test]
+fn m5_bench_cli_and_config_reject_invalid_flags_without_clamping() {
+    for (args, expected_substr) in [
+        (
+            vec![
+                "bench-m5",
+                "--suite",
+                "categorical-parity",
+                "--smoke",
+                "--threads",
+                "0",
+            ],
+            "num_threads",
+        ),
+        (
+            vec![
+                "bench-m5",
+                "--suite",
+                "categorical-parity",
+                "--smoke",
+                "--repeats",
+                "0",
+            ],
+            "repeats",
+        ),
+        (
+            vec![
+                "bench-m5",
+                "--suite",
+                "categorical-parity",
+                "--smoke",
+                "--n-estimators",
+                "0",
+            ],
+            "n_estimators",
+        ),
+        (
+            vec!["bench-m5", "--suite", "unknown-suite", "--smoke"],
+            "unknown-suite",
+        ),
+        (
+            vec!["bench-m5", "--suite", "all", "--unknown-flag"],
+            "--unknown-flag",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_arborsum-bench"))
+            .args(&args)
+            .output()
+            .expect("execute arborsum-bench bench-m5 invalid args");
+        assert!(
+            !output.status.success(),
+            "expected failure for args {args:?}, got exit 0"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(expected_substr),
+            "expected '{expected_substr}' in stderr for {args:?}, got: {stderr}"
+        );
+    }
+
+    let base = M5BenchConfig {
+        suite: M5Suite::CategoricalParity,
+        scale: M5Scale::Smoke,
+        smoke: true,
+        threads: Some(2),
+        repeats: Some(1),
+        ..M5BenchConfig::default()
+    };
+
+    for (bad_cfg, expected_field) in [
+        (
+            M5BenchConfig {
+                threads: Some(0),
+                ..base.clone()
+            },
+            "num_threads",
+        ),
+        (
+            M5BenchConfig {
+                threads: Some(MAX_POOL_THREADS + 1),
+                ..base.clone()
+            },
+            "num_threads",
+        ),
+        (
+            M5BenchConfig {
+                repeats: Some(0),
+                ..base.clone()
+            },
+            "repeats",
+        ),
+        (
+            M5BenchConfig {
+                n_estimators: Some(0),
+                ..base.clone()
+            },
+            "n_estimators",
+        ),
+        (
+            M5BenchConfig {
+                learning_rate: 0.0,
+                ..base.clone()
+            },
+            "learning_rate",
+        ),
+        (
+            M5BenchConfig {
+                learning_rate: f64::NAN,
+                ..base.clone()
+            },
+            "learning_rate",
+        ),
+        (
+            M5BenchConfig {
+                num_leaves: 1,
+                ..base.clone()
+            },
+            "num_leaves",
+        ),
+        (
+            M5BenchConfig {
+                train_fraction: 1.0,
+                ..base.clone()
+            },
+            "train_fraction",
+        ),
+        (
+            M5BenchConfig {
+                pin_cpus: Some("8-2".to_string()),
+                ..base.clone()
+            },
+            "pin_cpus",
+        ),
+        (
+            M5BenchConfig {
+                require_oracles: true,
+                ..base
+            },
+            "require_oracles",
+        ),
+    ] {
+        let err = run_m5_bench_with_env(&bad_cfg, None, None, Some(OsStr::new("")))
+            .expect_err("invalid M5 config must fail");
+        match err {
+            ArborError::InvalidConfig { field, .. } => assert_eq!(field, expected_field),
+            other => panic!("expected InvalidConfig({expected_field}), got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn m5_bench_mock_oracles_perf_workers_and_json_roundtrip() {
+    let tmp = TempDirGuard::new("m5_mock_oracles");
+    let work_dir = tmp.path().join("work");
+    let json_path = tmp.path().join("m5_full.json");
+    let md_path = tmp.path().join("m5_full.md");
+
+    let mock_lgb_script = r#"#!/bin/sh
+set -eu
+task=""
+data=""
+out_model=""
+in_model=""
+out_result=""
+obj="regression"
+num_class="1"
+goss="0"
+
+for arg in "$@"; do
+  case "$arg" in
+    task=*) task="${arg#task=}" ;;
+    data=*) data="${arg#data=}" ;;
+    output_model=*) out_model="${arg#output_model=}" ;;
+    input_model=*) in_model="${arg#input_model=}" ;;
+    output_result=*) out_result="${arg#output_result=}" ;;
+    objective=*) obj="${arg#objective=}" ;;
+    num_class=*) num_class="${arg#num_class=}" ;;
+    data_sample_strategy=goss) goss="1" ;;
+  esac
+done
+
+if [ "$task" = "train" ]; then
+  if [ "$obj" = "lambdarank" ]; then
+    test -f "${data}.query"
+  fi
+  printf '%s %s %s\n' "$obj" "$num_class" "$goss" > "$out_model"
+  exit 0
+fi
+
+if [ "$task" = "predict" ]; then
+  read -r m_obj m_k m_goss < "$in_model"
+  awk -F, -v obj="$m_obj" -v k="$m_k" '
+    {
+      y = $1 + 0.0
+      if (obj == "binary") {
+        p = (y > 0.5) ? 0.76 : 0.24
+        printf "%.12f\n", p
+      } else if (obj == "multiclass") {
+        c = int(y)
+        for (j = 0; j < k; j++) {
+          if (j > 0) printf "\t"
+          v = (j == c) ? 0.70 : (0.30 / (k - 1))
+          printf "%.12f", v
+        }
+        printf "\n"
+      } else if (obj == "poisson" || obj == "tweedie") {
+        v = (y > 0.05) ? (y * 0.9 + 0.1) : 0.25
+        printf "%.12f\n", v
+      } else {
+        printf "%.12f\n", (y * 0.9 + 0.05)
+      }
+    }
+  ' "$data" > "$out_result"
+  exit 0
+fi
+
+exit 2
+"#;
+
+    let mock_xgb_script = r#"#!/bin/sh
+set -eu
+train_csv=""
+test_csv=""
+pred_out=""
+metrics_out=""
+objective="reg:squarederror"
+n_est="10"
+num_class="1"
+train_group=""
+has_qa="0"
+has_hs="0"
+has_tp="0"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --train-csv) train_csv="$2"; shift 2 ;;
+    --test-csv) test_csv="$2"; shift 2 ;;
+    --pred-out) pred_out="$2"; shift 2 ;;
+    --metrics-json-out) metrics_out="$2"; shift 2 ;;
+    --objective) objective="$2"; shift 2 ;;
+    --n-estimators) n_est="$2"; shift 2 ;;
+    --num-class) num_class="$2"; shift 2 ;;
+    --train-group) train_group="$2"; shift 2 ;;
+    --quantile-alpha) has_qa="1"; shift 2 ;;
+    --huber-slope) has_hs="1"; shift 2 ;;
+    --tweedie-variance-power) has_tp="1"; shift 2 ;;
+    *) shift 2 ;;
+  esac
+done
+
+if [ "$objective" = "reg:quantileerror" ] && [ "$has_qa" != "1" ]; then exit 3; fi
+if [ "$objective" = "reg:pseudohubererror" ] && [ "$has_hs" != "1" ]; then exit 4; fi
+if [ "$objective" = "reg:tweedie" ] && [ "$has_tp" != "1" ]; then exit 5; fi
+if [ "$objective" = "rank:ndcg" ]; then test -n "$train_group" && test -f "$train_group"; fi
+
+n_train=$(wc -l < "$train_csv")
+n_test=$(wc -l < "$test_csv")
+
+awk -F, -v obj="$objective" -v k="$num_class" '
+  {
+    y = $1 + 0.0
+    if (obj == "binary:logistic") {
+      p = (y > 0.5) ? 0.74 : 0.26
+      printf "%.12f\n", p
+    } else if (obj == "multi:softprob") {
+      c = int(y)
+      for (j = 0; j < k; j++) {
+        if (j > 0) printf "\t"
+        v = (j == c) ? 0.67 : (0.33 / (k - 1))
+        printf "%.12f", v
+      }
+      printf "\n"
+    } else if (obj == "count:poisson" || obj == "reg:tweedie") {
+      v = (y > 0.05) ? (y * 0.88 + 0.12) : 0.30
+      printf "%.12f\n", v
+    } else {
+      printf "%.12f\n", (y * 0.88 + 0.04)
+    }
+  }
+' "$test_csv" > "$pred_out"
+
+cat > "$metrics_out" <<EOF
+{
+  "xgboost_version": "3.5.0",
+  "n_train": $n_train,
+  "n_test": $n_test,
+  "n_features": 16,
+  "n_estimators": $n_est,
+  "csv_parse_ms": 0.75,
+  "dmatrix_init_ms": 0.55,
+  "iter0_ms": 1.15,
+  "iter1_to_n_ms": 3.60,
+  "train_wall_ms": 4.75,
+  "predict_wall_ms": 0.22,
+  "peak_rss_kb": 16384
+}
+EOF
+"#;
+
+    let mock_lgb = write_executable_script(tmp.path(), "mock_m5_lgb", mock_lgb_script);
+    let mock_xgb = write_executable_script(tmp.path(), "mock_m5_xgb", mock_xgb_script);
+
+    let cfg = M5BenchConfig {
+        suite: M5Suite::All,
+        scale: M5Scale::Smoke,
+        seed: 42,
+        threads: Some(2),
+        repeats: Some(1),
+        n_estimators: Some(8),
+        smoke: true,
+        work_dir: Some(work_dir),
+        require_oracles: true,
+        ..M5BenchConfig::default()
+    };
+
+    let report = run_m5_bench_with_env(
+        &cfg,
+        Some(mock_lgb.as_os_str()),
+        Some(mock_xgb.as_os_str()),
+        Some(OsStr::new("")),
+    )
+    .expect("m5 all-suites mock-oracle run");
+
+    // Verify all LightGBM and XGBoost runs completed across Suite 1, Suite 2, and Suite 3.
+    assert_eq!(report.categorical_parity.len(), 2);
+    for task in &report.categorical_parity {
+        assert_eq!(task.runs.len(), 4);
+        assert!(
+            task.runs
+                .iter()
+                .all(|r| matches!(r.outcome, M5RunStatus::Completed(_)))
+        );
+        assert_eq!(task.parity.len(), 4);
+    }
+
+    assert_eq!(report.objectives_suite.len(), 8);
+    for case in &report.objectives_suite {
+        assert_eq!(case.runs.len(), 3);
+        assert!(
+            case.runs
+                .iter()
+                .all(|r| matches!(r.outcome, M5RunStatus::Completed(_)))
+        );
+        assert_eq!(case.parity.len(), 3);
+    }
+
+    let s3 = report
+        .constraints_early_stop
+        .as_ref()
+        .expect("constraints_early_stop");
+    assert!(matches!(s3.goss.lightgbm_goss, M5RunStatus::Completed(_)));
+    assert!(s3.goss.goss_vs_lightgbm_parity.is_some());
+
+    // JSON & GFM Markdown roundtrip with relative tolerance on floating-point timing fields.
+    write_json_file(&report, &json_path).expect("write m5 json");
+    let md = render_m5_bench_markdown(&report);
+    write_text_file(&md, &md_path).expect("write m5 md");
+
+    let loaded: M5BenchReport =
+        serde_json::from_str(&fs::read_to_string(&json_path).expect("read m5 json"))
+            .expect("deserialize m5 report");
+    assert_eq!(loaded.arborsum_version, report.arborsum_version);
+    assert_eq!(loaded.suite, report.suite);
+    assert_eq!(loaded.scale, report.scale);
+    assert_eq!(
+        loaded.categorical_parity.len(),
+        report.categorical_parity.len()
+    );
+    assert_eq!(loaded.objectives_suite.len(), report.objectives_suite.len());
+
+    for (lt, rt) in loaded
+        .categorical_parity
+        .iter()
+        .zip(report.categorical_parity.iter())
+    {
+        assert_eq!(lt.task_id, rt.task_id);
+        for (lr, rr) in lt.runs.iter().zip(rt.runs.iter()) {
+            if let (M5RunStatus::Completed(lm), M5RunStatus::Completed(rm)) =
+                (&lr.outcome, &rr.outcome)
+            {
+                assert_rel_close(lm.train_total_ms, rm.train_total_ms, "cat train_total_ms");
+                assert_rel_close(lm.predict_ms, rm.predict_ms, "cat predict_ms");
+                assert_rel_close(
+                    lm.validation.primary_value,
+                    rm.validation.primary_value,
+                    "cat primary_value",
+                );
+            }
+        }
+    }
+    for (lc, rc) in loaded
+        .objectives_suite
+        .iter()
+        .zip(report.objectives_suite.iter())
+    {
+        assert_eq!(lc.case_id, rc.case_id);
+        for (lr, rr) in lc.runs.iter().zip(rc.runs.iter()) {
+            if let (M5RunStatus::Completed(lm), M5RunStatus::Completed(rm)) =
+                (&lr.outcome, &rr.outcome)
+            {
+                assert_rel_close(lm.train_total_ms, rm.train_total_ms, "obj train_total_ms");
+                assert_rel_close(lm.predict_ms, rm.predict_ms, "obj predict_ms");
+            }
+        }
+    }
+    let ls3 = loaded
+        .constraints_early_stop
+        .as_ref()
+        .expect("loaded constraints_early_stop");
+    assert_rel_close(
+        ls3.goss.arborsum_goss_boost_ms,
+        s3.goss.arborsum_goss_boost_ms,
+        "goss boost_ms",
+    );
+    for (les, res) in ls3.early_stopping.iter().zip(s3.early_stopping.iter()) {
+        assert_eq!(les.best_iteration, res.best_iteration);
+        assert_eq!(les.retained_trees, res.retained_trees);
+        assert_rel_close(
+            les.incremental_fit_ms,
+            res.incremental_fit_ms,
+            "es incremental_fit_ms",
+        );
+    }
+
+    let md_back = fs::read_to_string(&md_path).expect("read m5 md");
+    assert!(md_back.contains("### Categorical Cross-Engine Prediction Parity"));
+    assert!(md_back.contains("### Objectives Cross-Engine Prediction Parity"));
+    assert!(md_back.contains("`multiclass-k4`"));
+    assert!(md_back.contains("`lambdarank-ndcg5`"));
+    assert!(md_back.contains("`lightgbm-goss`"));
+    assert!(md_back.contains("0/10000"));
+    assert!(md_back.contains("`binary-auc`"));
+
+    // Verify perf-worker execution and strict rejection of unknown specs.
+    let worker_cfg = M5BenchConfig {
+        scale: M5Scale::Smoke,
+        smoke: true,
+        threads: Some(2),
+        repeats: Some(1),
+        n_estimators: Some(4),
+        ..M5BenchConfig::default()
+    };
+    run_m5_perf_worker(&worker_cfg, "cat:categorical-rich-binary:arborsum-fisher")
+        .expect("cat perf-worker");
+    run_m5_perf_worker(&worker_cfg, "obj:lambdarank-ndcg5").expect("obj perf-worker");
+    run_m5_perf_worker(&worker_cfg, "constraint:goss").expect("goss perf-worker");
+    run_m5_perf_worker(&worker_cfg, "constraint:monotone-l1").expect("monotone-l1 perf-worker");
+    run_m5_perf_worker(&worker_cfg, "constraint:interaction").expect("interaction perf-worker");
+    run_m5_perf_worker(&worker_cfg, "constraint:early-stop-l2").expect("early-stop perf-worker");
+
+    assert!(run_m5_perf_worker(&worker_cfg, "bad_spec").is_err());
+    assert!(run_m5_perf_worker(&worker_cfg, "cat:unknown:arborsum-fisher").is_err());
+    assert!(run_m5_perf_worker(&worker_cfg, "cat:categorical-rich-binary:unknown").is_err());
+    assert!(run_m5_perf_worker(&worker_cfg, "obj:unknown").is_err());
+    assert!(run_m5_perf_worker(&worker_cfg, "constraint:unknown").is_err());
 }

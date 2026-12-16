@@ -402,6 +402,15 @@ struct Config {
   double subsample = 1.0;
   double colsample_bytree = 1.0;
 
+  double quantile_alpha = 0.0;
+  bool has_quantile_alpha = false;
+
+  double huber_slope = 0.0;
+  bool has_huber_slope = false;
+
+  double tweedie_variance_power = 0.0;
+  bool has_tweedie_variance_power = false;
+
   uint64_t nthread = 0;
   uint64_t seed = 0;
   int raw_margin = 0;
@@ -414,7 +423,10 @@ void print_usage(FILE* stream) {
       "  --train-csv <PATH> --test-csv <PATH> --pred-out <PATH> \\\n"
       "  [--metrics-json-out <PATH>] [--model-out <PATH>] \\\n"
       "  [--cat-cols <c0,c1,...>] [--train-weight <PATH>] [--train-group <PATH>] \\\n"
-      "  --objective <reg:squarederror|binary:logistic|multi:softprob> [--num-class <K>] \\\n"
+      "  --objective <reg:squarederror|reg:absoluteerror|reg:pseudohubererror|reg:quantileerror|\n"
+      "               count:poisson|reg:tweedie|binary:logistic|multi:softprob|rank:ndcg> \\\n"
+      "  [--num-class <K>] [--quantile-alpha <FLOAT>] [--huber-slope <FLOAT>] \\\n"
+      "  [--tweedie-variance-power <FLOAT>] \\\n"
       "  --n-estimators <UINT> --learning-rate <FLOAT> --max-bin <UINT> \\\n"
       "  --grow-policy <lossguide|depthwise> --max-leaves <UINT> --max-depth <UINT> \\\n"
       "  --min-child-weight <FLOAT> --reg-lambda <FLOAT> \\\n"
@@ -555,6 +567,24 @@ bool parse_args(int argc, char** argv, Config* cfg, bool* show_help, std::string
         *err = "invalid --colsample-bytree: '" + val + "'";
         return false;
       }
+    } else if (arg == "--quantile-alpha") {
+      if (!require_val(arg, &val) || !parse_f64_finite_strict(val, &cfg->quantile_alpha)) {
+        *err = "invalid --quantile-alpha: '" + val + "'";
+        return false;
+      }
+      cfg->has_quantile_alpha = true;
+    } else if (arg == "--huber-slope") {
+      if (!require_val(arg, &val) || !parse_f64_finite_strict(val, &cfg->huber_slope)) {
+        *err = "invalid --huber-slope: '" + val + "'";
+        return false;
+      }
+      cfg->has_huber_slope = true;
+    } else if (arg == "--tweedie-variance-power") {
+      if (!require_val(arg, &val) || !parse_f64_finite_strict(val, &cfg->tweedie_variance_power)) {
+        *err = "invalid --tweedie-variance-power: '" + val + "'";
+        return false;
+      }
+      cfg->has_tweedie_variance_power = true;
     } else if (arg == "--nthread") {
       if (!require_val(arg, &val) || !parse_u64_strict(val, &cfg->nthread) ||
           cfg->nthread > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
@@ -650,6 +680,19 @@ bool parse_args(int argc, char** argv, Config* cfg, bool* show_help, std::string
   }
   if (cfg->has_num_class && (cfg->num_class < 2 || cfg->num_class > kMaxI32)) {
     *err = "--num-class must be in [2, INT32_MAX] when specified";
+    return false;
+  }
+  if (cfg->has_quantile_alpha && (cfg->quantile_alpha <= 0.0 || cfg->quantile_alpha >= 1.0)) {
+    *err = "--quantile-alpha must be finite and in (0, 1)";
+    return false;
+  }
+  if (cfg->has_huber_slope && cfg->huber_slope <= 0.0) {
+    *err = "--huber-slope must be finite and > 0";
+    return false;
+  }
+  if (cfg->has_tweedie_variance_power &&
+      (cfg->tweedie_variance_power <= 1.0 || cfg->tweedie_variance_power >= 2.0)) {
+    *err = "--tweedie-variance-power must be finite and in (1, 2)";
     return false;
   }
   if (!parse_cat_cols(cfg->cat_cols_raw, &cfg->cat_cols, err)) {
@@ -832,6 +875,16 @@ int main(int argc, char** argv) {
   };
   if (cfg.has_num_class) {
     params.emplace_back("num_class", std::to_string(cfg.num_class));
+  }
+  if (cfg.has_quantile_alpha) {
+    params.emplace_back("quantile_alpha", format_double_param(cfg.quantile_alpha));
+  }
+  if (cfg.has_huber_slope) {
+    params.emplace_back("huber_slope", format_double_param(cfg.huber_slope));
+  }
+  if (cfg.has_tweedie_variance_power) {
+    params.emplace_back("tweedie_variance_power",
+                        format_double_param(cfg.tweedie_variance_power));
   }
 
   std::ostringstream params_json;

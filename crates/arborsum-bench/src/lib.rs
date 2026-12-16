@@ -17,6 +17,8 @@
 //!   latency benchmarks (`arborsum-bench bench-m3`).
 //! - [`m4_bench`]: Milestone M4 compression kernels (`DenseU4`/`DenseU16`/EFB), `RowMajorMultiValBin`
 //!   mode-switching crossover, and flagship C++ oracle parity benchmarks (`arborsum-bench bench-m4`).
+//! - [`m5_bench`]: Milestone M5 Fisher categoricals, 7 new objectives, GOSS, monotone & interaction
+//!   constraints, and incremental `EvalSet` early-stopping benchmarks (`arborsum-bench bench-m5`).
 //! - [`oracle`]: OSS-clean binary discovery and aligned LightGBM + `xgb_oracle` benchmarking.
 //! - [`report`]: Structured `serde_json` and GitHub-Flavored Markdown report rendering.
 
@@ -27,6 +29,7 @@ pub mod m1_bench;
 pub mod m2_bench;
 pub mod m3_bench;
 pub mod m4_bench;
+pub mod m5_bench;
 pub mod oracle;
 pub mod parity;
 pub mod perf;
