@@ -102,4 +102,5 @@ jobs:
       - name: Run Miri on arborsum-core library tests
         env:
           MIRIFLAGS: "-Zmiri-strict-provenance"
-        run: cargo +nightly miri test -p arborsum-core --lib -- --skip synthetic:: --skip marsaglia_normal_pair
+        run: |
+          cargo +nightly miri test -p arborsum-core --lib -- --skip synthetic:: --skip marsaglia_normal_pair

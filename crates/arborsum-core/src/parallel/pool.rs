@@ -20,8 +20,12 @@ use crate::parallel::topology::CpuTopology;
 pub const MAX_POOL_THREADS: usize = 4096;
 
 /// Default busy-wait spin iterations before parking on OS condition variable.
+///
+/// Tuned (`2048` `PAUSE` hints ≈ 6–10 µs on modern x86_64) to stay spin-hot across
+/// multi-core barrier hops and small/medium tree leaves without risking infinite-spin
+/// preemption livelock.
 #[cfg(not(miri))]
-pub const DEFAULT_SPIN_ITERS: u32 = 512;
+pub const DEFAULT_SPIN_ITERS: u32 = 2048;
 
 /// Reduced busy-wait spin iterations under Miri so interpreter execution exercises both
 /// spinning and parking without excessive interpreter overhead.
