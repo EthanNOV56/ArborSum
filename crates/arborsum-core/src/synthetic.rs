@@ -620,12 +620,20 @@ fn generate_streaming_quant_panel(spec: &SyntheticSpec) -> Result<SyntheticDatas
         if row % BLOCK_ROWS == 0 {
             // Deterministic regime-switching volatility factor per cross-sectional timestamp.
             let shock = 0.08 * norm.next(&mut rng);
-            let regime_anchor = if (block_idx / 8) % 2 == 0 { 0.28 } else { 0.62 };
+            let regime_anchor = if (block_idx / 8).is_multiple_of(2) {
+                0.28
+            } else {
+                0.62
+            };
             sigma_t = (0.75 * sigma_t + 0.25 * regime_anchor + shock).clamp(0.15, 0.85);
         }
 
         // Structured missingness: 14% in stress blocks (10% of timestamps), 4% otherwise -> 5.0% mean.
-        let nan_prob = if block_idx % 10 == 0 { 0.14 } else { 0.04 };
+        let nan_prob = if block_idx.is_multiple_of(10) {
+            0.14
+        } else {
+            0.04
+        };
         let base = row * n_cols;
         let mut latent = [0.0f64; 5];
 
@@ -871,7 +879,7 @@ fn generate_categorical_rich(spec: &SyntheticSpec) -> Result<SyntheticDataset> {
         let mut num_latent = [0.0f64; 4];
         for j in n_cat..n_cols {
             let num_idx = j - n_cat;
-            let val = if num_idx % 2 == 0 {
+            let val = if num_idx.is_multiple_of(2) {
                 norm.next(&mut rng)
             } else {
                 4.0 * rng.next_f64() - 2.0

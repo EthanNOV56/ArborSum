@@ -47,6 +47,14 @@ doc:
 deny:
     cargo deny check
 
+# Verify MSRV (Rust 1.88) compilation on production crates (workspace default-members)
+msrv:
+    cargo +1.88 check --all-targets
+
+# Run Miri with strict provenance across arborsum-core library tests (excluding slow safe synthetic/MC tests)
+miri:
+    MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p arborsum-core --lib -- --skip synthetic:: --skip marsaglia_normal_pair
+
 # Build the optimized release benchmark and differential oracle harness
 bench-build:
     cargo build --release -p arborsum-bench

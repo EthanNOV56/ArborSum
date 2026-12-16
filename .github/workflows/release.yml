@@ -1,0 +1,148 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  verify:
+    name: Full CI Verification
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify tag matches workspace version
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          WORKSPACE_VERSION="$(sed -n '/^\[workspace\.package\]/,/^\[/ s/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [ "${TAG_VERSION}" != "${WORKSPACE_VERSION}" ]; then
+            echo "Tag version (${TAG_VERSION}) does not match workspace.package.version (${WORKSPACE_VERSION})" >&2
+            exit 1
+          fi
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: release-stable
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy across workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run production crate tests (default-members)
+        run: cargo test
+
+      - name: Run full workspace tests
+        run: cargo test --workspace
+
+      - name: Build workspace documentation
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --no-deps
+
+      - name: Run cargo-deny checks
+        uses: EmbarkStudios/cargo-deny-action@v2
+
+  verify-msrv:
+    name: MSRV Verification (Rust 1.88)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.88 toolchain
+        uses: dtolnay/rust-toolchain@1.88
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: release-msrv-1.88
+
+      - name: Check production crates (default-members)
+        run: cargo check --all-targets
+
+  verify-miri:
+    name: Miri Verification (Strict Provenance)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust nightly toolchain with Miri
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: release-miri
+
+      - name: Show Miri version
+        run: cargo +nightly miri --version
+
+      - name: Run Miri on arborsum-core library tests
+        env:
+          MIRIFLAGS: "-Zmiri-strict-provenance"
+        run: cargo +nightly miri test -p arborsum-core --lib -- --skip synthetic:: --skip marsaglia_normal_pair
+
+  publish:
+    name: Dry-Run & Publish to crates.io
+    needs: [verify, verify-msrv, verify-miri]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: release-publish
+
+      - name: Topological cargo publish --dry-run (L0 -> L1 -> L2)
+        run: |
+          cargo publish --dry-run \
+            -p arborsum-core \
+            -p arborsum-gbdt \
+            -p arborsum-forest \
+            -p arborsum-shap \
+            -p arborsum
+
+      - name: Publish crates to crates.io in strict layer order
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -z "${CARGO_REGISTRY_TOKEN}" ]; then
+            echo "CARGO_REGISTRY_TOKEN secret is not configured; skipping crates.io publish."
+            exit 0
+          fi
+          # Layer 0: core
+          cargo publish -p arborsum-core
+          # Layer 1: algorithm crates
+          cargo publish -p arborsum-gbdt
+          cargo publish -p arborsum-forest
+          cargo publish -p arborsum-shap
+          # Layer 2: public facade
+          cargo publish -p arborsum

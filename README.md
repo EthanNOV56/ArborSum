@@ -4,7 +4,7 @@ Pure-Rust, CPU-first tree-model workspace targeting numerical rigor, predictable
 
 ## Workspace Topology
 
-ArborSum is organized as an acyclic Cargo workspace (Rust 2024, MSRV 1.85):
+ArborSum is organized as an acyclic Cargo workspace (Rust 2024, MSRV 1.88):
 
 | Layer | Crate | Role |
 | :--- | :--- | :--- |

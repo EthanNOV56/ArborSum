@@ -264,10 +264,10 @@ pub fn classify_perf_probe_output(
         || lower.contains("not allowed");
 
     if !success {
-        if permission_blocked || paranoid_level.is_some_and(|lvl| lvl > 1) {
-            if let Some(level) = paranoid_level {
-                return PerfAvailability::BlockedByParanoid { level };
-            }
+        if (permission_blocked || paranoid_level.is_some_and(|lvl| lvl > 1))
+            && let Some(level) = paranoid_level
+        {
+            return PerfAvailability::BlockedByParanoid { level };
         }
         return PerfAvailability::Unavailable {
             reason: format!(
@@ -277,10 +277,8 @@ pub fn classify_perf_probe_output(
         };
     }
 
-    if permission_blocked {
-        if let Some(level) = paranoid_level {
-            return PerfAvailability::BlockedByParanoid { level };
-        }
+    if permission_blocked && let Some(level) = paranoid_level {
+        return PerfAvailability::BlockedByParanoid { level };
     }
 
     match parse_perf_stat_csv(stderr, None, true) {

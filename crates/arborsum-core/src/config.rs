@@ -106,7 +106,9 @@ impl Default for DeterminismConfig {
 impl DeterminismConfig {
     /// Validates determinism configuration invariants.
     pub fn validate(&self) -> Result<()> {
-        if self.deterministic_row_block_size == 0 || self.deterministic_row_block_size % 32 != 0 {
+        if self.deterministic_row_block_size == 0
+            || !self.deterministic_row_block_size.is_multiple_of(32)
+        {
             return Err(invalid_config(
                 "deterministic_row_block_size",
                 format!(
