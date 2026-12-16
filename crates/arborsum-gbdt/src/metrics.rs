@@ -1768,10 +1768,38 @@ fn diagnose_ndcg_error(raw_scores: &[f64], eval: &EvalTargets<'_>, idx: usize) -
                 value: f64::from(w),
             };
         }
+        if let Some(groups) = eval.groups {
+            let mut start = 0usize;
+            for &g in groups {
+                let end = start + g as usize;
+                if idx < end {
+                    if w != ws[start] {
+                        return non_uniform_query_weight_error(start, idx, ws[start], w);
+                    }
+                    break;
+                }
+                start = end;
+            }
+        }
     }
     ArborError::InvalidData {
         context: "NdcgAtK::evaluate",
         reason: format!("invalid ranking row at index {idx}"),
+    }
+}
+
+#[cold]
+fn non_uniform_query_weight_error(
+    query_start: usize,
+    idx: usize,
+    query_weight: f32,
+    row_weight: f32,
+) -> ArborError {
+    ArborError::InvalidData {
+        context: "NdcgAtK::weights",
+        reason: format!(
+            "sample weights must be uniform within each query group (query starting at row {query_start} has weight {query_weight}, but row {idx} has weight {row_weight})"
+        ),
     }
 }
 
@@ -1809,7 +1837,7 @@ fn eval_ndcg_query_block(
             }
             if let Some(ws) = eval.weights {
                 let w = ws[idx];
-                if !w.is_finite() || w < 0.0 {
+                if !w.is_finite() || w < 0.0 || w != ws[start] {
                     return Err(idx);
                 }
             }
@@ -2052,6 +2080,14 @@ impl Metric for NdcgAtK {
                 }
                 if let Some(ws) = eval.weights {
                     let _ = check_weight(idx, ws[idx])?;
+                    if ws[idx] != ws[row_offset] {
+                        return Err(non_uniform_query_weight_error(
+                            row_offset,
+                            idx,
+                            ws[row_offset],
+                            ws[idx],
+                        ));
+                    }
                 }
             }
             let w_q = eval.weights.map_or(1.0, |ws| f64::from(ws[row_offset]));
@@ -2972,16 +3008,103 @@ mod tests {
                 ..
             })
         ));
-        // Query with w_q == ws[start] == 0.0 yields zero total query weight -> InvalidData.
+        // Query with uniform zero weight yields zero total query weight -> InvalidData.
         assert!(matches!(
             ndcg3.validate_targets(
                 &EvalTargets::new(&[1.0_f32, 0.0])
                     .with_groups(&[2])
-                    .with_weights(&[0.0, 1.0]),
+                    .with_weights(&[0.0, 0.0]),
                 2
             ),
             Err(ArborError::InvalidData {
                 context: "weights",
+                ..
+            })
+        ));
+    }
+
+    // F1-1C: non-uniform sample weights within a query group are rejected; uniform per-query
+    // weights (differing across queries) are accepted.
+    #[test]
+    fn f1_1c_ndcg_rejects_non_uniform_intra_query_weights() {
+        let pool1 = ThreadPool::new(1).unwrap();
+        let pool4 = ThreadPool::new(if cfg!(miri) { 2 } else { 4 }).unwrap();
+        let ndcg = NdcgAtK::new(Some(3)).unwrap();
+        let y = [2.0_f32, 0.0, 1.0, 1.0, 0.0, 3.0];
+        let scores = [0.3_f64, 0.1, 0.9, 0.2, 0.5, 0.4];
+        let groups = [3_u32, 3];
+        let mut scratch = [0_u32; 6];
+
+        // Uniform within each query, different across queries -> OK and weighted accordingly.
+        let w_ok = [2.0_f32, 2.0, 2.0, 1.0, 1.0, 1.0];
+        let eval_ok = EvalTargets::new(&y)
+            .with_groups(&groups)
+            .with_weights(&w_ok);
+        ndcg.validate_targets(&eval_ok, 6).unwrap();
+        let weighted = ndcg
+            .evaluate_with_scratch(&scores, &eval_ok, &mut scratch, &pool1)
+            .unwrap();
+        let q0 = ndcg
+            .evaluate(
+                &scores[..3],
+                &EvalTargets::new(&y[..3]).with_groups(&[3]),
+                &pool1,
+            )
+            .unwrap();
+        let q1 = ndcg
+            .evaluate(
+                &scores[3..],
+                &EvalTargets::new(&y[3..]).with_groups(&[3]),
+                &pool1,
+            )
+            .unwrap();
+        assert!((weighted - (2.0 * q0 + q1) / 3.0).abs() < 1e-15);
+
+        // Non-uniform inside query 1 (row 4 differs from row 3) -> InvalidData everywhere.
+        let w_bad = [2.0_f32, 2.0, 2.0, 1.0, 0.5, 1.0];
+        let eval_bad = EvalTargets::new(&y)
+            .with_groups(&groups)
+            .with_weights(&w_bad);
+        assert!(matches!(
+            ndcg.validate_targets(&eval_bad, 6),
+            Err(ArborError::InvalidData {
+                context: "NdcgAtK::weights",
+                ..
+            })
+        ));
+        for pool in [&pool1, &pool4] {
+            assert!(matches!(
+                ndcg.evaluate(&scores, &eval_bad, pool),
+                Err(ArborError::InvalidData {
+                    context: "NdcgAtK::weights",
+                    ..
+                })
+            ));
+            assert!(matches!(
+                ndcg.evaluate_with_scratch(&scores, &eval_bad, &mut scratch, pool),
+                Err(ArborError::InvalidData {
+                    context: "NdcgAtK::weights",
+                    ..
+                })
+            ));
+        }
+
+        // Zero vs positive weight within one query is also non-uniform.
+        let w_zero_mix = [0.0_f32, 1.0, 1.0, 1.0, 1.0, 1.0];
+        let eval_zero_mix = EvalTargets::new(&y)
+            .with_groups(&groups)
+            .with_weights(&w_zero_mix);
+        assert!(matches!(
+            ndcg.validate_targets(&eval_zero_mix, 6),
+            Err(ArborError::InvalidData {
+                context: "NdcgAtK::weights",
+                ..
+            })
+        ));
+        assert!(matches!(
+            ndcg.evaluate(&scores, &eval_zero_mix, &pool1),
+            Err(ArborError::InvalidData {
+                context: "NdcgAtK::weights",
                 ..
             })
         ));
@@ -3630,9 +3753,20 @@ mod tests {
             assert_det(&mc, &mc_scores, &eval_mc);
 
             for grps in [&groups_many, &groups_few] {
+                // NdcgAtK requires uniform sample weights within each query group.
+                let q_weights: Option<Vec<f32>> = w_opt.map(|ws| {
+                    let mut out = vec![0.0_f32; n];
+                    let mut off = 0usize;
+                    for &g in grps.iter() {
+                        let m = g as usize;
+                        out[off..off + m].fill(ws[off]);
+                        off += m;
+                    }
+                    out
+                });
                 let eval_rank = EvalTargets {
                     targets: &rank_y,
-                    weights: w_opt,
+                    weights: q_weights.as_deref(),
                     groups: Some(grps.as_slice()),
                 };
                 let r1 = ndcg10
