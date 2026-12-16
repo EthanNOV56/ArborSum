@@ -795,6 +795,78 @@ impl SparseBinVal for u16 {
     }
 }
 
+/// Validates O(1) structural invariants of a sparse column header against malformed enum literals.
+#[inline]
+fn validate_sparse_header(
+    context: &'static str,
+    num_rows: usize,
+    row_indices: &[u32],
+    sparse_bins_len: usize,
+) -> Result<()> {
+    if num_rows == 0 || u32::try_from(num_rows).is_err() {
+        return Err(ArborError::InvalidData {
+            context,
+            reason: format!("num_rows must be in 1..={}, got {num_rows}", u32::MAX),
+        });
+    }
+    if row_indices.len() != sparse_bins_len {
+        return Err(ArborError::ShapeMismatch {
+            context,
+            expected: row_indices.len(),
+            actual: sparse_bins_len,
+        });
+    }
+    if row_indices.len() > num_rows {
+        return Err(ArborError::InvalidData {
+            context,
+            reason: format!(
+                "sparse entry count {} exceeds num_rows={num_rows}",
+                row_indices.len()
+            ),
+        });
+    }
+    if let (Some(&first_sp), Some(&last_sp)) = (row_indices.first(), row_indices.last()) {
+        if row_indices.len() > 1 && first_sp >= last_sp {
+            return Err(ArborError::InvalidData {
+                context,
+                reason: format!(
+                    "sparse row_indices are not strictly ascending: first={first_sp}, last={last_sp}"
+                ),
+            });
+        }
+        if (last_sp as usize) >= num_rows {
+            return Err(ArborError::InvalidData {
+                context,
+                reason: format!("sparse row index {last_sp} out of bounds for num_rows={num_rows}"),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Validates O(1) endpoint monotonicity and bounds when caller claims `indices_known_sorted == Some(true)`.
+#[inline]
+fn validate_sorted_index_endpoints(
+    context: &'static str,
+    indices: &[u32],
+    num_rows: usize,
+) -> Result<()> {
+    if let (Some(&first), Some(&last)) = (indices.first(), indices.last()) {
+        if first > last {
+            return Err(ArborError::InvalidData {
+                context,
+                reason: format!(
+                    "indices_known_sorted=Some(true) violated: first index {first} > last index {last}"
+                ),
+            });
+        }
+        if (last as usize) >= num_rows {
+            return Err(oob_row_error(context, last, num_rows));
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sparse_contiguous_impl<B: SparseBinVal>(
     num_rows: usize,
@@ -822,13 +894,7 @@ fn sparse_contiguous_impl<B: SparseBinVal>(
             reason: format!("most_freq_bin {most_freq_bin} out of bounds for num_bins={num_bins}"),
         });
     }
-    if row_indices.len() != sparse_bins.len() {
-        return Err(ArborError::ShapeMismatch {
-            context: CTX,
-            expected: row_indices.len(),
-            actual: sparse_bins.len(),
-        });
-    }
+    validate_sparse_header(CTX, num_rows, row_indices, sparse_bins.len())?;
     if row_range.start > row_range.end || row_range.end > num_rows {
         return Err(ArborError::InvalidData {
             context: CTX,
@@ -882,10 +948,40 @@ fn sparse_contiguous_impl<B: SparseBinVal>(
         return Ok(());
     }
 
+    if lo > 0 && row_indices[lo] <= row_indices[lo - 1] {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!(
+                "sparse row_indices are not strictly ascending at entry {lo}: {} followed by {}",
+                row_indices[lo - 1],
+                row_indices[lo]
+            ),
+        });
+    }
+
     let mut non_mfb_sum = HistBin::zero();
     let mut non_mfb_count = 0u32;
     for p in lo..hi {
-        let rid = row_indices[p] as usize;
+        let sp_row = row_indices[p];
+        if p > lo && sp_row <= row_indices[p - 1] {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "sparse row_indices are not strictly ascending at entry {p}: {} followed by {sp_row}",
+                    row_indices[p - 1]
+                ),
+            });
+        }
+        let rid = sp_row as usize;
+        if rid < row_range.start || rid >= row_range.end {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "sparse row index {rid} at entry {p} outside row_range {}..{}",
+                    row_range.start, row_range.end
+                ),
+            });
+        }
         let b = sparse_bins[p].as_usize();
         if b >= nb {
             return Err(ArborError::InvalidData {
@@ -975,13 +1071,7 @@ fn sparse_indexed_impl<B: SparseBinVal>(
             reason: format!("most_freq_bin {most_freq_bin} out of bounds for num_bins={num_bins}"),
         });
     }
-    if row_indices.len() != sparse_bins.len() {
-        return Err(ArborError::ShapeMismatch {
-            context: CTX,
-            expected: row_indices.len(),
-            actual: sparse_bins.len(),
-        });
-    }
+    validate_sparse_header(CTX, num_rows, row_indices, sparse_bins.len())?;
     if indices.len() != ordered_grads.len() {
         return Err(ArborError::ShapeMismatch {
             context: CTX,
@@ -1019,11 +1109,7 @@ fn sparse_indexed_impl<B: SparseBinVal>(
 
     let is_sorted = match indices_known_sorted {
         Some(true) => {
-            if let Some(&last) = indices.last()
-                && (last as usize) >= num_rows
-            {
-                return Err(oob_row_error(CTX, last, num_rows));
-            }
+            validate_sorted_index_endpoints(CTX, indices, num_rows)?;
             true
         }
         Some(false) => false,
@@ -1094,6 +1180,17 @@ fn sparse_indexed_impl<B: SparseBinVal>(
         return Ok(());
     }
 
+    if lo > 0 && row_indices[lo] <= row_indices[lo - 1] {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!(
+                "sparse row_indices are not strictly ascending at entry {lo}: {} followed by {}",
+                row_indices[lo - 1],
+                row_indices[lo]
+            ),
+        });
+    }
+
     let mut non_mfb_sum = HistBin::zero();
     let mut non_mfb_count = 0u32;
 
@@ -1102,10 +1199,27 @@ fn sparse_indexed_impl<B: SparseBinVal>(
         let mut cursor = 0usize;
         for p in lo..hi {
             let sp_row = row_indices[p];
+            if p > lo && sp_row <= row_indices[p - 1] {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "sparse row_indices are not strictly ascending at entry {p}: {} followed by {sp_row}",
+                        row_indices[p - 1]
+                    ),
+                });
+            }
+            if (sp_row as usize) >= num_rows {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "sparse row index {sp_row} at entry {p} out of bounds for num_rows={num_rows}"
+                    ),
+                });
+            }
             let pos = cursor + indices[cursor..].partition_point(|&r| r < sp_row);
             cursor = pos;
             if cursor >= indices.len() {
-                break;
+                continue;
             }
             if indices[cursor] == sp_row {
                 let b = sparse_bins[p].as_usize();
@@ -1141,7 +1255,36 @@ fn sparse_indexed_impl<B: SparseBinVal>(
         let mut p = lo;
         while i < indices.len() && p < hi {
             let rid = indices[i];
+            if i > 0 && rid < indices[i - 1] {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "indices_known_sorted=Some(true) violated at position {i}: {} followed by {rid}",
+                        indices[i - 1]
+                    ),
+                });
+            }
+            if (rid as usize) >= num_rows {
+                return Err(oob_row_error(CTX, rid, num_rows));
+            }
             let sp_row = row_indices[p];
+            if p > lo && sp_row <= row_indices[p - 1] {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "sparse row_indices are not strictly ascending at entry {p}: {} followed by {sp_row}",
+                        row_indices[p - 1]
+                    ),
+                });
+            }
+            if (sp_row as usize) >= num_rows {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "sparse row index {sp_row} at entry {p} out of bounds for num_rows={num_rows}"
+                    ),
+                });
+            }
             if rid < sp_row {
                 i += 1;
             } else if rid > sp_row {
@@ -1174,6 +1317,20 @@ fn sparse_indexed_impl<B: SparseBinVal>(
                     p += 1;
                 }
             }
+        }
+        // Finish validating monotonicity of any remaining `row_indices[p..hi]` entries.
+        while p < hi {
+            let sp_row = row_indices[p];
+            if p > lo && sp_row <= row_indices[p - 1] {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "sparse row_indices are not strictly ascending at entry {p}: {} followed by {sp_row}",
+                        row_indices[p - 1]
+                    ),
+                });
+            }
+            p += 1;
         }
     }
 
@@ -1507,11 +1664,7 @@ pub fn build_column_histogram_indexed(
                 });
             };
             if indices_known_sorted == Some(true) {
-                if let Some(&last) = indices.last()
-                    && (last as usize) >= *num_rows
-                {
-                    return Err(oob_row_error(CTX, last, *num_rows));
-                }
+                validate_sorted_index_endpoints(CTX, indices, *num_rows)?;
             } else {
                 for &rid in indices {
                     if (rid as usize) >= *num_rows {
@@ -3059,5 +3212,264 @@ mod tests {
                 assert_eq!(dc, ip_c);
             }
         }
+    }
+
+    // Regression: malformed SparseU8/SparseU16 enum literals & inverted Some(true) endpoints
+    // must return structured `ArborError::InvalidData` with zero panics or silent corruption.
+    #[test]
+    fn malformed_sparse_enum_literals_and_inverted_sorted_endpoints_return_error() {
+        let make_u8_col = |num_rows: usize, rows: &[u32], bins: &[u8]| {
+            let mut r = AlignedVec::<u32, 64>::new();
+            let mut b = AlignedVec::<u8, 64>::new();
+            for &x in rows {
+                r.try_push(x).unwrap();
+            }
+            for &x in bins {
+                b.try_push(x).unwrap();
+            }
+            FeatureColumn::SparseU8 {
+                num_rows,
+                row_indices: r,
+                bins: b,
+                most_freq_bin: 0,
+            }
+        };
+        let make_u16_col = |num_rows: usize, rows: &[u32], bins: &[u16]| {
+            let mut r = AlignedVec::<u32, 64>::new();
+            let mut b = AlignedVec::<u16, 64>::new();
+            for &x in rows {
+                r.try_push(x).unwrap();
+            }
+            for &x in bins {
+                b.try_push(x).unwrap();
+            }
+            FeatureColumn::SparseU16 {
+                num_rows,
+                row_indices: r,
+                bins: b,
+                most_freq_bin: 0,
+            }
+        };
+
+        let grads6 = vec![GradHess::new(1.0, 1.0); 6];
+        let grads2 = vec![GradHess::new(1.0, 1.0); 2];
+        let mut h8 = vec![HistBin::zero(); 8];
+        let mut c8 = vec![0u32; 8];
+        let mut h300 = vec![HistBin::zero(); 300];
+        let mut c300 = vec![0u32; 300];
+
+        // 1. Unsorted `[5, 1]` on `row_range = 2..8` (previously risked `1 - 2` underflow panic).
+        let unsorted_u8 = make_u8_col(10, &[5, 1], &[2, 3]);
+        let unsorted_u16 = make_u16_col(10, &[5, 1], &[2, 299]);
+        assert!(matches!(
+            build_histogram_sparse_contiguous(
+                &unsorted_u8,
+                8,
+                2..8,
+                &grads6,
+                HistBin::zero(),
+                &mut h8,
+                &mut c8,
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            build_histogram_sparse_contiguous(
+                &unsorted_u16,
+                300,
+                2..8,
+                &grads6,
+                HistBin::zero(),
+                &mut h300,
+                &mut c300,
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+
+        // 2. Interior unsorted `[0, 5, 3, 9]` (passes first < last) on contiguous + Tier 2/3 indexed.
+        let interior_unsorted_u8 = make_u8_col(100, &[0, 5, 3, 9], &[1, 2, 3, 4]);
+        assert!(matches!(
+            build_histogram_sparse_contiguous(
+                &interior_unsorted_u8,
+                8,
+                2..8,
+                &grads6,
+                HistBin::zero(),
+                &mut h8,
+                &mut c8,
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+        // Tier 3 (two-pointer): k = 6, m = 2 => m*16 >= k.
+        assert!(matches!(
+            build_histogram_sparse_indexed(
+                &interior_unsorted_u8,
+                8,
+                &[2, 3, 4, 5, 6, 7],
+                &grads6,
+                Some(true),
+                HistBin::zero(),
+                &mut h8,
+                &mut c8,
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+        // Tier 2 (galloping): k = 80, m = 4 => m*16 = 64 < 80.
+        let idxs80: Vec<u32> = (0..80).collect();
+        let grads80 = vec![GradHess::new(1.0, 1.0); 80];
+        assert!(matches!(
+            build_histogram_sparse_indexed(
+                &interior_unsorted_u8,
+                8,
+                &idxs80,
+                &grads80,
+                Some(true),
+                HistBin::zero(),
+                &mut h8,
+                &mut c8,
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+
+        // 3. Duplicate `row_indices` (`[2, 2]` and `[0, 2, 2, 9]`) on contiguous and indexed.
+        for dup_col in [
+            make_u8_col(10, &[2, 2], &[1, 2]),
+            make_u8_col(10, &[0, 2, 2, 9], &[1, 2, 3, 4]),
+        ] {
+            assert!(matches!(
+                build_histogram_sparse_contiguous(
+                    &dup_col,
+                    8,
+                    2..8,
+                    &grads6,
+                    HistBin::zero(),
+                    &mut h8,
+                    &mut c8,
+                ),
+                Err(ArborError::InvalidData { .. })
+            ));
+            assert!(matches!(
+                build_histogram_sparse_indexed(
+                    &dup_col,
+                    8,
+                    &[2, 3, 4, 5, 6, 7],
+                    &grads6,
+                    Some(true),
+                    HistBin::zero(),
+                    &mut h8,
+                    &mut c8,
+                ),
+                Err(ArborError::InvalidData { .. })
+            ));
+        }
+
+        // 4. Malformed header: num_rows == 0, row_indices.len() > num_rows, OOB last_sp >= num_rows.
+        let zero_rows_col = make_u8_col(0, &[], &[]);
+        assert!(matches!(
+            build_histogram_sparse_contiguous(
+                &zero_rows_col,
+                8,
+                0..0,
+                &[],
+                HistBin::zero(),
+                &mut h8,
+                &mut c8,
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+        let too_many_col = make_u8_col(2, &[0, 1, 2], &[1, 2, 3]);
+        assert!(matches!(
+            build_histogram_sparse_indexed(
+                &too_many_col,
+                8,
+                &[0, 1],
+                &grads2,
+                Some(true),
+                HistBin::zero(),
+                &mut h8,
+                &mut c8,
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+        let oob_sp_col = make_u8_col(5, &[0, 5], &[1, 2]);
+        assert!(matches!(
+            build_histogram_sparse_indexed(
+                &oob_sp_col,
+                8,
+                &[0, 1],
+                &grads2,
+                Some(true),
+                HistBin::zero(),
+                &mut h8,
+                &mut c8,
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+
+        // 5. `indices_known_sorted: Some(true)` inverted `[999, 0]` / `[5, 1]` and interior drop
+        //    on SparseU8, SparseU16, and Trivial.
+        let valid_u8 = make_u8_col(10, &[1, 7], &[2, 3]);
+        let valid_u16 = make_u16_col(10, &[1, 7], &[2, 299]);
+        let triv_col = FeatureColumn::try_new_trivial(10).unwrap();
+        let triv_meta = make_meta(1, 0, false);
+
+        for bad_pair in [&[999u32, 0][..], &[5u32, 1][..]] {
+            assert!(matches!(
+                build_histogram_sparse_indexed(
+                    &valid_u8,
+                    8,
+                    bad_pair,
+                    &grads2,
+                    Some(true),
+                    HistBin::zero(),
+                    &mut h8,
+                    &mut c8,
+                ),
+                Err(ArborError::InvalidData { .. })
+            ));
+            assert!(matches!(
+                build_histogram_sparse_indexed(
+                    &valid_u16,
+                    300,
+                    bad_pair,
+                    &grads2,
+                    Some(true),
+                    HistBin::zero(),
+                    &mut h300,
+                    &mut c300,
+                ),
+                Err(ArborError::InvalidData { .. })
+            ));
+            assert!(matches!(
+                build_column_histogram_indexed(
+                    &triv_col,
+                    &triv_meta,
+                    bad_pair,
+                    &grads2,
+                    Some(true),
+                    HistBin::zero(),
+                    &mut [],
+                    &mut [],
+                    KernelBackend::Auto,
+                ),
+                Err(ArborError::InvalidData { .. })
+            ));
+        }
+
+        // Interior unsorted `indices` under `Some(true)` in Tier 3 (`[0, 6, 2, 8]`).
+        let grads4 = vec![GradHess::new(1.0, 1.0); 4];
+        assert!(matches!(
+            build_histogram_sparse_indexed(
+                &valid_u8,
+                8,
+                &[0, 6, 2, 8],
+                &grads4,
+                Some(true),
+                HistBin::zero(),
+                &mut h8,
+                &mut c8,
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
     }
 }
