@@ -19,6 +19,9 @@
 //!   mode-switching crossover, and flagship C++ oracle parity benchmarks (`arborsum-bench bench-m4`).
 //! - [`m5_bench`]: Milestone M5 Fisher categoricals, 7 new objectives, GOSS, monotone & interaction
 //!   constraints, and incremental `EvalSet` early-stopping benchmarks (`arborsum-bench bench-m5`).
+//! - [`m6_bench`]: Milestone M6 zero-dependency `.arbor`/JSON serialization, live bidirectional
+//!   LightGBM/XGBoost interop, safe branchless/array-layout inference, and CPU training sprint
+//!   benchmarks (`arborsum-bench bench-m6`).
 //! - [`oracle`]: OSS-clean binary discovery and aligned LightGBM + `xgb_oracle` benchmarking.
 //! - [`report`]: Structured `serde_json` and GitHub-Flavored Markdown report rendering.
 
@@ -30,6 +33,7 @@ pub mod m2_bench;
 pub mod m3_bench;
 pub mod m4_bench;
 pub mod m5_bench;
+pub mod m6_bench;
 pub mod oracle;
 pub mod parity;
 pub mod perf;

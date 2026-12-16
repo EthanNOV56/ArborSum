@@ -364,6 +364,7 @@ struct Config {
   std::string test_csv;
   std::string pred_out;
   std::string metrics_json_out;
+  std::string model_in;
   std::string model_out;
   std::string train_weight_path;
   std::string train_group_path;
@@ -419,7 +420,7 @@ struct Config {
 void print_usage(FILE* stream) {
   std::fprintf(
       stream,
-      "Usage: xgb_oracle \\\n"
+      "Usage (train + predict): xgb_oracle \\\n"
       "  --train-csv <PATH> --test-csv <PATH> --pred-out <PATH> \\\n"
       "  [--metrics-json-out <PATH>] [--model-out <PATH>] \\\n"
       "  [--cat-cols <c0,c1,...>] [--train-weight <PATH>] [--train-group <PATH>] \\\n"
@@ -432,7 +433,12 @@ void print_usage(FILE* stream) {
       "  --min-child-weight <FLOAT> --reg-lambda <FLOAT> \\\n"
       "  [--reg-alpha <FLOAT>] [--min-split-loss <FLOAT>] \\\n"
       "  [--subsample <FLOAT>] [--colsample-bytree <FLOAT>] \\\n"
-      "  [--nthread <UINT>] [--seed <UINT>] [--raw-margin <0|1>]\n");
+      "  [--nthread <UINT>] [--seed <UINT>] [--raw-margin <0|1>]\n"
+      "\n"
+      "Usage (predict-only): xgb_oracle \\\n"
+      "  --model-in <PATH> --test-csv <PATH> --pred-out <PATH> \\\n"
+      "  [--metrics-json-out <PATH>] [--cat-cols <c0,c1,...>] \\\n"
+      "  [--nthread <UINT>] [--raw-margin <0|1>]\n");
 }
 
 bool parse_cat_cols(const std::string& raw, std::vector<size_t>* out, std::string* err) {
@@ -487,6 +493,8 @@ bool parse_args(int argc, char** argv, Config* cfg, bool* show_help, std::string
       if (!require_val(arg, &cfg->pred_out)) return false;
     } else if (arg == "--metrics-json-out") {
       if (!require_val(arg, &cfg->metrics_json_out)) return false;
+    } else if (arg == "--model-in") {
+      if (!require_val(arg, &cfg->model_in)) return false;
     } else if (arg == "--model-out") {
       if (!require_val(arg, &cfg->model_out)) return false;
     } else if (arg == "--train-weight") {
@@ -608,16 +616,32 @@ bool parse_args(int argc, char** argv, Config* cfg, bool* show_help, std::string
     }
   }
 
-  if (cfg->train_csv.empty()) {
-    *err = "missing required --train-csv";
-    return false;
-  }
   if (cfg->test_csv.empty()) {
     *err = "missing required --test-csv";
     return false;
   }
   if (cfg->pred_out.empty()) {
     *err = "missing required --pred-out";
+    return false;
+  }
+  if (!parse_cat_cols(cfg->cat_cols_raw, &cfg->cat_cols, err)) {
+    return false;
+  }
+
+  if (!cfg->model_in.empty()) {
+    if (!cfg->train_csv.empty()) {
+      *err = "--model-in (predict-only mode) cannot be combined with --train-csv";
+      return false;
+    }
+    if (!cfg->model_out.empty()) {
+      *err = "--model-in (predict-only mode) cannot be combined with --model-out";
+      return false;
+    }
+    return true;
+  }
+
+  if (cfg->train_csv.empty()) {
+    *err = "missing required --train-csv";
     return false;
   }
   if (cfg->objective.empty()) {
@@ -695,9 +719,6 @@ bool parse_args(int argc, char** argv, Config* cfg, bool* show_help, std::string
     *err = "--tweedie-variance-power must be finite and in (1, 2)";
     return false;
   }
-  if (!parse_cat_cols(cfg->cat_cols_raw, &cfg->cat_cols, err)) {
-    return false;
-  }
   return true;
 }
 
@@ -752,29 +773,39 @@ int main(int argc, char** argv) {
     return 0;
   }
 
+  const bool predict_only = !cfg.model_in.empty();
+
   // Phase 1: Parse CSV inputs strictly into contiguous host buffers.
   const auto t_csv_start = SteadyClock::now();
   CsvDataset train_data;
-  if (!load_csv_dataset(cfg.train_csv, 0, &train_data, &err)) {
-    std::fprintf(stderr, "xgb_oracle: %s\n", err.c_str());
-    return 1;
-  }
   CsvDataset test_data;
-  if (!load_csv_dataset(cfg.test_csv, train_data.n_cols, &test_data, &err)) {
-    std::fprintf(stderr, "xgb_oracle: %s\n", err.c_str());
-    return 1;
+  if (!predict_only) {
+    if (!load_csv_dataset(cfg.train_csv, 0, &train_data, &err)) {
+      std::fprintf(stderr, "xgb_oracle: %s\n", err.c_str());
+      return 1;
+    }
+    if (!load_csv_dataset(cfg.test_csv, train_data.n_cols, &test_data, &err)) {
+      std::fprintf(stderr, "xgb_oracle: %s\n", err.c_str());
+      return 1;
+    }
+  } else {
+    if (!load_csv_dataset(cfg.test_csv, 0, &test_data, &err)) {
+      std::fprintf(stderr, "xgb_oracle: %s\n", err.c_str());
+      return 1;
+    }
   }
 
+  const size_t n_features = test_data.n_cols;
   for (size_t col : cfg.cat_cols) {
-    if (col >= train_data.n_cols) {
+    if (col >= n_features) {
       std::fprintf(stderr, "xgb_oracle: --cat-cols index %zu out of range (n_features=%zu)\n", col,
-                   train_data.n_cols);
+                   n_features);
       return 2;
     }
   }
 
   std::vector<float> train_weights;
-  if (!cfg.train_weight_path.empty()) {
+  if (!predict_only && !cfg.train_weight_path.empty()) {
     if (!load_weights_file(cfg.train_weight_path, train_data.n_rows, &train_weights, &err)) {
       std::fprintf(stderr, "xgb_oracle: %s\n", err.c_str());
       return 1;
@@ -782,7 +813,7 @@ int main(int argc, char** argv) {
   }
 
   std::vector<uint32_t> train_groups;
-  if (!cfg.train_group_path.empty()) {
+  if (!predict_only && !cfg.train_group_path.empty()) {
     if (!load_groups_file(cfg.train_group_path, train_data.n_rows, &train_groups, &err)) {
       std::fprintf(stderr, "xgb_oracle: %s\n", err.c_str());
       return 1;
@@ -798,24 +829,26 @@ int main(int argc, char** argv) {
   const float missing_val = std::numeric_limits<float>::quiet_NaN();
   const int nthread_int = static_cast<int>(cfg.nthread);
 
-  XGB_TRY(XGDMatrixCreateFromMat_omp(train_data.features.data(),
-                                     static_cast<bst_ulong>(train_data.n_rows),
-                                     static_cast<bst_ulong>(train_data.n_cols), missing_val,
-                                     &dtrain.handle, nthread_int));
-  XGB_TRY(XGDMatrixSetFloatInfo(dtrain.handle, "label", train_data.labels.data(),
-                                static_cast<bst_ulong>(train_data.n_rows)));
+  if (!predict_only) {
+    XGB_TRY(XGDMatrixCreateFromMat_omp(train_data.features.data(),
+                                       static_cast<bst_ulong>(train_data.n_rows),
+                                       static_cast<bst_ulong>(train_data.n_cols), missing_val,
+                                       &dtrain.handle, nthread_int));
+    XGB_TRY(XGDMatrixSetFloatInfo(dtrain.handle, "label", train_data.labels.data(),
+                                  static_cast<bst_ulong>(train_data.n_rows)));
 
-  if (!train_weights.empty()) {
-    XGB_TRY(XGDMatrixSetFloatInfo(dtrain.handle, "weight", train_weights.data(),
-                                  static_cast<bst_ulong>(train_weights.size())));
-  }
-  if (!train_groups.empty()) {
-    std::ostringstream group_json;
-    group_json << "{\"data\": [" << reinterpret_cast<uintptr_t>(train_groups.data())
-               << ", true], \"shape\": [" << train_groups.size()
-               << "], \"typestr\": \"<u4\", \"version\": 3}";
-    const std::string group_str = group_json.str();
-    XGB_TRY(XGDMatrixSetInfoFromInterface(dtrain.handle, "group", group_str.c_str()));
+    if (!train_weights.empty()) {
+      XGB_TRY(XGDMatrixSetFloatInfo(dtrain.handle, "weight", train_weights.data(),
+                                    static_cast<bst_ulong>(train_weights.size())));
+    }
+    if (!train_groups.empty()) {
+      std::ostringstream group_json;
+      group_json << "{\"data\": [" << reinterpret_cast<uintptr_t>(train_groups.data())
+                 << ", true], \"shape\": [" << train_groups.size()
+                 << "], \"typestr\": \"<u4\", \"version\": 3}";
+      const std::string group_str = group_json.str();
+      XGB_TRY(XGDMatrixSetInfoFromInterface(dtrain.handle, "group", group_str.c_str()));
+    }
   }
 
   XGB_TRY(XGDMatrixCreateFromMat_omp(test_data.features.data(),
@@ -824,93 +857,123 @@ int main(int argc, char** argv) {
                                      &dtest.handle, nthread_int));
 
   if (!cfg.cat_cols.empty()) {
-    std::vector<const char*> feature_types(train_data.n_cols, "q");
+    std::vector<const char*> feature_types(n_features, "q");
     for (size_t col : cfg.cat_cols) {
       feature_types[col] = "c";
     }
-    XGB_TRY(XGDMatrixSetStrFeatureInfo(dtrain.handle, "feature_type", feature_types.data(),
-                                       static_cast<bst_ulong>(feature_types.size())));
+    if (!predict_only) {
+      XGB_TRY(XGDMatrixSetStrFeatureInfo(dtrain.handle, "feature_type", feature_types.data(),
+                                         static_cast<bst_ulong>(feature_types.size())));
+    }
     XGB_TRY(XGDMatrixSetStrFeatureInfo(dtest.handle, "feature_type", feature_types.data(),
                                        static_cast<bst_ulong>(feature_types.size())));
   }
   const auto t_dmat_end = SteadyClock::now();
   const double dmatrix_init_ms = elapsed_ms(t_dmat_start, t_dmat_end);
 
-  // Phase 3: Configure Booster and train n_estimators rounds.
+  // Phase 3: Load an existing model (--model-in) or train n_estimators rounds.
   BoosterGuard booster;
-  DMatrixHandle cache_dmats[1] = {dtrain.handle};
-  XGB_TRY(XGBoosterCreate(cache_dmats, 1, &booster.handle));
-  if (!cfg.cat_cols.empty()) {
-    std::vector<const char*> feature_types(train_data.n_cols, "q");
-    for (size_t col : cfg.cat_cols) {
-      feature_types[col] = "c";
+  double iter0_ms = 0.0;
+  double iter1_to_n_ms = 0.0;
+  double train_wall_ms = 0.0;
+  uint64_t reported_estimators = cfg.n_estimators;
+
+  if (predict_only) {
+    XGB_TRY(XGBoosterCreate(nullptr, 0, &booster.handle));
+    XGB_TRY(XGBoosterLoadModel(booster.handle, cfg.model_in.c_str()));
+
+    std::ostringstream pred_params;
+    pred_params << "{\"params\": [[\"device\", \"cpu\"], [\"nthread\", \"" << cfg.nthread
+                << "\"], [\"verbosity\", \"0\"]]}";
+    const std::string pred_params_str = pred_params.str();
+    XGB_TRY(XGBoosterSetParams(booster.handle, pred_params_str.c_str()));
+
+    bst_ulong model_features = 0;
+    XGB_TRY(XGBoosterGetNumFeature(booster.handle, &model_features));
+    if (static_cast<size_t>(model_features) != n_features) {
+      std::fprintf(stderr,
+                   "xgb_oracle: loaded model expects %llu features, but --test-csv has %zu\n",
+                   static_cast<unsigned long long>(model_features), n_features);
+      return 1;
     }
-    XGB_TRY(XGBoosterSetStrFeatureInfo(booster.handle, "feature_type", feature_types.data(),
-                                       static_cast<bst_ulong>(feature_types.size())));
-  }
 
-  // XGBoost Context::seed is signed int64_t; mask bit 63 so arbitrary u64 seeds work cleanly.
-  const uint64_t xgb_seed =
-      cfg.seed & static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
-
-  std::vector<std::pair<std::string, std::string>> params = {
-      {"device", "cpu"},
-      {"booster", "gbtree"},
-      {"tree_method", "hist"},
-      {"objective", cfg.objective},
-      {"eta", format_double_param(cfg.learning_rate)},
-      {"max_bin", std::to_string(cfg.max_bin)},
-      {"grow_policy", cfg.grow_policy},
-      {"max_leaves", std::to_string(cfg.max_leaves)},
-      {"max_depth", std::to_string(cfg.max_depth)},
-      {"min_child_weight", format_double_param(cfg.min_child_weight)},
-      {"lambda", format_double_param(cfg.reg_lambda)},
-      {"alpha", format_double_param(cfg.reg_alpha)},
-      {"gamma", format_double_param(cfg.min_split_loss)},
-      {"subsample", format_double_param(cfg.subsample)},
-      {"colsample_bytree", format_double_param(cfg.colsample_bytree)},
-      {"nthread", std::to_string(cfg.nthread)},
-      {"seed", std::to_string(xgb_seed)},
-      {"verbosity", "0"},
-  };
-  if (cfg.has_num_class) {
-    params.emplace_back("num_class", std::to_string(cfg.num_class));
-  }
-  if (cfg.has_quantile_alpha) {
-    params.emplace_back("quantile_alpha", format_double_param(cfg.quantile_alpha));
-  }
-  if (cfg.has_huber_slope) {
-    params.emplace_back("huber_slope", format_double_param(cfg.huber_slope));
-  }
-  if (cfg.has_tweedie_variance_power) {
-    params.emplace_back("tweedie_variance_power",
-                        format_double_param(cfg.tweedie_variance_power));
-  }
-
-  std::ostringstream params_json;
-  params_json << "{\"params\": [";
-  for (size_t i = 0; i < params.size(); ++i) {
-    if (i > 0) params_json << ", ";
-    params_json << "[\"" << json_escape(params[i].first) << "\", \""
-                << json_escape(params[i].second) << "\"]";
-  }
-  params_json << "]}";
-  const std::string params_str = params_json.str();
-  XGB_TRY(XGBoosterSetParams(booster.handle, params_str.c_str()));
-
-  const auto t_train_start = SteadyClock::now();
-  auto t_iter0_end = t_train_start;
-  for (int iter = 0; iter < static_cast<int>(cfg.n_estimators); ++iter) {
-    XGB_TRY(XGBoosterUpdateOneIter(booster.handle, iter, dtrain.handle));
-    if (iter == 0) {
-      t_iter0_end = SteadyClock::now();
+    int boosted_rounds = 0;
+    XGB_TRY(XGBoosterBoostedRounds(booster.handle, &boosted_rounds));
+    reported_estimators = (boosted_rounds > 0) ? static_cast<uint64_t>(boosted_rounds) : 0;
+  } else {
+    DMatrixHandle cache_dmats[1] = {dtrain.handle};
+    XGB_TRY(XGBoosterCreate(cache_dmats, 1, &booster.handle));
+    if (!cfg.cat_cols.empty()) {
+      std::vector<const char*> feature_types(n_features, "q");
+      for (size_t col : cfg.cat_cols) {
+        feature_types[col] = "c";
+      }
+      XGB_TRY(XGBoosterSetStrFeatureInfo(booster.handle, "feature_type", feature_types.data(),
+                                         static_cast<bst_ulong>(feature_types.size())));
     }
+
+    // XGBoost Context::seed is signed int64_t; mask bit 63 so arbitrary u64 seeds work cleanly.
+    const uint64_t xgb_seed =
+        cfg.seed & static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+
+    std::vector<std::pair<std::string, std::string>> params = {
+        {"device", "cpu"},
+        {"booster", "gbtree"},
+        {"tree_method", "hist"},
+        {"objective", cfg.objective},
+        {"eta", format_double_param(cfg.learning_rate)},
+        {"max_bin", std::to_string(cfg.max_bin)},
+        {"grow_policy", cfg.grow_policy},
+        {"max_leaves", std::to_string(cfg.max_leaves)},
+        {"max_depth", std::to_string(cfg.max_depth)},
+        {"min_child_weight", format_double_param(cfg.min_child_weight)},
+        {"lambda", format_double_param(cfg.reg_lambda)},
+        {"alpha", format_double_param(cfg.reg_alpha)},
+        {"gamma", format_double_param(cfg.min_split_loss)},
+        {"subsample", format_double_param(cfg.subsample)},
+        {"colsample_bytree", format_double_param(cfg.colsample_bytree)},
+        {"nthread", std::to_string(cfg.nthread)},
+        {"seed", std::to_string(xgb_seed)},
+        {"verbosity", "0"},
+    };
+    if (cfg.has_num_class) {
+      params.emplace_back("num_class", std::to_string(cfg.num_class));
+    }
+    if (cfg.has_quantile_alpha) {
+      params.emplace_back("quantile_alpha", format_double_param(cfg.quantile_alpha));
+    }
+    if (cfg.has_huber_slope) {
+      params.emplace_back("huber_slope", format_double_param(cfg.huber_slope));
+    }
+    if (cfg.has_tweedie_variance_power) {
+      params.emplace_back("tweedie_variance_power",
+                          format_double_param(cfg.tweedie_variance_power));
+    }
+
+    std::ostringstream params_json;
+    params_json << "{\"params\": [";
+    for (size_t i = 0; i < params.size(); ++i) {
+      if (i > 0) params_json << ", ";
+      params_json << "[\"" << json_escape(params[i].first) << "\", \""
+                  << json_escape(params[i].second) << "\"]";
+    }
+    params_json << "]}";
+    const std::string params_str = params_json.str();
+    XGB_TRY(XGBoosterSetParams(booster.handle, params_str.c_str()));
+
+    const auto t_train_start = SteadyClock::now();
+    auto t_iter0_end = t_train_start;
+    for (int iter = 0; iter < static_cast<int>(cfg.n_estimators); ++iter) {
+      XGB_TRY(XGBoosterUpdateOneIter(booster.handle, iter, dtrain.handle));
+      if (iter == 0) {
+        t_iter0_end = SteadyClock::now();
+      }
+    }
+    const auto t_train_end = SteadyClock::now();
+    iter0_ms = elapsed_ms(t_train_start, t_iter0_end);
+    iter1_to_n_ms = (cfg.n_estimators > 1) ? elapsed_ms(t_iter0_end, t_train_end) : 0.0;
+    train_wall_ms = elapsed_ms(t_train_start, t_train_end);
   }
-  const auto t_train_end = SteadyClock::now();
-  const double iter0_ms = elapsed_ms(t_train_start, t_iter0_end);
-  const double iter1_to_n_ms =
-      (cfg.n_estimators > 1) ? elapsed_ms(t_iter0_end, t_train_end) : 0.0;
-  const double train_wall_ms = elapsed_ms(t_train_start, t_train_end);
 
   // Phase 4: Predict on test DMatrix.
   std::ostringstream pred_cfg;
@@ -975,7 +1038,7 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  if (!cfg.model_out.empty()) {
+  if (!predict_only && !cfg.model_out.empty()) {
     XGB_TRY(XGBoosterSaveModel(booster.handle, cfg.model_out.c_str()));
   }
 
@@ -988,9 +1051,11 @@ int main(int argc, char** argv) {
   dtest.handle = nullptr;
   XGB_TRY(XGDMatrixFree(dth));
 
-  DMatrixHandle dtrh = dtrain.handle;
-  dtrain.handle = nullptr;
-  XGB_TRY(XGDMatrixFree(dtrh));
+  if (dtrain.handle != nullptr) {
+    DMatrixHandle dtrh = dtrain.handle;
+    dtrain.handle = nullptr;
+    XGB_TRY(XGDMatrixFree(dtrh));
+  }
 
   if (!cfg.metrics_json_out.empty()) {
     const int64_t peak_rss_kb = get_peak_rss_kb();
@@ -1021,9 +1086,10 @@ int main(int argc, char** argv) {
         "  \"predict_wall_ms\": %.6f,\n"
         "  \"peak_rss_kb\": %lld\n"
         "}\n",
-        ver_major, ver_minor, ver_patch, train_data.n_rows, test_data.n_rows, train_data.n_cols,
-        static_cast<unsigned long long>(cfg.n_estimators), csv_parse_ms, dmatrix_init_ms, iter0_ms,
-        iter1_to_n_ms, train_wall_ms, predict_wall_ms, static_cast<long long>(peak_rss_kb));
+        ver_major, ver_minor, ver_patch, predict_only ? 0 : train_data.n_rows, test_data.n_rows,
+        n_features, static_cast<unsigned long long>(reported_estimators), csv_parse_ms,
+        dmatrix_init_ms, iter0_ms, iter1_to_n_ms, train_wall_ms, predict_wall_ms,
+        static_cast<long long>(peak_rss_kb));
     if (nwritten < 0 || std::fclose(mfp) != 0) {
       std::fprintf(stderr, "xgb_oracle: write error on --metrics-json-out '%s'\n",
                    cfg.metrics_json_out.c_str());

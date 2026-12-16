@@ -91,5 +91,9 @@ bench-m4 *args:
 bench-m5 *args:
     cargo run --release -p arborsum-bench -- bench-m5 {{args}}
 
+# Run Milestone M6 serialization, live C++ LightGBM/XGBoost interop, inference, and training sprint benchmarks (pass CLI flags, e.g. `--suite all --smoke`)
+bench-m6 *args:
+    cargo run --release -p arborsum-bench -- bench-m6 {{args}}
+
 # Run full local CI verification sequentially
 ci: fmt-check clippy test doc deny

@@ -33,6 +33,11 @@ use arborsum_bench::m5_bench::{
     M5_MONOTONE_CHECK_PAIRS, M5BenchConfig, M5BenchReport, M5Engine, M5RunStatus, M5Scale, M5Suite,
     render_m5_bench_markdown, run_m5_bench_with_env, run_m5_perf_worker,
 };
+use arborsum_bench::m6_bench::{
+    M6_LGB_PARITY_TOL, M6_XGB_F32_PARITY_TOL, M6_XGB_F64_ROUNDTRIP_TOL, M6BenchConfig,
+    M6BenchReport, M6LiveInteropStatus, M6Scale, M6Suite, M6TrainEngine, M6TrainRunStatus,
+    render_m6_bench_markdown, run_m6_bench_with_env, run_m6_perf_worker,
+};
 use arborsum_bench::oracle::{
     DEFAULT_LIGHTGBM_EXE, DEFAULT_XGBOOST_EXE, ENV_LIGHTGBM_BIN, ENV_XGBOOST_BIN, GroundTruthEval,
     OracleCompareConfig, OracleCompareReport, OracleDiscoverySource, OracleEngine, OracleRunStatus,
@@ -3556,9 +3561,10 @@ fn m5_bench_cli_smoke_emits_valid_json_and_markdown() {
         "bench-m5 CLI smoke failed: stderr={}",
         String::from_utf8_lossy(&output.stderr)
     );
+    // Keep a generous debug-build ceiling (120s) so loaded 2-vCPU CI debug runners do not flake.
     assert!(
-        elapsed.as_secs_f64() < 10.0,
-        "bench-m5 --smoke took {:.2}s (expected < 10s)",
+        elapsed.as_secs_f64() < 120.0,
+        "bench-m5 --smoke took {:.2}s (expected < 120s)",
         elapsed.as_secs_f64()
     );
 
@@ -4147,4 +4153,991 @@ EOF
     assert!(run_m5_perf_worker(&worker_cfg, "cat:categorical-rich-binary:unknown").is_err());
     assert!(run_m5_perf_worker(&worker_cfg, "obj:unknown").is_err());
     assert!(run_m5_perf_worker(&worker_cfg, "constraint:unknown").is_err());
+}
+
+#[test]
+fn m6_bench_cli_smoke_emits_valid_json_and_markdown() {
+    let tmp = TempDirGuard::new("m6_cli_smoke");
+    let json_path = tmp.path().join("reports/m6.json");
+    let md_path = tmp.path().join("reports/m6.md");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_arborsum-bench"))
+        .env_remove(ENV_LIGHTGBM_BIN)
+        .env_remove(ENV_XGBOOST_BIN)
+        .env("PATH", "")
+        .args([
+            "bench-m6",
+            "--suite",
+            "all",
+            "--threads",
+            "2",
+            "--repeats",
+            "1",
+            "--smoke",
+            "--json-out",
+        ])
+        .arg(&json_path)
+        .arg("--md-out")
+        .arg(&md_path)
+        .output()
+        .expect("execute arborsum-bench bench-m6");
+
+    assert!(
+        output.status.success(),
+        "bench-m6 CLI smoke failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8(output.stdout).expect("valid utf8 stdout");
+    assert!(
+        stdout.contains("# ArborSum M6 Serialization, Interop & CPU Performance Sprint Report")
+    );
+    assert!(
+        stdout.contains(
+            "## Suite 1: Native Codecs & Live Bidirectional C++ Interop (`interop-parity`)"
+        )
+    );
+    assert!(
+        stdout.contains(
+            "## Suite 2: Safe Branchless & Array-Layout CPU Inference (`inference-sprint`)"
+        )
+    );
+    assert!(stdout.contains("## Suite 3: Hardware-Counter Training Sprint (`training-sprint`)"));
+
+    let md_file = fs::read_to_string(&md_path).expect("read m6 markdown output");
+    assert_eq!(md_file, stdout);
+
+    let json_text = fs::read_to_string(&json_path).expect("read m6 json output");
+    let report: M6BenchReport = serde_json::from_str(&json_text).expect("parse bench-m6 json");
+    assert_eq!(report.suite, "all");
+    assert_eq!(report.scale, "smoke");
+    assert_eq!(report.requested_threads, Some(2));
+    assert_eq!(report.effective_threads, 2);
+    assert_eq!(report.requested_repeats, Some(1));
+    assert_eq!(report.effective_repeats, 1);
+    assert!(report.smoke);
+
+    // Suite 1: all 5 tasks with native 0-ULP .arbor & JSON + self LGB/XGB round-trips
+    assert_eq!(report.interop_parity.len(), 5);
+    let expected_tasks = [
+        "l2",
+        "binary",
+        "poisson",
+        "multiclass-k4",
+        "categorical-rich",
+    ];
+    for (task, expected_id) in report.interop_parity.iter().zip(expected_tasks.iter()) {
+        assert_eq!(task.task_id, *expected_id);
+        assert_eq!(task.native_codecs.len(), 4);
+        for c in &task.native_codecs {
+            assert!(c.encoded_bytes > 0);
+            assert!(c.save_ms.is_finite() && c.save_ms >= 0.0);
+            assert!(c.load_ms.is_finite() && c.load_ms >= 0.0);
+            match c.codec.as_str() {
+                "arbor-v1" | "native-json" => {
+                    assert!(c.zero_ulp_verified);
+                    assert_eq!(c.max_abs_diff, 0.0);
+                }
+                "lightgbm-txt-self" => {
+                    assert!(c.max_abs_diff <= M6_LGB_PARITY_TOL);
+                }
+                "xgboost-json-self" => {
+                    assert!(c.max_abs_diff <= M6_XGB_F32_PARITY_TOL);
+                    let rt = c
+                        .f64_roundtrip_max_abs_diff
+                        .expect("xgboost self f64 round-trip diff");
+                    assert!(rt <= M6_XGB_F64_ROUNDTRIP_TOL);
+                }
+                other => panic!("unexpected codec '{other}'"),
+            }
+        }
+        assert_eq!(task.live_interop.len(), 4);
+        assert!(
+            task.live_interop
+                .iter()
+                .all(|e| matches!(e.outcome, M6LiveInteropStatus::Skipped { .. }))
+        );
+    }
+
+    // Suite 2: 10 scenarios covering FlatArrayTree<6>, deep ILP (d=8), stump (d=0), ColMajor, Csr, mixed cat
+    assert_eq!(report.inference_sprint.len(), 10);
+    for entry in &report.inference_sprint {
+        assert!(
+            entry.zero_ulp_verified,
+            "0-ULP failed for {}",
+            entry.scenario
+        );
+        assert!(entry.batch_1t_ns_per_row.is_finite() && entry.batch_1t_ns_per_row > 0.0);
+        assert!(entry.batch_nt_ns_per_row.is_finite() && entry.batch_nt_ns_per_row > 0.0);
+        assert!(entry.batch_1t_mrows_per_sec.is_finite() && entry.batch_1t_mrows_per_sec > 0.0);
+        assert!(entry.batch_nt_mrows_per_sec.is_finite() && entry.batch_nt_mrows_per_sec > 0.0);
+        if entry.scenario == "deep_ilp8_d8_row_f32" {
+            assert_eq!(entry.max_tree_depth, 8);
+        } else if entry.scenario == "stump_d0_row_f32" {
+            assert_eq!(entry.max_tree_depth, 0);
+        } else if entry.scenario.starts_with("flat_array_d6_") {
+            assert_eq!(entry.max_tree_depth, 6);
+        } else if entry.scenario.starts_with("mixed_cat_") {
+            assert!(entry.has_categorical_splits);
+        }
+    }
+
+    // Suite 3: 3 hotspot micro-kernels + 4 training-sprint workloads
+    let s3 = report
+        .training_sprint
+        .as_ref()
+        .expect("training_sprint report");
+    assert!(s3.micro_kernels.len() >= 3);
+    assert!(s3.micro_kernels.iter().all(|k| k.zero_ulp_verified));
+    assert!(
+        s3.micro_kernels
+            .iter()
+            .any(|k| k.benchmark == "hist_subtract_100f_x_256b")
+    );
+
+    assert_eq!(s3.workloads.len(), 4);
+    let expected_wls = [
+        "wide-sparse-efb",
+        "dense-u4-lowcard",
+        "dense-regression",
+        "multiclass-k4",
+    ];
+    for (wl, expected_slug) in s3.workloads.iter().zip(expected_wls.iter()) {
+        assert_eq!(wl.workload, *expected_slug);
+        assert!(wl.internal_invariants_verified);
+        if *expected_slug == "wide-sparse-efb" {
+            let unb_vs_l0 = wl
+                .parity
+                .iter()
+                .find(|p| {
+                    p.lhs_engine == M6TrainEngine::ArborsumUnbundled
+                        && p.rhs_engine == M6TrainEngine::ArborsumEfbLossless
+                })
+                .expect("unbundled vs lossless parity");
+            assert_eq!(unb_vs_l0.metrics.max_abs_diff, 0.0);
+        }
+        for run in &wl.runs {
+            match run.engine {
+                M6TrainEngine::LightgbmCol | M6TrainEngine::XgboostLossguide => {
+                    assert!(matches!(run.outcome, M6TrainRunStatus::Skipped { .. }));
+                }
+                _ => match &run.outcome {
+                    M6TrainRunStatus::Completed(m) => {
+                        assert_eq!(m.determinism_1t_vs_nt_verified, Some(true));
+                        assert!(m.train_total_ms.is_finite() && m.train_total_ms >= 0.0);
+                        if *expected_slug == "dense-u4-lowcard" {
+                            assert_eq!(m.dense_u4_columns, Some(wl.n_cols));
+                        }
+                    }
+                    M6TrainRunStatus::Skipped { reason } => {
+                        panic!("unexpected ArborSum skip: {reason}");
+                    }
+                },
+            }
+        }
+    }
+}
+
+#[test]
+fn m6_bench_cli_and_config_reject_invalid_flags_without_clamping() {
+    for (args, expected_substr) in [
+        (
+            vec![
+                "bench-m6",
+                "--suite",
+                "interop-parity",
+                "--smoke",
+                "--threads",
+                "0",
+            ],
+            "num_threads",
+        ),
+        (
+            vec![
+                "bench-m6",
+                "--suite",
+                "interop-parity",
+                "--smoke",
+                "--repeats",
+                "0",
+            ],
+            "repeats",
+        ),
+        (
+            vec![
+                "bench-m6",
+                "--suite",
+                "interop-parity",
+                "--smoke",
+                "--pin-cpus",
+                "8-2",
+            ],
+            "pin_cpus",
+        ),
+        (
+            vec!["bench-m6", "--suite", "unknown-suite", "--smoke"],
+            "unknown-suite",
+        ),
+        (
+            vec!["bench-m6", "--suite", "all", "--unknown-flag"],
+            "--unknown-flag",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_arborsum-bench"))
+            .args(&args)
+            .output()
+            .expect("execute arborsum-bench bench-m6 invalid args");
+        assert!(
+            !output.status.success(),
+            "expected failure for args {args:?}, got exit 0"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(expected_substr),
+            "expected '{expected_substr}' in stderr for {args:?}, got: {stderr}"
+        );
+    }
+
+    let base = M6BenchConfig {
+        suite: M6Suite::InteropParity,
+        scale: M6Scale::Smoke,
+        smoke: true,
+        threads: Some(2),
+        repeats: Some(1),
+        ..M6BenchConfig::default()
+    };
+
+    for (bad_cfg, expected_field) in [
+        (
+            M6BenchConfig {
+                threads: Some(0),
+                ..base.clone()
+            },
+            "num_threads",
+        ),
+        (
+            M6BenchConfig {
+                threads: Some(MAX_POOL_THREADS + 1),
+                ..base.clone()
+            },
+            "num_threads",
+        ),
+        (
+            M6BenchConfig {
+                repeats: Some(0),
+                ..base.clone()
+            },
+            "repeats",
+        ),
+        (
+            M6BenchConfig {
+                train_fraction: 0.0,
+                ..base.clone()
+            },
+            "train_fraction",
+        ),
+        (
+            M6BenchConfig {
+                train_fraction: 1.0,
+                ..base.clone()
+            },
+            "train_fraction",
+        ),
+        (
+            M6BenchConfig {
+                pin_cpus: Some("9-1".to_string()),
+                ..base.clone()
+            },
+            "pin_cpus",
+        ),
+        (
+            M6BenchConfig {
+                require_oracles: true,
+                ..base
+            },
+            "require_oracles",
+        ),
+    ] {
+        let err = run_m6_bench_with_env(&bad_cfg, None, None, Some(OsStr::new("")))
+            .expect_err("invalid M6 config must fail");
+        match err {
+            ArborError::InvalidConfig { field, .. } => assert_eq!(field, expected_field),
+            other => panic!("expected InvalidConfig({expected_field}), got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn m6_t23_t24_bench_mock_bidirectional_interop_and_perf_workers() {
+    let tmp = TempDirGuard::new("m6_mock_interop");
+    let work_dir = tmp.path().join("work");
+    let json_path = tmp.path().join("m6_full.json");
+    let md_path = tmp.path().join("m6_full.md");
+
+    // Mock LightGBM executable supporting BOTH directions of M6-T23:
+    // - `task=train`: emits a valid multi-split LightGBM v4 `.txt` model (including
+    //   MissingType::None, MissingType::NaN, categorical uint32_t bitsets, and K=4 multiclass).
+    // - `task=predict`: runs a POSIX awk LightGBM `.txt` evaluator over any model (either its own
+    //   trained model or ArborSum's `to_lightgbm_text()` export) with exact `double` precision.
+    let mock_lgb_script = r#"#!/bin/sh
+set -eu
+task=""
+data=""
+out_model=""
+in_model=""
+out_result=""
+obj="regression"
+num_class="1"
+cat_feat=""
+
+for arg in "$@"; do
+  case "$arg" in
+    task=*) task="${arg#task=}" ;;
+    data=*) data="${arg#data=}" ;;
+    output_model=*) out_model="${arg#output_model=}" ;;
+    input_model=*) in_model="${arg#input_model=}" ;;
+    output_result=*) out_result="${arg#output_result=}" ;;
+    objective=*) obj="${arg#objective=}" ;;
+    num_class=*) num_class="${arg#num_class=}" ;;
+    categorical_feature=*) cat_feat="${arg#categorical_feature=}" ;;
+  esac
+done
+
+if [ "$task" = "train" ]; then
+  n_cols=$(awk -F, 'NR==1 { print NF - 1; exit }' "$data")
+  max_idx=$((n_cols - 1))
+  fnames=""
+  finfos=""
+  i=0
+  while [ "$i" -lt "$n_cols" ]; do
+    if [ "$i" -gt 0 ]; then
+      fnames="$fnames Column_$i"
+      finfos="$finfos none"
+    else
+      fnames="Column_0"
+      finfos="none"
+    fi
+    i=$((i + 1))
+  done
+
+  if [ "$obj" = "multiclass" ]; then
+    cat > "$out_model" <<EOF
+tree
+version=v4
+num_class=$num_class
+num_tree_per_iteration=$num_class
+label_index=0
+max_feature_idx=$max_idx
+objective=multiclass num_class:$num_class
+feature_names=$fnames
+feature_infos=$finfos
+
+Tree=0
+num_leaves=2
+num_cat=0
+split_feature=0
+split_gain=1.0
+threshold=0.25
+decision_type=10
+left_child=-1
+right_child=-2
+leaf_value=0.35 -0.25
+shrinkage=1
+
+Tree=1
+num_leaves=2
+num_cat=0
+split_feature=1
+split_gain=1.0
+threshold=-0.1
+decision_type=0
+left_child=-1
+right_child=-2
+leaf_value=-0.2 0.3
+shrinkage=1
+
+Tree=2
+num_leaves=2
+num_cat=0
+split_feature=2
+split_gain=1.0
+threshold=0.0
+decision_type=8
+left_child=-1
+right_child=-2
+leaf_value=0.15 -0.1
+shrinkage=1
+
+Tree=3
+num_leaves=1
+num_cat=0
+split_feature=
+split_gain=
+threshold=
+decision_type=
+left_child=
+right_child=
+leaf_value=-0.05
+shrinkage=1
+
+end of trees
+EOF
+  elif [ -n "$cat_feat" ]; then
+    c0=$(printf '%s' "$cat_feat" | cut -d, -f1)
+    cat > "$out_model" <<EOF
+tree
+version=v4
+num_class=1
+num_tree_per_iteration=1
+label_index=0
+max_feature_idx=$max_idx
+objective=binary sigmoid:1
+feature_names=$fnames
+feature_infos=$finfos
+
+Tree=0
+num_leaves=3
+num_cat=1
+split_feature=$c0 0
+split_gain=2.0 1.0
+threshold=0 0.15
+decision_type=1 10
+left_child=1 -3
+right_child=-1 -2
+leaf_value=-0.4 0.55 -0.15
+cat_boundaries=0 1
+cat_threshold=21
+shrinkage=1
+
+end of trees
+EOF
+  else
+    obj_hdr="$obj"
+    if [ "$obj" = "binary" ]; then obj_hdr="binary sigmoid:1"; fi
+    cat > "$out_model" <<EOF
+tree
+version=v4
+num_class=1
+num_tree_per_iteration=1
+label_index=0
+max_feature_idx=$max_idx
+objective=$obj_hdr
+feature_names=$fnames
+feature_infos=$finfos
+
+Tree=0
+num_leaves=3
+num_cat=0
+split_feature=0 1
+split_gain=2.0 1.0
+threshold=0.1 -0.2
+decision_type=10 0
+left_child=1 -3
+right_child=-1 -2
+leaf_value=0.45 -0.35 0.15
+shrinkage=1
+
+end of trees
+EOF
+  fi
+  exit 0
+fi
+
+if [ "$task" = "predict" ]; then
+  awk -v model_file="$in_model" '
+    BEGIN {
+      p2[0] = 1
+      for (i = 1; i <= 32; i++) p2[i] = p2[i - 1] * 2
+      n_trees = 0
+      ntpi = 1
+      obj = "regression"
+      in_trees = 1
+      cur = -1
+      while ((getline line < model_file) > 0) {
+        sub(/\r$/, "", line)
+        if (line == "end of trees") { in_trees = 0; continue }
+        if (!in_trees) continue
+        if (line ~ /^num_tree_per_iteration=/) { ntpi = substr(line, 24) + 0; continue }
+        if (line ~ /^objective=/) { obj = substr(line, 11); continue }
+        if (line ~ /^Tree=/) {
+          cur = substr(line, 6) + 0
+          if (cur + 1 > n_trees) n_trees = cur + 1
+          continue
+        }
+        if (cur < 0) continue
+        eq = index(line, "=")
+        if (eq == 0) continue
+        k = substr(line, 1, eq - 1)
+        v = substr(line, eq + 1)
+        if (k == "num_leaves") { t_nl[cur] = v + 0 }
+        else if (k == "split_feature") { n = split(v, a, " "); for (i = 1; i <= n; i++) t_sf[cur, i - 1] = a[i] + 0 }
+        else if (k == "threshold") { n = split(v, a, " "); for (i = 1; i <= n; i++) t_th[cur, i - 1] = a[i] + 0.0 }
+        else if (k == "decision_type") { n = split(v, a, " "); for (i = 1; i <= n; i++) t_dt[cur, i - 1] = a[i] + 0 }
+        else if (k == "left_child") { n = split(v, a, " "); for (i = 1; i <= n; i++) t_lc[cur, i - 1] = a[i] + 0 }
+        else if (k == "right_child") { n = split(v, a, " "); for (i = 1; i <= n; i++) t_rc[cur, i - 1] = a[i] + 0 }
+        else if (k == "leaf_value") { n = split(v, a, " "); for (i = 1; i <= n; i++) t_lv[cur, i - 1] = a[i] + 0.0 }
+        else if (k == "cat_boundaries") { n = split(v, a, " "); for (i = 1; i <= n; i++) t_cb[cur, i - 1] = a[i] + 0 }
+        else if (k == "cat_threshold") { n = split(v, a, " "); for (i = 1; i <= n; i++) t_ct[cur, i - 1] = a[i] + 0 }
+      }
+      close(model_file)
+      split(obj, otoks, " ")
+      obj_primary = otoks[1]
+      FS = ","
+    }
+    {
+      for (k = 0; k < ntpi; k++) acc[k] = 0.0
+      for (t = 0; t < n_trees; t++) {
+        if (t_nl[t] <= 1) {
+          lv = t_lv[t, 0]
+        } else {
+          u = 0
+          while (u >= 0) {
+            f = t_sf[t, u]
+            tok = $(f + 2)
+            gsub(/^[ \t]+|[ \t]+$/, "", tok)
+            is_nan = (tok == "" || tolower(tok) == "nan")
+            dt = t_dt[t, u]
+            is_cat = dt % 2
+            dft_left = int(dt / 2) % 2
+            mtype = int(dt / 4) % 4
+            if (is_cat == 1) {
+              go_left = 0
+              if (!is_nan) {
+                iv = tok + 0.0
+                if (iv >= 0) {
+                  code = int(iv)
+                  cidx = int(t_th[t, u])
+                  b0 = t_cb[t, cidx]
+                  b1 = t_cb[t, cidx + 1]
+                  w_idx = int(code / 32)
+                  bit = code % 32
+                  if (b0 + w_idx < b1) {
+                    word = t_ct[t, b0 + w_idx]
+                    if (int(word / p2[bit]) % 2 == 1) go_left = 1
+                  }
+                }
+              }
+            } else {
+              thr = t_th[t, u]
+              if (is_nan) {
+                go_left = (mtype == 0) ? ((0.0 <= thr) ? 1 : 0) : dft_left
+              } else {
+                val = tok + 0.0
+                if (mtype == 1 && (val >= -1e-35 && val <= 1e-35)) {
+                  go_left = dft_left
+                } else {
+                  go_left = (val <= thr) ? 1 : 0
+                }
+              }
+            }
+            u = go_left ? t_lc[t, u] : t_rc[t, u]
+          }
+          lv = t_lv[t, -1 - u]
+        }
+        acc[t % ntpi] += lv
+      }
+      if (obj_primary == "binary") {
+        printf "%.17g\n", 1.0 / (1.0 + exp(-acc[0]))
+      } else if (obj_primary == "poisson") {
+        printf "%.17g\n", exp(acc[0])
+      } else if (obj_primary == "multiclass") {
+        mx = acc[0]
+        for (k = 1; k < ntpi; k++) if (acc[k] > mx) mx = acc[k]
+        z = 0.0
+        for (k = 0; k < ntpi; k++) { ex[k] = exp(acc[k] - mx); z += ex[k] }
+        for (k = 0; k < ntpi; k++) {
+          if (k > 0) printf "\t"
+          printf "%.17g", ex[k] / z
+        }
+        printf "\n"
+      } else {
+        printf "%.17g\n", acc[0]
+      }
+    }
+  ' "$data" > "$out_result"
+  exit 0
+fi
+
+exit 2
+"#;
+
+    // Mock `xgb_oracle` supporting BOTH train+predict (`--model-out`) AND predict-only
+    // (`--model-in`) modes of M6-T24 via a POSIX awk XGBoost v3.5.0 JSON evaluator.
+    let mock_xgb_script = r#"#!/bin/sh
+set -eu
+train_csv=""
+test_csv=""
+pred_out=""
+metrics_out=""
+model_in=""
+model_out=""
+objective="reg:squarederror"
+n_est="8"
+num_class="1"
+cat_cols=""
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --train-csv) train_csv="$2"; shift 2 ;;
+    --test-csv) test_csv="$2"; shift 2 ;;
+    --pred-out) pred_out="$2"; shift 2 ;;
+    --metrics-json-out) metrics_out="$2"; shift 2 ;;
+    --model-in) model_in="$2"; shift 2 ;;
+    --model-out) model_out="$2"; shift 2 ;;
+    --objective) objective="$2"; shift 2 ;;
+    --n-estimators) n_est="$2"; shift 2 ;;
+    --num-class) num_class="$2"; shift 2 ;;
+    --cat-cols) cat_cols="$2"; shift 2 ;;
+    *) shift 2 ;;
+  esac
+done
+
+n_test=$(wc -l < "$test_csv")
+n_cols=$(awk -F, 'NR==1 { print NF - 1; exit }' "$test_csv")
+
+if [ -n "$model_in" ]; then
+  if [ -n "$train_csv" ]; then exit 9; fi
+  eval_model="$model_in"
+  n_train=0
+else
+  n_train=$(wc -l < "$train_csv")
+  eval_model="${model_out:-${pred_out}.tmp_model.json}"
+  if [ "$objective" = "multi:softprob" ]; then
+    cat > "$eval_model" <<EOF
+{"learner":{"attributes":{},"feature_names":[],"feature_types":[],"gradient_booster":{"model":{"gbtree_model_param":{"num_parallel_tree":"1","num_trees":"4"},"iteration_indptr":[0,4],"tree_info":[0,1,2,3],"trees":[{"base_weights":[0.0,0.3,-0.2],"categories":[],"categories_nodes":[],"categories_segments":[],"categories_sizes":[],"default_left":[1,0,0],"id":0,"left_children":[1,-1,-1],"loss_changes":[1.0,0.0,0.0],"parents":[2147483647,0,0],"right_children":[2,-1,-1],"split_conditions":[0.2,0.3,-0.2],"split_indices":[0,0,0],"split_type":[0,0,0],"sum_hessian":[10.0,5.0,5.0],"tree_param":{"num_deleted":"0","num_feature":"$n_cols","num_nodes":"3","size_leaf_vector":"1"}},{"base_weights":[0.0,-0.25,0.25],"categories":[],"categories_nodes":[],"categories_segments":[],"categories_sizes":[],"default_left":[0,0,0],"id":1,"left_children":[1,-1,-1],"loss_changes":[1.0,0.0,0.0],"parents":[2147483647,0,0],"right_children":[2,-1,-1],"split_conditions":[-0.1,-0.25,0.25],"split_indices":[1,0,0],"split_type":[0,0,0],"sum_hessian":[10.0,5.0,5.0],"tree_param":{"num_deleted":"0","num_feature":"$n_cols","num_nodes":"3","size_leaf_vector":"1"}},{"base_weights":[0.0,0.1,-0.15],"categories":[],"categories_nodes":[],"categories_segments":[],"categories_sizes":[],"default_left":[1,0,0],"id":2,"left_children":[1,-1,-1],"loss_changes":[1.0,0.0,0.0],"parents":[2147483647,0,0],"right_children":[2,-1,-1],"split_conditions":[0.0,0.1,-0.15],"split_indices":[2,0,0],"split_type":[0,0,0],"sum_hessian":[10.0,5.0,5.0],"tree_param":{"num_deleted":"0","num_feature":"$n_cols","num_nodes":"3","size_leaf_vector":"1"}},{"base_weights":[0.05],"categories":[],"categories_nodes":[],"categories_segments":[],"categories_sizes":[],"default_left":[0],"id":3,"left_children":[-1],"loss_changes":[0.0],"parents":[2147483647],"right_children":[-1],"split_conditions":[0.05],"split_indices":[0],"split_type":[0],"sum_hessian":[10.0],"tree_param":{"num_deleted":"0","num_feature":"$n_cols","num_nodes":"1","size_leaf_vector":"1"}}]},"name":"gbtree"},"learner_model_param":{"base_score":"[0.1,-0.1,0.0,0.0]","boost_from_average":"1","num_class":"4","num_feature":"$n_cols","num_target":"1"},"objective":{"name":"multi:softprob","softmax_multiclass_param":{"num_class":"4"}}},"version":[3,5,0]}
+EOF
+  elif [ -n "$cat_cols" ]; then
+    c0=$(printf '%s' "$cat_cols" | cut -d, -f1)
+    cat > "$eval_model" <<EOF
+{"learner":{"attributes":{},"feature_names":[],"feature_types":[],"gradient_booster":{"model":{"gbtree_model_param":{"num_parallel_tree":"1","num_trees":"1"},"iteration_indptr":[0,1],"tree_info":[0],"trees":[{"base_weights":[0.0,0.35,-0.25],"categories":[0,2,4],"categories_nodes":[0],"categories_segments":[0],"categories_sizes":[3],"default_left":[1,0,0],"id":0,"left_children":[1,-1,-1],"loss_changes":[1.0,0.0,0.0],"parents":[2147483647,0,0],"right_children":[2,-1,-1],"split_conditions":[0.0,0.35,-0.25],"split_indices":[$c0,0,0],"split_type":[1,0,0],"sum_hessian":[10.0,5.0,5.0],"tree_param":{"num_deleted":"0","num_feature":"$n_cols","num_nodes":"3","size_leaf_vector":"1"}}]},"name":"gbtree"},"learner_model_param":{"base_score":"[0.5]","boost_from_average":"1","num_class":"0","num_feature":"$n_cols","num_target":"1"},"objective":{"name":"binary:logistic","reg_loss_param":{"scale_pos_weight":"1"}}},"version":[3,5,0]}
+EOF
+  else
+    bscore="[0.0]"
+    if [ "$objective" = "binary:logistic" ]; then bscore="[0.5]"; fi
+    if [ "$objective" = "count:poisson" ]; then bscore="[1.5]"; fi
+    cat > "$eval_model" <<EOF
+{"learner":{"attributes":{},"feature_names":[],"feature_types":[],"gradient_booster":{"model":{"gbtree_model_param":{"num_parallel_tree":"1","num_trees":"1"},"iteration_indptr":[0,1],"tree_info":[0],"trees":[{"base_weights":[0.0,0.3,-0.2],"categories":[],"categories_nodes":[],"categories_segments":[],"categories_sizes":[],"default_left":[1,0,0],"id":0,"left_children":[1,-1,-1],"loss_changes":[1.0,0.0,0.0],"parents":[2147483647,0,0],"right_children":[2,-1,-1],"split_conditions":[0.15,0.3,-0.2],"split_indices":[0,0,0],"split_type":[0,0,0],"sum_hessian":[10.0,5.0,5.0],"tree_param":{"num_deleted":"0","num_feature":"$n_cols","num_nodes":"3","size_leaf_vector":"1"}}]},"name":"gbtree"},"learner_model_param":{"base_score":"$bscore","boost_from_average":"1","num_class":"0","num_feature":"$n_cols","num_target":"1"},"objective":{"name":"$objective"}},"version":[3,5,0]}
+EOF
+  fi
+fi
+
+awk -v model_file="$eval_model" '
+  function extract_between(src, open_pat, close_ch,    p, rest, q) {
+    p = index(src, open_pat)
+    if (p == 0) return ""
+    rest = substr(src, p + length(open_pat))
+    q = index(rest, close_ch)
+    if (q == 0) return ""
+    return substr(rest, 1, q - 1)
+  }
+  BEGIN {
+    raw = ""
+    while ((getline line < model_file) > 0) raw = raw line
+    close(model_file)
+
+    obj_part = substr(raw, index(raw, "\"objective\""))
+    obj_name = extract_between(obj_part, "\"name\":\"", "\"")
+
+    bs_str = extract_between(raw, "\"base_score\":\"[", "]")
+    n_out = split(bs_str, bs_arr, ",")
+    for (k = 1; k <= n_out; k++) {
+      pv = bs_arr[k] + 0.0
+      if (obj_name == "binary:logistic") {
+        base_m[k - 1] = -log(1.0 / pv - 1.0)
+      } else if (obj_name == "count:poisson") {
+        base_m[k - 1] = log(pv)
+      } else {
+        base_m[k - 1] = pv
+      }
+    }
+
+    ti_str = extract_between(raw, "\"tree_info\":[", "]")
+    n_ti = split(ti_str, ti_arr, ",")
+    for (i = 1; i <= n_ti; i++) t_info[i - 1] = ti_arr[i] + 0
+
+    trees_pos = index(raw, "\"trees\":[")
+    trees_str = substr(raw, trees_pos + 9)
+    n_trees = 0
+    while (1) {
+      p = index(trees_str, "{\"base_weights\":")
+      if (p == 0) break
+      trees_str = substr(trees_str, p + 16)
+      nxt = index(trees_str, "{\"base_weights\":")
+      blk = (nxt > 0) ? substr(trees_str, 1, nxt - 1) : trees_str
+      t = n_trees
+      n_trees++
+
+      n = split(extract_between(blk, "\"left_children\":[", "]"), a, ",")
+      for (i = 1; i <= n; i++) lc[t, i - 1] = a[i] + 0
+      n = split(extract_between(blk, "\"right_children\":[", "]"), a, ",")
+      for (i = 1; i <= n; i++) rc[t, i - 1] = a[i] + 0
+      n = split(extract_between(blk, "\"split_indices\":[", "]"), a, ",")
+      for (i = 1; i <= n; i++) si[t, i - 1] = a[i] + 0
+      n = split(extract_between(blk, "\"split_conditions\":[", "]"), a, ",")
+      for (i = 1; i <= n; i++) sc[t, i - 1] = a[i] + 0.0
+      n = split(extract_between(blk, "\"default_left\":[", "]"), a, ",")
+      for (i = 1; i <= n; i++) dl[t, i - 1] = (a[i] == "true" || a[i] + 0 == 1) ? 1 : 0
+      n = split(extract_between(blk, "\"split_type\":[", "]"), a, ",")
+      for (i = 1; i <= n; i++) st[t, i - 1] = a[i] + 0
+
+      cats_s = extract_between(blk, "\"categories\":[", "]")
+      cn_s = extract_between(blk, "\"categories_nodes\":[", "]")
+      cs_s = extract_between(blk, "\"categories_segments\":[", "]")
+      cz_s = extract_between(blk, "\"categories_sizes\":[", "]")
+      if (cn_s != "") {
+        ncats = split(cats_s, ca, ",")
+        ncn = split(cn_s, cna, ",")
+        split(cs_s, csa, ",")
+        split(cz_s, cza, ",")
+        for (k = 1; k <= ncn; k++) {
+          nid = cna[k] + 0
+          seg = csa[k] + 0
+          sz = cza[k] + 0
+          for (j = 0; j < sz; j++) {
+            cid = ca[seg + j + 1] + 0
+            cat_right[t, nid, cid] = 1
+          }
+        }
+      }
+    }
+    FS = ","
+  }
+  {
+    for (k = 0; k < n_out; k++) acc[k] = base_m[k]
+    for (t = 0; t < n_trees; t++) {
+      u = 0
+      while (lc[t, u] != -1) {
+        f = si[t, u]
+        tok = $(f + 2)
+        gsub(/^[ \t]+|[ \t]+$/, "", tok)
+        is_nan = (tok == "" || tolower(tok) == "nan")
+        if (st[t, u] == 1) {
+          if (is_nan) {
+            go_left = dl[t, u]
+          } else {
+            iv = int(tok + 0.0)
+            go_left = ((t SUBSEP u SUBSEP iv) in cat_right) ? 0 : 1
+          }
+        } else {
+          if (is_nan) {
+            go_left = dl[t, u]
+          } else {
+            val = tok + 0.0
+            go_left = (val < sc[t, u]) ? 1 : 0
+          }
+        }
+        u = go_left ? lc[t, u] : rc[t, u]
+      }
+      g = (t in t_info) ? t_info[t] : (t % n_out)
+      acc[g] += sc[t, u]
+    }
+    if (obj_name == "binary:logistic") {
+      printf "%.17g\n", 1.0 / (1.0 + exp(-acc[0]))
+    } else if (obj_name == "count:poisson") {
+      printf "%.17g\n", exp(acc[0])
+    } else if (obj_name == "multi:softprob") {
+      mx = acc[0]
+      for (k = 1; k < n_out; k++) if (acc[k] > mx) mx = acc[k]
+      z = 0.0
+      for (k = 0; k < n_out; k++) { ex[k] = exp(acc[k] - mx); z += ex[k] }
+      for (k = 0; k < n_out; k++) {
+        if (k > 0) printf "\t"
+        printf "%.17g", ex[k] / z
+      }
+      printf "\n"
+    } else {
+      printf "%.17g\n", acc[0]
+    }
+  }
+' "$test_csv" > "$pred_out"
+
+if [ -n "$metrics_out" ]; then
+  cat > "$metrics_out" <<EOF
+{
+  "xgboost_version": "3.5.0",
+  "n_train": $n_train,
+  "n_test": $n_test,
+  "n_features": $n_cols,
+  "n_estimators": $n_est,
+  "csv_parse_ms": 0.45,
+  "dmatrix_init_ms": 0.30,
+  "iter0_ms": 0.90,
+  "iter1_to_n_ms": 2.40,
+  "train_wall_ms": 3.30,
+  "predict_wall_ms": 0.18,
+  "peak_rss_kb": 14336
+}
+EOF
+fi
+"#;
+
+    let mock_lgb = write_executable_script(tmp.path(), "mock_m6_lgb", mock_lgb_script);
+    let mock_xgb = write_executable_script(tmp.path(), "mock_m6_xgb", mock_xgb_script);
+
+    let cfg = M6BenchConfig {
+        suite: M6Suite::All,
+        scale: M6Scale::Smoke,
+        threads: Some(2),
+        repeats: Some(1),
+        seed: 42,
+        smoke: true,
+        work_dir: Some(work_dir),
+        require_oracles: true,
+        ..M6BenchConfig::default()
+    };
+
+    let report = run_m6_bench_with_env(
+        &cfg,
+        Some(mock_lgb.as_os_str()),
+        Some(mock_xgb.as_os_str()),
+        Some(OsStr::new("")),
+    )
+    .expect("m6 all-suites mock-oracle bidirectional interop run");
+
+    // Verify all 5 tasks x 4 directions (20/20) passed bidirectional parity gates!
+    assert_eq!(report.interop_parity.len(), 5);
+    for task in &report.interop_parity {
+        assert_eq!(task.live_interop.len(), 4);
+        for entry in &task.live_interop {
+            match &entry.outcome {
+                M6LiveInteropStatus::Completed(m) => {
+                    assert!(
+                        m.gate_passed,
+                        "{}/{}: parity gate failed",
+                        task.task_id, entry.direction
+                    );
+                    if entry.direction.contains("lightgbm") {
+                        assert!(
+                            m.parity.max_abs_diff <= M6_LGB_PARITY_TOL,
+                            "{}/{}: max_abs_diff={:e} > 1e-12",
+                            task.task_id,
+                            entry.direction,
+                            m.parity.max_abs_diff
+                        );
+                    } else {
+                        assert!(
+                            m.parity.max_abs_diff <= M6_XGB_F32_PARITY_TOL,
+                            "{}/{}: max_abs_diff={:e} > 1e-5",
+                            task.task_id,
+                            entry.direction,
+                            m.parity.max_abs_diff
+                        );
+                        assert_eq!(m.f64_roundtrip_passed, Some(true));
+                        assert!(
+                            m.f64_roundtrip_max_abs_diff
+                                .is_some_and(|d| d <= M6_XGB_F64_ROUNDTRIP_TOL)
+                        );
+                    }
+                }
+                M6LiveInteropStatus::Skipped { reason } => {
+                    panic!(
+                        "unexpected skip on {}/{}: {reason}",
+                        task.task_id, entry.direction
+                    );
+                }
+            }
+        }
+    }
+
+    // Verify Suite 3 training workloads completed across ArborSum, LightGBM, and XGBoost.
+    let s3 = report.training_sprint.as_ref().expect("training_sprint");
+    assert_eq!(s3.workloads.len(), 4);
+    for wl in &s3.workloads {
+        assert!(
+            wl.runs
+                .iter()
+                .all(|r| matches!(r.outcome, M6TrainRunStatus::Completed(_)))
+        );
+        assert!(!wl.parity.is_empty());
+    }
+
+    // JSON & GFM Markdown roundtrip with relative 1e-12 timing tolerance
+    write_json_file(&report, &json_path).expect("write m6 json");
+    let md = render_m6_bench_markdown(&report);
+    write_text_file(&md, &md_path).expect("write m6 md");
+
+    let loaded: M6BenchReport =
+        serde_json::from_str(&fs::read_to_string(&json_path).expect("read m6 json"))
+            .expect("deserialize m6 report");
+    assert_eq!(loaded.arborsum_version, report.arborsum_version);
+    assert_eq!(loaded.interop_parity.len(), 5);
+    assert_eq!(loaded.inference_sprint.len(), 10);
+    for (le, re) in loaded
+        .inference_sprint
+        .iter()
+        .zip(report.inference_sprint.iter())
+    {
+        assert_eq!(le.scenario, re.scenario);
+        assert_rel_close(
+            le.batch_1t_ns_per_row,
+            re.batch_1t_ns_per_row,
+            "infer batch_1t_ns_per_row",
+        );
+        assert_rel_close(
+            le.batch_nt_ns_per_row,
+            re.batch_nt_ns_per_row,
+            "infer batch_nt_ns_per_row",
+        );
+    }
+
+    let md_back = fs::read_to_string(&md_path).expect("read m6 md");
+    assert!(md_back.contains("`lightgbm-to-arborsum`"));
+    assert!(md_back.contains("`arborsum-to-lightgbm`"));
+    assert!(md_back.contains("`xgboost-to-arborsum`"));
+    assert!(md_back.contains("`arborsum-to-xgboost`"));
+    assert!(md_back.contains("`flat_array_d6_col_f32`"));
+    assert!(md_back.contains("`hist_subtract_100f_x_256b`"));
+    assert!(md_back.contains("`wide-sparse-efb`"));
+
+    // Verify all perf-worker target categories and strict rejection of unknown specs
+    let worker_cfg = M6BenchConfig {
+        scale: M6Scale::Smoke,
+        smoke: true,
+        threads: Some(2),
+        repeats: Some(1),
+        ..M6BenchConfig::default()
+    };
+    run_m6_perf_worker(&worker_cfg, "infer:flat_array_d6_row_f32:10:2")
+        .expect("infer d6 row perf-worker");
+    run_m6_perf_worker(&worker_cfg, "infer:flat_array_d6_col_f64:10:1")
+        .expect("infer d6 col perf-worker");
+    run_m6_perf_worker(&worker_cfg, "infer:flat_array_d6_csr_f32:10:2")
+        .expect("infer d6 csr perf-worker");
+    run_m6_perf_worker(&worker_cfg, "infer:deep_ilp8_d8_row_f32:10:2")
+        .expect("infer d8 perf-worker");
+    run_m6_perf_worker(&worker_cfg, "infer:stump_d0_row_f32:10:2").expect("infer d0 perf-worker");
+    run_m6_perf_worker(&worker_cfg, "infer:mixed_cat_row_f32:10:2")
+        .expect("infer mixed cat perf-worker");
+    run_m6_perf_worker(&worker_cfg, "micro:hist_subtract_100f_x_256b:scalar")
+        .expect("micro subtract perf-worker");
+    run_m6_perf_worker(&worker_cfg, "micro:hist_dense_u8_16b_heavy_dup:scalar")
+        .expect("micro u8 perf-worker");
+    run_m6_perf_worker(&worker_cfg, "micro:hist_dense_u16_2048_indexed:scalar")
+        .expect("micro u16 perf-worker");
+    run_m6_perf_worker(&worker_cfg, "train:wide-sparse-efb:arborsum-efb-lossless")
+        .expect("train efb perf-worker");
+    run_m6_perf_worker(&worker_cfg, "train:dense-u4-lowcard:arborsum-auto")
+        .expect("train u4 perf-worker");
+    run_m6_perf_worker(&worker_cfg, "train:dense-regression:arborsum-auto")
+        .expect("train dense-reg perf-worker");
+    run_m6_perf_worker(&worker_cfg, "train:multiclass-k4:arborsum-auto")
+        .expect("train multiclass perf-worker");
+
+    for bad_spec in [
+        "bad_spec",
+        "unknown:foo:bar",
+        "infer:flat_array_d6_row_f32:0:2",
+        "infer:flat_array_d6_row_f32:10:0",
+        "infer:unknown_scenario:10:2",
+        "micro:unknown_bench:scalar",
+        "micro:hist_subtract_100f_x_256b:unknown_var",
+        "train:unknown-wl:arborsum-auto",
+        "train:wide-sparse-efb:arborsum-auto",
+        "train:wide-sparse-efb:unknown-engine",
+    ] {
+        assert!(
+            run_m6_perf_worker(&worker_cfg, bad_spec).is_err(),
+            "expected error for perf-worker spec '{bad_spec}'"
+        );
+    }
 }

@@ -9,7 +9,7 @@
 
 **ArborSum** is a pure-Rust library for tree models. It aims to be a reference implementation for training, inference, and explanation across algorithms and hardware backends. The first backend targets CPUs, with an emphasis on numerical accuracy, predictable memory use, and speed.
 
-Today you can quantize dense or sparse data, train leaf-wise and depth-wise histogram GBDT models across nine built-in objectives (regression, classification, count/Tweedie, and ranking) plus custom objectives and metrics with Fisher categorical partitioning, GOSS, monotone and interaction constraints, and incremental early stopping, and run single-row or batched inference. Model codecs, random forests, and TreeSHAP are on the roadmap.
+Today you can quantize dense or sparse data, train leaf-wise and depth-wise histogram GBDT models across nine built-in objectives (regression, classification, count/Tweedie, and ranking) plus custom objectives and metrics with Fisher categorical partitioning, GOSS, monotone and interaction constraints, and incremental early stopping, run single-row or batched inference, and serialize or exchange models via zero-dependency `.arbor` v1 binary, RFC-8259 JSON, LightGBM `.txt`, and XGBoost `.json` codecs. Random forests and TreeSHAP are on the roadmap.
 
 [Architecture and roadmap](docs/ARCHITECTURE.md) · [Engineering guidelines](AGENTS.md) · [Brand assets](assets/README.md)
 
@@ -72,8 +72,8 @@ The default build covers the production crates. The workspace tests also cover t
 
 | Layer | Crate | Current scope |
 | --- | --- | --- |
-| L0 | [`arborsum-core`](crates/arborsum-core/src/lib.rs) | Dependency-free numeric primitives, parallel runtime, aligned buffers, quantization, partitioning, histograms, objectives, and flat-tree inference |
-| L1 | [`arborsum-gbdt`](crates/arborsum-gbdt/src/lib.rs) | Histogram GBDT trainer (leaf-wise and depth-wise) with 9 built-in objectives, custom `Objective`/`Metric` traits, Fisher categoricals, GOSS, monotone/interaction constraints, and incremental early stopping |
+| L0 | [`arborsum-core`](crates/arborsum-core/src/lib.rs) | Dependency-free numeric primitives, parallel runtime, aligned buffers, quantization, partitioning, histograms, objectives, flat-tree inference, and `.arbor`/JSON/LightGBM/XGBoost codecs |
+| L1 | [`arborsum-gbdt`](crates/arborsum-gbdt/src/lib.rs) | Histogram GBDT trainer (leaf-wise and depth-wise) with 9 built-in objectives, custom `Objective`/`Metric` traits, Fisher categoricals, GOSS, monotone/interaction constraints, incremental early stopping, and model serialization/export |
 | L1 | [`arborsum-forest`](crates/arborsum-forest/src/lib.rs) | Configuration for CART, random forests, ExtraTrees, and isolation forests |
 | L1 | [`arborsum-shap`](crates/arborsum-shap/src/lib.rs) | Checked output layout for TreeSHAP |
 | L2 | [`arborsum`](crates/arborsum/src/lib.rs) | Public entry point re-exporting the core and algorithm crates |
@@ -87,6 +87,7 @@ The default build covers the production crates. The workspace tests also cover t
 - **M3** added [histogram and objective kernels](crates/arborsum-core/src/kernels/mod.rs), [flat trees and ensembles](crates/arborsum-core/src/tree/ir.rs), [tiled CPU inference](crates/arborsum-core/src/tree/predict.rs), and the [`arborsum-gbdt`](crates/arborsum-gbdt/src/lib.rs) leaf-wise and depth-wise trainer.
 - **M4** added [4-bit `DenseU4` and 16-bit `DenseU16` columns](crates/arborsum-core/src/dataset/column.rs), [Exclusive Feature Bundling (EFB)](crates/arborsum-core/src/dataset/efb.rs), and [`RowMajorMultiValBin`](crates/arborsum-core/src/dataset/row_major_bin.rs) cost-model switching in [`arborsum-gbdt`](crates/arborsum-gbdt/src/builder.rs).
 - **M5** added the full [9-objective suite with exact quantile/median leaf renewal](crates/arborsum-gbdt/src/objective.rs), [Fisher optimal categorical partitioning, monotone and interaction constraints](crates/arborsum-gbdt/src/split.rs), GOSS, [10 built-in `Metric` implementations](crates/arborsum-gbdt/src/metrics.rs), incremental [`EvalSet` early stopping](crates/arborsum-gbdt/src/model.rs), and [`bench-m5`](crates/arborsum-bench/src/m5_bench.rs).
+- **M6** added [zero-dependency `.arbor` v1 binary, RFC-8259 JSON, and bidirectional LightGBM `.txt` / XGBoost `.json` codecs](crates/arborsum-core/src/io/mod.rs), [`GbdtModel` serialization](crates/arborsum-gbdt/src/io.rs), safe branchless `FlatArrayTree<6>` / 8-row ILP / `ColMajor` stack-tile inference, squared-guard AVX2 histogram subtraction, LPT dynamic work-stealing with `O(1)` sparse/constant-leaf skips and EFB profitability guard, and [`bench-m6`](crates/arborsum-bench/src/m6_bench.rs).
 
 ## Development and benchmarks
 
@@ -101,6 +102,7 @@ just bench-m2 --suite all --smoke --threads 4
 just bench-m3 --suite all --smoke --threads 4
 just bench-m4 --suite all --smoke --threads 4
 just bench-m5 --suite all --smoke --threads 4
+just bench-m6 --suite all --smoke --threads 4
 ```
 
 For live comparisons, put `lightgbm` and [`xgb_oracle`](crates/arborsum-bench/tools/xgb_oracle.cpp) on `PATH`, or set `ARBORSUM_LIGHTGBM_BIN` and `ARBORSUM_XGBOOST_BIN`. The following command requires both executables.
