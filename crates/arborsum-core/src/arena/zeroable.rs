@@ -2,6 +2,7 @@
 
 #![deny(unsafe_code)]
 
+use crate::parallel::{CacheLineAligned, CachePadded};
 use crate::types::{GradHess, HistBin};
 
 mod private {
@@ -77,3 +78,21 @@ impl private::Sealed for HistBin {}
 // no padding); all-zero bytes represent `HistBin { sum_grad: 0.0, sum_hess: 0.0 }`.
 #[allow(unsafe_code)]
 unsafe impl Zeroable for HistBin {}
+
+impl<T: Zeroable> private::Sealed for CacheLineAligned<T> {}
+
+// SAFETY: `CacheLineAligned<T>` contains a single field `value: T` plus trailing alignment
+// padding up to a 64-byte multiple. Because `T: Zeroable`, all-zero bytes initialize `value`
+// to a valid `T`, and `0x00` is a valid byte pattern in trailing padding (`Zeroable` only
+// permits constructing `Self` from zeroed bytes and never reads padding bytes as `&[u8]`).
+#[allow(unsafe_code)]
+unsafe impl<T: Zeroable> Zeroable for CacheLineAligned<T> {}
+
+impl<T: Zeroable> private::Sealed for CachePadded<T> {}
+
+// SAFETY: `CachePadded<T>` contains a single field `value: T` plus trailing alignment
+// padding up to a 128-byte multiple. Because `T: Zeroable`, all-zero bytes initialize `value`
+// to a valid `T`, and `0x00` is a valid byte pattern in trailing padding (`Zeroable` only
+// permits constructing `Self` from zeroed bytes and never reads padding bytes as `&[u8]`).
+#[allow(unsafe_code)]
+unsafe impl<T: Zeroable> Zeroable for CachePadded<T> {}

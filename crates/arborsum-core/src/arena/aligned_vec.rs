@@ -601,6 +601,7 @@ impl<'a, T, const ALIGN: usize> IntoIterator for &'a mut AlignedVec<T, ALIGN> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parallel::{CacheLineAligned, CachePadded};
     use crate::types::{GradHess, HistBin};
     use core::cell::Cell;
     use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -614,25 +615,25 @@ mod tests {
         assert_eq!(v.len(), 0);
         assert!(v.is_empty());
         assert_eq!(v.capacity(), 0);
-        assert_eq!((v.as_ptr() as usize) % 64, 0);
+        assert!(v.as_ptr().addr().is_multiple_of(64));
         assert!(v.as_slice().is_empty());
 
         let mut d: AlignedVec<HistBin, 64> = AlignedVec::default();
         assert_eq!(d.len(), 0);
         assert!(d.is_empty());
         assert_eq!(d.capacity(), 0);
-        assert_eq!((d.as_ptr() as usize) % 64, 0);
-        assert_eq!((d.as_mut_ptr() as usize) % 64, 0);
+        assert!(d.as_ptr().addr().is_multiple_of(64));
+        assert!(d.as_mut_ptr().addr().is_multiple_of(64));
         assert!(d.as_mut_slice().is_empty());
 
         let empty_zeroed = AlignedVec::<HistBin, 64>::try_zeroed(0).unwrap();
         assert_eq!(empty_zeroed.len(), 0);
         assert_eq!(empty_zeroed.capacity(), 0);
-        assert_eq!((empty_zeroed.as_ptr() as usize) % 64, 0);
+        assert!(empty_zeroed.as_ptr().addr().is_multiple_of(64));
 
         let empty_cap = AlignedVec::<u8, 128>::try_with_capacity(0).unwrap();
         assert_eq!(empty_cap.capacity(), 0);
-        assert_eq!((empty_cap.as_ptr() as usize) % 128, 0);
+        assert!(empty_cap.as_ptr().addr().is_multiple_of(128));
     }
 
     // Test #27
@@ -640,16 +641,16 @@ mod tests {
     fn aligned_vec_supports_64_128_256_alignments_across_reallocs() {
         fn check_alignment<const ALIGN: usize>() {
             let mut v = AlignedVec::<u32, ALIGN>::new();
-            assert_eq!((v.as_ptr() as usize) % ALIGN, 0);
+            assert!(v.as_ptr().addr().is_multiple_of(ALIGN));
 
             for i in 0..100u32 {
                 v.try_push(i * 3 + 1).unwrap();
-                assert_eq!((v.as_ptr() as usize) % ALIGN, 0);
+                assert!(v.as_ptr().addr().is_multiple_of(ALIGN));
                 assert_eq!(v.len(), (i + 1) as usize);
             }
 
             v.try_reserve(150).unwrap();
-            assert_eq!((v.as_ptr() as usize) % ALIGN, 0);
+            assert!(v.as_ptr().addr().is_multiple_of(ALIGN));
             assert!(v.capacity() >= 250);
 
             for (i, &val) in v.iter().enumerate() {
@@ -667,7 +668,7 @@ mod tests {
     fn aligned_vec_try_zeroed_and_zero_fill_for_primitives_and_core_types() {
         let mut hists = AlignedVec::<HistBin, 64>::try_zeroed(17).unwrap();
         assert_eq!(hists.len(), 17);
-        assert_eq!((hists.as_ptr() as usize) % 64, 0);
+        assert!(hists.as_ptr().addr().is_multiple_of(64));
         assert!(hists.iter().all(|&b| b == HistBin::zero()));
 
         let ptr_before = hists.as_ptr();
@@ -680,7 +681,7 @@ mod tests {
         assert!(hists.iter().all(|&b| b == HistBin::zero()));
 
         let mut grads = AlignedVec::<GradHess, 64>::try_zeroed(13).unwrap();
-        assert_eq!((grads.as_ptr() as usize) % 64, 0);
+        assert!(grads.as_ptr().addr().is_multiple_of(64));
         assert!(grads.iter().all(|&g| g == GradHess::new(0.0, 0.0)));
         grads[5] = GradHess::new(-3.5, 2.0);
         grads.zero_fill();
@@ -707,9 +708,26 @@ mod tests {
 
         let mut zst = AlignedVec::<[u8; 0], 64>::try_zeroed(9).unwrap();
         assert_eq!(zst.len(), 9);
-        assert_eq!((zst.as_ptr() as usize) % 64, 0);
+        assert!(zst.as_ptr().addr().is_multiple_of(64));
         zst.zero_fill();
         assert_eq!(zst.len(), 9);
+
+        let mut padded = AlignedVec::<CachePadded<u64>, 128>::try_zeroed(4).unwrap();
+        assert!(padded.as_ptr().addr().is_multiple_of(128));
+        assert!(padded.iter().all(|p| p.value == 0));
+        padded[2].value = 99;
+        padded.zero_fill();
+        assert!(padded.iter().all(|p| p.value == 0));
+
+        let mut line_aligned = AlignedVec::<CacheLineAligned<HistBin>, 64>::try_zeroed(4).unwrap();
+        assert!(line_aligned.as_ptr().addr().is_multiple_of(64));
+        assert!(line_aligned.iter().all(|p| p.value == HistBin::zero()));
+        line_aligned[1].value = HistBin {
+            sum_grad: -2.0,
+            sum_hess: 3.0,
+        };
+        line_aligned.zero_fill();
+        assert!(line_aligned.iter().all(|p| p.value == HistBin::zero()));
     }
 
     // Test #29
@@ -733,7 +751,7 @@ mod tests {
 
         {
             let mut v = AlignedVec::<DropTrackerZst, 64>::new();
-            assert_eq!((v.as_ptr() as usize) % 64, 0);
+            assert!(v.as_ptr().addr().is_multiple_of(64));
             assert_eq!(v.len(), 0);
 
             for _ in 0..50 {
@@ -795,7 +813,7 @@ mod tests {
                 })
                 .unwrap();
             }
-            assert_eq!((v.as_ptr() as usize) % 64, 0);
+            assert!(v.as_ptr().addr().is_multiple_of(64));
             assert_eq!(v.len(), 12);
             assert_eq!(drops.load(Ordering::SeqCst), 0);
 
@@ -979,10 +997,10 @@ mod tests {
         for i in 0..10 {
             original.try_push(format!("feature_{i}")).unwrap();
         }
-        assert_eq!((original.as_ptr() as usize) % 64, 0);
+        assert!(original.as_ptr().addr().is_multiple_of(64));
 
         let mut cloned = original.clone();
-        assert_eq!((cloned.as_ptr() as usize) % 64, 0);
+        assert!(cloned.as_ptr().addr().is_multiple_of(64));
         assert_eq!(cloned, original);
         assert_ne!(cloned.as_ptr(), original.as_ptr());
 
@@ -992,7 +1010,7 @@ mod tests {
 
         cloned.try_resize(14, String::from("pad")).unwrap();
         assert_eq!(cloned.len(), 14);
-        assert_eq!((cloned.as_ptr() as usize) % 64, 0);
+        assert!(cloned.as_ptr().addr().is_multiple_of(64));
         assert_eq!(cloned[13], "pad");
         cloned.try_resize(3, String::from("unused")).unwrap();
         assert_eq!(cloned.len(), 3);

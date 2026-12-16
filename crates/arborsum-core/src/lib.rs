@@ -3,6 +3,7 @@
 //! `arborsum-core` provides zero-dependency foundational types shared across all
 //! ArborSum algorithm crates:
 //!
+//! - [`arena`]: 64-byte aligned buffers and zero-allocation training scratch workspaces.
 //! - [`error`]: Structured failure modes ([`ArborError`], [`Result`]).
 //! - [`types`]: Cache- and SIMD-friendly numeric primitives ([`GradHess`], [`HistBin`],
 //!   [`FeatureKind`]).
@@ -21,6 +22,10 @@ pub mod rng;
 pub mod synthetic;
 pub mod types;
 
+pub use arena::{
+    AlignedVec, ArenaSpec, DoubleIndexBuf, HistogramPool, OrderedGradBuf, PerThreadScratch,
+    TrainingScratchArena, Zeroable,
+};
 pub use config::{
     BinningConfig, BoostingConfig, DeterminismConfig, ObjectiveSpec, ParallelMode,
     ParallelismConfig, RegularizationConfig, TreeGrowthConfig, TreeGrowthPolicy,

@@ -9,6 +9,10 @@
 //!   borrowing for histogram subtraction.
 //! - [`DoubleIndexBuf`]: Ping-pong 64-byte aligned sample-index buffers for leaf partitioning.
 //! - [`OrderedGradBuf`]: 64-byte aligned leaf gradient gather buffer.
+//! - [`PerThreadScratch`]: 128-byte cache-padded per-thread state with scoped parallel
+//!   disjoint mutable access.
+//! - [`ArenaSpec`] and [`TrainingScratchArena`]: Unified pre-allocated training workspace
+//!   delivering zero heap allocations inside hot boosting loops.
 
 #![deny(unsafe_code)]
 
@@ -17,5 +21,8 @@ mod scratch;
 mod zeroable;
 
 pub use aligned_vec::AlignedVec;
-pub use scratch::{DoubleIndexBuf, HistogramPool, OrderedGradBuf};
+pub use scratch::{
+    ArenaSpec, DoubleIndexBuf, HistogramPool, OrderedGradBuf, PerThreadScratch,
+    TrainingScratchArena,
+};
 pub use zeroable::Zeroable;
