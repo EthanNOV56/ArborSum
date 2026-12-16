@@ -218,6 +218,68 @@ impl CatLookupTable {
         }
     }
 
+    fn try_from_validated_categories(
+        bin_to_category: &[u32],
+        cardinality: u32,
+        context: &'static str,
+    ) -> Result<Self> {
+        let mut max_cat = 0u32;
+        for (bin, &cat) in bin_to_category.iter().enumerate() {
+            if cat >= cardinality {
+                return Err(ArborError::InvalidData {
+                    context,
+                    reason: format!(
+                        "bin_to_category[{bin}] ({cat}) out of bounds for cardinality {cardinality}"
+                    ),
+                });
+            }
+            if cat > max_cat {
+                max_cat = cat;
+            }
+        }
+        if bin_to_category.is_empty() {
+            return Ok(Self::Dense(Vec::new()));
+        }
+        if max_cat < DENSE_CAT_LUT_LIMIT {
+            let mut table = vec![UNMAPPED_CAT_BIN; (max_cat as usize) + 1];
+            for (bin, &cat) in bin_to_category.iter().enumerate() {
+                let slot = &mut table[cat as usize];
+                if *slot != UNMAPPED_CAT_BIN {
+                    return Err(ArborError::InvalidData {
+                        context,
+                        reason: format!(
+                            "duplicate category ID {cat} at bin {bin} (already mapped to bin {})",
+                            *slot
+                        ),
+                    });
+                }
+                let bin_u16 = bin as u16;
+                debug_assert!(bin_u16 != UNMAPPED_CAT_BIN);
+                *slot = bin_u16;
+            }
+            Ok(Self::Dense(table))
+        } else {
+            let mut pairs: Vec<(u32, u16)> = bin_to_category
+                .iter()
+                .enumerate()
+                .map(|(bin, &cat)| (cat, bin as u16))
+                .collect();
+            pairs.sort_unstable_by_key(|&(cat, _)| cat);
+            for w in pairs.windows(2) {
+                if w[0].0 == w[1].0 {
+                    return Err(ArborError::InvalidData {
+                        context,
+                        reason: format!(
+                            "duplicate category ID {} mapped to bins {} and {}",
+                            w[0].0, w[0].1, w[1].1
+                        ),
+                    });
+                }
+            }
+            Ok(Self::SparseSorted(pairs))
+        }
+    }
+
     #[inline]
     fn get(&self, category: u32) -> Option<u16> {
         match self {
@@ -304,6 +366,185 @@ pub struct BinMapper {
 }
 
 impl BinMapper {
+    /// Reconstructs and validates a numerical [`BinMapper`] from serialized fields.
+    ///
+    /// Rejects invalid bin counts, out-of-range bin indices, inconsistent `is_trivial` flags,
+    /// out-of-range or non-finite `sparse_rate`, non-finite or non-increasing interior
+    /// `upper_bounds`, missing `+inf` terminal bound, `±inf` min/max values, or inconsistent
+    /// `(min_value, max_value)` pairs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_from_numerical_parts(
+        num_bins: u16,
+        default_bin: u16,
+        most_freq_bin: u16,
+        has_missing: bool,
+        is_trivial: bool,
+        sparse_rate: f64,
+        mut upper_bounds: Vec<f64>,
+        min_value: f64,
+        max_value: f64,
+    ) -> Result<Self> {
+        const CTX: &str = "BinMapper::try_from_numerical_parts";
+        let (missing_bin, expected_non_missing, sparse_rate) = validate_common_mapper_parts(
+            CTX,
+            num_bins,
+            default_bin,
+            most_freq_bin,
+            has_missing,
+            is_trivial,
+            sparse_rate,
+        )?;
+
+        if upper_bounds.len() != expected_non_missing {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "upper_bounds length mismatch: expected {expected_non_missing}, got {}",
+                    upper_bounds.len()
+                ),
+            });
+        }
+
+        if let Some((last, interior)) = upper_bounds.split_last_mut() {
+            for (idx, ub) in interior.iter_mut().enumerate() {
+                if !ub.is_finite() {
+                    return Err(ArborError::InvalidFloat {
+                        context: "BinMapper::upper_bounds",
+                        index: idx,
+                        value: *ub,
+                    });
+                }
+                *ub = canonicalize_f64(*ub);
+            }
+            for idx in 1..interior.len() {
+                if interior[idx - 1] >= interior[idx] {
+                    return Err(ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!(
+                            "upper_bounds must be strictly increasing at index {idx}: {} >= {}",
+                            interior[idx - 1],
+                            interior[idx]
+                        ),
+                    });
+                }
+            }
+            if *last != f64::INFINITY {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!("final upper_bound must be +inf, got {}", *last),
+                });
+            }
+        }
+
+        if min_value.is_infinite() {
+            return Err(ArborError::InvalidFloat {
+                context: "BinMapper::min_value",
+                index: 0,
+                value: min_value,
+            });
+        }
+        if max_value.is_infinite() {
+            return Err(ArborError::InvalidFloat {
+                context: "BinMapper::max_value",
+                index: 1,
+                value: max_value,
+            });
+        }
+        let min_value = canonicalize_f64(min_value);
+        let max_value = canonicalize_f64(max_value);
+        let both_nan = min_value.is_nan() && max_value.is_nan();
+        let both_finite_ordered = !upper_bounds.is_empty()
+            && min_value.is_finite()
+            && max_value.is_finite()
+            && min_value <= max_value;
+        if !(both_nan || both_finite_ordered) {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "invalid (min_value, max_value) pair ({min_value}, {max_value}) for {} non-missing bins",
+                    upper_bounds.len()
+                ),
+            });
+        }
+
+        Ok(Self {
+            feature_kind: FeatureKind::Numerical,
+            num_bins,
+            default_bin,
+            most_freq_bin,
+            missing_bin,
+            has_missing,
+            is_trivial,
+            sparse_rate,
+            inner: BinMapperKind::Numerical(NumericalBinMapper {
+                upper_bounds,
+                min_value,
+                max_value,
+            }),
+        })
+    }
+
+    /// Reconstructs and validates a categorical [`BinMapper`] from serialized fields.
+    ///
+    /// Rejects `cardinality == 0`, invalid bin counts or indices, inconsistent `is_trivial`
+    /// flags, invalid `sparse_rate`, mismatched `bin_to_category` length, out-of-range
+    /// category IDs (`>= cardinality`), or duplicate category IDs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_from_categorical_parts(
+        cardinality: u32,
+        num_bins: u16,
+        default_bin: u16,
+        most_freq_bin: u16,
+        has_missing: bool,
+        is_trivial: bool,
+        sparse_rate: f64,
+        bin_to_category: Vec<u32>,
+    ) -> Result<Self> {
+        const CTX: &str = "BinMapper::try_from_categorical_parts";
+        if cardinality == 0 {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: "categorical cardinality must be >= 1, got 0".to_string(),
+            });
+        }
+        let (missing_bin, expected_non_missing, sparse_rate) = validate_common_mapper_parts(
+            CTX,
+            num_bins,
+            default_bin,
+            most_freq_bin,
+            has_missing,
+            is_trivial,
+            sparse_rate,
+        )?;
+        if bin_to_category.len() != expected_non_missing {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "bin_to_category length mismatch: expected {expected_non_missing}, got {}",
+                    bin_to_category.len()
+                ),
+            });
+        }
+        let lookup =
+            CatLookupTable::try_from_validated_categories(&bin_to_category, cardinality, CTX)?;
+
+        Ok(Self {
+            feature_kind: FeatureKind::Categorical { cardinality },
+            num_bins,
+            default_bin,
+            most_freq_bin,
+            missing_bin,
+            has_missing,
+            is_trivial,
+            sparse_rate,
+            inner: BinMapperKind::Categorical(CategoricalBinMapper {
+                cardinality,
+                bin_to_category,
+                lookup,
+            }),
+        })
+    }
+
     /// Logical feature domain (`Numerical` or `Categorical { cardinality }`).
     #[inline]
     pub fn feature_kind(&self) -> FeatureKind {
@@ -998,6 +1239,69 @@ impl BinMapper {
             }),
         })
     }
+}
+
+/// Validates header invariants shared by numerical and categorical [`BinMapper`] constructors.
+fn validate_common_mapper_parts(
+    context: &'static str,
+    num_bins: u16,
+    default_bin: u16,
+    most_freq_bin: u16,
+    has_missing: bool,
+    is_trivial: bool,
+    sparse_rate: f64,
+) -> Result<(Option<u16>, usize, f64)> {
+    if num_bins == 0 {
+        return Err(ArborError::InvalidData {
+            context,
+            reason: "num_bins must be >= 1, got 0".to_string(),
+        });
+    }
+    if default_bin >= num_bins {
+        return Err(ArborError::InvalidData {
+            context,
+            reason: format!("default_bin ({default_bin}) must be < num_bins ({num_bins})"),
+        });
+    }
+    if most_freq_bin >= num_bins {
+        return Err(ArborError::InvalidData {
+            context,
+            reason: format!("most_freq_bin ({most_freq_bin}) must be < num_bins ({num_bins})"),
+        });
+    }
+    let expected_trivial = num_bins <= 1;
+    if is_trivial != expected_trivial {
+        return Err(ArborError::InvalidData {
+            context,
+            reason: format!(
+                "is_trivial ({is_trivial}) disagrees with num_bins <= 1 ({expected_trivial}) for num_bins={num_bins}"
+            ),
+        });
+    }
+    if !sparse_rate.is_finite() {
+        return Err(ArborError::InvalidFloat {
+            context: "BinMapper::sparse_rate",
+            index: 0,
+            value: sparse_rate,
+        });
+    }
+    if !(0.0..=1.0).contains(&sparse_rate) {
+        return Err(ArborError::InvalidData {
+            context,
+            reason: format!("sparse_rate must be in [0.0, 1.0], got {sparse_rate}"),
+        });
+    }
+    let missing_bin = if has_missing {
+        Some(num_bins - 1)
+    } else {
+        None
+    };
+    let expected_non_missing = usize::from(num_bins) - usize::from(has_missing);
+    Ok((
+        missing_bin,
+        expected_non_missing,
+        canonicalize_f64(sparse_rate),
+    ))
 }
 
 /// Computes strictly increasing numerical upper bounds ending in `f64::INFINITY`.
@@ -1760,6 +2064,311 @@ mod tests {
         );
         assert!(matches!(
             m_u32_max.value_to_bin_training(f64::from(u32::MAX), 0),
+            Err(ArborError::InvalidData { .. })
+        ));
+    }
+
+    #[test]
+    fn m6_try_from_parts_round_trips_and_rejects_invalid_inputs() {
+        let cfg = default_cfg();
+
+        // Round-trip fitted numerical (standard, all-NaN, constant, single + NaN).
+        let num_cases: Vec<Vec<f64>> = vec![
+            vec![-3.0, -3.0, -3.0, 0.0, 0.0, 0.0, 2.5, 2.5, 2.5, f64::NAN],
+            vec![f64::NAN; 16],
+            vec![7.0; 16],
+            vec![1.0, 1.0, 1.0, f64::NAN, f64::NAN],
+        ];
+        for col in num_cases {
+            let orig = BinMapper::fit_column(&col, FeatureKind::Numerical, &cfg).unwrap();
+            let BinMapperKind::Numerical(num) = orig.kind() else {
+                panic!("expected numerical mapper");
+            };
+            let rebuilt = BinMapper::try_from_numerical_parts(
+                orig.num_bins(),
+                orig.default_bin(),
+                orig.most_freq_bin(),
+                orig.has_missing(),
+                orig.is_trivial(),
+                orig.sparse_rate(),
+                num.upper_bounds().to_vec(),
+                num.min_value(),
+                num.max_value(),
+            )
+            .unwrap();
+            assert_eq!(rebuilt, orig);
+        }
+
+        // Canonicalizes -0.0 in upper_bounds and min/max.
+        let canon = BinMapper::try_from_numerical_parts(
+            2,
+            0,
+            0,
+            false,
+            false,
+            0.5,
+            vec![-0.0, f64::INFINITY],
+            -0.0,
+            1.0,
+        )
+        .unwrap();
+        assert_eq!(
+            canon.numerical_upper_bounds().unwrap()[0].to_bits(),
+            0.0_f64.to_bits()
+        );
+
+        // Numerical invalid inputs.
+        assert!(matches!(
+            BinMapper::try_from_numerical_parts(
+                0,
+                0,
+                0,
+                false,
+                true,
+                1.0,
+                vec![],
+                f64::NAN,
+                f64::NAN
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            BinMapper::try_from_numerical_parts(
+                2,
+                2,
+                0,
+                false,
+                false,
+                0.5,
+                vec![0.0, f64::INFINITY],
+                -1.0,
+                1.0
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            BinMapper::try_from_numerical_parts(
+                2,
+                0,
+                2,
+                false,
+                false,
+                0.5,
+                vec![0.0, f64::INFINITY],
+                -1.0,
+                1.0
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            BinMapper::try_from_numerical_parts(
+                2,
+                0,
+                0,
+                false,
+                true,
+                0.5,
+                vec![0.0, f64::INFINITY],
+                -1.0,
+                1.0
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            BinMapper::try_from_numerical_parts(
+                2,
+                0,
+                0,
+                false,
+                false,
+                f64::NAN,
+                vec![0.0, f64::INFINITY],
+                -1.0,
+                1.0
+            ),
+            Err(ArborError::InvalidFloat { .. })
+        ));
+        assert!(matches!(
+            BinMapper::try_from_numerical_parts(
+                2,
+                0,
+                0,
+                false,
+                false,
+                1.1,
+                vec![0.0, f64::INFINITY],
+                -1.0,
+                1.0
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+        // Wrong upper_bounds len, non-increasing, missing +inf, non-finite interior, bad min/max.
+        assert!(matches!(
+            BinMapper::try_from_numerical_parts(
+                2,
+                0,
+                0,
+                false,
+                false,
+                0.5,
+                vec![f64::INFINITY],
+                -1.0,
+                1.0
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            BinMapper::try_from_numerical_parts(
+                3,
+                0,
+                0,
+                false,
+                false,
+                0.5,
+                vec![1.0, 1.0, f64::INFINITY],
+                0.0,
+                2.0
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            BinMapper::try_from_numerical_parts(
+                2,
+                0,
+                0,
+                false,
+                false,
+                0.5,
+                vec![0.0, 1.0],
+                -1.0,
+                1.0
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            BinMapper::try_from_numerical_parts(
+                2,
+                0,
+                0,
+                false,
+                false,
+                0.5,
+                vec![f64::NAN, f64::INFINITY],
+                -1.0,
+                1.0
+            ),
+            Err(ArborError::InvalidFloat { .. })
+        ));
+        assert!(matches!(
+            BinMapper::try_from_numerical_parts(
+                2,
+                0,
+                0,
+                false,
+                false,
+                0.5,
+                vec![0.0, f64::INFINITY],
+                f64::NEG_INFINITY,
+                1.0
+            ),
+            Err(ArborError::InvalidFloat { .. })
+        ));
+        assert!(matches!(
+            BinMapper::try_from_numerical_parts(
+                2,
+                0,
+                0,
+                false,
+                false,
+                0.5,
+                vec![0.0, f64::INFINITY],
+                2.0,
+                1.0
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            BinMapper::try_from_numerical_parts(
+                2,
+                0,
+                0,
+                false,
+                false,
+                0.5,
+                vec![0.0, f64::INFINITY],
+                f64::NAN,
+                1.0
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+
+        // Round-trip fitted categorical (dense LUT, sparse LUT, all-NaN).
+        let cat_dense = BinMapper::fit_column(
+            &[0.0, 0.0, 0.0, 2.0, 2.0, 2.0, 5.0, 5.0, 5.0, f64::NAN],
+            FeatureKind::Categorical { cardinality: 8 },
+            &cfg,
+        )
+        .unwrap();
+        let cat_sparse = BinMapper::fit_column(
+            &[0.0, 0.0, 0.0, 100_000.0, 100_000.0, 100_000.0],
+            FeatureKind::Categorical {
+                cardinality: 200_000,
+            },
+            &cfg,
+        )
+        .unwrap();
+        let cat_nan = BinMapper::fit_column(
+            &[f64::NAN; 8],
+            FeatureKind::Categorical { cardinality: 4 },
+            &cfg,
+        )
+        .unwrap();
+        for orig in [cat_dense, cat_sparse, cat_nan] {
+            let BinMapperKind::Categorical(cat) = orig.kind() else {
+                panic!("expected categorical mapper");
+            };
+            let rebuilt = BinMapper::try_from_categorical_parts(
+                cat.cardinality(),
+                orig.num_bins(),
+                orig.default_bin(),
+                orig.most_freq_bin(),
+                orig.has_missing(),
+                orig.is_trivial(),
+                orig.sparse_rate(),
+                cat.bin_to_category().to_vec(),
+            )
+            .unwrap();
+            assert_eq!(rebuilt, orig);
+        }
+
+        // Categorical invalid inputs: cardinality 0, out-of-range cat, duplicate cat (dense & sparse), bad len.
+        assert!(matches!(
+            BinMapper::try_from_categorical_parts(0, 1, 0, 0, true, true, 1.0, vec![]),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            BinMapper::try_from_categorical_parts(4, 2, 0, 0, false, false, 0.5, vec![0, 4]),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            BinMapper::try_from_categorical_parts(4, 2, 0, 0, false, false, 0.5, vec![2, 2]),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            BinMapper::try_from_categorical_parts(
+                200_000,
+                2,
+                0,
+                0,
+                false,
+                false,
+                0.5,
+                vec![100_000, 100_000]
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            BinMapper::try_from_categorical_parts(4, 2, 0, 0, true, false, 0.5, vec![0, 1]),
             Err(ArborError::InvalidData { .. })
         ));
     }

@@ -9,6 +9,7 @@
 //! - [`config`]: Strict, non-clamping validated configuration types.
 //! - [`dataset`]: Zero-copy validated matrix views and 64-byte aligned quantized datasets.
 //! - [`error`]: Structured failure modes ([`ArborError`], [`Result`]).
+//! - [`io`]: Zero-dependency `.arbor` v1 binary, strict RFC-8259 JSON, and LightGBM/XGBoost codecs.
 //! - [`kernels`]: Scalar and AVX2 histogram accumulation, guarded subtraction, and objective
 //!   micro-kernels.
 //! - [`parallel`]: Topology-aware spin-then-park thread pool and cache-line padding.
@@ -26,6 +27,7 @@ pub mod binning;
 pub mod config;
 pub mod dataset;
 pub mod error;
+pub mod io;
 pub mod kernels;
 pub mod parallel;
 pub mod partition;

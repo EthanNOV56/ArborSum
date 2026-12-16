@@ -24,9 +24,31 @@ pub const NODE_FLAG_DEFAULT_LEFT: u8 = 0x02;
 /// `fval <= threshold`.
 pub const NODE_FLAG_CATEGORICAL: u8 = 0x04;
 
-/// Bitmask of all valid [`TreeNode::flags`] bits.
+/// Bitflag in [`TreeNode::flags`]: numerical split uses strict `fval < threshold` (XGBoost)
+/// instead of `fval <= threshold` (`0x08`). Valid ONLY on numerical internal nodes.
+pub const NODE_FLAG_STRICT_LT: u8 = 0x08;
+
+/// Bitflag in [`TreeNode::flags`]: numerical split treats `|fval| <= 1e-35_f32 as f64` (as well
+/// as `NaN`) as missing (`0x10`, LightGBM `MissingType::Zero`). Valid ONLY on numerical internal
+/// nodes.
+pub const NODE_FLAG_ZERO_AS_MISSING: u8 = 0x10;
+
+/// Bitflag in [`TreeNode::flags`]: categorical split bitset encodes the **right-going** category
+/// set (`0x20`, XGBoost `kCategorical`), where `NaN` routes via `default_left` and every
+/// non-`NaN` integer outside the right-going bitset (including `< 0` and `>= 64 * words`)
+/// routes to `left_child`. Valid ONLY when `NODE_FLAG_CATEGORICAL` is also set.
+pub const NODE_FLAG_CAT_RIGHT_BITSET: u8 = 0x20;
+
+/// Exact LightGBM `kZeroThreshold` (`1e-35f` widened to `f64`).
+pub const LGB_ZERO_AS_MISSING_THRESHOLD: f64 = 1e-35_f32 as f64;
+
+/// Bitmask of all extended routing flags requiring extended inference semantics (`0x38`).
+const NODE_FLAGS_EXTENDED_MASK: u8 =
+    NODE_FLAG_STRICT_LT | NODE_FLAG_ZERO_AS_MISSING | NODE_FLAG_CAT_RIGHT_BITSET;
+
+/// Bitmask of all valid [`TreeNode::flags`] bits (`0x3F`).
 const NODE_FLAGS_KNOWN_MASK: u8 =
-    NODE_FLAG_IS_LEAF | NODE_FLAG_DEFAULT_LEFT | NODE_FLAG_CATEGORICAL;
+    NODE_FLAG_IS_LEAF | NODE_FLAG_DEFAULT_LEFT | NODE_FLAG_CATEGORICAL | NODE_FLAGS_EXTENDED_MASK;
 
 /// Hot cache-aligned flat decision-tree node (`32` bytes; exact 2 nodes per 64-byte cache line).
 ///
@@ -73,6 +95,20 @@ const _: () = {
 };
 
 impl TreeNode {
+    /// Bitflag in [`TreeNode::flags`]: numerical split uses strict `fval < threshold` (`0x08`).
+    pub const FLAG_STRICT_LT: u8 = NODE_FLAG_STRICT_LT;
+
+    /// Bitflag in [`TreeNode::flags`]: numerical split treats `|fval| <= 1e-35_f32 as f64`
+    /// as missing (`0x10`, LightGBM `MissingType::Zero`).
+    pub const FLAG_ZERO_AS_MISSING: u8 = NODE_FLAG_ZERO_AS_MISSING;
+
+    /// Bitflag in [`TreeNode::flags`]: categorical split bitset encodes the right-going category
+    /// set (`0x20`, XGBoost `kCategorical`).
+    pub const FLAG_CAT_RIGHT_BITSET: u8 = NODE_FLAG_CAT_RIGHT_BITSET;
+
+    /// Exact LightGBM `kZeroThreshold` (`1e-35f` widened to `f64`).
+    pub const LGB_ZERO_THRESHOLD: f64 = LGB_ZERO_AS_MISSING_THRESHOLD;
+
     /// Constructs a terminal leaf node with finite prediction `value`, dense `leaf_id` in
     /// `0..num_leaves`, and topological `depth` (saturating at `u8::MAX`).
     #[inline]
@@ -119,6 +155,46 @@ impl TreeNode {
         }
     }
 
+    /// Constructs a numerical internal split node with explicit extended routing flags.
+    ///
+    /// - `strict_lt`: uses `fval < threshold` (XGBoost) instead of `fval <= threshold`.
+    /// - `zero_as_missing`: treats `|fval| <= 1e-35_f32 as f64` (as well as `NaN`) as missing
+    ///   (LightGBM `MissingType::Zero`).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub const fn numerical_split_with_flags(
+        feature: u32,
+        threshold: f64,
+        left_child: u32,
+        right_child: u32,
+        default_left: bool,
+        strict_lt: bool,
+        zero_as_missing: bool,
+        depth: u8,
+    ) -> Self {
+        let mut flags = 0u8;
+        if default_left {
+            flags |= NODE_FLAG_DEFAULT_LEFT;
+        }
+        if strict_lt {
+            flags |= NODE_FLAG_STRICT_LT;
+        }
+        if zero_as_missing {
+            flags |= NODE_FLAG_ZERO_AS_MISSING;
+        }
+        Self {
+            threshold_or_value: threshold,
+            left_child,
+            right_child_or_leaf_id: right_child,
+            feature,
+            cat_bitset_offset: 0,
+            cat_bitset_words: 0,
+            flags,
+            depth,
+            reserved: 0,
+        }
+    }
+
     /// Constructs a categorical internal split node referencing
     /// `cat_bitsets[cat_bitset_offset .. cat_bitset_offset + cat_bitset_words]`.
     #[inline]
@@ -132,6 +208,40 @@ impl TreeNode {
         depth: u8,
     ) -> Self {
         let flags = NODE_FLAG_CATEGORICAL
+            | if default_left {
+                NODE_FLAG_DEFAULT_LEFT
+            } else {
+                0
+            };
+        Self {
+            threshold_or_value: 0.0,
+            left_child,
+            right_child_or_leaf_id: right_child,
+            feature,
+            cat_bitset_offset,
+            cat_bitset_words,
+            flags,
+            depth,
+            reserved: 0,
+        }
+    }
+
+    /// Constructs a categorical internal split node using right-going bitset semantics
+    /// (`FLAG_CAT_RIGHT_BITSET`, XGBoost `kCategorical`), where categories present in the
+    /// bitset route to `right_child`, every non-`NaN` integer outside the bitset routes to
+    /// `left_child`, and `NaN` routes via `default_left`.
+    #[inline]
+    pub const fn categorical_split_right_bitset(
+        feature: u32,
+        cat_bitset_offset: u32,
+        cat_bitset_words: u16,
+        left_child: u32,
+        right_child: u32,
+        default_left: bool,
+        depth: u8,
+    ) -> Self {
+        let flags = NODE_FLAG_CATEGORICAL
+            | NODE_FLAG_CAT_RIGHT_BITSET
             | if default_left {
                 NODE_FLAG_DEFAULT_LEFT
             } else {
@@ -166,6 +276,33 @@ impl TreeNode {
     #[inline]
     pub const fn is_categorical(&self) -> bool {
         (self.flags & NODE_FLAG_CATEGORICAL) != 0
+    }
+
+    /// Returns `true` if this numerical internal node uses strict `fval < threshold` comparison.
+    #[inline]
+    pub const fn is_strict_lt(&self) -> bool {
+        (self.flags & NODE_FLAG_STRICT_LT) != 0
+    }
+
+    /// Returns `true` if this numerical internal node treats `|fval| <= 1e-35_f32 as f64`
+    /// (in addition to `NaN`) as missing.
+    #[inline]
+    pub const fn is_zero_as_missing(&self) -> bool {
+        (self.flags & NODE_FLAG_ZERO_AS_MISSING) != 0
+    }
+
+    /// Returns `true` if this categorical internal node encodes the right-going category set.
+    #[inline]
+    pub const fn is_cat_right_bitset(&self) -> bool {
+        (self.flags & NODE_FLAG_CAT_RIGHT_BITSET) != 0
+    }
+
+    /// Returns `true` if this node sets any extended routing flag
+    /// ([`Self::FLAG_STRICT_LT`], [`Self::FLAG_ZERO_AS_MISSING`], or
+    /// [`Self::FLAG_CAT_RIGHT_BITSET`]).
+    #[inline]
+    pub const fn has_extended_routing(&self) -> bool {
+        (self.flags & NODE_FLAGS_EXTENDED_MASK) != 0
     }
 
     /// Returns the leaf prediction value (valid when [`Self::is_leaf`] is `true`).
@@ -228,6 +365,7 @@ struct ValidatedTreeMeta {
     num_leaves: u32,
     max_depth: u32,
     has_categorical: bool,
+    has_extended_routing: bool,
 }
 
 /// Validates all structural, topological, numerical, categorical, and metadata invariants of a
@@ -292,6 +430,7 @@ fn validate_flat_tree_parts(
     let mut leaf_count = 0usize;
     let mut max_depth = 0u32;
     let mut has_categorical = false;
+    let mut has_extended_routing = false;
 
     for (idx, node) in nodes.iter().enumerate() {
         if idx > 0 && parent_of[idx] == LEAF_NODE_INDEX {
@@ -450,6 +589,15 @@ fn validate_flat_tree_parts(
 
             if node.is_categorical() {
                 has_categorical = true;
+                if (node.flags & (NODE_FLAG_STRICT_LT | NODE_FLAG_ZERO_AS_MISSING)) != 0 {
+                    return Err(ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!(
+                            "categorical node {idx} must not set numerical-only flags (flags=0x{:02x})",
+                            node.flags
+                        ),
+                    });
+                }
                 if node.threshold_or_value.is_nan() || node.threshold_or_value != 0.0 {
                     return Err(ArborError::InvalidData {
                         context: CTX,
@@ -492,6 +640,15 @@ fn validate_flat_tree_parts(
                     });
                 }
             } else {
+                if (node.flags & NODE_FLAG_CAT_RIGHT_BITSET) != 0 {
+                    return Err(ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!(
+                            "numerical node {idx} must not set categorical-only flag FLAG_CAT_RIGHT_BITSET (flags=0x{:02x})",
+                            node.flags
+                        ),
+                    });
+                }
                 if node.threshold_or_value.is_nan() || node.threshold_or_value == f64::NEG_INFINITY
                 {
                     return Err(ArborError::InvalidFloat {
@@ -509,6 +666,7 @@ fn validate_flat_tree_parts(
                     });
                 }
             }
+            has_extended_routing |= node.has_extended_routing();
         }
     }
 
@@ -590,6 +748,7 @@ fn validate_flat_tree_parts(
         num_leaves: expected_num_leaves as u32,
         max_depth,
         has_categorical,
+        has_extended_routing,
     })
 }
 
@@ -604,6 +763,7 @@ pub struct FlatTree {
     num_leaves: u32,
     max_depth: u32,
     has_categorical: bool,
+    has_extended_routing: bool,
     nodes: AlignedVec<TreeNode, 64>,
     stats: Option<Vec<TreeNodeStat>>,
     cat_bitsets: Vec<u64>,
@@ -628,6 +788,7 @@ impl FlatTree {
             num_leaves: meta.num_leaves,
             max_depth: meta.max_depth,
             has_categorical: meta.has_categorical,
+            has_extended_routing: meta.has_extended_routing,
             nodes: aligned,
             stats,
             cat_bitsets,
@@ -649,6 +810,7 @@ impl FlatTree {
             num_leaves: meta.num_leaves,
             max_depth: meta.max_depth,
             has_categorical: meta.has_categorical,
+            has_extended_routing: meta.has_extended_routing,
             nodes,
             stats,
             cat_bitsets,
@@ -719,6 +881,14 @@ impl FlatTree {
     pub const fn has_categorical_splits(&self) -> bool {
         self.has_categorical
     }
+
+    /// Returns `true` if at least one internal node in this tree sets an extended routing flag
+    /// ([`TreeNode::FLAG_STRICT_LT`], [`TreeNode::FLAG_ZERO_AS_MISSING`], or
+    /// [`TreeNode::FLAG_CAT_RIGHT_BITSET`]).
+    #[inline]
+    pub const fn has_extended_routing(&self) -> bool {
+        self.has_extended_routing
+    }
 }
 
 /// Ordered ensemble of validated [`FlatTree`]s with base margins and prediction link transform.
@@ -733,6 +903,7 @@ pub struct TreeEnsemble {
     post_transform: PostTransform,
     trees: Vec<FlatTree>,
     has_categorical: bool,
+    has_extended_routing: bool,
 }
 
 impl TreeEnsemble {
@@ -813,6 +984,7 @@ impl TreeEnsemble {
         }
 
         let mut has_categorical = false;
+        let mut has_extended_routing = false;
         for tree in &trees {
             if tree.n_features() != n_features {
                 return Err(ArborError::ShapeMismatch {
@@ -822,6 +994,7 @@ impl TreeEnsemble {
                 });
             }
             has_categorical |= tree.has_categorical_splits();
+            has_extended_routing |= tree.has_extended_routing();
         }
 
         Ok(Self {
@@ -831,6 +1004,7 @@ impl TreeEnsemble {
             post_transform,
             trees,
             has_categorical,
+            has_extended_routing,
         })
     }
 
@@ -855,6 +1029,7 @@ impl TreeEnsemble {
             });
         }
         self.has_categorical |= tree.has_categorical_splits();
+        self.has_extended_routing |= tree.has_extended_routing();
         self.trees.push(tree);
         Ok(())
     }
@@ -887,6 +1062,7 @@ impl TreeEnsemble {
         }
         self.trees.truncate(keep_trees);
         self.has_categorical = self.trees.iter().any(FlatTree::has_categorical_splits);
+        self.has_extended_routing = self.trees.iter().any(FlatTree::has_extended_routing);
         Ok(())
     }
 
@@ -930,6 +1106,12 @@ impl TreeEnsemble {
     #[inline]
     pub const fn has_categorical_splits(&self) -> bool {
         self.has_categorical
+    }
+
+    /// Returns `true` if any tree in this ensemble uses an extended routing flag.
+    #[inline]
+    pub const fn has_extended_routing(&self) -> bool {
+        self.has_extended_routing
     }
 
     /// Maximum depth across all trees in the ensemble (`0` if empty).
@@ -1522,5 +1704,136 @@ mod tests {
         assert!(!multi.has_categorical_splits());
         multi.truncate_trees(0).unwrap();
         assert_eq!(multi.num_trees(), 0);
+    }
+
+    #[test]
+    fn m6_extended_routing_flags_validation_and_accessors() {
+        // Layout stays strictly 32-byte aligned & sized.
+        assert_eq!(core::mem::size_of::<TreeNode>(), 32);
+        assert_eq!(core::mem::align_of::<TreeNode>(), 32);
+        assert_eq!(NODE_FLAG_STRICT_LT, 0x08);
+        assert_eq!(NODE_FLAG_ZERO_AS_MISSING, 0x10);
+        assert_eq!(NODE_FLAG_CAT_RIGHT_BITSET, 0x20);
+        assert_eq!(TreeNode::FLAG_STRICT_LT, NODE_FLAG_STRICT_LT);
+        assert_eq!(TreeNode::FLAG_ZERO_AS_MISSING, NODE_FLAG_ZERO_AS_MISSING);
+        assert_eq!(TreeNode::FLAG_CAT_RIGHT_BITSET, NODE_FLAG_CAT_RIGHT_BITSET);
+        assert_eq!(
+            TreeNode::LGB_ZERO_THRESHOLD.to_bits(),
+            (1e-35_f32 as f64).to_bits()
+        );
+
+        // Native tree has has_extended_routing() == false.
+        let native = FlatTree::try_new(2, &sample_three_leaf_nodes(), None, Vec::new()).unwrap();
+        assert!(!native.has_extended_routing());
+
+        // Valid numerical extended flags (strict_lt, zero_as_missing, and both together).
+        for (strict_lt, zero_as_missing) in [(true, false), (false, true), (true, true)] {
+            let root = TreeNode::numerical_split_with_flags(
+                0,
+                1.25,
+                1,
+                2,
+                true,
+                strict_lt,
+                zero_as_missing,
+                0,
+            );
+            assert_eq!(root.is_strict_lt(), strict_lt);
+            assert_eq!(root.is_zero_as_missing(), zero_as_missing);
+            assert!(!root.is_cat_right_bitset());
+            assert!(root.has_extended_routing());
+            let tree = FlatTree::try_new(
+                2,
+                &[root, TreeNode::leaf(-1.0, 0, 1), TreeNode::leaf(1.0, 1, 1)],
+                None,
+                Vec::new(),
+            )
+            .unwrap();
+            assert!(tree.has_extended_routing());
+            assert!(!tree.has_categorical_splits());
+        }
+
+        // Valid categorical right-bitset node.
+        let cat_right = TreeNode::categorical_split_right_bitset(1, 0, 1, 1, 2, true, 0);
+        assert!(cat_right.is_categorical());
+        assert!(cat_right.is_cat_right_bitset());
+        assert!(!cat_right.is_strict_lt());
+        assert!(!cat_right.is_zero_as_missing());
+        assert!(cat_right.has_extended_routing());
+        let cat_tree = FlatTree::try_new(
+            2,
+            &[
+                cat_right,
+                TreeNode::leaf(-0.5, 0, 1),
+                TreeNode::leaf(0.5, 1, 1),
+            ],
+            None,
+            vec![0b101],
+        )
+        .unwrap();
+        assert!(cat_tree.has_categorical_splits());
+        assert!(cat_tree.has_extended_routing());
+
+        // Ensemble tracks has_extended_routing across try_new, push_tree, and truncate_trees.
+        let mut ens =
+            TreeEnsemble::try_new(2, vec![0.0], PostTransform::Identity, vec![native.clone()])
+                .unwrap();
+        assert!(!ens.has_extended_routing());
+        ens.push_tree(cat_tree.clone()).unwrap();
+        assert!(ens.has_extended_routing());
+        ens.truncate_trees(1).unwrap();
+        assert!(!ens.has_extended_routing());
+
+        // Reject unknown upper bits (0x40, 0x80).
+        for bad_bit in [0x40u8, 0x80u8, 0xC0u8] {
+            let mut nodes = sample_three_leaf_nodes();
+            nodes[0].flags |= bad_bit;
+            assert!(matches!(
+                FlatTree::try_new(2, &nodes, None, Vec::new()),
+                Err(ArborError::InvalidData { .. })
+            ));
+        }
+
+        // Reject categorical-only flag on numerical node.
+        let mut num_with_cat_right = sample_three_leaf_nodes();
+        num_with_cat_right[0].flags |= NODE_FLAG_CAT_RIGHT_BITSET;
+        assert!(matches!(
+            FlatTree::try_new(2, &num_with_cat_right, None, Vec::new()),
+            Err(ArborError::InvalidData { .. })
+        ));
+
+        // Reject numerical-only flags on categorical nodes.
+        for bad_num_flag in [
+            NODE_FLAG_STRICT_LT,
+            NODE_FLAG_ZERO_AS_MISSING,
+            NODE_FLAG_STRICT_LT | NODE_FLAG_ZERO_AS_MISSING,
+        ] {
+            let mut cat_bad = vec![
+                TreeNode::categorical_split(0, 0, 1, 1, 2, false, 0),
+                TreeNode::leaf(0.0, 0, 1),
+                TreeNode::leaf(1.0, 1, 1),
+            ];
+            cat_bad[0].flags |= bad_num_flag;
+            assert!(matches!(
+                FlatTree::try_new(2, &cat_bad, None, vec![0b1]),
+                Err(ArborError::InvalidData { .. })
+            ));
+        }
+
+        // Reject every extended flag on leaf nodes.
+        for bad_leaf_flag in [
+            NODE_FLAG_STRICT_LT,
+            NODE_FLAG_ZERO_AS_MISSING,
+            NODE_FLAG_CAT_RIGHT_BITSET,
+            0x40,
+            0x80,
+        ] {
+            let mut leaf_bad = sample_three_leaf_nodes();
+            leaf_bad[2].flags |= bad_leaf_flag;
+            assert!(matches!(
+                FlatTree::try_new(2, &leaf_bad, None, Vec::new()),
+                Err(ArborError::InvalidData { .. })
+            ));
+        }
     }
 }
