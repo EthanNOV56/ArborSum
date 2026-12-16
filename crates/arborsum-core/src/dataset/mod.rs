@@ -11,12 +11,17 @@
 #![deny(unsafe_code)]
 
 pub mod column;
+pub mod efb;
 pub mod quantized;
 pub mod views;
 
 pub mod row_major_bin;
 
 pub use column::{ColumnChunkWriter, FeatureColumn, FeatureColumnMeta};
+pub use efb::{
+    BundledColumn, DEFAULT_MAX_BUNDLE_BINS, EfbBundleSet, EfbSpec, EfbSubFeature, FeatureBundle,
+    INACTIVE_BUNDLE_BIN_SLOT, build_efb_bundles, decode_bundle_bin, encode_bundle_bin,
+};
 pub use quantized::QuantizedDataset;
 pub use views::{
     ColMajorColsIter, ColMajorView, CsrView, FloatElement, RowBlockView, RowMajorView,
