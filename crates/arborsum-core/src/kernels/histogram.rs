@@ -31,6 +31,10 @@ const MAX_GATHER_SLOTS: usize = 64;
 /// 2^20 magnitude cancellation threshold (~32+ valid `f64` mantissa bits retained).
 const CANCELLATION_RATIO_LIMIT: f64 = 1_048_576.0;
 
+/// Maximum `num_bins` using 4-buffer stack unrolling for `DenseU16`
+/// (`4 * 384 * 20 B = 30.0 KiB < 32 KiB` L1d).
+pub const DENSE_U16_MAX_4BUF_BINS: usize = 384;
+
 /// Execution backend selector for histogram and objective micro-kernels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum KernelBackend {
@@ -109,30 +113,81 @@ pub struct LeafHistLayout {
 }
 
 impl LeafHistLayout {
-    /// Constructs a cache-line-isolated [`LeafHistLayout`] from per-feature column metadata.
+    /// Constructs a cache-line-isolated [`LeafHistLayout`] from per-feature column metadata
+    /// assigning 16-bin-padded `slot_offset`s in natural `0..metas.len()` order.
     ///
     /// Rejects empty `metas`, invalid metadata entries, or bin-count overflow.
     pub fn from_metas(metas: &[FeatureColumnMeta]) -> Result<Self> {
-        const CTX: &str = "LeafHistLayout::from_metas";
+        let order: Vec<usize> = (0..metas.len()).collect();
+        Self::from_metas_with_order(metas, &order)
+    }
+
+    /// Constructs a cache-line-isolated [`LeafHistLayout`] assigning 16-bin-padded `slot_offset`s
+    /// in `feature_order` sequence (e.g. grouping EFB sub-features contiguously) while storing
+    /// `self.features()` indexed by logical `feature` (`0..metas.len()`) for `O(1)` lookup.
+    ///
+    /// Rejects empty `metas`, non-permutation `feature_order` (length mismatch, out-of-bounds,
+    /// or duplicate feature index), invalid metadata entries, or bin-count overflow.
+    pub fn from_metas_with_order(
+        metas: &[FeatureColumnMeta],
+        feature_order: &[usize],
+    ) -> Result<Self> {
+        const CTX: &str = "LeafHistLayout::from_metas_with_order";
         if metas.is_empty() {
             return Err(ArborError::InvalidData {
                 context: CTX,
                 reason: "feature metadata slice must be non-empty".to_string(),
             });
         }
+        if feature_order.len() != metas.len() {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "feature_order length ({}) must equal metas length ({})",
+                    feature_order.len(),
+                    metas.len()
+                ),
+            });
+        }
 
-        let mut features = Vec::with_capacity(metas.len());
+        let n = metas.len();
+        let mut seen = vec![false; n];
+        let mut features = vec![
+            FeatureHistSlotMeta {
+                feature: 0,
+                slot_offset: 0,
+                num_bins: 0,
+                padded_bins: 0,
+                is_trivial: true,
+            };
+            n
+        ];
         let mut cursor = 0usize;
-        for (feature, meta) in metas.iter().enumerate() {
+        for &feature in feature_order {
+            if feature >= n {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!("feature_order index {feature} out of bounds for {n} features"),
+                });
+            }
+            if seen[feature] {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!("duplicate feature index {feature} in feature_order"),
+                });
+            }
+            seen[feature] = true;
+
+            let meta = &metas[feature];
             meta.validate()?;
             if meta.is_trivial {
-                features.push(FeatureHistSlotMeta {
+                features[feature] = FeatureHistSlotMeta {
                     feature,
                     slot_offset: cursor,
                     num_bins: meta.num_bins,
                     padded_bins: 0,
                     is_trivial: true,
-                });
+                };
             } else {
                 let nb = usize::from(meta.num_bins);
                 let padded_bins = nb.div_ceil(FEATURE_BIN_STRIDE) * FEATURE_BIN_STRIDE;
@@ -144,13 +199,13 @@ impl LeafHistLayout {
                             reason: "histogram layout total padded bin count overflows usize"
                                 .to_string(),
                         })?;
-                features.push(FeatureHistSlotMeta {
+                features[feature] = FeatureHistSlotMeta {
                     feature,
                     slot_offset: cursor,
                     num_bins: meta.num_bins,
                     padded_bins,
                     is_trivial: false,
-                });
+                };
                 cursor = next_cursor;
             }
         }
@@ -297,7 +352,7 @@ pub(crate) fn oob_row_error(context: &'static str, rid: u32, num_rows: usize) ->
 pub(crate) fn invalid_bin_error(
     context: &'static str,
     row_pos: usize,
-    bin: u8,
+    bin: u16,
     num_bins: u16,
 ) -> ArborError {
     ArborError::InvalidData {
@@ -455,7 +510,12 @@ fn build_histogram_dense_u8_contiguous_scalar(
             if num_bins < 256 {
                 for (k, b) in b4.into_iter().enumerate() {
                     if u16::from(b) >= num_bins {
-                        return Err(invalid_bin_error(CTX, chunk_idx * 4 + k, b, num_bins));
+                        return Err(invalid_bin_error(
+                            CTX,
+                            chunk_idx * 4 + k,
+                            u16::from(b),
+                            num_bins,
+                        ));
                     }
                 }
             }
@@ -487,7 +547,12 @@ fn build_histogram_dense_u8_contiguous_scalar(
             if num_bins < 256 {
                 for (k, b) in b4.into_iter().enumerate() {
                     if u16::from(b) >= num_bins {
-                        return Err(invalid_bin_error(CTX, chunk_idx * 4 + k, b, num_bins));
+                        return Err(invalid_bin_error(
+                            CTX,
+                            chunk_idx * 4 + k,
+                            u16::from(b),
+                            num_bins,
+                        ));
                     }
                 }
             }
@@ -510,7 +575,12 @@ fn build_histogram_dense_u8_contiguous_scalar(
     let tail_base = bin_chunks.len() * 4;
     for (k, (&b, &gh)) in bin_tail.iter().zip(gh_tail.iter()).enumerate() {
         if u16::from(b) >= num_bins {
-            return Err(invalid_bin_error(CTX, tail_base + k, b, num_bins));
+            return Err(invalid_bin_error(
+                CTX,
+                tail_base + k,
+                u16::from(b),
+                num_bins,
+            ));
         }
         let idx = usize::from(b);
         out_hist[idx].accumulate(gh);
@@ -559,7 +629,12 @@ fn build_histogram_dense_u8_indexed_scalar(
                     return Err(oob_row_error(CTX, rid, bins_len));
                 };
                 if u16::from(b) >= num_bins {
-                    return Err(invalid_bin_error(CTX, chunk_idx * 4 + k, b, num_bins));
+                    return Err(invalid_bin_error(
+                        CTX,
+                        chunk_idx * 4 + k,
+                        u16::from(b),
+                        num_bins,
+                    ));
                 }
                 b4[k] = b;
             }
@@ -596,7 +671,12 @@ fn build_histogram_dense_u8_indexed_scalar(
                     return Err(oob_row_error(CTX, rid, bins_len));
                 };
                 if u16::from(b) >= num_bins {
-                    return Err(invalid_bin_error(CTX, chunk_idx * 4 + k, b, num_bins));
+                    return Err(invalid_bin_error(
+                        CTX,
+                        chunk_idx * 4 + k,
+                        u16::from(b),
+                        num_bins,
+                    ));
                 }
                 b4[k] = b;
             }
@@ -623,6 +703,500 @@ fn build_histogram_dense_u8_indexed_scalar(
             return Err(oob_row_error(CTX, rid, bins_len));
         };
         if u16::from(b) >= num_bins {
+            return Err(invalid_bin_error(
+                CTX,
+                tail_base + k,
+                u16::from(b),
+                num_bins,
+            ));
+        }
+        let idx = usize::from(b);
+        out_hist[idx].accumulate(gh);
+        out_counts[idx] += 1;
+    }
+
+    Ok(())
+}
+
+#[inline]
+pub(crate) fn unpack_u4_nibble(packed_bins: &[u8], row: usize) -> u8 {
+    (packed_bins[row >> 1] >> ((row & 1) << 2)) & 0x0F
+}
+
+/// Safe scalar 4-buffer stack-unrolled contiguous `DenseU4` histogram builder (0-ULP reference).
+fn build_histogram_dense_u4_contiguous_scalar(
+    packed_bins: &[u8],
+    row_range: Range<usize>,
+    grads: &[GradHess],
+    num_bins: u16,
+    out_hist: &mut [HistBin],
+    out_counts: &mut [u32],
+) -> Result<()> {
+    const CTX: &str = "build_histogram_dense_u4_contiguous";
+    let nb = usize::from(num_bins);
+    let n = row_range.len();
+    let start = row_range.start;
+
+    out_hist[..nb].fill(HistBin::zero());
+    out_counts[..nb].fill(0);
+
+    let multi_buf_threshold = (4 * nb).max(64);
+    let (gh_chunks, gh_tail) = grads.as_chunks::<4>();
+
+    if n >= multi_buf_threshold {
+        let mut buf0 = CacheLineAligned::new([HistBin::zero(); 16]);
+        let mut buf1 = CacheLineAligned::new([HistBin::zero(); 16]);
+        let mut buf2 = CacheLineAligned::new([HistBin::zero(); 16]);
+        let mut buf3 = CacheLineAligned::new([HistBin::zero(); 16]);
+        let mut cnt0 = CacheLineAligned::new([0u32; 16]);
+        let mut cnt1 = CacheLineAligned::new([0u32; 16]);
+        let mut cnt2 = CacheLineAligned::new([0u32; 16]);
+        let mut cnt3 = CacheLineAligned::new([0u32; 16]);
+
+        for (chunk_idx, &gh4) in gh_chunks.iter().enumerate() {
+            let pos = chunk_idx * 4;
+            let r = start + pos;
+            let b0 = unpack_u4_nibble(packed_bins, r);
+            let b1 = unpack_u4_nibble(packed_bins, r + 1);
+            let b2 = unpack_u4_nibble(packed_bins, r + 2);
+            let b3 = unpack_u4_nibble(packed_bins, r + 3);
+            if num_bins < 16 {
+                for (k, b) in [b0, b1, b2, b3].into_iter().enumerate() {
+                    if u16::from(b) >= num_bins {
+                        return Err(invalid_bin_error(CTX, pos + k, u16::from(b), num_bins));
+                    }
+                }
+            }
+            let i0 = usize::from(b0);
+            let i1 = usize::from(b1);
+            let i2 = usize::from(b2);
+            let i3 = usize::from(b3);
+
+            buf0.value[i0].accumulate(gh4[0]);
+            cnt0.value[i0] += 1;
+            buf1.value[i1].accumulate(gh4[1]);
+            cnt1.value[i1] += 1;
+            buf2.value[i2].accumulate(gh4[2]);
+            cnt2.value[i2] += 1;
+            buf3.value[i3].accumulate(gh4[3]);
+            cnt3.value[i3] += 1;
+        }
+
+        for b in 0..nb {
+            let mut sum = buf0.value[b];
+            sum.add_assign(buf1.value[b]);
+            sum.add_assign(buf2.value[b]);
+            sum.add_assign(buf3.value[b]);
+            out_hist[b] = sum;
+            out_counts[b] = cnt0.value[b] + cnt1.value[b] + cnt2.value[b] + cnt3.value[b];
+        }
+
+        let tail_base = gh_chunks.len() * 4;
+        for (k, &gh) in gh_tail.iter().enumerate() {
+            let b = unpack_u4_nibble(packed_bins, start + tail_base + k);
+            if u16::from(b) >= num_bins {
+                return Err(invalid_bin_error(
+                    CTX,
+                    tail_base + k,
+                    u16::from(b),
+                    num_bins,
+                ));
+            }
+            let idx = usize::from(b);
+            out_hist[idx].accumulate(gh);
+            out_counts[idx] += 1;
+        }
+    } else {
+        for (pos, &gh) in grads.iter().enumerate() {
+            let b = unpack_u4_nibble(packed_bins, start + pos);
+            if u16::from(b) >= num_bins {
+                return Err(invalid_bin_error(CTX, pos, u16::from(b), num_bins));
+            }
+            let idx = usize::from(b);
+            out_hist[idx].accumulate(gh);
+            out_counts[idx] += 1;
+        }
+    }
+
+    Ok(())
+}
+
+/// Safe scalar 4-buffer stack-unrolled indexed `DenseU4` histogram builder (0-ULP reference).
+fn build_histogram_dense_u4_indexed_scalar(
+    packed_bins: &[u8],
+    num_rows: usize,
+    indices: &[u32],
+    ordered_grads: &[GradHess],
+    num_bins: u16,
+    out_hist: &mut [HistBin],
+    out_counts: &mut [u32],
+) -> Result<()> {
+    const CTX: &str = "build_histogram_dense_u4_indexed";
+    let nb = usize::from(num_bins);
+    let n = indices.len();
+
+    out_hist[..nb].fill(HistBin::zero());
+    out_counts[..nb].fill(0);
+
+    let multi_buf_threshold = (4 * nb).max(64);
+    let (idx_chunks, idx_tail) = indices.as_chunks::<4>();
+    let (gh_chunks, gh_tail) = ordered_grads.as_chunks::<4>();
+
+    if n >= multi_buf_threshold {
+        let mut buf0 = CacheLineAligned::new([HistBin::zero(); 16]);
+        let mut buf1 = CacheLineAligned::new([HistBin::zero(); 16]);
+        let mut buf2 = CacheLineAligned::new([HistBin::zero(); 16]);
+        let mut buf3 = CacheLineAligned::new([HistBin::zero(); 16]);
+        let mut cnt0 = CacheLineAligned::new([0u32; 16]);
+        let mut cnt1 = CacheLineAligned::new([0u32; 16]);
+        let mut cnt2 = CacheLineAligned::new([0u32; 16]);
+        let mut cnt3 = CacheLineAligned::new([0u32; 16]);
+
+        for (chunk_idx, (&idx4, &gh4)) in idx_chunks.iter().zip(gh_chunks.iter()).enumerate() {
+            let mut b4 = [0u8; 4];
+            for k in 0..4 {
+                let rid = idx4[k];
+                if (rid as usize) >= num_rows {
+                    return Err(oob_row_error(CTX, rid, num_rows));
+                }
+                let b = unpack_u4_nibble(packed_bins, rid as usize);
+                if u16::from(b) >= num_bins {
+                    return Err(invalid_bin_error(
+                        CTX,
+                        chunk_idx * 4 + k,
+                        u16::from(b),
+                        num_bins,
+                    ));
+                }
+                b4[k] = b;
+            }
+            let i0 = usize::from(b4[0]);
+            let i1 = usize::from(b4[1]);
+            let i2 = usize::from(b4[2]);
+            let i3 = usize::from(b4[3]);
+
+            buf0.value[i0].accumulate(gh4[0]);
+            cnt0.value[i0] += 1;
+            buf1.value[i1].accumulate(gh4[1]);
+            cnt1.value[i1] += 1;
+            buf2.value[i2].accumulate(gh4[2]);
+            cnt2.value[i2] += 1;
+            buf3.value[i3].accumulate(gh4[3]);
+            cnt3.value[i3] += 1;
+        }
+
+        for b in 0..nb {
+            let mut sum = buf0.value[b];
+            sum.add_assign(buf1.value[b]);
+            sum.add_assign(buf2.value[b]);
+            sum.add_assign(buf3.value[b]);
+            out_hist[b] = sum;
+            out_counts[b] = cnt0.value[b] + cnt1.value[b] + cnt2.value[b] + cnt3.value[b];
+        }
+
+        let tail_base = idx_chunks.len() * 4;
+        for (k, (&rid, &gh)) in idx_tail.iter().zip(gh_tail.iter()).enumerate() {
+            if (rid as usize) >= num_rows {
+                return Err(oob_row_error(CTX, rid, num_rows));
+            }
+            let b = unpack_u4_nibble(packed_bins, rid as usize);
+            if u16::from(b) >= num_bins {
+                return Err(invalid_bin_error(
+                    CTX,
+                    tail_base + k,
+                    u16::from(b),
+                    num_bins,
+                ));
+            }
+            let idx = usize::from(b);
+            out_hist[idx].accumulate(gh);
+            out_counts[idx] += 1;
+        }
+    } else {
+        for (pos, (&rid, &gh)) in indices.iter().zip(ordered_grads.iter()).enumerate() {
+            if (rid as usize) >= num_rows {
+                return Err(oob_row_error(CTX, rid, num_rows));
+            }
+            let b = unpack_u4_nibble(packed_bins, rid as usize);
+            if u16::from(b) >= num_bins {
+                return Err(invalid_bin_error(CTX, pos, u16::from(b), num_bins));
+            }
+            let idx = usize::from(b);
+            out_hist[idx].accumulate(gh);
+            out_counts[idx] += 1;
+        }
+    }
+
+    Ok(())
+}
+
+/// Builds a histogram `(out_hist, out_counts)` over a contiguous `DenseU4` row range with
+/// 0-ULP `Scalar == Avx2` bit identity.
+#[allow(clippy::too_many_arguments)]
+pub fn build_histogram_dense_u4_contiguous(
+    packed_bins: &[u8],
+    num_rows: usize,
+    row_range: Range<usize>,
+    grads: &[GradHess],
+    num_bins: u16,
+    out_hist: &mut [HistBin],
+    out_counts: &mut [u32],
+    backend: KernelBackend,
+) -> Result<()> {
+    const CTX: &str = "build_histogram_dense_u4_contiguous";
+    let resolved = backend.resolve()?;
+    if num_rows == 0 || u32::try_from(num_rows).is_err() {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!("num_rows must be in 1..={}, got {num_rows}", u32::MAX),
+        });
+    }
+    let expected_bytes = num_rows.div_ceil(2);
+    if packed_bins.len() != expected_bytes {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: expected_bytes,
+            actual: packed_bins.len(),
+        });
+    }
+    if (num_rows & 1) == 1 && (packed_bins[expected_bytes - 1] >> 4) != 0 {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!(
+                "DenseU4 odd-tail unused high nibble must be 0, got byte 0x{:02x}",
+                packed_bins[expected_bytes - 1]
+            ),
+        });
+    }
+    if num_bins == 0 || num_bins > 16 {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!("num_bins for DenseU4 must be in 1..=16, got {num_bins}"),
+        });
+    }
+    if row_range.start > row_range.end || row_range.end > num_rows {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!(
+                "row_range {}..{} out of bounds for num_rows={num_rows}",
+                row_range.start, row_range.end
+            ),
+        });
+    }
+    if grads.len() != row_range.len() {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: row_range.len(),
+            actual: grads.len(),
+        });
+    }
+    let nb = usize::from(num_bins);
+    if out_hist.len() < nb {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: nb,
+            actual: out_hist.len(),
+        });
+    }
+    if out_counts.len() < nb {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: nb,
+            actual: out_counts.len(),
+        });
+    }
+
+    match resolved {
+        KernelBackend::Scalar | KernelBackend::Auto => build_histogram_dense_u4_contiguous_scalar(
+            packed_bins,
+            row_range,
+            grads,
+            num_bins,
+            out_hist,
+            out_counts,
+        ),
+        KernelBackend::Avx2 => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                crate::kernels::simd_x86::build_histogram_dense_u4_contiguous_avx2(
+                    packed_bins,
+                    row_range,
+                    grads,
+                    num_bins,
+                    out_hist,
+                    out_counts,
+                )
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                unreachable!("KernelBackend::resolve rejects Avx2 on non-x86_64 targets")
+            }
+        }
+    }
+}
+
+/// Builds a histogram `(out_hist, out_counts)` over an indexed leaf (`indices`, pre-gathered
+/// `ordered_grads`) on a `DenseU4` column with 0-ULP `Scalar == Avx2` bit identity.
+#[allow(clippy::too_many_arguments)]
+pub fn build_histogram_dense_u4_indexed(
+    packed_bins: &[u8],
+    num_rows: usize,
+    indices: &[u32],
+    ordered_grads: &[GradHess],
+    num_bins: u16,
+    out_hist: &mut [HistBin],
+    out_counts: &mut [u32],
+    backend: KernelBackend,
+) -> Result<()> {
+    const CTX: &str = "build_histogram_dense_u4_indexed";
+    let resolved = backend.resolve()?;
+    if num_rows == 0 || u32::try_from(num_rows).is_err() {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!("num_rows must be in 1..={}, got {num_rows}", u32::MAX),
+        });
+    }
+    let expected_bytes = num_rows.div_ceil(2);
+    if packed_bins.len() != expected_bytes {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: expected_bytes,
+            actual: packed_bins.len(),
+        });
+    }
+    if (num_rows & 1) == 1 && (packed_bins[expected_bytes - 1] >> 4) != 0 {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!(
+                "DenseU4 odd-tail unused high nibble must be 0, got byte 0x{:02x}",
+                packed_bins[expected_bytes - 1]
+            ),
+        });
+    }
+    if num_bins == 0 || num_bins > 16 {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!("num_bins for DenseU4 must be in 1..=16, got {num_bins}"),
+        });
+    }
+    if indices.len() != ordered_grads.len() {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: indices.len(),
+            actual: ordered_grads.len(),
+        });
+    }
+    if u32::try_from(indices.len()).is_err() {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!("index count {} exceeds u32::MAX", indices.len()),
+        });
+    }
+    let nb = usize::from(num_bins);
+    if out_hist.len() < nb {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: nb,
+            actual: out_hist.len(),
+        });
+    }
+    if out_counts.len() < nb {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: nb,
+            actual: out_counts.len(),
+        });
+    }
+
+    match resolved {
+        KernelBackend::Scalar | KernelBackend::Auto => build_histogram_dense_u4_indexed_scalar(
+            packed_bins,
+            num_rows,
+            indices,
+            ordered_grads,
+            num_bins,
+            out_hist,
+            out_counts,
+        ),
+        KernelBackend::Avx2 => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                crate::kernels::simd_x86::build_histogram_dense_u4_indexed_avx2(
+                    packed_bins,
+                    num_rows,
+                    indices,
+                    ordered_grads,
+                    num_bins,
+                    out_hist,
+                    out_counts,
+                )
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                unreachable!("KernelBackend::resolve rejects Avx2 on non-x86_64 targets")
+            }
+        }
+    }
+}
+
+/// Regime A (`num_bins <= 384 && n >= 4 * num_bins`) 4-buffer stack accumulator (`30.0 KiB`) for
+/// contiguous `DenseU16` histograms, isolated with `#[inline(never)]` so Regime B incurs `0 B`
+/// of stack accumulator overhead.
+#[inline(never)]
+fn build_histogram_dense_u16_contiguous_4buf_scalar(
+    slice: &[u16],
+    grads: &[GradHess],
+    num_bins: u16,
+    out_hist: &mut [HistBin],
+    out_counts: &mut [u32],
+) -> Result<()> {
+    const CTX: &str = "build_histogram_dense_u16_contiguous";
+    let nb = usize::from(num_bins);
+    let (bin_chunks, bin_tail) = slice.as_chunks::<4>();
+    let (gh_chunks, gh_tail) = grads.as_chunks::<4>();
+
+    let mut buf0 = CacheLineAligned::new([HistBin::zero(); DENSE_U16_MAX_4BUF_BINS]);
+    let mut buf1 = CacheLineAligned::new([HistBin::zero(); DENSE_U16_MAX_4BUF_BINS]);
+    let mut buf2 = CacheLineAligned::new([HistBin::zero(); DENSE_U16_MAX_4BUF_BINS]);
+    let mut buf3 = CacheLineAligned::new([HistBin::zero(); DENSE_U16_MAX_4BUF_BINS]);
+    let mut cnt0 = CacheLineAligned::new([0u32; DENSE_U16_MAX_4BUF_BINS]);
+    let mut cnt1 = CacheLineAligned::new([0u32; DENSE_U16_MAX_4BUF_BINS]);
+    let mut cnt2 = CacheLineAligned::new([0u32; DENSE_U16_MAX_4BUF_BINS]);
+    let mut cnt3 = CacheLineAligned::new([0u32; DENSE_U16_MAX_4BUF_BINS]);
+
+    for (chunk_idx, (&b4, &gh4)) in bin_chunks.iter().zip(gh_chunks.iter()).enumerate() {
+        for (k, b) in b4.into_iter().enumerate() {
+            if b >= num_bins {
+                return Err(invalid_bin_error(CTX, chunk_idx * 4 + k, b, num_bins));
+            }
+        }
+        let i0 = usize::from(b4[0]);
+        let i1 = usize::from(b4[1]);
+        let i2 = usize::from(b4[2]);
+        let i3 = usize::from(b4[3]);
+
+        buf0.value[i0].accumulate(gh4[0]);
+        cnt0.value[i0] += 1;
+        buf1.value[i1].accumulate(gh4[1]);
+        cnt1.value[i1] += 1;
+        buf2.value[i2].accumulate(gh4[2]);
+        cnt2.value[i2] += 1;
+        buf3.value[i3].accumulate(gh4[3]);
+        cnt3.value[i3] += 1;
+    }
+
+    for b in 0..nb {
+        let mut sum = buf0.value[b];
+        sum.add_assign(buf1.value[b]);
+        sum.add_assign(buf2.value[b]);
+        sum.add_assign(buf3.value[b]);
+        out_hist[b] = sum;
+        out_counts[b] = cnt0.value[b] + cnt1.value[b] + cnt2.value[b] + cnt3.value[b];
+    }
+
+    let tail_base = bin_chunks.len() * 4;
+    for (k, (&b, &gh)) in bin_tail.iter().zip(gh_tail.iter()).enumerate() {
+        if b >= num_bins {
             return Err(invalid_bin_error(CTX, tail_base + k, b, num_bins));
         }
         let idx = usize::from(b);
@@ -631,6 +1205,374 @@ fn build_histogram_dense_u8_indexed_scalar(
     }
 
     Ok(())
+}
+
+/// Safe scalar adaptive contiguous `DenseU16` histogram builder (0-ULP reference).
+fn build_histogram_dense_u16_contiguous_scalar(
+    slice: &[u16],
+    grads: &[GradHess],
+    num_bins: u16,
+    out_hist: &mut [HistBin],
+    out_counts: &mut [u32],
+) -> Result<()> {
+    const CTX: &str = "build_histogram_dense_u16_contiguous";
+    let nb = usize::from(num_bins);
+    let n = slice.len();
+
+    out_hist[..nb].fill(HistBin::zero());
+    out_counts[..nb].fill(0);
+
+    if nb <= DENSE_U16_MAX_4BUF_BINS && n >= 4 * nb {
+        return build_histogram_dense_u16_contiguous_4buf_scalar(
+            slice, grads, num_bins, out_hist, out_counts,
+        );
+    }
+
+    let (bin_chunks, bin_tail) = slice.as_chunks::<4>();
+    let (gh_chunks, gh_tail) = grads.as_chunks::<4>();
+    for (chunk_idx, (&b4, &gh4)) in bin_chunks.iter().zip(gh_chunks.iter()).enumerate() {
+        for (k, b) in b4.into_iter().enumerate() {
+            if b >= num_bins {
+                return Err(invalid_bin_error(CTX, chunk_idx * 4 + k, b, num_bins));
+            }
+        }
+        let i0 = usize::from(b4[0]);
+        let i1 = usize::from(b4[1]);
+        let i2 = usize::from(b4[2]);
+        let i3 = usize::from(b4[3]);
+
+        out_hist[i0].accumulate(gh4[0]);
+        out_counts[i0] += 1;
+        out_hist[i1].accumulate(gh4[1]);
+        out_counts[i1] += 1;
+        out_hist[i2].accumulate(gh4[2]);
+        out_counts[i2] += 1;
+        out_hist[i3].accumulate(gh4[3]);
+        out_counts[i3] += 1;
+    }
+
+    let tail_base = bin_chunks.len() * 4;
+    for (k, (&b, &gh)) in bin_tail.iter().zip(gh_tail.iter()).enumerate() {
+        if b >= num_bins {
+            return Err(invalid_bin_error(CTX, tail_base + k, b, num_bins));
+        }
+        let idx = usize::from(b);
+        out_hist[idx].accumulate(gh);
+        out_counts[idx] += 1;
+    }
+
+    Ok(())
+}
+
+/// Regime A (`num_bins <= 384 && n >= 4 * num_bins`) 4-buffer stack accumulator (`30.0 KiB`) for
+/// indexed `DenseU16` histograms, isolated with `#[inline(never)]`.
+#[inline(never)]
+fn build_histogram_dense_u16_indexed_4buf_scalar(
+    bins: &[u16],
+    indices: &[u32],
+    ordered_grads: &[GradHess],
+    num_bins: u16,
+    out_hist: &mut [HistBin],
+    out_counts: &mut [u32],
+) -> Result<()> {
+    const CTX: &str = "build_histogram_dense_u16_indexed";
+    let nb = usize::from(num_bins);
+    let bins_len = bins.len();
+    let (idx_chunks, idx_tail) = indices.as_chunks::<4>();
+    let (gh_chunks, gh_tail) = ordered_grads.as_chunks::<4>();
+
+    let mut buf0 = CacheLineAligned::new([HistBin::zero(); DENSE_U16_MAX_4BUF_BINS]);
+    let mut buf1 = CacheLineAligned::new([HistBin::zero(); DENSE_U16_MAX_4BUF_BINS]);
+    let mut buf2 = CacheLineAligned::new([HistBin::zero(); DENSE_U16_MAX_4BUF_BINS]);
+    let mut buf3 = CacheLineAligned::new([HistBin::zero(); DENSE_U16_MAX_4BUF_BINS]);
+    let mut cnt0 = CacheLineAligned::new([0u32; DENSE_U16_MAX_4BUF_BINS]);
+    let mut cnt1 = CacheLineAligned::new([0u32; DENSE_U16_MAX_4BUF_BINS]);
+    let mut cnt2 = CacheLineAligned::new([0u32; DENSE_U16_MAX_4BUF_BINS]);
+    let mut cnt3 = CacheLineAligned::new([0u32; DENSE_U16_MAX_4BUF_BINS]);
+
+    for (chunk_idx, (&idx4, &gh4)) in idx_chunks.iter().zip(gh_chunks.iter()).enumerate() {
+        let mut b4 = [0u16; 4];
+        for k in 0..4 {
+            let rid = idx4[k];
+            let Some(&b) = bins.get(rid as usize) else {
+                return Err(oob_row_error(CTX, rid, bins_len));
+            };
+            if b >= num_bins {
+                return Err(invalid_bin_error(CTX, chunk_idx * 4 + k, b, num_bins));
+            }
+            b4[k] = b;
+        }
+        let i0 = usize::from(b4[0]);
+        let i1 = usize::from(b4[1]);
+        let i2 = usize::from(b4[2]);
+        let i3 = usize::from(b4[3]);
+
+        buf0.value[i0].accumulate(gh4[0]);
+        cnt0.value[i0] += 1;
+        buf1.value[i1].accumulate(gh4[1]);
+        cnt1.value[i1] += 1;
+        buf2.value[i2].accumulate(gh4[2]);
+        cnt2.value[i2] += 1;
+        buf3.value[i3].accumulate(gh4[3]);
+        cnt3.value[i3] += 1;
+    }
+
+    for b in 0..nb {
+        let mut sum = buf0.value[b];
+        sum.add_assign(buf1.value[b]);
+        sum.add_assign(buf2.value[b]);
+        sum.add_assign(buf3.value[b]);
+        out_hist[b] = sum;
+        out_counts[b] = cnt0.value[b] + cnt1.value[b] + cnt2.value[b] + cnt3.value[b];
+    }
+
+    let tail_base = idx_chunks.len() * 4;
+    for (k, (&rid, &gh)) in idx_tail.iter().zip(gh_tail.iter()).enumerate() {
+        let Some(&b) = bins.get(rid as usize) else {
+            return Err(oob_row_error(CTX, rid, bins_len));
+        };
+        if b >= num_bins {
+            return Err(invalid_bin_error(CTX, tail_base + k, b, num_bins));
+        }
+        let idx = usize::from(b);
+        out_hist[idx].accumulate(gh);
+        out_counts[idx] += 1;
+    }
+
+    Ok(())
+}
+
+/// Safe scalar adaptive indexed `DenseU16` histogram builder (0-ULP reference).
+fn build_histogram_dense_u16_indexed_scalar(
+    bins: &[u16],
+    indices: &[u32],
+    ordered_grads: &[GradHess],
+    num_bins: u16,
+    out_hist: &mut [HistBin],
+    out_counts: &mut [u32],
+) -> Result<()> {
+    const CTX: &str = "build_histogram_dense_u16_indexed";
+    let nb = usize::from(num_bins);
+    let n = indices.len();
+    let bins_len = bins.len();
+
+    out_hist[..nb].fill(HistBin::zero());
+    out_counts[..nb].fill(0);
+
+    if nb <= DENSE_U16_MAX_4BUF_BINS && n >= 4 * nb {
+        return build_histogram_dense_u16_indexed_4buf_scalar(
+            bins,
+            indices,
+            ordered_grads,
+            num_bins,
+            out_hist,
+            out_counts,
+        );
+    }
+
+    let (idx_chunks, idx_tail) = indices.as_chunks::<4>();
+    let (gh_chunks, gh_tail) = ordered_grads.as_chunks::<4>();
+    for (chunk_idx, (&idx4, &gh4)) in idx_chunks.iter().zip(gh_chunks.iter()).enumerate() {
+        let mut b4 = [0u16; 4];
+        for k in 0..4 {
+            let rid = idx4[k];
+            let Some(&b) = bins.get(rid as usize) else {
+                return Err(oob_row_error(CTX, rid, bins_len));
+            };
+            if b >= num_bins {
+                return Err(invalid_bin_error(CTX, chunk_idx * 4 + k, b, num_bins));
+            }
+            b4[k] = b;
+        }
+        let i0 = usize::from(b4[0]);
+        let i1 = usize::from(b4[1]);
+        let i2 = usize::from(b4[2]);
+        let i3 = usize::from(b4[3]);
+
+        out_hist[i0].accumulate(gh4[0]);
+        out_counts[i0] += 1;
+        out_hist[i1].accumulate(gh4[1]);
+        out_counts[i1] += 1;
+        out_hist[i2].accumulate(gh4[2]);
+        out_counts[i2] += 1;
+        out_hist[i3].accumulate(gh4[3]);
+        out_counts[i3] += 1;
+    }
+
+    let tail_base = idx_chunks.len() * 4;
+    for (k, (&rid, &gh)) in idx_tail.iter().zip(gh_tail.iter()).enumerate() {
+        let Some(&b) = bins.get(rid as usize) else {
+            return Err(oob_row_error(CTX, rid, bins_len));
+        };
+        if b >= num_bins {
+            return Err(invalid_bin_error(CTX, tail_base + k, b, num_bins));
+        }
+        let idx = usize::from(b);
+        out_hist[idx].accumulate(gh);
+        out_counts[idx] += 1;
+    }
+
+    Ok(())
+}
+
+/// Builds a histogram `(out_hist, out_counts)` over a contiguous `DenseU16` row range using
+/// adaptive L1d-safe 4-buffer unrolling (`num_bins <= 384`) or 4x-unrolled 1-buffer prefetching
+/// (`num_bins > 384`), with 0-ULP `Scalar == Avx2` bit identity.
+#[allow(clippy::too_many_arguments)]
+pub fn build_histogram_dense_u16_contiguous(
+    bins: &[u16],
+    row_range: Range<usize>,
+    grads: &[GradHess],
+    num_bins: u16,
+    out_hist: &mut [HistBin],
+    out_counts: &mut [u32],
+    backend: KernelBackend,
+) -> Result<()> {
+    const CTX: &str = "build_histogram_dense_u16_contiguous";
+    let resolved = backend.resolve()?;
+    if num_bins == 0 {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: "num_bins for DenseU16 must be >= 1, got 0".to_string(),
+        });
+    }
+    if row_range.start > row_range.end || row_range.end > bins.len() {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!(
+                "row_range {}..{} out of bounds for num_rows={}",
+                row_range.start,
+                row_range.end,
+                bins.len()
+            ),
+        });
+    }
+    if grads.len() != row_range.len() {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: row_range.len(),
+            actual: grads.len(),
+        });
+    }
+    if u32::try_from(row_range.len()).is_err() {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!("row_range length {} exceeds u32::MAX", row_range.len()),
+        });
+    }
+    let nb = usize::from(num_bins);
+    if out_hist.len() < nb {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: nb,
+            actual: out_hist.len(),
+        });
+    }
+    if out_counts.len() < nb {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: nb,
+            actual: out_counts.len(),
+        });
+    }
+
+    let slice = &bins[row_range];
+    match resolved {
+        KernelBackend::Scalar | KernelBackend::Auto => build_histogram_dense_u16_contiguous_scalar(
+            slice, grads, num_bins, out_hist, out_counts,
+        ),
+        KernelBackend::Avx2 => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                crate::kernels::simd_x86::build_histogram_dense_u16_contiguous_avx2(
+                    slice, grads, num_bins, out_hist, out_counts,
+                )
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                unreachable!("KernelBackend::resolve rejects Avx2 on non-x86_64 targets")
+            }
+        }
+    }
+}
+
+/// Builds a histogram `(out_hist, out_counts)` over an indexed leaf (`indices`, pre-gathered
+/// `ordered_grads`) on a `DenseU16` column using adaptive L1d-safe accumulation, with 0-ULP
+/// `Scalar == Avx2` bit identity.
+#[allow(clippy::too_many_arguments)]
+pub fn build_histogram_dense_u16_indexed(
+    bins: &[u16],
+    indices: &[u32],
+    ordered_grads: &[GradHess],
+    num_bins: u16,
+    out_hist: &mut [HistBin],
+    out_counts: &mut [u32],
+    backend: KernelBackend,
+) -> Result<()> {
+    const CTX: &str = "build_histogram_dense_u16_indexed";
+    let resolved = backend.resolve()?;
+    if num_bins == 0 {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: "num_bins for DenseU16 must be >= 1, got 0".to_string(),
+        });
+    }
+    if indices.len() != ordered_grads.len() {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: indices.len(),
+            actual: ordered_grads.len(),
+        });
+    }
+    if u32::try_from(indices.len()).is_err() {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!("index count {} exceeds u32::MAX", indices.len()),
+        });
+    }
+    let nb = usize::from(num_bins);
+    if out_hist.len() < nb {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: nb,
+            actual: out_hist.len(),
+        });
+    }
+    if out_counts.len() < nb {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: nb,
+            actual: out_counts.len(),
+        });
+    }
+
+    match resolved {
+        KernelBackend::Scalar | KernelBackend::Auto => build_histogram_dense_u16_indexed_scalar(
+            bins,
+            indices,
+            ordered_grads,
+            num_bins,
+            out_hist,
+            out_counts,
+        ),
+        KernelBackend::Avx2 => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                crate::kernels::simd_x86::build_histogram_dense_u16_indexed_avx2(
+                    bins,
+                    indices,
+                    ordered_grads,
+                    num_bins,
+                    out_hist,
+                    out_counts,
+                )
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                unreachable!("KernelBackend::resolve rejects Avx2 on non-x86_64 targets")
+            }
+        }
+    }
 }
 
 /// Builds a histogram `(out_hist, out_counts)` over a contiguous `DenseU8` bin slice and
@@ -1560,6 +2502,19 @@ pub fn build_column_histogram_contiguous(
             out_counts[0] = leaf_count;
             Ok(())
         }
+        FeatureColumn::DenseU4 {
+            num_rows,
+            packed_bins,
+        } => build_histogram_dense_u4_contiguous(
+            packed_bins.as_slice(),
+            *num_rows,
+            row_range,
+            grads,
+            meta.num_bins,
+            out_hist,
+            out_counts,
+            backend,
+        ),
         FeatureColumn::DenseU8 { bins } => {
             if row_range.start > row_range.end || row_range.end > bins.len() {
                 return Err(ArborError::InvalidData {
@@ -1581,6 +2536,15 @@ pub fn build_column_histogram_contiguous(
                 backend,
             )
         }
+        FeatureColumn::DenseU16 { bins } => build_histogram_dense_u16_contiguous(
+            bins.as_slice(),
+            row_range,
+            grads,
+            meta.num_bins,
+            out_hist,
+            out_counts,
+            backend,
+        ),
         FeatureColumn::SparseU8 { most_freq_bin, .. } => {
             if u16::from(*most_freq_bin) != meta.most_freq_bin {
                 return Err(ArborError::InvalidData {
@@ -1686,7 +2650,29 @@ pub fn build_column_histogram_indexed(
             out_counts[0] = leaf_count;
             Ok(())
         }
+        FeatureColumn::DenseU4 {
+            num_rows,
+            packed_bins,
+        } => build_histogram_dense_u4_indexed(
+            packed_bins.as_slice(),
+            *num_rows,
+            indices,
+            ordered_grads,
+            meta.num_bins,
+            out_hist,
+            out_counts,
+            backend,
+        ),
         FeatureColumn::DenseU8 { bins } => build_histogram_dense_u8_indexed(
+            bins.as_slice(),
+            indices,
+            ordered_grads,
+            meta.num_bins,
+            out_hist,
+            out_counts,
+            backend,
+        ),
+        FeatureColumn::DenseU16 { bins } => build_histogram_dense_u16_indexed(
             bins.as_slice(),
             indices,
             ordered_grads,
@@ -1733,6 +2719,1163 @@ pub fn build_column_histogram_indexed(
                 ordered_grads,
                 indices_known_sorted,
                 leaf_total,
+                out_hist,
+                out_counts,
+            )
+        }
+    }
+}
+
+/// Reconstructs `out_hist[most_freq_bin]` and `out_counts[most_freq_bin]` from the already
+/// populated non-`most_freq_bin` entries of `out_hist[..num_bins]` and `block_total`,
+/// invoking `fallback_sum_mfb_rows()` iff the 3-trigger M3 cancellation guard fires.
+///
+/// Shared by `ColWise` (`build_column_histogram_det_block_*`), EFB `FeatureBundle`, and
+/// `RowMajorMultiValBin` so all three paths share the exact same IEEE-754 summation order
+/// (strict ascending `b in 0..num_bins, b != most_freq_bin`) to `0` ULPs.
+#[allow(clippy::too_many_arguments)]
+pub fn reconstruct_most_freq_bin_from_hist<F>(
+    context: &'static str,
+    out_hist: &mut [HistBin],
+    out_counts: &mut [u32],
+    num_bins: u16,
+    most_freq_bin: u16,
+    block_count: u32,
+    block_total: HistBin,
+    fallback_sum_mfb_rows: F,
+) -> Result<()>
+where
+    F: FnOnce() -> Result<HistBin>,
+{
+    let nb = usize::from(num_bins);
+    if nb == 0 {
+        return Err(ArborError::InvalidData {
+            context,
+            reason: "num_bins must be >= 1, got 0".to_string(),
+        });
+    }
+    let mfb = usize::from(most_freq_bin);
+    if mfb >= nb {
+        return Err(ArborError::InvalidData {
+            context,
+            reason: format!("most_freq_bin {most_freq_bin} out of bounds for num_bins={num_bins}"),
+        });
+    }
+    if out_hist.len() < nb {
+        return Err(ArborError::ShapeMismatch {
+            context,
+            expected: nb,
+            actual: out_hist.len(),
+        });
+    }
+    if out_counts.len() < nb {
+        return Err(ArborError::ShapeMismatch {
+            context,
+            expected: nb,
+            actual: out_counts.len(),
+        });
+    }
+
+    let mut non_mfb_sum = HistBin::zero();
+    let mut non_mfb_count = 0u32;
+    for b in 0..nb {
+        if b == mfb {
+            continue;
+        }
+        let c = out_counts[b];
+        non_mfb_count = non_mfb_count
+            .checked_add(c)
+            .ok_or_else(|| count_overflow_error(context, b, non_mfb_count, c))?;
+        if c > 0 {
+            non_mfb_sum.add_assign(out_hist[b]);
+        }
+    }
+
+    let Some(mfb_count) = block_count.checked_sub(non_mfb_count) else {
+        return Err(ArborError::InvalidData {
+            context,
+            reason: format!(
+                "non-default bin count ({non_mfb_count}) exceeds block_count ({block_count})"
+            ),
+        });
+    };
+    out_counts[mfb] = mfb_count;
+    if mfb_count == 0 {
+        out_hist[mfb] = HistBin::zero();
+    } else if non_mfb_count == 0
+        && block_total.sum_grad.is_finite()
+        && block_total.sum_hess.is_finite()
+        && block_total.sum_hess >= 0.0
+    {
+        out_hist[mfb] = block_total;
+    } else {
+        let diff = HistBin::subtract(block_total, non_mfb_sum);
+        if !check_bin_cancellation(block_total, non_mfb_sum, diff) {
+            out_hist[mfb] = diff;
+        } else {
+            out_hist[mfb] = fallback_sum_mfb_rows()?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sparse_det_block_contiguous_impl<B: SparseBinVal>(
+    num_rows: usize,
+    row_indices: &[u32],
+    sparse_bins: &[B],
+    most_freq_bin: u16,
+    num_bins: u16,
+    row_range: Range<usize>,
+    grads: &[GradHess],
+    block_total: HistBin,
+    out_hist: &mut [HistBin],
+    out_counts: &mut [u32],
+) -> Result<()> {
+    const CTX: &str = "build_column_histogram_det_block_contiguous";
+    let nb = usize::from(num_bins);
+    let mfb = usize::from(most_freq_bin);
+    validate_sparse_header(CTX, num_rows, row_indices, sparse_bins.len())?;
+    if row_range.start > row_range.end || row_range.end > num_rows {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!(
+                "row_range {}..{} out of bounds for num_rows={num_rows}",
+                row_range.start, row_range.end
+            ),
+        });
+    }
+    if grads.len() != row_range.len() {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: row_range.len(),
+            actual: grads.len(),
+        });
+    }
+    let Ok(block_count) = u32::try_from(row_range.len()) else {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!("row_range length {} exceeds u32::MAX", row_range.len()),
+        });
+    };
+    if out_hist.len() < nb {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: nb,
+            actual: out_hist.len(),
+        });
+    }
+    if out_counts.len() < nb {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: nb,
+            actual: out_counts.len(),
+        });
+    }
+
+    out_hist[..nb].fill(HistBin::zero());
+    out_counts[..nb].fill(0);
+    if block_count == 0 {
+        return Ok(());
+    }
+
+    let lo = row_indices.partition_point(|&r| (r as usize) < row_range.start);
+    let hi = lo + row_indices[lo..].partition_point(|&r| (r as usize) < row_range.end);
+
+    if lo < hi {
+        if lo > 0 && row_indices[lo] <= row_indices[lo - 1] {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "sparse row_indices are not strictly ascending at entry {lo}: {} followed by {}",
+                    row_indices[lo - 1],
+                    row_indices[lo]
+                ),
+            });
+        }
+        for p in lo..hi {
+            let sp_row = row_indices[p];
+            if p > lo && sp_row <= row_indices[p - 1] {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "sparse row_indices are not strictly ascending at entry {p}: {} followed by {sp_row}",
+                        row_indices[p - 1]
+                    ),
+                });
+            }
+            let rid = sp_row as usize;
+            if rid < row_range.start || rid >= row_range.end {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "sparse row index {rid} at entry {p} outside row_range {}..{}",
+                        row_range.start, row_range.end
+                    ),
+                });
+            }
+            let b = sparse_bins[p].as_usize();
+            if b >= nb {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "sparse bin {b} at entry {p} out of bounds for num_bins={num_bins}"
+                    ),
+                });
+            }
+            if b == mfb {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "sparse entry {p} (row {rid}) explicitly stores omitted most_freq_bin={most_freq_bin}"
+                    ),
+                });
+            }
+            let gh = grads[rid - row_range.start];
+            out_hist[b].accumulate(gh);
+            out_counts[b] += 1;
+        }
+    }
+
+    reconstruct_most_freq_bin_from_hist(
+        CTX,
+        out_hist,
+        out_counts,
+        num_bins,
+        most_freq_bin,
+        block_count,
+        block_total,
+        || {
+            let mut mfb_hist = HistBin::zero();
+            let mut sp = lo;
+            for (offset, &gh) in grads.iter().enumerate() {
+                let r = (row_range.start + offset) as u32;
+                while sp < hi && row_indices[sp] < r {
+                    sp += 1;
+                }
+                if sp < hi && row_indices[sp] == r {
+                    sp += 1;
+                } else {
+                    mfb_hist.accumulate(gh);
+                }
+            }
+            Ok(mfb_hist)
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sparse_det_block_indexed_impl<B: SparseBinVal>(
+    num_rows: usize,
+    row_indices: &[u32],
+    sparse_bins: &[B],
+    most_freq_bin: u16,
+    num_bins: u16,
+    indices: &[u32],
+    ordered_grads: &[GradHess],
+    indices_known_sorted: Option<bool>,
+    block_total: HistBin,
+    out_hist: &mut [HistBin],
+    out_counts: &mut [u32],
+) -> Result<()> {
+    const CTX: &str = "build_column_histogram_det_block_indexed";
+    let nb = usize::from(num_bins);
+    let mfb = usize::from(most_freq_bin);
+    validate_sparse_header(CTX, num_rows, row_indices, sparse_bins.len())?;
+    if indices.len() != ordered_grads.len() {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: indices.len(),
+            actual: ordered_grads.len(),
+        });
+    }
+    let Ok(block_count) = u32::try_from(indices.len()) else {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!("index count {} exceeds u32::MAX", indices.len()),
+        });
+    };
+    if out_hist.len() < nb {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: nb,
+            actual: out_hist.len(),
+        });
+    }
+    if out_counts.len() < nb {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: nb,
+            actual: out_counts.len(),
+        });
+    }
+
+    out_hist[..nb].fill(HistBin::zero());
+    out_counts[..nb].fill(0);
+    if block_count == 0 {
+        return Ok(());
+    }
+
+    let is_sorted = match indices_known_sorted {
+        Some(true) => {
+            validate_sorted_index_endpoints(CTX, indices, num_rows)?;
+            true
+        }
+        Some(false) => false,
+        None => {
+            let mut sorted = true;
+            let mut prev = 0u32;
+            for (pos, &rid) in indices.iter().enumerate() {
+                if (rid as usize) >= num_rows {
+                    return Err(oob_row_error(CTX, rid, num_rows));
+                }
+                if pos > 0 && rid < prev {
+                    sorted = false;
+                }
+                prev = rid;
+            }
+            sorted
+        }
+    };
+
+    if !is_sorted {
+        for (&rid, &gh) in indices.iter().zip(ordered_grads.iter()) {
+            if (rid as usize) >= num_rows {
+                return Err(oob_row_error(CTX, rid, num_rows));
+            }
+            if let Ok(p) = row_indices.binary_search(&rid) {
+                let b = sparse_bins[p].as_usize();
+                if b >= nb {
+                    return Err(ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!(
+                            "sparse bin {b} at entry {p} out of bounds for num_bins={num_bins}"
+                        ),
+                    });
+                }
+                if b == mfb {
+                    return Err(ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!(
+                            "sparse entry {p} (row {rid}) explicitly stores omitted most_freq_bin={most_freq_bin}"
+                        ),
+                    });
+                }
+                out_hist[b].accumulate(gh);
+                out_counts[b] += 1;
+            }
+        }
+        return reconstruct_most_freq_bin_from_hist(
+            CTX,
+            out_hist,
+            out_counts,
+            num_bins,
+            most_freq_bin,
+            block_count,
+            block_total,
+            || {
+                let mut mfb_hist = HistBin::zero();
+                for (&rid, &gh) in indices.iter().zip(ordered_grads.iter()) {
+                    if row_indices.binary_search(&rid).is_err() {
+                        mfb_hist.accumulate(gh);
+                    }
+                }
+                Ok(mfb_hist)
+            },
+        );
+    }
+
+    let first_rid = indices[0];
+    let last_rid = indices[indices.len() - 1];
+    let lo = row_indices.partition_point(|&r| r < first_rid);
+    let hi = lo + row_indices[lo..].partition_point(|&r| r <= last_rid);
+
+    if lo < hi {
+        if lo > 0 && row_indices[lo] <= row_indices[lo - 1] {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "sparse row_indices are not strictly ascending at entry {lo}: {} followed by {}",
+                    row_indices[lo - 1],
+                    row_indices[lo]
+                ),
+            });
+        }
+        if (hi - lo).saturating_mul(16) < indices.len() {
+            let mut cursor = 0usize;
+            for p in lo..hi {
+                let sp_row = row_indices[p];
+                if p > lo && sp_row <= row_indices[p - 1] {
+                    return Err(ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!(
+                            "sparse row_indices are not strictly ascending at entry {p}: {} followed by {sp_row}",
+                            row_indices[p - 1]
+                        ),
+                    });
+                }
+                if (sp_row as usize) >= num_rows {
+                    return Err(ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!(
+                            "sparse row index {sp_row} at entry {p} out of bounds for num_rows={num_rows}"
+                        ),
+                    });
+                }
+                let pos = cursor + indices[cursor..].partition_point(|&r| r < sp_row);
+                cursor = pos;
+                if cursor < indices.len() && indices[cursor] == sp_row {
+                    let b = sparse_bins[p].as_usize();
+                    if b >= nb {
+                        return Err(ArborError::InvalidData {
+                            context: CTX,
+                            reason: format!(
+                                "sparse bin {b} at entry {p} out of bounds for num_bins={num_bins}"
+                            ),
+                        });
+                    }
+                    if b == mfb {
+                        return Err(ArborError::InvalidData {
+                            context: CTX,
+                            reason: format!(
+                                "sparse entry {p} (row {sp_row}) explicitly stores omitted most_freq_bin={most_freq_bin}"
+                            ),
+                        });
+                    }
+                    while cursor < indices.len() && indices[cursor] == sp_row {
+                        let gh = ordered_grads[cursor];
+                        out_hist[b].accumulate(gh);
+                        out_counts[b] += 1;
+                        cursor += 1;
+                    }
+                }
+            }
+        } else {
+            let mut i = 0usize;
+            let mut p = lo;
+            while i < indices.len() && p < hi {
+                let rid = indices[i];
+                if i > 0 && rid < indices[i - 1] {
+                    return Err(ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!(
+                            "indices_known_sorted=Some(true) violated at position {i}: {} followed by {rid}",
+                            indices[i - 1]
+                        ),
+                    });
+                }
+                if (rid as usize) >= num_rows {
+                    return Err(oob_row_error(CTX, rid, num_rows));
+                }
+                let sp_row = row_indices[p];
+                if p > lo && sp_row <= row_indices[p - 1] {
+                    return Err(ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!(
+                            "sparse row_indices are not strictly ascending at entry {p}: {} followed by {sp_row}",
+                            row_indices[p - 1]
+                        ),
+                    });
+                }
+                if (sp_row as usize) >= num_rows {
+                    return Err(ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!(
+                            "sparse row index {sp_row} at entry {p} out of bounds for num_rows={num_rows}"
+                        ),
+                    });
+                }
+                if rid < sp_row {
+                    i += 1;
+                } else if rid > sp_row {
+                    p += 1;
+                } else {
+                    let b = sparse_bins[p].as_usize();
+                    if b >= nb {
+                        return Err(ArborError::InvalidData {
+                            context: CTX,
+                            reason: format!(
+                                "sparse bin {b} at entry {p} out of bounds for num_bins={num_bins}"
+                            ),
+                        });
+                    }
+                    if b == mfb {
+                        return Err(ArborError::InvalidData {
+                            context: CTX,
+                            reason: format!(
+                                "sparse entry {p} (row {sp_row}) explicitly stores omitted most_freq_bin={most_freq_bin}"
+                            ),
+                        });
+                    }
+                    let gh = ordered_grads[i];
+                    out_hist[b].accumulate(gh);
+                    out_counts[b] += 1;
+                    i += 1;
+                    if i == indices.len() || indices[i] != sp_row {
+                        p += 1;
+                    }
+                }
+            }
+            while p < hi {
+                let sp_row = row_indices[p];
+                if p > lo && sp_row <= row_indices[p - 1] {
+                    return Err(ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!(
+                            "sparse row_indices are not strictly ascending at entry {p}: {} followed by {sp_row}",
+                            row_indices[p - 1]
+                        ),
+                    });
+                }
+                p += 1;
+            }
+        }
+    }
+
+    reconstruct_most_freq_bin_from_hist(
+        CTX,
+        out_hist,
+        out_counts,
+        num_bins,
+        most_freq_bin,
+        block_count,
+        block_total,
+        || {
+            let mut mfb_hist = HistBin::zero();
+            let mut sp = lo;
+            for (&rid, &gh) in indices.iter().zip(ordered_grads.iter()) {
+                while sp < hi && row_indices[sp] < rid {
+                    sp += 1;
+                }
+                if sp >= hi || row_indices[sp] != rid {
+                    mfb_hist.accumulate(gh);
+                }
+            }
+            Ok(mfb_hist)
+        },
+    )
+}
+
+/// Deterministic 1-buffer ascending-position-order contiguous block histogram builder.
+///
+/// Guarantees identical IEEE-754 summation trees across `ColWise`, lossless EFB `FeatureBundle`,
+/// and `RowMajorMultiValBin` under `deterministic = true` (`0`-ULP bit identity).
+#[allow(clippy::too_many_arguments)]
+pub fn build_column_histogram_det_block_contiguous(
+    column: &FeatureColumn,
+    meta: &FeatureColumnMeta,
+    row_range: Range<usize>,
+    grads: &[GradHess],
+    block_total: HistBin,
+    out_hist: &mut [HistBin],
+    out_counts: &mut [u32],
+) -> Result<()> {
+    const CTX: &str = "build_column_histogram_det_block_contiguous";
+    meta.validate()?;
+    let nb = usize::from(meta.num_bins);
+
+    match column {
+        FeatureColumn::Trivial { num_rows } => {
+            if !meta.is_trivial {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: "Trivial column paired with non-trivial FeatureColumnMeta".to_string(),
+                });
+            }
+            if row_range.start > row_range.end || row_range.end > *num_rows {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "row_range {}..{} out of bounds for num_rows={num_rows}",
+                        row_range.start, row_range.end
+                    ),
+                });
+            }
+            if grads.len() != row_range.len() {
+                return Err(ArborError::ShapeMismatch {
+                    context: CTX,
+                    expected: row_range.len(),
+                    actual: grads.len(),
+                });
+            }
+            let Ok(block_count) = u32::try_from(row_range.len()) else {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!("row_range length {} exceeds u32::MAX", row_range.len()),
+                });
+            };
+            if out_hist.is_empty() && out_counts.is_empty() {
+                return Ok(());
+            }
+            if out_hist.is_empty() || out_counts.is_empty() {
+                return Err(ArborError::ShapeMismatch {
+                    context: CTX,
+                    expected: out_hist.len().max(1),
+                    actual: out_counts.len(),
+                });
+            }
+            out_hist[0] = block_total;
+            out_counts[0] = block_count;
+            Ok(())
+        }
+        FeatureColumn::DenseU4 {
+            num_rows,
+            packed_bins,
+        } => {
+            if meta.num_bins > 16 {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "num_bins for DenseU4 must be in 1..=16, got {}",
+                        meta.num_bins
+                    ),
+                });
+            }
+            if *num_rows == 0 || u32::try_from(*num_rows).is_err() {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!("num_rows must be in 1..={}, got {num_rows}", u32::MAX),
+                });
+            }
+            let expected_bytes = num_rows.div_ceil(2);
+            if packed_bins.len() != expected_bytes {
+                return Err(ArborError::ShapeMismatch {
+                    context: CTX,
+                    expected: expected_bytes,
+                    actual: packed_bins.len(),
+                });
+            }
+            if (*num_rows & 1) == 1 && (packed_bins[expected_bytes - 1] >> 4) != 0 {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "DenseU4 odd-tail unused high nibble must be 0, got byte 0x{:02x}",
+                        packed_bins[expected_bytes - 1]
+                    ),
+                });
+            }
+            if row_range.start > row_range.end || row_range.end > *num_rows {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "row_range {}..{} out of bounds for num_rows={num_rows}",
+                        row_range.start, row_range.end
+                    ),
+                });
+            }
+            if grads.len() != row_range.len() {
+                return Err(ArborError::ShapeMismatch {
+                    context: CTX,
+                    expected: row_range.len(),
+                    actual: grads.len(),
+                });
+            }
+            if out_hist.len() < nb {
+                return Err(ArborError::ShapeMismatch {
+                    context: CTX,
+                    expected: nb,
+                    actual: out_hist.len(),
+                });
+            }
+            if out_counts.len() < nb {
+                return Err(ArborError::ShapeMismatch {
+                    context: CTX,
+                    expected: nb,
+                    actual: out_counts.len(),
+                });
+            }
+            out_hist[..nb].fill(HistBin::zero());
+            out_counts[..nb].fill(0);
+            let packed = packed_bins.as_slice();
+            for (pos, &gh) in grads.iter().enumerate() {
+                let b = unpack_u4_nibble(packed, row_range.start + pos);
+                if u16::from(b) >= meta.num_bins {
+                    return Err(invalid_bin_error(CTX, pos, u16::from(b), meta.num_bins));
+                }
+                let idx = usize::from(b);
+                out_hist[idx].accumulate(gh);
+                out_counts[idx] += 1;
+            }
+            Ok(())
+        }
+        FeatureColumn::DenseU8 { bins } => {
+            if meta.num_bins > 256 {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "num_bins for DenseU8 must be in 1..=256, got {}",
+                        meta.num_bins
+                    ),
+                });
+            }
+            if row_range.start > row_range.end || row_range.end > bins.len() {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "row_range {}..{} out of bounds for num_rows={}",
+                        row_range.start,
+                        row_range.end,
+                        bins.len()
+                    ),
+                });
+            }
+            if grads.len() != row_range.len() {
+                return Err(ArborError::ShapeMismatch {
+                    context: CTX,
+                    expected: row_range.len(),
+                    actual: grads.len(),
+                });
+            }
+            if out_hist.len() < nb {
+                return Err(ArborError::ShapeMismatch {
+                    context: CTX,
+                    expected: nb,
+                    actual: out_hist.len(),
+                });
+            }
+            if out_counts.len() < nb {
+                return Err(ArborError::ShapeMismatch {
+                    context: CTX,
+                    expected: nb,
+                    actual: out_counts.len(),
+                });
+            }
+            out_hist[..nb].fill(HistBin::zero());
+            out_counts[..nb].fill(0);
+            for (pos, (&b, &gh)) in bins.as_slice()[row_range]
+                .iter()
+                .zip(grads.iter())
+                .enumerate()
+            {
+                if u16::from(b) >= meta.num_bins {
+                    return Err(invalid_bin_error(CTX, pos, u16::from(b), meta.num_bins));
+                }
+                let idx = usize::from(b);
+                out_hist[idx].accumulate(gh);
+                out_counts[idx] += 1;
+            }
+            Ok(())
+        }
+        FeatureColumn::DenseU16 { bins } => {
+            if row_range.start > row_range.end || row_range.end > bins.len() {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "row_range {}..{} out of bounds for num_rows={}",
+                        row_range.start,
+                        row_range.end,
+                        bins.len()
+                    ),
+                });
+            }
+            if grads.len() != row_range.len() {
+                return Err(ArborError::ShapeMismatch {
+                    context: CTX,
+                    expected: row_range.len(),
+                    actual: grads.len(),
+                });
+            }
+            if out_hist.len() < nb {
+                return Err(ArborError::ShapeMismatch {
+                    context: CTX,
+                    expected: nb,
+                    actual: out_hist.len(),
+                });
+            }
+            if out_counts.len() < nb {
+                return Err(ArborError::ShapeMismatch {
+                    context: CTX,
+                    expected: nb,
+                    actual: out_counts.len(),
+                });
+            }
+            out_hist[..nb].fill(HistBin::zero());
+            out_counts[..nb].fill(0);
+            for (pos, (&b, &gh)) in bins.as_slice()[row_range]
+                .iter()
+                .zip(grads.iter())
+                .enumerate()
+            {
+                if b >= meta.num_bins {
+                    return Err(invalid_bin_error(CTX, pos, b, meta.num_bins));
+                }
+                let idx = usize::from(b);
+                out_hist[idx].accumulate(gh);
+                out_counts[idx] += 1;
+            }
+            Ok(())
+        }
+        FeatureColumn::SparseU8 {
+            num_rows,
+            row_indices,
+            bins,
+            most_freq_bin,
+        } => {
+            if meta.num_bins > 256 {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "num_bins for SparseU8 must be <= 256, got {}",
+                        meta.num_bins
+                    ),
+                });
+            }
+            if u16::from(*most_freq_bin) != meta.most_freq_bin {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "SparseU8 most_freq_bin ({most_freq_bin}) != meta.most_freq_bin ({})",
+                        meta.most_freq_bin
+                    ),
+                });
+            }
+            sparse_det_block_contiguous_impl(
+                *num_rows,
+                row_indices.as_slice(),
+                bins.as_slice(),
+                meta.most_freq_bin,
+                meta.num_bins,
+                row_range,
+                grads,
+                block_total,
+                out_hist,
+                out_counts,
+            )
+        }
+        FeatureColumn::SparseU16 {
+            num_rows,
+            row_indices,
+            bins,
+            most_freq_bin,
+        } => {
+            if *most_freq_bin != meta.most_freq_bin {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "SparseU16 most_freq_bin ({most_freq_bin}) != meta.most_freq_bin ({})",
+                        meta.most_freq_bin
+                    ),
+                });
+            }
+            sparse_det_block_contiguous_impl(
+                *num_rows,
+                row_indices.as_slice(),
+                bins.as_slice(),
+                meta.most_freq_bin,
+                meta.num_bins,
+                row_range,
+                grads,
+                block_total,
+                out_hist,
+                out_counts,
+            )
+        }
+    }
+}
+
+/// Deterministic 1-buffer ascending-position-order indexed block histogram builder.
+///
+/// Guarantees identical IEEE-754 summation trees across `ColWise`, lossless EFB `FeatureBundle`,
+/// and `RowMajorMultiValBin` under `deterministic = true` (`0`-ULP bit identity).
+#[allow(clippy::too_many_arguments)]
+pub fn build_column_histogram_det_block_indexed(
+    column: &FeatureColumn,
+    meta: &FeatureColumnMeta,
+    indices: &[u32],
+    ordered_grads: &[GradHess],
+    indices_known_sorted: Option<bool>,
+    block_total: HistBin,
+    out_hist: &mut [HistBin],
+    out_counts: &mut [u32],
+) -> Result<()> {
+    const CTX: &str = "build_column_histogram_det_block_indexed";
+    meta.validate()?;
+    let nb = usize::from(meta.num_bins);
+
+    match column {
+        FeatureColumn::Trivial { num_rows } => {
+            if !meta.is_trivial {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: "Trivial column paired with non-trivial FeatureColumnMeta".to_string(),
+                });
+            }
+            if indices.len() != ordered_grads.len() {
+                return Err(ArborError::ShapeMismatch {
+                    context: CTX,
+                    expected: indices.len(),
+                    actual: ordered_grads.len(),
+                });
+            }
+            let Ok(block_count) = u32::try_from(indices.len()) else {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!("index count {} exceeds u32::MAX", indices.len()),
+                });
+            };
+            if indices_known_sorted == Some(true) {
+                validate_sorted_index_endpoints(CTX, indices, *num_rows)?;
+            } else {
+                for &rid in indices {
+                    if (rid as usize) >= *num_rows {
+                        return Err(oob_row_error(CTX, rid, *num_rows));
+                    }
+                }
+            }
+            if out_hist.is_empty() && out_counts.is_empty() {
+                return Ok(());
+            }
+            if out_hist.is_empty() || out_counts.is_empty() {
+                return Err(ArborError::ShapeMismatch {
+                    context: CTX,
+                    expected: out_hist.len().max(1),
+                    actual: out_counts.len(),
+                });
+            }
+            out_hist[0] = block_total;
+            out_counts[0] = block_count;
+            Ok(())
+        }
+        FeatureColumn::DenseU4 {
+            num_rows,
+            packed_bins,
+        } => {
+            if meta.num_bins > 16 {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "num_bins for DenseU4 must be in 1..=16, got {}",
+                        meta.num_bins
+                    ),
+                });
+            }
+            if *num_rows == 0 || u32::try_from(*num_rows).is_err() {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!("num_rows must be in 1..={}, got {num_rows}", u32::MAX),
+                });
+            }
+            let expected_bytes = num_rows.div_ceil(2);
+            if packed_bins.len() != expected_bytes {
+                return Err(ArborError::ShapeMismatch {
+                    context: CTX,
+                    expected: expected_bytes,
+                    actual: packed_bins.len(),
+                });
+            }
+            if (*num_rows & 1) == 1 && (packed_bins[expected_bytes - 1] >> 4) != 0 {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "DenseU4 odd-tail unused high nibble must be 0, got byte 0x{:02x}",
+                        packed_bins[expected_bytes - 1]
+                    ),
+                });
+            }
+            if indices.len() != ordered_grads.len() {
+                return Err(ArborError::ShapeMismatch {
+                    context: CTX,
+                    expected: indices.len(),
+                    actual: ordered_grads.len(),
+                });
+            }
+            if u32::try_from(indices.len()).is_err() {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!("index count {} exceeds u32::MAX", indices.len()),
+                });
+            }
+            if out_hist.len() < nb {
+                return Err(ArborError::ShapeMismatch {
+                    context: CTX,
+                    expected: nb,
+                    actual: out_hist.len(),
+                });
+            }
+            if out_counts.len() < nb {
+                return Err(ArborError::ShapeMismatch {
+                    context: CTX,
+                    expected: nb,
+                    actual: out_counts.len(),
+                });
+            }
+            out_hist[..nb].fill(HistBin::zero());
+            out_counts[..nb].fill(0);
+            let packed = packed_bins.as_slice();
+            for (pos, (&rid, &gh)) in indices.iter().zip(ordered_grads.iter()).enumerate() {
+                if (rid as usize) >= *num_rows {
+                    return Err(oob_row_error(CTX, rid, *num_rows));
+                }
+                let b = unpack_u4_nibble(packed, rid as usize);
+                if u16::from(b) >= meta.num_bins {
+                    return Err(invalid_bin_error(CTX, pos, u16::from(b), meta.num_bins));
+                }
+                let idx = usize::from(b);
+                out_hist[idx].accumulate(gh);
+                out_counts[idx] += 1;
+            }
+            Ok(())
+        }
+        FeatureColumn::DenseU8 { bins } => {
+            if meta.num_bins > 256 {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "num_bins for DenseU8 must be in 1..=256, got {}",
+                        meta.num_bins
+                    ),
+                });
+            }
+            if indices.len() != ordered_grads.len() {
+                return Err(ArborError::ShapeMismatch {
+                    context: CTX,
+                    expected: indices.len(),
+                    actual: ordered_grads.len(),
+                });
+            }
+            if u32::try_from(indices.len()).is_err() {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!("index count {} exceeds u32::MAX", indices.len()),
+                });
+            }
+            if out_hist.len() < nb {
+                return Err(ArborError::ShapeMismatch {
+                    context: CTX,
+                    expected: nb,
+                    actual: out_hist.len(),
+                });
+            }
+            if out_counts.len() < nb {
+                return Err(ArborError::ShapeMismatch {
+                    context: CTX,
+                    expected: nb,
+                    actual: out_counts.len(),
+                });
+            }
+            out_hist[..nb].fill(HistBin::zero());
+            out_counts[..nb].fill(0);
+            let bins_slice = bins.as_slice();
+            for (pos, (&rid, &gh)) in indices.iter().zip(ordered_grads.iter()).enumerate() {
+                let Some(&b) = bins_slice.get(rid as usize) else {
+                    return Err(oob_row_error(CTX, rid, bins_slice.len()));
+                };
+                if u16::from(b) >= meta.num_bins {
+                    return Err(invalid_bin_error(CTX, pos, u16::from(b), meta.num_bins));
+                }
+                let idx = usize::from(b);
+                out_hist[idx].accumulate(gh);
+                out_counts[idx] += 1;
+            }
+            Ok(())
+        }
+        FeatureColumn::DenseU16 { bins } => {
+            if indices.len() != ordered_grads.len() {
+                return Err(ArborError::ShapeMismatch {
+                    context: CTX,
+                    expected: indices.len(),
+                    actual: ordered_grads.len(),
+                });
+            }
+            if u32::try_from(indices.len()).is_err() {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!("index count {} exceeds u32::MAX", indices.len()),
+                });
+            }
+            if out_hist.len() < nb {
+                return Err(ArborError::ShapeMismatch {
+                    context: CTX,
+                    expected: nb,
+                    actual: out_hist.len(),
+                });
+            }
+            if out_counts.len() < nb {
+                return Err(ArborError::ShapeMismatch {
+                    context: CTX,
+                    expected: nb,
+                    actual: out_counts.len(),
+                });
+            }
+            out_hist[..nb].fill(HistBin::zero());
+            out_counts[..nb].fill(0);
+            let bins_slice = bins.as_slice();
+            for (pos, (&rid, &gh)) in indices.iter().zip(ordered_grads.iter()).enumerate() {
+                let Some(&b) = bins_slice.get(rid as usize) else {
+                    return Err(oob_row_error(CTX, rid, bins_slice.len()));
+                };
+                if b >= meta.num_bins {
+                    return Err(invalid_bin_error(CTX, pos, b, meta.num_bins));
+                }
+                let idx = usize::from(b);
+                out_hist[idx].accumulate(gh);
+                out_counts[idx] += 1;
+            }
+            Ok(())
+        }
+        FeatureColumn::SparseU8 {
+            num_rows,
+            row_indices,
+            bins,
+            most_freq_bin,
+        } => {
+            if meta.num_bins > 256 {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "num_bins for SparseU8 must be <= 256, got {}",
+                        meta.num_bins
+                    ),
+                });
+            }
+            if u16::from(*most_freq_bin) != meta.most_freq_bin {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "SparseU8 most_freq_bin ({most_freq_bin}) != meta.most_freq_bin ({})",
+                        meta.most_freq_bin
+                    ),
+                });
+            }
+            sparse_det_block_indexed_impl(
+                *num_rows,
+                row_indices.as_slice(),
+                bins.as_slice(),
+                meta.most_freq_bin,
+                meta.num_bins,
+                indices,
+                ordered_grads,
+                indices_known_sorted,
+                block_total,
+                out_hist,
+                out_counts,
+            )
+        }
+        FeatureColumn::SparseU16 {
+            num_rows,
+            row_indices,
+            bins,
+            most_freq_bin,
+        } => {
+            if *most_freq_bin != meta.most_freq_bin {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "SparseU16 most_freq_bin ({most_freq_bin}) != meta.most_freq_bin ({})",
+                        meta.most_freq_bin
+                    ),
+                });
+            }
+            sparse_det_block_indexed_impl(
+                *num_rows,
+                row_indices.as_slice(),
+                bins.as_slice(),
+                meta.most_freq_bin,
+                meta.num_bins,
+                indices,
+                ordered_grads,
+                indices_known_sorted,
+                block_total,
                 out_hist,
                 out_counts,
             )
@@ -3471,5 +5614,560 @@ mod tests {
             ),
             Err(ArborError::InvalidData { .. })
         ));
+    }
+
+    #[test]
+    fn leaf_hist_layout_from_metas_with_order_reorders_offsets_and_rejects_bad_permutations() {
+        let metas = [
+            make_meta(16, 0, false),  // f0: padded 16
+            make_meta(1, 0, true),    // f1: trivial (padded 0)
+            make_meta(35, 0, false),  // f2: padded 48
+            make_meta(257, 0, false), // f3: padded 272
+        ];
+        // Reorder: f2, f0, f3, f1.
+        let layout = LeafHistLayout::from_metas_with_order(&metas, &[2, 0, 3, 1]).unwrap();
+        assert_eq!(layout.num_features(), 4);
+        assert_eq!(layout.features()[2].slot_offset, 0);
+        assert_eq!(layout.features()[2].padded_bins, 48);
+        assert_eq!(layout.features()[0].slot_offset, 48);
+        assert_eq!(layout.features()[0].padded_bins, 16);
+        assert_eq!(layout.features()[3].slot_offset, 64);
+        assert_eq!(layout.features()[3].padded_bins, 272);
+        assert_eq!(layout.features()[1].slot_offset, 336);
+        assert_eq!(layout.features()[1].padded_bins, 0);
+        assert!(layout.features()[1].is_trivial);
+        assert_eq!(layout.total_padded_bins(), 336);
+
+        // Natural order matches `from_metas`.
+        assert_eq!(
+            LeafHistLayout::from_metas(&metas).unwrap(),
+            LeafHistLayout::from_metas_with_order(&metas, &[0, 1, 2, 3]).unwrap()
+        );
+
+        // Reject wrong length, OOB index, duplicate index.
+        assert!(matches!(
+            LeafHistLayout::from_metas_with_order(&metas, &[0, 1, 2]),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            LeafHistLayout::from_metas_with_order(&metas, &[0, 1, 2, 4]),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            LeafHistLayout::from_metas_with_order(&metas, &[0, 1, 2, 2]),
+            Err(ArborError::InvalidData { .. })
+        ));
+    }
+
+    #[test]
+    fn m4_t03_dense_u4_histogram_scalar_avx2_and_det_block_zero_ulp_parity() {
+        let n_rows = if cfg!(miri) { 149 } else { 2_049 };
+        let grads_all = make_diverse_grads(n_rows, 0x4444_0003);
+
+        let bin_counts: &[u16] = if cfg!(miri) {
+            &[1, 2, 7, 15, 16]
+        } else {
+            &[1, 2, 3, 5, 8, 12, 15, 16]
+        };
+
+        let ranges: Vec<Range<usize>> = if cfg!(miri) {
+            vec![0..0, 0..1, 1..2, 1..33, 2..68, 3..130, 0..149]
+        } else {
+            vec![
+                0..0,
+                0..1,
+                1..2,
+                1..33,
+                3..130,
+                0..131,
+                2..258,
+                1..515,
+                0..2_049,
+            ]
+        };
+
+        for &num_bins in bin_counts {
+            let mut rng = Xoshiro256PlusPlus::from_seed(0x0400 + u64::from(num_bins));
+            let mut packed = AlignedVec::<u8, 64>::try_zeroed(n_rows.div_ceil(2)).unwrap();
+            for r in 0..n_rows {
+                let b = rng.next_usize_below(usize::from(num_bins)) as u8;
+                if (r & 1) == 0 {
+                    packed[r >> 1] |= b;
+                } else {
+                    packed[r >> 1] |= b << 4;
+                }
+            }
+            let col = FeatureColumn::try_new_dense_u4(n_rows, packed.clone(), num_bins).unwrap();
+            let meta = make_meta(num_bins, 0, num_bins == 1);
+            let nb = usize::from(num_bins);
+
+            for range in &ranges {
+                let g_slice = &grads_all[range.clone()];
+                let mut h_sc = vec![HistBin::zero(); nb];
+                let mut c_sc = vec![0u32; nb];
+                build_histogram_dense_u4_contiguous(
+                    packed.as_slice(),
+                    n_rows,
+                    range.clone(),
+                    g_slice,
+                    num_bins,
+                    &mut h_sc,
+                    &mut c_sc,
+                    KernelBackend::Scalar,
+                )
+                .unwrap();
+
+                // Verify against det_block (exact 1-buffer) in counts and close float sums
+                // (and exact 0-ULP when < multi_buf_threshold).
+                let mut h_det = vec![HistBin::zero(); nb];
+                let mut c_det = vec![0u32; nb];
+                let mut block_total = HistBin::zero();
+                for &gh in g_slice {
+                    block_total.accumulate(gh);
+                }
+                build_column_histogram_det_block_contiguous(
+                    &col,
+                    &meta,
+                    range.clone(),
+                    g_slice,
+                    block_total,
+                    &mut h_det,
+                    &mut c_det,
+                )
+                .unwrap();
+                assert_eq!(c_sc, c_det, "counts mismatch nb={num_bins} range={range:?}");
+                if range.len() < (4 * nb).max(64) {
+                    assert_hist_bit_exact(
+                        &h_sc,
+                        &h_det,
+                        &format!("dense_u4 1-buf vs det nb={num_bins} range={range:?}"),
+                    );
+                }
+
+                if is_avx2_available() {
+                    let mut h_avx = vec![HistBin::zero(); nb];
+                    let mut c_avx = vec![0u32; nb];
+                    build_histogram_dense_u4_contiguous(
+                        packed.as_slice(),
+                        n_rows,
+                        range.clone(),
+                        g_slice,
+                        num_bins,
+                        &mut h_avx,
+                        &mut c_avx,
+                        KernelBackend::Avx2,
+                    )
+                    .unwrap();
+                    assert_eq!(c_sc, c_avx);
+                    assert_hist_bit_exact(
+                        &h_sc,
+                        &h_avx,
+                        &format!("dense_u4 contig Scalar vs Avx2 nb={num_bins} range={range:?}"),
+                    );
+                }
+
+                // Indexed path (shuffled subset including duplicates).
+                let idx: Vec<u32> = range.clone().rev().map(|r| r as u32).collect();
+                let mut h_idx_sc = vec![HistBin::zero(); nb];
+                let mut c_idx_sc = vec![0u32; nb];
+                build_histogram_dense_u4_indexed(
+                    packed.as_slice(),
+                    n_rows,
+                    &idx,
+                    g_slice,
+                    num_bins,
+                    &mut h_idx_sc,
+                    &mut c_idx_sc,
+                    KernelBackend::Scalar,
+                )
+                .unwrap();
+                let mut h_idx_det = vec![HistBin::zero(); nb];
+                let mut c_idx_det = vec![0u32; nb];
+                build_column_histogram_det_block_indexed(
+                    &col,
+                    &meta,
+                    &idx,
+                    g_slice,
+                    Some(false),
+                    block_total,
+                    &mut h_idx_det,
+                    &mut c_idx_det,
+                )
+                .unwrap();
+                assert_eq!(c_idx_sc, c_idx_det);
+                if idx.len() < (4 * nb).max(64) {
+                    assert_hist_bit_exact(&h_idx_sc, &h_idx_det, "dense_u4 indexed 1buf vs det");
+                }
+
+                if is_avx2_available() {
+                    let mut h_idx_avx = vec![HistBin::zero(); nb];
+                    let mut c_idx_avx = vec![0u32; nb];
+                    build_histogram_dense_u4_indexed(
+                        packed.as_slice(),
+                        n_rows,
+                        &idx,
+                        g_slice,
+                        num_bins,
+                        &mut h_idx_avx,
+                        &mut c_idx_avx,
+                        KernelBackend::Avx2,
+                    )
+                    .unwrap();
+                    assert_eq!(c_idx_sc, c_idx_avx);
+                    assert_hist_bit_exact(
+                        &h_idx_sc,
+                        &h_idx_avx,
+                        &format!("dense_u4 indexed Scalar vs Avx2 nb={num_bins} range={range:?}"),
+                    );
+                }
+            }
+        }
+
+        // Corrupt nibble (>= num_bins) & OOB row index rejected on both Scalar and Avx2.
+        let mut corrupt = vec![0u8; 40]; // 80 rows
+        corrupt[17] = 0x92; // row 35 has nibble 9 >= 8
+        let g80 = make_diverse_grads(80, 0x9999);
+        let idx_ok: Vec<u32> = (0..80).collect();
+        let mut idx_oob = idx_ok.clone();
+        idx_oob[67] = 80;
+
+        let backends: Vec<KernelBackend> = if is_avx2_available() {
+            vec![KernelBackend::Scalar, KernelBackend::Avx2]
+        } else {
+            vec![KernelBackend::Scalar]
+        };
+        for backend in backends {
+            let mut h = vec![HistBin::zero(); 8];
+            let mut c = vec![0u32; 8];
+            assert!(matches!(
+                build_histogram_dense_u4_contiguous(
+                    &corrupt,
+                    80,
+                    0..80,
+                    &g80,
+                    8,
+                    &mut h,
+                    &mut c,
+                    backend,
+                ),
+                Err(ArborError::InvalidData { .. })
+            ));
+            assert!(matches!(
+                build_histogram_dense_u4_indexed(
+                    &corrupt, 80, &idx_ok, &g80, 8, &mut h, &mut c, backend,
+                ),
+                Err(ArborError::InvalidData { .. })
+            ));
+            let clean = vec![0u8; 40];
+            assert!(matches!(
+                build_histogram_dense_u4_indexed(
+                    &clean, 80, &idx_oob, &g80, 8, &mut h, &mut c, backend,
+                ),
+                Err(ArborError::InvalidData { .. })
+            ));
+            // Odd-tail non-zero unused high nibble must be rejected uniformly.
+            let odd_dirty = [0x01u8, 0x20u8];
+            let g3 = make_diverse_grads(3, 0x4444);
+            let idx3 = [0u32, 1, 2];
+            assert!(matches!(
+                build_histogram_dense_u4_contiguous(
+                    &odd_dirty,
+                    3,
+                    0..3,
+                    &g3,
+                    8,
+                    &mut h,
+                    &mut c,
+                    backend,
+                ),
+                Err(ArborError::InvalidData { .. })
+            ));
+            assert!(matches!(
+                build_histogram_dense_u4_indexed(
+                    &odd_dirty, 3, &idx3, &g3, 8, &mut h, &mut c, backend,
+                ),
+                Err(ArborError::InvalidData { .. })
+            ));
+        }
+        let mut dirty_vec = AlignedVec::<u8, 64>::try_with_capacity(2).unwrap();
+        dirty_vec.try_push(0x01).unwrap();
+        dirty_vec.try_push(0x20).unwrap();
+        let dirty_col = FeatureColumn::DenseU4 {
+            num_rows: 3,
+            packed_bins: dirty_vec,
+        };
+        let dirty_meta = FeatureColumnMeta {
+            kind: FeatureKind::Numerical,
+            num_bins: 8,
+            default_bin: 0,
+            most_freq_bin: 0,
+            missing_bin: None,
+            has_missing: false,
+            is_trivial: false,
+            sparse_rate: 0.25,
+        };
+        let g3 = make_diverse_grads(3, 0x4445);
+        let idx3 = [0u32, 1, 2];
+        let mut h8 = [HistBin::zero(); 8];
+        let mut c8 = [0u32; 8];
+        assert!(matches!(
+            build_column_histogram_det_block_contiguous(
+                &dirty_col,
+                &dirty_meta,
+                0..3,
+                &g3,
+                HistBin::zero(),
+                &mut h8,
+                &mut c8,
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            build_column_histogram_det_block_indexed(
+                &dirty_col,
+                &dirty_meta,
+                &idx3,
+                &g3,
+                Some(true),
+                HistBin::zero(),
+                &mut h8,
+                &mut c8,
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+    }
+
+    #[test]
+    fn m4_t04_dense_u16_histogram_adaptive_4buf_and_1buf_scalar_vs_avx2_zero_ulp() {
+        let configs: &[(u16, usize)] = if cfg!(miri) {
+            // Exercise both Regime A (nb <= 384, n >= 4*nb -> e.g. nb=16/65/384? keep fast under Miri!)
+            // Under Miri, nb=32, n=140 hits Regime A (`4*32=128 <= 140`) and nb=385, n=69 hits Regime B!
+            &[(32, 141), (384, 65), (385, 69), (1024, 53)]
+        } else {
+            &[
+                (257, 1_101),
+                (384, 1_603),
+                (385, 1_603),
+                (1024, 2_051),
+                (4096, 2_051),
+                (16384, 1_029),
+            ]
+        };
+
+        for &(num_bins, n_rows) in configs {
+            let mut rng = Xoshiro256PlusPlus::from_seed(0x1600 + u64::from(num_bins));
+            let bins: Vec<u16> = (0..n_rows)
+                .map(|_| rng.next_usize_below(usize::from(num_bins)) as u16)
+                .collect();
+            let grads = make_diverse_grads(n_rows, 0x16AA + u64::from(num_bins));
+            let nb = usize::from(num_bins);
+
+            let mut h_sc = vec![HistBin::zero(); nb];
+            let mut c_sc = vec![0u32; nb];
+            build_histogram_dense_u16_contiguous(
+                &bins,
+                0..n_rows,
+                &grads,
+                num_bins,
+                &mut h_sc,
+                &mut c_sc,
+                KernelBackend::Scalar,
+            )
+            .unwrap();
+            assert_eq!(c_sc.iter().map(|&x| x as usize).sum::<usize>(), n_rows);
+
+            if is_avx2_available() {
+                let mut h_avx = vec![HistBin::zero(); nb];
+                let mut c_avx = vec![0u32; nb];
+                build_histogram_dense_u16_contiguous(
+                    &bins,
+                    0..n_rows,
+                    &grads,
+                    num_bins,
+                    &mut h_avx,
+                    &mut c_avx,
+                    KernelBackend::Avx2,
+                )
+                .unwrap();
+                assert_eq!(c_sc, c_avx);
+                assert_hist_bit_exact(
+                    &h_sc,
+                    &h_avx,
+                    &format!("dense_u16 contig Scalar vs Avx2 nb={num_bins} n={n_rows}"),
+                );
+            }
+
+            // Indexed path (non-trivial permutation).
+            let idx: Vec<u32> = (0..n_rows).map(|i| ((i * 7 + 3) % n_rows) as u32).collect();
+            let mut h_idx_sc = vec![HistBin::zero(); nb];
+            let mut c_idx_sc = vec![0u32; nb];
+            build_histogram_dense_u16_indexed(
+                &bins,
+                &idx,
+                &grads,
+                num_bins,
+                &mut h_idx_sc,
+                &mut c_idx_sc,
+                KernelBackend::Scalar,
+            )
+            .unwrap();
+
+            if is_avx2_available() {
+                let mut h_idx_avx = vec![HistBin::zero(); nb];
+                let mut c_idx_avx = vec![0u32; nb];
+                build_histogram_dense_u16_indexed(
+                    &bins,
+                    &idx,
+                    &grads,
+                    num_bins,
+                    &mut h_idx_avx,
+                    &mut c_idx_avx,
+                    KernelBackend::Avx2,
+                )
+                .unwrap();
+                assert_eq!(c_idx_sc, c_idx_avx);
+                assert_hist_bit_exact(
+                    &h_idx_sc,
+                    &h_idx_avx,
+                    &format!("dense_u16 indexed Scalar vs Avx2 nb={num_bins} n={n_rows}"),
+                );
+            }
+        }
+
+        // Corrupt bin >= num_bins (including u16::MAX) & OOB index rejected on Scalar and Avx2.
+        let mut bad_bins = vec![0u16; 64];
+        bad_bins[37] = 300;
+        let g64 = make_diverse_grads(64, 0x16FF);
+        let idx_ok: Vec<u32> = (0..64).collect();
+        let mut idx_oob = idx_ok.clone();
+        idx_oob[19] = 64;
+        let backends: Vec<KernelBackend> = if is_avx2_available() {
+            vec![KernelBackend::Scalar, KernelBackend::Avx2]
+        } else {
+            vec![KernelBackend::Scalar]
+        };
+        for backend in backends {
+            let mut h = vec![HistBin::zero(); 300];
+            let mut c = vec![0u32; 300];
+            assert!(matches!(
+                build_histogram_dense_u16_contiguous(
+                    &bad_bins,
+                    0..64,
+                    &g64,
+                    300,
+                    &mut h,
+                    &mut c,
+                    backend,
+                ),
+                Err(ArborError::InvalidData { .. })
+            ));
+            assert!(matches!(
+                build_histogram_dense_u16_indexed(
+                    &bad_bins, &idx_ok, &g64, 300, &mut h, &mut c, backend,
+                ),
+                Err(ArborError::InvalidData { .. })
+            ));
+            let clean = vec![1u16; 64];
+            assert!(matches!(
+                build_histogram_dense_u16_indexed(
+                    &clean, &idx_oob, &g64, 300, &mut h, &mut c, backend,
+                ),
+                Err(ArborError::InvalidData { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn det_block_sparse_matches_dense_and_handles_cancellation_fallback() {
+        let n = 64usize;
+        let num_bins = 8u16;
+        let mfb = 3u16;
+        let mut dense_bins = AlignedVec::<u8, 64>::try_zeroed(n).unwrap();
+        let mut sp_rows = AlignedVec::<u32, 64>::new();
+        let mut sp_bins = AlignedVec::<u8, 64>::new();
+        for r in 0..n {
+            let b = if r % 7 == 0 {
+                ((r / 7) % 2) as u8
+            } else {
+                mfb as u8
+            };
+            dense_bins[r] = b;
+            if b != mfb as u8 {
+                sp_rows.try_push(r as u32).unwrap();
+                sp_bins.try_push(b).unwrap();
+            }
+        }
+        let col_sparse =
+            FeatureColumn::try_new_sparse_u8(n, num_bins, sp_rows, sp_bins, mfb as u8).unwrap();
+        let col_dense = FeatureColumn::try_new_dense_u8(dense_bins, num_bins).unwrap();
+        let meta = make_meta(num_bins, mfb, false);
+
+        // Plant huge cancelling outlier on non-mfb rows to force cancellation fallback on mfb!
+        let mut grads = vec![GradHess::new(0.25, 1.0); n];
+        grads[0] = GradHess::new(1.0e9, 1.0e9);
+        grads[7] = GradHess::new(-1.0e9, 1.0);
+        let mut total = HistBin::zero();
+        for &gh in &grads {
+            total.accumulate(gh);
+        }
+
+        let mut h_sp = vec![HistBin::zero(); 8];
+        let mut c_sp = vec![0u32; 8];
+        let mut h_dn = vec![HistBin::zero(); 8];
+        let mut c_dn = vec![0u32; 8];
+        build_column_histogram_det_block_contiguous(
+            &col_sparse,
+            &meta,
+            0..n,
+            &grads,
+            total,
+            &mut h_sp,
+            &mut c_sp,
+        )
+        .unwrap();
+        build_column_histogram_det_block_contiguous(
+            &col_dense,
+            &meta,
+            0..n,
+            &grads,
+            total,
+            &mut h_dn,
+            &mut c_dn,
+        )
+        .unwrap();
+        assert_eq!(c_sp, c_dn);
+        assert_hist_bit_exact(&h_sp, &h_dn, "det_block contiguous cancellation fallback");
+
+        // Also test unsorted indexed path: must reconstruct exact mfb via fallback!
+        let idx_unsorted: Vec<u32> = (0..n as u32).rev().collect();
+        let grads_rev: Vec<GradHess> = idx_unsorted.iter().map(|&r| grads[r as usize]).collect();
+        let mut total_rev = HistBin::zero();
+        for &gh in &grads_rev {
+            total_rev.accumulate(gh);
+        }
+        build_column_histogram_det_block_indexed(
+            &col_sparse,
+            &meta,
+            &idx_unsorted,
+            &grads_rev,
+            Some(false),
+            total_rev,
+            &mut h_sp,
+            &mut c_sp,
+        )
+        .unwrap();
+        build_column_histogram_det_block_indexed(
+            &col_dense,
+            &meta,
+            &idx_unsorted,
+            &grads_rev,
+            Some(false),
+            total_rev,
+            &mut h_dn,
+            &mut c_dn,
+        )
+        .unwrap();
+        assert_eq!(c_sp, c_dn);
+        assert_hist_bit_exact(&h_sp, &h_dn, "det_block unsorted indexed cancellation");
     }
 }

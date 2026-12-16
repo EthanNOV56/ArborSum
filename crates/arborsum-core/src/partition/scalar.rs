@@ -3,21 +3,24 @@
 #![deny(unsafe_code)]
 
 use crate::error::Result;
-use crate::partition::{ScatterCursor, SplitDecision, oob_index_error};
+use crate::partition::{PartitionEvalError, ScatterCursor, SplitDecision, oob_index_error};
 
 /// Number of sample rows per 64-byte decision bitmap block (`8 * 64 = 512`).
 pub(crate) const DECISION_BLOCK_ROWS: usize = 512;
 
-/// Validates that every index in `indices` is strictly less than `num_rows`, and returns
-/// `true` iff `indices` is monotonically non-decreasing (`indices[i] <= indices[i + 1]`).
+/// Validates that every index in `indices` is strictly less than `num_rows`, returning
+/// `Ok(is_non_decreasing)` or a zero-allocation [`PartitionEvalError::OobIndex`].
 #[inline]
-pub(crate) fn scan_indices_bounds_and_sorted(indices: &[u32], num_rows: usize) -> Result<bool> {
+pub(crate) fn scan_indices_bounds_and_sorted_eval(
+    indices: &[u32],
+    num_rows: usize,
+) -> core::result::Result<bool, PartitionEvalError> {
     let Some(&first) = indices.first() else {
         return Ok(true);
     };
     let limit = num_rows as u32;
     if first >= limit {
-        return Err(oob_index_error(first, num_rows));
+        return Err(PartitionEvalError::OobIndex(first));
     }
 
     let mut prev = first;
@@ -34,12 +37,19 @@ pub(crate) fn scan_indices_bounds_and_sorted(indices: &[u32], num_rows: usize) -
     if max_rid >= limit {
         for &rid in indices {
             if rid >= limit {
-                return Err(oob_index_error(rid, num_rows));
+                return Err(PartitionEvalError::OobIndex(rid));
             }
         }
     }
 
     Ok(non_decreasing)
+}
+
+/// Validates that every index in `indices` is strictly less than `num_rows`, and returns
+/// `true` iff `indices` is monotonically non-decreasing (`indices[i] <= indices[i + 1]`).
+#[inline]
+pub(crate) fn scan_indices_bounds_and_sorted(indices: &[u32], num_rows: usize) -> Result<bool> {
+    scan_indices_bounds_and_sorted_eval(indices, num_rows).map_err(|e| e.into_arbor_error(num_rows))
 }
 
 /// Safe branchless scalar single-pass in-place-left / scratch-right partition for `DenseU8`.
@@ -77,6 +87,43 @@ pub(crate) fn partition_dense_u8_inplace_left_scalar(
     Ok((n_left, n_right))
 }
 
+/// Safe branchless scalar single-pass in-place-left / scratch-right partition for `BundledDenseU8`
+/// (pre-folded 256-bit LUT with `bin < limit_bins` validation).
+#[inline]
+pub(crate) fn partition_dense_u8_lut_inplace_left_scalar(
+    active: &mut [u32],
+    right_scratch: &mut [u32],
+    bins: &[u8],
+    lut: &[u64; 4],
+    limit_bins: u16,
+) -> Result<(usize, usize)> {
+    let cnt = active.len();
+    let num_rows = bins.len();
+    let mut n_left = 0usize;
+    let mut n_right = 0usize;
+
+    for i in 0..cnt {
+        let rid = active[i];
+        let Some(&b) = bins.get(rid as usize) else {
+            return Err(oob_index_error(rid, num_rows));
+        };
+        if u16::from(b) >= limit_bins {
+            return Err(PartitionEvalError::InvalidBin {
+                bin: u16::from(b),
+                limit: limit_bins,
+            }
+            .into_arbor_error(num_rows));
+        }
+        let go_left = ((lut[(b >> 6) as usize] >> (b & 63)) & 1) as usize;
+        active[n_left] = rid;
+        right_scratch[n_right] = rid;
+        n_left += go_left;
+        n_right += 1 - go_left;
+    }
+
+    Ok((n_left, n_right))
+}
+
 /// Evaluates a `DenseU8` decision bitmap for a block of `<= 512` sample indices using the
 /// safe branchless scalar oracle.
 ///
@@ -87,8 +134,7 @@ pub(crate) fn eval_dense_u8_block_scalar(
     indices: &[u32],
     bins: &[u8],
     lut: &[u64; 4],
-) -> Result<([u64; 8], u16)> {
-    let num_rows = bins.len();
+) -> core::result::Result<([u64; 8], u16), PartitionEvalError> {
     let mut words = [0u64; 8];
     let mut left_count = 0u32;
 
@@ -96,10 +142,208 @@ pub(crate) fn eval_dense_u8_block_scalar(
         let mut word = 0u64;
         for (bit_idx, &rid) in chunk.iter().enumerate() {
             let Some(&b) = bins.get(rid as usize) else {
-                return Err(oob_index_error(rid, num_rows));
+                return Err(PartitionEvalError::OobIndex(rid));
             };
             let go_left = (lut[(b >> 6) as usize] >> (b & 63)) & 1;
             word |= go_left << bit_idx;
+        }
+        words[w_idx] = word;
+        left_count += word.count_ones();
+    }
+
+    Ok((words, left_count as u16))
+}
+
+/// Evaluates a `BundledDenseU8` decision bitmap for a block of `<= 512` sample indices with
+/// explicit `bin < limit_bins` validation.
+#[inline]
+pub(crate) fn eval_dense_u8_lut_block_scalar(
+    indices: &[u32],
+    bins: &[u8],
+    lut: &[u64; 4],
+    limit_bins: u16,
+) -> core::result::Result<([u64; 8], u16), PartitionEvalError> {
+    let mut words = [0u64; 8];
+    let mut left_count = 0u32;
+
+    for (w_idx, chunk) in indices.chunks(64).enumerate() {
+        let mut word = 0u64;
+        for (bit_idx, &rid) in chunk.iter().enumerate() {
+            let Some(&b) = bins.get(rid as usize) else {
+                return Err(PartitionEvalError::OobIndex(rid));
+            };
+            if u16::from(b) >= limit_bins {
+                return Err(PartitionEvalError::InvalidBin {
+                    bin: u16::from(b),
+                    limit: limit_bins,
+                });
+            }
+            let go_left = (lut[(b >> 6) as usize] >> (b & 63)) & 1;
+            word |= go_left << bit_idx;
+        }
+        words[w_idx] = word;
+        left_count += word.count_ones();
+    }
+
+    Ok((words, left_count as u16))
+}
+
+#[inline]
+pub(crate) fn build_u4_bitmask(num_bins: u16, decision: SplitDecision<'_>) -> u16 {
+    let mut mask = 0u16;
+    let mut b = 0u16;
+    while b < num_bins {
+        if decision.eval_bin(b) {
+            mask |= 1u16 << b;
+        }
+        b += 1;
+    }
+    mask
+}
+
+/// Safe branchless scalar single-pass in-place-left / scratch-right partition for `DenseU4`.
+#[inline]
+pub(crate) fn partition_dense_u4_inplace_left_scalar(
+    active: &mut [u32],
+    right_scratch: &mut [u32],
+    num_rows: usize,
+    packed_bins: &[u8],
+    num_bins: u16,
+    decision: SplitDecision<'_>,
+) -> Result<(usize, usize)> {
+    let lut16 = build_u4_bitmask(num_bins, decision);
+    let cnt = active.len();
+    let mut n_left = 0usize;
+    let mut n_right = 0usize;
+
+    for i in 0..cnt {
+        let rid = active[i];
+        let r = rid as usize;
+        if r >= num_rows {
+            return Err(oob_index_error(rid, num_rows));
+        }
+        let b = (packed_bins[r >> 1] >> ((r & 1) << 2)) & 0x0F;
+        if u16::from(b) >= num_bins {
+            return Err(PartitionEvalError::InvalidBin {
+                bin: u16::from(b),
+                limit: num_bins,
+            }
+            .into_arbor_error(num_rows));
+        }
+        let go_left = usize::from((lut16 >> b) & 1);
+        active[n_left] = rid;
+        right_scratch[n_right] = rid;
+        n_left += go_left;
+        n_right += 1 - go_left;
+    }
+
+    Ok((n_left, n_right))
+}
+
+/// Evaluates a `DenseU4` decision bitmap for a block of `<= 512` sample indices.
+#[inline]
+pub(crate) fn eval_dense_u4_block_scalar(
+    indices: &[u32],
+    num_rows: usize,
+    packed_bins: &[u8],
+    num_bins: u16,
+    decision: SplitDecision<'_>,
+) -> core::result::Result<([u64; 8], u16), PartitionEvalError> {
+    let lut16 = build_u4_bitmask(num_bins, decision);
+    let mut words = [0u64; 8];
+    let mut left_count = 0u32;
+
+    for (w_idx, chunk) in indices.chunks(64).enumerate() {
+        let mut word = 0u64;
+        for (bit_idx, &rid) in chunk.iter().enumerate() {
+            let r = rid as usize;
+            if r >= num_rows {
+                return Err(PartitionEvalError::OobIndex(rid));
+            }
+            let b = (packed_bins[r >> 1] >> ((r & 1) << 2)) & 0x0F;
+            if u16::from(b) >= num_bins {
+                return Err(PartitionEvalError::InvalidBin {
+                    bin: u16::from(b),
+                    limit: num_bins,
+                });
+            }
+            let go_left = u64::from((lut16 >> b) & 1);
+            word |= go_left << bit_idx;
+        }
+        words[w_idx] = word;
+        left_count += word.count_ones();
+    }
+
+    Ok((words, left_count as u16))
+}
+
+/// Safe branchless scalar single-pass in-place-left / scratch-right partition for `DenseU16`
+/// and `BundledDenseU16`.
+#[inline]
+pub(crate) fn partition_dense_u16_inplace_left_scalar<F>(
+    active: &mut [u32],
+    right_scratch: &mut [u32],
+    bins: &[u16],
+    limit_bins: u16,
+    eval_bin: F,
+) -> Result<(usize, usize)>
+where
+    F: Fn(u16) -> bool,
+{
+    let cnt = active.len();
+    let num_rows = bins.len();
+    let mut n_left = 0usize;
+    let mut n_right = 0usize;
+
+    for i in 0..cnt {
+        let rid = active[i];
+        let Some(&b) = bins.get(rid as usize) else {
+            return Err(oob_index_error(rid, num_rows));
+        };
+        if b >= limit_bins {
+            return Err(PartitionEvalError::InvalidBin {
+                bin: b,
+                limit: limit_bins,
+            }
+            .into_arbor_error(num_rows));
+        }
+        let go_left = usize::from(eval_bin(b));
+        active[n_left] = rid;
+        right_scratch[n_right] = rid;
+        n_left += go_left;
+        n_right += 1 - go_left;
+    }
+
+    Ok((n_left, n_right))
+}
+
+/// Evaluates a `DenseU16` or `BundledDenseU16` decision bitmap for a block of `<= 512` rows.
+#[inline]
+pub(crate) fn eval_dense_u16_block_scalar<F>(
+    indices: &[u32],
+    bins: &[u16],
+    limit_bins: u16,
+    eval_bin: F,
+) -> core::result::Result<([u64; 8], u16), PartitionEvalError>
+where
+    F: Fn(u16) -> bool,
+{
+    let mut words = [0u64; 8];
+    let mut left_count = 0u32;
+
+    for (w_idx, chunk) in indices.chunks(64).enumerate() {
+        let mut word = 0u64;
+        for (bit_idx, &rid) in chunk.iter().enumerate() {
+            let Some(&b) = bins.get(rid as usize) else {
+                return Err(PartitionEvalError::OobIndex(rid));
+            };
+            if b >= limit_bins {
+                return Err(PartitionEvalError::InvalidBin {
+                    bin: b,
+                    limit: limit_bins,
+                });
+            }
+            word |= u64::from(eval_bin(b)) << bit_idx;
         }
         words[w_idx] = word;
         left_count += word.count_ones();
@@ -240,34 +484,39 @@ fn set_bitmap_range(words: &mut [u64; 8], start: usize, end: usize) {
     }
 }
 
-/// Generic safe sparse single-pass in-place-left / scratch-right partition for `u8` and `u16` bins.
+/// Generic safe sparse single-pass in-place-left / scratch-right partition for `u8` and `u16`
+/// unbundled and EFB-bundled sparse columns.
 ///
 /// Supports:
 /// - `O(log nnz)` `lo == hi` zero-write fast path when sorted indices fall entirely in omitted gaps.
 /// - Galloping run-copy (`m * 16 < k`) for ultra-sparse leaves.
-/// - Two-pointer linear merge (`m * 16 >= k`) for moderately sparse leaves.
+/// - Branch-free outer-nonzero bulk run-copy (`m * 16 >= k`) for moderately sparse leaves.
 /// - Exact `binary_search` fallback for unsorted/shuffled index slices (never silently misclassifies).
 ///
 /// Returns `Ok((n_left, n_right, modified_in_place))`: when `modified_in_place == false`,
 /// `active` already holds the exact partitioned order (all-left or all-right) and the caller
 /// needs zero copy-back from `right_scratch`.
 #[inline]
-pub(crate) fn partition_sparse_inplace_left_scalar<B: Copy + Into<u16>>(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn partition_sparse_inplace_left_scalar<B, F>(
     active: &mut [u32],
     right_scratch: &mut [u32],
     num_rows: usize,
     row_indices: &[u32],
     bins: &[B],
-    most_freq_bin: B,
-    decision: SplitDecision<'_>,
-) -> Result<(usize, usize, bool)> {
+    mfb_goes_left: bool,
+    eval_stored: F,
+) -> Result<(usize, usize, bool)>
+where
+    B: Copy,
+    F: Fn(u32, B) -> core::result::Result<bool, PartitionEvalError>,
+{
     let k = active.len();
     if k == 0 {
         return Ok((0, 0, false));
     }
 
     let is_sorted = scan_indices_bounds_and_sorted(active, num_rows)?;
-    let mfb_goes_left = decision.eval_bin(most_freq_bin.into());
 
     if row_indices.is_empty() {
         return if mfb_goes_left {
@@ -283,7 +532,7 @@ pub(crate) fn partition_sparse_inplace_left_scalar<B: Copy + Into<u16>>(
         let lo = row_indices.partition_point(|&r| r < first_rid);
         let hi = lo + row_indices[lo..].partition_point(|&r| r <= last_rid);
 
-        // Omitted-block zero-touch bypass: every row in this leaf has `most_freq_bin`.
+        // Omitted-block zero-touch bypass: every row in this leaf has omitted `most_freq_bin`.
         if lo == hi {
             return if mfb_goes_left {
                 Ok((k, 0, false))
@@ -316,7 +565,8 @@ pub(crate) fn partition_sparse_inplace_left_scalar<B: Copy + Into<u16>>(
                 }
                 cursor = hit;
                 if cursor < k && active[cursor] == sp_row {
-                    let go_left = decision.eval_bin(sp_bin.into());
+                    let go_left =
+                        eval_stored(sp_row, sp_bin).map_err(|e| e.into_arbor_error(num_rows))?;
                     while cursor < k && active[cursor] == sp_row {
                         if go_left {
                             active[n_left] = sp_row;
@@ -343,23 +593,29 @@ pub(crate) fn partition_sparse_inplace_left_scalar<B: Copy + Into<u16>>(
                 }
             }
         } else {
-            // Moderate-sparse O(k + m) two-pointer merge.
+            // Moderate-sparse outer-nonzero bulk run-copy (eliminates per-row branch misses).
             let mut i = 0usize;
-            let mut p = lo;
-            while i < k && p < hi {
-                let rid = active[i];
-                let sp_row = row_indices[p];
-                if rid < sp_row {
-                    if mfb_goes_left {
-                        active[n_left] = rid;
-                        n_left += 1;
-                    } else {
-                        right_scratch[n_right] = rid;
-                        n_right += 1;
-                    }
+            for (&sp_row, &sp_bin) in row_indices[lo..hi].iter().zip(&bins[lo..hi]) {
+                let run_start = i;
+                while i < k && active[i] < sp_row {
                     i += 1;
-                } else if rid == sp_row {
-                    let go_left = decision.eval_bin(bins[p].into());
+                }
+                let run_len = i - run_start;
+                if run_len > 0 {
+                    if mfb_goes_left {
+                        if n_left != run_start {
+                            active.copy_within(run_start..i, n_left);
+                        }
+                        n_left += run_len;
+                    } else {
+                        right_scratch[n_right..n_right + run_len]
+                            .copy_from_slice(&active[run_start..i]);
+                        n_right += run_len;
+                    }
+                }
+                if i < k && active[i] == sp_row {
+                    let go_left =
+                        eval_stored(sp_row, sp_bin).map_err(|e| e.into_arbor_error(num_rows))?;
                     while i < k && active[i] == sp_row {
                         if go_left {
                             active[n_left] = sp_row;
@@ -370,9 +626,9 @@ pub(crate) fn partition_sparse_inplace_left_scalar<B: Copy + Into<u16>>(
                         }
                         i += 1;
                     }
-                    p += 1;
-                } else {
-                    p += 1;
+                }
+                if i >= k {
+                    break;
                 }
             }
             let tail_len = k - i;
@@ -398,7 +654,7 @@ pub(crate) fn partition_sparse_inplace_left_scalar<B: Copy + Into<u16>>(
     for i in 0..k {
         let rid = active[i];
         let go_left = match row_indices.binary_search(&rid) {
-            Ok(pos) => decision.eval_bin(bins[pos].into()),
+            Ok(pos) => eval_stored(rid, bins[pos]).map_err(|e| e.into_arbor_error(num_rows))?,
             Err(_) => mfb_goes_left,
         };
         let gl = usize::from(go_left);
@@ -413,23 +669,27 @@ pub(crate) fn partition_sparse_inplace_left_scalar<B: Copy + Into<u16>>(
 /// Evaluates a `<= 512`-row sparse decision bitmap block for parallel Pass 1.
 ///
 /// Mirrors [`partition_sparse_inplace_left_scalar`] across sorted (`lo == hi`, galloping,
-/// two-pointer merge) and unsorted (`binary_search`) index slices with 100% parity.
+/// outer-nonzero bulk run-copy) and unsorted (`binary_search`) index slices with 100% parity.
 #[inline]
-pub(crate) fn eval_sparse_block_scalar<B: Copy + Into<u16>>(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_sparse_block_scalar<B, F>(
     indices: &[u32],
     num_rows: usize,
     row_indices: &[u32],
     bins: &[B],
-    most_freq_bin: B,
-    decision: SplitDecision<'_>,
-) -> Result<([u64; 8], u16)> {
+    mfb_goes_left: bool,
+    eval_stored: F,
+) -> core::result::Result<([u64; 8], u16), PartitionEvalError>
+where
+    B: Copy,
+    F: Fn(u32, B) -> core::result::Result<bool, PartitionEvalError>,
+{
     let k = indices.len();
     if k == 0 {
         return Ok(([0u64; 8], 0));
     }
 
-    let is_sorted = scan_indices_bounds_and_sorted(indices, num_rows)?;
-    let mfb_goes_left = decision.eval_bin(most_freq_bin.into());
+    let is_sorted = scan_indices_bounds_and_sorted_eval(indices, num_rows)?;
 
     if row_indices.is_empty() {
         return Ok(uniform_block_bitmap(k, mfb_goes_left));
@@ -459,7 +719,7 @@ pub(crate) fn eval_sparse_block_scalar<B: Copy + Into<u16>>(
                 }
                 cursor = hit;
                 if cursor < k && indices[cursor] == sp_row {
-                    let go_left = decision.eval_bin(sp_bin.into());
+                    let go_left = eval_stored(sp_row, sp_bin)?;
                     while cursor < k && indices[cursor] == sp_row {
                         if go_left {
                             set_bitmap_bit(&mut words, cursor, true);
@@ -474,19 +734,19 @@ pub(crate) fn eval_sparse_block_scalar<B: Copy + Into<u16>>(
                 left_count += k - cursor;
             }
         } else {
+            // Moderate-sparse outer-nonzero bulk range fill.
             let mut i = 0usize;
-            let mut p = lo;
-            while i < k && p < hi {
-                let rid = indices[i];
-                let sp_row = row_indices[p];
-                if rid < sp_row {
-                    if mfb_goes_left {
-                        set_bitmap_bit(&mut words, i, true);
-                        left_count += 1;
-                    }
+            for (&sp_row, &sp_bin) in row_indices[lo..hi].iter().zip(&bins[lo..hi]) {
+                let run_start = i;
+                while i < k && indices[i] < sp_row {
                     i += 1;
-                } else if rid == sp_row {
-                    let go_left = decision.eval_bin(bins[p].into());
+                }
+                if i > run_start && mfb_goes_left {
+                    set_bitmap_range(&mut words, run_start, i);
+                    left_count += i - run_start;
+                }
+                if i < k && indices[i] == sp_row {
+                    let go_left = eval_stored(sp_row, sp_bin)?;
                     while i < k && indices[i] == sp_row {
                         if go_left {
                             set_bitmap_bit(&mut words, i, true);
@@ -494,9 +754,9 @@ pub(crate) fn eval_sparse_block_scalar<B: Copy + Into<u16>>(
                         }
                         i += 1;
                     }
-                    p += 1;
-                } else {
-                    p += 1;
+                }
+                if i >= k {
+                    break;
                 }
             }
             if i < k && mfb_goes_left {
@@ -512,7 +772,7 @@ pub(crate) fn eval_sparse_block_scalar<B: Copy + Into<u16>>(
     let mut left_count = 0usize;
     for (pos, &rid) in indices.iter().enumerate() {
         let go_left = match row_indices.binary_search(&rid) {
-            Ok(p) => decision.eval_bin(bins[p].into()),
+            Ok(p) => eval_stored(rid, bins[p])?,
             Err(_) => mfb_goes_left,
         };
         if go_left {

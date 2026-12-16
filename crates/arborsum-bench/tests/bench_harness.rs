@@ -1821,13 +1821,15 @@ fn m2_bench_quantization_compression_ratio_and_zero_dummy_gap_sanity() {
     assert_eq!(dense.sparse_total_nnz, 0);
     assert!(dense.parity_verified);
     assert!(dense.quantized_memory_bytes >= dense.column_data_bytes);
+    // Low-cardinality (<= 16 bin) dense columns pack into 0.5 B/row `DenseU4` (up to 8x vs f32,
+    // 16x vs f64), raising aggregate dense compression above the Stage 1A 4x/8x `DenseU8` cap.
     assert!(
-        dense.compression_vs_f32 > 3.5 && dense.compression_vs_f32 <= 4.1,
+        dense.compression_vs_f32 > 3.5 && dense.compression_vs_f32 <= 8.2,
         "unexpected dense f32 compression ratio: {}",
         dense.compression_vs_f32
     );
     assert!(
-        dense.compression_vs_f64 > 7.0 && dense.compression_vs_f64 <= 8.2,
+        dense.compression_vs_f64 > 7.0 && dense.compression_vs_f64 <= 16.4,
         "unexpected dense f64 compression ratio: {}",
         dense.compression_vs_f64
     );

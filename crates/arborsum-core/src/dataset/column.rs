@@ -1,9 +1,14 @@
 //! Polymorphic 64-byte aligned quantized feature columns and streaming chunk writers.
 //!
-//! Stage 1A provides four zero-overhead column layouts:
+//! Stage 1B provides six zero-overhead column layouts:
 //! - [`FeatureColumn::Trivial`]: 0-byte backing storage for 1-bin constant or all-`NaN` columns.
+//! - [`FeatureColumn::DenseU4`]: 0.5-byte-per-row 64-byte aligned 4-bit nibble-packed storage
+//!   for `2..=16` bin dense features (canonical odd-tail zero high-nibble invariant, no leaked
+//!   auxiliary merge buffer).
 //! - [`FeatureColumn::DenseU8`]: 1-byte-per-row 64-byte aligned direct canonical bin indices
 //!   (no `most_freq_bin -> 0` shift remapping tax).
+//! - [`FeatureColumn::DenseU16`]: 2-byte-per-row 64-byte aligned direct canonical bin indices
+//!   for `257..=65_535` bin dense features.
 //! - [`FeatureColumn::SparseU8`] / [`FeatureColumn::SparseU16`]: parallel 64-byte aligned
 //!   `(row_indices, bins)` omitting `most_freq_bin` with strictly ascending `u32` row indices
 //!   and zero dummy `(255, 0)` gap pollution.
@@ -14,6 +19,9 @@ use crate::arena::AlignedVec;
 use crate::error::{ArborError, Result};
 use crate::partition::PartitionColumn;
 use crate::types::FeatureKind;
+
+/// Maximum number of bins representable in 4-bit nibble storage (`0..=15`).
+const MAX_U4_BINS: u16 = 16;
 
 /// Maximum number of bins representable in `u8` (`0..=255`).
 const MAX_U8_BINS: u16 = 256;
@@ -29,6 +37,18 @@ fn validate_num_rows(context: &'static str, num_rows: usize) -> Result<u32> {
         context,
         reason: format!("num_rows ({num_rows}) exceeds u32::MAX"),
     })
+}
+
+fn validate_u4_num_bins(context: &'static str, num_bins: u16) -> Result<()> {
+    if num_bins == 0 || num_bins > MAX_U4_BINS {
+        return Err(ArborError::InvalidData {
+            context,
+            reason: format!(
+                "num_bins for 4-bit storage must be in 1..={MAX_U4_BINS}, got {num_bins}"
+            ),
+        });
+    }
+    Ok(())
 }
 
 fn validate_u8_num_bins(context: &'static str, num_bins: u16) -> Result<()> {
@@ -51,6 +71,100 @@ fn validate_u16_num_bins(context: &'static str, num_bins: u16) -> Result<()> {
         });
     }
     Ok(())
+}
+
+fn validate_dense_u4_packed(
+    context: &'static str,
+    num_rows: usize,
+    packed_bins: &[u8],
+    num_bins: u16,
+) -> Result<()> {
+    let _ = validate_num_rows(context, num_rows)?;
+    validate_u4_num_bins(context, num_bins)?;
+    let expected_bytes = num_rows.div_ceil(2);
+    if packed_bins.len() != expected_bytes {
+        return Err(ArborError::ShapeMismatch {
+            context,
+            expected: expected_bytes,
+            actual: packed_bins.len(),
+        });
+    }
+    if (num_rows & 1) == 1 {
+        let last = packed_bins[expected_bytes - 1];
+        if (last >> 4) != 0 {
+            return Err(ArborError::InvalidData {
+                context,
+                reason: format!(
+                    "DenseU4 odd-tail unused high nibble must be 0, got byte 0x{last:02x} for num_rows={num_rows}"
+                ),
+            });
+        }
+    }
+    if num_bins < MAX_U4_BINS {
+        let full_pairs = num_rows / 2;
+        for (pair_idx, &byte) in packed_bins.iter().take(full_pairs).enumerate() {
+            let lo = byte & 0x0F;
+            if u16::from(lo) >= num_bins {
+                return Err(ArborError::InvalidData {
+                    context,
+                    reason: format!(
+                        "DenseU4 bin value {lo} at row {} out of bounds for num_bins={num_bins}",
+                        pair_idx * 2
+                    ),
+                });
+            }
+            let hi = byte >> 4;
+            if u16::from(hi) >= num_bins {
+                return Err(ArborError::InvalidData {
+                    context,
+                    reason: format!(
+                        "DenseU4 bin value {hi} at row {} out of bounds for num_bins={num_bins}",
+                        pair_idx * 2 + 1
+                    ),
+                });
+            }
+        }
+        if (num_rows & 1) == 1 {
+            let lo = packed_bins[full_pairs] & 0x0F;
+            if u16::from(lo) >= num_bins {
+                return Err(ArborError::InvalidData {
+                    context,
+                    reason: format!(
+                        "DenseU4 bin value {lo} at row {} out of bounds for num_bins={num_bins}",
+                        num_rows - 1
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_dense_u16_bins(context: &'static str, bins: &[u16], num_bins: u16) -> Result<()> {
+    let _ = validate_num_rows(context, bins.len())?;
+    validate_u16_num_bins(context, num_bins)?;
+    for (row, &bin) in bins.iter().enumerate() {
+        if bin >= num_bins {
+            return Err(ArborError::InvalidData {
+                context,
+                reason: format!(
+                    "DenseU16 bin value {bin} at row {row} out of bounds for num_bins={num_bins}"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn set_packed_u4_nibble(packed_bins: &mut [u8], row: usize, bin: u8) {
+    let byte = &mut packed_bins[row >> 1];
+    let nibble = bin & 0x0F;
+    if (row & 1) == 0 {
+        *byte = (*byte & 0xF0) | nibble;
+    } else {
+        *byte = (*byte & 0x0F) | (nibble << 4);
+    }
 }
 
 trait SparseBinElem: Copy + PartialEq + core::fmt::Display {
@@ -391,12 +505,7 @@ impl FeatureColumnMeta {
     }
 }
 
-/// Column-major 64-byte aligned quantized storage (Stage 1A).
-///
-/// # M4 (Stage 1B) Extension Plan
-/// M4 extends this enum cleanly with `DenseU4` (`<= 16` bins, packed nibbles),
-/// `DenseU16` (`> 256` dense bins), and EFB `BundledU8` / `BundledU16` offset-encoded
-/// groups without changing M2/M3 [`crate::dataset::QuantizedDataset`] callers.
+/// Column-major 64-byte aligned quantized storage (Stage 1B).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FeatureColumn {
     /// Degenerate 1-bin column (constant / all-`NaN`) consuming 0 backing bytes.
@@ -404,10 +513,28 @@ pub enum FeatureColumn {
         /// Logical number of rows.
         num_rows: usize,
     },
+    /// 4-bit nibble-packed column (`0.5` bytes/row) for `2 <= num_bins <= 16` dense features.
+    ///
+    /// - `packed_bins.len() == num_rows.div_ceil(2)`.
+    /// - Even row `r = 2 * k` resides in low nibble `packed_bins[k] & 0x0F`.
+    /// - Odd row `r = 2 * k + 1` resides in high nibble `(packed_bins[k] >> 4) & 0x0F`.
+    /// - Canonical odd-tail invariant: when `num_rows % 2 == 1`, the unused high nibble
+    ///   `(packed_bins[num_rows / 2] >> 4)` is guaranteed to equal `0`.
+    DenseU4 {
+        /// Logical number of rows.
+        num_rows: usize,
+        /// 64-byte aligned packed nibbles of length `num_rows.div_ceil(2)`.
+        packed_bins: AlignedVec<u8, 64>,
+    },
     /// Dense 1-byte-per-row storage for `num_bins <= 256` (`64`-byte aligned).
     DenseU8 {
         /// Direct canonical bin indices `0..num_bins` of length `num_rows`.
         bins: AlignedVec<u8, 64>,
+    },
+    /// Dense 2-byte-per-row storage for `257 <= num_bins <= 65_535` (`64`-byte aligned).
+    DenseU16 {
+        /// Direct canonical bin indices `0..num_bins` of length `num_rows`.
+        bins: AlignedVec<u16, 64>,
     },
     /// Sparse 8-bit storage (`num_bins <= 256`), omitting `most_freq_bin`.
     SparseU8 {
@@ -420,8 +547,7 @@ pub enum FeatureColumn {
         /// Implicit bin value for all omitted rows.
         most_freq_bin: u8,
     },
-    /// Sparse 16-bit storage (`num_bins <= 65535`), omitting `most_freq_bin`
-    /// (also serves `num_bins > 256` columns in Stage 1A prior to M4 `DenseU16`).
+    /// Sparse 16-bit storage (`num_bins <= 65535`), omitting `most_freq_bin`.
     SparseU16 {
         /// Logical number of rows.
         num_rows: usize,
@@ -439,6 +565,24 @@ impl FeatureColumn {
     pub fn try_new_trivial(num_rows: usize) -> Result<Self> {
         let _ = validate_num_rows("FeatureColumn::try_new_trivial", num_rows)?;
         Ok(Self::Trivial { num_rows })
+    }
+
+    /// Constructs a validated 64-byte aligned 4-bit packed [`Self::DenseU4`] column.
+    ///
+    /// Enforces `1 <= num_rows <= u32::MAX`, `1 <= num_bins <= 16`,
+    /// `packed_bins.len() == num_rows.div_ceil(2)`, every active nibble `< num_bins`,
+    /// and zero unused high nibble when `num_rows` is odd.
+    pub fn try_new_dense_u4(
+        num_rows: usize,
+        packed_bins: AlignedVec<u8, 64>,
+        num_bins: u16,
+    ) -> Result<Self> {
+        const CTX: &str = "FeatureColumn::try_new_dense_u4";
+        validate_dense_u4_packed(CTX, num_rows, packed_bins.as_slice(), num_bins)?;
+        Ok(Self::DenseU4 {
+            num_rows,
+            packed_bins,
+        })
     }
 
     /// Constructs a validated 64-byte aligned [`Self::DenseU8`] column.
@@ -459,6 +603,13 @@ impl FeatureColumn {
             }
         }
         Ok(Self::DenseU8 { bins })
+    }
+
+    /// Constructs a validated 64-byte aligned [`Self::DenseU16`] column.
+    pub fn try_new_dense_u16(bins: AlignedVec<u16, 64>, num_bins: u16) -> Result<Self> {
+        const CTX: &str = "FeatureColumn::try_new_dense_u16";
+        validate_dense_u16_bins(CTX, bins.as_slice(), num_bins)?;
+        Ok(Self::DenseU16 { bins })
     }
 
     /// Constructs a validated 64-byte aligned [`Self::SparseU8`] column.
@@ -520,21 +671,42 @@ impl FeatureColumn {
     pub fn num_rows(&self) -> usize {
         match self {
             Self::Trivial { num_rows }
+            | Self::DenseU4 { num_rows, .. }
             | Self::SparseU8 { num_rows, .. }
             | Self::SparseU16 { num_rows, .. } => *num_rows,
             Self::DenseU8 { bins } => bins.len(),
+            Self::DenseU16 { bins } => bins.len(),
         }
     }
 
     /// Returns the number of explicitly stored bin entries (`0` for [`Self::Trivial`],
-    /// `num_rows` for [`Self::DenseU8`], and stored non-`most_freq_bin` count for sparse).
+    /// `num_rows` for dense variants, and stored non-`most_freq_bin` count for sparse).
     #[inline]
     pub fn nnz(&self) -> usize {
         match self {
             Self::Trivial { .. } => 0,
+            Self::DenseU4 { num_rows, .. } => *num_rows,
             Self::DenseU8 { bins } | Self::SparseU8 { bins, .. } => bins.len(),
-            Self::SparseU16 { bins, .. } => bins.len(),
+            Self::DenseU16 { bins } | Self::SparseU16 { bins, .. } => bins.len(),
         }
+    }
+
+    /// Returns `true` for [`Self::DenseU4`].
+    #[inline]
+    pub const fn is_dense_u4(&self) -> bool {
+        matches!(self, Self::DenseU4 { .. })
+    }
+
+    /// Returns `true` for [`Self::DenseU8`].
+    #[inline]
+    pub const fn is_dense_u8(&self) -> bool {
+        matches!(self, Self::DenseU8 { .. })
+    }
+
+    /// Returns `true` for [`Self::DenseU16`].
+    #[inline]
+    pub const fn is_dense_u16(&self) -> bool {
+        matches!(self, Self::DenseU16 { .. })
     }
 
     /// Returns `true` for [`Self::SparseU8`] and [`Self::SparseU16`].
@@ -565,10 +737,41 @@ impl FeatureColumn {
                 }
                 Ok(0)
             }
+            Self::DenseU4 {
+                num_rows,
+                packed_bins,
+            } => {
+                if row >= *num_rows {
+                    return Err(ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!("row index {row} out of bounds for num_rows={num_rows}"),
+                    });
+                }
+                let &byte = packed_bins.get(row >> 1).ok_or_else(|| ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "corrupted DenseU4 column: byte index {} out of bounds for packed_bins len {}",
+                        row >> 1,
+                        packed_bins.len()
+                    ),
+                })?;
+                Ok(u16::from((byte >> ((row & 1) << 2)) & 0x0F))
+            }
             Self::DenseU8 { bins } => {
                 bins.get(row)
                     .copied()
                     .map(u16::from)
+                    .ok_or_else(|| ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!(
+                            "row index {row} out of bounds for num_rows={}",
+                            bins.len()
+                        ),
+                    })
+            }
+            Self::DenseU16 { bins } => {
+                bins.get(row)
+                    .copied()
                     .ok_or_else(|| ArborError::InvalidData {
                         context: CTX,
                         reason: format!(
@@ -612,7 +815,11 @@ impl FeatureColumn {
     pub fn memory_bytes(&self) -> usize {
         match self {
             Self::Trivial { .. } => 0,
+            Self::DenseU4 { packed_bins, .. } => {
+                packed_bins.capacity() * core::mem::size_of::<u8>()
+            }
             Self::DenseU8 { bins } => bins.capacity() * core::mem::size_of::<u8>(),
+            Self::DenseU16 { bins } => bins.capacity() * core::mem::size_of::<u16>(),
             Self::SparseU8 {
                 row_indices, bins, ..
             } => {
@@ -634,7 +841,9 @@ impl FeatureColumn {
     pub fn payload_bytes(&self) -> usize {
         match self {
             Self::Trivial { .. } => 0,
+            Self::DenseU4 { packed_bins, .. } => packed_bins.len() * core::mem::size_of::<u8>(),
             Self::DenseU8 { bins } => bins.len() * core::mem::size_of::<u8>(),
+            Self::DenseU16 { bins } => bins.len() * core::mem::size_of::<u16>(),
             Self::SparseU8 {
                 row_indices, bins, ..
             } => {
@@ -650,9 +859,18 @@ impl FeatureColumn {
         }
     }
 
+    /// Returns active column payload storage bytes (`0` for [`Self::Trivial`],
+    /// `num_rows.div_ceil(2)` for [`Self::DenseU4`], `num_rows` for [`Self::DenseU8`],
+    /// `2 * num_rows` for [`Self::DenseU16`], and exact non-default index+bin bytes for sparse).
+    #[inline]
+    pub fn storage_bytes(&self) -> usize {
+        self.payload_bytes()
+    }
+
     /// Borrows this column as a zero-copy [`PartitionColumn`] using the storage layout's maximum
-    /// bin capacity (`1` for [`Self::Trivial`], `256` for [`Self::DenseU8`]/[`Self::SparseU8`],
-    /// and `u16::MAX` for [`Self::SparseU16`]).
+    /// bin capacity (`1` for [`Self::Trivial`], `16` for [`Self::DenseU4`], `256` for
+    /// [`Self::DenseU8`]/[`Self::SparseU8`], and `u16::MAX` for
+    /// [`Self::DenseU16`]/[`Self::SparseU16`]).
     ///
     /// To enforce exact per-feature `num_bins` validation against [`FeatureColumnMeta::num_bins`],
     /// use [`Self::as_partition_column_with_bins`] or
@@ -663,9 +881,21 @@ impl FeatureColumn {
             Self::Trivial { num_rows } => PartitionColumn::Trivial {
                 num_rows: *num_rows,
             },
+            Self::DenseU4 {
+                num_rows,
+                packed_bins,
+            } => PartitionColumn::DenseU4 {
+                num_rows: *num_rows,
+                packed_bins: packed_bins.as_slice(),
+                num_bins: MAX_U4_BINS,
+            },
             Self::DenseU8 { bins } => PartitionColumn::DenseU8 {
                 bins: bins.as_slice(),
                 num_bins: MAX_U8_BINS,
+            },
+            Self::DenseU16 { bins } => PartitionColumn::DenseU16 {
+                bins: bins.as_slice(),
+                num_bins: u16::MAX,
             },
             Self::SparseU8 {
                 num_rows,
@@ -710,9 +940,35 @@ impl FeatureColumn {
                     num_rows: *num_rows,
                 })
             }
+            Self::DenseU4 {
+                num_rows,
+                packed_bins,
+            } => {
+                validate_u4_num_bins(CTX, num_bins)?;
+                let expected_bytes = num_rows.div_ceil(2);
+                if packed_bins.len() != expected_bytes {
+                    return Err(ArborError::ShapeMismatch {
+                        context: CTX,
+                        expected: expected_bytes,
+                        actual: packed_bins.len(),
+                    });
+                }
+                Ok(PartitionColumn::DenseU4 {
+                    num_rows: *num_rows,
+                    packed_bins: packed_bins.as_slice(),
+                    num_bins,
+                })
+            }
             Self::DenseU8 { bins } => {
                 validate_u8_num_bins(CTX, num_bins)?;
                 Ok(PartitionColumn::DenseU8 {
+                    bins: bins.as_slice(),
+                    num_bins,
+                })
+            }
+            Self::DenseU16 { bins } => {
+                validate_u16_num_bins(CTX, num_bins)?;
+                Ok(PartitionColumn::DenseU16 {
                     bins: bins.as_slice(),
                     num_bins,
                 })
@@ -797,6 +1053,10 @@ impl FeatureColumn {
                 }
                 Ok(())
             }
+            Self::DenseU4 {
+                num_rows,
+                packed_bins,
+            } => validate_dense_u4_packed(CTX, *num_rows, packed_bins.as_slice(), meta.num_bins),
             Self::DenseU8 { bins } => {
                 validate_u8_num_bins(CTX, meta.num_bins)?;
                 if meta.num_bins < MAX_U8_BINS {
@@ -814,6 +1074,7 @@ impl FeatureColumn {
                 }
                 Ok(())
             }
+            Self::DenseU16 { bins } => validate_dense_u16_bins(CTX, bins.as_slice(), meta.num_bins),
             Self::SparseU8 {
                 row_indices,
                 bins,
@@ -871,8 +1132,14 @@ impl FeatureColumn {
 #[derive(Debug)]
 enum WriterStorage {
     Trivial,
+    DenseU4 {
+        packed_bins: AlignedVec<u8, 64>,
+    },
     DenseU8 {
         bins: AlignedVec<u8, 64>,
+    },
+    DenseU16 {
+        bins: AlignedVec<u16, 64>,
     },
     SparseU8 {
         row_indices: AlignedVec<u32, 64>,
@@ -887,7 +1154,8 @@ enum WriterStorage {
 }
 
 /// Streaming chunk builder that selects and populates the optimal 64-byte aligned
-/// [`FeatureColumn`] layout (`Trivial`, `DenseU8`, `SparseU8`, or `SparseU16`) for a feature.
+/// [`FeatureColumn`] layout (`Trivial`, `DenseU4`, `DenseU8`, `DenseU16`, `SparseU8`, or
+/// `SparseU16`) for a feature.
 ///
 /// `ColumnChunkWriter` is `Send + Sync`, enabling disjoint per-column parallel quantization
 /// without locks or `unsafe` code.
@@ -901,13 +1169,16 @@ pub struct ColumnChunkWriter {
 impl ColumnChunkWriter {
     /// Initializes a chunk writer for `num_rows` rows using `meta` and `sparse_threshold`.
     ///
-    /// Layout selection rules:
-    /// 1. `meta.is_trivial` -> `Trivial` (0 backing bytes).
-    /// 2. `meta.num_bins > 256` -> `SparseU16` (omitting `most_freq_bin`).
-    /// 3. `meta.sparse_rate >= sparse_threshold` -> `SparseU8` (omitting `most_freq_bin`).
-    /// 4. Otherwise -> `DenseU8` pre-allocated once to `AlignedVec::<u8, 64>::try_zeroed(num_rows)`
-    ///    and pre-filled with `meta.most_freq_bin` when non-zero so unwritten rows match sparse
-    ///    default semantics polymorphically.
+    /// 6-tier layout selection hierarchy:
+    /// 1. `meta.is_trivial` (`num_bins == 1`) -> `Trivial` (0 backing bytes).
+    /// 2. `meta.sparse_rate >= sparse_threshold && meta.num_bins <= 256` -> `SparseU8`.
+    /// 3. `meta.sparse_rate >= sparse_threshold && meta.num_bins > 256` -> `SparseU16`.
+    /// 4. `meta.num_bins <= 16` -> `DenseU4` (`0.5` bytes/row, pre-filled with `meta.most_freq_bin`
+    ///    while preserving zero unused high nibble on odd `num_rows`).
+    /// 5. `17 <= meta.num_bins <= 256` -> `DenseU8` (`1.0` byte/row, pre-filled with
+    ///    `meta.most_freq_bin`).
+    /// 6. `meta.num_bins > 256` -> `DenseU16` (`2.0` bytes/row, pre-filled with
+    ///    `meta.most_freq_bin`).
     pub fn try_new_for_meta(
         num_rows: usize,
         meta: &FeatureColumnMeta,
@@ -929,24 +1200,41 @@ impl ColumnChunkWriter {
 
         let storage = if meta.is_trivial {
             WriterStorage::Trivial
-        } else if meta.num_bins > MAX_U8_BINS {
-            WriterStorage::SparseU16 {
-                row_indices: AlignedVec::try_with_capacity(est_nnz)?,
-                bins: AlignedVec::try_with_capacity(est_nnz)?,
-                most_freq_bin: meta.most_freq_bin,
-            }
-        } else if meta.sparse_rate >= sparse_threshold {
+        } else if meta.sparse_rate >= sparse_threshold && meta.num_bins <= MAX_U8_BINS {
             WriterStorage::SparseU8 {
                 row_indices: AlignedVec::try_with_capacity(est_nnz)?,
                 bins: AlignedVec::try_with_capacity(est_nnz)?,
                 most_freq_bin: meta.most_freq_bin as u8,
             }
-        } else {
+        } else if meta.sparse_rate >= sparse_threshold {
+            WriterStorage::SparseU16 {
+                row_indices: AlignedVec::try_with_capacity(est_nnz)?,
+                bins: AlignedVec::try_with_capacity(est_nnz)?,
+                most_freq_bin: meta.most_freq_bin,
+            }
+        } else if meta.num_bins <= MAX_U4_BINS {
+            let mut packed_bins = AlignedVec::try_zeroed(num_rows.div_ceil(2))?;
+            if meta.most_freq_bin != 0 {
+                let mfb = meta.most_freq_bin as u8;
+                let fill = mfb | (mfb << 4);
+                packed_bins.as_mut_slice().fill(fill);
+                if (num_rows & 1) == 1 {
+                    packed_bins[num_rows >> 1] = mfb;
+                }
+            }
+            WriterStorage::DenseU4 { packed_bins }
+        } else if meta.num_bins <= MAX_U8_BINS {
             let mut bins = AlignedVec::try_zeroed(num_rows)?;
             if meta.most_freq_bin != 0 {
                 bins.as_mut_slice().fill(meta.most_freq_bin as u8);
             }
             WriterStorage::DenseU8 { bins }
+        } else {
+            let mut bins = AlignedVec::try_zeroed(num_rows)?;
+            if meta.most_freq_bin != 0 {
+                bins.as_mut_slice().fill(meta.most_freq_bin);
+            }
+            WriterStorage::DenseU16 { bins }
         };
 
         Ok(Self {
@@ -974,10 +1262,22 @@ impl ColumnChunkWriter {
         matches!(self.storage, WriterStorage::Trivial)
     }
 
+    /// Returns `true` if this writer builds a [`FeatureColumn::DenseU4`] column.
+    #[inline]
+    pub const fn is_dense_u4(&self) -> bool {
+        matches!(self.storage, WriterStorage::DenseU4 { .. })
+    }
+
     /// Returns `true` if this writer builds a [`FeatureColumn::DenseU8`] column.
     #[inline]
     pub const fn is_dense_u8(&self) -> bool {
         matches!(self.storage, WriterStorage::DenseU8 { .. })
+    }
+
+    /// Returns `true` if this writer builds a [`FeatureColumn::DenseU16`] column.
+    #[inline]
+    pub const fn is_dense_u16(&self) -> bool {
+        matches!(self.storage, WriterStorage::DenseU16 { .. })
     }
 
     /// Returns `true` if this writer builds a [`FeatureColumn::SparseU8`] or
@@ -990,10 +1290,150 @@ impl ColumnChunkWriter {
         )
     }
 
+    /// Borrows a mutable packed byte slice covering rows `[row_offset .. row_offset + len)` when
+    /// backed by `DenseU4`.
+    ///
+    /// Requires `row_offset` to be even so no byte is shared with row `row_offset - 1`. Returns
+    /// `Ok(None)` for non-`DenseU4` writers.
+    pub fn dense_u4_packed_slice_mut(
+        &mut self,
+        row_offset: usize,
+        len: usize,
+    ) -> Result<Option<&mut [u8]>> {
+        const CTX: &str = "ColumnChunkWriter::dense_u4_packed_slice_mut";
+        let end = row_offset
+            .checked_add(len)
+            .ok_or_else(|| ArborError::InvalidData {
+                context: CTX,
+                reason: format!("row_offset ({row_offset}) + len ({len}) overflows usize"),
+            })?;
+        if end > self.num_rows {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "row range {row_offset}..{end} out of bounds for num_rows={}",
+                    self.num_rows
+                ),
+            });
+        }
+        if (row_offset & 1) != 0 {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!("DenseU4 packed slice requires even row_offset, got {row_offset}"),
+            });
+        }
+        match &mut self.storage {
+            WriterStorage::DenseU4 { packed_bins } => {
+                let byte_start = row_offset >> 1;
+                let byte_end = end.div_ceil(2);
+                Ok(Some(&mut packed_bins.as_mut_slice()[byte_start..byte_end]))
+            }
+            WriterStorage::Trivial
+            | WriterStorage::DenseU8 { .. }
+            | WriterStorage::DenseU16 { .. }
+            | WriterStorage::SparseU8 { .. }
+            | WriterStorage::SparseU16 { .. } => Ok(None),
+        }
+    }
+
+    /// Borrows the full packed byte buffer when backed by `DenseU4`.
+    #[inline]
+    pub(crate) fn dense_u4_packed_bytes_mut(&mut self) -> Option<&mut [u8]> {
+        match &mut self.storage {
+            WriterStorage::DenseU4 { packed_bins } => Some(packed_bins.as_mut_slice()),
+            _ => None,
+        }
+    }
+
+    /// Writes a single nibble into a `DenseU4` writer while preserving the sibling nibble.
+    #[inline]
+    pub(crate) fn set_dense_u4_row(&mut self, row: usize, bin: u8) -> Result<()> {
+        const CTX: &str = "ColumnChunkWriter::set_dense_u4_row";
+        if row >= self.num_rows {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "row index {row} out of bounds for num_rows={}",
+                    self.num_rows
+                ),
+            });
+        }
+        if u16::from(bin) >= self.meta.num_bins {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "bin value {bin} at row {row} out of bounds for num_bins={}",
+                    self.meta.num_bins
+                ),
+            });
+        }
+        if let WriterStorage::DenseU4 { packed_bins } = &mut self.storage {
+            set_packed_u4_nibble(packed_bins.as_mut_slice(), row, bin);
+        }
+        Ok(())
+    }
+
+    /// Fills rows `[row_offset .. row_offset + len)` of a `DenseU4` writer with `bin`,
+    /// preserving adjacent nibbles outside the target range (including the odd-tail `0` invariant).
+    pub(crate) fn fill_dense_u4_range(
+        &mut self,
+        row_offset: usize,
+        len: usize,
+        bin: u8,
+    ) -> Result<()> {
+        const CTX: &str = "ColumnChunkWriter::fill_dense_u4_range";
+        let end = row_offset
+            .checked_add(len)
+            .ok_or_else(|| ArborError::InvalidData {
+                context: CTX,
+                reason: format!("row_offset ({row_offset}) + len ({len}) overflows usize"),
+            })?;
+        if end > self.num_rows {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "row range {row_offset}..{end} out of bounds for num_rows={}",
+                    self.num_rows
+                ),
+            });
+        }
+        if u16::from(bin) >= self.meta.num_bins {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "bin value {bin} out of bounds for num_bins={}",
+                    self.meta.num_bins
+                ),
+            });
+        }
+        let WriterStorage::DenseU4 { packed_bins } = &mut self.storage else {
+            return Ok(());
+        };
+        if len == 0 {
+            return Ok(());
+        }
+        let dst = packed_bins.as_mut_slice();
+        let mut cur = row_offset;
+        if (cur & 1) == 1 {
+            set_packed_u4_nibble(dst, cur, bin);
+            cur += 1;
+        }
+        let even_end = end & !1;
+        if cur < even_end {
+            let fill = (bin & 0x0F) | ((bin & 0x0F) << 4);
+            dst[cur >> 1..even_end >> 1].fill(fill);
+            cur = even_end;
+        }
+        if cur < end {
+            set_packed_u4_nibble(dst, cur, bin);
+        }
+        Ok(())
+    }
+
     /// Borrows a mutable slice over rows `[row_offset .. row_offset + len)` when backed by
     /// `DenseU8`, enabling zero-buffer in-place quantization or `fill(default_bin)` + scatter.
     ///
-    /// Returns `Ok(None)` for `Trivial`, `SparseU8`, and `SparseU16` writers.
+    /// Returns `Ok(None)` for non-`DenseU8` writers.
     pub fn dense_u8_slice_mut(
         &mut self,
         row_offset: usize,
@@ -1018,6 +1458,43 @@ impl ColumnChunkWriter {
         match &mut self.storage {
             WriterStorage::DenseU8 { bins } => Ok(Some(&mut bins.as_mut_slice()[row_offset..end])),
             WriterStorage::Trivial
+            | WriterStorage::DenseU4 { .. }
+            | WriterStorage::DenseU16 { .. }
+            | WriterStorage::SparseU8 { .. }
+            | WriterStorage::SparseU16 { .. } => Ok(None),
+        }
+    }
+
+    /// Borrows a mutable slice over rows `[row_offset .. row_offset + len)` when backed by
+    /// `DenseU16`, enabling zero-buffer in-place quantization or `fill(default_bin)` + scatter.
+    ///
+    /// Returns `Ok(None)` for non-`DenseU16` writers.
+    pub fn dense_u16_slice_mut(
+        &mut self,
+        row_offset: usize,
+        len: usize,
+    ) -> Result<Option<&mut [u16]>> {
+        const CTX: &str = "ColumnChunkWriter::dense_u16_slice_mut";
+        let end = row_offset
+            .checked_add(len)
+            .ok_or_else(|| ArborError::InvalidData {
+                context: CTX,
+                reason: format!("row_offset ({row_offset}) + len ({len}) overflows usize"),
+            })?;
+        if end > self.num_rows {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "row range {row_offset}..{end} out of bounds for num_rows={}",
+                    self.num_rows
+                ),
+            });
+        }
+        match &mut self.storage {
+            WriterStorage::DenseU16 { bins } => Ok(Some(&mut bins.as_mut_slice()[row_offset..end])),
+            WriterStorage::Trivial
+            | WriterStorage::DenseU4 { .. }
+            | WriterStorage::DenseU8 { .. }
             | WriterStorage::SparseU8 { .. }
             | WriterStorage::SparseU16 { .. } => Ok(None),
         }
@@ -1063,11 +1540,36 @@ impl ColumnChunkWriter {
 
         match &mut self.storage {
             WriterStorage::Trivial => Ok(()),
+            WriterStorage::DenseU4 { packed_bins } => {
+                let dst = packed_bins.as_mut_slice();
+                let mut idx = 0usize;
+                let mut cur_row = row_offset;
+                if !bins.is_empty() && (cur_row & 1) == 1 {
+                    set_packed_u4_nibble(dst, cur_row, bins[0] as u8);
+                    idx = 1;
+                    cur_row += 1;
+                }
+                while idx + 1 < bins.len() {
+                    let lo = (bins[idx] as u8) & 0x0F;
+                    let hi = (bins[idx + 1] as u8) & 0x0F;
+                    dst[cur_row >> 1] = lo | (hi << 4);
+                    idx += 2;
+                    cur_row += 2;
+                }
+                if idx < bins.len() {
+                    set_packed_u4_nibble(dst, cur_row, bins[idx] as u8);
+                }
+                Ok(())
+            }
             WriterStorage::DenseU8 { bins: dst } => {
                 let slice = &mut dst.as_mut_slice()[row_offset..end];
                 for (slot, &bin) in slice.iter_mut().zip(bins.iter()) {
                     *slot = bin as u8;
                 }
+                Ok(())
+            }
+            WriterStorage::DenseU16 { bins: dst } => {
+                dst.as_mut_slice()[row_offset..end].copy_from_slice(bins);
                 Ok(())
             }
             WriterStorage::SparseU8 {
@@ -1125,8 +1627,16 @@ impl ColumnChunkWriter {
 
         match &mut self.storage {
             WriterStorage::Trivial => Ok(()),
+            WriterStorage::DenseU4 { packed_bins } => {
+                set_packed_u4_nibble(packed_bins.as_mut_slice(), row_usize, bin as u8);
+                Ok(())
+            }
             WriterStorage::DenseU8 { bins } => {
                 bins[row_usize] = bin as u8;
+                Ok(())
+            }
+            WriterStorage::DenseU16 { bins } => {
+                bins[row_usize] = bin;
                 Ok(())
             }
             WriterStorage::SparseU8 {
@@ -1169,9 +1679,22 @@ impl ColumnChunkWriter {
 
         match &mut self.storage {
             WriterStorage::Trivial => Ok(()),
+            WriterStorage::DenseU4 { packed_bins } => {
+                let dst = packed_bins.as_mut_slice();
+                for &(row, bin) in pairs {
+                    set_packed_u4_nibble(dst, row as usize, bin as u8);
+                }
+                Ok(())
+            }
             WriterStorage::DenseU8 { bins } => {
                 for &(row, bin) in pairs {
                     bins[row as usize] = bin as u8;
+                }
+                Ok(())
+            }
+            WriterStorage::DenseU16 { bins } => {
+                for &(row, bin) in pairs {
+                    bins[row as usize] = bin;
                 }
                 Ok(())
             }
@@ -1192,8 +1715,14 @@ impl ColumnChunkWriter {
     pub fn finish(self) -> Result<FeatureColumn> {
         match self.storage {
             WriterStorage::Trivial => FeatureColumn::try_new_trivial(self.num_rows),
+            WriterStorage::DenseU4 { packed_bins } => {
+                FeatureColumn::try_new_dense_u4(self.num_rows, packed_bins, self.meta.num_bins)
+            }
             WriterStorage::DenseU8 { bins } => {
                 FeatureColumn::try_new_dense_u8(bins, self.meta.num_bins)
+            }
+            WriterStorage::DenseU16 { bins } => {
+                FeatureColumn::try_new_dense_u16(bins, self.meta.num_bins)
             }
             WriterStorage::SparseU8 {
                 row_indices,
@@ -1574,7 +2103,7 @@ mod tests {
     }
 
     #[test]
-    fn column_chunk_writer_selects_storage_and_builds_all_four_variants() {
+    fn column_chunk_writer_selects_storage_and_builds_all_six_variants() {
         // 1. Trivial.
         let trivial_meta = FeatureColumnMeta {
             kind: FeatureKind::Numerical,
@@ -1588,15 +2117,18 @@ mod tests {
         };
         let mut w = ColumnChunkWriter::try_new_for_meta(100, &trivial_meta, 0.7).unwrap();
         assert!(w.is_trivial());
+        assert!(w.dense_u4_packed_slice_mut(0, 10).unwrap().is_none());
         assert!(w.dense_u8_slice_mut(0, 10).unwrap().is_none());
+        assert!(w.dense_u16_slice_mut(0, 10).unwrap().is_none());
         w.write_dense_slice(0, &[0, 0, 0]).unwrap();
         w.push_non_default(99, 0).unwrap();
         let col = w.finish().unwrap();
         assert_eq!(col, FeatureColumn::Trivial { num_rows: 100 });
         assert_eq!(col.memory_bytes(), 0);
+        assert_eq!(col.storage_bytes(), 0);
 
-        // 2. DenseU8 preserving direct canonical bins without most_freq_bin -> 0 shift!
-        let dense_meta = FeatureColumnMeta {
+        // 2. DenseU4 (`2..=16` bins, dense) preserving direct canonical bins without mfb -> 0 shift!
+        let dense_u4_meta = FeatureColumnMeta {
             kind: FeatureKind::Numerical,
             num_bins: 8,
             default_bin: 4,
@@ -1606,13 +2138,16 @@ mod tests {
             is_trivial: false,
             sparse_rate: 0.4,
         };
-        let mut w = ColumnChunkWriter::try_new_for_meta(6, &dense_meta, 0.7).unwrap();
-        assert!(w.is_dense_u8());
+        let mut w = ColumnChunkWriter::try_new_for_meta(6, &dense_u4_meta, 0.7).unwrap();
+        assert!(w.is_dense_u4());
         w.write_dense_slice(0, &[4, 0, 7]).unwrap();
         // Row 3 stays unwritten and inherits `most_freq_bin == 4` without manual pre-filling.
         w.push_non_default(4, 2).unwrap();
         w.extend_non_default(&[(5, 6)]).unwrap();
         let col = w.finish().unwrap();
+        assert!(col.is_dense_u4());
+        assert_eq!(col.storage_bytes(), 3);
+        assert_eq!(col.memory_bytes(), 3);
         assert_eq!(col.bin_at(0).unwrap(), 4);
         assert_eq!(col.bin_at(1).unwrap(), 0);
         assert_eq!(col.bin_at(2).unwrap(), 7);
@@ -1620,7 +2155,57 @@ mod tests {
         assert_eq!(col.bin_at(4).unwrap(), 2);
         assert_eq!(col.bin_at(5).unwrap(), 6);
 
-        // 3. SparseU8 via ultra-sparse streaming chunks (`most_freq_bin != 0`).
+        // 3. DenseU8 (`17..=256` bins, dense) preserving direct canonical bins.
+        let dense_u8_meta = FeatureColumnMeta {
+            kind: FeatureKind::Numerical,
+            num_bins: 32,
+            default_bin: 12,
+            most_freq_bin: 12,
+            missing_bin: Some(31),
+            has_missing: true,
+            is_trivial: false,
+            sparse_rate: 0.4,
+        };
+        let mut w = ColumnChunkWriter::try_new_for_meta(6, &dense_u8_meta, 0.7).unwrap();
+        assert!(w.is_dense_u8());
+        w.write_dense_slice(0, &[12, 0, 31]).unwrap();
+        w.push_non_default(4, 20).unwrap();
+        w.extend_non_default(&[(5, 19)]).unwrap();
+        let col = w.finish().unwrap();
+        assert!(col.is_dense_u8());
+        assert_eq!(col.storage_bytes(), 6);
+        assert_eq!(col.bin_at(0).unwrap(), 12);
+        assert_eq!(col.bin_at(1).unwrap(), 0);
+        assert_eq!(col.bin_at(2).unwrap(), 31);
+        assert_eq!(col.bin_at(3).unwrap(), 12);
+        assert_eq!(col.bin_at(4).unwrap(), 20);
+        assert_eq!(col.bin_at(5).unwrap(), 19);
+
+        // 4. DenseU16 (`num_bins > 256` and `sparse_rate < sparse_threshold`).
+        let dense_u16_meta = FeatureColumnMeta {
+            kind: FeatureKind::Categorical { cardinality: 1000 },
+            num_bins: 500,
+            default_bin: 10,
+            most_freq_bin: 10,
+            missing_bin: Some(499),
+            has_missing: true,
+            is_trivial: false,
+            sparse_rate: 0.25,
+        };
+        let mut w = ColumnChunkWriter::try_new_for_meta(8, &dense_u16_meta, 0.7).unwrap();
+        assert!(w.is_dense_u16());
+        w.write_dense_slice(0, &[10, 300, 10, 499]).unwrap();
+        w.push_non_default(6, 0).unwrap();
+        let col = w.finish().unwrap();
+        assert!(col.is_dense_u16());
+        assert_eq!(col.storage_bytes(), 16);
+        assert_eq!(col.bin_at(0).unwrap(), 10);
+        assert_eq!(col.bin_at(1).unwrap(), 300);
+        assert_eq!(col.bin_at(3).unwrap(), 499);
+        assert_eq!(col.bin_at(4).unwrap(), 10);
+        assert_eq!(col.bin_at(6).unwrap(), 0);
+
+        // 5. SparseU8 via ultra-sparse streaming chunks (`most_freq_bin != 0`).
         let sparse_u8_meta = FeatureColumnMeta {
             kind: FeatureKind::Numerical,
             num_bins: 16,
@@ -1645,7 +2230,7 @@ mod tests {
         assert_eq!(col.bin_at(42).unwrap(), 5);
         assert_eq!(col.bin_at(999_999).unwrap(), 15);
 
-        // 4. SparseU16 when num_bins > 256 (even with low sparse_rate).
+        // 6. SparseU16 when `num_bins > 256` and `sparse_rate >= sparse_threshold`.
         let sparse_u16_meta = FeatureColumnMeta {
             kind: FeatureKind::Categorical { cardinality: 1000 },
             num_bins: 500,
@@ -1654,7 +2239,7 @@ mod tests {
             missing_bin: Some(499),
             has_missing: true,
             is_trivial: false,
-            sparse_rate: 0.25,
+            sparse_rate: 0.75,
         };
         let mut w = ColumnChunkWriter::try_new_for_meta(8, &sparse_u16_meta, 0.7).unwrap();
         assert!(w.is_sparse());
@@ -1736,20 +2321,41 @@ mod tests {
         assert_eq!(empty_col.memory_bytes(), 0);
         assert_eq!(empty_col.bin_at(50).unwrap(), 0);
 
+        // DenseU4 finish() catches corrupted nibble written via dense_u4_packed_slice_mut.
+        let dense_u4_meta = sample_dense_meta(4, false);
+        let mut dw4 = ColumnChunkWriter::try_new_for_meta(5, &dense_u4_meta, 0.7).unwrap();
+        assert!(dw4.is_dense_u4());
+        assert!(matches!(
+            dw4.dense_u4_packed_slice_mut(1, 2),
+            Err(ArborError::InvalidData { .. })
+        ));
+        dw4.dense_u4_packed_slice_mut(0, 5).unwrap().unwrap()[1] = 0x04;
+        assert!(matches!(dw4.finish(), Err(ArborError::InvalidData { .. })));
+
         // DenseU8 finish() catches corrupted out-of-range bin written via dense_u8_slice_mut.
-        let dense_meta = sample_dense_meta(4, false);
-        let mut dw = ColumnChunkWriter::try_new_for_meta(4, &dense_meta, 0.7).unwrap();
+        let dense_u8_meta = sample_dense_meta(32, false);
+        let mut dw = ColumnChunkWriter::try_new_for_meta(4, &dense_u8_meta, 0.7).unwrap();
+        assert!(dw.is_dense_u8());
         assert!(matches!(
             dw.dense_u8_slice_mut(usize::MAX, 1),
             Err(ArborError::InvalidData { .. })
         ));
-        dw.dense_u8_slice_mut(0, 4).unwrap().unwrap()[2] = 4;
+        dw.dense_u8_slice_mut(0, 4).unwrap().unwrap()[2] = 32;
         assert!(matches!(dw.finish(), Err(ArborError::InvalidData { .. })));
+
+        // DenseU16 finish() catches corrupted out-of-range bin written via dense_u16_slice_mut.
+        let dense_u16_meta = sample_dense_meta(300, false);
+        let mut dw16 = ColumnChunkWriter::try_new_for_meta(4, &dense_u16_meta, 0.7).unwrap();
+        assert!(dw16.is_dense_u16());
+        dw16.dense_u16_slice_mut(0, 4).unwrap().unwrap()[3] = 300;
+        assert!(matches!(dw16.finish(), Err(ArborError::InvalidData { .. })));
     }
 
     #[test]
     fn column_chunk_writers_support_safe_parallel_disjoint_column_writes() {
-        let dense_meta = sample_dense_meta(16, false);
+        let dense_u4_meta = sample_dense_meta(16, false);
+        let dense_u8_meta = sample_dense_meta(32, false);
+        let dense_u16_meta = sample_dense_meta(300, false);
         let sparse_meta = FeatureColumnMeta {
             kind: FeatureKind::Numerical,
             num_bins: 16,
@@ -1761,42 +2367,75 @@ mod tests {
             sparse_rate: 0.9,
         };
         let mut writers = vec![
-            ColumnChunkWriter::try_new_for_meta(32, &dense_meta, 0.7).unwrap(),
+            ColumnChunkWriter::try_new_for_meta(32, &dense_u4_meta, 0.7).unwrap(),
+            ColumnChunkWriter::try_new_for_meta(32, &dense_u8_meta, 0.7).unwrap(),
+            ColumnChunkWriter::try_new_for_meta(32, &dense_u16_meta, 0.7).unwrap(),
             ColumnChunkWriter::try_new_for_meta(32, &sparse_meta, 0.7).unwrap(),
         ];
 
-        let (left, right) = writers.split_at_mut(1);
+        let (w0, rest) = writers.split_at_mut(1);
+        let (w1, rest) = rest.split_at_mut(1);
+        let (w2, w3) = rest.split_at_mut(1);
         std::thread::scope(|s| {
             s.spawn(|| {
-                let dst = left[0].dense_u8_slice_mut(0, 32).unwrap().unwrap();
-                for (i, slot) in dst.iter_mut().enumerate() {
-                    *slot = (i % 16) as u8;
+                let dst = w0[0].dense_u4_packed_slice_mut(0, 32).unwrap().unwrap();
+                for (pair, slot) in dst.iter_mut().enumerate() {
+                    let lo = ((pair * 2) % 16) as u8;
+                    let hi = ((pair * 2 + 1) % 16) as u8;
+                    *slot = lo | (hi << 4);
                 }
             });
             s.spawn(|| {
-                right[0]
+                let dst = w1[0].dense_u8_slice_mut(0, 32).unwrap().unwrap();
+                for (i, slot) in dst.iter_mut().enumerate() {
+                    *slot = (i % 32) as u8;
+                }
+            });
+            s.spawn(|| {
+                let dst = w2[0].dense_u16_slice_mut(0, 32).unwrap().unwrap();
+                for (i, slot) in dst.iter_mut().enumerate() {
+                    *slot = (i * 9) as u16;
+                }
+            });
+            s.spawn(|| {
+                w3[0]
                     .extend_non_default(&[(0, 1), (15, 2), (31, 15)])
                     .unwrap();
             });
         });
 
         let cols: Vec<FeatureColumn> = writers.into_iter().map(|w| w.finish().unwrap()).collect();
+        assert!(cols[0].is_dense_u4());
         assert_eq!(cols[0].bin_at(17).unwrap(), 1);
-        assert_eq!(cols[1].nnz(), 2);
-        assert_eq!(cols[1].bin_at(0).unwrap(), 1);
-        assert_eq!(cols[1].bin_at(15).unwrap(), 2);
-        assert_eq!(cols[1].bin_at(31).unwrap(), 15);
+        assert!(cols[1].is_dense_u8());
+        assert_eq!(cols[1].bin_at(17).unwrap(), 17);
+        assert!(cols[2].is_dense_u16());
+        assert_eq!(cols[2].bin_at(31).unwrap(), 279);
+        assert_eq!(cols[3].nnz(), 2);
+        assert_eq!(cols[3].bin_at(0).unwrap(), 1);
+        assert_eq!(cols[3].bin_at(15).unwrap(), 2);
+        assert_eq!(cols[3].bin_at(31).unwrap(), 15);
     }
 
     #[test]
     fn column_chunk_writer_push_and_extend_are_representation_independent_for_nonzero_mfb() {
-        let num_rows = 24;
-        let meta_u8 = FeatureColumnMeta {
+        let num_rows = 25; // odd row count exercises odd-tail zero high nibble on DenseU4 too!
+        let meta_u4 = FeatureColumnMeta {
             kind: FeatureKind::Numerical,
             num_bins: 16,
             default_bin: 4,
             most_freq_bin: 4,
             missing_bin: Some(15),
+            has_missing: true,
+            is_trivial: false,
+            sparse_rate: 0.75,
+        };
+        let meta_u8 = FeatureColumnMeta {
+            kind: FeatureKind::Numerical,
+            num_bins: 20,
+            default_bin: 4,
+            most_freq_bin: 4,
+            missing_bin: Some(19),
             has_missing: true,
             is_trivial: false,
             sparse_rate: 0.75,
@@ -1813,17 +2452,28 @@ mod tests {
         };
 
         let mut w_sparse_u8 =
-            ColumnChunkWriter::try_new_for_meta(num_rows, &meta_u8, 0.50).unwrap();
+            ColumnChunkWriter::try_new_for_meta(num_rows, &meta_u4, 0.50).unwrap();
+        let mut w_dense_u4 = ColumnChunkWriter::try_new_for_meta(num_rows, &meta_u4, 0.99).unwrap();
         let mut w_dense_u8 = ColumnChunkWriter::try_new_for_meta(num_rows, &meta_u8, 0.99).unwrap();
+        let mut w_dense_u16 =
+            ColumnChunkWriter::try_new_for_meta(num_rows, &meta_u16, 0.99).unwrap();
         let mut w_sparse_u16 =
             ColumnChunkWriter::try_new_for_meta(num_rows, &meta_u16, 0.50).unwrap();
 
         assert!(w_sparse_u8.is_sparse());
+        assert!(w_dense_u4.is_dense_u4());
         assert!(w_dense_u8.is_dense_u8());
+        assert!(w_dense_u16.is_dense_u16());
         assert!(w_sparse_u16.is_sparse());
 
-        // Identical polymorphic writes with ZERO manual `dense_u8_slice_mut` pre-filling.
-        for w in [&mut w_sparse_u8, &mut w_dense_u8, &mut w_sparse_u16] {
+        // Identical polymorphic writes with ZERO manual pre-filling.
+        for w in [
+            &mut w_sparse_u8,
+            &mut w_dense_u4,
+            &mut w_dense_u8,
+            &mut w_dense_u16,
+            &mut w_sparse_u16,
+        ] {
             w.push_non_default(0, 0).unwrap();
             w.push_non_default(3, 4).unwrap(); // explicit most_freq_bin
             w.push_non_default(7, 11).unwrap();
@@ -1832,33 +2482,195 @@ mod tests {
         }
 
         let col_sparse_u8 = w_sparse_u8.finish().unwrap();
+        let col_dense_u4 = w_dense_u4.finish().unwrap();
         let col_dense_u8 = w_dense_u8.finish().unwrap();
+        let col_dense_u16 = w_dense_u16.finish().unwrap();
         let col_sparse_u16 = w_sparse_u16.finish().unwrap();
 
         assert!(matches!(col_sparse_u8, FeatureColumn::SparseU8 { .. }));
+        assert!(matches!(col_dense_u4, FeatureColumn::DenseU4 { .. }));
         assert!(matches!(col_dense_u8, FeatureColumn::DenseU8 { .. }));
+        assert!(matches!(col_dense_u16, FeatureColumn::DenseU16 { .. }));
         assert!(matches!(col_sparse_u16, FeatureColumn::SparseU16 { .. }));
+        assert_eq!(col_dense_u4.storage_bytes(), num_rows.div_ceil(2));
+        assert_eq!(col_dense_u16.storage_bytes(), num_rows * 2);
         assert_eq!(col_sparse_u8.nnz(), 5);
         assert_eq!(col_sparse_u16.nnz(), 5);
 
         for row in 0..num_rows {
             let b_su8 = col_sparse_u8.bin_at(row).unwrap();
+            let b_du4 = col_dense_u4.bin_at(row).unwrap();
             let b_du8 = col_dense_u8.bin_at(row).unwrap();
+            let b_du16 = col_dense_u16.bin_at(row).unwrap();
             let b_su16 = col_sparse_u16.bin_at(row).unwrap();
+            assert_eq!(b_du4, b_su8, "DenseU4 mismatch at row {row}");
             assert_eq!(b_du8, b_su8, "DenseU8 mismatch at row {row}");
+            assert_eq!(b_du16, b_su8, "DenseU16 mismatch at row {row}");
             assert_eq!(b_su16, b_su8, "SparseU16 mismatch at row {row}");
         }
-        // Unwritten rows all carry `most_freq_bin == 4`.
-        for unwritten in [1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 15, 22] {
+        // Unwritten rows (including odd tail row 24!) all carry `most_freq_bin == 4`.
+        for unwritten in [1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 15, 22, 24] {
+            assert_eq!(col_dense_u4.bin_at(unwritten).unwrap(), 4);
             assert_eq!(col_dense_u8.bin_at(unwritten).unwrap(), 4);
+            assert_eq!(col_dense_u16.bin_at(unwritten).unwrap(), 4);
         }
+    }
+
+    #[test]
+    fn m4_t01_dense_u4_and_dense_u16_validation_odd_even_tails_and_layout_selection() {
+        // 1. DenseU4 even & odd row counts, `most_freq_bin > 0` with `num_bins == 16` stays DenseU4
+        //    with exact `0.5 B/row` (zero leaked aux buffer) and odd-tail high nibble == 0.
+        for &n in &[1usize, 2, 3, 15, 16, 17, 127, 128, 129] {
+            let meta16 = FeatureColumnMeta {
+                kind: FeatureKind::Numerical,
+                num_bins: 16,
+                default_bin: 7,
+                most_freq_bin: 7,
+                missing_bin: Some(15),
+                has_missing: true,
+                is_trivial: false,
+                sparse_rate: 0.35,
+            };
+            let mut w = ColumnChunkWriter::try_new_for_meta(n, &meta16, 0.7).unwrap();
+            assert!(w.is_dense_u4(), "num_bins=16 mfb=7 must select DenseU4");
+            let vals: Vec<u16> = (0..n).map(|r| ((r * 5 + 3) % 16) as u16).collect();
+            // Write across an odd interior split when n > 1.
+            let mid = n / 2;
+            w.write_dense_slice(0, &vals[..mid]).unwrap();
+            w.write_dense_slice(mid, &vals[mid..]).unwrap();
+            let col = w.finish().unwrap();
+            assert!(col.is_dense_u4());
+            assert_eq!(col.num_rows(), n);
+            assert_eq!(col.nnz(), n);
+            assert_eq!(col.storage_bytes(), n.div_ceil(2));
+            assert_eq!(col.memory_bytes(), n.div_ceil(2));
+            if let FeatureColumn::DenseU4 { packed_bins, .. } = &col {
+                assert!(packed_bins.as_ptr().addr().is_multiple_of(64));
+                if n % 2 == 1 {
+                    assert_eq!(
+                        packed_bins[n / 2] >> 4,
+                        0,
+                        "odd-tail high nibble must be 0 for n={n}"
+                    );
+                }
+            } else {
+                panic!("expected DenseU4");
+            }
+            for (r, &expected) in vals.iter().enumerate() {
+                assert_eq!(col.bin_at(r).unwrap(), expected, "n={n}, row={r}");
+            }
+            assert!(matches!(col.bin_at(n), Err(ArborError::InvalidData { .. })));
+            assert!(col.validate_against_meta(n, &meta16).is_ok());
+        }
+
+        // 2. Boundary layout transitions: 16 -> DenseU4, 17 -> DenseU8, 257 & 1024 dense -> DenseU16
+        //    vs sparse -> SparseU16.
+        let m17 = sample_dense_meta(17, false);
+        assert!(
+            ColumnChunkWriter::try_new_for_meta(64, &m17, 0.7)
+                .unwrap()
+                .is_dense_u8()
+        );
+        for &nb in &[257u16, 1024] {
+            let dense_m = sample_dense_meta(nb, false);
+            let mut dw = ColumnChunkWriter::try_new_for_meta(65, &dense_m, 0.7).unwrap();
+            assert!(dw.is_dense_u16());
+            let vals: Vec<u16> = (0..65)
+                .map(|r| ((r * 31) % usize::from(nb)) as u16)
+                .collect();
+            dw.write_dense_slice(0, &vals).unwrap();
+            let col = dw.finish().unwrap();
+            assert!(col.is_dense_u16());
+            assert_eq!(col.storage_bytes(), 65 * 2);
+            assert_eq!(col.memory_bytes(), 65 * 2);
+            for (r, &expected) in vals.iter().enumerate() {
+                assert_eq!(col.bin_at(r).unwrap(), expected);
+            }
+            if let FeatureColumn::DenseU16 { bins } = &col {
+                assert!(bins.as_ptr().addr().is_multiple_of(64));
+            }
+
+            let mut sparse_m = dense_m;
+            sparse_m.sparse_rate = 0.70;
+            let sw = ColumnChunkWriter::try_new_for_meta(65, &sparse_m, 0.7).unwrap();
+            assert!(sw.is_sparse());
+            assert!(matches!(
+                sw.finish().unwrap(),
+                FeatureColumn::SparseU16 { .. }
+            ));
+        }
+
+        // 3. Rejection of malformed DenseU4 & DenseU16 inputs.
+        // Nonzero odd-tail high nibble rejected.
+        let mut bad_tail = AlignedVec::<u8, 64>::try_zeroed(2).unwrap();
+        bad_tail[0] = 0x21;
+        bad_tail[1] = 0x10; // row 2 is 0, unused row 3 high nibble is 1!
+        assert!(matches!(
+            FeatureColumn::try_new_dense_u4(3, bad_tail, 16),
+            Err(ArborError::InvalidData { .. })
+        ));
+
+        // Nibble >= num_bins rejected (both low and high nibble, and odd last nibble).
+        let mut bad_lo = AlignedVec::<u8, 64>::try_zeroed(1).unwrap();
+        bad_lo[0] = 0x05;
+        assert!(matches!(
+            FeatureColumn::try_new_dense_u4(2, bad_lo, 5),
+            Err(ArborError::InvalidData { .. })
+        ));
+        let mut bad_hi = AlignedVec::<u8, 64>::try_zeroed(1).unwrap();
+        bad_hi[0] = 0x50;
+        assert!(matches!(
+            FeatureColumn::try_new_dense_u4(2, bad_hi, 5),
+            Err(ArborError::InvalidData { .. })
+        ));
+        let mut bad_odd_lo = AlignedVec::<u8, 64>::try_zeroed(2).unwrap();
+        bad_odd_lo[1] = 0x07;
+        assert!(matches!(
+            FeatureColumn::try_new_dense_u4(3, bad_odd_lo, 7),
+            Err(ArborError::InvalidData { .. })
+        ));
+
+        // Wrong packed_bins length -> ShapeMismatch; invalid num_bins -> InvalidData.
+        let ok_buf = AlignedVec::<u8, 64>::try_zeroed(2).unwrap();
+        assert!(matches!(
+            FeatureColumn::try_new_dense_u4(5, ok_buf.clone(), 16),
+            Err(ArborError::ShapeMismatch {
+                expected: 3,
+                actual: 2,
+                ..
+            })
+        ));
+        assert!(matches!(
+            FeatureColumn::try_new_dense_u4(4, ok_buf.clone(), 0),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            FeatureColumn::try_new_dense_u4(4, ok_buf, 17),
+            Err(ArborError::InvalidData { .. })
+        ));
+
+        // DenseU16 rejects bin >= num_bins (including u16::MAX when num_bins == u16::MAX!).
+        let mut bad_u16 = AlignedVec::<u16, 64>::try_zeroed(4).unwrap();
+        bad_u16[2] = u16::MAX;
+        assert!(matches!(
+            FeatureColumn::try_new_dense_u16(bad_u16, u16::MAX),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            FeatureColumn::try_new_dense_u16(AlignedVec::try_zeroed(4).unwrap(), 0),
+            Err(ArborError::InvalidData { .. })
+        ));
     }
 
     #[test]
     fn feature_column_as_partition_column_bridges_all_layouts() {
         let trivial = FeatureColumn::try_new_trivial(8).unwrap();
+        let dense4 =
+            FeatureColumn::try_new_dense_u4(8, AlignedVec::try_zeroed(4).unwrap(), 12).unwrap();
         let dense =
             FeatureColumn::try_new_dense_u8(AlignedVec::try_zeroed(8).unwrap(), 12).unwrap();
+        let dense16 =
+            FeatureColumn::try_new_dense_u16(AlignedVec::try_zeroed(8).unwrap(), 300).unwrap();
 
         let mut ri8 = AlignedVec::new();
         ri8.try_push(2).unwrap();
@@ -1878,10 +2690,20 @@ mod tests {
         assert_eq!(pt.num_bins(), 1);
         assert!(pt.validate().is_ok());
 
+        let pd4 = dense4.as_partition_column();
+        assert_eq!(pd4.num_rows(), 8);
+        assert_eq!(pd4.num_bins(), 16);
+        assert!(pd4.validate().is_ok());
+
         let pd = dense.as_partition_column();
         assert_eq!(pd.num_rows(), 8);
         assert_eq!(pd.num_bins(), 256);
         assert!(pd.validate().is_ok());
+
+        let pd16 = dense16.as_partition_column();
+        assert_eq!(pd16.num_rows(), 8);
+        assert_eq!(pd16.num_bins(), u16::MAX);
+        assert!(pd16.validate().is_ok());
 
         let ps8 = sparse8.as_partition_column();
         assert_eq!(ps8.num_rows(), 8);
@@ -1903,11 +2725,30 @@ mod tests {
             Err(ArborError::InvalidData { .. })
         ));
         assert_eq!(
+            dense4.as_partition_column_with_bins(12).unwrap().num_bins(),
+            12
+        );
+        assert!(matches!(
+            dense4.as_partition_column_with_bins(17),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert_eq!(
             dense.as_partition_column_with_bins(12).unwrap().num_bins(),
             12
         );
         assert!(matches!(
             dense.as_partition_column_with_bins(257),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert_eq!(
+            dense16
+                .as_partition_column_with_bins(300)
+                .unwrap()
+                .num_bins(),
+            300
+        );
+        assert!(matches!(
+            dense16.as_partition_column_with_bins(0),
             Err(ArborError::InvalidData { .. })
         ));
         assert_eq!(

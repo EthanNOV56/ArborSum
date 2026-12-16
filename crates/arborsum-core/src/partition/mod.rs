@@ -208,6 +208,104 @@ impl SplitDecision<'_> {
     }
 }
 
+/// Window descriptor decoding one logical sub-feature inside an EFB `BundledColumn`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BundledSubFeatureWindow {
+    /// Total encoded bins in the parent bundle (`1 + sum(sub.num_bins - 1)`, `<= 65_535`).
+    pub total_bundle_bins: u16,
+    /// Inclusive starting encoded bin offset for this sub-feature (`>= 1`).
+    pub bin_offset: u16,
+    /// Logical bin count of this sub-feature (`>= 2`).
+    pub num_bins: u16,
+    /// Logical `most_freq_bin` omitted by bundle bin `0` (and by other sub-features' ranges).
+    pub most_freq_bin: u16,
+}
+
+impl BundledSubFeatureWindow {
+    /// Validates all structural invariants of this bundled sub-feature window against
+    /// `max_bundle_bins` (`256` for 8-bit bundles, `65_535` for 16-bit bundles).
+    pub fn validate(&self, max_bundle_bins: u16) -> Result<()> {
+        const CTX: &str = "BundledSubFeatureWindow::validate";
+        if max_bundle_bins < 2 {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!("max_bundle_bins must be >= 2, got {max_bundle_bins}"),
+            });
+        }
+        if self.num_bins < 2 {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!("sub-feature num_bins must be >= 2, got {}", self.num_bins),
+            });
+        }
+        if self.most_freq_bin >= self.num_bins {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "most_freq_bin ({}) out of bounds for num_bins={}",
+                    self.most_freq_bin, self.num_bins
+                ),
+            });
+        }
+        if self.bin_offset == 0 {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: "bin_offset must be >= 1 (encoded bin 0 is reserved for omitted mfb)"
+                    .to_string(),
+            });
+        }
+        if self.total_bundle_bins < 2 || self.total_bundle_bins > max_bundle_bins {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "total_bundle_bins ({}) must be in 2..={max_bundle_bins}",
+                    self.total_bundle_bins
+                ),
+            });
+        }
+        let span = usize::from(self.num_bins - 1);
+        let end = usize::from(self.bin_offset) + span;
+        if end > usize::from(self.total_bundle_bins) {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "sub-feature window [{}..{end}) exceeds total_bundle_bins={}",
+                    self.bin_offset, self.total_bundle_bins
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Branchless `O(1)` decode of bundle-encoded bin `eb` (`0..total_bundle_bins`) to this
+    /// sub-feature's canonical logical bin (`0..num_bins`).
+    #[inline]
+    pub const fn decode_bin(&self, eb: u16) -> u16 {
+        let span = self.num_bins.saturating_sub(1);
+        let rel = eb.wrapping_sub(self.bin_offset);
+        if rel < span {
+            rel + (rel >= self.most_freq_bin) as u16
+        } else {
+            self.most_freq_bin
+        }
+    }
+
+    /// Pre-folds `decision` over all `0..total_bundle_bins` (`<= 256`) into a 256-bit `[u64; 4]` LUT.
+    #[inline]
+    pub(crate) fn build_u8_lut(&self, decision: &SplitDecision<'_>) -> [u64; 4] {
+        let mut words = [0u64; 4];
+        let limit = usize::from(self.total_bundle_bins.min(256));
+        let mut eb = 0usize;
+        while eb < limit {
+            if decision.eval_bin(self.decode_bin(eb as u16)) {
+                words[eb >> 6] |= 1u64 << (eb & 63);
+            }
+            eb += 1;
+        }
+        words
+    }
+}
+
 /// Zero-copy borrowed column view partitioned by [`DataPartition`].
 #[derive(Clone, Copy, Debug)]
 pub enum PartitionColumn<'a> {
@@ -216,11 +314,27 @@ pub enum PartitionColumn<'a> {
         /// Logical number of rows.
         num_rows: usize,
     },
+    /// Dense 4-bit nibble-packed column (`packed_bins.len() == num_rows.div_ceil(2)`, `1..=16` bins).
+    DenseU4 {
+        /// Logical number of rows.
+        num_rows: usize,
+        /// Packed nibbles: even row `2k` in low nibble, odd row `2k + 1` in high nibble.
+        packed_bins: &'a [u8],
+        /// Total number of discrete bins (`1..=16`).
+        num_bins: u16,
+    },
     /// Dense 1-byte-per-row column (`bins.len() == num_rows`, `1 <= num_bins <= 256`).
     DenseU8 {
         /// Direct canonical bin indices `0..num_bins` of length `num_rows`.
         bins: &'a [u8],
         /// Total number of discrete bins (`1..=256`).
+        num_bins: u16,
+    },
+    /// Dense 2-byte-per-row column (`bins.len() == num_rows`, `1 <= num_bins <= 65_535`).
+    DenseU16 {
+        /// Direct canonical bin indices `0..num_bins` of length `num_rows`.
+        bins: &'a [u16],
+        /// Total number of discrete bins (`1..=65_535`).
         num_bins: u16,
     },
     /// Sparse 8-bit column omitting `most_freq_bin` (`row_indices` strictly ascending).
@@ -249,6 +363,42 @@ pub enum PartitionColumn<'a> {
         /// Implicit bin value for all omitted rows.
         most_freq_bin: u16,
     },
+    /// EFB dense 8-bit bundle decoded through `window`.
+    BundledDenseU8 {
+        /// Bundle-encoded bin values `0..window.total_bundle_bins` of length `num_rows`.
+        bins: &'a [u8],
+        /// Sub-feature decoding window.
+        window: BundledSubFeatureWindow,
+    },
+    /// EFB sparse 8-bit bundle omitting bundle bin `0`, decoded through `window`.
+    BundledSparseU8 {
+        /// Logical number of rows.
+        num_rows: usize,
+        /// Strictly ascending row indices `0..num_rows` where encoded bundle bin != `0`.
+        row_indices: &'a [u32],
+        /// Encoded bundle bins in `1..window.total_bundle_bins`, aligned 1:1 with `row_indices`.
+        bins: &'a [u8],
+        /// Sub-feature decoding window.
+        window: BundledSubFeatureWindow,
+    },
+    /// EFB dense 16-bit bundle decoded through `window`.
+    BundledDenseU16 {
+        /// Bundle-encoded bin values `0..window.total_bundle_bins` of length `num_rows`.
+        bins: &'a [u16],
+        /// Sub-feature decoding window.
+        window: BundledSubFeatureWindow,
+    },
+    /// EFB sparse 16-bit bundle omitting bundle bin `0`, decoded through `window`.
+    BundledSparseU16 {
+        /// Logical number of rows.
+        num_rows: usize,
+        /// Strictly ascending row indices `0..num_rows` where encoded bundle bin != `0`.
+        row_indices: &'a [u32],
+        /// Encoded bundle bins in `1..window.total_bundle_bins`, aligned 1:1 with `row_indices`.
+        bins: &'a [u16],
+        /// Sub-feature decoding window.
+        window: BundledSubFeatureWindow,
+    },
 }
 
 impl PartitionColumn<'_> {
@@ -257,20 +407,30 @@ impl PartitionColumn<'_> {
     pub const fn num_rows(&self) -> usize {
         match *self {
             Self::Trivial { num_rows }
+            | Self::DenseU4 { num_rows, .. }
             | Self::SparseU8 { num_rows, .. }
-            | Self::SparseU16 { num_rows, .. } => num_rows,
-            Self::DenseU8 { bins, .. } => bins.len(),
+            | Self::SparseU16 { num_rows, .. }
+            | Self::BundledSparseU8 { num_rows, .. }
+            | Self::BundledSparseU16 { num_rows, .. } => num_rows,
+            Self::DenseU8 { bins, .. } | Self::BundledDenseU8 { bins, .. } => bins.len(),
+            Self::DenseU16 { bins, .. } | Self::BundledDenseU16 { bins, .. } => bins.len(),
         }
     }
 
-    /// Total number of discrete bins represented by this column.
+    /// Total number of discrete logical bins represented by this column.
     #[inline]
     pub const fn num_bins(&self) -> u16 {
         match *self {
             Self::Trivial { .. } => 1,
-            Self::DenseU8 { num_bins, .. }
+            Self::DenseU4 { num_bins, .. }
+            | Self::DenseU8 { num_bins, .. }
+            | Self::DenseU16 { num_bins, .. }
             | Self::SparseU8 { num_bins, .. }
             | Self::SparseU16 { num_bins, .. } => num_bins,
+            Self::BundledDenseU8 { window, .. }
+            | Self::BundledSparseU8 { window, .. }
+            | Self::BundledDenseU16 { window, .. }
+            | Self::BundledSparseU16 { window, .. } => window.num_bins,
         }
     }
 
@@ -286,11 +446,50 @@ impl PartitionColumn<'_> {
 
         match *self {
             Self::Trivial { .. } => Ok(()),
+            Self::DenseU4 {
+                num_rows,
+                packed_bins,
+                num_bins,
+            } => {
+                if !(1..=16).contains(&num_bins) {
+                    return Err(ArborError::InvalidData {
+                        context: "PartitionColumn::DenseU4",
+                        reason: format!("num_bins must be in 1..=16, got {num_bins}"),
+                    });
+                }
+                let expected = num_rows.div_ceil(2);
+                if packed_bins.len() != expected {
+                    return Err(ArborError::ShapeMismatch {
+                        context: "PartitionColumn::DenseU4",
+                        expected,
+                        actual: packed_bins.len(),
+                    });
+                }
+                if (num_rows & 1) == 1 && (packed_bins[expected - 1] >> 4) != 0 {
+                    return Err(ArborError::InvalidData {
+                        context: "PartitionColumn::DenseU4",
+                        reason: format!(
+                            "odd-tail unused high nibble must be 0, got 0x{:02x}",
+                            packed_bins[expected - 1]
+                        ),
+                    });
+                }
+                Ok(())
+            }
             Self::DenseU8 { num_bins, .. } => {
                 if !(1..=256).contains(&num_bins) {
                     return Err(ArborError::InvalidData {
                         context: "PartitionColumn::DenseU8",
                         reason: format!("num_bins must be in 1..=256, got {num_bins}"),
+                    });
+                }
+                Ok(())
+            }
+            Self::DenseU16 { num_bins, .. } => {
+                if num_bins == 0 {
+                    return Err(ArborError::InvalidData {
+                        context: "PartitionColumn::DenseU16",
+                        reason: "num_bins must be >= 1".to_string(),
                     });
                 }
                 Ok(())
@@ -316,33 +515,12 @@ impl PartitionColumn<'_> {
                         ),
                     });
                 }
-                if row_indices.len() != bins.len() {
-                    return Err(ArborError::ShapeMismatch {
-                        context: "PartitionColumn::SparseU8",
-                        expected: row_indices.len(),
-                        actual: bins.len(),
-                    });
-                }
-                if row_indices.len() > num_rows {
-                    return Err(ArborError::InvalidData {
-                        context: "PartitionColumn::SparseU8",
-                        reason: format!(
-                            "sparse entry count {} exceeds num_rows={num_rows}",
-                            row_indices.len()
-                        ),
-                    });
-                }
-                if let Some(&last) = row_indices.last()
-                    && (last as usize) >= num_rows
-                {
-                    return Err(ArborError::InvalidData {
-                        context: "PartitionColumn::SparseU8",
-                        reason: format!(
-                            "sparse row index {last} out of bounds for num_rows={num_rows}"
-                        ),
-                    });
-                }
-                Ok(())
+                validate_sparse_header_view(
+                    "PartitionColumn::SparseU8",
+                    num_rows,
+                    row_indices,
+                    bins.len(),
+                )
             }
             Self::SparseU16 {
                 num_rows,
@@ -365,36 +543,79 @@ impl PartitionColumn<'_> {
                         ),
                     });
                 }
-                if row_indices.len() != bins.len() {
-                    return Err(ArborError::ShapeMismatch {
-                        context: "PartitionColumn::SparseU16",
-                        expected: row_indices.len(),
-                        actual: bins.len(),
-                    });
-                }
-                if row_indices.len() > num_rows {
-                    return Err(ArborError::InvalidData {
-                        context: "PartitionColumn::SparseU16",
-                        reason: format!(
-                            "sparse entry count {} exceeds num_rows={num_rows}",
-                            row_indices.len()
-                        ),
-                    });
-                }
-                if let Some(&last) = row_indices.last()
-                    && (last as usize) >= num_rows
-                {
-                    return Err(ArborError::InvalidData {
-                        context: "PartitionColumn::SparseU16",
-                        reason: format!(
-                            "sparse row index {last} out of bounds for num_rows={num_rows}"
-                        ),
-                    });
-                }
-                Ok(())
+                validate_sparse_header_view(
+                    "PartitionColumn::SparseU16",
+                    num_rows,
+                    row_indices,
+                    bins.len(),
+                )
+            }
+            Self::BundledDenseU8 { window, .. } => window.validate(256),
+            Self::BundledSparseU8 {
+                num_rows,
+                row_indices,
+                bins,
+                window,
+            } => {
+                window.validate(256)?;
+                validate_sparse_header_view(
+                    "PartitionColumn::BundledSparseU8",
+                    num_rows,
+                    row_indices,
+                    bins.len(),
+                )
+            }
+            Self::BundledDenseU16 { window, .. } => window.validate(u16::MAX),
+            Self::BundledSparseU16 {
+                num_rows,
+                row_indices,
+                bins,
+                window,
+            } => {
+                window.validate(u16::MAX)?;
+                validate_sparse_header_view(
+                    "PartitionColumn::BundledSparseU16",
+                    num_rows,
+                    row_indices,
+                    bins.len(),
+                )
             }
         }
     }
+}
+
+#[inline]
+fn validate_sparse_header_view(
+    context: &'static str,
+    num_rows: usize,
+    row_indices: &[u32],
+    bins_len: usize,
+) -> Result<()> {
+    if row_indices.len() != bins_len {
+        return Err(ArborError::ShapeMismatch {
+            context,
+            expected: row_indices.len(),
+            actual: bins_len,
+        });
+    }
+    if row_indices.len() > num_rows {
+        return Err(ArborError::InvalidData {
+            context,
+            reason: format!(
+                "sparse entry count {} exceeds num_rows={num_rows}",
+                row_indices.len()
+            ),
+        });
+    }
+    if let Some(&last) = row_indices.last()
+        && (last as usize) >= num_rows
+    {
+        return Err(ArborError::InvalidData {
+            context,
+            reason: format!("sparse row index {last} out of bounds for num_rows={num_rows}"),
+        });
+    }
+    Ok(())
 }
 
 /// Execution backend selector for sample partitioning kernels.
@@ -436,6 +657,57 @@ pub(crate) fn oob_index_error(rid: u32, num_rows: usize) -> ArborError {
     ArborError::InvalidData {
         context: "DataPartition",
         reason: format!("sample index {rid} out of bounds for num_rows={num_rows}"),
+    }
+}
+
+/// Zero-allocation atomic-packable evaluation error emitted inside parallel Pass-1 workers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PartitionEvalError {
+    OobIndex(u32),
+    InvalidBin { bin: u16, limit: u16 },
+    ZeroBundledSparseBin(u32),
+}
+
+impl PartitionEvalError {
+    pub(crate) const NO_ERROR_SENTINEL: u64 = u64::MAX;
+
+    #[inline]
+    pub(crate) const fn pack_u64(self) -> u64 {
+        match self {
+            Self::OobIndex(rid) => rid as u64,
+            Self::InvalidBin { bin, limit } => (1u64 << 62) | ((limit as u64) << 16) | (bin as u64),
+            Self::ZeroBundledSparseBin(rid) => (2u64 << 62) | (rid as u64),
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn unpack_u64(raw: u64) -> Self {
+        match raw >> 62 {
+            0 => Self::OobIndex(raw as u32),
+            1 => Self::InvalidBin {
+                bin: (raw & 0xFFFF) as u16,
+                limit: ((raw >> 16) & 0xFFFF) as u16,
+            },
+            _ => Self::ZeroBundledSparseBin(raw as u32),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn into_arbor_error(self, num_rows: usize) -> ArborError {
+        match self {
+            Self::OobIndex(rid) => oob_index_error(rid, num_rows),
+            Self::InvalidBin { bin, limit } => ArborError::InvalidData {
+                context: "DataPartition",
+                reason: format!("bin value {bin} out of bounds for num_bins={limit}"),
+            },
+            Self::ZeroBundledSparseBin(rid) => ArborError::InvalidData {
+                context: "DataPartition",
+                reason: format!(
+                    "bundled sparse entry at row {rid} explicitly stores omitted bundle bin 0"
+                ),
+            },
+        }
     }
 }
 

@@ -9,9 +9,9 @@
 //!    and categorical coverage while fitting [`BinMappers`] in parallel via [`ThreadPool`].
 //! 2. **Pass 2 ([`StreamingQuantizer`])**: Validates exact row/column consistency and quantizes
 //!    incoming [`RowBlockView`] chunks directly into 64-byte aligned [`ColumnChunkWriter`]s
-//!    (`Trivial`, `DenseU8`, `SparseU8`, `SparseU16`) in parallel, preserving bit-for-bit
-//!    identity across thread counts, chunk boundaries, and dense/CSR formats (including CSR
-//!    columns where `most_freq_bin != default_bin`).
+//!    (`Trivial`, `DenseU4`, `DenseU8`, `DenseU16`, `SparseU8`, `SparseU16`) in parallel, preserving
+//!    bit-for-bit identity across thread counts, chunk boundaries, and dense/CSR formats (including
+//!    CSR columns where `most_freq_bin != default_bin`).
 //!
 //! [`StreamingQuantizer::try_from_mappers`] also supports 1-pass streaming quantization of
 //! validation or test blocks against pre-fitted training [`BinMappers`].
@@ -35,8 +35,9 @@ use crate::types::FeatureKind;
 /// [`StreamingRowBlockBuilder`] and [`StreamingQuantizer`].
 pub const DEFAULT_STREAMING_BLOCK_ROWS: usize = 16_384;
 
-/// Row tile height matching one 64-byte `DenseU8` cache line per column.
-const ROW_MAJOR_TILE_ROWS: usize = 64;
+/// Row tile height matching one 64-byte `DenseU4` cache line (2 cache lines for `DenseU8`,
+/// 4 cache lines for `DenseU16`) per column.
+const ROW_MAJOR_TILE_ROWS: usize = 128;
 
 /// Minimum logical cell count before dispatching parallel Pass-1/Pass-2 workers across [`ThreadPool`].
 #[cfg(not(miri))]
@@ -439,15 +440,23 @@ impl StreamingRowBlockBuilder {
 #[derive(Clone, Copy, Debug)]
 enum ColumnWriteMode {
     Trivial,
+    DenseU4,
     DenseU8,
+    DenseU16,
     Sparse { most_freq_bin: u16 },
 }
 
 #[derive(Clone, Copy, Debug)]
 enum CsrColPolicy {
     Trivial,
+    DenseU4 {
+        default_bin: u8,
+    },
     DenseU8 {
         default_bin: u8,
+    },
+    DenseU16 {
+        default_bin: u16,
     },
     SparseSameDefault {
         most_freq_bin: u16,
@@ -462,16 +471,69 @@ enum CsrColPolicy {
 fn should_keep_csr_entry(policy: CsrColPolicy, bin: u16) -> bool {
     match policy {
         CsrColPolicy::Trivial => false,
-        CsrColPolicy::DenseU8 { default_bin } => bin != u16::from(default_bin),
+        CsrColPolicy::DenseU4 { default_bin } | CsrColPolicy::DenseU8 { default_bin } => {
+            bin != u16::from(default_bin)
+        }
+        CsrColPolicy::DenseU16 { default_bin } => bin != default_bin,
         CsrColPolicy::SparseSameDefault { most_freq_bin } => bin != most_freq_bin,
         CsrColPolicy::SparseDiffDefault { .. } => true,
     }
 }
 
+enum DenseSliceMut<'a> {
+    None,
+    U4(&'a mut [u8]),
+    U8(&'a mut [u8]),
+    U16(&'a mut [u16]),
+}
+
+fn borrow_dense_slices_mut<'a>(
+    writers: &'a mut [ColumnChunkWriter],
+    col_modes: &[ColumnWriteMode],
+    body_global_start: usize,
+    body_rows: usize,
+) -> Result<Vec<DenseSliceMut<'a>>> {
+    const CTX: &str = "StreamingRowBlockBuilder::push_pass2_row_major";
+    let mut dense_slices = Vec::with_capacity(writers.len());
+    for (c, writer) in writers.iter_mut().enumerate() {
+        dense_slices.push(match col_modes[c] {
+            ColumnWriteMode::DenseU4 => {
+                let slice = writer
+                    .dense_u4_packed_slice_mut(body_global_start, body_rows)?
+                    .ok_or_else(|| ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!("column {c}: expected DenseU4 writer storage"),
+                    })?;
+                DenseSliceMut::U4(slice)
+            }
+            ColumnWriteMode::DenseU8 => {
+                let slice = writer
+                    .dense_u8_slice_mut(body_global_start, body_rows)?
+                    .ok_or_else(|| ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!("column {c}: expected DenseU8 writer storage"),
+                    })?;
+                DenseSliceMut::U8(slice)
+            }
+            ColumnWriteMode::DenseU16 => {
+                let slice = writer
+                    .dense_u16_slice_mut(body_global_start, body_rows)?
+                    .ok_or_else(|| ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!("column {c}: expected DenseU16 writer storage"),
+                    })?;
+                DenseSliceMut::U16(slice)
+            }
+            ColumnWriteMode::Trivial | ColumnWriteMode::Sparse { .. } => DenseSliceMut::None,
+        });
+    }
+    Ok(dense_slices)
+}
+
 struct RowMajorStripTask<'a> {
     strip_start: usize,
     strip_len: usize,
-    dense_slices: Vec<Option<&'a mut [u8]>>,
+    dense_slices: Vec<DenseSliceMut<'a>>,
 }
 
 struct RowMajorStripResult {
@@ -673,8 +735,14 @@ impl StreamingQuantizer {
             if writer.is_trivial() {
                 col_modes.push(ColumnWriteMode::Trivial);
                 sparse_slot_of_col.push(None);
+            } else if writer.is_dense_u4() {
+                col_modes.push(ColumnWriteMode::DenseU4);
+                sparse_slot_of_col.push(None);
             } else if writer.is_dense_u8() {
                 col_modes.push(ColumnWriteMode::DenseU8);
+                sparse_slot_of_col.push(None);
+            } else if writer.is_dense_u16() {
+                col_modes.push(ColumnWriteMode::DenseU16);
                 sparse_slot_of_col.push(None);
             } else {
                 col_modes.push(ColumnWriteMode::Sparse {
@@ -693,13 +761,78 @@ impl StreamingQuantizer {
         pool: &ThreadPool,
     ) -> Result<()> {
         let block_rows = view.n_rows();
+        if block_rows == 0 {
+            return Ok(());
+        }
         let n_cols = view.n_cols();
         let data = view.data();
         let row_offset = self.written_rows;
         let (col_modes, sparse_slot_of_col, n_sparse) = self.build_column_modes();
 
-        let total_cells = block_rows.saturating_mul(n_cols);
-        let total_tiles = block_rows.div_ceil(ROW_MAJOR_TILE_ROWS);
+        // When `row_offset` is odd, peel local row 0 sequentially so the remaining rows start on
+        // a strictly even global row boundary (enabling race-free disjoint `DenseU4` byte slices).
+        let peel_rows = usize::from((row_offset & 1) == 1);
+        let mut peel_sparse: Vec<Option<(u32, u16)>> = if peel_rows == 1 && n_sparse > 0 {
+            vec![None; n_sparse]
+        } else {
+            Vec::new()
+        };
+        if peel_rows == 1 {
+            let mappers = self.mappers.as_slice();
+            let mut row0_bins = Vec::with_capacity(n_cols);
+            for (c, mapper) in mappers.iter().enumerate() {
+                let val = data[c].to_f64();
+                let bin = mapper.value_to_bin_training(val, row_offset)?;
+                row0_bins.push(bin);
+            }
+            for (c, writer) in self.writers.iter_mut().enumerate() {
+                let bin = row0_bins[c];
+                match col_modes[c] {
+                    ColumnWriteMode::Trivial => {}
+                    ColumnWriteMode::DenseU4 => {
+                        writer.set_dense_u4_row(row_offset, bin as u8)?;
+                    }
+                    ColumnWriteMode::DenseU8 => {
+                        if let Some(dst) = writer.dense_u8_slice_mut(row_offset, 1)? {
+                            dst[0] = bin as u8;
+                        }
+                    }
+                    ColumnWriteMode::DenseU16 => {
+                        if let Some(dst) = writer.dense_u16_slice_mut(row_offset, 1)? {
+                            dst[0] = bin;
+                        }
+                    }
+                    ColumnWriteMode::Sparse { most_freq_bin } => {
+                        if bin != most_freq_bin
+                            && let Some(slot) = sparse_slot_of_col[c]
+                        {
+                            peel_sparse[slot] = Some((row_offset as u32, bin));
+                        }
+                    }
+                }
+            }
+            if block_rows == 1 {
+                if n_sparse > 0 {
+                    for (c, writer) in self.writers.iter_mut().enumerate() {
+                        if let Some(slot) = sparse_slot_of_col[c]
+                            && let Some((row, bin)) = peel_sparse[slot]
+                        {
+                            writer.push_non_default(row, bin)?;
+                        }
+                    }
+                }
+                self.written_rows += 1;
+                return Ok(());
+            }
+        }
+
+        let body_start = peel_rows;
+        let body_rows = block_rows - body_start;
+        let body_global_start = row_offset + body_start;
+        debug_assert_eq!(body_global_start & 1, 0);
+
+        let total_cells = body_rows.saturating_mul(n_cols);
+        let total_tiles = body_rows.div_ceil(ROW_MAJOR_TILE_ROWS);
         let n_parts = if pool.num_threads() > 1 && total_cells >= PARALLEL_CELL_THRESHOLD {
             pool.num_threads().min(total_tiles)
         } else {
@@ -716,18 +849,20 @@ impl StreamingQuantizer {
         };
 
         if n_parts <= 1 {
-            let mut dense_slices: Vec<Option<&mut [u8]>> = Vec::with_capacity(n_cols);
-            for writer in &mut self.writers {
-                dense_slices.push(writer.dense_u8_slice_mut(row_offset, block_rows)?);
-            }
+            let mut dense_slices = borrow_dense_slices_mut(
+                &mut self.writers,
+                &col_modes,
+                body_global_start,
+                body_rows,
+            )?;
             let mut staged_sparse: Vec<Vec<(u32, u16)>> =
                 (0..n_sparse).map(|_| Vec::new()).collect();
             let mut first_err: Option<IndexedError> = None;
 
             quantize_row_major_strip(
                 &quant_ctx,
-                0,
-                block_rows,
+                body_start,
+                body_rows,
                 &mut dense_slices,
                 &mut staged_sparse,
                 &mut first_err,
@@ -739,10 +874,13 @@ impl StreamingQuantizer {
             }
             if n_sparse > 0 {
                 for (c, writer) in self.writers.iter_mut().enumerate() {
-                    if let Some(slot) = sparse_slot_of_col[c]
-                        && !staged_sparse[slot].is_empty()
-                    {
-                        writer.extend_non_default(&staged_sparse[slot])?;
+                    if let Some(slot) = sparse_slot_of_col[c] {
+                        if let Some(&Some((row, bin))) = peel_sparse.get(slot) {
+                            writer.push_non_default(row, bin)?;
+                        }
+                        if !staged_sparse[slot].is_empty() {
+                            writer.extend_non_default(&staged_sparse[slot])?;
+                        }
                     }
                 }
             }
@@ -750,14 +888,13 @@ impl StreamingQuantizer {
             return Ok(());
         }
 
-        // Parallel 64-row-aligned strip quantization (zero DenseU8 cache-line false sharing).
+        // Parallel 128-row-aligned strip quantization starting on a strictly even global row
+        // (zero `DenseU4`/`DenseU8`/`DenseU16` cache-line false sharing).
         let base_tiles = total_tiles / n_parts;
         let rem_tiles = total_tiles % n_parts;
 
-        let mut rem_dense: Vec<Option<&mut [u8]>> = Vec::with_capacity(n_cols);
-        for writer in &mut self.writers {
-            rem_dense.push(writer.dense_u8_slice_mut(row_offset, block_rows)?);
-        }
+        let mut rem_dense =
+            borrow_dense_slices_mut(&mut self.writers, &col_modes, body_global_start, body_rows)?;
 
         let mut tasks: Vec<Mutex<Option<RowMajorStripTask<'_>>>> = Vec::with_capacity(n_parts);
         let results: Vec<Mutex<Option<RowMajorStripResult>>> =
@@ -766,23 +903,36 @@ impl StreamingQuantizer {
         let mut tile_cursor = 0usize;
         for p in 0..n_parts {
             let part_tiles = base_tiles + usize::from(p < rem_tiles);
-            let strip_start = tile_cursor * ROW_MAJOR_TILE_ROWS;
+            let strip_start_rel = tile_cursor * ROW_MAJOR_TILE_ROWS;
             tile_cursor += part_tiles;
-            let strip_end = (tile_cursor * ROW_MAJOR_TILE_ROWS).min(block_rows);
-            let strip_len = strip_end - strip_start;
+            let strip_end_rel = (tile_cursor * ROW_MAJOR_TILE_ROWS).min(body_rows);
+            let strip_len = strip_end_rel - strip_start_rel;
+            let u4_bytes = strip_len.div_ceil(2);
 
-            let mut part_dense: Vec<Option<&mut [u8]>> = Vec::with_capacity(n_cols);
-            for opt_slice in &mut rem_dense {
-                if let Some(full) = opt_slice.take() {
-                    let (head, tail) = full.split_at_mut(strip_len);
-                    *opt_slice = Some(tail);
-                    part_dense.push(Some(head));
-                } else {
-                    part_dense.push(None);
+            let mut part_dense: Vec<DenseSliceMut<'_>> = Vec::with_capacity(n_cols);
+            for slot in &mut rem_dense {
+                let cur = core::mem::replace(slot, DenseSliceMut::None);
+                match cur {
+                    DenseSliceMut::None => part_dense.push(DenseSliceMut::None),
+                    DenseSliceMut::U4(full) => {
+                        let (head, tail) = full.split_at_mut(u4_bytes);
+                        *slot = DenseSliceMut::U4(tail);
+                        part_dense.push(DenseSliceMut::U4(head));
+                    }
+                    DenseSliceMut::U8(full) => {
+                        let (head, tail) = full.split_at_mut(strip_len);
+                        *slot = DenseSliceMut::U8(tail);
+                        part_dense.push(DenseSliceMut::U8(head));
+                    }
+                    DenseSliceMut::U16(full) => {
+                        let (head, tail) = full.split_at_mut(strip_len);
+                        *slot = DenseSliceMut::U16(tail);
+                        part_dense.push(DenseSliceMut::U16(head));
+                    }
                 }
             }
             tasks.push(Mutex::new(Some(RowMajorStripTask {
-                strip_start,
+                strip_start: body_start + strip_start_rel,
                 strip_len,
                 dense_slices: part_dense,
             })));
@@ -831,6 +981,15 @@ impl StreamingQuantizer {
                 for (off, writer) in writer_chunk.iter_mut().enumerate() {
                     let c = start_c + off;
                     if let Some(slot) = sparse_slot_of_col[c] {
+                        if let Some(&Some((row, bin))) = peel_sparse.get(slot)
+                            && let Err(err) = writer.push_non_default(row, bin)
+                        {
+                            let mut guard = flush_err.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard.is_none() {
+                                *guard = Some(err);
+                            }
+                            return;
+                        }
                         for part in &completed {
                             let pairs = &part.sparse[slot];
                             if !pairs.is_empty()
@@ -1012,9 +1171,17 @@ impl StreamingQuantizer {
             let meta = writer.meta();
             if writer.is_trivial() {
                 policies.push(CsrColPolicy::Trivial);
+            } else if writer.is_dense_u4() {
+                policies.push(CsrColPolicy::DenseU4 {
+                    default_bin: meta.default_bin as u8,
+                });
             } else if writer.is_dense_u8() {
                 policies.push(CsrColPolicy::DenseU8 {
                     default_bin: meta.default_bin as u8,
+                });
+            } else if writer.is_dense_u16() {
+                policies.push(CsrColPolicy::DenseU16 {
+                    default_bin: meta.default_bin,
                 });
             } else if meta.most_freq_bin == meta.default_bin {
                 policies.push(CsrColPolicy::SparseSameDefault {
@@ -1056,8 +1223,17 @@ impl StreamingQuantizer {
             let write_zero_col = |c: usize, writer: &mut ColumnChunkWriter| -> Result<()> {
                 match policies[c] {
                     CsrColPolicy::Trivial | CsrColPolicy::SparseSameDefault { .. } => Ok(()),
+                    CsrColPolicy::DenseU4 { default_bin } => {
+                        writer.fill_dense_u4_range(row_offset, chunk_rows, default_bin)
+                    }
                     CsrColPolicy::DenseU8 { default_bin } => {
                         if let Some(dst) = writer.dense_u8_slice_mut(row_offset, chunk_rows)? {
+                            dst.fill(default_bin);
+                        }
+                        Ok(())
+                    }
+                    CsrColPolicy::DenseU16 { default_bin } => {
+                        if let Some(dst) = writer.dense_u16_slice_mut(row_offset, chunk_rows)? {
                             dst.fill(default_bin);
                         }
                         Ok(())
@@ -1160,6 +1336,26 @@ impl StreamingQuantizer {
         let scatter_col = |c: usize, writer: &mut ColumnChunkWriter| -> Result<()> {
             match policies[c] {
                 CsrColPolicy::Trivial => Ok(()),
+                CsrColPolicy::DenseU4 { default_bin } => {
+                    writer.fill_dense_u4_range(row_offset, chunk_rows, default_bin)?;
+                    if let Some(dst) = writer.dense_u4_packed_bytes_mut() {
+                        for part in &parts {
+                            let lo = part.col_offsets[c];
+                            let hi = part.col_offsets[c + 1];
+                            for &(global_row, bin) in &part.entries[lo..hi] {
+                                let gr = global_row as usize;
+                                let byte = &mut dst[gr >> 1];
+                                let nibble = (bin as u8) & 0x0F;
+                                if (gr & 1) == 0 {
+                                    *byte = (*byte & 0xF0) | nibble;
+                                } else {
+                                    *byte = (*byte & 0x0F) | (nibble << 4);
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                }
                 CsrColPolicy::DenseU8 { default_bin } => {
                     if let Some(dst) = writer.dense_u8_slice_mut(row_offset, chunk_rows)? {
                         dst.fill(default_bin);
@@ -1168,6 +1364,19 @@ impl StreamingQuantizer {
                             let hi = part.col_offsets[c + 1];
                             for &(global_row, bin) in &part.entries[lo..hi] {
                                 dst[global_row as usize - row_offset] = bin as u8;
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                CsrColPolicy::DenseU16 { default_bin } => {
+                    if let Some(dst) = writer.dense_u16_slice_mut(row_offset, chunk_rows)? {
+                        dst.fill(default_bin);
+                        for part in &parts {
+                            let lo = part.col_offsets[c];
+                            let hi = part.col_offsets[c + 1];
+                            for &(global_row, bin) in &part.entries[lo..hi] {
+                                dst[global_row as usize - row_offset] = bin;
                             }
                         }
                     }
@@ -1229,13 +1438,14 @@ fn quantize_row_major_strip<T: FloatElement>(
     ctx: &RowMajorQuantCtx<'_, T>,
     strip_start: usize,
     strip_len: usize,
-    dense_slices: &mut [Option<&mut [u8]>],
+    dense_slices: &mut [DenseSliceMut<'_>],
     staged_sparse: &mut [Vec<(u32, u16)>],
     first_err: &mut Option<IndexedError>,
 ) {
     let data = ctx.data;
     let n_cols = ctx.n_cols;
     let row_offset = ctx.row_offset;
+    debug_assert_eq!((row_offset + strip_start) & 1, 0);
     let mut local_tile = 0usize;
     while local_tile < strip_len {
         let tile_end = (local_tile + ROW_MAJOR_TILE_ROWS).min(strip_len);
@@ -1256,8 +1466,57 @@ fn quantize_row_major_strip<T: FloatElement>(
                         }
                     }
                 }
+                ColumnWriteMode::DenseU4 => {
+                    if let DenseSliceMut::U4(dst) = &mut dense_slices[c]
+                        && local_tile < max_local_r
+                    {
+                        debug_assert_eq!(local_tile & 1, 0);
+                        let mut lr = local_tile;
+                        while lr + 1 < max_local_r {
+                            let r0 = strip_start + lr;
+                            let r1 = r0 + 1;
+                            let b0 = match mapper.value_to_bin_training(
+                                data[r0 * n_cols + c].to_f64(),
+                                row_offset + r0,
+                            ) {
+                                Ok(bin) => (bin as u8) & 0x0F,
+                                Err(err) => {
+                                    merge_earliest_error(first_err, Some((r0, c, err)));
+                                    break;
+                                }
+                            };
+                            let b1 = match mapper.value_to_bin_training(
+                                data[r1 * n_cols + c].to_f64(),
+                                row_offset + r1,
+                            ) {
+                                Ok(bin) => (bin as u8) & 0x0F,
+                                Err(err) => {
+                                    merge_earliest_error(first_err, Some((r1, c, err)));
+                                    break;
+                                }
+                            };
+                            dst[lr >> 1] = b0 | (b1 << 4);
+                            lr += 2;
+                        }
+                        if lr < max_local_r && lr + 1 == max_local_r {
+                            let r0 = strip_start + lr;
+                            match mapper.value_to_bin_training(
+                                data[r0 * n_cols + c].to_f64(),
+                                row_offset + r0,
+                            ) {
+                                Ok(bin) => {
+                                    let byte = &mut dst[lr >> 1];
+                                    *byte = (*byte & 0xF0) | ((bin as u8) & 0x0F);
+                                }
+                                Err(err) => {
+                                    merge_earliest_error(first_err, Some((r0, c, err)));
+                                }
+                            }
+                        }
+                    }
+                }
                 ColumnWriteMode::DenseU8 => {
-                    if let Some(dst) = dense_slices[c].as_deref_mut()
+                    if let DenseSliceMut::U8(dst) = &mut dense_slices[c]
                         && local_tile < max_local_r
                     {
                         for (off, dst_slot) in dst[local_tile..max_local_r].iter_mut().enumerate() {
@@ -1265,6 +1524,23 @@ fn quantize_row_major_strip<T: FloatElement>(
                             let val = data[r * n_cols + c].to_f64();
                             match mapper.value_to_bin_training(val, row_offset + r) {
                                 Ok(bin) => *dst_slot = bin as u8,
+                                Err(err) => {
+                                    merge_earliest_error(first_err, Some((r, c, err)));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                ColumnWriteMode::DenseU16 => {
+                    if let DenseSliceMut::U16(dst) = &mut dense_slices[c]
+                        && local_tile < max_local_r
+                    {
+                        for (off, dst_slot) in dst[local_tile..max_local_r].iter_mut().enumerate() {
+                            let r = strip_start + local_tile + off;
+                            let val = data[r * n_cols + c].to_f64();
+                            match mapper.value_to_bin_training(val, row_offset + r) {
+                                Ok(bin) => *dst_slot = bin,
                                 Err(err) => {
                                     merge_earliest_error(first_err, Some((r, c, err)));
                                     break;
@@ -1320,11 +1596,72 @@ fn quantize_col_major_column<T: FloatElement>(
                 break;
             }
         }
+    } else if writer.is_dense_u4() {
+        if let Some(dst) = writer.dense_u4_packed_bytes_mut() {
+            let mut r = 0usize;
+            if limit > 0 && ((row_offset + r) & 1) == 1 {
+                match mapper.value_to_bin_training(col_slice[0].to_f64(), row_offset) {
+                    Ok(bin) => {
+                        let byte = &mut dst[row_offset >> 1];
+                        *byte = (*byte & 0x0F) | (((bin as u8) & 0x0F) << 4);
+                    }
+                    Err(err) => {
+                        merge_earliest_error(earliest, Some((0, col, err)));
+                        return Ok(());
+                    }
+                }
+                r = 1;
+            }
+            while r + 1 < limit {
+                let gr0 = row_offset + r;
+                let gr1 = gr0 + 1;
+                let b0 = match mapper.value_to_bin_training(col_slice[r].to_f64(), gr0) {
+                    Ok(bin) => (bin as u8) & 0x0F,
+                    Err(err) => {
+                        merge_earliest_error(earliest, Some((r, col, err)));
+                        return Ok(());
+                    }
+                };
+                let b1 = match mapper.value_to_bin_training(col_slice[r + 1].to_f64(), gr1) {
+                    Ok(bin) => (bin as u8) & 0x0F,
+                    Err(err) => {
+                        merge_earliest_error(earliest, Some((r + 1, col, err)));
+                        return Ok(());
+                    }
+                };
+                dst[gr0 >> 1] = b0 | (b1 << 4);
+                r += 2;
+            }
+            if r < limit {
+                let gr = row_offset + r;
+                match mapper.value_to_bin_training(col_slice[r].to_f64(), gr) {
+                    Ok(bin) => {
+                        let byte = &mut dst[gr >> 1];
+                        *byte = (*byte & 0xF0) | ((bin as u8) & 0x0F);
+                    }
+                    Err(err) => {
+                        merge_earliest_error(earliest, Some((r, col, err)));
+                    }
+                }
+            }
+        }
     } else if writer.is_dense_u8() {
         if let Some(dst) = writer.dense_u8_slice_mut(row_offset, col_slice.len())? {
             for (r, &raw) in col_slice.iter().enumerate().take(limit) {
                 match mapper.value_to_bin_training(raw.to_f64(), row_offset + r) {
                     Ok(bin) => dst[r] = bin as u8,
+                    Err(err) => {
+                        merge_earliest_error(earliest, Some((r, col, err)));
+                        break;
+                    }
+                }
+            }
+        }
+    } else if writer.is_dense_u16() {
+        if let Some(dst) = writer.dense_u16_slice_mut(row_offset, col_slice.len())? {
+            for (r, &raw) in col_slice.iter().enumerate().take(limit) {
+                match mapper.value_to_bin_training(raw.to_f64(), row_offset + r) {
+                    Ok(bin) => dst[r] = bin,
                     Err(err) => {
                         merge_earliest_error(earliest, Some((r, col, err)));
                         break;
@@ -1706,7 +2043,13 @@ mod tests {
                 FeatureColumn::Trivial { .. } => {
                     assert_eq!(col.memory_bytes(), 0);
                 }
+                FeatureColumn::DenseU4 { packed_bins, .. } => {
+                    assert_eq!((packed_bins.as_ptr() as usize) % 64, 0);
+                }
                 FeatureColumn::DenseU8 { bins } => {
+                    assert_eq!((bins.as_ptr() as usize) % 64, 0);
+                }
+                FeatureColumn::DenseU16 { bins } => {
                     assert_eq!((bins.as_ptr() as usize) % 64, 0);
                 }
                 FeatureColumn::SparseU8 {
@@ -2830,5 +3173,123 @@ mod tests {
             let expected: Vec<u32> = (0..ds_1t.n_rows() as u32).collect();
             assert_eq!(all_sorted, expected);
         }
+    }
+
+    #[test]
+    fn m4_t02_streaming_dense_u4_and_dense_u16_odd_chunks_1t_vs_4t() {
+        // Odd total row count exercises odd-tail zero high nibble + odd chunk row_offset peeling
+        // across multi-threaded RowMajor, ColMajor, and CSR Pass-2 streaming!
+        #[cfg(miri)]
+        const N: usize = 261;
+        #[cfg(not(miri))]
+        const N: usize = 3_589;
+
+        // Col 0: DenseU4 (16 bins with most_freq_bin > 0 and NaN missing bin == 15)
+        // Col 1: DenseU4 (4 bins, binary/ordinal categorical)
+        // Col 2: DenseU8 (32 bins)
+        // Col 3: DenseU16 (300 bins, dense sparse_rate < 0.70)
+        // Col 4: SparseU8 (~85% sparse)
+        let kinds = vec![
+            FeatureKind::Numerical,
+            FeatureKind::Categorical { cardinality: 4 },
+            FeatureKind::Numerical,
+            FeatureKind::Numerical,
+            FeatureKind::Numerical,
+        ];
+        let n_cols = kinds.len();
+        let mut rm = Vec::with_capacity(N * n_cols);
+        for r in 0..N {
+            // Col 0: 15 distinct finite values (-7..=7) + NaN -> 16 bins; value 0.0 maps to
+            // non-zero default_bin/most_freq_bin (~30% < sparse_threshold), forcing non-zero
+            // DenseU4 CSR prefill with odd-tail high nibble == 0.
+            let c0 = if r % 31 == 0 {
+                f64::NAN
+            } else if r % 4 == 0 {
+                0.0
+            } else {
+                ((r % 15) as f64) - 7.0
+            };
+            // Col 1: 4 categories (0..3), cat 2 dominant (~40%).
+            let c1 = if r % 5 < 2 { 2.0 } else { (r % 4) as f64 };
+            // Col 2: 32 distinct values -> DenseU8.
+            let c2 = (r % 32) as f64;
+            // Col 3: 300 distinct finite values (or ~260 under Miri? Use 258 so > 256 even under Miri!)
+            // Wait: 261 rows with min_data_in_bin = 1 gives 258 distinct values -> DenseU16!
+            let c3 = (r % 258) as f64;
+            // Col 4: ~86% zeros -> SparseU8.
+            let c4 = if r % 7 == 0 {
+                ((r % 13) as f64) + 1.0
+            } else {
+                0.0
+            };
+            rm.push(c0);
+            rm.push(c1);
+            rm.push(c2);
+            rm.push(c3);
+            rm.push(c4);
+        }
+
+        let cm = dense_to_col_major(&rm, N, n_cols);
+        let (indptr, indices, values) = dense_to_csr(&rm, N, n_cols);
+
+        let binning = BinningConfig {
+            max_bin: 300,
+            min_data_in_bin: 1,
+            subsample_for_bin: N,
+            sparse_threshold: 0.70,
+            ..BinningConfig::default()
+        };
+        let det = DeterminismConfig {
+            seed: 404,
+            deterministic: true,
+            ..DeterminismConfig::default()
+        };
+
+        let pool1 = ThreadPool::new(1).unwrap();
+        let pool4 = ThreadPool::new(4).unwrap();
+        let rm_view = RowMajorView::try_new(&rm, N, n_cols).unwrap();
+        let cm_view = ColMajorView::try_new(&cm, N, n_cols).unwrap();
+        let csr_view = CsrView::try_new(N, n_cols, &indptr, &indices, &values).unwrap();
+
+        let (ds_base, m_base) =
+            stream_in_chunks(rm_view.into(), &[N], &kinds, binning, det, &pool1).unwrap();
+
+        // Verify exact layout selection for every column!
+        assert!(ds_base.column(0).unwrap().is_dense_u4());
+        assert_eq!(ds_base.column_meta(0).unwrap().num_bins, 16);
+        assert!(ds_base.column_meta(0).unwrap().most_freq_bin > 0);
+        assert_eq!(ds_base.column(0).unwrap().storage_bytes(), N.div_ceil(2));
+        if let FeatureColumn::DenseU4 { packed_bins, .. } = ds_base.column(0).unwrap() {
+            assert_eq!(packed_bins[N / 2] >> 4, 0, "odd-tail high nibble must be 0");
+        }
+        assert!(ds_base.column(1).unwrap().is_dense_u4());
+        assert!(ds_base.column(2).unwrap().is_dense_u8());
+        assert!(ds_base.column(3).unwrap().is_dense_u16());
+        assert_eq!(ds_base.column(3).unwrap().storage_bytes(), N * 2);
+        assert!(ds_base.column(4).unwrap().is_sparse());
+        assert_columns_64b_aligned(&ds_base);
+
+        // Irregular odd chunk sizes forcing odd row_offset peel + parallel 128-row strips!
+        let odd_chunks = [1usize, 3, 7, 63, 65, 127, 129, 257];
+        for (label, view) in [
+            ("RowMajor-odd", RowBlockView::from(rm_view)),
+            ("ColMajor-odd", RowBlockView::from(cm_view)),
+            ("Csr-odd", RowBlockView::from(csr_view)),
+        ] {
+            let (ds1, m1) =
+                stream_in_chunks(view, &odd_chunks, &kinds, binning, det, &pool1).unwrap();
+            let (ds4, m4) =
+                stream_in_chunks(view, &odd_chunks, &kinds, binning, det, &pool4).unwrap();
+            assert_eq!(m1, m_base, "mappers 1T mismatch for {label}");
+            assert_eq!(ds1, ds_base, "dataset 1T mismatch for {label}");
+            assert_eq!(m4, m_base, "mappers 4T mismatch for {label}");
+            assert_eq!(ds4, ds_base, "dataset 4T mismatch for {label}");
+            assert_columns_64b_aligned(&ds4);
+        }
+
+        // Also test a 1-row odd chunk followed by a big parallel chunk (> PARALLEL_CELL_THRESHOLD)!
+        let (ds_big_4t, _) =
+            stream_in_chunks(rm_view.into(), &[1, N - 1], &kinds, binning, det, &pool4).unwrap();
+        assert_eq!(ds_big_4t, ds_base);
     }
 }

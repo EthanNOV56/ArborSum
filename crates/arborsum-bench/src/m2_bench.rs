@@ -1093,10 +1093,23 @@ fn quantized_dataset_checksum(dataset: &QuantizedDataset) -> u64 {
                 hash = fnv1a_u64(hash, 0);
                 hash = fnv1a_u64(hash, *num_rows as u64);
             }
+            FeatureColumn::DenseU4 {
+                num_rows,
+                packed_bins,
+            } => {
+                hash = fnv1a_u64(hash, 4);
+                hash = fnv1a_u64(hash, *num_rows as u64);
+                hash = fnv1a_bytes_fast(hash, packed_bins.as_slice());
+            }
             FeatureColumn::DenseU8 { bins } => {
                 hash = fnv1a_u64(hash, 1);
                 hash = fnv1a_u64(hash, bins.len() as u64);
                 hash = fnv1a_bytes_fast(hash, bins.as_slice());
+            }
+            FeatureColumn::DenseU16 { bins } => {
+                hash = fnv1a_u64(hash, 5);
+                hash = fnv1a_u64(hash, bins.len() as u64);
+                hash = fnv1a_u16_slice(hash, bins.as_slice());
             }
             FeatureColumn::SparseU8 {
                 num_rows,
@@ -1141,7 +1154,9 @@ fn summarize_column_layouts(dataset: &QuantizedDataset) -> (usize, usize, usize,
     for col in dataset.columns() {
         match col {
             FeatureColumn::Trivial { .. } => trivial += 1,
-            FeatureColumn::DenseU8 { .. } => dense_u8 += 1,
+            FeatureColumn::DenseU4 { .. }
+            | FeatureColumn::DenseU8 { .. }
+            | FeatureColumn::DenseU16 { .. } => dense_u8 += 1,
             FeatureColumn::SparseU8 { row_indices, .. } => {
                 sparse_u8 += 1;
                 sparse_nnz += row_indices.len();

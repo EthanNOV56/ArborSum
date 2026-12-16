@@ -17,11 +17,15 @@ pub mod objective;
 mod simd_x86;
 
 pub use histogram::{
-    FeatureHistSlotMeta, KernelBackend, LeafHistLayout, SubtractionStatus,
-    build_column_histogram_contiguous, build_column_histogram_indexed,
+    DENSE_U16_MAX_4BUF_BINS, FeatureHistSlotMeta, KernelBackend, LeafHistLayout, SubtractionStatus,
+    build_column_histogram_contiguous, build_column_histogram_det_block_contiguous,
+    build_column_histogram_det_block_indexed, build_column_histogram_indexed,
+    build_histogram_dense_u4_contiguous, build_histogram_dense_u4_indexed,
     build_histogram_dense_u8_contiguous, build_histogram_dense_u8_indexed,
+    build_histogram_dense_u16_contiguous, build_histogram_dense_u16_indexed,
     build_histogram_sparse_contiguous, build_histogram_sparse_indexed, gather_ordered_grads,
-    merge_histograms, subtract_histograms, subtract_histograms_in_place,
+    merge_histograms, reconstruct_most_freq_bin_from_hist, subtract_histograms,
+    subtract_histograms_in_place,
 };
 pub use objective::{
     BINARY_INIT_PROB_EPS, BINARY_LOGLOSS_HESS_FLOOR, binary_logloss_grad_hess_f64,

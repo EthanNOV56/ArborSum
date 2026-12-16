@@ -53,22 +53,25 @@ pub use dataset::{
 };
 pub use error::{ArborError, Result};
 pub use kernels::{
-    BINARY_INIT_PROB_EPS, BINARY_LOGLOSS_HESS_FLOOR, FeatureHistSlotMeta, KernelBackend,
-    LeafHistLayout, SubtractionStatus, binary_logloss_grad_hess_f64, binary_logloss_init_score,
-    binary_logloss_sample, build_column_histogram_contiguous, build_column_histogram_indexed,
-    build_histogram_dense_u8_contiguous, build_histogram_dense_u8_indexed,
-    build_histogram_sparse_contiguous, build_histogram_sparse_indexed,
-    compute_binary_logloss_gradients, compute_l2_gradients, eval_binary_logloss_raw, eval_l2_mse,
-    gather_ordered_grads, l2_init_score, merge_histograms, sigmoid_f64, sigmoid_pair_f64,
-    subtract_histograms, subtract_histograms_in_place, validate_binary_targets,
-    validate_l2_targets, validate_weights,
+    BINARY_INIT_PROB_EPS, BINARY_LOGLOSS_HESS_FLOOR, DENSE_U16_MAX_4BUF_BINS, FeatureHistSlotMeta,
+    KernelBackend, LeafHistLayout, SubtractionStatus, binary_logloss_grad_hess_f64,
+    binary_logloss_init_score, binary_logloss_sample, build_column_histogram_contiguous,
+    build_column_histogram_det_block_contiguous, build_column_histogram_det_block_indexed,
+    build_column_histogram_indexed, build_histogram_dense_u4_contiguous,
+    build_histogram_dense_u4_indexed, build_histogram_dense_u8_contiguous,
+    build_histogram_dense_u8_indexed, build_histogram_dense_u16_contiguous,
+    build_histogram_dense_u16_indexed, build_histogram_sparse_contiguous,
+    build_histogram_sparse_indexed, compute_binary_logloss_gradients, compute_l2_gradients,
+    eval_binary_logloss_raw, eval_l2_mse, gather_ordered_grads, l2_init_score, merge_histograms,
+    reconstruct_most_freq_bin_from_hist, sigmoid_f64, sigmoid_pair_f64, subtract_histograms,
+    subtract_histograms_in_place, validate_binary_targets, validate_l2_targets, validate_weights,
 };
 pub use parallel::{
     CacheLineAligned, CachePadded, CpuTopology, DEFAULT_SPIN_ITERS, MAX_POOL_THREADS, ThreadPool,
 };
 pub use partition::{
-    DataPartition, FeatureSplit, NodeRange, PartitionBackend, PartitionColumn, SplitDecision,
-    SplitKind, is_avx2_available,
+    BundledSubFeatureWindow, DataPartition, FeatureSplit, NodeRange, PartitionBackend,
+    PartitionColumn, SplitDecision, SplitKind, is_avx2_available,
 };
 pub use rng::{SplitMix64, Xoshiro256PlusPlus};
 pub use synthetic::{CsrMatrix, SyntheticDataset, SyntheticSpec, WorkloadKind, WorkloadScale};
