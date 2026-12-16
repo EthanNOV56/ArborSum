@@ -19,6 +19,11 @@ use arborsum_bench::m2_bench::{
     M2BackendMode, M2BenchConfig, M2BenchReport, M2DeterminismMode, M2Scale, M2Suite,
     render_m2_bench_markdown, run_m2_bench,
 };
+use arborsum_bench::m3_bench::{
+    M3_NUMERICAL_WORKLOADS, M3BackendMode, M3BenchConfig, M3BenchReport, M3OracleEngine,
+    M3OracleRunStatus, M3Scale, M3Suite, render_m3_bench_markdown, run_m3_bench_with_env,
+    run_m3_perf_worker,
+};
 use arborsum_bench::oracle::{
     DEFAULT_LIGHTGBM_EXE, DEFAULT_XGBOOST_EXE, ENV_LIGHTGBM_BIN, ENV_XGBOOST_BIN, GroundTruthEval,
     OracleCompareConfig, OracleCompareReport, OracleDiscoverySource, OracleEngine, OracleRunStatus,
@@ -2062,4 +2067,741 @@ fn m2_bench_json_and_markdown_report_roundtrip() {
     assert!(md_back.contains("## Quantized Memory Footprint & Compression"));
     assert!(md_back.contains("## Sample Partitioning Throughput & Latency"));
     assert!(md_back.contains("## Speedup Ratios (AVX2 vs Scalar & Sparse vs Dense)"));
+}
+
+#[test]
+fn m3_bench_cli_parses_all_options_and_emits_json_and_markdown() {
+    let tmp = TempDirGuard::new("m3_cli");
+    let json_path = tmp.path().join("reports/m3.json");
+    let md_path = tmp.path().join("reports/m3.md");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_arborsum-bench"))
+        .env_remove(ENV_LIGHTGBM_BIN)
+        .env_remove(ENV_XGBOOST_BIN)
+        .env("PATH", "")
+        .args([
+            "bench-m3",
+            "--suite",
+            "all",
+            "--scale",
+            "smoke",
+            "--threads",
+            "2",
+            "--spin-iters",
+            "64",
+            "--backend",
+            "both",
+            "--n-estimators",
+            "10",
+            "--json-out",
+        ])
+        .arg(&json_path)
+        .arg("--md-out")
+        .arg(&md_path)
+        .output()
+        .expect("execute arborsum-bench bench-m3");
+
+    assert!(
+        output.status.success(),
+        "bench-m3 CLI failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("valid utf8 stdout");
+    assert!(stdout.contains("# ArborSum M3 Benchmark & C++ Parity Report"));
+    assert!(stdout.contains("`hist_dense_contiguous_uniform`"));
+    assert!(stdout.contains("`hist_dense_contiguous_heavy_dup`"));
+    assert!(stdout.contains("`hist_dense_indexed_32k`"));
+    assert!(stdout.contains("`hist_sparse_95pct`"));
+    assert!(stdout.contains("`hist_sparse_99_5pct`"));
+    assert!(stdout.contains("`hist_subtract_100f_x_256b`"));
+    assert!(stdout.contains("`hist_merge_100f_x_256b`"));
+    assert!(stdout.contains("`dense-regression`"));
+    assert!(stdout.contains("`dense-binary`"));
+    assert!(stdout.contains("`streaming-quant-panel`"));
+    assert!(stdout.contains("`wide-sparse-efb`"));
+    assert!(stdout.contains("`arborsum-leafwise`"));
+    assert!(stdout.contains("## CPU Inference Latency & Zero-Alloc Batch Scaling"));
+
+    let md_file = fs::read_to_string(&md_path).expect("read markdown output");
+    assert_eq!(md_file, stdout);
+
+    let json_text = fs::read_to_string(&json_path).expect("read json output");
+    let report: M3BenchReport = serde_json::from_str(&json_text).expect("parse bench-m3 json");
+    assert_eq!(report.suite, "all");
+    assert_eq!(report.scale, "smoke");
+    assert_eq!(report.requested_threads, Some(2));
+    assert_eq!(report.effective_threads, 2);
+    assert_eq!(report.spin_iters, 64);
+    assert_eq!(report.backend_mode, "both");
+    assert_eq!(report.avx2_available, is_avx2_available());
+    assert!(report.smoke);
+    assert_eq!(report.n_estimators, 10);
+    assert!(!report.micro_kernels.is_empty());
+    assert!(report.micro_kernels.iter().all(|m| m.bit_exact_verified));
+    assert_eq!(report.oracle_parity.len(), M3_NUMERICAL_WORKLOADS.len());
+    for wl in &report.oracle_parity {
+        assert_eq!(wl.runs.len(), 4);
+        assert!(matches!(
+            wl.runs[0].outcome,
+            M3OracleRunStatus::Completed(_)
+        ));
+        for skipped in &wl.runs[1..] {
+            assert!(matches!(skipped.outcome, M3OracleRunStatus::Skipped { .. }));
+        }
+    }
+    assert_eq!(report.inference_latency.len(), 1);
+    assert_eq!(report.inference_latency[0].n_trees, 50);
+    assert!(report.inference_latency[0].single_vs_batch_bit_exact);
+    assert!(report.inference_latency[0].batch_1t_vs_nt_bit_exact);
+}
+
+#[test]
+fn m3_bench_cli_and_config_reject_invalid_flags_without_clamping() {
+    let output = Command::new(env!("CARGO_BIN_EXE_arborsum-bench"))
+        .args([
+            "bench-m3",
+            "--suite",
+            "micro-kernels",
+            "--smoke",
+            "--threads",
+            "0",
+        ])
+        .output()
+        .expect("execute arborsum-bench bench-m3 --threads 0");
+
+    assert!(!output.status.success(), "--threads 0 must fail cleanly");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("arborsum-bench error") && stderr.contains("num_threads"),
+        "unexpected stderr: {stderr}"
+    );
+
+    let base = M3BenchConfig {
+        suite: M3Suite::MicroKernels,
+        scale: M3Scale::Smoke,
+        smoke: true,
+        threads: Some(2),
+        ..M3BenchConfig::default()
+    };
+
+    let err_zero = run_m3_bench_with_env(
+        &M3BenchConfig {
+            threads: Some(0),
+            ..base.clone()
+        },
+        None,
+        None,
+        Some(OsStr::new("")),
+    )
+    .expect_err("threads=0 must fail");
+    assert!(matches!(
+        err_zero,
+        ArborError::InvalidConfig {
+            field: "num_threads",
+            ..
+        }
+    ));
+
+    let err_too_many = run_m3_bench_with_env(
+        &M3BenchConfig {
+            threads: Some(MAX_POOL_THREADS + 1),
+            ..base.clone()
+        },
+        None,
+        None,
+        Some(OsStr::new("")),
+    )
+    .expect_err("threads > MAX_POOL_THREADS must fail");
+    assert!(matches!(
+        err_too_many,
+        ArborError::InvalidConfig {
+            field: "num_threads",
+            ..
+        }
+    ));
+
+    let err_pin = run_m3_bench_with_env(
+        &M3BenchConfig {
+            pin_cpus: Some("7-2".to_string()),
+            ..base.clone()
+        },
+        None,
+        None,
+        Some(OsStr::new("")),
+    )
+    .expect_err("reversed pin_cpus must fail");
+    assert!(matches!(
+        err_pin,
+        ArborError::InvalidConfig {
+            field: "pin_cpus",
+            ..
+        }
+    ));
+
+    for (bad_cfg, expected_field) in [
+        (
+            M3BenchConfig {
+                n_estimators: 0,
+                ..base.clone()
+            },
+            "n_estimators",
+        ),
+        (
+            M3BenchConfig {
+                learning_rate: f64::NAN,
+                ..base.clone()
+            },
+            "learning_rate",
+        ),
+        (
+            M3BenchConfig {
+                num_leaves: 1,
+                ..base.clone()
+            },
+            "num_leaves",
+        ),
+        (
+            M3BenchConfig {
+                max_bin: 1,
+                ..base.clone()
+            },
+            "max_bin",
+        ),
+        (
+            M3BenchConfig {
+                max_depth: Some(0),
+                ..base.clone()
+            },
+            "max_depth",
+        ),
+        (
+            M3BenchConfig {
+                min_child_samples: 0,
+                ..base.clone()
+            },
+            "min_child_samples",
+        ),
+        (
+            M3BenchConfig {
+                min_child_weight: -0.1,
+                ..base.clone()
+            },
+            "min_child_weight",
+        ),
+        (
+            M3BenchConfig {
+                train_fraction: 1.0,
+                ..base.clone()
+            },
+            "train_fraction",
+        ),
+        (
+            M3BenchConfig {
+                suite: M3Suite::OracleParity,
+                workloads: Vec::new(),
+                ..base.clone()
+            },
+            "workloads",
+        ),
+        (
+            M3BenchConfig {
+                suite: M3Suite::OracleParity,
+                workloads: vec![WorkloadKind::CategoricalRich],
+                ..base.clone()
+            },
+            "workloads",
+        ),
+        (
+            M3BenchConfig {
+                suite: M3Suite::OracleParity,
+                require_oracles: true,
+                ..base
+            },
+            "require_oracles",
+        ),
+    ] {
+        let err = run_m3_bench_with_env(&bad_cfg, None, None, Some(OsStr::new("")))
+            .expect_err("invalid M3 config must fail");
+        match err {
+            ArborError::InvalidConfig { field, .. } => assert_eq!(field, expected_field),
+            other => panic!("expected InvalidConfig({expected_field}), got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn m3_bench_micro_kernels_scalar_vs_avx2_and_sparse_vs_dense_bit_exact() {
+    let report = run_m3_bench_with_env(
+        &M3BenchConfig {
+            suite: M3Suite::MicroKernels,
+            scale: M3Scale::Smoke,
+            smoke: true,
+            threads: Some(2),
+            backend: M3BackendMode::Both,
+            ..M3BenchConfig::default()
+        },
+        None,
+        None,
+        Some(OsStr::new("")),
+    )
+    .expect("m3 micro-kernels smoke run");
+
+    assert!(report.oracle_parity.is_empty());
+    assert!(report.inference_latency.is_empty());
+
+    let expected_benchmarks = [
+        "hist_dense_contiguous_uniform",
+        "hist_dense_contiguous_heavy_dup",
+        "hist_dense_indexed_32k",
+        "hist_sparse_95pct",
+        "hist_sparse_99_5pct",
+        "hist_subtract_100f_x_256b",
+        "hist_merge_100f_x_256b",
+    ];
+    for bench in expected_benchmarks {
+        let matching: Vec<_> = report
+            .micro_kernels
+            .iter()
+            .filter(|e| e.benchmark == bench)
+            .collect();
+        assert!(!matching.is_empty(), "missing benchmark '{bench}'");
+        let ref_csum = matching[0].checksum_u64;
+        for entry in &matching {
+            assert!(entry.bit_exact_verified);
+            assert_eq!(entry.checksum_u64, ref_csum, "0-ULP divergence on {bench}");
+            assert_eq!(entry.checksum_hex, format!("0x{:016x}", entry.checksum_u64));
+            assert!(entry.stats.min_ns.is_finite() && entry.stats.min_ns >= 0.0);
+            assert!(entry.stats.median_ns >= entry.stats.min_ns);
+            assert!(entry.stats.p95_ns <= entry.stats.max_ns);
+            assert!(
+                entry.throughput_m_items_per_sec.is_finite()
+                    && entry.throughput_m_items_per_sec > 0.0
+            );
+            assert!(entry.throughput_gb_per_sec.is_finite() && entry.throughput_gb_per_sec > 0.0);
+        }
+    }
+
+    if is_avx2_available() {
+        for bench in [
+            "hist_dense_contiguous_uniform",
+            "hist_dense_contiguous_heavy_dup",
+            "hist_dense_indexed_32k",
+            "hist_subtract_100f_x_256b",
+            "hist_merge_100f_x_256b",
+        ] {
+            assert!(report.micro_kernel_speedups.iter().any(|s| {
+                s.benchmark == bench
+                    && s.baseline_variant == "scalar"
+                    && s.optimized_variant == "avx2"
+                    && s.median_speedup_ratio.is_finite()
+                    && s.median_speedup_ratio > 0.0
+            }));
+        }
+    }
+    for bench in ["hist_sparse_95pct", "hist_sparse_99_5pct"] {
+        assert!(report.micro_kernel_speedups.iter().any(|s| {
+            s.benchmark == bench
+                && s.baseline_variant == "dense_u8_scalar"
+                && s.optimized_variant == "sparse_u8"
+                && s.median_speedup_ratio.is_finite()
+                && s.median_speedup_ratio > 0.0
+        }));
+    }
+}
+
+#[test]
+fn m3_bench_oracle_parity_with_mock_oracles_and_depthwise_computes_metrics_and_parity() {
+    let tmp = TempDirGuard::new("m3_mock_oracles");
+    let work_dir = tmp.path().join("work");
+
+    let mock_lgb_script = r#"#!/bin/sh
+set -eu
+task=""
+data=""
+out_model=""
+in_model=""
+out_result=""
+objective=""
+mode="col"
+
+for arg in "$@"; do
+  case "$arg" in
+    task=*) task="${arg#task=}" ;;
+    data=*) data="${arg#data=}" ;;
+    output_model=*) out_model="${arg#output_model=}" ;;
+    input_model=*) in_model="${arg#input_model=}" ;;
+    output_result=*) out_result="${arg#output_result=}" ;;
+    objective=*) objective="${arg#objective=}" ;;
+    force_row_wise=true) mode="row" ;;
+    force_col_wise=true) mode="col" ;;
+  esac
+done
+
+if [ "$task" = "train" ]; then
+  printf '%s %s\n' "$objective" "$mode" > "$out_model"
+  exit 0
+fi
+
+if [ "$task" = "predict" ]; then
+  read -r obj m < "$in_model"
+  awk -F, -v obj="$obj" -v m="$m" '
+    {
+      if (obj == "binary") {
+        p = ($1 > 0.5) ? 0.80 : 0.20
+        if (m == "row") p = p + 0.001
+        printf "%.12f\n", p
+      } else {
+        v = $1 * 0.95
+        if (m == "row") v = v + 0.002
+        printf "%.12f\n", v
+      }
+    }
+  ' "$data" > "$out_result"
+  exit 0
+fi
+
+exit 2
+"#;
+
+    let mock_xgb_script = r#"#!/bin/sh
+set -eu
+train_csv=""
+test_csv=""
+pred_out=""
+metrics_out=""
+objective=""
+n_est="10"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --train-csv) train_csv="$2"; shift 2 ;;
+    --test-csv) test_csv="$2"; shift 2 ;;
+    --pred-out) pred_out="$2"; shift 2 ;;
+    --metrics-json-out) metrics_out="$2"; shift 2 ;;
+    --objective) objective="$2"; shift 2 ;;
+    --n-estimators) n_est="$2"; shift 2 ;;
+    *) shift 2 ;;
+  esac
+done
+
+n_train=$(wc -l < "$train_csv")
+n_test=$(wc -l < "$test_csv")
+
+awk -F, -v obj="$objective" '
+  {
+    if (obj == "binary:logistic") {
+      p = ($1 > 0.5) ? 0.78 : 0.22
+      printf "%.12f\n", p
+    } else {
+      printf "%.12f\n", ($1 * 0.94 + 0.01)
+    }
+  }
+' "$test_csv" > "$pred_out"
+
+cat > "$metrics_out" <<EOF
+{
+  "xgboost_version": "3.5.0",
+  "n_train": $n_train,
+  "n_test": $n_test,
+  "n_features": 24,
+  "n_estimators": $n_est,
+  "csv_parse_ms": 0.80,
+  "dmatrix_init_ms": 0.60,
+  "iter0_ms": 1.50,
+  "iter1_to_n_ms": 4.20,
+  "train_wall_ms": 5.70,
+  "predict_wall_ms": 0.30,
+  "peak_rss_kb": 14336
+}
+EOF
+"#;
+
+    let mock_lgb = write_executable_script(tmp.path(), "mock_m3_lgb", mock_lgb_script);
+    let mock_xgb = write_executable_script(tmp.path(), "mock_m3_xgb", mock_xgb_script);
+
+    let cfg = M3BenchConfig {
+        suite: M3Suite::OracleParity,
+        scale: M3Scale::Smoke,
+        workloads: vec![WorkloadKind::DenseRegression, WorkloadKind::DenseBinary],
+        seed: 42,
+        threads: Some(2),
+        n_estimators: 25,
+        include_depthwise: true,
+        smoke: true,
+        work_dir: Some(work_dir),
+        require_oracles: true,
+        ..M3BenchConfig::default()
+    };
+
+    let report = run_m3_bench_with_env(
+        &cfg,
+        Some(mock_lgb.as_os_str()),
+        Some(mock_xgb.as_os_str()),
+        Some(OsStr::new("")),
+    )
+    .expect("m3 oracle-parity mock run");
+
+    assert!(report.micro_kernels.is_empty());
+    assert!(report.inference_latency.is_empty());
+    assert_eq!(report.oracle_parity.len(), 2);
+
+    for wl in &report.oracle_parity {
+        assert_eq!(wl.runs.len(), 6);
+        assert_eq!(wl.parity.len(), 8);
+        for run in &wl.runs {
+            match &run.outcome {
+                M3OracleRunStatus::Completed(m) => {
+                    assert!(m.train_total_ms.is_finite() && m.train_total_ms >= 0.0);
+                    assert!(m.predict_ms.is_finite() && m.predict_ms >= 0.0);
+                    if matches!(
+                        run.engine,
+                        M3OracleEngine::ArborsumLeafwise | M3OracleEngine::ArborsumDepthwise
+                    ) {
+                        let q = m.quantize_ms.expect("quantize_ms");
+                        let b = m.boost_ms.expect("boost_ms");
+                        assert!((m.train_total_ms - (q + b)).abs() < 1e-12);
+                        assert_eq!(m.num_trees, Some(25));
+                        assert!(m.total_leaves.is_some_and(|l| l >= 25));
+                        assert!(m.quantized_memory_bytes.is_some_and(|b| b > 0));
+                        assert_eq!(m.determinism_1t_vs_nt_verified, Some(true));
+                        assert_eq!(m.determinism_checked_trees, Some(25));
+                    }
+                }
+                M3OracleRunStatus::Skipped { reason } => panic!("unexpected skip: {reason}"),
+            }
+        }
+
+        // Verify ArborSum vs C++ oracle parity pairs exist and contain finite diagnostics.
+        assert!(wl.parity.iter().any(|p| {
+            p.lhs_engine == M3OracleEngine::ArborsumLeafwise
+                && p.rhs_engine == M3OracleEngine::LightgbmCol
+                && p.metrics.pearson_r.is_finite()
+                && p.metrics.spearman_rho.is_finite()
+        }));
+        assert!(wl.parity.iter().any(|p| {
+            p.lhs_engine == M3OracleEngine::ArborsumDepthwise
+                && p.rhs_engine == M3OracleEngine::XgboostDepthwise
+        }));
+    }
+
+    // Check held-out ground-truth quality on both regression and binary workloads.
+    let reg_arbor = &report.oracle_parity[0].runs[0];
+    match &reg_arbor.outcome {
+        M3OracleRunStatus::Completed(m) => match &m.eval {
+            GroundTruthEval::Regression(r) => {
+                assert!(r.rmse.is_finite() && r.rmse < r.null_rmse);
+                assert!(r.r2 > 0.4, "expected positive R2, got {}", r.r2);
+            }
+            GroundTruthEval::Binary(_) => panic!("expected regression eval"),
+        },
+        M3OracleRunStatus::Skipped { .. } => panic!("arborsum cannot be skipped"),
+    }
+
+    let bin_arbor = &report.oracle_parity[1].runs[0];
+    match &bin_arbor.outcome {
+        M3OracleRunStatus::Completed(m) => match &m.eval {
+            GroundTruthEval::Binary(b) => {
+                assert!(b.logloss.is_finite() && b.logloss < 0.65);
+                assert!(b.accuracy > 0.65);
+            }
+            GroundTruthEval::Regression(_) => panic!("expected binary eval"),
+        },
+        M3OracleRunStatus::Skipped { .. } => panic!("arborsum cannot be skipped"),
+    }
+
+    let md = render_m3_bench_markdown(&report);
+    assert!(md.contains("## End-to-End GBDT & C++ Oracle Quality, Timing & Peak RSS"));
+    assert!(md.contains("## Cross-Engine Numerical Parity"));
+    assert!(md.contains("`arborsum-leafwise` vs `lightgbm-col`"));
+    assert!(md.contains("`arborsum-depthwise` vs `xgboost-depthwise`"));
+}
+
+#[test]
+fn m3_bench_inference_latency_verifies_single_vs_batch_and_1t_vs_nt_bit_exact() {
+    let report_1t = run_m3_bench_with_env(
+        &M3BenchConfig {
+            suite: M3Suite::InferenceLatency,
+            scale: M3Scale::Smoke,
+            smoke: true,
+            threads: Some(1),
+            ..M3BenchConfig::default()
+        },
+        None,
+        None,
+        Some(OsStr::new("")),
+    )
+    .expect("m3 inference 1T smoke");
+
+    let report_3t = run_m3_bench_with_env(
+        &M3BenchConfig {
+            suite: M3Suite::InferenceLatency,
+            scale: M3Scale::Smoke,
+            smoke: true,
+            threads: Some(3),
+            ..M3BenchConfig::default()
+        },
+        None,
+        None,
+        Some(OsStr::new("")),
+    )
+    .expect("m3 inference 3T smoke");
+
+    assert_eq!(report_1t.inference_latency.len(), 1);
+    assert_eq!(report_3t.inference_latency.len(), 1);
+    let i1 = &report_1t.inference_latency[0];
+    let i3 = &report_3t.inference_latency[0];
+
+    assert_eq!(i1.n_trees, 50);
+    assert_eq!(i3.n_trees, 50);
+    assert_eq!(i1.checksum_u64, i3.checksum_u64);
+    assert_eq!(i3.checksum_hex, format!("0x{:016x}", i3.checksum_u64));
+    assert!(i3.single_vs_batch_bit_exact);
+    assert!(i3.batch_1t_vs_nt_bit_exact);
+    assert!(i3.single_f32_stats.min_ns <= i3.single_f32_stats.median_ns);
+    assert!(i3.single_f32_stats.p95_ns <= i3.single_f32_stats.p99_ns);
+    assert!(i3.single_f32_stats.p99_ns <= i3.single_f32_stats.max_ns);
+    assert!(i3.single_f64_stats.median_ns.is_finite() && i3.single_f64_stats.median_ns >= 0.0);
+    assert!(i3.batch_1t_mrows_per_sec.is_finite() && i3.batch_1t_mrows_per_sec > 0.0);
+    assert!(i3.batch_nt_mrows_per_sec.is_finite() && i3.batch_nt_mrows_per_sec > 0.0);
+    assert!(i3.batch_scaling_speedup.is_finite() && i3.batch_scaling_speedup > 0.0);
+}
+
+#[test]
+fn m3_bench_backend_filters_and_perf_worker_execution() {
+    let scalar_only = run_m3_bench_with_env(
+        &M3BenchConfig {
+            suite: M3Suite::MicroKernels,
+            scale: M3Scale::Smoke,
+            smoke: true,
+            threads: Some(2),
+            backend: M3BackendMode::Scalar,
+            ..M3BenchConfig::default()
+        },
+        None,
+        None,
+        Some(OsStr::new("")),
+    )
+    .expect("scalar-only micro-kernels");
+    assert!(!scalar_only.micro_kernels.is_empty());
+    assert!(
+        scalar_only
+            .micro_kernels
+            .iter()
+            .all(|e| e.backend != "avx2")
+    );
+
+    if is_avx2_available() {
+        let avx2_only = run_m3_bench_with_env(
+            &M3BenchConfig {
+                suite: M3Suite::MicroKernels,
+                scale: M3Scale::Smoke,
+                smoke: true,
+                threads: Some(2),
+                backend: M3BackendMode::Avx2,
+                ..M3BenchConfig::default()
+            },
+            None,
+            None,
+            Some(OsStr::new("")),
+        )
+        .expect("avx2-only micro-kernels");
+        assert!(!avx2_only.micro_kernels.is_empty());
+        assert!(
+            avx2_only
+                .micro_kernels
+                .iter()
+                .all(|e| e.backend != "scalar")
+        );
+    }
+
+    let worker_cfg = M3BenchConfig {
+        scale: M3Scale::Smoke,
+        smoke: true,
+        threads: Some(2),
+        n_estimators: 5,
+        ..M3BenchConfig::default()
+    };
+    run_m3_perf_worker(&worker_cfg, "micro:hist_dense_contiguous_uniform:scalar")
+        .expect("micro perf-worker scalar");
+    run_m3_perf_worker(&worker_cfg, "micro:hist_subtract_100f_x_256b:scalar")
+        .expect("micro subtract perf-worker scalar");
+    run_m3_perf_worker(&worker_cfg, "oracle:dense-regression:arborsum-leafwise")
+        .expect("oracle perf-worker leafwise");
+
+    assert!(run_m3_perf_worker(&worker_cfg, "bad_spec").is_err());
+    assert!(run_m3_perf_worker(&worker_cfg, "micro:unknown:scalar").is_err());
+    assert!(run_m3_perf_worker(&worker_cfg, "oracle:dense-regression:unknown").is_err());
+}
+
+#[test]
+fn m3_bench_json_and_markdown_full_report_roundtrip() {
+    let tmp = TempDirGuard::new("m3_roundtrip");
+    let json_path = tmp.path().join("m3_report.json");
+    let md_path = tmp.path().join("m3_report.md");
+
+    let report = run_m3_bench_with_env(
+        &M3BenchConfig {
+            suite: M3Suite::All,
+            scale: M3Scale::Smoke,
+            smoke: true,
+            threads: None,
+            n_estimators: 12,
+            ..M3BenchConfig::default()
+        },
+        None,
+        None,
+        Some(OsStr::new("")),
+    )
+    .expect("m3 full smoke run");
+
+    assert_eq!(report.requested_threads, None);
+    assert_eq!(
+        report.effective_threads,
+        report.topology.default_num_threads
+    );
+
+    write_json_file(&report, &json_path).expect("write m3 json");
+    let md = render_m3_bench_markdown(&report);
+    write_text_file(&md, &md_path).expect("write m3 markdown");
+
+    let loaded: M3BenchReport =
+        serde_json::from_str(&fs::read_to_string(&json_path).expect("read json"))
+            .expect("deserialize m3 json");
+    assert_eq!(loaded.arborsum_version, report.arborsum_version);
+    assert_eq!(loaded.suite, report.suite);
+    assert_eq!(loaded.scale, report.scale);
+    assert_eq!(loaded.effective_threads, report.effective_threads);
+    assert_eq!(loaded.topology, report.topology);
+    assert_eq!(loaded.micro_kernels.len(), report.micro_kernels.len());
+    assert_eq!(
+        loaded.micro_kernel_speedups.len(),
+        report.micro_kernel_speedups.len()
+    );
+    assert_eq!(loaded.oracle_parity.len(), report.oracle_parity.len());
+    assert_eq!(
+        loaded.inference_latency.len(),
+        report.inference_latency.len()
+    );
+
+    for (a, b) in loaded.micro_kernels.iter().zip(report.micro_kernels.iter()) {
+        assert_eq!(a.benchmark, b.benchmark);
+        assert_eq!(a.variant, b.variant);
+        assert_eq!(a.checksum_u64, b.checksum_u64);
+        assert!((a.stats.median_ns - b.stats.median_ns).abs() < 1e-12);
+    }
+    for (a, b) in loaded
+        .inference_latency
+        .iter()
+        .zip(report.inference_latency.iter())
+    {
+        assert_eq!(a.n_trees, b.n_trees);
+        assert_eq!(a.checksum_u64, b.checksum_u64);
+        assert!((a.batch_nt_mrows_per_sec - b.batch_nt_mrows_per_sec).abs() < 1e-12);
+    }
+
+    let md_back = fs::read_to_string(&md_path).expect("read markdown");
+    assert!(md_back.contains("## Histogram Micro-Kernels (Scalar vs AVX2 & Sparse vs Dense)"));
+    assert!(md_back.contains("## Micro-Kernel Speedup Ratios"));
+    assert!(md_back.contains("## End-to-End GBDT & C++ Oracle Quality, Timing & Peak RSS"));
+    assert!(md_back.contains("## CPU Inference Latency & Zero-Alloc Batch Scaling"));
 }

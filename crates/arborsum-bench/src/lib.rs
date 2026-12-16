@@ -13,6 +13,8 @@
 //!   scratch-arena micro-benchmarks (`arborsum-bench bench-m1`).
 //! - [`m2_bench`]: Milestone M2 streaming quantization and SIMD/branchless sample partitioning
 //!   micro-benchmarks (`arborsum-bench bench-m2`).
+//! - [`m3_bench`]: Milestone M3 histogram micro-kernels, C++ oracle parity, and CPU inference
+//!   latency benchmarks (`arborsum-bench bench-m3`).
 //! - [`oracle`]: OSS-clean binary discovery and aligned LightGBM + `xgb_oracle` benchmarking.
 //! - [`report`]: Structured `serde_json` and GitHub-Flavored Markdown report rendering.
 
@@ -21,6 +23,7 @@
 pub mod csv_io;
 pub mod m1_bench;
 pub mod m2_bench;
+pub mod m3_bench;
 pub mod oracle;
 pub mod parity;
 pub mod perf;

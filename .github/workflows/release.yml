@@ -105,12 +105,12 @@ jobs:
         run: |
           cargo +nightly miri test -p arborsum-core --lib -- --skip synthetic:: --skip marsaglia_normal_pair
 
-      - name: Run Miri (+AVX2 Strict Provenance) on AVX2 partition kernels
+      - name: Run Miri (+AVX2 Strict Provenance) on AVX2 partition and histogram kernels
         env:
           RUSTFLAGS: "-C target-feature=+avx2"
           MIRIFLAGS: "-Zmiri-strict-provenance"
         run: |
-          cargo +nightly miri test -p arborsum-core --lib partition::
+          cargo +nightly miri test -p arborsum-core --lib -- partition:: kernels::
 
   publish:
     name: Dry-Run & Publish to crates.io

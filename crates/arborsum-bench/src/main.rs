@@ -12,6 +12,10 @@ use arborsum_bench::m2_bench::{
     M2BackendMode, M2BenchConfig, M2DeterminismMode, M2Scale, M2Suite, render_m2_bench_markdown,
     run_m2_bench, run_m2_perf_worker,
 };
+use arborsum_bench::m3_bench::{
+    M3_NUMERICAL_WORKLOADS, M3BackendMode, M3BenchConfig, M3Scale, M3Suite,
+    render_m3_bench_markdown, run_m3_bench, run_m3_perf_worker,
+};
 use arborsum_bench::oracle::{OracleCompareConfig, run_oracle_compare};
 use arborsum_bench::report::{
     render_generate_markdown, render_oracle_compare_markdown, run_generate, write_json_file,
@@ -43,6 +47,9 @@ enum Command {
     /// Run Milestone M2 streaming quantization and SIMD/scalar sample partitioning micro-benchmarks.
     #[command(name = "bench-m2")]
     BenchM2(BenchM2Args),
+    /// Run Milestone M3 histogram micro-kernels, C++ oracle parity, and CPU inference benchmarks.
+    #[command(name = "bench-m3")]
+    BenchM3(BenchM3Args),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -100,6 +107,16 @@ impl From<ScaleArg> for WorkloadScale {
 }
 
 impl From<ScaleArg> for M2Scale {
+    fn from(value: ScaleArg) -> Self {
+        match value {
+            ScaleArg::Smoke => Self::Smoke,
+            ScaleArg::Standard => Self::Standard,
+            ScaleArg::Full => Self::Full,
+        }
+    }
+}
+
+impl From<ScaleArg> for M3Scale {
     fn from(value: ScaleArg) -> Self {
         match value {
             ScaleArg::Smoke => Self::Smoke,
@@ -408,6 +425,178 @@ struct BenchM2Args {
     perf_worker: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum M3SuiteArg {
+    /// Run all three Milestone M3 suites (`micro-kernels`, `oracle-parity`, `inference-latency`).
+    #[value(name = "all")]
+    All,
+    /// Run only scalar vs AVX2 and sparse vs dense histogram micro-kernel benchmarks.
+    #[value(name = "micro-kernels")]
+    MicroKernels,
+    /// Run only end-to-end ArborSum vs LightGBM / XGBoost differential parity benchmarks.
+    #[value(name = "oracle-parity")]
+    OracleParity,
+    /// Run only single-row latency and zero-alloc batch CPU inference scaling benchmarks.
+    #[value(name = "inference-latency")]
+    InferenceLatency,
+}
+
+impl From<M3SuiteArg> for M3Suite {
+    fn from(value: M3SuiteArg) -> Self {
+        match value {
+            M3SuiteArg::All => Self::All,
+            M3SuiteArg::MicroKernels => Self::MicroKernels,
+            M3SuiteArg::OracleParity => Self::OracleParity,
+            M3SuiteArg::InferenceLatency => Self::InferenceLatency,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum M3WorkloadArg {
+    /// Run all four M3 numerical canonical workloads.
+    #[value(name = "all")]
+    All,
+    /// Dense numerical regression with informative missingness.
+    #[value(name = "dense-reg", alias = "dense-regression")]
+    DenseReg,
+    /// Dense numerical binary classification.
+    #[value(name = "dense-bin", alias = "dense-binary")]
+    DenseBin,
+    /// Time-ordered streaming quantitative panel.
+    #[value(name = "quant-panel", alias = "streaming-quant-panel")]
+    QuantPanel,
+    /// Wide sparse matrix with mutually-exclusive feature bundles.
+    #[value(name = "wide-sparse", alias = "wide-sparse-efb")]
+    WideSparse,
+}
+
+impl M3WorkloadArg {
+    fn resolve(self) -> Vec<WorkloadKind> {
+        match self {
+            Self::All => M3_NUMERICAL_WORKLOADS.to_vec(),
+            Self::DenseReg => vec![WorkloadKind::DenseRegression],
+            Self::DenseBin => vec![WorkloadKind::DenseBinary],
+            Self::QuantPanel => vec![WorkloadKind::StreamingQuantPanel],
+            Self::WideSparse => vec![WorkloadKind::WideSparseEfb],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum M3BackendArg {
+    /// Benchmark both Scalar and AVX2 histogram kernels head-to-head.
+    #[value(name = "both")]
+    Both,
+    /// Benchmark only the safe scalar histogram kernel backend.
+    #[value(name = "scalar")]
+    Scalar,
+    /// Benchmark only the AVX2 histogram kernel backend.
+    #[value(name = "avx2")]
+    Avx2,
+}
+
+impl From<M3BackendArg> for M3BackendMode {
+    fn from(value: M3BackendArg) -> Self {
+        match value {
+            M3BackendArg::Both => Self::Both,
+            M3BackendArg::Scalar => Self::Scalar,
+            M3BackendArg::Avx2 => Self::Avx2,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct BenchM3Args {
+    /// Benchmark suite selector (`all`, `micro-kernels`, `oracle-parity`, `inference-latency`).
+    #[arg(long, value_enum, default_value_t = M3SuiteArg::All)]
+    suite: M3SuiteArg,
+    /// Dataset scale tier (`--smoke` overrides this to `smoke`).
+    #[arg(long, value_enum, default_value_t = ScaleArg::Standard)]
+    scale: ScaleArg,
+    /// Numerical canonical workload selector for `oracle-parity`.
+    #[arg(long, value_enum, default_value_t = M3WorkloadArg::All)]
+    workload: M3WorkloadArg,
+    /// Master deterministic PRNG seed for dataset generation and model training.
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    /// Explicit thread count (omitted auto-detects L3-coherent cores via `CpuTopology::detect()`).
+    #[arg(long)]
+    threads: Option<usize>,
+    /// Busy-wait spin iterations before OS condition-variable parking.
+    #[arg(long, default_value_t = DEFAULT_SPIN_ITERS)]
+    spin_iters: u32,
+    /// Micro-kernel backend filter (`both`, `scalar`, `avx2`).
+    #[arg(long, value_enum, default_value_t = M3BackendArg::Both)]
+    backend: M3BackendArg,
+    /// Number of boosting iterations for `oracle-parity`.
+    #[arg(long, default_value_t = 50)]
+    n_estimators: u32,
+    /// Boosting learning rate (`eta`).
+    #[arg(long, default_value_t = 0.1)]
+    learning_rate: f64,
+    /// Maximum leaves per tree (`num_leaves` / `max_leaves`).
+    #[arg(long, default_value_t = 31)]
+    num_leaves: u32,
+    /// Maximum histogram bins per feature.
+    #[arg(long, default_value_t = 255)]
+    max_bin: u16,
+    /// Optional explicit tree depth cap.
+    #[arg(long)]
+    max_depth: Option<u32>,
+    /// Minimum sample count per child leaf (`1` aligns with XGBoost's hessian-only eligibility).
+    #[arg(long, default_value_t = 1)]
+    min_child_samples: u32,
+    /// Minimum child Hessian sum (`min_sum_hessian_in_leaf` / `min_child_weight`).
+    #[arg(long, default_value_t = 1.0)]
+    min_child_weight: f64,
+    /// L2 leaf weight regularization (`lambda_l2` / `reg_lambda`).
+    #[arg(long, default_value_t = 1.0)]
+    reg_lambda: f64,
+    /// L1 leaf weight regularization (`lambda_l1` / `reg_alpha`).
+    #[arg(long, default_value_t = 0.0)]
+    reg_alpha: f64,
+    /// Minimum split loss reduction (`min_gain_to_split` / `min_split_loss`).
+    #[arg(long, default_value_t = 0.0)]
+    min_split_gain: f64,
+    /// Enforce bit-exact `1T == NT` determinism in ArborSum and `deterministic=true` in LightGBM.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    deterministic: bool,
+    /// Also evaluate `arborsum-depthwise` and `xgboost-depthwise` in `oracle-parity`.
+    #[arg(long, default_value_t = false)]
+    include_depthwise: bool,
+    /// Run fast smoke dimensions, iteration counts, and 50-tree inference for CI and verification.
+    #[arg(long, default_value_t = false)]
+    smoke: bool,
+    /// Collect Linux `perf stat -x, --no-scale` hardware counters during micro-kernel and oracle runs.
+    #[arg(long, default_value_t = false)]
+    perf_stat: bool,
+    /// Optional CPU list passed to `taskset -c <LIST>` outside `perf stat` (e.g. `0`, `0-5`, `0-15`).
+    #[arg(long)]
+    pin_cpus: Option<String>,
+    /// Optional persistent working directory for oracle CSVs, models, and prediction files.
+    #[arg(long)]
+    work_dir: Option<PathBuf>,
+    /// Explicit path to the `lightgbm` executable (overrides `ARBORSUM_LIGHTGBM_BIN` and `PATH`).
+    #[arg(long)]
+    lightgbm_bin: Option<PathBuf>,
+    /// Explicit path to the `xgb_oracle` executable (overrides `ARBORSUM_XGBOOST_BIN` and `PATH`).
+    #[arg(long)]
+    xgboost_bin: Option<PathBuf>,
+    /// Exit with an error if either LightGBM or `xgb_oracle` cannot be located.
+    #[arg(long, default_value_t = false)]
+    require_oracles: bool,
+    /// Optional path to write structured JSON report.
+    #[arg(long)]
+    json_out: Option<PathBuf>,
+    /// Optional path to write GitHub-Flavored Markdown report.
+    #[arg(long)]
+    md_out: Option<PathBuf>,
+    /// Internal single-target worker used when `--perf-stat` spawns monitored subprocesses.
+    #[arg(long, hide = true)]
+    perf_worker: Option<String>,
+}
+
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Generate(args) => {
@@ -498,6 +687,50 @@ fn run(cli: Cli) -> Result<()> {
             }
             let report = run_m2_bench(&cfg)?;
             let md = render_m2_bench_markdown(&report);
+            print!("{md}");
+            if let Some(md_path) = &args.md_out {
+                write_text_file(&md, md_path)?;
+            }
+            if let Some(json_path) = &args.json_out {
+                write_json_file(&report, json_path)?;
+            }
+            Ok(())
+        }
+        Command::BenchM3(args) => {
+            let cfg = M3BenchConfig {
+                suite: args.suite.into(),
+                scale: args.scale.into(),
+                workloads: args.workload.resolve(),
+                seed: args.seed,
+                threads: args.threads,
+                spin_iters: args.spin_iters,
+                backend: args.backend.into(),
+                smoke: args.smoke,
+                n_estimators: args.n_estimators,
+                learning_rate: args.learning_rate,
+                num_leaves: args.num_leaves,
+                max_bin: args.max_bin,
+                max_depth: args.max_depth,
+                min_child_samples: args.min_child_samples,
+                min_child_weight: args.min_child_weight,
+                reg_lambda: args.reg_lambda,
+                reg_alpha: args.reg_alpha,
+                min_split_gain: args.min_split_gain,
+                deterministic: args.deterministic,
+                include_depthwise: args.include_depthwise,
+                train_fraction: 0.8,
+                pin_cpus: args.pin_cpus,
+                work_dir: args.work_dir,
+                lightgbm_bin: args.lightgbm_bin,
+                xgboost_bin: args.xgboost_bin,
+                perf_stat: args.perf_stat,
+                require_oracles: args.require_oracles,
+            };
+            if let Some(worker_spec) = args.perf_worker {
+                return run_m3_perf_worker(&cfg, &worker_spec);
+            }
+            let report = run_m3_bench(&cfg)?;
+            let md = render_m3_bench_markdown(&report);
             print!("{md}");
             if let Some(md_path) = &args.md_out {
                 write_text_file(&md, md_path)?;

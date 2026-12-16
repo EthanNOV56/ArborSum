@@ -2,7 +2,7 @@
 
 **ArborSum** is a pure-Rust, CPU-first, zero-FFI tree-model suite targeting high throughput, numerical rigor, and predictable memory behavior.
 
-> **Status:** Milestones `M0` (workspace, core primitives, benchmark harness), `M1` (topology-aware spin-then-park `ThreadPool`, 64B/128B aligned `AlignedVec` & `TrainingScratchArena`, CI/Miri/MSRV gates), and `M2` (numerically hardened `BinMapper`, deterministic `ReservoirSampler`, two-pass `StreamingRowBlockBuilder`, 64B-aligned `QuantizedDataset`, zero-allocation AVX2/scalar `DataPartition`, and `bench-m2`) are implemented and verified. Subsequent milestone components (`M3`–`M7`) remain planned until implemented and verified.
+> **Status:** Milestones `M0` (workspace, core primitives, benchmark harness), `M1` (topology-aware spin-then-park `ThreadPool`, 64B/128B aligned `AlignedVec` & `TrainingScratchArena`, CI/Miri/MSRV gates), `M2` (numerically hardened `BinMapper`, deterministic `ReservoirSampler`, two-pass `StreamingRowBlockBuilder`, 64B-aligned `QuantizedDataset`, zero-allocation AVX2/scalar `DataPartition`, and `bench-m2`), and `M3` (scalar/AVX2 histogram accumulation and cancellation-guarded subtraction kernels, overflow-safe `L2`/`BinaryLogLoss` objectives, 32-byte cache-aligned `FlatTree`/`TreeEnsemble` tiled CPU inference, zero-allocation leaf-wise/depth-wise `arborsum-gbdt` trainer with `0`-ULP `1T == NT` determinism, `arborsum` facade exports, and `bench-m3`) are implemented and verified. Subsequent milestone components (`M4`–`M7`) remain planned until implemented and verified.
 
 ---
 

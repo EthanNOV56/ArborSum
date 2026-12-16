@@ -9,7 +9,7 @@
 
 **ArborSum** is a pure-Rust library for tree models. It aims to be a reference implementation for training, inference, and explanation across algorithms and hardware backends. The first backend targets CPUs, with an emphasis on numerical accuracy, predictable memory use, and speed.
 
-Today you can build and validate trees, run single-row or batched inference, and quantize dense or sparse data. The core also includes histogram kernels and objectives for regression and binary classification. End-to-end training and TreeSHAP are on the roadmap.
+Today you can quantize dense or sparse data, train leaf-wise and depth-wise histogram GBDT models for regression and binary classification, and run single-row or batched inference. Additional objectives, model codecs, random forests, and TreeSHAP are on the roadmap.
 
 [Architecture and roadmap](docs/ARCHITECTURE.md) · [Engineering guidelines](AGENTS.md) · [Brand assets](assets/README.md)
 
@@ -73,7 +73,7 @@ The default build covers the production crates. The workspace tests also cover t
 | Layer | Crate | Current scope |
 | --- | --- | --- |
 | L0 | [`arborsum-core`](crates/arborsum-core/src/lib.rs) | Dependency-free numeric primitives, parallel runtime, aligned buffers, quantization, partitioning, histograms, objectives, and flat-tree inference |
-| L1 | [`arborsum-gbdt`](crates/arborsum-gbdt/src/lib.rs) | Validated boosting configuration for the planned histogram-based trainer |
+| L1 | [`arborsum-gbdt`](crates/arborsum-gbdt/src/lib.rs) | Histogram GBDT trainer (leaf-wise and depth-wise) for L2 regression and binary log-loss |
 | L1 | [`arborsum-forest`](crates/arborsum-forest/src/lib.rs) | Configuration for CART, random forests, ExtraTrees, and isolation forests |
 | L1 | [`arborsum-shap`](crates/arborsum-shap/src/lib.rs) | Checked output layout for TreeSHAP |
 | L2 | [`arborsum`](crates/arborsum/src/lib.rs) | Public entry point re-exporting the core and algorithm crates |
@@ -84,7 +84,7 @@ The default build covers the production crates. The workspace tests also cover t
 - **M0** established the crate boundaries, configuration checks, deterministic random number generators, five synthetic workloads, and the benchmark harness.
 - **M1** added a topology-aware thread pool, cache-aligned storage, and reusable training buffers.
 - **M2** added two-pass streaming quantization, dense and CSR input views, and scalar and AVX2 sample partitioning.
-- **M3 is in progress.** The core now includes [histogram and objective kernels](crates/arborsum-core/src/kernels/mod.rs), [flat trees and ensembles](crates/arborsum-core/src/tree/ir.rs), and [tiled CPU inference](crates/arborsum-core/src/tree/predict.rs). The GBDT trainer is still pending.
+- **M3** added [histogram and objective kernels](crates/arborsum-core/src/kernels/mod.rs), [flat trees and ensembles](crates/arborsum-core/src/tree/ir.rs), [tiled CPU inference](crates/arborsum-core/src/tree/predict.rs), and the [`arborsum-gbdt`](crates/arborsum-gbdt/src/lib.rs) leaf-wise and depth-wise trainer.
 
 ## Development and benchmarks
 
@@ -96,6 +96,7 @@ just ci
 just bench-generate --workload all --scale smoke
 just bench-m1 --suite all --smoke --threads 4
 just bench-m2 --suite all --smoke --threads 4
+just bench-m3 --suite all --smoke --threads 4
 ```
 
 For live comparisons, put `lightgbm` and [`xgb_oracle`](crates/arborsum-bench/tools/xgb_oracle.cpp) on `PATH`, or set `ARBORSUM_LIGHTGBM_BIN` and `ARBORSUM_XGBOOST_BIN`. The following command requires both executables.
@@ -115,7 +116,7 @@ just bench-oracle --workload all --scale smoke --threads 4 --require-oracles
 | Check, test, or lint the workspace | `just check`, `just test`, `just clippy` |
 | Build documentation | `just doc` |
 | Audit dependencies or check the minimum Rust version | `just deny`, `just msrv` |
-| Check core logic and AVX2 partition kernels under Miri | `just miri`, `just miri-avx2` |
+| Check core logic and AVX2 partition and histogram kernels under Miri | `just miri`, `just miri-avx2` |
 | Build the benchmark binary | `just bench-build` |
 
 </details>
