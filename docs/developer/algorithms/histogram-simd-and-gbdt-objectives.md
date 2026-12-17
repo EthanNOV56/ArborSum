@@ -1,0 +1,76 @@
+# Histogram SIMD Kernels & GBDT Objectives / Split Finding
+
+Covers `arborsum_core::kernels::{histogram, objective, simd_x86}` and `arborsum_gbdt::{objective, split, builder, metrics}`.
+
+---
+
+## 1. Histogram Accumulation & Guarded Subtraction (`kernels::histogram`)
+
+### 1.1 Cache-Line-Isolated `LeafHistLayout`
+Every non-trivial feature $f$ receives a slot offset aligned to `FEATURE_BIN_STRIDE = 16` bins:
+- `16 * sizeof(HistBin) = 256 B` (4 cache lines / 2 spatial-prefetcher sectors)
+- `16 * sizeof(u32) = 64 B` (1 exact cache line)
+
+Column-parallel workers never share a cache line across adjacent features.
+
+### 1.2 4-Buffer Stack-Unrolled Dense & 3-Tier Sparse Builders
+Dense random scatter-add `hist[bin] += gh` suffers severe store-to-load forwarding stalls whenever consecutive rows hit the same bin (e.g., low-cardinality or heavy-duplicate features). ArborSum eliminates this hazard via:
+- **4-buffer stack unrolling:** Maintains 4 independent stack-allocated `(HistBin, u32)` accumulators for `DenseU4` (`<= 16` bins), `DenseU8` (`<= 256` bins), and `DenseU16` up to `DENSE_U16_MAX_4BUF_BINS = 384` (`4 * 384 * 20 B = 30.0 KiB < 32 KiB` L1d), processing 4 rows per loop iteration into independent buffers before a linear 4-way sum.
+- **Zero-GPR AVX2 widening (`kernels/simd_x86.rs`):** Widens packed `GradHess` (`f32, f32`) directly in vector registers via `vcvtps2pd` (`_mm_cvtps_pd`) and adds directly into `HistBin` (`__m128d`) without bouncing through GPRs.
+- **3-tier sparse histogram kernels:** Dynamically chooses between direct contiguous scan (root leaf), merge-join scan (dense leaf with high fill fraction), and binary-search / block-skip scan (small leaf on sparse column), followed by `reconstruct_most_freq_bin_from_hist` computing `mfb = leaf_total - sum_{b != mfb} bin[b]` under the `2^20` cancellation guard.
+
+### 1.3 Squared-Guard AVX2 Histogram Subtraction
+When splitting a parent leaf into `(small_child, large_child)`, ArborSum builds only `small_child` and computes `large_child = parent - small_child` provided `sub_depth < DEFAULT_MAX_HIST_SUB_DEPTH (8)`.
+
+For every non-empty bin (`diff_count > 0`), subtraction checks three cancellation triggers:
+1. Non-positive or non-finite Hessian (`diff_h <= 0.0 || !diff_h.is_finite() || !diff_g.is_finite()`).
+2. Hessian cancellation: `max(|p_h|, |s_h|) > R * diff_h` where $R = 2^{20} = 1{,}048{,}576$ (retaining $\ge 32$ valid `f64` mantissa bits).
+3. Gradient cancellation: `max(|p_g|, |s_g|) > R * max(|diff_g|, sqrt(diff_h))`.
+
+In AVX2 (`simd_x86.rs`), trigger (3) avoids `vsqrtsd` on the hot path by testing the provably safe squared inequality `mg * mg <= CANCELLATION_R2_SAFE * diff_h` (where `CANCELLATION_R2_SAFE = R^2 * 0.999_999_999` and `mg <= 1e150`), achieving **`9.98x` speedup (`123.59 GB/s`)** over scalar with `0`-ULP parity. If ANY bin trips the guard, `subtract_histograms_in_place` returns `SubtractionStatus::NeedsRecompute` and `GbdtWorkspace` recomputes that leaf directly from rows.
+
+### 1.4 LPT Dynamic Work-Stealing & `O(1)` Skips
+In column-wise mode, `GbdtWorkspace` profiles each `ExecutionGroup`'s scan cost once (`ExecGroupCostProfile`), sorts active groups in Longest Processing Time (LPT) descending order, and claims them dynamically across `ThreadPool` with `O(1)` skips for empty sparse leaves/blocks and constant leaves.
+
+---
+
+## 2. All Nine GBDT Objectives & Leaf Renewal (`kernels::objective`, `gbdt::objective`)
+
+| Objective | Sample Gradient $g_i$ | Sample Hessian $h_i$ | PostTransform / Notes |
+| --- | --- | --- | --- |
+| `L2` | $f_i - y_i$ | $1$ | `Identity`; init = weighted mean |
+| `L1` | $\operatorname{sign}(f_i - y_i)$ | $1$ | `Identity`; exact regularized weighted median leaf renewal |
+| `Huber { delta }` | $\text{clamp}(r_i, -\delta, \delta)$ | $\mathbf{1}[|r_i| \le \delta]$ | `Identity`; exact Huber init-score Newton/bisection solver |
+| `Quantile { alpha }` | $(1 - \alpha)\mathbf{1}[r_i > 0] - \alpha\mathbf{1}[r_i < 0]$ | $1$ | `Identity`; exact regularized weighted $\alpha$-quantile leaf renewal |
+| `Poisson { max_delta_step }` | $e^{\hat{f}_i} - y_i$ | $\max(e^{\hat{f}_i}, 10^{-16})$ | `Exp`; $\hat{f}_i = \operatorname{clamp}(f_i, -50, 50)$ |
+| `Tweedie { variance_power = p }` | $-y_i e^{(1-p)\hat{f}_i} + e^{(2-p)\hat{f}_i}$ | $\max((2-p)e^{(2-p)\hat{f}_i} - (1-p)y_i e^{(1-p)\hat{f}_i}, 10^{-16})$ | `Exp`; $p \in (1, 2)$, $\hat{f}_i \in [-50, 50]$ |
+| `BinaryLogLoss` | $\sigma(f_i) - y_i$ | $\max(\sigma(f_i)(1 - \sigma(f_i)), 10^{-16})$ | `Sigmoid`; branch-split overflow-free `sigmoid_pair_f64` |
+| `MulticlassSoftmax { K }` | $p_{i,k} - \mathbf{1}[y_i = k]$ | $\max(2 p_{i,k}(1 - p_{i,k}), 10^{-16})$ | `Softmax`; max-shifted log-sum-exp |
+| `LambdaRank { k }` | $\sum_{y_i > y_j} \lambda_{ij} |\Delta \text{NDCG}_{ij}|$ | $\sum_{y_i > y_j} 2 \rho_{ij}(1 - \rho_{ij}) |\Delta \text{NDCG}_{ij}|$ | `Identity`; $G(y) = 2^y - 1$ ($y \le 30$), reusable `LambdaRankScratch` |
+
+### Regularized Weighted Quantile / Median Leaf Renewal
+For `L1` ($\alpha = 0.5$) and `Quantile`, quadratic Newton steps are suboptimal. After growing tree structure, `solve_regularized_weighted_quantile_in_place` minimizes the exact regularized pinball objective over leaf residuals $r_i = y_i - f_i$ with weights $w_i$ (scaled by GOSS multipliers when active), L1/L2 penalties $(\alpha_{\text{reg}}, \lambda_{\text{reg}})$, `max_delta_step`, `path_smooth`, and propagated monotone bounds `[min_bound, max_bound]` in zero heap allocations.
+
+---
+
+## 3. Exact Split Finding, Fisher Categoricals, GOSS & Constraints (`gbdt::split`)
+
+### 3.1 Exact Objective Gain & Tie-Breaking
+Let $T_\alpha(G) = \operatorname{sign}(G)\max(|G| - \alpha, 0)$. The unconstrained Newton step is $w^* = -T_\alpha(G) / (H + \lambda)$, optionally clamped by `max_delta_step` and `MonotoneBounds`, and blended by `path_smooth`:
+$$w_{\text{smooth}} = \frac{n \cdot w_{\text{clamp}} + \text{path\_smooth} \cdot w_{\text{parent}}}{n + \text{path\_smooth}}.$$
+When any clamp or smoothing shifts $w$ away from $w^*$, split gain evaluates the exact quadratic objective rather than $T_\alpha(G)^2 / (H + \lambda)$:
+$$J(G, H, w) = -\bigl(2 G w + (H + \lambda) w^2 + 2 \alpha |w|\bigr), \qquad \text{gain} = J_L + J_R - J_P.$$
+Candidates are accepted only if finite and strictly exceeding `min_split_gain.max(64 * f64::EPSILON * |J_P|)`, ranked by total order `(gain DESC, feature ASC, threshold_bin ASC, default_left DESC)`.
+
+### 3.2 Exact Fisher Optimal Categorical Partitioning & Complement-Aware Bitsets
+For categorical features:
+1. If active cardinality $\le \text{max\_cat\_to\_onehot}$, evaluates exact one-vs-rest splits first.
+2. Otherwise sorts active non-missing bins in $O(K \log K)$ ascending by smoothed Fisher ratio $G_k / (H_k + \text{cat\_smooth})$ and scans up to `max_cat_threshold` prefix cuts from both ends (`cat_l2` regularization, exact `u32` `min_data_per_group` eligibility).
+3. To guarantee **`0`-ULP routing parity** between quantized training and raw-float `FlatTree` inference across rare-folded, inactive, unseen, negative, and `NaN` categories, `encode_raw_categorical_bitset` uses complement-aware initialization:
+   - If `!default_left`: zero-initialize words and set bits for Left categories (unseen categories read `0` → Right).
+   - If `default_left`: `!0`-initialize words and clear bits for Right categories (unseen categories read `1` → Left).
+
+### 3.3 Monotone Constraints, Interaction Constraints & GOSS
+- **Monotone constraints ($c_f \in \{-1, 0, +1\}$):** Splits enforce $w_L \le w_R$ (for $+1$) or $w_L \ge w_R$ (for $-1$) and propagate midpoint child bounds `[min_bound, mid]` and `[mid, max_bound]` down the tree (`propagate_monotone_bounds`), holding across both Newton and quantile-renewed leaves.
+- **Interaction constraints (`InteractionTracker`):** Pre-allocates packed `u64` bitmasks per node; on split feature $f$, intersects the node's allowed mask with the union of groups containing the entire root-to-node feature path so every root-to-leaf path lies inside a single permitted group in $O(1)$ per feature check.
+- **Tie-immune $O(N)$ GOSS:** Retains top $a \cdot N$ rows by $|g_i|$ deterministically (tie-broken by row index), uniformly samples $b \cdot N$ rows from the remaining $(1 - a)N$ pool via Knuth Algorithm S, and scales their `(grad, hess)` by $(1 - a) / b$.

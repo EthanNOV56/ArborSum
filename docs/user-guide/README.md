@@ -1,0 +1,328 @@
+# ArborSum User Guide
+
+This guide walks through common production workflows in **ArborSum** (`v0.1.0`): selecting crates, feeding dense/sparse/streaming tabular data, training GBDT and forest ensembles, running zero-allocation CPU inference, computing exact TreeSHAP explanations, and exchanging models with LightGBM and XGBoost.
+
+---
+
+## 1. Adding ArborSum to Your Project
+
+Add the L2 facade crate `arborsum` for access to every algorithm and codec under one dependency:
+
+```toml
+[dependencies]
+arborsum = "0.1.0"
+```
+
+Or depend selectively on individual L0/L1 crates to keep compile times minimal:
+
+| Need | Dependency | Notes |
+| --- | --- | --- |
+| Inference & `.arbor`/JSON/LightGBM/XGBoost codecs only | `arborsum-core = "0.1.0"` | Zero external dependencies |
+| Histogram GBDT training & inference | `arborsum-gbdt = "0.1.0"` | `#![forbid(unsafe_code)]`, depends only on `arborsum-core` |
+| CART, Random Forest, ExtraTrees, Isolation Forest | `arborsum-forest = "0.1.0"` | `#![forbid(unsafe_code)]`, depends only on `arborsum-core` |
+| Exact TreeSHAP over any `TreeEnsemble` | `arborsum-shap = "0.1.0"` | `#![forbid(unsafe_code)]`, depends only on `arborsum-core` |
+| Full suite under one facade | `arborsum = "0.1.0"` | Re-exports `core`, `io`, `gbdt`, `forest`, `shap` |
+
+Every publishable crate targets **Rust 2024**, **MSRV 1.88**, and has **zero external crates** and **zero C/C++ FFI**.
+
+---
+
+## 2. Feeding Data: Zero-Copy Matrix Views & Streaming Quantization
+
+ArborSum never forces your caller to copy data into a proprietary DataFrame. All trainers, predictors, and SHAP explainers accept borrowed zero-copy views via [`RowBlockView`](../developer/specifications/arborsum-core.md):
+
+- `RowMajorView::try_new(&slice, n_rows, n_cols)` (`f32` or `f64`)
+- `ColMajorView::try_new(&slice, n_rows, n_cols)` (`f32` or `f64`, with `O(1)` zero-copy `slice_rows`)
+- `CsrView::try_new(n_rows, n_cols, indptr, indices, values)` (`f32` or `f64`, supporting non-zero `indptr[0]` for `O(1)` row slicing)
+
+### Missing Values & Non-Finite Policy
+- **`NaN`** is treated as an explicit missing value everywhere (never silently coerced to `0.0`).
+- **`±inf`** in feature matrices, targets, weights, or inference inputs is rejected upfront with `ArborError::InvalidFloat` at the earliest deterministic index.
+- **`-0.0`** is canonicalized to `+0.0` during binning and routing; all IEEE-754 subnormals are preserved without underflow collapse.
+
+### Streaming Two-Pass Quantization (Datasets Larger Than Dense `f64` RAM)
+When training on very large matrices or chunked streams, quantize in two streaming passes without materializing the full raw matrix in memory:
+
+```rust
+use arborsum::core::{
+    BinningConfig, DeterminismConfig, FeatureKind, Result, RowMajorView,
+    StreamingRowBlockBuilder, ThreadPool,
+};
+
+fn stream_quantize(chunks: &[&[f32]], chunk_rows: usize, n_cols: usize) -> Result<()> {
+    let pool = ThreadPool::new(4)?;
+    let kinds = vec![FeatureKind::Numerical; n_cols];
+    let mut builder = StreamingRowBlockBuilder::try_new(
+        &kinds,
+        BinningConfig::default(),
+        DeterminismConfig { seed: 42, deterministic: true, ..DeterminismConfig::default() },
+    )?;
+
+    // Pass 1: reservoir-sampled quantile estimation + exact global zero/missing counts.
+    for chunk in chunks {
+        let view = RowMajorView::try_new(chunk, chunk_rows, n_cols)?;
+        builder.push_pass1(view.into(), &pool)?;
+    }
+    let mut quantizer = builder.finish_pass1(&pool)?;
+
+    // Pass 2: direct quantization into 64-byte aligned DenseU4/DenseU8/DenseU16/Sparse columns.
+    for chunk in chunks {
+        let view = RowMajorView::try_new(chunk, chunk_rows, n_cols)?;
+        quantizer.push_pass2(view.into(), &pool)?;
+    }
+    let (dataset, mappers) = quantizer.finish()?;
+    assert_eq!(dataset.n_features(), mappers.len());
+    Ok(())
+}
+```
+
+You can then pass `(&dataset, &mappers)` directly to `GbdtBooster::fit_quantized*` or `RandomForestRegressor::fit_quantized` — quantizing once and reusing across hyperparameter sweeps or multiple objectives.
+
+---
+
+## 3. Training Histogram GBDT Models (`arborsum::gbdt`)
+
+### 3.1 Built-In Objectives & Tree Growth Policies
+`BoostingConfig` validates all hyperparameters without silent clamping:
+
+- **Growth policies:** `TreeGrowthPolicy::LeafWise { num_leaves, max_depth }` (default: `31` leaves) or `TreeGrowthPolicy::DepthWise { max_depth, max_leaves }`.
+- **9 built-in objectives (`ObjectiveSpec`):**
+  - Regression: `L2`, `L1` (regularized weighted median leaf renewal), `Huber { delta }`, `Quantile { alpha }`, `Poisson { max_delta_step }`, `Tweedie { variance_power }`.
+  - Classification: `BinaryLogLoss` (targets in `{0.0, 1.0}`), `MulticlassSoftmax { num_classes }` (`num_classes >= 3`, targets in `0..K`).
+  - Ranking: `LambdaRank { ndcg_truncation }` (requires query `groups` via `FitOptions::with_groups`).
+
+### 3.2 Categorical Features, Constraints, GOSS, and Incremental Early Stopping
+
+```rust
+use arborsum::core::{
+    BoostingConfig, FeatureKind, GossConfig, ObjectiveSpec, ParallelismConfig, Result,
+    RowBlockView, RowMajorView,
+};
+use arborsum::gbdt::{BinaryAuc, EvalSet, FitOptions, GbdtBooster};
+
+fn train_constrained_gbdt(
+    train_x: RowMajorView<'_, f32>,
+    train_y: &[f32],
+    valid_x: RowMajorView<'_, f32>,
+    valid_y: &[f32],
+) -> Result<()> {
+    let mut cfg = BoostingConfig::default();
+    cfg.objective = ObjectiveSpec::BinaryLogLoss;
+    cfg.n_estimators = 200;
+    cfg.learning_rate = 0.05;
+    cfg.goss = Some(GossConfig { top_rate: 0.2, other_rate: 0.1 });
+    // Enforce monotone increasing response on feature 0, decreasing on feature 1.
+    cfg.monotone_constraints = Some(vec![1, -1, 0, 0]);
+    // Restrict root-to-leaf feature interactions to {0, 1} or {2, 3}.
+    cfg.interaction_constraints = Some(vec![vec![0, 1], vec![2, 3]]);
+    cfg.early_stopping_rounds = Some(20);
+    cfg.determinism.deterministic = true; // 0-ULP 1T == NT bit-exactness
+    cfg.parallelism = ParallelismConfig { num_threads: Some(4), ..ParallelismConfig::default() };
+
+    let feature_kinds = [
+        FeatureKind::Numerical,
+        FeatureKind::Numerical,
+        FeatureKind::Categorical { cardinality: 16 },
+        FeatureKind::Numerical,
+    ];
+
+    let auc = BinaryAuc;
+    let eval_set = EvalSet::from_row_major_f32(valid_x, valid_y).with_metric(&auc);
+    let opts = FitOptions::new()
+        .with_feature_kinds(&feature_kinds)
+        .with_eval_set(eval_set);
+
+    let booster = GbdtBooster::new(cfg)?;
+    let model = booster.fit_block_with_options(RowBlockView::from(train_x), train_y, opts)?;
+
+    println!(
+        "Retained {} trees (best_iter={:?}, best_auc={:?})",
+        model.num_trees(),
+        model.best_iteration(),
+        model.best_score()
+    );
+    Ok(())
+}
+```
+
+> **Note on `L1`/`Quantile` + Monotone Constraints:** Unlike C++ engines that abort when combining L1/Quantile losses with monotone constraints, ArborSum's regularized weighted quantile leaf-renewal solver enforces global monotonicity across leaf renewals with zero violations.
+
+### 3.3 Custom Objectives and Metrics
+Implement `arborsum::gbdt::Objective` (passing via `FitOptions::with_custom_objective`) or `arborsum::gbdt::Metric` (passing via `EvalSet::with_metric`) to plug domain-specific losses or evaluation metrics directly into the zero-allocation boosting loop.
+
+---
+
+## 4. CART, Random Forest, ExtraTrees, and Isolation Forest (`arborsum::forest`)
+
+Every model family in `arborsum-forest` compiles to a native `TreeEnsemble`, so inference, serialization, and TreeSHAP work identically to GBDT models.
+
+### 4.1 Random Forest & ExtraTrees with OOB Scoring and MDI Importances
+
+```rust
+use arborsum::core::{Result, RowMajorView};
+use arborsum::forest::{
+    ClassificationCriterion, ExtraTreesClassifier, ExtraTreesConfig, MaxFeatures,
+    RandomForestConfig, RandomForestRegressor, SubsampleSpec,
+};
+
+fn train_forests(
+    x: RowMajorView<'_, f32>,
+    y_reg: &[f32],
+    y_cls: &[f32],
+) -> Result<()> {
+    // 1. Random Forest Regressor with exact 0-ULP OOB R^2 and normalized MDI importances.
+    let rf_cfg = RandomForestConfig::default()
+        .with_n_trees(100)
+        .with_max_depth(12)
+        .with_max_features(MaxFeatures::Fraction(0.5))
+        .with_oob_score(true)
+        .with_threads(4)
+        .with_seed(42);
+    let rf = RandomForestRegressor::new(rf_cfg)?.fit_row_major_f32(x, y_reg)?;
+    let _oob_r2 = rf.oob_score();
+    let _mdi = rf.feature_importances();
+
+    // 2. ExtraTrees Classifier (Gini or Entropy, binary or multiclass K <= 4096).
+    let et_cfg = ExtraTreesConfig::default()
+        .with_n_trees(100)
+        .with_n_random_splits(1)
+        .with_bootstrap(false)
+        .with_max_samples(SubsampleSpec::Fraction(0.8))
+        .with_oob_score(true)
+        .with_seed(42);
+    let et = ExtraTreesClassifier::new(et_cfg, ClassificationCriterion::Entropy)?
+        .fit_row_major_f32(x, y_cls)?;
+    let _probs = et.predict_proba_row_major_f32(x)?;
+    let _classes = et.predict_class_row_major_f32(x)?;
+    Ok(())
+}
+```
+
+### 4.2 Continuous Raw-Float Isolation Forest
+`IsolationForest` operates directly on raw `f64` subsamples (avoiding 255-bin quantization clipping on extreme outliers) and uses an exact 65-entry compile-time harmonic LUT + Euler-Maclaurin $c(n)$ normalizer:
+
+```rust
+use arborsum::core::{Result, RowMajorView};
+use arborsum::forest::{IsolationForest, IsolationForestConfig, SubsampleSpec};
+
+fn detect_anomalies(x: RowMajorView<'_, f32>) -> Result<Vec<bool>> {
+    let cfg = IsolationForestConfig::default()
+        .with_n_trees(100)
+        .with_max_samples(SubsampleSpec::Count(256))
+        .with_contamination(0.05)
+        .with_threads(4)
+        .with_seed(7);
+    let model = IsolationForest::new(cfg)?.fit_row_major_f32(x)?;
+    let _scores = model.anomaly_score_row_major_f32(x)?;
+    model.predict_is_anomaly_row_major_f32(x)
+}
+```
+
+---
+
+## 5. Exact TreeSHAP Interpretability (`arborsum::shap`)
+
+`TreeShapExplainer` and `InterventionalTreeShapExplainer` operate directly on `&TreeEnsemble` — meaning the exact same explainer code works for `GbdtModel::ensemble()`, `FittedRandomForestRegressor::ensemble()`, `FittedExtraTreesClassifier::ensemble()`, `FittedIsolationForest::ensemble()`, and models loaded from `.arbor`, JSON, LightGBM `.txt`, or XGBoost `.json`.
+
+### 5.1 Selecting the Right SHAP Algorithm
+
+| Use Case | Recommended API | Complexity | Notes |
+| --- | --- | --- | --- |
+| Any ArborSum model or LightGBM `.txt` import (has `TreeNodeStat`) | `TreeShapExplainer::from_ensemble` (`TreeShapAlgorithm::Auto` -> `Linear`) | $O(T L \lceil D / 2 \rceil)$ | Positive-weight Gauss-Legendre quadrature ($\kappa = 1.0$) |
+| Explicit Lundberg Alg. 2 reference | `TreeShapConfig::new().with_algorithm(TreeShapAlgorithm::PathDependent)` | $O(T L D^2)$ | Division-by-`zero_fraction`-free unscaled polynomials |
+| Pairwise SHAP interactions $\Phi_{i,j}(x)$ | `TreeShapExplainer::explain_interactions_block_into` | $O(T U_f L \lceil D / 2 \rceil)$ | Output layout `n_rows * K * (p * p + 1)` |
+| Causal/interventional background attribution or XGBoost `.json` (`stats == None`) | `InterventionalTreeShapExplainer::new` | $O(M \cdot T \cdot L)$ | Exact Lundberg Alg. 3 over reference background $Z$ |
+| Fast $O(T L D)$ Path-Dependent Linear TreeSHAP on `stats == None` imports | `TreeShapExplainer::from_background_cover` | $O(T L \lceil D / 2 \rceil)$ | Calibrates exact empirical node covers from background $Z$ |
+
+### 5.2 Zero-Allocation Batch SHAP Evaluation
+
+```rust
+use arborsum::core::{Result, RowBlockView, ThreadPool, TreeEnsemble};
+use arborsum::shap::{ShapOutputLayout, TreeShapExplainer};
+
+fn explain_zero_alloc(ensemble: &TreeEnsemble, batch: RowBlockView<'_>) -> Result<Vec<f64>> {
+    let pool = ThreadPool::new(4)?;
+    let explainer = TreeShapExplainer::from_ensemble(ensemble)?;
+    let mut ws = explainer.allocate_workspace(pool.num_threads())?;
+
+    let layout = ShapOutputLayout {
+        n_rows: batch.n_rows(),
+        n_features: ensemble.n_features(),
+    };
+    let mut out = vec![0.0_f64; layout.checked_multi_output_buffer_len(ensemble.num_outputs())?];
+
+    // Zero heap allocations inside this hot call:
+    explainer.explain_block_with_workspace_into(batch, &mut out, &mut ws, &pool)?;
+    Ok(out)
+}
+```
+
+For sample `r` and output `k`, `out[base .. base + p]` holds $\phi_{0..p, k}(x_r)$ and `out[base + p]` holds the expected value $\phi_{0, k}$ (bias), where `base = (r * K + k) * (p + 1)`. Their sum recovers the exact raw ensemble margin $f_{\text{raw}, k}(x_r)$ to `< 1e-12` (Efficiency axiom).
+
+---
+
+## 6. Zero-Allocation CPU Inference & Shared `ThreadPool` Reuse
+
+For low-latency serving or high-throughput batch scoring, create a `ThreadPool` once and pass it to `*_into` methods with caller-owned output buffers:
+
+```rust
+use arborsum::core::{Result, RowBlockView, ThreadPool, TreeEnsemble};
+
+fn predict_zero_alloc(
+    ensemble: &TreeEnsemble,
+    batch: RowBlockView<'_>,
+    pool: &ThreadPool,
+    out: &mut [f64],
+) -> Result<()> {
+    // Set `raw_margin = false` to apply PostTransform (Sigmoid / Exp / Softmax),
+    // or `true` for raw additive margins.
+    ensemble.predict_block_into(batch, false, out, Some(pool))
+}
+```
+
+- Single-row inference (`predict_row_f32` / `predict_row_f64`), 1-thread batch inference, and N-thread batch inference are guaranteed **`0`-ULP bit-identical**.
+- Shallow trees (`max_depth <= 6`, non-categorical, standard routing) automatically execute via the safe stack-resident branchless `FlatArrayTree<6>` 8-row kernel; deeper trees use 8-row interleaved ILP; narrow `ColMajorView` inputs automatically transpose through an L1d stack tile.
+
+---
+
+## 7. Serialization & LightGBM / XGBoost Model Interoperability
+
+All codecs are 100% pure Rust with zero external dependencies:
+
+| Format | Methods | Round-Trip Guarantee |
+| --- | --- | --- |
+| Native `.arbor` v1 binary | `to_arbor_bytes` / `from_arbor_bytes` / `save_arbor` / `load_arbor` | `0`-ULP bit-exact, IEEE CRC-32 verified, anti-OOM checked. `GbdtModel` `.arbor` files can also be loaded directly as `TreeEnsemble`. |
+| Native RFC-8259 JSON | `to_json_string` / `from_json_str` | `0`-ULP bit-exact shortest `f64`, lossless 16-hex `u64` seeds & categorical bitsets. |
+| LightGBM v4 `.txt` | `TreeEnsemble::from_lightgbm_text` / `to_lightgbm_text` (also `GbdtModel::to_lightgbm_text`) | Exact bidirectional parity (`<= 1e-12` vs live C++ LightGBM). |
+| XGBoost v3.5.0 `.json` | `TreeEnsemble::from_xgboost_json` / `to_xgboost_json` (also `GbdtModel::to_xgboost_json`) | Exact bidirectional parity (`<= 1e-5` vs live C++ XGBoost `f32` predictor; `0.0` `f64` self-round-trip). |
+
+```rust
+use arborsum::core::{Result, TreeEnsemble};
+
+fn exchange_models(lgb_txt: &str) -> Result<String> {
+    // Load a LightGBM v4 text model directly into ArborSum's universal TreeEnsemble:
+    let ensemble = TreeEnsemble::from_lightgbm_text(lgb_txt)?;
+    // Persist as compact CRC-32 protected binary or export to XGBoost JSON:
+    let _arbor_bytes = ensemble.to_arbor_bytes();
+    ensemble.to_xgboost_json()
+}
+```
+
+---
+
+## 8. Error Handling (`ArborError`)
+
+ArborSum rejects invalid parameters and degenerate inputs upfront rather than clamping silently or emitting `NaN`:
+
+- `ArborError::InvalidConfig { field, reason }` — out-of-domain hyperparameter or cross-field conflict (e.g., `goss` combined with `subsample < 1.0`, `path_smooth > 0.0` with `min_child_samples < 2`, `oob_score = true` without bootstrap or subsampling).
+- `ArborError::ShapeMismatch { context, expected, actual }` — length mismatch across features, targets, weights, groups, or output buffers.
+- `ArborError::InvalidFloat { context, index, value }` — `±inf` in features/inference, or `NaN`/`±inf`/negative values in weights or targets.
+- `ArborError::InvalidData { context, reason }` — empty datasets, out-of-range categorical values, corrupted CRC-32, malformed JSON/LightGBM/XGBoost payloads, or `stats == None` passed to `TreeShapExplainer::from_ensemble`.
+- `ArborError::Io { context, message }` — filesystem read/write errors in `save_*` / `load_*` helpers.
+
+---
+
+## Next Steps
+
+- Inspect live C++ parity and measured benchmarks in [Verification & Benchmarks](../verification/README.md).
+- Dive into crate contracts and mathematical algorithms in the [Developer Reference](../developer/README.md).

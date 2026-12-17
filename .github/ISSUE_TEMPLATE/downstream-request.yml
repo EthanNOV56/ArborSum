@@ -1,0 +1,67 @@
+name: Downstream Library Request
+description: Propose a caller-first API addition, crate capability, or integration hook needed by a downstream Rust library or application.
+title: "[request] "
+labels: ["enhancement", "downstream-api"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ArborSum follows a **caller-first** engineering model: every public API starts from a concrete workload, a reproducible input, and an explicit contract (output or structured `ArborError`). Please fill out the fields below so we can design the cleanest, dependency-minimal interface.
+
+  - type: dropdown
+    id: target_crate
+    attributes:
+      label: Target crate
+      description: Which workspace layer owns the requested capability?
+      options:
+        - arborsum (L2 facade)
+        - arborsum-core (L0 primitives, dataset, IR, inference, codecs)
+        - arborsum-gbdt (L1 histogram GBDT)
+        - arborsum-forest (L1 CART, Random Forest, ExtraTrees, Isolation Forest)
+        - arborsum-shap (L1 Path-Dependent, Linear, Interventional TreeSHAP)
+        - Multiple crates / unsure
+    validations:
+      required: true
+
+  - type: textarea
+    id: workload
+    attributes:
+      label: Concrete downstream workload
+      description: Describe the real caller, dataset geometry (rows, columns, sparsity, dtypes), latency/memory budget, and why existing APIs cannot express it cleanly.
+      placeholder: |
+        Downstream caller: ...
+        Input shape & layout: e.g. 500k rows x 64 features, ColMajorView<f64>, custom weights
+        Hot-path constraint: e.g. zero heap allocations per inference call / shared ThreadPool reuse
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposed_contract
+    attributes:
+      label: Proposed Rust API contract and failure semantics
+      description: Sketch the desired types, method signatures, determinism guarantees, and explicit `ArborError` rejection rules (no silent clamping).
+      render: rust
+      placeholder: |
+        pub fn example_api(
+            &self,
+            view: RowBlockView<'_>,
+            out: &mut [f64],
+            pool: &ThreadPool,
+        ) -> Result<()>;
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Existing workarounds or alternatives considered
+      description: Note any workarounds you tried and why they fall short (e.g. extra copies, missing metadata, trait visibility).
+
+  - type: checkboxes
+    id: invariants
+    attributes:
+      label: Architectural alignment checklist
+      options:
+        - label: Can be implemented without adding mandatory external dependencies to `arborsum-core` (zero C/C++ FFI, pure Rust).
+        - label: Preserves acyclic workspace layering (`arborsum-core` -> L1 crates -> `arborsum`).
+        - label: Does not require breaking `#![forbid(unsafe_code)]` in L1/L2 crates.

@@ -1,0 +1,69 @@
+# `arborsum`
+
+Public L2 facade crate for **ArborSum** — a pure-Rust, CPU-first, zero-external-dependency tree-model suite (`#![forbid(unsafe_code)]`, Rust 2024, `MSRV 1.88`).
+
+Add `arborsum` to `Cargo.toml` to access GBDT, CART/Random Forest/ExtraTrees/Isolation Forest, exact TreeSHAP interpretability, flat-tree CPU inference, and `.arbor`/JSON/LightGBM/XGBoost codecs from a single stable entry point — or depend directly on individual L0/L1 crates when you only need a subset.
+
+## Re-Exported Modules
+
+| Module | Underlying Crate | Scope |
+| --- | --- | --- |
+| `arborsum::core` | [`arborsum-core`](../arborsum-core/README.md) | Parallel runtime, aligned arenas, streaming quantization, EFB, `RowMajorMultiValBin`, `DataPartition`, histogram/objective kernels, `FlatTree`/`TreeEnsemble` inference |
+| `arborsum::io` | `arborsum_core::io` | Zero-dependency `.arbor` v1 binary, strict RFC-8259 JSON, LightGBM `.txt`, and XGBoost `.json` codecs |
+| `arborsum::gbdt` | [`arborsum-gbdt`](../arborsum-gbdt/README.md) | Leaf-wise & depth-wise histogram GBDT across 9 objectives, custom `Objective`/`Metric`, Fisher categoricals, GOSS, monotone & interaction constraints, incremental early stopping |
+| `arborsum::forest` | [`arborsum-forest`](../arborsum-forest/README.md) | CART, Random Forest, ExtraTrees (regression & binary/multiclass Gini/Entropy with OOB & MDI), and continuous Isolation Forest |
+| `arborsum::shap` | [`arborsum-shap`](../arborsum-shap/README.md) | Exact Gauss-Legendre Linear (`O(TLD)`), division-free Path-Dependent (`O(TLD^2)`), pairwise interaction, and Interventional TreeSHAP |
+
+## Quick Example: Fit a Forest and Explain It with Exact TreeSHAP
+
+```rust
+use arborsum::core::{Result, RowMajorView};
+use arborsum::forest::{MaxFeatures, RandomForestConfig, RandomForestRegressor};
+use arborsum::shap::TreeShapExplainer;
+
+fn main() -> Result<()> {
+    let n_rows = 128;
+    let n_cols = 3;
+    let mut x = vec![0.0_f32; n_rows * n_cols];
+    let mut y = vec![0.0_f32; n_rows];
+    for r in 0..n_rows {
+        let x0 = (r as f32) / (n_rows as f32);
+        let x1 = ((r * 7) % 13) as f32 / 13.0;
+        x[r * n_cols] = x0;
+        x[r * n_cols + 1] = x1;
+        x[r * n_cols + 2] = 0.0;
+        y[r] = 4.0 * x0 - 2.0 * x1;
+    }
+    let view = RowMajorView::try_new(&x, n_rows, n_cols)?;
+
+    let cfg = RandomForestConfig::default()
+        .with_n_trees(16)
+        .with_max_depth(5)
+        .with_max_features(MaxFeatures::All)
+        .with_seed(42);
+    let model = RandomForestRegressor::new(cfg)?.fit_row_major_f32(view, &y)?;
+
+    let explainer = TreeShapExplainer::from_ensemble(model.ensemble())?;
+    let row = [0.75_f32, 0.25, 0.0];
+    let shap = explainer.explain_row_f32(&row)?;
+    let pred = model.predict_row_f32(&row)?;
+
+    // Exact Efficiency: sum(phi_j) + bias == model prediction.
+    assert!((shap.iter().sum::<f64>() - pred).abs() < 1e-11);
+    assert_eq!(shap[2], 0.0); // Feature 2 is constant -> exact zero attribution.
+    Ok(())
+}
+```
+
+## Documentation
+
+- [Documentation Hub](../../docs/README.md)
+- [User Guide](../../docs/user-guide/README.md)
+- [Verification & Benchmarks](../../docs/verification/README.md)
+- [Crate Specification (`arborsum`)](../../docs/developer/specifications/arborsum.md)
+- [Changelog](../../CHANGELOG.md)
+- [Workspace Overview](../../README.md)
+
+## License
+
+Dual-licensed under [MIT](../../LICENSE-MIT) or [Apache-2.0](../../LICENSE-APACHE), at your option.

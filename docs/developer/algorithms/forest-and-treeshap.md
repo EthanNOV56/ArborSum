@@ -1,0 +1,64 @@
+# Forest Ensembles, Isolation Forest & Exact TreeSHAP
+
+Covers `arborsum-forest` and `arborsum-shap` (both `#![forbid(unsafe_code)]`, zero external dependencies).
+
+---
+
+## 1. CART, Random Forest & ExtraTrees (`arborsum-forest`)
+
+### 1.1 Cancellation-Free Impurity Mathematics (`impurity.rs`)
+- **Centered MSE Regression:** Before packing sample targets into `GradHess(w_i * (y_i - \bar{y}_0), w_i)`, ArborSum centers targets by the exact `f64` global weighted mean $\bar{y}_0$. Split gain uses the algebraically factored non-negative identity:
+  $$\Delta I_{\text{MSE}} = \frac{W_L W_R}{W_{\text{root}} W_P}(\mu_L - \mu_R)^2 \ge 0,$$
+  eliminating catastrophic cancellation even when $y_i \approx 10^8$. Leaf predictions add $\bar{y}_0$ back in `f64` before scaling by $1 / T$.
+- **Factored Gini & Base-2 Entropy ($K \le 4096$):**
+  - Binary & multiclass Gini evaluate factored squared probability-difference forms guaranteed $\ge 0$.
+  - Base-2 Shannon entropy accumulates strictly non-negative $-W_{U,c}\log_2(W_{U,c} / W_U)$ terms.
+- **Categorical Partitioning:**
+  - Regression & binary classification use exact $O(m \log m)$ Fisher/Breiman ordering by target mean / positive-class proportion.
+  - Multiclass uses exact $2^{m-1} - 1$ subset enumeration for active cardinality $m \le 8$, and class-permutation-equivariant $O(K m \log m)$ one-vs-rest + per-class probability sweeps for $m > 8$.
+  - Complement-aware raw bitset encoding (`encode_raw_categorical_bitset`) guarantees `0`-ULP quantized-vs-raw routing parity.
+
+### 1.2 Monotone Bootstrapping, Adaptive Builder & `0`-ULP OOB (`builder.rs`)
+- **Per-tree forked PRNG streams:** Tree $t$ derives `master_rng.fork_stream(t as u64)`, making bootstrap draws, `mtry` draws, and ExtraTrees random thresholds invariant to thread count and dynamic work-stealing order.
+- **Monotone `DoubleIndexBuf` multinomial bootstrap:** Draws multiplicities $m_i \sim \text{Multinomial}(N_{\text{boot}}, 1/N)$ and expands them in one $O(N)$ counting-sort pass into monotone non-decreasing `indices.active[0..N_boot]`, preserving sorted-index invariants required by `DataPartition` and sparse/EFB kernels while leaving `base_gh` immutable.
+- **Dual-path adaptive builder:**
+  - When `mtry >= n_non_trivial_features` (e.g., CART or `MaxFeatures::All`), runs smaller-first DFS with guarded `HistogramPool` / `ClassHistPool` subtraction (bounded to $\le 34$ slots even on depth-64 caterpillar trees; multiclass switches to L1d-compact 1-slot mode above `32 MiB/worker`).
+  - When `mtry < n_non_trivial_features`, uses a 1-slot L1d-resident lazy Fisher-Yates feature scanner that skips node-constant features without wasting `mtry` draws.
+- **ExtraTrees randomized splits:** For each sampled feature, draws `n_random_splits` uniform thresholds over the node's observed active bin range (numerical) or uniform proper non-empty subsets (categorical).
+- **Row-parallel `0`-ULP OOB scoring:** Retains compact `QuantTree`s during fit and scores each row's out-of-bag trees in strict ascending tree order `t = 0..T` across disjoint row chunks — requiring zero raw floats, zero in-bag leakage, and guaranteeing `0`-ULP `1T == NT` OOB predictions, $R^2$ / accuracy, and normalized MDI ($\sum_j \text{MDI}_j = 1.0$).
+
+---
+
+## 2. Continuous Raw-Float Isolation Forest (`isolation.rs`)
+
+- **Raw-float subsampling:** Gathers $\psi$ subsample rows directly from `RowBlockView` into an L1/L2-resident column-major `f64` scratch buffer (`[col * psi + local_row]`), preserving exact outlier gaps without discrete 255-bin clipping.
+- **Overflow-safe uniform cut:** `safe_uniform_split(min, max, u)` guarantees finite `min <= p < max` across extreme scales and `±f64::MAX`.
+- **Exact $O(1)$ average BST path length $c(n)$:**
+  $$c(n) = \begin{cases} 0 & n \le 1, \\ 1 & n = 2, \\ 2 H(n - 1) - \frac{2(n - 1)}{n} & n > 2, \end{cases}$$
+  where $H(k)$ uses a compile-time Kahan-summed 65-entry `HARMONIC_LUT` for $k \le 64$ (eliminating the `27.6%` small-$n$ error at $n = 3$, yielding exact $c(3) = 5/3$) and a 5-term Euler-Maclaurin expansion for $k > 64$ (`< 1.31e-17` remainder, `< 0.5` ULP for all $k \le u32::\text{MAX}$).
+- **Native `TreeEnsemble` encoding:** Each leaf stores $v_{t,\ell} = (d_\ell + c(n_\ell)) / T$ inside a standard `FlatTree`, so `TreeEnsemble::predict_block_into` computes $E[h(x)]$ directly via `FlatArrayTree<6>` / 8-row ILP, anomaly score is $s(x, \psi) = 2^{-E[h(x)] / c(\psi)}$, and `arborsum-shap` explains Isolation Forests natively.
+
+---
+
+## 3. Exact TreeSHAP Algorithms (`arborsum-shap`)
+
+All three algorithms compile each `FlatTree` once into a `CompiledShapTree` with conserved bottom-up covers $r_{\text{left}}(u) + r_{\text{right}}(u) = 1$, deduplicated local feature indices (`0..U_t`), and full support for numerical, categorical, and LightGBM/XGBoost extended routing flags.
+
+### 3.1 Algorithm 1: Division-Free Path-Dependent TreeSHAP (`path_dependent.rs`)
+- **Complexity:** $O(T L D^2)$ time, $O(D^2)$ per-thread scratch.
+- **Unscaled polynomial recurrence:** Instead of dividing by `zero_fraction` $z_k$ during `UNWIND` (which produces `NaN` when $z_k = 0$), ArborSum maintains unscaled polynomial coefficients $P_d(t) = \prod_{k=1}^{m_d} (z_k + o_k t)$ in immutable per-depth stack frames (`0..=D`).
+- **Repeated features along a path:** When an edge splits on a feature $j$ already active at index $k$ in the parent frame, `extend_child` computes $z_{\text{new}} = z_{\text{old}} \cdot z_e$ and $o_{\text{new}} = o_{\text{old}} \land o_e$, unwinding the old factor without dividing by $z_k$ (exact polynomial synthetic division by $(t + z_k)$ when $o_{\text{old}}$ is true, or simple scaling by $z_e$ when $o_{\text{old}}$ is false) and pruning any zero-weight branch (`!o_new && z_new == 0.0`).
+- At each leaf $\ell$ with value $v_\ell$ and $m$ active distinct features, exact Shapley Beta weights $B(i, m) = \frac{i!(m - i - 1)!}{m!}$ from `BetaWeightTable` extract each feature's attribution cleanly with zero divisions by $z_k$.
+
+### 3.2 Algorithm 2: Gauss-Legendre Quadrature Linear TreeSHAP (`linear.rs`)
+- **Complexity:** $O(T L \lceil D / 2 \rceil)$ time, $O(D \cdot N_q + U_t)$ per-thread scratch.
+- **Eliminating Vandermonde blowup:** Classical Linear TreeSHAP reconstructs polynomial coefficients via Vandermonde interpolation whose condition number grows exponentially ($\kappa(V_D) \sim 2^{2D}$), degrading accuracy on deep trees ($D \ge 16$). ArborSum instead evaluates the Shapley integral directly:
+  $$\int_0^1 P(u)\,du = \sum_{q=0}^{N_q - 1} w_q P(u_q),$$
+  using an $N_q = \lceil D / 2 \rceil$-point **Gauss-Legendre quadrature rule on $[0, 1]$** (exact for all polynomials of degree $\le 2 N_q - 1 \ge D - 1$). Because all Gauss-Legendre weights are strictly positive ($\sum w_q = 1$), the numerical condition number is $\kappa = \sum |w_q| / \sum w_q = \mathbf{1.0}$ across all depths $D \ge 1$.
+- **Precision & storage:** Compile-time 53-bit exact mirrored tables (`GL_1`, `GL_2`, `GL_4`, `GL_8`, `GL_16`, `GL_32`) store both $u_q$ and $1 - u_q$ explicitly (preventing $1 - u_q$ cancellation near $1$) for all $D \le 64$; trees with $D > 64$ compute a dynamic rule (`compute_dynamic_gl_rule`) once at explainer construction.
+- **Analytical hot-to-cold divergence cancellation:** When a repeated feature transitions from hot ($o_{\text{prev}} = 1$) to cold ($o_{\text{new}} = 0$) along an edge, dividing by the vanishing factor is eliminated analytically via $\delta_e[q] = -1 / ((1 - u_q) \cdot g_{\text{prev}}[q])$, guaranteeing exact `< 1e-12` parity with $O(T L D^2)$ `PathDependent` and the $2^p$ coalition oracle.
+- **Pairwise SHAP interactions (`explain_interactions_block_into`):** Conditions on each active feature $i$ along the tree and runs the exact Linear TreeSHAP pass in $O(T U_f L \lceil D / 2 \rceil)$, enforcing exact symmetry $\Phi_{i,j} = \Phi_{j,i}$, row-sum recovery $\sum_j \Phi_{i,j} = \phi_i$, and Efficiency $\phi_0 + \sum_{i,j} \Phi_{i,j} = f_{\text{raw}}(x)$.
+
+### 3.3 Algorithm 3: Exact Interventional TreeSHAP (`interventional.rs`) & Background Cover
+- **Interventional game:** Evaluates $v_x^{\text{int}}(S) = \frac{1}{M} \sum_{m=0}^{M-1} f_{\text{raw}}(x_S, z^{(m)}_{\sim S})$ in $O(M \cdot T \cdot L)$ using iterative DFS tracking active positive (matching $x$ only) and negative (matching $z^{(m)}$ only) feature counts `(pos_len, neg_len)` with precomputed `BetaWeightTable` weights — requiring zero `TreeNodeStat` metadata on `TreeEnsemble`.
+- **Empirical background cover (`TreeShapExplainer::from_background_cover`):** Routes background dataset $Z$ in parallel through `ensemble` to accumulate exact bottom-up leaf/internal covers, unlocking $O(T L \lceil D / 2 \rceil)$ Linear TreeSHAP and pairwise interactions on `stats == None` models such as imported XGBoost `.json` ensembles.

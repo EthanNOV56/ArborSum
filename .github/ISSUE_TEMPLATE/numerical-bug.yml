@@ -1,0 +1,78 @@
+name: Numerical, Determinism, or Safety Bug
+description: Report a numerical discrepancy, NaN/Inf leak, 1T != NT determinism violation, codec mismatch, panic, or soundness issue.
+title: "[bug] "
+labels: ["bug", "numerical-rigor"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ArborSum treats silent numerical corruption, `NaN`/`±inf` leaks, `deterministic = true` thread-count drift, unexpected panics on untrusted inputs, and UB as release-blocking bugs. A minimal reproducible Rust test case accelerates fixes dramatically.
+
+  - type: dropdown
+    id: crate_component
+    attributes:
+      label: Affected crate / subsystem
+      options:
+        - arborsum-core::parallel / arena
+        - arborsum-core::binning / dataset / EFB / RowMajorMultiValBin
+        - arborsum-core::partition / kernels (histogram or objective)
+        - arborsum-core::tree (FlatTree / TreeEnsemble inference)
+        - arborsum-core::io (.arbor / JSON / LightGBM / XGBoost codecs)
+        - arborsum-gbdt
+        - arborsum-forest
+        - arborsum-shap
+        - arborsum (facade)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: failure_class
+    attributes:
+      label: Failure class
+      options:
+        - Numerical inaccuracy / cancellation / wrong gradient or split gain
+        - Determinism violation (1T != NT or ForceColWise != ForceRowWise under deterministic=true)
+        - Unexpected NaN / +/-inf output or missing validation error
+        - Cross-framework codec mismatch (LightGBM .txt or XGBoost .json)
+        - SHAP axiom violation (Efficiency / Symmetry / Dummy)
+        - Heap allocation inside a zero-allocation hot path
+        - Panic, OOM on untrusted input, or Miri/ASan/UB finding
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproducer
+    attributes:
+      label: Minimal reproducible Rust snippet (with seed and data)
+      description: Provide a self-contained test function or small data snippet, exact configuration, and seed.
+      render: rust
+      placeholder: |
+        use arborsum::core::*;
+        // Minimal reproducer with explicit seed, data, config, and failing assertion.
+    validations:
+      required: true
+
+  - type: textarea
+    id: observed_vs_expected
+    attributes:
+      label: Observed vs expected behavior
+      description: Include exact floating-point outputs (hex/bits if ULP-sensitive), error messages, max abs/relative difference, or backtrace.
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment (ArborSum version/commit, rustc, OS, CPU ISA, thread count)
+      placeholder: "v0.1.0 (git rev ...), rustc 1.88.0, Linux x86_64 (AVX2), threads=1 vs 6"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: verification_checks
+    attributes:
+      label: Additional diagnostics run (optional)
+      options:
+        - label: Verified failure persists with `KernelBackend::Scalar` / `PartitionBackend::Scalar`.
+        - label: Reproduced with `deterministic = true` at `num_threads = Some(1)`.
+        - label: Checked under Miri (`just miri` / `just miri-avx2`) or debug assertions.

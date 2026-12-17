@@ -1,0 +1,112 @@
+# System Architecture Overview
+
+ArborSum is architected as a strictly acyclic, pure-Rust multi-crate workspace built around one shared low-level foundation (`arborsum-core`) and one universal tree intermediate representation (`FlatTree` / `TreeEnsemble`).
+
+---
+
+## 1. Layered Workspace Dependency Graph
+
+```text
+                    +------------------------+
+                    |    arborsum (L2)       |   #![forbid(unsafe_code)]
+                    |  Public Facade Crate   |   0 external dependencies
+                    +-----------+------------+
+                                |
+          +---------------------+---------------------+
+          |                     |                     |
+          v                     v                     v
++-------------------+ +-------------------+ +-------------------+
+| arborsum-gbdt(L1) | |arborsum-forest(L1)| | arborsum-shap(L1) |
+| Histogram GBDT    | | CART/RF/ET/IsoFor | | Exact TreeSHAP    |
+| forbid(unsafe)    | | forbid(unsafe)    | | forbid(unsafe)    |
++---------+---------+ +---------+---------+ +---------+---------+
+          |                     |                     |
+          +---------------------+---------------------+
+                                |
+                                v
+                    +------------------------+
+                    |   arborsum-core (L0)   |   #![deny(unsafe_code)]
+                    | Runtime, Arena, Quant, |   6 scoped unsafe files
+                    | SIMD, Tree IR, Codecs  |   0 external dependencies
+                    +------------------------+
+                                ^
+                                | (dev-only, publish = false)
+                    +------------------------+
+                    |  arborsum-bench (Dev)  |   clap, serde, serde_json
+                    +------------------------+
+```
+
+### Enforced Workspace Invariants
+1. **Acyclic single-direction dependencies:** L1 crates (`arborsum-gbdt`, `arborsum-forest`, `arborsum-shap`) depend ONLY on `arborsum-core` and never on one another. Because every trainer produces `arborsum_core::TreeEnsemble` and `arborsum-shap` consumes `&arborsum_core::TreeEnsemble`, cross-crate interoperability requires zero coupling between algorithm crates.
+2. **Zero external production dependencies:** Every publishable crate (`arborsum-core`, `arborsum-gbdt`, `arborsum-forest`, `arborsum-shap`, `arborsum`) compiles purely against Rust `std` / `core` (`edition = "2024"`, `rust-version = "1.88"`).
+3. **Strict `unsafe` quarantine:** L1 and L2 crates enforce `#![forbid(unsafe_code)]`. `arborsum-core` enforces `#![deny(unsafe_code)]` at crate root, permitting scoped `#[allow(unsafe_code)]` blocks exclusively inside six low-level files (detailed in [ADR-001](../decisions/ADR-001-zero-dep-core-and-unsafe-isolation.md)).
+
+---
+
+## 2. End-to-End Data & Execution Pipelines
+
+### 2.1 Training Pipeline (`arborsum-gbdt` & `arborsum-forest`)
+```text
+RowMajorView / ColMajorView / CsrView (zero-copy RowBlockView)
+   │
+   ▼  Pass 1: ReservoirSampler (exact global missing/zero counts + quantiles)
+   ▼  Pass 2: StreamingQuantizer -> 64B-aligned FeatureColumn (DenseU4/U8/U16, SparseU8/U16, Trivial)
+   ▼  Optional EFB: build_efb_bundles -> FeatureBundle (conflict-colored + byte profitability guard)
+   │
+   ▼  QuantizedDataset + BinMappers
+   ├──► GbdtWorkspace (zero-alloc arena):
+   │      • ParallelMode::Auto -> RowMajorMultiValBin (L1 dTLB <= 256 KiB) or ColWise LPT work-stealing
+   │      • Histogram accumulation (f32 GradHess -> f64 HistBin + u32 counts)
+   │      • Guarded subtraction (sub_depth < 8, 2^20 ratio guard -> NeedsRecompute fallback)
+   │      • Split evaluation (exact -2*obj(w), Fisher categorical, monotone & interaction constraints)
+   │      • DataPartition::split (branchless AVX2/scalar DoubleIndexBuf ping-pong)
+   │      • Optional L1/Quantile leaf renewal & incremental EvalSet early stopping
+   │      • BFS FlatTree compilation -> TreeEnsemble (+ GbdtModel metadata)
+   │
+   └──► ForestBuilderWorkspace (zero-alloc per-thread workspaces):
+          • Per-tree forked PRNG streams (0-ULP 1T == NT)
+          • Monotone DoubleIndexBuf multinomial bootstrapping
+          • Dual-path adaptive mtry scanner vs smaller-child subtraction
+          • Row-parallel ascending-tree 0-ULP OOB scoring & normalized MDI
+          • BFS FlatTree compilation -> TreeEnsemble
+```
+
+*Note:* `IsolationForest` intentionally bypasses discrete 255-bin quantization and operates directly on column-major `f64` subsample buffers inside `IsolationBuilderWorkspace`, then emits standard `FlatTree`s with leaf values $(d_\ell + c(n_\ell)) / T$ into a `TreeEnsemble`.
+
+### 2.2 Universal Inference, Serialization, and Explanation Pipeline
+```text
+                        ┌────────────────────────────────────┐
+  GbdtModel ───────────►│                                    │──► .arbor v1 binary (CRC-32)
+  FittedForest* ───────►│      arborsum_core::TreeEnsemble   │──► RFC-8259 JSON (0-ULP)
+  FittedIsolation ─────►│   (32B TreeNode + TreeNodeStat +   │──► LightGBM v4 .txt
+  LightGBM .txt ───────►│         cat_bitsets: Vec<u64>)     │──► XGBoost v3.5.0 .json
+  XGBoost .json ───────►│                                    │
+                        └─────────┬───────────────┬──────────┘
+                                  │               │
+                                  ▼               ▼
+                      Tiled CPU Inference    arborsum-shap
+                      • FlatArrayTree<6>     • Gauss-Legendre Linear O(TLD)
+                      • 8-row deep ILP       • Division-free PathDependent O(TLD^2)
+                      • ColMajor stack tile  • Pairwise Interactions
+                      • 0-ULP single==1T==NT • Interventional + Background Cover
+```
+
+---
+
+## 3. Memory Alignment & Cache-Hierarchy Architecture
+
+ArborSum aligns hot data structures explicitly to x86_64/aarch64 cache geometry:
+- **64-byte alignment (`AlignedVec<T, 64>`, `CacheLineAligned<T>`):** Quantized columns, `RowMajorMultiValBin`, `DoubleIndexBuf`, `OrderedGradBuf`, `HistogramPool`, and `FlatTree::nodes` avoid split-line loads and enable aligned vectorization.
+- **128-byte padding (`CachePadded<T>`, `PerThreadScratch<S>`):** Per-thread atomic counters and scratch workspaces are padded to two cache lines to prevent both same-line coherence thrashing and Intel/AMD L2 adjacent-line spatial prefetcher false sharing.
+- **16-bin histogram isolation (`FEATURE_BIN_STRIDE = 16`):** Each feature slot in `LeafHistLayout` is padded to a multiple of 16 bins (`16 * 16 B = 256 B` for `HistBin`, `16 * 4 B = 64 B` for `u32` counts), guaranteeing independent features never share a cache line during column-parallel writes.
+- **32-byte `TreeNode` (`#[repr(C, align(32))]`):** Exactly two hot nodes fit per 64-byte cache line; cold metadata (`TreeNodeStat`: 32 bytes) is split into a parallel optional slice so inference never pollutes L1d with training/SHAP statistics.
+
+---
+
+## 4. Related Documentation
+
+- [Verification & Differential Oracle Architecture](verification-and-oracles.md)
+- [ADR-001: Zero-Dependency Core & Strict `unsafe` Isolation](../decisions/ADR-001-zero-dep-core-and-unsafe-isolation.md)
+- [ADR-002: Deterministic Histogram, EFB & Cost Model](../decisions/ADR-002-deterministic-histogram-and-efb-architecture.md)
+- [ADR-003: Zero-Dependency Interop & Universal Tree IR](../decisions/ADR-003-zero-dep-interop-and-universal-tree-ir.md)
+- [Crate Specifications](../specifications/README.md)

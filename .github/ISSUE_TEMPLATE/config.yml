@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Documentation & User Guide
+    url: https://github.com/EthanNOV56/ArborSum/blob/master/docs/README.md
+    about: Start here for quickstart tutorials, crate specifications, algorithm references, and verification artifacts.
+  - name: Architecture & Design Specifications
+    url: https://github.com/EthanNOV56/ArborSum/blob/master/docs/ARCHITECTURE.md
+    about: Review ArborSum's crate layering, unsafe-isolation boundaries, and numerical contracts before opening an issue.

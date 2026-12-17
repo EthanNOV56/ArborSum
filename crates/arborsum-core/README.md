@@ -1,0 +1,60 @@
+# `arborsum-core`
+
+Foundational L0 primitives for [ArborSum](../../README.md): zero external dependencies, zero C/C++ FFI, Rust 2024 (`MSRV 1.88`).
+
+`arborsum-core` supplies the low-level runtime, aligned arenas, quantized dataset storage, SIMD partitioning and histogram kernels, universal flat tree IR, tiled CPU inference engine, and native/cross-framework serialization codecs shared by every ArborSum algorithm crate (`arborsum-gbdt`, `arborsum-forest`, `arborsum-shap`).
+
+## Key Modules
+
+| Module | Responsibility | Safety |
+| --- | --- | --- |
+| `parallel` | Linux sysfs/affinity `CpuTopology`, spin-then-park `ThreadPool`, 64B/128B `CacheLineAligned`/`CachePadded` | Scoped `unsafe` confined to `pool.rs` |
+| `arena` | Strict-provenance `AlignedVec<T, 64>`, `HistogramPool`, `DoubleIndexBuf`, `OrderedGradBuf`, `PerThreadScratch`, `TrainingScratchArena` | Scoped `unsafe` confined to `aligned_vec.rs`, `scratch.rs`, `zeroable.rs` |
+| `binning` | `canonicalize_f64`, overflow-free `safe_upper_bound_midpoint`, `BinMapper`/`BinMappers`, `ReservoirSampler`, two-pass `StreamingRowBlockBuilder`/`StreamingQuantizer` | 100% safe Rust |
+| `dataset` | Zero-copy `RowMajorView`, `ColMajorView`, `CsrView`, `RowBlockView`; polymorphic 64B-aligned `FeatureColumn` (`Trivial`, `DenseU4`, `DenseU8`, `DenseU16`, `SparseU8`, `SparseU16`); deterministic EFB `build_efb_bundles`; `RowMajorMultiValBin` | 100% safe Rust |
+| `partition` | Zero-allocation branchless scalar and runtime-dispatched AVX2 `DataPartition` (`0`-ULP `Scalar == Avx2`) | Scoped `unsafe` confined to `simd_x86.rs` |
+| `kernels` | 4-buffer dense & 3-tier sparse histogram kernels, squared-guard AVX2 `subtract_histograms` (`2^20` cancellation guard), all 9 objective micro-kernels, regularized weighted quantile solver | Scoped `unsafe` confined to `simd_x86.rs` |
+| `tree` | 32-byte `TreeNode`, cold `TreeNodeStat`, `FlatTree`, `TreeEnsemble`, safe branchless `FlatArrayTree<6>`, 8-row deep ILP, and `ColMajor` stack-tile inference | 100% safe Rust |
+| `io` | Zero-dependency `.arbor` v1 binary (IEEE CRC-32 + anti-OOM checks), strict RFC-8259 JSON, bidirectional LightGBM v4 `.txt` and XGBoost v3.5.0 `.json` codecs | 100% safe Rust |
+| `config`, `error`, `rng`, `synthetic`, `types` | Non-clamping validated configs, structured `ArborError`, `SplitMix64`/`Xoshiro256PlusPlus`, 5 canonical synthetic workloads, `GradHess`/`HistBin`/`FeatureKind` | 100% safe Rust |
+
+## Quick Example: Quantize, Build a `FlatTree`, Infer, and Round-Trip `.arbor` v1
+
+```rust
+use arborsum_core::{
+    FlatTree, PostTransform, Result, RowMajorView, TreeEnsemble, TreeNode,
+};
+
+fn main() -> Result<()> {
+    let nodes = [
+        TreeNode::numerical_split(0, 0.5, 1, 2, true, 0),
+        TreeNode::leaf(-1.0, 0, 1),
+        TreeNode::leaf(2.0, 1, 1),
+    ];
+    let tree = FlatTree::try_new(2, &nodes, None, Vec::new())?;
+    let ensemble = TreeEnsemble::try_new(2, vec![0.25], PostTransform::Identity, vec![tree])?;
+
+    let bytes = ensemble.to_arbor_bytes();
+    let restored = TreeEnsemble::from_arbor_bytes(&bytes)?;
+    assert_eq!(ensemble, restored);
+
+    let batch = [0.2_f32, 9.0, 0.8, -3.0, f32::NAN, 1.0];
+    let view = RowMajorView::try_new(&batch, 3, 2)?;
+    let preds = restored.predict_block(view.into(), false, None)?;
+    assert_eq!(preds, vec![-0.75, 2.25, -0.75]);
+    Ok(())
+}
+```
+
+## Documentation
+
+- [Crate Specification (`arborsum-core`)](../../docs/developer/specifications/arborsum-core.md)
+- [ADR-001: Zero-Dependency Core & Unsafe Isolation](../../docs/developer/decisions/ADR-001-zero-dep-core-and-unsafe-isolation.md)
+- [Algorithm Reference: Parallel Runtime, Arenas & Partitioning](../../docs/developer/algorithms/parallel-arena-and-partition.md)
+- [Algorithm Reference: Binning, EFB & Cost Model](../../docs/developer/algorithms/binning-efb-and-cost-model.md)
+- [Algorithm Reference: Interop & Branchless Inference](../../docs/developer/algorithms/interop-and-branchless-inference.md)
+- [Workspace Overview](../../README.md)
+
+## License
+
+Dual-licensed under [MIT](../../LICENSE-MIT) or [Apache-2.0](../../LICENSE-APACHE), at your option.

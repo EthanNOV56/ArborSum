@@ -1,0 +1,60 @@
+name: Cross-Ecosystem Parity or CPU Performance Regression
+description: Report a predictive parity gap against LightGBM/XGBoost/scikit-learn/SHAP or a CPU throughput/memory/PMU regression.
+title: "[perf/parity] "
+labels: ["performance", "parity"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this template to report reproducible `--release` CPU throughput, latency, peak RSS, hardware-counter (`perf stat`), or cross-framework statistical/prediction parity issues.
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: Issue category
+      options:
+        - Training throughput regression (GBDT or Forest)
+        - Inference latency / batch throughput regression
+        - TreeSHAP throughput or depth-scaling regression
+        - Memory footprint / peak RSS regression
+        - Statistical or prediction parity gap vs LightGBM / XGBoost / reference oracle
+    validations:
+      required: true
+
+  - type: textarea
+    id: command
+    attributes:
+      label: Exact reproduction command (`--release`)
+      description: Include the exact `just bench-*` or `cargo run --release -p arborsum-bench -- ...` command, CPU pinning (`taskset -c`), and thread count.
+      render: sh
+      placeholder: |
+        just bench-m6 --suite training-sprint --scale standard --threads 6 --pin-cpus 0-5 --perf-stat
+    validations:
+      required: true
+
+  - type: textarea
+    id: measurements
+    attributes:
+      label: Measured numbers & hardware counters
+      description: Paste the Markdown or JSON table comparing ArborSum against the baseline commit or reference C++ engine (wall-time, Mrows/s, peak RSS, validation metric, IPC, L1d/LLC/branch miss rates).
+    validations:
+      required: true
+
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Hardware and reference oracle versions
+      description: Report CPU model, core topology (P-core/E-core/L3 domains), RAM, Linux kernel, `rustc --version`, and exact LightGBM / XGBoost versions if applicable.
+      placeholder: |
+        CPU: ...
+        Topology: online=..., l3_coherent=..., pinned=...
+        Rust: rustc 1.88.0 (--release)
+        Oracles: LightGBM v4.x, XGBoost v3.x (if applicable)
+    validations:
+      required: true
+
+  - type: textarea
+    id: analysis
+    attributes:
+      label: Suspected hotspot or root cause (optional)
+      description: Share `perf record` / flamegraph notes, cache-miss observations, or specific kernel/branch hypotheses if you have investigated.
