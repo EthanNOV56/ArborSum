@@ -22,7 +22,6 @@ edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/EthanNOV56/ArborSum"
-readme = "README.md"
 keywords = ["gbdt", "machine-learning", "decision-trees", "simd", "histogram"]
 categories = ["algorithms", "science"]
 

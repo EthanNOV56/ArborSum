@@ -2159,12 +2159,11 @@ fn m7_t19_zero_alloc_and_zero_ulp_determinism() {
     )
     .expect("int");
 
-    let pool1 = ThreadPool::new(1).expect("p1");
-    let pool2 = ThreadPool::new(2).expect("p2");
     let pool4 = ThreadPool::new(4).expect("p4");
-    let pool8 = ThreadPool::new(8).expect("p8");
 
-    // Warm up 4-thread pool TLS before enabling allocation tracking.
+    // Warm up 4-thread pool TLS before enabling global allocation tracking
+    // (defer constructing pool1/pool2/pool8 until after the zero-alloc gate so no
+    // unrelated OS worker threads are booting during global CountingAllocator tracking).
     pool4.broadcast(|_, _| {});
 
     let out_len = ShapOutputLayout {
@@ -2225,6 +2224,9 @@ fn m7_t19_zero_alloc_and_zero_ulp_determinism() {
     );
 
     // --- 0-ULP DETERMINISM GATE: single_row == 1T == 2T == 4T == 8T across all 6 view layouts ---
+    let pool1 = ThreadPool::new(1).expect("p1");
+    let pool2 = ThreadPool::new(2).expect("p2");
+    let pool8 = ThreadPool::new(8).expect("p8");
     let all_views: [(&str, RowBlockView<'_>); 6] = [
         ("RowMajorF64", rm_f64_view.into()),
         ("RowMajorF32", rm_f32_view.into()),
