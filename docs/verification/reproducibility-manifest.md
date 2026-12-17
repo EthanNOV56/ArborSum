@@ -115,15 +115,36 @@ Selected `14T` (`0-13`) wall-times and `6T` (`0-5`) PMU hardware counters (`n_es
 
 ---
 
-## 5. Milestone M7 Forest & TreeSHAP Benchmark Protocol (`just bench-m7`)
+## 5. Measured M7 Forest Ensembles & Exact TreeSHAP (`bench-m7`)
 
-> **Measurement Status:** M7 (`arborsum-forest` and `arborsum-shap`) correctness, axiom parity (`< 1e-12` vs $2^p$ brute-force oracles), `0`-ULP `1T == NT` determinism, and `0`-heap-allocation workspace audits are verified in the workspace test suite. Live `--release` wall-time and PMU tables are captured via `just bench-m7` once release artifacts are finalized (no numbers are estimated or fabricated here).
+All M7 runs below were captured with `-C target-cpu=native` (`--scale standard`, `repeats=3`, `seed=42`, `100%` safe Rust `#![forbid(unsafe_code)]`, `0` external dependencies, `1T == NT` `0`-ULP verified on every row).
 
-The `bench-m7` harness covers three reproducible suites (`--suite {all, forest, shap-scaling, cross-model}`):
+### 5.1 Forest Ensembles Throughput, OOB Parity & PMU Counters (`forest`)
 
-1. **`forest`:** Measures fit latency (`ms`, `trees/s`), batch inference throughput (`Mrows/s`), `0`-ULP `1T == NT`, $|R^2_{\text{OOB}} - R^2_{\text{test}}|$ / $|\text{Acc}_{\text{OOB}} - \text{Acc}_{\text{test}}|$, and `IsolationForest` outlier ROC-AUC across `Cart*`, `RandomForest*`, `ExtraTrees*`, and `IsolationForest` at `1T / 6T / 14T`.
-2. **`shap-scaling`:** Compares $O(T L D^2)$ `TreeShapAlgorithm::PathDependent` vs $O(T L \lceil D / 2 \rceil)$ `TreeShapAlgorithm::Linear` across depths $D \in \{4, 6, 8, 12, 16\}$ (`T = 100` trees), reporting `µs/row`, `rows/s`, speedup ratio, max attribution diff (`assert < 1e-10`), Efficiency residual (`assert < 1e-11`), thread scaling, and `perf stat` counters.
-3. **`cross-model`:** Audits Efficiency (`< 1e-11`), Linear-vs-PathDependent parity (`< 1e-10`), and `0`-ULP `1T == NT` across `GbdtModel`, `FittedRandomForest*`, `FittedExtraTrees*`, `FittedIsolationForest`, and round-tripped LightGBM `.txt` / XGBoost `.json` (`InterventionalTreeShapExplainer` + `from_background_cover`) ensembles.
+| Workload | Model | Train | Trees | Fit 1T (ms) | Fit 6T (ms) | Fit 14T (ms) | 14T Scale | Trees/s (14T) | Pred 6T (Mrows/s) | Test Metric | OOB (`|OOB-Test|`) | 6T IPC | 6T L1d / Br Miss |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- | :--- | ---: | :---: |
+| `dense-regression` | `cart` | 8,000 | 1 | 33.53 | 21.34 | 33.43 | 1.01x | 29.9 | **42.51** | `r2=0.2439` | — | 3.69 | 0.37% / 0.59% |
+| `dense-regression` | `random-forest` | 8,000 | 50 | 633.88 | 149.09 | **98.24** | **6.46x** | 509.0 | 1.85 | `r2=0.6118` | `0.5987` (`0.0131`) | **5.46** | 0.40% / **0.28%** |
+| `dense-regression` | `extra-trees` | 8,000 | 50 | 458.98 | 112.98 | **73.67** | **6.23x** | 678.7 | 1.33 | `r2=0.5010` | — | 3.83 | 1.96% / 1.17% |
+| `dense-binary` | `random-forest` | 8,000 | 50 | 153.99 | 44.60 | **31.04** | 5.34x | 1,610.8 | 4.35 | `acc=0.6850` | `0.6611` (`0.0239`) | 4.95 | 0.30% / 0.38% |
+| `dense-binary` | `extra-trees` | 8,000 | 50 | 74.16 | 20.66 | **16.51** | 4.56x | 3,027.9 | **5.45** | `acc=0.6825` | — | 3.82 | 0.72% / 1.00% |
+| `categorical-rich` | `random-forest` | 8,000 | 50 | 106.55 | 27.85 | **23.31** | 4.64x | 2,144.7 | 0.52 | `acc=0.6775` | `0.6850` (`0.0075`) | 4.07 | 0.41% / 0.86% |
+| `multiclass-k4` | `random-forest` | 6,400 | 50 | 93.13 | 25.86 | **19.79** | 4.78x | 2,526.2 | 1.15 | `acc=0.9931` | `0.9867` (`0.0064`) | **5.27** | **0.10%** / **0.28%** |
+| `isolation-outliers` | `isolation-forest` | 20,000 | 100 | 22.23 | 12.29 | **12.06** | 1.80x | **8,289.3** | 4.15 | `roc_auc=1.0000` | — | 4.05 | 0.20% / 1.56% |
+
+### 5.2 TreeSHAP Depth Scaling (`O(TLD)` Gauss-Legendre Linear vs `O(TLD^2)` Path-Dependent, `T = 100`, 6T P-cores)
+
+| Depth `D` | Leaves/Tree | Linear 1T (µs/r) | PD 1T (µs/r) | 1T Speedup | Linear 6T (µs/r) | PD 6T (µs/r) | 6T Speedup | `|Lin - PD|` | Eff. Residual | 6T IPC (Lin/PD) | 6T L1d (Lin/PD) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: |
+| 4 | 16 | 32.53 | 44.50 | 1.37x | 22.79 | 26.19 | 1.15x | `3.47e-17` | `3.33e-16` | 2.31 / 4.10 | 0.26% / 0.23% |
+| 6 | 64 | 160.07 | 291.90 | 1.82x | 67.48 | 88.66 | 1.31x | `1.01e-16` | `5.00e-16` | 3.30 / 4.18 | 0.47% / 0.35% |
+| 8 | 38 | 97.83 | 247.86 | 2.53x | 46.24 | 74.60 | 1.61x | `1.06e-16` | `6.11e-16` | 3.40 / 3.44 | 0.44% / 0.30% |
+| 12 | 42 | 120.34 | 377.72 | 3.14x | 42.92 | 90.59 | 2.11x | `1.46e-16` | `8.88e-16` | 2.95 / 3.43 | 0.49% / 0.24% |
+| 16 | 46 | 149.78 | 539.32 | **3.60x** | **39.79** | 132.07 | **3.32x** | `1.55e-16` | `7.22e-16` | 2.92 / 3.42 | 0.46% / 0.19% |
+
+### 5.3 Universal `&TreeEnsemble` Cross-Model Explainability (`cross-model`, 11/11 PASS, 6T P-cores)
+
+All 11 cross-model targets (`gbdt-l2`, `gbdt-binary`, `gbdt-multiclass-k4`, `gbdt-categorical`, `rf-regressor`, `rf-classifier-k4` with multiclass zero-sum `4.86e-16`, `extratrees-regressor`, `isolation-forest`, `lightgbm-txt-interop`, `xgboost-json-interventional`, and `xgboost-json-bg-cover`) pass Efficiency (`5.55e-16` to `9.33e-15` vs `< 1e-11` gate), Linear-vs-PathDependent parity (`7.22e-16` to `8.88e-15` vs `< 1e-10` gate), and `0`-ULP `1T == NT` determinism.
 
 ---
 
