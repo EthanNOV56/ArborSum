@@ -22,6 +22,97 @@
 //!   export codecs for [`GbdtModel`].
 //! - [`metrics`]: Extensible [`Metric`] trait, 10 built-in deterministic metrics,
 //!   [`EarlyStoppingTracker`], and weighted regression/classification evaluation helpers.
+//!
+//! # Examples
+//!
+//! ## Deterministic L2 Regression with Fluent Configuration
+//!
+//! ```
+//! use arborsum_core::RowMajorView;
+//! use arborsum_gbdt::{BoostingConfig, GbdtBooster};
+//!
+//! let n_rows = 64usize;
+//! let n_cols = 2usize;
+//! let mut x = vec![0.0_f32; n_rows * n_cols];
+//! let mut y = vec![0.0_f32; n_rows];
+//! for r in 0..n_rows {
+//!     let x0 = (r as f32) / (n_rows as f32);
+//!     let x1 = ((r * 5) % 11) as f32 / 11.0;
+//!     x[r * n_cols] = x0;
+//!     x[r * n_cols + 1] = x1;
+//!     y[r] = 3.0 * x0 - 1.5 * x1;
+//! }
+//! let view = RowMajorView::try_new(&x, n_rows, n_cols)?;
+//!
+//! let cfg = BoostingConfig::l2()
+//!     .with_n_estimators(16)
+//!     .with_learning_rate(0.15)
+//!     .with_leaf_wise(8, Some(4))
+//!     .with_min_child_samples(4)
+//!     .with_reg_lambda(1.0)
+//!     .with_threads(1)
+//!     .with_deterministic(true);
+//!
+//! let model = GbdtBooster::new(cfg)?.fit_row_major_f32(view, &y)?;
+//! assert_eq!(model.num_trees(), 16);
+//! let pred = model.predict_row_f32(&[0.5, 0.25])?;
+//! assert!(pred.is_finite());
+//! # Ok::<(), arborsum_core::ArborError>(())
+//! ```
+//!
+//! ## Binary Classification with Categoricals, Validation Early Stopping, and `.arbor` Round-Trip
+//!
+//! ```
+//! use arborsum_core::RowMajorView;
+//! use arborsum_gbdt::{
+//!     BinaryAuc, BoostingConfig, EvalSet, FeatureKind, FitOptions, GbdtBooster, GbdtModel,
+//! };
+//!
+//! let n_cols = 2usize;
+//! let build_split = |n: usize| {
+//!     let mut x = vec![0.0_f32; n * n_cols];
+//!     let mut y = vec![0.0_f32; n];
+//!     for r in 0..n {
+//!         let cat = (r % 4) as u32;
+//!         let num = ((r * 7) % 19) as f32 / 19.0 - 0.5;
+//!         x[r * n_cols] = num;
+//!         x[r * n_cols + 1] = cat as f32;
+//!         y[r] = if matches!(cat, 1 | 3) || num > 0.2 { 1.0 } else { 0.0 };
+//!     }
+//!     (x, y)
+//! };
+//! let (x_tr, y_tr) = build_split(80);
+//! let (x_va, y_va) = build_split(32);
+//! let tr_view = RowMajorView::try_new(&x_tr, 80, n_cols)?;
+//! let va_view = RowMajorView::try_new(&x_va, 32, n_cols)?;
+//! let kinds = [
+//!     FeatureKind::Numerical,
+//!     FeatureKind::Categorical { cardinality: 4 },
+//! ];
+//!
+//! let cfg = BoostingConfig::binary()
+//!     .with_n_estimators(25)
+//!     .with_learning_rate(0.2)
+//!     .with_depth_wise(3, Some(8))
+//!     .with_min_child_samples(4)
+//!     .with_early_stopping_rounds(5)
+//!     .with_threads(1);
+//!
+//! let model = GbdtBooster::new(cfg)?.fit_row_major_f32_with_options(
+//!     tr_view,
+//!     &y_tr,
+//!     FitOptions::new()
+//!         .with_feature_kinds(&kinds)
+//!         .with_eval_set(EvalSet::from_row_major_f32(va_view, &y_va).with_metric(&BinaryAuc)),
+//! )?;
+//! let bytes = model.to_arbor_bytes();
+//! let restored = GbdtModel::from_arbor_bytes(&bytes)?;
+//! assert_eq!(
+//!     model.predict_row_f32(&[0.3, 1.0])?.to_bits(),
+//!     restored.predict_row_f32(&[0.3, 1.0])?.to_bits(),
+//! );
+//! # Ok::<(), arborsum_core::ArborError>(())
+//! ```
 
 #![forbid(unsafe_code)]
 

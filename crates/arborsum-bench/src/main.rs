@@ -26,6 +26,9 @@ use arborsum_bench::m5_bench::{
 use arborsum_bench::m6_bench::{
     M6BenchConfig, M6Scale, M6Suite, render_m6_bench_markdown, run_m6_bench, run_m6_perf_worker,
 };
+use arborsum_bench::m7_bench::{
+    M7BenchConfig, M7Scale, M7Suite, render_m7_bench_markdown, run_m7_bench, run_m7_perf_worker,
+};
 use arborsum_bench::oracle::{OracleCompareConfig, run_oracle_compare};
 use arborsum_bench::report::{
     render_generate_markdown, render_oracle_compare_markdown, run_generate, write_json_file,
@@ -69,6 +72,9 @@ enum Command {
     /// Run Milestone M6 serialization, live C++ LightGBM/XGBoost interop, inference, and training sprint benchmarks.
     #[command(name = "bench-m6")]
     BenchM6(BenchM6Args),
+    /// Run Milestone M7 forest ensemble, TreeSHAP depth scaling, and cross-model explainability benchmarks.
+    #[command(name = "bench-m7")]
+    BenchM7(BenchM7Args),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -166,6 +172,16 @@ impl From<ScaleArg> for M5Scale {
 }
 
 impl From<ScaleArg> for M6Scale {
+    fn from(value: ScaleArg) -> Self {
+        match value {
+            ScaleArg::Smoke => Self::Smoke,
+            ScaleArg::Standard => Self::Standard,
+            ScaleArg::Full => Self::Full,
+        }
+    }
+}
+
+impl From<ScaleArg> for M7Scale {
     fn from(value: ScaleArg) -> Self {
         match value {
             ScaleArg::Smoke => Self::Smoke,
@@ -963,6 +979,73 @@ struct BenchM6Args {
     perf_worker: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum M7SuiteArg {
+    /// Run all three Milestone M7 suites (`forest`, `shap-scaling`, `cross-model`).
+    #[value(name = "all")]
+    All,
+    /// Run only Suite 1 (`arborsum-forest` throughput, OOB parity, ROC-AUC, and scaling).
+    #[value(name = "forest")]
+    Forest,
+    /// Run only Suite 2 (`O(TLD^2)` Path-Dependent vs `O(TLD)` Linear TreeSHAP depth scaling).
+    #[value(name = "shap-scaling")]
+    ShapScaling,
+    /// Run only Suite 3 (universal `&TreeEnsemble` explainability audit across all model families).
+    #[value(name = "cross-model")]
+    CrossModel,
+}
+
+impl From<M7SuiteArg> for M7Suite {
+    fn from(value: M7SuiteArg) -> Self {
+        match value {
+            M7SuiteArg::All => Self::All,
+            M7SuiteArg::Forest => Self::Forest,
+            M7SuiteArg::ShapScaling => Self::ShapScaling,
+            M7SuiteArg::CrossModel => Self::CrossModel,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct BenchM7Args {
+    /// Benchmark suite selector (`all`, `forest`, `shap-scaling`, `cross-model`).
+    #[arg(long, value_enum, default_value_t = M7SuiteArg::All)]
+    suite: M7SuiteArg,
+    /// Dataset scale tier (`--smoke` overrides this to `smoke`).
+    #[arg(long, value_enum, default_value_t = ScaleArg::Standard)]
+    scale: ScaleArg,
+    /// Explicit thread count (omitted auto-detects L3-coherent cores via `CpuTopology::detect()`).
+    #[arg(long)]
+    threads: Option<usize>,
+    /// Measurement repeat count (defaults to `1` in smoke, `3` in standard, `5` in full; `0` rejected).
+    #[arg(long)]
+    repeats: Option<usize>,
+    /// Busy-wait spin iterations before OS condition-variable parking.
+    #[arg(long, default_value_t = DEFAULT_SPIN_ITERS)]
+    spin_iters: u32,
+    /// Master deterministic PRNG seed for dataset generation and model training.
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    /// Run fast smoke dimensions and iteration counts for CI and verification.
+    #[arg(long, default_value_t = false)]
+    smoke: bool,
+    /// Collect Linux `perf stat -x, --no-scale` hardware counters during benchmark runs.
+    #[arg(long, default_value_t = false)]
+    perf_stat: bool,
+    /// Optional CPU list passed to `taskset -c <LIST>` outside `perf stat` (e.g. `0-5`, `0-15`).
+    #[arg(long)]
+    pin_cpus: Option<String>,
+    /// Optional path to write structured JSON report.
+    #[arg(long)]
+    json_out: Option<PathBuf>,
+    /// Optional path to write GitHub-Flavored Markdown report.
+    #[arg(long)]
+    md_out: Option<PathBuf>,
+    /// Internal single-target worker used when `--perf-stat` spawns monitored subprocesses.
+    #[arg(long, hide = true)]
+    perf_worker: Option<String>,
+}
+
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Generate(args) => {
@@ -1200,6 +1283,33 @@ fn run(cli: Cli) -> Result<()> {
             }
             let report = run_m6_bench(&cfg)?;
             let md = render_m6_bench_markdown(&report);
+            print!("{md}");
+            if let Some(md_path) = &args.md_out {
+                write_text_file(&md, md_path)?;
+            }
+            if let Some(json_path) = &args.json_out {
+                write_json_file(&report, json_path)?;
+            }
+            Ok(())
+        }
+        Command::BenchM7(args) => {
+            let cfg = M7BenchConfig {
+                suite: args.suite.into(),
+                scale: args.scale.into(),
+                threads: args.threads,
+                repeats: args.repeats,
+                spin_iters: args.spin_iters,
+                seed: args.seed,
+                smoke: args.smoke,
+                perf_stat: args.perf_stat,
+                pin_cpus: args.pin_cpus,
+                train_fraction: 0.8,
+            };
+            if let Some(worker_spec) = args.perf_worker {
+                return run_m7_perf_worker(&cfg, &worker_spec);
+            }
+            let report = run_m7_bench(&cfg)?;
+            let md = render_m7_bench_markdown(&report);
             print!("{md}");
             if let Some(md_path) = &args.md_out {
                 write_text_file(&md, md_path)?;

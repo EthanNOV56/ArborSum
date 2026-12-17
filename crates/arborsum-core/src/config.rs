@@ -70,6 +70,32 @@ pub struct ParallelismConfig {
 }
 
 impl ParallelismConfig {
+    /// Creates a default [`ParallelismConfig`] with auto-detected threads and [`ParallelMode::Auto`].
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            num_threads: None,
+            mode: ParallelMode::Auto,
+        }
+    }
+
+    /// Sets the explicit thread count (`None` auto-detects; `Some(0)` is rejected on validate).
+    #[inline]
+    #[must_use]
+    pub fn with_threads(mut self, num_threads: impl Into<Option<usize>>) -> Self {
+        self.num_threads = num_threads.into();
+        self
+    }
+
+    /// Sets the histogram parallelization mode.
+    #[inline]
+    #[must_use]
+    pub const fn with_mode(mut self, mode: ParallelMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
     /// Validates thread-count invariants without clamping.
     pub fn validate(&self) -> Result<()> {
         if let Some(0) = self.num_threads {
@@ -95,15 +121,48 @@ pub struct DeterminismConfig {
 
 impl Default for DeterminismConfig {
     fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DeterminismConfig {
+    /// Creates a default [`DeterminismConfig`] (`seed = 42`, `deterministic = false`,
+    /// `deterministic_row_block_size = 2048`).
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
         Self {
             seed: 42,
             deterministic: false,
             deterministic_row_block_size: 2048,
         }
     }
-}
 
-impl DeterminismConfig {
+    /// Sets the master PRNG seed.
+    #[inline]
+    #[must_use]
+    pub const fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
+
+    /// Enables or disables bit-identical `1T == NT` deterministic execution.
+    #[inline]
+    #[must_use]
+    pub const fn with_deterministic(mut self, deterministic: bool) -> Self {
+        self.deterministic = deterministic;
+        self
+    }
+
+    /// Sets the fixed row-block reduction granularity used under deterministic execution
+    /// (must be a non-zero multiple of `32`).
+    #[inline]
+    #[must_use]
+    pub const fn with_row_block_size(mut self, deterministic_row_block_size: usize) -> Self {
+        self.deterministic_row_block_size = deterministic_row_block_size;
+        self
+    }
+
     /// Validates determinism configuration invariants.
     pub fn validate(&self) -> Result<()> {
         if self.deterministic_row_block_size == 0
@@ -140,6 +199,15 @@ pub struct BinningConfig {
 
 impl Default for BinningConfig {
     fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BinningConfig {
+    /// Creates a default [`BinningConfig`] (`max_bin = 255`, `enable_efb = true`).
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
         Self {
             max_bin: 255,
             min_data_in_bin: 3,
@@ -149,9 +217,55 @@ impl Default for BinningConfig {
             sparse_threshold: 0.7,
         }
     }
-}
 
-impl BinningConfig {
+    /// Sets the maximum number of bins per feature (`2..=65535`).
+    #[inline]
+    #[must_use]
+    pub const fn with_max_bin(mut self, max_bin: u16) -> Self {
+        self.max_bin = max_bin;
+        self
+    }
+
+    /// Sets the minimum number of samples required to form a bin (`>= 1`).
+    #[inline]
+    #[must_use]
+    pub const fn with_min_data_in_bin(mut self, min_data_in_bin: u32) -> Self {
+        self.min_data_in_bin = min_data_in_bin;
+        self
+    }
+
+    /// Sets the reservoir sample size used to estimate quantile bin boundaries (`>= 1`).
+    #[inline]
+    #[must_use]
+    pub const fn with_subsample_for_bin(mut self, subsample_for_bin: usize) -> Self {
+        self.subsample_for_bin = subsample_for_bin;
+        self
+    }
+
+    /// Enables or disables greedy Exclusive Feature Bundling (EFB) for sparse features.
+    #[inline]
+    #[must_use]
+    pub const fn with_efb(mut self, enable_efb: bool) -> Self {
+        self.enable_efb = enable_efb;
+        self
+    }
+
+    /// Sets the maximum allowed conflict ratio for EFB bundling (`[0.0, 0.5)`).
+    #[inline]
+    #[must_use]
+    pub const fn with_max_efb_conflict_rate(mut self, max_efb_conflict_rate: f64) -> Self {
+        self.max_efb_conflict_rate = max_efb_conflict_rate;
+        self
+    }
+
+    /// Sets the minimum default-value rate required to choose sparse column storage (`(0.0, 1.0]`).
+    #[inline]
+    #[must_use]
+    pub const fn with_sparse_threshold(mut self, sparse_threshold: f64) -> Self {
+        self.sparse_threshold = sparse_threshold;
+        self
+    }
+
     /// Validates binning and bundling configuration invariants.
     pub fn validate(&self) -> Result<()> {
         if self.max_bin < 2 {
@@ -274,16 +388,80 @@ pub struct TreeGrowthConfig {
 
 impl Default for TreeGrowthConfig {
     fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TreeGrowthConfig {
+    /// Creates a default [`TreeGrowthConfig`] (`LeafWise { num_leaves: 31, max_depth: None }`).
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
         Self {
-            policy: TreeGrowthPolicy::default(),
+            policy: TreeGrowthPolicy::LeafWise {
+                num_leaves: 31,
+                max_depth: None,
+            },
             min_child_samples: 20,
             min_child_weight: 1e-3,
             min_split_gain: 0.0,
         }
     }
-}
 
-impl TreeGrowthConfig {
+    /// Sets the tree expansion policy directly.
+    #[inline]
+    #[must_use]
+    pub const fn with_policy(mut self, policy: TreeGrowthPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// Selects leaf-wise (best-first) tree growth with `num_leaves` and optional `max_depth`.
+    #[inline]
+    #[must_use]
+    pub fn with_leaf_wise(mut self, num_leaves: u32, max_depth: impl Into<Option<u32>>) -> Self {
+        self.policy = TreeGrowthPolicy::LeafWise {
+            num_leaves,
+            max_depth: max_depth.into(),
+        };
+        self
+    }
+
+    /// Selects depth-wise (level-by-level) tree growth with `max_depth` and optional `max_leaves`.
+    #[inline]
+    #[must_use]
+    pub fn with_depth_wise(mut self, max_depth: u32, max_leaves: impl Into<Option<u32>>) -> Self {
+        self.policy = TreeGrowthPolicy::DepthWise {
+            max_depth,
+            max_leaves: max_leaves.into(),
+        };
+        self
+    }
+
+    /// Sets the minimum integer sample count per child leaf (`>= 1`).
+    #[inline]
+    #[must_use]
+    pub const fn with_min_child_samples(mut self, min_child_samples: u32) -> Self {
+        self.min_child_samples = min_child_samples;
+        self
+    }
+
+    /// Sets the minimum Hessian sum per child leaf (`>= 0.0`, finite).
+    #[inline]
+    #[must_use]
+    pub const fn with_min_child_weight(mut self, min_child_weight: f64) -> Self {
+        self.min_child_weight = min_child_weight;
+        self
+    }
+
+    /// Sets the minimum split gain required to accept a split (`>= 0.0`, finite).
+    #[inline]
+    #[must_use]
+    pub const fn with_min_split_gain(mut self, min_split_gain: f64) -> Self {
+        self.min_split_gain = min_split_gain;
+        self
+    }
+
     /// Validates tree growth constraints.
     pub fn validate(&self) -> Result<()> {
         self.policy.validate()?;
@@ -316,6 +494,32 @@ impl Default for GossConfig {
 }
 
 impl GossConfig {
+    /// Creates a [`GossConfig`] with explicit `top_rate` and `other_rate`.
+    #[inline]
+    #[must_use]
+    pub const fn new(top_rate: f64, other_rate: f64) -> Self {
+        Self {
+            top_rate,
+            other_rate,
+        }
+    }
+
+    /// Sets the large-gradient retention fraction `a` in `(0.0, 1.0)`.
+    #[inline]
+    #[must_use]
+    pub const fn with_top_rate(mut self, top_rate: f64) -> Self {
+        self.top_rate = top_rate;
+        self
+    }
+
+    /// Sets the small-gradient subsampling fraction `b` in `(0.0, 1.0 - top_rate)`.
+    #[inline]
+    #[must_use]
+    pub const fn with_other_rate(mut self, other_rate: f64) -> Self {
+        self.other_rate = other_rate;
+        self
+    }
+
     /// Validates GOSS sampling rates without clamping.
     pub fn validate(&self) -> Result<()> {
         if !self.top_rate.is_finite() || self.top_rate <= 0.0 || self.top_rate >= 1.0 {
@@ -368,6 +572,15 @@ pub struct RegularizationConfig {
 
 impl Default for RegularizationConfig {
     fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RegularizationConfig {
+    /// Creates a default [`RegularizationConfig`].
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
         Self {
             reg_alpha: 0.0,
             reg_lambda: 0.0,
@@ -380,9 +593,79 @@ impl Default for RegularizationConfig {
             max_cat_threshold: 32,
         }
     }
-}
 
-impl RegularizationConfig {
+    /// Sets the L1 leaf weight regularization penalty (`>= 0.0`, finite).
+    #[inline]
+    #[must_use]
+    pub const fn with_reg_alpha(mut self, reg_alpha: f64) -> Self {
+        self.reg_alpha = reg_alpha;
+        self
+    }
+
+    /// Sets the L2 leaf weight regularization penalty (`>= 0.0`, finite).
+    #[inline]
+    #[must_use]
+    pub const fn with_reg_lambda(mut self, reg_lambda: f64) -> Self {
+        self.reg_lambda = reg_lambda;
+        self
+    }
+
+    /// Sets the optional absolute leaf step cap (`> 0.0` finite when `Some`).
+    #[inline]
+    #[must_use]
+    pub fn with_max_delta_step(mut self, max_delta_step: impl Into<Option<f64>>) -> Self {
+        self.max_delta_step = max_delta_step.into();
+        self
+    }
+
+    /// Sets the parent-child leaf smoothing strength (`>= 0.0`, finite).
+    #[inline]
+    #[must_use]
+    pub const fn with_path_smooth(mut self, path_smooth: f64) -> Self {
+        self.path_smooth = path_smooth;
+        self
+    }
+
+    /// Sets the L2 regularization specifically for categorical split evaluation (`>= 0.0`, finite).
+    #[inline]
+    #[must_use]
+    pub const fn with_cat_l2(mut self, cat_l2: f64) -> Self {
+        self.cat_l2 = cat_l2;
+        self
+    }
+
+    /// Sets the smoothing prior for categorical Fisher ordering (`>= 0.0`, finite).
+    #[inline]
+    #[must_use]
+    pub const fn with_cat_smooth(mut self, cat_smooth: f64) -> Self {
+        self.cat_smooth = cat_smooth;
+        self
+    }
+
+    /// Sets the maximum category cardinality evaluated via one-vs-rest splits (`>= 1`).
+    #[inline]
+    #[must_use]
+    pub const fn with_max_cat_to_onehot(mut self, max_cat_to_onehot: u32) -> Self {
+        self.max_cat_to_onehot = max_cat_to_onehot;
+        self
+    }
+
+    /// Sets the minimum sample count required in each categorical split group (`>= 1`).
+    #[inline]
+    #[must_use]
+    pub const fn with_min_data_per_group(mut self, min_data_per_group: u32) -> Self {
+        self.min_data_per_group = min_data_per_group;
+        self
+    }
+
+    /// Sets the maximum prefix split cuts evaluated in Fisher categorical sorting (`>= 1`).
+    #[inline]
+    #[must_use]
+    pub const fn with_max_cat_threshold(mut self, max_cat_threshold: u32) -> Self {
+        self.max_cat_threshold = max_cat_threshold;
+        self
+    }
+
     /// Validates standalone regularization invariants.
     pub fn validate(&self) -> Result<()> {
         validate_non_negative_finite("reg_alpha", self.reg_alpha)?;
@@ -497,6 +780,31 @@ impl ObjectiveSpec {
 }
 
 /// Top-level validated gradient boosting configuration.
+///
+/// Every field is public for direct inspection or struct-literal initialization, and
+/// ergonomic fluent constructors and `.with_*()` builders are provided for every
+/// objective and hyperparameter. Invalid values are rejected explicitly by
+/// [`BoostingConfig::validate`] without silent clamping.
+///
+/// # Example
+///
+/// ```
+/// use arborsum_core::{BoostingConfig, GossConfig, ParallelMode};
+///
+/// let cfg = BoostingConfig::binary()
+///     .with_n_estimators(200)
+///     .with_learning_rate(0.05)
+///     .with_leaf_wise(63, Some(8))
+///     .with_reg_lambda(1.0)
+///     .with_goss(GossConfig::new(0.2, 0.1))
+///     .with_threads(4)
+///     .with_parallel_mode(ParallelMode::Auto)
+///     .with_seed(42)
+///     .with_deterministic(true)
+///     .with_early_stopping_rounds(20);
+///
+/// assert!(cfg.validate().is_ok());
+/// ```
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoostingConfig {
     /// Training loss objective.
@@ -554,6 +862,312 @@ impl Default for BoostingConfig {
 }
 
 impl BoostingConfig {
+    /// Creates an L2 (mean squared error) regression configuration.
+    #[inline]
+    #[must_use]
+    pub fn l2() -> Self {
+        Self::default().with_objective(ObjectiveSpec::L2)
+    }
+
+    /// Creates an L1 (mean absolute error) regression configuration.
+    #[inline]
+    #[must_use]
+    pub fn l1() -> Self {
+        Self::default().with_objective(ObjectiveSpec::L1)
+    }
+
+    /// Creates a Huber regression configuration with positive finite transition threshold `delta`.
+    #[inline]
+    #[must_use]
+    pub fn huber(delta: f64) -> Self {
+        Self::default().with_objective(ObjectiveSpec::Huber { delta })
+    }
+
+    /// Creates a quantile (pinball) regression configuration with `alpha` in `(0.0, 1.0)`.
+    #[inline]
+    #[must_use]
+    pub fn quantile(alpha: f64) -> Self {
+        Self::default().with_objective(ObjectiveSpec::Quantile { alpha })
+    }
+
+    /// Creates a Poisson count regression configuration with positive `max_delta_step`.
+    #[inline]
+    #[must_use]
+    pub fn poisson(max_delta_step: f64) -> Self {
+        Self::default().with_objective(ObjectiveSpec::Poisson { max_delta_step })
+    }
+
+    /// Creates a Tweedie regression configuration with `variance_power` strictly in `(1.0, 2.0)`.
+    #[inline]
+    #[must_use]
+    pub fn tweedie(variance_power: f64) -> Self {
+        Self::default().with_objective(ObjectiveSpec::Tweedie { variance_power })
+    }
+
+    /// Creates a binary logistic cross-entropy classification configuration.
+    #[inline]
+    #[must_use]
+    pub fn binary() -> Self {
+        Self::default().with_objective(ObjectiveSpec::BinaryLogLoss)
+    }
+
+    /// Creates a multiclass softmax cross-entropy configuration (`num_classes >= 3`).
+    #[inline]
+    #[must_use]
+    pub fn multiclass(num_classes: u32) -> Self {
+        Self::default().with_objective(ObjectiveSpec::MulticlassSoftmax { num_classes })
+    }
+
+    /// Creates a pairwise LambdaRank configuration optimizing NDCG@`ndcg_truncation` (`>= 1`).
+    #[inline]
+    #[must_use]
+    pub fn lambdarank(ndcg_truncation: u32) -> Self {
+        Self::default().with_objective(ObjectiveSpec::LambdaRank { ndcg_truncation })
+    }
+
+    /// Sets the training loss objective.
+    #[inline]
+    #[must_use]
+    pub fn with_objective(mut self, objective: ObjectiveSpec) -> Self {
+        self.objective = objective;
+        self
+    }
+
+    /// Sets the number of boosting iterations (`>= 1`).
+    #[inline]
+    #[must_use]
+    pub fn with_n_estimators(mut self, n_estimators: u32) -> Self {
+        self.n_estimators = n_estimators;
+        self
+    }
+
+    /// Sets the per-tree shrinkage factor (`> 0.0`, finite).
+    #[inline]
+    #[must_use]
+    pub fn with_learning_rate(mut self, learning_rate: f64) -> Self {
+        self.learning_rate = learning_rate;
+        self
+    }
+
+    /// Sets the row subsampling fraction per iteration (`(0.0, 1.0]`, finite).
+    #[inline]
+    #[must_use]
+    pub fn with_subsample(mut self, subsample: f64) -> Self {
+        self.subsample = subsample;
+        self
+    }
+
+    /// Sets the feature subsampling fraction per tree (`(0.0, 1.0]`, finite).
+    #[inline]
+    #[must_use]
+    pub fn with_colsample_bytree(mut self, colsample_bytree: f64) -> Self {
+        self.colsample_bytree = colsample_bytree;
+        self
+    }
+
+    /// Sets the feature subsampling fraction per split node (`(0.0, 1.0]`, finite).
+    #[inline]
+    #[must_use]
+    pub fn with_colsample_bynode(mut self, colsample_bynode: f64) -> Self {
+        self.colsample_bynode = colsample_bynode;
+        self
+    }
+
+    /// Configures leaf-wise (best-first) tree growth with `num_leaves` and optional `max_depth`.
+    #[inline]
+    #[must_use]
+    pub fn with_leaf_wise(mut self, num_leaves: u32, max_depth: impl Into<Option<u32>>) -> Self {
+        self.growth = self.growth.with_leaf_wise(num_leaves, max_depth);
+        self
+    }
+
+    /// Configures depth-wise (level-by-level) tree growth with `max_depth` and optional `max_leaves`.
+    #[inline]
+    #[must_use]
+    pub fn with_depth_wise(mut self, max_depth: u32, max_leaves: impl Into<Option<u32>>) -> Self {
+        self.growth = self.growth.with_depth_wise(max_depth, max_leaves);
+        self
+    }
+
+    /// Sets the minimum integer sample count per child leaf (`>= 1`).
+    #[inline]
+    #[must_use]
+    pub fn with_min_child_samples(mut self, min_child_samples: u32) -> Self {
+        self.growth.min_child_samples = min_child_samples;
+        self
+    }
+
+    /// Sets the minimum Hessian sum per child leaf (`>= 0.0`, finite).
+    #[inline]
+    #[must_use]
+    pub fn with_min_child_weight(mut self, min_child_weight: f64) -> Self {
+        self.growth.min_child_weight = min_child_weight;
+        self
+    }
+
+    /// Sets the minimum split gain required to accept a split (`>= 0.0`, finite).
+    #[inline]
+    #[must_use]
+    pub fn with_min_split_gain(mut self, min_split_gain: f64) -> Self {
+        self.growth.min_split_gain = min_split_gain;
+        self
+    }
+
+    /// Sets the L1 leaf weight penalty (`>= 0.0`, finite).
+    #[inline]
+    #[must_use]
+    pub fn with_reg_alpha(mut self, reg_alpha: f64) -> Self {
+        self.regularization.reg_alpha = reg_alpha;
+        self
+    }
+
+    /// Sets the L2 leaf weight penalty (`>= 0.0`, finite).
+    #[inline]
+    #[must_use]
+    pub fn with_reg_lambda(mut self, reg_lambda: f64) -> Self {
+        self.regularization.reg_lambda = reg_lambda;
+        self
+    }
+
+    /// Sets the optional absolute cap on leaf weight steps (`> 0.0` finite when `Some`).
+    #[inline]
+    #[must_use]
+    pub fn with_max_delta_step(mut self, max_delta_step: impl Into<Option<f64>>) -> Self {
+        self.regularization.max_delta_step = max_delta_step.into();
+        self
+    }
+
+    /// Sets the parent-child leaf smoothing strength (`>= 0.0`, finite).
+    #[inline]
+    #[must_use]
+    pub fn with_path_smooth(mut self, path_smooth: f64) -> Self {
+        self.regularization.path_smooth = path_smooth;
+        self
+    }
+
+    /// Sets the maximum number of histogram bins per feature (`2..=65535`).
+    #[inline]
+    #[must_use]
+    pub fn with_max_bin(mut self, max_bin: u16) -> Self {
+        self.binning.max_bin = max_bin;
+        self
+    }
+
+    /// Enables or disables Exclusive Feature Bundling (EFB) for sparse columns.
+    #[inline]
+    #[must_use]
+    pub fn with_efb(mut self, enable_efb: bool) -> Self {
+        self.binning.enable_efb = enable_efb;
+        self
+    }
+
+    /// Sets the execution thread count (`None` auto-detects; `Some(0)` rejected on validate).
+    #[inline]
+    #[must_use]
+    pub fn with_threads(mut self, num_threads: impl Into<Option<usize>>) -> Self {
+        self.parallelism.num_threads = num_threads.into();
+        self
+    }
+
+    /// Sets the histogram parallelization mode (`Auto`, `ForceColWise`, or `ForceRowWise`).
+    #[inline]
+    #[must_use]
+    pub fn with_parallel_mode(mut self, mode: ParallelMode) -> Self {
+        self.parallelism.mode = mode;
+        self
+    }
+
+    /// Sets the master PRNG seed.
+    #[inline]
+    #[must_use]
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.determinism.seed = seed;
+        self
+    }
+
+    /// Enables or disables bit-identical `1T == NT` deterministic execution.
+    #[inline]
+    #[must_use]
+    pub fn with_deterministic(mut self, deterministic: bool) -> Self {
+        self.determinism.deterministic = deterministic;
+        self
+    }
+
+    /// Configures Gradient-based One-Side Sampling (mutually exclusive with `subsample < 1.0`).
+    #[inline]
+    #[must_use]
+    pub fn with_goss(mut self, goss: impl Into<Option<GossConfig>>) -> Self {
+        self.goss = goss.into();
+        self
+    }
+
+    /// Sets optional per-feature monotone constraints in `{-1, 0, +1}`.
+    #[inline]
+    #[must_use]
+    pub fn with_monotone_constraints(mut self, constraints: impl Into<Option<Vec<i8>>>) -> Self {
+        self.monotone_constraints = constraints.into();
+        self
+    }
+
+    /// Sets optional feature interaction constraint groups (each group must be non-empty).
+    #[inline]
+    #[must_use]
+    pub fn with_interaction_constraints(
+        mut self,
+        constraints: impl Into<Option<Vec<Vec<usize>>>>,
+    ) -> Self {
+        self.interaction_constraints = constraints.into();
+        self
+    }
+
+    /// Sets optional validation early-stopping patience in boosting rounds (`>= 1` when `Some`).
+    #[inline]
+    #[must_use]
+    pub fn with_early_stopping_rounds(mut self, rounds: impl Into<Option<u32>>) -> Self {
+        self.early_stopping_rounds = rounds.into();
+        self
+    }
+
+    /// Replaces the full [`BinningConfig`].
+    #[inline]
+    #[must_use]
+    pub fn with_binning(mut self, binning: BinningConfig) -> Self {
+        self.binning = binning;
+        self
+    }
+
+    /// Replaces the full [`TreeGrowthConfig`].
+    #[inline]
+    #[must_use]
+    pub fn with_growth(mut self, growth: TreeGrowthConfig) -> Self {
+        self.growth = growth;
+        self
+    }
+
+    /// Replaces the full [`RegularizationConfig`].
+    #[inline]
+    #[must_use]
+    pub fn with_regularization(mut self, regularization: RegularizationConfig) -> Self {
+        self.regularization = regularization;
+        self
+    }
+
+    /// Replaces the full [`ParallelismConfig`].
+    #[inline]
+    #[must_use]
+    pub fn with_parallelism(mut self, parallelism: ParallelismConfig) -> Self {
+        self.parallelism = parallelism;
+        self
+    }
+
+    /// Replaces the full [`DeterminismConfig`].
+    #[inline]
+    #[must_use]
+    pub fn with_determinism(mut self, determinism: DeterminismConfig) -> Self {
+        self.determinism = determinism;
+        self
+    }
+
     /// Validates all nested configurations and cross-field constraints.
     pub fn validate(&self) -> Result<()> {
         self.objective.validate()?;
@@ -1291,6 +1905,219 @@ mod tests {
             }
             .validate(),
             "early_stopping_rounds",
+        );
+    }
+
+    #[test]
+    fn fluent_builders_cover_all_configs_and_preserve_strict_validation() {
+        let par = ParallelismConfig::new()
+            .with_threads(4)
+            .with_mode(ParallelMode::ForceColWise);
+        assert_eq!(par.num_threads, Some(4));
+        assert_eq!(par.mode, ParallelMode::ForceColWise);
+        assert!(par.validate().is_ok());
+        assert_eq!(par.with_threads(None).num_threads, None);
+
+        let det = DeterminismConfig::new()
+            .with_seed(99)
+            .with_deterministic(true)
+            .with_row_block_size(256);
+        assert_eq!(det.seed, 99);
+        assert!(det.deterministic);
+        assert_eq!(det.deterministic_row_block_size, 256);
+        assert!(det.validate().is_ok());
+
+        let bin = BinningConfig::new()
+            .with_max_bin(127)
+            .with_min_data_in_bin(5)
+            .with_subsample_for_bin(50_000)
+            .with_efb(false)
+            .with_max_efb_conflict_rate(0.01)
+            .with_sparse_threshold(0.8);
+        assert_eq!(bin.max_bin, 127);
+        assert_eq!(bin.min_data_in_bin, 5);
+        assert_eq!(bin.subsample_for_bin, 50_000);
+        assert!(!bin.enable_efb);
+        assert_eq!(bin.max_efb_conflict_rate, 0.01);
+        assert_eq!(bin.sparse_threshold, 0.8);
+        assert!(bin.validate().is_ok());
+
+        let growth_lw = TreeGrowthConfig::new()
+            .with_leaf_wise(63, 8)
+            .with_min_child_samples(12)
+            .with_min_child_weight(0.5)
+            .with_min_split_gain(0.02);
+        assert_eq!(
+            growth_lw.policy,
+            TreeGrowthPolicy::LeafWise {
+                num_leaves: 63,
+                max_depth: Some(8),
+            }
+        );
+        assert_eq!(growth_lw.min_child_samples, 12);
+        assert_eq!(growth_lw.min_child_weight, 0.5);
+        assert_eq!(growth_lw.min_split_gain, 0.02);
+        assert!(growth_lw.validate().is_ok());
+
+        let growth_dw = TreeGrowthConfig::new()
+            .with_depth_wise(6, None)
+            .with_policy(TreeGrowthPolicy::DepthWise {
+                max_depth: 5,
+                max_leaves: Some(31),
+            });
+        assert_eq!(
+            growth_dw.policy,
+            TreeGrowthPolicy::DepthWise {
+                max_depth: 5,
+                max_leaves: Some(31),
+            }
+        );
+        assert!(growth_dw.validate().is_ok());
+
+        let reg = RegularizationConfig::new()
+            .with_reg_alpha(0.25)
+            .with_reg_lambda(2.5)
+            .with_max_delta_step(1.5)
+            .with_path_smooth(0.1)
+            .with_cat_l2(5.0)
+            .with_cat_smooth(4.0)
+            .with_max_cat_to_onehot(6)
+            .with_min_data_per_group(3)
+            .with_max_cat_threshold(16);
+        assert_eq!(reg.reg_alpha, 0.25);
+        assert_eq!(reg.reg_lambda, 2.5);
+        assert_eq!(reg.max_delta_step, Some(1.5));
+        assert_eq!(reg.path_smooth, 0.1);
+        assert_eq!(reg.cat_l2, 5.0);
+        assert_eq!(reg.cat_smooth, 4.0);
+        assert_eq!(reg.max_cat_to_onehot, 6);
+        assert_eq!(reg.min_data_per_group, 3);
+        assert_eq!(reg.max_cat_threshold, 16);
+        assert!(reg.validate().is_ok());
+        assert_eq!(reg.with_max_delta_step(None).max_delta_step, None);
+
+        let goss = GossConfig::new(0.25, 0.15)
+            .with_top_rate(0.3)
+            .with_other_rate(0.1);
+        assert_eq!(goss.top_rate, 0.3);
+        assert_eq!(goss.other_rate, 0.1);
+        assert!(goss.validate().is_ok());
+
+        // All 9 objective-specific BoostingConfig constructors.
+        assert_eq!(BoostingConfig::l2().objective, ObjectiveSpec::L2);
+        assert_eq!(BoostingConfig::l1().objective, ObjectiveSpec::L1);
+        assert_eq!(
+            BoostingConfig::huber(1.5).objective,
+            ObjectiveSpec::Huber { delta: 1.5 }
+        );
+        assert_eq!(
+            BoostingConfig::quantile(0.9).objective,
+            ObjectiveSpec::Quantile { alpha: 0.9 }
+        );
+        assert_eq!(
+            BoostingConfig::poisson(0.7).objective,
+            ObjectiveSpec::Poisson {
+                max_delta_step: 0.7
+            }
+        );
+        assert_eq!(
+            BoostingConfig::tweedie(1.4).objective,
+            ObjectiveSpec::Tweedie {
+                variance_power: 1.4
+            }
+        );
+        assert_eq!(
+            BoostingConfig::binary().objective,
+            ObjectiveSpec::BinaryLogLoss
+        );
+        assert_eq!(
+            BoostingConfig::multiclass(4).objective,
+            ObjectiveSpec::MulticlassSoftmax { num_classes: 4 }
+        );
+        assert_eq!(
+            BoostingConfig::lambdarank(10).objective,
+            ObjectiveSpec::LambdaRank {
+                ndcg_truncation: 10
+            }
+        );
+
+        // Chained BoostingConfig builders covering every hyperparameter.
+        let cfg = BoostingConfig::l2()
+            .with_n_estimators(150)
+            .with_learning_rate(0.05)
+            .with_subsample(0.85)
+            .with_colsample_bytree(0.9)
+            .with_colsample_bynode(0.8)
+            .with_leaf_wise(31, Some(7))
+            .with_min_child_samples(10)
+            .with_min_child_weight(0.5)
+            .with_min_split_gain(0.01)
+            .with_reg_alpha(0.1)
+            .with_reg_lambda(1.5)
+            .with_max_delta_step(Some(2.0))
+            .with_path_smooth(0.5)
+            .with_max_bin(63)
+            .with_efb(false)
+            .with_threads(2)
+            .with_parallel_mode(ParallelMode::ForceRowWise)
+            .with_seed(1234)
+            .with_deterministic(true)
+            .with_monotone_constraints(vec![1, 0, -1])
+            .with_interaction_constraints(vec![vec![0, 1], vec![2]])
+            .with_early_stopping_rounds(12);
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.n_estimators, 150);
+        assert_eq!(cfg.learning_rate, 0.05);
+        assert_eq!(cfg.subsample, 0.85);
+        assert_eq!(cfg.colsample_bytree, 0.9);
+        assert_eq!(cfg.colsample_bynode, 0.8);
+        assert_eq!(
+            cfg.growth.policy,
+            TreeGrowthPolicy::LeafWise {
+                num_leaves: 31,
+                max_depth: Some(7),
+            }
+        );
+        assert_eq!(cfg.growth.min_child_samples, 10);
+        assert_eq!(cfg.growth.min_child_weight, 0.5);
+        assert_eq!(cfg.growth.min_split_gain, 0.01);
+        assert_eq!(cfg.regularization.reg_alpha, 0.1);
+        assert_eq!(cfg.regularization.reg_lambda, 1.5);
+        assert_eq!(cfg.regularization.max_delta_step, Some(2.0));
+        assert_eq!(cfg.regularization.path_smooth, 0.5);
+        assert_eq!(cfg.binning.max_bin, 63);
+        assert!(!cfg.binning.enable_efb);
+        assert_eq!(cfg.parallelism.num_threads, Some(2));
+        assert_eq!(cfg.parallelism.mode, ParallelMode::ForceRowWise);
+        assert_eq!(cfg.determinism.seed, 1234);
+        assert!(cfg.determinism.deterministic);
+        assert_eq!(cfg.monotone_constraints, Some(vec![1, 0, -1]));
+        assert_eq!(cfg.interaction_constraints, Some(vec![vec![0, 1], vec![2]]));
+        assert_eq!(cfg.early_stopping_rounds, Some(12));
+
+        // Depth-wise + GOSS + sub-config setters + strict non-clamping validation.
+        let cfg_dw = BoostingConfig::binary()
+            .with_depth_wise(6, 32)
+            .with_goss(GossConfig::new(0.2, 0.1))
+            .with_binning(bin)
+            .with_growth(growth_dw)
+            .with_regularization(reg)
+            .with_parallelism(par)
+            .with_determinism(det);
+        assert!(cfg_dw.validate().is_ok());
+
+        // Fluent builders never clamp invalid values; `validate()` still rejects them.
+        assert_invalid_field(BoostingConfig::multiclass(2).validate(), "num_classes");
+        assert_invalid_field(
+            BoostingConfig::l2().with_threads(0).validate(),
+            "num_threads",
+        );
+        assert_invalid_field(
+            BoostingConfig::l2()
+                .with_subsample(0.8)
+                .with_goss(GossConfig::default())
+                .validate(),
+            "goss",
         );
     }
 }

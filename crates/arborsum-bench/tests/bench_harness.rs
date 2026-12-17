@@ -38,6 +38,10 @@ use arborsum_bench::m6_bench::{
     M6BenchReport, M6LiveInteropStatus, M6Scale, M6Suite, M6TrainEngine, M6TrainRunStatus,
     render_m6_bench_markdown, run_m6_bench_with_env, run_m6_perf_worker,
 };
+use arborsum_bench::m7_bench::{
+    M7_EFFICIENCY_TOL, M7_LINEAR_PD_PARITY_TOL, M7_SHAP_DEPTHS, M7BenchConfig, M7BenchReport,
+    M7Scale, M7Suite, render_m7_bench_markdown, run_m7_bench, run_m7_perf_worker,
+};
 use arborsum_bench::oracle::{
     DEFAULT_LIGHTGBM_EXE, DEFAULT_XGBOOST_EXE, ENV_LIGHTGBM_BIN, ENV_XGBOOST_BIN, GroundTruthEval,
     OracleCompareConfig, OracleCompareReport, OracleDiscoverySource, OracleEngine, OracleRunStatus,
@@ -5140,4 +5144,185 @@ fi
             "expected error for perf-worker spec '{bad_spec}'"
         );
     }
+}
+
+// M7-T24: `bench-m7` CLI smoke integration test, JSON/Markdown round-trip, strict config
+// validation, and `--perf-worker` dispatch (no brittle debug wall-clock assertions).
+#[test]
+fn m7_t24_bench_m7_cli_smoke_reports_and_perf_worker_validation() {
+    let tmp = TempDirGuard::new("m7_t24_cli");
+    let json_path = tmp.path().join("m7_smoke.json");
+    let md_path = tmp.path().join("m7_smoke.md");
+
+    // 1. Execute the compiled `arborsum-bench bench-m7` CLI binary end-to-end.
+    let output = Command::new(env!("CARGO_BIN_EXE_arborsum-bench"))
+        .args([
+            "bench-m7",
+            "--suite",
+            "all",
+            "--smoke",
+            "--threads",
+            "2",
+            "--json-out",
+            json_path.to_str().expect("utf8 json path"),
+            "--md-out",
+            md_path.to_str().expect("utf8 md path"),
+        ])
+        .output()
+        .expect("spawn arborsum-bench bench-m7");
+
+    assert!(
+        output.status.success(),
+        "bench-m7 CLI failed: status={}, stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let json_text = fs::read_to_string(&json_path).expect("read m7 json");
+    let report: M7BenchReport = serde_json::from_str(&json_text).expect("parse m7 json");
+    assert_eq!(report.arborsum_version, arborsum::VERSION);
+    assert_eq!(report.suite, "all");
+    assert_eq!(report.scale, "smoke");
+    assert!(report.smoke);
+    assert_eq!(report.effective_threads, 2);
+
+    // Suite 1 (`forest`): 8 entries covering CART, RandomForest, ExtraTrees, and IsolationForest.
+    assert_eq!(report.forest.len(), 8);
+    for entry in &report.forest {
+        assert!(
+            entry.zero_ulp_1t_vs_nt,
+            "{}/{}",
+            entry.workload, entry.model
+        );
+        assert!(entry.fit_1t_ms.is_finite() && entry.fit_1t_ms >= 0.0);
+        assert!(entry.fit_nt_ms.is_finite() && entry.fit_nt_ms >= 0.0);
+        assert!(entry.test_metric.is_finite());
+        if entry.workload == "multiclass-k4" {
+            assert_eq!(entry.proba_ensemble_zero_ulp, Some(true));
+        }
+        if entry.workload == "isolation-outliers" {
+            assert!(
+                entry.test_metric > 0.90,
+                "expected IsolationForest ROC-AUC > 0.90, got {}",
+                entry.test_metric
+            );
+        }
+    }
+
+    // Suite 2 (`shap-scaling`): all 5 canonical depths {4, 6, 8, 12, 16}.
+    let depths: Vec<u32> = report.shap_scaling.iter().map(|e| e.depth).collect();
+    assert_eq!(depths, M7_SHAP_DEPTHS.to_vec());
+    for entry in &report.shap_scaling {
+        assert_eq!(entry.actual_max_depth, entry.depth);
+        assert!(entry.zero_ulp_1t_vs_nt);
+        assert!(entry.efficiency_max_residual_linear < M7_EFFICIENCY_TOL);
+        assert!(entry.efficiency_max_residual_pd < M7_EFFICIENCY_TOL);
+        assert!(entry.max_abs_diff_linear_vs_pd < M7_LINEAR_PD_PARITY_TOL);
+    }
+
+    // Suite 3 (`cross-model`): all 11 cross-model & interop audits passing strict tolerances.
+    assert_eq!(report.cross_model.len(), 11);
+    for entry in &report.cross_model {
+        assert!(entry.passed, "cross-model {} failed", entry.model_id);
+        assert!(entry.zero_ulp_1t_vs_nt);
+        assert!(entry.efficiency_max_residual < M7_EFFICIENCY_TOL);
+        if let Some(diff) = entry.linear_vs_path_dep_max_diff {
+            assert!(diff < M7_LINEAR_PD_PARITY_TOL);
+        }
+        if entry.model_id == "rf-classifier-k4" {
+            assert!(
+                entry
+                    .multiclass_zero_sum_residual
+                    .is_some_and(|r| r < M7_EFFICIENCY_TOL)
+            );
+        }
+    }
+
+    // Markdown report contains all three suite sections and key identifiers.
+    let md_text = fs::read_to_string(&md_path).expect("read m7 md");
+    assert_eq!(md_text, render_m7_bench_markdown(&report));
+    assert!(md_text.contains("## Suite 1: Forest Ensembles"));
+    assert!(md_text.contains("## Suite 2: TreeSHAP Depth Scaling"));
+    assert!(md_text.contains("## Suite 3: Universal `&TreeEnsemble` Cross-Model"));
+    assert!(md_text.contains("`isolation-outliers`"));
+    assert!(md_text.contains("`rf-classifier-k4`"));
+    assert!(md_text.contains("`xgboost-json-interventional`"));
+    assert!(md_text.contains("`xgboost-json-bg-cover`"));
+
+    // 2. Strict non-clamping validation on invalid configs.
+    let bad_threads = M7BenchConfig {
+        threads: Some(0),
+        smoke: true,
+        ..M7BenchConfig::default()
+    };
+    assert!(matches!(
+        run_m7_bench(&bad_threads),
+        Err(ArborError::InvalidConfig {
+            field: "num_threads",
+            ..
+        })
+    ));
+
+    let bad_repeats = M7BenchConfig {
+        repeats: Some(0),
+        smoke: true,
+        ..M7BenchConfig::default()
+    };
+    assert!(matches!(
+        run_m7_bench(&bad_repeats),
+        Err(ArborError::InvalidConfig {
+            field: "repeats",
+            ..
+        })
+    ));
+
+    let bad_pins = M7BenchConfig {
+        pin_cpus: Some("9-2".to_string()),
+        smoke: true,
+        ..M7BenchConfig::default()
+    };
+    assert!(run_m7_bench(&bad_pins).is_err());
+
+    // 3. Direct `--perf-worker` dispatch validation for both forest and shap targets.
+    let worker_cfg = M7BenchConfig {
+        scale: M7Scale::Smoke,
+        smoke: true,
+        threads: Some(2),
+        repeats: Some(1),
+        ..M7BenchConfig::default()
+    };
+    run_m7_perf_worker(&worker_cfg, "forest:dense-regression:random-forest")
+        .expect("forest rf perf-worker");
+    run_m7_perf_worker(&worker_cfg, "forest:isolation-outliers:isolation-forest")
+        .expect("forest iso perf-worker");
+    run_m7_perf_worker(&worker_cfg, "shap:linear:d8").expect("shap linear perf-worker");
+    run_m7_perf_worker(&worker_cfg, "shap:path-dependent:d4").expect("shap pd perf-worker");
+
+    for bad_spec in [
+        "bad_spec",
+        "unknown:foo:bar",
+        "forest:unknown-wl:random-forest",
+        "shap:unknown-algo:d4",
+        "shap:linear:16",
+        "shap:linear:d99",
+    ] {
+        assert!(
+            run_m7_perf_worker(&worker_cfg, bad_spec).is_err(),
+            "expected error for invalid m7 perf-worker spec '{bad_spec}'"
+        );
+    }
+
+    // 4. Individual suite filtering executes only the requested suite.
+    let shap_only = run_m7_bench(&M7BenchConfig {
+        suite: M7Suite::ShapScaling,
+        scale: M7Scale::Smoke,
+        smoke: true,
+        threads: Some(2),
+        repeats: Some(1),
+        ..M7BenchConfig::default()
+    })
+    .expect("shap-only run");
+    assert!(shap_only.forest.is_empty());
+    assert_eq!(shap_only.shap_scaling.len(), 5);
+    assert!(shap_only.cross_model.is_empty());
 }

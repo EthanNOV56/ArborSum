@@ -53,6 +53,12 @@ jobs:
       - name: Run full workspace tests
         run: cargo test --workspace
 
+      - name: Run workspace documentation tests
+        run: cargo test --doc --workspace
+
+      - name: Check workspace examples
+        run: cargo check --examples --workspace
+
       - name: Build workspace documentation
         env:
           RUSTDOCFLAGS: "-D warnings"
@@ -130,14 +136,11 @@ jobs:
 
       - name: Topological cargo publish --dry-run (L0 -> L1 -> L2)
         run: |
-          cargo publish --dry-run \
-            -p arborsum-core \
-            -p arborsum-gbdt \
-            -p arborsum-forest \
-            -p arborsum-shap \
-            -p arborsum
+          cargo package --workspace --list
+          cargo publish --dry-run -p arborsum-core
+          cargo publish --workspace --dry-run
 
-      - name: Publish crates to crates.io in strict layer order
+      - name: Publish workspace crates to crates.io in topological order
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
@@ -146,11 +149,20 @@ jobs:
             echo "CARGO_REGISTRY_TOKEN secret is not configured; skipping crates.io publish."
             exit 0
           fi
-          # Layer 0: core
-          cargo publish -p arborsum-core
-          # Layer 1: algorithm crates
-          cargo publish -p arborsum-gbdt
-          cargo publish -p arborsum-forest
-          cargo publish -p arborsum-shap
-          # Layer 2: public facade
-          cargo publish -p arborsum
+          cargo publish --workspace
+
+  github-release:
+    name: Create GitHub Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [verify, verify-msrv, verify-miri, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true

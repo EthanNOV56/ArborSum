@@ -22,6 +22,9 @@
 //! - [`m6_bench`]: Milestone M6 zero-dependency `.arbor`/JSON serialization, live bidirectional
 //!   LightGBM/XGBoost interop, safe branchless/array-layout inference, and CPU training sprint
 //!   benchmarks (`arborsum-bench bench-m6`).
+//! - [`m7_bench`]: Milestone M7 `arborsum-forest` throughput/OOB/ROC-AUC, `O(TLD^2)` vs `O(TLD)`
+//!   TreeSHAP depth scaling, and universal cross-model explainability benchmarks
+//!   (`arborsum-bench bench-m7`).
 //! - [`oracle`]: OSS-clean binary discovery and aligned LightGBM + `xgb_oracle` benchmarking.
 //! - [`report`]: Structured `serde_json` and GitHub-Flavored Markdown report rendering.
 
@@ -34,6 +37,7 @@ pub mod m3_bench;
 pub mod m4_bench;
 pub mod m5_bench;
 pub mod m6_bench;
+pub mod m7_bench;
 pub mod oracle;
 pub mod parity;
 pub mod perf;

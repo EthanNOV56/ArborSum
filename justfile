@@ -35,6 +35,10 @@ check:
 test:
     cargo test --workspace
 
+# Run all workspace documentation tests
+test-doc:
+    cargo test --doc --workspace
+
 # Run Clippy across all workspace targets, denying warnings
 clippy:
     cargo clippy --workspace --all-targets -- -D warnings
@@ -95,5 +99,15 @@ bench-m5 *args:
 bench-m6 *args:
     cargo run --release -p arborsum-bench -- bench-m6 {{args}}
 
+# Run Milestone M7 forest ensemble, TreeSHAP depth scaling, and cross-model explainability benchmarks (pass CLI flags, e.g. `--suite all --smoke`)
+bench-m7 *args:
+    cargo run --release -p arborsum-bench -- bench-m7 {{args}}
+
+# Verify topological Crates.io packaging and dry-run publishing across all 5 publishable crates
+publish-check:
+    cargo package --workspace --list
+    cargo publish --dry-run -p arborsum-core
+    cargo publish --workspace --dry-run
+
 # Run full local CI verification sequentially
-ci: fmt-check clippy test doc deny
+ci: fmt-check clippy test test-doc doc deny

@@ -1,6 +1,6 @@
 [package]
 name = "arborsum-core"
-description = "Core error types, numeric primitives, validated configs, deterministic PRNGs, and synthetic workloads for ArborSum"
+description = "Zero-dependency L0 primitives for ArborSum: SIMD histograms, streaming quantization/EFB, flat trees, CPU inference, and model codecs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

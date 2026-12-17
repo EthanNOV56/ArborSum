@@ -710,3 +710,1035 @@ end of trees
         assert_eq!(a.to_bits(), b.to_bits(), "WideSparseEfb 1T vs 4T row {i}");
     }
 }
+
+fn assert_shap_efficiency_and_parity(
+    label: &str,
+    ensemble: &TreeEnsemble,
+    test_view: RowMajorView<'_, f32>,
+    raw_preds: &[f64],
+    pool_1t: &ThreadPool,
+    pool_nt: &ThreadPool,
+) {
+    let n_rows = test_view.n_rows();
+    let n_cols = test_view.n_cols();
+    let num_outputs = ensemble.num_outputs();
+    let stride = n_cols + 1;
+
+    let exp_lin = arborsum::TreeShapExplainer::new(
+        ensemble,
+        arborsum::TreeShapConfig::new()
+            .with_algorithm(arborsum::TreeShapAlgorithm::Linear)
+            .with_threads(2),
+    )
+    .unwrap();
+    let exp_pd = arborsum::TreeShapExplainer::new(
+        ensemble,
+        arborsum::TreeShapConfig::new()
+            .with_algorithm(arborsum::TreeShapAlgorithm::PathDependent)
+            .with_threads(2),
+    )
+    .unwrap();
+
+    let layout = arborsum::ShapOutputLayout {
+        n_rows,
+        n_features: n_cols,
+    };
+    let buf_len = layout.checked_multi_output_buffer_len(num_outputs).unwrap();
+    let mut phi_lin_1t = vec![0.0_f64; buf_len];
+    let mut phi_lin_nt = vec![0.0_f64; buf_len];
+    let mut phi_pd_nt = vec![0.0_f64; buf_len];
+
+    let mut ws_lin_1t = exp_lin.allocate_workspace(1).unwrap();
+    let mut ws_lin_nt = exp_lin.allocate_workspace(pool_nt.num_threads()).unwrap();
+    let mut ws_pd_nt = exp_pd.allocate_workspace(pool_nt.num_threads()).unwrap();
+
+    exp_lin
+        .explain_block_with_workspace_into(
+            test_view.into(),
+            &mut phi_lin_1t,
+            &mut ws_lin_1t,
+            pool_1t,
+        )
+        .unwrap();
+    exp_lin
+        .explain_block_with_workspace_into(
+            test_view.into(),
+            &mut phi_lin_nt,
+            &mut ws_lin_nt,
+            pool_nt,
+        )
+        .unwrap();
+    exp_pd
+        .explain_block_with_workspace_into(test_view.into(), &mut phi_pd_nt, &mut ws_pd_nt, pool_nt)
+        .unwrap();
+
+    // 0-ULP 1T == NT bit identity for Linear TreeSHAP.
+    for (idx, (&a, &b)) in phi_lin_1t.iter().zip(&phi_lin_nt).enumerate() {
+        assert_eq!(
+            a.to_bits(),
+            b.to_bits(),
+            "{label}: Linear TreeSHAP 1T vs NT mismatch at idx {idx}"
+        );
+    }
+
+    // Efficiency < 1e-11 and Linear vs PathDependent < 1e-10 across every row and output.
+    for r in 0..n_rows {
+        for k in 0..num_outputs {
+            let base = (r * num_outputs + k) * stride;
+            let lin_sum: f64 = phi_lin_nt[base..base + stride].iter().sum();
+            let pd_sum: f64 = phi_pd_nt[base..base + stride].iter().sum();
+            let pred = raw_preds[r * num_outputs + k];
+            assert!(
+                (lin_sum - pred).abs() < 1e-11,
+                "{label}: Linear efficiency failed at row {r} out {k}: sum={lin_sum}, pred={pred}, diff={:e}",
+                (lin_sum - pred).abs()
+            );
+            assert!(
+                (pd_sum - pred).abs() < 1e-11,
+                "{label}: PathDependent efficiency failed at row {r} out {k}: sum={pd_sum}, pred={pred}, diff={:e}",
+                (pd_sum - pred).abs()
+            );
+            for j in 0..stride {
+                let diff = (phi_lin_nt[base + j] - phi_pd_nt[base + j]).abs();
+                assert!(
+                    diff < 1e-10,
+                    "{label}: Linear vs PathDependent mismatch at row {r} out {k} col {j}: diff={diff:e}"
+                );
+            }
+        }
+    }
+}
+
+fn make_m7_multiclass_dataset(
+    n_rows: usize,
+    n_cols: usize,
+    n_classes: usize,
+    seed: u64,
+) -> (Vec<f32>, Vec<f32>) {
+    let mut rng = Xoshiro256PlusPlus::from_seed(seed);
+    let mut x = vec![0.0_f32; n_rows * n_cols];
+    let mut y = vec![0.0_f32; n_rows];
+    for r in 0..n_rows {
+        let cls = r % n_classes;
+        let angle = (cls as f64) * (2.0 * core::f64::consts::PI / (n_classes as f64));
+        let (z0, z1) = rng.next_normal_pair();
+        x[r * n_cols] = (2.5 * angle.cos() + 0.6 * z0) as f32;
+        x[r * n_cols + 1] = (2.5 * angle.sin() + 0.6 * z1) as f32;
+        for c in 2..n_cols {
+            let (zn, _) = rng.next_normal_pair();
+            x[r * n_cols + c] = zn as f32;
+        }
+        y[r] = cls as f32;
+    }
+    (x, y)
+}
+
+// M7-T20: End-to-end L2 `arborsum` facade & prelude smoke test across all 4 forest families
+// (CART, RandomForest, ExtraTrees, IsolationForest) and fluent GBDT.
+#[test]
+fn m7_t20_facade_all_forest_families_and_gbdt_via_prelude() {
+    use arborsum::prelude::*;
+
+    // Verify all Phase 2 top-level re-exports resolve cleanly via `arborsum::*`.
+    let _rf_cfg: arborsum::RandomForestConfig = RandomForestConfig::from(ForestConfig::default());
+    let _cart_cfg: arborsum::CartConfig = CartConfig::from(ForestConfig::default());
+    let _et_cfg: arborsum::ExtraTreesConfig = ExtraTreesConfig::default();
+    let _iso_cfg: arborsum::IsolationForestConfig = IsolationForestConfig::default();
+    let _reg_crit: arborsum::RegressionCriterion = RegressionCriterion::SquaredError;
+    let _shap_cfg: arborsum::TreeShapConfig = TreeShapConfig::new()
+        .with_algorithm(TreeShapAlgorithm::Auto)
+        .with_cover_source(CoverSource::Auto);
+    let _inter_layout = ShapInteractionLayout {
+        n_rows: 4,
+        n_features: 4,
+        num_outputs: 1,
+    };
+    assert_eq!(_inter_layout.checked_buffer_len().unwrap(), 68);
+
+    // 1. Regression dataset for CART, RandomForest, ExtraTrees, and fluent GBDT.
+    let reg_ds = SyntheticDataset::generate(&SyntheticSpec {
+        kind: WorkloadKind::DenseRegression,
+        scale: WorkloadScale::Smoke,
+        n_rows: 800,
+        n_cols: 8,
+        seed: 720,
+    })
+    .unwrap();
+    let split = 640usize;
+    let tr = RowMajorView::try_new(&reg_ds.features[..split * 8], split, 8).unwrap();
+    let te = RowMajorView::try_new(&reg_ds.features[split * 8..], 160, 8).unwrap();
+
+    let cart_reg: FittedCartRegressor = CartRegressor::new(
+        CartConfig::default()
+            .with_max_depth(6)
+            .with_threads(2)
+            .with_seed(720),
+    )
+    .unwrap()
+    .fit_row_major_f32(tr, &reg_ds.targets[..split])
+    .unwrap();
+    let cart_preds = cart_reg.predict_row_major_f32(te).unwrap();
+    assert!(cart_preds.iter().all(|v| v.is_finite()));
+
+    let rf_reg: FittedRandomForestRegressor = RandomForestRegressor::new(
+        RandomForestConfig::default()
+            .with_n_trees(16)
+            .with_max_depth(8)
+            .with_oob_score(true)
+            .with_threads(2)
+            .with_seed(720),
+    )
+    .unwrap()
+    .fit_row_major_f32(tr, &reg_ds.targets[..split])
+    .unwrap();
+    assert!(rf_reg.oob_score().unwrap().is_finite());
+    let rf_preds = rf_reg.predict_row_major_f32(te).unwrap();
+    assert!(metrics::r2_score(&rf_preds, &reg_ds.targets[split..], None).unwrap() > 0.4);
+
+    let et_reg: FittedExtraTreesRegressor = ExtraTreesRegressor::new(
+        ExtraTreesConfig::default()
+            .with_n_trees(16)
+            .with_max_depth(8)
+            .with_n_random_splits(2)
+            .with_threads(2)
+            .with_seed(720),
+    )
+    .unwrap()
+    .fit_row_major_f32(tr, &reg_ds.targets[..split])
+    .unwrap();
+    assert!(
+        et_reg
+            .predict_row_major_f32(te)
+            .unwrap()
+            .iter()
+            .all(|v| v.is_finite())
+    );
+
+    let gbdt_reg: GbdtModel = GbdtBooster::new(
+        BoostingConfig::l2()
+            .with_n_estimators(40)
+            .with_learning_rate(0.1)
+            .with_leaf_wise(15, Some(5))
+            .with_min_child_samples(6)
+            .with_reg_lambda(1.0)
+            .with_threads(2)
+            .with_seed(720)
+            .with_deterministic(true),
+    )
+    .unwrap()
+    .fit_row_major_f32(tr, &reg_ds.targets[..split])
+    .unwrap();
+    assert!(
+        metrics::r2_score(
+            &gbdt_reg.predict_row_major_f32(te).unwrap(),
+            &reg_ds.targets[split..],
+            None
+        )
+        .unwrap()
+            > 0.5
+    );
+
+    // 2. Multiclass classification (K = 4) for CART, RandomForest, and ExtraTrees.
+    let (mc_x, mc_y) = make_m7_multiclass_dataset(400, 6, 4, 7201);
+    let mc_tr = RowMajorView::try_new(&mc_x[..320 * 6], 320, 6).unwrap();
+    let mc_te = RowMajorView::try_new(&mc_x[320 * 6..], 80, 6).unwrap();
+
+    let cart_clf: FittedCartClassifier = CartClassifier::new(
+        CartConfig::default()
+            .with_max_depth(6)
+            .with_threads(2)
+            .with_seed(7201),
+        ClassificationCriterion::Entropy,
+    )
+    .unwrap()
+    .fit_row_major_f32(mc_tr, &mc_y[..320])
+    .unwrap();
+    assert_eq!(cart_clf.num_classes(), 4);
+    assert_eq!(
+        cart_clf.predict_class_row_major_f32(mc_te).unwrap().len(),
+        80
+    );
+
+    let rf_clf: FittedRandomForestClassifier = RandomForestClassifier::new(
+        RandomForestConfig::default()
+            .with_n_trees(16)
+            .with_max_depth(6)
+            .with_max_features(MaxFeatures::Sqrt)
+            .with_oob_score(true)
+            .with_threads(2)
+            .with_seed(7201),
+        ClassificationCriterion::Gini,
+    )
+    .unwrap()
+    .fit_row_major_f32(mc_tr, &mc_y[..320])
+    .unwrap();
+    assert!(rf_clf.oob_score().unwrap() > 0.8);
+    let rf_cls = rf_clf.predict_class_row_major_f32(mc_te).unwrap();
+    let rf_acc = rf_cls
+        .iter()
+        .zip(&mc_y[320..])
+        .filter(|&(&p, &y)| p == (y as u32))
+        .count() as f64
+        / 80.0;
+    assert!(
+        rf_acc > 0.8,
+        "expected RF multiclass acc > 0.8, got {rf_acc}"
+    );
+
+    let et_clf: FittedExtraTreesClassifier = ExtraTreesClassifier::new(
+        ExtraTreesConfig::default()
+            .with_n_trees(16)
+            .with_max_depth(6)
+            .with_threads(2)
+            .with_seed(7201),
+        ClassificationCriterion::Gini,
+    )
+    .unwrap()
+    .fit_row_major_f32(mc_tr, &mc_y[..320])
+    .unwrap();
+    assert_eq!(
+        et_clf.predict_proba_row_major_f32(mc_te).unwrap().len(),
+        320
+    );
+
+    // 3. IsolationForest anomaly detection + `.arbor` v1 round-trip of its TreeEnsemble.
+    let mut rng = Xoshiro256PlusPlus::from_seed(7202);
+    let mut iso_x = vec![0.0_f32; 220 * 4];
+    for r in 0..200 {
+        for c in 0..4 {
+            let (z, _) = rng.next_normal_pair();
+            iso_x[r * 4 + c] = z as f32;
+        }
+    }
+    for r in 200..220 {
+        for c in 0..4 {
+            iso_x[r * 4 + c] = if (r + c).is_multiple_of(2) { 7.0 } else { -7.0 };
+        }
+    }
+    let iso_view = RowMajorView::try_new(&iso_x, 220, 4).unwrap();
+    let iso: FittedIsolationForest = IsolationForest::new(
+        IsolationForestConfig::default()
+            .with_n_trees(32)
+            .with_max_samples(SubsampleSpec::Count(128))
+            .with_contamination(0.1)
+            .with_threads(2)
+            .with_seed(7202),
+    )
+    .unwrap()
+    .fit_row_major_f32(iso_view)
+    .unwrap();
+    let inlier_score = iso.anomaly_score_row_f32(&[0.0, 0.0, 0.0, 0.0]).unwrap();
+    let outlier_score = iso.anomaly_score_row_f32(&[7.0, -7.0, 7.0, -7.0]).unwrap();
+    assert!(
+        outlier_score > inlier_score + 0.15,
+        "expected outlier ({outlier_score}) >> inlier ({inlier_score})"
+    );
+    assert!(
+        iso.predict_is_anomaly_row_f32(&[7.0, -7.0, 7.0, -7.0])
+            .unwrap()
+    );
+
+    let iso_bytes = iso.ensemble().to_arbor_bytes();
+    let iso_ens_rt = TreeEnsemble::from_arbor_bytes(&iso_bytes).unwrap();
+    assert_eq!(
+        iso.mean_path_length_row_f32(&[0.1, -0.2, 0.3, -0.4])
+            .unwrap()
+            .to_bits(),
+        iso_ens_rt
+            .predict_row_f32(&[0.1, -0.2, 0.3, -0.4])
+            .unwrap()
+            .to_bits()
+    );
+}
+
+// M7-T21: Cross-crate `GbdtModel` + `arborsum-shap` explainability parity across L2, Binary,
+// Poisson, Multiclass (K=4), LambdaRank, and CategoricalRich (with interactions).
+#[test]
+fn m7_t21_gbdt_treeshap_parity_across_six_tasks() {
+    use arborsum::prelude::*;
+
+    let pool_1t = ThreadPool::new(1).unwrap();
+    let pool_2t = ThreadPool::new(2).unwrap();
+
+    // 1. L2 Regression (plus pairwise SHAP interaction checks).
+    let l2_ds = SyntheticDataset::generate(&SyntheticSpec {
+        kind: WorkloadKind::DenseRegression,
+        scale: WorkloadScale::Smoke,
+        n_rows: 360,
+        n_cols: 8,
+        seed: 7210,
+    })
+    .unwrap();
+    let l2_tr = RowMajorView::try_new(&l2_ds.features[..300 * 8], 300, 8).unwrap();
+    let l2_te = RowMajorView::try_new(&l2_ds.features[300 * 8..324 * 8], 24, 8).unwrap();
+    let l2_model = GbdtBooster::new(
+        BoostingConfig::l2()
+            .with_n_estimators(12)
+            .with_learning_rate(0.1)
+            .with_leaf_wise(9, Some(4))
+            .with_min_child_samples(5)
+            .with_reg_lambda(1.0)
+            .with_threads(2)
+            .with_deterministic(true),
+    )
+    .unwrap()
+    .fit_row_major_f32(l2_tr, &l2_ds.targets[..300])
+    .unwrap();
+    let l2_raw = l2_model.predict_raw_row_major_f32(l2_te).unwrap();
+    assert_shap_efficiency_and_parity(
+        "gbdt-l2",
+        l2_model.ensemble(),
+        l2_te,
+        &l2_raw,
+        &pool_1t,
+        &pool_2t,
+    );
+
+    // Pairwise interaction symmetry, row-sum == main phi, and grand sum + bias == f_raw.
+    let l2_exp = TreeShapExplainer::from_ensemble(l2_model.ensemble()).unwrap();
+    let l2_small = RowMajorView::try_new(&l2_ds.features[300 * 8..304 * 8], 4, 8).unwrap();
+    let l2_main = l2_exp.explain_row_major_f32(l2_small).unwrap();
+    let l2_inter = l2_exp.explain_interactions_block(l2_small.into()).unwrap();
+    let p = 8usize;
+    for (r, &pred_r) in l2_raw.iter().enumerate().take(4) {
+        let base_i = r * (p * p + 1);
+        let base_m = r * (p + 1);
+        let grand_sum: f64 = l2_inter[base_i..base_i + p * p + 1].iter().sum();
+        assert!((grand_sum - pred_r).abs() < 1e-11);
+        for i in 0..p {
+            let row_sum: f64 = l2_inter[base_i + i * p..base_i + (i + 1) * p].iter().sum();
+            assert!((row_sum - l2_main[base_m + i]).abs() < 1e-11);
+            for j in 0..p {
+                let a = l2_inter[base_i + i * p + j];
+                let b = l2_inter[base_i + j * p + i];
+                assert!((a - b).abs() < 1e-12);
+            }
+        }
+    }
+
+    // 2. BinaryLogLoss.
+    let bin_ds = SyntheticDataset::generate(&SyntheticSpec {
+        kind: WorkloadKind::DenseBinary,
+        scale: WorkloadScale::Smoke,
+        n_rows: 360,
+        n_cols: 8,
+        seed: 7211,
+    })
+    .unwrap();
+    let bin_tr = RowMajorView::try_new(&bin_ds.features[..300 * 8], 300, 8).unwrap();
+    let bin_te = RowMajorView::try_new(&bin_ds.features[300 * 8..324 * 8], 24, 8).unwrap();
+    let bin_model = GbdtBooster::new(
+        BoostingConfig::binary()
+            .with_n_estimators(12)
+            .with_learning_rate(0.1)
+            .with_depth_wise(4, Some(12))
+            .with_min_child_samples(5)
+            .with_reg_lambda(1.0)
+            .with_threads(2)
+            .with_deterministic(true),
+    )
+    .unwrap()
+    .fit_row_major_f32(bin_tr, &bin_ds.targets[..300])
+    .unwrap();
+    let bin_raw = bin_model.predict_raw_row_major_f32(bin_te).unwrap();
+    assert_shap_efficiency_and_parity(
+        "gbdt-binary",
+        bin_model.ensemble(),
+        bin_te,
+        &bin_raw,
+        &pool_1t,
+        &pool_2t,
+    );
+
+    // 3. Poisson count regression.
+    let mut rng = Xoshiro256PlusPlus::from_seed(7212);
+    let mut pois_x = vec![0.0_f32; 340 * 6];
+    let mut pois_y = vec![0.0_f32; 340];
+    for r in 0..340 {
+        for c in 0..6 {
+            pois_x[r * 6 + c] = (rng.next_f64() * 2.0 - 1.0) as f32;
+        }
+        let rate =
+            (0.4 + 0.7 * f64::from(pois_x[r * 6]) - 0.5 * f64::from(pois_x[r * 6 + 1])).exp();
+        pois_y[r] = rate.round().clamp(0.0, 20.0) as f32;
+    }
+    let pois_tr = RowMajorView::try_new(&pois_x[..300 * 6], 300, 6).unwrap();
+    let pois_te = RowMajorView::try_new(&pois_x[300 * 6..324 * 6], 24, 6).unwrap();
+    let pois_model = GbdtBooster::new(
+        BoostingConfig::poisson(0.7)
+            .with_n_estimators(10)
+            .with_learning_rate(0.1)
+            .with_leaf_wise(8, Some(4))
+            .with_min_child_samples(5)
+            .with_reg_lambda(1.0)
+            .with_threads(2)
+            .with_deterministic(true),
+    )
+    .unwrap()
+    .fit_row_major_f32(pois_tr, &pois_y[..300])
+    .unwrap();
+    let pois_raw = pois_model.predict_raw_row_major_f32(pois_te).unwrap();
+    assert_shap_efficiency_and_parity(
+        "gbdt-poisson",
+        pois_model.ensemble(),
+        pois_te,
+        &pois_raw,
+        &pool_1t,
+        &pool_2t,
+    );
+
+    // 4. MulticlassSoftmax (K = 4).
+    let (mc_x, mc_y) = make_m7_multiclass_dataset(360, 6, 4, 7213);
+    let mc_tr = RowMajorView::try_new(&mc_x[..300 * 6], 300, 6).unwrap();
+    let mc_te = RowMajorView::try_new(&mc_x[300 * 6..324 * 6], 24, 6).unwrap();
+    let mc_model = GbdtBooster::new(
+        BoostingConfig::multiclass(4)
+            .with_n_estimators(8)
+            .with_learning_rate(0.15)
+            .with_leaf_wise(8, Some(4))
+            .with_min_child_samples(5)
+            .with_reg_lambda(1.0)
+            .with_threads(2)
+            .with_deterministic(true),
+    )
+    .unwrap()
+    .fit_row_major_f32(mc_tr, &mc_y[..300])
+    .unwrap();
+    let mc_raw = mc_model.predict_raw_row_major_f32(mc_te).unwrap();
+    assert_shap_efficiency_and_parity(
+        "gbdt-multiclass-k4",
+        mc_model.ensemble(),
+        mc_te,
+        &mc_raw,
+        &pool_1t,
+        &pool_2t,
+    );
+
+    // 5. LambdaRank (exercises CoverSource::Auto fallback when ranking leaves have zero sum_hess!).
+    let mut rank_rng = Xoshiro256PlusPlus::from_seed(7214);
+    let n_groups = 30usize;
+    let group_sz = 10usize;
+    let n_rank = n_groups * group_sz;
+    let mut rank_x = vec![0.0_f32; n_rank * 6];
+    let mut rank_y = vec![0.0_f32; n_rank];
+    let groups = vec![group_sz as u32; n_groups];
+    for r in 0..n_rank {
+        for c in 0..6 {
+            rank_x[r * 6 + c] = (rank_rng.next_f64() * 2.0 - 1.0) as f32;
+        }
+        let s = f64::from(rank_x[r * 6]) - 0.6 * f64::from(rank_x[r * 6 + 1]);
+        rank_y[r] = if s > 0.8 {
+            3.0
+        } else if s > 0.1 {
+            2.0
+        } else if s > -0.5 {
+            1.0
+        } else {
+            0.0
+        };
+    }
+    let rank_tr = RowMajorView::try_new(&rank_x, n_rank, 6).unwrap();
+    let rank_te = RowMajorView::try_new(&rank_x[..24 * 6], 24, 6).unwrap();
+    let rank_model = GbdtBooster::new(
+        BoostingConfig::lambdarank(5)
+            .with_n_estimators(10)
+            .with_learning_rate(0.1)
+            .with_leaf_wise(8, Some(4))
+            .with_min_child_samples(4)
+            .with_reg_lambda(1.0)
+            .with_threads(2)
+            .with_deterministic(true),
+    )
+    .unwrap()
+    .fit_row_major_f32_with_options(rank_tr, &rank_y, FitOptions::new().with_groups(&groups))
+    .unwrap();
+    let rank_raw = rank_model.predict_raw_row_major_f32(rank_te).unwrap();
+    assert_shap_efficiency_and_parity(
+        "gbdt-lambdarank",
+        rank_model.ensemble(),
+        rank_te,
+        &rank_raw,
+        &pool_1t,
+        &pool_2t,
+    );
+
+    // 6. CategoricalRich with NaNs.
+    let cat_ds = SyntheticDataset::generate(&SyntheticSpec {
+        kind: WorkloadKind::CategoricalRich,
+        scale: WorkloadScale::Smoke,
+        n_rows: 400,
+        n_cols: 10,
+        seed: 7215,
+    })
+    .unwrap();
+    let mut cat_feats = cat_ds.features.clone();
+    for r in (0..cat_ds.n_rows).step_by(9) {
+        cat_feats[r * 10] = f32::NAN;
+    }
+    let cat_tr = RowMajorView::try_new(&cat_feats[..320 * 10], 320, 10).unwrap();
+    let cat_te = RowMajorView::try_new(&cat_feats[320 * 10..344 * 10], 24, 10).unwrap();
+    let cat_model = GbdtBooster::new(
+        BoostingConfig::binary()
+            .with_n_estimators(12)
+            .with_learning_rate(0.12)
+            .with_leaf_wise(9, Some(4))
+            .with_min_child_samples(5)
+            .with_reg_lambda(1.0)
+            .with_threads(2)
+            .with_deterministic(true),
+    )
+    .unwrap()
+    .fit_row_major_f32_with_options(
+        cat_tr,
+        &cat_ds.targets[..320],
+        FitOptions::new().with_feature_kinds(&cat_ds.feature_kinds),
+    )
+    .unwrap();
+    assert!(
+        cat_model
+            .ensemble()
+            .trees()
+            .iter()
+            .any(FlatTree::has_categorical_splits)
+    );
+    let cat_raw = cat_model.predict_raw_row_major_f32(cat_te).unwrap();
+    assert_shap_efficiency_and_parity(
+        "gbdt-categorical",
+        cat_model.ensemble(),
+        cat_te,
+        &cat_raw,
+        &pool_1t,
+        &pool_2t,
+    );
+}
+
+// M7-T22: Cross-crate `arborsum-forest` + `arborsum-shap` explainability parity across RF
+// regressor, RF binary/multiclass classifiers (verifying `sum_c phi_{j,c} == 0`), ExtraTrees,
+// and IsolationForest (`E[h(x)]` attribution).
+#[test]
+fn m7_t22_forest_treeshap_parity_and_multiclass_zero_sum() {
+    use arborsum::prelude::*;
+
+    let pool_1t = ThreadPool::new(1).unwrap();
+    let pool_2t = ThreadPool::new(2).unwrap();
+
+    // 1. RandomForestRegressor & ExtraTreesRegressor.
+    let reg_ds = SyntheticDataset::generate(&SyntheticSpec {
+        kind: WorkloadKind::DenseRegression,
+        scale: WorkloadScale::Smoke,
+        n_rows: 360,
+        n_cols: 8,
+        seed: 7220,
+    })
+    .unwrap();
+    let tr = RowMajorView::try_new(&reg_ds.features[..300 * 8], 300, 8).unwrap();
+    let te = RowMajorView::try_new(&reg_ds.features[300 * 8..324 * 8], 24, 8).unwrap();
+
+    let rf_reg = RandomForestRegressor::new(
+        RandomForestConfig::default()
+            .with_n_trees(16)
+            .with_max_depth(6)
+            .with_threads(2)
+            .with_seed(7220),
+    )
+    .unwrap()
+    .fit_row_major_f32(tr, &reg_ds.targets[..300])
+    .unwrap();
+    let rf_reg_raw = rf_reg.predict_row_major_f32(te).unwrap();
+    assert_shap_efficiency_and_parity(
+        "rf-regressor",
+        rf_reg.ensemble(),
+        te,
+        &rf_reg_raw,
+        &pool_1t,
+        &pool_2t,
+    );
+
+    let et_reg = ExtraTreesRegressor::new(
+        ExtraTreesConfig::default()
+            .with_n_trees(16)
+            .with_max_depth(6)
+            .with_threads(2)
+            .with_seed(7220),
+    )
+    .unwrap()
+    .fit_row_major_f32(tr, &reg_ds.targets[..300])
+    .unwrap();
+    let et_reg_raw = et_reg.predict_row_major_f32(te).unwrap();
+    assert_shap_efficiency_and_parity(
+        "et-regressor",
+        et_reg.ensemble(),
+        te,
+        &et_reg_raw,
+        &pool_1t,
+        &pool_2t,
+    );
+
+    // 2. RandomForestClassifier Binary (K = 2).
+    let bin_ds = SyntheticDataset::generate(&SyntheticSpec {
+        kind: WorkloadKind::DenseBinary,
+        scale: WorkloadScale::Smoke,
+        n_rows: 360,
+        n_cols: 8,
+        seed: 7221,
+    })
+    .unwrap();
+    let b_tr = RowMajorView::try_new(&bin_ds.features[..300 * 8], 300, 8).unwrap();
+    let b_te = RowMajorView::try_new(&bin_ds.features[300 * 8..324 * 8], 24, 8).unwrap();
+    let rf_bin = RandomForestClassifier::new(
+        RandomForestConfig::default()
+            .with_n_trees(16)
+            .with_max_depth(6)
+            .with_threads(2)
+            .with_seed(7221),
+        ClassificationCriterion::Gini,
+    )
+    .unwrap()
+    .fit_row_major_f32(b_tr, &bin_ds.targets[..300])
+    .unwrap();
+    let rf_bin_raw = rf_bin
+        .ensemble()
+        .predict_block(b_te.into(), true, &pool_2t)
+        .unwrap();
+    assert_shap_efficiency_and_parity(
+        "rf-binary",
+        rf_bin.ensemble(),
+        b_te,
+        &rf_bin_raw,
+        &pool_1t,
+        &pool_2t,
+    );
+
+    // 3. RandomForestClassifier Multiclass (K = 4): verify Efficiency, Linear==PD, AND
+    //    `sum_c phi_{j,c}(x) == 0` for every row and feature (plus `sum_c phi_{0,c} == 1.0`).
+    let (mc_x, mc_y) = make_m7_multiclass_dataset(360, 6, 4, 7222);
+    let mc_tr = RowMajorView::try_new(&mc_x[..300 * 6], 300, 6).unwrap();
+    let mc_te = RowMajorView::try_new(&mc_x[300 * 6..324 * 6], 24, 6).unwrap();
+    let rf_mc = RandomForestClassifier::new(
+        RandomForestConfig::default()
+            .with_n_trees(16)
+            .with_max_depth(6)
+            .with_threads(2)
+            .with_seed(7222),
+        ClassificationCriterion::Gini,
+    )
+    .unwrap()
+    .fit_row_major_f32(mc_tr, &mc_y[..300])
+    .unwrap();
+    let rf_mc_proba = rf_mc.predict_proba_row_major_f32(mc_te).unwrap();
+    assert_shap_efficiency_and_parity(
+        "rf-multiclass-k4",
+        rf_mc.ensemble(),
+        mc_te,
+        &rf_mc_proba,
+        &pool_1t,
+        &pool_2t,
+    );
+
+    let mc_exp = TreeShapExplainer::from_ensemble(rf_mc.ensemble()).unwrap();
+    let bias_sum: f64 = mc_exp.expected_values().iter().sum();
+    assert!(
+        (bias_sum - 1.0).abs() < 1e-11,
+        "multiclass RF expected values must sum to 1.0, got {bias_sum}"
+    );
+    let mc_phi = mc_exp.explain_row_major_f32(mc_te).unwrap();
+    let (p_mc, k_mc) = (6usize, 4usize);
+    for r in 0..24 {
+        for j in 0..p_mc {
+            let sum_c: f64 = (0..k_mc)
+                .map(|c| mc_phi[(r * k_mc + c) * (p_mc + 1) + j])
+                .sum();
+            assert!(
+                sum_c.abs() < 1e-11,
+                "multiclass RF sum_c phi[row={r}, feat={j}] = {sum_c:e} != 0"
+            );
+        }
+    }
+
+    // 4. IsolationForest: TreeSHAP attributes mean path length `E[h(x)]`.
+    let mut rng = Xoshiro256PlusPlus::from_seed(7223);
+    let mut iso_x = vec![0.0_f32; 220 * 4];
+    for r in 0..200 {
+        for c in 0..4 {
+            let (z, _) = rng.next_normal_pair();
+            iso_x[r * 4 + c] = z as f32;
+        }
+    }
+    for r in 200..220 {
+        for c in 0..4 {
+            iso_x[r * 4 + c] = if (r + c).is_multiple_of(2) { 6.5 } else { -6.5 };
+        }
+    }
+    let iso_view = RowMajorView::try_new(&iso_x, 220, 4).unwrap();
+    let iso_te = RowMajorView::try_new(&iso_x[192 * 4..216 * 4], 24, 4).unwrap();
+    let iso = IsolationForest::new(
+        IsolationForestConfig::default()
+            .with_n_trees(24)
+            .with_max_samples(SubsampleSpec::Count(128))
+            .with_threads(2)
+            .with_seed(7223),
+    )
+    .unwrap()
+    .fit_row_major_f32(iso_view)
+    .unwrap();
+    let iso_raw: Vec<f64> = (192..216)
+        .map(|r| {
+            iso.mean_path_length_row_f32(&iso_x[r * 4..(r + 1) * 4])
+                .unwrap()
+        })
+        .collect();
+    assert_shap_efficiency_and_parity(
+        "isolation-forest",
+        iso.ensemble(),
+        iso_te,
+        &iso_raw,
+        &pool_1t,
+        &pool_2t,
+    );
+}
+
+// M7-T23: Imported LightGBM `.txt` & XGBoost `.json` end-to-end TreeSHAP, Interventional
+// TreeSHAP, and empirical background-cover calibration Efficiency `< 1e-11`.
+#[test]
+fn m7_t23_lightgbm_xgboost_interop_and_treeshap_efficiency() {
+    use arborsum::prelude::*;
+
+    let pool_1t = ThreadPool::new(1).unwrap();
+    let pool_2t = ThreadPool::new(2).unwrap();
+
+    // 1. Categorical + NaN Binary GBDT -> LightGBM .txt & XGBoost .json round-trip.
+    let cat_ds = SyntheticDataset::generate(&SyntheticSpec {
+        kind: WorkloadKind::CategoricalRich,
+        scale: WorkloadScale::Smoke,
+        n_rows: 420,
+        n_cols: 10,
+        seed: 7230,
+    })
+    .unwrap();
+    let mut feats = cat_ds.features.clone();
+    for r in (0..cat_ds.n_rows).step_by(11) {
+        feats[r * 10] = f32::NAN;
+    }
+    let tr = RowMajorView::try_new(&feats[..320 * 10], 320, 10).unwrap();
+    let bg = RowMajorView::try_new(&feats[..48 * 10], 48, 10).unwrap();
+    let te = RowMajorView::try_new(&feats[320 * 10..344 * 10], 24, 10).unwrap();
+
+    let model = GbdtBooster::new(
+        BoostingConfig::binary()
+            .with_n_estimators(12)
+            .with_learning_rate(0.12)
+            .with_leaf_wise(9, Some(4))
+            .with_min_child_samples(6)
+            .with_reg_lambda(1.0)
+            .with_threads(2)
+            .with_deterministic(true),
+    )
+    .unwrap()
+    .fit_row_major_f32_with_options(
+        tr,
+        &cat_ds.targets[..320],
+        FitOptions::new().with_feature_kinds(&cat_ds.feature_kinds),
+    )
+    .unwrap();
+
+    // 1a. LightGBM `.txt` import (ASCII-rounded covers conserved bottom-up) -> Linear & PathDependent.
+    let lgb_txt = model.to_lightgbm_text().unwrap();
+    let lgb_ens = TreeEnsemble::from_lightgbm_text(&lgb_txt).unwrap();
+    let lgb_raw = lgb_ens.predict_block(te.into(), true, &pool_2t).unwrap();
+    assert_shap_efficiency_and_parity(
+        "interop-lgb-cat",
+        &lgb_ens,
+        te,
+        &lgb_raw,
+        &pool_1t,
+        &pool_2t,
+    );
+
+    // 1b. XGBoost `.json` import (extended routing + `stats == None`):
+    let xgb_json = model.to_xgboost_json().unwrap();
+    let xgb_ens = TreeEnsemble::from_xgboost_json(&xgb_json).unwrap();
+    assert!(xgb_ens.has_extended_routing());
+    assert!(matches!(
+        TreeShapExplainer::from_ensemble(&xgb_ens),
+        Err(ArborError::InvalidData { .. })
+    ));
+
+    let xgb_raw = xgb_ens.predict_block(te.into(), true, &pool_2t).unwrap();
+
+    // Exact Interventional TreeSHAP on `stats == None` XGBoost `.json`.
+    let int_exp = InterventionalTreeShapExplainer::new(
+        &xgb_ens,
+        bg.into(),
+        ParallelismConfig::new().with_threads(2),
+    )
+    .unwrap();
+    let int_phi_1t = {
+        let mut out = vec![0.0_f64; 24 * 11];
+        let mut ws = int_exp.allocate_workspace(1).unwrap();
+        int_exp
+            .explain_block_with_workspace_into(te.into(), &mut out, &mut ws, &pool_1t)
+            .unwrap();
+        out
+    };
+    let int_phi_2t = {
+        let mut out = vec![0.0_f64; 24 * 11];
+        let mut ws = int_exp.allocate_workspace(2).unwrap();
+        int_exp
+            .explain_block_with_workspace_into(te.into(), &mut out, &mut ws, &pool_2t)
+            .unwrap();
+        out
+    };
+    for (idx, (&a, &b)) in int_phi_1t.iter().zip(&int_phi_2t).enumerate() {
+        assert_eq!(
+            a.to_bits(),
+            b.to_bits(),
+            "interventional 1T vs 2T mismatch at {idx}"
+        );
+    }
+    for r in 0..24 {
+        let sum: f64 = int_phi_2t[r * 11..(r + 1) * 11].iter().sum();
+        assert!(
+            (sum - xgb_raw[r]).abs() < 1e-11,
+            "XGBoost Interventional efficiency failed at row {r}: diff={:e}",
+            (sum - xgb_raw[r]).abs()
+        );
+    }
+
+    // Empirical background-cover calibration unlocks O(TLD) Linear & PathDependent on XGBoost `.json`.
+    let bg_lin = TreeShapExplainer::from_background_cover(
+        &xgb_ens,
+        bg.into(),
+        TreeShapConfig::new()
+            .with_algorithm(TreeShapAlgorithm::Linear)
+            .with_threads(2),
+        &pool_2t,
+    )
+    .unwrap();
+    let bg_pd = TreeShapExplainer::from_background_cover(
+        &xgb_ens,
+        bg.into(),
+        TreeShapConfig::new()
+            .with_algorithm(TreeShapAlgorithm::PathDependent)
+            .with_threads(2),
+        &pool_2t,
+    )
+    .unwrap();
+    let bg_phi_lin = bg_lin.explain_row_major_f32(te).unwrap();
+    let bg_phi_pd = bg_pd.explain_row_major_f32(te).unwrap();
+    for r in 0..24 {
+        let sum: f64 = bg_phi_lin[r * 11..(r + 1) * 11].iter().sum();
+        assert!(
+            (sum - xgb_raw[r]).abs() < 1e-11,
+            "XGBoost bg-cover efficiency failed at row {r}: diff={:e}",
+            (sum - xgb_raw[r]).abs()
+        );
+        for j in 0..11 {
+            assert!(
+                (bg_phi_lin[r * 11 + j] - bg_phi_pd[r * 11 + j]).abs() < 1e-10,
+                "XGBoost bg-cover Linear vs PD mismatch at row {r} col {j}"
+            );
+        }
+    }
+
+    // 2. Imported LightGBM `.txt` with MissingType::Zero (`FLAG_ZERO_AS_MISSING`, decision_type=6).
+    let lgb_zero_txt = "\
+tree
+version=v4
+num_class=1
+num_tree_per_iteration=1
+label_index=0
+max_feature_idx=1
+objective=regression
+feature_names=f0 f1
+feature_infos=none none
+
+Tree=0
+num_leaves=3
+num_cat=0
+split_feature=0 1
+split_gain=2.0 1.0
+threshold=-5.0 0.5
+decision_type=6 2
+left_child=-1 -2
+right_child=1 -3
+leaf_value=-10.0 2.0 8.0
+leaf_weight=4.0 3.0 5.0
+leaf_count=4 3 5
+internal_value=0.0 0.0
+internal_weight=12.0001 8.0002
+internal_count=12 8
+shrinkage=1
+
+end of trees
+";
+    let lgb_zero_ens = TreeEnsemble::from_lightgbm_text(lgb_zero_txt).unwrap();
+    assert!(lgb_zero_ens.has_extended_routing());
+    let zero_probe = [
+        0.0_f32,
+        0.2,
+        0.0,
+        1.5,
+        f32::NAN,
+        0.0,
+        -6.0,
+        0.0,
+        1.0,
+        0.2,
+        1.0,
+        1.5,
+    ];
+    let zero_view = RowMajorView::try_new(&zero_probe, 6, 2).unwrap();
+    let zero_raw = lgb_zero_ens
+        .predict_block(zero_view.into(), true, &pool_2t)
+        .unwrap();
+    assert_shap_efficiency_and_parity(
+        "interop-lgb-zero-as-missing",
+        &lgb_zero_ens,
+        zero_view,
+        &zero_raw,
+        &pool_1t,
+        &pool_2t,
+    );
+
+    // 3. Multiclass (K = 4) XGBoost `.json` round-trip + Interventional Efficiency `< 1e-11`.
+    let (mc_x, mc_y) = make_m7_multiclass_dataset(260, 6, 4, 7231);
+    let mc_tr = RowMajorView::try_new(&mc_x[..220 * 6], 220, 6).unwrap();
+    let mc_bg = RowMajorView::try_new(&mc_x[..32 * 6], 32, 6).unwrap();
+    let mc_te = RowMajorView::try_new(&mc_x[220 * 6..236 * 6], 16, 6).unwrap();
+    let mc_gbdt = GbdtBooster::new(
+        BoostingConfig::multiclass(4)
+            .with_n_estimators(6)
+            .with_learning_rate(0.15)
+            .with_leaf_wise(8, Some(4))
+            .with_min_child_samples(5)
+            .with_reg_lambda(1.0)
+            .with_threads(2)
+            .with_deterministic(true),
+    )
+    .unwrap()
+    .fit_row_major_f32(mc_tr, &mc_y[..220])
+    .unwrap();
+    let mc_xgb_ens = TreeEnsemble::from_xgboost_json(&mc_gbdt.to_xgboost_json().unwrap()).unwrap();
+    let mc_xgb_raw = mc_xgb_ens
+        .predict_block(mc_te.into(), true, &pool_2t)
+        .unwrap();
+    let mc_int = InterventionalTreeShapExplainer::new(
+        &mc_xgb_ens,
+        mc_bg.into(),
+        ParallelismConfig::new().with_threads(2),
+    )
+    .unwrap();
+    let mc_int_phi = mc_int.explain_block(mc_te.into()).unwrap();
+    for r in 0..16 {
+        for k in 0..4 {
+            let base = (r * 4 + k) * 7;
+            let sum: f64 = mc_int_phi[base..base + 7].iter().sum();
+            let pred = mc_xgb_raw[r * 4 + k];
+            assert!(
+                (sum - pred).abs() < 1e-11,
+                "multiclass XGBoost Interventional efficiency failed at row {r} class {k}: diff={:e}",
+                (sum - pred).abs()
+            );
+        }
+    }
+}
