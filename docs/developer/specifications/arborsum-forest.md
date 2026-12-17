@@ -15,8 +15,8 @@ All configuration structs expose public fields, fluent `.with_*()` builders, and
 - `RegressionCriterion::SquaredError`; `ClassificationCriterion::{Gini, Entropy}`.
 - `ForestConfig`: compact summary convertible via `From<ForestConfig>` into `RandomForestConfig` and `CartConfig`.
 - `CartConfig`: `max_depth: Option<u32>` (`1..=64`), `min_samples_split >= 2`, `min_samples_leaf >= 1`, `max_features: MaxFeatures`, `min_impurity_decrease >= 0.0`, `binning`, `parallelism`, `determinism`.
-- `RandomForestConfig`: adds `n_trees >= 1`, `bootstrap: bool` (default `true`), `max_samples: Option<SubsampleSpec>`, `oob_score: bool` (rejected when `!bootstrap` and no subsampling fraction `< 1.0`).
-- `ExtraTreesConfig`: adds `n_random_splits >= 1` (default `1`), `bootstrap: bool` (default `false`), `oob_score` (allowed with `bootstrap = true` or subsampling `< n_rows`).
+- `RandomForestConfig`: adds `n_trees >= 1`, `bootstrap: bool` (default `true`), `max_samples: Option<SubsampleSpec>`, `oob_score: bool` (requires `bootstrap == true`; rejected unconditionally when `oob_score && !bootstrap`).
+- `ExtraTreesConfig`: adds `n_random_splits >= 1` (default `1`), `bootstrap: bool` (default `false`), `oob_score` (requires `bootstrap == true` or subsampling `< n_rows`).
 - `IsolationForestConfig`: `n_trees >= 1` (default `100`), `max_samples: SubsampleSpec` (default `Count(256)`, capped cleanly to `n_rows`), `max_depth: Option<u32>` (default `ceil(log2(psi))`), `bootstrap: bool`, `contamination` in `(0.0, 0.5]`, `parallelism`, `determinism`.
 - `ForestFitOptions<'a>`: optional `feature_kinds` and `sample_weight` (`with_feature_kinds`, `with_sample_weight`).
 
@@ -29,11 +29,11 @@ Every estimator and fitted model is `Send + Sync` and compiles directly into a v
 | Family | Estimator | Fitted Model | Ensemble Representation |
 | --- | --- | --- | --- |
 | CART Regression | `CartRegressor` | `FittedCartRegressor` | 1 tree, `num_outputs = 1`, `PostTransform::Identity` |
-| CART Classification | `CartClassifier` | `FittedCartClassifier` | $K$ trees (1 logical tree, 1 output tree per class), `num_outputs = K`, `PostTransform::Identity` |
+| CART Classification | `CartClassifier` | `FittedCartClassifier` | Binary ($K = 2$): 1 tree, `num_outputs = 1` (class-1 probability); Multiclass ($K \ge 3$): $K$ trees (1 logical tree, 1 output tree per class), `num_outputs = K`, `PostTransform::Identity` |
 | Random Forest Regression | `RandomForestRegressor` | `FittedRandomForestRegressor` | $T$ trees pre-scaled by $1/T$, `num_outputs = 1`, OOB $R^2$ & predictions, MDI |
-| Random Forest Classification | `RandomForestClassifier` | `FittedRandomForestClassifier` | $T \cdot K$ trees pre-scaled by $1/T$, `num_outputs = K`, OOB accuracy & decision function, MDI |
+| Random Forest Classification | `RandomForestClassifier` | `FittedRandomForestClassifier` | Binary ($K = 2$): $T$ trees pre-scaled by $1/T$, `num_outputs = 1` (class-1 probability); Multiclass ($K \ge 3$): $T \cdot K$ trees pre-scaled by $1/T$, `num_outputs = K`; OOB accuracy & decision function, MDI |
 | ExtraTrees Regression | `ExtraTreesRegressor` | `FittedExtraTreesRegressor` | $T$ trees pre-scaled by $1/T$, `num_outputs = 1`, OOB $R^2$ & predictions, MDI |
-| ExtraTrees Classification | `ExtraTreesClassifier` | `FittedExtraTreesClassifier` | $T \cdot K$ trees pre-scaled by $1/T$, `num_outputs = K`, OOB accuracy & decision function, MDI |
+| ExtraTrees Classification | `ExtraTreesClassifier` | `FittedExtraTreesClassifier` | Binary ($K = 2$): $T$ trees pre-scaled by $1/T$, `num_outputs = 1` (class-1 probability); Multiclass ($K \ge 3$): $T \cdot K$ trees pre-scaled by $1/T$, `num_outputs = K`; OOB accuracy & decision function, MDI |
 | Isolation Forest | `IsolationForest` | `FittedIsolationForest` | $T$ continuous raw-float `FlatTree`s with leaves $(d_\ell + c(n_\ell))/T$, `num_outputs = 1` |
 
 ### Fit & Predict Contracts

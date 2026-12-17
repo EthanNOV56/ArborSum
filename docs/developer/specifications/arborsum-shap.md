@@ -26,7 +26,7 @@
 
 ### `TreeShapConfig`
 - `TreeShapAlgorithm`: `Auto` (selects `Linear`), `Linear` (Gauss-Legendre $O(T L \lceil D / 2 \rceil)$), `PathDependent` (division-free $O(T L D^2)$).
-- `CoverSource`: `Auto` (prefers `sample_count`, falls back to `sum_hess`), `SampleCount`, `SumHess`.
+- `CoverSource`: `Auto` (prefers `sum_hess` per tree when all leaves have finite `sum_hess > 0.0`, falling back to `sample_count` otherwise), `SampleCount`, `SumHess`.
 - `TreeShapConfig`: `new`, `with_algorithm`, `with_cover_source`, `with_threads`, `with_parallelism`, `validate`.
 
 ---

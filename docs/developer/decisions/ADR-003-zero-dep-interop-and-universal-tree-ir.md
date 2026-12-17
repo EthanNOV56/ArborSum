@@ -16,7 +16,7 @@ In many ML ecosystems, GBDT models, Random Forests, Isolation Forests, and impor
    - Cold training and interpretability metadata (`TreeNodeStat`: `sum_hess`, `base_value`, `split_gain`, `sample_count`, `parent`) lives in an optional parallel slice (`Option<Vec<TreeNodeStat>>`).
    - Every ArborSum model family compiles directly to `TreeEnsemble`:
      - `GbdtModel`: `PostTransform::{Identity, Sigmoid, Exp, Softmax}`, `num_outputs = 1` or `K`.
-     - `Cart*`, `RandomForest*`, `ExtraTrees*`: pre-averaged `1 / T` leaf weights with `PostTransform::Identity` (`num_outputs = 1` for regression, `K` for classification).
+     - `Cart*`, `RandomForest*`, `ExtraTrees*`: pre-averaged `1 / T` leaf weights with `PostTransform::Identity` (`num_outputs = 1` for regression and binary $K = 2$ classification emitting $1$ / $T$ class-1 probability trees; `num_outputs = K` for multiclass $K \ge 3$ emitting $K$ / $T \cdot K$ trees).
      - `IsolationForest`: leaf values $(d_\ell + c(n_\ell)) / T$ with `PostTransform::Identity`, so `TreeEnsemble::predict_block_into` directly computes mean path length $E[h(x)]$.
 2. **Three extended routing flags on `TreeNode::flags` for exact C++ codec fidelity:**
    - Standard ArborSum splits use `fval <= threshold`, `NaN -> default_left`, and left-going categorical bitsets.

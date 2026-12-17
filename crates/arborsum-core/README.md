@@ -22,7 +22,7 @@ Foundational L0 primitives for [ArborSum](../../README.md): zero external depend
 
 ```rust
 use arborsum_core::{
-    FlatTree, PostTransform, Result, RowMajorView, TreeEnsemble, TreeNode,
+    FlatTree, PostTransform, Result, RowMajorView, ThreadPool, TreeEnsemble, TreeNode,
 };
 
 fn main() -> Result<()> {
@@ -38,9 +38,10 @@ fn main() -> Result<()> {
     let restored = TreeEnsemble::from_arbor_bytes(&bytes)?;
     assert_eq!(ensemble, restored);
 
+    let pool = ThreadPool::new(1)?;
     let batch = [0.2_f32, 9.0, 0.8, -3.0, f32::NAN, 1.0];
     let view = RowMajorView::try_new(&batch, 3, 2)?;
-    let preds = restored.predict_block(view.into(), false, None)?;
+    let preds = restored.predict_block(view.into(), false, &pool)?;
     assert_eq!(preds, vec![-0.75, 2.25, -0.75]);
     Ok(())
 }

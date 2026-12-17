@@ -53,7 +53,7 @@ fn stream_quantize(chunks: &[&[f32]], chunk_rows: usize, n_cols: usize) -> Resul
     let pool = ThreadPool::new(4)?;
     let kinds = vec![FeatureKind::Numerical; n_cols];
     let mut builder = StreamingRowBlockBuilder::try_new(
-        &kinds,
+        kinds,
         BinningConfig::default(),
         DeterminismConfig { seed: 42, deterministic: true, ..DeterminismConfig::default() },
     )?;
@@ -276,7 +276,7 @@ fn predict_zero_alloc(
 ) -> Result<()> {
     // Set `raw_margin = false` to apply PostTransform (Sigmoid / Exp / Softmax),
     // or `true` for raw additive margins.
-    ensemble.predict_block_into(batch, false, out, Some(pool))
+    ensemble.predict_block_into(batch, false, out, pool)
 }
 ```
 
