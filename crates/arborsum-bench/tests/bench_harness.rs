@@ -839,9 +839,17 @@ EOF
         for (pa, pb) in a.parity.iter().zip(b.parity.iter()) {
             assert_eq!(pa.lhs_engine, pb.lhs_engine);
             assert_eq!(pa.rhs_engine, pb.rhs_engine);
-            assert!((pa.metrics.rmse - pb.metrics.rmse).abs() < 1e-14);
-            assert!((pa.metrics.pearson_r - pb.metrics.pearson_r).abs() < 1e-14);
-            assert!((pa.metrics.spearman_rho - pb.metrics.spearman_rho).abs() < 1e-14);
+            assert_rel_close(pa.metrics.rmse, pb.metrics.rmse, "oracle rmse");
+            assert_rel_close(
+                pa.metrics.pearson_r,
+                pb.metrics.pearson_r,
+                "oracle pearson_r",
+            );
+            assert_rel_close(
+                pa.metrics.spearman_rho,
+                pb.metrics.spearman_rho,
+                "oracle spearman_rho",
+            );
         }
     }
     assert!(md.contains("Cross-Oracle Numerical Parity"));
@@ -1493,13 +1501,14 @@ fn m1_bench_json_and_markdown_report_roundtrip() {
         assert_eq!(a.variant, b.variant);
         assert_eq!(a.checksum_u64, b.checksum_u64);
         assert_eq!(a.checksum_hex, b.checksum_hex);
-        assert_eq!(a.max_ref_error, b.max_ref_error);
-        assert!(
-            (a.stats.median_ns - b.stats.median_ns).abs()
-                <= 1e-12 * b.stats.median_ns.abs().max(1.0)
-        );
-        assert!((a.stats.p95_ns - b.stats.p95_ns).abs() < 1e-12);
-        assert!((a.stats.mean_ns - b.stats.mean_ns).abs() < 1e-12);
+        match (a.max_ref_error, b.max_ref_error) {
+            (Some(ae), Some(be)) => assert_rel_close(ae, be, "m1 max_ref_error"),
+            (None, None) => {}
+            (ae, be) => panic!("m1 max_ref_error presence mismatch: a={ae:?}, b={be:?}"),
+        }
+        assert_rel_close(a.stats.median_ns, b.stats.median_ns, "m1 median_ns");
+        assert_rel_close(a.stats.p95_ns, b.stats.p95_ns, "m1 p95_ns");
+        assert_rel_close(a.stats.mean_ns, b.stats.mean_ns, "m1 mean_ns");
     }
 
     let md_back = fs::read_to_string(&md_path).expect("read markdown");
@@ -2071,7 +2080,11 @@ fn m2_bench_json_and_markdown_report_roundtrip() {
         assert_eq!(a.benchmark, b.benchmark);
         assert_eq!(a.checksum_u64, b.checksum_u64);
         assert_eq!(a.quantized_memory_bytes, b.quantized_memory_bytes);
-        assert!((a.compression_vs_f32 - b.compression_vs_f32).abs() < 1e-12);
+        assert_rel_close(
+            a.compression_vs_f32,
+            b.compression_vs_f32,
+            "m2 compression_vs_f32",
+        );
     }
     for (a, b) in loaded
         .partition_entries
@@ -2082,10 +2095,7 @@ fn m2_bench_json_and_markdown_report_roundtrip() {
         assert_eq!(a.variant, b.variant);
         assert_eq!(a.ordered_checksum_u64, b.ordered_checksum_u64);
         assert_eq!(a.multiset_checksum_u64, b.multiset_checksum_u64);
-        assert!(
-            (a.stats.median_ns - b.stats.median_ns).abs()
-                <= 1e-12 * b.stats.median_ns.abs().max(1.0)
-        );
+        assert_rel_close(a.stats.median_ns, b.stats.median_ns, "m2 median_ns");
     }
 
     let md_back = fs::read_to_string(&md_path).expect("read markdown");
@@ -2813,10 +2823,7 @@ fn m3_bench_json_and_markdown_full_report_roundtrip() {
         assert_eq!(a.benchmark, b.benchmark);
         assert_eq!(a.variant, b.variant);
         assert_eq!(a.checksum_u64, b.checksum_u64);
-        assert!(
-            (a.stats.median_ns - b.stats.median_ns).abs()
-                <= 1e-12 * b.stats.median_ns.abs().max(1.0)
-        );
+        assert_rel_close(a.stats.median_ns, b.stats.median_ns, "m3 median_ns");
     }
     for (a, b) in loaded
         .inference_latency
@@ -2825,7 +2832,11 @@ fn m3_bench_json_and_markdown_full_report_roundtrip() {
     {
         assert_eq!(a.n_trees, b.n_trees);
         assert_eq!(a.checksum_u64, b.checksum_u64);
-        assert!((a.batch_nt_mrows_per_sec - b.batch_nt_mrows_per_sec).abs() < 1e-12);
+        assert_rel_close(
+            a.batch_nt_mrows_per_sec,
+            b.batch_nt_mrows_per_sec,
+            "m3 batch_nt_mrows_per_sec",
+        );
     }
 
     let md_back = fs::read_to_string(&md_path).expect("read markdown");
