@@ -926,6 +926,8 @@ impl ReservoirSampler {
         self.push_col_major_view(view, pool)
     }
 
+    // Keep both column kernels out of the row/column/CSR dispatch in push_pass1.
+    #[inline(never)]
     pub(super) fn push_col_major_view<T: FloatElement>(
         &mut self,
         view: MatRef<'_, T>,
@@ -947,35 +949,41 @@ impl ReservoirSampler {
             pool.num_threads() > 1 && n_cols > 1 && logical_cells >= PARALLEL_CELL_THRESHOLD;
 
         if !run_parallel {
-            // Validate recording lexicographically earliest `(local_row, col)` error.
-            let mut earliest: Option<IndexedError> = None;
+            // Later columns can only beat the first error at a strictly earlier row.
+            let mut row_limit = n_rows;
+            let mut earliest = None;
             for (c, &kind) in self.feature_kinds.iter().enumerate() {
                 let col_start = c * col_stride;
-                let col_slice = &data[col_start..col_start + n_rows];
-                let row_limit = earliest.as_ref().map_or(n_rows, |&(br, _, _)| br + 1);
-                for (r, &raw) in col_slice.iter().enumerate().take(row_limit) {
+                let col_slice = &data[col_start..col_start + row_limit];
+                for (r, &raw) in col_slice.iter().enumerate() {
                     if let Err(err) = validate_cell(raw.to_f64(), kind, CTX, prev_total + r) {
-                        merge_earliest_error(&mut earliest, Some((r, c, err)));
+                        row_limit = r;
+                        earliest = Some(err);
                         break;
                     }
                 }
             }
-            if let Some((_, _, err)) = earliest {
+            if let Some(err) = earliest {
                 return Err(err);
             }
-            for c in 0..n_cols {
+            // Reduce locally so per-feature indexing stays outside the cell loop.
+            for (c, &kind) in self.feature_kinds.iter().enumerate() {
                 let col_start = c * col_stride;
                 let col_slice = &data[col_start..col_start + n_rows];
-                let kind = self.feature_kinds[c];
+                let mut missing = 0;
+                let mut zero = 0;
+                let tracker = &mut self.global_cat_trackers[c];
                 for &raw in col_slice {
                     accumulate_validated_dense_cell(
                         raw.to_f64(),
                         kind,
-                        &mut self.global_missing_counts[c],
-                        &mut self.global_zero_counts[c],
-                        &mut self.global_cat_trackers[c],
+                        &mut missing,
+                        &mut zero,
+                        tracker,
                     );
                 }
+                self.global_missing_counts[c] += missing;
+                self.global_zero_counts[c] += zero;
             }
         } else {
             let mut col_stats: Vec<ColStats> = self
@@ -1925,6 +1933,62 @@ mod tests {
     }
 
     #[test]
+    fn packed_and_sliced_f32_columns_match_row_major_samples_bit_for_bit() {
+        const P: usize = 4;
+        const N: usize = PARALLEL_CELL_THRESHOLD / P + 3;
+        let rows: Vec<f32> = (0..N * P)
+            .map(|i| match i % 37 {
+                0 => f32::NAN,
+                1 => 0.0,
+                2 => -0.0,
+                3 => f32::from_bits(1),
+                _ => i as f32,
+            })
+            .collect();
+        let cols = dense_to_col_major(&rows, N, P);
+        // Any read of the padding during validation must fail.
+        let mut padded = vec![f32::INFINITY; (N + 4) * P];
+        let (src_cols, _) = cols.as_chunks::<N>();
+        let (dst_cols, _) = padded.as_chunks_mut::<{ N + 4 }>();
+        for (src, dst) in src_cols.iter().zip(dst_cols) {
+            dst[2..2 + N].copy_from_slice(src);
+        }
+        let packed = MatRef::from_col_major_slice(&cols, N, P).unwrap();
+        let sliced = MatRef::from_col_major_slice(&padded, N + 4, P)
+            .unwrap()
+            .subrows(2, N)
+            .unwrap();
+        let cfg = BinningConfig::default().with_subsample_for_bin(N / 8);
+        let empty = ReservoirSampler::try_new(vec![FeatureKind::Numerical; P], cfg, 42).unwrap();
+        let pool1 = ThreadPool::new(1).unwrap();
+        let pool4 = ThreadPool::new(4).unwrap();
+        let mut expected = empty.clone();
+        expected.push_row_major_f32(&rows, N, P, &pool1).unwrap();
+        let sample_bits = |s: &ReservoirSampler| {
+            let ReservoirStorage::DenseCol { cols } = &s.storage else {
+                panic!("expected dense reservoir");
+            };
+            cols.iter()
+                .flatten()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        };
+        for pool in [&pool1, &pool4] {
+            for view in [packed, sliced] {
+                let mut actual = empty.clone();
+                actual.push_col_major_view(view, pool).unwrap();
+                assert_eq!(
+                    actual.global_missing_counts(),
+                    expected.global_missing_counts()
+                );
+                assert_eq!(actual.global_zero_counts(), expected.global_zero_counts());
+                assert_eq!(actual.rng, expected.rng);
+                assert_eq!(sample_bits(&actual), sample_bits(&expected));
+            }
+        }
+    }
+
+    #[test]
     fn adaptive_sparse_reservoir_triggers_above_32mib_budget() {
         // K * F = 200_000 * 32 = 6,400,000 > MAX_DENSE_RESERVOIR_CELLS (4,194,304)
         let n_cols = 32;
@@ -2188,14 +2252,16 @@ mod tests {
             FeatureKind::Numerical,
         ];
         let n_cols = kinds.len();
-        let cfg = BinningConfig::default();
+        let cfg = BinningConfig::default().with_subsample_for_bin(N / 8);
 
         let mut rm = vec![1.0f32; N * n_cols];
-        // Plant TWO errors in different chunks: earlier row `r_early` col `2` (fractional cat)
-        // and later row `r_late` col `0` (+inf). Lexicographically smallest `(r, c)` must win!
+        rm[0] = f32::NAN;
+        rm[n_cols + 1] = -0.0;
+        // The fractional category is the first error in row-major order.
         let r_early = N / 5;
         let r_late = (4 * N) / 5;
         rm[r_early * n_cols + 2] = 1.5;
+        rm[r_early * n_cols + 3] = f32::NEG_INFINITY;
         rm[r_late * n_cols] = f32::INFINITY;
 
         let cm = dense_to_col_major(&rm, N, n_cols);
@@ -2221,6 +2287,18 @@ mod tests {
             .push_col_major_f32(&cm, N, n_cols, &pool4)
             .unwrap_err();
         assert!(matches!(err_cm, ArborError::InvalidData { .. }));
+
+        let mut s1_cm = ReservoirSampler::try_new(kinds.clone(), cfg, 5).unwrap();
+        let rng_before = s1_cm.rng;
+        assert_eq!(
+            s1_cm.push_col_major_f32(&cm, N, n_cols, &pool1),
+            Err(err_cm)
+        );
+        assert_eq!(s1_cm.total_rows(), 0);
+        assert_eq!(s1_cm.sampled_rows(), 0);
+        assert_eq!(s1_cm.global_missing_counts(), &[0; 4]);
+        assert_eq!(s1_cm.global_zero_counts(), &[0; 4]);
+        assert_eq!(s1_cm.rng, rng_before);
 
         let mut s4_csr = ReservoirSampler::try_new(kinds, cfg, 5).unwrap();
         let err_csr = s4_csr
