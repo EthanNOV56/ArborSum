@@ -1,6 +1,6 @@
 # ArborSum Documentation
 
-Welcome to the living documentation for **ArborSum** (`v0.1.2`) — a pure-Rust, CPU-first suite for histogram GBDT, CART/Random Forest/ExtraTrees/Isolation Forest ensembles, exact TreeSHAP interpretability, high-throughput CPU inference, and LightGBM/XGBoost model interoperability.
+Welcome to the living documentation for **ArborSum** (`v0.1.3`) — a pure-Rust, CPU-first suite for histogram GBDT, CART/Random Forest/ExtraTrees/Isolation Forest ensembles, exact TreeSHAP interpretability, high-throughput CPU inference, and LightGBM/XGBoost model interoperability.
 
 The documentation is structured into **three pillars**, each serving a distinct audience and engineering purpose:
 

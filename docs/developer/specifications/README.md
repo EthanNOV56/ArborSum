@@ -1,6 +1,6 @@
 # Crate Specifications
 
-Each specification defines the public module contract, data invariants, thread-safety / determinism guarantees, and explicit `ArborError` rejection rules for one publishable crate in the ArborSum workspace (`v0.1.2`).
+Each specification defines the public module contract, data invariants, thread-safety / determinism guarantees, and explicit `ArborError` rejection rules for one publishable crate in the ArborSum workspace (`v0.1.3`).
 
 | Layer | Crate | Safety | External Deps | Specification |
 | :---: | :--- | :---: | :---: | :--- |

@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-19
+
+### Changed
+
+- Raised the minimum versions of `linearspan-core` and `linearspan-blas` from 0.1.0 to 0.1.2.
+
 ### Fixed
 
 - Restored single-threaded `push_pass1` throughput for packed `f32` columns while preserving zero-copy sampling of sliced columns (#9).
