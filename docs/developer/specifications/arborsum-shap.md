@@ -1,6 +1,6 @@
 # Specification: `arborsum-shap` (L1)
 
-- **Crate:** `crates/arborsum-shap` (`version = "0.1.1"`, `edition = "2024"`, `rust-version = "1.88"`)
+- **Crate:** `crates/arborsum-shap` (`version = "0.1.2"`, `edition = "2024"`, `rust-version = "1.88"`)
 - **Dependencies:** `arborsum-core` only
 - **Safety Policy:** `#![forbid(unsafe_code)]` (100% safe Rust)
 

@@ -1,6 +1,6 @@
 # Specification: `arborsum-core` (L0)
 
-- **Crate:** `crates/arborsum-core` (`version = "0.1.1"`, `edition = "2024"`, `rust-version = "1.88"`)
+- **Crate:** `crates/arborsum-core` (`version = "0.1.2"`, `edition = "2024"`, `rust-version = "1.88"`)
 - **Dependencies:** `linearspan-core` and `linearspan-blas` with runtime SIMD dispatch, no Rayon or native BLAS
 - **Safety Policy:** `#![deny(unsafe_code)]` at crate root; scoped `#[allow(unsafe_code)]` strictly limited to `arena/{scratch,zeroable}.rs`, `parallel/pool.rs`, `partition/simd_x86.rs`, and `kernels/simd_x86.rs` (see [ADR-001](../decisions/ADR-001-zero-dep-core-and-unsafe-isolation.md)).
 
@@ -31,7 +31,7 @@ Strict, non-clamping validated structures (`validate(&self) -> Result<()>`):
 - `ParallelMode` (`Auto`, `ForceColWise`, `ForceRowWise`), `ParallelismConfig { num_threads: Option<usize>, mode: ParallelMode }` (`Some(0)` rejected).
 - `DeterminismConfig { seed: u64, deterministic: bool, deterministic_row_block_size: usize }` (block size must be non-zero multiple of 32; default `2048`).
 - `BinningConfig` (`max_bin` in `2..=65535`, `min_data_in_bin >= 1`, `subsample_for_bin >= 1`, `max_efb_conflict_rate` in `[0.0, 0.5)`, `sparse_threshold` in `(0.0, 1.0]`).
-- `TreeGrowthPolicy`: `LeafWise { num_leaves: 2..=131_072, max_depth: Option<1..=64> }` | `DepthWise { max_depth: 1..=30, max_leaves: Option<>=2> }`.
+- `TreeGrowthPolicy`: `LeafWise { num_leaves: 2..=131_072, max_depth: Option<0..=64> }` | `DepthWise { max_depth: 0..=30, max_leaves: Option<>=2> }`.
 - `TreeGrowthConfig`, `GossConfig` (`top_rate > 0`, `other_rate > 0`, `top_rate + other_rate < 1`), `RegularizationConfig`, `ObjectiveSpec` (all 9 objectives), `BoostingConfig` (cross-validates `goss` vs `subsample < 1.0`, `path_smooth > 0.0` vs `min_child_samples >= 2`, `monotone_constraints` in `{-1, 0, 1}`, non-empty `interaction_constraints`, `early_stopping_rounds >= 1`).
 
 ---
@@ -41,6 +41,7 @@ Strict, non-clamping validated structures (`validate(&self) -> Result<()>`):
 ### `parallel`
 - `CpuTopology::detect()`: discovers `online_cpus`, `allowed_cpus`, `l3_coherent_cpus`, `off_ring_cpus`; `default_num_threads()` excludes off-ring L3-less cores.
 - `CachePadded<T>` (128-byte aligned) and `CacheLineAligned<T>` (64-byte aligned).
+- `ThreadPool::from_config` bypasses topology detection for explicit counts. Automatic pools run inline inside ArborSum dispatches. Elsewhere, positive `RAYON_NUM_THREADS` values cap the topology default. Invalid values yield `InvalidConfig` and zero preserves automatic sizing.
 - `ThreadPool`: `new`, `with_spin_iters` (`DEFAULT_SPIN_ITERS = 2048`, `MAX_POOL_THREADS = 4096`), `from_config`, `for_each_range`, `for_each_dynamic`, `broadcast`. Scoped execution guarantees zero heap allocations per parallel epoch.
 
 ### `arena`
@@ -62,8 +63,12 @@ Strict, non-clamping validated structures (`validate(&self) -> Result<()>`):
 - `ReservoirSampler` (`MAX_DENSE_RESERVOIR_CELLS = 4_194_304`): deterministic Algorithm R reservoir sampling with exact global missing and zero counts.
 - Two-pass streaming quantizer (`DEFAULT_STREAMING_BLOCK_ROWS = 16_384`): `StreamingRowBlockBuilder` (`push_pass1` → `finish_pass1`) → `StreamingQuantizer` (`push_pass2` → `finish() -> Result<(QuantizedDataset, BinMappers)>`).
 
+### Caller-thread prediction
+- `TreeEnsemble::predict_row_major_{f32,f64}_seq_into(view, raw_margin, out)` uses the same validation and tiled evaluation as the pooled path and never constructs a pool.
+
 ### `dataset`
 - `FloatElement` re-exports `linearspan_core::Float` for `f32` and `f64`. `RowMajorView` and `ColMajorView` borrow a `MatRef`. `CsrView` borrows `CsrStorage` with a relative `indptr[0]` base for constant-time slicing. All enforce nonempty dimensions within `u32` and preserve missing values.
+- `ColMajorView::try_new_strided` checks `col_stride >= n_rows` and uses checked arithmetic for the minimum length `(n_cols - 1) * col_stride + n_rows`. Padding is never a feature value.
 - `RowBlockView::copy_to_row_major_f64` fills a caller-provided packed buffer for interventional TreeSHAP. Dense column blocks use the same widening transpose as padded inference tiles. Omitted sparse entries become positive zero.
 - `FeatureColumn`: `Trivial`, `DenseU4` (nibble-packed, `1..=16` bins), `DenseU8` (`1..=256`), `DenseU16` (`1..=65_535`), `SparseU8`, `SparseU16`.
 - EFB (`dataset::efb`): `EfbSpec`, `FeatureBundle`, `BundledColumn`, `EfbBundleSet`, `encode_bundle_bin`, `decode_bundle_bin`, `build_efb_bundles` (`DEFAULT_MAX_BUNDLE_BINS = 65_535`, `INACTIVE_BUNDLE_BIN_SLOT = u32::MAX`).

@@ -76,10 +76,11 @@ pub struct LeafRenewalContext<'a> {
     /// Optional per-row GOSS weight multipliers (`len == n_rows`, `1.0` for `top_k`, `fact` for
     /// `other_k`; `None` when GOSS is inactive).
     pub goss_multipliers: Option<&'a [f64]>,
-    /// Tree regularization parameters (`reg_alpha`, `reg_lambda`, `max_delta_step`, `path_smooth`).
+    /// Tree regularization parameters. Built-in L1 and quantile objectives use
+    /// `reg_lambda` only for split selection, keeping renewal in residual units.
     pub regularization: &'a RegularizationConfig,
-    /// Unshrunk parent node weight (`None` for the root leaf, `Some(w_parent)` for non-root
-    /// leaves so `path_smooth` blends `(n * w_clamp + path_smooth * w_parent) / (n + path_smooth)`).
+    /// Unshrunk parent weight for path smoothing. Absent at the root and
+    /// when residual renewal does not need a parent estimate.
     pub parent_weight: Option<f64>,
     /// Closed lower monotone constraint bound for this leaf (unscaled step, before `learning_rate`).
     pub min_bound: f64,
@@ -191,10 +192,17 @@ pub trait Objective: Send + Sync + core::fmt::Debug {
 
     /// Returns `true` if leaf weights require post-split renewal (`L1`, `Quantile`).
     fn needs_leaf_renewal(&self) -> bool {
+        self.renews_in_residual_units()
+    }
+
+    /// Return `true` when split weights and renewed values have different units.
+    /// This enables parent-first renewal for smoothing and monotone separators.
+    /// The renewal callback must then also accept internal nodes' row ranges.
+    fn renews_in_residual_units(&self) -> bool {
         false
     }
 
-    /// Optionally renews a terminal leaf value (unscaled step, prior to `learning_rate`) using
+    /// Optionally renews a node value (unscaled step, prior to `learning_rate`) using
     /// pre-allocated `scratch` (`len >= ctx.leaf_rows.len() + usize::from(reg_alpha > 0.0)`) with
     /// zero heap allocations.
     fn renew_leaf_value(
@@ -346,7 +354,9 @@ fn renew_quantile_leaf_value(
             alpha,
             leaf_sample_count: m,
             reg_alpha: ctx.regularization.reg_alpha,
-            reg_lambda: ctx.regularization.reg_lambda,
+            // The split penalty is in pseudo-Hessian units. Applying the same
+            // coefficient to a squared residual would depend on target units.
+            reg_lambda: 0.0,
             path_smooth: ctx.regularization.path_smooth,
             parent_weight: ctx.parent_weight,
             max_delta_step: ctx.regularization.max_delta_step,
@@ -482,7 +492,7 @@ impl Objective for L1Objective {
     }
 
     #[inline]
-    fn needs_leaf_renewal(&self) -> bool {
+    fn renews_in_residual_units(&self) -> bool {
         true
     }
 
@@ -656,7 +666,7 @@ impl Objective for QuantileObjective {
     }
 
     #[inline]
-    fn needs_leaf_renewal(&self) -> bool {
+    fn renews_in_residual_units(&self) -> bool {
         true
     }
 
@@ -1464,7 +1474,7 @@ impl Objective for BuiltinObjective {
     }
 
     #[inline]
-    fn needs_leaf_renewal(&self) -> bool {
+    fn renews_in_residual_units(&self) -> bool {
         matches!(self, Self::L1(_) | Self::Quantile(_))
     }
 

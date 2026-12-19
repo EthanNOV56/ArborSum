@@ -276,6 +276,32 @@ fn twenty_boosting_iterations_allocate_zero_heap_bytes_across_all_modes() {
     // Monotone + Interaction constraints, and incremental EvalSet (BinaryAuc, NdcgAtK,
     // MulticlassLogLoss).
     verify_m5_zero_alloc_scenarios(&pool);
+    verify_caller_thread_prediction();
+}
+
+fn verify_caller_thread_prediction() {
+    let x: Vec<_> = (0..128).map(f64::from).collect();
+    let y: Vec<_> = x.iter().map(|&v| v as f32).collect();
+    let view = RowMajorView::try_new(&x, 128, 1).unwrap();
+    let model =
+        arborsum_gbdt::GbdtBooster::new(BoostingConfig::l2().with_n_estimators(4).with_threads(1))
+            .unwrap()
+            .fit_row_major_f64(view, &y)
+            .unwrap();
+    let mut out = [0.0; 128];
+    ALLOC_CALLS.store(0, Ordering::SeqCst);
+    REALLOC_CALLS.store(0, Ordering::SeqCst);
+    TRACKING.store(true, Ordering::SeqCst);
+    for _ in 0..20 {
+        model
+            .predict_row_major_f64_seq_into(view, false, &mut out)
+            .unwrap();
+        std::hint::black_box(&out);
+    }
+    TRACKING.store(false, Ordering::SeqCst);
+    assert_eq!(ALLOC_CALLS.load(Ordering::SeqCst), 0);
+    assert_eq!(REALLOC_CALLS.load(Ordering::SeqCst), 0);
+    assert_eq!(out.as_slice(), model.predict_row_major_f64(view).unwrap());
 }
 
 fn verify_m4_zero_alloc_scenarios(pool4: &ThreadPool) {

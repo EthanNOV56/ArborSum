@@ -33,10 +33,10 @@ use arborsum_core::{
 
 use crate::config::{ClassificationCriterion, MAX_FOREST_DEPTH, MaxFeatures, SubsampleSpec};
 use crate::impurity::{
-    ForestTask, MAX_RAW_CAT_BITSET_ID, ScalarNodeStats, SplitCandidate, SplitEvalParams,
-    SplitEvalScratch, SplitStrategy, bitset_contains, encode_raw_categorical_bitset,
-    evaluate_multiclass_feature, evaluate_scalar_feature, prepare_classification_targets,
-    prepare_regression_targets,
+    ForestTask, MAX_RAW_CAT_BITSET_ID, MIN_SPLIT_GAIN_EPS, ScalarNodeStats, SplitCandidate,
+    SplitEvalParams, SplitEvalScratch, SplitStrategy, bitset_contains,
+    encode_raw_categorical_bitset, evaluate_multiclass_feature, evaluate_scalar_feature,
+    prepare_classification_targets, prepare_regression_targets,
 };
 
 /// Magnitude cancellation ratio limit (`2^20`, retaining >= 32 valid `f64` mantissa bits).
@@ -1666,9 +1666,28 @@ fn build_tree_into_worker_buf(
 
     if can_split_root {
         let inv_w_root = 1.0 / root_sum_hess;
+        // Regression gains are normalized by W_root and have squared target units.
+        // Use the same draw (including bootstrap multiplicities) as the histograms.
+        let gain_floor = if let (ForestTask::Regression, Some(gh)) = (ctx.task, ctx.base_gh) {
+            let mean = root_sum_grad * inv_w_root;
+            let mut dispersion = 0.0;
+            for &row in &ws.indices.active()[root_range.as_range()] {
+                let sample = gh[row as usize];
+                let weight = f64::from(sample.hess);
+                if weight > 0.0 {
+                    // grad = weight * (target - global_mean). Center again on this draw
+                    // before squaring, avoiding subtraction of two near-equal moments.
+                    let residual = f64::from(sample.grad) - weight * mean;
+                    dispersion += residual * residual / weight;
+                }
+            }
+            64.0 * f64::EPSILON * (dispersion * inv_w_root)
+        } else {
+            MIN_SPLIT_GAIN_EPS
+        };
         let eval_params = SplitEvalParams {
             min_samples_leaf: ctx.spec.min_samples_leaf,
-            min_impurity_decrease: ctx.spec.min_impurity_decrease,
+            min_impurity_decrease: ctx.spec.min_impurity_decrease.max(gain_floor),
             inv_w_root,
             strategy: ctx.spec.strategy,
         };

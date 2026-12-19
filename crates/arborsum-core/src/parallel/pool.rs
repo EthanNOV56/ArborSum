@@ -648,12 +648,17 @@ impl ThreadPool {
         Ok(pool)
     }
 
-    /// Creates a thread pool from a validated [`ParallelismConfig`] using
-    /// [`CpuTopology::detect`].
+    /// Explicit thread counts bypass topology detection. Auto-sized pools run
+    /// inline inside an ArborSum dispatch and respect a positive
+    /// `RAYON_NUM_THREADS` cap when running outside one.
     pub fn from_config(config: &ParallelismConfig) -> Result<Self> {
-        let topology = CpuTopology::detect();
-        let num_threads = topology.resolve_num_threads(config)?;
-        Self::new(num_threads)
+        if let Some(n) = config.num_threads {
+            return Self::new(n);
+        }
+        if is_any_pool_active() {
+            return Self::new(1);
+        }
+        Self::new(CpuTopology::detect().resolve_num_threads(config)?)
     }
 
     /// Total execution threads (`>= 1`, including the caller thread).

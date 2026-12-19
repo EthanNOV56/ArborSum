@@ -502,7 +502,18 @@ impl GbdtBooster {
         };
         let metric_name = objective.default_metric_name();
         let n_features = dataset.n_features();
-        let mut stopped_early = false;
+        // Track prefix lengths, so zero represents the initial scores. Histories
+        // still contain one entry per executed boosting round, indexed from zero.
+        let early_stopping = self.config.early_stopping_rounds.is_some();
+        if early_stopping && let Some(es) = &mut eval_state {
+            let baseline = es.metric.evaluate_with_scratch(
+                &es.scores,
+                &es.targets,
+                &mut es.order_scratch,
+                pool,
+            )?;
+            es.tracker.record(0, baseline)?;
+        }
 
         for iter_idx in 0..n_estimators {
             workspace.prepare_iteration_gradients_impl(
@@ -572,29 +583,30 @@ impl GbdtBooster {
                     metric_name: es.metric.name(),
                     loss: val_score,
                 });
-                let action = es.tracker.record(iter_idx, val_score)?;
-                if self.config.early_stopping_rounds.is_some()
-                    && let EarlyStopAction::Stop { best_iteration, .. } = action
-                {
-                    let keep_trees = (best_iteration + 1) * num_outputs;
-                    ensemble.truncate_trees(keep_trees)?;
-                    stopped_early = true;
+                let action = es.tracker.record(iter_idx + 1, val_score)?;
+                if early_stopping && matches!(action, EarlyStopAction::Stop { .. }) {
                     break;
                 }
             }
         }
 
-        let (feature_importance_split, feature_importance_gain) = if stopped_early {
+        let (best_prefix, best_score) = match eval_state {
+            Some(es) => (es.tracker.best_iteration(), es.tracker.best_score()),
+            None => (None, None),
+        };
+        let best_iteration = best_prefix.and_then(|n| n.checked_sub(1));
+        let (feature_importance_split, feature_importance_gain) = if early_stopping
+            && let Some(n) = best_prefix
+            && n * num_outputs < ensemble.num_trees()
+        {
+            // This includes budget exhaustion during the patience window.
+            ensemble.truncate_trees(n * num_outputs)?;
             recompute_feature_importance(&ensemble)
         } else {
             (
                 workspace.feature_importance_split().to_vec(),
                 workspace.feature_importance_gain().to_vec(),
             )
-        };
-        let (best_iteration, best_score) = match eval_state {
-            Some(es) => (es.tracker.best_iteration(), es.tracker.best_score()),
-            None => (None, None),
         };
 
         Ok(GbdtModel {
@@ -827,7 +839,12 @@ impl GbdtModel {
         }
         match (best_iteration, best_score) {
             (None, None) => {}
-            (Some(_), Some(score)) => {
+            (iteration, Some(score))
+                if iteration.is_some()
+                    || (config.early_stopping_rounds.is_some()
+                        && ensemble.num_trees() == 0
+                        && !eval_metrics.is_empty()) =>
+            {
                 if !score.is_finite() {
                     return Err(ArborError::InvalidFloat {
                         context: "GbdtModel::best_score",
@@ -839,7 +856,7 @@ impl GbdtModel {
             _ => {
                 return Err(ArborError::InvalidData {
                     context: CTX,
-                    reason: "best_iteration and best_score must both be Some or both be None"
+                    reason: "inconsistent validation score and iteration for the retained ensemble"
                         .to_string(),
                 });
             }
@@ -921,15 +938,15 @@ impl GbdtModel {
         &self.eval_metrics
     }
 
-    /// Zero-based iteration index achieving the best validation score (`Some` whenever an
-    /// [`EvalSet`] was provided; `None` otherwise).
+    /// Zero-based iteration index achieving the best validation score. Returns
+    /// `None` without validation or when the initial zero-tree baseline wins.
     #[inline]
     pub fn best_iteration(&self) -> Option<usize> {
         self.best_iteration
     }
 
-    /// Best validation metric value observed at [`Self::best_iteration`] (`Some` whenever an
-    /// [`EvalSet`] was provided; `None` otherwise).
+    /// Best validation score, including the initial scores when early stopping
+    /// is enabled. Returns `None` without validation.
     #[inline]
     pub fn best_score(&self) -> Option<f64> {
         self.best_score
@@ -1021,6 +1038,32 @@ impl GbdtModel {
         pool: &ThreadPool,
     ) -> Result<()> {
         self.ensemble.predict_block_into(view, true, out, pool)
+    }
+
+    /// Predicts a row-major `f32` batch on the calling thread without a pool
+    /// or heap allocation. Set `raw_margin` to skip the output transform.
+    #[inline]
+    pub fn predict_row_major_f32_seq_into(
+        &self,
+        view: RowMajorView<'_, f32>,
+        raw_margin: bool,
+        out: &mut [f64],
+    ) -> Result<()> {
+        self.ensemble
+            .predict_row_major_f32_seq_into(view, raw_margin, out)
+    }
+
+    /// Predicts a row-major `f64` batch on the calling thread without a pool
+    /// or heap allocation. Set `raw_margin` to skip the output transform.
+    #[inline]
+    pub fn predict_row_major_f64_seq_into(
+        &self,
+        view: RowMajorView<'_, f64>,
+        raw_margin: bool,
+        out: &mut [f64],
+    ) -> Result<()> {
+        self.ensemble
+            .predict_row_major_f64_seq_into(view, raw_margin, out)
     }
 
     /// Zero-allocation batch post-transformed prediction over a row-major `f32` view into `out`.

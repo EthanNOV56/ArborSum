@@ -32,7 +32,7 @@ pub const MAX_RAW_CAT_BITSET_ID: u32 = (u16::MAX as u32) * 64 - 1;
 /// Maximum supported number of distinct classification classes (`K <= 4096`).
 pub const MAX_FOREST_CLASSES: usize = 4096;
 
-/// Minimum strictly positive split impurity decrease accepted to reject zero-gain constant cuts.
+/// Noise floor for dimensionless classification impurity decreases. Regression uses root variance.
 pub const MIN_SPLIT_GAIN_EPS: f64 = 1e-15;
 
 /// Internal task discriminator governing histogram storage and impurity evaluation.
@@ -148,10 +148,7 @@ impl SplitEvalScratch {
 
     #[inline]
     fn try_accept_numerical(&mut self, cand: SplitCandidate, min_impurity_decrease: f64) {
-        if !cand.gain.is_finite()
-            || cand.gain <= min_impurity_decrease
-            || cand.gain <= MIN_SPLIT_GAIN_EPS
-        {
+        if !cand.gain.is_finite() || cand.gain <= min_impurity_decrease {
             return;
         }
         let replace = match self.best {
@@ -170,10 +167,7 @@ impl SplitEvalScratch {
         cat_words: usize,
         min_impurity_decrease: f64,
     ) {
-        if !cand.gain.is_finite()
-            || cand.gain <= min_impurity_decrease
-            || cand.gain <= MIN_SPLIT_GAIN_EPS
-        {
+        if !cand.gain.is_finite() || cand.gain <= min_impurity_decrease {
             return;
         }
         let replace = match self.best {

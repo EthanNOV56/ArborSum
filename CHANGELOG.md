@@ -4,7 +4,20 @@ All notable changes to **ArborSum** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.1] - 2026-12-19
+## [0.1.2] - 2026-12-19
+
+Version 0.1.1 was tagged and its release was cancelled before upload. This release includes the LinearSpan migration.
+
+### Fixed
+
+- CART, Random Forest and Extra Trees now compare regression gains against a noise floor relative to the sampled root variance. Small targets retain informative splits (#1).
+- L1 and Quantile renew smoothing parents and monotone bounds in residual units. The quadratic `reg_lambda` penalty applies only to split selection for these objectives (#2).
+- Early stopping considers the zero-tree baseline and retains the best complete validation prefix even when the iteration budget runs out. Importances reflect only the retained trees (#3).
+
+### Added
+
+- `ColMajorView::try_new_strided` borrows padded columns. Both GBDT growth policies accept depth zero. Automatic thread pools respect `RAYON_NUM_THREADS` and run inline inside an ArborSum dispatch (#5).
+- `TreeEnsemble` and `GbdtModel` support allocation-free sequential row-major prediction for both `f32` and `f64` inputs without a thread pool (#7).
 
 ### Changed
 

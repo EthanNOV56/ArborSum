@@ -304,12 +304,12 @@ pub enum TreeGrowthPolicy {
     LeafWise {
         /// Maximum number of leaves (`2..=131_072`).
         num_leaves: u32,
-        /// Optional maximum depth (`1..=64` when specified).
+        /// Optional maximum depth (`0..=64`). Zero keeps only the root.
         max_depth: Option<u32>,
     },
     /// Level-by-level breadth-first expansion.
     DepthWise {
-        /// Maximum tree depth (`1..=30`).
+        /// Maximum tree depth (`0..=30`). Zero keeps only the root.
         max_depth: u32,
         /// Optional cap on total leaves (`>= 2` when specified).
         max_leaves: Option<u32>,
@@ -340,11 +340,11 @@ impl TreeGrowthPolicy {
                     ));
                 }
                 if let Some(d) = max_depth
-                    && !(1..=MAX_LEAF_WISE_DEPTH).contains(&d)
+                    && d > MAX_LEAF_WISE_DEPTH
                 {
                     return Err(invalid_config(
                         "max_depth",
-                        format!("must be in 1..={MAX_LEAF_WISE_DEPTH}, got {d}"),
+                        format!("must be in 0..={MAX_LEAF_WISE_DEPTH}, got {d}"),
                     ));
                 }
                 Ok(())
@@ -353,10 +353,10 @@ impl TreeGrowthPolicy {
                 max_depth,
                 max_leaves,
             } => {
-                if !(1..=MAX_DEPTH_WISE_DEPTH).contains(&max_depth) {
+                if max_depth > MAX_DEPTH_WISE_DEPTH {
                     return Err(invalid_config(
                         "max_depth",
-                        format!("must be in 1..={MAX_DEPTH_WISE_DEPTH}, got {max_depth}"),
+                        format!("must be in 0..={MAX_DEPTH_WISE_DEPTH}, got {max_depth}"),
                     ));
                 }
                 if let Some(l) = max_leaves
@@ -1449,7 +1449,7 @@ mod tests {
             );
         }
 
-        for bad_depth in [0, MAX_LEAF_WISE_DEPTH + 1] {
+        for bad_depth in [MAX_LEAF_WISE_DEPTH + 1, u32::MAX] {
             assert_invalid_field(
                 TreeGrowthPolicy::LeafWise {
                     num_leaves: 31,
@@ -1480,7 +1480,7 @@ mod tests {
             .is_ok()
         );
 
-        for bad_depth in [0, MAX_DEPTH_WISE_DEPTH + 1] {
+        for bad_depth in [MAX_DEPTH_WISE_DEPTH + 1, u32::MAX] {
             assert_invalid_field(
                 TreeGrowthPolicy::DepthWise {
                     max_depth: bad_depth,

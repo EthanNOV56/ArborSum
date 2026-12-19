@@ -186,6 +186,30 @@ impl<'a, T: FloatElement> ColMajorView<'a, T> {
             .map_err(|e| ArborError::matrix(CTX, e))
     }
 
+    /// Borrows a column-major matrix with unit row stride and optional padding.
+    ///
+    /// Column `c` starts at `c * col_stride` elements. Columns must not overlap.
+    /// Only the logical rows of the last column are required. Any trailing
+    /// padding is excluded from the view.
+    pub fn try_new_strided(
+        data: &'a [T],
+        n_rows: usize,
+        n_cols: usize,
+        col_stride: usize,
+    ) -> Result<Self> {
+        const CTX: &str = "ColMajorView::try_new_strided";
+        validate_matrix_dims(CTX, n_rows, n_cols)?;
+        if col_stride < n_rows {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!("col_stride ({col_stride}) must be >= n_rows ({n_rows})"),
+            });
+        }
+        MatRef::from_strided_slice(data, n_rows, n_cols, 1, col_stride)
+            .map(Self)
+            .map_err(|e| ArborError::matrix(CTX, e))
+    }
+
     /// Returns the number of rows (`>= 1`).
     #[inline]
     pub const fn n_rows(&self) -> usize {
@@ -1089,6 +1113,27 @@ mod tests {
         assert_eq!(csr_blk_f64.get_f64(0, 0).unwrap(), 0.0);
         assert_eq!(csr_blk_f64.get_f64(0, 1).unwrap(), 2.0);
         assert_eq!(csr_blk_f64.get_f64(1, 0).unwrap(), 3.0);
+    }
+
+    #[test]
+    fn borrowed_strided_columns_require_only_the_logical_span() {
+        let data = [1_f32, 2., 3., f32::NAN, 4., 5., 6.];
+        let v = ColMajorView::try_new_strided(&data, 3, 2, 4).unwrap();
+        assert_eq!(v.contiguous_data(), None);
+        assert!(core::ptr::eq(v.col(1).unwrap().as_ptr(), &data[4]));
+        assert_eq!(v.slice_rows(1..3).unwrap().col(1).unwrap(), &[5., 6.]);
+        let contiguous = ColMajorView::try_new_strided(&data, 2, 2, 2).unwrap();
+        assert_eq!(contiguous.contiguous_data().unwrap().len(), 4);
+        assert!(ColMajorView::try_new_strided(&data[..6], 3, 2, 4).is_err());
+        for (n, p, stride) in [
+            (0, 2, 3),
+            (3, 0, 3),
+            (3, 2, 2),
+            (3, 2, usize::MAX),
+            (1, 3, usize::MAX / 2 + 1),
+        ] {
+            assert!(ColMajorView::try_new_strided(&data, n, p, stride).is_err());
+        }
     }
 
     #[test]

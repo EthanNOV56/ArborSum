@@ -1,6 +1,6 @@
 # Specification: `arborsum-gbdt` (L1)
 
-- **Crate:** `crates/arborsum-gbdt` (`version = "0.1.1"`, `edition = "2024"`, `rust-version = "1.88"`)
+- **Crate:** `crates/arborsum-gbdt` (`version = "0.1.2"`, `edition = "2024"`, `rust-version = "1.88"`)
 - **Dependencies:** `arborsum-core` only
 - **Safety Policy:** `#![forbid(unsafe_code)]` (100% safe Rust)
 
@@ -21,6 +21,7 @@
 ### `GbdtModel`
 - Accessors: `config`, `ensemble`, `mappers`, `n_features`, `num_outputs`, `num_trees`, `feature_importance_split`, `feature_importance_gain`, `training_metrics`, `eval_metrics`, `best_iteration`, `best_score`.
 - Single-row inference: `predict_row_raw_{f32,f64}`, `predict_row_{f32,f64}`, `predict_row_raw_into_{f32,f64}`, `predict_row_into_{f32,f64}`.
+- `predict_row_major_{f32,f64}_seq_into(view, raw_margin, out)` runs on the caller thread with zero allocations on success.
 - Batch inference: allocating (`predict_{raw_,}{row_major_f32,row_major_f64,block}`) and zero-allocation buffer-filling (`predict_{raw_,}{row_major_f32,row_major_f64,block}_into`).
 
 ---
@@ -29,7 +30,7 @@
 
 - `TrainingTargets<'a>`: validated target slice with optional weights and ranking query groups.
 - `LeafRenewalContext<'a>`: read-only leaf row slice, additive margins, targets, optional GOSS multipliers, regularization config, parent weight, and monotone `[min_bound, max_bound]` interval.
-- `Objective` trait (`Send + Sync + Debug`): `name`, `default_metric_name`, `num_outputs`, `post_transform`, `effective_max_delta_step`, `validate_targets`, `init_scores`, `compute_gradients`, `compute_all_gradients`, `eval_loss`, `needs_leaf_renewal`, `renew_leaf_value`.
+- `Objective` trait (`Send + Sync + Debug`): `name`, `default_metric_name`, `num_outputs`, `post_transform`, `effective_max_delta_step`, `validate_targets`, `init_scores`, `compute_gradients`, `compute_all_gradients`, `eval_loss`, `needs_leaf_renewal`, `renews_in_residual_units`, `renew_leaf_value`.
 - 9 built-in implementations: `L2Objective`, `L1Objective`, `HuberObjective`, `QuantileObjective`, `PoissonObjective`, `TweedieObjective`, `BinaryLogLossObjective`, `MulticlassSoftmaxObjective`, `LambdaRankObjective` (plus `objective_from_spec`, `validate_supported_objective`).
 
 ---
@@ -58,6 +59,7 @@
 
 ## 5. Metrics & Early Stopping (`metrics`)
 
+- With early stopping, validation includes the initial scores and retains the shortest best prefix even at the iteration limit. A winning baseline has zero trees, zero feature importances, `best_iteration() == None` and a finite `best_score()`. Histories cover executed rounds only.
 - `TrainingMetric { iteration, metric_name, loss }`, `EvalTargets<'a>`, `EarlyStopAction`, `EarlyStoppingTracker`.
 - `Metric` trait (`Send + Sync + Debug`) with zero-allocation `evaluate_with_scratch` contract.
 - 10 built-in deterministic metrics (`BuiltinMetric::default_for_objective`): `Rmse`, `Mae`, `HuberLoss`, `QuantileLoss`, `PoissonDeviance`, `TweedieDeviance`, `BinaryLogLoss`, `BinaryAuc`, `MulticlassLogLoss`, `NdcgAtK`.

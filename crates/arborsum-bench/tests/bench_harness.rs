@@ -3704,7 +3704,7 @@ fn m5_bench_cli_smoke_emits_valid_json_and_markdown() {
             "{}: expected early stopping before max_estimators={}",
             es.case_id, es.max_estimators
         );
-        assert_eq!(es.retained_trees, es.best_iteration + 1);
+        assert_eq!(es.retained_trees, es.best_iteration.map_or(0, |i| i + 1));
         assert!(es.retained_trees < es.max_estimators as usize);
         assert!(es.incremental_vs_batch_zero_ulp);
         assert_eq!(es.incremental_vs_batch_max_abs_diff, 0.0);

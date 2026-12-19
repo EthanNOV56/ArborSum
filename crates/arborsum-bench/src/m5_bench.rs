@@ -673,11 +673,11 @@ pub struct M5EarlyStoppingReport {
     pub patience: u32,
     /// Total boosting iterations actually executed before stopping.
     pub executed_iterations: usize,
-    /// Zero-based `best_iteration` reported by [`GbdtModel::best_iteration`].
-    pub best_iteration: usize,
+    /// Best zero-based round or `None` for the zero-tree validation baseline.
+    pub best_iteration: Option<usize>,
     /// Best validation score reported by [`GbdtModel::best_score`].
     pub best_score: f64,
-    /// Truncated ensemble tree count (`(best_iteration + 1) * num_outputs`).
+    /// Retained tree count, including zero for the initial baseline.
     pub retained_trees: usize,
     /// Whether training stopped strictly before `max_estimators`.
     pub stopped_early: bool,
@@ -3345,12 +3345,7 @@ fn run_single_early_stopping_case(
         es_booster.fit_quantized_with_pool(&qds, &mappers, &train_ds.targets, fit_opts, pool_nt)?;
     let incremental_fit_ms = t_inc.elapsed().as_secs_f64() * 1000.0;
 
-    let best_iteration = es_model
-        .best_iteration()
-        .ok_or_else(|| ArborError::InvalidData {
-            context: "suite3d::early_stopping",
-            reason: format!("{case_id}: missing best_iteration"),
-        })?;
+    let best_iteration = es_model.best_iteration();
     let best_score = es_model
         .best_score()
         .ok_or_else(|| ArborError::InvalidData {
@@ -3359,9 +3354,9 @@ fn run_single_early_stopping_case(
         })?;
     let executed_iterations = es_model.eval_metrics().len();
     let retained_trees = es_model.num_trees();
-    let expected_retained = (best_iteration + 1) * es_model.num_outputs();
+    let expected_retained = best_iteration.map_or(0, |i| i + 1) * es_model.num_outputs();
     let stopped_early = executed_iterations < (max_estimators as usize);
-    if stopped_early && retained_trees != expected_retained {
+    if retained_trees != expected_retained {
         return Err(ArborError::InvalidData {
             context: "suite3d::early_stopping",
             reason: format!(
@@ -4795,7 +4790,8 @@ pub fn render_m5_bench_markdown(report: &M5BenchReport) -> String {
                 es.case_id,
                 es.objective,
                 es.metric_name,
-                es.best_iteration,
+                es.best_iteration
+                    .map_or_else(|| "baseline".to_owned(), |i| i.to_string()),
                 es.retained_trees,
                 es.max_estimators,
                 es.best_score,

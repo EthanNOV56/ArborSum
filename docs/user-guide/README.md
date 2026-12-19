@@ -1,6 +1,6 @@
 # ArborSum User Guide
 
-This guide walks through common production workflows in **ArborSum** (`v0.1.1`): selecting crates, feeding dense/sparse/streaming tabular data, training GBDT and forest ensembles, running zero-allocation CPU inference, computing exact TreeSHAP explanations, and exchanging models with LightGBM and XGBoost.
+This guide walks through common production workflows in **ArborSum** (`v0.1.2`): selecting crates, feeding dense/sparse/streaming tabular data, training GBDT and forest ensembles, running zero-allocation CPU inference, computing exact TreeSHAP explanations, and exchanging models with LightGBM and XGBoost.
 
 ---
 
@@ -10,18 +10,18 @@ Add the L2 facade crate `arborsum` for access to every algorithm and codec under
 
 ```toml
 [dependencies]
-arborsum = "0.1.1"
+arborsum = "0.1.2"
 ```
 
 Or depend selectively on individual L0/L1 crates to keep compile times minimal:
 
 | Need | Dependency | Notes |
 | --- | --- | --- |
-| Inference & `.arbor`/JSON/LightGBM/XGBoost codecs only | `arborsum-core = "0.1.1"` | Pure Rust with LinearSpan |
-| Histogram GBDT training & inference | `arborsum-gbdt = "0.1.1"` | `#![forbid(unsafe_code)]`, depends only on `arborsum-core` |
-| CART, Random Forest, ExtraTrees, Isolation Forest | `arborsum-forest = "0.1.1"` | `#![forbid(unsafe_code)]`, depends only on `arborsum-core` |
-| Exact TreeSHAP over any `TreeEnsemble` | `arborsum-shap = "0.1.1"` | `#![forbid(unsafe_code)]`, depends only on `arborsum-core` |
-| Full suite under one facade | `arborsum = "0.1.1"` | Re-exports `core`, `io`, `gbdt`, `forest`, `shap` |
+| Inference & `.arbor`/JSON/LightGBM/XGBoost codecs only | `arborsum-core = "0.1.2"` | Pure Rust with LinearSpan |
+| Histogram GBDT training & inference | `arborsum-gbdt = "0.1.2"` | `#![forbid(unsafe_code)]`, depends only on `arborsum-core` |
+| CART, Random Forest, ExtraTrees, Isolation Forest | `arborsum-forest = "0.1.2"` | `#![forbid(unsafe_code)]`, depends only on `arborsum-core` |
+| Exact TreeSHAP over any `TreeEnsemble` | `arborsum-shap = "0.1.2"` | `#![forbid(unsafe_code)]`, depends only on `arborsum-core` |
+| Full suite under one facade | `arborsum = "0.1.2"` | Re-exports `core`, `io`, `gbdt`, `forest`, `shap` |
 
 Every publishable crate targets **Rust 2024** and **MSRV 1.88**. Cargo resolves `linearspan-core` and `linearspan-blas` through `arborsum-core`. You need no native BLAS installation or C/C++ toolchain.
 
@@ -33,6 +33,7 @@ ArborSum never forces your caller to copy data into a proprietary DataFrame. All
 
 - `RowMajorView::try_new(&slice, n_rows, n_cols)` (`f32` or `f64`)
 - `ColMajorView::try_new(&slice, n_rows, n_cols)` (`f32` or `f64`, with `O(1)` zero-copy `slice_rows`)
+- `ColMajorView::try_new_strided(&slice, n_rows, n_cols, col_stride)` borrows columns separated by `col_stride` elements. Padding between columns is ignored. The last column can end at the last logical element.
 - `CsrView::try_new(n_rows, n_cols, indptr, indices, values)` (`f32` or `f64`, supporting non-zero `indptr[0]` for `O(1)` row slicing)
 
 ### Missing Values & Non-Finite Policy
@@ -91,6 +92,8 @@ You can then pass `(&dataset, &mappers)` directly to `GbdtBooster::fit_quantized
   - Classification: `BinaryLogLoss` (targets in `{0.0, 1.0}`), `MulticlassSoftmax { num_classes }` (`num_classes >= 3`, targets in `0..K`).
   - Ranking: `LambdaRank { ndcg_truncation }` (requires query `groups` via `FitOptions::with_groups`).
 
+Set `max_depth` to zero for a root-only tree at each boosting round. This works with both growth policies. To reuse a pool across fits, pass it to `fit_block_with_pool` or `fit_quantized_with_pool`. An explicit thread count takes priority. In automatic mode, a positive `RAYON_NUM_THREADS` caps the topology-based budget. Zero or an unset variable leaves the default unchanged. Automatic pools run inline inside an ArborSum dispatch. When calling from a third-party worker pool, use `.with_threads(1)` to prevent nested parallelism.
+
 ### 3.2 Categorical Features, Constraints, GOSS, and Incremental Early Stopping
 
 ```rust
@@ -145,7 +148,9 @@ fn train_constrained_gbdt(
 }
 ```
 
-> **Note on `L1`/`Quantile` + Monotone Constraints:** Unlike C++ engines that abort when combining L1/Quantile losses with monotone constraints, ArborSum's regularized weighted quantile leaf-renewal solver enforces global monotonicity across leaf renewals with zero violations.
+With early stopping enabled, the initial validation score competes with all complete boosting rounds. Training retains the best prefix even when the last round falls inside the patience window. If the initial score wins, `num_trees()` is zero, `best_iteration()` returns `None`, and `best_score()` returns the baseline score. Metric histories contain all executed rounds. Without early stopping, validation alone retains every tree.
+
+For L1 and Quantile, `reg_lambda` regularizes split selection. Leaf renewal applies `reg_alpha`, smoothing, and monotone bounds in residual units. Scale an explicit `max_delta_step` with the response if you change units.
 
 ### 3.3 Custom Objectives and Metrics
 Implement `arborsum::gbdt::Objective` (passing via `FitOptions::with_custom_objective`) or `arborsum::gbdt::Metric` (passing via `EvalSet::with_metric`) to plug domain-specific losses or evaluation metrics directly into the zero-allocation boosting loop.
@@ -280,6 +285,7 @@ fn predict_zero_alloc(
 }
 ```
 
+- For caller-thread batch inference, use `model.predict_row_major_f64_seq_into(view, false, &mut out)?` or the `f32` equivalent. Both `GbdtModel` and `TreeEnsemble` support these methods. Supply `view.n_rows() * model.num_outputs()` output slots. Pass `true` to obtain raw margins. The call needs no pool and allocates no heap storage on success.
 - Single-row inference (`predict_row_f32` / `predict_row_f64`), 1-thread batch inference, and N-thread batch inference are guaranteed **`0`-ULP bit-identical**.
 - Shallow trees (`max_depth <= 6`, non-categorical, standard routing) automatically execute via the safe stack-resident branchless `FlatArrayTree<6>` 8-row kernel; deeper trees use 8-row interleaved ILP; narrow `ColMajorView` inputs automatically transpose through an L1d stack tile.
 

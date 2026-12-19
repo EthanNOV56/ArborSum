@@ -1,6 +1,6 @@
 # Specification: `arborsum-forest` (L1)
 
-- **Crate:** `crates/arborsum-forest` (`version = "0.1.1"`, `edition = "2024"`, `rust-version = "1.88"`)
+- **Crate:** `crates/arborsum-forest` (`version = "0.1.2"`, `edition = "2024"`, `rust-version = "1.88"`)
 - **Dependencies:** `arborsum-core` only
 - **Safety Policy:** `#![forbid(unsafe_code)]` (100% safe Rust)
 
@@ -37,6 +37,7 @@ Every estimator and fitted model is `Send + Sync` and compiles directly into a v
 | Isolation Forest | `IsolationForest` | `FittedIsolationForest` | $T$ continuous raw-float `FlatTree`s with leaves $(d_\ell + c(n_\ell))/T$, `num_outputs = 1` |
 
 ### Fit & Predict Contracts
+- For CART, Random Forest and Extra Trees, the regression gain floor is `64 * f64::EPSILON * root_variance` for each weighted draw. Classification retains the dimensionless `MIN_SPLIT_GAIN_EPS`. Both thresholds are combined with the configured `min_impurity_decrease` by taking the maximum.
 - **Supervised models:** `fit_block`, `fit_row_major_f32`, `fit_quantized`; regression prediction (`predict_row_{f32,f64}`, `predict_block`, `predict_block_into`, `predict_row_major_f32`); classification prediction (`predict_proba_row_{f32,f64}_into`, `predict_proba_block`, `predict_proba_block_into`, `predict_proba_row_major_f32`, `predict_class_row_{f32,f64}`, `predict_class_block`, `predict_class_row_major_f32`).
 - **Isolation Forest:** `fit_block`, `fit_row_major_f32`; accessors `ensemble`, `subsample_size`, `normalization_c`, `threshold`; inference `mean_path_length_row_{f32,f64}`, `anomaly_score_row_{f32,f64}`, `anomaly_score_block_into`, `anomaly_score_block`, `anomaly_score_row_major_f32`, `predict_is_anomaly_{row_f32,row_f64,block,row_major_f32}`.
 - **Public helper math (`isolation`, `impurity`):**

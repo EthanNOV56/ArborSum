@@ -2363,7 +2363,7 @@ impl GbdtWorkspace {
 
         // 5b. Exact zero-allocation regularized leaf renewal for non-quadratic objectives (`L1`,
         //     `Quantile`, or custom objectives with `needs_leaf_renewal() == true`), respecting
-        //     `monotone_constraints`, `reg_alpha`, `reg_lambda`, `max_delta_step`, `path_smooth`,
+        //     `monotone_constraints`, `reg_alpha`, `max_delta_step`, `path_smooth`,
         //     and GOSS sample multipliers (Erratum E2).
         if self.needs_leaf_renewal {
             self.renew_terminal_leaves(objective, targets)?;
@@ -2399,12 +2399,33 @@ impl GbdtWorkspace {
         let reg = &self.effective_reg;
         let n_nodes = self.build_nodes.len();
 
+        let residual_units = match objective {
+            ObjectiveDispatch::Builtin(o) => o.renews_in_residual_units(),
+            ObjectiveDispatch::Custom(o) => o.renews_in_residual_units(),
+        };
+        // Build IDs are parent-first. A node's range still covers all of its
+        // descendants after partitioning. Renew internal nodes only where their
+        // residual quantile is needed for smoothing or a monotone separator.
         for b_id in 0..n_nodes {
-            if !self.build_nodes[b_id].is_leaf() {
-                continue;
-            }
             let b_node = self.build_nodes[b_id];
-            let parent_weight = if b_node.parent_build_id == LEAF_NODE_INDEX {
+            let sign = if residual_units && !b_node.is_leaf() {
+                self.monotone_sign(b_node.split_feature as usize)
+            } else {
+                0
+            };
+            if !b_node.is_leaf() {
+                if !residual_units {
+                    continue;
+                }
+                if sign == 0 && reg.path_smooth == 0.0 {
+                    self.build_nodes[b_node.left_child as usize].bounds = b_node.bounds;
+                    self.build_nodes[b_node.right_child as usize].bounds = b_node.bounds;
+                    continue;
+                }
+            }
+            let parent_weight = if b_node.parent_build_id == LEAF_NODE_INDEX
+                || (residual_units && reg.path_smooth == 0.0)
+            {
                 None
             } else {
                 Some(self.build_nodes[b_node.parent_build_id as usize].unshrunk_weight)
@@ -2425,6 +2446,13 @@ impl GbdtWorkspace {
                 &mut self.leaf_renewal_scratch,
             )?;
             self.build_nodes[b_id].unshrunk_weight = renewed;
+            if !b_node.is_leaf() {
+                // Separate the two subtrees at the parent residual quantile,
+                // preserving the inherited bounds for every descendant.
+                let (left, right) = b_node.bounds.propagate(sign, renewed, renewed)?;
+                self.build_nodes[b_node.left_child as usize].bounds = left;
+                self.build_nodes[b_node.right_child as usize].bounds = right;
+            }
         }
         Ok(())
     }

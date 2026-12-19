@@ -49,7 +49,9 @@ In column-wise mode, `GbdtWorkspace` profiles each `ExecutionGroup`'s scan cost 
 | `LambdaRank { k }` | $\sum_{y_i > y_j} \lambda_{ij} |\Delta \text{NDCG}_{ij}|$ | $\sum_{y_i > y_j} 2 \rho_{ij}(1 - \rho_{ij}) |\Delta \text{NDCG}_{ij}|$ | `Identity`; $G(y) = 2^y - 1$ ($y \le 30$), reusable `LambdaRankScratch` |
 
 ### Regularized Weighted Quantile / Median Leaf Renewal
-For `L1` ($\alpha = 0.5$) and `Quantile`, quadratic Newton steps are suboptimal. After growing tree structure, `solve_regularized_weighted_quantile_in_place` minimizes the exact regularized pinball objective over leaf residuals $r_i = y_i - f_i$ with weights $w_i$ (scaled by GOSS multipliers when active), L1/L2 penalties $(\alpha_{\text{reg}}, \lambda_{\text{reg}})$, `max_delta_step`, `path_smooth`, and propagated monotone bounds `[min_bound, max_bound]` in zero heap allocations.
+For L1 and Quantile, `reg_lambda` applies to the split-stage pseudo-Hessian. Renewal uses weighted residuals, GOSS multipliers where applicable, and the L1 penalty `reg_alpha`. It passes zero quadratic penalty to `solve_regularized_weighted_quantile_in_place` because a fixed quadratic coefficient would make the solution depend on the units of the response.
+
+Renewal visits parents before children. When smoothing or a monotone split requires a parent value, it computes the regularized residual median or quantile over the full node range using the same scratch buffer. For an increasing split this value bounds the left subtree from above and the right subtree from below. A decreasing split reverses those roles. Unconstrained splits propagate the inherited interval unchanged.
 
 ---
 

@@ -221,7 +221,8 @@ impl CpuTopology {
     /// - Rejects `Some(0)` and `Some(n)` where `n > MAX_POOL_THREADS` with
     ///   [`ArborError::InvalidConfig`].
     /// - Returns explicit `Some(n)` verbatim without clamping.
-    /// - Resolves `None` to [`Self::default_num_threads`].
+    /// - Caps [`Self::default_num_threads`] by a positive `RAYON_NUM_THREADS`
+    ///   for automatic sizing. Zero or an unset variable selects the topology default.
     pub fn resolve_num_threads(&self, config: &ParallelismConfig) -> Result<usize> {
         config.validate()?;
         match config.num_threads {
@@ -230,7 +231,24 @@ impl CpuTopology {
                 reason: format!("must be <= {MAX_POOL_THREADS}, got {n}"),
             }),
             Some(n) => Ok(n),
-            None => Ok(self.default_num_threads()),
+            None => {
+                let default = self.default_num_threads();
+                let Some(raw) = std::env::var_os("RAYON_NUM_THREADS") else {
+                    return Ok(default);
+                };
+                let limit = raw
+                    .to_str()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .ok_or_else(|| ArborError::InvalidConfig {
+                        field: "RAYON_NUM_THREADS",
+                        reason: "expected a non-negative integer thread count".to_owned(),
+                    })?;
+                Ok(if limit == 0 {
+                    default
+                } else {
+                    default.min(limit)
+                })
+            }
         }
     }
 }
@@ -499,7 +517,12 @@ mod tests {
             num_threads: None,
             mode: ParallelMode::Auto,
         };
-        assert_eq!(topo.resolve_num_threads(&auto_cfg), Ok(14));
+        let limit = std::env::var("RAYON_NUM_THREADS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(14);
+        assert_eq!(topo.resolve_num_threads(&auto_cfg), Ok(14.min(limit)));
 
         let explicit_16 = ParallelismConfig {
             num_threads: Some(16),

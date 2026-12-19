@@ -1043,17 +1043,16 @@ fn pack_row_col_key(row: usize, col: usize) -> u64 {
 /// `(row, col)` violation deterministically across `1..=N` threads with zero heap allocations.
 fn validate_row_major_no_inf<T: InferFloat>(
     view: RowMajorView<'_, T>,
-    pool: &ThreadPool,
+    pool: Option<&ThreadPool>,
     context: &'static str,
 ) -> Result<()> {
     let n_rows = view.n_rows();
     let n_cols = view.n_cols();
     let data = view.data();
 
-    let run_parallel =
-        pool.num_threads() > 1 && n_rows.saturating_mul(n_cols) >= PARALLEL_VALIDATE_CELLS;
-
-    if !run_parallel {
+    let Some(pool) = pool.filter(|p| {
+        p.num_threads() > 1 && n_rows.saturating_mul(n_cols) >= PARALLEL_VALIDATE_CELLS
+    }) else {
         for r in 0..n_rows {
             let row_slice = &data[r * n_cols..(r + 1) * n_cols];
             for (c, &raw) in row_slice.iter().enumerate() {
@@ -1067,7 +1066,7 @@ fn validate_row_major_no_inf<T: InferFloat>(
             }
         }
         return Ok(());
-    }
+    };
 
     let earliest = AtomicU64::new(u64::MAX);
     #[cfg(not(miri))]
@@ -1285,7 +1284,7 @@ type OutChunkSlot<'a> = Mutex<Option<(usize, &'a mut [f64])>>;
 /// of `out` (`out.len() == n_rows * stride`) with zero `unsafe` and zero heap allocations up to
 /// `MAX_STACK_WORKERS` active threads.
 fn parallel_for_each_row_out<F>(
-    pool: &ThreadPool,
+    pool: Option<&ThreadPool>,
     n_rows: usize,
     stride: usize,
     min_grain: usize,
@@ -1298,13 +1297,12 @@ fn parallel_for_each_row_out<F>(
     if n_rows == 0 {
         return;
     }
-    let grain = min_grain.max(1);
-    let max_parts = n_rows.div_ceil(grain);
-    let active_threads = pool.num_threads().min(max_parts);
-    if active_threads <= 1 {
+    let max_parts = n_rows.div_ceil(min_grain.max(1));
+    let Some(pool) = pool.filter(|p| p.num_threads() > 1 && max_parts > 1) else {
         f(0, out);
         return;
-    }
+    };
+    let active_threads = pool.num_threads().min(max_parts);
 
     let base_rows = n_rows / active_threads;
     let rem_rows = n_rows % active_threads;
@@ -2075,7 +2073,7 @@ impl TreeEnsemble {
         matrix: &M,
         raw_margin: bool,
         out: &mut [f64],
-        pool: &ThreadPool,
+        pool: Option<&ThreadPool>,
         context: &'static str,
     ) -> Result<()> {
         let n_rows = matrix.n_rows();
@@ -2226,7 +2224,7 @@ impl TreeEnsemble {
         let earliest_err_row = AtomicUsize::new(usize::MAX);
         let tile_error = OnceLock::new();
         parallel_for_each_row_out(
-            pool,
+            Some(pool),
             n_rows,
             num_outputs,
             min_grain,
@@ -2323,7 +2321,7 @@ impl TreeEnsemble {
         view: RowMajorView<'_, T>,
         raw_margin: bool,
         out: &mut [f64],
-        pool: &ThreadPool,
+        pool: Option<&ThreadPool>,
         context: &'static str,
     ) -> Result<()> {
         self.validate_batch_shapes(view.n_rows(), view.n_cols(), out.len(), context)?;
@@ -2355,10 +2353,10 @@ impl TreeEnsemble {
                 data,
                 n_rows: view.n_rows(),
             };
-            self.eval_validated_matrix_into(&src, raw_margin, out, pool, context)
+            self.eval_validated_matrix_into(&src, raw_margin, out, Some(pool), context)
         } else {
             let src = ColMajorStridedSource { view };
-            self.eval_validated_matrix_into(&src, raw_margin, out, pool, context)
+            self.eval_validated_matrix_into(&src, raw_margin, out, Some(pool), context)
         }
     }
 
@@ -2379,7 +2377,24 @@ impl TreeEnsemble {
             indices: view.indices(),
             values: view.values(),
         };
-        self.eval_validated_matrix_into(&src, raw_margin, out, pool, context)
+        self.eval_validated_matrix_into(&src, raw_margin, out, Some(pool), context)
+    }
+
+    /// Predicts a row-major `f32` batch on the calling thread without a pool
+    /// or heap allocation. Set `raw_margin` to skip the output transform.
+    pub fn predict_row_major_f32_seq_into(
+        &self,
+        view: RowMajorView<'_, f32>,
+        raw_margin: bool,
+        out: &mut [f64],
+    ) -> Result<()> {
+        self.predict_row_major_generic_into(
+            view,
+            raw_margin,
+            out,
+            None,
+            "TreeEnsemble::predict_row_major_f32_seq_into",
+        )
     }
 
     /// Zero-allocation, cache-tiled parallel batch inference over a [`RowMajorView`] of `f32`.
@@ -2398,8 +2413,25 @@ impl TreeEnsemble {
             view,
             raw_margin,
             out,
-            pool,
+            Some(pool),
             "TreeEnsemble::predict_row_major_f32_into",
+        )
+    }
+
+    /// Predicts a row-major `f64` batch on the calling thread without a pool
+    /// or heap allocation. Set `raw_margin` to skip the output transform.
+    pub fn predict_row_major_f64_seq_into(
+        &self,
+        view: RowMajorView<'_, f64>,
+        raw_margin: bool,
+        out: &mut [f64],
+    ) -> Result<()> {
+        self.predict_row_major_generic_into(
+            view,
+            raw_margin,
+            out,
+            None,
+            "TreeEnsemble::predict_row_major_f64_seq_into",
         )
     }
 
@@ -2419,7 +2451,7 @@ impl TreeEnsemble {
             view,
             raw_margin,
             out,
-            pool,
+            Some(pool),
             "TreeEnsemble::predict_row_major_f64_into",
         )
     }
@@ -2440,10 +2472,10 @@ impl TreeEnsemble {
         const CTX: &str = "TreeEnsemble::predict_block_into";
         match view {
             RowBlockView::RowMajorF32(v) => {
-                self.predict_row_major_generic_into(v, raw_margin, out, pool, CTX)
+                self.predict_row_major_generic_into(v, raw_margin, out, Some(pool), CTX)
             }
             RowBlockView::RowMajorF64(v) => {
-                self.predict_row_major_generic_into(v, raw_margin, out, pool, CTX)
+                self.predict_row_major_generic_into(v, raw_margin, out, Some(pool), CTX)
             }
             RowBlockView::ColMajorF32(v) => {
                 self.predict_col_major_generic_into(v, raw_margin, out, pool, CTX)
@@ -3824,7 +3856,13 @@ mod tests {
         };
         let mut empty_out: [f64; 0] = [];
         ens_id
-            .eval_validated_matrix_into(&empty_src, false, &mut empty_out, &pool1, "zero_rows")
+            .eval_validated_matrix_into(
+                &empty_src,
+                false,
+                &mut empty_out,
+                Some(&pool1),
+                "zero_rows",
+            )
             .unwrap();
         eval_tile_scalar_numerical(
             ens_id.trees(),
