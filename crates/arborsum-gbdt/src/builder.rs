@@ -992,10 +992,7 @@ impl GbdtWorkspace {
         for bundle in dataset.bundles() {
             let (slot_start, slot_len, base_lut) = bundle.build_group_rel_slot_lut(&layout)?;
             let masked_lut = if config.colsample_bytree < 1.0 {
-                let mut cloned = AlignedVec::<u32, 64>::try_with_capacity(base_lut.len())?;
-                cloned.try_resize(base_lut.len(), INACTIVE_BUNDLE_BIN_SLOT)?;
-                cloned.as_mut_slice().copy_from_slice(base_lut.as_slice());
-                cloned
+                base_lut.try_clone()?
             } else {
                 AlignedVec::new()
             };

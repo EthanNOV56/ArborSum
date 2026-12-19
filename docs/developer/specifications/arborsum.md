@@ -1,7 +1,7 @@
 # Specification: `arborsum` (L2 Facade)
 
-- **Crate:** `crates/arborsum` (`version = "0.1.0"`, `edition = "2024"`, `rust-version = "1.88"`)
-- **Dependencies:** `arborsum-core`, `arborsum-gbdt`, `arborsum-forest`, `arborsum-shap` (zero external dependencies)
+- **Crate:** `crates/arborsum` (`version = "0.1.1"`, `edition = "2024"`, `rust-version = "1.88"`)
+- **Dependencies:** `arborsum-core`, `arborsum-gbdt`, `arborsum-forest`, `arborsum-shap`
 - **Safety Policy:** `#![forbid(unsafe_code)]` (100% safe Rust)
 
 ---

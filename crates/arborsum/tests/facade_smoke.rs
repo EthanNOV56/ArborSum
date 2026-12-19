@@ -22,7 +22,7 @@ use arborsum::{
 
 #[test]
 fn facade_reexports_all_layers_cleanly() {
-    assert_eq!(VERSION, "0.1.0");
+    assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
 
     let cfg = BoostingConfig::default();
     assert!(validate_gbdt_config(&cfg).is_ok());

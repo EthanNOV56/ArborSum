@@ -4,6 +4,13 @@ All notable changes to **ArborSum** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-19
+
+### Changed
+
+- `arborsum-core` uses `linearspan-core` and `linearspan-blas` 0.1 for aligned buffers, matrix views, widening and tiled inference. Streaming quantization now samples strided column blocks directly.
+- TreeSHAP dot products and forest feature-importance updates use fused multiply-add. The reduction order can change low bits compared with 0.1.0. Tree traversal and per-row prediction order are unchanged.
+
 ## [0.1.0] - Initial Public Release
 
 First complete pure-Rust, CPU-first, zero-external-dependency release spanning all five publishable workspace crates (`arborsum-core`, `arborsum-gbdt`, `arborsum-forest`, `arborsum-shap`, `arborsum`) and the development benchmark/oracle harness (`arborsum-bench`).

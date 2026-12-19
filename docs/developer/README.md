@@ -12,7 +12,7 @@ This pillar documents ArborSum's internal system design, architectural trade-off
 
 ### Architecture Decision Records (ADRs)
 - [**ADR Index**](decisions/README.md)
-- [**ADR-001**](decisions/ADR-001-zero-dep-core-and-unsafe-isolation.md) — Zero-Dependency Core & Strict `unsafe` Isolation
+- [**ADR-001**](decisions/ADR-001-zero-dep-core-and-unsafe-isolation.md) — Pure-Rust Core & Strict `unsafe` Isolation
 - [**ADR-002**](decisions/ADR-002-deterministic-histogram-and-efb-architecture.md) — Deterministic Histogram Accumulation, Exclusive Feature Bundling & Row-Wise Cost Model
 - [**ADR-003**](decisions/ADR-003-zero-dep-interop-and-universal-tree-ir.md) — Zero-Dependency Model Interoperability & Universal Flat Tree IR
 

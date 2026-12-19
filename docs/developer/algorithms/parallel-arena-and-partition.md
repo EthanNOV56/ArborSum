@@ -31,7 +31,7 @@ Tree boosting executes thousands of microsecond-scale fork-join epochs per secon
 
 ## 3. 64-Byte Aligned Arenas (`AlignedVec` & `TrainingScratchArena`)
 
-- **`AlignedVec<T, ALIGN>` (default `ALIGN = 64`):** Allocates via `std::alloc::alloc` with compile-time checked power-of-two alignment, strict-provenance pointer arithmetic (verified under `-Zmiri-strict-provenance`), and panic-safe `Drop`. Zero-initialization is gated by the sealed `Zeroable` trait.
+- `AlignedVec<T, ALIGN>` delegates allocation, growth and destruction to `linearspan_core::AlignedVec`. ArborSum checks alignment at compile time (64 bytes by default), enforces its `isize::MAX` length limit even for zero-sized types and restricts zero-initialization to its sealed `Zeroable` types.
 - **`HistogramPool`:** Stores all leaf histogram slots in two contiguous 64-byte aligned buffers (`bins: AlignedVec<HistBin, 64>` and `counts: AlignedVec<u32, 64>`) with per-slot strides rounded to multiples of 16 bins (`256 B` for `HistBin`, `64 B` for `u32`). Safe disjoint mutable access (`get_two_slots_mut`, `get_three_slots_for_subtract`) validates distinct indices upfront before returning non-overlapping slices.
 - **`DoubleIndexBuf`:** Holds two 64-byte aligned `u32` arrays (`active` and `scratch`) of length `num_rows`. Leaf `NodeRange { start, len }` describes a contiguous subrange in `active`; partitioning scatters left and right children into `scratch[start..end]` and copies back or swaps without allocating.
 - **`OrderedGradBuf`:** Gathers `GradHess` sequentially for the active leaf's row indices (`ordered[i] = all_gh[active[start + i]]`), turning random memory gathers inside every feature's histogram kernel into a single linear pass amortized across all features.

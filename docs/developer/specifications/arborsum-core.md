@@ -1,8 +1,8 @@
 # Specification: `arborsum-core` (L0)
 
-- **Crate:** `crates/arborsum-core` (`version = "0.1.0"`, `edition = "2024"`, `rust-version = "1.88"`)
-- **Dependencies:** None (pure Rust `std`/`core`, zero external crates, zero C/C++ FFI)
-- **Safety Policy:** `#![deny(unsafe_code)]` at crate root; scoped `#[allow(unsafe_code)]` strictly limited to `arena/{aligned_vec,scratch,zeroable}.rs`, `parallel/pool.rs`, `partition/simd_x86.rs`, and `kernels/simd_x86.rs` (see [ADR-001](../decisions/ADR-001-zero-dep-core-and-unsafe-isolation.md)).
+- **Crate:** `crates/arborsum-core` (`version = "0.1.1"`, `edition = "2024"`, `rust-version = "1.88"`)
+- **Dependencies:** `linearspan-core` and `linearspan-blas` with runtime SIMD dispatch, no Rayon or native BLAS
+- **Safety Policy:** `#![deny(unsafe_code)]` at crate root; scoped `#[allow(unsafe_code)]` strictly limited to `arena/{scratch,zeroable}.rs`, `parallel/pool.rs`, `partition/simd_x86.rs`, and `kernels/simd_x86.rs` (see [ADR-001](../decisions/ADR-001-zero-dep-core-and-unsafe-isolation.md)).
 
 ---
 
@@ -45,7 +45,7 @@ Strict, non-clamping validated structures (`validate(&self) -> Result<()>`):
 
 ### `arena`
 - `Zeroable`: sealed marker trait for safe zero-byte initialization.
-- `AlignedVec<T, const ALIGN: usize = 64>`: strict-provenance aligned contiguous vector (`try_with_capacity`, `try_zeroed`, `try_reserve`, `try_push`, `zero_fill`, `try_clone`).
+- `AlignedVec<T, const ALIGN: usize = 64>`: checked wrapper around `linearspan_core::AlignedVec` (`try_with_capacity`, `try_zeroed`, `try_reserve`, `try_push`, `zero_fill`, `try_clone`).
 - `HistogramPool`: contiguous 64-byte aligned `HistBin` + `u32` count slots with checked disjoint mutable borrows (`get_two_slots_mut`, `get_three_slots_for_subtract`, `get_three_slots_and_counts_for_subtract`).
 - `DoubleIndexBuf`: ping-pong 64-byte aligned sample-index buffers (`active`, `scratch`, `swap`, `reset_identity`).
 - `OrderedGradBuf`: 64-byte aligned leaf gradient gather buffer.
@@ -63,7 +63,8 @@ Strict, non-clamping validated structures (`validate(&self) -> Result<()>`):
 - Two-pass streaming quantizer (`DEFAULT_STREAMING_BLOCK_ROWS = 16_384`): `StreamingRowBlockBuilder` (`push_pass1` → `finish_pass1`) → `StreamingQuantizer` (`push_pass2` → `finish() -> Result<(QuantizedDataset, BinMappers)>`).
 
 ### `dataset`
-- Zero-copy views: `FloatElement` (`f32`/`f64`), `RowMajorView`, `ColMajorView`, `CsrView` (relative `indptr[0]` base offset for `O(1)` slicing), `RowBlockView`.
+- `FloatElement` re-exports `linearspan_core::Float` for `f32` and `f64`. `RowMajorView` and `ColMajorView` borrow a `MatRef`. `CsrView` borrows `CsrStorage` with a relative `indptr[0]` base for constant-time slicing. All enforce nonempty dimensions within `u32` and preserve missing values.
+- `RowBlockView::copy_to_row_major_f64` fills a caller-provided packed buffer for interventional TreeSHAP. Dense column blocks use the same widening transpose as padded inference tiles. Omitted sparse entries become positive zero.
 - `FeatureColumn`: `Trivial`, `DenseU4` (nibble-packed, `1..=16` bins), `DenseU8` (`1..=256`), `DenseU16` (`1..=65_535`), `SparseU8`, `SparseU16`.
 - EFB (`dataset::efb`): `EfbSpec`, `FeatureBundle`, `BundledColumn`, `EfbBundleSet`, `encode_bundle_bin`, `decode_bundle_bin`, `build_efb_bundles` (`DEFAULT_MAX_BUNDLE_BINS = 65_535`, `INACTIVE_BUNDLE_BIN_SLOT = u32::MAX`).
 - `QuantizedDataset`: owns columns, optional EFB bundles, and `ExecutionGroup` schedule; convenience constructors `from_block`, `from_row_major_{f32,f64}`, `from_col_major_{f32,f64}`, `from_csr_{f32,f64}`; constructs `LeafHistLayout` and `RowMajorMultiValBin`.

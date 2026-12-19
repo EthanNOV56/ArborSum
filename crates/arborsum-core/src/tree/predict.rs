@@ -17,7 +17,7 @@
 #![deny(unsafe_code)]
 
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use crate::binning::canonicalize_f64;
 use crate::dataset::{ColMajorView, CsrView, FloatElement, RowBlockView, RowMajorView};
@@ -1842,92 +1842,6 @@ fn eval_tile_categorical<M: MatrixRows>(
     }
 }
 
-/// Computes an L1d-conflict-free row stride for the stack [`ColMajorView`] transpose tile.
-///
-/// Multiples of 8 (`>= 8`) are padded by `+1` `f64` element (`64 -> 65` = `520 B`) so consecutive
-/// rows spread uniformly across L1d sets without 4K store-forwarding aliasing.
-#[inline(always)]
-const fn col_major_tile_stride(n_cols: usize) -> usize {
-    if n_cols >= 8 && (n_cols & 7) == 0 {
-        n_cols + 1
-    } else {
-        n_cols
-    }
-}
-
-/// Transposes `tile_rows` rows (`row_start .. row_start + tile_rows`) and all `n_cols` columns
-/// from `view` into `tile_rm` (row stride `row_stride >= n_cols`) in 4-column blocks so each
-/// input column is read sequentially and each output row receives contiguous 32-byte writes.
-#[inline]
-fn transpose_col_major_tile<T: InferFloat>(
-    view: ColMajorView<'_, T>,
-    row_start: usize,
-    tile_rows: usize,
-    row_stride: usize,
-    tile_rm: &mut [f64],
-) {
-    let n_cols = view.n_cols();
-    let row_end = row_start + tile_rows;
-    debug_assert!(n_cols <= COL_MAJOR_TILE_MAX_COLS);
-    debug_assert!(row_stride >= n_cols);
-    debug_assert!(tile_rows * row_stride <= tile_rm.len());
-
-    let out_rows = &mut tile_rm[..tile_rows * row_stride];
-
-    if let Some(data) = view.contiguous_data() {
-        let total_rows = view.n_rows();
-        let mut c = 0usize;
-        while c + 4 <= n_cols {
-            let s0 = &data[c * total_rows + row_start..c * total_rows + row_end];
-            let s1 = &data[(c + 1) * total_rows + row_start..(c + 1) * total_rows + row_end];
-            let s2 = &data[(c + 2) * total_rows + row_start..(c + 2) * total_rows + row_end];
-            let s3 = &data[(c + 3) * total_rows + row_start..(c + 3) * total_rows + row_end];
-            for (lr, row_dst) in out_rows.chunks_exact_mut(row_stride).enumerate() {
-                let dst = &mut row_dst[c..c + 4];
-                dst[0] = s0[lr].to_f64();
-                dst[1] = s1[lr].to_f64();
-                dst[2] = s2[lr].to_f64();
-                dst[3] = s3[lr].to_f64();
-            }
-            c += 4;
-        }
-        while c < n_cols {
-            let s = &data[c * total_rows + row_start..c * total_rows + row_end];
-            for (lr, row_dst) in out_rows.chunks_exact_mut(row_stride).enumerate() {
-                row_dst[c] = s[lr].to_f64();
-            }
-            c += 1;
-        }
-    } else {
-        let mut c = 0usize;
-        while c + 4 <= n_cols {
-            if let (Ok(s0), Ok(s1), Ok(s2), Ok(s3)) = (
-                view.col_slice(c, row_start..row_end),
-                view.col_slice(c + 1, row_start..row_end),
-                view.col_slice(c + 2, row_start..row_end),
-                view.col_slice(c + 3, row_start..row_end),
-            ) {
-                for (lr, row_dst) in out_rows.chunks_exact_mut(row_stride).enumerate() {
-                    let dst = &mut row_dst[c..c + 4];
-                    dst[0] = s0[lr].to_f64();
-                    dst[1] = s1[lr].to_f64();
-                    dst[2] = s2[lr].to_f64();
-                    dst[3] = s3[lr].to_f64();
-                }
-            }
-            c += 4;
-        }
-        while c < n_cols {
-            if let Ok(s) = view.col_slice(c, row_start..row_end) {
-                for (lr, row_dst) in out_rows.chunks_exact_mut(row_stride).enumerate() {
-                    row_dst[c] = s[lr].to_f64();
-                }
-            }
-            c += 1;
-        }
-    }
-}
-
 /// Computes the minimum parallel row grain balancing thread wake overhead and work distribution.
 #[inline]
 fn infer_min_grain(n_rows: usize, n_trees: usize) -> usize {
@@ -2151,23 +2065,8 @@ impl TreeEnsemble {
                 actual: n_cols,
             });
         }
-        let expected_out =
-            n_rows
-                .checked_mul(self.num_outputs())
-                .ok_or_else(|| ArborError::InvalidData {
-                    context,
-                    reason: format!(
-                        "n_rows ({n_rows}) * num_outputs ({}) overflows usize",
-                        self.num_outputs()
-                    ),
-                })?;
-        if out_len != expected_out {
-            return Err(ArborError::ShapeMismatch {
-                context,
-                expected: expected_out,
-                actual: out_len,
-            });
-        }
+        linearspan_core::check_slice_shape(out_len, n_rows, self.num_outputs())
+            .map_err(|e| ArborError::matrix(context, e))?;
         Ok(())
     }
 
@@ -2317,98 +2216,15 @@ impl TreeEnsemble {
         let post_transform = self.post_transform();
         let min_grain = infer_min_grain(n_rows, trees.len());
 
-        let row_stride = col_major_tile_stride(n_cols);
+        let row_stride = linearspan_blas::l1d_tile_row_stride(n_cols);
         let max_rows_in_buf = (COL_MAJOR_TILE_BUF_LEN / row_stride)
             .clamp(COL_MAJOR_TILE_ROWS, COL_MAJOR_TILE_MAX_ROWS);
         // Round down to a multiple of 8 so full tiles consist of clean 8-row octads.
         let tile_rows_cap = (max_rows_in_buf & !7).max(COL_MAJOR_TILE_ROWS);
 
-        if !self.has_categorical_splits() && !self.has_extended_routing() {
-            if num_outputs == 1 {
-                let base_score = base_scores[0];
-                parallel_for_each_row_out(pool, n_rows, 1, min_grain, out, |chunk_start, chunk| {
-                    let mut tile_rm = [0.0_f64; COL_MAJOR_TILE_BUF_LEN];
-                    let mut scratch = ArrayTreeScratch::new();
-                    let mut tile_off = 0usize;
-                    while tile_off < chunk.len() {
-                        let tile_len = (chunk.len() - tile_off).min(tile_rows_cap);
-                        if !trees.is_empty() {
-                            transpose_col_major_tile(
-                                view,
-                                chunk_start + tile_off,
-                                tile_len,
-                                row_stride,
-                                &mut tile_rm,
-                            );
-                        }
-                        let tile_src = RowMajorSource {
-                            data: &tile_rm[..tile_len * row_stride],
-                            n_rows: tile_len,
-                            n_cols: row_stride,
-                        };
-                        let tile_out = &mut chunk[tile_off..tile_off + tile_len];
-                        eval_tile_scalar_numerical(
-                            trees,
-                            base_score,
-                            post_transform,
-                            raw_margin,
-                            &tile_src,
-                            0,
-                            tile_out,
-                            &mut scratch,
-                        );
-                        tile_off += tile_len;
-                    }
-                });
-            } else {
-                parallel_for_each_row_out(
-                    pool,
-                    n_rows,
-                    num_outputs,
-                    min_grain,
-                    out,
-                    |chunk_start, chunk| {
-                        let mut tile_rm = [0.0_f64; COL_MAJOR_TILE_BUF_LEN];
-                        let mut scratch = ArrayTreeScratch::new();
-                        let chunk_rows = chunk.len() / num_outputs;
-                        let mut tile_off = 0usize;
-                        while tile_off < chunk_rows {
-                            let tile_len = (chunk_rows - tile_off).min(tile_rows_cap);
-                            if !trees.is_empty() {
-                                transpose_col_major_tile(
-                                    view,
-                                    chunk_start + tile_off,
-                                    tile_len,
-                                    row_stride,
-                                    &mut tile_rm,
-                                );
-                            }
-                            let tile_src = RowMajorSource {
-                                data: &tile_rm[..tile_len * row_stride],
-                                n_rows: tile_len,
-                                n_cols: row_stride,
-                            };
-                            let tile_out = &mut chunk
-                                [tile_off * num_outputs..(tile_off + tile_len) * num_outputs];
-                            eval_tile_multi_numerical(
-                                trees,
-                                base_scores,
-                                post_transform,
-                                raw_margin,
-                                &tile_src,
-                                0,
-                                tile_out,
-                                &mut scratch,
-                            );
-                            tile_off += tile_len;
-                        }
-                    },
-                );
-            }
-            return Ok(());
-        }
-
+        let general = self.has_categorical_splits() || self.has_extended_routing();
         let earliest_err_row = AtomicUsize::new(usize::MAX);
+        let tile_error = OnceLock::new();
         parallel_for_each_row_out(
             pool,
             n_rows,
@@ -2419,21 +2235,18 @@ impl TreeEnsemble {
                 let mut tile_rm = [0.0_f64; COL_MAJOR_TILE_BUF_LEN];
                 let mut scratch = ArrayTreeScratch::new();
                 let chunk_rows = chunk.len() / num_outputs;
-                let mut tile_off = 0usize;
-                while tile_off < chunk_rows {
+                for tile_off in (0..chunk_rows).step_by(tile_rows_cap) {
                     let global_start = chunk_start + tile_off;
-                    if global_start >= earliest_err_row.load(Ordering::Relaxed) {
+                    if general && global_start >= earliest_err_row.load(Ordering::Relaxed) {
                         break;
                     }
                     let tile_len = (chunk_rows - tile_off).min(tile_rows_cap);
-                    if !trees.is_empty() {
-                        transpose_col_major_tile(
-                            view,
-                            global_start,
-                            tile_len,
-                            row_stride,
-                            &mut tile_rm,
-                        );
+                    if !trees.is_empty()
+                        && let Err(error) =
+                            view.copy_rows_to_f64(global_start, tile_len, row_stride, &mut tile_rm)
+                    {
+                        tile_error.get_or_init(|| error);
+                        break;
                     }
                     let tile_src = RowMajorSource {
                         data: &tile_rm[..tile_len * row_stride],
@@ -2442,22 +2255,48 @@ impl TreeEnsemble {
                     };
                     let tile_out =
                         &mut chunk[tile_off * num_outputs..(tile_off + tile_len) * num_outputs];
-                    eval_tile_categorical(
-                        trees,
-                        base_scores,
-                        post_transform,
-                        raw_margin,
-                        &tile_src,
-                        0,
-                        global_start,
-                        tile_out,
-                        &earliest_err_row,
-                        &mut scratch,
-                    );
-                    tile_off += tile_len;
+                    if general {
+                        eval_tile_categorical(
+                            trees,
+                            base_scores,
+                            post_transform,
+                            raw_margin,
+                            &tile_src,
+                            0,
+                            global_start,
+                            tile_out,
+                            &earliest_err_row,
+                            &mut scratch,
+                        );
+                    } else if num_outputs == 1 {
+                        eval_tile_scalar_numerical(
+                            trees,
+                            base_scores[0],
+                            post_transform,
+                            raw_margin,
+                            &tile_src,
+                            0,
+                            tile_out,
+                            &mut scratch,
+                        );
+                    } else {
+                        eval_tile_multi_numerical(
+                            trees,
+                            base_scores,
+                            post_transform,
+                            raw_margin,
+                            &tile_src,
+                            0,
+                            tile_out,
+                            &mut scratch,
+                        );
+                    }
                 }
             },
         );
+        if let Some(error) = tile_error.into_inner() {
+            return Err(error);
+        }
 
         let failed_row = earliest_err_row.load(Ordering::Relaxed);
         if failed_row != usize::MAX {

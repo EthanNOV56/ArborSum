@@ -1,6 +1,6 @@
 # ArborSum Documentation
 
-Welcome to the living documentation for **ArborSum** (`v0.1.0`) — a pure-Rust, CPU-first, zero-external-dependency suite for histogram GBDT, CART/Random Forest/ExtraTrees/Isolation Forest ensembles, exact TreeSHAP interpretability, high-throughput CPU inference, and LightGBM/XGBoost model interoperability.
+Welcome to the living documentation for **ArborSum** (`v0.1.1`) — a pure-Rust, CPU-first suite for histogram GBDT, CART/Random Forest/ExtraTrees/Isolation Forest ensembles, exact TreeSHAP interpretability, high-throughput CPU inference, and LightGBM/XGBoost model interoperability.
 
 The documentation is structured into **three pillars**, each serving a distinct audience and engineering purpose:
 
@@ -42,7 +42,7 @@ Architectural invariants, Architecture Decision Records (ADRs), per-crate API sp
   - [Verification & Differential Oracle Architecture](developer/architecture/verification-and-oracles.md)
 - **Architecture Decision Records (ADRs):**
   - [ADR Index](developer/decisions/README.md)
-  - [ADR-001: Zero-Dependency Core & Strict `unsafe` Isolation](developer/decisions/ADR-001-zero-dep-core-and-unsafe-isolation.md)
+  - [ADR-001: Pure-Rust Core & Strict `unsafe` Isolation](developer/decisions/ADR-001-zero-dep-core-and-unsafe-isolation.md)
   - [ADR-002: Deterministic Histogram Accumulation, EFB & Cost-Model Switching](developer/decisions/ADR-002-deterministic-histogram-and-efb-architecture.md)
   - [ADR-003: Zero-Dependency Model Interoperability & Universal Flat Tree IR](developer/decisions/ADR-003-zero-dep-interop-and-universal-tree-ir.md)
 - **Crate Specifications:**

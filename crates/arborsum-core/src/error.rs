@@ -46,6 +46,30 @@ pub enum ArborError {
     },
 }
 
+impl ArborError {
+    /// Translate storage and tile failures at the operation that received the input.
+    #[cold]
+    pub(crate) fn matrix(context: &'static str, error: linearspan_core::Error) -> Self {
+        match error {
+            linearspan_core::Error::DimensionMismatch {
+                expected, actual, ..
+            } => Self::ShapeMismatch {
+                context,
+                expected,
+                actual,
+            },
+            linearspan_core::Error::InvalidInput { detail } => Self::InvalidData {
+                context,
+                reason: detail,
+            },
+            other => Self::InvalidData {
+                context,
+                reason: other.to_string(),
+            },
+        }
+    }
+}
+
 impl fmt::Display for ArborError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

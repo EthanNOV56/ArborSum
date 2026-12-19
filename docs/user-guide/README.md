@@ -1,6 +1,6 @@
 # ArborSum User Guide
 
-This guide walks through common production workflows in **ArborSum** (`v0.1.0`): selecting crates, feeding dense/sparse/streaming tabular data, training GBDT and forest ensembles, running zero-allocation CPU inference, computing exact TreeSHAP explanations, and exchanging models with LightGBM and XGBoost.
+This guide walks through common production workflows in **ArborSum** (`v0.1.1`): selecting crates, feeding dense/sparse/streaming tabular data, training GBDT and forest ensembles, running zero-allocation CPU inference, computing exact TreeSHAP explanations, and exchanging models with LightGBM and XGBoost.
 
 ---
 
@@ -10,20 +10,20 @@ Add the L2 facade crate `arborsum` for access to every algorithm and codec under
 
 ```toml
 [dependencies]
-arborsum = "0.1.0"
+arborsum = "0.1.1"
 ```
 
 Or depend selectively on individual L0/L1 crates to keep compile times minimal:
 
 | Need | Dependency | Notes |
 | --- | --- | --- |
-| Inference & `.arbor`/JSON/LightGBM/XGBoost codecs only | `arborsum-core = "0.1.0"` | Zero external dependencies |
-| Histogram GBDT training & inference | `arborsum-gbdt = "0.1.0"` | `#![forbid(unsafe_code)]`, depends only on `arborsum-core` |
-| CART, Random Forest, ExtraTrees, Isolation Forest | `arborsum-forest = "0.1.0"` | `#![forbid(unsafe_code)]`, depends only on `arborsum-core` |
-| Exact TreeSHAP over any `TreeEnsemble` | `arborsum-shap = "0.1.0"` | `#![forbid(unsafe_code)]`, depends only on `arborsum-core` |
-| Full suite under one facade | `arborsum = "0.1.0"` | Re-exports `core`, `io`, `gbdt`, `forest`, `shap` |
+| Inference & `.arbor`/JSON/LightGBM/XGBoost codecs only | `arborsum-core = "0.1.1"` | Pure Rust with LinearSpan |
+| Histogram GBDT training & inference | `arborsum-gbdt = "0.1.1"` | `#![forbid(unsafe_code)]`, depends only on `arborsum-core` |
+| CART, Random Forest, ExtraTrees, Isolation Forest | `arborsum-forest = "0.1.1"` | `#![forbid(unsafe_code)]`, depends only on `arborsum-core` |
+| Exact TreeSHAP over any `TreeEnsemble` | `arborsum-shap = "0.1.1"` | `#![forbid(unsafe_code)]`, depends only on `arborsum-core` |
+| Full suite under one facade | `arborsum = "0.1.1"` | Re-exports `core`, `io`, `gbdt`, `forest`, `shap` |
 
-Every publishable crate targets **Rust 2024**, **MSRV 1.88**, and has **zero external crates** and **zero C/C++ FFI**.
+Every publishable crate targets **Rust 2024** and **MSRV 1.88**. Cargo resolves `linearspan-core` and `linearspan-blas` through `arborsum-core`. You need no native BLAS installation or C/C++ toolchain.
 
 ---
 

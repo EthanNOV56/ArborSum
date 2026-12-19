@@ -5,12 +5,15 @@
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 
+use linearspan_core::{MatRef, check_slice_shape};
+
 use crate::binning::mapper::{
     BinMapper, BinMappers, CategoricalSampleStats, GlobalCatCoverage, NumericalSampleStats,
     validate_categorical_training_value, validate_feature_kind,
 };
 use crate::binning::math::canonicalize_f64;
 use crate::config::BinningConfig;
+use crate::dataset::{CsrView, FloatElement};
 use crate::error::{ArborError, Result};
 use crate::parallel::ThreadPool;
 use crate::rng::Xoshiro256PlusPlus;
@@ -35,25 +38,6 @@ const PARALLEL_CELL_THRESHOLD: usize = 8_192;
 /// interpreter.
 #[cfg(miri)]
 const PARALLEL_CELL_THRESHOLD: usize = 64;
-
-/// Private sealed trait abstracting lossless widening of `f32` and `f64` block slices.
-trait SampleFloat: Copy + Sync {
-    fn to_f64(self) -> f64;
-}
-
-impl SampleFloat for f32 {
-    #[inline]
-    fn to_f64(self) -> f64 {
-        f64::from(self)
-    }
-}
-
-impl SampleFloat for f64 {
-    #[inline]
-    fn to_f64(self) -> f64 {
-        self
-    }
-}
 
 type IndexedError = (usize, usize, ArborError);
 
@@ -731,7 +715,7 @@ impl ReservoirSampler {
         }
     }
 
-    fn push_row_major<T: SampleFloat>(
+    fn push_row_major<T: FloatElement>(
         &mut self,
         data: &[T],
         n_rows: usize,
@@ -740,19 +724,8 @@ impl ReservoirSampler {
     ) -> Result<()> {
         const CTX: &str = "ReservoirSampler::push_row_major";
         self.validate_block_dims(n_rows, n_cols, CTX)?;
-        let expected_len = n_rows
-            .checked_mul(n_cols)
-            .ok_or_else(|| ArborError::InvalidData {
-                context: CTX,
-                reason: "row-major matrix dimensions overflow usize".to_string(),
-            })?;
-        if data.len() != expected_len {
-            return Err(ArborError::ShapeMismatch {
-                context: CTX,
-                expected: expected_len,
-                actual: data.len(),
-            });
-        }
+        let expected_len = check_slice_shape(data.len(), n_rows, n_cols)
+            .map_err(|e| ArborError::matrix(CTX, e))?;
 
         let prev_total = self.total_rows;
         let run_parallel = pool.num_threads() > 1 && expected_len >= PARALLEL_CELL_THRESHOLD;
@@ -894,7 +867,7 @@ impl ReservoirSampler {
         Ok(())
     }
 
-    fn push_col_major_contiguous<T: SampleFloat>(
+    fn push_col_major_contiguous<T: FloatElement>(
         &mut self,
         data: &[T],
         n_rows: usize,
@@ -903,23 +876,12 @@ impl ReservoirSampler {
     ) -> Result<()> {
         const CTX: &str = "ReservoirSampler::push_col_major";
         self.validate_block_dims(n_rows, n_cols, CTX)?;
-        let expected_len = n_rows
-            .checked_mul(n_cols)
-            .ok_or_else(|| ArborError::InvalidData {
-                context: CTX,
-                reason: "column-major matrix dimensions overflow usize".to_string(),
-            })?;
-        if data.len() != expected_len {
-            return Err(ArborError::ShapeMismatch {
-                context: CTX,
-                expected: expected_len,
-                actual: data.len(),
-            });
-        }
-        self.push_col_major_strided(data, n_rows, n_cols, n_rows, 0, pool)
+        let view = MatRef::from_col_major_slice(data, n_rows, n_cols)
+            .map_err(|e| ArborError::matrix(CTX, e))?;
+        self.push_col_major_view(view, pool)
     }
 
-    fn push_col_major_strided<T: SampleFloat>(
+    fn push_col_major_strided<T: FloatElement>(
         &mut self,
         data: &[T],
         n_rows: usize,
@@ -957,13 +919,29 @@ impl ReservoirSampler {
                 actual: data.len(),
             });
         }
-        let logical_cells = n_rows
-            .checked_mul(n_cols)
-            .ok_or_else(|| ArborError::InvalidData {
-                context: CTX,
-                reason: "column-major matrix dimensions overflow usize".to_string(),
-            })?;
+        // The raw strided API requires full columns, including trailing padding.
+        let view = MatRef::from_col_major_slice(&data[..min_len], col_stride, n_cols)
+            .and_then(|matrix| matrix.subrows(row_offset, n_rows))
+            .map_err(|e| ArborError::matrix(CTX, e))?;
+        self.push_col_major_view(view, pool)
+    }
 
+    pub(super) fn push_col_major_view<T: FloatElement>(
+        &mut self,
+        view: MatRef<'_, T>,
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        const CTX: &str = "ReservoirSampler::push_col_major";
+        let (n_rows, n_cols) = view.shape();
+        self.validate_block_dims(n_rows, n_cols, CTX)?;
+        let (data, col_stride) =
+            view.try_strided_col_major()
+                .ok_or_else(|| ArborError::InvalidData {
+                    context: CTX,
+                    reason: "expected contiguous, non-overlapping columns".to_string(),
+                })?;
+        // MatRef starts at the first logical row and omits the trailing gap.
+        let logical_cells = n_rows * n_cols;
         let prev_total = self.total_rows;
         let run_parallel =
             pool.num_threads() > 1 && n_cols > 1 && logical_cells >= PARALLEL_CELL_THRESHOLD;
@@ -972,7 +950,7 @@ impl ReservoirSampler {
             // Validate recording lexicographically earliest `(local_row, col)` error.
             let mut earliest: Option<IndexedError> = None;
             for (c, &kind) in self.feature_kinds.iter().enumerate() {
-                let col_start = c * col_stride + row_offset;
+                let col_start = c * col_stride;
                 let col_slice = &data[col_start..col_start + n_rows];
                 let row_limit = earliest.as_ref().map_or(n_rows, |&(br, _, _)| br + 1);
                 for (r, &raw) in col_slice.iter().enumerate().take(row_limit) {
@@ -986,7 +964,7 @@ impl ReservoirSampler {
                 return Err(err);
             }
             for c in 0..n_cols {
-                let col_start = c * col_stride + row_offset;
+                let col_start = c * col_stride;
                 let col_slice = &data[col_start..col_start + n_rows];
                 let kind = self.feature_kinds[c];
                 for &raw in col_slice {
@@ -1015,7 +993,7 @@ impl ReservoirSampler {
             parallel_for_each_mut_chunk(pool, &mut col_stats, |start_c, chunk| {
                 for (off, stats) in chunk.iter_mut().enumerate() {
                     let c = start_c + off;
-                    let col_start = c * col_stride + row_offset;
+                    let col_start = c * col_stride;
                     let col_slice = &data[col_start..col_start + n_rows];
                     let kind = feature_kinds[c];
                     for (r, &raw) in col_slice.iter().enumerate() {
@@ -1062,7 +1040,7 @@ impl ReservoirSampler {
                     let fill_cols = |start_c: usize, col_chunk: &mut [Vec<f64>]| {
                         for (off, col_buf) in col_chunk.iter_mut().enumerate() {
                             let c = start_c + off;
-                            let col_start = c * col_stride + row_offset;
+                            let col_start = c * col_stride;
                             let col_slice = &data[col_start..col_start + n_rows];
                             for &(slot, local_row) in &hits {
                                 col_buf[slot] = canonicalize_f64(col_slice[local_row].to_f64());
@@ -1087,9 +1065,7 @@ impl ReservoirSampler {
                             let dst = &mut slot_chunk[slot - base_slot];
                             dst.clear();
                             for c in 0..n_cols {
-                                let v = canonicalize_f64(
-                                    data[c * col_stride + row_offset + local_row].to_f64(),
-                                );
+                                let v = canonicalize_f64(data[c * col_stride + local_row].to_f64());
                                 if v.is_nan() || v != 0.0 {
                                     dst.push((c as u32, v));
                                 }
@@ -1109,7 +1085,7 @@ impl ReservoirSampler {
         Ok(())
     }
 
-    fn push_csr<T: SampleFloat>(
+    fn push_csr<T: FloatElement>(
         &mut self,
         n_rows: usize,
         n_cols: usize,
@@ -1120,42 +1096,36 @@ impl ReservoirSampler {
     ) -> Result<()> {
         const CTX: &str = "ReservoirSampler::push_csr";
         self.validate_block_dims(n_rows, n_cols, CTX)?;
-        if indptr.len() != n_rows + 1 {
-            return Err(ArborError::ShapeMismatch {
-                context: CTX,
-                expected: n_rows + 1,
-                actual: indptr.len(),
-            });
-        }
-        if indices.len() != values.len() {
-            return Err(ArborError::ShapeMismatch {
-                context: CTX,
-                expected: values.len(),
-                actual: indices.len(),
-            });
-        }
-        let base = indptr[0];
-        for r in 0..n_rows {
-            if indptr[r] > indptr[r + 1] {
-                return Err(ArborError::InvalidData {
-                    context: CTX,
-                    reason: format!(
-                        "CSR indptr not monotonic at row {r}: {} > {}",
-                        indptr[r],
-                        indptr[r + 1]
-                    ),
-                });
-            }
-        }
-        let total_nnz = indptr[n_rows] - base;
-        if total_nnz != values.len() {
-            return Err(ArborError::ShapeMismatch {
-                context: CTX,
-                expected: total_nnz,
-                actual: values.len(),
-            });
-        }
+        let view =
+            CsrView::try_new(n_rows, n_cols, indptr, indices, values).map_err(
+                |error| match error {
+                    ArborError::ShapeMismatch {
+                        expected, actual, ..
+                    } => ArborError::ShapeMismatch {
+                        context: CTX,
+                        expected,
+                        actual,
+                    },
+                    ArborError::InvalidData { reason, .. } => ArborError::InvalidData {
+                        context: CTX,
+                        reason,
+                    },
+                    other => other,
+                },
+            )?;
+        self.push_csr_view(view, pool)
+    }
 
+    pub(super) fn push_csr_view<T: FloatElement>(
+        &mut self,
+        view: CsrView<'_, T>,
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        const CTX: &str = "ReservoirSampler::push_csr";
+        let (n_rows, n_cols) = (view.n_rows(), view.n_cols());
+        self.validate_block_dims(n_rows, n_cols, CTX)?;
+        let (indptr, indices, values) = (view.indptr(), view.indices(), view.values());
+        let base = view.base_offset();
         let prev_total = self.total_rows;
         let run_parallel = pool.num_threads() > 1 && values.len() >= PARALLEL_CELL_THRESHOLD;
 
@@ -1166,28 +1136,8 @@ impl ReservoirSampler {
                 let start = indptr[r] - base;
                 let end = indptr[r + 1] - base;
                 let global_row = prev_total + r;
-                let mut prev_col: Option<u32> = None;
                 for k in start..end {
                     let col = indices[k];
-                    if (col as usize) >= n_cols {
-                        return Err(ArborError::InvalidData {
-                            context: CTX,
-                            reason: format!(
-                                "CSR column index {col} out of bounds for n_cols={n_cols} at row {global_row}"
-                            ),
-                        });
-                    }
-                    if let Some(prev) = prev_col
-                        && col <= prev
-                    {
-                        return Err(ArborError::InvalidData {
-                            context: CTX,
-                            reason: format!(
-                                "CSR column indices must be strictly increasing at row {global_row}: {prev} then {col}"
-                            ),
-                        });
-                    }
-                    prev_col = Some(col);
                     validate_cell(
                         values[k].to_f64(),
                         self.feature_kinds[col as usize],
@@ -1236,39 +1186,8 @@ impl ReservoirSampler {
                         let start = indptr[r] - base;
                         let end = indptr[r + 1] - base;
                         let global_row = prev_total + r;
-                        let mut prev_col: Option<u32> = None;
                         for k in start..end {
-                            let col = indices[k];
-                            if (col as usize) >= n_cols {
-                                stats.first_err = Some((
-                                    r,
-                                    col as usize,
-                                    ArborError::InvalidData {
-                                        context: CTX,
-                                        reason: format!(
-                                            "CSR column index {col} out of bounds for n_cols={n_cols} at row {global_row}"
-                                        ),
-                                    },
-                                ));
-                                break 'rows;
-                            }
-                            if let Some(prev) = prev_col
-                                && col <= prev
-                            {
-                                stats.first_err = Some((
-                                    r,
-                                    col as usize,
-                                    ArborError::InvalidData {
-                                        context: CTX,
-                                        reason: format!(
-                                            "CSR column indices must be strictly increasing at row {global_row}: {prev} then {col}"
-                                        ),
-                                    },
-                                ));
-                                break 'rows;
-                            }
-                            prev_col = Some(col);
-                            let c = col as usize;
+                            let c = indices[k] as usize;
                             let val = values[k].to_f64();
                             if let Err(err) = validate_cell(val, feature_kinds[c], CTX, global_row)
                             {

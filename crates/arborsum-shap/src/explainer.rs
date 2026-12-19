@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use arborsum_core::{
-    ArborError, ColMajorView, CsrView, ParallelismConfig, PerThreadScratch, Result, RowBlockView,
+    ArborError, ColMajorView, ParallelismConfig, PerThreadScratch, Result, RowBlockView,
     RowMajorView, ThreadPool, TreeEnsemble,
 };
 
@@ -1382,7 +1382,7 @@ impl InterventionalTreeShapExplainer {
 
         // Materialize contiguous row-major `f64` background cache for fast O(1) inner-loop access.
         let mut background_f64 = vec![0.0_f64; total_cells];
-        materialize_row_major_f64(background, &mut background_f64);
+        background.copy_to_row_major_f64(&mut background_f64)?;
 
         // Compute exact expected raw predictions `phi_{0, k} = base_scores[k] + (1/M) sum_m sum_t f_t(z^m)`
         // in strict ascending `(t, m)` order for `0`-ULP determinism across thread counts.
@@ -1823,60 +1823,6 @@ impl InterventionalTreeShapExplainer {
             }
         }
         Ok(())
-    }
-}
-
-/// Copies any validated [`RowBlockView`] into a contiguous row-major `f64` buffer (`n_rows * n_cols`).
-fn materialize_row_major_f64(view: RowBlockView<'_>, dst: &mut [f64]) {
-    let n_rows = view.n_rows();
-    let n_cols = view.n_cols();
-    debug_assert_eq!(dst.len(), n_rows * n_cols);
-    match view {
-        RowBlockView::RowMajorF32(v) => {
-            for (d, &s) in dst.iter_mut().zip(v.data()) {
-                *d = f64::from(s);
-            }
-        }
-        RowBlockView::RowMajorF64(v) => {
-            dst.copy_from_slice(v.data());
-        }
-        RowBlockView::ColMajorF32(v) => {
-            for (c, col) in v.cols_iter().enumerate() {
-                for (r, &val) in col.iter().enumerate() {
-                    dst[r * n_cols + c] = f64::from(val);
-                }
-            }
-        }
-        RowBlockView::ColMajorF64(v) => {
-            for (c, col) in v.cols_iter().enumerate() {
-                for (r, &val) in col.iter().enumerate() {
-                    dst[r * n_cols + c] = val;
-                }
-            }
-        }
-        RowBlockView::CsrF32(v) => {
-            materialize_csr_f64(v, dst);
-        }
-        RowBlockView::CsrF64(v) => {
-            materialize_csr_f64(v, dst);
-        }
-    }
-}
-
-fn materialize_csr_f64<T: ShapFloat>(view: CsrView<'_, T>, dst: &mut [f64]) {
-    let n_rows = view.n_rows();
-    let n_cols = view.n_cols();
-    let base = view.base_offset();
-    let indptr = view.indptr();
-    let indices = view.indices();
-    let values = view.values();
-    for r in 0..n_rows {
-        let start = indptr[r] - base;
-        let end = indptr[r + 1] - base;
-        let row_dst = &mut dst[r * n_cols..(r + 1) * n_cols];
-        for (&col, &val) in indices[start..end].iter().zip(&values[start..end]) {
-            row_dst[col as usize] = val.to_f64();
-        }
     }
 }
 

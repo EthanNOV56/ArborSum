@@ -3,11 +3,11 @@
 #![deny(unsafe_code)]
 
 use core::fmt;
-use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut, Index, IndexMut};
-use core::ptr::NonNull;
 use core::slice::SliceIndex;
 use std::alloc::{self, Layout};
+
+use linearspan_core::AlignedVec as Storage;
 
 use crate::arena::zeroable::Zeroable;
 use crate::error::{ArborError, Result};
@@ -15,46 +15,13 @@ use crate::error::{ArborError, Result};
 /// Maximum logical element count enforced for both sized and zero-sized element types.
 const MAX_LEN: usize = isize::MAX as usize;
 
-/// RAII deallocation guard used in [`AlignedVec::drop`] so backing memory is still
-/// released if an element's `Drop::drop` panics.
-struct DeallocGuard {
-    ptr: NonNull<u8>,
-    layout: Layout,
-}
-
-impl Drop for DeallocGuard {
-    #[allow(unsafe_code)]
-    fn drop(&mut self) {
-        // SAFETY: `self.ptr` and `self.layout` identify an active non-zero-sized global
-        // allocation owned by `AlignedVec`, and `DeallocGuard` runs once after all
-        // element drops have executed (even while unwinding).
-        unsafe {
-            alloc::dealloc(self.ptr.as_ptr(), self.layout);
-        }
-    }
-}
-
 /// Contiguous growable array whose backing storage is guaranteed to be aligned to `ALIGN`
 /// bytes (default: 64-byte L1/L2 cache line).
 ///
 /// `ALIGN` must be a power of two satisfying `align_of::<T>() <= ALIGN <= 2^29`, enforced
 /// at compile time by every constructor.
-pub struct AlignedVec<T, const ALIGN: usize = 64> {
-    ptr: NonNull<T>,
-    len: usize,
-    cap: usize,
-    _marker: PhantomData<T>,
-}
-
-// SAFETY: `AlignedVec<T, ALIGN>` exclusively owns its heap allocation and all initialized
-// elements of type `T`, so moving it across threads is sound whenever `T: Send`.
-#[allow(unsafe_code)]
-unsafe impl<T: Send, const ALIGN: usize> Send for AlignedVec<T, ALIGN> {}
-
-// SAFETY: Shared references `&AlignedVec<T, ALIGN>` expose only shared `&[T]` access with
-// no interior mutability, so sharing across threads is sound whenever `T: Sync`.
-#[allow(unsafe_code)]
-unsafe impl<T: Sync, const ALIGN: usize> Sync for AlignedVec<T, ALIGN> {}
+#[repr(transparent)]
+pub struct AlignedVec<T, const ALIGN: usize = 64>(Storage<T, ALIGN>);
 
 impl<T, const ALIGN: usize> AlignedVec<T, ALIGN> {
     #[inline]
@@ -75,319 +42,138 @@ impl<T, const ALIGN: usize> AlignedVec<T, ALIGN> {
         }
     }
 
-    #[inline]
-    const fn dangling() -> NonNull<T> {
-        Self::assert_valid_align();
-        let ptr = core::ptr::without_provenance_mut::<T>(ALIGN);
-        match NonNull::new(ptr) {
-            Some(nn) => nn,
-            None => unreachable!(),
+    // LinearSpan represents both an impossible layout and a failed allocation
+    // as AllocationFailed. Keep those failures distinct in the ArborSum API.
+    #[cold]
+    fn allocation_error(error: linearspan_core::Error) -> ArborError {
+        if let linearspan_core::Error::AllocationFailed { bytes, align } = error
+            && Layout::from_size_align(bytes, align).is_err()
+        {
+            return ArborError::InvalidConfig {
+                field: "capacity",
+                reason: error.to_string(),
+            };
+        }
+        ArborError::InvalidData {
+            context: "AlignedVec",
+            reason: error.to_string(),
         }
     }
 
     #[inline]
-    fn checked_layout(cap: usize) -> Result<Layout> {
+    fn check_capacity(len: usize) -> Result<()> {
         Self::assert_valid_align();
-        let bytes = cap.checked_mul(core::mem::size_of::<T>()).ok_or_else(|| {
-            ArborError::InvalidConfig {
+        // The upstream ZST capacity is usize::MAX. ArborSum indexes through isize::MAX.
+        if len > MAX_LEN {
+            return Err(ArborError::InvalidConfig {
                 field: "capacity",
-                reason: format!("capacity {cap} overflows byte length"),
-            }
-        })?;
-        Layout::from_size_align(bytes, ALIGN).map_err(|_| ArborError::InvalidConfig {
-            field: "capacity",
-            reason: format!(
-                "allocation of {bytes} bytes with alignment {ALIGN} exceeds layout limit"
-            ),
-        })
+                reason: format!("capacity {len} exceeds isize::MAX"),
+            });
+        }
+        Ok(())
     }
 
-    #[inline]
-    #[allow(unsafe_code)]
-    fn current_layout_unchecked(cap: usize) -> Layout {
-        let bytes = cap * core::mem::size_of::<T>();
-        // SAFETY: `cap` was previously validated by `Self::checked_layout` for this
-        // non-ZST `T` and `ALIGN`, so `bytes` did not overflow and `(bytes, ALIGN)`
-        // satisfies all `Layout::from_size_align` invariants.
-        unsafe { Layout::from_size_align_unchecked(bytes, ALIGN) }
-    }
-
-    #[allow(unsafe_code)]
-    fn alloc_raw(layout: Layout) -> Result<NonNull<T>> {
-        // SAFETY: Callers guarantee `layout.size() > 0` and `layout` was constructed via
-        // `Self::checked_layout`.
-        let raw = unsafe { alloc::alloc(layout) };
-        NonNull::new(raw.cast::<T>()).ok_or_else(|| ArborError::InvalidData {
-            context: "AlignedVec",
-            reason: "memory allocation failed".to_string(),
-        })
-    }
-
-    #[allow(unsafe_code)]
-    fn alloc_zeroed_raw(layout: Layout) -> Result<NonNull<T>> {
-        // SAFETY: Callers guarantee `layout.size() > 0` and `layout` was constructed via
-        // `Self::checked_layout`.
-        let raw = unsafe { alloc::alloc_zeroed(layout) };
-        NonNull::new(raw.cast::<T>()).ok_or_else(|| ArborError::InvalidData {
-            context: "AlignedVec",
-            reason: "memory allocation failed".to_string(),
-        })
-    }
-
-    #[allow(unsafe_code)]
-    fn realloc_raw(ptr: NonNull<T>, old_layout: Layout, new_layout: Layout) -> Result<NonNull<T>> {
-        let old_ptr = ptr.as_ptr().cast::<u8>();
-        let new_size = new_layout.size();
-        // SAFETY: `old_ptr` was allocated from the global allocator with `old_layout`
-        // (sharing alignment `ALIGN` with `new_layout`), and `new_size > 0` satisfies
-        // `Layout`'s `isize::MAX` rounding invariant.
-        let raw = unsafe { alloc::realloc(old_ptr, old_layout, new_size) };
-        NonNull::new(raw.cast::<T>()).ok_or_else(|| ArborError::InvalidData {
-            context: "AlignedVec",
-            reason: "memory allocation failed".to_string(),
-        })
-    }
-
-    /// Creates an empty `AlignedVec` without allocating heap memory.
-    ///
-    /// Its base pointer is still guaranteed to be aligned to `ALIGN` bytes.
+    /// Creates an empty aligned vector without allocating heap memory.
     #[inline]
     pub const fn new() -> Self {
         Self::assert_valid_align();
-        let cap = if core::mem::size_of::<T>() == 0 {
-            MAX_LEN
-        } else {
-            0
-        };
-        Self {
-            ptr: Self::dangling(),
-            len: 0,
-            cap,
-            _marker: PhantomData,
-        }
+        Self(Storage::new())
     }
 
-    /// Creates an empty `AlignedVec` with pre-allocated capacity for at least `capacity` elements.
-    ///
-    /// Returns [`ArborError::InvalidConfig`] if `capacity` overflows layout limits or
-    /// [`ArborError::InvalidData`] if allocation fails.
+    /// Creates an empty aligned vector with room for at least `capacity` elements.
     pub fn try_with_capacity(capacity: usize) -> Result<Self> {
-        Self::assert_valid_align();
-        if core::mem::size_of::<T>() == 0 {
-            if capacity > MAX_LEN {
-                return Err(ArborError::InvalidConfig {
-                    field: "capacity",
-                    reason: format!("ZST capacity {capacity} exceeds isize::MAX ({MAX_LEN})"),
-                });
-            }
-            return Ok(Self::new());
-        }
-        if capacity == 0 {
-            return Ok(Self::new());
-        }
-        let layout = Self::checked_layout(capacity)?;
-        let ptr = Self::alloc_raw(layout)?;
-        Ok(Self {
-            ptr,
-            len: 0,
-            cap: capacity,
-            _marker: PhantomData,
-        })
+        Self::check_capacity(capacity)?;
+        Storage::try_with_capacity(capacity)
+            .map(Self)
+            .map_err(Self::allocation_error)
     }
 
-    /// Allocates an `AlignedVec` of length `len` initialized to all-zero bytes.
-    ///
-    /// Uses the allocator's zeroed allocation path directly without an extra initialization pass.
+    /// Allocates `len` zeroed elements directly through the allocator.
     pub fn try_zeroed(len: usize) -> Result<Self>
     where
         T: Zeroable,
     {
-        Self::assert_valid_align();
-        if core::mem::size_of::<T>() == 0 {
-            if len > MAX_LEN {
-                return Err(ArborError::InvalidConfig {
-                    field: "capacity",
-                    reason: format!("ZST length {len} exceeds isize::MAX ({MAX_LEN})"),
-                });
-            }
-            return Ok(Self {
-                ptr: Self::dangling(),
-                len,
-                cap: MAX_LEN,
-                _marker: PhantomData,
-            });
-        }
-        if len == 0 {
-            return Ok(Self::new());
-        }
-        let layout = Self::checked_layout(len)?;
-        let ptr = Self::alloc_zeroed_raw(layout)?;
-        Ok(Self {
-            ptr,
-            len,
-            cap: len,
-            _marker: PhantomData,
-        })
+        Self::check_capacity(len)?;
+        Storage::try_zeroed(len)
+            .map(Self)
+            .map_err(Self::allocation_error)
     }
 
     /// Returns the number of initialized elements in the vector.
     #[inline]
     pub fn len(&self) -> usize {
-        self.len
+        self.0.len()
     }
 
     /// Returns `true` if the vector contains no elements.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.0.is_empty()
     }
 
     /// Returns the number of elements the vector can hold without reallocating.
     #[inline]
     pub fn capacity(&self) -> usize {
-        self.cap
+        self.0.capacity().min(MAX_LEN)
     }
 
     /// Returns a raw pointer to the vector's buffer (always aligned to `ALIGN` bytes).
     #[inline]
     pub fn as_ptr(&self) -> *const T {
-        self.ptr.as_ptr()
+        self.0.as_ptr()
     }
 
     /// Returns a mutable raw pointer to the vector's buffer (always aligned to `ALIGN` bytes).
     #[inline]
     pub fn as_mut_ptr(&mut self) -> *mut T {
-        self.ptr.as_ptr()
+        self.0.as_mut_ptr()
     }
 
     /// Returns a shared slice over all initialized elements.
     #[inline]
-    #[allow(unsafe_code)]
     pub fn as_slice(&self) -> &[T] {
-        // SAFETY: `self.ptr` is non-null and aligned to `ALIGN >= align_of::<T>()`;
-        // `self.len` elements are initialized within a single allocation (or dangling
-        // when `self.len == 0` or `size_of::<T>() == 0`), and `self.len * size_of::<T>() <= isize::MAX`.
-        unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+        self.0.as_slice()
     }
 
     /// Returns a mutable slice over all initialized elements.
     #[inline]
-    #[allow(unsafe_code)]
     pub fn as_mut_slice(&mut self) -> &mut [T] {
-        // SAFETY: `self.ptr` is non-null, aligned to `ALIGN >= align_of::<T>()`, and
-        // exclusively borrowed by `&mut self`; `self.len` elements are initialized within
-        // a single allocation (or dangling when `self.len == 0` or `size_of::<T>() == 0`),
-        // and `self.len * size_of::<T>() <= isize::MAX`.
-        unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+        self.0.as_mut_slice()
     }
 
-    /// Ensures capacity for at least `additional` more elements beyond `self.len()`.
-    ///
-    /// Preserves `self` intact if layout computation overflows or allocation fails.
+    /// Reserves room for `additional` elements, preserving the vector on failure.
     pub fn try_reserve(&mut self, additional: usize) -> Result<()> {
-        let required =
-            self.len
-                .checked_add(additional)
-                .ok_or_else(|| ArborError::InvalidConfig {
-                    field: "capacity",
-                    reason: format!(
-                        "reserving {additional} elements beyond length {} overflows usize",
-                        self.len
-                    ),
-                })?;
-
-        if core::mem::size_of::<T>() == 0 {
-            if required > MAX_LEN {
-                return Err(ArborError::InvalidConfig {
-                    field: "capacity",
-                    reason: format!("ZST capacity {required} exceeds isize::MAX ({MAX_LEN})"),
-                });
-            }
-            return Ok(());
-        }
-
-        if required <= self.cap {
-            return Ok(());
-        }
-
-        let candidate_cap = self.cap.saturating_mul(2).max(required);
-        let (new_cap, new_layout) = match Self::checked_layout(candidate_cap) {
-            Ok(layout) => (candidate_cap, layout),
-            Err(_) => (required, Self::checked_layout(required)?),
-        };
-
-        let new_ptr = if self.cap == 0 {
-            Self::alloc_raw(new_layout)?
-        } else {
-            let old_layout = Self::current_layout_unchecked(self.cap);
-            Self::realloc_raw(self.ptr, old_layout, new_layout)?
-        };
-
-        self.ptr = new_ptr;
-        self.cap = new_cap;
-        Ok(())
+        Self::check_capacity(self.len().saturating_add(additional))?;
+        self.0
+            .try_reserve(additional)
+            .map_err(Self::allocation_error)
     }
 
-    /// Appends an element to the back of the vector, growing aligned storage if needed.
+    /// Appends an element, growing aligned storage if needed.
     #[inline]
-    #[allow(unsafe_code)]
     pub fn try_push(&mut self, value: T) -> Result<()> {
-        if self.len == self.cap {
-            self.try_reserve(1)?;
+        if core::mem::size_of::<T>() == 0 {
+            Self::check_capacity(self.len() + 1)?;
         }
-        let idx = self.len;
-        // SAFETY: `idx < self.cap` is guaranteed after `try_reserve(1)`, so `add(idx)`
-        // stays within the allocated object (or is a zero-byte ZST offset).
-        let dst = unsafe { self.ptr.as_ptr().add(idx) };
-        // SAFETY: `dst` is aligned to `ALIGN >= align_of::<T>()` and points to an
-        // uninitialized writable element slot within `self.cap`.
-        unsafe { dst.write(value) };
-        self.len = idx + 1;
-        Ok(())
+        self.0.try_push(value).map_err(Self::allocation_error)
     }
 
-    /// Removes the last element from the vector and returns it, or `None` if empty.
+    /// Removes and returns the last element, retaining capacity.
     #[inline]
-    #[allow(unsafe_code)]
     pub fn pop(&mut self) -> Option<T> {
-        if self.len == 0 {
-            return None;
-        }
-        let new_len = self.len - 1;
-        self.len = new_len;
-        // SAFETY: `new_len < old_len <= self.cap`, so `add(new_len)` is in bounds of the
-        // active allocation (or a zero-byte ZST offset).
-        let src = unsafe { self.ptr.as_ptr().add(new_len) };
-        // SAFETY: Slot `new_len` held an initialized `T` and `self.len` has already been
-        // decremented so ownership moves out cleanly without double-drop.
-        Some(unsafe { src.read() })
+        self.0.pop()
     }
 
-    /// Shortens the vector to `new_len` elements, dropping the truncated tail in-place.
-    ///
-    /// Has no effect if `new_len >= self.len()`. Retains allocated capacity for reuse.
-    #[allow(unsafe_code)]
+    /// Drops elements beyond `new_len`, retaining capacity.
+    #[inline]
     pub fn truncate(&mut self, new_len: usize) {
-        if new_len >= self.len {
-            return;
-        }
-        let remaining = self.len - new_len;
-        // Decrement `self.len` before dropping so a panicking `T::drop` cannot cause
-        // double-drops when `self` is later dropped.
-        self.len = new_len;
-        // SAFETY: `new_len < old_len <= self.cap`, so `add(new_len)` is in bounds of the
-        // active allocation (or a zero-byte ZST offset).
-        let tail_ptr = unsafe { self.ptr.as_ptr().add(new_len) };
-        let tail_slice = core::ptr::slice_from_raw_parts_mut(tail_ptr, remaining);
-        // SAFETY: `tail_slice` covers `remaining` exclusively owned, initialized elements
-        // detached from `self.len`; `drop_in_place` drops all of them cleanly.
-        unsafe { core::ptr::drop_in_place(tail_slice) };
+        self.0.truncate(new_len);
     }
 
-    /// Drops all initialized elements while keeping the allocated buffer for zero-alloc reuse.
+    /// Drops all initialized elements while keeping the allocated buffer for reuse.
     #[inline]
     pub fn clear(&mut self) {
-        self.truncate(0);
+        self.0.clear();
     }
 
     /// Resizes the vector in-place to `new_len`, invoking `f` for each newly appended element.
@@ -398,13 +184,13 @@ impl<T, const ALIGN: usize> AlignedVec<T, ALIGN> {
     where
         F: FnMut() -> T,
     {
-        if new_len <= self.len {
+        if new_len <= self.len() {
             self.truncate(new_len);
             return Ok(());
         }
-        let additional = new_len - self.len;
+        let additional = new_len - self.len();
         self.try_reserve(additional)?;
-        while self.len < new_len {
+        while self.len() < new_len {
             let value = f();
             self.try_push(value)?;
         }
@@ -426,75 +212,35 @@ impl<T, const ALIGN: usize> AlignedVec<T, ALIGN> {
     where
         T: Clone,
     {
-        if new_len <= self.len {
+        if new_len <= self.len() {
             self.truncate(new_len);
             return Ok(());
         }
-        let additional = new_len - self.len;
+        let additional = new_len - self.len();
         self.try_reserve(additional)?;
         let clone_until = new_len - 1;
-        while self.len < clone_until {
+        while self.len() < clone_until {
             let cloned = value.clone();
             self.try_push(cloned)?;
         }
         self.try_push(value)
     }
 
-    /// Overwrites all `self.len()` initialized elements with all-zero bytes in-place without
-    /// reallocating.
+    /// Clears the initialized elements in place without reallocating.
     #[inline]
-    #[allow(unsafe_code)]
     pub fn zero_fill(&mut self)
     where
         T: Zeroable,
     {
-        if core::mem::size_of::<T>() > 0 && self.len > 0 {
-            // SAFETY: `self.ptr` points to a live allocation of at least `self.len`
-            // elements, `&mut self` grants exclusive access, and `T: Zeroable` guarantees
-            // all-zero bytes represent a valid `T` with no drop glue.
-            unsafe {
-                core::ptr::write_bytes(self.ptr.as_ptr(), 0, self.len);
-            }
-        }
+        self.0.zero_fill();
     }
 
-    /// Fallibly clones the vector into a fresh `ALIGN`-byte aligned allocation.
+    /// Fallibly clones the initialized elements into a new aligned buffer.
     pub fn try_clone(&self) -> Result<Self>
     where
         T: Clone,
     {
-        let mut out = Self::try_with_capacity(self.len)?;
-        for elem in self.as_slice() {
-            out.try_push(elem.clone())?;
-        }
-        Ok(out)
-    }
-}
-
-impl<T, const ALIGN: usize> Drop for AlignedVec<T, ALIGN> {
-    #[allow(unsafe_code)]
-    fn drop(&mut self) {
-        let _guard = if core::mem::size_of::<T>() > 0 && self.cap > 0 {
-            let layout = Self::current_layout_unchecked(self.cap);
-            Some(DeallocGuard {
-                ptr: self.ptr.cast::<u8>(),
-                layout,
-            })
-        } else {
-            None
-        };
-
-        let len = self.len;
-        self.len = 0;
-        if len > 0 {
-            let slice_ptr = core::ptr::slice_from_raw_parts_mut(self.ptr.as_ptr(), len);
-            // SAFETY: `slice_ptr` covers the `len` exclusively owned initialized elements.
-            // `_guard` was constructed earlier in this frame so backing memory is released
-            // only after `drop_in_place` completes (even if an element destructor panics).
-            unsafe {
-                core::ptr::drop_in_place(slice_ptr);
-            }
-        }
+        self.0.try_clone().map(Self).map_err(Self::allocation_error)
     }
 }
 
@@ -570,7 +316,8 @@ impl<T: Clone, const ALIGN: usize> Clone for AlignedVec<T, ALIGN> {
     fn clone(&self) -> Self {
         match self.try_clone() {
             Ok(cloned) => cloned,
-            Err(_) => match Self::checked_layout(self.len) {
+            Err(_) => match Layout::from_size_align(core::mem::size_of_val(self.as_slice()), ALIGN)
+            {
                 Ok(layout) => alloc::handle_alloc_error(layout),
                 Err(_) => unreachable!("live AlignedVec length always has a valid layout"),
             },

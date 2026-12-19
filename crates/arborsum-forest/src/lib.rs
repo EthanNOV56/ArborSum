@@ -1,6 +1,6 @@
 //! Decision tree and forest ensemble algorithms for ArborSum.
 //!
-//! `arborsum-forest` is a 100% safe-Rust (`#![forbid(unsafe_code)]`), zero-external-dependency L1
+//! `arborsum-forest` is a 100% safe-Rust (`#![forbid(unsafe_code)]`) L1
 //! crate built strictly atop `arborsum-core`. It implements four production tree-ensemble families
 //! that emit native [`arborsum_core::TreeEnsemble`] models compatible with `.arbor` v1 / JSON /
 //! LightGBM / XGBoost codecs and TreeSHAP explainers:

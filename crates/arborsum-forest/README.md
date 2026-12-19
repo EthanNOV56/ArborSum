@@ -1,6 +1,6 @@
 # `arborsum-forest`
 
-Pure-Rust, `#![forbid(unsafe_code)]`, zero-external-dependency decision tree and forest ensembles built on [`arborsum-core`](../arborsum-core/README.md).
+Pure-Rust, `#![forbid(unsafe_code)]` decision tree and forest ensembles built on [`arborsum-core`](../arborsum-core/README.md).
 
 All fitted models emit native `arborsum_core::TreeEnsemble` containers, unlocking zero-allocation tiled CPU inference, `.arbor`/JSON/LightGBM/XGBoost codecs, and exact [`arborsum-shap`](../arborsum-shap/README.md) explanations automatically.
 

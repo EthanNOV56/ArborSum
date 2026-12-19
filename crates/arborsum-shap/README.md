@@ -1,6 +1,6 @@
 # `arborsum-shap`
 
-Pure-Rust, `#![forbid(unsafe_code)]`, zero-external-dependency exact TreeSHAP interpretability over any [`arborsum_core::TreeEnsemble`](../arborsum-core/README.md).
+Pure-Rust, `#![forbid(unsafe_code)]` exact TreeSHAP interpretability over any [`arborsum_core::TreeEnsemble`](../arborsum-core/README.md).
 
 Because `arborsum-shap` targets the universal `TreeEnsemble` IR directly, it seamlessly explains ArborSum GBDT models, CART / Random Forest / ExtraTrees / Isolation Forest models, `.arbor`/JSON serialized ensembles, and imported LightGBM `.txt` / XGBoost `.json` models (including numerical, categorical bitset, strict-`<`, zero-as-missing, and right-bitset splits).
 

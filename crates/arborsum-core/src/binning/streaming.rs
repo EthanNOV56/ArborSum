@@ -20,7 +20,7 @@
 
 use std::sync::Mutex;
 
-use crate::binning::mapper::{BinMapper, BinMappers, validate_categorical_training_value};
+use crate::binning::mapper::{BinMapper, BinMappers};
 use crate::binning::reservoir::ReservoirSampler;
 use crate::config::{BinningConfig, DeterminismConfig};
 use crate::dataset::{
@@ -46,15 +46,6 @@ const PARALLEL_CELL_THRESHOLD: usize = 8_192;
 /// Reduced parallel threshold under Miri so multi-thread streaming paths execute quickly.
 #[cfg(miri)]
 const PARALLEL_CELL_THRESHOLD: usize = 64;
-
-/// Maximum element count packed per temporary contiguous sub-chunk when Pass 1 receives a
-/// strided (row-sliced) [`ColMajorView`] (`<= 4 MiB` for `f32`, `<= 8 MiB` for `f64`).
-#[cfg(not(miri))]
-const MAX_STRIDED_PACK_CELLS: usize = 1_048_576;
-
-/// Reduced strided packing sub-chunk cap under Miri to exercise multi-chunk packing quickly.
-#[cfg(miri)]
-const MAX_STRIDED_PACK_CELLS: usize = 256;
 
 /// Maximum row count processed per CSR Pass-2 transpose chunk to keep temporary CSC buffers bounded.
 #[cfg(not(miri))]
@@ -113,145 +104,6 @@ where
             }
         }
     });
-}
-
-/// Private helper trait dispatching contiguous packed column-major buffers into [`ReservoirSampler`].
-trait StreamFloat: FloatElement {
-    fn push_contiguous_col_major(
-        sampler: &mut ReservoirSampler,
-        data: &[Self],
-        n_rows: usize,
-        n_cols: usize,
-        pool: &ThreadPool,
-    ) -> Result<()>;
-}
-
-impl StreamFloat for f32 {
-    #[inline]
-    fn push_contiguous_col_major(
-        sampler: &mut ReservoirSampler,
-        data: &[Self],
-        n_rows: usize,
-        n_cols: usize,
-        pool: &ThreadPool,
-    ) -> Result<()> {
-        sampler.push_col_major_f32(data, n_rows, n_cols, pool)
-    }
-}
-
-impl StreamFloat for f64 {
-    #[inline]
-    fn push_contiguous_col_major(
-        sampler: &mut ReservoirSampler,
-        data: &[Self],
-        n_rows: usize,
-        n_cols: usize,
-        pool: &ThreadPool,
-    ) -> Result<()> {
-        sampler.push_col_major_f64(data, n_rows, n_cols, pool)
-    }
-}
-
-#[inline]
-fn validate_pass1_cell(
-    val: f64,
-    kind: FeatureKind,
-    context: &'static str,
-    global_row: usize,
-) -> Result<()> {
-    match kind {
-        FeatureKind::Numerical => {
-            if val.is_infinite() {
-                return Err(ArborError::InvalidFloat {
-                    context,
-                    index: global_row,
-                    value: val,
-                });
-            }
-            Ok(())
-        }
-        FeatureKind::Categorical { cardinality } => {
-            let _ = validate_categorical_training_value(val, cardinality, context, global_row)?;
-            Ok(())
-        }
-    }
-}
-
-fn push_strided_col_major_pass1<T: StreamFloat>(
-    sampler: &mut ReservoirSampler,
-    view: ColMajorView<'_, T>,
-    pool: &ThreadPool,
-) -> Result<()> {
-    const CTX: &str = "StreamingRowBlockBuilder::push_pass1";
-    let n_rows = view.n_rows();
-    let n_cols = view.n_cols();
-    let prev_total = sampler.total_rows();
-    let feature_kinds = sampler.feature_kinds();
-
-    // Read-only upfront validation ensures strong error atomicity before mutating `sampler`.
-    let run_parallel = pool.num_threads() > 1
-        && n_cols > 1
-        && n_rows.saturating_mul(n_cols) >= PARALLEL_CELL_THRESHOLD;
-
-    if !run_parallel {
-        let mut earliest: Option<IndexedError> = None;
-        for (c, &kind) in feature_kinds.iter().enumerate() {
-            let col_slice = view.col(c)?;
-            let row_limit = earliest.as_ref().map_or(n_rows, |&(br, _, _)| br + 1);
-            for (r, &raw) in col_slice.iter().enumerate().take(row_limit) {
-                if let Err(err) = validate_pass1_cell(raw.to_f64(), kind, CTX, prev_total + r) {
-                    merge_earliest_error(&mut earliest, Some((r, c, err)));
-                    break;
-                }
-            }
-        }
-        if let Some((_, _, err)) = earliest {
-            return Err(err);
-        }
-    } else {
-        let mut col_errs: Vec<Option<IndexedError>> = (0..n_cols).map(|_| None).collect();
-        parallel_for_each_mut_chunk(pool, &mut col_errs, |start_c, chunk| {
-            for (off, err_slot) in chunk.iter_mut().enumerate() {
-                let c = start_c + off;
-                let kind = feature_kinds[c];
-                if let Ok(col_slice) = view.col(c) {
-                    for (r, &raw) in col_slice.iter().enumerate() {
-                        if let Err(err) =
-                            validate_pass1_cell(raw.to_f64(), kind, CTX, prev_total + r)
-                        {
-                            *err_slot = Some((r, c, err));
-                            break;
-                        }
-                    }
-                }
-            }
-        });
-        let mut earliest: Option<IndexedError> = None;
-        for err_slot in &mut col_errs {
-            merge_earliest_error(&mut earliest, err_slot.take());
-        }
-        if let Some((_, _, err)) = earliest {
-            return Err(err);
-        }
-    }
-
-    // Stream into the reservoir in bounded-memory contiguous column-major sub-chunks.
-    // Exact chunk-size invariance of `ReservoirSampler` preserves bit-identical outputs.
-    let chunk_rows = (MAX_STRIDED_PACK_CELLS / n_cols).max(1).min(n_rows);
-    let mut packed: Vec<T> = Vec::with_capacity(chunk_rows * n_cols);
-    let mut start = 0usize;
-    while start < n_rows {
-        let len = (n_rows - start).min(chunk_rows);
-        packed.clear();
-        for c in 0..n_cols {
-            let col_slice = view.col_slice(c, start..start + len)?;
-            packed.extend_from_slice(col_slice);
-        }
-        T::push_contiguous_col_major(sampler, &packed, len, n_cols, pool)?;
-        start += len;
-    }
-
-    Ok(())
 }
 
 #[inline]
@@ -384,38 +236,10 @@ impl StreamingRowBlockBuilder {
                 self.sampler
                     .push_row_major_f64(v.data(), v.n_rows(), v.n_cols(), pool)
             }
-            RowBlockView::ColMajorF32(v) => {
-                if let Some(data) = v.contiguous_data() {
-                    self.sampler
-                        .push_col_major_f32(data, v.n_rows(), v.n_cols(), pool)
-                } else {
-                    push_strided_col_major_pass1(&mut self.sampler, v, pool)
-                }
-            }
-            RowBlockView::ColMajorF64(v) => {
-                if let Some(data) = v.contiguous_data() {
-                    self.sampler
-                        .push_col_major_f64(data, v.n_rows(), v.n_cols(), pool)
-                } else {
-                    push_strided_col_major_pass1(&mut self.sampler, v, pool)
-                }
-            }
-            RowBlockView::CsrF32(v) => self.sampler.push_csr_f32(
-                v.n_rows(),
-                v.n_cols(),
-                v.indptr(),
-                v.indices(),
-                v.values(),
-                pool,
-            ),
-            RowBlockView::CsrF64(v) => self.sampler.push_csr_f64(
-                v.n_rows(),
-                v.n_cols(),
-                v.indptr(),
-                v.indices(),
-                v.values(),
-                pool,
-            ),
+            RowBlockView::ColMajorF32(v) => self.sampler.push_col_major_view(v.matrix(), pool),
+            RowBlockView::ColMajorF64(v) => self.sampler.push_col_major_view(v.matrix(), pool),
+            RowBlockView::CsrF32(v) => self.sampler.push_csr_view(v, pool),
+            RowBlockView::CsrF64(v) => self.sampler.push_csr_view(v, pool),
         }
     }
 

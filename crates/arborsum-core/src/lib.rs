@@ -1,6 +1,6 @@
 //! Core L0 primitives for ArborSum.
 //!
-//! `arborsum-core` provides zero-dependency foundational types shared across all
+//! `arborsum-core` provides LinearSpan-backed storage and numeric primitives shared across all
 //! ArborSum algorithm crates:
 //!
 //! - [`arena`]: 64-byte aligned buffers and zero-allocation training scratch workspaces.

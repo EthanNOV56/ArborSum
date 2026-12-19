@@ -19,6 +19,7 @@
 
 use std::sync::Mutex;
 
+use arborsum_core::kernels::{axpy, scal};
 use arborsum_core::{
     AlignedVec, ArborError, BinMapperKind, BinMappers, BundledColumn, CacheLineAligned,
     DataPartition, DeterminismConfig, DoubleIndexBuf, ExecutionGroup, FeatureBundle, FeatureColumn,
@@ -1466,20 +1467,14 @@ pub(crate) fn fit_forest_quantized(
         let tree_sum: f64 = slot.tree_mdi.iter().sum();
         if tree_sum > 0.0 {
             non_stump_trees += 1;
-            let inv = 1.0 / tree_sum;
-            for f in 0..n_features {
-                mdi[f] += slot.tree_mdi[f] * inv;
-            }
+            axpy(1.0 / tree_sum, &slot.tree_mdi, &mut mdi)?;
         }
     }
 
     if non_stump_trees > 0 {
         let total: f64 = mdi.iter().sum();
         if total > 0.0 {
-            let inv_total = 1.0 / total;
-            for v in &mut mdi {
-                *v *= inv_total;
-            }
+            scal(1.0 / total, &mut mdi);
         }
     }
 
@@ -3831,18 +3826,13 @@ fn eval_oob_row_chunk(
                         let lid = leaf.right_child_or_leaf_id as usize;
                         let probs =
                             &qt.unscaled_leaf_probs[lid * num_classes..(lid + 1) * num_classes];
-                        for c in 0..num_classes {
-                            row_out[c] += probs[c];
-                        }
+                        axpy(1.0, probs, row_out)?;
                         cnt += 1;
                     }
                 }
                 if cnt > 0 {
                     if cnt > 1 {
-                        let inv = 1.0 / (cnt as f64);
-                        for v in row_out.iter_mut() {
-                            *v *= inv;
-                        }
+                        scal(1.0 / cnt as f64, row_out);
                     }
                     has_oob_slice[local_r] = 1;
                 } else {

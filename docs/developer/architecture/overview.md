@@ -9,7 +9,7 @@ ArborSum is architected as a strictly acyclic, pure-Rust multi-crate workspace b
 ```text
                     +------------------------+
                     |    arborsum (L2)       |   #![forbid(unsafe_code)]
-                    |  Public Facade Crate   |   0 external dependencies
+                    |  Public Facade Crate   |   workspace dependencies only
                     +-----------+------------+
                                 |
           +---------------------+---------------------+
@@ -26,8 +26,8 @@ ArborSum is architected as a strictly acyclic, pure-Rust multi-crate workspace b
                                 v
                     +------------------------+
                     |   arborsum-core (L0)   |   #![deny(unsafe_code)]
-                    | Runtime, Arena, Quant, |   6 scoped unsafe files
-                    | SIMD, Tree IR, Codecs  |   0 external dependencies
+                    | Runtime, Arena, Quant, |   5 scoped unsafe files
+                    | SIMD, Tree IR, Codecs  |   linearspan-core, linearspan-blas
                     +------------------------+
                                 ^
                                 | (dev-only, publish = false)
@@ -38,8 +38,8 @@ ArborSum is architected as a strictly acyclic, pure-Rust multi-crate workspace b
 
 ### Enforced Workspace Invariants
 1. **Acyclic single-direction dependencies:** L1 crates (`arborsum-gbdt`, `arborsum-forest`, `arborsum-shap`) depend ONLY on `arborsum-core` and never on one another. Because every trainer produces `arborsum_core::TreeEnsemble` and `arborsum-shap` consumes `&arborsum_core::TreeEnsemble`, cross-crate interoperability requires zero coupling between algorithm crates.
-2. **Zero external production dependencies:** Every publishable crate (`arborsum-core`, `arborsum-gbdt`, `arborsum-forest`, `arborsum-shap`, `arborsum`) compiles purely against Rust `std` / `core` (`edition = "2024"`, `rust-version = "1.88"`).
-3. **Strict `unsafe` quarantine:** L1 and L2 crates enforce `#![forbid(unsafe_code)]`. `arborsum-core` enforces `#![deny(unsafe_code)]` at crate root, permitting scoped `#[allow(unsafe_code)]` blocks exclusively inside six low-level files (detailed in [ADR-001](../decisions/ADR-001-zero-dep-core-and-unsafe-isolation.md)).
+2. Only `arborsum-core` imports LinearSpan. The workspace enables runtime SIMD dispatch in `linearspan-blas` and keeps Rayon and Serde disabled. The complete production graph uses pure Rust 2024 with MSRV 1.88.
+3. **Strict `unsafe` quarantine:** L1 and L2 crates enforce `#![forbid(unsafe_code)]`. `arborsum-core` enforces `#![deny(unsafe_code)]` at crate root, permitting scoped `#[allow(unsafe_code)]` blocks exclusively inside five low-level files (detailed in [ADR-001](../decisions/ADR-001-zero-dep-core-and-unsafe-isolation.md)).
 
 ---
 
@@ -106,7 +106,7 @@ ArborSum aligns hot data structures explicitly to x86_64/aarch64 cache geometry:
 ## 4. Related Documentation
 
 - [Verification & Differential Oracle Architecture](verification-and-oracles.md)
-- [ADR-001: Zero-Dependency Core & Strict `unsafe` Isolation](../decisions/ADR-001-zero-dep-core-and-unsafe-isolation.md)
+- [ADR-001: Pure-Rust Core & Strict `unsafe` Isolation](../decisions/ADR-001-zero-dep-core-and-unsafe-isolation.md)
 - [ADR-002: Deterministic Histogram, EFB & Cost Model](../decisions/ADR-002-deterministic-histogram-and-efb-architecture.md)
 - [ADR-003: Zero-Dependency Interop & Universal Tree IR](../decisions/ADR-003-zero-dep-interop-and-universal-tree-ir.md)
 - [Crate Specifications](../specifications/README.md)

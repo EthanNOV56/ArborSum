@@ -1,6 +1,6 @@
 //! Histogram gradient boosted decision trees (GBDT) for ArborSum.
 //!
-//! `arborsum-gbdt` is a 100% safe-Rust (`#![forbid(unsafe_code)]`), zero-external-dependency L1
+//! `arborsum-gbdt` is a 100% safe-Rust (`#![forbid(unsafe_code)]`) L1
 //! algorithm crate built strictly atop `arborsum-core`:
 //!
 //! - [`objective`]: Extensible [`Objective`] trait, [`TrainingTargets`], [`LeafRenewalContext`],

@@ -8,36 +8,11 @@
 
 use core::ops::Range;
 
+pub use linearspan_core::Float as FloatElement;
+use linearspan_core::{CsrStorage, MatMut, MatRef};
+
 use crate::error::{ArborError, Result};
 use crate::synthetic::CsrMatrix;
-
-mod private {
-    pub trait Sealed {}
-}
-
-/// Sealed marker trait for raw floating-point matrix elements (`f32` and `f64`).
-pub trait FloatElement: Copy + core::fmt::Debug + Send + Sync + private::Sealed {
-    /// Losslessly widens `self` to IEEE-754 `f64` (preserving `NaN`, `±inf`, and subnormals).
-    fn to_f64(self) -> f64;
-}
-
-impl private::Sealed for f32 {}
-
-impl FloatElement for f32 {
-    #[inline]
-    fn to_f64(self) -> f64 {
-        f64::from(self)
-    }
-}
-
-impl private::Sealed for f64 {}
-
-impl FloatElement for f64 {
-    #[inline]
-    fn to_f64(self) -> f64 {
-        self
-    }
-}
 
 fn validate_matrix_dims(context: &'static str, n_rows: usize, n_cols: usize) -> Result<()> {
     if n_rows == 0 {
@@ -67,24 +42,12 @@ fn validate_matrix_dims(context: &'static str, n_rows: usize, n_cols: usize) -> 
     Ok(())
 }
 
-fn validate_dense_len(
-    context: &'static str,
-    data_len: usize,
-    n_rows: usize,
-    n_cols: usize,
-) -> Result<()> {
-    validate_matrix_dims(context, n_rows, n_cols)?;
-    let expected = n_rows
-        .checked_mul(n_cols)
-        .ok_or_else(|| ArborError::InvalidData {
+// LinearSpan permits empty subviews. A dataset block must contain a row.
+fn require_rows(context: &'static str, range: &Range<usize>) -> Result<()> {
+    if range.is_empty() {
+        return Err(ArborError::InvalidData {
             context,
-            reason: format!("n_rows ({n_rows}) * n_cols ({n_cols}) overflows usize"),
-        })?;
-    if data_len != expected {
-        return Err(ArborError::ShapeMismatch {
-            context,
-            expected,
-            actual: data_len,
+            reason: format!("row range {range:?} must be non-empty"),
         });
     }
     Ok(())
@@ -92,11 +55,7 @@ fn validate_dense_len(
 
 /// Validated zero-copy row-major matrix view (`data[row * n_cols + col]`).
 #[derive(Clone, Copy, Debug)]
-pub struct RowMajorView<'a, T: FloatElement> {
-    data: &'a [T],
-    n_rows: usize,
-    n_cols: usize,
-}
+pub struct RowMajorView<'a, T: FloatElement>(MatRef<'a, T>);
 
 impl<'a, T: FloatElement> RowMajorView<'a, T> {
     /// Constructs a validated zero-copy row-major view over `data`.
@@ -104,102 +63,74 @@ impl<'a, T: FloatElement> RowMajorView<'a, T> {
     /// Rejects zero dimensions, dimensions exceeding `u32::MAX`, `n_rows * n_cols` overflow,
     /// and buffer length mismatches.
     pub fn try_new(data: &'a [T], n_rows: usize, n_cols: usize) -> Result<Self> {
-        validate_dense_len("RowMajorView::try_new", data.len(), n_rows, n_cols)?;
-        Ok(Self {
-            data,
-            n_rows,
-            n_cols,
-        })
+        const CTX: &str = "RowMajorView::try_new";
+        validate_matrix_dims(CTX, n_rows, n_cols)?;
+        MatRef::from_row_major_slice(data, n_rows, n_cols)
+            .map(Self)
+            .map_err(|e| ArborError::matrix(CTX, e))
     }
 
     /// Returns the number of rows (`>= 1`).
     #[inline]
     pub const fn n_rows(&self) -> usize {
-        self.n_rows
+        self.0.nrows()
     }
 
     /// Returns the number of columns (`>= 1`).
     #[inline]
     pub const fn n_cols(&self) -> usize {
-        self.n_cols
+        self.0.ncols()
     }
 
     /// Returns the underlying row-major slice of length `n_rows * n_cols`.
     #[inline]
     pub const fn data(&self) -> &'a [T] {
-        self.data
+        self.0.as_storage_slice()
     }
 
     /// Returns the contiguous slice for `row` (`0..n_rows`).
     #[inline]
     pub fn row(&self, row: usize) -> Result<&'a [T]> {
-        if row >= self.n_rows {
-            return Err(ArborError::InvalidData {
-                context: "RowMajorView::row",
-                reason: format!("row index {row} out of bounds for n_rows={}", self.n_rows),
-            });
-        }
-        let start = row * self.n_cols;
-        Ok(&self.data[start..start + self.n_cols])
+        self.0
+            .row(row)
+            .map(MatRef::as_storage_slice)
+            .map_err(|e| ArborError::matrix("RowMajorView::row", e))
     }
 
     /// Returns the element at `(row, col)`.
     #[inline]
     pub fn get(&self, row: usize, col: usize) -> Result<T> {
-        if row >= self.n_rows {
-            return Err(ArborError::InvalidData {
-                context: "RowMajorView::get",
-                reason: format!("row index {row} out of bounds for n_rows={}", self.n_rows),
-            });
-        }
-        if col >= self.n_cols {
-            return Err(ArborError::InvalidData {
-                context: "RowMajorView::get",
-                reason: format!("col index {col} out of bounds for n_cols={}", self.n_cols),
-            });
-        }
-        Ok(self.data[row * self.n_cols + col])
+        self.0.get(row, col).ok_or_else(|| ArborError::InvalidData {
+            context: "RowMajorView::get",
+            reason: format!(
+                "index ({row}, {col}) out of bounds for {:?}",
+                self.0.shape()
+            ),
+        })
     }
 
     /// Returns an iterator over contiguous row slices of length `n_cols`.
     #[inline]
     pub fn rows_iter(&self) -> core::slice::ChunksExact<'a, T> {
-        self.data.chunks_exact(self.n_cols)
+        self.data().chunks_exact(self.n_cols())
     }
 
     /// Returns a zero-copy sub-view covering the non-empty row range `range`.
     pub fn slice_rows(&self, range: Range<usize>) -> Result<Self> {
-        if range.start > range.end || range.end > self.n_rows {
-            return Err(ArborError::InvalidData {
-                context: "RowMajorView::slice_rows",
-                reason: format!(
-                    "row range {}..{} out of bounds for n_rows={}",
-                    range.start, range.end, self.n_rows
-                ),
-            });
-        }
-        let sub_rows = range.end - range.start;
-        if sub_rows == 0 {
-            return Err(ArborError::InvalidData {
-                context: "RowMajorView::slice_rows",
-                reason: "row slice range must be non-empty".to_string(),
-            });
-        }
-        let start = range.start * self.n_cols;
-        let end = range.end * self.n_cols;
-        Ok(Self {
-            data: &self.data[start..end],
-            n_rows: sub_rows,
-            n_cols: self.n_cols,
-        })
+        const CTX: &str = "RowMajorView::slice_rows";
+        require_rows(CTX, &range)?;
+        self.0
+            .subrows(range.start, range.len())
+            .map(Self)
+            .map_err(|e| ArborError::matrix(CTX, e))
     }
 }
 
 /// Iterator over contiguous column slices of a [`ColMajorView`], respecting strided row slicing.
 #[derive(Clone, Debug)]
 pub struct ColMajorColsIter<'a, T: FloatElement> {
-    chunks: core::slice::ChunksExact<'a, T>,
-    row_offset: usize,
+    // The final column has no trailing gap in a MatRef storage span.
+    chunks: core::slice::Chunks<'a, T>,
     n_rows: usize,
 }
 
@@ -208,9 +139,7 @@ impl<'a, T: FloatElement> Iterator for ColMajorColsIter<'a, T> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        self.chunks
-            .next()
-            .map(|col_buf| &col_buf[self.row_offset..self.row_offset + self.n_rows])
+        self.chunks.next().map(|col_buf| &col_buf[..self.n_rows])
     }
 
     #[inline]
@@ -224,7 +153,7 @@ impl<'a, T: FloatElement> DoubleEndedIterator for ColMajorColsIter<'a, T> {
     fn next_back(&mut self) -> Option<Self::Item> {
         self.chunks
             .next_back()
-            .map(|col_buf| &col_buf[self.row_offset..self.row_offset + self.n_rows])
+            .map(|col_buf| &col_buf[..self.n_rows])
     }
 }
 
@@ -237,18 +166,12 @@ impl<'a, T: FloatElement> ExactSizeIterator for ColMajorColsIter<'a, T> {
 
 impl<'a, T: FloatElement> core::iter::FusedIterator for ColMajorColsIter<'a, T> {}
 
-/// Validated zero-copy column-major matrix view (`data[col * col_stride + row_offset + row]`).
+/// Validated zero-copy column-major matrix view (`data[col * col_stride + row]`).
 ///
-/// Supports `O(1)` zero-copy [`ColMajorView::slice_rows`] via strided `(col_stride, row_offset)`
-/// indexing while keeping each column slice strictly contiguous in memory.
+/// Supports `O(1)` zero-copy [`ColMajorView::slice_rows`] via a strided [`MatRef`]
+/// while keeping each column slice strictly contiguous in memory.
 #[derive(Clone, Copy, Debug)]
-pub struct ColMajorView<'a, T: FloatElement> {
-    data: &'a [T],
-    n_rows: usize,
-    n_cols: usize,
-    col_stride: usize,
-    row_offset: usize,
-}
+pub struct ColMajorView<'a, T: FloatElement>(MatRef<'a, T>);
 
 impl<'a, T: FloatElement> ColMajorView<'a, T> {
     /// Constructs a validated zero-copy column-major view over `data`.
@@ -256,97 +179,103 @@ impl<'a, T: FloatElement> ColMajorView<'a, T> {
     /// Rejects zero dimensions, dimensions exceeding `u32::MAX`, `n_rows * n_cols` overflow,
     /// and buffer length mismatches.
     pub fn try_new(data: &'a [T], n_rows: usize, n_cols: usize) -> Result<Self> {
-        validate_dense_len("ColMajorView::try_new", data.len(), n_rows, n_cols)?;
-        Ok(Self {
-            data,
-            n_rows,
-            n_cols,
-            col_stride: n_rows,
-            row_offset: 0,
-        })
+        const CTX: &str = "ColMajorView::try_new";
+        validate_matrix_dims(CTX, n_rows, n_cols)?;
+        MatRef::from_col_major_slice(data, n_rows, n_cols)
+            .map(Self)
+            .map_err(|e| ArborError::matrix(CTX, e))
     }
 
     /// Returns the number of rows (`>= 1`).
     #[inline]
     pub const fn n_rows(&self) -> usize {
-        self.n_rows
+        self.0.nrows()
     }
 
     /// Returns the number of columns (`>= 1`).
     #[inline]
     pub const fn n_cols(&self) -> usize {
-        self.n_cols
+        self.0.ncols()
     }
 
     /// Returns the element stride between consecutive columns (`>= n_rows`).
     #[inline]
     pub const fn col_stride(&self) -> usize {
-        self.col_stride
+        self.0.col_stride()
     }
 
     /// Returns the flat contiguous column-major slice of length `n_rows * n_cols` if this view
-    /// is unstrided (`col_stride == n_rows && row_offset == 0`), or `None` for row-sliced
+    /// is unstrided (`col_stride == n_rows`), or `None` for row-sliced
     /// strided sub-views.
     #[inline]
     pub const fn contiguous_data(&self) -> Option<&'a [T]> {
-        if self.col_stride == self.n_rows && self.row_offset == 0 {
-            Some(self.data)
+        if self.col_stride() == self.n_rows() {
+            Some(self.0.as_storage_slice())
         } else {
             None
         }
     }
 
+    #[inline]
+    pub(crate) fn matrix(self) -> MatRef<'a, T> {
+        self.0
+    }
+
+    /// Stage a packed or padded row tile with a single widening transpose.
+    pub(crate) fn copy_rows_to_f64(
+        &self,
+        start: usize,
+        count: usize,
+        stride: usize,
+        out: &mut [f64],
+    ) -> Result<()> {
+        const CTX: &str = "ColMajorView::copy_rows_to_f64";
+        let src = self
+            .0
+            .subrows(start, count)
+            .map_err(|e| ArborError::matrix(CTX, e))?;
+        let dst = MatMut::from_strided_slice_mut(out, count, self.n_cols(), stride, 1)
+            .map_err(|e| ArborError::matrix(CTX, e))?;
+        linearspan_blas::transpose_tile_col_to_row_widening(src, dst)
+            .map_err(|e| ArborError::matrix(CTX, e))
+    }
+
     /// Returns the contiguous slice for column `col` (`0..n_cols`).
     #[inline]
     pub fn col(&self, col: usize) -> Result<&'a [T]> {
-        if col >= self.n_cols {
-            return Err(ArborError::InvalidData {
-                context: "ColMajorView::col",
-                reason: format!("col index {col} out of bounds for n_cols={}", self.n_cols),
-            });
-        }
-        let start = col * self.col_stride + self.row_offset;
-        Ok(&self.data[start..start + self.n_rows])
+        self.0
+            .col(col)
+            .map(MatRef::as_storage_slice)
+            .map_err(|e| ArborError::matrix("ColMajorView::col", e))
     }
 
     /// Returns a contiguous row sub-slice `rows` inside column `col`.
     #[inline]
     pub fn col_slice(&self, col: usize, rows: Range<usize>) -> Result<&'a [T]> {
-        if col >= self.n_cols {
-            return Err(ArborError::InvalidData {
-                context: "ColMajorView::col_slice",
-                reason: format!("col index {col} out of bounds for n_cols={}", self.n_cols),
-            });
-        }
-        if rows.start > rows.end || rows.end > self.n_rows {
-            return Err(ArborError::InvalidData {
+        self.0
+            .col(col)
+            .map_err(|e| ArborError::matrix("ColMajorView::col_slice", e))?
+            .as_storage_slice()
+            .get(rows.clone())
+            .ok_or_else(|| ArborError::InvalidData {
                 context: "ColMajorView::col_slice",
                 reason: format!(
-                    "row range {}..{} out of bounds for n_rows={}",
-                    rows.start, rows.end, self.n_rows
+                    "row range {rows:?} out of bounds for n_rows={}",
+                    self.n_rows()
                 ),
-            });
-        }
-        let col_base = col * self.col_stride + self.row_offset;
-        Ok(&self.data[col_base + rows.start..col_base + rows.end])
+            })
     }
 
     /// Returns the element at `(row, col)`.
     #[inline]
     pub fn get(&self, row: usize, col: usize) -> Result<T> {
-        if row >= self.n_rows {
-            return Err(ArborError::InvalidData {
-                context: "ColMajorView::get",
-                reason: format!("row index {row} out of bounds for n_rows={}", self.n_rows),
-            });
-        }
-        if col >= self.n_cols {
-            return Err(ArborError::InvalidData {
-                context: "ColMajorView::get",
-                reason: format!("col index {col} out of bounds for n_cols={}", self.n_cols),
-            });
-        }
-        Ok(self.data[col * self.col_stride + self.row_offset + row])
+        self.0.get(row, col).ok_or_else(|| ArborError::InvalidData {
+            context: "ColMajorView::get",
+            reason: format!(
+                "index ({row}, {col}) out of bounds for {:?}",
+                self.0.shape()
+            ),
+        })
     }
 
     /// Returns an iterator over contiguous column slices of length `n_rows`, respecting strided
@@ -354,37 +283,19 @@ impl<'a, T: FloatElement> ColMajorView<'a, T> {
     #[inline]
     pub fn cols_iter(&self) -> ColMajorColsIter<'a, T> {
         ColMajorColsIter {
-            chunks: self.data.chunks_exact(self.col_stride),
-            row_offset: self.row_offset,
-            n_rows: self.n_rows,
+            chunks: self.0.as_storage_slice().chunks(self.col_stride()),
+            n_rows: self.n_rows(),
         }
     }
 
     /// Returns an `O(1)` zero-copy strided sub-view covering the non-empty row range `range`.
     pub fn slice_rows(&self, range: Range<usize>) -> Result<Self> {
-        if range.start > range.end || range.end > self.n_rows {
-            return Err(ArborError::InvalidData {
-                context: "ColMajorView::slice_rows",
-                reason: format!(
-                    "row range {}..{} out of bounds for n_rows={}",
-                    range.start, range.end, self.n_rows
-                ),
-            });
-        }
-        let sub_rows = range.end - range.start;
-        if sub_rows == 0 {
-            return Err(ArborError::InvalidData {
-                context: "ColMajorView::slice_rows",
-                reason: "row slice range must be non-empty".to_string(),
-            });
-        }
-        Ok(Self {
-            data: self.data,
-            n_rows: sub_rows,
-            n_cols: self.n_cols,
-            col_stride: self.col_stride,
-            row_offset: self.row_offset + range.start,
-        })
+        const CTX: &str = "ColMajorView::slice_rows";
+        require_rows(CTX, &range)?;
+        self.0
+            .subrows(range.start, range.len())
+            .map(Self)
+            .map_err(|e| ArborError::matrix(CTX, e))
     }
 }
 
@@ -396,13 +307,7 @@ impl<'a, T: FloatElement> ColMajorView<'a, T> {
 /// This enables `O(1)` zero-copy, zero-allocation [`CsrView::slice_rows`] even when
 /// `indptr[0] > 0`.
 #[derive(Clone, Copy, Debug)]
-pub struct CsrView<'a, T: FloatElement> {
-    n_rows: usize,
-    n_cols: usize,
-    indptr: &'a [usize],
-    indices: &'a [u32],
-    values: &'a [T],
-}
+pub struct CsrView<'a, T: FloatElement>(CsrStorage<'a, T>);
 
 impl<'a, T: FloatElement> CsrView<'a, T> {
     /// Constructs a validated zero-copy CSR view.
@@ -421,163 +326,124 @@ impl<'a, T: FloatElement> CsrView<'a, T> {
         values: &'a [T],
     ) -> Result<Self> {
         validate_matrix_dims("CsrView::try_new", n_rows, n_cols)?;
-        let expected_indptr_len = n_rows
-            .checked_add(1)
-            .ok_or_else(|| ArborError::InvalidData {
-                context: "CsrView::try_new",
-                reason: format!("n_rows ({n_rows}) + 1 overflows usize"),
-            })?;
-        if indptr.len() != expected_indptr_len {
-            return Err(ArborError::ShapeMismatch {
-                context: "CsrView::indptr",
-                expected: expected_indptr_len,
-                actual: indptr.len(),
-            });
-        }
-        if indices.len() != values.len() {
-            return Err(ArborError::ShapeMismatch {
-                context: "CsrView::indices",
-                expected: values.len(),
-                actual: indices.len(),
-            });
-        }
-
-        for r in 0..n_rows {
-            if indptr[r + 1] < indptr[r] {
-                return Err(ArborError::InvalidData {
-                    context: "CsrView::indptr",
-                    reason: format!(
-                        "indptr is not monotonic at row {r}: {} > {}",
-                        indptr[r],
-                        indptr[r + 1]
-                    ),
-                });
-            }
-        }
-
-        let base = indptr[0];
-        let span = indptr[n_rows] - base;
-        if span != values.len() {
-            return Err(ArborError::ShapeMismatch {
-                context: "CsrView::values",
-                expected: span,
-                actual: values.len(),
-            });
-        }
-
-        let n_cols_u32 = n_cols as u32;
-        for r in 0..n_rows {
-            let row_start = indptr[r] - base;
-            let row_end = indptr[r + 1] - base;
-            let mut prev_col: Option<u32> = None;
-            for &col in &indices[row_start..row_end] {
-                if col >= n_cols_u32 {
-                    return Err(ArborError::InvalidData {
-                        context: "CsrView::indices",
-                        reason: format!(
-                            "column index {col} out of bounds for n_cols={n_cols} in row {r}"
-                        ),
-                    });
+        CsrStorage::new(n_rows, n_cols, indptr, indices, values)
+            .map(Self)
+            .map_err(|error| {
+                // Preserve ArborSum's buffer-specific diagnostics and length precedence.
+                // Only inspect malformed inputs here, never rescan a valid CSR block.
+                if n_rows.checked_add(1) != Some(indptr.len()) {
+                    return ArborError::matrix("CsrView::indptr", error);
                 }
-                if let Some(prev) = prev_col
-                    && col <= prev
-                {
-                    return Err(ArborError::InvalidData {
+                if indices.len() != values.len() {
+                    return ArborError::ShapeMismatch {
                         context: "CsrView::indices",
-                        reason: format!(
-                            "column indices in row {r} are not strictly increasing: {prev} followed by {col}"
-                        ),
-                    });
+                        expected: values.len(),
+                        actual: indices.len(),
+                    };
                 }
-                prev_col = Some(col);
-            }
-        }
-
-        Ok(Self {
-            n_rows,
-            n_cols,
-            indptr,
-            indices,
-            values,
-        })
+                let context = if matches!(error, linearspan_core::Error::DimensionMismatch { .. }) {
+                    "CsrView::values"
+                } else if indptr.windows(2).any(|pair| pair[0] > pair[1]) {
+                    "CsrView::indptr"
+                } else {
+                    "CsrView::indices"
+                };
+                ArborError::matrix(context, error)
+            })
     }
 
     /// Returns the number of rows (`>= 1`).
     #[inline]
     pub const fn n_rows(&self) -> usize {
-        self.n_rows
+        self.0.nrows()
     }
 
     /// Returns the number of columns (`>= 1`).
     #[inline]
     pub const fn n_cols(&self) -> usize {
-        self.n_cols
+        self.0.ncols()
     }
 
     /// Returns the number of explicitly stored entries in this view.
     #[inline]
     pub const fn nnz(&self) -> usize {
-        self.values.len()
+        self.0.nnz()
     }
 
     /// Returns the relative base offset `indptr[0]`.
     #[inline]
     pub const fn base_offset(&self) -> usize {
-        self.indptr[0]
+        self.indptr()[0]
     }
 
     /// Returns the raw `indptr` slice of length `n_rows + 1`.
     #[inline]
     pub const fn indptr(&self) -> &'a [usize] {
-        self.indptr
+        self.0.indptr()
     }
 
     /// Returns the explicitly stored column indices aligned 1:1 with [`Self::values`].
     #[inline]
     pub const fn indices(&self) -> &'a [u32] {
-        self.indices
+        self.0.indices()
     }
 
     /// Returns the explicitly stored values aligned 1:1 with [`Self::indices`].
     #[inline]
     pub const fn values(&self) -> &'a [T] {
-        self.values
+        self.0.values()
     }
 
     /// Returns the fraction of explicitly stored entries over `n_rows * n_cols`.
     #[inline]
     pub fn density(&self) -> f64 {
-        (self.values.len() as f64) / ((self.n_rows as f64) * (self.n_cols as f64))
+        self.nnz() as f64 / (self.n_rows() as f64 * self.n_cols() as f64)
     }
 
     /// Returns the relative range into `indices()` / `values()` for `row`.
     #[inline]
     pub fn row_range(&self, row: usize) -> Result<Range<usize>> {
-        if row >= self.n_rows {
-            return Err(ArborError::InvalidData {
-                context: "CsrView::row_range",
-                reason: format!("row index {row} out of bounds for n_rows={}", self.n_rows),
-            });
+        let ptr = self.indptr();
+        if row >= self.n_rows() {
+            return Err(self.invalid_row(row));
         }
-        let base = self.indptr[0];
-        Ok((self.indptr[row] - base)..(self.indptr[row + 1] - base))
+        let base = self.base_offset();
+        Ok(ptr[row] - base..ptr[row + 1] - base)
+    }
+
+    #[cold]
+    fn invalid_row(&self, row: usize) -> ArborError {
+        ArborError::InvalidData {
+            context: "CsrView::row_range",
+            reason: format!("row index {row} out of bounds for n_rows={}", self.n_rows()),
+        }
     }
 
     /// Returns `(col_indices, values)` for all explicitly stored entries in `row`.
     #[inline]
     pub fn row(&self, row: usize) -> Result<(&'a [u32], &'a [T])> {
-        let range = self.row_range(row)?;
-        Ok((&self.indices[range.clone()], &self.values[range]))
+        self.0.row_entries(row).ok_or_else(|| self.invalid_row(row))
+    }
+
+    fn scatter_rows(&self, dst: &mut [f64]) -> Result<()> {
+        for (r, row) in dst.chunks_exact_mut(self.n_cols()).enumerate() {
+            let (indices, values) = self.row(r)?;
+            row.fill(0.0);
+            for (&col, &value) in indices.iter().zip(values) {
+                row[col as usize] = value.to_f64();
+            }
+        }
+        Ok(())
     }
 
     /// Looks up `(row, col)`, returning `Ok(Some(val))` if explicitly stored or `Ok(None)`
     /// if omitted (implicit `0.0`).
     #[inline]
     pub fn get(&self, row: usize, col: usize) -> Result<Option<T>> {
-        if col >= self.n_cols {
+        if col >= self.n_cols() {
             return Err(ArborError::InvalidData {
                 context: "CsrView::get",
-                reason: format!("col index {col} out of bounds for n_cols={}", self.n_cols),
+                reason: format!("col index {col} out of bounds for n_cols={}", self.n_cols()),
             });
         }
         let (row_cols, row_vals) = self.row(row)?;
@@ -599,32 +465,12 @@ impl<'a, T: FloatElement> CsrView<'a, T> {
     /// Preserves the sliced `indptr[range.start..=range.end]` verbatim using `indptr[0]`
     /// as the relative base offset for the sub-view.
     pub fn slice_rows(&self, range: Range<usize>) -> Result<Self> {
-        if range.start > range.end || range.end > self.n_rows {
-            return Err(ArborError::InvalidData {
-                context: "CsrView::slice_rows",
-                reason: format!(
-                    "row range {}..{} out of bounds for n_rows={}",
-                    range.start, range.end, self.n_rows
-                ),
-            });
-        }
-        let sub_rows = range.end - range.start;
-        if sub_rows == 0 {
-            return Err(ArborError::InvalidData {
-                context: "CsrView::slice_rows",
-                reason: "row slice range must be non-empty".to_string(),
-            });
-        }
-        let base = self.indptr[0];
-        let off0 = self.indptr[range.start] - base;
-        let off1 = self.indptr[range.end] - base;
-        Ok(Self {
-            n_rows: sub_rows,
-            n_cols: self.n_cols,
-            indptr: &self.indptr[range.start..=range.end],
-            indices: &self.indices[off0..off1],
-            values: &self.values[off0..off1],
-        })
+        const CTX: &str = "CsrView::slice_rows";
+        require_rows(CTX, &range)?;
+        self.0
+            .slice_rows(range)
+            .map(Self)
+            .map_err(|e| ArborError::matrix(CTX, e))
     }
 }
 
@@ -719,6 +565,26 @@ impl<'a> RowBlockView<'a> {
             Self::CsrF32(v) => v.get_or_zero(row, col),
             Self::CsrF64(v) => v.get_or_zero(row, col),
         }
+    }
+
+    /// Copies this block into a packed row-major buffer, widening `f32` and
+    /// filling omitted CSR entries with positive zero. Missing values are preserved.
+    /// Rejects a destination of any length other than `n_rows * n_cols` before writing.
+    pub fn copy_to_row_major_f64(&self, dst: &mut [f64]) -> Result<()> {
+        const CTX: &str = "RowBlockView::copy_to_row_major_f64";
+        let (rows, cols) = (self.n_rows(), self.n_cols());
+        linearspan_core::check_slice_shape(dst.len(), rows, cols)
+            .map_err(|e| ArborError::matrix(CTX, e))?;
+        match self {
+            Self::RowMajorF32(v) => linearspan_blas::widen_f32_to_f64(v.data(), dst)
+                .map_err(|e| ArborError::matrix(CTX, e))?,
+            Self::RowMajorF64(v) => dst.copy_from_slice(v.data()),
+            Self::ColMajorF32(v) => v.copy_rows_to_f64(0, rows, cols, dst)?,
+            Self::ColMajorF64(v) => v.copy_rows_to_f64(0, rows, cols, dst)?,
+            Self::CsrF32(v) => v.scatter_rows(dst)?,
+            Self::CsrF64(v) => v.scatter_rows(dst)?,
+        }
+        Ok(())
     }
 
     /// Returns an `O(1)` zero-copy sub-block covering the non-empty row range `range`.
@@ -1307,6 +1173,48 @@ mod tests {
     }
 
     #[test]
+    fn widening_tiles_preserve_strided_data_and_leave_padding_untouched() {
+        let samples = [
+            -0.0_f32,
+            0.0,
+            f32::from_bits(1),
+            f32::MAX,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        // A non-aligned starting row, short last column and both kinds of tile tail.
+        for cols in [1, 3, 4, 8, 9, 129] {
+            let data: Vec<_> = samples.into_iter().cycle().take(11 * cols).collect();
+            let view = ColMajorView::try_new(&data, 11, cols)
+                .unwrap()
+                .slice_rows(1..10)
+                .unwrap()
+                .slice_rows(1..9)
+                .unwrap();
+            assert!(view.contiguous_data().is_none());
+            assert_eq!(
+                view.cols_iter().next_back().unwrap().as_ptr(),
+                data[11 * (cols - 1) + 2..].as_ptr()
+            );
+            let stride = linearspan_blas::l1d_tile_row_stride(cols);
+            let mut tile = vec![42.0; 7 * stride + 1];
+            view.copy_rows_to_f64(1, 7, stride, &mut tile[1..]).unwrap();
+            assert_eq!(tile[0], 42.0);
+            for (r, row) in tile[1..].chunks_exact(stride).enumerate() {
+                for c in 0..cols {
+                    let expected = f64::from(data[c * 11 + 3 + r]);
+                    if expected.is_nan() {
+                        assert!(row[c].is_nan());
+                    } else {
+                        assert_eq!(row[c].to_bits(), expected.to_bits());
+                    }
+                }
+                assert!(row[cols..].iter().all(|&v| v == 42.0));
+            }
+        }
+    }
+
+    #[test]
     fn row_block_view_slice_rows_parity_across_all_six_variants_and_nesting() {
         // Logical 5x3 matrix with explicit zeros, negatives, and NaN:
         // row 0: [ 1.0,  0.0, -2.0]
@@ -1364,13 +1272,26 @@ mod tests {
             let sub = blk.slice_rows(1..5).unwrap();
             assert_eq!(sub.n_rows(), 4);
             assert_eq!(sub.n_cols(), 3);
+            let mut packed = [123.0; 12];
+            assert!(matches!(
+                sub.copy_to_row_major_f64(&mut packed[..11]),
+                Err(ArborError::ShapeMismatch {
+                    expected: 12,
+                    actual: 11,
+                    ..
+                })
+            ));
+            assert_eq!(packed, [123.0; 12]);
+            sub.copy_to_row_major_f64(&mut packed).unwrap();
             for r in 0..4 {
                 for c in 0..3 {
                     let expected = rm_f64[(r + 1) * 3 + c];
                     let actual = sub.get_f64(r, c).unwrap();
                     if expected.is_nan() {
+                        assert!(packed[r * 3 + c].is_nan());
                         assert!(actual.is_nan());
                     } else {
+                        assert_eq!(packed[r * 3 + c].to_bits(), expected.to_bits());
                         assert_eq!(actual, expected);
                     }
                 }

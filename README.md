@@ -70,9 +70,11 @@ The default build covers the production crates. The workspace tests also cover t
 
 ## Workspace
 
+[`arborsum-core`](crates/arborsum-core/README.md) uses [LinearSpan](https://github.com/EthanNOV56/LinearSpan) for aligned storage, borrowed dense and CSR views, tile transposition and vector arithmetic. Only `linearspan-core` and `linearspan-blas` enter the production dependency tree. Both are pure Rust. ArborSum manages thread scheduling itself.
+
 | Layer | Crate | Current scope |
 | --- | --- | --- |
-| L0 | [`arborsum-core`](crates/arborsum-core/README.md) | Dependency-free numeric primitives, parallel runtime, aligned buffers, quantization, partitioning, histograms, objectives, flat-tree inference, and `.arbor`/JSON/LightGBM/XGBoost codecs |
+| L0 | [`arborsum-core`](crates/arborsum-core/README.md) | LinearSpan matrix views and vector operations, parallel runtime, aligned buffers, quantization, partitioning, histograms, objectives, flat-tree inference, and `.arbor`/JSON/LightGBM/XGBoost codecs |
 | L1 | [`arborsum-gbdt`](crates/arborsum-gbdt/README.md) | Histogram GBDT trainer (leaf-wise and depth-wise) with 9 built-in objectives, custom `Objective`/`Metric` traits, Fisher categoricals, GOSS, monotone/interaction constraints, incremental early stopping, and model serialization/export |
 | L1 | [`arborsum-forest`](crates/arborsum-forest/README.md) | Safe-Rust CART, Random Forest, ExtraTrees (regression & binary/multiclass Gini/Entropy with exact OOB & MDI), and continuous raw-float Isolation Forest |
 | L1 | [`arborsum-shap`](crates/arborsum-shap/README.md) | Safe-Rust exact Gauss-Legendre Linear (`O(TLD)`), division-free Path-Dependent (`O(TLD^2)`), pairwise interaction, and Interventional TreeSHAP over any `TreeEnsemble` |

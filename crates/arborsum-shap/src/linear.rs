@@ -7,6 +7,7 @@
 //! `z_prev * z_e` on hot-to-cold divergence edges (`delta_e[q] = -1 / ((1 - u_q) * g_prev)`).
 
 use arborsum_core::Result;
+use arborsum_core::kernels::{axpy, dot};
 
 use crate::routing::{CompiledShapTree, RowHandle, eval_node_goes_left_finite};
 
@@ -526,19 +527,7 @@ fn eval_tree_linear_const<const NQ: usize, const LOCAL_OUT: bool, R: RowHandle>(
                 }
 
                 let val = row.feature_f64(node.feature as usize);
-                let go_left = match eval_node_goes_left_finite(node, cat_bitsets, val) {
-                    Ok(gl) => gl,
-                    Err(e) => {
-                        for frame in scratch.stack[..depth].iter().rev() {
-                            if frame.child_mutated_state {
-                                let lf = frame.local_feat as usize;
-                                scratch.feat_z[lf] = frame.saved_z;
-                                scratch.feat_o[lf] = frame.saved_o;
-                            }
-                        }
-                        return Err(e);
-                    }
-                };
+                let go_left = eval_node_goes_left_finite(node, cat_bitsets, val)?;
 
                 let lf = local_feats[node_idx];
                 let saved_z = scratch.feat_z[lf as usize];
@@ -601,16 +590,12 @@ fn eval_tree_linear_const<const NQ: usize, const LOCAL_OUT: bool, R: RowHandle>(
                     if top.child_has_delta {
                         let delta = &scratch.delta_buf[d_off..d_off + NQ];
                         let b_child = &scratch.b_buf[c_off..c_off + NQ];
-                        let mut dot = 0.0_f64;
-                        for q in 0..NQ {
-                            dot += delta[q] * b_child[q];
-                        }
                         let out_idx = if LOCAL_OUT {
                             lf as usize
                         } else {
                             top.global_feat as usize
                         };
-                        phi_out[out_idx] += dot;
+                        phi_out[out_idx] += dot(delta, b_child)?;
                     }
                     let (b_head, b_tail) = scratch.b_buf.split_at_mut(c_off);
                     b_head[d_off..d_off + NQ].copy_from_slice(&b_tail[..NQ]);
@@ -678,20 +663,18 @@ fn eval_tree_linear_const<const NQ: usize, const LOCAL_OUT: bool, R: RowHandle>(
                 if top.child_has_delta {
                     let delta = &scratch.delta_buf[d_off..d_off + NQ];
                     let b_child = &scratch.b_buf[c_off..c_off + NQ];
-                    let mut dot = 0.0_f64;
-                    for q in 0..NQ {
-                        dot += delta[q] * b_child[q];
-                    }
                     let out_idx = if LOCAL_OUT {
                         lf as usize
                     } else {
                         top.global_feat as usize
                     };
-                    phi_out[out_idx] += dot;
+                    phi_out[out_idx] += dot(delta, b_child)?;
                 }
                 let (b_head, b_tail) = scratch.b_buf.split_at_mut(c_off);
                 let b_parent = &mut b_head[d_off..d_off + NQ];
                 let b_child = &b_tail[..NQ];
+                // The two fixed-size branches have unit weight. Keep the merge
+                // visible to the compiler alongside the quadrature calculation.
                 for q in 0..NQ {
                     b_parent[q] += b_child[q];
                 }
@@ -847,19 +830,7 @@ fn eval_tree_linear_dynamic<const LOCAL_OUT: bool, R: RowHandle>(
                 }
 
                 let val = row.feature_f64(node.feature as usize);
-                let go_left = match eval_node_goes_left_finite(node, cat_bitsets, val) {
-                    Ok(gl) => gl,
-                    Err(e) => {
-                        for frame in scratch.stack[..depth].iter().rev() {
-                            if frame.child_mutated_state {
-                                let lf = frame.local_feat as usize;
-                                scratch.feat_z[lf] = frame.saved_z;
-                                scratch.feat_o[lf] = frame.saved_o;
-                            }
-                        }
-                        return Err(e);
-                    }
-                };
+                let go_left = eval_node_goes_left_finite(node, cat_bitsets, val)?;
 
                 let lf = local_feats[node_idx];
                 let saved_z = scratch.feat_z[lf as usize];
@@ -922,16 +893,12 @@ fn eval_tree_linear_dynamic<const LOCAL_OUT: bool, R: RowHandle>(
                     if top.child_has_delta {
                         let delta = &scratch.delta_buf[d_off..d_off + nq];
                         let b_child = &scratch.b_buf[c_off..c_off + nq];
-                        let mut dot = 0.0_f64;
-                        for q in 0..nq {
-                            dot += delta[q] * b_child[q];
-                        }
                         let out_idx = if LOCAL_OUT {
                             lf as usize
                         } else {
                             top.global_feat as usize
                         };
-                        phi_out[out_idx] += dot;
+                        phi_out[out_idx] += dot(delta, b_child)?;
                     }
                     let (b_head, b_tail) = scratch.b_buf.split_at_mut(c_off);
                     b_head[d_off..d_off + nq].copy_from_slice(&b_tail[..nq]);
@@ -999,23 +966,17 @@ fn eval_tree_linear_dynamic<const LOCAL_OUT: bool, R: RowHandle>(
                 if top.child_has_delta {
                     let delta = &scratch.delta_buf[d_off..d_off + nq];
                     let b_child = &scratch.b_buf[c_off..c_off + nq];
-                    let mut dot = 0.0_f64;
-                    for q in 0..nq {
-                        dot += delta[q] * b_child[q];
-                    }
                     let out_idx = if LOCAL_OUT {
                         lf as usize
                     } else {
                         top.global_feat as usize
                     };
-                    phi_out[out_idx] += dot;
+                    phi_out[out_idx] += dot(delta, b_child)?;
                 }
                 let (b_head, b_tail) = scratch.b_buf.split_at_mut(c_off);
                 let b_parent = &mut b_head[d_off..d_off + nq];
                 let b_child = &b_tail[..nq];
-                for q in 0..nq {
-                    b_parent[q] += b_child[q];
-                }
+                axpy(1.0, b_child, b_parent)?;
                 stack_len -= 1;
             }
         }
@@ -1038,7 +999,7 @@ pub(crate) fn eval_tree_linear_dispatch_ref<const LOCAL_OUT: bool, R: RowHandle>
     if tree.max_depth == 0 {
         return Ok(());
     }
-    match quadrature_order_for_depth(tree.max_depth) {
+    let result = match quadrature_order_for_depth(tree.max_depth) {
         1 => eval_tree_linear_const::<1, LOCAL_OUT, R>(tree, row, &GL_1, cond, scratch, phi_out),
         2 => eval_tree_linear_const::<2, LOCAL_OUT, R>(tree, row, &GL_2, cond, scratch, phi_out),
         4 => eval_tree_linear_const::<4, LOCAL_OUT, R>(tree, row, &GL_4, cond, scratch, phi_out),
@@ -1055,7 +1016,14 @@ pub(crate) fn eval_tree_linear_dispatch_ref<const LOCAL_OUT: bool, R: RowHandle>
                 )
             }
         }
+    };
+    if result.is_err() {
+        // A routing or reduction error can skip ancestors' normal DFS unwind.
+        // The next row must start with the empty path even when scratch is reused.
+        scratch.feat_z.fill(1.0);
+        scratch.feat_o.fill(true);
     }
+    result
 }
 
 /// Evaluates unconditioned Gauss-Legendre Linear TreeSHAP into global `phi[0..n_features]`
@@ -1370,7 +1338,8 @@ mod tests {
 
             let tree = FlatTree::try_new(n_features, &nodes, Some(stats), Vec::new())
                 .expect("valid deep caterpillar");
-            let compiled = compile_tree_from_stats(&tree, 0, CoverSource::SumHess).expect("comp");
+            let mut compiled =
+                compile_tree_from_stats(&tree, 0, CoverSource::SumHess).expect("comp");
             let beta = BetaWeightTable::new(compiled.max_depth);
             let nq = quadrature_order_for_depth(compiled.max_depth);
             let dyn_rule = if nq > 32 {
@@ -1386,6 +1355,29 @@ mod tests {
             let x = [0.5, -0.1, 1.2, -1.5, 0.0, 0.9, -0.3, 2.0];
             let mut phi_pd = vec![0.0_f64; n_features];
             let mut phi_lin = vec![0.0_f64; n_features];
+
+            if matches!(depth, 4 | 70) {
+                // Force a dot-product error below the root in both dispatch paths.
+                // Reuse this same scratch for the parity check below.
+                let leaf = compiled.nodes[3];
+                compiled.nodes[3] = TreeNode::leaf(f64::INFINITY, 1, 2);
+                let error = eval_tree_linear(
+                    &compiled,
+                    x.as_slice(),
+                    dyn_rule.as_ref(),
+                    &mut lin_scratch,
+                    &mut phi_lin,
+                )
+                .unwrap_err();
+                assert!(matches!(
+                    error,
+                    arborsum_core::ArborError::InvalidFloat { .. }
+                ));
+                assert!(lin_scratch.feat_z.iter().all(|&v| v == 1.0));
+                assert!(lin_scratch.feat_o.iter().all(|&v| v));
+                compiled.nodes[3] = leaf;
+                phi_lin.fill(0.0);
+            }
 
             eval_tree_path_dependent(&compiled, x.as_slice(), &beta, &mut pd_scratch, &mut phi_pd)
                 .expect("pd");

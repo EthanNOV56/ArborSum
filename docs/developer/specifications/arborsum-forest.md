@@ -1,7 +1,7 @@
 # Specification: `arborsum-forest` (L1)
 
-- **Crate:** `crates/arborsum-forest` (`version = "0.1.0"`, `edition = "2024"`, `rust-version = "1.88"`)
-- **Dependencies:** `arborsum-core` only (zero external dependencies)
+- **Crate:** `crates/arborsum-forest` (`version = "0.1.1"`, `edition = "2024"`, `rust-version = "1.88"`)
+- **Dependencies:** `arborsum-core` only
 - **Safety Policy:** `#![forbid(unsafe_code)]` (100% safe Rust)
 
 ---

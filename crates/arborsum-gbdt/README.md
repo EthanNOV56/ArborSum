@@ -1,6 +1,6 @@
 # `arborsum-gbdt`
 
-Pure-Rust, `#![forbid(unsafe_code)]`, zero-external-dependency histogram Gradient Boosted Decision Trees (GBDT) built on [`arborsum-core`](../arborsum-core/README.md).
+Pure-Rust, `#![forbid(unsafe_code)]` histogram Gradient Boosted Decision Trees (GBDT) built on [`arborsum-core`](../arborsum-core/README.md).
 
 ## Capabilities
 

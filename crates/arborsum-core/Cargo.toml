@@ -1,6 +1,6 @@
 [package]
 name = "arborsum-core"
-description = "Zero-dependency L0 primitives for ArborSum: SIMD histograms, streaming quantization/EFB, flat trees, CPU inference, and model codecs"
+description = "Pure-Rust L0 primitives for ArborSum: SIMD histograms, streaming quantization/EFB, flat trees, CPU inference, and model codecs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,6 +11,8 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+linearspan-core.workspace = true
+linearspan-blas.workspace = true
 
 [lints]
 workspace = true

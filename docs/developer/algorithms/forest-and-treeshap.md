@@ -1,6 +1,6 @@
 # Forest Ensembles, Isolation Forest & Exact TreeSHAP
 
-Covers `arborsum-forest` and `arborsum-shap` (both `#![forbid(unsafe_code)]`, zero external dependencies).
+Covers `arborsum-forest` and `arborsum-shap` (both `#![forbid(unsafe_code)]`). Forests use the core vector kernels for feature importance and multiclass out-of-bag probabilities. TreeSHAP uses them for quadrature and path weights. Fused arithmetic can change the last bits compared with the scalar sums in 0.1.0.
 
 ---
 

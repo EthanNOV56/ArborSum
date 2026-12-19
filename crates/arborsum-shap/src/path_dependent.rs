@@ -5,6 +5,7 @@
 //! all divisions by `zero_fraction` `z_k` in both `EXTEND` and leaf `UNWIND_SUM`).
 
 use arborsum_core::Result;
+use arborsum_core::kernels::dot;
 
 use crate::routing::{BetaWeightTable, CompiledShapTree, RowHandle, eval_node_goes_left_finite};
 
@@ -214,10 +215,10 @@ fn accumulate_leaf(
     v_leaf: f64,
     beta_weights: &BetaWeightTable,
     phi: &mut [f64],
-) {
+) -> Result<()> {
     let m = scratch.m_lens[depth];
     if m == 0 {
-        return;
+        return Ok(());
     }
     let cs = scratch.coeff_stride;
     let fs = scratch.feat_stride;
@@ -231,11 +232,7 @@ fn accumulate_leaf(
     // only if at least one active path feature has `o_k == false`.
     let has_cold = o_vals.iter().any(|&o| !o);
     let s_cold = if has_cold {
-        let mut dot = 0.0_f64;
-        for i in 0..m {
-            dot += w_row[i] * c[i];
-        }
-        -v_leaf * dot
+        -v_leaf * dot(w_row, &c[..m])?
     } else {
         0.0
     };
@@ -255,6 +252,7 @@ fn accumulate_leaf(
             phi[feat] += v_leaf * (1.0 - z_k) * acc;
         }
     }
+    Ok(())
 }
 
 /// Evaluates exact Path-Dependent TreeSHAP for a single compiled tree on validated row `row`,
@@ -293,7 +291,7 @@ pub(crate) fn eval_tree_path_dependent_ref<R: RowHandle>(
         match top.stage {
             0 => {
                 if node.is_leaf() {
-                    accumulate_leaf(scratch, depth, node.leaf_value(), beta_weights, phi);
+                    accumulate_leaf(scratch, depth, node.leaf_value(), beta_weights, phi)?;
                     stack_len -= 1;
                     continue;
                 }

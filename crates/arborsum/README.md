@@ -1,6 +1,6 @@
 # `arborsum`
 
-Public L2 facade crate for **ArborSum** — a pure-Rust, CPU-first, zero-external-dependency tree-model suite (`#![forbid(unsafe_code)]`, Rust 2024, `MSRV 1.88`).
+Public L2 facade crate for **ArborSum** — a pure-Rust, CPU-first tree-model suite (`#![forbid(unsafe_code)]`, Rust 2024, `MSRV 1.88`).
 
 Add `arborsum` to `Cargo.toml` to access GBDT, CART/Random Forest/ExtraTrees/Isolation Forest, exact TreeSHAP interpretability, flat-tree CPU inference, and `.arbor`/JSON/LightGBM/XGBoost codecs from a single stable entry point — or depend directly on individual L0/L1 crates when you only need a subset.
 

@@ -1,7 +1,7 @@
 //! Exact Path-Dependent, Gauss-Legendre Linear, and Interventional TreeSHAP interpretability
 //! algorithms for ArborSum.
 //!
-//! `arborsum-shap` is a `#![forbid(unsafe_code)]`, zero-external-dependency L1 crate operating
+//! `arborsum-shap` is a `#![forbid(unsafe_code)]` L1 crate operating
 //! directly on [`arborsum_core::TreeEnsemble`], seamlessly explaining ArborSum GBDT models,
 //! CART / Random Forest / ExtraTrees / Isolation Forest models, native `.arbor` / JSON models,
 //! and imported LightGBM `.txt` / XGBoost `.json` models.

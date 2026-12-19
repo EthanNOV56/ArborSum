@@ -1,6 +1,6 @@
 # `arborsum-core`
 
-Foundational L0 primitives for [ArborSum](../../README.md): zero external dependencies, zero C/C++ FFI, Rust 2024 (`MSRV 1.88`).
+Foundational L0 primitives for [ArborSum](../../README.md): pure Rust 2024 (`MSRV 1.88`) with `linearspan-core` and `linearspan-blas`. No native BLAS or C/C++ toolchain is required.
 
 `arborsum-core` supplies the low-level runtime, aligned arenas, quantized dataset storage, SIMD partitioning and histogram kernels, universal flat tree IR, tiled CPU inference engine, and native/cross-framework serialization codecs shared by every ArborSum algorithm crate (`arborsum-gbdt`, `arborsum-forest`, `arborsum-shap`).
 
@@ -9,11 +9,11 @@ Foundational L0 primitives for [ArborSum](../../README.md): zero external depend
 | Module | Responsibility | Safety |
 | --- | --- | --- |
 | `parallel` | Linux sysfs/affinity `CpuTopology`, spin-then-park `ThreadPool`, 64B/128B `CacheLineAligned`/`CachePadded` | Scoped `unsafe` confined to `pool.rs` |
-| `arena` | Strict-provenance `AlignedVec<T, 64>`, `HistogramPool`, `DoubleIndexBuf`, `OrderedGradBuf`, `PerThreadScratch`, `TrainingScratchArena` | Scoped `unsafe` confined to `aligned_vec.rs`, `scratch.rs`, `zeroable.rs` |
+| `arena` | Strict-provenance `AlignedVec<T, 64>`, `HistogramPool`, `DoubleIndexBuf`, `OrderedGradBuf`, `PerThreadScratch`, `TrainingScratchArena` | Scoped `unsafe` confined to `scratch.rs` and `zeroable.rs` |
 | `binning` | `canonicalize_f64`, overflow-free `safe_upper_bound_midpoint`, `BinMapper`/`BinMappers`, `ReservoirSampler`, two-pass `StreamingRowBlockBuilder`/`StreamingQuantizer` | 100% safe Rust |
 | `dataset` | Zero-copy `RowMajorView`, `ColMajorView`, `CsrView`, `RowBlockView`; polymorphic 64B-aligned `FeatureColumn` (`Trivial`, `DenseU4`, `DenseU8`, `DenseU16`, `SparseU8`, `SparseU16`); deterministic EFB `build_efb_bundles`; `RowMajorMultiValBin` | 100% safe Rust |
 | `partition` | Zero-allocation branchless scalar and runtime-dispatched AVX2 `DataPartition` (`0`-ULP `Scalar == Avx2`) | Scoped `unsafe` confined to `simd_x86.rs` |
-| `kernels` | 4-buffer dense & 3-tier sparse histogram kernels, squared-guard AVX2 `subtract_histograms` (`2^20` cancellation guard), all 9 objective micro-kernels, regularized weighted quantile solver | Scoped `unsafe` confined to `simd_x86.rs` |
+| `kernels` | LinearSpan `dot`, `axpy` and `scal`, 4-buffer dense & 3-tier sparse histogram kernels, squared-guard AVX2 `subtract_histograms` (`2^20` cancellation guard), all 9 objective micro-kernels, regularized weighted quantile solver | Scoped `unsafe` confined to `simd_x86.rs` |
 | `tree` | 32-byte `TreeNode`, cold `TreeNodeStat`, `FlatTree`, `TreeEnsemble`, safe branchless `FlatArrayTree<6>`, 8-row deep ILP, and `ColMajor` stack-tile inference | 100% safe Rust |
 | `io` | Zero-dependency `.arbor` v1 binary (IEEE CRC-32 + anti-OOM checks), strict RFC-8259 JSON, bidirectional LightGBM v4 `.txt` and XGBoost v3.5.0 `.json` codecs | 100% safe Rust |
 | `config`, `error`, `rng`, `synthetic`, `types` | Non-clamping validated configs, structured `ArborError`, `SplitMix64`/`Xoshiro256PlusPlus`, 5 canonical synthetic workloads, `GradHess`/`HistBin`/`FeatureKind` | 100% safe Rust |
@@ -50,7 +50,7 @@ fn main() -> Result<()> {
 ## Documentation
 
 - [Crate Specification (`arborsum-core`)](../../docs/developer/specifications/arborsum-core.md)
-- [ADR-001: Zero-Dependency Core & Unsafe Isolation](../../docs/developer/decisions/ADR-001-zero-dep-core-and-unsafe-isolation.md)
+- [ADR-001: Pure-Rust Core & Unsafe Isolation](../../docs/developer/decisions/ADR-001-zero-dep-core-and-unsafe-isolation.md)
 - [Algorithm Reference: Parallel Runtime, Arenas & Partitioning](../../docs/developer/algorithms/parallel-arena-and-partition.md)
 - [Algorithm Reference: Binning, EFB & Cost Model](../../docs/developer/algorithms/binning-efb-and-cost-model.md)
 - [Algorithm Reference: Interop & Branchless Inference](../../docs/developer/algorithms/interop-and-branchless-inference.md)

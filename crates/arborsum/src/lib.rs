@@ -1,7 +1,7 @@
-//! ArborSum — Pure-Rust, CPU-first, zero-dependency tree-model suite.
+//! ArborSum — Pure-Rust, CPU-first tree-model suite.
 //!
 //! `arborsum` is the L2 public facade crate unifying ArborSum's complete Phase 1 and Phase 2
-//! workspace under a single `#![forbid(unsafe_code)]`, zero-external-dependency entry point:
+//! workspace under a single `#![forbid(unsafe_code)]` entry point:
 //!
 //! - [`prelude`]: Ergonomic curated imports (`use arborsum::prelude::*;`) for everyday training,
 //!   inference, serialization, and TreeSHAP explainability.
