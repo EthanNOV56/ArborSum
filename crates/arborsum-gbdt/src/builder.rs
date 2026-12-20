@@ -10113,10 +10113,11 @@ mod tests {
         assert_eq!(ws_efb_auto.row_major_storage_bytes(), 0);
     }
 
-    // M4-T17: Strict 0-ULP `ForceColWise == ForceRowWise == Auto == 1T == 2T == 4T == 8T` across
-    // a single mixed dataset exercising ALL layouts simultaneously (`DenseU4`, `DenseU8`,
-    // `DenseU16` (both <= 384 and > 384 bins), `SparseU8`, `SparseU16`, and EFB bundles), both
-    // `LeafWise`/`DepthWise`, both `L2`/`BinaryLogLoss`, and `subsample`/`colsample_* < 1.0`.
+    // M4-T17: Strict 0-ULP `1T == 2T == 4T == 8T` per mode (`ForceColWise`, `ForceRowWise`,
+    // `Auto`) plus tight cross-mode numerical parity across a single mixed dataset exercising ALL
+    // layouts simultaneously (`DenseU4`, `DenseU8`, `DenseU16` (both <= 384 and > 384 bins),
+    // `SparseU8`, `SparseU16`, and EFB bundles), both `LeafWise`/`DepthWise`, both
+    // `L2`/`BinaryLogLoss`, and `subsample`/`colsample_* < 1.0`.
     #[test]
     fn m4_t17_all_mode_all_layout_zero_ulp_bit_identity() {
         use arborsum_core::dataset::FeatureColumn;
@@ -10365,8 +10366,9 @@ mod tests {
     }
 
     // M6-T21: LPT dynamic work-stealing + O(1) sparse empty-leaf/block skip + O(1) constant-leaf
-    // split skip determinism (`1T == 2T == 4T == 8T`, `ColWise == RowWise == Auto`, `Unbundled ==
-    // Lossless EFB` bit-exact 0-ULP) across WideSparseEfb, CategoricalRich, and MulticlassSoftmax.
+    // split skip determinism (`1T == 2T == 4T == 8T` within each parallel mode and `Unbundled ==
+    // Lossless EFB` bit-exact 0-ULP within mode) across WideSparseEfb, CategoricalRich, and
+    // MulticlassSoftmax.
     #[test]
     fn m6_t21_lpt_work_stealing_and_sparse_constant_leaf_skip_zero_ulp_determinism() {
         use arborsum_core::synthetic::{

@@ -6680,12 +6680,29 @@ fn scan_unconstrained_numerical_split_scalar(
 }
 
 /// Scans an unconstrained numerical feature histogram `0..k_fin` (zero missing values,
-/// `reg_alpha == 0.0`, no monotone/step/path-smoothing constraints) and returns the best
-/// candidate split strictly beating `gain_threshold` under exact left-to-right
-/// `(gain DESC, threshold_bin ASC)` tie-breaking.
+/// `reg_alpha == 0.0`, no monotone, `max_delta_step`, or `path_smooth` constraints) and returns
+/// the best candidate split strictly beating `gain_threshold`.
 ///
-/// Guarantees `0`-ULP IEEE-754 bit identity between [`KernelBackend::Scalar`] and
-/// [`KernelBackend::Avx2`], zero heap allocations, and cancellation-guarded right-child sums.
+/// Returns `Ok(None)` when `k_fin <= 1`, `k_fin > usize::from(u16::MAX) + 1`,
+/// `parent_count < 2 * min_child_samples.max(1)`, or no valid split strictly beats
+/// `gain_threshold` with finite child weights and strictly positive Hessians meeting
+/// `min_child_weight`.
+///
+/// # Errors
+/// - [`ArborError::InvalidConfig`] if `backend` cannot be resolved on the current target
+///   (for example, requesting [`KernelBackend::Avx2`] on a CPU without AVX2 support).
+/// - [`ArborError::ShapeMismatch`] if `hist.len() < k_fin` or `counts.len() < k_fin`.
+///
+/// # Determinism
+/// Guarantees `0`-ULP IEEE-754 bit identity across [`KernelBackend::Scalar`],
+/// [`KernelBackend::Avx2`], and [`KernelBackend::Auto`], using exact left-to-right
+/// `(gain DESC, threshold_bin ASC)` tie-breaking and exact suffix-sum recomputation whenever
+/// right-child subtraction triggers the squared-magnitude cancellation guard.
+///
+/// # Performance
+/// Performs zero heap allocations. On `x86_64` with AVX2, processes 4 non-empty candidate
+/// thresholds per vector division (`_mm256_div_pd`) with a single kernel entry per feature
+/// histogram.
 #[allow(clippy::too_many_arguments)]
 pub fn scan_unconstrained_numerical_split(
     hist: &[HistBin],

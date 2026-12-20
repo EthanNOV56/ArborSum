@@ -7,15 +7,17 @@
 //! and imported LightGBM `.txt` / XGBoost `.json` models.
 //!
 //! # Algorithms
-//! - **Gauss-Legendre Quadrature Linear TreeSHAP** ([`TreeShapAlgorithm::Linear`], default via
-//!   [`TreeShapAlgorithm::Auto`]): Exact `O(T * L * ceil(D / 2))` tree attributions using
-//!   positive-weight Gauss-Legendre quadrature on `[0, 1]` (`kappa = 1.0` across all depths,
-//!   eliminating Vandermonde conditioning blowup) and analytically cancelled hot-to-cold
-//!   divergence edges.
-//! - **Division-Free Path-Dependent TreeSHAP** ([`TreeShapAlgorithm::PathDependent`]): Exact
-//!   `O(T * L * D^2)` unscaled-polynomial Path-Dependent TreeSHAP (Lundberg et al., 2020) with
-//!   repeated-feature `UNWIND + EXTEND`, immutable per-depth stack frames, and zero divisions by
-//!   `zero_fraction` (`z_k`).
+//! - **Gauss-Legendre Quadrature Linear TreeSHAP** ([`TreeShapAlgorithm::Linear`], selected by
+//!   [`TreeShapAlgorithm::Auto`] for `max_depth >= 2`): Exact `O(T * L * ceil(D / 2))` tree
+//!   attributions using positive-weight Gauss-Legendre quadrature on `[0, 1]` (`kappa = 1.0`
+//!   across all depths, eliminating Vandermonde conditioning blowup), division-free precomputed
+//!   edge quadrature tables, analytically cancelled hot-to-cold divergence edges, and dynamic row
+//!   tiling for parallel batch explanations.
+//! - **Division-Free Path-Dependent TreeSHAP** ([`TreeShapAlgorithm::PathDependent`], selected by
+//!   [`TreeShapAlgorithm::Auto`] for trivial `max_depth <= 1` ensembles): Exact `O(T * L * D^2)`
+//!   unscaled-polynomial Path-Dependent TreeSHAP (Lundberg et al., 2020) with repeated-feature
+//!   `UNWIND + EXTEND`, immutable per-depth stack frames, and zero divisions by `zero_fraction`
+//!   (`z_k`).
 //! - **Conditioned Pairwise Interactions** ([`TreeShapExplainer::explain_interactions_block_into`]):
 //!   Symmetric `p x p` SHAP interaction matrices whose row sums equal main attributions and whose
 //!   grand sum plus bias recovers exact raw ensemble predictions.

@@ -33,7 +33,7 @@ This pillar documents ArborSum's internal system design, architectural trade-off
 - [Forest Ensembles, Isolation Forest & Exact TreeSHAP](algorithms/forest-and-treeshap.md)
 
 ### Ecosystem, Roadmap & Benchmarks
-- [**Ecosystem Coverage & Competitive Capability Matrix**](ecosystem-coverage.md) — Deduplicated `v0.2.0` capability comparison across 7 domains against XGBoost, LightGBM, CatBoost, scikit-learn, Ranger, GRF, YDF, SHAP, Treelite/FIL/ONNX, and Rust rivals.
+- [**Ecosystem Coverage & Competitive Capability Matrix**](ecosystem-coverage.md) — Deduplicated `v0.2.1` capability comparison across 7 domains against XGBoost, LightGBM, CatBoost, scikit-learn, Ranger, GRF, YDF, SHAP, Treelite/FIL/ONNX, and Rust rivals.
 - [**Phased Roadmap & Future GPU Architecture**](roadmap.md) — Actionable release plan (`v0.3`–`v1.0`) with crate targets, acceptance gates, and zero-dep L0 preparation for `CubeCL`/CUDA GPU backends.
 - [**Benchmark & Numerical Parity Plan**](benchmark-plan.md) — Tiered real-world dataset matrix, 4-regime inference benchmarks, Forest/SHAP scaling, 8 synthetic stress regimes, parity tolerances, PMU discipline, and GPU harness design.
 

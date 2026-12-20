@@ -29,8 +29,8 @@ For every non-empty bin (`diff_count > 0`), subtraction checks three cancellatio
 
 In AVX2 (`simd_x86.rs`), trigger (3) avoids `vsqrtsd` on the hot path by testing the provably safe squared inequality `mg * mg <= CANCELLATION_R2_SAFE * diff_h` (where `CANCELLATION_R2_SAFE = R^2 * 0.999_999_999` and `mg <= 1e150`), achieving **`9.98x` speedup (`123.59 GB/s`)** over scalar with `0`-ULP parity. If ANY bin trips the guard, `subtract_histograms_in_place` returns `SubtractionStatus::NeedsRecompute` and `GbdtWorkspace` recomputes that leaf directly from rows.
 
-### 1.4 LPT Dynamic Work-Stealing & `O(1)` Skips
-In column-wise mode, `GbdtWorkspace` profiles each `ExecutionGroup`'s scan cost once (`ExecGroupCostProfile`), sorts active groups in Longest Processing Time (LPT) descending order, and claims them dynamically across `ThreadPool` with `O(1)` skips for empty sparse leaves/blocks and constant leaves.
+### 1.4 LPT Dynamic Work-Stealing, Fused Epochs & Score Slabs
+In column-wise mode, `GbdtWorkspace` profiles each `ExecutionGroup`'s scan cost once (`ExecGroupCostProfile`), sorts active groups in Longest Processing Time (LPT) descending order into 64-byte cache-line-aligned `HistWorkUnit` descriptors, and claims them dynamically across `ThreadPool` with `O(1)` skips for empty sparse leaves/blocks and constant leaves. For pure-`ColWise` / wide `Auto` runs under `deterministic = true`, each unbundled feature executes single-pass native 4-buffer AVX2 accumulation (`FourBufAccum`), while histogram subtraction + split evaluation are fused into a single lock-free barrier epoch and parallel score updates scatter across 64-byte-slab-disjoint ranges. Multiclass Softmax caches per-row `(s_k - max).exp()` values across classes and reduces across rows via single-epoch dynamic work-stealing (`wave_reduce_3`).
 
 ---
 
@@ -70,7 +70,7 @@ Let $T_\alpha(G) = \operatorname{sign}(G)\max(|G| - \alpha, 0)$. The unconstrain
 $$w_{\text{smooth}} = \frac{n \cdot w_{\text{clamp}} + \text{path\_smooth} \cdot w_{\text{parent}}}{n + \text{path\_smooth}}.$$
 When any clamp or smoothing shifts $w$ away from $w^*$, split gain evaluates the exact quadratic objective rather than $T_\alpha(G)^2 / (H + \lambda)$:
 $$J(G, H, w) = -\bigl(2 G w + (H + \lambda) w^2 + 2 \alpha |w|\bigr), \qquad \text{gain} = J_L + J_R - J_P.$$
-Candidates are accepted only if finite and strictly exceeding `min_split_gain.max(64 * f64::EPSILON * |J_P|)`, ranked by total order `(gain DESC, feature ASC, threshold_bin ASC, default_left DESC)`.
+Candidates are accepted only if finite and strictly exceeding `min_split_gain.max(64 * f64::EPSILON * |J_P|)`, ranked by total order `(gain DESC, feature ASC, threshold_bin ASC, default_left DESC)`. For the unconstrained numerical common path (`reg_alpha == 0.0`, no `max_delta_step`, `path_smooth == 0.0`, no monotone constraints, and zero missing values), `evaluate_numerical_feature_split_with_bounds` delegates the full-feature scan to `arborsum_core::kernels::scan_unconstrained_numerical_split` — a single-entry AVX2 `_mm256_div_pd` kernel computing 4 candidate thresholds per vector division with `0`-ULP `Scalar == Avx2` and `fast_unconstrained == general` bit identity (evaluating child leaf weights only once for the winning bin).
 
 ### 3.2 Exact Fisher Optimal Categorical Partitioning & Complement-Aware Bitsets
 For categorical features:

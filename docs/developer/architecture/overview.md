@@ -26,7 +26,7 @@ ArborSum is architected as a strictly acyclic, pure-Rust multi-crate workspace b
                                 v
                     +------------------------+
                     |   arborsum-core (L0)   |   #![deny(unsafe_code)]
-                    | Runtime, Arena, Quant, |   5 scoped unsafe files
+                    | Runtime, Arena, Quant, |   6 scoped unsafe files
                     | SIMD, Tree IR, Codecs  |   linearspan-core/blas 0.1.4
                     +------------------------+
                                 ^
@@ -39,7 +39,7 @@ ArborSum is architected as a strictly acyclic, pure-Rust multi-crate workspace b
 ### Enforced Workspace Invariants
 1. **Acyclic single-direction dependencies:** L1 crates (`arborsum-gbdt`, `arborsum-forest`, `arborsum-shap`) depend ONLY on `arborsum-core` and never on one another. Because every trainer produces `arborsum_core::TreeEnsemble` and `arborsum-shap` consumes `&arborsum_core::TreeEnsemble`, cross-crate interoperability requires zero coupling between algorithm crates.
 2. Only `arborsum-core` imports LinearSpan. The workspace enables runtime SIMD dispatch in `linearspan-blas` and keeps Rayon and Serde disabled. The complete production graph uses pure Rust 2024 with MSRV 1.88.
-3. **Strict `unsafe` quarantine:** L1 and L2 crates enforce `#![forbid(unsafe_code)]`. `arborsum-core` enforces `#![deny(unsafe_code)]` at crate root, permitting scoped `#[allow(unsafe_code)]` blocks exclusively inside five low-level files (detailed in [ADR-001](../decisions/ADR-001-zero-dep-core-and-unsafe-isolation.md)).
+3. **Strict `unsafe` quarantine:** L1 and L2 crates enforce `#![forbid(unsafe_code)]`. `arborsum-core` enforces `#![deny(unsafe_code)]` at crate root, permitting scoped `#[allow(unsafe_code)]` blocks exclusively inside six audited low-level files (detailed in [ADR-001](../decisions/ADR-001-zero-dep-core-and-unsafe-isolation.md)).
 
 ---
 
@@ -86,7 +86,7 @@ RowMajorView / ColMajorView / CsrView (zero-copy RowBlockView)
                                   │               │
                                   ▼               ▼
                       Tiled & Sequential CPU Inference    arborsum-shap
-                      • FlatArrayTree<6>                  • Gauss-Legendre Linear O(TLD)
+                      • Hybrid Top-6 FlatArrayTree + tail • Gauss-Legendre Linear O(TLD)
                       • 8-row deep ILP / ColMajor tile    • Division-free PathDependent O(TLD^2)
                       • Pool-free *_seq_into & leaf IDs   • Pairwise Interactions
                       • 0-ULP single==seq==1T==NT         • Interventional + Background Cover

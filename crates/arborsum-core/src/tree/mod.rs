@@ -1,6 +1,8 @@
 //! Cache-aligned flat decision-tree IR and low-latency CPU inference.
 //!
-//! This module is 100% safe Rust (`#![deny(unsafe_code)]`, zero `unsafe` blocks):
+//! This module enforces `#![deny(unsafe_code)]`; `ir.rs` is 100% safe Rust and targeted,
+//! audited `#[allow(unsafe_code)]` blocks are confined strictly to validated unchecked inner-loop
+//! indexing in `predict.rs` (verified by `0`-ULP safe scalar oracles and Miri strict-provenance):
 //!
 //! - [`TreeNode`]: 32-byte `#[repr(C, align(32))]` hot decision-tree node (two nodes per 64-byte
 //!   cache line) storing `f64` split thresholds / leaf outputs, forward topological child indices,
@@ -13,8 +15,9 @@
 //!   outputs, `Exp`, `Softmax`).
 //! - Single-row, pool-free sequential, checked `FlatTree` leaf-ID routing/visiting over
 //!   [`RowBlockView`](crate::dataset::RowBlockView), and zero-allocation 64-row × 32-tree
-//!   cache-tiled 4x/8x-unrolled parallel inference guaranteeing exact `fval <= threshold` parity
-//!   with [`NumericalBinMapper`](crate::binning::NumericalBinMapper), unconditional
+//!   cache-tiled Hybrid Top-6 `FlatArrayTree` + sparse tail and 4x/8x-unrolled parallel inference
+//!   guaranteeing exact `fval <= threshold` parity with
+//!   [`NumericalBinMapper`](crate::binning::NumericalBinMapper), unconditional
 //!   `NaN -> default_left` routing, deterministic `±inf` rejection, and `0`-ULP bit-exact
 //!   `single == seq == batch_1t == batch_nt` identity.
 

@@ -52,7 +52,7 @@ Faithfully maps every audited LightGBM C++ serialization invariant:
   - `MissingType::NaN`: routes only `NaN` via `default_left`.
 - **Categorical splits:** Decodes LSB-first `uint32_t` `cat_threshold` words indexed by `cat_boundaries` into 64-bit `FlatTree::cat_bitsets`. Because LightGBM routes `NaN`/negative/OOB categorical values unconditionally right, export performs a lossless child-swap whenever an ArborSum categorical node has `default_left == true`.
 - **Tree topology & scaling:** Decodes negative leaf indices `~leaf_id = -leaf_id - 1`, `num_leaves == 1` empty-array stumps, already-shrunk `leaf_value` (never double-multiplying `shrinkage`), `average_output` `1/N` scaling, BFS topological compaction (`parent < child`), and byte-exact `tree_sizes` header offsets on export.
-- **Explicit rejections:** Rejects linear trees (`is_linear=1`), custom sigmoid scales (`binary sigmoid:s` with `s != 1`), `regression sqrt`, `multiclassova`, `cross_entropy_lambda`, and `gblinear` with `ArborError::InvalidData`.
+- **Explicit rejections:** Rejects linear trees (`is_linear=1`), custom sigmoid scales (`binary sigmoid:s` with `s != 1`), `regression sqrt`, `cross_entropy_lambda`, and `gblinear` with `ArborError::InvalidData` (while supporting `multiclassova num_class:K sigmoid:1` for `K >= 3`).
 
 ### 2.2 XGBoost v3.5.0 JSON Codec (`io/xgboost.rs`)
 Faithfully maps every audited XGBoost C++ JSON invariant:
@@ -64,15 +64,15 @@ Faithfully maps every audited XGBoost C++ JSON invariant:
 
 ---
 
-## 3. Safe Branchless & Cache-Tiled CPU Inference (`tree/predict.rs`)
+## 3. Branchless Hybrid Top-6 & Cache-Tiled CPU Inference (`tree/predict.rs`)
 
-All inference code in `arborsum-core::tree` is **100% safe Rust (`#![deny(unsafe_code)]`)** and achieves up to `6.22` IPC on P-cores with `0`-ULP `single == 1T == NT` parity:
+Inference in `arborsum-core::tree` enforces `#![deny(unsafe_code)]`, with `tree/ir.rs` 100% safe Rust and targeted, audited `#[allow(unsafe_code)]` inner-loop indexing confined strictly to `tree/predict.rs` (verified to `0`-ULP against a safe scalar oracle and under Miri strict-provenance per `AGENTS.md` §3). It achieves up to `6.22` IPC on P-cores with `0`-ULP `single == seq == 1T == NT` parity:
 
 1. **Upfront deterministic `±inf` validation:** Scans input views once (in parallel above `16,384` cells) and reports the lexicographically earliest `(row, col)` infinity via `ArborError::InvalidFloat`.
 2. **Cache-tiled outer loop (`INFER_ROW_TILE = 64`, `INFER_TREE_TILE = 32`):** Keeps output accumulators and active tree nodes hot in L1d/L2 while preserving strict sequential tree summation `(((base_score + tree_0) + tree_1) + ... + tree_{T-1})` per row.
-3. **Four specialized safe kernels dispatched per tree:**
+3. **Specialized kernels dispatched per tree:**
    - **Constant stump fast path (`max_depth == 0`):** Adds scalar leaf value across the row tile without branching (`259.3 Mrows/s` on 200 stumps at 6T).
-   - **Safe stack-resident branchless `FlatArrayTree<6>`:** For standard numerical trees with `max_depth <= 6` and tile height $\ge 16$, materializes a complete binary heap array on the stack (`63` internal slots + `64` leaf slots; shallow leaves are replicated down to depth 6 as dummy self-routing nodes). Traverses 8 rows simultaneously with **zero data-dependent branches** (`idx = 2 * idx + 1 + usize::from(!go_left)`), allowing out-of-order CPUs to sustain `4.6–5.3` IPC and `3.75–8.89 Mrows/s`.
-   - **8-row deep ILP (`max_depth > 6`, numerical, standard):** Interleaves 8 independent pointer-chasing walks across 8 rows simultaneously to saturate memory-level parallelism (`6.22` IPC at depth 8).
+   - **Portable stack-resident branchless `FlatArrayTree<6>`:** For standard numerical trees with `max_depth <= 6` and tile height $\ge 16$, materializes a complete binary heap array on the stack (`63` internal slots + `64` leaf slots; shallow leaves are replicated down to depth 6 as dummy self-routing nodes). Traverses 8 rows simultaneously with **zero data-dependent branches** (`idx = 2 * idx + 1 + usize::from(!go_left)`), allowing out-of-order CPUs to sustain `4.6–5.3` IPC and `3.75–8.89 Mrows/s`.
+   - **Portable Hybrid Top-6 `FlatArrayTree` + sparse tail (`max_depth > 6`, numerical, standard):** Runs the branchless Top-6 `FlatArrayTree` over all rows in a 64-row L1d sub-tile, immediately resolves rows terminating at depth $\le 6$, and compacts only the remaining deeper-path rows into stack-resident sparse tail queues finished by 8-row/4-row interleaved ILP (falling back directly to 8-row deep ILP on small tiles).
    - **Mixed categorical / extended routing kernel:** Evaluates left/right categorical bitsets, `FLAG_STRICT_LT`, and `FLAG_ZERO_AS_MISSING` with exact parity.
-4. **Zero-allocation `ColMajorView` stack-tile transpose:** For narrow column-major inputs (`n_cols <= 64`), transposes row tiles (`64..=256` rows) into an odd-strided L1d-resident stack buffer (`~32.5 KiB`, avoiding 4K aliasing and L1d set conflicts) before invoking the row-major `FlatArrayTree<6>` kernel.
+4. **Zero-allocation `ColMajorView` stack-tile transpose:** For narrow column-major inputs (`n_cols <= 64`), transposes row tiles (`64..=256` rows) into an odd-strided L1d-resident stack buffer (`~32.5 KiB`, avoiding 4K aliasing and L1d set conflicts) before invoking the row-major `FlatArrayTree<6>` / Hybrid Top-6 kernel.

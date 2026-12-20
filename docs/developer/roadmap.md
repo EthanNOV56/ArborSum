@@ -1,6 +1,6 @@
 # ArborSum Phased Roadmap & Future GPU Architecture
 
-This roadmap charts ArborSum's progression from `v0.2.0` toward its target bar: **the most complete, accurate, fastest, and most ergonomic tree-model foundation in Rust, with portable and datacenter GPU backend support**.
+This roadmap charts ArborSum's progression from `v0.2.1` toward its target bar: **the most complete, accurate, fastest, and most ergonomic tree-model foundation in Rust, with portable and datacenter GPU backend support**.
 
 Every item respects the engineering invariants in [`AGENTS.md`](../../AGENTS.md):
 - **Acyclic layers:** `arborsum-core` (L0) $\to$ `arborsum-gbdt` / `arborsum-forest` / `arborsum-shap` (L1) $\to$ `arborsum` (L2) $\to$ `arborsum-bench` (dev).
@@ -138,6 +138,6 @@ Focus: Production-scale self-tuning, extreme-scale memory/bandwidth optimization
 
 ## Related Documents
 
-- [**Ecosystem Coverage & Competitive Capability Matrix**](ecosystem-coverage.md) — Current `v0.2.0` ground-truth comparison across 7 domains.
+- [**Ecosystem Coverage & Competitive Capability Matrix**](ecosystem-coverage.md) — Current `v0.2.1` ground-truth comparison across 7 domains.
 - [**Benchmark & Numerical Parity Plan**](benchmark-plan.md) — Concrete datasets, stress tests, parity tolerances, and hardware PMU protocol for gating every phase above.
 - [**Verification & Differential Oracle Architecture**](architecture/verification-and-oracles.md) — Testing hierarchy and Miri/oracle contracts.

@@ -774,7 +774,7 @@ struct BenchM4Args {
     /// Maximum leaves per tree (`num_leaves` / `max_leaves`).
     #[arg(long, default_value_t = 63)]
     num_leaves: u32,
-    /// Enforce bit-exact `1T == NT` and `ColWise == RowWise == Auto` determinism.
+    /// Enforce bit-exact `1T == NT` determinism within each parallel mode.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     deterministic: bool,
     /// Run fast smoke dimensions and iteration counts for CI and verification.
@@ -908,7 +908,7 @@ enum M6SuiteArg {
     /// Run only Suite 1 (native `.arbor`/JSON codecs and bidirectional LightGBM/XGBoost interop).
     #[value(name = "interop-parity")]
     InteropParity,
-    /// Run only Suite 2 (safe `FlatArrayTree<6>`, 8-row ILP, stumps, `ColMajor`/`Csr`, mixed cat).
+    /// Run only Suite 2 (Hybrid Top-6 `FlatArrayTree`, 8-row ILP, stumps, `ColMajor`/`Csr`, mixed cat).
     #[value(name = "inference-sprint")]
     InferenceSprint,
     /// Run only Suite 3 (hotspot subtraction/histogram micro-kernels and M3/M4/M5 training sprint).

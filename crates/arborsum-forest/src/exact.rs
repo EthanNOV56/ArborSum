@@ -1,10 +1,11 @@
-//! Shared continuous `f64` exact split-finding engine backing:
+//! Shared continuous exact split-finding engine backing:
 //!
 //! 1. **Built-in Exact Numeric & Categorical Splitting** ([`SplitStrategy::Exact`](crate::SplitStrategy::Exact)
-//!    and [`ExactForestWorkspace`]): continuous `f64` split search with hybrid presort / L1d
-//!    per-node sorting, tie grouping, subtraction-free suffix accumulation, overflow-safe midpoint
-//!    thresholds, exact `NaN` routing, raw categorical splitting, honesty, and zero-allocation
-//!    workspaces.
+//!    and [`ExactForestWorkspace`]): continuous exact split search backed by native 4-byte `f32`
+//!    columns (preserving full `f64` columns for `f64` inputs), packed 8-byte `(f32, u32)` radix
+//!    sort keys, selective presorting + L1d per-node sorting, tie grouping, subtraction-free
+//!    suffix accumulation, overflow-safe midpoint thresholds, exact `NaN` routing, raw
+//!    categorical splitting, honesty, and zero-allocation workspaces.
 //! 2. **Domain-Neutral Custom Split Rules** ([`ExactSplitRule`], [`ExactCustomForestBuilder`],
 //!    [`FittedExactCustomForest`], [`ExactCustomForestWorkspace`], [`TreeSampleSplit`],
 //!    [`CustomFitError`]): statically dispatched, zero-allocation custom numerical split scoring

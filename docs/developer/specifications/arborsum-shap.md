@@ -1,6 +1,6 @@
 # Specification: `arborsum-shap` (L1)
 
-- **Crate:** `crates/arborsum-shap` (`version = "0.2.0"`, `edition = "2024"`, `rust-version = "1.88"`)
+- **Crate:** `crates/arborsum-shap` (`version = "0.2.1"`, `edition = "2024"`, `rust-version = "1.88"`)
 - **Dependencies:** `arborsum-core` only
 - **Safety Policy:** `#![forbid(unsafe_code)]` (100% safe Rust)
 
@@ -25,7 +25,7 @@
   - `out[base + p * p] = expected_values[k]`.
 
 ### `TreeShapConfig`
-- `TreeShapAlgorithm`: `Auto` (selects `Linear`), `Linear` (Gauss-Legendre $O(T L \lceil D / 2 \rceil)$), `PathDependent` (division-free $O(T L D^2)$).
+- `TreeShapAlgorithm`: `Auto` (selects `PathDependent` for trivial `max_depth <= 1` ensembles and `Linear` for `max_depth >= 2`), `Linear` (Gauss-Legendre $O(T L \lceil D / 2 \rceil)$ with division-free precomputed edge quadrature tables & dynamic row tiling), `PathDependent` (division-free $O(T L D^2)$).
 - `CoverSource`: `Auto` (prefers `sum_hess` per tree when all leaves have finite `sum_hess > 0.0`, falling back to `sample_count` otherwise), `SampleCount`, `SumHess`.
 - `TreeShapConfig`: `new`, `with_algorithm`, `with_cover_source`, `with_threads`, `with_parallelism`, `validate`.
 

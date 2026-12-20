@@ -1,6 +1,6 @@
 # ArborSum User Guide
 
-This guide walks through common production workflows in **ArborSum** (`v0.2.0`): selecting crates, feeding dense/sparse/streaming tabular data, training GBDT and forest ensembles, running zero-allocation CPU inference, computing exact TreeSHAP explanations, and exchanging models with LightGBM and XGBoost.
+This guide walks through common production workflows in **ArborSum** (`v0.2.1`): selecting crates, feeding dense/sparse/streaming tabular data, training GBDT and forest ensembles, running zero-allocation CPU inference, computing exact TreeSHAP explanations, and exchanging models with LightGBM and XGBoost.
 
 ---
 
@@ -10,18 +10,18 @@ Add the L2 facade crate `arborsum` for access to every algorithm and codec under
 
 ```toml
 [dependencies]
-arborsum = "0.2.0"
+arborsum = "0.2.1"
 ```
 
 Or depend selectively on individual L0/L1 crates to keep compile times minimal:
 
 | Need | Dependency | Notes |
 | --- | --- | --- |
-| Inference & `.arbor`/JSON/LightGBM/XGBoost codecs only | `arborsum-core = "0.2.0"` | Pure Rust with LinearSpan `0.1.4` |
-| Histogram GBDT training & inference | `arborsum-gbdt = "0.2.0"` | `#![forbid(unsafe_code)]`, depends only on `arborsum-core` |
-| CART, Random Forest, ExtraTrees, Isolation Forest | `arborsum-forest = "0.2.0"` | `#![forbid(unsafe_code)]`, depends only on `arborsum-core` |
-| Exact TreeSHAP over any `TreeEnsemble` | `arborsum-shap = "0.2.0"` | `#![forbid(unsafe_code)]`, depends only on `arborsum-core` |
-| Full suite under one facade | `arborsum = "0.2.0"` | Re-exports `core`, `io`, `gbdt`, `forest`, `shap` |
+| Inference & `.arbor`/JSON/LightGBM/XGBoost codecs only | `arborsum-core = "0.2.1"` | Pure Rust with LinearSpan `0.1.4` |
+| Histogram GBDT training & inference | `arborsum-gbdt = "0.2.1"` | `#![forbid(unsafe_code)]`, depends only on `arborsum-core` |
+| CART, Random Forest, ExtraTrees, Isolation Forest | `arborsum-forest = "0.2.1"` | `#![forbid(unsafe_code)]`, depends only on `arborsum-core` |
+| Exact TreeSHAP over any `TreeEnsemble` | `arborsum-shap = "0.2.1"` | `#![forbid(unsafe_code)]`, depends only on `arborsum-core` |
+| Full suite under one facade | `arborsum = "0.2.1"` | Re-exports `core`, `io`, `gbdt`, `forest`, `shap` |
 
 Every publishable crate targets **Rust 2024** and **MSRV 1.88**. Cargo resolves `linearspan-core` and `linearspan-blas` through `arborsum-core`. You need no native BLAS installation or C/C++ toolchain.
 
@@ -208,7 +208,7 @@ fn train_forests(
 
 ### 4.2 Honest Forests, Kernel Weights, Exact Splitters & Custom Split Rules
 - **Honest subsampling & sparse kernel weights:** Configure `.with_honesty(HonestConfig::new(0.5))` and `.with_leaf_membership(true)` on `RandomForestConfig` or `ExtraTreesConfig` to split each tree's sample into disjoint structure ($I_1$) and estimation ($I_2$) halves, prune empty estimation leaves, and query exact normalized training-row weights via `kernel_weights_block` / `kernel_weights_block_seq` / `kernel_weights_row_f64_into` (`SparseKernelWeights`).
-- **Exact numerical splitting (`SplitStrategy::Exact`):** Switch from histogram binning to exact numerical cut scanning (with hybrid presort / L1d per-node sort and overflow-safe midpoints) via `.with_split_strategy(SplitStrategy::Exact)` or reusable `ExactForestWorkspace`. Fitted models return `bin_mappers() == None` under `Exact` and expose exact `node_impurities()` / `tree_node_impurities(t)` across both strategies.
+- **Exact numerical splitting (`SplitStrategy::Exact`):** Switch from histogram binning to exact numerical cut scanning (native 4-byte `f32` column storage, packed 8-byte `(f32, u32)` radix sort keys, selective presorting + L1d per-node sorting, and overflow-safe midpoints) via `.with_split_strategy(SplitStrategy::Exact)` or reusable `ExactForestWorkspace`. Fitted models return `bin_mappers() == None` under `Exact` and expose exact `node_impurities()` / `tree_node_impurities(t)` across both strategies.
 - **Custom exact split rules:** Implement `ExactSplitRule` and fit through `ExactCustomForestBuilder` with explicit `TreeSampleSplit::{InBag, Honest}` partitions to run zero-allocation, statically dispatched split criteria while reusing ArborSum's exact sorting, parallel tree building, leaf membership, kernel weights, and `TreeEnsemble` inference/SHAP stack.
 - **Classification criteria:** `ClassificationCriterion` supports `Gini`, base-2 `Entropy`, and natural-log `EntropyLn`, plus single-class binary folds and opt-in `soft_binary_targets`.
 
@@ -242,7 +242,7 @@ fn detect_anomalies(x: RowMajorView<'_, f32>) -> Result<Vec<bool>> {
 
 | Use Case | Recommended API | Complexity | Notes |
 | --- | --- | --- | --- |
-| Any ArborSum model or LightGBM `.txt` import (has `TreeNodeStat`) | `TreeShapExplainer::from_ensemble` (`TreeShapAlgorithm::Auto` -> `Linear`) | $O(T L \lceil D / 2 \rceil)$ | Positive-weight Gauss-Legendre quadrature ($\kappa = 1.0$) |
+| Any ArborSum model or LightGBM `.txt` import (has `TreeNodeStat`) | `TreeShapExplainer::from_ensemble` (`TreeShapAlgorithm::Auto` -> `PathDependent` for `max_depth <= 1`, `Linear` for `max_depth >= 2`) | $O(T L \lceil D / 2 \rceil)$ | Positive-weight Gauss-Legendre quadrature ($\kappa = 1.0$) with precomputed division-free edge tables & dynamic row tiling |
 | Explicit Lundberg Alg. 2 reference | `TreeShapConfig::new().with_algorithm(TreeShapAlgorithm::PathDependent)` | $O(T L D^2)$ | Division-by-`zero_fraction`-free unscaled polynomials |
 | Pairwise SHAP interactions $\Phi_{i,j}(x)$ | `TreeShapExplainer::explain_interactions_block_into` | $O(T U_f L \lceil D / 2 \rceil)$ | Output layout `n_rows * K * (p * p + 1)` |
 | Interventional background attribution or XGBoost `.json` (`stats == None`) | `InterventionalTreeShapExplainer::new` | $O(M \cdot T \cdot L)$ | Exact Lundberg Alg. 3 over reference background $Z$ |
@@ -297,7 +297,7 @@ fn predict_zero_alloc(
 - For caller-thread batch inference without a thread pool, every layout (`RowMajorView`, `ColMajorView`, `CsrView`, `RowBlockView`) supports allocation-free `*_seq_into` methods across `TreeEnsemble`, `GbdtModel`, and all 7 fitted `arborsum-forest` models (e.g., `model.predict_row_major_f64_seq_into(view, false, &mut out)?`). All `*_seq_into` paths match `ThreadPool::new(1)` to `0` ULP.
 - For leaf-ID routing without a thread pool, `FlatTree::predict_leaf_block_seq_into` and `FlatTree::visit_leaf_block_seq` route any `RowBlockView` (including strided `ColMajorView`) to dense leaf IDs in `0..num_leaves()` with `O(1)` node lookup via `FlatTree::leaf_node_indices()`.
 - Single-row inference (`predict_row_f32` / `predict_row_f64`), sequential batch inference, 1-thread batch inference, and N-thread batch inference are guaranteed **`0`-ULP bit-identical**.
-- Shallow trees (`max_depth <= 6`, non-categorical, standard routing) automatically execute via the safe stack-resident branchless `FlatArrayTree<6>` 8-row kernel; deeper trees use 8-row interleaved ILP; narrow `ColMajorView` inputs automatically transpose through an L1d stack tile.
+- Standard numerical trees automatically execute via the portable stack-resident branchless `FlatArrayTree<6>` 8-row kernel (for `max_depth <= 6`) or Hybrid Top-6 `FlatArrayTree` + sparse tail / 8-row interleaved ILP (for `max_depth > 6`); narrow `ColMajorView` inputs automatically transpose through an L1d stack tile.
 
 ---
 

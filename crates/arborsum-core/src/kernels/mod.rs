@@ -9,8 +9,9 @@
 //!   [`transpose_row_to_col_widening`]).
 //! - [`histogram`]: Cache-line-isolated [`LeafHistLayout`], zero-allocation parallel leaf
 //!   gradient gathering, 4-buffer stack-unrolled dense and 3-tier sparse histogram builders
-//!   with `0`-ULP `Scalar == Avx2` bit identity, vectorized histogram merge, and 3-trigger
-//!   cancellation-guarded subtraction.
+//!   with `0`-ULP `Scalar == Avx2` bit identity, vectorized histogram merge, 3-trigger
+//!   cancellation-guarded subtraction, and single-entry AVX2 unconstrained numerical split
+//!   scanning ([`scan_unconstrained_numerical_split`]).
 //! - [`objective`]: Overflow- and cancellation-free objective micro-kernels (`L2`, `L1`, `Huber`,
 //!   `Quantile`, `Poisson`, `Tweedie`, `BinaryLogLoss`, `MulticlassSoftmax`, `LambdaRank`),
 //!   exact zero-allocation regularized weighted quantile/median leaf solver, deterministic

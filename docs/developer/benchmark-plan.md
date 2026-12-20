@@ -4,7 +4,7 @@ This document specifies ArborSum's comprehensive benchmarking, cross-ecosystem a
 
 ---
 
-## 1. Existing `arborsum-bench` Baseline (`v0.2.0`)
+## 1. Existing `arborsum-bench` Baseline (`v0.2.1`)
 
 `arborsum-bench` already provides:
 - **Deterministic Synthetic Milestones (`bench-m1`–`bench-m7`):** Five canonical workloads (`DenseRegression`, `DenseBinary`, `StreamingQuantPanel`, `WideSparseEfb`, `CategoricalRich`).
@@ -136,7 +136,7 @@ When `arborsum-gpu-cubecl` (and optional `arborsum-gpu-cuda`) land in Phase 4, e
 
 ## Related Documents
 
-- [**Ecosystem Coverage & Competitive Capability Matrix**](ecosystem-coverage.md) — Current `v0.2.0` baseline across all 7 domains.
+- [**Ecosystem Coverage & Competitive Capability Matrix**](ecosystem-coverage.md) — Current `v0.2.1` baseline across all 7 domains.
 - [**Phased Roadmap & Future GPU Architecture**](roadmap.md) — Releases and acceptance gates verified by this benchmark plan.
 - [**Reproducibility Manifest**](../verification/reproducibility-manifest.md) — Existing measured M5/M6 benchmark tables and M7 protocol.
 - [**Verification & Differential Oracle Architecture**](architecture/verification-and-oracles.md) — Unit/property/Miri/oracle testing layers.

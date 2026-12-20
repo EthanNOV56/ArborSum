@@ -1,6 +1,6 @@
 # Ecosystem Coverage & Competitive Capability Matrix
 
-This document benchmarks **ArborSum** (`v0.2.0`) against the major C++/Python and Rust tree-model ecosystems across seven technical domains. Every ArborSum status cell is grounded directly in the current workspace codebase (`arborsum-core`, `arborsum-gbdt`, `arborsum-forest`, `arborsum-shap`, `arborsum`, and `arborsum-bench`).
+This document benchmarks **ArborSum** (`v0.2.1`) against the major C++/Python and Rust tree-model ecosystems across seven technical domains. Every ArborSum status cell is grounded directly in the current workspace codebase (`arborsum-core`, `arborsum-gbdt`, `arborsum-forest`, `arborsum-shap`, `arborsum`, and `arborsum-bench`).
 
 **Status Legend:**
 - **Implemented** — Present and verified in production crate code.
@@ -11,7 +11,7 @@ This document benchmarks **ArborSum** (`v0.2.0`) against the major C++/Python an
 
 ---
 
-## ArborSum's Existing Structural Advantages (`v0.2.0`)
+## ArborSum's Existing Structural Advantages (`v0.2.1`)
 
 Before examining remaining gaps, several architectural foundations already differentiate ArborSum from both Rust and C++ rivals:
 
@@ -26,7 +26,7 @@ Before examining remaining gaps, several architectural foundations already diffe
 
 ## Domain 1: Data, Binning & Memory
 
-| Capability | ArborSum (`v0.2.0`) | XGBoost | LightGBM | CatBoost | sklearn (HGB/RF) | Ranger / GRF / YDF | Rust Rivals (Perpetual / Forust / smartcore / linfa) |
+| Capability | ArborSum (`v0.2.1`) | XGBoost | LightGBM | CatBoost | sklearn (HGB/RF) | Ranger / GRF / YDF | Rust Rivals (Perpetual / Forust / smartcore / linfa) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Dense & Strided Views** | **Implemented** (`RowMajorView`, `ColMajorView` + `try_new_strided`, `f32`/`f64`) | `DMatrix` / `QuantileDMatrix` | `Dataset` | `Pool` | NumPy `f64`/`f32` | Dense C++ matrices | Perpetual: `Matrix` & `ColumnarMatrix`; Forust: `Matrix` |
 | **Sparse Input Views** | **Partial** (`CsrView` `f32`/`f64`; no CSC/COO) | CSR, CSC, COO | CSR, CSC | CSR | CSR, CSC | Ranger: sparse/2-bit SNP; YDF: sparse | Forust/Perpetual: dense only |
@@ -42,7 +42,7 @@ Before examining remaining gaps, several architectural foundations already diffe
 
 ## Domain 2: GBDT Algorithms, Objectives & Metrics
 
-| Capability | ArborSum (`v0.2.0`) | XGBoost | LightGBM | CatBoost | sklearn HGB | Perpetual / Forust |
+| Capability | ArborSum (`v0.2.1`) | XGBoost | LightGBM | CatBoost | sklearn HGB | Perpetual / Forust |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Tree Growth Policies** | **Partial** (`LeafWise`, `DepthWise`; **Oblivious/Symmetric** planned) | `depthwise`, `lossguide` | Leaf-wise (depth-bounded) | **Symmetric (oblivious, default)**, `Depthwise`, `Lossguide`, `Region` | Leaf-wise | Leaf-wise / depth-wise (`forust`); self-generalizing leaf-wise (`perpetual`) |
 | **Boosting Modes** | **Implemented** (`Gbdt`, `Rf`, `Dart` w/ LightGBM & XGBoost normalization) | `gbtree`, `gblinear`, `dart`, RF | `gbdt`, `rf`, `dart` | `Plain`, **Ordered Boosting** | Standard GBDT | Standard GBDT (`forust`); Self-generalizing (`perpetual`) |
@@ -63,7 +63,7 @@ Before examining remaining gaps, several architectural foundations already diffe
 
 > **Architectural Boundary (`arborsum-forest`):** ArborSum does **not** implement domain-specific statistical forest estimators (Causal Forest, Instrumental/Multi-arm Causal Forest, Survival Forest, Local Linear Forest, or Objective-Bayes / IJ CI & variance estimators). Those belong in downstream statistical modeling crates (e.g., econometrics, causal, and survival layers). Instead, `arborsum-forest` provides general, zero-overhead **statistical forest engine primitives**—building on `HonestConfig`, `ForestLeafMembership`, `SparseKernelWeights`, and `ExactSplitRule`—alongside pure tree-engine primitives (SPORF, Extended IForest, Nembrini corrected MDI, OOB permutation importance).
 
-| Capability | ArborSum (`v0.2.0`) | scikit-learn | Ranger | GRF | YDF | NGBoost / PGBM / River |
+| Capability | ArborSum (`v0.2.1`) | scikit-learn | Ranger | GRF | YDF | NGBoost / PGBM / River |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **CART, Random Forest & ExtraTrees** | **Implemented** (`Cart*`, `RandomForest*`, `ExtraTrees*` w/ both `Histogram` & `Exact` splitters, `max_depth <= 64`) | CART, RF, ExtraTrees (exact) | RF, ExtraTrees (`num_random_splits`) | Regression/Probability forests | CART, RF, ExtraTrees | N/A |
 | **Isolation Forest & Extended IForest** | **Partial** (continuous raw-`f64` `IsolationForest` w/ exact $c(n)$ LUT + Euler-Maclaurin; **Extended IForest** hyperplane splits planned in `v0.5`) | Standard `IsolationForest` | None | None | `IsolationForest` | River: Half-Space Trees |
@@ -81,7 +81,7 @@ Before examining remaining gaps, several architectural foundations already diffe
 
 > **Deduplication Note:** ArborSum (`arborsum-shap`) **already implements** exact $O(T L \lceil D/2 \rceil)$ **Gauss-Legendre Linear TreeSHAP** (`TreeShapAlgorithm::Linear`, default via `Auto` for `max_depth >= 2`), exact $O(T L D^2)$ division-free **Path-Dependent TreeSHAP**, exact **Pairwise SHAP Interactions**, **Interventional TreeSHAP**, **empirical background cover calibration** (`from_background_cover`), and **multi-output** explanations across all native and imported `TreeEnsemble` models. The table below distinguishes these existing capabilities from the remaining upstream `shap` (2026 Quadrature-TreeSHAP) and ecosystem deltas.
 
-| Capability | ArborSum (`v0.2.0`) | Upstream `shap` (incl. 2026 Quadrature-TreeSHAP) | LinearTreeSHAP / FastTreeSHAP | XGBoost / LightGBM / CatBoost Built-in |
+| Capability | ArborSum (`v0.2.1`) | Upstream `shap` (incl. 2026 Quadrature-TreeSHAP) | LinearTreeSHAP / FastTreeSHAP | XGBoost / LightGBM / CatBoost Built-in |
 | :--- | :--- | :--- | :--- | :--- |
 | **Universal Multi-Family Ensemble Support** | **Implemented** (GBDT, CART, RF, ET, IForest, `.arbor`/JSON, LightGBM `.txt`, XGBoost `.json`, native categorical bitsets & missing flags) | Python model adapters for XGBoost, LightGBM, CatBoost, sklearn | Adapter-dependent (limited native unordered categoricals) | Own models only |
 | **Exact Path-Dependent Values** | **Implemented** (`Linear` Gauss-Legendre $O(T L \lceil D/2 \rceil)$ default + `PathDependent` division-free $O(T L D^2)$) | **Quadrature-TreeSHAP** $O(T L D)$ (2026 default) + Lundberg $O(T L D^2)$ | LinearTreeSHAP $O(T L D)$ (Chebyshev interp; unstable at $D \gtrsim 20$); FastTreeSHAP v2 (high memory) | Lundberg $O(T L D^2)$ (XGBoost also has GPUTreeSHAP) |
@@ -95,7 +95,7 @@ Before examining remaining gaps, several architectural foundations already diffe
 
 ## Domain 5: Fast Inference, Serialization & Model Interop
 
-| Capability | ArborSum (`v0.2.0`) | Treelite / TL2cgen | RAPIDS cuML FIL | YDF Serving | `lleaves` / oneDAL / ONNX Runtime |
+| Capability | ArborSum (`v0.2.1`) | Treelite / TL2cgen | RAPIDS cuML FIL | YDF Serving | `lleaves` / oneDAL / ONNX Runtime |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Single-Row & Batch CPU Inference** | **Implemented** (cache-tiled `64×32`, branchless `FlatArrayTree<6>` + hybrid Top-6 + sparse tail, 8-row deep ILP `ThinRowPtr`, `ColMajor` stack-tile transpose, pool-free `*_seq_into`, `0`-ULP `single == 1T == NT == seq`) | GTIL reference interpreter + TL2cgen C99 codegen | CPU DFS/BFS multi-threaded | Highway SIMD (`QuickScorerExtended`), 8-bit LUT | `lleaves`: LLVM JIT; oneDAL: hand-tuned AVX-512; ORT: C++ evaluator |
 | **QuickScorer Bitvector Inference** | **Planned** (`docs/ARCHITECTURE.md` §3.4; $\le 64$-leaf bitmask batch SIMD) | No | No | **Flagship** (`QuickScorerExtended` + Highway AVX2/AVX-512/NEON) | No |
@@ -109,7 +109,7 @@ Before examining remaining gaps, several architectural foundations already diffe
 
 ## Domain 6: Ergonomics, API & Zero-Tuning UX
 
-| Capability | ArborSum (`v0.2.0`) | XGBoost / LightGBM | CatBoost | sklearn HGB | Perpetual / Forust |
+| Capability | ArborSum (`v0.2.1`) | XGBoost / LightGBM | CatBoost | sklearn HGB | Perpetual / Forust |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Builder API & Presets** | **Implemented** (fluent `.with_*()`, 13 `BoostingConfig` objective presets, `From<ForestConfig>`, curated `arborsum::prelude::*`) | Low-level Booster + sklearn wrapper | Unified `CatBoost*` + `Pool` | Gold-standard zero-boilerplate estimator | Fluent setters w/ deferred `fit()` validation |
 | **Error Semantics** | **Implemented** (structured `ArborError` + `CustomFitError<E>`, strict non-clamping validation) | Exceptions / error codes | Exceptions | `ValueError` | `PerpetualError` / `ForustError` |
@@ -122,7 +122,7 @@ Before examining remaining gaps, several architectural foundations already diffe
 
 ## Domain 7: Parallelism, SIMD, Determinism & GPU Backend
 
-| Capability | ArborSum (`v0.2.0`) | XGBoost | LightGBM | CatBoost | Rust Rivals (Perpetual / Forust) |
+| Capability | ArborSum (`v0.2.1`) | XGBoost | LightGBM | CatBoost | Rust Rivals (Perpetual / Forust) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Thread Pool & Topology** | **Implemented** (custom spin-then-park `ThreadPool`, Linux sysfs + affinity `CpuTopology` excluding off-ring L3-less cores, `RAYON_NUM_THREADS` respected) | OpenMP | OpenMP | Custom C++ thread pool | Rayon |
 | **Determinism Contract** | **Implemented** (`0`-ULP `1T == NT` within each `ParallelMode` + `Unbundled == Lossless EFB`) | Fixed-thread deterministic on CPU; fixed-point deterministic on GPU | `deterministic=true` (requires pinning col/row mode) | Fixed-thread deterministic on CPU; opt-in on GPU | Fixed-mode deterministic (`forust` tiled mode drifts) |

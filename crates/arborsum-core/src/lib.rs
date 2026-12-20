@@ -10,13 +10,14 @@
 //! - [`dataset`]: Zero-copy validated matrix views and 64-byte aligned quantized datasets.
 //! - [`error`]: Structured failure modes ([`ArborError`], [`Result`]).
 //! - [`io`]: Zero-dependency `.arbor` v1 binary, strict RFC-8259 JSON, and LightGBM/XGBoost codecs.
-//! - [`kernels`]: Scalar and AVX2 histogram accumulation, guarded subtraction, and objective
-//!   micro-kernels.
+//! - [`kernels`]: Scalar and AVX2 histogram accumulation, guarded subtraction, unconstrained
+//!   numerical split scanning, and objective micro-kernels.
 //! - [`parallel`]: Topology-aware spin-then-park thread pool and cache-line padding.
 //! - [`partition`]: Branchless scalar and AVX2 zero-allocation sample partitioning.
 //! - [`rng`]: Bit-exact deterministic PRNGs ([`SplitMix64`], [`Xoshiro256PlusPlus`]).
 //! - [`synthetic`]: Five canonical deterministic synthetic benchmark workloads.
-//! - [`tree`]: Cache-aligned flat decision-tree IR and zero-allocation tiled CPU inference.
+//! - [`tree`]: Cache-aligned flat decision-tree IR and zero-allocation Hybrid Top-6 + sparse
+//!   tail tiled CPU inference.
 //! - [`types`]: Cache- and SIMD-friendly numeric primitives ([`GradHess`], [`HistBin`],
 //!   [`FeatureKind`]).
 
@@ -65,7 +66,7 @@ pub use kernels::{
     BINARY_INIT_PROB_EPS, BINARY_LOGLOSS_HESS_FLOOR, DENSE_U16_MAX_4BUF_BINS, FeatureHistSlotMeta,
     GLM_HESS_FLOOR, KernelBackend, LAMBDARANK_MAX_RELEVANCE, LAMBDARANK_SIGMA, LambdaRankScratch,
     LeafHistLayout, MULTICLASS_INIT_PROB_EPS, POISSON_SCORE_CLAMP, QuantileRenewalParams,
-    SubtractionStatus, TWEEDIE_SCORE_CLAMP, binary_logloss_grad_hess_f64,
+    SubtractionStatus, TWEEDIE_SCORE_CLAMP, UnconstrainedSplitWinner, binary_logloss_grad_hess_f64,
     binary_logloss_init_score, binary_logloss_init_score_slice, binary_logloss_sample,
     build_column_histogram_contiguous, build_column_histogram_contiguous_f64,
     build_column_histogram_det_block_contiguous, build_column_histogram_det_block_contiguous_f64,
@@ -110,8 +111,9 @@ pub use kernels::{
     multiclass_softmax_row_grad_hess_f64, poisson_grad_hess_f64, poisson_init_score,
     poisson_init_score_slice, poisson_loss_sample, quantile_grad_hess_f64, quantile_init_score,
     quantile_init_score_slice, quantile_loss_sample, reconstruct_most_freq_bin_from_hist,
-    sigmoid_f64, sigmoid_pair_f64, solve_regularized_weighted_quantile_in_place,
-    subtract_histograms, subtract_histograms_in_place, tweedie_grad_hess_f64, tweedie_init_score,
+    scan_unconstrained_numerical_split, sigmoid_f64, sigmoid_pair_f64,
+    solve_regularized_weighted_quantile_in_place, subtract_histograms,
+    subtract_histograms_in_place, tweedie_grad_hess_f64, tweedie_init_score,
     tweedie_init_score_slice, tweedie_loss_sample, validate_binary_targets,
     validate_binary_targets_slice, validate_l2_targets, validate_l2_targets_slice,
     validate_lambdarank_query_weights, validate_lambdarank_query_weights_slice,

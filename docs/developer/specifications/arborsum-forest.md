@@ -1,6 +1,6 @@
 # Specification: `arborsum-forest` (L1)
 
-- **Crate:** `crates/arborsum-forest` (`version = "0.2.0"`, `edition = "2024"`, `rust-version = "1.88"`)
+- **Crate:** `crates/arborsum-forest` (`version = "0.2.1"`, `edition = "2024"`, `rust-version = "1.88"`)
 - **Dependencies:** `arborsum-core` only
 - **Safety Policy:** `#![forbid(unsafe_code)]` (100% safe Rust)
 
@@ -43,7 +43,7 @@ Every estimator and fitted model is `Send + Sync` and compiles directly into a v
 - **Supervised models:** `fit_block[_f64|_targets][_with_pool]`, `fit_row_major_{f32,f64}`, `fit_quantized[_f64|_targets][_with_pool]`; accessors `ensemble`, `into_ensemble`, `bin_mappers() -> Option<&BinMappers>` (`None` under `SplitStrategy::Exact`), `node_impurities() -> &[f64]`, `tree_node_impurities(tree_idx) -> Result<&[f64]>`, `leaf_membership() -> Option<&ForestLeafMembership>`, `kernel_weights_{row_f32_into,row_f64_into,block,block_with_pool,block_seq}`; zero-OOB rows return `NaN` (`oob_score() == Some(f64::NAN)` when no row is OOB); regression & classification predictions including pool-free allocation-free `*_seq_into` across all 7 input layouts (`RowBlockView`, `RowMajorView` `f32`/`f64`, `ColMajorView` `f32`/`f64`, `CsrView` `f32`/`f64`).
 - **Isolation Forest:** `fit_block[_with_pool]`, `fit_row_major_{f32,f64}`; accessors `ensemble`, `into_ensemble`, `subsample_size`, `normalization_c`, `threshold`; inference `mean_path_length_row_{f32,f64}`, `anomaly_score_*` (including pool-free `*_seq_into` across all 7 layouts), `predict_is_anomaly_*`.
 - **Leaf membership & sparse kernel weights (`membership`):** `ForestLeafMembership` (compact two-level CSR mapping `(tree, leaf) -> (train_indices, normalized_weights)`) and `SparseKernelWeights` (`n_query_rows`, `n_train_rows`, `nnz`, `row(q)`, `as_csr_view`, `into_parts`, satisfying $\sum_i \alpha_i(x) = 1.0$ with `0`-ULP `1T == NT == seq` parity).
-- **Exact & custom split rules (`exact`):** `ExactForestWorkspace`, `ExactSplitRule`, `NodeSplitContext`, `SortedNumericalFeature` (`threshold_at_cut`), `NumericalSplitChoice`, `TreeSampleSplit::{InBag, Honest}`, `CustomFitError::{Arbor, Rule}`, `ExactCustomForestBuilder`, `ExactCustomForestWorkspace`, `FittedExactCustomForest` (`into_ensemble`, `into_parts`).
+- **Exact & custom split rules (`exact`):** `ExactForestWorkspace` (backed by native 4-byte `f32` column storage, packed 8-byte `(f32, u32)` radix sort keys, and selective presorting alongside full `f64` input support), `ExactSplitRule`, `NodeSplitContext`, `SortedNumericalFeature` (`threshold_at_cut`), `NumericalSplitChoice`, `TreeSampleSplit::{InBag, Honest}`, `CustomFitError::{Arbor, Rule}`, `ExactCustomForestBuilder`, `ExactCustomForestWorkspace`, `FittedExactCustomForest` (`into_ensemble`, `into_parts`).
 - **Public helper math (`isolation`, `impurity`):**
   - `average_path_length(n: u32) -> f64` (exact 65-entry compile-time `HARMONIC_LUT` + 5-term Euler-Maclaurin for $n - 1 > 64$).
   - `anomaly_score_from_mean_path(mean_path_length: f64, normalization_c: f64) -> f64`.
