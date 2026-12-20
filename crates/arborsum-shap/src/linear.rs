@@ -6,7 +6,7 @@
 //! (`kappa = sum |w_q| / sum w_q = 1.0` across all depths `D >= 1`) and analytically cancelling
 //! `z_prev * z_e` on hot-to-cold divergence edges (`delta_e[q] = -1 / ((1 - u_q) * g_prev)`).
 
-use arborsum_core::kernels::{axpy, dot};
+use arborsum_core::kernels::{axpy, dot, hadamard_mul_into, scale_into};
 use arborsum_core::{ArborError, Result, TreeNode};
 
 use crate::routing::{CompiledShapTree, RowHandle, eval_node_goes_left_finite};
@@ -1170,7 +1170,7 @@ fn prepare_edge_dynamic(
             if z_e == 0.0 {
                 return EdgeAction::Prune;
             }
-            let _ = arborsum_core::kernels::scale_into(&mut p_child[..nq], z_e, &p_parent[..nq]);
+            let _ = scale_into(&mut p_child[..nq], z_e, &p_parent[..nq]);
             return EdgeAction::VisitNoDelta {
                 mutated_state: false,
             };
@@ -1183,9 +1183,7 @@ fn prepare_edge_dynamic(
     if saved_o && o_e {
         let base = (internal_id * 2 + dir) * (2 * nq);
         let p_mult = &tables.hot_quad[base..base + nq];
-        for q in 0..nq {
-            p_child[q] = p_parent[q] * p_mult[q];
-        }
+        let _ = hadamard_mul_into(&mut p_child[..nq], &p_parent[..nq], p_mult);
         feat_o[lf] = true;
         EdgeAction::VisitWithDelta {
             delta_kind: if dir == 0 {
@@ -1229,9 +1227,7 @@ fn prepare_edge_dynamic(
         if (tables.node_flags[internal_id] & z_zero_bit) != 0 {
             return EdgeAction::Prune;
         }
-        for q in 0..nq {
-            p_child[q] = p_parent[q] * z_e;
-        }
+        let _ = scale_into(&mut p_child[..nq], z_e, &p_parent[..nq]);
         feat_o[lf] = false;
         EdgeAction::VisitNoDelta {
             mutated_state: true,

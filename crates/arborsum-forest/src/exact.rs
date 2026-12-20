@@ -1619,8 +1619,11 @@ fn update_local_scalar_best(
         if replace {
             *local_best = Some((gain, cut_idx, default_left));
             let floor = gain.max(prev_best_gain);
-            if floor > 0.0 && raw_scale.is_finite() {
-                *best_raw_thresh = (floor * raw_scale) * (1.0 - 1e-11);
+            if floor >= 1e-290 && raw_scale.is_finite() {
+                let scaled = floor * raw_scale;
+                if scaled >= 1e-290 && scaled.is_finite() {
+                    *best_raw_thresh = scaled * (1.0 - 1e-11);
+                }
             }
         }
     } else if allow_fb_now && local_best.is_none() && w_l > 0.0 && w_r > 0.0 {
@@ -2138,8 +2141,13 @@ fn evaluate_exact_numerical_f32(
         };
         let mut best_raw_thresh = if use_fast_filter && !allow_fb_now {
             let floor = prev_best_gain.max(min_imp);
-            if floor > 0.0 && raw_scale.is_finite() {
-                (floor * raw_scale) * (1.0 - 1e-11)
+            if floor >= 1e-290 && raw_scale.is_finite() {
+                let scaled = floor * raw_scale;
+                if scaled >= 1e-290 && scaled.is_finite() {
+                    scaled * (1.0 - 1e-11)
+                } else {
+                    0.0_f64
+                }
             } else {
                 0.0_f64
             }
@@ -2988,8 +2996,13 @@ fn evaluate_exact_numerical_f64(
         };
         let mut best_raw_thresh = if use_fast_filter && !allow_fb_now {
             let floor = prev_best_gain.max(min_imp);
-            if floor > 0.0 && raw_scale.is_finite() {
-                (floor * raw_scale) * (1.0 - 1e-11)
+            if floor >= 1e-290 && raw_scale.is_finite() {
+                let scaled = floor * raw_scale;
+                if scaled >= 1e-290 && scaled.is_finite() {
+                    scaled * (1.0 - 1e-11)
+                } else {
+                    0.0_f64
+                }
             } else {
                 0.0_f64
             }
@@ -6406,14 +6419,28 @@ pub(crate) fn fit_forest_exact(
         let tree_sum = neumaier_sum(&slot.tree_mdi)?;
         if tree_sum > 0.0 {
             non_stump_trees += 1;
-            axpy(1.0 / tree_sum, &slot.tree_mdi, &mut mdi)?;
+            let inv_tree_sum = 1.0 / tree_sum;
+            if inv_tree_sum.is_finite() {
+                axpy(inv_tree_sum, &slot.tree_mdi, &mut mdi)?;
+            } else {
+                for (dst, &val) in mdi.iter_mut().zip(slot.tree_mdi.iter()) {
+                    *dst += val / tree_sum;
+                }
+            }
         }
     }
 
     if non_stump_trees > 0 {
         let total = neumaier_sum(&mdi)?;
         if total > 0.0 {
-            scal(1.0 / total, &mut mdi);
+            let inv_total = 1.0 / total;
+            if inv_total.is_finite() {
+                scal(inv_total, &mut mdi);
+            } else {
+                for dst in &mut mdi {
+                    *dst /= total;
+                }
+            }
         }
     }
 
@@ -7222,14 +7249,28 @@ impl ExactCustomForestBuilder {
             let tree_sum = neumaier_sum(&slot.tree_mdi)?;
             if tree_sum > 0.0 {
                 non_stump_trees += 1;
-                axpy(1.0 / tree_sum, &slot.tree_mdi, &mut mdi)?;
+                let inv_tree_sum = 1.0 / tree_sum;
+                if inv_tree_sum.is_finite() {
+                    axpy(inv_tree_sum, &slot.tree_mdi, &mut mdi)?;
+                } else {
+                    for (dst, &val) in mdi.iter_mut().zip(slot.tree_mdi.iter()) {
+                        *dst += val / tree_sum;
+                    }
+                }
             }
         }
 
         if non_stump_trees > 0 {
             let total = neumaier_sum(&mdi)?;
             if total > 0.0 {
-                scal(1.0 / total, &mut mdi);
+                let inv_total = 1.0 / total;
+                if inv_total.is_finite() {
+                    scal(inv_total, &mut mdi);
+                } else {
+                    for dst in &mut mdi {
+                        *dst /= total;
+                    }
+                }
             }
         }
 
@@ -8739,6 +8780,165 @@ mod tests {
             let mut tmp = vec![0u64; n];
             let sorted = sort_packed_u64_by_hi32(&mut src, &mut tmp);
             assert_eq!(sorted, oracle.as_slice(), "mismatch at n={n}");
+        }
+    }
+
+    #[test]
+    fn exact_mse_subnormal_targets_tiebreak_matches_general_oracle() {
+        use crate::impurity::mse_split_gain;
+        use crate::{CartConfig, CartRegressor, ForestFitOptions, SplitStrategy};
+
+        // 4-row unweighted dataset with ~5e-162 targets whose exact MSE split gains are
+        // positive IEEE-754 subnormals (~2 * 2^-1074). In the reverse scan over cuts:
+        // - g = 2 (x <= 3.5, w_l = 3, w_r = 1) has larger |num| than g = 0 (x <= 1.5, w_l = 1, w_r = 3),
+        //   yet both round to the exact same subnormal `mse_split_gain`.
+        // - Without the `floor >= 1e-290` guard, `(gain * raw_scale) * (1.0 - 1e-11)` rounds
+        //   back unchanged in subnormal arithmetic and skips the smaller-threshold tie winner g = 0.
+        let y = [
+            -4.97e-162_f64,
+            4.97e-162_f64,
+            -5.828e-162_f64,
+            5.828e-162_f64,
+        ];
+        let x_f64 = [1.0_f64, 2.0_f64, 3.0_f64, 4.0_f64];
+        let x_f32 = [1.0_f32, 2.0_f32, 3.0_f32, 4.0_f32];
+
+        let n = y.len();
+        let w_p = n as f64;
+        let inv_w_root = 1.0 / w_p;
+
+        // Brute-force general MSE split oracle (strictly lower threshold wins on exact gain tie).
+        let oracle_best_1d = |col: &[f64]| -> (f64, f64) {
+            let mut order: Vec<usize> = (0..col.len()).collect();
+            order.sort_by(|&a, &b| col[a].total_cmp(&col[b]));
+            let mut best: Option<(f64, f64)> = None;
+            for cut in 0..col.len() - 1 {
+                let v_l = col[order[cut]];
+                let v_r = col[order[cut + 1]];
+                if v_l == v_r {
+                    continue;
+                }
+                let s_l: f64 = order[..=cut].iter().map(|&i| y[i]).sum();
+                let s_r: f64 = order[cut + 1..].iter().map(|&i| y[i]).sum();
+                let w_l = (cut + 1) as f64;
+                let w_r = (col.len() - cut - 1) as f64;
+                let gain = mse_split_gain(s_l, w_l, s_r, w_r, w_p, inv_w_root);
+                let thr = safe_upper_bound_midpoint(v_l, v_r);
+                let better = match best {
+                    None => gain > 0.0,
+                    Some((bg, bt)) => gain > bg || (gain == bg && thr < bt),
+                };
+                if better {
+                    best = Some((gain, thr));
+                }
+            }
+            best.expect("expected at least one positive-gain split")
+        };
+
+        let g0 = mse_split_gain(y[0], 1.0, y[1] + y[2] + y[3], 3.0, w_p, inv_w_root);
+        let g1 = mse_split_gain(y[0] + y[1], 2.0, y[2] + y[3], 2.0, w_p, inv_w_root);
+        let g2 = mse_split_gain(y[0] + y[1] + y[2], 3.0, y[3], 1.0, w_p, inv_w_root);
+        assert!(
+            g0 > 0.0 && g0 < f64::MIN_POSITIVE,
+            "g0 must be subnormal: {g0:e}"
+        );
+        assert_eq!(
+            g0.to_bits(),
+            g2.to_bits(),
+            "g0 and g2 must tie in subnormals"
+        );
+        assert_eq!(g1, 0.0);
+
+        // Confirm this input triggers the unguarded subnormal filter corner (`lhs_0 < rhs_2`).
+        let raw_scale = w_p / inv_w_root;
+        let unguarded_thresh = (g2 * raw_scale) * (1.0 - 1e-11);
+        let num0 = y[0] * 3.0 - (y[1] + y[2] + y[3]) * 1.0;
+        let abs_sum: f64 = y.iter().map(|v| v.abs()).sum();
+        let err_bound = 16.0 * f64::EPSILON * abs_sum * w_p;
+        let lhs0 = (num0.abs() + err_bound) * (num0.abs() + err_bound);
+        let rhs2 = unguarded_thresh * (1.0 * 3.0);
+        assert!(
+            lhs0 < rhs2,
+            "test precondition failed: lhs0={lhs0:e} must be < rhs2={rhs2:e}"
+        );
+
+        let (oracle_gain, oracle_thr) = oracle_best_1d(&x_f64);
+        assert_eq!(oracle_gain.to_bits(), g0.to_bits());
+        assert_eq!(oracle_thr.to_bits(), 1.5_f64.to_bits());
+
+        let cfg = CartConfig {
+            max_depth: Some(1),
+            min_samples_split: 2,
+            min_samples_leaf: 1,
+            min_impurity_decrease: 0.0,
+            split_strategy: SplitStrategy::Exact,
+            parallelism: ParallelismConfig::new().with_threads(1),
+            ..CartConfig::default()
+        };
+
+        // 1. Single-feature f32 and f64 exact paths (`update_local_scalar_best` guard).
+        for is_f32 in [true, false] {
+            let fitted = if is_f32 {
+                let view = RowBlockView::RowMajorF32(RowMajorView::try_new(&x_f32, n, 1).unwrap());
+                CartRegressor::new(cfg)
+                    .unwrap()
+                    .fit_block_f64(view, &y, ForestFitOptions::default())
+                    .unwrap()
+            } else {
+                let view = RowBlockView::RowMajorF64(RowMajorView::try_new(&x_f64, n, 1).unwrap());
+                CartRegressor::new(cfg)
+                    .unwrap()
+                    .fit_block_f64(view, &y, ForestFitOptions::default())
+                    .unwrap()
+            };
+            let tree = &fitted.ensemble().trees()[0];
+            let root = tree.nodes()[0];
+            assert!(!root.is_leaf(), "expected split (is_f32={is_f32})");
+            assert_eq!(root.feature, 0);
+            assert_eq!(
+                root.threshold_or_value.to_bits(),
+                oracle_thr.to_bits(),
+                "threshold mismatch on subnormal tie (is_f32={is_f32}): got {}, expected {}",
+                root.threshold_or_value,
+                oracle_thr
+            );
+            let root_gain = tree.stats().unwrap()[0].split_gain;
+            assert_eq!(root_gain.to_bits(), oracle_gain.to_bits());
+            assert_eq!(fitted.feature_importances(), &[1.0]);
+        }
+
+        // 2. Subnormal `min_impurity_decrease = 2^-1074` exercises the initial
+        //    `floor = prev_best_gain.max(min_imp)` guard in both f32 and f64 exact evaluators.
+        let cfg_subnormal_min_imp = CartConfig {
+            min_impurity_decrease: f64::from_bits(1),
+            ..cfg
+        };
+        for is_f32 in [true, false] {
+            let fitted = if is_f32 {
+                let view = RowBlockView::RowMajorF32(RowMajorView::try_new(&x_f32, n, 1).unwrap());
+                CartRegressor::new(cfg_subnormal_min_imp)
+                    .unwrap()
+                    .fit_block_f64(view, &y, ForestFitOptions::default())
+                    .unwrap()
+            } else {
+                let view = RowBlockView::RowMajorF64(RowMajorView::try_new(&x_f64, n, 1).unwrap());
+                CartRegressor::new(cfg_subnormal_min_imp)
+                    .unwrap()
+                    .fit_block_f64(view, &y, ForestFitOptions::default())
+                    .unwrap()
+            };
+            let tree = &fitted.ensemble().trees()[0];
+            let root = tree.nodes()[0];
+            assert!(
+                !root.is_leaf(),
+                "expected split with subnormal min_imp (is_f32={is_f32})"
+            );
+            assert_eq!(root.threshold_or_value.to_bits(), oracle_thr.to_bits());
+            assert_eq!(
+                tree.stats().unwrap()[0].split_gain.to_bits(),
+                oracle_gain.to_bits()
+            );
+            assert_eq!(fitted.feature_importances(), &[1.0]);
         }
     }
 }

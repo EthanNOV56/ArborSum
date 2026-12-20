@@ -27,12 +27,17 @@ Prioritize **correctness, numerical accuracy, CPU performance, then composabilit
 
 ## 3. Unsafe, SIMD & Concurrency Discipline
 
-ArborSum uses targeted `unsafe` in performance-critical primitives (custom barrier thread pool, 64-byte aligned scratch arenas, SIMD intrinsics, and partitioning kernels) under strict rules:
+ArborSum defaults to safe Rust and permits targeted `unsafe` in performance-critical primitives and hot loops (custom barrier thread pool, 64-byte aligned scratch arenas, SIMD intrinsics, partitioning kernels, and vetted inner loops) under strict rules:
 
-1. **Isolation:** Keep `unsafe` strictly confined to well-documented low-level modules inside `arborsum-core` (`parallel`, `arena`, `kernels`, `partition`). High-level algorithm crates (`arborsum-gbdt`, `arborsum-forest`, `arborsum-shap`) should remain safe Rust.
+1. **Isolation & justification:** Prefer safe Rust by default (`#![forbid(unsafe_code)]` wherever safe code matches optimal codegen). Targeted `unsafe` is permitted in any performance-critical crate or module (including `arborsum-core::tree::predict` or L1 algorithm crates when justified) **strictly when** all five gates hold:
+   - `--release` A/B profiling demonstrates genuine, measurable speedup (never add gratuitous `unsafe` where safe Rust compiles equally fast);
+   - `unsafe` is isolated behind `#![deny(unsafe_code)]` with minimal, localized `#[allow(unsafe_code)]`, plus workspace-enforced `unsafe_op_in_unsafe_fn`, `undocumented_unsafe_blocks`, and `multiple_unsafe_ops_per_block`;
+   - every `unsafe` block and `unsafe fn` carries a complete `// SAFETY:` proof;
+   - an exact safe scalar oracle passes `0`-ULP differential tests; and
+   - Miri strict-provenance (and `+avx2` where applicable) passes cleanly.
 2. **Explicit `// SAFETY:` proofs:** Every `unsafe` block and `unsafe fn` must document the exact aliasing, alignment, bounds, and memory-ordering invariants that make it sound.
-3. **Scalar oracle parity:** Every SIMD or `unsafe` hot kernel must have an exact safe scalar reference implementation tested against it via differential unit and property tests (including tail lengths, unaligned sizes, and extreme float values).
-4. **Sanitizer & Miri gate:** Run Miri on pure-logic unsafe primitives (arena, pool synchronization, slice partitioning) and AddressSanitizer where applicable before merging unsafe changes.
+3. **Scalar oracle parity:** Every SIMD or `unsafe` hot kernel must have an exact safe scalar reference implementation tested against it via `0`-ULP differential unit and property tests (including tail lengths, unaligned sizes, and extreme float values).
+4. **Sanitizer & Miri gate:** Run Miri (strict provenance, plus `+avx2` where applicable) on pure-logic unsafe primitives and AddressSanitizer where applicable before merging unsafe changes.
 5. **Zero iteration-loop heap allocations:** Hot training and inference loops must reuse pre-allocated arena buffers rather than allocating per tree or per node.
 
 ---
