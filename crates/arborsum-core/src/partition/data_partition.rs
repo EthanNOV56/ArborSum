@@ -9,7 +9,7 @@ use crate::arena::{DoubleIndexBuf, PerThreadScratch};
 use crate::config::DeterminismConfig;
 use crate::dataset::QuantizedDataset;
 use crate::error::{ArborError, Result};
-use crate::parallel::{CacheLineAligned, MAX_POOL_THREADS, ThreadPool};
+use crate::parallel::{CacheLineAligned, CachePadded, MAX_POOL_THREADS, ThreadPool};
 use crate::partition::scalar::{
     DECISION_BLOCK_ROWS, compress_block_from_bitmap_scalar, eval_dense_u4_block_scalar,
     eval_dense_u8_block_scalar, eval_dense_u8_lut_block_scalar, eval_dense_u16_block_scalar,
@@ -177,6 +177,70 @@ impl DataPartition {
             block_left_counts,
             thread_scratch,
         })
+    }
+
+    /// Estimates exact pre-flight heap allocation bytes for a [`DataPartition`] supporting
+    /// `num_rows` samples and `max_threads` worker threads without allocating.
+    pub fn estimated_bytes(num_rows: usize, max_threads: usize) -> Result<usize> {
+        if num_rows == 0 || u32::try_from(num_rows).is_err() {
+            return Err(ArborError::InvalidConfig {
+                field: "num_rows",
+                reason: format!("must be in 1..={}, got {num_rows}", u32::MAX),
+            });
+        }
+        if max_threads == 0 || max_threads > MAX_POOL_THREADS {
+            return Err(ArborError::InvalidConfig {
+                field: "max_threads",
+                reason: format!("must be in 1..={MAX_POOL_THREADS}, got {max_threads}"),
+            });
+        }
+
+        const EST_FAST_CHUNK_BLOCKS: usize = 8;
+        let num_blocks = num_rows.div_ceil(DECISION_BLOCK_ROWS);
+        let max_chunks = num_blocks.div_ceil(EST_FAST_CHUNK_BLOCKS);
+
+        let decision_bytes =
+            num_blocks
+                .checked_mul(64)
+                .ok_or_else(|| ArborError::InvalidConfig {
+                    field: "num_rows",
+                    reason: format!(
+                        "decision_blocks byte size for {num_rows} rows overflows usize"
+                    ),
+                })?;
+        let left_count_bytes = num_blocks
+            .checked_mul(core::mem::size_of::<AtomicU16>())
+            .ok_or_else(|| ArborError::InvalidConfig {
+                field: "num_rows",
+                reason: format!("block_left_counts byte size for {num_rows} rows overflows usize"),
+            })?;
+        let per_thread_state_bytes =
+            core::mem::size_of::<CachePadded<ThreadPartitionState>>().max(128);
+        let thread_state_bytes =
+            max_threads
+                .checked_mul(per_thread_state_bytes)
+                .ok_or_else(|| ArborError::InvalidConfig {
+                    field: "max_threads",
+                    reason: format!(
+                        "thread_scratch byte size for {max_threads} threads overflows usize"
+                    ),
+                })?;
+        let chunk_list_bytes = max_threads
+            .checked_mul(max_chunks)
+            .and_then(|v| v.checked_mul(core::mem::size_of::<u32>()))
+            .ok_or_else(|| ArborError::InvalidConfig {
+                field: "num_rows",
+                reason: "claimed_chunks byte size overflows usize".to_string(),
+            })?;
+
+        decision_bytes
+            .checked_add(left_count_bytes)
+            .and_then(|v| v.checked_add(thread_state_bytes))
+            .and_then(|v| v.checked_add(chunk_list_bytes))
+            .ok_or_else(|| ArborError::InvalidConfig {
+                field: "num_rows",
+                reason: "total DataPartition estimated_bytes overflows usize".to_string(),
+            })
     }
 
     /// Logical number of rows this partitioner was allocated for.
@@ -3155,5 +3219,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn data_partition_estimated_bytes_monotonic_and_validated() {
+        assert!(DataPartition::estimated_bytes(0, 1).is_err());
+        assert!(DataPartition::estimated_bytes(1024, 0).is_err());
+        assert!(DataPartition::estimated_bytes(1024, MAX_POOL_THREADS + 1).is_err());
+
+        let e_small = DataPartition::estimated_bytes(1_000, 1).unwrap();
+        let e_more_threads = DataPartition::estimated_bytes(1_000, 4).unwrap();
+        let e_more_rows = DataPartition::estimated_bytes(100_000, 4).unwrap();
+        assert!(e_small > 0);
+        assert!(e_more_threads > e_small);
+        assert!(e_more_rows > e_more_threads);
+
+        // Exact formula check for N = 5120 (B_512 = 10, C_fast = ceil(10/8) = 2, T = 2).
+        let exact = DataPartition::estimated_bytes(5120, 2).unwrap();
+        let expected = 64 * 10
+            + 2 * 10
+            + 2 * core::mem::size_of::<CachePadded<ThreadPartitionState>>().max(128)
+            + 4 * 2 * 2;
+        assert_eq!(exact, expected);
     }
 }

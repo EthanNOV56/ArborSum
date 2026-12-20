@@ -5,9 +5,10 @@
 use core::ops::Range;
 
 use crate::arena::aligned_vec::AlignedVec;
+use crate::config::GradHessPrecision;
 use crate::error::{ArborError, Result};
 use crate::parallel::{CachePadded, MAX_POOL_THREADS, ThreadPool};
-use crate::types::{GradHess, HistBin};
+use crate::types::{GradHess, GradHessF64, GradSample, HistBin};
 
 /// Number of 16-byte [`HistBin`] entries per 64-byte cache line.
 const HIST_BINS_PER_CACHE_LINE: usize = 64 / core::mem::size_of::<HistBin>();
@@ -159,6 +160,66 @@ impl HistogramPool {
             slot_stride,
             count_slot_stride,
         })
+    }
+
+    /// Computes exact pre-flight heap allocation bytes for a [`HistogramPool`] with `num_slots`
+    /// slots and `bins_per_slot` logical bins per slot without allocating.
+    pub fn estimated_bytes(num_slots: usize, bins_per_slot: usize) -> Result<usize> {
+        if num_slots == 0 {
+            return Err(ArborError::InvalidConfig {
+                field: "num_slots",
+                reason: "must be >= 1".to_string(),
+            });
+        }
+        if bins_per_slot == 0 {
+            return Err(ArborError::InvalidConfig {
+                field: "bins_per_slot",
+                reason: "must be >= 1".to_string(),
+            });
+        }
+
+        let slot_stride = bins_per_slot
+            .div_ceil(HIST_BINS_PER_CACHE_LINE)
+            .checked_mul(HIST_BINS_PER_CACHE_LINE)
+            .ok_or_else(|| ArborError::InvalidConfig {
+                field: "bins_per_slot",
+                reason: format!("slot stride for {bins_per_slot} bins overflows usize"),
+            })?;
+
+        let count_slot_stride = bins_per_slot
+            .div_ceil(COUNTS_PER_CACHE_LINE)
+            .checked_mul(COUNTS_PER_CACHE_LINE)
+            .ok_or_else(|| ArborError::InvalidConfig {
+                field: "bins_per_slot",
+                reason: format!("count slot stride for {bins_per_slot} bins overflows usize"),
+            })?;
+
+        let hist_slot_bytes = slot_stride
+            .checked_mul(core::mem::size_of::<HistBin>())
+            .ok_or_else(|| ArborError::InvalidConfig {
+                field: "bins_per_slot",
+                reason: format!(
+                    "histogram slot byte size for {bins_per_slot} bins overflows usize"
+                ),
+            })?;
+        let count_slot_bytes = count_slot_stride
+            .checked_mul(core::mem::size_of::<u32>())
+            .ok_or_else(|| ArborError::InvalidConfig {
+                field: "bins_per_slot",
+                reason: format!("count slot byte size for {bins_per_slot} bins overflows usize"),
+            })?;
+        let per_slot_bytes = hist_slot_bytes
+            .checked_add(count_slot_bytes)
+            .ok_or_else(|| ArborError::InvalidConfig {
+                field: "bins_per_slot",
+                reason: format!("total slot byte size for {bins_per_slot} bins overflows usize"),
+            })?;
+        num_slots
+            .checked_mul(per_slot_bytes)
+            .ok_or_else(|| ArborError::InvalidConfig {
+                field: "num_slots",
+                reason: format!("{num_slots} slots * {per_slot_bytes} bytes/slot overflows usize"),
+            })
     }
 
     /// Number of histogram slots in the pool.
@@ -513,14 +574,20 @@ impl DoubleIndexBuf {
     }
 }
 
-/// 64-byte aligned contiguous buffer for gathered leaf `(grad, hess)` pairs.
+/// 64-byte aligned contiguous buffer for gathered leaf `(grad, hess)` pairs of type `G`.
 #[derive(Clone, Debug)]
-pub struct OrderedGradBuf {
-    buf: AlignedVec<GradHess, 64>,
+pub struct OrderedGradBufGeneric<G: GradSample> {
+    buf: AlignedVec<G, 64>,
 }
 
-impl OrderedGradBuf {
-    /// Allocates a zero-initialized 64-byte aligned buffer of `num_rows` [`GradHess`] entries.
+/// 64-byte aligned contiguous buffer for gathered leaf `f32` [`GradHess`] pairs.
+pub type OrderedGradBuf = OrderedGradBufGeneric<GradHess>;
+
+/// 64-byte aligned contiguous buffer for gathered leaf `f64` [`GradHessF64`] pairs.
+pub type OrderedGradBufF64 = OrderedGradBufGeneric<GradHessF64>;
+
+impl<G: GradSample> OrderedGradBufGeneric<G> {
+    /// Allocates a zero-initialized 64-byte aligned buffer of `num_rows` entries.
     ///
     /// Rejects `num_rows == 0` with [`ArborError::InvalidConfig`].
     pub fn try_new(num_rows: usize) -> Result<Self> {
@@ -530,8 +597,16 @@ impl OrderedGradBuf {
                 reason: "must be >= 1".to_string(),
             });
         }
-        let buf = AlignedVec::<GradHess, 64>::try_zeroed(num_rows)?;
+        let buf = AlignedVec::<G, 64>::try_zeroed(num_rows)?;
         Ok(Self { buf })
+    }
+
+    /// Creates an empty zero-capacity buffer with zero heap allocations.
+    #[inline]
+    pub(crate) const fn empty() -> Self {
+        Self {
+            buf: AlignedVec::new(),
+        }
     }
 
     /// Maximum number of gathered gradients the buffer can store.
@@ -540,7 +615,7 @@ impl OrderedGradBuf {
         self.buf.len()
     }
 
-    /// Returns `true` if the buffer has zero capacity (always `false` after construction).
+    /// Returns `true` if the buffer has zero capacity.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.buf.is_empty()
@@ -548,13 +623,13 @@ impl OrderedGradBuf {
 
     /// Shared view of the underlying 64-byte aligned gradient buffer.
     #[inline]
-    pub fn as_slice(&self) -> &[GradHess] {
+    pub fn as_slice(&self) -> &[G] {
         self.buf.as_slice()
     }
 
     /// Mutable view of the underlying 64-byte aligned gradient buffer.
     #[inline]
-    pub fn as_mut_slice(&mut self) -> &mut [GradHess] {
+    pub fn as_mut_slice(&mut self) -> &mut [G] {
         self.buf.as_mut_slice()
     }
 
@@ -563,11 +638,7 @@ impl OrderedGradBuf {
     ///
     /// Returns [`ArborError::ShapeMismatch`] if `indices.len() > self.len()`, or
     /// [`ArborError::InvalidData`] if any index exceeds `source.len()`.
-    pub fn gather_from_indices(
-        &mut self,
-        source: &[GradHess],
-        indices: &[u32],
-    ) -> Result<&[GradHess]> {
+    pub fn gather_from_indices(&mut self, source: &[G], indices: &[u32]) -> Result<&[G]> {
         if indices.len() > self.buf.len() {
             return Err(ArborError::ShapeMismatch {
                 context: "OrderedGradBuf",
@@ -839,6 +910,62 @@ impl ArenaSpec {
         }
         Ok(())
     }
+
+    /// Estimates exact heap allocation bytes for [`TrainingScratchArena`] under default
+    /// [`GradHessPrecision::F32`] without allocating.
+    pub fn estimated_bytes(&self) -> Result<usize> {
+        self.estimated_bytes_for_precision(GradHessPrecision::F32)
+    }
+
+    /// Estimates exact heap allocation bytes for [`TrainingScratchArena`] under `precision`
+    /// without allocating.
+    pub fn estimated_bytes_for_precision(&self, precision: GradHessPrecision) -> Result<usize> {
+        self.validate()?;
+        let hist_bytes = HistogramPool::estimated_bytes(self.hist_slots, self.bins_per_slot)?;
+        let index_bytes = self
+            .num_rows
+            .checked_mul(2 * core::mem::size_of::<u32>())
+            .ok_or_else(|| ArborError::InvalidConfig {
+                field: "num_rows",
+                reason: format!(
+                    "DoubleIndexBuf byte size for {} rows overflows usize",
+                    self.num_rows
+                ),
+            })?;
+        let gh_elem_bytes = match precision {
+            GradHessPrecision::F32 => core::mem::size_of::<GradHess>(),
+            GradHessPrecision::F64 => core::mem::size_of::<GradHessF64>(),
+        };
+        let grad_bytes =
+            self.num_rows
+                .checked_mul(gh_elem_bytes)
+                .ok_or_else(|| ArborError::InvalidConfig {
+                    field: "num_rows",
+                    reason: format!(
+                        "OrderedGradBuf byte size for {} rows overflows usize",
+                        self.num_rows
+                    ),
+                })?;
+        let scratch_bytes =
+            self.num_threads
+                .checked_mul(128)
+                .ok_or_else(|| ArborError::InvalidConfig {
+                    field: "num_threads",
+                    reason: format!(
+                        "PerThreadScratch byte size for {} threads overflows usize",
+                        self.num_threads
+                    ),
+                })?;
+
+        hist_bytes
+            .checked_add(index_bytes)
+            .and_then(|v| v.checked_add(grad_bytes))
+            .and_then(|v| v.checked_add(scratch_bytes))
+            .ok_or_else(|| ArborError::InvalidConfig {
+                field: "num_rows",
+                reason: "total ArenaSpec estimated_bytes overflows usize".to_string(),
+            })
+    }
 }
 
 /// Unified pre-allocated training workspace eliminating heap allocations inside boosting loops.
@@ -848,14 +975,17 @@ pub struct TrainingScratchArena<S = ()> {
     pub histograms: HistogramPool,
     /// Ping-pong 64-byte aligned sample-index buffers.
     pub indices: DoubleIndexBuf,
-    /// 64-byte aligned gathered leaf gradient buffer.
+    /// 64-byte aligned gathered leaf `f32` gradient buffer (empty when constructed with `F64`).
     pub ordered_grads: OrderedGradBuf,
+    /// 64-byte aligned gathered leaf `f64` gradient buffer (empty when constructed with `F32`).
+    pub ordered_grads_f64: OrderedGradBufF64,
     /// 128-byte cache-padded per-thread scratch slots.
     pub thread_scratch: PerThreadScratch<S>,
 }
 
 impl TrainingScratchArena<()> {
-    /// Pre-allocates a [`TrainingScratchArena`] with unit per-thread scratch slots.
+    /// Pre-allocates a [`TrainingScratchArena`] with unit per-thread scratch slots under default
+    /// [`GradHessPrecision::F32`].
     pub fn try_new(spec: ArenaSpec) -> Result<Self> {
         Self::try_new_with_scratch(spec, |_| ())
     }
@@ -863,20 +993,44 @@ impl TrainingScratchArena<()> {
 
 impl<S> TrainingScratchArena<S> {
     /// Pre-allocates a [`TrainingScratchArena`] with per-thread scratch slots initialized by
-    /// `init(thread_id)`.
+    /// `init(thread_id)` under default [`GradHessPrecision::F32`].
     pub fn try_new_with_scratch<F>(spec: ArenaSpec, init: F) -> Result<Self>
+    where
+        F: FnMut(usize) -> S,
+    {
+        Self::try_new_with_precision(spec, GradHessPrecision::F32, init)
+    }
+
+    /// Pre-allocates a [`TrainingScratchArena`] for `precision` with zero double-allocation:
+    /// `ordered_grads` is allocated iff `precision == F32`, and `ordered_grads_f64` is allocated
+    /// iff `precision == F64`.
+    pub fn try_new_with_precision<F>(
+        spec: ArenaSpec,
+        precision: GradHessPrecision,
+        init: F,
+    ) -> Result<Self>
     where
         F: FnMut(usize) -> S,
     {
         spec.validate()?;
         let histograms = HistogramPool::try_new(spec.hist_slots, spec.bins_per_slot)?;
         let indices = DoubleIndexBuf::try_new(spec.num_rows)?;
-        let ordered_grads = OrderedGradBuf::try_new(spec.num_rows)?;
+        let (ordered_grads, ordered_grads_f64) = match precision {
+            GradHessPrecision::F32 => (
+                OrderedGradBuf::try_new(spec.num_rows)?,
+                OrderedGradBufF64::empty(),
+            ),
+            GradHessPrecision::F64 => (
+                OrderedGradBuf::empty(),
+                OrderedGradBufF64::try_new(spec.num_rows)?,
+            ),
+        };
         let thread_scratch = PerThreadScratch::try_new_with(spec.num_threads, init)?;
         Ok(Self {
             histograms,
             indices,
             ordered_grads,
+            ordered_grads_f64,
             thread_scratch,
         })
     }
@@ -1852,5 +2006,70 @@ mod tests {
             assert!(b.iter().all(|&x| x == HistBin::zero()));
             assert!(c.iter().all(|&x| x == 0));
         }
+    }
+
+    #[test]
+    fn arena_precision_zero_double_alloc_and_estimated_bytes() {
+        let spec = ArenaSpec {
+            num_rows: 128,
+            hist_slots: 4,
+            bins_per_slot: 37,
+            num_threads: 2,
+        };
+
+        let arena_f32 =
+            TrainingScratchArena::try_new_with_precision(spec, GradHessPrecision::F32, |_| ())
+                .unwrap();
+        assert_eq!(arena_f32.ordered_grads.len(), 128);
+        assert!(!arena_f32.ordered_grads.is_empty());
+        assert!(arena_f32.ordered_grads_f64.is_empty());
+        assert_eq!(arena_f32.ordered_grads_f64.as_slice().len(), 0);
+
+        let mut arena_f64 =
+            TrainingScratchArena::try_new_with_precision(spec, GradHessPrecision::F64, |_| ())
+                .unwrap();
+        assert!(arena_f64.ordered_grads.is_empty());
+        assert_eq!(arena_f64.ordered_grads.as_slice().len(), 0);
+        assert_eq!(arena_f64.ordered_grads_f64.len(), 128);
+        assert!(
+            arena_f64
+                .ordered_grads_f64
+                .as_slice()
+                .as_ptr()
+                .addr()
+                .is_multiple_of(64)
+        );
+
+        let src: Vec<GradHessF64> = (0..128)
+            .map(|i| GradHessF64::new(1e-50 * (i as f64 + 1.0), 1e12 + i as f64))
+            .collect();
+        let idxs = [127u32, 0, 64, 15];
+        let gathered = arena_f64
+            .ordered_grads_f64
+            .gather_from_indices(&src, &idxs)
+            .unwrap();
+        assert_eq!(gathered.len(), 4);
+        assert_eq!(gathered[0], src[127]);
+        assert_eq!(gathered[1], src[0]);
+        assert_eq!(gathered[2], src[64]);
+        assert_eq!(gathered[3], src[15]);
+
+        // #15a estimators: exact stride formulas & exact +8 * N delta for F64 vs F32.
+        let hp_bytes = HistogramPool::estimated_bytes(4, 37).unwrap();
+        // slot_stride = ceil(37/4)*4 = 40 -> 40*16 = 640 B; count_stride = ceil(37/16)*16 = 48 -> 48*4 = 192 B
+        assert_eq!(hp_bytes, 4 * (40 * 16 + 48 * 4));
+        assert!(HistogramPool::estimated_bytes(0, 37).is_err());
+        assert!(HistogramPool::estimated_bytes(4, 0).is_err());
+
+        let est_f32 = spec.estimated_bytes().unwrap();
+        assert_eq!(
+            est_f32,
+            spec.estimated_bytes_for_precision(GradHessPrecision::F32)
+                .unwrap()
+        );
+        let est_f64 = spec
+            .estimated_bytes_for_precision(GradHessPrecision::F64)
+            .unwrap();
+        assert_eq!(est_f64 - est_f32, 8 * spec.num_rows);
     }
 }

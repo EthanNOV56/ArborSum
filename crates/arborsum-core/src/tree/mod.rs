@@ -8,12 +8,15 @@
 //! - [`TreeNodeStat`]: Cold per-node training, serialization, and TreeSHAP metadata stored
 //!   separately from hot traversal nodes.
 //! - [`FlatTree`] & [`TreeEnsemble`]: Validated, cycle-free topological flat trees backed by
-//!   64-byte aligned storage with [`PostTransform`] link support (`Identity`, `Sigmoid`, `Exp`,
-//!   `Softmax`).
-//! - Single-row and zero-allocation 64-row × 32-tree cache-tiled 4x-unrolled parallel inference
-//!   guaranteeing exact `fval <= threshold` parity with [`NumericalBinMapper`](crate::binning::NumericalBinMapper),
-//!   unconditional `NaN -> default_left` routing, deterministic `±inf` rejection, and `0`-ULP
-//!   bit-exact `single == batch_1t == batch_nt` identity.
+//!   64-byte aligned storage with borrowed [`FlatTree::leaf_node_indices`] lookup, atomic leaf
+//!   scaling, and [`PostTransform`] link support (`Identity`, `Sigmoid` for `1` or `>= 3`
+//!   outputs, `Exp`, `Softmax`).
+//! - Single-row, pool-free sequential, checked `FlatTree` leaf-ID routing/visiting over
+//!   [`RowBlockView`](crate::dataset::RowBlockView), and zero-allocation 64-row × 32-tree
+//!   cache-tiled 4x/8x-unrolled parallel inference guaranteeing exact `fval <= threshold` parity
+//!   with [`NumericalBinMapper`](crate::binning::NumericalBinMapper), unconditional
+//!   `NaN -> default_left` routing, deterministic `±inf` rejection, and `0`-ULP bit-exact
+//!   `single == seq == batch_1t == batch_nt` identity.
 
 #![deny(unsafe_code)]
 

@@ -244,6 +244,13 @@ fn write_boosting_config_binary(w: &mut BinaryWriter, cfg: &BoostingConfig) {
             w.write_u8(8);
             w.write_u32(ndcg_truncation);
         }
+        ObjectiveSpec::Mape
+        | ObjectiveSpec::MulticlassOva { .. }
+        | ObjectiveSpec::XeNdcg { .. } => {
+            unreachable!(
+                "Wave 2B GBDT binary serialization not yet implemented for this objective"
+            );
+        }
     }
 
     // 2. Scalar boosting hyperparameters
@@ -574,6 +581,7 @@ fn read_boosting_config_binary(r: &mut BinaryReader<'_>) -> Result<BoostingConfi
         monotone_constraints,
         interaction_constraints,
         early_stopping_rounds,
+        ..BoostingConfig::default()
     };
     cfg.validate()?;
     Ok(cfg)
@@ -958,6 +966,15 @@ fn write_boosting_config_json(out: &mut String, cfg: &BoostingConfig) -> Result<
                 out,
                 "{{\"kind\":\"lambdarank\",\"ndcg_truncation\":{ndcg_truncation}}}"
             );
+        }
+        ObjectiveSpec::Mape
+        | ObjectiveSpec::MulticlassOva { .. }
+        | ObjectiveSpec::XeNdcg { .. } => {
+            return Err(ArborError::InvalidConfig {
+                field: "objective",
+                reason: "Wave 2B GBDT JSON serialization not yet implemented for this objective"
+                    .to_string(),
+            });
         }
     }
 
@@ -1346,6 +1363,7 @@ fn parse_boosting_config_json(val: &JsonValue) -> Result<BoostingConfig> {
         monotone_constraints,
         interaction_constraints,
         early_stopping_rounds,
+        ..BoostingConfig::default()
     };
     cfg.validate()?;
     Ok(cfg)

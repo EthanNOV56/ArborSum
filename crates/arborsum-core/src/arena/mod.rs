@@ -23,6 +23,6 @@ mod zeroable;
 pub use aligned_vec::AlignedVec;
 pub use scratch::{
     ArenaSpec, DoubleIndexBuf, HistSlotMut, HistSlotRef, HistogramPool, OrderedGradBuf,
-    PerThreadScratch, TrainingScratchArena,
+    OrderedGradBufF64, OrderedGradBufGeneric, PerThreadScratch, TrainingScratchArena,
 };
 pub use zeroable::Zeroable;

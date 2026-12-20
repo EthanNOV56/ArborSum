@@ -22,7 +22,8 @@ use std::sync::{Mutex, OnceLock};
 use crate::binning::canonicalize_f64;
 use crate::dataset::{
     ColMajorView, CsrView, FloatElement, RowBlockView, RowMajorView, validate_col_major_no_inf,
-    validate_csr_no_inf, validate_row_major_no_inf, validate_slice_no_inf,
+    validate_csr_no_inf, validate_row_block_no_inf, validate_row_major_no_inf,
+    validate_slice_no_inf,
 };
 use crate::error::{ArborError, Result};
 use crate::kernels::sigmoid_f64;
@@ -1611,6 +1612,173 @@ impl FlatTree {
             })?;
         Ok(leaf.leaf_id())
     }
+
+    #[inline]
+    fn visit_validated_leaf_matrix_seq<M: MatrixRows, F: FnMut(usize, u32)>(
+        &self,
+        matrix: &M,
+        context: &'static str,
+        mut visit: F,
+    ) -> Result<()> {
+        let n_rows = matrix.n_rows();
+        let nodes = self.nodes();
+        if !self.has_categorical_splits() && !self.has_extended_routing() {
+            if self.max_depth() == 0 {
+                let leaf_id = nodes[0].leaf_id();
+                for r in 0..n_rows {
+                    visit(r, leaf_id);
+                }
+                return Ok(());
+            }
+            for r in 0..n_rows {
+                let leaf = finish_numerical_leaf_from_idx(nodes, 0, matrix.row(r));
+                visit(r, leaf.leaf_id());
+            }
+            return Ok(());
+        }
+        for r in 0..n_rows {
+            let leaf = eval_tree_general_leaf(self, matrix.row(r)).map_err(|(feat, val)| {
+                ArborError::InvalidData {
+                    context,
+                    reason: format!(
+                        "categorical feature {feat} at row {r} requires an integer value, got {val}"
+                    ),
+                }
+            })?;
+            visit(r, leaf.leaf_id());
+        }
+        Ok(())
+    }
+
+    fn visit_validated_leaf_block_seq<F: FnMut(usize, u32)>(
+        &self,
+        view: RowBlockView<'_>,
+        context: &'static str,
+        visit: F,
+    ) -> Result<()> {
+        match view {
+            RowBlockView::RowMajorF32(v) => {
+                let src = RowMajorSource {
+                    data: v.data(),
+                    n_rows: v.n_rows(),
+                    n_cols: v.n_cols(),
+                };
+                self.visit_validated_leaf_matrix_seq(&src, context, visit)
+            }
+            RowBlockView::RowMajorF64(v) => {
+                let src = RowMajorSource {
+                    data: v.data(),
+                    n_rows: v.n_rows(),
+                    n_cols: v.n_cols(),
+                };
+                self.visit_validated_leaf_matrix_seq(&src, context, visit)
+            }
+            RowBlockView::ColMajorF32(v) => {
+                if let Some(data) = v.contiguous_data() {
+                    let src = ColMajorContigSource {
+                        data,
+                        n_rows: v.n_rows(),
+                    };
+                    self.visit_validated_leaf_matrix_seq(&src, context, visit)
+                } else {
+                    let src = ColMajorStridedSource { view: v };
+                    self.visit_validated_leaf_matrix_seq(&src, context, visit)
+                }
+            }
+            RowBlockView::ColMajorF64(v) => {
+                if let Some(data) = v.contiguous_data() {
+                    let src = ColMajorContigSource {
+                        data,
+                        n_rows: v.n_rows(),
+                    };
+                    self.visit_validated_leaf_matrix_seq(&src, context, visit)
+                } else {
+                    let src = ColMajorStridedSource { view: v };
+                    self.visit_validated_leaf_matrix_seq(&src, context, visit)
+                }
+            }
+            RowBlockView::CsrF32(v) => {
+                let src = CsrSource {
+                    n_rows: v.n_rows(),
+                    base: v.base_offset(),
+                    indptr: v.indptr(),
+                    indices: v.indices(),
+                    values: v.values(),
+                };
+                self.visit_validated_leaf_matrix_seq(&src, context, visit)
+            }
+            RowBlockView::CsrF64(v) => {
+                let src = CsrSource {
+                    n_rows: v.n_rows(),
+                    base: v.base_offset(),
+                    indptr: v.indptr(),
+                    indices: v.indices(),
+                    values: v.values(),
+                };
+                self.visit_validated_leaf_matrix_seq(&src, context, visit)
+            }
+        }
+    }
+
+    /// Routes every row of `view` (`RowMajor`, contiguous or strided `ColMajor`, or `Csr`; `f32`
+    /// or `f64`) to its dense leaf identifier (`0..self.num_leaves()`) and writes the result into
+    /// `out` (`out.len() == view.n_rows()`) directly on the calling thread.
+    ///
+    /// Executes with zero [`ThreadPool`], zero row-packing, and zero heap allocations while
+    /// strictly excluding column-major stride padding. Rejects feature-count or output-length
+    /// mismatches with [`ArborError::ShapeMismatch`], `±inf` anywhere in the logical view with
+    /// [`ArborError::InvalidFloat`] (leaving `out` untouched), and non-integer finite values
+    /// reaching a categorical split with [`ArborError::InvalidData`].
+    pub fn predict_leaf_block_seq_into(
+        &self,
+        view: RowBlockView<'_>,
+        out: &mut [u32],
+    ) -> Result<()> {
+        const CTX: &str = "FlatTree::predict_leaf_block_seq_into";
+        if view.n_cols() != self.n_features() {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: self.n_features(),
+                actual: view.n_cols(),
+            });
+        }
+        let n_rows = view.n_rows();
+        if out.len() != n_rows {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: n_rows,
+                actual: out.len(),
+            });
+        }
+        validate_row_block_no_inf(view, None, CTX)?;
+        let out = &mut out[..n_rows];
+        self.visit_validated_leaf_block_seq(view, CTX, |r, leaf_id| {
+            out[r] = leaf_id;
+        })
+    }
+
+    /// Routes every row of `view` (`RowMajor`, contiguous or strided `ColMajor`, or `Csr`; `f32`
+    /// or `f64`) to its dense leaf identifier (`0..self.num_leaves()`) on the calling thread,
+    /// invoking `visitor(row_idx, leaf_id)` in ascending row order `0..view.n_rows()`.
+    ///
+    /// Executes with zero [`ThreadPool`], zero row-packing, and zero heap allocations while
+    /// strictly excluding column-major stride padding. Validates feature count and absence of
+    /// `±inf` upfront before invoking `visitor`.
+    pub fn visit_leaf_block_seq<F>(&self, view: RowBlockView<'_>, visitor: F) -> Result<()>
+    where
+        F: FnMut(usize, u32),
+    {
+        const CTX: &str = "FlatTree::visit_leaf_block_seq";
+        if view.n_cols() != self.n_features() {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: self.n_features(),
+                actual: view.n_cols(),
+            });
+        }
+        validate_row_block_no_inf(view, None, CTX)?;
+        self.visit_validated_leaf_block_seq(view, CTX, visitor)
+    }
 }
 
 impl TreeEnsemble {
@@ -1896,7 +2064,7 @@ impl TreeEnsemble {
         view: ColMajorView<'_, T>,
         raw_margin: bool,
         out: &mut [f64],
-        pool: &ThreadPool,
+        pool: Option<&ThreadPool>,
         context: &'static str,
     ) -> Result<()> {
         let n_rows = view.n_rows();
@@ -1917,7 +2085,7 @@ impl TreeEnsemble {
         let earliest_err_row = AtomicUsize::new(usize::MAX);
         let tile_error = OnceLock::new();
         parallel_for_each_row_out(
-            Some(pool),
+            pool,
             n_rows,
             num_outputs,
             min_grain,
@@ -2032,11 +2200,11 @@ impl TreeEnsemble {
         view: ColMajorView<'_, T>,
         raw_margin: bool,
         out: &mut [f64],
-        pool: &ThreadPool,
+        pool: Option<&ThreadPool>,
         context: &'static str,
     ) -> Result<()> {
         self.validate_batch_shapes(view.n_rows(), view.n_cols(), out.len(), context)?;
-        validate_col_major_no_inf(view, Some(pool), context)?;
+        validate_col_major_no_inf(view, pool, context)?;
         if view.n_cols() <= COL_MAJOR_TILE_MAX_COLS {
             return self
                 .eval_validated_col_major_transposed_into(view, raw_margin, out, pool, context);
@@ -2046,10 +2214,10 @@ impl TreeEnsemble {
                 data,
                 n_rows: view.n_rows(),
             };
-            self.eval_validated_matrix_into(&src, raw_margin, out, Some(pool), context)
+            self.eval_validated_matrix_into(&src, raw_margin, out, pool, context)
         } else {
             let src = ColMajorStridedSource { view };
-            self.eval_validated_matrix_into(&src, raw_margin, out, Some(pool), context)
+            self.eval_validated_matrix_into(&src, raw_margin, out, pool, context)
         }
     }
 
@@ -2058,11 +2226,11 @@ impl TreeEnsemble {
         view: CsrView<'_, T>,
         raw_margin: bool,
         out: &mut [f64],
-        pool: &ThreadPool,
+        pool: Option<&ThreadPool>,
         context: &'static str,
     ) -> Result<()> {
         self.validate_batch_shapes(view.n_rows(), view.n_cols(), out.len(), context)?;
-        validate_csr_no_inf(view, Some(pool), context)?;
+        validate_csr_no_inf(view, pool, context)?;
         let src = CsrSource {
             n_rows: view.n_rows(),
             base: view.base_offset(),
@@ -2070,7 +2238,37 @@ impl TreeEnsemble {
             indices: view.indices(),
             values: view.values(),
         };
-        self.eval_validated_matrix_into(&src, raw_margin, out, Some(pool), context)
+        self.eval_validated_matrix_into(&src, raw_margin, out, pool, context)
+    }
+
+    fn predict_block_generic_into(
+        &self,
+        view: RowBlockView<'_>,
+        raw_margin: bool,
+        out: &mut [f64],
+        pool: Option<&ThreadPool>,
+        context: &'static str,
+    ) -> Result<()> {
+        match view {
+            RowBlockView::RowMajorF32(v) => {
+                self.predict_row_major_generic_into(v, raw_margin, out, pool, context)
+            }
+            RowBlockView::RowMajorF64(v) => {
+                self.predict_row_major_generic_into(v, raw_margin, out, pool, context)
+            }
+            RowBlockView::ColMajorF32(v) => {
+                self.predict_col_major_generic_into(v, raw_margin, out, pool, context)
+            }
+            RowBlockView::ColMajorF64(v) => {
+                self.predict_col_major_generic_into(v, raw_margin, out, pool, context)
+            }
+            RowBlockView::CsrF32(v) => {
+                self.predict_csr_generic_into(v, raw_margin, out, pool, context)
+            }
+            RowBlockView::CsrF64(v) => {
+                self.predict_csr_generic_into(v, raw_margin, out, pool, context)
+            }
+        }
     }
 
     /// Predicts a row-major `f32` batch on the calling thread without a pool
@@ -2149,6 +2347,93 @@ impl TreeEnsemble {
         )
     }
 
+    /// Predicts a column-major `f32` batch (contiguous or strided) on the calling thread without
+    /// a [`ThreadPool`] or heap allocations. Set `raw_margin` to skip the output transform.
+    pub fn predict_col_major_f32_seq_into(
+        &self,
+        view: ColMajorView<'_, f32>,
+        raw_margin: bool,
+        out: &mut [f64],
+    ) -> Result<()> {
+        self.predict_col_major_generic_into(
+            view,
+            raw_margin,
+            out,
+            None,
+            "TreeEnsemble::predict_col_major_f32_seq_into",
+        )
+    }
+
+    /// Predicts a column-major `f64` batch (contiguous or strided) on the calling thread without
+    /// a [`ThreadPool`] or heap allocations. Set `raw_margin` to skip the output transform.
+    pub fn predict_col_major_f64_seq_into(
+        &self,
+        view: ColMajorView<'_, f64>,
+        raw_margin: bool,
+        out: &mut [f64],
+    ) -> Result<()> {
+        self.predict_col_major_generic_into(
+            view,
+            raw_margin,
+            out,
+            None,
+            "TreeEnsemble::predict_col_major_f64_seq_into",
+        )
+    }
+
+    /// Predicts a CSR sparse `f32` batch on the calling thread without a [`ThreadPool`] or heap
+    /// allocations. Set `raw_margin` to skip the output transform.
+    pub fn predict_csr_f32_seq_into(
+        &self,
+        view: CsrView<'_, f32>,
+        raw_margin: bool,
+        out: &mut [f64],
+    ) -> Result<()> {
+        self.predict_csr_generic_into(
+            view,
+            raw_margin,
+            out,
+            None,
+            "TreeEnsemble::predict_csr_f32_seq_into",
+        )
+    }
+
+    /// Predicts a CSR sparse `f64` batch on the calling thread without a [`ThreadPool`] or heap
+    /// allocations. Set `raw_margin` to skip the output transform.
+    pub fn predict_csr_f64_seq_into(
+        &self,
+        view: CsrView<'_, f64>,
+        raw_margin: bool,
+        out: &mut [f64],
+    ) -> Result<()> {
+        self.predict_csr_generic_into(
+            view,
+            raw_margin,
+            out,
+            None,
+            "TreeEnsemble::predict_csr_f64_seq_into",
+        )
+    }
+
+    /// Pool-free sequential batch inference over any [`RowBlockView`] (`RowMajor`, contiguous or
+    /// strided `ColMajor`, or `Csr`; `f32` or `f64`) directly on the calling thread with zero
+    /// heap allocations and bit-exact (`0`-ULP) parity against [`Self::predict_block_into`] on a
+    /// 1-thread [`ThreadPool`].
+    pub fn predict_block_seq_into(
+        &self,
+        view: RowBlockView<'_>,
+        raw_margin: bool,
+        out: &mut [f64],
+    ) -> Result<()> {
+        self.predict_block_generic_into(
+            view,
+            raw_margin,
+            out,
+            None,
+            "TreeEnsemble::predict_block_seq_into",
+        )
+    }
+
     /// Zero-allocation, cache-tiled parallel batch inference over any [`RowBlockView`]
     /// (`RowMajor`, `ColMajor`, or `Csr`; `f32` or `f64`).
     ///
@@ -2162,23 +2447,13 @@ impl TreeEnsemble {
         out: &mut [f64],
         pool: &ThreadPool,
     ) -> Result<()> {
-        const CTX: &str = "TreeEnsemble::predict_block_into";
-        match view {
-            RowBlockView::RowMajorF32(v) => {
-                self.predict_row_major_generic_into(v, raw_margin, out, Some(pool), CTX)
-            }
-            RowBlockView::RowMajorF64(v) => {
-                self.predict_row_major_generic_into(v, raw_margin, out, Some(pool), CTX)
-            }
-            RowBlockView::ColMajorF32(v) => {
-                self.predict_col_major_generic_into(v, raw_margin, out, pool, CTX)
-            }
-            RowBlockView::ColMajorF64(v) => {
-                self.predict_col_major_generic_into(v, raw_margin, out, pool, CTX)
-            }
-            RowBlockView::CsrF32(v) => self.predict_csr_generic_into(v, raw_margin, out, pool, CTX),
-            RowBlockView::CsrF64(v) => self.predict_csr_generic_into(v, raw_margin, out, pool, CTX),
-        }
+        self.predict_block_generic_into(
+            view,
+            raw_margin,
+            out,
+            Some(pool),
+            "TreeEnsemble::predict_block_into",
+        )
     }
 
     /// Convenience allocating wrapper around [`Self::predict_block_into`].
@@ -4601,5 +4876,545 @@ end of trees
                 }
             }
         }
+    }
+
+    #[test]
+    fn issue_12_flat_tree_leaf_routing_strided_col_major_visitor_and_errors() {
+        // Exact compact test from GitHub Issue #12:
+        // Tree splitting feature 1 at 1.0 with EQUAL leaf values (0.75) in both leaves,
+        // assigned dense leaf IDs 0 and 1.
+        let tree_dl_true = FlatTree::try_new(
+            2,
+            &[
+                TreeNode::numerical_split(1, 1.0, 1, 2, true, 0),
+                TreeNode::leaf(0.75, 0, 1),
+                TreeNode::leaf(0.75, 1, 1),
+            ],
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(tree_dl_true.leaf_node_indices(), &[1, 2]);
+
+        let tree_dl_false = FlatTree::try_new(
+            2,
+            &[
+                TreeNode::numerical_split(1, 1.0, 1, 2, false, 0),
+                TreeNode::leaf(0.75, 0, 1),
+                TreeNode::leaf(0.75, 1, 1),
+            ],
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+
+        // 3x2 column-major matrix with stride 4 backed by [7,8,9,999, 0,1,2,999], plus
+        // adversarial NaN / +inf / -inf in the stride padding slots.
+        for (pad0, pad1) in [
+            (999.0_f64, 999.0_f64),
+            (f64::NAN, f64::INFINITY),
+            (f64::NEG_INFINITY, f64::NAN),
+        ] {
+            let cm_f64 = [7.0_f64, 8.0, 9.0, pad0, 0.0, 1.0, 2.0, pad1];
+            let view_cm64 = ColMajorView::try_new_strided(&cm_f64, 3, 2, 4).unwrap();
+            let mut out = [u32::MAX; 3];
+            tree_dl_true
+                .predict_leaf_block_seq_into(view_cm64.into(), &mut out)
+                .unwrap();
+            assert_eq!(out, [0, 0, 1]);
+
+            // Match contiguous-row predict_leaf_f64 calls.
+            let rows = [[7.0_f64, 0.0], [8.0, 1.0], [9.0, 2.0]];
+            for (r, row) in rows.iter().enumerate() {
+                assert_eq!(out[r], tree_dl_true.predict_leaf_f64(row).unwrap());
+                let node_idx = tree_dl_true.leaf_node_indices()[out[r] as usize] as usize;
+                assert!(tree_dl_true.nodes()[node_idx].is_leaf());
+                assert_eq!(tree_dl_true.nodes()[node_idx].leaf_id(), out[r]);
+            }
+
+            // Visitor API matches predict_leaf_block_seq_into in exact ascending row order.
+            let mut visited = Vec::new();
+            tree_dl_true
+                .visit_leaf_block_seq(view_cm64.into(), |r, lid| visited.push((r, lid)))
+                .unwrap();
+            assert_eq!(visited, vec![(0, 0), (1, 0), (2, 1)]);
+
+            // f32 strided ColMajor parity with padding NaN/±inf excluded.
+            let cm_f32: [f32; 8] = cm_f64.map(|v| v as f32);
+            let view_cm32 = ColMajorView::try_new_strided(&cm_f32, 3, 2, 4).unwrap();
+            let mut out32 = [u32::MAX; 3];
+            tree_dl_true
+                .predict_leaf_block_seq_into(view_cm32.into(), &mut out32)
+                .unwrap();
+            assert_eq!(out32, [0, 0, 1]);
+        }
+
+        // Row-major, contiguous ColMajor, and CSR (f32 & f64) parity including NaN missing routing.
+        let rm64 = [7.0_f64, 0.0, 8.0, 1.0, 9.0, 2.0, 10.0, f64::NAN, 11.0, -0.0];
+        let rm32: Vec<f32> = rm64.iter().map(|&v| v as f32).collect();
+        let cm64 = dense_to_col_major(&rm64, 5, 2);
+        let cm32 = dense_to_col_major(&rm32, 5, 2);
+        let (ip64, idx64, val64) = dense_to_csr(&rm64, 5, 2);
+        let (ip32, idx32, val32) = dense_to_csr(&rm32, 5, 2);
+
+        let v_rm64 = RowMajorView::try_new(&rm64, 5, 2).unwrap();
+        let v_rm32 = RowMajorView::try_new(&rm32, 5, 2).unwrap();
+        let v_cm64 = ColMajorView::try_new(&cm64, 5, 2).unwrap();
+        let v_cm32 = ColMajorView::try_new(&cm32, 5, 2).unwrap();
+        let v_csr64 = CsrView::try_new(5, 2, &ip64, &idx64, &val64).unwrap();
+        let v_csr32 = CsrView::try_new(5, 2, &ip32, &idx32, &val32).unwrap();
+
+        for (tree, expected) in [
+            (&tree_dl_true, [0u32, 0, 1, 0, 0]),
+            (&tree_dl_false, [0u32, 0, 1, 1, 0]),
+        ] {
+            for block in [
+                RowBlockView::from(v_rm64),
+                RowBlockView::from(v_rm32),
+                RowBlockView::from(v_cm64),
+                RowBlockView::from(v_cm32),
+                RowBlockView::from(v_csr64),
+                RowBlockView::from(v_csr32),
+            ] {
+                let mut out = [99u32; 5];
+                tree.predict_leaf_block_seq_into(block, &mut out).unwrap();
+                assert_eq!(out, expected);
+
+                let mut vis = Vec::new();
+                tree.visit_leaf_block_seq(block, |r, lid| vis.push((r, lid)))
+                    .unwrap();
+                let exp_vis: Vec<(usize, u32)> = expected.iter().copied().enumerate().collect();
+                assert_eq!(vis, exp_vis);
+            }
+
+            // Sliced strided ColMajor & offset CSR sub-view (indptr[0] > 0).
+            for sub in [
+                RowBlockView::from(v_cm64.slice_rows(1..5).unwrap()),
+                RowBlockView::from(v_csr64.slice_rows(1..5).unwrap()),
+            ] {
+                let mut out_sub = [99u32; 4];
+                tree.predict_leaf_block_seq_into(sub, &mut out_sub).unwrap();
+                assert_eq!(out_sub, expected[1..5]);
+            }
+        }
+
+        // Single-column strided ColMajorView (col_stride > n_rows) with inf in padding.
+        let tree_1col = FlatTree::try_new(
+            1,
+            &[
+                TreeNode::numerical_split(0, 0.5, 1, 2, true, 0),
+                TreeNode::leaf(1.0, 0, 1),
+                TreeNode::leaf(1.0, 1, 1),
+            ],
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        let col1_strided = [0.25_f64, 0.5, 0.75, f64::INFINITY, f64::NEG_INFINITY];
+        let v_col1 = ColMajorView::try_new_strided(&col1_strided, 3, 1, 5).unwrap();
+        assert!(v_col1.contiguous_data().is_none());
+        let mut out1 = [u32::MAX; 3];
+        tree_1col
+            .predict_leaf_block_seq_into(v_col1.into(), &mut out1)
+            .unwrap();
+        assert_eq!(out1, [0, 0, 1]);
+
+        // Stump tree (`max_depth == 0`) fast path.
+        let stump = FlatTree::try_stump(2, 0.5, None).unwrap();
+        let mut out_stump = [u32::MAX; 5];
+        stump
+            .predict_leaf_block_seq_into(v_cm64.into(), &mut out_stump)
+            .unwrap();
+        assert_eq!(out_stump, [0; 5]);
+
+        // Categorical + extended-routing leaf IDs match predict_leaf_f64.
+        let cat_tree = FlatTree::try_new(
+            2,
+            &[
+                TreeNode::categorical_split(0, 0, 1, 1, 2, false, 0),
+                TreeNode::leaf(0.0, 1, 1),
+                TreeNode::numerical_split_with_flags(1, 1.0, 3, 4, true, true, false, 1),
+                TreeNode::leaf(0.0, 2, 2),
+                TreeNode::leaf(0.0, 0, 2),
+            ],
+            None,
+            vec![1u64 << 2],
+        )
+        .unwrap();
+        assert_eq!(cat_tree.leaf_node_indices(), &[4, 1, 3]);
+        let cat_rm = [2.0_f64, 5.0, 1.0, 0.5, 1.0, 1.0, f64::NAN, f64::NAN];
+        let cat_cm = dense_to_col_major(&cat_rm, 4, 2);
+        let mut cat_out = [u32::MAX; 4];
+        cat_tree
+            .predict_leaf_block_seq_into(
+                ColMajorView::try_new(&cat_cm, 4, 2).unwrap().into(),
+                &mut cat_out,
+            )
+            .unwrap();
+        assert_eq!(cat_out, [1, 2, 0, 2]);
+        for r in 0..4 {
+            assert_eq!(
+                cat_out[r],
+                cat_tree
+                    .predict_leaf_f64(&cat_rm[r * 2..(r + 1) * 2])
+                    .unwrap()
+            );
+        }
+
+        // Error checks: short/long output, feature count mismatch, ±inf (untouched out / 0 visits),
+        // and fractional categorical float.
+        let mut short_out = [77u32; 2];
+        assert!(matches!(
+            tree_dl_true.predict_leaf_block_seq_into(v_rm64.into(), &mut short_out),
+            Err(ArborError::ShapeMismatch {
+                expected: 5,
+                actual: 2,
+                ..
+            })
+        ));
+        assert_eq!(short_out, [77u32; 2]);
+
+        let wrong_cols = RowMajorView::try_new(&[0.0_f64; 9], 3, 3).unwrap();
+        let mut out3 = [88u32; 3];
+        assert!(matches!(
+            tree_dl_true.predict_leaf_block_seq_into(wrong_cols.into(), &mut out3),
+            Err(ArborError::ShapeMismatch {
+                expected: 2,
+                actual: 3,
+                ..
+            })
+        ));
+        assert!(matches!(
+            tree_dl_true.visit_leaf_block_seq(wrong_cols.into(), |_, _| panic!("must not visit")),
+            Err(ArborError::ShapeMismatch {
+                expected: 2,
+                actual: 3,
+                ..
+            })
+        ));
+
+        let inf_cm = [7.0_f64, 8.0, 9.0, 999.0, 0.0, f64::NEG_INFINITY, 2.0, 999.0];
+        let inf_view = ColMajorView::try_new_strided(&inf_cm, 3, 2, 4).unwrap();
+        assert!(matches!(
+            tree_dl_true.predict_leaf_block_seq_into(inf_view.into(), &mut out3),
+            Err(ArborError::InvalidFloat { index: 3, value, .. }) if value == f64::NEG_INFINITY
+        ));
+        assert_eq!(out3, [88u32; 3]);
+        assert!(matches!(
+            tree_dl_true.visit_leaf_block_seq(inf_view.into(), |_, _| panic!("must not visit")),
+            Err(ArborError::InvalidFloat { index: 3, value, .. }) if value == f64::NEG_INFINITY
+        ));
+
+        let bad_cat_rm = [2.0_f64, 0.0, 1.5, 0.0];
+        let bad_cat_view = RowMajorView::try_new(&bad_cat_rm, 2, 2).unwrap();
+        let mut cat_err_out = [0u32; 2];
+        assert!(matches!(
+            cat_tree.predict_leaf_block_seq_into(bad_cat_view.into(), &mut cat_err_out),
+            Err(ArborError::InvalidData { ref reason, .. }) if reason.contains("row 1")
+        ));
+    }
+
+    #[test]
+    fn issue_17_pool_free_seq_prediction_zero_ulp_parity_across_all_layouts_and_transforms() {
+        let mut rng = Xoshiro256PlusPlus::from_seed(0x0017_5E00_CAFE_BABE_u64);
+        let pool1 = ThreadPool::new(1).unwrap();
+        let pool4 = ThreadPool::new(if cfg!(miri) { 2 } else { 4 }).unwrap();
+
+        #[cfg(miri)]
+        const N_ROWS: usize = 25;
+        #[cfg(not(miri))]
+        const N_ROWS: usize = 137;
+        const N_COLS: usize = 10;
+
+        let trees: Vec<FlatTree> = (0..12)
+            .map(|i| build_exact_depth_numerical_tree(&mut rng, N_COLS, i % 8, i % 2 == 1))
+            .collect();
+
+        // Cover every PostTransform including multi-output Sigmoid (K = 3 and K = 4).
+        let ens_id =
+            TreeEnsemble::try_new(N_COLS, vec![-0.25], PostTransform::Identity, trees.clone())
+                .unwrap();
+        let ens_sig1 =
+            TreeEnsemble::try_new(N_COLS, vec![0.15], PostTransform::Sigmoid, trees.clone())
+                .unwrap();
+        let ens_exp =
+            TreeEnsemble::try_new(N_COLS, vec![-0.3], PostTransform::Exp, trees.clone()).unwrap();
+        let ens_soft = TreeEnsemble::try_new(
+            N_COLS,
+            vec![0.1, -0.2, 0.3],
+            PostTransform::Softmax,
+            trees.clone(),
+        )
+        .unwrap();
+        let ens_ova4 = TreeEnsemble::try_new(
+            N_COLS,
+            vec![-0.5, 0.0, 0.25, 0.75],
+            PostTransform::Sigmoid,
+            trees.clone(),
+        )
+        .unwrap();
+
+        // Exact K-binary oracle for multi-output Sigmoid: 4 independent scalar Sigmoid ensembles.
+        let ova_scalar_oracles: Vec<TreeEnsemble> = (0..4)
+            .map(|k| {
+                let class_trees: Vec<FlatTree> = trees
+                    .iter()
+                    .enumerate()
+                    .filter(|(t, _)| t % 4 == k)
+                    .map(|(_, tr)| tr.clone())
+                    .collect();
+                TreeEnsemble::try_new(
+                    N_COLS,
+                    vec![ens_ova4.base_scores()[k]],
+                    PostTransform::Sigmoid,
+                    class_trees,
+                )
+                .unwrap()
+            })
+            .collect();
+
+        let rm64 = generate_adversarial_features_f64(&mut rng, N_ROWS, N_COLS);
+        let rm32: Vec<f32> = rm64.iter().map(|&v| v as f32).collect();
+        let cm64 = dense_to_col_major(&rm64, N_ROWS, N_COLS);
+        let cm32 = dense_to_col_major(&rm32, N_ROWS, N_COLS);
+        let (ip64, idx64, val64) = dense_to_csr(&rm64, N_ROWS, N_COLS);
+        let (ip32, idx32, val32) = dense_to_csr(&rm32, N_ROWS, N_COLS);
+
+        // Build strided ColMajor buffers (stride = N_ROWS + 3) with NaN/+inf/-inf in padding.
+        let stride = N_ROWS + 3;
+        let mut cm64_strided = vec![0.0_f64; stride * N_COLS];
+        let mut cm32_strided = vec![0.0_f32; stride * N_COLS];
+        for c in 0..N_COLS {
+            for r in 0..N_ROWS {
+                cm64_strided[c * stride + r] = rm64[r * N_COLS + c];
+                cm32_strided[c * stride + r] = rm32[r * N_COLS + c];
+            }
+            cm64_strided[c * stride + N_ROWS] = f64::NAN;
+            cm64_strided[c * stride + N_ROWS + 1] = f64::INFINITY;
+            cm64_strided[c * stride + N_ROWS + 2] = f64::NEG_INFINITY;
+            cm32_strided[c * stride + N_ROWS] = f32::NAN;
+            cm32_strided[c * stride + N_ROWS + 1] = f32::INFINITY;
+            cm32_strided[c * stride + N_ROWS + 2] = f32::NEG_INFINITY;
+        }
+
+        let v_rm64 = RowMajorView::try_new(&rm64, N_ROWS, N_COLS).unwrap();
+        let v_rm32 = RowMajorView::try_new(&rm32, N_ROWS, N_COLS).unwrap();
+        let v_cm64 = ColMajorView::try_new(&cm64, N_ROWS, N_COLS).unwrap();
+        let v_cm32 = ColMajorView::try_new(&cm32, N_ROWS, N_COLS).unwrap();
+        let v_cm64_s =
+            ColMajorView::try_new_strided(&cm64_strided, N_ROWS, N_COLS, stride).unwrap();
+        let v_cm32_s =
+            ColMajorView::try_new_strided(&cm32_strided, N_ROWS, N_COLS, stride).unwrap();
+        let v_csr64 = CsrView::try_new(N_ROWS, N_COLS, &ip64, &idx64, &val64).unwrap();
+        let v_csr32 = CsrView::try_new(N_ROWS, N_COLS, &ip32, &idx32, &val32).unwrap();
+
+        for (tag, ens) in [
+            ("identity", &ens_id),
+            ("sigmoid1", &ens_sig1),
+            ("exp", &ens_exp),
+            ("softmax", &ens_soft),
+            ("sigmoid_ova4", &ens_ova4),
+        ] {
+            let k = ens.num_outputs();
+            for raw_margin in [true, false] {
+                let uses_exp = !raw_margin && ens.post_transform() != PostTransform::Identity;
+                let mut ref_1t_64 = vec![0.0_f64; N_ROWS * k];
+                let mut ref_1t_32 = vec![0.0_f64; N_ROWS * k];
+                ens.predict_block_into(v_rm64.into(), raw_margin, &mut ref_1t_64, &pool1)
+                    .unwrap();
+                ens.predict_block_into(v_rm32.into(), raw_margin, &mut ref_1t_32, &pool1)
+                    .unwrap();
+
+                // Verify all dedicated *_seq_into entry points + predict_block_seq_into match 1T
+                // to 0 ULP across RowMajor, ColMajor (contig & strided with inf padding), and CSR.
+                let mut got = vec![0.0_f64; N_ROWS * k];
+
+                got.fill(f64::NAN);
+                ens.predict_col_major_f64_seq_into(v_cm64, raw_margin, &mut got)
+                    .unwrap();
+                for (i, (&g, &e)) in got.iter().zip(&ref_1t_64).enumerate() {
+                    assert_pred_match(
+                        g,
+                        e,
+                        uses_exp,
+                        &format!("{tag} cm64_seq raw={raw_margin} i={i}"),
+                    );
+                }
+
+                got.fill(f64::NAN);
+                ens.predict_col_major_f64_seq_into(v_cm64_s, raw_margin, &mut got)
+                    .unwrap();
+                for (i, (&g, &e)) in got.iter().zip(&ref_1t_64).enumerate() {
+                    assert_pred_match(
+                        g,
+                        e,
+                        uses_exp,
+                        &format!("{tag} cm64_strided_seq raw={raw_margin} i={i}"),
+                    );
+                }
+
+                got.fill(f64::NAN);
+                ens.predict_col_major_f32_seq_into(v_cm32, raw_margin, &mut got)
+                    .unwrap();
+                for (i, (&g, &e)) in got.iter().zip(&ref_1t_32).enumerate() {
+                    assert_pred_match(
+                        g,
+                        e,
+                        uses_exp,
+                        &format!("{tag} cm32_seq raw={raw_margin} i={i}"),
+                    );
+                }
+
+                got.fill(f64::NAN);
+                ens.predict_col_major_f32_seq_into(v_cm32_s, raw_margin, &mut got)
+                    .unwrap();
+                for (i, (&g, &e)) in got.iter().zip(&ref_1t_32).enumerate() {
+                    assert_pred_match(
+                        g,
+                        e,
+                        uses_exp,
+                        &format!("{tag} cm32_strided_seq raw={raw_margin} i={i}"),
+                    );
+                }
+
+                got.fill(f64::NAN);
+                ens.predict_csr_f64_seq_into(v_csr64, raw_margin, &mut got)
+                    .unwrap();
+                for (i, (&g, &e)) in got.iter().zip(&ref_1t_64).enumerate() {
+                    assert_pred_match(
+                        g,
+                        e,
+                        uses_exp,
+                        &format!("{tag} csr64_seq raw={raw_margin} i={i}"),
+                    );
+                }
+
+                got.fill(f64::NAN);
+                ens.predict_csr_f32_seq_into(v_csr32, raw_margin, &mut got)
+                    .unwrap();
+                for (i, (&g, &e)) in got.iter().zip(&ref_1t_32).enumerate() {
+                    assert_pred_match(
+                        g,
+                        e,
+                        uses_exp,
+                        &format!("{tag} csr32_seq raw={raw_margin} i={i}"),
+                    );
+                }
+
+                for (btag, block, expected) in [
+                    ("rm64", RowBlockView::from(v_rm64), &ref_1t_64),
+                    ("rm32", RowBlockView::from(v_rm32), &ref_1t_32),
+                    ("cm64", RowBlockView::from(v_cm64), &ref_1t_64),
+                    ("cm64_s", RowBlockView::from(v_cm64_s), &ref_1t_64),
+                    ("cm32", RowBlockView::from(v_cm32), &ref_1t_32),
+                    ("cm32_s", RowBlockView::from(v_cm32_s), &ref_1t_32),
+                    ("csr64", RowBlockView::from(v_csr64), &ref_1t_64),
+                    ("csr32", RowBlockView::from(v_csr32), &ref_1t_32),
+                ] {
+                    got.fill(f64::NAN);
+                    ens.predict_block_seq_into(block, raw_margin, &mut got)
+                        .unwrap();
+                    for (i, (&g, &e)) in got.iter().zip(expected).enumerate() {
+                        assert_pred_match(
+                            g,
+                            e,
+                            uses_exp,
+                            &format!("{tag} block_seq {btag} raw={raw_margin} i={i}"),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Verify multi-output Sigmoid (K=4) matches 4 independent scalar Sigmoid ensembles to 0 ULP
+        // across single-row, seq, 1T, and 4T.
+        for raw_margin in [true, false] {
+            let mut ova_seq = vec![0.0_f64; N_ROWS * 4];
+            let mut ova_4t = vec![0.0_f64; N_ROWS * 4];
+            ens_ova4
+                .predict_col_major_f64_seq_into(v_cm64_s, raw_margin, &mut ova_seq)
+                .unwrap();
+            ens_ova4
+                .predict_block_into(v_cm64_s.into(), raw_margin, &mut ova_4t, &pool4)
+                .unwrap();
+            for c in 0..4 {
+                let mut oracle_c = vec![0.0_f64; N_ROWS];
+                ova_scalar_oracles[c]
+                    .predict_col_major_f64_seq_into(v_cm64_s, raw_margin, &mut oracle_c)
+                    .unwrap();
+                for r in 0..N_ROWS {
+                    assert_pred_match(
+                        ova_seq[r * 4 + c],
+                        oracle_c[r],
+                        !raw_margin,
+                        &format!("ova4_vs_oracle seq raw={raw_margin} r={r} c={c}"),
+                    );
+                    assert_pred_match(
+                        ova_4t[r * 4 + c],
+                        oracle_c[r],
+                        !raw_margin,
+                        &format!("ova4_vs_oracle 4t raw={raw_margin} r={r} c={c}"),
+                    );
+                }
+            }
+        }
+
+        // Wide direct ColMajorView (`n_cols > COL_MAJOR_TILE_MAX_COLS`) strided + padding inf.
+        let wide_cols = COL_MAJOR_TILE_MAX_COLS + 5;
+        let wide_rows = 19usize;
+        let wide_stride = wide_rows + 2;
+        let wide_trees: Vec<FlatTree> = (0..6)
+            .map(|i| build_exact_depth_numerical_tree(&mut rng, wide_cols, i % 5, false))
+            .collect();
+        let wide_ens = TreeEnsemble::try_new(
+            wide_cols,
+            vec![0.2, -0.1, 0.3],
+            PostTransform::Sigmoid,
+            wide_trees,
+        )
+        .unwrap();
+        let wide_rm = generate_adversarial_features_f64(&mut rng, wide_rows, wide_cols);
+        let mut wide_cm_s = vec![0.0_f64; wide_stride * wide_cols];
+        for c in 0..wide_cols {
+            for r in 0..wide_rows {
+                wide_cm_s[c * wide_stride + r] = wide_rm[r * wide_cols + c];
+            }
+            wide_cm_s[c * wide_stride + wide_rows] = f64::INFINITY;
+            wide_cm_s[c * wide_stride + wide_rows + 1] = f64::NAN;
+        }
+        let wide_v =
+            ColMajorView::try_new_strided(&wide_cm_s, wide_rows, wide_cols, wide_stride).unwrap();
+        let mut wide_seq = vec![0.0_f64; wide_rows * 3];
+        let mut wide_1t = vec![0.0_f64; wide_rows * 3];
+        wide_ens
+            .predict_col_major_f64_seq_into(wide_v, false, &mut wide_seq)
+            .unwrap();
+        wide_ens
+            .predict_block_into(wide_v.into(), false, &mut wide_1t, &pool1)
+            .unwrap();
+        for (i, (&g, &e)) in wide_seq.iter().zip(&wide_1t).enumerate() {
+            assert_pred_match(g, e, true, &format!("wide strided cm64 seq i={i}"));
+        }
+
+        // Validation failure semantics on seq entry points (leaves `out` untouched).
+        let mut sentinel = vec![123.0_f64; N_ROWS];
+        let mut bad_cm = cm64_strided.clone();
+        bad_cm[3 * stride + 5] = f64::NEG_INFINITY;
+        let bad_v = ColMajorView::try_new_strided(&bad_cm, N_ROWS, N_COLS, stride).unwrap();
+        assert!(matches!(
+            ens_id.predict_col_major_f64_seq_into(bad_v, false, &mut sentinel),
+            Err(ArborError::InvalidFloat { index, value, .. })
+                if index == 5 * N_COLS + 3 && value == f64::NEG_INFINITY
+        ));
+        assert!(sentinel.iter().all(|&x| x == 123.0_f64));
+
+        assert!(matches!(
+            ens_id.predict_block_seq_into(v_cm64.into(), false, &mut sentinel[..N_ROWS - 1]),
+            Err(ArborError::ShapeMismatch {
+                expected: N_ROWS,
+                actual,
+                ..
+            }) if actual == N_ROWS - 1
+        ));
     }
 }

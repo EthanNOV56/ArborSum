@@ -4902,6 +4902,7 @@ fn build_m5_boosting_config(
         monotone_constraints: None,
         interaction_constraints: None,
         early_stopping_rounds: None,
+        ..BoostingConfig::default()
     }
 }
 

@@ -13,7 +13,7 @@
 //!   `num_class`, `num_tree_per_iteration`, `label_index`, `max_feature_idx`, `feature_names`,
 //!   `feature_infos`, `tree_sizes`, `end of trees`).
 //! - Explicit rejection of unsupported post-transforms and linear trees (`is_linear=1`,
-//!   `[linear_tree: 1]`, `regression sqrt`, `binary sigmoid:s` for `s != 1`, `multiclassova`,
+//!   `[linear_tree: 1]`, `regression sqrt`, `binary`/`multiclassova` `sigmoid:s` for `s != 1`,
 //!   `cross_entropy_lambda`, `gblinear`).
 
 #![deny(unsafe_code)]
@@ -239,6 +239,48 @@ fn parse_lightgbm_objective(obj: Option<&str>, num_outputs: usize) -> Result<Pos
                 });
             }
             Ok(PostTransform::Exp)
+        }
+        "multiclassova" | "multiclass_ova" | "ova" | "ovr" => {
+            for &m in modifiers {
+                if let Some(k_str) = m.strip_prefix("num_class:") {
+                    let k = k_str
+                        .parse::<usize>()
+                        .map_err(|_| ArborError::InvalidData {
+                            context: CTX_IMPORT,
+                            reason: format!("invalid multiclassova num_class modifier '{k_str}'"),
+                        })?;
+                    if k != num_outputs {
+                        return Err(ArborError::InvalidData {
+                            context: CTX_IMPORT,
+                            reason: format!(
+                                "objective num_class ({k}) disagrees with header num_outputs ({num_outputs})"
+                            ),
+                        });
+                    }
+                } else if let Some(s_str) = m.strip_prefix("sigmoid:") {
+                    let s = s_str.parse::<f64>().map_err(|_| ArborError::InvalidData {
+                        context: CTX_IMPORT,
+                        reason: format!("invalid multiclassova sigmoid scale '{s_str}'"),
+                    })?;
+                    if !s.is_finite() || (s - 1.0).abs() > 1e-15 {
+                        return Err(ArborError::InvalidData {
+                            context: CTX_IMPORT,
+                            reason: format!(
+                                "unsupported LightGBM multiclassova sigmoid scale {s} (only 1.0 is supported)"
+                            ),
+                        });
+                    }
+                }
+            }
+            if num_outputs < 3 {
+                return Err(ArborError::InvalidData {
+                    context: CTX_IMPORT,
+                    reason: format!(
+                        "LightGBM {primary} objective requires num_class >= 3, got {num_outputs}"
+                    ),
+                });
+            }
+            Ok(PostTransform::Sigmoid)
         }
         "multiclass" | "softmax" => {
             for &m in modifiers {
@@ -1519,6 +1561,9 @@ impl TreeEnsemble {
             (1, PostTransform::Identity) => (1usize, "regression".to_string()),
             (1, PostTransform::Sigmoid) => (1usize, "binary sigmoid:1".to_string()),
             (1, PostTransform::Exp) => (1usize, "poisson".to_string()),
+            (k, PostTransform::Sigmoid) if k >= 3 => {
+                (k, format!("multiclassova num_class:{k} sigmoid:1"))
+            }
             (k, PostTransform::Softmax) if k >= 3 => (k, format!("multiclass num_class:{k}")),
             (k, pt) => {
                 return Err(ArborError::InvalidData {
@@ -1599,5 +1644,172 @@ impl TreeEnsemble {
         }
         out.push_str("end of trees\n");
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dataset::RowMajorView;
+
+    fn sample_ova_ensemble(num_classes: usize) -> TreeEnsemble {
+        let mut trees = Vec::with_capacity(num_classes * 2);
+        for iter in 0..2 {
+            for k in 0..num_classes {
+                let sign = if (iter + k) % 2 == 0 { 1.0 } else { -1.0 };
+                let nodes = [
+                    TreeNode::numerical_split(
+                        (k % 3) as u32,
+                        0.25 * (k as f64) - 0.5,
+                        1,
+                        2,
+                        k % 2 == 0,
+                        0,
+                    ),
+                    TreeNode::leaf(sign * (0.2 + 0.1 * k as f64), 0, 1),
+                    TreeNode::leaf(-sign * (0.15 + 0.05 * iter as f64), 1, 1),
+                ];
+                trees.push(FlatTree::try_new(3, &nodes, None, Vec::new()).unwrap());
+            }
+        }
+        let base_scores: Vec<f64> = (0..num_classes).map(|k| -0.4 + 0.25 * (k as f64)).collect();
+        TreeEnsemble::try_new(3, base_scores, PostTransform::Sigmoid, trees).unwrap()
+    }
+
+    #[test]
+    fn multiclassova_lightgbm_text_roundtrip_and_prediction_parity() {
+        for k in [3usize, 4usize] {
+            let ens = sample_ova_ensemble(k);
+            let txt = ens.to_lightgbm_text().unwrap();
+            assert!(
+                txt.contains(&format!("num_class={k}\n")),
+                "missing num_class={k} in:\n{txt}"
+            );
+            assert!(
+                txt.contains(&format!("num_tree_per_iteration={k}\n")),
+                "missing num_tree_per_iteration={k}"
+            );
+            assert!(
+                txt.contains(&format!(
+                    "objective=multiclassova num_class:{k} sigmoid:1\n"
+                )),
+                "missing multiclassova objective in:\n{txt}"
+            );
+
+            let decoded = TreeEnsemble::from_lightgbm_text(&txt).unwrap();
+            assert_eq!(decoded.n_features(), ens.n_features());
+            assert_eq!(decoded.num_outputs(), k);
+            assert_eq!(decoded.post_transform(), PostTransform::Sigmoid);
+            assert_eq!(decoded.num_trees(), ens.num_trees());
+
+            let rows = [
+                -1.0_f64,
+                0.0,
+                1.0,
+                0.25,
+                -0.25,
+                f64::NAN,
+                f64::NAN,
+                0.5,
+                -0.5,
+                2.0,
+                -2.0,
+                0.0,
+            ];
+            let view = RowMajorView::try_new(&rows, 4, 3).unwrap();
+            for raw_margin in [true, false] {
+                let mut orig_out = vec![0.0_f64; 4 * k];
+                let mut dec_out = vec![0.0_f64; 4 * k];
+                ens.predict_row_major_f64_seq_into(view, raw_margin, &mut orig_out)
+                    .unwrap();
+                decoded
+                    .predict_row_major_f64_seq_into(view, raw_margin, &mut dec_out)
+                    .unwrap();
+                for (i, (&g, &e)) in dec_out.iter().zip(&orig_out).enumerate() {
+                    let diff = (g - e).abs();
+                    assert!(
+                        diff <= 1e-13,
+                        "multiclassova k={k} raw={raw_margin} idx={i}: got={g}, exp={e}, diff={diff:e}"
+                    );
+                }
+            }
+        }
+
+        // Empty (0-tree) multi-output Sigmoid ensemble synthesizes k bias stumps and round-trips.
+        let empty_ova =
+            TreeEnsemble::try_empty(2, vec![-0.5, 0.0, 0.75], PostTransform::Sigmoid).unwrap();
+        let empty_txt = empty_ova.to_lightgbm_text().unwrap();
+        assert!(empty_txt.contains("objective=multiclassova num_class:3 sigmoid:1\n"));
+        let dec_empty = TreeEnsemble::from_lightgbm_text(&empty_txt).unwrap();
+        assert_eq!(dec_empty.num_outputs(), 3);
+        assert_eq!(dec_empty.post_transform(), PostTransform::Sigmoid);
+        let mut orig_row = [0.0_f64; 3];
+        let mut dec_row = [0.0_f64; 3];
+        empty_ova
+            .predict_row_f64_into(&[0.0, 0.0], &mut orig_row)
+            .unwrap();
+        dec_empty
+            .predict_row_f64_into(&[0.0, 0.0], &mut dec_row)
+            .unwrap();
+        for (g, e) in dec_row.iter().zip(&orig_row) {
+            assert!((g - e).abs() <= 1e-13);
+        }
+    }
+
+    #[test]
+    fn multiclassova_lightgbm_aliases_and_rejection_guards() {
+        let make_model = |num_class: usize, ntpi: usize, obj: &str| {
+            let mut s = format!(
+                "tree\n\
+                 version=v4\n\
+                 num_class={num_class}\n\
+                 num_tree_per_iteration={ntpi}\n\
+                 label_index=0\n\
+                 max_feature_idx=1\n\
+                 objective={obj}\n\
+                 feature_names=f0 f1\n\
+                 feature_infos=none none\n\n"
+            );
+            for t in 0..ntpi {
+                let _ = writeln!(
+                    s,
+                    "Tree={t}\nnum_leaves=1\nnum_cat=0\nleaf_value=0.{t}\nis_linear=0\nshrinkage=1\n"
+                );
+            }
+            s.push_str("end of trees\n");
+            s
+        };
+
+        // Valid aliases & modifiers.
+        for obj in [
+            "multiclassova",
+            "multiclassova num_class:3",
+            "multiclassova num_class:3 sigmoid:1",
+            "multiclassova num_class:3 sigmoid:1.0",
+            "multiclass_ova num_class:3 sigmoid:1",
+            "ova num_class:3",
+            "ovr sigmoid:1",
+        ] {
+            let ens = TreeEnsemble::from_lightgbm_text(&make_model(3, 3, obj)).unwrap();
+            assert_eq!(ens.num_outputs(), 3);
+            assert_eq!(ens.post_transform(), PostTransform::Sigmoid);
+        }
+
+        // Invalid num_class / sigmoid modifiers / arity < 3.
+        for (nc, ntpi, obj) in [
+            (1, 1, "multiclassova"),
+            (2, 1, "multiclassova"),
+            (3, 3, "multiclassova num_class:4 sigmoid:1"),
+            (3, 3, "multiclassova num_class:abc"),
+            (3, 3, "multiclassova num_class:3 sigmoid:0.5"),
+            (3, 3, "multiclassova num_class:3 sigmoid:2.0"),
+            (3, 3, "multiclassova num_class:3 sigmoid:nan"),
+            (3, 3, "ovr sigmoid:0"),
+        ] {
+            assert!(
+                TreeEnsemble::from_lightgbm_text(&make_model(nc, ntpi, obj)).is_err(),
+                "expected error for nc={nc}, ntpi={ntpi}, obj='{obj}'"
+            );
+        }
     }
 }

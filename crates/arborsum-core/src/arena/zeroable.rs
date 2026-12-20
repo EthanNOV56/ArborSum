@@ -3,7 +3,12 @@
 #![deny(unsafe_code)]
 
 use crate::parallel::{CacheLineAligned, CachePadded};
-use crate::types::{GradHess, HistBin};
+use crate::types::{GradHess, GradHessF64, HistBin};
+
+const _: () = {
+    assert!(core::mem::size_of::<GradHessF64>() == 16);
+    assert!(core::mem::align_of::<GradHessF64>() == 16);
+};
 
 mod private {
     pub trait Sealed {}
@@ -33,6 +38,13 @@ impl private::Sealed for GradHess {}
 // all-zero bytes represent `GradHess { grad: 0.0, hess: 0.0 }`.
 #[allow(unsafe_code)]
 unsafe impl linearspan_core::Zeroable for GradHess {}
+
+impl private::Sealed for GradHessF64 {}
+
+// SAFETY: `GradHessF64` is `#[repr(C, align(16))]` with two contiguous `f64` fields (16 bytes,
+// 16-byte aligned, no padding); all-zero bytes represent `GradHessF64 { grad: 0.0, hess: 0.0 }`.
+#[allow(unsafe_code)]
+unsafe impl linearspan_core::Zeroable for GradHessF64 {}
 
 impl private::Sealed for HistBin {}
 

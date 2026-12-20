@@ -8,6 +8,7 @@
 #![deny(unsafe_code)]
 
 use crate::arena::AlignedVec;
+use crate::binning::canonicalize_f64;
 use crate::dataset::validate_finite_slice_f64;
 use crate::error::{ArborError, Result};
 
@@ -352,7 +353,8 @@ pub enum PostTransform {
     /// Raw margin output (regression, ranking).
     #[default]
     Identity,
-    /// Logistic sigmoid `1 / (1 + exp(-margin))` (`BinaryLogLoss`, `num_outputs == 1`).
+    /// Logistic sigmoid `1 / (1 + exp(-margin))` (`BinaryLogLoss` with `num_outputs == 1`, or
+    /// `MulticlassOva` with `num_outputs >= 3`).
     Sigmoid,
     /// Overflow-safe exponential inverse link `exp(clamp(margin, -500.0, 500.0))`
     /// (`Poisson`, `Tweedie`, `num_outputs == 1`).
@@ -367,6 +369,7 @@ struct ValidatedTreeMeta {
     max_depth: u32,
     has_categorical: bool,
     has_extended_routing: bool,
+    leaf_node_indices: Vec<u32>,
 }
 
 /// Validates all structural, topological, numerical, categorical, and metadata invariants of a
@@ -426,7 +429,7 @@ fn validate_flat_tree_parts(
     let expected_num_leaves = n_nodes.div_ceil(2);
     let mut parent_of = vec![LEAF_NODE_INDEX; n_nodes];
     let mut true_depth = vec![0u32; n_nodes];
-    let mut leaf_seen = vec![false; expected_num_leaves];
+    let mut leaf_node_indices = vec![LEAF_NODE_INDEX; expected_num_leaves];
 
     let mut leaf_count = 0usize;
     let mut max_depth = 0u32;
@@ -510,13 +513,13 @@ fn validate_flat_tree_parts(
                     ),
                 });
             }
-            if leaf_seen[leaf_id] {
+            if leaf_node_indices[leaf_id] != LEAF_NODE_INDEX {
                 return Err(ArborError::InvalidData {
                     context: CTX,
                     reason: format!("duplicate leaf_id {leaf_id} at node {idx}"),
                 });
             }
-            leaf_seen[leaf_id] = true;
+            leaf_node_indices[leaf_id] = idx as u32;
             leaf_count += 1;
         } else {
             let feat = node.feature as usize;
@@ -750,6 +753,7 @@ fn validate_flat_tree_parts(
         max_depth,
         has_categorical,
         has_extended_routing,
+        leaf_node_indices,
     })
 }
 
@@ -766,6 +770,7 @@ pub struct FlatTree {
     has_categorical: bool,
     has_extended_routing: bool,
     nodes: AlignedVec<TreeNode, 64>,
+    leaf_node_indices: Vec<u32>,
     stats: Option<Vec<TreeNodeStat>>,
     cat_bitsets: Vec<u64>,
 }
@@ -791,6 +796,7 @@ impl FlatTree {
             has_categorical: meta.has_categorical,
             has_extended_routing: meta.has_extended_routing,
             nodes: aligned,
+            leaf_node_indices: meta.leaf_node_indices,
             stats,
             cat_bitsets,
         })
@@ -813,6 +819,7 @@ impl FlatTree {
             has_categorical: meta.has_categorical,
             has_extended_routing: meta.has_extended_routing,
             nodes,
+            leaf_node_indices: meta.leaf_node_indices,
             stats,
             cat_bitsets,
         })
@@ -865,6 +872,13 @@ impl FlatTree {
         &self.nodes
     }
 
+    /// Borrowed lookup table mapping each dense leaf identifier `leaf_id` in `0..num_leaves()`
+    /// to its flat node index in [`Self::nodes`].
+    #[inline]
+    pub fn leaf_node_indices(&self) -> &[u32] {
+        &self.leaf_node_indices
+    }
+
     /// Optional cold per-node statistics aligned 1:1 with [`Self::nodes`].
     #[inline]
     pub fn stats(&self) -> Option<&[TreeNodeStat]> {
@@ -889,6 +903,69 @@ impl FlatTree {
     #[inline]
     pub const fn has_extended_routing(&self) -> bool {
         self.has_extended_routing
+    }
+
+    /// Preflights finiteness of scaling every leaf value and every [`TreeNodeStat::base_value`]
+    /// by `factor` without mutating the tree.
+    fn check_scale_leaves(&self, factor: f64, context: &'static str) -> Result<()> {
+        if !factor.is_finite() {
+            return Err(ArborError::InvalidFloat {
+                context,
+                index: 0,
+                value: factor,
+            });
+        }
+        for (idx, node) in self.nodes.as_slice().iter().enumerate() {
+            if node.is_leaf() {
+                let scaled = canonicalize_f64(node.threshold_or_value * factor);
+                if !scaled.is_finite() {
+                    return Err(ArborError::InvalidFloat {
+                        context,
+                        index: idx,
+                        value: scaled,
+                    });
+                }
+            }
+        }
+        if let Some(stats) = &self.stats {
+            for (idx, stat) in stats.iter().enumerate() {
+                let scaled = canonicalize_f64(stat.base_value * factor);
+                if !scaled.is_finite() {
+                    return Err(ArborError::InvalidFloat {
+                        context,
+                        index: idx,
+                        value: scaled,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies pre-validated leaf and `TreeNodeStat::base_value` scaling in place.
+    fn apply_scale_leaves_unchecked(&mut self, factor: f64) {
+        for node in self.nodes.as_mut_slice() {
+            if node.is_leaf() {
+                node.threshold_or_value = canonicalize_f64(node.threshold_or_value * factor);
+            }
+        }
+        if let Some(stats) = &mut self.stats {
+            for stat in stats.iter_mut() {
+                stat.base_value = canonicalize_f64(stat.base_value * factor);
+            }
+        }
+    }
+
+    /// Scales every leaf prediction value and every [`TreeNodeStat::base_value`] in place by
+    /// `factor` (canonicalizing `-0.0` to `+0.0`).
+    ///
+    /// Performs an atomic finiteness preflight across `factor`, all leaves, and all stats before
+    /// mutating any node: if `factor` is non-finite or any scaled value overflows to `±inf`,
+    /// returns [`ArborError::InvalidFloat`] leaving the tree completely unmodified.
+    pub fn scale_leaves(&mut self, factor: f64) -> Result<()> {
+        self.check_scale_leaves(factor, "FlatTree::scale_leaves")?;
+        self.apply_scale_leaves_unchecked(factor);
+        Ok(())
     }
 }
 
@@ -945,11 +1022,11 @@ impl TreeEnsemble {
         match post_transform {
             PostTransform::Identity => {}
             PostTransform::Sigmoid => {
-                if num_outputs != 1 {
+                if num_outputs != 1 && num_outputs < 3 {
                     return Err(ArborError::InvalidConfig {
                         field: "post_transform",
                         reason: format!(
-                            "PostTransform::Sigmoid requires num_outputs == 1, got {num_outputs}"
+                            "PostTransform::Sigmoid requires num_outputs == 1 or num_outputs >= 3, got {num_outputs}"
                         ),
                     });
                 }
@@ -1056,6 +1133,49 @@ impl TreeEnsemble {
         self.trees.truncate(keep_trees);
         self.has_categorical = self.trees.iter().any(FlatTree::has_categorical_splits);
         self.has_extended_routing = self.trees.iter().any(FlatTree::has_extended_routing);
+        Ok(())
+    }
+
+    /// Scales all leaves (and [`TreeNodeStat::base_value`]s) of the tree at `tree_idx` in place
+    /// by `factor`.
+    ///
+    /// Rejects out-of-bounds `tree_idx` with [`ArborError::InvalidData`] and non-finite or
+    /// overflowing scaling with [`ArborError::InvalidFloat`] without mutating the ensemble.
+    pub fn scale_tree(&mut self, tree_idx: usize, factor: f64) -> Result<()> {
+        const CTX: &str = "TreeEnsemble::scale_tree";
+        let num_trees = self.trees.len();
+        let tree = self
+            .trees
+            .get_mut(tree_idx)
+            .ok_or_else(|| ArborError::InvalidData {
+                context: CTX,
+                reason: format!("tree_idx ({tree_idx}) out of bounds for num_trees ({num_trees})"),
+            })?;
+        tree.check_scale_leaves(factor, CTX)?;
+        tree.apply_scale_leaves_unchecked(factor);
+        Ok(())
+    }
+
+    /// Scales all leaves (and [`TreeNodeStat::base_value`]s) across every tree in the ensemble
+    /// in place by `factor`.
+    ///
+    /// Atomically preflights `factor` and every tree before mutating any tree, leaving the entire
+    /// ensemble unmodified on [`ArborError::InvalidFloat`].
+    pub fn scale_all_trees(&mut self, factor: f64) -> Result<()> {
+        const CTX: &str = "TreeEnsemble::scale_all_trees";
+        if !factor.is_finite() {
+            return Err(ArborError::InvalidFloat {
+                context: CTX,
+                index: 0,
+                value: factor,
+            });
+        }
+        for tree in &self.trees {
+            tree.check_scale_leaves(factor, CTX)?;
+        }
+        for tree in &mut self.trees {
+            tree.apply_scale_leaves_unchecked(factor);
+        }
         Ok(())
     }
 
@@ -1828,5 +1948,172 @@ mod tests {
                 Err(ArborError::InvalidData { .. })
             ));
         }
+    }
+
+    #[test]
+    fn leaf_node_indices_maps_every_dense_leaf_id_to_flat_node_index() {
+        let stump = FlatTree::try_stump(2, 1.5, None).unwrap();
+        assert_eq!(stump.leaf_node_indices(), &[0]);
+
+        // Non-monotonic dense leaf IDs relative to topological node order:
+        // node 2 -> leaf_id 2, node 3 -> leaf_id 0, node 4 -> leaf_id 1.
+        let nodes = vec![
+            TreeNode::numerical_split(0, 1.5, 1, 2, true, 0),
+            TreeNode::numerical_split(1, -0.5, 3, 4, false, 1),
+            TreeNode::leaf(-0.25, 2, 1),
+            TreeNode::leaf(0.5, 0, 2),
+            TreeNode::leaf(1.25, 1, 2),
+        ];
+        let tree = FlatTree::try_new(2, &nodes, None, Vec::new()).unwrap();
+        assert_eq!(tree.leaf_node_indices(), &[3, 4, 2]);
+        for (lid, &node_idx) in tree.leaf_node_indices().iter().enumerate() {
+            let node = &tree.nodes()[node_idx as usize];
+            assert!(node.is_leaf());
+            assert_eq!(node.leaf_id() as usize, lid);
+        }
+    }
+
+    #[test]
+    fn post_transform_sigmoid_accepts_scalar_and_multiclass_ova_arity() {
+        assert!(TreeEnsemble::try_empty(3, vec![0.0], PostTransform::Sigmoid).is_ok());
+        assert!(TreeEnsemble::try_empty(3, vec![0.0, 0.1, -0.2], PostTransform::Sigmoid).is_ok());
+        assert!(
+            TreeEnsemble::try_empty(3, vec![0.0, 0.1, -0.2, 0.3, -0.4], PostTransform::Sigmoid)
+                .is_ok()
+        );
+        // Binary two-output Sigmoid remains explicitly rejected.
+        assert!(matches!(
+            TreeEnsemble::try_empty(3, vec![0.0, 0.0], PostTransform::Sigmoid),
+            Err(ArborError::InvalidConfig {
+                field: "post_transform",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn scale_leaves_and_ensemble_scaling_are_atomic_and_canonical() {
+        let mut tree = FlatTree::try_new(
+            4,
+            &sample_three_leaf_nodes(),
+            Some(sample_three_leaf_stats()),
+            Vec::new(),
+        )
+        .unwrap();
+        let orig = tree.clone();
+
+        // Non-finite factors rejected without mutation.
+        for bad_factor in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(matches!(
+                tree.scale_leaves(bad_factor),
+                Err(ArborError::InvalidFloat { index: 0, .. })
+            ));
+            assert_eq!(tree, orig);
+        }
+
+        // Valid scaling updates leaf values and all TreeNodeStat::base_value entries, while
+        // preserving split thresholds, sum_hess, split_gain, sample_count, parent, and leaf map.
+        tree.scale_leaves(0.25).unwrap();
+        assert_eq!(tree.nodes()[0].threshold(), 1.5);
+        assert_eq!(tree.nodes()[1].threshold(), -0.5);
+        assert_eq!(tree.nodes()[2].leaf_value(), -0.25 * 0.25);
+        assert_eq!(tree.nodes()[3].leaf_value(), 0.5 * 0.25);
+        assert_eq!(tree.nodes()[4].leaf_value(), 1.25 * 0.25);
+        let stats = tree.stats().unwrap();
+        let orig_stats = orig.stats().unwrap();
+        for (st, ost) in stats.iter().zip(orig_stats) {
+            assert_eq!(st.base_value, ost.base_value * 0.25);
+            assert_eq!(st.sum_hess, ost.sum_hess);
+            assert_eq!(st.split_gain, ost.split_gain);
+            assert_eq!(st.sample_count, ost.sample_count);
+            assert_eq!(st.parent, ost.parent);
+        }
+        assert_eq!(tree.leaf_node_indices(), orig.leaf_node_indices());
+
+        // Scaling by -0.0 canonicalizes every leaf and base_value to +0.0 (no negative zero).
+        let mut zeroed = orig.clone();
+        zeroed.scale_leaves(-0.0).unwrap();
+        for node in zeroed.nodes() {
+            if node.is_leaf() {
+                assert_eq!(node.leaf_value().to_bits(), 0.0_f64.to_bits());
+            }
+        }
+        for st in zeroed.stats().unwrap() {
+            assert_eq!(st.base_value.to_bits(), 0.0_f64.to_bits());
+        }
+
+        // Overflow on a later leaf fails preflight and leaves earlier leaves + stats untouched.
+        let mut huge_leaf_nodes = sample_three_leaf_nodes();
+        huge_leaf_nodes[4].threshold_or_value = 1e308;
+        let mut huge_leaf_stats = sample_three_leaf_stats();
+        huge_leaf_stats[4].base_value = 1e308;
+        let mut huge_leaf_tree =
+            FlatTree::try_new(4, &huge_leaf_nodes, Some(huge_leaf_stats), Vec::new()).unwrap();
+        let huge_leaf_orig = huge_leaf_tree.clone();
+        assert!(matches!(
+            huge_leaf_tree.scale_leaves(10.0),
+            Err(ArborError::InvalidFloat { index: 4, value, .. }) if value == f64::INFINITY
+        ));
+        assert_eq!(huge_leaf_tree, huge_leaf_orig);
+
+        // Overflow on an internal TreeNodeStat::base_value (while leaves stay finite) fails
+        // preflight and leaves every leaf and stat completely untouched.
+        let mut huge_stat_stats = sample_three_leaf_stats();
+        huge_stat_stats[1].base_value = -1e308;
+        let mut huge_stat_tree = FlatTree::try_new(
+            4,
+            &sample_three_leaf_nodes(),
+            Some(huge_stat_stats),
+            Vec::new(),
+        )
+        .unwrap();
+        let huge_stat_orig = huge_stat_tree.clone();
+        assert!(matches!(
+            huge_stat_tree.scale_leaves(10.0),
+            Err(ArborError::InvalidFloat { index: 1, value, .. }) if value == f64::NEG_INFINITY
+        ));
+        assert_eq!(huge_stat_tree, huge_stat_orig);
+
+        // TreeEnsemble::scale_tree & scale_all_trees (including cross-tree atomic rollback).
+        let mut ens = TreeEnsemble::try_new(
+            4,
+            vec![0.1],
+            PostTransform::Identity,
+            vec![orig.clone(), huge_leaf_orig.clone()],
+        )
+        .unwrap();
+        let ens_orig = ens.clone();
+
+        // Out-of-bounds tree_idx rejected.
+        assert!(matches!(
+            ens.scale_tree(2, 0.5),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert_eq!(ens, ens_orig);
+
+        // Cross-tree overflow in scale_all_trees leaves tree 0 AND tree 1 completely untouched.
+        assert!(matches!(
+            ens.scale_all_trees(10.0),
+            Err(ArborError::InvalidFloat { index: 4, value, .. }) if value == f64::INFINITY
+        ));
+        assert_eq!(ens, ens_orig);
+
+        // scale_tree modifies only the targeted tree.
+        ens.scale_tree(0, 0.5).unwrap();
+        assert_eq!(ens.trees()[0].nodes()[2].leaf_value(), -0.125);
+        assert_eq!(ens.trees()[1], huge_leaf_orig);
+
+        // scale_all_trees scales every tree cleanly.
+        ens.scale_all_trees(0.5).unwrap();
+        assert_eq!(ens.trees()[0].nodes()[2].leaf_value(), -0.0625);
+        assert_eq!(ens.trees()[1].nodes()[4].leaf_value(), 0.5e308);
+
+        // Empty ensemble: finite factor succeeds, non-finite factor rejected.
+        let mut empty = TreeEnsemble::try_empty(4, vec![0.0], PostTransform::Identity).unwrap();
+        empty.scale_all_trees(0.5).unwrap();
+        assert!(matches!(
+            empty.scale_all_trees(f64::NAN),
+            Err(ArborError::InvalidFloat { index: 0, .. })
+        ));
     }
 }

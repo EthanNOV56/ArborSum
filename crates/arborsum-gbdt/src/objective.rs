@@ -1209,6 +1209,12 @@ pub fn objective_from_spec(spec: ObjectiveSpec) -> Result<Box<dyn Objective>> {
         ObjectiveSpec::LambdaRank { ndcg_truncation } => {
             Ok(Box::new(LambdaRankObjective { ndcg_truncation }))
         }
+        ObjectiveSpec::Mape
+        | ObjectiveSpec::MulticlassOva { .. }
+        | ObjectiveSpec::XeNdcg { .. } => Err(ArborError::InvalidConfig {
+            field: "objective",
+            reason: "Wave 2B GBDT objective not yet implemented for this ObjectiveSpec".to_string(),
+        }),
     }
 }
 
@@ -1250,6 +1256,13 @@ impl BuiltinObjective {
             ObjectiveSpec::LambdaRank { ndcg_truncation } => {
                 Ok(Self::LambdaRank(LambdaRankObjective { ndcg_truncation }))
             }
+            ObjectiveSpec::Mape
+            | ObjectiveSpec::MulticlassOva { .. }
+            | ObjectiveSpec::XeNdcg { .. } => Err(ArborError::InvalidConfig {
+                field: "objective",
+                reason: "Wave 2B GBDT objective not yet implemented for this ObjectiveSpec"
+                    .to_string(),
+            }),
         }
     }
 

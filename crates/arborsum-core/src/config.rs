@@ -689,6 +689,148 @@ impl RegularizationConfig {
     }
 }
 
+/// Sample-level `(grad, hess)` storage precision selector.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GradHessPrecision {
+    /// Fast 8-byte `(f32, f32)` sample gradients accumulated into `f64` `HistBin`s (default).
+    #[default]
+    F32,
+    /// High-precision 16-byte `(f64, f64)` sample gradients accumulated into `f64` `HistBin`s.
+    F64,
+}
+
+/// DART (Dropouts meet Multiple Additive Regression Trees) configuration.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DartConfig {
+    /// Probability of dropping each previous boosting iteration (`[0.0, 1.0]`, default `0.1`).
+    pub drop_rate: f64,
+    /// Optional cap on maximum dropped iterations per round (`Some(k >= 1)` or `None` for unlimited; default `Some(50)`).
+    pub max_drop: Option<u32>,
+    /// Probability of skipping dropout completely on a given round (`[0.0, 1.0]`, default `0.5`).
+    pub skip_drop: f64,
+    /// When `true`, sample dropped iterations uniformly rather than weighted by iteration weight (default `false`).
+    pub uniform_drop: bool,
+    /// When `true`, use XGBoost DART scaling `lr / (k + 1)` and `k / (k + 1)` instead of LightGBM `lr / (k + lr)` and `k / (k + lr)` (default `false`).
+    pub xgboost_dart_mode: bool,
+    /// Optional independent PRNG seed for DART tree dropout (`None` derives from `determinism.seed`).
+    pub drop_seed: Option<u64>,
+}
+
+impl Default for DartConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DartConfig {
+    /// Creates a default [`DartConfig`] (`drop_rate = 0.1`, `max_drop = Some(50)`, `skip_drop = 0.5`).
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            drop_rate: 0.1,
+            max_drop: Some(50),
+            skip_drop: 0.5,
+            uniform_drop: false,
+            xgboost_dart_mode: false,
+            drop_seed: None,
+        }
+    }
+
+    /// Sets the per-iteration dropout probability in `[0.0, 1.0]`.
+    #[inline]
+    #[must_use]
+    pub const fn with_drop_rate(mut self, drop_rate: f64) -> Self {
+        self.drop_rate = drop_rate;
+        self
+    }
+
+    /// Sets the optional maximum number of dropped iterations per round (`Some(k >= 1)` or `None`).
+    #[inline]
+    #[must_use]
+    pub fn with_max_drop(mut self, max_drop: impl Into<Option<u32>>) -> Self {
+        self.max_drop = max_drop.into();
+        self
+    }
+
+    /// Sets the probability of skipping dropout on a given round in `[0.0, 1.0]`.
+    #[inline]
+    #[must_use]
+    pub const fn with_skip_drop(mut self, skip_drop: f64) -> Self {
+        self.skip_drop = skip_drop;
+        self
+    }
+
+    /// Enables or disables uniform dropout sampling across prior iterations.
+    #[inline]
+    #[must_use]
+    pub const fn with_uniform_drop(mut self, uniform_drop: bool) -> Self {
+        self.uniform_drop = uniform_drop;
+        self
+    }
+
+    /// Enables or disables XGBoost DART normalization (`lr / (k + 1)` vs LightGBM `lr / (k + lr)`).
+    #[inline]
+    #[must_use]
+    pub const fn with_xgboost_dart_mode(mut self, xgboost_dart_mode: bool) -> Self {
+        self.xgboost_dart_mode = xgboost_dart_mode;
+        self
+    }
+
+    /// Sets an explicit PRNG seed for DART dropout sampling.
+    #[inline]
+    #[must_use]
+    pub fn with_drop_seed(mut self, drop_seed: impl Into<Option<u64>>) -> Self {
+        self.drop_seed = drop_seed.into();
+        self
+    }
+
+    /// Validates all DART hyperparameters strictly without clamping.
+    pub fn validate(&self) -> Result<()> {
+        if !self.drop_rate.is_finite() || self.drop_rate < 0.0 || self.drop_rate > 1.0 {
+            return Err(invalid_config(
+                "dart.drop_rate",
+                format!("must be finite and in [0.0, 1.0], got {}", self.drop_rate),
+            ));
+        }
+        if let Some(0) = self.max_drop {
+            return Err(invalid_config(
+                "dart.max_drop",
+                "must be >= 1 when Some, got 0",
+            ));
+        }
+        if !self.skip_drop.is_finite() || self.skip_drop < 0.0 || self.skip_drop > 1.0 {
+            return Err(invalid_config(
+                "dart.skip_drop",
+                format!("must be finite and in [0.0, 1.0], got {}", self.skip_drop),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Top-level boosting algorithm mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum BoostingType {
+    /// Standard sequential gradient boosting decision trees (default).
+    #[default]
+    Gbdt,
+    /// Random-Forest-style bagged tree averaging at fixed initial margins (requires row or feature subsampling).
+    Rf,
+    /// Dropouts meet Multiple Additive Regression Trees (DART).
+    Dart(DartConfig),
+}
+
+impl BoostingType {
+    /// Validates mode-specific hyperparameters.
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Gbdt | Self::Rf => Ok(()),
+            Self::Dart(dart) => dart.validate(),
+        }
+    }
+}
+
 /// Built-in loss objective specification.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum ObjectiveSpec {
@@ -697,6 +839,8 @@ pub enum ObjectiveSpec {
     L2,
     /// Mean absolute error (L1 regression).
     L1,
+    /// Mean absolute percentage error regression with `max(1.0, |y_i|)` denominator guard.
+    Mape,
     /// Pseudo-Huber / Huber regression with transition threshold `delta > 0.0`.
     Huber {
         /// Positive finite transition threshold.
@@ -724,10 +868,20 @@ pub enum ObjectiveSpec {
         /// Number of target classes (use `BinaryLogLoss` for 2 classes).
         num_classes: u32,
     },
+    /// Multiclass one-vs-all independent binary logistic cross-entropy loss (`num_classes >= 3`).
+    MulticlassOva {
+        /// Number of target classes (use `BinaryLogLoss` for 2 classes).
+        num_classes: u32,
+    },
     /// Pairwise LambdaRank optimizing NDCG@`ndcg_truncation` (`>= 1`).
     LambdaRank {
         /// NDCG evaluation cutoff (`>= 1`).
         ndcg_truncation: u32,
+    },
+    /// Cross-entropy NDCG listwise ranking loss (Bruch 2020 / LightGBM `rank_xendcg`).
+    XeNdcg {
+        /// Optional NDCG evaluation cutoff (`Some(k >= 1)` or `None` for full-group NDCG).
+        ndcg_truncation: Option<u32>,
     },
 }
 
@@ -735,7 +889,7 @@ impl ObjectiveSpec {
     /// Validates objective-specific hyperparameters.
     pub fn validate(&self) -> Result<()> {
         match *self {
-            Self::L2 | Self::L1 | Self::BinaryLogLoss => Ok(()),
+            Self::L2 | Self::L1 | Self::Mape | Self::BinaryLogLoss => Ok(()),
             Self::Huber { delta } => validate_positive_finite("delta", delta),
             Self::Quantile { alpha } => {
                 if !alpha.is_finite() || alpha <= 0.0 || alpha >= 1.0 {
@@ -769,9 +923,29 @@ impl ObjectiveSpec {
                 }
                 Ok(())
             }
+            Self::MulticlassOva { num_classes } => {
+                if num_classes < 3 {
+                    return Err(invalid_config(
+                        "num_classes",
+                        format!(
+                            "must be >= 3 for MulticlassOva (use BinaryLogLoss for 2 classes), got {num_classes}"
+                        ),
+                    ));
+                }
+                Ok(())
+            }
             Self::LambdaRank { ndcg_truncation } => {
                 if ndcg_truncation == 0 {
                     return Err(invalid_config("ndcg_truncation", "must be >= 1, got 0"));
+                }
+                Ok(())
+            }
+            Self::XeNdcg { ndcg_truncation } => {
+                if let Some(0) = ndcg_truncation {
+                    return Err(invalid_config(
+                        "ndcg_truncation",
+                        "must be >= 1 when Some, got 0",
+                    ));
                 }
                 Ok(())
             }
@@ -837,6 +1011,10 @@ pub struct BoostingConfig {
     pub interaction_constraints: Option<Vec<Vec<usize>>>,
     /// Optional validation early-stopping patience in boosting rounds (`>= 1` when `Some`).
     pub early_stopping_rounds: Option<u32>,
+    /// Boosting algorithm mode (`Gbdt`, `Rf`, or `Dart`).
+    pub boosting: BoostingType,
+    /// Sample-level gradient storage precision (`F32` default or high-precision `F64`).
+    pub grad_hess_precision: GradHessPrecision,
 }
 
 impl Default for BoostingConfig {
@@ -857,6 +1035,8 @@ impl Default for BoostingConfig {
             monotone_constraints: None,
             interaction_constraints: None,
             early_stopping_rounds: None,
+            boosting: BoostingType::default(),
+            grad_hess_precision: GradHessPrecision::default(),
         }
     }
 }
@@ -874,6 +1054,13 @@ impl BoostingConfig {
     #[must_use]
     pub fn l1() -> Self {
         Self::default().with_objective(ObjectiveSpec::L1)
+    }
+
+    /// Creates a MAPE (mean absolute percentage error) regression configuration.
+    #[inline]
+    #[must_use]
+    pub fn mape() -> Self {
+        Self::default().with_objective(ObjectiveSpec::Mape)
     }
 
     /// Creates a Huber regression configuration with positive finite transition threshold `delta`.
@@ -918,11 +1105,36 @@ impl BoostingConfig {
         Self::default().with_objective(ObjectiveSpec::MulticlassSoftmax { num_classes })
     }
 
+    /// Creates a multiclass one-vs-all binary logistic cross-entropy configuration (`num_classes >= 3`).
+    #[inline]
+    #[must_use]
+    pub fn multiclass_ova(num_classes: u32) -> Self {
+        Self::default().with_objective(ObjectiveSpec::MulticlassOva { num_classes })
+    }
+
     /// Creates a pairwise LambdaRank configuration optimizing NDCG@`ndcg_truncation` (`>= 1`).
     #[inline]
     #[must_use]
     pub fn lambdarank(ndcg_truncation: u32) -> Self {
         Self::default().with_objective(ObjectiveSpec::LambdaRank { ndcg_truncation })
+    }
+
+    /// Creates a listwise XE-NDCG ranking configuration evaluating full-group NDCG (`ndcg_truncation = None`).
+    #[inline]
+    #[must_use]
+    pub fn xendcg() -> Self {
+        Self::default().with_objective(ObjectiveSpec::XeNdcg {
+            ndcg_truncation: None,
+        })
+    }
+
+    /// Creates a listwise XE-NDCG ranking configuration optimizing NDCG@`ndcg_truncation` (`>= 1`).
+    #[inline]
+    #[must_use]
+    pub fn xendcg_at(ndcg_truncation: u32) -> Self {
+        Self::default().with_objective(ObjectiveSpec::XeNdcg {
+            ndcg_truncation: Some(ndcg_truncation),
+        })
     }
 
     /// Sets the training loss objective.
@@ -1168,9 +1380,42 @@ impl BoostingConfig {
         self
     }
 
+    /// Sets the boosting algorithm mode (`Gbdt`, `Rf`, or `Dart`).
+    #[inline]
+    #[must_use]
+    pub fn with_boosting(mut self, boosting: BoostingType) -> Self {
+        self.boosting = boosting;
+        self
+    }
+
+    /// Selects Random-Forest-style bagged tree averaging ([`BoostingType::Rf`]).
+    #[inline]
+    #[must_use]
+    pub fn with_rf(mut self) -> Self {
+        self.boosting = BoostingType::Rf;
+        self
+    }
+
+    /// Selects DART tree-dropout boosting ([`BoostingType::Dart`]).
+    #[inline]
+    #[must_use]
+    pub fn with_dart(mut self, dart: DartConfig) -> Self {
+        self.boosting = BoostingType::Dart(dart);
+        self
+    }
+
+    /// Sets the sample-level gradient storage precision (`F32` default or `F64`).
+    #[inline]
+    #[must_use]
+    pub fn with_grad_hess_precision(mut self, precision: GradHessPrecision) -> Self {
+        self.grad_hess_precision = precision;
+        self
+    }
+
     /// Validates all nested configurations and cross-field constraints.
     pub fn validate(&self) -> Result<()> {
         self.objective.validate()?;
+        self.boosting.validate()?;
         if self.n_estimators == 0 {
             return Err(invalid_config("n_estimators", "must be >= 1, got 0"));
         }
@@ -1191,6 +1436,43 @@ impl BoostingConfig {
                     "goss",
                     "cannot combine goss with stochastic subsample < 1.0",
                 ));
+            }
+            match self.boosting {
+                BoostingType::Gbdt => {}
+                BoostingType::Rf => {
+                    return Err(invalid_config(
+                        "goss",
+                        "cannot combine goss with BoostingType::Rf",
+                    ));
+                }
+                BoostingType::Dart(_) => {
+                    return Err(invalid_config(
+                        "goss",
+                        "cannot combine goss with BoostingType::Dart",
+                    ));
+                }
+            }
+        }
+        match self.boosting {
+            BoostingType::Gbdt => {}
+            BoostingType::Rf => {
+                if self.subsample >= 1.0
+                    && self.colsample_bytree >= 1.0
+                    && self.colsample_bynode >= 1.0
+                {
+                    return Err(invalid_config(
+                        "boosting",
+                        "BoostingType::Rf requires row subsampling (subsample < 1.0) or feature subsampling (colsample_bytree < 1.0 or colsample_bynode < 1.0)",
+                    ));
+                }
+            }
+            BoostingType::Dart(_) => {
+                if self.early_stopping_rounds.is_some() {
+                    return Err(invalid_config(
+                        "early_stopping_rounds",
+                        "early_stopping_rounds is not supported with BoostingType::Dart because later rounds rescale earlier trees in-place",
+                    ));
+                }
             }
         }
         if let Some(mc) = &self.monotone_constraints {
@@ -2115,6 +2397,119 @@ mod tests {
         assert_invalid_field(
             BoostingConfig::l2()
                 .with_subsample(0.8)
+                .with_goss(GossConfig::default())
+                .validate(),
+            "goss",
+        );
+    }
+
+    #[test]
+    fn issue4_precision_and_issue8_objectives_and_boosting_modes_validation() {
+        // Default precision is F32; builder switches to F64.
+        assert_eq!(
+            BoostingConfig::default().grad_hess_precision,
+            GradHessPrecision::F32
+        );
+        let f64_cfg = BoostingConfig::l2().with_grad_hess_precision(GradHessPrecision::F64);
+        assert_eq!(f64_cfg.grad_hess_precision, GradHessPrecision::F64);
+        assert!(f64_cfg.validate().is_ok());
+
+        // New #8 objectives: Mape, MulticlassOva, XeNdcg.
+        assert!(BoostingConfig::mape().validate().is_ok());
+        assert_eq!(BoostingConfig::mape().objective, ObjectiveSpec::Mape);
+
+        assert!(BoostingConfig::multiclass_ova(3).validate().is_ok());
+        assert_invalid_field(BoostingConfig::multiclass_ova(2).validate(), "num_classes");
+        assert_invalid_field(BoostingConfig::multiclass_ova(0).validate(), "num_classes");
+
+        assert!(BoostingConfig::xendcg().validate().is_ok());
+        assert_eq!(
+            BoostingConfig::xendcg().objective,
+            ObjectiveSpec::XeNdcg {
+                ndcg_truncation: None
+            }
+        );
+        assert!(BoostingConfig::xendcg_at(10).validate().is_ok());
+        assert_invalid_field(BoostingConfig::xendcg_at(0).validate(), "ndcg_truncation");
+
+        // BoostingType::Rf cross-field rules.
+        assert_invalid_field(BoostingConfig::l2().with_rf().validate(), "boosting");
+        assert!(
+            BoostingConfig::l2()
+                .with_rf()
+                .with_subsample(0.8)
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            BoostingConfig::l2()
+                .with_rf()
+                .with_colsample_bytree(0.7)
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            BoostingConfig::l2()
+                .with_rf()
+                .with_colsample_bynode(0.5)
+                .validate()
+                .is_ok()
+        );
+        assert_invalid_field(
+            BoostingConfig::l2()
+                .with_rf()
+                .with_colsample_bytree(0.8)
+                .with_goss(GossConfig::default())
+                .validate(),
+            "goss",
+        );
+
+        // DartConfig standalone & cross-field rules.
+        let dart = DartConfig::new()
+            .with_drop_rate(0.25)
+            .with_max_drop(Some(10))
+            .with_skip_drop(0.2)
+            .with_uniform_drop(true)
+            .with_xgboost_dart_mode(true)
+            .with_drop_seed(Some(99));
+        assert!(dart.validate().is_ok());
+        assert!(BoostingConfig::l2().with_dart(dart).validate().is_ok());
+        assert!(
+            BoostingConfig::l2()
+                .with_boosting(BoostingType::Dart(
+                    DartConfig::new()
+                        .with_drop_rate(0.0)
+                        .with_skip_drop(1.0)
+                        .with_max_drop(None)
+                ))
+                .validate()
+                .is_ok()
+        );
+
+        for bad in [-0.01, 1.01, f64::NAN, f64::INFINITY] {
+            assert_invalid_field(
+                DartConfig::new().with_drop_rate(bad).validate(),
+                "dart.drop_rate",
+            );
+            assert_invalid_field(
+                DartConfig::new().with_skip_drop(bad).validate(),
+                "dart.skip_drop",
+            );
+        }
+        assert_invalid_field(
+            DartConfig::new().with_max_drop(Some(0)).validate(),
+            "dart.max_drop",
+        );
+        assert_invalid_field(
+            BoostingConfig::l2()
+                .with_dart(DartConfig::new())
+                .with_early_stopping_rounds(5)
+                .validate(),
+            "early_stopping_rounds",
+        );
+        assert_invalid_field(
+            BoostingConfig::l2()
+                .with_dart(DartConfig::new())
                 .with_goss(GossConfig::default())
                 .validate(),
             "goss",

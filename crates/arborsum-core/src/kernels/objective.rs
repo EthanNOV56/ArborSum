@@ -22,11 +22,13 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
+use crate::binning::canonicalize_f64;
 use crate::config::DeterminismConfig;
 use crate::dataset::{check_slice_shape, validate_finite_slice_f32, validate_finite_slice_f64};
 use crate::error::{ArborError, Result};
 use crate::parallel::{CacheLineAligned, ThreadPool};
-use crate::types::GradHess;
+use crate::rng::{SplitMix64, Xoshiro256PlusPlus};
+use crate::types::{FloatSlice, GradHess, GradSample};
 
 /// Minimum unscaled logistic curvature floor (`1e-16`), preventing `0/0` Newton explosions on
 /// saturated samples (`|raw_score| > 37`) when `reg_lambda == 0.0` while preserving exact `0.0`
@@ -149,6 +151,33 @@ pub fn l1_grad_hess_f64(target: f64, raw_score: f64) -> (f64, f64) {
         1.0
     } else if d < 0.0 {
         -1.0
+    } else {
+        0.0
+    };
+    (grad, 1.0)
+}
+
+/// Overflow-safe per-sample MAPE loss `|raw_score - target| / max(1.0, |target|)`.
+#[inline]
+pub fn mape_loss_sample(target: f64, raw_score: f64) -> f64 {
+    let denom = target.abs().max(1.0);
+    let diff = (raw_score - target).abs();
+    if diff.is_finite() {
+        diff / denom
+    } else {
+        (raw_score / denom - target / denom).abs()
+    }
+}
+
+/// Unweighted `(grad, hess)` in `f64` for MAPE loss:
+/// `grad = sign(raw_score - target) / max(1.0, |target|)`, `hess = 1.0`.
+#[inline]
+pub fn mape_grad_hess_f64(target: f64, raw_score: f64) -> (f64, f64) {
+    let denom = target.abs().max(1.0);
+    let grad = if raw_score > target {
+        1.0 / denom
+    } else if raw_score < target {
+        -1.0 / denom
     } else {
         0.0
     };
@@ -357,6 +386,32 @@ pub fn multiclass_softmax_row_grad_hess_f64(
     Ok(())
 }
 
+/// Cancellation-free per-sample multiclass one-vs-all binary cross-entropy loss sum across all
+/// `K >= 3` classes: `sum_{k=0}^{K-1} binary_logloss_sample(I(k == true_class), row_scores[k])`.
+#[inline]
+pub fn multiclass_ova_loss_sample(row_scores: &[f64], true_class: usize) -> f64 {
+    let mut sum = 0.0_f64;
+    for (k, &s) in row_scores.iter().enumerate() {
+        let z = if k == true_class { 1.0 } else { 0.0 };
+        sum += binary_logloss_sample(z, s);
+    }
+    sum
+}
+
+/// Domain separation tag (`"XENDCG01"`) for stateless per-(iteration, query) XE-NDCG PRNG seeding.
+const XENDCG_SEED_DOMAIN: u64 = 0x5845_4E44_4347_3031;
+
+/// Returns a thread-count-independent deterministic PRNG seeded strictly from
+/// `(base_seed, iter_idx, query_idx)` for `0`-ULP `1T == NT` XE-NDCG gradient evaluation.
+#[inline]
+pub fn xendcg_query_rng(base_seed: u64, iter_idx: u64, query_idx: u64) -> Xoshiro256PlusPlus {
+    let mut sm = SplitMix64::new(
+        base_seed ^ XENDCG_SEED_DOMAIN ^ iter_idx.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+    );
+    let key = sm.next_u64() ^ query_idx.wrapping_mul(0xD1B5_4A32_D192_ED03);
+    Xoshiro256PlusPlus::from_seed(key)
+}
+
 /// Exponential relevance gain `2^y - 1` for validated integer relevance `y in 0..=30`.
 #[inline]
 pub fn lambdarank_gain_f64(relevance: u32) -> f64 {
@@ -370,8 +425,9 @@ pub fn lambdarank_discount_f64(rank: usize) -> f64 {
     1.0 / ((rank + 2) as f64).log2()
 }
 
-/// Validates non-empty sample weights: exact length, finite `>= 0.0`, and positive finite sum.
-pub fn validate_weights(weights: &[f32], expected_len: usize) -> Result<()> {
+/// Validates non-empty sample weights (`f32` or `f64`): exact length, finite `>= 0.0`, and
+/// positive finite sum.
+pub fn validate_weights_slice(weights: FloatSlice<'_>, expected_len: usize) -> Result<()> {
     if expected_len == 0 {
         return Err(ArborError::InvalidData {
             context: "validate_weights",
@@ -387,15 +443,15 @@ pub fn validate_weights(weights: &[f32], expected_len: usize) -> Result<()> {
     }
 
     let mut sum_w = 0.0f64;
-    for (idx, &w) in weights.iter().enumerate() {
+    for (idx, w) in weights.iter_f64().enumerate() {
         if !w.is_finite() || w < 0.0 {
             return Err(ArborError::InvalidFloat {
                 context: "weights",
                 index: idx,
-                value: f64::from(w),
+                value: w,
             });
         }
-        sum_w += f64::from(w);
+        sum_w += w;
     }
 
     if !sum_w.is_finite() || sum_w <= 0.0 {
@@ -407,8 +463,13 @@ pub fn validate_weights(weights: &[f32], expected_len: usize) -> Result<()> {
     Ok(())
 }
 
-/// Validates non-empty finite regression targets for L2 loss.
-pub fn validate_l2_targets(targets: &[f32], expected_len: usize) -> Result<()> {
+/// Validates non-empty sample weights: exact length, finite `>= 0.0`, and positive finite sum.
+pub fn validate_weights(weights: &[f32], expected_len: usize) -> Result<()> {
+    validate_weights_slice(FloatSlice::F32(weights), expected_len)
+}
+
+/// Validates non-empty finite regression targets (`f32` or `f64`) for L2/L1/MAPE/Huber/Quantile.
+pub fn validate_l2_targets_slice(targets: FloatSlice<'_>, expected_len: usize) -> Result<()> {
     if expected_len == 0 {
         return Err(ArborError::InvalidData {
             context: "validate_l2_targets",
@@ -423,11 +484,19 @@ pub fn validate_l2_targets(targets: &[f32], expected_len: usize) -> Result<()> {
         });
     }
 
-    validate_finite_slice_f32("targets", targets)
+    match targets {
+        FloatSlice::F32(s) => validate_finite_slice_f32("targets", s),
+        FloatSlice::F64(s) => validate_finite_slice_f64("targets", s),
+    }
 }
 
-/// Validates non-empty binary targets in `[0.0, 1.0]` for binary log-loss.
-pub fn validate_binary_targets(targets: &[f32], expected_len: usize) -> Result<()> {
+/// Validates non-empty finite regression targets for L2 loss.
+pub fn validate_l2_targets(targets: &[f32], expected_len: usize) -> Result<()> {
+    validate_l2_targets_slice(FloatSlice::F32(targets), expected_len)
+}
+
+/// Validates non-empty binary targets (`f32` or `f64`) in `[0.0, 1.0]` for binary log-loss.
+pub fn validate_binary_targets_slice(targets: FloatSlice<'_>, expected_len: usize) -> Result<()> {
     if expected_len == 0 {
         return Err(ArborError::InvalidData {
             context: "validate_binary_targets",
@@ -442,22 +511,27 @@ pub fn validate_binary_targets(targets: &[f32], expected_len: usize) -> Result<(
         });
     }
 
-    for (idx, &y) in targets.iter().enumerate() {
+    for (idx, y) in targets.iter_f64().enumerate() {
         if !y.is_finite() || !(0.0..=1.0).contains(&y) {
             return Err(ArborError::InvalidFloat {
                 context: "targets",
                 index: idx,
-                value: f64::from(y),
+                value: y,
             });
         }
     }
     Ok(())
 }
 
-/// Validates non-empty finite non-negative targets (`y_i >= 0.0`) for log-link GLM objectives
-/// (`Poisson`, `Tweedie`).
-pub fn validate_non_negative_targets(
-    targets: &[f32],
+/// Validates non-empty binary targets in `[0.0, 1.0]` for binary log-loss.
+pub fn validate_binary_targets(targets: &[f32], expected_len: usize) -> Result<()> {
+    validate_binary_targets_slice(FloatSlice::F32(targets), expected_len)
+}
+
+/// Validates non-empty finite non-negative targets (`f32` or `f64`, `y_i >= 0.0`) for log-link
+/// GLM objectives (`Poisson`, `Tweedie`).
+pub fn validate_non_negative_targets_slice(
+    targets: FloatSlice<'_>,
     expected_len: usize,
     context: &'static str,
 ) -> Result<()> {
@@ -475,12 +549,12 @@ pub fn validate_non_negative_targets(
         });
     }
 
-    for (idx, &y) in targets.iter().enumerate() {
+    for (idx, y) in targets.iter_f64().enumerate() {
         if !y.is_finite() {
             return Err(ArborError::InvalidFloat {
                 context: "targets",
                 index: idx,
-                value: f64::from(y),
+                value: y,
             });
         }
         if y < 0.0 {
@@ -493,10 +567,20 @@ pub fn validate_non_negative_targets(
     Ok(())
 }
 
-/// Validates non-empty integer class labels in `0..num_classes` (`num_classes >= 3`) for
-/// `MulticlassSoftmax`.
-pub fn validate_multiclass_targets(
+/// Validates non-empty finite non-negative targets (`y_i >= 0.0`) for log-link GLM objectives
+/// (`Poisson`, `Tweedie`).
+pub fn validate_non_negative_targets(
     targets: &[f32],
+    expected_len: usize,
+    context: &'static str,
+) -> Result<()> {
+    validate_non_negative_targets_slice(FloatSlice::F32(targets), expected_len, context)
+}
+
+/// Validates non-empty integer class labels (`f32` or `f64`) in `0..num_classes` (`num_classes >= 3`)
+/// for `MulticlassSoftmax` and `MulticlassOva`.
+pub fn validate_multiclass_targets_slice(
+    targets: FloatSlice<'_>,
     expected_len: usize,
     num_classes: u32,
 ) -> Result<()> {
@@ -516,20 +600,19 @@ pub fn validate_multiclass_targets(
     }
 
     let k_f64 = f64::from(num_classes);
-    for (idx, &y) in targets.iter().enumerate() {
-        if !y.is_finite() {
+    for (idx, y64) in targets.iter_f64().enumerate() {
+        if !y64.is_finite() {
             return Err(ArborError::InvalidFloat {
                 context: "targets",
                 index: idx,
-                value: f64::from(y),
+                value: y64,
             });
         }
-        let y64 = f64::from(y);
         if y64 < 0.0 || y64 >= k_f64 || y64.fract() != 0.0 {
             return Err(ArborError::InvalidData {
                 context: "MulticlassSoftmax::targets",
                 reason: format!(
-                    "target at index {idx} must be an integer in 0..{num_classes}, got {y}"
+                    "target at index {idx} must be an integer in 0..{num_classes}, got {y64}"
                 ),
             });
         }
@@ -537,10 +620,20 @@ pub fn validate_multiclass_targets(
     Ok(())
 }
 
-/// Validates non-empty `LambdaRank` query groups and integer relevance targets in `0..=30`,
-/// returning the maximum query group size.
-pub fn validate_lambdarank_targets_and_groups(
+/// Validates non-empty integer class labels in `0..num_classes` (`num_classes >= 3`) for
+/// `MulticlassSoftmax`.
+pub fn validate_multiclass_targets(
     targets: &[f32],
+    expected_len: usize,
+    num_classes: u32,
+) -> Result<()> {
+    validate_multiclass_targets_slice(FloatSlice::F32(targets), expected_len, num_classes)
+}
+
+/// Validates non-empty `LambdaRank` / `XeNdcg` query groups and integer relevance targets
+/// (`f32` or `f64`) in `0..=30`, returning the maximum query group size.
+pub fn validate_lambdarank_targets_and_groups_slice(
+    targets: FloatSlice<'_>,
     groups: &[u32],
     expected_len: usize,
 ) -> Result<usize> {
@@ -593,20 +686,19 @@ pub fn validate_lambdarank_targets_and_groups(
     }
 
     let max_rel_f64 = f64::from(LAMBDARANK_MAX_RELEVANCE);
-    for (idx, &y) in targets.iter().enumerate() {
-        if !y.is_finite() {
+    for (idx, y64) in targets.iter_f64().enumerate() {
+        if !y64.is_finite() {
             return Err(ArborError::InvalidFloat {
                 context: "targets",
                 index: idx,
-                value: f64::from(y),
+                value: y64,
             });
         }
-        let y64 = f64::from(y);
         if y64 < 0.0 || y64 > max_rel_f64 || y64.fract() != 0.0 {
             return Err(ArborError::InvalidData {
                 context: "LambdaRank::targets",
                 reason: format!(
-                    "relevance target at index {idx} must be an integer in 0..={LAMBDARANK_MAX_RELEVANCE}, got {y}"
+                    "relevance target at index {idx} must be an integer in 0..={LAMBDARANK_MAX_RELEVANCE}, got {y64}"
                 ),
             });
         }
@@ -614,14 +706,24 @@ pub fn validate_lambdarank_targets_and_groups(
     Ok(max_group_len)
 }
 
-/// Validates non-negative finite sample weights for `LambdaRank` and enforces uniform query-level
-/// weights (`weights[start + j] == weights[start]` within every query group).
-pub fn validate_lambdarank_query_weights(
-    weights: &[f32],
+/// Validates non-empty `LambdaRank` query groups and integer relevance targets in `0..=30`,
+/// returning the maximum query group size.
+pub fn validate_lambdarank_targets_and_groups(
+    targets: &[f32],
+    groups: &[u32],
+    expected_len: usize,
+) -> Result<usize> {
+    validate_lambdarank_targets_and_groups_slice(FloatSlice::F32(targets), groups, expected_len)
+}
+
+/// Validates non-negative finite sample weights (`f32` or `f64`) for `LambdaRank` / `XeNdcg` and
+/// enforces uniform query-level weights (`canonicalize_f64(w_j) == canonicalize_f64(w_0)`).
+pub fn validate_lambdarank_query_weights_slice(
+    weights: FloatSlice<'_>,
     groups: &[u32],
     expected_len: usize,
 ) -> Result<()> {
-    validate_weights(weights, expected_len)?;
+    validate_weights_slice(weights, expected_len)?;
     let mut offset = 0usize;
     for (q_idx, &g) in groups.iter().enumerate() {
         let m = g as usize;
@@ -632,9 +734,9 @@ pub fn validate_lambdarank_query_weights(
                 actual: offset.saturating_add(m),
             });
         }
-        let w0 = weights[offset];
+        let w0 = canonicalize_f64(weights.at_f64(offset));
         for j in 1..m {
-            let wj = weights[offset + j];
+            let wj = canonicalize_f64(weights.at_f64(offset + j));
             if wj != w0 {
                 return Err(ArborError::InvalidData {
                     context: "LambdaRank::weights",
@@ -655,6 +757,16 @@ pub fn validate_lambdarank_query_weights(
         });
     }
     Ok(())
+}
+
+/// Validates non-negative finite sample weights for `LambdaRank` and enforces uniform query-level
+/// weights (`weights[start + j] == weights[start]` within every query group).
+pub fn validate_lambdarank_query_weights(
+    weights: &[f32],
+    groups: &[u32],
+    expected_len: usize,
+) -> Result<()> {
+    validate_lambdarank_query_weights_slice(FloatSlice::F32(weights), groups, expected_len)
 }
 
 #[inline]
@@ -796,7 +908,7 @@ where
 }
 
 #[inline]
-fn validate_non_empty_targets(context: &'static str, targets: &[f32]) -> Result<usize> {
+fn validate_non_empty_targets(context: &'static str, targets: FloatSlice<'_>) -> Result<usize> {
     if targets.is_empty() {
         return Err(ArborError::InvalidData {
             context,
@@ -807,7 +919,7 @@ fn validate_non_empty_targets(context: &'static str, targets: &[f32]) -> Result<
 }
 
 #[inline]
-fn validate_optional_weights_len(weights: Option<&[f32]>, expected: usize) -> Result<()> {
+fn validate_optional_weights_len(weights: Option<FloatSlice<'_>>, expected: usize) -> Result<()> {
     if let Some(w) = weights
         && w.len() != expected
     {
@@ -820,6 +932,366 @@ fn validate_optional_weights_len(weights: Option<&[f32]>, expected: usize) -> Re
     Ok(())
 }
 
+/// Returns an exact power-of-two scale factor `2^(-shift) in (0, 1]` scaling `max_val` into
+/// `[1.0, 2.0)` with zero mantissa rounding when `max_val > 1.0`.
+#[inline]
+fn power_of_two_inv_scale(max_val: f64) -> f64 {
+    if !max_val.is_finite() || max_val <= 1.0 {
+        return 1.0;
+    }
+    let biased_exp = ((max_val.to_bits() >> 52) & 0x7ff) as i32;
+    let exp = biased_exp - 1023;
+    if exp <= 0 {
+        return 1.0;
+    }
+    let shift = exp.min(1022);
+    f64::from_bits(((1023 - shift) as u64) << 52)
+}
+
+/// Deterministic fixed-block wave reduction computing `(sum_wy, sum_w, min_y, max_y, max_w)`
+/// over positive-weight rows (`1T == NT` `0`-ULP bit-identical, zero heap allocations).
+fn wave_reduce_weighted_stats(
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    block_size: usize,
+    pool: &ThreadPool,
+) -> Result<(f64, f64, f64, f64, f64)> {
+    let n = targets.len();
+    let num_blocks = n.div_ceil(block_size);
+    let wave_width = pool.num_threads().min(MAX_PARALLEL_SLOTS);
+
+    let eval_block =
+        |start: usize, end: usize| -> core::result::Result<(f64, f64, f64, f64, f64), usize> {
+            let mut b_wy = 0.0_f64;
+            let mut b_w = 0.0_f64;
+            let mut b_min = f64::INFINITY;
+            let mut b_max = f64::NEG_INFINITY;
+            let mut b_max_w = 0.0_f64;
+            match weights {
+                Some(ws) => {
+                    for i in start..end {
+                        let y64 = targets.at_f64(i);
+                        let w64 = ws.at_f64(i);
+                        if !y64.is_finite() || !w64.is_finite() || w64 < 0.0 {
+                            return Err(i);
+                        }
+                        if w64 > 0.0 {
+                            b_wy += w64 * y64;
+                            b_w += w64;
+                            if y64 < b_min {
+                                b_min = y64;
+                            }
+                            if y64 > b_max {
+                                b_max = y64;
+                            }
+                            if w64 > b_max_w {
+                                b_max_w = w64;
+                            }
+                        }
+                    }
+                }
+                None => {
+                    for i in start..end {
+                        let y64 = targets.at_f64(i);
+                        if !y64.is_finite() {
+                            return Err(i);
+                        }
+                        b_wy += y64;
+                        if y64 < b_min {
+                            b_min = y64;
+                        }
+                        if y64 > b_max {
+                            b_max = y64;
+                        }
+                    }
+                    b_w = (end - start) as f64;
+                    b_max_w = 1.0;
+                }
+            }
+            Ok((b_wy, b_w, b_min, b_max, b_max_w))
+        };
+
+    let build_err = |bad_idx: usize| {
+        let y = targets.at_f64(bad_idx);
+        if !y.is_finite() {
+            ArborError::InvalidFloat {
+                context: "targets",
+                index: bad_idx,
+                value: y,
+            }
+        } else {
+            let w = weights.map_or(1.0, |ws| ws.at_f64(bad_idx));
+            ArborError::InvalidFloat {
+                context: "weights",
+                index: bad_idx,
+                value: w,
+            }
+        }
+    };
+
+    if n < PARALLEL_MIN_ROWS || wave_width <= 1 || num_blocks <= 1 {
+        let mut acc_wy = 0.0_f64;
+        let mut acc_w = 0.0_f64;
+        let mut acc_min = f64::INFINITY;
+        let mut acc_max = f64::NEG_INFINITY;
+        let mut acc_max_w = 0.0_f64;
+        for b in 0..num_blocks {
+            let start = b * block_size;
+            let end = (start + block_size).min(n);
+            match eval_block(start, end) {
+                Ok((wy, w, lo, hi, mw)) => {
+                    acc_wy += wy;
+                    acc_w += w;
+                    if lo < acc_min {
+                        acc_min = lo;
+                    }
+                    if hi > acc_max {
+                        acc_max = hi;
+                    }
+                    if mw > acc_max_w {
+                        acc_max_w = mw;
+                    }
+                }
+                Err(bad_idx) => return Err(build_err(bad_idx)),
+            }
+        }
+        return Ok((acc_wy, acc_w, acc_min, acc_max, acc_max_w));
+    }
+
+    type StatsSlot = CacheLineAligned<Mutex<(f64, f64, f64, f64, f64)>>;
+    let slots: [StatsSlot; MAX_PARALLEL_SLOTS] = [const {
+        CacheLineAligned::new(Mutex::new((
+            0.0,
+            0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            0.0,
+        )))
+    }; MAX_PARALLEL_SLOTS];
+
+    let mut acc_wy = 0.0_f64;
+    let mut acc_w = 0.0_f64;
+    let mut acc_min = f64::INFINITY;
+    let mut acc_max = f64::NEG_INFINITY;
+    let mut acc_max_w = 0.0_f64;
+
+    let mut wave_start = 0usize;
+    while wave_start < num_blocks {
+        let wave_len = (num_blocks - wave_start).min(wave_width);
+        let first_err = AtomicUsize::new(usize::MAX);
+
+        pool.broadcast(|tid, _| {
+            if tid < wave_len {
+                let b = wave_start + tid;
+                let start = b * block_size;
+                let end = (start + block_size).min(n);
+                match eval_block(start, end) {
+                    Ok(vals) => {
+                        *slots[tid].lock().unwrap_or_else(|e| e.into_inner()) = vals;
+                    }
+                    Err(bad_idx) => {
+                        first_err.fetch_min(bad_idx, Ordering::Relaxed);
+                    }
+                }
+            }
+        });
+
+        let err_idx = first_err.load(Ordering::Relaxed);
+        if err_idx != usize::MAX {
+            return Err(build_err(err_idx));
+        }
+
+        for slot in slots.iter().take(wave_len) {
+            let (wy, w, lo, hi, mw) = *slot.lock().unwrap_or_else(|e| e.into_inner());
+            acc_wy += wy;
+            acc_w += w;
+            if lo < acc_min {
+                acc_min = lo;
+            }
+            if hi > acc_max {
+                acc_max = hi;
+            }
+            if mw > acc_max_w {
+                acc_max_w = mw;
+            }
+        }
+
+        wave_start += wave_len;
+    }
+
+    Ok((acc_wy, acc_w, acc_min, acc_max, acc_max_w))
+}
+
+/// Computes the shift-invariant, outlier-safe, overflow-guarded weighted mean of `targets`
+/// using fixed-block deterministic reduction (`1T == NT` `0`-ULP bit-identical).
+///
+/// - On constant targets (`min_y == max_y`), returns `canonicalize_f64(min_y)` directly.
+/// - On offset-dominated clusters (`1e13 + noise`), applies a Sterbenz-exact midpoint anchor `c`
+///   so `y_i - c` suffers `0`-ULP cancellation before accumulating across blocks.
+/// - On zero-crossing / wide-spread targets, finishes in 1 pass matching `sum(w_i * y_i) / sum(w_i)`
+///   to `0` ULPs, with power-of-two rescaling fallback if `sum(w_i * y_i)` overflows `f64::MAX`.
+pub fn weighted_mean_f64_deterministic(
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    block_size: usize,
+    pool: &ThreadPool,
+) -> Result<f64> {
+    const CTX: &str = "weighted_mean_f64_deterministic";
+    if block_size == 0 {
+        return Err(ArborError::InvalidConfig {
+            field: "deterministic_row_block_size",
+            reason: "must be >= 1, got 0".to_string(),
+        });
+    }
+    let n = validate_non_empty_targets(CTX, targets)?;
+    validate_optional_weights_len(weights, n)?;
+
+    let (sum_wy, sum_w, min_y, max_y, max_w) =
+        wave_reduce_weighted_stats(targets, weights, block_size, pool)?;
+
+    if !sum_w.is_finite() || sum_w <= 0.0 {
+        return Err(ArborError::InvalidData {
+            context: "weights",
+            reason: format!("total sample weight must be finite and > 0.0, got {sum_w}"),
+        });
+    }
+    if min_y == max_y {
+        return Ok(canonicalize_f64(min_y));
+    }
+
+    weighted_mean_from_stats(
+        CTX, targets, weights, block_size, pool, sum_wy, sum_w, min_y, max_y, max_w,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn weighted_mean_from_stats(
+    context: &'static str,
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    block_size: usize,
+    pool: &ThreadPool,
+    sum_wy: f64,
+    sum_w: f64,
+    min_y: f64,
+    max_y: f64,
+    max_w: f64,
+) -> Result<f64> {
+    let n = targets.len();
+    let max_abs_y = min_y.abs().max(max_y.abs());
+    let span = max_y - min_y;
+    let is_offset_dominated =
+        (min_y > 0.0 || max_y < 0.0) && span.is_finite() && span < 0.25 * max_abs_y;
+
+    let mean = if is_offset_dominated {
+        let c = (0.5 * min_y + 0.5 * max_y).clamp(min_y, max_y);
+        let prod_bound = max_w * span;
+        let inv_w_scale = if !prod_bound.is_finite() || prod_bound > 1e300 {
+            power_of_two_inv_scale(max_w)
+        } else {
+            1.0
+        };
+        let (sum_wd, sum_ws, _) = wave_reduce_3(
+            n,
+            block_size,
+            pool,
+            |start, end| {
+                let mut b_wd = 0.0_f64;
+                let mut b_ws = 0.0_f64;
+                match weights {
+                    Some(ws) => {
+                        for i in start..end {
+                            let w64 = ws.at_f64(i);
+                            if w64 > 0.0 {
+                                let ws_i = w64 * inv_w_scale;
+                                b_wd += ws_i * (targets.at_f64(i) - c);
+                                b_ws += ws_i;
+                            }
+                        }
+                    }
+                    None => {
+                        for i in start..end {
+                            b_wd += targets.at_f64(i) - c;
+                        }
+                        b_ws = (end - start) as f64;
+                    }
+                }
+                Ok((b_wd, b_ws, 0.0))
+            },
+            |idx| ArborError::InvalidData {
+                context,
+                reason: format!("unexpected validation error at index {idx}"),
+            },
+        )?;
+        (c + sum_wd / sum_ws).clamp(min_y, max_y)
+    } else if sum_wy.is_finite() {
+        (sum_wy / sum_w).clamp(min_y, max_y)
+    } else {
+        let inv_w_scale = power_of_two_inv_scale(max_w);
+        let inv_y_scale = power_of_two_inv_scale(max_abs_y);
+        let (sum_wy_s, sum_ws, _) = wave_reduce_3(
+            n,
+            block_size,
+            pool,
+            |start, end| {
+                let mut b_wy = 0.0_f64;
+                let mut b_ws = 0.0_f64;
+                match weights {
+                    Some(ws) => {
+                        for i in start..end {
+                            let w64 = ws.at_f64(i);
+                            if w64 > 0.0 {
+                                let ws_i = w64 * inv_w_scale;
+                                b_wy += ws_i * (targets.at_f64(i) * inv_y_scale);
+                                b_ws += ws_i;
+                            }
+                        }
+                    }
+                    None => {
+                        for i in start..end {
+                            b_wy += targets.at_f64(i) * inv_y_scale;
+                        }
+                        b_ws = (end - start) as f64;
+                    }
+                }
+                Ok((b_wy, b_ws, 0.0))
+            },
+            |idx| ArborError::InvalidData {
+                context,
+                reason: format!("unexpected validation error at index {idx}"),
+            },
+        )?;
+        ((sum_wy_s / sum_ws) / inv_y_scale).clamp(min_y, max_y)
+    };
+
+    if !mean.is_finite() {
+        return Err(ArborError::InvalidData {
+            context,
+            reason: format!("computed weighted mean is non-finite: {mean}"),
+        });
+    }
+    Ok(canonicalize_f64(mean))
+}
+
+/// Computes the weighted mean initial score for L2 regression from `FloatSlice` (`f32` or `f64`)
+/// targets and optional weights (`1T == NT` bit-identical, shift-invariant).
+pub fn l2_init_score_slice(
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    determinism: &DeterminismConfig,
+    pool: &ThreadPool,
+) -> Result<f64> {
+    determinism.validate()?;
+    let n = validate_non_empty_targets("l2_init_score", targets)?;
+    validate_optional_weights_len(weights, n)?;
+    weighted_mean_f64_deterministic(
+        targets,
+        weights,
+        determinism.deterministic_row_block_size,
+        pool,
+    )
+}
+
 /// Computes the weighted mean initial score `sum(w_i * y_i) / sum(w_i)` for L2 regression
 /// using fixed-block deterministic reduction (`1T == NT` bit-identical).
 pub fn l2_init_score(
@@ -828,83 +1300,19 @@ pub fn l2_init_score(
     determinism: &DeterminismConfig,
     pool: &ThreadPool,
 ) -> Result<f64> {
-    determinism.validate()?;
-    let n = validate_non_empty_targets("l2_init_score", targets)?;
-    validate_optional_weights_len(weights, n)?;
-
-    let (sum_wy, sum_w, _) = wave_reduce_3(
-        n,
-        determinism.deterministic_row_block_size,
+    l2_init_score_slice(
+        FloatSlice::F32(targets),
+        weights.map(FloatSlice::F32),
+        determinism,
         pool,
-        |start, end| {
-            let mut b_wy = 0.0f64;
-            let mut b_w = 0.0f64;
-            match weights {
-                Some(ws) => {
-                    for i in start..end {
-                        let y = targets[i];
-                        let w = ws[i];
-                        if !y.is_finite() || !w.is_finite() || w < 0.0 {
-                            return Err(i);
-                        }
-                        let w64 = f64::from(w);
-                        b_wy += w64 * f64::from(y);
-                        b_w += w64;
-                    }
-                }
-                None => {
-                    for (offset, &y) in targets[start..end].iter().enumerate() {
-                        if !y.is_finite() {
-                            return Err(start + offset);
-                        }
-                        b_wy += f64::from(y);
-                    }
-                    b_w = (end - start) as f64;
-                }
-            }
-            Ok((b_wy, b_w, 0.0))
-        },
-        |bad_idx| {
-            let y = targets[bad_idx];
-            if !y.is_finite() {
-                ArborError::InvalidFloat {
-                    context: "targets",
-                    index: bad_idx,
-                    value: f64::from(y),
-                }
-            } else {
-                let w = weights.map_or(1.0, |ws| ws[bad_idx]);
-                ArborError::InvalidFloat {
-                    context: "weights",
-                    index: bad_idx,
-                    value: f64::from(w),
-                }
-            }
-        },
-    )?;
-
-    if !sum_w.is_finite() || sum_w <= 0.0 {
-        return Err(ArborError::InvalidData {
-            context: "weights",
-            reason: format!("total sample weight must be finite and > 0.0, got {sum_w}"),
-        });
-    }
-    let init = sum_wy / sum_w;
-    if !init.is_finite() {
-        return Err(ArborError::InvalidData {
-            context: "l2_init_score",
-            reason: format!("computed initial score is non-finite: {init}"),
-        });
-    }
-    Ok(init)
+    )
 }
 
-/// Computes the clamped log-odds initial score `ln(p_c / q_c)` for binary log-loss using
-/// separate `sum(w_i * y_i)` and `sum(w_i * (1 - y_i))` fixed-block reductions (`1T == NT`
-/// bit-identical), safely clamping single-class targets to `±ln((1 - 1e-15) / 1e-15)`.
-pub fn binary_logloss_init_score(
-    targets: &[f32],
-    weights: Option<&[f32]>,
+/// Computes the clamped log-odds initial score `ln(p_c / q_c)` for binary log-loss from
+/// `FloatSlice` (`f32` or `f64`) targets and optional weights (`1T == NT` bit-identical).
+pub fn binary_logloss_init_score_slice(
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
     determinism: &DeterminismConfig,
     pool: &ThreadPool,
 ) -> Result<f64> {
@@ -923,25 +1331,26 @@ pub fn binary_logloss_init_score(
             match weights {
                 Some(ws) => {
                     for i in start..end {
-                        let y = targets[i];
-                        let w = ws[i];
-                        if !y.is_finite() || !(0.0..=1.0).contains(&y) || !w.is_finite() || w < 0.0
+                        let y64 = targets.at_f64(i);
+                        let w64 = ws.at_f64(i);
+                        if !y64.is_finite()
+                            || !(0.0..=1.0).contains(&y64)
+                            || !w64.is_finite()
+                            || w64 < 0.0
                         {
                             return Err(i);
                         }
-                        let y64 = f64::from(y);
-                        let w64 = f64::from(w);
                         b_wy += w64 * y64;
                         b_w1my += w64 * (1.0 - y64);
                         b_w += w64;
                     }
                 }
                 None => {
-                    for (offset, &y) in targets[start..end].iter().enumerate() {
-                        if !y.is_finite() || !(0.0..=1.0).contains(&y) {
-                            return Err(start + offset);
+                    for i in start..end {
+                        let y64 = targets.at_f64(i);
+                        if !y64.is_finite() || !(0.0..=1.0).contains(&y64) {
+                            return Err(i);
                         }
-                        let y64 = f64::from(y);
                         b_wy += y64;
                         b_w1my += 1.0 - y64;
                     }
@@ -951,19 +1360,19 @@ pub fn binary_logloss_init_score(
             Ok((b_wy, b_w1my, b_w))
         },
         |bad_idx| {
-            let y = targets[bad_idx];
+            let y = targets.at_f64(bad_idx);
             if !y.is_finite() || !(0.0..=1.0).contains(&y) {
                 ArborError::InvalidFloat {
                     context: "targets",
                     index: bad_idx,
-                    value: f64::from(y),
+                    value: y,
                 }
             } else {
-                let w = weights.map_or(1.0, |ws| ws[bad_idx]);
+                let w = weights.map_or(1.0, |ws| ws.at_f64(bad_idx));
                 ArborError::InvalidFloat {
                     context: "weights",
                     index: bad_idx,
-                    value: f64::from(w),
+                    value: w,
                 }
             }
         },
@@ -990,49 +1399,56 @@ pub fn binary_logloss_init_score(
     Ok(init)
 }
 
+/// Computes the clamped log-odds initial score `ln(p_c / q_c)` for binary log-loss using
+/// separate `sum(w_i * y_i)` and `sum(w_i * (1 - y_i))` fixed-block reductions (`1T == NT`
+/// bit-identical), safely clamping single-class targets to `±ln((1 - 1e-15) / 1e-15)`.
+pub fn binary_logloss_init_score(
+    targets: &[f32],
+    weights: Option<&[f32]>,
+    determinism: &DeterminismConfig,
+    pool: &ThreadPool,
+) -> Result<f64> {
+    binary_logloss_init_score_slice(
+        FloatSlice::F32(targets),
+        weights.map(FloatSlice::F32),
+        determinism,
+        pool,
+    )
+}
+
 #[inline]
-fn scalar_grad_hess_sample(
+fn scalar_grad_hess_sample<G: GradSample>(
     kind: GradObjective,
     score: f64,
-    target: f32,
-    weight: Option<f32>,
-) -> Option<(GradHess, f64)> {
+    target: f64,
+    weight: Option<f64>,
+) -> Option<(G, f64)> {
     if !kind.is_valid_target(target) || !score.is_finite() {
         return None;
     }
     match weight {
-        Some(w) => {
-            if !w.is_finite() || w < 0.0 {
+        Some(w64) => {
+            if !w64.is_finite() || w64 < 0.0 {
                 return None;
             }
-            if w == 0.0 {
-                return Some((GradHess::new(0.0, 0.0), 0.0));
+            if w64 == 0.0 {
+                return Some((G::default(), 0.0));
             }
-            let w64 = f64::from(w);
-            let (raw_g, raw_h) = kind.raw_grad_hess_f64(f64::from(target), score);
-            let g = (raw_g * w64) as f32;
-            let h = if kind.has_unit_hess() {
-                w
+            let (raw_g, raw_h) = kind.raw_grad_hess_f64(target, score);
+            let g64 = raw_g * w64;
+            let h64 = if kind.has_unit_hess() {
+                w64
             } else {
-                (raw_h * w64) as f32
+                raw_h * w64
             };
-            if !g.is_finite() || !h.is_finite() {
-                return None;
-            }
-            Some((GradHess::new(g, h), w64))
+            let gh = G::from_f64_checked(g64, h64)?;
+            Some((gh, w64))
         }
         None => {
-            let (raw_g, raw_h) = kind.raw_grad_hess_f64(f64::from(target), score);
-            let g = raw_g as f32;
-            let h = if kind.has_unit_hess() {
-                1.0
-            } else {
-                raw_h as f32
-            };
-            if !g.is_finite() || !h.is_finite() {
-                return None;
-            }
-            Some((GradHess::new(g, h), 1.0))
+            let (raw_g, raw_h) = kind.raw_grad_hess_f64(target, score);
+            let h64 = if kind.has_unit_hess() { 1.0 } else { raw_h };
+            let gh = G::from_f64_checked(raw_g, h64)?;
+            Some((gh, 1.0))
         }
     }
 }
@@ -1041,16 +1457,16 @@ fn diagnose_gradient_error(
     kind: GradObjective,
     context: &'static str,
     scores: &[f64],
-    targets: &[f32],
-    weights: Option<&[f32]>,
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
     idx: usize,
 ) -> ArborError {
-    let y = targets[idx];
+    let y = targets.at_f64(idx);
     if !y.is_finite() {
         return ArborError::InvalidFloat {
             context: "targets",
             index: idx,
-            value: f64::from(y),
+            value: y,
         };
     }
     if !kind.is_valid_target(y) {
@@ -1058,7 +1474,7 @@ fn diagnose_gradient_error(
             GradObjective::BinaryLogLoss => ArborError::InvalidFloat {
                 context: "targets",
                 index: idx,
-                value: f64::from(y),
+                value: y,
             },
             GradObjective::Poisson => ArborError::InvalidData {
                 context: "Poisson::targets",
@@ -1071,7 +1487,7 @@ fn diagnose_gradient_error(
             _ => ArborError::InvalidFloat {
                 context: "targets",
                 index: idx,
-                value: f64::from(y),
+                value: y,
             },
         };
     }
@@ -1084,12 +1500,12 @@ fn diagnose_gradient_error(
         };
     }
     if let Some(ws) = weights {
-        let w = ws[idx];
+        let w = ws.at_f64(idx);
         if !w.is_finite() || w < 0.0 {
             return ArborError::InvalidFloat {
                 context: "weights",
                 index: idx,
-                value: f64::from(w),
+                value: w,
             };
         }
     }
@@ -1104,6 +1520,7 @@ fn diagnose_gradient_error(
 enum GradObjective {
     L2,
     L1,
+    Mape,
     Huber { delta: f64 },
     Quantile { alpha: f64 },
     Poisson,
@@ -1117,6 +1534,7 @@ impl GradObjective {
         match self {
             Self::L2 => "compute_l2_gradients",
             Self::L1 => "compute_l1_gradients",
+            Self::Mape => "compute_mape_gradients",
             Self::Huber { .. } => "compute_huber_gradients",
             Self::Quantile { .. } => "compute_quantile_gradients",
             Self::Poisson => "compute_poisson_gradients",
@@ -1130,6 +1548,7 @@ impl GradObjective {
         match self {
             Self::L2 => "eval_l2_mse",
             Self::L1 => "eval_l1_mae",
+            Self::Mape => "eval_mape_loss",
             Self::Huber { .. } => "eval_huber_loss",
             Self::Quantile { .. } => "eval_quantile_loss",
             Self::Poisson => "eval_poisson_loss",
@@ -1142,17 +1561,17 @@ impl GradObjective {
     const fn has_unit_hess(self) -> bool {
         matches!(
             self,
-            Self::L2 | Self::L1 | Self::Huber { .. } | Self::Quantile { .. }
+            Self::L2 | Self::L1 | Self::Mape | Self::Huber { .. } | Self::Quantile { .. }
         )
     }
 
     #[inline]
-    fn is_valid_target(self, target: f32) -> bool {
+    fn is_valid_target(self, target: f64) -> bool {
         if !target.is_finite() {
             return false;
         }
         match self {
-            Self::L2 | Self::L1 | Self::Huber { .. } | Self::Quantile { .. } => true,
+            Self::L2 | Self::L1 | Self::Mape | Self::Huber { .. } | Self::Quantile { .. } => true,
             Self::Poisson | Self::Tweedie { .. } => target >= 0.0,
             Self::BinaryLogLoss => (0.0..=1.0).contains(&target),
         }
@@ -1163,6 +1582,7 @@ impl GradObjective {
         match self {
             Self::L2 => (score - target, 1.0),
             Self::L1 => l1_grad_hess_f64(target, score),
+            Self::Mape => mape_grad_hess_f64(target, score),
             Self::Huber { delta } => huber_grad_hess_f64(target, score, delta),
             Self::Quantile { alpha } => quantile_grad_hess_f64(target, score, alpha),
             Self::Poisson => poisson_grad_hess_f64(target, score),
@@ -1181,6 +1601,7 @@ impl GradObjective {
                 d * d
             }
             Self::L1 => l1_loss_sample(target, score),
+            Self::Mape => mape_loss_sample(target, score),
             Self::Huber { delta } => huber_loss_sample(target, score, delta),
             Self::Quantile { alpha } => quantile_loss_sample(target, score, alpha),
             Self::Poisson => poisson_loss_sample(target, score),
@@ -1190,20 +1611,25 @@ impl GradObjective {
     }
 
     #[inline]
-    fn eval_sample(self, score: f64, target: f32, weight: Option<f32>) -> Option<(GradHess, f64)> {
+    fn eval_sample<G: GradSample>(
+        self,
+        score: f64,
+        target: f64,
+        weight: Option<f64>,
+    ) -> Option<(G, f64)> {
         scalar_grad_hess_sample(self, score, target, weight)
     }
 }
 
 /// Cache-line-aligned per-worker mutable gradient output chunk.
-type GradChunkSlot<'a> = CacheLineAligned<Mutex<Option<(usize, &'a mut [GradHess])>>>;
+type GradChunkSlot<'a, G> = CacheLineAligned<Mutex<Option<(usize, &'a mut [G])>>>;
 
-fn parallel_compute_gradients(
+fn parallel_compute_gradients<G: GradSample>(
     kind: GradObjective,
     scores: &[f64],
-    targets: &[f32],
-    weights: Option<&[f32]>,
-    out_gh: &mut [GradHess],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    out_gh: &mut [G],
     pool: &ThreadPool,
 ) -> Result<()> {
     let context = kind.context();
@@ -1235,8 +1661,8 @@ fn parallel_compute_gradients(
     if parts <= 1 {
         let mut sum_w = 0.0f64;
         for i in 0..n {
-            let w = weights.map(|ws| ws[i]);
-            let Some((gh, w64)) = kind.eval_sample(scores[i], targets[i], w) else {
+            let w = weights.map(|ws| ws.at_f64(i));
+            let Some((gh, w64)) = kind.eval_sample(scores[i], targets.at_f64(i), w) else {
                 return Err(diagnose_gradient_error(
                     kind, context, scores, targets, weights, i,
                 ));
@@ -1253,7 +1679,7 @@ fn parallel_compute_gradients(
         return Ok(());
     }
 
-    let slots: [GradChunkSlot<'_>; MAX_PARALLEL_SLOTS] =
+    let slots: [GradChunkSlot<'_, G>; MAX_PARALLEL_SLOTS] =
         [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_PARALLEL_SLOTS];
     let weight_sums: [CacheLineAligned<Mutex<f64>>; MAX_PARALLEL_SLOTS] =
         [const { CacheLineAligned::new(Mutex::new(0.0)) }; MAX_PARALLEL_SLOTS];
@@ -1279,8 +1705,8 @@ fn parallel_compute_gradients(
             let mut local_w = 0.0f64;
             for (local_i, dst) in dst_chunk.iter_mut().enumerate() {
                 let idx = start + local_i;
-                let w = weights.map(|ws| ws[idx]);
-                match kind.eval_sample(scores[idx], targets[idx], w) {
+                let w = weights.map(|ws| ws.at_f64(idx));
+                match kind.eval_sample(scores[idx], targets.at_f64(idx), w) {
                     Some((gh, w64)) => {
                         *dst = gh;
                         local_w += w64;
@@ -1321,8 +1747,8 @@ fn parallel_compute_gradients(
 fn eval_scalar_loss_wave(
     kind: GradObjective,
     scores: &[f64],
-    targets: &[f32],
-    weights: Option<&[f32]>,
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
     determinism: &DeterminismConfig,
     pool: &ThreadPool,
 ) -> Result<f64> {
@@ -1347,28 +1773,31 @@ fn eval_scalar_loss_wave(
             let mut b_w = 0.0f64;
             match weights {
                 Some(ws) => {
-                    for i in start..end {
-                        let y = targets[i];
-                        let f = scores[i];
-                        let w = ws[i];
-                        if !kind.is_valid_target(y) || !f.is_finite() || !w.is_finite() || w < 0.0 {
+                    for (offset, &f) in scores[start..end].iter().enumerate() {
+                        let i = start + offset;
+                        let y64 = targets.at_f64(i);
+                        let w64 = ws.at_f64(i);
+                        if !kind.is_valid_target(y64)
+                            || !f.is_finite()
+                            || !w64.is_finite()
+                            || w64 < 0.0
+                        {
                             return Err(i);
                         }
-                        let w64 = f64::from(w);
                         if w64 > 0.0 {
-                            b_loss += w64 * kind.sample_loss(f64::from(y), f);
+                            b_loss += w64 * kind.sample_loss(y64, f);
                             b_w += w64;
                         }
                     }
                 }
                 None => {
-                    for i in start..end {
-                        let y = targets[i];
-                        let f = scores[i];
-                        if !kind.is_valid_target(y) || !f.is_finite() {
+                    for (offset, &f) in scores[start..end].iter().enumerate() {
+                        let i = start + offset;
+                        let y64 = targets.at_f64(i);
+                        if !kind.is_valid_target(y64) || !f.is_finite() {
                             return Err(i);
                         }
-                        b_loss += kind.sample_loss(f64::from(y), f);
+                        b_loss += kind.sample_loss(y64, f);
                     }
                     b_w = (end - start) as f64;
                 }
@@ -1394,6 +1823,18 @@ fn eval_scalar_loss_wave(
     Ok(loss)
 }
 
+/// Computes sample-level L2 gradients into `&mut [G]` (`GradHess` or `GradHessF64`) from
+/// `FloatSlice` (`f32` or `f64`) targets/weights with zero heap allocations.
+pub fn compute_l2_gradients_slice<G: GradSample>(
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    out_gh: &mut [G],
+    pool: &ThreadPool,
+) -> Result<()> {
+    parallel_compute_gradients(GradObjective::L2, scores, targets, weights, out_gh, pool)
+}
+
 /// Computes sample-level L2 gradients `g_i = f32((f_i - y_i) * w_i)` and Hessians
 /// `h_i = f32(w_i)` with single `f64 -> f32` rounding and zero heap allocations.
 pub fn compute_l2_gradients(
@@ -1403,7 +1844,25 @@ pub fn compute_l2_gradients(
     out_gh: &mut [GradHess],
     pool: &ThreadPool,
 ) -> Result<()> {
-    parallel_compute_gradients(GradObjective::L2, scores, targets, weights, out_gh, pool)
+    compute_l2_gradients_slice(
+        scores,
+        FloatSlice::F32(targets),
+        weights.map(FloatSlice::F32),
+        out_gh,
+        pool,
+    )
+}
+
+/// Computes sample-level L1 subgradients into `&mut [G]` (`GradHess` or `GradHessF64`) from
+/// `FloatSlice` (`f32` or `f64`) targets/weights with zero heap allocations.
+pub fn compute_l1_gradients_slice<G: GradSample>(
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    out_gh: &mut [G],
+    pool: &ThreadPool,
+) -> Result<()> {
+    parallel_compute_gradients(GradObjective::L1, scores, targets, weights, out_gh, pool)
 }
 
 /// Computes sample-level L1 subgradients `g_i = f32(sign(f_i - y_i) * w_i)` (evaluated in `f64`
@@ -1415,7 +1874,47 @@ pub fn compute_l1_gradients(
     out_gh: &mut [GradHess],
     pool: &ThreadPool,
 ) -> Result<()> {
-    parallel_compute_gradients(GradObjective::L1, scores, targets, weights, out_gh, pool)
+    compute_l1_gradients_slice(
+        scores,
+        FloatSlice::F32(targets),
+        weights.map(FloatSlice::F32),
+        out_gh,
+        pool,
+    )
+}
+
+/// Computes sample-level MAPE subgradients `g_i = (sign(f_i - y_i) / max(1.0, |y_i|)) * w_i` and
+/// unit curvature Hessians `h_i = w_i` into `&mut [G]` (`GradHess` or `GradHessF64`) with zero
+/// heap allocations.
+pub fn compute_mape_gradients<G: GradSample>(
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    out_gh: &mut [G],
+    pool: &ThreadPool,
+) -> Result<()> {
+    parallel_compute_gradients(GradObjective::Mape, scores, targets, weights, out_gh, pool)
+}
+
+/// Computes sample-level Huber gradients into `&mut [G]` (`GradHess` or `GradHessF64`) from
+/// `FloatSlice` (`f32` or `f64`) targets/weights with zero heap allocations.
+pub fn compute_huber_gradients_slice<G: GradSample>(
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    delta: f64,
+    out_gh: &mut [G],
+    pool: &ThreadPool,
+) -> Result<()> {
+    validate_huber_delta(delta)?;
+    parallel_compute_gradients(
+        GradObjective::Huber { delta },
+        scores,
+        targets,
+        weights,
+        out_gh,
+        pool,
+    )
 }
 
 /// Computes sample-level exact Huber gradients `g_i = f32(clamp(f_i - y_i, -delta, delta) * w_i)`
@@ -1428,9 +1927,29 @@ pub fn compute_huber_gradients(
     out_gh: &mut [GradHess],
     pool: &ThreadPool,
 ) -> Result<()> {
-    validate_huber_delta(delta)?;
+    compute_huber_gradients_slice(
+        scores,
+        FloatSlice::F32(targets),
+        weights.map(FloatSlice::F32),
+        delta,
+        out_gh,
+        pool,
+    )
+}
+
+/// Computes sample-level quantile (pinball) subgradients into `&mut [G]` (`GradHess` or
+/// `GradHessF64`) from `FloatSlice` (`f32` or `f64`) targets/weights with zero heap allocations.
+pub fn compute_quantile_gradients_slice<G: GradSample>(
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    alpha: f64,
+    out_gh: &mut [G],
+    pool: &ThreadPool,
+) -> Result<()> {
+    validate_quantile_alpha(alpha)?;
     parallel_compute_gradients(
-        GradObjective::Huber { delta },
+        GradObjective::Quantile { alpha },
         scores,
         targets,
         weights,
@@ -1449,9 +1968,27 @@ pub fn compute_quantile_gradients(
     out_gh: &mut [GradHess],
     pool: &ThreadPool,
 ) -> Result<()> {
-    validate_quantile_alpha(alpha)?;
+    compute_quantile_gradients_slice(
+        scores,
+        FloatSlice::F32(targets),
+        weights.map(FloatSlice::F32),
+        alpha,
+        out_gh,
+        pool,
+    )
+}
+
+/// Computes sample-level clamped log-link Poisson gradients into `&mut [G]` (`GradHess` or
+/// `GradHessF64`) from `FloatSlice` (`f32` or `f64`) targets/weights with zero heap allocations.
+pub fn compute_poisson_gradients_slice<G: GradSample>(
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    out_gh: &mut [G],
+    pool: &ThreadPool,
+) -> Result<()> {
     parallel_compute_gradients(
-        GradObjective::Quantile { alpha },
+        GradObjective::Poisson,
         scores,
         targets,
         weights,
@@ -1469,8 +2006,28 @@ pub fn compute_poisson_gradients(
     out_gh: &mut [GradHess],
     pool: &ThreadPool,
 ) -> Result<()> {
+    compute_poisson_gradients_slice(
+        scores,
+        FloatSlice::F32(targets),
+        weights.map(FloatSlice::F32),
+        out_gh,
+        pool,
+    )
+}
+
+/// Computes sample-level clamped log-link Tweedie gradients into `&mut [G]` (`GradHess` or
+/// `GradHessF64`) from `FloatSlice` (`f32` or `f64`) targets/weights with zero heap allocations.
+pub fn compute_tweedie_gradients_slice<G: GradSample>(
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    variance_power: f64,
+    out_gh: &mut [G],
+    pool: &ThreadPool,
+) -> Result<()> {
+    validate_tweedie_power(variance_power)?;
     parallel_compute_gradients(
-        GradObjective::Poisson,
+        GradObjective::Tweedie { variance_power },
         scores,
         targets,
         weights,
@@ -1489,9 +2046,27 @@ pub fn compute_tweedie_gradients(
     out_gh: &mut [GradHess],
     pool: &ThreadPool,
 ) -> Result<()> {
-    validate_tweedie_power(variance_power)?;
+    compute_tweedie_gradients_slice(
+        scores,
+        FloatSlice::F32(targets),
+        weights.map(FloatSlice::F32),
+        variance_power,
+        out_gh,
+        pool,
+    )
+}
+
+/// Computes sample-level binary log-loss gradients into `&mut [G]` (`GradHess` or `GradHessF64`)
+/// from `FloatSlice` (`f32` or `f64`) targets/weights with zero heap allocations.
+pub fn compute_binary_logloss_gradients_slice<G: GradSample>(
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    out_gh: &mut [G],
+    pool: &ThreadPool,
+) -> Result<()> {
     parallel_compute_gradients(
-        GradObjective::Tweedie { variance_power },
+        GradObjective::BinaryLogLoss,
         scores,
         targets,
         weights,
@@ -1510,11 +2085,10 @@ pub fn compute_binary_logloss_gradients(
     out_gh: &mut [GradHess],
     pool: &ThreadPool,
 ) -> Result<()> {
-    parallel_compute_gradients(
-        GradObjective::BinaryLogLoss,
+    compute_binary_logloss_gradients_slice(
         scores,
-        targets,
-        weights,
+        FloatSlice::F32(targets),
+        weights.map(FloatSlice::F32),
         out_gh,
         pool,
     )
@@ -1811,10 +2385,10 @@ pub fn solve_regularized_weighted_quantile_in_place(
 }
 
 /// Computes the exact scale-invariant weighted median initial score for `L1` regression
-/// (`1T == NT` `0`-ULP deterministic).
-pub fn l1_init_score(
-    targets: &[f32],
-    weights: Option<&[f32]>,
+/// from `FloatSlice` (`f32` or `f64`) targets/weights (`1T == NT` `0`-ULP deterministic).
+pub fn l1_init_score_slice(
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
     determinism: &DeterminismConfig,
     pool: &ThreadPool,
 ) -> Result<f64> {
@@ -1829,11 +2403,27 @@ pub fn l1_init_score(
     )
 }
 
-/// Computes the exact scale-invariant weighted `alpha`-quantile initial score for `Quantile`
-/// regression (`1T == NT` `0`-ULP deterministic).
-pub fn quantile_init_score(
+/// Computes the exact scale-invariant weighted median initial score for `L1` regression
+/// (`1T == NT` `0`-ULP deterministic).
+pub fn l1_init_score(
     targets: &[f32],
     weights: Option<&[f32]>,
+    determinism: &DeterminismConfig,
+    pool: &ThreadPool,
+) -> Result<f64> {
+    l1_init_score_slice(
+        FloatSlice::F32(targets),
+        weights.map(FloatSlice::F32),
+        determinism,
+        pool,
+    )
+}
+
+/// Computes the exact scale-invariant weighted `alpha`-quantile initial score for `Quantile`
+/// regression from `FloatSlice` (`f32` or `f64`) targets/weights (`1T == NT` `0`-ULP deterministic).
+pub fn quantile_init_score_slice(
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
     alpha: f64,
     determinism: &DeterminismConfig,
     pool: &ThreadPool,
@@ -1849,9 +2439,115 @@ pub fn quantile_init_score(
     )
 }
 
-fn quantile_init_score_impl(
+/// Computes the exact scale-invariant weighted `alpha`-quantile initial score for `Quantile`
+/// regression (`1T == NT` `0`-ULP deterministic).
+pub fn quantile_init_score(
     targets: &[f32],
     weights: Option<&[f32]>,
+    alpha: f64,
+    determinism: &DeterminismConfig,
+    pool: &ThreadPool,
+) -> Result<f64> {
+    quantile_init_score_slice(
+        FloatSlice::F32(targets),
+        weights.map(FloatSlice::F32),
+        alpha,
+        determinism,
+        pool,
+    )
+}
+
+/// Computes the exact weighted median initial score for `MAPE` regression with effective weights
+/// `w_i / max(1.0, |y_i|)` (`1T == NT` `0`-ULP deterministic).
+pub fn mape_init_score(
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    determinism: &DeterminismConfig,
+    _pool: &ThreadPool,
+) -> Result<f64> {
+    const CTX: &str = "mape_init_score";
+    determinism.validate()?;
+    let n = validate_non_empty_targets(CTX, targets)?;
+    validate_optional_weights_len(weights, n)?;
+
+    let mut pairs = Vec::with_capacity(n);
+    let mut sum_w = 0.0_f64;
+    let mut sum_eff_w = 0.0_f64;
+    match weights {
+        Some(ws) => {
+            for i in 0..n {
+                let y = targets.at_f64(i);
+                if !y.is_finite() {
+                    return Err(ArborError::InvalidFloat {
+                        context: "targets",
+                        index: i,
+                        value: y,
+                    });
+                }
+                let w = ws.at_f64(i);
+                if !w.is_finite() || w < 0.0 {
+                    return Err(ArborError::InvalidFloat {
+                        context: "weights",
+                        index: i,
+                        value: w,
+                    });
+                }
+                if w > 0.0 {
+                    sum_w += w;
+                    let w_eff = w / y.abs().max(1.0);
+                    if w_eff > 0.0 {
+                        sum_eff_w += w_eff;
+                        pairs.push((y, w_eff));
+                    }
+                }
+            }
+        }
+        None => {
+            for i in 0..n {
+                let y = targets.at_f64(i);
+                if !y.is_finite() {
+                    return Err(ArborError::InvalidFloat {
+                        context: "targets",
+                        index: i,
+                        value: y,
+                    });
+                }
+                let w_eff = 1.0 / y.abs().max(1.0);
+                if w_eff > 0.0 {
+                    sum_eff_w += w_eff;
+                    pairs.push((y, w_eff));
+                }
+            }
+            sum_w = n as f64;
+        }
+    }
+
+    if !sum_w.is_finite() || sum_w <= 0.0 {
+        return Err(ArborError::InvalidData {
+            context: "weights",
+            reason: format!("total sample weight must be finite and > 0.0, got {sum_w}"),
+        });
+    }
+    if !sum_eff_w.is_finite() || sum_eff_w <= 0.0 || pairs.is_empty() {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!(
+                "total effective MAPE weight must be finite and > 0.0, got {sum_eff_w}"
+            ),
+        });
+    }
+
+    let active_count = pairs.len();
+    solve_regularized_weighted_quantile_in_place(
+        &mut pairs,
+        active_count,
+        QuantileRenewalParams::unregularized(2.0, 0.5),
+    )
+}
+
+fn quantile_init_score_impl(
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
     loss_scale: f64,
     alpha: f64,
     determinism: &DeterminismConfig,
@@ -1868,39 +2564,39 @@ fn quantile_init_score_impl(
     match weights {
         Some(ws) => {
             for i in 0..n {
-                let y = targets[i];
+                let y = targets.at_f64(i);
                 if !y.is_finite() {
                     return Err(ArborError::InvalidFloat {
                         context: "targets",
                         index: i,
-                        value: f64::from(y),
+                        value: y,
                     });
                 }
-                let w = ws[i];
+                let w = ws.at_f64(i);
                 if !w.is_finite() || w < 0.0 {
                     return Err(ArborError::InvalidFloat {
                         context: "weights",
                         index: i,
-                        value: f64::from(w),
+                        value: w,
                     });
                 }
                 if w > 0.0 {
-                    let w64 = f64::from(w);
-                    sum_w += w64;
-                    pairs.push((f64::from(y), w64));
+                    sum_w += w;
+                    pairs.push((y, w));
                 }
             }
         }
         None => {
-            for (i, &y) in targets.iter().enumerate() {
+            for i in 0..n {
+                let y = targets.at_f64(i);
                 if !y.is_finite() {
                     return Err(ArborError::InvalidFloat {
                         context: "targets",
                         index: i,
-                        value: f64::from(y),
+                        value: y,
                     });
                 }
-                pairs.push((f64::from(y), 1.0));
+                pairs.push((y, 1.0));
             }
             sum_w = n as f64;
         }
@@ -1921,170 +2617,13 @@ fn quantile_init_score_impl(
     )
 }
 
-/// Deterministic fixed-block wave reduction computing `(sum_wy, sum_w, min_y, max_y)` over
-/// positive-weight rows with zero heap allocations (`1T == NT` bit-identical).
-fn wave_reduce_huber_stats(
-    targets: &[f32],
-    weights: Option<&[f32]>,
-    block_size: usize,
-    pool: &ThreadPool,
-) -> Result<(f64, f64, f64, f64)> {
-    let n = targets.len();
-    let num_blocks = n.div_ceil(block_size);
-    let wave_width = pool.num_threads().min(MAX_PARALLEL_SLOTS);
-
-    let eval_block =
-        |start: usize, end: usize| -> core::result::Result<(f64, f64, f64, f64), usize> {
-            let mut b_wy = 0.0_f64;
-            let mut b_w = 0.0_f64;
-            let mut b_min = f64::INFINITY;
-            let mut b_max = f64::NEG_INFINITY;
-            match weights {
-                Some(ws) => {
-                    for i in start..end {
-                        let y = targets[i];
-                        let w = ws[i];
-                        if !y.is_finite() || !w.is_finite() || w < 0.0 {
-                            return Err(i);
-                        }
-                        if w > 0.0 {
-                            let y64 = f64::from(y);
-                            let w64 = f64::from(w);
-                            b_wy += w64 * y64;
-                            b_w += w64;
-                            if y64 < b_min {
-                                b_min = y64;
-                            }
-                            if y64 > b_max {
-                                b_max = y64;
-                            }
-                        }
-                    }
-                }
-                None => {
-                    for (offset, &y) in targets[start..end].iter().enumerate() {
-                        if !y.is_finite() {
-                            return Err(start + offset);
-                        }
-                        let y64 = f64::from(y);
-                        b_wy += y64;
-                        if y64 < b_min {
-                            b_min = y64;
-                        }
-                        if y64 > b_max {
-                            b_max = y64;
-                        }
-                    }
-                    b_w = (end - start) as f64;
-                }
-            }
-            Ok((b_wy, b_w, b_min, b_max))
-        };
-
-    let build_err = |bad_idx: usize| {
-        let y = targets[bad_idx];
-        if !y.is_finite() {
-            ArborError::InvalidFloat {
-                context: "targets",
-                index: bad_idx,
-                value: f64::from(y),
-            }
-        } else {
-            let w = weights.map_or(1.0, |ws| ws[bad_idx]);
-            ArborError::InvalidFloat {
-                context: "weights",
-                index: bad_idx,
-                value: f64::from(w),
-            }
-        }
-    };
-
-    if n < PARALLEL_MIN_ROWS || wave_width <= 1 || num_blocks <= 1 {
-        let mut acc_wy = 0.0_f64;
-        let mut acc_w = 0.0_f64;
-        let mut acc_min = f64::INFINITY;
-        let mut acc_max = f64::NEG_INFINITY;
-        for b in 0..num_blocks {
-            let start = b * block_size;
-            let end = (start + block_size).min(n);
-            match eval_block(start, end) {
-                Ok((wy, w, lo, hi)) => {
-                    acc_wy += wy;
-                    acc_w += w;
-                    if lo < acc_min {
-                        acc_min = lo;
-                    }
-                    if hi > acc_max {
-                        acc_max = hi;
-                    }
-                }
-                Err(bad_idx) => return Err(build_err(bad_idx)),
-            }
-        }
-        return Ok((acc_wy, acc_w, acc_min, acc_max));
-    }
-
-    type HuberStatsSlot = CacheLineAligned<Mutex<(f64, f64, f64, f64)>>;
-    let slots: [HuberStatsSlot; MAX_PARALLEL_SLOTS] =
-        [const { CacheLineAligned::new(Mutex::new((0.0, 0.0, f64::INFINITY, f64::NEG_INFINITY))) };
-            MAX_PARALLEL_SLOTS];
-
-    let mut acc_wy = 0.0_f64;
-    let mut acc_w = 0.0_f64;
-    let mut acc_min = f64::INFINITY;
-    let mut acc_max = f64::NEG_INFINITY;
-
-    let mut wave_start = 0usize;
-    while wave_start < num_blocks {
-        let wave_len = (num_blocks - wave_start).min(wave_width);
-        let first_err = AtomicUsize::new(usize::MAX);
-
-        pool.broadcast(|tid, _| {
-            if tid < wave_len {
-                let b = wave_start + tid;
-                let start = b * block_size;
-                let end = (start + block_size).min(n);
-                match eval_block(start, end) {
-                    Ok(vals) => {
-                        *slots[tid].lock().unwrap_or_else(|e| e.into_inner()) = vals;
-                    }
-                    Err(bad_idx) => {
-                        first_err.fetch_min(bad_idx, Ordering::Relaxed);
-                    }
-                }
-            }
-        });
-
-        let err_idx = first_err.load(Ordering::Relaxed);
-        if err_idx != usize::MAX {
-            return Err(build_err(err_idx));
-        }
-
-        for slot in slots.iter().take(wave_len) {
-            let (wy, w, lo, hi) = *slot.lock().unwrap_or_else(|e| e.into_inner());
-            acc_wy += wy;
-            acc_w += w;
-            if lo < acc_min {
-                acc_min = lo;
-            }
-            if hi > acc_max {
-                acc_max = hi;
-            }
-        }
-
-        wave_start += wave_len;
-    }
-
-    Ok((acc_wy, acc_w, acc_min, acc_max))
-}
-
 /// Computes the outlier-robust Huber M-estimator initial score solving
-/// `sum_i w_i * clamp(mu - y_i, -delta, +delta) = 0` via safeguarded Newton-bisection over
-/// fixed-block deterministic `wave_reduce_3` reductions (zero heap allocations, `1T == NT`
-/// `0`-ULP bit-identical).
-pub fn huber_init_score(
-    targets: &[f32],
-    weights: Option<&[f32]>,
+/// `sum_i w_i * clamp(mu - y_i, -delta, +delta) = 0` from `FloatSlice` (`f32` or `f64`)
+/// targets/weights via safeguarded Newton-bisection over fixed-block deterministic reductions
+/// (zero heap allocations, `1T == NT` `0`-ULP bit-identical, scale-relative bracket tolerance).
+pub fn huber_init_score_slice(
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
     delta: f64,
     determinism: &DeterminismConfig,
     pool: &ThreadPool,
@@ -2096,8 +2635,8 @@ pub fn huber_init_score(
     validate_optional_weights_len(weights, n)?;
 
     let block_size = determinism.deterministic_row_block_size;
-    let (sum_wy, sum_w, min_y, max_y) =
-        wave_reduce_huber_stats(targets, weights, block_size, pool)?;
+    let (sum_wy, sum_w, min_y, max_y, max_w) =
+        wave_reduce_weighted_stats(targets, weights, block_size, pool)?;
 
     if !sum_w.is_finite() || sum_w <= 0.0 {
         return Err(ArborError::InvalidData {
@@ -2106,19 +2645,22 @@ pub fn huber_init_score(
         });
     }
     if min_y == max_y {
-        return Ok(min_y);
+        return Ok(canonicalize_f64(min_y));
     }
 
     let mut a = min_y;
     let mut b = max_y;
-    let mean_guess = sum_wy / sum_w;
+    let mean_guess = weighted_mean_from_stats(
+        CTX, targets, weights, block_size, pool, sum_wy, sum_w, min_y, max_y, max_w,
+    )
+    .unwrap_or(a + 0.5 * (b - a));
     let mut mu = if mean_guess.is_finite() {
         mean_guess.clamp(a, b)
     } else {
         a + 0.5 * (b - a)
     };
 
-    let grad_tol = 1e-12 * delta * sum_w;
+    let grad_tol = (1e-12 * delta) * sum_w;
     for _ in 0..HUBER_INIT_MAX_ITERS {
         let (f_val, fp_val, _) = wave_reduce_3(
             n,
@@ -2130,10 +2672,9 @@ pub fn huber_init_score(
                 match weights {
                     Some(ws) => {
                         for i in start..end {
-                            let w = ws[i];
-                            if w > 0.0 {
-                                let w64 = f64::from(w);
-                                let d = mu - f64::from(targets[i]);
+                            let w64 = ws.at_f64(i);
+                            if w64 > 0.0 {
+                                let d = mu - targets.at_f64(i);
                                 b_f += w64 * d.clamp(-delta, delta);
                                 if d.abs() <= delta {
                                     b_fp += w64;
@@ -2142,8 +2683,8 @@ pub fn huber_init_score(
                         }
                     }
                     None => {
-                        for &y in &targets[start..end] {
-                            let d = mu - f64::from(y);
+                        for i in start..end {
+                            let d = mu - targets.at_f64(i);
                             b_f += d.clamp(-delta, delta);
                             if d.abs() <= delta {
                                 b_fp += 1.0;
@@ -2159,8 +2700,14 @@ pub fn huber_init_score(
             },
         )?;
 
+        if !f_val.is_finite() {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!("non-finite Huber gradient during initialization: {f_val}"),
+            });
+        }
         if f_val.abs() <= grad_tol {
-            return Ok(mu);
+            return Ok(canonicalize_f64(mu));
         }
         if f_val > 0.0 {
             b = mu;
@@ -2168,20 +2715,18 @@ pub fn huber_init_score(
             a = mu;
         }
 
-        let bracket_tol = 1e-14 * (1.0_f64.max(a.abs() + b.abs()));
-        if b - a <= bracket_tol {
-            return Ok(a + 0.5 * (b - a));
+        let scale = a.abs().max(b.abs());
+        let bracket_tol = (8.0 * f64::EPSILON * scale).max(f64::MIN_POSITIVE);
+        let mid = a + 0.5 * (b - a);
+        if b - a <= bracket_tol || mid <= a || mid >= b {
+            return Ok(canonicalize_f64(mid));
         }
 
-        let next_mu = if fp_val > 0.0 {
+        let next_mu = if fp_val > 0.0 && fp_val.is_finite() {
             let cand = mu - f_val / fp_val;
-            if cand > a && cand < b {
-                cand
-            } else {
-                a + 0.5 * (b - a)
-            }
+            if cand > a && cand < b { cand } else { mid }
         } else {
-            a + 0.5 * (b - a)
+            mid
         };
         mu = next_mu;
     }
@@ -2192,12 +2737,32 @@ pub fn huber_init_score(
             reason: format!("computed Huber initial score is non-finite: {mu}"),
         });
     }
-    Ok(mu)
+    Ok(canonicalize_f64(mu))
 }
 
-fn log_link_init_score(
+/// Computes the outlier-robust Huber M-estimator initial score solving
+/// `sum_i w_i * clamp(mu - y_i, -delta, +delta) = 0` via safeguarded Newton-bisection over
+/// fixed-block deterministic `wave_reduce_3` reductions (zero heap allocations, `1T == NT`
+/// `0`-ULP bit-identical).
+pub fn huber_init_score(
     targets: &[f32],
     weights: Option<&[f32]>,
+    delta: f64,
+    determinism: &DeterminismConfig,
+    pool: &ThreadPool,
+) -> Result<f64> {
+    huber_init_score_slice(
+        FloatSlice::F32(targets),
+        weights.map(FloatSlice::F32),
+        delta,
+        determinism,
+        pool,
+    )
+}
+
+fn log_link_init_score_slice(
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
     determinism: &DeterminismConfig,
     pool: &ThreadPool,
     target_ctx: &'static str,
@@ -2217,24 +2782,24 @@ fn log_link_init_score(
             match weights {
                 Some(ws) => {
                     for i in start..end {
-                        let y = targets[i];
-                        let w = ws[i];
-                        if !y.is_finite() || y < 0.0 || !w.is_finite() || w < 0.0 {
+                        let y64 = targets.at_f64(i);
+                        let w64 = ws.at_f64(i);
+                        if !y64.is_finite() || y64 < 0.0 || !w64.is_finite() || w64 < 0.0 {
                             return Err(i);
                         }
-                        let w64 = f64::from(w);
                         if w64 > 0.0 {
-                            b_wy += w64 * f64::from(y);
+                            b_wy += w64 * y64;
                             b_w += w64;
                         }
                     }
                 }
                 None => {
-                    for (offset, &y) in targets[start..end].iter().enumerate() {
-                        if !y.is_finite() || y < 0.0 {
-                            return Err(start + offset);
+                    for i in start..end {
+                        let y64 = targets.at_f64(i);
+                        if !y64.is_finite() || y64 < 0.0 {
+                            return Err(i);
                         }
-                        b_wy += f64::from(y);
+                        b_wy += y64;
                     }
                     b_w = (end - start) as f64;
                 }
@@ -2242,12 +2807,12 @@ fn log_link_init_score(
             Ok((b_wy, b_w, 0.0))
         },
         |bad_idx| {
-            let y = targets[bad_idx];
+            let y = targets.at_f64(bad_idx);
             if !y.is_finite() {
                 ArborError::InvalidFloat {
                     context: "targets",
                     index: bad_idx,
-                    value: f64::from(y),
+                    value: y,
                 }
             } else if y < 0.0 {
                 ArborError::InvalidData {
@@ -2255,11 +2820,11 @@ fn log_link_init_score(
                     reason: format!("target at index {bad_idx} must be >= 0.0, got {y}"),
                 }
             } else {
-                let w = weights.map_or(1.0, |ws| ws[bad_idx]);
+                let w = weights.map_or(1.0, |ws| ws.at_f64(bad_idx));
                 ArborError::InvalidFloat {
                     context: "weights",
                     index: bad_idx,
-                    value: f64::from(w),
+                    value: w,
                 }
             }
         },
@@ -2291,6 +2856,24 @@ fn log_link_init_score(
 }
 
 /// Computes the closed-form log-link initial score `ln(sum(w_i * y_i) / sum(w_i))` for `Poisson`
+/// regression from `FloatSlice` (`f32` or `f64`) targets/weights (`1T == NT` `0`-ULP bit-identical).
+pub fn poisson_init_score_slice(
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    determinism: &DeterminismConfig,
+    pool: &ThreadPool,
+) -> Result<f64> {
+    log_link_init_score_slice(
+        targets,
+        weights,
+        determinism,
+        pool,
+        "Poisson::targets",
+        "poisson_init_score",
+    )
+}
+
+/// Computes the closed-form log-link initial score `ln(sum(w_i * y_i) / sum(w_i))` for `Poisson`
 /// regression using fixed-block deterministic reduction (`1T == NT` `0`-ULP bit-identical).
 pub fn poisson_init_score(
     targets: &[f32],
@@ -2298,13 +2881,31 @@ pub fn poisson_init_score(
     determinism: &DeterminismConfig,
     pool: &ThreadPool,
 ) -> Result<f64> {
-    log_link_init_score(
+    poisson_init_score_slice(
+        FloatSlice::F32(targets),
+        weights.map(FloatSlice::F32),
+        determinism,
+        pool,
+    )
+}
+
+/// Computes the closed-form log-link initial score `ln(sum(w_i * y_i) / sum(w_i))` for `Tweedie`
+/// regression from `FloatSlice` (`f32` or `f64`) targets/weights (`1T == NT` `0`-ULP bit-identical).
+pub fn tweedie_init_score_slice(
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    variance_power: f64,
+    determinism: &DeterminismConfig,
+    pool: &ThreadPool,
+) -> Result<f64> {
+    validate_tweedie_power(variance_power)?;
+    log_link_init_score_slice(
         targets,
         weights,
         determinism,
         pool,
-        "Poisson::targets",
-        "poisson_init_score",
+        "Tweedie::targets",
+        "tweedie_init_score",
     )
 }
 
@@ -2317,22 +2918,20 @@ pub fn tweedie_init_score(
     determinism: &DeterminismConfig,
     pool: &ThreadPool,
 ) -> Result<f64> {
-    validate_tweedie_power(variance_power)?;
-    log_link_init_score(
-        targets,
-        weights,
+    tweedie_init_score_slice(
+        FloatSlice::F32(targets),
+        weights.map(FloatSlice::F32),
+        variance_power,
         determinism,
         pool,
-        "Tweedie::targets",
-        "tweedie_init_score",
     )
 }
 
 /// Computes deterministic zero-sum log-prior initial scores `Vec<f64>` (length `num_classes >= 3`)
-/// for `MulticlassSoftmax` using fixed-block wave reduction (`1T == NT` `0`-ULP bit-identical).
-pub fn multiclass_softmax_init_scores(
-    targets: &[f32],
-    weights: Option<&[f32]>,
+/// for `MulticlassSoftmax` from `FloatSlice` (`f32` or `f64`) targets/weights (`1T == NT` `0`-ULP).
+pub fn multiclass_softmax_init_scores_slice(
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
     num_classes: u32,
     determinism: &DeterminismConfig,
     pool: &ThreadPool,
@@ -2356,16 +2955,14 @@ pub fn multiclass_softmax_init_scores(
             match weights {
                 Some(ws) => {
                     for i in start..end {
-                        let y = targets[i];
-                        let w = ws[i];
-                        if !y.is_finite() || !w.is_finite() || w < 0.0 {
+                        let y64 = targets.at_f64(i);
+                        let w64 = ws.at_f64(i);
+                        if !y64.is_finite() || !w64.is_finite() || w64 < 0.0 {
                             return Err(i);
                         }
-                        let y64 = f64::from(y);
                         if y64 < 0.0 || y64 >= k_f64 || y64.fract() != 0.0 {
                             return Err(i);
                         }
-                        let w64 = f64::from(w);
                         if w64 > 0.0 {
                             dst[y64 as usize] += w64;
                             b_w += w64;
@@ -2373,13 +2970,13 @@ pub fn multiclass_softmax_init_scores(
                     }
                 }
                 None => {
-                    for (offset, &y) in targets[start..end].iter().enumerate() {
-                        if !y.is_finite() {
-                            return Err(start + offset);
+                    for i in start..end {
+                        let y64 = targets.at_f64(i);
+                        if !y64.is_finite() {
+                            return Err(i);
                         }
-                        let y64 = f64::from(y);
                         if y64 < 0.0 || y64 >= k_f64 || y64.fract() != 0.0 {
-                            return Err(start + offset);
+                            return Err(i);
                         }
                         dst[y64 as usize] += 1.0;
                     }
@@ -2390,28 +2987,27 @@ pub fn multiclass_softmax_init_scores(
         };
 
     let build_err = |bad_idx: usize| {
-        let y = targets[bad_idx];
-        if !y.is_finite() {
+        let y64 = targets.at_f64(bad_idx);
+        if !y64.is_finite() {
             return ArborError::InvalidFloat {
                 context: "targets",
                 index: bad_idx,
-                value: f64::from(y),
+                value: y64,
             };
         }
-        let y64 = f64::from(y);
         if y64 < 0.0 || y64 >= k_f64 || y64.fract() != 0.0 {
             return ArborError::InvalidData {
                 context: "MulticlassSoftmax::targets",
                 reason: format!(
-                    "target at index {bad_idx} must be an integer in 0..{num_classes}, got {y}"
+                    "target at index {bad_idx} must be an integer in 0..{num_classes}, got {y64}"
                 ),
             };
         }
-        let w = weights.map_or(1.0, |ws| ws[bad_idx]);
+        let w = weights.map_or(1.0, |ws| ws.at_f64(bad_idx));
         ArborError::InvalidFloat {
             context: "weights",
             index: bad_idx,
-            value: f64::from(w),
+            value: w,
         }
     };
 
@@ -2500,30 +3096,241 @@ pub fn multiclass_softmax_init_scores(
     Ok(log_priors)
 }
 
-fn diagnose_multiclass_error(
-    context: &'static str,
-    scores: &[f64],
+/// Computes deterministic zero-sum log-prior initial scores `Vec<f64>` (length `num_classes >= 3`)
+/// for `MulticlassSoftmax` using fixed-block wave reduction (`1T == NT` `0`-ULP bit-identical).
+pub fn multiclass_softmax_init_scores(
     targets: &[f32],
     weights: Option<&[f32]>,
+    num_classes: u32,
+    determinism: &DeterminismConfig,
+    pool: &ThreadPool,
+) -> Result<Vec<f64>> {
+    multiclass_softmax_init_scores_slice(
+        FloatSlice::F32(targets),
+        weights.map(FloatSlice::F32),
+        num_classes,
+        determinism,
+        pool,
+    )
+}
+
+/// Computes deterministic per-class log-odds initial scores `Vec<f64>` (length `num_classes >= 3`)
+/// for `MulticlassOva` by accumulating BOTH `W_pos_k` and `W_neg_k` per deterministic fixed block
+/// so every class `k` matches `binary_logloss_init_score_slice` on `z_k = I(y == k)` to `0` ULPs.
+pub fn multiclass_ova_init_scores(
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    num_classes: u32,
+    determinism: &DeterminismConfig,
+    pool: &ThreadPool,
+) -> Result<Vec<f64>> {
+    const CTX: &str = "multiclass_ova_init_scores";
+    determinism.validate()?;
+    validate_num_classes(num_classes)?;
+    let n = validate_non_empty_targets(CTX, targets)?;
+    validate_optional_weights_len(weights, n)?;
+
+    let k_total = num_classes as usize;
+    let k_f64 = f64::from(num_classes);
+    let block_size = determinism.deterministic_row_block_size;
+    let num_blocks = n.div_ceil(block_size);
+    let wave_width = pool.num_threads().min(MAX_PARALLEL_SLOTS);
+
+    let eval_block = |start: usize,
+                      end: usize,
+                      pos_dst: &mut [f64],
+                      neg_dst: &mut [f64]|
+     -> core::result::Result<f64, usize> {
+        pos_dst.fill(0.0);
+        neg_dst.fill(0.0);
+        let mut b_w = 0.0_f64;
+        match weights {
+            Some(ws) => {
+                for i in start..end {
+                    let y64 = targets.at_f64(i);
+                    let w64 = ws.at_f64(i);
+                    if !y64.is_finite() || !w64.is_finite() || w64 < 0.0 {
+                        return Err(i);
+                    }
+                    if y64 < 0.0 || y64 >= k_f64 || y64.fract() != 0.0 {
+                        return Err(i);
+                    }
+                    let c = y64 as usize;
+                    for k in 0..k_total {
+                        if k == c {
+                            pos_dst[k] += w64;
+                        } else {
+                            neg_dst[k] += w64;
+                        }
+                    }
+                    b_w += w64;
+                }
+            }
+            None => {
+                for i in start..end {
+                    let y64 = targets.at_f64(i);
+                    if !y64.is_finite() {
+                        return Err(i);
+                    }
+                    if y64 < 0.0 || y64 >= k_f64 || y64.fract() != 0.0 {
+                        return Err(i);
+                    }
+                    let c = y64 as usize;
+                    for k in 0..k_total {
+                        if k == c {
+                            pos_dst[k] += 1.0;
+                        } else {
+                            neg_dst[k] += 1.0;
+                        }
+                    }
+                }
+                b_w = (end - start) as f64;
+            }
+        }
+        Ok(b_w)
+    };
+
+    let build_err = |bad_idx: usize| {
+        let y64 = targets.at_f64(bad_idx);
+        if !y64.is_finite() {
+            return ArborError::InvalidFloat {
+                context: "targets",
+                index: bad_idx,
+                value: y64,
+            };
+        }
+        if y64 < 0.0 || y64 >= k_f64 || y64.fract() != 0.0 {
+            return ArborError::InvalidData {
+                context: "MulticlassOva::targets",
+                reason: format!(
+                    "target at index {bad_idx} must be an integer in 0..{num_classes}, got {y64}"
+                ),
+            };
+        }
+        let w = weights.map_or(1.0, |ws| ws.at_f64(bad_idx));
+        ArborError::InvalidFloat {
+            context: "weights",
+            index: bad_idx,
+            value: w,
+        }
+    };
+
+    let mut pos_weights = vec![0.0_f64; k_total];
+    let mut neg_weights = vec![0.0_f64; k_total];
+    let mut sum_w = 0.0_f64;
+
+    if n < PARALLEL_MIN_ROWS || wave_width <= 1 || num_blocks <= 1 {
+        let mut b_pos = vec![0.0_f64; k_total];
+        let mut b_neg = vec![0.0_f64; k_total];
+        for b in 0..num_blocks {
+            let start = b * block_size;
+            let end = (start + block_size).min(n);
+            match eval_block(start, end, &mut b_pos, &mut b_neg) {
+                Ok(b_w) => {
+                    super::vec_add_in_place(&mut pos_weights, &b_pos)?;
+                    super::vec_add_in_place(&mut neg_weights, &b_neg)?;
+                    sum_w += b_w;
+                }
+                Err(bad_idx) => return Err(build_err(bad_idx)),
+            }
+        }
+    } else {
+        type OvaInitSlot = CacheLineAligned<Mutex<(Vec<f64>, Vec<f64>, f64)>>;
+        let worker_slots: Vec<OvaInitSlot> = (0..wave_width)
+            .map(|_| {
+                CacheLineAligned::new(Mutex::new((
+                    vec![0.0_f64; k_total],
+                    vec![0.0_f64; k_total],
+                    0.0_f64,
+                )))
+            })
+            .collect();
+
+        let mut wave_start = 0usize;
+        while wave_start < num_blocks {
+            let wave_len = (num_blocks - wave_start).min(wave_width);
+            let first_err = AtomicUsize::new(usize::MAX);
+
+            pool.broadcast(|tid, _| {
+                if tid < wave_len {
+                    let b = wave_start + tid;
+                    let start = b * block_size;
+                    let end = (start + block_size).min(n);
+                    let mut guard = worker_slots[tid].lock().unwrap_or_else(|e| e.into_inner());
+                    let (ref mut pos_buf, ref mut neg_buf, ref mut w_out) = *guard;
+                    match eval_block(start, end, pos_buf, neg_buf) {
+                        Ok(b_w) => *w_out = b_w,
+                        Err(bad_idx) => {
+                            first_err.fetch_min(bad_idx, Ordering::Relaxed);
+                        }
+                    }
+                }
+            });
+
+            let err_idx = first_err.load(Ordering::Relaxed);
+            if err_idx != usize::MAX {
+                return Err(build_err(err_idx));
+            }
+
+            for slot in worker_slots.iter().take(wave_len) {
+                let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                super::vec_add_in_place(&mut pos_weights, &guard.0)?;
+                super::vec_add_in_place(&mut neg_weights, &guard.1)?;
+                sum_w += guard.2;
+            }
+
+            wave_start += wave_len;
+        }
+    }
+
+    if !sum_w.is_finite() || sum_w <= 0.0 {
+        return Err(ArborError::InvalidData {
+            context: "weights",
+            reason: format!("total sample weight must be finite and > 0.0, got {sum_w}"),
+        });
+    }
+
+    let mut out = vec![0.0_f64; k_total];
+    for k in 0..k_total {
+        let p_c = (pos_weights[k] / sum_w).clamp(BINARY_INIT_PROB_EPS, 1.0 - BINARY_INIT_PROB_EPS);
+        let q_c = (neg_weights[k] / sum_w).clamp(BINARY_INIT_PROB_EPS, 1.0 - BINARY_INIT_PROB_EPS);
+        let init_k = (p_c / q_c).ln();
+        if !init_k.is_finite() {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!("computed multiclass OVA initial score is non-finite: {init_k}"),
+            });
+        }
+        out[k] = init_k;
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn diagnose_multiclass_error(
+    context: &'static str,
+    targets_context: &'static str,
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
     num_classes: u32,
     row: usize,
 ) -> ArborError {
     let k_total = num_classes as usize;
     let k_f64 = f64::from(num_classes);
-    let y = targets[row];
-    if !y.is_finite() {
+    let y64 = targets.at_f64(row);
+    if !y64.is_finite() {
         return ArborError::InvalidFloat {
             context: "targets",
             index: row,
-            value: f64::from(y),
+            value: y64,
         };
     }
-    let y64 = f64::from(y);
     if y64 < 0.0 || y64 >= k_f64 || y64.fract() != 0.0 {
         return ArborError::InvalidData {
-            context: "MulticlassSoftmax::targets",
+            context: targets_context,
             reason: format!(
-                "target at index {row} must be an integer in 0..{num_classes}, got {y}"
+                "target at index {row} must be an integer in 0..{num_classes}, got {y64}"
             ),
         };
     }
@@ -2539,12 +3346,12 @@ fn diagnose_multiclass_error(
         }
     }
     if let Some(ws) = weights {
-        let w = ws[row];
+        let w = ws.at_f64(row);
         if !w.is_finite() || w < 0.0 {
             return ArborError::InvalidFloat {
                 context: "weights",
                 index: row,
-                value: f64::from(w),
+                value: w,
             };
         }
     }
@@ -2556,34 +3363,58 @@ fn diagnose_multiclass_error(
 }
 
 /// Cache-line-aligned per-worker mutable class-chunk tuple for zero-allocation multiclass gradients.
-type MulticlassChunkSlot<'a> = CacheLineAligned<
-    Mutex<
-        Option<(
-            usize,
-            usize,
-            [Option<&'a mut [GradHess]>; MAX_STACK_CLASSES],
-        )>,
-    >,
->;
+type MulticlassChunkSlot<'a, G> =
+    CacheLineAligned<Mutex<Option<(usize, usize, [Option<&'a mut [G]>; MAX_STACK_CLASSES])>>>;
 
-/// Computes cancellation-free `MulticlassSoftmax` gradients and Böhning `2 * p_k * q_k` Hessians
-/// across all `K = num_classes` outputs in class-major layout `out_gh[k * n_rows + row]` from
-/// row-major `scores[row * K + k]` with **zero heap allocations** and `1T == NT` `0`-ULP parity.
-pub fn compute_multiclass_softmax_gradients(
+#[derive(Clone, Copy)]
+enum MulticlassGradKind {
+    Softmax,
+    Ova,
+}
+
+impl MulticlassGradKind {
+    #[inline]
+    const fn all_context(self) -> &'static str {
+        match self {
+            Self::Softmax => "compute_multiclass_softmax_gradients",
+            Self::Ova => "compute_multiclass_ova_gradients",
+        }
+    }
+
+    #[inline]
+    const fn class_context(self) -> &'static str {
+        match self {
+            Self::Softmax => "compute_multiclass_softmax_gradients_for_class",
+            Self::Ova => "compute_multiclass_ova_gradients_for_class",
+        }
+    }
+
+    #[inline]
+    const fn targets_context(self) -> &'static str {
+        match self {
+            Self::Softmax => "MulticlassSoftmax::targets",
+            Self::Ova => "MulticlassOva::targets",
+        }
+    }
+}
+
+fn compute_multiclass_gradients_impl<G: GradSample>(
+    kind: MulticlassGradKind,
     scores: &[f64],
-    targets: &[f32],
-    weights: Option<&[f32]>,
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
     num_classes: u32,
-    out_gh: &mut [GradHess],
+    out_gh: &mut [G],
     pool: &ThreadPool,
 ) -> Result<()> {
-    const CTX: &str = "compute_multiclass_softmax_gradients";
+    let ctx = kind.all_context();
+    let targets_ctx = kind.targets_context();
     validate_num_classes(num_classes)?;
-    let n = validate_non_empty_targets(CTX, targets)?;
+    let n = validate_non_empty_targets(ctx, targets)?;
     let k_total = num_classes as usize;
     let k_f64 = f64::from(num_classes);
-    check_slice_shape(CTX, scores.len(), n, k_total)?;
-    check_slice_shape(CTX, out_gh.len(), n, k_total)?;
+    check_slice_shape(ctx, scores.len(), n, k_total)?;
+    check_slice_shape(ctx, out_gh.len(), n, k_total)?;
     validate_optional_weights_len(weights, n)?;
 
     let parts = if n < PARALLEL_MIN_ROWS || pool.num_threads() <= 1 {
@@ -2597,21 +3428,11 @@ pub fn compute_multiclass_softmax_gradients(
     if parts <= 1 {
         let mut sum_w = 0.0_f64;
         for row in 0..n {
-            let y = targets[row];
-            if !y.is_finite() {
+            let y64 = targets.at_f64(row);
+            if !y64.is_finite() || y64 < 0.0 || y64 >= k_f64 || y64.fract() != 0.0 {
                 return Err(diagnose_multiclass_error(
-                    CTX,
-                    scores,
-                    targets,
-                    weights,
-                    num_classes,
-                    row,
-                ));
-            }
-            let y64 = f64::from(y);
-            if y64 < 0.0 || y64 >= k_f64 || y64.fract() != 0.0 {
-                return Err(diagnose_multiclass_error(
-                    CTX,
+                    ctx,
+                    targets_ctx,
                     scores,
                     targets,
                     weights,
@@ -2623,7 +3444,8 @@ pub fn compute_multiclass_softmax_gradients(
             let row_scores = &scores[row * k_total..(row + 1) * k_total];
             if row_scores.iter().any(|&s| !s.is_finite()) {
                 return Err(diagnose_multiclass_error(
-                    CTX,
+                    ctx,
+                    targets_ctx,
                     scores,
                     targets,
                     weights,
@@ -2633,10 +3455,11 @@ pub fn compute_multiclass_softmax_gradients(
             }
             let w64 = match weights {
                 Some(ws) => {
-                    let w = ws[row];
+                    let w = ws.at_f64(row);
                     if !w.is_finite() || w < 0.0 {
                         return Err(diagnose_multiclass_error(
-                            CTX,
+                            ctx,
+                            targets_ctx,
                             scores,
                             targets,
                             weights,
@@ -2646,40 +3469,62 @@ pub fn compute_multiclass_softmax_gradients(
                     }
                     if w == 0.0 {
                         for k in 0..k_total {
-                            out_gh[k * n + row] = GradHess::new(0.0, 0.0);
+                            out_gh[k * n + row] = G::default();
                         }
                         continue;
                     }
-                    f64::from(w)
+                    w
                 }
                 None => 1.0,
             };
             sum_w += w64;
 
-            let (max_score, argmax_k, sum_non_argmax, z) = multiclass_softmax_row_stats(row_scores);
-            for (k, &s_k) in row_scores.iter().enumerate() {
-                let (raw_g, raw_h) = multiclass_class_grad_hess_from_stats(
-                    s_k,
-                    k,
-                    true_class,
-                    max_score,
-                    argmax_k,
-                    sum_non_argmax,
-                    z,
-                );
-                let g = (raw_g * w64) as f32;
-                let h = (raw_h * w64) as f32;
-                if !g.is_finite() || !h.is_finite() {
-                    return Err(diagnose_multiclass_error(
-                        CTX,
-                        scores,
-                        targets,
-                        weights,
-                        num_classes,
-                        row,
-                    ));
+            match kind {
+                MulticlassGradKind::Softmax => {
+                    let (max_score, argmax_k, sum_non_argmax, z) =
+                        multiclass_softmax_row_stats(row_scores);
+                    for (k, &s_k) in row_scores.iter().enumerate() {
+                        let (raw_g, raw_h) = multiclass_class_grad_hess_from_stats(
+                            s_k,
+                            k,
+                            true_class,
+                            max_score,
+                            argmax_k,
+                            sum_non_argmax,
+                            z,
+                        );
+                        let Some(gh) = G::from_f64_checked(raw_g * w64, raw_h * w64) else {
+                            return Err(diagnose_multiclass_error(
+                                ctx,
+                                targets_ctx,
+                                scores,
+                                targets,
+                                weights,
+                                num_classes,
+                                row,
+                            ));
+                        };
+                        out_gh[k * n + row] = gh;
+                    }
                 }
-                out_gh[k * n + row] = GradHess::new(g, h);
+                MulticlassGradKind::Ova => {
+                    for (k, &s_k) in row_scores.iter().enumerate() {
+                        let z = if k == true_class { 1.0 } else { 0.0 };
+                        let (raw_g, raw_h) = binary_logloss_grad_hess_f64(z, s_k);
+                        let Some(gh) = G::from_f64_checked(raw_g * w64, raw_h * w64) else {
+                            return Err(diagnose_multiclass_error(
+                                ctx,
+                                targets_ctx,
+                                scores,
+                                targets,
+                                weights,
+                                num_classes,
+                                row,
+                            ));
+                        };
+                        out_gh[k * n + row] = gh;
+                    }
+                }
             }
         }
         if weights.is_some() && (!sum_w.is_finite() || sum_w <= 0.0) {
@@ -2701,7 +3546,7 @@ pub fn compute_multiclass_softmax_gradients(
         let (batch_out, next_out) = remaining_out.split_at_mut(batch_k * n);
         remaining_out = next_out;
 
-        let slots: [MulticlassChunkSlot<'_>; MAX_MC_SLOTS] =
+        let slots: [MulticlassChunkSlot<'_, G>; MAX_MC_SLOTS] =
             [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_MC_SLOTS];
         let weight_sums: [CacheLineAligned<Mutex<f64>>; MAX_MC_SLOTS] =
             [const { CacheLineAligned::new(Mutex::new(0.0)) }; MAX_MC_SLOTS];
@@ -2737,13 +3582,8 @@ pub fn compute_multiclass_softmax_gradients(
                 let mut local_w = 0.0_f64;
                 for local_r in 0..len {
                     let row = start_row + local_r;
-                    let y = targets[row];
-                    if !y.is_finite() {
-                        first_err.fetch_min(row, Ordering::Relaxed);
-                        return;
-                    }
-                    let y64 = f64::from(y);
-                    if y64 < 0.0 || y64 >= k_f64 || y64.fract() != 0.0 {
+                    let y64 = targets.at_f64(row);
+                    if !y64.is_finite() || y64 < 0.0 || y64 >= k_f64 || y64.fract() != 0.0 {
                         first_err.fetch_min(row, Ordering::Relaxed);
                         return;
                     }
@@ -2755,7 +3595,7 @@ pub fn compute_multiclass_softmax_gradients(
                     }
                     let w64 = match weights {
                         Some(ws) => {
-                            let w = ws[row];
+                            let w = ws.at_f64(row);
                             if !w.is_finite() || w < 0.0 {
                                 first_err.fetch_min(row, Ordering::Relaxed);
                                 return;
@@ -2763,38 +3603,54 @@ pub fn compute_multiclass_softmax_gradients(
                             if w == 0.0 {
                                 for s_opt in slices.iter_mut().take(batch_k) {
                                     if let Some(dst) = s_opt.as_deref_mut() {
-                                        dst[local_r] = GradHess::new(0.0, 0.0);
+                                        dst[local_r] = G::default();
                                     }
                                 }
                                 continue;
                             }
-                            f64::from(w)
+                            w
                         }
                         None => 1.0,
                     };
                     local_w += w64;
 
-                    let (max_score, argmax_k, sum_non_argmax, z) =
-                        multiclass_softmax_row_stats(row_scores);
-                    for (offset_k, s_opt) in slices.iter_mut().take(batch_k).enumerate() {
-                        let k = k_base + offset_k;
-                        let (raw_g, raw_h) = multiclass_class_grad_hess_from_stats(
-                            row_scores[k],
-                            k,
-                            true_class,
-                            max_score,
-                            argmax_k,
-                            sum_non_argmax,
-                            z,
-                        );
-                        let g = (raw_g * w64) as f32;
-                        let h = (raw_h * w64) as f32;
-                        if !g.is_finite() || !h.is_finite() {
-                            first_err.fetch_min(row, Ordering::Relaxed);
-                            return;
+                    match kind {
+                        MulticlassGradKind::Softmax => {
+                            let (max_score, argmax_k, sum_non_argmax, z) =
+                                multiclass_softmax_row_stats(row_scores);
+                            for (offset_k, s_opt) in slices.iter_mut().take(batch_k).enumerate() {
+                                let k = k_base + offset_k;
+                                let (raw_g, raw_h) = multiclass_class_grad_hess_from_stats(
+                                    row_scores[k],
+                                    k,
+                                    true_class,
+                                    max_score,
+                                    argmax_k,
+                                    sum_non_argmax,
+                                    z,
+                                );
+                                let Some(gh) = G::from_f64_checked(raw_g * w64, raw_h * w64) else {
+                                    first_err.fetch_min(row, Ordering::Relaxed);
+                                    return;
+                                };
+                                if let Some(dst) = s_opt.as_deref_mut() {
+                                    dst[local_r] = gh;
+                                }
+                            }
                         }
-                        if let Some(dst) = s_opt.as_deref_mut() {
-                            dst[local_r] = GradHess::new(g, h);
+                        MulticlassGradKind::Ova => {
+                            for (offset_k, s_opt) in slices.iter_mut().take(batch_k).enumerate() {
+                                let k = k_base + offset_k;
+                                let z = if k == true_class { 1.0 } else { 0.0 };
+                                let (raw_g, raw_h) = binary_logloss_grad_hess_f64(z, row_scores[k]);
+                                let Some(gh) = G::from_f64_checked(raw_g * w64, raw_h * w64) else {
+                                    first_err.fetch_min(row, Ordering::Relaxed);
+                                    return;
+                                };
+                                if let Some(dst) = s_opt.as_deref_mut() {
+                                    dst[local_r] = gh;
+                                }
+                            }
                         }
                     }
                 }
@@ -2805,7 +3661,8 @@ pub fn compute_multiclass_softmax_gradients(
         let err_row = first_err.load(Ordering::Relaxed);
         if err_row != usize::MAX {
             return Err(diagnose_multiclass_error(
-                CTX,
+                ctx,
+                targets_ctx,
                 scores,
                 targets,
                 weights,
@@ -2833,31 +3690,32 @@ pub fn compute_multiclass_softmax_gradients(
     Ok(())
 }
 
-/// Computes `MulticlassSoftmax` `(grad, hess)` for a single output class `output_idx < num_classes`
-/// into `out_gh[0..n_rows]` from row-major `scores[row * num_classes + k]` with zero heap allocations.
-pub fn compute_multiclass_softmax_gradients_for_class(
+#[allow(clippy::too_many_arguments)]
+fn compute_multiclass_gradients_for_class_impl<G: GradSample>(
+    kind: MulticlassGradKind,
     scores: &[f64],
-    targets: &[f32],
-    weights: Option<&[f32]>,
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
     num_classes: u32,
     output_idx: usize,
-    out_gh: &mut [GradHess],
+    out_gh: &mut [G],
     pool: &ThreadPool,
 ) -> Result<()> {
-    const CTX: &str = "compute_multiclass_softmax_gradients_for_class";
+    let ctx = kind.class_context();
+    let targets_ctx = kind.targets_context();
     validate_num_classes(num_classes)?;
     let k_total = num_classes as usize;
     if output_idx >= k_total {
         return Err(ArborError::InvalidData {
-            context: CTX,
+            context: ctx,
             reason: format!("output_idx ({output_idx}) out of range 0..{k_total}"),
         });
     }
-    let n = validate_non_empty_targets(CTX, targets)?;
-    check_slice_shape(CTX, scores.len(), n, k_total)?;
+    let n = validate_non_empty_targets(ctx, targets)?;
+    check_slice_shape(ctx, scores.len(), n, k_total)?;
     if out_gh.len() != n {
         return Err(ArborError::ShapeMismatch {
-            context: CTX,
+            context: ctx,
             expected: n,
             actual: out_gh.len(),
         });
@@ -2865,13 +3723,9 @@ pub fn compute_multiclass_softmax_gradients_for_class(
     validate_optional_weights_len(weights, n)?;
 
     let k_f64 = f64::from(num_classes);
-    let eval_row = |row: usize| -> Option<(GradHess, f64)> {
-        let y = targets[row];
-        if !y.is_finite() {
-            return None;
-        }
-        let y64 = f64::from(y);
-        if y64 < 0.0 || y64 >= k_f64 || y64.fract() != 0.0 {
+    let eval_row = |row: usize| -> Option<(G, f64)> {
+        let y64 = targets.at_f64(row);
+        if !y64.is_finite() || y64 < 0.0 || y64 >= k_f64 || y64.fract() != 0.0 {
             return None;
         }
         let true_class = y64 as usize;
@@ -2881,33 +3735,38 @@ pub fn compute_multiclass_softmax_gradients_for_class(
         }
         let w64 = match weights {
             Some(ws) => {
-                let w = ws[row];
+                let w = ws.at_f64(row);
                 if !w.is_finite() || w < 0.0 {
                     return None;
                 }
                 if w == 0.0 {
-                    return Some((GradHess::new(0.0, 0.0), 0.0));
+                    return Some((G::default(), 0.0));
                 }
-                f64::from(w)
+                w
             }
             None => 1.0,
         };
-        let (max_score, argmax_k, sum_non_argmax, z) = multiclass_softmax_row_stats(row_scores);
-        let (raw_g, raw_h) = multiclass_class_grad_hess_from_stats(
-            row_scores[output_idx],
-            output_idx,
-            true_class,
-            max_score,
-            argmax_k,
-            sum_non_argmax,
-            z,
-        );
-        let g = (raw_g * w64) as f32;
-        let h = (raw_h * w64) as f32;
-        if !g.is_finite() || !h.is_finite() {
-            return None;
-        }
-        Some((GradHess::new(g, h), w64))
+        let (raw_g, raw_h) = match kind {
+            MulticlassGradKind::Softmax => {
+                let (max_score, argmax_k, sum_non_argmax, z) =
+                    multiclass_softmax_row_stats(row_scores);
+                multiclass_class_grad_hess_from_stats(
+                    row_scores[output_idx],
+                    output_idx,
+                    true_class,
+                    max_score,
+                    argmax_k,
+                    sum_non_argmax,
+                    z,
+                )
+            }
+            MulticlassGradKind::Ova => {
+                let z = if output_idx == true_class { 1.0 } else { 0.0 };
+                binary_logloss_grad_hess_f64(z, row_scores[output_idx])
+            }
+        };
+        let gh = G::from_f64_checked(raw_g * w64, raw_h * w64)?;
+        Some((gh, w64))
     };
 
     let parts = if n < PARALLEL_MIN_ROWS || pool.num_threads() <= 1 {
@@ -2923,7 +3782,8 @@ pub fn compute_multiclass_softmax_gradients_for_class(
         for (row, dst) in out_gh.iter_mut().enumerate() {
             let Some((gh, w64)) = eval_row(row) else {
                 return Err(diagnose_multiclass_error(
-                    CTX,
+                    ctx,
+                    targets_ctx,
                     scores,
                     targets,
                     weights,
@@ -2943,7 +3803,7 @@ pub fn compute_multiclass_softmax_gradients_for_class(
         return Ok(());
     }
 
-    let slots: [GradChunkSlot<'_>; MAX_PARALLEL_SLOTS] =
+    let slots: [GradChunkSlot<'_, G>; MAX_PARALLEL_SLOTS] =
         [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_PARALLEL_SLOTS];
     let weight_sums: [CacheLineAligned<Mutex<f64>>; MAX_PARALLEL_SLOTS] =
         [const { CacheLineAligned::new(Mutex::new(0.0)) }; MAX_PARALLEL_SLOTS];
@@ -2987,7 +3847,8 @@ pub fn compute_multiclass_softmax_gradients_for_class(
     let err_row = first_err.load(Ordering::Relaxed);
     if err_row != usize::MAX {
         return Err(diagnose_multiclass_error(
-            CTX,
+            ctx,
+            targets_ctx,
             scores,
             targets,
             weights,
@@ -3010,13 +3871,149 @@ pub fn compute_multiclass_softmax_gradients_for_class(
     Ok(())
 }
 
-/// Per-thread reusable scratch arrays for zero-allocation `LambdaRank` query evaluation.
+/// Computes `MulticlassSoftmax` gradients into class-major `&mut [G]` (`GradHess` or
+/// `GradHessF64`) from `FloatSlice` (`f32` or `f64`) targets/weights with zero heap allocations.
+pub fn compute_multiclass_softmax_gradients_slice<G: GradSample>(
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    num_classes: u32,
+    out_gh: &mut [G],
+    pool: &ThreadPool,
+) -> Result<()> {
+    compute_multiclass_gradients_impl(
+        MulticlassGradKind::Softmax,
+        scores,
+        targets,
+        weights,
+        num_classes,
+        out_gh,
+        pool,
+    )
+}
+
+/// Computes cancellation-free `MulticlassSoftmax` gradients and Böhning `2 * p_k * q_k` Hessians
+/// across all `K = num_classes` outputs in class-major layout `out_gh[k * n_rows + row]` from
+/// row-major `scores[row * K + k]` with **zero heap allocations** and `1T == NT` `0`-ULP parity.
+pub fn compute_multiclass_softmax_gradients(
+    scores: &[f64],
+    targets: &[f32],
+    weights: Option<&[f32]>,
+    num_classes: u32,
+    out_gh: &mut [GradHess],
+    pool: &ThreadPool,
+) -> Result<()> {
+    compute_multiclass_softmax_gradients_slice(
+        scores,
+        FloatSlice::F32(targets),
+        weights.map(FloatSlice::F32),
+        num_classes,
+        out_gh,
+        pool,
+    )
+}
+
+/// Computes `MulticlassSoftmax` `(grad, hess)` for a single class `output_idx < num_classes`
+/// into `&mut [G]` (`GradHess` or `GradHessF64`) from `FloatSlice` targets/weights (`0` allocs).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_multiclass_softmax_gradients_for_class_slice<G: GradSample>(
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    num_classes: u32,
+    output_idx: usize,
+    out_gh: &mut [G],
+    pool: &ThreadPool,
+) -> Result<()> {
+    compute_multiclass_gradients_for_class_impl(
+        MulticlassGradKind::Softmax,
+        scores,
+        targets,
+        weights,
+        num_classes,
+        output_idx,
+        out_gh,
+        pool,
+    )
+}
+
+/// Computes `MulticlassSoftmax` `(grad, hess)` for a single output class `output_idx < num_classes`
+/// into `out_gh[0..n_rows]` from row-major `scores[row * num_classes + k]` with zero heap allocations.
+pub fn compute_multiclass_softmax_gradients_for_class(
+    scores: &[f64],
+    targets: &[f32],
+    weights: Option<&[f32]>,
+    num_classes: u32,
+    output_idx: usize,
+    out_gh: &mut [GradHess],
+    pool: &ThreadPool,
+) -> Result<()> {
+    compute_multiclass_softmax_gradients_for_class_slice(
+        scores,
+        FloatSlice::F32(targets),
+        weights.map(FloatSlice::F32),
+        num_classes,
+        output_idx,
+        out_gh,
+        pool,
+    )
+}
+
+/// Computes cancellation-free `MulticlassOva` independent binary log-loss gradients and Hessians
+/// across all `K = num_classes` outputs in class-major layout `out_gh[k * n_rows + row]` from
+/// row-major `scores[row * K + k]` with **zero heap allocations** and `0`-ULP parity with `K`
+/// independent `compute_binary_logloss_gradients_slice` calls.
+pub fn compute_multiclass_ova_gradients<G: GradSample>(
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    num_classes: u32,
+    out_gh: &mut [G],
+    pool: &ThreadPool,
+) -> Result<()> {
+    compute_multiclass_gradients_impl(
+        MulticlassGradKind::Ova,
+        scores,
+        targets,
+        weights,
+        num_classes,
+        out_gh,
+        pool,
+    )
+}
+
+/// Computes `MulticlassOva` `(grad, hess)` for a single class `output_idx < num_classes` into
+/// `out_gh[0..n_rows]` from row-major `scores[row * num_classes + k]` with zero heap allocations.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_multiclass_ova_gradients_for_class<G: GradSample>(
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    num_classes: u32,
+    output_idx: usize,
+    out_gh: &mut [G],
+    pool: &ThreadPool,
+) -> Result<()> {
+    compute_multiclass_gradients_for_class_impl(
+        MulticlassGradKind::Ova,
+        scores,
+        targets,
+        weights,
+        num_classes,
+        output_idx,
+        out_gh,
+        pool,
+    )
+}
+
+/// Per-thread reusable scratch arrays for zero-allocation `LambdaRank` and `XeNdcg` query evaluation.
 #[derive(Debug)]
 struct LambdaRankThreadScratch {
     order: Vec<u32>,
     discounts: Vec<f64>,
     g_acc: Vec<f64>,
     h_acc: Vec<f64>,
+    aux_acc: Vec<f64>,
 }
 
 impl LambdaRankThreadScratch {
@@ -3026,12 +4023,14 @@ impl LambdaRankThreadScratch {
             discounts: vec![0.0_f64; max_group_len],
             g_acc: vec![0.0_f64; max_group_len],
             h_acc: vec![0.0_f64; max_group_len],
+            aux_acc: vec![0.0_f64; max_group_len],
         }
     }
 }
 
 /// Pre-allocated per-thread scratch workspace enabling **zero heap allocations** inside
-/// [`compute_lambdarank_gradients_with_scratch`] and [`eval_lambdarank_ndcg_loss_with_scratch`]
+/// [`compute_lambdarank_gradients_with_scratch`], [`compute_xendcg_gradients_with_scratch`],
+/// [`eval_lambdarank_ndcg_loss_with_scratch`], and [`eval_ndcg_loss_with_scratch`]
 /// for arbitrary query sizes (no `10,000`-row cap).
 #[derive(Debug)]
 pub struct LambdaRankScratch {
@@ -3160,12 +4159,17 @@ impl LambdaRankScratch {
 /// Computes `(idcg@ndcg_cut, min_rel, max_rel)` for a query's validated targets in `O(m + 31)`
 /// with zero sorting and zero heap allocations.
 #[inline]
-fn lambdarank_query_idcg_and_range(query_targets: &[f32], ndcg_cut: usize) -> (f64, u32, u32) {
+fn lambdarank_query_idcg_and_range(
+    targets: FloatSlice<'_>,
+    start: usize,
+    m: usize,
+    ndcg_cut: usize,
+) -> (f64, u32, u32) {
     let mut counts = [0u32; (LAMBDARANK_MAX_RELEVANCE as usize) + 1];
     let mut min_rel = u32::MAX;
     let mut max_rel = 0u32;
-    for &y in query_targets {
-        let rel = y as u32;
+    for j in 0..m {
+        let rel = targets.at_f64(start + j) as u32;
         counts[rel as usize] += 1;
         if rel < min_rel {
             min_rel = rel;
@@ -3177,7 +4181,7 @@ fn lambdarank_query_idcg_and_range(query_targets: &[f32], ndcg_cut: usize) -> (f
     if max_rel == 0 {
         return (0.0, min_rel, max_rel);
     }
-    let limit = query_targets.len().min(ndcg_cut);
+    let limit = m.min(ndcg_cut);
     let mut idcg = 0.0_f64;
     let mut rank = 0usize;
     for rel in (1..=max_rel).rev() {
@@ -3198,49 +4202,54 @@ fn lambdarank_query_idcg_and_range(query_targets: &[f32], ndcg_cut: usize) -> (f
     (idcg, min_rel, max_rel)
 }
 
-/// Evaluates one validated query `[start .. start + m)` into `dst_gh[0..m]` using pre-allocated
-/// thread scratch, returning `Ok(query_weight_sum)` or `Err(global_bad_row_idx)`.
+/// Evaluates one validated `LambdaRank` query `[start .. start + m)` into `dst_gh[0..m]` using
+/// pre-allocated thread scratch, returning `Ok(query_weight_sum)` or `Err(global_bad_row_idx)`.
 #[allow(clippy::too_many_arguments)]
-fn compute_lambdarank_single_query(
+fn compute_lambdarank_single_query<G: GradSample>(
     start: usize,
     m: usize,
     scores: &[f64],
-    targets: &[f32],
-    weights: Option<&[f32]>,
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
     ndcg_cut: usize,
-    dst_gh: &mut [GradHess],
+    dst_gh: &mut [G],
     ts: &mut LambdaRankThreadScratch,
 ) -> core::result::Result<f64, usize> {
     let max_rel_f64 = f64::from(LAMBDARANK_MAX_RELEVANCE);
     let mut q_sum_w = 0.0_f64;
+    let mut w0_canon = 1.0_f64;
     for j in 0..m {
         let idx = start + j;
-        let y = targets[idx];
+        let y64 = targets.at_f64(idx);
         let s = scores[idx];
-        if !y.is_finite() || !s.is_finite() {
+        if !y64.is_finite() || !s.is_finite() {
             return Err(idx);
         }
-        let y64 = f64::from(y);
         if y64 < 0.0 || y64 > max_rel_f64 || y64.fract() != 0.0 {
             return Err(idx);
         }
         if let Some(ws) = weights {
-            let w = ws[idx];
-            if !w.is_finite() || w < 0.0 || (j > 0 && w != ws[start]) {
+            let w64 = ws.at_f64(idx);
+            if !w64.is_finite() || w64 < 0.0 {
                 return Err(idx);
             }
-            q_sum_w += f64::from(w);
+            let wc = canonicalize_f64(w64);
+            if j == 0 {
+                w0_canon = wc;
+            } else if wc != w0_canon {
+                return Err(idx);
+            }
+            q_sum_w += wc;
         } else {
             q_sum_w += 1.0;
         }
     }
 
-    let q_targets = &targets[start..start + m];
-    let (idcg, min_rel, max_rel) = lambdarank_query_idcg_and_range(q_targets, ndcg_cut);
+    let (idcg, min_rel, max_rel) = lambdarank_query_idcg_and_range(targets, start, m, ndcg_cut);
 
     // Degenerate / 1-row / all-equal / all-zero relevance group => exact (0.0, 0.0), zero NaNs!
     if m <= 1 || min_rel == max_rel || idcg <= 0.0 {
-        dst_gh.fill(GradHess::new(0.0, 0.0));
+        dst_gh.fill(G::default());
         return Ok(q_sum_w);
     }
 
@@ -3271,11 +4280,11 @@ fn compute_lambdarank_single_query(
     let outer_limit = m.min(ndcg_cut);
     for r_a in 0..outer_limit {
         let a = order[r_a] as usize;
-        let y_a = q_targets[a] as u32;
+        let y_a = targets.at_f64(start + a) as u32;
         let d_a = discounts[r_a];
         for r_b in (r_a + 1)..m {
             let b = order[r_b] as usize;
-            let y_b = q_targets[b] as u32;
+            let y_b = targets.at_f64(start + b) as u32;
             if y_a == y_b {
                 continue;
             }
@@ -3303,30 +4312,201 @@ fn compute_lambdarank_single_query(
     }
 
     for j in 0..m {
-        match weights {
-            Some(ws) => {
-                let w = ws[start + j];
-                if w == 0.0 {
-                    dst_gh[j] = GradHess::new(0.0, 0.0);
-                } else {
-                    let w64 = f64::from(w);
-                    let g = (g_acc[j] * w64) as f32;
-                    let h = (h_acc[j] * w64) as f32;
-                    if !g.is_finite() || !h.is_finite() {
-                        return Err(start + j);
-                    }
-                    dst_gh[j] = GradHess::new(g, h);
-                }
+        if weights.is_some() && w0_canon == 0.0 {
+            dst_gh[j] = G::default();
+        } else {
+            let w64 = if weights.is_some() { w0_canon } else { 1.0 };
+            let Some(gh) = G::from_f64_checked(g_acc[j] * w64, h_acc[j] * w64) else {
+                return Err(start + j);
+            };
+            dst_gh[j] = gh;
+        }
+    }
+
+    Ok(q_sum_w)
+}
+
+/// Evaluates one validated `XeNdcg` query `[start .. start + m)` into `dst_gh[0..m]` using the
+/// cancellation-free argmax-split 3rd-order Neumann operator (`I + T + T^2`) and stateless
+/// per-(iteration, query) PRNG (`0`-ULP `1T == NT`, zero heap allocations).
+#[allow(clippy::too_many_arguments)]
+fn compute_xendcg_single_query<G: GradSample>(
+    query_idx: u64,
+    start: usize,
+    m: usize,
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    seed: u64,
+    iter_idx: u64,
+    dst_gh: &mut [G],
+    ts: &mut LambdaRankThreadScratch,
+) -> core::result::Result<f64, usize> {
+    let max_rel_f64 = f64::from(LAMBDARANK_MAX_RELEVANCE);
+    let mut q_sum_w = 0.0_f64;
+    let mut w0_canon = 1.0_f64;
+    let mut min_rel = u32::MAX;
+    let mut max_rel = 0u32;
+    for j in 0..m {
+        let idx = start + j;
+        let y64 = targets.at_f64(idx);
+        let s = scores[idx];
+        if !y64.is_finite() || !s.is_finite() {
+            return Err(idx);
+        }
+        if y64 < 0.0 || y64 > max_rel_f64 || y64.fract() != 0.0 {
+            return Err(idx);
+        }
+        let rel = y64 as u32;
+        if rel < min_rel {
+            min_rel = rel;
+        }
+        if rel > max_rel {
+            max_rel = rel;
+        }
+        if let Some(ws) = weights {
+            let w64 = ws.at_f64(idx);
+            if !w64.is_finite() || w64 < 0.0 {
+                return Err(idx);
             }
-            None => {
-                let g = g_acc[j] as f32;
-                let h = h_acc[j] as f32;
-                if !g.is_finite() || !h.is_finite() {
-                    return Err(start + j);
-                }
-                dst_gh[j] = GradHess::new(g, h);
+            let wc = canonicalize_f64(w64);
+            if j == 0 {
+                w0_canon = wc;
+            } else if wc != w0_canon {
+                return Err(idx);
+            }
+            q_sum_w += wc;
+        } else {
+            q_sum_w += 1.0;
+        }
+    }
+
+    let w_q = if weights.is_some() { w0_canon } else { 1.0 };
+    if m <= 1 || min_rel == max_rel || w_q == 0.0 {
+        dst_gh.fill(G::default());
+        return Ok(q_sum_w);
+    }
+
+    let q_scores = &scores[start..start + m];
+    let mut s_max = f64::NEG_INFINITY;
+    let mut argmax_k = 0usize;
+    for (j, &s) in q_scores.iter().enumerate() {
+        if s > s_max {
+            s_max = s;
+            argmax_k = j;
+        }
+    }
+
+    let e_buf = &mut ts.discounts[..m];
+    let g_acc = &mut ts.g_acc[..m];
+    let t_cur = &mut ts.h_acc[..m];
+    let t_next = &mut ts.aux_acc[..m];
+
+    let mut s_other_e = 0.0_f64;
+    for j in 0..m {
+        if j == argmax_k {
+            e_buf[j] = 1.0;
+        } else {
+            let ej = (q_scores[j] - s_max).exp();
+            e_buf[j] = ej;
+            s_other_e += ej;
+        }
+    }
+    let z = 1.0 + s_other_e;
+
+    // Target distribution phi_tilde_j = 2^{y_j} - gamma_j with stateless query RNG.
+    let mut q_rng = xendcg_query_rng(seed, iter_idx, query_idx);
+    let mut s_phi = 0.0_f64;
+    for (j, slot) in t_cur.iter_mut().take(m).enumerate() {
+        let gamma = q_rng.next_f64();
+        let rel = targets.at_f64(start + j) as u32;
+        let phi_tilde = ((1u64 << rel) as f64) - gamma;
+        *slot = phi_tilde;
+        s_phi += phi_tilde;
+    }
+
+    // First-order gradient t^(1)_j = rho_j - phi_tilde_j / S_phi.
+    for j in 0..m {
+        let rho_j = if j == argmax_k { 1.0 / z } else { e_buf[j] / z };
+        let t1 = rho_j - t_cur[j] / s_phi;
+        t_cur[j] = t1;
+        g_acc[j] = t1;
+    }
+
+    // When `s_other_e` underflows into subnormal/zero range (`s_max - s_second > ~708.4`),
+    // re-shift the non-argmax tail softmax by `s_second = max_{j != argmax_k} q_scores[j]`
+    // so `w_tail_i = exp(s_i - s_second) / sum_{j != argmax_k} exp(s_j - s_second)` preserves
+    // `sum_{i != argmax_k} w_tail_i == 1`, zero-sum `<g, 1> == 0`, and full 53-bit precision
+    // with zero allocations and zero overhead on the normal path.
+    let tail_shift: Option<(f64, f64)> = if s_other_e < f64::MIN_POSITIVE {
+        let mut s_second = f64::NEG_INFINITY;
+        for (j, &s) in q_scores.iter().enumerate() {
+            if j != argmax_k && s > s_second {
+                s_second = s;
             }
         }
+        let mut s_second_sum = 0.0_f64;
+        for (j, &s) in q_scores.iter().enumerate() {
+            if j != argmax_k {
+                s_second_sum += (s - s_second).exp();
+            }
+        }
+        Some((s_second, s_second_sum))
+    } else {
+        None
+    };
+
+    // Argmax-split Neumann operator u = T(v) avoiding division by q_{k*} -> 0.
+    let apply_neumann = |v: &[f64], u: &mut [f64]| {
+        let mut s_other_v = 0.0_f64;
+        for j in 0..m {
+            if j != argmax_k {
+                let q_j = (z - e_buf[j]) / z;
+                s_other_v += v[j] / q_j;
+            }
+        }
+        let rho_star = 1.0 / z;
+        u[argmax_k] = rho_star * s_other_v;
+        let v_star = v[argmax_k];
+        for i in 0..m {
+            if i != argmax_k {
+                let e_i = e_buf[i];
+                let rho_i = e_i / z;
+                let q_i = (z - e_i) / z;
+                let w_tail_i = match tail_shift {
+                    Some((s_second, s_second_sum)) => (q_scores[i] - s_second).exp() / s_second_sum,
+                    None => e_i / s_other_e,
+                };
+                u[i] = v_star * w_tail_i + rho_i * (s_other_v - v[i] / q_i);
+            }
+        }
+    };
+
+    // t^(2) = T(t^(1))
+    apply_neumann(t_cur, t_next);
+    for j in 0..m {
+        g_acc[j] += t_next[j];
+    }
+
+    // t^(3) = T(t^(2))
+    apply_neumann(t_next, t_cur);
+    for j in 0..m {
+        g_acc[j] += t_cur[j];
+    }
+
+    for j in 0..m {
+        let (rho_j, q_j) = if j == argmax_k {
+            (1.0 / z, s_other_e / z)
+        } else {
+            let e_j = e_buf[j];
+            (e_j / z, (z - e_j) / z)
+        };
+        let raw_g = g_acc[j];
+        let raw_h = (rho_j * q_j).max(GLM_HESS_FLOOR);
+        let Some(gh) = G::from_f64_checked(raw_g * w_q, raw_h * w_q) else {
+            return Err(start + j);
+        };
+        dst_gh[j] = gh;
     }
 
     Ok(q_sum_w)
@@ -3335,26 +4515,25 @@ fn compute_lambdarank_single_query(
 fn diagnose_lambdarank_row_error(
     context: &'static str,
     scores: &[f64],
-    targets: &[f32],
-    weights: Option<&[f32]>,
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
     query_offsets: &[usize],
     idx: usize,
 ) -> ArborError {
     let max_rel_f64 = f64::from(LAMBDARANK_MAX_RELEVANCE);
-    let y = targets[idx];
-    if !y.is_finite() {
+    let y64 = targets.at_f64(idx);
+    if !y64.is_finite() {
         return ArborError::InvalidFloat {
             context: "targets",
             index: idx,
-            value: f64::from(y),
+            value: y64,
         };
     }
-    let y64 = f64::from(y);
     if y64 < 0.0 || y64 > max_rel_f64 || y64.fract() != 0.0 {
         return ArborError::InvalidData {
             context: "LambdaRank::targets",
             reason: format!(
-                "relevance target at index {idx} must be an integer in 0..={LAMBDARANK_MAX_RELEVANCE}, got {y}"
+                "relevance target at index {idx} must be an integer in 0..={LAMBDARANK_MAX_RELEVANCE}, got {y64}"
             ),
         };
     }
@@ -3367,24 +4546,25 @@ fn diagnose_lambdarank_row_error(
         };
     }
     if let Some(ws) = weights {
-        let w = ws[idx];
+        let w = ws.at_f64(idx);
         if !w.is_finite() || w < 0.0 {
             return ArborError::InvalidFloat {
                 context: "weights",
                 index: idx,
-                value: f64::from(w),
+                value: w,
             };
         }
         let q_pos = query_offsets.partition_point(|&off| off <= idx);
         if q_pos > 0 {
             let q_idx = q_pos - 1;
             let q_start = query_offsets[q_idx];
-            let w0 = ws[q_start];
-            if w != w0 {
+            let w0 = canonicalize_f64(ws.at_f64(q_start));
+            let wc = canonicalize_f64(w);
+            if wc != w0 {
                 return ArborError::InvalidData {
                     context: "LambdaRank::weights",
                     reason: format!(
-                        "query {q_idx} has non-uniform sample weights: row {idx} ({w}) != row {q_start} ({w0})"
+                        "query {q_idx} has non-uniform sample weights: row {idx} ({wc}) != row {q_start} ({w0})"
                     ),
                 };
             }
@@ -3397,36 +4577,43 @@ fn diagnose_lambdarank_row_error(
     }
 }
 
-/// Cache-line-aligned per-worker query range and disjoint output slice for `LambdaRank`.
-type LambdaRankChunkSlot<'a> = CacheLineAligned<Mutex<Option<(usize, usize, &'a mut [GradHess])>>>;
+/// Cache-line-aligned per-worker query range and disjoint output slice for ranking objectives.
+type RankingChunkSlot<'a, G> = CacheLineAligned<Mutex<Option<(usize, usize, &'a mut [G])>>>;
 
-/// Computes `LambdaRank` pairwise gradients and tight `2x` majorized diagonal Hessians using
-/// pre-allocated [`LambdaRankScratch`] with **zero heap allocations** and `1T == NT` `0`-ULP
-/// determinism.
 #[allow(clippy::too_many_arguments)]
-pub fn compute_lambdarank_gradients_with_scratch(
+fn parallel_ranking_gradients_with_scratch<G, F>(
+    context: &'static str,
     scores: &[f64],
-    targets: &[f32],
-    weights: Option<&[f32]>,
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
     groups: &[u32],
-    ndcg_truncation: u32,
-    out_gh: &mut [GradHess],
+    out_gh: &mut [G],
     scratch: &mut LambdaRankScratch,
     pool: &ThreadPool,
-) -> Result<()> {
-    const CTX: &str = "compute_lambdarank_gradients_with_scratch";
-    validate_ndcg_truncation(ndcg_truncation)?;
-    let n = validate_non_empty_targets(CTX, targets)?;
+    eval_query: F,
+) -> Result<()>
+where
+    G: GradSample,
+    F: Fn(
+            usize,
+            usize,
+            usize,
+            &mut [G],
+            &mut LambdaRankThreadScratch,
+        ) -> core::result::Result<f64, usize>
+        + Sync,
+{
+    let n = validate_non_empty_targets(context, targets)?;
     if scores.len() != n {
         return Err(ArborError::ShapeMismatch {
-            context: CTX,
+            context,
             expected: n,
             actual: scores.len(),
         });
     }
     if out_gh.len() != n {
         return Err(ArborError::ShapeMismatch {
-            context: CTX,
+            context,
             expected: n,
             actual: out_gh.len(),
         });
@@ -3435,8 +4622,6 @@ pub fn compute_lambdarank_gradients_with_scratch(
     let _max_group_len = scratch.populate_offsets(groups, n)?;
 
     let num_queries = groups.len();
-    let ndcg_cut = ndcg_truncation as usize;
-
     let parts = if num_queries < PARALLEL_MIN_QUERIES || pool.num_threads() <= 1 {
         1
     } else {
@@ -3460,21 +4645,11 @@ pub fn compute_lambdarank_gradients_with_scratch(
         for q in 0..num_queries {
             let start = scratch.query_offsets[q];
             let end = scratch.query_offsets[q + 1];
-            let m = end - start;
-            match compute_lambdarank_single_query(
-                start,
-                m,
-                scores,
-                targets,
-                weights,
-                ndcg_cut,
-                &mut out_gh[start..end],
-                &mut ts,
-            ) {
+            match eval_query(q, start, end - start, &mut out_gh[start..end], &mut ts) {
                 Ok(qw) => sum_w += qw,
                 Err(bad_idx) => {
                     return Err(diagnose_lambdarank_row_error(
-                        CTX,
+                        context,
                         scores,
                         targets,
                         weights,
@@ -3493,7 +4668,7 @@ pub fn compute_lambdarank_gradients_with_scratch(
         return Ok(());
     }
 
-    let chunk_slots: [LambdaRankChunkSlot<'_>; MAX_PARALLEL_SLOTS] =
+    let chunk_slots: [RankingChunkSlot<'_, G>; MAX_PARALLEL_SLOTS] =
         [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_PARALLEL_SLOTS];
     let weight_sums: [CacheLineAligned<Mutex<f64>>; MAX_PARALLEL_SLOTS] =
         [const { CacheLineAligned::new(Mutex::new(0.0)) }; MAX_PARALLEL_SLOTS];
@@ -3534,13 +4709,10 @@ pub fn compute_lambdarank_gradients_with_scratch(
                 let end = query_offsets[q + 1];
                 let local_start = start - base_row;
                 let local_end = end - base_row;
-                match compute_lambdarank_single_query(
+                match eval_query(
+                    q,
                     start,
                     end - start,
-                    scores,
-                    targets,
-                    weights,
-                    ndcg_cut,
                     &mut dst_chunk[local_start..local_end],
                     &mut ts,
                 ) {
@@ -3558,7 +4730,7 @@ pub fn compute_lambdarank_gradients_with_scratch(
     let err_idx = first_err.load(Ordering::Relaxed);
     if err_idx != usize::MAX {
         return Err(diagnose_lambdarank_row_error(
-            CTX,
+            context,
             scores,
             targets,
             weights,
@@ -3583,6 +4755,93 @@ pub fn compute_lambdarank_gradients_with_scratch(
     Ok(())
 }
 
+/// Computes `LambdaRank` pairwise gradients into `&mut [G]` (`GradHess` or `GradHessF64`) from
+/// `FloatSlice` (`f32` or `f64`) targets/weights using pre-allocated [`LambdaRankScratch`] with
+/// **zero heap allocations** and `1T == NT` `0`-ULP determinism.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_lambdarank_gradients_with_scratch_slice<G: GradSample>(
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    groups: &[u32],
+    ndcg_truncation: u32,
+    out_gh: &mut [G],
+    scratch: &mut LambdaRankScratch,
+    pool: &ThreadPool,
+) -> Result<()> {
+    validate_ndcg_truncation(ndcg_truncation)?;
+    let ndcg_cut = ndcg_truncation as usize;
+    parallel_ranking_gradients_with_scratch(
+        "compute_lambdarank_gradients_with_scratch",
+        scores,
+        targets,
+        weights,
+        groups,
+        out_gh,
+        scratch,
+        pool,
+        |_q, start, m, dst, ts| {
+            compute_lambdarank_single_query(start, m, scores, targets, weights, ndcg_cut, dst, ts)
+        },
+    )
+}
+
+/// Computes `LambdaRank` pairwise gradients and tight `2x` majorized diagonal Hessians using
+/// pre-allocated [`LambdaRankScratch`] with **zero heap allocations** and `1T == NT` `0`-ULP
+/// determinism.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_lambdarank_gradients_with_scratch(
+    scores: &[f64],
+    targets: &[f32],
+    weights: Option<&[f32]>,
+    groups: &[u32],
+    ndcg_truncation: u32,
+    out_gh: &mut [GradHess],
+    scratch: &mut LambdaRankScratch,
+    pool: &ThreadPool,
+) -> Result<()> {
+    compute_lambdarank_gradients_with_scratch_slice(
+        scores,
+        FloatSlice::F32(targets),
+        weights.map(FloatSlice::F32),
+        groups,
+        ndcg_truncation,
+        out_gh,
+        scratch,
+        pool,
+    )
+}
+
+/// Convenience allocating wrapper around [`compute_lambdarank_gradients_with_scratch_slice`].
+pub fn compute_lambdarank_gradients_slice<G: GradSample>(
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    groups: &[u32],
+    ndcg_truncation: u32,
+    out_gh: &mut [G],
+    pool: &ThreadPool,
+) -> Result<()> {
+    validate_ndcg_truncation(ndcg_truncation)?;
+    let n = validate_non_empty_targets("compute_lambdarank_gradients", targets)?;
+    let max_group_len = validate_lambdarank_targets_and_groups_slice(targets, groups, n)?;
+    let mut scratch = LambdaRankScratch::try_new(
+        max_group_len,
+        groups.len(),
+        pool.num_threads().clamp(1, MAX_PARALLEL_SLOTS),
+    )?;
+    compute_lambdarank_gradients_with_scratch_slice(
+        scores,
+        targets,
+        weights,
+        groups,
+        ndcg_truncation,
+        out_gh,
+        &mut scratch,
+        pool,
+    )
+}
+
 /// Convenience allocating wrapper around [`compute_lambdarank_gradients_with_scratch`].
 pub fn compute_lambdarank_gradients(
     scores: &[f64],
@@ -3593,22 +4852,97 @@ pub fn compute_lambdarank_gradients(
     out_gh: &mut [GradHess],
     pool: &ThreadPool,
 ) -> Result<()> {
-    validate_ndcg_truncation(ndcg_truncation)?;
-    let n = validate_non_empty_targets("compute_lambdarank_gradients", targets)?;
-    let max_group_len = validate_lambdarank_targets_and_groups(targets, groups, n)?;
+    compute_lambdarank_gradients_slice(
+        scores,
+        FloatSlice::F32(targets),
+        weights.map(FloatSlice::F32),
+        groups,
+        ndcg_truncation,
+        out_gh,
+        pool,
+    )
+}
+
+/// Computes `XeNdcg` listwise gradients and Hessians into `&mut [G]` (`GradHess` or `GradHessF64`)
+/// using pre-allocated [`LambdaRankScratch`] with **zero heap allocations**, argmax-split
+/// 3rd-order Neumann operator (`NaN`-free under extreme saturation), and `0`-ULP `1T == NT`
+/// determinism via [`xendcg_query_rng`].
+#[allow(clippy::too_many_arguments)]
+pub fn compute_xendcg_gradients_with_scratch<G: GradSample>(
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    groups: &[u32],
+    seed: u64,
+    iter_idx: u64,
+    out_gh: &mut [G],
+    scratch: &mut LambdaRankScratch,
+    pool: &ThreadPool,
+) -> Result<()> {
+    parallel_ranking_gradients_with_scratch(
+        "compute_xendcg_gradients_with_scratch",
+        scores,
+        targets,
+        weights,
+        groups,
+        out_gh,
+        scratch,
+        pool,
+        |q, start, m, dst, ts| {
+            compute_xendcg_single_query(
+                q as u64, start, m, scores, targets, weights, seed, iter_idx, dst, ts,
+            )
+        },
+    )
+}
+
+/// Convenience allocating wrapper around [`compute_xendcg_gradients_with_scratch`].
+#[allow(clippy::too_many_arguments)]
+pub fn compute_xendcg_gradients<G: GradSample>(
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    groups: &[u32],
+    seed: u64,
+    iter_idx: u64,
+    out_gh: &mut [G],
+    pool: &ThreadPool,
+) -> Result<()> {
+    let n = validate_non_empty_targets("compute_xendcg_gradients", targets)?;
+    let max_group_len = validate_lambdarank_targets_and_groups_slice(targets, groups, n)?;
     let mut scratch = LambdaRankScratch::try_new(
         max_group_len,
         groups.len(),
         pool.num_threads().clamp(1, MAX_PARALLEL_SLOTS),
     )?;
-    compute_lambdarank_gradients_with_scratch(
+    compute_xendcg_gradients_with_scratch(
         scores,
         targets,
         weights,
         groups,
-        ndcg_truncation,
+        seed,
+        iter_idx,
         out_gh,
         &mut scratch,
+        pool,
+    )
+}
+
+/// Evaluates weighted mean squared error from `FloatSlice` (`f32` or `f64`) targets/weights
+/// (`1T == NT` bit-identical).
+pub fn eval_l2_mse_slice(
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    determinism: &DeterminismConfig,
+    pool: &ThreadPool,
+) -> Result<f64> {
+    eval_scalar_loss_wave(
+        GradObjective::L2,
+        scores,
+        targets,
+        weights,
+        determinism,
         pool,
     )
 }
@@ -3622,8 +4956,26 @@ pub fn eval_l2_mse(
     determinism: &DeterminismConfig,
     pool: &ThreadPool,
 ) -> Result<f64> {
+    eval_l2_mse_slice(
+        scores,
+        FloatSlice::F32(targets),
+        weights.map(FloatSlice::F32),
+        determinism,
+        pool,
+    )
+}
+
+/// Evaluates weighted mean absolute error from `FloatSlice` (`f32` or `f64`) targets/weights
+/// (`1T == NT` bit-identical).
+pub fn eval_l1_mae_slice(
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    determinism: &DeterminismConfig,
+    pool: &ThreadPool,
+) -> Result<f64> {
     eval_scalar_loss_wave(
-        GradObjective::L2,
+        GradObjective::L1,
         scores,
         targets,
         weights,
@@ -3641,8 +4993,47 @@ pub fn eval_l1_mae(
     determinism: &DeterminismConfig,
     pool: &ThreadPool,
 ) -> Result<f64> {
+    eval_l1_mae_slice(
+        scores,
+        FloatSlice::F32(targets),
+        weights.map(FloatSlice::F32),
+        determinism,
+        pool,
+    )
+}
+
+/// Evaluates weighted MAPE loss `sum(w_i * |f_i - y_i| / max(1.0, |y_i|)) / sum(w_i)` using
+/// fixed-block deterministic reduction (`1T == NT` `0`-ULP bit-identical).
+pub fn eval_mape_loss(
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    determinism: &DeterminismConfig,
+    pool: &ThreadPool,
+) -> Result<f64> {
     eval_scalar_loss_wave(
-        GradObjective::L1,
+        GradObjective::Mape,
+        scores,
+        targets,
+        weights,
+        determinism,
+        pool,
+    )
+}
+
+/// Evaluates weighted Huber loss from `FloatSlice` (`f32` or `f64`) targets/weights
+/// (`1T == NT` bit-identical).
+pub fn eval_huber_loss_slice(
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    delta: f64,
+    determinism: &DeterminismConfig,
+    pool: &ThreadPool,
+) -> Result<f64> {
+    validate_huber_delta(delta)?;
+    eval_scalar_loss_wave(
+        GradObjective::Huber { delta },
         scores,
         targets,
         weights,
@@ -3661,9 +5052,29 @@ pub fn eval_huber_loss(
     determinism: &DeterminismConfig,
     pool: &ThreadPool,
 ) -> Result<f64> {
-    validate_huber_delta(delta)?;
+    eval_huber_loss_slice(
+        scores,
+        FloatSlice::F32(targets),
+        weights.map(FloatSlice::F32),
+        delta,
+        determinism,
+        pool,
+    )
+}
+
+/// Evaluates weighted quantile (pinball) loss from `FloatSlice` (`f32` or `f64`) targets/weights
+/// (`1T == NT` bit-identical).
+pub fn eval_quantile_loss_slice(
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    alpha: f64,
+    determinism: &DeterminismConfig,
+    pool: &ThreadPool,
+) -> Result<f64> {
+    validate_quantile_alpha(alpha)?;
     eval_scalar_loss_wave(
-        GradObjective::Huber { delta },
+        GradObjective::Quantile { alpha },
         scores,
         targets,
         weights,
@@ -3682,9 +5093,27 @@ pub fn eval_quantile_loss(
     determinism: &DeterminismConfig,
     pool: &ThreadPool,
 ) -> Result<f64> {
-    validate_quantile_alpha(alpha)?;
+    eval_quantile_loss_slice(
+        scores,
+        FloatSlice::F32(targets),
+        weights.map(FloatSlice::F32),
+        alpha,
+        determinism,
+        pool,
+    )
+}
+
+/// Evaluates weighted clamped log-link Poisson negative log-likelihood from `FloatSlice`
+/// (`f32` or `f64`) targets/weights (`1T == NT` bit-identical).
+pub fn eval_poisson_loss_slice(
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    determinism: &DeterminismConfig,
+    pool: &ThreadPool,
+) -> Result<f64> {
     eval_scalar_loss_wave(
-        GradObjective::Quantile { alpha },
+        GradObjective::Poisson,
         scores,
         targets,
         weights,
@@ -3702,8 +5131,28 @@ pub fn eval_poisson_loss(
     determinism: &DeterminismConfig,
     pool: &ThreadPool,
 ) -> Result<f64> {
+    eval_poisson_loss_slice(
+        scores,
+        FloatSlice::F32(targets),
+        weights.map(FloatSlice::F32),
+        determinism,
+        pool,
+    )
+}
+
+/// Evaluates weighted clamped log-link Tweedie negative log-likelihood from `FloatSlice`
+/// (`f32` or `f64`) targets/weights (`1T == NT` bit-identical).
+pub fn eval_tweedie_loss_slice(
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    variance_power: f64,
+    determinism: &DeterminismConfig,
+    pool: &ThreadPool,
+) -> Result<f64> {
+    validate_tweedie_power(variance_power)?;
     eval_scalar_loss_wave(
-        GradObjective::Poisson,
+        GradObjective::Tweedie { variance_power },
         scores,
         targets,
         weights,
@@ -3722,10 +5171,28 @@ pub fn eval_tweedie_loss(
     determinism: &DeterminismConfig,
     pool: &ThreadPool,
 ) -> Result<f64> {
-    validate_tweedie_power(variance_power)?;
-    eval_scalar_loss_wave(
-        GradObjective::Tweedie { variance_power },
+    eval_tweedie_loss_slice(
         scores,
+        FloatSlice::F32(targets),
+        weights.map(FloatSlice::F32),
+        variance_power,
+        determinism,
+        pool,
+    )
+}
+
+/// Evaluates weighted binary cross-entropy loss from raw margins and `FloatSlice` (`f32` or `f64`)
+/// targets/weights (`1T == NT` bit-identical).
+pub fn eval_binary_logloss_raw_slice(
+    raw_scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    determinism: &DeterminismConfig,
+    pool: &ThreadPool,
+) -> Result<f64> {
+    eval_scalar_loss_wave(
+        GradObjective::BinaryLogLoss,
+        raw_scores,
         targets,
         weights,
         determinism,
@@ -3742,13 +5209,123 @@ pub fn eval_binary_logloss_raw(
     determinism: &DeterminismConfig,
     pool: &ThreadPool,
 ) -> Result<f64> {
-    eval_scalar_loss_wave(
-        GradObjective::BinaryLogLoss,
+    eval_binary_logloss_raw_slice(
+        raw_scores,
+        FloatSlice::F32(targets),
+        weights.map(FloatSlice::F32),
+        determinism,
+        pool,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_multiclass_loss_impl<F>(
+    context: &'static str,
+    targets_context: &'static str,
+    raw_scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    num_classes: u32,
+    determinism: &DeterminismConfig,
+    pool: &ThreadPool,
+    sample_loss: F,
+) -> Result<f64>
+where
+    F: Fn(&[f64], usize) -> f64 + Sync,
+{
+    determinism.validate()?;
+    validate_num_classes(num_classes)?;
+    let n = validate_non_empty_targets(context, targets)?;
+    let k_total = num_classes as usize;
+    let k_f64 = f64::from(num_classes);
+    check_slice_shape(context, raw_scores.len(), n, k_total)?;
+    validate_optional_weights_len(weights, n)?;
+
+    let (sum_loss, sum_w, _) = wave_reduce_3(
+        n,
+        determinism.deterministic_row_block_size,
+        pool,
+        |start, end| {
+            let mut b_loss = 0.0_f64;
+            let mut b_w = 0.0_f64;
+            for row in start..end {
+                let y64 = targets.at_f64(row);
+                if !y64.is_finite() || y64 < 0.0 || y64 >= k_f64 || y64.fract() != 0.0 {
+                    return Err(row);
+                }
+                let true_class = y64 as usize;
+                let row_scores = &raw_scores[row * k_total..(row + 1) * k_total];
+                if row_scores.iter().any(|&s| !s.is_finite()) {
+                    return Err(row);
+                }
+                match weights {
+                    Some(ws) => {
+                        let w64 = ws.at_f64(row);
+                        if !w64.is_finite() || w64 < 0.0 {
+                            return Err(row);
+                        }
+                        if w64 > 0.0 {
+                            b_loss += w64 * sample_loss(row_scores, true_class);
+                            b_w += w64;
+                        }
+                    }
+                    None => {
+                        b_loss += sample_loss(row_scores, true_class);
+                        b_w += 1.0;
+                    }
+                }
+            }
+            Ok((b_loss, b_w, 0.0))
+        },
+        |bad_row| {
+            diagnose_multiclass_error(
+                context,
+                targets_context,
+                raw_scores,
+                targets,
+                weights,
+                num_classes,
+                bad_row,
+            )
+        },
+    )?;
+
+    if !sum_w.is_finite() || sum_w <= 0.0 {
+        return Err(ArborError::InvalidData {
+            context: "weights",
+            reason: format!("total sample weight must be finite and > 0.0, got {sum_w}"),
+        });
+    }
+    let loss = sum_loss / sum_w;
+    if !loss.is_finite() {
+        return Err(ArborError::InvalidData {
+            context,
+            reason: format!("computed multiclass loss is non-finite: {loss}"),
+        });
+    }
+    Ok(loss)
+}
+
+/// Evaluates weighted cancellation-free multiclass softmax cross-entropy loss from `FloatSlice`
+/// (`f32` or `f64`) targets/weights (`1T == NT` `0`-ULP bit-identical, zero heap allocations).
+pub fn eval_multiclass_softmax_loss_slice(
+    raw_scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    num_classes: u32,
+    determinism: &DeterminismConfig,
+    pool: &ThreadPool,
+) -> Result<f64> {
+    eval_multiclass_loss_impl(
+        "eval_multiclass_softmax_loss",
+        "MulticlassSoftmax::targets",
         raw_scores,
         targets,
         weights,
+        num_classes,
         determinism,
         pool,
+        multiclass_softmax_loss_sample,
     )
 }
 
@@ -3763,95 +5340,66 @@ pub fn eval_multiclass_softmax_loss(
     determinism: &DeterminismConfig,
     pool: &ThreadPool,
 ) -> Result<f64> {
-    const CTX: &str = "eval_multiclass_softmax_loss";
-    determinism.validate()?;
-    validate_num_classes(num_classes)?;
-    let n = validate_non_empty_targets(CTX, targets)?;
-    let k_total = num_classes as usize;
-    let k_f64 = f64::from(num_classes);
-    check_slice_shape(CTX, raw_scores.len(), n, k_total)?;
-    validate_optional_weights_len(weights, n)?;
-
-    let (sum_loss, sum_w, _) = wave_reduce_3(
-        n,
-        determinism.deterministic_row_block_size,
+    eval_multiclass_softmax_loss_slice(
+        raw_scores,
+        FloatSlice::F32(targets),
+        weights.map(FloatSlice::F32),
+        num_classes,
+        determinism,
         pool,
-        |start, end| {
-            let mut b_loss = 0.0_f64;
-            let mut b_w = 0.0_f64;
-            for row in start..end {
-                let y = targets[row];
-                if !y.is_finite() {
-                    return Err(row);
-                }
-                let y64 = f64::from(y);
-                if y64 < 0.0 || y64 >= k_f64 || y64.fract() != 0.0 {
-                    return Err(row);
-                }
-                let true_class = y64 as usize;
-                let row_scores = &raw_scores[row * k_total..(row + 1) * k_total];
-                if row_scores.iter().any(|&s| !s.is_finite()) {
-                    return Err(row);
-                }
-                match weights {
-                    Some(ws) => {
-                        let w = ws[row];
-                        if !w.is_finite() || w < 0.0 {
-                            return Err(row);
-                        }
-                        let w64 = f64::from(w);
-                        if w64 > 0.0 {
-                            b_loss += w64 * multiclass_softmax_loss_sample(row_scores, true_class);
-                            b_w += w64;
-                        }
-                    }
-                    None => {
-                        b_loss += multiclass_softmax_loss_sample(row_scores, true_class);
-                        b_w += 1.0;
-                    }
-                }
-            }
-            Ok((b_loss, b_w, 0.0))
-        },
-        |bad_row| {
-            diagnose_multiclass_error(CTX, raw_scores, targets, weights, num_classes, bad_row)
-        },
-    )?;
-
-    if !sum_w.is_finite() || sum_w <= 0.0 {
-        return Err(ArborError::InvalidData {
-            context: "weights",
-            reason: format!("total sample weight must be finite and > 0.0, got {sum_w}"),
-        });
-    }
-    let loss = sum_loss / sum_w;
-    if !loss.is_finite() {
-        return Err(ArborError::InvalidData {
-            context: CTX,
-            reason: format!("computed multiclass softmax loss is non-finite: {loss}"),
-        });
-    }
-    Ok(loss)
+    )
 }
 
-/// Evaluates `1.0 - weighted_mean_NDCG@ndcg_truncation` in `[0.0, 1.0]` using pre-allocated
-/// [`LambdaRankScratch`] with **zero heap allocations** and `1T == NT` `0`-ULP bit-identity.
+/// Evaluates weighted cancellation-free multiclass one-vs-all cross-entropy loss from row-major
+/// raw margins `scores[row * num_classes + k]` and `FloatSlice` (`f32` or `f64`) targets/weights
+/// (`1T == NT` `0`-ULP bit-identical, zero heap allocations).
+pub fn eval_multiclass_ova_loss(
+    raw_scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    num_classes: u32,
+    determinism: &DeterminismConfig,
+    pool: &ThreadPool,
+) -> Result<f64> {
+    eval_multiclass_loss_impl(
+        "eval_multiclass_ova_loss",
+        "MulticlassOva::targets",
+        raw_scores,
+        targets,
+        weights,
+        num_classes,
+        determinism,
+        pool,
+        multiclass_ova_loss_sample,
+    )
+}
+
+/// Evaluates `1.0 - weighted_mean_NDCG` in `[0.0, 1.0]` with optional truncation cutoff
+/// (`None` => full-group NDCG, `Some(k >= 1)` => NDCG@k) from `FloatSlice` (`f32` or `f64`)
+/// targets/weights using pre-allocated [`LambdaRankScratch`] with **zero heap allocations**
+/// and `1T == NT` `0`-ULP bit-identity.
 ///
 /// Queries with `max(y_i) == 0` (no relevant documents) carry canonical `NDCG = 1.0`.
 #[allow(clippy::too_many_arguments)]
-pub fn eval_lambdarank_ndcg_loss_with_scratch(
+pub fn eval_ndcg_loss_with_scratch(
     scores: &[f64],
-    targets: &[f32],
-    weights: Option<&[f32]>,
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
     groups: &[u32],
-    ndcg_truncation: u32,
+    ndcg_truncation: Option<u32>,
     determinism: &DeterminismConfig,
     scratch: &mut LambdaRankScratch,
     pool: &ThreadPool,
 ) -> Result<f64> {
-    const CTX: &str = "eval_lambdarank_ndcg_loss_with_scratch";
+    const CTX: &str = "eval_ndcg_loss_with_scratch";
     determinism.validate()?;
-    validate_ndcg_truncation(ndcg_truncation)?;
+    let ndcg_cut = match ndcg_truncation {
+        Some(k) => {
+            validate_ndcg_truncation(k)?;
+            k as usize
+        }
+        None => usize::MAX,
+    };
     let n = validate_non_empty_targets(CTX, targets)?;
     if scores.len() != n {
         return Err(ArborError::ShapeMismatch {
@@ -3864,7 +5412,6 @@ pub fn eval_lambdarank_ndcg_loss_with_scratch(
     let _max_group_len = scratch.populate_offsets(groups, n)?;
 
     let num_queries = groups.len();
-    let ndcg_cut = ndcg_truncation as usize;
     let q_block_size = determinism.deterministic_row_block_size;
     let num_blocks = num_queries.div_ceil(q_block_size);
     let wave_width = pool
@@ -3884,29 +5431,35 @@ pub fn eval_lambdarank_ndcg_loss_with_scratch(
             let start = query_offsets[q];
             let end = query_offsets[q + 1];
             let m = end - start;
-            for idx in start..end {
-                let y = targets[idx];
-                let s = scores[idx];
-                if !y.is_finite() || !s.is_finite() {
+            let mut w0_canon = 1.0_f64;
+            for (offset, &s) in scores[start..end].iter().enumerate() {
+                let idx = start + offset;
+                let y64 = targets.at_f64(idx);
+                if !y64.is_finite() || !s.is_finite() {
                     return Err(idx);
                 }
-                let y64 = f64::from(y);
                 if y64 < 0.0 || y64 > max_rel_f64 || y64.fract() != 0.0 {
                     return Err(idx);
                 }
                 if let Some(ws) = weights {
-                    let w = ws[idx];
-                    if !w.is_finite() || w < 0.0 || (idx > start && w != ws[start]) {
+                    let w64 = ws.at_f64(idx);
+                    if !w64.is_finite() || w64 < 0.0 {
+                        return Err(idx);
+                    }
+                    let wc = canonicalize_f64(w64);
+                    if idx == start {
+                        w0_canon = wc;
+                    } else if wc != w0_canon {
                         return Err(idx);
                     }
                 }
             }
-            let w_q = weights.map_or(1.0, |ws| f64::from(ws[start]));
+            let w_q = if weights.is_some() { w0_canon } else { 1.0 };
             if w_q == 0.0 {
                 continue;
             }
-            let q_targets = &targets[start..end];
-            let (idcg, _min_rel, max_rel) = lambdarank_query_idcg_and_range(q_targets, ndcg_cut);
+            let (idcg, _min_rel, max_rel) =
+                lambdarank_query_idcg_and_range(targets, start, m, ndcg_cut);
             let ndcg = if max_rel == 0 || idcg <= 0.0 {
                 1.0
             } else {
@@ -3923,7 +5476,7 @@ pub fn eval_lambdarank_ndcg_loss_with_scratch(
                 let limit = m.min(ndcg_cut);
                 let mut dcg = 0.0_f64;
                 for (r, &local_idx) in order.iter().take(limit).enumerate() {
-                    let rel = q_targets[local_idx as usize] as u32;
+                    let rel = targets.at_f64(start + local_idx as usize) as u32;
                     if rel > 0 {
                         dcg += lambdarank_gain_f64(rel) * lambdarank_discount_f64(r);
                     }
@@ -4026,10 +5579,70 @@ pub fn eval_lambdarank_ndcg_loss_with_scratch(
     if !loss.is_finite() {
         return Err(ArborError::InvalidData {
             context: CTX,
-            reason: format!("computed LambdaRank loss is non-finite: {loss}"),
+            reason: format!("computed NDCG loss is non-finite: {loss}"),
         });
     }
     Ok(loss)
+}
+
+/// Convenience allocating wrapper around [`eval_ndcg_loss_with_scratch`].
+pub fn eval_ndcg_loss(
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    groups: &[u32],
+    ndcg_truncation: Option<u32>,
+    determinism: &DeterminismConfig,
+    pool: &ThreadPool,
+) -> Result<f64> {
+    determinism.validate()?;
+    if let Some(k) = ndcg_truncation {
+        validate_ndcg_truncation(k)?;
+    }
+    let n = validate_non_empty_targets("eval_ndcg_loss", targets)?;
+    let max_group_len = validate_lambdarank_targets_and_groups_slice(targets, groups, n)?;
+    let mut scratch = LambdaRankScratch::try_new(
+        max_group_len,
+        groups.len(),
+        pool.num_threads().clamp(1, MAX_PARALLEL_SLOTS),
+    )?;
+    eval_ndcg_loss_with_scratch(
+        scores,
+        targets,
+        weights,
+        groups,
+        ndcg_truncation,
+        determinism,
+        &mut scratch,
+        pool,
+    )
+}
+
+/// Evaluates `1.0 - weighted_mean_NDCG@ndcg_truncation` in `[0.0, 1.0]` using pre-allocated
+/// [`LambdaRankScratch`] with **zero heap allocations** and `1T == NT` `0`-ULP bit-identity.
+///
+/// Queries with `max(y_i) == 0` (no relevant documents) carry canonical `NDCG = 1.0`.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_lambdarank_ndcg_loss_with_scratch(
+    scores: &[f64],
+    targets: &[f32],
+    weights: Option<&[f32]>,
+    groups: &[u32],
+    ndcg_truncation: u32,
+    determinism: &DeterminismConfig,
+    scratch: &mut LambdaRankScratch,
+    pool: &ThreadPool,
+) -> Result<f64> {
+    eval_ndcg_loss_with_scratch(
+        scores,
+        FloatSlice::F32(targets),
+        weights.map(FloatSlice::F32),
+        groups,
+        Some(ndcg_truncation),
+        determinism,
+        scratch,
+        pool,
+    )
 }
 
 /// Convenience allocating wrapper around [`eval_lambdarank_ndcg_loss_with_scratch`].
@@ -4042,23 +5655,13 @@ pub fn eval_lambdarank_ndcg_loss(
     determinism: &DeterminismConfig,
     pool: &ThreadPool,
 ) -> Result<f64> {
-    determinism.validate()?;
-    validate_ndcg_truncation(ndcg_truncation)?;
-    let n = validate_non_empty_targets("eval_lambdarank_ndcg_loss", targets)?;
-    let max_group_len = validate_lambdarank_targets_and_groups(targets, groups, n)?;
-    let mut scratch = LambdaRankScratch::try_new(
-        max_group_len,
-        groups.len(),
-        pool.num_threads().clamp(1, MAX_PARALLEL_SLOTS),
-    )?;
-    eval_lambdarank_ndcg_loss_with_scratch(
+    eval_ndcg_loss(
         scores,
-        targets,
-        weights,
+        FloatSlice::F32(targets),
+        weights.map(FloatSlice::F32),
         groups,
-        ndcg_truncation,
+        Some(ndcg_truncation),
         determinism,
-        &mut scratch,
         pool,
     )
 }
@@ -5588,7 +7191,8 @@ mod tests {
             for &g in &groups {
                 let m = g as usize;
                 let qt = &targets[offset..offset + m];
-                let (idcg, _, _) = lambdarank_query_idcg_and_range(qt, ndcg_cut);
+                let (idcg, _, _) =
+                    lambdarank_query_idcg_and_range(FloatSlice::F32(qt), 0, m, ndcg_cut);
                 let inv_idcg = 1.0 / idcg;
                 let mut order: Vec<usize> = (0..m).collect();
                 // Permutation fixed at base `scores`!
@@ -5971,7 +7575,8 @@ mod tests {
         // Finite-difference exactness against the truncated pair potential
         // Phi(s) = sum_{r_a < K, r_b > r_a, y differ} dNDCG * ln(1 + exp(-(s_h - s_l))).
         let m = scores.len();
-        let (idcg, _, _) = lambdarank_query_idcg_and_range(&targets, k as usize);
+        let (idcg, _, _) =
+            lambdarank_query_idcg_and_range(FloatSlice::F32(&targets), 0, m, k as usize);
         let inv_idcg = 1.0 / idcg;
         let potential = |s: &[f64]| -> f64 {
             let mut total = 0.0_f64;
@@ -6026,5 +7631,753 @@ mod tests {
                 0.5 * f64::from(gh_k[i].hess)
             );
         }
+    }
+
+    #[test]
+    fn issue4_offset_1e13_micro_1e_50_and_macro_weights_f64_kernels() {
+        use crate::types::GradHessF64;
+
+        let pool1 = ThreadPool::new(1).unwrap();
+        let pool4 = ThreadPool::new(4).unwrap();
+        let det = DeterminismConfig::new().with_deterministic(true);
+
+        // 1. +1e13 offset invariance across N = 4096 (2 full 2048-row blocks, 64 under Miri).
+        #[cfg(not(miri))]
+        let n_off = 4096usize;
+        #[cfg(miri)]
+        let n_off = 64usize;
+
+        let mut rng = Xoshiro256PlusPlus::from_seed(0x413);
+        let y_base: Vec<f64> = (0..n_off).map(|_| rng.next_f64() * 2.0 - 1.0).collect();
+        let y_shift: Vec<f64> = y_base.iter().map(|&y| 1e13_f64 + y).collect();
+        let ulp_1e13 = 1e13_f64.next_up() - 1e13_f64;
+
+        let l2_b1 = l2_init_score_slice(FloatSlice::F64(&y_base), None, &det, &pool1).unwrap();
+        let l2_s1 = l2_init_score_slice(FloatSlice::F64(&y_shift), None, &det, &pool1).unwrap();
+        let l2_s4 = l2_init_score_slice(FloatSlice::F64(&y_shift), None, &det, &pool4).unwrap();
+        assert_eq!(l2_s1.to_bits(), l2_s4.to_bits());
+        assert!(((l2_s1 - 1e13_f64) - l2_b1).abs() <= 4.0 * ulp_1e13);
+
+        let hub_b =
+            huber_init_score_slice(FloatSlice::F64(&y_base), None, 0.5, &det, &pool1).unwrap();
+        let hub_s1 =
+            huber_init_score_slice(FloatSlice::F64(&y_shift), None, 0.5, &det, &pool1).unwrap();
+        let hub_s4 =
+            huber_init_score_slice(FloatSlice::F64(&y_shift), None, 0.5, &det, &pool4).unwrap();
+        assert_eq!(hub_s1.to_bits(), hub_s4.to_bits());
+        assert!(((hub_s1 - 1e13_f64) - hub_b).abs() <= 4.0 * ulp_1e13);
+
+        let l1_b = l1_init_score_slice(FloatSlice::F64(&y_base), None, &det, &pool1).unwrap();
+        let l1_s = l1_init_score_slice(FloatSlice::F64(&y_shift), None, &det, &pool1).unwrap();
+        assert!(((l1_s - 1e13_f64) - l1_b).abs() <= 4.0 * ulp_1e13);
+
+        let q_b =
+            quantile_init_score_slice(FloatSlice::F64(&y_base), None, 0.75, &det, &pool1).unwrap();
+        let q_s =
+            quantile_init_score_slice(FloatSlice::F64(&y_shift), None, 0.75, &det, &pool1).unwrap();
+        assert!(((q_s - 1e13_f64) - q_b).abs() <= 4.0 * ulp_1e13);
+
+        // 2. 1e-50 micro-scale equivariance (below f32::MIN_POSITIVE) including Huber bracket_tol fix!
+        let s = 1e-50_f64;
+        let y_micro: Vec<f64> = y_base[..64].iter().map(|&y| y * s).collect();
+        let y_unit: Vec<f64> = y_base[..64].to_vec();
+        let hub_unit =
+            huber_init_score_slice(FloatSlice::F64(&y_unit), None, 0.5, &det, &pool1).unwrap();
+        let hub_micro =
+            huber_init_score_slice(FloatSlice::F64(&y_micro), None, 0.5 * s, &det, &pool1).unwrap();
+        assert!(
+            ((hub_micro / s) - hub_unit).abs() < 1e-11,
+            "Huber 1e-50 bracket_tol regression: hub_micro/s={}, hub_unit={hub_unit}",
+            hub_micro / s
+        );
+
+        let y_pois_micro: Vec<f64> = (0..32).map(|i| s * ((i as f64 * 0.1).exp())).collect();
+        let pois_init =
+            poisson_init_score_slice(FloatSlice::F64(&y_pois_micro), None, &det, &pool1).unwrap();
+        assert!(pois_init.is_finite() && pois_init < -100.0);
+
+        // GradHessF64 preserves 1e-50 gradients accurately where f32 underflows to 0.0.
+        let scores_micro = vec![hub_micro; 64];
+        let mut gh_f64 = vec![GradHessF64::default(); 64];
+        compute_l2_gradients_slice(
+            &scores_micro,
+            FloatSlice::F64(&y_micro),
+            None,
+            &mut gh_f64,
+            &pool4,
+        )
+        .unwrap();
+        assert!(gh_f64.iter().any(|g| g.grad != 0.0 && g.grad.abs() < 1e-45));
+
+        // 3. 1e40 overflow rejection on GradHess vs acceptance on GradHessF64; sum_w=inf rejected.
+        let y_small = [1.0_f64, 2.0];
+        let s_small = [0.5_f64, 1.5];
+        let w_1e40 = [1e40_f64, 1e40];
+        let mut out_f32 = [GradHess::default(); 2];
+        assert!(matches!(
+            compute_l2_gradients_slice(
+                &s_small,
+                FloatSlice::F64(&y_small),
+                Some(FloatSlice::F64(&w_1e40)),
+                &mut out_f32,
+                &pool1,
+            ),
+            Err(ArborError::InvalidFloat { index: 0, .. })
+        ));
+        let mut out_f64 = [GradHessF64::default(); 2];
+        compute_l2_gradients_slice(
+            &s_small,
+            FloatSlice::F64(&y_small),
+            Some(FloatSlice::F64(&w_1e40)),
+            &mut out_f64,
+            &pool1,
+        )
+        .unwrap();
+        assert_eq!(out_f64[0], GradHessF64::new(-0.5e40, 1e40));
+
+        let w_overflow = [1e308_f64, 1e308];
+        assert!(matches!(
+            validate_weights_slice(FloatSlice::F64(&w_overflow), 2),
+            Err(ArborError::InvalidData {
+                context: "weights",
+                ..
+            })
+        ));
+        assert!(matches!(
+            compute_l2_gradients_slice(
+                &s_small,
+                FloatSlice::F64(&y_small),
+                Some(FloatSlice::F64(&w_overflow)),
+                &mut out_f64,
+                &pool1,
+            ),
+            Err(ArborError::InvalidData {
+                context: "weights",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn issue8_mape_kernels_zero_extreme_targets_and_1t_nt_parity() {
+        use crate::types::GradHessF64;
+
+        let pool1 = ThreadPool::new(1).unwrap();
+        let pool4 = ThreadPool::new(4).unwrap();
+        let det = DeterminismConfig::new().with_deterministic(true);
+
+        // Overflow-safe extreme target & score loss check.
+        assert_eq!(mape_loss_sample(0.0, 2.5), 2.5);
+        assert_eq!(mape_loss_sample(-0.0, -2.5), 2.5);
+        assert_eq!(mape_loss_sample(-50.0, -40.0), 10.0 / 50.0);
+        let extreme = mape_loss_sample(-1e307, 1e307);
+        assert!(extreme.is_finite() && (extreme - 2.0).abs() < 1e-12);
+
+        // Near-zero, zero, negative, and macro targets.
+        let targets = [0.0_f64, -0.0, 1e-300, 0.5, -0.99, -50.0, 1e12];
+        let scores = [0.25_f64, -0.25, 0.0, 0.5, -2.0, -40.0, 1e12 - 5.0];
+        let weights = [1.0_f64, 2.0, 1.5, 0.0, 3.0, 2.5, 4.0];
+
+        let init1 = mape_init_score(
+            FloatSlice::F64(&targets),
+            Some(FloatSlice::F64(&weights)),
+            &det,
+            &pool1,
+        )
+        .unwrap();
+        let init4 = mape_init_score(
+            FloatSlice::F64(&targets),
+            Some(FloatSlice::F64(&weights)),
+            &det,
+            &pool4,
+        )
+        .unwrap();
+        assert!(init1.is_finite());
+        assert_eq!(init1.to_bits(), init4.to_bits());
+
+        // Pathological subnormal weight + 1e308 target underflows effective weight sum -> InvalidData.
+        let bad_y = [1e308_f64, 1e308];
+        let bad_w = [1e-300_f64, 1e-300];
+        assert!(matches!(
+            mape_init_score(
+                FloatSlice::F64(&bad_y),
+                Some(FloatSlice::F64(&bad_w)),
+                &det,
+                &pool1,
+            ),
+            Err(ArborError::InvalidData {
+                context: "mape_init_score",
+                ..
+            })
+        ));
+
+        let mut gh1 = vec![GradHessF64::default(); targets.len()];
+        let mut gh4 = vec![GradHessF64::default(); targets.len()];
+        compute_mape_gradients(
+            &scores,
+            FloatSlice::F64(&targets),
+            Some(FloatSlice::F64(&weights)),
+            &mut gh1,
+            &pool1,
+        )
+        .unwrap();
+        compute_mape_gradients(
+            &scores,
+            FloatSlice::F64(&targets),
+            Some(FloatSlice::F64(&weights)),
+            &mut gh4,
+            &pool4,
+        )
+        .unwrap();
+        assert_eq!(gh1, gh4);
+        assert_eq!(gh1[3], GradHessF64::new(0.0, 0.0)); // zero weight
+        assert_eq!(gh1[0], GradHessF64::new(1.0, 1.0)); // f > y, denom = 1.0
+        assert_eq!(gh1[5], GradHessF64::new(2.5 / 50.0, 2.5));
+
+        let loss1 = eval_mape_loss(
+            &scores,
+            FloatSlice::F64(&targets),
+            Some(FloatSlice::F64(&weights)),
+            &det,
+            &pool1,
+        )
+        .unwrap();
+        let loss4 = eval_mape_loss(
+            &scores,
+            FloatSlice::F64(&targets),
+            Some(FloatSlice::F64(&weights)),
+            &det,
+            &pool4,
+        )
+        .unwrap();
+        assert_eq!(loss1.to_bits(), loss4.to_bits());
+        assert!(loss1.is_finite() && loss1 > 0.0);
+    }
+
+    #[test]
+    fn issue8_multiclass_ova_zero_ulp_parity_with_k_binary_logloss() {
+        use crate::types::GradHessF64;
+
+        let pool1 = ThreadPool::new(1).unwrap();
+        let pool4 = ThreadPool::new(4).unwrap();
+        let det = DeterminismConfig::new().with_deterministic(true);
+
+        #[cfg(not(miri))]
+        let n = 4123usize;
+        #[cfg(miri)]
+        let n = 64usize;
+        let k_classes = 4usize;
+
+        let mut rng = Xoshiro256PlusPlus::from_seed(0x0FA4);
+        let targets: Vec<f64> = (0..n).map(|i| ((i * 7 + 1) % k_classes) as f64).collect();
+        let weights: Vec<f64> = (0..n)
+            .map(|i| {
+                if i % 11 == 0 {
+                    0.0
+                } else {
+                    0.25 + rng.next_f64() * 3.0
+                }
+            })
+            .collect();
+        let scores: Vec<f64> = (0..n * k_classes)
+            .map(|_| rng.next_f64() * 12.0 - 6.0)
+            .collect();
+
+        // 1. 0-ULP init_scores parity vs K independent binary_logloss_init_score_slice calls + 1T==4T.
+        let ova_init1 = multiclass_ova_init_scores(
+            FloatSlice::F64(&targets),
+            Some(FloatSlice::F64(&weights)),
+            k_classes as u32,
+            &det,
+            &pool1,
+        )
+        .unwrap();
+        let ova_init4 = multiclass_ova_init_scores(
+            FloatSlice::F64(&targets),
+            Some(FloatSlice::F64(&weights)),
+            k_classes as u32,
+            &det,
+            &pool4,
+        )
+        .unwrap();
+        for k in 0..k_classes {
+            #[cfg(not(miri))]
+            assert_eq!(ova_init1[k].to_bits(), ova_init4[k].to_bits());
+            #[cfg(miri)]
+            assert!(ova_init1[k].to_bits().abs_diff(ova_init4[k].to_bits()) <= 16);
+            let zk: Vec<f64> = targets
+                .iter()
+                .map(|&y| if y as usize == k { 1.0 } else { 0.0 })
+                .collect();
+            let bin_init = binary_logloss_init_score_slice(
+                FloatSlice::F64(&zk),
+                Some(FloatSlice::F64(&weights)),
+                &det,
+                &pool1,
+            )
+            .unwrap();
+            #[cfg(not(miri))]
+            assert_eq!(
+                ova_init1[k].to_bits(),
+                bin_init.to_bits(),
+                "0-ULP OVA vs Binary init_score mismatch at class {k}"
+            );
+            #[cfg(miri)]
+            assert!(
+                ova_init1[k].to_bits().abs_diff(bin_init.to_bits()) <= 16,
+                "OVA vs Binary init_score mismatch under Miri at class {k}"
+            );
+        }
+
+        // Empty class & single-class fold safety.
+        let sparse_cls = [0.0_f64, 2.0, 0.0, 2.0];
+        let sparse_init =
+            multiclass_ova_init_scores(FloatSlice::F64(&sparse_cls), None, 4, &det, &pool1)
+                .unwrap();
+        assert!(sparse_init.iter().all(|v| v.is_finite()));
+        assert!((sparse_init[1] - ((1e-15_f64 / (1.0 - 1e-15)).ln())).abs() < 1e-12);
+
+        // 2. 0-ULP gradient parity (both GradHess and GradHessF64, 1T == 4T, all & per-class).
+        let mut ova_gh1 = vec![GradHessF64::default(); n * k_classes];
+        let mut ova_gh4 = vec![GradHessF64::default(); n * k_classes];
+        compute_multiclass_ova_gradients(
+            &scores,
+            FloatSlice::F64(&targets),
+            Some(FloatSlice::F64(&weights)),
+            k_classes as u32,
+            &mut ova_gh1,
+            &pool1,
+        )
+        .unwrap();
+        compute_multiclass_ova_gradients(
+            &scores,
+            FloatSlice::F64(&targets),
+            Some(FloatSlice::F64(&weights)),
+            k_classes as u32,
+            &mut ova_gh4,
+            &pool4,
+        )
+        .unwrap();
+        #[cfg(not(miri))]
+        assert_eq!(ova_gh1, ova_gh4);
+        #[cfg(miri)]
+        for (a, b) in ova_gh1.iter().zip(&ova_gh4) {
+            assert!((a.grad - b.grad).abs() <= 1e-12 * a.grad.abs().max(1.0));
+            assert!((a.hess - b.hess).abs() <= 1e-12 * a.hess.abs().max(1.0));
+        }
+
+        for k in 0..k_classes {
+            let zk: Vec<f64> = targets
+                .iter()
+                .map(|&y| if y as usize == k { 1.0 } else { 0.0 })
+                .collect();
+            let sk: Vec<f64> = (0..n).map(|r| scores[r * k_classes + k]).collect();
+            let mut bin_gh = vec![GradHessF64::default(); n];
+            compute_binary_logloss_gradients_slice(
+                &sk,
+                FloatSlice::F64(&zk),
+                Some(FloatSlice::F64(&weights)),
+                &mut bin_gh,
+                &pool1,
+            )
+            .unwrap();
+            let mut cls_gh = vec![GradHessF64::default(); n];
+            compute_multiclass_ova_gradients_for_class(
+                &scores,
+                FloatSlice::F64(&targets),
+                Some(FloatSlice::F64(&weights)),
+                k_classes as u32,
+                k,
+                &mut cls_gh,
+                &pool4,
+            )
+            .unwrap();
+            #[cfg(not(miri))]
+            {
+                assert_eq!(&ova_gh1[k * n..(k + 1) * n], bin_gh.as_slice());
+                assert_eq!(cls_gh, bin_gh);
+            }
+            #[cfg(miri)]
+            {
+                for (a, b) in ova_gh1[k * n..(k + 1) * n].iter().zip(&bin_gh) {
+                    assert!((a.grad - b.grad).abs() <= 1e-12 * a.grad.abs().max(1.0));
+                    assert!((a.hess - b.hess).abs() <= 1e-12 * a.hess.abs().max(1.0));
+                }
+                for (a, b) in cls_gh.iter().zip(&bin_gh) {
+                    assert!((a.grad - b.grad).abs() <= 1e-12 * a.grad.abs().max(1.0));
+                    assert!((a.hess - b.hess).abs() <= 1e-12 * a.hess.abs().max(1.0));
+                }
+            }
+        }
+
+        // 3. Loss parity: eval_multiclass_ova_loss == sum_k eval_binary_logloss_raw_slice.
+        let ova_loss1 = eval_multiclass_ova_loss(
+            &scores,
+            FloatSlice::F64(&targets),
+            Some(FloatSlice::F64(&weights)),
+            k_classes as u32,
+            &det,
+            &pool1,
+        )
+        .unwrap();
+        let ova_loss4 = eval_multiclass_ova_loss(
+            &scores,
+            FloatSlice::F64(&targets),
+            Some(FloatSlice::F64(&weights)),
+            k_classes as u32,
+            &det,
+            &pool4,
+        )
+        .unwrap();
+        #[cfg(not(miri))]
+        assert_eq!(ova_loss1.to_bits(), ova_loss4.to_bits());
+        #[cfg(miri)]
+        assert!((ova_loss1 - ova_loss4).abs() <= 1e-12 * ova_loss1.abs().max(1.0));
+        let mut sum_bin_loss = 0.0_f64;
+        for k in 0..k_classes {
+            let zk: Vec<f64> = targets
+                .iter()
+                .map(|&y| if y as usize == k { 1.0 } else { 0.0 })
+                .collect();
+            let sk: Vec<f64> = (0..n).map(|r| scores[r * k_classes + k]).collect();
+            sum_bin_loss += eval_binary_logloss_raw_slice(
+                &sk,
+                FloatSlice::F64(&zk),
+                Some(FloatSlice::F64(&weights)),
+                &det,
+                &pool1,
+            )
+            .unwrap();
+        }
+        assert!((ova_loss1 - sum_bin_loss).abs() < 1e-12);
+    }
+
+    #[test]
+    fn issue8_xendcg_degenerate_saturation_neumann_oracle_and_1t_nt_parity() {
+        use crate::types::GradHessF64;
+
+        let pool1 = ThreadPool::new(1).unwrap();
+        let pool4 = ThreadPool::new(4).unwrap();
+        let det = DeterminismConfig::new().with_deterministic(true);
+
+        // 1. Degenerate groups: 1-item, all-zero, all-equal, and 0-weight -> exact (0.0, 0.0).
+        let deg_groups = [1u32, 4, 3, 3];
+        let deg_targets = [
+            3.0_f64, // 1-item
+            0.0, 0.0, 0.0, 0.0, // all-zero
+            2.0, 2.0, 2.0, // all-equal
+            3.0, 1.0, 0.0, // 0-weight query
+        ];
+        let deg_scores = [1.5, 0.2, -0.5, 0.9, 0.0, -1.0, 0.5, 2.0, 0.8, -0.4, 1.2];
+        let deg_weights = [1.0_f64, 1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 0.0, 0.0, 0.0];
+        let mut deg_gh = vec![GradHessF64::new(99.0, 99.0); deg_targets.len()];
+        compute_xendcg_gradients(
+            &deg_scores,
+            FloatSlice::F64(&deg_targets),
+            Some(FloatSlice::F64(&deg_weights)),
+            &deg_groups,
+            42,
+            0,
+            &mut deg_gh,
+            &pool1,
+        )
+        .unwrap();
+        assert!(deg_gh.iter().all(|&g| g == GradHessF64::new(0.0, 0.0)));
+
+        // 2. Extreme margin saturation ([800, 0, -800] underflow + [720, 0, -1] subnormal):
+        //    must remain finite, preserve zero-sum `<g, 1> == 0`, and match the exact analytical
+        //    limit `g = [1 - phi_0/S_phi, -phi_1/S_phi, -phi_2/S_phi]` (not collapse `g_0 -> 0`).
+        let sat_targets = [0.0_f64, 3.0, 1.0];
+        let sat_groups = [3u32];
+        let mut sat_rng = xendcg_query_rng(7, 3, 0);
+        let sat_phi: Vec<f64> = sat_targets
+            .iter()
+            .map(|&y| ((1u64 << (y as u32)) as f64) - sat_rng.next_f64())
+            .collect();
+        let sat_s_phi: f64 = sat_phi.iter().sum();
+        let sat_t1 = [
+            1.0 - sat_phi[0] / sat_s_phi,
+            -sat_phi[1] / sat_s_phi,
+            -sat_phi[2] / sat_s_phi,
+        ];
+        for sat_scores in [[800.0_f64, 0.0, -800.0], [720.0_f64, 0.0, -1.0]] {
+            let mut sat_f64 = [GradHessF64::default(); 3];
+            let mut sat_f32 = [GradHess::default(); 3];
+            compute_xendcg_gradients(
+                &sat_scores,
+                FloatSlice::F64(&sat_targets),
+                None,
+                &sat_groups,
+                7,
+                3,
+                &mut sat_f64,
+                &pool1,
+            )
+            .unwrap();
+            compute_xendcg_gradients(
+                &sat_scores,
+                FloatSlice::F64(&sat_targets),
+                None,
+                &sat_groups,
+                7,
+                3,
+                &mut sat_f32,
+                &pool1,
+            )
+            .unwrap();
+            assert!(
+                sat_f64
+                    .iter()
+                    .all(|g| g.is_finite() && g.hess >= GLM_HESS_FLOOR)
+            );
+            assert!(sat_f32.iter().all(|g| g.is_finite() && g.hess > 0.0));
+            let sum_g: f64 = sat_f64.iter().map(|g| g.grad).sum();
+            assert!(
+                sum_g.abs() < 1e-14,
+                "xendcg saturation broke zero-sum for {sat_scores:?}: sum_g={sum_g}"
+            );
+            for i in 0..3 {
+                assert!(
+                    (sat_f64[i].grad - sat_t1[i]).abs() < 1e-14,
+                    "xendcg saturation analytical limit mismatch for {sat_scores:?} at i={i}: got={}, expected={}",
+                    sat_f64[i].grad,
+                    sat_t1[i]
+                );
+            }
+        }
+
+        // 3. Moderate-gap algebraic oracle: argmax-split Neumann matches textbook (I + T + T^2) t1 < 1e-13.
+        let mod_scores = [2.5_f64, -1.2, 0.4, 3.1, -0.7];
+        let mod_targets = [2.0_f64, 0.0, 1.0, 4.0, 0.0];
+        let m = mod_scores.len();
+        let mut mod_gh = vec![GradHessF64::default(); m];
+        compute_xendcg_gradients(
+            &mod_scores,
+            FloatSlice::F64(&mod_targets),
+            None,
+            &[m as u32],
+            123,
+            5,
+            &mut mod_gh,
+            &pool1,
+        )
+        .unwrap();
+        // Textbook oracle in f64:
+        let s_max = mod_scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let exps: Vec<f64> = mod_scores.iter().map(|&s| (s - s_max).exp()).collect();
+        let z: f64 = exps.iter().sum();
+        let rho: Vec<f64> = exps.iter().map(|&e| e / z).collect();
+        let mut rng_oracle = xendcg_query_rng(123, 5, 0);
+        let phi_tilde: Vec<f64> = mod_targets
+            .iter()
+            .map(|&y| ((1u64 << (y as u32)) as f64) - rng_oracle.next_f64())
+            .collect();
+        let s_phi: f64 = phi_tilde.iter().sum();
+        let t1: Vec<f64> = (0..m).map(|i| rho[i] - phi_tilde[i] / s_phi).collect();
+        let apply_t = |v: &[f64]| -> Vec<f64> {
+            (0..m)
+                .map(|i| {
+                    let s: f64 = (0..m)
+                        .filter(|&j| j != i)
+                        .map(|j| v[j] / (1.0 - rho[j]))
+                        .sum();
+                    rho[i] * s
+                })
+                .collect()
+        };
+        let t2 = apply_t(&t1);
+        let t3 = apply_t(&t2);
+        for i in 0..m {
+            let ref_g = t1[i] + t2[i] + t3[i];
+            let ref_h = (rho[i] * (1.0 - rho[i])).max(GLM_HESS_FLOOR);
+            assert!(
+                (mod_gh[i].grad - ref_g).abs() < 1e-13,
+                "Neumann grad mismatch i={i}: got={}, ref={ref_g}",
+                mod_gh[i].grad
+            );
+            assert!(
+                (mod_gh[i].hess - ref_h).abs() < 1e-13,
+                "Neumann hess mismatch i={i}: got={}, ref={ref_h}",
+                mod_gh[i].hess
+            );
+        }
+
+        // 4. 0-ULP 1T == 4T parity across 64 queries with LambdaRankScratch + eval_ndcg_loss(None).
+        #[cfg(not(miri))]
+        let n_queries = 64usize;
+        #[cfg(miri)]
+        let n_queries = 8usize;
+        let q_len = 6usize;
+        let groups = vec![q_len as u32; n_queries];
+        let total_rows = n_queries * q_len;
+        let mut rng = Xoshiro256PlusPlus::from_seed(0x9876);
+        let q_scores: Vec<f64> = (0..total_rows)
+            .map(|_| rng.next_f64() * 8.0 - 4.0)
+            .collect();
+        let q_targets: Vec<f64> = (0..total_rows).map(|i| (i % 5) as f64).collect();
+        let mut scratch1 = LambdaRankScratch::try_from_groups(&groups, 1).unwrap();
+        let mut scratch4 = LambdaRankScratch::try_from_groups(&groups, 4).unwrap();
+        let mut g1 = vec![GradHessF64::default(); total_rows];
+        let mut g4 = vec![GradHessF64::default(); total_rows];
+
+        compute_xendcg_gradients_with_scratch(
+            &q_scores,
+            FloatSlice::F64(&q_targets),
+            None,
+            &groups,
+            2026,
+            9,
+            &mut g1,
+            &mut scratch1,
+            &pool1,
+        )
+        .unwrap();
+        compute_xendcg_gradients_with_scratch(
+            &q_scores,
+            FloatSlice::F64(&q_targets),
+            None,
+            &groups,
+            2026,
+            9,
+            &mut g4,
+            &mut scratch4,
+            &pool4,
+        )
+        .unwrap();
+        for i in 0..total_rows {
+            #[cfg(not(miri))]
+            {
+                assert_eq!(g1[i].grad.to_bits(), g4[i].grad.to_bits());
+                assert_eq!(g1[i].hess.to_bits(), g4[i].hess.to_bits());
+            }
+            #[cfg(miri)]
+            {
+                assert!((g1[i].grad - g4[i].grad).abs() <= 1e-12 * g1[i].grad.abs().max(1.0));
+                assert!((g1[i].hess - g4[i].hess).abs() <= 1e-12 * g1[i].hess.abs().max(1.0));
+            }
+        }
+
+        // eval_ndcg_loss with None (full group) == Some(q_len) and 1T == 4T.
+        let ndcg_full1 = eval_ndcg_loss_with_scratch(
+            &q_scores,
+            FloatSlice::F64(&q_targets),
+            None,
+            &groups,
+            None,
+            &det,
+            &mut scratch1,
+            &pool1,
+        )
+        .unwrap();
+        let ndcg_full4 = eval_ndcg_loss_with_scratch(
+            &q_scores,
+            FloatSlice::F64(&q_targets),
+            None,
+            &groups,
+            None,
+            &det,
+            &mut scratch4,
+            &pool4,
+        )
+        .unwrap();
+        let ndcg_cut = eval_ndcg_loss(
+            &q_scores,
+            FloatSlice::F64(&q_targets),
+            None,
+            &groups,
+            Some(q_len as u32),
+            &det,
+            &pool1,
+        )
+        .unwrap();
+        #[cfg(not(miri))]
+        {
+            assert_eq!(ndcg_full1.to_bits(), ndcg_full4.to_bits());
+            assert_eq!(ndcg_full1.to_bits(), ndcg_cut.to_bits());
+        }
+        #[cfg(miri)]
+        {
+            assert!((ndcg_full1 - ndcg_full4).abs() <= 1e-12);
+            assert!((ndcg_full1 - ndcg_cut).abs() <= 1e-12);
+        }
+    }
+
+    #[test]
+    fn multiclass_ova_invalid_target_reports_ova_context() {
+        let pool = ThreadPool::new(1).unwrap();
+        let det = DeterminismConfig::default();
+        let bad_targets = [0.0_f64, 3.0, 1.0]; // class 3 is out of range for num_classes = 3
+        let scores = [0.0_f64; 9];
+
+        let err_init =
+            multiclass_ova_init_scores(FloatSlice::F64(&bad_targets), None, 3, &det, &pool)
+                .unwrap_err();
+        assert!(
+            matches!(
+                err_init,
+                ArborError::InvalidData {
+                    context: "MulticlassOva::targets",
+                    ..
+                }
+            ),
+            "expected MulticlassOva::targets from init_scores, got {err_init:?}"
+        );
+
+        let mut gh_all = vec![crate::types::GradHessF64::default(); 9];
+        let err_all = compute_multiclass_ova_gradients(
+            &scores,
+            FloatSlice::F64(&bad_targets),
+            None,
+            3,
+            &mut gh_all,
+            &pool,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err_all,
+                ArborError::InvalidData {
+                    context: "MulticlassOva::targets",
+                    ..
+                }
+            ),
+            "expected MulticlassOva::targets from compute_multiclass_ova_gradients, got {err_all:?}"
+        );
+
+        let mut gh_cls = vec![crate::types::GradHessF64::default(); 3];
+        let err_cls = compute_multiclass_ova_gradients_for_class(
+            &scores,
+            FloatSlice::F64(&bad_targets),
+            None,
+            3,
+            0,
+            &mut gh_cls,
+            &pool,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err_cls,
+                ArborError::InvalidData {
+                    context: "MulticlassOva::targets",
+                    ..
+                }
+            ),
+            "expected MulticlassOva::targets from compute_multiclass_ova_gradients_for_class, got {err_cls:?}"
+        );
+
+        let err_loss =
+            eval_multiclass_ova_loss(&scores, FloatSlice::F64(&bad_targets), None, 3, &det, &pool)
+                .unwrap_err();
+        assert!(
+            matches!(
+                err_loss,
+                ArborError::InvalidData {
+                    context: "MulticlassOva::targets",
+                    ..
+                }
+            ),
+            "expected MulticlassOva::targets from eval_multiclass_ova_loss, got {err_loss:?}"
+        );
     }
 }

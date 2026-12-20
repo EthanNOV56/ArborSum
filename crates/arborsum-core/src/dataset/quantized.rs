@@ -2,7 +2,9 @@
 
 #![deny(unsafe_code)]
 
-use crate::binning::{BinMappers, DEFAULT_STREAMING_BLOCK_ROWS, StreamingRowBlockBuilder};
+use crate::binning::{
+    BinMappers, DEFAULT_STREAMING_BLOCK_ROWS, MAX_DENSE_RESERVOIR_CELLS, StreamingRowBlockBuilder,
+};
 use crate::config::{BinningConfig, DeterminismConfig};
 use crate::dataset::column::{FeatureColumn, FeatureColumnMeta};
 use crate::dataset::efb::{BundledColumn, EfbSpec, FeatureBundle, build_efb_bundles};
@@ -423,6 +425,110 @@ impl QuantizedDataset {
             + self.feature_to_bundle.capacity() * core::mem::size_of::<Option<(u32, u16)>>()
             + self.execution_groups.capacity() * core::mem::size_of::<ExecutionGroup>();
         col_bytes + meta_bytes
+    }
+
+    /// Estimates pre-flight heap allocation bytes `(reservoir_pass1_bytes, quantized_dataset_bytes)`
+    /// for quantizing an `(n_rows, n_features)` dataset under `binning` without allocating.
+    pub fn estimate_quantization_bytes(
+        n_rows: usize,
+        n_features: usize,
+        binning: &BinningConfig,
+    ) -> Result<(usize, usize)> {
+        if n_rows == 0 || u32::try_from(n_rows).is_err() {
+            return Err(ArborError::InvalidConfig {
+                field: "n_rows",
+                reason: format!("must be in 1..={}, got {n_rows}", u32::MAX),
+            });
+        }
+        if n_features == 0 || u32::try_from(n_features).is_err() {
+            return Err(ArborError::InvalidConfig {
+                field: "n_features",
+                reason: format!("must be in 1..={}, got {n_features}", u32::MAX),
+            });
+        }
+        binning.validate()?;
+
+        let s = n_rows.min(binning.subsample_for_bin);
+        let feat_vec_overhead =
+            n_features
+                .checked_mul(24)
+                .ok_or_else(|| ArborError::InvalidConfig {
+                    field: "n_features",
+                    reason: format!(
+                        "feature metadata overhead for {n_features} features overflows usize"
+                    ),
+                })?;
+
+        let reservoir_pass1_bytes = match s.checked_mul(n_features) {
+            Some(cells) if cells <= MAX_DENSE_RESERVOIR_CELLS => cells
+                .checked_mul(8)
+                .and_then(|v| v.checked_add(feat_vec_overhead))
+                .ok_or_else(|| ArborError::InvalidConfig {
+                    field: "n_rows",
+                    reason: "reservoir_pass1_bytes overflows usize".to_string(),
+                })?,
+            maybe_cells => {
+                let dense_cells_f = (s as f64) * (n_features as f64);
+                let active_ratio = (1.0 - binning.sparse_threshold).max(0.0);
+                let est_non_sparse = (active_ratio * dense_cells_f).ceil();
+                let non_sparse_cells =
+                    if !est_non_sparse.is_finite() || est_non_sparse >= (usize::MAX as f64) {
+                        return Err(ArborError::InvalidConfig {
+                            field: "n_rows",
+                            reason: "reservoir_pass1_bytes overflows usize".to_string(),
+                        });
+                    } else {
+                        let c = (est_non_sparse as usize).max(s);
+                        match maybe_cells {
+                            Some(cells) => c.min(cells),
+                            None => c,
+                        }
+                    };
+                non_sparse_cells
+                    .checked_mul(16)
+                    .and_then(|v| v.checked_add(feat_vec_overhead))
+                    .ok_or_else(|| ArborError::InvalidConfig {
+                        field: "n_rows",
+                        reason: "reservoir_pass1_bytes overflows usize".to_string(),
+                    })?
+            }
+        };
+
+        let b_col = if binning.max_bin <= 16 {
+            n_rows.div_ceil(2)
+        } else if binning.max_bin <= 256 {
+            n_rows
+        } else {
+            n_rows
+                .checked_mul(2)
+                .ok_or_else(|| ArborError::InvalidConfig {
+                    field: "n_rows",
+                    reason: format!("DenseU16 column byte size for {n_rows} rows overflows usize"),
+                })?
+        };
+        let mapper_bytes = usize::from(binning.max_bin).checked_mul(8).ok_or_else(|| {
+            ArborError::InvalidConfig {
+                field: "max_bin",
+                reason: "bin mapper byte size overflows usize".to_string(),
+            }
+        })?;
+        let per_col_bytes = b_col
+            .checked_add(core::mem::size_of::<FeatureColumnMeta>())
+            .and_then(|v| v.checked_add(core::mem::size_of::<FeatureColumn>()))
+            .and_then(|v| v.checked_add(mapper_bytes))
+            .ok_or_else(|| ArborError::InvalidConfig {
+                field: "n_rows",
+                reason: "per-column quantized_dataset_bytes overflows usize".to_string(),
+            })?;
+        let quantized_dataset_bytes =
+            n_features
+                .checked_mul(per_col_bytes)
+                .ok_or_else(|| ArborError::InvalidConfig {
+                    field: "n_features",
+                    reason: "total quantized_dataset_bytes overflows usize".to_string(),
+                })?;
+
+        Ok((reservoir_pass1_bytes, quantized_dataset_bytes))
     }
 
     /// Borrows feature `feature` as a zero-copy [`PartitionColumn`] carrying its exact
@@ -1491,5 +1597,42 @@ mod tests {
             ),
             Err(ArborError::ShapeMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn estimate_quantization_bytes_validation_and_regimes() {
+        let bin_u4 = BinningConfig::default().with_max_bin(16);
+        let bin_u8 = BinningConfig::default().with_max_bin(255);
+        let bin_u16 = BinningConfig::default().with_max_bin(512);
+
+        assert!(QuantizedDataset::estimate_quantization_bytes(0, 10, &bin_u8).is_err());
+        assert!(QuantizedDataset::estimate_quantization_bytes(10, 0, &bin_u8).is_err());
+        assert!(
+            QuantizedDataset::estimate_quantization_bytes(
+                10,
+                10,
+                &BinningConfig::default().with_max_bin(1)
+            )
+            .is_err()
+        );
+
+        let (res_u4, ds_u4) =
+            QuantizedDataset::estimate_quantization_bytes(1000, 10, &bin_u4).unwrap();
+        let (res_u8, ds_u8) =
+            QuantizedDataset::estimate_quantization_bytes(1000, 10, &bin_u8).unwrap();
+        let (res_u16, ds_u16) =
+            QuantizedDataset::estimate_quantization_bytes(1000, 10, &bin_u16).unwrap();
+
+        assert_eq!(res_u4, 8 * 1000 * 10 + 24 * 10);
+        assert_eq!(res_u4, res_u8);
+        assert_eq!(res_u8, res_u16);
+        assert!(ds_u4 < ds_u8);
+        assert!(ds_u8 < ds_u16);
+
+        // Large reservoir exceeding MAX_DENSE_RESERVOIR_CELLS transitions to sparse estimate.
+        let (res_large, ds_large) =
+            QuantizedDataset::estimate_quantization_bytes(100_000, 100, &bin_u8).unwrap();
+        assert!(res_large > 0);
+        assert!(ds_large > ds_u8);
     }
 }

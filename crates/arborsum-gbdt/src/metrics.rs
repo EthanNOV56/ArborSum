@@ -2158,6 +2158,13 @@ impl BuiltinMetric {
             ObjectiveSpec::LambdaRank { ndcg_truncation } => {
                 Ok(Self::NdcgAtK(NdcgAtK::new(Some(ndcg_truncation))?))
             }
+            ObjectiveSpec::Mape
+            | ObjectiveSpec::MulticlassOva { .. }
+            | ObjectiveSpec::XeNdcg { .. } => Err(ArborError::InvalidConfig {
+                field: "objective",
+                reason: "Wave 2B GBDT default metric not yet implemented for this objective"
+                    .to_string(),
+            }),
         }
     }
 }

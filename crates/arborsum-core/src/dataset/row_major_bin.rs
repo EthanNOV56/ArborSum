@@ -31,7 +31,7 @@ use crate::arena::{AlignedVec, Zeroable};
 use crate::error::{ArborError, Result};
 use crate::kernels::histogram::reconstruct_most_freq_bin_from_hist;
 use crate::parallel::{CacheLineAligned, ThreadPool};
-use crate::types::{GradHess, HistBin};
+use crate::types::{GradHess, GradHessF64, GradSample, HistBin};
 
 /// 16-bin cache-line isolation stride matching `LeafHistLayout`.
 const FEATURE_BIN_STRIDE: usize = 16;
@@ -1309,10 +1309,10 @@ fn fill_sparse_strip<P: CsrPtrElem, E: CsrEntryElem>(
 
 /// Branch-free 4x-column-unrolled streaming scatter for dense unmasked rows.
 #[inline]
-fn accumulate_dense_row_unmasked<B: DenseStorageElem>(
+fn accumulate_dense_row_unmasked<B: DenseStorageElem, G: GradSample>(
     row_bins: &[B],
     offsets: &[u32],
-    gh: GradHess,
+    gh: G,
     out_hist: &mut [HistBin],
     out_counts: &mut [u32],
 ) {
@@ -1324,29 +1324,29 @@ fn accumulate_dense_row_unmasked<B: DenseStorageElem>(
         let i2 = o4[2] as usize + b4[2].to_usize_val();
         let i3 = o4[3] as usize + b4[3].to_usize_val();
 
-        out_hist[i0].accumulate(gh);
+        gh.accumulate_into(&mut out_hist[i0]);
         out_counts[i0] += 1;
-        out_hist[i1].accumulate(gh);
+        gh.accumulate_into(&mut out_hist[i1]);
         out_counts[i1] += 1;
-        out_hist[i2].accumulate(gh);
+        gh.accumulate_into(&mut out_hist[i2]);
         out_counts[i2] += 1;
-        out_hist[i3].accumulate(gh);
+        gh.accumulate_into(&mut out_hist[i3]);
         out_counts[i3] += 1;
     }
     for (&b, &o) in bin_tail.iter().zip(off_tail.iter()) {
         let idx = o as usize + b.to_usize_val();
-        out_hist[idx].accumulate(gh);
+        gh.accumulate_into(&mut out_hist[idx]);
         out_counts[idx] += 1;
     }
 }
 
 #[inline]
-fn accumulate_dense_group_val(
+fn accumulate_dense_group_val<G: GradSample>(
     kind: GroupKind,
     val: usize,
     bundle_eb_to_slot: &[u32],
     mask: Option<&[u64]>,
-    gh: GradHess,
+    gh: G,
     out_hist: &mut [HistBin],
     out_counts: &mut [u32],
 ) {
@@ -1370,7 +1370,7 @@ fn accumulate_dense_group_val(
         }
     };
     if mask.is_none_or(|m| is_chunk_active(m, idx >> 4)) {
-        out_hist[idx].accumulate(gh);
+        gh.accumulate_into(&mut out_hist[idx]);
         out_counts[idx] += 1;
     }
 }
@@ -1378,13 +1378,13 @@ fn accumulate_dense_group_val(
 /// Accumulates a single mixed (dense + sparse/bundled) dense-table row into `(out_hist, out_counts)`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn accumulate_dense_row_mixed<B: DenseStorageElem>(
+fn accumulate_dense_row_mixed<B: DenseStorageElem, G: GradSample>(
     row_bins: &[B],
     groups: &[GroupKind],
     bundle_eb_to_slot: &[u32],
     active_groups: Option<&[u32]>,
     active_chunk_mask: Option<&[u64]>,
-    gh: GradHess,
+    gh: G,
     out_hist: &mut [HistBin],
     out_counts: &mut [u32],
 ) {
@@ -2391,44 +2391,44 @@ impl RowMajorMultiValBin {
         }
     }
 
-    fn fallback_sum_mfb_contiguous(
+    fn fallback_sum_mfb_contiguous<G: GradSample>(
         &self,
         feat: OmittedFeatureDesc,
         row_range: Range<usize>,
-        grads: &[GradHess],
+        grads: &[G],
     ) -> Result<HistBin> {
         let mut mfb_hist = HistBin::zero();
         for (pos, &gh) in grads.iter().enumerate() {
             let row = row_range.start + pos;
             if self.is_row_mfb_for_omitted_feature(row, feat) {
-                mfb_hist.accumulate(gh);
+                gh.accumulate_into(&mut mfb_hist);
             }
         }
         Ok(mfb_hist)
     }
 
-    fn fallback_sum_mfb_indexed(
+    fn fallback_sum_mfb_indexed<G: GradSample>(
         &self,
         feat: OmittedFeatureDesc,
         indices: &[u32],
-        ordered_grads: &[GradHess],
+        ordered_grads: &[G],
     ) -> Result<HistBin> {
         let mut mfb_hist = HistBin::zero();
         for (&rid, &gh) in indices.iter().zip(ordered_grads.iter()) {
             if self.is_row_mfb_for_omitted_feature(rid as usize, feat) {
-                mfb_hist.accumulate(gh);
+                gh.accumulate_into(&mut mfb_hist);
             }
         }
         Ok(mfb_hist)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build_dense_contiguous_impl<B: DenseStorageElem>(
+    fn build_dense_contiguous_impl<B: DenseStorageElem, G: GradSample>(
         &self,
         data: &[B],
         n_groups: usize,
         row_range: Range<usize>,
-        grads: &[GradHess],
+        grads: &[G],
         active_groups: Option<&[u32]>,
         active_chunk_mask: Option<&[u64]>,
         out_hist: &mut [HistBin],
@@ -2451,7 +2451,7 @@ impl RowMajorMultiValBin {
                         for &g_u32 in act_groups {
                             let g = g_u32 as usize;
                             let idx = offsets[g] as usize + row_bins[g].to_usize_val();
-                            out_hist[idx].accumulate(gh);
+                            gh.accumulate_into(&mut out_hist[idx]);
                             out_counts[idx] += 1;
                         }
                     }
@@ -2465,7 +2465,7 @@ impl RowMajorMultiValBin {
                         for &g_u32 in act_groups {
                             let g = g_u32 as usize;
                             let idx = offsets[g] as usize + row_bins[g].to_usize_val();
-                            out_hist[idx].accumulate(gh);
+                            gh.accumulate_into(&mut out_hist[idx]);
                             out_counts[idx] += 1;
                         }
                     }
@@ -2478,7 +2478,7 @@ impl RowMajorMultiValBin {
                             let g = g_u32 as usize;
                             let idx = offsets[g] as usize + row_bins[g].to_usize_val();
                             if is_chunk_active(mask, idx >> 4) {
-                                out_hist[idx].accumulate(gh);
+                                gh.accumulate_into(&mut out_hist[idx]);
                                 out_counts[idx] += 1;
                             }
                         }
@@ -2491,7 +2491,7 @@ impl RowMajorMultiValBin {
                         for (&b, &o) in row_bins.iter().zip(offsets.iter()) {
                             let idx = o as usize + b.to_usize_val();
                             if is_chunk_active(mask, idx >> 4) {
-                                out_hist[idx].accumulate(gh);
+                                gh.accumulate_into(&mut out_hist[idx]);
                                 out_counts[idx] += 1;
                             }
                         }
@@ -2520,13 +2520,13 @@ impl RowMajorMultiValBin {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build_dense_indexed_impl<B: DenseStorageElem>(
+    fn build_dense_indexed_impl<B: DenseStorageElem, G: GradSample>(
         &self,
         context: &'static str,
         data: &[B],
         n_groups: usize,
         indices: &[u32],
-        ordered_grads: &[GradHess],
+        ordered_grads: &[G],
         active_groups: Option<&[u32]>,
         active_chunk_mask: Option<&[u64]>,
         out_hist: &mut [HistBin],
@@ -2555,7 +2555,7 @@ impl RowMajorMultiValBin {
                         for &g_u32 in act_groups {
                             let g = g_u32 as usize;
                             let idx = offsets[g] as usize + row_bins[g].to_usize_val();
-                            out_hist[idx].accumulate(gh);
+                            gh.accumulate_into(&mut out_hist[idx]);
                             out_counts[idx] += 1;
                         }
                     }
@@ -2572,7 +2572,7 @@ impl RowMajorMultiValBin {
                         for &g_u32 in act_groups {
                             let g = g_u32 as usize;
                             let idx = offsets[g] as usize + row_bins[g].to_usize_val();
-                            out_hist[idx].accumulate(gh);
+                            gh.accumulate_into(&mut out_hist[idx]);
                             out_counts[idx] += 1;
                         }
                     }
@@ -2588,7 +2588,7 @@ impl RowMajorMultiValBin {
                             let g = g_u32 as usize;
                             let idx = offsets[g] as usize + row_bins[g].to_usize_val();
                             if is_chunk_active(mask, idx >> 4) {
-                                out_hist[idx].accumulate(gh);
+                                gh.accumulate_into(&mut out_hist[idx]);
                                 out_counts[idx] += 1;
                             }
                         }
@@ -2604,7 +2604,7 @@ impl RowMajorMultiValBin {
                         for (&b, &o) in row_bins.iter().zip(offsets.iter()) {
                             let idx = o as usize + b.to_usize_val();
                             if is_chunk_active(mask, idx >> 4) {
-                                out_hist[idx].accumulate(gh);
+                                gh.accumulate_into(&mut out_hist[idx]);
                                 out_counts[idx] += 1;
                             }
                         }
@@ -2637,12 +2637,12 @@ impl RowMajorMultiValBin {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build_sparse_contiguous_impl<P: CsrPtrElem, E: CsrEntryElem>(
+    fn build_sparse_contiguous_impl<P: CsrPtrElem, E: CsrEntryElem, G: GradSample>(
         &self,
         row_ptr: &[P],
         entries: &[E],
         row_range: Range<usize>,
-        grads: &[GradHess],
+        grads: &[G],
         filter: SparseFilter<'_>,
         out_hist: &mut [HistBin],
         out_counts: &mut [u32],
@@ -2655,7 +2655,7 @@ impl RowMajorMultiValBin {
                     let end = row_ptr[row + 1].to_usize_val();
                     for &slot_bin in &entries[start..end] {
                         let idx = slot_bin.to_usize_val();
-                        out_hist[idx].accumulate(gh);
+                        gh.accumulate_into(&mut out_hist[idx]);
                         out_counts[idx] += 1;
                     }
                 }
@@ -2668,7 +2668,7 @@ impl RowMajorMultiValBin {
                     for &slot_bin in &entries[start..end] {
                         let idx = slot_bin.to_usize_val();
                         if is_chunk_active(mask, idx >> 4) {
-                            out_hist[idx].accumulate(gh);
+                            gh.accumulate_into(&mut out_hist[idx]);
                             out_counts[idx] += 1;
                         }
                     }
@@ -2684,7 +2684,7 @@ impl RowMajorMultiValBin {
                         if mask.is_none_or(|m| is_chunk_active(m, idx >> 4))
                             && self.slot_bin_in_groups(idx, groups)
                         {
-                            out_hist[idx].accumulate(gh);
+                            gh.accumulate_into(&mut out_hist[idx]);
                             out_counts[idx] += 1;
                         }
                     }
@@ -2694,13 +2694,13 @@ impl RowMajorMultiValBin {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build_sparse_indexed_impl<P: CsrPtrElem, E: CsrEntryElem>(
+    fn build_sparse_indexed_impl<P: CsrPtrElem, E: CsrEntryElem, G: GradSample>(
         &self,
         context: &'static str,
         row_ptr: &[P],
         entries: &[E],
         indices: &[u32],
-        ordered_grads: &[GradHess],
+        ordered_grads: &[G],
         filter: SparseFilter<'_>,
         out_hist: &mut [HistBin],
         out_counts: &mut [u32],
@@ -2716,7 +2716,7 @@ impl RowMajorMultiValBin {
                     let end = row_ptr[row + 1].to_usize_val();
                     for &slot_bin in &entries[start..end] {
                         let idx = slot_bin.to_usize_val();
-                        out_hist[idx].accumulate(gh);
+                        gh.accumulate_into(&mut out_hist[idx]);
                         out_counts[idx] += 1;
                     }
                 }
@@ -2732,7 +2732,7 @@ impl RowMajorMultiValBin {
                     for &slot_bin in &entries[start..end] {
                         let idx = slot_bin.to_usize_val();
                         if is_chunk_active(mask, idx >> 4) {
-                            out_hist[idx].accumulate(gh);
+                            gh.accumulate_into(&mut out_hist[idx]);
                             out_counts[idx] += 1;
                         }
                     }
@@ -2751,7 +2751,7 @@ impl RowMajorMultiValBin {
                         if mask.is_none_or(|m| is_chunk_active(m, idx >> 4))
                             && self.slot_bin_in_groups(idx, groups)
                         {
-                            out_hist[idx].accumulate(gh);
+                            gh.accumulate_into(&mut out_hist[idx]);
                             out_counts[idx] += 1;
                         }
                     }
@@ -2761,20 +2761,11 @@ impl RowMajorMultiValBin {
         Ok(())
     }
 
-    /// Builds histograms for a contiguous row block `row_range` (`grads.len() == row_range.len()`)
-    /// in a single sequential row pass (`0` heap allocations).
-    ///
-    /// - `active_groups`: `None` when all groups are active (`colsample_bytree == 1.0`), else
-    ///   strictly ascending active group indices `0..num_groups` (used by `Dense*`).
-    /// - `active_chunk_mask`: `None` when all features are active, else packed `u64` bitset with
-    ///   bit `(slot_bin >> 4)` set iff the 16-bin `LeafHistLayout` chunk at `slot_bin & !15`
-    ///   belongs to an active feature (used by `Sparse*` and bundled sub-features for `O(1)`
-    ///   zero-copy `colsample_bytree` filtering).
     #[allow(clippy::too_many_arguments)]
-    pub fn build_block_contiguous(
+    fn build_block_contiguous_generic<G: GradSample>(
         &self,
         row_range: Range<usize>,
-        grads: &[GradHess],
+        grads: &[G],
         block_total: HistBin,
         active_groups: Option<&[u32]>,
         active_chunk_mask: Option<&[u64]>,
@@ -2897,16 +2888,11 @@ impl RowMajorMultiValBin {
         Ok(())
     }
 
-    /// Builds histograms for an indexed row slice `indices` (`ordered_grads.len() == indices.len()`)
-    /// in a single row pass (`0` heap allocations).
-    ///
-    /// Supports sorted, unsorted/shuffled, and bagged duplicate row indices while matching
-    /// column-wise deterministic 1-buffer accumulation to `0` ULPs (`to_bits()`).
     #[allow(clippy::too_many_arguments)]
-    pub fn build_block_indexed(
+    fn build_block_indexed_generic<G: GradSample>(
         &self,
         indices: &[u32],
-        ordered_grads: &[GradHess],
+        ordered_grads: &[G],
         block_total: HistBin,
         active_groups: Option<&[u32]>,
         active_chunk_mask: Option<&[u64]>,
@@ -3022,6 +3008,112 @@ impl RowMajorMultiValBin {
         }
 
         Ok(())
+    }
+
+    /// Builds histograms for a contiguous row block `row_range` (`grads.len() == row_range.len()`)
+    /// in a single sequential row pass (`0` heap allocations).
+    ///
+    /// - `active_groups`: `None` when all groups are active (`colsample_bytree == 1.0`), else
+    ///   strictly ascending active group indices `0..num_groups` (used by `Dense*`).
+    /// - `active_chunk_mask`: `None` when all features are active, else packed `u64` bitset with
+    ///   bit `(slot_bin >> 4)` set iff the 16-bin `LeafHistLayout` chunk at `slot_bin & !15`
+    ///   belongs to an active feature (used by `Sparse*` and bundled sub-features for `O(1)`
+    ///   zero-copy `colsample_bytree` filtering).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_block_contiguous(
+        &self,
+        row_range: Range<usize>,
+        grads: &[GradHess],
+        block_total: HistBin,
+        active_groups: Option<&[u32]>,
+        active_chunk_mask: Option<&[u64]>,
+        out_hist: &mut [HistBin],
+        out_counts: &mut [u32],
+    ) -> Result<()> {
+        self.build_block_contiguous_generic(
+            row_range,
+            grads,
+            block_total,
+            active_groups,
+            active_chunk_mask,
+            out_hist,
+            out_counts,
+        )
+    }
+
+    /// High-precision [`GradHessF64`] counterpart to [`Self::build_block_contiguous`]
+    /// (`0` heap allocations, `0`-ULP parity with column-wise deterministic blocks).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_block_contiguous_f64(
+        &self,
+        row_range: Range<usize>,
+        grads: &[GradHessF64],
+        block_total: HistBin,
+        active_groups: Option<&[u32]>,
+        active_chunk_mask: Option<&[u64]>,
+        out_hist: &mut [HistBin],
+        out_counts: &mut [u32],
+    ) -> Result<()> {
+        self.build_block_contiguous_generic(
+            row_range,
+            grads,
+            block_total,
+            active_groups,
+            active_chunk_mask,
+            out_hist,
+            out_counts,
+        )
+    }
+
+    /// Builds histograms for an indexed row slice `indices` (`ordered_grads.len() == indices.len()`)
+    /// in a single row pass (`0` heap allocations).
+    ///
+    /// Supports sorted, unsorted/shuffled, and bagged duplicate row indices while matching
+    /// column-wise deterministic 1-buffer accumulation to `0` ULPs (`to_bits()`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_block_indexed(
+        &self,
+        indices: &[u32],
+        ordered_grads: &[GradHess],
+        block_total: HistBin,
+        active_groups: Option<&[u32]>,
+        active_chunk_mask: Option<&[u64]>,
+        out_hist: &mut [HistBin],
+        out_counts: &mut [u32],
+    ) -> Result<()> {
+        self.build_block_indexed_generic(
+            indices,
+            ordered_grads,
+            block_total,
+            active_groups,
+            active_chunk_mask,
+            out_hist,
+            out_counts,
+        )
+    }
+
+    /// High-precision [`GradHessF64`] counterpart to [`Self::build_block_indexed`]
+    /// (`0` heap allocations, `0`-ULP parity with column-wise deterministic blocks).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_block_indexed_f64(
+        &self,
+        indices: &[u32],
+        ordered_grads: &[GradHessF64],
+        block_total: HistBin,
+        active_groups: Option<&[u32]>,
+        active_chunk_mask: Option<&[u64]>,
+        out_hist: &mut [HistBin],
+        out_counts: &mut [u32],
+    ) -> Result<()> {
+        self.build_block_indexed_generic(
+            indices,
+            ordered_grads,
+            block_total,
+            active_groups,
+            active_chunk_mask,
+            out_hist,
+            out_counts,
+        )
     }
 }
 
@@ -5610,6 +5702,155 @@ mod tests {
                     &mut c48,
                 )
                 .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn row_major_bin_grad_hess_f64_matches_colwise_to_zero_ulp() {
+        use crate::dataset::{FeatureColumn, FeatureColumnMeta, QuantizedDataset};
+        use crate::kernels::histogram::{
+            build_column_histogram_det_block_contiguous_f64,
+            build_column_histogram_det_block_indexed_f64,
+        };
+        use crate::types::FeatureKind;
+
+        let n = 48usize;
+        let pool = ThreadPool::new(2).unwrap();
+
+        let mut d_bins = AlignedVec::<u8, 64>::try_zeroed(n).unwrap();
+        for (r, slot) in d_bins.as_mut_slice().iter_mut().enumerate() {
+            *slot = (r % 6) as u8;
+        }
+        let mut s_rows = AlignedVec::<u32, 64>::try_with_capacity(n).unwrap();
+        let mut s_bins = AlignedVec::<u8, 64>::try_with_capacity(n).unwrap();
+        for r in 0..n {
+            if r % 5 == 2 {
+                s_rows.try_push(r as u32).unwrap();
+                s_bins.try_push(((r % 3) + 1) as u8).unwrap();
+            }
+        }
+
+        let ds = QuantizedDataset::try_new(
+            n,
+            vec![
+                FeatureColumn::DenseU8 { bins: d_bins },
+                FeatureColumn::SparseU8 {
+                    num_rows: n,
+                    row_indices: s_rows,
+                    bins: s_bins,
+                    most_freq_bin: 0,
+                },
+            ],
+            vec![
+                FeatureColumnMeta {
+                    kind: FeatureKind::Numerical,
+                    num_bins: 6,
+                    default_bin: 0,
+                    most_freq_bin: 0,
+                    missing_bin: None,
+                    has_missing: false,
+                    is_trivial: false,
+                    sparse_rate: 1.0 / 6.0,
+                },
+                FeatureColumnMeta {
+                    kind: FeatureKind::Numerical,
+                    num_bins: 4,
+                    default_bin: 0,
+                    most_freq_bin: 0,
+                    missing_bin: None,
+                    has_missing: false,
+                    is_trivial: false,
+                    sparse_rate: 0.8,
+                },
+            ],
+        )
+        .unwrap();
+        let layout = ds.build_leaf_hist_layout().unwrap();
+        let rmb = ds.build_row_major_bin(&layout, 0.7, &pool).unwrap();
+
+        let grads: Vec<GradHessF64> = (0..n)
+            .map(|i| GradHessF64::new(1e-50 * ((i as f64) - 20.5), 1e12 + (i as f64) * 1.5))
+            .collect();
+        let mut tot = HistBin::zero();
+        for &g in &grads {
+            tot.accumulate_f64(g);
+        }
+
+        let total_bins = layout.total_padded_bins();
+        let mut rm_h = vec![HistBin::zero(); total_bins];
+        let mut rm_c = vec![0u32; total_bins];
+        rmb.build_block_contiguous_f64(0..n, &grads, tot, None, None, &mut rm_h, &mut rm_c)
+            .unwrap();
+
+        for f in 0..2 {
+            let fm = layout.feature_meta(f).unwrap();
+            let nb = usize::from(fm.num_bins);
+            let mut col_h = vec![HistBin::zero(); nb];
+            let mut col_c = vec![0u32; nb];
+            build_column_histogram_det_block_contiguous_f64(
+                ds.column(f).unwrap(),
+                ds.column_meta(f).unwrap(),
+                0..n,
+                &grads,
+                tot,
+                &mut col_h,
+                &mut col_c,
+            )
+            .unwrap();
+            assert_eq!(&rm_c[fm.slot_offset..fm.slot_offset + nb], col_c.as_slice());
+            for b in 0..nb {
+                assert_eq!(
+                    rm_h[fm.slot_offset + b].sum_grad.to_bits(),
+                    col_h[b].sum_grad.to_bits()
+                );
+                assert_eq!(
+                    rm_h[fm.slot_offset + b].sum_hess.to_bits(),
+                    col_h[b].sum_hess.to_bits()
+                );
+            }
+        }
+
+        let idxs: Vec<u32> = (0..n as u32).filter(|r| r % 3 != 1).collect();
+        let ord_g: Vec<GradHessF64> = idxs.iter().map(|&r| grads[r as usize]).collect();
+        let mut idx_tot = HistBin::zero();
+        for &g in &ord_g {
+            idx_tot.accumulate_f64(g);
+        }
+        let mut rm_ih = vec![HistBin::zero(); total_bins];
+        let mut rm_ic = vec![0u32; total_bins];
+        rmb.build_block_indexed_f64(&idxs, &ord_g, idx_tot, None, None, &mut rm_ih, &mut rm_ic)
+            .unwrap();
+
+        for f in 0..2 {
+            let fm = layout.feature_meta(f).unwrap();
+            let nb = usize::from(fm.num_bins);
+            let mut col_h = vec![HistBin::zero(); nb];
+            let mut col_c = vec![0u32; nb];
+            build_column_histogram_det_block_indexed_f64(
+                ds.column(f).unwrap(),
+                ds.column_meta(f).unwrap(),
+                &idxs,
+                &ord_g,
+                Some(true),
+                idx_tot,
+                &mut col_h,
+                &mut col_c,
+            )
+            .unwrap();
+            assert_eq!(
+                &rm_ic[fm.slot_offset..fm.slot_offset + nb],
+                col_c.as_slice()
+            );
+            for b in 0..nb {
+                assert_eq!(
+                    rm_ih[fm.slot_offset + b].sum_grad.to_bits(),
+                    col_h[b].sum_grad.to_bits()
+                );
+                assert_eq!(
+                    rm_ih[fm.slot_offset + b].sum_hess.to_bits(),
+                    col_h[b].sum_hess.to_bits()
+                );
             }
         }
     }
