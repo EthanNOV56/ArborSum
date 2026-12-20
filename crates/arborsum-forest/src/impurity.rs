@@ -19,6 +19,7 @@
 
 use core::cmp::Ordering;
 
+use arborsum_core::kernels::vec_add_into;
 use arborsum_core::{
     ArborError, FeatureColumnMeta, FeatureKind, GradHess, HistBin, Result, Xoshiro256PlusPlus,
     canonicalize_f64, validate_l2_targets, validate_weights,
@@ -105,6 +106,7 @@ pub(crate) struct SplitEvalScratch {
     mc_miss_w: Vec<f64>,
     mc_left_w: Vec<f64>,
     mc_right_w: Vec<f64>,
+    mc_trial_w: Vec<f64>,
     best: Option<SplitCandidate>,
 }
 
@@ -124,6 +126,7 @@ impl SplitEvalScratch {
             mc_miss_w: vec![0.0_f64; mc_cap],
             mc_left_w: vec![0.0_f64; mc_cap],
             mc_right_w: vec![0.0_f64; mc_cap],
+            mc_trial_w: vec![0.0_f64; mc_cap],
             best: None,
         }
     }
@@ -1455,26 +1458,28 @@ fn eval_mc_split_with_missing_numerical(
     params: &SplitEvalParams,
     scratch: &mut SplitEvalScratch,
 ) {
-    let k = scratch.mc_left_w.len();
     if miss_n > 0 {
         // Direction 1: default_left = true (L = pref + miss, R = suf)
-        if pref_n + miss_n >= params.min_samples_leaf && suf_n >= params.min_samples_leaf {
-            for c in 0..k {
-                scratch.mc_left_w[c] += scratch.mc_miss_w[c];
-            }
+        // Non-mutating `vec_add_into` avoids `+=` then `-=` cancellation drift on `mc_left_w`.
+        if pref_n + miss_n >= params.min_samples_leaf
+            && suf_n >= params.min_samples_leaf
+            && vec_add_into(
+                &mut scratch.mc_trial_w,
+                &scratch.mc_left_w,
+                &scratch.mc_miss_w,
+            )
+            .is_ok()
+        {
             let gain = eval_multiclass_gain(
                 criterion,
                 parent_entropy,
-                &scratch.mc_left_w,
+                &scratch.mc_trial_w,
                 pref_w + miss_w,
                 &scratch.mc_right_w,
                 suf_w,
                 parent_w,
                 params.inv_w_root,
             );
-            for c in 0..k {
-                scratch.mc_left_w[c] -= scratch.mc_miss_w[c];
-            }
             scratch.try_accept_numerical(
                 SplitCandidate {
                     feature,
@@ -1489,23 +1494,25 @@ fn eval_mc_split_with_missing_numerical(
             );
         }
         // Direction 2: default_left = false (L = pref, R = suf + miss)
-        if pref_n >= params.min_samples_leaf && suf_n + miss_n >= params.min_samples_leaf {
-            for c in 0..k {
-                scratch.mc_right_w[c] += scratch.mc_miss_w[c];
-            }
+        if pref_n >= params.min_samples_leaf
+            && suf_n + miss_n >= params.min_samples_leaf
+            && vec_add_into(
+                &mut scratch.mc_trial_w,
+                &scratch.mc_right_w,
+                &scratch.mc_miss_w,
+            )
+            .is_ok()
+        {
             let gain = eval_multiclass_gain(
                 criterion,
                 parent_entropy,
                 &scratch.mc_left_w,
                 pref_w,
-                &scratch.mc_right_w,
+                &scratch.mc_trial_w,
                 suf_w + miss_w,
                 parent_w,
                 params.inv_w_root,
             );
-            for c in 0..k {
-                scratch.mc_right_w[c] -= scratch.mc_miss_w[c];
-            }
             scratch.try_accept_numerical(
                 SplitCandidate {
                     feature,
@@ -1563,25 +1570,26 @@ fn eval_mc_split_with_missing_categorical(
     params: &SplitEvalParams,
     scratch: &mut SplitEvalScratch,
 ) {
-    let k = scratch.mc_left_w.len();
     if miss_n > 0 {
-        if l_n + miss_n >= params.min_samples_leaf && r_n >= params.min_samples_leaf {
-            for c in 0..k {
-                scratch.mc_left_w[c] += scratch.mc_miss_w[c];
-            }
+        if l_n + miss_n >= params.min_samples_leaf
+            && r_n >= params.min_samples_leaf
+            && vec_add_into(
+                &mut scratch.mc_trial_w,
+                &scratch.mc_left_w,
+                &scratch.mc_miss_w,
+            )
+            .is_ok()
+        {
             let gain = eval_multiclass_gain(
                 criterion,
                 parent_entropy,
-                &scratch.mc_left_w,
+                &scratch.mc_trial_w,
                 l_w + miss_w,
                 &scratch.mc_right_w,
                 r_w,
                 parent_w,
                 params.inv_w_root,
             );
-            for c in 0..k {
-                scratch.mc_left_w[c] -= scratch.mc_miss_w[c];
-            }
             scratch.try_accept_categorical(
                 SplitCandidate {
                     feature,
@@ -1596,23 +1604,25 @@ fn eval_mc_split_with_missing_categorical(
                 params.min_impurity_decrease,
             );
         }
-        if l_n >= params.min_samples_leaf && r_n + miss_n >= params.min_samples_leaf {
-            for c in 0..k {
-                scratch.mc_right_w[c] += scratch.mc_miss_w[c];
-            }
+        if l_n >= params.min_samples_leaf
+            && r_n + miss_n >= params.min_samples_leaf
+            && vec_add_into(
+                &mut scratch.mc_trial_w,
+                &scratch.mc_right_w,
+                &scratch.mc_miss_w,
+            )
+            .is_ok()
+        {
             let gain = eval_multiclass_gain(
                 criterion,
                 parent_entropy,
                 &scratch.mc_left_w,
                 l_w,
-                &scratch.mc_right_w,
+                &scratch.mc_trial_w,
                 r_w + miss_w,
                 parent_w,
                 params.inv_w_root,
             );
-            for c in 0..k {
-                scratch.mc_right_w[c] -= scratch.mc_miss_w[c];
-            }
             scratch.try_accept_categorical(
                 SplitCandidate {
                     feature,

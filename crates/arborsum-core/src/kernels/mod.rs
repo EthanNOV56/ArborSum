@@ -1,7 +1,12 @@
 //! Vector operations and numerically hardened histogram and objective micro-kernels.
 //!
 //! This module provides:
-//! - [`dot`], [`axpy`] and [`scal`]: LinearSpan vector kernels for TreeSHAP and forests.
+//! - LinearSpan-backed vector, norm, widening, and blocked tile-transpose kernels
+//!   ([`dot`], [`dot_f32`], [`axpy`], [`scal`], [`vec_add_in_place`], [`vec_sub_in_place`],
+//!   [`vec_add_into`], [`vec_sub_into`], [`scale_into`], [`hadamard_mul_into`],
+//!   [`widen_f32_to_f64`], [`l2_norm`], [`l1_norm`], [`inf_norm`], [`l2_diff_norm`],
+//!   [`linf_diff_norm`], [`argmax_abs`], [`neumaier_sum`], [`transpose_row_to_col`],
+//!   [`transpose_row_to_col_widening`]).
 //! - [`histogram`]: Cache-line-isolated [`LeafHistLayout`], zero-allocation parallel leaf
 //!   gradient gathering, 4-buffer stack-unrolled dense and 3-tier sparse histogram builders
 //!   with `0`-ULP `Scalar == Avx2` bit identity, vectorized histogram merge, and 3-trigger
@@ -19,20 +24,64 @@ pub mod objective;
 mod simd_x86;
 
 pub use linearspan_blas::scal;
+pub use linearspan_core::{inf_norm, l1_norm, l2_norm};
 
+use linearspan_core::{MatMut, MatRef};
+
+use crate::dataset::FloatElement;
 use crate::{ArborError, Result};
+
+#[cold]
+fn map_binary_f64_error(
+    context: &'static str,
+    first_name: &str,
+    first_context: &'static str,
+    first: &[f64],
+    second_context: &'static str,
+    second: &[f64],
+    error: linearspan_core::Error,
+) -> ArborError {
+    if let linearspan_core::Error::NonFiniteInput { name, index } = error {
+        let (ctx, value) = if name == first_name {
+            (first_context, first[index])
+        } else {
+            (second_context, second[index])
+        };
+        return ArborError::InvalidFloat {
+            context: ctx,
+            index,
+            value,
+        };
+    }
+    ArborError::matrix(context, error)
+}
 
 /// Compute a fixed-order inner product for TreeSHAP weights and coefficients.
 /// LinearSpan retries an overflowing reduction on finite inputs with exact arithmetic.
 #[inline]
 pub fn dot(x: &[f64], y: &[f64]) -> Result<f64> {
     linearspan_blas::dot(x, y).map_err(|error| {
-        if let linearspan_core::Error::NonFiniteInput { index, .. } = error {
-            // LinearSpan checks the first operand before the second.
-            let (context, value) = if !x[index].is_finite() {
-                ("kernels::dot(x)", x[index])
+        map_binary_f64_error(
+            "kernels::dot",
+            "a",
+            "kernels::dot(x)",
+            x,
+            "kernels::dot(y)",
+            y,
+            error,
+        )
+    })
+}
+
+/// Compute a widening `f32 -> f64` inner product with 4-way ordered accumulators.
+#[inline]
+pub fn dot_f32(x: &[f32], y: &[f32]) -> Result<f64> {
+    linearspan_blas::dot_f32(x, y).map_err(|error| {
+        if let linearspan_core::Error::NonFiniteInput { name, index } = error {
+            let (context, value) = if name == "a" {
+                ("kernels::dot_f32(x)", f64::from(x[index]))
             } else {
-                ("kernels::dot(y)", y[index])
+                ("kernels::dot_f32(y)", f64::from(y[index]))
             };
             return ArborError::InvalidFloat {
                 context,
@@ -40,7 +89,7 @@ pub fn dot(x: &[f64], y: &[f64]) -> Result<f64> {
                 value,
             };
         }
-        ArborError::matrix("kernels::dot", error)
+        ArborError::matrix("kernels::dot_f32", error)
     })
 }
 
@@ -49,6 +98,207 @@ pub fn dot(x: &[f64], y: &[f64]) -> Result<f64> {
 #[inline]
 pub fn axpy(alpha: f64, x: &[f64], y: &mut [f64]) -> Result<()> {
     linearspan_blas::axpy(alpha, x, y).map_err(|error| ArborError::matrix("kernels::axpy", error))
+}
+
+/// Add `rhs` into `dst` elementwise (`dst[i] += rhs[i]`) using exact IEEE-754 addition.
+#[inline]
+pub fn vec_add_in_place(dst: &mut [f64], rhs: &[f64]) -> Result<()> {
+    linearspan_blas::vec_add_in_place(dst, rhs).map_err(|error| {
+        map_binary_f64_error(
+            "kernels::vec_add_in_place",
+            "dst",
+            "kernels::vec_add_in_place(dst)",
+            dst,
+            "kernels::vec_add_in_place(rhs)",
+            rhs,
+            error,
+        )
+    })
+}
+
+/// Subtract `rhs` from `dst` elementwise (`dst[i] -= rhs[i]`) using exact IEEE-754 subtraction.
+#[inline]
+pub fn vec_sub_in_place(dst: &mut [f64], rhs: &[f64]) -> Result<()> {
+    linearspan_blas::vec_sub_in_place(dst, rhs).map_err(|error| {
+        map_binary_f64_error(
+            "kernels::vec_sub_in_place",
+            "dst",
+            "kernels::vec_sub_in_place(dst)",
+            dst,
+            "kernels::vec_sub_in_place(rhs)",
+            rhs,
+            error,
+        )
+    })
+}
+
+/// Write `dst[i] = a[i] + b[i]` using exact IEEE-754 addition without mutating `a` or `b`.
+#[inline]
+pub fn vec_add_into(dst: &mut [f64], a: &[f64], b: &[f64]) -> Result<()> {
+    linearspan_blas::vec_add_into(dst, a, b).map_err(|error| {
+        map_binary_f64_error(
+            "kernels::vec_add_into",
+            "a",
+            "kernels::vec_add_into(a)",
+            a,
+            "kernels::vec_add_into(b)",
+            b,
+            error,
+        )
+    })
+}
+
+/// Write `dst[i] = a[i] - b[i]` using exact IEEE-754 subtraction without mutating `a` or `b`.
+#[inline]
+pub fn vec_sub_into(dst: &mut [f64], a: &[f64], b: &[f64]) -> Result<()> {
+    linearspan_blas::vec_sub_into(dst, a, b).map_err(|error| {
+        map_binary_f64_error(
+            "kernels::vec_sub_into",
+            "a",
+            "kernels::vec_sub_into(a)",
+            a,
+            "kernels::vec_sub_into(b)",
+            b,
+            error,
+        )
+    })
+}
+
+/// Write `dst[i] = alpha * x[i]` with upfront finiteness and overflow validation.
+#[inline]
+pub fn scale_into(dst: &mut [f64], alpha: f64, x: &[f64]) -> Result<()> {
+    linearspan_blas::scale_into(dst, alpha, x).map_err(|error| {
+        if let linearspan_core::Error::NonFiniteInput { name, index } = error {
+            let (context, value) = if name == "alpha" {
+                ("kernels::scale_into(alpha)", alpha)
+            } else {
+                ("kernels::scale_into(x)", x[index])
+            };
+            return ArborError::InvalidFloat {
+                context,
+                index,
+                value,
+            };
+        }
+        ArborError::matrix("kernels::scale_into", error)
+    })
+}
+
+/// Write the elementwise Hadamard product `dst[i] = a[i] * b[i]`.
+#[inline]
+pub fn hadamard_mul_into(dst: &mut [f64], a: &[f64], b: &[f64]) -> Result<()> {
+    linearspan_blas::hadamard_mul_into(dst, a, b).map_err(|error| {
+        map_binary_f64_error(
+            "kernels::hadamard_mul_into",
+            "a",
+            "kernels::hadamard_mul_into(a)",
+            a,
+            "kernels::hadamard_mul_into(b)",
+            b,
+            error,
+        )
+    })
+}
+
+/// Widen every `f32` entry of `src` into `dst` as `f64` (`dst[i] = f64::from(src[i])`).
+#[inline]
+pub fn widen_f32_to_f64(src: &[f32], dst: &mut [f64]) -> Result<()> {
+    linearspan_blas::widen_f32_to_f64(src, dst)
+        .map_err(|error| ArborError::matrix("kernels::widen_f32_to_f64", error))
+}
+
+/// Compute the overflow-safe Euclidean distance `||a - b||_2`.
+#[inline]
+pub fn l2_diff_norm(a: &[f64], b: &[f64]) -> Result<f64> {
+    linearspan_core::l2_diff_norm(a, b).map_err(|error| {
+        map_binary_f64_error(
+            "kernels::l2_diff_norm",
+            "a",
+            "kernels::l2_diff_norm(a)",
+            a,
+            "kernels::l2_diff_norm(b)",
+            b,
+            error,
+        )
+    })
+}
+
+/// Compute the Chebyshev distance `||a - b||_inf = max_i |a[i] - b[i]|`.
+#[inline]
+pub fn linf_diff_norm(a: &[f64], b: &[f64]) -> Result<f64> {
+    linearspan_core::linf_diff_norm(a, b).map_err(|error| {
+        map_binary_f64_error(
+            "kernels::linf_diff_norm",
+            "a",
+            "kernels::linf_diff_norm(a)",
+            a,
+            "kernels::linf_diff_norm(b)",
+            b,
+            error,
+        )
+    })
+}
+
+/// Return the earliest index maximizing `|x[i]|`, or `Ok(None)` if `x` is empty.
+#[inline]
+pub fn argmax_abs(x: &[f64]) -> Result<Option<usize>> {
+    linearspan_blas::argmax_abs(x).map_err(|error| {
+        if let linearspan_core::Error::NonFiniteInput { index, .. } = error {
+            return ArborError::InvalidFloat {
+                context: "kernels::argmax_abs",
+                index,
+                value: x[index],
+            };
+        }
+        ArborError::matrix("kernels::argmax_abs", error)
+    })
+}
+
+/// Compute a Neumaier compensated sum over `values` with exact fallback on high cancellation.
+#[inline]
+pub fn neumaier_sum(values: &[f64]) -> Result<f64> {
+    linearspan_core::neumaier_sum(values).map_err(|error| {
+        if let linearspan_core::Error::NonFiniteInput { index, .. } = error {
+            return ArborError::InvalidFloat {
+                context: "kernels::neumaier_sum",
+                index,
+                value: values[index],
+            };
+        }
+        ArborError::matrix("kernels::neumaier_sum", error)
+    })
+}
+
+/// Blocked row-major to column-major transpose of an `(n_rows, n_cols)` slice (`dst[c * n_rows + r] = src[r * n_cols + c]`).
+pub fn transpose_row_to_col<T: FloatElement>(
+    src: &[T],
+    n_rows: usize,
+    n_cols: usize,
+    dst: &mut [T],
+) -> Result<()> {
+    const CTX: &str = "kernels::transpose_row_to_col";
+    let src_mat = MatRef::from_row_major_slice(src, n_rows, n_cols)
+        .map_err(|e| ArborError::matrix(CTX, e))?;
+    let dst_mat = MatMut::from_col_major_slice_mut(dst, n_rows, n_cols)
+        .map_err(|e| ArborError::matrix(CTX, e))?;
+    linearspan_blas::transpose_tile_row_to_col(src_mat, dst_mat)
+        .map_err(|e| ArborError::matrix(CTX, e))
+}
+
+/// Blocked widening row-major to column-major transpose of an `(n_rows, n_cols)` slice into `f64`.
+pub fn transpose_row_to_col_widening<T: FloatElement>(
+    src: &[T],
+    n_rows: usize,
+    n_cols: usize,
+    dst: &mut [f64],
+) -> Result<()> {
+    const CTX: &str = "kernels::transpose_row_to_col_widening";
+    let src_mat = MatRef::from_row_major_slice(src, n_rows, n_cols)
+        .map_err(|e| ArborError::matrix(CTX, e))?;
+    let dst_mat = MatMut::from_col_major_slice_mut(dst, n_rows, n_cols)
+        .map_err(|e| ArborError::matrix(CTX, e))?;
+    linearspan_blas::transpose_tile_row_to_col_widening(src_mat, dst_mat)
+        .map_err(|e| ArborError::matrix(CTX, e))
 }
 
 pub use histogram::{
@@ -143,6 +393,61 @@ mod vector_tests {
         assert!(matches!(
             dot(&[f64::MAX], &[2.0]),
             Err(ArborError::InvalidData { .. })
+        ));
+
+        // Verify new 0.1.3 vector, norm, widening, and transpose wrappers.
+        let mut dst = [1.0, 2.0, 3.0];
+        vec_add_in_place(&mut dst, &[10.0, 20.0, 30.0]).unwrap();
+        assert_eq!(dst, [11.0, 22.0, 33.0]);
+        vec_sub_in_place(&mut dst, &[1.0, 2.0, 3.0]).unwrap();
+        assert_eq!(dst, [10.0, 20.0, 30.0]);
+
+        let mut out = [0.0; 3];
+        vec_add_into(&mut out, &[1.0, 2.0, 3.0], &[4.0, 5.0, 6.0]).unwrap();
+        assert_eq!(out, [5.0, 7.0, 9.0]);
+        vec_sub_into(&mut out, &[5.0, 7.0, 9.0], &[1.0, 2.0, 3.0]).unwrap();
+        assert_eq!(out, [4.0, 5.0, 6.0]);
+        scale_into(&mut out, 2.5, &[2.0, -4.0, 6.0]).unwrap();
+        assert_eq!(out, [5.0, -10.0, 15.0]);
+        hadamard_mul_into(&mut out, &[2.0, 3.0, 4.0], &[5.0, -2.0, 0.5]).unwrap();
+        assert_eq!(out, [10.0, -6.0, 2.0]);
+
+        assert_eq!(argmax_abs(&[1.0, -4.0, 4.0]).unwrap(), Some(1));
+        assert_eq!(l1_norm(&[1.0, -2.5, 3.5]), 7.0);
+        assert_eq!(inf_norm(&[1.0, -7.5, 3.5]), 7.5);
+        assert_eq!(l2_diff_norm(&[1.0, 5.0], &[4.0, 1.0]).unwrap(), 5.0);
+        assert_eq!(linf_diff_norm(&[1.0, 5.0], &[4.0, 1.0]).unwrap(), 4.0);
+        assert_eq!(dot_f32(&[2.0_f32, -3.0], &[4.0_f32, 5.0]).unwrap(), -7.0);
+        assert_eq!(neumaier_sum(&[1e20, 1.0, -1e20]).unwrap(), 1.0);
+
+        let mut widened = [0.0_f64; 3];
+        widen_f32_to_f64(&[1.5_f32, -2.25, 0.0], &mut widened).unwrap();
+        assert_eq!(widened, [1.5, -2.25, 0.0]);
+
+        let mut cm_f32 = [0.0_f32; 6];
+        let mut cm_f64 = [0.0_f64; 6];
+        transpose_row_to_col(&[1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0], 2, 3, &mut cm_f32).unwrap();
+        transpose_row_to_col_widening(&[1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0], 2, 3, &mut cm_f64)
+            .unwrap();
+        assert_eq!(cm_f32, [1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
+        assert_eq!(cm_f64, [1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
+
+        // Verify non-finite value recovery into ArborError::InvalidFloat.
+        assert!(matches!(
+            vec_add_into(&mut out, &[1.0, 2.0, 3.0], &[1.0, f64::NEG_INFINITY, 3.0]),
+            Err(ArborError::InvalidFloat {
+                context: "kernels::vec_add_into(b)",
+                index: 1,
+                value,
+            }) if value == f64::NEG_INFINITY
+        ));
+        assert!(matches!(
+            scale_into(&mut out, f64::NAN, &[1.0, 2.0, 3.0]),
+            Err(ArborError::InvalidFloat {
+                context: "kernels::scale_into(alpha)",
+                index: 0,
+                value,
+            }) if value.is_nan()
         ));
     }
 }

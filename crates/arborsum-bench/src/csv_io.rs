@@ -13,7 +13,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-use arborsum_core::{ArborError, Result, SyntheticDataset};
+use arborsum_core::{ArborError, Result, SyntheticDataset, check_slice_shape};
 
 /// Default write buffer capacity (`1 MiB`) for streaming dataset CSV files.
 pub const CSV_WRITE_BUF_BYTES: usize = 1024 * 1024;
@@ -47,21 +47,12 @@ pub fn write_dataset_csv<W: Write>(dataset: &SyntheticDataset, mut writer: W) ->
             reason: "dataset has zero feature columns".to_string(),
         });
     }
-    let expected_cells =
-        dataset
-            .n_rows
-            .checked_mul(dataset.n_cols)
-            .ok_or_else(|| ArborError::InvalidData {
-                context: "write_dataset_csv",
-                reason: "n_rows * n_cols overflows usize".to_string(),
-            })?;
-    if dataset.features.len() != expected_cells {
-        return Err(ArborError::ShapeMismatch {
-            context: "write_dataset_csv::features",
-            expected: expected_cells,
-            actual: dataset.features.len(),
-        });
-    }
+    check_slice_shape(
+        "write_dataset_csv::features",
+        dataset.features.len(),
+        dataset.n_rows,
+        dataset.n_cols,
+    )?;
     if dataset.targets.len() != dataset.n_rows {
         return Err(ArborError::ShapeMismatch {
             context: "write_dataset_csv::targets",

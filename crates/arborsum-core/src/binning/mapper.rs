@@ -7,6 +7,7 @@ use core::ops::Index;
 use crate::binning::math::{canonicalize_f64, safe_upper_bound_midpoint};
 use crate::binning::reservoir::ReservoirSampler;
 use crate::config::BinningConfig;
+use crate::dataset::validate_finite_slice_f64;
 use crate::error::{ArborError, Result};
 use crate::parallel::ThreadPool;
 use crate::types::FeatureKind;
@@ -406,14 +407,8 @@ impl BinMapper {
         }
 
         if let Some((last, interior)) = upper_bounds.split_last_mut() {
-            for (idx, ub) in interior.iter_mut().enumerate() {
-                if !ub.is_finite() {
-                    return Err(ArborError::InvalidFloat {
-                        context: "BinMapper::upper_bounds",
-                        index: idx,
-                        value: *ub,
-                    });
-                }
+            validate_finite_slice_f64("BinMapper::upper_bounds", interior)?;
+            for ub in interior.iter_mut() {
                 *ub = canonicalize_f64(*ub);
             }
             for idx in 1..interior.len() {

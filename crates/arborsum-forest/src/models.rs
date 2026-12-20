@@ -9,13 +9,14 @@
 //!   to `model.ensemble().predict_block_into(...)` (`M7-Trap-FOR-04`),
 //! - `0`-ULP `1T == NT` deterministic training, OOB predictions/scores, and MDI importances.
 
-use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
+use arborsum_core::kernels::vec_add_in_place;
 use arborsum_core::{
-    ArborError, BinMappers, BinningConfig, CacheLineAligned, ColMajorView, CsrView,
-    DeterminismConfig, FeatureKind, FlatTree, FloatElement, ParallelismConfig, QuantizedDataset,
-    Result, RowBlockView, RowMajorView, ThreadPool, TreeEnsemble, canonicalize_f64,
+    ArborError, BinMappers, BinningConfig, CacheLineAligned, DeterminismConfig, FeatureKind,
+    FlatTree, FloatElement, ParallelismConfig, QuantizedDataset, Result, RowBlockView,
+    RowMajorView, ThreadPool, TreeEnsemble, canonicalize_f64, check_slice_shape,
+    validate_row_block_no_inf, validate_slice_no_inf,
 };
 
 use crate::builder::{
@@ -32,173 +33,8 @@ use crate::impurity::{SplitStrategy, bitset_contains};
 /// configured thread pool rather than running inline on 1 thread.
 const CONVENIENCE_PARALLEL_PREDICT_WORK: usize = 8_192;
 
-/// Minimum matrix cells before parallelizing upfront `±inf` validation across `ThreadPool`.
-const PARALLEL_INF_SCAN_CELLS: usize = 16_384;
-
 /// Maximum stack-allocated worker slots for zero-allocation parallel batch inference.
 const MAX_INFER_WORKERS: usize = 64;
-
-/// Validates that a [`RowBlockView`] contains zero `±inf` values, returning
-/// [`ArborError::InvalidFloat`] at the lexicographically earliest `(row, col)` across all
-/// thread counts with zero heap allocations.
-pub(crate) fn validate_block_no_inf(
-    view: RowBlockView<'_>,
-    pool: &ThreadPool,
-    context: &'static str,
-) -> Result<()> {
-    let n_rows = view.n_rows();
-    let n_cols = view.n_cols();
-    let earliest = AtomicU64::new(u64::MAX);
-
-    let use_parallel =
-        pool.num_threads() > 1 && n_rows.saturating_mul(n_cols) >= PARALLEL_INF_SCAN_CELLS;
-
-    match view {
-        RowBlockView::RowMajorF32(v) => scan_row_major_inf(v, pool, use_parallel, &earliest),
-        RowBlockView::RowMajorF64(v) => scan_row_major_inf(v, pool, use_parallel, &earliest),
-        RowBlockView::ColMajorF32(v) => scan_col_major_inf(v, pool, use_parallel, &earliest),
-        RowBlockView::ColMajorF64(v) => scan_col_major_inf(v, pool, use_parallel, &earliest),
-        RowBlockView::CsrF32(v) => scan_csr_inf(v, pool, use_parallel, &earliest),
-        RowBlockView::CsrF64(v) => scan_csr_inf(v, pool, use_parallel, &earliest),
-    }
-
-    let min_key = earliest.load(Ordering::Relaxed);
-    if min_key != u64::MAX {
-        let row = (min_key >> 32) as usize;
-        let col = (min_key as u32) as usize;
-        let value = view.get_f64(row, col)?;
-        return Err(ArborError::InvalidFloat {
-            context,
-            index: row.saturating_mul(n_cols).saturating_add(col),
-            value,
-        });
-    }
-    Ok(())
-}
-
-#[inline]
-fn pack_row_col(row: usize, col: usize) -> u64 {
-    ((row as u64) << 32) | (col as u64)
-}
-
-fn scan_row_major_inf<T: FloatElement>(
-    view: RowMajorView<'_, T>,
-    pool: &ThreadPool,
-    use_parallel: bool,
-    earliest: &AtomicU64,
-) {
-    let n_rows = view.n_rows();
-    let n_cols = view.n_cols();
-    let data = view.data();
-    let scan_range = |rows: core::ops::Range<usize>| {
-        for r in rows {
-            if pack_row_col(r, 0) >= earliest.load(Ordering::Relaxed) {
-                return;
-            }
-            let row_slice = &data[r * n_cols..(r + 1) * n_cols];
-            for (c, &val) in row_slice.iter().enumerate() {
-                if val.to_f64().is_infinite() {
-                    earliest.fetch_min(pack_row_col(r, c), Ordering::Relaxed);
-                    return;
-                }
-            }
-        }
-    };
-    if use_parallel {
-        pool.for_each_range(n_rows, 64, scan_range);
-    } else {
-        scan_range(0..n_rows);
-    }
-}
-
-fn scan_col_major_inf<T: FloatElement>(
-    view: ColMajorView<'_, T>,
-    pool: &ThreadPool,
-    use_parallel: bool,
-    earliest: &AtomicU64,
-) {
-    let n_rows = view.n_rows();
-    let n_cols = view.n_cols();
-    let scan_cols = |cols: core::ops::Range<usize>| {
-        for c in cols {
-            if let Ok(col_slice) = view.col(c) {
-                let best_row = (earliest.load(Ordering::Relaxed) >> 32) as usize;
-                let limit = if best_row < n_rows {
-                    best_row + 1
-                } else {
-                    n_rows
-                };
-                for (r, &val) in col_slice.iter().enumerate().take(limit) {
-                    if val.to_f64().is_infinite() {
-                        earliest.fetch_min(pack_row_col(r, c), Ordering::Relaxed);
-                        break;
-                    }
-                }
-            }
-        }
-    };
-    if use_parallel && n_cols > 1 {
-        pool.for_each_range(n_cols, 1, scan_cols);
-    } else {
-        scan_cols(0..n_cols);
-    }
-}
-
-fn scan_csr_inf<T: FloatElement>(
-    view: CsrView<'_, T>,
-    pool: &ThreadPool,
-    use_parallel: bool,
-    earliest: &AtomicU64,
-) {
-    let n_rows = view.n_rows();
-    let scan_range = |rows: core::ops::Range<usize>| {
-        for r in rows {
-            if pack_row_col(r, 0) >= earliest.load(Ordering::Relaxed) {
-                return;
-            }
-            if let Ok((cols, vals)) = view.row(r) {
-                for (&c, &val) in cols.iter().zip(vals.iter()) {
-                    if val.to_f64().is_infinite() {
-                        earliest.fetch_min(pack_row_col(r, c as usize), Ordering::Relaxed);
-                        return;
-                    }
-                }
-            }
-        }
-    };
-    if use_parallel {
-        pool.for_each_range(n_rows, 64, scan_range);
-    } else {
-        scan_range(0..n_rows);
-    }
-}
-
-/// Validates a single raw row slice for exact feature count and zero `±inf` values.
-#[inline]
-pub(crate) fn validate_row_no_inf<T: FloatElement>(
-    row: &[T],
-    n_features: usize,
-    context: &'static str,
-) -> Result<()> {
-    if row.len() != n_features {
-        return Err(ArborError::ShapeMismatch {
-            context,
-            expected: n_features,
-            actual: row.len(),
-        });
-    }
-    for (col, &v) in row.iter().enumerate() {
-        let vf = v.to_f64();
-        if vf.is_infinite() {
-            return Err(ArborError::InvalidFloat {
-                context,
-                index: col,
-                value: vf,
-            });
-        }
-    }
-    Ok(())
-}
 
 /// Evaluates `tree` down to its terminal `leaf_id` assuming the caller already rejected `±inf`.
 #[inline]
@@ -307,9 +143,7 @@ fn eval_multiclass_proba_chunk(
                             as usize;
                     let base = tree_leaf_prob_offsets[t] + lid * num_classes;
                     let probs = &tree_leaf_probs[base..base + num_classes];
-                    for c in 0..num_classes {
-                        row_out[c] += probs[c];
-                    }
+                    vec_add_in_place(row_out, probs)?;
                 }
             }
         }
@@ -325,9 +159,7 @@ fn eval_multiclass_proba_chunk(
                         eval_leaf_id_unchecked_inf(&trees[t * num_classes], |f| row[f])? as usize;
                     let base = tree_leaf_prob_offsets[t] + lid * num_classes;
                     let probs = &tree_leaf_probs[base..base + num_classes];
-                    for c in 0..num_classes {
-                        row_out[c] += probs[c];
-                    }
+                    vec_add_in_place(row_out, probs)?;
                 }
             }
         }
@@ -342,9 +174,7 @@ fn eval_multiclass_proba_chunk(
                     })? as usize;
                     let base = tree_leaf_prob_offsets[t] + lid * num_classes;
                     let probs = &tree_leaf_probs[base..base + num_classes];
-                    for c in 0..num_classes {
-                        row_out[c] += probs[c];
-                    }
+                    vec_add_in_place(row_out, probs)?;
                 }
             }
         }
@@ -359,9 +189,7 @@ fn eval_multiclass_proba_chunk(
                     })? as usize;
                     let base = tree_leaf_prob_offsets[t] + lid * num_classes;
                     let probs = &tree_leaf_probs[base..base + num_classes];
-                    for c in 0..num_classes {
-                        row_out[c] += probs[c];
-                    }
+                    vec_add_in_place(row_out, probs)?;
                 }
             }
         }
@@ -380,9 +208,7 @@ fn eval_multiclass_proba_chunk(
                     })? as usize;
                     let base = tree_leaf_prob_offsets[t] + lid * num_classes;
                     let probs = &tree_leaf_probs[base..base + num_classes];
-                    for c in 0..num_classes {
-                        row_out[c] += probs[c];
-                    }
+                    vec_add_in_place(row_out, probs)?;
                 }
             }
         }
@@ -401,9 +227,7 @@ fn eval_multiclass_proba_chunk(
                     })? as usize;
                     let base = tree_leaf_prob_offsets[t] + lid * num_classes;
                     let probs = &tree_leaf_probs[base..base + num_classes];
-                    for c in 0..num_classes {
-                        row_out[c] += probs[c];
-                    }
+                    vec_add_in_place(row_out, probs)?;
                 }
             }
         }
@@ -461,7 +285,7 @@ impl FittedClassifierCore {
         out: &mut [f64],
         context: &'static str,
     ) -> Result<()> {
-        validate_row_no_inf(row, self.n_features(), context)?;
+        validate_slice_no_inf(row, self.n_features(), context)?;
         if out.len() != self.num_classes {
             return Err(ArborError::ShapeMismatch {
                 context,
@@ -488,9 +312,7 @@ impl FittedClassifierCore {
             let lid = eval_leaf_id_unchecked_inf(&trees[t * k], |f| row[f].to_f64())? as usize;
             let base = self.tree_leaf_prob_offsets[t] + lid * k;
             let probs = &self.tree_leaf_probs[base..base + k];
-            for c in 0..k {
-                out[c] += probs[c];
-            }
+            vec_add_in_place(out, probs)?;
         }
         Ok(())
     }
@@ -510,23 +332,7 @@ impl FittedClassifierCore {
             });
         }
         let n_rows = view.n_rows();
-        let expected_out =
-            n_rows
-                .checked_mul(self.num_classes)
-                .ok_or_else(|| ArborError::InvalidData {
-                    context: CTX,
-                    reason: format!(
-                        "n_rows ({n_rows}) * num_classes ({}) overflows usize",
-                        self.num_classes
-                    ),
-                })?;
-        if out.len() != expected_out {
-            return Err(ArborError::ShapeMismatch {
-                context: CTX,
-                expected: expected_out,
-                actual: out.len(),
-            });
-        }
+        check_slice_shape(CTX, out.len(), n_rows, self.num_classes)?;
 
         if self.num_classes == 2 {
             // Zero-allocation in-place trick: write `p1` into second half `out[n_rows..2*n_rows]`
@@ -544,7 +350,7 @@ impl FittedClassifierCore {
 
         // Multiclass `K >= 3`: upfront parallel `±inf` scan, then zero-allocation parallel
         // 1-traversal-per-tree evaluation (`0`-ULP identical to `self.ensemble()`).
-        validate_block_no_inf(view, pool, CTX)?;
+        validate_row_block_no_inf(view, Some(pool), CTX)?;
 
         let work = n_rows.saturating_mul(self.n_trees);
         let n_parts = if pool.num_threads() <= 1 || work < CONVENIENCE_PARALLEL_PREDICT_WORK {

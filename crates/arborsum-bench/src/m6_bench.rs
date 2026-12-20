@@ -47,6 +47,9 @@ use arborsum::{
     FlatTree, GbdtBooster, GbdtModel, Metric, MulticlassLogLoss, ObjectiveSpec, PostTransform,
     Result, RowBlockView, RowMajorView, TreeEnsemble, TreeGrowthConfig, TreeGrowthPolicy,
 };
+use arborsum_core::kernels::{
+    transpose_row_to_col, transpose_row_to_col_widening, widen_f32_to_f64,
+};
 use arborsum_core::{
     AlignedVec, BinningConfig, CpuTopology, DEFAULT_SPIN_ITERS, DeterminismConfig, GradHess,
     HistBin, KernelBackend, OrderedGradBuf, ParallelMode, ParallelismConfig, QuantizedDataset,
@@ -63,7 +66,10 @@ use crate::oracle::{
     DEFAULT_LIGHTGBM_EXE, DEFAULT_XGBOOST_EXE, ENV_LIGHTGBM_BIN, ENV_XGBOOST_BIN, ResolvedBinary,
     XgbPhaseMetrics, categorical_feature_indices, resolve_oracle_binary_with,
 };
-use crate::parity::{ParityMetrics, compute_parity, eval_regression_metrics};
+use crate::parity::{
+    ParityMetrics, assert_f64_slice_bit_exact, compute_parity, eval_regression_metrics,
+    max_abs_diff_f64, median_f64, multiclass_accuracy_from_probs, split_train_row_count,
+};
 use crate::perf::{
     CommandRunOptions, PerfAvailability, PerfStatSummary, probe_perf_availability,
     read_self_peak_rss_kb, run_monitored_command, validate_cpu_list,
@@ -1143,7 +1149,8 @@ fn run_suite1_interop_parity(
             RowMajorView::try_new(&train_ds.features, train_ds.n_rows, train_ds.n_cols)?;
         let test_view_f32 =
             RowMajorView::try_new(&test_ds.features, test_ds.n_rows, test_ds.n_cols)?;
-        let test_f64: Vec<f64> = test_ds.features.iter().map(|&v| f64::from(v)).collect();
+        let mut test_f64 = vec![0.0_f64; test_ds.features.len()];
+        widen_f32_to_f64(&test_ds.features, &mut test_f64)?;
         let test_view_f64 = RowMajorView::try_new(&test_f64, test_ds.n_rows, test_ds.n_cols)?;
 
         // Fit deterministic ArborSum GbdtModel.
@@ -2073,16 +2080,15 @@ struct InferMatrixViews {
 
 impl InferMatrixViews {
     fn from_row_major_f32(rm_f32: Vec<f32>, n_rows: usize, n_cols: usize) -> Self {
-        let rm_f64: Vec<f64> = rm_f32.iter().map(|&v| f64::from(v)).collect();
-        let mut cm_f32 = Vec::with_capacity(n_rows * n_cols);
-        let mut cm_f64 = Vec::with_capacity(n_rows * n_cols);
-        for c in 0..n_cols {
-            for r in 0..n_rows {
-                let v = rm_f32[r * n_cols + c];
-                cm_f32.push(v);
-                cm_f64.push(f64::from(v));
-            }
-        }
+        let len = rm_f32.len();
+        let mut rm_f64 = vec![0.0_f64; len];
+        widen_f32_to_f64(&rm_f32, &mut rm_f64).expect("InferMatrixViews rm_f64 shape");
+        let mut cm_f32 = vec![0.0_f32; len];
+        transpose_row_to_col(&rm_f32, n_rows, n_cols, &mut cm_f32)
+            .expect("InferMatrixViews cm_f32 transpose");
+        let mut cm_f64 = vec![0.0_f64; len];
+        transpose_row_to_col_widening(&rm_f32, n_rows, n_cols, &mut cm_f64)
+            .expect("InferMatrixViews cm_f64 transpose");
         let mut csr_indptr = Vec::with_capacity(n_rows + 1);
         let mut csr_indices = Vec::new();
         let mut csr_vals_f32 = Vec::new();
@@ -4437,62 +4443,11 @@ where
     Ok((val, median_f64(&mut times_ms)?))
 }
 
-fn median_f64(samples: &mut [f64]) -> Result<f64> {
-    if samples.is_empty() {
-        return Err(ArborError::InvalidData {
-            context: "median_f64",
-            reason: "empty timing sample slice".to_string(),
-        });
-    }
-    samples.sort_by(f64::total_cmp);
-    let mid = samples.len() / 2;
-    if samples.len().is_multiple_of(2) {
-        Ok(0.5 * (samples[mid - 1] + samples[mid]))
-    } else {
-        Ok(samples[mid])
-    }
-}
-
-fn split_train_row_count(n_rows: usize, train_fraction: f64) -> usize {
-    ((n_rows as f64) * train_fraction)
-        .round()
-        .clamp(1.0, (n_rows.saturating_sub(1)).max(1) as f64) as usize
-}
-
-fn max_abs_diff_f64(a: &[f64], b: &[f64]) -> f64 {
-    a.iter()
-        .zip(b.iter())
-        .fold(0.0_f64, |acc, (&x, &y)| acc.max((x - y).abs()))
-}
-
 fn is_bit_exact_f64(a: &[f64], b: &[f64]) -> bool {
     a.len() == b.len()
         && a.iter()
             .zip(b.iter())
             .all(|(&x, &y)| x.to_bits() == y.to_bits())
-}
-
-fn assert_f64_slice_bit_exact(context: &'static str, lhs: &[f64], rhs: &[f64]) -> Result<()> {
-    if lhs.len() != rhs.len() {
-        return Err(ArborError::ShapeMismatch {
-            context,
-            expected: lhs.len(),
-            actual: rhs.len(),
-        });
-    }
-    for (idx, (&a, &b)) in lhs.iter().zip(rhs.iter()).enumerate() {
-        if a.to_bits() != b.to_bits() {
-            return Err(ArborError::InvalidData {
-                context,
-                reason: format!(
-                    "0-ULP mismatch at index {idx}: lhs={a:?} (0x{:016x}) vs rhs={b:?} (0x{:016x})",
-                    a.to_bits(),
-                    b.to_bits()
-                ),
-            });
-        }
-    }
-    Ok(())
 }
 
 fn assert_hist_bit_exact(
@@ -4529,57 +4484,6 @@ fn assert_hist_bit_exact(
         }
     }
     Ok(())
-}
-
-fn multiclass_accuracy_from_probs(
-    targets: &[f32],
-    probs: &[f64],
-    num_classes: usize,
-) -> Result<f64> {
-    let expected =
-        targets
-            .len()
-            .checked_mul(num_classes)
-            .ok_or_else(|| ArborError::InvalidData {
-                context: "multiclass_accuracy_from_probs",
-                reason: "n_rows * num_classes overflow".to_string(),
-            })?;
-    if probs.len() != expected {
-        return Err(ArborError::ShapeMismatch {
-            context: "multiclass_accuracy_from_probs",
-            expected,
-            actual: probs.len(),
-        });
-    }
-    if targets.is_empty() {
-        return Err(ArborError::InvalidData {
-            context: "multiclass_accuracy_from_probs",
-            reason: "empty targets".to_string(),
-        });
-    }
-    let mut correct = 0usize;
-    for (r, &y) in targets.iter().enumerate() {
-        let row = &probs[r * num_classes..(r + 1) * num_classes];
-        let mut best_k = 0usize;
-        let mut best_p = f64::NEG_INFINITY;
-        for (k, &p) in row.iter().enumerate() {
-            if !p.is_finite() {
-                return Err(ArborError::InvalidFloat {
-                    context: "multiclass_accuracy_from_probs",
-                    index: r * num_classes + k,
-                    value: p,
-                });
-            }
-            if p > best_p {
-                best_p = p;
-                best_k = k;
-            }
-        }
-        if best_k == (y as usize) {
-            correct += 1;
-        }
-    }
-    Ok(correct as f64 / targets.len() as f64)
 }
 
 fn join_usize_csv(vals: &[usize]) -> String {

@@ -55,12 +55,15 @@ use arborsum_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::csv_io::{read_predictions_file, write_dataset_csv_file};
-use crate::m1_bench::{LatencyStats, TopologySummary};
+use crate::m1_bench::{LatencyStats, TopologySummary, compute_latency_stats_from_durations};
 use crate::oracle::{
     DEFAULT_LIGHTGBM_EXE, DEFAULT_XGBOOST_EXE, ENV_LIGHTGBM_BIN, ENV_XGBOOST_BIN, GroundTruthEval,
     ResolvedBinary, XgbPhaseMetrics, resolve_oracle_binary_with, scale_slug,
 };
-use crate::parity::{ParityMetrics, compute_parity, eval_binary_metrics, eval_regression_metrics};
+use crate::parity::{
+    ParityMetrics, assert_f64_slice_bit_exact, compute_parity, eval_binary_metrics,
+    eval_regression_metrics, split_train_row_count,
+};
 use crate::perf::{
     CommandRunOptions, PerfAvailability, PerfStatSummary, probe_perf_availability,
     read_self_peak_rss_kb, run_monitored_command, validate_cpu_list,
@@ -2928,7 +2931,8 @@ fn run_inference_latency_suite(
 
     let train_view = RowMajorView::try_new(&train_ds.features, train_ds.n_rows, train_ds.n_cols)?;
     let test_view = RowMajorView::try_new(&test_ds.features, test_ds.n_rows, test_ds.n_cols)?;
-    let test_features_f64: Vec<f64> = test_ds.features.iter().map(|&v| f64::from(v)).collect();
+    let mut test_features_f64 = vec![0.0_f64; test_ds.features.len()];
+    arborsum_core::kernels::widen_f32_to_f64(&test_ds.features, &mut test_features_f64)?;
 
     // Quantize once and reuse across `50`-tree and `200`-tree model fits.
     let base_policy = TreeGrowthPolicy::LeafWise {
@@ -3505,12 +3509,6 @@ fn parse_numerical_workload_slug(slug: &str) -> Result<WorkloadKind> {
     }
 }
 
-fn split_train_row_count(n_rows: usize, train_fraction: f64) -> usize {
-    ((n_rows as f64) * train_fraction)
-        .round()
-        .clamp(1.0, (n_rows.saturating_sub(1)).max(1) as f64) as usize
-}
-
 fn evaluate_predictions(test_ds: &SyntheticDataset, preds: &[f64]) -> Result<GroundTruthEval> {
     if test_ds.kind.is_binary() {
         Ok(GroundTruthEval::Binary(eval_binary_metrics(
@@ -3523,29 +3521,6 @@ fn evaluate_predictions(test_ds: &SyntheticDataset, preds: &[f64]) -> Result<Gro
             preds,
         )?))
     }
-}
-
-fn assert_f64_slice_bit_exact(context: &'static str, lhs: &[f64], rhs: &[f64]) -> Result<()> {
-    if lhs.len() != rhs.len() {
-        return Err(ArborError::ShapeMismatch {
-            context,
-            expected: lhs.len(),
-            actual: rhs.len(),
-        });
-    }
-    for (idx, (&a, &b)) in lhs.iter().zip(rhs.iter()).enumerate() {
-        if a.to_bits() != b.to_bits() {
-            return Err(ArborError::InvalidData {
-                context,
-                reason: format!(
-                    "0-ULP mismatch at index {idx}: lhs={a:e} (0x{:016x}) != rhs={b:e} (0x{:016x})",
-                    a.to_bits(),
-                    b.to_bits()
-                ),
-            });
-        }
-    }
-    Ok(())
 }
 
 #[inline]
@@ -3572,66 +3547,6 @@ fn checksum_f64_slice(values: &[f64]) -> u64 {
         hash = fnv1a_u64(hash, v.to_bits());
     }
     hash
-}
-
-fn compute_latency_stats_from_durations(
-    durations_ns: &[u128],
-    batch_size: usize,
-) -> Result<LatencyStats> {
-    if durations_ns.is_empty() || batch_size == 0 {
-        return Err(ArborError::InvalidData {
-            context: "compute_latency_stats_from_durations",
-            reason: format!(
-                "invalid timing samples (len={}, batch_size={batch_size})",
-                durations_ns.len()
-            ),
-        });
-    }
-
-    let n = durations_ns.len();
-    let divisor = batch_size as f64;
-    let mut samples = Vec::with_capacity(n);
-    let mut sum_ns = 0.0f64;
-    let mut total_raw_ns = 0u128;
-
-    for &raw in durations_ns {
-        total_raw_ns = total_raw_ns.saturating_add(raw);
-        let dt = (raw as f64) / divisor;
-        samples.push(dt);
-        sum_ns += dt;
-    }
-
-    samples.sort_by(f64::total_cmp);
-
-    let quantile = |q: f64| -> f64 {
-        let pos = q * (n as f64);
-        let idx = if pos <= 1.0 {
-            0
-        } else {
-            (pos.ceil() as usize).saturating_sub(1).min(n - 1)
-        };
-        samples.get(idx).copied().unwrap_or(0.0)
-    };
-
-    let min_ns = samples.first().copied().unwrap_or(0.0);
-    let max_ns = samples.last().copied().unwrap_or(0.0);
-    let median_ns = if n % 2 == 1 {
-        samples.get(n / 2).copied().unwrap_or(0.0)
-    } else {
-        let lo = samples.get(n / 2 - 1).copied().unwrap_or(0.0);
-        let hi = samples.get(n / 2).copied().unwrap_or(0.0);
-        0.5 * (lo + hi)
-    };
-
-    Ok(LatencyStats {
-        min_ns,
-        median_ns,
-        p95_ns: quantile(0.95),
-        p99_ns: quantile(0.99),
-        max_ns,
-        mean_ns: sum_ns / (n as f64),
-        total_ms: (total_raw_ns as f64) * 1e-6,
-    })
 }
 
 fn format_perf_availability(avail: &PerfAvailability) -> String {

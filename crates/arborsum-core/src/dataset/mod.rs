@@ -33,4 +33,7 @@ pub use row_major_bin::{
 };
 pub use views::{
     ColMajorColsIter, ColMajorView, CsrView, FloatElement, RowBlockView, RowMajorView,
+    check_slice_shape, validate_col_major_no_inf, validate_csr_no_inf, validate_finite_slice_f32,
+    validate_finite_slice_f64, validate_row_block_no_inf, validate_row_major_no_inf,
+    validate_slice_no_inf,
 };

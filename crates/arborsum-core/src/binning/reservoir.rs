@@ -1523,38 +1523,7 @@ fn fit_single_column(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn dense_to_col_major<T: Copy>(row_major: &[T], n_rows: usize, n_cols: usize) -> Vec<T> {
-        let mut out = Vec::with_capacity(row_major.len());
-        for c in 0..n_cols {
-            for r in 0..n_rows {
-                out.push(row_major[r * n_cols + c]);
-            }
-        }
-        out
-    }
-
-    fn dense_to_csr(
-        row_major: &[f32],
-        n_rows: usize,
-        n_cols: usize,
-    ) -> (Vec<usize>, Vec<u32>, Vec<f32>) {
-        let mut indptr = Vec::with_capacity(n_rows + 1);
-        let mut indices = Vec::new();
-        let mut values = Vec::new();
-        indptr.push(0);
-        for r in 0..n_rows {
-            for c in 0..n_cols {
-                let v = row_major[r * n_cols + c];
-                if v.is_nan() || v != 0.0 {
-                    indices.push(c as u32);
-                    values.push(v);
-                }
-            }
-            indptr.push(values.len());
-        }
-        (indptr, indices, values)
-    }
+    use crate::dataset::views::test_helpers::{dense_to_col_major, dense_to_csr};
 
     fn build_mixed_matrix(n_rows: usize, seed: u64) -> (Vec<FeatureKind>, Vec<f32>) {
         // 6 diverse columns:

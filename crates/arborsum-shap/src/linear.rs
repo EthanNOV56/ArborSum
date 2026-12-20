@@ -718,9 +718,7 @@ fn prepare_edge_dynamic(
             if z_e == 0.0 {
                 return EdgeAction::Prune;
             }
-            for q in 0..nq {
-                p_child[q] = p_parent[q] * z_e;
-            }
+            let _ = arborsum_core::kernels::scale_into(&mut p_child[..nq], z_e, &p_parent[..nq]);
             return EdgeAction::VisitNoDelta {
                 mutated_state: false,
             };

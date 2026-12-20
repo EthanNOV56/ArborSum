@@ -5,8 +5,8 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use arborsum_core::{
-    ArborError, ColMajorView, ParallelismConfig, PerThreadScratch, Result, RowBlockView,
-    RowMajorView, ThreadPool, TreeEnsemble,
+    ArborError, ColMajorView, FloatElement, ParallelismConfig, PerThreadScratch, Result,
+    RowBlockView, RowMajorView, ThreadPool, TreeEnsemble,
 };
 
 use crate::config::{
@@ -29,7 +29,7 @@ use crate::path_dependent::{
 };
 use crate::routing::{
     BetaWeightTable, ColMajorContigSource, ColMajorStridedSource, CompiledShapTree, CsrSource,
-    MatrixRows, RowHandle, RowMajorSource, ShapFloat, compile_tree_for_interventional,
+    MatrixRows, RowHandle, RowMajorSource, compile_tree_for_interventional,
     compile_tree_from_leaf_counts, compile_tree_from_stats, route_row_to_leaf,
     validate_block_no_inf, validate_single_row_no_inf,
 };
@@ -1057,7 +1057,7 @@ impl TreeShapExplainer {
         Ok(())
     }
 
-    fn eval_col_major_with_workspace<T: ShapFloat>(
+    fn eval_col_major_with_workspace<T: FloatElement>(
         &self,
         view: ColMajorView<'_, T>,
         out: &mut [f64],
@@ -1126,7 +1126,7 @@ impl TreeShapExplainer {
         Ok(())
     }
 
-    fn eval_interactions_col_major<T: ShapFloat>(
+    fn eval_interactions_col_major<T: FloatElement>(
         &self,
         view: ColMajorView<'_, T>,
         out: &mut [f64],
@@ -1312,7 +1312,7 @@ fn count_and_compile_trees<M: MatrixRows>(
     Ok(())
 }
 
-fn count_and_compile_col_major<T: ShapFloat>(
+fn count_and_compile_col_major<T: FloatElement>(
     raw_trees: &[arborsum_core::FlatTree],
     view: ColMajorView<'_, T>,
     pool: &ThreadPool,
@@ -1756,7 +1756,7 @@ impl InterventionalTreeShapExplainer {
         Ok(())
     }
 
-    fn eval_col_major_with_workspace<T: ShapFloat>(
+    fn eval_col_major_with_workspace<T: FloatElement>(
         &self,
         view: ColMajorView<'_, T>,
         out: &mut [f64],

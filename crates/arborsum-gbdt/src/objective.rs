@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 use arborsum_core::config::{DeterminismConfig, ObjectiveSpec, RegularizationConfig};
+use arborsum_core::dataset::check_slice_shape;
 use arborsum_core::error::{ArborError, Result};
 use arborsum_core::kernels::{
     LambdaRankScratch, QuantileRenewalParams, binary_logloss_init_score,
@@ -152,19 +153,7 @@ pub trait Objective: Send + Sync + core::fmt::Debug {
             return self.compute_gradients(scores, data, 0, out_gh, pool);
         }
         let n_rows = data.targets.len();
-        let expected = n_rows
-            .checked_mul(k)
-            .ok_or_else(|| ArborError::InvalidData {
-                context: "Objective::compute_all_gradients",
-                reason: format!("n_rows ({n_rows}) * num_outputs ({k}) overflows usize"),
-            })?;
-        if out_gh.len() != expected {
-            return Err(ArborError::ShapeMismatch {
-                context: "Objective::compute_all_gradients",
-                expected,
-                actual: out_gh.len(),
-            });
-        }
+        check_slice_shape("Objective::compute_all_gradients", out_gh.len(), n_rows, k)?;
         for out_idx in 0..k {
             let dst = &mut out_gh[out_idx * n_rows..(out_idx + 1) * n_rows];
             self.compute_gradients(scores, data, out_idx, dst, pool)?;

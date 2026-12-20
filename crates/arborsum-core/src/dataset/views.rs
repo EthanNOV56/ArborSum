@@ -7,12 +7,369 @@
 #![deny(unsafe_code)]
 
 use core::ops::Range;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 pub use linearspan_core::Float as FloatElement;
 use linearspan_core::{CsrStorage, MatMut, MatRef};
 
 use crate::error::{ArborError, Result};
+use crate::parallel::ThreadPool;
 use crate::synthetic::CsrMatrix;
+
+/// Minimum matrix cells before parallelizing upfront `±inf` validation across [`ThreadPool`].
+#[cfg(not(miri))]
+const PARALLEL_VALIDATE_CELLS: usize = 16_384;
+#[cfg(miri)]
+const PARALLEL_VALIDATE_CELLS: usize = 64;
+
+/// Validates that `nrows * ncols` does not overflow `usize` and equals `len`, returning the
+/// checked element count `nrows * ncols`.
+#[inline]
+pub fn check_slice_shape(
+    context: &'static str,
+    len: usize,
+    nrows: usize,
+    ncols: usize,
+) -> Result<usize> {
+    linearspan_core::check_slice_shape(len, nrows, ncols)
+        .map_err(|e| ArborError::matrix(context, e))
+}
+
+/// Validates that every `f64` entry in `values` is finite (`!is_nan() && !is_infinite()`),
+/// returning [`ArborError::InvalidFloat`] at the earliest offending index with its exact value.
+#[inline]
+pub fn validate_finite_slice_f64(context: &'static str, values: &[f64]) -> Result<()> {
+    linearspan_core::validate_finite_slice_named(context, values).map_err(|error| {
+        if let linearspan_core::Error::NonFiniteInput { index, .. } = error {
+            return ArborError::InvalidFloat {
+                context,
+                index,
+                value: values[index],
+            };
+        }
+        ArborError::matrix(context, error)
+    })
+}
+
+/// Validates that every `f32` entry in `values` is finite (`!is_nan() && !is_infinite()`),
+/// returning [`ArborError::InvalidFloat`] at the earliest offending index with its exact value.
+#[inline]
+pub fn validate_finite_slice_f32(context: &'static str, values: &[f32]) -> Result<()> {
+    linearspan_core::validate_finite_slice_f32_named(context, values).map_err(|error| {
+        if let linearspan_core::Error::NonFiniteInput { index, .. } = error {
+            return ArborError::InvalidFloat {
+                context,
+                index,
+                value: f64::from(values[index]),
+            };
+        }
+        ArborError::matrix(context, error)
+    })
+}
+
+/// Native-width finiteness fast-reject before checking infinity, avoiding `f32 -> f64`
+/// widening on finite cells in hot validation loops.
+#[inline(always)]
+fn is_inf_native<T: FloatElement>(v: T) -> bool {
+    !v.is_finite_val() && v.to_f64().is_infinite()
+}
+
+/// Validates a single feature row slice for length parity (`expected_len`) and absence of `±inf`.
+///
+/// `NaN` values are explicitly permitted because tree models treat `NaN` as missing values.
+#[inline]
+pub fn validate_slice_no_inf<T: FloatElement>(
+    row: &[T],
+    expected_len: usize,
+    context: &'static str,
+) -> Result<()> {
+    if row.len() != expected_len {
+        return Err(ArborError::ShapeMismatch {
+            context,
+            expected: expected_len,
+            actual: row.len(),
+        });
+    }
+    for (col, &raw) in row.iter().enumerate() {
+        if is_inf_native(raw) {
+            return Err(ArborError::InvalidFloat {
+                context,
+                index: col,
+                value: raw.to_f64(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Packs `(row, col)` (each `< u32::MAX`) into a lexicographically sortable `u64` key strictly
+/// less than `u64::MAX`.
+#[inline(always)]
+fn pack_row_col_key(row: usize, col: usize) -> u64 {
+    ((row as u64) << 32) | (col as u64)
+}
+
+/// Validates all cells of a [`RowMajorView`] for `±inf`, returning the lexicographically earliest
+/// `(row, col)` violation deterministically across `1..=N` threads with zero heap allocations.
+///
+/// `NaN` values are permitted (missing-value routing).
+pub fn validate_row_major_no_inf<T: FloatElement>(
+    view: RowMajorView<'_, T>,
+    pool: Option<&ThreadPool>,
+    context: &'static str,
+) -> Result<()> {
+    let n_rows = view.n_rows();
+    let n_cols = view.n_cols();
+    let data = view.data();
+
+    let Some(pool) = pool.filter(|p| {
+        p.num_threads() > 1 && n_rows.saturating_mul(n_cols) >= PARALLEL_VALIDATE_CELLS
+    }) else {
+        for r in 0..n_rows {
+            let row_slice = &data[r * n_cols..(r + 1) * n_cols];
+            for (c, &raw) in row_slice.iter().enumerate() {
+                if is_inf_native(raw) {
+                    return Err(ArborError::InvalidFloat {
+                        context,
+                        index: r.saturating_mul(n_cols).saturating_add(c),
+                        value: raw.to_f64(),
+                    });
+                }
+            }
+        }
+        return Ok(());
+    };
+
+    let earliest = AtomicU64::new(u64::MAX);
+    #[cfg(not(miri))]
+    let min_grain = (PARALLEL_VALIDATE_CELLS / n_cols.max(1)).clamp(64, 4096);
+    #[cfg(miri)]
+    let min_grain = (PARALLEL_VALIDATE_CELLS / n_cols.max(1)).clamp(8, 32);
+
+    pool.for_each_range(n_rows, min_grain, |row_range| {
+        for r in row_range {
+            if pack_row_col_key(r, 0) >= earliest.load(Ordering::Relaxed) {
+                break;
+            }
+            let row_slice = &data[r * n_cols..(r + 1) * n_cols];
+            for (c, &raw) in row_slice.iter().enumerate() {
+                if is_inf_native(raw) {
+                    earliest.fetch_min(pack_row_col_key(r, c), Ordering::Relaxed);
+                    return;
+                }
+            }
+        }
+    });
+
+    let best = earliest.load(Ordering::Relaxed);
+    if best != u64::MAX {
+        let row = (best >> 32) as usize;
+        let col = (best & 0xFFFF_FFFF) as usize;
+        let val = view.get(row, col)?.to_f64();
+        return Err(ArborError::InvalidFloat {
+            context,
+            index: row.saturating_mul(n_cols).saturating_add(col),
+            value: val,
+        });
+    }
+    Ok(())
+}
+
+/// Validates all cells of a [`ColMajorView`] for `±inf`, returning the lexicographically earliest
+/// `(row, col)` violation deterministically across `1..=N` threads with zero heap allocations.
+///
+/// `NaN` values are permitted (missing-value routing).
+pub fn validate_col_major_no_inf<T: FloatElement>(
+    view: ColMajorView<'_, T>,
+    pool: Option<&ThreadPool>,
+    context: &'static str,
+) -> Result<()> {
+    let n_rows = view.n_rows();
+    let n_cols = view.n_cols();
+
+    let Some(pool) = pool.filter(|p| {
+        p.num_threads() > 1 && n_rows.saturating_mul(n_cols) >= PARALLEL_VALIDATE_CELLS
+    }) else {
+        let mut best_row = n_rows;
+        let mut best_col = 0usize;
+        let mut best_val = 0.0_f64;
+        for c in 0..n_cols {
+            if best_row == 0 {
+                break;
+            }
+            let col_slice = view.col_slice(c, 0..best_row)?;
+            for (r, &raw) in col_slice.iter().enumerate() {
+                if is_inf_native(raw) {
+                    best_row = r;
+                    best_col = c;
+                    best_val = raw.to_f64();
+                    break;
+                }
+            }
+        }
+        if best_row < n_rows {
+            return Err(ArborError::InvalidFloat {
+                context,
+                index: best_row.saturating_mul(n_cols).saturating_add(best_col),
+                value: best_val,
+            });
+        }
+        return Ok(());
+    };
+
+    let earliest = AtomicU64::new(u64::MAX);
+    #[cfg(not(miri))]
+    let min_grain = (PARALLEL_VALIDATE_CELLS / n_cols.max(1)).clamp(64, 4096);
+    #[cfg(miri)]
+    let min_grain = (PARALLEL_VALIDATE_CELLS / n_cols.max(1)).clamp(8, 32);
+
+    pool.for_each_range(n_rows, min_grain, |row_range| {
+        let start_r = row_range.start;
+        if pack_row_col_key(start_r, 0) >= earliest.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut local_limit = row_range.end - start_r;
+        let mut local_best = u64::MAX;
+        for c in 0..n_cols {
+            if local_limit == 0 {
+                break;
+            }
+            let global_best = earliest.load(Ordering::Relaxed);
+            let global_best_row = (global_best >> 32) as usize;
+            if global_best != u64::MAX {
+                if global_best_row < start_r {
+                    break;
+                }
+                let global_cap = (global_best_row - start_r).saturating_add(1);
+                if global_cap < local_limit {
+                    local_limit = global_cap;
+                }
+            }
+            if let Ok(col_slice) = view.col_slice(c, start_r..start_r + local_limit) {
+                for (off, &raw) in col_slice.iter().enumerate() {
+                    if is_inf_native(raw) {
+                        let key = pack_row_col_key(start_r + off, c);
+                        if key < local_best {
+                            local_best = key;
+                            local_limit = off;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if local_best != u64::MAX {
+            earliest.fetch_min(local_best, Ordering::Relaxed);
+        }
+    });
+
+    let best = earliest.load(Ordering::Relaxed);
+    if best != u64::MAX {
+        let row = (best >> 32) as usize;
+        let col = (best & 0xFFFF_FFFF) as usize;
+        let val = view.get(row, col)?.to_f64();
+        return Err(ArborError::InvalidFloat {
+            context,
+            index: row.saturating_mul(n_cols).saturating_add(col),
+            value: val,
+        });
+    }
+    Ok(())
+}
+
+/// Validates all explicitly stored entries of a [`CsrView`] for `±inf`, returning the
+/// lexicographically earliest `(row, col)` violation deterministically across `1..=N` threads
+/// with zero heap allocations.
+///
+/// `NaN` values are permitted (missing-value routing).
+pub fn validate_csr_no_inf<T: FloatElement>(
+    view: CsrView<'_, T>,
+    pool: Option<&ThreadPool>,
+    context: &'static str,
+) -> Result<()> {
+    let n_rows = view.n_rows();
+    let n_cols = view.n_cols();
+    let base = view.base_offset();
+    let indptr = view.indptr();
+    let indices = view.indices();
+    let values = view.values();
+
+    #[cfg(not(miri))]
+    let parallel_eligible = values.len() >= PARALLEL_VALIDATE_CELLS || n_rows >= 4096;
+    #[cfg(miri)]
+    let parallel_eligible = values.len() >= 64 || n_rows >= 32;
+
+    let Some(pool) = pool.filter(|p| p.num_threads() > 1 && parallel_eligible) else {
+        for r in 0..n_rows {
+            let start = indptr[r] - base;
+            let end = indptr[r + 1] - base;
+            for (&col, &raw) in indices[start..end].iter().zip(&values[start..end]) {
+                if is_inf_native(raw) {
+                    return Err(ArborError::InvalidFloat {
+                        context,
+                        index: r.saturating_mul(n_cols).saturating_add(col as usize),
+                        value: raw.to_f64(),
+                    });
+                }
+            }
+        }
+        return Ok(());
+    };
+
+    let earliest = AtomicU64::new(u64::MAX);
+    #[cfg(not(miri))]
+    let min_grain = 256usize;
+    #[cfg(miri)]
+    let min_grain = 16usize;
+
+    pool.for_each_range(n_rows, min_grain, |row_range| {
+        for r in row_range {
+            if pack_row_col_key(r, 0) >= earliest.load(Ordering::Relaxed) {
+                break;
+            }
+            let start = indptr[r] - base;
+            let end = indptr[r + 1] - base;
+            for (&col, &raw) in indices[start..end].iter().zip(&values[start..end]) {
+                if is_inf_native(raw) {
+                    earliest.fetch_min(pack_row_col_key(r, col as usize), Ordering::Relaxed);
+                    return;
+                }
+            }
+        }
+    });
+
+    let best = earliest.load(Ordering::Relaxed);
+    if best != u64::MAX {
+        let row = (best >> 32) as usize;
+        let col = (best & 0xFFFF_FFFF) as usize;
+        let val = view.get_or_zero(row, col)?;
+        return Err(ArborError::InvalidFloat {
+            context,
+            index: row.saturating_mul(n_cols).saturating_add(col),
+            value: val,
+        });
+    }
+    Ok(())
+}
+
+/// Validates any [`RowBlockView`] for absence of `±inf`, returning the lexicographically earliest
+/// `(row, col)` violation deterministically across `1..=N` threads with zero heap allocations.
+///
+/// `NaN` values are permitted (missing-value routing).
+pub fn validate_row_block_no_inf(
+    view: RowBlockView<'_>,
+    pool: Option<&ThreadPool>,
+    context: &'static str,
+) -> Result<()> {
+    match view {
+        RowBlockView::RowMajorF32(v) => validate_row_major_no_inf(v, pool, context),
+        RowBlockView::RowMajorF64(v) => validate_row_major_no_inf(v, pool, context),
+        RowBlockView::ColMajorF32(v) => validate_col_major_no_inf(v, pool, context),
+        RowBlockView::ColMajorF64(v) => validate_col_major_no_inf(v, pool, context),
+        RowBlockView::CsrF32(v) => validate_csr_no_inf(v, pool, context),
+        RowBlockView::CsrF64(v) => validate_csr_no_inf(v, pool, context),
+    }
+}
 
 fn validate_matrix_dims(context: &'static str, n_rows: usize, n_cols: usize) -> Result<()> {
     if n_rows == 0 {
@@ -234,7 +591,7 @@ impl<'a, T: FloatElement> ColMajorView<'a, T> {
     #[inline]
     pub const fn contiguous_data(&self) -> Option<&'a [T]> {
         if self.col_stride() == self.n_rows() {
-            Some(self.0.as_storage_slice())
+            self.0.try_as_col_major_slice()
         } else {
             None
         }
@@ -397,7 +754,7 @@ impl<'a, T: FloatElement> CsrView<'a, T> {
     /// Returns the relative base offset `indptr[0]`.
     #[inline]
     pub const fn base_offset(&self) -> usize {
-        self.indptr()[0]
+        self.0.base_offset()
     }
 
     /// Returns the raw `indptr` slice of length `n_rows + 1`.
@@ -427,12 +784,7 @@ impl<'a, T: FloatElement> CsrView<'a, T> {
     /// Returns the relative range into `indices()` / `values()` for `row`.
     #[inline]
     pub fn row_range(&self, row: usize) -> Result<Range<usize>> {
-        let ptr = self.indptr();
-        if row >= self.n_rows() {
-            return Err(self.invalid_row(row));
-        }
-        let base = self.base_offset();
-        Ok(ptr[row] - base..ptr[row + 1] - base)
+        self.0.row_range(row).ok_or_else(|| self.invalid_row(row))
     }
 
     #[cold]
@@ -450,14 +802,9 @@ impl<'a, T: FloatElement> CsrView<'a, T> {
     }
 
     fn scatter_rows(&self, dst: &mut [f64]) -> Result<()> {
-        for (r, row) in dst.chunks_exact_mut(self.n_cols()).enumerate() {
-            let (indices, values) = self.row(r)?;
-            row.fill(0.0);
-            for (&col, &value) in indices.iter().zip(values) {
-                row[col as usize] = value.to_f64();
-            }
-        }
-        Ok(())
+        self.0
+            .to_dense_row_major_f64_into(dst)
+            .map_err(|e| ArborError::matrix("RowBlockView::copy_to_row_major_f64", e))
     }
 
     /// Looks up `(row, col)`, returning `Ok(Some(val))` if explicitly stored or `Ok(None)`
@@ -470,12 +817,10 @@ impl<'a, T: FloatElement> CsrView<'a, T> {
                 reason: format!("col index {col} out of bounds for n_cols={}", self.n_cols()),
             });
         }
-        let (row_cols, row_vals) = self.row(row)?;
-        let target = col as u32;
-        match row_cols.binary_search(&target) {
-            Ok(pos) => Ok(Some(row_vals[pos])),
-            Err(_) => Ok(None),
+        if row >= self.n_rows() {
+            return Err(self.invalid_row(row));
         }
+        Ok(self.0.get(row, col))
     }
 
     /// Looks up `(row, col)` as `f64`, returning `0.0` for omitted entries.
@@ -597,8 +942,7 @@ impl<'a> RowBlockView<'a> {
     pub fn copy_to_row_major_f64(&self, dst: &mut [f64]) -> Result<()> {
         const CTX: &str = "RowBlockView::copy_to_row_major_f64";
         let (rows, cols) = (self.n_rows(), self.n_cols());
-        linearspan_core::check_slice_shape(dst.len(), rows, cols)
-            .map_err(|e| ArborError::matrix(CTX, e))?;
+        check_slice_shape(CTX, dst.len(), rows, cols)?;
         match self {
             Self::RowMajorF32(v) => linearspan_blas::widen_f32_to_f64(v.data(), dst)
                 .map_err(|e| ArborError::matrix(CTX, e))?,
@@ -1363,5 +1707,101 @@ mod tests {
                 Err(ArborError::InvalidData { .. })
             ));
         }
+    }
+
+    #[test]
+    fn finite_and_shape_validation_helpers_preserve_arbor_diagnostics() {
+        assert_eq!(check_slice_shape("ctx", 6, 2, 3).unwrap(), 6);
+        assert!(matches!(
+            check_slice_shape("ctx", 5, 2, 3),
+            Err(ArborError::ShapeMismatch {
+                context: "ctx",
+                expected: 6,
+                actual: 5,
+            })
+        ));
+        assert!(matches!(
+            check_slice_shape("ctx", 0, usize::MAX, 2),
+            Err(ArborError::InvalidData { context: "ctx", .. })
+        ));
+
+        validate_finite_slice_f64("scores", &[0.0, -0.0, 1.5]).unwrap();
+        let err64 = validate_finite_slice_f64("scores", &[1.0, f64::NAN, f64::INFINITY])
+            .expect_err("NaN must fail");
+        assert!(matches!(
+            err64,
+            ArborError::InvalidFloat {
+                context: "scores",
+                index: 1,
+                value,
+            } if value.is_nan()
+        ));
+
+        validate_finite_slice_f32("targets", &[0.0_f32, -0.0, 2.5]).unwrap();
+        let err32 = validate_finite_slice_f32("targets", &[1.0_f32, f32::NEG_INFINITY, f32::NAN])
+            .expect_err("-inf must fail");
+        assert!(matches!(
+            err32,
+            ArborError::InvalidFloat {
+                context: "targets",
+                index: 1,
+                value,
+            } if value == f64::NEG_INFINITY
+        ));
+
+        // NaN-permitting slice validator accepts NaN and rejects +/-inf.
+        validate_slice_no_inf(&[1.0_f64, f64::NAN, -0.0], 3, "row").unwrap();
+        assert!(matches!(
+            validate_slice_no_inf(&[1.0_f32, f32::INFINITY], 2, "row"),
+            Err(ArborError::InvalidFloat {
+                context: "row",
+                index: 1,
+                value,
+            }) if value == f64::INFINITY
+        ));
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_helpers {
+    use super::FloatElement;
+
+    /// Converts a row-major dense buffer to unstrided column-major storage.
+    pub(crate) fn dense_to_col_major<T: Copy>(
+        row_major: &[T],
+        n_rows: usize,
+        n_cols: usize,
+    ) -> Vec<T> {
+        let mut out = Vec::with_capacity(n_rows * n_cols);
+        for c in 0..n_cols {
+            for r in 0..n_rows {
+                out.push(row_major[r * n_cols + c]);
+            }
+        }
+        out
+    }
+
+    /// Converts a row-major dense buffer to CSR, omitting exact `±0.0` while preserving `NaN` and `±inf`.
+    pub(crate) fn dense_to_csr<T: FloatElement>(
+        row_major: &[T],
+        n_rows: usize,
+        n_cols: usize,
+    ) -> (Vec<usize>, Vec<u32>, Vec<T>) {
+        let mut indptr = Vec::with_capacity(n_rows + 1);
+        let mut indices = Vec::new();
+        let mut values = Vec::new();
+        indptr.push(0);
+        for r in 0..n_rows {
+            let row = &row_major[r * n_cols..(r + 1) * n_cols];
+            for (c, &val) in row.iter().enumerate() {
+                let v = val.to_f64();
+                if v.is_nan() || v != 0.0 {
+                    indices.push(c as u32);
+                    values.push(val);
+                }
+            }
+            indptr.push(values.len());
+        }
+        (indptr, indices, values)
     }
 }

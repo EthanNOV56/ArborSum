@@ -1805,40 +1805,9 @@ mod tests {
 
     const RESERVOIR_TEST_STREAM_ID: u64 = 0x5245_5345_5256_4F49;
 
+    use crate::dataset::views::test_helpers::{dense_to_col_major, dense_to_csr};
+
     fn assert_send_sync<T: Send + Sync>() {}
-
-    fn dense_to_col_major<T: Copy>(row_major: &[T], n_rows: usize, n_cols: usize) -> Vec<T> {
-        let mut out = Vec::with_capacity(row_major.len());
-        for c in 0..n_cols {
-            for r in 0..n_rows {
-                out.push(row_major[r * n_cols + c]);
-            }
-        }
-        out
-    }
-
-    fn dense_to_csr<T: FloatElement>(
-        row_major: &[T],
-        n_rows: usize,
-        n_cols: usize,
-    ) -> (Vec<usize>, Vec<u32>, Vec<T>) {
-        let mut indptr = Vec::with_capacity(n_rows + 1);
-        let mut indices = Vec::new();
-        let mut values = Vec::new();
-        indptr.push(0);
-        for r in 0..n_rows {
-            let row = &row_major[r * n_cols..(r + 1) * n_cols];
-            for (c, &val) in row.iter().enumerate() {
-                let v = val.to_f64();
-                if v.is_nan() || v != 0.0 {
-                    indices.push(c as u32);
-                    values.push(val);
-                }
-            }
-            indptr.push(values.len());
-        }
-        (indptr, indices, values)
-    }
 
     fn find_unsampled_row(n_rows: usize, k: usize, seed: u64) -> usize {
         let mut rng = Xoshiro256PlusPlus::from_seed(seed).fork_stream(RESERVOIR_TEST_STREAM_ID);

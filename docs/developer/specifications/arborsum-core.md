@@ -46,7 +46,7 @@ Strict, non-clamping validated structures (`validate(&self) -> Result<()>`):
 
 ### `arena`
 - `Zeroable`: sealed marker trait for safe zero-byte initialization.
-- `AlignedVec<T, const ALIGN: usize = 64>`: checked wrapper around `linearspan_core::AlignedVec` (`try_with_capacity`, `try_zeroed`, `try_reserve`, `try_push`, `zero_fill`, `try_clone`).
+- `AlignedVec<T, const ALIGN: usize = 64>`: checked wrapper around `linearspan_core::AlignedVec` (`try_with_capacity`, `try_zeroed`, `try_reserve`, `try_push`, `try_resize`, `try_resize_with`, `try_shrink_to_fit`, `zero_fill`, `try_clone`).
 - `HistogramPool`: contiguous 64-byte aligned `HistBin` + `u32` count slots with checked disjoint mutable borrows (`get_two_slots_mut`, `get_three_slots_for_subtract`, `get_three_slots_and_counts_for_subtract`).
 - `DoubleIndexBuf`: ping-pong 64-byte aligned sample-index buffers (`active`, `scratch`, `swap`, `reset_identity`).
 - `OrderedGradBuf`: 64-byte aligned leaf gradient gather buffer.
@@ -70,6 +70,7 @@ Strict, non-clamping validated structures (`validate(&self) -> Result<()>`):
 - `FloatElement` re-exports `linearspan_core::Float` for `f32` and `f64`. `RowMajorView` and `ColMajorView` borrow a `MatRef`. `CsrView` borrows `CsrStorage` with a relative `indptr[0]` base for constant-time slicing. All enforce nonempty dimensions within `u32` and preserve missing values.
 - `ColMajorView::try_new_strided` checks `col_stride >= n_rows` and uses checked arithmetic for the minimum length `(n_cols - 1) * col_stride + n_rows`. Padding is never a feature value.
 - `RowBlockView::copy_to_row_major_f64` fills a caller-provided packed buffer for interventional TreeSHAP. Dense column blocks use the same widening transpose as padded inference tiles. Omitted sparse entries become positive zero.
+- Slice & block validation helpers: `check_slice_shape`, `validate_finite_slice_{f32,f64}` (strict `NaN`/infinity rejection), and `NaN`-permitting `validate_{slice,row_major,col_major,csr,row_block}_no_inf`.
 - `FeatureColumn`: `Trivial`, `DenseU4` (nibble-packed, `1..=16` bins), `DenseU8` (`1..=256`), `DenseU16` (`1..=65_535`), `SparseU8`, `SparseU16`.
 - EFB (`dataset::efb`): `EfbSpec`, `FeatureBundle`, `BundledColumn`, `EfbBundleSet`, `encode_bundle_bin`, `decode_bundle_bin`, `build_efb_bundles` (`DEFAULT_MAX_BUNDLE_BINS = 65_535`, `INACTIVE_BUNDLE_BIN_SLOT = u32::MAX`).
 - `QuantizedDataset`: owns columns, optional EFB bundles, and `ExecutionGroup` schedule; convenience constructors `from_block`, `from_row_major_{f32,f64}`, `from_col_major_{f32,f64}`, `from_csr_{f32,f64}`; constructs `LeafHistLayout` and `RowMajorMultiValBin`.
@@ -84,6 +85,7 @@ Strict, non-clamping validated structures (`validate(&self) -> Result<()>`):
 - `DataPartition`: zero-allocation sample partitioner (`split`, `split_feature`) upholding `0`-ULP `Scalar == Avx2` and order-preserving deterministic execution.
 
 ### `kernels`
+- LinearSpan-backed vector, norm, widening, and transpose primitives: `dot`, `dot_f32`, `axpy`, `scal`, `vec_add_{in_place,into}`, `vec_sub_{in_place,into}`, `scale_into`, `hadamard_mul_into`, `widen_f32_to_f64`, `l1_norm`, `l2_norm`, `inf_norm`, `l2_diff_norm`, `linf_diff_norm`, `argmax_abs`, `neumaier_sum`, `transpose_row_to_col[_widening]`.
 - `histogram`: `KernelBackend`, `SubtractionStatus` (`Exact`, `NeedsRecompute`), `FeatureHistSlotMeta`, `LeafHistLayout` (16-bin cache-line isolation), `gather_ordered_grads`, contiguous/indexed & deterministic-block dense (`u4`/`u8`/`u16`) and sparse histogram builders (`DENSE_U16_MAX_4BUF_BINS = 384`), `reconstruct_most_freq_bin_from_hist`, `merge_histograms`, `subtract_histograms`, `subtract_histograms_in_place`.
 - `objective`: overflow-safe loss/gradient/hessian/init-score/validation kernels for all 9 GBDT objectives, `QuantileRenewalParams` + `solve_regularized_weighted_quantile_in_place`, and reusable `LambdaRankScratch`. Constants: `BINARY_LOGLOSS_HESS_FLOOR = 1e-16`, `GLM_HESS_FLOOR = 1e-16`, `BINARY_INIT_PROB_EPS = 1e-15`, `MULTICLASS_INIT_PROB_EPS = 1e-15`, `POISSON_SCORE_CLAMP = 50.0`, `TWEEDIE_SCORE_CLAMP = 50.0`, `LAMBDARANK_MAX_RELEVANCE = 30`, `LAMBDARANK_SIGMA = 1.0`.
 

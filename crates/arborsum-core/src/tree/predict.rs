@@ -16,12 +16,16 @@
 
 #![deny(unsafe_code)]
 
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::binning::canonicalize_f64;
-use crate::dataset::{ColMajorView, CsrView, FloatElement, RowBlockView, RowMajorView};
+use crate::dataset::{
+    ColMajorView, CsrView, FloatElement, RowBlockView, RowMajorView, validate_col_major_no_inf,
+    validate_csr_no_inf, validate_row_major_no_inf, validate_slice_no_inf,
+};
 use crate::error::{ArborError, Result};
+use crate::kernels::sigmoid_f64;
 use crate::parallel::ThreadPool;
 use crate::tree::ir::{
     FlatTree, LGB_ZERO_AS_MISSING_THRESHOLD, NODE_FLAG_IS_LEAF, PostTransform, TreeEnsemble,
@@ -85,14 +89,6 @@ const MAX_STACK_WORKERS: usize = 256;
 #[cfg(miri)]
 const MAX_STACK_WORKERS: usize = 32;
 
-/// Minimum cell count before parallelizing upfront `±inf` validation across [`ThreadPool`].
-#[cfg(not(miri))]
-const PARALLEL_VALIDATE_CELLS: usize = 16_384;
-
-/// Reduced parallel validation threshold under Miri.
-#[cfg(miri)]
-const PARALLEL_VALIDATE_CELLS: usize = 64;
-
 /// Minimum `(rows * trees)` work units before parallelizing batch traversal across [`ThreadPool`].
 #[cfg(not(miri))]
 const PARALLEL_EVAL_WORK: usize = 8_192;
@@ -100,26 +96,6 @@ const PARALLEL_EVAL_WORK: usize = 8_192;
 /// Reduced parallel evaluation work threshold under Miri.
 #[cfg(miri)]
 const PARALLEL_EVAL_WORK: usize = 32;
-
-/// Private extension of [`FloatElement`] adding native-width infinity checks so `f32` validation
-/// scans auto-vectorize without widening.
-trait InferFloat: FloatElement {
-    fn is_inf(self) -> bool;
-}
-
-impl InferFloat for f32 {
-    #[inline(always)]
-    fn is_inf(self) -> bool {
-        self.is_infinite()
-    }
-}
-
-impl InferFloat for f64 {
-    #[inline(always)]
-    fn is_inf(self) -> bool {
-        self.is_infinite()
-    }
-}
 
 /// Zero-copy per-row feature reader monomorphized over dense row-major, dense column-major,
 /// and CSR sparse views.
@@ -171,20 +147,20 @@ trait MatrixRows: Sync {
     }
 }
 
-impl<T: InferFloat> RowHandle for &[T] {
+impl<T: FloatElement> RowHandle for &[T] {
     #[inline(always)]
     fn feature_f64(self, feat: usize) -> f64 {
         self[feat].to_f64()
     }
 }
 
-struct RowMajorSource<'a, T: InferFloat> {
+struct RowMajorSource<'a, T: FloatElement> {
     data: &'a [T],
     n_rows: usize,
     n_cols: usize,
 }
 
-impl<T: InferFloat> MatrixRows for RowMajorSource<'_, T> {
+impl<T: FloatElement> MatrixRows for RowMajorSource<'_, T> {
     type Row<'r>
         = &'r [T]
     where
@@ -249,25 +225,25 @@ impl<T: InferFloat> MatrixRows for RowMajorSource<'_, T> {
 }
 
 #[derive(Clone, Copy)]
-struct ColMajorContigRow<'a, T: InferFloat> {
+struct ColMajorContigRow<'a, T: FloatElement> {
     data: &'a [T],
     stride: usize,
     row: usize,
 }
 
-impl<T: InferFloat> RowHandle for ColMajorContigRow<'_, T> {
+impl<T: FloatElement> RowHandle for ColMajorContigRow<'_, T> {
     #[inline(always)]
     fn feature_f64(self, feat: usize) -> f64 {
         self.data[feat * self.stride + self.row].to_f64()
     }
 }
 
-struct ColMajorContigSource<'a, T: InferFloat> {
+struct ColMajorContigSource<'a, T: FloatElement> {
     data: &'a [T],
     n_rows: usize,
 }
 
-impl<T: InferFloat> MatrixRows for ColMajorContigSource<'_, T> {
+impl<T: FloatElement> MatrixRows for ColMajorContigSource<'_, T> {
     type Row<'r>
         = ColMajorContigRow<'r, T>
     where
@@ -289,12 +265,12 @@ impl<T: InferFloat> MatrixRows for ColMajorContigSource<'_, T> {
 }
 
 #[derive(Clone, Copy)]
-struct ColMajorStridedRow<'a, T: InferFloat> {
+struct ColMajorStridedRow<'a, T: FloatElement> {
     view: ColMajorView<'a, T>,
     row: usize,
 }
 
-impl<T: InferFloat> RowHandle for ColMajorStridedRow<'_, T> {
+impl<T: FloatElement> RowHandle for ColMajorStridedRow<'_, T> {
     #[inline(always)]
     fn feature_f64(self, feat: usize) -> f64 {
         debug_assert!(self.row < self.view.n_rows() && feat < self.view.n_cols());
@@ -304,11 +280,11 @@ impl<T: InferFloat> RowHandle for ColMajorStridedRow<'_, T> {
     }
 }
 
-struct ColMajorStridedSource<'a, T: InferFloat> {
+struct ColMajorStridedSource<'a, T: FloatElement> {
     view: ColMajorView<'a, T>,
 }
 
-impl<T: InferFloat> MatrixRows for ColMajorStridedSource<'_, T> {
+impl<T: FloatElement> MatrixRows for ColMajorStridedSource<'_, T> {
     type Row<'r>
         = ColMajorStridedRow<'r, T>
     where
@@ -329,12 +305,12 @@ impl<T: InferFloat> MatrixRows for ColMajorStridedSource<'_, T> {
 }
 
 #[derive(Clone, Copy)]
-struct CsrRowHandle<'a, T: InferFloat> {
+struct CsrRowHandle<'a, T: FloatElement> {
     cols: &'a [u32],
     vals: &'a [T],
 }
 
-impl<T: InferFloat> RowHandle for CsrRowHandle<'_, T> {
+impl<T: FloatElement> RowHandle for CsrRowHandle<'_, T> {
     #[inline(always)]
     fn feature_f64(self, feat: usize) -> f64 {
         let target = feat as u32;
@@ -345,7 +321,7 @@ impl<T: InferFloat> RowHandle for CsrRowHandle<'_, T> {
     }
 }
 
-struct CsrSource<'a, T: InferFloat> {
+struct CsrSource<'a, T: FloatElement> {
     n_rows: usize,
     base: usize,
     indptr: &'a [usize],
@@ -353,7 +329,7 @@ struct CsrSource<'a, T: InferFloat> {
     values: &'a [T],
 }
 
-impl<T: InferFloat> MatrixRows for CsrSource<'_, T> {
+impl<T: FloatElement> MatrixRows for CsrSource<'_, T> {
     type Row<'r>
         = CsrRowHandle<'r, T>
     where
@@ -372,17 +348,6 @@ impl<T: InferFloat> MatrixRows for CsrSource<'_, T> {
             cols: &self.indices[start..end],
             vals: &self.values[start..end],
         }
-    }
-}
-
-/// Overflow- and underflow-free logistic sigmoid `1 / (1 + exp(-x))` in `[0.0, 1.0]`.
-#[inline]
-fn sigmoid_f64(raw_score: f64) -> f64 {
-    if raw_score >= 0.0 {
-        1.0 / (1.0 + (-raw_score).exp())
-    } else {
-        let e = raw_score.exp();
-        e / (1.0 + e)
     }
 }
 
@@ -1006,278 +971,6 @@ fn eval_tree_general_leaf<R: RowHandle>(
     }
 }
 
-/// Validates a single feature row for length parity and absence of `±inf`.
-#[inline]
-fn validate_single_row<T: InferFloat>(
-    row: &[T],
-    n_features: usize,
-    context: &'static str,
-) -> Result<()> {
-    if row.len() != n_features {
-        return Err(ArborError::ShapeMismatch {
-            context,
-            expected: n_features,
-            actual: row.len(),
-        });
-    }
-    for (col, &raw) in row.iter().enumerate() {
-        if raw.is_inf() {
-            return Err(ArborError::InvalidFloat {
-                context,
-                index: col,
-                value: raw.to_f64(),
-            });
-        }
-    }
-    Ok(())
-}
-
-/// Packs `(row, col)` (each `< u32::MAX`) into a lexicographically sortable `u64` key strictly
-/// less than `u64::MAX`.
-#[inline(always)]
-fn pack_row_col_key(row: usize, col: usize) -> u64 {
-    ((row as u64) << 32) | (col as u64)
-}
-
-/// Validates all cells of a [`RowMajorView`] for `±inf`, returning the lexicographically earliest
-/// `(row, col)` violation deterministically across `1..=N` threads with zero heap allocations.
-fn validate_row_major_no_inf<T: InferFloat>(
-    view: RowMajorView<'_, T>,
-    pool: Option<&ThreadPool>,
-    context: &'static str,
-) -> Result<()> {
-    let n_rows = view.n_rows();
-    let n_cols = view.n_cols();
-    let data = view.data();
-
-    let Some(pool) = pool.filter(|p| {
-        p.num_threads() > 1 && n_rows.saturating_mul(n_cols) >= PARALLEL_VALIDATE_CELLS
-    }) else {
-        for r in 0..n_rows {
-            let row_slice = &data[r * n_cols..(r + 1) * n_cols];
-            for (c, &raw) in row_slice.iter().enumerate() {
-                if raw.is_inf() {
-                    return Err(ArborError::InvalidFloat {
-                        context,
-                        index: r.saturating_mul(n_cols).saturating_add(c),
-                        value: raw.to_f64(),
-                    });
-                }
-            }
-        }
-        return Ok(());
-    };
-
-    let earliest = AtomicU64::new(u64::MAX);
-    #[cfg(not(miri))]
-    let min_grain = (PARALLEL_VALIDATE_CELLS / n_cols.max(1)).clamp(64, 4096);
-    #[cfg(miri)]
-    let min_grain = (PARALLEL_VALIDATE_CELLS / n_cols.max(1)).clamp(8, 32);
-
-    pool.for_each_range(n_rows, min_grain, |row_range| {
-        for r in row_range {
-            if pack_row_col_key(r, 0) >= earliest.load(Ordering::Relaxed) {
-                break;
-            }
-            let row_slice = &data[r * n_cols..(r + 1) * n_cols];
-            for (c, &raw) in row_slice.iter().enumerate() {
-                if raw.is_inf() {
-                    earliest.fetch_min(pack_row_col_key(r, c), Ordering::Relaxed);
-                    return;
-                }
-            }
-        }
-    });
-
-    let best = earliest.load(Ordering::Relaxed);
-    if best != u64::MAX {
-        let row = (best >> 32) as usize;
-        let col = (best & 0xFFFF_FFFF) as usize;
-        let val = view.get(row, col)?.to_f64();
-        return Err(ArborError::InvalidFloat {
-            context,
-            index: row.saturating_mul(n_cols).saturating_add(col),
-            value: val,
-        });
-    }
-    Ok(())
-}
-
-/// Validates all cells of a [`ColMajorView`] for `±inf`, returning the lexicographically earliest
-/// `(row, col)` violation deterministically across `1..=N` threads with zero heap allocations.
-fn validate_col_major_no_inf<T: InferFloat>(
-    view: ColMajorView<'_, T>,
-    pool: &ThreadPool,
-    context: &'static str,
-) -> Result<()> {
-    let n_rows = view.n_rows();
-    let n_cols = view.n_cols();
-
-    let run_parallel =
-        pool.num_threads() > 1 && n_rows.saturating_mul(n_cols) >= PARALLEL_VALIDATE_CELLS;
-
-    if !run_parallel {
-        let mut best_row = n_rows;
-        let mut best_col = 0usize;
-        let mut best_val = 0.0_f64;
-        for c in 0..n_cols {
-            if best_row == 0 {
-                break;
-            }
-            let col_slice = view.col_slice(c, 0..best_row)?;
-            for (r, &raw) in col_slice.iter().enumerate() {
-                if raw.is_inf() {
-                    best_row = r;
-                    best_col = c;
-                    best_val = raw.to_f64();
-                    break;
-                }
-            }
-        }
-        if best_row < n_rows {
-            return Err(ArborError::InvalidFloat {
-                context,
-                index: best_row.saturating_mul(n_cols).saturating_add(best_col),
-                value: best_val,
-            });
-        }
-        return Ok(());
-    }
-
-    let earliest = AtomicU64::new(u64::MAX);
-    #[cfg(not(miri))]
-    let min_grain = (PARALLEL_VALIDATE_CELLS / n_cols.max(1)).clamp(64, 4096);
-    #[cfg(miri)]
-    let min_grain = (PARALLEL_VALIDATE_CELLS / n_cols.max(1)).clamp(8, 32);
-
-    pool.for_each_range(n_rows, min_grain, |row_range| {
-        let start_r = row_range.start;
-        if pack_row_col_key(start_r, 0) >= earliest.load(Ordering::Relaxed) {
-            return;
-        }
-        let mut local_limit = row_range.end - start_r;
-        let mut local_best = u64::MAX;
-        for c in 0..n_cols {
-            if local_limit == 0 {
-                break;
-            }
-            let global_best = earliest.load(Ordering::Relaxed);
-            let global_best_row = (global_best >> 32) as usize;
-            if global_best != u64::MAX {
-                if global_best_row < start_r {
-                    break;
-                }
-                let global_cap = (global_best_row - start_r).saturating_add(1);
-                if global_cap < local_limit {
-                    local_limit = global_cap;
-                }
-            }
-            if let Ok(col_slice) = view.col_slice(c, start_r..start_r + local_limit) {
-                for (off, &raw) in col_slice.iter().enumerate() {
-                    if raw.is_inf() {
-                        let key = pack_row_col_key(start_r + off, c);
-                        if key < local_best {
-                            local_best = key;
-                            local_limit = off;
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-        if local_best != u64::MAX {
-            earliest.fetch_min(local_best, Ordering::Relaxed);
-        }
-    });
-
-    let best = earliest.load(Ordering::Relaxed);
-    if best != u64::MAX {
-        let row = (best >> 32) as usize;
-        let col = (best & 0xFFFF_FFFF) as usize;
-        let val = view.get(row, col)?.to_f64();
-        return Err(ArborError::InvalidFloat {
-            context,
-            index: row.saturating_mul(n_cols).saturating_add(col),
-            value: val,
-        });
-    }
-    Ok(())
-}
-
-/// Validates all explicitly stored entries of a [`CsrView`] for `±inf`, returning the
-/// lexicographically earliest `(row, col)` violation deterministically across `1..=N` threads
-/// with zero heap allocations.
-fn validate_csr_no_inf<T: InferFloat>(
-    view: CsrView<'_, T>,
-    pool: &ThreadPool,
-    context: &'static str,
-) -> Result<()> {
-    let n_rows = view.n_rows();
-    let n_cols = view.n_cols();
-    let base = view.base_offset();
-    let indptr = view.indptr();
-    let indices = view.indices();
-    let values = view.values();
-
-    #[cfg(not(miri))]
-    let run_parallel =
-        pool.num_threads() > 1 && (values.len() >= PARALLEL_VALIDATE_CELLS || n_rows >= 4096);
-    #[cfg(miri)]
-    let run_parallel = pool.num_threads() > 1 && (values.len() >= 64 || n_rows >= 32);
-
-    if !run_parallel {
-        for r in 0..n_rows {
-            let start = indptr[r] - base;
-            let end = indptr[r + 1] - base;
-            for (&col, &raw) in indices[start..end].iter().zip(&values[start..end]) {
-                if raw.is_inf() {
-                    return Err(ArborError::InvalidFloat {
-                        context,
-                        index: r.saturating_mul(n_cols).saturating_add(col as usize),
-                        value: raw.to_f64(),
-                    });
-                }
-            }
-        }
-        return Ok(());
-    }
-
-    let earliest = AtomicU64::new(u64::MAX);
-    #[cfg(not(miri))]
-    let min_grain = 256usize;
-    #[cfg(miri)]
-    let min_grain = 16usize;
-
-    pool.for_each_range(n_rows, min_grain, |row_range| {
-        for r in row_range {
-            if pack_row_col_key(r, 0) >= earliest.load(Ordering::Relaxed) {
-                break;
-            }
-            let start = indptr[r] - base;
-            let end = indptr[r + 1] - base;
-            for (&col, &raw) in indices[start..end].iter().zip(&values[start..end]) {
-                if raw.is_inf() {
-                    earliest.fetch_min(pack_row_col_key(r, col as usize), Ordering::Relaxed);
-                    return;
-                }
-            }
-        }
-    });
-
-    let best = earliest.load(Ordering::Relaxed);
-    if best != u64::MAX {
-        let row = (best >> 32) as usize;
-        let col = (best & 0xFFFF_FFFF) as usize;
-        let val = view.get_or_zero(row, col)?;
-        return Err(ArborError::InvalidFloat {
-            context,
-            index: row.saturating_mul(n_cols).saturating_add(col),
-            value: val,
-        });
-    }
-    Ok(())
-}
-
 type OutChunkSlot<'a> = Mutex<Option<(usize, &'a mut [f64])>>;
 
 /// Dispatches `f(row_start, out_chunk)` in parallel across disjoint row-aligned mutable slices
@@ -1870,7 +1563,7 @@ impl FlatTree {
     /// categorical split with [`ArborError::InvalidData`].
     pub fn predict_row_f32(&self, row: &[f32]) -> Result<f64> {
         const CTX: &str = "FlatTree::predict_row_f32";
-        validate_single_row(row, self.n_features(), CTX)?;
+        validate_slice_no_inf(row, self.n_features(), CTX)?;
         let leaf =
             eval_tree_general_leaf(self, row).map_err(|(feat, val)| ArborError::InvalidData {
                 context: CTX,
@@ -1886,7 +1579,7 @@ impl FlatTree {
     /// categorical split with [`ArborError::InvalidData`].
     pub fn predict_row_f64(&self, row: &[f64]) -> Result<f64> {
         const CTX: &str = "FlatTree::predict_row_f64";
-        validate_single_row(row, self.n_features(), CTX)?;
+        validate_slice_no_inf(row, self.n_features(), CTX)?;
         let leaf =
             eval_tree_general_leaf(self, row).map_err(|(feat, val)| ArborError::InvalidData {
                 context: CTX,
@@ -1898,7 +1591,7 @@ impl FlatTree {
     /// Returns the dense leaf identifier (`0..self.num_leaves()`) reached by a single `f32` row.
     pub fn predict_leaf_f32(&self, row: &[f32]) -> Result<u32> {
         const CTX: &str = "FlatTree::predict_leaf_f32";
-        validate_single_row(row, self.n_features(), CTX)?;
+        validate_slice_no_inf(row, self.n_features(), CTX)?;
         let leaf =
             eval_tree_general_leaf(self, row).map_err(|(feat, val)| ArborError::InvalidData {
                 context: CTX,
@@ -1910,7 +1603,7 @@ impl FlatTree {
     /// Returns the dense leaf identifier (`0..self.num_leaves()`) reached by a single `f64` row.
     pub fn predict_leaf_f64(&self, row: &[f64]) -> Result<u32> {
         const CTX: &str = "FlatTree::predict_leaf_f64";
-        validate_single_row(row, self.n_features(), CTX)?;
+        validate_slice_no_inf(row, self.n_features(), CTX)?;
         let leaf =
             eval_tree_general_leaf(self, row).map_err(|(feat, val)| ArborError::InvalidData {
                 context: CTX,
@@ -1922,7 +1615,7 @@ impl FlatTree {
 
 impl TreeEnsemble {
     #[inline]
-    fn eval_single_row_raw_scalar<T: InferFloat>(
+    fn eval_single_row_raw_scalar<T: FloatElement>(
         &self,
         row: &[T],
         context: &'static str,
@@ -1934,7 +1627,7 @@ impl TreeEnsemble {
                 actual: self.num_outputs(),
             });
         }
-        validate_single_row(row, self.n_features(), context)?;
+        validate_slice_no_inf(row, self.n_features(), context)?;
         let mut acc = self.base_scores()[0];
         if !self.has_categorical_splits() && !self.has_extended_routing() {
             for tree in self.trees() {
@@ -1957,7 +1650,7 @@ impl TreeEnsemble {
     }
 
     #[inline]
-    fn eval_single_row_into<T: InferFloat>(
+    fn eval_single_row_into<T: FloatElement>(
         &self,
         row: &[T],
         raw_margin: bool,
@@ -1972,7 +1665,7 @@ impl TreeEnsemble {
                 actual: out.len(),
             });
         }
-        validate_single_row(row, self.n_features(), context)?;
+        validate_slice_no_inf(row, self.n_features(), context)?;
         out.copy_from_slice(self.base_scores());
         if !self.has_categorical_splits() && !self.has_extended_routing() {
             for (tree_idx, tree) in self.trees().iter().enumerate() {
@@ -2198,7 +1891,7 @@ impl TreeEnsemble {
     /// Transposes each row tile once from sequential column slices into an L1d-resident row-major
     /// `f64` stack scratch buffer so every tree traversal enjoys sequential row loads and full
     /// [`FlatArrayTree`] / 8-row ILP acceleration.
-    fn eval_validated_col_major_transposed_into<T: InferFloat>(
+    fn eval_validated_col_major_transposed_into<T: FloatElement>(
         &self,
         view: ColMajorView<'_, T>,
         raw_margin: bool,
@@ -2316,7 +2009,7 @@ impl TreeEnsemble {
         Ok(())
     }
 
-    fn predict_row_major_generic_into<T: InferFloat>(
+    fn predict_row_major_generic_into<T: FloatElement>(
         &self,
         view: RowMajorView<'_, T>,
         raw_margin: bool,
@@ -2334,7 +2027,7 @@ impl TreeEnsemble {
         self.eval_validated_matrix_into(&src, raw_margin, out, pool, context)
     }
 
-    fn predict_col_major_generic_into<T: InferFloat>(
+    fn predict_col_major_generic_into<T: FloatElement>(
         &self,
         view: ColMajorView<'_, T>,
         raw_margin: bool,
@@ -2343,7 +2036,7 @@ impl TreeEnsemble {
         context: &'static str,
     ) -> Result<()> {
         self.validate_batch_shapes(view.n_rows(), view.n_cols(), out.len(), context)?;
-        validate_col_major_no_inf(view, pool, context)?;
+        validate_col_major_no_inf(view, Some(pool), context)?;
         if view.n_cols() <= COL_MAJOR_TILE_MAX_COLS {
             return self
                 .eval_validated_col_major_transposed_into(view, raw_margin, out, pool, context);
@@ -2360,7 +2053,7 @@ impl TreeEnsemble {
         }
     }
 
-    fn predict_csr_generic_into<T: InferFloat>(
+    fn predict_csr_generic_into<T: FloatElement>(
         &self,
         view: CsrView<'_, T>,
         raw_margin: bool,
@@ -2369,7 +2062,7 @@ impl TreeEnsemble {
         context: &'static str,
     ) -> Result<()> {
         self.validate_batch_shapes(view.n_rows(), view.n_cols(), out.len(), context)?;
-        validate_csr_no_inf(view, pool, context)?;
+        validate_csr_no_inf(view, Some(pool), context)?;
         let src = CsrSource {
             n_rows: view.n_rows(),
             base: view.base_offset(),
@@ -2525,44 +2218,9 @@ mod tests {
     use super::*;
     use crate::binning::{BinLookup, BinMapper};
     use crate::config::BinningConfig;
+    use crate::dataset::views::test_helpers::{dense_to_col_major, dense_to_csr};
     use crate::rng::Xoshiro256PlusPlus;
     use crate::types::FeatureKind;
-
-    /// Converts a row-major dense buffer to unstrided column-major storage.
-    fn dense_to_col_major<T: Copy>(row_major: &[T], n_rows: usize, n_cols: usize) -> Vec<T> {
-        let mut out = Vec::with_capacity(n_rows * n_cols);
-        for c in 0..n_cols {
-            for r in 0..n_rows {
-                out.push(row_major[r * n_cols + c]);
-            }
-        }
-        out
-    }
-
-    /// Converts a row-major dense buffer to CSR, omitting exact `0.0` (`+0.0` and `-0.0`).
-    fn dense_to_csr<T: InferFloat>(
-        row_major: &[T],
-        n_rows: usize,
-        n_cols: usize,
-    ) -> (Vec<usize>, Vec<u32>, Vec<T>) {
-        let mut indptr = Vec::with_capacity(n_rows + 1);
-        let mut indices = Vec::new();
-        let mut values = Vec::new();
-        indptr.push(0);
-        for r in 0..n_rows {
-            for c in 0..n_cols {
-                let raw = row_major[r * n_cols + c];
-                let v = raw.to_f64();
-                // Keep NaN, ±inf, and any non-zero finite value; omit exact ±0.0.
-                if v.is_nan() || v != 0.0 {
-                    indices.push(c as u32);
-                    values.push(raw);
-                }
-            }
-            indptr.push(indices.len());
-        }
-        (indptr, indices, values)
-    }
 
     /// Generates a deterministic random valid topological numerical [`FlatTree`] with varied
     /// depth, thresholds (including occasional `+inf`), and mixed `default_left`.

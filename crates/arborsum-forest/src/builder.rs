@@ -19,7 +19,7 @@
 
 use std::sync::Mutex;
 
-use arborsum_core::kernels::{axpy, scal};
+use arborsum_core::kernels::{axpy, neumaier_sum, scal};
 use arborsum_core::{
     AlignedVec, ArborError, BinMapperKind, BinMappers, BundledColumn, CacheLineAligned,
     DataPartition, DeterminismConfig, DoubleIndexBuf, ExecutionGroup, FeatureBundle, FeatureColumn,
@@ -1464,7 +1464,7 @@ pub(crate) fn fit_forest_quantized(
             tree_leaf_probs.extend_from_slice(&slot.leaf_probs_scaled);
         }
 
-        let tree_sum: f64 = slot.tree_mdi.iter().sum();
+        let tree_sum = neumaier_sum(&slot.tree_mdi)?;
         if tree_sum > 0.0 {
             non_stump_trees += 1;
             axpy(1.0 / tree_sum, &slot.tree_mdi, &mut mdi)?;
@@ -1472,7 +1472,7 @@ pub(crate) fn fit_forest_quantized(
     }
 
     if non_stump_trees > 0 {
-        let total: f64 = mdi.iter().sum();
+        let total = neumaier_sum(&mdi)?;
         if total > 0.0 {
             scal(1.0 / total, &mut mdi);
         }

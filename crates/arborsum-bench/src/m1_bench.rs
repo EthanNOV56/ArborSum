@@ -486,6 +486,67 @@ fn format_cpu_list(cpus: &[u32]) -> String {
     out
 }
 
+/// Computes exact per-iteration latency statistics from raw nanosecond durations.
+pub(crate) fn compute_latency_stats_from_durations(
+    durations_ns: &[u128],
+    batch_size: usize,
+) -> Result<LatencyStats> {
+    if durations_ns.is_empty() || batch_size == 0 {
+        return Err(ArborError::InvalidData {
+            context: "compute_latency_stats_from_durations",
+            reason: format!(
+                "invalid timing samples (len={}, batch_size={batch_size})",
+                durations_ns.len()
+            ),
+        });
+    }
+
+    let n = durations_ns.len();
+    let divisor = batch_size as f64;
+    let mut samples = Vec::with_capacity(n);
+    let mut sum_ns = 0.0f64;
+    let mut total_raw_ns = 0u128;
+
+    for &raw in durations_ns {
+        total_raw_ns = total_raw_ns.saturating_add(raw);
+        let dt = (raw as f64) / divisor;
+        samples.push(dt);
+        sum_ns += dt;
+    }
+
+    samples.sort_by(f64::total_cmp);
+
+    let quantile = |q: f64| -> f64 {
+        let pos = q * (n as f64);
+        let idx = if pos <= 1.0 {
+            0
+        } else {
+            (pos.ceil() as usize).saturating_sub(1).min(n - 1)
+        };
+        samples.get(idx).copied().unwrap_or(0.0)
+    };
+
+    let min_ns = samples.first().copied().unwrap_or(0.0);
+    let max_ns = samples.last().copied().unwrap_or(0.0);
+    let median_ns = if n % 2 == 1 {
+        samples.get(n / 2).copied().unwrap_or(0.0)
+    } else {
+        let lo = samples.get(n / 2 - 1).copied().unwrap_or(0.0);
+        let hi = samples.get(n / 2).copied().unwrap_or(0.0);
+        0.5 * (lo + hi)
+    };
+
+    Ok(LatencyStats {
+        min_ns,
+        median_ns,
+        p95_ns: quantile(0.95),
+        p99_ns: quantile(0.99),
+        max_ns,
+        mean_ns: sum_ns / (n as f64),
+        total_ms: (total_raw_ns as f64) * 1e-6,
+    })
+}
+
 /// Computes exact per-iteration latency statistics from monotonic nanosecond timestamp marks.
 fn compute_latency_stats(marks: &[u128], batch_size: usize) -> Result<LatencyStats> {
     if marks.len() < 2 || batch_size == 0 {

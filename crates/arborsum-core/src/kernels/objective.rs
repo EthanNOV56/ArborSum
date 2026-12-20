@@ -23,6 +23,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use crate::config::DeterminismConfig;
+use crate::dataset::{check_slice_shape, validate_finite_slice_f32, validate_finite_slice_f64};
 use crate::error::{ArborError, Result};
 use crate::parallel::{CacheLineAligned, ThreadPool};
 use crate::types::GradHess;
@@ -337,15 +338,7 @@ pub fn multiclass_softmax_row_grad_hess_f64(
             reason: format!("true_class ({true_class}) out of range 0..{k_total}"),
         });
     }
-    for (idx, &s) in row_scores.iter().enumerate() {
-        if !s.is_finite() {
-            return Err(ArborError::InvalidFloat {
-                context: "scores",
-                index: idx,
-                value: s,
-            });
-        }
-    }
+    validate_finite_slice_f64("scores", row_scores)?;
 
     let (max_score, argmax_k, sum_non_argmax, z) = multiclass_softmax_row_stats(row_scores);
     for k in 0..k_total {
@@ -430,16 +423,7 @@ pub fn validate_l2_targets(targets: &[f32], expected_len: usize) -> Result<()> {
         });
     }
 
-    for (idx, &y) in targets.iter().enumerate() {
-        if !y.is_finite() {
-            return Err(ArborError::InvalidFloat {
-                context: "targets",
-                index: idx,
-                value: f64::from(y),
-            });
-        }
-    }
-    Ok(())
+    validate_finite_slice_f32("targets", targets)
 }
 
 /// Validates non-empty binary targets in `[0.0, 1.0]` for binary log-loss.
@@ -2441,9 +2425,7 @@ pub fn multiclass_softmax_init_scores(
             let end = (start + block_size).min(n);
             match eval_block(start, end, &mut block_counts) {
                 Ok(b_w) => {
-                    for (acc, &bc) in class_weights.iter_mut().zip(&block_counts) {
-                        *acc += bc;
-                    }
+                    super::vec_add_in_place(&mut class_weights, &block_counts)?;
                     sum_w += b_w;
                 }
                 Err(bad_idx) => return Err(build_err(bad_idx)),
@@ -2482,9 +2464,7 @@ pub fn multiclass_softmax_init_scores(
 
             for slot in worker_slots.iter().take(wave_len) {
                 let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-                for (acc, &bc) in class_weights.iter_mut().zip(&guard.0) {
-                    *acc += bc;
-                }
+                super::vec_add_in_place(&mut class_weights, &guard.0)?;
                 sum_w += guard.1;
             }
 
@@ -2602,26 +2582,8 @@ pub fn compute_multiclass_softmax_gradients(
     let n = validate_non_empty_targets(CTX, targets)?;
     let k_total = num_classes as usize;
     let k_f64 = f64::from(num_classes);
-    let expected_total = n
-        .checked_mul(k_total)
-        .ok_or_else(|| ArborError::InvalidData {
-            context: CTX,
-            reason: format!("n_rows ({n}) * num_classes ({k_total}) overflows usize"),
-        })?;
-    if scores.len() != expected_total {
-        return Err(ArborError::ShapeMismatch {
-            context: CTX,
-            expected: expected_total,
-            actual: scores.len(),
-        });
-    }
-    if out_gh.len() != expected_total {
-        return Err(ArborError::ShapeMismatch {
-            context: CTX,
-            expected: expected_total,
-            actual: out_gh.len(),
-        });
-    }
+    check_slice_shape(CTX, scores.len(), n, k_total)?;
+    check_slice_shape(CTX, out_gh.len(), n, k_total)?;
     validate_optional_weights_len(weights, n)?;
 
     let parts = if n < PARALLEL_MIN_ROWS || pool.num_threads() <= 1 {
@@ -2892,19 +2854,7 @@ pub fn compute_multiclass_softmax_gradients_for_class(
         });
     }
     let n = validate_non_empty_targets(CTX, targets)?;
-    let expected_scores = n
-        .checked_mul(k_total)
-        .ok_or_else(|| ArborError::InvalidData {
-            context: CTX,
-            reason: format!("n_rows ({n}) * num_classes ({k_total}) overflows usize"),
-        })?;
-    if scores.len() != expected_scores {
-        return Err(ArborError::ShapeMismatch {
-            context: CTX,
-            expected: expected_scores,
-            actual: scores.len(),
-        });
-    }
+    check_slice_shape(CTX, scores.len(), n, k_total)?;
     if out_gh.len() != n {
         return Err(ArborError::ShapeMismatch {
             context: CTX,
@@ -3819,19 +3769,7 @@ pub fn eval_multiclass_softmax_loss(
     let n = validate_non_empty_targets(CTX, targets)?;
     let k_total = num_classes as usize;
     let k_f64 = f64::from(num_classes);
-    let expected_scores = n
-        .checked_mul(k_total)
-        .ok_or_else(|| ArborError::InvalidData {
-            context: CTX,
-            reason: format!("n_rows ({n}) * num_classes ({k_total}) overflows usize"),
-        })?;
-    if raw_scores.len() != expected_scores {
-        return Err(ArborError::ShapeMismatch {
-            context: CTX,
-            expected: expected_scores,
-            actual: raw_scores.len(),
-        });
-    }
+    check_slice_shape(CTX, raw_scores.len(), n, k_total)?;
     validate_optional_weights_len(weights, n)?;
 
     let (sum_loss, sum_w, _) = wave_reduce_3(

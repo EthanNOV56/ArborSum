@@ -12,6 +12,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use arborsum_core::config::ObjectiveSpec;
+use arborsum_core::dataset::check_slice_shape;
 use arborsum_core::error::{ArborError, Result};
 use arborsum_core::kernels::{BINARY_INIT_PROB_EPS, binary_logloss_sample};
 use arborsum_core::parallel::{CacheLineAligned, ThreadPool};
@@ -619,19 +620,7 @@ fn validate_eval_header(
             reason: "targets must be non-empty".to_string(),
         });
     }
-    let expected_scores = n
-        .checked_mul(num_outputs)
-        .ok_or_else(|| ArborError::InvalidData {
-            context,
-            reason: format!("n_rows ({n}) * num_outputs ({num_outputs}) overflows usize"),
-        })?;
-    if raw_scores.len() != expected_scores {
-        return Err(ArborError::ShapeMismatch {
-            context,
-            expected: expected_scores,
-            actual: raw_scores.len(),
-        });
-    }
+    check_slice_shape(context, raw_scores.len(), n, num_outputs)?;
     if let Some(ws) = eval.weights
         && ws.len() != n
     {

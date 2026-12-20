@@ -8,6 +8,7 @@
 #![deny(unsafe_code)]
 
 use crate::arena::AlignedVec;
+use crate::dataset::validate_finite_slice_f64;
 use crate::error::{ArborError, Result};
 
 /// Sentinel stored in [`TreeNode::left_child`] identifying a leaf node, and in
@@ -938,15 +939,7 @@ impl TreeEnsemble {
                 reason: "must contain at least 1 output base score".to_string(),
             });
         }
-        for (idx, &score) in base_scores.iter().enumerate() {
-            if !score.is_finite() {
-                return Err(ArborError::InvalidFloat {
-                    context: "TreeEnsemble::base_scores",
-                    index: idx,
-                    value: score,
-                });
-            }
-        }
+        validate_finite_slice_f64("TreeEnsemble::base_scores", &base_scores)?;
 
         let num_outputs = base_scores.len();
         match post_transform {

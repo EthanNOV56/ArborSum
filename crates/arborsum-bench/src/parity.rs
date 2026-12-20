@@ -1,6 +1,12 @@
 //! Numerical parity diagnostics and ground-truth evaluation metrics in `f64`.
 
-use arborsum_core::{ArborError, Result};
+use arborsum_core::kernels::{
+    argmax_abs, dot, inf_norm, l1_norm, l2_diff_norm, l2_norm, linf_diff_norm, neumaier_sum, scal,
+    vec_sub_into, widen_f32_to_f64,
+};
+use arborsum_core::{
+    ArborError, Result, check_slice_shape, validate_finite_slice_f32, validate_finite_slice_f64,
+};
 use serde::{Deserialize, Serialize};
 
 /// Cross-implementation prediction parity statistics computed in IEEE-754 `f64`.
@@ -66,66 +72,46 @@ pub fn compute_parity(lhs: &[f64], rhs: &[f64]) -> Result<ParityMetrics> {
         });
     }
 
-    for (idx, &v) in lhs.iter().enumerate() {
-        if !v.is_finite() {
-            return Err(ArborError::InvalidFloat {
-                context: "compute_parity::lhs",
-                index: idx,
-                value: v,
-            });
-        }
-    }
-    for (idx, &v) in rhs.iter().enumerate() {
-        if !v.is_finite() {
-            return Err(ArborError::InvalidFloat {
-                context: "compute_parity::rhs",
-                index: idx,
-                value: v,
-            });
-        }
-    }
+    validate_finite_slice_f64("compute_parity::lhs", lhs)?;
+    validate_finite_slice_f64("compute_parity::rhs", rhs)?;
 
     let n = lhs.len();
     let n_f64 = n as f64;
 
-    let mut max_abs_diff = -1.0f64;
-    let mut max_abs_diff_index = 0usize;
-    let mut sum_abs_diff = 0.0f64;
-
-    for (idx, (&a, &b)) in lhs.iter().zip(rhs.iter()).enumerate() {
-        let diff = a - b;
-        if !diff.is_finite() {
-            return Err(ArborError::InvalidFloat {
-                context: "compute_parity::diff",
-                index: idx,
-                value: diff,
-            });
+    let mut diff = vec![0.0_f64; n];
+    if let Err(err) = vec_sub_into(&mut diff, lhs, rhs) {
+        for (idx, (&a, &b)) in lhs.iter().zip(rhs.iter()).enumerate() {
+            let d = a - b;
+            if !d.is_finite() {
+                return Err(ArborError::InvalidFloat {
+                    context: "compute_parity::diff",
+                    index: idx,
+                    value: d,
+                });
+            }
         }
-        let abs_diff = diff.abs();
-        if abs_diff > max_abs_diff {
-            max_abs_diff = abs_diff;
-            max_abs_diff_index = idx;
-        }
-        sum_abs_diff += abs_diff;
+        return Err(err);
     }
 
+    let max_abs_diff_index = argmax_abs(&diff)?.unwrap_or(0);
+    let max_abs_diff = diff[max_abs_diff_index].abs();
+
+    let sum_abs_diff = l1_norm(&diff);
     let mean_abs_diff = if sum_abs_diff.is_finite() {
         sum_abs_diff / n_f64
     } else {
-        lhs.iter()
-            .zip(rhs.iter())
-            .map(|(&a, &b)| (a - b).abs() / n_f64)
-            .sum()
+        diff.iter().map(|&d| d.abs() / n_f64).sum()
     };
 
     let rmse = if max_abs_diff == 0.0 {
         0.0
+    } else if let Ok(norm) = l2_diff_norm(lhs, rhs) {
+        norm / n_f64.sqrt()
     } else {
-        let sum_scaled_sq: f64 = lhs
+        let sum_scaled_sq: f64 = diff
             .iter()
-            .zip(rhs.iter())
-            .map(|(&a, &b)| {
-                let scaled = (a - b) / max_abs_diff;
+            .map(|&d| {
+                let scaled = d / max_abs_diff;
                 scaled * scaled
             })
             .sum();
@@ -170,44 +156,65 @@ pub fn eval_regression_metrics(targets: &[f32], preds: &[f64]) -> Result<Regress
         });
     }
 
-    let mut sum_y = 0.0f64;
-    let mut sum_sq_err = 0.0f64;
-
-    for (idx, (&y_f32, &p)) in targets.iter().zip(preds.iter()).enumerate() {
-        let y = f64::from(y_f32);
-        if !y.is_finite() {
-            return Err(ArborError::InvalidFloat {
-                context: "eval_regression_metrics::targets",
-                index: idx,
-                value: y,
-            });
+    // Preserve lockstep (target, pred) earliest-index precedence on non-finite errors
+    // while using LinearSpan's vectorizable slice validators on the clean fast path.
+    let targets_res = validate_finite_slice_f32("eval_regression_metrics::targets", targets);
+    let preds_res = validate_finite_slice_f64("eval_regression_metrics::preds", preds);
+    match (targets_res, preds_res) {
+        (Ok(()), Ok(())) => {}
+        (Err(t_err), Ok(())) => return Err(t_err),
+        (Ok(()), Err(p_err)) => return Err(p_err),
+        (Err(t_err), Err(p_err)) => {
+            let t_idx = match &t_err {
+                ArborError::InvalidFloat { index, .. } => *index,
+                _ => usize::MAX,
+            };
+            let p_idx = match &p_err {
+                ArborError::InvalidFloat { index, .. } => *index,
+                _ => usize::MAX,
+            };
+            return Err(if p_idx < t_idx { p_err } else { t_err });
         }
-        if !p.is_finite() {
-            return Err(ArborError::InvalidFloat {
-                context: "eval_regression_metrics::preds",
-                index: idx,
-                value: p,
-            });
-        }
-        sum_y += y;
-        let err = p - y;
-        sum_sq_err += err * err;
     }
 
     let n = targets.len();
     let n_f64 = n as f64;
-    let mean_y = sum_y / n_f64;
-    let mut sum_sq_tot = 0.0f64;
-    for &y_f32 in targets {
-        let dy = f64::from(y_f32) - mean_y;
-        sum_sq_tot += dy * dy;
-    }
+    let sqrt_n = n_f64.sqrt();
 
-    let mse = sum_sq_err / n_f64;
-    let var_y = sum_sq_tot / n_f64;
-    let r2 = if var_y > 0.0 {
-        1.0 - (mse / var_y)
-    } else if mse == 0.0 {
+    let mut y_f64 = vec![0.0_f64; n];
+    widen_f32_to_f64(targets, &mut y_f64)?;
+
+    let rmse = if let Ok(err_norm) = l2_diff_norm(preds, &y_f64) {
+        err_norm / sqrt_n
+    } else {
+        // Fallback if ||preds - y||_2 itself overflows f64::MAX.
+        let mut max_abs_err = 0.0_f64;
+        for (&p, &y) in preds.iter().zip(&y_f64) {
+            max_abs_err = max_abs_err.max((p - y).abs());
+        }
+        if max_abs_err == 0.0 || !max_abs_err.is_finite() {
+            max_abs_err
+        } else {
+            let sum_scaled_sq: f64 = preds
+                .iter()
+                .zip(&y_f64)
+                .map(|(&p, &y)| {
+                    let s = (p - y) / max_abs_err;
+                    s * s
+                })
+                .sum();
+            max_abs_err * (sum_scaled_sq / n_f64).sqrt()
+        }
+    };
+
+    let mean_y = neumaier_sum(&y_f64)? / n_f64;
+    let dy: Vec<f64> = y_f64.iter().map(|&y| y - mean_y).collect();
+    let null_rmse = l2_norm(&dy) / sqrt_n;
+
+    let r2 = if null_rmse > 0.0 {
+        let ratio = rmse / null_rmse;
+        1.0 - ratio * ratio
+    } else if rmse == 0.0 {
         1.0
     } else {
         0.0
@@ -215,8 +222,8 @@ pub fn eval_regression_metrics(targets: &[f32], preds: &[f64]) -> Result<Regress
 
     Ok(RegressionEvalMetrics {
         count: n,
-        rmse: mse.sqrt(),
-        null_rmse: var_y.sqrt(),
+        rmse,
+        null_rmse,
         r2,
     })
 }
@@ -318,30 +325,22 @@ pub fn compute_midranks(values: &[f64]) -> Vec<f64> {
 }
 
 fn normalize_centered(vals: &[f64]) -> Option<Vec<f64>> {
-    let max_abs = vals.iter().fold(0.0f64, |acc, &v| acc.max(v.abs()));
+    let max_abs = inf_norm(vals);
     if max_abs == 0.0 || !max_abs.is_finite() {
         return None;
     }
 
     let n_f64 = vals.len() as f64;
     let scaled: Vec<f64> = vals.iter().map(|&v| v / max_abs).collect();
-    let mean_u = scaled.iter().copied().sum::<f64>() / n_f64;
+    let mean_u = neumaier_sum(&scaled).ok()? / n_f64;
 
-    let mut centered = Vec::with_capacity(vals.len());
-    let mut max_abs_du = 0.0f64;
-    for u in scaled {
-        let du = u - mean_u;
-        max_abs_du = max_abs_du.max(du.abs());
-        centered.push(du);
-    }
-
+    let mut centered: Vec<f64> = scaled.into_iter().map(|u| u - mean_u).collect();
+    let max_abs_du = inf_norm(&centered);
     if max_abs_du == 0.0 || !max_abs_du.is_finite() {
         return None;
     }
 
-    for du in &mut centered {
-        *du /= max_abs_du;
-    }
+    scal(1.0 / max_abs_du, &mut centered);
     Some(centered)
 }
 
@@ -363,20 +362,109 @@ fn pearson_correlation(xs: &[f64], ys: &[f64], exact_identical: bool) -> f64 {
         return 0.0;
     };
 
-    let mut cov = 0.0f64;
-    let mut var_x = 0.0f64;
-    let mut var_y = 0.0f64;
-
-    for (&dx, &dy) in zx.iter().zip(zy.iter()) {
-        cov += dx * dy;
-        var_x += dx * dx;
-        var_y += dy * dy;
-    }
-
-    let denom = var_x.sqrt() * var_y.sqrt();
+    let Ok(cov) = dot(&zx, &zy) else {
+        return 0.0;
+    };
+    let denom = l2_norm(&zx) * l2_norm(&zy);
     if denom == 0.0 || !denom.is_finite() {
         0.0
     } else {
         (cov / denom).clamp(-1.0, 1.0)
     }
+}
+
+/// Computes the deterministic train/test split row count clamped to `[1, max(1, n_rows - 1)]`.
+pub(crate) fn split_train_row_count(n_rows: usize, train_fraction: f64) -> usize {
+    ((n_rows as f64) * train_fraction)
+        .round()
+        .clamp(1.0, (n_rows.saturating_sub(1)).max(1) as f64) as usize
+}
+
+/// Computes the exact median of a non-empty mutable `f64` timing/metric sample slice.
+pub(crate) fn median_f64(samples: &mut [f64]) -> Result<f64> {
+    if samples.is_empty() {
+        return Err(ArborError::InvalidData {
+            context: "median_f64",
+            reason: "cannot compute median of empty timing slice".to_string(),
+        });
+    }
+    samples.sort_by(f64::total_cmp);
+    let n = samples.len();
+    if n % 2 == 1 {
+        Ok(samples[n / 2])
+    } else {
+        Ok(0.5 * (samples[n / 2 - 1] + samples[n / 2]))
+    }
+}
+
+/// Computes the maximum absolute difference `max_i |a[i] - b[i]|` via LinearSpan's `linf_diff_norm`.
+pub(crate) fn max_abs_diff_f64(a: &[f64], b: &[f64]) -> f64 {
+    linf_diff_norm(a, b).unwrap_or(f64::NAN)
+}
+
+/// Asserts that two `f64` slices are bit-for-bit identical (`0`-ULP equality).
+pub(crate) fn assert_f64_slice_bit_exact(
+    context: &'static str,
+    lhs: &[f64],
+    rhs: &[f64],
+) -> Result<()> {
+    if lhs.len() != rhs.len() {
+        return Err(ArborError::ShapeMismatch {
+            context,
+            expected: lhs.len(),
+            actual: rhs.len(),
+        });
+    }
+    for (idx, (&a, &b)) in lhs.iter().zip(rhs.iter()).enumerate() {
+        if a.to_bits() != b.to_bits() {
+            return Err(ArborError::InvalidData {
+                context,
+                reason: format!(
+                    "0-ULP mismatch at index {idx}: lhs={a:e} (0x{:016x}) != rhs={b:e} (0x{:016x})",
+                    a.to_bits(),
+                    b.to_bits()
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Evaluates top-1 multiclass classification accuracy from row-major probability matrix `probs`.
+pub(crate) fn multiclass_accuracy_from_probs(
+    targets: &[f32],
+    probs: &[f64],
+    num_classes: usize,
+) -> Result<f64> {
+    const CTX: &str = "multiclass_accuracy_from_probs";
+    if targets.is_empty() {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: "empty targets".to_string(),
+        });
+    }
+    check_slice_shape(CTX, probs.len(), targets.len(), num_classes)?;
+    let mut correct = 0usize;
+    for (row, &y) in targets.iter().enumerate() {
+        let row_probs = &probs[row * num_classes..(row + 1) * num_classes];
+        let mut best_k = 0usize;
+        let mut best_p = f64::NEG_INFINITY;
+        for (k, &p) in row_probs.iter().enumerate() {
+            if !p.is_finite() {
+                return Err(ArborError::InvalidFloat {
+                    context: CTX,
+                    index: row * num_classes + k,
+                    value: p,
+                });
+            }
+            if p > best_p {
+                best_p = p;
+                best_k = k;
+            }
+        }
+        if best_k == (y as usize) {
+            correct += 1;
+        }
+    }
+    Ok(correct as f64 / targets.len() as f64)
 }

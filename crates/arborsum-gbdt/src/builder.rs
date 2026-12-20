@@ -23,7 +23,7 @@ use arborsum_core::binning::{BinMapperKind, BinMappers};
 use arborsum_core::config::{BoostingConfig, ParallelMode, RegularizationConfig, TreeGrowthPolicy};
 use arborsum_core::dataset::{
     BundledColumn, ExecutionGroup, FeatureColumn, INACTIVE_BUNDLE_BIN_SLOT, QuantizedDataset,
-    RowMajorMultiValBin,
+    RowMajorMultiValBin, check_slice_shape, validate_finite_slice_f64,
 };
 use arborsum_core::error::{ArborError, Result};
 use arborsum_core::kernels::histogram::{
@@ -1583,25 +1583,10 @@ impl GbdtWorkspace {
         self.goss_active_this_iter = false;
 
         let k = self.num_outputs;
-        let expected_len = self.n_rows * k;
 
         if let Some(custom) = init_score {
-            if custom.len() != expected_len {
-                return Err(ArborError::ShapeMismatch {
-                    context: "init_score",
-                    expected: expected_len,
-                    actual: custom.len(),
-                });
-            }
-            for (idx, &v) in custom.iter().enumerate() {
-                if !v.is_finite() {
-                    return Err(ArborError::InvalidFloat {
-                        context: "init_score",
-                        index: idx,
-                        value: v,
-                    });
-                }
-            }
+            check_slice_shape("init_score", custom.len(), self.n_rows, k)?;
+            validate_finite_slice_f64("init_score", custom)?;
             self.scores.as_mut_slice().copy_from_slice(custom);
             Ok(vec![0.0; k])
         } else {
@@ -1613,15 +1598,7 @@ impl GbdtWorkspace {
                     actual: base_scores.len(),
                 });
             }
-            for (idx, &v) in base_scores.iter().enumerate() {
-                if !v.is_finite() {
-                    return Err(ArborError::InvalidFloat {
-                        context: "Objective::init_scores",
-                        index: idx,
-                        value: v,
-                    });
-                }
-            }
+            validate_finite_slice_f64("Objective::init_scores", &base_scores)?;
             let scores = self.scores.as_mut_slice();
             if k == 1 {
                 scores.fill(base_scores[0]);
@@ -4597,19 +4574,7 @@ impl GbdtWorkspace {
             });
         }
         let n_val = dataset.n_rows();
-        let expected_scores = n_val
-            .checked_mul(k)
-            .ok_or_else(|| ArborError::InvalidData {
-                context: CTX,
-                reason: "n_val * num_outputs overflow".to_string(),
-            })?;
-        if val_scores.len() != expected_scores {
-            return Err(ArborError::ShapeMismatch {
-                context: CTX,
-                expected: expected_scores,
-                actual: val_scores.len(),
-            });
-        }
+        check_slice_shape(CTX, val_scores.len(), n_val, k)?;
 
         let quant_nodes = &self.quant_nodes;
         let quant_cat_bitsets = &self.quant_cat_bitsets;
@@ -4703,20 +4668,7 @@ impl GbdtWorkspace {
             });
         }
         let n_features = self.n_features;
-        let expected_bins =
-            n_val_rows
-                .checked_mul(n_features)
-                .ok_or_else(|| ArborError::InvalidData {
-                    context: CTX,
-                    reason: "n_val_rows * n_features overflow".to_string(),
-                })?;
-        if eval_bins.len() != expected_bins {
-            return Err(ArborError::ShapeMismatch {
-                context: CTX,
-                expected: expected_bins,
-                actual: eval_bins.len(),
-            });
-        }
+        check_slice_shape(CTX, eval_bins.len(), n_val_rows, n_features)?;
         let k = self.num_outputs;
         if output_idx >= k {
             return Err(ArborError::InvalidData {
@@ -4724,19 +4676,7 @@ impl GbdtWorkspace {
                 reason: format!("output_idx {output_idx} out of bounds for num_outputs={k}"),
             });
         }
-        let expected_scores = n_val_rows
-            .checked_mul(k)
-            .ok_or_else(|| ArborError::InvalidData {
-                context: CTX,
-                reason: "n_val_rows * num_outputs overflow".to_string(),
-            })?;
-        if val_scores.len() != expected_scores {
-            return Err(ArborError::ShapeMismatch {
-                context: CTX,
-                expected: expected_scores,
-                actual: val_scores.len(),
-            });
-        }
+        check_slice_shape(CTX, val_scores.len(), n_val_rows, k)?;
 
         let quant_nodes = &self.quant_nodes;
         let quant_cat_bitsets = &self.quant_cat_bitsets;

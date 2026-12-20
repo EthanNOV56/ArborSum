@@ -1754,24 +1754,20 @@ impl ColumnChunkWriter {
     }
 }
 
-fn compact_sparse_pair<T: Clone>(
-    row_indices: AlignedVec<u32, 64>,
-    bins: AlignedVec<T, 64>,
+fn compact_sparse_pair<T>(
+    mut row_indices: AlignedVec<u32, 64>,
+    mut bins: AlignedVec<T, 64>,
 ) -> Result<(AlignedVec<u32, 64>, AlignedVec<T, 64>)> {
     if row_indices.is_empty() {
         return Ok((AlignedVec::new(), AlignedVec::new()));
     }
-    let compact_rows = if row_indices.capacity() > row_indices.len().saturating_mul(2) {
-        row_indices.try_clone()?
-    } else {
-        row_indices
-    };
-    let compact_bins = if bins.capacity() > bins.len().saturating_mul(2) {
-        bins.try_clone()?
-    } else {
-        bins
-    };
-    Ok((compact_rows, compact_bins))
+    if row_indices.capacity() > row_indices.len().saturating_mul(2) {
+        row_indices.try_shrink_to_fit()?;
+    }
+    if bins.capacity() > bins.len().saturating_mul(2) {
+        bins.try_shrink_to_fit()?;
+    }
+    Ok((row_indices, bins))
 }
 
 #[cfg(test)]

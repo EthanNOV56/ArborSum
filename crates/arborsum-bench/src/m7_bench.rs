@@ -31,6 +31,7 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use arborsum::prelude::*;
+use arborsum_core::kernels::neumaier_sum;
 use arborsum_core::{
     CpuTopology, DEFAULT_SPIN_ITERS, LEAF_NODE_INDEX, SyntheticDataset, SyntheticSpec, TreeNode,
     TreeNodeStat, WorkloadKind, WorkloadScale, Xoshiro256PlusPlus, is_avx2_available,
@@ -38,7 +39,10 @@ use arborsum_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::m1_bench::TopologySummary;
-use crate::parity::eval_regression_metrics;
+use crate::parity::{
+    assert_f64_slice_bit_exact, eval_regression_metrics, max_abs_diff_f64, median_f64,
+    multiclass_accuracy_from_probs, split_train_row_count,
+};
 use crate::perf::{
     CommandRunOptions, PerfAvailability, PerfStatSummary, probe_perf_availability,
     run_monitored_command, validate_cpu_list,
@@ -1153,7 +1157,7 @@ fn bench_rf_classifier(
         None
     };
 
-    let test_acc = classification_accuracy_from_proba(y_test, &pnt, k)?;
+    let test_acc = multiclass_accuracy_from_probs(y_test, &pnt, k)?;
     let perf_stat = if perf_active {
         collect_m7_perf_stat(
             config,
@@ -1253,7 +1257,7 @@ fn bench_et_classifier(
         mnt.feature_importances(),
     )?;
 
-    let test_acc = classification_accuracy_from_proba(y_test, &pnt, k)?;
+    let test_acc = multiclass_accuracy_from_probs(y_test, &pnt, k)?;
     let perf_stat = if perf_active {
         collect_m7_perf_stat(
             config,
@@ -2761,34 +2765,6 @@ where
     Ok((val, median_f64(&mut times_ms)?))
 }
 
-fn median_f64(samples: &mut [f64]) -> arborsum::Result<f64> {
-    if samples.is_empty() {
-        return Err(ArborError::InvalidData {
-            context: "m7::median_f64",
-            reason: "empty timing sample slice".to_string(),
-        });
-    }
-    samples.sort_by(f64::total_cmp);
-    let mid = samples.len() / 2;
-    if samples.len().is_multiple_of(2) {
-        Ok(0.5 * (samples[mid - 1] + samples[mid]))
-    } else {
-        Ok(samples[mid])
-    }
-}
-
-fn split_train_row_count(n_rows: usize, train_fraction: f64) -> usize {
-    ((n_rows as f64) * train_fraction)
-        .round()
-        .clamp(1.0, (n_rows.saturating_sub(1)).max(1) as f64) as usize
-}
-
-fn max_abs_diff_f64(a: &[f64], b: &[f64]) -> f64 {
-    a.iter()
-        .zip(b.iter())
-        .fold(0.0_f64, |acc, (&x, &y)| acc.max((x - y).abs()))
-}
-
 fn max_efficiency_residual(
     shap_values: &[f64],
     raw_preds: &[f64],
@@ -2801,90 +2777,12 @@ fn max_efficiency_residual(
     for r in 0..n_rows {
         for k in 0..num_outputs {
             let base = (r * num_outputs + k) * stride;
-            let sum: f64 = shap_values[base..base + stride].iter().sum();
+            let sum = neumaier_sum(&shap_values[base..base + stride]).unwrap_or(f64::NAN);
             let pred = raw_preds[r * num_outputs + k];
             max_err = max_err.max((sum - pred).abs());
         }
     }
     max_err
-}
-
-fn assert_f64_slice_bit_exact(
-    context: &'static str,
-    lhs: &[f64],
-    rhs: &[f64],
-) -> arborsum::Result<()> {
-    if lhs.len() != rhs.len() {
-        return Err(ArborError::ShapeMismatch {
-            context,
-            expected: lhs.len(),
-            actual: rhs.len(),
-        });
-    }
-    for (idx, (&a, &b)) in lhs.iter().zip(rhs.iter()).enumerate() {
-        if a.to_bits() != b.to_bits() {
-            return Err(ArborError::InvalidData {
-                context,
-                reason: format!(
-                    "0-ULP mismatch at index {idx}: lhs={a:?} (0x{:016x}) vs rhs={b:?} (0x{:016x})",
-                    a.to_bits(),
-                    b.to_bits()
-                ),
-            });
-        }
-    }
-    Ok(())
-}
-
-fn classification_accuracy_from_proba(
-    targets: &[f32],
-    probs: &[f64],
-    num_classes: usize,
-) -> arborsum::Result<f64> {
-    if targets.is_empty() {
-        return Err(ArborError::InvalidData {
-            context: "m7::classification_accuracy_from_proba",
-            reason: "empty targets".to_string(),
-        });
-    }
-    let expected =
-        targets
-            .len()
-            .checked_mul(num_classes)
-            .ok_or_else(|| ArborError::InvalidData {
-                context: "m7::classification_accuracy_from_proba",
-                reason: "n_rows * num_classes overflow".to_string(),
-            })?;
-    if probs.len() != expected {
-        return Err(ArborError::ShapeMismatch {
-            context: "m7::classification_accuracy_from_proba",
-            expected,
-            actual: probs.len(),
-        });
-    }
-    let mut correct = 0usize;
-    for (r, &y) in targets.iter().enumerate() {
-        let row = &probs[r * num_classes..(r + 1) * num_classes];
-        let mut best_k = 0usize;
-        let mut best_p = f64::NEG_INFINITY;
-        for (k, &p) in row.iter().enumerate() {
-            if !p.is_finite() {
-                return Err(ArborError::InvalidFloat {
-                    context: "m7::classification_accuracy_from_proba",
-                    index: r * num_classes + k,
-                    value: p,
-                });
-            }
-            if p > best_p {
-                best_p = p;
-                best_k = k;
-            }
-        }
-        if best_k == (y as usize) {
-            correct += 1;
-        }
-    }
-    Ok((correct as f64) / (targets.len() as f64))
 }
 
 fn compute_roc_auc(scores: &[f64], is_pos: &[bool]) -> arborsum::Result<f64> {

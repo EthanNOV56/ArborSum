@@ -54,7 +54,10 @@ pub use dataset::{
     DEFAULT_MAX_BUNDLE_BINS, EfbBundleSet, EfbSpec, EfbSubFeature, ExecutionGroup, FeatureBundle,
     FeatureColumn, FeatureColumnMeta, FloatElement, INACTIVE_BUNDLE_BIN_SLOT, QuantizedDataset,
     RowBlockView, RowMajorGroupSource, RowMajorMultiValBin, RowMajorStorage,
-    RowMajorSubFeatureSpec, RowMajorView, build_efb_bundles, decode_bundle_bin, encode_bundle_bin,
+    RowMajorSubFeatureSpec, RowMajorView, build_efb_bundles, check_slice_shape, decode_bundle_bin,
+    encode_bundle_bin, validate_col_major_no_inf, validate_csr_no_inf, validate_finite_slice_f32,
+    validate_finite_slice_f64, validate_row_block_no_inf, validate_row_major_no_inf,
+    validate_slice_no_inf,
 };
 pub use error::{ArborError, Result};
 pub use kernels::{

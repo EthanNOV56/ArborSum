@@ -369,20 +369,12 @@ impl SyntheticDataset {
     }
 
     fn validate_internal_shapes(&self) -> Result<()> {
-        let expected_cells =
-            self.n_rows
-                .checked_mul(self.n_cols)
-                .ok_or_else(|| ArborError::InvalidData {
-                    context: "SyntheticDataset",
-                    reason: "n_rows * n_cols overflows usize".to_string(),
-                })?;
-        if self.features.len() != expected_cells {
-            return Err(ArborError::ShapeMismatch {
-                context: "SyntheticDataset::features",
-                expected: expected_cells,
-                actual: self.features.len(),
-            });
-        }
+        crate::dataset::check_slice_shape(
+            "SyntheticDataset::features",
+            self.features.len(),
+            self.n_rows,
+            self.n_cols,
+        )?;
         if self.targets.len() != self.n_rows {
             return Err(ArborError::ShapeMismatch {
                 context: "SyntheticDataset::targets",
@@ -428,16 +420,6 @@ fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
         hash = hash.wrapping_mul(FNV1A_PRIME);
     }
     hash
-}
-
-#[inline]
-fn sigmoid(eta: f64) -> f64 {
-    if eta >= 0.0 {
-        1.0 / (1.0 + (-eta).exp())
-    } else {
-        let e = eta.exp();
-        e / (1.0 + e)
-    }
 }
 
 #[inline]
@@ -587,7 +569,7 @@ fn generate_dense_binary(spec: &SyntheticSpec) -> Result<SyntheticDataset> {
         let ind_x56 = if x5 + x6 > 0.5 { 1.0 } else { 0.0 };
         let eta = -0.6 + 2.2 * x0 * x1 - 1.7 * ind_x2 * x3 + 1.4 * x4_clamped * x4_clamped
             - 1.1 * ind_x56;
-        let p = sigmoid(eta);
+        let p = crate::kernels::sigmoid_f64(eta);
         *target_slot = if rng.next_f64() < p { 1.0 } else { 0.0 };
     }
 
@@ -895,7 +877,7 @@ fn generate_categorical_rich(spec: &SyntheticSpec) -> Result<SyntheticDataset> {
         eta +=
             0.8 * num_latent[0] * num_latent[1] - 0.6 * num_latent[2] + 0.5 * ind_num3 * cat0_sign;
 
-        let p = sigmoid(eta);
+        let p = crate::kernels::sigmoid_f64(eta);
         *target_slot = if rng.next_f64() < p { 1.0 } else { 0.0 };
     }
 

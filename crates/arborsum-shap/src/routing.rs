@@ -1,48 +1,19 @@
 //! Exact 6-flag `TreeNode` routing parity, upfront `±inf` validation, zero-copy matrix
 //! row readers, bottom-up cover conservation, and overflow-free Beta-Binomial Shapley weights.
 
-use core::sync::atomic::{AtomicU64, Ordering};
-
 use arborsum_core::{
-    ArborError, ColMajorView, CsrView, FlatTree, FloatElement, Result, RowBlockView, RowMajorView,
-    ThreadPool, TreeNode, canonicalize_f64,
+    ArborError, ColMajorView, FlatTree, FloatElement, Result, RowBlockView, ThreadPool, TreeNode,
+    canonicalize_f64, validate_row_block_no_inf, validate_slice_no_inf,
 };
 
 use crate::config::CoverSource;
-
-/// Minimum cell count before parallelizing upfront `±inf` validation across [`ThreadPool`].
-#[cfg(not(miri))]
-const PARALLEL_VALIDATE_CELLS: usize = 16_384;
-
-/// Reduced parallel validation threshold under Miri.
-#[cfg(miri)]
-const PARALLEL_VALIDATE_CELLS: usize = 64;
-
-/// Private extension of [`FloatElement`] adding native-width infinity checks.
-pub(crate) trait ShapFloat: FloatElement {
-    fn is_inf(self) -> bool;
-}
-
-impl ShapFloat for f32 {
-    #[inline(always)]
-    fn is_inf(self) -> bool {
-        self.is_infinite()
-    }
-}
-
-impl ShapFloat for f64 {
-    #[inline(always)]
-    fn is_inf(self) -> bool {
-        self.is_infinite()
-    }
-}
 
 /// Zero-copy per-row feature accessor monomorphized across dense and sparse matrix views.
 pub(crate) trait RowHandle: Copy {
     fn feature_f64(self, feat: usize) -> f64;
 }
 
-impl<T: ShapFloat> RowHandle for &[T] {
+impl<T: FloatElement> RowHandle for &[T] {
     #[inline(always)]
     fn feature_f64(self, feat: usize) -> f64 {
         self[feat].to_f64()
@@ -50,7 +21,7 @@ impl<T: ShapFloat> RowHandle for &[T] {
 }
 
 /// Zero-copy row-major matrix adapter.
-pub(crate) struct RowMajorSource<'a, T: ShapFloat> {
+pub(crate) struct RowMajorSource<'a, T: FloatElement> {
     pub data: &'a [T],
     pub n_rows: usize,
     pub n_cols: usize,
@@ -58,13 +29,13 @@ pub(crate) struct RowMajorSource<'a, T: ShapFloat> {
 
 /// Zero-copy contiguous column-major row handle.
 #[derive(Clone, Copy)]
-pub(crate) struct ColMajorContigRow<'a, T: ShapFloat> {
+pub(crate) struct ColMajorContigRow<'a, T: FloatElement> {
     data: &'a [T],
     stride: usize,
     row: usize,
 }
 
-impl<T: ShapFloat> RowHandle for ColMajorContigRow<'_, T> {
+impl<T: FloatElement> RowHandle for ColMajorContigRow<'_, T> {
     #[inline(always)]
     fn feature_f64(self, feat: usize) -> f64 {
         self.data[feat * self.stride + self.row].to_f64()
@@ -72,19 +43,19 @@ impl<T: ShapFloat> RowHandle for ColMajorContigRow<'_, T> {
 }
 
 /// Zero-copy contiguous column-major matrix adapter.
-pub(crate) struct ColMajorContigSource<'a, T: ShapFloat> {
+pub(crate) struct ColMajorContigSource<'a, T: FloatElement> {
     pub data: &'a [T],
     pub n_rows: usize,
 }
 
 /// Zero-copy strided column-major row handle.
 #[derive(Clone, Copy)]
-pub(crate) struct ColMajorStridedRow<'a, T: ShapFloat> {
+pub(crate) struct ColMajorStridedRow<'a, T: FloatElement> {
     view: ColMajorView<'a, T>,
     row: usize,
 }
 
-impl<T: ShapFloat> RowHandle for ColMajorStridedRow<'_, T> {
+impl<T: FloatElement> RowHandle for ColMajorStridedRow<'_, T> {
     #[inline(always)]
     fn feature_f64(self, feat: usize) -> f64 {
         self.view
@@ -94,18 +65,18 @@ impl<T: ShapFloat> RowHandle for ColMajorStridedRow<'_, T> {
 }
 
 /// Zero-copy strided column-major matrix adapter.
-pub(crate) struct ColMajorStridedSource<'a, T: ShapFloat> {
+pub(crate) struct ColMajorStridedSource<'a, T: FloatElement> {
     pub view: ColMajorView<'a, T>,
 }
 
 /// Zero-copy CSR sparse row handle.
 #[derive(Clone, Copy)]
-pub(crate) struct CsrRowHandle<'a, T: ShapFloat> {
+pub(crate) struct CsrRowHandle<'a, T: FloatElement> {
     cols: &'a [u32],
     vals: &'a [T],
 }
 
-impl<T: ShapFloat> RowHandle for CsrRowHandle<'_, T> {
+impl<T: FloatElement> RowHandle for CsrRowHandle<'_, T> {
     #[inline(always)]
     fn feature_f64(self, feat: usize) -> f64 {
         let target = feat as u32;
@@ -117,7 +88,7 @@ impl<T: ShapFloat> RowHandle for CsrRowHandle<'_, T> {
 }
 
 /// Zero-copy CSR sparse matrix adapter.
-pub(crate) struct CsrSource<'a, T: ShapFloat> {
+pub(crate) struct CsrSource<'a, T: FloatElement> {
     pub n_rows: usize,
     pub base: usize,
     pub indptr: &'a [usize],
@@ -135,7 +106,7 @@ pub(crate) trait MatrixRows: Sync {
     fn row(&self, r: usize) -> Self::Row<'_>;
 }
 
-impl<T: ShapFloat> MatrixRows for RowMajorSource<'_, T> {
+impl<T: FloatElement> MatrixRows for RowMajorSource<'_, T> {
     type Row<'r>
         = &'r [T]
     where
@@ -153,7 +124,7 @@ impl<T: ShapFloat> MatrixRows for RowMajorSource<'_, T> {
     }
 }
 
-impl<T: ShapFloat> MatrixRows for ColMajorContigSource<'_, T> {
+impl<T: FloatElement> MatrixRows for ColMajorContigSource<'_, T> {
     type Row<'r>
         = ColMajorContigRow<'r, T>
     where
@@ -174,7 +145,7 @@ impl<T: ShapFloat> MatrixRows for ColMajorContigSource<'_, T> {
     }
 }
 
-impl<T: ShapFloat> MatrixRows for ColMajorStridedSource<'_, T> {
+impl<T: FloatElement> MatrixRows for ColMajorStridedSource<'_, T> {
     type Row<'r>
         = ColMajorStridedRow<'r, T>
     where
@@ -194,7 +165,7 @@ impl<T: ShapFloat> MatrixRows for ColMajorStridedSource<'_, T> {
     }
 }
 
-impl<T: ShapFloat> MatrixRows for CsrSource<'_, T> {
+impl<T: FloatElement> MatrixRows for CsrSource<'_, T> {
     type Row<'r>
         = CsrRowHandle<'r, T>
     where
@@ -322,291 +293,23 @@ pub(crate) fn route_row_to_leaf<R: RowHandle>(tree: &FlatTree, row: R) -> Result
 
 /// Validates a single row slice for length parity and absence of `±inf`.
 #[inline]
-pub(crate) fn validate_single_row_no_inf<T: ShapFloat>(
+pub(crate) fn validate_single_row_no_inf<T: FloatElement>(
     row: &[T],
     n_features: usize,
     context: &'static str,
 ) -> Result<()> {
-    if row.len() != n_features {
-        return Err(ArborError::ShapeMismatch {
-            context,
-            expected: n_features,
-            actual: row.len(),
-        });
-    }
-    for (col, &raw) in row.iter().enumerate() {
-        if raw.is_inf() {
-            return Err(ArborError::InvalidFloat {
-                context,
-                index: col,
-                value: raw.to_f64(),
-            });
-        }
-    }
-    Ok(())
-}
-
-/// Packs `(row, col)` (each `< u32::MAX`) into a lexicographically sortable `u64` key strictly
-/// less than `u64::MAX`.
-#[inline(always)]
-fn pack_row_col_key(row: usize, col: usize) -> u64 {
-    ((row as u64) << 32) | (col as u64)
-}
-
-/// Validates all cells of a [`RowMajorView`] for `±inf`, returning the lexicographically earliest
-/// `(row, col)` violation deterministically across `1..=N` threads with zero heap allocations.
-fn validate_row_major_no_inf<T: ShapFloat>(
-    view: RowMajorView<'_, T>,
-    pool: &ThreadPool,
-    context: &'static str,
-) -> Result<()> {
-    let n_rows = view.n_rows();
-    let n_cols = view.n_cols();
-    let data = view.data();
-
-    let run_parallel =
-        pool.num_threads() > 1 && n_rows.saturating_mul(n_cols) >= PARALLEL_VALIDATE_CELLS;
-
-    if !run_parallel {
-        for r in 0..n_rows {
-            let row_slice = &data[r * n_cols..(r + 1) * n_cols];
-            for (c, &raw) in row_slice.iter().enumerate() {
-                if raw.is_inf() {
-                    return Err(ArborError::InvalidFloat {
-                        context,
-                        index: r.saturating_mul(n_cols).saturating_add(c),
-                        value: raw.to_f64(),
-                    });
-                }
-            }
-        }
-        return Ok(());
-    }
-
-    let earliest = AtomicU64::new(u64::MAX);
-    #[cfg(not(miri))]
-    let min_grain = (PARALLEL_VALIDATE_CELLS / n_cols.max(1)).clamp(64, 4096);
-    #[cfg(miri)]
-    let min_grain = (PARALLEL_VALIDATE_CELLS / n_cols.max(1)).clamp(8, 32);
-
-    pool.for_each_range(n_rows, min_grain, |row_range| {
-        for r in row_range {
-            if pack_row_col_key(r, 0) >= earliest.load(Ordering::Relaxed) {
-                break;
-            }
-            let row_slice = &data[r * n_cols..(r + 1) * n_cols];
-            for (c, &raw) in row_slice.iter().enumerate() {
-                if raw.is_inf() {
-                    earliest.fetch_min(pack_row_col_key(r, c), Ordering::Relaxed);
-                    return;
-                }
-            }
-        }
-    });
-
-    let best = earliest.load(Ordering::Relaxed);
-    if best != u64::MAX {
-        let row = (best >> 32) as usize;
-        let col = (best & 0xFFFF_FFFF) as usize;
-        let val = view.get(row, col)?.to_f64();
-        return Err(ArborError::InvalidFloat {
-            context,
-            index: row.saturating_mul(n_cols).saturating_add(col),
-            value: val,
-        });
-    }
-    Ok(())
-}
-
-/// Validates all cells of a [`ColMajorView`] for `±inf`, returning the lexicographically earliest
-/// `(row, col)` violation deterministically across `1..=N` threads with zero heap allocations.
-fn validate_col_major_no_inf<T: ShapFloat>(
-    view: ColMajorView<'_, T>,
-    pool: &ThreadPool,
-    context: &'static str,
-) -> Result<()> {
-    let n_rows = view.n_rows();
-    let n_cols = view.n_cols();
-
-    let run_parallel =
-        pool.num_threads() > 1 && n_rows.saturating_mul(n_cols) >= PARALLEL_VALIDATE_CELLS;
-
-    if !run_parallel {
-        let mut best_row = n_rows;
-        let mut best_col = 0usize;
-        let mut best_val = 0.0_f64;
-        for c in 0..n_cols {
-            if best_row == 0 {
-                break;
-            }
-            let col_slice = view.col_slice(c, 0..best_row)?;
-            for (r, &raw) in col_slice.iter().enumerate() {
-                if raw.is_inf() {
-                    best_row = r;
-                    best_col = c;
-                    best_val = raw.to_f64();
-                    break;
-                }
-            }
-        }
-        if best_row < n_rows {
-            return Err(ArborError::InvalidFloat {
-                context,
-                index: best_row.saturating_mul(n_cols).saturating_add(best_col),
-                value: best_val,
-            });
-        }
-        return Ok(());
-    }
-
-    let earliest = AtomicU64::new(u64::MAX);
-    #[cfg(not(miri))]
-    let min_grain = (PARALLEL_VALIDATE_CELLS / n_cols.max(1)).clamp(64, 4096);
-    #[cfg(miri)]
-    let min_grain = (PARALLEL_VALIDATE_CELLS / n_cols.max(1)).clamp(8, 32);
-
-    pool.for_each_range(n_rows, min_grain, |row_range| {
-        let start_r = row_range.start;
-        if pack_row_col_key(start_r, 0) >= earliest.load(Ordering::Relaxed) {
-            return;
-        }
-        let mut local_limit = row_range.end - start_r;
-        let mut local_best = u64::MAX;
-        for c in 0..n_cols {
-            if local_limit == 0 {
-                break;
-            }
-            let global_best = earliest.load(Ordering::Relaxed);
-            let global_best_row = (global_best >> 32) as usize;
-            if global_best != u64::MAX {
-                if global_best_row < start_r {
-                    break;
-                }
-                let global_cap = (global_best_row - start_r).saturating_add(1);
-                if global_cap < local_limit {
-                    local_limit = global_cap;
-                }
-            }
-            if let Ok(col_slice) = view.col_slice(c, start_r..start_r + local_limit) {
-                for (off, &raw) in col_slice.iter().enumerate() {
-                    if raw.is_inf() {
-                        let key = pack_row_col_key(start_r + off, c);
-                        if key < local_best {
-                            local_best = key;
-                            local_limit = off;
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-        if local_best != u64::MAX {
-            earliest.fetch_min(local_best, Ordering::Relaxed);
-        }
-    });
-
-    let best = earliest.load(Ordering::Relaxed);
-    if best != u64::MAX {
-        let row = (best >> 32) as usize;
-        let col = (best & 0xFFFF_FFFF) as usize;
-        let val = view.get(row, col)?.to_f64();
-        return Err(ArborError::InvalidFloat {
-            context,
-            index: row.saturating_mul(n_cols).saturating_add(col),
-            value: val,
-        });
-    }
-    Ok(())
-}
-
-/// Validates all stored entries of a [`CsrView`] for `±inf`, returning the lexicographically
-/// earliest `(row, col)` violation deterministically across `1..=N` threads with zero heap allocs.
-fn validate_csr_no_inf<T: ShapFloat>(
-    view: CsrView<'_, T>,
-    pool: &ThreadPool,
-    context: &'static str,
-) -> Result<()> {
-    let n_rows = view.n_rows();
-    let n_cols = view.n_cols();
-    let base = view.base_offset();
-    let indptr = view.indptr();
-    let indices = view.indices();
-    let values = view.values();
-
-    #[cfg(not(miri))]
-    let run_parallel =
-        pool.num_threads() > 1 && (values.len() >= PARALLEL_VALIDATE_CELLS || n_rows >= 4096);
-    #[cfg(miri)]
-    let run_parallel = pool.num_threads() > 1 && (values.len() >= 64 || n_rows >= 32);
-
-    if !run_parallel {
-        for r in 0..n_rows {
-            let start = indptr[r] - base;
-            let end = indptr[r + 1] - base;
-            for (&col, &raw) in indices[start..end].iter().zip(&values[start..end]) {
-                if raw.is_inf() {
-                    return Err(ArborError::InvalidFloat {
-                        context,
-                        index: r.saturating_mul(n_cols).saturating_add(col as usize),
-                        value: raw.to_f64(),
-                    });
-                }
-            }
-        }
-        return Ok(());
-    }
-
-    let earliest = AtomicU64::new(u64::MAX);
-    #[cfg(not(miri))]
-    let min_grain = 256usize;
-    #[cfg(miri)]
-    let min_grain = 16usize;
-
-    pool.for_each_range(n_rows, min_grain, |row_range| {
-        for r in row_range {
-            if pack_row_col_key(r, 0) >= earliest.load(Ordering::Relaxed) {
-                break;
-            }
-            let start = indptr[r] - base;
-            let end = indptr[r + 1] - base;
-            for (&col, &raw) in indices[start..end].iter().zip(&values[start..end]) {
-                if raw.is_inf() {
-                    earliest.fetch_min(pack_row_col_key(r, col as usize), Ordering::Relaxed);
-                    return;
-                }
-            }
-        }
-    });
-
-    let best = earliest.load(Ordering::Relaxed);
-    if best != u64::MAX {
-        let row = (best >> 32) as usize;
-        let col = (best & 0xFFFF_FFFF) as usize;
-        let val = view.get_or_zero(row, col)?;
-        return Err(ArborError::InvalidFloat {
-            context,
-            index: row.saturating_mul(n_cols).saturating_add(col),
-            value: val,
-        });
-    }
-    Ok(())
+    validate_slice_no_inf(row, n_features, context)
 }
 
 /// Validates any [`RowBlockView`] for absence of `±inf` with lexicographically earliest `(row, col)`
 /// reporting and zero heap allocations.
+#[inline]
 pub(crate) fn validate_block_no_inf(
     view: RowBlockView<'_>,
     pool: &ThreadPool,
     context: &'static str,
 ) -> Result<()> {
-    match view {
-        RowBlockView::RowMajorF32(v) => validate_row_major_no_inf(v, pool, context),
-        RowBlockView::RowMajorF64(v) => validate_row_major_no_inf(v, pool, context),
-        RowBlockView::ColMajorF32(v) => validate_col_major_no_inf(v, pool, context),
-        RowBlockView::ColMajorF64(v) => validate_col_major_no_inf(v, pool, context),
-        RowBlockView::CsrF32(v) => validate_csr_no_inf(v, pool, context),
-        RowBlockView::CsrF64(v) => validate_csr_no_inf(v, pool, context),
-    }
+    validate_row_block_no_inf(view, Some(pool), context)
 }
 
 /// Compiled, cover-conserved decision tree representation optimized for Path-Dependent,
@@ -860,7 +563,7 @@ impl BetaWeightTable {
 
 #[cfg(test)]
 mod tests {
-    use arborsum_core::{LEAF_NODE_INDEX, PostTransform, TreeEnsemble, TreeNodeStat};
+    use arborsum_core::{LEAF_NODE_INDEX, PostTransform, RowMajorView, TreeEnsemble, TreeNodeStat};
 
     use super::*;
 

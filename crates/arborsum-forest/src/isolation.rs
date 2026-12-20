@@ -20,11 +20,10 @@ use std::sync::Mutex;
 use arborsum_core::{
     ArborError, FlatTree, LEAF_NODE_INDEX, PerThreadScratch, PostTransform, Result, RowBlockView,
     RowMajorView, ThreadPool, TreeEnsemble, TreeNode, TreeNodeStat, Xoshiro256PlusPlus,
-    canonicalize_f64,
+    canonicalize_f64, validate_row_block_no_inf,
 };
 
 use crate::config::IsolationForestConfig;
-use crate::models::validate_block_no_inf;
 
 /// Euler-Mascheroni constant $\gamma = \lim_{n \to \infty}(H_n - \ln n)$ rounded to exact `f64`.
 const EULER_MASCHERONI: f64 = 0.577_215_664_901_532_9;
@@ -646,9 +645,9 @@ impl IsolationBuilderWorkspace {
                 actual: view.n_cols(),
             });
         }
-        validate_block_no_inf(
+        validate_row_block_no_inf(
             view,
-            pool,
+            Some(pool),
             "IsolationBuilderWorkspace::build_trees_zero_alloc",
         )?;
         let master_rng = Xoshiro256PlusPlus::from_seed(self.config.determinism.seed);
@@ -729,7 +728,7 @@ impl IsolationForest {
     /// `NaN` values cleanly via random missing routing (or `{all finite} vs {NaN}` isolation).
     pub fn fit_block(&self, view: RowBlockView<'_>) -> Result<FittedIsolationForest> {
         let pool = ThreadPool::from_config(&self.config.parallelism)?;
-        validate_block_no_inf(view, &pool, "IsolationForest::fit_block")?;
+        validate_row_block_no_inf(view, Some(&pool), "IsolationForest::fit_block")?;
 
         let n_rows = view.n_rows();
         let n_cols = view.n_cols();

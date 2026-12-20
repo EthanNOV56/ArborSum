@@ -10,7 +10,9 @@ use std::sync::Mutex;
 
 use arborsum_core::binning::{BinLookup, BinMapper, BinMappers};
 use arborsum_core::config::BoostingConfig;
-use arborsum_core::dataset::{QuantizedDataset, RowBlockView, RowMajorView};
+use arborsum_core::dataset::{
+    QuantizedDataset, RowBlockView, RowMajorView, check_slice_shape, validate_finite_slice_f64,
+};
 use arborsum_core::error::{ArborError, Result};
 use arborsum_core::parallel::{CacheLineAligned, ThreadPool};
 use arborsum_core::tree::TreeEnsemble;
@@ -1407,29 +1409,8 @@ fn validate_optional_init_score(
     let Some(scores) = init_score else {
         return Ok(());
     };
-    let expected_len =
-        expected_rows
-            .checked_mul(num_outputs)
-            .ok_or_else(|| ArborError::InvalidData {
-                context: "init_score",
-                reason: "expected_rows * num_outputs overflow".to_string(),
-            })?;
-    if scores.len() != expected_len {
-        return Err(ArborError::ShapeMismatch {
-            context: "init_score",
-            expected: expected_len,
-            actual: scores.len(),
-        });
-    }
-    for (idx, &v) in scores.iter().enumerate() {
-        if !v.is_finite() {
-            return Err(ArborError::InvalidFloat {
-                context: "init_score",
-                index: idx,
-                value: v,
-            });
-        }
-    }
+    check_slice_shape("init_score", scores.len(), expected_rows, num_outputs)?;
+    validate_finite_slice_f64("init_score", scores)?;
     Ok(())
 }
 

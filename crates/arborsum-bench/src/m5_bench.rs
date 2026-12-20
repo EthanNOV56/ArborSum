@@ -68,7 +68,10 @@ use crate::oracle::{
     DEFAULT_LIGHTGBM_EXE, DEFAULT_XGBOOST_EXE, ENV_LIGHTGBM_BIN, ENV_XGBOOST_BIN, ResolvedBinary,
     XgbPhaseMetrics, categorical_feature_indices, resolve_oracle_binary_with,
 };
-use crate::parity::{ParityMetrics, compute_parity, eval_binary_metrics, eval_regression_metrics};
+use crate::parity::{
+    ParityMetrics, compute_parity, eval_binary_metrics, eval_regression_metrics, median_f64,
+    multiclass_accuracy_from_probs, split_train_row_count,
+};
 use crate::perf::{
     CommandRunOptions, PerfAvailability, PerfStatSummary, probe_perf_availability,
     read_self_peak_rss_kb, run_monitored_command, validate_cpu_list,
@@ -2440,58 +2443,6 @@ fn evaluate_objective_oracle_predictions(
             })
         }
     }
-}
-
-fn multiclass_accuracy_from_probs(
-    targets: &[f32],
-    probs: &[f64],
-    num_classes: usize,
-) -> Result<f64> {
-    let expected =
-        targets
-            .len()
-            .checked_mul(num_classes)
-            .ok_or_else(|| ArborError::InvalidData {
-                context: "multiclass_accuracy_from_probs",
-                reason: "n_rows * num_classes overflow".to_string(),
-            })?;
-    if probs.len() != expected {
-        return Err(ArborError::ShapeMismatch {
-            context: "multiclass_accuracy_from_probs",
-            expected,
-            actual: probs.len(),
-        });
-    }
-    if targets.is_empty() {
-        return Err(ArborError::InvalidData {
-            context: "multiclass_accuracy_from_probs",
-            reason: "empty target slice".to_string(),
-        });
-    }
-
-    let mut correct = 0usize;
-    for (row, &y) in targets.iter().enumerate() {
-        let row_probs = &probs[row * num_classes..(row + 1) * num_classes];
-        let mut best_k = 0usize;
-        let mut best_p = f64::NEG_INFINITY;
-        for (k, &p) in row_probs.iter().enumerate() {
-            if !p.is_finite() {
-                return Err(ArborError::InvalidFloat {
-                    context: "multiclass_accuracy_from_probs",
-                    index: row * num_classes + k,
-                    value: p,
-                });
-            }
-            if p > best_p {
-                best_p = p;
-                best_k = k;
-            }
-        }
-        if best_k == (y as usize) {
-            correct += 1;
-        }
-    }
-    Ok(correct as f64 / targets.len() as f64)
 }
 
 // ============================================================================
@@ -5120,28 +5071,6 @@ fn write_groups_file(groups: &[u32], path: &Path) -> Result<()> {
         message: format!("failed flushing '{}': {err}", path.display()),
     })?;
     Ok(())
-}
-
-fn split_train_row_count(n_rows: usize, train_fraction: f64) -> usize {
-    ((n_rows as f64) * train_fraction)
-        .round()
-        .clamp(1.0, (n_rows.saturating_sub(1)).max(1) as f64) as usize
-}
-
-fn median_f64(samples: &mut [f64]) -> Result<f64> {
-    if samples.is_empty() {
-        return Err(ArborError::InvalidData {
-            context: "median_f64",
-            reason: "cannot compute median of empty timing slice".to_string(),
-        });
-    }
-    samples.sort_by(f64::total_cmp);
-    let n = samples.len();
-    if n % 2 == 1 {
-        Ok(samples[n / 2])
-    } else {
-        Ok(0.5 * (samples[n / 2 - 1] + samples[n / 2]))
-    }
 }
 
 fn trees_per_second(num_trees: usize, elapsed_ms: f64) -> f64 {

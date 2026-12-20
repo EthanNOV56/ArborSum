@@ -180,21 +180,14 @@ impl<T, const ALIGN: usize> AlignedVec<T, ALIGN> {
     ///
     /// Panic-safe: if `f` panics partway through growth, `self.len()` accurately reflects
     /// the initialized prefix so unwinding drops only initialized elements and leaks nothing.
-    pub fn try_resize_with<F>(&mut self, new_len: usize, mut f: F) -> Result<()>
+    pub fn try_resize_with<F>(&mut self, new_len: usize, f: F) -> Result<()>
     where
         F: FnMut() -> T,
     {
-        if new_len <= self.len() {
-            self.truncate(new_len);
-            return Ok(());
-        }
-        let additional = new_len - self.len();
-        self.try_reserve(additional)?;
-        while self.len() < new_len {
-            let value = f();
-            self.try_push(value)?;
-        }
-        Ok(())
+        Self::check_capacity(new_len)?;
+        self.0
+            .try_resize_with(new_len, f)
+            .map_err(Self::allocation_error)
     }
 
     /// Alias for [`Self::try_resize_with`] returning `Result<()>` so growth never panics on
@@ -212,18 +205,15 @@ impl<T, const ALIGN: usize> AlignedVec<T, ALIGN> {
     where
         T: Clone,
     {
-        if new_len <= self.len() {
-            self.truncate(new_len);
-            return Ok(());
-        }
-        let additional = new_len - self.len();
-        self.try_reserve(additional)?;
-        let clone_until = new_len - 1;
-        while self.len() < clone_until {
-            let cloned = value.clone();
-            self.try_push(cloned)?;
-        }
-        self.try_push(value)
+        Self::check_capacity(new_len)?;
+        self.0
+            .try_resize(new_len, value)
+            .map_err(Self::allocation_error)
+    }
+
+    /// Shrinks allocated capacity to match `self.len()` while preserving `ALIGN` alignment.
+    pub fn try_shrink_to_fit(&mut self) -> Result<()> {
+        self.0.try_shrink_to_fit().map_err(Self::allocation_error)
     }
 
     /// Clears the initialized elements in place without reallocating.
@@ -658,6 +648,54 @@ mod tests {
             }
         ));
         assert_eq!(existing.as_slice(), &[7]);
+
+        // `try_resize` and `try_resize_with` must also enforce `MAX_LEN` (including for ZSTs).
+        let mut zst = AlignedVec::<(), 64>::new();
+        assert!(matches!(
+            zst.try_resize(over_zst, ()),
+            Err(ArborError::InvalidConfig {
+                field: "capacity",
+                ..
+            })
+        ));
+        assert!(matches!(
+            zst.try_resize_with(over_zst, || ()),
+            Err(ArborError::InvalidConfig {
+                field: "capacity",
+                ..
+            })
+        ));
+        assert_eq!(zst.len(), 0);
+    }
+
+    #[test]
+    fn aligned_vec_try_shrink_to_fit_preserves_alignment_and_frees_when_empty() {
+        let mut v = AlignedVec::<u32, 128>::try_with_capacity(64).unwrap();
+        v.try_resize(5, 42).unwrap();
+        assert!(v.capacity() >= 64);
+        v.try_shrink_to_fit().unwrap();
+        assert_eq!(v.len(), 5);
+        assert_eq!(v.capacity(), 5);
+        assert!(v.as_ptr().addr().is_multiple_of(128));
+        assert_eq!(v.as_slice(), &[42; 5]);
+
+        // Already tight buffer is a no-op.
+        v.try_shrink_to_fit().unwrap();
+        assert_eq!(v.capacity(), 5);
+
+        // Emptying and shrinking frees backing storage and keeps alignment.
+        v.clear();
+        v.try_shrink_to_fit().unwrap();
+        assert_eq!(v.len(), 0);
+        assert_eq!(v.capacity(), 0);
+        assert!(v.as_ptr().addr().is_multiple_of(128));
+
+        // ZST shrink succeeds without allocating or overflowing.
+        let mut zst = AlignedVec::<(), 64>::new();
+        zst.try_resize(7, ()).unwrap();
+        zst.try_shrink_to_fit().unwrap();
+        assert_eq!(zst.len(), 7);
+        assert!(zst.as_ptr().addr().is_multiple_of(64));
     }
 
     // Test #32
