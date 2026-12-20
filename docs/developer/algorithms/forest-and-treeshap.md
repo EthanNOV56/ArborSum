@@ -7,12 +7,12 @@ Covers `arborsum-forest` and `arborsum-shap` (both `#![forbid(unsafe_code)]`). F
 ## 1. CART, Random Forest & ExtraTrees (`arborsum-forest`)
 
 ### 1.1 Cancellation-Free Impurity Mathematics (`impurity.rs`)
-- **Centered MSE Regression:** Before packing sample targets into `GradHess(w_i * (y_i - \bar{y}_0), w_i)`, ArborSum centers targets by the exact `f64` global weighted mean $\bar{y}_0$. Split gain uses the algebraically factored non-negative identity:
+- **Centered MSE Regression:** Before packing sample targets into `GradHess` (`f32`) or `GradHessF64` (`f64`), ArborSum centers targets by the exact `f64` global weighted mean $\bar{y}_0$ (shift-invariant at $+10^{13}$ offsets). Split gain uses the algebraically factored non-negative identity:
   $$\Delta I_{\text{MSE}} = \frac{W_L W_R}{W_{\text{root}} W_P}(\mu_L - \mu_R)^2 \ge 0,$$
-  eliminating catastrophic cancellation even when $y_i \approx 10^8$. Leaf predictions add $\bar{y}_0$ back in `f64` before scaling by $1 / T$.
-- **Factored Gini & Base-2 Entropy ($K \le 4096$):**
+  eliminating catastrophic cancellation even when $y_i \approx 10^{13}$. Leaf and node statistics finalize directly in `f64` from raw `targets_f64` / `sample_weight_f64` before scaling by $1 / T$, and per-node impurities (`node_impurities()`) are computed bottom-up via subtraction-free Huygens aggregation.
+- **Factored Gini, Base-2 Entropy & Natural-Log `EntropyLn` ($K \le 4096$):**
   - Binary & multiclass Gini evaluate factored squared probability-difference forms guaranteed $\ge 0$.
-  - Base-2 Shannon entropy accumulates strictly non-negative $-W_{U,c}\log_2(W_{U,c} / W_U)$ terms.
+  - Base-2 Shannon entropy (`Entropy`) accumulates $-W_{U,c}\log_2(W_{U,c} / W_U)$ terms; natural-log entropy (`EntropyLn`) scales by $\ln 2$ (`-W_{U,c}\ln(W_{U,c} / W_U)`). Single-class binary folds ($K = 2$) and opt-in `soft_binary_targets` in $[0, 1]$ are supported natively.
 - **Categorical Partitioning:**
   - Regression & binary classification use exact $O(m \log m)$ Fisher/Breiman ordering by target mean / positive-class proportion.
   - Multiclass uses exact $2^{m-1} - 1$ subset enumeration for active cardinality $m \le 8$, and class-permutation-equivariant $O(K m \log m)$ one-vs-rest + per-class probability sweeps for $m > 8$.
@@ -25,7 +25,12 @@ Covers `arborsum-forest` and `arborsum-shap` (both `#![forbid(unsafe_code)]`). F
   - When `mtry >= n_non_trivial_features` (e.g., CART or `MaxFeatures::All`), runs smaller-first DFS with guarded `HistogramPool` / `ClassHistPool` subtraction (bounded to $\le 34$ slots even on depth-64 caterpillar trees; multiclass switches to L1d-compact 1-slot mode above `32 MiB/worker`).
   - When `mtry < n_non_trivial_features`, uses a 1-slot L1d-resident lazy Fisher-Yates feature scanner that skips node-constant features without wasting `mtry` draws.
 - **ExtraTrees randomized splits:** For each sampled feature, draws `n_random_splits` uniform thresholds over the node's observed active bin range (numerical) or uniform proper non-empty subsets (categorical).
-- **Row-parallel `0`-ULP OOB scoring:** Retains compact `QuantTree`s during fit and scores each row's out-of-bag trees in strict ascending tree order `t = 0..T` across disjoint row chunks — requiring zero raw floats, zero in-bag leakage, and guaranteeing `0`-ULP `1T == NT` OOB predictions, $R^2$ / accuracy, and normalized MDI ($\sum_j \text{MDI}_j = 1.0$).
+- **Row-parallel `0`-ULP OOB scoring:** Retains compact `QuantTree`s during fit and scores each row's out-of-bag trees in strict ascending tree order `t = 0..T` across disjoint row chunks — requiring zero raw floats, zero in-bag leakage (masking $\text{supp}(I_1) \cup \text{supp}(I_2)$ under honesty), supporting both `bootstrap == true` and subsampled `!bootstrap`, returning `NaN` on rows with zero OOB trees, and guaranteeing `0`-ULP `1T == NT` OOB predictions, $R^2$ / accuracy, and normalized MDI ($\sum_j \text{MDI}_j = 1.0$).
+
+### 1.3 Honesty, Leaf Membership, Exact Splitting & Custom Split Rules (`membership.rs`, `exact.rs`)
+- **Disjoint Honest Subsampling & Empty-Leaf Pruning (`HonestConfig`):** Splits each tree's draw into disjoint structure ($I_1$) and estimation ($I_2$) subsets ($I_1 \cap I_2 = \emptyset$) via two-stage Algorithm S (when `!bootstrap`) or Disjoint-Pool Multinomial (when `bootstrap`). Splits are selected strictly on $I_1$, leaves are populated strictly from $I_2$, and empty or zero-weight $I_2$ leaves are collapsed in reverse post-order while preserving BFS topology, dense `0..L` leaf IDs, and expectation conservation.
+- **Compact CSR `ForestLeafMembership` & `SparseKernelWeights`:** Stores per-tree leaf-to-training-row memberships in a two-level CSR structure. Querying a test point $x$ computes the exact sparse averaging weights $\alpha_i(x) = \frac{1}{T}\sum_{t=1}^{T} \frac{w_i \mathbf{1}[i \in L_t(x)]}{\sum_{j \in L_t(x)} w_j}$ ($\sum_i \alpha_i(x) = 1.0$) using a zero-allocation sparse accumulator (SPA) with `0`-ULP `1T == NT == seq` parity.
+- **Exact Numerical Splitting (`SplitStrategy::Exact`) & Custom Rules (`ExactSplitRule`):** Uses hybrid presort ($\le 128\text{ MiB}$) + L1d per-node sorting with exact tie grouping, reverse suffix sums (immune to large-offset cancellation), overflow-safe `safe_upper_bound_midpoint` thresholds, and both-direction `NaN` scans. `ExactCustomForestBuilder` statically dispatches user-implemented `ExactSplitRule`s with zero heap allocations inside `ExactCustomForestWorkspace::build_trees_zero_alloc`, validating caller-supplied `TreeSampleSplit::{InBag, Honest}` disjointness via an $O(|I_1| + |I_2|)$ stamp array upfront.
 
 ---
 

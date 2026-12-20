@@ -260,7 +260,7 @@ fn m5_t26_facade_reexports_categorical_goss_and_early_stopping_smoke() {
 
     let eval_set = EvalSet {
         features: EvalFeatures::Block(val_view.into()),
-        targets: &cat_ds.targets[split_row..],
+        targets: arborsum::FloatSlice::F32(&cat_ds.targets[split_row..]),
         sample_weight: None,
         init_score: None,
         groups: None,
@@ -315,7 +315,7 @@ impl Objective for CustomPseudoHuberObjective {
                 actual: data.targets.len(),
             });
         }
-        if data.targets.iter().any(|y| !y.is_finite()) {
+        if data.targets.iter_f64().any(|y| !y.is_finite()) {
             return Err(ArborError::InvalidData {
                 context: "custom_targets",
                 reason: "non-finite target".to_string(),
@@ -330,7 +330,7 @@ impl Objective for CustomPseudoHuberObjective {
         _determinism: &DeterminismConfig,
         _pool: &ThreadPool,
     ) -> Result<Vec<f64>> {
-        let sum: f64 = data.targets.iter().map(|&y| f64::from(y)).sum();
+        let sum: f64 = data.targets.iter_f64().sum();
         Ok(vec![sum / (data.targets.len().max(1) as f64)])
     }
 
@@ -344,7 +344,7 @@ impl Objective for CustomPseudoHuberObjective {
     ) -> Result<()> {
         let d2 = self.delta * self.delta;
         for (i, gh) in out_gh.iter_mut().enumerate() {
-            let r = scores[i] - f64::from(data.targets[i]);
+            let r = scores[i] - data.targets.at_f64(i);
             let denom = (1.0 + (r * r) / d2).sqrt();
             let g = r / denom;
             let h = 1.0 / (denom * denom * denom);
@@ -363,9 +363,9 @@ impl Objective for CustomPseudoHuberObjective {
         let d2 = self.delta * self.delta;
         let sum: f64 = scores
             .iter()
-            .zip(data.targets)
-            .map(|(&s, &y)| {
-                let r = s - f64::from(y);
+            .zip(data.targets.iter_f64())
+            .map(|(&s, y)| {
+                let r = s - y;
                 d2 * ((1.0 + (r * r) / d2).sqrt() - 1.0)
             })
             .sum();
@@ -404,9 +404,9 @@ impl Metric for CustomNegRmseMetric {
     ) -> Result<f64> {
         let mse: f64 = raw_scores
             .iter()
-            .zip(eval.targets)
-            .map(|(&s, &y)| {
-                let d = s - f64::from(y);
+            .zip(eval.targets.iter_f64())
+            .map(|(&s, y)| {
+                let d = s - y;
                 d * d
             })
             .sum::<f64>()
@@ -519,9 +519,9 @@ fn m5_t23_custom_objective_and_custom_higher_is_better_metric_with_early_stoppin
 #[test]
 fn m6_facade_codecs_cross_framework_interop_extended_routing_and_determinism() {
     assert_eq!(io::ARBOR_FORMAT_VERSION, 1);
-    assert_eq!(GBDT_SECTION_VERSION, 1);
+    assert_eq!(GBDT_SECTION_VERSION, 2);
     assert_eq!(GBDT_MODEL_JSON_FORMAT, "arborsum.gbdt_model.v1");
-    assert_eq!(GBDT_MODEL_JSON_VERSION, 1);
+    assert_eq!(GBDT_MODEL_JSON_VERSION, 2);
 
     // 1. Train categorical + NaN binary model with early stopping and round-trip via .arbor & JSON.
     let cat_ds = SyntheticDataset::generate(&SyntheticSpec {
@@ -1741,4 +1741,410 @@ end of trees
             );
         }
     }
+}
+
+// Facade smoke test covering #4 (f64 targets & GradHessPrecision::F64), #8 (Mape,
+// MulticlassOva, XeNdcg, BoostingType::Rf, BoostingType::Dart), #12 (leaf routing), #13 (rtol),
+// #14 (into_ensemble), #15a (TrainingMemoryEstimate / estimate_training_bytes), and #17 (seq predict).
+#[test]
+fn facade_gbdt_f64_parity_leaf_routing_seq_and_memory_smoke() {
+    use arborsum::prelude::*;
+
+    // Verify all new core & GBDT re-exports (types, objectives, metrics, memory estimators).
+    let _gh64 = GradHessF64::new(1.25, 0.5);
+    assert_eq!(_gh64.grad, 1.25);
+    let _objs: [&dyn Objective; 3] = [
+        &MapeObjective,
+        &MulticlassOvaObjective::try_new(3).unwrap(),
+        &XeNdcgObjective::try_new(Some(5)).unwrap(),
+    ];
+    let _mets: [&dyn Metric; 3] = [
+        &Mape,
+        &MulticlassOvaLogLoss::new(3).unwrap(),
+        &MulticlassError::new(3).unwrap(),
+    ];
+
+    let n_rows = 120usize;
+    let n_cols = 4usize;
+    let mut x = vec![0.0_f64; n_rows * n_cols];
+    let mut y_reg = vec![0.0_f64; n_rows];
+    let mut y_mc = vec![0.0_f64; n_rows];
+    let mut y_rank = vec![0.0_f64; n_rows];
+    for r in 0..n_rows {
+        let a = (r as f64) / (n_rows as f64) - 0.5;
+        let b = ((r * 7) % 19) as f64 / 19.0 - 0.5;
+        x[r * n_cols] = a;
+        x[r * n_cols + 1] = b;
+        x[r * n_cols + 2] = a * b;
+        x[r * n_cols + 3] = ((r % 5) as f64) * 0.2;
+        y_reg[r] = 10.0 + 3.0 * a - 2.0 * b;
+        y_mc[r] = (r % 3) as f64;
+        y_rank[r] = (r % 4) as f64;
+    }
+    let tr = RowMajorView::try_new(&x[..96 * n_cols], 96, n_cols).unwrap();
+    let va = RowMajorView::try_new(&x[96 * n_cols..], 24, n_cols).unwrap();
+
+    // #4 + #13 (rtol) + #14 (into_ensemble) + #15a (memory estimate) + #12 (leaf routing) + #17 (seq).
+    let cfg_f64 = BoostingConfig::l2()
+        .with_n_estimators(16)
+        .with_learning_rate(0.15)
+        .with_leaf_wise(8, Some(4))
+        .with_min_child_samples(4)
+        .with_grad_hess_precision(GradHessPrecision::F64)
+        .with_early_stopping_rounds(4)
+        .with_threads(2)
+        .with_deterministic(true);
+
+    let est: TrainingMemoryEstimate = estimate_training_memory(96, n_cols, &cfg_f64).unwrap();
+    assert_eq!(
+        est.peak_quantize_and_fit_bytes,
+        estimate_training_bytes(96, n_cols, &cfg_f64).unwrap()
+    );
+    let kinds = vec![FeatureKind::Numerical; n_cols];
+    let (q_ds, _mappers) = arborsum::QuantizedDataset::from_row_major_f64(
+        tr,
+        &kinds,
+        &cfg_f64.binning,
+        &cfg_f64.determinism,
+        &ThreadPool::new(1).unwrap(),
+    )
+    .unwrap();
+    let q_est = estimate_quantized_training_memory(&q_ds, &cfg_f64).unwrap();
+    assert!(q_est.peak_fit_quantized_bytes > 0);
+
+    let mut tracker = EarlyStoppingTracker::with_rtol(2, false, 0.05).unwrap();
+    assert_eq!(tracker.rtol(), 0.05);
+    assert_eq!(tracker.record(0, 1.0).unwrap(), EarlyStopAction::Improved);
+    assert_eq!(tracker.record(1, 0.98).unwrap(), EarlyStopAction::Continue);
+
+    let eval_f64 = EvalSet::from_row_major_f64(va, &y_reg[96..]);
+    let model_f64 = GbdtBooster::new(cfg_f64.clone())
+        .unwrap()
+        .fit_row_major_f64_with_options(
+            tr,
+            &y_reg[..96],
+            FitOptions::new()
+                .with_eval_set(eval_f64)
+                .with_early_stopping_rtol(0.01),
+        )
+        .unwrap();
+
+    let mut seq_preds = vec![0.0_f64; 24];
+    model_f64
+        .predict_row_major_f64_seq_into(va, false, &mut seq_preds)
+        .unwrap();
+    let batch_preds = model_f64.predict_row_major_f64(va).unwrap();
+    for (&s, &b) in seq_preds.iter().zip(&batch_preds) {
+        assert_eq!(s.to_bits(), b.to_bits());
+    }
+    assert!(
+        arborsum::metrics::rmse_f64(&seq_preds, &y_reg[96..], None)
+            .unwrap()
+            .is_finite()
+    );
+
+    let tree0 = &model_f64.ensemble().trees()[0];
+    assert_eq!(tree0.leaf_node_indices().len(), tree0.num_leaves() as usize);
+    let mut leaf_ids = vec![0u32; 24];
+    tree0
+        .predict_leaf_block_seq_into(va.into(), &mut leaf_ids)
+        .unwrap();
+    let mut visited = Vec::with_capacity(24);
+    tree0
+        .visit_leaf_block_seq(va.into(), |row, lid| visited.push((row, lid)))
+        .unwrap();
+    assert_eq!(visited.len(), 24);
+    for (r, &lid) in leaf_ids.iter().enumerate() {
+        assert_eq!(visited[r], (r, lid));
+        assert!(tree0.nodes()[tree0.leaf_node_indices()[lid as usize] as usize].is_leaf());
+    }
+
+    let ensemble: TreeEnsemble = model_f64.into_ensemble();
+    let mut ens_seq = vec![0.0_f64; 24];
+    ensemble
+        .predict_block_seq_into(va.into(), false, &mut ens_seq)
+        .unwrap();
+    for (&a, &b) in ens_seq.iter().zip(&seq_preds) {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+
+    // #8: Mape, MulticlassOva, XeNdcg, BoostingType::Rf, BoostingType::Dart.
+    let mape_model = GbdtBooster::new(
+        BoostingConfig::mape()
+            .with_n_estimators(6)
+            .with_learning_rate(0.1)
+            .with_leaf_wise(6, Some(3))
+            .with_min_child_samples(4)
+            .with_threads(1),
+    )
+    .unwrap()
+    .fit_row_major_f64(tr, &y_reg[..96])
+    .unwrap();
+    assert!(
+        arborsum::metrics::mape_f64(
+            &mape_model.predict_row_major_f64(va).unwrap(),
+            &y_reg[96..],
+            None,
+        )
+        .unwrap()
+        .is_finite()
+    );
+
+    let ova_model = GbdtBooster::new(
+        BoostingConfig::multiclass_ova(3)
+            .with_n_estimators(4)
+            .with_learning_rate(0.1)
+            .with_leaf_wise(6, Some(3))
+            .with_min_child_samples(4)
+            .with_threads(1),
+    )
+    .unwrap()
+    .fit_row_major_f64(tr, &y_mc[..96])
+    .unwrap();
+    assert_eq!(ova_model.predict_row_major_f64(va).unwrap().len(), 24 * 3);
+
+    let groups = vec![12u32; 8];
+    let xendcg_model = GbdtBooster::new(
+        BoostingConfig::xendcg()
+            .with_n_estimators(4)
+            .with_learning_rate(0.1)
+            .with_leaf_wise(6, Some(3))
+            .with_min_child_samples(4)
+            .with_threads(1),
+    )
+    .unwrap()
+    .fit_row_major_f64_with_options(tr, &y_rank[..96], FitOptions::new().with_groups(&groups))
+    .unwrap();
+    assert_eq!(xendcg_model.num_trees(), 4);
+
+    let rf_mode = GbdtBooster::new(
+        BoostingConfig::l2()
+            .with_boosting(BoostingType::Rf)
+            .with_n_estimators(6)
+            .with_subsample(0.8)
+            .with_colsample_bytree(0.75)
+            .with_leaf_wise(6, Some(3))
+            .with_min_child_samples(4)
+            .with_threads(1),
+    )
+    .unwrap()
+    .fit_row_major_f64(tr, &y_reg[..96])
+    .unwrap();
+    assert_eq!(rf_mode.num_trees(), 6);
+
+    let dart_mode = GbdtBooster::new(
+        BoostingConfig::l2()
+            .with_boosting(BoostingType::Dart(DartConfig::default()))
+            .with_n_estimators(6)
+            .with_learning_rate(0.15)
+            .with_leaf_wise(6, Some(3))
+            .with_min_child_samples(4)
+            .with_threads(1),
+    )
+    .unwrap()
+    .fit_row_major_f64(tr, &y_reg[..96])
+    .unwrap();
+    assert_eq!(dart_mode.num_trees(), 6);
+}
+
+#[derive(Debug)]
+struct FacadeVarianceSplitRule<'a> {
+    y: &'a [f64],
+}
+
+impl arborsum::ExactSplitRule for FacadeVarianceSplitRule<'_> {
+    type Scratch = f64;
+    type Error = &'static str;
+
+    fn make_scratch(
+        &self,
+        _max_node_samples: usize,
+    ) -> std::result::Result<Self::Scratch, Self::Error> {
+        Ok(0.0)
+    }
+
+    fn prepare_node(
+        &self,
+        node: &arborsum::NodeSplitContext<'_>,
+        scratch: &mut Self::Scratch,
+    ) -> std::result::Result<bool, Self::Error> {
+        let mut sum = 0.0;
+        for (&r, &w) in node.structure_rows.iter().zip(node.structure_weights) {
+            sum += w * self.y[r as usize];
+        }
+        *scratch = sum;
+        Ok(node.structure_rows.len() >= 2 * (node.min_samples_leaf as usize))
+    }
+
+    fn score_feature(
+        &self,
+        node: &arborsum::NodeSplitContext<'_>,
+        feature: &arborsum::SortedNumericalFeature<'_>,
+        scratch: &mut Self::Scratch,
+    ) -> std::result::Result<Option<arborsum::NumericalSplitChoice>, Self::Error> {
+        let total_y = *scratch;
+        let total_w = node.total_weight;
+        let min_leaf = node.min_samples_leaf as usize;
+        let n_fin = feature.finite_local_order.len();
+        let mut left_y = 0.0;
+        let mut left_w = 0.0;
+        let mut pos = 0usize;
+        let mut best: Option<arborsum::NumericalSplitChoice> = None;
+
+        for &cut_u32 in feature.distinct_cut_ends {
+            let cut = cut_u32 as usize;
+            while pos < cut {
+                let lp = feature.finite_local_order[pos] as usize;
+                let w = node.structure_weights[lp];
+                left_w += w;
+                left_y += w * self.y[node.structure_rows[lp] as usize];
+                pos += 1;
+            }
+            if cut < min_leaf || n_fin - cut < min_leaf {
+                continue;
+            }
+            let right_w = total_w - left_w;
+            if left_w <= 0.0 || right_w <= 0.0 {
+                continue;
+            }
+            let diff = left_y / left_w - (total_y - left_y) / right_w;
+            let score = (left_w * right_w / total_w) * diff * diff;
+            if best.is_none_or(|b| score > b.score) {
+                best = Some(arborsum::NumericalSplitChoice {
+                    finite_left_len: cut_u32,
+                    missing_left: None,
+                    score,
+                });
+            }
+        }
+        Ok(best)
+    }
+}
+
+// Facade smoke test covering #6 (HonestConfig, ForestLeafMembership, SparseKernelWeights),
+// #10 (SplitStrategy::Exact, ExactForestWorkspace), #11 (ExactSplitRule, ExactCustomForestBuilder),
+// #17 (forest seq predict), and #18 (ClassificationCriterion::EntropyLn, node_impurities, bin_mappers).
+#[test]
+fn facade_forest_honest_exact_custom_entropy_ln_and_impurities_smoke() {
+    use arborsum::prelude::*;
+
+    let n_rows = 80usize;
+    let n_cols = 3usize;
+    let mut x = vec![0.0_f64; n_rows * n_cols];
+    let mut y_reg = vec![0.0_f64; n_rows];
+    let mut y_cls = vec![0.0_f64; n_rows];
+    for r in 0..n_rows {
+        let x0 = (r as f64) / (n_rows as f64) - 0.5;
+        let x1 = ((r * 11) % 17) as f64 / 17.0 - 0.5;
+        x[r * n_cols] = x0;
+        x[r * n_cols + 1] = x1;
+        x[r * n_cols + 2] = 0.0;
+        y_reg[r] = 5.0 * x0 - 2.0 * x1;
+        y_cls[r] = if x0 + 0.5 * x1 > 0.0 { 1.0 } else { 0.0 };
+    }
+    let tr = RowMajorView::try_new(&x[..64 * n_cols], 64, n_cols).unwrap();
+    let te = RowMajorView::try_new(&x[64 * n_cols..], 16, n_cols).unwrap();
+
+    // #6 + #10 + #17 + #18: Exact + Honest RandomForestRegressor + kernel weights + seq predict + node_impurities.
+    let rf_exact = RandomForestRegressor::new(
+        RandomForestConfig::default()
+            .with_n_trees(8)
+            .with_max_depth(4)
+            .with_split_strategy(SplitStrategy::Exact)
+            .with_honesty(HonestConfig::new(0.5))
+            .with_leaf_membership(true)
+            .with_grad_hess_precision(GradHessPrecision::F64)
+            .with_threads(2)
+            .with_seed(2020),
+    )
+    .unwrap()
+    .fit_row_major_f64(tr, &y_reg[..64])
+    .unwrap();
+    assert!(rf_exact.bin_mappers().is_none());
+    let membership: &ForestLeafMembership = rf_exact.leaf_membership().unwrap();
+    assert_eq!(membership.n_trees(), 8);
+    let exact_total_nodes: usize = rf_exact
+        .ensemble()
+        .trees()
+        .iter()
+        .map(|t| t.nodes().len())
+        .sum();
+    assert_eq!(rf_exact.node_impurities().len(), exact_total_nodes);
+    assert_eq!(
+        rf_exact.tree_node_impurities(0).unwrap().len(),
+        rf_exact.ensemble().trees()[0].nodes().len()
+    );
+
+    let kw: SparseKernelWeights = rf_exact.kernel_weights_block_seq(te.into()).unwrap();
+    assert_eq!(kw.n_query_rows(), 16);
+    for q in 0..16 {
+        let (_idx, w) = kw.row(q).unwrap();
+        let sum_w: f64 = w.iter().sum();
+        assert!((sum_w - 1.0).abs() < 1e-12);
+    }
+
+    let mut rf_seq = vec![0.0_f64; 16];
+    rf_exact
+        .predict_row_major_f64_seq_into(te, &mut rf_seq)
+        .unwrap();
+    let rf_batch = rf_exact.predict_row_major_f64(te).unwrap();
+    for (&s, &b) in rf_seq.iter().zip(&rf_batch) {
+        assert_eq!(s.to_bits(), b.to_bits());
+    }
+
+    // #18: ClassificationCriterion::EntropyLn + bin_mappers Some on Histogram strategy.
+    let rf_ent_ln = RandomForestClassifier::new(
+        RandomForestConfig::default()
+            .with_n_trees(8)
+            .with_max_depth(4)
+            .with_threads(2)
+            .with_seed(2021),
+        ClassificationCriterion::EntropyLn,
+    )
+    .unwrap()
+    .fit_row_major_f64(tr, &y_cls[..64])
+    .unwrap();
+    assert!(rf_ent_ln.bin_mappers().is_some());
+    let ent_total_nodes: usize = rf_ent_ln
+        .ensemble()
+        .trees()
+        .iter()
+        .map(|t| t.nodes().len())
+        .sum();
+    assert_eq!(rf_ent_ln.node_impurities().len(), ent_total_nodes);
+    assert_eq!(
+        rf_ent_ln.tree_node_impurities(0).unwrap().len(),
+        rf_ent_ln.ensemble().trees()[0].nodes().len()
+    );
+
+    // #11: ExactSplitRule + ExactCustomForestBuilder + TreeSampleSplit + FittedExactCustomForest.
+    let s_rows: Vec<u32> = (0..32u32).collect();
+    let e_rows: Vec<u32> = (32..64u32).collect();
+    let splits = [
+        TreeSampleSplit::Honest {
+            structure_rows: &s_rows,
+            estimation_rows: &e_rows,
+        },
+        TreeSampleSplit::Honest {
+            structure_rows: &e_rows,
+            estimation_rows: &s_rows,
+        },
+    ];
+    let rule = FacadeVarianceSplitRule { y: &y_reg[..64] };
+    let custom_fit: std::result::Result<FittedExactCustomForest, CustomFitError<&'static str>> =
+        ExactCustomForestBuilder::new(2)
+            .with_max_depth(3)
+            .with_min_samples_leaf(4)
+            .with_leaf_membership(true)
+            .with_threads(1)
+            .fit_block(tr.into(), &splits, &rule, None, Some(&y_reg[..64]));
+    let custom = custom_fit.unwrap();
+    assert_eq!(custom.num_trees(), 2);
+    assert!(custom.leaf_membership().is_some());
+    let custom_kw = custom.kernel_weights_block_seq(te.into()).unwrap();
+    assert_eq!(custom_kw.n_query_rows(), 16);
+    let (ens, mem_opt, imps) = custom.into_parts();
+    assert_eq!(ens.num_trees(), 2);
+    assert!(mem_opt.is_some());
+    assert_eq!(imps.len(), 3);
 }

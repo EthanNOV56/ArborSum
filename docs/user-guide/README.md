@@ -1,6 +1,6 @@
 # ArborSum User Guide
 
-This guide walks through common production workflows in **ArborSum** (`v0.1.3`): selecting crates, feeding dense/sparse/streaming tabular data, training GBDT and forest ensembles, running zero-allocation CPU inference, computing exact TreeSHAP explanations, and exchanging models with LightGBM and XGBoost.
+This guide walks through common production workflows in **ArborSum** (`v0.1.3` / Unreleased): selecting crates, feeding dense/sparse/streaming tabular data, training GBDT and forest ensembles, running zero-allocation CPU inference, computing exact TreeSHAP explanations, and exchanging models with LightGBM and XGBoost.
 
 ---
 
@@ -17,7 +17,7 @@ Or depend selectively on individual L0/L1 crates to keep compile times minimal:
 
 | Need | Dependency | Notes |
 | --- | --- | --- |
-| Inference & `.arbor`/JSON/LightGBM/XGBoost codecs only | `arborsum-core = "0.1.3"` | Pure Rust with LinearSpan |
+| Inference & `.arbor`/JSON/LightGBM/XGBoost codecs only | `arborsum-core = "0.1.3"` | Pure Rust with LinearSpan `0.1.3` |
 | Histogram GBDT training & inference | `arborsum-gbdt = "0.1.3"` | `#![forbid(unsafe_code)]`, depends only on `arborsum-core` |
 | CART, Random Forest, ExtraTrees, Isolation Forest | `arborsum-forest = "0.1.3"` | `#![forbid(unsafe_code)]`, depends only on `arborsum-core` |
 | Exact TreeSHAP over any `TreeEnsemble` | `arborsum-shap = "0.1.3"` | `#![forbid(unsafe_code)]`, depends only on `arborsum-core` |
@@ -87,10 +87,13 @@ You can then pass `(&dataset, &mappers)` directly to `GbdtBooster::fit_quantized
 `BoostingConfig` validates all hyperparameters without silent clamping:
 
 - **Growth policies:** `TreeGrowthPolicy::LeafWise { num_leaves, max_depth }` (default: `31` leaves) or `TreeGrowthPolicy::DepthWise { max_depth, max_leaves }`.
-- **9 built-in objectives (`ObjectiveSpec`):**
-  - Regression: `L2`, `L1` (regularized weighted median leaf renewal), `Huber { delta }`, `Quantile { alpha }`, `Poisson { max_delta_step }`, `Tweedie { variance_power }`.
-  - Classification: `BinaryLogLoss` (targets in `{0.0, 1.0}`), `MulticlassSoftmax { num_classes }` (`num_classes >= 3`, targets in `0..K`).
-  - Ranking: `LambdaRank { ndcg_truncation }` (requires query `groups` via `FitOptions::with_groups`).
+- **Boosting modes (`BoostingType`):** `BoostingType::Gbdt` (default), `BoostingType::Rf` (Random Forest boosting mode with running-average validation & tree rescaling), and `BoostingType::Dart(DartConfig)` (deterministic dropout with LightGBM or XGBoost rescaling).
+- **Target & gradient precision:** Both `f32` and `f64` targets/weights are accepted directly (`fit_row_major_f64*`, `fit_block_f64*`, `EvalSet::from_row_major_f64`). Opt into full `f64` sample gradients/hessians via `.with_grad_hess_precision(GradHessPrecision::F64)` for high-offset targets or extreme weights without double-allocating `f32` buffers.
+- **Pre-flight memory estimation:** Call `estimate_training_memory`, `estimate_training_bytes`, or `estimate_quantized_training_memory` (or `GbdtBooster::estimate_training_bytes`) before allocating training buffers.
+- **12 built-in objectives (`ObjectiveSpec`):**
+  - Regression: `L2`, `L1` (regularized weighted median leaf renewal), `Mape` (`max(1.0, |y|)` guard + weighted median renewal), `Huber { delta }`, `Quantile { alpha }`, `Poisson { max_delta_step }`, `Tweedie { variance_power }`.
+  - Classification: `BinaryLogLoss` (targets in `{0.0, 1.0}`), `MulticlassSoftmax { num_classes }` (`num_classes >= 3`, targets in `0..K`), `MulticlassOva { num_classes }` (`num_classes >= 3`, `0`-ULP parity with `K` binary models).
+  - Ranking: `LambdaRank { ndcg_truncation }` and `XeNdcg { ndcg_truncation }` (require query `groups` via `FitOptions::with_groups`).
 
 Set `max_depth` to zero for a root-only tree at each boosting round. This works with both growth policies. To reuse a pool across fits, pass it to `fit_block_with_pool` or `fit_quantized_with_pool`. An explicit thread count takes priority. In automatic mode, a positive `RAYON_NUM_THREADS` caps the topology-based budget. Zero or an unset variable leaves the default unchanged. Automatic pools run inline inside an ArborSum dispatch. When calling from a third-party worker pool, use `.with_threads(1)` to prevent nested parallelism.
 
@@ -148,12 +151,12 @@ fn train_constrained_gbdt(
 }
 ```
 
-With early stopping enabled, the initial validation score competes with all complete boosting rounds. Training retains the best prefix even when the last round falls inside the patience window. If the initial score wins, `num_trees()` is zero, `best_iteration()` returns `None`, and `best_score()` returns the baseline score. Metric histories contain all executed rounds. Without early stopping, validation alone retains every tree.
+With early stopping enabled, the initial validation score competes with all complete boosting rounds, and `FitOptions::with_early_stopping_rtol` sets an optional relative improvement tolerance (`>= 0.0`, default `0.0`). Training retains the best prefix even when the last round falls inside the patience window. If the initial score wins, `num_trees()` is zero, `best_iteration()` returns `None`, and `best_score()` returns the baseline score. Metric histories contain all executed rounds. Without early stopping, validation alone retains every tree. Use `GbdtModel::into_ensemble(self)` to extract the underlying `TreeEnsemble` without cloning.
 
-For L1 and Quantile, `reg_lambda` regularizes split selection. Leaf renewal applies `reg_alpha`, smoothing, and monotone bounds in residual units. Scale an explicit `max_delta_step` with the response if you change units.
+For L1, Mape, and Quantile, `reg_lambda` regularizes split selection. Leaf renewal applies `reg_alpha`, smoothing, and monotone bounds in residual units. Scale an explicit `max_delta_step` with the response if you change units.
 
 ### 3.3 Custom Objectives and Metrics
-Implement `arborsum::gbdt::Objective` (passing via `FitOptions::with_custom_objective`) or `arborsum::gbdt::Metric` (passing via `EvalSet::with_metric`) to plug domain-specific losses or evaluation metrics directly into the zero-allocation boosting loop.
+Implement `arborsum::gbdt::Objective` (passing via `FitOptions::with_custom_objective`; implement `compute_gradients_f64` to support `GradHessPrecision::F64`) or `arborsum::gbdt::Metric` (passing via `EvalSet::with_metric`) to plug domain-specific losses or evaluation metrics directly into the zero-allocation boosting loop. Both traits receive `FloatSlice<'_>` targets (and optional `WeightSlice<'_>` weights) so the same implementation handles both `f32` and `f64` datasets.
 
 ---
 
@@ -203,7 +206,13 @@ fn train_forests(
 }
 ```
 
-### 4.2 Continuous Raw-Float Isolation Forest
+### 4.2 Honest Forests, Kernel Weights, Exact Splitters & Custom Split Rules
+- **Honest subsampling & sparse kernel weights:** Configure `.with_honesty(HonestConfig::new(0.5))` and `.with_leaf_membership(true)` on `RandomForestConfig` or `ExtraTreesConfig` to split each tree's sample into disjoint structure ($I_1$) and estimation ($I_2$) halves, prune empty estimation leaves, and query exact normalized training-row weights via `kernel_weights_block` / `kernel_weights_block_seq` / `kernel_weights_row_f64_into` (`SparseKernelWeights`).
+- **Exact numerical splitting (`SplitStrategy::Exact`):** Switch from histogram binning to exact numerical cut scanning (with hybrid presort / L1d per-node sort and overflow-safe midpoints) via `.with_split_strategy(SplitStrategy::Exact)` or reusable `ExactForestWorkspace`. Fitted models return `bin_mappers() == None` under `Exact` and expose exact `node_impurities()` / `tree_node_impurities(t)` across both strategies.
+- **Custom exact split rules:** Implement `ExactSplitRule` and fit through `ExactCustomForestBuilder` with explicit `TreeSampleSplit::{InBag, Honest}` partitions to run zero-allocation, statically dispatched split criteria while reusing ArborSum's exact sorting, parallel tree building, leaf membership, kernel weights, and `TreeEnsemble` inference/SHAP stack.
+- **Classification criteria:** `ClassificationCriterion` supports `Gini`, base-2 `Entropy`, and natural-log `EntropyLn`, plus single-class binary folds and opt-in `soft_binary_targets`.
+
+### 4.3 Continuous Raw-Float Isolation Forest
 `IsolationForest` operates directly on raw `f64` subsamples (avoiding 255-bin quantization clipping on extreme outliers) and uses an exact 65-entry compile-time harmonic LUT + Euler-Maclaurin $c(n)$ normalizer:
 
 ```rust
@@ -236,7 +245,7 @@ fn detect_anomalies(x: RowMajorView<'_, f32>) -> Result<Vec<bool>> {
 | Any ArborSum model or LightGBM `.txt` import (has `TreeNodeStat`) | `TreeShapExplainer::from_ensemble` (`TreeShapAlgorithm::Auto` -> `Linear`) | $O(T L \lceil D / 2 \rceil)$ | Positive-weight Gauss-Legendre quadrature ($\kappa = 1.0$) |
 | Explicit Lundberg Alg. 2 reference | `TreeShapConfig::new().with_algorithm(TreeShapAlgorithm::PathDependent)` | $O(T L D^2)$ | Division-by-`zero_fraction`-free unscaled polynomials |
 | Pairwise SHAP interactions $\Phi_{i,j}(x)$ | `TreeShapExplainer::explain_interactions_block_into` | $O(T U_f L \lceil D / 2 \rceil)$ | Output layout `n_rows * K * (p * p + 1)` |
-| Causal/interventional background attribution or XGBoost `.json` (`stats == None`) | `InterventionalTreeShapExplainer::new` | $O(M \cdot T \cdot L)$ | Exact Lundberg Alg. 3 over reference background $Z$ |
+| Interventional background attribution or XGBoost `.json` (`stats == None`) | `InterventionalTreeShapExplainer::new` | $O(M \cdot T \cdot L)$ | Exact Lundberg Alg. 3 over reference background $Z$ |
 | Fast $O(T L D)$ Path-Dependent Linear TreeSHAP on `stats == None` imports | `TreeShapExplainer::from_background_cover` | $O(T L \lceil D / 2 \rceil)$ | Calibrates exact empirical node covers from background $Z$ |
 
 ### 5.2 Zero-Allocation Batch SHAP Evaluation
@@ -285,8 +294,9 @@ fn predict_zero_alloc(
 }
 ```
 
-- For caller-thread batch inference, use `model.predict_row_major_f64_seq_into(view, false, &mut out)?` or the `f32` equivalent. Both `GbdtModel` and `TreeEnsemble` support these methods. Supply `view.n_rows() * model.num_outputs()` output slots. Pass `true` to obtain raw margins. The call needs no pool and allocates no heap storage on success.
-- Single-row inference (`predict_row_f32` / `predict_row_f64`), 1-thread batch inference, and N-thread batch inference are guaranteed **`0`-ULP bit-identical**.
+- For caller-thread batch inference without a thread pool, every layout (`RowMajorView`, `ColMajorView`, `CsrView`, `RowBlockView`) supports allocation-free `*_seq_into` methods across `TreeEnsemble`, `GbdtModel`, and all 7 fitted `arborsum-forest` models (e.g., `model.predict_row_major_f64_seq_into(view, false, &mut out)?`). All `*_seq_into` paths match `ThreadPool::new(1)` to `0` ULP.
+- For leaf-ID routing without a thread pool, `FlatTree::predict_leaf_block_seq_into` and `FlatTree::visit_leaf_block_seq` route any `RowBlockView` (including strided `ColMajorView`) to dense leaf IDs in `0..num_leaves()` with `O(1)` node lookup via `FlatTree::leaf_node_indices()`.
+- Single-row inference (`predict_row_f32` / `predict_row_f64`), sequential batch inference, 1-thread batch inference, and N-thread batch inference are guaranteed **`0`-ULP bit-identical**.
 - Shallow trees (`max_depth <= 6`, non-categorical, standard routing) automatically execute via the safe stack-resident branchless `FlatArrayTree<6>` 8-row kernel; deeper trees use 8-row interleaved ILP; narrow `ColMajorView` inputs automatically transpose through an L1d stack tile.
 
 ---

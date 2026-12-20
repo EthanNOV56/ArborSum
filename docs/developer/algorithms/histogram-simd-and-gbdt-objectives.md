@@ -16,7 +16,7 @@ Column-parallel workers never share a cache line across adjacent features.
 ### 1.2 4-Buffer Stack-Unrolled Dense & 3-Tier Sparse Builders
 Dense random scatter-add `hist[bin] += gh` suffers severe store-to-load forwarding stalls whenever consecutive rows hit the same bin (e.g., low-cardinality or heavy-duplicate features). ArborSum eliminates this hazard via:
 - **4-buffer stack unrolling:** Maintains 4 independent stack-allocated `(HistBin, u32)` accumulators for `DenseU4` (`<= 16` bins), `DenseU8` (`<= 256` bins), and `DenseU16` up to `DENSE_U16_MAX_4BUF_BINS = 384` (`4 * 384 * 20 B = 30.0 KiB < 32 KiB` L1d), processing 4 rows per loop iteration into independent buffers before a linear 4-way sum.
-- **Zero-GPR AVX2 widening (`kernels/simd_x86.rs`):** Widens packed `GradHess` (`f32, f32`) directly in vector registers via `vcvtps2pd` (`_mm_cvtps_pd`) and adds directly into `HistBin` (`__m128d`) without bouncing through GPRs.
+- **Zero-GPR AVX2 widening (`kernels/simd_x86.rs`):** On the default `GradHessPrecision::F32` path, widens packed `GradHess` (`f32, f32`) directly in vector registers via `vcvtps2pd` (`_mm_cvtps_pd`) and adds directly into `HistBin` (`__m128d`) without bouncing through GPRs. Opt-in `GradHessPrecision::F64` accumulates `GradHessF64` directly into `HistBin` via generic `<G: GradSample>` kernels without double-allocating `f32` buffers.
 - **3-tier sparse histogram kernels:** Dynamically chooses between direct contiguous scan (root leaf), merge-join scan (dense leaf with high fill fraction), and binary-search / block-skip scan (small leaf on sparse column), followed by `reconstruct_most_freq_bin_from_hist` computing `mfb = leaf_total - sum_{b != mfb} bin[b]` under the `2^20` cancellation guard.
 
 ### 1.3 Squared-Guard AVX2 Histogram Subtraction
@@ -34,22 +34,30 @@ In column-wise mode, `GbdtWorkspace` profiles each `ExecutionGroup`'s scan cost 
 
 ---
 
-## 2. All Nine GBDT Objectives & Leaf Renewal (`kernels::objective`, `gbdt::objective`)
+## 2. All Twelve GBDT Objectives, Boosting Modes & Leaf Renewal (`kernels::objective`, `gbdt::objective`)
 
 | Objective | Sample Gradient $g_i$ | Sample Hessian $h_i$ | PostTransform / Notes |
 | --- | --- | --- | --- |
-| `L2` | $f_i - y_i$ | $1$ | `Identity`; init = weighted mean |
+| `L2` | $f_i - y_i$ | $1$ | `Identity`; shift-invariant deterministic weighted mean init |
 | `L1` | $\operatorname{sign}(f_i - y_i)$ | $1$ | `Identity`; exact regularized weighted median leaf renewal |
-| `Huber { delta }` | $\text{clamp}(r_i, -\delta, \delta)$ | $\mathbf{1}[|r_i| \le \delta]$ | `Identity`; exact Huber init-score Newton/bisection solver |
+| `Mape` | $\operatorname{sign}(f_i - y_i) / \max(1, |y_i|)$ | $1$ (`has_unit_hess`) | `Identity`; `max(1.0, |y|)` guard + zero-alloc weighted median renewal |
+| `Huber { delta }` | $\text{clamp}(r_i, -\delta, \delta)$ | $\mathbf{1}[|r_i| \le \delta]$ | `Identity`; scale-relative Huber init-score Newton/bisection solver |
 | `Quantile { alpha }` | $(1 - \alpha)\mathbf{1}[r_i > 0] - \alpha\mathbf{1}[r_i < 0]$ | $1$ | `Identity`; exact regularized weighted $\alpha$-quantile leaf renewal |
 | `Poisson { max_delta_step }` | $e^{\hat{f}_i} - y_i$ | $\max(e^{\hat{f}_i}, 10^{-16})$ | `Exp`; $\hat{f}_i = \operatorname{clamp}(f_i, -50, 50)$ |
 | `Tweedie { variance_power = p }` | $-y_i e^{(1-p)\hat{f}_i} + e^{(2-p)\hat{f}_i}$ | $\max((2-p)e^{(2-p)\hat{f}_i} - (1-p)y_i e^{(1-p)\hat{f}_i}, 10^{-16})$ | `Exp`; $p \in (1, 2)$, $\hat{f}_i \in [-50, 50]$ |
 | `BinaryLogLoss` | $\sigma(f_i) - y_i$ | $\max(\sigma(f_i)(1 - \sigma(f_i)), 10^{-16})$ | `Sigmoid`; branch-split overflow-free `sigmoid_pair_f64` |
 | `MulticlassSoftmax { K }` | $p_{i,k} - \mathbf{1}[y_i = k]$ | $\max(2 p_{i,k}(1 - p_{i,k}), 10^{-16})$ | `Softmax`; max-shifted log-sum-exp |
+| `MulticlassOva { K }` | $\sigma(f_{i,k}) - \mathbf{1}[y_i = k]$ | $\max(\sigma(f_{i,k})(1 - \sigma(f_{i,k})), 10^{-16})$ | `Sigmoid` ($K \ge 3$); fixed-block dual `(pos, neg)` wave init, `0`-ULP $K$-binary parity |
 | `LambdaRank { k }` | $\sum_{y_i > y_j} \lambda_{ij} |\Delta \text{NDCG}_{ij}|$ | $\sum_{y_i > y_j} 2 \rho_{ij}(1 - \rho_{ij}) |\Delta \text{NDCG}_{ij}|$ | `Identity`; $G(y) = 2^y - 1$ ($y \le 30$), reusable `LambdaRankScratch` |
+| `XeNdcg { k }` | Argmax-split 3rd-order Neumann operator $(I + T + T^2) t^{(1)}$ | $\rho_i(1 - \rho_i)$ | `Identity`; tail-softmax underflow shift, stateless `1T == NT` `xendcg_query_rng` |
+
+### Boosting Modes (`BoostingType::{Gbdt, Rf, Dart}`)
+- **`Gbdt` (default):** Standard additive gradient boosting with shrinkage `learning_rate`.
+- **`Rf` (Random Forest boosting mode):** Evaluates gradients/renewals against fixed `rf_init_scores`, compiles unit-shrinkage trees, tracks running-average `(init + tree_sum / m)` train and validation scores with zero drift, and atomically rescales retained trees by `1 / m_final` via `TreeEnsemble::scale_all_trees`.
+- **`Dart(DartConfig)` (Dropouts meet Multiple Additive Regression Trees):** Deterministically selects dropped tree iterations per round (`skip_drop`, `uniform_drop`, Fisher-Yates `max_drop` cap, `s * K + c` multiclass coupling), reconstructs active margins from compact `QuantTree` history in $O(N \cdot \min(k, t - k))$, applies LightGBM or `xgboost_dart_mode` rescaling atomically via `TreeEnsemble::scale_tree`, and matches `Gbdt` to `0` ULP at the boundary (`drop_rate == 0.0` or `skip_drop == 1.0`).
 
 ### Regularized Weighted Quantile / Median Leaf Renewal
-For L1 and Quantile, `reg_lambda` applies to the split-stage pseudo-Hessian. Renewal uses weighted residuals, GOSS multipliers where applicable, and the L1 penalty `reg_alpha`. It passes zero quadratic penalty to `solve_regularized_weighted_quantile_in_place` because a fixed quadratic coefficient would make the solution depend on the units of the response.
+For L1, Mape, and Quantile, `reg_lambda` applies to the split-stage pseudo-Hessian. Renewal uses weighted residuals (with `1 / max(1, |y|)` weights for `Mape`), GOSS multipliers where applicable, and the L1 penalty `reg_alpha`. It passes zero quadratic penalty to `solve_regularized_weighted_quantile_in_place` because a fixed quadratic coefficient would make the solution depend on the units of the response.
 
 Renewal visits parents before children. When smoothing or a monotone split requires a parent value, it computes the regularized residual median or quantile over the full node range using the same scratch buffer. For an increasing split this value bounds the left subtree from above and the right subtree from below. A decreasing split reverses those roles. Unconstrained splits propagate the inherited interval unchanged.
 

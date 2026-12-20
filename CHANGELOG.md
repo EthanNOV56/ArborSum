@@ -6,6 +6,49 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- **Native `f64` Targets, Sample Weights & Opt-In `f64` Gradient Precision (#4):**
+  - Added `FloatSlice`, `TargetSlice`, `WeightSlice`, `FloatSliceIter`, `GradHessF64` (`#[repr(C, align(16))]`), `GradHessPrecision::{F32, F64}`, `OrderedGradBufF64`, and `*_f64` histogram/objective kernels in `arborsum-core` with zero double-allocation and untouched default `F32` AVX2 hot paths.
+  - Added `f64` target/weight training and evaluation paths across `arborsum-gbdt` (`fit_row_major_f64*`, `fit_block_f64*`, `EvalSet::from_row_major_f64`, `Objective::compute_gradients_f64`, `metrics::*_f64`) and `arborsum-forest` (`fit_row_major_f64`, `fit_block_f64*`, `fit_quantized_f64*`, `ForestFitOptions::with_sample_weight_f64`).
+  - Added shift-invariant deterministic `weighted_mean_f64_deterministic` and scale-relative `huber_init_score_slice` eliminating cancellation at `+1e13` offsets and `1e-50` micro-scales.
+- **GBDT Parity Objectives & Boosting Modes (#8):**
+  - Added `ObjectiveSpec::Mape` (`MapeObjective`, `Mape` metric, `metrics::mape[_f64]`) with `max(1.0, |y|)` denominator guard and zero-allocation weighted-median leaf renewal.
+  - Added `ObjectiveSpec::MulticlassOva { num_classes }` (`MulticlassOvaObjective`, `MulticlassOvaLogLoss`, `MulticlassError`, `PostTransform::Sigmoid` for `num_outputs >= 3`, and LightGBM `.txt` `multiclassova` import/export) with `0`-ULP parity against `K` independent binary GBDTs.
+  - Added `ObjectiveSpec::XeNdcg { ndcg_truncation }` (`XeNdcgObjective`) with argmax-split 3rd-order Neumann operator, underflow-safe tail-softmax shift, stateless `1T == NT` `xendcg_query_rng`, and `eval_ndcg_loss[_with_scratch]`.
+  - Added `BoostingType::{Gbdt, Rf, Dart(DartConfig)}` with `TreeEnsemble::scale_tree` / `scale_all_trees`, `FlatTree::scale_leaves`, zero-drift running-average `Rf` tracking, deterministic `Dart` dropout, and `0`-ULP `Gbdt` boundary parity.
+- **Honest Forests, Leaf Membership & Sparse Kernel Weights (#6):**
+  - Added `HonestConfig` (disjoint structure $I_1$ / estimation $I_2$ subsampling with reverse post-order empty-leaf pruning), `ForestLeafMembership` (compact two-level CSR), and `SparseKernelWeights` (`kernel_weights_row_{f32,f64}_into`, `kernel_weights_block[_with_pool|_seq]`) with `0`-ULP `1T == NT == seq` parity.
+- **Exact Numerical Splitting & Custom Exact Split Rules (#10, #11):**
+  - Added `SplitStrategy::{Histogram, Exact}` and reusable `ExactForestWorkspace` with hybrid presort / L1d per-node exact splitters, exact tie grouping, reverse suffix sums, overflow-safe `safe_upper_bound_midpoint`, and full `NaN` routing.
+  - Added statically dispatched, zero-allocation custom exact forest building (`ExactSplitRule`, `NodeSplitContext`, `SortedNumericalFeature`, `NumericalSplitChoice`, `TreeSampleSplit`, `CustomFitError`, `ExactCustomForestBuilder`, `ExactCustomForestWorkspace`, `FittedExactCustomForest` with `into_parts()`).
+- **Leaf-ID Routing & Pool-Free Sequential Prediction Across All Layouts (#12, #17):**
+  - Added `FlatTree::leaf_node_indices`, `FlatTree::predict_leaf_block_seq_into`, and `FlatTree::visit_leaf_block_seq` with strided `ColMajorView` padding exclusion and zero heap allocations.
+  - Extended allocation-free pool-free `*_seq_into` prediction to `RowBlockView`, `ColMajorView` (`f32`/`f64`), and `CsrView` (`f32`/`f64`) across `TreeEnsemble`, `GbdtModel`, and all 7 fitted `arborsum-forest` models with `0`-ULP parity against `ThreadPool::new(1)`.
+- **Early-Stopping Relative Tolerance, Zero-Clone Extraction & Pre-Flight Memory Estimation (#13, #14, #15a):**
+  - Added `EarlyStoppingTracker::{with_rtol, rtol}` and `FitOptions::with_early_stopping_rtol`.
+  - Added `GbdtModel::into_ensemble(self) -> TreeEnsemble` and symmetric `into_ensemble` across all 7 fitted `arborsum-forest` models.
+  - Added `TrainingMemoryEstimate`, `estimate_training_memory`, `estimate_training_bytes`, `estimate_quantized_training_memory`, `GbdtBooster::{estimate_training_memory, estimate_training_bytes}`, `QuantizedDataset::estimate_quantization_bytes`, `ArenaSpec::estimated_bytes_for_precision`, `HistogramPool::estimated_bytes`, and `DataPartition::estimated_bytes`.
+- **Forest Parity Enhancements (#18):**
+  - Added `max_depth: Some(0)` root-stump support (`0..=64`) across all forest families including `IsolationForest`.
+  - Enabled OOB scoring when `bootstrap == false` with `max_samples < 1.0`.
+  - Added single-class binary fold support (`K = 2`) and opt-in `soft_binary_targets`.
+  - Added natural-log `ClassificationCriterion::EntropyLn` (`binary_weighted_entropy_ln`, `multiclass_weighted_entropy_ln`).
+  - Added opt-in `zero_gain_balanced_tiebreak` for symmetric zero-gain splits.
+  - Added subtraction-free Huygens `node_impurities()` / `tree_node_impurities(tree_idx)` across fitted forests.
+  - Added symmetric `fit_block[_f64|_targets]_with_pool` and `fit_quantized[_f64|_targets]_with_pool` across all forest families.
+- **L2 `arborsum` Facade Symmetry:**
+  - Re-exported all new L0/L1 types, enums, traits, functions, and `metrics`/`exact`/`membership` modules at top-level `arborsum::` and in `arborsum::prelude` (keeping `Result` out of `prelude`).
+
+### Changed
+
+- **LinearSpan `0.1.3` Migration (#16):** Upgraded `linearspan-core` and `linearspan-blas` to `0.1.3` and consolidated aligned buffers, matrix views, vector arithmetic, norms, widening, and tile transpose onto shared LinearSpan primitives while keeping ArborSum's thread pool and unsafe isolation intact.
+- **Breaking — GBDT Serialization Version Bump (`v1 -> v2`):** Bumped `GBDT_SECTION_VERSION` and `GBDT_MODEL_JSON_VERSION` from `1` to `2` to serialize `GradHessPrecision`, `BoostingType`/`DartConfig`, and the new `#8` `ObjectiveSpec` variants. Decoders remain backward-compatible with `v1` `.arbor` and JSON payloads.
+- **Breaking — Custom `Objective` & `Metric` Target Slices:** `TrainingTargets::targets` and `EvalTargets::targets` (and `EvalSet::targets`) now carry `FloatSlice<'a>` instead of `&'a [f32]` to support both `f32` and `f64` targets without copies.
+- **Breaking — `bin_mappers()` Option Return:** Fitted supervised forest models now return `bin_mappers() -> Option<&BinMappers>` (`None` when fitted with `SplitStrategy::Exact`).
+- **Breaking — Zero-OOB Behavior:** When a row has zero out-of-bag trees (or no row is out-of-bag), forest OOB predictions return `NaN` for those rows and `oob_score()` returns `Some(f64::NAN)` instead of `Err`.
+- **Breaking — New Enum Variants:** Added `ObjectiveSpec::{Mape, MulticlassOva, XeNdcg}`, `BoostingType::{Gbdt, Rf, Dart}`, `ClassificationCriterion::EntropyLn`, `GradHessPrecision::{F32, F64}`, and `SplitStrategy::{Histogram, Exact}`.
+
 ## [0.1.3] - 2026-12-19
 
 ### Changed

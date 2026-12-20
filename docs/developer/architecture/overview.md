@@ -27,7 +27,7 @@ ArborSum is architected as a strictly acyclic, pure-Rust multi-crate workspace b
                     +------------------------+
                     |   arborsum-core (L0)   |   #![deny(unsafe_code)]
                     | Runtime, Arena, Quant, |   5 scoped unsafe files
-                    | SIMD, Tree IR, Codecs  |   linearspan-core, linearspan-blas
+                    | SIMD, Tree IR, Codecs  |   linearspan-core/blas 0.1.3
                     +------------------------+
                                 ^
                                 | (dev-only, publish = false)
@@ -53,20 +53,21 @@ RowMajorView / ColMajorView / CsrView (zero-copy RowBlockView)
    ▼  Pass 2: StreamingQuantizer -> 64B-aligned FeatureColumn (DenseU4/U8/U16, SparseU8/U16, Trivial)
    ▼  Optional EFB: build_efb_bundles -> FeatureBundle (conflict-colored + byte profitability guard)
    │
-   ▼  QuantizedDataset + BinMappers
-   ├──► GbdtWorkspace (zero-alloc arena):
+   ▼  QuantizedDataset + BinMappers  (or raw RowBlockView for SplitStrategy::Exact / IsolationForest)
+   ├──► GbdtWorkspace (zero-alloc arena, Gbdt / Rf / Dart, F32 or F64 GradHess):
    │      • ParallelMode::Auto -> RowMajorMultiValBin (L1 dTLB <= 256 KiB) or ColWise LPT work-stealing
-   │      • Histogram accumulation (f32 GradHess -> f64 HistBin + u32 counts)
+   │      • Histogram accumulation (f32 GradHess or f64 GradHessF64 -> f64 HistBin + u32 counts)
    │      • Guarded subtraction (sub_depth < 8, 2^20 ratio guard -> NeedsRecompute fallback)
    │      • Split evaluation (exact -2*obj(w), Fisher categorical, monotone & interaction constraints)
    │      • DataPartition::split (branchless AVX2/scalar DoubleIndexBuf ping-pong)
-   │      • Optional L1/Quantile leaf renewal & incremental EvalSet early stopping
-   │      • BFS FlatTree compilation -> TreeEnsemble (+ GbdtModel metadata)
+   │      • Optional L1/Mape/Quantile leaf renewal & incremental EvalSet early stopping (with rtol)
+   │      • BFS FlatTree compilation -> TreeEnsemble (+ GbdtModel metadata, v2 binary/JSON)
    │
-   └──► ForestBuilderWorkspace (zero-alloc per-thread workspaces):
+   └──► ForestBuilderWorkspace / ExactForestWorkspace / ExactCustomForestWorkspace (zero-alloc):
           • Per-tree forked PRNG streams (0-ULP 1T == NT)
-          • Monotone DoubleIndexBuf multinomial bootstrapping
-          • Dual-path adaptive mtry scanner vs smaller-child subtraction
+          • Monotone DoubleIndexBuf bootstrapping & optional HonestConfig I_1 / I_2 splitting
+          • Histogram (dual-path mtry vs subtraction), SplitStrategy::Exact, or custom ExactSplitRule
+          • Optional ForestLeafMembership CSR & SparseKernelWeights, node_impurities()
           • Row-parallel ascending-tree 0-ULP OOB scoring & normalized MDI
           • BFS FlatTree compilation -> TreeEnsemble
 ```
@@ -84,11 +85,11 @@ RowMajorView / ColMajorView / CsrView (zero-copy RowBlockView)
                         └─────────┬───────────────┬──────────┘
                                   │               │
                                   ▼               ▼
-                      Tiled CPU Inference    arborsum-shap
-                      • FlatArrayTree<6>     • Gauss-Legendre Linear O(TLD)
-                      • 8-row deep ILP       • Division-free PathDependent O(TLD^2)
-                      • ColMajor stack tile  • Pairwise Interactions
-                      • 0-ULP single==1T==NT • Interventional + Background Cover
+                      Tiled & Sequential CPU Inference    arborsum-shap
+                      • FlatArrayTree<6>                  • Gauss-Legendre Linear O(TLD)
+                      • 8-row deep ILP / ColMajor tile    • Division-free PathDependent O(TLD^2)
+                      • Pool-free *_seq_into & leaf IDs   • Pairwise Interactions
+                      • 0-ULP single==seq==1T==NT         • Interventional + Background Cover
 ```
 
 ---

@@ -1,7 +1,7 @@
 # Specification: `arborsum-core` (L0)
 
 - **Crate:** `crates/arborsum-core` (`version = "0.1.3"`, `edition = "2024"`, `rust-version = "1.88"`)
-- **Dependencies:** `linearspan-core` and `linearspan-blas` with runtime SIMD dispatch, no Rayon or native BLAS
+- **Dependencies:** `linearspan-core` and `linearspan-blas` (`0.1.3`) with runtime SIMD dispatch, no Rayon or native BLAS
 - **Safety Policy:** `#![deny(unsafe_code)]` at crate root; scoped `#[allow(unsafe_code)]` strictly limited to `arena/{scratch,zeroable}.rs`, `parallel/pool.rs`, `partition/simd_x86.rs`, and `kernels/simd_x86.rs` (see [ADR-001](../decisions/ADR-001-zero-dep-core-and-unsafe-isolation.md)).
 
 ---
@@ -18,8 +18,11 @@
 - `pub type Result<T> = core::result::Result<T, ArborError>;`
 
 ### `types`
+- `FloatSlice<'a>` (`F32(&'a [f32]) | F64(&'a [f64])`), `TargetSlice<'a>`, `WeightSlice<'a>`, `FloatSliceIter<'a>`: zero-copy target/weight slice views with `.len()`, `.at_f64(i)`, `.iter_f64()`.
 - `GradHess` (`#[repr(C)]`, 8 bytes, align 4): `{ grad: f32, hess: f32 }`, `.is_finite()`.
-- `HistBin` (`#[repr(C, align(16))]`, 16 bytes, align 16): `{ sum_grad: f64, sum_hess: f64 }`, `.zero()`, `.accumulate(GradHess)`, `.add_assign(HistBin)`, `HistBin::subtract(parent, sibling)`.
+- `GradHessF64` (`#[repr(C, align(16))]`, 16 bytes, align 16): `{ grad: f64, hess: f64 }`, `.is_finite()`, `Zeroable`.
+- `GradSample`: sealed precision trait unifying `GradHess` and `GradHessF64` (`from_f64_checked`).
+- `HistBin` (`#[repr(C, align(16))]`, 16 bytes, align 16): `{ sum_grad: f64, sum_hess: f64 }`, `.zero()`, `.accumulate(GradHess)`, `.accumulate_f64(GradHessF64)`, `.add_assign(HistBin)`, `HistBin::subtract(parent, sibling)`.
 - `FeatureKind`: `Numerical` | `Categorical { cardinality: u32 }`.
 
 ### `rng`
@@ -32,7 +35,7 @@ Strict, non-clamping validated structures (`validate(&self) -> Result<()>`):
 - `DeterminismConfig { seed: u64, deterministic: bool, deterministic_row_block_size: usize }` (block size must be non-zero multiple of 32; default `2048`).
 - `BinningConfig` (`max_bin` in `2..=65535`, `min_data_in_bin >= 1`, `subsample_for_bin >= 1`, `max_efb_conflict_rate` in `[0.0, 0.5)`, `sparse_threshold` in `(0.0, 1.0]`).
 - `TreeGrowthPolicy`: `LeafWise { num_leaves: 2..=131_072, max_depth: Option<0..=64> }` | `DepthWise { max_depth: 0..=30, max_leaves: Option<>=2> }`.
-- `TreeGrowthConfig`, `GossConfig` (`top_rate > 0`, `other_rate > 0`, `top_rate + other_rate < 1`), `RegularizationConfig`, `ObjectiveSpec` (all 9 objectives), `BoostingConfig` (cross-validates `goss` vs `subsample < 1.0`, `path_smooth > 0.0` vs `min_child_samples >= 2`, `monotone_constraints` in `{-1, 0, 1}`, non-empty `interaction_constraints`, `early_stopping_rounds >= 1`).
+- `TreeGrowthConfig`, `GossConfig` (`top_rate > 0`, `other_rate > 0`, `top_rate + other_rate < 1`), `RegularizationConfig`, `GradHessPrecision::{F32, F64}`, `DartConfig`, `BoostingType::{Gbdt, Rf, Dart(DartConfig)}`, `ObjectiveSpec` (all 12 objectives: `L2`, `L1`, `Mape`, `Huber`, `Quantile`, `Poisson`, `Tweedie`, `BinaryLogLoss`, `MulticlassSoftmax`, `MulticlassOva`, `LambdaRank`, `XeNdcg`), `BoostingConfig` (cross-validates `goss` vs `subsample < 1.0`, `Rf` subsampling/no-GOSS, `Dart` no-GOSS/no-early-stopping, `path_smooth > 0.0` vs `min_child_samples >= 2`, `monotone_constraints` in `{-1, 0, 1}`, non-empty `interaction_constraints`, `early_stopping_rounds >= 1`).
 
 ---
 
@@ -47,11 +50,11 @@ Strict, non-clamping validated structures (`validate(&self) -> Result<()>`):
 ### `arena`
 - `Zeroable`: sealed marker trait for safe zero-byte initialization.
 - `AlignedVec<T, const ALIGN: usize = 64>`: checked wrapper around `linearspan_core::AlignedVec` (`try_with_capacity`, `try_zeroed`, `try_reserve`, `try_push`, `try_resize`, `try_resize_with`, `try_shrink_to_fit`, `zero_fill`, `try_clone`).
-- `HistogramPool`: contiguous 64-byte aligned `HistBin` + `u32` count slots with checked disjoint mutable borrows (`get_two_slots_mut`, `get_three_slots_for_subtract`, `get_three_slots_and_counts_for_subtract`).
+- `HistogramPool`: contiguous 64-byte aligned `HistBin` + `u32` count slots with checked disjoint mutable borrows (`get_two_slots_mut`, `get_three_slots_for_subtract`, `get_three_slots_and_counts_for_subtract`) and `estimated_bytes`.
 - `DoubleIndexBuf`: ping-pong 64-byte aligned sample-index buffers (`active`, `scratch`, `swap`, `reset_identity`).
-- `OrderedGradBuf`: 64-byte aligned leaf gradient gather buffer.
+- `OrderedGradBufGeneric<G>`, `OrderedGradBuf`, `OrderedGradBufF64`: 64-byte aligned leaf gradient gather buffers.
 - `PerThreadScratch<S>`: 128-byte `CachePadded` per-thread state with scoped parallel disjoint access (`for_each_thread`, `for_each_dynamic`).
-- `ArenaSpec` & `TrainingScratchArena<S>`: unified pre-allocated training arena.
+- `ArenaSpec` (`estimated_bytes`, `estimated_bytes_for_precision`) & `TrainingScratchArena<S>` (`try_new_with_precision`, `ordered_grads_f64` with zero double-allocation of inactive precision).
 
 ---
 
@@ -63,8 +66,10 @@ Strict, non-clamping validated structures (`validate(&self) -> Result<()>`):
 - `ReservoirSampler` (`MAX_DENSE_RESERVOIR_CELLS = 4_194_304`): deterministic Algorithm R reservoir sampling with exact global missing and zero counts.
 - Two-pass streaming quantizer (`DEFAULT_STREAMING_BLOCK_ROWS = 16_384`): `StreamingRowBlockBuilder` (`push_pass1` → `finish_pass1`) → `StreamingQuantizer` (`push_pass2` → `finish() -> Result<(QuantizedDataset, BinMappers)>`).
 
-### Caller-thread prediction
-- `TreeEnsemble::predict_row_major_{f32,f64}_seq_into(view, raw_margin, out)` uses the same validation and tiled evaluation as the pooled path and never constructs a pool.
+### Caller-thread prediction & leaf-ID routing
+- `FlatTree::leaf_node_indices(&self) -> &[u32]`: `O(1)` dense leaf ID -> flat node index lookup.
+- `FlatTree::predict_leaf_block_seq_into(view, out)` and `FlatTree::visit_leaf_block_seq(view, visitor)`: pool-free, zero-allocation leaf-ID routing across any `RowBlockView` (strictly excluding strided `ColMajorView` padding).
+- `TreeEnsemble::predict_{block,row_major_f32,row_major_f64,col_major_f32,col_major_f64,csr_f32,csr_f64}_seq_into(view, raw_margin, out)`: pool-free, zero-allocation caller-thread prediction matching `ThreadPool::new(1)` to `0` ULP across all layouts and transforms.
 
 ### `dataset`
 - `FloatElement` re-exports `linearspan_core::Float` for `f32` and `f64`. `RowMajorView` and `ColMajorView` borrow a `MatRef`. `CsrView` borrows `CsrStorage` with a relative `indptr[0]` base for constant-time slicing. All enforce nonempty dimensions within `u32` and preserve missing values.
@@ -73,7 +78,7 @@ Strict, non-clamping validated structures (`validate(&self) -> Result<()>`):
 - Slice & block validation helpers: `check_slice_shape`, `validate_finite_slice_{f32,f64}` (strict `NaN`/infinity rejection), and `NaN`-permitting `validate_{slice,row_major,col_major,csr,row_block}_no_inf`.
 - `FeatureColumn`: `Trivial`, `DenseU4` (nibble-packed, `1..=16` bins), `DenseU8` (`1..=256`), `DenseU16` (`1..=65_535`), `SparseU8`, `SparseU16`.
 - EFB (`dataset::efb`): `EfbSpec`, `FeatureBundle`, `BundledColumn`, `EfbBundleSet`, `encode_bundle_bin`, `decode_bundle_bin`, `build_efb_bundles` (`DEFAULT_MAX_BUNDLE_BINS = 65_535`, `INACTIVE_BUNDLE_BIN_SLOT = u32::MAX`).
-- `QuantizedDataset`: owns columns, optional EFB bundles, and `ExecutionGroup` schedule; convenience constructors `from_block`, `from_row_major_{f32,f64}`, `from_col_major_{f32,f64}`, `from_csr_{f32,f64}`; constructs `LeafHistLayout` and `RowMajorMultiValBin`.
+- `QuantizedDataset`: owns columns, optional EFB bundles, and `ExecutionGroup` schedule; convenience constructors `from_block`, `from_row_major_{f32,f64}`, `from_col_major_{f32,f64}`, `from_csr_{f32,f64}`; `estimate_quantization_bytes`; constructs `LeafHistLayout` and `RowMajorMultiValBin`.
 - `RowMajorMultiValBin`: 64-byte aligned row-major bin table (`RowMajorStorage::{DenseU8, DenseU16, SparseU16, SparseU32}`) with zero-allocation `build_block_contiguous` and `build_block_indexed`.
 
 ---
@@ -82,12 +87,12 @@ Strict, non-clamping validated structures (`validate(&self) -> Result<()>`):
 
 ### `partition`
 - `NodeRange`, `SplitKind` (`Numerical`, `CategoricalBitset`), `SplitDecision`, `BundledSubFeatureWindow`, `PartitionColumn` (covering all unbundled and bundled dense/sparse layouts), `PartitionBackend` (`Auto`, `Scalar`, `Avx2`), `is_avx2_available()`.
-- `DataPartition`: zero-allocation sample partitioner (`split`, `split_feature`) upholding `0`-ULP `Scalar == Avx2` and order-preserving deterministic execution.
+- `DataPartition`: zero-allocation sample partitioner (`split`, `split_feature`, `estimated_bytes`) upholding `0`-ULP `Scalar == Avx2` and order-preserving deterministic execution.
 
 ### `kernels`
 - LinearSpan-backed vector, norm, widening, and transpose primitives: `dot`, `dot_f32`, `axpy`, `scal`, `vec_add_{in_place,into}`, `vec_sub_{in_place,into}`, `scale_into`, `hadamard_mul_into`, `widen_f32_to_f64`, `l1_norm`, `l2_norm`, `inf_norm`, `l2_diff_norm`, `linf_diff_norm`, `argmax_abs`, `neumaier_sum`, `transpose_row_to_col[_widening]`.
-- `histogram`: `KernelBackend`, `SubtractionStatus` (`Exact`, `NeedsRecompute`), `FeatureHistSlotMeta`, `LeafHistLayout` (16-bin cache-line isolation), `gather_ordered_grads`, contiguous/indexed & deterministic-block dense (`u4`/`u8`/`u16`) and sparse histogram builders (`DENSE_U16_MAX_4BUF_BINS = 384`), `reconstruct_most_freq_bin_from_hist`, `merge_histograms`, `subtract_histograms`, `subtract_histograms_in_place`.
-- `objective`: overflow-safe loss/gradient/hessian/init-score/validation kernels for all 9 GBDT objectives, `QuantileRenewalParams` + `solve_regularized_weighted_quantile_in_place`, and reusable `LambdaRankScratch`. Constants: `BINARY_LOGLOSS_HESS_FLOOR = 1e-16`, `GLM_HESS_FLOOR = 1e-16`, `BINARY_INIT_PROB_EPS = 1e-15`, `MULTICLASS_INIT_PROB_EPS = 1e-15`, `POISSON_SCORE_CLAMP = 50.0`, `TWEEDIE_SCORE_CLAMP = 50.0`, `LAMBDARANK_MAX_RELEVANCE = 30`, `LAMBDARANK_SIGMA = 1.0`.
+- `histogram`: `KernelBackend`, `SubtractionStatus` (`Exact`, `NeedsRecompute`), `FeatureHistSlotMeta`, `LeafHistLayout` (16-bin cache-line isolation), `gather_ordered_grads[_f64]`, contiguous/indexed & deterministic-block dense (`u4`/`u8`/`u16`) and sparse histogram builders for both `GradHess` (`f32`) and `GradHessF64` (`f64`, `*_f64`) (`DENSE_U16_MAX_4BUF_BINS = 384`), `reconstruct_most_freq_bin_from_hist`, `merge_histograms`, `subtract_histograms`, `subtract_histograms_in_place`.
+- `objective`: overflow-safe loss/gradient/hessian/init-score/validation kernels (`f32` and `*_slice` `FloatSlice` entrypoints) for all 12 GBDT objectives (including `mape_*`, `multiclass_ova_*`, `xendcg_*`, `xendcg_query_rng`, `eval_ndcg_loss[_with_scratch]`), shift-invariant `weighted_mean_f64_deterministic`, `QuantileRenewalParams` + `solve_regularized_weighted_quantile_in_place`, and reusable `LambdaRankScratch`. Constants: `BINARY_LOGLOSS_HESS_FLOOR = 1e-16`, `GLM_HESS_FLOOR = 1e-16`, `BINARY_INIT_PROB_EPS = 1e-15`, `MULTICLASS_INIT_PROB_EPS = 1e-15`, `POISSON_SCORE_CLAMP = 50.0`, `TWEEDIE_SCORE_CLAMP = 50.0`, `LAMBDARANK_MAX_RELEVANCE = 30`, `LAMBDARANK_SIGMA = 1.0`.
 
 ---
 
@@ -96,13 +101,13 @@ Strict, non-clamping validated structures (`validate(&self) -> Result<()>`):
 ### `tree`
 - `TreeNode` (`#[repr(C, align(32))]`, 32 bytes): flags `NODE_FLAG_IS_LEAF` (`0x01`), `NODE_FLAG_DEFAULT_LEFT` (`0x02`), `NODE_FLAG_CATEGORICAL` (`0x04`), `NODE_FLAG_STRICT_LT` (`0x08`), `NODE_FLAG_ZERO_AS_MISSING` (`0x10`), `NODE_FLAG_CAT_RIGHT_BITSET` (`0x20`); `LEAF_NODE_INDEX = u32::MAX`; `LGB_ZERO_AS_MISSING_THRESHOLD = 1e-35_f32 as f64`.
 - `TreeNodeStat`: `{ sum_hess: f64, base_value: f64, split_gain: f64, sample_count: u32, parent: u32 }`.
-- `PostTransform`: `Identity`, `Sigmoid`, `Exp`, `Softmax`; `exp_link_f64`.
-- `FlatTree` & `TreeEnsemble`: validated cycle-free forward-topological trees; single-row (`predict_row*`, `predict_leaf*`) and zero-allocation tiled batch inference (`INFER_ROW_TILE = 64`, `INFER_TREE_TILE = 32`, `predict_block_into`, `predict_row_major_{f32,f64}_into`).
+- `PostTransform`: `Identity`, `Sigmoid` (`num_outputs == 1 || num_outputs >= 3`), `Exp`, `Softmax`; `exp_link_f64`.
+- `FlatTree` & `TreeEnsemble`: validated cycle-free forward-topological trees; atomic `FlatTree::scale_leaves`, `TreeEnsemble::scale_tree` / `scale_all_trees`; `FlatTree::leaf_node_indices`, `predict_leaf_block_seq_into`, `visit_leaf_block_seq`; single-row (`predict_row*`, `predict_leaf*`), pool-free sequential (`predict_*_seq_into`), and zero-allocation tiled batch inference (`INFER_ROW_TILE = 64`, `INFER_TREE_TILE = 32`, `predict_block_into`, `predict_row_major_{f32,f64}_into`).
 
 ### `io`
 - `binary`: `.arbor` v1 binary (`ARBOR_MAGIC = *b"ARBR"`, `ARBOR_FORMAT_VERSION = 1`, `ARBOR_HEADER_SIZE = 32`, `ARBOR_TRAILER_SIZE = 4`, `SECTION_FLAG_GBDT_META = 0x0001`, `GBDT_SECTION_MAGIC = *b"GBDT"`, `crc32_ieee`, `BinaryWriter`, `BinaryReader`, `encode_arbor_with_gbdt_section`, `decode_arbor_with_gbdt_section`); `TreeEnsemble::{to_arbor_bytes, from_arbor_bytes, save_arbor, load_arbor}`.
 - `json`: strict pure-Rust RFC-8259 JSON (`MAX_JSON_DEPTH = 64`, `TREE_ENSEMBLE_JSON_FORMAT = "arborsum.tree_ensemble.v1"`, `TREE_ENSEMBLE_JSON_VERSION = 1`, `parse_json`, `write_json*`); `TreeEnsemble::{to_json_string, from_json_str}`.
-- `lightgbm`: `TreeEnsemble::{from_lightgbm_text, to_lightgbm_text}`.
+- `lightgbm`: `TreeEnsemble::{from_lightgbm_text, to_lightgbm_text}` (supports `multiclassova num_class:K sigmoid:1` for `K >= 3`).
 - `xgboost`: `TreeEnsemble::{from_xgboost_json, to_xgboost_json}`.
 
 ### `synthetic`

@@ -4,14 +4,14 @@ Pure-Rust, `#![forbid(unsafe_code)]` histogram Gradient Boosted Decision Trees (
 
 ## Capabilities
 
-- **Unified Leaf-Wise & Depth-Wise Training:** Zero-allocation `GbdtWorkspace` with L1-dTLB cost-model switching (`ParallelMode::{Auto, ForceColWise, ForceRowWise}`), LPT dynamic work-stealing, `sub_depth < 8` cancellation-guarded histogram subtraction, and `0`-ULP `1T == NT == ForceColWise == ForceRowWise == Auto` determinism under `deterministic = true`.
-- **9 Built-In Objectives + Custom `Objective` Trait:**
-  - Regression: `L2`, `L1` (regularized weighted median leaf renewal), `Huber`, `Quantile` (regularized weighted quantile leaf renewal), `Poisson`, `Tweedie`.
-  - Classification: `BinaryLogLoss`, `MulticlassSoftmax` (`K >= 3`).
-  - Ranking: `LambdaRank` (`NDCG@k`).
+- **Unified Leaf-Wise & Depth-Wise Training (`Gbdt`, `Rf`, `Dart`):** Zero-allocation `GbdtWorkspace` with L1-dTLB cost-model switching (`ParallelMode::{Auto, ForceColWise, ForceRowWise}`), `BoostingType::{Gbdt, Rf, Dart(DartConfig)}`, `f32`/`f64` targets and `GradHessPrecision::{F32, F64}`, LPT dynamic work-stealing, `sub_depth < 8` cancellation-guarded histogram subtraction, pre-flight memory estimation (`estimate_training_memory`, `estimate_training_bytes`, `estimate_quantized_training_memory`), and `0`-ULP `1T == NT == ForceColWise == ForceRowWise == Auto` determinism under `deterministic = true`.
+- **12 Built-In Objectives + Custom `Objective` Trait:**
+  - Regression: `L2`, `L1` (regularized weighted median leaf renewal), `Mape` (`max(1.0, |y|)` guard + weighted median renewal), `Huber`, `Quantile` (regularized weighted quantile leaf renewal), `Poisson`, `Tweedie`.
+  - Classification: `BinaryLogLoss`, `MulticlassSoftmax` (`K >= 3`), `MulticlassOva` (`K >= 3`, `0`-ULP parity with `K` independent binary models).
+  - Ranking: `LambdaRank` (`NDCG@k`), `XeNdcg` (cross-entropy NDCG with argmax-split 3rd-order Neumann operator).
 - **Industrial Split Finding & Constraints:** Exact `O(K log K)` Fisher optimal categorical partitioning with complement-aware raw-float bitset encoding, native missing-value (`NaN`) routing plus `{all finite} vs {NaN}` isolation, `O(N)` tie-immune GOSS, monotone constraints (across both Newton and quantile-renewed objectives with `0` global violations), whole-path packed-`u64` feature interaction constraints, `reg_alpha`, `reg_lambda`, `max_delta_step`, and `path_smooth`.
-- **10 Built-In Metrics & Incremental Early Stopping:** Extensible `Metric` trait (`Rmse`, `Mae`, `HuberLoss`, `QuantileLoss`, `PoissonDeviance`, `TweedieDeviance`, `BinaryLogLoss`, `BinaryAuc`, `MulticlassLogLoss`, `NdcgAtK`) with zero-allocation incremental `EvalSet` tracking and ensemble/importance truncation.
-- **Native & Cross-Framework Serialization:** `GbdtModel` supports `0`-ULP `.arbor` v1 binary (Section 3 GBDT metadata), strict RFC-8259 JSON (`"arborsum.gbdt_model.v1"`), and direct LightGBM `.txt` / XGBoost `.json` export.
+- **13 Built-In Metrics & Incremental `rtol` Early Stopping:** Extensible `Metric` trait (`Rmse`, `Mae`, `Mape`, `HuberLoss`, `QuantileLoss`, `PoissonDeviance`, `TweedieDeviance`, `BinaryLogLoss`, `BinaryAuc`, `MulticlassLogLoss`, `MulticlassOvaLogLoss`, `MulticlassError`, `NdcgAtK`) with `f32`/`f64` evaluation helpers, zero-allocation incremental `EvalSet` tracking, configurable `rtol`, and ensemble/importance truncation.
+- **Pool-Free Inference, Zero-Clone Extraction & Serialization:** `GbdtModel` supports allocation-free pool-free `*_seq_into` prediction across `RowMajorView`, `ColMajorView`, `CsrView`, and `RowBlockView`, zero-clone `into_ensemble()`, `0`-ULP `.arbor` binary (Section 3 v2 with backward-compatible v1 decode), strict RFC-8259 JSON (`GBDT_MODEL_JSON_VERSION = 2` with v1 backward compatibility), and direct LightGBM `.txt` / XGBoost `.json` export.
 
 ## Quick Example
 

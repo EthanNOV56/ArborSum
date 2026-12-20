@@ -6,16 +6,17 @@ All fitted models emit native `arborsum_core::TreeEnsemble` containers, unlockin
 
 ## Implemented Model Families
 
-- **CART (`CartRegressor`, `CartClassifier`):** Histogram-accelerated single decision trees for regression (centered MSE) and binary/multiclass classification (`Gini` and base-2 `Entropy`, `K <= 4096`) with intra-tree parallelism, native `NaN` routing, and optimal Fisher/Breiman (`K = 2`/regression) and exact/equivariant multiclass categorical splitting.
-- **Random Forest (`RandomForestRegressor`, `RandomForestClassifier`):** Tree-parallel bagged ensembles (Breiman 2001) with monotone `DoubleIndexBuf` multinomial bootstrapping, adaptive dual-path `mtry` vs smaller-child subtraction, exact row-parallel `0`-ULP Out-of-Bag (OOB) predictions & scores, and normalized Mean Decrease in Impurity (MDI).
-- **ExtraTrees (`ExtraTreesRegressor`, `ExtraTreesClassifier`):** Extremely Randomized Trees (Geurts, Ernst & Wehenkel 2006) supporting `n_random_splits >= 1` uniform continuous cuts and uniform proper-subset categorical splits.
-- **Isolation Forest (`IsolationForest`):** Continuous raw-float anomaly detection (Liu, Ting & Zhou 2008) avoiding quantization artifacts on extreme outliers, using an exact compile-time 65-entry harmonic LUT + 5-term Euler-Maclaurin $c(n)$ normalizer and encoding leaf values $(d_\ell + c(n_\ell)) / T$ directly into `FlatTree`s.
+- **CART (`CartRegressor`, `CartClassifier`):** Single decision trees (histogram or `SplitStrategy::Exact`) for regression (centered MSE) and binary/multiclass classification (`Gini`, base-2 `Entropy`, and natural-log `EntropyLn`, `K <= 4096`) with intra-tree parallelism, native `NaN` routing, single-class binary & opt-in `soft_binary_targets` support, and optimal Fisher/Breiman (`K = 2`/regression) and exact/equivariant multiclass categorical splitting.
+- **Random Forest (`RandomForestRegressor`, `RandomForestClassifier`):** Tree-parallel bagged or subsampled ensembles (Breiman 2001) supporting both `SplitStrategy::Histogram` and `SplitStrategy::Exact`, `HonestConfig` disjoint structure/estimation subsampling & empty-leaf pruning, compact `ForestLeafMembership` & `SparseKernelWeights` kernel-weight queries, exact row-parallel `0`-ULP Out-of-Bag (OOB) predictions & scores (including subsampled `!bootstrap` OOB), subtraction-free `node_impurities()`, and normalized Mean Decrease in Impurity (MDI).
+- **ExtraTrees (`ExtraTreesRegressor`, `ExtraTreesClassifier`):** Extremely Randomized Trees (Geurts, Ernst & Wehenkel 2006) supporting `n_random_splits >= 1` uniform continuous cuts, uniform proper-subset categorical splits, `HonestConfig`, `ForestLeafMembership`, and `SplitStrategy::Exact`.
+- **Custom Exact Forests (`ExactCustomForestBuilder`, `ExactSplitRule`, `FittedExactCustomForest`):** Statically dispatched, zero-allocation custom numerical split rules with caller-supplied `TreeSampleSplit::{InBag, Honest}` partitions, leaf membership & kernel weights, and `into_parts()` destructuring.
+- **Isolation Forest (`IsolationForest`):** Continuous raw-float anomaly detection (Liu, Ting & Zhou 2008) supporting `max_depth: Some(0..=64)`, avoiding quantization artifacts on extreme outliers, using an exact compile-time 65-entry harmonic LUT + 5-term Euler-Maclaurin $c(n)$ normalizer and encoding leaf values $(d_\ell + c(n_\ell)) / T$ directly into `FlatTree`s.
 
 ## Numerical & Determinism Guarantees
 
-- **Cancellation-Free MSE:** Centers targets by exact `f64` global weighted mean before `f32` packing and evaluates factored $\Delta I = \frac{W_L W_R}{W_{\text{root}} W_P}(\mu_L - \mu_R)^2 \ge 0$.
-- **`0`-ULP `1T == NT` Determinism:** Independent per-tree `Xoshiro256PlusPlus::fork_stream(t)` streams and row-parallel ascending-tree OOB reduction guarantee bit-identical models, predictions, OOB scores, and MDI vectors across thread counts.
-- **Zero-Allocation Hot Loops:** Reusable `ForestBuilderWorkspace`, `IsolationBuilderWorkspace`, and `*_into` batch predictors allocate zero heap memory inside hot loops.
+- **Native `f64` Targets & Cancellation-Free MSE:** Accepts both `f32` and `f64` targets/weights (`GradHessPrecision::{F32, F64}`), centers targets by exact `f64` global weighted mean, evaluates factored $\Delta I = \frac{W_L W_R}{W_{\text{root}} W_P}(\mu_L - \mu_R)^2 \ge 0$, and finalizes exact `f64` leaf/node statistics.
+- **`0`-ULP `1T == NT` Determinism:** Independent per-tree `Xoshiro256PlusPlus::fork_stream(t)` streams and row-parallel ascending-tree OOB/kernel-weight reduction guarantee bit-identical models, predictions, kernel weights, OOB scores, and MDI vectors across thread counts.
+- **Zero-Allocation Hot Loops & Pool-Free Inference:** Reusable `ForestBuilderWorkspace`, `ExactForestWorkspace`, `ExactCustomForestWorkspace`, `IsolationBuilderWorkspace`, `*_into` batch predictors, and pool-free `*_seq_into` predictors across all layouts allocate zero heap memory inside hot loops.
 
 ## Quick Example
 

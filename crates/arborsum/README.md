@@ -8,10 +8,10 @@ Add `arborsum` to `Cargo.toml` to access GBDT, CART/Random Forest/ExtraTrees/Iso
 
 | Module | Underlying Crate | Scope |
 | --- | --- | --- |
-| `arborsum::core` | [`arborsum-core`](../arborsum-core/README.md) | Parallel runtime, aligned arenas, streaming quantization, EFB, `RowMajorMultiValBin`, `DataPartition`, histogram/objective kernels, `FlatTree`/`TreeEnsemble` inference |
-| `arborsum::io` | `arborsum_core::io` | Zero-dependency `.arbor` v1 binary, strict RFC-8259 JSON, LightGBM `.txt`, and XGBoost `.json` codecs |
-| `arborsum::gbdt` | [`arborsum-gbdt`](../arborsum-gbdt/README.md) | Leaf-wise & depth-wise histogram GBDT across 9 objectives, custom `Objective`/`Metric`, Fisher categoricals, GOSS, monotone & interaction constraints, incremental early stopping |
-| `arborsum::forest` | [`arborsum-forest`](../arborsum-forest/README.md) | CART, Random Forest, ExtraTrees (regression & binary/multiclass Gini/Entropy with OOB & MDI), and continuous Isolation Forest |
+| `arborsum::core` | [`arborsum-core`](../arborsum-core/README.md) | Parallel runtime, aligned arenas, `FloatSlice`/`GradHessF64`, streaming quantization, EFB, `RowMajorMultiValBin`, `DataPartition`, histogram/objective kernels, `FlatTree` leaf routing & pool-free sequential/tiled inference |
+| `arborsum::io` | `arborsum_core::io` | Zero-dependency `.arbor` binary (v1 envelope / v2 GBDT section with v1 backward compatibility), strict RFC-8259 JSON, LightGBM `.txt`, and XGBoost `.json` codecs |
+| `arborsum::gbdt` / `arborsum::metrics` | [`arborsum-gbdt`](../arborsum-gbdt/README.md) | Leaf-wise & depth-wise histogram GBDT (`Gbdt`/`Rf`/`Dart`) across 12 objectives & 13 metrics, `f32`/`f64` targets & `GradHessPrecision`, custom `Objective`/`Metric`, Fisher categoricals, GOSS, monotone & interaction constraints, `rtol` early stopping, pre-flight memory estimation |
+| `arborsum::forest` / `arborsum::{exact, membership}` | [`arborsum-forest`](../arborsum-forest/README.md) | CART, Random Forest, ExtraTrees (histogram & exact splitters, honest subsampling, `ForestLeafMembership`/`SparseKernelWeights`, custom `ExactSplitRule` forests, `Gini`/`Entropy`/`EntropyLn`, OOB, `node_impurities`, MDI), and continuous Isolation Forest |
 | `arborsum::shap` | [`arborsum-shap`](../arborsum-shap/README.md) | Exact Gauss-Legendre Linear (`O(TLD)`), division-free Path-Dependent (`O(TLD^2)`), pairwise interaction, and Interventional TreeSHAP |
 
 ## Quick Example: Fit a Forest and Explain It with Exact TreeSHAP

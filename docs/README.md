@@ -1,6 +1,6 @@
 # ArborSum Documentation
 
-Welcome to the living documentation for **ArborSum** (`v0.1.3`) — a pure-Rust, CPU-first suite for histogram GBDT, CART/Random Forest/ExtraTrees/Isolation Forest ensembles, exact TreeSHAP interpretability, high-throughput CPU inference, and LightGBM/XGBoost model interoperability.
+Welcome to the living documentation for **ArborSum** (`v0.1.3` / Unreleased) — a pure-Rust, CPU-first suite for histogram GBDT, CART/Random Forest/ExtraTrees/Isolation Forest ensembles, exact TreeSHAP interpretability, high-throughput CPU inference, and LightGBM/XGBoost model interoperability.
 
 The documentation is structured into **three pillars**, each serving a distinct audience and engineering purpose:
 
@@ -10,7 +10,7 @@ The documentation is structured into **three pillars**, each serving a distinct 
 
 Practical tutorials, recipes, and integration patterns for Rust application developers and downstream libraries.
 
-- [**User Guide**](user-guide/README.md) — Crate selection, zero-copy matrix views & two-pass streaming quantization, histogram GBDT (9 objectives, custom traits, categoricals, GOSS, constraints, early stopping), CART / Random Forest / ExtraTrees / Isolation Forest, exact Linear / Path-Dependent / Interventional TreeSHAP, zero-allocation inference, and `.arbor` / JSON / LightGBM / XGBoost codecs.
+- [**User Guide**](user-guide/README.md) — Crate selection, zero-copy matrix views & two-pass streaming quantization, histogram GBDT (12 objectives, 13 metrics, `Gbdt`/`Rf`/`Dart`, `f32`/`f64` targets & gradient precision, custom traits, categoricals, GOSS, constraints, `rtol` early stopping, memory estimation), CART / Random Forest / ExtraTrees / Isolation Forest (histogram & exact splitters, honesty, leaf-membership kernel weights, custom exact split rules, `EntropyLn`, `node_impurities`), exact Linear / Path-Dependent / Interventional TreeSHAP, zero-allocation & pool-free sequential inference, and `.arbor` / JSON / LightGBM / XGBoost codecs.
 - **Per-Crate Quickstarts:**
   - [`arborsum`](../crates/arborsum/README.md) (L2 facade)
   - [`arborsum-core`](../crates/arborsum-core/README.md) (L0 runtime, storage, kernels, IR, codecs)
