@@ -90,8 +90,12 @@ const ROW_WISE_AUTO_MIN_ROWS: usize = 4_096;
 /// Minimum active histogram bins before parallelizing whole-slot merge or subtraction across `pool`.
 const PARALLEL_BIN_WORK_THRESHOLD: usize = 2_048;
 
+/// Minimum estimated leaf-histogram work (`leaf_rows * n_active_groups`) before dispatching
+/// a parallel `ThreadPool` barrier epoch for column-wise histogram construction.
+const MIN_PARALLEL_HIST_WORK: usize = 8_192;
+
 /// Minimum rows before parallelizing leaf block-total reductions across `pool`.
-const PARALLEL_TOTAL_MIN_ROWS: usize = 4_096;
+const PARALLEL_TOTAL_MIN_ROWS: usize = 32_768;
 
 /// Minimum OOB rows before parallelizing quantized OOB score updates across `pool`.
 const PARALLEL_OOB_MIN_ROWS: usize = 1_024;
@@ -166,15 +170,27 @@ struct ThreadBuildScratch {
     col_block_counts: AlignedVec<u32, 64>,
     /// Per-thread chunk gradient sum for non-deterministic row-wise mode.
     chunk_total: HistBin,
-    /// Thread-local winning split candidate during parallel split finding.
+    /// Thread-local winning split candidate during parallel split finding (or smaller child in
+    /// fused subtract+dual-split epochs).
     best_split: Option<CandidateSplit>,
     /// Whether `best_split` is a categorical feature split.
     best_is_cat: bool,
-    /// First structured error encountered during parallel categorical split finding.
+    /// First structured error encountered during parallel categorical split finding (or smaller
+    /// child in fused epochs).
     split_err: Option<ArborError>,
     /// Feature index associated with `split_err` (`usize::MAX` if no error) for deterministic
     /// earliest-feature error reporting under dynamic work stealing.
     split_err_feat: usize,
+    /// Thread-local winning split candidate for the larger child during fused subtract+dual-split.
+    best_split_large: Option<CandidateSplit>,
+    /// Whether `best_split_large` is a categorical feature split.
+    best_is_cat_large: bool,
+    /// First structured error encountered for the larger child during fused subtract+dual-split.
+    split_err_large: Option<ArborError>,
+    /// Feature index associated with `split_err_large` (`usize::MAX` if no error).
+    split_err_feat_large: usize,
+    /// Saved winning categorical left-bin list for the larger child during fused subtract+dual-split.
+    best_cat_left_bins_large: Vec<u16>,
     /// Pre-allocated Fisher categorical split scratch for this thread.
     split_ws: SplitWorkspace,
 }
@@ -1497,6 +1513,8 @@ pub struct GbdtWorkspace {
     monotone_constraints: Vec<i8>,
     interaction_tracker: InteractionTracker,
     main_split_ws: SplitWorkspace,
+    main_best_cat_left_bins_large: Vec<u16>,
+    fused_feat_mask: Vec<u8>,
     max_cat_words: usize,
     max_raw_cat_words: usize,
     node_cat_bitsets: Vec<u64>,
@@ -1851,6 +1869,11 @@ impl GbdtWorkspace {
                 } else {
                     SplitWorkspace::new()
                 };
+                let best_cat_left_bins_large = if max_cat_bins > 0 {
+                    Vec::with_capacity(max_cat_bins)
+                } else {
+                    Vec::new()
+                };
                 ThreadBuildScratch {
                     local_hist,
                     local_counts,
@@ -1861,6 +1884,11 @@ impl GbdtWorkspace {
                     best_is_cat: false,
                     split_err: None,
                     split_err_feat: usize::MAX,
+                    best_split_large: None,
+                    best_is_cat_large: false,
+                    split_err_large: None,
+                    split_err_feat_large: usize::MAX,
+                    best_cat_left_bins_large,
                     split_ws,
                 }
             })?;
@@ -1952,6 +1980,12 @@ impl GbdtWorkspace {
         } else {
             SplitWorkspace::new()
         };
+        let main_best_cat_left_bins_large = if max_cat_bins > 0 {
+            Vec::with_capacity(max_cat_bins)
+        } else {
+            Vec::new()
+        };
+        let fused_feat_mask = vec![0u8; n_features];
         let node_cat_total = max_nodes.saturating_mul(max_cat_words);
         let node_cat_bitsets = if node_cat_total > 0 {
             vec![0u64; node_cat_total]
@@ -2031,6 +2065,8 @@ impl GbdtWorkspace {
             monotone_constraints,
             interaction_tracker,
             main_split_ws,
+            main_best_cat_left_bins_large,
+            fused_feat_mask,
             max_cat_words,
             max_raw_cat_words,
             node_cat_bitsets,
@@ -2743,11 +2779,12 @@ impl GbdtWorkspace {
             }
             return Ok(());
         }
-        let parts = pool
+        let num_chunks = pool
             .num_threads()
+            .saturating_mul(4)
             .min(n_rows / (PARALLEL_OOB_MIN_ROWS / 2).max(1))
             .clamp(1, MAX_PARALLEL_SLOTS);
-        if parts <= 1 {
+        if num_chunks <= 1 {
             for r in 0..n_rows {
                 row_fn(r, &mut scores[r * k_out..(r + 1) * k_out])?;
             }
@@ -2756,13 +2793,13 @@ impl GbdtWorkspace {
 
         let slots: [OobScoreChunkSlot<'_>; MAX_PARALLEL_SLOTS] =
             [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_PARALLEL_SLOTS];
-        let base = n_rows / parts;
-        let rem = n_rows % parts;
+        let base = n_rows / num_chunks;
+        let rem = n_rows % num_chunks;
         let mut rest_scores: &mut [f64] = scores;
         let mut row_start = 0usize;
 
-        for (tid, slot) in slots.iter().take(parts).enumerate() {
-            let len = base + usize::from(tid < rem);
+        for (cid, slot) in slots.iter().take(num_chunks).enumerate() {
+            let len = base + usize::from(cid < rem);
             let (head, tail) = rest_scores.split_at_mut(len * k_out);
             *slot.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some((row_start..row_start + len, row_start, head));
@@ -2770,28 +2807,35 @@ impl GbdtWorkspace {
             rest_scores = tail;
         }
 
+        let next_chunk = AtomicUsize::new(0);
         let first_err_idx = AtomicUsize::new(usize::MAX);
         let first_err: Mutex<Option<ArborError>> = Mutex::new(None);
         let row_fn_ref = &row_fn;
 
         pool.broadcast(|tid, _| {
-            if tid >= parts {
+            if tid >= num_chunks {
                 return;
             }
-            let Some((row_range, base_row, scores_chunk)) =
-                slots[tid].lock().unwrap_or_else(|e| e.into_inner()).take()
-            else {
-                return;
-            };
-            for r in row_range {
-                let local = r - base_row;
-                if let Err(err) =
-                    row_fn_ref(r, &mut scores_chunk[local * k_out..(local + 1) * k_out])
-                {
-                    if r < first_err_idx.fetch_min(r, Ordering::Relaxed) {
-                        *first_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+            loop {
+                let cid = next_chunk.fetch_add(1, Ordering::Relaxed);
+                if cid >= num_chunks {
+                    break;
+                }
+                let Some((row_range, base_row, scores_chunk)) =
+                    slots[cid].lock().unwrap_or_else(|e| e.into_inner()).take()
+                else {
+                    continue;
+                };
+                for r in row_range {
+                    let local = r - base_row;
+                    if let Err(err) =
+                        row_fn_ref(r, &mut scores_chunk[local * k_out..(local + 1) * k_out])
+                    {
+                        if r < first_err_idx.fetch_min(r, Ordering::Relaxed) {
+                            *first_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                        }
+                        return;
                     }
-                    return;
                 }
             }
         });
@@ -3553,8 +3597,20 @@ impl GbdtWorkspace {
                 self.build_nodes[smaller_id].hist_slot = Some(s_small);
                 self.build_nodes[smaller_id].sub_depth = 0;
 
-                // In-place guarded subtraction: `s_parent -= s_small`, transferring slot to `larger_id`.
-                let sub_status = self.subtract_active_features_in_place(s_parent, s_small, pool)?;
+                // Fused guarded in-place subtraction + dual-child split evaluation in ONE epoch:
+                // `s_parent -= s_small`, immediately scanning `smaller_id` and `larger_id` while
+                // both feature histograms are hot in L1d.
+                let (sub_status, small_split_res, mut large_split_res) = self
+                    .subtract_and_find_best_splits(
+                        s_parent,
+                        s_small,
+                        smaller_id,
+                        larger_id,
+                        smaller_can_split,
+                        dataset,
+                        &tree_rng,
+                        pool,
+                    )?;
                 self.slot_mgr.transfer(s_parent, larger_id);
                 self.build_nodes[larger_id].hist_slot = Some(s_parent);
 
@@ -3580,6 +3636,8 @@ impl GbdtWorkspace {
                         large_bounds,
                     );
                     self.build_nodes[larger_id].sub_depth = 0;
+                    large_split_res =
+                        self.find_best_split(larger_id, s_parent, dataset, &tree_rng, pool)?;
                 } else {
                     self.build_nodes[larger_id].sub_depth = parent_sub_depth + 1;
                 }
@@ -3589,13 +3647,19 @@ impl GbdtWorkspace {
                     self.release_node_slot(smaller_id);
                 }
 
-                // Evaluate candidate splits in deterministic `(left_id, right_id)` order so
-                // `colsample_bynode` streams and queue insertion are independent of child sizes.
-                for (cid, can_split) in [(left_id, left_can_split), (right_id, right_can_split)] {
-                    if can_split && let Some(c_slot) = self.build_nodes[cid].hist_slot {
-                        if let Some((cand, is_cat)) =
-                            self.find_best_split(cid, c_slot, dataset, &tree_rng, pool)?
-                        {
+                // Push winning splits into `expand_queue` in deterministic `(left_id, right_id)`
+                // order so heap insertion is completely independent of child sizes.
+                let (left_res, right_res) = if smaller_id == left_id {
+                    (small_split_res, large_split_res)
+                } else {
+                    (large_split_res, small_split_res)
+                };
+                for (cid, can_split, res) in [
+                    (left_id, left_can_split, left_res),
+                    (right_id, right_can_split, right_res),
+                ] {
+                    if can_split {
+                        if let Some((cand, is_cat)) = res {
                             self.expand_queue.push(
                                 QueueEntry {
                                     build_node_id: cid,
@@ -4045,13 +4109,17 @@ impl GbdtWorkspace {
         let num_blocks = n.div_ceil(block_size);
         let totals = &mut block_totals[..num_blocks];
 
-        let parts = if num_blocks <= 1 || n < PARALLEL_TOTAL_MIN_ROWS || pool.num_threads() <= 1 {
-            1
-        } else {
-            pool.num_threads().min(num_blocks).min(MAX_PARALLEL_SLOTS)
-        };
+        let num_chunks =
+            if num_blocks <= 1 || n < PARALLEL_TOTAL_MIN_ROWS || pool.num_threads() <= 1 {
+                1
+            } else {
+                pool.num_threads()
+                    .saturating_mul(4)
+                    .min(num_blocks)
+                    .min(MAX_PARALLEL_SLOTS)
+            };
 
-        if parts <= 1 {
+        if num_chunks <= 1 {
             for (b, slot) in totals.iter_mut().enumerate() {
                 let start = b * block_size;
                 let end = (start + block_size).min(n);
@@ -4064,32 +4132,41 @@ impl GbdtWorkspace {
         } else {
             let slots: [BlockTotalSlot<'_>; MAX_PARALLEL_SLOTS] =
                 [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_PARALLEL_SLOTS];
-            let base = num_blocks / parts;
-            let rem = num_blocks % parts;
+            let base = num_blocks / num_chunks;
+            let rem = num_blocks % num_chunks;
             let mut rest: &mut [HistBin] = totals;
             let mut b_off = 0usize;
-            for (tid, slot) in slots.iter().take(parts).enumerate() {
-                let len = base + usize::from(tid < rem);
+            for (cid, slot) in slots.iter().take(num_chunks).enumerate() {
+                let len = base + usize::from(cid < rem);
                 let (head, tail) = rest.split_at_mut(len);
                 *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((b_off, head));
                 b_off += len;
                 rest = tail;
             }
 
+            let next_chunk = AtomicUsize::new(0);
             pool.broadcast(|tid, _| {
-                if tid < parts
-                    && let Some((b_start, dst)) =
-                        slots[tid].lock().unwrap_or_else(|e| e.into_inner()).take()
-                {
-                    for (local_b, slot_val) in dst.iter_mut().enumerate() {
-                        let b = b_start + local_b;
-                        let start = b * block_size;
-                        let end = (start + block_size).min(n);
-                        let mut acc = HistBin::zero();
-                        for &gh in &leaf_grads[start..end] {
-                            gh.accumulate_into(&mut acc);
+                if tid >= num_chunks {
+                    return;
+                }
+                loop {
+                    let cid = next_chunk.fetch_add(1, Ordering::Relaxed);
+                    if cid >= num_chunks {
+                        break;
+                    }
+                    if let Some((b_start, dst)) =
+                        slots[cid].lock().unwrap_or_else(|e| e.into_inner()).take()
+                    {
+                        for (local_b, slot_val) in dst.iter_mut().enumerate() {
+                            let b = b_start + local_b;
+                            let start = b * block_size;
+                            let end = (start + block_size).min(n);
+                            let mut acc = HistBin::zero();
+                            for &gh in &leaf_grads[start..end] {
+                                gh.accumulate_into(&mut acc);
+                            }
+                            *slot_val = acc;
                         }
-                        *slot_val = acc;
                     }
                 }
             });
@@ -4809,7 +4886,11 @@ impl GbdtWorkspace {
     ) -> Result<()> {
         let leaf_rows = range.len;
         let n_active_groups = active_exec_groups.len();
-        let active_threads = if !allow_parallel || n_active_groups <= 1 || pool.num_threads() <= 1 {
+        let active_threads = if !allow_parallel
+            || n_active_groups <= 1
+            || pool.num_threads() <= 1
+            || leaf_rows.saturating_mul(n_active_groups) < MIN_PARALLEL_HIST_WORK
+        {
             1
         } else {
             pool.num_threads().min(n_active_groups)
@@ -5016,7 +5097,10 @@ impl GbdtWorkspace {
     ) -> Result<()> {
         let leaf_rows = range.len;
         let n_active_groups = active_exec_groups.len();
-        let active_threads = if n_active_groups <= 1 || pool.num_threads() <= 1 {
+        let active_threads = if n_active_groups <= 1
+            || pool.num_threads() <= 1
+            || leaf_rows.saturating_mul(n_active_groups) < MIN_PARALLEL_HIST_WORK
+        {
             1
         } else {
             pool.num_threads().min(n_active_groups)
@@ -5474,19 +5558,20 @@ impl GbdtWorkspace {
         let fm = layout_feats[f];
         let off = fm.slot_offset;
         let nb = usize::from(fm.num_bins);
-        let parts = pool
+        let num_chunks = pool
             .num_threads()
+            .saturating_mul(4)
             .min(nb.div_ceil(16))
-            .min(MAX_PARALLEL_SLOTS);
+            .clamp(1, MAX_PARALLEL_SLOTS);
         let slots: [BinRangeChunkSlot<'_>; MAX_PARALLEL_SLOTS] =
             [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_PARALLEL_SLOTS];
 
         let mut rest_b = &mut dst_bins[off..off + nb];
         let mut rest_c = &mut dst_counts[off..off + nb];
         let mut cur = 0usize;
-        for (tid, slot) in slots.iter().take(parts).enumerate() {
+        for (cid, slot) in slots.iter().take(num_chunks).enumerate() {
             let remaining = nb - cur;
-            let remaining_parts = parts - tid;
+            let remaining_parts = num_chunks - cid;
             let len = if remaining_parts == 1 {
                 remaining
             } else {
@@ -5504,25 +5589,32 @@ impl GbdtWorkspace {
             rest_c = tc;
         }
 
+        let next_chunk = AtomicUsize::new(0);
         let first_err_idx = AtomicUsize::new(usize::MAX);
         let first_err: Mutex<Option<ArborError>> = Mutex::new(None);
         pool.broadcast(|tid, _| {
-            if tid >= parts {
+            if tid >= num_chunks {
                 return;
             }
-            let Some((bin_range, d_b, d_c)) =
-                slots[tid].lock().unwrap_or_else(|e| e.into_inner()).take()
-            else {
-                return;
-            };
-            for s in scratches.iter().take(wave_len) {
-                let s_b = &s.value.local_hist.as_slice()[bin_range.clone()];
-                let s_c = &s.value.local_counts.as_slice()[bin_range.clone()];
-                if let Err(err) = merge_histograms(d_b, d_c, s_b, s_c, KernelBackend::Auto) {
-                    if tid < first_err_idx.fetch_min(tid, Ordering::Relaxed) {
-                        *first_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+            loop {
+                let cid = next_chunk.fetch_add(1, Ordering::Relaxed);
+                if cid >= num_chunks {
+                    break;
+                }
+                let Some((bin_range, d_b, d_c)) =
+                    slots[cid].lock().unwrap_or_else(|e| e.into_inner()).take()
+                else {
+                    continue;
+                };
+                for s in scratches.iter().take(wave_len) {
+                    let s_b = &s.value.local_hist.as_slice()[bin_range.clone()];
+                    let s_c = &s.value.local_counts.as_slice()[bin_range.clone()];
+                    if let Err(err) = merge_histograms(d_b, d_c, s_b, s_c, KernelBackend::Auto) {
+                        if cid < first_err_idx.fetch_min(cid, Ordering::Relaxed) {
+                            *first_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                        }
+                        return;
                     }
-                    return;
                 }
             }
         });
@@ -5533,48 +5625,268 @@ impl GbdtWorkspace {
         Ok(())
     }
 
-    /// Runs guarded in-place subtraction `parent_slot -= small_slot` across active `tree_features`
-    /// (parallelized when active bins `>= 2048`).
-    fn subtract_active_features_in_place(
+    /// Fuses guarded in-place subtraction `parent_slot -= small_slot` with dual-child split
+    /// evaluation for BOTH `smaller_id` (if `smaller_can_split`) and `larger_id` into ONE
+    /// lock-free `AtomicUsize`-dispatched feature-parallel epoch.
+    ///
+    /// Eliminates 2 `ThreadPool` barrier round-trips per internal split and keeps both child
+    /// feature histograms hot in L1d during split scanning while preserving exact `0`-ULP
+    /// `1T == NT` determinism via total-order `(gain DESC, feature ASC, threshold_bin ASC,
+    /// default_left DESC)` reduction and deterministic earliest-feature error reporting.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn subtract_and_find_best_splits(
         &mut self,
         parent_slot: usize,
         small_slot: usize,
+        smaller_id: usize,
+        larger_id: usize,
+        smaller_can_split: bool,
+        dataset: &QuantizedDataset,
+        tree_rng: &Xoshiro256PlusPlus,
         pool: &ThreadPool,
-    ) -> Result<SubtractionStatus> {
+    ) -> Result<(
+        SubtractionStatus,
+        Option<(CandidateSplit, bool)>,
+        Option<(CandidateSplit, bool)>,
+    )> {
+        if self.tree_features_slot_ordered.is_empty() {
+            return Ok((SubtractionStatus::Exact, None, None));
+        }
+
+        let fast_all_feats =
+            self.config.colsample_bynode >= 1.0 && !self.interaction_tracker.is_active();
+        if !fast_all_feats {
+            self.fused_feat_mask.fill(0);
+            if smaller_can_split {
+                self.sample_features_for_node(smaller_id, tree_rng);
+                if self.interaction_tracker.is_active() {
+                    let tracker = &self.interaction_tracker;
+                    self.node_features
+                        .retain(|&f| tracker.is_feature_allowed(smaller_id, f));
+                }
+                for &f in &self.node_features {
+                    self.fused_feat_mask[f] |= 1;
+                }
+            }
+            self.sample_features_for_node(larger_id, tree_rng);
+            if self.interaction_tracker.is_active() {
+                let tracker = &self.interaction_tracker;
+                self.node_features
+                    .retain(|&f| tracker.is_feature_allowed(larger_id, f));
+            }
+            for &f in &self.node_features {
+                self.fused_feat_mask[f] |= 2;
+            }
+        }
+
+        let small_node = self.build_nodes[smaller_id];
+        let large_node = self.build_nodes[larger_id];
+        let growth = &self.config.growth;
+        let reg = &self.effective_reg;
+        let cat_params = CategoricalSplitParams::new(reg.min_data_per_group, reg.max_cat_threshold);
+        let mono_constraints = &self.monotone_constraints;
+        let col_metas = dataset.column_metas();
         let layout_feats = self.layout.features();
         let tree_features = &self.tree_features_slot_ordered;
         let total_active_bins = self.total_active_bins;
+        let fused_feat_mask = &self.fused_feat_mask;
+
+        let run_parallel = pool.num_threads() > 1
+            && (tree_features.len() >= PARALLEL_SPLIT_MIN_FEATURES
+                || (total_active_bins >= PARALLEL_BIN_WORK_THRESHOLD && tree_features.len() > 1));
 
         let ((p_bins, p_counts), (s_bins, s_counts)) = self
             .arena
             .histograms
             .get_two_slots_and_counts_mut(parent_slot, small_slot)?;
 
-        if total_active_bins < PARALLEL_BIN_WORK_THRESHOLD
-            || pool.num_threads() <= 1
-            || tree_features.len() <= 1
-        {
+        if !run_parallel {
             let mut needs_recompute = false;
+            self.main_split_ws.clear_best_categorical();
+            self.main_best_cat_left_bins_large.clear();
+            let mut small_best: Option<CandidateSplit> = None;
+            let mut small_is_cat = false;
+            let mut large_best: Option<CandidateSplit> = None;
+            let mut large_is_cat = false;
+
             for &f in tree_features {
                 let fm = layout_feats[f];
                 let off = fm.slot_offset;
                 let nb = usize::from(fm.num_bins);
-                let status = subtract_histograms_in_place(
-                    &mut p_bins[off..off + nb],
-                    &mut p_counts[off..off + nb],
-                    &s_bins[off..off + nb],
-                    &s_counts[off..off + nb],
-                    KernelBackend::Auto,
-                )?;
+                let pb = &mut p_bins[off..off + nb];
+                let pc = &mut p_counts[off..off + nb];
+                let sb = &s_bins[off..off + nb];
+                let sc = &s_counts[off..off + nb];
+
+                let status = subtract_histograms_in_place(pb, pc, sb, sc, KernelBackend::Auto)?;
                 if status == SubtractionStatus::NeedsRecompute {
                     needs_recompute = true;
                 }
+
+                let meta = &col_metas[f];
+                let mono_sign = mono_constraints.get(f).copied().unwrap_or(0);
+                let mfb = usize::from(meta.most_freq_bin);
+
+                let eval_small = if fast_all_feats {
+                    smaller_can_split
+                } else {
+                    (fused_feat_mask[f] & 1) != 0
+                };
+                if eval_small && sc[mfb] != small_node.count {
+                    match meta.kind {
+                        FeatureKind::Numerical => {
+                            if let Some(cand) = evaluate_numerical_feature_split_with_bounds(
+                                f,
+                                meta,
+                                sb,
+                                sc,
+                                small_node.sum,
+                                small_node.count,
+                                small_node.unshrunk_weight,
+                                growth,
+                                reg,
+                                mono_sign,
+                                small_node.bounds,
+                            ) && small_best.as_ref().is_none_or(|b| cand.is_better_than(b))
+                            {
+                                small_best = Some(cand);
+                                small_is_cat = false;
+                            }
+                        }
+                        FeatureKind::Categorical { .. } => {
+                            if let Some(cand) = evaluate_categorical_feature_split(
+                                f,
+                                meta,
+                                sb,
+                                sc,
+                                small_node.sum,
+                                small_node.count,
+                                small_node.unshrunk_weight,
+                                growth,
+                                reg,
+                                cat_params,
+                                mono_sign,
+                                small_node.bounds,
+                                &mut self.main_split_ws,
+                            )? && small_best.as_ref().is_none_or(|b| cand.is_better_than(b))
+                            {
+                                small_best = Some(cand);
+                                small_is_cat = true;
+                                self.main_split_ws.save_current_as_best_categorical();
+                            }
+                        }
+                    }
+                }
+
+                let eval_large = !needs_recompute
+                    && if fast_all_feats {
+                        true
+                    } else {
+                        (fused_feat_mask[f] & 2) != 0
+                    };
+                if eval_large && pc[mfb] != large_node.count {
+                    match meta.kind {
+                        FeatureKind::Numerical => {
+                            if let Some(cand) = evaluate_numerical_feature_split_with_bounds(
+                                f,
+                                meta,
+                                pb,
+                                pc,
+                                large_node.sum,
+                                large_node.count,
+                                large_node.unshrunk_weight,
+                                growth,
+                                reg,
+                                mono_sign,
+                                large_node.bounds,
+                            ) && large_best.as_ref().is_none_or(|b| cand.is_better_than(b))
+                            {
+                                large_best = Some(cand);
+                                large_is_cat = false;
+                            }
+                        }
+                        FeatureKind::Categorical { .. } => {
+                            if let Some(cand) = evaluate_categorical_feature_split(
+                                f,
+                                meta,
+                                pb,
+                                pc,
+                                large_node.sum,
+                                large_node.count,
+                                large_node.unshrunk_weight,
+                                growth,
+                                reg,
+                                cat_params,
+                                mono_sign,
+                                large_node.bounds,
+                                &mut self.main_split_ws,
+                            )? && large_best.as_ref().is_none_or(|b| cand.is_better_than(b))
+                            {
+                                large_best = Some(cand);
+                                large_is_cat = true;
+                                self.main_best_cat_left_bins_large.clear();
+                                self.main_best_cat_left_bins_large
+                                    .extend_from_slice(self.main_split_ws.cat_left_bins());
+                            }
+                        }
+                    }
+                }
             }
-            return Ok(if needs_recompute {
+
+            if let Some(cand) = small_best {
+                if small_is_cat {
+                    let meta = &col_metas[cand.feature];
+                    fill_quantized_categorical_bitset_with_missing(
+                        self.main_split_ws.best_cat_left_bins(),
+                        meta.missing_bin,
+                        cand.default_left,
+                        meta.num_bins,
+                        &mut self.tmp_cat_bitset,
+                    );
+                    let words = self.tmp_cat_bitset.len();
+                    let dst_start = smaller_id * self.max_cat_words;
+                    self.node_cat_bitsets[dst_start..dst_start + words]
+                        .copy_from_slice(&self.tmp_cat_bitset);
+                    self.node_cat_bitset_words[smaller_id] = words as u16;
+                } else if self.max_cat_words > 0 {
+                    self.node_cat_bitset_words[smaller_id] = 0;
+                }
+            }
+
+            let sub_status = if needs_recompute {
                 SubtractionStatus::NeedsRecompute
             } else {
+                if let Some(cand) = large_best {
+                    if large_is_cat {
+                        let meta = &col_metas[cand.feature];
+                        fill_quantized_categorical_bitset_with_missing(
+                            &self.main_best_cat_left_bins_large,
+                            meta.missing_bin,
+                            cand.default_left,
+                            meta.num_bins,
+                            &mut self.tmp_cat_bitset,
+                        );
+                        let words = self.tmp_cat_bitset.len();
+                        let dst_start = larger_id * self.max_cat_words;
+                        self.node_cat_bitsets[dst_start..dst_start + words]
+                            .copy_from_slice(&self.tmp_cat_bitset);
+                        self.node_cat_bitset_words[larger_id] = words as u16;
+                    } else if self.max_cat_words > 0 {
+                        self.node_cat_bitset_words[larger_id] = 0;
+                    }
+                }
                 SubtractionStatus::Exact
-            });
+            };
+
+            return Ok((
+                sub_status,
+                small_best.map(|c| (c, small_is_cat)),
+                if needs_recompute {
+                    None
+                } else {
+                    large_best.map(|c| (c, large_is_cat))
+                },
+            ));
         }
 
         let mut slots: [FeatureHistChunkSlot<'_>; MAX_HIST_WORK_UNITS] =
@@ -5590,71 +5902,368 @@ impl GbdtWorkspace {
             &mut slots,
             &mut order,
         );
+        let active_threads = pool.num_threads().min(num_units);
 
         let next_task = AtomicUsize::new(0);
         let order_slice = &order[..num_units];
         let needs_recompute = AtomicBool::new(false);
-        let first_err_idx = AtomicUsize::new(usize::MAX);
-        let first_err: Mutex<Option<ArborError>> = Mutex::new(None);
+        let first_sub_err_idx = AtomicUsize::new(usize::MAX);
+        let first_sub_err: Mutex<Option<ArborError>> = Mutex::new(None);
         let small_bins_ref: &[HistBin] = s_bins;
         let small_counts_ref: &[u32] = s_counts;
 
-        pool.broadcast(|tid, _| {
-            if tid >= num_units {
-                return;
-            }
-            loop {
-                let task_pos = next_task.fetch_add(1, Ordering::Relaxed);
-                if task_pos >= num_units {
-                    break;
+        self.arena
+            .thread_scratch
+            .for_each_thread(pool, |tid, scratch| {
+                scratch.best_split = None;
+                scratch.best_is_cat = false;
+                scratch.split_err = None;
+                scratch.split_err_feat = usize::MAX;
+                scratch.best_split_large = None;
+                scratch.best_is_cat_large = false;
+                scratch.split_err_large = None;
+                scratch.split_err_feat_large = usize::MAX;
+                if tid >= active_threads {
+                    return;
                 }
-                let unit_id = usize::from(order_slice[task_pos]);
-                let Some((f_range, base_off, pb_chunk, pc_chunk)) = slots[unit_id]
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take()
-                else {
-                    continue;
-                };
-                for &f in &tree_features[f_range] {
-                    let fm = layout_feats[f];
-                    let off = fm.slot_offset;
-                    let rel_off = off - base_off;
-                    let nb = usize::from(fm.num_bins);
-                    match subtract_histograms_in_place(
-                        &mut pb_chunk[rel_off..rel_off + nb],
-                        &mut pc_chunk[rel_off..rel_off + nb],
-                        &small_bins_ref[off..off + nb],
-                        &small_counts_ref[off..off + nb],
-                        KernelBackend::Auto,
-                    ) {
-                        Ok(SubtractionStatus::NeedsRecompute) => {
-                            needs_recompute.store(true, Ordering::Relaxed);
-                        }
-                        Ok(SubtractionStatus::Exact) => {}
-                        Err(err) => {
-                            if f < first_err_idx.fetch_min(f, Ordering::Relaxed) {
-                                *first_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                scratch.split_ws.clear_best_categorical();
+                scratch.best_cat_left_bins_large.clear();
+                let mut local_small_best: Option<CandidateSplit> = None;
+                let mut local_small_is_cat = false;
+                let mut local_large_best: Option<CandidateSplit> = None;
+                let mut local_large_is_cat = false;
+
+                loop {
+                    let task_pos = next_task.fetch_add(1, Ordering::Relaxed);
+                    if task_pos >= num_units {
+                        break;
+                    }
+                    let unit_id = usize::from(order_slice[task_pos]);
+                    let Some((f_range, base_off, pb_chunk, pc_chunk)) = slots[unit_id]
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    else {
+                        continue;
+                    };
+                    for &f in &tree_features[f_range] {
+                        let fm = layout_feats[f];
+                        let off = fm.slot_offset;
+                        let rel_off = off - base_off;
+                        let nb = usize::from(fm.num_bins);
+                        let pb = &mut pb_chunk[rel_off..rel_off + nb];
+                        let pc = &mut pc_chunk[rel_off..rel_off + nb];
+                        let sb = &small_bins_ref[off..off + nb];
+                        let sc = &small_counts_ref[off..off + nb];
+
+                        match subtract_histograms_in_place(pb, pc, sb, sc, KernelBackend::Auto) {
+                            Ok(SubtractionStatus::NeedsRecompute) => {
+                                needs_recompute.store(true, Ordering::Relaxed);
                             }
-                            return;
+                            Ok(SubtractionStatus::Exact) => {}
+                            Err(err) => {
+                                if f < first_sub_err_idx.fetch_min(f, Ordering::Relaxed) {
+                                    *first_sub_err.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        Some(err);
+                                }
+                                return;
+                            }
+                        }
+
+                        let meta = &col_metas[f];
+                        let mono_sign = mono_constraints.get(f).copied().unwrap_or(0);
+                        let mfb = usize::from(meta.most_freq_bin);
+
+                        let eval_small = if fast_all_feats {
+                            smaller_can_split
+                        } else {
+                            (fused_feat_mask[f] & 1) != 0
+                        };
+                        if eval_small && sc[mfb] != small_node.count {
+                            match meta.kind {
+                                FeatureKind::Numerical => {
+                                    if let Some(cand) = evaluate_numerical_feature_split_with_bounds(
+                                        f,
+                                        meta,
+                                        sb,
+                                        sc,
+                                        small_node.sum,
+                                        small_node.count,
+                                        small_node.unshrunk_weight,
+                                        growth,
+                                        reg,
+                                        mono_sign,
+                                        small_node.bounds,
+                                    ) && local_small_best
+                                        .as_ref()
+                                        .is_none_or(|b| cand.is_better_than(b))
+                                    {
+                                        local_small_best = Some(cand);
+                                        local_small_is_cat = false;
+                                    }
+                                }
+                                FeatureKind::Categorical { .. } => {
+                                    match evaluate_categorical_feature_split(
+                                        f,
+                                        meta,
+                                        sb,
+                                        sc,
+                                        small_node.sum,
+                                        small_node.count,
+                                        small_node.unshrunk_weight,
+                                        growth,
+                                        reg,
+                                        cat_params,
+                                        mono_sign,
+                                        small_node.bounds,
+                                        &mut scratch.split_ws,
+                                    ) {
+                                        Ok(Some(cand))
+                                            if local_small_best
+                                                .as_ref()
+                                                .is_none_or(|b| cand.is_better_than(b)) =>
+                                        {
+                                            local_small_best = Some(cand);
+                                            local_small_is_cat = true;
+                                            scratch.split_ws.save_current_as_best_categorical();
+                                        }
+                                        Ok(_) => {}
+                                        Err(err) => {
+                                            if f < scratch.split_err_feat {
+                                                scratch.split_err_feat = f;
+                                                scratch.split_err = Some(err);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        let eval_large = !needs_recompute.load(Ordering::Relaxed)
+                            && if fast_all_feats {
+                                true
+                            } else {
+                                (fused_feat_mask[f] & 2) != 0
+                            };
+                        if eval_large && pc[mfb] != large_node.count {
+                            match meta.kind {
+                                FeatureKind::Numerical => {
+                                    if let Some(cand) = evaluate_numerical_feature_split_with_bounds(
+                                        f,
+                                        meta,
+                                        pb,
+                                        pc,
+                                        large_node.sum,
+                                        large_node.count,
+                                        large_node.unshrunk_weight,
+                                        growth,
+                                        reg,
+                                        mono_sign,
+                                        large_node.bounds,
+                                    ) && local_large_best
+                                        .as_ref()
+                                        .is_none_or(|b| cand.is_better_than(b))
+                                    {
+                                        local_large_best = Some(cand);
+                                        local_large_is_cat = false;
+                                    }
+                                }
+                                FeatureKind::Categorical { .. } => {
+                                    match evaluate_categorical_feature_split(
+                                        f,
+                                        meta,
+                                        pb,
+                                        pc,
+                                        large_node.sum,
+                                        large_node.count,
+                                        large_node.unshrunk_weight,
+                                        growth,
+                                        reg,
+                                        cat_params,
+                                        mono_sign,
+                                        large_node.bounds,
+                                        &mut scratch.split_ws,
+                                    ) {
+                                        Ok(Some(cand))
+                                            if local_large_best
+                                                .as_ref()
+                                                .is_none_or(|b| cand.is_better_than(b)) =>
+                                        {
+                                            local_large_best = Some(cand);
+                                            local_large_is_cat = true;
+                                            scratch.best_cat_left_bins_large.clear();
+                                            scratch.best_cat_left_bins_large.extend_from_slice(
+                                                scratch.split_ws.cat_left_bins(),
+                                            );
+                                        }
+                                        Ok(_) => {}
+                                        Err(err) => {
+                                            if f < scratch.split_err_feat_large {
+                                                scratch.split_err_feat_large = f;
+                                                scratch.split_err_large = Some(err);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-            }
-        });
 
-        if first_err_idx.load(Ordering::Relaxed) != usize::MAX {
+                scratch.best_split = local_small_best;
+                scratch.best_is_cat = local_small_is_cat;
+                scratch.best_split_large = local_large_best;
+                scratch.best_is_cat_large = local_large_is_cat;
+            })?;
+
+        if first_sub_err_idx.load(Ordering::Relaxed) != usize::MAX {
             return Err(take_parallel_error(
-                first_err,
-                "subtract_active_features_in_place",
+                first_sub_err,
+                "subtract_and_find_best_splits",
             ));
         }
 
-        Ok(if needs_recompute.load(Ordering::Relaxed) {
-            SubtractionStatus::NeedsRecompute
+        let recompute = needs_recompute.load(Ordering::Relaxed);
+
+        let mut earliest_small_err_feat = usize::MAX;
+        let mut earliest_small_err: Option<ArborError> = None;
+        let mut earliest_large_err_feat = usize::MAX;
+        let mut earliest_large_err: Option<ArborError> = None;
+        for scratch in self.arena.thread_scratch.iter_mut().take(active_threads) {
+            if let Some(err) = scratch.split_err.take()
+                && scratch.split_err_feat < earliest_small_err_feat
+            {
+                earliest_small_err_feat = scratch.split_err_feat;
+                earliest_small_err = Some(err);
+            }
+            if let Some(err) = scratch.split_err_large.take()
+                && !recompute
+                && scratch.split_err_feat_large < earliest_large_err_feat
+            {
+                earliest_large_err_feat = scratch.split_err_feat_large;
+                earliest_large_err = Some(err);
+            }
+        }
+        if smaller_id < larger_id {
+            if let Some(err) = earliest_small_err {
+                return Err(err);
+            }
+            if let Some(err) = earliest_large_err {
+                return Err(err);
+            }
         } else {
-            SubtractionStatus::Exact
-        })
+            if let Some(err) = earliest_large_err {
+                return Err(err);
+            }
+            if let Some(err) = earliest_small_err {
+                return Err(err);
+            }
+        }
+
+        let mut small_best: Option<CandidateSplit> = None;
+        let mut small_is_cat = false;
+        let mut small_best_tid = 0usize;
+        let mut large_best: Option<CandidateSplit> = None;
+        let mut large_is_cat = false;
+        let mut large_best_tid = 0usize;
+
+        for (tid, scratch) in self
+            .arena
+            .thread_scratch
+            .iter()
+            .take(active_threads)
+            .enumerate()
+        {
+            if let Some(cand) = scratch.best_split
+                && small_best.as_ref().is_none_or(|b| cand.is_better_than(b))
+            {
+                small_best = Some(cand);
+                small_is_cat = scratch.best_is_cat;
+                small_best_tid = tid;
+            }
+            if !recompute
+                && let Some(cand) = scratch.best_split_large
+                && large_best.as_ref().is_none_or(|b| cand.is_better_than(b))
+            {
+                large_best = Some(cand);
+                large_is_cat = scratch.best_is_cat_large;
+                large_best_tid = tid;
+            }
+        }
+
+        if let Some(cand) = small_best {
+            if small_is_cat {
+                let winning_scratch =
+                    self.arena
+                        .thread_scratch
+                        .get(small_best_tid)
+                        .ok_or_else(|| ArborError::InvalidData {
+                            context: "GbdtWorkspace::subtract_and_find_best_splits",
+                            reason: format!(
+                                "missing thread scratch for winning thread {small_best_tid}"
+                            ),
+                        })?;
+                let meta = &col_metas[cand.feature];
+                fill_quantized_categorical_bitset_with_missing(
+                    winning_scratch.split_ws.best_cat_left_bins(),
+                    meta.missing_bin,
+                    cand.default_left,
+                    meta.num_bins,
+                    &mut self.tmp_cat_bitset,
+                );
+                let words = self.tmp_cat_bitset.len();
+                let dst_start = smaller_id * self.max_cat_words;
+                self.node_cat_bitsets[dst_start..dst_start + words]
+                    .copy_from_slice(&self.tmp_cat_bitset);
+                self.node_cat_bitset_words[smaller_id] = words as u16;
+            } else if self.max_cat_words > 0 {
+                self.node_cat_bitset_words[smaller_id] = 0;
+            }
+        }
+
+        if !recompute && let Some(cand) = large_best {
+            if large_is_cat {
+                let winning_scratch =
+                    self.arena
+                        .thread_scratch
+                        .get(large_best_tid)
+                        .ok_or_else(|| ArborError::InvalidData {
+                            context: "GbdtWorkspace::subtract_and_find_best_splits",
+                            reason: format!(
+                                "missing thread scratch for winning thread {large_best_tid}"
+                            ),
+                        })?;
+                let meta = &col_metas[cand.feature];
+                fill_quantized_categorical_bitset_with_missing(
+                    &winning_scratch.best_cat_left_bins_large,
+                    meta.missing_bin,
+                    cand.default_left,
+                    meta.num_bins,
+                    &mut self.tmp_cat_bitset,
+                );
+                let words = self.tmp_cat_bitset.len();
+                let dst_start = larger_id * self.max_cat_words;
+                self.node_cat_bitsets[dst_start..dst_start + words]
+                    .copy_from_slice(&self.tmp_cat_bitset);
+                self.node_cat_bitset_words[larger_id] = words as u16;
+            } else if self.max_cat_words > 0 {
+                self.node_cat_bitset_words[larger_id] = 0;
+            }
+        }
+
+        Ok((
+            if recompute {
+                SubtractionStatus::NeedsRecompute
+            } else {
+                SubtractionStatus::Exact
+            },
+            small_best.map(|c| (c, small_is_cat)),
+            if recompute {
+                None
+            } else {
+                large_best.map(|c| (c, large_is_cat))
+            },
+        ))
     }
 
     /// Evaluates candidate splits across `node_features` (after `colsample_bynode` and optional
@@ -6359,11 +6968,12 @@ impl GbdtWorkspace {
 
         // `oob_indices` is strictly ascending (Knuth Algorithm S / GOSS linear scan), so
         // contiguous chunks of `oob_indices` map to strictly disjoint row chunks of `scores`!
-        let parts = pool
+        let num_chunks = pool
             .num_threads()
+            .saturating_mul(4)
             .min(oob_indices.len() / (PARALLEL_OOB_MIN_ROWS / 2).max(1))
             .clamp(1, MAX_PARALLEL_SLOTS);
-        if parts <= 1 {
+        if num_chunks <= 1 {
             for &rid in oob_indices {
                 let r = rid as usize;
                 let delta = eval_quant_tree(quant_nodes, quant_cat_bitsets, dataset, r)?;
@@ -6374,16 +6984,16 @@ impl GbdtWorkspace {
 
         let slots: [OobScoreChunkSlot<'_>; MAX_PARALLEL_SLOTS] =
             [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_PARALLEL_SLOTS];
-        let base = oob_indices.len() / parts;
-        let rem = oob_indices.len() % parts;
+        let base = oob_indices.len() / num_chunks;
+        let rem = oob_indices.len() % num_chunks;
         let mut rest_scores: &mut [f64] = scores;
         let mut score_base_row = 0usize;
         let mut idx_pos = 0usize;
 
-        for (tid, slot) in slots.iter().take(parts).enumerate() {
-            let chunk_len = base + usize::from(tid < rem);
+        for (cid, slot) in slots.iter().take(num_chunks).enumerate() {
+            let chunk_len = base + usize::from(cid < rem);
             let chunk_end = idx_pos + chunk_len;
-            let split_row = if tid + 1 < parts {
+            let split_row = if cid + 1 < num_chunks {
                 oob_indices[chunk_end] as usize
             } else {
                 n_rows
@@ -6397,29 +7007,36 @@ impl GbdtWorkspace {
             idx_pos = chunk_end;
         }
 
+        let next_chunk = AtomicUsize::new(0);
         let first_err_idx = AtomicUsize::new(usize::MAX);
         let first_err: Mutex<Option<ArborError>> = Mutex::new(None);
 
         pool.broadcast(|tid, _| {
-            if tid >= parts {
+            if tid >= num_chunks {
                 return;
             }
-            let Some((oob_range, base_row, scores_chunk)) =
-                slots[tid].lock().unwrap_or_else(|e| e.into_inner()).take()
-            else {
-                return;
-            };
-            for &rid in &oob_indices[oob_range] {
-                let r = rid as usize;
-                match eval_quant_tree(quant_nodes, quant_cat_bitsets, dataset, r) {
-                    Ok(delta) => {
-                        scores_chunk[(r - base_row) * k + output_idx] += delta;
-                    }
-                    Err(err) => {
-                        if r < first_err_idx.fetch_min(r, Ordering::Relaxed) {
-                            *first_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+            loop {
+                let cid = next_chunk.fetch_add(1, Ordering::Relaxed);
+                if cid >= num_chunks {
+                    break;
+                }
+                let Some((oob_range, base_row, scores_chunk)) =
+                    slots[cid].lock().unwrap_or_else(|e| e.into_inner()).take()
+                else {
+                    continue;
+                };
+                for &rid in &oob_indices[oob_range] {
+                    let r = rid as usize;
+                    match eval_quant_tree(quant_nodes, quant_cat_bitsets, dataset, r) {
+                        Ok(delta) => {
+                            scores_chunk[(r - base_row) * k + output_idx] += delta;
                         }
-                        return;
+                        Err(err) => {
+                            if r < first_err_idx.fetch_min(r, Ordering::Relaxed) {
+                                *first_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                            }
+                            return;
+                        }
                     }
                 }
             }
@@ -6476,11 +7093,12 @@ impl GbdtWorkspace {
             return Ok(());
         }
 
-        let parts = pool
+        let num_chunks = pool
             .num_threads()
+            .saturating_mul(4)
             .min(n_val / (PARALLEL_OOB_MIN_ROWS / 2).max(1))
             .clamp(1, MAX_PARALLEL_SLOTS);
-        if parts <= 1 {
+        if num_chunks <= 1 {
             for r in 0..n_val {
                 let delta = eval_quant_tree(quant_nodes, quant_cat_bitsets, dataset, r)?;
                 val_scores[r * k + output_idx] += delta;
@@ -6490,13 +7108,13 @@ impl GbdtWorkspace {
 
         let slots: [OobScoreChunkSlot<'_>; MAX_PARALLEL_SLOTS] =
             [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_PARALLEL_SLOTS];
-        let base = n_val / parts;
-        let rem = n_val % parts;
+        let base = n_val / num_chunks;
+        let rem = n_val % num_chunks;
         let mut rest_scores: &mut [f64] = val_scores;
         let mut row_start = 0usize;
 
-        for (tid, slot) in slots.iter().take(parts).enumerate() {
-            let len = base + usize::from(tid < rem);
+        for (cid, slot) in slots.iter().take(num_chunks).enumerate() {
+            let len = base + usize::from(cid < rem);
             let (head, tail) = rest_scores.split_at_mut(len * k);
             *slot.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some((row_start..row_start + len, row_start, head));
@@ -6504,28 +7122,35 @@ impl GbdtWorkspace {
             rest_scores = tail;
         }
 
+        let next_chunk = AtomicUsize::new(0);
         let first_err_idx = AtomicUsize::new(usize::MAX);
         let first_err: Mutex<Option<ArborError>> = Mutex::new(None);
 
         pool.broadcast(|tid, _| {
-            if tid >= parts {
+            if tid >= num_chunks {
                 return;
             }
-            let Some((row_range, base_row, scores_chunk)) =
-                slots[tid].lock().unwrap_or_else(|e| e.into_inner()).take()
-            else {
-                return;
-            };
-            for r in row_range {
-                match eval_quant_tree(quant_nodes, quant_cat_bitsets, dataset, r) {
-                    Ok(delta) => {
-                        scores_chunk[(r - base_row) * k + output_idx] += delta;
-                    }
-                    Err(err) => {
-                        if r < first_err_idx.fetch_min(r, Ordering::Relaxed) {
-                            *first_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+            loop {
+                let cid = next_chunk.fetch_add(1, Ordering::Relaxed);
+                if cid >= num_chunks {
+                    break;
+                }
+                let Some((row_range, base_row, scores_chunk)) =
+                    slots[cid].lock().unwrap_or_else(|e| e.into_inner()).take()
+                else {
+                    continue;
+                };
+                for r in row_range {
+                    match eval_quant_tree(quant_nodes, quant_cat_bitsets, dataset, r) {
+                        Ok(delta) => {
+                            scores_chunk[(r - base_row) * k + output_idx] += delta;
                         }
-                        return;
+                        Err(err) => {
+                            if r < first_err_idx.fetch_min(r, Ordering::Relaxed) {
+                                *first_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                            }
+                            return;
+                        }
                     }
                 }
             }
@@ -6579,11 +7204,12 @@ impl GbdtWorkspace {
             return Ok(());
         }
 
-        let parts = pool
+        let num_chunks = pool
             .num_threads()
+            .saturating_mul(4)
             .min(n_val_rows / (PARALLEL_OOB_MIN_ROWS / 2).max(1))
             .clamp(1, MAX_PARALLEL_SLOTS);
-        if parts <= 1 {
+        if num_chunks <= 1 {
             for r in 0..n_val_rows {
                 let row_bins = &eval_bins[r * n_features..(r + 1) * n_features];
                 let delta = eval_quant_tree_row_bins(quant_nodes, quant_cat_bitsets, row_bins);
@@ -6594,13 +7220,13 @@ impl GbdtWorkspace {
 
         let slots: [OobScoreChunkSlot<'_>; MAX_PARALLEL_SLOTS] =
             [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_PARALLEL_SLOTS];
-        let base = n_val_rows / parts;
-        let rem = n_val_rows % parts;
+        let base = n_val_rows / num_chunks;
+        let rem = n_val_rows % num_chunks;
         let mut rest_scores: &mut [f64] = val_scores;
         let mut row_start = 0usize;
 
-        for (tid, slot) in slots.iter().take(parts).enumerate() {
-            let len = base + usize::from(tid < rem);
+        for (cid, slot) in slots.iter().take(num_chunks).enumerate() {
+            let len = base + usize::from(cid < rem);
             let (head, tail) = rest_scores.split_at_mut(len * k);
             *slot.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some((row_start..row_start + len, row_start, head));
@@ -6608,19 +7234,26 @@ impl GbdtWorkspace {
             rest_scores = tail;
         }
 
+        let next_chunk = AtomicUsize::new(0);
         pool.broadcast(|tid, _| {
-            if tid >= parts {
+            if tid >= num_chunks {
                 return;
             }
-            let Some((row_range, base_row, scores_chunk)) =
-                slots[tid].lock().unwrap_or_else(|e| e.into_inner()).take()
-            else {
-                return;
-            };
-            for r in row_range {
-                let row_bins = &eval_bins[r * n_features..(r + 1) * n_features];
-                let delta = eval_quant_tree_row_bins(quant_nodes, quant_cat_bitsets, row_bins);
-                scores_chunk[(r - base_row) * k + output_idx] += delta;
+            loop {
+                let cid = next_chunk.fetch_add(1, Ordering::Relaxed);
+                if cid >= num_chunks {
+                    break;
+                }
+                let Some((row_range, base_row, scores_chunk)) =
+                    slots[cid].lock().unwrap_or_else(|e| e.into_inner()).take()
+                else {
+                    continue;
+                };
+                for r in row_range {
+                    let row_bins = &eval_bins[r * n_features..(r + 1) * n_features];
+                    let delta = eval_quant_tree_row_bins(quant_nodes, quant_cat_bitsets, row_bins);
+                    scores_chunk[(r - base_row) * k + output_idx] += delta;
+                }
             }
         });
 
@@ -9898,6 +10531,131 @@ mod tests {
         assert_eq!(
             est_det.histogram_pool_bytes - est_nondet.histogram_pool_bytes,
             4 * bin_elem_bytes * 320
+        );
+    }
+
+    #[test]
+    fn fused_subtract_dual_split_matches_recompute_and_1t_eq_4t_with_cat_colsample_interactions() {
+        let n_rows = 480usize;
+        let n_cols = 12usize;
+        let mut x = vec![0.0_f32; n_rows * n_cols];
+        let mut y = vec![0.0_f32; n_rows];
+        let mut w = vec![1.0_f64; n_rows];
+        let mut rng = Xoshiro256PlusPlus::from_seed(0xF05E_D5B1_7777);
+
+        let feature_kinds: Vec<FeatureKind> = (0..n_cols)
+            .map(|c| {
+                if c % 3 == 0 {
+                    FeatureKind::Categorical { cardinality: 8 }
+                } else {
+                    FeatureKind::Numerical
+                }
+            })
+            .collect();
+
+        for r in 0..n_rows {
+            let mut target = 0.0_f64;
+            for (c, kind) in feature_kinds.iter().enumerate() {
+                let val = match kind {
+                    FeatureKind::Categorical { cardinality } => {
+                        let cat = (rng.next_u64() % u64::from(*cardinality)) as u32;
+                        if cat % 2 == 1 {
+                            target += 1.2 * ((c as f64) * 0.1 + 1.0);
+                        }
+                        cat as f32
+                    }
+                    FeatureKind::Numerical => {
+                        let v = (rng.next_f64() - 0.5) * 4.0;
+                        target += v * if c % 2 == 0 { 0.8 } else { -0.6 };
+                        v as f32
+                    }
+                };
+                x[r * n_cols + c] = val;
+            }
+            y[r] = target as f32;
+            // Inject extreme sample weight outliers to trigger `NeedsRecompute` inside fused epoch.
+            if r == 7 || r == 113 {
+                w[r] = 1e12;
+            }
+        }
+
+        let pool1 = ThreadPool::new(1).unwrap();
+        let pool4 = ThreadPool::new(4).unwrap();
+        let det = DeterminismConfig {
+            seed: 4242,
+            deterministic: true,
+            deterministic_row_block_size: 64,
+        };
+        let binning = BinningConfig::default();
+        let view = RowMajorView::try_new(&x, n_rows, n_cols).unwrap();
+        let (ds, mappers) =
+            QuantizedDataset::from_row_major_f32(view, &feature_kinds, &binning, &det, &pool4)
+                .unwrap();
+
+        let make_cfg = |threads: usize| {
+            let mut cfg = BoostingConfig::l2()
+                .with_n_estimators(10)
+                .with_learning_rate(0.15)
+                .with_leaf_wise(16, Some(6))
+                .with_min_child_samples(4)
+                .with_reg_lambda(1.0)
+                .with_threads(threads)
+                .with_parallel_mode(ParallelMode::ForceColWise)
+                .with_deterministic(true)
+                .with_seed(4242);
+            cfg.colsample_bytree = 0.85;
+            cfg.colsample_bynode = 0.75;
+            cfg.subsample = 0.85;
+            cfg.determinism.deterministic_row_block_size = 64;
+            cfg.interaction_constraints =
+                Some(vec![vec![0, 1, 2, 3, 4, 5], vec![6, 7, 8, 9, 10, 11]]);
+            cfg
+        };
+
+        let targets = TrainingTargets::new(&y).with_weights_f64(&w);
+
+        let build_trees = |threads: usize, max_sub_depth: u8, pool: &ThreadPool| {
+            let cfg = make_cfg(threads);
+            let mut ws = GbdtWorkspace::try_new(&cfg, &ds, &mappers, pool).unwrap();
+            ws.set_max_sub_depth(max_sub_depth);
+            ws.init_scores_from_targets(&targets, None, pool).unwrap();
+            let mut buf = ws.allocate_tree_buffer();
+            let mut trees = Vec::with_capacity(cfg.n_estimators as usize);
+            for iter in 0..cfg.n_estimators as usize {
+                let tree = ws
+                    .build_next_tree(iter, 0, &ds, &mappers, &targets, pool, &mut buf)
+                    .unwrap();
+                trees.push(tree);
+            }
+            (trees, ws.scores().to_vec())
+        };
+
+        let (trees_1t_sub, scores_1t_sub) = build_trees(1, 8, &pool1);
+        let (trees_4t_sub, scores_4t_sub) = build_trees(4, 8, &pool4);
+        let (trees_4t_recomp, scores_4t_recomp) = build_trees(4, 0, &pool4);
+
+        // 0-ULP 1T == 4T identity across fused subtraction + categorical + colsample_bynode + interactions.
+        assert_eq!(trees_1t_sub, trees_4t_sub);
+        for (i, (&a, &b)) in scores_1t_sub.iter().zip(&scores_4t_sub).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "1T vs 4T score mismatch at row {i}: {a} vs {b}"
+            );
+        }
+
+        // Numerical parity between fused guarded subtraction (`max_sub_depth=8`) and exact recompute (`0`)
+        // even under `1e12` outlier weights!
+        let max_score_diff = scores_4t_sub
+            .iter()
+            .zip(&scores_4t_recomp)
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_score_diff < 1e-9,
+            "fused subtraction vs exact recompute diverged by {max_score_diff} (trees_sub={}, trees_recomp={})",
+            trees_4t_sub.len(),
+            trees_4t_recomp.len()
         );
     }
 }

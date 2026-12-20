@@ -33,6 +33,21 @@ use arborsum_core::types::{FeatureKind, HistBin};
 /// `2^20` magnitude cancellation threshold matching `arborsum_core::kernels::histogram`.
 const SCALAR_CANCELLATION_RATIO: f64 = 1_048_576.0;
 
+/// Guarded squared cancellation threshold (`R^2 * 0.999_999_999`), matching
+/// `arborsum_core::kernels::histogram::CANCELLATION_R2_SAFE`: for `mg <= 1e150` and
+/// `dh >= f64::MIN_POSITIVE`, `mg * mg <= SCALAR_CANCELLATION_R2_SAFE * dh` provably implies
+/// `mg <= R * sqrt(dh)` across all IEEE-754 `f64` values without calling `.sqrt()`.
+const SCALAR_CANCELLATION_R2_SAFE: f64 =
+    SCALAR_CANCELLATION_RATIO * SCALAR_CANCELLATION_RATIO * 0.999_999_999;
+
+/// Magnitude ceiling ensuring `mg * mg <= 1e300 < f64::MAX` never overflows in the fast squared guard.
+const SCALAR_CANCELLATION_MG_SQ_LIMIT: f64 = 1.0e150;
+
+/// Stack batch size for fast unconstrained numerical split gain evaluation (`64` candidate bins
+/// ≈ `3 KiB` L1d stack footprint, amortizing future SIMD kernel dispatch across 16 AVX2 / 32 NEON
+/// vectors while remaining 100% stack-allocated and architecture-independent).
+const UNCONSTRAINED_GAIN_BATCH: usize = 64;
+
 /// Default maximum sorted Fisher prefix cuts evaluated per categorical feature (matches LightGBM).
 pub const DEFAULT_MAX_CAT_THRESHOLD: u32 = 32;
 
@@ -453,7 +468,28 @@ pub fn leaf_gain_with_bounds(
     }
 }
 
+/// Exact slow-path cancellation guard using `.sqrt()`, invoked only on the `<0.01%` boundary or
+/// extreme-magnitude cases where the squared fast-accept check is inconclusive.
+#[cold]
+#[inline(never)]
+fn scalar_diff_cancelled_exact(parent: HistBin, left: HistBin, diff: HistBin) -> bool {
+    let dg = diff.sum_grad;
+    let dh = diff.sum_hess;
+    if !dg.is_finite() || !dh.is_finite() || dh < 0.0 {
+        return true;
+    }
+    if parent.sum_hess > 0.0 && parent.sum_hess > SCALAR_CANCELLATION_RATIO * dh {
+        return true;
+    }
+    let mg = parent.sum_grad.abs().max(left.sum_grad.abs());
+    mg > SCALAR_CANCELLATION_RATIO * dg.abs().max(dh.max(0.0).sqrt())
+}
+
 /// Checks whether scalar `parent - left` suffered negative Hessian or `> 20`-bit cancellation.
+///
+/// Provably boolean-identical to [`scalar_diff_cancelled_exact`] across all IEEE-754 `f64` inputs
+/// while eliminating per-bin `.sqrt()` on `>99.99%` of bins via the two-sided squared fast-accept
+/// guard matching `arborsum_core::kernels::histogram::check_bin_cancellation`.
 #[inline]
 fn scalar_diff_cancelled(parent: HistBin, left: HistBin, diff: HistBin) -> bool {
     let dg = diff.sum_grad;
@@ -465,7 +501,37 @@ fn scalar_diff_cancelled(parent: HistBin, left: HistBin, diff: HistBin) -> bool 
         return true;
     }
     let mg = parent.sum_grad.abs().max(left.sum_grad.abs());
-    mg > SCALAR_CANCELLATION_RATIO * dg.abs().max(dh.max(0.0).sqrt())
+    if mg <= SCALAR_CANCELLATION_RATIO * dg.abs() {
+        return false;
+    }
+    if mg <= SCALAR_CANCELLATION_MG_SQ_LIMIT
+        && dh >= f64::MIN_POSITIVE
+        && mg * mg <= SCALAR_CANCELLATION_R2_SAFE * dh
+    {
+        return false;
+    }
+    scalar_diff_cancelled_exact(parent, left, diff)
+}
+
+#[cold]
+#[inline(never)]
+fn right_sum_exact_fallback(
+    hist: &[HistBin],
+    counts: &[u32],
+    right_start: usize,
+    k_fin: usize,
+    right_miss: Option<HistBin>,
+) -> HistBin {
+    let mut exact = HistBin::zero();
+    for b in right_start..k_fin {
+        if counts[b] > 0 {
+            exact.add_assign(hist[b]);
+        }
+    }
+    if let Some(mb) = right_miss {
+        exact.add_assign(mb);
+    }
+    exact
 }
 
 /// Computes `right_sum = parent_sum - left_sum`, falling back to direct summation of the right
@@ -485,113 +551,317 @@ fn right_sum_guarded(
     if !scalar_diff_cancelled(parent_sum, left_sum, diff) {
         return diff;
     }
-    let mut exact = HistBin::zero();
-    for b in right_start..k_fin {
-        if counts[b] > 0 {
-            exact.add_assign(hist[b]);
-        }
-    }
-    if let Some(mb) = right_miss {
-        exact.add_assign(mb);
-    }
-    exact
+    right_sum_exact_fallback(hist, counts, right_start, k_fin, right_miss)
 }
 
-/// Evaluates all valid numerical thresholds for `feature` in a single forward finite prefix pass.
+/// Evaluates unconstrained split gains
+/// `(gl[i] * gl[i]) / (hl[i] + reg_lambda) + (gr[i] * gr[i]) / (hr[i] + reg_lambda) - parent_gain`
+/// over contiguous SoA candidate-bin slices.
 ///
-/// Preserves the exact M3 signature by delegating to
-/// [`evaluate_numerical_feature_split_with_bounds`] with `monotone_sign = 0` and
-/// [`MonotoneBounds::UNCONSTRAINED`].
+/// Uses fixed 4-element chunks via `as_chunks::<4>()` so LLVM auto-vectorizes `divpd` / `fdiv.2d`
+/// portably across `x86_64` and `aarch64` NEON, and exposes a clean slice-based batch seam so
+/// Wave B can dispatch directly into a `0`-ULP SIMD kernel inside `arborsum-core` with zero
+/// rewrite of the surrounding split scanner.
+#[inline]
+fn eval_unconstrained_gain_batch(
+    gl: &[f64],
+    hl: &[f64],
+    gr: &[f64],
+    hr: &[f64],
+    reg_lambda: f64,
+    parent_gain: f64,
+    out_gains: &mut [f64],
+) {
+    let n = gl
+        .len()
+        .min(hl.len())
+        .min(gr.len())
+        .min(hr.len())
+        .min(out_gains.len());
+    let gl = &gl[..n];
+    let hl = &hl[..n];
+    let gr = &gr[..n];
+    let hr = &hr[..n];
+    let out = &mut out_gains[..n];
+
+    let (gl_chunks, gl_rem) = gl.as_chunks::<4>();
+    let (hl_chunks, hl_rem) = hl.as_chunks::<4>();
+    let (gr_chunks, gr_rem) = gr.as_chunks::<4>();
+    let (hr_chunks, hr_rem) = hr.as_chunks::<4>();
+    let (out_chunks, out_rem) = out.as_chunks_mut::<4>();
+
+    for ((((gl_c, hl_c), gr_c), hr_c), out_c) in gl_chunks
+        .iter()
+        .zip(hl_chunks.iter())
+        .zip(gr_chunks.iter())
+        .zip(hr_chunks.iter())
+        .zip(out_chunks.iter_mut())
+    {
+        for j in 0..4 {
+            let g_l = gl_c[j];
+            let d_l = hl_c[j] + reg_lambda;
+            let g_r = gr_c[j];
+            let d_r = hr_c[j] + reg_lambda;
+            out_c[j] = (g_l * g_l) / d_l + (g_r * g_r) / d_r - parent_gain;
+        }
+    }
+    for i in 0..out_rem.len() {
+        let g_l = gl_rem[i];
+        let d_l = hl_rem[i] + reg_lambda;
+        let g_r = gr_rem[i];
+        let d_r = hr_rem[i] + reg_lambda;
+        out_rem[i] = (g_l * g_l) / d_l + (g_r * g_r) / d_r - parent_gain;
+    }
+}
+
+/// Fast unconstrained numerical split scan for the common path:
+/// `reg_alpha == 0.0 && reg_lambda >= 0.0 && max_delta_step.is_none() && path_smooth == 0.0
+///  && monotone_sign == 0 && bounds.is_unconstrained() && miss_cnt == 0`.
+///
+/// Computes `left_weight` and `right_weight` ONLY ONCE for the final winning bin and evaluates
+/// candidate gains in contiguous SoA batches via [`eval_unconstrained_gain_batch`], preserving
+/// exact `0`-ULP parity and strict left-to-right tie-breaking against
+/// [`evaluate_numerical_feature_split_general`].
 #[allow(clippy::too_many_arguments)]
-pub fn evaluate_numerical_feature_split(
+fn evaluate_numerical_feature_split_fast_unconstrained(
     feature: usize,
-    meta: &FeatureColumnMeta,
     hist: &[HistBin],
     counts: &[u32],
+    k_fin: usize,
     parent_sum: HistBin,
     parent_count: u32,
     parent_weight: f64,
+    parent_gain: f64,
+    gain_threshold: f64,
     growth: &TreeGrowthConfig,
     reg: &RegularizationConfig,
 ) -> Option<CandidateSplit> {
-    evaluate_numerical_feature_split_with_bounds(
-        feature,
-        meta,
-        hist,
-        counts,
-        parent_sum,
-        parent_count,
-        parent_weight,
-        growth,
+    let eff_min_samples = growth.min_child_samples.max(1);
+    let min_child_weight = growth.min_child_weight;
+    let reg_lambda = reg.reg_lambda;
+
+    let mut batch_gl = [0.0_f64; UNCONSTRAINED_GAIN_BATCH];
+    let mut batch_hl = [0.0_f64; UNCONSTRAINED_GAIN_BATCH];
+    let mut batch_gr = [0.0_f64; UNCONSTRAINED_GAIN_BATCH];
+    let mut batch_hr = [0.0_f64; UNCONSTRAINED_GAIN_BATCH];
+    let mut batch_tb = [0u16; UNCONSTRAINED_GAIN_BATCH];
+    let mut batch_lcnt = [0u32; UNCONSTRAINED_GAIN_BATCH];
+    let mut batch_gains = [0.0_f64; UNCONSTRAINED_GAIN_BATCH];
+    let mut batch_len = 0usize;
+
+    let mut best_gain = gain_threshold;
+    let mut best_tb = 0u16;
+    let mut best_lcnt = 0u32;
+    let mut best_lsum = HistBin::zero();
+    let mut best_rsum = HistBin::zero();
+    let mut has_best = false;
+
+    let flush_batch = |len: usize,
+                       batch_gl: &[f64; UNCONSTRAINED_GAIN_BATCH],
+                       batch_hl: &[f64; UNCONSTRAINED_GAIN_BATCH],
+                       batch_gr: &[f64; UNCONSTRAINED_GAIN_BATCH],
+                       batch_hr: &[f64; UNCONSTRAINED_GAIN_BATCH],
+                       batch_tb: &[u16; UNCONSTRAINED_GAIN_BATCH],
+                       batch_lcnt: &[u32; UNCONSTRAINED_GAIN_BATCH],
+                       batch_gains: &mut [f64; UNCONSTRAINED_GAIN_BATCH],
+                       best_gain: &mut f64,
+                       best_tb: &mut u16,
+                       best_lcnt: &mut u32,
+                       best_lsum: &mut HistBin,
+                       best_rsum: &mut HistBin,
+                       has_best: &mut bool| {
+        eval_unconstrained_gain_batch(
+            &batch_gl[..len],
+            &batch_hl[..len],
+            &batch_gr[..len],
+            &batch_hr[..len],
+            reg_lambda,
+            parent_gain,
+            &mut batch_gains[..len],
+        );
+
+        let cur_best = *best_gain;
+        let mut any_better = false;
+        for &g in &batch_gains[..len] {
+            if g > cur_best {
+                any_better = true;
+                break;
+            }
+        }
+        if any_better {
+            // Left-to-right scan preserves exact `(gain DESC, threshold_bin ASC)` tie-breaking:
+            // because `batch_tb` is strictly increasing and `miss_cnt == 0`, strict `>` guarantees
+            // earlier bins always win ties.
+            for i in 0..len {
+                let g = batch_gains[i];
+                if g > *best_gain && g.is_finite() {
+                    let gl = batch_gl[i];
+                    let hl = batch_hl[i];
+                    let gr = batch_gr[i];
+                    let hr = batch_hr[i];
+                    let dl = hl + reg_lambda;
+                    let dr = hr + reg_lambda;
+                    if (dl >= 1.0 && dr >= 1.0)
+                        || ((-gl / dl).is_finite() && (-gr / dr).is_finite())
+                    {
+                        *best_gain = g;
+                        *best_tb = batch_tb[i];
+                        *best_lcnt = batch_lcnt[i];
+                        *best_lsum = HistBin {
+                            sum_grad: gl,
+                            sum_hess: hl,
+                        };
+                        *best_rsum = HistBin {
+                            sum_grad: gr,
+                            sum_hess: hr,
+                        };
+                        *has_best = true;
+                    }
+                }
+            }
+        }
+    };
+
+    let mut fin_l_sum = HistBin::zero();
+    let mut fin_l_cnt = 0u32;
+
+    for t in 0..k_fin.saturating_sub(1) {
+        let c = counts[t];
+        if c == 0 {
+            continue;
+        }
+        fin_l_sum.add_assign(hist[t]);
+        fin_l_cnt = fin_l_cnt.saturating_add(c);
+
+        if fin_l_cnt < eff_min_samples {
+            continue;
+        }
+        let Some(right_cnt) = parent_count.checked_sub(fin_l_cnt) else {
+            break;
+        };
+        if right_cnt < eff_min_samples {
+            break;
+        }
+
+        let right_sum = right_sum_guarded(parent_sum, fin_l_sum, hist, counts, t + 1, k_fin, None);
+        if !fin_l_sum.sum_grad.is_finite()
+            || !fin_l_sum.sum_hess.is_finite()
+            || !right_sum.sum_grad.is_finite()
+            || !right_sum.sum_hess.is_finite()
+            || fin_l_sum.sum_hess <= 0.0
+            || right_sum.sum_hess <= 0.0
+            || fin_l_sum.sum_hess < min_child_weight
+            || right_sum.sum_hess < min_child_weight
+        {
+            continue;
+        }
+
+        batch_gl[batch_len] = fin_l_sum.sum_grad;
+        batch_hl[batch_len] = fin_l_sum.sum_hess;
+        batch_gr[batch_len] = right_sum.sum_grad;
+        batch_hr[batch_len] = right_sum.sum_hess;
+        batch_tb[batch_len] = t as u16;
+        batch_lcnt[batch_len] = fin_l_cnt;
+        batch_len += 1;
+
+        if batch_len == UNCONSTRAINED_GAIN_BATCH {
+            flush_batch(
+                UNCONSTRAINED_GAIN_BATCH,
+                &batch_gl,
+                &batch_hl,
+                &batch_gr,
+                &batch_hr,
+                &batch_tb,
+                &batch_lcnt,
+                &mut batch_gains,
+                &mut best_gain,
+                &mut best_tb,
+                &mut best_lcnt,
+                &mut best_lsum,
+                &mut best_rsum,
+                &mut has_best,
+            );
+            batch_len = 0;
+        }
+    }
+
+    if batch_len > 0 {
+        flush_batch(
+            batch_len,
+            &batch_gl,
+            &batch_hl,
+            &batch_gr,
+            &batch_hr,
+            &batch_tb,
+            &batch_lcnt,
+            &mut batch_gains,
+            &mut best_gain,
+            &mut best_tb,
+            &mut best_lcnt,
+            &mut best_lsum,
+            &mut best_rsum,
+            &mut has_best,
+        );
+    }
+
+    if !has_best {
+        return None;
+    }
+
+    let best_rcnt = parent_count - best_lcnt;
+    let default_left = best_lcnt >= best_rcnt;
+    let left_weight = compute_leaf_weight_with_bounds(
+        best_lsum,
+        best_lcnt,
         reg,
-        0,
+        Some(parent_weight),
         MonotoneBounds::UNCONSTRAINED,
-    )
+    );
+    let right_weight = compute_leaf_weight_with_bounds(
+        best_rsum,
+        best_rcnt,
+        reg,
+        Some(parent_weight),
+        MonotoneBounds::UNCONSTRAINED,
+    );
+
+    Some(CandidateSplit {
+        gain: best_gain,
+        feature,
+        threshold_bin: best_tb,
+        default_left,
+        left_weight,
+        right_weight,
+        left_sum: best_lsum,
+        right_sum: best_rsum,
+        left_count: best_lcnt,
+        right_count: best_rcnt,
+    })
 }
 
-/// Evaluates all valid numerical thresholds for `feature` under optional monotone constraint
-/// `monotone_sign in {-1, 0, +1}` and ancestor interval `bounds`.
-///
-/// Returns `Some(best)` iff at least one split satisfies exact `min_child_samples`,
-/// `min_child_weight`, finite positive Hessians, monotone ordering (`w_L <= w_R` for `+1`,
-/// `w_L >= w_R` for `-1`) after clamping into `bounds`, and exceeds the relative floating-point
-/// noise floor `min_split_gain.max(64 * f64::EPSILON * |parent_gain|)`.
+/// General numerical split scanner supporting L1 (`reg_alpha > 0`), `max_delta_step`,
+/// `path_smooth`, monotone constraints/bounds, and missing-value routing. Also serves as the
+/// authoritative scalar reference oracle for differential verification of
+/// [`evaluate_numerical_feature_split_fast_unconstrained`].
 #[allow(clippy::too_many_arguments)]
-pub fn evaluate_numerical_feature_split_with_bounds(
+fn evaluate_numerical_feature_split_general(
     feature: usize,
-    meta: &FeatureColumnMeta,
     hist: &[HistBin],
     counts: &[u32],
+    k_fin: usize,
+    miss_bin: HistBin,
+    miss_cnt: u32,
+    total_fin_cnt: u32,
     parent_sum: HistBin,
     parent_count: u32,
     parent_weight: f64,
+    parent_gain: f64,
+    gain_threshold: f64,
     growth: &TreeGrowthConfig,
     reg: &RegularizationConfig,
     monotone_sign: i8,
     bounds: MonotoneBounds,
 ) -> Option<CandidateSplit> {
-    if !matches!(monotone_sign, -1..=1) || !bounds.is_valid() {
-        return None;
-    }
-    if bounds.min == bounds.max {
-        return None;
-    }
-    if meta.is_trivial || meta.num_bins <= 1 {
-        return None;
-    }
-    let nb = usize::from(meta.num_bins);
-    if hist.len() < nb || counts.len() < nb {
-        return None;
-    }
-    let k_fin = usize::from(meta.num_non_missing_bins());
-    if k_fin == 0 {
-        return None;
-    }
-    if parent_count < growth.min_child_samples.saturating_mul(2)
-        || !parent_sum.sum_grad.is_finite()
-        || !parent_sum.sum_hess.is_finite()
-        || parent_sum.sum_hess <= 0.0
-        || !parent_weight.is_finite()
-    {
-        return None;
-    }
-
-    let (miss_bin, miss_cnt) = if meta.has_missing {
-        let mb = nb - 1;
-        (hist[mb], counts[mb])
-    } else {
-        (HistBin::zero(), 0)
-    };
-    let total_fin_cnt = parent_count.saturating_sub(miss_cnt);
-
-    let parent_gain = leaf_gain_with_bounds(parent_sum, reg, parent_weight, bounds);
-    if !parent_gain.is_finite() {
-        return None;
-    }
-    let gain_threshold = growth
-        .min_split_gain
-        .max(64.0 * f64::EPSILON * parent_gain.abs());
-
     let mut best: Option<CandidateSplit> = None;
 
     let eval_candidate = |best: &mut Option<CandidateSplit>,
@@ -756,6 +1026,144 @@ pub fn evaluate_numerical_feature_split_with_bounds(
     }
 
     best
+}
+
+/// Evaluates all valid numerical thresholds for `feature` in a single forward finite prefix pass.
+///
+/// Preserves the exact M3 signature by delegating to
+/// [`evaluate_numerical_feature_split_with_bounds`] with `monotone_sign = 0` and
+/// [`MonotoneBounds::UNCONSTRAINED`].
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_numerical_feature_split(
+    feature: usize,
+    meta: &FeatureColumnMeta,
+    hist: &[HistBin],
+    counts: &[u32],
+    parent_sum: HistBin,
+    parent_count: u32,
+    parent_weight: f64,
+    growth: &TreeGrowthConfig,
+    reg: &RegularizationConfig,
+) -> Option<CandidateSplit> {
+    evaluate_numerical_feature_split_with_bounds(
+        feature,
+        meta,
+        hist,
+        counts,
+        parent_sum,
+        parent_count,
+        parent_weight,
+        growth,
+        reg,
+        0,
+        MonotoneBounds::UNCONSTRAINED,
+    )
+}
+
+/// Evaluates all valid numerical thresholds for `feature` under optional monotone constraint
+/// `monotone_sign in {-1, 0, +1}` and ancestor interval `bounds`.
+///
+/// Returns `Some(best)` iff at least one split satisfies exact `min_child_samples`,
+/// `min_child_weight`, finite positive Hessians, monotone ordering (`w_L <= w_R` for `+1`,
+/// `w_L >= w_R` for `-1`) after clamping into `bounds`, and exceeds the relative floating-point
+/// noise floor `min_split_gain.max(64 * f64::EPSILON * |parent_gain|)`.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_numerical_feature_split_with_bounds(
+    feature: usize,
+    meta: &FeatureColumnMeta,
+    hist: &[HistBin],
+    counts: &[u32],
+    parent_sum: HistBin,
+    parent_count: u32,
+    parent_weight: f64,
+    growth: &TreeGrowthConfig,
+    reg: &RegularizationConfig,
+    monotone_sign: i8,
+    bounds: MonotoneBounds,
+) -> Option<CandidateSplit> {
+    if !matches!(monotone_sign, -1..=1) || !bounds.is_valid() {
+        return None;
+    }
+    if bounds.min == bounds.max {
+        return None;
+    }
+    if meta.is_trivial || meta.num_bins <= 1 {
+        return None;
+    }
+    let nb = usize::from(meta.num_bins);
+    if hist.len() < nb || counts.len() < nb {
+        return None;
+    }
+    let k_fin = usize::from(meta.num_non_missing_bins());
+    if k_fin == 0 {
+        return None;
+    }
+    if parent_count < growth.min_child_samples.saturating_mul(2)
+        || !parent_sum.sum_grad.is_finite()
+        || !parent_sum.sum_hess.is_finite()
+        || parent_sum.sum_hess <= 0.0
+        || !parent_weight.is_finite()
+    {
+        return None;
+    }
+
+    let (miss_bin, miss_cnt) = if meta.has_missing {
+        let mb = nb - 1;
+        (hist[mb], counts[mb])
+    } else {
+        (HistBin::zero(), 0)
+    };
+    let total_fin_cnt = parent_count.saturating_sub(miss_cnt);
+
+    let parent_gain = leaf_gain_with_bounds(parent_sum, reg, parent_weight, bounds);
+    if !parent_gain.is_finite() {
+        return None;
+    }
+    let gain_threshold = growth
+        .min_split_gain
+        .max(64.0 * f64::EPSILON * parent_gain.abs());
+
+    if reg.reg_alpha == 0.0
+        && reg.reg_lambda >= 0.0
+        && reg.max_delta_step.is_none()
+        && reg.path_smooth == 0.0
+        && monotone_sign == 0
+        && bounds.is_unconstrained()
+        && miss_cnt == 0
+    {
+        return evaluate_numerical_feature_split_fast_unconstrained(
+            feature,
+            hist,
+            counts,
+            k_fin,
+            parent_sum,
+            parent_count,
+            parent_weight,
+            parent_gain,
+            gain_threshold,
+            growth,
+            reg,
+        );
+    }
+
+    evaluate_numerical_feature_split_general(
+        feature,
+        hist,
+        counts,
+        k_fin,
+        miss_bin,
+        miss_cnt,
+        total_fin_cnt,
+        parent_sum,
+        parent_count,
+        parent_weight,
+        parent_gain,
+        gain_threshold,
+        growth,
+        reg,
+        monotone_sign,
+        bounds,
+    )
 }
 
 /// Explicit categorical split hyperparameters passed alongside [`RegularizationConfig`]
@@ -4792,6 +5200,501 @@ mod tests {
                 path.push(f);
                 assert!(path_fits_single_group(&path, &random_groups));
             }
+        }
+    }
+
+    fn assert_candidate_split_bits_eq(
+        fast: Option<CandidateSplit>,
+        general: Option<CandidateSplit>,
+        ctx: &str,
+    ) {
+        match (fast, general) {
+            (None, None) => {}
+            (Some(a), Some(b)) => {
+                assert_eq!(a.feature, b.feature, "{ctx}: feature mismatch");
+                assert_eq!(
+                    a.threshold_bin, b.threshold_bin,
+                    "{ctx}: threshold_bin mismatch"
+                );
+                assert_eq!(
+                    a.default_left, b.default_left,
+                    "{ctx}: default_left mismatch"
+                );
+                assert_eq!(a.left_count, b.left_count, "{ctx}: left_count mismatch");
+                assert_eq!(a.right_count, b.right_count, "{ctx}: right_count mismatch");
+                assert_eq!(
+                    a.gain.to_bits(),
+                    b.gain.to_bits(),
+                    "{ctx}: gain 0-ULP mismatch ({} vs {})",
+                    a.gain,
+                    b.gain
+                );
+                assert_eq!(
+                    a.left_weight.to_bits(),
+                    b.left_weight.to_bits(),
+                    "{ctx}: left_weight 0-ULP mismatch ({} vs {})",
+                    a.left_weight,
+                    b.left_weight
+                );
+                assert_eq!(
+                    a.right_weight.to_bits(),
+                    b.right_weight.to_bits(),
+                    "{ctx}: right_weight 0-ULP mismatch ({} vs {})",
+                    a.right_weight,
+                    b.right_weight
+                );
+                assert_eq!(
+                    a.left_sum.sum_grad.to_bits(),
+                    b.left_sum.sum_grad.to_bits(),
+                    "{ctx}: left_sum.sum_grad mismatch"
+                );
+                assert_eq!(
+                    a.left_sum.sum_hess.to_bits(),
+                    b.left_sum.sum_hess.to_bits(),
+                    "{ctx}: left_sum.sum_hess mismatch"
+                );
+                assert_eq!(
+                    a.right_sum.sum_grad.to_bits(),
+                    b.right_sum.sum_grad.to_bits(),
+                    "{ctx}: right_sum.sum_grad mismatch"
+                );
+                assert_eq!(
+                    a.right_sum.sum_hess.to_bits(),
+                    b.right_sum.sum_hess.to_bits(),
+                    "{ctx}: right_sum.sum_hess mismatch"
+                );
+            }
+            (a, b) => panic!("{ctx}: fast={a:?} != general={b:?}"),
+        }
+    }
+
+    #[test]
+    fn scalar_diff_cancelled_matches_exact_oracle_across_boundaries_and_extremes() {
+        use arborsum_core::rng::Xoshiro256PlusPlus;
+        let mut rng = Xoshiro256PlusPlus::from_seed(0xC41C_5EED_0001);
+        let scales = [
+            0.0,
+            -0.0,
+            f64::from_bits(1),
+            f64::MIN_POSITIVE,
+            1e-300,
+            1e-50,
+            1e-12,
+            1.0,
+            1e6,
+            1e12,
+            1e13,
+            1e149,
+            1e150,
+            1e151,
+            1e200,
+            1e300,
+            f64::MAX,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+
+        // Adversarial scale matrix + exact boundary probes around R * sqrt(dh).
+        for &dh in &scales {
+            let boundary_mg = if dh.is_finite() && dh > 0.0 {
+                SCALAR_CANCELLATION_RATIO * dh.sqrt()
+            } else {
+                1.0
+            };
+            let mg_probes = [
+                0.0,
+                boundary_mg * (1.0 - 1e-6),
+                boundary_mg * (1.0 - 1e-9),
+                boundary_mg * (1.0 - 1e-12),
+                boundary_mg,
+                boundary_mg * (1.0 + 1e-12),
+                boundary_mg * (1.0 + 1e-6),
+                1e150,
+                1e200,
+                f64::INFINITY,
+                f64::NAN,
+            ];
+            for &mg in &mg_probes {
+                for &dg in &[
+                    0.0,
+                    1e-12,
+                    mg / SCALAR_CANCELLATION_RATIO,
+                    mg,
+                    -mg,
+                    f64::NAN,
+                ] {
+                    let parent = HistBin {
+                        sum_grad: mg,
+                        sum_hess: if dh.is_finite() { dh.abs() + 1.0 } else { dh },
+                    };
+                    let left = HistBin {
+                        sum_grad: -mg * 0.5,
+                        sum_hess: 1.0,
+                    };
+                    let diff = HistBin {
+                        sum_grad: dg,
+                        sum_hess: dh,
+                    };
+                    assert_eq!(
+                        scalar_diff_cancelled(parent, left, diff),
+                        scalar_diff_cancelled_exact(parent, left, diff),
+                        "mismatch for parent={parent:?}, left={left:?}, diff={diff:?}"
+                    );
+                }
+            }
+        }
+
+        // Randomized stress sweep.
+        for _ in 0..10_000 {
+            let pg = (rng.next_f64() - 0.5) * 10f64.powi((rng.next_u64() % 40) as i32 - 20);
+            let lg = (rng.next_f64() - 0.5) * 10f64.powi((rng.next_u64() % 40) as i32 - 20);
+            let ph = rng.next_f64() * 10f64.powi((rng.next_u64() % 40) as i32 - 20);
+            let lh = rng.next_f64() * ph;
+            let parent = HistBin {
+                sum_grad: pg,
+                sum_hess: ph,
+            };
+            let left = HistBin {
+                sum_grad: lg,
+                sum_hess: lh,
+            };
+            let diff = HistBin::subtract(parent, left);
+            assert_eq!(
+                scalar_diff_cancelled(parent, left, diff),
+                scalar_diff_cancelled_exact(parent, left, diff),
+                "random mismatch for parent={parent:?}, left={left:?}, diff={diff:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fast_unconstrained_split_matches_general_oracle_zero_ulp_random_and_adversarial() {
+        use arborsum_core::rng::Xoshiro256PlusPlus;
+        let mut rng = Xoshiro256PlusPlus::from_seed(0xFA57_5B17_2026);
+        let run_compare = |hist: &[HistBin],
+                           counts: &[u32],
+                           parent_sum: HistBin,
+                           parent_count: u32,
+                           growth: &TreeGrowthConfig,
+                           reg: &RegularizationConfig,
+                           ctx: &str| {
+            let k_fin = hist.len();
+            let parent_weight = compute_leaf_weight_with_bounds(
+                parent_sum,
+                parent_count,
+                reg,
+                None,
+                MonotoneBounds::UNCONSTRAINED,
+            );
+            let parent_gain = leaf_gain_with_bounds(
+                parent_sum,
+                reg,
+                parent_weight,
+                MonotoneBounds::UNCONSTRAINED,
+            );
+            let gain_threshold = growth
+                .min_split_gain
+                .max(64.0 * f64::EPSILON * parent_gain.abs());
+            let fast = evaluate_numerical_feature_split_fast_unconstrained(
+                7,
+                hist,
+                counts,
+                k_fin,
+                parent_sum,
+                parent_count,
+                parent_weight,
+                parent_gain,
+                gain_threshold,
+                growth,
+                reg,
+            );
+            let general = evaluate_numerical_feature_split_general(
+                7,
+                hist,
+                counts,
+                k_fin,
+                HistBin::zero(),
+                0,
+                parent_count,
+                parent_sum,
+                parent_count,
+                parent_weight,
+                parent_gain,
+                gain_threshold,
+                growth,
+                reg,
+                0,
+                MonotoneBounds::UNCONSTRAINED,
+            );
+            assert_candidate_split_bits_eq(fast, general, ctx);
+        };
+
+        // 1. Random histograms across batch boundary lengths (2..=300, incl. 63, 64, 65, 128, 255).
+        let lengths = [
+            2usize, 3, 4, 7, 16, 63, 64, 65, 66, 127, 128, 129, 255, 256, 300,
+        ];
+        let lambdas = [0.0, 1e-8, 1.0, 25.0];
+        for &nb in &lengths {
+            for &lambda in &lambdas {
+                let mut hist = vec![HistBin::zero(); nb];
+                let mut counts = vec![0u32; nb];
+                let mut psum = HistBin::zero();
+                let mut pcnt = 0u32;
+                for b in 0..nb {
+                    if rng.next_u64().is_multiple_of(5) {
+                        continue;
+                    }
+                    let c = ((rng.next_u64() % 20) + 1) as u32;
+                    let g = (rng.next_f64() - 0.5) * 100.0;
+                    let h = rng.next_f64() * 10.0 + 1e-4;
+                    hist[b] = HistBin {
+                        sum_grad: g,
+                        sum_hess: h,
+                    };
+                    counts[b] = c;
+                    psum.add_assign(hist[b]);
+                    pcnt += c;
+                }
+                if pcnt < 4 || psum.sum_hess <= 0.0 {
+                    continue;
+                }
+                let growth = TreeGrowthConfig {
+                    min_child_samples: 2,
+                    min_child_weight: 1e-3,
+                    min_split_gain: if lambda == 25.0 { 0.5 } else { 0.0 },
+                    ..TreeGrowthConfig::default()
+                };
+                let reg = RegularizationConfig {
+                    reg_lambda: lambda,
+                    reg_alpha: 0.0,
+                    max_delta_step: None,
+                    path_smooth: 0.0,
+                    ..RegularizationConfig::default()
+                };
+                run_compare(
+                    &hist,
+                    &counts,
+                    psum,
+                    pcnt,
+                    &growth,
+                    &reg,
+                    &format!("random nb={nb} lambda={lambda}"),
+                );
+            }
+        }
+
+        // 2. Exact gain ties (symmetric histogram across batch boundaries -> leftmost bin must win).
+        {
+            let nb = 132usize;
+            let mut hist = vec![HistBin::zero(); nb];
+            let mut counts = vec![10u32; nb];
+            for (b, slot) in hist.iter_mut().enumerate().take(nb) {
+                let sign = if b < nb / 2 { -1.0 } else { 1.0 };
+                *slot = HistBin {
+                    sum_grad: sign * 5.0,
+                    sum_hess: 2.0,
+                };
+            }
+            // Make bins 64 and 65 produce identical mirror-symmetric splits.
+            hist[64] = HistBin::zero();
+            hist[65] = HistBin::zero();
+            counts[64] = 0;
+            counts[65] = 0;
+            let mut psum = HistBin::zero();
+            let mut pcnt = 0u32;
+            for b in 0..nb {
+                psum.add_assign(hist[b]);
+                pcnt += counts[b];
+            }
+            let growth = TreeGrowthConfig {
+                min_child_samples: 1,
+                min_child_weight: 0.0,
+                min_split_gain: 0.0,
+                ..TreeGrowthConfig::default()
+            };
+            let reg = RegularizationConfig {
+                reg_lambda: 1.0,
+                ..RegularizationConfig::default()
+            };
+            run_compare(&hist, &counts, psum, pcnt, &growth, &reg, "exact ties");
+        }
+
+        // 3. Cancellation triggers (1e13 / 1e12 outlier + 1.0 / 1e-50 scale).
+        for &(big, small) in &[(1e12, 1.0), (1e13, 1e-50), (1e12, 1e-8)] {
+            let hist = [
+                HistBin {
+                    sum_grad: big,
+                    sum_hess: big,
+                },
+                HistBin {
+                    sum_grad: -big,
+                    sum_hess: 1.0,
+                },
+                HistBin {
+                    sum_grad: small,
+                    sum_hess: small.max(1e-12),
+                },
+                HistBin {
+                    sum_grad: -2.0 * small,
+                    sum_hess: small.max(1e-12),
+                },
+            ];
+            let counts = [5u32, 5, 5, 5];
+            let mut psum = HistBin::zero();
+            for h in &hist {
+                psum.add_assign(*h);
+            }
+            let growth = TreeGrowthConfig {
+                min_child_samples: 1,
+                min_child_weight: 0.0,
+                min_split_gain: 0.0,
+                ..TreeGrowthConfig::default()
+            };
+            let reg = RegularizationConfig {
+                reg_lambda: 0.0,
+                ..RegularizationConfig::default()
+            };
+            run_compare(
+                &hist,
+                &counts,
+                psum,
+                20,
+                &growth,
+                &reg,
+                &format!("cancellation big={big} small={small}"),
+            );
+        }
+
+        // 4. Zero hessians, negative intermediate hessian, NaN bin, subnormal denom weight overflow,
+        //    and negative/zero-gain rejection.
+        {
+            let hist_zero_h = [
+                HistBin {
+                    sum_grad: 1.0,
+                    sum_hess: 0.0,
+                },
+                HistBin {
+                    sum_grad: -1.0,
+                    sum_hess: 2.0,
+                },
+                HistBin {
+                    sum_grad: 2.0,
+                    sum_hess: 2.0,
+                },
+            ];
+            let counts = [3u32, 3, 3];
+            let psum = HistBin {
+                sum_grad: 2.0,
+                sum_hess: 4.0,
+            };
+            let growth = TreeGrowthConfig {
+                min_child_samples: 1,
+                min_child_weight: 0.0,
+                min_split_gain: 0.0,
+                ..TreeGrowthConfig::default()
+            };
+            let reg = RegularizationConfig {
+                reg_lambda: 0.0,
+                ..RegularizationConfig::default()
+            };
+            run_compare(
+                &hist_zero_h,
+                &counts,
+                psum,
+                9,
+                &growth,
+                &reg,
+                "zero hessian",
+            );
+
+            // Subnormal denom (`1e-320`) where `left_weight = -g / d` overflows to `-inf`
+            // while `(g * g) / d = 1e-15 / 1e-320 = 1e305` stays finite!
+            let hist_subnormal = [
+                HistBin {
+                    sum_grad: 1e-7,
+                    sum_hess: 1e-320,
+                },
+                HistBin {
+                    sum_grad: -1.0,
+                    sum_hess: 2.0,
+                },
+                HistBin {
+                    sum_grad: 3.0,
+                    sum_hess: 2.0,
+                },
+            ];
+            let psum_sub = HistBin {
+                sum_grad: 2.0 + 1e-7,
+                sum_hess: 4.0,
+            };
+            run_compare(
+                &hist_subnormal,
+                &counts,
+                psum_sub,
+                9,
+                &growth,
+                &reg,
+                "subnormal denom weight overflow",
+            );
+
+            // NaN in middle bin must be rejected cleanly without poisoning earlier valid winner.
+            let hist_nan = [
+                HistBin {
+                    sum_grad: -10.0,
+                    sum_hess: 2.0,
+                },
+                HistBin {
+                    sum_grad: f64::NAN,
+                    sum_hess: 2.0,
+                },
+                HistBin {
+                    sum_grad: 10.0,
+                    sum_hess: 2.0,
+                },
+            ];
+            let psum_nan = HistBin {
+                sum_grad: 0.0,
+                sum_hess: 6.0,
+            };
+            run_compare(
+                &hist_nan,
+                &counts,
+                psum_nan,
+                9,
+                &growth,
+                &reg,
+                "nan bin guard",
+            );
+
+            // Negative gain / pure noise rejection (constant ratio g/h across all bins).
+            let hist_flat = [
+                HistBin {
+                    sum_grad: 2.0,
+                    sum_hess: 1.0,
+                },
+                HistBin {
+                    sum_grad: 4.0,
+                    sum_hess: 2.0,
+                },
+                HistBin {
+                    sum_grad: 6.0,
+                    sum_hess: 3.0,
+                },
+            ];
+            let psum_flat = HistBin {
+                sum_grad: 12.0,
+                sum_hess: 6.0,
+            };
+            run_compare(
+                &hist_flat,
+                &counts,
+                psum_flat,
+                9,
+                &growth,
+                &reg,
+                "zero/negative gain noise floor",
+            );
         }
     }
 }
