@@ -23,8 +23,9 @@ use std::path::Path;
 
 use arborsum_core::binning::{BinMapper, BinMapperKind, BinMappers};
 use arborsum_core::config::{
-    BinningConfig, BoostingConfig, DeterminismConfig, GossConfig, ObjectiveSpec, ParallelMode,
-    ParallelismConfig, RegularizationConfig, TreeGrowthConfig, TreeGrowthPolicy,
+    BinningConfig, BoostingConfig, BoostingType, DartConfig, DeterminismConfig, GossConfig,
+    GradHessPrecision, ObjectiveSpec, ParallelMode, ParallelismConfig, RegularizationConfig,
+    TreeGrowthConfig, TreeGrowthPolicy,
 };
 use arborsum_core::error::{ArborError, Result};
 use arborsum_core::io::{
@@ -36,14 +37,19 @@ use arborsum_core::io::{
 use crate::metrics::TrainingMetric;
 use crate::model::GbdtModel;
 
-/// Section 3 `"GBDT"` binary sub-format version (`1`).
-pub const GBDT_SECTION_VERSION: u16 = 1;
+/// Section 3 `"GBDT"` binary sub-format version (`2`; v1 payloads remain backward-compatible on decode).
+pub const GBDT_SECTION_VERSION: u16 = 2;
+
+const GBDT_SECTION_VERSION_V1: u16 = 1;
 
 /// Format tag emitted in native [`GbdtModel`] RFC-8259 JSON root objects.
 pub const GBDT_MODEL_JSON_FORMAT: &str = "arborsum.gbdt_model.v1";
 
-/// Format version emitted in native [`GbdtModel`] RFC-8259 JSON root objects.
-pub const GBDT_MODEL_JSON_VERSION: u32 = 1;
+/// Format version emitted in native [`GbdtModel`] RFC-8259 JSON root objects (`2`; v1 JSON payloads
+/// remain backward-compatible on decode).
+pub const GBDT_MODEL_JSON_VERSION: u32 = 2;
+
+const GBDT_MODEL_JSON_VERSION_V1: u32 = 1;
 
 const BIN_CTX_DECODE: &str = "GbdtModel::from_arbor_bytes";
 const JSON_CTX_ENCODE: &str = "GbdtModel::to_json_string";
@@ -83,6 +89,10 @@ fn metric_name_to_tag(name: &str) -> u8 {
         "l2" => 13,
         "multiclass_softmax" => 14,
         "lambdarank" => 15,
+        "mape" => 16,
+        "multiclass_ova" => 17,
+        "multi_error" => 18,
+        "xendcg" => 19,
         _ => 255,
     }
 }
@@ -106,6 +116,10 @@ fn metric_tag_to_name(tag: u8, context: &'static str) -> Result<&'static str> {
         13 => Ok("l2"),
         14 => Ok("multiclass_softmax"),
         15 => Ok("lambdarank"),
+        16 => Ok("mape"),
+        17 => Ok("multiclass_ova"),
+        18 => Ok("multi_error"),
+        19 => Ok("xendcg"),
         255 => Ok("custom"),
         other => Err(ArborError::InvalidData {
             context,
@@ -133,6 +147,10 @@ fn canonical_metric_name(name: &str) -> &'static str {
         "l2" => "l2",
         "multiclass_softmax" => "multiclass_softmax",
         "lambdarank" => "lambdarank",
+        "mape" => "mape",
+        "multiclass_ova" => "multiclass_ova",
+        "multi_error" => "multi_error",
+        "xendcg" => "xendcg",
         _ => "custom",
     }
 }
@@ -156,6 +174,10 @@ fn metric_name_from_json_str(name: &str) -> Result<&'static str> {
         "l2" => Ok("l2"),
         "multiclass_softmax" => Ok("multiclass_softmax"),
         "lambdarank" => Ok("lambdarank"),
+        "mape" => Ok("mape"),
+        "multiclass_ova" => Ok("multiclass_ova"),
+        "multi_error" => Ok("multi_error"),
+        "xendcg" => Ok("xendcg"),
         "custom" => Ok("custom"),
         other => Err(ArborError::InvalidData {
             context: JSON_CTX_DECODE,
@@ -244,12 +266,20 @@ fn write_boosting_config_binary(w: &mut BinaryWriter, cfg: &BoostingConfig) {
             w.write_u8(8);
             w.write_u32(ndcg_truncation);
         }
-        ObjectiveSpec::Mape
-        | ObjectiveSpec::MulticlassOva { .. }
-        | ObjectiveSpec::XeNdcg { .. } => {
-            unreachable!(
-                "Wave 2B GBDT binary serialization not yet implemented for this objective"
-            );
+        ObjectiveSpec::Mape => w.write_u8(9),
+        ObjectiveSpec::MulticlassOva { num_classes } => {
+            w.write_u8(10);
+            w.write_u32(num_classes);
+        }
+        ObjectiveSpec::XeNdcg { ndcg_truncation } => {
+            w.write_u8(11);
+            match ndcg_truncation {
+                None => w.write_u8(0),
+                Some(k) => {
+                    w.write_u8(1);
+                    w.write_u32(k);
+                }
+            }
         }
     }
 
@@ -385,9 +415,45 @@ fn write_boosting_config_binary(w: &mut BinaryWriter, cfg: &BoostingConfig) {
             w.write_u32(rounds);
         }
     }
+
+    // 12. BoostingType (v2)
+    match cfg.boosting {
+        BoostingType::Gbdt => w.write_u8(0),
+        BoostingType::Rf => w.write_u8(1),
+        BoostingType::Dart(d) => {
+            w.write_u8(2);
+            w.write_f64(d.drop_rate);
+            match d.max_drop {
+                None => w.write_u8(0),
+                Some(k) => {
+                    w.write_u8(1);
+                    w.write_u32(k);
+                }
+            }
+            w.write_f64(d.skip_drop);
+            w.write_u8(u8::from(d.uniform_drop));
+            w.write_u8(u8::from(d.xgboost_dart_mode));
+            match d.drop_seed {
+                None => w.write_u8(0),
+                Some(s) => {
+                    w.write_u8(1);
+                    w.write_u64(s);
+                }
+            }
+        }
+    }
+
+    // 13. GradHessPrecision (v2)
+    match cfg.grad_hess_precision {
+        GradHessPrecision::F32 => w.write_u8(0),
+        GradHessPrecision::F64 => w.write_u8(1),
+    }
 }
 
-fn read_boosting_config_binary(r: &mut BinaryReader<'_>) -> Result<BoostingConfig> {
+fn read_boosting_config_binary(
+    r: &mut BinaryReader<'_>,
+    sec_version: u16,
+) -> Result<BoostingConfig> {
     let objective = match r.read_u8()? {
         0 => ObjectiveSpec::L2,
         1 => ObjectiveSpec::L1,
@@ -410,6 +476,18 @@ fn read_boosting_config_binary(r: &mut BinaryReader<'_>) -> Result<BoostingConfi
         8 => ObjectiveSpec::LambdaRank {
             ndcg_truncation: r.read_u32()?,
         },
+        9 if sec_version >= GBDT_SECTION_VERSION => ObjectiveSpec::Mape,
+        10 if sec_version >= GBDT_SECTION_VERSION => ObjectiveSpec::MulticlassOva {
+            num_classes: r.read_u32()?,
+        },
+        11 if sec_version >= GBDT_SECTION_VERSION => {
+            let ndcg_truncation = if read_bool(r, "objective.xendcg.has_ndcg_truncation")? {
+                Some(r.read_u32()?)
+            } else {
+                None
+            };
+            ObjectiveSpec::XeNdcg { ndcg_truncation }
+        }
         other => {
             return Err(ArborError::InvalidData {
                 context: BIN_CTX_DECODE,
@@ -565,6 +643,56 @@ fn read_boosting_config_binary(r: &mut BinaryReader<'_>) -> Result<BoostingConfi
         None
     };
 
+    let (boosting, grad_hess_precision) = if sec_version >= GBDT_SECTION_VERSION {
+        let boosting = match r.read_u8()? {
+            0 => BoostingType::Gbdt,
+            1 => BoostingType::Rf,
+            2 => {
+                let drop_rate = r.read_f64()?;
+                let max_drop = if read_bool(r, "boosting.dart.has_max_drop")? {
+                    Some(r.read_u32()?)
+                } else {
+                    None
+                };
+                let skip_drop = r.read_f64()?;
+                let uniform_drop = read_bool(r, "boosting.dart.uniform_drop")?;
+                let xgboost_dart_mode = read_bool(r, "boosting.dart.xgboost_dart_mode")?;
+                let drop_seed = if read_bool(r, "boosting.dart.has_drop_seed")? {
+                    Some(r.read_u64()?)
+                } else {
+                    None
+                };
+                BoostingType::Dart(DartConfig {
+                    drop_rate,
+                    max_drop,
+                    skip_drop,
+                    uniform_drop,
+                    xgboost_dart_mode,
+                    drop_seed,
+                })
+            }
+            other => {
+                return Err(ArborError::InvalidData {
+                    context: BIN_CTX_DECODE,
+                    reason: format!("unknown BoostingType tag {other}"),
+                });
+            }
+        };
+        let grad_hess_precision = match r.read_u8()? {
+            0 => GradHessPrecision::F32,
+            1 => GradHessPrecision::F64,
+            other => {
+                return Err(ArborError::InvalidData {
+                    context: BIN_CTX_DECODE,
+                    reason: format!("unknown GradHessPrecision tag {other}"),
+                });
+            }
+        };
+        (boosting, grad_hess_precision)
+    } else {
+        (BoostingType::Gbdt, GradHessPrecision::F32)
+    };
+
     let cfg = BoostingConfig {
         objective,
         n_estimators,
@@ -581,7 +709,8 @@ fn read_boosting_config_binary(r: &mut BinaryReader<'_>) -> Result<BoostingConfi
         monotone_constraints,
         interaction_constraints,
         early_stopping_rounds,
-        ..BoostingConfig::default()
+        boosting,
+        grad_hess_precision,
     };
     cfg.validate()?;
     Ok(cfg)
@@ -967,14 +1096,21 @@ fn write_boosting_config_json(out: &mut String, cfg: &BoostingConfig) -> Result<
                 "{{\"kind\":\"lambdarank\",\"ndcg_truncation\":{ndcg_truncation}}}"
             );
         }
-        ObjectiveSpec::Mape
-        | ObjectiveSpec::MulticlassOva { .. }
-        | ObjectiveSpec::XeNdcg { .. } => {
-            return Err(ArborError::InvalidConfig {
-                field: "objective",
-                reason: "Wave 2B GBDT JSON serialization not yet implemented for this objective"
-                    .to_string(),
-            });
+        ObjectiveSpec::Mape => out.push_str("{\"kind\":\"mape\"}"),
+        ObjectiveSpec::MulticlassOva { num_classes } => {
+            let _ = write!(
+                out,
+                "{{\"kind\":\"multiclass_ova\",\"num_classes\":{num_classes}}}"
+            );
+        }
+        ObjectiveSpec::XeNdcg { ndcg_truncation } => {
+            out.push_str("{\"kind\":\"xendcg\",\"ndcg_truncation\":");
+            match ndcg_truncation {
+                None => out.push_str("null}"),
+                Some(k) => {
+                    let _ = write!(out, "{k}}}");
+                }
+            }
         }
     }
 
@@ -1160,6 +1296,47 @@ fn write_boosting_config_json(out: &mut String, cfg: &BoostingConfig) -> Result<
             let _ = write!(out, "{rounds}");
         }
     }
+
+    // BoostingType
+    out.push_str(",\"boosting\":");
+    match cfg.boosting {
+        BoostingType::Gbdt => out.push_str("{\"kind\":\"gbdt\"}"),
+        BoostingType::Rf => out.push_str("{\"kind\":\"rf\"}"),
+        BoostingType::Dart(d) => {
+            out.push_str("{\"kind\":\"dart\",\"drop_rate\":");
+            write_json_f64(out, d.drop_rate, JSON_CTX_ENCODE)?;
+            out.push_str(",\"max_drop\":");
+            match d.max_drop {
+                None => out.push_str("null"),
+                Some(k) => {
+                    let _ = write!(out, "{k}");
+                }
+            }
+            out.push_str(",\"skip_drop\":");
+            write_json_f64(out, d.skip_drop, JSON_CTX_ENCODE)?;
+            let _ = write!(
+                out,
+                ",\"uniform_drop\":{},\"xgboost_dart_mode\":{},\"drop_seed\":",
+                d.uniform_drop, d.xgboost_dart_mode
+            );
+            match d.drop_seed {
+                None => out.push_str("null"),
+                Some(seed) => {
+                    let _ = write!(out, "\"{seed:016x}\"");
+                }
+            }
+            out.push('}');
+        }
+    }
+
+    // GradHessPrecision
+    out.push_str(",\"grad_hess_precision\":");
+    let prec_str = match cfg.grad_hess_precision {
+        GradHessPrecision::F32 => "f32",
+        GradHessPrecision::F64 => "f64",
+    };
+    write_json_str(out, prec_str);
+
     out.push('}');
     Ok(())
 }
@@ -1169,6 +1346,7 @@ fn parse_boosting_config_json(val: &JsonValue) -> Result<BoostingConfig> {
     let objective = match req_str(obj_val, "kind")? {
         "l2" => ObjectiveSpec::L2,
         "l1" => ObjectiveSpec::L1,
+        "mape" => ObjectiveSpec::Mape,
         "huber" => ObjectiveSpec::Huber {
             delta: req_f64(obj_val, "delta")?,
         },
@@ -1185,8 +1363,14 @@ fn parse_boosting_config_json(val: &JsonValue) -> Result<BoostingConfig> {
         "multiclass_softmax" => ObjectiveSpec::MulticlassSoftmax {
             num_classes: req_u32(obj_val, "num_classes")?,
         },
+        "multiclass_ova" => ObjectiveSpec::MulticlassOva {
+            num_classes: req_u32(obj_val, "num_classes")?,
+        },
         "lambdarank" => ObjectiveSpec::LambdaRank {
             ndcg_truncation: req_u32(obj_val, "ndcg_truncation")?,
+        },
+        "xendcg" => ObjectiveSpec::XeNdcg {
+            ndcg_truncation: req_opt_u32(obj_val, "ndcg_truncation")?,
         },
         other => {
             return Err(ArborError::InvalidData {
@@ -1347,6 +1531,85 @@ fn parse_boosting_config_json(val: &JsonValue) -> Result<BoostingConfig> {
 
     let early_stopping_rounds = req_opt_u32(val, "early_stopping_rounds")?;
 
+    // Optional backward-compatible `boosting` (defaults to `Gbdt` when omitted in v1 JSON).
+    let boosting = match val.get("boosting") {
+        None => BoostingType::Gbdt,
+        Some(b_val) => {
+            if b_val.as_object().is_none() {
+                return Err(ArborError::InvalidData {
+                    context: JSON_CTX_DECODE,
+                    reason: "field 'boosting' must be a JSON object".to_string(),
+                });
+            }
+            match req_str(b_val, "kind")? {
+                "gbdt" => BoostingType::Gbdt,
+                "rf" => BoostingType::Rf,
+                "dart" => {
+                    let drop_rate = req_f64(b_val, "drop_rate")?;
+                    let max_drop = req_opt_u32(b_val, "max_drop")?;
+                    let skip_drop = req_f64(b_val, "skip_drop")?;
+                    let uniform_drop = req_bool(b_val, "uniform_drop")?;
+                    let xgboost_dart_mode = req_bool(b_val, "xgboost_dart_mode")?;
+                    let seed_val = req_field(b_val, "drop_seed")?;
+                    let drop_seed = if seed_val.is_null() {
+                        None
+                    } else {
+                        Some(parse_json_u64_exact(seed_val, "boosting.drop_seed")?)
+                    };
+                    BoostingType::Dart(DartConfig {
+                        drop_rate,
+                        max_drop,
+                        skip_drop,
+                        uniform_drop,
+                        xgboost_dart_mode,
+                        drop_seed,
+                    })
+                }
+                other => {
+                    return Err(ArborError::InvalidData {
+                        context: JSON_CTX_DECODE,
+                        reason: format!("unknown boosting.kind '{other}'"),
+                    });
+                }
+            }
+        }
+    };
+
+    // Optional backward-compatible `grad_hess_precision` (defaults to `F32` when omitted).
+    let grad_hess_precision = match val.get("grad_hess_precision") {
+        None => GradHessPrecision::F32,
+        Some(p_val) => match p_val.as_str() {
+            Some("f32") => GradHessPrecision::F32,
+            Some("f64") => GradHessPrecision::F64,
+            Some(other) => {
+                return Err(ArborError::InvalidData {
+                    context: JSON_CTX_DECODE,
+                    reason: format!("unknown grad_hess_precision '{other}'"),
+                });
+            }
+            None => {
+                return Err(ArborError::InvalidData {
+                    context: JSON_CTX_DECODE,
+                    reason: "field 'grad_hess_precision' must be a JSON string".to_string(),
+                });
+            }
+        },
+    };
+
+    // Validate optional `rtol` if supplied in external/forward JSON payloads (defaults to 0.0).
+    if let Some(rtol_val) = val.get("rtol") {
+        let rtol = rtol_val.as_f64().ok_or_else(|| ArborError::InvalidData {
+            context: JSON_CTX_DECODE,
+            reason: "field 'rtol' must be a finite JSON number".to_string(),
+        })?;
+        if rtol < 0.0 {
+            return Err(ArborError::InvalidData {
+                context: JSON_CTX_DECODE,
+                reason: format!("field 'rtol' must be >= 0.0, got {rtol}"),
+            });
+        }
+    }
+
     let cfg = BoostingConfig {
         objective,
         n_estimators,
@@ -1363,7 +1626,8 @@ fn parse_boosting_config_json(val: &JsonValue) -> Result<BoostingConfig> {
         monotone_constraints,
         interaction_constraints,
         early_stopping_rounds,
-        ..BoostingConfig::default()
+        boosting,
+        grad_hess_precision,
     };
     cfg.validate()?;
     Ok(cfg)
@@ -1614,16 +1878,16 @@ impl GbdtModel {
 
         let mut r = BinaryReader::new(sec3_bytes, BIN_CTX_DECODE);
         let sec_version = r.read_u16()?;
-        if sec_version != GBDT_SECTION_VERSION {
+        if sec_version != GBDT_SECTION_VERSION_V1 && sec_version != GBDT_SECTION_VERSION {
             return Err(ArborError::InvalidData {
                 context: BIN_CTX_DECODE,
                 reason: format!(
-                    "unsupported Section 3 GBDT version {sec_version}, expected {GBDT_SECTION_VERSION}"
+                    "unsupported Section 3 GBDT version {sec_version}, expected {GBDT_SECTION_VERSION_V1} or {GBDT_SECTION_VERSION}"
                 ),
             });
         }
 
-        let config = read_boosting_config_binary(&mut r)?;
+        let config = read_boosting_config_binary(&mut r, sec_version)?;
         let n_features = ensemble.n_features();
         let mappers = read_bin_mappers_binary(&mut r, n_features)?;
 
@@ -1759,11 +2023,11 @@ impl GbdtModel {
             });
         }
         let version = req_u32(&root, "version")?;
-        if version != GBDT_MODEL_JSON_VERSION {
+        if version != GBDT_MODEL_JSON_VERSION_V1 && version != GBDT_MODEL_JSON_VERSION {
             return Err(ArborError::InvalidData {
                 context: JSON_CTX_DECODE,
                 reason: format!(
-                    "unsupported JSON version {version}, expected {GBDT_MODEL_JSON_VERSION}"
+                    "unsupported JSON version {version}, expected {GBDT_MODEL_JSON_VERSION_V1} or {GBDT_MODEL_JSON_VERSION}"
                 ),
             });
         }
@@ -1939,8 +2203,9 @@ mod tests {
         }
     }
 
-    // M6-T20: GbdtModel .arbor v1 binary & RFC-8259 JSON 0-ULP round-trip across ALL 9 M5
-    // objectives + categorical features + all-NaN column + GOSS + monotone/interaction constraints
+    // M6-T20: GbdtModel .arbor binary & RFC-8259 JSON 0-ULP round-trip across the 9 M5
+    // objectives (Wave 2 objectives and v2/v1 compatibility are covered in the tests below)
+    // + categorical features + all-NaN column + GOSS + monotone/interaction constraints
     // + early stopping + TreeEnsemble::from_arbor_bytes skip + adversarial corruption/OOM checks.
     #[test]
     fn m6_t20_gbdt_model_arbor_and_json_round_trip_all_objectives_cat_and_early_stopping() {
@@ -2502,6 +2767,186 @@ mod tests {
                 max_abs_diff <= 1e-5,
                 "{label}: XGBoost .json max_abs_diff={max_abs_diff:e} exceeded 1e-5"
             );
+        }
+    }
+
+    #[test]
+    fn wave2b_binary_and_json_v1_backward_compat_and_v2_round_trip() {
+        let n_rows = 80usize;
+        let n_cols = 2usize;
+        let mut x = vec![0.0_f64; n_rows * n_cols];
+        let mut y_reg = vec![0.0_f64; n_rows];
+        let mut y_mc = vec![0.0_f64; n_rows];
+        let mut y_rank = vec![0.0_f64; n_rows];
+        for r in 0..n_rows {
+            let f0 = (r as f64) / (n_rows as f64) - 0.5;
+            let f1 = ((r * 7) % 13) as f64 / 13.0 - 0.5;
+            x[r * n_cols] = f0;
+            x[r * n_cols + 1] = f1;
+            y_reg[r] = 2.5 * f0 - 1.2 * f1 + 0.3;
+            y_mc[r] = (r % 4) as f64;
+            y_rank[r] = (r % 4) as f64;
+        }
+        let view = RowMajorView::try_new(&x, n_rows, n_cols).unwrap();
+        let groups = vec![10_u32; n_rows / 10];
+
+        // 1. Construct a genuine v1 binary Section 3 payload (`sec_version == 1`, omitting v2
+        //    `boosting` and `grad_hess_precision` fields) and verify clean decode to Gbdt + F32.
+        let base_cfg = BoostingConfig::l2()
+            .with_n_estimators(4)
+            .with_min_child_samples(4)
+            .with_threads(1)
+            .with_deterministic(true);
+        let base_model = GbdtBooster::new(base_cfg)
+            .unwrap()
+            .fit_row_major_f64(view, &y_reg)
+            .unwrap();
+
+        let mut v2_cfg_bytes = BinaryWriter::new();
+        write_boosting_config_binary(&mut v2_cfg_bytes, base_model.config());
+        // Strip the trailing 2 v2 bytes (`BoostingType::Gbdt` = 1 byte + `GradHessPrecision::F32` = 1 byte).
+        let v1_cfg_slice = &v2_cfg_bytes.as_slice()[..v2_cfg_bytes.as_slice().len() - 2];
+        let mut v1_sec3 = BinaryWriter::new();
+        v1_sec3.write_u16(GBDT_SECTION_VERSION_V1);
+        v1_sec3.write_bytes(v1_cfg_slice);
+        write_bin_mappers_binary(&mut v1_sec3, base_model.mappers());
+        for &c in base_model.feature_importance_split() {
+            v1_sec3.write_u64(c);
+        }
+        for &g in base_model.feature_importance_gain() {
+            v1_sec3.write_f64(g);
+        }
+        write_metrics_binary(&mut v1_sec3, base_model.training_metrics());
+        write_metrics_binary(&mut v1_sec3, base_model.eval_metrics());
+        v1_sec3.write_u8(0); // best_iteration = None
+        v1_sec3.write_u8(0); // best_score = None
+
+        let v1_bytes =
+            encode_arbor_with_gbdt_section(base_model.ensemble(), Some(v1_sec3.as_slice()));
+        let decoded_v1 = GbdtModel::from_arbor_bytes(&v1_bytes).unwrap();
+        assert_eq!(decoded_v1, base_model);
+        assert_eq!(decoded_v1.config().boosting, BoostingType::Gbdt);
+        assert_eq!(
+            decoded_v1.config().grad_hess_precision,
+            GradHessPrecision::F32
+        );
+
+        // 2. Construct a v1 JSON payload (`"version": 1` with `"boosting"` and
+        //    `"grad_hess_precision"` omitted) and verify clean backward-compatible decode.
+        let v2_json = base_model.to_json_string().unwrap();
+        let v1_json = v2_json
+            .replace("\"version\":2,", "\"version\":1,")
+            .replace(",\"boosting\":{\"kind\":\"gbdt\"}", "")
+            .replace(",\"grad_hess_precision\":\"f32\"", "");
+        let decoded_v1_json = GbdtModel::from_json_str(&v1_json).unwrap();
+        assert_eq!(decoded_v1_json, base_model);
+
+        // Reject invalid `grad_hess_precision`, `boosting.kind`, and negative `rtol` in JSON.
+        assert!(matches!(
+            GbdtModel::from_json_str(&v2_json.replace("\"f32\"", "\"bf16\"")),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            GbdtModel::from_json_str(&v2_json.replace("\"kind\":\"gbdt\"", "\"kind\":\"unknown\"")),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            GbdtModel::from_json_str(&v2_json.replace(
+                "\"grad_hess_precision\":\"f32\"",
+                "\"grad_hess_precision\":\"f32\",\"rtol\":-0.1"
+            )),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            GbdtModel::from_json_str(&v2_json.replace("\"version\":2,", "\"version\":3,")),
+            Err(ArborError::InvalidData { .. })
+        ));
+
+        // 3. Full v2 binary + JSON 0-ULP round-trip across F64, Mape, MulticlassOva, XeNdcg
+        //    (None & Some), Rf, and Dart (with drop_seed & max_drop = None).
+        type RoundTripCase<'a> = (BoostingConfig, &'a [f64], Option<&'a [u32]>);
+        let configs: Vec<RoundTripCase<'_>> = vec![
+            (
+                BoostingConfig::mape()
+                    .with_n_estimators(4)
+                    .with_min_child_samples(4)
+                    .with_grad_hess_precision(GradHessPrecision::F64)
+                    .with_threads(1),
+                &y_reg,
+                None,
+            ),
+            (
+                BoostingConfig::multiclass_ova(4)
+                    .with_n_estimators(4)
+                    .with_min_child_samples(4)
+                    .with_grad_hess_precision(GradHessPrecision::F64)
+                    .with_threads(1),
+                &y_mc,
+                None,
+            ),
+            (
+                BoostingConfig::xendcg()
+                    .with_n_estimators(3)
+                    .with_min_child_samples(4)
+                    .with_threads(1),
+                &y_rank,
+                Some(&groups),
+            ),
+            (
+                BoostingConfig::xendcg_at(5)
+                    .with_n_estimators(3)
+                    .with_min_child_samples(4)
+                    .with_grad_hess_precision(GradHessPrecision::F64)
+                    .with_threads(1),
+                &y_rank,
+                Some(&groups),
+            ),
+            (
+                BoostingConfig::l2()
+                    .with_rf()
+                    .with_subsample(0.75)
+                    .with_n_estimators(4)
+                    .with_min_child_samples(4)
+                    .with_threads(1),
+                &y_reg,
+                None,
+            ),
+            (
+                BoostingConfig::l2()
+                    .with_dart(
+                        DartConfig::new()
+                            .with_drop_rate(0.3)
+                            .with_max_drop(None)
+                            .with_skip_drop(0.0)
+                            .with_uniform_drop(true)
+                            .with_xgboost_dart_mode(true)
+                            .with_drop_seed(Some(0xDEAD_BEEF_CAFE_BABE)),
+                    )
+                    .with_n_estimators(5)
+                    .with_min_child_samples(4)
+                    .with_grad_hess_precision(GradHessPrecision::F64)
+                    .with_threads(1),
+                &y_reg,
+                None,
+            ),
+        ];
+
+        for (cfg, y_slice, grps) in configs {
+            let mut opts = FitOptions::new();
+            if let Some(g) = grps {
+                opts = opts.with_groups(g);
+            }
+            let model = GbdtBooster::new(cfg)
+                .unwrap()
+                .fit_row_major_f64_with_options(view, y_slice, opts)
+                .unwrap();
+            let bin = model.to_arbor_bytes();
+            let from_bin = GbdtModel::from_arbor_bytes(&bin).unwrap();
+            assert_eq!(from_bin, model);
+
+            let js = model.to_json_string().unwrap();
+            let from_js = GbdtModel::from_json_str(&js).unwrap();
+            assert_eq!(from_js, model);
         }
     }
 }

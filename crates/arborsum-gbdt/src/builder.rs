@@ -18,9 +18,12 @@ use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use arborsum_core::arena::{AlignedVec, ArenaSpec, TrainingScratchArena};
+use arborsum_core::arena::{AlignedVec, ArenaSpec, HistogramPool, TrainingScratchArena};
 use arborsum_core::binning::{BinMapperKind, BinMappers};
-use arborsum_core::config::{BoostingConfig, ParallelMode, RegularizationConfig, TreeGrowthPolicy};
+use arborsum_core::config::{
+    BoostingConfig, BoostingType, DartConfig, GradHessPrecision, ObjectiveSpec, ParallelMode,
+    RegularizationConfig, TreeGrowthPolicy,
+};
 use arborsum_core::dataset::{
     BundledColumn, ExecutionGroup, FeatureColumn, INACTIVE_BUNDLE_BIN_SLOT, QuantizedDataset,
     RowMajorMultiValBin, check_slice_shape, validate_finite_slice_f64,
@@ -28,21 +31,27 @@ use arborsum_core::dataset::{
 use arborsum_core::error::{ArborError, Result};
 use arborsum_core::kernels::histogram::{
     build_column_histogram_det_multi_block_contiguous,
+    build_column_histogram_det_multi_block_contiguous_f64,
     build_column_histogram_det_multi_block_indexed,
+    build_column_histogram_det_multi_block_indexed_f64,
 };
 use arborsum_core::kernels::{
     FeatureHistSlotMeta, KernelBackend, LambdaRankScratch, LeafHistLayout, SubtractionStatus,
-    build_column_histogram_contiguous, build_column_histogram_det_block_contiguous,
-    build_column_histogram_det_block_indexed, build_column_histogram_indexed, gather_ordered_grads,
-    merge_histograms, subtract_histograms_in_place,
+    build_column_histogram_contiguous, build_column_histogram_contiguous_f64,
+    build_column_histogram_det_block_contiguous, build_column_histogram_det_block_contiguous_f64,
+    build_column_histogram_det_block_indexed, build_column_histogram_det_block_indexed_f64,
+    build_column_histogram_indexed, build_column_histogram_indexed_f64, gather_ordered_grads,
+    gather_ordered_grads_f64, merge_histograms, subtract_histograms_in_place,
 };
-use arborsum_core::parallel::{CacheLineAligned, ThreadPool};
+use arborsum_core::parallel::{CacheLineAligned, CpuTopology, ThreadPool};
 use arborsum_core::partition::{DataPartition, FeatureSplit, NodeRange, SplitDecision, SplitKind};
 use arborsum_core::rng::{SplitMix64, Xoshiro256PlusPlus};
 use arborsum_core::tree::{FlatTree, LEAF_NODE_INDEX, PostTransform, TreeNode, TreeNodeStat};
-use arborsum_core::types::{FeatureKind, GradHess, HistBin};
+use arborsum_core::types::{FeatureKind, GradHess, GradHessF64, GradSample, HistBin};
 
-use crate::objective::{BuiltinObjective, LeafRenewalContext, Objective, TrainingTargets};
+use crate::objective::{
+    BuiltinObjective, LeafRenewalContext, Objective, TrainingTargets, validate_supported_objective,
+};
 use crate::split::{
     CandidateSplit, CategoricalSplitParams, InteractionTracker, MAX_RAW_CAT_BITSET_ID,
     MonotoneBounds, SplitWorkspace, canonicalize_zero, compute_leaf_weight_with_bounds,
@@ -424,6 +433,613 @@ struct QuantTreeNode {
     shrunk_leaf_value: f64,
 }
 
+/// Domain separator mixed into `determinism.seed` when `DartConfig::drop_seed` is `None`.
+const DART_SEED_DOMAIN: u64 = 0x4441_5254_5F44_5250; // "DART_DRP"
+
+/// Flat span inside `GbdtWorkspace::{dart_quant_nodes, dart_quant_cat_bitsets}` for one DART tree.
+#[derive(Clone, Copy, Debug)]
+struct DartTreeSpan {
+    node_start: usize,
+    node_len: usize,
+    cat_start: usize,
+    cat_len: usize,
+}
+
+/// Internal monomorphization bridge unifying `GradHess` (`F32`) and `GradHessF64` (`F64`)
+/// across all column, EFB bundle, and `RowMajorMultiValBin` histogram builders with zero code
+/// duplication and zero impact on the default `F32` AVX2 hot path.
+trait GbdtGradExt: GradSample {
+    #[allow(clippy::too_many_arguments)]
+    fn build_column_single_pass(
+        col: &FeatureColumn,
+        meta: &arborsum_core::dataset::FeatureColumnMeta,
+        range: NodeRange,
+        is_contiguous: bool,
+        leaf_indices: &[u32],
+        leaf_grads: &[Self],
+        known_sorted: Option<bool>,
+        leaf_total: HistBin,
+        deterministic_1buf: bool,
+        dst_b: &mut [HistBin],
+        dst_c: &mut [u32],
+    ) -> Result<()>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_column_det_multi_block(
+        col: &FeatureColumn,
+        meta: &arborsum_core::dataset::FeatureColumnMeta,
+        range: NodeRange,
+        is_contiguous: bool,
+        leaf_indices: &[u32],
+        grads_all: &[Self],
+        ordered_grads: &[Self],
+        block_totals: &[HistBin],
+        b_row: usize,
+        tmp_bins: &mut [HistBin],
+        tmp_counts: &mut [u32],
+        dst_b: &mut [HistBin],
+        dst_c: &mut [u32],
+    ) -> Result<()>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_bundle_single_pass(
+        bundle: &arborsum_core::dataset::FeatureBundle,
+        range: NodeRange,
+        is_contiguous: bool,
+        leaf_indices: &[u32],
+        leaf_grads: &[Self],
+        known_sorted: Option<bool>,
+        leaf_total: HistBin,
+        slot_start: usize,
+        lut: &[u32],
+        active_flags: Option<&[bool]>,
+        deterministic_1buf: bool,
+        dst_b: &mut [HistBin],
+        dst_c: &mut [u32],
+    ) -> Result<()>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_bundle_det_multi_block(
+        bundle: &arborsum_core::dataset::FeatureBundle,
+        range: NodeRange,
+        is_contiguous: bool,
+        leaf_indices: &[u32],
+        grads_all: &[Self],
+        ordered_grads: &[Self],
+        block_totals: &[HistBin],
+        b_row: usize,
+        slot_start: usize,
+        lut: &[u32],
+        active_flags: Option<&[bool]>,
+        tmp_bins: &mut [HistBin],
+        tmp_counts: &mut [u32],
+        dst_b: &mut [HistBin],
+        dst_c: &mut [u32],
+    ) -> Result<()>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn rmb_build_block_contiguous(
+        rmb: &RowMajorMultiValBin,
+        row_range: Range<usize>,
+        grads: &[Self],
+        block_total: HistBin,
+        active_groups: Option<&[u32]>,
+        active_chunk_mask: Option<&[u64]>,
+        dst_bins: &mut [HistBin],
+        dst_counts: &mut [u32],
+    ) -> Result<()>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn rmb_build_block_indexed(
+        rmb: &RowMajorMultiValBin,
+        indices: &[u32],
+        ordered_grads: &[Self],
+        block_total: HistBin,
+        active_groups: Option<&[u32]>,
+        active_chunk_mask: Option<&[u64]>,
+        dst_bins: &mut [HistBin],
+        dst_counts: &mut [u32],
+    ) -> Result<()>;
+}
+
+impl GbdtGradExt for GradHess {
+    #[inline]
+    fn build_column_single_pass(
+        col: &FeatureColumn,
+        meta: &arborsum_core::dataset::FeatureColumnMeta,
+        range: NodeRange,
+        is_contiguous: bool,
+        leaf_indices: &[u32],
+        leaf_grads: &[Self],
+        known_sorted: Option<bool>,
+        leaf_total: HistBin,
+        deterministic_1buf: bool,
+        dst_b: &mut [HistBin],
+        dst_c: &mut [u32],
+    ) -> Result<()> {
+        if deterministic_1buf {
+            if is_contiguous {
+                build_column_histogram_det_block_contiguous(
+                    col,
+                    meta,
+                    range.as_range(),
+                    leaf_grads,
+                    leaf_total,
+                    dst_b,
+                    dst_c,
+                )
+            } else {
+                build_column_histogram_det_block_indexed(
+                    col,
+                    meta,
+                    leaf_indices,
+                    leaf_grads,
+                    known_sorted,
+                    leaf_total,
+                    dst_b,
+                    dst_c,
+                )
+            }
+        } else if is_contiguous {
+            build_column_histogram_contiguous(
+                col,
+                meta,
+                range.as_range(),
+                leaf_grads,
+                leaf_total,
+                dst_b,
+                dst_c,
+                KernelBackend::Auto,
+            )
+        } else {
+            build_column_histogram_indexed(
+                col,
+                meta,
+                leaf_indices,
+                leaf_grads,
+                known_sorted,
+                leaf_total,
+                dst_b,
+                dst_c,
+                KernelBackend::Auto,
+            )
+        }
+    }
+
+    #[inline]
+    fn build_column_det_multi_block(
+        col: &FeatureColumn,
+        meta: &arborsum_core::dataset::FeatureColumnMeta,
+        range: NodeRange,
+        is_contiguous: bool,
+        leaf_indices: &[u32],
+        grads_all: &[Self],
+        ordered_grads: &[Self],
+        block_totals: &[HistBin],
+        b_row: usize,
+        tmp_bins: &mut [HistBin],
+        tmp_counts: &mut [u32],
+        dst_b: &mut [HistBin],
+        dst_c: &mut [u32],
+    ) -> Result<()> {
+        if is_contiguous {
+            build_column_histogram_det_multi_block_contiguous(
+                col,
+                meta,
+                range.as_range(),
+                &grads_all[range.as_range()],
+                block_totals,
+                b_row,
+                tmp_bins,
+                tmp_counts,
+                dst_b,
+                dst_c,
+            )
+        } else {
+            build_column_histogram_det_multi_block_indexed(
+                col,
+                meta,
+                leaf_indices,
+                ordered_grads,
+                Some(true),
+                block_totals,
+                b_row,
+                tmp_bins,
+                tmp_counts,
+                dst_b,
+                dst_c,
+            )
+        }
+    }
+
+    #[inline]
+    fn build_bundle_single_pass(
+        bundle: &arborsum_core::dataset::FeatureBundle,
+        range: NodeRange,
+        is_contiguous: bool,
+        leaf_indices: &[u32],
+        leaf_grads: &[Self],
+        known_sorted: Option<bool>,
+        leaf_total: HistBin,
+        slot_start: usize,
+        lut: &[u32],
+        active_flags: Option<&[bool]>,
+        deterministic_1buf: bool,
+        dst_b: &mut [HistBin],
+        dst_c: &mut [u32],
+    ) -> Result<()> {
+        if is_contiguous {
+            bundle.build_histograms_contiguous(
+                range.as_range(),
+                leaf_grads,
+                leaf_total,
+                slot_start,
+                lut,
+                active_flags,
+                deterministic_1buf,
+                dst_b,
+                dst_c,
+            )
+        } else {
+            bundle.build_histograms_indexed(
+                leaf_indices,
+                leaf_grads,
+                known_sorted,
+                leaf_total,
+                slot_start,
+                lut,
+                active_flags,
+                deterministic_1buf,
+                dst_b,
+                dst_c,
+            )
+        }
+    }
+
+    #[inline]
+    fn build_bundle_det_multi_block(
+        bundle: &arborsum_core::dataset::FeatureBundle,
+        range: NodeRange,
+        is_contiguous: bool,
+        leaf_indices: &[u32],
+        grads_all: &[Self],
+        ordered_grads: &[Self],
+        block_totals: &[HistBin],
+        b_row: usize,
+        slot_start: usize,
+        lut: &[u32],
+        active_flags: Option<&[bool]>,
+        tmp_bins: &mut [HistBin],
+        tmp_counts: &mut [u32],
+        dst_b: &mut [HistBin],
+        dst_c: &mut [u32],
+    ) -> Result<()> {
+        if is_contiguous {
+            bundle.build_histograms_det_multi_block_contiguous(
+                range.as_range(),
+                &grads_all[range.as_range()],
+                block_totals,
+                b_row,
+                slot_start,
+                lut,
+                active_flags,
+                tmp_bins,
+                tmp_counts,
+                dst_b,
+                dst_c,
+            )
+        } else {
+            bundle.build_histograms_det_multi_block_indexed(
+                leaf_indices,
+                ordered_grads,
+                Some(true),
+                block_totals,
+                b_row,
+                slot_start,
+                lut,
+                active_flags,
+                tmp_bins,
+                tmp_counts,
+                dst_b,
+                dst_c,
+            )
+        }
+    }
+
+    #[inline]
+    fn rmb_build_block_contiguous(
+        rmb: &RowMajorMultiValBin,
+        row_range: Range<usize>,
+        grads: &[Self],
+        block_total: HistBin,
+        active_groups: Option<&[u32]>,
+        active_chunk_mask: Option<&[u64]>,
+        dst_bins: &mut [HistBin],
+        dst_counts: &mut [u32],
+    ) -> Result<()> {
+        rmb.build_block_contiguous(
+            row_range,
+            grads,
+            block_total,
+            active_groups,
+            active_chunk_mask,
+            dst_bins,
+            dst_counts,
+        )
+    }
+
+    #[inline]
+    fn rmb_build_block_indexed(
+        rmb: &RowMajorMultiValBin,
+        indices: &[u32],
+        ordered_grads: &[Self],
+        block_total: HistBin,
+        active_groups: Option<&[u32]>,
+        active_chunk_mask: Option<&[u64]>,
+        dst_bins: &mut [HistBin],
+        dst_counts: &mut [u32],
+    ) -> Result<()> {
+        rmb.build_block_indexed(
+            indices,
+            ordered_grads,
+            block_total,
+            active_groups,
+            active_chunk_mask,
+            dst_bins,
+            dst_counts,
+        )
+    }
+}
+
+impl GbdtGradExt for GradHessF64 {
+    #[inline]
+    fn build_column_single_pass(
+        col: &FeatureColumn,
+        meta: &arborsum_core::dataset::FeatureColumnMeta,
+        range: NodeRange,
+        is_contiguous: bool,
+        leaf_indices: &[u32],
+        leaf_grads: &[Self],
+        known_sorted: Option<bool>,
+        leaf_total: HistBin,
+        deterministic_1buf: bool,
+        dst_b: &mut [HistBin],
+        dst_c: &mut [u32],
+    ) -> Result<()> {
+        if deterministic_1buf {
+            if is_contiguous {
+                build_column_histogram_det_block_contiguous_f64(
+                    col,
+                    meta,
+                    range.as_range(),
+                    leaf_grads,
+                    leaf_total,
+                    dst_b,
+                    dst_c,
+                )
+            } else {
+                build_column_histogram_det_block_indexed_f64(
+                    col,
+                    meta,
+                    leaf_indices,
+                    leaf_grads,
+                    known_sorted,
+                    leaf_total,
+                    dst_b,
+                    dst_c,
+                )
+            }
+        } else if is_contiguous {
+            build_column_histogram_contiguous_f64(
+                col,
+                meta,
+                range.as_range(),
+                leaf_grads,
+                leaf_total,
+                dst_b,
+                dst_c,
+                KernelBackend::Auto,
+            )
+        } else {
+            build_column_histogram_indexed_f64(
+                col,
+                meta,
+                leaf_indices,
+                leaf_grads,
+                known_sorted,
+                leaf_total,
+                dst_b,
+                dst_c,
+                KernelBackend::Auto,
+            )
+        }
+    }
+
+    #[inline]
+    fn build_column_det_multi_block(
+        col: &FeatureColumn,
+        meta: &arborsum_core::dataset::FeatureColumnMeta,
+        range: NodeRange,
+        is_contiguous: bool,
+        leaf_indices: &[u32],
+        grads_all: &[Self],
+        ordered_grads: &[Self],
+        block_totals: &[HistBin],
+        b_row: usize,
+        tmp_bins: &mut [HistBin],
+        tmp_counts: &mut [u32],
+        dst_b: &mut [HistBin],
+        dst_c: &mut [u32],
+    ) -> Result<()> {
+        if is_contiguous {
+            build_column_histogram_det_multi_block_contiguous_f64(
+                col,
+                meta,
+                range.as_range(),
+                &grads_all[range.as_range()],
+                block_totals,
+                b_row,
+                tmp_bins,
+                tmp_counts,
+                dst_b,
+                dst_c,
+            )
+        } else {
+            build_column_histogram_det_multi_block_indexed_f64(
+                col,
+                meta,
+                leaf_indices,
+                ordered_grads,
+                Some(true),
+                block_totals,
+                b_row,
+                tmp_bins,
+                tmp_counts,
+                dst_b,
+                dst_c,
+            )
+        }
+    }
+
+    #[inline]
+    fn build_bundle_single_pass(
+        bundle: &arborsum_core::dataset::FeatureBundle,
+        range: NodeRange,
+        is_contiguous: bool,
+        leaf_indices: &[u32],
+        leaf_grads: &[Self],
+        known_sorted: Option<bool>,
+        leaf_total: HistBin,
+        slot_start: usize,
+        lut: &[u32],
+        active_flags: Option<&[bool]>,
+        deterministic_1buf: bool,
+        dst_b: &mut [HistBin],
+        dst_c: &mut [u32],
+    ) -> Result<()> {
+        if is_contiguous {
+            bundle.build_histograms_contiguous_f64(
+                range.as_range(),
+                leaf_grads,
+                leaf_total,
+                slot_start,
+                lut,
+                active_flags,
+                deterministic_1buf,
+                dst_b,
+                dst_c,
+            )
+        } else {
+            bundle.build_histograms_indexed_f64(
+                leaf_indices,
+                leaf_grads,
+                known_sorted,
+                leaf_total,
+                slot_start,
+                lut,
+                active_flags,
+                deterministic_1buf,
+                dst_b,
+                dst_c,
+            )
+        }
+    }
+
+    #[inline]
+    fn build_bundle_det_multi_block(
+        bundle: &arborsum_core::dataset::FeatureBundle,
+        range: NodeRange,
+        is_contiguous: bool,
+        leaf_indices: &[u32],
+        grads_all: &[Self],
+        ordered_grads: &[Self],
+        block_totals: &[HistBin],
+        b_row: usize,
+        slot_start: usize,
+        lut: &[u32],
+        active_flags: Option<&[bool]>,
+        tmp_bins: &mut [HistBin],
+        tmp_counts: &mut [u32],
+        dst_b: &mut [HistBin],
+        dst_c: &mut [u32],
+    ) -> Result<()> {
+        if is_contiguous {
+            bundle.build_histograms_det_multi_block_contiguous_f64(
+                range.as_range(),
+                &grads_all[range.as_range()],
+                block_totals,
+                b_row,
+                slot_start,
+                lut,
+                active_flags,
+                tmp_bins,
+                tmp_counts,
+                dst_b,
+                dst_c,
+            )
+        } else {
+            bundle.build_histograms_det_multi_block_indexed_f64(
+                leaf_indices,
+                ordered_grads,
+                Some(true),
+                block_totals,
+                b_row,
+                slot_start,
+                lut,
+                active_flags,
+                tmp_bins,
+                tmp_counts,
+                dst_b,
+                dst_c,
+            )
+        }
+    }
+
+    #[inline]
+    fn rmb_build_block_contiguous(
+        rmb: &RowMajorMultiValBin,
+        row_range: Range<usize>,
+        grads: &[Self],
+        block_total: HistBin,
+        active_groups: Option<&[u32]>,
+        active_chunk_mask: Option<&[u64]>,
+        dst_bins: &mut [HistBin],
+        dst_counts: &mut [u32],
+    ) -> Result<()> {
+        rmb.build_block_contiguous_f64(
+            row_range,
+            grads,
+            block_total,
+            active_groups,
+            active_chunk_mask,
+            dst_bins,
+            dst_counts,
+        )
+    }
+
+    #[inline]
+    fn rmb_build_block_indexed(
+        rmb: &RowMajorMultiValBin,
+        indices: &[u32],
+        ordered_grads: &[Self],
+        block_total: HistBin,
+        active_groups: Option<&[u32]>,
+        active_chunk_mask: Option<&[u64]>,
+        dst_bins: &mut [HistBin],
+        dst_counts: &mut [u32],
+    ) -> Result<()> {
+        rmb.build_block_indexed_f64(
+            indices,
+            ordered_grads,
+            block_total,
+            active_groups,
+            active_chunk_mask,
+            dst_bins,
+            dst_counts,
+        )
+    }
+}
+
 /// Stack-allocated disjoint mutable histogram chunk assignment for zero-unsafe parallel column builds.
 type FeatureHistChunkSlot<'a> =
     CacheLineAligned<Mutex<Option<(Range<usize>, usize, &'a mut [HistBin], &'a mut [u32])>>>;
@@ -501,19 +1117,54 @@ impl ObjectiveDispatch<'_> {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn compute_all_gradients_with_scratch(
         self,
         scores: &[f64],
         data: &TrainingTargets<'_>,
+        seed: u64,
+        iter_idx: u64,
         out_gh: &mut [GradHess],
         lambdarank_scratch: Option<&mut LambdaRankScratch>,
         pool: &ThreadPool,
     ) -> Result<()> {
         match self {
-            Self::Builtin(o) => {
-                o.compute_all_gradients_with_scratch(scores, data, out_gh, lambdarank_scratch, pool)
-            }
+            Self::Builtin(o) => o.compute_all_gradients_with_scratch(
+                scores,
+                data,
+                seed,
+                iter_idx,
+                out_gh,
+                lambdarank_scratch,
+                pool,
+            ),
             Self::Custom(o) => o.compute_all_gradients(scores, data, out_gh, pool),
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compute_all_gradients_with_scratch_f64(
+        self,
+        scores: &[f64],
+        data: &TrainingTargets<'_>,
+        seed: u64,
+        iter_idx: u64,
+        out_gh: &mut [GradHessF64],
+        lambdarank_scratch: Option<&mut LambdaRankScratch>,
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        match self {
+            Self::Builtin(o) => o.compute_all_gradients_with_scratch_f64(
+                scores,
+                data,
+                seed,
+                iter_idx,
+                out_gh,
+                lambdarank_scratch,
+                pool,
+            ),
+            Self::Custom(o) => o.compute_all_gradients_f64(scores, data, out_gh, pool),
         }
     }
 
@@ -821,7 +1472,22 @@ pub struct GbdtWorkspace {
     partitioner: DataPartition,
     slot_mgr: HistSlotManager,
     grads: AlignedVec<GradHess, 64>,
+    grads_f64: AlignedVec<GradHessF64, 64>,
     scores: AlignedVec<f64, 64>,
+    rf_init_scores: AlignedVec<f64, 64>,
+    rf_tree_sum: AlignedVec<f64, 64>,
+    rf_completed_rounds: usize,
+    dart_init_scores: AlignedVec<f64, 64>,
+    dart_fit_scores: AlignedVec<f64, 64>,
+    dart_quant_nodes: Vec<QuantTreeNode>,
+    dart_quant_cat_bitsets: Vec<u64>,
+    dart_tree_spans: Vec<DartTreeSpan>,
+    dart_iter_weights: Vec<f64>,
+    dart_dropped_iters: Vec<usize>,
+    dart_is_dropped: Vec<u8>,
+    dart_current_shrinkage: f64,
+    dart_current_drop_scale: f64,
+    dart_has_dropped: bool,
     block_totals: Vec<HistBin>,
     build_nodes: Vec<BuildNode>,
     expand_queue: ExpandHeap,
@@ -1126,77 +1792,78 @@ impl GbdtWorkspace {
         };
 
         let mut init_err: Option<ArborError> = None;
-        let arena = TrainingScratchArena::try_new_with_scratch(spec, |_| {
-            let local_hist = if needs_row_wise_buf {
-                match AlignedVec::<HistBin, 64>::try_zeroed(total_padded_bins) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if init_err.is_none() {
-                            init_err = Some(e);
+        let arena =
+            TrainingScratchArena::try_new_with_precision(spec, config.grad_hess_precision, |_| {
+                let local_hist = if needs_row_wise_buf {
+                    match AlignedVec::<HistBin, 64>::try_zeroed(total_padded_bins) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            if init_err.is_none() {
+                                init_err = Some(e);
+                            }
+                            AlignedVec::new()
                         }
-                        AlignedVec::new()
                     }
-                }
-            } else {
-                AlignedVec::new()
-            };
-            let local_counts = if needs_row_wise_buf {
-                match AlignedVec::<u32, 64>::try_zeroed(total_padded_bins) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if init_err.is_none() {
-                            init_err = Some(e);
+                } else {
+                    AlignedVec::new()
+                };
+                let local_counts = if needs_row_wise_buf {
+                    match AlignedVec::<u32, 64>::try_zeroed(total_padded_bins) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            if init_err.is_none() {
+                                init_err = Some(e);
+                            }
+                            AlignedVec::new()
                         }
-                        AlignedVec::new()
                     }
-                }
-            } else {
-                AlignedVec::new()
-            };
-            let col_block_hist = if max_group_slot_bins > 0 {
-                match AlignedVec::<HistBin, 64>::try_zeroed(max_group_slot_bins) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if init_err.is_none() {
-                            init_err = Some(e);
+                } else {
+                    AlignedVec::new()
+                };
+                let col_block_hist = if max_group_slot_bins > 0 {
+                    match AlignedVec::<HistBin, 64>::try_zeroed(max_group_slot_bins) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            if init_err.is_none() {
+                                init_err = Some(e);
+                            }
+                            AlignedVec::new()
                         }
-                        AlignedVec::new()
                     }
-                }
-            } else {
-                AlignedVec::new()
-            };
-            let col_block_counts = if max_group_slot_bins > 0 {
-                match AlignedVec::<u32, 64>::try_zeroed(max_group_slot_bins) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if init_err.is_none() {
-                            init_err = Some(e);
+                } else {
+                    AlignedVec::new()
+                };
+                let col_block_counts = if max_group_slot_bins > 0 {
+                    match AlignedVec::<u32, 64>::try_zeroed(max_group_slot_bins) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            if init_err.is_none() {
+                                init_err = Some(e);
+                            }
+                            AlignedVec::new()
                         }
-                        AlignedVec::new()
                     }
+                } else {
+                    AlignedVec::new()
+                };
+                let split_ws = if max_cat_bins > 0 {
+                    SplitWorkspace::with_max_bins(max_cat_bins)
+                } else {
+                    SplitWorkspace::new()
+                };
+                ThreadBuildScratch {
+                    local_hist,
+                    local_counts,
+                    col_block_hist,
+                    col_block_counts,
+                    chunk_total: HistBin::zero(),
+                    best_split: None,
+                    best_is_cat: false,
+                    split_err: None,
+                    split_err_feat: usize::MAX,
+                    split_ws,
                 }
-            } else {
-                AlignedVec::new()
-            };
-            let split_ws = if max_cat_bins > 0 {
-                SplitWorkspace::with_max_bins(max_cat_bins)
-            } else {
-                SplitWorkspace::new()
-            };
-            ThreadBuildScratch {
-                local_hist,
-                local_counts,
-                col_block_hist,
-                col_block_counts,
-                chunk_total: HistBin::zero(),
-                best_split: None,
-                best_is_cat: false,
-                split_err: None,
-                split_err_feat: usize::MAX,
-                split_ws,
-            }
-        })?;
+            })?;
         if let Some(err) = init_err {
             return Err(err);
         }
@@ -1213,8 +1880,67 @@ impl GbdtWorkspace {
 
         let partitioner = DataPartition::try_new(n_rows, max_threads)?;
         let slot_mgr = HistSlotManager::new(hist_slots);
-        let grads = AlignedVec::<GradHess, 64>::try_zeroed(total_output_len)?;
+        let (grads, grads_f64) = match config.grad_hess_precision {
+            GradHessPrecision::F32 => (
+                AlignedVec::<GradHess, 64>::try_zeroed(total_output_len)?,
+                AlignedVec::new(),
+            ),
+            GradHessPrecision::F64 => (
+                AlignedVec::new(),
+                AlignedVec::<GradHessF64, 64>::try_zeroed(total_output_len)?,
+            ),
+        };
         let scores = AlignedVec::<f64, 64>::try_zeroed(total_output_len)?;
+
+        let (rf_init_scores, rf_tree_sum) = if matches!(config.boosting, BoostingType::Rf) {
+            (
+                AlignedVec::<f64, 64>::try_zeroed(total_output_len)?,
+                AlignedVec::<f64, 64>::try_zeroed(total_output_len)?,
+            )
+        } else {
+            (AlignedVec::new(), AlignedVec::new())
+        };
+
+        let (
+            dart_init_scores,
+            dart_fit_scores,
+            dart_quant_nodes,
+            dart_quant_cat_bitsets,
+            dart_tree_spans,
+            dart_iter_weights,
+            dart_dropped_iters,
+            dart_is_dropped,
+        ) = if matches!(config.boosting, BoostingType::Dart(_)) {
+            let m_est = config.n_estimators as usize;
+            let max_trees = m_est.saturating_mul(num_outputs);
+            let max_dart_nodes = max_trees.saturating_mul(max_nodes);
+            let max_internal = max_tree_leaves.saturating_sub(1);
+            let max_dart_cat_words = max_trees
+                .saturating_mul(max_internal)
+                .saturating_mul(max_cat_words)
+                .min(MAX_EAGER_CAT_BITSET_WORDS);
+            (
+                AlignedVec::<f64, 64>::try_zeroed(total_output_len)?,
+                AlignedVec::<f64, 64>::try_zeroed(total_output_len)?,
+                Vec::with_capacity(max_dart_nodes),
+                Vec::with_capacity(max_dart_cat_words),
+                Vec::with_capacity(max_trees),
+                Vec::with_capacity(m_est),
+                Vec::with_capacity(m_est),
+                vec![0u8; m_est],
+            )
+        } else {
+            (
+                AlignedVec::new(),
+                AlignedVec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+        };
         let max_blocks = n_rows
             .div_ceil(config.determinism.deterministic_row_block_size)
             .max(max_threads)
@@ -1280,7 +2006,22 @@ impl GbdtWorkspace {
             partitioner,
             slot_mgr,
             grads,
+            grads_f64,
             scores,
+            rf_init_scores,
+            rf_tree_sum,
+            rf_completed_rounds: 0,
+            dart_init_scores,
+            dart_fit_scores,
+            dart_quant_nodes,
+            dart_quant_cat_bitsets,
+            dart_tree_spans,
+            dart_iter_weights,
+            dart_dropped_iters,
+            dart_is_dropped,
+            dart_current_shrinkage: config.learning_rate,
+            dart_current_drop_scale: 1.0,
+            dart_has_dropped: false,
             block_totals: vec![HistBin::zero(); max_blocks],
             build_nodes: Vec::with_capacity(max_nodes),
             expand_queue: ExpandHeap::with_capacity(max_tree_leaves.saturating_add(1)),
@@ -1485,6 +2226,26 @@ impl GbdtWorkspace {
         self.objective.metric_name()
     }
 
+    /// Sample-level gradient storage precision configured for this workspace.
+    #[inline]
+    pub fn grad_hess_precision(&self) -> GradHessPrecision {
+        self.config.grad_hess_precision
+    }
+
+    /// Returns `true` when the workspace holds an empty `f32` `ordered_grads` buffer (expected
+    /// under [`GradHessPrecision::F64`] to guarantee zero double-allocation).
+    #[inline]
+    pub fn ordered_grads_f32_is_empty(&self) -> bool {
+        self.arena.ordered_grads.as_slice().is_empty()
+    }
+
+    /// Returns `true` when the workspace holds an empty `f64` `ordered_grads_f64` buffer
+    /// (expected under [`GradHessPrecision::F32`]).
+    #[inline]
+    pub fn ordered_grads_f64_is_empty(&self) -> bool {
+        self.arena.ordered_grads_f64.as_slice().is_empty()
+    }
+
     /// Resets raw scores to a uniform constant `value` and clears feature importance counters
     /// with zero heap allocations.
     pub fn reset_scores(&mut self, value: f64) -> Result<()> {
@@ -1496,11 +2257,64 @@ impl GbdtWorkspace {
             });
         }
         self.scores.as_mut_slice().fill(value);
+        self.reset_boosting_mode_state_from_scores();
         self.feature_split_counts.fill(0);
         self.feature_gain_sums.fill(0.0);
         self.prepared_grad_iter = None;
         self.goss_active_this_iter = false;
         Ok(())
+    }
+
+    #[inline]
+    fn reset_boosting_mode_state_from_scores(&mut self) {
+        match self.config.boosting {
+            BoostingType::Gbdt => {}
+            BoostingType::Rf => {
+                self.rf_init_scores
+                    .as_mut_slice()
+                    .copy_from_slice(self.scores.as_slice());
+                self.rf_tree_sum.as_mut_slice().fill(0.0);
+                self.rf_completed_rounds = 0;
+            }
+            BoostingType::Dart(_) => {
+                self.dart_init_scores
+                    .as_mut_slice()
+                    .copy_from_slice(self.scores.as_slice());
+                self.dart_quant_nodes.clear();
+                self.dart_quant_cat_bitsets.clear();
+                self.dart_tree_spans.clear();
+                self.dart_iter_weights.clear();
+                self.dart_dropped_iters.clear();
+                self.dart_is_dropped.fill(0);
+                self.dart_current_shrinkage = self.config.learning_rate;
+                self.dart_current_drop_scale = 1.0;
+                self.dart_has_dropped = false;
+            }
+        }
+    }
+
+    #[inline]
+    fn current_tree_shrinkage(&self) -> f64 {
+        match self.config.boosting {
+            BoostingType::Gbdt => self.config.learning_rate,
+            BoostingType::Rf => 1.0,
+            BoostingType::Dart(_) => self.dart_current_shrinkage,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn dart_has_dropped(&self) -> bool {
+        self.dart_has_dropped
+    }
+
+    #[inline]
+    pub(crate) fn dart_dropped_iters(&self) -> &[usize] {
+        &self.dart_dropped_iters
+    }
+
+    #[inline]
+    pub(crate) fn dart_current_drop_scale(&self) -> f64 {
+        self.dart_current_drop_scale
     }
 
     /// Validates `targets` and optional per-row `init_score`, initializes `self.scores`, resets
@@ -1571,7 +2385,9 @@ impl GbdtWorkspace {
         objective.validate_targets(targets, self.n_rows)?;
         if matches!(
             objective,
-            ObjectiveDispatch::Builtin(BuiltinObjective::LambdaRank(_))
+            ObjectiveDispatch::Builtin(
+                BuiltinObjective::LambdaRank(_) | BuiltinObjective::XeNdcg(_)
+            )
         ) && let Some(groups) = targets.groups
         {
             self.ensure_lambdarank_scratch(groups)?;
@@ -1584,11 +2400,11 @@ impl GbdtWorkspace {
 
         let k = self.num_outputs;
 
-        if let Some(custom) = init_score {
+        let out_base_scores = if let Some(custom) = init_score {
             check_slice_shape("init_score", custom.len(), self.n_rows, k)?;
             validate_finite_slice_f64("init_score", custom)?;
             self.scores.as_mut_slice().copy_from_slice(custom);
-            Ok(vec![0.0; k])
+            vec![0.0; k]
         } else {
             let base_scores = objective.init_scores(targets, &self.config.determinism, pool)?;
             if base_scores.len() != k {
@@ -1607,13 +2423,19 @@ impl GbdtWorkspace {
                     row_chunk.copy_from_slice(&base_scores);
                 }
             }
-            Ok(base_scores)
-        }
+            base_scores
+        };
+        self.reset_boosting_mode_state_from_scores();
+        Ok(out_base_scores)
     }
 
     /// Computes sample-level `(grad, hess)` across all `K = num_outputs()` outputs ONCE for
     /// `iter_idx` (and applies GOSS gradient selection/scaling when `config.goss.is_some()`)
     /// with **zero heap allocations**.
+    ///
+    /// For [`BoostingType::Dart`] when trees are dropped (`iter_idx > 0`), prefer
+    /// [`Self::prepare_iteration_gradients_for_dataset`] (or let
+    /// [`Self::build_next_tree_into_buffer`] prepare gradients automatically).
     pub fn prepare_iteration_gradients(
         &mut self,
         iter_idx: usize,
@@ -1621,7 +2443,21 @@ impl GbdtWorkspace {
         pool: &ThreadPool,
     ) -> Result<()> {
         let obj = ObjectiveDispatch::Builtin(self.objective);
-        self.prepare_iteration_gradients_impl(iter_idx, obj, targets, pool)
+        self.prepare_iteration_gradients_impl(iter_idx, None, obj, targets, pool)
+    }
+
+    /// Computes sample-level `(grad, hess)` across all `K = num_outputs()` outputs ONCE for
+    /// `iter_idx` (including DART dropped-tree active score reconstruction) with **zero heap
+    /// allocations**.
+    pub fn prepare_iteration_gradients_for_dataset(
+        &mut self,
+        iter_idx: usize,
+        dataset: &QuantizedDataset,
+        targets: &TrainingTargets<'_>,
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        let obj = ObjectiveDispatch::Builtin(self.objective);
+        self.prepare_iteration_gradients_impl(iter_idx, Some(dataset), obj, targets, pool)
     }
 
     /// Zero-allocation iteration gradient & GOSS preparation for an arbitrary custom [`Objective`].
@@ -1634,6 +2470,26 @@ impl GbdtWorkspace {
     ) -> Result<()> {
         self.prepare_iteration_gradients_impl(
             iter_idx,
+            None,
+            ObjectiveDispatch::Custom(objective),
+            targets,
+            pool,
+        )
+    }
+
+    /// Zero-allocation iteration gradient, DART active-score reconstruction, and GOSS preparation
+    /// for an arbitrary custom [`Objective`].
+    pub fn prepare_iteration_gradients_for_dataset_with_objective(
+        &mut self,
+        iter_idx: usize,
+        dataset: &QuantizedDataset,
+        objective: &dyn Objective,
+        targets: &TrainingTargets<'_>,
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        self.prepare_iteration_gradients_impl(
+            iter_idx,
+            Some(dataset),
             ObjectiveDispatch::Custom(objective),
             targets,
             pool,
@@ -1643,6 +2499,7 @@ impl GbdtWorkspace {
     pub(crate) fn prepare_iteration_gradients_impl(
         &mut self,
         iter_idx: usize,
+        dataset: Option<&QuantizedDataset>,
         objective: ObjectiveDispatch<'_>,
         targets: &TrainingTargets<'_>,
         pool: &ThreadPool,
@@ -1662,16 +2519,377 @@ impl GbdtWorkspace {
             });
         }
 
-        objective.compute_all_gradients_with_scratch(
-            self.scores.as_slice(),
-            targets,
-            self.grads.as_mut_slice(),
-            self.lambdarank_scratch.as_mut(),
-            pool,
-        )?;
+        if let BoostingType::Dart(dart) = self.config.boosting {
+            self.select_dart_dropped_iters(iter_idx, dart)?;
+            if self.dart_has_dropped {
+                let ds = dataset.ok_or_else(|| ArborError::InvalidData {
+                    context: "GbdtWorkspace::prepare_iteration_gradients",
+                    reason: "BoostingType::Dart with dropped trees requires prepare_iteration_gradients_for_dataset"
+                        .to_string(),
+                })?;
+                self.compute_dart_fit_scores(iter_idx, ds, pool)?;
+            }
+        }
+
+        let eval_scores = match self.config.boosting {
+            BoostingType::Gbdt => self.scores.as_slice(),
+            BoostingType::Rf => self.rf_init_scores.as_slice(),
+            BoostingType::Dart(_) => {
+                if self.dart_has_dropped {
+                    self.dart_fit_scores.as_slice()
+                } else {
+                    self.scores.as_slice()
+                }
+            }
+        };
+
+        let seed = self.config.determinism.seed;
+        match self.config.grad_hess_precision {
+            GradHessPrecision::F32 => {
+                objective.compute_all_gradients_with_scratch(
+                    eval_scores,
+                    targets,
+                    seed,
+                    iter_idx as u64,
+                    self.grads.as_mut_slice(),
+                    self.lambdarank_scratch.as_mut(),
+                    pool,
+                )?;
+            }
+            GradHessPrecision::F64 => {
+                objective.compute_all_gradients_with_scratch_f64(
+                    eval_scores,
+                    targets,
+                    seed,
+                    iter_idx as u64,
+                    self.grads_f64.as_mut_slice(),
+                    self.lambdarank_scratch.as_mut(),
+                    pool,
+                )?;
+            }
+        }
         self.apply_goss_to_gradients(iter_idx)?;
         self.prepared_grad_iter = Some(iter_idx);
         Ok(())
+    }
+
+    /// Deterministically selects dropped prior boosting iterations for DART round `iter_idx`
+    /// (`0`-ULP `1T == NT`, zero heap allocations).
+    fn select_dart_dropped_iters(&mut self, iter_idx: usize, dart: DartConfig) -> Result<()> {
+        let m_est = self.config.n_estimators as usize;
+        if iter_idx >= m_est {
+            return Err(ArborError::InvalidData {
+                context: "GbdtWorkspace::select_dart_dropped_iters",
+                reason: format!(
+                    "DART iteration index {iter_idx} exceeds configured n_estimators ({m_est})"
+                ),
+            });
+        }
+        let t = self.dart_iter_weights.len();
+        if t != iter_idx {
+            return Err(ArborError::InvalidData {
+                context: "GbdtWorkspace::select_dart_dropped_iters",
+                reason: format!(
+                    "DART iteration index mismatch: expected iter_idx={t}, got {iter_idx}"
+                ),
+            });
+        }
+        self.dart_dropped_iters.clear();
+        let eta = self.config.learning_rate;
+
+        if iter_idx == 0 || dart.drop_rate == 0.0 {
+            self.dart_has_dropped = false;
+            self.dart_current_shrinkage = eta;
+            self.dart_current_drop_scale = 1.0;
+            return Ok(());
+        }
+
+        let eff_drop_seed = dart
+            .drop_seed
+            .unwrap_or(self.config.determinism.seed ^ DART_SEED_DOMAIN);
+        let round_seed = eff_drop_seed ^ (iter_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut rng = Xoshiro256PlusPlus::from_seed(round_seed);
+
+        let u_skip = rng.next_f64();
+        if dart.skip_drop > 0.0 && (dart.skip_drop >= 1.0 || u_skip < dart.skip_drop) {
+            self.dart_has_dropped = false;
+            self.dart_current_shrinkage = eta;
+            self.dart_current_drop_scale = 1.0;
+            return Ok(());
+        }
+
+        let sum_w: f64 = self.dart_iter_weights[..t].iter().sum();
+        for s in 0..t {
+            let p_s = if dart.uniform_drop || sum_w <= 0.0 {
+                dart.drop_rate
+            } else {
+                (dart.drop_rate * self.dart_iter_weights[s] * ((t as f64) / sum_w)).clamp(0.0, 1.0)
+            };
+            if rng.next_f64() < p_s {
+                self.dart_dropped_iters.push(s);
+            }
+        }
+        if self.dart_dropped_iters.is_empty() {
+            self.dart_dropped_iters.push(rng.next_usize_below(t));
+        }
+        if let Some(cap) = dart.max_drop
+            && self.dart_dropped_iters.len() > cap as usize
+        {
+            let len = self.dart_dropped_iters.len();
+            for i in (1..len).rev() {
+                let j = rng.next_usize_below(i + 1);
+                self.dart_dropped_iters.swap(i, j);
+            }
+            self.dart_dropped_iters.truncate(cap as usize);
+            self.dart_dropped_iters.sort_unstable();
+        }
+
+        let k_f = self.dart_dropped_iters.len() as f64;
+        self.dart_has_dropped = true;
+        if dart.xgboost_dart_mode {
+            self.dart_current_shrinkage = eta / (k_f + 1.0);
+            self.dart_current_drop_scale = k_f / (k_f + 1.0);
+        } else {
+            self.dart_current_shrinkage = eta / (k_f + eta);
+            self.dart_current_drop_scale = k_f / (k_f + eta);
+        }
+        Ok(())
+    }
+
+    /// Reconstructs active non-dropped training scores `self.dart_fit_scores` in `O(N * min(k, t-k))`
+    /// with zero heap allocations and `0`-ULP `1T == NT` parity.
+    fn compute_dart_fit_scores(
+        &mut self,
+        iter_idx: usize,
+        dataset: &QuantizedDataset,
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        let t = iter_idx;
+        let k_drop = self.dart_dropped_iters.len();
+        let k_out = self.num_outputs;
+        let n_rows = self.n_rows;
+
+        if 2 * k_drop <= t {
+            self.dart_fit_scores
+                .as_mut_slice()
+                .copy_from_slice(self.scores.as_slice());
+            let dart_nodes = &self.dart_quant_nodes;
+            let dart_cats = &self.dart_quant_cat_bitsets;
+            let spans = &self.dart_tree_spans;
+            let dropped = &self.dart_dropped_iters;
+            let dst = self.dart_fit_scores.as_mut_slice();
+
+            Self::apply_quant_rows_parallel(n_rows, k_out, dst, pool, |r, row_scores| {
+                for &s in dropped {
+                    for (c, score_slot) in row_scores.iter_mut().enumerate() {
+                        let span = spans[s * k_out + c];
+                        let q_nodes = &dart_nodes[span.node_start..span.node_start + span.node_len];
+                        let q_cats = &dart_cats[span.cat_start..span.cat_start + span.cat_len];
+                        *score_slot -= eval_quant_tree(q_nodes, q_cats, dataset, r)?;
+                    }
+                }
+                Ok(())
+            })?;
+        } else {
+            self.dart_fit_scores
+                .as_mut_slice()
+                .copy_from_slice(self.dart_init_scores.as_slice());
+            if k_drop < t {
+                self.dart_is_dropped[..t].fill(0);
+                for &s in &self.dart_dropped_iters {
+                    self.dart_is_dropped[s] = 1;
+                }
+                let dart_nodes = &self.dart_quant_nodes;
+                let dart_cats = &self.dart_quant_cat_bitsets;
+                let spans = &self.dart_tree_spans;
+                let is_dropped = &self.dart_is_dropped[..t];
+                let dst = self.dart_fit_scores.as_mut_slice();
+
+                Self::apply_quant_rows_parallel(n_rows, k_out, dst, pool, |r, row_scores| {
+                    for (s, &flag) in is_dropped.iter().enumerate() {
+                        if flag != 0 {
+                            continue;
+                        }
+                        for (c, score_slot) in row_scores.iter_mut().enumerate() {
+                            let span = spans[s * k_out + c];
+                            let q_nodes =
+                                &dart_nodes[span.node_start..span.node_start + span.node_len];
+                            let q_cats = &dart_cats[span.cat_start..span.cat_start + span.cat_len];
+                            *score_slot += eval_quant_tree(q_nodes, q_cats, dataset, r)?;
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies a per-row quantized score update over `0..n_rows` across disjoint row chunks of
+    /// row-major `scores` (`len == n_rows * k_out`) with zero heap allocations and `0`-ULP `1T == NT`.
+    fn apply_quant_rows_parallel<F>(
+        n_rows: usize,
+        k_out: usize,
+        scores: &mut [f64],
+        pool: &ThreadPool,
+        row_fn: F,
+    ) -> Result<()>
+    where
+        F: Fn(usize, &mut [f64]) -> Result<()> + Sync,
+    {
+        if n_rows < PARALLEL_OOB_MIN_ROWS || pool.num_threads() <= 1 {
+            for r in 0..n_rows {
+                row_fn(r, &mut scores[r * k_out..(r + 1) * k_out])?;
+            }
+            return Ok(());
+        }
+        let parts = pool
+            .num_threads()
+            .min(n_rows / (PARALLEL_OOB_MIN_ROWS / 2).max(1))
+            .clamp(1, MAX_PARALLEL_SLOTS);
+        if parts <= 1 {
+            for r in 0..n_rows {
+                row_fn(r, &mut scores[r * k_out..(r + 1) * k_out])?;
+            }
+            return Ok(());
+        }
+
+        let slots: [OobScoreChunkSlot<'_>; MAX_PARALLEL_SLOTS] =
+            [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_PARALLEL_SLOTS];
+        let base = n_rows / parts;
+        let rem = n_rows % parts;
+        let mut rest_scores: &mut [f64] = scores;
+        let mut row_start = 0usize;
+
+        for (tid, slot) in slots.iter().take(parts).enumerate() {
+            let len = base + usize::from(tid < rem);
+            let (head, tail) = rest_scores.split_at_mut(len * k_out);
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((row_start..row_start + len, row_start, head));
+            row_start += len;
+            rest_scores = tail;
+        }
+
+        let first_err_idx = AtomicUsize::new(usize::MAX);
+        let first_err: Mutex<Option<ArborError>> = Mutex::new(None);
+        let row_fn_ref = &row_fn;
+
+        pool.broadcast(|tid, _| {
+            if tid >= parts {
+                return;
+            }
+            let Some((row_range, base_row, scores_chunk)) =
+                slots[tid].lock().unwrap_or_else(|e| e.into_inner()).take()
+            else {
+                return;
+            };
+            for r in row_range {
+                let local = r - base_row;
+                if let Err(err) =
+                    row_fn_ref(r, &mut scores_chunk[local * k_out..(local + 1) * k_out])
+                {
+                    if r < first_err_idx.fetch_min(r, Ordering::Relaxed) {
+                        *first_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                    }
+                    return;
+                }
+            }
+        });
+
+        if first_err_idx.load(Ordering::Relaxed) != usize::MAX {
+            return Err(take_parallel_error(first_err, "apply_quant_rows_parallel"));
+        }
+        Ok(())
+    }
+
+    /// Applies exact per-row leaf rescaling delta `canonicalize_zero(v_old * alpha_drop) - v_old`
+    /// for all DART dropped iterations onto pre-quantized validation `val_scores` BEFORE the
+    /// workspace scales `dart_quant_nodes` in-place (zero heap allocations, `0`-ULP `1T == NT`).
+    pub(crate) fn apply_dart_dropped_delta_to_quantized_eval(
+        &self,
+        dataset: &QuantizedDataset,
+        val_scores: &mut [f64],
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        if !self.dart_has_dropped {
+            return Ok(());
+        }
+        let n_val = dataset.n_rows();
+        let k_out = self.num_outputs;
+        check_slice_shape(
+            "GbdtWorkspace::apply_dart_dropped_delta_to_quantized_eval",
+            val_scores.len(),
+            n_val,
+            k_out,
+        )?;
+        let alpha = self.dart_current_drop_scale;
+        let dart_nodes = &self.dart_quant_nodes;
+        let dart_cats = &self.dart_quant_cat_bitsets;
+        let spans = &self.dart_tree_spans;
+        let dropped = &self.dart_dropped_iters;
+
+        Self::apply_quant_rows_parallel(n_val, k_out, val_scores, pool, |r, row_scores| {
+            for &s in dropped {
+                for (c, score_slot) in row_scores.iter_mut().enumerate() {
+                    let span = spans[s * k_out + c];
+                    let q_nodes = &dart_nodes[span.node_start..span.node_start + span.node_len];
+                    let q_cats = &dart_cats[span.cat_start..span.cat_start + span.cat_len];
+                    let v_old = eval_quant_tree(q_nodes, q_cats, dataset, r)?;
+                    let v_new = canonicalize_zero(v_old * alpha);
+                    *score_slot += v_new - v_old;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Applies exact per-row leaf rescaling delta `canonicalize_zero(v_old * alpha_drop) - v_old`
+    /// for all DART dropped iterations onto row-major bin validation `val_scores` BEFORE the
+    /// workspace scales `dart_quant_nodes` in-place (zero heap allocations, `0`-ULP `1T == NT`).
+    pub(crate) fn apply_dart_dropped_delta_to_block_eval(
+        &self,
+        eval_bins: &[u16],
+        n_val_rows: usize,
+        val_scores: &mut [f64],
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        if !self.dart_has_dropped {
+            return Ok(());
+        }
+        let n_features = self.n_features;
+        let k_out = self.num_outputs;
+        check_slice_shape(
+            "GbdtWorkspace::apply_dart_dropped_delta_to_block_eval",
+            eval_bins.len(),
+            n_val_rows,
+            n_features,
+        )?;
+        check_slice_shape(
+            "GbdtWorkspace::apply_dart_dropped_delta_to_block_eval",
+            val_scores.len(),
+            n_val_rows,
+            k_out,
+        )?;
+        let alpha = self.dart_current_drop_scale;
+        let dart_nodes = &self.dart_quant_nodes;
+        let dart_cats = &self.dart_quant_cat_bitsets;
+        let spans = &self.dart_tree_spans;
+        let dropped = &self.dart_dropped_iters;
+
+        Self::apply_quant_rows_parallel(n_val_rows, k_out, val_scores, pool, |r, row_scores| {
+            let row_bins = &eval_bins[r * n_features..(r + 1) * n_features];
+            for &s in dropped {
+                for (c, score_slot) in row_scores.iter_mut().enumerate() {
+                    let span = spans[s * k_out + c];
+                    let q_nodes = &dart_nodes[span.node_start..span.node_start + span.node_len];
+                    let q_cats = &dart_cats[span.cat_start..span.cat_start + span.cat_len];
+                    let v_old = eval_quant_tree_row_bins(q_nodes, q_cats, row_bins);
+                    let v_new = canonicalize_zero(v_old * alpha);
+                    *score_slot += v_new - v_old;
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Applies strictly `O(N)` zero-allocation GOSS selection and small-gradient amplification
@@ -1697,36 +2915,73 @@ impl GbdtWorkspace {
 
         let k = self.num_outputs;
         let fact = (1.0 - goss.top_rate) / goss.other_rate;
-        let grads_slice = self.grads.as_slice();
 
-        if k == 1 {
-            for (row, slot) in self.goss_rank_buf.iter_mut().enumerate() {
-                let mag = f64::from(grads_slice[row].grad).abs();
-                if !mag.is_finite() {
-                    return Err(ArborError::InvalidFloat {
-                        context: "GbdtWorkspace::apply_goss_to_gradients",
-                        index: row,
-                        value: mag,
-                    });
+        match self.config.grad_hess_precision {
+            GradHessPrecision::F32 => {
+                let grads_slice = self.grads.as_slice();
+                if k == 1 {
+                    for (row, slot) in self.goss_rank_buf.iter_mut().enumerate() {
+                        let mag = f64::from(grads_slice[row].grad).abs();
+                        if !mag.is_finite() {
+                            return Err(ArborError::InvalidFloat {
+                                context: "GbdtWorkspace::apply_goss_to_gradients",
+                                index: row,
+                                value: mag,
+                            });
+                        }
+                        let desc_bits = !(mag + 0.0).to_bits();
+                        *slot = (desc_bits, row as u32);
+                    }
+                } else {
+                    for (row, slot) in self.goss_rank_buf.iter_mut().enumerate() {
+                        let mut mag = 0.0_f64;
+                        for out_idx in 0..k {
+                            mag += f64::from(grads_slice[out_idx * n + row].grad).abs();
+                        }
+                        if !mag.is_finite() {
+                            return Err(ArborError::InvalidFloat {
+                                context: "GbdtWorkspace::apply_goss_to_gradients",
+                                index: row,
+                                value: mag,
+                            });
+                        }
+                        let desc_bits = !(mag + 0.0).to_bits();
+                        *slot = (desc_bits, row as u32);
+                    }
                 }
-                let desc_bits = !(mag + 0.0).to_bits();
-                *slot = (desc_bits, row as u32);
             }
-        } else {
-            for (row, slot) in self.goss_rank_buf.iter_mut().enumerate() {
-                let mut mag = 0.0_f64;
-                for out_idx in 0..k {
-                    mag += f64::from(grads_slice[out_idx * n + row].grad).abs();
+            GradHessPrecision::F64 => {
+                let grads_slice = self.grads_f64.as_slice();
+                if k == 1 {
+                    for (row, slot) in self.goss_rank_buf.iter_mut().enumerate() {
+                        let mag = grads_slice[row].grad.abs();
+                        if !mag.is_finite() {
+                            return Err(ArborError::InvalidFloat {
+                                context: "GbdtWorkspace::apply_goss_to_gradients",
+                                index: row,
+                                value: mag,
+                            });
+                        }
+                        let desc_bits = !(mag + 0.0).to_bits();
+                        *slot = (desc_bits, row as u32);
+                    }
+                } else {
+                    for (row, slot) in self.goss_rank_buf.iter_mut().enumerate() {
+                        let mut mag = 0.0_f64;
+                        for out_idx in 0..k {
+                            mag += grads_slice[out_idx * n + row].grad.abs();
+                        }
+                        if !mag.is_finite() {
+                            return Err(ArborError::InvalidFloat {
+                                context: "GbdtWorkspace::apply_goss_to_gradients",
+                                index: row,
+                                value: mag,
+                            });
+                        }
+                        let desc_bits = !(mag + 0.0).to_bits();
+                        *slot = (desc_bits, row as u32);
+                    }
                 }
-                if !mag.is_finite() {
-                    return Err(ArborError::InvalidFloat {
-                        context: "GbdtWorkspace::apply_goss_to_gradients",
-                        index: row,
-                        value: mag,
-                    });
-                }
-                let desc_bits = !(mag + 0.0).to_bits();
-                *slot = (desc_bits, row as u32);
             }
         }
 
@@ -1749,31 +3004,95 @@ impl GbdtWorkspace {
         let rem_pool = n - top_k;
         let mut seen_small = 0usize;
         let mut picked_other = 0usize;
-        let grads_mut = self.grads.as_mut_slice();
 
-        for row in 0..n {
-            if self.goss_state[row] != 0 {
-                continue;
-            }
-            let remaining_select = other_k - picked_other;
-            let remaining_total = rem_pool - seen_small;
-            seen_small += 1;
-            let take = if remaining_select == 0 {
-                false
-            } else if remaining_select == remaining_total {
-                true
-            } else {
-                splitmix_next_usize_below(&mut rng, remaining_total) < remaining_select
-            };
-            if take {
-                self.goss_state[row] = 2;
-                self.goss_multipliers[row] = fact;
-                for out_idx in 0..k {
-                    let gh = &mut grads_mut[out_idx * n + row];
-                    gh.grad = (f64::from(gh.grad) * fact) as f32;
-                    gh.hess = (f64::from(gh.hess) * fact) as f32;
+        match self.config.grad_hess_precision {
+            GradHessPrecision::F32 => {
+                let grads_mut = self.grads.as_mut_slice();
+                for row in 0..n {
+                    if self.goss_state[row] != 0 {
+                        continue;
+                    }
+                    let remaining_select = other_k - picked_other;
+                    let remaining_total = rem_pool - seen_small;
+                    seen_small += 1;
+                    let take = if remaining_select == 0 {
+                        false
+                    } else if remaining_select == remaining_total {
+                        true
+                    } else {
+                        splitmix_next_usize_below(&mut rng, remaining_total) < remaining_select
+                    };
+                    if take {
+                        self.goss_state[row] = 2;
+                        self.goss_multipliers[row] = fact;
+                        for out_idx in 0..k {
+                            let gh = &mut grads_mut[out_idx * n + row];
+                            let g32 = (f64::from(gh.grad) * fact) as f32;
+                            let h32 = (f64::from(gh.hess) * fact) as f32;
+                            if !g32.is_finite() {
+                                return Err(ArborError::InvalidFloat {
+                                    context: "GbdtWorkspace::apply_goss_to_gradients",
+                                    index: row,
+                                    value: f64::from(g32),
+                                });
+                            }
+                            if !h32.is_finite() {
+                                return Err(ArborError::InvalidFloat {
+                                    context: "GbdtWorkspace::apply_goss_to_gradients",
+                                    index: row,
+                                    value: f64::from(h32),
+                                });
+                            }
+                            gh.grad = g32;
+                            gh.hess = h32;
+                        }
+                        picked_other += 1;
+                    }
                 }
-                picked_other += 1;
+            }
+            GradHessPrecision::F64 => {
+                let grads_mut = self.grads_f64.as_mut_slice();
+                for row in 0..n {
+                    if self.goss_state[row] != 0 {
+                        continue;
+                    }
+                    let remaining_select = other_k - picked_other;
+                    let remaining_total = rem_pool - seen_small;
+                    seen_small += 1;
+                    let take = if remaining_select == 0 {
+                        false
+                    } else if remaining_select == remaining_total {
+                        true
+                    } else {
+                        splitmix_next_usize_below(&mut rng, remaining_total) < remaining_select
+                    };
+                    if take {
+                        self.goss_state[row] = 2;
+                        self.goss_multipliers[row] = fact;
+                        for out_idx in 0..k {
+                            let gh = &mut grads_mut[out_idx * n + row];
+                            let g64 = gh.grad * fact;
+                            let h64 = gh.hess * fact;
+                            if !g64.is_finite() {
+                                return Err(ArborError::InvalidFloat {
+                                    context: "GbdtWorkspace::apply_goss_to_gradients",
+                                    index: row,
+                                    value: g64,
+                                });
+                            }
+                            if !h64.is_finite() {
+                                return Err(ArborError::InvalidFloat {
+                                    context: "GbdtWorkspace::apply_goss_to_gradients",
+                                    index: row,
+                                    value: h64,
+                                });
+                            }
+                            gh.grad = g64;
+                            gh.hess = h64;
+                        }
+                        picked_other += 1;
+                    }
+                }
             }
         }
 
@@ -1803,7 +3122,7 @@ impl GbdtWorkspace {
     ) -> Result<()> {
         let obj = ObjectiveDispatch::Builtin(self.objective);
         if self.prepared_grad_iter != Some(iter_idx) {
-            self.prepare_iteration_gradients_impl(iter_idx, obj, targets, pool)?;
+            self.prepare_iteration_gradients_impl(iter_idx, Some(dataset), obj, targets, pool)?;
         }
         self.build_tree_for_output_impl(
             iter_idx, output_idx, obj, dataset, mappers, targets, pool, out,
@@ -1826,7 +3145,7 @@ impl GbdtWorkspace {
     ) -> Result<()> {
         let obj = ObjectiveDispatch::Custom(objective);
         if self.prepared_grad_iter != Some(iter_idx) {
-            self.prepare_iteration_gradients_impl(iter_idx, obj, targets, pool)?;
+            self.prepare_iteration_gradients_impl(iter_idx, Some(dataset), obj, targets, pool)?;
         }
         self.build_tree_for_output_impl(
             iter_idx, output_idx, obj, dataset, mappers, targets, pool, out,
@@ -2351,7 +3670,7 @@ impl GbdtWorkspace {
         self.compile_bfs_into_buffer(dataset, mappers, out)?;
 
         // 7. Update training raw scores: in-bag rows via final leaf ranges + OOB rows via `quant_nodes`.
-        self.update_scores_after_tree(output_idx, bag_rows, dataset, pool)?;
+        self.update_scores_after_tree(iter_idx, output_idx, bag_rows, dataset, pool)?;
 
         // Clear prepared iteration marker after completing the final output channel so subsequent
         // iterations (or re-runs of the same `iter_idx`) always recompute fresh gradients.
@@ -2369,7 +3688,17 @@ impl GbdtWorkspace {
         targets: &TrainingTargets<'_>,
     ) -> Result<()> {
         let active = self.arena.indices.active();
-        let scores = self.scores.as_slice();
+        let scores = match self.config.boosting {
+            BoostingType::Gbdt => self.scores.as_slice(),
+            BoostingType::Rf => self.rf_init_scores.as_slice(),
+            BoostingType::Dart(_) => {
+                if self.dart_has_dropped {
+                    self.dart_fit_scores.as_slice()
+                } else {
+                    self.scores.as_slice()
+                }
+            }
+        };
         let goss_mults = self
             .goss_active_this_iter
             .then_some(self.goss_multipliers.as_slice());
@@ -2706,9 +4035,9 @@ impl GbdtWorkspace {
 
     /// Computes exact fixed-block totals into `self.block_totals[..num_blocks]` and returns their
     /// sequential left-associative sum (`1T == NT` bit-identical, zero heap allocations).
-    fn compute_fixed_block_totals(
+    fn compute_fixed_block_totals_generic<G: GradSample>(
         block_totals: &mut [HistBin],
-        leaf_grads: &[GradHess],
+        leaf_grads: &[G],
         block_size: usize,
         pool: &ThreadPool,
     ) -> (HistBin, usize) {
@@ -2728,7 +4057,7 @@ impl GbdtWorkspace {
                 let end = (start + block_size).min(n);
                 let mut acc = HistBin::zero();
                 for &gh in &leaf_grads[start..end] {
-                    acc.accumulate(gh);
+                    gh.accumulate_into(&mut acc);
                 }
                 *slot = acc;
             }
@@ -2758,7 +4087,7 @@ impl GbdtWorkspace {
                         let end = (start + block_size).min(n);
                         let mut acc = HistBin::zero();
                         for &gh in &leaf_grads[start..end] {
-                            acc.accumulate(gh);
+                            gh.accumulate_into(&mut acc);
                         }
                         *slot_val = acc;
                     }
@@ -2781,27 +4110,55 @@ impl GbdtWorkspace {
         pool: &ThreadPool,
     ) -> Result<HistBin> {
         let grad_off = self.active_output_idx * self.n_rows;
-        let grads_all = &self.grads.as_slice()[grad_off..grad_off + self.n_rows];
-        if !is_contiguous {
-            let _ = gather_ordered_grads(
-                &mut self.arena.ordered_grads,
-                grads_all,
-                &self.arena.indices.active()[range.as_range()],
-                pool,
-            )?;
+        let block_size = self.config.determinism.deterministic_row_block_size;
+        match self.config.grad_hess_precision {
+            GradHessPrecision::F32 => {
+                let grads_all = &self.grads.as_slice()[grad_off..grad_off + self.n_rows];
+                if !is_contiguous {
+                    let _ = gather_ordered_grads(
+                        &mut self.arena.ordered_grads,
+                        grads_all,
+                        &self.arena.indices.active()[range.as_range()],
+                        pool,
+                    )?;
+                }
+                let leaf_grads = if is_contiguous {
+                    &grads_all[range.as_range()]
+                } else {
+                    &self.arena.ordered_grads.as_slice()[..range.len]
+                };
+                let (total, _) = Self::compute_fixed_block_totals_generic(
+                    &mut self.block_totals,
+                    leaf_grads,
+                    block_size,
+                    pool,
+                );
+                Ok(total)
+            }
+            GradHessPrecision::F64 => {
+                let grads_all = &self.grads_f64.as_slice()[grad_off..grad_off + self.n_rows];
+                if !is_contiguous {
+                    let _ = gather_ordered_grads_f64(
+                        &mut self.arena.ordered_grads_f64,
+                        grads_all,
+                        &self.arena.indices.active()[range.as_range()],
+                        pool,
+                    )?;
+                }
+                let leaf_grads = if is_contiguous {
+                    &grads_all[range.as_range()]
+                } else {
+                    &self.arena.ordered_grads_f64.as_slice()[..range.len]
+                };
+                let (total, _) = Self::compute_fixed_block_totals_generic(
+                    &mut self.block_totals,
+                    leaf_grads,
+                    block_size,
+                    pool,
+                );
+                Ok(total)
+            }
         }
-        let leaf_grads = if is_contiguous {
-            &grads_all[range.as_range()]
-        } else {
-            &self.arena.ordered_grads.as_slice()[..range.len]
-        };
-        let (total, _) = Self::compute_fixed_block_totals(
-            &mut self.block_totals,
-            leaf_grads,
-            self.config.determinism.deterministic_row_block_size,
-            pool,
-        );
-        Ok(total)
     }
 
     /// Zeroes active `tree_features` bins inside `slot` without touching unused features.
@@ -2833,15 +4190,30 @@ impl GbdtWorkspace {
         pool: &ThreadPool,
     ) -> Result<HistBin> {
         let leaf_rows = range.len;
-        if !is_contiguous {
-            let grad_off = self.active_output_idx * self.n_rows;
-            let grads_all = &self.grads.as_slice()[grad_off..grad_off + self.n_rows];
-            let _ = gather_ordered_grads(
-                &mut self.arena.ordered_grads,
-                grads_all,
-                &self.arena.indices.active()[range.as_range()],
-                pool,
-            )?;
+        let grad_off = self.active_output_idx * self.n_rows;
+        match self.config.grad_hess_precision {
+            GradHessPrecision::F32 => {
+                if !is_contiguous {
+                    let grads_all = &self.grads.as_slice()[grad_off..grad_off + self.n_rows];
+                    let _ = gather_ordered_grads(
+                        &mut self.arena.ordered_grads,
+                        grads_all,
+                        &self.arena.indices.active()[range.as_range()],
+                        pool,
+                    )?;
+                }
+            }
+            GradHessPrecision::F64 => {
+                if !is_contiguous {
+                    let grads_all = &self.grads_f64.as_slice()[grad_off..grad_off + self.n_rows];
+                    let _ = gather_ordered_grads_f64(
+                        &mut self.arena.ordered_grads_f64,
+                        grads_all,
+                        &self.arena.indices.active()[range.as_range()],
+                        pool,
+                    )?;
+                }
+            }
         }
 
         let use_row_wise = self.should_use_row_wise(leaf_rows, pool.num_threads());
@@ -2883,15 +4255,37 @@ impl GbdtWorkspace {
         let leaf_rows = range.len;
         let b_row = self.config.determinism.deterministic_row_block_size;
         let grad_off = self.active_output_idx * self.n_rows;
-        let grads_all = &self.grads.as_slice()[grad_off..grad_off + self.n_rows];
-        let leaf_grads = if is_contiguous {
-            &grads_all[range.as_range()]
-        } else {
-            &self.arena.ordered_grads.as_slice()[..leaf_rows]
-        };
 
-        let (leaf_total, num_blocks) =
-            Self::compute_fixed_block_totals(&mut self.block_totals, leaf_grads, b_row, pool);
+        let (leaf_total, num_blocks) = match self.config.grad_hess_precision {
+            GradHessPrecision::F32 => {
+                let grads_all = &self.grads.as_slice()[grad_off..grad_off + self.n_rows];
+                let leaf_grads = if is_contiguous {
+                    &grads_all[range.as_range()]
+                } else {
+                    &self.arena.ordered_grads.as_slice()[..leaf_rows]
+                };
+                Self::compute_fixed_block_totals_generic(
+                    &mut self.block_totals,
+                    leaf_grads,
+                    b_row,
+                    pool,
+                )
+            }
+            GradHessPrecision::F64 => {
+                let grads_all = &self.grads_f64.as_slice()[grad_off..grad_off + self.n_rows];
+                let leaf_grads = if is_contiguous {
+                    &grads_all[range.as_range()]
+                } else {
+                    &self.arena.ordered_grads_f64.as_slice()[..leaf_rows]
+                };
+                Self::compute_fixed_block_totals_generic(
+                    &mut self.block_totals,
+                    leaf_grads,
+                    b_row,
+                    pool,
+                )
+            }
+        };
 
         if self.active_exec_groups.is_empty() {
             return Ok(leaf_total);
@@ -2958,21 +4352,39 @@ impl GbdtWorkspace {
         let leaf_rows = range.len;
         let n_threads = pool.num_threads();
         let block_size = self.config.determinism.deterministic_row_block_size;
+        let grad_off = self.active_output_idx * self.n_rows;
 
         if !use_row_wise {
-            let grad_off = self.active_output_idx * self.n_rows;
-            let grads_all = &self.grads.as_slice()[grad_off..grad_off + self.n_rows];
-            let leaf_grads = if is_contiguous {
-                &grads_all[range.as_range()]
-            } else {
-                &self.arena.ordered_grads.as_slice()[..leaf_rows]
+            let (leaf_total, _) = match self.config.grad_hess_precision {
+                GradHessPrecision::F32 => {
+                    let grads_all = &self.grads.as_slice()[grad_off..grad_off + self.n_rows];
+                    let leaf_grads = if is_contiguous {
+                        &grads_all[range.as_range()]
+                    } else {
+                        &self.arena.ordered_grads.as_slice()[..leaf_rows]
+                    };
+                    Self::compute_fixed_block_totals_generic(
+                        &mut self.block_totals,
+                        leaf_grads,
+                        block_size,
+                        pool,
+                    )
+                }
+                GradHessPrecision::F64 => {
+                    let grads_all = &self.grads_f64.as_slice()[grad_off..grad_off + self.n_rows];
+                    let leaf_grads = if is_contiguous {
+                        &grads_all[range.as_range()]
+                    } else {
+                        &self.arena.ordered_grads_f64.as_slice()[..leaf_rows]
+                    };
+                    Self::compute_fixed_block_totals_generic(
+                        &mut self.block_totals,
+                        leaf_grads,
+                        block_size,
+                        pool,
+                    )
+                }
             };
-            let (leaf_total, _) = Self::compute_fixed_block_totals(
-                &mut self.block_totals,
-                leaf_grads,
-                block_size,
-                pool,
-            );
             if !self.active_exec_groups.is_empty() {
                 self.build_single_pass_col_wise(
                     slot,
@@ -2990,127 +4402,202 @@ impl GbdtWorkspace {
         }
 
         if n_threads <= 1 || leaf_rows <= block_size {
-            let grad_off = self.active_output_idx * self.n_rows;
-            let grads_all = &self.grads.as_slice()[grad_off..grad_off + self.n_rows];
-            let leaf_grads = if is_contiguous {
-                &grads_all[range.as_range()]
-            } else {
-                &self.arena.ordered_grads.as_slice()[..leaf_rows]
+            let (leaf_total, _) = match self.config.grad_hess_precision {
+                GradHessPrecision::F32 => {
+                    let grads_all = &self.grads.as_slice()[grad_off..grad_off + self.n_rows];
+                    let leaf_grads = if is_contiguous {
+                        &grads_all[range.as_range()]
+                    } else {
+                        &self.arena.ordered_grads.as_slice()[..leaf_rows]
+                    };
+                    Self::compute_fixed_block_totals_generic(
+                        &mut self.block_totals,
+                        leaf_grads,
+                        block_size,
+                        pool,
+                    )
+                }
+                GradHessPrecision::F64 => {
+                    let grads_all = &self.grads_f64.as_slice()[grad_off..grad_off + self.n_rows];
+                    let leaf_grads = if is_contiguous {
+                        &grads_all[range.as_range()]
+                    } else {
+                        &self.arena.ordered_grads_f64.as_slice()[..leaf_rows]
+                    };
+                    Self::compute_fixed_block_totals_generic(
+                        &mut self.block_totals,
+                        leaf_grads,
+                        block_size,
+                        pool,
+                    )
+                }
             };
-            let (leaf_total, _) = Self::compute_fixed_block_totals(
-                &mut self.block_totals,
-                leaf_grads,
-                block_size,
-                pool,
-            );
             if !self.active_exec_groups.is_empty() {
                 self.build_single_pass_row_wise(slot, range, is_contiguous, leaf_total)?;
             }
             return Ok(leaf_total);
         }
 
-        // Fast 1-wave row-parallel `RowMajorMultiValBin` build across `parts` balanced chunks.
-        let rmb = self
-            .row_major_bin
-            .as_ref()
-            .ok_or_else(|| ArborError::InvalidData {
-                context: "build_leaf_histogram_fast",
-                reason: "row-wise mode selected without materialized RowMajorMultiValBin"
-                    .to_string(),
-            })?;
+        match self.config.grad_hess_precision {
+            GradHessPrecision::F32 => {
+                let grads_all = &self.grads.as_slice()[grad_off..grad_off + self.n_rows];
+                let ordered_grads = &self.arena.ordered_grads.as_slice()[..leaf_rows];
+                Self::build_leaf_histogram_fast_row_wise_generic(
+                    self.row_major_bin.as_ref(),
+                    self.all_features_active,
+                    &self.active_exec_groups,
+                    &self.active_chunk_mask,
+                    &self.layout,
+                    &self.tree_features_slot_ordered,
+                    &mut self.arena.histograms,
+                    &mut self.arena.thread_scratch,
+                    self.arena.indices.active(),
+                    grads_all,
+                    ordered_grads,
+                    slot,
+                    range,
+                    is_contiguous,
+                    block_size,
+                    pool,
+                )
+            }
+            GradHessPrecision::F64 => {
+                let grads_all = &self.grads_f64.as_slice()[grad_off..grad_off + self.n_rows];
+                let ordered_grads = &self.arena.ordered_grads_f64.as_slice()[..leaf_rows];
+                Self::build_leaf_histogram_fast_row_wise_generic(
+                    self.row_major_bin.as_ref(),
+                    self.all_features_active,
+                    &self.active_exec_groups,
+                    &self.active_chunk_mask,
+                    &self.layout,
+                    &self.tree_features_slot_ordered,
+                    &mut self.arena.histograms,
+                    &mut self.arena.thread_scratch,
+                    self.arena.indices.active(),
+                    grads_all,
+                    ordered_grads,
+                    slot,
+                    range,
+                    is_contiguous,
+                    block_size,
+                    pool,
+                )
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_leaf_histogram_fast_row_wise_generic<G: GbdtGradExt>(
+        row_major_bin: Option<&RowMajorMultiValBin>,
+        all_features_active: bool,
+        active_exec_groups: &[u32],
+        active_chunk_mask: &[u64],
+        layout: &LeafHistLayout,
+        tree_features_slot_ordered: &[usize],
+        histograms: &mut HistogramPool,
+        thread_scratch: &mut arborsum_core::arena::PerThreadScratch<ThreadBuildScratch>,
+        indices_active: &[u32],
+        grads_all: &[G],
+        ordered_grads: &[G],
+        slot: usize,
+        range: NodeRange,
+        is_contiguous: bool,
+        block_size: usize,
+        pool: &ThreadPool,
+    ) -> Result<HistBin> {
+        let leaf_rows = range.len;
+        let n_threads = pool.num_threads();
+        let rmb = row_major_bin.ok_or_else(|| ArborError::InvalidData {
+            context: "build_leaf_histogram_fast",
+            reason: "row-wise mode selected without materialized RowMajorMultiValBin".to_string(),
+        })?;
         let parts = n_threads
             .min(leaf_rows.div_ceil(block_size))
             .min(MAX_PARALLEL_SLOTS);
 
-        let (act_groups, act_mask) = if self.all_features_active {
+        let (act_groups, act_mask) = if all_features_active {
             (None, None)
         } else {
-            (
-                Some(self.active_exec_groups.as_slice()),
-                Some(self.active_chunk_mask.as_slice()),
-            )
+            (Some(active_exec_groups), Some(active_chunk_mask))
         };
-        let grad_off = self.active_output_idx * self.n_rows;
-        let grads_all = &self.grads.as_slice()[grad_off..grad_off + self.n_rows];
-        let ordered_grads = &self.arena.ordered_grads.as_slice()[..leaf_rows];
-        let leaf_indices = &self.arena.indices.active()[range.as_range()];
+        let leaf_indices = &indices_active[range.as_range()];
 
         let first_err_idx = AtomicUsize::new(usize::MAX);
         let first_err: Mutex<Option<ArborError>> = Mutex::new(None);
         let base_rows = leaf_rows / parts;
         let rem_rows = leaf_rows % parts;
 
-        self.arena
-            .thread_scratch
-            .for_each_thread(pool, |tid, scratch| {
-                if tid >= parts {
-                    return;
-                }
-                let c_start = tid * base_rows + tid.min(rem_rows);
-                let c_end = c_start + base_rows + usize::from(tid < rem_rows);
-                let chunk_grads = if is_contiguous {
-                    &grads_all[range.start + c_start..range.start + c_end]
-                } else {
-                    &ordered_grads[c_start..c_end]
-                };
-                let mut chunk_total = HistBin::zero();
-                for &gh in chunk_grads {
-                    chunk_total.accumulate(gh);
-                }
-                scratch.chunk_total = chunk_total;
+        thread_scratch.for_each_thread(pool, |tid, scratch| {
+            if tid >= parts {
+                return;
+            }
+            let c_start = tid * base_rows + tid.min(rem_rows);
+            let c_end = c_start + base_rows + usize::from(tid < rem_rows);
+            let chunk_grads = if is_contiguous {
+                &grads_all[range.start + c_start..range.start + c_end]
+            } else {
+                &ordered_grads[c_start..c_end]
+            };
+            let mut chunk_total = HistBin::zero();
+            for &gh in chunk_grads {
+                gh.accumulate_into(&mut chunk_total);
+            }
+            scratch.chunk_total = chunk_total;
 
-                let local_bins = scratch.local_hist.as_mut_slice();
-                let local_counts = scratch.local_counts.as_mut_slice();
+            let local_bins = scratch.local_hist.as_mut_slice();
+            let local_counts = scratch.local_counts.as_mut_slice();
 
-                let res = if is_contiguous {
-                    rmb.build_block_contiguous(
-                        (range.start + c_start)..(range.start + c_end),
-                        chunk_grads,
-                        chunk_total,
-                        act_groups,
-                        act_mask,
-                        local_bins,
-                        local_counts,
-                    )
-                } else {
-                    rmb.build_block_indexed(
-                        &leaf_indices[c_start..c_end],
-                        chunk_grads,
-                        chunk_total,
-                        act_groups,
-                        act_mask,
-                        local_bins,
-                        local_counts,
-                    )
-                };
-                if let Err(err) = res
-                    && tid < first_err_idx.fetch_min(tid, Ordering::Relaxed)
-                {
-                    *first_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
-                }
-            })?;
+            let res = if is_contiguous {
+                G::rmb_build_block_contiguous(
+                    rmb,
+                    (range.start + c_start)..(range.start + c_end),
+                    chunk_grads,
+                    chunk_total,
+                    act_groups,
+                    act_mask,
+                    local_bins,
+                    local_counts,
+                )
+            } else {
+                G::rmb_build_block_indexed(
+                    rmb,
+                    &leaf_indices[c_start..c_end],
+                    chunk_grads,
+                    chunk_total,
+                    act_groups,
+                    act_mask,
+                    local_bins,
+                    local_counts,
+                )
+            };
+            if let Err(err) = res
+                && tid < first_err_idx.fetch_min(tid, Ordering::Relaxed)
+            {
+                *first_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+            }
+        })?;
 
         if first_err_idx.load(Ordering::Relaxed) != usize::MAX {
             return Err(take_parallel_error(first_err, "build_leaf_histogram_fast"));
         }
 
         let mut leaf_total = HistBin::zero();
-        for scratch in self.arena.thread_scratch.iter().take(parts) {
+        for scratch in thread_scratch.iter().take(parts) {
             leaf_total.add_assign(scratch.chunk_total);
         }
 
-        if !self.tree_features_slot_ordered.is_empty() {
-            let (dst_bins, dst_counts) = self.arena.histograms.get_slot_and_counts_mut(slot)?;
+        if !tree_features_slot_ordered.is_empty() {
+            let (dst_bins, dst_counts) = histograms.get_slot_and_counts_mut(slot)?;
             Self::zero_active_features_in_slot(
-                &self.layout,
-                &self.tree_features_slot_ordered,
+                layout,
+                tree_features_slot_ordered,
                 dst_bins,
                 dst_counts,
             );
-            let scratches = self.arena.thread_scratch.as_padded_slice();
+            let scratches = thread_scratch.as_padded_slice();
             Self::merge_wave_into_slot(
-                &self.layout,
-                &self.tree_features_slot_ordered,
+                layout,
+                tree_features_slot_ordered,
                 dst_bins,
                 dst_counts,
                 scratches,
@@ -3148,35 +4635,72 @@ impl GbdtWorkspace {
             )
         };
         let grad_off = self.active_output_idx * self.n_rows;
-        let grads_all = &self.grads.as_slice()[grad_off..grad_off + self.n_rows];
-        let leaf_grads = if is_contiguous {
-            &grads_all[range.as_range()]
-        } else {
-            &self.arena.ordered_grads.as_slice()[..leaf_rows]
-        };
         let leaf_indices = &self.arena.indices.active()[range.as_range()];
         let (dst_bins, dst_counts) = self.arena.histograms.get_slot_and_counts_mut(slot)?;
 
-        if is_contiguous {
-            rmb.build_block_contiguous(
-                range.as_range(),
-                leaf_grads,
-                leaf_total,
-                act_groups,
-                act_mask,
-                dst_bins,
-                dst_counts,
-            )
-        } else {
-            rmb.build_block_indexed(
-                leaf_indices,
-                leaf_grads,
-                leaf_total,
-                act_groups,
-                act_mask,
-                dst_bins,
-                dst_counts,
-            )
+        match self.config.grad_hess_precision {
+            GradHessPrecision::F32 => {
+                let grads_all = &self.grads.as_slice()[grad_off..grad_off + self.n_rows];
+                let leaf_grads = if is_contiguous {
+                    &grads_all[range.as_range()]
+                } else {
+                    &self.arena.ordered_grads.as_slice()[..leaf_rows]
+                };
+                if is_contiguous {
+                    GradHess::rmb_build_block_contiguous(
+                        rmb,
+                        range.as_range(),
+                        leaf_grads,
+                        leaf_total,
+                        act_groups,
+                        act_mask,
+                        dst_bins,
+                        dst_counts,
+                    )
+                } else {
+                    GradHess::rmb_build_block_indexed(
+                        rmb,
+                        leaf_indices,
+                        leaf_grads,
+                        leaf_total,
+                        act_groups,
+                        act_mask,
+                        dst_bins,
+                        dst_counts,
+                    )
+                }
+            }
+            GradHessPrecision::F64 => {
+                let grads_all = &self.grads_f64.as_slice()[grad_off..grad_off + self.n_rows];
+                let leaf_grads = if is_contiguous {
+                    &grads_all[range.as_range()]
+                } else {
+                    &self.arena.ordered_grads_f64.as_slice()[..leaf_rows]
+                };
+                if is_contiguous {
+                    GradHessF64::rmb_build_block_contiguous(
+                        rmb,
+                        range.as_range(),
+                        leaf_grads,
+                        leaf_total,
+                        act_groups,
+                        act_mask,
+                        dst_bins,
+                        dst_counts,
+                    )
+                } else {
+                    GradHessF64::rmb_build_block_indexed(
+                        rmb,
+                        leaf_indices,
+                        leaf_grads,
+                        leaf_total,
+                        act_groups,
+                        act_mask,
+                        dst_bins,
+                        dst_counts,
+                    )
+                }
+            }
         }
     }
 
@@ -3196,7 +4720,95 @@ impl GbdtWorkspace {
         pool: &ThreadPool,
     ) -> Result<()> {
         let leaf_rows = range.len;
-        let n_active_groups = self.active_exec_groups.len();
+        let grad_off = self.active_output_idx * self.n_rows;
+        let leaf_indices = &self.arena.indices.active()[range.as_range()];
+        let (dst_bins, dst_counts) = self.arena.histograms.get_slot_and_counts_mut(slot)?;
+        match self.config.grad_hess_precision {
+            GradHessPrecision::F32 => {
+                let grads_all = &self.grads.as_slice()[grad_off..grad_off + self.n_rows];
+                let leaf_grads = if is_contiguous {
+                    &grads_all[range.as_range()]
+                } else {
+                    &self.arena.ordered_grads.as_slice()[..leaf_rows]
+                };
+                Self::build_single_pass_col_wise_generic(
+                    &self.execution_groups,
+                    &self.exec_group_spans,
+                    &self.exec_group_profiles,
+                    &self.active_exec_groups,
+                    &self.bundle_workspaces,
+                    self.layout.features(),
+                    self.n_rows,
+                    range,
+                    is_contiguous,
+                    range_sorted,
+                    leaf_indices,
+                    leaf_grads,
+                    leaf_total,
+                    deterministic_1buf,
+                    allow_parallel,
+                    dataset,
+                    dst_bins,
+                    dst_counts,
+                    pool,
+                )
+            }
+            GradHessPrecision::F64 => {
+                let grads_all = &self.grads_f64.as_slice()[grad_off..grad_off + self.n_rows];
+                let leaf_grads = if is_contiguous {
+                    &grads_all[range.as_range()]
+                } else {
+                    &self.arena.ordered_grads_f64.as_slice()[..leaf_rows]
+                };
+                Self::build_single_pass_col_wise_generic(
+                    &self.execution_groups,
+                    &self.exec_group_spans,
+                    &self.exec_group_profiles,
+                    &self.active_exec_groups,
+                    &self.bundle_workspaces,
+                    self.layout.features(),
+                    self.n_rows,
+                    range,
+                    is_contiguous,
+                    range_sorted,
+                    leaf_indices,
+                    leaf_grads,
+                    leaf_total,
+                    deterministic_1buf,
+                    allow_parallel,
+                    dataset,
+                    dst_bins,
+                    dst_counts,
+                    pool,
+                )
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_single_pass_col_wise_generic<G: GbdtGradExt>(
+        execution_groups: &[ExecutionGroup],
+        exec_group_spans: &[ExecGroupSpan],
+        exec_group_profiles: &[ExecGroupCostProfile],
+        active_exec_groups: &[u32],
+        bundle_workspaces: &[BundleWorkspace],
+        layout_feats: &[FeatureHistSlotMeta],
+        total_rows: usize,
+        range: NodeRange,
+        is_contiguous: bool,
+        range_sorted: bool,
+        leaf_indices: &[u32],
+        leaf_grads: &[G],
+        leaf_total: HistBin,
+        deterministic_1buf: bool,
+        allow_parallel: bool,
+        dataset: &QuantizedDataset,
+        dst_bins: &mut [HistBin],
+        dst_counts: &mut [u32],
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        let leaf_rows = range.len;
+        let n_active_groups = active_exec_groups.len();
         let active_threads = if !allow_parallel || n_active_groups <= 1 || pool.num_threads() <= 1 {
             1
         } else {
@@ -3206,23 +4818,7 @@ impl GbdtWorkspace {
         let columns = dataset.columns();
         let col_metas = dataset.column_metas();
         let bundles = dataset.bundles();
-        let layout_feats = self.layout.features();
-        let execution_groups = &self.execution_groups;
-        let exec_group_spans = &self.exec_group_spans;
-        let exec_group_profiles = &self.exec_group_profiles;
-        let active_exec_groups = &self.active_exec_groups;
-        let bundle_workspaces = &self.bundle_workspaces;
-        let total_rows = self.n_rows;
-        let grad_off = self.active_output_idx * self.n_rows;
-        let grads_all = &self.grads.as_slice()[grad_off..grad_off + self.n_rows];
-        let leaf_grads = if is_contiguous {
-            &grads_all[range.as_range()]
-        } else {
-            &self.arena.ordered_grads.as_slice()[..leaf_rows]
-        };
-        let leaf_indices = &self.arena.indices.active()[range.as_range()];
         let known_sorted = if range_sorted { Some(true) } else { None };
-        let (dst_bins, dst_counts) = self.arena.histograms.get_slot_and_counts_mut(slot)?;
 
         if active_threads <= 1 {
             for &g_u32 in active_exec_groups {
@@ -3337,7 +4933,89 @@ impl GbdtWorkspace {
         pool: &ThreadPool,
     ) -> Result<()> {
         let leaf_rows = range.len;
-        let n_active_groups = self.active_exec_groups.len();
+        let grad_off = self.active_output_idx * self.n_rows;
+        let block_totals = &self.block_totals[..num_blocks];
+        let leaf_indices = &self.arena.indices.active()[range.as_range()];
+        let (dst_bins, dst_counts) = self.arena.histograms.get_slot_and_counts_mut(slot)?;
+
+        match self.config.grad_hess_precision {
+            GradHessPrecision::F32 => {
+                let grads_all = &self.grads.as_slice()[grad_off..grad_off + self.n_rows];
+                let ordered_grads = &self.arena.ordered_grads.as_slice()[..leaf_rows];
+                Self::build_det_multi_block_col_wise_generic(
+                    &self.execution_groups,
+                    &self.exec_group_spans,
+                    &self.exec_group_profiles,
+                    &self.active_exec_groups,
+                    &self.bundle_workspaces,
+                    self.layout.features(),
+                    self.n_rows,
+                    &mut self.arena.thread_scratch,
+                    range,
+                    is_contiguous,
+                    leaf_indices,
+                    grads_all,
+                    ordered_grads,
+                    block_totals,
+                    b_row,
+                    dataset,
+                    dst_bins,
+                    dst_counts,
+                    pool,
+                )
+            }
+            GradHessPrecision::F64 => {
+                let grads_all = &self.grads_f64.as_slice()[grad_off..grad_off + self.n_rows];
+                let ordered_grads = &self.arena.ordered_grads_f64.as_slice()[..leaf_rows];
+                Self::build_det_multi_block_col_wise_generic(
+                    &self.execution_groups,
+                    &self.exec_group_spans,
+                    &self.exec_group_profiles,
+                    &self.active_exec_groups,
+                    &self.bundle_workspaces,
+                    self.layout.features(),
+                    self.n_rows,
+                    &mut self.arena.thread_scratch,
+                    range,
+                    is_contiguous,
+                    leaf_indices,
+                    grads_all,
+                    ordered_grads,
+                    block_totals,
+                    b_row,
+                    dataset,
+                    dst_bins,
+                    dst_counts,
+                    pool,
+                )
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_det_multi_block_col_wise_generic<G: GbdtGradExt>(
+        execution_groups: &[ExecutionGroup],
+        exec_group_spans: &[ExecGroupSpan],
+        exec_group_profiles: &[ExecGroupCostProfile],
+        active_exec_groups: &[u32],
+        bundle_workspaces: &[BundleWorkspace],
+        layout_feats: &[FeatureHistSlotMeta],
+        total_rows: usize,
+        thread_scratch: &mut arborsum_core::arena::PerThreadScratch<ThreadBuildScratch>,
+        range: NodeRange,
+        is_contiguous: bool,
+        leaf_indices: &[u32],
+        grads_all: &[G],
+        ordered_grads: &[G],
+        block_totals: &[HistBin],
+        b_row: usize,
+        dataset: &QuantizedDataset,
+        dst_bins: &mut [HistBin],
+        dst_counts: &mut [u32],
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        let leaf_rows = range.len;
+        let n_active_groups = active_exec_groups.len();
         let active_threads = if n_active_groups <= 1 || pool.num_threads() <= 1 {
             1
         } else {
@@ -3347,29 +5025,14 @@ impl GbdtWorkspace {
         let columns = dataset.columns();
         let col_metas = dataset.column_metas();
         let bundles = dataset.bundles();
-        let layout_feats = self.layout.features();
-        let execution_groups = &self.execution_groups;
-        let exec_group_spans = &self.exec_group_spans;
-        let exec_group_profiles = &self.exec_group_profiles;
-        let active_exec_groups = &self.active_exec_groups;
-        let bundle_workspaces = &self.bundle_workspaces;
-        let total_rows = self.n_rows;
-        let block_totals = &self.block_totals[..num_blocks];
-        let grad_off = self.active_output_idx * self.n_rows;
-        let grads_all = &self.grads.as_slice()[grad_off..grad_off + self.n_rows];
-        let ordered_grads = &self.arena.ordered_grads.as_slice()[..leaf_rows];
-        let leaf_indices = &self.arena.indices.active()[range.as_range()];
-        let (dst_bins, dst_counts) = self.arena.histograms.get_slot_and_counts_mut(slot)?;
 
         if active_threads <= 1 {
-            let scratch0 =
-                self.arena
-                    .thread_scratch
-                    .get_mut(0)
-                    .ok_or_else(|| ArborError::InvalidData {
-                        context: "build_det_multi_block_col_wise",
-                        reason: "missing thread 0 scratch slot".to_string(),
-                    })?;
+            let scratch0 = thread_scratch
+                .get_mut(0)
+                .ok_or_else(|| ArborError::InvalidData {
+                    context: "build_det_multi_block_col_wise",
+                    reason: "missing thread 0 scratch slot".to_string(),
+                })?;
             let tmp_bins = scratch0.col_block_hist.as_mut_slice();
             let tmp_counts = scratch0.col_block_counts.as_mut_slice();
 
@@ -3419,59 +5082,57 @@ impl GbdtWorkspace {
         let first_err_idx = AtomicUsize::new(usize::MAX);
         let first_err: Mutex<Option<ArborError>> = Mutex::new(None);
 
-        self.arena
-            .thread_scratch
-            .for_each_thread(pool, |tid, scratch| {
-                if tid >= num_units {
-                    return;
+        thread_scratch.for_each_thread(pool, |tid, scratch| {
+            if tid >= num_units {
+                return;
+            }
+            let tmp_bins = scratch.col_block_hist.as_mut_slice();
+            let tmp_counts = scratch.col_block_counts.as_mut_slice();
+
+            loop {
+                let task_pos = next_task.fetch_add(1, Ordering::Relaxed);
+                if task_pos >= num_units {
+                    break;
                 }
-                let tmp_bins = scratch.col_block_hist.as_mut_slice();
-                let tmp_counts = scratch.col_block_counts.as_mut_slice();
+                let unit_id = usize::from(order_slice[task_pos]);
+                let Some((g_range, base_off, bins_chunk, counts_chunk)) = slots[unit_id]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                else {
+                    continue;
+                };
 
-                loop {
-                    let task_pos = next_task.fetch_add(1, Ordering::Relaxed);
-                    if task_pos >= num_units {
-                        break;
-                    }
-                    let unit_id = usize::from(order_slice[task_pos]);
-                    let Some((g_range, base_off, bins_chunk, counts_chunk)) = slots[unit_id]
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .take()
-                    else {
-                        continue;
-                    };
-
-                    for &g_u32 in &active_exec_groups[g_range] {
-                        let g = g_u32 as usize;
-                        if let Err(err) = build_exec_group_det_multi_block(
-                            execution_groups[g],
-                            columns,
-                            col_metas,
-                            bundles,
-                            bundle_workspaces,
-                            layout_feats,
-                            base_off,
-                            range,
-                            is_contiguous,
-                            leaf_indices,
-                            grads_all,
-                            ordered_grads,
-                            block_totals,
-                            b_row,
-                            tmp_bins,
-                            tmp_counts,
-                            bins_chunk,
-                            counts_chunk,
-                        ) {
-                            if g < first_err_idx.fetch_min(g, Ordering::Relaxed) {
-                                *first_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
-                            }
-                            return;
+                for &g_u32 in &active_exec_groups[g_range] {
+                    let g = g_u32 as usize;
+                    if let Err(err) = build_exec_group_det_multi_block(
+                        execution_groups[g],
+                        columns,
+                        col_metas,
+                        bundles,
+                        bundle_workspaces,
+                        layout_feats,
+                        base_off,
+                        range,
+                        is_contiguous,
+                        leaf_indices,
+                        grads_all,
+                        ordered_grads,
+                        block_totals,
+                        b_row,
+                        tmp_bins,
+                        tmp_counts,
+                        bins_chunk,
+                        counts_chunk,
+                    ) {
+                        if g < first_err_idx.fetch_min(g, Ordering::Relaxed) {
+                            *first_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
                         }
+                        return;
                     }
                 }
-            })?;
+            }
+        })?;
 
         if first_err_idx.load(Ordering::Relaxed) != usize::MAX {
             return Err(take_parallel_error(
@@ -3495,13 +5156,98 @@ impl GbdtWorkspace {
         pool: &ThreadPool,
     ) -> Result<()> {
         let leaf_rows = range.len;
+        let grad_off = self.active_output_idx * self.n_rows;
+        match self.config.grad_hess_precision {
+            GradHessPrecision::F32 => {
+                let grads_all = &self.grads.as_slice()[grad_off..grad_off + self.n_rows];
+                let ordered_grads = &self.arena.ordered_grads.as_slice()[..leaf_rows];
+                Self::build_det_multi_block_row_wise_generic(
+                    self.row_major_bin.as_ref(),
+                    self.all_features_active,
+                    &self.active_exec_groups,
+                    &self.active_chunk_mask,
+                    &self.layout,
+                    &self.tree_features_slot_ordered,
+                    &self.block_totals[..num_blocks],
+                    &mut self.arena.histograms,
+                    &mut self.arena.thread_scratch,
+                    self.arena.indices.active(),
+                    grads_all,
+                    ordered_grads,
+                    slot,
+                    range,
+                    is_contiguous,
+                    num_blocks,
+                    b_row,
+                    pool,
+                )
+            }
+            GradHessPrecision::F64 => {
+                let grads_all = &self.grads_f64.as_slice()[grad_off..grad_off + self.n_rows];
+                let ordered_grads = &self.arena.ordered_grads_f64.as_slice()[..leaf_rows];
+                Self::build_det_multi_block_row_wise_generic(
+                    self.row_major_bin.as_ref(),
+                    self.all_features_active,
+                    &self.active_exec_groups,
+                    &self.active_chunk_mask,
+                    &self.layout,
+                    &self.tree_features_slot_ordered,
+                    &self.block_totals[..num_blocks],
+                    &mut self.arena.histograms,
+                    &mut self.arena.thread_scratch,
+                    self.arena.indices.active(),
+                    grads_all,
+                    ordered_grads,
+                    slot,
+                    range,
+                    is_contiguous,
+                    num_blocks,
+                    b_row,
+                    pool,
+                )
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_det_multi_block_row_wise_generic<G: GbdtGradExt>(
+        row_major_bin: Option<&RowMajorMultiValBin>,
+        all_features_active: bool,
+        active_exec_groups: &[u32],
+        active_chunk_mask: &[u64],
+        layout: &LeafHistLayout,
+        tree_features_slot_ordered: &[usize],
+        block_totals: &[HistBin],
+        histograms: &mut HistogramPool,
+        thread_scratch: &mut arborsum_core::arena::PerThreadScratch<ThreadBuildScratch>,
+        indices_active: &[u32],
+        grads_all: &[G],
+        ordered_grads: &[G],
+        slot: usize,
+        range: NodeRange,
+        is_contiguous: bool,
+        num_blocks: usize,
+        b_row: usize,
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        let leaf_rows = range.len;
         let wave_width = pool.num_threads().min(MAX_PARALLEL_SLOTS);
+        let rmb = row_major_bin.ok_or_else(|| ArborError::InvalidData {
+            context: "build_det_multi_block_row_wise",
+            reason: "row-wise mode selected without materialized RowMajorMultiValBin".to_string(),
+        })?;
+        let (act_groups, act_mask) = if all_features_active {
+            (None, None)
+        } else {
+            (Some(active_exec_groups), Some(active_chunk_mask))
+        };
+        let leaf_indices = &indices_active[range.as_range()];
 
         {
-            let (dst_bins, dst_counts) = self.arena.histograms.get_slot_and_counts_mut(slot)?;
+            let (dst_bins, dst_counts) = histograms.get_slot_and_counts_mut(slot)?;
             Self::zero_active_features_in_slot(
-                &self.layout,
-                &self.tree_features_slot_ordered,
+                layout,
+                tree_features_slot_ordered,
                 dst_bins,
                 dst_counts,
             );
@@ -3510,27 +5256,6 @@ impl GbdtWorkspace {
         let mut wave_start = 0usize;
         while wave_start < num_blocks {
             let wave_len = (num_blocks - wave_start).min(wave_width);
-            let rmb = self
-                .row_major_bin
-                .as_ref()
-                .ok_or_else(|| ArborError::InvalidData {
-                    context: "build_det_multi_block_row_wise",
-                    reason: "row-wise mode selected without materialized RowMajorMultiValBin"
-                        .to_string(),
-                })?;
-            let (act_groups, act_mask) = if self.all_features_active {
-                (None, None)
-            } else {
-                (
-                    Some(self.active_exec_groups.as_slice()),
-                    Some(self.active_chunk_mask.as_slice()),
-                )
-            };
-            let block_totals = &self.block_totals[..num_blocks];
-            let grad_off = self.active_output_idx * self.n_rows;
-            let grads_all = &self.grads.as_slice()[grad_off..grad_off + self.n_rows];
-            let ordered_grads = &self.arena.ordered_grads.as_slice()[..leaf_rows];
-            let leaf_indices = &self.arena.indices.active()[range.as_range()];
 
             // Epoch 1: Build up to `wave_len` fixed row blocks in parallel into `thread_scratch`.
             if wave_len == 1 {
@@ -3538,17 +5263,19 @@ impl GbdtWorkspace {
                 let b_start = b * b_row;
                 let b_end = (b_start + b_row).min(leaf_rows);
                 let bt = block_totals[b];
-                let scratch0 = self.arena.thread_scratch.get_mut(0).ok_or_else(|| {
-                    ArborError::InvalidData {
-                        context: "build_det_multi_block_row_wise",
-                        reason: "missing thread 0 scratch slot".to_string(),
-                    }
-                })?;
+                let scratch0 =
+                    thread_scratch
+                        .get_mut(0)
+                        .ok_or_else(|| ArborError::InvalidData {
+                            context: "build_det_multi_block_row_wise",
+                            reason: "missing thread 0 scratch slot".to_string(),
+                        })?;
                 let local_bins = scratch0.local_hist.as_mut_slice();
                 let local_counts = scratch0.local_counts.as_mut_slice();
 
                 if is_contiguous {
-                    rmb.build_block_contiguous(
+                    G::rmb_build_block_contiguous(
+                        rmb,
                         (range.start + b_start)..(range.start + b_end),
                         &grads_all[range.start + b_start..range.start + b_end],
                         bt,
@@ -3558,7 +5285,8 @@ impl GbdtWorkspace {
                         local_counts,
                     )?;
                 } else {
-                    rmb.build_block_indexed(
+                    G::rmb_build_block_indexed(
+                        rmb,
                         &leaf_indices[b_start..b_end],
                         &ordered_grads[b_start..b_end],
                         bt,
@@ -3572,46 +5300,46 @@ impl GbdtWorkspace {
                 let first_err_idx = AtomicUsize::new(usize::MAX);
                 let first_err: Mutex<Option<ArborError>> = Mutex::new(None);
 
-                self.arena
-                    .thread_scratch
-                    .for_each_thread(pool, |tid, scratch| {
-                        if tid >= wave_len {
-                            return;
-                        }
-                        let b = wave_start + tid;
-                        let b_start = b * b_row;
-                        let b_end = (b_start + b_row).min(leaf_rows);
-                        let bt = block_totals[b];
-                        let local_bins = scratch.local_hist.as_mut_slice();
-                        let local_counts = scratch.local_counts.as_mut_slice();
+                thread_scratch.for_each_thread(pool, |tid, scratch| {
+                    if tid >= wave_len {
+                        return;
+                    }
+                    let b = wave_start + tid;
+                    let b_start = b * b_row;
+                    let b_end = (b_start + b_row).min(leaf_rows);
+                    let bt = block_totals[b];
+                    let local_bins = scratch.local_hist.as_mut_slice();
+                    let local_counts = scratch.local_counts.as_mut_slice();
 
-                        let res = if is_contiguous {
-                            rmb.build_block_contiguous(
-                                (range.start + b_start)..(range.start + b_end),
-                                &grads_all[range.start + b_start..range.start + b_end],
-                                bt,
-                                act_groups,
-                                act_mask,
-                                local_bins,
-                                local_counts,
-                            )
-                        } else {
-                            rmb.build_block_indexed(
-                                &leaf_indices[b_start..b_end],
-                                &ordered_grads[b_start..b_end],
-                                bt,
-                                act_groups,
-                                act_mask,
-                                local_bins,
-                                local_counts,
-                            )
-                        };
-                        if let Err(err) = res
-                            && tid < first_err_idx.fetch_min(tid, Ordering::Relaxed)
-                        {
-                            *first_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
-                        }
-                    })?;
+                    let res = if is_contiguous {
+                        G::rmb_build_block_contiguous(
+                            rmb,
+                            (range.start + b_start)..(range.start + b_end),
+                            &grads_all[range.start + b_start..range.start + b_end],
+                            bt,
+                            act_groups,
+                            act_mask,
+                            local_bins,
+                            local_counts,
+                        )
+                    } else {
+                        G::rmb_build_block_indexed(
+                            rmb,
+                            &leaf_indices[b_start..b_end],
+                            &ordered_grads[b_start..b_end],
+                            bt,
+                            act_groups,
+                            act_mask,
+                            local_bins,
+                            local_counts,
+                        )
+                    };
+                    if let Err(err) = res
+                        && tid < first_err_idx.fetch_min(tid, Ordering::Relaxed)
+                    {
+                        *first_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                    }
+                })?;
 
                 if first_err_idx.load(Ordering::Relaxed) != usize::MAX {
                     return Err(take_parallel_error(
@@ -3622,11 +5350,11 @@ impl GbdtWorkspace {
             }
 
             // Epoch 2: Accumulate wave histograms `0..wave_len` in exact ascending order into `slot`.
-            let (dst_bins, dst_counts) = self.arena.histograms.get_slot_and_counts_mut(slot)?;
-            let scratches = self.arena.thread_scratch.as_padded_slice();
+            let (dst_bins, dst_counts) = histograms.get_slot_and_counts_mut(slot)?;
+            let scratches = thread_scratch.as_padded_slice();
             Self::merge_wave_into_slot(
-                &self.layout,
-                &self.tree_features_slot_ordered,
+                layout,
+                tree_features_slot_ordered,
                 dst_bins,
                 dst_counts,
                 scratches,
@@ -4260,7 +5988,7 @@ impl GbdtWorkspace {
         }
         debug_assert_eq!(self.bfs_order.len(), n_nodes);
 
-        let lr = self.config.learning_rate;
+        let lr = self.current_tree_shrinkage();
         let mut next_leaf_id = 0u32;
         let mut max_depth = 0u32;
 
@@ -4419,23 +6147,187 @@ impl GbdtWorkspace {
         Ok(())
     }
 
-    /// Updates `self.scores` (row-major `[row * K + output_idx]`) for all in-bag rows via final
-    /// leaf sample ranges ($O(N_{\text{bag}})$) and for all OOB rows (`bag_rows..n_rows`) via
-    /// quantized tree traversal (`0` raw matrix, `0` heap allocations).
+    /// Updates training raw scores (`self.scores`, or `rf_tree_sum` + running average for
+    /// [`BoostingType::Rf`], or DART history + rescaling for [`BoostingType::Dart`]) with zero
+    /// heap allocations.
     fn update_scores_after_tree(
         &mut self,
+        iter_idx: usize,
         output_idx: usize,
         bag_rows: usize,
         dataset: &QuantizedDataset,
         pool: &ThreadPool,
     ) -> Result<()> {
-        let lr = self.config.learning_rate;
+        let lr = self.current_tree_shrinkage();
         let k = self.num_outputs;
-        let active = self.arena.indices.active();
-        let scores = self.scores.as_mut_slice();
 
+        match self.config.boosting {
+            BoostingType::Gbdt => {
+                Self::accumulate_current_tree_into_scores(
+                    &self.build_nodes,
+                    &self.quant_nodes,
+                    &self.quant_cat_bitsets,
+                    self.arena.indices.active(),
+                    self.scores.as_mut_slice(),
+                    self.n_rows,
+                    k,
+                    output_idx,
+                    bag_rows,
+                    lr,
+                    dataset,
+                    pool,
+                )?;
+            }
+            BoostingType::Rf => {
+                Self::accumulate_current_tree_into_scores(
+                    &self.build_nodes,
+                    &self.quant_nodes,
+                    &self.quant_cat_bitsets,
+                    self.arena.indices.active(),
+                    self.rf_tree_sum.as_mut_slice(),
+                    self.n_rows,
+                    k,
+                    output_idx,
+                    bag_rows,
+                    lr,
+                    dataset,
+                    pool,
+                )?;
+                let m = (self.rf_completed_rounds + 1) as f64;
+                let init = self.rf_init_scores.as_slice();
+                let tree_sum = self.rf_tree_sum.as_slice();
+                let scores = self.scores.as_mut_slice();
+                if k == 1 {
+                    for r in 0..self.n_rows {
+                        scores[r] = init[r] + tree_sum[r] / m;
+                    }
+                } else {
+                    for r in 0..self.n_rows {
+                        let idx = r * k + output_idx;
+                        scores[idx] = init[idx] + tree_sum[idx] / m;
+                    }
+                }
+                if output_idx + 1 == k {
+                    self.rf_completed_rounds += 1;
+                }
+            }
+            BoostingType::Dart(_) => {
+                // Append the newly compiled `QuantTree` to flat DART history.
+                let node_start = self.dart_quant_nodes.len();
+                let node_len = self.quant_nodes.len();
+                let cat_start = self.dart_quant_cat_bitsets.len();
+                let cat_len = self.quant_cat_bitsets.len();
+                self.dart_quant_nodes.extend_from_slice(&self.quant_nodes);
+                self.dart_quant_cat_bitsets
+                    .extend_from_slice(&self.quant_cat_bitsets);
+                self.dart_tree_spans.push(DartTreeSpan {
+                    node_start,
+                    node_len,
+                    cat_start,
+                    cat_len,
+                });
+
+                if !self.dart_has_dropped {
+                    Self::accumulate_current_tree_into_scores(
+                        &self.build_nodes,
+                        &self.quant_nodes,
+                        &self.quant_cat_bitsets,
+                        self.arena.indices.active(),
+                        self.scores.as_mut_slice(),
+                        self.n_rows,
+                        k,
+                        output_idx,
+                        bag_rows,
+                        lr,
+                        dataset,
+                        pool,
+                    )?;
+                    if output_idx + 1 == k {
+                        self.dart_iter_weights.push(self.dart_current_shrinkage);
+                    }
+                } else if output_idx + 1 == k {
+                    self.finalize_dart_round(iter_idx, dataset, pool)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Rescales dropped DART `QuantTree` leaves & iteration weights, reconstructs full
+    /// `self.scores` from `dart_fit_scores + rescaled(D_t) + new(t)`, and records `eta_new`.
+    fn finalize_dart_round(
+        &mut self,
+        iter_idx: usize,
+        dataset: &QuantizedDataset,
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        let k_out = self.num_outputs;
+        let alpha_drop = self.dart_current_drop_scale;
+
+        for &s in &self.dart_dropped_iters {
+            self.dart_iter_weights[s] *= alpha_drop;
+            for c in 0..k_out {
+                let span = self.dart_tree_spans[s * k_out + c];
+                let q_nodes =
+                    &mut self.dart_quant_nodes[span.node_start..span.node_start + span.node_len];
+                for node in q_nodes {
+                    if node.is_leaf {
+                        node.shrunk_leaf_value =
+                            canonicalize_zero(node.shrunk_leaf_value * alpha_drop);
+                    }
+                }
+            }
+        }
+
+        self.scores
+            .as_mut_slice()
+            .copy_from_slice(self.dart_fit_scores.as_slice());
+
+        let dart_nodes = &self.dart_quant_nodes;
+        let dart_cats = &self.dart_quant_cat_bitsets;
+        let spans = &self.dart_tree_spans;
+        let dropped = &self.dart_dropped_iters;
+        let dst = self.scores.as_mut_slice();
+
+        Self::apply_quant_rows_parallel(self.n_rows, k_out, dst, pool, |r, row_scores| {
+            for &s in dropped {
+                for (c, score_slot) in row_scores.iter_mut().enumerate() {
+                    let span = spans[s * k_out + c];
+                    let q_nodes = &dart_nodes[span.node_start..span.node_start + span.node_len];
+                    let q_cats = &dart_cats[span.cat_start..span.cat_start + span.cat_len];
+                    *score_slot += eval_quant_tree(q_nodes, q_cats, dataset, r)?;
+                }
+            }
+            for (c, score_slot) in row_scores.iter_mut().enumerate() {
+                let span = spans[iter_idx * k_out + c];
+                let q_nodes = &dart_nodes[span.node_start..span.node_start + span.node_len];
+                let q_cats = &dart_cats[span.cat_start..span.cat_start + span.cat_len];
+                *score_slot += eval_quant_tree(q_nodes, q_cats, dataset, r)?;
+            }
+            Ok(())
+        })?;
+
+        self.dart_iter_weights.push(self.dart_current_shrinkage);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn accumulate_current_tree_into_scores(
+        build_nodes: &[BuildNode],
+        quant_nodes: &[QuantTreeNode],
+        quant_cat_bitsets: &[u64],
+        active: &[u32],
+        scores: &mut [f64],
+        n_rows: usize,
+        k: usize,
+        output_idx: usize,
+        bag_rows: usize,
+        lr: f64,
+        dataset: &QuantizedDataset,
+        pool: &ThreadPool,
+    ) -> Result<()> {
         // In-bag leaf updates: single O(bag_rows) pass across final leaves.
-        for b_node in &self.build_nodes {
+        for b_node in build_nodes {
             if b_node.is_leaf() {
                 let delta = canonicalize_zero(b_node.unshrunk_weight * lr);
                 if k == 1 {
@@ -4451,13 +6343,11 @@ impl GbdtWorkspace {
         }
 
         // OOB quantized traversal when `subsample < 1.0` or GOSS is active.
-        let oob_indices = &active[bag_rows..self.n_rows];
+        let oob_indices = &active[bag_rows..n_rows];
         if oob_indices.is_empty() {
             return Ok(());
         }
 
-        let quant_nodes = &self.quant_nodes;
-        let quant_cat_bitsets = &self.quant_cat_bitsets;
         if oob_indices.len() < PARALLEL_OOB_MIN_ROWS || pool.num_threads() <= 1 {
             for &rid in oob_indices {
                 let r = rid as usize;
@@ -4496,7 +6386,7 @@ impl GbdtWorkspace {
             let split_row = if tid + 1 < parts {
                 oob_indices[chunk_end] as usize
             } else {
-                self.n_rows
+                n_rows
             };
             let take_rows = split_row - score_base_row;
             let (head, tail) = rest_scores.split_at_mut(take_rows * k);
@@ -4825,7 +6715,7 @@ fn eval_quant_tree_row_bins(
 /// Builds a single-pass histogram for one [`ExecutionGroup`] (either unbundled `Single` or
 /// multi-feature EFB `Bundle`) directly into `(bins_chunk, counts_chunk)` starting at `base_off`.
 #[allow(clippy::too_many_arguments)]
-fn build_exec_group_single_pass(
+fn build_exec_group_single_pass<G: GbdtGradExt>(
     group: ExecutionGroup,
     columns: &[arborsum_core::dataset::FeatureColumn],
     col_metas: &[arborsum_core::dataset::FeatureColumnMeta],
@@ -4836,7 +6726,7 @@ fn build_exec_group_single_pass(
     range: NodeRange,
     is_contiguous: bool,
     leaf_indices: &[u32],
-    leaf_grads: &[GradHess],
+    leaf_grads: &[G],
     known_sorted: Option<bool>,
     leaf_total: HistBin,
     deterministic_1buf: bool,
@@ -4851,53 +6741,19 @@ fn build_exec_group_single_pass(
             let nb = usize::from(fm.num_bins);
             let dst_b = &mut bins_chunk[rel_off..rel_off + nb];
             let dst_c = &mut counts_chunk[rel_off..rel_off + nb];
-            if deterministic_1buf {
-                if is_contiguous {
-                    build_column_histogram_det_block_contiguous(
-                        &columns[f],
-                        &col_metas[f],
-                        range.as_range(),
-                        leaf_grads,
-                        leaf_total,
-                        dst_b,
-                        dst_c,
-                    )
-                } else {
-                    build_column_histogram_det_block_indexed(
-                        &columns[f],
-                        &col_metas[f],
-                        leaf_indices,
-                        leaf_grads,
-                        known_sorted,
-                        leaf_total,
-                        dst_b,
-                        dst_c,
-                    )
-                }
-            } else if is_contiguous {
-                build_column_histogram_contiguous(
-                    &columns[f],
-                    &col_metas[f],
-                    range.as_range(),
-                    leaf_grads,
-                    leaf_total,
-                    dst_b,
-                    dst_c,
-                    KernelBackend::Auto,
-                )
-            } else {
-                build_column_histogram_indexed(
-                    &columns[f],
-                    &col_metas[f],
-                    leaf_indices,
-                    leaf_grads,
-                    known_sorted,
-                    leaf_total,
-                    dst_b,
-                    dst_c,
-                    KernelBackend::Auto,
-                )
-            }
+            G::build_column_single_pass(
+                &columns[f],
+                &col_metas[f],
+                range,
+                is_contiguous,
+                leaf_indices,
+                leaf_grads,
+                known_sorted,
+                leaf_total,
+                deterministic_1buf,
+                dst_b,
+                dst_c,
+            )
         }
         ExecutionGroup::Bundle { bundle_id } => {
             let b_id = bundle_id as usize;
@@ -4907,32 +6763,21 @@ fn build_exec_group_single_pass(
             let (lut, active_flags) = bw.active_lut_and_flags();
             let dst_b = &mut bins_chunk[rel_off..rel_off + bw.slot_len];
             let dst_c = &mut counts_chunk[rel_off..rel_off + bw.slot_len];
-            if is_contiguous {
-                bundle.build_histograms_contiguous(
-                    range.as_range(),
-                    leaf_grads,
-                    leaf_total,
-                    bw.slot_start,
-                    lut,
-                    active_flags,
-                    deterministic_1buf,
-                    dst_b,
-                    dst_c,
-                )
-            } else {
-                bundle.build_histograms_indexed(
-                    leaf_indices,
-                    leaf_grads,
-                    known_sorted,
-                    leaf_total,
-                    bw.slot_start,
-                    lut,
-                    active_flags,
-                    deterministic_1buf,
-                    dst_b,
-                    dst_c,
-                )
-            }
+            G::build_bundle_single_pass(
+                bundle,
+                range,
+                is_contiguous,
+                leaf_indices,
+                leaf_grads,
+                known_sorted,
+                leaf_total,
+                bw.slot_start,
+                lut,
+                active_flags,
+                deterministic_1buf,
+                dst_b,
+                dst_c,
+            )
         }
     }
 }
@@ -4941,7 +6786,7 @@ fn build_exec_group_single_pass(
 /// [`ExecutionGroup`] using Wave 1B's multi-block sparse empty-leaf/empty-block skip and
 /// stack touched-bin merge kernels (`0` heap allocations, `0`-ULP identical to per-block merge).
 #[allow(clippy::too_many_arguments)]
-fn build_exec_group_det_multi_block(
+fn build_exec_group_det_multi_block<G: GbdtGradExt>(
     group: ExecutionGroup,
     columns: &[arborsum_core::dataset::FeatureColumn],
     col_metas: &[arborsum_core::dataset::FeatureColumnMeta],
@@ -4952,8 +6797,8 @@ fn build_exec_group_det_multi_block(
     range: NodeRange,
     is_contiguous: bool,
     leaf_indices: &[u32],
-    grads_all: &[GradHess],
-    ordered_grads: &[GradHess],
+    grads_all: &[G],
+    ordered_grads: &[G],
     block_totals: &[HistBin],
     b_row: usize,
     tmp_bins: &mut [HistBin],
@@ -4969,34 +6814,21 @@ fn build_exec_group_det_multi_block(
             let nb = usize::from(fm.num_bins);
             let feat_bins = &mut bins_chunk[rel_off..rel_off + nb];
             let feat_counts = &mut counts_chunk[rel_off..rel_off + nb];
-            if is_contiguous {
-                build_column_histogram_det_multi_block_contiguous(
-                    &columns[f],
-                    &col_metas[f],
-                    range.as_range(),
-                    &grads_all[range.as_range()],
-                    block_totals,
-                    b_row,
-                    &mut tmp_bins[..nb],
-                    &mut tmp_counts[..nb],
-                    feat_bins,
-                    feat_counts,
-                )
-            } else {
-                build_column_histogram_det_multi_block_indexed(
-                    &columns[f],
-                    &col_metas[f],
-                    leaf_indices,
-                    ordered_grads,
-                    Some(true),
-                    block_totals,
-                    b_row,
-                    &mut tmp_bins[..nb],
-                    &mut tmp_counts[..nb],
-                    feat_bins,
-                    feat_counts,
-                )
-            }
+            G::build_column_det_multi_block(
+                &columns[f],
+                &col_metas[f],
+                range,
+                is_contiguous,
+                leaf_indices,
+                grads_all,
+                ordered_grads,
+                block_totals,
+                b_row,
+                &mut tmp_bins[..nb],
+                &mut tmp_counts[..nb],
+                feat_bins,
+                feat_counts,
+            )
         }
         ExecutionGroup::Bundle { bundle_id } => {
             let b_id = bundle_id as usize;
@@ -5008,37 +6840,23 @@ fn build_exec_group_det_multi_block(
             let group_counts = &mut counts_chunk[rel_off..rel_off + bw.slot_len];
             let blk_bins = &mut tmp_bins[..bw.slot_len];
             let blk_counts = &mut tmp_counts[..bw.slot_len];
-
-            if is_contiguous {
-                bundle.build_histograms_det_multi_block_contiguous(
-                    range.as_range(),
-                    &grads_all[range.as_range()],
-                    block_totals,
-                    b_row,
-                    bw.slot_start,
-                    lut,
-                    active_flags,
-                    blk_bins,
-                    blk_counts,
-                    group_bins,
-                    group_counts,
-                )
-            } else {
-                bundle.build_histograms_det_multi_block_indexed(
-                    leaf_indices,
-                    ordered_grads,
-                    Some(true),
-                    block_totals,
-                    b_row,
-                    bw.slot_start,
-                    lut,
-                    active_flags,
-                    blk_bins,
-                    blk_counts,
-                    group_bins,
-                    group_counts,
-                )
-            }
+            G::build_bundle_det_multi_block(
+                bundle,
+                range,
+                is_contiguous,
+                leaf_indices,
+                grads_all,
+                ordered_grads,
+                block_totals,
+                b_row,
+                bw.slot_start,
+                lut,
+                active_flags,
+                blk_bins,
+                blk_counts,
+                group_bins,
+                group_counts,
+            )
         }
     }
 }
@@ -5245,6 +7063,398 @@ fn take_parallel_error(slot: Mutex<Option<ArborError>>, context: &'static str) -
             context,
             reason: "parallel worker reported an error".to_string(),
         })
+}
+
+// ============================================================================
+// Pre-Flight GBDT Training Memory Estimator (#15a)
+// ============================================================================
+
+/// Structured pre-flight memory estimate (in bytes) for GBDT quantization and training.
+///
+/// Mirrors the exact allocation formulas of [`QuantizedDataset`], [`TrainingScratchArena`],
+/// [`DataPartition`], [`GbdtWorkspace`], and [`arborsum_core::tree::TreeEnsemble`] across
+/// `GradHessPrecision::{F32, F64}`, `GOSS`, `Mape`/`L1`/`Quantile` leaf renewal, multi-output
+/// (`MulticlassSoftmax`/`MulticlassOva`), `BoostingType::Rf`, and `BoostingType::Dart`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrainingMemoryEstimate {
+    /// Peak temporary reservoir buffer bytes during pass-1 streaming quantile estimation (`0` when
+    /// estimating from a pre-quantized dataset).
+    pub reservoir_pass1_bytes: usize,
+    /// Resident quantized feature column and bin-mapper bytes.
+    pub quantized_dataset_bytes: usize,
+    /// Materialized `RowMajorMultiValBin` bytes (`0` when running column-wise only).
+    pub row_major_bin_bytes: usize,
+    /// Pre-allocated leaf histogram pool + per-thread histogram scratch bytes.
+    pub histogram_pool_bytes: usize,
+    /// Pre-allocated gradient, score, partitioner, GOSS/renewal/RF/DART, and build-node state bytes.
+    pub workspace_state_bytes: usize,
+    /// Upper-bound bytes of the compiled output [`arborsum_core::tree::TreeEnsemble`].
+    pub ensemble_output_bytes: usize,
+    /// Peak bytes required by `fit_quantized*` (excluding the already-resident quantized dataset).
+    pub peak_fit_quantized_bytes: usize,
+    /// Peak bytes required by end-to-end `fit_block*` (`quantize + fit`).
+    pub peak_quantize_and_fit_bytes: usize,
+}
+
+#[inline]
+fn checked_add_bytes(a: usize, b: usize, context: &'static str) -> Result<usize> {
+    a.checked_add(b).ok_or_else(|| ArborError::InvalidData {
+        context,
+        reason: "memory byte estimate overflowed usize".to_string(),
+    })
+}
+
+#[inline]
+fn checked_mul_bytes(a: usize, b: usize, context: &'static str) -> Result<usize> {
+    a.checked_mul(b).ok_or_else(|| ArborError::InvalidData {
+        context,
+        reason: "memory byte estimate overflowed usize".to_string(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn estimate_training_memory_core(
+    context: &'static str,
+    n_rows: usize,
+    n_features: usize,
+    config: &BoostingConfig,
+    reservoir_pass1_bytes: usize,
+    quantized_dataset_bytes: usize,
+    b_feat: usize,
+    b_slot: usize,
+    n_exec_groups: usize,
+    row_major_elem_bytes: usize,
+) -> Result<TrainingMemoryEstimate> {
+    config.validate()?;
+    validate_supported_objective(config.objective)?;
+    if n_rows == 0 {
+        return Err(ArborError::InvalidData {
+            context,
+            reason: "n_rows must be >= 1, got 0".to_string(),
+        });
+    }
+    if n_features == 0 {
+        return Err(ArborError::InvalidData {
+            context,
+            reason: "n_features must be >= 1, got 0".to_string(),
+        });
+    }
+    if let Some(mc) = &config.monotone_constraints
+        && mc.len() != n_features
+    {
+        return Err(ArborError::ShapeMismatch {
+            context: "monotone_constraints",
+            expected: n_features,
+            actual: mc.len(),
+        });
+    }
+    if let Some(ic) = &config.interaction_constraints {
+        let _ = InteractionTracker::try_new(n_features, 1, ic)?;
+    }
+
+    let k: usize = match config.objective {
+        ObjectiveSpec::MulticlassSoftmax { num_classes }
+        | ObjectiveSpec::MulticlassOva { num_classes } => num_classes as usize,
+        _ => 1,
+    };
+    let gh_bytes: usize = match config.grad_hess_precision {
+        GradHessPrecision::F32 => core::mem::size_of::<GradHess>(),
+        GradHessPrecision::F64 => core::mem::size_of::<GradHessF64>(),
+    };
+    let t = match config.parallelism.num_threads {
+        Some(n) => n.min(arborsum_core::parallel::MAX_POOL_THREADS),
+        None => CpuTopology::detect().resolve_num_threads(&config.parallelism)?,
+    };
+
+    let l_max = compute_max_tree_leaves(config, n_rows);
+    let m_nodes = checked_mul_bytes(l_max, 2, context)?
+        .saturating_sub(1)
+        .max(1);
+    let m_est = config.n_estimators as usize;
+
+    let bin_elem_bytes = core::mem::size_of::<HistBin>() + core::mem::size_of::<u32>();
+    let bytes_per_slot_raw = checked_mul_bytes(b_slot, bin_elem_bytes, context)?;
+    let max_budget_slots = (HIST_POOL_BUDGET_BYTES / bytes_per_slot_raw.max(1)).max(64);
+    let hist_slots = l_max.clamp(3, max_budget_slots);
+
+    let min_active_groups = if n_exec_groups == 0 {
+        0
+    } else if config.colsample_bytree < 1.0 {
+        1
+    } else {
+        n_exec_groups
+    };
+    let materialize_row_major = match config.parallelism.mode {
+        ParallelMode::ForceColWise => false,
+        ParallelMode::ForceRowWise => n_exec_groups > 0,
+        ParallelMode::Auto => {
+            t > 1
+                && n_rows >= ROW_WISE_AUTO_MIN_ROWS
+                && bytes_per_slot_raw <= ROW_WISE_MAX_HIST_BYTES
+                && min_active_groups > 0
+                && min_active_groups <= (2 * t).max(ROW_WISE_MAX_AUTO_GROUPS)
+        }
+    };
+
+    let row_major_bin_bytes = if materialize_row_major {
+        let cells = checked_mul_bytes(n_rows, n_exec_groups, context)?;
+        let payload = checked_mul_bytes(cells, row_major_elem_bytes, context)?;
+        let meta = checked_mul_bytes(16, n_exec_groups, context)?;
+        checked_add_bytes(payload, meta, context)?
+    } else {
+        0
+    };
+
+    let base_hist_pool_bytes = HistogramPool::estimated_bytes(hist_slots, b_slot)?;
+    let thread_row_major_bytes = if materialize_row_major {
+        bytes_per_slot_raw
+    } else {
+        0
+    };
+    let thread_det_bytes = if config.determinism.deterministic {
+        checked_mul_bytes(bin_elem_bytes, b_feat, context)?
+    } else {
+        0
+    };
+    let per_thread_hist_bytes =
+        checked_add_bytes(thread_row_major_bytes, thread_det_bytes, context)?;
+    let histogram_pool_bytes = checked_add_bytes(
+        base_hist_pool_bytes,
+        checked_mul_bytes(t, per_thread_hist_bytes, context)?,
+        context,
+    )?;
+
+    let arena_spec = ArenaSpec {
+        num_rows: n_rows,
+        hist_slots,
+        bins_per_slot: b_slot,
+        num_threads: t,
+    };
+    let arena_total_bytes = arena_spec.estimated_bytes_for_precision(config.grad_hess_precision)?;
+    let arena_non_hist_bytes = arena_total_bytes.saturating_sub(base_hist_pool_bytes);
+
+    let nk = checked_mul_bytes(n_rows, k, context)?;
+    let grads_bytes = checked_mul_bytes(gh_bytes, nk, context)?;
+    let scores_bytes = checked_mul_bytes(8, nk, context)?;
+    let part_bytes = DataPartition::estimated_bytes(n_rows, t)?;
+    let goss_bytes = if config.goss.is_some() {
+        checked_mul_bytes(25, n_rows, context)?
+    } else {
+        0
+    };
+    let renewal_bytes = if matches!(
+        config.objective,
+        ObjectiveSpec::L1 | ObjectiveSpec::Mape | ObjectiveSpec::Quantile { .. }
+    ) {
+        let cap = checked_add_bytes(
+            n_rows,
+            usize::from(config.regularization.reg_alpha > 0.0),
+            context,
+        )?;
+        checked_mul_bytes(16, cap, context)?
+    } else {
+        0
+    };
+    let mode_extra_bytes = match config.boosting {
+        BoostingType::Gbdt => 0,
+        BoostingType::Rf => checked_mul_bytes(16, nk, context)?,
+        BoostingType::Dart(_) => {
+            let init_and_fit = checked_mul_bytes(16, nk, context)?;
+            let total_trees = checked_mul_bytes(m_est, k, context)?;
+            let per_tree_quant = checked_add_bytes(
+                checked_mul_bytes(m_nodes, core::mem::size_of::<QuantTreeNode>(), context)?,
+                core::mem::size_of::<DartTreeSpan>(),
+                context,
+            )?;
+            let hist_trees = checked_mul_bytes(total_trees, per_tree_quant, context)?;
+            let iter_flags = checked_mul_bytes(17, m_est, context)?;
+            checked_add_bytes(
+                checked_add_bytes(init_and_fit, hist_trees, context)?,
+                iter_flags,
+                context,
+            )?
+        }
+    };
+    let build_nodes_bytes = checked_mul_bytes(
+        m_nodes,
+        core::mem::size_of::<BuildNode>() + core::mem::size_of::<QuantTreeNode>() + 12,
+        context,
+    )?;
+    let block_totals_len = t.max(n_rows.div_ceil(config.determinism.deterministic_row_block_size));
+    let block_totals_bytes = checked_mul_bytes(16, block_totals_len, context)?;
+    let aux_bytes = checked_add_bytes(
+        checked_mul_bytes(24, hist_slots, context)?,
+        checked_mul_bytes(48, n_features, context)?,
+        context,
+    )?;
+
+    let mut workspace_state_bytes = arena_non_hist_bytes;
+    for part in [
+        grads_bytes,
+        scores_bytes,
+        part_bytes,
+        goss_bytes,
+        renewal_bytes,
+        mode_extra_bytes,
+        build_nodes_bytes,
+        block_totals_bytes,
+        aux_bytes,
+    ] {
+        workspace_state_bytes = checked_add_bytes(workspace_state_bytes, part, context)?;
+    }
+
+    let total_trees = checked_mul_bytes(m_est, k, context)?;
+    let node_pair_bytes = core::mem::size_of::<TreeNode>() + core::mem::size_of::<TreeNodeStat>();
+    let per_tree_out = checked_mul_bytes(m_nodes, node_pair_bytes, context)?;
+    let ensemble_output_bytes = checked_mul_bytes(total_trees, per_tree_out, context)?;
+
+    let peak_fit_quantized_bytes = checked_add_bytes(
+        checked_add_bytes(row_major_bin_bytes, histogram_pool_bytes, context)?,
+        checked_add_bytes(workspace_state_bytes, ensemble_output_bytes, context)?,
+        context,
+    )?;
+    let phase1_peak = checked_add_bytes(reservoir_pass1_bytes, quantized_dataset_bytes, context)?;
+    let phase2_peak =
+        checked_add_bytes(quantized_dataset_bytes, peak_fit_quantized_bytes, context)?;
+    let peak_quantize_and_fit_bytes = phase1_peak.max(phase2_peak);
+
+    Ok(TrainingMemoryEstimate {
+        reservoir_pass1_bytes,
+        quantized_dataset_bytes,
+        row_major_bin_bytes,
+        histogram_pool_bytes,
+        workspace_state_bytes,
+        ensemble_output_bytes,
+        peak_fit_quantized_bytes,
+        peak_quantize_and_fit_bytes,
+    })
+}
+
+/// Estimates structured pre-flight memory requirements (in bytes) for quantizing and fitting a
+/// GBDT model on `(n_rows, n_features)` with `config`.
+///
+/// # Errors
+///
+/// Returns [`ArborError::InvalidData`], [`ArborError::InvalidConfig`], or
+/// [`ArborError::ShapeMismatch`] if `n_rows == 0`, `n_features == 0`, `config` is invalid, or
+/// byte arithmetic overflows `usize`.
+pub fn estimate_training_memory(
+    n_rows: usize,
+    n_features: usize,
+    config: &BoostingConfig,
+) -> Result<TrainingMemoryEstimate> {
+    const CTX: &str = "estimate_training_memory";
+    config.validate()?;
+    validate_supported_objective(config.objective)?;
+    if n_rows == 0 {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: "n_rows must be >= 1, got 0".to_string(),
+        });
+    }
+    if n_features == 0 {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: "n_features must be >= 1, got 0".to_string(),
+        });
+    }
+    let (reservoir_pass1_bytes, quantized_dataset_bytes) =
+        QuantizedDataset::estimate_quantization_bytes(n_rows, n_features, &config.binning)?;
+    let b_feat = (usize::from(config.binning.max_bin) + 1).div_ceil(16) * 16;
+    let b_slot = checked_mul_bytes(n_features, b_feat, CTX)?.max(16);
+    let row_major_elem_bytes = if config.binning.max_bin <= 256 { 1 } else { 2 };
+
+    estimate_training_memory_core(
+        CTX,
+        n_rows,
+        n_features,
+        config,
+        reservoir_pass1_bytes,
+        quantized_dataset_bytes,
+        b_feat,
+        b_slot,
+        n_features,
+        row_major_elem_bytes,
+    )
+}
+
+/// Estimates total peak bytes required to quantize and fit a GBDT model on `(n_rows, n_features)`
+/// with `config` (convenience wrapper returning `estimate_training_memory(...)?.peak_quantize_and_fit_bytes`).
+///
+/// # Errors
+///
+/// Propagates validation or overflow errors from [`estimate_training_memory`].
+pub fn estimate_training_bytes(
+    n_rows: usize,
+    n_features: usize,
+    config: &BoostingConfig,
+) -> Result<usize> {
+    Ok(estimate_training_memory(n_rows, n_features, config)?.peak_quantize_and_fit_bytes)
+}
+
+/// Estimates structured pre-flight memory requirements (in bytes) for fitting a GBDT model on an
+/// already-quantized [`QuantizedDataset`] using its exact bin layout and execution groups.
+///
+/// # Errors
+///
+/// Returns [`ArborError::InvalidData`], [`ArborError::InvalidConfig`], or
+/// [`ArborError::ShapeMismatch`] if `config` is invalid, the dataset is empty, or byte arithmetic
+/// overflows `usize`.
+pub fn estimate_quantized_training_memory(
+    dataset: &QuantizedDataset,
+    config: &BoostingConfig,
+) -> Result<TrainingMemoryEstimate> {
+    const CTX: &str = "estimate_quantized_training_memory";
+    config.validate()?;
+    validate_supported_objective(config.objective)?;
+    let n_rows = dataset.n_rows();
+    let n_features = dataset.n_features();
+    let layout = dataset.build_leaf_hist_layout()?;
+    let b_slot = layout.total_padded_bins().max(16);
+    let col_metas = dataset.column_metas();
+    let bundles = dataset.bundles();
+    let execution_groups = dataset.execution_groups();
+    let n_exec_groups = execution_groups.len();
+    let mut b_feat = 16usize;
+    let mut max_group_bins = 0u16;
+    for &group in execution_groups {
+        match group {
+            ExecutionGroup::Single { feature } => {
+                let f = feature as usize;
+                let fm = layout.feature_meta(f)?;
+                b_feat = b_feat.max(fm.padded_bins);
+                max_group_bins = max_group_bins.max(col_metas[f].num_bins);
+            }
+            ExecutionGroup::Bundle { bundle_id } => {
+                let bundle = &bundles[bundle_id as usize];
+                let mut group_slot_start = usize::MAX;
+                let mut group_slot_end = 0usize;
+                for sub in bundle.sub_features() {
+                    let fm = layout.feature_meta(sub.feature as usize)?;
+                    group_slot_start = group_slot_start.min(fm.slot_offset);
+                    group_slot_end =
+                        group_slot_end.max(checked_add_bytes(fm.slot_offset, fm.padded_bins, CTX)?);
+                }
+                let group_slot_len = group_slot_end.saturating_sub(group_slot_start);
+                b_feat = b_feat.max(group_slot_len);
+                max_group_bins = max_group_bins.max(bundle.total_bins());
+            }
+        }
+    }
+    let row_major_elem_bytes = if max_group_bins > 256 { 2 } else { 1 };
+
+    estimate_training_memory_core(
+        CTX,
+        n_rows,
+        n_features,
+        config,
+        0,
+        dataset.memory_bytes(),
+        b_feat,
+        b_slot,
+        n_exec_groups,
+        row_major_elem_bytes,
+    )
 }
 
 #[cfg(test)]
@@ -7438,5 +9648,256 @@ mod tests {
             let preds = m.predict_row_major_f32(mc_view).unwrap();
             assert_f64_slices_bit_exact(&preds, &mc_ref_preds, &format!("Multiclass {n_threads}T"));
         }
+    }
+
+    #[test]
+    fn f64_dynamic_range_weights_deep_tree_subtraction_matches_exact_recompute() {
+        let pool = ThreadPool::new(2).unwrap();
+        let n_rows = 512usize;
+        let n_cols = 4usize;
+        let mut x = vec![0.0_f64; n_rows * n_cols];
+        let mut y = vec![0.0_f64; n_rows];
+        let mut w = vec![1.0_f64; n_rows];
+        w[0] = 1e12_f64;
+        for r in 0..n_rows {
+            let f0 = ((r * 37) % 101) as f64 / 100.0;
+            let f1 = ((r * 53) % 97) as f64 / 96.0;
+            let f2 = ((r * 71) % 89) as f64 / 88.0;
+            let f3 = ((r * 19) % 83) as f64 / 82.0;
+            x[r * n_cols] = f0;
+            x[r * n_cols + 1] = f1;
+            x[r * n_cols + 2] = f2;
+            x[r * n_cols + 3] = f3;
+            y[r] = 2.0 * f0 - 1.5 * f1 + 0.8 * f2 * f3;
+        }
+        let view = RowMajorView::try_new(&x, n_rows, n_cols).unwrap();
+        let kinds = vec![FeatureKind::Numerical; n_cols];
+        let cfg = BoostingConfig::l2()
+            .with_n_estimators(3)
+            .with_learning_rate(0.15)
+            .with_leaf_wise(63, Some(10))
+            .with_min_child_samples(2)
+            .with_min_child_weight(0.0)
+            .with_reg_lambda(1.0)
+            .with_deterministic(true)
+            .with_threads(2)
+            .with_grad_hess_precision(GradHessPrecision::F64);
+        let (ds, mappers) = QuantizedDataset::from_block(
+            view.into(),
+            &kinds,
+            &cfg.binning,
+            &cfg.determinism,
+            &pool,
+        )
+        .unwrap();
+
+        let mut ws_sub = GbdtWorkspace::try_new(&cfg, &ds, &mappers, &pool).unwrap();
+        let mut ws_exact = GbdtWorkspace::try_new(&cfg, &ds, &mappers, &pool).unwrap();
+        ws_exact.set_max_sub_depth(0);
+
+        // Verify zero double-allocation in arena and workspace under GradHessPrecision::F64.
+        assert!(ws_sub.arena.ordered_grads.as_slice().is_empty());
+        assert_eq!(ws_sub.arena.ordered_grads_f64.as_slice().len(), n_rows);
+        assert!(ws_sub.grads.as_slice().is_empty());
+        assert_eq!(ws_sub.grads_f64.as_slice().len(), n_rows);
+
+        let targets = TrainingTargets::new_f64(&y).with_weights_f64(&w);
+        let b1 = ws_sub
+            .init_scores_from_targets(&targets, None, &pool)
+            .unwrap();
+        let b2 = ws_exact
+            .init_scores_from_targets(&targets, None, &pool)
+            .unwrap();
+        assert_eq!(b1.to_bits(), b2.to_bits());
+
+        let mut buf_sub = ws_sub.allocate_tree_buffer();
+        let mut buf_exact = ws_exact.allocate_tree_buffer();
+        let mut trees_sub = Vec::new();
+        let mut trees_exact = Vec::new();
+        for iter in 0..3 {
+            let t_sub = ws_sub
+                .build_next_tree(iter, 0, &ds, &mappers, &targets, &pool, &mut buf_sub)
+                .unwrap();
+            let t_exact = ws_exact
+                .build_next_tree(iter, 0, &ds, &mappers, &targets, &pool, &mut buf_exact)
+                .unwrap();
+            assert!(t_sub.max_depth() >= 5, "expected deep tree");
+            assert!(
+                t_sub.stats().unwrap().iter().all(|s| s.sum_hess.is_finite()
+                    && s.sum_hess >= 0.0
+                    && s.base_value.is_finite()),
+                "non-finite or negative Hessian in F64 outlier subtraction tree at iter {iter}"
+            );
+            trees_sub.push(t_sub);
+            trees_exact.push(t_exact);
+        }
+
+        let ens_sub = arborsum_core::tree::TreeEnsemble::try_new(
+            n_cols,
+            vec![b1],
+            arborsum_core::tree::PostTransform::Identity,
+            trees_sub,
+        )
+        .unwrap();
+        let ens_exact = arborsum_core::tree::TreeEnsemble::try_new(
+            n_cols,
+            vec![b2],
+            arborsum_core::tree::PostTransform::Identity,
+            trees_exact,
+        )
+        .unwrap();
+        let mut pred_sub = vec![0.0_f64; n_rows];
+        let mut pred_exact = vec![0.0_f64; n_rows];
+        ens_sub
+            .predict_row_major_f64_into(view, false, &mut pred_sub, &pool)
+            .unwrap();
+        ens_exact
+            .predict_row_major_f64_into(view, false, &mut pred_exact, &pool)
+            .unwrap();
+        for (r, (&a, &b)) in pred_sub.iter().zip(&pred_exact).enumerate() {
+            assert!(
+                a.is_finite() && b.is_finite(),
+                "non-finite prediction at row {r}"
+            );
+            let diff = (a - b).abs();
+            assert!(
+                diff <= 1e-11,
+                "F64 outlier-weight subtraction drift {diff:.3e} exceeds 1e-11 at row {r} (sub={a}, exact={b})"
+            );
+        }
+    }
+
+    #[test]
+    fn dart_direct_workspace_call_past_n_estimators_returns_err_without_panic() {
+        let pool = ThreadPool::new(1).unwrap();
+        let n_rows = 64usize;
+        let n_cols = 4usize;
+        let x: Vec<f32> = (0..n_rows * n_cols)
+            .map(|i| ((i * 17 + 3) % 29) as f32 * 0.1)
+            .collect();
+        let y: Vec<f32> = (0..n_rows).map(|r| (r as f32) * 0.25 - 4.0).collect();
+
+        let cfg = BoostingConfig::l2()
+            .with_n_estimators(3)
+            .with_threads(1)
+            .with_dart(
+                DartConfig::new()
+                    .with_drop_rate(0.9)
+                    .with_uniform_drop(true)
+                    .with_drop_seed(7),
+            );
+        let view = RowMajorView::try_new(&x, n_rows, n_cols).unwrap();
+        let (ds, mappers) = QuantizedDataset::from_row_major_f32(
+            view,
+            &vec![FeatureKind::Numerical; n_cols],
+            &cfg.binning,
+            &cfg.determinism,
+            &pool,
+        )
+        .unwrap();
+        let targets = TrainingTargets::new(&y);
+        let mut ws = GbdtWorkspace::try_new(&cfg, &ds, &mappers, &pool).unwrap();
+        let _init = ws.init_scores_from_targets(&targets, None, &pool).unwrap();
+        let mut buf = ws.allocate_tree_buffer();
+
+        // Build all 3 configured DART iterations cleanly.
+        for iter in 0..3 {
+            ws.build_next_tree_into_buffer(iter, 0, &ds, &mappers, &targets, &pool, &mut buf)
+                .unwrap();
+        }
+
+        // Direct call past configured n_estimators must return a structured Err, never panic.
+        let err = ws
+            .build_next_tree_into_buffer(3, 0, &ds, &mappers, &targets, &pool, &mut buf)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ArborError::InvalidData {
+                    context: "GbdtWorkspace::select_dart_dropped_iters",
+                    ..
+                }
+            ),
+            "expected structured InvalidData from select_dart_dropped_iters, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn estimate_quantized_training_memory_accounts_for_active_efb_bundles() {
+        use arborsum_core::dataset::{
+            ColumnChunkWriter, EfbSpec, FeatureColumnMeta, build_efb_bundles,
+        };
+
+        let pool = ThreadPool::new(1).unwrap();
+        let n_rows = 200usize;
+        // Two mutually exclusive sparse columns, each with 150 bins (<= 256 individually),
+        // bundled into a single EFB bundle with 1 + 149 + 149 = 299 total_bins (> 256)
+        // and contiguous ExecGroupSpan::slot_len = 160 + 160 = 320 (vs single-feature 160).
+        let meta = FeatureColumnMeta {
+            kind: FeatureKind::Numerical,
+            num_bins: 150,
+            default_bin: 0,
+            most_freq_bin: 0,
+            missing_bin: None,
+            has_missing: false,
+            is_trivial: false,
+            sparse_rate: 0.9,
+        };
+        let mut w0 = ColumnChunkWriter::try_new_for_meta(n_rows, &meta, 0.7).unwrap();
+        let mut w1 = ColumnChunkWriter::try_new_for_meta(n_rows, &meta, 0.7).unwrap();
+        let entries0: Vec<(u32, u16)> = (0..10u32).map(|i| (i * 2, 1 + (i as u16) * 14)).collect();
+        let entries1: Vec<(u32, u16)> = (0..10u32)
+            .map(|i| (i * 2 + 1, 1 + (i as u16) * 14))
+            .collect();
+        w0.extend_non_default(&entries0).unwrap();
+        w1.extend_non_default(&entries1).unwrap();
+        let col0 = w0.finish().unwrap();
+        let col1 = w1.finish().unwrap();
+
+        let efb_set = build_efb_bundles(
+            n_rows,
+            &[col0.clone(), col1.clone()],
+            &[meta, meta],
+            EfbSpec {
+                max_conflict_rate: 0.0,
+                sparse_threshold: 0.7,
+                max_bundle_bins: 512,
+            },
+            &pool,
+        )
+        .unwrap();
+        assert_eq!(efb_set.bundles.len(), 1);
+        assert_eq!(efb_set.bundles[0].total_bins(), 299);
+
+        let ds = QuantizedDataset::try_new_with_bundles(
+            n_rows,
+            vec![col0, col1],
+            vec![meta, meta],
+            efb_set.bundles,
+        )
+        .unwrap();
+        assert_eq!(ds.num_bundles(), 1);
+        assert_eq!(ds.execution_groups().len(), 1);
+
+        let cfg_det_row = BoostingConfig::l2()
+            .with_threads(4)
+            .with_parallel_mode(ParallelMode::ForceRowWise)
+            .with_deterministic(true);
+        let cfg_nondet_row = cfg_det_row.clone().with_deterministic(false);
+
+        let est_det = estimate_quantized_training_memory(&ds, &cfg_det_row).unwrap();
+        let est_nondet = estimate_quantized_training_memory(&ds, &cfg_nondet_row).unwrap();
+
+        // 1. RowMajorMultiValBin uses u16 (2 bytes/cell) because bundle.total_bins() == 299 > 256,
+        //    even though each individual column has num_bins == 150 <= 256.
+        assert_eq!(est_det.row_major_bin_bytes, 2 * n_rows + 16);
+
+        // 2. Deterministic col_block_hist/col_block_counts size per thread matches the bundle's
+        //    contiguous ExecGroupSpan::slot_len (160 + 160 = 320), not single-feature 160.
+        let bin_elem_bytes = core::mem::size_of::<HistBin>() + core::mem::size_of::<u32>();
+        assert_eq!(
+            est_det.histogram_pool_bytes - est_nondet.histogram_pool_bytes,
+            4 * bin_elem_bytes * 320
+        );
     }
 }

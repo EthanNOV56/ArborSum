@@ -14,8 +14,11 @@ use std::sync::Mutex;
 use arborsum_core::config::ObjectiveSpec;
 use arborsum_core::dataset::check_slice_shape;
 use arborsum_core::error::{ArborError, Result};
-use arborsum_core::kernels::{BINARY_INIT_PROB_EPS, binary_logloss_sample};
+use arborsum_core::kernels::{
+    BINARY_INIT_PROB_EPS, binary_logloss_sample, mape_loss_sample, multiclass_ova_loss_sample,
+};
 use arborsum_core::parallel::{CacheLineAligned, ThreadPool};
+use arborsum_core::types::FloatSlice;
 
 /// Fixed row-block granularity for deterministic metric reductions (`1T == NT` `0`-ULP).
 const METRIC_BLOCK_SIZE: usize = 2048;
@@ -50,11 +53,11 @@ pub struct TrainingMetric {
     pub loss: f64,
 }
 
-fn validate_metric_inputs(
+fn validate_metric_inputs_slice(
     context: &'static str,
     predictions: &[f64],
-    targets: &[f32],
-    weights: Option<&[f32]>,
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
 ) -> Result<usize> {
     let n = targets.len();
     if n == 0 {
@@ -83,15 +86,15 @@ fn validate_metric_inputs(
 }
 
 #[inline]
-fn check_weight(idx: usize, weight: f32) -> Result<f64> {
+fn check_weight_f64(idx: usize, weight: f64) -> Result<f64> {
     if !weight.is_finite() || weight < 0.0 {
         return Err(ArborError::InvalidFloat {
             context: "weights",
             index: idx,
-            value: f64::from(weight),
+            value: weight,
         });
     }
-    Ok(f64::from(weight))
+    Ok(canonicalize_zero(weight))
 }
 
 #[inline]
@@ -105,15 +108,17 @@ fn check_positive_weight_sum(sum_w: f64) -> Result<()> {
     Ok(())
 }
 
-/// Computes weighted mean squared error `sum(w_i * (pred_i - target_i)^2) / sum(w_i)`.
-pub fn mse(predictions: &[f64], targets: &[f32], weights: Option<&[f32]>) -> Result<f64> {
+fn mse_slice(
+    predictions: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+) -> Result<f64> {
     const CTX: &str = "metrics::mse";
-    let n = validate_metric_inputs(CTX, predictions, targets, weights)?;
+    let n = validate_metric_inputs_slice(CTX, predictions, targets, weights)?;
 
     let mut sum_sq = 0.0_f64;
     let mut sum_w = 0.0_f64;
-    for i in 0..n {
-        let p = predictions[i];
+    for (i, &p) in predictions.iter().enumerate().take(n) {
         if !p.is_finite() {
             return Err(ArborError::InvalidFloat {
                 context: "predictions",
@@ -121,21 +126,23 @@ pub fn mse(predictions: &[f64], targets: &[f32], weights: Option<&[f32]>) -> Res
                 value: p,
             });
         }
-        let y = targets[i];
+        let y = targets.at_f64(i);
         if !y.is_finite() {
             return Err(ArborError::InvalidFloat {
                 context: "targets",
                 index: i,
-                value: f64::from(y),
+                value: y,
             });
         }
         let w = match weights {
-            Some(ws) => check_weight(i, ws[i])?,
+            Some(ws) => check_weight_f64(i, ws.at_f64(i))?,
             None => 1.0,
         };
-        let diff = p - f64::from(y);
-        sum_sq += w * (diff * diff);
-        sum_w += w;
+        if w > 0.0 {
+            let diff = p - y;
+            sum_sq += w * (diff * diff);
+            sum_w += w;
+        }
     }
 
     check_positive_weight_sum(sum_w)?;
@@ -149,23 +156,45 @@ pub fn mse(predictions: &[f64], targets: &[f32], weights: Option<&[f32]>) -> Res
     Ok(val)
 }
 
+/// Computes weighted mean squared error `sum(w_i * (pred_i - target_i)^2) / sum(w_i)`.
+pub fn mse(predictions: &[f64], targets: &[f32], weights: Option<&[f32]>) -> Result<f64> {
+    mse_slice(
+        predictions,
+        FloatSlice::F32(targets),
+        weights.map(FloatSlice::F32),
+    )
+}
+
+/// Computes weighted mean squared error on native `f64` targets and optional `f64` weights.
+pub fn mse_f64(predictions: &[f64], targets: &[f64], weights: Option<&[f64]>) -> Result<f64> {
+    mse_slice(
+        predictions,
+        FloatSlice::F64(targets),
+        weights.map(FloatSlice::F64),
+    )
+}
+
 /// Computes weighted root mean squared error `sqrt(mse(predictions, targets, weights))`.
 pub fn rmse(predictions: &[f64], targets: &[f32], weights: Option<&[f32]>) -> Result<f64> {
     Ok(mse(predictions, targets, weights)?.sqrt())
 }
 
-/// Computes weighted coefficient of determination `R^2 = 1 - SS_res / SS_tot`.
-///
-/// When `SS_tot == 0.0` (constant target across positive-weight rows), returns `1.0` if
-/// `SS_res == 0.0` (exact fit) and `0.0` otherwise, never returning `NaN` or `-inf`.
-pub fn r2_score(predictions: &[f64], targets: &[f32], weights: Option<&[f32]>) -> Result<f64> {
-    const CTX: &str = "metrics::r2_score";
-    let n = validate_metric_inputs(CTX, predictions, targets, weights)?;
+/// Computes weighted root mean squared error on native `f64` targets and optional `f64` weights.
+pub fn rmse_f64(predictions: &[f64], targets: &[f64], weights: Option<&[f64]>) -> Result<f64> {
+    Ok(mse_f64(predictions, targets, weights)?.sqrt())
+}
 
-    let mut sum_wy = 0.0_f64;
+fn mape_slice(
+    predictions: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+) -> Result<f64> {
+    const CTX: &str = "metrics::mape";
+    let n = validate_metric_inputs_slice(CTX, predictions, targets, weights)?;
+
+    let mut sum_loss = 0.0_f64;
     let mut sum_w = 0.0_f64;
-    for i in 0..n {
-        let p = predictions[i];
+    for (i, &p) in predictions.iter().enumerate().take(n) {
         if !p.is_finite() {
             return Err(ArborError::InvalidFloat {
                 context: "predictions",
@@ -173,34 +202,151 @@ pub fn r2_score(predictions: &[f64], targets: &[f32], weights: Option<&[f32]>) -
                 value: p,
             });
         }
-        let y = targets[i];
+        let y = targets.at_f64(i);
         if !y.is_finite() {
             return Err(ArborError::InvalidFloat {
                 context: "targets",
                 index: i,
-                value: f64::from(y),
+                value: y,
             });
         }
         let w = match weights {
-            Some(ws) => check_weight(i, ws[i])?,
+            Some(ws) => check_weight_f64(i, ws.at_f64(i))?,
             None => 1.0,
         };
-        sum_wy += w * f64::from(y);
-        sum_w += w;
+        if w > 0.0 {
+            sum_loss += w * mape_loss_sample(y, p);
+            sum_w += w;
+        }
     }
 
     check_positive_weight_sum(sum_w)?;
-    let y_mean = sum_wy / sum_w;
+    let val = sum_loss / sum_w;
+    if !val.is_finite() {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!("computed MAPE is non-finite: {val}"),
+        });
+    }
+    Ok(val)
+}
+
+/// Computes weighted mean absolute percentage error with `max(1.0, |target_i|)` denominator guard.
+pub fn mape(predictions: &[f64], targets: &[f32], weights: Option<&[f32]>) -> Result<f64> {
+    mape_slice(
+        predictions,
+        FloatSlice::F32(targets),
+        weights.map(FloatSlice::F32),
+    )
+}
+
+/// Computes weighted mean absolute percentage error on native `f64` targets and optional `f64`
+/// weights with `max(1.0, |target_i|)` denominator guard.
+pub fn mape_f64(predictions: &[f64], targets: &[f64], weights: Option<&[f64]>) -> Result<f64> {
+    mape_slice(
+        predictions,
+        FloatSlice::F64(targets),
+        weights.map(FloatSlice::F64),
+    )
+}
+
+fn r2_score_slice(
+    predictions: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+) -> Result<f64> {
+    const CTX: &str = "metrics::r2_score";
+    let n = validate_metric_inputs_slice(CTX, predictions, targets, weights)?;
+
+    let mut sum_wy = 0.0_f64;
+    let mut sum_w = 0.0_f64;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut max_w = 0.0_f64;
+    for (i, &p) in predictions.iter().enumerate().take(n) {
+        if !p.is_finite() {
+            return Err(ArborError::InvalidFloat {
+                context: "predictions",
+                index: i,
+                value: p,
+            });
+        }
+        let y = targets.at_f64(i);
+        if !y.is_finite() {
+            return Err(ArborError::InvalidFloat {
+                context: "targets",
+                index: i,
+                value: y,
+            });
+        }
+        let w = match weights {
+            Some(ws) => check_weight_f64(i, ws.at_f64(i))?,
+            None => 1.0,
+        };
+        if w > 0.0 {
+            sum_wy += w * y;
+            sum_w += w;
+            if y < min_y {
+                min_y = y;
+            }
+            if y > max_y {
+                max_y = y;
+            }
+            if w > max_w {
+                max_w = w;
+            }
+        }
+    }
+
+    check_positive_weight_sum(sum_w)?;
+    let y_mean = if min_y == max_y {
+        canonicalize_zero(min_y)
+    } else if (min_y > 0.0 || max_y < 0.0) && (max_y - min_y) < 0.25 * min_y.abs().max(max_y.abs())
+    {
+        let anchor = (0.5 * min_y + 0.5 * max_y).clamp(min_y, max_y);
+        let w_scale = if max_w > 0.0 && !(max_w * (max_y - min_y)).is_finite() {
+            max_w
+        } else {
+            1.0
+        };
+        let mut sum_wd = 0.0_f64;
+        let mut sum_ws = 0.0_f64;
+        for i in 0..n {
+            let w = weights.map_or(1.0, |ws| canonicalize_zero(ws.at_f64(i)));
+            if w > 0.0 {
+                let ws_i = w / w_scale;
+                sum_wd += ws_i * (targets.at_f64(i) - anchor);
+                sum_ws += ws_i;
+            }
+        }
+        canonicalize_zero((anchor + sum_wd / sum_ws).clamp(min_y, max_y))
+    } else if sum_wy.is_finite() {
+        canonicalize_zero((sum_wy / sum_w).clamp(min_y, max_y))
+    } else {
+        let mut sum_wd = 0.0_f64;
+        let mut sum_ws = 0.0_f64;
+        for i in 0..n {
+            let w = weights.map_or(1.0, |ws| canonicalize_zero(ws.at_f64(i)));
+            if w > 0.0 {
+                let ws_i = w / max_w;
+                sum_wd += ws_i * targets.at_f64(i);
+                sum_ws += ws_i;
+            }
+        }
+        canonicalize_zero((sum_wd / sum_ws).clamp(min_y, max_y))
+    };
 
     let mut ss_res = 0.0_f64;
     let mut ss_tot = 0.0_f64;
-    for i in 0..n {
-        let w = weights.map_or(1.0, |ws| f64::from(ws[i]));
-        let y = f64::from(targets[i]);
-        let r = y - predictions[i];
-        let t = y - y_mean;
-        ss_res += w * (r * r);
-        ss_tot += w * (t * t);
+    for (i, &pred) in predictions.iter().enumerate().take(n) {
+        let w = weights.map_or(1.0, |ws| canonicalize_zero(ws.at_f64(i)));
+        if w > 0.0 {
+            let y = targets.at_f64(i);
+            let r = y - pred;
+            let t = y - y_mean;
+            ss_res += w * (r * r);
+            ss_tot += w * (t * t);
+        }
     }
 
     if !ss_res.is_finite() || !ss_tot.is_finite() {
@@ -215,20 +361,39 @@ pub fn r2_score(predictions: &[f64], targets: &[f32], weights: Option<&[f32]>) -
     Ok(1.0 - (ss_res / ss_tot))
 }
 
-/// Computes weighted binary cross-entropy loss directly from raw log-odds margins without
-/// overflow or `1 - p` cancellation (even for `|raw_score| > 40`).
-pub fn binary_logloss_from_raw(
+/// Computes weighted coefficient of determination `R^2 = 1 - SS_res / SS_tot`.
+///
+/// When `SS_tot == 0.0` (constant target across positive-weight rows), returns `1.0` if
+/// `SS_res == 0.0` (exact fit) and `0.0` otherwise, never returning `NaN` or `-inf`.
+pub fn r2_score(predictions: &[f64], targets: &[f32], weights: Option<&[f32]>) -> Result<f64> {
+    r2_score_slice(
+        predictions,
+        FloatSlice::F32(targets),
+        weights.map(FloatSlice::F32),
+    )
+}
+
+/// Computes weighted coefficient of determination `R^2` on native `f64` targets and optional `f64`
+/// weights (shift-invariant on offset-dominated targets such as `1e13 + signal`).
+pub fn r2_score_f64(predictions: &[f64], targets: &[f64], weights: Option<&[f64]>) -> Result<f64> {
+    r2_score_slice(
+        predictions,
+        FloatSlice::F64(targets),
+        weights.map(FloatSlice::F64),
+    )
+}
+
+fn binary_logloss_from_raw_slice(
     raw_scores: &[f64],
-    targets: &[f32],
-    weights: Option<&[f32]>,
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
 ) -> Result<f64> {
     const CTX: &str = "metrics::binary_logloss_from_raw";
-    let n = validate_metric_inputs(CTX, raw_scores, targets, weights)?;
+    let n = validate_metric_inputs_slice(CTX, raw_scores, targets, weights)?;
 
     let mut sum_loss = 0.0_f64;
     let mut sum_w = 0.0_f64;
-    for i in 0..n {
-        let f = raw_scores[i];
+    for (i, &f) in raw_scores.iter().enumerate().take(n) {
         if !f.is_finite() {
             return Err(ArborError::InvalidFloat {
                 context: "raw_scores",
@@ -236,20 +401,97 @@ pub fn binary_logloss_from_raw(
                 value: f,
             });
         }
-        let y = targets[i];
+        let y = targets.at_f64(i);
         if !y.is_finite() || !(0.0..=1.0).contains(&y) {
             return Err(ArborError::InvalidFloat {
                 context: "targets",
                 index: i,
-                value: f64::from(y),
+                value: y,
             });
         }
         let w = match weights {
-            Some(ws) => check_weight(i, ws[i])?,
+            Some(ws) => check_weight_f64(i, ws.at_f64(i))?,
             None => 1.0,
         };
         if w > 0.0 {
-            sum_loss += w * binary_logloss_sample(f64::from(y), f);
+            sum_loss += w * binary_logloss_sample(y, f);
+            sum_w += w;
+        }
+    }
+
+    check_positive_weight_sum(sum_w)?;
+    let val = sum_loss / sum_w;
+    if !val.is_finite() {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!("computed binary log-loss is non-finite: {val}"),
+        });
+    }
+    Ok(val)
+}
+
+/// Computes weighted binary cross-entropy loss directly from raw log-odds margins without
+/// overflow or `1 - p` cancellation (even for `|raw_score| > 40`).
+pub fn binary_logloss_from_raw(
+    raw_scores: &[f64],
+    targets: &[f32],
+    weights: Option<&[f32]>,
+) -> Result<f64> {
+    binary_logloss_from_raw_slice(
+        raw_scores,
+        FloatSlice::F32(targets),
+        weights.map(FloatSlice::F32),
+    )
+}
+
+/// Computes weighted binary cross-entropy loss from raw log-odds margins on native `f64` targets
+/// and optional `f64` weights.
+pub fn binary_logloss_from_raw_f64(
+    raw_scores: &[f64],
+    targets: &[f64],
+    weights: Option<&[f64]>,
+) -> Result<f64> {
+    binary_logloss_from_raw_slice(
+        raw_scores,
+        FloatSlice::F64(targets),
+        weights.map(FloatSlice::F64),
+    )
+}
+
+fn binary_logloss_slice(
+    probabilities: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+) -> Result<f64> {
+    const CTX: &str = "metrics::binary_logloss";
+    let n = validate_metric_inputs_slice(CTX, probabilities, targets, weights)?;
+
+    let mut sum_loss = 0.0_f64;
+    let mut sum_w = 0.0_f64;
+    for (i, &p) in probabilities.iter().enumerate().take(n) {
+        if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+            return Err(ArborError::InvalidFloat {
+                context: "probabilities",
+                index: i,
+                value: p,
+            });
+        }
+        let y = targets.at_f64(i);
+        if !y.is_finite() || !(0.0..=1.0).contains(&y) {
+            return Err(ArborError::InvalidFloat {
+                context: "targets",
+                index: i,
+                value: y,
+            });
+        }
+        let w = match weights {
+            Some(ws) => check_weight_f64(i, ws.at_f64(i))?,
+            None => 1.0,
+        };
+        if w > 0.0 {
+            let p_c = p.clamp(BINARY_INIT_PROB_EPS, 1.0 - BINARY_INIT_PROB_EPS);
+            let sample_loss = -(y * p_c.ln() + (1.0 - y) * (1.0 - p_c).ln());
+            sum_loss += w * sample_loss;
             sum_w += w;
         }
     }
@@ -275,63 +517,32 @@ pub fn binary_logloss(
     targets: &[f32],
     weights: Option<&[f32]>,
 ) -> Result<f64> {
-    const CTX: &str = "metrics::binary_logloss";
-    let n = validate_metric_inputs(CTX, probabilities, targets, weights)?;
-
-    let mut sum_loss = 0.0_f64;
-    let mut sum_w = 0.0_f64;
-    for i in 0..n {
-        let p = probabilities[i];
-        if !p.is_finite() || !(0.0..=1.0).contains(&p) {
-            return Err(ArborError::InvalidFloat {
-                context: "probabilities",
-                index: i,
-                value: p,
-            });
-        }
-        let y = targets[i];
-        if !y.is_finite() || !(0.0..=1.0).contains(&y) {
-            return Err(ArborError::InvalidFloat {
-                context: "targets",
-                index: i,
-                value: f64::from(y),
-            });
-        }
-        let w = match weights {
-            Some(ws) => check_weight(i, ws[i])?,
-            None => 1.0,
-        };
-        if w > 0.0 {
-            let p_c = p.clamp(BINARY_INIT_PROB_EPS, 1.0 - BINARY_INIT_PROB_EPS);
-            let y64 = f64::from(y);
-            let sample_loss = -(y64 * p_c.ln() + (1.0 - y64) * (1.0 - p_c).ln());
-            sum_loss += w * sample_loss;
-            sum_w += w;
-        }
-    }
-
-    check_positive_weight_sum(sum_w)?;
-    let val = sum_loss / sum_w;
-    if !val.is_finite() {
-        return Err(ArborError::InvalidData {
-            context: CTX,
-            reason: format!("computed binary log-loss is non-finite: {val}"),
-        });
-    }
-    Ok(val)
+    binary_logloss_slice(
+        probabilities,
+        FloatSlice::F32(targets),
+        weights.map(FloatSlice::F32),
+    )
 }
 
-/// Computes weighted binary classification accuracy using decision threshold `0.5`.
-pub fn accuracy(probabilities: &[f64], targets: &[f32], weights: Option<&[f32]>) -> Result<f64> {
-    accuracy_at_threshold(probabilities, targets, 0.5, weights)
-}
-
-/// Computes weighted binary classification accuracy at an explicit decision `threshold`.
-pub fn accuracy_at_threshold(
+/// Computes weighted binary cross-entropy loss from predicted probabilities on native `f64`
+/// targets and optional `f64` weights.
+pub fn binary_logloss_f64(
     probabilities: &[f64],
-    targets: &[f32],
+    targets: &[f64],
+    weights: Option<&[f64]>,
+) -> Result<f64> {
+    binary_logloss_slice(
+        probabilities,
+        FloatSlice::F64(targets),
+        weights.map(FloatSlice::F64),
+    )
+}
+
+fn accuracy_at_threshold_slice(
+    probabilities: &[f64],
+    targets: FloatSlice<'_>,
     threshold: f64,
-    weights: Option<&[f32]>,
+    weights: Option<FloatSlice<'_>>,
 ) -> Result<f64> {
     const CTX: &str = "metrics::accuracy_at_threshold";
     if !threshold.is_finite() {
@@ -340,12 +551,11 @@ pub fn accuracy_at_threshold(
             reason: format!("threshold must be finite, got {threshold}"),
         });
     }
-    let n = validate_metric_inputs(CTX, probabilities, targets, weights)?;
+    let n = validate_metric_inputs_slice(CTX, probabilities, targets, weights)?;
 
     let mut correct_w = 0.0_f64;
     let mut sum_w = 0.0_f64;
-    for i in 0..n {
-        let p = probabilities[i];
+    for (i, &p) in probabilities.iter().enumerate().take(n) {
         if !p.is_finite() {
             return Err(ArborError::InvalidFloat {
                 context: "probabilities",
@@ -353,20 +563,20 @@ pub fn accuracy_at_threshold(
                 value: p,
             });
         }
-        let y = targets[i];
+        let y = targets.at_f64(i);
         if !y.is_finite() || !(0.0..=1.0).contains(&y) {
             return Err(ArborError::InvalidFloat {
                 context: "targets",
                 index: i,
-                value: f64::from(y),
+                value: y,
             });
         }
         let w = match weights {
-            Some(ws) => check_weight(i, ws[i])?,
+            Some(ws) => check_weight_f64(i, ws.at_f64(i))?,
             None => 1.0,
         };
         let pred_pos = p >= threshold;
-        let true_pos = f64::from(y) >= 0.5;
+        let true_pos = y >= 0.5;
         if pred_pos == true_pos {
             correct_w += w;
         }
@@ -377,6 +587,52 @@ pub fn accuracy_at_threshold(
     Ok(correct_w / sum_w)
 }
 
+/// Computes weighted binary classification accuracy using decision threshold `0.5`.
+pub fn accuracy(probabilities: &[f64], targets: &[f32], weights: Option<&[f32]>) -> Result<f64> {
+    accuracy_at_threshold(probabilities, targets, 0.5, weights)
+}
+
+/// Computes weighted binary classification accuracy at threshold `0.5` on native `f64` targets and
+/// optional `f64` weights.
+pub fn accuracy_f64(
+    probabilities: &[f64],
+    targets: &[f64],
+    weights: Option<&[f64]>,
+) -> Result<f64> {
+    accuracy_at_threshold_f64(probabilities, targets, 0.5, weights)
+}
+
+/// Computes weighted binary classification accuracy at an explicit decision `threshold`.
+pub fn accuracy_at_threshold(
+    probabilities: &[f64],
+    targets: &[f32],
+    threshold: f64,
+    weights: Option<&[f32]>,
+) -> Result<f64> {
+    accuracy_at_threshold_slice(
+        probabilities,
+        FloatSlice::F32(targets),
+        threshold,
+        weights.map(FloatSlice::F32),
+    )
+}
+
+/// Computes weighted binary classification accuracy at an explicit decision `threshold` on native
+/// `f64` targets and optional `f64` weights.
+pub fn accuracy_at_threshold_f64(
+    probabilities: &[f64],
+    targets: &[f64],
+    threshold: f64,
+    weights: Option<&[f64]>,
+) -> Result<f64> {
+    accuracy_at_threshold_slice(
+        probabilities,
+        FloatSlice::F64(targets),
+        threshold,
+        weights.map(FloatSlice::F64),
+    )
+}
+
 // ============================================================================
 // M5 Extensible Metric Trait & EvalTargets
 // ============================================================================
@@ -384,18 +640,38 @@ pub fn accuracy_at_threshold(
 /// Borrowed target, optional sample-weight, and optional ranking-group view passed to [`Metric`].
 #[derive(Clone, Copy, Debug)]
 pub struct EvalTargets<'a> {
-    /// Per-sample ground-truth targets of length `n_rows`.
-    pub targets: &'a [f32],
-    /// Optional non-negative finite per-sample weights of length `n_rows`.
-    pub weights: Option<&'a [f32]>,
+    /// Per-sample ground-truth targets (`f32` or `f64`) of length `n_rows`.
+    pub targets: FloatSlice<'a>,
+    /// Optional non-negative finite per-sample weights (`f32` or `f64`) of length `n_rows`.
+    pub weights: Option<FloatSlice<'a>>,
     /// Optional ranking query group sizes (each `>= 1`, summing to `n_rows`).
     pub groups: Option<&'a [u32]>,
 }
 
 impl<'a> EvalTargets<'a> {
-    /// Creates an unweighted, ungrouped evaluation target view.
+    /// Creates an unweighted, ungrouped `f32` evaluation target view.
     #[inline]
     pub const fn new(targets: &'a [f32]) -> Self {
+        Self {
+            targets: FloatSlice::F32(targets),
+            weights: None,
+            groups: None,
+        }
+    }
+
+    /// Creates an unweighted, ungrouped `f64` evaluation target view.
+    #[inline]
+    pub const fn new_f64(targets: &'a [f64]) -> Self {
+        Self {
+            targets: FloatSlice::F64(targets),
+            weights: None,
+            groups: None,
+        }
+    }
+
+    /// Creates an unweighted, ungrouped evaluation target view from a [`FloatSlice`].
+    #[inline]
+    pub const fn from_slice(targets: FloatSlice<'a>) -> Self {
         Self {
             targets,
             weights: None,
@@ -403,9 +679,23 @@ impl<'a> EvalTargets<'a> {
         }
     }
 
-    /// Attaches optional per-sample weights of length `n_rows`.
+    /// Attaches optional `f32` per-sample weights of length `n_rows`.
     #[inline]
     pub const fn with_weights(mut self, weights: &'a [f32]) -> Self {
+        self.weights = Some(FloatSlice::F32(weights));
+        self
+    }
+
+    /// Attaches optional `f64` per-sample weights of length `n_rows`.
+    #[inline]
+    pub const fn with_weights_f64(mut self, weights: &'a [f64]) -> Self {
+        self.weights = Some(FloatSlice::F64(weights));
+        self
+    }
+
+    /// Attaches optional per-sample weights from a [`FloatSlice`] of length `n_rows`.
+    #[inline]
+    pub const fn with_weight_slice(mut self, weights: FloatSlice<'a>) -> Self {
         self.weights = Some(weights);
         self
     }
@@ -633,11 +923,11 @@ fn validate_eval_header(
     Ok(n)
 }
 
-fn validate_optional_weights_positive_sum(weights: Option<&[f32]>) -> Result<()> {
+fn validate_optional_weights_positive_sum(weights: Option<FloatSlice<'_>>) -> Result<()> {
     if let Some(ws) = weights {
         let mut sum_w = 0.0_f64;
-        for (idx, &w) in ws.iter().enumerate() {
-            sum_w += check_weight(idx, w)?;
+        for (idx, w) in ws.iter_f64().enumerate() {
+            sum_w += check_weight_f64(idx, w)?;
         }
         check_positive_weight_sum(sum_w)?;
     }
@@ -652,12 +942,12 @@ fn validate_finite_regression_targets(
 ) -> Result<()> {
     reject_metric_groups(eval, metric_name)?;
     validate_target_slice_header(context, eval, n_rows)?;
-    for (idx, &y) in eval.targets.iter().enumerate() {
+    for (idx, y) in eval.targets.iter_f64().enumerate() {
         if !y.is_finite() {
             return Err(ArborError::InvalidFloat {
                 context: "targets",
                 index: idx,
-                value: f64::from(y),
+                value: y,
             });
         }
     }
@@ -672,12 +962,12 @@ fn validate_non_negative_targets(
 ) -> Result<()> {
     reject_metric_groups(eval, metric_name)?;
     validate_target_slice_header(context, eval, n_rows)?;
-    for (idx, &y) in eval.targets.iter().enumerate() {
+    for (idx, y) in eval.targets.iter_f64().enumerate() {
         if !y.is_finite() {
             return Err(ArborError::InvalidFloat {
                 context: "targets",
                 index: idx,
-                value: f64::from(y),
+                value: y,
             });
         }
         if y < 0.0 {
@@ -691,12 +981,12 @@ fn validate_non_negative_targets(
 }
 
 #[inline]
-fn parse_class_label(y: f32, num_classes: usize) -> Option<usize> {
+fn parse_class_label(y: f64, num_classes: usize) -> Option<usize> {
     if !y.is_finite() || y < 0.0 || y.fract() != 0.0 {
         return None;
     }
     let k = y as usize;
-    if (k as f32) == y && k < num_classes {
+    if (k as f64) == y && k < num_classes {
         Some(k)
     } else {
         None
@@ -704,8 +994,8 @@ fn parse_class_label(y: f32, num_classes: usize) -> Option<usize> {
 }
 
 #[inline]
-fn parse_relevance_label(y: f32) -> Option<u32> {
-    if !y.is_finite() || !(0.0..=(MAX_NDCG_RELEVANCE as f32)).contains(&y) || y.fract() != 0.0 {
+fn parse_relevance_label(y: f64) -> Option<u32> {
+    if !y.is_finite() || !(0.0..=(MAX_NDCG_RELEVANCE as f64)).contains(&y) || y.fract() != 0.0 {
         return None;
     }
     Some(y as u32)
@@ -720,7 +1010,7 @@ enum ScalarTargetDomain {
 
 impl ScalarTargetDomain {
     #[inline]
-    fn accepts(self, y: f32) -> bool {
+    fn accepts(self, y: f64) -> bool {
         if !y.is_finite() {
             return false;
         }
@@ -739,12 +1029,12 @@ fn diagnose_scalar_eval_error(
     idx: usize,
     domain: ScalarTargetDomain,
 ) -> ArborError {
-    let y = eval.targets[idx];
+    let y = eval.targets.at_f64(idx);
     if !y.is_finite() {
         return ArborError::InvalidFloat {
             context: "targets",
             index: idx,
-            value: f64::from(y),
+            value: y,
         };
     }
     match domain {
@@ -754,7 +1044,7 @@ fn diagnose_scalar_eval_error(
                 return ArborError::InvalidFloat {
                     context: "targets",
                     index: idx,
-                    value: f64::from(y),
+                    value: y,
                 };
             }
         }
@@ -776,12 +1066,12 @@ fn diagnose_scalar_eval_error(
         };
     }
     if let Some(ws) = eval.weights {
-        let w = ws[idx];
+        let w = ws.at_f64(idx);
         if !w.is_finite() || w < 0.0 {
             return ArborError::InvalidFloat {
                 context: "weights",
                 index: idx,
-                value: f64::from(w),
+                value: w,
             };
         }
     }
@@ -818,28 +1108,25 @@ where
             let mut b_w = 0.0_f64;
             match eval.weights {
                 Some(ws) => {
-                    for i in start..end {
-                        let y = eval.targets[i];
-                        let f = raw_scores[i];
-                        let w = ws[i];
+                    for (i, &f) in raw_scores.iter().enumerate().take(end).skip(start) {
+                        let y = eval.targets.at_f64(i);
+                        let w = ws.at_f64(i);
                         if !domain.accepts(y) || !f.is_finite() || !w.is_finite() || w < 0.0 {
                             return Err(i);
                         }
-                        let w64 = f64::from(w);
-                        if w64 > 0.0 {
-                            b_loss += w64 * sample_loss(f64::from(y), f);
-                            b_w += w64;
+                        if w > 0.0 {
+                            b_loss += w * sample_loss(y, f);
+                            b_w += w;
                         }
                     }
                 }
                 None => {
-                    for i in start..end {
-                        let y = eval.targets[i];
-                        let f = raw_scores[i];
+                    for (i, &f) in raw_scores.iter().enumerate().take(end).skip(start) {
+                        let y = eval.targets.at_f64(i);
                         if !domain.accepts(y) || !f.is_finite() {
                             return Err(i);
                         }
-                        b_loss += sample_loss(f64::from(y), f);
+                        b_loss += sample_loss(y, f);
                     }
                     b_w = (end - start) as f64;
                 }
@@ -928,6 +1215,39 @@ impl Metric for Mae {
             pool,
             ScalarTargetDomain::AnyFinite,
             |y, f| (f - y).abs(),
+        )
+    }
+}
+
+/// Weighted mean absolute percentage error (`"mape"`, lower is better) with `max(1.0, |y_i|)`
+/// denominator guard matching LightGBM `MAPEMetric`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Mape;
+
+impl Metric for Mape {
+    #[inline]
+    fn name(&self) -> &'static str {
+        "mape"
+    }
+
+    fn validate_targets(&self, eval: &EvalTargets<'_>, n_rows: usize) -> Result<()> {
+        validate_finite_regression_targets("Mape::targets", self.name(), eval, n_rows)
+    }
+
+    fn evaluate(
+        &self,
+        raw_scores: &[f64],
+        eval: &EvalTargets<'_>,
+        pool: &ThreadPool,
+    ) -> Result<f64> {
+        eval_weighted_scalar_loss(
+            "Mape::evaluate",
+            self.name(),
+            raw_scores,
+            eval,
+            pool,
+            ScalarTargetDomain::AnyFinite,
+            mape_loss_sample,
         )
     }
 }
@@ -1207,12 +1527,12 @@ impl Metric for BinaryLogLoss {
     fn validate_targets(&self, eval: &EvalTargets<'_>, n_rows: usize) -> Result<()> {
         reject_metric_groups(eval, self.name())?;
         validate_target_slice_header("BinaryLogLoss::targets", eval, n_rows)?;
-        for (idx, &y) in eval.targets.iter().enumerate() {
+        for (idx, y) in eval.targets.iter_f64().enumerate() {
             if !y.is_finite() || !(0.0..=1.0).contains(&y) {
                 return Err(ArborError::InvalidFloat {
                     context: "targets",
                     index: idx,
-                    value: f64::from(y),
+                    value: y,
                 });
             }
         }
@@ -1273,13 +1593,13 @@ impl BinaryAuc {
         let mut total_pos_w = 0.0_f64;
         let mut total_neg_w = 0.0_f64;
 
-        for i in 0..n {
-            let y = eval.targets[i];
+        for (i, &f) in raw_scores.iter().enumerate().take(n) {
+            let y = eval.targets.at_f64(i);
             if !y.is_finite() {
                 return Err(ArborError::InvalidFloat {
                     context: "targets",
                     index: i,
-                    value: f64::from(y),
+                    value: y,
                 });
             }
             if y != 0.0 && y != 1.0 {
@@ -1288,7 +1608,6 @@ impl BinaryAuc {
                     reason: format!("binary AUC targets must be 0.0 or 1.0, got {y} at index {i}"),
                 });
             }
-            let f = raw_scores[i];
             if !f.is_finite() {
                 return Err(ArborError::InvalidFloat {
                     context: "raw_scores",
@@ -1297,7 +1616,7 @@ impl BinaryAuc {
                 });
             }
             let w = match eval.weights {
-                Some(ws) => check_weight(i, ws[i])?,
+                Some(ws) => check_weight_f64(i, ws.at_f64(i))?,
                 None => 1.0,
             };
             if w > 0.0 {
@@ -1343,8 +1662,10 @@ impl BinaryAuc {
                 if canonicalize_zero(raw_scores[row]) != group_score {
                     break;
                 }
-                let w = eval.weights.map_or(1.0, |ws| f64::from(ws[row]));
-                if eval.targets[row] == 1.0 {
+                let w = eval
+                    .weights
+                    .map_or(1.0, |ws| canonicalize_zero(ws.at_f64(row)));
+                if eval.targets.at_f64(row) == 1.0 {
                     group_pos_w += w;
                 } else {
                     group_neg_w += w;
@@ -1386,12 +1707,12 @@ impl Metric for BinaryAuc {
         let mut pos_w = 0.0_f64;
         let mut neg_w = 0.0_f64;
         for i in 0..n_rows {
-            let y = eval.targets[i];
+            let y = eval.targets.at_f64(i);
             if !y.is_finite() {
                 return Err(ArborError::InvalidFloat {
                     context: "targets",
                     index: i,
-                    value: f64::from(y),
+                    value: y,
                 });
             }
             if y != 0.0 && y != 1.0 {
@@ -1401,7 +1722,7 @@ impl Metric for BinaryAuc {
                 });
             }
             let w = match eval.weights {
-                Some(ws) => check_weight(i, ws[i])?,
+                Some(ws) => check_weight_f64(i, ws.at_f64(i))?,
                 None => 1.0,
             };
             if w > 0.0 {
@@ -1477,34 +1798,36 @@ impl MulticlassLogLoss {
 }
 
 fn diagnose_multiclass_error(
+    context_targets: &'static str,
+    context_eval: &'static str,
     raw_scores: &[f64],
     eval: &EvalTargets<'_>,
     num_classes: usize,
     row_idx: usize,
 ) -> ArborError {
-    let y = eval.targets[row_idx];
+    let y = eval.targets.at_f64(row_idx);
     if !y.is_finite() {
         return ArborError::InvalidFloat {
             context: "targets",
             index: row_idx,
-            value: f64::from(y),
+            value: y,
         };
     }
     if parse_class_label(y, num_classes).is_none() {
         return ArborError::InvalidData {
-            context: "MulticlassLogLoss::targets",
+            context: context_targets,
             reason: format!(
                 "class label must be an integer in 0..{num_classes}, got {y} at index {row_idx}"
             ),
         };
     }
     if let Some(ws) = eval.weights {
-        let w = ws[row_idx];
+        let w = ws.at_f64(row_idx);
         if !w.is_finite() || w < 0.0 {
             return ArborError::InvalidFloat {
                 context: "weights",
                 index: row_idx,
-                value: f64::from(w),
+                value: w,
             };
         }
     }
@@ -1520,9 +1843,117 @@ fn diagnose_multiclass_error(
         }
     }
     ArborError::InvalidData {
-        context: "MulticlassLogLoss::evaluate",
+        context: context_eval,
         reason: format!("invalid multiclass row at index {row_idx}"),
     }
+}
+
+fn validate_multiclass_metric_targets(
+    context_targets: &'static str,
+    metric_name: &'static str,
+    num_classes: usize,
+    eval: &EvalTargets<'_>,
+    n_rows: usize,
+) -> Result<()> {
+    reject_metric_groups(eval, metric_name)?;
+    validate_target_slice_header(context_targets, eval, n_rows)?;
+    for (idx, y) in eval.targets.iter_f64().enumerate() {
+        if !y.is_finite() {
+            return Err(ArborError::InvalidFloat {
+                context: "targets",
+                index: idx,
+                value: y,
+            });
+        }
+        if parse_class_label(y, num_classes).is_none() {
+            return Err(ArborError::InvalidData {
+                context: context_targets,
+                reason: format!(
+                    "class label must be an integer in 0..{num_classes}, got {y} at index {idx}"
+                ),
+            });
+        }
+    }
+    validate_optional_weights_positive_sum(eval.weights)
+}
+
+#[derive(Clone, Copy)]
+struct MulticlassMetricCtx {
+    targets: &'static str,
+    eval: &'static str,
+    metric: &'static str,
+}
+
+#[inline]
+fn eval_weighted_multiclass_metric<F>(
+    ctx: MulticlassMetricCtx,
+    num_classes: usize,
+    raw_scores: &[f64],
+    eval: &EvalTargets<'_>,
+    pool: &ThreadPool,
+    row_loss: F,
+) -> Result<f64>
+where
+    F: Fn(&[f64], usize) -> f64 + Sync,
+{
+    reject_metric_groups(eval, ctx.metric)?;
+    let n = validate_eval_header(ctx.eval, raw_scores, eval, num_classes)?;
+
+    let (sum_loss, sum_w) = metric_wave_reduce_2(
+        n,
+        METRIC_BLOCK_SIZE,
+        METRIC_PARALLEL_MIN_ROWS,
+        pool,
+        |start, end| {
+            let mut b_loss = 0.0_f64;
+            let mut b_w = 0.0_f64;
+            for i in start..end {
+                let Some(true_class) = parse_class_label(eval.targets.at_f64(i), num_classes)
+                else {
+                    return Err(i);
+                };
+                let w64 = match eval.weights {
+                    Some(ws) => {
+                        let w = ws.at_f64(i);
+                        if !w.is_finite() || w < 0.0 {
+                            return Err(i);
+                        }
+                        canonicalize_zero(w)
+                    }
+                    None => 1.0,
+                };
+                let row_scores = &raw_scores[i * num_classes..(i + 1) * num_classes];
+                if row_scores.iter().any(|s| !s.is_finite()) {
+                    return Err(i);
+                }
+                if w64 > 0.0 {
+                    b_loss += w64 * row_loss(row_scores, true_class);
+                    b_w += w64;
+                }
+            }
+            Ok((b_loss, b_w))
+        },
+        |bad_row| {
+            diagnose_multiclass_error(
+                ctx.targets,
+                ctx.eval,
+                raw_scores,
+                eval,
+                num_classes,
+                bad_row,
+            )
+        },
+    )?;
+
+    check_positive_weight_sum(sum_w)?;
+    let val = sum_loss / sum_w;
+    if !val.is_finite() {
+        return Err(ArborError::InvalidData {
+            context: ctx.eval,
+            reason: format!("computed multiclass metric is non-finite: {val}"),
+        });
+    }
+    Ok(val)
 }
 
 #[inline]
@@ -1561,27 +1992,13 @@ impl Metric for MulticlassLogLoss {
     }
 
     fn validate_targets(&self, eval: &EvalTargets<'_>, n_rows: usize) -> Result<()> {
-        reject_metric_groups(eval, self.name())?;
-        validate_target_slice_header("MulticlassLogLoss::targets", eval, n_rows)?;
-        for (idx, &y) in eval.targets.iter().enumerate() {
-            if !y.is_finite() {
-                return Err(ArborError::InvalidFloat {
-                    context: "targets",
-                    index: idx,
-                    value: f64::from(y),
-                });
-            }
-            if parse_class_label(y, self.num_classes).is_none() {
-                return Err(ArborError::InvalidData {
-                    context: "MulticlassLogLoss::targets",
-                    reason: format!(
-                        "class label must be an integer in 0..{}, got {y} at index {idx}",
-                        self.num_classes
-                    ),
-                });
-            }
-        }
-        validate_optional_weights_positive_sum(eval.weights)
+        validate_multiclass_metric_targets(
+            "MulticlassLogLoss::targets",
+            self.name(),
+            self.num_classes,
+            eval,
+            n_rows,
+        )
     }
 
     fn evaluate(
@@ -1590,56 +2007,183 @@ impl Metric for MulticlassLogLoss {
         eval: &EvalTargets<'_>,
         pool: &ThreadPool,
     ) -> Result<f64> {
-        const CTX: &str = "MulticlassLogLoss::evaluate";
-        reject_metric_groups(eval, self.name())?;
-        let k = self.num_classes;
-        let n = validate_eval_header(CTX, raw_scores, eval, k)?;
-
-        let (sum_loss, sum_w) = metric_wave_reduce_2(
-            n,
-            METRIC_BLOCK_SIZE,
-            METRIC_PARALLEL_MIN_ROWS,
-            pool,
-            |start, end| {
-                let mut b_loss = 0.0_f64;
-                let mut b_w = 0.0_f64;
-                for i in start..end {
-                    let Some(true_class) = parse_class_label(eval.targets[i], k) else {
-                        return Err(i);
-                    };
-                    let w64 = match eval.weights {
-                        Some(ws) => {
-                            let w = ws[i];
-                            if !w.is_finite() || w < 0.0 {
-                                return Err(i);
-                            }
-                            f64::from(w)
-                        }
-                        None => 1.0,
-                    };
-                    let row_scores = &raw_scores[i * k..(i + 1) * k];
-                    if row_scores.iter().any(|s| !s.is_finite()) {
-                        return Err(i);
-                    }
-                    if w64 > 0.0 {
-                        b_loss += w64 * multiclass_row_logloss(row_scores, true_class);
-                        b_w += w64;
-                    }
-                }
-                Ok((b_loss, b_w))
+        eval_weighted_multiclass_metric(
+            MulticlassMetricCtx {
+                targets: "MulticlassLogLoss::targets",
+                eval: "MulticlassLogLoss::evaluate",
+                metric: self.name(),
             },
-            |bad_row| diagnose_multiclass_error(raw_scores, eval, k, bad_row),
-        )?;
+            self.num_classes,
+            raw_scores,
+            eval,
+            pool,
+            multiclass_row_logloss,
+        )
+    }
+}
 
-        check_positive_weight_sum(sum_w)?;
-        let val = sum_loss / sum_w;
-        if !val.is_finite() {
-            return Err(ArborError::InvalidData {
-                context: CTX,
-                reason: format!("computed multiclass log-loss is non-finite: {val}"),
+/// Weighted multiclass one-vs-all independent binary logistic cross-entropy loss
+/// (`"multiclass_ova"`, lower is better).
+///
+/// Expects contiguous row-major `raw_scores` of length `n_rows * num_classes`
+/// (`raw_scores[i * K + k]`) and exact integer class targets `y_i in 0..num_classes`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MulticlassOvaLogLoss {
+    num_classes: usize,
+}
+
+impl MulticlassOvaLogLoss {
+    /// Constructs a validated [`MulticlassOvaLogLoss`] for `num_classes >= 3`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArborError::InvalidConfig`] when `num_classes < 3`.
+    pub fn new(num_classes: usize) -> Result<Self> {
+        if num_classes < 3 {
+            return Err(ArborError::InvalidConfig {
+                field: "num_classes",
+                reason: format!(
+                    "must be >= 3 for MulticlassOvaLogLoss (use BinaryLogLoss for 2 classes), got {num_classes}"
+                ),
             });
         }
-        Ok(val)
+        Ok(Self { num_classes })
+    }
+
+    /// Returns the number of target classes `K`.
+    #[inline]
+    pub const fn num_classes(&self) -> usize {
+        self.num_classes
+    }
+}
+
+impl Metric for MulticlassOvaLogLoss {
+    #[inline]
+    fn name(&self) -> &'static str {
+        "multiclass_ova"
+    }
+
+    #[inline]
+    fn num_outputs(&self) -> usize {
+        self.num_classes
+    }
+
+    fn validate_targets(&self, eval: &EvalTargets<'_>, n_rows: usize) -> Result<()> {
+        validate_multiclass_metric_targets(
+            "MulticlassOvaLogLoss::targets",
+            self.name(),
+            self.num_classes,
+            eval,
+            n_rows,
+        )
+    }
+
+    fn evaluate(
+        &self,
+        raw_scores: &[f64],
+        eval: &EvalTargets<'_>,
+        pool: &ThreadPool,
+    ) -> Result<f64> {
+        eval_weighted_multiclass_metric(
+            MulticlassMetricCtx {
+                targets: "MulticlassOvaLogLoss::targets",
+                eval: "MulticlassOvaLogLoss::evaluate",
+                metric: self.name(),
+            },
+            self.num_classes,
+            raw_scores,
+            eval,
+            pool,
+            multiclass_ova_loss_sample,
+        )
+    }
+}
+
+/// Weighted multiclass classification error rate (`"multi_error"`, lower is better) using strict
+/// `>` lowest-index argmax tie-breaking across raw margins (compatible with both
+/// `MulticlassSoftmax` and `MulticlassOva`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MulticlassError {
+    num_classes: usize,
+}
+
+impl MulticlassError {
+    /// Constructs a validated [`MulticlassError`] for `num_classes >= 3`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArborError::InvalidConfig`] when `num_classes < 3`.
+    pub fn new(num_classes: usize) -> Result<Self> {
+        if num_classes < 3 {
+            return Err(ArborError::InvalidConfig {
+                field: "num_classes",
+                reason: format!(
+                    "must be >= 3 for MulticlassError (use binary metrics for 2 classes), got {num_classes}"
+                ),
+            });
+        }
+        Ok(Self { num_classes })
+    }
+
+    /// Returns the number of target classes `K`.
+    #[inline]
+    pub const fn num_classes(&self) -> usize {
+        self.num_classes
+    }
+}
+
+#[inline]
+fn multiclass_row_error(row_scores: &[f64], true_class: usize) -> f64 {
+    let mut best_k = 0usize;
+    let mut best_s = row_scores[0];
+    for (k, &s) in row_scores.iter().enumerate().skip(1) {
+        if s > best_s {
+            best_s = s;
+            best_k = k;
+        }
+    }
+    if best_k == true_class { 0.0 } else { 1.0 }
+}
+
+impl Metric for MulticlassError {
+    #[inline]
+    fn name(&self) -> &'static str {
+        "multi_error"
+    }
+
+    #[inline]
+    fn num_outputs(&self) -> usize {
+        self.num_classes
+    }
+
+    fn validate_targets(&self, eval: &EvalTargets<'_>, n_rows: usize) -> Result<()> {
+        validate_multiclass_metric_targets(
+            "MulticlassError::targets",
+            self.name(),
+            self.num_classes,
+            eval,
+            n_rows,
+        )
+    }
+
+    fn evaluate(
+        &self,
+        raw_scores: &[f64],
+        eval: &EvalTargets<'_>,
+        pool: &ThreadPool,
+    ) -> Result<f64> {
+        eval_weighted_multiclass_metric(
+            MulticlassMetricCtx {
+                targets: "MulticlassError::targets",
+                eval: "MulticlassError::evaluate",
+                metric: self.name(),
+            },
+            self.num_classes,
+            raw_scores,
+            eval,
+            pool,
+            multiclass_row_error,
+        )
     }
 }
 
@@ -1724,12 +2268,12 @@ fn validate_ndcg_groups<'a>(eval: &EvalTargets<'a>, n_rows: usize) -> Result<&'a
 }
 
 fn diagnose_ndcg_error(raw_scores: &[f64], eval: &EvalTargets<'_>, idx: usize) -> ArborError {
-    let y = eval.targets[idx];
+    let y = eval.targets.at_f64(idx);
     if !y.is_finite() {
         return ArborError::InvalidFloat {
             context: "targets",
             index: idx,
-            value: f64::from(y),
+            value: y,
         };
     }
     if parse_relevance_label(y).is_none() {
@@ -1749,12 +2293,12 @@ fn diagnose_ndcg_error(raw_scores: &[f64], eval: &EvalTargets<'_>, idx: usize) -
         };
     }
     if let Some(ws) = eval.weights {
-        let w = ws[idx];
+        let w = ws.at_f64(idx);
         if !w.is_finite() || w < 0.0 {
             return ArborError::InvalidFloat {
                 context: "weights",
                 index: idx,
-                value: f64::from(w),
+                value: w,
             };
         }
         if let Some(groups) = eval.groups {
@@ -1762,8 +2306,9 @@ fn diagnose_ndcg_error(raw_scores: &[f64], eval: &EvalTargets<'_>, idx: usize) -
             for &g in groups {
                 let end = start + g as usize;
                 if idx < end {
-                    if w != ws[start] {
-                        return non_uniform_query_weight_error(start, idx, ws[start], w);
+                    let w0 = ws.at_f64(start);
+                    if canonicalize_zero(w) != canonicalize_zero(w0) {
+                        return non_uniform_query_weight_error(start, idx, w0, w);
                     }
                     break;
                 }
@@ -1781,8 +2326,8 @@ fn diagnose_ndcg_error(raw_scores: &[f64], eval: &EvalTargets<'_>, idx: usize) -
 fn non_uniform_query_weight_error(
     query_start: usize,
     idx: usize,
-    query_weight: f32,
-    row_weight: f32,
+    query_weight: f64,
+    row_weight: f64,
 ) -> ArborError {
     ArborError::InvalidData {
         context: "NdcgAtK::weights",
@@ -1815,18 +2360,21 @@ fn eval_ndcg_query_block(
 
         let mut counts = [0_u32; (MAX_NDCG_RELEVANCE as usize) + 1];
         let mut max_rel = 0_u32;
+        let w0 = eval
+            .weights
+            .map_or(1.0, |ws| canonicalize_zero(ws.at_f64(start)));
 
         for j in 0..m {
             let idx = start + j;
-            let Some(rel) = parse_relevance_label(eval.targets[idx]) else {
+            let Some(rel) = parse_relevance_label(eval.targets.at_f64(idx)) else {
                 return Err(idx);
             };
             if !raw_scores[idx].is_finite() {
                 return Err(idx);
             }
             if let Some(ws) = eval.weights {
-                let w = ws[idx];
-                if !w.is_finite() || w < 0.0 || w != ws[start] {
+                let w = ws.at_f64(idx);
+                if !w.is_finite() || w < 0.0 || canonicalize_zero(w) != w0 {
                     return Err(idx);
                 }
             }
@@ -1836,7 +2384,7 @@ fn eval_ndcg_query_block(
             }
         }
 
-        let w_q = eval.weights.map_or(1.0, |ws| f64::from(ws[start]));
+        let w_q = w0;
         if w_q == 0.0 {
             continue;
         }
@@ -1879,7 +2427,7 @@ fn eval_ndcg_query_block(
 
             let mut dcg = 0.0_f64;
             for (r, &local_idx) in local_order[..top].iter().enumerate() {
-                let rel = eval.targets[start + local_idx as usize] as u32;
+                let rel = eval.targets.at_f64(start + local_idx as usize) as u32;
                 if rel > 0 {
                     dcg += ndcg_gain(rel) * ndcg_discount(r);
                 }
@@ -2049,14 +2597,19 @@ impl Metric for NdcgAtK {
         let mut sum_query_w = 0.0_f64;
         for &g in groups {
             let m = g as usize;
+            let w0 = if let Some(ws) = eval.weights {
+                check_weight_f64(row_offset, ws.at_f64(row_offset))?
+            } else {
+                1.0
+            };
             for j in 0..m {
                 let idx = row_offset + j;
-                let y = eval.targets[idx];
+                let y = eval.targets.at_f64(idx);
                 if !y.is_finite() {
                     return Err(ArborError::InvalidFloat {
                         context: "targets",
                         index: idx,
-                        value: f64::from(y),
+                        value: y,
                     });
                 }
                 if parse_relevance_label(y).is_none() {
@@ -2068,19 +2621,18 @@ impl Metric for NdcgAtK {
                     });
                 }
                 if let Some(ws) = eval.weights {
-                    let _ = check_weight(idx, ws[idx])?;
-                    if ws[idx] != ws[row_offset] {
+                    let w = check_weight_f64(idx, ws.at_f64(idx))?;
+                    if w != w0 {
                         return Err(non_uniform_query_weight_error(
                             row_offset,
                             idx,
-                            ws[row_offset],
-                            ws[idx],
+                            ws.at_f64(row_offset),
+                            ws.at_f64(idx),
                         ));
                     }
                 }
             }
-            let w_q = eval.weights.map_or(1.0, |ws| f64::from(ws[row_offset]));
-            sum_query_w += w_q;
+            sum_query_w += w0;
             row_offset += m;
         }
         check_positive_weight_sum(sum_query_w)
@@ -2113,13 +2665,15 @@ impl Metric for NdcgAtK {
 // BuiltinMetric Static-Dispatch Enum
 // ============================================================================
 
-/// Zero-allocation static-dispatch enum over all 10 built-in [`Metric`] implementations.
+/// Zero-allocation static-dispatch enum over all 13 built-in [`Metric`] implementations.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum BuiltinMetric {
     /// Root mean squared error (`"rmse"`).
     Rmse(Rmse),
     /// Mean absolute error (`"l1"`).
     Mae(Mae),
+    /// Mean absolute percentage error (`"mape"`).
+    Mape(Mape),
     /// Piecewise quadratic-linear Huber loss (`"huber"`).
     HuberLoss(HuberLoss),
     /// Quantile pinball loss (`"quantile"`).
@@ -2134,6 +2688,10 @@ pub enum BuiltinMetric {
     BinaryAuc(BinaryAuc),
     /// Multiclass softmax cross-entropy loss (`"multi_logloss"`).
     MulticlassLogLoss(MulticlassLogLoss),
+    /// Multiclass one-vs-all binary logistic cross-entropy loss (`"multiclass_ova"`).
+    MulticlassOvaLogLoss(MulticlassOvaLogLoss),
+    /// Multiclass classification error rate (`"multi_error"`).
+    MulticlassError(MulticlassError),
     /// Ranking NDCG@K (`"ndcg"`).
     NdcgAtK(NdcgAtK),
 }
@@ -2145,6 +2703,7 @@ impl BuiltinMetric {
         match *spec {
             ObjectiveSpec::L2 => Ok(Self::Rmse(Rmse)),
             ObjectiveSpec::L1 => Ok(Self::Mae(Mae)),
+            ObjectiveSpec::Mape => Ok(Self::Mape(Mape)),
             ObjectiveSpec::Huber { delta } => Ok(Self::HuberLoss(HuberLoss::new(delta)?)),
             ObjectiveSpec::Quantile { alpha } => Ok(Self::QuantileLoss(QuantileLoss::new(alpha)?)),
             ObjectiveSpec::Poisson { .. } => Ok(Self::PoissonDeviance(PoissonDeviance)),
@@ -2155,16 +2714,15 @@ impl BuiltinMetric {
             ObjectiveSpec::MulticlassSoftmax { num_classes } => Ok(Self::MulticlassLogLoss(
                 MulticlassLogLoss::new(num_classes as usize)?,
             )),
+            ObjectiveSpec::MulticlassOva { num_classes } => Ok(Self::MulticlassOvaLogLoss(
+                MulticlassOvaLogLoss::new(num_classes as usize)?,
+            )),
             ObjectiveSpec::LambdaRank { ndcg_truncation } => {
                 Ok(Self::NdcgAtK(NdcgAtK::new(Some(ndcg_truncation))?))
             }
-            ObjectiveSpec::Mape
-            | ObjectiveSpec::MulticlassOva { .. }
-            | ObjectiveSpec::XeNdcg { .. } => Err(ArborError::InvalidConfig {
-                field: "objective",
-                reason: "Wave 2B GBDT default metric not yet implemented for this objective"
-                    .to_string(),
-            }),
+            ObjectiveSpec::XeNdcg { ndcg_truncation } => {
+                Ok(Self::NdcgAtK(NdcgAtK::new(ndcg_truncation)?))
+            }
         }
     }
 }
@@ -2175,6 +2733,7 @@ impl Metric for BuiltinMetric {
         match self {
             Self::Rmse(m) => m.name(),
             Self::Mae(m) => m.name(),
+            Self::Mape(m) => m.name(),
             Self::HuberLoss(m) => m.name(),
             Self::QuantileLoss(m) => m.name(),
             Self::PoissonDeviance(m) => m.name(),
@@ -2182,6 +2741,8 @@ impl Metric for BuiltinMetric {
             Self::BinaryLogLoss(m) => m.name(),
             Self::BinaryAuc(m) => m.name(),
             Self::MulticlassLogLoss(m) => m.name(),
+            Self::MulticlassOvaLogLoss(m) => m.name(),
+            Self::MulticlassError(m) => m.name(),
             Self::NdcgAtK(m) => m.name(),
         }
     }
@@ -2191,6 +2752,7 @@ impl Metric for BuiltinMetric {
         match self {
             Self::Rmse(m) => m.higher_is_better(),
             Self::Mae(m) => m.higher_is_better(),
+            Self::Mape(m) => m.higher_is_better(),
             Self::HuberLoss(m) => m.higher_is_better(),
             Self::QuantileLoss(m) => m.higher_is_better(),
             Self::PoissonDeviance(m) => m.higher_is_better(),
@@ -2198,6 +2760,8 @@ impl Metric for BuiltinMetric {
             Self::BinaryLogLoss(m) => m.higher_is_better(),
             Self::BinaryAuc(m) => m.higher_is_better(),
             Self::MulticlassLogLoss(m) => m.higher_is_better(),
+            Self::MulticlassOvaLogLoss(m) => m.higher_is_better(),
+            Self::MulticlassError(m) => m.higher_is_better(),
             Self::NdcgAtK(m) => m.higher_is_better(),
         }
     }
@@ -2207,6 +2771,7 @@ impl Metric for BuiltinMetric {
         match self {
             Self::Rmse(m) => m.num_outputs(),
             Self::Mae(m) => m.num_outputs(),
+            Self::Mape(m) => m.num_outputs(),
             Self::HuberLoss(m) => m.num_outputs(),
             Self::QuantileLoss(m) => m.num_outputs(),
             Self::PoissonDeviance(m) => m.num_outputs(),
@@ -2214,6 +2779,8 @@ impl Metric for BuiltinMetric {
             Self::BinaryLogLoss(m) => m.num_outputs(),
             Self::BinaryAuc(m) => m.num_outputs(),
             Self::MulticlassLogLoss(m) => m.num_outputs(),
+            Self::MulticlassOvaLogLoss(m) => m.num_outputs(),
+            Self::MulticlassError(m) => m.num_outputs(),
             Self::NdcgAtK(m) => m.num_outputs(),
         }
     }
@@ -2223,6 +2790,7 @@ impl Metric for BuiltinMetric {
         match self {
             Self::Rmse(m) => m.validate_targets(eval, n_rows),
             Self::Mae(m) => m.validate_targets(eval, n_rows),
+            Self::Mape(m) => m.validate_targets(eval, n_rows),
             Self::HuberLoss(m) => m.validate_targets(eval, n_rows),
             Self::QuantileLoss(m) => m.validate_targets(eval, n_rows),
             Self::PoissonDeviance(m) => m.validate_targets(eval, n_rows),
@@ -2230,6 +2798,8 @@ impl Metric for BuiltinMetric {
             Self::BinaryLogLoss(m) => m.validate_targets(eval, n_rows),
             Self::BinaryAuc(m) => m.validate_targets(eval, n_rows),
             Self::MulticlassLogLoss(m) => m.validate_targets(eval, n_rows),
+            Self::MulticlassOvaLogLoss(m) => m.validate_targets(eval, n_rows),
+            Self::MulticlassError(m) => m.validate_targets(eval, n_rows),
             Self::NdcgAtK(m) => m.validate_targets(eval, n_rows),
         }
     }
@@ -2244,6 +2814,7 @@ impl Metric for BuiltinMetric {
         match self {
             Self::Rmse(m) => m.evaluate(raw_scores, eval, pool),
             Self::Mae(m) => m.evaluate(raw_scores, eval, pool),
+            Self::Mape(m) => m.evaluate(raw_scores, eval, pool),
             Self::HuberLoss(m) => m.evaluate(raw_scores, eval, pool),
             Self::QuantileLoss(m) => m.evaluate(raw_scores, eval, pool),
             Self::PoissonDeviance(m) => m.evaluate(raw_scores, eval, pool),
@@ -2251,6 +2822,8 @@ impl Metric for BuiltinMetric {
             Self::BinaryLogLoss(m) => m.evaluate(raw_scores, eval, pool),
             Self::BinaryAuc(m) => m.evaluate(raw_scores, eval, pool),
             Self::MulticlassLogLoss(m) => m.evaluate(raw_scores, eval, pool),
+            Self::MulticlassOvaLogLoss(m) => m.evaluate(raw_scores, eval, pool),
+            Self::MulticlassError(m) => m.evaluate(raw_scores, eval, pool),
             Self::NdcgAtK(m) => m.evaluate(raw_scores, eval, pool),
         }
     }
@@ -2266,6 +2839,7 @@ impl Metric for BuiltinMetric {
         match self {
             Self::Rmse(m) => m.evaluate_with_scratch(raw_scores, eval, order_scratch, pool),
             Self::Mae(m) => m.evaluate_with_scratch(raw_scores, eval, order_scratch, pool),
+            Self::Mape(m) => m.evaluate_with_scratch(raw_scores, eval, order_scratch, pool),
             Self::HuberLoss(m) => m.evaluate_with_scratch(raw_scores, eval, order_scratch, pool),
             Self::QuantileLoss(m) => m.evaluate_with_scratch(raw_scores, eval, order_scratch, pool),
             Self::PoissonDeviance(m) => {
@@ -2281,6 +2855,12 @@ impl Metric for BuiltinMetric {
             Self::MulticlassLogLoss(m) => {
                 m.evaluate_with_scratch(raw_scores, eval, order_scratch, pool)
             }
+            Self::MulticlassOvaLogLoss(m) => {
+                m.evaluate_with_scratch(raw_scores, eval, order_scratch, pool)
+            }
+            Self::MulticlassError(m) => {
+                m.evaluate_with_scratch(raw_scores, eval, order_scratch, pool)
+            }
             Self::NdcgAtK(m) => m.evaluate_with_scratch(raw_scores, eval, order_scratch, pool),
         }
     }
@@ -2293,7 +2873,7 @@ impl Metric for BuiltinMetric {
 /// Outcome returned by [`EarlyStoppingTracker::record`] after evaluating a validation iteration.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum EarlyStopAction {
-    /// Current iteration strictly improved the best validation score.
+    /// Current iteration strictly improved the best validation score (exceeding `rtol * |best|`).
     Improved,
     /// Current iteration did not improve, still within patience (`rounds_without_improvement < patience`).
     Continue,
@@ -2307,28 +2887,59 @@ pub enum EarlyStopAction {
     },
 }
 
-/// Strict-improvement validation early-stopping tracker.
+/// Validation early-stopping tracker with optional relative improvement threshold (`rtol >= 0.0`).
 #[derive(Clone, Debug)]
 pub struct EarlyStoppingTracker {
     patience: u32,
     higher_is_better: bool,
+    rtol: f64,
     best_iteration: Option<usize>,
     best_score: f64,
     rounds_without_improvement: u32,
 }
 
 impl EarlyStoppingTracker {
-    /// Creates a new [`EarlyStoppingTracker`] requiring `early_stopping_rounds >= 1`.
+    /// Creates a new [`EarlyStoppingTracker`] with `rtol = 0.0`, requiring
+    /// `early_stopping_rounds >= 1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArborError::InvalidConfig`] when `early_stopping_rounds == 0`.
     pub fn new(early_stopping_rounds: u32, higher_is_better: bool) -> Result<Self> {
+        Self::with_rtol(early_stopping_rounds, higher_is_better, 0.0)
+    }
+
+    /// Creates a new [`EarlyStoppingTracker`] with an explicit relative improvement tolerance
+    /// `rtol >= 0.0` (finite).
+    ///
+    /// For minimization, a new score improves only when `score < best - rtol * best.abs()`.
+    /// For maximization, a new score improves only when `score > best + rtol * best.abs()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArborError::InvalidConfig`] when `early_stopping_rounds == 0`, or when `rtol`
+    /// is negative or non-finite.
+    pub fn with_rtol(
+        early_stopping_rounds: u32,
+        higher_is_better: bool,
+        rtol: f64,
+    ) -> Result<Self> {
         if early_stopping_rounds == 0 {
             return Err(ArborError::InvalidConfig {
                 field: "early_stopping_rounds",
                 reason: "must be >= 1, got 0".to_string(),
             });
         }
+        if !rtol.is_finite() || rtol < 0.0 {
+            return Err(ArborError::InvalidConfig {
+                field: "rtol",
+                reason: format!("must be finite and >= 0.0, got {rtol}"),
+            });
+        }
         Ok(Self {
             patience: early_stopping_rounds,
             higher_is_better,
+            rtol: canonicalize_zero(rtol),
             best_iteration: None,
             best_score: if higher_is_better {
                 f64::NEG_INFINITY
@@ -2337,6 +2948,37 @@ impl EarlyStoppingTracker {
             },
             rounds_without_improvement: 0,
         })
+    }
+
+    #[inline]
+    fn is_improvement(&self, score: f64) -> bool {
+        let best = self.best_score;
+        if self.rtol == 0.0 {
+            return if self.higher_is_better {
+                score > best
+            } else {
+                score < best
+            };
+        }
+
+        let delta = self.rtol * best.abs();
+        if self.higher_is_better {
+            if delta.is_finite() {
+                score > best + delta
+            } else if best < 0.0 {
+                // `best + rtol * |best| = (rtol - 1) * (-best)` stays finite when `rtol` is near 2.
+                score > (self.rtol - 1.0) * (-best)
+            } else {
+                false
+            }
+        } else if delta.is_finite() {
+            score < best - delta
+        } else if best > 0.0 {
+            // `best - rtol * |best| = (1 - rtol) * best` stays finite when `rtol` is near 2.
+            score < (1.0 - self.rtol) * best
+        } else {
+            false
+        }
     }
 
     /// Records the validation `score` observed at zero-based `iteration`.
@@ -2359,13 +3001,7 @@ impl EarlyStoppingTracker {
             return Ok(EarlyStopAction::Improved);
         };
 
-        let improved = if self.higher_is_better {
-            score > self.best_score
-        } else {
-            score < self.best_score
-        };
-
-        if improved {
+        if self.is_improvement(score) {
             self.best_iteration = Some(iteration);
             self.best_score = score;
             self.rounds_without_improvement = 0;
@@ -2393,6 +3029,12 @@ impl EarlyStoppingTracker {
     #[inline]
     pub const fn higher_is_better(&self) -> bool {
         self.higher_is_better
+    }
+
+    /// Returns the configured relative improvement tolerance (`>= 0.0`).
+    #[inline]
+    pub const fn rtol(&self) -> f64 {
+        self.rtol
     }
 
     /// Returns the zero-based iteration index of the best recorded score (`None` before any record).
@@ -3470,7 +4112,7 @@ mod tests {
                 eval: &EvalTargets<'_>,
                 _pool: &ThreadPool,
             ) -> Result<f64> {
-                r2_score(raw_scores, eval.targets, eval.weights)
+                r2_score_slice(raw_scores, eval.targets, eval.weights)
             }
         }
 
@@ -3701,23 +4343,23 @@ mod tests {
 
         for w_opt in [None, Some(weights.as_slice())] {
             let eval_reg = EvalTargets {
-                targets: &reg_y,
-                weights: w_opt,
+                targets: FloatSlice::F32(&reg_y),
+                weights: w_opt.map(FloatSlice::F32),
                 groups: None,
             };
             let eval_pos = EvalTargets {
-                targets: &pos_y,
-                weights: w_opt,
+                targets: FloatSlice::F32(&pos_y),
+                weights: w_opt.map(FloatSlice::F32),
                 groups: None,
             };
             let eval_bin = EvalTargets {
-                targets: &bin_y,
-                weights: w_opt,
+                targets: FloatSlice::F32(&bin_y),
+                weights: w_opt.map(FloatSlice::F32),
                 groups: None,
             };
             let eval_mc = EvalTargets {
-                targets: &mc_y,
-                weights: w_opt,
+                targets: FloatSlice::F32(&mc_y),
+                weights: w_opt.map(FloatSlice::F32),
                 groups: None,
             };
 
@@ -3761,8 +4403,8 @@ mod tests {
                     out
                 });
                 let eval_rank = EvalTargets {
-                    targets: &rank_y,
-                    weights: q_weights.as_deref(),
+                    targets: FloatSlice::F32(&rank_y),
+                    weights: q_weights.as_deref().map(FloatSlice::F32),
                     groups: Some(grps.as_slice()),
                 };
                 let r1 = ndcg10

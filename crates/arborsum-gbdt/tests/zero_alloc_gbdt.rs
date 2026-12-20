@@ -276,19 +276,24 @@ fn twenty_boosting_iterations_allocate_zero_heap_bytes_across_all_modes() {
     // Monotone + Interaction constraints, and incremental EvalSet (BinaryAuc, NdcgAtK,
     // MulticlassLogLoss).
     verify_m5_zero_alloc_scenarios(&pool);
+    verify_wave2b_zero_alloc_scenarios(&pool);
     verify_caller_thread_prediction();
 }
 
 fn verify_caller_thread_prediction() {
+    use arborsum_core::ColMajorView;
+
     let x: Vec<_> = (0..128).map(f64::from).collect();
-    let y: Vec<_> = x.iter().map(|&v| v as f32).collect();
+    let y: Vec<_> = x.clone();
     let view = RowMajorView::try_new(&x, 128, 1).unwrap();
+    let col_view = ColMajorView::try_new(&x, 128, 1).unwrap();
     let model =
         arborsum_gbdt::GbdtBooster::new(BoostingConfig::l2().with_n_estimators(4).with_threads(1))
             .unwrap()
             .fit_row_major_f64(view, &y)
             .unwrap();
     let mut out = [0.0; 128];
+    let mut out_col = [0.0; 128];
     ALLOC_CALLS.store(0, Ordering::SeqCst);
     REALLOC_CALLS.store(0, Ordering::SeqCst);
     TRACKING.store(true, Ordering::SeqCst);
@@ -296,12 +301,23 @@ fn verify_caller_thread_prediction() {
         model
             .predict_row_major_f64_seq_into(view, false, &mut out)
             .unwrap();
+        model
+            .predict_col_major_f64_seq_into(col_view, false, &mut out_col)
+            .unwrap();
+        model
+            .predict_block_seq_into(col_view.into(), true, &mut out_col)
+            .unwrap();
         std::hint::black_box(&out);
+        std::hint::black_box(&out_col);
     }
     TRACKING.store(false, Ordering::SeqCst);
     assert_eq!(ALLOC_CALLS.load(Ordering::SeqCst), 0);
     assert_eq!(REALLOC_CALLS.load(Ordering::SeqCst), 0);
     assert_eq!(out.as_slice(), model.predict_row_major_f64(view).unwrap());
+    assert_eq!(
+        out_col.as_slice(),
+        model.predict_raw_row_major_f64(view).unwrap()
+    );
 }
 
 fn verify_m4_zero_alloc_scenarios(pool4: &ThreadPool) {
@@ -938,5 +954,496 @@ fn verify_m5_zero_alloc_scenarios(pool4: &ThreadPool) {
             TrainingTargets::new(&y_tr_bin),
             Some((&BinaryAuc, EvalTargets::new(&y_va_bin))),
         );
+    }
+}
+
+fn verify_wave2b_zero_alloc_scenarios(pool4: &ThreadPool) {
+    use arborsum_core::config::{BoostingType, DartConfig, GradHessPrecision};
+    use arborsum_core::dataset::RowBlockView;
+    use arborsum_core::rng::Xoshiro256PlusPlus;
+    use arborsum_core::types::{FeatureKind, GradHess, GradHessF64};
+    use arborsum_core::{GossConfig, StreamingQuantizer};
+    use arborsum_gbdt::{
+        EarlyStoppingTracker, EvalTargets, Mape, Metric, MulticlassOvaLogLoss, NdcgAtK, Objective,
+    };
+
+    const W2B_ITERS: usize = 8;
+    pool4.broadcast(|_tid, _n| {});
+
+    let n_train = 640usize;
+    let n_val = 200usize;
+    let n_cols = 8usize;
+    let kinds = [
+        FeatureKind::Numerical,
+        FeatureKind::Numerical,
+        FeatureKind::Categorical { cardinality: 16 },
+        FeatureKind::Numerical,
+        FeatureKind::Numerical,
+        FeatureKind::Numerical,
+        FeatureKind::Numerical,
+        FeatureKind::Numerical,
+    ];
+
+    let mut rng = Xoshiro256PlusPlus::from_seed(202_602);
+    let mut make_data = |n: usize| {
+        let mut x = vec![0.0_f64; n * n_cols];
+        let mut y_reg = vec![0.0_f64; n];
+        let mut y_mc = vec![0.0_f64; n];
+        let mut y_rank = vec![0.0_f64; n];
+        let mut w = vec![0.0_f64; n];
+        for r in 0..n {
+            let x0 = rng.next_f64() * 4.0 - 2.0;
+            let x1 = rng.next_f64() * 4.0 - 2.0;
+            let c2 = (r % 16) as f64;
+            let base = r * n_cols;
+            x[base] = x0;
+            x[base + 1] = x1;
+            x[base + 2] = c2;
+            for c in 3..n_cols {
+                x[base + c] = rng.next_f64() * 2.0 - 1.0;
+            }
+            let sig = 1.5 * x0 - 0.8 * x1 + if (r % 16) < 8 { 0.7 } else { -0.7 };
+            y_reg[r] = sig;
+            y_mc[r] = if sig < -1.0 {
+                0.0
+            } else if sig < 0.0 {
+                1.0
+            } else if sig < 1.0 {
+                2.0
+            } else {
+                3.0
+            };
+            y_rank[r] = y_mc[r];
+            w[r] = 1.0 + ((r % 3) as f64) * 0.5;
+        }
+        (x, y_reg, y_mc, y_rank, w)
+    };
+
+    let (x_tr, y_tr_reg, y_tr_mc, y_tr_rank, w_tr) = make_data(n_train);
+    let (x_va, y_va_reg, y_va_mc, y_va_rank, w_va) = make_data(n_val);
+    let groups_tr = vec![20_u32; n_train / 20];
+    let groups_va = vec![20_u32; n_val / 20];
+
+    let binning = BinningConfig {
+        max_bin: 64,
+        min_data_in_bin: 2,
+        subsample_for_bin: n_train,
+        enable_efb: false,
+        max_efb_conflict_rate: 0.0,
+        sparse_threshold: 0.7,
+    };
+    let det = DeterminismConfig {
+        seed: 202_602,
+        deterministic: true,
+        deterministic_row_block_size: 128,
+    };
+
+    let tr_view = RowMajorView::try_new(&x_tr, n_train, n_cols).unwrap();
+    let va_view = RowMajorView::try_new(&x_va, n_val, n_cols).unwrap();
+    let (tr_ds, mappers) =
+        QuantizedDataset::from_block(RowBlockView::from(tr_view), &kinds, &binning, &det, pool4)
+            .unwrap();
+    let mut sq =
+        StreamingQuantizer::try_from_mappers(mappers.clone(), n_val, binning.sparse_threshold)
+            .unwrap();
+    sq.push_pass2(RowBlockView::from(va_view), pool4).unwrap();
+    let (va_ds, _) = sq.finish().unwrap();
+
+    let run_case = |label: &str,
+                    cfg: BoostingConfig,
+                    targets: TrainingTargets<'_>,
+                    eval_metric: Option<(&dyn Metric, EvalTargets<'_>)>| {
+        let mut ws = GbdtWorkspace::try_new(&cfg, &tr_ds, &mappers, pool4).unwrap();
+        if cfg.grad_hess_precision == GradHessPrecision::F64 {
+            assert!(
+                ws.ordered_grads_f32_is_empty(),
+                "scenario '{label}' double-allocated f32 ordered_grads under GradHessPrecision::F64"
+            );
+        } else {
+            assert!(
+                ws.ordered_grads_f64_is_empty(),
+                "scenario '{label}' double-allocated f64 ordered_grads under GradHessPrecision::F32"
+            );
+        }
+
+        let mut tree_buf = ws.allocate_tree_buffer();
+        let base_scores = ws
+            .init_scores_vec_from_targets(&targets, None, pool4)
+            .unwrap();
+        let k = ws.num_outputs();
+
+        let mut val_scores = vec![0.0_f64; n_val * k];
+        for row_chunk in val_scores.chunks_exact_mut(k) {
+            row_chunk.copy_from_slice(&base_scores);
+        }
+        let mut val_order_scratch = vec![0_u32; n_val];
+        let mut tracker = eval_metric.as_ref().map(|(m, _)| {
+            EarlyStoppingTracker::with_rtol(100, m.higher_is_better(), 1e-6).unwrap()
+        });
+
+        ALLOC_CALLS.store(0, Ordering::SeqCst);
+        REALLOC_CALLS.store(0, Ordering::SeqCst);
+        TRACKING.store(true, Ordering::SeqCst);
+
+        let mut total_leaves = 0_u32;
+        for iter in 0..W2B_ITERS {
+            ws.prepare_iteration_gradients_for_dataset(iter, &tr_ds, &targets, pool4)
+                .unwrap();
+            for out_idx in 0..k {
+                ws.build_next_tree_into_buffer(
+                    iter,
+                    out_idx,
+                    &tr_ds,
+                    &mappers,
+                    &targets,
+                    pool4,
+                    &mut tree_buf,
+                )
+                .unwrap();
+                total_leaves += tree_buf.num_leaves;
+                if eval_metric.is_some() {
+                    ws.update_quantized_scores_for_last_tree(
+                        &va_ds,
+                        out_idx,
+                        &mut val_scores,
+                        pool4,
+                    )
+                    .unwrap();
+                }
+            }
+            let loss = ws.eval_training_loss(&targets, pool4).unwrap();
+            assert!(loss.is_finite());
+
+            if let (Some((metric, eval_targets)), Some(tr)) = (&eval_metric, tracker.as_mut()) {
+                let v_score = metric
+                    .evaluate_with_scratch(&val_scores, eval_targets, &mut val_order_scratch, pool4)
+                    .unwrap();
+                let _ = tr.record(iter, v_score).unwrap();
+            }
+        }
+
+        TRACKING.store(false, Ordering::SeqCst);
+        let allocs = ALLOC_CALLS.load(Ordering::SeqCst);
+        let reallocs = REALLOC_CALLS.load(Ordering::SeqCst);
+        assert_eq!(
+            allocs, 0,
+            "Wave 2B scenario '{label}' performed {allocs} heap allocations inside iteration loop"
+        );
+        assert_eq!(
+            reallocs, 0,
+            "Wave 2B scenario '{label}' performed {reallocs} heap reallocations inside iteration loop"
+        );
+        assert!(total_leaves > (W2B_ITERS * k) as u32);
+    };
+
+    let base_cfg = |objective: ObjectiveSpec, mode: ParallelMode| BoostingConfig {
+        objective,
+        n_estimators: W2B_ITERS as u32,
+        learning_rate: 0.1,
+        subsample: 1.0,
+        colsample_bytree: 1.0,
+        colsample_bynode: 1.0,
+        binning,
+        growth: TreeGrowthConfig {
+            policy: TreeGrowthPolicy::LeafWise {
+                num_leaves: 10,
+                max_depth: Some(4),
+            },
+            min_child_samples: 4,
+            min_child_weight: 1e-4,
+            min_split_gain: 0.0,
+        },
+        regularization: RegularizationConfig {
+            reg_alpha: 0.05,
+            reg_lambda: 1.0,
+            ..RegularizationConfig::default()
+        },
+        parallelism: ParallelismConfig {
+            num_threads: Some(4),
+            mode,
+        },
+        determinism: det,
+        ..BoostingConfig::default()
+    };
+
+    // 1. GradHessPrecision::F64 + ForceRowWise + GOSS + L2 + f64 targets/weights
+    {
+        let mut cfg = base_cfg(ObjectiveSpec::L2, ParallelMode::ForceRowWise)
+            .with_grad_hess_precision(GradHessPrecision::F64);
+        cfg.goss = Some(GossConfig::new(0.25, 0.15));
+        run_case(
+            "F64 + L2 + ForceRowWise + GOSS + f64 targets/weights",
+            cfg,
+            TrainingTargets::new_f64(&y_tr_reg).with_weights_f64(&w_tr),
+            Some((
+                &arborsum_gbdt::Rmse,
+                EvalTargets::new_f64(&y_va_reg).with_weights_f64(&w_va),
+            )),
+        );
+    }
+
+    // 2. GradHessPrecision::F64 + MulticlassSoftmax(K=4)
+    {
+        let cfg = base_cfg(
+            ObjectiveSpec::MulticlassSoftmax { num_classes: 4 },
+            ParallelMode::ForceColWise,
+        )
+        .with_grad_hess_precision(GradHessPrecision::F64);
+        let mc_metric = arborsum_gbdt::MulticlassLogLoss::new(4).unwrap();
+        run_case(
+            "F64 + MulticlassSoftmax(K=4)",
+            cfg,
+            TrainingTargets::new_f64(&y_tr_mc).with_weights_f64(&w_tr),
+            Some((
+                &mc_metric,
+                EvalTargets::new_f64(&y_va_mc).with_weights_f64(&w_va),
+            )),
+        );
+    }
+
+    // 3. GradHessPrecision::F64 + LambdaRank
+    {
+        let cfg = base_cfg(
+            ObjectiveSpec::LambdaRank { ndcg_truncation: 5 },
+            ParallelMode::ForceColWise,
+        )
+        .with_grad_hess_precision(GradHessPrecision::F64);
+        let ndcg = NdcgAtK::new(Some(5)).unwrap();
+        run_case(
+            "F64 + LambdaRank",
+            cfg,
+            TrainingTargets::new_f64(&y_tr_rank).with_groups(&groups_tr),
+            Some((
+                &ndcg,
+                EvalTargets::new_f64(&y_va_rank).with_groups(&groups_va),
+            )),
+        );
+    }
+
+    // 4. GradHessPrecision::F64 + L1/Quantile renewal
+    {
+        let cfg = base_cfg(
+            ObjectiveSpec::Quantile { alpha: 0.35 },
+            ParallelMode::ForceColWise,
+        )
+        .with_grad_hess_precision(GradHessPrecision::F64);
+        run_case(
+            "F64 + Quantile(0.35) leaf renewal",
+            cfg,
+            TrainingTargets::new_f64(&y_tr_reg).with_weights_f64(&w_tr),
+            None,
+        );
+    }
+
+    // 5. Issue #8: Mape + leaf renewal + F64 + Mape metric
+    {
+        let cfg = base_cfg(ObjectiveSpec::Mape, ParallelMode::ForceColWise)
+            .with_grad_hess_precision(GradHessPrecision::F64);
+        run_case(
+            "F64 + Mape + leaf renewal + Mape EvalSet",
+            cfg,
+            TrainingTargets::new_f64(&y_tr_reg).with_weights_f64(&w_tr),
+            Some((
+                &Mape,
+                EvalTargets::new_f64(&y_va_reg).with_weights_f64(&w_va),
+            )),
+        );
+    }
+
+    // 6. Issue #8: MulticlassOva(K=4) + F64 + MulticlassOvaLogLoss
+    {
+        let cfg = base_cfg(
+            ObjectiveSpec::MulticlassOva { num_classes: 4 },
+            ParallelMode::ForceColWise,
+        )
+        .with_grad_hess_precision(GradHessPrecision::F64);
+        let ova_metric = MulticlassOvaLogLoss::new(4).unwrap();
+        run_case(
+            "F64 + MulticlassOva(K=4) + MulticlassOvaLogLoss EvalSet",
+            cfg,
+            TrainingTargets::new_f64(&y_tr_mc).with_weights_f64(&w_tr),
+            Some((
+                &ova_metric,
+                EvalTargets::new_f64(&y_va_mc).with_weights_f64(&w_va),
+            )),
+        );
+    }
+
+    // 7. Issue #8: XeNdcg + LambdaRankScratch + F64 + NdcgAtK
+    {
+        let cfg = base_cfg(
+            ObjectiveSpec::XeNdcg {
+                ndcg_truncation: Some(5),
+            },
+            ParallelMode::ForceColWise,
+        )
+        .with_grad_hess_precision(GradHessPrecision::F64);
+        let ndcg = NdcgAtK::new(Some(5)).unwrap();
+        run_case(
+            "F64 + XeNdcg + LambdaRankScratch + NdcgAtK EvalSet",
+            cfg,
+            TrainingTargets::new_f64(&y_tr_rank).with_groups(&groups_tr),
+            Some((
+                &ndcg,
+                EvalTargets::new_f64(&y_va_rank).with_groups(&groups_va),
+            )),
+        );
+    }
+
+    // 8. Issue #8: BoostingType::Rf + F64
+    {
+        let cfg = base_cfg(ObjectiveSpec::L2, ParallelMode::ForceColWise)
+            .with_boosting(BoostingType::Rf)
+            .with_subsample(0.8)
+            .with_colsample_bytree(0.75)
+            .with_grad_hess_precision(GradHessPrecision::F64);
+        run_case(
+            "F64 + BoostingType::Rf",
+            cfg,
+            TrainingTargets::new_f64(&y_tr_reg),
+            None,
+        );
+    }
+
+    // 9. Issue #8: BoostingType::Dart (active dropout, scalar + K=4 multiclass)
+    {
+        let dart = DartConfig::new().with_drop_rate(0.35).with_skip_drop(0.0);
+        let cfg = base_cfg(ObjectiveSpec::L2, ParallelMode::ForceColWise)
+            .with_dart(dart)
+            .with_grad_hess_precision(GradHessPrecision::F64);
+        run_case(
+            "F64 + BoostingType::Dart (active dropout, scalar)",
+            cfg,
+            TrainingTargets::new_f64(&y_tr_reg),
+            None,
+        );
+    }
+    {
+        let dart = DartConfig::new()
+            .with_drop_rate(0.4)
+            .with_skip_drop(0.0)
+            .with_xgboost_dart_mode(true);
+        let cfg = base_cfg(
+            ObjectiveSpec::MulticlassOva { num_classes: 4 },
+            ParallelMode::ForceColWise,
+        )
+        .with_dart(dart)
+        .with_grad_hess_precision(GradHessPrecision::F64);
+        run_case(
+            "F64 + BoostingType::Dart (active dropout, K=4 MulticlassOva)",
+            cfg,
+            TrainingTargets::new_f64(&y_tr_mc),
+            None,
+        );
+    }
+
+    // 10. Custom Objective implementing `compute_gradients_f64` executes with (0, 0) allocs!
+    {
+        #[derive(Debug)]
+        struct CustomF64L2;
+
+        impl Objective for CustomF64L2 {
+            fn name(&self) -> &'static str {
+                "custom_f64_l2"
+            }
+
+            fn validate_targets(
+                &self,
+                data: &TrainingTargets<'_>,
+                n_rows: usize,
+            ) -> arborsum_core::Result<()> {
+                arborsum_core::validate_l2_targets_slice(data.targets, n_rows)
+            }
+
+            fn init_scores(
+                &self,
+                data: &TrainingTargets<'_>,
+                det: &DeterminismConfig,
+                pool: &ThreadPool,
+            ) -> arborsum_core::Result<Vec<f64>> {
+                Ok(vec![arborsum_core::l2_init_score_slice(
+                    data.targets,
+                    data.weights,
+                    det,
+                    pool,
+                )?])
+            }
+
+            fn compute_gradients(
+                &self,
+                scores: &[f64],
+                data: &TrainingTargets<'_>,
+                _output_idx: usize,
+                out_gh: &mut [GradHess],
+                _pool: &ThreadPool,
+            ) -> arborsum_core::Result<()> {
+                for (i, dst) in out_gh.iter_mut().enumerate() {
+                    let g = scores[i] - data.targets.at_f64(i);
+                    *dst = GradHess::new(g as f32, 1.0);
+                }
+                Ok(())
+            }
+
+            fn compute_gradients_f64(
+                &self,
+                scores: &[f64],
+                data: &TrainingTargets<'_>,
+                _output_idx: usize,
+                out_gh: &mut [GradHessF64],
+                _pool: &ThreadPool,
+            ) -> arborsum_core::Result<()> {
+                for (i, dst) in out_gh.iter_mut().enumerate() {
+                    *dst = GradHessF64::new(scores[i] - data.targets.at_f64(i), 1.0);
+                }
+                Ok(())
+            }
+
+            fn eval_loss(
+                &self,
+                scores: &[f64],
+                data: &TrainingTargets<'_>,
+                det: &DeterminismConfig,
+                pool: &ThreadPool,
+            ) -> arborsum_core::Result<f64> {
+                arborsum_core::eval_l2_mse_slice(scores, data.targets, data.weights, det, pool)
+            }
+        }
+
+        let cfg = base_cfg(ObjectiveSpec::L2, ParallelMode::ForceColWise)
+            .with_grad_hess_precision(GradHessPrecision::F64);
+        let custom_obj = CustomF64L2;
+        let targets = TrainingTargets::new_f64(&y_tr_reg);
+        let mut ws =
+            GbdtWorkspace::try_new_for_objective(&cfg, &custom_obj, &tr_ds, &mappers, pool4)
+                .unwrap();
+        assert!(ws.ordered_grads_f32_is_empty());
+        let mut tree_buf = ws.allocate_tree_buffer();
+        let _ = ws
+            .init_scores_with_objective(&custom_obj, &targets, None, pool4)
+            .unwrap();
+
+        ALLOC_CALLS.store(0, Ordering::SeqCst);
+        REALLOC_CALLS.store(0, Ordering::SeqCst);
+        TRACKING.store(true, Ordering::SeqCst);
+        for iter in 0..W2B_ITERS {
+            ws.build_next_tree_with_objective_into_buffer(
+                iter,
+                0,
+                &custom_obj,
+                &tr_ds,
+                &mappers,
+                &targets,
+                pool4,
+                &mut tree_buf,
+            )
+            .unwrap();
+            let loss = ws
+                .eval_training_loss_with_objective(&custom_obj, &targets, pool4)
+                .unwrap();
+            assert!(loss.is_finite());
+        }
+        TRACKING.store(false, Ordering::SeqCst);
+        assert_eq!(ALLOC_CALLS.load(Ordering::SeqCst), 0);
+        assert_eq!(REALLOC_CALLS.load(Ordering::SeqCst), 0);
     }
 }

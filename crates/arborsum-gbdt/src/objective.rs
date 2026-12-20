@@ -1,5 +1,6 @@
-//! Extensible GBDT loss objectives and all 9 built-in objective implementations (`L2`, `L1`,
-//! `Huber`, `Quantile`, `Poisson`, `Tweedie`, `BinaryLogLoss`, `MulticlassSoftmax`, `LambdaRank`).
+//! Extensible GBDT loss objectives and all 12 built-in objective implementations (`L2`, `L1`,
+//! `Mape`, `Huber`, `Quantile`, `Poisson`, `Tweedie`, `BinaryLogLoss`, `MulticlassSoftmax`,
+//! `MulticlassOva`, `LambdaRank`, `XeNdcg`).
 //!
 //! This module is 100% safe Rust (`#![forbid(unsafe_code)]`) and delegates all numerical
 //! primitives directly to `arborsum_core::kernels::objective`.
@@ -10,38 +11,65 @@ use arborsum_core::config::{DeterminismConfig, ObjectiveSpec, RegularizationConf
 use arborsum_core::dataset::check_slice_shape;
 use arborsum_core::error::{ArborError, Result};
 use arborsum_core::kernels::{
-    LambdaRankScratch, QuantileRenewalParams, binary_logloss_init_score,
-    compute_binary_logloss_gradients, compute_huber_gradients, compute_l1_gradients,
-    compute_l2_gradients, compute_lambdarank_gradients, compute_lambdarank_gradients_with_scratch,
-    compute_multiclass_softmax_gradients, compute_multiclass_softmax_gradients_for_class,
-    compute_poisson_gradients, compute_quantile_gradients, compute_tweedie_gradients,
-    eval_binary_logloss_raw, eval_huber_loss, eval_l1_mae, eval_l2_mse, eval_lambdarank_ndcg_loss,
-    eval_lambdarank_ndcg_loss_with_scratch, eval_multiclass_softmax_loss, eval_poisson_loss,
-    eval_quantile_loss, eval_tweedie_loss, huber_init_score, l1_init_score, l2_init_score,
-    multiclass_softmax_init_scores, poisson_init_score, quantile_init_score,
-    solve_regularized_weighted_quantile_in_place, tweedie_init_score, validate_binary_targets,
-    validate_l2_targets, validate_lambdarank_query_weights, validate_lambdarank_targets_and_groups,
-    validate_multiclass_targets, validate_non_negative_targets, validate_weights,
+    LambdaRankScratch, QuantileRenewalParams, binary_logloss_init_score_slice,
+    compute_binary_logloss_gradients_slice, compute_huber_gradients_slice,
+    compute_l1_gradients_slice, compute_l2_gradients_slice, compute_lambdarank_gradients_slice,
+    compute_lambdarank_gradients_with_scratch_slice, compute_mape_gradients,
+    compute_multiclass_ova_gradients, compute_multiclass_ova_gradients_for_class,
+    compute_multiclass_softmax_gradients_for_class_slice,
+    compute_multiclass_softmax_gradients_slice, compute_poisson_gradients_slice,
+    compute_quantile_gradients_slice, compute_tweedie_gradients_slice, compute_xendcg_gradients,
+    compute_xendcg_gradients_with_scratch, eval_binary_logloss_raw_slice, eval_huber_loss_slice,
+    eval_l1_mae_slice, eval_l2_mse_slice, eval_mape_loss, eval_multiclass_ova_loss,
+    eval_multiclass_softmax_loss_slice, eval_ndcg_loss, eval_ndcg_loss_with_scratch,
+    eval_poisson_loss_slice, eval_quantile_loss_slice, eval_tweedie_loss_slice,
+    huber_init_score_slice, l1_init_score_slice, l2_init_score_slice, mape_init_score,
+    multiclass_ova_init_scores, multiclass_softmax_init_scores_slice, poisson_init_score_slice,
+    quantile_init_score_slice, solve_regularized_weighted_quantile_in_place,
+    tweedie_init_score_slice, validate_binary_targets_slice, validate_l2_targets_slice,
+    validate_lambdarank_query_weights_slice, validate_lambdarank_targets_and_groups_slice,
+    validate_multiclass_targets_slice, validate_non_negative_targets_slice, validate_weights_slice,
 };
 use arborsum_core::parallel::ThreadPool;
 use arborsum_core::tree::PostTransform;
-use arborsum_core::types::GradHess;
+use arborsum_core::types::{FloatSlice, GradHess, GradHessF64};
 
 /// Validated target, optional sample-weight, and optional ranking-group view for training.
 #[derive(Clone, Copy, Debug)]
 pub struct TrainingTargets<'a> {
-    /// Per-sample target values of length `n_rows`.
-    pub targets: &'a [f32],
-    /// Optional non-negative finite per-sample weights of length `n_rows`.
-    pub weights: Option<&'a [f32]>,
-    /// Optional query group row counts (required by `LambdaRank`; rejected by non-ranking objectives).
+    /// Per-sample target values (`f32` or `f64`) of length `n_rows`.
+    pub targets: FloatSlice<'a>,
+    /// Optional non-negative finite per-sample weights (`f32` or `f64`) of length `n_rows`.
+    pub weights: Option<FloatSlice<'a>>,
+    /// Optional query group row counts (required by `LambdaRank` and `XeNdcg`; rejected by
+    /// non-ranking objectives).
     pub groups: Option<&'a [u32]>,
 }
 
 impl<'a> TrainingTargets<'a> {
-    /// Creates an unweighted, ungrouped target view.
+    /// Creates an unweighted, ungrouped `f32` target view.
     #[inline]
     pub const fn new(targets: &'a [f32]) -> Self {
+        Self {
+            targets: FloatSlice::F32(targets),
+            weights: None,
+            groups: None,
+        }
+    }
+
+    /// Creates an unweighted, ungrouped `f64` target view.
+    #[inline]
+    pub const fn new_f64(targets: &'a [f64]) -> Self {
+        Self {
+            targets: FloatSlice::F64(targets),
+            weights: None,
+            groups: None,
+        }
+    }
+
+    /// Creates an unweighted, ungrouped target view from a [`FloatSlice`].
+    #[inline]
+    pub const fn from_slice(targets: FloatSlice<'a>) -> Self {
         Self {
             targets,
             weights: None,
@@ -49,9 +77,23 @@ impl<'a> TrainingTargets<'a> {
         }
     }
 
-    /// Attaches optional per-sample weights.
+    /// Attaches optional `f32` per-sample weights.
     #[inline]
     pub const fn with_weights(mut self, weights: &'a [f32]) -> Self {
+        self.weights = Some(FloatSlice::F32(weights));
+        self
+    }
+
+    /// Attaches optional `f64` per-sample weights.
+    #[inline]
+    pub const fn with_weights_f64(mut self, weights: &'a [f64]) -> Self {
+        self.weights = Some(FloatSlice::F64(weights));
+        self
+    }
+
+    /// Attaches optional per-sample weights from a [`FloatSlice`].
+    #[inline]
+    pub const fn with_weight_slice(mut self, weights: FloatSlice<'a>) -> Self {
         self.weights = Some(weights);
         self
     }
@@ -161,6 +203,59 @@ pub trait Objective: Send + Sync + core::fmt::Debug {
         Ok(())
     }
 
+    /// Computes full-precision `f64` sample-level `(grad, hess)` pairs for output `output_idx`
+    /// into `out_gh[0..n_rows]` (used under `GradHessPrecision::F64`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArborError::InvalidConfig`] (`field: "grad_hess_precision"`) by default for
+    /// custom objectives that have not implemented native `f64` gradient evaluation.
+    fn compute_gradients_f64(
+        &self,
+        scores: &[f64],
+        data: &TrainingTargets<'_>,
+        output_idx: usize,
+        out_gh: &mut [GradHessF64],
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        let _ = (scores, data, output_idx, out_gh, pool);
+        Err(ArborError::InvalidConfig {
+            field: "grad_hess_precision",
+            reason: format!(
+                "custom objective '{}' does not implement Objective::compute_gradients_f64 required for GradHessPrecision::F64",
+                self.name()
+            ),
+        })
+    }
+
+    /// Computes full-precision `f64` sample-level `(grad, hess)` pairs across all
+    /// `K = num_outputs()` outputs in class-major layout `out_gh[k * n_rows + row]` from
+    /// row-major `scores[row * K + k]`.
+    fn compute_all_gradients_f64(
+        &self,
+        scores: &[f64],
+        data: &TrainingTargets<'_>,
+        out_gh: &mut [GradHessF64],
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        let k = self.num_outputs();
+        if k == 1 {
+            return self.compute_gradients_f64(scores, data, 0, out_gh, pool);
+        }
+        let n_rows = data.targets.len();
+        check_slice_shape(
+            "Objective::compute_all_gradients_f64",
+            out_gh.len(),
+            n_rows,
+            k,
+        )?;
+        for out_idx in 0..k {
+            let dst = &mut out_gh[out_idx * n_rows..(out_idx + 1) * n_rows];
+            self.compute_gradients_f64(scores, data, out_idx, dst, pool)?;
+        }
+        Ok(())
+    }
+
     /// Evaluates the deterministic training objective loss over `scores` and `data`.
     fn eval_loss(
         &self,
@@ -216,10 +311,13 @@ fn reject_groups(data: &TrainingTargets<'_>, objective_name: &'static str) -> Re
 }
 
 #[inline]
-fn require_groups<'a>(data: &TrainingTargets<'a>) -> Result<&'a [u32]> {
+fn require_groups<'a>(
+    data: &TrainingTargets<'a>,
+    objective_name: &'static str,
+) -> Result<&'a [u32]> {
     data.groups.ok_or_else(|| ArborError::InvalidConfig {
         field: "groups",
-        reason: "LambdaRank requires ranking query groups (groups: Some(...))".to_string(),
+        reason: format!("{objective_name} requires ranking query groups (groups: Some(...))"),
     })
 }
 
@@ -236,9 +334,13 @@ fn check_scalar_output_idx(output_idx: usize, context: &'static str) -> Result<(
 
 /// Zero-allocation helper populating `scratch` from `LeafRenewalContext` and solving the exact
 /// 1D convex regularized weighted quantile/median problem with monotone box projection.
+///
+/// When `divide_weight_by_mape_denom` is `true`, effective sample weights are divided by
+/// `max(1.0, |y_i|)` prior to GOSS multiplication (LightGBM `RegressionMAPELOSS` renewal).
 fn renew_quantile_leaf_value(
     loss_scale: f64,
     alpha: f64,
+    divide_weight_by_mape_denom: bool,
     ctx: &LeafRenewalContext<'_>,
     scratch: &mut [(f64, f64)],
 ) -> Result<f64> {
@@ -288,13 +390,13 @@ fn renew_quantile_leaf_value(
                 reason: format!("leaf row index {row} out of bounds for n_rows={n_rows}"),
             });
         }
-        let y = ctx.targets.targets[row];
+        let y = ctx.targets.targets.at_f64(row);
         let f = ctx.scores[row];
         if !y.is_finite() {
             return Err(ArborError::InvalidFloat {
                 context: "targets",
                 index: row,
-                value: f64::from(y),
+                value: y,
             });
         }
         if !f.is_finite() {
@@ -306,15 +408,15 @@ fn renew_quantile_leaf_value(
         }
         let w_base = match ctx.targets.weights {
             Some(ws) => {
-                let w = ws[row];
+                let w = ws.at_f64(row);
                 if !w.is_finite() || w < 0.0 {
                     return Err(ArborError::InvalidFloat {
                         context: "weights",
                         index: row,
-                        value: f64::from(w),
+                        value: w,
                     });
                 }
-                f64::from(w)
+                w
             }
             None => 1.0,
         };
@@ -332,7 +434,12 @@ fn renew_quantile_leaf_value(
             }
             None => 1.0,
         };
-        scratch[slot_idx] = (f64::from(y) - f, w_base * w_goss);
+        let w_eff = if divide_weight_by_mape_denom {
+            (w_base / y.abs().max(1.0)) * w_goss
+        } else {
+            w_base * w_goss
+        };
+        scratch[slot_idx] = (y - f, w_eff);
     }
 
     solve_regularized_weighted_quantile_in_place(
@@ -377,9 +484,9 @@ impl Objective for L2Objective {
 
     fn validate_targets(&self, data: &TrainingTargets<'_>, n_rows: usize) -> Result<()> {
         reject_groups(data, self.name())?;
-        validate_l2_targets(data.targets, n_rows)?;
+        validate_l2_targets_slice(data.targets, n_rows)?;
         if let Some(weights) = data.weights {
-            validate_weights(weights, n_rows)?;
+            validate_weights_slice(weights, n_rows)?;
         }
         Ok(())
     }
@@ -391,7 +498,7 @@ impl Objective for L2Objective {
         pool: &ThreadPool,
     ) -> Result<Vec<f64>> {
         reject_groups(data, self.name())?;
-        let init = l2_init_score(data.targets, data.weights, determinism, pool)?;
+        let init = l2_init_score_slice(data.targets, data.weights, determinism, pool)?;
         Ok(vec![init])
     }
 
@@ -405,7 +512,20 @@ impl Objective for L2Objective {
     ) -> Result<()> {
         reject_groups(data, self.name())?;
         check_scalar_output_idx(output_idx, "L2Objective::compute_gradients")?;
-        compute_l2_gradients(scores, data.targets, data.weights, out_gh, pool)
+        compute_l2_gradients_slice(scores, data.targets, data.weights, out_gh, pool)
+    }
+
+    fn compute_gradients_f64(
+        &self,
+        scores: &[f64],
+        data: &TrainingTargets<'_>,
+        output_idx: usize,
+        out_gh: &mut [GradHessF64],
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        reject_groups(data, self.name())?;
+        check_scalar_output_idx(output_idx, "L2Objective::compute_gradients_f64")?;
+        compute_l2_gradients_slice(scores, data.targets, data.weights, out_gh, pool)
     }
 
     fn eval_loss(
@@ -416,7 +536,7 @@ impl Objective for L2Objective {
         pool: &ThreadPool,
     ) -> Result<f64> {
         reject_groups(data, self.name())?;
-        eval_l2_mse(scores, data.targets, data.weights, determinism, pool)
+        eval_l2_mse_slice(scores, data.targets, data.weights, determinism, pool)
     }
 }
 
@@ -438,9 +558,9 @@ impl Objective for L1Objective {
 
     fn validate_targets(&self, data: &TrainingTargets<'_>, n_rows: usize) -> Result<()> {
         reject_groups(data, self.name())?;
-        validate_l2_targets(data.targets, n_rows)?;
+        validate_l2_targets_slice(data.targets, n_rows)?;
         if let Some(weights) = data.weights {
-            validate_weights(weights, n_rows)?;
+            validate_weights_slice(weights, n_rows)?;
         }
         Ok(())
     }
@@ -452,7 +572,7 @@ impl Objective for L1Objective {
         pool: &ThreadPool,
     ) -> Result<Vec<f64>> {
         reject_groups(data, self.name())?;
-        let init = l1_init_score(data.targets, data.weights, determinism, pool)?;
+        let init = l1_init_score_slice(data.targets, data.weights, determinism, pool)?;
         Ok(vec![init])
     }
 
@@ -466,7 +586,20 @@ impl Objective for L1Objective {
     ) -> Result<()> {
         reject_groups(data, self.name())?;
         check_scalar_output_idx(output_idx, "L1Objective::compute_gradients")?;
-        compute_l1_gradients(scores, data.targets, data.weights, out_gh, pool)
+        compute_l1_gradients_slice(scores, data.targets, data.weights, out_gh, pool)
+    }
+
+    fn compute_gradients_f64(
+        &self,
+        scores: &[f64],
+        data: &TrainingTargets<'_>,
+        output_idx: usize,
+        out_gh: &mut [GradHessF64],
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        reject_groups(data, self.name())?;
+        check_scalar_output_idx(output_idx, "L1Objective::compute_gradients_f64")?;
+        compute_l1_gradients_slice(scores, data.targets, data.weights, out_gh, pool)
     }
 
     fn eval_loss(
@@ -477,7 +610,7 @@ impl Objective for L1Objective {
         pool: &ThreadPool,
     ) -> Result<f64> {
         reject_groups(data, self.name())?;
-        eval_l1_mae(scores, data.targets, data.weights, determinism, pool)
+        eval_l1_mae_slice(scores, data.targets, data.weights, determinism, pool)
     }
 
     #[inline]
@@ -491,7 +624,95 @@ impl Objective for L1Objective {
         ctx: &LeafRenewalContext<'_>,
         scratch: &mut [(f64, f64)],
     ) -> Result<f64> {
-        renew_quantile_leaf_value(2.0, 0.5, ctx, scratch)
+        renew_quantile_leaf_value(2.0, 0.5, false, ctx, scratch)
+    }
+}
+
+/// Mean absolute percentage error (`MAPE`) regression objective (`PostTransform::Identity`) with
+/// `max(1.0, |y_i|)` denominator guard and exact zero-allocation weighted median leaf renewal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MapeObjective;
+
+impl Objective for MapeObjective {
+    #[inline]
+    fn name(&self) -> &'static str {
+        "mape"
+    }
+
+    #[inline]
+    fn post_transform(&self) -> PostTransform {
+        PostTransform::Identity
+    }
+
+    fn validate_targets(&self, data: &TrainingTargets<'_>, n_rows: usize) -> Result<()> {
+        reject_groups(data, self.name())?;
+        validate_l2_targets_slice(data.targets, n_rows)?;
+        if let Some(weights) = data.weights {
+            validate_weights_slice(weights, n_rows)?;
+        }
+        Ok(())
+    }
+
+    fn init_scores(
+        &self,
+        data: &TrainingTargets<'_>,
+        determinism: &DeterminismConfig,
+        pool: &ThreadPool,
+    ) -> Result<Vec<f64>> {
+        reject_groups(data, self.name())?;
+        let init = mape_init_score(data.targets, data.weights, determinism, pool)?;
+        Ok(vec![init])
+    }
+
+    fn compute_gradients(
+        &self,
+        scores: &[f64],
+        data: &TrainingTargets<'_>,
+        output_idx: usize,
+        out_gh: &mut [GradHess],
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        reject_groups(data, self.name())?;
+        check_scalar_output_idx(output_idx, "MapeObjective::compute_gradients")?;
+        compute_mape_gradients(scores, data.targets, data.weights, out_gh, pool)
+    }
+
+    fn compute_gradients_f64(
+        &self,
+        scores: &[f64],
+        data: &TrainingTargets<'_>,
+        output_idx: usize,
+        out_gh: &mut [GradHessF64],
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        reject_groups(data, self.name())?;
+        check_scalar_output_idx(output_idx, "MapeObjective::compute_gradients_f64")?;
+        compute_mape_gradients(scores, data.targets, data.weights, out_gh, pool)
+    }
+
+    fn eval_loss(
+        &self,
+        scores: &[f64],
+        data: &TrainingTargets<'_>,
+        determinism: &DeterminismConfig,
+        pool: &ThreadPool,
+    ) -> Result<f64> {
+        reject_groups(data, self.name())?;
+        eval_mape_loss(scores, data.targets, data.weights, determinism, pool)
+    }
+
+    #[inline]
+    fn renews_in_residual_units(&self) -> bool {
+        true
+    }
+
+    fn renew_leaf_value(
+        &self,
+        _current_leaf_value: f64,
+        ctx: &LeafRenewalContext<'_>,
+        scratch: &mut [(f64, f64)],
+    ) -> Result<f64> {
+        renew_quantile_leaf_value(2.0, 0.5, true, ctx, scratch)
     }
 }
 
@@ -525,9 +746,9 @@ impl Objective for HuberObjective {
     fn validate_targets(&self, data: &TrainingTargets<'_>, n_rows: usize) -> Result<()> {
         ObjectiveSpec::Huber { delta: self.delta }.validate()?;
         reject_groups(data, self.name())?;
-        validate_l2_targets(data.targets, n_rows)?;
+        validate_l2_targets_slice(data.targets, n_rows)?;
         if let Some(weights) = data.weights {
-            validate_weights(weights, n_rows)?;
+            validate_weights_slice(weights, n_rows)?;
         }
         Ok(())
     }
@@ -539,7 +760,8 @@ impl Objective for HuberObjective {
         pool: &ThreadPool,
     ) -> Result<Vec<f64>> {
         reject_groups(data, self.name())?;
-        let init = huber_init_score(data.targets, data.weights, self.delta, determinism, pool)?;
+        let init =
+            huber_init_score_slice(data.targets, data.weights, self.delta, determinism, pool)?;
         Ok(vec![init])
     }
 
@@ -553,7 +775,20 @@ impl Objective for HuberObjective {
     ) -> Result<()> {
         reject_groups(data, self.name())?;
         check_scalar_output_idx(output_idx, "HuberObjective::compute_gradients")?;
-        compute_huber_gradients(scores, data.targets, data.weights, self.delta, out_gh, pool)
+        compute_huber_gradients_slice(scores, data.targets, data.weights, self.delta, out_gh, pool)
+    }
+
+    fn compute_gradients_f64(
+        &self,
+        scores: &[f64],
+        data: &TrainingTargets<'_>,
+        output_idx: usize,
+        out_gh: &mut [GradHessF64],
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        reject_groups(data, self.name())?;
+        check_scalar_output_idx(output_idx, "HuberObjective::compute_gradients_f64")?;
+        compute_huber_gradients_slice(scores, data.targets, data.weights, self.delta, out_gh, pool)
     }
 
     fn eval_loss(
@@ -564,7 +799,7 @@ impl Objective for HuberObjective {
         pool: &ThreadPool,
     ) -> Result<f64> {
         reject_groups(data, self.name())?;
-        eval_huber_loss(
+        eval_huber_loss_slice(
             scores,
             data.targets,
             data.weights,
@@ -605,9 +840,9 @@ impl Objective for QuantileObjective {
     fn validate_targets(&self, data: &TrainingTargets<'_>, n_rows: usize) -> Result<()> {
         ObjectiveSpec::Quantile { alpha: self.alpha }.validate()?;
         reject_groups(data, self.name())?;
-        validate_l2_targets(data.targets, n_rows)?;
+        validate_l2_targets_slice(data.targets, n_rows)?;
         if let Some(weights) = data.weights {
-            validate_weights(weights, n_rows)?;
+            validate_weights_slice(weights, n_rows)?;
         }
         Ok(())
     }
@@ -619,7 +854,8 @@ impl Objective for QuantileObjective {
         pool: &ThreadPool,
     ) -> Result<Vec<f64>> {
         reject_groups(data, self.name())?;
-        let init = quantile_init_score(data.targets, data.weights, self.alpha, determinism, pool)?;
+        let init =
+            quantile_init_score_slice(data.targets, data.weights, self.alpha, determinism, pool)?;
         Ok(vec![init])
     }
 
@@ -633,7 +869,34 @@ impl Objective for QuantileObjective {
     ) -> Result<()> {
         reject_groups(data, self.name())?;
         check_scalar_output_idx(output_idx, "QuantileObjective::compute_gradients")?;
-        compute_quantile_gradients(scores, data.targets, data.weights, self.alpha, out_gh, pool)
+        compute_quantile_gradients_slice(
+            scores,
+            data.targets,
+            data.weights,
+            self.alpha,
+            out_gh,
+            pool,
+        )
+    }
+
+    fn compute_gradients_f64(
+        &self,
+        scores: &[f64],
+        data: &TrainingTargets<'_>,
+        output_idx: usize,
+        out_gh: &mut [GradHessF64],
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        reject_groups(data, self.name())?;
+        check_scalar_output_idx(output_idx, "QuantileObjective::compute_gradients_f64")?;
+        compute_quantile_gradients_slice(
+            scores,
+            data.targets,
+            data.weights,
+            self.alpha,
+            out_gh,
+            pool,
+        )
     }
 
     fn eval_loss(
@@ -644,7 +907,7 @@ impl Objective for QuantileObjective {
         pool: &ThreadPool,
     ) -> Result<f64> {
         reject_groups(data, self.name())?;
-        eval_quantile_loss(
+        eval_quantile_loss_slice(
             scores,
             data.targets,
             data.weights,
@@ -666,7 +929,7 @@ impl Objective for QuantileObjective {
         scratch: &mut [(f64, f64)],
     ) -> Result<f64> {
         ObjectiveSpec::Quantile { alpha: self.alpha }.validate()?;
-        renew_quantile_leaf_value(1.0, self.alpha, ctx, scratch)
+        renew_quantile_leaf_value(1.0, self.alpha, false, ctx, scratch)
     }
 }
 
@@ -711,9 +974,9 @@ impl Objective for PoissonObjective {
         }
         .validate()?;
         reject_groups(data, self.name())?;
-        validate_non_negative_targets(data.targets, n_rows, "Poisson::targets")?;
+        validate_non_negative_targets_slice(data.targets, n_rows, "Poisson::targets")?;
         if let Some(weights) = data.weights {
-            validate_weights(weights, n_rows)?;
+            validate_weights_slice(weights, n_rows)?;
         }
         Ok(())
     }
@@ -729,7 +992,7 @@ impl Objective for PoissonObjective {
         }
         .validate()?;
         reject_groups(data, self.name())?;
-        let init = poisson_init_score(data.targets, data.weights, determinism, pool)?;
+        let init = poisson_init_score_slice(data.targets, data.weights, determinism, pool)?;
         Ok(vec![init])
     }
 
@@ -747,7 +1010,24 @@ impl Objective for PoissonObjective {
         .validate()?;
         reject_groups(data, self.name())?;
         check_scalar_output_idx(output_idx, "PoissonObjective::compute_gradients")?;
-        compute_poisson_gradients(scores, data.targets, data.weights, out_gh, pool)
+        compute_poisson_gradients_slice(scores, data.targets, data.weights, out_gh, pool)
+    }
+
+    fn compute_gradients_f64(
+        &self,
+        scores: &[f64],
+        data: &TrainingTargets<'_>,
+        output_idx: usize,
+        out_gh: &mut [GradHessF64],
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        ObjectiveSpec::Poisson {
+            max_delta_step: self.max_delta_step,
+        }
+        .validate()?;
+        reject_groups(data, self.name())?;
+        check_scalar_output_idx(output_idx, "PoissonObjective::compute_gradients_f64")?;
+        compute_poisson_gradients_slice(scores, data.targets, data.weights, out_gh, pool)
     }
 
     fn eval_loss(
@@ -762,7 +1042,7 @@ impl Objective for PoissonObjective {
         }
         .validate()?;
         reject_groups(data, self.name())?;
-        eval_poisson_loss(scores, data.targets, data.weights, determinism, pool)
+        eval_poisson_loss_slice(scores, data.targets, data.weights, determinism, pool)
     }
 }
 
@@ -799,9 +1079,9 @@ impl Objective for TweedieObjective {
         }
         .validate()?;
         reject_groups(data, self.name())?;
-        validate_non_negative_targets(data.targets, n_rows, "Tweedie::targets")?;
+        validate_non_negative_targets_slice(data.targets, n_rows, "Tweedie::targets")?;
         if let Some(weights) = data.weights {
-            validate_weights(weights, n_rows)?;
+            validate_weights_slice(weights, n_rows)?;
         }
         Ok(())
     }
@@ -813,7 +1093,7 @@ impl Objective for TweedieObjective {
         pool: &ThreadPool,
     ) -> Result<Vec<f64>> {
         reject_groups(data, self.name())?;
-        let init = tweedie_init_score(
+        let init = tweedie_init_score_slice(
             data.targets,
             data.weights,
             self.variance_power,
@@ -833,7 +1113,27 @@ impl Objective for TweedieObjective {
     ) -> Result<()> {
         reject_groups(data, self.name())?;
         check_scalar_output_idx(output_idx, "TweedieObjective::compute_gradients")?;
-        compute_tweedie_gradients(
+        compute_tweedie_gradients_slice(
+            scores,
+            data.targets,
+            data.weights,
+            self.variance_power,
+            out_gh,
+            pool,
+        )
+    }
+
+    fn compute_gradients_f64(
+        &self,
+        scores: &[f64],
+        data: &TrainingTargets<'_>,
+        output_idx: usize,
+        out_gh: &mut [GradHessF64],
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        reject_groups(data, self.name())?;
+        check_scalar_output_idx(output_idx, "TweedieObjective::compute_gradients_f64")?;
+        compute_tweedie_gradients_slice(
             scores,
             data.targets,
             data.weights,
@@ -851,7 +1151,7 @@ impl Objective for TweedieObjective {
         pool: &ThreadPool,
     ) -> Result<f64> {
         reject_groups(data, self.name())?;
-        eval_tweedie_loss(
+        eval_tweedie_loss_slice(
             scores,
             data.targets,
             data.weights,
@@ -879,9 +1179,9 @@ impl Objective for BinaryLogLossObjective {
 
     fn validate_targets(&self, data: &TrainingTargets<'_>, n_rows: usize) -> Result<()> {
         reject_groups(data, self.name())?;
-        validate_binary_targets(data.targets, n_rows)?;
+        validate_binary_targets_slice(data.targets, n_rows)?;
         if let Some(weights) = data.weights {
-            validate_weights(weights, n_rows)?;
+            validate_weights_slice(weights, n_rows)?;
         }
         Ok(())
     }
@@ -893,7 +1193,7 @@ impl Objective for BinaryLogLossObjective {
         pool: &ThreadPool,
     ) -> Result<Vec<f64>> {
         reject_groups(data, self.name())?;
-        let init = binary_logloss_init_score(data.targets, data.weights, determinism, pool)?;
+        let init = binary_logloss_init_score_slice(data.targets, data.weights, determinism, pool)?;
         Ok(vec![init])
     }
 
@@ -907,7 +1207,20 @@ impl Objective for BinaryLogLossObjective {
     ) -> Result<()> {
         reject_groups(data, self.name())?;
         check_scalar_output_idx(output_idx, "BinaryLogLossObjective::compute_gradients")?;
-        compute_binary_logloss_gradients(scores, data.targets, data.weights, out_gh, pool)
+        compute_binary_logloss_gradients_slice(scores, data.targets, data.weights, out_gh, pool)
+    }
+
+    fn compute_gradients_f64(
+        &self,
+        scores: &[f64],
+        data: &TrainingTargets<'_>,
+        output_idx: usize,
+        out_gh: &mut [GradHessF64],
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        reject_groups(data, self.name())?;
+        check_scalar_output_idx(output_idx, "BinaryLogLossObjective::compute_gradients_f64")?;
+        compute_binary_logloss_gradients_slice(scores, data.targets, data.weights, out_gh, pool)
     }
 
     fn eval_loss(
@@ -918,7 +1231,7 @@ impl Objective for BinaryLogLossObjective {
         pool: &ThreadPool,
     ) -> Result<f64> {
         reject_groups(data, self.name())?;
-        eval_binary_logloss_raw(scores, data.targets, data.weights, determinism, pool)
+        eval_binary_logloss_raw_slice(scores, data.targets, data.weights, determinism, pool)
     }
 }
 
@@ -960,10 +1273,14 @@ impl Objective for MulticlassSoftmaxObjective {
     }
 
     fn validate_targets(&self, data: &TrainingTargets<'_>, n_rows: usize) -> Result<()> {
+        ObjectiveSpec::MulticlassSoftmax {
+            num_classes: self.num_classes,
+        }
+        .validate()?;
         reject_groups(data, self.name())?;
-        validate_multiclass_targets(data.targets, n_rows, self.num_classes)?;
+        validate_multiclass_targets_slice(data.targets, n_rows, self.num_classes)?;
         if let Some(weights) = data.weights {
-            validate_weights(weights, n_rows)?;
+            validate_weights_slice(weights, n_rows)?;
         }
         Ok(())
     }
@@ -975,7 +1292,7 @@ impl Objective for MulticlassSoftmaxObjective {
         pool: &ThreadPool,
     ) -> Result<Vec<f64>> {
         reject_groups(data, self.name())?;
-        multiclass_softmax_init_scores(
+        multiclass_softmax_init_scores_slice(
             data.targets,
             data.weights,
             self.num_classes,
@@ -993,7 +1310,7 @@ impl Objective for MulticlassSoftmaxObjective {
         pool: &ThreadPool,
     ) -> Result<()> {
         reject_groups(data, self.name())?;
-        compute_multiclass_softmax_gradients_for_class(
+        compute_multiclass_softmax_gradients_for_class_slice(
             scores,
             data.targets,
             data.weights,
@@ -1012,7 +1329,45 @@ impl Objective for MulticlassSoftmaxObjective {
         pool: &ThreadPool,
     ) -> Result<()> {
         reject_groups(data, self.name())?;
-        compute_multiclass_softmax_gradients(
+        compute_multiclass_softmax_gradients_slice(
+            scores,
+            data.targets,
+            data.weights,
+            self.num_classes,
+            out_gh,
+            pool,
+        )
+    }
+
+    fn compute_gradients_f64(
+        &self,
+        scores: &[f64],
+        data: &TrainingTargets<'_>,
+        output_idx: usize,
+        out_gh: &mut [GradHessF64],
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        reject_groups(data, self.name())?;
+        compute_multiclass_softmax_gradients_for_class_slice(
+            scores,
+            data.targets,
+            data.weights,
+            self.num_classes,
+            output_idx,
+            out_gh,
+            pool,
+        )
+    }
+
+    fn compute_all_gradients_f64(
+        &self,
+        scores: &[f64],
+        data: &TrainingTargets<'_>,
+        out_gh: &mut [GradHessF64],
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        reject_groups(data, self.name())?;
+        compute_multiclass_softmax_gradients_slice(
             scores,
             data.targets,
             data.weights,
@@ -1030,7 +1385,173 @@ impl Objective for MulticlassSoftmaxObjective {
         pool: &ThreadPool,
     ) -> Result<f64> {
         reject_groups(data, self.name())?;
-        eval_multiclass_softmax_loss(
+        eval_multiclass_softmax_loss_slice(
+            scores,
+            data.targets,
+            data.weights,
+            self.num_classes,
+            determinism,
+            pool,
+        )
+    }
+}
+
+/// Multiclass one-vs-all independent binary logistic cross-entropy objective
+/// (`PostTransform::Sigmoid`, `num_classes >= 3`) with `0`-ULP per-class parity against `K`
+/// independent [`BinaryLogLossObjective`] boosters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MulticlassOvaObjective {
+    /// Number of target classes (`>= 3`).
+    pub num_classes: u32,
+}
+
+impl MulticlassOvaObjective {
+    /// Constructs a validated [`MulticlassOvaObjective`], rejecting `num_classes < 3`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArborError::InvalidConfig`] when `num_classes < 3`.
+    pub fn try_new(num_classes: u32) -> Result<Self> {
+        ObjectiveSpec::MulticlassOva { num_classes }.validate()?;
+        Ok(Self { num_classes })
+    }
+}
+
+impl Objective for MulticlassOvaObjective {
+    #[inline]
+    fn name(&self) -> &'static str {
+        "multiclass_ova"
+    }
+
+    #[inline]
+    fn default_metric_name(&self) -> &'static str {
+        "multiclass_ova"
+    }
+
+    #[inline]
+    fn num_outputs(&self) -> usize {
+        self.num_classes as usize
+    }
+
+    #[inline]
+    fn post_transform(&self) -> PostTransform {
+        PostTransform::Sigmoid
+    }
+
+    fn validate_targets(&self, data: &TrainingTargets<'_>, n_rows: usize) -> Result<()> {
+        ObjectiveSpec::MulticlassOva {
+            num_classes: self.num_classes,
+        }
+        .validate()?;
+        reject_groups(data, self.name())?;
+        validate_multiclass_targets_slice(data.targets, n_rows, self.num_classes)?;
+        if let Some(weights) = data.weights {
+            validate_weights_slice(weights, n_rows)?;
+        }
+        Ok(())
+    }
+
+    fn init_scores(
+        &self,
+        data: &TrainingTargets<'_>,
+        determinism: &DeterminismConfig,
+        pool: &ThreadPool,
+    ) -> Result<Vec<f64>> {
+        reject_groups(data, self.name())?;
+        multiclass_ova_init_scores(
+            data.targets,
+            data.weights,
+            self.num_classes,
+            determinism,
+            pool,
+        )
+    }
+
+    fn compute_gradients(
+        &self,
+        scores: &[f64],
+        data: &TrainingTargets<'_>,
+        output_idx: usize,
+        out_gh: &mut [GradHess],
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        reject_groups(data, self.name())?;
+        compute_multiclass_ova_gradients_for_class(
+            scores,
+            data.targets,
+            data.weights,
+            self.num_classes,
+            output_idx,
+            out_gh,
+            pool,
+        )
+    }
+
+    fn compute_all_gradients(
+        &self,
+        scores: &[f64],
+        data: &TrainingTargets<'_>,
+        out_gh: &mut [GradHess],
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        reject_groups(data, self.name())?;
+        compute_multiclass_ova_gradients(
+            scores,
+            data.targets,
+            data.weights,
+            self.num_classes,
+            out_gh,
+            pool,
+        )
+    }
+
+    fn compute_gradients_f64(
+        &self,
+        scores: &[f64],
+        data: &TrainingTargets<'_>,
+        output_idx: usize,
+        out_gh: &mut [GradHessF64],
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        reject_groups(data, self.name())?;
+        compute_multiclass_ova_gradients_for_class(
+            scores,
+            data.targets,
+            data.weights,
+            self.num_classes,
+            output_idx,
+            out_gh,
+            pool,
+        )
+    }
+
+    fn compute_all_gradients_f64(
+        &self,
+        scores: &[f64],
+        data: &TrainingTargets<'_>,
+        out_gh: &mut [GradHessF64],
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        reject_groups(data, self.name())?;
+        compute_multiclass_ova_gradients(
+            scores,
+            data.targets,
+            data.weights,
+            self.num_classes,
+            out_gh,
+            pool,
+        )
+    }
+
+    fn eval_loss(
+        &self,
+        scores: &[f64],
+        data: &TrainingTargets<'_>,
+        determinism: &DeterminismConfig,
+        pool: &ThreadPool,
+    ) -> Result<f64> {
+        reject_groups(data, self.name())?;
+        eval_multiclass_ova_loss(
             scores,
             data.targets,
             data.weights,
@@ -1056,7 +1577,7 @@ impl LambdaRankObjective {
         Ok(Self { ndcg_truncation })
     }
 
-    /// Zero-allocation gradient computation reusing pre-allocated [`LambdaRankScratch`].
+    /// Zero-allocation `f32` gradient computation reusing pre-allocated [`LambdaRankScratch`].
     pub fn compute_gradients_with_scratch(
         &self,
         scores: &[f64],
@@ -1065,8 +1586,30 @@ impl LambdaRankObjective {
         scratch: &mut LambdaRankScratch,
         pool: &ThreadPool,
     ) -> Result<()> {
-        let groups = require_groups(data)?;
-        compute_lambdarank_gradients_with_scratch(
+        let groups = require_groups(data, "LambdaRank")?;
+        compute_lambdarank_gradients_with_scratch_slice(
+            scores,
+            data.targets,
+            data.weights,
+            groups,
+            self.ndcg_truncation,
+            out_gh,
+            scratch,
+            pool,
+        )
+    }
+
+    /// Zero-allocation `f64` gradient computation reusing pre-allocated [`LambdaRankScratch`].
+    pub fn compute_gradients_with_scratch_f64(
+        &self,
+        scores: &[f64],
+        data: &TrainingTargets<'_>,
+        out_gh: &mut [GradHessF64],
+        scratch: &mut LambdaRankScratch,
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        let groups = require_groups(data, "LambdaRank")?;
+        compute_lambdarank_gradients_with_scratch_slice(
             scores,
             data.targets,
             data.weights,
@@ -1087,13 +1630,13 @@ impl LambdaRankObjective {
         scratch: &mut LambdaRankScratch,
         pool: &ThreadPool,
     ) -> Result<f64> {
-        let groups = require_groups(data)?;
-        eval_lambdarank_ndcg_loss_with_scratch(
+        let groups = require_groups(data, "LambdaRank")?;
+        eval_ndcg_loss_with_scratch(
             scores,
             data.targets,
             data.weights,
             groups,
-            self.ndcg_truncation,
+            Some(self.ndcg_truncation),
             determinism,
             scratch,
             pool,
@@ -1122,10 +1665,11 @@ impl Objective for LambdaRankObjective {
             ndcg_truncation: self.ndcg_truncation,
         }
         .validate()?;
-        let groups = require_groups(data)?;
-        let _max_group_len = validate_lambdarank_targets_and_groups(data.targets, groups, n_rows)?;
+        let groups = require_groups(data, "LambdaRank")?;
+        let _max_group_len =
+            validate_lambdarank_targets_and_groups_slice(data.targets, groups, n_rows)?;
         if let Some(weights) = data.weights {
-            validate_lambdarank_query_weights(weights, groups, n_rows)?;
+            validate_lambdarank_query_weights_slice(weights, groups, n_rows)?;
         }
         Ok(())
     }
@@ -1150,8 +1694,29 @@ impl Objective for LambdaRankObjective {
         pool: &ThreadPool,
     ) -> Result<()> {
         check_scalar_output_idx(output_idx, "LambdaRankObjective::compute_gradients")?;
-        let groups = require_groups(data)?;
-        compute_lambdarank_gradients(
+        let groups = require_groups(data, "LambdaRank")?;
+        compute_lambdarank_gradients_slice(
+            scores,
+            data.targets,
+            data.weights,
+            groups,
+            self.ndcg_truncation,
+            out_gh,
+            pool,
+        )
+    }
+
+    fn compute_gradients_f64(
+        &self,
+        scores: &[f64],
+        data: &TrainingTargets<'_>,
+        output_idx: usize,
+        out_gh: &mut [GradHessF64],
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        check_scalar_output_idx(output_idx, "LambdaRankObjective::compute_gradients_f64")?;
+        let groups = require_groups(data, "LambdaRank")?;
+        compute_lambdarank_gradients_slice(
             scores,
             data.targets,
             data.weights,
@@ -1169,8 +1734,222 @@ impl Objective for LambdaRankObjective {
         determinism: &DeterminismConfig,
         pool: &ThreadPool,
     ) -> Result<f64> {
-        let groups = require_groups(data)?;
-        eval_lambdarank_ndcg_loss(
+        let groups = require_groups(data, "LambdaRank")?;
+        eval_ndcg_loss(
+            scores,
+            data.targets,
+            data.weights,
+            groups,
+            Some(self.ndcg_truncation),
+            determinism,
+            pool,
+        )
+    }
+}
+
+/// Listwise cross-entropy NDCG (`XeNdcg`) ranking objective (Bruch 2020 / LightGBM `rank_xendcg`)
+/// using the cancellation-free argmax-split 3rd-order Neumann preconditioner and stateless
+/// per-query deterministic RNG (`0`-ULP `1T == NT`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct XeNdcgObjective {
+    /// Optional NDCG evaluation truncation cutoff (`Some(k >= 1)` or `None` for full-group NDCG).
+    pub ndcg_truncation: Option<u32>,
+}
+
+impl XeNdcgObjective {
+    /// Constructs a validated [`XeNdcgObjective`], rejecting `Some(0)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArborError::InvalidConfig`] when `ndcg_truncation == Some(0)`.
+    pub fn try_new(ndcg_truncation: Option<u32>) -> Result<Self> {
+        ObjectiveSpec::XeNdcg { ndcg_truncation }.validate()?;
+        Ok(Self { ndcg_truncation })
+    }
+
+    /// Zero-allocation `f32` XE-NDCG gradient computation reusing pre-allocated
+    /// [`LambdaRankScratch`] with explicit `(seed, iter_idx)` for stateless `1T == NT` parity.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on invalid groups, targets, weights, or undersized scratch/output slices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_gradients_with_scratch(
+        &self,
+        scores: &[f64],
+        data: &TrainingTargets<'_>,
+        seed: u64,
+        iter_idx: u64,
+        out_gh: &mut [GradHess],
+        scratch: &mut LambdaRankScratch,
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        let groups = require_groups(data, "XeNdcg")?;
+        compute_xendcg_gradients_with_scratch(
+            scores,
+            data.targets,
+            data.weights,
+            groups,
+            seed,
+            iter_idx,
+            out_gh,
+            scratch,
+            pool,
+        )
+    }
+
+    /// Zero-allocation `f64` XE-NDCG gradient computation reusing pre-allocated
+    /// [`LambdaRankScratch`] with explicit `(seed, iter_idx)` for stateless `1T == NT` parity.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on invalid groups, targets, weights, or undersized scratch/output slices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_gradients_with_scratch_f64(
+        &self,
+        scores: &[f64],
+        data: &TrainingTargets<'_>,
+        seed: u64,
+        iter_idx: u64,
+        out_gh: &mut [GradHessF64],
+        scratch: &mut LambdaRankScratch,
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        let groups = require_groups(data, "XeNdcg")?;
+        compute_xendcg_gradients_with_scratch(
+            scores,
+            data.targets,
+            data.weights,
+            groups,
+            seed,
+            iter_idx,
+            out_gh,
+            scratch,
+            pool,
+        )
+    }
+
+    /// Zero-allocation loss evaluation (`1.0 - weighted_mean_NDCG`) reusing [`LambdaRankScratch`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on invalid groups, targets, weights, or undersized scratch.
+    pub fn eval_loss_with_scratch(
+        &self,
+        scores: &[f64],
+        data: &TrainingTargets<'_>,
+        determinism: &DeterminismConfig,
+        scratch: &mut LambdaRankScratch,
+        pool: &ThreadPool,
+    ) -> Result<f64> {
+        let groups = require_groups(data, "XeNdcg")?;
+        eval_ndcg_loss_with_scratch(
+            scores,
+            data.targets,
+            data.weights,
+            groups,
+            self.ndcg_truncation,
+            determinism,
+            scratch,
+            pool,
+        )
+    }
+}
+
+impl Objective for XeNdcgObjective {
+    #[inline]
+    fn name(&self) -> &'static str {
+        "xendcg"
+    }
+
+    #[inline]
+    fn default_metric_name(&self) -> &'static str {
+        "ndcg"
+    }
+
+    #[inline]
+    fn post_transform(&self) -> PostTransform {
+        PostTransform::Identity
+    }
+
+    fn validate_targets(&self, data: &TrainingTargets<'_>, n_rows: usize) -> Result<()> {
+        ObjectiveSpec::XeNdcg {
+            ndcg_truncation: self.ndcg_truncation,
+        }
+        .validate()?;
+        let groups = require_groups(data, "XeNdcg")?;
+        let _max_group_len =
+            validate_lambdarank_targets_and_groups_slice(data.targets, groups, n_rows)?;
+        if let Some(weights) = data.weights {
+            validate_lambdarank_query_weights_slice(weights, groups, n_rows)?;
+        }
+        Ok(())
+    }
+
+    fn init_scores(
+        &self,
+        data: &TrainingTargets<'_>,
+        determinism: &DeterminismConfig,
+        _pool: &ThreadPool,
+    ) -> Result<Vec<f64>> {
+        determinism.validate()?;
+        self.validate_targets(data, data.targets.len())?;
+        Ok(vec![0.0])
+    }
+
+    fn compute_gradients(
+        &self,
+        scores: &[f64],
+        data: &TrainingTargets<'_>,
+        output_idx: usize,
+        out_gh: &mut [GradHess],
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        check_scalar_output_idx(output_idx, "XeNdcgObjective::compute_gradients")?;
+        let groups = require_groups(data, "XeNdcg")?;
+        compute_xendcg_gradients(
+            scores,
+            data.targets,
+            data.weights,
+            groups,
+            0,
+            0,
+            out_gh,
+            pool,
+        )
+    }
+
+    fn compute_gradients_f64(
+        &self,
+        scores: &[f64],
+        data: &TrainingTargets<'_>,
+        output_idx: usize,
+        out_gh: &mut [GradHessF64],
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        check_scalar_output_idx(output_idx, "XeNdcgObjective::compute_gradients_f64")?;
+        let groups = require_groups(data, "XeNdcg")?;
+        compute_xendcg_gradients(
+            scores,
+            data.targets,
+            data.weights,
+            groups,
+            0,
+            0,
+            out_gh,
+            pool,
+        )
+    }
+
+    fn eval_loss(
+        &self,
+        scores: &[f64],
+        data: &TrainingTargets<'_>,
+        determinism: &DeterminismConfig,
+        pool: &ThreadPool,
+    ) -> Result<f64> {
+        let groups = require_groups(data, "XeNdcg")?;
+        eval_ndcg_loss(
             scores,
             data.targets,
             data.weights,
@@ -1182,8 +1961,9 @@ impl Objective for LambdaRankObjective {
     }
 }
 
-/// Validates that `spec` is a supported built-in [`ObjectiveSpec`] (`L2`, `L1`, `Huber`,
-/// `Quantile`, `Poisson`, `Tweedie`, `BinaryLogLoss`, `MulticlassSoftmax`, `LambdaRank`).
+/// Validates that `spec` is a supported built-in [`ObjectiveSpec`] (`L2`, `L1`, `Mape`, `Huber`,
+/// `Quantile`, `Poisson`, `Tweedie`, `BinaryLogLoss`, `MulticlassSoftmax`, `MulticlassOva`,
+/// `LambdaRank`, `XeNdcg`).
 pub fn validate_supported_objective(spec: ObjectiveSpec) -> Result<()> {
     spec.validate()
 }
@@ -1194,6 +1974,7 @@ pub fn objective_from_spec(spec: ObjectiveSpec) -> Result<Box<dyn Objective>> {
     match spec {
         ObjectiveSpec::L2 => Ok(Box::new(L2Objective)),
         ObjectiveSpec::L1 => Ok(Box::new(L1Objective)),
+        ObjectiveSpec::Mape => Ok(Box::new(MapeObjective)),
         ObjectiveSpec::Huber { delta } => Ok(Box::new(HuberObjective { delta })),
         ObjectiveSpec::Quantile { alpha } => Ok(Box::new(QuantileObjective { alpha })),
         ObjectiveSpec::Poisson { max_delta_step } => {
@@ -1206,30 +1987,33 @@ pub fn objective_from_spec(spec: ObjectiveSpec) -> Result<Box<dyn Objective>> {
         ObjectiveSpec::MulticlassSoftmax { num_classes } => {
             Ok(Box::new(MulticlassSoftmaxObjective { num_classes }))
         }
+        ObjectiveSpec::MulticlassOva { num_classes } => {
+            Ok(Box::new(MulticlassOvaObjective { num_classes }))
+        }
         ObjectiveSpec::LambdaRank { ndcg_truncation } => {
             Ok(Box::new(LambdaRankObjective { ndcg_truncation }))
         }
-        ObjectiveSpec::Mape
-        | ObjectiveSpec::MulticlassOva { .. }
-        | ObjectiveSpec::XeNdcg { .. } => Err(ArborError::InvalidConfig {
-            field: "objective",
-            reason: "Wave 2B GBDT objective not yet implemented for this ObjectiveSpec".to_string(),
-        }),
+        ObjectiveSpec::XeNdcg { ndcg_truncation } => {
+            Ok(Box::new(XeNdcgObjective { ndcg_truncation }))
+        }
     }
 }
 
-/// Zero-allocation static-dispatch enum over all 9 built-in objectives used inside `GbdtWorkspace`.
+/// Zero-allocation static-dispatch enum over all 12 built-in objectives used inside `GbdtWorkspace`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum BuiltinObjective {
     L2(L2Objective),
     L1(L1Objective),
+    Mape(MapeObjective),
     Huber(HuberObjective),
     Quantile(QuantileObjective),
     Poisson(PoissonObjective),
     Tweedie(TweedieObjective),
     BinaryLogLoss(BinaryLogLossObjective),
     MulticlassSoftmax(MulticlassSoftmaxObjective),
+    MulticlassOva(MulticlassOvaObjective),
     LambdaRank(LambdaRankObjective),
+    XeNdcg(XeNdcgObjective),
 }
 
 impl BuiltinObjective {
@@ -1239,6 +2023,7 @@ impl BuiltinObjective {
         match spec {
             ObjectiveSpec::L2 => Ok(Self::L2(L2Objective)),
             ObjectiveSpec::L1 => Ok(Self::L1(L1Objective)),
+            ObjectiveSpec::Mape => Ok(Self::Mape(MapeObjective)),
             ObjectiveSpec::Huber { delta } => Ok(Self::Huber(HuberObjective { delta })),
             ObjectiveSpec::Quantile { alpha } => Ok(Self::Quantile(QuantileObjective { alpha })),
             ObjectiveSpec::Poisson { max_delta_step } => {
@@ -1253,16 +2038,15 @@ impl BuiltinObjective {
                     num_classes,
                 }))
             }
+            ObjectiveSpec::MulticlassOva { num_classes } => {
+                Ok(Self::MulticlassOva(MulticlassOvaObjective { num_classes }))
+            }
             ObjectiveSpec::LambdaRank { ndcg_truncation } => {
                 Ok(Self::LambdaRank(LambdaRankObjective { ndcg_truncation }))
             }
-            ObjectiveSpec::Mape
-            | ObjectiveSpec::MulticlassOva { .. }
-            | ObjectiveSpec::XeNdcg { .. } => Err(ArborError::InvalidConfig {
-                field: "objective",
-                reason: "Wave 2B GBDT objective not yet implemented for this ObjectiveSpec"
-                    .to_string(),
-            }),
+            ObjectiveSpec::XeNdcg { ndcg_truncation } => {
+                Ok(Self::XeNdcg(XeNdcgObjective { ndcg_truncation }))
+            }
         }
     }
 
@@ -1271,21 +2055,26 @@ impl BuiltinObjective {
         match self {
             Self::L2(_) => "l2_mse",
             Self::L1(_) => "l1",
+            Self::Mape(_) => "mape",
             Self::Huber(_) => "huber",
             Self::Quantile(_) => "quantile",
             Self::Poisson(_) => "poisson",
             Self::Tweedie(_) => "tweedie",
             Self::BinaryLogLoss(_) => "binary_logloss",
             Self::MulticlassSoftmax(_) => "multi_logloss",
-            Self::LambdaRank(_) => "ndcg",
+            Self::MulticlassOva(_) => "multiclass_ova",
+            Self::LambdaRank(_) | Self::XeNdcg(_) => "ndcg",
         }
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn compute_all_gradients_with_scratch(
         self,
         scores: &[f64],
         data: &TrainingTargets<'_>,
+        seed: u64,
+        iter_idx: u64,
         out_gh: &mut [GradHess],
         lambdarank_scratch: Option<&mut LambdaRankScratch>,
         pool: &ThreadPool,
@@ -1297,7 +2086,66 @@ impl BuiltinObjective {
                 }
                 None => obj.compute_gradients(scores, data, 0, out_gh, pool),
             },
+            Self::XeNdcg(obj) => match lambdarank_scratch {
+                Some(scratch) => obj.compute_gradients_with_scratch(
+                    scores, data, seed, iter_idx, out_gh, scratch, pool,
+                ),
+                None => {
+                    let groups = require_groups(data, "XeNdcg")?;
+                    compute_xendcg_gradients(
+                        scores,
+                        data.targets,
+                        data.weights,
+                        groups,
+                        seed,
+                        iter_idx,
+                        out_gh,
+                        pool,
+                    )
+                }
+            },
             _ => self.compute_all_gradients(scores, data, out_gh, pool),
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compute_all_gradients_with_scratch_f64(
+        self,
+        scores: &[f64],
+        data: &TrainingTargets<'_>,
+        seed: u64,
+        iter_idx: u64,
+        out_gh: &mut [GradHessF64],
+        lambdarank_scratch: Option<&mut LambdaRankScratch>,
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        match self {
+            Self::LambdaRank(obj) => match lambdarank_scratch {
+                Some(scratch) => {
+                    obj.compute_gradients_with_scratch_f64(scores, data, out_gh, scratch, pool)
+                }
+                None => obj.compute_gradients_f64(scores, data, 0, out_gh, pool),
+            },
+            Self::XeNdcg(obj) => match lambdarank_scratch {
+                Some(scratch) => obj.compute_gradients_with_scratch_f64(
+                    scores, data, seed, iter_idx, out_gh, scratch, pool,
+                ),
+                None => {
+                    let groups = require_groups(data, "XeNdcg")?;
+                    compute_xendcg_gradients(
+                        scores,
+                        data.targets,
+                        data.weights,
+                        groups,
+                        seed,
+                        iter_idx,
+                        out_gh,
+                        pool,
+                    )
+                }
+            },
+            _ => self.compute_all_gradients_f64(scores, data, out_gh, pool),
         }
     }
 
@@ -1317,6 +2165,12 @@ impl BuiltinObjective {
                 }
                 None => obj.eval_loss(scores, data, determinism, pool),
             },
+            Self::XeNdcg(obj) => match lambdarank_scratch {
+                Some(scratch) => {
+                    obj.eval_loss_with_scratch(scores, data, determinism, scratch, pool)
+                }
+                None => obj.eval_loss(scores, data, determinism, pool),
+            },
             _ => Objective::eval_loss(&self, scores, data, determinism, pool),
         }
     }
@@ -1328,13 +2182,16 @@ impl Objective for BuiltinObjective {
         match self {
             Self::L2(o) => o.name(),
             Self::L1(o) => o.name(),
+            Self::Mape(o) => o.name(),
             Self::Huber(o) => o.name(),
             Self::Quantile(o) => o.name(),
             Self::Poisson(o) => o.name(),
             Self::Tweedie(o) => o.name(),
             Self::BinaryLogLoss(o) => o.name(),
             Self::MulticlassSoftmax(o) => o.name(),
+            Self::MulticlassOva(o) => o.name(),
             Self::LambdaRank(o) => o.name(),
+            Self::XeNdcg(o) => o.name(),
         }
     }
 
@@ -1348,13 +2205,16 @@ impl Objective for BuiltinObjective {
         match self {
             Self::L2(o) => o.num_outputs(),
             Self::L1(o) => o.num_outputs(),
+            Self::Mape(o) => o.num_outputs(),
             Self::Huber(o) => o.num_outputs(),
             Self::Quantile(o) => o.num_outputs(),
             Self::Poisson(o) => o.num_outputs(),
             Self::Tweedie(o) => o.num_outputs(),
             Self::BinaryLogLoss(o) => o.num_outputs(),
             Self::MulticlassSoftmax(o) => o.num_outputs(),
+            Self::MulticlassOva(o) => o.num_outputs(),
             Self::LambdaRank(o) => o.num_outputs(),
+            Self::XeNdcg(o) => o.num_outputs(),
         }
     }
 
@@ -1363,13 +2223,16 @@ impl Objective for BuiltinObjective {
         match self {
             Self::L2(o) => o.post_transform(),
             Self::L1(o) => o.post_transform(),
+            Self::Mape(o) => o.post_transform(),
             Self::Huber(o) => o.post_transform(),
             Self::Quantile(o) => o.post_transform(),
             Self::Poisson(o) => o.post_transform(),
             Self::Tweedie(o) => o.post_transform(),
             Self::BinaryLogLoss(o) => o.post_transform(),
             Self::MulticlassSoftmax(o) => o.post_transform(),
+            Self::MulticlassOva(o) => o.post_transform(),
             Self::LambdaRank(o) => o.post_transform(),
+            Self::XeNdcg(o) => o.post_transform(),
         }
     }
 
@@ -1386,13 +2249,16 @@ impl Objective for BuiltinObjective {
         match self {
             Self::L2(o) => o.validate_targets(data, n_rows),
             Self::L1(o) => o.validate_targets(data, n_rows),
+            Self::Mape(o) => o.validate_targets(data, n_rows),
             Self::Huber(o) => o.validate_targets(data, n_rows),
             Self::Quantile(o) => o.validate_targets(data, n_rows),
             Self::Poisson(o) => o.validate_targets(data, n_rows),
             Self::Tweedie(o) => o.validate_targets(data, n_rows),
             Self::BinaryLogLoss(o) => o.validate_targets(data, n_rows),
             Self::MulticlassSoftmax(o) => o.validate_targets(data, n_rows),
+            Self::MulticlassOva(o) => o.validate_targets(data, n_rows),
             Self::LambdaRank(o) => o.validate_targets(data, n_rows),
+            Self::XeNdcg(o) => o.validate_targets(data, n_rows),
         }
     }
 
@@ -1406,13 +2272,16 @@ impl Objective for BuiltinObjective {
         match self {
             Self::L2(o) => o.init_scores(data, determinism, pool),
             Self::L1(o) => o.init_scores(data, determinism, pool),
+            Self::Mape(o) => o.init_scores(data, determinism, pool),
             Self::Huber(o) => o.init_scores(data, determinism, pool),
             Self::Quantile(o) => o.init_scores(data, determinism, pool),
             Self::Poisson(o) => o.init_scores(data, determinism, pool),
             Self::Tweedie(o) => o.init_scores(data, determinism, pool),
             Self::BinaryLogLoss(o) => o.init_scores(data, determinism, pool),
             Self::MulticlassSoftmax(o) => o.init_scores(data, determinism, pool),
+            Self::MulticlassOva(o) => o.init_scores(data, determinism, pool),
             Self::LambdaRank(o) => o.init_scores(data, determinism, pool),
+            Self::XeNdcg(o) => o.init_scores(data, determinism, pool),
         }
     }
 
@@ -1428,6 +2297,7 @@ impl Objective for BuiltinObjective {
         match self {
             Self::L2(o) => o.compute_gradients(scores, data, output_idx, out_gh, pool),
             Self::L1(o) => o.compute_gradients(scores, data, output_idx, out_gh, pool),
+            Self::Mape(o) => o.compute_gradients(scores, data, output_idx, out_gh, pool),
             Self::Huber(o) => o.compute_gradients(scores, data, output_idx, out_gh, pool),
             Self::Quantile(o) => o.compute_gradients(scores, data, output_idx, out_gh, pool),
             Self::Poisson(o) => o.compute_gradients(scores, data, output_idx, out_gh, pool),
@@ -1436,7 +2306,9 @@ impl Objective for BuiltinObjective {
             Self::MulticlassSoftmax(o) => {
                 o.compute_gradients(scores, data, output_idx, out_gh, pool)
             }
+            Self::MulticlassOva(o) => o.compute_gradients(scores, data, output_idx, out_gh, pool),
             Self::LambdaRank(o) => o.compute_gradients(scores, data, output_idx, out_gh, pool),
+            Self::XeNdcg(o) => o.compute_gradients(scores, data, output_idx, out_gh, pool),
         }
     }
 
@@ -1450,7 +2322,54 @@ impl Objective for BuiltinObjective {
     ) -> Result<()> {
         match self {
             Self::MulticlassSoftmax(o) => o.compute_all_gradients(scores, data, out_gh, pool),
+            Self::MulticlassOva(o) => o.compute_all_gradients(scores, data, out_gh, pool),
             _ => self.compute_gradients(scores, data, 0, out_gh, pool),
+        }
+    }
+
+    #[inline]
+    fn compute_gradients_f64(
+        &self,
+        scores: &[f64],
+        data: &TrainingTargets<'_>,
+        output_idx: usize,
+        out_gh: &mut [GradHessF64],
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        match self {
+            Self::L2(o) => o.compute_gradients_f64(scores, data, output_idx, out_gh, pool),
+            Self::L1(o) => o.compute_gradients_f64(scores, data, output_idx, out_gh, pool),
+            Self::Mape(o) => o.compute_gradients_f64(scores, data, output_idx, out_gh, pool),
+            Self::Huber(o) => o.compute_gradients_f64(scores, data, output_idx, out_gh, pool),
+            Self::Quantile(o) => o.compute_gradients_f64(scores, data, output_idx, out_gh, pool),
+            Self::Poisson(o) => o.compute_gradients_f64(scores, data, output_idx, out_gh, pool),
+            Self::Tweedie(o) => o.compute_gradients_f64(scores, data, output_idx, out_gh, pool),
+            Self::BinaryLogLoss(o) => {
+                o.compute_gradients_f64(scores, data, output_idx, out_gh, pool)
+            }
+            Self::MulticlassSoftmax(o) => {
+                o.compute_gradients_f64(scores, data, output_idx, out_gh, pool)
+            }
+            Self::MulticlassOva(o) => {
+                o.compute_gradients_f64(scores, data, output_idx, out_gh, pool)
+            }
+            Self::LambdaRank(o) => o.compute_gradients_f64(scores, data, output_idx, out_gh, pool),
+            Self::XeNdcg(o) => o.compute_gradients_f64(scores, data, output_idx, out_gh, pool),
+        }
+    }
+
+    #[inline]
+    fn compute_all_gradients_f64(
+        &self,
+        scores: &[f64],
+        data: &TrainingTargets<'_>,
+        out_gh: &mut [GradHessF64],
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        match self {
+            Self::MulticlassSoftmax(o) => o.compute_all_gradients_f64(scores, data, out_gh, pool),
+            Self::MulticlassOva(o) => o.compute_all_gradients_f64(scores, data, out_gh, pool),
+            _ => self.compute_gradients_f64(scores, data, 0, out_gh, pool),
         }
     }
 
@@ -1465,19 +2384,22 @@ impl Objective for BuiltinObjective {
         match self {
             Self::L2(o) => o.eval_loss(scores, data, determinism, pool),
             Self::L1(o) => o.eval_loss(scores, data, determinism, pool),
+            Self::Mape(o) => o.eval_loss(scores, data, determinism, pool),
             Self::Huber(o) => o.eval_loss(scores, data, determinism, pool),
             Self::Quantile(o) => o.eval_loss(scores, data, determinism, pool),
             Self::Poisson(o) => o.eval_loss(scores, data, determinism, pool),
             Self::Tweedie(o) => o.eval_loss(scores, data, determinism, pool),
             Self::BinaryLogLoss(o) => o.eval_loss(scores, data, determinism, pool),
             Self::MulticlassSoftmax(o) => o.eval_loss(scores, data, determinism, pool),
+            Self::MulticlassOva(o) => o.eval_loss(scores, data, determinism, pool),
             Self::LambdaRank(o) => o.eval_loss(scores, data, determinism, pool),
+            Self::XeNdcg(o) => o.eval_loss(scores, data, determinism, pool),
         }
     }
 
     #[inline]
     fn renews_in_residual_units(&self) -> bool {
-        matches!(self, Self::L1(_) | Self::Quantile(_))
+        matches!(self, Self::L1(_) | Self::Mape(_) | Self::Quantile(_))
     }
 
     #[inline]
@@ -1489,6 +2411,7 @@ impl Objective for BuiltinObjective {
     ) -> Result<f64> {
         match self {
             Self::L1(o) => o.renew_leaf_value(current_leaf_value, ctx, scratch),
+            Self::Mape(o) => o.renew_leaf_value(current_leaf_value, ctx, scratch),
             Self::Quantile(o) => o.renew_leaf_value(current_leaf_value, ctx, scratch),
             _ => Ok(current_leaf_value),
         }
@@ -1500,7 +2423,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_nine_objectives_instantiate_and_validate_cleanly() {
+    fn all_twelve_objectives_instantiate_and_validate_cleanly() {
         let specs = [
             (
                 ObjectiveSpec::L2,
@@ -1514,6 +2437,14 @@ mod tests {
                 ObjectiveSpec::L1,
                 "l1",
                 "l1",
+                1,
+                PostTransform::Identity,
+                true,
+            ),
+            (
+                ObjectiveSpec::Mape,
+                "mape",
+                "mape",
                 1,
                 PostTransform::Identity,
                 true,
@@ -1571,10 +2502,28 @@ mod tests {
                 false,
             ),
             (
+                ObjectiveSpec::MulticlassOva { num_classes: 4 },
+                "multiclass_ova",
+                "multiclass_ova",
+                4,
+                PostTransform::Sigmoid,
+                false,
+            ),
+            (
                 ObjectiveSpec::LambdaRank {
                     ndcg_truncation: 10,
                 },
                 "lambdarank",
+                "ndcg",
+                1,
+                PostTransform::Identity,
+                false,
+            ),
+            (
+                ObjectiveSpec::XeNdcg {
+                    ndcg_truncation: None,
+                },
+                "xendcg",
                 "ndcg",
                 1,
                 PostTransform::Identity,
@@ -1834,6 +2783,8 @@ mod tests {
         lr.compute_all_gradients_with_scratch(
             &lr_scores,
             &lr_data,
+            0,
+            0,
             &mut gh_scratch,
             Some(&mut scratch),
             &pool,

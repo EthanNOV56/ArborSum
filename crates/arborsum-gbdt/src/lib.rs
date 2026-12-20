@@ -4,24 +4,26 @@
 //! algorithm crate built strictly atop `arborsum-core`:
 //!
 //! - [`objective`]: Extensible [`Objective`] trait, [`TrainingTargets`], [`LeafRenewalContext`],
-//!   and all 9 built-in objectives (`L2`, `L1`, `Huber`, `Quantile`, `Poisson`, `Tweedie`,
-//!   `BinaryLogLoss`, `MulticlassSoftmax`, `LambdaRank`).
+//!   and all 12 built-in objectives (`L2`, `L1`, `Mape`, `Huber`, `Quantile`, `Poisson`,
+//!   `Tweedie`, `BinaryLogLoss`, `MulticlassSoftmax`, `MulticlassOva`, `LambdaRank`, `XeNdcg`).
 //! - [`split`]: Exact `-2 * obj(w)` gain evaluation, L1/L2/`max_delta_step`/`path_smooth`
 //!   regularization, single-pass missing-value routing, `{all finite} vs {NaN}` isolation,
 //!   exact Fisher `O(K log K)` optimal categorical partitioning with complement-aware raw-category
 //!   bitset encoding, monotone bound propagation, packed-`u64` whole-path interaction constraints,
 //!   exact integer `u32` bin counts, and strict total-order tie-breaking.
 //! - [`builder`]: Zero-allocation [`GbdtWorkspace`] implementing unified leaf-wise & depth-wise
-//!   tree growth, multi-output softmax workspaces, `O(N)` GOSS sampling, `L1`/`Quantile` leaf
+//!   tree growth, `Gbdt`/`Rf`/`Dart` boosting modes, `GradHessPrecision::{F32, F64}`,
+//!   multi-output softmax/one-vs-all workspaces, `O(N)` GOSS sampling, `L1`/`Mape`/`Quantile` leaf
 //!   renewal, `sub_depth < 8` cancellation-guarded histogram subtraction, Knuth Algorithm S
-//!   row/feature subsampling, quantized OOB & incremental validation score updates, and `0`-ULP
-//!   `1T == NT` / `ForceColWise == ForceRowWise == Auto` determinism.
+//!   row/feature subsampling, quantized OOB & incremental validation score updates, pre-flight
+//!   [`estimate_training_memory`] / [`estimate_training_bytes`], and `0`-ULP `1T == NT` /
+//!   `ForceColWise == ForceRowWise == Auto` determinism.
 //! - [`model`]: User-facing [`GbdtBooster`], [`FitOptions`], [`EvalSet`], [`EvalFeatures`],
-//!   and [`GbdtModel`] fit/predict/early-stopping APIs.
-//! - [`io`]: Zero-dependency `.arbor` v1 binary, strict RFC-8259 JSON, and LightGBM/XGBoost
+//!   and [`GbdtModel`] fit/predict/sequential-predict/early-stopping APIs.
+//! - [`io`]: Zero-dependency `.arbor` binary, strict RFC-8259 JSON, and LightGBM/XGBoost
 //!   export codecs for [`GbdtModel`].
-//! - [`metrics`]: Extensible [`Metric`] trait, 10 built-in deterministic metrics,
-//!   [`EarlyStoppingTracker`], and weighted regression/classification evaluation helpers.
+//! - [`metrics`]: Extensible [`Metric`] trait, 13 built-in deterministic metrics,
+//!   [`EarlyStoppingTracker`] (with optional `rtol`), and weighted `f32`/`f64` evaluation helpers.
 //!
 //! # Examples
 //!
@@ -124,21 +126,26 @@ pub mod objective;
 pub mod split;
 
 pub use arborsum_core::{
-    ArborError, BoostingConfig, FeatureKind, FlatTree, GossConfig, ObjectiveSpec, PostTransform,
-    Result, TreeEnsemble, TreeGrowthConfig, TreeGrowthPolicy,
+    ArborError, BoostingConfig, BoostingType, DartConfig, FeatureKind, FlatTree, FloatSlice,
+    GossConfig, GradHess, GradHessF64, GradHessPrecision, ObjectiveSpec, PostTransform, Result,
+    TargetSlice, TreeEnsemble, TreeGrowthConfig, TreeGrowthPolicy, WeightSlice,
 };
-pub use builder::{CompiledTreeBuffer, GbdtWorkspace};
+pub use builder::{
+    CompiledTreeBuffer, GbdtWorkspace, TrainingMemoryEstimate, estimate_quantized_training_memory,
+    estimate_training_bytes, estimate_training_memory,
+};
 pub use io::{GBDT_MODEL_JSON_FORMAT, GBDT_MODEL_JSON_VERSION, GBDT_SECTION_VERSION};
 pub use metrics::{
     BinaryAuc, BinaryLogLoss, BuiltinMetric, EarlyStopAction, EarlyStoppingTracker, EvalTargets,
-    HuberLoss, Mae, Metric, MulticlassLogLoss, NdcgAtK, PoissonDeviance, QuantileLoss, Rmse,
-    TrainingMetric, TweedieDeviance,
+    HuberLoss, Mae, Mape, Metric, MulticlassError, MulticlassLogLoss, MulticlassOvaLogLoss,
+    NdcgAtK, PoissonDeviance, QuantileLoss, Rmse, TrainingMetric, TweedieDeviance,
 };
 pub use model::{EvalFeatures, EvalSet, FitOptions, GbdtBooster, GbdtModel};
 pub use objective::{
     BinaryLogLossObjective, HuberObjective, L1Objective, L2Objective, LambdaRankObjective,
-    LeafRenewalContext, MulticlassSoftmaxObjective, Objective, PoissonObjective, QuantileObjective,
-    TrainingTargets, TweedieObjective, objective_from_spec, validate_supported_objective,
+    LeafRenewalContext, MapeObjective, MulticlassOvaObjective, MulticlassSoftmaxObjective,
+    Objective, PoissonObjective, QuantileObjective, TrainingTargets, TweedieObjective,
+    XeNdcgObjective, objective_from_spec, validate_supported_objective,
 };
 pub use split::{
     CandidateSplit, CatBinEntry, CategoricalSplitParams, DEFAULT_MAX_CAT_THRESHOLD,

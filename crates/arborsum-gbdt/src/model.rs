@@ -9,17 +9,19 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use arborsum_core::binning::{BinLookup, BinMapper, BinMappers};
-use arborsum_core::config::BoostingConfig;
+use arborsum_core::config::{BoostingConfig, BoostingType};
 use arborsum_core::dataset::{
-    QuantizedDataset, RowBlockView, RowMajorView, check_slice_shape, validate_finite_slice_f64,
+    ColMajorView, CsrView, QuantizedDataset, RowBlockView, RowMajorView, check_slice_shape,
+    validate_finite_slice_f64,
 };
 use arborsum_core::error::{ArborError, Result};
 use arborsum_core::parallel::{CacheLineAligned, ThreadPool};
 use arborsum_core::tree::TreeEnsemble;
-use arborsum_core::types::FeatureKind;
+use arborsum_core::types::{FeatureKind, FloatSlice};
 
 use crate::builder::{
-    EVAL_UNSEEN_MISSING_BIN, GbdtWorkspace, ObjectiveDispatch, validate_dataset_and_mappers,
+    EVAL_UNSEEN_MISSING_BIN, GbdtWorkspace, ObjectiveDispatch, TrainingMemoryEstimate,
+    estimate_training_bytes, estimate_training_memory, validate_dataset_and_mappers,
     validate_feature_kinds,
 };
 use crate::metrics::{
@@ -75,10 +77,10 @@ impl EvalFeatures<'_> {
 pub struct EvalSet<'a> {
     /// Validation feature matrix (raw block or pre-quantized dataset).
     pub features: EvalFeatures<'a>,
-    /// Validation target values of length `n_val_rows`.
-    pub targets: &'a [f32],
-    /// Optional non-negative finite validation sample weights of length `n_val_rows`.
-    pub sample_weight: Option<&'a [f32]>,
+    /// Validation target values (`f32` or `f64`) of length `n_val_rows`.
+    pub targets: FloatSlice<'a>,
+    /// Optional non-negative finite validation sample weights (`f32` or `f64`) of length `n_val_rows`.
+    pub sample_weight: Option<FloatSlice<'a>>,
     /// Optional finite validation initial raw margins of length `n_val_rows * num_outputs`.
     pub init_score: Option<&'a [f64]>,
     /// Optional validation ranking query groups (required for ranking metrics like `NdcgAtK`).
@@ -89,9 +91,21 @@ pub struct EvalSet<'a> {
 }
 
 impl<'a> EvalSet<'a> {
-    /// Constructs an [`EvalSet`] from any zero-copy [`RowBlockView`] and target slice.
+    /// Constructs an [`EvalSet`] from any zero-copy [`RowBlockView`] and `f32` target slice.
     #[inline]
     pub const fn from_block(features: RowBlockView<'a>, targets: &'a [f32]) -> Self {
+        Self::from_block_targets(features, FloatSlice::F32(targets))
+    }
+
+    /// Constructs an [`EvalSet`] from any zero-copy [`RowBlockView`] and `f64` target slice.
+    #[inline]
+    pub const fn from_block_f64(features: RowBlockView<'a>, targets: &'a [f64]) -> Self {
+        Self::from_block_targets(features, FloatSlice::F64(targets))
+    }
+
+    /// Constructs an [`EvalSet`] from any zero-copy [`RowBlockView`] and [`FloatSlice`] targets.
+    #[inline]
+    pub const fn from_block_targets(features: RowBlockView<'a>, targets: FloatSlice<'a>) -> Self {
         Self {
             features: EvalFeatures::Block(features),
             targets,
@@ -102,21 +116,37 @@ impl<'a> EvalSet<'a> {
         }
     }
 
-    /// Constructs an [`EvalSet`] from a row-major `f32` matrix view and target slice.
+    /// Constructs an [`EvalSet`] from a row-major `f32` matrix view and `f32` target slice.
     #[inline]
     pub const fn from_row_major_f32(features: RowMajorView<'a, f32>, targets: &'a [f32]) -> Self {
         Self::from_block(RowBlockView::RowMajorF32(features), targets)
     }
 
-    /// Constructs an [`EvalSet`] from a row-major `f64` matrix view and target slice.
+    /// Constructs an [`EvalSet`] from a row-major `f64` matrix view and `f64` target slice.
     #[inline]
-    pub const fn from_row_major_f64(features: RowMajorView<'a, f64>, targets: &'a [f32]) -> Self {
-        Self::from_block(RowBlockView::RowMajorF64(features), targets)
+    pub const fn from_row_major_f64(features: RowMajorView<'a, f64>, targets: &'a [f64]) -> Self {
+        Self::from_block_f64(RowBlockView::RowMajorF64(features), targets)
     }
 
-    /// Constructs an [`EvalSet`] directly from a pre-quantized [`QuantizedDataset`].
+    /// Constructs an [`EvalSet`] directly from a pre-quantized [`QuantizedDataset`] and `f32` targets.
     #[inline]
     pub const fn from_quantized(dataset: &'a QuantizedDataset, targets: &'a [f32]) -> Self {
+        Self::from_quantized_targets(dataset, FloatSlice::F32(targets))
+    }
+
+    /// Constructs an [`EvalSet`] directly from a pre-quantized [`QuantizedDataset`] and `f64` targets.
+    #[inline]
+    pub const fn from_quantized_f64(dataset: &'a QuantizedDataset, targets: &'a [f64]) -> Self {
+        Self::from_quantized_targets(dataset, FloatSlice::F64(targets))
+    }
+
+    /// Constructs an [`EvalSet`] directly from a pre-quantized [`QuantizedDataset`] and
+    /// [`FloatSlice`] targets.
+    #[inline]
+    pub const fn from_quantized_targets(
+        dataset: &'a QuantizedDataset,
+        targets: FloatSlice<'a>,
+    ) -> Self {
         Self {
             features: EvalFeatures::Quantized(dataset),
             targets,
@@ -127,9 +157,23 @@ impl<'a> EvalSet<'a> {
         }
     }
 
-    /// Attaches validation sample weights of length `n_val_rows`.
+    /// Attaches `f32` validation sample weights of length `n_val_rows`.
     #[inline]
     pub const fn with_sample_weight(mut self, sample_weight: &'a [f32]) -> Self {
+        self.sample_weight = Some(FloatSlice::F32(sample_weight));
+        self
+    }
+
+    /// Attaches `f64` validation sample weights of length `n_val_rows`.
+    #[inline]
+    pub const fn with_sample_weight_f64(mut self, sample_weight: &'a [f64]) -> Self {
+        self.sample_weight = Some(FloatSlice::F64(sample_weight));
+        self
+    }
+
+    /// Attaches validation sample weights from a [`FloatSlice`] of length `n_val_rows`.
+    #[inline]
+    pub const fn with_sample_weight_slice(mut self, sample_weight: FloatSlice<'a>) -> Self {
         self.sample_weight = Some(sample_weight);
         self
     }
@@ -159,8 +203,8 @@ impl<'a> EvalSet<'a> {
 /// Optional training modifiers passed to [`GbdtBooster`] `*_with_options` and `*_with_pool` APIs.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FitOptions<'a> {
-    /// Optional non-negative finite per-sample weights of length `n_rows`.
-    pub sample_weight: Option<&'a [f32]>,
+    /// Optional non-negative finite per-sample weights (`f32` or `f64`) of length `n_rows`.
+    pub sample_weight: Option<FloatSlice<'a>>,
     /// Optional finite initial raw margins of length `n_rows * num_outputs` (row-major).
     ///
     /// When supplied, boosting starts from `init_score` and the resulting [`TreeEnsemble`]
@@ -169,17 +213,22 @@ pub struct FitOptions<'a> {
     /// Optional per-column feature domains of length `n_cols` (defaults to all
     /// [`FeatureKind::Numerical`]; supports both numerical and [`FeatureKind::Categorical`]).
     pub feature_kinds: Option<&'a [FeatureKind]>,
-    /// Optional ranking query group sizes (required by `LambdaRank`; rejected by non-ranking
-    /// objectives).
+    /// Optional ranking query group sizes (required by `LambdaRank` and `XeNdcg`; rejected by
+    /// non-ranking objectives).
     pub groups: Option<&'a [u32]>,
     /// Optional validation set for incremental per-iteration scoring and early stopping.
     pub eval_set: Option<EvalSet<'a>>,
     /// Optional user-defined custom [`Objective`] overriding `BoostingConfig::objective`.
     pub custom_objective: Option<&'a dyn Objective>,
+    /// Relative improvement tolerance (`>= 0.0`, finite, default `0.0`) used by validation
+    /// [`EarlyStoppingTracker`]: minimization requires `score < best - rtol * |best|`,
+    /// maximization requires `score > best + rtol * |best|`.
+    pub early_stopping_rtol: f64,
 }
 
 impl<'a> FitOptions<'a> {
-    /// Constructs default empty options (unweighted, auto-initialized, all-numerical, ungrouped).
+    /// Constructs default empty options (unweighted, auto-initialized, all-numerical, ungrouped,
+    /// `early_stopping_rtol = 0.0`).
     #[inline]
     pub const fn new() -> Self {
         Self {
@@ -189,12 +238,27 @@ impl<'a> FitOptions<'a> {
             groups: None,
             eval_set: None,
             custom_objective: None,
+            early_stopping_rtol: 0.0,
         }
     }
 
-    /// Attaches per-sample training weights of length `n_rows`.
+    /// Attaches `f32` per-sample training weights of length `n_rows`.
     #[inline]
     pub const fn with_sample_weight(mut self, sample_weight: &'a [f32]) -> Self {
+        self.sample_weight = Some(FloatSlice::F32(sample_weight));
+        self
+    }
+
+    /// Attaches `f64` per-sample training weights of length `n_rows`.
+    #[inline]
+    pub const fn with_sample_weight_f64(mut self, sample_weight: &'a [f64]) -> Self {
+        self.sample_weight = Some(FloatSlice::F64(sample_weight));
+        self
+    }
+
+    /// Attaches per-sample training weights from a [`FloatSlice`] of length `n_rows`.
+    #[inline]
+    pub const fn with_sample_weight_slice(mut self, sample_weight: FloatSlice<'a>) -> Self {
         self.sample_weight = Some(sample_weight);
         self
     }
@@ -213,7 +277,7 @@ impl<'a> FitOptions<'a> {
         self
     }
 
-    /// Attaches ranking query group sizes (required by `LambdaRank`).
+    /// Attaches ranking query group sizes (required by `LambdaRank` and `XeNdcg`).
     #[inline]
     pub const fn with_groups(mut self, groups: &'a [u32]) -> Self {
         self.groups = Some(groups);
@@ -233,12 +297,21 @@ impl<'a> FitOptions<'a> {
         self.custom_objective = Some(objective);
         self
     }
+
+    /// Sets the relative improvement tolerance (`>= 0.0`, finite) for validation early stopping.
+    #[inline]
+    pub const fn with_early_stopping_rtol(mut self, rtol: f64) -> Self {
+        self.early_stopping_rtol = rtol;
+        self
+    }
 }
 
-/// Validated GBDT training driver supporting all 9 built-in objectives (`L2`, `L1`, `Huber`,
-/// `Quantile`, `Poisson`, `Tweedie`, `BinaryLogLoss`, `MulticlassSoftmax`, `LambdaRank`), custom
-/// `&dyn Objective`, Fisher optimal categorical splits, GOSS, monotone & interaction constraints,
-/// and incremental `EvalSet` early stopping.
+/// Validated GBDT training driver supporting all 12 built-in objectives (`L2`, `L1`, `Mape`,
+/// `Huber`, `Quantile`, `Poisson`, `Tweedie`, `BinaryLogLoss`, `MulticlassSoftmax`,
+/// `MulticlassOva`, `LambdaRank`, `XeNdcg`), `Gbdt`/`Rf`/`Dart` boosting modes, native `f64`
+/// targets/weights & `GradHessPrecision::{F32, F64}`, custom `&dyn Objective`, Fisher optimal
+/// categorical splits, GOSS, monotone & interaction constraints, and incremental `EvalSet` early
+/// stopping with optional relative tolerance `rtol`.
 #[derive(Clone, Debug)]
 pub struct GbdtBooster {
     config: BoostingConfig,
@@ -259,7 +332,32 @@ impl GbdtBooster {
         &self.config
     }
 
-    /// Fits a [`GbdtModel`] directly from a validated row-major `f32` matrix view.
+    /// Estimates structured pre-flight training memory requirements (in bytes) for
+    /// `(n_rows, n_features)` under this booster's configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `n_rows == 0`, `n_features == 0`, constraints do not match
+    /// `n_features`, or byte arithmetic overflows `usize`.
+    pub fn estimate_training_memory(
+        &self,
+        n_rows: usize,
+        n_features: usize,
+    ) -> Result<TrainingMemoryEstimate> {
+        estimate_training_memory(n_rows, n_features, &self.config)
+    }
+
+    /// Estimates total peak training bytes (`quantize + fit`) for `(n_rows, n_features)` under
+    /// this booster's configuration.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from [`Self::estimate_training_memory`].
+    pub fn estimate_training_bytes(&self, n_rows: usize, n_features: usize) -> Result<usize> {
+        estimate_training_bytes(n_rows, n_features, &self.config)
+    }
+
+    /// Fits a [`GbdtModel`] directly from a validated row-major `f32` matrix view and `f32` targets.
     pub fn fit_row_major_f32(
         &self,
         features: RowMajorView<'_, f32>,
@@ -268,8 +366,7 @@ impl GbdtBooster {
         self.fit_block_with_options(RowBlockView::from(features), targets, FitOptions::default())
     }
 
-    /// Fits a [`GbdtModel`] from a row-major `f32` matrix view with optional weights, initial
-    /// scores, or feature kinds.
+    /// Fits a [`GbdtModel`] from a row-major `f32` matrix view and `f32` targets with [`FitOptions`].
     pub fn fit_row_major_f32_with_options(
         &self,
         features: RowMajorView<'_, f32>,
@@ -279,33 +376,35 @@ impl GbdtBooster {
         self.fit_block_with_options(RowBlockView::from(features), targets, options)
     }
 
-    /// Fits a [`GbdtModel`] directly from a validated row-major `f64` matrix view.
+    /// Fits a [`GbdtModel`] directly from a validated row-major `f64` matrix view and `f64` targets.
     pub fn fit_row_major_f64(
         &self,
         features: RowMajorView<'_, f64>,
-        targets: &[f32],
+        targets: &[f64],
     ) -> Result<GbdtModel> {
-        self.fit_block_with_options(RowBlockView::from(features), targets, FitOptions::default())
+        self.fit_block_f64_with_options(
+            RowBlockView::from(features),
+            targets,
+            FitOptions::default(),
+        )
     }
 
-    /// Fits a [`GbdtModel`] from a row-major `f64` matrix view with optional weights, initial
-    /// scores, or feature kinds.
+    /// Fits a [`GbdtModel`] from a row-major `f64` matrix view and `f64` targets with [`FitOptions`].
     pub fn fit_row_major_f64_with_options(
         &self,
         features: RowMajorView<'_, f64>,
-        targets: &[f32],
+        targets: &[f64],
         options: FitOptions<'_>,
     ) -> Result<GbdtModel> {
-        self.fit_block_with_options(RowBlockView::from(features), targets, options)
+        self.fit_block_f64_with_options(RowBlockView::from(features), targets, options)
     }
 
-    /// Fits a [`GbdtModel`] from any zero-copy [`RowBlockView`] (`RowMajor`, `ColMajor`, or `Csr`;
-    /// `f32` or `f64`).
+    /// Fits a [`GbdtModel`] from any zero-copy [`RowBlockView`] and `f32` targets.
     pub fn fit_block(&self, features: RowBlockView<'_>, targets: &[f32]) -> Result<GbdtModel> {
         self.fit_block_with_options(features, targets, FitOptions::default())
     }
 
-    /// Fits a [`GbdtModel`] from any zero-copy [`RowBlockView`] with [`FitOptions`].
+    /// Fits a [`GbdtModel`] from any zero-copy [`RowBlockView`] and `f32` targets with [`FitOptions`].
     pub fn fit_block_with_options(
         &self,
         features: RowBlockView<'_>,
@@ -313,10 +412,11 @@ impl GbdtBooster {
         options: FitOptions<'_>,
     ) -> Result<GbdtModel> {
         let pool = ThreadPool::from_config(&self.config.parallelism)?;
-        self.fit_block_with_pool(features, targets, options, &pool)
+        self.fit_block_targets_with_pool(features, FloatSlice::F32(targets), options, &pool)
     }
 
-    /// Fits a [`GbdtModel`] from any zero-copy [`RowBlockView`] reusing an existing [`ThreadPool`].
+    /// Fits a [`GbdtModel`] from any zero-copy [`RowBlockView`] and `f32` targets reusing an
+    /// existing [`ThreadPool`].
     pub fn fit_block_with_pool(
         &self,
         features: RowBlockView<'_>,
@@ -324,8 +424,51 @@ impl GbdtBooster {
         options: FitOptions<'_>,
         pool: &ThreadPool,
     ) -> Result<GbdtModel> {
+        self.fit_block_targets_with_pool(features, FloatSlice::F32(targets), options, pool)
+    }
+
+    /// Fits a [`GbdtModel`] from any zero-copy [`RowBlockView`] and native `f64` targets.
+    pub fn fit_block_f64(&self, features: RowBlockView<'_>, targets: &[f64]) -> Result<GbdtModel> {
+        self.fit_block_f64_with_options(features, targets, FitOptions::default())
+    }
+
+    /// Fits a [`GbdtModel`] from any zero-copy [`RowBlockView`] and native `f64` targets with
+    /// [`FitOptions`].
+    pub fn fit_block_f64_with_options(
+        &self,
+        features: RowBlockView<'_>,
+        targets: &[f64],
+        options: FitOptions<'_>,
+    ) -> Result<GbdtModel> {
+        let pool = ThreadPool::from_config(&self.config.parallelism)?;
+        self.fit_block_targets_with_pool(features, FloatSlice::F64(targets), options, &pool)
+    }
+
+    /// Fits a [`GbdtModel`] from any zero-copy [`RowBlockView`] and native `f64` targets reusing
+    /// an existing [`ThreadPool`].
+    pub fn fit_block_f64_with_pool(
+        &self,
+        features: RowBlockView<'_>,
+        targets: &[f64],
+        options: FitOptions<'_>,
+        pool: &ThreadPool,
+    ) -> Result<GbdtModel> {
+        self.fit_block_targets_with_pool(features, FloatSlice::F64(targets), options, pool)
+    }
+
+    /// Fits a [`GbdtModel`] from any zero-copy [`RowBlockView`] and [`FloatSlice`] targets reusing
+    /// an existing [`ThreadPool`].
+    pub fn fit_block_targets_with_pool(
+        &self,
+        features: RowBlockView<'_>,
+        targets: FloatSlice<'_>,
+        options: FitOptions<'_>,
+        pool: &ThreadPool,
+    ) -> Result<GbdtModel> {
         let n_rows = features.n_rows();
         let n_cols = features.n_cols();
+
+        validate_early_stopping_rtol(options.early_stopping_rtol)?;
 
         // Fail fast on unsupported options / invalid targets / invalid constraints before
         // quantizing the raw matrix.
@@ -381,10 +524,10 @@ impl GbdtBooster {
             &self.config.determinism,
             pool,
         )?;
-        self.fit_quantized_with_pool(&dataset, &mappers, targets, options, pool)
+        self.fit_quantized_targets_with_pool(&dataset, &mappers, targets, options, pool)
     }
 
-    /// Fits a [`GbdtModel`] directly on a pre-quantized [`QuantizedDataset`] and [`BinMappers`].
+    /// Fits a [`GbdtModel`] directly on a pre-quantized [`QuantizedDataset`] and `f32` targets.
     pub fn fit_quantized(
         &self,
         dataset: &QuantizedDataset,
@@ -394,7 +537,7 @@ impl GbdtBooster {
         self.fit_quantized_with_options(dataset, mappers, targets, FitOptions::default())
     }
 
-    /// Fits a [`GbdtModel`] on a pre-quantized [`QuantizedDataset`] with [`FitOptions`].
+    /// Fits a [`GbdtModel`] on a pre-quantized [`QuantizedDataset`] and `f32` targets with [`FitOptions`].
     pub fn fit_quantized_with_options(
         &self,
         dataset: &QuantizedDataset,
@@ -403,11 +546,17 @@ impl GbdtBooster {
         options: FitOptions<'_>,
     ) -> Result<GbdtModel> {
         let pool = ThreadPool::from_config(&self.config.parallelism)?;
-        self.fit_quantized_with_pool(dataset, mappers, targets, options, &pool)
+        self.fit_quantized_targets_with_pool(
+            dataset,
+            mappers,
+            FloatSlice::F32(targets),
+            options,
+            &pool,
+        )
     }
 
-    /// Fits a [`GbdtModel`] on a pre-quantized [`QuantizedDataset`] reusing an existing
-    /// [`ThreadPool`] (ideal for phase-isolated benchmarking of quantization vs boosting).
+    /// Fits a [`GbdtModel`] on a pre-quantized [`QuantizedDataset`] and `f32` targets reusing an
+    /// existing [`ThreadPool`].
     pub fn fit_quantized_with_pool(
         &self,
         dataset: &QuantizedDataset,
@@ -416,6 +565,76 @@ impl GbdtBooster {
         options: FitOptions<'_>,
         pool: &ThreadPool,
     ) -> Result<GbdtModel> {
+        self.fit_quantized_targets_with_pool(
+            dataset,
+            mappers,
+            FloatSlice::F32(targets),
+            options,
+            pool,
+        )
+    }
+
+    /// Fits a [`GbdtModel`] directly on a pre-quantized [`QuantizedDataset`] and native `f64` targets.
+    pub fn fit_quantized_f64(
+        &self,
+        dataset: &QuantizedDataset,
+        mappers: &BinMappers,
+        targets: &[f64],
+    ) -> Result<GbdtModel> {
+        self.fit_quantized_f64_with_options(dataset, mappers, targets, FitOptions::default())
+    }
+
+    /// Fits a [`GbdtModel`] on a pre-quantized [`QuantizedDataset`] and native `f64` targets with
+    /// [`FitOptions`].
+    pub fn fit_quantized_f64_with_options(
+        &self,
+        dataset: &QuantizedDataset,
+        mappers: &BinMappers,
+        targets: &[f64],
+        options: FitOptions<'_>,
+    ) -> Result<GbdtModel> {
+        let pool = ThreadPool::from_config(&self.config.parallelism)?;
+        self.fit_quantized_targets_with_pool(
+            dataset,
+            mappers,
+            FloatSlice::F64(targets),
+            options,
+            &pool,
+        )
+    }
+
+    /// Fits a [`GbdtModel`] on a pre-quantized [`QuantizedDataset`] and native `f64` targets
+    /// reusing an existing [`ThreadPool`].
+    pub fn fit_quantized_f64_with_pool(
+        &self,
+        dataset: &QuantizedDataset,
+        mappers: &BinMappers,
+        targets: &[f64],
+        options: FitOptions<'_>,
+        pool: &ThreadPool,
+    ) -> Result<GbdtModel> {
+        self.fit_quantized_targets_with_pool(
+            dataset,
+            mappers,
+            FloatSlice::F64(targets),
+            options,
+            pool,
+        )
+    }
+
+    /// Fits a [`GbdtModel`] on a pre-quantized [`QuantizedDataset`] and [`FloatSlice`] targets
+    /// reusing an existing [`ThreadPool`] (ideal for phase-isolated benchmarking of quantization
+    /// vs boosting).
+    pub fn fit_quantized_targets_with_pool(
+        &self,
+        dataset: &QuantizedDataset,
+        mappers: &BinMappers,
+        targets: FloatSlice<'_>,
+        options: FitOptions<'_>,
+        pool: &ThreadPool,
+    ) -> Result<GbdtModel> {
+        validate_early_stopping_rtol(options.early_stopping_rtol)?;
+
         if self.config.early_stopping_rounds.is_some() && options.eval_set.is_none() {
             return Err(ArborError::InvalidConfig {
                 field: "early_stopping_rounds",
@@ -490,6 +709,7 @@ impl GbdtBooster {
                 dataset.n_features(),
                 num_outputs,
                 &base_scores,
+                options.early_stopping_rtol,
                 mappers,
                 pool,
             )?),
@@ -504,6 +724,8 @@ impl GbdtBooster {
         };
         let metric_name = objective.default_metric_name();
         let n_features = dataset.n_features();
+        let is_rf = matches!(self.config.boosting, BoostingType::Rf);
+        let is_dart = matches!(self.config.boosting, BoostingType::Dart(_));
         // Track prefix lengths, so zero represents the initial scores. Histories
         // still contain one entry per executed boosting round, indexed from zero.
         let early_stopping = self.config.early_stopping_rounds.is_some();
@@ -520,10 +742,43 @@ impl GbdtBooster {
         for iter_idx in 0..n_estimators {
             workspace.prepare_iteration_gradients_impl(
                 iter_idx,
+                Some(dataset),
                 objective,
                 &train_targets,
                 pool,
             )?;
+
+            // For DART rounds with active dropout, apply exact `v_new - v_old` leaf rescaling
+            // deltas to validation scores BEFORE `workspace` rescales `dart_quant_nodes`, and
+            // rescale the dropped `TreeEnsemble` trees by `alpha_drop`.
+            if is_dart && workspace.dart_has_dropped() {
+                let alpha_drop = workspace.dart_current_drop_scale();
+                if let Some(ref mut es) = eval_state {
+                    match &es.features {
+                        PreparedEvalFeatures::Quantized(qd) => {
+                            workspace.apply_dart_dropped_delta_to_quantized_eval(
+                                qd,
+                                &mut es.scores,
+                                pool,
+                            )?;
+                        }
+                        PreparedEvalFeatures::BlockBins { bins, n_rows } => {
+                            workspace.apply_dart_dropped_delta_to_block_eval(
+                                bins,
+                                *n_rows,
+                                &mut es.scores,
+                                pool,
+                            )?;
+                        }
+                    }
+                }
+                for &s in workspace.dart_dropped_iters() {
+                    for c in 0..num_outputs {
+                        ensemble.scale_tree(s * num_outputs + c, alpha_drop)?;
+                    }
+                }
+            }
+
             for output_idx in 0..num_outputs {
                 workspace.build_tree_for_output_impl(
                     iter_idx,
@@ -539,25 +794,35 @@ impl GbdtBooster {
                 ensemble.push_tree(tree)?;
 
                 if let Some(ref mut es) = eval_state {
+                    let target_buf = if is_rf {
+                        &mut es.rf_val_tree_sum
+                    } else {
+                        &mut es.scores
+                    };
                     match &es.features {
                         PreparedEvalFeatures::Quantized(qd) => {
                             workspace.update_quantized_scores_for_last_tree(
-                                qd,
-                                output_idx,
-                                &mut es.scores,
-                                pool,
+                                qd, output_idx, target_buf, pool,
                             )?;
                         }
                         PreparedEvalFeatures::BlockBins { bins, n_rows } => {
                             workspace.update_eval_block_scores_for_last_tree(
-                                bins,
-                                *n_rows,
-                                output_idx,
-                                &mut es.scores,
-                                pool,
+                                bins, *n_rows, output_idx, target_buf, pool,
                             )?;
                         }
                     }
+                }
+            }
+
+            if is_rf && let Some(ref mut es) = eval_state {
+                let m = (iter_idx + 1) as f64;
+                for ((dst, &init_s), &sum_s) in es
+                    .scores
+                    .iter_mut()
+                    .zip(es.val_init_scores.iter())
+                    .zip(es.rf_val_tree_sum.iter())
+                {
+                    *dst = init_s + sum_s / m;
                 }
             }
 
@@ -610,6 +875,13 @@ impl GbdtBooster {
                 workspace.feature_importance_gain().to_vec(),
             )
         };
+
+        if is_rf {
+            let m_final = ensemble.num_trees() / num_outputs;
+            if m_final >= 1 {
+                ensemble.scale_all_trees(1.0 / (m_final as f64))?;
+            }
+        }
 
         Ok(GbdtModel {
             config: self.config.clone(),
@@ -683,12 +955,14 @@ impl GbdtBooster {
         Ok((metric, targets, n_val_rows))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_eval_state<'a>(
         &self,
         eval_set: EvalSet<'a>,
         n_features: usize,
         num_outputs: usize,
         base_scores: &[f64],
+        early_stopping_rtol: f64,
         mappers: &BinMappers,
         pool: &ThreadPool,
     ) -> Result<PreparedEvalState<'a>> {
@@ -726,15 +1000,27 @@ impl GbdtBooster {
                 row_chunk.copy_from_slice(base_scores);
             }
         }
+        let (val_init_scores, rf_val_tree_sum) = if matches!(self.config.boosting, BoostingType::Rf)
+        {
+            (scores.clone(), vec![0.0_f64; total_scores])
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
         let patience = self.config.early_stopping_rounds.unwrap_or(u32::MAX);
-        let tracker = EarlyStoppingTracker::new(patience, metric.higher_is_better())?;
+        let tracker = EarlyStoppingTracker::with_rtol(
+            patience,
+            metric.higher_is_better(),
+            early_stopping_rtol,
+        )?;
 
         Ok(PreparedEvalState {
             features,
             targets,
             metric,
             scores,
+            val_init_scores,
+            rf_val_tree_sum,
             order_scratch: vec![0_u32; n_val_rows],
             tracker,
         })
@@ -887,6 +1173,13 @@ impl GbdtModel {
     #[inline]
     pub fn ensemble(&self) -> &TreeEnsemble {
         &self.ensemble
+    }
+
+    /// Consumes this [`GbdtModel`] and returns ownership of its [`TreeEnsemble`] without cloning,
+    /// allowing inference-only callers to discard training [`BinMappers`] and metric histories.
+    #[inline]
+    pub fn into_ensemble(self) -> TreeEnsemble {
+        self.ensemble
     }
 
     /// Training-time [`BinMappers`] fitted for all features.
@@ -1068,6 +1361,150 @@ impl GbdtModel {
             .predict_row_major_f64_seq_into(view, raw_margin, out)
     }
 
+    /// Predicts a column-major `f32` batch on the calling thread without a pool
+    /// or heap allocation. Set `raw_margin` to skip the output transform.
+    #[inline]
+    pub fn predict_col_major_f32_seq_into(
+        &self,
+        view: ColMajorView<'_, f32>,
+        raw_margin: bool,
+        out: &mut [f64],
+    ) -> Result<()> {
+        self.ensemble
+            .predict_col_major_f32_seq_into(view, raw_margin, out)
+    }
+
+    /// Predicts a column-major `f64` batch on the calling thread without a pool
+    /// or heap allocation. Set `raw_margin` to skip the output transform.
+    #[inline]
+    pub fn predict_col_major_f64_seq_into(
+        &self,
+        view: ColMajorView<'_, f64>,
+        raw_margin: bool,
+        out: &mut [f64],
+    ) -> Result<()> {
+        self.ensemble
+            .predict_col_major_f64_seq_into(view, raw_margin, out)
+    }
+
+    /// Predicts a CSR `f32` batch on the calling thread without constructing a [`ThreadPool`].
+    /// Set `raw_margin` to skip the output transform.
+    #[inline]
+    pub fn predict_csr_f32_seq_into(
+        &self,
+        view: CsrView<'_, f32>,
+        raw_margin: bool,
+        out: &mut [f64],
+    ) -> Result<()> {
+        self.ensemble
+            .predict_csr_f32_seq_into(view, raw_margin, out)
+    }
+
+    /// Predicts a CSR `f64` batch on the calling thread without constructing a [`ThreadPool`].
+    /// Set `raw_margin` to skip the output transform.
+    #[inline]
+    pub fn predict_csr_f64_seq_into(
+        &self,
+        view: CsrView<'_, f64>,
+        raw_margin: bool,
+        out: &mut [f64],
+    ) -> Result<()> {
+        self.ensemble
+            .predict_csr_f64_seq_into(view, raw_margin, out)
+    }
+
+    /// Predicts any [`RowBlockView`] batch on the calling thread without constructing a
+    /// [`ThreadPool`] (zero heap allocations on dense `RowMajor*` and `ColMajor*` views).
+    /// Set `raw_margin` to skip the output transform.
+    #[inline]
+    pub fn predict_block_seq_into(
+        &self,
+        view: RowBlockView<'_>,
+        raw_margin: bool,
+        out: &mut [f64],
+    ) -> Result<()> {
+        self.ensemble.predict_block_seq_into(view, raw_margin, out)
+    }
+
+    /// Predicts raw additive margins for a row-major `f32` batch on the calling thread without a
+    /// pool or heap allocation.
+    #[inline]
+    pub fn predict_raw_row_major_f32_seq_into(
+        &self,
+        view: RowMajorView<'_, f32>,
+        out: &mut [f64],
+    ) -> Result<()> {
+        self.ensemble
+            .predict_row_major_f32_seq_into(view, true, out)
+    }
+
+    /// Predicts raw additive margins for a row-major `f64` batch on the calling thread without a
+    /// pool or heap allocation.
+    #[inline]
+    pub fn predict_raw_row_major_f64_seq_into(
+        &self,
+        view: RowMajorView<'_, f64>,
+        out: &mut [f64],
+    ) -> Result<()> {
+        self.ensemble
+            .predict_row_major_f64_seq_into(view, true, out)
+    }
+
+    /// Predicts raw additive margins for a column-major `f32` batch on the calling thread without
+    /// a pool or heap allocation.
+    #[inline]
+    pub fn predict_raw_col_major_f32_seq_into(
+        &self,
+        view: ColMajorView<'_, f32>,
+        out: &mut [f64],
+    ) -> Result<()> {
+        self.ensemble
+            .predict_col_major_f32_seq_into(view, true, out)
+    }
+
+    /// Predicts raw additive margins for a column-major `f64` batch on the calling thread without
+    /// a pool or heap allocation.
+    #[inline]
+    pub fn predict_raw_col_major_f64_seq_into(
+        &self,
+        view: ColMajorView<'_, f64>,
+        out: &mut [f64],
+    ) -> Result<()> {
+        self.ensemble
+            .predict_col_major_f64_seq_into(view, true, out)
+    }
+
+    /// Predicts raw additive margins for a CSR `f32` batch on the calling thread without a pool.
+    #[inline]
+    pub fn predict_raw_csr_f32_seq_into(
+        &self,
+        view: CsrView<'_, f32>,
+        out: &mut [f64],
+    ) -> Result<()> {
+        self.ensemble.predict_csr_f32_seq_into(view, true, out)
+    }
+
+    /// Predicts raw additive margins for a CSR `f64` batch on the calling thread without a pool.
+    #[inline]
+    pub fn predict_raw_csr_f64_seq_into(
+        &self,
+        view: CsrView<'_, f64>,
+        out: &mut [f64],
+    ) -> Result<()> {
+        self.ensemble.predict_csr_f64_seq_into(view, true, out)
+    }
+
+    /// Predicts raw additive margins for any [`RowBlockView`] batch on the calling thread without
+    /// constructing a [`ThreadPool`].
+    #[inline]
+    pub fn predict_raw_block_seq_into(
+        &self,
+        view: RowBlockView<'_>,
+        out: &mut [f64],
+    ) -> Result<()> {
+        self.ensemble.predict_block_seq_into(view, true, out)
+    }
+
     /// Zero-allocation batch post-transformed prediction over a row-major `f32` view into `out`.
     #[inline]
     pub fn predict_row_major_f32_into(
@@ -1135,11 +1572,20 @@ impl GbdtModel {
 
     fn predict_block_alloc(&self, view: RowBlockView<'_>, raw_margin: bool) -> Result<Vec<f64>> {
         let work = view.n_rows().saturating_mul(self.num_trees().max(1));
-        let pool = if work < CONVENIENCE_PARALLEL_PREDICT_WORK {
-            ThreadPool::new(1)?
-        } else {
-            ThreadPool::from_config(&self.config.parallelism)?
-        };
+        if work < CONVENIENCE_PARALLEL_PREDICT_WORK {
+            let len = view
+                .n_rows()
+                .checked_mul(self.num_outputs())
+                .ok_or_else(|| ArborError::InvalidData {
+                    context: "GbdtModel::predict_block",
+                    reason: "n_rows * num_outputs overflow".to_string(),
+                })?;
+            let mut out = vec![0.0_f64; len];
+            self.ensemble
+                .predict_block_seq_into(view, raw_margin, &mut out)?;
+            return Ok(out);
+        }
+        let pool = ThreadPool::from_config(&self.config.parallelism)?;
         self.ensemble.predict_block(view, raw_margin, &pool)
     }
 }
@@ -1208,6 +1654,8 @@ struct PreparedEvalState<'a> {
     targets: EvalTargets<'a>,
     metric: MetricDispatch<'a>,
     scores: Vec<f64>,
+    val_init_scores: Vec<f64>,
+    rf_val_tree_sum: Vec<f64>,
     order_scratch: Vec<u32>,
     tracker: EarlyStoppingTracker,
 }
@@ -1414,6 +1862,16 @@ fn validate_optional_init_score(
     Ok(())
 }
 
+fn validate_early_stopping_rtol(rtol: f64) -> Result<()> {
+    if !rtol.is_finite() || rtol < 0.0 {
+        return Err(ArborError::InvalidConfig {
+            field: "early_stopping_rtol",
+            reason: format!("must be finite and >= 0.0, got {rtol}"),
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1504,8 +1962,9 @@ mod tests {
         let v_csr32 = CsrView::try_new(n_rows, n_cols, &indptr, &indices, &csr_f32_vals).unwrap();
         let v_csr64 = CsrView::try_new(n_rows, n_cols, &indptr, &indices, &csr_f64_vals).unwrap();
 
+        let targets_f64: Vec<f64> = targets.iter().map(|&y| f64::from(y)).collect();
         let m_rm32 = booster.fit_row_major_f32(v_rm32, &targets).unwrap();
-        let m_rm64 = booster.fit_row_major_f64(v_rm64, &targets).unwrap();
+        let m_rm64 = booster.fit_row_major_f64(v_rm64, &targets_f64).unwrap();
         let m_cm32 = booster
             .fit_block(RowBlockView::from(v_cm32), &targets)
             .unwrap();
@@ -1543,15 +2002,16 @@ mod tests {
         }
     }
 
-    // M3-T29 (updated for M5): All 9 built-in objectives & Categorical features are live, while
-    // invalid hyperparameters, mismatched groups/constraints/early-stopping, and out-of-range
+    // M3-T29 (updated for M5 & Wave 2): All 12 built-in objectives & Categorical features are live,
+    // while invalid hyperparameters, mismatched groups/constraints/early-stopping, and out-of-range
     // categorical cardinalities fail explicitly with structured errors (zero silent clamping).
     #[test]
     fn m3_t29_explicit_invalid_config_and_domain_rejection() {
-        // 1. All 9 valid built-in objectives instantiate cleanly.
+        // 1. All 12 valid built-in objectives instantiate cleanly.
         let valid_objectives = [
             ObjectiveSpec::L2,
             ObjectiveSpec::L1,
+            ObjectiveSpec::Mape,
             ObjectiveSpec::Huber { delta: 1.5 },
             ObjectiveSpec::Quantile { alpha: 0.5 },
             ObjectiveSpec::Poisson {
@@ -1562,8 +2022,12 @@ mod tests {
             },
             ObjectiveSpec::BinaryLogLoss,
             ObjectiveSpec::MulticlassSoftmax { num_classes: 4 },
+            ObjectiveSpec::MulticlassOva { num_classes: 4 },
             ObjectiveSpec::LambdaRank {
                 ndcg_truncation: 10,
+            },
+            ObjectiveSpec::XeNdcg {
+                ndcg_truncation: None,
             },
         ];
         for obj in valid_objectives {
@@ -3381,8 +3845,9 @@ mod tests {
         );
     }
 
-    // M5-T25: 1T == NT (4T) 0-ULP Bit-for-Bit Determinism across ALL M5 features:
-    // all 9 objectives, Fisher categoricals, GOSS, Monotone + Interaction constraints,
+    // M5-T25: 1T == NT (4T) 0-ULP Bit-for-Bit Determinism across the M5 feature matrix:
+    // the 9 M5 objectives (all 12 built-in objectives are covered in `wave2b_parity_and_f64.rs`),
+    // Fisher categoricals, GOSS, Monotone + Interaction constraints,
     // and incremental EvalSet early stopping (BinaryAuc, MulticlassLogLoss, NdcgAtK).
     #[test]
     fn m5_t25_1t_eq_4t_zero_ulp_determinism_across_all_m5_features() {
@@ -3531,7 +3996,8 @@ mod tests {
             c
         };
 
-        // All 9 objectives + Fisher categoricals + EvalSet!
+        // The 9 M5 objectives + Fisher categoricals + EvalSet (full 12 objectives covered in
+        // `tests/wave2b_parity_and_f64.rs`)!
         let opts_cat = FitOptions::new().with_feature_kinds(&kinds);
         run_and_compare(
             "L2+Cat",

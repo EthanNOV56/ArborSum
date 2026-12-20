@@ -28,8 +28,9 @@ fn strided_training_and_prediction_ignore_poisoned_padding() -> Result<()> {
             .with_threads(1),
     )?;
     let pool = ThreadPool::new(4)?;
+    let y_f64: Vec<f64> = y.iter().map(|&v| f64::from(v)).collect();
     let a = booster.fit_block_with_pool(strided.into(), &y, FitOptions::new(), &pool)?;
-    let b = booster.fit_row_major_f64(packed, &y)?;
+    let b = booster.fit_row_major_f64(packed, &y_f64)?;
     assert_eq!(a.ensemble(), b.ensemble());
     let mut predictions = vec![0.; N];
     a.predict_block_into(strided.into(), &mut predictions, &pool)?;
