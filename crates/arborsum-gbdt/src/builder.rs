@@ -1086,9 +1086,8 @@ struct HistWorkUnit<'a> {
 }
 
 #[cfg(target_os = "linux")]
-const _: () = assert!(
-    core::mem::size_of::<CacheLineAligned<Mutex<Option<HistWorkUnit<'static>>>>>() == 64
-);
+const _: () =
+    assert!(core::mem::size_of::<CacheLineAligned<Mutex<Option<HistWorkUnit<'static>>>>>() == 64);
 
 /// Stack-allocated disjoint mutable histogram chunk assignment for zero-unsafe parallel column builds.
 type FeatureHistChunkSlot<'a> = CacheLineAligned<Mutex<Option<HistWorkUnit<'a>>>>;
@@ -9847,10 +9846,7 @@ mod tests {
                 )
                 .unwrap();
 
-            assert_eq!(
-                model_lossy_col_1t.ensemble(),
-                model_lossy_col_4t.ensemble()
-            );
+            assert_eq!(model_lossy_col_1t.ensemble(), model_lossy_col_4t.ensemble());
             assert_eq!(model_lossy_row_1t.ensemble(), model_lossy_4t.ensemble());
             let preds_col_1t = model_lossy_col_1t.predict_row_major_f32(test_view).unwrap();
             let preds_col_4t = model_lossy_col_4t.predict_row_major_f32(test_view).unwrap();

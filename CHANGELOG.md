@@ -6,6 +6,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Performance
+
+- **GBDT Training, Split Scanning & Multiclass Scaling (`arborsum-core`, `arborsum-gbdt`):**
+  - Eliminated per-bin `sqrt`/division in unconstrained numerical split scanning and fused lock-free histogram subtraction + split evaluation into a single barrier epoch.
+  - Added single-entry AVX2 `_mm256_div_pd` full-feature unconstrained numerical split scanning (`scan_unconstrained_numerical_split`) with unconditional `0`-ULP `Scalar == Avx2` and `fast_unconstrained == general` parity across cancellation and subnormal edge cases.
+  - Added native single-pass 4-buffer AVX2 `ForceColWise` deterministic histogram accumulation (`FourBufAccum`), 64-byte cache-line-aligned `HistWorkUnit` work stealing, parallel 64-byte-slab-disjoint score accumulation, a 16k-row parallel partition dispatch threshold, and multiclass Softmax per-row `exp` caching with single-epoch dynamic work-stealing `wave_reduce_3`.
+- **CPU Inference (`arborsum-core`):**
+  - Added portable hybrid Top-6 `FlatArrayTree` + sparse tail inference preserving `0`-ULP `single == 1T == NT` parity.
+- **TreeSHAP (`arborsum-shap`):**
+  - Precomputed division-free edge quadrature tables and added dynamic row tiling for parallel batch explanations.
+- **Exact Random Forest (`arborsum-forest`):**
+  - Switched Exact RF feature storage to native 4-byte `f32` columns, packed 8-byte `(f32, u32)` radix sort keys, and selective presorting.
+
+### Changed
+
+- **GBDT Determinism Contract Clarification:** Under `deterministic = true`, ArborSum guarantees `0`-ULP `1T == NT` bit-exactness within each `ParallelMode` (`ForceColWise`, `ForceRowWise`, and `Auto` matching its active thread-count-independent deterministic family), with cross-mode numerical parity between `ForceColWise` and `ForceRowWise`.
+- **Targeted `unsafe` Engineering Policy (`AGENTS.md` §3):** Clarified that targeted `unsafe` is permitted in vetted performance-critical modules strictly when `--release` A/B profiling demonstrates measurable speedup, `unsafe` is isolated under `#![deny(unsafe_code)]` with complete `// SAFETY:` proofs, a `0`-ULP scalar oracle passes differential tests, and Miri strict-provenance (`+avx2` where applicable) passes cleanly.
+
 ## [0.2.0] - 2026-12-20
 
 ### Added

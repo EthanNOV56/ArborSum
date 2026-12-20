@@ -5344,6 +5344,84 @@ mod tests {
             );
         }
 
+        // 3b. 2,048-row `2^40` row-order `leaf_total` vs bin-bucketed `hist` rounding drift
+        //     counterexample: `parent_sum.sum_hess = 2^40`, `hist = [2^40, 2043 * 2^-15, 2^-15]`,
+        //     `min_child_weight = 0.05`, `min_child_samples = 1` -> `fast_unconstrained == general`
+        //     at `0` ULP and both MUST accept `t = 0`.
+        {
+            const H_TOTAL: f64 = (1u64 << 40) as f64;
+            const H_SMALL: f64 = 1.0 / (1u32 << 15) as f64;
+            let hist_drift = [
+                HistBin {
+                    sum_grad: 0.0,
+                    sum_hess: H_TOTAL,
+                },
+                HistBin {
+                    sum_grad: 2_043.0,
+                    sum_hess: 2_043.0 * H_SMALL,
+                },
+                HistBin {
+                    sum_grad: 1.0,
+                    sum_hess: H_SMALL,
+                },
+            ];
+            let counts_drift = [4u32, 2_043, 1];
+            let psum_drift = HistBin {
+                sum_grad: 2_044.0,
+                sum_hess: H_TOTAL,
+            };
+            let growth_drift = TreeGrowthConfig {
+                min_child_samples: 1,
+                min_child_weight: 0.05,
+                min_split_gain: 0.0,
+                ..TreeGrowthConfig::default()
+            };
+            let reg_drift = RegularizationConfig {
+                reg_lambda: 1.0,
+                ..RegularizationConfig::default()
+            };
+            run_compare(
+                &hist_drift,
+                &counts_drift,
+                psum_drift,
+                2_048,
+                &growth_drift,
+                &reg_drift,
+                "2048-row 2^40 row-order drift regression",
+            );
+            let parent_weight = compute_leaf_weight_with_bounds(
+                psum_drift,
+                2_048,
+                &reg_drift,
+                None,
+                MonotoneBounds::UNCONSTRAINED,
+            );
+            let parent_gain = leaf_gain_with_bounds(
+                psum_drift,
+                &reg_drift,
+                parent_weight,
+                MonotoneBounds::UNCONSTRAINED,
+            );
+            let fast_drift = evaluate_numerical_feature_split_fast_unconstrained(
+                7,
+                &hist_drift,
+                &counts_drift,
+                3,
+                psum_drift,
+                2_048,
+                parent_weight,
+                parent_gain,
+                64.0 * f64::EPSILON * parent_gain.abs(),
+                &growth_drift,
+                &reg_drift,
+            )
+            .expect("fast_unconstrained must accept t = 0 on 2048-row 2^40 drift case");
+            assert_eq!(fast_drift.threshold_bin, 0);
+            assert_eq!(fast_drift.left_count, 4);
+            assert_eq!(fast_drift.right_count, 2_044);
+            assert_eq!(fast_drift.right_sum.sum_hess, 2_044.0 * H_SMALL);
+        }
+
         // 4. Zero hessians, negative intermediate hessian, NaN bin, subnormal denom weight overflow,
         //    and negative/zero-gain rejection.
         {

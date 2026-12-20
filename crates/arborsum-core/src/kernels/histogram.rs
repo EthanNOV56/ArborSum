@@ -6565,28 +6565,6 @@ pub(crate) fn child_sum_valid(sum_grad: f64, sum_hess: f64, min_child_weight: f6
     sum_grad.is_finite() && sum_hess.is_finite() && sum_hess > 0.0 && sum_hess >= min_child_weight
 }
 
-/// Conservative early-skip predicate before calling [`right_sum_exact_suffix`] when
-/// `check_bin_cancellation` triggered on `diff = parent_sum - left_sum`.
-///
-/// Shared verbatim between the scalar oracle and the AVX2 split scanner so both paths are
-/// unconditionally `0`-ULP bit-identical even on arbitrary synthetic inputs.
-#[inline]
-pub(crate) fn should_skip_right_sum_exact_fallback(
-    parent_sum: HistBin,
-    hl: f64,
-    hr: f64,
-    k_fin: usize,
-    min_child_weight: f64,
-) -> bool {
-    min_child_weight > 0.0
-        && parent_sum.sum_hess >= 0.0
-        && hl >= 0.0
-        && hr.is_finite()
-        && k_fin <= 1024
-        && hr + (k_fin as f64 + 16.0) * 4.0 * f64::EPSILON * parent_sum.sum_hess.max(hl)
-            < min_child_weight
-}
-
 /// Exact right-child histogram suffix sum over non-empty bins `right_start..k_fin`.
 #[cold]
 #[inline(never)]
@@ -6663,14 +6641,6 @@ fn scan_unconstrained_numerical_split_scalar(
         let diff = HistBin::subtract(parent_sum, fin_l_sum);
         let right_sum = if !check_bin_cancellation(parent_sum, fin_l_sum, diff) {
             diff
-        } else if should_skip_right_sum_exact_fallback(
-            parent_sum,
-            hl,
-            diff.sum_hess,
-            k_fin,
-            min_child_weight,
-        ) {
-            continue;
         } else {
             right_sum_exact_suffix(hist, counts, t + 1, k_fin)
         };
@@ -10118,8 +10088,8 @@ mod tests {
         scalar
     }
 
-    /// Independent naive unpruned reference calling `right_sum_exact_suffix` directly on every
-    /// cancellation without the early `min_child_weight` prune.
+    /// Independent naive reference calling `right_sum_exact_suffix` directly on every
+    /// cancellation.
     #[allow(clippy::too_many_arguments)]
     fn naive_unpruned_split_reference(
         hist: &[HistBin],
@@ -10371,7 +10341,7 @@ mod tests {
         assert_eq!(tie_w.threshold_bin, 0);
         assert_eq!(tie_w.left_count, 1);
 
-        // 1e12 outlier cancellation: both exact fallback (hr >= mcw) and early prune (hr < mcw).
+        // 1e12 outlier cancellation exact fallback across `min_child_weight` thresholds.
         let mut cancel_hist = vec![HistBin::zero(); 16];
         let mut cancel_cnt = vec![0u32; 16];
         cancel_hist[0] = HistBin {
@@ -10432,6 +10402,85 @@ mod tests {
                     &format!("1e12 cancellation naive mcw={mcw} lambda={lambda}"),
                 );
             }
+        }
+
+        // Row-order `leaf_total` vs bin-bucketed `hist` rounding drift regression (N = 2,048 rows):
+        // 4 rows in bin 0 with hess = 2^38 (`sum_hess = 2^40`), 2,043 rows in bin 1 with
+        // hess = 2^-15 (0.5 ULP(2^38), tie-to-even), and 1 row in bin 2 with hess = 2^-15.
+        // Row-order `parent_sum` swallows every 2^-15 (`parent_sum.sum_hess = 2^40`), while the
+        // exact bin suffix `hist[1] + hist[2] = 2044 * 2^-15 = 0.0623779296875 >= 0.05`.
+        // At `t = 0`, `diff.sum_hess = 0.0` triggers cancellation and MUST fall back to
+        // `right_sum_exact_suffix` and accept `t = 0` identically across Scalar, Avx2, and naive.
+        {
+            const H_BIG: f64 = (1u64 << 38) as f64; // 2^38 (f32-exact)
+            const H_TOTAL: f64 = (1u64 << 40) as f64; // 2^40
+            const H_SMALL: f64 = 1.0 / (1u32 << 15) as f64; // 2^-15 = 0.5 ULP(2^38)
+            let mut row_order_parent = HistBin::zero();
+            for _ in 0..4 {
+                row_order_parent.add_assign(HistBin {
+                    sum_grad: 0.0,
+                    sum_hess: H_BIG,
+                });
+            }
+            for _ in 0..2_044 {
+                row_order_parent.add_assign(HistBin {
+                    sum_grad: 1.0,
+                    sum_hess: H_SMALL,
+                });
+            }
+            assert_eq!(row_order_parent.sum_hess, H_TOTAL);
+            assert_eq!(row_order_parent.sum_grad, 2_044.0);
+
+            let drift_hist = [
+                HistBin {
+                    sum_grad: 0.0,
+                    sum_hess: H_TOTAL,
+                },
+                HistBin {
+                    sum_grad: 2_043.0,
+                    sum_hess: 2_043.0 * H_SMALL,
+                },
+                HistBin {
+                    sum_grad: 1.0,
+                    sum_hess: H_SMALL,
+                },
+            ];
+            let drift_cnt = [4u32, 2_043, 1];
+            let min_child_weight = 0.05;
+            let reg_lambda = 1.0;
+            let parent_gain = (row_order_parent.sum_grad * row_order_parent.sum_grad)
+                / (row_order_parent.sum_hess + reg_lambda);
+
+            let w = check_split_scan_backends(
+                &drift_hist,
+                &drift_cnt,
+                3,
+                row_order_parent,
+                2_048,
+                parent_gain,
+                0.0,
+                1,
+                min_child_weight,
+                reg_lambda,
+                "2048-row 2^40 row-order drift regression",
+            );
+            let r = naive_unpruned_split_reference(
+                &drift_hist,
+                &drift_cnt,
+                3,
+                row_order_parent,
+                2_048,
+                parent_gain,
+                0.0,
+                1,
+                min_child_weight,
+                reg_lambda,
+            );
+            assert_winner_bit_exact(w, r, "2048-row 2^40 row-order drift vs naive");
+            let win = w.expect("t = 0 must be accepted via exact suffix fallback");
+            assert_eq!(win.threshold_bin, 0);
+            assert_eq!(win.left_count, 4);
+            assert_eq!(win.right_sum.sum_hess, 2_044.0 * H_SMALL);
         }
 
         // Subnormal dl / dr with reg_lambda == 0.0:

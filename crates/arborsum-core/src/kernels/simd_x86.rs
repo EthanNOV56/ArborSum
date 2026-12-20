@@ -32,7 +32,7 @@ use crate::kernels::histogram::{
     CANCELLATION_MG_SQ_LIMIT, CANCELLATION_R2_SAFE, CANCELLATION_RATIO_LIMIT,
     DENSE_U16_MAX_4BUF_BINS, SubtractionStatus, UnconstrainedSplitWinner, check_bin_cancellation,
     child_sum_valid, count_overflow_error, count_underflow_error, invalid_bin_error, oob_row_error,
-    right_sum_exact_suffix, should_skip_right_sum_exact_fallback, unpack_u4_nibble,
+    right_sum_exact_suffix, unpack_u4_nibble,
 };
 use crate::parallel::CacheLineAligned;
 use crate::types::{GradHess, HistBin};
@@ -3239,22 +3239,11 @@ fn scan_unconstrained_numerical_split_avx2_inner(
                     sum_hess: hr_arr[j],
                 };
                 if check_bin_cancellation(parent_sum, left_bin, diff) {
-                    if should_skip_right_sum_exact_fallback(
-                        parent_sum,
-                        hl,
-                        diff.sum_hess,
-                        k_fin,
-                        min_child_weight,
-                    ) {
-                        hr_arr[j] = -1.0;
-                        patched = true;
-                    } else {
-                        let exact =
-                            right_sum_exact_suffix(hist, counts, usize::from(tb4[j]) + 1, k_fin);
-                        gr_arr[j] = exact.sum_grad;
-                        hr_arr[j] = exact.sum_hess;
-                        patched = true;
-                    }
+                    let exact =
+                        right_sum_exact_suffix(hist, counts, usize::from(tb4[j]) + 1, k_fin);
+                    gr_arr[j] = exact.sum_grad;
+                    hr_arr[j] = exact.sum_hess;
+                    patched = true;
                 }
             }
             if patched {

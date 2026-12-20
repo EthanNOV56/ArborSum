@@ -327,7 +327,8 @@ pub struct M4BenchConfig {
     pub learning_rate: f64,
     /// Maximum leaves per tree for leaf-wise / `lossguide` growth (default `63`).
     pub num_leaves: u32,
-    /// Enable `deterministic = true` bit-exact `1T == NT` and `ColWise == RowWise == Auto` mode.
+    /// Enable `deterministic = true` per-mode bit-exact `1T == NT` (`Auto` matching its active
+    /// deterministic family) with cross-mode numerical parity.
     pub deterministic: bool,
     /// Fraction of rows assigned to the training split (`(0.0, 1.0)`, default `0.8`).
     pub train_fraction: f64,
@@ -3220,10 +3221,15 @@ fn run_mode_switching_suite(
 
         let mut checked_1t_trees = 0usize;
         let bit_exact_all_modes_and_threads = if config.deterministic {
-            // `Auto` must match its active deterministic family (`ForceRowWise` when
-            // `auto_has_row_major_bin`, `ForceColWise` otherwise) at `0` ULP.
+            // `Auto` must match its active thread-count-independent deterministic family
+            // (`ForceRowWise` when `auto_row_wise_family`, `ForceColWise` otherwise) at `0` ULP,
+            // including under `--threads 1` where `1T` skips `RowMajorMultiValBin` allocation.
+            let auto_row_wise_family = n_rows >= ROW_WISE_AUTO_MIN_ROWS
+                && slot_hist_bytes <= ROW_WISE_MAX_HIST_BYTES
+                && n_exec_groups > 0
+                && n_exec_groups <= ROW_WISE_MAX_AUTO_GROUPS;
             let (expected_family_label, expected_family_model, expected_family_preds) =
-                if auto_has_row_major_bin {
+                if auto_row_wise_family {
                     ("ForceRowWise", &model_row, &p_row)
                 } else {
                     ("ForceColWise", &model_col, &p_col)
@@ -3233,9 +3239,7 @@ fn run_mode_switching_suite(
             {
                 return Err(ArborError::InvalidData {
                     context: "run_mode_switching_suite::0ulp",
-                    reason: format!(
-                        "F={n_features}: {expected_family_label} != Auto ensemble"
-                    ),
+                    reason: format!("F={n_features}: {expected_family_label} != Auto ensemble"),
                 });
             }
             assert_f64_slice_bit_exact(
