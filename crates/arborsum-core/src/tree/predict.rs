@@ -16,6 +16,7 @@
 
 #![deny(unsafe_code)]
 
+use core::marker::PhantomData;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -55,6 +56,10 @@ const ARRAY_TREE_MAX_HEAP_NODES: usize = ARRAY_TREE_MAX_INTERNAL + ARRAY_TREE_MA
 
 /// Minimum active tile rows required before amortizing [`FlatArrayTree`] stack materialization.
 const ARRAY_TREE_MIN_TILE_ROWS: usize = 16;
+
+/// Sub-tile height for Hybrid Top-6 + Sparse Tail stack compaction (`64` rows keeps `tile_vals`,
+/// `tail_rows`, and `tail_nodes` = `896` bytes hot in L1d with zero heap allocation).
+const HYBRID_SUB_TILE: usize = 64;
 
 /// Base row tile height for stack-transposed [`ColMajorView`] inference (`64` on native; `16`
 /// under Miri to keep interpreter frames compact while still exercising [`FlatArrayTree`]).
@@ -104,41 +109,102 @@ trait RowHandle: Copy {
     fn feature_f64(self, feat: usize) -> f64;
 }
 
-/// Matrix abstraction providing `O(1)` zero-allocation [`RowHandle`]s for tiled batch inference.
+/// Thin zero-bounds-check per-row feature reader used exclusively inside validated pure-numerical
+/// tree kernels after upfront verification that `row < matrix.n_rows()` and
+/// `tree.n_features() <= matrix.feature_cols()`.
+#[allow(unsafe_code)]
+trait FastRowHandle: Copy {
+    /// Reads feature `feat` widened to `f64` without per-hop bounds checks.
+    ///
+    /// # Safety
+    /// Caller must guarantee `feat < matrix.feature_cols()` for the originating matrix.
+    unsafe fn feature_f64_unchecked(self, feat: usize) -> f64;
+}
+
+#[allow(unsafe_code)]
+impl<T: FloatElement> FastRowHandle for &[T] {
+    #[inline(always)]
+    unsafe fn feature_f64_unchecked(self, feat: usize) -> f64 {
+        debug_assert!(feat < self.len());
+        // SAFETY: Caller guarantees `feat < self.len()`.
+        unsafe { (*self.get_unchecked(feat)).to_f64() }
+    }
+}
+
+/// Thin 8-byte pointer handle into one validated row of a [`RowMajorSource`].
+///
+/// Halves per-row register pressure (8 bytes vs 16-byte fat `&[T]`) across 8-row lockstep
+/// traversal and eliminates 48 redundant feature bounds checks per octad.
+struct ThinRowPtr<'a, T: FloatElement> {
+    ptr: *const T,
+    _marker: PhantomData<&'a T>,
+}
+
+impl<T: FloatElement> Clone for ThinRowPtr<'_, T> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: FloatElement> Copy for ThinRowPtr<'_, T> {}
+
+#[allow(unsafe_code)]
+impl<T: FloatElement> FastRowHandle for ThinRowPtr<'_, T> {
+    #[inline(always)]
+    unsafe fn feature_f64_unchecked(self, feat: usize) -> f64 {
+        // SAFETY: `self.ptr` points to the start of a validated row of length `n_cols` inside
+        // `RowMajorSource::data`, and caller guarantees `feat < n_cols`.
+        let elem_ptr = unsafe { self.ptr.add(feat) };
+        // SAFETY: `elem_ptr` points to an initialized `T` within the live `RowMajorSource::data` slice.
+        let val = unsafe { *elem_ptr };
+        val.to_f64()
+    }
+}
+
+/// Matrix abstraction providing `O(1)` zero-allocation [`RowHandle`]s and validated
+/// [`FastRowHandle`]s for tiled batch inference.
+#[allow(unsafe_code)]
 trait MatrixRows: Sync {
     type Row<'r>: RowHandle
     where
         Self: 'r;
+    type FastRow<'r>: FastRowHandle
+    where
+        Self: 'r;
 
     fn n_rows(&self) -> usize;
+    fn feature_cols(&self) -> usize;
     fn row(&self, r: usize) -> Self::Row<'_>;
 
-    /// Fetches 4 consecutive rows `r .. r + 4`. Implementations with contiguous row storage can
-    /// override this to emit a single bounds check instead of 4 per-row multiplications/checks.
+    /// Fetches a validated fast handle for row `r`.
+    ///
+    /// # Safety
+    /// Caller must guarantee `r < self.n_rows()`.
+    unsafe fn fast_row(&self, r: usize) -> Self::FastRow<'_>;
+
+    /// Fetches 4 consecutive validated fast row handles `r .. r + 4`.
+    ///
+    /// # Safety
+    /// Caller must guarantee `r + 4 <= self.n_rows()`.
     #[inline(always)]
-    fn rows4(&self, r: usize) -> [Self::Row<'_>; 4] {
-        [
-            self.row(r),
-            self.row(r + 1),
-            self.row(r + 2),
-            self.row(r + 3),
-        ]
+    unsafe fn fast_rows4(&self, r: usize) -> [Self::FastRow<'_>; 4] {
+        core::array::from_fn(|lane| {
+            // SAFETY: Caller guarantees `r + 4 <= self.n_rows()`, so `r + lane < self.n_rows()`.
+            unsafe { self.fast_row(r + lane) }
+        })
     }
 
-    /// Fetches 8 consecutive rows `r .. r + 8`. Implementations with contiguous row storage can
-    /// override this to emit a single bounds check instead of 8 per-row multiplications/checks.
+    /// Fetches 8 consecutive validated fast row handles `r .. r + 8`.
+    ///
+    /// # Safety
+    /// Caller must guarantee `r + 8 <= self.n_rows()`.
     #[inline(always)]
-    fn rows8(&self, r: usize) -> [Self::Row<'_>; 8] {
-        [
-            self.row(r),
-            self.row(r + 1),
-            self.row(r + 2),
-            self.row(r + 3),
-            self.row(r + 4),
-            self.row(r + 5),
-            self.row(r + 6),
-            self.row(r + 7),
-        ]
+    unsafe fn fast_rows8(&self, r: usize) -> [Self::FastRow<'_>; 8] {
+        core::array::from_fn(|lane| {
+            // SAFETY: Caller guarantees `r + 8 <= self.n_rows()`, so `r + lane < self.n_rows()`.
+            unsafe { self.fast_row(r + lane) }
+        })
     }
 
     /// Preferred row-tile height for cache-resident evaluation and [`FlatArrayTree`] amortization.
@@ -161,9 +227,14 @@ struct RowMajorSource<'a, T: FloatElement> {
     n_cols: usize,
 }
 
+#[allow(unsafe_code)]
 impl<T: FloatElement> MatrixRows for RowMajorSource<'_, T> {
     type Row<'r>
         = &'r [T]
+    where
+        Self: 'r;
+    type FastRow<'r>
+        = ThinRowPtr<'r, T>
     where
         Self: 'r;
 
@@ -173,35 +244,63 @@ impl<T: FloatElement> MatrixRows for RowMajorSource<'_, T> {
     }
 
     #[inline(always)]
+    fn feature_cols(&self) -> usize {
+        self.n_cols
+    }
+
+    #[inline(always)]
     fn row(&self, r: usize) -> Self::Row<'_> {
         let start = r * self.n_cols;
         &self.data[start..start + self.n_cols]
     }
 
     #[inline(always)]
-    fn rows4(&self, r: usize) -> [Self::Row<'_>; 4] {
-        let n = self.n_cols;
-        let start = r * n;
-        let block = &self.data[start..start + 4 * n];
-        let (r0, rest) = block.split_at(n);
-        let (r1, rest) = rest.split_at(n);
-        let (r2, r3) = rest.split_at(n);
-        [r0, r1, r2, r3]
+    unsafe fn fast_row(&self, r: usize) -> Self::FastRow<'_> {
+        debug_assert!(r < self.n_rows);
+        debug_assert!(
+            self.n_rows
+                .checked_mul(self.n_cols)
+                .is_some_and(|n| n <= self.data.len())
+        );
+        // SAFETY: `RowMajorSource` invariants guarantee `data.len() >= n_rows * n_cols` and
+        // caller guarantees `r < n_rows`, so `r * n_cols` is in bounds of `self.data`.
+        let ptr = unsafe { self.data.as_ptr().add(r * self.n_cols) };
+        ThinRowPtr {
+            ptr,
+            _marker: PhantomData,
+        }
     }
 
     #[inline(always)]
-    fn rows8(&self, r: usize) -> [Self::Row<'_>; 8] {
+    unsafe fn fast_rows4(&self, r: usize) -> [Self::FastRow<'_>; 4] {
+        debug_assert!(r + 4 <= self.n_rows);
         let n = self.n_cols;
-        let start = r * n;
-        let block = &self.data[start..start + 8 * n];
-        let (r0, rest) = block.split_at(n);
-        let (r1, rest) = rest.split_at(n);
-        let (r2, rest) = rest.split_at(n);
-        let (r3, rest) = rest.split_at(n);
-        let (r4, rest) = rest.split_at(n);
-        let (r5, rest) = rest.split_at(n);
-        let (r6, r7) = rest.split_at(n);
-        [r0, r1, r2, r3, r4, r5, r6, r7]
+        // SAFETY: `r + 4 <= n_rows` and `data.len() >= n_rows * n_cols`, so `r * n` is in bounds.
+        let base = unsafe { self.data.as_ptr().add(r * n) };
+        core::array::from_fn(|lane| {
+            // SAFETY: `r + lane < n_rows` and `data.len() >= n_rows * n_cols`.
+            let ptr = unsafe { base.add(lane * n) };
+            ThinRowPtr {
+                ptr,
+                _marker: PhantomData,
+            }
+        })
+    }
+
+    #[inline(always)]
+    unsafe fn fast_rows8(&self, r: usize) -> [Self::FastRow<'_>; 8] {
+        debug_assert!(r + 8 <= self.n_rows);
+        let n = self.n_cols;
+        // SAFETY: `r + 8 <= n_rows` and `data.len() >= n_rows * n_cols`, so `r * n` is in bounds.
+        let base = unsafe { self.data.as_ptr().add(r * n) };
+        core::array::from_fn(|lane| {
+            // SAFETY: `r + lane < n_rows` and `data.len() >= n_rows * n_cols`.
+            let ptr = unsafe { base.add(lane * n) };
+            ThinRowPtr {
+                ptr,
+                _marker: PhantomData,
+            }
+        })
     }
 
     #[inline]
@@ -239,13 +338,31 @@ impl<T: FloatElement> RowHandle for ColMajorContigRow<'_, T> {
     }
 }
 
+#[allow(unsafe_code)]
+impl<T: FloatElement> FastRowHandle for ColMajorContigRow<'_, T> {
+    #[inline(always)]
+    unsafe fn feature_f64_unchecked(self, feat: usize) -> f64 {
+        let idx = feat * self.stride + self.row;
+        debug_assert!(idx < self.data.len());
+        // SAFETY: `ColMajorContigSource` guarantees `data.len() == n_cols * n_rows`,
+        // `self.row < n_rows == self.stride`, and caller guarantees `feat < n_cols`.
+        unsafe { (*self.data.get_unchecked(idx)).to_f64() }
+    }
+}
+
 struct ColMajorContigSource<'a, T: FloatElement> {
     data: &'a [T],
     n_rows: usize,
+    n_cols: usize,
 }
 
+#[allow(unsafe_code)]
 impl<T: FloatElement> MatrixRows for ColMajorContigSource<'_, T> {
     type Row<'r>
+        = ColMajorContigRow<'r, T>
+    where
+        Self: 'r;
+    type FastRow<'r>
         = ColMajorContigRow<'r, T>
     where
         Self: 'r;
@@ -256,12 +373,22 @@ impl<T: FloatElement> MatrixRows for ColMajorContigSource<'_, T> {
     }
 
     #[inline(always)]
+    fn feature_cols(&self) -> usize {
+        self.n_cols
+    }
+
+    #[inline(always)]
     fn row(&self, r: usize) -> Self::Row<'_> {
         ColMajorContigRow {
             data: self.data,
             stride: self.n_rows,
             row: r,
         }
+    }
+
+    #[inline(always)]
+    unsafe fn fast_row(&self, r: usize) -> Self::FastRow<'_> {
+        self.row(r)
     }
 }
 
@@ -281,12 +408,25 @@ impl<T: FloatElement> RowHandle for ColMajorStridedRow<'_, T> {
     }
 }
 
+#[allow(unsafe_code)]
+impl<T: FloatElement> FastRowHandle for ColMajorStridedRow<'_, T> {
+    #[inline(always)]
+    unsafe fn feature_f64_unchecked(self, feat: usize) -> f64 {
+        self.feature_f64(feat)
+    }
+}
+
 struct ColMajorStridedSource<'a, T: FloatElement> {
     view: ColMajorView<'a, T>,
 }
 
+#[allow(unsafe_code)]
 impl<T: FloatElement> MatrixRows for ColMajorStridedSource<'_, T> {
     type Row<'r>
+        = ColMajorStridedRow<'r, T>
+    where
+        Self: 'r;
+    type FastRow<'r>
         = ColMajorStridedRow<'r, T>
     where
         Self: 'r;
@@ -297,11 +437,21 @@ impl<T: FloatElement> MatrixRows for ColMajorStridedSource<'_, T> {
     }
 
     #[inline(always)]
+    fn feature_cols(&self) -> usize {
+        self.view.n_cols()
+    }
+
+    #[inline(always)]
     fn row(&self, r: usize) -> Self::Row<'_> {
         ColMajorStridedRow {
             view: self.view,
             row: r,
         }
+    }
+
+    #[inline(always)]
+    unsafe fn fast_row(&self, r: usize) -> Self::FastRow<'_> {
+        self.row(r)
     }
 }
 
@@ -322,16 +472,30 @@ impl<T: FloatElement> RowHandle for CsrRowHandle<'_, T> {
     }
 }
 
+#[allow(unsafe_code)]
+impl<T: FloatElement> FastRowHandle for CsrRowHandle<'_, T> {
+    #[inline(always)]
+    unsafe fn feature_f64_unchecked(self, feat: usize) -> f64 {
+        self.feature_f64(feat)
+    }
+}
+
 struct CsrSource<'a, T: FloatElement> {
     n_rows: usize,
+    n_cols: usize,
     base: usize,
     indptr: &'a [usize],
     indices: &'a [u32],
     values: &'a [T],
 }
 
+#[allow(unsafe_code)]
 impl<T: FloatElement> MatrixRows for CsrSource<'_, T> {
     type Row<'r>
+        = CsrRowHandle<'r, T>
+    where
+        Self: 'r;
+    type FastRow<'r>
         = CsrRowHandle<'r, T>
     where
         Self: 'r;
@@ -342,6 +506,11 @@ impl<T: FloatElement> MatrixRows for CsrSource<'_, T> {
     }
 
     #[inline(always)]
+    fn feature_cols(&self) -> usize {
+        self.n_cols
+    }
+
+    #[inline(always)]
     fn row(&self, r: usize) -> Self::Row<'_> {
         let start = self.indptr[r] - self.base;
         let end = self.indptr[r + 1] - self.base;
@@ -349,6 +518,11 @@ impl<T: FloatElement> MatrixRows for CsrSource<'_, T> {
             cols: &self.indices[start..end],
             vals: &self.values[start..end],
         }
+    }
+
+    #[inline(always)]
+    unsafe fn fast_row(&self, r: usize) -> Self::FastRow<'_> {
+        self.row(r)
     }
 }
 
@@ -581,12 +755,15 @@ impl ArrayTreeScratch {
     /// Materializes a validated pure-numerical [`FlatTree`] with `1 <= max_depth <= 6` into
     /// `self.tree`, padding any short-branch leaves downward so every root-to-leaf path executes
     /// exactly `max_depth` branchless hops.
+    ///
+    /// Returns `true` iff any materialized internal node routes `NaN` right (`!default_left()`).
     #[inline(never)]
-    fn load_from_flat_tree(&mut self, nodes: &[TreeNode], max_depth: usize) {
+    fn load_from_flat_tree(&mut self, nodes: &[TreeNode], max_depth: usize) -> bool {
         debug_assert!((1..=ARRAY_TREE_MAX_DEPTH).contains(&max_depth));
         let num_internal = (1usize << max_depth) - 1;
         let num_leaves = 1usize << max_depth;
         self.src_nodes[0] = 0;
+        let mut any_default_right = false;
 
         for h in 0..num_internal {
             let src = self.src_nodes[h] as usize;
@@ -598,10 +775,12 @@ impl ArrayTreeScratch {
                 self.src_nodes[left_h] = src as u32;
                 self.src_nodes[right_h] = src as u32;
             } else {
+                let default_right = !node.default_left();
+                any_default_right |= default_right;
                 self.tree.internal[h] = ArrayInternalSlot {
                     threshold: node.threshold_or_value,
                     feature: node.feature,
-                    default_right: !node.default_left(),
+                    default_right,
                 };
                 self.src_nodes[left_h] = node.left_child;
                 self.src_nodes[right_h] = node.right_child_or_leaf_id;
@@ -616,18 +795,88 @@ impl ArrayTreeScratch {
             debug_assert!(node.is_leaf());
             *leaf_dst = node.threshold_or_value;
         }
+        any_default_right
+    }
+
+    /// Materializes levels `0..6` of any validated pure-numerical [`FlatTree`] (`max_depth > 6`)
+    /// into `self.tree`, padding shallow branches (`depth <= 6`) down to depth 6 and storing the
+    /// exact subtree continuation node index for every unexpanded depth-6 internal node in
+    /// `self.src_nodes[ARRAY_TREE_MAX_INTERNAL..ARRAY_TREE_MAX_HEAP_NODES]`.
+    ///
+    /// Returns `(cont_mask, any_default_right)` where bit `slot` (`0..64`) of `cont_mask` is `1`
+    /// iff depth-6 slot `slot` requires tail pointer traversal starting at
+    /// `nodes[self.cont_nodes()[slot] as usize]`, and `any_default_right` is `true` iff any
+    /// materialized top-6 internal slot routes `NaN` right (`!default_left()`).
+    #[inline(never)]
+    fn load_from_flat_tree_hybrid(&mut self, nodes: &[TreeNode]) -> (u64, bool) {
+        self.src_nodes[0] = 0;
+        let mut any_default_right = false;
+
+        for h in 0..ARRAY_TREE_MAX_INTERNAL {
+            let src = self.src_nodes[h] as usize;
+            let node = &nodes[src];
+            let left_h = (h << 1) + 1;
+            let right_h = left_h + 1;
+            if node.is_leaf() {
+                self.tree.internal[h] = ArrayInternalSlot::DUMMY;
+                self.src_nodes[left_h] = src as u32;
+                self.src_nodes[right_h] = src as u32;
+            } else {
+                let default_right = !node.default_left();
+                any_default_right |= default_right;
+                self.tree.internal[h] = ArrayInternalSlot {
+                    threshold: node.threshold_or_value,
+                    feature: node.feature,
+                    default_right,
+                };
+                self.src_nodes[left_h] = node.left_child;
+                self.src_nodes[right_h] = node.right_child_or_leaf_id;
+            }
+        }
+
+        let mut cont_mask = 0u64;
+        let leaf_src = &self.src_nodes[ARRAY_TREE_MAX_INTERNAL..ARRAY_TREE_MAX_HEAP_NODES];
+        for (slot, (leaf_dst, &src)) in self.tree.leaves.iter_mut().zip(leaf_src).enumerate() {
+            let node = &nodes[src as usize];
+            if node.is_leaf() {
+                *leaf_dst = node.threshold_or_value;
+            } else {
+                *leaf_dst = 0.0;
+                cont_mask |= 1u64 << slot;
+            }
+        }
+        (cont_mask, any_default_right)
+    }
+
+    /// Returns the fixed-size depth-6 continuation node index table populated by
+    /// [`Self::load_from_flat_tree_hybrid`].
+    #[inline(always)]
+    fn cont_nodes(&self) -> &[u32; ARRAY_TREE_MAX_LEAVES] {
+        self.src_nodes[ARRAY_TREE_MAX_INTERNAL..ARRAY_TREE_MAX_HEAP_NODES]
+            .try_into()
+            .expect("depth-6 continuation slice has exact length ARRAY_TREE_MAX_LEAVES")
     }
 }
 
 /// Evaluates whether a validated `val` (`finite` or `NaN`) routes to the right child of a
 /// [`FlatArrayTree`] split node whose threshold is non-`NaN` (`finite` or `+inf`).
 ///
-/// Intentionally uses `!(val <= threshold)` for `default_right == true` so IEEE-754 unordered
-/// `NaN` evaluates to `true` via a single `ucomisd` + `setb` without a separate `is_nan()` test.
+/// - When `MIXED_DEFAULT == false`, every materialized internal slot routes `NaN` left
+///   (`default_right == false`), so IEEE-754 `val > threshold` is exact for all finite values and
+///   `NaN` via a single `ucomisd` + `seta` with zero `default_right` load.
+/// - When `MIXED_DEFAULT == true`, `(val > threshold) | (default_right & val.partial_cmp(&threshold).is_none())`
+///   evaluates both ordered-greater (`ogt`) and unordered-`NaN` (`uno`) from a single `ucomisd`
+///   comparison because `threshold` is validated non-`NaN`.
 #[inline(always)]
 #[allow(clippy::neg_cmp_op_on_partial_ord)]
-fn eval_array_go_right(val: f64, threshold: f64, default_right: bool) -> bool {
-    if default_right {
+fn eval_array_go_right<const MIXED_DEFAULT: bool>(
+    val: f64,
+    threshold: f64,
+    default_right: bool,
+) -> bool {
+    if !MIXED_DEFAULT {
+        val > threshold
+    } else if default_right {
         !(val <= threshold)
     } else {
         val > threshold
@@ -635,10 +884,19 @@ fn eval_array_go_right(val: f64, threshold: f64, default_right: bool) -> bool {
 }
 
 /// Evaluates one branchless hop inside [`FlatArrayTree`].
+///
+/// # Safety
+/// Caller must guarantee `slot.feature as usize < matrix.feature_cols()` for `row`.
+#[allow(unsafe_code)]
 #[inline(always)]
-fn step_array_slot<R: RowHandle>(slot: &ArrayInternalSlot, row: R, idx: usize) -> usize {
-    let val = row.feature_f64(slot.feature as usize);
-    let go_right = eval_array_go_right(val, slot.threshold, slot.default_right);
+unsafe fn step_array_slot<const MIXED_DEFAULT: bool, R: FastRowHandle>(
+    slot: &ArrayInternalSlot,
+    row: R,
+    idx: usize,
+) -> usize {
+    // SAFETY: Caller guarantees `slot.feature as usize < matrix.feature_cols()`.
+    let val = unsafe { row.feature_f64_unchecked(slot.feature as usize) };
+    let go_right = eval_array_go_right::<MIXED_DEFAULT>(val, slot.threshold, slot.default_right);
     (idx << 1) + 1 + usize::from(go_right)
 }
 
@@ -646,40 +904,53 @@ fn step_array_slot<R: RowHandle>(slot: &ArrayInternalSlot, row: R, idx: usize) -
 ///
 /// Levels `0..D` are explicitly unrolled on `const D` so LLVM proves `idx < 63` statically at
 /// every level and eliminates all internal-array bounds checks.
+///
+/// # Safety
+/// Caller must guarantee every materialized `arr.internal[0..(1<<D)-1].feature` is
+/// `< matrix.feature_cols()` for `row`.
+#[allow(unsafe_code)]
 #[inline(always)]
-fn eval_array_tree_1_const<const D: usize, R: RowHandle>(arr: &FlatArrayTree, row: R) -> f64 {
-    let mut idx = step_array_slot(&arr.internal[0], row, 0);
-    if D > 1 {
-        idx = step_array_slot(&arr.internal[idx], row, idx);
-    }
-    if D > 2 {
-        idx = step_array_slot(&arr.internal[idx], row, idx);
-    }
-    if D > 3 {
-        idx = step_array_slot(&arr.internal[idx], row, idx);
-    }
-    if D > 4 {
-        idx = step_array_slot(&arr.internal[idx], row, idx);
-    }
-    if D > 5 {
-        idx = step_array_slot(&arr.internal[idx], row, idx);
+unsafe fn eval_array_tree_1_const<const D: usize, const MIXED_DEFAULT: bool, R: FastRowHandle>(
+    arr: &FlatArrayTree,
+    row: R,
+) -> f64 {
+    let mut idx = 0usize;
+    for _ in 0..D {
+        // SAFETY: Caller guarantees every materialized internal slot feature is in bounds of `row`.
+        idx = unsafe { step_array_slot::<MIXED_DEFAULT, _>(&arr.internal[idx], row, idx) };
     }
     let leaf_base = (1usize << D) - 1;
     arr.leaves[idx.wrapping_sub(leaf_base) & leaf_base]
 }
 
 /// Advances 4 rows by one level inside [`FlatArrayTree`].
+///
+/// # Safety
+/// Caller must guarantee every materialized internal slot feature is in bounds of `rows` and
+/// every `idx[k] < ARRAY_TREE_MAX_INTERNAL`.
+#[allow(unsafe_code)]
 #[inline(always)]
-fn step_array_level_4<R: RowHandle>(arr: &FlatArrayTree, idx: &mut [usize; 4], rows: &[R; 4]) {
-    idx[0] = step_array_slot(&arr.internal[idx[0]], rows[0], idx[0]);
-    idx[1] = step_array_slot(&arr.internal[idx[1]], rows[1], idx[1]);
-    idx[2] = step_array_slot(&arr.internal[idx[2]], rows[2], idx[2]);
-    idx[3] = step_array_slot(&arr.internal[idx[3]], rows[3], idx[3]);
+unsafe fn step_array_level_4<const MIXED_DEFAULT: bool, R: FastRowHandle>(
+    arr: &FlatArrayTree,
+    idx: &mut [usize; 4],
+    rows: &[R; 4],
+) {
+    for lane in 0..4 {
+        // SAFETY: Caller guarantees every materialized slot feature is in bounds of `rows`.
+        idx[lane] = unsafe {
+            step_array_slot::<MIXED_DEFAULT, _>(&arr.internal[idx[lane]], rows[lane], idx[lane])
+        };
+    }
 }
 
 /// Traverses [`FlatArrayTree`] of exact compile-time depth `D` (`1..=6`) for 4 rows in lockstep.
+///
+/// # Safety
+/// Caller must guarantee every materialized `arr.internal[0..(1<<D)-1].feature` is in bounds of
+/// `rows`.
+#[allow(unsafe_code)]
 #[inline(always)]
-fn eval_array_tree_4_const<const D: usize, R: RowHandle>(
+unsafe fn eval_array_tree_4_const<const D: usize, const MIXED_DEFAULT: bool, R: FastRowHandle>(
     arr: &FlatArrayTree,
     rows: [R; 4],
 ) -> [f64; 4] {
@@ -690,24 +961,14 @@ fn eval_array_tree_4_const<const D: usize, R: RowHandle>(
 
     let mut idx = [0usize; 4];
     for (slot_idx, &row) in idx.iter_mut().zip(&rows) {
-        let val = row.feature_f64(feat0);
-        *slot_idx = 1 + usize::from(eval_array_go_right(val, thresh0, dr0));
+        // SAFETY: Caller guarantees `feat0 < matrix.feature_cols()`.
+        let val = unsafe { row.feature_f64_unchecked(feat0) };
+        *slot_idx = 1 + usize::from(eval_array_go_right::<MIXED_DEFAULT>(val, thresh0, dr0));
     }
 
-    if D > 1 {
-        step_array_level_4(arr, &mut idx, &rows);
-    }
-    if D > 2 {
-        step_array_level_4(arr, &mut idx, &rows);
-    }
-    if D > 3 {
-        step_array_level_4(arr, &mut idx, &rows);
-    }
-    if D > 4 {
-        step_array_level_4(arr, &mut idx, &rows);
-    }
-    if D > 5 {
-        step_array_level_4(arr, &mut idx, &rows);
+    for _ in 1..D {
+        // SAFETY: Caller guarantees every materialized slot feature is in bounds of `rows`.
+        unsafe { step_array_level_4::<MIXED_DEFAULT, _>(arr, &mut idx, &rows) };
     }
 
     let leaf_base = (1usize << D) - 1;
@@ -720,21 +981,33 @@ fn eval_array_tree_4_const<const D: usize, R: RowHandle>(
 }
 
 /// Advances 8 rows by one level inside [`FlatArrayTree`].
+///
+/// # Safety
+/// Caller must guarantee every materialized internal slot feature is in bounds of `rows` and
+/// every `idx[k] < ARRAY_TREE_MAX_INTERNAL`.
+#[allow(unsafe_code)]
 #[inline(always)]
-fn step_array_level_8<R: RowHandle>(arr: &FlatArrayTree, idx: &mut [usize; 8], rows: &[R; 8]) {
-    idx[0] = step_array_slot(&arr.internal[idx[0]], rows[0], idx[0]);
-    idx[1] = step_array_slot(&arr.internal[idx[1]], rows[1], idx[1]);
-    idx[2] = step_array_slot(&arr.internal[idx[2]], rows[2], idx[2]);
-    idx[3] = step_array_slot(&arr.internal[idx[3]], rows[3], idx[3]);
-    idx[4] = step_array_slot(&arr.internal[idx[4]], rows[4], idx[4]);
-    idx[5] = step_array_slot(&arr.internal[idx[5]], rows[5], idx[5]);
-    idx[6] = step_array_slot(&arr.internal[idx[6]], rows[6], idx[6]);
-    idx[7] = step_array_slot(&arr.internal[idx[7]], rows[7], idx[7]);
+unsafe fn step_array_level_8<const MIXED_DEFAULT: bool, R: FastRowHandle>(
+    arr: &FlatArrayTree,
+    idx: &mut [usize; 8],
+    rows: &[R; 8],
+) {
+    for lane in 0..8 {
+        // SAFETY: Caller guarantees every materialized slot feature is in bounds of `rows`.
+        idx[lane] = unsafe {
+            step_array_slot::<MIXED_DEFAULT, _>(&arr.internal[idx[lane]], rows[lane], idx[lane])
+        };
+    }
 }
 
 /// Traverses [`FlatArrayTree`] of exact compile-time depth `D` (`1..=6`) for 8 rows in lockstep.
+///
+/// # Safety
+/// Caller must guarantee every materialized `arr.internal[0..(1<<D)-1].feature` is in bounds of
+/// `rows`.
+#[allow(unsafe_code)]
 #[inline(always)]
-fn eval_array_tree_8_const<const D: usize, R: RowHandle>(
+unsafe fn eval_array_tree_8_const<const D: usize, const MIXED_DEFAULT: bool, R: FastRowHandle>(
     arr: &FlatArrayTree,
     rows: [R; 8],
 ) -> [f64; 8] {
@@ -745,24 +1018,14 @@ fn eval_array_tree_8_const<const D: usize, R: RowHandle>(
 
     let mut idx = [0usize; 8];
     for (slot_idx, &row) in idx.iter_mut().zip(&rows) {
-        let val = row.feature_f64(feat0);
-        *slot_idx = 1 + usize::from(eval_array_go_right(val, thresh0, dr0));
+        // SAFETY: Caller guarantees `feat0 < matrix.feature_cols()`.
+        let val = unsafe { row.feature_f64_unchecked(feat0) };
+        *slot_idx = 1 + usize::from(eval_array_go_right::<MIXED_DEFAULT>(val, thresh0, dr0));
     }
 
-    if D > 1 {
-        step_array_level_8(arr, &mut idx, &rows);
-    }
-    if D > 2 {
-        step_array_level_8(arr, &mut idx, &rows);
-    }
-    if D > 3 {
-        step_array_level_8(arr, &mut idx, &rows);
-    }
-    if D > 4 {
-        step_array_level_8(arr, &mut idx, &rows);
-    }
-    if D > 5 {
-        step_array_level_8(arr, &mut idx, &rows);
+    for _ in 1..D {
+        // SAFETY: Caller guarantees every materialized slot feature is in bounds of `rows`.
+        unsafe { step_array_level_8::<MIXED_DEFAULT, _>(arr, &mut idx, &rows) };
     }
 
     let leaf_base = (1usize << D) - 1;
@@ -776,6 +1039,150 @@ fn eval_array_tree_8_const<const D: usize, R: RowHandle>(
         arr.leaves[idx[6].wrapping_sub(leaf_base) & leaf_base],
         arr.leaves[idx[7].wrapping_sub(leaf_base) & leaf_base],
     ]
+}
+
+/// Traverses levels `0..6` of [`FlatArrayTree`] for 1 row, returning the depth-6 slot index
+/// (`0..64`).
+///
+/// # Safety
+/// Caller must guarantee every materialized `arr.internal[0..63].feature` is in bounds of `row`.
+#[allow(unsafe_code)]
+#[inline(always)]
+unsafe fn eval_array_tree_6_slot_1<const MIXED_DEFAULT: bool, R: FastRowHandle>(
+    arr: &FlatArrayTree,
+    row: R,
+) -> usize {
+    let mut idx = 0usize;
+    for _ in 0..ARRAY_TREE_MAX_DEPTH {
+        // SAFETY: Caller guarantees every materialized slot feature is in bounds of `row`.
+        idx = unsafe { step_array_slot::<MIXED_DEFAULT, _>(&arr.internal[idx], row, idx) };
+    }
+    idx.wrapping_sub(ARRAY_TREE_MAX_INTERNAL) & ARRAY_TREE_MAX_INTERNAL
+}
+
+/// Traverses levels `0..6` of [`FlatArrayTree`] for 4 rows in lockstep, returning their depth-6
+/// slot indices (`0..64`).
+///
+/// # Safety
+/// Caller must guarantee every materialized `arr.internal[0..63].feature` is in bounds of `rows`.
+#[allow(unsafe_code)]
+#[inline(always)]
+unsafe fn eval_array_tree_6_slots_4<const MIXED_DEFAULT: bool, R: FastRowHandle>(
+    arr: &FlatArrayTree,
+    rows: [R; 4],
+) -> [usize; 4] {
+    let root = arr.internal[0];
+    let feat0 = root.feature as usize;
+    let thresh0 = root.threshold;
+    let dr0 = root.default_right;
+
+    let mut idx = [0usize; 4];
+    for (slot_idx, &row) in idx.iter_mut().zip(&rows) {
+        // SAFETY: Caller guarantees `feat0 < matrix.feature_cols()`.
+        let val = unsafe { row.feature_f64_unchecked(feat0) };
+        *slot_idx = 1 + usize::from(eval_array_go_right::<MIXED_DEFAULT>(val, thresh0, dr0));
+    }
+    for _ in 1..ARRAY_TREE_MAX_DEPTH {
+        // SAFETY: Caller guarantees every materialized slot feature is in bounds of `rows`.
+        unsafe { step_array_level_4::<MIXED_DEFAULT, _>(arr, &mut idx, &rows) };
+    }
+
+    [
+        idx[0].wrapping_sub(ARRAY_TREE_MAX_INTERNAL) & ARRAY_TREE_MAX_INTERNAL,
+        idx[1].wrapping_sub(ARRAY_TREE_MAX_INTERNAL) & ARRAY_TREE_MAX_INTERNAL,
+        idx[2].wrapping_sub(ARRAY_TREE_MAX_INTERNAL) & ARRAY_TREE_MAX_INTERNAL,
+        idx[3].wrapping_sub(ARRAY_TREE_MAX_INTERNAL) & ARRAY_TREE_MAX_INTERNAL,
+    ]
+}
+
+/// Traverses levels `0..6` of [`FlatArrayTree`] for 8 rows in lockstep, returning their depth-6
+/// slot indices (`0..64`).
+///
+/// # Safety
+/// Caller must guarantee every materialized `arr.internal[0..63].feature` is in bounds of `rows`.
+#[allow(unsafe_code)]
+#[inline(always)]
+unsafe fn eval_array_tree_6_slots_8<const MIXED_DEFAULT: bool, R: FastRowHandle>(
+    arr: &FlatArrayTree,
+    rows: [R; 8],
+) -> [usize; 8] {
+    let root = arr.internal[0];
+    let feat0 = root.feature as usize;
+    let thresh0 = root.threshold;
+    let dr0 = root.default_right;
+
+    let mut idx = [0usize; 8];
+    for (slot_idx, &row) in idx.iter_mut().zip(&rows) {
+        // SAFETY: Caller guarantees `feat0 < matrix.feature_cols()`.
+        let val = unsafe { row.feature_f64_unchecked(feat0) };
+        *slot_idx = 1 + usize::from(eval_array_go_right::<MIXED_DEFAULT>(val, thresh0, dr0));
+    }
+    for _ in 1..ARRAY_TREE_MAX_DEPTH {
+        // SAFETY: Caller guarantees every materialized slot feature is in bounds of `rows`.
+        unsafe { step_array_level_8::<MIXED_DEFAULT, _>(arr, &mut idx, &rows) };
+    }
+
+    [
+        idx[0].wrapping_sub(ARRAY_TREE_MAX_INTERNAL) & ARRAY_TREE_MAX_INTERNAL,
+        idx[1].wrapping_sub(ARRAY_TREE_MAX_INTERNAL) & ARRAY_TREE_MAX_INTERNAL,
+        idx[2].wrapping_sub(ARRAY_TREE_MAX_INTERNAL) & ARRAY_TREE_MAX_INTERNAL,
+        idx[3].wrapping_sub(ARRAY_TREE_MAX_INTERNAL) & ARRAY_TREE_MAX_INTERNAL,
+        idx[4].wrapping_sub(ARRAY_TREE_MAX_INTERNAL) & ARRAY_TREE_MAX_INTERNAL,
+        idx[5].wrapping_sub(ARRAY_TREE_MAX_INTERNAL) & ARRAY_TREE_MAX_INTERNAL,
+        idx[6].wrapping_sub(ARRAY_TREE_MAX_INTERNAL) & ARRAY_TREE_MAX_INTERNAL,
+        idx[7].wrapping_sub(ARRAY_TREE_MAX_INTERNAL) & ARRAY_TREE_MAX_INTERNAL,
+    ]
+}
+
+/// Finishes numerical traversal starting from a validated node index `idx`, returning the
+/// terminal leaf value without per-hop node or feature bounds checks.
+///
+/// # Safety
+/// Caller must guarantee `nodes` comes from a validated pure-numerical [`FlatTree`],
+/// `idx < nodes.len()`, and `tree.n_features() <= matrix.feature_cols()` for `row`.
+#[allow(unsafe_code)]
+#[inline(always)]
+unsafe fn finish_numerical_val_from_idx_unchecked<R: FastRowHandle>(
+    nodes: &[TreeNode],
+    mut idx: usize,
+    row: R,
+) -> f64 {
+    loop {
+        debug_assert!(idx < nodes.len());
+        // SAFETY: `FlatTree::try_new` validates every child index `< nodes.len()`, and caller
+        // guarantees initial `idx < nodes.len()`.
+        let node = unsafe { nodes.get_unchecked(idx) };
+        if node.is_leaf() {
+            return node.threshold_or_value;
+        }
+        // SAFETY: `FlatTree::try_new` validates `node.feature < tree.n_features() <= feature_cols`.
+        let val = unsafe { row.feature_f64_unchecked(node.feature as usize) };
+        idx = step_numerical_val(node, val);
+    }
+}
+
+/// Finishes numerical traversal starting from a validated known-internal node `idx`, returning
+/// the terminal leaf value without a redundant initial `is_leaf()` branch or bounds checks.
+///
+/// # Safety
+/// Caller must guarantee `nodes` comes from a validated pure-numerical [`FlatTree`],
+/// `idx < nodes.len()` with `!nodes[idx].is_leaf()`, and `tree.n_features() <= matrix.feature_cols()`.
+#[allow(unsafe_code)]
+#[inline(always)]
+unsafe fn finish_numerical_from_internal<R: FastRowHandle>(
+    nodes: &[TreeNode],
+    idx: usize,
+    row: R,
+) -> f64 {
+    debug_assert!(idx < nodes.len());
+    // SAFETY: Caller guarantees `idx < nodes.len()`.
+    let first = unsafe { nodes.get_unchecked(idx) };
+    debug_assert!(!first.is_leaf());
+    // SAFETY: `FlatTree::try_new` validates `first.feature < tree.n_features() <= feature_cols`.
+    let val = unsafe { row.feature_f64_unchecked(first.feature as usize) };
+    let cur = step_numerical_val(first, val);
+    // SAFETY: `FlatTree::try_new` validates every child index `< nodes.len()`.
+    unsafe { finish_numerical_val_from_idx_unchecked(nodes, cur, row) }
 }
 
 /// Finishes numerical traversal starting from node index `idx`, returning the terminal leaf node.
@@ -794,30 +1201,34 @@ fn finish_numerical_leaf_from_idx<R: RowHandle>(
     }
 }
 
-/// Finishes 4-row lockstep numerical traversal starting from already-advanced node indices `idx`.
+/// Finishes 4-row lockstep numerical traversal starting from validated node indices `idx`.
+///
+/// # Safety
+/// Caller must guarantee `nodes` comes from a validated pure-numerical [`FlatTree`], every
+/// `idx[k] < nodes.len()`, and `tree.n_features() <= matrix.feature_cols()` for `rows`.
+#[allow(unsafe_code)]
 #[inline]
-fn finish_numerical_4_from_idx<R: RowHandle>(
+unsafe fn finish_numerical_4_from_idx<R: FastRowHandle>(
     nodes: &[TreeNode],
     mut idx: [usize; 4],
     rows: [R; 4],
 ) -> [f64; 4] {
     loop {
-        let n0 = &nodes[idx[0]];
-        let n1 = &nodes[idx[1]];
-        let n2 = &nodes[idx[2]];
-        let n3 = &nodes[idx[3]];
-        if ((n0.flags | n1.flags | n2.flags | n3.flags) & NODE_FLAG_IS_LEAF) != 0 {
-            return [
-                finish_numerical_leaf_from_idx(nodes, idx[0], rows[0]).threshold_or_value,
-                finish_numerical_leaf_from_idx(nodes, idx[1], rows[1]).threshold_or_value,
-                finish_numerical_leaf_from_idx(nodes, idx[2], rows[2]).threshold_or_value,
-                finish_numerical_leaf_from_idx(nodes, idx[3], rows[3]).threshold_or_value,
-            ];
+        let ns: [&TreeNode; 4] = core::array::from_fn(|k| {
+            // SAFETY: Validated `FlatTree` child indices and caller initial `idx[k]` are `< nodes.len()`.
+            unsafe { nodes.get_unchecked(idx[k]) }
+        });
+        if ((ns[0].flags | ns[1].flags | ns[2].flags | ns[3].flags) & NODE_FLAG_IS_LEAF) != 0 {
+            return core::array::from_fn(|k| {
+                // SAFETY: Validated `FlatTree` invariants and caller bounds hold for lane `k`.
+                unsafe { finish_numerical_val_from_idx_unchecked(nodes, idx[k], rows[k]) }
+            });
         }
-        idx[0] = step_numerical_val(n0, rows[0].feature_f64(n0.feature as usize));
-        idx[1] = step_numerical_val(n1, rows[1].feature_f64(n1.feature as usize));
-        idx[2] = step_numerical_val(n2, rows[2].feature_f64(n2.feature as usize));
-        idx[3] = step_numerical_val(n3, rows[3].feature_f64(n3.feature as usize));
+        for k in 0..4 {
+            // SAFETY: `FlatTree::try_new` validates `ns[k].feature < tree.n_features() <= feature_cols`.
+            let val = unsafe { rows[k].feature_f64_unchecked(ns[k].feature as usize) };
+            idx[k] = step_numerical_val(ns[k], val);
+        }
     }
 }
 
@@ -836,91 +1247,163 @@ fn eval_tree_numerical_1<R: RowHandle>(nodes: &[TreeNode], row: R) -> f64 {
 
 /// Traverses a pure-numerical tree for four validated rows simultaneously in lockstep to overlap
 /// four independent cache-line pointer chains and branchless `cmov` evaluations in flight.
+///
+/// # Safety
+/// Caller must guarantee `nodes` comes from a validated pure-numerical [`FlatTree`] and
+/// `tree.n_features() <= matrix.feature_cols()` for `rows`.
+#[allow(unsafe_code)]
 #[inline]
-fn eval_tree_numerical_4<R: RowHandle>(nodes: &[TreeNode], rows: [R; 4]) -> [f64; 4] {
-    let root = &nodes[0];
+unsafe fn eval_tree_numerical_4<R: FastRowHandle>(nodes: &[TreeNode], rows: [R; 4]) -> [f64; 4] {
+    // SAFETY: Validated `FlatTree` always has `nodes.len() >= 1`.
+    let root = unsafe { nodes.get_unchecked(0) };
     if root.is_leaf() {
         return [root.threshold_or_value; 4];
     }
     let feat0 = root.feature as usize;
-    let idx = [
-        step_numerical_val(root, rows[0].feature_f64(feat0)),
-        step_numerical_val(root, rows[1].feature_f64(feat0)),
-        step_numerical_val(root, rows[2].feature_f64(feat0)),
-        step_numerical_val(root, rows[3].feature_f64(feat0)),
-    ];
-    finish_numerical_4_from_idx(nodes, idx, rows)
+    let idx: [usize; 4] = core::array::from_fn(|k| {
+        // SAFETY: `FlatTree::try_new` validates `feat0 < tree.n_features() <= feature_cols`.
+        let val = unsafe { rows[k].feature_f64_unchecked(feat0) };
+        step_numerical_val(root, val)
+    });
+    // SAFETY: Validated `FlatTree` child indices and caller bounds hold.
+    unsafe { finish_numerical_4_from_idx(nodes, idx, rows) }
+}
+
+/// Finishes 8-row lockstep numerical traversal starting from validated node indices `idx`,
+/// degrading gracefully to 4-row lockstep per half on early leaf hits.
+///
+/// # Safety
+/// Caller must guarantee `nodes` comes from a validated pure-numerical [`FlatTree`], every
+/// `idx[k] < nodes.len()`, and `tree.n_features() <= matrix.feature_cols()` for `rows`.
+#[allow(unsafe_code)]
+#[inline(never)]
+unsafe fn finish_numerical_8_from_idx<R: FastRowHandle>(
+    nodes: &[TreeNode],
+    mut idx: [usize; 8],
+    rows: [R; 8],
+) -> [f64; 8] {
+    loop {
+        let ns: [&TreeNode; 8] = core::array::from_fn(|k| {
+            // SAFETY: Validated `FlatTree` child indices and caller initial `idx[k]` are `< nodes.len()`.
+            unsafe { nodes.get_unchecked(idx[k]) }
+        });
+        let lo_flags = ns[0].flags | ns[1].flags | ns[2].flags | ns[3].flags;
+        let hi_flags = ns[4].flags | ns[5].flags | ns[6].flags | ns[7].flags;
+        if ((lo_flags | hi_flags) & NODE_FLAG_IS_LEAF) != 0 {
+            let [v0, v1, v2, v3] = if (lo_flags & NODE_FLAG_IS_LEAF) == 0 {
+                // SAFETY: Validated `FlatTree` invariants and caller bounds hold for lanes `0..4`.
+                unsafe {
+                    finish_numerical_4_from_idx(
+                        nodes,
+                        [idx[0], idx[1], idx[2], idx[3]],
+                        [rows[0], rows[1], rows[2], rows[3]],
+                    )
+                }
+            } else {
+                core::array::from_fn(|k| {
+                    // SAFETY: Validated `FlatTree` invariants and caller bounds hold for lane `k`.
+                    unsafe { finish_numerical_val_from_idx_unchecked(nodes, idx[k], rows[k]) }
+                })
+            };
+            let [v4, v5, v6, v7] = if (hi_flags & NODE_FLAG_IS_LEAF) == 0 {
+                // SAFETY: Validated `FlatTree` invariants and caller bounds hold for lanes `4..8`.
+                unsafe {
+                    finish_numerical_4_from_idx(
+                        nodes,
+                        [idx[4], idx[5], idx[6], idx[7]],
+                        [rows[4], rows[5], rows[6], rows[7]],
+                    )
+                }
+            } else {
+                core::array::from_fn(|k| {
+                    // SAFETY: Validated `FlatTree` invariants and caller bounds hold for lane `k + 4`.
+                    unsafe {
+                        finish_numerical_val_from_idx_unchecked(nodes, idx[k + 4], rows[k + 4])
+                    }
+                })
+            };
+            return [v0, v1, v2, v3, v4, v5, v6, v7];
+        }
+        for k in 0..8 {
+            // SAFETY: `FlatTree::try_new` validates `ns[k].feature < tree.n_features() <= feature_cols`.
+            let val = unsafe { rows[k].feature_f64_unchecked(ns[k].feature as usize) };
+            idx[k] = step_numerical_val(ns[k], val);
+        }
+    }
+}
+
+/// Finishes 4-row lockstep numerical traversal starting from known-internal nodes `idx`
+/// (stepping one level unconditionally before checking leaf flags).
+///
+/// # Safety
+/// Caller must guarantee `nodes` comes from a validated pure-numerical [`FlatTree`], every
+/// `idx[k] < nodes.len()` with `!nodes[idx[k]].is_leaf()`, and `tree.n_features() <= matrix.feature_cols()`.
+#[allow(unsafe_code)]
+#[inline(always)]
+unsafe fn finish_numerical_4_from_internal<R: FastRowHandle>(
+    nodes: &[TreeNode],
+    idx: [usize; 4],
+    rows: [R; 4],
+) -> [f64; 4] {
+    let next: [usize; 4] = core::array::from_fn(|k| {
+        // SAFETY: Caller guarantees `idx[k] < nodes.len()` and `!nodes[idx[k]].is_leaf()`.
+        let node = unsafe { nodes.get_unchecked(idx[k]) };
+        debug_assert!(!node.is_leaf());
+        // SAFETY: `FlatTree::try_new` validates `node.feature < tree.n_features() <= feature_cols`.
+        let val = unsafe { rows[k].feature_f64_unchecked(node.feature as usize) };
+        step_numerical_val(node, val)
+    });
+    // SAFETY: Validated `FlatTree` child indices and caller bounds hold.
+    unsafe { finish_numerical_4_from_idx(nodes, next, rows) }
+}
+
+/// Finishes 8-row lockstep numerical traversal starting from known-internal nodes `idx`
+/// (stepping one level unconditionally before checking leaf flags).
+///
+/// # Safety
+/// Caller must guarantee `nodes` comes from a validated pure-numerical [`FlatTree`], every
+/// `idx[k] < nodes.len()` with `!nodes[idx[k]].is_leaf()`, and `tree.n_features() <= matrix.feature_cols()`.
+#[allow(unsafe_code)]
+#[inline(always)]
+unsafe fn finish_numerical_8_from_internal<R: FastRowHandle>(
+    nodes: &[TreeNode],
+    idx: [usize; 8],
+    rows: [R; 8],
+) -> [f64; 8] {
+    let next: [usize; 8] = core::array::from_fn(|k| {
+        // SAFETY: Caller guarantees `idx[k] < nodes.len()` and `!nodes[idx[k]].is_leaf()`.
+        let node = unsafe { nodes.get_unchecked(idx[k]) };
+        debug_assert!(!node.is_leaf());
+        // SAFETY: `FlatTree::try_new` validates `node.feature < tree.n_features() <= feature_cols`.
+        let val = unsafe { rows[k].feature_f64_unchecked(node.feature as usize) };
+        step_numerical_val(node, val)
+    });
+    // SAFETY: Validated `FlatTree` child indices and caller bounds hold.
+    unsafe { finish_numerical_8_from_idx(nodes, next, rows) }
 }
 
 /// Traverses a pure-numerical tree (`max_depth > 6` or small tiles) for eight validated rows
 /// simultaneously in lockstep, degrading gracefully to 4-row lockstep per half on early leaf hits.
+///
+/// # Safety
+/// Caller must guarantee `nodes` comes from a validated pure-numerical [`FlatTree`] and
+/// `tree.n_features() <= matrix.feature_cols()` for `rows`.
+#[allow(unsafe_code)]
 #[inline(always)]
-fn eval_tree_numerical_8<R: RowHandle>(nodes: &[TreeNode], rows: [R; 8]) -> [f64; 8] {
-    let root = &nodes[0];
+unsafe fn eval_tree_numerical_8<R: FastRowHandle>(nodes: &[TreeNode], rows: [R; 8]) -> [f64; 8] {
+    // SAFETY: Validated `FlatTree` always has `nodes.len() >= 1`.
+    let root = unsafe { nodes.get_unchecked(0) };
     if root.is_leaf() {
         return [root.threshold_or_value; 8];
     }
     let feat0 = root.feature as usize;
-    let mut i0 = step_numerical_val(root, rows[0].feature_f64(feat0));
-    let mut i1 = step_numerical_val(root, rows[1].feature_f64(feat0));
-    let mut i2 = step_numerical_val(root, rows[2].feature_f64(feat0));
-    let mut i3 = step_numerical_val(root, rows[3].feature_f64(feat0));
-    let mut i4 = step_numerical_val(root, rows[4].feature_f64(feat0));
-    let mut i5 = step_numerical_val(root, rows[5].feature_f64(feat0));
-    let mut i6 = step_numerical_val(root, rows[6].feature_f64(feat0));
-    let mut i7 = step_numerical_val(root, rows[7].feature_f64(feat0));
-
-    loop {
-        let n0 = &nodes[i0];
-        let n1 = &nodes[i1];
-        let n2 = &nodes[i2];
-        let n3 = &nodes[i3];
-        let n4 = &nodes[i4];
-        let n5 = &nodes[i5];
-        let n6 = &nodes[i6];
-        let n7 = &nodes[i7];
-        let lo_flags = n0.flags | n1.flags | n2.flags | n3.flags;
-        let hi_flags = n4.flags | n5.flags | n6.flags | n7.flags;
-        if ((lo_flags | hi_flags) & NODE_FLAG_IS_LEAF) != 0 {
-            let [v0, v1, v2, v3] = if (lo_flags & NODE_FLAG_IS_LEAF) == 0 {
-                finish_numerical_4_from_idx(
-                    nodes,
-                    [i0, i1, i2, i3],
-                    [rows[0], rows[1], rows[2], rows[3]],
-                )
-            } else {
-                [
-                    finish_numerical_leaf_from_idx(nodes, i0, rows[0]).threshold_or_value,
-                    finish_numerical_leaf_from_idx(nodes, i1, rows[1]).threshold_or_value,
-                    finish_numerical_leaf_from_idx(nodes, i2, rows[2]).threshold_or_value,
-                    finish_numerical_leaf_from_idx(nodes, i3, rows[3]).threshold_or_value,
-                ]
-            };
-            let [v4, v5, v6, v7] = if (hi_flags & NODE_FLAG_IS_LEAF) == 0 {
-                finish_numerical_4_from_idx(
-                    nodes,
-                    [i4, i5, i6, i7],
-                    [rows[4], rows[5], rows[6], rows[7]],
-                )
-            } else {
-                [
-                    finish_numerical_leaf_from_idx(nodes, i4, rows[4]).threshold_or_value,
-                    finish_numerical_leaf_from_idx(nodes, i5, rows[5]).threshold_or_value,
-                    finish_numerical_leaf_from_idx(nodes, i6, rows[6]).threshold_or_value,
-                    finish_numerical_leaf_from_idx(nodes, i7, rows[7]).threshold_or_value,
-                ]
-            };
-            return [v0, v1, v2, v3, v4, v5, v6, v7];
-        }
-        i0 = step_numerical_val(n0, rows[0].feature_f64(n0.feature as usize));
-        i1 = step_numerical_val(n1, rows[1].feature_f64(n1.feature as usize));
-        i2 = step_numerical_val(n2, rows[2].feature_f64(n2.feature as usize));
-        i3 = step_numerical_val(n3, rows[3].feature_f64(n3.feature as usize));
-        i4 = step_numerical_val(n4, rows[4].feature_f64(n4.feature as usize));
-        i5 = step_numerical_val(n5, rows[5].feature_f64(n5.feature as usize));
-        i6 = step_numerical_val(n6, rows[6].feature_f64(n6.feature as usize));
-        i7 = step_numerical_val(n7, rows[7].feature_f64(n7.feature as usize));
-    }
+    let idx: [usize; 8] = core::array::from_fn(|k| {
+        // SAFETY: `FlatTree::try_new` validates `feat0 < tree.n_features() <= feature_cols`.
+        let val = unsafe { rows[k].feature_f64_unchecked(feat0) };
+        step_numerical_val(root, val)
+    });
+    // SAFETY: Validated `FlatTree` child indices and caller bounds hold.
+    unsafe { finish_numerical_8_from_idx(nodes, idx, rows) }
 }
 
 /// Traverses a general (numerical + optional categorical) tree for one validated row, returning
@@ -1045,8 +1528,17 @@ fn parallel_for_each_row_out<F>(
 
 /// Evaluates one compile-time depth `D` [`FlatArrayTree`] across a scalar (`num_outputs == 1`)
 /// output tile using 8-row, 4-row, and 1-row unrolling.
+///
+/// # Safety
+/// Caller must guarantee `row_start + tile_out.len() <= matrix.n_rows()` and every materialized
+/// slot feature in `arr.internal[0..(1<<D)-1]` is `< matrix.feature_cols()`.
+#[allow(unsafe_code)]
 #[inline(never)]
-fn eval_array_tree_tile_scalar_const<const D: usize, M: MatrixRows>(
+unsafe fn eval_array_tree_tile_scalar_const<
+    const D: usize,
+    const MIXED_DEFAULT: bool,
+    M: MatrixRows,
+>(
     arr: &FlatArrayTree,
     matrix: &M,
     row_start: usize,
@@ -1055,29 +1547,161 @@ fn eval_array_tree_tile_scalar_const<const D: usize, M: MatrixRows>(
     let tile_rows = tile_out.len();
     let mut lr = 0usize;
     while lr + 8 <= tile_rows {
-        let vals = eval_array_tree_8_const::<D, _>(arr, matrix.rows8(row_start + lr));
+        // SAFETY: Caller guarantees `row_start + lr + 8 <= matrix.n_rows()`.
+        let rows = unsafe { matrix.fast_rows8(row_start + lr) };
+        // SAFETY: Caller guarantees every materialized slot feature `< matrix.feature_cols()`.
+        let vals = unsafe { eval_array_tree_8_const::<D, MIXED_DEFAULT, _>(arr, rows) };
         for (dst, val) in tile_out[lr..lr + 8].iter_mut().zip(vals) {
             *dst += val;
         }
         lr += 8;
     }
     if lr + 4 <= tile_rows {
-        let vals = eval_array_tree_4_const::<D, _>(arr, matrix.rows4(row_start + lr));
+        // SAFETY: Caller guarantees `row_start + lr + 4 <= matrix.n_rows()`.
+        let rows = unsafe { matrix.fast_rows4(row_start + lr) };
+        // SAFETY: Caller guarantees every materialized slot feature `< matrix.feature_cols()`.
+        let vals = unsafe { eval_array_tree_4_const::<D, MIXED_DEFAULT, _>(arr, rows) };
         for (dst, val) in tile_out[lr..lr + 4].iter_mut().zip(vals) {
             *dst += val;
         }
         lr += 4;
     }
     while lr < tile_rows {
-        tile_out[lr] += eval_array_tree_1_const::<D, _>(arr, matrix.row(row_start + lr));
+        // SAFETY: Caller guarantees `row_start + lr < matrix.n_rows()`.
+        let row = unsafe { matrix.fast_row(row_start + lr) };
+        // SAFETY: Caller guarantees every materialized slot feature `< matrix.feature_cols()`.
+        tile_out[lr] += unsafe { eval_array_tree_1_const::<D, MIXED_DEFAULT, _>(arr, row) };
         lr += 1;
     }
 }
 
-/// Evaluates one pure-numerical [`FlatTree`] via pointer chasing across a scalar
-/// (`num_outputs == 1`) output tile using 8-row, 4-row, and 1-row unrolling.
+/// Evaluates a sub-tile of `sub_len <= HYBRID_SUB_TILE` rows for a hybrid (`max_depth > 6`)
+/// tree into `tile_vals[..sub_len]`:
+/// 1. Executes 6 branchless [`FlatArrayTree`] hops across all rows (8x/4x/1x lockstep), storing
+///    depth-6 leaf values and branchlessly compacting continuing `(local_row, node_idx)` pairs.
+/// 2. Finishes only the compacted minority tail in 8x/4x/1x lockstep pointer traversal.
+///
+/// # Safety
+/// Caller must guarantee `sub_len <= HYBRID_SUB_TILE`, `sub_row_base + sub_len <= matrix.n_rows()`,
+/// `nodes` comes from a validated pure-numerical [`FlatTree`] with `tree.n_features() <= matrix.feature_cols()`,
+/// and `(arr, cont_nodes, cont_mask)` were populated from `nodes` via [`ArrayTreeScratch::load_from_flat_tree_hybrid`].
+#[allow(unsafe_code, clippy::too_many_arguments)]
+#[inline(always)]
+unsafe fn eval_hybrid_tree_subtile<const MIXED_DEFAULT: bool, M: MatrixRows>(
+    arr: &FlatArrayTree,
+    cont_nodes: &[u32; ARRAY_TREE_MAX_LEAVES],
+    cont_mask: u64,
+    nodes: &[TreeNode],
+    matrix: &M,
+    sub_row_base: usize,
+    sub_len: usize,
+    tile_vals: &mut [f64; HYBRID_SUB_TILE],
+    tail_rows: &mut [u16; HYBRID_SUB_TILE],
+    tail_nodes: &mut [u32; HYBRID_SUB_TILE],
+) {
+    debug_assert!(sub_len <= HYBRID_SUB_TILE);
+    const MASK: usize = HYBRID_SUB_TILE - 1;
+    let mut tail_count = 0usize;
+
+    let mut lr = 0usize;
+    while lr + 8 <= sub_len {
+        // SAFETY: Caller guarantees `sub_row_base + lr + 8 <= matrix.n_rows()`.
+        let rows = unsafe { matrix.fast_rows8(sub_row_base + lr) };
+        // SAFETY: Caller guarantees every materialized slot feature `< matrix.feature_cols()`.
+        let slots = unsafe { eval_array_tree_6_slots_8::<MIXED_DEFAULT, _>(arr, rows) };
+        let out_slice = &mut tile_vals[lr..lr + 8];
+        for lane in 0..8 {
+            let slot = slots[lane];
+            out_slice[lane] = arr.leaves[slot];
+            let is_cont = ((cont_mask >> slot) & 1) as usize;
+            tail_rows[tail_count & MASK] = (lr + lane) as u16;
+            tail_nodes[tail_count & MASK] = cont_nodes[slot];
+            tail_count += is_cont;
+        }
+        lr += 8;
+    }
+    if lr + 4 <= sub_len {
+        // SAFETY: Caller guarantees `sub_row_base + lr + 4 <= matrix.n_rows()`.
+        let rows = unsafe { matrix.fast_rows4(sub_row_base + lr) };
+        // SAFETY: Caller guarantees every materialized slot feature `< matrix.feature_cols()`.
+        let slots = unsafe { eval_array_tree_6_slots_4::<MIXED_DEFAULT, _>(arr, rows) };
+        let out_slice = &mut tile_vals[lr..lr + 4];
+        for lane in 0..4 {
+            let slot = slots[lane];
+            out_slice[lane] = arr.leaves[slot];
+            let is_cont = ((cont_mask >> slot) & 1) as usize;
+            tail_rows[tail_count & MASK] = (lr + lane) as u16;
+            tail_nodes[tail_count & MASK] = cont_nodes[slot];
+            tail_count += is_cont;
+        }
+        lr += 4;
+    }
+    while lr < sub_len {
+        // SAFETY: Caller guarantees `sub_row_base + lr < matrix.n_rows()`.
+        let row = unsafe { matrix.fast_row(sub_row_base + lr) };
+        // SAFETY: Caller guarantees every materialized slot feature `< matrix.feature_cols()`.
+        let slot = unsafe { eval_array_tree_6_slot_1::<MIXED_DEFAULT, _>(arr, row) };
+        tile_vals[lr] = arr.leaves[slot];
+        let is_cont = ((cont_mask >> slot) & 1) as usize;
+        tail_rows[tail_count & MASK] = lr as u16;
+        tail_nodes[tail_count & MASK] = cont_nodes[slot];
+        tail_count += is_cont;
+        lr += 1;
+    }
+
+    let mut ti = 0usize;
+    while ti + 8 <= tail_count {
+        let local_rows: [usize; 8] = core::array::from_fn(|k| tail_rows[ti + k] as usize);
+        let node_ids: [usize; 8] = core::array::from_fn(|k| tail_nodes[ti + k] as usize);
+        let rows: [M::FastRow<'_>; 8] = core::array::from_fn(|k| {
+            // SAFETY: Every compacted `local_rows[k] < sub_len`, so `sub_row_base + local_rows[k] < n_rows`.
+            unsafe { matrix.fast_row(sub_row_base + local_rows[k]) }
+        });
+        // SAFETY: Every compacted `node_ids[k]` came from a set bit of `cont_mask`, which is a
+        // validated internal node index `< nodes.len()`, and feature bounds hold.
+        let vals = unsafe { finish_numerical_8_from_internal(nodes, node_ids, rows) };
+        for k in 0..8 {
+            tile_vals[local_rows[k] & MASK] = vals[k];
+        }
+        ti += 8;
+    }
+    if ti + 4 <= tail_count {
+        let local_rows: [usize; 4] = core::array::from_fn(|k| tail_rows[ti + k] as usize);
+        let node_ids: [usize; 4] = core::array::from_fn(|k| tail_nodes[ti + k] as usize);
+        let rows: [M::FastRow<'_>; 4] = core::array::from_fn(|k| {
+            // SAFETY: Every compacted `local_rows[k] < sub_len`, so `sub_row_base + local_rows[k] < n_rows`.
+            unsafe { matrix.fast_row(sub_row_base + local_rows[k]) }
+        });
+        // SAFETY: Every compacted `node_ids[k]` is a validated internal node index `< nodes.len()`.
+        let vals = unsafe { finish_numerical_4_from_internal(nodes, node_ids, rows) };
+        for k in 0..4 {
+            tile_vals[local_rows[k] & MASK] = vals[k];
+        }
+        ti += 4;
+    }
+    while ti < tail_count {
+        let r = tail_rows[ti] as usize;
+        // SAFETY: `r < sub_len`, so `sub_row_base + r < matrix.n_rows()`.
+        let row = unsafe { matrix.fast_row(sub_row_base + r) };
+        // SAFETY: `tail_nodes[ti]` is a validated internal node index `< nodes.len()`.
+        tile_vals[r & MASK] =
+            unsafe { finish_numerical_from_internal(nodes, tail_nodes[ti] as usize, row) };
+        ti += 1;
+    }
+}
+
+/// Evaluates one dense-tail hybrid (`max_depth > 6`, all 64 depth-6 slots are internal nodes)
+/// across a scalar (`num_outputs == 1`) output tile.
+///
+/// # Safety
+/// Caller must guarantee `row_start + tile_out.len() <= matrix.n_rows()`,
+/// `tree.n_features() <= matrix.feature_cols()`, and every `cont_nodes[0..64]` is a valid
+/// internal node index `< nodes.len()`.
+#[allow(unsafe_code)]
 #[inline(never)]
-fn eval_pointer_tree_tile_scalar<M: MatrixRows>(
+unsafe fn eval_hybrid_dense_tree_tile_scalar<const MIXED_DEFAULT: bool, M: MatrixRows>(
+    arr: &FlatArrayTree,
+    cont_nodes: &[u32; ARRAY_TREE_MAX_LEAVES],
     nodes: &[TreeNode],
     matrix: &M,
     row_start: usize,
@@ -1086,28 +1710,145 @@ fn eval_pointer_tree_tile_scalar<M: MatrixRows>(
     let tile_rows = tile_out.len();
     let mut lr = 0usize;
     while lr + 8 <= tile_rows {
-        let vals = eval_tree_numerical_8(nodes, matrix.rows8(row_start + lr));
+        // SAFETY: Caller guarantees `row_start + lr + 8 <= matrix.n_rows()`.
+        let rows = unsafe { matrix.fast_rows8(row_start + lr) };
+        // SAFETY: Caller guarantees every materialized slot feature `< matrix.feature_cols()`.
+        let slots = unsafe { eval_array_tree_6_slots_8::<MIXED_DEFAULT, _>(arr, rows) };
+        let node_ids: [usize; 8] = core::array::from_fn(|k| cont_nodes[slots[k]] as usize);
+        // SAFETY: Caller guarantees every `cont_nodes[0..64]` is a valid internal node index.
+        let vals = unsafe { finish_numerical_8_from_internal(nodes, node_ids, rows) };
         for (dst, val) in tile_out[lr..lr + 8].iter_mut().zip(vals) {
             *dst += val;
         }
         lr += 8;
     }
     if lr + 4 <= tile_rows {
-        let vals = eval_tree_numerical_4(nodes, matrix.rows4(row_start + lr));
+        // SAFETY: Caller guarantees `row_start + lr + 4 <= matrix.n_rows()`.
+        let rows = unsafe { matrix.fast_rows4(row_start + lr) };
+        // SAFETY: Caller guarantees every materialized slot feature `< matrix.feature_cols()`.
+        let slots = unsafe { eval_array_tree_6_slots_4::<MIXED_DEFAULT, _>(arr, rows) };
+        let node_ids: [usize; 4] = core::array::from_fn(|k| cont_nodes[slots[k]] as usize);
+        // SAFETY: Caller guarantees every `cont_nodes[0..64]` is a valid internal node index.
+        let vals = unsafe { finish_numerical_4_from_internal(nodes, node_ids, rows) };
         for (dst, val) in tile_out[lr..lr + 4].iter_mut().zip(vals) {
             *dst += val;
         }
         lr += 4;
     }
     while lr < tile_rows {
-        tile_out[lr] += eval_tree_numerical_1(nodes, matrix.row(row_start + lr));
+        // SAFETY: Caller guarantees `row_start + lr < matrix.n_rows()`.
+        let row = unsafe { matrix.fast_row(row_start + lr) };
+        // SAFETY: Caller guarantees every materialized slot feature `< matrix.feature_cols()`.
+        let slot = unsafe { eval_array_tree_6_slot_1::<MIXED_DEFAULT, _>(arr, row) };
+        // SAFETY: Caller guarantees every `cont_nodes[0..64]` is a valid internal node index.
+        tile_out[lr] +=
+            unsafe { finish_numerical_from_internal(nodes, cont_nodes[slot] as usize, row) };
+        lr += 1;
+    }
+}
+
+/// Evaluates one sparse-tail hybrid (`max_depth > 6`, mixed depth-6 leaves & continuations)
+/// across a scalar (`num_outputs == 1`) output tile.
+///
+/// # Safety
+/// Caller must guarantee `row_start + tile_out.len() <= matrix.n_rows()`,
+/// `tree.n_features() <= matrix.feature_cols()`, and `(arr, cont_nodes, cont_mask)` were
+/// populated from `nodes` via [`ArrayTreeScratch::load_from_flat_tree_hybrid`].
+#[allow(unsafe_code)]
+#[inline(never)]
+unsafe fn eval_hybrid_sparse_tree_tile_scalar<const MIXED_DEFAULT: bool, M: MatrixRows>(
+    arr: &FlatArrayTree,
+    cont_nodes: &[u32; ARRAY_TREE_MAX_LEAVES],
+    cont_mask: u64,
+    nodes: &[TreeNode],
+    matrix: &M,
+    row_start: usize,
+    tile_out: &mut [f64],
+) {
+    let tile_rows = tile_out.len();
+    let mut tile_vals = [0.0_f64; HYBRID_SUB_TILE];
+    let mut tail_rows = [0u16; HYBRID_SUB_TILE];
+    let mut tail_nodes = [0u32; HYBRID_SUB_TILE];
+
+    let mut sub_off = 0usize;
+    while sub_off < tile_rows {
+        let sub_len = (tile_rows - sub_off).min(HYBRID_SUB_TILE);
+        // SAFETY: `row_start + sub_off + sub_len <= row_start + tile_rows <= matrix.n_rows()`
+        // and caller guarantees validated tree/feature bounds.
+        unsafe {
+            eval_hybrid_tree_subtile::<MIXED_DEFAULT, M>(
+                arr,
+                cont_nodes,
+                cont_mask,
+                nodes,
+                matrix,
+                row_start + sub_off,
+                sub_len,
+                &mut tile_vals,
+                &mut tail_rows,
+                &mut tail_nodes,
+            );
+        }
+        for (dst, &val) in tile_out[sub_off..sub_off + sub_len]
+            .iter_mut()
+            .zip(&tile_vals[..sub_len])
+        {
+            *dst += val;
+        }
+        sub_off += sub_len;
+    }
+}
+
+/// Evaluates one pure-numerical [`FlatTree`] via pointer chasing across a scalar
+/// (`num_outputs == 1`) output tile using 8-row, 4-row, and 1-row unrolling.
+///
+/// # Safety
+/// Caller must guarantee `row_start + tile_out.len() <= matrix.n_rows()` and `nodes` comes from
+/// a validated pure-numerical [`FlatTree`] with `tree.n_features() <= matrix.feature_cols()`.
+#[allow(unsafe_code)]
+#[inline(never)]
+unsafe fn eval_pointer_tree_tile_scalar<M: MatrixRows>(
+    nodes: &[TreeNode],
+    matrix: &M,
+    row_start: usize,
+    tile_out: &mut [f64],
+) {
+    let tile_rows = tile_out.len();
+    let mut lr = 0usize;
+    while lr + 8 <= tile_rows {
+        // SAFETY: Caller guarantees `row_start + lr + 8 <= matrix.n_rows()`.
+        let rows = unsafe { matrix.fast_rows8(row_start + lr) };
+        // SAFETY: Caller guarantees validated `nodes` and feature bounds.
+        let vals = unsafe { eval_tree_numerical_8(nodes, rows) };
+        for (dst, val) in tile_out[lr..lr + 8].iter_mut().zip(vals) {
+            *dst += val;
+        }
+        lr += 8;
+    }
+    if lr + 4 <= tile_rows {
+        // SAFETY: Caller guarantees `row_start + lr + 4 <= matrix.n_rows()`.
+        let rows = unsafe { matrix.fast_rows4(row_start + lr) };
+        // SAFETY: Caller guarantees validated `nodes` and feature bounds.
+        let vals = unsafe { eval_tree_numerical_4(nodes, rows) };
+        for (dst, val) in tile_out[lr..lr + 4].iter_mut().zip(vals) {
+            *dst += val;
+        }
+        lr += 4;
+    }
+    while lr < tile_rows {
+        // SAFETY: Caller guarantees `row_start + lr < matrix.n_rows()`.
+        let row = unsafe { matrix.fast_row(row_start + lr) };
+        // SAFETY: Caller guarantees validated `nodes` (`nodes.len() >= 1`) and feature bounds.
+        tile_out[lr] += unsafe { finish_numerical_val_from_idx_unchecked(nodes, 0, row) };
         lr += 1;
     }
 }
 
 /// Dispatches one validated pure-numerical [`FlatTree`] across a scalar (`num_outputs == 1`) tile:
 /// 0-depth stump vector add, L1d-resident [`FlatArrayTree`] (`1 <= max_depth <= 6`, `tile >= 16`),
-/// or 8-row interleaved deep pointer chasing (`max_depth > 6` / small tails).
+/// Hybrid Top-6 + Sparse/Dense Tail (`max_depth > 6`, `tile >= 16`), or 8-row interleaved
+/// pointer chasing (`tile < 16`).
+#[allow(unsafe_code)]
 #[inline]
 fn eval_numerical_tree_tile_scalar<M: MatrixRows>(
     tree: &FlatTree,
@@ -1131,57 +1872,118 @@ fn eval_numerical_tree_tile_scalar<M: MatrixRows>(
         return;
     }
 
-    if tile_rows >= ARRAY_TREE_MIN_TILE_ROWS && max_depth <= ARRAY_TREE_MAX_DEPTH as u32 {
-        let depth = max_depth as usize;
-        scratch.load_from_flat_tree(nodes, depth);
-        match depth {
-            1 => eval_array_tree_tile_scalar_const::<1, M>(
-                &scratch.tree,
-                matrix,
-                row_start,
-                tile_out,
-            ),
-            2 => eval_array_tree_tile_scalar_const::<2, M>(
-                &scratch.tree,
-                matrix,
-                row_start,
-                tile_out,
-            ),
-            3 => eval_array_tree_tile_scalar_const::<3, M>(
-                &scratch.tree,
-                matrix,
-                row_start,
-                tile_out,
-            ),
-            4 => eval_array_tree_tile_scalar_const::<4, M>(
-                &scratch.tree,
-                matrix,
-                row_start,
-                tile_out,
-            ),
-            5 => eval_array_tree_tile_scalar_const::<5, M>(
-                &scratch.tree,
-                matrix,
-                row_start,
-                tile_out,
-            ),
-            _ => eval_array_tree_tile_scalar_const::<6, M>(
-                &scratch.tree,
-                matrix,
-                row_start,
-                tile_out,
-            ),
+    assert!(
+        row_start
+            .checked_add(tile_rows)
+            .is_some_and(|end| end <= matrix.n_rows())
+            && tree.n_features() <= matrix.feature_cols(),
+        "validated numerical tile bounds violated"
+    );
+
+    if tile_rows >= ARRAY_TREE_MIN_TILE_ROWS {
+        if max_depth <= ARRAY_TREE_MAX_DEPTH as u32 {
+            let depth = max_depth as usize;
+            let any_default_right = scratch.load_from_flat_tree(nodes, depth);
+            let eval_fn: unsafe fn(&FlatArrayTree, &M, usize, &mut [f64]) =
+                match (depth, any_default_right) {
+                    (1, false) => eval_array_tree_tile_scalar_const::<1, false, M>,
+                    (1, true) => eval_array_tree_tile_scalar_const::<1, true, M>,
+                    (2, false) => eval_array_tree_tile_scalar_const::<2, false, M>,
+                    (2, true) => eval_array_tree_tile_scalar_const::<2, true, M>,
+                    (3, false) => eval_array_tree_tile_scalar_const::<3, false, M>,
+                    (3, true) => eval_array_tree_tile_scalar_const::<3, true, M>,
+                    (4, false) => eval_array_tree_tile_scalar_const::<4, false, M>,
+                    (4, true) => eval_array_tree_tile_scalar_const::<4, true, M>,
+                    (5, false) => eval_array_tree_tile_scalar_const::<5, false, M>,
+                    (5, true) => eval_array_tree_tile_scalar_const::<5, true, M>,
+                    (_, false) => eval_array_tree_tile_scalar_const::<6, false, M>,
+                    (_, true) => eval_array_tree_tile_scalar_const::<6, true, M>,
+                };
+            // SAFETY: Upfront `assert!` proves `row_start + tile_rows <= matrix.n_rows()` and
+            // `tree.n_features() <= matrix.feature_cols()`, while `FlatTree::try_new` validates
+            // all split features `< tree.n_features()` and `DUMMY.feature == 0 < tree.n_features()`.
+            unsafe { eval_fn(&scratch.tree, matrix, row_start, tile_out) };
+        } else {
+            let (cont_mask, any_default_right) = scratch.load_from_flat_tree_hybrid(nodes);
+            let cont_nodes = scratch.cont_nodes();
+            if cont_mask == u64::MAX {
+                if any_default_right {
+                    // SAFETY: Upfront `assert!` proves row/feature bounds, `FlatTree::try_new`
+                    // validates all node/feature indices, and `cont_mask == u64::MAX` guarantees
+                    // all 64 entries of `cont_nodes` are valid internal node indices.
+                    unsafe {
+                        eval_hybrid_dense_tree_tile_scalar::<true, M>(
+                            &scratch.tree,
+                            cont_nodes,
+                            nodes,
+                            matrix,
+                            row_start,
+                            tile_out,
+                        );
+                    }
+                } else {
+                    // SAFETY: Same invariants as above with all top-6 slots routing NaN left.
+                    unsafe {
+                        eval_hybrid_dense_tree_tile_scalar::<false, M>(
+                            &scratch.tree,
+                            cont_nodes,
+                            nodes,
+                            matrix,
+                            row_start,
+                            tile_out,
+                        );
+                    }
+                }
+            } else if any_default_right {
+                // SAFETY: Upfront `assert!` proves row/feature bounds and
+                // `load_from_flat_tree_hybrid` populated `(scratch.tree, cont_nodes, cont_mask)`
+                // from validated `nodes`.
+                unsafe {
+                    eval_hybrid_sparse_tree_tile_scalar::<true, M>(
+                        &scratch.tree,
+                        cont_nodes,
+                        cont_mask,
+                        nodes,
+                        matrix,
+                        row_start,
+                        tile_out,
+                    );
+                }
+            } else {
+                // SAFETY: Same invariants as above with all top-6 slots routing NaN left.
+                unsafe {
+                    eval_hybrid_sparse_tree_tile_scalar::<false, M>(
+                        &scratch.tree,
+                        cont_nodes,
+                        cont_mask,
+                        nodes,
+                        matrix,
+                        row_start,
+                        tile_out,
+                    );
+                }
+            }
         }
         return;
     }
 
-    eval_pointer_tree_tile_scalar(nodes, matrix, row_start, tile_out);
+    // SAFETY: Upfront `assert!` proves row/feature bounds and `nodes` comes from validated `FlatTree`.
+    unsafe { eval_pointer_tree_tile_scalar(nodes, matrix, row_start, tile_out) };
 }
 
 /// Evaluates one compile-time depth `D` [`FlatArrayTree`] into output channel `out_idx` of a
 /// multi-output tile (`num_outputs > 1`) using 8-row, 4-row, and 1-row unrolling.
+///
+/// # Safety
+/// Caller must guarantee `row_start + tile_out.len() / num_outputs <= matrix.n_rows()` and every
+/// materialized slot feature in `arr.internal[0..(1<<D)-1]` is `< matrix.feature_cols()`.
+#[allow(unsafe_code)]
 #[inline(never)]
-fn eval_array_tree_tile_multi_const<const D: usize, M: MatrixRows>(
+unsafe fn eval_array_tree_tile_multi_const<
+    const D: usize,
+    const MIXED_DEFAULT: bool,
+    M: MatrixRows,
+>(
     arr: &FlatArrayTree,
     matrix: &M,
     row_start: usize,
@@ -1192,7 +1994,10 @@ fn eval_array_tree_tile_multi_const<const D: usize, M: MatrixRows>(
     let tile_rows = tile_out.len() / num_outputs;
     let mut lr = 0usize;
     while lr + 8 <= tile_rows {
-        let vals = eval_array_tree_8_const::<D, _>(arr, matrix.rows8(row_start + lr));
+        // SAFETY: Caller guarantees `row_start + lr + 8 <= matrix.n_rows()`.
+        let rows = unsafe { matrix.fast_rows8(row_start + lr) };
+        // SAFETY: Caller guarantees every materialized slot feature `< matrix.feature_cols()`.
+        let vals = unsafe { eval_array_tree_8_const::<D, MIXED_DEFAULT, _>(arr, rows) };
         for (row_out, val) in tile_out[lr * num_outputs..(lr + 8) * num_outputs]
             .chunks_exact_mut(num_outputs)
             .zip(vals)
@@ -1202,7 +2007,10 @@ fn eval_array_tree_tile_multi_const<const D: usize, M: MatrixRows>(
         lr += 8;
     }
     if lr + 4 <= tile_rows {
-        let vals = eval_array_tree_4_const::<D, _>(arr, matrix.rows4(row_start + lr));
+        // SAFETY: Caller guarantees `row_start + lr + 4 <= matrix.n_rows()`.
+        let rows = unsafe { matrix.fast_rows4(row_start + lr) };
+        // SAFETY: Caller guarantees every materialized slot feature `< matrix.feature_cols()`.
+        let vals = unsafe { eval_array_tree_4_const::<D, MIXED_DEFAULT, _>(arr, rows) };
         for (row_out, val) in tile_out[lr * num_outputs..(lr + 4) * num_outputs]
             .chunks_exact_mut(num_outputs)
             .zip(vals)
@@ -1212,16 +2020,27 @@ fn eval_array_tree_tile_multi_const<const D: usize, M: MatrixRows>(
         lr += 4;
     }
     while lr < tile_rows {
+        // SAFETY: Caller guarantees `row_start + lr < matrix.n_rows()`.
+        let row = unsafe { matrix.fast_row(row_start + lr) };
+        // SAFETY: Caller guarantees every materialized slot feature `< matrix.feature_cols()`.
         tile_out[lr * num_outputs + out_idx] +=
-            eval_array_tree_1_const::<D, _>(arr, matrix.row(row_start + lr));
+            unsafe { eval_array_tree_1_const::<D, MIXED_DEFAULT, _>(arr, row) };
         lr += 1;
     }
 }
 
-/// Evaluates one pure-numerical [`FlatTree`] via pointer chasing into output channel `out_idx` of
-/// a multi-output tile (`num_outputs > 1`) using 8-row, 4-row, and 1-row unrolling.
+/// Evaluates one dense-tail hybrid (`max_depth > 6`, all 64 depth-6 slots are internal nodes)
+/// into output channel `out_idx` of a multi-output tile (`num_outputs > 1`).
+///
+/// # Safety
+/// Caller must guarantee `row_start + tile_out.len() / num_outputs <= matrix.n_rows()`,
+/// `tree.n_features() <= matrix.feature_cols()`, and every `cont_nodes[0..64]` is a valid
+/// internal node index `< nodes.len()`.
+#[allow(unsafe_code, clippy::too_many_arguments)]
 #[inline(never)]
-fn eval_pointer_tree_tile_multi<M: MatrixRows>(
+unsafe fn eval_hybrid_dense_tree_tile_multi<const MIXED_DEFAULT: bool, M: MatrixRows>(
+    arr: &FlatArrayTree,
+    cont_nodes: &[u32; ARRAY_TREE_MAX_LEAVES],
     nodes: &[TreeNode],
     matrix: &M,
     row_start: usize,
@@ -1232,7 +2051,13 @@ fn eval_pointer_tree_tile_multi<M: MatrixRows>(
     let tile_rows = tile_out.len() / num_outputs;
     let mut lr = 0usize;
     while lr + 8 <= tile_rows {
-        let vals = eval_tree_numerical_8(nodes, matrix.rows8(row_start + lr));
+        // SAFETY: Caller guarantees `row_start + lr + 8 <= matrix.n_rows()`.
+        let rows = unsafe { matrix.fast_rows8(row_start + lr) };
+        // SAFETY: Caller guarantees every materialized slot feature `< matrix.feature_cols()`.
+        let slots = unsafe { eval_array_tree_6_slots_8::<MIXED_DEFAULT, _>(arr, rows) };
+        let node_ids: [usize; 8] = core::array::from_fn(|k| cont_nodes[slots[k]] as usize);
+        // SAFETY: Caller guarantees every `cont_nodes[0..64]` is a valid internal node index.
+        let vals = unsafe { finish_numerical_8_from_internal(nodes, node_ids, rows) };
         for (row_out, val) in tile_out[lr * num_outputs..(lr + 8) * num_outputs]
             .chunks_exact_mut(num_outputs)
             .zip(vals)
@@ -1242,7 +2067,13 @@ fn eval_pointer_tree_tile_multi<M: MatrixRows>(
         lr += 8;
     }
     if lr + 4 <= tile_rows {
-        let vals = eval_tree_numerical_4(nodes, matrix.rows4(row_start + lr));
+        // SAFETY: Caller guarantees `row_start + lr + 4 <= matrix.n_rows()`.
+        let rows = unsafe { matrix.fast_rows4(row_start + lr) };
+        // SAFETY: Caller guarantees every materialized slot feature `< matrix.feature_cols()`.
+        let slots = unsafe { eval_array_tree_6_slots_4::<MIXED_DEFAULT, _>(arr, rows) };
+        let node_ids: [usize; 4] = core::array::from_fn(|k| cont_nodes[slots[k]] as usize);
+        // SAFETY: Caller guarantees every `cont_nodes[0..64]` is a valid internal node index.
+        let vals = unsafe { finish_numerical_4_from_internal(nodes, node_ids, rows) };
         for (row_out, val) in tile_out[lr * num_outputs..(lr + 4) * num_outputs]
             .chunks_exact_mut(num_outputs)
             .zip(vals)
@@ -1252,17 +2083,130 @@ fn eval_pointer_tree_tile_multi<M: MatrixRows>(
         lr += 4;
     }
     while lr < tile_rows {
+        // SAFETY: Caller guarantees `row_start + lr < matrix.n_rows()`.
+        let row = unsafe { matrix.fast_row(row_start + lr) };
+        // SAFETY: Caller guarantees every materialized slot feature `< matrix.feature_cols()`.
+        let slot = unsafe { eval_array_tree_6_slot_1::<MIXED_DEFAULT, _>(arr, row) };
+        // SAFETY: Caller guarantees every `cont_nodes[0..64]` is a valid internal node index.
         tile_out[lr * num_outputs + out_idx] +=
-            eval_tree_numerical_1(nodes, matrix.row(row_start + lr));
+            unsafe { finish_numerical_from_internal(nodes, cont_nodes[slot] as usize, row) };
+        lr += 1;
+    }
+}
+
+/// Evaluates one sparse-tail hybrid (`max_depth > 6`, mixed depth-6 leaves & continuations)
+/// into output channel `out_idx` of a multi-output tile (`num_outputs > 1`).
+///
+/// # Safety
+/// Caller must guarantee `row_start + tile_out.len() / num_outputs <= matrix.n_rows()`,
+/// `tree.n_features() <= matrix.feature_cols()`, and `(arr, cont_nodes, cont_mask)` were
+/// populated from `nodes` via [`ArrayTreeScratch::load_from_flat_tree_hybrid`].
+#[allow(unsafe_code, clippy::too_many_arguments)]
+#[inline(never)]
+unsafe fn eval_hybrid_sparse_tree_tile_multi<const MIXED_DEFAULT: bool, M: MatrixRows>(
+    arr: &FlatArrayTree,
+    cont_nodes: &[u32; ARRAY_TREE_MAX_LEAVES],
+    cont_mask: u64,
+    nodes: &[TreeNode],
+    matrix: &M,
+    row_start: usize,
+    tile_out: &mut [f64],
+    num_outputs: usize,
+    out_idx: usize,
+) {
+    let tile_rows = tile_out.len() / num_outputs;
+    let mut tile_vals = [0.0_f64; HYBRID_SUB_TILE];
+    let mut tail_rows = [0u16; HYBRID_SUB_TILE];
+    let mut tail_nodes = [0u32; HYBRID_SUB_TILE];
+
+    let mut sub_off = 0usize;
+    while sub_off < tile_rows {
+        let sub_len = (tile_rows - sub_off).min(HYBRID_SUB_TILE);
+        // SAFETY: `row_start + sub_off + sub_len <= row_start + tile_rows <= matrix.n_rows()`
+        // and caller guarantees validated tree/feature bounds.
+        unsafe {
+            eval_hybrid_tree_subtile::<MIXED_DEFAULT, M>(
+                arr,
+                cont_nodes,
+                cont_mask,
+                nodes,
+                matrix,
+                row_start + sub_off,
+                sub_len,
+                &mut tile_vals,
+                &mut tail_rows,
+                &mut tail_nodes,
+            );
+        }
+        for (row_out, &val) in tile_out[sub_off * num_outputs..(sub_off + sub_len) * num_outputs]
+            .chunks_exact_mut(num_outputs)
+            .zip(&tile_vals[..sub_len])
+        {
+            row_out[out_idx] += val;
+        }
+        sub_off += sub_len;
+    }
+}
+
+/// Evaluates one pure-numerical [`FlatTree`] via pointer chasing into output channel `out_idx` of
+/// a multi-output tile (`num_outputs > 1`) using 8-row, 4-row, and 1-row unrolling.
+///
+/// # Safety
+/// Caller must guarantee `row_start + tile_out.len() / num_outputs <= matrix.n_rows()` and `nodes`
+/// comes from a validated pure-numerical [`FlatTree`] with `tree.n_features() <= matrix.feature_cols()`.
+#[allow(unsafe_code)]
+#[inline(never)]
+unsafe fn eval_pointer_tree_tile_multi<M: MatrixRows>(
+    nodes: &[TreeNode],
+    matrix: &M,
+    row_start: usize,
+    tile_out: &mut [f64],
+    num_outputs: usize,
+    out_idx: usize,
+) {
+    let tile_rows = tile_out.len() / num_outputs;
+    let mut lr = 0usize;
+    while lr + 8 <= tile_rows {
+        // SAFETY: Caller guarantees `row_start + lr + 8 <= matrix.n_rows()`.
+        let rows = unsafe { matrix.fast_rows8(row_start + lr) };
+        // SAFETY: Caller guarantees validated `nodes` and feature bounds.
+        let vals = unsafe { eval_tree_numerical_8(nodes, rows) };
+        for (row_out, val) in tile_out[lr * num_outputs..(lr + 8) * num_outputs]
+            .chunks_exact_mut(num_outputs)
+            .zip(vals)
+        {
+            row_out[out_idx] += val;
+        }
+        lr += 8;
+    }
+    if lr + 4 <= tile_rows {
+        // SAFETY: Caller guarantees `row_start + lr + 4 <= matrix.n_rows()`.
+        let rows = unsafe { matrix.fast_rows4(row_start + lr) };
+        // SAFETY: Caller guarantees validated `nodes` and feature bounds.
+        let vals = unsafe { eval_tree_numerical_4(nodes, rows) };
+        for (row_out, val) in tile_out[lr * num_outputs..(lr + 4) * num_outputs]
+            .chunks_exact_mut(num_outputs)
+            .zip(vals)
+        {
+            row_out[out_idx] += val;
+        }
+        lr += 4;
+    }
+    while lr < tile_rows {
+        // SAFETY: Caller guarantees `row_start + lr < matrix.n_rows()`.
+        let row = unsafe { matrix.fast_row(row_start + lr) };
+        // SAFETY: Caller guarantees validated `nodes` (`nodes.len() >= 1`) and feature bounds.
+        tile_out[lr * num_outputs + out_idx] +=
+            unsafe { finish_numerical_val_from_idx_unchecked(nodes, 0, row) };
         lr += 1;
     }
 }
 
 /// Dispatches one validated pure-numerical [`FlatTree`] into output channel `out_idx` of a
-/// multi-output tile (`num_outputs > 1`): 0-depth stump, [`FlatArrayTree`] (`1..=6`), or 8-row
-/// interleaved pointer chasing.
+/// multi-output tile (`num_outputs > 1`): 0-depth stump, [`FlatArrayTree`] (`1..=6`), Hybrid
+/// Top-6 + Sparse/Dense Tail (`max_depth > 6`), or 8-row interleaved pointer chasing.
+#[allow(unsafe_code, clippy::too_many_arguments)]
 #[inline]
-#[allow(clippy::too_many_arguments)]
 fn eval_numerical_tree_tile_multi<M: MatrixRows>(
     tree: &FlatTree,
     matrix: &M,
@@ -1287,63 +2231,121 @@ fn eval_numerical_tree_tile_multi<M: MatrixRows>(
         return;
     }
 
-    if tile_rows >= ARRAY_TREE_MIN_TILE_ROWS && max_depth <= ARRAY_TREE_MAX_DEPTH as u32 {
-        let depth = max_depth as usize;
-        scratch.load_from_flat_tree(nodes, depth);
-        match depth {
-            1 => eval_array_tree_tile_multi_const::<1, M>(
-                &scratch.tree,
-                matrix,
-                row_start,
-                tile_out,
-                num_outputs,
-                out_idx,
-            ),
-            2 => eval_array_tree_tile_multi_const::<2, M>(
-                &scratch.tree,
-                matrix,
-                row_start,
-                tile_out,
-                num_outputs,
-                out_idx,
-            ),
-            3 => eval_array_tree_tile_multi_const::<3, M>(
-                &scratch.tree,
-                matrix,
-                row_start,
-                tile_out,
-                num_outputs,
-                out_idx,
-            ),
-            4 => eval_array_tree_tile_multi_const::<4, M>(
-                &scratch.tree,
-                matrix,
-                row_start,
-                tile_out,
-                num_outputs,
-                out_idx,
-            ),
-            5 => eval_array_tree_tile_multi_const::<5, M>(
-                &scratch.tree,
-                matrix,
-                row_start,
-                tile_out,
-                num_outputs,
-                out_idx,
-            ),
-            _ => eval_array_tree_tile_multi_const::<6, M>(
-                &scratch.tree,
-                matrix,
-                row_start,
-                tile_out,
-                num_outputs,
-                out_idx,
-            ),
+    assert!(
+        row_start
+            .checked_add(tile_rows)
+            .is_some_and(|end| end <= matrix.n_rows())
+            && tree.n_features() <= matrix.feature_cols(),
+        "validated numerical tile bounds violated"
+    );
+
+    if tile_rows >= ARRAY_TREE_MIN_TILE_ROWS {
+        if max_depth <= ARRAY_TREE_MAX_DEPTH as u32 {
+            let depth = max_depth as usize;
+            let any_default_right = scratch.load_from_flat_tree(nodes, depth);
+            let eval_fn: unsafe fn(&FlatArrayTree, &M, usize, &mut [f64], usize, usize) =
+                match (depth, any_default_right) {
+                    (1, false) => eval_array_tree_tile_multi_const::<1, false, M>,
+                    (1, true) => eval_array_tree_tile_multi_const::<1, true, M>,
+                    (2, false) => eval_array_tree_tile_multi_const::<2, false, M>,
+                    (2, true) => eval_array_tree_tile_multi_const::<2, true, M>,
+                    (3, false) => eval_array_tree_tile_multi_const::<3, false, M>,
+                    (3, true) => eval_array_tree_tile_multi_const::<3, true, M>,
+                    (4, false) => eval_array_tree_tile_multi_const::<4, false, M>,
+                    (4, true) => eval_array_tree_tile_multi_const::<4, true, M>,
+                    (5, false) => eval_array_tree_tile_multi_const::<5, false, M>,
+                    (5, true) => eval_array_tree_tile_multi_const::<5, true, M>,
+                    (_, false) => eval_array_tree_tile_multi_const::<6, false, M>,
+                    (_, true) => eval_array_tree_tile_multi_const::<6, true, M>,
+                };
+            // SAFETY: Upfront `assert!` proves row/feature bounds and `FlatTree::try_new`
+            // validates all split features `< tree.n_features()`.
+            unsafe {
+                eval_fn(
+                    &scratch.tree,
+                    matrix,
+                    row_start,
+                    tile_out,
+                    num_outputs,
+                    out_idx,
+                )
+            };
+        } else {
+            let (cont_mask, any_default_right) = scratch.load_from_flat_tree_hybrid(nodes);
+            let cont_nodes = scratch.cont_nodes();
+            if cont_mask == u64::MAX {
+                if any_default_right {
+                    // SAFETY: Upfront `assert!` proves row/feature bounds, `FlatTree::try_new`
+                    // validates all node/feature indices, and `cont_mask == u64::MAX` guarantees
+                    // all 64 entries of `cont_nodes` are valid internal node indices.
+                    unsafe {
+                        eval_hybrid_dense_tree_tile_multi::<true, M>(
+                            &scratch.tree,
+                            cont_nodes,
+                            nodes,
+                            matrix,
+                            row_start,
+                            tile_out,
+                            num_outputs,
+                            out_idx,
+                        );
+                    }
+                } else {
+                    // SAFETY: Same invariants as above with all top-6 slots routing NaN left.
+                    unsafe {
+                        eval_hybrid_dense_tree_tile_multi::<false, M>(
+                            &scratch.tree,
+                            cont_nodes,
+                            nodes,
+                            matrix,
+                            row_start,
+                            tile_out,
+                            num_outputs,
+                            out_idx,
+                        );
+                    }
+                }
+            } else if any_default_right {
+                // SAFETY: Upfront `assert!` proves row/feature bounds and
+                // `load_from_flat_tree_hybrid` populated `(scratch.tree, cont_nodes, cont_mask)`
+                // from validated `nodes`.
+                unsafe {
+                    eval_hybrid_sparse_tree_tile_multi::<true, M>(
+                        &scratch.tree,
+                        cont_nodes,
+                        cont_mask,
+                        nodes,
+                        matrix,
+                        row_start,
+                        tile_out,
+                        num_outputs,
+                        out_idx,
+                    );
+                }
+            } else {
+                // SAFETY: Same invariants as above with all top-6 slots routing NaN left.
+                unsafe {
+                    eval_hybrid_sparse_tree_tile_multi::<false, M>(
+                        &scratch.tree,
+                        cont_nodes,
+                        cont_mask,
+                        nodes,
+                        matrix,
+                        row_start,
+                        tile_out,
+                        num_outputs,
+                        out_idx,
+                    );
+                }
+            }
         }
         return;
     }
 
-    eval_pointer_tree_tile_multi(nodes, matrix, row_start, tile_out, num_outputs, out_idx);
+    // SAFETY: Upfront `assert!` proves row/feature bounds and `nodes` comes from validated `FlatTree`.
+    unsafe {
+        eval_pointer_tree_tile_multi(nodes, matrix, row_start, tile_out, num_outputs, out_idx)
+    };
 }
 
 /// Evaluates one row tile for a scalar (`num_outputs == 1`), pure-numerical ensemble in exact
@@ -1678,6 +2680,7 @@ impl FlatTree {
                     let src = ColMajorContigSource {
                         data,
                         n_rows: v.n_rows(),
+                        n_cols: v.n_cols(),
                     };
                     self.visit_validated_leaf_matrix_seq(&src, context, visit)
                 } else {
@@ -1690,6 +2693,7 @@ impl FlatTree {
                     let src = ColMajorContigSource {
                         data,
                         n_rows: v.n_rows(),
+                        n_cols: v.n_cols(),
                     };
                     self.visit_validated_leaf_matrix_seq(&src, context, visit)
                 } else {
@@ -1700,6 +2704,7 @@ impl FlatTree {
             RowBlockView::CsrF32(v) => {
                 let src = CsrSource {
                     n_rows: v.n_rows(),
+                    n_cols: v.n_cols(),
                     base: v.base_offset(),
                     indptr: v.indptr(),
                     indices: v.indices(),
@@ -1710,6 +2715,7 @@ impl FlatTree {
             RowBlockView::CsrF64(v) => {
                 let src = CsrSource {
                     n_rows: v.n_rows(),
+                    n_cols: v.n_cols(),
                     base: v.base_offset(),
                     indptr: v.indptr(),
                     indices: v.indices(),
@@ -2213,6 +3219,7 @@ impl TreeEnsemble {
             let src = ColMajorContigSource {
                 data,
                 n_rows: view.n_rows(),
+                n_cols: view.n_cols(),
             };
             self.eval_validated_matrix_into(&src, raw_margin, out, pool, context)
         } else {
@@ -2233,6 +3240,7 @@ impl TreeEnsemble {
         validate_csr_no_inf(view, pool, context)?;
         let src = CsrSource {
             n_rows: view.n_rows(),
+            n_cols: view.n_cols(),
             base: view.base_offset(),
             indptr: view.indptr(),
             indices: view.indices(),
@@ -3645,6 +4653,7 @@ mod tests {
 
     // M6-T17
     #[test]
+    #[allow(unsafe_code)]
     fn m6_t17_flat_array_tree_stump_and_8x_deep_numerical_parity() {
         let mut rng = Xoshiro256PlusPlus::from_seed(0x004D_3654_3137_u64);
         const N_COLS: usize = 8;
@@ -3669,12 +4678,18 @@ mod tests {
 
                 for (r_idx, &row) in row_slices.iter().enumerate() {
                     let got1 = match depth {
-                        1 => eval_array_tree_1_const::<1, _>(&scratch.tree, row),
-                        2 => eval_array_tree_1_const::<2, _>(&scratch.tree, row),
-                        3 => eval_array_tree_1_const::<3, _>(&scratch.tree, row),
-                        4 => eval_array_tree_1_const::<4, _>(&scratch.tree, row),
-                        5 => eval_array_tree_1_const::<5, _>(&scratch.tree, row),
-                        _ => eval_array_tree_1_const::<6, _>(&scratch.tree, row),
+                        // SAFETY: `tree` is validated with `n_features == N_COLS == row.len()`.
+                        1 => unsafe { eval_array_tree_1_const::<1, true, _>(&scratch.tree, row) },
+                        // SAFETY: `tree` is validated with `n_features == N_COLS == row.len()`.
+                        2 => unsafe { eval_array_tree_1_const::<2, true, _>(&scratch.tree, row) },
+                        // SAFETY: `tree` is validated with `n_features == N_COLS == row.len()`.
+                        3 => unsafe { eval_array_tree_1_const::<3, true, _>(&scratch.tree, row) },
+                        // SAFETY: `tree` is validated with `n_features == N_COLS == row.len()`.
+                        4 => unsafe { eval_array_tree_1_const::<4, true, _>(&scratch.tree, row) },
+                        // SAFETY: `tree` is validated with `n_features == N_COLS == row.len()`.
+                        5 => unsafe { eval_array_tree_1_const::<5, true, _>(&scratch.tree, row) },
+                        // SAFETY: `tree` is validated with `n_features == N_COLS == row.len()`.
+                        _ => unsafe { eval_array_tree_1_const::<6, true, _>(&scratch.tree, row) },
                     };
                     assert_eq!(
                         got1.to_bits(),
@@ -3685,12 +4700,18 @@ mod tests {
 
                 let rows4 = [row_slices[0], row_slices[1], row_slices[2], row_slices[3]];
                 let got4 = match depth {
-                    1 => eval_array_tree_4_const::<1, _>(&scratch.tree, rows4),
-                    2 => eval_array_tree_4_const::<2, _>(&scratch.tree, rows4),
-                    3 => eval_array_tree_4_const::<3, _>(&scratch.tree, rows4),
-                    4 => eval_array_tree_4_const::<4, _>(&scratch.tree, rows4),
-                    5 => eval_array_tree_4_const::<5, _>(&scratch.tree, rows4),
-                    _ => eval_array_tree_4_const::<6, _>(&scratch.tree, rows4),
+                    // SAFETY: `tree` is validated with `n_features == N_COLS == row.len()`.
+                    1 => unsafe { eval_array_tree_4_const::<1, true, _>(&scratch.tree, rows4) },
+                    // SAFETY: `tree` is validated with `n_features == N_COLS == row.len()`.
+                    2 => unsafe { eval_array_tree_4_const::<2, true, _>(&scratch.tree, rows4) },
+                    // SAFETY: `tree` is validated with `n_features == N_COLS == row.len()`.
+                    3 => unsafe { eval_array_tree_4_const::<3, true, _>(&scratch.tree, rows4) },
+                    // SAFETY: `tree` is validated with `n_features == N_COLS == row.len()`.
+                    4 => unsafe { eval_array_tree_4_const::<4, true, _>(&scratch.tree, rows4) },
+                    // SAFETY: `tree` is validated with `n_features == N_COLS == row.len()`.
+                    5 => unsafe { eval_array_tree_4_const::<5, true, _>(&scratch.tree, rows4) },
+                    // SAFETY: `tree` is validated with `n_features == N_COLS == row.len()`.
+                    _ => unsafe { eval_array_tree_4_const::<6, true, _>(&scratch.tree, rows4) },
                 };
                 for k in 0..4 {
                     assert_eq!(got4[k].to_bits(), expected[k].to_bits());
@@ -3707,12 +4728,18 @@ mod tests {
                     row_slices[7],
                 ];
                 let got8 = match depth {
-                    1 => eval_array_tree_8_const::<1, _>(&scratch.tree, rows8),
-                    2 => eval_array_tree_8_const::<2, _>(&scratch.tree, rows8),
-                    3 => eval_array_tree_8_const::<3, _>(&scratch.tree, rows8),
-                    4 => eval_array_tree_8_const::<4, _>(&scratch.tree, rows8),
-                    5 => eval_array_tree_8_const::<5, _>(&scratch.tree, rows8),
-                    _ => eval_array_tree_8_const::<6, _>(&scratch.tree, rows8),
+                    // SAFETY: `tree` is validated with `n_features == N_COLS == row.len()`.
+                    1 => unsafe { eval_array_tree_8_const::<1, true, _>(&scratch.tree, rows8) },
+                    // SAFETY: `tree` is validated with `n_features == N_COLS == row.len()`.
+                    2 => unsafe { eval_array_tree_8_const::<2, true, _>(&scratch.tree, rows8) },
+                    // SAFETY: `tree` is validated with `n_features == N_COLS == row.len()`.
+                    3 => unsafe { eval_array_tree_8_const::<3, true, _>(&scratch.tree, rows8) },
+                    // SAFETY: `tree` is validated with `n_features == N_COLS == row.len()`.
+                    4 => unsafe { eval_array_tree_8_const::<4, true, _>(&scratch.tree, rows8) },
+                    // SAFETY: `tree` is validated with `n_features == N_COLS == row.len()`.
+                    5 => unsafe { eval_array_tree_8_const::<5, true, _>(&scratch.tree, rows8) },
+                    // SAFETY: `tree` is validated with `n_features == N_COLS == row.len()`.
+                    _ => unsafe { eval_array_tree_8_const::<6, true, _>(&scratch.tree, rows8) },
                 };
                 for k in 0..8 {
                     assert_eq!(got8[k].to_bits(), expected[k].to_bits());
@@ -3729,23 +4756,29 @@ mod tests {
                     .iter()
                     .map(|&r| eval_tree_numerical_1(nodes, r))
                     .collect();
-                let got8 = eval_tree_numerical_8(
-                    nodes,
-                    [
-                        row_slices[0],
-                        row_slices[1],
-                        row_slices[2],
-                        row_slices[3],
-                        row_slices[4],
-                        row_slices[5],
-                        row_slices[6],
-                        row_slices[7],
-                    ],
-                );
-                let got4 = eval_tree_numerical_4(
-                    nodes,
-                    [row_slices[0], row_slices[1], row_slices[2], row_slices[3]],
-                );
+                // SAFETY: `tree` is validated with `n_features == N_COLS == row.len()`.
+                let got8 = unsafe {
+                    eval_tree_numerical_8(
+                        nodes,
+                        [
+                            row_slices[0],
+                            row_slices[1],
+                            row_slices[2],
+                            row_slices[3],
+                            row_slices[4],
+                            row_slices[5],
+                            row_slices[6],
+                            row_slices[7],
+                        ],
+                    )
+                };
+                // SAFETY: `tree` is validated with `n_features == N_COLS == row.len()`.
+                let got4 = unsafe {
+                    eval_tree_numerical_4(
+                        nodes,
+                        [row_slices[0], row_slices[1], row_slices[2], row_slices[3]],
+                    )
+                };
                 for k in 0..8 {
                     assert_eq!(
                         got8[k].to_bits(),
@@ -5416,5 +6449,502 @@ end of trees
                 ..
             }) if actual == N_ROWS - 1
         ));
+    }
+
+    #[test]
+    fn hybrid_top6_sparse_and_dense_tail_zero_ulp_parity() {
+        let mut rng = Xoshiro256PlusPlus::from_seed(0x4859_4252_4944_0006_u64);
+        let pool1 = ThreadPool::new(1).unwrap();
+        let pool4 = ThreadPool::new(if cfg!(miri) { 2 } else { 4 }).unwrap();
+
+        // Helper building unbalanced leaf-wise trees with configurable default_left mode.
+        let build_leafwise_tree = |rng: &mut Xoshiro256PlusPlus,
+                                   n_features: usize,
+                                   num_leaves: usize,
+                                   max_depth: usize,
+                                   dl_mode: u8|
+         -> FlatTree {
+            struct Temp {
+                is_leaf: bool,
+                feat: u32,
+                thresh: f64,
+                dl: bool,
+                l: usize,
+                r: usize,
+                val: f64,
+                depth: usize,
+            }
+            let mut nodes = vec![Temp {
+                is_leaf: true,
+                feat: 0,
+                thresh: 0.0,
+                dl: true,
+                l: 0,
+                r: 0,
+                val: 0.0,
+                depth: 0,
+            }];
+            let mut leaves = vec![0usize];
+            while leaves.len() < num_leaves {
+                let elig: Vec<usize> = leaves
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .filter(|&(_, id)| nodes[id].depth < max_depth)
+                    .map(|(pos, _)| pos)
+                    .collect();
+                if elig.is_empty() {
+                    break;
+                }
+                let pick = if rng.next_u64() % 10 < 6 {
+                    *elig
+                        .iter()
+                        .max_by_key(|&&pos| nodes[leaves[pos]].depth)
+                        .unwrap()
+                } else {
+                    elig[(rng.next_u64() as usize) % elig.len()]
+                };
+                let nid = leaves.swap_remove(pick);
+                let d = nodes[nid].depth + 1;
+                let li = nodes.len();
+                let ri = li + 1;
+                let dl = match dl_mode {
+                    0 => true,
+                    1 => false,
+                    _ => (rng.next_u64() & 1) == 0,
+                };
+                let thresh = match rng.next_u64() % 18 {
+                    0 => f64::INFINITY,
+                    1 => 0.0,
+                    2 => -0.0,
+                    3 => f64::from_bits(1),
+                    4 => -f64::MAX,
+                    5 => f64::MAX,
+                    _ => (rng.next_f64() - 0.5) * 4.0,
+                };
+                nodes[nid].is_leaf = false;
+                nodes[nid].feat = ((rng.next_u64() as usize) % n_features) as u32;
+                nodes[nid].thresh = thresh;
+                nodes[nid].dl = dl;
+                nodes[nid].l = li;
+                nodes[nid].r = ri;
+                for _ in 0..2 {
+                    nodes.push(Temp {
+                        is_leaf: true,
+                        feat: 0,
+                        thresh: 0.0,
+                        dl: true,
+                        l: 0,
+                        r: 0,
+                        val: (rng.next_f64() - 0.5) * 0.25,
+                        depth: d,
+                    });
+                }
+                leaves.push(li);
+                leaves.push(ri);
+            }
+            let mut lid = 0u32;
+            let flat: Vec<TreeNode> = nodes
+                .iter()
+                .map(|t| {
+                    let d = t.depth.min(usize::from(u8::MAX)) as u8;
+                    if t.is_leaf {
+                        let id = lid;
+                        lid += 1;
+                        TreeNode::leaf(t.val, id, d)
+                    } else {
+                        TreeNode::numerical_split(t.feat, t.thresh, t.l as u32, t.r as u32, t.dl, d)
+                    }
+                })
+                .collect();
+            FlatTree::try_new(n_features, &flat, None, Vec::new()).unwrap()
+        };
+
+        // Helper building a complete binary tree of exact depth `depth` (depth=7 => cont_mask == u64::MAX).
+        let build_complete_tree = |rng: &mut Xoshiro256PlusPlus,
+                                   n_features: usize,
+                                   depth: usize,
+                                   dl_mode: u8|
+         -> FlatTree {
+            let num_internal = (1usize << depth) - 1;
+            let num_leaves = 1usize << depth;
+            let mut flat = Vec::with_capacity(num_internal + num_leaves);
+            for h in 0..num_internal {
+                let d = (usize::BITS - (h + 1).leading_zeros() - 1) as u8;
+                let feat = ((rng.next_u64() as usize) % n_features) as u32;
+                let dl = match dl_mode {
+                    0 => true,
+                    1 => false,
+                    _ => (rng.next_u64() & 1) == 0,
+                };
+                let thresh = match rng.next_u64() % 16 {
+                    0 => f64::INFINITY,
+                    1 => -0.0,
+                    2 => 0.0,
+                    _ => (rng.next_f64() - 0.5) * 3.0,
+                };
+                flat.push(TreeNode::numerical_split(
+                    feat,
+                    thresh,
+                    ((h << 1) + 1) as u32,
+                    ((h << 1) + 2) as u32,
+                    dl,
+                    d,
+                ));
+            }
+            for lid in 0..num_leaves {
+                let val = (rng.next_f64() - 0.5) * 0.25;
+                flat.push(TreeNode::leaf(val, lid as u32, depth as u8));
+            }
+            FlatTree::try_new(n_features, &flat, None, Vec::new()).unwrap()
+        };
+
+        const N_COLS: usize = 10;
+
+        // 1. Verify load_from_flat_tree_hybrid invariants across sparse (depth 7..=20 + 64) and
+        //    dense (complete depth 7 => cont_mask == u64::MAX) trees.
+        let mut scratch = ArrayTreeScratch::new();
+        let complete_d7_dl_true = build_complete_tree(&mut rng, N_COLS, 7, 0);
+        let (cm_all, any_dr_false) =
+            scratch.load_from_flat_tree_hybrid(complete_d7_dl_true.nodes());
+        assert_eq!(cm_all, u64::MAX);
+        assert!(!any_dr_false);
+
+        let complete_d7_mixed = build_complete_tree(&mut rng, N_COLS, 7, 2);
+        let (cm_all2, _) = scratch.load_from_flat_tree_hybrid(complete_d7_mixed.nodes());
+        assert_eq!(cm_all2, u64::MAX);
+
+        let skew_d20 = build_exact_depth_numerical_tree(&mut rng, N_COLS, 20, true);
+        let (cm_skew, _) = scratch.load_from_flat_tree_hybrid(skew_d20.nodes());
+        assert_eq!(cm_skew.count_ones(), 1);
+
+        let skew_d64 = build_exact_depth_numerical_tree(&mut rng, N_COLS, 64, true);
+        let (cm_skew64, _) = scratch.load_from_flat_tree_hybrid(skew_d64.nodes());
+        assert_eq!(cm_skew64.count_ones(), 1);
+
+        // 2. Preserve IEEE-754 `-0.0` sign bit across hybrid sparse & dense tails (verifying no
+        //    spurious `+ 0.0` addition happens for continuing rows before tail resolution).
+        let neg_zero_tree = {
+            let mut flat = Vec::new();
+            // Right-leaning chain of depth 8 whose leaves are all `-0.0`.
+            for d in 0..8usize {
+                let left = (2 * d + 1) as u32;
+                let right = (2 * d + 2) as u32;
+                flat.push(TreeNode::numerical_split(
+                    0, 0.0, left, right, true, d as u8,
+                ));
+                flat.push(TreeNode::leaf(-0.0, d as u32, (d + 1) as u8));
+            }
+            flat.push(TreeNode::leaf(-0.0, 8, 8));
+            FlatTree::try_new(1, &flat, None, Vec::new()).unwrap()
+        };
+        let nz_ens =
+            TreeEnsemble::try_new(1, vec![-0.0], PostTransform::Identity, vec![neg_zero_tree])
+                .unwrap();
+        let nz_rows: Vec<f64> = (0..73)
+            .map(|i| if i % 2 == 0 { 1.0 } else { -0.0 })
+            .collect();
+        let nz_view = RowMajorView::try_new(&nz_rows, nz_rows.len(), 1).unwrap();
+        let mut nz_out = vec![0.0_f64; nz_rows.len()];
+        nz_ens
+            .predict_row_major_f64_seq_into(nz_view, true, &mut nz_out)
+            .unwrap();
+        for (r, &got) in nz_out.iter().enumerate() {
+            let single = nz_ens.predict_row_raw_f64(&nz_rows[r..r + 1]).unwrap();
+            assert_eq!(
+                got.to_bits(),
+                single.to_bits(),
+                "-0.0 sign-bit mismatch at row {r}"
+            );
+            assert!(got.is_sign_negative() && got == 0.0);
+        }
+
+        // 3. Build rich ensemble spanning depths 0..=20 + 64, leaf-wise num_leaves=31 (dl=true,
+        //    dl=false, dl=mixed), and complete depth-7 dense-tail trees.
+        let mut trees = Vec::new();
+        #[cfg(miri)]
+        let exact_depths: &[usize] = &[0, 6, 9];
+        #[cfg(not(miri))]
+        let exact_depths: &[usize] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15, 18, 20, 64];
+        for (i, &d) in exact_depths.iter().enumerate() {
+            trees.push(build_exact_depth_numerical_tree(
+                &mut rng,
+                N_COLS,
+                d,
+                i % 2 == 1,
+            ));
+        }
+        #[cfg(miri)]
+        let (dl_modes, lw_depths): (&[u8], &[usize]) = (&[0, 2], &[9]);
+        #[cfg(not(miri))]
+        let (dl_modes, lw_depths): (&[u8], &[usize]) = (&[0, 1, 2], &[7, 9, 12, 15]);
+        for &dl_mode in dl_modes {
+            for &max_d in lw_depths {
+                trees.push(build_leafwise_tree(&mut rng, N_COLS, 31, max_d, dl_mode));
+            }
+        }
+        trees.push(complete_d7_dl_true);
+        trees.push(complete_d7_mixed);
+        #[cfg(not(miri))]
+        trees.push(build_complete_tree(&mut rng, N_COLS, 7, 1));
+
+        let ens_scalar =
+            TreeEnsemble::try_new(N_COLS, vec![-0.125], PostTransform::Identity, trees.clone())
+                .unwrap();
+        let ens_multi = TreeEnsemble::try_new(
+            N_COLS,
+            vec![0.1, -0.2, 0.3, -0.05],
+            PostTransform::Softmax,
+            trees.clone(),
+        )
+        .unwrap();
+
+        // Also test a mixed categorical + deep hybrid numerical ensemble.
+        let mut mixed_trees = trees.clone();
+        mixed_trees.insert(3, build_categorical_tree(&mut rng, N_COLS, 0, true));
+        let ens_mixed_cat =
+            TreeEnsemble::try_new(N_COLS, vec![0.25], PostTransform::Identity, mixed_trees)
+                .unwrap();
+
+        // Exercise tile boundary lengths: <16, 16, 17, 63, 64, 65, 129, 257 (under Miri: 17;
+        // the 73-row `-0.0` test above already covers `> HYBRID_SUB_TILE = 64`).
+        #[cfg(miri)]
+        let row_counts: &[usize] = &[17];
+        #[cfg(not(miri))]
+        let row_counts: &[usize] = &[1, 7, 15, 16, 17, 63, 64, 65, 129, 257];
+
+        for &n_rows in row_counts {
+            let rm64 = generate_adversarial_features_f64(&mut rng, n_rows, N_COLS);
+            let rm32: Vec<f32> = rm64.iter().map(|&v| v as f32).collect();
+            let cm64 = dense_to_col_major(&rm64, n_rows, N_COLS);
+            let cm32 = dense_to_col_major(&rm32, n_rows, N_COLS);
+            let (ip64, idx64, val64) = dense_to_csr(&rm64, n_rows, N_COLS);
+            let (ip32, idx32, val32) = dense_to_csr(&rm32, n_rows, N_COLS);
+
+            let stride = n_rows + 3;
+            let mut cm64_s = vec![f64::INFINITY; stride * N_COLS];
+            let mut cm32_s = vec![f32::NEG_INFINITY; stride * N_COLS];
+            for c in 0..N_COLS {
+                for r in 0..n_rows {
+                    cm64_s[c * stride + r] = rm64[r * N_COLS + c];
+                    cm32_s[c * stride + r] = rm32[r * N_COLS + c];
+                }
+                cm64_s[c * stride + n_rows] = f64::NAN;
+                cm32_s[c * stride + n_rows] = f32::NAN;
+            }
+
+            let v_rm64 = RowMajorView::try_new(&rm64, n_rows, N_COLS).unwrap();
+            let v_rm32 = RowMajorView::try_new(&rm32, n_rows, N_COLS).unwrap();
+            let v_cm64 = ColMajorView::try_new(&cm64, n_rows, N_COLS).unwrap();
+            let v_cm32 = ColMajorView::try_new(&cm32, n_rows, N_COLS).unwrap();
+            let v_cm64_s = ColMajorView::try_new_strided(&cm64_s, n_rows, N_COLS, stride).unwrap();
+            let v_cm32_s = ColMajorView::try_new_strided(&cm32_s, n_rows, N_COLS, stride).unwrap();
+            let v_csr64 = CsrView::try_new(n_rows, N_COLS, &ip64, &idx64, &val64).unwrap();
+            let v_csr32 = CsrView::try_new(n_rows, N_COLS, &ip32, &idx32, &val32).unwrap();
+
+            // Scalar exact 0-ULP oracle via predict_row_{f64,f32}.
+            let oracle_s64: Vec<f64> = (0..n_rows)
+                .map(|r| {
+                    ens_scalar
+                        .predict_row_f64(&rm64[r * N_COLS..(r + 1) * N_COLS])
+                        .unwrap()
+                })
+                .collect();
+            let oracle_s32: Vec<f64> = (0..n_rows)
+                .map(|r| {
+                    ens_scalar
+                        .predict_row_f32(&rm32[r * N_COLS..(r + 1) * N_COLS])
+                        .unwrap()
+                })
+                .collect();
+
+            let mut out = vec![0.0_f64; n_rows];
+            for (tag, block, oracle) in [
+                ("rm64", RowBlockView::from(v_rm64), &oracle_s64),
+                ("cm64", RowBlockView::from(v_cm64), &oracle_s64),
+                ("cm64_s", RowBlockView::from(v_cm64_s), &oracle_s64),
+                ("csr64", RowBlockView::from(v_csr64), &oracle_s64),
+                ("rm32", RowBlockView::from(v_rm32), &oracle_s32),
+                ("cm32", RowBlockView::from(v_cm32), &oracle_s32),
+                ("cm32_s", RowBlockView::from(v_cm32_s), &oracle_s32),
+                ("csr32", RowBlockView::from(v_csr32), &oracle_s32),
+            ] {
+                out.fill(f64::NAN);
+                ens_scalar
+                    .predict_block_seq_into(block, false, &mut out)
+                    .unwrap();
+                for (r, (&g, &e)) in out.iter().zip(oracle).enumerate() {
+                    assert_eq!(
+                        g.to_bits(),
+                        e.to_bits(),
+                        "hybrid scalar seq mismatch n_rows={n_rows} {tag} r={r}"
+                    );
+                }
+                out.fill(f64::NAN);
+                ens_scalar
+                    .predict_block_into(block, false, &mut out, &pool1)
+                    .unwrap();
+                for (r, (&g, &e)) in out.iter().zip(oracle).enumerate() {
+                    assert_eq!(
+                        g.to_bits(),
+                        e.to_bits(),
+                        "hybrid scalar 1T mismatch n_rows={n_rows} {tag} r={r}"
+                    );
+                }
+                out.fill(f64::NAN);
+                ens_scalar
+                    .predict_block_into(block, false, &mut out, &pool4)
+                    .unwrap();
+                for (r, (&g, &e)) in out.iter().zip(oracle).enumerate() {
+                    assert_eq!(
+                        g.to_bits(),
+                        e.to_bits(),
+                        "hybrid scalar NT mismatch n_rows={n_rows} {tag} r={r}"
+                    );
+                }
+            }
+
+            // Multi-output exact 0-ULP oracle (raw_margin = true AND false).
+            let k = ens_multi.num_outputs();
+            let mut oracle_m64_raw = vec![0.0_f64; n_rows * k];
+            let mut oracle_m32_prob = vec![0.0_f64; n_rows * k];
+            for r in 0..n_rows {
+                ens_multi
+                    .predict_row_raw_f64_into(
+                        &rm64[r * N_COLS..(r + 1) * N_COLS],
+                        &mut oracle_m64_raw[r * k..(r + 1) * k],
+                    )
+                    .unwrap();
+                ens_multi
+                    .predict_row_f32_into(
+                        &rm32[r * N_COLS..(r + 1) * N_COLS],
+                        &mut oracle_m32_prob[r * k..(r + 1) * k],
+                    )
+                    .unwrap();
+            }
+            let mut m_out = vec![0.0_f64; n_rows * k];
+            for (tag, block, raw_margin, oracle) in [
+                (
+                    "m_rm64_raw",
+                    RowBlockView::from(v_rm64),
+                    true,
+                    &oracle_m64_raw,
+                ),
+                (
+                    "m_cm64s_raw",
+                    RowBlockView::from(v_cm64_s),
+                    true,
+                    &oracle_m64_raw,
+                ),
+                (
+                    "m_csr64_raw",
+                    RowBlockView::from(v_csr64),
+                    true,
+                    &oracle_m64_raw,
+                ),
+                (
+                    "m_rm32_prob",
+                    RowBlockView::from(v_rm32),
+                    false,
+                    &oracle_m32_prob,
+                ),
+                (
+                    "m_cm32s_prob",
+                    RowBlockView::from(v_cm32_s),
+                    false,
+                    &oracle_m32_prob,
+                ),
+            ] {
+                let uses_exp = !raw_margin;
+                m_out.fill(f64::NAN);
+                ens_multi
+                    .predict_block_seq_into(block, raw_margin, &mut m_out)
+                    .unwrap();
+                for (i, (&g, &e)) in m_out.iter().zip(oracle).enumerate() {
+                    assert_pred_match(g, e, uses_exp, &format!("{tag} seq n_rows={n_rows} i={i}"));
+                }
+                m_out.fill(f64::NAN);
+                ens_multi
+                    .predict_block_into(block, raw_margin, &mut m_out, &pool4)
+                    .unwrap();
+                for (i, (&g, &e)) in m_out.iter().zip(oracle).enumerate() {
+                    assert_pred_match(g, e, uses_exp, &format!("{tag} NT n_rows={n_rows} i={i}"));
+                }
+            }
+
+            // Mixed categorical + deep hybrid numerical ensemble (integer col 0 so cat splits succeed).
+            let mut rm_cat = rm64.clone();
+            for r in 0..n_rows {
+                rm_cat[r * N_COLS] = if r % 7 == 0 {
+                    f64::NAN
+                } else {
+                    (r % 11) as f64
+                };
+            }
+            let v_cat = RowMajorView::try_new(&rm_cat, n_rows, N_COLS).unwrap();
+            let mut cat_seq = vec![0.0_f64; n_rows];
+            let mut cat_nt = vec![0.0_f64; n_rows];
+            ens_mixed_cat
+                .predict_row_major_f64_seq_into(v_cat, false, &mut cat_seq)
+                .unwrap();
+            ens_mixed_cat
+                .predict_row_major_f64_into(v_cat, false, &mut cat_nt, &pool4)
+                .unwrap();
+            for r in 0..n_rows {
+                let single = ens_mixed_cat
+                    .predict_row_f64(&rm_cat[r * N_COLS..(r + 1) * N_COLS])
+                    .unwrap();
+                assert_eq!(cat_seq[r].to_bits(), single.to_bits());
+                assert_eq!(cat_nt[r].to_bits(), single.to_bits());
+            }
+        }
+
+        // 4. Wide ColMajor (> COL_MAJOR_TILE_MAX_COLS, direct contiguous + strided) with deep
+        //    hybrid trees to exercise ColMajorContigSource and ColMajorStridedSource fast paths.
+        let wide_cols = COL_MAJOR_TILE_MAX_COLS + 6;
+        let wide_rows = if cfg!(miri) { 17 } else { 73 };
+        let wide_stride = wide_rows + 3;
+        #[cfg(miri)]
+        let wide_trees = vec![
+            build_leafwise_tree(&mut rng, wide_cols, 31, 10, 0),
+            build_complete_tree(&mut rng, wide_cols, 7, 0),
+        ];
+        #[cfg(not(miri))]
+        let wide_trees = vec![
+            build_leafwise_tree(&mut rng, wide_cols, 31, 13, 0),
+            build_leafwise_tree(&mut rng, wide_cols, 31, 11, 2),
+            build_complete_tree(&mut rng, wide_cols, 7, 0),
+            build_exact_depth_numerical_tree(&mut rng, wide_cols, 16, true),
+        ];
+        let wide_ens =
+            TreeEnsemble::try_new(wide_cols, vec![0.5], PostTransform::Identity, wide_trees)
+                .unwrap();
+        let wide_rm = generate_adversarial_features_f64(&mut rng, wide_rows, wide_cols);
+        let wide_cm_c = dense_to_col_major(&wide_rm, wide_rows, wide_cols);
+        let mut wide_cm_s = vec![f64::INFINITY; wide_stride * wide_cols];
+        for c in 0..wide_cols {
+            for r in 0..wide_rows {
+                wide_cm_s[c * wide_stride + r] = wide_rm[r * wide_cols + c];
+            }
+            wide_cm_s[c * wide_stride + wide_rows] = f64::NAN;
+        }
+        let v_wc = ColMajorView::try_new(&wide_cm_c, wide_rows, wide_cols).unwrap();
+        let v_ws =
+            ColMajorView::try_new_strided(&wide_cm_s, wide_rows, wide_cols, wide_stride).unwrap();
+        let mut out_wc = vec![0.0_f64; wide_rows];
+        let mut out_ws = vec![0.0_f64; wide_rows];
+        wide_ens
+            .predict_col_major_f64_seq_into(v_wc, false, &mut out_wc)
+            .unwrap();
+        wide_ens
+            .predict_block_into(v_ws.into(), false, &mut out_ws, &pool4)
+            .unwrap();
+        for r in 0..wide_rows {
+            let single = wide_ens
+                .predict_row_f64(&wide_rm[r * wide_cols..(r + 1) * wide_cols])
+                .unwrap();
+            assert_eq!(out_wc[r].to_bits(), single.to_bits());
+            assert_eq!(out_ws[r].to_bits(), single.to_bits());
+        }
     }
 }
