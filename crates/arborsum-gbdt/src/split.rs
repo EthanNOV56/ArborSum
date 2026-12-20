@@ -28,6 +28,7 @@
 use arborsum_core::config::{RegularizationConfig, TreeGrowthConfig};
 use arborsum_core::dataset::FeatureColumnMeta;
 use arborsum_core::error::{ArborError, Result};
+use arborsum_core::kernels::{KernelBackend, scan_unconstrained_numerical_split};
 use arborsum_core::types::{FeatureKind, HistBin};
 
 /// `2^20` magnitude cancellation threshold matching `arborsum_core::kernels::histogram`.
@@ -42,11 +43,6 @@ const SCALAR_CANCELLATION_R2_SAFE: f64 =
 
 /// Magnitude ceiling ensuring `mg * mg <= 1e300 < f64::MAX` never overflows in the fast squared guard.
 const SCALAR_CANCELLATION_MG_SQ_LIMIT: f64 = 1.0e150;
-
-/// Stack batch size for fast unconstrained numerical split gain evaluation (`64` candidate bins
-/// ≈ `3 KiB` L1d stack footprint, amortizing future SIMD kernel dispatch across 16 AVX2 / 32 NEON
-/// vectors while remaining 100% stack-allocated and architecture-independent).
-const UNCONSTRAINED_GAIN_BATCH: usize = 64;
 
 /// Default maximum sorted Fisher prefix cuts evaluated per categorical feature (matches LightGBM).
 pub const DEFAULT_MAX_CAT_THRESHOLD: u32 = 32;
@@ -554,74 +550,13 @@ fn right_sum_guarded(
     right_sum_exact_fallback(hist, counts, right_start, k_fin, right_miss)
 }
 
-/// Evaluates unconstrained split gains
-/// `(gl[i] * gl[i]) / (hl[i] + reg_lambda) + (gr[i] * gr[i]) / (hr[i] + reg_lambda) - parent_gain`
-/// over contiguous SoA candidate-bin slices.
-///
-/// Uses fixed 4-element chunks via `as_chunks::<4>()` so LLVM auto-vectorizes `divpd` / `fdiv.2d`
-/// portably across `x86_64` and `aarch64` NEON, and exposes a clean slice-based batch seam so
-/// Wave B can dispatch directly into a `0`-ULP SIMD kernel inside `arborsum-core` with zero
-/// rewrite of the surrounding split scanner.
-#[inline]
-fn eval_unconstrained_gain_batch(
-    gl: &[f64],
-    hl: &[f64],
-    gr: &[f64],
-    hr: &[f64],
-    reg_lambda: f64,
-    parent_gain: f64,
-    out_gains: &mut [f64],
-) {
-    let n = gl
-        .len()
-        .min(hl.len())
-        .min(gr.len())
-        .min(hr.len())
-        .min(out_gains.len());
-    let gl = &gl[..n];
-    let hl = &hl[..n];
-    let gr = &gr[..n];
-    let hr = &hr[..n];
-    let out = &mut out_gains[..n];
-
-    let (gl_chunks, gl_rem) = gl.as_chunks::<4>();
-    let (hl_chunks, hl_rem) = hl.as_chunks::<4>();
-    let (gr_chunks, gr_rem) = gr.as_chunks::<4>();
-    let (hr_chunks, hr_rem) = hr.as_chunks::<4>();
-    let (out_chunks, out_rem) = out.as_chunks_mut::<4>();
-
-    for ((((gl_c, hl_c), gr_c), hr_c), out_c) in gl_chunks
-        .iter()
-        .zip(hl_chunks.iter())
-        .zip(gr_chunks.iter())
-        .zip(hr_chunks.iter())
-        .zip(out_chunks.iter_mut())
-    {
-        for j in 0..4 {
-            let g_l = gl_c[j];
-            let d_l = hl_c[j] + reg_lambda;
-            let g_r = gr_c[j];
-            let d_r = hr_c[j] + reg_lambda;
-            out_c[j] = (g_l * g_l) / d_l + (g_r * g_r) / d_r - parent_gain;
-        }
-    }
-    for i in 0..out_rem.len() {
-        let g_l = gl_rem[i];
-        let d_l = hl_rem[i] + reg_lambda;
-        let g_r = gr_rem[i];
-        let d_r = hr_rem[i] + reg_lambda;
-        out_rem[i] = (g_l * g_l) / d_l + (g_r * g_r) / d_r - parent_gain;
-    }
-}
-
 /// Fast unconstrained numerical split scan for the common path:
 /// `reg_alpha == 0.0 && reg_lambda >= 0.0 && max_delta_step.is_none() && path_smooth == 0.0
 ///  && monotone_sign == 0 && bounds.is_unconstrained() && miss_cnt == 0`.
 ///
-/// Computes `left_weight` and `right_weight` ONLY ONCE for the final winning bin and evaluates
-/// candidate gains in contiguous SoA batches via [`eval_unconstrained_gain_batch`], preserving
-/// exact `0`-ULP parity and strict left-to-right tie-breaking against
-/// [`evaluate_numerical_feature_split_general`].
+/// Delegates the full-feature scan to [`scan_unconstrained_numerical_split`] (single-entry AVX2
+/// `_mm256_div_pd` kernel on `x86_64`, `0`-ULP identical to the scalar oracle) and computes
+/// `left_weight` and `right_weight` ONLY ONCE for the final winning bin.
 #[allow(clippy::too_many_arguments)]
 fn evaluate_numerical_feature_split_fast_unconstrained(
     feature: usize,
@@ -636,189 +571,32 @@ fn evaluate_numerical_feature_split_fast_unconstrained(
     growth: &TreeGrowthConfig,
     reg: &RegularizationConfig,
 ) -> Option<CandidateSplit> {
-    let eff_min_samples = growth.min_child_samples.max(1);
-    let min_child_weight = growth.min_child_weight;
-    let reg_lambda = reg.reg_lambda;
+    let winner = scan_unconstrained_numerical_split(
+        hist,
+        counts,
+        k_fin,
+        parent_sum,
+        parent_count,
+        parent_gain,
+        gain_threshold,
+        growth.min_child_samples,
+        growth.min_child_weight,
+        reg.reg_lambda,
+        KernelBackend::Auto,
+    )
+    .ok()??;
 
-    let mut batch_gl = [0.0_f64; UNCONSTRAINED_GAIN_BATCH];
-    let mut batch_hl = [0.0_f64; UNCONSTRAINED_GAIN_BATCH];
-    let mut batch_gr = [0.0_f64; UNCONSTRAINED_GAIN_BATCH];
-    let mut batch_hr = [0.0_f64; UNCONSTRAINED_GAIN_BATCH];
-    let mut batch_tb = [0u16; UNCONSTRAINED_GAIN_BATCH];
-    let mut batch_lcnt = [0u32; UNCONSTRAINED_GAIN_BATCH];
-    let mut batch_gains = [0.0_f64; UNCONSTRAINED_GAIN_BATCH];
-    let mut batch_len = 0usize;
-
-    let mut best_gain = gain_threshold;
-    let mut best_tb = 0u16;
-    let mut best_lcnt = 0u32;
-    let mut best_lsum = HistBin::zero();
-    let mut best_rsum = HistBin::zero();
-    let mut has_best = false;
-
-    let flush_batch = |len: usize,
-                       batch_gl: &[f64; UNCONSTRAINED_GAIN_BATCH],
-                       batch_hl: &[f64; UNCONSTRAINED_GAIN_BATCH],
-                       batch_gr: &[f64; UNCONSTRAINED_GAIN_BATCH],
-                       batch_hr: &[f64; UNCONSTRAINED_GAIN_BATCH],
-                       batch_tb: &[u16; UNCONSTRAINED_GAIN_BATCH],
-                       batch_lcnt: &[u32; UNCONSTRAINED_GAIN_BATCH],
-                       batch_gains: &mut [f64; UNCONSTRAINED_GAIN_BATCH],
-                       best_gain: &mut f64,
-                       best_tb: &mut u16,
-                       best_lcnt: &mut u32,
-                       best_lsum: &mut HistBin,
-                       best_rsum: &mut HistBin,
-                       has_best: &mut bool| {
-        eval_unconstrained_gain_batch(
-            &batch_gl[..len],
-            &batch_hl[..len],
-            &batch_gr[..len],
-            &batch_hr[..len],
-            reg_lambda,
-            parent_gain,
-            &mut batch_gains[..len],
-        );
-
-        let cur_best = *best_gain;
-        let mut any_better = false;
-        for &g in &batch_gains[..len] {
-            if g > cur_best {
-                any_better = true;
-                break;
-            }
-        }
-        if any_better {
-            // Left-to-right scan preserves exact `(gain DESC, threshold_bin ASC)` tie-breaking:
-            // because `batch_tb` is strictly increasing and `miss_cnt == 0`, strict `>` guarantees
-            // earlier bins always win ties.
-            for i in 0..len {
-                let g = batch_gains[i];
-                if g > *best_gain && g.is_finite() {
-                    let gl = batch_gl[i];
-                    let hl = batch_hl[i];
-                    let gr = batch_gr[i];
-                    let hr = batch_hr[i];
-                    let dl = hl + reg_lambda;
-                    let dr = hr + reg_lambda;
-                    if (dl >= 1.0 && dr >= 1.0)
-                        || ((-gl / dl).is_finite() && (-gr / dr).is_finite())
-                    {
-                        *best_gain = g;
-                        *best_tb = batch_tb[i];
-                        *best_lcnt = batch_lcnt[i];
-                        *best_lsum = HistBin {
-                            sum_grad: gl,
-                            sum_hess: hl,
-                        };
-                        *best_rsum = HistBin {
-                            sum_grad: gr,
-                            sum_hess: hr,
-                        };
-                        *has_best = true;
-                    }
-                }
-            }
-        }
-    };
-
-    let mut fin_l_sum = HistBin::zero();
-    let mut fin_l_cnt = 0u32;
-
-    for t in 0..k_fin.saturating_sub(1) {
-        let c = counts[t];
-        if c == 0 {
-            continue;
-        }
-        fin_l_sum.add_assign(hist[t]);
-        fin_l_cnt = fin_l_cnt.saturating_add(c);
-
-        if fin_l_cnt < eff_min_samples {
-            continue;
-        }
-        let Some(right_cnt) = parent_count.checked_sub(fin_l_cnt) else {
-            break;
-        };
-        if right_cnt < eff_min_samples {
-            break;
-        }
-
-        let right_sum = right_sum_guarded(parent_sum, fin_l_sum, hist, counts, t + 1, k_fin, None);
-        if !fin_l_sum.sum_grad.is_finite()
-            || !fin_l_sum.sum_hess.is_finite()
-            || !right_sum.sum_grad.is_finite()
-            || !right_sum.sum_hess.is_finite()
-            || fin_l_sum.sum_hess <= 0.0
-            || right_sum.sum_hess <= 0.0
-            || fin_l_sum.sum_hess < min_child_weight
-            || right_sum.sum_hess < min_child_weight
-        {
-            continue;
-        }
-
-        batch_gl[batch_len] = fin_l_sum.sum_grad;
-        batch_hl[batch_len] = fin_l_sum.sum_hess;
-        batch_gr[batch_len] = right_sum.sum_grad;
-        batch_hr[batch_len] = right_sum.sum_hess;
-        batch_tb[batch_len] = t as u16;
-        batch_lcnt[batch_len] = fin_l_cnt;
-        batch_len += 1;
-
-        if batch_len == UNCONSTRAINED_GAIN_BATCH {
-            flush_batch(
-                UNCONSTRAINED_GAIN_BATCH,
-                &batch_gl,
-                &batch_hl,
-                &batch_gr,
-                &batch_hr,
-                &batch_tb,
-                &batch_lcnt,
-                &mut batch_gains,
-                &mut best_gain,
-                &mut best_tb,
-                &mut best_lcnt,
-                &mut best_lsum,
-                &mut best_rsum,
-                &mut has_best,
-            );
-            batch_len = 0;
-        }
-    }
-
-    if batch_len > 0 {
-        flush_batch(
-            batch_len,
-            &batch_gl,
-            &batch_hl,
-            &batch_gr,
-            &batch_hr,
-            &batch_tb,
-            &batch_lcnt,
-            &mut batch_gains,
-            &mut best_gain,
-            &mut best_tb,
-            &mut best_lcnt,
-            &mut best_lsum,
-            &mut best_rsum,
-            &mut has_best,
-        );
-    }
-
-    if !has_best {
-        return None;
-    }
-
-    let best_rcnt = parent_count - best_lcnt;
-    let default_left = best_lcnt >= best_rcnt;
+    let best_rcnt = parent_count - winner.left_count;
+    let default_left = winner.left_count >= best_rcnt;
     let left_weight = compute_leaf_weight_with_bounds(
-        best_lsum,
-        best_lcnt,
+        winner.left_sum,
+        winner.left_count,
         reg,
         Some(parent_weight),
         MonotoneBounds::UNCONSTRAINED,
     );
     let right_weight = compute_leaf_weight_with_bounds(
-        best_rsum,
+        winner.right_sum,
         best_rcnt,
         reg,
         Some(parent_weight),
@@ -826,15 +604,15 @@ fn evaluate_numerical_feature_split_fast_unconstrained(
     );
 
     Some(CandidateSplit {
-        gain: best_gain,
+        gain: winner.gain,
         feature,
-        threshold_bin: best_tb,
+        threshold_bin: winner.threshold_bin,
         default_left,
         left_weight,
         right_weight,
-        left_sum: best_lsum,
-        right_sum: best_rsum,
-        left_count: best_lcnt,
+        left_sum: winner.left_sum,
+        right_sum: winner.right_sum,
+        left_count: winner.left_count,
         right_count: best_rcnt,
     })
 }
