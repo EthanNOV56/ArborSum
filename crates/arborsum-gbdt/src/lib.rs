@@ -16,8 +16,8 @@
 //!   multi-output softmax/one-vs-all workspaces, `O(N)` GOSS sampling, `L1`/`Mape`/`Quantile` leaf
 //!   renewal, `sub_depth < 8` cancellation-guarded histogram subtraction, Knuth Algorithm S
 //!   row/feature subsampling, quantized OOB & incremental validation score updates, pre-flight
-//!   [`estimate_training_memory`] / [`estimate_training_bytes`], and `0`-ULP `1T == NT` /
-//!   `ForceColWise == ForceRowWise == Auto` determinism.
+//!   [`estimate_training_memory`] / [`estimate_training_bytes`], and `0`-ULP `1T == NT`
+//!   determinism within each parallel mode (`ForceColWise`, `ForceRowWise`, `Auto`).
 //! - [`model`]: User-facing [`GbdtBooster`], [`FitOptions`], [`EvalSet`], [`EvalFeatures`],
 //!   and [`GbdtModel`] fit/predict/sequential-predict/early-stopping APIs.
 //! - [`io`]: Zero-dependency `.arbor` binary, strict RFC-8259 JSON, and LightGBM/XGBoost

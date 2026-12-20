@@ -22,7 +22,8 @@
 //!    - Feature-count crossover sweep (`F in {4, 8, 16, 32, 64, 128}` full, `{4, 8, 16, 32, 64}`
 //!      standard, `{4, 16, 64}` smoke) across [`ParallelMode::ForceColWise`],
 //!      [`ParallelMode::ForceRowWise`], and [`ParallelMode::Auto`], verifying `0`-ULP
-//!      `ForceColWise == ForceRowWise == Auto == 1T == NT` bit identity under `deterministic = true`
+//!      `1T == NT` bit identity within each mode (plus `Auto == active family` and tight
+//!      cross-mode `ColWise` vs `RowWise` numerical parity) under `deterministic = true`
 //!      and `0 B` [`arborsum_core::RowMajorMultiValBin`] allocation above the 256 KiB L1-dTLB
 //!      and wave-utilization thresholds.
 //!    - `WideSparseEfb` verification that [`ParallelMode::Auto`] selects `ColWise` (`0 B`
@@ -790,7 +791,9 @@ pub struct M4ModeSwitchingSweepEntry {
     pub row_vs_col_speedup: f64,
     /// Speedup of `Auto` over `ForceColWise` (`col_wise_fit_ms / auto_fit_ms`).
     pub auto_vs_col_speedup: f64,
-    /// Whether `ForceColWise == ForceRowWise == Auto == 1T == NT` passed at `0` ULPs (`deterministic=true`).
+    /// Whether `1T == NT` passed at `0` ULPs within each mode (`ForceColWise`, `ForceRowWise`,
+    /// `Auto`), `Auto` matched its active family at `0` ULPs, and `ColWise` vs `RowWise` passed
+    /// numerical parity (`deterministic=true`).
     pub bit_exact_all_modes_and_threads: bool,
     /// Number of trees cross-checked bit-for-bit against `1T`.
     pub checked_1t_trees: usize,
@@ -3141,11 +3144,16 @@ fn run_mode_switching_suite(
         let auto_has_row_major_bin = ws_auto.has_row_major_bin();
         let auto_row_major_bytes = ws_auto.row_major_storage_bytes();
 
+        let max_auto_groups = if config.deterministic {
+            ROW_WISE_MAX_AUTO_GROUPS
+        } else {
+            (2 * threads).max(ROW_WISE_MAX_AUTO_GROUPS)
+        };
         let expected_auto = threads > 1
             && n_rows >= ROW_WISE_AUTO_MIN_ROWS
             && slot_hist_bytes <= ROW_WISE_MAX_HIST_BYTES
             && n_exec_groups > 0
-            && n_exec_groups <= (2 * threads).max(ROW_WISE_MAX_AUTO_GROUPS);
+            && n_exec_groups <= max_auto_groups;
         let auto_cost_model_verified = !ws_col.has_row_major_bin()
             && col_wise_row_major_bytes == 0
             && ws_row.has_row_major_bin()
@@ -3212,58 +3220,88 @@ fn run_mode_switching_suite(
 
         let mut checked_1t_trees = 0usize;
         let bit_exact_all_modes_and_threads = if config.deterministic {
-            if model_col.ensemble().base_scores() != model_row.ensemble().base_scores()
-                || model_col.ensemble().trees() != model_row.ensemble().trees()
+            // `Auto` must match its active deterministic family (`ForceRowWise` when
+            // `auto_has_row_major_bin`, `ForceColWise` otherwise) at `0` ULP.
+            let (expected_family_label, expected_family_model, expected_family_preds) =
+                if auto_has_row_major_bin {
+                    ("ForceRowWise", &model_row, &p_row)
+                } else {
+                    ("ForceColWise", &model_col, &p_col)
+                };
+            if expected_family_model.ensemble().base_scores() != model_auto.ensemble().base_scores()
+                || expected_family_model.ensemble().trees() != model_auto.ensemble().trees()
             {
                 return Err(ArborError::InvalidData {
                     context: "run_mode_switching_suite::0ulp",
-                    reason: format!("F={n_features}: ForceColWise != ForceRowWise ensemble"),
+                    reason: format!(
+                        "F={n_features}: {expected_family_label} != Auto ensemble"
+                    ),
                 });
             }
-            if model_col.ensemble().base_scores() != model_auto.ensemble().base_scores()
-                || model_col.ensemble().trees() != model_auto.ensemble().trees()
-            {
-                return Err(ArborError::InvalidData {
-                    context: "run_mode_switching_suite::0ulp",
-                    reason: format!("F={n_features}: ForceColWise != Auto ensemble"),
-                });
-            }
-            assert_f64_slice_bit_exact("mode_switching::col_vs_row", &p_col, &p_row)?;
-            assert_f64_slice_bit_exact("mode_switching::col_vs_auto", &p_col, &p_auto)?;
+            assert_f64_slice_bit_exact(
+                "mode_switching::family_vs_auto",
+                expected_family_preds,
+                &p_auto,
+            )?;
 
-            // Cross-check `1T` vs `NT` (all trees in smoke/standard, up to 3 trees in full).
+            // Cross-mode `ForceColWise` vs `ForceRowWise` numerical parity.
+            let cross_parity = compute_parity(&p_col, &p_row)?;
+            let rmse_col = eval_regression_metrics(&dataset.targets[..pred_rows], &p_col)?.rmse;
+            let rmse_row = eval_regression_metrics(&dataset.targets[..pred_rows], &p_row)?.rmse;
+            let rel_rmse_diff = (rmse_col - rmse_row).abs() / rmse_col.max(1e-12);
+            if !cross_parity.max_abs_diff.is_finite()
+                || (cross_parity.max_abs_diff > 1e-12 && rel_rmse_diff > 1e-3)
+            {
+                return Err(ArborError::InvalidData {
+                    context: "run_mode_switching_suite::cross_mode_parity",
+                    reason: format!(
+                        "F={n_features}: ForceColWise vs ForceRowWise parity exceeded tolerance (max_abs_diff={:.3e}, rel_rmse_diff={rel_rmse_diff:.3e})",
+                        cross_parity.max_abs_diff
+                    ),
+                });
+            }
+
+            // Cross-check `1T == NT` at `0` ULP within EACH mode (all trees in smoke/standard,
+            // up to 3 trees in full).
             let check_trees = match scale {
                 M4Scale::Smoke | M4Scale::Standard => n_trees,
                 M4Scale::Full => n_trees.min(3),
             };
-            let cfg_1t = config.build_boosting_config(
-                check_trees,
-                num_leaves,
-                255,
-                dataset.n_rows,
-                1,
-                ParallelMode::ForceColWise,
-                false,
-                0.0,
-            );
-            let booster_1t = GbdtBooster::new(cfg_1t)?;
-            let model_1t = booster_1t.fit_quantized_with_pool(
-                &qds,
-                &mappers,
-                &dataset.targets,
-                fit_opts,
-                pool_1t,
-            )?;
             let check_n = check_trees as usize;
-            if model_col.ensemble().base_scores() != model_1t.ensemble().base_scores()
-                || model_col.ensemble().trees().get(..check_n) != Some(model_1t.ensemble().trees())
-            {
-                return Err(ArborError::InvalidData {
-                    context: "run_mode_switching_suite::1t_vs_nt",
-                    reason: format!(
-                        "F={n_features}: 1T != {threads}T ensemble divergence over {check_n} trees"
-                    ),
-                });
+            for (mode, model_nt) in [
+                (ParallelMode::ForceColWise, &model_col),
+                (ParallelMode::ForceRowWise, &model_row),
+                (ParallelMode::Auto, &model_auto),
+            ] {
+                let cfg_1t = config.build_boosting_config(
+                    check_trees,
+                    num_leaves,
+                    255,
+                    dataset.n_rows,
+                    1,
+                    mode,
+                    false,
+                    0.0,
+                );
+                let booster_1t = GbdtBooster::new(cfg_1t)?;
+                let model_1t = booster_1t.fit_quantized_with_pool(
+                    &qds,
+                    &mappers,
+                    &dataset.targets,
+                    fit_opts,
+                    pool_1t,
+                )?;
+                if model_nt.ensemble().base_scores() != model_1t.ensemble().base_scores()
+                    || model_nt.ensemble().trees().get(..check_n)
+                        != Some(model_1t.ensemble().trees())
+                {
+                    return Err(ArborError::InvalidData {
+                        context: "run_mode_switching_suite::1t_vs_nt",
+                        reason: format!(
+                            "F={n_features} mode={mode:?}: 1T != {threads}T ensemble divergence over {check_n} trees"
+                        ),
+                    });
+                }
             }
             checked_1t_trees = check_n;
             true
@@ -3667,20 +3705,25 @@ fn run_single_m4_oracle_workload(
         }
         M4OracleWorkload::LowFeatHighRow => {
             if config.deterministic {
-                if let (Some(m_auto), Some(m_col), Some(p_auto), Some(p_col)) = (
-                    models_by_engine.get(&M4OracleEngine::ArborsumAuto),
-                    models_by_engine.get(&M4OracleEngine::ArborsumColwise),
+                if let (Some(p_auto), Some(p_col)) = (
                     predictions_by_engine.get(&M4OracleEngine::ArborsumAuto),
                     predictions_by_engine.get(&M4OracleEngine::ArborsumColwise),
                 ) {
-                    if m_auto.ensemble().trees() != m_col.ensemble().trees() {
+                    let parity = compute_parity(p_auto, p_col)?;
+                    let rmse_auto = eval_regression_metrics(&test_ds.targets, p_auto)?.rmse;
+                    let rmse_col = eval_regression_metrics(&test_ds.targets, p_col)?.rmse;
+                    let rel_rmse = (rmse_auto - rmse_col).abs() / rmse_col.max(1e-12);
+                    if !parity.max_abs_diff.is_finite()
+                        || (parity.max_abs_diff > 1e-12 && rel_rmse > 1e-3)
+                    {
                         return Err(ArborError::InvalidData {
                             context: "run_single_m4_oracle_workload::low_feat_high_row",
-                            reason: "Auto != ForceColWise ensemble under deterministic=true"
-                                .to_string(),
+                            reason: format!(
+                                "Auto vs ForceColWise parity exceeded tolerance under deterministic=true (max_abs_diff={:.3e}, rel_rmse={rel_rmse:.3e})",
+                                parity.max_abs_diff
+                            ),
                         });
                     }
-                    assert_f64_slice_bit_exact("oracle::low_feat_auto_vs_colwise", p_auto, p_col)?;
                 }
                 true
             } else {

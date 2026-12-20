@@ -2367,7 +2367,16 @@ mod tests {
         let mut cfg_row = cfg_auto.clone();
         cfg_row.parallelism.mode = ParallelMode::ForceRowWise;
 
-        let m_rm_auto = GbdtBooster::new(cfg_auto)
+        // 0-ULP RowMajor == Csr invariance under BOTH ParallelMode::Auto and ParallelMode::ForceRowWise.
+        let m_rm_auto = GbdtBooster::new(cfg_auto.clone())
+            .unwrap()
+            .fit_row_major_f32(rm_view, &synth.targets)
+            .unwrap();
+        let m_csr_auto = GbdtBooster::new(cfg_auto)
+            .unwrap()
+            .fit_block(RowBlockView::from(csr_view), &synth.targets)
+            .unwrap();
+        let m_rm_row = GbdtBooster::new(cfg_row.clone())
             .unwrap()
             .fit_row_major_f32(rm_view, &synth.targets)
             .unwrap();
@@ -2376,49 +2385,66 @@ mod tests {
             .fit_block(RowBlockView::from(csr_view), &synth.targets)
             .unwrap();
 
-        assert_eq!(m_rm_auto.ensemble(), m_csr_row.ensemble());
-        assert_eq!(m_rm_auto.mappers(), m_csr_row.mappers());
-        assert_eq!(
-            m_rm_auto.feature_importance_split(),
-            m_csr_row.feature_importance_split()
-        );
-        for (f, (&ga, &gb)) in m_rm_auto
-            .feature_importance_gain()
-            .iter()
-            .zip(m_csr_row.feature_importance_gain())
-            .enumerate()
-        {
+        for (label, m_rm, m_csr) in [
+            ("Auto", &m_rm_auto, &m_csr_auto),
+            ("ForceRowWise", &m_rm_row, &m_csr_row),
+        ] {
+            assert_eq!(m_rm.ensemble(), m_csr.ensemble(), "{label}: ensemble");
+            assert_eq!(m_rm.mappers(), m_csr.mappers(), "{label}: mappers");
             assert_eq!(
-                ga.to_bits(),
-                gb.to_bits(),
-                "gain importance bit mismatch at feature {f}"
+                m_rm.feature_importance_split(),
+                m_csr.feature_importance_split(),
+                "{label}: split importance"
             );
-        }
-        assert_eq!(
-            m_rm_auto.training_metrics().len(),
-            m_csr_row.training_metrics().len()
-        );
-        for (i, (ma, mb)) in m_rm_auto
-            .training_metrics()
-            .iter()
-            .zip(m_csr_row.training_metrics())
-            .enumerate()
-        {
-            assert_eq!(ma.iteration, mb.iteration);
-            assert_eq!(ma.metric_name, mb.metric_name);
+            for (f, (&ga, &gb)) in m_rm
+                .feature_importance_gain()
+                .iter()
+                .zip(m_csr.feature_importance_gain())
+                .enumerate()
+            {
+                assert_eq!(
+                    ga.to_bits(),
+                    gb.to_bits(),
+                    "{label}: gain importance bit mismatch at feature {f}"
+                );
+            }
             assert_eq!(
-                ma.loss.to_bits(),
-                mb.loss.to_bits(),
-                "training metric bit mismatch at iter {i}"
+                m_rm.training_metrics().len(),
+                m_csr.training_metrics().len()
             );
+            for (i, (ma, mb)) in m_rm
+                .training_metrics()
+                .iter()
+                .zip(m_csr.training_metrics())
+                .enumerate()
+            {
+                assert_eq!(ma.iteration, mb.iteration);
+                assert_eq!(ma.metric_name, mb.metric_name);
+                assert_eq!(
+                    ma.loss.to_bits(),
+                    mb.loss.to_bits(),
+                    "{label}: training metric bit mismatch at iter {i}"
+                );
+            }
+            let p_rm = m_rm.predict_row_major_f32(rm_view).unwrap();
+            let p_csr = m_csr.predict_block(RowBlockView::from(csr_view)).unwrap();
+            for (r, (&a, &b)) in p_rm.iter().zip(&p_csr).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "{label}: bit mismatch at row {r}");
+            }
         }
-        let p_rm = m_rm_auto.predict_row_major_f32(rm_view).unwrap();
-        let p_csr = m_csr_row
-            .predict_block(RowBlockView::from(csr_view))
-            .unwrap();
-        for (r, (&a, &b)) in p_rm.iter().zip(&p_csr).enumerate() {
-            assert_eq!(a.to_bits(), b.to_bits(), "bit mismatch at row {r}");
-        }
+
+        // Cross-mode Auto vs ForceRowWise numerical parity.
+        let p_auto = m_rm_auto.predict_row_major_f32(rm_view).unwrap();
+        let p_row = m_rm_row.predict_row_major_f32(rm_view).unwrap();
+        let max_cross_diff = p_auto
+            .iter()
+            .zip(&p_row)
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_cross_diff <= 1e-12,
+            "Auto vs ForceRowWise max_abs_diff={max_cross_diff:.3e}"
+        );
     }
 
     // ========================================================================

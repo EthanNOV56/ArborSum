@@ -55,7 +55,7 @@ Tree training on CPU is frequently memory-bandwidth bound. `arborsum-core` separ
    - `SparseU8` / `SparseU16` (omitting `most_freq_bin` and reconstructing it via guarded subtraction)
    - **Exclusive Feature Bundling (EFB):** Deterministic greedy conflict-graph coloring (`build_efb_bundles`) merges mutually exclusive sparse features into single offset-encoded `FeatureBundle` columns with an explicit dense-bundle byte profitability guard (`dense_bytes <= 0.80 * unbundled_bytes`).
 3. **Row-Major Fast Path (`RowMajorMultiValBin`):**
-   - 64-byte aligned row-major table (`DenseU8`, `DenseU16`, `SparseU16`, `SparseU32`) with zero-copy `colsample_bytree` filtering selected automatically by `ParallelMode::Auto` when active execution groups fit within the L1 dTLB / per-core L2 working-set ceiling (`<= 256 KiB` histogram slot, `<= max(2 * T, 24)` groups, `>= 4,096` leaf rows). See [ADR-002](developer/decisions/ADR-002-deterministic-histogram-and-efb-architecture.md).
+   - 64-byte aligned row-major table (`DenseU8`, `DenseU16`, `SparseU16`, `SparseU32`) with zero-copy `colsample_bytree` filtering selected automatically by `ParallelMode::Auto` when active execution groups fit within the L1 dTLB / per-core L2 working-set ceiling (`<= 256 KiB` histogram slot, `<= 24` groups under `deterministic = true` or `<= max(2 * T, 24)` otherwise, `>= 4,096` leaf rows). See [ADR-002](developer/decisions/ADR-002-deterministic-histogram-and-efb-architecture.md).
 
 ### 2.2 Numerical Precision & Determinism Contract
 - **Sample gradients & hessians:** Default `GradHessPrecision::F32` (`GradHess { grad: f32, hess: f32 }`, 8 bytes/sample) halves random-gather memory bandwidth on the AVX2 hot path; opt-in `GradHessPrecision::F64` (`GradHessF64 { grad: f64, hess: f64 }`, 16-byte aligned) preserves full double-precision gradients, extreme weights (`> f32::MAX`), and high-offset targets (`+1e13`) with zero double-allocation of inactive buffers.
@@ -63,7 +63,7 @@ Tree training on CPU is frequently memory-bandwidth bound. `arborsum-core` separ
 - **Histogram accumulators, split gains, leaf weights, and score summation:** `f64` (`HistBin { sum_grad: f64, sum_hess: f64 }`, 16 bytes aligned to 16 bytes; 256 bins = 4 KiB, L1d-resident) paired with exact `u32` sample counts and a `2^20` magnitude cancellation guard (`SubtractionStatus::NeedsRecompute`) during histogram subtraction.
 - **Determinism:**
   - Fixed-thread-count runs are strictly deterministic by default.
-  - Explicit `deterministic: true` enforces fixed-size row-block reduction ordering and order-preserving parallel partitioning so 1-thread and N-thread runs (and `ForceColWise` / `ForceRowWise` / `Auto`) produce `0`-ULP bit-identical models and predictions.
+  - Explicit `deterministic: true` enforces thread-count-independent reduction ordering (native single-pass 4-buffer AVX2 `ColWise` accumulation for `ForceColWise` / wide `Auto`, fixed-size `deterministic_row_block_size` sequential block accumulation for `ForceRowWise` / narrow `Auto`) and order-preserving parallel partitioning so `1T == NT` runs within each parallel mode (`ForceColWise`, `ForceRowWise`, `Auto`) and `Unbundled == Lossless EFB` within mode produce `0`-ULP bit-identical models and predictions.
 
 ### 2.3 CPU Performance Architecture
 1. **Custom Low-Overhead Barrier Thread Pool (`arborsum-core::parallel`):**

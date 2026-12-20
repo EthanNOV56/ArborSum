@@ -2,7 +2,8 @@
 //! - Issue #4: native `f64` targets/weights & `GradHessPrecision::F64` (`+1e13` offset invariance,
 //!   `1e-9` & `1e-50` micro-scale equivariance, `1e12` macro weights & overflow rejection,
 //!   integer-weight == row-replicated equivalence, custom `Objective` `F64` vs legacy rejection,
-//!   and `0`-ULP `1T == 4T` & `ForceColWise == ForceRowWise == Auto` across all 12 built-in objectives).
+//!   and `0`-ULP `1T == 4T` within each mode (`ForceColWise`, `ForceRowWise`, `Auto`) plus
+//!   cross-mode numerical parity across all 12 built-in objectives).
 //! - Issue #8: `Mape`, `MulticlassOva` (0-ULP K-binary parity + empty/single-class + LightGBM `.txt`
 //!   round-trip), `XeNdcg` (degenerate queries + extreme saturation + convergence + `1T == 4T`),
 //!   `BoostingType::Rf` (config validation + single-round/multi-round exact averaging + running-avg
@@ -901,42 +902,52 @@ fn issue4_and_issue8_zero_ulp_1t_eq_4t_and_modes_all_12_objectives_f64() -> Resu
             opts = opts.with_groups(g);
         }
 
-        let m_1t_col = GbdtBooster::new(make_cfg(1, ParallelMode::ForceColWise))?
-            .fit_quantized_f64_with_pool(&ds, &mappers, y, opts, &pool1)?;
-        let m_4t_col = GbdtBooster::new(make_cfg(4, ParallelMode::ForceColWise))?
-            .fit_quantized_f64_with_pool(&ds, &mappers, y, opts, &pool4)?;
-        let m_4t_row = GbdtBooster::new(make_cfg(4, ParallelMode::ForceRowWise))?
-            .fit_quantized_f64_with_pool(&ds, &mappers, y, opts, &pool4)?;
-        let m_4t_auto = GbdtBooster::new(make_cfg(4, ParallelMode::Auto))?
-            .fit_quantized_f64_with_pool(&ds, &mappers, y, opts, &pool4)?;
-
-        let p_ref = m_1t_col.predict_row_major_f64(view)?;
-        for (tag, other) in [
-            ("4T ColWise", &m_4t_col),
-            ("4T RowWise", &m_4t_row),
-            ("4T Auto", &m_4t_auto),
+        let mut mode_preds: Vec<(ParallelMode, Vec<f64>)> = Vec::new();
+        for mode in [
+            ParallelMode::ForceColWise,
+            ParallelMode::ForceRowWise,
+            ParallelMode::Auto,
         ] {
+            let m_1t = GbdtBooster::new(make_cfg(1, mode))?
+                .fit_quantized_f64_with_pool(&ds, &mappers, y, opts, &pool1)?;
+            let m_4t = GbdtBooster::new(make_cfg(4, mode))?
+                .fit_quantized_f64_with_pool(&ds, &mappers, y, opts, &pool4)?;
+            let p_1t = m_1t.predict_row_major_f64(view)?;
+            let p_4t = m_4t.predict_row_major_f64(view)?;
             assert_eq!(
-                m_1t_col.ensemble(),
-                other.ensemble(),
-                "{obj:?} {tag}: ensemble mismatch"
+                m_1t.ensemble(),
+                m_4t.ensemble(),
+                "{obj:?} {mode:?} 1T vs 4T: ensemble mismatch"
             );
             assert_eq!(
-                m_1t_col.training_metrics(),
-                other.training_metrics(),
-                "{obj:?} {tag}: training_metrics mismatch"
+                m_1t.training_metrics(),
+                m_4t.training_metrics(),
+                "{obj:?} {mode:?} 1T vs 4T: training_metrics mismatch"
             );
             assert_eq!(
-                m_1t_col.eval_metrics(),
-                other.eval_metrics(),
-                "{obj:?} {tag}: eval_metrics mismatch"
+                m_1t.eval_metrics(),
+                m_4t.eval_metrics(),
+                "{obj:?} {mode:?} 1T vs 4T: eval_metrics mismatch"
             );
-            assert_bits_eq(
-                &p_ref,
-                &other.predict_row_major_f64(view)?,
-                &format!("{obj:?} {tag}"),
-            );
+            assert_bits_eq(&p_1t, &p_4t, &format!("{obj:?} {mode:?} 1T vs 4T"));
+            mode_preds.push((mode, p_1t));
         }
+
+        // Cross-mode numerical parity: Auto == ForceColWise at 0 ULP (`n_rows < 4096`) and
+        // ForceColWise vs ForceRowWise within tight numerical tolerance (`<= 1e-12`).
+        let (_, ref p_col) = mode_preds[0];
+        let (_, ref p_row) = mode_preds[1];
+        let (_, ref p_auto) = mode_preds[2];
+        assert_bits_eq(p_col, p_auto, &format!("{obj:?} ColWise vs Auto"));
+        let max_cross_diff = p_col
+            .iter()
+            .zip(p_row)
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_cross_diff <= 1e-12,
+            "{obj:?} ColWise vs RowWise max_abs_diff={max_cross_diff:.3e}"
+        );
     }
     Ok(())
 }

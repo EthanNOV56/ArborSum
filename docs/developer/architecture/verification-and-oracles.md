@@ -34,7 +34,7 @@ Four dedicated integration test suites install a thread-safe `CountingAllocator`
 2. **Finite-difference & analytic loss checks:** Every objective in `arborsum-core::kernels::objective` is verified against central finite differences of its loss function and closed-form optimal constant predictions.
 3. **Histogram subtraction oracle:** Guarded `parent - smaller_child` subtraction is differentially verified against direct row-scan recomputation on deep trees and $10^8$-scaled extreme weights.
 4. **Authoritative $2^p$ Shapley coalition oracles:** `arborsum-shap` tests enumerate all $2^p$ feature subsets ($p \in \{3, 5, 7, 8\}$) for both path-dependent $v_x^{\text{path}}(S)$ and interventional $v_x^{\text{int}}(S)$ games, plus exact pairwise interaction indices $\Phi_{i,j}^{\text{oracle}}(x)$, asserting `< 1e-12` agreement against `Linear`, `PathDependent`, `Interventional`, and `explain_interactions_block_into`.
-5. **Determinism oracle:** Automated suites verify `0`-ULP bit identity across `1T == 2T == 4T == NT` and `ForceColWise == ForceRowWise == Auto` (for GBDT) and `single == 1T == NT` (for inference and SHAP).
+5. **Determinism oracle:** Automated suites verify `0`-ULP bit identity across `1T == 2T == 4T == NT` within each parallel mode (`ForceColWise`, `ForceRowWise`, `Auto`) and `Unbundled == Lossless EFB` within mode (plus tight cross-mode numerical parity for GBDT) and `single == 1T == NT` (for inference and SHAP).
 
 ### Layer 5: Live C++ Differential Oracles (`arborsum-bench`)
 The dev-only [`arborsum-bench`](../../../crates/arborsum-bench/src/main.rs) harness drives live upstream C++ binaries over identical deterministic synthetic CSV splits generated from `arborsum_core::synthetic`:

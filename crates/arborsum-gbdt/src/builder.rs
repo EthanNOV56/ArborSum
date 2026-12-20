@@ -2,9 +2,11 @@
 //!
 //! This module is 100% safe Rust (`#![forbid(unsafe_code)]`) and guarantees:
 //! - **Zero iteration-loop heap allocations** inside [`GbdtWorkspace::build_next_tree_into_buffer`].
-//! - **Bit-for-bit `0`-ULP `1T == NT` AND `ForceColWise == ForceRowWise == Auto` identity**
-//!   under `determinism.deterministic == true` via fixed `deterministic_row_block_size` sequential
-//!   block accumulation `(((0 + H_0) + H_1) + ... + H_{M-1})`.
+//! - **Bit-for-bit `0`-ULP `1T == NT` identity within each parallel mode**
+//!   (`ForceColWise`, `ForceRowWise`, `Auto`) and `Unbundled == Lossless EFB` within mode under
+//!   `determinism.deterministic == true`, using native 4-buffer AVX2 `ColWise` single-pass
+//!   accumulation for pure-`ColWise` / wide `Auto` workloads and fixed
+//!   `deterministic_row_block_size` sequential block merging for `RowWise`-eligible workloads.
 //! - **Exact `sub_depth < 8` + [`SubtractionStatus::NeedsRecompute`] fallback** preventing
 //!   floating-point cancellation on deep trees and extreme sample weights (Trap T4).
 //! - **Deterministic Knuth Algorithm S** row and feature subsampling via
@@ -64,9 +66,9 @@ use crate::split::{
 const MAX_PARALLEL_SLOTS: usize = 64;
 
 /// Maximum stack-allocated dynamic work-stealing units for LPT histogram construction,
-/// subtraction, and merge (`128` native, `32` under Miri; `0` heap allocations).
+/// subtraction, and merge (`64` native, `32` under Miri; `0` heap allocations).
 #[cfg(not(miri))]
-const MAX_HIST_WORK_UNITS: usize = 128;
+const MAX_HIST_WORK_UNITS: usize = 64;
 #[cfg(miri)]
 const MAX_HIST_WORK_UNITS: usize = 32;
 
@@ -81,7 +83,7 @@ const HIST_POOL_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 const ROW_WISE_MAX_HIST_BYTES: usize = 262_144;
 
 /// Maximum active execution groups for `ParallelMode::Auto` to favor `RowMajorMultiValBin`
-/// (`G_act <= max(2 * T, 24)`).
+/// (`G_act <= 24` under `deterministic = true`; `G_act <= max(2 * T, 24)` otherwise).
 const ROW_WISE_MAX_AUTO_GROUPS: usize = 24;
 
 /// Minimum leaf row count before `ParallelMode::Auto` switches to `RowMajorMultiValBin`.
@@ -92,10 +94,27 @@ const PARALLEL_BIN_WORK_THRESHOLD: usize = 2_048;
 
 /// Minimum estimated leaf-histogram work (`leaf_rows * n_active_groups`) before dispatching
 /// a parallel `ThreadPool` barrier epoch for column-wise histogram construction.
-const MIN_PARALLEL_HIST_WORK: usize = 8_192;
+const MIN_PARALLEL_HIST_WORK: usize = 16_384;
 
 /// Minimum rows before parallelizing leaf block-total reductions across `pool`.
-const PARALLEL_TOTAL_MIN_ROWS: usize = 32_768;
+const PARALLEL_TOTAL_MIN_ROWS: usize = 12_288;
+
+/// Minimum in-bag rows before parallelizing 64B-slab-disjoint leaf score accumulation across `pool`.
+const PARALLEL_INBAG_SCORE_MIN_ROWS: usize = 8_192;
+
+/// Pure dataset-geometry predicate deciding whether `ParallelMode::Auto` belongs to the
+/// `RowMajorMultiValBin` (`RowWise`) deterministic family, with zero dependence on thread count.
+#[inline]
+pub(crate) fn auto_row_wise_dataset_eligible(
+    n_rows: usize,
+    bytes_per_slot_raw: usize,
+    min_active_groups: usize,
+) -> bool {
+    n_rows >= ROW_WISE_AUTO_MIN_ROWS
+        && bytes_per_slot_raw <= ROW_WISE_MAX_HIST_BYTES
+        && min_active_groups > 0
+        && min_active_groups <= ROW_WISE_MAX_AUTO_GROUPS
+}
 
 /// Minimum OOB rows before parallelizing quantized OOB score updates across `pool`.
 const PARALLEL_OOB_MIN_ROWS: usize = 1_024;
@@ -1056,9 +1075,26 @@ impl GbdtGradExt for GradHessF64 {
     }
 }
 
+/// Compact 48-byte histogram work unit so `CacheLineAligned<Mutex<Option<HistWorkUnit>>>`
+/// fits within a single 64-byte cache line on Linux (`4 KiB` vs `16 KiB` stack init per epoch).
+struct HistWorkUnit<'a> {
+    start: u32,
+    end: u32,
+    base_off: usize,
+    bins: &'a mut [HistBin],
+    counts: &'a mut [u32],
+}
+
+#[cfg(target_os = "linux")]
+const _: () = assert!(
+    core::mem::size_of::<CacheLineAligned<Mutex<Option<HistWorkUnit<'static>>>>>() == 64
+);
+
 /// Stack-allocated disjoint mutable histogram chunk assignment for zero-unsafe parallel column builds.
-type FeatureHistChunkSlot<'a> =
-    CacheLineAligned<Mutex<Option<(Range<usize>, usize, &'a mut [HistBin], &'a mut [u32])>>>;
+type FeatureHistChunkSlot<'a> = CacheLineAligned<Mutex<Option<HistWorkUnit<'a>>>>;
+
+/// Stack-allocated 64B-slab-disjoint mutable score assignment for parallel in-bag score updates.
+type InBagScoreSlabSlot<'a> = CacheLineAligned<Mutex<Option<(usize, usize, &'a mut [f64])>>>;
 
 /// Stack-allocated disjoint mutable slice pair for parallel whole-slot merge/subtract.
 type BinRangeChunkSlot<'a> =
@@ -1479,6 +1515,7 @@ pub struct GbdtWorkspace {
     prepared_grad_iter: Option<usize>,
     last_bag_rows: usize,
     layout: LeafHistLayout,
+    auto_row_wise_family: bool,
     row_major_bin: Option<RowMajorMultiValBin>,
     execution_groups: Vec<ExecutionGroup>,
     exec_group_spans: Vec<ExecGroupSpan>,
@@ -1772,15 +1809,22 @@ impl GbdtWorkspace {
             n_exec_groups
         };
 
+        let auto_row_wise_family =
+            auto_row_wise_dataset_eligible(n_rows, bytes_per_slot_raw, min_active_groups);
+
         let materialize_row_major = match config.parallelism.mode {
             ParallelMode::ForceColWise => false,
             ParallelMode::ForceRowWise => n_exec_groups > 0,
             ParallelMode::Auto => {
-                max_threads > 1
-                    && n_rows >= ROW_WISE_AUTO_MIN_ROWS
-                    && bytes_per_slot_raw <= ROW_WISE_MAX_HIST_BYTES
-                    && min_active_groups > 0
-                    && min_active_groups <= (2 * max_threads).max(ROW_WISE_MAX_AUTO_GROUPS)
+                if config.determinism.deterministic {
+                    max_threads > 1 && auto_row_wise_family
+                } else {
+                    max_threads > 1
+                        && n_rows >= ROW_WISE_AUTO_MIN_ROWS
+                        && bytes_per_slot_raw <= ROW_WISE_MAX_HIST_BYTES
+                        && min_active_groups > 0
+                        && min_active_groups <= (2 * max_threads).max(ROW_WISE_MAX_AUTO_GROUPS)
+                }
             }
         };
 
@@ -1791,7 +1835,10 @@ impl GbdtWorkspace {
         };
         let needs_row_wise_buf = row_major_bin.is_some();
 
-        let max_group_slot_bins = if config.determinism.deterministic {
+        let needs_col_block_scratch = config.determinism.deterministic
+            && matches!(config.parallelism.mode, ParallelMode::Auto)
+            && auto_row_wise_family;
+        let max_group_slot_bins = if needs_col_block_scratch {
             exec_group_spans
                 .iter()
                 .map(|s| s.slot_len)
@@ -2031,6 +2078,7 @@ impl GbdtWorkspace {
             prepared_grad_iter: None,
             last_bag_rows: n_rows,
             layout,
+            auto_row_wise_family,
             row_major_bin,
             execution_groups,
             exec_group_spans,
@@ -2173,7 +2221,12 @@ impl GbdtWorkspace {
                     return false;
                 }
                 let g_act = self.active_exec_groups.len();
-                if g_act == 0 || g_act > (2 * n_threads).max(ROW_WISE_MAX_AUTO_GROUPS) {
+                let max_auto_groups = if self.config.determinism.deterministic {
+                    ROW_WISE_MAX_AUTO_GROUPS
+                } else {
+                    (2 * n_threads).max(ROW_WISE_MAX_AUTO_GROUPS)
+                };
+                if g_act == 0 || g_act > max_auto_groups {
                     return false;
                 }
                 let merge_floor = 4usize
@@ -4317,9 +4370,9 @@ impl GbdtWorkspace {
         }
     }
 
-    /// Deterministic leaf histogram builder guaranteeing 0-ULP bit-for-bit identity across
-    /// `1..=N` threads, across `ForceColWise`/`ForceRowWise`/`Auto`, and between unbundled vs
-    /// lossless EFB datasets.
+    /// Deterministic leaf histogram builder guaranteeing `0`-ULP bit-for-bit `1T == NT` identity
+    /// within each parallel mode (`ForceColWise`, `ForceRowWise`, `Auto`) and `0`-ULP
+    /// `Unbundled == Lossless EFB` identity within mode.
     fn build_leaf_histogram_deterministic(
         &mut self,
         slot: usize,
@@ -4368,9 +4421,33 @@ impl GbdtWorkspace {
             return Ok(leaf_total);
         }
 
+        // Pure `ColWise` (`ForceColWise` or `Auto` outside the narrow high-row `RowWise` family)
+        // runs native single-pass 4-buffer AVX2 accumulation per unbundled feature (`single_det_1buf = false`)
+        // and single-pass 1-buffer ascending accumulation per EFB bundle (`bundle_det_1buf = true`),
+        // guaranteeing `0`-ULP `1T == NT` and `Unbundled == Lossless EFB` with zero multi-block merges.
+        let col_wise_4buf_det = matches!(self.config.parallelism.mode, ParallelMode::ForceColWise)
+            || (matches!(self.config.parallelism.mode, ParallelMode::Auto)
+                && !self.auto_row_wise_family);
+        if col_wise_4buf_det {
+            self.build_single_pass_col_wise(
+                slot,
+                range,
+                is_contiguous,
+                true,
+                leaf_total,
+                false,
+                true,
+                true,
+                dataset,
+                pool,
+            )?;
+            return Ok(leaf_total);
+        }
+
+        // `ForceRowWise` or narrow high-row `Auto` (`auto_row_wise_family == true`):
         // Single-block leaves (`leaf_rows <= b_row`) build directly into `slot` in both ColWise
         // (1-buffer deterministic block kernels) and RowWise (`RowMajorMultiValBin`) with zero
-        // intermediate merges and `0`-ULP bit identity.
+        // intermediate merges and `0`-ULP bit identity across per-leaf switching.
         if num_blocks == 1 {
             if use_row_wise {
                 self.build_single_pass_row_wise(slot, range, is_contiguous, leaf_total)?;
@@ -4381,6 +4458,7 @@ impl GbdtWorkspace {
                     is_contiguous,
                     true,
                     leaf_total,
+                    true,
                     true,
                     true,
                     dataset,
@@ -4469,6 +4547,7 @@ impl GbdtWorkspace {
                     is_contiguous,
                     range_sorted,
                     leaf_total,
+                    false,
                     false,
                     true,
                     dataset,
@@ -4791,7 +4870,8 @@ impl GbdtWorkspace {
         is_contiguous: bool,
         range_sorted: bool,
         leaf_total: HistBin,
-        deterministic_1buf: bool,
+        single_det_1buf: bool,
+        bundle_det_1buf: bool,
         allow_parallel: bool,
         dataset: &QuantizedDataset,
         pool: &ThreadPool,
@@ -4822,7 +4902,8 @@ impl GbdtWorkspace {
                     leaf_indices,
                     leaf_grads,
                     leaf_total,
-                    deterministic_1buf,
+                    single_det_1buf,
+                    bundle_det_1buf,
                     allow_parallel,
                     dataset,
                     dst_bins,
@@ -4851,7 +4932,8 @@ impl GbdtWorkspace {
                     leaf_indices,
                     leaf_grads,
                     leaf_total,
-                    deterministic_1buf,
+                    single_det_1buf,
+                    bundle_det_1buf,
                     allow_parallel,
                     dataset,
                     dst_bins,
@@ -4877,7 +4959,8 @@ impl GbdtWorkspace {
         leaf_indices: &[u32],
         leaf_grads: &[G],
         leaf_total: HistBin,
-        deterministic_1buf: bool,
+        single_det_1buf: bool,
+        bundle_det_1buf: bool,
         allow_parallel: bool,
         dataset: &QuantizedDataset,
         dst_bins: &mut [HistBin],
@@ -4917,7 +5000,8 @@ impl GbdtWorkspace {
                     leaf_grads,
                     known_sorted,
                     leaf_total,
-                    deterministic_1buf,
+                    single_det_1buf,
+                    bundle_det_1buf,
                     dst_bins,
                     dst_counts,
                 )?;
@@ -4956,14 +5040,20 @@ impl GbdtWorkspace {
                     break;
                 }
                 let unit_id = usize::from(order_slice[task_pos]);
-                let Some((g_range, base_off, bins_chunk, counts_chunk)) = slots[unit_id]
+                let Some(HistWorkUnit {
+                    start,
+                    end,
+                    base_off,
+                    bins: bins_chunk,
+                    counts: counts_chunk,
+                }) = slots[unit_id]
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .take()
                 else {
                     continue;
                 };
-                for &g_u32 in &active_exec_groups[g_range] {
+                for &g_u32 in &active_exec_groups[(start as usize)..(end as usize)] {
                     let g = g_u32 as usize;
                     let res = build_exec_group_single_pass(
                         execution_groups[g],
@@ -4979,7 +5069,8 @@ impl GbdtWorkspace {
                         leaf_grads,
                         known_sorted,
                         leaf_total,
-                        deterministic_1buf,
+                        single_det_1buf,
+                        bundle_det_1buf,
                         bins_chunk,
                         counts_chunk,
                     );
@@ -5179,7 +5270,13 @@ impl GbdtWorkspace {
                     break;
                 }
                 let unit_id = usize::from(order_slice[task_pos]);
-                let Some((g_range, base_off, bins_chunk, counts_chunk)) = slots[unit_id]
+                let Some(HistWorkUnit {
+                    start,
+                    end,
+                    base_off,
+                    bins: bins_chunk,
+                    counts: counts_chunk,
+                }) = slots[unit_id]
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .take()
@@ -5187,7 +5284,7 @@ impl GbdtWorkspace {
                     continue;
                 };
 
-                for &g_u32 in &active_exec_groups[g_range] {
+                for &g_u32 in &active_exec_groups[(start as usize)..(end as usize)] {
                     let g = g_u32 as usize;
                     if let Err(err) = build_exec_group_det_multi_block(
                         execution_groups[g],
@@ -5516,14 +5613,20 @@ impl GbdtWorkspace {
                         break;
                     }
                     let unit_id = usize::from(order_slice[task_pos]);
-                    let Some((f_range, base_off, bins_chunk, counts_chunk)) = slots[unit_id]
+                    let Some(HistWorkUnit {
+                        start,
+                        end,
+                        base_off,
+                        bins: bins_chunk,
+                        counts: counts_chunk,
+                    }) = slots[unit_id]
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .take()
                     else {
                         continue;
                     };
-                    for &f in &tree_features[f_range] {
+                    for &f in &tree_features[(start as usize)..(end as usize)] {
                         let fm = layout_feats[f];
                         let off = fm.slot_offset;
                         let rel_off = off - base_off;
@@ -5939,14 +6042,20 @@ impl GbdtWorkspace {
                         break;
                     }
                     let unit_id = usize::from(order_slice[task_pos]);
-                    let Some((f_range, base_off, pb_chunk, pc_chunk)) = slots[unit_id]
+                    let Some(HistWorkUnit {
+                        start,
+                        end,
+                        base_off,
+                        bins: pb_chunk,
+                        counts: pc_chunk,
+                    }) = slots[unit_id]
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .take()
                     else {
                         continue;
                     };
-                    for &f in &tree_features[f_range] {
+                    for &f in &tree_features[(start as usize)..(end as usize)] {
                         let fm = layout_feats[f];
                         let off = fm.slot_offset;
                         let rel_off = off - base_off;
@@ -6935,17 +7044,108 @@ impl GbdtWorkspace {
         dataset: &QuantizedDataset,
         pool: &ThreadPool,
     ) -> Result<()> {
-        // In-bag leaf updates: single O(bag_rows) pass across final leaves.
-        for b_node in build_nodes {
-            if b_node.is_leaf() {
-                let delta = canonicalize_zero(b_node.unshrunk_weight * lr);
-                if k == 1 {
-                    for &rid in &active[b_node.range.as_range()] {
-                        scores[rid as usize] += delta;
-                    }
+        // In-bag leaf updates: parallel 64B-slab-disjoint row-slab pass when all terminal leaves
+        // have ascending sorted row ranges (`0`-ULP `1T == NT`, zero false sharing, zero allocs).
+        if bag_rows >= PARALLEL_INBAG_SCORE_MIN_ROWS
+            && pool.num_threads() > 1
+            && n_rows <= u32::MAX as usize
+            && build_nodes.iter().all(|n| !n.is_leaf() || n.range_sorted)
+        {
+            let num_chunks = pool
+                .num_threads()
+                .saturating_mul(2)
+                .min(n_rows / 2_048)
+                .clamp(2, MAX_PARALLEL_SLOTS);
+            let slab_rows_base = n_rows.div_ceil(num_chunks).next_multiple_of(8);
+            let mut slots: [InBagScoreSlabSlot<'_>; MAX_PARALLEL_SLOTS] =
+                [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_PARALLEL_SLOTS];
+            let mut rest_scores: &mut [f64] = scores;
+            let mut row_start = 0usize;
+            let mut actual_chunks = 0usize;
+
+            while row_start < n_rows && actual_chunks < num_chunks {
+                let row_end = if actual_chunks + 1 == num_chunks {
+                    n_rows
                 } else {
-                    for &rid in &active[b_node.range.as_range()] {
-                        scores[(rid as usize) * k + output_idx] += delta;
+                    (row_start + slab_rows_base).min(n_rows)
+                };
+                let take_rows = row_end - row_start;
+                let (head, tail) = rest_scores.split_at_mut(take_rows * k);
+                *slots[actual_chunks]
+                    .get_mut()
+                    .unwrap_or_else(|e| e.into_inner()) = Some((row_start, row_end, head));
+                row_start = row_end;
+                rest_scores = tail;
+                actual_chunks += 1;
+            }
+
+            let next_chunk = AtomicUsize::new(0);
+            pool.broadcast(|tid, _| {
+                if tid >= actual_chunks {
+                    return;
+                }
+                loop {
+                    let cid = next_chunk.fetch_add(1, Ordering::Relaxed);
+                    if cid >= actual_chunks {
+                        break;
+                    }
+                    let Some((r_start, r_end, scores_chunk)) =
+                        slots[cid].lock().unwrap_or_else(|e| e.into_inner()).take()
+                    else {
+                        continue;
+                    };
+                    let r_start_u32 = r_start as u32;
+                    let r_end_u32 = r_end as u32;
+                    for b_node in build_nodes {
+                        if !b_node.is_leaf() {
+                            continue;
+                        }
+                        let leaf_idx = &active[b_node.range.as_range()];
+                        let (Some(&first), Some(&last)) = (leaf_idx.first(), leaf_idx.last())
+                        else {
+                            continue;
+                        };
+                        if last < r_start_u32 || first >= r_end_u32 {
+                            continue;
+                        }
+                        let lo = if first >= r_start_u32 {
+                            0
+                        } else {
+                            leaf_idx.partition_point(|&r| r < r_start_u32)
+                        };
+                        let hi = if last < r_end_u32 {
+                            leaf_idx.len()
+                        } else {
+                            lo + leaf_idx[lo..].partition_point(|&r| r < r_end_u32)
+                        };
+                        if lo >= hi {
+                            continue;
+                        }
+                        let delta = canonicalize_zero(b_node.unshrunk_weight * lr);
+                        if k == 1 {
+                            for &rid in &leaf_idx[lo..hi] {
+                                scores_chunk[rid as usize - r_start] += delta;
+                            }
+                        } else {
+                            for &rid in &leaf_idx[lo..hi] {
+                                scores_chunk[(rid as usize - r_start) * k + output_idx] += delta;
+                            }
+                        }
+                    }
+                }
+            });
+        } else {
+            for b_node in build_nodes {
+                if b_node.is_leaf() {
+                    let delta = canonicalize_zero(b_node.unshrunk_weight * lr);
+                    if k == 1 {
+                        for &rid in &active[b_node.range.as_range()] {
+                            scores[rid as usize] += delta;
+                        }
+                    } else {
+                        for &rid in &active[b_node.range.as_range()] {
+                            scores[(rid as usize) * k + output_idx] += delta;
+                        }
                     }
                 }
             }
@@ -7362,7 +7562,8 @@ fn build_exec_group_single_pass<G: GbdtGradExt>(
     leaf_grads: &[G],
     known_sorted: Option<bool>,
     leaf_total: HistBin,
-    deterministic_1buf: bool,
+    single_det_1buf: bool,
+    bundle_det_1buf: bool,
     bins_chunk: &mut [HistBin],
     counts_chunk: &mut [u32],
 ) -> Result<()> {
@@ -7383,7 +7584,7 @@ fn build_exec_group_single_pass<G: GbdtGradExt>(
                 leaf_grads,
                 known_sorted,
                 leaf_total,
-                deterministic_1buf,
+                single_det_1buf,
                 dst_b,
                 dst_c,
             )
@@ -7407,7 +7608,7 @@ fn build_exec_group_single_pass<G: GbdtGradExt>(
                 bw.slot_start,
                 lut,
                 active_flags,
-                deterministic_1buf,
+                bundle_det_1buf,
                 dst_b,
                 dst_c,
             )
@@ -7536,8 +7737,8 @@ fn distribute_exec_group_hist_work_units<'a>(
     let n_active = active_exec_groups.len();
     let max_units = n_active.min(MAX_HIST_WORK_UNITS);
     let target_units = active_threads
-        .saturating_mul(8)
-        .clamp(active_threads, max_units);
+        .saturating_mul(3)
+        .clamp(active_threads.min(max_units), max_units);
 
     let mut total_weight = 0usize;
     for &g_u32 in active_exec_groups {
@@ -7590,7 +7791,13 @@ fn distribute_exec_group_hist_work_units<'a>(
 
         *slots[num_units]
             .get_mut()
-            .unwrap_or_else(|e| e.into_inner()) = Some((g_start..g_end, start_off, hb, hc));
+            .unwrap_or_else(|e| e.into_inner()) = Some(HistWorkUnit {
+            start: g_start as u32,
+            end: g_end as u32,
+            base_off: start_off,
+            bins: hb,
+            counts: hc,
+        });
         unit_weights[num_units] = unit_w;
         order[num_units] = num_units as u8;
 
@@ -7624,7 +7831,7 @@ fn distribute_feature_hist_work_units<'a>(
     let n_active = tree_features.len();
     let max_units = n_active.min(MAX_HIST_WORK_UNITS);
     let target_units = active_threads
-        .saturating_mul(4)
+        .saturating_mul(2)
         .max(n_active.div_ceil(16))
         .max(total_active_bins.div_ceil(4_096))
         .clamp(1, max_units);
@@ -7671,7 +7878,13 @@ fn distribute_feature_hist_work_units<'a>(
 
         *slots[num_units]
             .get_mut()
-            .unwrap_or_else(|e| e.into_inner()) = Some((f_start..f_end, start_off, hb, hc));
+            .unwrap_or_else(|e| e.into_inner()) = Some(HistWorkUnit {
+            start: f_start as u32,
+            end: f_end as u32,
+            base_off: start_off,
+            bins: hb,
+            counts: hc,
+        });
         unit_bins[num_units] = bins_w;
         order[num_units] = num_units as u8;
 
@@ -7817,15 +8030,21 @@ fn estimate_training_memory_core(
     } else {
         n_exec_groups
     };
+    let auto_row_wise_family =
+        auto_row_wise_dataset_eligible(n_rows, bytes_per_slot_raw, min_active_groups);
     let materialize_row_major = match config.parallelism.mode {
         ParallelMode::ForceColWise => false,
         ParallelMode::ForceRowWise => n_exec_groups > 0,
         ParallelMode::Auto => {
-            t > 1
-                && n_rows >= ROW_WISE_AUTO_MIN_ROWS
-                && bytes_per_slot_raw <= ROW_WISE_MAX_HIST_BYTES
-                && min_active_groups > 0
-                && min_active_groups <= (2 * t).max(ROW_WISE_MAX_AUTO_GROUPS)
+            if config.determinism.deterministic {
+                t > 1 && auto_row_wise_family
+            } else {
+                t > 1
+                    && n_rows >= ROW_WISE_AUTO_MIN_ROWS
+                    && bytes_per_slot_raw <= ROW_WISE_MAX_HIST_BYTES
+                    && min_active_groups > 0
+                    && min_active_groups <= (2 * t).max(ROW_WISE_MAX_AUTO_GROUPS)
+            }
         }
     };
 
@@ -7844,7 +8063,10 @@ fn estimate_training_memory_core(
     } else {
         0
     };
-    let thread_det_bytes = if config.determinism.deterministic {
+    let needs_col_block_scratch = config.determinism.deterministic
+        && matches!(config.parallelism.mode, ParallelMode::Auto)
+        && auto_row_wise_family;
+    let thread_det_bytes = if needs_col_block_scratch {
         checked_mul_bytes(bin_elem_bytes, b_feat, context)?
     } else {
         0
@@ -8700,8 +8922,9 @@ mod tests {
         }
     }
 
-    // M3-T27: Strict 1T == NT bit-for-bit identity AND ForceColWise == ForceRowWise == Auto
-    // across DenseRegression, DenseBinary, and WideSparseEfb with subsampling + colsampling.
+    // M3-T27: Strict 0-ULP 1T == 2T == 4T == 8T bit-for-bit identity within EACH mode
+    // (`Auto`, `ForceColWise`, `ForceRowWise`) plus tight cross-mode numerical parity across
+    // DenseRegression, DenseBinary, and WideSparseEfb with subsampling + colsampling.
     #[test]
     fn m3_t27_strict_1t_eq_nt_and_colwise_eq_rowwise_eq_auto_bit_identity() {
         let workloads = [
@@ -8750,30 +8973,31 @@ mod tests {
             };
             base_cfg.regularization.reg_lambda = 1.0;
             // Use block size 256 so 1,600 training rows span 7 fixed blocks (exercising multi-wave
-            // RowWise AND multi-block ColWise merging across 1, 2, 4, and 8 threads!).
+            // RowWise AND 4-buffer ColWise across 1, 2, 4, and 8 threads!).
             base_cfg.determinism = DeterminismConfig {
                 seed: 1234,
                 deterministic: true,
                 deterministic_row_block_size: 256,
             };
 
-            let mut ref_cfg = base_cfg.clone();
-            ref_cfg.parallelism = ParallelismConfig {
-                num_threads: Some(1),
-                mode: ParallelMode::Auto,
-            };
-            let ref_model = GbdtBooster::new(ref_cfg)
-                .unwrap()
-                .fit_row_major_f32_with_options(train_view, train_y, FitOptions::default())
-                .unwrap();
-            let ref_preds = ref_model.predict_row_major_f32(test_view).unwrap();
-
+            let mut mode_ref_preds: Vec<(ParallelMode, Vec<f64>)> = Vec::new();
             for mode in [
                 ParallelMode::Auto,
                 ParallelMode::ForceColWise,
                 ParallelMode::ForceRowWise,
             ] {
-                for n_threads in [1usize, 2, 4, 8] {
+                let mut ref_cfg = base_cfg.clone();
+                ref_cfg.parallelism = ParallelismConfig {
+                    num_threads: Some(1),
+                    mode,
+                };
+                let ref_model = GbdtBooster::new(ref_cfg)
+                    .unwrap()
+                    .fit_row_major_f32_with_options(train_view, train_y, FitOptions::default())
+                    .unwrap();
+                let ref_preds = ref_model.predict_row_major_f32(test_view).unwrap();
+
+                for n_threads in [2usize, 4, 8] {
                     let mut cfg = base_cfg.clone();
                     cfg.parallelism = ParallelismConfig {
                         num_threads: Some(n_threads),
@@ -8787,26 +9011,30 @@ mod tests {
                     assert_eq!(
                         model.ensemble(),
                         ref_model.ensemble(),
-                        "ensemble mismatch for {kind:?} mode={mode:?} threads={n_threads}"
+                        "ensemble mismatch for {kind:?} mode={mode:?} threads={n_threads} vs 1T"
                     );
                     let preds = model.predict_row_major_f32(test_view).unwrap();
-                    let max_abs_diff = preds
-                        .iter()
-                        .zip(&ref_preds)
-                        .map(|(&a, &b)| (a - b).abs())
-                        .fold(0.0_f64, f64::max);
-                    assert_eq!(
-                        max_abs_diff, 0.0,
-                        "prediction max_abs_diff={max_abs_diff} for {kind:?} mode={mode:?} threads={n_threads}"
+                    assert_f64_slices_bit_exact(
+                        &preds,
+                        &ref_preds,
+                        &format!("{kind:?} mode={mode:?} threads={n_threads} vs 1T"),
                     );
-                    for (r, (&a, &b)) in preds.iter().zip(&ref_preds).enumerate() {
-                        assert_eq!(
-                            a.to_bits(),
-                            b.to_bits(),
-                            "bit mismatch at row {r} for {kind:?} mode={mode:?} threads={n_threads}"
-                        );
-                    }
                 }
+                mode_ref_preds.push((mode, ref_preds));
+            }
+
+            // Cross-mode numerical parity: ForceColWise vs ForceRowWise vs Auto.
+            let (_, ref col_preds) = mode_ref_preds[1];
+            for (mode, preds) in &mode_ref_preds {
+                let max_abs_diff = preds
+                    .iter()
+                    .zip(col_preds)
+                    .map(|(&a, &b)| (a - b).abs())
+                    .fold(0.0_f64, f64::max);
+                assert!(
+                    max_abs_diff <= 1e-12,
+                    "cross-mode max_abs_diff={max_abs_diff:.3e} for {kind:?} ForceColWise vs {mode:?}"
+                );
             }
         }
     }
@@ -9058,14 +9286,15 @@ mod tests {
         base_cfg.regularization.reg_lambda = 1.0;
         base_cfg.determinism = det;
 
-        let mut ref_cfg = base_cfg.clone();
-        ref_cfg.parallelism = ParallelismConfig {
+        let mut ref_col_cfg = base_cfg.clone();
+        ref_col_cfg.parallelism = ParallelismConfig {
             num_threads: Some(1),
             mode: ParallelMode::ForceColWise,
         };
         let (ref_ens, ref_scores, ref_imp_split, ref_imp_gain, ref_preds) =
-            fit_workspace_and_predict(&ref_cfg, &ds_off, &m_off, train_y, test_view, &pool1);
+            fit_workspace_and_predict(&ref_col_cfg, &ds_off, &m_off, train_y, test_view, &pool1);
 
+        // Unbundled-1T-Col == EFB-1T-Col == EFB-4T-Col == EFB-4T-Auto at 0 ULP (`n_rows < 4096`).
         for (label, ds, mappers, pool, mode) in [
             (
                 "efb-1t-col",
@@ -9080,13 +9309,6 @@ mod tests {
                 &m_on_4t,
                 &pool4,
                 ParallelMode::ForceColWise,
-            ),
-            (
-                "efb-4t-row",
-                &ds_on_4t,
-                &m_on_4t,
-                &pool4,
-                ParallelMode::ForceRowWise,
             ),
             (
                 "efb-4t-auto",
@@ -9113,13 +9335,52 @@ mod tests {
             assert_f64_slices_bit_exact(&imp_gain, &ref_imp_gain, &format!("{label} gain_imp"));
             assert_f64_slices_bit_exact(&scores, &ref_scores, &format!("{label} train scores"));
             assert_f64_slices_bit_exact(&preds, &ref_preds, &format!("{label} test preds"));
-            let max_abs_diff = preds
-                .iter()
-                .zip(&ref_preds)
-                .map(|(&a, &b)| (a - b).abs())
-                .fold(0.0_f64, f64::max);
-            assert_eq!(max_abs_diff, 0.0, "{label}: max_abs_diff != 0.0");
         }
+
+        // Unbundled-1T-Row == EFB-1T-Row == EFB-4T-Row at 0 ULP + tight cross-mode parity.
+        let mut ref_row_cfg = base_cfg.clone();
+        ref_row_cfg.parallelism = ParallelismConfig {
+            num_threads: Some(1),
+            mode: ParallelMode::ForceRowWise,
+        };
+        let (ref_row_ens, ref_row_scores, ref_row_split, ref_row_gain, ref_row_preds) =
+            fit_workspace_and_predict(&ref_row_cfg, &ds_off, &m_off, train_y, test_view, &pool1);
+
+        for (label, ds, mappers, pool) in [
+            ("efb-1t-row", &ds_on_1t, &m_on_1t, &pool1),
+            ("efb-4t-row", &ds_on_4t, &m_on_4t, &pool4),
+        ] {
+            let mut cfg = base_cfg.clone();
+            cfg.binning = binning_on;
+            cfg.parallelism = ParallelismConfig {
+                num_threads: Some(pool.num_threads()),
+                mode: ParallelMode::ForceRowWise,
+            };
+            let (ens, scores, imp_split, imp_gain, preds) =
+                fit_workspace_and_predict(&cfg, ds, mappers, train_y, test_view, pool);
+
+            assert_eq!(
+                ens, ref_row_ens,
+                "{label}: FlatTree / TreeNodeStat mismatch"
+            );
+            assert_eq!(
+                imp_split, ref_row_split,
+                "{label}: split importance mismatch"
+            );
+            assert_f64_slices_bit_exact(&imp_gain, &ref_row_gain, &format!("{label} gain_imp"));
+            assert_f64_slices_bit_exact(&scores, &ref_row_scores, &format!("{label} train scores"));
+            assert_f64_slices_bit_exact(&preds, &ref_row_preds, &format!("{label} test preds"));
+        }
+
+        let cross_mode_diff = ref_row_preds
+            .iter()
+            .zip(&ref_preds)
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            cross_mode_diff <= 1e-12,
+            "m4_t14 cross-mode ColWise vs RowWise max_abs_diff={cross_mode_diff:.3e}"
+        );
 
         // Also confirm 0-ULP lossless EFB parity on canonical `WideSparseEfb` Smoke workload.
         let wide = SyntheticDataset::generate(&SyntheticSpec::for_workload(
@@ -9279,20 +9540,35 @@ mod tests {
                 .unwrap()
                 .fit_quantized_with_pool(&qds, &mappers, &y, FitOptions::default(), &pool4)
                 .unwrap();
-            cfg.parallelism.mode = ParallelMode::ForceRowWise;
-            let m_row_4t = GbdtBooster::new(cfg.clone())
-                .unwrap()
-                .fit_quantized_with_pool(&qds, &mappers, &y, FitOptions::default(), &pool4)
-                .unwrap();
             cfg.parallelism.num_threads = Some(1);
-            let m_row_1t = GbdtBooster::new(cfg)
+            let m_col_1t = GbdtBooster::new(cfg.clone())
                 .unwrap()
                 .fit_quantized_with_pool(&qds, &mappers, &y, FitOptions::default(), &pool1)
                 .unwrap();
+            cfg.parallelism.mode = ParallelMode::ForceRowWise;
+            let m_row_1t = GbdtBooster::new(cfg.clone())
+                .unwrap()
+                .fit_quantized_with_pool(&qds, &mappers, &y, FitOptions::default(), &pool1)
+                .unwrap();
+            cfg.parallelism.num_threads = Some(4);
+            let m_row_4t = GbdtBooster::new(cfg)
+                .unwrap()
+                .fit_quantized_with_pool(&qds, &mappers, &y, FitOptions::default(), &pool4)
+                .unwrap();
 
-            assert_eq!(m_col_4t.ensemble(), m_row_4t.ensemble());
-            assert_eq!(m_col_4t.ensemble(), m_row_1t.ensemble());
+            assert_eq!(m_col_4t.ensemble(), m_col_1t.ensemble());
+            assert_eq!(m_row_4t.ensemble(), m_row_1t.ensemble());
             let preds = m_col_4t.predict_row_major_f32(view).unwrap();
+            let preds_row = m_row_4t.predict_row_major_f32(view).unwrap();
+            let cross_diff = preds
+                .iter()
+                .zip(&preds_row)
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                cross_diff <= 1e-12,
+                "DenseU4 ColWise vs RowWise max_abs_diff={cross_diff:.3e}"
+            );
             let r2 = metrics::r2_score(&preds, &y, None).unwrap();
             assert!(r2 > 0.85, "DenseU4 R^2 expected > 0.85, got {r2}");
         }
@@ -9354,20 +9630,35 @@ mod tests {
                 .unwrap()
                 .fit_quantized_with_pool(&qds, &mappers, &y, FitOptions::default(), &pool4)
                 .unwrap();
-            cfg.parallelism.mode = ParallelMode::ForceRowWise;
-            let m_row_4t = GbdtBooster::new(cfg.clone())
-                .unwrap()
-                .fit_quantized_with_pool(&qds, &mappers, &y, FitOptions::default(), &pool4)
-                .unwrap();
             cfg.parallelism.num_threads = Some(1);
-            let m_col_1t = GbdtBooster::new(cfg)
+            let m_col_1t = GbdtBooster::new(cfg.clone())
                 .unwrap()
                 .fit_quantized_with_pool(&qds, &mappers, &y, FitOptions::default(), &pool1)
                 .unwrap();
+            cfg.parallelism.mode = ParallelMode::ForceRowWise;
+            let m_row_1t = GbdtBooster::new(cfg.clone())
+                .unwrap()
+                .fit_quantized_with_pool(&qds, &mappers, &y, FitOptions::default(), &pool1)
+                .unwrap();
+            cfg.parallelism.num_threads = Some(4);
+            let m_row_4t = GbdtBooster::new(cfg)
+                .unwrap()
+                .fit_quantized_with_pool(&qds, &mappers, &y, FitOptions::default(), &pool4)
+                .unwrap();
 
-            assert_eq!(m_col_4t.ensemble(), m_row_4t.ensemble());
             assert_eq!(m_col_4t.ensemble(), m_col_1t.ensemble());
+            assert_eq!(m_row_4t.ensemble(), m_row_1t.ensemble());
             let preds = m_col_4t.predict_row_major_f32(view).unwrap();
+            let preds_row = m_row_4t.predict_row_major_f32(view).unwrap();
+            let cross_diff = preds
+                .iter()
+                .zip(&preds_row)
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                cross_diff <= 1e-12,
+                "DenseU16 ColWise vs RowWise max_abs_diff={cross_diff:.3e}"
+            );
             let r2 = metrics::r2_score(&preds, &y, None).unwrap();
             assert!(r2 > 0.85, "DenseU16 R^2 expected > 0.85, got {r2}");
         }
@@ -9497,24 +9788,25 @@ mod tests {
             };
             cfg_off.regularization.reg_lambda = 1.0;
 
-            let mut cfg_lossy_1t = cfg_off.clone();
-            cfg_lossy_1t.binning = binning_lossy;
-            cfg_lossy_1t.parallelism = ParallelismConfig {
+            let mut cfg_lossy_col_1t = cfg_off.clone();
+            cfg_lossy_col_1t.binning = binning_lossy;
+            cfg_lossy_col_1t.parallelism = ParallelismConfig {
                 num_threads: Some(1),
                 mode: ParallelMode::ForceColWise,
             };
+            let mut cfg_lossy_col_4t = cfg_lossy_col_1t.clone();
+            cfg_lossy_col_4t.parallelism.num_threads = Some(4);
 
-            let mut cfg_lossy_4t = cfg_lossy_1t.clone();
-            cfg_lossy_4t.parallelism = ParallelismConfig {
-                num_threads: Some(4),
-                mode: ParallelMode::ForceRowWise,
-            };
+            let mut cfg_lossy_row_1t = cfg_lossy_col_1t.clone();
+            cfg_lossy_row_1t.parallelism.mode = ParallelMode::ForceRowWise;
+            let mut cfg_lossy_row_4t = cfg_lossy_row_1t.clone();
+            cfg_lossy_row_4t.parallelism.num_threads = Some(4);
 
             let model_off = GbdtBooster::new(cfg_off)
                 .unwrap()
                 .fit_quantized_with_pool(&ds_off, &m_off, train_y, FitOptions::default(), &pool4)
                 .unwrap();
-            let model_lossy_1t = GbdtBooster::new(cfg_lossy_1t)
+            let model_lossy_col_1t = GbdtBooster::new(cfg_lossy_col_1t)
                 .unwrap()
                 .fit_quantized_with_pool(
                     &ds_lossy_1t,
@@ -9524,7 +9816,27 @@ mod tests {
                     &pool1,
                 )
                 .unwrap();
-            let model_lossy_4t = GbdtBooster::new(cfg_lossy_4t)
+            let model_lossy_col_4t = GbdtBooster::new(cfg_lossy_col_4t)
+                .unwrap()
+                .fit_quantized_with_pool(
+                    &ds_lossy_4t,
+                    &m_lossy_4t,
+                    train_y,
+                    FitOptions::default(),
+                    &pool4,
+                )
+                .unwrap();
+            let model_lossy_row_1t = GbdtBooster::new(cfg_lossy_row_1t)
+                .unwrap()
+                .fit_quantized_with_pool(
+                    &ds_lossy_1t,
+                    &m_lossy_1t,
+                    train_y,
+                    FitOptions::default(),
+                    &pool1,
+                )
+                .unwrap();
+            let model_lossy_4t = GbdtBooster::new(cfg_lossy_row_4t)
                 .unwrap()
                 .fit_quantized_with_pool(
                     &ds_lossy_4t,
@@ -9535,10 +9847,34 @@ mod tests {
                 )
                 .unwrap();
 
-            assert_eq!(model_lossy_1t.ensemble(), model_lossy_4t.ensemble());
-            let preds_1t = model_lossy_1t.predict_row_major_f32(test_view).unwrap();
+            assert_eq!(
+                model_lossy_col_1t.ensemble(),
+                model_lossy_col_4t.ensemble()
+            );
+            assert_eq!(model_lossy_row_1t.ensemble(), model_lossy_4t.ensemble());
+            let preds_col_1t = model_lossy_col_1t.predict_row_major_f32(test_view).unwrap();
+            let preds_col_4t = model_lossy_col_4t.predict_row_major_f32(test_view).unwrap();
+            let preds_row_1t = model_lossy_row_1t.predict_row_major_f32(test_view).unwrap();
             let preds_4t = model_lossy_4t.predict_row_major_f32(test_view).unwrap();
-            assert_f64_slices_bit_exact(&preds_1t, &preds_4t, "lossy EFB 1T vs 4T preds");
+            assert_f64_slices_bit_exact(
+                &preds_col_1t,
+                &preds_col_4t,
+                "lossy EFB ColWise 1T vs 4T preds",
+            );
+            assert_f64_slices_bit_exact(
+                &preds_row_1t,
+                &preds_4t,
+                "lossy EFB RowWise 1T vs 4T preds",
+            );
+            let cross_diff = preds_col_4t
+                .iter()
+                .zip(&preds_4t)
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                cross_diff <= 1e-12,
+                "lossy EFB ColWise vs RowWise max_abs_diff={cross_diff:.3e}"
+            );
 
             // Exact structural consistency across every internal split (no root/child/partition desync).
             for tree in model_lossy_4t.ensemble().trees() {
@@ -9981,20 +10317,23 @@ mod tests {
             base_cfg.regularization.reg_lambda = 1.0;
 
             let pool1 = ThreadPool::new(1).unwrap();
-            let mut ref_cfg = base_cfg.clone();
-            ref_cfg.parallelism = ParallelismConfig {
-                num_threads: Some(1),
-                mode: ParallelMode::ForceColWise,
-            };
-            let (ref_ens, ref_scores, ref_split, ref_gain, ref_preds) =
-                fit_workspace_and_predict(&ref_cfg, &dataset, &mappers, train_y, test_view, &pool1);
-
+            let mut mode_ref_preds: Vec<(ParallelMode, Vec<f64>)> = Vec::new();
             for mode in [
                 ParallelMode::ForceColWise,
                 ParallelMode::ForceRowWise,
                 ParallelMode::Auto,
             ] {
-                for n_threads in [1usize, 2, 4, 8] {
+                let mut ref_cfg = base_cfg.clone();
+                ref_cfg.parallelism = ParallelismConfig {
+                    num_threads: Some(1),
+                    mode,
+                };
+                let (ref_ens, ref_scores, ref_split, ref_gain, ref_preds) =
+                    fit_workspace_and_predict(
+                        &ref_cfg, &dataset, &mappers, train_y, test_view, &pool1,
+                    );
+
+                for n_threads in [2usize, 4, 8] {
                     let pool = ThreadPool::new(n_threads).unwrap();
                     let mut cfg = base_cfg.clone();
                     cfg.parallelism = ParallelismConfig {
@@ -10004,13 +10343,27 @@ mod tests {
                     let (ens, scores, imp_split, imp_gain, preds) = fit_workspace_and_predict(
                         &cfg, &dataset, &mappers, train_y, test_view, &pool,
                     );
-                    let tag = format!("{combo_label} mode={mode:?} threads={n_threads}");
+                    let tag = format!("{combo_label} mode={mode:?} threads={n_threads} vs 1T");
                     assert_eq!(ens, ref_ens, "{tag}: TreeEnsemble mismatch");
                     assert_eq!(imp_split, ref_split, "{tag}: split importance mismatch");
                     assert_f64_slices_bit_exact(&imp_gain, &ref_gain, &format!("{tag} gain_imp"));
                     assert_f64_slices_bit_exact(&scores, &ref_scores, &format!("{tag} scores"));
                     assert_f64_slices_bit_exact(&preds, &ref_preds, &format!("{tag} preds"));
                 }
+                mode_ref_preds.push((mode, ref_preds));
+            }
+
+            let (_, ref col_preds) = mode_ref_preds[0];
+            for (mode, preds) in &mode_ref_preds[1..] {
+                let cross_diff = preds
+                    .iter()
+                    .zip(col_preds)
+                    .map(|(&a, &b)| (a - b).abs())
+                    .fold(0.0_f64, f64::max);
+                assert!(
+                    cross_diff <= 1e-12,
+                    "{combo_label}: ForceColWise vs {mode:?} max_abs_diff={cross_diff:.3e}"
+                );
             }
         }
     }
@@ -10462,7 +10815,10 @@ mod tests {
         };
 
         let pool = ThreadPool::new(1).unwrap();
-        let n_rows = 200usize;
+        // `n_rows = 4_200 >= ROW_WISE_AUTO_MIN_ROWS` with `1` execution group (<= 24) and
+        // `320 * 20 = 6,400 B <= 256 KiB` -> `auto_row_wise_family == true` so `ParallelMode::Auto`
+        // allocates `col_block_hist`/`col_block_counts` of span `320` under `deterministic = true`.
+        let n_rows = 4_200usize;
         // Two mutually exclusive sparse columns, each with 150 bins (<= 256 individually),
         // bundled into a single EFB bundle with 1 + 149 + 149 = 299 total_bins (> 256)
         // and contiguous ExecGroupSpan::slot_len = 160 + 160 = 320 (vs single-feature 160).
@@ -10474,7 +10830,7 @@ mod tests {
             missing_bin: None,
             has_missing: false,
             is_trivial: false,
-            sparse_rate: 0.9,
+            sparse_rate: 0.99,
         };
         let mut w0 = ColumnChunkWriter::try_new_for_meta(n_rows, &meta, 0.7).unwrap();
         let mut w1 = ColumnChunkWriter::try_new_for_meta(n_rows, &meta, 0.7).unwrap();
@@ -10512,26 +10868,143 @@ mod tests {
         assert_eq!(ds.num_bundles(), 1);
         assert_eq!(ds.execution_groups().len(), 1);
 
-        let cfg_det_row = BoostingConfig::l2()
-            .with_threads(4)
-            .with_parallel_mode(ParallelMode::ForceRowWise)
-            .with_deterministic(true);
-        let cfg_nondet_row = cfg_det_row.clone().with_deterministic(false);
-
-        let est_det = estimate_quantized_training_memory(&ds, &cfg_det_row).unwrap();
-        let est_nondet = estimate_quantized_training_memory(&ds, &cfg_nondet_row).unwrap();
-
-        // 1. RowMajorMultiValBin uses u16 (2 bytes/cell) because bundle.total_bins() == 299 > 256,
-        //    even though each individual column has num_bins == 150 <= 256.
-        assert_eq!(est_det.row_major_bin_bytes, 2 * n_rows + 16);
-
-        // 2. Deterministic col_block_hist/col_block_counts size per thread matches the bundle's
-        //    contiguous ExecGroupSpan::slot_len (160 + 160 = 320), not single-feature 160.
         let bin_elem_bytes = core::mem::size_of::<HistBin>() + core::mem::size_of::<u32>();
+
+        // 1. Narrow high-row `Auto` (`auto_row_wise_family == true`):
+        //    - `RowMajorMultiValBin` uses u16 (2 B/cell) because bundle.total_bins() == 299 > 256.
+        //    - Deterministic `col_block_hist`/`col_block_counts` per thread matches the bundle's
+        //      contiguous ExecGroupSpan::slot_len (`160 + 160 = 320`), not single-feature `160`.
+        let cfg_det_auto = BoostingConfig::l2()
+            .with_threads(4)
+            .with_parallel_mode(ParallelMode::Auto)
+            .with_deterministic(true);
+        let cfg_nondet_auto = cfg_det_auto.clone().with_deterministic(false);
+        let est_auto_det = estimate_quantized_training_memory(&ds, &cfg_det_auto).unwrap();
+        let est_auto_nondet = estimate_quantized_training_memory(&ds, &cfg_nondet_auto).unwrap();
+        assert_eq!(est_auto_det.row_major_bin_bytes, 2 * n_rows + 16);
         assert_eq!(
-            est_det.histogram_pool_bytes - est_nondet.histogram_pool_bytes,
+            est_auto_det.histogram_pool_bytes - est_auto_nondet.histogram_pool_bytes,
             4 * bin_elem_bytes * 320
         );
+
+        // 2. `ForceRowWise` and `ForceColWise` prune `col_block_hist`/`col_block_counts` (`0 B`
+        //    extra histogram scratch under `deterministic = true`).
+        let cfg_det_row = cfg_det_auto
+            .clone()
+            .with_parallel_mode(ParallelMode::ForceRowWise);
+        let cfg_nondet_row = cfg_det_row.clone().with_deterministic(false);
+        let est_row_det = estimate_quantized_training_memory(&ds, &cfg_det_row).unwrap();
+        let est_row_nondet = estimate_quantized_training_memory(&ds, &cfg_nondet_row).unwrap();
+        assert_eq!(est_row_det.row_major_bin_bytes, 2 * n_rows + 16);
+        assert_eq!(
+            est_row_det.histogram_pool_bytes,
+            est_row_nondet.histogram_pool_bytes
+        );
+
+        let cfg_det_col = cfg_det_auto
+            .clone()
+            .with_parallel_mode(ParallelMode::ForceColWise);
+        let cfg_nondet_col = cfg_det_col.clone().with_deterministic(false);
+        let est_col_det = estimate_quantized_training_memory(&ds, &cfg_det_col).unwrap();
+        let est_col_nondet = estimate_quantized_training_memory(&ds, &cfg_nondet_col).unwrap();
+        assert_eq!(est_col_det.row_major_bin_bytes, 0);
+        assert_eq!(
+            est_col_det.histogram_pool_bytes,
+            est_col_nondet.histogram_pool_bytes
+        );
+    }
+
+    #[test]
+    fn auto_narrow_per_leaf_switching_and_parallel_inbag_score_slabs_zero_ulp_1t_eq_nt() {
+        // `n_rows = 9_000 >= PARALLEL_INBAG_SCORE_MIN_ROWS (8_192)` and `>= ROW_WISE_AUTO_MIN_ROWS`
+        // with `n_cols = 8 <= ROW_WISE_MAX_AUTO_GROUPS`: exercises BOTH
+        // 1. Cut 1 narrow high-row `Auto` (`auto_row_wise_family == true`) per-leaf switching
+        //    (`1T` pure 1-buf ColWise == `4T` mixed RowWise/ColWise at 0 ULP!), AND
+        // 2. Cut 4b parallel 64B-slab-disjoint in-bag `accumulate_current_tree_into_scores`
+        //    for both `k == 1` (L2) and `k == 4` (MulticlassSoftmax).
+        let n_rows = 9_000usize;
+        let n_cols = 8usize;
+        let mut rng = Xoshiro256PlusPlus::from_seed(0xC074_004B);
+        let mut x = vec![0.0_f32; n_rows * n_cols];
+        let mut y_l2 = vec![0.0_f32; n_rows];
+        let mut y_mc = vec![0.0_f32; n_rows];
+        for r in 0..n_rows {
+            let mut s = 0.0_f64;
+            for c in 0..n_cols {
+                let v = (rng.next_f64() * 4.0 - 2.0) as f32;
+                x[r * n_cols + c] = v;
+                s += f64::from(v) * if c % 2 == 0 { 0.4 } else { -0.3 };
+            }
+            y_l2[r] = s as f32;
+            y_mc[r] = if s < -0.6 {
+                0.0
+            } else if s < 0.0 {
+                1.0
+            } else if s < 0.6 {
+                2.0
+            } else {
+                3.0
+            };
+        }
+        let view = RowMajorView::try_new(&x, n_rows, n_cols).unwrap();
+        let kinds = vec![FeatureKind::Numerical; n_cols];
+        let pool1 = ThreadPool::new(1).unwrap();
+        let pool4 = ThreadPool::new(4).unwrap();
+        let det = DeterminismConfig {
+            seed: 4444,
+            deterministic: true,
+            deterministic_row_block_size: 2048,
+        };
+        let (qds, mappers) = QuantizedDataset::from_row_major_f32(
+            view,
+            &kinds,
+            &BinningConfig::default(),
+            &det,
+            &pool4,
+        )
+        .unwrap();
+
+        for (label, obj, y) in [
+            ("L2-k1", ObjectiveSpec::L2, &y_l2[..]),
+            (
+                "Softmax-k4",
+                ObjectiveSpec::MulticlassSoftmax { num_classes: 4 },
+                &y_mc[..],
+            ),
+        ] {
+            for mode in [
+                ParallelMode::Auto,
+                ParallelMode::ForceColWise,
+                ParallelMode::ForceRowWise,
+            ] {
+                let make_cfg = |threads: usize| {
+                    let mut c = BoostingConfig::default()
+                        .with_objective(obj)
+                        .with_n_estimators(4)
+                        .with_learning_rate(0.15)
+                        .with_leaf_wise(15, Some(5))
+                        .with_min_child_samples(20)
+                        .with_reg_lambda(1.0)
+                        .with_threads(threads)
+                        .with_parallel_mode(mode)
+                        .with_deterministic(true);
+                    c.determinism = det;
+                    c
+                };
+                let m1 = GbdtBooster::new(make_cfg(1))
+                    .unwrap()
+                    .fit_quantized_with_pool(&qds, &mappers, y, FitOptions::default(), &pool1)
+                    .unwrap();
+                let m4 = GbdtBooster::new(make_cfg(4))
+                    .unwrap()
+                    .fit_quantized_with_pool(&qds, &mappers, y, FitOptions::default(), &pool4)
+                    .unwrap();
+                assert_eq!(m1.ensemble(), m4.ensemble(), "{label} {mode:?}: 1T != 4T");
+                let p1 = m1.predict_row_major_f32(view).unwrap();
+                let p4 = m4.predict_row_major_f32(view).unwrap();
+                assert_f64_slices_bit_exact(&p4, &p1, &format!("{label} {mode:?} 1T vs 4T preds"));
+            }
+        }
     }
 
     #[test]
