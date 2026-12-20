@@ -5,7 +5,8 @@
 //! [`ArborError::InvalidConfig`] without silent clamping.
 
 use arborsum_core::{
-    ArborError, BinningConfig, DeterminismConfig, FeatureKind, ParallelismConfig, Result,
+    ArborError, BinningConfig, DeterminismConfig, FeatureKind, GradHessPrecision,
+    ParallelismConfig, Result, WeightSlice,
 };
 
 /// Maximum supported tree depth for CART, Random Forest, ExtraTrees, and Isolation Forest.
@@ -21,12 +22,33 @@ fn invalid_config(field: &'static str, reason: impl Into<String>) -> ArborError 
 
 fn validate_optional_max_depth(max_depth: Option<u32>) -> Result<()> {
     if let Some(d) = max_depth
-        && !(1..=MAX_FOREST_DEPTH).contains(&d)
+        && d > MAX_FOREST_DEPTH
     {
         return Err(invalid_config(
             "max_depth",
-            format!("must be in 1..={MAX_FOREST_DEPTH}, got {d}"),
+            format!("must be in 0..={MAX_FOREST_DEPTH}, got {d}"),
         ));
+    }
+    Ok(())
+}
+
+fn validate_oob_config(
+    oob_score: bool,
+    bootstrap: bool,
+    max_samples: Option<SubsampleSpec>,
+) -> Result<()> {
+    if oob_score && !bootstrap {
+        let has_oob_possible = match max_samples {
+            None => false,
+            Some(SubsampleSpec::Fraction(f)) => f < 1.0,
+            Some(SubsampleSpec::Count(_)) => true,
+        };
+        if !has_oob_possible {
+            return Err(invalid_config(
+                "oob_score",
+                "requires bootstrap == true or subsampling with max_samples < n_rows",
+            ));
+        }
     }
     Ok(())
 }
@@ -180,6 +202,62 @@ pub enum ClassificationCriterion {
     Gini,
     /// Base-2 Shannon entropy: $I(U) = -\sum_{c: p_{U,c} > 0} p_{U, c} \log_2(p_{U, c})$.
     Entropy,
+    /// Natural-log Shannon entropy (nats): $I(U) = -\sum_{c: p_{U,c} > 0} p_{U, c} \ln(p_{U, c})$.
+    EntropyLn,
+}
+
+/// Numerical split-finding engine used by CART and Random Forest trainers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SplitStrategy {
+    /// Quantized histogram split finding via [`arborsum_core::QuantizedDataset`] (default).
+    #[default]
+    Histogram,
+    /// Exact continuous `f64` split search over sorted feature values without binning.
+    Exact,
+}
+
+/// Honest sample-splitting configuration separating structure selection ($I_1$) from leaf
+/// estimation ($I_2$).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HonestConfig {
+    /// Structure sample fraction in `(0.0, 1.0)` (default `0.5`); `1.0 - split_fraction` populates leaves.
+    pub split_fraction: f64,
+}
+
+impl Default for HonestConfig {
+    fn default() -> Self {
+        Self {
+            split_fraction: 0.5,
+        }
+    }
+}
+
+impl HonestConfig {
+    /// Creates an [`HonestConfig`] with the given structure split fraction in `(0.0, 1.0)`.
+    #[inline]
+    pub const fn new(split_fraction: f64) -> Self {
+        Self { split_fraction }
+    }
+
+    /// Validates that `split_fraction` is finite and strictly inside `(0.0, 1.0)`.
+    ///
+    /// # Errors
+    /// Returns [`ArborError::InvalidConfig`] if `split_fraction` is non-finite, `<= 0.0`, or `>= 1.0`.
+    pub fn validate(&self) -> Result<()> {
+        if !self.split_fraction.is_finite()
+            || self.split_fraction <= 0.0
+            || self.split_fraction >= 1.0
+        {
+            return Err(invalid_config(
+                "honesty.split_fraction",
+                format!(
+                    "must be finite and in (0.0, 1.0), got {}",
+                    self.split_fraction
+                ),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Impurity criterion for regression trees.
@@ -196,12 +274,16 @@ pub enum RegressionCriterion {
 pub struct ForestConfig {
     /// Number of trees in the ensemble (`>= 1`).
     pub n_trees: u32,
-    /// Optional maximum depth per tree (`1..=64` when specified).
+    /// Optional maximum depth per tree (`0..=64` when specified).
     pub max_depth: Option<u32>,
     /// Minimum number of samples required in each leaf (`>= 1`).
     pub min_samples_leaf: u32,
     /// Optional number of candidate features sampled per split (`>= 1` when specified).
     pub max_features: Option<usize>,
+    /// Split-finding engine ([`SplitStrategy::Histogram`] or [`SplitStrategy::Exact`]).
+    pub split_strategy: SplitStrategy,
+    /// Per-sample gradient/weight storage precision for histogram accumulation.
+    pub grad_hess_precision: GradHessPrecision,
     /// Parallel thread-pool settings.
     pub parallelism: ParallelismConfig,
     /// Seed and determinism settings.
@@ -215,6 +297,8 @@ impl Default for ForestConfig {
             max_depth: None,
             min_samples_leaf: 1,
             max_features: None,
+            split_strategy: SplitStrategy::Histogram,
+            grad_hess_precision: GradHessPrecision::F32,
             parallelism: ParallelismConfig::default(),
             determinism: DeterminismConfig::default(),
         }
@@ -229,7 +313,7 @@ impl ForestConfig {
         self
     }
 
-    /// Sets the optional maximum tree depth (`1..=64` when `Some`).
+    /// Sets the optional maximum tree depth (`0..=64` when `Some`).
     #[inline]
     pub fn with_max_depth(mut self, max_depth: impl Into<Option<u32>>) -> Self {
         self.max_depth = max_depth.into();
@@ -247,6 +331,20 @@ impl ForestConfig {
     #[inline]
     pub fn with_max_features(mut self, max_features: impl Into<Option<usize>>) -> Self {
         self.max_features = max_features.into();
+        self
+    }
+
+    /// Sets the numerical split-finding engine (`Histogram` or `Exact`).
+    #[inline]
+    pub const fn with_split_strategy(mut self, split_strategy: SplitStrategy) -> Self {
+        self.split_strategy = split_strategy;
+        self
+    }
+
+    /// Sets the sample gradient/weight precision for histogram accumulation (`F32` or `F64`).
+    #[inline]
+    pub const fn with_grad_hess_precision(mut self, precision: GradHessPrecision) -> Self {
+        self.grad_hess_precision = precision;
         self
     }
 
@@ -294,7 +392,7 @@ impl ForestConfig {
 /// [`CartRegressor`](crate::CartRegressor) and [`CartClassifier`](crate::CartClassifier)).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CartConfig {
-    /// Optional maximum tree depth (`Some(1..=64)` or `None` for `MAX_FOREST_DEPTH = 64`).
+    /// Optional maximum tree depth (`Some(0..=64)` or `None` for `MAX_FOREST_DEPTH = 64`).
     pub max_depth: Option<u32>,
     /// Minimum integer sample count required at an internal node to attempt a split (`>= 2`, default `2`).
     pub min_samples_split: u32,
@@ -304,6 +402,19 @@ pub struct CartConfig {
     pub max_features: MaxFeatures,
     /// Minimum normalized weighted impurity decrease required to split (`>= 0.0`, finite, default `0.0`).
     pub min_impurity_decrease: f64,
+    /// Numerical split-finding engine (`Histogram` default, or continuous `Exact`).
+    pub split_strategy: SplitStrategy,
+    /// Per-sample gradient/weight precision for histogram accumulation (`F32` default, or `F64`).
+    pub grad_hess_precision: GradHessPrecision,
+    /// Optional honest sample-splitting configuration separating structure ($I_1$) and leaf estimation ($I_2$).
+    pub honesty: Option<HonestConfig>,
+    /// Whether to retain compact CSR training-row leaf membership for kernel weight evaluation (default `false`).
+    pub leaf_membership: bool,
+    /// Allow continuous binary targets in `[0.0, 1.0]` for binary classification (default `false`).
+    pub soft_binary_targets: bool,
+    /// Opt-in balanced zero-gain fallback split when `min_impurity_decrease == 0.0` and a node has
+    /// target variation but zero immediate impurity gain (default `false`).
+    pub zero_gain_balanced_tiebreak: bool,
     /// Quantization settings when fitting from raw matrix views.
     pub binning: BinningConfig,
     /// Parallelism settings (used for intra-tree column/partition parallelism in standalone CART).
@@ -320,6 +431,12 @@ impl Default for CartConfig {
             min_samples_leaf: 1,
             max_features: MaxFeatures::All,
             min_impurity_decrease: 0.0,
+            split_strategy: SplitStrategy::Histogram,
+            grad_hess_precision: GradHessPrecision::F32,
+            honesty: None,
+            leaf_membership: false,
+            soft_binary_targets: false,
+            zero_gain_balanced_tiebreak: false,
             binning: BinningConfig::default(),
             parallelism: ParallelismConfig::default(),
             determinism: DeterminismConfig::default(),
@@ -337,6 +454,12 @@ impl From<ForestConfig> for CartConfig {
                 .max_features
                 .map_or(MaxFeatures::All, MaxFeatures::Count),
             min_impurity_decrease: 0.0,
+            split_strategy: cfg.split_strategy,
+            grad_hess_precision: cfg.grad_hess_precision,
+            honesty: None,
+            leaf_membership: false,
+            soft_binary_targets: false,
+            zero_gain_balanced_tiebreak: false,
             binning: BinningConfig::default(),
             parallelism: cfg.parallelism,
             determinism: cfg.determinism,
@@ -345,7 +468,7 @@ impl From<ForestConfig> for CartConfig {
 }
 
 impl CartConfig {
-    /// Sets the optional maximum tree depth (`1..=64` when `Some`).
+    /// Sets the optional maximum tree depth (`0..=64` when `Some`).
     #[inline]
     pub fn with_max_depth(mut self, max_depth: impl Into<Option<u32>>) -> Self {
         self.max_depth = max_depth.into();
@@ -377,6 +500,51 @@ impl CartConfig {
     #[inline]
     pub const fn with_min_impurity_decrease(mut self, min_impurity_decrease: f64) -> Self {
         self.min_impurity_decrease = min_impurity_decrease;
+        self
+    }
+
+    /// Sets the numerical split-finding engine (`Histogram` or `Exact`).
+    #[inline]
+    pub const fn with_split_strategy(mut self, split_strategy: SplitStrategy) -> Self {
+        self.split_strategy = split_strategy;
+        self
+    }
+
+    /// Sets the sample gradient/weight storage precision (`F32` or `F64`).
+    #[inline]
+    pub const fn with_grad_hess_precision(mut self, precision: GradHessPrecision) -> Self {
+        self.grad_hess_precision = precision;
+        self
+    }
+
+    /// Sets optional honest sample-splitting configuration.
+    #[inline]
+    pub fn with_honesty(mut self, honesty: impl Into<Option<HonestConfig>>) -> Self {
+        self.honesty = honesty.into();
+        self
+    }
+
+    /// Enables or disables storing compact CSR leaf membership for kernel weights.
+    #[inline]
+    pub const fn with_leaf_membership(mut self, leaf_membership: bool) -> Self {
+        self.leaf_membership = leaf_membership;
+        self
+    }
+
+    /// Enables or disables continuous `[0.0, 1.0]` binary classification targets.
+    #[inline]
+    pub const fn with_soft_binary_targets(mut self, soft_binary_targets: bool) -> Self {
+        self.soft_binary_targets = soft_binary_targets;
+        self
+    }
+
+    /// Enables or disables balanced zero-gain fallback splitting when `min_impurity_decrease == 0.0`.
+    #[inline]
+    pub const fn with_zero_gain_balanced_tiebreak(
+        mut self,
+        zero_gain_balanced_tiebreak: bool,
+    ) -> Self {
+        self.zero_gain_balanced_tiebreak = zero_gain_balanced_tiebreak;
         self
     }
 
@@ -415,6 +583,9 @@ impl CartConfig {
         validate_min_samples_leaf(self.min_samples_leaf)?;
         self.max_features.validate()?;
         validate_min_impurity_decrease(self.min_impurity_decrease)?;
+        if let Some(h) = self.honesty {
+            h.validate()?;
+        }
         self.binning.validate()?;
         self.parallelism.validate()?;
         self.determinism.validate()?;
@@ -427,7 +598,7 @@ impl CartConfig {
 pub struct RandomForestConfig {
     /// Number of trees in the forest (`>= 1`, default `100`).
     pub n_trees: u32,
-    /// Optional maximum tree depth (`Some(1..=64)` or `None` -> grows up to `MAX_FOREST_DEPTH = 64`).
+    /// Optional maximum tree depth (`Some(0..=64)` or `None` -> grows up to `MAX_FOREST_DEPTH = 64`).
     pub max_depth: Option<u32>,
     /// Minimum integer sample count (bootstrap multiplicity count) to attempt a split (`>= 2`, default `2`).
     pub min_samples_split: u32,
@@ -443,8 +614,22 @@ pub struct RandomForestConfig {
     /// Optional bootstrap / subsample size per tree (`None` draws `n_rows` when `bootstrap == true`).
     pub max_samples: Option<SubsampleSpec>,
     /// Compute exact Out-of-Bag ($R^2$ for regression, accuracy for classification) and store
-    /// `oob_predictions` / `oob_decision_function` (default `false`; requires `bootstrap == true`).
+    /// `oob_predictions` / `oob_decision_function` (default `false`; requires `bootstrap == true`
+    /// or without-replacement subsampling with `max_samples < n_rows`).
     pub oob_score: bool,
+    /// Numerical split-finding engine (`Histogram` default, or continuous `Exact`).
+    pub split_strategy: SplitStrategy,
+    /// Per-sample gradient/weight precision for histogram accumulation (`F32` default, or `F64`).
+    pub grad_hess_precision: GradHessPrecision,
+    /// Optional honest sample-splitting configuration separating structure ($I_1$) and leaf estimation ($I_2$).
+    pub honesty: Option<HonestConfig>,
+    /// Whether to retain compact CSR training-row leaf membership for kernel weight evaluation (default `false`).
+    pub leaf_membership: bool,
+    /// Allow continuous binary targets in `[0.0, 1.0]` for binary classification (default `false`).
+    pub soft_binary_targets: bool,
+    /// Opt-in balanced zero-gain fallback split when `min_impurity_decrease == 0.0` and a node has
+    /// target variation but zero immediate impurity gain (default `false`).
+    pub zero_gain_balanced_tiebreak: bool,
     /// Feature quantization settings.
     pub binning: BinningConfig,
     /// Parallelism settings (tree-level parallelism across `ThreadPool`).
@@ -465,6 +650,12 @@ impl Default for RandomForestConfig {
             bootstrap: true,
             max_samples: None,
             oob_score: false,
+            split_strategy: SplitStrategy::Histogram,
+            grad_hess_precision: GradHessPrecision::F32,
+            honesty: None,
+            leaf_membership: false,
+            soft_binary_targets: false,
+            zero_gain_balanced_tiebreak: false,
             binning: BinningConfig::default(),
             parallelism: ParallelismConfig::default(),
             determinism: DeterminismConfig::default(),
@@ -484,6 +675,12 @@ impl From<ForestConfig> for RandomForestConfig {
             bootstrap: true,
             max_samples: None,
             oob_score: false,
+            split_strategy: cfg.split_strategy,
+            grad_hess_precision: cfg.grad_hess_precision,
+            honesty: None,
+            leaf_membership: false,
+            soft_binary_targets: false,
+            zero_gain_balanced_tiebreak: false,
             binning: BinningConfig::default(),
             parallelism: cfg.parallelism,
             determinism: cfg.determinism,
@@ -499,7 +696,7 @@ impl RandomForestConfig {
         self
     }
 
-    /// Sets the optional maximum tree depth (`1..=64` when `Some`).
+    /// Sets the optional maximum tree depth (`0..=64` when `Some`).
     #[inline]
     pub fn with_max_depth(mut self, max_depth: impl Into<Option<u32>>) -> Self {
         self.max_depth = max_depth.into();
@@ -555,6 +752,51 @@ impl RandomForestConfig {
         self
     }
 
+    /// Sets the numerical split-finding engine (`Histogram` or `Exact`).
+    #[inline]
+    pub const fn with_split_strategy(mut self, split_strategy: SplitStrategy) -> Self {
+        self.split_strategy = split_strategy;
+        self
+    }
+
+    /// Sets the sample gradient/weight storage precision (`F32` or `F64`).
+    #[inline]
+    pub const fn with_grad_hess_precision(mut self, precision: GradHessPrecision) -> Self {
+        self.grad_hess_precision = precision;
+        self
+    }
+
+    /// Sets optional honest sample-splitting configuration.
+    #[inline]
+    pub fn with_honesty(mut self, honesty: impl Into<Option<HonestConfig>>) -> Self {
+        self.honesty = honesty.into();
+        self
+    }
+
+    /// Enables or disables storing compact CSR leaf membership for kernel weights.
+    #[inline]
+    pub const fn with_leaf_membership(mut self, leaf_membership: bool) -> Self {
+        self.leaf_membership = leaf_membership;
+        self
+    }
+
+    /// Enables or disables continuous `[0.0, 1.0]` binary classification targets.
+    #[inline]
+    pub const fn with_soft_binary_targets(mut self, soft_binary_targets: bool) -> Self {
+        self.soft_binary_targets = soft_binary_targets;
+        self
+    }
+
+    /// Enables or disables balanced zero-gain fallback splitting when `min_impurity_decrease == 0.0`.
+    #[inline]
+    pub const fn with_zero_gain_balanced_tiebreak(
+        mut self,
+        zero_gain_balanced_tiebreak: bool,
+    ) -> Self {
+        self.zero_gain_balanced_tiebreak = zero_gain_balanced_tiebreak;
+        self
+    }
+
     /// Sets the feature quantization configuration.
     #[inline]
     pub const fn with_binning(mut self, binning: BinningConfig) -> Self {
@@ -598,11 +840,9 @@ impl RandomForestConfig {
         if let Some(ms) = self.max_samples {
             ms.validate()?;
         }
-        if self.oob_score && !self.bootstrap {
-            return Err(invalid_config(
-                "oob_score",
-                "requires bootstrap == true for RandomForestConfig",
-            ));
+        validate_oob_config(self.oob_score, self.bootstrap, self.max_samples)?;
+        if let Some(h) = self.honesty {
+            h.validate()?;
         }
         self.binning.validate()?;
         self.parallelism.validate()?;
@@ -616,7 +856,7 @@ impl RandomForestConfig {
 pub struct ExtraTreesConfig {
     /// Number of trees in the ensemble (`>= 1`, default `100`).
     pub n_trees: u32,
-    /// Optional maximum depth (`Some(1..=64)` or `None`).
+    /// Optional maximum depth (`Some(0..=64)` or `None`).
     pub max_depth: Option<u32>,
     /// Minimum sample count to attempt a split (`>= 2`, default `2`).
     pub min_samples_split: u32,
@@ -634,8 +874,16 @@ pub struct ExtraTreesConfig {
     /// Optional subsample size when `bootstrap == true` (or without replacement when `bootstrap == false`).
     pub max_samples: Option<SubsampleSpec>,
     /// Out-of-bag score (`false` default; rejected if `oob_score == true` while `bootstrap == false`
-    /// and `max_samples.is_none()`).
+    /// and `max_samples` does not subsample below `n_rows`).
     pub oob_score: bool,
+    /// Per-sample gradient/weight precision for histogram accumulation (`F32` default, or `F64`).
+    pub grad_hess_precision: GradHessPrecision,
+    /// Optional honest sample-splitting configuration separating structure ($I_1$) and leaf estimation ($I_2$).
+    pub honesty: Option<HonestConfig>,
+    /// Whether to retain compact CSR training-row leaf membership for kernel weight evaluation (default `false`).
+    pub leaf_membership: bool,
+    /// Allow continuous binary targets in `[0.0, 1.0]` for binary classification (default `false`).
+    pub soft_binary_targets: bool,
     /// Feature quantization settings.
     pub binning: BinningConfig,
     /// Parallelism settings.
@@ -657,6 +905,10 @@ impl Default for ExtraTreesConfig {
             bootstrap: false,
             max_samples: None,
             oob_score: false,
+            grad_hess_precision: GradHessPrecision::F32,
+            honesty: None,
+            leaf_membership: false,
+            soft_binary_targets: false,
             binning: BinningConfig::default(),
             parallelism: ParallelismConfig::default(),
             determinism: DeterminismConfig::default(),
@@ -672,7 +924,7 @@ impl ExtraTreesConfig {
         self
     }
 
-    /// Sets the optional maximum tree depth (`1..=64` when `Some`).
+    /// Sets the optional maximum tree depth (`0..=64` when `Some`).
     #[inline]
     pub fn with_max_depth(mut self, max_depth: impl Into<Option<u32>>) -> Self {
         self.max_depth = max_depth.into();
@@ -735,6 +987,34 @@ impl ExtraTreesConfig {
         self
     }
 
+    /// Sets the sample gradient/weight storage precision (`F32` or `F64`).
+    #[inline]
+    pub const fn with_grad_hess_precision(mut self, precision: GradHessPrecision) -> Self {
+        self.grad_hess_precision = precision;
+        self
+    }
+
+    /// Sets optional honest sample-splitting configuration.
+    #[inline]
+    pub fn with_honesty(mut self, honesty: impl Into<Option<HonestConfig>>) -> Self {
+        self.honesty = honesty.into();
+        self
+    }
+
+    /// Enables or disables storing compact CSR leaf membership for kernel weights.
+    #[inline]
+    pub const fn with_leaf_membership(mut self, leaf_membership: bool) -> Self {
+        self.leaf_membership = leaf_membership;
+        self
+    }
+
+    /// Enables or disables continuous `[0.0, 1.0]` binary classification targets.
+    #[inline]
+    pub const fn with_soft_binary_targets(mut self, soft_binary_targets: bool) -> Self {
+        self.soft_binary_targets = soft_binary_targets;
+        self
+    }
+
     /// Sets the feature quantization configuration.
     #[inline]
     pub const fn with_binning(mut self, binning: BinningConfig) -> Self {
@@ -781,18 +1061,9 @@ impl ExtraTreesConfig {
         if let Some(ms) = self.max_samples {
             ms.validate()?;
         }
-        if self.oob_score && !self.bootstrap {
-            let has_oob_possible = match self.max_samples {
-                None => false,
-                Some(SubsampleSpec::Fraction(f)) => f < 1.0,
-                Some(SubsampleSpec::Count(_)) => true,
-            };
-            if !has_oob_possible {
-                return Err(invalid_config(
-                    "oob_score",
-                    "requires bootstrap == true or subsampling with max_samples < n_rows",
-                ));
-            }
+        validate_oob_config(self.oob_score, self.bootstrap, self.max_samples)?;
+        if let Some(h) = self.honesty {
+            h.validate()?;
         }
         self.binning.validate()?;
         self.parallelism.validate()?;
@@ -808,7 +1079,7 @@ pub struct IsolationForestConfig {
     pub n_trees: u32,
     /// Subsample size $\psi$ per isolation tree (default `SubsampleSpec::Count(256)`, capped to `n_rows`).
     pub max_samples: SubsampleSpec,
-    /// Optional explicit height limit (`None` defaults to `ceil(log2(psi.max(2)))`, `Some(1..=64)`).
+    /// Optional explicit height limit (`None` defaults to `ceil(log2(psi.max(2)))`, `Some(0..=64)`).
     pub max_depth: Option<u32>,
     /// Whether to sample $\psi$ rows with replacement (`false` default per Liu et al. 2008).
     pub bootstrap: bool,
@@ -849,7 +1120,7 @@ impl IsolationForestConfig {
         self
     }
 
-    /// Sets the optional explicit tree height limit (`1..=64` when `Some`).
+    /// Sets the optional explicit tree height limit (`0..=64` when `Some`).
     #[inline]
     pub fn with_max_depth(mut self, max_depth: impl Into<Option<u32>>) -> Self {
         self.max_depth = max_depth.into();
@@ -920,7 +1191,7 @@ pub struct ForestFitOptions<'a> {
     /// Optional logical feature domain kinds (`len == n_cols`; defaults to all [`FeatureKind::Numerical`]).
     pub feature_kinds: Option<&'a [FeatureKind]>,
     /// Optional finite non-negative sample weights (`len == n_rows`, `sum > 0.0`).
-    pub sample_weight: Option<&'a [f32]>,
+    pub sample_weight: Option<WeightSlice<'a>>,
 }
 
 impl<'a> ForestFitOptions<'a> {
@@ -940,9 +1211,23 @@ impl<'a> ForestFitOptions<'a> {
         self
     }
 
-    /// Attaches non-negative finite per-sample weights (`len == n_rows`).
+    /// Attaches non-negative finite `f32` per-sample weights (`len == n_rows`).
     #[inline]
     pub const fn with_sample_weight(mut self, sample_weight: &'a [f32]) -> Self {
+        self.sample_weight = Some(WeightSlice::from_f32(sample_weight));
+        self
+    }
+
+    /// Attaches non-negative finite `f64` per-sample weights (`len == n_rows`).
+    #[inline]
+    pub const fn with_sample_weight_f64(mut self, sample_weight: &'a [f64]) -> Self {
+        self.sample_weight = Some(WeightSlice::from_f64(sample_weight));
+        self
+    }
+
+    /// Attaches non-negative finite per-sample weights from a [`WeightSlice`] (`len == n_rows`).
+    #[inline]
+    pub const fn with_sample_weight_slice(mut self, sample_weight: WeightSlice<'a>) -> Self {
         self.sample_weight = Some(sample_weight);
         self
     }

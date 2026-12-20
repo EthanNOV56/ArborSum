@@ -2,9 +2,12 @@
 //! (Regression & Binary/Multiclass Classification).
 //!
 //! Every fitted model exposes:
-//! - Zero-allocation `*_into` batch inference methods alongside allocating convenience wrappers,
-//! - `.ensemble() -> &TreeEnsemble` for native `.arbor` / JSON / LightGBM / XGBoost codecs and
-//!   direct `arborsum-shap` explainability,
+//! - Zero-allocation parallel `*_into` and pool-free sequential `*_seq_into` batch inference
+//!   methods alongside allocating convenience wrappers,
+//! - `.ensemble() -> &TreeEnsemble` and consuming `.into_ensemble() -> TreeEnsemble` for native
+//!   `.arbor` / JSON / LightGBM / XGBoost codecs and TreeSHAP explainability,
+//! - Subtraction-free per-node impurities via `.node_impurities()` and `.tree_node_impurities(t)`,
+//! - Optional compact CSR leaf membership and sparse kernel weight evaluation (`leaf_membership`),
 //! - Single-traversal `predict_proba_*` for multiclass ($K \ge 3$) that is **`0`-ULP bit-identical**
 //!   to `model.ensemble().predict_block_into(...)` (`M7-Trap-FOR-04`),
 //! - `0`-ULP `1T == NT` deterministic training, OOB predictions/scores, and MDI importances.
@@ -13,10 +16,10 @@ use std::sync::Mutex;
 
 use arborsum_core::kernels::vec_add_in_place;
 use arborsum_core::{
-    ArborError, BinMappers, BinningConfig, CacheLineAligned, DeterminismConfig, FeatureKind,
-    FlatTree, FloatElement, ParallelismConfig, QuantizedDataset, Result, RowBlockView,
-    RowMajorView, ThreadPool, TreeEnsemble, canonicalize_f64, check_slice_shape,
-    validate_row_block_no_inf, validate_slice_no_inf,
+    ArborError, BinMappers, BinningConfig, CacheLineAligned, ColMajorView, CsrView,
+    DeterminismConfig, FeatureKind, FlatTree, FloatElement, ParallelismConfig, QuantizedDataset,
+    Result, RowBlockView, RowMajorView, TargetSlice, ThreadPool, TreeEnsemble, WeightSlice,
+    canonicalize_f64, check_slice_shape, validate_row_block_no_inf, validate_slice_no_inf,
 };
 
 use crate::builder::{
@@ -25,93 +28,30 @@ use crate::builder::{
 };
 use crate::config::{
     CartConfig, ClassificationCriterion, ExtraTreesConfig, ForestFitOptions, MAX_FOREST_DEPTH,
-    MaxFeatures, RandomForestConfig,
+    MaxFeatures, RandomForestConfig, SplitStrategy,
 };
-use crate::impurity::{SplitStrategy, bitset_contains};
+use crate::exact::fit_forest_exact;
+use crate::impurity::{CutSelection, bitset_contains};
+use crate::membership::{
+    ForestLeafMembership, PARALLEL_KERNEL_MIN_WORK, SparseKernelWeights, eval_kernel_weights_block,
+    eval_kernel_weights_row_into, eval_leaf_id_unchecked_inf,
+};
 
 /// Minimum `(rows * trees)` work units before convenience allocating predict methods spawn a
-/// configured thread pool rather than running inline on 1 thread.
+/// configured thread pool rather than running inline on the calling thread.
 const CONVENIENCE_PARALLEL_PREDICT_WORK: usize = 8_192;
 
 /// Maximum stack-allocated worker slots for zero-allocation parallel batch inference.
 const MAX_INFER_WORKERS: usize = 64;
 
-/// Evaluates `tree` down to its terminal `leaf_id` assuming the caller already rejected `±inf`.
-#[inline]
-fn eval_leaf_id_unchecked_inf<F>(tree: &FlatTree, get_feature: F) -> Result<u32>
-where
-    F: Fn(usize) -> f64,
-{
-    let nodes = tree.nodes();
-    let cat_bitsets = tree.cat_bitsets();
-    let mut idx = 0usize;
-    loop {
-        let node = &nodes[idx];
-        if node.is_leaf() {
-            return Ok(node.leaf_id());
-        }
-        let raw_val = get_feature(node.feature as usize);
-        let goes_left = if node.is_categorical() {
-            if raw_val.is_nan() {
-                node.default_left()
-            } else {
-                let v = canonicalize_f64(raw_val);
-                if v.fract() != 0.0 {
-                    return Err(ArborError::InvalidData {
-                        context: "predict_proba",
-                        reason: format!(
-                            "categorical feature {} requires integer value, got {v}",
-                            node.feature
-                        ),
-                    });
-                }
-                if v < 0.0 || v > f64::from(u32::MAX) {
-                    if node.is_cat_right_bitset() {
-                        true
-                    } else {
-                        node.default_left()
-                    }
-                } else {
-                    let code = v as u32;
-                    let word_idx = (code >> 6) as usize;
-                    let words = usize::from(node.cat_bitset_words);
-                    if node.is_cat_right_bitset() {
-                        let in_right = word_idx < words
-                            && bitset_contains(
-                                &cat_bitsets[node.cat_bitset_offset as usize
-                                    ..node.cat_bitset_offset as usize + words],
-                                code as usize,
-                            );
-                        !in_right
-                    } else if word_idx >= words {
-                        node.default_left()
-                    } else {
-                        bitset_contains(
-                            &cat_bitsets[node.cat_bitset_offset as usize
-                                ..node.cat_bitset_offset as usize + words],
-                            code as usize,
-                        )
-                    }
-                }
-            }
-        } else {
-            let is_missing = raw_val.is_nan()
-                || (node.is_zero_as_missing()
-                    && raw_val.abs() <= arborsum_core::TreeNode::LGB_ZERO_THRESHOLD);
-            if is_missing {
-                node.default_left()
-            } else if node.is_strict_lt() {
-                raw_val < node.threshold()
-            } else {
-                raw_val <= node.threshold()
-            }
-        };
-        idx = if goes_left {
-            node.left_child as usize
-        } else {
-            node.right_child() as usize
-        };
+fn reject_quantized_for_exact(strategy: SplitStrategy) -> Result<()> {
+    if strategy == SplitStrategy::Exact {
+        return Err(ArborError::InvalidConfig {
+            field: "split_strategy",
+            reason: "fit_quantized* is incompatible with SplitStrategy::Exact; use fit_block* or SplitStrategy::Histogram".to_string(),
+        });
     }
+    Ok(())
 }
 
 /// Evaluates `view` rows `[r0..r0 + len)` into `out_chunk` (`len * num_classes`) in 1 tree
@@ -128,6 +68,7 @@ fn eval_multiclass_proba_chunk(
     chunk_rows: usize,
     out_chunk: &mut [f64],
 ) -> Result<()> {
+    const CTX: &str = "predict_proba";
     let trees = ensemble.trees();
     match view {
         RowBlockView::RowMajorF32(v) => {
@@ -138,9 +79,11 @@ fn eval_multiclass_proba_chunk(
                 let row_out = &mut out_chunk[local_r * num_classes..(local_r + 1) * num_classes];
                 row_out.fill(0.0);
                 for t in 0..n_trees {
-                    let lid =
-                        eval_leaf_id_unchecked_inf(&trees[t * num_classes], |f| f64::from(row[f]))?
-                            as usize;
+                    let lid = eval_leaf_id_unchecked_inf(
+                        &trees[t * num_classes],
+                        |f| f64::from(row[f]),
+                        CTX,
+                    )? as usize;
                     let base = tree_leaf_prob_offsets[t] + lid * num_classes;
                     let probs = &tree_leaf_probs[base..base + num_classes];
                     vec_add_in_place(row_out, probs)?;
@@ -155,8 +98,8 @@ fn eval_multiclass_proba_chunk(
                 let row_out = &mut out_chunk[local_r * num_classes..(local_r + 1) * num_classes];
                 row_out.fill(0.0);
                 for t in 0..n_trees {
-                    let lid =
-                        eval_leaf_id_unchecked_inf(&trees[t * num_classes], |f| row[f])? as usize;
+                    let lid = eval_leaf_id_unchecked_inf(&trees[t * num_classes], |f| row[f], CTX)?
+                        as usize;
                     let base = tree_leaf_prob_offsets[t] + lid * num_classes;
                     let probs = &tree_leaf_probs[base..base + num_classes];
                     vec_add_in_place(row_out, probs)?;
@@ -169,9 +112,11 @@ fn eval_multiclass_proba_chunk(
                 let row_out = &mut out_chunk[local_r * num_classes..(local_r + 1) * num_classes];
                 row_out.fill(0.0);
                 for t in 0..n_trees {
-                    let lid = eval_leaf_id_unchecked_inf(&trees[t * num_classes], |f| {
-                        v.get(r, f).map_or(0.0, FloatElement::to_f64)
-                    })? as usize;
+                    let lid = eval_leaf_id_unchecked_inf(
+                        &trees[t * num_classes],
+                        |f| v.get(r, f).map_or(0.0, FloatElement::to_f64),
+                        CTX,
+                    )? as usize;
                     let base = tree_leaf_prob_offsets[t] + lid * num_classes;
                     let probs = &tree_leaf_probs[base..base + num_classes];
                     vec_add_in_place(row_out, probs)?;
@@ -184,9 +129,11 @@ fn eval_multiclass_proba_chunk(
                 let row_out = &mut out_chunk[local_r * num_classes..(local_r + 1) * num_classes];
                 row_out.fill(0.0);
                 for t in 0..n_trees {
-                    let lid = eval_leaf_id_unchecked_inf(&trees[t * num_classes], |f| {
-                        v.get(r, f).unwrap_or(0.0)
-                    })? as usize;
+                    let lid = eval_leaf_id_unchecked_inf(
+                        &trees[t * num_classes],
+                        |f| v.get(r, f).unwrap_or(0.0),
+                        CTX,
+                    )? as usize;
                     let base = tree_leaf_prob_offsets[t] + lid * num_classes;
                     let probs = &tree_leaf_probs[base..base + num_classes];
                     vec_add_in_place(row_out, probs)?;
@@ -200,12 +147,14 @@ fn eval_multiclass_proba_chunk(
                 let row_out = &mut out_chunk[local_r * num_classes..(local_r + 1) * num_classes];
                 row_out.fill(0.0);
                 for t in 0..n_trees {
-                    let lid = eval_leaf_id_unchecked_inf(&trees[t * num_classes], |f| {
-                        match cols.binary_search(&(f as u32)) {
+                    let lid = eval_leaf_id_unchecked_inf(
+                        &trees[t * num_classes],
+                        |f| match cols.binary_search(&(f as u32)) {
                             Ok(pos) => f64::from(vals[pos]),
                             Err(_) => 0.0,
-                        }
-                    })? as usize;
+                        },
+                        CTX,
+                    )? as usize;
                     let base = tree_leaf_prob_offsets[t] + lid * num_classes;
                     let probs = &tree_leaf_probs[base..base + num_classes];
                     vec_add_in_place(row_out, probs)?;
@@ -219,12 +168,14 @@ fn eval_multiclass_proba_chunk(
                 let row_out = &mut out_chunk[local_r * num_classes..(local_r + 1) * num_classes];
                 row_out.fill(0.0);
                 for t in 0..n_trees {
-                    let lid = eval_leaf_id_unchecked_inf(&trees[t * num_classes], |f| {
-                        match cols.binary_search(&(f as u32)) {
+                    let lid = eval_leaf_id_unchecked_inf(
+                        &trees[t * num_classes],
+                        |f| match cols.binary_search(&(f as u32)) {
                             Ok(pos) => vals[pos],
                             Err(_) => 0.0,
-                        }
-                    })? as usize;
+                        },
+                        CTX,
+                    )? as usize;
                     let base = tree_leaf_prob_offsets[t] + lid * num_classes;
                     let probs = &tree_leaf_probs[base..base + num_classes];
                     vec_add_in_place(row_out, probs)?;
@@ -235,6 +186,98 @@ fn eval_multiclass_proba_chunk(
     Ok(())
 }
 
+fn slice_tree_impurities<'a>(
+    node_impurities: &'a [f64],
+    tree_node_offsets: &[usize],
+    tree_idx: usize,
+) -> Result<&'a [f64]> {
+    let n_trees = tree_node_offsets.len().saturating_sub(1);
+    if tree_idx >= n_trees {
+        return Err(ArborError::InvalidData {
+            context: "tree_node_impurities",
+            reason: format!("tree_idx {tree_idx} out of range 0..{n_trees}"),
+        });
+    }
+    Ok(&node_impurities[tree_node_offsets[tree_idx]..tree_node_offsets[tree_idx + 1]])
+}
+
+/// Shared internal state for all fitted regressors (`Cart`, `RandomForest`, `ExtraTrees`).
+#[derive(Clone, Debug)]
+struct FittedRegressorCore {
+    ensemble: TreeEnsemble,
+    bin_mappers: Option<BinMappers>,
+    feature_importances: Vec<f64>,
+    oob_score: Option<f64>,
+    oob_predictions: Option<Vec<f64>>,
+    node_impurities: Vec<f64>,
+    tree_node_offsets: Vec<usize>,
+    leaf_membership: Option<ForestLeafMembership>,
+    parallelism: ParallelismConfig,
+}
+
+impl FittedRegressorCore {
+    fn from_output(
+        bin_mappers: Option<BinMappers>,
+        parallelism: ParallelismConfig,
+        output: ForestFitOutput,
+    ) -> Self {
+        Self {
+            ensemble: output.ensemble,
+            bin_mappers,
+            feature_importances: output.feature_importances,
+            oob_score: output.oob_score,
+            oob_predictions: output.oob_predictions,
+            node_impurities: output.node_impurities,
+            tree_node_offsets: output.tree_node_offsets,
+            leaf_membership: output.leaf_membership,
+            parallelism,
+        }
+    }
+
+    fn predict_block(&self, view: RowBlockView<'_>) -> Result<Vec<f64>> {
+        let work = view
+            .n_rows()
+            .saturating_mul(self.ensemble.num_trees().max(1));
+        if work < CONVENIENCE_PARALLEL_PREDICT_WORK {
+            let mut out = vec![0.0_f64; view.n_rows()];
+            self.ensemble
+                .predict_block_seq_into(view, false, &mut out)?;
+            Ok(out)
+        } else {
+            let pool = ThreadPool::from_config(&self.parallelism)?;
+            self.ensemble.predict_block(view, false, &pool)
+        }
+    }
+
+    fn kernel_weights_block(
+        &self,
+        view: RowBlockView<'_>,
+        context: &'static str,
+    ) -> Result<SparseKernelWeights> {
+        let work = view.n_rows().saturating_mul(self.ensemble.num_trees());
+        if self.leaf_membership.is_none() || work < PARALLEL_KERNEL_MIN_WORK {
+            eval_kernel_weights_block(
+                &self.ensemble,
+                1,
+                self.leaf_membership.as_ref(),
+                view,
+                None,
+                context,
+            )
+        } else {
+            let pool = ThreadPool::from_config(&self.parallelism)?;
+            eval_kernel_weights_block(
+                &self.ensemble,
+                1,
+                self.leaf_membership.as_ref(),
+                view,
+                Some(&pool),
+                context,
+            )
+        }
+    }
+}
+
 /// Shared internal state for all fitted classifiers (`Cart`, `RandomForest`, `ExtraTrees`).
 #[derive(Clone, Debug)]
 struct FittedClassifierCore {
@@ -242,12 +285,15 @@ struct FittedClassifierCore {
     num_classes: usize,
     n_trees: usize,
     ensemble: TreeEnsemble,
-    bin_mappers: BinMappers,
+    bin_mappers: Option<BinMappers>,
     feature_importances: Vec<f64>,
     oob_score: Option<f64>,
     oob_decision_function: Option<Vec<f64>>,
     tree_leaf_probs: Vec<f64>,
     tree_leaf_prob_offsets: Vec<usize>,
+    node_impurities: Vec<f64>,
+    tree_node_offsets: Vec<usize>,
+    leaf_membership: Option<ForestLeafMembership>,
     parallelism: ParallelismConfig,
 }
 
@@ -255,7 +301,7 @@ impl FittedClassifierCore {
     fn from_output(
         criterion: ClassificationCriterion,
         n_trees: usize,
-        bin_mappers: BinMappers,
+        bin_mappers: Option<BinMappers>,
         parallelism: ParallelismConfig,
         output: ForestFitOutput,
     ) -> Self {
@@ -270,6 +316,9 @@ impl FittedClassifierCore {
             oob_decision_function: output.oob_predictions,
             tree_leaf_probs: output.tree_leaf_probs,
             tree_leaf_prob_offsets: output.tree_leaf_prob_offsets,
+            node_impurities: output.node_impurities,
+            tree_node_offsets: output.tree_node_offsets,
+            leaf_membership: output.leaf_membership,
             parallelism,
         }
     }
@@ -277,6 +326,15 @@ impl FittedClassifierCore {
     #[inline]
     fn n_features(&self) -> usize {
         self.ensemble.n_features()
+    }
+
+    #[inline]
+    fn trees_stride(&self) -> usize {
+        if self.num_classes >= 3 {
+            self.num_classes
+        } else {
+            1
+        }
     }
 
     fn predict_proba_row_generic_into<T: FloatElement>(
@@ -294,7 +352,6 @@ impl FittedClassifierCore {
             });
         }
         if self.num_classes == 2 {
-            // Exact ascending tree accumulation matching `TreeEnsemble::predict_row_*` to 0 ULP.
             let mut p1 = self.ensemble.base_scores()[0];
             for tree in self.ensemble.trees() {
                 p1 += eval_tree_leaf_value_unchecked_inf(tree, |f| row[f].to_f64())?;
@@ -304,17 +361,54 @@ impl FittedClassifierCore {
             return Ok(());
         }
 
-        // Multiclass `K >= 3`: 1 traversal per tree, 0-ULP identical to `ensemble()`.
         out.fill(0.0);
         let k = self.num_classes;
         let trees = self.ensemble.trees();
         for t in 0..self.n_trees {
-            let lid = eval_leaf_id_unchecked_inf(&trees[t * k], |f| row[f].to_f64())? as usize;
+            let lid =
+                eval_leaf_id_unchecked_inf(&trees[t * k], |f| row[f].to_f64(), context)? as usize;
             let base = self.tree_leaf_prob_offsets[t] + lid * k;
             let probs = &self.tree_leaf_probs[base..base + k];
             vec_add_in_place(out, probs)?;
         }
         Ok(())
+    }
+
+    fn predict_proba_block_seq_into(&self, view: RowBlockView<'_>, out: &mut [f64]) -> Result<()> {
+        const CTX: &str = "predict_proba_block_seq_into";
+        if view.n_cols() != self.n_features() {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: self.n_features(),
+                actual: view.n_cols(),
+            });
+        }
+        let n_rows = view.n_rows();
+        check_slice_shape(CTX, out.len(), n_rows, self.num_classes)?;
+
+        if self.num_classes == 2 {
+            self.ensemble
+                .predict_block_seq_into(view, false, &mut out[n_rows..2 * n_rows])?;
+            for r in 0..n_rows {
+                let p1 = out[n_rows + r];
+                out[2 * r] = (1.0 - p1).max(0.0);
+                out[2 * r + 1] = p1;
+            }
+            return Ok(());
+        }
+
+        validate_row_block_no_inf(view, None, CTX)?;
+        eval_multiclass_proba_chunk(
+            &self.ensemble,
+            self.n_trees,
+            self.num_classes,
+            &self.tree_leaf_probs,
+            &self.tree_leaf_prob_offsets,
+            view,
+            0,
+            n_rows,
+            out,
+        )
     }
 
     fn predict_proba_block_into(
@@ -335,9 +429,6 @@ impl FittedClassifierCore {
         check_slice_shape(CTX, out.len(), n_rows, self.num_classes)?;
 
         if self.num_classes == 2 {
-            // Zero-allocation in-place trick: write `p1` into second half `out[n_rows..2*n_rows]`
-            // via `TreeEnsemble`'s tiled `FlatArrayTree<6>` / 8-row ILP engine, then expand
-            // forward `r = 0..n_rows` into `(1.0 - p1, p1)` without overlap!
             self.ensemble
                 .predict_block_into(view, false, &mut out[n_rows..2 * n_rows], pool)?;
             for r in 0..n_rows {
@@ -348,8 +439,6 @@ impl FittedClassifierCore {
             return Ok(());
         }
 
-        // Multiclass `K >= 3`: upfront parallel `±inf` scan, then zero-allocation parallel
-        // 1-traversal-per-tree evaluation (`0`-ULP identical to `self.ensemble()`).
         validate_row_block_no_inf(view, Some(pool), CTX)?;
 
         let work = n_rows.saturating_mul(self.n_trees);
@@ -416,7 +505,6 @@ impl FittedClassifierCore {
             }
         });
 
-        // Return earliest chunk error deterministically across thread counts.
         let mut best_err: Option<(usize, ArborError)> = None;
         for cell in err_slots.iter().take(n_parts) {
             if let Some((r0, e)) = cell
@@ -456,12 +544,12 @@ impl FittedClassifierCore {
                 })?;
         let mut out = vec![0.0_f64; len];
         let work = view.n_rows().saturating_mul(self.n_trees.max(1));
-        let pool = if work < CONVENIENCE_PARALLEL_PREDICT_WORK {
-            ThreadPool::new(1)?
+        if work < CONVENIENCE_PARALLEL_PREDICT_WORK {
+            self.predict_proba_block_seq_into(view, &mut out)?;
         } else {
-            ThreadPool::from_config(&self.parallelism)?
-        };
-        self.predict_proba_block_into(view, &mut out, &pool)?;
+            let pool = ThreadPool::from_config(&self.parallelism)?;
+            self.predict_proba_block_into(view, &mut out, &pool)?;
+        }
         Ok(out)
     }
 
@@ -496,6 +584,34 @@ impl FittedClassifierCore {
             classes.push(argmax_class(&probs[r * k..(r + 1) * k]));
         }
         Ok(classes)
+    }
+
+    fn kernel_weights_block(
+        &self,
+        view: RowBlockView<'_>,
+        context: &'static str,
+    ) -> Result<SparseKernelWeights> {
+        let work = view.n_rows().saturating_mul(self.n_trees);
+        if self.leaf_membership.is_none() || work < PARALLEL_KERNEL_MIN_WORK {
+            eval_kernel_weights_block(
+                &self.ensemble,
+                self.trees_stride(),
+                self.leaf_membership.as_ref(),
+                view,
+                None,
+                context,
+            )
+        } else {
+            let pool = ThreadPool::from_config(&self.parallelism)?;
+            eval_kernel_weights_block(
+                &self.ensemble,
+                self.trees_stride(),
+                self.leaf_membership.as_ref(),
+                view,
+                Some(&pool),
+                context,
+            )
+        }
     }
 }
 
@@ -597,18 +713,850 @@ fn quantize_for_fit(
     QuantizedDataset::from_block(view, kinds, binning, determinism, pool)
 }
 
-fn predict_reg_block_alloc(
-    ensemble: &TreeEnsemble,
-    parallelism: &ParallelismConfig,
-    view: RowBlockView<'_>,
-) -> Result<Vec<f64>> {
-    let work = view.n_rows().saturating_mul(ensemble.num_trees().max(1));
-    let pool = if work < CONVENIENCE_PARALLEL_PREDICT_WORK {
-        ThreadPool::new(1)?
-    } else {
-        ThreadPool::from_config(parallelism)?
+/// Macro generating the common fitted regressor methods delegating cleanly to `self.core`.
+macro_rules! impl_fitted_regressor_methods {
+    ($ty:ident, $name:literal) => {
+        impl $ty {
+            /// Returns the underlying [`TreeEnsemble`] (`PostTransform::Identity`).
+            #[inline]
+            pub fn ensemble(&self) -> &TreeEnsemble {
+                &self.core.ensemble
+            }
+
+            /// Consumes `self`, returning the underlying [`TreeEnsemble`].
+            #[inline]
+            pub fn into_ensemble(self) -> TreeEnsemble {
+                self.core.ensemble
+            }
+
+            /// Returns the fitted [`BinMappers`] (`Some` for `Histogram`, `None` for `Exact`).
+            #[inline]
+            pub fn bin_mappers(&self) -> Option<&BinMappers> {
+                self.core.bin_mappers.as_ref()
+            }
+
+            /// Number of input features expected at inference.
+            #[inline]
+            pub fn n_features(&self) -> usize {
+                self.core.ensemble.n_features()
+            }
+
+            /// Number of trees in the ensemble.
+            #[inline]
+            pub fn num_trees(&self) -> usize {
+                self.core.ensemble.num_trees()
+            }
+
+            /// Normalized Mean Decrease in Impurity (MDI) feature importances summing to `1.0`
+            /// (or all `0.0` for stumps).
+            #[inline]
+            pub fn feature_importances(&self) -> &[f64] {
+                &self.core.feature_importances
+            }
+
+            /// Flat per-node impurities concatenated across all logical trees, aligned 1:1 with
+            /// each tree's BFS `FlatTree::nodes()`.
+            #[inline]
+            pub fn node_impurities(&self) -> &[f64] {
+                &self.core.node_impurities
+            }
+
+            /// Returns per-node impurities for logical tree `tree_idx`.
+            ///
+            /// # Errors
+            /// Returns [`ArborError::InvalidData`] if `tree_idx >= self.num_trees()`.
+            #[inline]
+            pub fn tree_node_impurities(&self, tree_idx: usize) -> Result<&[f64]> {
+                slice_tree_impurities(
+                    &self.core.node_impurities,
+                    &self.core.tree_node_offsets,
+                    tree_idx,
+                )
+            }
+
+            /// Returns compact CSR leaf membership when `leaf_membership == true`.
+            #[inline]
+            pub fn leaf_membership(&self) -> Option<&ForestLeafMembership> {
+                self.core.leaf_membership.as_ref()
+            }
+
+            /// Predicts a single `f32` row.
+            ///
+            /// # Errors
+            /// Propagates any shape or invalid-float error.
+            #[inline]
+            pub fn predict_row_f32(&self, row: &[f32]) -> Result<f64> {
+                self.core.ensemble.predict_row_f32(row)
+            }
+
+            /// Predicts a single `f64` row.
+            ///
+            /// # Errors
+            /// Propagates any shape or invalid-float error.
+            #[inline]
+            pub fn predict_row_f64(&self, row: &[f64]) -> Result<f64> {
+                self.core.ensemble.predict_row_f64(row)
+            }
+
+            /// Predicts all rows of `view`, allocating the output vector.
+            ///
+            /// # Errors
+            /// Propagates any shape, invalid-float, or pool error.
+            pub fn predict_block(&self, view: RowBlockView<'_>) -> Result<Vec<f64>> {
+                self.core.predict_block(view)
+            }
+
+            /// Zero-allocation parallel batch prediction into `out` (`len == view.n_rows()`).
+            ///
+            /// # Errors
+            /// Propagates any shape or invalid-float error.
+            pub fn predict_block_into(
+                &self,
+                view: RowBlockView<'_>,
+                out: &mut [f64],
+                pool: &ThreadPool,
+            ) -> Result<()> {
+                self.core
+                    .ensemble
+                    .predict_block_into(view, false, out, pool)
+            }
+
+            /// Pool-free sequential batch prediction over any [`RowBlockView`] into `out`.
+            ///
+            /// # Errors
+            /// Propagates any shape or invalid-float error.
+            pub fn predict_block_seq_into(
+                &self,
+                view: RowBlockView<'_>,
+                out: &mut [f64],
+            ) -> Result<()> {
+                self.core.ensemble.predict_block_seq_into(view, false, out)
+            }
+
+            /// Pool-free sequential batch prediction over a dense row-major `f32` matrix view.
+            ///
+            /// # Errors
+            /// Propagates any shape or invalid-float error.
+            pub fn predict_row_major_f32_seq_into(
+                &self,
+                view: RowMajorView<'_, f32>,
+                out: &mut [f64],
+            ) -> Result<()> {
+                self.core
+                    .ensemble
+                    .predict_row_major_f32_seq_into(view, false, out)
+            }
+
+            /// Pool-free sequential batch prediction over a dense row-major `f64` matrix view.
+            ///
+            /// # Errors
+            /// Propagates any shape or invalid-float error.
+            pub fn predict_row_major_f64_seq_into(
+                &self,
+                view: RowMajorView<'_, f64>,
+                out: &mut [f64],
+            ) -> Result<()> {
+                self.core
+                    .ensemble
+                    .predict_row_major_f64_seq_into(view, false, out)
+            }
+
+            /// Pool-free sequential batch prediction over a column-major `f32` matrix view.
+            ///
+            /// # Errors
+            /// Propagates any shape or invalid-float error.
+            pub fn predict_col_major_f32_seq_into(
+                &self,
+                view: ColMajorView<'_, f32>,
+                out: &mut [f64],
+            ) -> Result<()> {
+                self.core
+                    .ensemble
+                    .predict_col_major_f32_seq_into(view, false, out)
+            }
+
+            /// Pool-free sequential batch prediction over a column-major `f64` matrix view.
+            ///
+            /// # Errors
+            /// Propagates any shape or invalid-float error.
+            pub fn predict_col_major_f64_seq_into(
+                &self,
+                view: ColMajorView<'_, f64>,
+                out: &mut [f64],
+            ) -> Result<()> {
+                self.core
+                    .ensemble
+                    .predict_col_major_f64_seq_into(view, false, out)
+            }
+
+            /// Pool-free sequential batch prediction over a CSR `f32` matrix view.
+            ///
+            /// # Errors
+            /// Propagates any shape or invalid-float error.
+            pub fn predict_csr_f32_seq_into(
+                &self,
+                view: CsrView<'_, f32>,
+                out: &mut [f64],
+            ) -> Result<()> {
+                self.core
+                    .ensemble
+                    .predict_csr_f32_seq_into(view, false, out)
+            }
+
+            /// Pool-free sequential batch prediction over a CSR `f64` matrix view.
+            ///
+            /// # Errors
+            /// Propagates any shape or invalid-float error.
+            pub fn predict_csr_f64_seq_into(
+                &self,
+                view: CsrView<'_, f64>,
+                out: &mut [f64],
+            ) -> Result<()> {
+                self.core
+                    .ensemble
+                    .predict_csr_f64_seq_into(view, false, out)
+            }
+
+            /// Convenience wrapper predicting a dense row-major `f32` matrix view.
+            ///
+            /// # Errors
+            /// Propagates any shape, invalid-float, or pool error.
+            pub fn predict_row_major_f32(&self, view: RowMajorView<'_, f32>) -> Result<Vec<f64>> {
+                self.predict_block(RowBlockView::from(view))
+            }
+
+            /// Convenience wrapper predicting a dense row-major `f64` matrix view.
+            ///
+            /// # Errors
+            /// Propagates any shape, invalid-float, or pool error.
+            pub fn predict_row_major_f64(&self, view: RowMajorView<'_, f64>) -> Result<Vec<f64>> {
+                self.predict_block(RowBlockView::from(view))
+            }
+
+            /// Evaluates dense forest kernel weights $\alpha_i(x)$ for an `f32` row into `out`.
+            ///
+            /// # Errors
+            /// Returns [`ArborError::InvalidConfig`] if `leaf_membership == false`, or shape/float errors.
+            pub fn kernel_weights_row_f32_into(&self, row: &[f32], out: &mut [f64]) -> Result<()> {
+                eval_kernel_weights_row_into(
+                    &self.core.ensemble,
+                    1,
+                    self.core.leaf_membership.as_ref(),
+                    row,
+                    out,
+                    concat!($name, "::kernel_weights_row_f32_into"),
+                )
+            }
+
+            /// Evaluates dense forest kernel weights $\alpha_i(x)$ for an `f64` row into `out`.
+            ///
+            /// # Errors
+            /// Returns [`ArborError::InvalidConfig`] if `leaf_membership == false`, or shape/float errors.
+            pub fn kernel_weights_row_f64_into(&self, row: &[f64], out: &mut [f64]) -> Result<()> {
+                eval_kernel_weights_row_into(
+                    &self.core.ensemble,
+                    1,
+                    self.core.leaf_membership.as_ref(),
+                    row,
+                    out,
+                    concat!($name, "::kernel_weights_row_f64_into"),
+                )
+            }
+
+            /// Evaluates sparse CSR kernel weights for all query rows in `view`.
+            ///
+            /// # Errors
+            /// Returns [`ArborError::InvalidConfig`] if `leaf_membership == false`, or shape/float errors.
+            pub fn kernel_weights_block(
+                &self,
+                view: RowBlockView<'_>,
+            ) -> Result<SparseKernelWeights> {
+                self.core
+                    .kernel_weights_block(view, concat!($name, "::kernel_weights_block"))
+            }
+
+            /// Evaluates sparse CSR kernel weights for all query rows in `view` using `pool`.
+            ///
+            /// # Errors
+            /// Returns [`ArborError::InvalidConfig`] if `leaf_membership == false`, or shape/float errors.
+            pub fn kernel_weights_block_with_pool(
+                &self,
+                view: RowBlockView<'_>,
+                pool: &ThreadPool,
+            ) -> Result<SparseKernelWeights> {
+                eval_kernel_weights_block(
+                    &self.core.ensemble,
+                    1,
+                    self.core.leaf_membership.as_ref(),
+                    view,
+                    Some(pool),
+                    concat!($name, "::kernel_weights_block_with_pool"),
+                )
+            }
+
+            /// Pool-free sequential sparse CSR kernel weight evaluation over `view`.
+            ///
+            /// # Errors
+            /// Returns [`ArborError::InvalidConfig`] if `leaf_membership == false`, or shape/float errors.
+            pub fn kernel_weights_block_seq(
+                &self,
+                view: RowBlockView<'_>,
+            ) -> Result<SparseKernelWeights> {
+                eval_kernel_weights_block(
+                    &self.core.ensemble,
+                    1,
+                    self.core.leaf_membership.as_ref(),
+                    view,
+                    None,
+                    concat!($name, "::kernel_weights_block_seq"),
+                )
+            }
+        }
     };
-    ensemble.predict_block(view, false, &pool)
+}
+
+/// Macro generating the common fitted classifier methods delegating cleanly to `self.core`.
+macro_rules! impl_fitted_classifier_methods {
+    ($ty:ident, $name:literal) => {
+        impl $ty {
+            /// Returns the impurity criterion (`Gini`, `Entropy`, or `EntropyLn`).
+            #[inline]
+            pub fn criterion(&self) -> ClassificationCriterion {
+                self.core.criterion
+            }
+
+            /// Number of inferred classes `K >= 2`.
+            #[inline]
+            pub fn num_classes(&self) -> usize {
+                self.core.num_classes
+            }
+
+            /// Underlying [`TreeEnsemble`]: `num_outputs == 1` (class-1 probability) for binary `K == 2`,
+            /// `num_outputs == K` (class `0..K` probabilities) for multiclass `K >= 3`.
+            #[inline]
+            pub fn ensemble(&self) -> &TreeEnsemble {
+                &self.core.ensemble
+            }
+
+            /// Consumes `self`, returning the underlying [`TreeEnsemble`].
+            #[inline]
+            pub fn into_ensemble(self) -> TreeEnsemble {
+                self.core.ensemble
+            }
+
+            /// Returns the fitted [`BinMappers`] (`Some` for `Histogram`, `None` for `Exact`).
+            #[inline]
+            pub fn bin_mappers(&self) -> Option<&BinMappers> {
+                self.core.bin_mappers.as_ref()
+            }
+
+            /// Number of input features expected at inference.
+            #[inline]
+            pub fn n_features(&self) -> usize {
+                self.core.n_features()
+            }
+
+            /// Number of logical decision trees.
+            #[inline]
+            pub fn num_trees(&self) -> usize {
+                self.core.n_trees
+            }
+
+            /// Normalized MDI feature importances.
+            #[inline]
+            pub fn feature_importances(&self) -> &[f64] {
+                &self.core.feature_importances
+            }
+
+            /// Flat per-node impurities concatenated across all logical trees, aligned 1:1 with
+            /// each logical tree's BFS `FlatTree::nodes()`.
+            #[inline]
+            pub fn node_impurities(&self) -> &[f64] {
+                &self.core.node_impurities
+            }
+
+            /// Returns per-node impurities for logical tree `tree_idx`.
+            ///
+            /// # Errors
+            /// Returns [`ArborError::InvalidData`] if `tree_idx >= self.num_trees()`.
+            #[inline]
+            pub fn tree_node_impurities(&self, tree_idx: usize) -> Result<&[f64]> {
+                slice_tree_impurities(
+                    &self.core.node_impurities,
+                    &self.core.tree_node_offsets,
+                    tree_idx,
+                )
+            }
+
+            /// Returns compact CSR leaf membership when `leaf_membership == true`.
+            #[inline]
+            pub fn leaf_membership(&self) -> Option<&ForestLeafMembership> {
+                self.core.leaf_membership.as_ref()
+            }
+
+            /// Writes `num_classes` class probabilities summing to `1.0` for an `f32` row.
+            ///
+            /// # Errors
+            /// Propagates any shape or invalid-float error.
+            pub fn predict_proba_row_f32_into(&self, row: &[f32], out: &mut [f64]) -> Result<()> {
+                self.core.predict_proba_row_generic_into(
+                    row,
+                    out,
+                    concat!($name, "::predict_proba_row_f32_into"),
+                )
+            }
+
+            /// Writes `num_classes` class probabilities summing to `1.0` for an `f64` row.
+            ///
+            /// # Errors
+            /// Propagates any shape or invalid-float error.
+            pub fn predict_proba_row_f64_into(&self, row: &[f64], out: &mut [f64]) -> Result<()> {
+                self.core.predict_proba_row_generic_into(
+                    row,
+                    out,
+                    concat!($name, "::predict_proba_row_f64_into"),
+                )
+            }
+
+            /// Zero-allocation parallel single-traversal batch probability inference (`0`-ULP
+            /// identical to `self.ensemble()`).
+            ///
+            /// # Errors
+            /// Propagates any shape or invalid-float error.
+            pub fn predict_proba_block_into(
+                &self,
+                view: RowBlockView<'_>,
+                out: &mut [f64],
+                pool: &ThreadPool,
+            ) -> Result<()> {
+                self.core.predict_proba_block_into(view, out, pool)
+            }
+
+            /// Pool-free sequential single-traversal batch probability inference over any
+            /// [`RowBlockView`] into `out`.
+            ///
+            /// # Errors
+            /// Propagates any shape or invalid-float error.
+            pub fn predict_proba_block_seq_into(
+                &self,
+                view: RowBlockView<'_>,
+                out: &mut [f64],
+            ) -> Result<()> {
+                self.core.predict_proba_block_seq_into(view, out)
+            }
+
+            /// Pool-free sequential batch probability inference over a row-major `f32` matrix view.
+            ///
+            /// # Errors
+            /// Propagates any shape or invalid-float error.
+            pub fn predict_proba_row_major_f32_seq_into(
+                &self,
+                view: RowMajorView<'_, f32>,
+                out: &mut [f64],
+            ) -> Result<()> {
+                self.core
+                    .predict_proba_block_seq_into(RowBlockView::from(view), out)
+            }
+
+            /// Pool-free sequential batch probability inference over a row-major `f64` matrix view.
+            ///
+            /// # Errors
+            /// Propagates any shape or invalid-float error.
+            pub fn predict_proba_row_major_f64_seq_into(
+                &self,
+                view: RowMajorView<'_, f64>,
+                out: &mut [f64],
+            ) -> Result<()> {
+                self.core
+                    .predict_proba_block_seq_into(RowBlockView::from(view), out)
+            }
+
+            /// Pool-free sequential batch probability inference over a column-major `f32` matrix view.
+            ///
+            /// # Errors
+            /// Propagates any shape or invalid-float error.
+            pub fn predict_proba_col_major_f32_seq_into(
+                &self,
+                view: ColMajorView<'_, f32>,
+                out: &mut [f64],
+            ) -> Result<()> {
+                self.core
+                    .predict_proba_block_seq_into(RowBlockView::from(view), out)
+            }
+
+            /// Pool-free sequential batch probability inference over a column-major `f64` matrix view.
+            ///
+            /// # Errors
+            /// Propagates any shape or invalid-float error.
+            pub fn predict_proba_col_major_f64_seq_into(
+                &self,
+                view: ColMajorView<'_, f64>,
+                out: &mut [f64],
+            ) -> Result<()> {
+                self.core
+                    .predict_proba_block_seq_into(RowBlockView::from(view), out)
+            }
+
+            /// Pool-free sequential batch probability inference over a CSR `f32` matrix view.
+            ///
+            /// # Errors
+            /// Propagates any shape or invalid-float error.
+            pub fn predict_proba_csr_f32_seq_into(
+                &self,
+                view: CsrView<'_, f32>,
+                out: &mut [f64],
+            ) -> Result<()> {
+                self.core
+                    .predict_proba_block_seq_into(RowBlockView::from(view), out)
+            }
+
+            /// Pool-free sequential batch probability inference over a CSR `f64` matrix view.
+            ///
+            /// # Errors
+            /// Propagates any shape or invalid-float error.
+            pub fn predict_proba_csr_f64_seq_into(
+                &self,
+                view: CsrView<'_, f64>,
+                out: &mut [f64],
+            ) -> Result<()> {
+                self.core
+                    .predict_proba_block_seq_into(RowBlockView::from(view), out)
+            }
+
+            /// Predicts row-major `[view.n_rows(), num_classes]` class probabilities.
+            ///
+            /// # Errors
+            /// Propagates any shape, invalid-float, or pool error.
+            pub fn predict_proba_block(&self, view: RowBlockView<'_>) -> Result<Vec<f64>> {
+                self.core.predict_proba_block(view)
+            }
+
+            /// Predicts row-major `[view.n_rows(), num_classes]` class probabilities for an `f32` matrix.
+            ///
+            /// # Errors
+            /// Propagates any shape, invalid-float, or pool error.
+            pub fn predict_proba_row_major_f32(
+                &self,
+                view: RowMajorView<'_, f32>,
+            ) -> Result<Vec<f64>> {
+                self.core.predict_proba_block(RowBlockView::from(view))
+            }
+
+            /// Predicts row-major `[view.n_rows(), num_classes]` class probabilities for an `f64` matrix.
+            ///
+            /// # Errors
+            /// Propagates any shape, invalid-float, or pool error.
+            pub fn predict_proba_row_major_f64(
+                &self,
+                view: RowMajorView<'_, f64>,
+            ) -> Result<Vec<f64>> {
+                self.core.predict_proba_block(RowBlockView::from(view))
+            }
+
+            /// Predicts the argmax class label (`0..num_classes`) for a single `f32` row.
+            ///
+            /// # Errors
+            /// Propagates any shape or invalid-float error.
+            pub fn predict_class_row_f32(&self, row: &[f32]) -> Result<u32> {
+                self.core.predict_class_row_f32(row)
+            }
+
+            /// Predicts the argmax class label (`0..num_classes`) for a single `f64` row.
+            ///
+            /// # Errors
+            /// Propagates any shape or invalid-float error.
+            pub fn predict_class_row_f64(&self, row: &[f64]) -> Result<u32> {
+                self.core.predict_class_row_f64(row)
+            }
+
+            /// Predicts argmax class labels for every row in `view`.
+            ///
+            /// # Errors
+            /// Propagates any shape, invalid-float, or pool error.
+            pub fn predict_class_block(&self, view: RowBlockView<'_>) -> Result<Vec<u32>> {
+                self.core.predict_class_block(view)
+            }
+
+            /// Predicts argmax class labels for a row-major `f32` matrix.
+            ///
+            /// # Errors
+            /// Propagates any shape, invalid-float, or pool error.
+            pub fn predict_class_row_major_f32(
+                &self,
+                view: RowMajorView<'_, f32>,
+            ) -> Result<Vec<u32>> {
+                self.core.predict_class_block(RowBlockView::from(view))
+            }
+
+            /// Predicts argmax class labels for a row-major `f64` matrix.
+            ///
+            /// # Errors
+            /// Propagates any shape, invalid-float, or pool error.
+            pub fn predict_class_row_major_f64(
+                &self,
+                view: RowMajorView<'_, f64>,
+            ) -> Result<Vec<u32>> {
+                self.core.predict_class_block(RowBlockView::from(view))
+            }
+
+            /// Evaluates dense forest kernel weights $\alpha_i(x)$ for an `f32` row into `out`.
+            ///
+            /// # Errors
+            /// Returns [`ArborError::InvalidConfig`] if `leaf_membership == false`, or shape/float errors.
+            pub fn kernel_weights_row_f32_into(&self, row: &[f32], out: &mut [f64]) -> Result<()> {
+                eval_kernel_weights_row_into(
+                    &self.core.ensemble,
+                    self.core.trees_stride(),
+                    self.core.leaf_membership.as_ref(),
+                    row,
+                    out,
+                    concat!($name, "::kernel_weights_row_f32_into"),
+                )
+            }
+
+            /// Evaluates dense forest kernel weights $\alpha_i(x)$ for an `f64` row into `out`.
+            ///
+            /// # Errors
+            /// Returns [`ArborError::InvalidConfig`] if `leaf_membership == false`, or shape/float errors.
+            pub fn kernel_weights_row_f64_into(&self, row: &[f64], out: &mut [f64]) -> Result<()> {
+                eval_kernel_weights_row_into(
+                    &self.core.ensemble,
+                    self.core.trees_stride(),
+                    self.core.leaf_membership.as_ref(),
+                    row,
+                    out,
+                    concat!($name, "::kernel_weights_row_f64_into"),
+                )
+            }
+
+            /// Evaluates sparse CSR kernel weights for all query rows in `view`.
+            ///
+            /// # Errors
+            /// Returns [`ArborError::InvalidConfig`] if `leaf_membership == false`, or shape/float errors.
+            pub fn kernel_weights_block(
+                &self,
+                view: RowBlockView<'_>,
+            ) -> Result<SparseKernelWeights> {
+                self.core
+                    .kernel_weights_block(view, concat!($name, "::kernel_weights_block"))
+            }
+
+            /// Evaluates sparse CSR kernel weights for all query rows in `view` using `pool`.
+            ///
+            /// # Errors
+            /// Returns [`ArborError::InvalidConfig`] if `leaf_membership == false`, or shape/float errors.
+            pub fn kernel_weights_block_with_pool(
+                &self,
+                view: RowBlockView<'_>,
+                pool: &ThreadPool,
+            ) -> Result<SparseKernelWeights> {
+                eval_kernel_weights_block(
+                    &self.core.ensemble,
+                    self.core.trees_stride(),
+                    self.core.leaf_membership.as_ref(),
+                    view,
+                    Some(pool),
+                    concat!($name, "::kernel_weights_block_with_pool"),
+                )
+            }
+
+            /// Pool-free sequential sparse CSR kernel weight evaluation over `view`.
+            ///
+            /// # Errors
+            /// Returns [`ArborError::InvalidConfig`] if `leaf_membership == false`, or shape/float errors.
+            pub fn kernel_weights_block_seq(
+                &self,
+                view: RowBlockView<'_>,
+            ) -> Result<SparseKernelWeights> {
+                eval_kernel_weights_block(
+                    &self.core.ensemble,
+                    self.core.trees_stride(),
+                    self.core.leaf_membership.as_ref(),
+                    view,
+                    None,
+                    concat!($name, "::kernel_weights_block_seq"),
+                )
+            }
+        }
+    };
+}
+
+/// Macro generating the symmetric `f32`/`f64`/`FloatSlice` and `*_with_pool` training entrypoints
+/// on all 6 supervised trainers.
+macro_rules! impl_supervised_trainer_entrypoints {
+    ($trainer:ident, $fitted:ident) => {
+        impl $trainer {
+            /// Fits from `view` with `f32` targets using the trainer's configured thread pool.
+            ///
+            /// # Errors
+            /// Returns [`ArborError`] on invalid data, targets, weights, or configuration.
+            pub fn fit_block(
+                &self,
+                view: RowBlockView<'_>,
+                targets: &[f32],
+                options: ForestFitOptions<'_>,
+            ) -> Result<$fitted> {
+                let pool = ThreadPool::from_config(&self.config.parallelism)?;
+                self.fit_block_with_pool(view, targets, options, &pool)
+            }
+
+            /// Fits from `view` with `f32` targets using an existing [`ThreadPool`].
+            ///
+            /// # Errors
+            /// Returns [`ArborError`] on invalid data, targets, weights, or configuration.
+            pub fn fit_block_with_pool(
+                &self,
+                view: RowBlockView<'_>,
+                targets: &[f32],
+                options: ForestFitOptions<'_>,
+                pool: &ThreadPool,
+            ) -> Result<$fitted> {
+                self.fit_block_targets_with_pool(
+                    view,
+                    TargetSlice::from_f32(targets),
+                    options,
+                    pool,
+                )
+            }
+
+            /// Fits from `view` with native `f64` targets using the trainer's configured thread pool.
+            ///
+            /// # Errors
+            /// Returns [`ArborError`] on invalid data, targets, weights, or configuration.
+            pub fn fit_block_f64(
+                &self,
+                view: RowBlockView<'_>,
+                targets: &[f64],
+                options: ForestFitOptions<'_>,
+            ) -> Result<$fitted> {
+                let pool = ThreadPool::from_config(&self.config.parallelism)?;
+                self.fit_block_f64_with_pool(view, targets, options, &pool)
+            }
+
+            /// Fits from `view` with native `f64` targets using an existing [`ThreadPool`].
+            ///
+            /// # Errors
+            /// Returns [`ArborError`] on invalid data, targets, weights, or configuration.
+            pub fn fit_block_f64_with_pool(
+                &self,
+                view: RowBlockView<'_>,
+                targets: &[f64],
+                options: ForestFitOptions<'_>,
+                pool: &ThreadPool,
+            ) -> Result<$fitted> {
+                self.fit_block_targets_with_pool(
+                    view,
+                    TargetSlice::from_f64(targets),
+                    options,
+                    pool,
+                )
+            }
+
+            /// Fits from a dense row-major `f32` matrix view with `f32` targets.
+            ///
+            /// # Errors
+            /// Propagates any error from [`Self::fit_block`].
+            pub fn fit_row_major_f32(
+                &self,
+                view: RowMajorView<'_, f32>,
+                targets: &[f32],
+            ) -> Result<$fitted> {
+                self.fit_block(RowBlockView::from(view), targets, ForestFitOptions::new())
+            }
+
+            /// Fits from a dense row-major `f64` matrix view with native `f64` targets.
+            ///
+            /// # Errors
+            /// Propagates any error from [`Self::fit_block_f64`].
+            pub fn fit_row_major_f64(
+                &self,
+                view: RowMajorView<'_, f64>,
+                targets: &[f64],
+            ) -> Result<$fitted> {
+                self.fit_block_f64(RowBlockView::from(view), targets, ForestFitOptions::new())
+            }
+
+            /// Fits directly from a pre-quantized [`QuantizedDataset`] with `f32` targets and
+            /// optional `f32` sample weights.
+            ///
+            /// # Errors
+            /// Returns [`ArborError::InvalidConfig`] if `split_strategy == SplitStrategy::Exact`,
+            /// or any data/validation error.
+            pub fn fit_quantized(
+                &self,
+                dataset: &QuantizedDataset,
+                mappers: &BinMappers,
+                targets: &[f32],
+                sample_weight: Option<&[f32]>,
+            ) -> Result<$fitted> {
+                let pool = ThreadPool::from_config(&self.config.parallelism)?;
+                self.fit_quantized_with_pool(dataset, mappers, targets, sample_weight, &pool)
+            }
+
+            /// Fits directly from a pre-quantized [`QuantizedDataset`] with `f32` targets using an
+            /// existing [`ThreadPool`].
+            ///
+            /// # Errors
+            /// Returns [`ArborError::InvalidConfig`] if `split_strategy == SplitStrategy::Exact`,
+            /// or any data/validation error.
+            pub fn fit_quantized_with_pool(
+                &self,
+                dataset: &QuantizedDataset,
+                mappers: &BinMappers,
+                targets: &[f32],
+                sample_weight: Option<&[f32]>,
+                pool: &ThreadPool,
+            ) -> Result<$fitted> {
+                self.fit_quantized_targets_with_pool(
+                    dataset,
+                    mappers,
+                    TargetSlice::from_f32(targets),
+                    sample_weight.map(WeightSlice::from_f32),
+                    pool,
+                )
+            }
+
+            /// Fits directly from a pre-quantized [`QuantizedDataset`] with native `f64` targets
+            /// and optional `f64` sample weights.
+            ///
+            /// # Errors
+            /// Returns [`ArborError::InvalidConfig`] if `split_strategy == SplitStrategy::Exact`,
+            /// or any data/validation error.
+            pub fn fit_quantized_f64(
+                &self,
+                dataset: &QuantizedDataset,
+                mappers: &BinMappers,
+                targets: &[f64],
+                sample_weight: Option<&[f64]>,
+            ) -> Result<$fitted> {
+                let pool = ThreadPool::from_config(&self.config.parallelism)?;
+                self.fit_quantized_f64_with_pool(dataset, mappers, targets, sample_weight, &pool)
+            }
+
+            /// Fits directly from a pre-quantized [`QuantizedDataset`] with native `f64` targets
+            /// using an existing [`ThreadPool`].
+            ///
+            /// # Errors
+            /// Returns [`ArborError::InvalidConfig`] if `split_strategy == SplitStrategy::Exact`,
+            /// or any data/validation error.
+            pub fn fit_quantized_f64_with_pool(
+                &self,
+                dataset: &QuantizedDataset,
+                mappers: &BinMappers,
+                targets: &[f64],
+                sample_weight: Option<&[f64]>,
+                pool: &ThreadPool,
+            ) -> Result<$fitted> {
+                self.fit_quantized_targets_with_pool(
+                    dataset,
+                    mappers,
+                    TargetSlice::from_f64(targets),
+                    sample_weight.map(WeightSlice::from_f64),
+                    pool,
+                )
+            }
+        }
+    };
 }
 
 // ============================================================================
@@ -623,6 +1571,9 @@ pub struct CartRegressor {
 
 impl CartRegressor {
     /// Constructs a validated [`CartRegressor`].
+    ///
+    /// # Errors
+    /// Returns [`ArborError::InvalidConfig`] if `config.validate()` fails.
     pub fn new(config: CartConfig) -> Result<Self> {
         config.validate()?;
         Ok(Self { config })
@@ -634,54 +1585,8 @@ impl CartRegressor {
         &self.config
     }
 
-    /// Quantizes `view` and fits a single CART regression tree.
-    pub fn fit_block(
-        &self,
-        view: RowBlockView<'_>,
-        targets: &[f32],
-        options: ForestFitOptions<'_>,
-    ) -> Result<FittedCartRegressor> {
-        let pool = ThreadPool::from_config(&self.config.parallelism)?;
-        let (dataset, mappers) = quantize_for_fit(
-            view,
-            options,
-            &self.config.binning,
-            &self.config.determinism,
-            &pool,
-        )?;
-        self.fit_quantized_with_pool(&dataset, &mappers, targets, options.sample_weight, &pool)
-    }
-
-    /// Fits a CART regression tree from a dense row-major `f32` matrix view.
-    pub fn fit_row_major_f32(
-        &self,
-        view: RowMajorView<'_, f32>,
-        targets: &[f32],
-    ) -> Result<FittedCartRegressor> {
-        self.fit_block(RowBlockView::from(view), targets, ForestFitOptions::new())
-    }
-
-    /// Fits a CART regression tree directly from a pre-quantized [`QuantizedDataset`].
-    pub fn fit_quantized(
-        &self,
-        dataset: &QuantizedDataset,
-        mappers: &BinMappers,
-        targets: &[f32],
-        sample_weight: Option<&[f32]>,
-    ) -> Result<FittedCartRegressor> {
-        let pool = ThreadPool::from_config(&self.config.parallelism)?;
-        self.fit_quantized_with_pool(dataset, mappers, targets, sample_weight, &pool)
-    }
-
-    fn fit_quantized_with_pool(
-        &self,
-        dataset: &QuantizedDataset,
-        mappers: &BinMappers,
-        targets: &[f32],
-        sample_weight: Option<&[f32]>,
-        pool: &ThreadPool,
-    ) -> Result<FittedCartRegressor> {
-        let spec = ForestTrainSpec {
+    fn train_spec(&self) -> ForestTrainSpec {
+        ForestTrainSpec {
             n_trees: 1,
             max_depth: self.config.max_depth.unwrap_or(MAX_FOREST_DEPTH),
             min_samples_split: self.config.min_samples_split,
@@ -691,34 +1596,104 @@ impl CartRegressor {
             bootstrap: false,
             max_samples: None,
             oob_score: false,
-            strategy: SplitStrategy::Best,
+            cut_selection: CutSelection::Best,
+            grad_hess_precision: self.config.grad_hess_precision,
+            honesty: self.config.honesty,
+            leaf_membership: self.config.leaf_membership,
+            soft_binary_targets: false,
+            zero_gain_balanced_tiebreak: self.config.zero_gain_balanced_tiebreak,
             determinism: self.config.determinism,
-        };
+        }
+    }
+
+    /// Fits a CART regression tree from `view` and a borrowed [`TargetSlice`] using `pool`.
+    ///
+    /// # Errors
+    /// Returns [`ArborError`] on invalid data, targets, weights, or configuration.
+    pub fn fit_block_targets_with_pool(
+        &self,
+        view: RowBlockView<'_>,
+        targets: TargetSlice<'_>,
+        options: ForestFitOptions<'_>,
+        pool: &ThreadPool,
+    ) -> Result<FittedCartRegressor> {
+        match self.config.split_strategy {
+            SplitStrategy::Histogram => {
+                let (dataset, mappers) = quantize_for_fit(
+                    view,
+                    options,
+                    &self.config.binning,
+                    &self.config.determinism,
+                    pool,
+                )?;
+                self.fit_quantized_targets_with_pool(
+                    &dataset,
+                    &mappers,
+                    targets,
+                    options.sample_weight,
+                    pool,
+                )
+            }
+            SplitStrategy::Exact => {
+                let out = fit_forest_exact(
+                    view,
+                    options.feature_kinds,
+                    targets,
+                    options.sample_weight,
+                    ForestTaskInit::Regression,
+                    self.train_spec(),
+                    pool,
+                )?;
+                Ok(FittedCartRegressor {
+                    config: self.config,
+                    core: FittedRegressorCore::from_output(None, self.config.parallelism, out),
+                })
+            }
+        }
+    }
+
+    /// Fits a CART regression tree from a pre-quantized [`QuantizedDataset`] and [`TargetSlice`]
+    /// using `pool`.
+    ///
+    /// # Errors
+    /// Returns [`ArborError::InvalidConfig`] if `split_strategy == SplitStrategy::Exact`, or any
+    /// data/validation error.
+    pub fn fit_quantized_targets_with_pool(
+        &self,
+        dataset: &QuantizedDataset,
+        mappers: &BinMappers,
+        targets: TargetSlice<'_>,
+        sample_weight: Option<WeightSlice<'_>>,
+        pool: &ThreadPool,
+    ) -> Result<FittedCartRegressor> {
+        reject_quantized_for_exact(self.config.split_strategy)?;
         let out = fit_forest_quantized(
             dataset,
             mappers,
             targets,
             sample_weight,
             ForestTaskInit::Regression,
-            spec,
+            self.train_spec(),
             pool,
         )?;
         Ok(FittedCartRegressor {
             config: self.config,
-            ensemble: out.ensemble,
-            bin_mappers: mappers.clone(),
-            feature_importances: out.feature_importances,
+            core: FittedRegressorCore::from_output(
+                Some(mappers.clone()),
+                self.config.parallelism,
+                out,
+            ),
         })
     }
 }
+
+impl_supervised_trainer_entrypoints!(CartRegressor, FittedCartRegressor);
 
 /// Fitted standalone CART regression model.
 #[derive(Clone, Debug)]
 pub struct FittedCartRegressor {
     config: CartConfig,
-    ensemble: TreeEnsemble,
-    bin_mappers: BinMappers,
-    feature_importances: Vec<f64>,
+    core: FittedRegressorCore,
 }
 
 impl FittedCartRegressor {
@@ -727,73 +1702,12 @@ impl FittedCartRegressor {
     pub fn config(&self) -> &CartConfig {
         &self.config
     }
-
-    /// Returns the underlying 1-tree [`TreeEnsemble`] (`PostTransform::Identity`).
-    #[inline]
-    pub fn ensemble(&self) -> &TreeEnsemble {
-        &self.ensemble
-    }
-
-    /// Returns the fitted [`BinMappers`] used during quantization.
-    #[inline]
-    pub fn bin_mappers(&self) -> &BinMappers {
-        &self.bin_mappers
-    }
-
-    /// Number of input features expected at inference.
-    #[inline]
-    pub fn n_features(&self) -> usize {
-        self.ensemble.n_features()
-    }
-
-    /// Number of fitted trees (always `1`).
-    #[inline]
-    pub fn num_trees(&self) -> usize {
-        self.ensemble.num_trees()
-    }
-
-    /// Normalized Mean Decrease in Impurity (MDI) feature importances summing to `1.0`
-    /// (or all `0.0` for a stump).
-    #[inline]
-    pub fn feature_importances(&self) -> &[f64] {
-        &self.feature_importances
-    }
-
-    /// Predicts a single `f32` row.
-    #[inline]
-    pub fn predict_row_f32(&self, row: &[f32]) -> Result<f64> {
-        self.ensemble.predict_row_f32(row)
-    }
-
-    /// Predicts a single `f64` row.
-    #[inline]
-    pub fn predict_row_f64(&self, row: &[f64]) -> Result<f64> {
-        self.ensemble.predict_row_f64(row)
-    }
-
-    /// Predicts all rows of `view`, allocating the output vector.
-    pub fn predict_block(&self, view: RowBlockView<'_>) -> Result<Vec<f64>> {
-        predict_reg_block_alloc(&self.ensemble, &self.config.parallelism, view)
-    }
-
-    /// Zero-allocation parallel batch prediction into `out` (`len == view.n_rows()`).
-    pub fn predict_block_into(
-        &self,
-        view: RowBlockView<'_>,
-        out: &mut [f64],
-        pool: &ThreadPool,
-    ) -> Result<()> {
-        self.ensemble.predict_block_into(view, false, out, pool)
-    }
-
-    /// Convenience wrapper predicting a dense row-major `f32` matrix view.
-    pub fn predict_row_major_f32(&self, view: RowMajorView<'_, f32>) -> Result<Vec<f64>> {
-        self.predict_block(RowBlockView::from(view))
-    }
 }
 
-/// Standalone CART classifier supporting binary ($K = 2$) and multiclass ($K \ge 3$) Gini or
-/// base-2 Shannon Entropy splitting.
+impl_fitted_regressor_methods!(FittedCartRegressor, "FittedCartRegressor");
+
+/// Standalone CART classifier supporting binary ($K = 2$) and multiclass ($K \ge 3$) Gini,
+/// base-2 Shannon Entropy, and natural-log Entropy splitting.
 #[derive(Clone, Debug)]
 pub struct CartClassifier {
     config: CartConfig,
@@ -802,6 +1716,9 @@ pub struct CartClassifier {
 
 impl CartClassifier {
     /// Constructs a validated [`CartClassifier`].
+    ///
+    /// # Errors
+    /// Returns [`ArborError::InvalidConfig`] if `config.validate()` fails.
     pub fn new(config: CartConfig, criterion: ClassificationCriterion) -> Result<Self> {
         config.validate()?;
         Ok(Self { config, criterion })
@@ -813,60 +1730,14 @@ impl CartClassifier {
         &self.config
     }
 
-    /// Returns the impurity criterion (`Gini` or `Entropy`).
+    /// Returns the impurity criterion (`Gini`, `Entropy`, or `EntropyLn`).
     #[inline]
     pub fn criterion(&self) -> ClassificationCriterion {
         self.criterion
     }
 
-    /// Quantizes `view` and fits a single CART classification tree.
-    pub fn fit_block(
-        &self,
-        view: RowBlockView<'_>,
-        targets: &[f32],
-        options: ForestFitOptions<'_>,
-    ) -> Result<FittedCartClassifier> {
-        let pool = ThreadPool::from_config(&self.config.parallelism)?;
-        let (dataset, mappers) = quantize_for_fit(
-            view,
-            options,
-            &self.config.binning,
-            &self.config.determinism,
-            &pool,
-        )?;
-        self.fit_quantized_with_pool(&dataset, &mappers, targets, options.sample_weight, &pool)
-    }
-
-    /// Fits a CART classification tree from a dense row-major `f32` matrix view.
-    pub fn fit_row_major_f32(
-        &self,
-        view: RowMajorView<'_, f32>,
-        targets: &[f32],
-    ) -> Result<FittedCartClassifier> {
-        self.fit_block(RowBlockView::from(view), targets, ForestFitOptions::new())
-    }
-
-    /// Fits a CART classification tree directly from a pre-quantized [`QuantizedDataset`].
-    pub fn fit_quantized(
-        &self,
-        dataset: &QuantizedDataset,
-        mappers: &BinMappers,
-        targets: &[f32],
-        sample_weight: Option<&[f32]>,
-    ) -> Result<FittedCartClassifier> {
-        let pool = ThreadPool::from_config(&self.config.parallelism)?;
-        self.fit_quantized_with_pool(dataset, mappers, targets, sample_weight, &pool)
-    }
-
-    fn fit_quantized_with_pool(
-        &self,
-        dataset: &QuantizedDataset,
-        mappers: &BinMappers,
-        targets: &[f32],
-        sample_weight: Option<&[f32]>,
-        pool: &ThreadPool,
-    ) -> Result<FittedCartClassifier> {
-        let spec = ForestTrainSpec {
+    fn train_spec(&self) -> ForestTrainSpec {
+        ForestTrainSpec {
             n_trees: 1,
             max_depth: self.config.max_depth.unwrap_or(MAX_FOREST_DEPTH),
             min_samples_split: self.config.min_samples_split,
@@ -876,16 +1747,90 @@ impl CartClassifier {
             bootstrap: false,
             max_samples: None,
             oob_score: false,
-            strategy: SplitStrategy::Best,
+            cut_selection: CutSelection::Best,
+            grad_hess_precision: self.config.grad_hess_precision,
+            honesty: self.config.honesty,
+            leaf_membership: self.config.leaf_membership,
+            soft_binary_targets: self.config.soft_binary_targets,
+            zero_gain_balanced_tiebreak: self.config.zero_gain_balanced_tiebreak,
             determinism: self.config.determinism,
-        };
+        }
+    }
+
+    /// Fits a CART classification tree from `view` and a borrowed [`TargetSlice`] using `pool`.
+    ///
+    /// # Errors
+    /// Returns [`ArborError`] on invalid data, targets, weights, or configuration.
+    pub fn fit_block_targets_with_pool(
+        &self,
+        view: RowBlockView<'_>,
+        targets: TargetSlice<'_>,
+        options: ForestFitOptions<'_>,
+        pool: &ThreadPool,
+    ) -> Result<FittedCartClassifier> {
+        match self.config.split_strategy {
+            SplitStrategy::Histogram => {
+                let (dataset, mappers) = quantize_for_fit(
+                    view,
+                    options,
+                    &self.config.binning,
+                    &self.config.determinism,
+                    pool,
+                )?;
+                self.fit_quantized_targets_with_pool(
+                    &dataset,
+                    &mappers,
+                    targets,
+                    options.sample_weight,
+                    pool,
+                )
+            }
+            SplitStrategy::Exact => {
+                let out = fit_forest_exact(
+                    view,
+                    options.feature_kinds,
+                    targets,
+                    options.sample_weight,
+                    ForestTaskInit::Classification(self.criterion),
+                    self.train_spec(),
+                    pool,
+                )?;
+                Ok(FittedCartClassifier {
+                    config: self.config,
+                    core: FittedClassifierCore::from_output(
+                        self.criterion,
+                        1,
+                        None,
+                        self.config.parallelism,
+                        out,
+                    ),
+                })
+            }
+        }
+    }
+
+    /// Fits a CART classification tree from a pre-quantized [`QuantizedDataset`] and
+    /// [`TargetSlice`] using `pool`.
+    ///
+    /// # Errors
+    /// Returns [`ArborError::InvalidConfig`] if `split_strategy == SplitStrategy::Exact`, or any
+    /// data/validation error.
+    pub fn fit_quantized_targets_with_pool(
+        &self,
+        dataset: &QuantizedDataset,
+        mappers: &BinMappers,
+        targets: TargetSlice<'_>,
+        sample_weight: Option<WeightSlice<'_>>,
+        pool: &ThreadPool,
+    ) -> Result<FittedCartClassifier> {
+        reject_quantized_for_exact(self.config.split_strategy)?;
         let out = fit_forest_quantized(
             dataset,
             mappers,
             targets,
             sample_weight,
             ForestTaskInit::Classification(self.criterion),
-            spec,
+            self.train_spec(),
             pool,
         )?;
         Ok(FittedCartClassifier {
@@ -893,13 +1838,15 @@ impl CartClassifier {
             core: FittedClassifierCore::from_output(
                 self.criterion,
                 1,
-                mappers.clone(),
+                Some(mappers.clone()),
                 self.config.parallelism,
                 out,
             ),
         })
     }
 }
+
+impl_supervised_trainer_entrypoints!(CartClassifier, FittedCartClassifier);
 
 /// Fitted standalone CART classification model.
 #[derive(Clone, Debug)]
@@ -914,109 +1861,9 @@ impl FittedCartClassifier {
     pub fn config(&self) -> &CartConfig {
         &self.config
     }
-
-    /// Returns the impurity criterion (`Gini` or `Entropy`).
-    #[inline]
-    pub fn criterion(&self) -> ClassificationCriterion {
-        self.core.criterion
-    }
-
-    /// Number of inferred classes `K >= 2`.
-    #[inline]
-    pub fn num_classes(&self) -> usize {
-        self.core.num_classes
-    }
-
-    /// Underlying [`TreeEnsemble`]: `num_outputs == 1` (class-1 probability) for binary `K == 2`,
-    /// `num_outputs == K` (class `0..K` probabilities) for multiclass `K >= 3`.
-    #[inline]
-    pub fn ensemble(&self) -> &TreeEnsemble {
-        &self.core.ensemble
-    }
-
-    /// Returns the fitted [`BinMappers`].
-    #[inline]
-    pub fn bin_mappers(&self) -> &BinMappers {
-        &self.core.bin_mappers
-    }
-
-    /// Number of input features expected at inference.
-    #[inline]
-    pub fn n_features(&self) -> usize {
-        self.core.n_features()
-    }
-
-    /// Number of logical decision trees (always `1`).
-    #[inline]
-    pub fn num_trees(&self) -> usize {
-        self.core.n_trees
-    }
-
-    /// Normalized MDI feature importances.
-    #[inline]
-    pub fn feature_importances(&self) -> &[f64] {
-        &self.core.feature_importances
-    }
-
-    /// Writes `num_classes` class probabilities summing to `1.0` for an `f32` row.
-    pub fn predict_proba_row_f32_into(&self, row: &[f32], out: &mut [f64]) -> Result<()> {
-        self.core.predict_proba_row_generic_into(
-            row,
-            out,
-            "FittedCartClassifier::predict_proba_row_f32_into",
-        )
-    }
-
-    /// Writes `num_classes` class probabilities summing to `1.0` for an `f64` row.
-    pub fn predict_proba_row_f64_into(&self, row: &[f64], out: &mut [f64]) -> Result<()> {
-        self.core.predict_proba_row_generic_into(
-            row,
-            out,
-            "FittedCartClassifier::predict_proba_row_f64_into",
-        )
-    }
-
-    /// Zero-allocation parallel single-traversal batch probability inference (`0`-ULP identical to
-    /// `self.ensemble()`).
-    pub fn predict_proba_block_into(
-        &self,
-        view: RowBlockView<'_>,
-        out: &mut [f64],
-        pool: &ThreadPool,
-    ) -> Result<()> {
-        self.core.predict_proba_block_into(view, out, pool)
-    }
-
-    /// Predicts row-major `[view.n_rows(), num_classes]` class probabilities.
-    pub fn predict_proba_block(&self, view: RowBlockView<'_>) -> Result<Vec<f64>> {
-        self.core.predict_proba_block(view)
-    }
-
-    /// Predicts row-major `[view.n_rows(), num_classes]` class probabilities for an `f32` matrix.
-    pub fn predict_proba_row_major_f32(&self, view: RowMajorView<'_, f32>) -> Result<Vec<f64>> {
-        self.core.predict_proba_block(RowBlockView::from(view))
-    }
-
-    /// Predicts the argmax class label (`0..num_classes`) for a single `f32` row.
-    pub fn predict_class_row_f32(&self, row: &[f32]) -> Result<u32> {
-        self.core.predict_class_row_f32(row)
-    }
-
-    /// Predicts the argmax class label (`0..num_classes`) for a single `f64` row.
-    pub fn predict_class_row_f64(&self, row: &[f64]) -> Result<u32> {
-        self.core.predict_class_row_f64(row)
-    }
-
-    /// Predicts argmax class labels for every row in `view`.
-    pub fn predict_class_block(&self, view: RowBlockView<'_>) -> Result<Vec<u32>> {
-        self.core.predict_class_block(view)
-    }
-
-    /// Predicts argmax class labels for a row-major `f32` matrix.
-    pub fn predict_class_row_major_f32(&self, view: RowMajorView<'_, f32>) -> Result<Vec<u32>> {
-        self.core.predict_class_block(RowBlockView::from(view))
-    }
 }
+
+impl_fitted_classifier_methods!(FittedCartClassifier, "FittedCartClassifier");
 
 // ============================================================================
 // Random Forest Regressor & Classifier
@@ -1030,6 +1877,9 @@ pub struct RandomForestRegressor {
 
 impl RandomForestRegressor {
     /// Constructs a validated [`RandomForestRegressor`].
+    ///
+    /// # Errors
+    /// Returns [`ArborError::InvalidConfig`] if `config.validate()` fails.
     pub fn new(config: RandomForestConfig) -> Result<Self> {
         config.validate()?;
         Ok(Self { config })
@@ -1041,54 +1891,8 @@ impl RandomForestRegressor {
         &self.config
     }
 
-    /// Quantizes `view` and fits a Random Forest regressor.
-    pub fn fit_block(
-        &self,
-        view: RowBlockView<'_>,
-        targets: &[f32],
-        options: ForestFitOptions<'_>,
-    ) -> Result<FittedRandomForestRegressor> {
-        let pool = ThreadPool::from_config(&self.config.parallelism)?;
-        let (dataset, mappers) = quantize_for_fit(
-            view,
-            options,
-            &self.config.binning,
-            &self.config.determinism,
-            &pool,
-        )?;
-        self.fit_quantized_with_pool(&dataset, &mappers, targets, options.sample_weight, &pool)
-    }
-
-    /// Fits a Random Forest regressor from a dense row-major `f32` matrix view.
-    pub fn fit_row_major_f32(
-        &self,
-        view: RowMajorView<'_, f32>,
-        targets: &[f32],
-    ) -> Result<FittedRandomForestRegressor> {
-        self.fit_block(RowBlockView::from(view), targets, ForestFitOptions::new())
-    }
-
-    /// Fits a Random Forest regressor directly from a pre-quantized [`QuantizedDataset`].
-    pub fn fit_quantized(
-        &self,
-        dataset: &QuantizedDataset,
-        mappers: &BinMappers,
-        targets: &[f32],
-        sample_weight: Option<&[f32]>,
-    ) -> Result<FittedRandomForestRegressor> {
-        let pool = ThreadPool::from_config(&self.config.parallelism)?;
-        self.fit_quantized_with_pool(dataset, mappers, targets, sample_weight, &pool)
-    }
-
-    fn fit_quantized_with_pool(
-        &self,
-        dataset: &QuantizedDataset,
-        mappers: &BinMappers,
-        targets: &[f32],
-        sample_weight: Option<&[f32]>,
-        pool: &ThreadPool,
-    ) -> Result<FittedRandomForestRegressor> {
-        let spec = ForestTrainSpec {
+    fn train_spec(&self) -> ForestTrainSpec {
+        ForestTrainSpec {
             n_trees: self.config.n_trees,
             max_depth: self.config.max_depth.unwrap_or(MAX_FOREST_DEPTH),
             min_samples_split: self.config.min_samples_split,
@@ -1098,38 +1902,104 @@ impl RandomForestRegressor {
             bootstrap: self.config.bootstrap,
             max_samples: self.config.max_samples,
             oob_score: self.config.oob_score,
-            strategy: SplitStrategy::Best,
+            cut_selection: CutSelection::Best,
+            grad_hess_precision: self.config.grad_hess_precision,
+            honesty: self.config.honesty,
+            leaf_membership: self.config.leaf_membership,
+            soft_binary_targets: false,
+            zero_gain_balanced_tiebreak: self.config.zero_gain_balanced_tiebreak,
             determinism: self.config.determinism,
-        };
+        }
+    }
+
+    /// Fits a Random Forest regressor from `view` and a borrowed [`TargetSlice`] using `pool`.
+    ///
+    /// # Errors
+    /// Returns [`ArborError`] on invalid data, targets, weights, or configuration.
+    pub fn fit_block_targets_with_pool(
+        &self,
+        view: RowBlockView<'_>,
+        targets: TargetSlice<'_>,
+        options: ForestFitOptions<'_>,
+        pool: &ThreadPool,
+    ) -> Result<FittedRandomForestRegressor> {
+        match self.config.split_strategy {
+            SplitStrategy::Histogram => {
+                let (dataset, mappers) = quantize_for_fit(
+                    view,
+                    options,
+                    &self.config.binning,
+                    &self.config.determinism,
+                    pool,
+                )?;
+                self.fit_quantized_targets_with_pool(
+                    &dataset,
+                    &mappers,
+                    targets,
+                    options.sample_weight,
+                    pool,
+                )
+            }
+            SplitStrategy::Exact => {
+                let out = fit_forest_exact(
+                    view,
+                    options.feature_kinds,
+                    targets,
+                    options.sample_weight,
+                    ForestTaskInit::Regression,
+                    self.train_spec(),
+                    pool,
+                )?;
+                Ok(FittedRandomForestRegressor {
+                    config: self.config,
+                    core: FittedRegressorCore::from_output(None, self.config.parallelism, out),
+                })
+            }
+        }
+    }
+
+    /// Fits a Random Forest regressor from a pre-quantized [`QuantizedDataset`] and
+    /// [`TargetSlice`] using `pool`.
+    ///
+    /// # Errors
+    /// Returns [`ArborError::InvalidConfig`] if `split_strategy == SplitStrategy::Exact`, or any
+    /// data/validation error.
+    pub fn fit_quantized_targets_with_pool(
+        &self,
+        dataset: &QuantizedDataset,
+        mappers: &BinMappers,
+        targets: TargetSlice<'_>,
+        sample_weight: Option<WeightSlice<'_>>,
+        pool: &ThreadPool,
+    ) -> Result<FittedRandomForestRegressor> {
+        reject_quantized_for_exact(self.config.split_strategy)?;
         let out = fit_forest_quantized(
             dataset,
             mappers,
             targets,
             sample_weight,
             ForestTaskInit::Regression,
-            spec,
+            self.train_spec(),
             pool,
         )?;
         Ok(FittedRandomForestRegressor {
             config: self.config,
-            ensemble: out.ensemble,
-            bin_mappers: mappers.clone(),
-            feature_importances: out.feature_importances,
-            oob_score: out.oob_score,
-            oob_predictions: out.oob_predictions,
+            core: FittedRegressorCore::from_output(
+                Some(mappers.clone()),
+                self.config.parallelism,
+                out,
+            ),
         })
     }
 }
+
+impl_supervised_trainer_entrypoints!(RandomForestRegressor, FittedRandomForestRegressor);
 
 /// Fitted Random Forest regression model.
 #[derive(Clone, Debug)]
 pub struct FittedRandomForestRegressor {
     config: RandomForestConfig,
-    ensemble: TreeEnsemble,
-    bin_mappers: BinMappers,
-    feature_importances: Vec<f64>,
-    oob_score: Option<f64>,
-    oob_predictions: Option<Vec<f64>>,
+    core: FittedRegressorCore,
 }
 
 impl FittedRandomForestRegressor {
@@ -1139,81 +2009,22 @@ impl FittedRandomForestRegressor {
         &self.config
     }
 
-    /// Returns the underlying [`TreeEnsemble`] (`PostTransform::Identity`).
-    #[inline]
-    pub fn ensemble(&self) -> &TreeEnsemble {
-        &self.ensemble
-    }
-
-    /// Returns the fitted [`BinMappers`].
-    #[inline]
-    pub fn bin_mappers(&self) -> &BinMappers {
-        &self.bin_mappers
-    }
-
-    /// Number of input features expected at inference.
-    #[inline]
-    pub fn n_features(&self) -> usize {
-        self.ensemble.n_features()
-    }
-
-    /// Number of trees in the forest.
-    #[inline]
-    pub fn num_trees(&self) -> usize {
-        self.ensemble.num_trees()
-    }
-
-    /// Normalized MDI feature importances.
-    #[inline]
-    pub fn feature_importances(&self) -> &[f64] {
-        &self.feature_importances
-    }
-
-    /// Exact weighted Out-of-Bag $R^2$ score when `oob_score == true`.
+    /// Exact weighted Out-of-Bag $R^2$ score when `oob_score == true` (`Some(f64::NAN)` if zero
+    /// training rows were ever out-of-bag).
     #[inline]
     pub fn oob_score(&self) -> Option<f64> {
-        self.oob_score
+        self.core.oob_score
     }
 
     /// Per-training-row Out-of-Bag predictions (`f64::NAN` for rows never out-of-bag) when
     /// `oob_score == true`.
     #[inline]
     pub fn oob_predictions(&self) -> Option<&[f64]> {
-        self.oob_predictions.as_deref()
-    }
-
-    /// Predicts a single `f32` row.
-    #[inline]
-    pub fn predict_row_f32(&self, row: &[f32]) -> Result<f64> {
-        self.ensemble.predict_row_f32(row)
-    }
-
-    /// Predicts a single `f64` row.
-    #[inline]
-    pub fn predict_row_f64(&self, row: &[f64]) -> Result<f64> {
-        self.ensemble.predict_row_f64(row)
-    }
-
-    /// Predicts all rows of `view`.
-    pub fn predict_block(&self, view: RowBlockView<'_>) -> Result<Vec<f64>> {
-        predict_reg_block_alloc(&self.ensemble, &self.config.parallelism, view)
-    }
-
-    /// Zero-allocation parallel batch prediction into `out` (`len == view.n_rows()`).
-    pub fn predict_block_into(
-        &self,
-        view: RowBlockView<'_>,
-        out: &mut [f64],
-        pool: &ThreadPool,
-    ) -> Result<()> {
-        self.ensemble.predict_block_into(view, false, out, pool)
-    }
-
-    /// Predicts a dense row-major `f32` matrix view.
-    pub fn predict_row_major_f32(&self, view: RowMajorView<'_, f32>) -> Result<Vec<f64>> {
-        self.predict_block(RowBlockView::from(view))
+        self.core.oob_predictions.as_deref()
     }
 }
+
+impl_fitted_regressor_methods!(FittedRandomForestRegressor, "FittedRandomForestRegressor");
 
 /// Bagged Random Forest classifier (Breiman 2001) supporting binary ($K = 2$) and multiclass
 /// ($K \ge 3$) soft-voting probability ensembles.
@@ -1225,6 +2036,9 @@ pub struct RandomForestClassifier {
 
 impl RandomForestClassifier {
     /// Constructs a validated [`RandomForestClassifier`].
+    ///
+    /// # Errors
+    /// Returns [`ArborError::InvalidConfig`] if `config.validate()` fails.
     pub fn new(config: RandomForestConfig, criterion: ClassificationCriterion) -> Result<Self> {
         config.validate()?;
         Ok(Self { config, criterion })
@@ -1236,60 +2050,14 @@ impl RandomForestClassifier {
         &self.config
     }
 
-    /// Returns the impurity criterion (`Gini` or `Entropy`).
+    /// Returns the impurity criterion (`Gini`, `Entropy`, or `EntropyLn`).
     #[inline]
     pub fn criterion(&self) -> ClassificationCriterion {
         self.criterion
     }
 
-    /// Quantizes `view` and fits a Random Forest classifier.
-    pub fn fit_block(
-        &self,
-        view: RowBlockView<'_>,
-        targets: &[f32],
-        options: ForestFitOptions<'_>,
-    ) -> Result<FittedRandomForestClassifier> {
-        let pool = ThreadPool::from_config(&self.config.parallelism)?;
-        let (dataset, mappers) = quantize_for_fit(
-            view,
-            options,
-            &self.config.binning,
-            &self.config.determinism,
-            &pool,
-        )?;
-        self.fit_quantized_with_pool(&dataset, &mappers, targets, options.sample_weight, &pool)
-    }
-
-    /// Fits a Random Forest classifier from a dense row-major `f32` matrix view.
-    pub fn fit_row_major_f32(
-        &self,
-        view: RowMajorView<'_, f32>,
-        targets: &[f32],
-    ) -> Result<FittedRandomForestClassifier> {
-        self.fit_block(RowBlockView::from(view), targets, ForestFitOptions::new())
-    }
-
-    /// Fits a Random Forest classifier directly from a pre-quantized [`QuantizedDataset`].
-    pub fn fit_quantized(
-        &self,
-        dataset: &QuantizedDataset,
-        mappers: &BinMappers,
-        targets: &[f32],
-        sample_weight: Option<&[f32]>,
-    ) -> Result<FittedRandomForestClassifier> {
-        let pool = ThreadPool::from_config(&self.config.parallelism)?;
-        self.fit_quantized_with_pool(dataset, mappers, targets, sample_weight, &pool)
-    }
-
-    fn fit_quantized_with_pool(
-        &self,
-        dataset: &QuantizedDataset,
-        mappers: &BinMappers,
-        targets: &[f32],
-        sample_weight: Option<&[f32]>,
-        pool: &ThreadPool,
-    ) -> Result<FittedRandomForestClassifier> {
-        let spec = ForestTrainSpec {
+    fn train_spec(&self) -> ForestTrainSpec {
+        ForestTrainSpec {
             n_trees: self.config.n_trees,
             max_depth: self.config.max_depth.unwrap_or(MAX_FOREST_DEPTH),
             min_samples_split: self.config.min_samples_split,
@@ -1299,16 +2067,90 @@ impl RandomForestClassifier {
             bootstrap: self.config.bootstrap,
             max_samples: self.config.max_samples,
             oob_score: self.config.oob_score,
-            strategy: SplitStrategy::Best,
+            cut_selection: CutSelection::Best,
+            grad_hess_precision: self.config.grad_hess_precision,
+            honesty: self.config.honesty,
+            leaf_membership: self.config.leaf_membership,
+            soft_binary_targets: self.config.soft_binary_targets,
+            zero_gain_balanced_tiebreak: self.config.zero_gain_balanced_tiebreak,
             determinism: self.config.determinism,
-        };
+        }
+    }
+
+    /// Fits a Random Forest classifier from `view` and a borrowed [`TargetSlice`] using `pool`.
+    ///
+    /// # Errors
+    /// Returns [`ArborError`] on invalid data, targets, weights, or configuration.
+    pub fn fit_block_targets_with_pool(
+        &self,
+        view: RowBlockView<'_>,
+        targets: TargetSlice<'_>,
+        options: ForestFitOptions<'_>,
+        pool: &ThreadPool,
+    ) -> Result<FittedRandomForestClassifier> {
+        match self.config.split_strategy {
+            SplitStrategy::Histogram => {
+                let (dataset, mappers) = quantize_for_fit(
+                    view,
+                    options,
+                    &self.config.binning,
+                    &self.config.determinism,
+                    pool,
+                )?;
+                self.fit_quantized_targets_with_pool(
+                    &dataset,
+                    &mappers,
+                    targets,
+                    options.sample_weight,
+                    pool,
+                )
+            }
+            SplitStrategy::Exact => {
+                let out = fit_forest_exact(
+                    view,
+                    options.feature_kinds,
+                    targets,
+                    options.sample_weight,
+                    ForestTaskInit::Classification(self.criterion),
+                    self.train_spec(),
+                    pool,
+                )?;
+                Ok(FittedRandomForestClassifier {
+                    config: self.config,
+                    core: FittedClassifierCore::from_output(
+                        self.criterion,
+                        self.config.n_trees as usize,
+                        None,
+                        self.config.parallelism,
+                        out,
+                    ),
+                })
+            }
+        }
+    }
+
+    /// Fits a Random Forest classifier from a pre-quantized [`QuantizedDataset`] and
+    /// [`TargetSlice`] using `pool`.
+    ///
+    /// # Errors
+    /// Returns [`ArborError::InvalidConfig`] if `split_strategy == SplitStrategy::Exact`, or any
+    /// data/validation error.
+    pub fn fit_quantized_targets_with_pool(
+        &self,
+        dataset: &QuantizedDataset,
+        mappers: &BinMappers,
+        targets: TargetSlice<'_>,
+        sample_weight: Option<WeightSlice<'_>>,
+        pool: &ThreadPool,
+    ) -> Result<FittedRandomForestClassifier> {
+        reject_quantized_for_exact(self.config.split_strategy)?;
         let out = fit_forest_quantized(
             dataset,
             mappers,
             targets,
             sample_weight,
             ForestTaskInit::Classification(self.criterion),
-            spec,
+            self.train_spec(),
             pool,
         )?;
         Ok(FittedRandomForestClassifier {
@@ -1316,13 +2158,15 @@ impl RandomForestClassifier {
             core: FittedClassifierCore::from_output(
                 self.criterion,
                 self.config.n_trees as usize,
-                mappers.clone(),
+                Some(mappers.clone()),
                 self.config.parallelism,
                 out,
             ),
         })
     }
 }
+
+impl_supervised_trainer_entrypoints!(RandomForestClassifier, FittedRandomForestClassifier);
 
 /// Fitted Random Forest classification model.
 #[derive(Clone, Debug)]
@@ -1338,50 +2182,8 @@ impl FittedRandomForestClassifier {
         &self.config
     }
 
-    /// Returns the impurity criterion (`Gini` or `Entropy`).
-    #[inline]
-    pub fn criterion(&self) -> ClassificationCriterion {
-        self.core.criterion
-    }
-
-    /// Number of inferred classes `K >= 2`.
-    #[inline]
-    pub fn num_classes(&self) -> usize {
-        self.core.num_classes
-    }
-
-    /// Underlying [`TreeEnsemble`]: `num_outputs == 1` (class-1 probability) for binary `K == 2`,
-    /// `num_outputs == K` (class `0..K` probabilities) for multiclass `K >= 3`.
-    #[inline]
-    pub fn ensemble(&self) -> &TreeEnsemble {
-        &self.core.ensemble
-    }
-
-    /// Returns the fitted [`BinMappers`].
-    #[inline]
-    pub fn bin_mappers(&self) -> &BinMappers {
-        &self.core.bin_mappers
-    }
-
-    /// Number of input features expected at inference.
-    #[inline]
-    pub fn n_features(&self) -> usize {
-        self.core.n_features()
-    }
-
-    /// Number of logical trees in the forest.
-    #[inline]
-    pub fn num_trees(&self) -> usize {
-        self.core.n_trees
-    }
-
-    /// Normalized MDI feature importances.
-    #[inline]
-    pub fn feature_importances(&self) -> &[f64] {
-        &self.core.feature_importances
-    }
-
-    /// Exact weighted Out-of-Bag classification accuracy when `oob_score == true`.
+    /// Exact weighted Out-of-Bag classification accuracy when `oob_score == true`
+    /// (`Some(f64::NAN)` if zero training rows were ever out-of-bag).
     #[inline]
     pub fn oob_score(&self) -> Option<f64> {
         self.core.oob_score
@@ -1392,66 +2194,9 @@ impl FittedRandomForestClassifier {
     pub fn oob_decision_function(&self) -> Option<&[f64]> {
         self.core.oob_decision_function.as_deref()
     }
-
-    /// Writes `num_classes` class probabilities summing to `1.0` into `out` for an `f32` row.
-    pub fn predict_proba_row_f32_into(&self, row: &[f32], out: &mut [f64]) -> Result<()> {
-        self.core.predict_proba_row_generic_into(
-            row,
-            out,
-            "FittedRandomForestClassifier::predict_proba_row_f32_into",
-        )
-    }
-
-    /// Writes `num_classes` class probabilities summing to `1.0` into `out` for an `f64` row.
-    pub fn predict_proba_row_f64_into(&self, row: &[f64], out: &mut [f64]) -> Result<()> {
-        self.core.predict_proba_row_generic_into(
-            row,
-            out,
-            "FittedRandomForestClassifier::predict_proba_row_f64_into",
-        )
-    }
-
-    /// Zero-allocation parallel single-traversal batch probability inference (`0`-ULP identical to
-    /// `self.ensemble()`).
-    pub fn predict_proba_block_into(
-        &self,
-        view: RowBlockView<'_>,
-        out: &mut [f64],
-        pool: &ThreadPool,
-    ) -> Result<()> {
-        self.core.predict_proba_block_into(view, out, pool)
-    }
-
-    /// Predicts row-major `[view.n_rows(), num_classes]` class probabilities.
-    pub fn predict_proba_block(&self, view: RowBlockView<'_>) -> Result<Vec<f64>> {
-        self.core.predict_proba_block(view)
-    }
-
-    /// Predicts row-major `[view.n_rows(), num_classes]` class probabilities for an `f32` matrix.
-    pub fn predict_proba_row_major_f32(&self, view: RowMajorView<'_, f32>) -> Result<Vec<f64>> {
-        self.core.predict_proba_block(RowBlockView::from(view))
-    }
-
-    /// Predicts the argmax class label for a single `f32` row.
-    pub fn predict_class_row_f32(&self, row: &[f32]) -> Result<u32> {
-        self.core.predict_class_row_f32(row)
-    }
-
-    /// Predicts the argmax class label for a single `f64` row.
-    pub fn predict_class_row_f64(&self, row: &[f64]) -> Result<u32> {
-        self.core.predict_class_row_f64(row)
-    }
-
-    /// Predicts argmax class labels for every row in `view`.
-    pub fn predict_class_block(&self, view: RowBlockView<'_>) -> Result<Vec<u32>> {
-        self.core.predict_class_block(view)
-    }
-
-    /// Predicts argmax class labels for a dense row-major `f32` matrix.
-    pub fn predict_class_row_major_f32(&self, view: RowMajorView<'_, f32>) -> Result<Vec<u32>> {
-        self.core.predict_class_block(RowBlockView::from(view))
-    }
 }
+
+impl_fitted_classifier_methods!(FittedRandomForestClassifier, "FittedRandomForestClassifier");
 
 // ============================================================================
 // ExtraTrees Regressor & Classifier
@@ -1465,6 +2210,9 @@ pub struct ExtraTreesRegressor {
 
 impl ExtraTreesRegressor {
     /// Constructs a validated [`ExtraTreesRegressor`].
+    ///
+    /// # Errors
+    /// Returns [`ArborError::InvalidConfig`] if `config.validate()` fails.
     pub fn new(config: ExtraTreesConfig) -> Result<Self> {
         config.validate()?;
         Ok(Self { config })
@@ -1476,54 +2224,8 @@ impl ExtraTreesRegressor {
         &self.config
     }
 
-    /// Quantizes `view` and fits an ExtraTrees regressor.
-    pub fn fit_block(
-        &self,
-        view: RowBlockView<'_>,
-        targets: &[f32],
-        options: ForestFitOptions<'_>,
-    ) -> Result<FittedExtraTreesRegressor> {
-        let pool = ThreadPool::from_config(&self.config.parallelism)?;
-        let (dataset, mappers) = quantize_for_fit(
-            view,
-            options,
-            &self.config.binning,
-            &self.config.determinism,
-            &pool,
-        )?;
-        self.fit_quantized_with_pool(&dataset, &mappers, targets, options.sample_weight, &pool)
-    }
-
-    /// Fits an ExtraTrees regressor from a dense row-major `f32` matrix view.
-    pub fn fit_row_major_f32(
-        &self,
-        view: RowMajorView<'_, f32>,
-        targets: &[f32],
-    ) -> Result<FittedExtraTreesRegressor> {
-        self.fit_block(RowBlockView::from(view), targets, ForestFitOptions::new())
-    }
-
-    /// Fits an ExtraTrees regressor directly from a pre-quantized [`QuantizedDataset`].
-    pub fn fit_quantized(
-        &self,
-        dataset: &QuantizedDataset,
-        mappers: &BinMappers,
-        targets: &[f32],
-        sample_weight: Option<&[f32]>,
-    ) -> Result<FittedExtraTreesRegressor> {
-        let pool = ThreadPool::from_config(&self.config.parallelism)?;
-        self.fit_quantized_with_pool(dataset, mappers, targets, sample_weight, &pool)
-    }
-
-    fn fit_quantized_with_pool(
-        &self,
-        dataset: &QuantizedDataset,
-        mappers: &BinMappers,
-        targets: &[f32],
-        sample_weight: Option<&[f32]>,
-        pool: &ThreadPool,
-    ) -> Result<FittedExtraTreesRegressor> {
-        let spec = ForestTrainSpec {
+    fn train_spec(&self) -> ForestTrainSpec {
+        ForestTrainSpec {
             n_trees: self.config.n_trees,
             max_depth: self.config.max_depth.unwrap_or(MAX_FOREST_DEPTH),
             min_samples_split: self.config.min_samples_split,
@@ -1533,40 +2235,85 @@ impl ExtraTreesRegressor {
             bootstrap: self.config.bootstrap,
             max_samples: self.config.max_samples,
             oob_score: self.config.oob_score,
-            strategy: SplitStrategy::ExtraRandom {
+            cut_selection: CutSelection::ExtraRandom {
                 n_random_splits: self.config.n_random_splits,
             },
+            grad_hess_precision: self.config.grad_hess_precision,
+            honesty: self.config.honesty,
+            leaf_membership: self.config.leaf_membership,
+            soft_binary_targets: false,
+            zero_gain_balanced_tiebreak: false,
             determinism: self.config.determinism,
-        };
+        }
+    }
+
+    /// Fits an ExtraTrees regressor from `view` and a borrowed [`TargetSlice`] using `pool`.
+    ///
+    /// # Errors
+    /// Returns [`ArborError`] on invalid data, targets, weights, or configuration.
+    pub fn fit_block_targets_with_pool(
+        &self,
+        view: RowBlockView<'_>,
+        targets: TargetSlice<'_>,
+        options: ForestFitOptions<'_>,
+        pool: &ThreadPool,
+    ) -> Result<FittedExtraTreesRegressor> {
+        let (dataset, mappers) = quantize_for_fit(
+            view,
+            options,
+            &self.config.binning,
+            &self.config.determinism,
+            pool,
+        )?;
+        self.fit_quantized_targets_with_pool(
+            &dataset,
+            &mappers,
+            targets,
+            options.sample_weight,
+            pool,
+        )
+    }
+
+    /// Fits an ExtraTrees regressor from a pre-quantized [`QuantizedDataset`] and [`TargetSlice`]
+    /// using `pool`.
+    ///
+    /// # Errors
+    /// Returns [`ArborError`] on invalid data, targets, weights, or configuration.
+    pub fn fit_quantized_targets_with_pool(
+        &self,
+        dataset: &QuantizedDataset,
+        mappers: &BinMappers,
+        targets: TargetSlice<'_>,
+        sample_weight: Option<WeightSlice<'_>>,
+        pool: &ThreadPool,
+    ) -> Result<FittedExtraTreesRegressor> {
         let out = fit_forest_quantized(
             dataset,
             mappers,
             targets,
             sample_weight,
             ForestTaskInit::Regression,
-            spec,
+            self.train_spec(),
             pool,
         )?;
         Ok(FittedExtraTreesRegressor {
             config: self.config,
-            ensemble: out.ensemble,
-            bin_mappers: mappers.clone(),
-            feature_importances: out.feature_importances,
-            oob_score: out.oob_score,
-            oob_predictions: out.oob_predictions,
+            core: FittedRegressorCore::from_output(
+                Some(mappers.clone()),
+                self.config.parallelism,
+                out,
+            ),
         })
     }
 }
+
+impl_supervised_trainer_entrypoints!(ExtraTreesRegressor, FittedExtraTreesRegressor);
 
 /// Fitted Extremely Randomized Trees regression model.
 #[derive(Clone, Debug)]
 pub struct FittedExtraTreesRegressor {
     config: ExtraTreesConfig,
-    ensemble: TreeEnsemble,
-    bin_mappers: BinMappers,
-    feature_importances: Vec<f64>,
-    oob_score: Option<f64>,
-    oob_predictions: Option<Vec<f64>>,
+    core: FittedRegressorCore,
 }
 
 impl FittedExtraTreesRegressor {
@@ -1576,80 +2323,20 @@ impl FittedExtraTreesRegressor {
         &self.config
     }
 
-    /// Returns the underlying [`TreeEnsemble`] (`PostTransform::Identity`).
-    #[inline]
-    pub fn ensemble(&self) -> &TreeEnsemble {
-        &self.ensemble
-    }
-
-    /// Returns the fitted [`BinMappers`].
-    #[inline]
-    pub fn bin_mappers(&self) -> &BinMappers {
-        &self.bin_mappers
-    }
-
-    /// Number of input features expected at inference.
-    #[inline]
-    pub fn n_features(&self) -> usize {
-        self.ensemble.n_features()
-    }
-
-    /// Number of trees in the ensemble.
-    #[inline]
-    pub fn num_trees(&self) -> usize {
-        self.ensemble.num_trees()
-    }
-
-    /// Normalized MDI feature importances.
-    #[inline]
-    pub fn feature_importances(&self) -> &[f64] {
-        &self.feature_importances
-    }
-
     /// Exact weighted Out-of-Bag $R^2$ score when `oob_score == true`.
     #[inline]
     pub fn oob_score(&self) -> Option<f64> {
-        self.oob_score
+        self.core.oob_score
     }
 
     /// Per-training-row Out-of-Bag predictions when `oob_score == true`.
     #[inline]
     pub fn oob_predictions(&self) -> Option<&[f64]> {
-        self.oob_predictions.as_deref()
-    }
-
-    /// Predicts a single `f32` row.
-    #[inline]
-    pub fn predict_row_f32(&self, row: &[f32]) -> Result<f64> {
-        self.ensemble.predict_row_f32(row)
-    }
-
-    /// Predicts a single `f64` row.
-    #[inline]
-    pub fn predict_row_f64(&self, row: &[f64]) -> Result<f64> {
-        self.ensemble.predict_row_f64(row)
-    }
-
-    /// Predicts all rows of `view`.
-    pub fn predict_block(&self, view: RowBlockView<'_>) -> Result<Vec<f64>> {
-        predict_reg_block_alloc(&self.ensemble, &self.config.parallelism, view)
-    }
-
-    /// Zero-allocation parallel batch prediction into `out` (`len == view.n_rows()`).
-    pub fn predict_block_into(
-        &self,
-        view: RowBlockView<'_>,
-        out: &mut [f64],
-        pool: &ThreadPool,
-    ) -> Result<()> {
-        self.ensemble.predict_block_into(view, false, out, pool)
-    }
-
-    /// Predicts a dense row-major `f32` matrix view.
-    pub fn predict_row_major_f32(&self, view: RowMajorView<'_, f32>) -> Result<Vec<f64>> {
-        self.predict_block(RowBlockView::from(view))
+        self.core.oob_predictions.as_deref()
     }
 }
+
+impl_fitted_regressor_methods!(FittedExtraTreesRegressor, "FittedExtraTreesRegressor");
 
 /// Extremely Randomized Trees classifier (Geurts, Ernst & Wehenkel 2006).
 #[derive(Clone, Debug)]
@@ -1660,6 +2347,9 @@ pub struct ExtraTreesClassifier {
 
 impl ExtraTreesClassifier {
     /// Constructs a validated [`ExtraTreesClassifier`].
+    ///
+    /// # Errors
+    /// Returns [`ArborError::InvalidConfig`] if `config.validate()` fails.
     pub fn new(config: ExtraTreesConfig, criterion: ClassificationCriterion) -> Result<Self> {
         config.validate()?;
         Ok(Self { config, criterion })
@@ -1671,60 +2361,14 @@ impl ExtraTreesClassifier {
         &self.config
     }
 
-    /// Returns the impurity criterion (`Gini` or `Entropy`).
+    /// Returns the impurity criterion (`Gini`, `Entropy`, or `EntropyLn`).
     #[inline]
     pub fn criterion(&self) -> ClassificationCriterion {
         self.criterion
     }
 
-    /// Quantizes `view` and fits an ExtraTrees classifier.
-    pub fn fit_block(
-        &self,
-        view: RowBlockView<'_>,
-        targets: &[f32],
-        options: ForestFitOptions<'_>,
-    ) -> Result<FittedExtraTreesClassifier> {
-        let pool = ThreadPool::from_config(&self.config.parallelism)?;
-        let (dataset, mappers) = quantize_for_fit(
-            view,
-            options,
-            &self.config.binning,
-            &self.config.determinism,
-            &pool,
-        )?;
-        self.fit_quantized_with_pool(&dataset, &mappers, targets, options.sample_weight, &pool)
-    }
-
-    /// Fits an ExtraTrees classifier from a dense row-major `f32` matrix view.
-    pub fn fit_row_major_f32(
-        &self,
-        view: RowMajorView<'_, f32>,
-        targets: &[f32],
-    ) -> Result<FittedExtraTreesClassifier> {
-        self.fit_block(RowBlockView::from(view), targets, ForestFitOptions::new())
-    }
-
-    /// Fits an ExtraTrees classifier directly from a pre-quantized [`QuantizedDataset`].
-    pub fn fit_quantized(
-        &self,
-        dataset: &QuantizedDataset,
-        mappers: &BinMappers,
-        targets: &[f32],
-        sample_weight: Option<&[f32]>,
-    ) -> Result<FittedExtraTreesClassifier> {
-        let pool = ThreadPool::from_config(&self.config.parallelism)?;
-        self.fit_quantized_with_pool(dataset, mappers, targets, sample_weight, &pool)
-    }
-
-    fn fit_quantized_with_pool(
-        &self,
-        dataset: &QuantizedDataset,
-        mappers: &BinMappers,
-        targets: &[f32],
-        sample_weight: Option<&[f32]>,
-        pool: &ThreadPool,
-    ) -> Result<FittedExtraTreesClassifier> {
-        let spec = ForestTrainSpec {
+    fn train_spec(&self) -> ForestTrainSpec {
+        ForestTrainSpec {
             n_trees: self.config.n_trees,
             max_depth: self.config.max_depth.unwrap_or(MAX_FOREST_DEPTH),
             min_samples_split: self.config.min_samples_split,
@@ -1734,18 +2378,65 @@ impl ExtraTreesClassifier {
             bootstrap: self.config.bootstrap,
             max_samples: self.config.max_samples,
             oob_score: self.config.oob_score,
-            strategy: SplitStrategy::ExtraRandom {
+            cut_selection: CutSelection::ExtraRandom {
                 n_random_splits: self.config.n_random_splits,
             },
+            grad_hess_precision: self.config.grad_hess_precision,
+            honesty: self.config.honesty,
+            leaf_membership: self.config.leaf_membership,
+            soft_binary_targets: self.config.soft_binary_targets,
+            zero_gain_balanced_tiebreak: false,
             determinism: self.config.determinism,
-        };
+        }
+    }
+
+    /// Fits an ExtraTrees classifier from `view` and a borrowed [`TargetSlice`] using `pool`.
+    ///
+    /// # Errors
+    /// Returns [`ArborError`] on invalid data, targets, weights, or configuration.
+    pub fn fit_block_targets_with_pool(
+        &self,
+        view: RowBlockView<'_>,
+        targets: TargetSlice<'_>,
+        options: ForestFitOptions<'_>,
+        pool: &ThreadPool,
+    ) -> Result<FittedExtraTreesClassifier> {
+        let (dataset, mappers) = quantize_for_fit(
+            view,
+            options,
+            &self.config.binning,
+            &self.config.determinism,
+            pool,
+        )?;
+        self.fit_quantized_targets_with_pool(
+            &dataset,
+            &mappers,
+            targets,
+            options.sample_weight,
+            pool,
+        )
+    }
+
+    /// Fits an ExtraTrees classifier from a pre-quantized [`QuantizedDataset`] and [`TargetSlice`]
+    /// using `pool`.
+    ///
+    /// # Errors
+    /// Returns [`ArborError`] on invalid data, targets, weights, or configuration.
+    pub fn fit_quantized_targets_with_pool(
+        &self,
+        dataset: &QuantizedDataset,
+        mappers: &BinMappers,
+        targets: TargetSlice<'_>,
+        sample_weight: Option<WeightSlice<'_>>,
+        pool: &ThreadPool,
+    ) -> Result<FittedExtraTreesClassifier> {
         let out = fit_forest_quantized(
             dataset,
             mappers,
             targets,
             sample_weight,
             ForestTaskInit::Classification(self.criterion),
-            spec,
+            self.train_spec(),
             pool,
         )?;
         Ok(FittedExtraTreesClassifier {
@@ -1753,13 +2444,15 @@ impl ExtraTreesClassifier {
             core: FittedClassifierCore::from_output(
                 self.criterion,
                 self.config.n_trees as usize,
-                mappers.clone(),
+                Some(mappers.clone()),
                 self.config.parallelism,
                 out,
             ),
         })
     }
 }
+
+impl_supervised_trainer_entrypoints!(ExtraTreesClassifier, FittedExtraTreesClassifier);
 
 /// Fitted Extremely Randomized Trees classification model.
 #[derive(Clone, Debug)]
@@ -1775,49 +2468,6 @@ impl FittedExtraTreesClassifier {
         &self.config
     }
 
-    /// Returns the impurity criterion (`Gini` or `Entropy`).
-    #[inline]
-    pub fn criterion(&self) -> ClassificationCriterion {
-        self.core.criterion
-    }
-
-    /// Number of inferred classes `K >= 2`.
-    #[inline]
-    pub fn num_classes(&self) -> usize {
-        self.core.num_classes
-    }
-
-    /// Underlying [`TreeEnsemble`]: `num_outputs == 1` (class-1 probability) for binary `K == 2`,
-    /// `num_outputs == K` (class `0..K` probabilities) for multiclass `K >= 3`.
-    #[inline]
-    pub fn ensemble(&self) -> &TreeEnsemble {
-        &self.core.ensemble
-    }
-
-    /// Returns the fitted [`BinMappers`].
-    #[inline]
-    pub fn bin_mappers(&self) -> &BinMappers {
-        &self.core.bin_mappers
-    }
-
-    /// Number of input features expected at inference.
-    #[inline]
-    pub fn n_features(&self) -> usize {
-        self.core.n_features()
-    }
-
-    /// Number of logical trees in the ensemble.
-    #[inline]
-    pub fn num_trees(&self) -> usize {
-        self.core.n_trees
-    }
-
-    /// Normalized MDI feature importances.
-    #[inline]
-    pub fn feature_importances(&self) -> &[f64] {
-        &self.core.feature_importances
-    }
-
     /// Exact weighted Out-of-Bag classification accuracy when `oob_score == true`.
     #[inline]
     pub fn oob_score(&self) -> Option<f64> {
@@ -1829,63 +2479,6 @@ impl FittedExtraTreesClassifier {
     pub fn oob_decision_function(&self) -> Option<&[f64]> {
         self.core.oob_decision_function.as_deref()
     }
-
-    /// Writes `num_classes` class probabilities summing to `1.0` into `out` for an `f32` row.
-    pub fn predict_proba_row_f32_into(&self, row: &[f32], out: &mut [f64]) -> Result<()> {
-        self.core.predict_proba_row_generic_into(
-            row,
-            out,
-            "FittedExtraTreesClassifier::predict_proba_row_f32_into",
-        )
-    }
-
-    /// Writes `num_classes` class probabilities summing to `1.0` into `out` for an `f64` row.
-    pub fn predict_proba_row_f64_into(&self, row: &[f64], out: &mut [f64]) -> Result<()> {
-        self.core.predict_proba_row_generic_into(
-            row,
-            out,
-            "FittedExtraTreesClassifier::predict_proba_row_f64_into",
-        )
-    }
-
-    /// Zero-allocation parallel single-traversal batch probability inference (`0`-ULP identical to
-    /// `self.ensemble()`).
-    pub fn predict_proba_block_into(
-        &self,
-        view: RowBlockView<'_>,
-        out: &mut [f64],
-        pool: &ThreadPool,
-    ) -> Result<()> {
-        self.core.predict_proba_block_into(view, out, pool)
-    }
-
-    /// Predicts row-major `[view.n_rows(), num_classes]` class probabilities.
-    pub fn predict_proba_block(&self, view: RowBlockView<'_>) -> Result<Vec<f64>> {
-        self.core.predict_proba_block(view)
-    }
-
-    /// Predicts row-major `[view.n_rows(), num_classes]` class probabilities for an `f32` matrix.
-    pub fn predict_proba_row_major_f32(&self, view: RowMajorView<'_, f32>) -> Result<Vec<f64>> {
-        self.core.predict_proba_block(RowBlockView::from(view))
-    }
-
-    /// Predicts the argmax class label for a single `f32` row.
-    pub fn predict_class_row_f32(&self, row: &[f32]) -> Result<u32> {
-        self.core.predict_class_row_f32(row)
-    }
-
-    /// Predicts the argmax class label for a single `f64` row.
-    pub fn predict_class_row_f64(&self, row: &[f64]) -> Result<u32> {
-        self.core.predict_class_row_f64(row)
-    }
-
-    /// Predicts argmax class labels for every row in `view`.
-    pub fn predict_class_block(&self, view: RowBlockView<'_>) -> Result<Vec<u32>> {
-        self.core.predict_class_block(view)
-    }
-
-    /// Predicts argmax class labels for a dense row-major `f32` matrix.
-    pub fn predict_class_row_major_f32(&self, view: RowMajorView<'_, f32>) -> Result<Vec<u32>> {
-        self.core.predict_class_block(RowBlockView::from(view))
-    }
 }
+
+impl_fitted_classifier_methods!(FittedExtraTreesClassifier, "FittedExtraTreesClassifier");

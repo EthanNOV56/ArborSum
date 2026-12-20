@@ -23,21 +23,26 @@ use arborsum_core::kernels::{axpy, neumaier_sum, scal};
 use arborsum_core::{
     AlignedVec, ArborError, BinMapperKind, BinMappers, BundledColumn, CacheLineAligned,
     DataPartition, DeterminismConfig, DoubleIndexBuf, ExecutionGroup, FeatureBundle, FeatureColumn,
-    FeatureColumnMeta, FeatureKind, FeatureSplit, FlatTree, GradHess, HistBin, HistogramPool,
-    KernelBackend, LEAF_NODE_INDEX, LeafHistLayout, NodeRange, OrderedGradBuf, PerThreadScratch,
-    PostTransform, QuantizedDataset, Result, SplitDecision, SplitKind, SubtractionStatus,
-    ThreadPool, TreeEnsemble, TreeNode, TreeNodeStat, Xoshiro256PlusPlus,
-    build_column_histogram_indexed, canonicalize_f64, gather_ordered_grads,
-    subtract_histograms_in_place,
+    FeatureColumnMeta, FeatureKind, FeatureSplit, FlatTree, FloatSlice, GradHess, GradHessF64,
+    GradHessPrecision, GradSample, HistBin, HistogramPool, KernelBackend, LEAF_NODE_INDEX,
+    LeafHistLayout, NodeRange, OrderedGradBuf, OrderedGradBufF64, PerThreadScratch, PostTransform,
+    QuantizedDataset, Result, SplitDecision, SplitKind, SubtractionStatus, ThreadPool,
+    TreeEnsemble, TreeNode, TreeNodeStat, Xoshiro256PlusPlus, build_column_histogram_indexed,
+    build_column_histogram_indexed_f64, canonicalize_f64, gather_ordered_grads,
+    gather_ordered_grads_f64, subtract_histograms_in_place,
 };
 
-use crate::config::{ClassificationCriterion, MAX_FOREST_DEPTH, MaxFeatures, SubsampleSpec};
-use crate::impurity::{
-    ForestTask, MAX_RAW_CAT_BITSET_ID, MIN_SPLIT_GAIN_EPS, ScalarNodeStats, SplitCandidate,
-    SplitEvalParams, SplitEvalScratch, SplitStrategy, bitset_contains,
-    encode_raw_categorical_bitset, evaluate_multiclass_feature, evaluate_scalar_feature,
-    prepare_classification_targets, prepare_regression_targets,
+use crate::config::{
+    ClassificationCriterion, HonestConfig, MAX_FOREST_DEPTH, MaxFeatures, SubsampleSpec,
 };
+use crate::impurity::{
+    CutSelection, ForestTask, MAX_RAW_CAT_BITSET_ID, MIN_SPLIT_GAIN_EPS, PreparedGradHess,
+    ScalarNodeStats, SplitCandidate, SplitEvalParams, SplitEvalScratch, binary_node_impurity,
+    bitset_contains, encode_raw_categorical_bitset, evaluate_multiclass_feature,
+    evaluate_scalar_feature, multiclass_node_impurity, prepare_classification_targets,
+    prepare_regression_targets,
+};
+use crate::membership::{ForestLeafMembership, TreeLeafMembership};
 
 /// Magnitude cancellation ratio limit (`2^20`, retaining >= 32 valid `f64` mantissa bits).
 const CANCELLATION_RATIO_LIMIT: f64 = 1_048_576.0;
@@ -64,8 +69,51 @@ pub(crate) struct ForestTrainSpec {
     pub bootstrap: bool,
     pub max_samples: Option<SubsampleSpec>,
     pub oob_score: bool,
-    pub strategy: SplitStrategy,
+    pub cut_selection: CutSelection,
+    pub grad_hess_precision: GradHessPrecision,
+    pub honesty: Option<HonestConfig>,
+    pub leaf_membership: bool,
+    pub soft_binary_targets: bool,
+    pub zero_gain_balanced_tiebreak: bool,
     pub determinism: DeterminismConfig,
+}
+
+/// Validates honest sample split sizes upfront and returns `(n_struct, n_est, p_1, p_2)`.
+pub(crate) fn resolve_honest_sizes(
+    n_rows: usize,
+    n_draw: usize,
+    bootstrap: bool,
+    honesty: Option<HonestConfig>,
+) -> Result<(usize, usize, usize, usize)> {
+    let Some(h) = honesty else {
+        return Ok((n_draw, 0, 0, 0));
+    };
+    h.validate()?;
+    let n_1 = ((n_draw as f64) * h.split_fraction).round() as usize;
+    let n_2 = n_draw.saturating_sub(n_1);
+    if n_rows < 2 || n_1 < 1 || n_2 < 1 {
+        return Err(ArborError::InvalidData {
+            context: "honesty",
+            reason: format!(
+                "honest splitting requires n_rows >= 2, n_struct >= 1, and n_est >= 1 (got n_rows={n_rows}, n_draw={n_draw}, n_struct={n_1}, n_est={n_2})"
+            ),
+        });
+    }
+    if bootstrap {
+        let p_1 = ((n_rows as f64) * h.split_fraction).round() as usize;
+        let p_2 = n_rows.saturating_sub(p_1);
+        if p_1 < 1 || p_2 < 1 {
+            return Err(ArborError::InvalidData {
+                context: "honesty",
+                reason: format!(
+                    "bootstrap honest splitting requires candidate pool sizes p_1 >= 1 and p_2 >= 1 (got n_rows={n_rows}, p_1={p_1}, p_2={p_2})"
+                ),
+            });
+        }
+        Ok((n_1, n_2, p_1, p_2))
+    } else {
+        Ok((n_1, n_2, 0, 0))
+    }
 }
 
 /// Validates per-column [`FeatureKind`] descriptors before quantization or fitting.
@@ -429,6 +477,8 @@ struct BuildNode {
     sum_grad: f64,
     sum_hess: f64,
     sample_count: u32,
+    range_start: usize,
+    range_len: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -452,12 +502,14 @@ struct BfsEntry {
 pub struct CompiledForestTreeBuf {
     nodes: Vec<TreeNode>,
     stats: Vec<TreeNodeStat>,
+    node_impurities: Vec<f64>,
     raw_cat_bitsets: Vec<u64>,
     quant_nodes: Vec<QuantNode>,
     quant_cat_bitsets: Vec<u64>,
     leaf_probs_scaled: Vec<f64>,
     leaf_probs_unscaled: Vec<f64>,
     node_base_probs_scaled: Vec<f64>,
+    leaf_ranges: Vec<(usize, usize)>,
     tree_mdi: Vec<f64>,
     num_leaves: u32,
     num_classes: usize,
@@ -472,6 +524,7 @@ impl CompiledForestTreeBuf {
         max_leaves: usize,
         cat_words_cap: usize,
         need_quant: bool,
+        need_leaf_ranges: bool,
     ) -> Self {
         let max_nodes = max_leaves.saturating_mul(2).saturating_sub(1).max(1);
         let mc_leaves = if num_classes >= 3 {
@@ -487,6 +540,7 @@ impl CompiledForestTreeBuf {
         Self {
             nodes: Vec::with_capacity(max_nodes),
             stats: Vec::with_capacity(max_nodes),
+            node_impurities: Vec::with_capacity(max_nodes),
             raw_cat_bitsets: Vec::with_capacity(cat_words_cap),
             quant_nodes: if need_quant {
                 Vec::with_capacity(max_nodes)
@@ -505,6 +559,11 @@ impl CompiledForestTreeBuf {
                 Vec::new()
             },
             node_base_probs_scaled: Vec::with_capacity(mc_nodes),
+            leaf_ranges: if need_leaf_ranges {
+                Vec::with_capacity(max_leaves)
+            } else {
+                Vec::new()
+            },
             tree_mdi: vec![0.0_f64; n_features],
             num_leaves: 0,
             num_classes,
@@ -516,12 +575,14 @@ impl CompiledForestTreeBuf {
     fn clear(&mut self) {
         self.nodes.clear();
         self.stats.clear();
+        self.node_impurities.clear();
         self.raw_cat_bitsets.clear();
         self.quant_nodes.clear();
         self.quant_cat_bitsets.clear();
         self.leaf_probs_scaled.clear();
         self.leaf_probs_unscaled.clear();
         self.node_base_probs_scaled.clear();
+        self.leaf_ranges.clear();
         self.tree_mdi.fill(0.0);
         self.num_leaves = 0;
     }
@@ -542,6 +603,12 @@ impl CompiledForestTreeBuf {
     #[inline]
     pub fn nodes(&self) -> &[TreeNode] {
         &self.nodes
+    }
+
+    /// Per-node impurities aligned 1:1 with `self.nodes()`.
+    #[inline]
+    pub fn node_impurities(&self) -> &[f64] {
+        &self.node_impurities
     }
 
     /// Compiled normalized MDI vector for the most recent tree.
@@ -606,11 +673,17 @@ struct ForestSharedContext<'a> {
     spec: ForestTrainSpec,
     mtry: usize,
     n_draw: usize,
+    n_struct: usize,
+    n_est: usize,
+    p_1: usize,
+    p_2: usize,
     use_subtraction: bool,
     y_bar_0: f64,
     base_gh: Option<Vec<GradHess>>,
+    base_gh_f64: Option<Vec<GradHessF64>>,
+    targets_f64: Vec<f64>,
     labels: Option<Vec<u16>>,
-    sample_weight: Option<&'a [f32]>,
+    sample_weight_f64: Option<Vec<f64>>,
     max_leaves: usize,
     max_nodes: usize,
     max_feature_bins: usize,
@@ -626,9 +699,10 @@ impl<'a> ForestSharedContext<'a> {
         task: ForestTask,
         spec: ForestTrainSpec,
         y_bar_0: f64,
-        base_gh: Option<Vec<GradHess>>,
+        prepared_gh: Option<PreparedGradHess>,
+        targets_f64: Vec<f64>,
         labels: Option<Vec<u16>>,
-        sample_weight: Option<&'a [f32]>,
+        sample_weight_f64: Option<Vec<f64>>,
     ) -> Result<Self> {
         validate_dataset_and_mappers(dataset, mappers)?;
         let n_rows = dataset.n_rows();
@@ -638,6 +712,8 @@ impl<'a> ForestSharedContext<'a> {
             Some(ms) => ms.resolve(n_rows, false)?,
             None => n_rows,
         };
+        let (n_struct, n_est, p_1, p_2) =
+            resolve_honest_sizes(n_rows, n_draw, spec.bootstrap, spec.honesty)?;
         let mtry = spec.max_features.resolve(n_features)?;
 
         let layout = dataset.build_leaf_hist_layout()?;
@@ -677,7 +753,7 @@ impl<'a> ForestSharedContext<'a> {
         let depth_cap = 1usize
             .checked_shl(spec.max_depth.min(62))
             .unwrap_or(usize::MAX);
-        let sample_cap = (n_draw / (spec.min_samples_leaf as usize).max(1)).max(1);
+        let sample_cap = (n_struct / (spec.min_samples_leaf as usize).max(1)).max(1);
         let max_leaves = sample_cap.min(depth_cap).max(1);
         let max_nodes = max_leaves.saturating_mul(2).saturating_sub(1).max(1);
         let max_internal = max_leaves.saturating_sub(1);
@@ -691,7 +767,7 @@ impl<'a> ForestSharedContext<'a> {
             0
         };
 
-        let slot_cap = compute_subtraction_slot_cap(spec.max_depth, n_draw);
+        let slot_cap = compute_subtraction_slot_cap(spec.max_depth, n_struct);
         let use_subtraction =
             if non_trivial_features.is_empty() || mtry < non_trivial_features.len() {
                 false
@@ -708,6 +784,12 @@ impl<'a> ForestSharedContext<'a> {
                 }
             };
 
+        let (base_gh, base_gh_f64) = match prepared_gh {
+            Some(PreparedGradHess::F32(v)) => (Some(v), None),
+            Some(PreparedGradHess::F64(v)) => (None, Some(v)),
+            None => (None, None),
+        };
+
         Ok(Self {
             dataset,
             mappers,
@@ -718,11 +800,17 @@ impl<'a> ForestSharedContext<'a> {
             spec,
             mtry,
             n_draw,
+            n_struct,
+            n_est,
+            p_1,
+            p_2,
             use_subtraction,
             y_bar_0,
             base_gh,
+            base_gh_f64,
+            targets_f64,
             labels,
-            sample_weight,
+            sample_weight_f64,
             max_leaves,
             max_nodes,
             max_feature_bins,
@@ -748,10 +836,11 @@ fn compute_subtraction_slot_cap(max_depth: u32, n_draw: usize) -> usize {
 }
 
 /// Pre-allocated per-worker tree-construction workspace guaranteeing zero heap allocations across
-/// tree growth, partitioning, histogram construction, and BFS compilation.
+/// tree growth, partitioning, histogram construction, honest pruning, and BFS compilation.
 struct ForestWorkerWorkspace {
     indices: DoubleIndexBuf,
     ordered_grads: Option<OrderedGradBuf>,
+    ordered_grads_f64: Option<OrderedGradBufF64>,
     partition: DataPartition,
     bag_counts: Vec<u32>,
     feat_perm: Vec<u32>,
@@ -774,6 +863,21 @@ struct ForestWorkerWorkspace {
     split_scratch: SplitEvalScratch,
     compiled_buf: CompiledForestTreeBuf,
     in_bag_tmp: Vec<u64>,
+    // Pre-allocated honesty buffers (empty when `honesty.is_none()`).
+    pool_p1: Vec<u32>,
+    pool_p2: Vec<u32>,
+    est_indices: Vec<u32>,
+    est_leaf_ids: Vec<u32>,
+    est_count: Vec<u32>,
+    est_sum_grad: Vec<f64>,
+    est_sum_hess: Vec<f64>,
+    est_mc_cw: Vec<f64>,
+    build_to_bfs_leaf: Vec<u32>,
+    build_to_bfs_node: Vec<u32>,
+    // Pre-allocated Huygens regression impurity scratch (empty for classification).
+    bfs_sse: Vec<f64>,
+    bfs_delta: Vec<f64>,
+    bfs_w: Vec<f64>,
 }
 
 impl ForestWorkerWorkspace {
@@ -781,13 +885,18 @@ impl ForestWorkerWorkspace {
         let n_rows = ctx.dataset.n_rows();
         let num_classes = ctx.num_classes();
         let is_mc = num_classes >= 3;
-        let slot_cap = compute_subtraction_slot_cap(ctx.spec.max_depth, ctx.n_draw);
+        let is_reg = ctx.task == ForestTask::Regression;
+        let is_honest = ctx.spec.honesty.is_some();
+        let slot_cap = compute_subtraction_slot_cap(ctx.spec.max_depth, ctx.n_struct);
 
         let indices = DoubleIndexBuf::try_new(n_rows)?;
-        let ordered_grads = if !is_mc {
-            Some(OrderedGradBuf::try_new(n_rows)?)
+        let (ordered_grads, ordered_grads_f64) = if !is_mc {
+            match ctx.spec.grad_hess_precision {
+                GradHessPrecision::F32 => (Some(OrderedGradBuf::try_new(n_rows)?), None),
+                GradHessPrecision::F64 => (None, Some(OrderedGradBufF64::try_new(n_rows)?)),
+            }
         } else {
-            None
+            (None, None)
         };
         let partition = DataPartition::try_new(n_rows, partition_threads)?;
 
@@ -875,6 +984,7 @@ impl ForestWorkerWorkspace {
             ctx.max_leaves,
             ctx.cat_words_cap,
             ctx.spec.oob_score,
+            !is_honest && ctx.spec.leaf_membership,
         );
 
         let in_bag_words = if ctx.spec.oob_score {
@@ -883,9 +993,63 @@ impl ForestWorkerWorkspace {
             0
         };
 
+        let (
+            pool_p1,
+            pool_p2,
+            est_indices,
+            est_leaf_ids,
+            est_count,
+            est_sum_grad,
+            est_sum_hess,
+            est_mc_cw,
+            build_to_bfs_leaf,
+            build_to_bfs_node,
+        ) = if is_honest {
+            (
+                vec![0u32; ctx.p_1],
+                vec![0u32; ctx.p_2],
+                vec![0u32; ctx.n_est],
+                vec![0u32; ctx.n_est],
+                vec![0u32; ctx.max_nodes],
+                vec![0.0_f64; ctx.max_nodes],
+                vec![0.0_f64; ctx.max_nodes],
+                if is_mc {
+                    vec![0.0_f64; ctx.max_nodes * num_classes]
+                } else {
+                    Vec::new()
+                },
+                vec![0u32; ctx.max_nodes],
+                vec![0u32; ctx.max_nodes],
+            )
+        } else {
+            (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+        };
+
+        let (bfs_sse, bfs_delta, bfs_w) = if is_reg {
+            (
+                vec![0.0_f64; ctx.max_nodes],
+                vec![0.0_f64; ctx.max_nodes],
+                vec![0.0_f64; ctx.max_nodes],
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+
         Ok(Self {
             indices,
             ordered_grads,
+            ordered_grads_f64,
             partition,
             bag_counts: vec![0u32; n_rows],
             feat_perm: ctx.non_trivial_features.clone(),
@@ -908,6 +1072,19 @@ impl ForestWorkerWorkspace {
             split_scratch: SplitEvalScratch::new(ctx.max_cat_bins, num_classes),
             compiled_buf,
             in_bag_tmp: vec![0u64; in_bag_words],
+            pool_p1,
+            pool_p2,
+            est_indices,
+            est_leaf_ids,
+            est_count,
+            est_sum_grad,
+            est_sum_hess,
+            est_mc_cw,
+            build_to_bfs_leaf,
+            build_to_bfs_node,
+            bfs_sse,
+            bfs_delta,
+            bfs_w,
         })
     }
 
@@ -928,6 +1105,60 @@ pub(crate) struct ForestFitOutput {
     pub num_classes: usize,
     pub tree_leaf_probs: Vec<f64>,
     pub tree_leaf_prob_offsets: Vec<usize>,
+    pub node_impurities: Vec<f64>,
+    pub tree_node_offsets: Vec<usize>,
+    pub leaf_membership: Option<ForestLeafMembership>,
+}
+
+/// Validates hyperparameters for direct workspace constructors (`ForestBuilderWorkspace`,
+/// `ExactForestWorkspace`) without silently clamping invalid inputs.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_workspace_params(
+    n_trees: u32,
+    max_depth: Option<u32>,
+    min_samples_split: u32,
+    min_samples_leaf: u32,
+    max_features: MaxFeatures,
+    n_random_splits: Option<u32>,
+    honesty: Option<HonestConfig>,
+) -> Result<()> {
+    if n_trees == 0 {
+        return Err(ArborError::InvalidConfig {
+            field: "n_trees",
+            reason: "must be >= 1, got 0".to_string(),
+        });
+    }
+    if let Some(d) = max_depth
+        && d > MAX_FOREST_DEPTH
+    {
+        return Err(ArborError::InvalidConfig {
+            field: "max_depth",
+            reason: format!("must be in 0..={MAX_FOREST_DEPTH}, got {d}"),
+        });
+    }
+    if min_samples_split < 2 {
+        return Err(ArborError::InvalidConfig {
+            field: "min_samples_split",
+            reason: format!("must be >= 2, got {min_samples_split}"),
+        });
+    }
+    if min_samples_leaf == 0 {
+        return Err(ArborError::InvalidConfig {
+            field: "min_samples_leaf",
+            reason: "must be >= 1, got 0".to_string(),
+        });
+    }
+    max_features.validate()?;
+    if let Some(0) = n_random_splits {
+        return Err(ArborError::InvalidConfig {
+            field: "n_random_splits",
+            reason: "must be >= 1 when specified, got 0".to_string(),
+        });
+    }
+    if let Some(h) = honesty {
+        h.validate()?;
+    }
+    Ok(())
 }
 
 /// Reusable zero-allocation forest builder workspace exposed for deterministic repeated tree
@@ -940,11 +1171,17 @@ pub struct ForestBuilderWorkspace {
     spec: ForestTrainSpec,
     mtry: usize,
     n_draw: usize,
+    n_struct: usize,
+    n_est: usize,
+    p_1: usize,
+    p_2: usize,
     use_subtraction: bool,
     y_bar_0: f64,
     base_gh: Option<Vec<GradHess>>,
+    base_gh_f64: Option<Vec<GradHessF64>>,
+    targets_f64: Vec<f64>,
     labels: Option<Vec<u16>>,
-    sample_weight: Option<Vec<f32>>,
+    sample_weight_f64: Option<Vec<f64>>,
     max_nodes: usize,
     workers: PerThreadScratch<Option<ForestWorkerWorkspace>>,
     serial_pool: ThreadPool,
@@ -956,6 +1193,8 @@ impl core::fmt::Debug for ForestBuilderWorkspace {
             .field("n_trees", &self.spec.n_trees)
             .field("mtry", &self.mtry)
             .field("n_draw", &self.n_draw)
+            .field("grad_hess_precision", &self.spec.grad_hess_precision)
+            .field("honesty", &self.spec.honesty)
             .field("use_subtraction", &self.use_subtraction)
             .field("num_threads", &self.workers.num_threads())
             .finish()
@@ -963,7 +1202,7 @@ impl core::fmt::Debug for ForestBuilderWorkspace {
 }
 
 impl ForestBuilderWorkspace {
-    /// Pre-allocates a reusable zero-allocation forest training workspace for regression.
+    /// Pre-allocates a reusable zero-allocation forest training workspace for regression (`f32`).
     #[allow(clippy::too_many_arguments)]
     pub fn try_new_regression(
         dataset: &QuantizedDataset,
@@ -980,45 +1219,107 @@ impl ForestBuilderWorkspace {
         seed: u64,
         max_threads: usize,
     ) -> Result<Self> {
-        let (y_bar_0, base_gh) =
-            prepare_regression_targets(targets, sample_weight, dataset.n_rows())?;
+        Self::try_new_regression_f64(
+            dataset,
+            mappers,
+            FloatSlice::from_f32(targets),
+            sample_weight.map(FloatSlice::from_f32),
+            GradHessPrecision::F32,
+            n_trees,
+            max_depth,
+            min_samples_split,
+            min_samples_leaf,
+            max_features,
+            bootstrap,
+            n_random_splits,
+            None,
+            seed,
+            max_threads,
+        )
+    }
+
+    /// Pre-allocates a reusable zero-allocation forest training workspace for regression with
+    /// configurable `f32`/`f64` [`FloatSlice`] targets/weights, [`GradHessPrecision`], and
+    /// optional [`HonestConfig`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_new_regression_f64(
+        dataset: &QuantizedDataset,
+        mappers: &BinMappers,
+        targets: FloatSlice<'_>,
+        sample_weight: Option<FloatSlice<'_>>,
+        grad_hess_precision: GradHessPrecision,
+        n_trees: u32,
+        max_depth: Option<u32>,
+        min_samples_split: u32,
+        min_samples_leaf: u32,
+        max_features: MaxFeatures,
+        bootstrap: bool,
+        n_random_splits: Option<u32>,
+        honesty: Option<HonestConfig>,
+        seed: u64,
+        max_threads: usize,
+    ) -> Result<Self> {
+        let serial_pool = ThreadPool::new(1)?;
+        let det = DeterminismConfig {
+            seed,
+            deterministic: true,
+            ..DeterminismConfig::default()
+        };
+        validate_workspace_params(
+            n_trees,
+            max_depth,
+            min_samples_split,
+            min_samples_leaf,
+            max_features,
+            n_random_splits,
+            honesty,
+        )?;
+        let prep = prepare_regression_targets(
+            targets,
+            sample_weight,
+            dataset.n_rows(),
+            grad_hess_precision,
+            det.deterministic_row_block_size,
+            &serial_pool,
+        )?;
         let spec = ForestTrainSpec {
-            n_trees: n_trees.max(1),
+            n_trees,
             max_depth: max_depth.unwrap_or(MAX_FOREST_DEPTH),
-            min_samples_split: min_samples_split.max(2),
-            min_samples_leaf: min_samples_leaf.max(1),
+            min_samples_split,
+            min_samples_leaf,
             max_features,
             min_impurity_decrease: 0.0,
             bootstrap,
             max_samples: None,
             oob_score: false,
-            strategy: match n_random_splits {
-                Some(k) => SplitStrategy::ExtraRandom {
-                    n_random_splits: k.max(1),
-                },
-                None => SplitStrategy::Best,
+            cut_selection: match n_random_splits {
+                Some(k) => CutSelection::ExtraRandom { n_random_splits: k },
+                None => CutSelection::Best,
             },
-            determinism: DeterminismConfig {
-                seed,
-                deterministic: true,
-                ..DeterminismConfig::default()
-            },
+            grad_hess_precision,
+            honesty,
+            leaf_membership: false,
+            soft_binary_targets: false,
+            zero_gain_balanced_tiebreak: false,
+            determinism: det,
         };
         Self::try_new_internal(
             dataset,
             mappers,
             ForestTask::Regression,
             spec,
-            y_bar_0,
-            Some(base_gh),
+            prep.y_bar_0,
+            Some(prep.base_gh),
+            prep.targets_f64,
             None,
-            sample_weight,
+            prep.weights_f64,
             max_threads,
+            serial_pool,
         )
     }
 
     /// Pre-allocates a reusable zero-allocation forest training workspace for classification
-    /// (`K >= 2`).
+    /// (`K >= 2`, `f32`).
     #[allow(clippy::too_many_arguments)]
     pub fn try_new_classification(
         dataset: &QuantizedDataset,
@@ -1036,32 +1337,94 @@ impl ForestBuilderWorkspace {
         seed: u64,
         max_threads: usize,
     ) -> Result<Self> {
-        let (num_classes, labels, binary_gh) =
-            prepare_classification_targets(targets, sample_weight, dataset.n_rows())?;
-        let task = if num_classes == 2 {
+        Self::try_new_classification_f64(
+            dataset,
+            mappers,
+            FloatSlice::from_f32(targets),
+            sample_weight.map(FloatSlice::from_f32),
+            GradHessPrecision::F32,
+            criterion,
+            n_trees,
+            max_depth,
+            min_samples_split,
+            min_samples_leaf,
+            max_features,
+            bootstrap,
+            n_random_splits,
+            None,
+            false,
+            seed,
+            max_threads,
+        )
+    }
+
+    /// Pre-allocates a reusable zero-allocation forest training workspace for classification with
+    /// configurable `f32`/`f64` [`FloatSlice`] targets/weights, [`GradHessPrecision`], optional
+    /// [`HonestConfig`], and opt-in `soft_binary_targets`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_new_classification_f64(
+        dataset: &QuantizedDataset,
+        mappers: &BinMappers,
+        targets: FloatSlice<'_>,
+        sample_weight: Option<FloatSlice<'_>>,
+        grad_hess_precision: GradHessPrecision,
+        criterion: ClassificationCriterion,
+        n_trees: u32,
+        max_depth: Option<u32>,
+        min_samples_split: u32,
+        min_samples_leaf: u32,
+        max_features: MaxFeatures,
+        bootstrap: bool,
+        n_random_splits: Option<u32>,
+        honesty: Option<HonestConfig>,
+        soft_binary_targets: bool,
+        seed: u64,
+        max_threads: usize,
+    ) -> Result<Self> {
+        validate_workspace_params(
+            n_trees,
+            max_depth,
+            min_samples_split,
+            min_samples_leaf,
+            max_features,
+            n_random_splits,
+            honesty,
+        )?;
+        let serial_pool = ThreadPool::new(1)?;
+        let prep = prepare_classification_targets(
+            targets,
+            sample_weight,
+            dataset.n_rows(),
+            grad_hess_precision,
+            soft_binary_targets,
+        )?;
+        let task = if prep.num_classes == 2 {
             ForestTask::BinaryClassification(criterion)
         } else {
             ForestTask::MulticlassClassification {
                 criterion,
-                num_classes,
+                num_classes: prep.num_classes,
             }
         };
         let spec = ForestTrainSpec {
-            n_trees: n_trees.max(1),
+            n_trees,
             max_depth: max_depth.unwrap_or(MAX_FOREST_DEPTH),
-            min_samples_split: min_samples_split.max(2),
-            min_samples_leaf: min_samples_leaf.max(1),
+            min_samples_split,
+            min_samples_leaf,
             max_features,
             min_impurity_decrease: 0.0,
             bootstrap,
             max_samples: None,
             oob_score: false,
-            strategy: match n_random_splits {
-                Some(k) => SplitStrategy::ExtraRandom {
-                    n_random_splits: k.max(1),
-                },
-                None => SplitStrategy::Best,
+            cut_selection: match n_random_splits {
+                Some(k) => CutSelection::ExtraRandom { n_random_splits: k },
+                None => CutSelection::Best,
             },
+            grad_hess_precision,
+            honesty,
+            leaf_membership: false,
+            soft_binary_targets,
+            zero_gain_balanced_tiebreak: false,
             determinism: DeterminismConfig {
                 seed,
                 deterministic: true,
@@ -1074,10 +1437,12 @@ impl ForestBuilderWorkspace {
             task,
             spec,
             0.0,
-            binary_gh,
-            Some(labels),
-            sample_weight,
+            prep.binary_gh,
+            prep.targets_f64,
+            Some(prep.labels),
+            prep.weights_f64,
             max_threads,
+            serial_pool,
         )
     }
 
@@ -1088,10 +1453,12 @@ impl ForestBuilderWorkspace {
         task: ForestTask,
         spec: ForestTrainSpec,
         y_bar_0: f64,
-        base_gh: Option<Vec<GradHess>>,
+        prepared_gh: Option<PreparedGradHess>,
+        targets_f64: Vec<f64>,
         labels: Option<Vec<u16>>,
-        sample_weight: Option<&[f32]>,
+        sample_weight_f64: Option<Vec<f64>>,
         max_threads: usize,
+        serial_pool: ThreadPool,
     ) -> Result<Self> {
         let ctx = ForestSharedContext::try_new(
             dataset,
@@ -1099,9 +1466,10 @@ impl ForestBuilderWorkspace {
             task,
             spec,
             y_bar_0,
-            base_gh,
+            prepared_gh,
+            targets_f64,
             labels,
-            sample_weight,
+            sample_weight_f64,
         )?;
         let part_threads = if spec.n_trees == 1 {
             max_threads.max(1)
@@ -1126,7 +1494,6 @@ impl ForestBuilderWorkspace {
             return Err(err);
         }
 
-        let serial_pool = ThreadPool::new(1)?;
         Ok(Self {
             layout: ctx.layout,
             bundle_metas: ctx.bundle_metas,
@@ -1135,11 +1502,17 @@ impl ForestBuilderWorkspace {
             spec: ctx.spec,
             mtry: ctx.mtry,
             n_draw: ctx.n_draw,
+            n_struct: ctx.n_struct,
+            n_est: ctx.n_est,
+            p_1: ctx.p_1,
+            p_2: ctx.p_2,
             use_subtraction: ctx.use_subtraction,
             y_bar_0: ctx.y_bar_0,
             base_gh: ctx.base_gh,
+            base_gh_f64: ctx.base_gh_f64,
+            targets_f64: ctx.targets_f64,
             labels: ctx.labels,
-            sample_weight: sample_weight.map(|w| w.to_vec()),
+            sample_weight_f64: ctx.sample_weight_f64,
             max_nodes: ctx.max_nodes,
             workers,
             serial_pool,
@@ -1155,6 +1528,29 @@ impl ForestBuilderWorkspace {
         mappers: &BinMappers,
         pool: &ThreadPool,
     ) -> Result<usize> {
+        let expected_rows = self.targets_f64.len();
+        if dataset.n_rows() != expected_rows {
+            return Err(ArborError::ShapeMismatch {
+                context: "ForestBuilderWorkspace::build_trees_zero_alloc(n_rows)",
+                expected: expected_rows,
+                actual: dataset.n_rows(),
+            });
+        }
+        let expected_features = self.layout.features().len();
+        if dataset.n_features() != expected_features {
+            return Err(ArborError::ShapeMismatch {
+                context: "ForestBuilderWorkspace::build_trees_zero_alloc(n_features)",
+                expected: expected_features,
+                actual: dataset.n_features(),
+            });
+        }
+        if mappers.len() != expected_features {
+            return Err(ArborError::ShapeMismatch {
+                context: "ForestBuilderWorkspace::build_trees_zero_alloc(mappers)",
+                expected: expected_features,
+                actual: mappers.len(),
+            });
+        }
         let ctx = ForestSharedContextRef {
             dataset,
             mappers,
@@ -1165,11 +1561,17 @@ impl ForestBuilderWorkspace {
             spec: self.spec,
             mtry: self.mtry,
             n_draw: self.n_draw,
+            n_struct: self.n_struct,
+            n_est: self.n_est,
+            p_1: self.p_1,
+            p_2: self.p_2,
             use_subtraction: self.use_subtraction,
             y_bar_0: self.y_bar_0,
             base_gh: self.base_gh.as_deref(),
+            base_gh_f64: self.base_gh_f64.as_deref(),
+            targets_f64: &self.targets_f64,
             labels: self.labels.as_deref(),
-            sample_weight: self.sample_weight.as_deref(),
+            sample_weight_f64: self.sample_weight_f64.as_deref(),
             max_nodes: self.max_nodes,
         };
         let master_rng = Xoshiro256PlusPlus::from_seed(self.spec.determinism.seed);
@@ -1244,11 +1646,17 @@ struct ForestSharedContextRef<'a> {
     spec: ForestTrainSpec,
     mtry: usize,
     n_draw: usize,
+    n_struct: usize,
+    n_est: usize,
+    p_1: usize,
+    p_2: usize,
     use_subtraction: bool,
     y_bar_0: f64,
     base_gh: Option<&'a [GradHess]>,
+    base_gh_f64: Option<&'a [GradHessF64]>,
+    targets_f64: &'a [f64],
     labels: Option<&'a [u16]>,
-    sample_weight: Option<&'a [f32]>,
+    sample_weight_f64: Option<&'a [f64]>,
     max_nodes: usize,
 }
 
@@ -1268,8 +1676,10 @@ struct BuiltTreeSlot {
     flat_trees: Vec<FlatTree>,
     quant_tree: Option<QuantTree>,
     tree_mdi: Vec<f64>,
+    node_impurities: Vec<f64>,
     leaf_probs_scaled: Vec<f64>,
     in_bag_bits: Vec<u64>,
+    leaf_membership: Option<TreeLeafMembership>,
 }
 
 /// Core shared training entry point for CART, Random Forest, and ExtraTrees (Regression &
@@ -1277,8 +1687,8 @@ struct BuiltTreeSlot {
 pub(crate) fn fit_forest_quantized(
     dataset: &QuantizedDataset,
     mappers: &BinMappers,
-    targets: &[f32],
-    sample_weight: Option<&[f32]>,
+    targets: FloatSlice<'_>,
+    sample_weight: Option<FloatSlice<'_>>,
     task_kind: ForestTaskInit,
     spec: ForestTrainSpec,
     pool: &ThreadPool,
@@ -1286,23 +1696,49 @@ pub(crate) fn fit_forest_quantized(
     let n_rows = dataset.n_rows();
     let n_features = dataset.n_features();
 
-    let (task, y_bar_0, base_gh, labels) = match task_kind {
+    let (task, y_bar_0, prepared_gh, targets_f64, labels, sample_weight_f64) = match task_kind {
         ForestTaskInit::Regression => {
-            let (y_bar, gh) = prepare_regression_targets(targets, sample_weight, n_rows)?;
-            (ForestTask::Regression, y_bar, Some(gh), None)
+            let prep = prepare_regression_targets(
+                targets,
+                sample_weight,
+                n_rows,
+                spec.grad_hess_precision,
+                spec.determinism.deterministic_row_block_size,
+                pool,
+            )?;
+            (
+                ForestTask::Regression,
+                prep.y_bar_0,
+                Some(prep.base_gh),
+                prep.targets_f64,
+                None,
+                prep.weights_f64,
+            )
         }
         ForestTaskInit::Classification(criterion) => {
-            let (num_classes, lbls, bin_gh) =
-                prepare_classification_targets(targets, sample_weight, n_rows)?;
-            let t = if num_classes == 2 {
+            let prep = prepare_classification_targets(
+                targets,
+                sample_weight,
+                n_rows,
+                spec.grad_hess_precision,
+                spec.soft_binary_targets,
+            )?;
+            let t = if prep.num_classes == 2 {
                 ForestTask::BinaryClassification(criterion)
             } else {
                 ForestTask::MulticlassClassification {
                     criterion,
-                    num_classes,
+                    num_classes: prep.num_classes,
                 }
             };
-            (t, 0.0, bin_gh, Some(lbls))
+            (
+                t,
+                0.0,
+                prep.binary_gh,
+                prep.targets_f64,
+                Some(prep.labels),
+                prep.weights_f64,
+            )
         }
     };
 
@@ -1312,9 +1748,10 @@ pub(crate) fn fit_forest_quantized(
         task,
         spec,
         y_bar_0,
-        base_gh,
+        prepared_gh,
+        targets_f64,
         labels,
-        sample_weight,
+        sample_weight_f64,
     )?;
 
     let ctx = ForestSharedContextRef {
@@ -1327,11 +1764,17 @@ pub(crate) fn fit_forest_quantized(
         spec: owned_ctx.spec,
         mtry: owned_ctx.mtry,
         n_draw: owned_ctx.n_draw,
+        n_struct: owned_ctx.n_struct,
+        n_est: owned_ctx.n_est,
+        p_1: owned_ctx.p_1,
+        p_2: owned_ctx.p_2,
         use_subtraction: owned_ctx.use_subtraction,
         y_bar_0: owned_ctx.y_bar_0,
         base_gh: owned_ctx.base_gh.as_deref(),
+        base_gh_f64: owned_ctx.base_gh_f64.as_deref(),
+        targets_f64: &owned_ctx.targets_f64,
         labels: owned_ctx.labels.as_deref(),
-        sample_weight: owned_ctx.sample_weight,
+        sample_weight_f64: owned_ctx.sample_weight_f64.as_deref(),
         max_nodes: owned_ctx.max_nodes,
     };
 
@@ -1343,7 +1786,7 @@ pub(crate) fn fit_forest_quantized(
         // Standalone CART: use full `pool` for intra-tree column/partition parallelism!
         let mut ws = ForestWorkerWorkspace::try_new(&owned_ctx, pool.num_threads())?;
         build_tree_into_worker_buf(&ctx, 0, &master_rng, &mut ws, pool)?;
-        let slot = materialize_slot(&ws, spec.oob_score)?;
+        let slot = materialize_slot(&ctx, &ws, spec.oob_score)?;
         vec![Some(slot)]
     } else {
         // Forest / ExtraTrees: parallelize across trees using `PerThreadScratch`.
@@ -1382,7 +1825,7 @@ pub(crate) fn fit_forest_quantized(
                     return;
                 }
                 match build_tree_into_worker_buf(&ctx, t, &master_rng, ws, &serial_pool)
-                    .and_then(|()| materialize_slot(ws, spec.oob_score))
+                    .and_then(|()| materialize_slot(&ctx, ws, spec.oob_score))
                 {
                     Ok(slot) => {
                         *result_slots[t]
@@ -1420,8 +1863,8 @@ pub(crate) fn fit_forest_quantized(
         slots
     };
 
-    // Assemble final ensemble, MDI feature importances, multiclass leaf probabilities, and OOB
-    // artifacts in strict ascending `t = 0..n_trees` order (`0`-ULP `1T == NT`).
+    // Assemble final ensemble, MDI feature importances, per-node impurities, leaf membership,
+    // multiclass leaf probabilities, and OOB artifacts in strict ascending `t = 0..n_trees` order.
     let trees_per_slot = if num_classes >= 3 { num_classes } else { 1 };
     let mut flat_trees = Vec::with_capacity(n_trees * trees_per_slot);
     let mut quant_trees = if spec.oob_score {
@@ -1441,6 +1884,14 @@ pub(crate) fn fit_forest_quantized(
     } else {
         Vec::new()
     };
+    let mut node_impurities = Vec::new();
+    let mut tree_node_offsets = Vec::with_capacity(n_trees + 1);
+    tree_node_offsets.push(0usize);
+    let mut tree_memberships = if spec.leaf_membership {
+        Vec::with_capacity(n_trees)
+    } else {
+        Vec::new()
+    };
 
     let mut mdi = vec![0.0_f64; n_features];
     let mut non_stump_trees = 0usize;
@@ -1453,6 +1904,13 @@ pub(crate) fn fit_forest_quantized(
             });
         };
         flat_trees.extend(slot.flat_trees);
+        node_impurities.extend_from_slice(&slot.node_impurities);
+        tree_node_offsets.push(node_impurities.len());
+        if spec.leaf_membership
+            && let Some(tm) = slot.leaf_membership
+        {
+            tree_memberships.push(tm);
+        }
         if spec.oob_score {
             if let Some(qt) = slot.quant_tree {
                 quant_trees.push(qt);
@@ -1493,14 +1951,21 @@ pub(crate) fn fit_forest_quantized(
             &in_bag_bits,
             words_per_tree,
             task,
-            targets,
+            owned_ctx.y_bar_0,
+            &owned_ctx.targets_f64,
             owned_ctx.labels.as_deref(),
-            sample_weight,
+            owned_ctx.sample_weight_f64.as_deref(),
             pool,
         )?;
         (Some(score), Some(preds))
     } else {
         (None, None)
+    };
+
+    let leaf_membership = if spec.leaf_membership {
+        Some(ForestLeafMembership::from_trees(n_rows, tree_memberships))
+    } else {
+        None
     };
 
     Ok(ForestFitOutput {
@@ -1511,6 +1976,9 @@ pub(crate) fn fit_forest_quantized(
         num_classes,
         tree_leaf_probs,
         tree_leaf_prob_offsets,
+        node_impurities,
+        tree_node_offsets,
+        leaf_membership,
     })
 }
 
@@ -1520,10 +1988,32 @@ pub(crate) enum ForestTaskInit {
     Classification(ClassificationCriterion),
 }
 
-fn materialize_slot(ws: &ForestWorkerWorkspace, need_oob: bool) -> Result<BuiltTreeSlot> {
+fn materialize_slot(
+    ctx: &ForestSharedContextRef<'_>,
+    ws: &ForestWorkerWorkspace,
+    need_oob: bool,
+) -> Result<BuiltTreeSlot> {
     let flat_trees = ws.compiled_buf.materialize_flat_trees()?;
     let quant_tree = if need_oob {
         Some(ws.compiled_buf.materialize_quant_tree())
+    } else {
+        None
+    };
+    let leaf_membership = if ctx.spec.leaf_membership {
+        if ctx.spec.honesty.is_some() {
+            Some(TreeLeafMembership::from_leaf_draws(
+                ws.compiled_buf.num_leaves as usize,
+                &ws.est_indices[..ctx.n_est],
+                &ws.est_leaf_ids[..ctx.n_est],
+                ctx.sample_weight_f64,
+            ))
+        } else {
+            Some(TreeLeafMembership::from_contiguous_leaf_ranges(
+                &ws.compiled_buf.leaf_ranges,
+                ws.indices.active(),
+                ctx.sample_weight_f64,
+            ))
+        }
     } else {
         None
     };
@@ -1531,12 +2021,14 @@ fn materialize_slot(ws: &ForestWorkerWorkspace, need_oob: bool) -> Result<BuiltT
         flat_trees,
         quant_tree,
         tree_mdi: ws.compiled_buf.tree_mdi.clone(),
+        node_impurities: ws.compiled_buf.node_impurities.clone(),
         leaf_probs_scaled: ws.compiled_buf.leaf_probs_scaled.clone(),
         in_bag_bits: if need_oob {
             ws.in_bag_tmp.clone()
         } else {
             Vec::new()
         },
+        leaf_membership,
     })
 }
 
@@ -1550,80 +2042,176 @@ fn build_tree_into_worker_buf(
 ) -> Result<()> {
     let n_rows = ctx.dataset.n_rows();
     let n_draw = ctx.n_draw;
+    let n_struct = ctx.n_struct;
+    let n_est = ctx.n_est;
     let num_classes = ctx.num_classes();
     let is_mc = num_classes >= 3;
     let mut tree_rng = master_rng.fork_stream(tree_idx as u64);
 
-    // 1. Sample bootstrap / subsample indices into `ws.indices.active_mut()[0..n_draw]` in
-    //    monotone non-decreasing order (`M7-Trap-FOR-02`).
+    // 1. Sample structure (and optional disjoint estimation) indices into
+    //    `ws.indices.active_mut()[0..n_struct]` (and `ws.est_indices[0..n_est]`) in
+    //    monotone non-decreasing order (`M7-Trap-FOR-02` & #6).
     if ctx.spec.oob_score {
         ws.in_bag_tmp.fill(0);
     }
-    if ctx.spec.bootstrap {
-        ws.bag_counts[..n_rows].fill(0);
-        for _ in 0..n_draw {
-            let r = tree_rng.next_usize_below(n_rows);
-            ws.bag_counts[r] += 1;
-        }
-        let mut pos = 0usize;
-        let active = ws.indices.active_mut();
-        for (r, &cnt) in ws.bag_counts[..n_rows].iter().enumerate() {
-            if cnt > 0 {
-                if ctx.spec.oob_score {
+    if ctx.spec.honesty.is_none() {
+        // Preserve v0.1.3 PRNG consumption bit-for-bit when honesty == None.
+        if ctx.spec.bootstrap {
+            ws.bag_counts[..n_rows].fill(0);
+            for _ in 0..n_draw {
+                let r = tree_rng.next_usize_below(n_rows);
+                ws.bag_counts[r] += 1;
+            }
+            let mut pos = 0usize;
+            let active = ws.indices.active_mut();
+            for (r, &cnt) in ws.bag_counts[..n_rows].iter().enumerate() {
+                if cnt > 0 {
+                    if ctx.spec.oob_score {
+                        ws.in_bag_tmp[r >> 6] |= 1u64 << (r & 63);
+                    }
+                    for _ in 0..cnt {
+                        active[pos] = r as u32;
+                        pos += 1;
+                    }
+                }
+            }
+        } else if n_draw < n_rows {
+            // Without-replacement uniform subset in strictly ascending order via Knuth Algorithm S.
+            let mut pos = 0usize;
+            let active = ws.indices.active_mut();
+            for r in 0..n_rows {
+                let needed = n_draw - pos;
+                if needed == 0 {
+                    break;
+                }
+                let remaining = n_rows - r;
+                if tree_rng.next_usize_below(remaining) < needed {
+                    active[pos] = r as u32;
+                    pos += 1;
+                    if ctx.spec.oob_score {
+                        ws.in_bag_tmp[r >> 6] |= 1u64 << (r & 63);
+                    }
+                }
+            }
+        } else {
+            ws.indices.reset_identity();
+            if ctx.spec.oob_score {
+                for r in 0..n_rows {
                     ws.in_bag_tmp[r >> 6] |= 1u64 << (r & 63);
                 }
-                for _ in 0..cnt {
-                    active[pos] = r as u32;
+            }
+        }
+    } else if !ctx.spec.bootstrap {
+        // Honest without-replacement (#6 §1.1):
+        // 1. Draw S_b of size n_draw in strictly ascending order into `ws.bag_counts[0..n_draw]`.
+        if n_draw == n_rows {
+            for (r, slot) in ws.bag_counts.iter_mut().enumerate().take(n_rows) {
+                *slot = r as u32;
+            }
+        } else {
+            let mut pos = 0usize;
+            for r in 0..n_rows {
+                let needed = n_draw - pos;
+                if needed == 0 {
+                    break;
+                }
+                let remaining = n_rows - r;
+                if tree_rng.next_usize_below(remaining) < needed {
+                    ws.bag_counts[pos] = r as u32;
                     pos += 1;
                 }
             }
         }
-    } else if n_draw < n_rows {
-        // Without-replacement uniform subset in strictly ascending order via Knuth Algorithm S.
-        let mut pos = 0usize;
+        // 2. Partition S_b in one forward Knuth Algorithm S pass into disjoint I_1 and I_2.
+        let mut pos1 = 0usize;
+        let mut pos2 = 0usize;
         let active = ws.indices.active_mut();
-        for r in 0..n_rows {
-            let needed = n_draw - pos;
-            if needed == 0 {
-                break;
+        for k in 0..n_draw {
+            let row = ws.bag_counts[k];
+            if ctx.spec.oob_score {
+                let r = row as usize;
+                ws.in_bag_tmp[r >> 6] |= 1u64 << (r & 63);
             }
-            let remaining = n_rows - r;
-            if tree_rng.next_usize_below(remaining) < needed {
-                active[pos] = r as u32;
-                pos += 1;
-                if ctx.spec.oob_score {
-                    ws.in_bag_tmp[r >> 6] |= 1u64 << (r & 63);
-                }
+            let need1 = n_struct - pos1;
+            let rem = n_draw - k;
+            if need1 > 0 && tree_rng.next_usize_below(rem) < need1 {
+                active[pos1] = row;
+                pos1 += 1;
+            } else {
+                ws.est_indices[pos2] = row;
+                pos2 += 1;
             }
         }
     } else {
-        ws.indices.reset_identity();
-        if ctx.spec.oob_score {
-            for r in 0..n_rows {
-                ws.in_bag_tmp[r >> 6] |= 1u64 << (r & 63);
+        // Honest bootstrap: Disjoint-Pool Multinomial (#6 §1.1).
+        let p_1 = ctx.p_1;
+        let p_2 = ctx.p_2;
+        let mut pos1 = 0usize;
+        let mut pos2 = 0usize;
+        for r in 0..n_rows {
+            let need1 = p_1 - pos1;
+            let rem = n_rows - r;
+            if need1 > 0 && tree_rng.next_usize_below(rem) < need1 {
+                ws.pool_p1[pos1] = r as u32;
+                pos1 += 1;
+            } else {
+                ws.pool_p2[pos2] = r as u32;
+                pos2 += 1;
+            }
+        }
+        ws.bag_counts[..n_rows].fill(0);
+        for _ in 0..n_struct {
+            let r = ws.pool_p1[tree_rng.next_usize_below(p_1)] as usize;
+            ws.bag_counts[r] += 1;
+        }
+        for _ in 0..n_est {
+            let r = ws.pool_p2[tree_rng.next_usize_below(p_2)] as usize;
+            ws.bag_counts[r] += 1;
+        }
+        let mut out1 = 0usize;
+        let active = ws.indices.active_mut();
+        for &row in &ws.pool_p1[..p_1] {
+            let cnt = ws.bag_counts[row as usize];
+            if cnt > 0 {
+                if ctx.spec.oob_score {
+                    let r = row as usize;
+                    ws.in_bag_tmp[r >> 6] |= 1u64 << (r & 63);
+                }
+                for _ in 0..cnt {
+                    active[out1] = row;
+                    out1 += 1;
+                }
+            }
+        }
+        let mut out2 = 0usize;
+        for &row in &ws.pool_p2[..p_2] {
+            let cnt = ws.bag_counts[row as usize];
+            if cnt > 0 {
+                if ctx.spec.oob_score {
+                    let r = row as usize;
+                    ws.in_bag_tmp[r >> 6] |= 1u64 << (r & 63);
+                }
+                for _ in 0..cnt {
+                    ws.est_indices[out2] = row;
+                    out2 += 1;
+                }
             }
         }
     }
 
-    let root_range = NodeRange::new(0, n_draw);
+    let root_range = NodeRange::new(0, n_struct);
 
     // 2. Reset transient per-tree build buffers (zero heap allocations).
     ws.build_nodes.clear();
     ws.build_quant_cat_bitsets.clear();
     ws.dfs_stack.clear();
     ws.compiled_buf.clear();
-    let slot_cap = compute_subtraction_slot_cap(ctx.spec.max_depth, n_draw);
+    let slot_cap = compute_subtraction_slot_cap(ctx.spec.max_depth, n_struct);
     ws.reset_free_slots(slot_cap);
 
-    // 3. Compute exact root statistics (`W_root`, `S_root` or `cw_root[0..K]`).
+    // 3. Compute exact root statistics on structure sample (`W_root`, `S_root` or `cw_root[0..K]`).
     let (root_sum_grad, root_sum_hess) = if !is_mc {
-        let Some(base_gh) = ctx.base_gh else {
-            return Err(ArborError::InvalidData {
-                context: "build_tree_into_worker_buf",
-                reason: "missing base_gh for scalar task".to_string(),
-            });
-        };
-        sum_scalar_range(base_gh, &ws.indices.active()[root_range.as_range()])
+        sum_scalar_range_ctx(ctx, &ws.indices.active()[root_range.as_range()])?
     } else {
         let Some(labels) = ctx.labels else {
             return Err(ArborError::InvalidData {
@@ -1633,7 +2221,7 @@ fn build_tree_into_worker_buf(
         };
         let w_tot = sum_multiclass_range(
             labels,
-            ctx.sample_weight,
+            ctx.sample_weight_f64,
             &ws.indices.active()[root_range.as_range()],
             &mut ws.mc_node_cw_arena[0..num_classes],
             &mut ws.mc_node_cc_arena[0..num_classes],
@@ -1645,12 +2233,14 @@ fn build_tree_into_worker_buf(
         is_leaf: true,
         sum_grad: root_sum_grad,
         sum_hess: root_sum_hess,
-        sample_count: n_draw as u32,
+        sample_count: n_struct as u32,
+        range_start: root_range.start,
+        range_len: root_range.len,
         ..BuildNode::default()
     });
 
-    // If root cannot be split (zero weight, too few rows, pure class, or no non-trivial features),
-    // compile stump directly.
+    // If root cannot be split (zero weight, max_depth == 0, too few rows, pure class, or no
+    // non-trivial features), skip DFS directly.
     let can_split_root = can_node_attempt_split(
         ctx,
         root_range.len,
@@ -1668,29 +2258,19 @@ fn build_tree_into_worker_buf(
         let inv_w_root = 1.0 / root_sum_hess;
         // Regression gains are normalized by W_root and have squared target units.
         // Use the same draw (including bootstrap multiplicities) as the histograms.
-        let gain_floor = if let (ForestTask::Regression, Some(gh)) = (ctx.task, ctx.base_gh) {
-            let mean = root_sum_grad * inv_w_root;
-            let mut dispersion = 0.0;
-            for &row in &ws.indices.active()[root_range.as_range()] {
-                let sample = gh[row as usize];
-                let weight = f64::from(sample.hess);
-                if weight > 0.0 {
-                    // grad = weight * (target - global_mean). Center again on this draw
-                    // before squaring, avoiding subtraction of two near-equal moments.
-                    let residual = f64::from(sample.grad) - weight * mean;
-                    dispersion += residual * residual / weight;
-                }
-            }
-            64.0 * f64::EPSILON * (dispersion * inv_w_root)
+        let gain_floor = if ctx.task == ForestTask::Regression {
+            compute_regression_gain_floor(
+                ctx,
+                &ws.indices.active()[root_range.as_range()],
+                root_sum_grad,
+                inv_w_root,
+            )
         } else {
             MIN_SPLIT_GAIN_EPS
         };
-        let eval_params = SplitEvalParams {
-            min_samples_leaf: ctx.spec.min_samples_leaf,
-            min_impurity_decrease: ctx.spec.min_impurity_decrease.max(gain_floor),
-            inv_w_root,
-            strategy: ctx.spec.strategy,
-        };
+        let base_min_imp = ctx.spec.min_impurity_decrease.max(gain_floor);
+        let fallback_enabled =
+            ctx.spec.zero_gain_balanced_tiebreak && ctx.spec.min_impurity_decrease == 0.0;
         // Force deterministic `DataPartition` so `indices` stay monotone non-decreasing across
         // both 1T and NT (CART) and RF/ET workers.
         let det_partition_cfg = DeterminismConfig {
@@ -1722,6 +2302,16 @@ fn build_tree_into_worker_buf(
             let node_id = frame.node_id;
             let range = frame.range;
             let depth = frame.depth;
+
+            let allow_zero_gain_fallback = fallback_enabled
+                && node_has_target_variation(ctx, &ws.indices.active()[range.as_range()]);
+            let eval_params = SplitEvalParams {
+                min_samples_leaf: ctx.spec.min_samples_leaf,
+                min_impurity_decrease: base_min_imp,
+                inv_w_root,
+                cut_selection: ctx.spec.cut_selection,
+                allow_zero_gain_fallback,
+            };
 
             // Find best split for `node_id`.
             let best_opt = if ctx.use_subtraction {
@@ -1819,16 +2409,10 @@ fn build_tree_into_worker_buf(
             let child_depth = depth + 1;
 
             let (lg, lw, rg, rw) = if !is_mc {
-                let Some(base_gh) = ctx.base_gh else {
-                    return Err(ArborError::InvalidData {
-                        context: "build_tree_into_worker_buf",
-                        reason: "missing base_gh".to_string(),
-                    });
-                };
                 let (lg, lw) =
-                    sum_scalar_range(base_gh, &ws.indices.active()[left_range.as_range()]);
+                    sum_scalar_range_ctx(ctx, &ws.indices.active()[left_range.as_range()])?;
                 let (rg, rw) =
-                    sum_scalar_range(base_gh, &ws.indices.active()[right_range.as_range()]);
+                    sum_scalar_range_ctx(ctx, &ws.indices.active()[right_range.as_range()])?;
                 (lg, lw, rg, rw)
             } else {
                 let Some(labels) = ctx.labels else {
@@ -1841,14 +2425,14 @@ fn build_tree_into_worker_buf(
                 let r_off = right_id * num_classes;
                 let lw = sum_multiclass_range(
                     labels,
-                    ctx.sample_weight,
+                    ctx.sample_weight_f64,
                     &ws.indices.active()[left_range.as_range()],
                     &mut ws.mc_node_cw_arena[l_off..l_off + num_classes],
                     &mut ws.mc_node_cc_arena[l_off..l_off + num_classes],
                 );
                 let rw = sum_multiclass_range(
                     labels,
-                    ctx.sample_weight,
+                    ctx.sample_weight_f64,
                     &ws.indices.active()[right_range.as_range()],
                     &mut ws.mc_node_cw_arena[r_off..r_off + num_classes],
                     &mut ws.mc_node_cc_arena[r_off..r_off + num_classes],
@@ -1878,6 +2462,8 @@ fn build_tree_into_worker_buf(
                 sum_grad: lg,
                 sum_hess: lw,
                 sample_count: left_range.len as u32,
+                range_start: left_range.start,
+                range_len: left_range.len,
                 ..BuildNode::default()
             });
             ws.build_nodes.push(BuildNode {
@@ -1885,6 +2471,8 @@ fn build_tree_into_worker_buf(
                 sum_grad: rg,
                 sum_hess: rw,
                 sample_count: right_range.len as u32,
+                range_start: right_range.start,
+                range_len: right_range.len,
                 ..BuildNode::default()
             });
 
@@ -2039,10 +2627,284 @@ fn build_tree_into_worker_buf(
         }
     }
 
-    // 4. Compile DFS `build_nodes` into BFS topological order inside `ws.compiled_buf`
+    // 4. Phase 2 (Honesty): route I_2 down structure tree and bottom-up prune empty I_2 leaves.
+    let honest_zero_weight_root = if ctx.spec.honesty.is_some() {
+        phase2_honest_prune(ctx, ws)?
+    } else {
+        false
+    };
+
+    // 5. Phase 3: Compile DFS `build_nodes` into BFS topological order inside `ws.compiled_buf`,
+    //    compute subtraction-free Huygens `node_impurities()`, and record `est_leaf_ids`
     //    (zero heap allocations!).
-    compile_build_nodes_to_bfs(ctx, ws)?;
+    compile_build_nodes_to_bfs(ctx, ws, honest_zero_weight_root)?;
     Ok(())
+}
+
+/// Routes a single training row `row` down `ws.build_nodes` (quantized bin space) to its leaf index.
+#[inline]
+fn route_row_down_build_nodes(
+    dataset: &QuantizedDataset,
+    build_nodes: &[BuildNode],
+    quant_cat_bitsets: &[u64],
+    row: usize,
+) -> Result<usize> {
+    let mut u = 0usize;
+    loop {
+        let bn = build_nodes[u];
+        if bn.is_leaf {
+            return Ok(u);
+        }
+        let bin = dataset.bin_at(row, bn.feature as usize)?;
+        let goes_left = if bn.has_missing_bin && bin == bn.missing_bin {
+            bn.default_left
+        } else if bn.is_categorical {
+            let start = bn.cat_bitset_offset as usize;
+            let words = usize::from(bn.cat_bitset_words);
+            bitset_contains(&quant_cat_bitsets[start..start + words], usize::from(bin))
+        } else {
+            bin <= bn.threshold_bin
+        };
+        u = if goes_left {
+            bn.left_child as usize
+        } else {
+            bn.right_child as usize
+        };
+    }
+}
+
+/// Phase 2 honest estimation & bottom-up empty-$I_2$-leaf pruning (#6 §1.2).
+///
+/// Returns `true` if total $I_2$ weight $W_{I_2}(\text{root}) == 0.0$ (root collapsed to a 1-leaf stump).
+fn phase2_honest_prune(
+    ctx: &ForestSharedContextRef<'_>,
+    ws: &mut ForestWorkerWorkspace,
+) -> Result<bool> {
+    let n_est = ctx.n_est;
+    let num_classes = ctx.num_classes();
+    let is_mc = num_classes >= 3;
+    let nb_nodes = ws.build_nodes.len();
+
+    let mut w_i2_root = 0.0_f64;
+    match ctx.sample_weight_f64 {
+        Some(w_slice) => {
+            for &rid in &ws.est_indices[..n_est] {
+                w_i2_root += w_slice[rid as usize];
+            }
+        }
+        None => {
+            w_i2_root = n_est as f64;
+        }
+    }
+
+    if w_i2_root <= 0.0 {
+        ws.build_nodes[0] = BuildNode {
+            is_leaf: true,
+            sample_count: n_est as u32,
+            sum_hess: 0.0,
+            sum_grad: 0.0,
+            gain: 0.0,
+            ..BuildNode::default()
+        };
+        if is_mc {
+            ws.mc_node_cw_arena[0..num_classes].fill(0.0);
+        }
+        return Ok(true);
+    }
+
+    ws.est_count[..nb_nodes].fill(0);
+    ws.est_sum_hess[..nb_nodes].fill(0.0);
+    ws.est_sum_grad[..nb_nodes].fill(0.0);
+    if is_mc {
+        ws.est_mc_cw[..nb_nodes * num_classes].fill(0.0);
+    }
+
+    for j in 0..n_est {
+        let rid = ws.est_indices[j] as usize;
+        let w = ctx.sample_weight_f64.map_or(1.0_f64, |ws| ws[rid]);
+        if w <= 0.0 {
+            continue;
+        }
+        let u = route_row_down_build_nodes(
+            ctx.dataset,
+            &ws.build_nodes,
+            &ws.build_quant_cat_bitsets,
+            rid,
+        )?;
+        ws.est_count[u] += 1;
+        ws.est_sum_hess[u] += w;
+        match ctx.task {
+            ForestTask::Regression => {
+                ws.est_sum_grad[u] += w * (ctx.targets_f64[rid] - ctx.y_bar_0);
+            }
+            ForestTask::BinaryClassification(_) => {
+                ws.est_sum_grad[u] += w * ctx.targets_f64[rid];
+            }
+            ForestTask::MulticlassClassification { .. } => {
+                if let Some(labels) = ctx.labels {
+                    let c = usize::from(labels[rid]);
+                    ws.est_mc_cw[u * num_classes + c] += w;
+                }
+            }
+        }
+    }
+
+    // Reverse post-order pass (`parent < left_child < right_child` in DFS `build_nodes`).
+    for u in (0..nb_nodes).rev() {
+        let bn = ws.build_nodes[u];
+        if bn.is_leaf {
+            ws.build_nodes[u].sample_count = ws.est_count[u];
+            ws.build_nodes[u].sum_hess = ws.est_sum_hess[u];
+            ws.build_nodes[u].sum_grad = ws.est_sum_grad[u];
+            if is_mc {
+                let off = u * num_classes;
+                ws.mc_node_cw_arena[off..off + num_classes]
+                    .copy_from_slice(&ws.est_mc_cw[off..off + num_classes]);
+            }
+            continue;
+        }
+
+        let lc = bn.left_child as usize;
+        let rc = bn.right_child as usize;
+        let empty_l = ws.est_count[lc] == 0 || ws.est_sum_hess[lc] <= 0.0;
+        let empty_r = ws.est_count[rc] == 0 || ws.est_sum_hess[rc] <= 0.0;
+
+        if empty_l && empty_r {
+            ws.est_count[u] = 0;
+            ws.est_sum_hess[u] = 0.0;
+            ws.est_sum_grad[u] = 0.0;
+            ws.build_nodes[u].is_leaf = true;
+            ws.build_nodes[u].gain = 0.0;
+            ws.build_nodes[u].sample_count = 0;
+            ws.build_nodes[u].sum_hess = 0.0;
+            ws.build_nodes[u].sum_grad = 0.0;
+            if is_mc {
+                let off = u * num_classes;
+                ws.est_mc_cw[off..off + num_classes].fill(0.0);
+                ws.mc_node_cw_arena[off..off + num_classes].fill(0.0);
+            }
+        } else if empty_l ^ empty_r {
+            let surv = if empty_l { rc } else { lc };
+            ws.build_nodes[u] = ws.build_nodes[surv];
+            ws.est_count[u] = ws.est_count[surv];
+            ws.est_sum_hess[u] = ws.est_sum_hess[surv];
+            ws.est_sum_grad[u] = ws.est_sum_grad[surv];
+            if is_mc {
+                let u_off = u * num_classes;
+                let s_off = surv * num_classes;
+                for c in 0..num_classes {
+                    let v = ws.est_mc_cw[s_off + c];
+                    ws.est_mc_cw[u_off + c] = v;
+                    ws.mc_node_cw_arena[u_off + c] = v;
+                }
+            }
+        } else {
+            let cnt = ws.est_count[lc] + ws.est_count[rc];
+            let sh = ws.est_sum_hess[lc] + ws.est_sum_hess[rc];
+            let sg = ws.est_sum_grad[lc] + ws.est_sum_grad[rc];
+            ws.est_count[u] = cnt;
+            ws.est_sum_hess[u] = sh;
+            ws.est_sum_grad[u] = sg;
+            ws.build_nodes[u].sample_count = cnt;
+            ws.build_nodes[u].sum_hess = sh;
+            ws.build_nodes[u].sum_grad = sg;
+            if is_mc {
+                let u_off = u * num_classes;
+                let l_off = lc * num_classes;
+                let r_off = rc * num_classes;
+                for c in 0..num_classes {
+                    let v = ws.est_mc_cw[l_off + c] + ws.est_mc_cw[r_off + c];
+                    ws.est_mc_cw[u_off + c] = v;
+                    ws.mc_node_cw_arena[u_off + c] = v;
+                }
+            }
+        }
+    }
+
+    Ok(false)
+}
+
+#[inline]
+fn node_has_target_variation(ctx: &ForestSharedContextRef<'_>, indices: &[u32]) -> bool {
+    match ctx.task {
+        ForestTask::MulticlassClassification { .. } => {
+            // `can_node_attempt_split` already guarantees >= 2 positive-weight classes.
+            true
+        }
+        ForestTask::Regression | ForestTask::BinaryClassification(_) => {
+            let mut first: Option<f64> = None;
+            for &rid in indices {
+                let r = rid as usize;
+                let w = ctx.sample_weight_f64.map_or(1.0_f64, |ws| ws[r]);
+                if w > 0.0 {
+                    let y = ctx.targets_f64[r];
+                    match first {
+                        None => first = Some(y),
+                        Some(y0) if y != y0 => return true,
+                        _ => {}
+                    }
+                }
+            }
+            false
+        }
+    }
+}
+
+#[inline]
+fn compute_regression_gain_floor(
+    ctx: &ForestSharedContextRef<'_>,
+    indices: &[u32],
+    root_sum_grad: f64,
+    inv_w_root: f64,
+) -> f64 {
+    let mean = root_sum_grad * inv_w_root;
+    let mut dispersion = 0.0_f64;
+    if let Some(gh) = ctx.base_gh {
+        for &row in indices {
+            let sample = gh[row as usize];
+            let weight = f64::from(sample.hess);
+            if weight > 0.0 {
+                let residual = f64::from(sample.grad) - weight * mean;
+                dispersion += residual * residual / weight;
+            }
+        }
+    } else if let Some(gh) = ctx.base_gh_f64 {
+        for &row in indices {
+            let sample = gh[row as usize];
+            let weight = sample.hess;
+            if weight > 0.0 {
+                let residual = sample.grad - weight * mean;
+                dispersion += residual * residual / weight;
+            }
+        }
+    }
+    64.0 * f64::EPSILON * (dispersion * inv_w_root)
+}
+
+#[inline]
+fn sum_scalar_range_ctx(ctx: &ForestSharedContextRef<'_>, indices: &[u32]) -> Result<(f64, f64)> {
+    if let Some(base_gh) = ctx.base_gh {
+        Ok(sum_scalar_range(base_gh, indices))
+    } else if let Some(base_gh_f64) = ctx.base_gh_f64 {
+        Ok(sum_scalar_range_f64(base_gh_f64, indices))
+    } else {
+        Err(ArborError::InvalidData {
+            context: "sum_scalar_range_ctx",
+            reason: "missing base_gh for scalar task".to_string(),
+        })
+    }
+}
+
+#[inline]
+fn sum_scalar_range_f64(base_gh: &[GradHessF64], indices: &[u32]) -> (f64, f64) {
+    let mut sg = 0.0_f64;
+    let mut sh = 0.0_f64;
+    for &rid in indices {
+        let gh = base_gh[rid as usize];
+        sg += gh.grad;
+        sh += gh.hess;
+    }
+    (sg, sh)
 }
 
 #[inline]
@@ -2106,7 +2968,7 @@ fn sum_scalar_range(base_gh: &[GradHess], indices: &[u32]) -> (f64, f64) {
 #[inline]
 fn sum_multiclass_range(
     labels: &[u16],
-    sample_weight: Option<&[f32]>,
+    sample_weight: Option<&[f64]>,
     indices: &[u32],
     out_cw: &mut [f64],
     out_cc: &mut [u32],
@@ -2119,7 +2981,7 @@ fn sum_multiclass_range(
             for &rid in indices {
                 let r = rid as usize;
                 let c = usize::from(labels[r]);
-                let w = f64::from(weights[r]);
+                let w = weights[r];
                 out_cw[c] += w;
                 out_cc[c] += 1;
                 total_w += w;
@@ -2156,6 +3018,12 @@ fn subtract_full_slot_in_place(
     }
 }
 
+#[derive(Clone, Copy)]
+enum OrderedGradSlice<'a> {
+    F32(&'a [GradHess]),
+    F64(&'a [GradHessF64]),
+}
+
 /// Builds histograms across all `ExecutionGroup`s into `slot` (using `pool` in parallel when
 /// `pool.num_threads() > 1`, i.e., standalone CART).
 fn build_full_slot_histogram(
@@ -2172,19 +3040,43 @@ fn build_full_slot_histogram(
     let groups = ctx.dataset.execution_groups();
 
     if !is_mc {
-        let Some(base_gh) = ctx.base_gh else {
-            return Err(ArborError::InvalidData {
-                context: "build_full_slot_histogram",
-                reason: "missing base_gh".to_string(),
-            });
+        let ordered = match ctx.spec.grad_hess_precision {
+            GradHessPrecision::F32 => {
+                let Some(base_gh) = ctx.base_gh else {
+                    return Err(ArborError::InvalidData {
+                        context: "build_full_slot_histogram",
+                        reason: "missing base_gh".to_string(),
+                    });
+                };
+                let Some(og) = ws.ordered_grads.as_mut() else {
+                    return Err(ArborError::InvalidData {
+                        context: "build_full_slot_histogram",
+                        reason: "missing ordered_grads".to_string(),
+                    });
+                };
+                OrderedGradSlice::F32(gather_ordered_grads(og, base_gh, indices, pool)?)
+            }
+            GradHessPrecision::F64 => {
+                let Some(base_gh_f64) = ctx.base_gh_f64 else {
+                    return Err(ArborError::InvalidData {
+                        context: "build_full_slot_histogram",
+                        reason: "missing base_gh_f64".to_string(),
+                    });
+                };
+                let Some(og_f64) = ws.ordered_grads_f64.as_mut() else {
+                    return Err(ArborError::InvalidData {
+                        context: "build_full_slot_histogram",
+                        reason: "missing ordered_grads_f64".to_string(),
+                    });
+                };
+                OrderedGradSlice::F64(gather_ordered_grads_f64(
+                    og_f64,
+                    base_gh_f64,
+                    indices,
+                    pool,
+                )?)
+            }
         };
-        let Some(og) = ws.ordered_grads.as_mut() else {
-            return Err(ArborError::InvalidData {
-                context: "build_full_slot_histogram",
-                reason: "missing ordered_grads".to_string(),
-            });
-        };
-        let ordered = gather_ordered_grads(og, base_gh, indices, pool)?;
         let node = ws.build_nodes[node_id];
         let leaf_total = HistBin {
             sum_grad: node.sum_grad,
@@ -2314,7 +3206,7 @@ fn build_full_slot_histogram(
                         &ctx.dataset.column_metas()[f],
                         indices,
                         labels,
-                        ctx.sample_weight,
+                        ctx.sample_weight_f64,
                         node_cw,
                         node_cc,
                         &mut ws.mc_non_mfb_w,
@@ -2337,7 +3229,7 @@ fn build_full_slot_histogram(
                             sub_idx,
                             indices,
                             labels,
-                            ctx.sample_weight,
+                            ctx.sample_weight_f64,
                             node_cw,
                             node_cc,
                             &mut ws.mc_non_mfb_w,
@@ -2375,7 +3267,7 @@ fn build_scalar_execution_group(
     ctx: &ForestSharedContextRef<'_>,
     group: ExecutionGroup,
     indices: &[u32],
-    ordered: &[GradHess],
+    ordered: OrderedGradSlice<'_>,
     leaf_total: HistBin,
     slot_bins: &mut [HistBin],
     slot_counts: &mut [u32],
@@ -2384,34 +3276,62 @@ fn build_scalar_execution_group(
         ExecutionGroup::Single { feature } => {
             let f = feature as usize;
             let (fbins, fcnts) = ctx.layout.slice_feature_mut(f, slot_bins, slot_counts)?;
-            build_column_histogram_indexed(
-                &ctx.dataset.columns()[f],
-                &ctx.dataset.column_metas()[f],
-                indices,
-                ordered,
-                Some(true),
-                leaf_total,
-                fbins,
-                fcnts,
-                KernelBackend::Auto,
-            )
+            match ordered {
+                OrderedGradSlice::F32(ord) => build_column_histogram_indexed(
+                    &ctx.dataset.columns()[f],
+                    &ctx.dataset.column_metas()[f],
+                    indices,
+                    ord,
+                    Some(true),
+                    leaf_total,
+                    fbins,
+                    fcnts,
+                    KernelBackend::Auto,
+                ),
+                OrderedGradSlice::F64(ord) => build_column_histogram_indexed_f64(
+                    &ctx.dataset.columns()[f],
+                    &ctx.dataset.column_metas()[f],
+                    indices,
+                    ord,
+                    Some(true),
+                    leaf_total,
+                    fbins,
+                    fcnts,
+                    KernelBackend::Auto,
+                ),
+            }
         }
         ExecutionGroup::Bundle { bundle_id } => {
             let b_id = bundle_id as usize;
             let bm = &ctx.bundle_metas[b_id];
             let end = bm.group_slot_start + bm.group_slot_len;
-            ctx.dataset.bundles()[b_id].build_histograms_indexed(
-                indices,
-                ordered,
-                Some(true),
-                leaf_total,
-                bm.group_slot_start,
-                bm.eb_to_rel_slot_bin.as_slice(),
-                None,
-                false,
-                &mut slot_bins[bm.group_slot_start..end],
-                &mut slot_counts[bm.group_slot_start..end],
-            )
+            match ordered {
+                OrderedGradSlice::F32(ord) => ctx.dataset.bundles()[b_id].build_histograms_indexed(
+                    indices,
+                    ord,
+                    Some(true),
+                    leaf_total,
+                    bm.group_slot_start,
+                    bm.eb_to_rel_slot_bin.as_slice(),
+                    None,
+                    false,
+                    &mut slot_bins[bm.group_slot_start..end],
+                    &mut slot_counts[bm.group_slot_start..end],
+                ),
+                OrderedGradSlice::F64(ord) => ctx.dataset.bundles()[b_id]
+                    .build_histograms_indexed_f64(
+                        indices,
+                        ord,
+                        Some(true),
+                        leaf_total,
+                        bm.group_slot_start,
+                        bm.eb_to_rel_slot_bin.as_slice(),
+                        None,
+                        false,
+                        &mut slot_bins[bm.group_slot_start..end],
+                        &mut slot_counts[bm.group_slot_start..end],
+                    ),
+            }
         }
     }
 }
@@ -2422,7 +3342,7 @@ fn build_scalar_execution_group_local(
     group: ExecutionGroup,
     g_start: usize,
     indices: &[u32],
-    ordered: &[GradHess],
+    ordered: OrderedGradSlice<'_>,
     leaf_total: HistBin,
     local_bins: &mut [HistBin],
     local_counts: &mut [u32],
@@ -2431,33 +3351,61 @@ fn build_scalar_execution_group_local(
         ExecutionGroup::Single { feature } => {
             let f = feature as usize;
             let nb = usize::from(ctx.dataset.column_metas()[f].num_bins);
-            build_column_histogram_indexed(
-                &ctx.dataset.columns()[f],
-                &ctx.dataset.column_metas()[f],
-                indices,
-                ordered,
-                Some(true),
-                leaf_total,
-                &mut local_bins[..nb],
-                &mut local_counts[..nb],
-                KernelBackend::Auto,
-            )
+            match ordered {
+                OrderedGradSlice::F32(ord) => build_column_histogram_indexed(
+                    &ctx.dataset.columns()[f],
+                    &ctx.dataset.column_metas()[f],
+                    indices,
+                    ord,
+                    Some(true),
+                    leaf_total,
+                    &mut local_bins[..nb],
+                    &mut local_counts[..nb],
+                    KernelBackend::Auto,
+                ),
+                OrderedGradSlice::F64(ord) => build_column_histogram_indexed_f64(
+                    &ctx.dataset.columns()[f],
+                    &ctx.dataset.column_metas()[f],
+                    indices,
+                    ord,
+                    Some(true),
+                    leaf_total,
+                    &mut local_bins[..nb],
+                    &mut local_counts[..nb],
+                    KernelBackend::Auto,
+                ),
+            }
         }
         ExecutionGroup::Bundle { bundle_id } => {
             let b_id = bundle_id as usize;
             let bm = &ctx.bundle_metas[b_id];
-            ctx.dataset.bundles()[b_id].build_histograms_indexed(
-                indices,
-                ordered,
-                Some(true),
-                leaf_total,
-                g_start,
-                bm.eb_to_rel_slot_bin.as_slice(),
-                None,
-                false,
-                local_bins,
-                local_counts,
-            )
+            match ordered {
+                OrderedGradSlice::F32(ord) => ctx.dataset.bundles()[b_id].build_histograms_indexed(
+                    indices,
+                    ord,
+                    Some(true),
+                    leaf_total,
+                    g_start,
+                    bm.eb_to_rel_slot_bin.as_slice(),
+                    None,
+                    false,
+                    local_bins,
+                    local_counts,
+                ),
+                OrderedGradSlice::F64(ord) => ctx.dataset.bundles()[b_id]
+                    .build_histograms_indexed_f64(
+                        indices,
+                        ord,
+                        Some(true),
+                        leaf_total,
+                        g_start,
+                        bm.eb_to_rel_slot_bin.as_slice(),
+                        None,
+                        false,
+                        local_bins,
+                        local_counts,
+                    ),
+            }
         }
     }
 }
@@ -2565,19 +3513,38 @@ fn find_best_split_mtry_single_slot(
 
     // Gather ordered grads once for this node (Regression & Binary).
     if !is_mc {
-        let Some(base_gh) = ctx.base_gh else {
-            return Err(ArborError::InvalidData {
-                context: "find_best_split_mtry_single_slot",
-                reason: "missing base_gh".to_string(),
-            });
-        };
-        let Some(og) = ws.ordered_grads.as_mut() else {
-            return Err(ArborError::InvalidData {
-                context: "find_best_split_mtry_single_slot",
-                reason: "missing ordered_grads".to_string(),
-            });
-        };
-        let _ = og.gather_from_indices(base_gh, indices)?;
+        match ctx.spec.grad_hess_precision {
+            GradHessPrecision::F32 => {
+                let Some(base_gh) = ctx.base_gh else {
+                    return Err(ArborError::InvalidData {
+                        context: "find_best_split_mtry_single_slot",
+                        reason: "missing base_gh".to_string(),
+                    });
+                };
+                let Some(og) = ws.ordered_grads.as_mut() else {
+                    return Err(ArborError::InvalidData {
+                        context: "find_best_split_mtry_single_slot",
+                        reason: "missing ordered_grads".to_string(),
+                    });
+                };
+                let _ = og.gather_from_indices(base_gh, indices)?;
+            }
+            GradHessPrecision::F64 => {
+                let Some(base_gh_f64) = ctx.base_gh_f64 else {
+                    return Err(ArborError::InvalidData {
+                        context: "find_best_split_mtry_single_slot",
+                        reason: "missing base_gh_f64".to_string(),
+                    });
+                };
+                let Some(og_f64) = ws.ordered_grads_f64.as_mut() else {
+                    return Err(ArborError::InvalidData {
+                        context: "find_best_split_mtry_single_slot",
+                        reason: "missing ordered_grads_f64".to_string(),
+                    });
+                };
+                let _ = og_f64.gather_from_indices(base_gh_f64, indices)?;
+            }
+        }
     }
 
     let use_all_ordered = ctx.mtry >= n_nt;
@@ -2615,37 +3582,75 @@ fn find_best_split_mtry_single_slot(
         let nb = usize::from(meta.num_bins);
 
         let non_constant = if !is_mc {
-            let ordered = match ws.ordered_grads.as_ref() {
-                Some(og) => &og.as_slice()[..indices.len()],
-                None => {
-                    return Err(ArborError::InvalidData {
-                        context: "find_best_split_mtry_single_slot",
-                        reason: "missing ordered_grads".to_string(),
-                    });
+            match ctx.spec.grad_hess_precision {
+                GradHessPrecision::F32 => {
+                    let ordered = match ws.ordered_grads.as_ref() {
+                        Some(og) => &og.as_slice()[..indices.len()],
+                        None => {
+                            return Err(ArborError::InvalidData {
+                                context: "find_best_split_mtry_single_slot",
+                                reason: "missing ordered_grads".to_string(),
+                            });
+                        }
+                    };
+                    if let Some((bundle_id, sub_idx)) = ctx.dataset.feature_bundle_location(f) {
+                        build_single_bundled_scalar_hist(
+                            &ctx.dataset.bundles()[bundle_id as usize],
+                            sub_idx as usize,
+                            indices,
+                            ordered,
+                            leaf_total,
+                            &mut ws.scalar_single_bins[..nb],
+                            &mut ws.scalar_single_counts[..nb],
+                        )?;
+                    } else {
+                        build_column_histogram_indexed(
+                            &ctx.dataset.columns()[f],
+                            meta,
+                            indices,
+                            ordered,
+                            Some(true),
+                            leaf_total,
+                            &mut ws.scalar_single_bins[..nb],
+                            &mut ws.scalar_single_counts[..nb],
+                            KernelBackend::Auto,
+                        )?;
+                    }
                 }
-            };
-            if let Some((bundle_id, sub_idx)) = ctx.dataset.feature_bundle_location(f) {
-                build_single_bundled_scalar_hist(
-                    &ctx.dataset.bundles()[bundle_id as usize],
-                    sub_idx as usize,
-                    indices,
-                    ordered,
-                    leaf_total,
-                    &mut ws.scalar_single_bins[..nb],
-                    &mut ws.scalar_single_counts[..nb],
-                )?;
-            } else {
-                build_column_histogram_indexed(
-                    &ctx.dataset.columns()[f],
-                    meta,
-                    indices,
-                    ordered,
-                    Some(true),
-                    leaf_total,
-                    &mut ws.scalar_single_bins[..nb],
-                    &mut ws.scalar_single_counts[..nb],
-                    KernelBackend::Auto,
-                )?;
+                GradHessPrecision::F64 => {
+                    let ordered = match ws.ordered_grads_f64.as_ref() {
+                        Some(og) => &og.as_slice()[..indices.len()],
+                        None => {
+                            return Err(ArborError::InvalidData {
+                                context: "find_best_split_mtry_single_slot",
+                                reason: "missing ordered_grads_f64".to_string(),
+                            });
+                        }
+                    };
+                    if let Some((bundle_id, sub_idx)) = ctx.dataset.feature_bundle_location(f) {
+                        build_single_bundled_scalar_hist(
+                            &ctx.dataset.bundles()[bundle_id as usize],
+                            sub_idx as usize,
+                            indices,
+                            ordered,
+                            leaf_total,
+                            &mut ws.scalar_single_bins[..nb],
+                            &mut ws.scalar_single_counts[..nb],
+                        )?;
+                    } else {
+                        build_column_histogram_indexed_f64(
+                            &ctx.dataset.columns()[f],
+                            meta,
+                            indices,
+                            ordered,
+                            Some(true),
+                            leaf_total,
+                            &mut ws.scalar_single_bins[..nb],
+                            &mut ws.scalar_single_counts[..nb],
+                            KernelBackend::Auto,
+                        )?;
+                    }
+                }
             }
             evaluate_scalar_feature(
                 feat_u32,
@@ -2677,7 +3682,7 @@ fn find_best_split_mtry_single_slot(
                     sub_idx as usize,
                     indices,
                     labels,
-                    ctx.sample_weight,
+                    ctx.sample_weight_f64,
                     node_cw,
                     node_cc,
                     &mut ws.mc_non_mfb_w,
@@ -2692,7 +3697,7 @@ fn find_best_split_mtry_single_slot(
                     meta,
                     indices,
                     labels,
-                    ctx.sample_weight,
+                    ctx.sample_weight_f64,
                     node_cw,
                     node_cc,
                     &mut ws.mc_non_mfb_w,
@@ -2726,12 +3731,12 @@ fn find_best_split_mtry_single_slot(
 }
 
 /// Zero-allocation single-sub-feature histogram builder over an EFB [`FeatureBundle`] for
-/// Regression & Binary ($K = 2$).
-fn build_single_bundled_scalar_hist(
+/// Regression & Binary ($K = 2$), generic over [`GradSample`] (`GradHess` or `GradHessF64`).
+fn build_single_bundled_scalar_hist<G: GradSample>(
     bundle: &FeatureBundle,
     sub_idx: usize,
     indices: &[u32],
-    ordered_grads: &[GradHess],
+    ordered_grads: &[G],
     leaf_total: HistBin,
     out_hist: &mut [HistBin],
     out_counts: &mut [u32],
@@ -2759,9 +3764,9 @@ fn build_single_bundled_scalar_hist(
                 let eb = u16::from(b_slice[rid as usize]);
                 if eb >= lo_eb && eb < hi_eb {
                     let b = usize::from(sub.decode_bin(eb));
-                    out_hist[b].accumulate(gh);
+                    gh.accumulate_into(&mut out_hist[b]);
                     out_counts[b] += 1;
-                    non_mfb_sum.accumulate(gh);
+                    gh.accumulate_into(&mut non_mfb_sum);
                     non_mfb_count += 1;
                 }
             }
@@ -2772,9 +3777,9 @@ fn build_single_bundled_scalar_hist(
                 let eb = b_slice[rid as usize];
                 if eb >= lo_eb && eb < hi_eb {
                     let b = usize::from(sub.decode_bin(eb));
-                    out_hist[b].accumulate(gh);
+                    gh.accumulate_into(&mut out_hist[b]);
                     out_counts[b] += 1;
-                    non_mfb_sum.accumulate(gh);
+                    gh.accumulate_into(&mut non_mfb_sum);
                     non_mfb_count += 1;
                 }
             }
@@ -2792,9 +3797,9 @@ fn build_single_bundled_scalar_hist(
                 |eb, gh| {
                     if eb >= lo_eb && eb < hi_eb {
                         let b = usize::from(sub.decode_bin(eb));
-                        out_hist[b].accumulate(gh);
+                        gh.accumulate_into(&mut out_hist[b]);
                         out_counts[b] += 1;
-                        non_mfb_sum.accumulate(gh);
+                        gh.accumulate_into(&mut non_mfb_sum);
                         non_mfb_count += 1;
                     }
                 },
@@ -2813,9 +3818,9 @@ fn build_single_bundled_scalar_hist(
                 |eb, gh| {
                     if eb >= lo_eb && eb < hi_eb {
                         let b = usize::from(sub.decode_bin(eb));
-                        out_hist[b].accumulate(gh);
+                        gh.accumulate_into(&mut out_hist[b]);
                         out_counts[b] += 1;
-                        non_mfb_sum.accumulate(gh);
+                        gh.accumulate_into(&mut non_mfb_sum);
                         non_mfb_count += 1;
                     }
                 },
@@ -2838,7 +3843,7 @@ fn build_single_bundled_scalar_hist(
             for (&rid, &gh) in indices.iter().zip(ordered_grads.iter()) {
                 let b = usize::from(bundle.bin_at_sub(rid as usize, sub_idx)?);
                 if b == mfb {
-                    mfb_hist.accumulate(gh);
+                    gh.accumulate_into(&mut mfb_hist);
                 }
             }
             out_hist[mfb] = mfb_hist;
@@ -2851,15 +3856,15 @@ fn build_single_bundled_scalar_hist(
 /// Two-pointer / galloping merge between strictly ascending `sparse_rows` and monotone
 /// non-decreasing `indices` (supporting duplicate bagged indices).
 #[inline]
-fn scan_sparse_sorted_scalar<GetBin, Visit>(
+fn scan_sparse_sorted_scalar<G: GradSample, GetBin, Visit>(
     sparse_rows: &[u32],
     indices: &[u32],
-    ordered_grads: &[GradHess],
+    ordered_grads: &[G],
     get_bin: GetBin,
     mut visit: Visit,
 ) where
     GetBin: Fn(usize) -> u16,
-    Visit: FnMut(u16, GradHess),
+    Visit: FnMut(u16, G),
 {
     if indices.is_empty() || sparse_rows.is_empty() {
         return;
@@ -2974,7 +3979,7 @@ fn build_multiclass_unbundled_column(
     meta: &FeatureColumnMeta,
     indices: &[u32],
     labels: &[u16],
-    sample_weight: Option<&[f32]>,
+    sample_weight: Option<&[f64]>,
     node_cw: &[f64],
     node_cc: &[u32],
     non_mfb_w: &mut [f64],
@@ -3009,7 +4014,7 @@ fn build_multiclass_unbundled_column(
                     (byte >> 4) as usize
                 };
                 let c = usize::from(labels[r]);
-                let w = sample_weight.map_or(1.0_f64, |ws| f64::from(ws[r]));
+                let w = sample_weight.map_or(1.0_f64, |ws| ws[r]);
                 out_w[b * k + c] += w;
                 out_cc[b * k + c] += 1;
                 out_counts[b] += 1;
@@ -3021,7 +4026,7 @@ fn build_multiclass_unbundled_column(
                 let r = rid as usize;
                 let b = usize::from(b_slice[r]);
                 let c = usize::from(labels[r]);
-                let w = sample_weight.map_or(1.0_f64, |ws| f64::from(ws[r]));
+                let w = sample_weight.map_or(1.0_f64, |ws| ws[r]);
                 out_w[b * k + c] += w;
                 out_cc[b * k + c] += 1;
                 out_counts[b] += 1;
@@ -3033,7 +4038,7 @@ fn build_multiclass_unbundled_column(
                 let r = rid as usize;
                 let b = usize::from(b_slice[r]);
                 let c = usize::from(labels[r]);
-                let w = sample_weight.map_or(1.0_f64, |ws| f64::from(ws[r]));
+                let w = sample_weight.map_or(1.0_f64, |ws| ws[r]);
                 out_w[b * k + c] += w;
                 out_cc[b * k + c] += 1;
                 out_counts[b] += 1;
@@ -3057,7 +4062,7 @@ fn build_multiclass_unbundled_column(
                 |bin, r| {
                     let b = usize::from(bin);
                     let c = usize::from(labels[r]);
-                    let w = sample_weight.map_or(1.0_f64, |ws| f64::from(ws[r]));
+                    let w = sample_weight.map_or(1.0_f64, |ws| ws[r]);
                     out_w[b * k + c] += w;
                     out_cc[b * k + c] += 1;
                     out_counts[b] += 1;
@@ -3100,7 +4105,7 @@ fn build_multiclass_unbundled_column(
                 |bin, r| {
                     let b = usize::from(bin);
                     let c = usize::from(labels[r]);
-                    let w = sample_weight.map_or(1.0_f64, |ws| f64::from(ws[r]));
+                    let w = sample_weight.map_or(1.0_f64, |ws| ws[r]);
                     out_w[b * k + c] += w;
                     out_cc[b * k + c] += 1;
                     out_counts[b] += 1;
@@ -3136,7 +4141,7 @@ fn build_multiclass_bundled_subfeature(
     sub_idx: usize,
     indices: &[u32],
     labels: &[u16],
-    sample_weight: Option<&[f32]>,
+    sample_weight: Option<&[f64]>,
     node_cw: &[f64],
     node_cc: &[u32],
     non_mfb_w: &mut [f64],
@@ -3172,7 +4177,7 @@ fn build_multiclass_bundled_subfeature(
                 if eb >= lo_eb && eb < hi_eb {
                     let b = usize::from(sub.decode_bin(eb));
                     let c = usize::from(labels[r]);
-                    let w = sample_weight.map_or(1.0_f64, |ws| f64::from(ws[r]));
+                    let w = sample_weight.map_or(1.0_f64, |ws| ws[r]);
                     out_w[b * k + c] += w;
                     out_cc[b * k + c] += 1;
                     out_counts[b] += 1;
@@ -3190,7 +4195,7 @@ fn build_multiclass_bundled_subfeature(
                 if eb >= lo_eb && eb < hi_eb {
                     let b = usize::from(sub.decode_bin(eb));
                     let c = usize::from(labels[r]);
-                    let w = sample_weight.map_or(1.0_f64, |ws| f64::from(ws[r]));
+                    let w = sample_weight.map_or(1.0_f64, |ws| ws[r]);
                     out_w[b * k + c] += w;
                     out_cc[b * k + c] += 1;
                     out_counts[b] += 1;
@@ -3212,7 +4217,7 @@ fn build_multiclass_bundled_subfeature(
                     if eb >= lo_eb && eb < hi_eb {
                         let b = usize::from(sub.decode_bin(eb));
                         let c = usize::from(labels[r]);
-                        let w = sample_weight.map_or(1.0_f64, |ws| f64::from(ws[r]));
+                        let w = sample_weight.map_or(1.0_f64, |ws| ws[r]);
                         out_w[b * k + c] += w;
                         out_cc[b * k + c] += 1;
                         out_counts[b] += 1;
@@ -3235,7 +4240,7 @@ fn build_multiclass_bundled_subfeature(
                     if eb >= lo_eb && eb < hi_eb {
                         let b = usize::from(sub.decode_bin(eb));
                         let c = usize::from(labels[r]);
-                        let w = sample_weight.map_or(1.0_f64, |ws| f64::from(ws[r]));
+                        let w = sample_weight.map_or(1.0_f64, |ws| ws[r]);
                         out_w[b * k + c] += w;
                         out_cc[b * k + c] += 1;
                         out_counts[b] += 1;
@@ -3270,7 +4275,7 @@ fn reconstruct_mc_mfb<BinLookupFn>(
     mfb: usize,
     indices: &[u32],
     labels: &[u16],
-    sample_weight: Option<&[f32]>,
+    sample_weight: Option<&[f64]>,
     node_cw: &[f64],
     node_cc: &[u32],
     non_mfb_w: &[f64],
@@ -3323,7 +4328,7 @@ where
             let r = rid as usize;
             if usize::from(bin_at_row(r)?) == mfb {
                 let c = usize::from(labels[r]);
-                let w = sample_weight.map_or(1.0_f64, |ws| f64::from(ws[r]));
+                let w = sample_weight.map_or(1.0_f64, |ws| ws[r]);
                 out_w[off + c] += w;
                 out_cc[off + c] += 1;
             }
@@ -3334,14 +4339,62 @@ where
 }
 
 /// Compiles DFS `ws.build_nodes` into BFS topological order (`0 < lc < rc < n_nodes`) inside
-/// `ws.compiled_buf` with zero heap allocations.
+/// `ws.compiled_buf`, computing subtraction-free Huygens `node_impurities()` and honest
+/// `est_leaf_ids` with zero heap allocations.
 fn compile_build_nodes_to_bfs(
     ctx: &ForestSharedContextRef<'_>,
     ws: &mut ForestWorkerWorkspace,
+    honest_zero_weight_root: bool,
 ) -> Result<()> {
     let n_trees_f = f64::from(ctx.spec.n_trees);
     let num_classes = ctx.num_classes();
-    let is_mc = num_classes >= 3;
+    let is_honest = ctx.spec.honesty.is_some();
+    let is_reg = ctx.task == ForestTask::Regression;
+
+    // Unconditionally finalize leaf/internal `(sum_grad, sum_hess)` from exact `f64` targets &
+    // weights on non-honest F32 regression/binary trees (matching honest F32, multiclass F32, and
+    // Exact). This guarantees `0`-ULP bit-identity across `leaf_membership: false` vs `true`,
+    // exact `0.0` pure-leaf `node_impurities()` on non-`f32`-exact `f64` targets, and `< 1e-12`
+    // Forest Kernel Identity while keeping the AVX2 F32 histogram split loop untouched.
+    if !is_honest && ctx.spec.grad_hess_precision == GradHessPrecision::F32 && num_classes <= 2 {
+        let nb_nodes = ws.build_nodes.len();
+        for u in (0..nb_nodes).rev() {
+            let bn = ws.build_nodes[u];
+            if bn.is_leaf {
+                let mut sg = 0.0_f64;
+                let mut sw = 0.0_f64;
+                let active = &ws.indices.active()[bn.range_start..bn.range_start + bn.range_len];
+                match ctx.task {
+                    ForestTask::Regression => {
+                        for &rid in active {
+                            let r = rid as usize;
+                            let w = ctx.sample_weight_f64.map_or(1.0_f64, |ws| ws[r]);
+                            sg += w * (ctx.targets_f64[r] - ctx.y_bar_0);
+                            sw += w;
+                        }
+                    }
+                    ForestTask::BinaryClassification(_) => {
+                        for &rid in active {
+                            let r = rid as usize;
+                            let w = ctx.sample_weight_f64.map_or(1.0_f64, |ws| ws[r]);
+                            sg += w * ctx.targets_f64[r];
+                            sw += w;
+                        }
+                    }
+                    ForestTask::MulticlassClassification { .. } => {}
+                }
+                ws.build_nodes[u].sum_grad = sg;
+                ws.build_nodes[u].sum_hess = sw;
+            } else {
+                let lc = bn.left_child as usize;
+                let rc = bn.right_child as usize;
+                ws.build_nodes[u].sum_grad =
+                    ws.build_nodes[lc].sum_grad + ws.build_nodes[rc].sum_grad;
+                ws.build_nodes[u].sum_hess =
+                    ws.build_nodes[lc].sum_hess + ws.build_nodes[rc].sum_hess;
+            }
+        }
+    }
 
     ws.bfs_queue.clear();
     ws.bfs_queue.push(BfsEntry {
@@ -3364,15 +4417,26 @@ fn compile_build_nodes_to_bfs(
         if bn.is_leaf {
             let leaf_id = leaf_id_counter;
             leaf_id_counter += 1;
+            if is_honest {
+                ws.build_to_bfs_leaf[entry.build_id] = leaf_id;
+                ws.build_to_bfs_node[entry.build_id] = bfs_idx;
+            } else if ctx.spec.leaf_membership {
+                ws.compiled_buf
+                    .leaf_ranges
+                    .push((bn.range_start, bn.range_len));
+            }
 
-            let (leaf_val_scaled, leaf_val_unscaled) = match ctx.task {
+            let (leaf_val_scaled, quant_unscaled) = match ctx.task {
                 ForestTask::Regression => {
-                    let unscaled = if bn.sum_hess > 0.0 {
-                        canonicalize_f64(ctx.y_bar_0 + bn.sum_grad / bn.sum_hess)
+                    let delta = if bn.sum_hess > 0.0 {
+                        bn.sum_grad / bn.sum_hess
                     } else {
-                        ctx.y_bar_0
+                        0.0
                     };
-                    (canonicalize_f64(unscaled / n_trees_f), unscaled)
+                    let unscaled = canonicalize_f64(ctx.y_bar_0 + delta);
+                    // Store centered `delta` in `QuantNode` so OOB averages `O(1)` residuals
+                    // before adding `y_bar_0` (`+1e13` invariance).
+                    (canonicalize_f64(unscaled / n_trees_f), delta)
                 }
                 ForestTask::BinaryClassification(_) => {
                     let unscaled = if bn.sum_hess > 0.0 {
@@ -3410,6 +4474,46 @@ fn compile_build_nodes_to_bfs(
                 }
             };
 
+            let node_imp = match ctx.task {
+                ForestTask::Regression => 0.0,
+                ForestTask::BinaryClassification(criterion) => {
+                    binary_node_impurity(criterion, bn.sum_grad, bn.sum_hess)
+                }
+                ForestTask::MulticlassClassification { criterion, .. } => {
+                    let off = entry.build_id * num_classes;
+                    multiclass_node_impurity(
+                        criterion,
+                        &ws.mc_node_cw_arena[off..off + num_classes],
+                        bn.sum_hess,
+                    )
+                }
+            };
+            ws.compiled_buf.node_impurities.push(node_imp);
+            if is_reg {
+                let idx_u = bfs_idx as usize;
+                ws.bfs_w[idx_u] = bn.sum_hess;
+                ws.bfs_delta[idx_u] = if bn.sum_hess > 0.0 {
+                    bn.sum_grad / bn.sum_hess
+                } else {
+                    0.0
+                };
+                ws.bfs_sse[idx_u] = 0.0;
+                if !is_honest && bn.sum_hess > 0.0 {
+                    let delta = ws.bfs_delta[idx_u];
+                    let mut sse = 0.0_f64;
+                    for &rid in &ws.indices.active()[bn.range_start..bn.range_start + bn.range_len]
+                    {
+                        let r = rid as usize;
+                        let w = ctx.sample_weight_f64.map_or(1.0_f64, |ws| ws[r]);
+                        if w > 0.0 {
+                            let d = (ctx.targets_f64[r] - ctx.y_bar_0) - delta;
+                            sse += w * d * d;
+                        }
+                    }
+                    ws.bfs_sse[idx_u] = sse;
+                }
+            }
+
             ws.compiled_buf
                 .nodes
                 .push(TreeNode::leaf(leaf_val_scaled, leaf_id, depth_u8));
@@ -3432,7 +4536,7 @@ fn compile_build_nodes_to_bfs(
                     cat_bitset_offset: 0,
                     left_child: LEAF_NODE_INDEX,
                     right_child_or_leaf_id: leaf_id,
-                    unscaled_value: leaf_val_unscaled,
+                    unscaled_value: quant_unscaled,
                 });
             }
         } else {
@@ -3449,7 +4553,7 @@ fn compile_build_nodes_to_bfs(
                 depth: entry.depth + 1,
             });
 
-            // Accumulate tree MDI feature importance.
+            // Accumulate tree MDI feature importance (retains I_1 `bn.gain` on surviving splits).
             ws.compiled_buf.tree_mdi[bn.feature as usize] += bn.gain;
 
             // Compute internal node `base_value` (for TreeNodeStat / TreeSHAP compatibility).
@@ -3493,6 +4597,32 @@ fn compile_build_nodes_to_bfs(
                         [ws.compiled_buf.node_base_probs_scaled.len() - num_classes]
                 }
             };
+
+            let node_imp = match ctx.task {
+                ForestTask::Regression => 0.0,
+                ForestTask::BinaryClassification(criterion) => {
+                    binary_node_impurity(criterion, bn.sum_grad, bn.sum_hess)
+                }
+                ForestTask::MulticlassClassification { criterion, .. } => {
+                    let off = entry.build_id * num_classes;
+                    multiclass_node_impurity(
+                        criterion,
+                        &ws.mc_node_cw_arena[off..off + num_classes],
+                        bn.sum_hess,
+                    )
+                }
+            };
+            ws.compiled_buf.node_impurities.push(node_imp);
+            if is_reg {
+                let idx_u = bfs_idx as usize;
+                ws.bfs_w[idx_u] = bn.sum_hess;
+                ws.bfs_delta[idx_u] = if bn.sum_hess > 0.0 {
+                    bn.sum_grad / bn.sum_hess
+                } else {
+                    0.0
+                };
+                ws.bfs_sse[idx_u] = 0.0;
+            }
 
             let feat_idx = bn.feature as usize;
             let mapper = &ctx.mappers[feat_idx];
@@ -3593,9 +4723,111 @@ fn compile_build_nodes_to_bfs(
         }
     }
 
-    let _ = is_mc;
+    // Route honest estimation draws to surviving BFS leaves for leaf membership & leaf SSE.
+    if is_honest && (is_reg || ctx.spec.leaf_membership) {
+        if honest_zero_weight_root {
+            ws.est_leaf_ids[..ctx.n_est].fill(0);
+        } else {
+            for j in 0..ctx.n_est {
+                let rid = ws.est_indices[j] as usize;
+                let u = route_row_down_build_nodes(
+                    ctx.dataset,
+                    &ws.build_nodes,
+                    &ws.build_quant_cat_bitsets,
+                    rid,
+                )?;
+                ws.est_leaf_ids[j] = ws.build_to_bfs_leaf[u];
+                if is_reg {
+                    let w = ctx.sample_weight_f64.map_or(1.0_f64, |ws| ws[rid]);
+                    if w > 0.0 {
+                        let bfs_idx = ws.build_to_bfs_node[u] as usize;
+                        let d = (ctx.targets_f64[rid] - ctx.y_bar_0) - ws.bfs_delta[bfs_idx];
+                        ws.bfs_sse[bfs_idx] += w * d * d;
+                    }
+                }
+            }
+        }
+    }
+
+    // Subtraction-free Huygens parallel-axis bottom-up merge for Regression `node_impurities()`.
+    if is_reg {
+        let n_nodes = ws.compiled_buf.nodes.len();
+        for idx in (0..n_nodes).rev() {
+            let node = &ws.compiled_buf.nodes[idx];
+            if !node.is_leaf() {
+                let lc = node.left_child as usize;
+                let rc = node.right_child() as usize;
+                let wl = ws.bfs_w[lc];
+                let wr = ws.bfs_w[rc];
+                let wp = ws.bfs_w[idx];
+                let between = if wl > 0.0 && wr > 0.0 && wp > 0.0 {
+                    let diff = ws.bfs_delta[lc] - ws.bfs_delta[rc];
+                    ((wl * wr) / wp) * (diff * diff)
+                } else {
+                    0.0
+                };
+                ws.bfs_sse[idx] = ws.bfs_sse[lc] + ws.bfs_sse[rc] + between;
+            }
+            ws.compiled_buf.node_impurities[idx] = if ws.bfs_w[idx] > 0.0 {
+                canonicalize_f64((ws.bfs_sse[idx] / ws.bfs_w[idx]).max(0.0))
+            } else {
+                0.0
+            };
+        }
+    }
+
     ws.compiled_buf.num_leaves = leaf_id_counter;
     Ok(())
+}
+
+/// Shift-invariant weighted OOB $R^2$ score over rows with `has_oob_row[r] != 0`.
+///
+/// Takes centered OOB prediction deltas `oob_deltas[r] = oob_pred[r] - y_bar_0` so large target
+/// offsets (e.g. `+1e13`) do not quantize `oob_pred[r]` prior to residual subtraction.
+/// Returns `f64::NAN` when zero rows have OOB predictions or total OOB weight is `<= 0.0`.
+pub(crate) fn compute_oob_regression_r2(
+    targets_f64: &[f64],
+    y_bar_0: f64,
+    oob_deltas: &[f64],
+    has_oob_row: &[u8],
+    sample_weight_f64: Option<&[f64]>,
+) -> f64 {
+    let n_rows = targets_f64.len();
+    let mut w_sum = 0.0_f64;
+    let mut wd_sum = 0.0_f64;
+    for r in 0..n_rows {
+        if has_oob_row[r] != 0 {
+            let w = sample_weight_f64.map_or(1.0_f64, |ws| ws[r]);
+            if w > 0.0 {
+                w_sum += w;
+                wd_sum += w * (targets_f64[r] - y_bar_0);
+            }
+        }
+    }
+    if !w_sum.is_finite() || w_sum <= 0.0 {
+        return f64::NAN;
+    }
+
+    let delta_bar = wd_sum / w_sum;
+    let mut ss_res = 0.0_f64;
+    let mut ss_tot = 0.0_f64;
+    for r in 0..n_rows {
+        if has_oob_row[r] != 0 {
+            let w = sample_weight_f64.map_or(1.0_f64, |ws| ws[r]);
+            if w > 0.0 {
+                let d_y = targets_f64[r] - y_bar_0;
+                let dr = d_y - oob_deltas[r];
+                let dt = d_y - delta_bar;
+                ss_res += w * dr * dr;
+                ss_tot += w * dt * dt;
+            }
+        }
+    }
+    if ss_tot == 0.0 {
+        0.0
+    } else {
+        1.0 - ss_res / ss_tot
+    }
 }
 
 /// Row-parallel `0`-ULP `1T == NT` Out-of-Bag evaluator (`M7-Trap-FOR-05`).
@@ -3606,13 +4838,13 @@ fn compute_oob_parallel(
     in_bag_bits: &[u64],
     words_per_tree: usize,
     task: ForestTask,
-    targets: &[f32],
+    y_bar_0: f64,
+    targets_f64: &[f64],
     labels: Option<&[u16]>,
-    sample_weight: Option<&[f32]>,
+    sample_weight_f64: Option<&[f64]>,
     pool: &ThreadPool,
 ) -> Result<(f64, Vec<f64>)> {
     let n_rows = dataset.n_rows();
-    let n_trees = quant_trees.len();
     let out_cols = match task {
         ForestTask::Regression => 1,
         ForestTask::BinaryClassification(_) => 2,
@@ -3698,48 +4930,26 @@ fn compute_oob_parallel(
 
     let oob_row_count: usize = has_oob_row.iter().map(|&f| usize::from(f)).sum();
     if oob_row_count == 0 {
-        return Err(ArborError::InvalidData {
-            context: "oob_score",
-            reason: format!(
-                "no out-of-bag rows observed across {n_trees} trees; increase n_trees or reduce max_samples"
-            ),
-        });
+        // #18.2: zero OOB rows returns `NaN` score and all-`NaN` OOB predictions without error.
+        return Ok((f64::NAN, oob_out));
     }
 
     // Strict ascending sequential row reduction guarantees `0`-ULP `1T == NT` OOB score.
     let score = match task {
         ForestTask::Regression => {
-            let mut w_sum = 0.0_f64;
-            let mut wy_sum = 0.0_f64;
-            for r in 0..n_rows {
-                if has_oob_row[r] != 0 {
-                    let w = sample_weight.map_or(1.0_f64, |ws| f64::from(ws[r]));
-                    w_sum += w;
-                    wy_sum += w * f64::from(targets[r]);
+            let r2 = compute_oob_regression_r2(
+                targets_f64,
+                y_bar_0,
+                &oob_out,
+                &has_oob_row,
+                sample_weight_f64,
+            );
+            for (pred, &flag) in oob_out.iter_mut().zip(has_oob_row.iter()) {
+                if flag != 0 {
+                    *pred = canonicalize_f64(y_bar_0 + *pred);
                 }
             }
-            if w_sum <= 0.0 {
-                0.0
-            } else {
-                let y_bar = wy_sum / w_sum;
-                let mut ss_res = 0.0_f64;
-                let mut ss_tot = 0.0_f64;
-                for r in 0..n_rows {
-                    if has_oob_row[r] != 0 {
-                        let w = sample_weight.map_or(1.0_f64, |ws| f64::from(ws[r]));
-                        let y = f64::from(targets[r]);
-                        let dr = y - oob_out[r];
-                        let dt = y - y_bar;
-                        ss_res += w * dr * dr;
-                        ss_tot += w * dt * dt;
-                    }
-                }
-                if ss_tot == 0.0 {
-                    0.0
-                } else {
-                    1.0 - ss_res / ss_tot
-                }
-            }
+            r2
         }
         ForestTask::BinaryClassification(_) | ForestTask::MulticlassClassification { .. } => {
             let Some(lbls) = labels else {
@@ -3752,7 +4962,7 @@ fn compute_oob_parallel(
             let mut correct_w = 0.0_f64;
             for r in 0..n_rows {
                 if has_oob_row[r] != 0 {
-                    let w = sample_weight.map_or(1.0_f64, |ws| f64::from(ws[r]));
+                    let w = sample_weight_f64.map_or(1.0_f64, |ws| ws[r]);
                     let probs = &oob_out[r * out_cols..(r + 1) * out_cols];
                     let pred = argmax_class(probs);
                     if pred == u32::from(lbls[r]) {
@@ -3764,7 +4974,7 @@ fn compute_oob_parallel(
             if total_w > 0.0 {
                 correct_w / total_w
             } else {
-                0.0
+                f64::NAN
             }
         }
     };
@@ -3794,17 +5004,22 @@ fn eval_oob_row_chunk(
 
         match task {
             ForestTask::Regression => {
-                let mut sum = 0.0_f64;
+                let mut sum_delta = 0.0_f64;
                 let mut cnt = 0usize;
                 for (t, qt) in quant_trees.iter().enumerate() {
                     if (in_bag_bits[t * words_per_tree + word_idx] & bit_mask) == 0 {
                         let leaf = qt.eval_leaf(dataset, r)?;
-                        sum += leaf.unscaled_value;
+                        sum_delta += leaf.unscaled_value;
                         cnt += 1;
                     }
                 }
                 if cnt > 0 {
-                    row_out[0] = if cnt == 1 { sum } else { sum / (cnt as f64) };
+                    let mean_delta = if cnt == 1 {
+                        sum_delta
+                    } else {
+                        sum_delta / (cnt as f64)
+                    };
+                    row_out[0] = mean_delta;
                     has_oob_slice[local_r] = 1;
                 } else {
                     row_out[0] = f64::NAN;

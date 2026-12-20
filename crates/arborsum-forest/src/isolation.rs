@@ -18,9 +18,9 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use arborsum_core::{
-    ArborError, FlatTree, LEAF_NODE_INDEX, PerThreadScratch, PostTransform, Result, RowBlockView,
-    RowMajorView, ThreadPool, TreeEnsemble, TreeNode, TreeNodeStat, Xoshiro256PlusPlus,
-    canonicalize_f64, validate_row_block_no_inf,
+    ArborError, ColMajorView, CsrView, FlatTree, LEAF_NODE_INDEX, PerThreadScratch, PostTransform,
+    Result, RowBlockView, RowMajorView, ThreadPool, TreeEnsemble, TreeNode, TreeNodeStat,
+    Xoshiro256PlusPlus, canonicalize_f64, validate_row_block_no_inf,
 };
 
 use crate::config::IsolationForestConfig;
@@ -726,9 +726,25 @@ impl IsolationForest {
     ///
     /// Rejects `±inf` upfront at the lexicographically earliest `(row, col)` while supporting
     /// `NaN` values cleanly via random missing routing (or `{all finite} vs {NaN}` isolation).
+    ///
+    /// # Errors
+    /// Returns [`ArborError`] if `view` is empty, contains `±inf`, or pool initialization fails.
     pub fn fit_block(&self, view: RowBlockView<'_>) -> Result<FittedIsolationForest> {
         let pool = ThreadPool::from_config(&self.config.parallelism)?;
-        validate_row_block_no_inf(view, Some(&pool), "IsolationForest::fit_block")?;
+        self.fit_block_with_pool(view, &pool)
+    }
+
+    /// Fits an Isolation Forest directly over raw continuous values in `view` using an existing
+    /// [`ThreadPool`].
+    ///
+    /// # Errors
+    /// Returns [`ArborError`] if `view` is empty or contains `±inf`.
+    pub fn fit_block_with_pool(
+        &self,
+        view: RowBlockView<'_>,
+        pool: &ThreadPool,
+    ) -> Result<FittedIsolationForest> {
+        validate_row_block_no_inf(view, Some(pool), "IsolationForest::fit_block_with_pool")?;
 
         let n_rows = view.n_rows();
         let n_cols = view.n_cols();
@@ -748,7 +764,7 @@ impl IsolationForest {
             (0..n_trees_usize).map(|_| Mutex::new(None)).collect();
         let first_err: Mutex<Option<ArborError>> = Mutex::new(None);
 
-        worker_scratch.for_each_dynamic(&pool, n_trees_usize, 1, |_tid, ws, tree_range| {
+        worker_scratch.for_each_dynamic(pool, n_trees_usize, 1, |_tid, ws, tree_range| {
             for t in tree_range {
                 if first_err
                     .lock()
@@ -801,7 +817,7 @@ impl IsolationForest {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
             else {
                 return Err(ArborError::InvalidData {
-                    context: "IsolationForest::fit_block",
+                    context: "IsolationForest::fit_block_with_pool",
                     reason: format!("missing built isolation tree {t}"),
                 });
             };
@@ -814,7 +830,7 @@ impl IsolationForest {
 
         // Calibrate `threshold` at the exact `(1.0 - contamination)` empirical training quantile.
         let mut train_scores = vec![0.0_f64; n_rows];
-        ensemble.predict_block_into(view, false, &mut train_scores, &pool)?;
+        ensemble.predict_block_into(view, false, &mut train_scores, pool)?;
         for s in &mut train_scores {
             *s = anomaly_score_from_mean_path(*s, normalization_c);
         }
@@ -834,7 +850,18 @@ impl IsolationForest {
     }
 
     /// Fits an Isolation Forest directly from a dense row-major `f32` matrix view.
+    ///
+    /// # Errors
+    /// Propagates any error from [`Self::fit_block`].
     pub fn fit_row_major_f32(&self, view: RowMajorView<'_, f32>) -> Result<FittedIsolationForest> {
+        self.fit_block(RowBlockView::from(view))
+    }
+
+    /// Fits an Isolation Forest directly from a dense row-major `f64` matrix view.
+    ///
+    /// # Errors
+    /// Propagates any error from [`Self::fit_block`].
+    pub fn fit_row_major_f64(&self, view: RowMajorView<'_, f64>) -> Result<FittedIsolationForest> {
         self.fit_block(RowBlockView::from(view))
     }
 }
@@ -860,6 +887,12 @@ impl FittedIsolationForest {
     #[inline]
     pub fn ensemble(&self) -> &TreeEnsemble {
         &self.ensemble
+    }
+
+    /// Consumes `self`, returning the underlying [`TreeEnsemble`].
+    #[inline]
+    pub fn into_ensemble(self) -> TreeEnsemble {
+        self.ensemble
     }
 
     /// Number of input features expected at inference.
@@ -936,6 +969,129 @@ impl FittedIsolationForest {
         Ok(())
     }
 
+    /// Pool-free sequential batch anomaly score evaluation over any [`RowBlockView`] into `out`.
+    ///
+    /// # Errors
+    /// Propagates any shape or invalid-float error from [`TreeEnsemble::predict_block_seq_into`].
+    pub fn anomaly_score_block_seq_into(
+        &self,
+        view: RowBlockView<'_>,
+        out: &mut [f64],
+    ) -> Result<()> {
+        self.ensemble.predict_block_seq_into(view, false, out)?;
+        let norm_c = self.normalization_c;
+        for s in out.iter_mut() {
+            *s = anomaly_score_from_mean_path(*s, norm_c);
+        }
+        Ok(())
+    }
+
+    /// Pool-free sequential batch anomaly score evaluation over a row-major `f32` matrix view.
+    ///
+    /// # Errors
+    /// Propagates any shape or invalid-float error.
+    pub fn anomaly_score_row_major_f32_seq_into(
+        &self,
+        view: RowMajorView<'_, f32>,
+        out: &mut [f64],
+    ) -> Result<()> {
+        self.ensemble
+            .predict_row_major_f32_seq_into(view, false, out)?;
+        let norm_c = self.normalization_c;
+        for s in out.iter_mut() {
+            *s = anomaly_score_from_mean_path(*s, norm_c);
+        }
+        Ok(())
+    }
+
+    /// Pool-free sequential batch anomaly score evaluation over a row-major `f64` matrix view.
+    ///
+    /// # Errors
+    /// Propagates any shape or invalid-float error.
+    pub fn anomaly_score_row_major_f64_seq_into(
+        &self,
+        view: RowMajorView<'_, f64>,
+        out: &mut [f64],
+    ) -> Result<()> {
+        self.ensemble
+            .predict_row_major_f64_seq_into(view, false, out)?;
+        let norm_c = self.normalization_c;
+        for s in out.iter_mut() {
+            *s = anomaly_score_from_mean_path(*s, norm_c);
+        }
+        Ok(())
+    }
+
+    /// Pool-free sequential batch anomaly score evaluation over a column-major `f32` matrix view.
+    ///
+    /// # Errors
+    /// Propagates any shape or invalid-float error.
+    pub fn anomaly_score_col_major_f32_seq_into(
+        &self,
+        view: ColMajorView<'_, f32>,
+        out: &mut [f64],
+    ) -> Result<()> {
+        self.ensemble
+            .predict_col_major_f32_seq_into(view, false, out)?;
+        let norm_c = self.normalization_c;
+        for s in out.iter_mut() {
+            *s = anomaly_score_from_mean_path(*s, norm_c);
+        }
+        Ok(())
+    }
+
+    /// Pool-free sequential batch anomaly score evaluation over a column-major `f64` matrix view.
+    ///
+    /// # Errors
+    /// Propagates any shape or invalid-float error.
+    pub fn anomaly_score_col_major_f64_seq_into(
+        &self,
+        view: ColMajorView<'_, f64>,
+        out: &mut [f64],
+    ) -> Result<()> {
+        self.ensemble
+            .predict_col_major_f64_seq_into(view, false, out)?;
+        let norm_c = self.normalization_c;
+        for s in out.iter_mut() {
+            *s = anomaly_score_from_mean_path(*s, norm_c);
+        }
+        Ok(())
+    }
+
+    /// Pool-free sequential batch anomaly score evaluation over a CSR `f32` matrix view.
+    ///
+    /// # Errors
+    /// Propagates any shape or invalid-float error.
+    pub fn anomaly_score_csr_f32_seq_into(
+        &self,
+        view: CsrView<'_, f32>,
+        out: &mut [f64],
+    ) -> Result<()> {
+        self.ensemble.predict_csr_f32_seq_into(view, false, out)?;
+        let norm_c = self.normalization_c;
+        for s in out.iter_mut() {
+            *s = anomaly_score_from_mean_path(*s, norm_c);
+        }
+        Ok(())
+    }
+
+    /// Pool-free sequential batch anomaly score evaluation over a CSR `f64` matrix view.
+    ///
+    /// # Errors
+    /// Propagates any shape or invalid-float error.
+    pub fn anomaly_score_csr_f64_seq_into(
+        &self,
+        view: CsrView<'_, f64>,
+        out: &mut [f64],
+    ) -> Result<()> {
+        self.ensemble.predict_csr_f64_seq_into(view, false, out)?;
+        let norm_c = self.normalization_c;
+        for s in out.iter_mut() {
+            *s = anomaly_score_from_mean_path(*s, norm_c);
+        }
+        Ok(())
+    }
+
     /// Computes anomaly scores for all rows in `view`.
     pub fn anomaly_score_block(&self, view: RowBlockView<'_>) -> Result<Vec<f64>> {
         if view.n_cols() != self.n_features() {
@@ -947,17 +1103,22 @@ impl FittedIsolationForest {
         }
         let mut out = vec![0.0_f64; view.n_rows()];
         let work = view.n_rows().saturating_mul(self.num_trees().max(1));
-        let pool = if work < CONVENIENCE_PARALLEL_PREDICT_WORK {
-            ThreadPool::new(1)?
+        if work < CONVENIENCE_PARALLEL_PREDICT_WORK {
+            self.anomaly_score_block_seq_into(view, &mut out)?;
         } else {
-            ThreadPool::from_config(&self.config.parallelism)?
-        };
-        self.anomaly_score_block_into(view, &mut out, &pool)?;
+            let pool = ThreadPool::from_config(&self.config.parallelism)?;
+            self.anomaly_score_block_into(view, &mut out, &pool)?;
+        }
         Ok(out)
     }
 
     /// Computes anomaly scores for a dense row-major `f32` matrix view.
     pub fn anomaly_score_row_major_f32(&self, view: RowMajorView<'_, f32>) -> Result<Vec<f64>> {
+        self.anomaly_score_block(RowBlockView::from(view))
+    }
+
+    /// Computes anomaly scores for a dense row-major `f64` matrix view.
+    pub fn anomaly_score_row_major_f64(&self, view: RowMajorView<'_, f64>) -> Result<Vec<f64>> {
         self.anomaly_score_block(RowBlockView::from(view))
     }
 
@@ -983,6 +1144,14 @@ impl FittedIsolationForest {
     pub fn predict_is_anomaly_row_major_f32(
         &self,
         view: RowMajorView<'_, f32>,
+    ) -> Result<Vec<bool>> {
+        self.predict_is_anomaly_block(RowBlockView::from(view))
+    }
+
+    /// Flags anomalies (`score >= self.threshold()`) for a dense row-major `f64` matrix view.
+    pub fn predict_is_anomaly_row_major_f64(
+        &self,
+        view: RowMajorView<'_, f64>,
     ) -> Result<Vec<bool>> {
         self.predict_is_anomaly_block(RowBlockView::from(view))
     }

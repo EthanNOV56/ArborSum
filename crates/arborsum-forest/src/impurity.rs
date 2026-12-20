@@ -21,8 +21,9 @@ use core::cmp::Ordering;
 
 use arborsum_core::kernels::vec_add_into;
 use arborsum_core::{
-    ArborError, FeatureColumnMeta, FeatureKind, GradHess, HistBin, Result, Xoshiro256PlusPlus,
-    canonicalize_f64, validate_l2_targets, validate_weights,
+    ArborError, FeatureColumnMeta, FeatureKind, FloatSlice, GradHess, GradHessF64,
+    GradHessPrecision, HistBin, Result, ThreadPool, Xoshiro256PlusPlus, canonicalize_f64,
+    validate_l2_targets_slice, validate_weights_slice, weighted_mean_f64_deterministic,
 };
 
 use crate::config::ClassificationCriterion;
@@ -49,9 +50,16 @@ pub(crate) enum ForestTask {
 
 /// Split search policy: optimal exhaustive scan (CART / RF) or randomized cuts (ExtraTrees).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SplitStrategy {
+pub(crate) enum CutSelection {
     Best,
     ExtraRandom { n_random_splits: u32 },
+}
+
+/// Precision-dispatched prepared per-sample `(grad, hess)` pairs for Regression and Binary tasks.
+#[derive(Clone, Debug)]
+pub(crate) enum PreparedGradHess {
+    F32(Vec<GradHess>),
+    F64(Vec<GradHessF64>),
 }
 
 /// Scalar node summary for Regression (`sum_grad = S_U`, `sum_hess = W_U`) and Binary
@@ -69,7 +77,8 @@ pub(crate) struct SplitEvalParams {
     pub min_samples_leaf: u32,
     pub min_impurity_decrease: f64,
     pub inv_w_root: f64,
-    pub strategy: SplitStrategy,
+    pub cut_selection: CutSelection,
+    pub allow_zero_gain_fallback: bool,
 }
 
 /// Zero-allocation winning split descriptor; categorical left-bitset payload lives in
@@ -101,6 +110,7 @@ pub(crate) struct SplitEvalScratch {
     active_bins: Vec<u16>,
     cand_cat_bitset: Vec<u64>,
     best_cat_bitset: Vec<u64>,
+    fallback_cat_bitset: Vec<u64>,
     et_subset_mask: Vec<u64>,
     mc_fin_w: Vec<f64>,
     mc_miss_w: Vec<f64>,
@@ -108,6 +118,7 @@ pub(crate) struct SplitEvalScratch {
     mc_right_w: Vec<f64>,
     mc_trial_w: Vec<f64>,
     best: Option<SplitCandidate>,
+    fallback: Option<(f64, SplitCandidate)>,
 }
 
 impl SplitEvalScratch {
@@ -121,6 +132,7 @@ impl SplitEvalScratch {
             active_bins: Vec::with_capacity(cat_cap),
             cand_cat_bitset: vec![0u64; cat_words],
             best_cat_bitset: vec![0u64; cat_words],
+            fallback_cat_bitset: vec![0u64; cat_words],
             et_subset_mask: vec![0u64; cat_words],
             mc_fin_w: vec![0.0_f64; mc_cap],
             mc_miss_w: vec![0.0_f64; mc_cap],
@@ -128,38 +140,67 @@ impl SplitEvalScratch {
             mc_right_w: vec![0.0_f64; mc_cap],
             mc_trial_w: vec![0.0_f64; mc_cap],
             best: None,
+            fallback: None,
         }
     }
 
     #[inline]
     pub(crate) fn reset_node(&mut self) {
         self.best = None;
+        self.fallback = None;
     }
 
     #[inline]
     pub(crate) fn best(&self) -> Option<SplitCandidate> {
-        self.best
+        self.best.or_else(|| self.fallback.map(|(_, c)| c))
     }
 
     #[inline]
     pub(crate) fn best_cat_bitset(&self) -> &[u64] {
-        match self.best {
-            Some(b) if b.is_categorical => &self.best_cat_bitset[..usize::from(b.cat_words)],
-            _ => &[],
+        if let Some(b) = self.best {
+            if b.is_categorical {
+                return &self.best_cat_bitset[..usize::from(b.cat_words)];
+            }
+            return &[];
         }
+        if let Some((_, fb)) = self.fallback
+            && fb.is_categorical
+        {
+            return &self.fallback_cat_bitset[..usize::from(fb.cat_words)];
+        }
+        &[]
     }
 
     #[inline]
-    fn try_accept_numerical(&mut self, cand: SplitCandidate, min_impurity_decrease: f64) {
-        if !cand.gain.is_finite() || cand.gain <= min_impurity_decrease {
+    fn try_accept_numerical(
+        &mut self,
+        cand: SplitCandidate,
+        w_l: f64,
+        w_r: f64,
+        params: &SplitEvalParams,
+    ) {
+        if cand.gain.is_finite() && cand.gain > params.min_impurity_decrease {
+            let replace = match self.best {
+                None => true,
+                Some(best) => is_better_candidate(&cand, &[], &best, &[]),
+            };
+            if replace {
+                self.best = Some(cand);
+            }
             return;
         }
-        let replace = match self.best {
-            None => true,
-            Some(best) => is_better_candidate(&cand, &[], &best, &[]),
-        };
-        if replace {
-            self.best = Some(cand);
+        if self.best.is_none() && params.allow_zero_gain_fallback && w_l > 0.0 && w_r > 0.0 {
+            let balance = w_l.min(w_r);
+            let fb_cand = SplitCandidate { gain: 0.0, ..cand };
+            let replace = match self.fallback {
+                None => true,
+                Some((best_bal, best_fb)) => {
+                    is_better_fallback(balance, &fb_cand, &[], best_bal, &best_fb, &[])
+                }
+            };
+            if replace {
+                self.fallback = Some((balance, fb_cand));
+            }
         }
     }
 
@@ -168,28 +209,83 @@ impl SplitEvalScratch {
         &mut self,
         cand: SplitCandidate,
         cat_words: usize,
-        min_impurity_decrease: f64,
+        w_l: f64,
+        w_r: f64,
+        params: &SplitEvalParams,
     ) {
-        if !cand.gain.is_finite() || cand.gain <= min_impurity_decrease {
+        if cand.gain.is_finite() && cand.gain > params.min_impurity_decrease {
+            let replace = match self.best {
+                None => true,
+                Some(best) => {
+                    let best_words = usize::from(best.cat_words);
+                    is_better_candidate(
+                        &cand,
+                        &self.cand_cat_bitset[..cat_words],
+                        &best,
+                        &self.best_cat_bitset[..best_words],
+                    )
+                }
+            };
+            if replace {
+                self.best_cat_bitset[..cat_words]
+                    .copy_from_slice(&self.cand_cat_bitset[..cat_words]);
+                self.best = Some(cand);
+            }
             return;
         }
-        let replace = match self.best {
-            None => true,
-            Some(best) => {
-                let best_words = usize::from(best.cat_words);
-                is_better_candidate(
-                    &cand,
-                    &self.cand_cat_bitset[..cat_words],
-                    &best,
-                    &self.best_cat_bitset[..best_words],
-                )
+        if self.best.is_none() && params.allow_zero_gain_fallback && w_l > 0.0 && w_r > 0.0 {
+            let balance = w_l.min(w_r);
+            let fb_cand = SplitCandidate { gain: 0.0, ..cand };
+            let replace = match self.fallback {
+                None => true,
+                Some((best_bal, best_fb)) => {
+                    let best_words = usize::from(best_fb.cat_words);
+                    is_better_fallback(
+                        balance,
+                        &fb_cand,
+                        &self.cand_cat_bitset[..cat_words],
+                        best_bal,
+                        &best_fb,
+                        &self.fallback_cat_bitset[..best_words],
+                    )
+                }
+            };
+            if replace {
+                self.fallback_cat_bitset[..cat_words]
+                    .copy_from_slice(&self.cand_cat_bitset[..cat_words]);
+                self.fallback = Some((balance, fb_cand));
             }
-        };
-        if replace {
-            self.best_cat_bitset[..cat_words].copy_from_slice(&self.cand_cat_bitset[..cat_words]);
-            self.best = Some(cand);
         }
     }
+}
+
+/// Strict total-order tie-breaker for zero-gain balanced fallback splits:
+/// `(balance DESC, feature ASC, threshold_bin ASC, default_left DESC, quant_left_bitset ASC)`.
+#[inline]
+fn is_better_fallback(
+    balance: f64,
+    cand: &SplitCandidate,
+    cand_bitset: &[u64],
+    best_bal: f64,
+    best: &SplitCandidate,
+    best_bitset: &[u64],
+) -> bool {
+    if balance != best_bal {
+        return balance > best_bal;
+    }
+    if cand.feature != best.feature {
+        return cand.feature < best.feature;
+    }
+    if cand.threshold_bin != best.threshold_bin {
+        return cand.threshold_bin < best.threshold_bin;
+    }
+    if cand.default_left != best.default_left {
+        return cand.default_left;
+    }
+    if cand.is_categorical && best.is_categorical {
+        return cand_bitset < best_bitset;
+    }
+    false
 }
 
 /// Strict total-order tie-breaker: `(gain DESC, feature ASC, threshold_bin ASC, default_left DESC,
@@ -317,40 +413,31 @@ pub fn encode_raw_categorical_bitset(
     Ok((offset, num_words_u16))
 }
 
-/// Validates regression targets and optional sample weights, computes the exact `f64` global
-/// weighted target mean $\bar{y}_0$, and packs centered `(w_i * (y_i - y_bar_0), w_i)` into
-/// immutable `GradHess` pairs (`M7-Trap-FOR-01`).
+/// Prepared regression targets & weights in canonicalized `f64` plus precision-matched `GradHess*`.
+pub(crate) struct PreparedRegressionData {
+    pub y_bar_0: f64,
+    pub base_gh: PreparedGradHess,
+    pub targets_f64: Vec<f64>,
+    pub weights_f64: Option<Vec<f64>>,
+}
+
+/// Validates regression targets and optional sample weights (`f32` or `f64`), computes the exact
+/// shift-invariant `f64` global weighted target mean $\bar{y}_0$, and packs centered
+/// `(w_i * (y_i - y_bar_0), w_i)` into [`PreparedGradHess`] (`F32` or `F64`).
 pub(crate) fn prepare_regression_targets(
-    targets: &[f32],
-    sample_weight: Option<&[f32]>,
+    targets: FloatSlice<'_>,
+    sample_weight: Option<FloatSlice<'_>>,
     n_rows: usize,
-) -> Result<(f64, Vec<GradHess>)> {
-    validate_l2_targets(targets, n_rows)?;
+    precision: GradHessPrecision,
+    block_size: usize,
+    pool: &ThreadPool,
+) -> Result<PreparedRegressionData> {
+    validate_l2_targets_slice(targets, n_rows)?;
     if let Some(w) = sample_weight {
-        validate_weights(w, n_rows)?;
+        validate_weights_slice(w, n_rows)?;
     }
 
-    let (sum_wy, sum_w) = match sample_weight {
-        Some(w) => {
-            let mut swy = 0.0_f64;
-            let mut sw = 0.0_f64;
-            for (&yi, &wi) in targets.iter().zip(w.iter()) {
-                let wf = f64::from(wi);
-                swy += wf * f64::from(yi);
-                sw += wf;
-            }
-            (swy, sw)
-        }
-        None => {
-            let mut sy = 0.0_f64;
-            for &yi in targets {
-                sy += f64::from(yi);
-            }
-            (sy, n_rows as f64)
-        }
-    };
-
-    let y_bar_0 = canonicalize_f64(sum_wy / sum_w);
+    let y_bar_0 = weighted_mean_f64_deterministic(targets, sample_weight, block_size, pool)?;
     if !y_bar_0.is_finite() {
         return Err(ArborError::InvalidData {
             context: "prepare_regression_targets",
@@ -358,46 +445,124 @@ pub(crate) fn prepare_regression_targets(
         });
     }
 
-    let mut base_gh = Vec::with_capacity(n_rows);
-    match sample_weight {
-        Some(w) => {
-            for (idx, (&yi, &wi)) in targets.iter().zip(w.iter()).enumerate() {
-                let g = (f64::from(wi) * (f64::from(yi) - y_bar_0)) as f32;
-                if !g.is_finite() {
-                    return Err(ArborError::InvalidFloat {
-                        context: "prepare_regression_targets",
-                        index: idx,
-                        value: f64::from(g),
-                    });
-                }
-                base_gh.push(GradHess::new(g, wi));
-            }
-        }
-        None => {
-            for (idx, &yi) in targets.iter().enumerate() {
-                let g = (f64::from(yi) - y_bar_0) as f32;
-                if !g.is_finite() {
-                    return Err(ArborError::InvalidFloat {
-                        context: "prepare_regression_targets",
-                        index: idx,
-                        value: f64::from(g),
-                    });
-                }
-                base_gh.push(GradHess::new(g, 1.0_f32));
-            }
-        }
+    let mut targets_f64 = Vec::with_capacity(n_rows);
+    for y in targets.iter_f64() {
+        targets_f64.push(canonicalize_f64(y));
     }
 
-    Ok((y_bar_0, base_gh))
+    let weights_f64 = sample_weight.map(|ws| {
+        let mut out = Vec::with_capacity(n_rows);
+        for w in ws.iter_f64() {
+            out.push(canonicalize_f64(w));
+        }
+        out
+    });
+
+    let base_gh = match precision {
+        GradHessPrecision::F32 => {
+            let mut gh = Vec::with_capacity(n_rows);
+            match weights_f64.as_deref() {
+                Some(w) => {
+                    for (idx, (&yi, &wi)) in targets_f64.iter().zip(w.iter()).enumerate() {
+                        let wf32 = wi as f32;
+                        if !wf32.is_finite() {
+                            return Err(ArborError::InvalidFloat {
+                                context: "prepare_regression_targets",
+                                index: idx,
+                                value: wi,
+                            });
+                        }
+                        let g64 = wi * (yi - y_bar_0);
+                        let g32 = g64 as f32;
+                        if !g32.is_finite() {
+                            return Err(ArborError::InvalidFloat {
+                                context: "prepare_regression_targets",
+                                index: idx,
+                                value: g64,
+                            });
+                        }
+                        gh.push(GradHess::new(g32, wf32));
+                    }
+                }
+                None => {
+                    for (idx, &yi) in targets_f64.iter().enumerate() {
+                        let g64 = yi - y_bar_0;
+                        let g32 = g64 as f32;
+                        if !g32.is_finite() {
+                            return Err(ArborError::InvalidFloat {
+                                context: "prepare_regression_targets",
+                                index: idx,
+                                value: g64,
+                            });
+                        }
+                        gh.push(GradHess::new(g32, 1.0_f32));
+                    }
+                }
+            }
+            PreparedGradHess::F32(gh)
+        }
+        GradHessPrecision::F64 => {
+            let mut gh = Vec::with_capacity(n_rows);
+            match weights_f64.as_deref() {
+                Some(w) => {
+                    for (idx, (&yi, &wi)) in targets_f64.iter().zip(w.iter()).enumerate() {
+                        let g64 = wi * (yi - y_bar_0);
+                        if !g64.is_finite() {
+                            return Err(ArborError::InvalidFloat {
+                                context: "prepare_regression_targets",
+                                index: idx,
+                                value: g64,
+                            });
+                        }
+                        gh.push(GradHessF64::new(g64, wi));
+                    }
+                }
+                None => {
+                    for (idx, &yi) in targets_f64.iter().enumerate() {
+                        let g64 = yi - y_bar_0;
+                        if !g64.is_finite() {
+                            return Err(ArborError::InvalidFloat {
+                                context: "prepare_regression_targets",
+                                index: idx,
+                                value: g64,
+                            });
+                        }
+                        gh.push(GradHessF64::new(g64, 1.0_f64));
+                    }
+                }
+            }
+            PreparedGradHess::F64(gh)
+        }
+    };
+
+    Ok(PreparedRegressionData {
+        y_bar_0,
+        base_gh,
+        targets_f64,
+        weights_f64,
+    })
 }
 
-/// Validates integer-coded classification targets `0..K` (`2 <= K <= 4096`) and optional sample
-/// weights, returning `(num_classes, labels, optional_binary_base_gh)`.
+/// Prepared classification targets & weights (hard integer `0..K`, single-class binary folds, or
+/// opt-in soft `[0.0, 1.0]` binary targets).
+pub(crate) struct PreparedClassificationData {
+    pub num_classes: usize,
+    pub labels: Vec<u16>,
+    pub targets_f64: Vec<f64>,
+    pub binary_gh: Option<PreparedGradHess>,
+    pub weights_f64: Option<Vec<f64>>,
+}
+
+/// Validates classification targets (`f32` or `f64`) and optional sample weights, returning
+/// prepared labels, canonicalized `targets_f64`, optional binary [`PreparedGradHess`], and
+/// canonicalized `f64` weights.
 pub(crate) fn prepare_classification_targets(
-    targets: &[f32],
-    sample_weight: Option<&[f32]>,
+    targets: FloatSlice<'_>,
+    sample_weight: Option<FloatSlice<'_>>,
     n_rows: usize,
-) -> Result<(usize, Vec<u16>, Option<Vec<GradHess>>)> {
+    precision: GradHessPrecision,
+    soft_binary_targets: bool,
+) -> Result<PreparedClassificationData> {
     const CTX: &str = "prepare_classification_targets";
     if n_rows == 0 {
         return Err(ArborError::InvalidData {
@@ -413,36 +578,72 @@ pub(crate) fn prepare_classification_targets(
         });
     }
     if let Some(w) = sample_weight {
-        validate_weights(w, n_rows)?;
+        validate_weights_slice(w, n_rows)?;
     }
+
+    let weights_f64 = sample_weight.map(|ws| {
+        let mut out = Vec::with_capacity(n_rows);
+        for w in ws.iter_f64() {
+            out.push(canonicalize_f64(w));
+        }
+        out
+    });
 
     let mut labels = Vec::with_capacity(n_rows);
-    let mut max_class: u16 = 0;
-    for (idx, &y) in targets.iter().enumerate() {
-        if !y.is_finite() {
-            return Err(ArborError::InvalidFloat {
-                context: "targets",
-                index: idx,
-                value: f64::from(y),
-            });
-        }
-        let yf = canonicalize_f64(f64::from(y));
-        if yf < 0.0 || yf.fract() != 0.0 || yf >= (MAX_FOREST_CLASSES as f64) {
-            return Err(ArborError::InvalidData {
-                context: "targets",
-                reason: format!(
-                    "classification target at index {idx} must be an integer in 0..{MAX_FOREST_CLASSES}, got {yf}"
-                ),
-            });
-        }
-        let cls = yf as u16;
-        if cls > max_class {
-            max_class = cls;
-        }
-        labels.push(cls);
-    }
+    let mut targets_f64 = Vec::with_capacity(n_rows);
 
-    let num_classes = usize::from(max_class) + 1;
+    let num_classes = if soft_binary_targets {
+        for (idx, y) in targets.iter_f64().enumerate() {
+            if !y.is_finite() {
+                return Err(ArborError::InvalidFloat {
+                    context: "targets",
+                    index: idx,
+                    value: y,
+                });
+            }
+            let yf = canonicalize_f64(y);
+            if !(0.0..=1.0).contains(&yf) {
+                return Err(ArborError::InvalidData {
+                    context: "targets",
+                    reason: format!(
+                        "soft binary target at index {idx} must be in [0.0, 1.0], got {yf}"
+                    ),
+                });
+            }
+            targets_f64.push(yf);
+            labels.push(u16::from(yf >= 0.5));
+        }
+        2usize
+    } else {
+        let mut max_class: u16 = 0;
+        for (idx, y) in targets.iter_f64().enumerate() {
+            if !y.is_finite() {
+                return Err(ArborError::InvalidFloat {
+                    context: "targets",
+                    index: idx,
+                    value: y,
+                });
+            }
+            let yf = canonicalize_f64(y);
+            if yf < 0.0 || yf.fract() != 0.0 || yf >= (MAX_FOREST_CLASSES as f64) {
+                return Err(ArborError::InvalidData {
+                    context: "targets",
+                    reason: format!(
+                        "classification target at index {idx} must be an integer in 0..{MAX_FOREST_CLASSES}, got {yf}"
+                    ),
+                });
+            }
+            let cls = yf as u16;
+            if cls > max_class {
+                max_class = cls;
+            }
+            targets_f64.push(yf);
+            labels.push(cls);
+        }
+        // Single-class all-zero fold maps cleanly to binary K = 2 (`p_1 = 0.0`, symmetric with all-1).
+        (usize::from(max_class) + 1).max(2)
+    };
+
     if !(2..=MAX_FOREST_CLASSES).contains(&num_classes) {
         return Err(ArborError::InvalidData {
             context: "targets",
@@ -453,25 +654,68 @@ pub(crate) fn prepare_classification_targets(
     }
 
     let binary_gh = if num_classes == 2 {
-        let mut gh = Vec::with_capacity(n_rows);
-        match sample_weight {
-            Some(w) => {
-                for (&cls, &wi) in labels.iter().zip(w.iter()) {
-                    gh.push(GradHess::new(if cls == 1 { wi } else { 0.0_f32 }, wi));
+        match precision {
+            GradHessPrecision::F32 => {
+                let mut gh = Vec::with_capacity(n_rows);
+                match weights_f64.as_deref() {
+                    Some(w) => {
+                        for (idx, (&yi, &wi)) in targets_f64.iter().zip(w.iter()).enumerate() {
+                            let wf32 = wi as f32;
+                            if !wf32.is_finite() {
+                                return Err(ArborError::InvalidFloat {
+                                    context: "prepare_classification_targets",
+                                    index: idx,
+                                    value: wi,
+                                });
+                            }
+                            let g64 = wi * yi;
+                            let g32 = g64 as f32;
+                            if !g32.is_finite() {
+                                return Err(ArborError::InvalidFloat {
+                                    context: "prepare_classification_targets",
+                                    index: idx,
+                                    value: g64,
+                                });
+                            }
+                            gh.push(GradHess::new(g32, wf32));
+                        }
+                    }
+                    None => {
+                        for &yi in &targets_f64 {
+                            gh.push(GradHess::new(yi as f32, 1.0_f32));
+                        }
+                    }
                 }
+                Some(PreparedGradHess::F32(gh))
             }
-            None => {
-                for &cls in &labels {
-                    gh.push(GradHess::new(if cls == 1 { 1.0_f32 } else { 0.0_f32 }, 1.0));
+            GradHessPrecision::F64 => {
+                let mut gh = Vec::with_capacity(n_rows);
+                match weights_f64.as_deref() {
+                    Some(w) => {
+                        for (&yi, &wi) in targets_f64.iter().zip(w.iter()) {
+                            gh.push(GradHessF64::new(wi * yi, wi));
+                        }
+                    }
+                    None => {
+                        for &yi in &targets_f64 {
+                            gh.push(GradHessF64::new(yi, 1.0_f64));
+                        }
+                    }
                 }
+                Some(PreparedGradHess::F64(gh))
             }
         }
-        Some(gh)
     } else {
         None
     };
 
-    Ok((num_classes, labels, binary_gh))
+    Ok(PreparedClassificationData {
+        num_classes,
+        labels,
+        targets_f64,
+        binary_gh,
+        weights_f64,
+    })
 }
 
 /// Cancellation-free factored MSE impurity decrease:
@@ -543,6 +787,43 @@ pub fn binary_entropy_split_gain(
     ((parent_entropy - e_l - e_r) * inv_w_root).max(0.0)
 }
 
+/// Cancellation-free weighted binary natural-log entropy (nats):
+/// $E_{\ln}(W_U) = -\sum_{c \in \{0,1\}} W_{U,c} \ln(W_{U,c} / W_U) \ge 0$.
+#[inline]
+pub fn binary_weighted_entropy_ln(w1: f64, w_total: f64) -> f64 {
+    if w_total <= 0.0 {
+        return 0.0;
+    }
+    let c1 = w1.clamp(0.0, w_total);
+    let c0 = (w_total - c1).max(0.0);
+    let mut e = 0.0_f64;
+    if c0 > 0.0 && c0 < w_total {
+        e -= c0 * (c0 / w_total).ln();
+    }
+    if c1 > 0.0 && c1 < w_total {
+        e -= c1 * (c1 / w_total).ln();
+    }
+    e.max(0.0)
+}
+
+/// Natural-log binary entropy weighted impurity decrease (nats).
+#[inline]
+pub fn binary_entropy_ln_split_gain(
+    parent_entropy: f64,
+    w1_l: f64,
+    w_l: f64,
+    w1_r: f64,
+    w_r: f64,
+    inv_w_root: f64,
+) -> f64 {
+    if w_l <= 0.0 || w_r <= 0.0 {
+        return 0.0;
+    }
+    let e_l = binary_weighted_entropy_ln(w1_l, w_l);
+    let e_r = binary_weighted_entropy_ln(w1_r, w_r);
+    ((parent_entropy - e_l - e_r) * inv_w_root).max(0.0)
+}
+
 /// Cancellation-free multiclass ($K \ge 2$) Gini impurity decrease:
 /// $\Delta I_{\text{Gini}}(P \to L, R) = \frac{W_L W_R}{W_{\text{root}} W_P} \sum_{c=0}^{K-1}(p_{L,c} - p_{R,c})^2 \ge 0.0$.
 #[inline]
@@ -605,9 +886,96 @@ pub fn multiclass_entropy_split_gain(
     ((parent_entropy - e_l - e_r) * inv_w_root).max(0.0)
 }
 
+/// Cancellation-free weighted multiclass natural-log Shannon entropy (nats):
+/// $E_{\ln}(W_U) = -\sum_{c: W_{U,c} > 0} W_{U,c} \ln(W_{U,c} / W_U) \ge 0.0$.
+#[inline]
+pub fn multiclass_weighted_entropy_ln(class_w: &[f64], w_total: f64) -> f64 {
+    if w_total <= 0.0 {
+        return 0.0;
+    }
+    let inv_w = 1.0 / w_total;
+    let mut e = 0.0_f64;
+    for &wc in class_w {
+        if wc > 0.0 && wc < w_total {
+            let p = wc * inv_w;
+            if p > 0.0 && p < 1.0 {
+                e -= wc * p.ln();
+            }
+        }
+    }
+    e.max(0.0)
+}
+
+/// Natural-log multiclass Shannon entropy weighted impurity decrease (nats).
+#[inline]
+pub fn multiclass_entropy_ln_split_gain(
+    parent_entropy: f64,
+    left_w: &[f64],
+    w_l: f64,
+    right_w: &[f64],
+    w_r: f64,
+    inv_w_root: f64,
+) -> f64 {
+    if w_l <= 0.0 || w_r <= 0.0 {
+        return 0.0;
+    }
+    let e_l = multiclass_weighted_entropy_ln(left_w, w_l);
+    let e_r = multiclass_weighted_entropy_ln(right_w, w_r);
+    ((parent_entropy - e_l - e_r) * inv_w_root).max(0.0)
+}
+
+/// Evaluates per-node classification impurity $I(u) \ge 0.0$ for binary ($K = 2$) nodes.
+#[inline]
+pub(crate) fn binary_node_impurity(
+    criterion: ClassificationCriterion,
+    w1: f64,
+    w_total: f64,
+) -> f64 {
+    if w_total <= 0.0 {
+        return 0.0;
+    }
+    let imp = match criterion {
+        ClassificationCriterion::Gini => {
+            let p1 = (w1 / w_total).clamp(0.0, 1.0);
+            2.0 * p1 * (1.0 - p1)
+        }
+        ClassificationCriterion::Entropy => binary_weighted_entropy(w1, w_total) / w_total,
+        ClassificationCriterion::EntropyLn => binary_weighted_entropy_ln(w1, w_total) / w_total,
+    };
+    canonicalize_f64(imp.max(0.0))
+}
+
+/// Evaluates per-node classification impurity $I(u) \ge 0.0$ for multiclass ($K \ge 3$) nodes.
+#[inline]
+pub(crate) fn multiclass_node_impurity(
+    criterion: ClassificationCriterion,
+    class_w: &[f64],
+    w_total: f64,
+) -> f64 {
+    if w_total <= 0.0 {
+        return 0.0;
+    }
+    let imp = match criterion {
+        ClassificationCriterion::Gini => {
+            let inv_w = 1.0 / w_total;
+            let mut sum_sq = 0.0_f64;
+            for &wc in class_w {
+                let p = (wc * inv_w).clamp(0.0, 1.0);
+                sum_sq += p * p;
+            }
+            (1.0 - sum_sq).max(0.0)
+        }
+        ClassificationCriterion::Entropy => multiclass_weighted_entropy(class_w, w_total) / w_total,
+        ClassificationCriterion::EntropyLn => {
+            multiclass_weighted_entropy_ln(class_w, w_total) / w_total
+        }
+    };
+    canonicalize_f64(imp.max(0.0))
+}
+
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn eval_scalar_gain(
+pub(crate) fn eval_scalar_gain(
     task: ForestTask,
     parent_entropy: f64,
     s_l: f64,
@@ -625,13 +993,16 @@ fn eval_scalar_gain(
         ForestTask::BinaryClassification(ClassificationCriterion::Entropy) => {
             binary_entropy_split_gain(parent_entropy, s_l, w_l, s_r, w_r, inv_w_root)
         }
+        ForestTask::BinaryClassification(ClassificationCriterion::EntropyLn) => {
+            binary_entropy_ln_split_gain(parent_entropy, s_l, w_l, s_r, w_r, inv_w_root)
+        }
         ForestTask::MulticlassClassification { .. } => 0.0,
     }
 }
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn eval_multiclass_gain(
+pub(crate) fn eval_multiclass_gain(
     criterion: ClassificationCriterion,
     parent_entropy: f64,
     left_w: &[f64],
@@ -647,6 +1018,9 @@ fn eval_multiclass_gain(
         }
         ClassificationCriterion::Entropy => {
             multiclass_entropy_split_gain(parent_entropy, left_w, w_l, right_w, w_r, inv_w_root)
+        }
+        ClassificationCriterion::EntropyLn => {
+            multiclass_entropy_ln_split_gain(parent_entropy, left_w, w_l, right_w, w_r, inv_w_root)
         }
     }
 }
@@ -689,6 +1063,9 @@ pub(crate) fn evaluate_scalar_feature(
     let parent_entropy = match task {
         ForestTask::BinaryClassification(ClassificationCriterion::Entropy) => {
             binary_weighted_entropy(parent.sum_grad, parent.sum_hess)
+        }
+        ForestTask::BinaryClassification(ClassificationCriterion::EntropyLn) => {
+            binary_weighted_entropy_ln(parent.sum_grad, parent.sum_hess)
         }
         _ => 0.0,
     };
@@ -754,8 +1131,8 @@ fn evaluate_scalar_numerical(
     let fin_w = (parent.sum_hess - miss_w).max(0.0);
     let fin_n = parent.count.saturating_sub(miss_n);
 
-    match params.strategy {
-        SplitStrategy::Best => {
+    match params.cut_selection {
+        CutSelection::Best => {
             let mut pref_g = 0.0_f64;
             let mut pref_w = 0.0_f64;
             let mut pref_n = 0u32;
@@ -776,11 +1153,12 @@ fn evaluate_scalar_numerical(
                     // Direction 1: default_left = true (L = pref + miss, R = suf)
                     let l_n = pref_n + miss_n;
                     if l_n >= params.min_samples_leaf && suf_n >= params.min_samples_leaf {
+                        let wl = pref_w + miss_w;
                         let gain = eval_scalar_gain(
                             task,
                             parent_entropy,
                             pref_g + miss_g,
-                            pref_w + miss_w,
+                            wl,
                             suf_g,
                             suf_w,
                             parent.sum_hess,
@@ -796,19 +1174,22 @@ fn evaluate_scalar_numerical(
                                 missing_bin: meta.missing_bin,
                                 cat_words: 0,
                             },
-                            params.min_impurity_decrease,
+                            wl,
+                            suf_w,
+                            params,
                         );
                     }
                     // Direction 2: default_left = false (L = pref, R = suf + miss)
                     let r_n = suf_n + miss_n;
                     if pref_n >= params.min_samples_leaf && r_n >= params.min_samples_leaf {
+                        let wr = suf_w + miss_w;
                         let gain = eval_scalar_gain(
                             task,
                             parent_entropy,
                             pref_g,
                             pref_w,
                             suf_g + miss_g,
-                            suf_w + miss_w,
+                            wr,
                             parent.sum_hess,
                             params.inv_w_root,
                         );
@@ -822,7 +1203,9 @@ fn evaluate_scalar_numerical(
                                 missing_bin: meta.missing_bin,
                                 cat_words: 0,
                             },
-                            params.min_impurity_decrease,
+                            pref_w,
+                            wr,
+                            params,
                         );
                     }
                 } else if pref_n >= params.min_samples_leaf && suf_n >= params.min_samples_leaf {
@@ -846,7 +1229,9 @@ fn evaluate_scalar_numerical(
                             missing_bin: meta.missing_bin,
                             cat_words: 0,
                         },
-                        params.min_impurity_decrease,
+                        pref_w,
+                        suf_w,
+                        params,
                     );
                 }
             }
@@ -873,11 +1258,13 @@ fn evaluate_scalar_numerical(
                         missing_bin: meta.missing_bin,
                         cat_words: 0,
                     },
-                    params.min_impurity_decrease,
+                    fin_w,
+                    miss_w,
+                    params,
                 );
             }
         }
-        SplitStrategy::ExtraRandom { n_random_splits } => {
+        CutSelection::ExtraRandom { n_random_splits } => {
             let mut b_min = usize::MAX;
             let mut b_max = 0usize;
             for (b, &cnt) in counts[..k_fin].iter().enumerate() {
@@ -917,7 +1304,9 @@ fn evaluate_scalar_numerical(
                             missing_bin: meta.missing_bin,
                             cat_words: 0,
                         },
-                        params.min_impurity_decrease,
+                        fin_w,
+                        miss_w,
+                        params,
                     );
                 }
                 return;
@@ -941,11 +1330,12 @@ fn evaluate_scalar_numerical(
                 if miss_n > 0 {
                     let l_n = pref_n + miss_n;
                     if l_n >= params.min_samples_leaf && suf_n >= params.min_samples_leaf {
+                        let wl = pref_w + miss_w;
                         let gain = eval_scalar_gain(
                             task,
                             parent_entropy,
                             pref_g + miss_g,
-                            pref_w + miss_w,
+                            wl,
                             suf_g,
                             suf_w,
                             parent.sum_hess,
@@ -961,18 +1351,21 @@ fn evaluate_scalar_numerical(
                                 missing_bin: meta.missing_bin,
                                 cat_words: 0,
                             },
-                            params.min_impurity_decrease,
+                            wl,
+                            suf_w,
+                            params,
                         );
                     }
                     let r_n = suf_n + miss_n;
                     if pref_n >= params.min_samples_leaf && r_n >= params.min_samples_leaf {
+                        let wr = suf_w + miss_w;
                         let gain = eval_scalar_gain(
                             task,
                             parent_entropy,
                             pref_g,
                             pref_w,
                             suf_g + miss_g,
-                            suf_w + miss_w,
+                            wr,
                             parent.sum_hess,
                             params.inv_w_root,
                         );
@@ -986,7 +1379,9 @@ fn evaluate_scalar_numerical(
                                 missing_bin: meta.missing_bin,
                                 cat_words: 0,
                             },
-                            params.min_impurity_decrease,
+                            pref_w,
+                            wr,
+                            params,
                         );
                     }
                 } else if pref_n >= params.min_samples_leaf && suf_n >= params.min_samples_leaf {
@@ -1010,7 +1405,9 @@ fn evaluate_scalar_numerical(
                             missing_bin: meta.missing_bin,
                             cat_words: 0,
                         },
-                        params.min_impurity_decrease,
+                        pref_w,
+                        suf_w,
+                        params,
                     );
                 }
             }
@@ -1092,14 +1489,16 @@ fn evaluate_scalar_categorical(
                     cat_words: cat_words as u16,
                 },
                 cat_words,
-                params.min_impurity_decrease,
+                fin_w,
+                miss_w,
+                params,
             );
         }
         return;
     }
 
-    match params.strategy {
-        SplitStrategy::Best => {
+    match params.cut_selection {
+        CutSelection::Best => {
             // Exact Fisher / Breiman Theorem 4.5 optimal sort by `(mu_b, bin_id)`.
             scratch
                 .cat_entries
@@ -1132,11 +1531,12 @@ fn evaluate_scalar_categorical(
                 if miss_n > 0 {
                     let l_n = pref_n + miss_n;
                     if l_n >= params.min_samples_leaf && suf_n >= params.min_samples_leaf {
+                        let wl = pref_w + miss_w;
                         let gain = eval_scalar_gain(
                             task,
                             parent_entropy,
                             pref_g + miss_g,
-                            pref_w + miss_w,
+                            wl,
                             suf_g,
                             suf_w,
                             parent.sum_hess,
@@ -1153,18 +1553,21 @@ fn evaluate_scalar_categorical(
                                 cat_words: cat_words as u16,
                             },
                             cat_words,
-                            params.min_impurity_decrease,
+                            wl,
+                            suf_w,
+                            params,
                         );
                     }
                     let r_n = suf_n + miss_n;
                     if pref_n >= params.min_samples_leaf && r_n >= params.min_samples_leaf {
+                        let wr = suf_w + miss_w;
                         let gain = eval_scalar_gain(
                             task,
                             parent_entropy,
                             pref_g,
                             pref_w,
                             suf_g + miss_g,
-                            suf_w + miss_w,
+                            wr,
                             parent.sum_hess,
                             params.inv_w_root,
                         );
@@ -1179,7 +1582,9 @@ fn evaluate_scalar_categorical(
                                 cat_words: cat_words as u16,
                             },
                             cat_words,
-                            params.min_impurity_decrease,
+                            pref_w,
+                            wr,
+                            params,
                         );
                     }
                 } else if pref_n >= params.min_samples_leaf && suf_n >= params.min_samples_leaf {
@@ -1204,7 +1609,9 @@ fn evaluate_scalar_categorical(
                             cat_words: cat_words as u16,
                         },
                         cat_words,
-                        params.min_impurity_decrease,
+                        pref_w,
+                        suf_w,
+                        params,
                     );
                 }
             }
@@ -1237,11 +1644,13 @@ fn evaluate_scalar_categorical(
                         cat_words: cat_words as u16,
                     },
                     cat_words,
-                    params.min_impurity_decrease,
+                    fin_w,
+                    miss_w,
+                    params,
                 );
             }
         }
-        SplitStrategy::ExtraRandom { n_random_splits } => {
+        CutSelection::ExtraRandom { n_random_splits } => {
             let mask_words = m.div_ceil(64);
             for _ in 0..n_random_splits {
                 draw_uniform_proper_subset_mask(m, rng, &mut scratch.et_subset_mask[..mask_words]);
@@ -1270,11 +1679,12 @@ fn evaluate_scalar_categorical(
 
                 if miss_n > 0 {
                     if l_n + miss_n >= params.min_samples_leaf && r_n >= params.min_samples_leaf {
+                        let wl = l_w + miss_w;
                         let gain = eval_scalar_gain(
                             task,
                             parent_entropy,
                             l_g + miss_g,
-                            l_w + miss_w,
+                            wl,
                             r_g,
                             r_w,
                             parent.sum_hess,
@@ -1291,17 +1701,20 @@ fn evaluate_scalar_categorical(
                                 cat_words: cat_words as u16,
                             },
                             cat_words,
-                            params.min_impurity_decrease,
+                            wl,
+                            r_w,
+                            params,
                         );
                     }
                     if l_n >= params.min_samples_leaf && r_n + miss_n >= params.min_samples_leaf {
+                        let wr = r_w + miss_w;
                         let gain = eval_scalar_gain(
                             task,
                             parent_entropy,
                             l_g,
                             l_w,
                             r_g + miss_g,
-                            r_w + miss_w,
+                            wr,
                             parent.sum_hess,
                             params.inv_w_root,
                         );
@@ -1316,7 +1729,9 @@ fn evaluate_scalar_categorical(
                                 cat_words: cat_words as u16,
                             },
                             cat_words,
-                            params.min_impurity_decrease,
+                            l_w,
+                            wr,
+                            params,
                         );
                     }
                 } else if l_n >= params.min_samples_leaf && r_n >= params.min_samples_leaf {
@@ -1341,7 +1756,9 @@ fn evaluate_scalar_categorical(
                             cat_words: cat_words as u16,
                         },
                         cat_words,
-                        params.min_impurity_decrease,
+                        l_w,
+                        r_w,
+                        params,
                     );
                 }
             }
@@ -1402,6 +1819,7 @@ pub(crate) fn evaluate_multiclass_feature(
     let parent_entropy = match criterion {
         ClassificationCriterion::Gini => 0.0,
         ClassificationCriterion::Entropy => multiclass_weighted_entropy(parent_cw, parent_w),
+        ClassificationCriterion::EntropyLn => multiclass_weighted_entropy_ln(parent_cw, parent_w),
     };
 
     match meta.kind {
@@ -1470,11 +1888,12 @@ fn eval_mc_split_with_missing_numerical(
             )
             .is_ok()
         {
+            let wl = pref_w + miss_w;
             let gain = eval_multiclass_gain(
                 criterion,
                 parent_entropy,
                 &scratch.mc_trial_w,
-                pref_w + miss_w,
+                wl,
                 &scratch.mc_right_w,
                 suf_w,
                 parent_w,
@@ -1490,7 +1909,9 @@ fn eval_mc_split_with_missing_numerical(
                     missing_bin,
                     cat_words: 0,
                 },
-                params.min_impurity_decrease,
+                wl,
+                suf_w,
+                params,
             );
         }
         // Direction 2: default_left = false (L = pref, R = suf + miss)
@@ -1503,13 +1924,14 @@ fn eval_mc_split_with_missing_numerical(
             )
             .is_ok()
         {
+            let wr = suf_w + miss_w;
             let gain = eval_multiclass_gain(
                 criterion,
                 parent_entropy,
                 &scratch.mc_left_w,
                 pref_w,
                 &scratch.mc_trial_w,
-                suf_w + miss_w,
+                wr,
                 parent_w,
                 params.inv_w_root,
             );
@@ -1523,7 +1945,9 @@ fn eval_mc_split_with_missing_numerical(
                     missing_bin,
                     cat_words: 0,
                 },
-                params.min_impurity_decrease,
+                pref_w,
+                wr,
+                params,
             );
         }
     } else if pref_n >= params.min_samples_leaf && suf_n >= params.min_samples_leaf {
@@ -1547,7 +1971,9 @@ fn eval_mc_split_with_missing_numerical(
                 missing_bin,
                 cat_words: 0,
             },
-            params.min_impurity_decrease,
+            pref_w,
+            suf_w,
+            params,
         );
     }
 }
@@ -1580,11 +2006,12 @@ fn eval_mc_split_with_missing_categorical(
             )
             .is_ok()
         {
+            let wl = l_w + miss_w;
             let gain = eval_multiclass_gain(
                 criterion,
                 parent_entropy,
                 &scratch.mc_trial_w,
-                l_w + miss_w,
+                wl,
                 &scratch.mc_right_w,
                 r_w,
                 parent_w,
@@ -1601,7 +2028,9 @@ fn eval_mc_split_with_missing_categorical(
                     cat_words: cat_words as u16,
                 },
                 cat_words,
-                params.min_impurity_decrease,
+                wl,
+                r_w,
+                params,
             );
         }
         if l_n >= params.min_samples_leaf
@@ -1613,13 +2042,14 @@ fn eval_mc_split_with_missing_categorical(
             )
             .is_ok()
         {
+            let wr = r_w + miss_w;
             let gain = eval_multiclass_gain(
                 criterion,
                 parent_entropy,
                 &scratch.mc_left_w,
                 l_w,
                 &scratch.mc_trial_w,
-                r_w + miss_w,
+                wr,
                 parent_w,
                 params.inv_w_root,
             );
@@ -1634,7 +2064,9 @@ fn eval_mc_split_with_missing_categorical(
                     cat_words: cat_words as u16,
                 },
                 cat_words,
-                params.min_impurity_decrease,
+                l_w,
+                wr,
+                params,
             );
         }
     } else if l_n >= params.min_samples_leaf && r_n >= params.min_samples_leaf {
@@ -1659,7 +2091,9 @@ fn eval_mc_split_with_missing_categorical(
                 cat_words: cat_words as u16,
             },
             cat_words,
-            params.min_impurity_decrease,
+            l_w,
+            r_w,
+            params,
         );
     }
 }
@@ -1710,8 +2144,8 @@ fn evaluate_multiclass_numerical(
         fin_w += w;
     }
 
-    match params.strategy {
-        SplitStrategy::Best => {
+    match params.cut_selection {
+        CutSelection::Best => {
             scratch.mc_left_w.fill(0.0);
             let mut pref_w = 0.0_f64;
             let mut pref_n = 0u32;
@@ -1771,11 +2205,13 @@ fn evaluate_multiclass_numerical(
                         missing_bin: meta.missing_bin,
                         cat_words: 0,
                     },
-                    params.min_impurity_decrease,
+                    fin_w,
+                    miss_w,
+                    params,
                 );
             }
         }
-        SplitStrategy::ExtraRandom { n_random_splits } => {
+        CutSelection::ExtraRandom { n_random_splits } => {
             let mut b_min = usize::MAX;
             let mut b_max = 0usize;
             for (b, &cnt) in counts[..k_fin].iter().enumerate() {
@@ -1814,7 +2250,9 @@ fn evaluate_multiclass_numerical(
                             missing_bin: meta.missing_bin,
                             cat_words: 0,
                         },
-                        params.min_impurity_decrease,
+                        fin_w,
+                        miss_w,
+                        params,
                     );
                 }
                 return;
@@ -1944,14 +2382,16 @@ fn evaluate_multiclass_categorical(
                     cat_words: cat_words as u16,
                 },
                 cat_words,
-                params.min_impurity_decrease,
+                fin_w,
+                miss_w,
+                params,
             );
         }
         return;
     }
 
-    match params.strategy {
-        SplitStrategy::Best => {
+    match params.cut_selection {
+        CutSelection::Best => {
             if m <= 8 {
                 // Exact enumeration over all `2^(m - 1) - 1 <= 127` non-empty proper subsets
                 // (fixing `active_bins[m - 1]` to Right by symmetry; both missing placements tested).
@@ -2143,11 +2583,13 @@ fn evaluate_multiclass_categorical(
                         cat_words: cat_words as u16,
                     },
                     cat_words,
-                    params.min_impurity_decrease,
+                    fin_w,
+                    miss_w,
+                    params,
                 );
             }
         }
-        SplitStrategy::ExtraRandom { n_random_splits } => {
+        CutSelection::ExtraRandom { n_random_splits } => {
             let mask_words = m.div_ceil(64);
             for _ in 0..n_random_splits {
                 draw_uniform_proper_subset_mask(m, rng, &mut scratch.et_subset_mask[..mask_words]);

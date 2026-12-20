@@ -103,32 +103,41 @@
 
 pub mod builder;
 pub mod config;
+pub mod exact;
 pub mod impurity;
 pub mod isolation;
+pub mod membership;
 pub mod models;
 
 pub use arborsum_core::{
-    ArborError, BinMappers, BinningConfig, DeterminismConfig, FeatureKind, FlatTree,
-    ParallelismConfig, PostTransform, QuantizedDataset, Result, RowBlockView, RowMajorView,
-    ThreadPool, TreeEnsemble,
+    ArborError, BinMappers, BinningConfig, ColMajorView, CsrView, DeterminismConfig, FeatureKind,
+    FlatTree, FloatSlice, GradHessPrecision, ParallelismConfig, PostTransform, QuantizedDataset,
+    Result, RowBlockView, RowMajorView, TargetSlice, ThreadPool, TreeEnsemble, WeightSlice,
 };
 
 pub use builder::{CompiledForestTreeBuf, ForestBuilderWorkspace};
 pub use config::{
     CartConfig, ClassificationCriterion, ExtraTreesConfig, ForestConfig, ForestFitOptions,
-    IsolationForestConfig, MAX_FOREST_DEPTH, MaxFeatures, RandomForestConfig, RegressionCriterion,
-    SubsampleSpec,
+    HonestConfig, IsolationForestConfig, MAX_FOREST_DEPTH, MaxFeatures, RandomForestConfig,
+    RegressionCriterion, SplitStrategy, SubsampleSpec,
+};
+pub use exact::{
+    CustomFitError, ExactCustomForestBuilder, ExactCustomForestWorkspace, ExactForestWorkspace,
+    ExactSplitRule, FittedExactCustomForest, NodeSplitContext, NumericalSplitChoice,
+    SortedNumericalFeature, TreeSampleSplit,
 };
 pub use impurity::{
-    MAX_FOREST_CLASSES, MAX_RAW_CAT_BITSET_ID, MIN_SPLIT_GAIN_EPS, binary_entropy_split_gain,
-    binary_gini_split_gain, binary_weighted_entropy, bitset_contains,
-    encode_raw_categorical_bitset, mse_split_gain, multiclass_entropy_split_gain,
-    multiclass_gini_split_gain, multiclass_weighted_entropy,
+    MAX_FOREST_CLASSES, MAX_RAW_CAT_BITSET_ID, MIN_SPLIT_GAIN_EPS, binary_entropy_ln_split_gain,
+    binary_entropy_split_gain, binary_gini_split_gain, binary_weighted_entropy,
+    binary_weighted_entropy_ln, bitset_contains, encode_raw_categorical_bitset, mse_split_gain,
+    multiclass_entropy_ln_split_gain, multiclass_entropy_split_gain, multiclass_gini_split_gain,
+    multiclass_weighted_entropy, multiclass_weighted_entropy_ln,
 };
 pub use isolation::{
     FittedIsolationForest, IsolationBuilderWorkspace, IsolationForest,
     anomaly_score_from_mean_path, average_path_length,
 };
+pub use membership::{ForestLeafMembership, SparseKernelWeights};
 pub use models::{
     CartClassifier, CartRegressor, ExtraTreesClassifier, ExtraTreesRegressor, FittedCartClassifier,
     FittedCartRegressor, FittedExtraTreesClassifier, FittedExtraTreesRegressor,
@@ -162,6 +171,10 @@ mod tests {
         assert_send_sync::<FittedExtraTreesClassifier>();
         assert_send_sync::<IsolationForest>();
         assert_send_sync::<FittedIsolationForest>();
+        assert_send_sync::<FittedExactCustomForest>();
+        assert_send_sync::<ForestLeafMembership>();
+        assert_send_sync::<SparseKernelWeights>();
+        assert_send_sync::<ExactForestWorkspace>();
     }
 
     fn r2_score(preds: &[f64], targets: &[f32]) -> f64 {
@@ -337,16 +350,17 @@ mod tests {
             50
         );
 
-        // CartConfig rejections.
-        for bad_depth in [0, MAX_FOREST_DEPTH + 1] {
-            assert!(matches!(
-                CartConfig::default().with_max_depth(bad_depth).validate(),
-                Err(ArborError::InvalidConfig {
-                    field: "max_depth",
-                    ..
-                })
-            ));
-        }
+        // CartConfig accepts max_depth = Some(0) and rejects > MAX_FOREST_DEPTH.
+        assert!(CartConfig::default().with_max_depth(0).validate().is_ok());
+        assert!(matches!(
+            CartConfig::default()
+                .with_max_depth(MAX_FOREST_DEPTH + 1)
+                .validate(),
+            Err(ArborError::InvalidConfig {
+                field: "max_depth",
+                ..
+            })
+        ));
         assert!(matches!(
             CartConfig::default().with_min_samples_split(1).validate(),
             Err(ArborError::InvalidConfig {
@@ -1752,8 +1766,11 @@ mod tests {
         .unwrap()
         .fit_row_major_f32(u16_view, &y_u16)
         .unwrap();
-        assert!(rf_u16.bin_mappers()[0].num_bins() > 256);
-        assert!(rf_u16.bin_mappers()[1].num_bins() <= 16);
+        let mappers = rf_u16
+            .bin_mappers()
+            .expect("Histogram mode stores BinMappers");
+        assert!(mappers[0].num_bins() > 256);
+        assert!(mappers[1].num_bins() <= 16);
         assert!(rf_u16.oob_score().unwrap() > 0.95);
     }
 
@@ -1906,8 +1923,8 @@ mod tests {
         assert_eq!(iso_one.normalization_c(), 0.0);
         assert_eq!(iso_one.anomaly_score_row_f32(&[1.0, 2.0]).unwrap(), 0.5);
 
-        // Zero OOB rows observed -> explicit `ArborError::InvalidData` (never NaN OOB score).
-        let no_oob_err = ExtraTreesRegressor::new(
+        // Zero OOB rows observed -> returns `Some(NaN)` OOB score and all-`NaN` predictions without `Err` (#18.2).
+        let no_oob = ExtraTreesRegressor::new(
             ExtraTreesConfig::default()
                 .with_n_trees(4)
                 .with_bootstrap(false)
@@ -1916,14 +1933,9 @@ mod tests {
         )
         .unwrap()
         .fit_row_major_f32(const_view, &const_y)
-        .unwrap_err();
-        assert!(matches!(
-            no_oob_err,
-            ArborError::InvalidData {
-                context: "oob_score",
-                ..
-            }
-        ));
+        .unwrap();
+        assert!(no_oob.oob_score().unwrap().is_nan());
+        assert!(no_oob.oob_predictions().unwrap().iter().all(|v| v.is_nan()));
 
         // 3. IsolationForest 0-ULP layout parity across RowMajor, ColMajor, and Csr + .arbor roundtrip!
         let mut rng = Xoshiro256PlusPlus::from_seed(778);

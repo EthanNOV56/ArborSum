@@ -8,13 +8,16 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::alloc::System;
 
 use arborsum_core::{
-    BinningConfig, DeterminismConfig, QuantizedDataset, RowBlockView, RowMajorView,
-    SyntheticDataset, SyntheticSpec, ThreadPool, WorkloadKind, WorkloadScale, Xoshiro256PlusPlus,
+    BinningConfig, DeterminismConfig, FloatSlice, GradHessPrecision, QuantizedDataset,
+    RowBlockView, RowMajorView, SyntheticDataset, SyntheticSpec, ThreadPool, WorkloadKind,
+    WorkloadScale, Xoshiro256PlusPlus,
 };
 use arborsum_forest::{
-    ClassificationCriterion, ForestBuilderWorkspace, IsolationBuilderWorkspace, IsolationForest,
-    IsolationForestConfig, MaxFeatures, RandomForestClassifier, RandomForestConfig,
-    RandomForestRegressor, SubsampleSpec,
+    ClassificationCriterion, ExactCustomForestBuilder, ExactCustomForestWorkspace,
+    ExactForestWorkspace, ExactSplitRule, ForestBuilderWorkspace, HonestConfig,
+    IsolationBuilderWorkspace, IsolationForest, IsolationForestConfig, MaxFeatures,
+    NodeSplitContext, NumericalSplitChoice, RandomForestClassifier, RandomForestConfig,
+    RandomForestRegressor, SortedNumericalFeature, SubsampleSpec, TreeSampleSplit,
 };
 
 struct CountingAllocator;
@@ -408,5 +411,295 @@ fn m7_t10_zero_heap_allocations_across_forest_builders_isolation_and_batch_infer
             iso.anomaly_score_block_into(RowBlockView::from(reg_view), &mut out_iso, &pool4)
                 .unwrap();
         });
+        assert_zero_alloc("RF reg predict_block_seq_into", || {
+            rf_reg
+                .predict_block_seq_into(RowBlockView::from(reg_view), &mut out_reg)
+                .unwrap();
+        });
+        assert_zero_alloc("RF K=2 predict_proba_block_seq_into", || {
+            rf_bin
+                .predict_proba_block_seq_into(RowBlockView::from(cat_view), &mut out_bin)
+                .unwrap();
+        });
+        assert_zero_alloc("RF K=4 predict_proba_block_seq_into", || {
+            rf_mc
+                .predict_proba_block_seq_into(RowBlockView::from(cat_view), &mut out_mc)
+                .unwrap();
+        });
+        assert_zero_alloc("IsolationForest anomaly_score_block_seq_into", || {
+            iso.anomaly_score_block_seq_into(RowBlockView::from(reg_view), &mut out_iso)
+                .unwrap();
+        });
+    }
+
+    // G. Native `f64` targets & weights (`GradHessPrecision::F64`) + Honesty in
+    //    `ForestBuilderWorkspace` (`mtry=All` & `mtry=Sqrt`) on 1T & 4T.
+    {
+        let y_f64: Vec<f64> = reg_synth.targets.iter().map(|&y| f64::from(y)).collect();
+        let w_f64: Vec<f64> = (0..reg_synth.n_rows)
+            .map(|i| 1.0 + ((i % 5) as f64) * 0.25)
+            .collect();
+        for (label, mf, honesty) in [
+            ("F64 mtry=All", MaxFeatures::All, None),
+            ("F64 mtry=Sqrt", MaxFeatures::Sqrt, None),
+            (
+                "F64 honest bootstrap",
+                MaxFeatures::Sqrt,
+                Some(HonestConfig::default()),
+            ),
+        ] {
+            let mut ws = ForestBuilderWorkspace::try_new_regression_f64(
+                &reg_ds,
+                &reg_mappers,
+                FloatSlice::from_f64(&y_f64),
+                Some(FloatSlice::from_f64(&w_f64)),
+                GradHessPrecision::F64,
+                10,
+                Some(7),
+                2,
+                2,
+                mf,
+                true,
+                None,
+                honesty,
+                710,
+                4,
+            )
+            .unwrap();
+            let l1 = assert_zero_alloc(&format!("RF reg {label} 1T"), || {
+                ws.build_trees_zero_alloc(&reg_ds, &reg_mappers, &pool1)
+                    .unwrap()
+            });
+            let l4 = assert_zero_alloc(&format!("RF reg {label} 4T"), || {
+                ws.build_trees_zero_alloc(&reg_ds, &reg_mappers, &pool4)
+                    .unwrap()
+            });
+            assert!(l1 >= 10);
+            assert_eq!(l1, l4);
+        }
+    }
+
+    // H. `ExactForestWorkspace` (#10) regression, classification, and honest on 1T & 4T.
+    {
+        let y_f64: Vec<f64> = reg_synth.targets.iter().map(|&y| f64::from(y)).collect();
+        for (label, n_trees, mf, honesty) in [
+            ("Exact CART reg", 1, MaxFeatures::All, None),
+            ("Exact RF reg", 8, MaxFeatures::Sqrt, None),
+            (
+                "Exact RF honest reg",
+                8,
+                MaxFeatures::Sqrt,
+                Some(HonestConfig::new(0.5)),
+            ),
+        ] {
+            let mut ews = ExactForestWorkspace::try_new_regression(
+                RowBlockView::from(reg_view),
+                Some(&reg_synth.feature_kinds),
+                FloatSlice::from_f64(&y_f64),
+                None,
+                n_trees,
+                Some(6),
+                2,
+                2,
+                mf,
+                n_trees > 1,
+                honesty,
+                710,
+                4,
+                &pool4,
+            )
+            .unwrap();
+            let l1 = assert_zero_alloc(&format!("{label} 1T"), || {
+                ews.build_trees_zero_alloc(&pool1).unwrap()
+            });
+            let l4 = assert_zero_alloc(&format!("{label} 4T"), || {
+                ews.build_trees_zero_alloc(&pool4).unwrap()
+            });
+            assert!(l1 >= n_trees as usize);
+            assert_eq!(l1, l4);
+        }
+
+        let mut ews_mc = ExactForestWorkspace::try_new_classification(
+            RowBlockView::from(cat_view),
+            Some(&cat_synth.feature_kinds),
+            FloatSlice::from_f32(&cat_mc_targets),
+            None,
+            ClassificationCriterion::EntropyLn,
+            8,
+            Some(6),
+            2,
+            2,
+            MaxFeatures::Sqrt,
+            true,
+            None,
+            false,
+            710,
+            4,
+            &pool4,
+        )
+        .unwrap();
+        let l1 = assert_zero_alloc("Exact RF cat K=4 EntropyLn 1T", || {
+            ews_mc.build_trees_zero_alloc(&pool1).unwrap()
+        });
+        let l4 = assert_zero_alloc("Exact RF cat K=4 EntropyLn 4T", || {
+            ews_mc.build_trees_zero_alloc(&pool4).unwrap()
+        });
+        assert!(l1 >= 8);
+        assert_eq!(l1, l4);
+    }
+
+    // I. Custom `ExactSplitRule` (#11) zero per-node / per-threshold heap allocations on 1T & 4T.
+    {
+        struct VarianceGainRule {
+            targets: Vec<f64>,
+        }
+        struct VarianceScratch {
+            node_mean: f64,
+            prefix_s: Vec<f64>,
+        }
+        impl ExactSplitRule for VarianceGainRule {
+            type Scratch = VarianceScratch;
+            type Error = &'static str;
+
+            fn make_scratch(&self, max_node_samples: usize) -> Result<Self::Scratch, Self::Error> {
+                Ok(VarianceScratch {
+                    node_mean: 0.0,
+                    prefix_s: vec![0.0; max_node_samples],
+                })
+            }
+
+            fn prepare_node(
+                &self,
+                node: &NodeSplitContext<'_>,
+                scratch: &mut Self::Scratch,
+            ) -> Result<bool, Self::Error> {
+                let mut sum = 0.0;
+                for (&r, &w) in node
+                    .structure_rows
+                    .iter()
+                    .zip(node.structure_weights.iter())
+                {
+                    sum += w * self.targets[r as usize];
+                }
+                scratch.node_mean = sum / node.total_weight;
+                Ok(true)
+            }
+
+            fn score_feature(
+                &self,
+                node: &NodeSplitContext<'_>,
+                feature: &SortedNumericalFeature<'_>,
+                scratch: &mut Self::Scratch,
+            ) -> Result<Option<NumericalSplitChoice>, Self::Error> {
+                let n_fin = feature.finite_local_order.len();
+                let mut total_s = 0.0;
+                let mut total_w = 0.0;
+                for i in 0..n_fin {
+                    let lp = feature.finite_local_order[i] as usize;
+                    let r = node.structure_rows[lp] as usize;
+                    let w = node.structure_weights[lp];
+                    total_s += w * (self.targets[r] - scratch.node_mean);
+                    total_w += w;
+                    scratch.prefix_s[i] = total_s;
+                }
+                let min_l = node.min_samples_leaf as usize;
+                let mut best: Option<NumericalSplitChoice> = None;
+                let missing_left = if feature.missing_local_positions.is_empty() {
+                    None
+                } else {
+                    Some(true)
+                };
+                for &cut_u32 in feature.distinct_cut_ends {
+                    let k = cut_u32 as usize;
+                    if k < min_l || (n_fin - k) < min_l {
+                        continue;
+                    }
+                    let sl = scratch.prefix_s[k - 1];
+                    let sr = total_s - sl;
+                    let wl = k as f64;
+                    let wr = (n_fin - k) as f64;
+                    if wl > 0.0 && wr > 0.0 && total_w > 0.0 {
+                        let d = sl / wl - sr / wr;
+                        let score = (wl * wr / total_w) * d * d;
+                        if score > 1e-12 && best.is_none_or(|b| score > b.score) {
+                            best = Some(NumericalSplitChoice {
+                                finite_left_len: cut_u32,
+                                missing_left,
+                                score,
+                            });
+                        }
+                    }
+                }
+                Ok(best)
+            }
+        }
+
+        let y_f64: Vec<f64> = reg_synth.targets.iter().map(|&y| f64::from(y)).collect();
+        let rule = VarianceGainRule {
+            targets: y_f64.clone(),
+        };
+        let n = reg_synth.n_rows;
+        let half = n / 2;
+        let i1: Vec<u32> = (0..half as u32).collect();
+        let i2: Vec<u32> = (half as u32..n as u32).collect();
+        let splits = vec![
+            TreeSampleSplit::Honest {
+                structure_rows: &i1,
+                estimation_rows: &i2,
+            };
+            8
+        ];
+        let builder = ExactCustomForestBuilder::new(8)
+            .with_max_depth(6)
+            .with_min_samples_leaf(2)
+            .with_max_features(MaxFeatures::Sqrt)
+            .with_seed(710);
+        let mut cws = ExactCustomForestWorkspace::try_new(
+            builder,
+            RowBlockView::from(reg_view),
+            &splits,
+            &rule,
+            None,
+            Some(&y_f64),
+            4,
+            &pool4,
+        )
+        .unwrap();
+        let l1 = assert_zero_alloc("ExactCustomForestWorkspace honest 1T", || {
+            cws.build_trees_zero_alloc(&splits, &rule, &pool1).unwrap()
+        });
+        let l4 = assert_zero_alloc("ExactCustomForestWorkspace honest 4T", || {
+            cws.build_trees_zero_alloc(&splits, &rule, &pool4).unwrap()
+        });
+        assert!(l1 >= 8);
+        assert_eq!(l1, l4);
+    }
+
+    // J. Single-row dense kernel weights evaluation (`kernel_weights_row_f64_into`) -> 0 allocs.
+    {
+        let rf_mem = RandomForestRegressor::new(
+            RandomForestConfig::default()
+                .with_n_trees(12)
+                .with_max_depth(5)
+                .with_leaf_membership(true)
+                .with_honesty(HonestConfig::default())
+                .with_threads(4)
+                .with_seed(710),
+        )
+        .unwrap()
+        .fit_row_major_f32(reg_view, &reg_synth.targets)
+        .unwrap();
+        let query_row: Vec<f64> = reg_synth.features[..reg_synth.n_cols]
+            .iter()
+            .map(|&v| f64::from(v))
+            .collect();
+        let mut alpha = vec![0.0_f64; reg_synth.n_rows];
+        assert_zero_alloc("RF honest kernel_weights_row_f64_into", || {
+            rf_mem
+                .kernel_weights_row_f64_into(&query_row, &mut alpha)
+                .unwrap();
+        });
+        let sum_alpha: f64 = alpha.iter().sum();
+        assert!((sum_alpha - 1.0).abs() < 1e-12);
     }
 }
