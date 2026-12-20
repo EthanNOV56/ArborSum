@@ -1,10 +1,10 @@
 # Crate Specifications
 
-Each specification defines the public module contract, data invariants, thread-safety / determinism guarantees, and explicit `ArborError` rejection rules for one publishable crate in the ArborSum workspace (`v0.1.3` / Unreleased).
+Each specification defines the public module contract, data invariants, thread-safety / determinism guarantees, and explicit `ArborError` rejection rules for one publishable crate in the ArborSum workspace (`v0.2.0`).
 
 | Layer | Crate | Safety | External Deps | Specification |
 | :---: | :--- | :---: | :---: | :--- |
-| L0 | `arborsum-core` | `#![deny(unsafe_code)]` (5 isolated files) | `linearspan-core`, `linearspan-blas` (`0.1.3`) | [**`arborsum-core.md`**](arborsum-core.md) |
+| L0 | `arborsum-core` | `#![deny(unsafe_code)]` (5 isolated files) | `linearspan-core`, `linearspan-blas` (`0.1.4`) | [**`arborsum-core.md`**](arborsum-core.md) |
 | L1 | `arborsum-gbdt` | `#![forbid(unsafe_code)]` | `arborsum-core` only | [**`arborsum-gbdt.md`**](arborsum-gbdt.md) |
 | L1 | `arborsum-forest` | `#![forbid(unsafe_code)]` | `arborsum-core` only | [**`arborsum-forest.md`**](arborsum-forest.md) |
 | L1 | `arborsum-shap` | `#![forbid(unsafe_code)]` | `arborsum-core` only | [**`arborsum-shap.md`**](arborsum-shap.md) |

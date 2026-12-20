@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-20
+
 ### Added
 
 - **Native `f64` Targets, Sample Weights & Opt-In `f64` Gradient Precision (#4):**
@@ -42,7 +44,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
-- **LinearSpan `0.1.3` Migration (#16):** Upgraded `linearspan-core` and `linearspan-blas` to `0.1.3` and consolidated aligned buffers, matrix views, vector arithmetic, norms, widening, and tile transpose onto shared LinearSpan primitives while keeping ArborSum's thread pool and unsafe isolation intact.
+- **LinearSpan `0.1.4` Migration (#16):** Upgraded `linearspan-core` and `linearspan-blas` to `0.1.4` (adopting the `0.1.3` shared APIs and `0.1.4` BLAS kernel improvements) and consolidated aligned buffers, matrix views, vector arithmetic, norms, widening, and tile transpose onto shared LinearSpan primitives while keeping ArborSum's thread pool and unsafe isolation intact.
 - **Breaking — GBDT Serialization Version Bump (`v1 -> v2`):** Bumped `GBDT_SECTION_VERSION` and `GBDT_MODEL_JSON_VERSION` from `1` to `2` to serialize `GradHessPrecision`, `BoostingType`/`DartConfig`, and the new `#8` `ObjectiveSpec` variants. Decoders remain backward-compatible with `v1` `.arbor` and JSON payloads.
 - **Breaking — Custom `Objective` & `Metric` Target Slices:** `TrainingTargets::targets` and `EvalTargets::targets` (and `EvalSet::targets`) now carry `FloatSlice<'a>` instead of `&'a [f32]` to support both `f32` and `f64` targets without copies.
 - **Breaking — `bin_mappers()` Option Return:** Fitted supervised forest models now return `bin_mappers() -> Option<&BinMappers>` (`None` when fitted with `SplitStrategy::Exact`).

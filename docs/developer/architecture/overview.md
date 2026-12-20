@@ -27,7 +27,7 @@ ArborSum is architected as a strictly acyclic, pure-Rust multi-crate workspace b
                     +------------------------+
                     |   arborsum-core (L0)   |   #![deny(unsafe_code)]
                     | Runtime, Arena, Quant, |   5 scoped unsafe files
-                    | SIMD, Tree IR, Codecs  |   linearspan-core/blas 0.1.3
+                    | SIMD, Tree IR, Codecs  |   linearspan-core/blas 0.1.4
                     +------------------------+
                                 ^
                                 | (dev-only, publish = false)

@@ -1,6 +1,6 @@
 # Algorithm References
 
-This section documents the mathematical formulations, memory layouts, SIMD strategies, complexity bounds, and numerical-stability mechanisms underlying ArborSum (`v0.1.3` / Unreleased).
+This section documents the mathematical formulations, memory layouts, SIMD strategies, complexity bounds, and numerical-stability mechanisms underlying ArborSum (`v0.2.0`).
 
 | Document | Scope & Topics |
 | --- | --- |
