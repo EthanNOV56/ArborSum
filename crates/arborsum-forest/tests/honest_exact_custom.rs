@@ -14,16 +14,16 @@
 //!   invalid-choice rejection, `*_seq_into`, `into_ensemble`, and `kernel_weights_*`.
 
 use arborsum_core::{
-    ArborError, BinningConfig, DeterminismConfig, FeatureKind, FloatSlice, GradHessPrecision,
-    QuantizedDataset, RowBlockView, RowMajorView, ThreadPool, TreeEnsemble,
+    ArborError, BinningConfig, ColMajorView, CsrView, DeterminismConfig, FeatureKind, FloatSlice,
+    GradHessPrecision, QuantizedDataset, RowBlockView, RowMajorView, ThreadPool, TreeEnsemble,
 };
 use arborsum_forest::{
     CartClassifier, CartConfig, CartRegressor, ClassificationCriterion, CustomFitError,
     ExactCustomForestBuilder, ExactCustomForestWorkspace, ExactForestWorkspace, ExactSplitRule,
     ExtraTreesClassifier, ExtraTreesConfig, ExtraTreesRegressor, ForestBuilderWorkspace,
     ForestFitOptions, HonestConfig, MaxFeatures, NodeSplitContext, NumericalSplitChoice,
-    RandomForestConfig, RandomForestRegressor, SortedNumericalFeature, SplitStrategy,
-    SubsampleSpec, TreeSampleSplit,
+    RandomForestClassifier, RandomForestConfig, RandomForestRegressor, SortedNumericalFeature,
+    SplitStrategy, SubsampleSpec, TreeSampleSplit,
 };
 
 fn lcg_next(state: &mut u64) -> f64 {
@@ -1606,4 +1606,385 @@ fn audit_p0_2_and_p1_workspace_guards_validation_and_into_parts() {
     assert_eq!(ens.num_trees(), exp_trees);
     assert!(mem_opt.is_some());
     assert_eq!(mdi, exp_mdi);
+}
+
+#[test]
+fn exact_f32_vs_widened_f64_zero_ulp_differential_parity() {
+    // 1. Adversarial matrix combining ties, -0.0/+0.0, NaN (left/right/isolated), subnormals,
+    //    1-ULP f32 neighbors, f32::MIN/f32::MAX, and heavy continuous variation across 600 rows
+    //    (exercising both sort_unstable < 256 and 8-bit radix sort >= 256).
+    let n_rows = 600usize;
+    let n_cols = 8usize;
+    let mut rng = 0x000f_3264_u64;
+    let mut x_f32 = vec![0.0_f32; n_rows * n_cols];
+    let mut y_reg = vec![0.0_f64; n_rows];
+    let mut y_bin = vec![0.0_f64; n_rows];
+    let mut y_mc = vec![0.0_f64; n_rows];
+    let mut w_ext = vec![1.0_f64; n_rows];
+    w_ext[0] = 1.0e15;
+
+    for r in 0..n_rows {
+        // Col 0: ties + -0.0/+0.0 + subnormals + 1-ULP neighbors + NaN
+        x_f32[r * n_cols] = match r % 11 {
+            0 => -0.0_f32,
+            1 => 0.0_f32,
+            2 => -f32::from_bits(1),
+            3 => f32::from_bits(1),
+            4 => 1.0_f32,
+            5 => f32::from_bits(1.0_f32.to_bits() + 1),
+            6 => f32::NAN,
+            7 => -f32::MAX,
+            8 => f32::MAX,
+            _ => (lcg_next(&mut rng) * 4.0) as f32,
+        };
+        // Col 1: pure {constant finite} vs {NaN}
+        x_f32[r * n_cols + 1] = if r % 5 == 0 { f32::NAN } else { 3.5_f32 };
+        // Col 2..7: continuous with occasional ties & NaNs
+        for c in 2..n_cols {
+            let v = lcg_next(&mut rng) as f32;
+            x_f32[r * n_cols + c] = if c == 3 && r % 9 == 0 {
+                f32::NAN
+            } else if c == 4 {
+                ((r % 7) as f32 - 3.0) * 0.25
+            } else {
+                v
+            };
+        }
+        let x0 = f64::from(x_f32[r * n_cols]);
+        let x2 = f64::from(x_f32[r * n_cols + 2]);
+        let sig = if x0.is_nan() {
+            5.0
+        } else if x0 > 0.0 {
+            2.0 + x2
+        } else {
+            -2.0 - x2
+        };
+        y_reg[r] = sig + 0.1 * lcg_next(&mut rng);
+        y_bin[r] = if sig > 0.0 { 1.0 } else { 0.0 };
+        y_mc[r] = match (x0.is_nan(), sig > 1.0, sig < -1.0) {
+            (true, _, _) => 3.0,
+            (false, true, _) => 2.0,
+            (false, false, true) => 0.0,
+            _ => 1.0,
+        };
+    }
+    let x_f64: Vec<f64> = x_f32.iter().map(|&v| f64::from(v)).collect();
+
+    let v32 = RowMajorView::try_new(&x_f32, n_rows, n_cols).unwrap();
+    let v64 = RowMajorView::try_new(&x_f64, n_rows, n_cols).unwrap();
+    let b32 = RowBlockView::from(v32);
+    let b64 = RowBlockView::from(v64);
+
+    // A. Regression RF: bootstrap=true/false, mtry=Sqrt/All, unweighted & extreme weights [1e15, 1..],
+    //    honest & standard, OOB, 1T == 4T!
+    for (mf, bootstrap, honesty, use_weights) in [
+        (MaxFeatures::Sqrt, true, None, false),
+        (MaxFeatures::All, true, None, false),
+        (MaxFeatures::Sqrt, true, None, true),
+        (MaxFeatures::Sqrt, false, None, false),
+        (MaxFeatures::Sqrt, true, Some(HonestConfig::new(0.5)), false),
+        (
+            MaxFeatures::Sqrt,
+            false,
+            Some(HonestConfig::new(0.5)),
+            false,
+        ),
+    ] {
+        let cfg_4t = RandomForestConfig::default()
+            .with_n_trees(12)
+            .with_max_depth(8)
+            .with_min_samples_leaf(2)
+            .with_max_features(mf)
+            .with_bootstrap(bootstrap)
+            .with_max_samples(if bootstrap {
+                SubsampleSpec::Fraction(1.0)
+            } else {
+                SubsampleSpec::Fraction(0.8)
+            })
+            .with_honesty(honesty)
+            .with_oob_score(true)
+            .with_split_strategy(SplitStrategy::Exact)
+            .with_grad_hess_precision(GradHessPrecision::F64)
+            .with_threads(4)
+            .with_seed(919);
+        let opts = if use_weights {
+            ForestFitOptions::new().with_sample_weight_f64(&w_ext)
+        } else {
+            ForestFitOptions::new()
+        };
+        let m32 = RandomForestRegressor::new(cfg_4t)
+            .unwrap()
+            .fit_block_f64(b32, &y_reg, opts)
+            .unwrap();
+        let m64 = RandomForestRegressor::new(cfg_4t)
+            .unwrap()
+            .fit_block_f64(b64, &y_reg, opts)
+            .unwrap();
+        let m32_1t = RandomForestRegressor::new(cfg_4t.with_threads(1))
+            .unwrap()
+            .fit_block_f64(b32, &y_reg, opts)
+            .unwrap();
+
+        let tag = format!("reg mf={mf:?} boot={bootstrap} honest={honesty:?} w={use_weights}");
+        assert_eq!(
+            m32.ensemble().to_arbor_bytes(),
+            m64.ensemble().to_arbor_bytes(),
+            "{tag}: F32 vs widened F64 ensemble bytes diverged"
+        );
+        assert_eq!(
+            m32.ensemble().to_arbor_bytes(),
+            m32_1t.ensemble().to_arbor_bytes(),
+            "{tag}: F32 4T vs 1T ensemble bytes diverged"
+        );
+        assert_bits_eq(
+            m32.feature_importances(),
+            m64.feature_importances(),
+            &format!("{tag} MDI"),
+        );
+        assert_bits_eq(
+            m32.oob_predictions().unwrap(),
+            m64.oob_predictions().unwrap(),
+            &format!("{tag} OOB"),
+        );
+    }
+
+    // B. Binary (Gini, Entropy, EntropyLn) and Multiclass K=4 (Gini, EntropyLn) F32 == F64 (0 ULP).
+    for crit in [
+        ClassificationCriterion::Gini,
+        ClassificationCriterion::Entropy,
+        ClassificationCriterion::EntropyLn,
+    ] {
+        let cfg = RandomForestConfig::default()
+            .with_n_trees(10)
+            .with_max_depth(7)
+            .with_min_samples_leaf(2)
+            .with_max_features(MaxFeatures::Sqrt)
+            .with_split_strategy(SplitStrategy::Exact)
+            .with_grad_hess_precision(GradHessPrecision::F64)
+            .with_threads(4)
+            .with_seed(920);
+        let b_m32 = RandomForestClassifier::new(cfg, crit)
+            .unwrap()
+            .fit_block_f64(b32, &y_bin, ForestFitOptions::new())
+            .unwrap();
+        let b_m64 = RandomForestClassifier::new(cfg, crit)
+            .unwrap()
+            .fit_block_f64(b64, &y_bin, ForestFitOptions::new())
+            .unwrap();
+        assert_eq!(
+            b_m32.ensemble().to_arbor_bytes(),
+            b_m64.ensemble().to_arbor_bytes(),
+            "binary {crit:?}: F32 vs F64 ensemble bytes diverged"
+        );
+
+        let mc_m32 = RandomForestClassifier::new(cfg, crit)
+            .unwrap()
+            .fit_block_f64(b32, &y_mc, ForestFitOptions::new())
+            .unwrap();
+        let mc_m64 = RandomForestClassifier::new(cfg, crit)
+            .unwrap()
+            .fit_block_f64(b64, &y_mc, ForestFitOptions::new())
+            .unwrap();
+        assert_eq!(
+            mc_m32.ensemble().to_arbor_bytes(),
+            mc_m64.ensemble().to_arbor_bytes(),
+            "multiclass K=4 {crit:?}: F32 vs F64 ensemble bytes diverged"
+        );
+    }
+
+    // C. Large-node (>2048 unique rows) test exercising 3-pass 11-11-10 radix sort path: F32 == F64 (0 ULP).
+    {
+        let n_big = 4_200usize;
+        let p_big = 6usize;
+        let mut x32_big = vec![0.0_f32; n_big * p_big];
+        let mut y_big = vec![0.0_f64; n_big];
+        for r in 0..n_big {
+            for c in 0..p_big {
+                x32_big[r * p_big + c] = lcg_next(&mut rng) as f32;
+            }
+            y_big[r] = 3.0 * f64::from(x32_big[r * p_big])
+                - 1.5 * f64::from(x32_big[r * p_big + 1])
+                + 0.2 * lcg_next(&mut rng);
+        }
+        let x64_big: Vec<f64> = x32_big.iter().map(|&v| f64::from(v)).collect();
+        let cfg_big = RandomForestConfig::default()
+            .with_n_trees(6)
+            .with_max_depth(6)
+            .with_min_samples_leaf(5)
+            .with_max_features(MaxFeatures::Sqrt)
+            .with_split_strategy(SplitStrategy::Exact)
+            .with_threads(4)
+            .with_seed(921);
+        let m32_big = RandomForestRegressor::new(cfg_big)
+            .unwrap()
+            .fit_block_f64(
+                RowBlockView::from(RowMajorView::try_new(&x32_big, n_big, p_big).unwrap()),
+                &y_big,
+                ForestFitOptions::new(),
+            )
+            .unwrap();
+        let m64_big = RandomForestRegressor::new(cfg_big)
+            .unwrap()
+            .fit_block_f64(
+                RowBlockView::from(RowMajorView::try_new(&x64_big, n_big, p_big).unwrap()),
+                &y_big,
+                ForestFitOptions::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            m32_big.ensemble().to_arbor_bytes(),
+            m64_big.ensemble().to_arbor_bytes(),
+            "large-node 11-bit radix path: F32 vs F64 diverged"
+        );
+    }
+
+    // D. ColMajorF32 and CsrF32 views match RowMajorF64 to 0 ULP.
+    {
+        let mut col32 = vec![0.0_f32; n_rows * n_cols];
+        for c in 0..n_cols {
+            for r in 0..n_rows {
+                col32[c * n_rows + r] = x_f32[r * n_cols + c];
+            }
+        }
+        let mut indptr = Vec::with_capacity(n_rows + 1);
+        let mut indices = Vec::new();
+        let mut values32 = Vec::new();
+        indptr.push(0usize);
+        for r in 0..n_rows {
+            for c in 0..n_cols {
+                let v = x_f32[r * n_cols + c];
+                if v != 0.0 || v.is_nan() {
+                    indices.push(c as u32);
+                    values32.push(v);
+                }
+            }
+            indptr.push(indices.len());
+        }
+        let cfg_v = RandomForestConfig::default()
+            .with_n_trees(6)
+            .with_max_depth(6)
+            .with_min_samples_leaf(2)
+            .with_max_features(MaxFeatures::Sqrt)
+            .with_split_strategy(SplitStrategy::Exact)
+            .with_threads(2)
+            .with_seed(922);
+        let m_ref = RandomForestRegressor::new(cfg_v)
+            .unwrap()
+            .fit_block_f64(b64, &y_reg, ForestFitOptions::new())
+            .unwrap();
+        let m_col = RandomForestRegressor::new(cfg_v)
+            .unwrap()
+            .fit_block_f64(
+                RowBlockView::from(ColMajorView::try_new(&col32, n_rows, n_cols).unwrap()),
+                &y_reg,
+                ForestFitOptions::new(),
+            )
+            .unwrap();
+        let m_csr = RandomForestRegressor::new(cfg_v)
+            .unwrap()
+            .fit_block_f64(
+                RowBlockView::from(
+                    CsrView::try_new(n_rows, n_cols, &indptr, &indices, &values32).unwrap(),
+                ),
+                &y_reg,
+                ForestFitOptions::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            m_col.ensemble().to_arbor_bytes(),
+            m_ref.ensemble().to_arbor_bytes(),
+            "ColMajorF32 vs RowMajorF64 diverged"
+        );
+        assert_eq!(
+            m_csr.ensemble().to_arbor_bytes(),
+            m_ref.ensemble().to_arbor_bytes(),
+            "CsrF32 vs RowMajorF64 diverged"
+        );
+    }
+
+    // E. Custom ExactSplitRule (#11) on F32 vs widened F64 matches to 0 ULP.
+    {
+        struct MeanDiffRule {
+            y: Vec<f64>,
+        }
+        impl ExactSplitRule for MeanDiffRule {
+            type Scratch = Vec<f64>;
+            type Error = &'static str;
+            fn make_scratch(&self, max_m: usize) -> Result<Self::Scratch, Self::Error> {
+                Ok(vec![0.0; max_m])
+            }
+            fn prepare_node(
+                &self,
+                _node: &NodeSplitContext<'_>,
+                _scratch: &mut Self::Scratch,
+            ) -> Result<bool, Self::Error> {
+                Ok(true)
+            }
+            fn score_feature(
+                &self,
+                node: &NodeSplitContext<'_>,
+                feature: &SortedNumericalFeature<'_>,
+                scratch: &mut Self::Scratch,
+            ) -> Result<Option<NumericalSplitChoice>, Self::Error> {
+                let n_fin = feature.finite_local_order.len();
+                let mut sum = 0.0;
+                for i in 0..n_fin {
+                    let lp = feature.finite_local_order[i] as usize;
+                    sum += self.y[node.structure_rows[lp] as usize];
+                    scratch[i] = sum;
+                }
+                let miss_n = feature.missing_local_positions.len();
+                let min_l = node.min_samples_leaf as usize;
+                let mut best: Option<NumericalSplitChoice> = None;
+                for &cut in feature.distinct_cut_ends {
+                    let k = cut as usize;
+                    let nl = k + if miss_n > 0 { miss_n } else { 0 };
+                    let nr = n_fin - k;
+                    if nl < min_l || nr < min_l {
+                        continue;
+                    }
+                    let sl = scratch[k - 1];
+                    let sr = sum - sl;
+                    let d = sl / (k as f64) - sr / (nr as f64);
+                    let score = d * d;
+                    if score > 1e-12 && best.is_none_or(|b| score > b.score) {
+                        best = Some(NumericalSplitChoice {
+                            finite_left_len: cut,
+                            missing_left: if miss_n > 0 { Some(true) } else { None },
+                            score,
+                        });
+                    }
+                }
+                Ok(best)
+            }
+        }
+        let rule = MeanDiffRule { y: y_reg.clone() };
+        let half = n_rows / 2;
+        let s1: Vec<u32> = (0..half as u32).collect();
+        let s2: Vec<u32> = (half as u32..n_rows as u32).collect();
+        let splits = vec![
+            TreeSampleSplit::Honest {
+                structure_rows: &s1,
+                estimation_rows: &s2,
+            };
+            8
+        ];
+        let builder = ExactCustomForestBuilder::new(8)
+            .with_max_depth(6)
+            .with_min_samples_leaf(3)
+            .with_max_features(MaxFeatures::Sqrt)
+            .with_threads(4)
+            .with_seed(923);
+        let c32 = builder
+            .fit_block(b32, &splits, &rule, None, Some(&y_reg))
+            .unwrap();
+        let c64 = builder
+            .fit_block(b64, &splits, &rule, None, Some(&y_reg))
+            .unwrap();
+        assert_eq!(
+            c32.ensemble().to_arbor_bytes(),
+            c64.ensemble().to_arbor_bytes(),
+            "ExactCustomForestBuilder F32 vs F64 diverged"
+        );
+    }
 }

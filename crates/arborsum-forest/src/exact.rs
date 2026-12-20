@@ -46,6 +46,23 @@ const MAX_PRESORT_BYTES: usize = 128 * 1024 * 1024;
 /// Minimum dataset row count before upfront shared presort indices are materialized.
 const MIN_PRESORT_ROWS: usize = 64;
 
+/// Minimum finite sample count at a node before switching from `sort_unstable` to 4-pass 8-bit
+/// LSD radix sort on packed `(key_u32 << 32 | payload_u32)` keys.
+const RADIX_SORT_MIN_LEN: usize = 256;
+
+/// Minimum finite sample count before switching from 4-pass 8-bit radix sort (4 KiB counts) to
+/// 3-pass 11-11-10 bit radix sort (20 KiB counts, 25% fewer scatter passes on large nodes).
+const RADIX_11BIT_MIN_LEN: usize = 2_048;
+
+/// Sentinel order key encoding `f32::NAN` (strictly greater than every finite `f32` order key).
+const F32_ORDER_KEY_NAN: u32 = u32::MAX;
+
+/// Order key for `f32::MAX` (`0x7f7f_ffff ^ 0x8000_0000`).
+const F32_ORDER_KEY_MAX_FINITE: u32 = 0xff7f_ffff;
+
+/// Order key for canonical `+0.0_f32` (`0x0000_0000 ^ 0x8000_0000`).
+const F32_ORDER_KEY_ZERO: u32 = 0x8000_0000;
+
 /// Minimum `(rows * trees)` work units before convenience allocating predict methods spawn a pool.
 const CONVENIENCE_PARALLEL_PREDICT_WORK: usize = 8_192;
 
@@ -56,20 +73,260 @@ const MAX_CART_WORKERS: usize = 64;
 // Shared ExactDataset & Hybrid Presort / L1d Per-Node Extraction
 // ============================================================================
 
+/// Maps any finite or `NaN` `f32` to an order-preserving `u32` key:
+/// - `-0.0` and `+0.0` both canonicalize to `F32_ORDER_KEY_ZERO` (`0x8000_0000`), matching
+///   `canonicalize_f64(f64::from(v))` tie semantics bit-for-bit.
+/// - For all finite `a, b: f32`: `a < b <=> f32_to_order_key(a) < f32_to_order_key(b)`.
+/// - `NaN` maps to `F32_ORDER_KEY_NAN` (`u32::MAX`), strictly above `F32_ORDER_KEY_MAX_FINITE`.
+#[inline(always)]
+fn f32_to_order_key(v: f32) -> u32 {
+    if v.is_nan() {
+        return F32_ORDER_KEY_NAN;
+    }
+    let canon = if v == 0.0 { 0.0_f32 } else { v };
+    let bits = canon.to_bits();
+    let mask = ((bits as i32) >> 31) as u32 | 0x8000_0000;
+    bits ^ mask
+}
+
+/// Inverse of [`f32_to_order_key`] for finite order keys (`key < F32_ORDER_KEY_NAN`).
+#[inline(always)]
+fn order_key_to_f32(key: u32) -> f32 {
+    let mask = (key >> 31).wrapping_sub(1) | 0x8000_0000;
+    f32::from_bits(key ^ mask)
+}
+
+/// Decodes an `f32` order key (finite or `F32_ORDER_KEY_NAN`) into canonicalized `f64`.
+#[inline(always)]
+fn order_key_to_f64(key: u32) -> f64 {
+    if key == F32_ORDER_KEY_NAN {
+        f64::NAN
+    } else {
+        f64::from(order_key_to_f32(key))
+    }
+}
+
+/// Maps an `f64` numerical split threshold to the maximum finite `f32` order key `k` satisfying
+/// `f64::from(order_key_to_f32(k)) <= threshold`, or `None` if no finite `f32` satisfies it.
+#[inline(always)]
+fn f64_threshold_to_f32_max_left_key(threshold: f64) -> Option<u32> {
+    if threshold >= f64::from(f32::MAX) {
+        return Some(F32_ORDER_KEY_MAX_FINITE);
+    }
+    if threshold.is_nan() || threshold < f64::from(-f32::MAX) {
+        return None;
+    }
+    let v = threshold as f32;
+    let max_left = if f64::from(v) <= threshold {
+        v
+    } else {
+        v.next_down()
+    };
+    Some(f32_to_order_key(max_left))
+}
+
+/// Executes 4-pass 8-bit LSD radix scatter on `src[..n]` using precomputed byte histograms
+/// `c0..c3`, preserving relative order of ties.
+fn radix_scatter_8bit<'a>(
+    src: &'a mut [u64],
+    tmp: &'a mut [u64],
+    mut c0: [u32; 256],
+    mut c1: [u32; 256],
+    mut c2: [u32; 256],
+    mut c3: [u32; 256],
+) -> &'a [u64] {
+    let n = src.len();
+    let n_u32 = n as u32;
+    let mut in_src = true;
+    let counts_all = [&mut c0, &mut c1, &mut c2, &mut c3];
+    for (pass, counts) in counts_all.into_iter().enumerate() {
+        let shift = 32 + pass * 8;
+        let sample = if in_src { src[0] } else { tmp[0] };
+        let first_b = ((sample >> shift) & 0xff) as usize;
+        if counts[first_b] == n_u32 {
+            continue;
+        }
+        let mut sum = 0u32;
+        for slot in counts.iter_mut() {
+            let c = *slot;
+            *slot = sum;
+            sum += c;
+        }
+        if in_src {
+            for &v in src.iter() {
+                let b = ((v >> shift) & 0xff) as usize;
+                let idx = counts[b] as usize;
+                counts[b] = (idx + 1) as u32;
+                tmp[idx] = v;
+            }
+        } else {
+            for &v in tmp[..n].iter() {
+                let b = ((v >> shift) & 0xff) as usize;
+                let idx = counts[b] as usize;
+                counts[b] = (idx + 1) as u32;
+                src[idx] = v;
+            }
+        }
+        in_src = !in_src;
+    }
+    if in_src { src } else { &tmp[..n] }
+}
+
+/// Executes 3-pass 11-11-10 bit LSD radix scatter on `src[..n]` using precomputed histograms
+/// `c0` (bits 0..11), `c1` (bits 11..22), `c2` (bits 22..32), preserving relative order of ties.
+fn radix_scatter_11bit<'a>(
+    src: &'a mut [u64],
+    tmp: &'a mut [u64],
+    mut c0: [u32; 2048],
+    mut c1: [u32; 2048],
+    mut c2: [u32; 1024],
+) -> &'a [u64] {
+    let n = src.len();
+    let n_u32 = n as u32;
+    let mut in_src = true;
+
+    // Pass 0: bits 0..11 of key (shift 32, mask 0x7ff).
+    let first_b0 = ((src[0] >> 32) & 0x7ff) as usize;
+    if c0[first_b0] != n_u32 {
+        let mut sum = 0u32;
+        for slot in c0.iter_mut() {
+            let c = *slot;
+            *slot = sum;
+            sum += c;
+        }
+        for &v in src.iter() {
+            let b = ((v >> 32) & 0x7ff) as usize;
+            let idx = c0[b] as usize;
+            c0[b] = (idx + 1) as u32;
+            tmp[idx] = v;
+        }
+        in_src = false;
+    }
+
+    // Pass 1: bits 11..22 of key (shift 43, mask 0x7ff).
+    let sample1 = if in_src { src[0] } else { tmp[0] };
+    let first_b1 = ((sample1 >> 43) & 0x7ff) as usize;
+    if c1[first_b1] != n_u32 {
+        let mut sum = 0u32;
+        for slot in c1.iter_mut() {
+            let c = *slot;
+            *slot = sum;
+            sum += c;
+        }
+        if in_src {
+            for &v in src.iter() {
+                let b = ((v >> 43) & 0x7ff) as usize;
+                let idx = c1[b] as usize;
+                c1[b] = (idx + 1) as u32;
+                tmp[idx] = v;
+            }
+        } else {
+            for &v in tmp[..n].iter() {
+                let b = ((v >> 43) & 0x7ff) as usize;
+                let idx = c1[b] as usize;
+                c1[b] = (idx + 1) as u32;
+                src[idx] = v;
+            }
+        }
+        in_src = !in_src;
+    }
+
+    // Pass 2: bits 22..32 of key (shift 54, mask 0x3ff).
+    let sample2 = if in_src { src[0] } else { tmp[0] };
+    let first_b2 = (sample2 >> 54) as usize;
+    if c2[first_b2] != n_u32 {
+        let mut sum = 0u32;
+        for slot in c2.iter_mut() {
+            let c = *slot;
+            *slot = sum;
+            sum += c;
+        }
+        if in_src {
+            for &v in src.iter() {
+                let b = (v >> 54) as usize;
+                let idx = c2[b] as usize;
+                c2[b] = (idx + 1) as u32;
+                tmp[idx] = v;
+            }
+        } else {
+            for &v in tmp[..n].iter() {
+                let b = (v >> 54) as usize;
+                let idx = c2[b] as usize;
+                c2[b] = (idx + 1) as u32;
+                src[idx] = v;
+            }
+        }
+        in_src = !in_src;
+    }
+
+    if in_src { src } else { &tmp[..n] }
+}
+
+/// Sorts packed `u64` entries `((key_u32 as u64) << 32) | (idx_u32 as u64)` by ascending
+/// `(key_u32, idx_u32)` with zero heap allocations.
+///
+/// Precondition for the radix branches: `src` is already ordered by ascending `idx_u32`.
+/// Because LSD radix sort is stable on the upper 32 bits, ties preserve ascending `idx_u32`
+/// identically to `sort_unstable()`.
+fn sort_packed_u64_by_hi32<'a>(src: &'a mut [u64], tmp: &'a mut [u64]) -> &'a [u64] {
+    let n = src.len();
+    if n < RADIX_SORT_MIN_LEN {
+        src.sort_unstable();
+        return src;
+    }
+    if n >= RADIX_11BIT_MIN_LEN {
+        let mut c0 = [0u32; 2048];
+        let mut c1 = [0u32; 2048];
+        let mut c2 = [0u32; 1024];
+        for &v in src.iter() {
+            let k = (v >> 32) as usize;
+            c0[k & 0x7ff] += 1;
+            c1[(k >> 11) & 0x7ff] += 1;
+            c2[k >> 22] += 1;
+        }
+        return radix_scatter_11bit(src, tmp, c0, c1, c2);
+    }
+
+    let mut c0 = [0u32; 256];
+    let mut c1 = [0u32; 256];
+    let mut c2 = [0u32; 256];
+    let mut c3 = [0u32; 256];
+
+    for &v in src.iter() {
+        let k = (v >> 32) as u32;
+        c0[(k & 0xff) as usize] += 1;
+        c1[((k >> 8) & 0xff) as usize] += 1;
+        c2[((k >> 16) & 0xff) as usize] += 1;
+        c3[(k >> 24) as usize] += 1;
+    }
+
+    radix_scatter_8bit(src, tmp, c0, c1, c2, c3)
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct ValPos {
     val: f64,
     local_pos: u32,
 }
 
-/// Column-major continuous `f64` dataset with optional shared presorted finite row indices.
+/// Column-major numerical storage retaining native `4B` order keys for `f32` inputs and full `8B`
+/// canonicalized `f64` values for `f64` inputs.
+#[derive(Clone, Debug)]
+enum ExactColStorage {
+    /// Column-major order-preserving `u32` keys `[col * n_rows + row]` for `f32` matrices.
+    F32(Vec<u32>),
+    /// Column-major canonicalized `f64` values `[col * n_rows + row]` for `f64` matrices.
+    F64(Vec<f64>),
+}
+
+/// Column-major continuous dataset with native `4B`/`8B` storage and optional shared presort.
 #[derive(Clone, Debug)]
 pub(crate) struct ExactDataset {
     n_rows: usize,
     n_cols: usize,
     feature_kinds: Vec<FeatureKind>,
-    /// Column-major canonicalized `f64` values `[col * n_rows + row]`.
-    col_values: Vec<f64>,
+    /// Column-major feature storage (`4B` `u32` order keys for `f32`, `8B` `f64` for `f64`).
+    storage: ExactColStorage,
     /// Per-column raw categorical codes (`u32::MAX` for missing); `None` for numerical columns.
     cat_codes: Vec<Option<Vec<u32>>>,
     /// Per-column flag indicating whether at least one `NaN` occurs in the column.
@@ -89,6 +346,7 @@ impl ExactDataset {
     pub(crate) fn from_block(
         view: RowBlockView<'_>,
         feature_kinds: Option<&[FeatureKind]>,
+        enable_presort: bool,
         pool: &ThreadPool,
         context: &'static str,
     ) -> Result<Self> {
@@ -117,37 +375,133 @@ impl ExactDataset {
                 context,
                 reason: "matrix cell count overflows usize".to_string(),
             })?;
-        let mut col_values = vec![0.0_f64; total_cells];
 
-        match view {
+        let storage = match view {
             RowBlockView::RowMajorF32(v) => {
                 let data = v.data();
-                for r in 0..n_rows {
-                    let row = &data[r * n_cols..(r + 1) * n_cols];
-                    for c in 0..n_cols {
-                        col_values[c * n_rows + r] = canonicalize_f64(f64::from(row[c]));
+                let mut col_keys = vec![0u32; total_cells];
+                let active_t = pool.num_threads().min(n_cols).max(1);
+                if active_t <= 1 || total_cells < 16_384 {
+                    const TILE_R: usize = 64;
+                    let mut r0 = 0usize;
+                    while r0 < n_rows {
+                        let r_end = (r0 + TILE_R).min(n_rows);
+                        for c in 0..n_cols {
+                            let col_dst = &mut col_keys[c * n_rows..(c + 1) * n_rows];
+                            for r in r0..r_end {
+                                col_dst[r] = f32_to_order_key(data[r * n_cols + c]);
+                            }
+                        }
+                        r0 = r_end;
                     }
+                } else {
+                    type ChunkSlot<'a> = Mutex<Option<(usize, usize, &'a mut [u32])>>;
+                    let mut slots: Vec<ChunkSlot<'_>> = Vec::with_capacity(active_t);
+                    let base = n_cols / active_t;
+                    let rem = n_cols % active_t;
+                    let mut rest = col_keys.as_mut_slice();
+                    let mut c_cur = 0usize;
+                    for tid in 0..active_t {
+                        let c_cnt = base + usize::from(tid < rem);
+                        let (mine, tail) = rest.split_at_mut(c_cnt * n_rows);
+                        rest = tail;
+                        slots.push(Mutex::new(Some((c_cur, c_cnt, mine))));
+                        c_cur += c_cnt;
+                    }
+                    pool.broadcast(|tid, _| {
+                        if let Some(cell) = slots.get(tid)
+                            && let Some((c_start, c_cnt, dst)) = cell
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .take()
+                        {
+                            const TILE_R: usize = 64;
+                            let mut r0 = 0usize;
+                            while r0 < n_rows {
+                                let r_end = (r0 + TILE_R).min(n_rows);
+                                for lc in 0..c_cnt {
+                                    let c = c_start + lc;
+                                    let col_dst = &mut dst[lc * n_rows..(lc + 1) * n_rows];
+                                    for r in r0..r_end {
+                                        col_dst[r] = f32_to_order_key(data[r * n_cols + c]);
+                                    }
+                                }
+                                r0 = r_end;
+                            }
+                        }
+                    });
                 }
+                ExactColStorage::F32(col_keys)
             }
             RowBlockView::RowMajorF64(v) => {
                 let data = v.data();
-                for r in 0..n_rows {
-                    let row = &data[r * n_cols..(r + 1) * n_cols];
-                    for c in 0..n_cols {
-                        col_values[c * n_rows + r] = canonicalize_f64(row[c]);
+                let mut col_values = vec![0.0_f64; total_cells];
+                let active_t = pool.num_threads().min(n_cols).max(1);
+                if active_t <= 1 || total_cells < 16_384 {
+                    const TILE_R: usize = 64;
+                    let mut r0 = 0usize;
+                    while r0 < n_rows {
+                        let r_end = (r0 + TILE_R).min(n_rows);
+                        for c in 0..n_cols {
+                            let col_dst = &mut col_values[c * n_rows..(c + 1) * n_rows];
+                            for r in r0..r_end {
+                                col_dst[r] = canonicalize_f64(data[r * n_cols + c]);
+                            }
+                        }
+                        r0 = r_end;
                     }
+                } else {
+                    type ChunkSlot<'a> = Mutex<Option<(usize, usize, &'a mut [f64])>>;
+                    let mut slots: Vec<ChunkSlot<'_>> = Vec::with_capacity(active_t);
+                    let base = n_cols / active_t;
+                    let rem = n_cols % active_t;
+                    let mut rest = col_values.as_mut_slice();
+                    let mut c_cur = 0usize;
+                    for tid in 0..active_t {
+                        let c_cnt = base + usize::from(tid < rem);
+                        let (mine, tail) = rest.split_at_mut(c_cnt * n_rows);
+                        rest = tail;
+                        slots.push(Mutex::new(Some((c_cur, c_cnt, mine))));
+                        c_cur += c_cnt;
+                    }
+                    pool.broadcast(|tid, _| {
+                        if let Some(cell) = slots.get(tid)
+                            && let Some((c_start, c_cnt, dst)) = cell
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .take()
+                        {
+                            const TILE_R: usize = 64;
+                            let mut r0 = 0usize;
+                            while r0 < n_rows {
+                                let r_end = (r0 + TILE_R).min(n_rows);
+                                for lc in 0..c_cnt {
+                                    let c = c_start + lc;
+                                    let col_dst = &mut dst[lc * n_rows..(lc + 1) * n_rows];
+                                    for r in r0..r_end {
+                                        col_dst[r] = canonicalize_f64(data[r * n_cols + c]);
+                                    }
+                                }
+                                r0 = r_end;
+                            }
+                        }
+                    });
                 }
+                ExactColStorage::F64(col_values)
             }
             RowBlockView::ColMajorF32(v) => {
+                let mut col_keys = vec![0u32; total_cells];
                 for c in 0..n_cols {
                     let src = v.col(c)?;
-                    let dst = &mut col_values[c * n_rows..(c + 1) * n_rows];
+                    let dst = &mut col_keys[c * n_rows..(c + 1) * n_rows];
                     for r in 0..n_rows {
-                        dst[r] = canonicalize_f64(f64::from(src[r]));
+                        dst[r] = f32_to_order_key(src[r]);
                     }
                 }
+                ExactColStorage::F32(col_keys)
             }
             RowBlockView::ColMajorF64(v) => {
+                let mut col_values = vec![0.0_f64; total_cells];
                 for c in 0..n_cols {
                     let src = v.col(c)?;
                     let dst = &mut col_values[c * n_rows..(c + 1) * n_rows];
@@ -155,24 +509,29 @@ impl ExactDataset {
                         dst[r] = canonicalize_f64(src[r]);
                     }
                 }
+                ExactColStorage::F64(col_values)
             }
             RowBlockView::CsrF32(v) => {
+                let mut col_keys = vec![F32_ORDER_KEY_ZERO; total_cells];
                 for r in 0..n_rows {
                     let (cols, vals) = v.row(r)?;
                     for (&c, &val) in cols.iter().zip(vals.iter()) {
-                        col_values[(c as usize) * n_rows + r] = canonicalize_f64(f64::from(val));
+                        col_keys[(c as usize) * n_rows + r] = f32_to_order_key(val);
                     }
                 }
+                ExactColStorage::F32(col_keys)
             }
             RowBlockView::CsrF64(v) => {
+                let mut col_values = vec![0.0_f64; total_cells];
                 for r in 0..n_rows {
                     let (cols, vals) = v.row(r)?;
                     for (&c, &val) in cols.iter().zip(vals.iter()) {
                         col_values[(c as usize) * n_rows + r] = canonicalize_f64(val);
                     }
                 }
+                ExactColStorage::F64(col_values)
             }
-        }
+        };
 
         // Validate categorical columns (earliest `(row, col)` order), detect missingness & triviality.
         let mut cat_codes: Vec<Option<Vec<u32>>> = vec![None; n_cols];
@@ -190,7 +549,10 @@ impl ExactDataset {
             for r in 0..n_rows {
                 for (c, &kind) in kinds.iter().enumerate() {
                     if let FeatureKind::Categorical { cardinality } = kind {
-                        let v = col_values[c * n_rows + r];
+                        let v = match &storage {
+                            ExactColStorage::F32(keys) => order_key_to_f64(keys[c * n_rows + r]),
+                            ExactColStorage::F64(vals) => vals[c * n_rows + r],
+                        };
                         if !v.is_nan() {
                             if v < 0.0 || v.fract() != 0.0 || v >= f64::from(cardinality) {
                                 return Err(ArborError::InvalidData {
@@ -211,30 +573,58 @@ impl ExactDataset {
 
         let mut has_missing_col = vec![false; n_cols];
         let mut non_trivial_features = Vec::with_capacity(n_cols);
-        for c in 0..n_cols {
-            let col = &col_values[c * n_rows..(c + 1) * n_rows];
-            let mut first_fin: Option<f64> = None;
-            let mut has_two_fin = false;
-            let mut has_nan = false;
-            for &v in col {
-                if v.is_nan() {
-                    has_nan = true;
-                } else {
-                    match first_fin {
-                        None => first_fin = Some(v),
-                        Some(v0) if v != v0 => has_two_fin = true,
-                        _ => {}
+        match &storage {
+            ExactColStorage::F32(keys) => {
+                for c in 0..n_cols {
+                    let col = &keys[c * n_rows..(c + 1) * n_rows];
+                    let mut first_fin: Option<u32> = None;
+                    let mut has_two_fin = false;
+                    let mut has_nan = false;
+                    for &k in col {
+                        if k == F32_ORDER_KEY_NAN {
+                            has_nan = true;
+                        } else {
+                            match first_fin {
+                                None => first_fin = Some(k),
+                                Some(k0) if k != k0 => has_two_fin = true,
+                                _ => {}
+                            }
+                        }
+                    }
+                    has_missing_col[c] = has_nan;
+                    if has_two_fin || (has_nan && first_fin.is_some()) {
+                        non_trivial_features.push(c as u32);
                     }
                 }
             }
-            has_missing_col[c] = has_nan;
-            if has_two_fin || (has_nan && first_fin.is_some()) {
-                non_trivial_features.push(c as u32);
+            ExactColStorage::F64(vals) => {
+                for c in 0..n_cols {
+                    let col = &vals[c * n_rows..(c + 1) * n_rows];
+                    let mut first_fin: Option<f64> = None;
+                    let mut has_two_fin = false;
+                    let mut has_nan = false;
+                    for &v in col {
+                        if v.is_nan() {
+                            has_nan = true;
+                        } else {
+                            match first_fin {
+                                None => first_fin = Some(v),
+                                Some(v0) if v != v0 => has_two_fin = true,
+                                _ => {}
+                            }
+                        }
+                    }
+                    has_missing_col[c] = has_nan;
+                    if has_two_fin || (has_nan && first_fin.is_some()) {
+                        non_trivial_features.push(c as u32);
+                    }
+                }
             }
         }
 
-        // Build shared presorted finite row indices in parallel when within memory budget.
-        let use_presort = n_rows >= MIN_PRESORT_ROWS
+        // Build shared presorted finite row indices in parallel only when enabled and within budget.
+        let use_presort = enable_presort
+            && n_rows >= MIN_PRESORT_ROWS
             && total_cells
                 .checked_mul(core::mem::size_of::<u32>())
                 .is_some_and(|bytes| bytes <= MAX_PRESORT_BYTES);
@@ -247,18 +637,38 @@ impl ExactDataset {
                     if !matches!(kinds[c], FeatureKind::Numerical) {
                         continue;
                     }
-                    let col = &col_values[c * n_rows..(c + 1) * n_rows];
-                    let mut rows = Vec::with_capacity(n_rows);
-                    for (r, &v) in col.iter().enumerate() {
-                        if !v.is_nan() {
-                            rows.push(r as u32);
+                    let rows = match &storage {
+                        ExactColStorage::F32(keys) => {
+                            let col = &keys[c * n_rows..(c + 1) * n_rows];
+                            let mut packed = Vec::with_capacity(n_rows);
+                            for (r, &k) in col.iter().enumerate() {
+                                if k != F32_ORDER_KEY_NAN {
+                                    packed.push((u64::from(k) << 32) | (r as u64));
+                                }
+                            }
+                            let mut tmp = vec![0u64; packed.len()];
+                            let sorted = sort_packed_u64_by_hi32(&mut packed, &mut tmp);
+                            sorted.iter().map(|&p| p as u32).collect()
                         }
-                    }
-                    rows.sort_unstable_by(|&a, &b| {
-                        col[a as usize]
-                            .total_cmp(&col[b as usize])
-                            .then_with(|| a.cmp(&b))
-                    });
+                        ExactColStorage::F64(vals) => {
+                            let col = &vals[c * n_rows..(c + 1) * n_rows];
+                            let mut pairs = Vec::with_capacity(n_rows);
+                            for (r, &v) in col.iter().enumerate() {
+                                if !v.is_nan() {
+                                    pairs.push(ValPos {
+                                        val: v,
+                                        local_pos: r as u32,
+                                    });
+                                }
+                            }
+                            pairs.sort_unstable_by(|a, b| {
+                                a.val
+                                    .total_cmp(&b.val)
+                                    .then_with(|| a.local_pos.cmp(&b.local_pos))
+                            });
+                            pairs.iter().map(|vp| vp.local_pos).collect()
+                        }
+                    };
                     *per_col_slots[c]
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = rows;
@@ -289,7 +699,7 @@ impl ExactDataset {
             n_rows,
             n_cols,
             feature_kinds: kinds,
-            col_values,
+            storage,
             cat_codes,
             has_missing_col,
             non_trivial_features,
@@ -300,8 +710,32 @@ impl ExactDataset {
     }
 
     #[inline]
-    fn col_slice(&self, col: usize) -> &[f64] {
-        &self.col_values[col * self.n_rows..(col + 1) * self.n_rows]
+    fn is_f32(&self) -> bool {
+        matches!(self.storage, ExactColStorage::F32(_))
+    }
+
+    #[inline]
+    fn col_slice_f32(&self, col: usize) -> &[u32] {
+        match &self.storage {
+            ExactColStorage::F32(keys) => &keys[col * self.n_rows..(col + 1) * self.n_rows],
+            ExactColStorage::F64(_) => &[],
+        }
+    }
+
+    #[inline]
+    fn col_slice_f64(&self, col: usize) -> &[f64] {
+        match &self.storage {
+            ExactColStorage::F64(vals) => &vals[col * self.n_rows..(col + 1) * self.n_rows],
+            ExactColStorage::F32(_) => &[],
+        }
+    }
+
+    #[inline]
+    fn value_f64(&self, col: usize, row: usize) -> f64 {
+        match &self.storage {
+            ExactColStorage::F32(keys) => order_key_to_f64(keys[col * self.n_rows + row]),
+            ExactColStorage::F64(vals) => vals[col * self.n_rows + row],
+        }
     }
 
     #[inline]
@@ -314,76 +748,92 @@ impl ExactDataset {
     }
 
     /// Populates `finite_local_order`, `sorted_values`, `distinct_cut_ends`, and
-    /// `missing_local_positions` for numerical column `col` with zero heap allocations.
+    /// `missing_local_positions` for numerical column `col` with zero heap allocations
+    /// (used by custom [`ExactSplitRule`] builders).
     #[allow(clippy::too_many_arguments)]
     fn extract_sorted_numerical(
         &self,
         col: usize,
         structure_rows: &[u32],
-        use_presort: bool,
-        row_mult: &[u32],
-        row_first_local: &[u32],
+        sort_u64: &mut Vec<u64>,
+        radix_tmp: &mut [u64],
         sort_buf: &mut Vec<ValPos>,
         finite_local_order: &mut Vec<u32>,
         sorted_values: &mut Vec<f64>,
         distinct_cut_ends: &mut Vec<u32>,
         missing_local_positions: &mut Vec<u32>,
     ) {
-        let col_vals = self.col_slice(col);
         finite_local_order.clear();
         sorted_values.clear();
         distinct_cut_ends.clear();
         missing_local_positions.clear();
 
-        if use_presort {
-            let p_start = self.presorted_offsets[col];
-            let p_end = self.presorted_offsets[col + 1];
-            for &r in &self.presorted_finite_rows[p_start..p_end] {
-                let mult = row_mult[r as usize];
-                if mult > 0 {
-                    let v = col_vals[r as usize];
-                    let first = row_first_local[r as usize];
-                    for d in 0..mult {
-                        sorted_values.push(v);
-                        finite_local_order.push(first + d);
+        match &self.storage {
+            ExactColStorage::F32(keys) => {
+                let col_keys = &keys[col * self.n_rows..(col + 1) * self.n_rows];
+                sort_u64.clear();
+                if self.has_missing_col[col] {
+                    for (pos, &r) in structure_rows.iter().enumerate() {
+                        let k = col_keys[r as usize];
+                        if k == F32_ORDER_KEY_NAN {
+                            missing_local_positions.push(pos as u32);
+                        } else {
+                            sort_u64.push((u64::from(k) << 32) | (pos as u64));
+                        }
                     }
-                }
-            }
-            if self.has_missing_col[col] {
-                for (pos, &r) in structure_rows.iter().enumerate() {
-                    if col_vals[r as usize].is_nan() {
-                        missing_local_positions.push(pos as u32);
-                    }
-                }
-            }
-        } else {
-            sort_buf.clear();
-            for (pos, &r) in structure_rows.iter().enumerate() {
-                let v = col_vals[r as usize];
-                if v.is_nan() {
-                    missing_local_positions.push(pos as u32);
                 } else {
-                    sort_buf.push(ValPos {
-                        val: v,
-                        local_pos: pos as u32,
-                    });
+                    for (pos, &r) in structure_rows.iter().enumerate() {
+                        let k = col_keys[r as usize];
+                        sort_u64.push((u64::from(k) << 32) | (pos as u64));
+                    }
+                }
+                let sorted = sort_packed_u64_by_hi32(sort_u64.as_mut_slice(), radix_tmp);
+                if !sorted.is_empty() {
+                    let mut prev_k = (sorted[0] >> 32) as u32;
+                    let mut prev_v = f64::from(order_key_to_f32(prev_k));
+                    sorted_values.push(prev_v);
+                    finite_local_order.push(sorted[0] as u32);
+                    for (i, &packed) in sorted.iter().enumerate().skip(1) {
+                        let k = (packed >> 32) as u32;
+                        if k != prev_k {
+                            distinct_cut_ends.push(i as u32);
+                            prev_k = k;
+                            prev_v = f64::from(order_key_to_f32(k));
+                        }
+                        sorted_values.push(prev_v);
+                        finite_local_order.push(packed as u32);
+                    }
                 }
             }
-            sort_buf.sort_unstable_by(|a, b| {
-                a.val
-                    .total_cmp(&b.val)
-                    .then_with(|| a.local_pos.cmp(&b.local_pos))
-            });
-            for vp in sort_buf.iter() {
-                sorted_values.push(vp.val);
-                finite_local_order.push(vp.local_pos);
-            }
-        }
-
-        let n_fin = sorted_values.len();
-        for i in 1..n_fin {
-            if sorted_values[i - 1] < sorted_values[i] {
-                distinct_cut_ends.push(i as u32);
+            ExactColStorage::F64(vals) => {
+                let col_vals = &vals[col * self.n_rows..(col + 1) * self.n_rows];
+                sort_buf.clear();
+                for (pos, &r) in structure_rows.iter().enumerate() {
+                    let v = col_vals[r as usize];
+                    if v.is_nan() {
+                        missing_local_positions.push(pos as u32);
+                    } else {
+                        sort_buf.push(ValPos {
+                            val: v,
+                            local_pos: pos as u32,
+                        });
+                    }
+                }
+                sort_buf.sort_unstable_by(|a, b| {
+                    a.val
+                        .total_cmp(&b.val)
+                        .then_with(|| a.local_pos.cmp(&b.local_pos))
+                });
+                for vp in sort_buf.iter() {
+                    sorted_values.push(vp.val);
+                    finite_local_order.push(vp.local_pos);
+                }
+                let n_fin = sorted_values.len();
+                for i in 1..n_fin {
+                    if sorted_values[i - 1] < sorted_values[i] {
+                        distinct_cut_ends.push(i as u32);
+                    }
+                }
             }
         }
     }
@@ -527,18 +977,28 @@ fn is_better_exact_fallback(
     false
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct ScalarGroupF32 {
+    key: u32,
+    pref_n: u32,
+    grp_g: f64,
+    pref_g: f64,
+}
+
 #[derive(Clone, Debug)]
 struct ExactFeatureScratch {
+    sort_u64: Vec<u64>,
+    radix_tmp: Vec<u64>,
     sort_buf: Vec<ValPos>,
-    finite_local_order: Vec<u32>,
-    sorted_values: Vec<f64>,
-    distinct_cut_ends: Vec<u32>,
-    missing_local_positions: Vec<u32>,
+    scalar_groups_f32: Vec<ScalarGroupF32>,
     // Tie-group prefix/suffix buffers (zero subtraction cancellation!).
+    grp_key: Vec<u32>,
     grp_val: Vec<f64>,
     grp_cnt: Vec<u32>,
     grp_g: Vec<f64>,
     grp_w: Vec<f64>,
+    pref_g: Vec<f64>,
+    pref_w: Vec<f64>,
     suf_cnt: Vec<u32>,
     suf_g: Vec<f64>,
     suf_w: Vec<f64>,
@@ -563,24 +1023,56 @@ struct ExactFeatureScratch {
 }
 
 impl ExactFeatureScratch {
-    fn new(max_node_samples: usize, max_cat_cardinality: usize, num_classes: usize) -> Self {
+    fn new(
+        max_node_samples: usize,
+        max_cat_cardinality: usize,
+        num_classes: usize,
+        is_f32: bool,
+    ) -> Self {
         let m = max_node_samples.max(1);
         let is_mc = num_classes >= 3;
         let mc_k = if is_mc { num_classes } else { 0 };
         let cat_words = max_cat_cardinality.max(1).div_ceil(64).max(1);
+        let cat_suf_cap = max_cat_cardinality.max(if is_mc { m } else { 1 });
         Self {
-            sort_buf: Vec::with_capacity(m),
-            finite_local_order: Vec::with_capacity(m),
-            sorted_values: Vec::with_capacity(m),
-            distinct_cut_ends: Vec::with_capacity(m),
-            missing_local_positions: Vec::with_capacity(m),
-            grp_val: Vec::with_capacity(m),
+            sort_u64: if is_f32 { vec![0u64; m] } else { Vec::new() },
+            radix_tmp: if is_f32 { vec![0u64; m] } else { Vec::new() },
+            sort_buf: if is_f32 {
+                Vec::new()
+            } else {
+                Vec::with_capacity(m)
+            },
+            scalar_groups_f32: if is_f32 && !is_mc {
+                vec![ScalarGroupF32::default(); m]
+            } else {
+                Vec::new()
+            },
+            grp_key: if is_f32 && is_mc {
+                Vec::with_capacity(m)
+            } else {
+                Vec::new()
+            },
+            grp_val: if is_f32 {
+                Vec::new()
+            } else {
+                Vec::with_capacity(m)
+            },
             grp_cnt: Vec::with_capacity(m),
-            grp_g: Vec::with_capacity(m),
+            grp_g: if is_f32 && !is_mc {
+                Vec::new()
+            } else {
+                Vec::with_capacity(m)
+            },
             grp_w: Vec::with_capacity(m),
-            suf_cnt: vec![0u32; m],
-            suf_g: vec![0.0_f64; m],
-            suf_w: vec![0.0_f64; m],
+            pref_g: if is_f32 {
+                Vec::new()
+            } else {
+                Vec::with_capacity(m)
+            },
+            pref_w: Vec::with_capacity(m),
+            suf_cnt: vec![0u32; cat_suf_cap],
+            suf_g: vec![0.0_f64; cat_suf_cap],
+            suf_w: vec![0.0_f64; cat_suf_cap],
             grp_mc_cw: if is_mc {
                 vec![0.0_f64; m * mc_k]
             } else {
@@ -850,7 +1342,6 @@ struct ExactWorkerWorkspace {
     scratch_rows: Vec<u32>,
     bag_counts: Vec<u32>,
     row_mult: Vec<u32>,
-    row_first_local: Vec<u32>,
     feat_perm: Vec<u32>,
     dfs_stack: Vec<ExactDfsFrame>,
     build_nodes: Vec<ExactBuildNode>,
@@ -909,7 +1400,6 @@ impl ExactWorkerWorkspace {
             scratch_rows: vec![0u32; ctx.n_struct.max(1)],
             bag_counts: vec![0u32; n_rows],
             row_mult: vec![0u32; n_rows],
-            row_first_local: vec![0u32; n_rows],
             feat_perm: ctx.dataset.non_trivial_features.clone(),
             dfs_stack: Vec::with_capacity((ctx.spec.max_depth as usize) + 2),
             build_nodes: Vec::with_capacity(max_nodes),
@@ -924,6 +1414,7 @@ impl ExactWorkerWorkspace {
                 ctx.n_struct,
                 ctx.dataset.max_cat_cardinality,
                 num_classes,
+                ctx.dataset.is_f32(),
             ),
             compiled_nodes: Vec::with_capacity(max_nodes),
             compiled_stats: Vec::with_capacity(max_nodes),
@@ -1080,6 +1571,1858 @@ impl ExactWorkerWorkspace {
     }
 }
 
+/// Returns `true` if the division-free squared gain proxy `lhs = (|num| + err_bound)^2` cannot
+/// be strictly proven below `rhs = best_raw_thresh * (w_l * w_r)` (including `NaN`/`inf` cases).
+#[inline(always)]
+fn fast_filter_passes(lhs: f64, rhs: f64) -> bool {
+    !rhs.is_finite() || lhs.partial_cmp(&rhs) != Some(Ordering::Less)
+}
+
+/// Sentinel group index denoting the pure missing-isolation cut `{all finite} vs {NaN}`
+/// (`threshold = f64::INFINITY, default_left = false`).
+const PURE_MISSING_CUT_IDX: usize = usize::MAX;
+
+/// Updates feature-local best / fallback state for a single evaluated scalar cut during a
+/// descending-group reverse scan (where every later finite cut has strictly smaller threshold and,
+/// at equal group `g`, `default_left == true` is evaluated after `default_left == false`).
+///
+/// For `cut_idx == PURE_MISSING_CUT_IDX`, `f64::INFINITY` is strictly larger than any finite
+/// threshold, so it only replaces an existing finite winner on a strict improvement (`>`).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn update_local_scalar_best(
+    gain: f64,
+    cut_idx: usize,
+    default_left: bool,
+    w_l: f64,
+    w_r: f64,
+    min_imp: f64,
+    allow_fb_now: bool,
+    prev_best_gain: f64,
+    raw_scale: f64,
+    local_best: &mut Option<(f64, usize, bool)>,
+    local_fb: &mut Option<(f64, usize, bool)>,
+    best_raw_thresh: &mut f64,
+) {
+    let is_pure_miss = cut_idx == PURE_MISSING_CUT_IDX;
+    if gain.is_finite() && gain > min_imp {
+        let replace = match *local_best {
+            None => true,
+            Some((bg, _, _)) => {
+                if is_pure_miss {
+                    gain > bg
+                } else {
+                    gain >= bg
+                }
+            }
+        };
+        if replace {
+            *local_best = Some((gain, cut_idx, default_left));
+            let floor = gain.max(prev_best_gain);
+            if floor > 0.0 && raw_scale.is_finite() {
+                *best_raw_thresh = (floor * raw_scale) * (1.0 - 1e-11);
+            }
+        }
+    } else if allow_fb_now && local_best.is_none() && w_l > 0.0 && w_r > 0.0 {
+        let bal = w_l.min(w_r);
+        let replace = match *local_fb {
+            None => true,
+            Some((bbal, _, _)) => {
+                if is_pure_miss {
+                    bal > bbal
+                } else {
+                    bal >= bbal
+                }
+            }
+        };
+        if replace {
+            *local_fb = Some((bal, cut_idx, default_left));
+        }
+    }
+}
+
+/// Fused numerical feature evaluator for native `4B` `f32` order-key columns:
+/// 1. Single-pass gather into packed `8B` `(key_u32 << 32 | payload_u32)` fused with radix
+///    histogram counting (eliminating a separate count pass), inline `NaN` stats, and `O(m)`
+///    constant-feature early exit.
+/// 2. In-place hybrid `sort_unstable` / 4-pass 8-bit / 3-pass 11-11-10 LSD radix sort.
+/// 3. Fused tie-group + prefix pass directly over `sorted_u64` (zero intermediate copies).
+/// 4. Reverse suffix + split-scoring scan (exact zero-cancellation reverse suffix sums in
+///    registers, proven division-free exact filter for MSE/Gini, and deferred single midpoint
+///    decoding per feature).
+///
+/// When `packed_mult == true`, each element of `structure_rows` packs `(row_id << 8) | mult`
+/// (`mult in 1..=255`), cutting gather, sort, and tie-group work by ~37% on bootstrapped trees
+/// while preserving exact `0`-ULP summation order.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_exact_numerical_f32(
+    ctx: &ExactSharedContext,
+    feat_u32: u32,
+    structure_rows: &[u32],
+    packed_mult: bool,
+    use_presort: bool,
+    row_mult: &[u32],
+    parent_w: f64,
+    parent_entropy: f64,
+    inv_w_root: f64,
+    min_imp: f64,
+    allow_fb: bool,
+    fs: &mut ExactFeatureScratch,
+) -> bool {
+    let f = feat_u32 as usize;
+    let m_entries = structure_rows.len();
+    if m_entries == 0 {
+        return false;
+    }
+    let col_keys = ctx.dataset.col_slice_f32(f);
+    let has_missing = ctx.dataset.has_missing_col[f];
+    let num_classes = ctx.num_classes();
+    let is_mc = num_classes >= 3;
+    let min_leaf = ctx.spec.min_samples_leaf;
+
+    let mut miss_n = 0u32;
+    let mut miss_g = 0.0_f64;
+    let mut miss_w = 0.0_f64;
+    if is_mc {
+        fs.mc_miss_cw.fill(0.0);
+    }
+
+    let sorted: &[u64] = if use_presort {
+        let p_start = ctx.dataset.presorted_offsets[f];
+        let p_end = ctx.dataset.presorted_offsets[f + 1];
+        let mut n_fin = 0usize;
+        if packed_mult {
+            for &r in &ctx.dataset.presorted_finite_rows[p_start..p_end] {
+                let mult = row_mult[r as usize];
+                if mult > 0 {
+                    fs.sort_u64[n_fin] =
+                        (u64::from(col_keys[r as usize]) << 32) | u64::from((r << 8) | mult);
+                    n_fin += 1;
+                }
+            }
+        } else {
+            for &r in &ctx.dataset.presorted_finite_rows[p_start..p_end] {
+                let mult = row_mult[r as usize];
+                if mult > 0 {
+                    let packed = (u64::from(col_keys[r as usize]) << 32) | u64::from(r);
+                    for _ in 0..mult {
+                        fs.sort_u64[n_fin] = packed;
+                        n_fin += 1;
+                    }
+                }
+            }
+        }
+        if has_missing {
+            let labels = ctx.labels.as_deref();
+            let weights = ctx.weights_f64.as_deref();
+            for &entry in structure_rows {
+                let (ru, mult) = if packed_mult {
+                    ((entry >> 8) as usize, entry & 0xff)
+                } else {
+                    (entry as usize, 1u32)
+                };
+                if col_keys[ru] == F32_ORDER_KEY_NAN {
+                    miss_n += mult;
+                    let w = weights.map_or(1.0_f64, |ws| ws[ru]);
+                    if mult == 1 {
+                        miss_w += w;
+                        if !is_mc {
+                            miss_g += ctx.scalar_g[ru];
+                        } else if let Some(lbls) = labels {
+                            fs.mc_miss_cw[usize::from(lbls[ru])] += w;
+                        }
+                    } else {
+                        let g_r = if !is_mc { ctx.scalar_g[ru] } else { 0.0 };
+                        for _ in 0..mult {
+                            miss_w += w;
+                            if !is_mc {
+                                miss_g += g_r;
+                            } else if let Some(lbls) = labels {
+                                fs.mc_miss_cw[usize::from(lbls[ru])] += w;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if n_fin == 0 {
+            return false;
+        }
+        &fs.sort_u64[..n_fin]
+    } else if !has_missing {
+        let first_r = if packed_mult {
+            (structure_rows[0] >> 8) as usize
+        } else {
+            structure_rows[0] as usize
+        };
+        let first_k = col_keys[first_r];
+        let mut all_eq = true;
+        let sort_dst = &mut fs.sort_u64[..m_entries];
+        if m_entries >= RADIX_11BIT_MIN_LEN {
+            let mut c0 = [0u32; 2048];
+            let mut c1 = [0u32; 2048];
+            let mut c2 = [0u32; 1024];
+            if packed_mult {
+                for (dst, &entry) in sort_dst.iter_mut().zip(structure_rows.iter()) {
+                    let k = col_keys[(entry >> 8) as usize];
+                    if k != first_k {
+                        all_eq = false;
+                    }
+                    let ku = k as usize;
+                    c0[ku & 0x7ff] += 1;
+                    c1[(ku >> 11) & 0x7ff] += 1;
+                    c2[ku >> 22] += 1;
+                    *dst = (u64::from(k) << 32) | u64::from(entry);
+                }
+            } else {
+                for (dst, &r) in sort_dst.iter_mut().zip(structure_rows.iter()) {
+                    let k = col_keys[r as usize];
+                    if k != first_k {
+                        all_eq = false;
+                    }
+                    let ku = k as usize;
+                    c0[ku & 0x7ff] += 1;
+                    c1[(ku >> 11) & 0x7ff] += 1;
+                    c2[ku >> 22] += 1;
+                    *dst = (u64::from(k) << 32) | u64::from(r);
+                }
+            }
+            if all_eq {
+                return false;
+            }
+            radix_scatter_11bit(sort_dst, &mut fs.radix_tmp[..m_entries], c0, c1, c2)
+        } else if m_entries >= RADIX_SORT_MIN_LEN {
+            let mut c0 = [0u32; 256];
+            let mut c1 = [0u32; 256];
+            let mut c2 = [0u32; 256];
+            let mut c3 = [0u32; 256];
+            if packed_mult {
+                for (dst, &entry) in sort_dst.iter_mut().zip(structure_rows.iter()) {
+                    let k = col_keys[(entry >> 8) as usize];
+                    if k != first_k {
+                        all_eq = false;
+                    }
+                    c0[(k & 0xff) as usize] += 1;
+                    c1[((k >> 8) & 0xff) as usize] += 1;
+                    c2[((k >> 16) & 0xff) as usize] += 1;
+                    c3[(k >> 24) as usize] += 1;
+                    *dst = (u64::from(k) << 32) | u64::from(entry);
+                }
+            } else {
+                for (dst, &r) in sort_dst.iter_mut().zip(structure_rows.iter()) {
+                    let k = col_keys[r as usize];
+                    if k != first_k {
+                        all_eq = false;
+                    }
+                    c0[(k & 0xff) as usize] += 1;
+                    c1[((k >> 8) & 0xff) as usize] += 1;
+                    c2[((k >> 16) & 0xff) as usize] += 1;
+                    c3[(k >> 24) as usize] += 1;
+                    *dst = (u64::from(k) << 32) | u64::from(r);
+                }
+            }
+            if all_eq {
+                return false;
+            }
+            radix_scatter_8bit(sort_dst, &mut fs.radix_tmp[..m_entries], c0, c1, c2, c3)
+        } else {
+            if packed_mult {
+                for (dst, &entry) in sort_dst.iter_mut().zip(structure_rows.iter()) {
+                    let k = col_keys[(entry >> 8) as usize];
+                    if k != first_k {
+                        all_eq = false;
+                    }
+                    *dst = (u64::from(k) << 32) | u64::from(entry);
+                }
+            } else {
+                for (dst, &r) in sort_dst.iter_mut().zip(structure_rows.iter()) {
+                    let k = col_keys[r as usize];
+                    if k != first_k {
+                        all_eq = false;
+                    }
+                    *dst = (u64::from(k) << 32) | u64::from(r);
+                }
+            }
+            if all_eq {
+                return false;
+            }
+            sort_dst.sort_unstable();
+            sort_dst
+        }
+    } else {
+        let labels = ctx.labels.as_deref();
+        let weights = ctx.weights_f64.as_deref();
+        let mut first_k: Option<u32> = None;
+        let mut all_eq = true;
+        let mut n_fin = 0usize;
+        for &entry in structure_rows {
+            let (ru, mult) = if packed_mult {
+                ((entry >> 8) as usize, entry & 0xff)
+            } else {
+                (entry as usize, 1u32)
+            };
+            let k = col_keys[ru];
+            if k == F32_ORDER_KEY_NAN {
+                miss_n += mult;
+                let w = weights.map_or(1.0_f64, |ws| ws[ru]);
+                if mult == 1 {
+                    miss_w += w;
+                    if !is_mc {
+                        miss_g += ctx.scalar_g[ru];
+                    } else if let Some(lbls) = labels {
+                        fs.mc_miss_cw[usize::from(lbls[ru])] += w;
+                    }
+                } else {
+                    let g_r = if !is_mc { ctx.scalar_g[ru] } else { 0.0 };
+                    for _ in 0..mult {
+                        miss_w += w;
+                        if !is_mc {
+                            miss_g += g_r;
+                        } else if let Some(lbls) = labels {
+                            fs.mc_miss_cw[usize::from(lbls[ru])] += w;
+                        }
+                    }
+                }
+            } else {
+                match first_k {
+                    None => first_k = Some(k),
+                    Some(k0) if k != k0 => all_eq = false,
+                    _ => {}
+                }
+                fs.sort_u64[n_fin] = (u64::from(k) << 32) | u64::from(entry);
+                n_fin += 1;
+            }
+        }
+        if n_fin == 0 || (all_eq && miss_n == 0) {
+            return false;
+        }
+        if all_eq {
+            &fs.sort_u64[..n_fin]
+        } else {
+            sort_packed_u64_by_hi32(&mut fs.sort_u64[..n_fin], &mut fs.radix_tmp[..n_fin])
+        }
+    };
+
+    if !is_mc {
+        let scalar_g = ctx.scalar_g.as_slice();
+        let groups_buf = fs.scalar_groups_f32.as_mut_slice();
+        let mut n_groups = 0usize;
+        let mut abs_g_sum = 0.0_f64;
+
+        if let Some(weights) = ctx.weights_f64.as_deref() {
+            fs.grp_w.clear();
+            fs.pref_w.clear();
+            let first = sorted[0];
+            let mut cur_key = (first >> 32) as u32;
+            let (r0, m0) = if packed_mult {
+                let p = first as u32;
+                ((p >> 8) as usize, p & 0xff)
+            } else {
+                (first as u32 as usize, 1u32)
+            };
+            let mut cur_cnt = m0;
+            let mut cur_g = 0.0_f64;
+            let mut cur_w = 0.0_f64;
+            if m0 == 1 {
+                cur_g = scalar_g[r0];
+                cur_w = weights[r0];
+            } else {
+                let g0 = scalar_g[r0];
+                let w0 = weights[r0];
+                for _ in 0..m0 {
+                    cur_g += g0;
+                    cur_w += w0;
+                }
+            }
+            let mut pref_n = 0u32;
+            let mut pref_g = 0.0_f64;
+            let mut pref_w = 0.0_f64;
+
+            for &packed in &sorted[1..] {
+                let k = (packed >> 32) as u32;
+                let (r, mult) = if packed_mult {
+                    let p = packed as u32;
+                    ((p >> 8) as usize, p & 0xff)
+                } else {
+                    (packed as u32 as usize, 1u32)
+                };
+                if k != cur_key {
+                    pref_n += cur_cnt;
+                    pref_g += cur_g;
+                    pref_w += cur_w;
+                    abs_g_sum += cur_g.abs();
+                    groups_buf[n_groups] = ScalarGroupF32 {
+                        key: cur_key,
+                        pref_n,
+                        grp_g: cur_g,
+                        pref_g,
+                    };
+                    n_groups += 1;
+                    fs.grp_w.push(cur_w);
+                    fs.pref_w.push(pref_w);
+                    cur_key = k;
+                    cur_cnt = mult;
+                    if mult == 1 {
+                        cur_g = scalar_g[r];
+                        cur_w = weights[r];
+                    } else {
+                        cur_g = 0.0;
+                        cur_w = 0.0;
+                        let gr = scalar_g[r];
+                        let wr = weights[r];
+                        for _ in 0..mult {
+                            cur_g += gr;
+                            cur_w += wr;
+                        }
+                    }
+                } else {
+                    cur_cnt += mult;
+                    if mult == 1 {
+                        cur_g += scalar_g[r];
+                        cur_w += weights[r];
+                    } else {
+                        let gr = scalar_g[r];
+                        let wr = weights[r];
+                        for _ in 0..mult {
+                            cur_g += gr;
+                            cur_w += wr;
+                        }
+                    }
+                }
+            }
+            pref_n += cur_cnt;
+            pref_g += cur_g;
+            pref_w += cur_w;
+            abs_g_sum += cur_g.abs();
+            groups_buf[n_groups] = ScalarGroupF32 {
+                key: cur_key,
+                pref_n,
+                grp_g: cur_g,
+                pref_g,
+            };
+            n_groups += 1;
+            fs.grp_w.push(cur_w);
+            fs.pref_w.push(pref_w);
+        } else if packed_mult {
+            let first = sorted[0];
+            let mut cur_key = (first >> 32) as u32;
+            let p0 = first as u32;
+            let r0 = (p0 >> 8) as usize;
+            let m0 = p0 & 0xff;
+            let mut cur_cnt = m0;
+            let g0 = scalar_g[r0];
+            let mut cur_g = (g0 + if m0 >= 2 { g0 } else { 0.0 }) + if m0 >= 3 { g0 } else { 0.0 };
+            if m0 > 3 {
+                for _ in 3..m0 {
+                    cur_g += g0;
+                }
+            }
+            let mut pref_n = 0u32;
+            let mut pref_g = 0.0_f64;
+
+            for &packed in &sorted[1..] {
+                let k = (packed >> 32) as u32;
+                let p = packed as u32;
+                let r = (p >> 8) as usize;
+                let mult = p & 0xff;
+                let gr = scalar_g[r];
+                if k != cur_key {
+                    pref_n += cur_cnt;
+                    pref_g += cur_g;
+                    abs_g_sum += cur_g.abs();
+                    groups_buf[n_groups] = ScalarGroupF32 {
+                        key: cur_key,
+                        pref_n,
+                        grp_g: cur_g,
+                        pref_g,
+                    };
+                    n_groups += 1;
+                    cur_key = k;
+                    cur_cnt = mult;
+                    // Branchless for mult in 1..=3 (97% of bootstrap rows), 0-ULP exact.
+                    let m2 = if mult >= 2 { gr } else { 0.0 };
+                    let m3 = if mult >= 3 { gr } else { 0.0 };
+                    let mut g_val = (gr + m2) + m3;
+                    if mult > 3 {
+                        for _ in 3..mult {
+                            g_val += gr;
+                        }
+                    }
+                    cur_g = g_val;
+                } else {
+                    cur_cnt += mult;
+                    let m2 = if mult >= 2 { gr } else { 0.0 };
+                    let m3 = if mult >= 3 { gr } else { 0.0 };
+                    cur_g = ((cur_g + gr) + m2) + m3;
+                    if mult > 3 {
+                        for _ in 3..mult {
+                            cur_g += gr;
+                        }
+                    }
+                }
+            }
+            pref_n += cur_cnt;
+            pref_g += cur_g;
+            abs_g_sum += cur_g.abs();
+            groups_buf[n_groups] = ScalarGroupF32 {
+                key: cur_key,
+                pref_n,
+                grp_g: cur_g,
+                pref_g,
+            };
+            n_groups += 1;
+        } else {
+            let first = sorted[0];
+            let mut cur_key = (first >> 32) as u32;
+            let r0 = first as u32 as usize;
+            let mut cur_cnt = 1u32;
+            let mut cur_g = scalar_g[r0];
+            let mut pref_n = 0u32;
+            let mut pref_g = 0.0_f64;
+
+            for &packed in &sorted[1..] {
+                let k = (packed >> 32) as u32;
+                let r = packed as u32 as usize;
+                if k != cur_key {
+                    pref_n += cur_cnt;
+                    pref_g += cur_g;
+                    abs_g_sum += cur_g.abs();
+                    groups_buf[n_groups] = ScalarGroupF32 {
+                        key: cur_key,
+                        pref_n,
+                        grp_g: cur_g,
+                        pref_g,
+                    };
+                    n_groups += 1;
+                    cur_key = k;
+                    cur_cnt = 1;
+                    cur_g = scalar_g[r];
+                } else {
+                    cur_cnt += 1;
+                    cur_g += scalar_g[r];
+                }
+            }
+            pref_n += cur_cnt;
+            pref_g += cur_g;
+            abs_g_sum += cur_g.abs();
+            groups_buf[n_groups] = ScalarGroupF32 {
+                key: cur_key,
+                pref_n,
+                grp_g: cur_g,
+                pref_g,
+            };
+            n_groups += 1;
+        }
+
+        if n_groups == 1 && miss_n == 0 {
+            return false;
+        }
+
+        let groups = &fs.scalar_groups_f32[..n_groups];
+        let n_fin_u32 = groups[n_groups - 1].pref_n;
+        let prev_best_gain = fs.best.map_or(0.0_f64, |b| b.gain);
+        let allow_fb_now = allow_fb && fs.best.is_none();
+        let fast_filter_scale = match ctx.task {
+            ForestTask::Regression => 1.0_f64,
+            ForestTask::BinaryClassification(ClassificationCriterion::Gini) => 2.0_f64,
+            _ => 0.0_f64,
+        };
+        let use_fast_filter = fast_filter_scale > 0.0
+            && (1e-40..=1e40).contains(&parent_w)
+            && inv_w_root > 0.0
+            && inv_w_root.is_finite();
+        let raw_scale = if use_fast_filter {
+            parent_w / (fast_filter_scale * inv_w_root)
+        } else {
+            0.0_f64
+        };
+        let mut best_raw_thresh = if use_fast_filter && !allow_fb_now {
+            let floor = prev_best_gain.max(min_imp);
+            if floor > 0.0 && raw_scale.is_finite() {
+                (floor * raw_scale) * (1.0 - 1e-11)
+            } else {
+                0.0_f64
+            }
+        } else {
+            0.0_f64
+        };
+        let err_bound = 16.0 * f64::EPSILON * (abs_g_sum + miss_g.abs()) * parent_w;
+
+        let mut local_best: Option<(f64, usize, bool)> = None;
+        let mut local_fb: Option<(f64, usize, bool)> = None;
+        let mut suf_g = groups[n_groups - 1].grp_g;
+
+        if ctx.weights_f64.is_none() {
+            if miss_n == 0 {
+                if use_fast_filter {
+                    for g in (0..n_groups - 1).rev() {
+                        let grp = groups[g];
+                        let pref_n = grp.pref_n;
+                        let suf_n = n_fin_u32 - pref_n;
+                        if pref_n >= min_leaf && suf_n >= min_leaf {
+                            let pref_w = f64::from(pref_n);
+                            let suf_w = f64::from(suf_n);
+                            let wl_wr = pref_w * suf_w;
+                            let num = grp.pref_g * suf_w - suf_g * pref_w;
+                            let adj = num.abs() + err_bound;
+                            let lhs = adj * adj;
+                            let rhs = best_raw_thresh * wl_wr;
+                            if fast_filter_passes(lhs, rhs) {
+                                let gain = eval_scalar_gain(
+                                    ctx.task,
+                                    parent_entropy,
+                                    grp.pref_g,
+                                    pref_w,
+                                    suf_g,
+                                    suf_w,
+                                    parent_w,
+                                    inv_w_root,
+                                );
+                                update_local_scalar_best(
+                                    gain,
+                                    g,
+                                    pref_n >= suf_n,
+                                    pref_w,
+                                    suf_w,
+                                    min_imp,
+                                    allow_fb_now,
+                                    prev_best_gain,
+                                    raw_scale,
+                                    &mut local_best,
+                                    &mut local_fb,
+                                    &mut best_raw_thresh,
+                                );
+                            }
+                        }
+                        suf_g += grp.grp_g;
+                    }
+                } else {
+                    for g in (0..n_groups - 1).rev() {
+                        let grp = groups[g];
+                        let pref_n = grp.pref_n;
+                        let suf_n = n_fin_u32 - pref_n;
+                        if pref_n >= min_leaf && suf_n >= min_leaf {
+                            let pref_w = f64::from(pref_n);
+                            let suf_w = f64::from(suf_n);
+                            let gain = eval_scalar_gain(
+                                ctx.task,
+                                parent_entropy,
+                                grp.pref_g,
+                                pref_w,
+                                suf_g,
+                                suf_w,
+                                parent_w,
+                                inv_w_root,
+                            );
+                            update_local_scalar_best(
+                                gain,
+                                g,
+                                pref_n >= suf_n,
+                                pref_w,
+                                suf_w,
+                                min_imp,
+                                allow_fb_now,
+                                prev_best_gain,
+                                raw_scale,
+                                &mut local_best,
+                                &mut local_fb,
+                                &mut best_raw_thresh,
+                            );
+                        }
+                        suf_g += grp.grp_g;
+                    }
+                }
+            } else {
+                for g in (0..n_groups - 1).rev() {
+                    let grp = groups[g];
+                    let pref_n = grp.pref_n;
+                    let suf_n = n_fin_u32 - pref_n;
+                    let pref_w = f64::from(pref_n);
+                    let suf_w = f64::from(suf_n);
+                    // Evaluate `default_left = false` BEFORE `default_left = true` so `true` wins ties!
+                    if pref_n >= min_leaf && suf_n + miss_n >= min_leaf {
+                        let wr = suf_w + miss_w;
+                        let sr = suf_g + miss_g;
+                        let pass = if use_fast_filter {
+                            let adj = (grp.pref_g * wr - sr * pref_w).abs() + err_bound;
+                            let rhs = best_raw_thresh * (pref_w * wr);
+                            fast_filter_passes(adj * adj, rhs)
+                        } else {
+                            true
+                        };
+                        if pass {
+                            let gain = eval_scalar_gain(
+                                ctx.task,
+                                parent_entropy,
+                                grp.pref_g,
+                                pref_w,
+                                sr,
+                                wr,
+                                parent_w,
+                                inv_w_root,
+                            );
+                            update_local_scalar_best(
+                                gain,
+                                g,
+                                false,
+                                pref_w,
+                                wr,
+                                min_imp,
+                                allow_fb_now,
+                                prev_best_gain,
+                                raw_scale,
+                                &mut local_best,
+                                &mut local_fb,
+                                &mut best_raw_thresh,
+                            );
+                        }
+                    }
+                    if pref_n + miss_n >= min_leaf && suf_n >= min_leaf {
+                        let wl = pref_w + miss_w;
+                        let sl = grp.pref_g + miss_g;
+                        let pass = if use_fast_filter {
+                            let adj = (sl * suf_w - suf_g * wl).abs() + err_bound;
+                            let rhs = best_raw_thresh * (wl * suf_w);
+                            fast_filter_passes(adj * adj, rhs)
+                        } else {
+                            true
+                        };
+                        if pass {
+                            let gain = eval_scalar_gain(
+                                ctx.task,
+                                parent_entropy,
+                                sl,
+                                wl,
+                                suf_g,
+                                suf_w,
+                                parent_w,
+                                inv_w_root,
+                            );
+                            update_local_scalar_best(
+                                gain,
+                                g,
+                                true,
+                                wl,
+                                suf_w,
+                                min_imp,
+                                allow_fb_now,
+                                prev_best_gain,
+                                raw_scale,
+                                &mut local_best,
+                                &mut local_fb,
+                                &mut best_raw_thresh,
+                            );
+                        }
+                    }
+                    suf_g += grp.grp_g;
+                }
+                if n_fin_u32 >= min_leaf && miss_n >= min_leaf {
+                    let fin_w = f64::from(n_fin_u32);
+                    let gain = eval_scalar_gain(
+                        ctx.task,
+                        parent_entropy,
+                        suf_g,
+                        fin_w,
+                        miss_g,
+                        miss_w,
+                        parent_w,
+                        inv_w_root,
+                    );
+                    update_local_scalar_best(
+                        gain,
+                        PURE_MISSING_CUT_IDX,
+                        false,
+                        fin_w,
+                        miss_w,
+                        min_imp,
+                        allow_fb_now,
+                        prev_best_gain,
+                        raw_scale,
+                        &mut local_best,
+                        &mut local_fb,
+                        &mut best_raw_thresh,
+                    );
+                }
+            }
+        } else {
+            let grp_w = fs.grp_w.as_slice();
+            let pref_ws = fs.pref_w.as_slice();
+            let mut suf_w = grp_w[n_groups - 1];
+            if miss_n == 0 {
+                for g in (0..n_groups - 1).rev() {
+                    let grp = groups[g];
+                    let pref_n = grp.pref_n;
+                    let suf_n = n_fin_u32 - pref_n;
+                    if pref_n >= min_leaf && suf_n >= min_leaf {
+                        let pref_w = pref_ws[g];
+                        let pass = if use_fast_filter && pref_w >= 1e-40 && suf_w >= 1e-40 {
+                            let adj = (grp.pref_g * suf_w - suf_g * pref_w).abs() + err_bound;
+                            let rhs = best_raw_thresh * (pref_w * suf_w);
+                            fast_filter_passes(adj * adj, rhs)
+                        } else {
+                            true
+                        };
+                        if pass {
+                            let gain = eval_scalar_gain(
+                                ctx.task,
+                                parent_entropy,
+                                grp.pref_g,
+                                pref_w,
+                                suf_g,
+                                suf_w,
+                                parent_w,
+                                inv_w_root,
+                            );
+                            update_local_scalar_best(
+                                gain,
+                                g,
+                                pref_n >= suf_n,
+                                pref_w,
+                                suf_w,
+                                min_imp,
+                                allow_fb_now,
+                                prev_best_gain,
+                                raw_scale,
+                                &mut local_best,
+                                &mut local_fb,
+                                &mut best_raw_thresh,
+                            );
+                        }
+                    }
+                    suf_g += grp.grp_g;
+                    suf_w += grp_w[g];
+                }
+            } else {
+                for g in (0..n_groups - 1).rev() {
+                    let grp = groups[g];
+                    let pref_n = grp.pref_n;
+                    let suf_n = n_fin_u32 - pref_n;
+                    let pref_w = pref_ws[g];
+                    if pref_n >= min_leaf && suf_n + miss_n >= min_leaf {
+                        let wr = suf_w + miss_w;
+                        let sr = suf_g + miss_g;
+                        let pass = if use_fast_filter && pref_w >= 1e-40 && wr >= 1e-40 {
+                            let adj = (grp.pref_g * wr - sr * pref_w).abs() + err_bound;
+                            let rhs = best_raw_thresh * (pref_w * wr);
+                            fast_filter_passes(adj * adj, rhs)
+                        } else {
+                            true
+                        };
+                        if pass {
+                            let gain = eval_scalar_gain(
+                                ctx.task,
+                                parent_entropy,
+                                grp.pref_g,
+                                pref_w,
+                                sr,
+                                wr,
+                                parent_w,
+                                inv_w_root,
+                            );
+                            update_local_scalar_best(
+                                gain,
+                                g,
+                                false,
+                                pref_w,
+                                wr,
+                                min_imp,
+                                allow_fb_now,
+                                prev_best_gain,
+                                raw_scale,
+                                &mut local_best,
+                                &mut local_fb,
+                                &mut best_raw_thresh,
+                            );
+                        }
+                    }
+                    if pref_n + miss_n >= min_leaf && suf_n >= min_leaf {
+                        let wl = pref_w + miss_w;
+                        let sl = grp.pref_g + miss_g;
+                        let pass = if use_fast_filter && wl >= 1e-40 && suf_w >= 1e-40 {
+                            let adj = (sl * suf_w - suf_g * wl).abs() + err_bound;
+                            let rhs = best_raw_thresh * (wl * suf_w);
+                            fast_filter_passes(adj * adj, rhs)
+                        } else {
+                            true
+                        };
+                        if pass {
+                            let gain = eval_scalar_gain(
+                                ctx.task,
+                                parent_entropy,
+                                sl,
+                                wl,
+                                suf_g,
+                                suf_w,
+                                parent_w,
+                                inv_w_root,
+                            );
+                            update_local_scalar_best(
+                                gain,
+                                g,
+                                true,
+                                wl,
+                                suf_w,
+                                min_imp,
+                                allow_fb_now,
+                                prev_best_gain,
+                                raw_scale,
+                                &mut local_best,
+                                &mut local_fb,
+                                &mut best_raw_thresh,
+                            );
+                        }
+                    }
+                    suf_g += grp.grp_g;
+                    suf_w += grp_w[g];
+                }
+                if n_fin_u32 >= min_leaf && miss_n >= min_leaf {
+                    let gain = eval_scalar_gain(
+                        ctx.task,
+                        parent_entropy,
+                        suf_g,
+                        suf_w,
+                        miss_g,
+                        miss_w,
+                        parent_w,
+                        inv_w_root,
+                    );
+                    update_local_scalar_best(
+                        gain,
+                        PURE_MISSING_CUT_IDX,
+                        false,
+                        suf_w,
+                        miss_w,
+                        min_imp,
+                        allow_fb_now,
+                        prev_best_gain,
+                        raw_scale,
+                        &mut local_best,
+                        &mut local_fb,
+                        &mut best_raw_thresh,
+                    );
+                }
+            }
+        }
+
+        if let Some((gain, best_g, dl)) = local_best {
+            let threshold = if best_g == PURE_MISSING_CUT_IDX {
+                f64::INFINITY
+            } else {
+                safe_upper_bound_midpoint(
+                    f64::from(order_key_to_f32(groups[best_g].key)),
+                    f64::from(order_key_to_f32(groups[best_g + 1].key)),
+                )
+            };
+            fs.try_accept_num(
+                ExactSplitCandidate {
+                    feature: feat_u32,
+                    gain,
+                    is_categorical: false,
+                    threshold,
+                    default_left: dl,
+                    cat_words: 0,
+                },
+                1.0,
+                1.0,
+                min_imp,
+                false,
+            );
+        } else if let Some((bal, fb_g, dl)) = local_fb {
+            let threshold = if fb_g == PURE_MISSING_CUT_IDX {
+                f64::INFINITY
+            } else {
+                safe_upper_bound_midpoint(
+                    f64::from(order_key_to_f32(groups[fb_g].key)),
+                    f64::from(order_key_to_f32(groups[fb_g + 1].key)),
+                )
+            };
+            fs.try_accept_num(
+                ExactSplitCandidate {
+                    feature: feat_u32,
+                    gain: 0.0,
+                    is_categorical: false,
+                    threshold,
+                    default_left: dl,
+                    cat_words: 0,
+                },
+                bal,
+                bal,
+                min_imp,
+                true,
+            );
+        }
+        return true;
+    }
+
+    // Multiclass (`K >= 3`) on `F32` storage.
+    let ForestTask::MulticlassClassification { criterion, .. } = ctx.task else {
+        return false;
+    };
+    let Some(labels) = ctx.labels.as_deref() else {
+        return false;
+    };
+    let weights = ctx.weights_f64.as_deref();
+    let k = num_classes;
+    fs.grp_key.clear();
+    fs.grp_cnt.clear();
+    fs.grp_w.clear();
+
+    let mut n_groups = 0usize;
+    {
+        let first = sorted[0];
+        let mut cur_key = (first >> 32) as u32;
+        let r0 = first as u32 as usize;
+        let w0 = weights.map_or(1.0_f64, |ws| ws[r0]);
+        let mut cur_cnt = 1u32;
+        let mut cur_w = w0;
+        fs.grp_mc_cw[0..k].fill(0.0);
+        fs.grp_mc_cw[usize::from(labels[r0])] = w0;
+
+        for &packed in &sorted[1..] {
+            let key = (packed >> 32) as u32;
+            let r = packed as u32 as usize;
+            let w = weights.map_or(1.0_f64, |ws| ws[r]);
+            if key != cur_key {
+                fs.grp_key.push(cur_key);
+                fs.grp_cnt.push(cur_cnt);
+                fs.grp_w.push(cur_w);
+                n_groups += 1;
+                let off = n_groups * k;
+                fs.grp_mc_cw[off..off + k].fill(0.0);
+                fs.grp_mc_cw[off + usize::from(labels[r])] = w;
+                cur_key = key;
+                cur_cnt = 1;
+                cur_w = w;
+            } else {
+                cur_cnt += 1;
+                cur_w += w;
+                let off = n_groups * k;
+                fs.grp_mc_cw[off + usize::from(labels[r])] += w;
+            }
+        }
+        fs.grp_key.push(cur_key);
+        fs.grp_cnt.push(cur_cnt);
+        fs.grp_w.push(cur_w);
+        n_groups += 1;
+    }
+
+    if n_groups == 1 && miss_n == 0 {
+        return false;
+    }
+
+    // Reverse suffix sums (zero subtraction cancellation).
+    let mut acc_n = 0u32;
+    let mut acc_w = 0.0_f64;
+    for g in (0..n_groups).rev() {
+        acc_n += fs.grp_cnt[g];
+        acc_w += fs.grp_w[g];
+        fs.suf_cnt[g] = acc_n;
+        fs.suf_w[g] = acc_w;
+        let off = g * k;
+        if g + 1 == n_groups {
+            fs.suf_mc_cw[off..off + k].copy_from_slice(&fs.grp_mc_cw[off..off + k]);
+        } else {
+            let next_off = (g + 1) * k;
+            for c in 0..k {
+                fs.suf_mc_cw[off + c] = fs.grp_mc_cw[off + c] + fs.suf_mc_cw[next_off + c];
+            }
+        }
+    }
+    let fin_n = fs.suf_cnt[0];
+    let fin_w = fs.suf_w[0];
+
+    fs.mc_pref_cw.fill(0.0);
+    let mut pref_n = 0u32;
+    let mut pref_w = 0.0_f64;
+    for g in 0..n_groups.saturating_sub(1) {
+        let g_off = g * k;
+        for c in 0..k {
+            fs.mc_pref_cw[c] += fs.grp_mc_cw[g_off + c];
+        }
+        pref_n += fs.grp_cnt[g];
+        pref_w += fs.grp_w[g];
+        let suf_n = fs.suf_cnt[g + 1];
+        let suf_w = fs.suf_w[g + 1];
+        let suf_off = (g + 1) * k;
+
+        if miss_n > 0 {
+            if pref_n + miss_n >= min_leaf && suf_n >= min_leaf {
+                for c in 0..k {
+                    fs.mc_trial_cw[c] = fs.mc_pref_cw[c] + fs.mc_miss_cw[c];
+                }
+                let wl = pref_w + miss_w;
+                let gain = eval_multiclass_gain(
+                    criterion,
+                    parent_entropy,
+                    &fs.mc_trial_cw,
+                    wl,
+                    &fs.suf_mc_cw[suf_off..suf_off + k],
+                    suf_w,
+                    parent_w,
+                    inv_w_root,
+                );
+                let threshold = safe_upper_bound_midpoint(
+                    f64::from(order_key_to_f32(fs.grp_key[g])),
+                    f64::from(order_key_to_f32(fs.grp_key[g + 1])),
+                );
+                fs.try_accept_num(
+                    ExactSplitCandidate {
+                        feature: feat_u32,
+                        gain,
+                        is_categorical: false,
+                        threshold,
+                        default_left: true,
+                        cat_words: 0,
+                    },
+                    wl,
+                    suf_w,
+                    min_imp,
+                    allow_fb,
+                );
+            }
+            if pref_n >= min_leaf && suf_n + miss_n >= min_leaf {
+                for c in 0..k {
+                    fs.mc_trial_cw[c] = fs.suf_mc_cw[suf_off + c] + fs.mc_miss_cw[c];
+                }
+                let wr = suf_w + miss_w;
+                let gain = eval_multiclass_gain(
+                    criterion,
+                    parent_entropy,
+                    &fs.mc_pref_cw,
+                    pref_w,
+                    &fs.mc_trial_cw,
+                    wr,
+                    parent_w,
+                    inv_w_root,
+                );
+                let threshold = safe_upper_bound_midpoint(
+                    f64::from(order_key_to_f32(fs.grp_key[g])),
+                    f64::from(order_key_to_f32(fs.grp_key[g + 1])),
+                );
+                fs.try_accept_num(
+                    ExactSplitCandidate {
+                        feature: feat_u32,
+                        gain,
+                        is_categorical: false,
+                        threshold,
+                        default_left: false,
+                        cat_words: 0,
+                    },
+                    pref_w,
+                    wr,
+                    min_imp,
+                    allow_fb,
+                );
+            }
+        } else if pref_n >= min_leaf && suf_n >= min_leaf {
+            let gain = eval_multiclass_gain(
+                criterion,
+                parent_entropy,
+                &fs.mc_pref_cw,
+                pref_w,
+                &fs.suf_mc_cw[suf_off..suf_off + k],
+                suf_w,
+                parent_w,
+                inv_w_root,
+            );
+            let threshold = safe_upper_bound_midpoint(
+                f64::from(order_key_to_f32(fs.grp_key[g])),
+                f64::from(order_key_to_f32(fs.grp_key[g + 1])),
+            );
+            fs.try_accept_num(
+                ExactSplitCandidate {
+                    feature: feat_u32,
+                    gain,
+                    is_categorical: false,
+                    threshold,
+                    default_left: pref_n >= suf_n,
+                    cat_words: 0,
+                },
+                pref_w,
+                suf_w,
+                min_imp,
+                allow_fb,
+            );
+        }
+    }
+
+    if miss_n > 0 && fin_n >= min_leaf && miss_n >= min_leaf {
+        let gain = eval_multiclass_gain(
+            criterion,
+            parent_entropy,
+            &fs.suf_mc_cw[0..k],
+            fin_w,
+            &fs.mc_miss_cw,
+            miss_w,
+            parent_w,
+            inv_w_root,
+        );
+        fs.try_accept_num(
+            ExactSplitCandidate {
+                feature: feat_u32,
+                gain,
+                is_categorical: false,
+                threshold: f64::INFINITY,
+                default_left: false,
+                cat_words: 0,
+            },
+            fin_w,
+            miss_w,
+            min_imp,
+            allow_fb,
+        );
+    }
+    true
+}
+
+/// Fused numerical feature evaluator for native `8B` `f64` columns (preserving full `f64`
+/// precision while eliminating intermediate `sorted_values`/`finite_local_order`/`distinct_cut_ends`
+/// copies and double indirection).
+#[allow(clippy::too_many_arguments)]
+fn evaluate_exact_numerical_f64(
+    ctx: &ExactSharedContext,
+    feat_u32: u32,
+    structure_rows: &[u32],
+    use_presort: bool,
+    row_mult: &[u32],
+    parent_w: f64,
+    parent_entropy: f64,
+    inv_w_root: f64,
+    min_imp: f64,
+    allow_fb: bool,
+    fs: &mut ExactFeatureScratch,
+) -> bool {
+    let f = feat_u32 as usize;
+    if structure_rows.is_empty() {
+        return false;
+    }
+    let col_vals = ctx.dataset.col_slice_f64(f);
+    let has_missing = ctx.dataset.has_missing_col[f];
+    let num_classes = ctx.num_classes();
+    let is_mc = num_classes >= 3;
+    let min_leaf = ctx.spec.min_samples_leaf;
+
+    let mut miss_n = 0u32;
+    let mut miss_g = 0.0_f64;
+    let mut miss_w = 0.0_f64;
+    if is_mc {
+        fs.mc_miss_cw.fill(0.0);
+    }
+
+    fs.sort_buf.clear();
+    if use_presort {
+        let p_start = ctx.dataset.presorted_offsets[f];
+        let p_end = ctx.dataset.presorted_offsets[f + 1];
+        for &r in &ctx.dataset.presorted_finite_rows[p_start..p_end] {
+            let mult = row_mult[r as usize];
+            if mult > 0 {
+                let vp = ValPos {
+                    val: col_vals[r as usize],
+                    local_pos: r,
+                };
+                for _ in 0..mult {
+                    fs.sort_buf.push(vp);
+                }
+            }
+        }
+        if has_missing {
+            let labels = ctx.labels.as_deref();
+            let weights = ctx.weights_f64.as_deref();
+            for &r in structure_rows {
+                let ru = r as usize;
+                if col_vals[ru].is_nan() {
+                    miss_n += 1;
+                    let w = weights.map_or(1.0_f64, |ws| ws[ru]);
+                    miss_w += w;
+                    if !is_mc {
+                        miss_g += ctx.scalar_g[ru];
+                    } else if let Some(lbls) = labels {
+                        fs.mc_miss_cw[usize::from(lbls[ru])] += w;
+                    }
+                }
+            }
+        }
+        if fs.sort_buf.is_empty() {
+            return false;
+        }
+    } else {
+        if !has_missing {
+            let first_v = col_vals[structure_rows[0] as usize];
+            let mut all_eq = true;
+            for &r in structure_rows {
+                let v = col_vals[r as usize];
+                if v != first_v {
+                    all_eq = false;
+                }
+                fs.sort_buf.push(ValPos {
+                    val: v,
+                    local_pos: r,
+                });
+            }
+            if all_eq {
+                return false;
+            }
+        } else {
+            let labels = ctx.labels.as_deref();
+            let weights = ctx.weights_f64.as_deref();
+            let mut first_v: Option<f64> = None;
+            let mut all_eq = true;
+            for &r in structure_rows {
+                let ru = r as usize;
+                let v = col_vals[ru];
+                if v.is_nan() {
+                    miss_n += 1;
+                    let w = weights.map_or(1.0_f64, |ws| ws[ru]);
+                    miss_w += w;
+                    if !is_mc {
+                        miss_g += ctx.scalar_g[ru];
+                    } else if let Some(lbls) = labels {
+                        fs.mc_miss_cw[usize::from(lbls[ru])] += w;
+                    }
+                } else {
+                    match first_v {
+                        None => first_v = Some(v),
+                        Some(v0) if v != v0 => all_eq = false,
+                        _ => {}
+                    }
+                    fs.sort_buf.push(ValPos {
+                        val: v,
+                        local_pos: r,
+                    });
+                }
+            }
+            if fs.sort_buf.is_empty() || (all_eq && miss_n == 0) {
+                return false;
+            }
+        }
+        fs.sort_buf.sort_unstable_by(|a, b| {
+            a.val
+                .total_cmp(&b.val)
+                .then_with(|| a.local_pos.cmp(&b.local_pos))
+        });
+    }
+
+    let n_fin = fs.sort_buf.len();
+    let n_fin_u32 = n_fin as u32;
+
+    if !is_mc {
+        let scalar_g = ctx.scalar_g.as_slice();
+        let weights = ctx.weights_f64.as_deref();
+        fs.grp_val.clear();
+        fs.grp_cnt.clear();
+        fs.grp_g.clear();
+        fs.pref_g.clear();
+        fs.grp_w.clear();
+        fs.pref_w.clear();
+
+        let vp0 = fs.sort_buf[0];
+        let mut cur_val = vp0.val;
+        let r0 = vp0.local_pos as usize;
+        let mut cur_cnt = 1u32;
+        let mut cur_g = scalar_g[r0];
+        let mut cur_w = weights.map_or(1.0_f64, |ws| ws[r0]);
+        let mut pref_n = 0u32;
+        let mut pref_g = 0.0_f64;
+        let mut pref_w = 0.0_f64;
+        let mut abs_g_sum = 0.0_f64;
+
+        for &vp in &fs.sort_buf[1..] {
+            let r = vp.local_pos as usize;
+            let w = weights.map_or(1.0_f64, |ws| ws[r]);
+            if vp.val != cur_val {
+                pref_n += cur_cnt;
+                pref_g += cur_g;
+                pref_w += cur_w;
+                abs_g_sum += cur_g.abs();
+                fs.grp_val.push(cur_val);
+                fs.grp_cnt.push(pref_n);
+                fs.grp_g.push(cur_g);
+                fs.pref_g.push(pref_g);
+                if weights.is_some() {
+                    fs.grp_w.push(cur_w);
+                    fs.pref_w.push(pref_w);
+                }
+                cur_val = vp.val;
+                cur_cnt = 1;
+                cur_g = scalar_g[r];
+                cur_w = w;
+            } else {
+                cur_cnt += 1;
+                cur_g += scalar_g[r];
+                cur_w += w;
+            }
+        }
+        pref_n += cur_cnt;
+        pref_g += cur_g;
+        pref_w += cur_w;
+        abs_g_sum += cur_g.abs();
+        fs.grp_val.push(cur_val);
+        fs.grp_cnt.push(pref_n);
+        fs.grp_g.push(cur_g);
+        fs.pref_g.push(pref_g);
+        if weights.is_some() {
+            fs.grp_w.push(cur_w);
+            fs.pref_w.push(pref_w);
+        }
+
+        let n_groups = fs.grp_val.len();
+        if n_groups == 1 && miss_n == 0 {
+            return false;
+        }
+
+        let prev_best_gain = fs.best.map_or(0.0_f64, |b| b.gain);
+        let allow_fb_now = allow_fb && fs.best.is_none();
+        let fast_filter_scale = match ctx.task {
+            ForestTask::Regression => 1.0_f64,
+            ForestTask::BinaryClassification(ClassificationCriterion::Gini) => 2.0_f64,
+            _ => 0.0_f64,
+        };
+        let use_fast_filter = fast_filter_scale > 0.0
+            && (1e-40..=1e40).contains(&parent_w)
+            && inv_w_root > 0.0
+            && inv_w_root.is_finite();
+        let raw_scale = if use_fast_filter {
+            parent_w / (fast_filter_scale * inv_w_root)
+        } else {
+            0.0_f64
+        };
+        let mut best_raw_thresh = if use_fast_filter && !allow_fb_now {
+            let floor = prev_best_gain.max(min_imp);
+            if floor > 0.0 && raw_scale.is_finite() {
+                (floor * raw_scale) * (1.0 - 1e-11)
+            } else {
+                0.0_f64
+            }
+        } else {
+            0.0_f64
+        };
+        let err_bound = 16.0 * f64::EPSILON * (abs_g_sum + miss_g.abs()) * parent_w;
+
+        let mut local_best: Option<(f64, usize, bool)> = None;
+        let mut local_fb: Option<(f64, usize, bool)> = None;
+        let mut suf_g = fs.grp_g[n_groups - 1];
+        let mut suf_w = if weights.is_some() {
+            fs.grp_w[n_groups - 1]
+        } else {
+            0.0_f64
+        };
+
+        for g in (0..n_groups - 1).rev() {
+            let p_n = fs.grp_cnt[g];
+            let s_n = n_fin_u32 - p_n;
+            let p_g = fs.pref_g[g];
+            let p_w = if weights.is_some() {
+                fs.pref_w[g]
+            } else {
+                f64::from(p_n)
+            };
+            let s_w = if weights.is_some() {
+                suf_w
+            } else {
+                f64::from(s_n)
+            };
+
+            if miss_n > 0 {
+                if p_n >= min_leaf && s_n + miss_n >= min_leaf {
+                    let wr = s_w + miss_w;
+                    let sr = suf_g + miss_g;
+                    let pass = if use_fast_filter && p_w >= 1e-40 && wr >= 1e-40 {
+                        let adj = (p_g * wr - sr * p_w).abs() + err_bound;
+                        let rhs = best_raw_thresh * (p_w * wr);
+                        fast_filter_passes(adj * adj, rhs)
+                    } else {
+                        true
+                    };
+                    if pass {
+                        let gain = eval_scalar_gain(
+                            ctx.task,
+                            parent_entropy,
+                            p_g,
+                            p_w,
+                            sr,
+                            wr,
+                            parent_w,
+                            inv_w_root,
+                        );
+                        update_local_scalar_best(
+                            gain,
+                            g,
+                            false,
+                            p_w,
+                            wr,
+                            min_imp,
+                            allow_fb_now,
+                            prev_best_gain,
+                            raw_scale,
+                            &mut local_best,
+                            &mut local_fb,
+                            &mut best_raw_thresh,
+                        );
+                    }
+                }
+                if p_n + miss_n >= min_leaf && s_n >= min_leaf {
+                    let wl = p_w + miss_w;
+                    let sl = p_g + miss_g;
+                    let pass = if use_fast_filter && wl >= 1e-40 && s_w >= 1e-40 {
+                        let adj = (sl * s_w - suf_g * wl).abs() + err_bound;
+                        let rhs = best_raw_thresh * (wl * s_w);
+                        fast_filter_passes(adj * adj, rhs)
+                    } else {
+                        true
+                    };
+                    if pass {
+                        let gain = eval_scalar_gain(
+                            ctx.task,
+                            parent_entropy,
+                            sl,
+                            wl,
+                            suf_g,
+                            s_w,
+                            parent_w,
+                            inv_w_root,
+                        );
+                        update_local_scalar_best(
+                            gain,
+                            g,
+                            true,
+                            wl,
+                            s_w,
+                            min_imp,
+                            allow_fb_now,
+                            prev_best_gain,
+                            raw_scale,
+                            &mut local_best,
+                            &mut local_fb,
+                            &mut best_raw_thresh,
+                        );
+                    }
+                }
+            } else if p_n >= min_leaf && s_n >= min_leaf {
+                let pass = if use_fast_filter && p_w >= 1e-40 && s_w >= 1e-40 {
+                    let adj = (p_g * s_w - suf_g * p_w).abs() + err_bound;
+                    let rhs = best_raw_thresh * (p_w * s_w);
+                    fast_filter_passes(adj * adj, rhs)
+                } else {
+                    true
+                };
+                if pass {
+                    let gain = eval_scalar_gain(
+                        ctx.task,
+                        parent_entropy,
+                        p_g,
+                        p_w,
+                        suf_g,
+                        s_w,
+                        parent_w,
+                        inv_w_root,
+                    );
+                    update_local_scalar_best(
+                        gain,
+                        g,
+                        p_n >= s_n,
+                        p_w,
+                        s_w,
+                        min_imp,
+                        allow_fb_now,
+                        prev_best_gain,
+                        raw_scale,
+                        &mut local_best,
+                        &mut local_fb,
+                        &mut best_raw_thresh,
+                    );
+                }
+            }
+
+            suf_g += fs.grp_g[g];
+            if weights.is_some() {
+                suf_w += fs.grp_w[g];
+            }
+        }
+
+        if miss_n > 0 && n_fin_u32 >= min_leaf && miss_n >= min_leaf {
+            let fin_w = if weights.is_some() {
+                suf_w
+            } else {
+                f64::from(n_fin_u32)
+            };
+            let gain = eval_scalar_gain(
+                ctx.task,
+                parent_entropy,
+                suf_g,
+                fin_w,
+                miss_g,
+                miss_w,
+                parent_w,
+                inv_w_root,
+            );
+            update_local_scalar_best(
+                gain,
+                PURE_MISSING_CUT_IDX,
+                false,
+                fin_w,
+                miss_w,
+                min_imp,
+                allow_fb_now,
+                prev_best_gain,
+                raw_scale,
+                &mut local_best,
+                &mut local_fb,
+                &mut best_raw_thresh,
+            );
+        }
+
+        if let Some((gain, best_g, dl)) = local_best {
+            let threshold = if best_g == PURE_MISSING_CUT_IDX {
+                f64::INFINITY
+            } else {
+                safe_upper_bound_midpoint(fs.grp_val[best_g], fs.grp_val[best_g + 1])
+            };
+            fs.try_accept_num(
+                ExactSplitCandidate {
+                    feature: feat_u32,
+                    gain,
+                    is_categorical: false,
+                    threshold,
+                    default_left: dl,
+                    cat_words: 0,
+                },
+                1.0,
+                1.0,
+                min_imp,
+                false,
+            );
+        } else if let Some((bal, fb_g, dl)) = local_fb {
+            let threshold = if fb_g == PURE_MISSING_CUT_IDX {
+                f64::INFINITY
+            } else {
+                safe_upper_bound_midpoint(fs.grp_val[fb_g], fs.grp_val[fb_g + 1])
+            };
+            fs.try_accept_num(
+                ExactSplitCandidate {
+                    feature: feat_u32,
+                    gain: 0.0,
+                    is_categorical: false,
+                    threshold,
+                    default_left: dl,
+                    cat_words: 0,
+                },
+                bal,
+                bal,
+                min_imp,
+                true,
+            );
+        }
+        return true;
+    }
+
+    // Multiclass (`K >= 3`) on `F64` storage.
+    let ForestTask::MulticlassClassification { criterion, .. } = ctx.task else {
+        return false;
+    };
+    let Some(labels) = ctx.labels.as_deref() else {
+        return false;
+    };
+    let weights = ctx.weights_f64.as_deref();
+    let k = num_classes;
+    fs.grp_val.clear();
+    fs.grp_cnt.clear();
+    fs.grp_w.clear();
+
+    let mut n_groups = 0usize;
+    {
+        let vp0 = fs.sort_buf[0];
+        let mut cur_val = vp0.val;
+        let r0 = vp0.local_pos as usize;
+        let w0 = weights.map_or(1.0_f64, |ws| ws[r0]);
+        let mut cur_cnt = 1u32;
+        let mut cur_w = w0;
+        fs.grp_mc_cw[0..k].fill(0.0);
+        fs.grp_mc_cw[usize::from(labels[r0])] = w0;
+
+        for &vp in &fs.sort_buf[1..] {
+            let r = vp.local_pos as usize;
+            let w = weights.map_or(1.0_f64, |ws| ws[r]);
+            if vp.val != cur_val {
+                fs.grp_val.push(cur_val);
+                fs.grp_cnt.push(cur_cnt);
+                fs.grp_w.push(cur_w);
+                n_groups += 1;
+                let off = n_groups * k;
+                fs.grp_mc_cw[off..off + k].fill(0.0);
+                fs.grp_mc_cw[off + usize::from(labels[r])] = w;
+                cur_val = vp.val;
+                cur_cnt = 1;
+                cur_w = w;
+            } else {
+                cur_cnt += 1;
+                cur_w += w;
+                let off = n_groups * k;
+                fs.grp_mc_cw[off + usize::from(labels[r])] += w;
+            }
+        }
+        fs.grp_val.push(cur_val);
+        fs.grp_cnt.push(cur_cnt);
+        fs.grp_w.push(cur_w);
+        n_groups += 1;
+    }
+
+    if n_groups == 1 && miss_n == 0 {
+        return false;
+    }
+
+    let mut acc_n = 0u32;
+    let mut acc_w = 0.0_f64;
+    for g in (0..n_groups).rev() {
+        acc_n += fs.grp_cnt[g];
+        acc_w += fs.grp_w[g];
+        fs.suf_cnt[g] = acc_n;
+        fs.suf_w[g] = acc_w;
+        let off = g * k;
+        if g + 1 == n_groups {
+            fs.suf_mc_cw[off..off + k].copy_from_slice(&fs.grp_mc_cw[off..off + k]);
+        } else {
+            let next_off = (g + 1) * k;
+            for c in 0..k {
+                fs.suf_mc_cw[off + c] = fs.grp_mc_cw[off + c] + fs.suf_mc_cw[next_off + c];
+            }
+        }
+    }
+    let fin_n = fs.suf_cnt[0];
+    let fin_w = fs.suf_w[0];
+
+    fs.mc_pref_cw.fill(0.0);
+    let mut pref_n = 0u32;
+    let mut pref_w = 0.0_f64;
+    for g in 0..n_groups.saturating_sub(1) {
+        let g_off = g * k;
+        for c in 0..k {
+            fs.mc_pref_cw[c] += fs.grp_mc_cw[g_off + c];
+        }
+        pref_n += fs.grp_cnt[g];
+        pref_w += fs.grp_w[g];
+        let suf_n = fs.suf_cnt[g + 1];
+        let suf_w = fs.suf_w[g + 1];
+        let suf_off = (g + 1) * k;
+        let threshold = safe_upper_bound_midpoint(fs.grp_val[g], fs.grp_val[g + 1]);
+
+        if miss_n > 0 {
+            if pref_n + miss_n >= min_leaf && suf_n >= min_leaf {
+                for c in 0..k {
+                    fs.mc_trial_cw[c] = fs.mc_pref_cw[c] + fs.mc_miss_cw[c];
+                }
+                let wl = pref_w + miss_w;
+                let gain = eval_multiclass_gain(
+                    criterion,
+                    parent_entropy,
+                    &fs.mc_trial_cw,
+                    wl,
+                    &fs.suf_mc_cw[suf_off..suf_off + k],
+                    suf_w,
+                    parent_w,
+                    inv_w_root,
+                );
+                fs.try_accept_num(
+                    ExactSplitCandidate {
+                        feature: feat_u32,
+                        gain,
+                        is_categorical: false,
+                        threshold,
+                        default_left: true,
+                        cat_words: 0,
+                    },
+                    wl,
+                    suf_w,
+                    min_imp,
+                    allow_fb,
+                );
+            }
+            if pref_n >= min_leaf && suf_n + miss_n >= min_leaf {
+                for c in 0..k {
+                    fs.mc_trial_cw[c] = fs.suf_mc_cw[suf_off + c] + fs.mc_miss_cw[c];
+                }
+                let wr = suf_w + miss_w;
+                let gain = eval_multiclass_gain(
+                    criterion,
+                    parent_entropy,
+                    &fs.mc_pref_cw,
+                    pref_w,
+                    &fs.mc_trial_cw,
+                    wr,
+                    parent_w,
+                    inv_w_root,
+                );
+                fs.try_accept_num(
+                    ExactSplitCandidate {
+                        feature: feat_u32,
+                        gain,
+                        is_categorical: false,
+                        threshold,
+                        default_left: false,
+                        cat_words: 0,
+                    },
+                    pref_w,
+                    wr,
+                    min_imp,
+                    allow_fb,
+                );
+            }
+        } else if pref_n >= min_leaf && suf_n >= min_leaf {
+            let gain = eval_multiclass_gain(
+                criterion,
+                parent_entropy,
+                &fs.mc_pref_cw,
+                pref_w,
+                &fs.suf_mc_cw[suf_off..suf_off + k],
+                suf_w,
+                parent_w,
+                inv_w_root,
+            );
+            fs.try_accept_num(
+                ExactSplitCandidate {
+                    feature: feat_u32,
+                    gain,
+                    is_categorical: false,
+                    threshold,
+                    default_left: pref_n >= suf_n,
+                    cat_words: 0,
+                },
+                pref_w,
+                suf_w,
+                min_imp,
+                allow_fb,
+            );
+        }
+    }
+
+    if miss_n > 0 && fin_n >= min_leaf && miss_n >= min_leaf {
+        let gain = eval_multiclass_gain(
+            criterion,
+            parent_entropy,
+            &fs.suf_mc_cw[0..k],
+            fin_w,
+            &fs.mc_miss_cw,
+            miss_w,
+            parent_w,
+            inv_w_root,
+        );
+        fs.try_accept_num(
+            ExactSplitCandidate {
+                feature: feat_u32,
+                gain,
+                is_categorical: false,
+                threshold: f64::INFINITY,
+                default_left: false,
+                cat_words: 0,
+            },
+            fin_w,
+            miss_w,
+            min_imp,
+            allow_fb,
+        );
+    }
+    true
+}
+
 /// Evaluates a single numerical or categorical feature in `Exact` mode into `fs` with zero heap
 /// allocations, returning `true` iff the feature was non-constant on `structure_rows`.
 #[allow(clippy::too_many_arguments)]
@@ -1087,416 +3430,50 @@ fn evaluate_exact_feature(
     ctx: &ExactSharedContext,
     feat_u32: u32,
     structure_rows: &[u32],
+    packed_mult: bool,
     use_presort: bool,
     row_mult: &[u32],
-    row_first_local: &[u32],
     parent_w: f64,
-    parent_n: u32,
     parent_entropy: f64,
-    parent_mc_cw: &[f64],
     inv_w_root: f64,
     min_imp: f64,
     allow_fb: bool,
     fs: &mut ExactFeatureScratch,
 ) -> bool {
     let f = feat_u32 as usize;
-    let num_classes = ctx.num_classes();
-    let is_mc = num_classes >= 3;
-    let min_leaf = ctx.spec.min_samples_leaf;
 
     match ctx.dataset.feature_kinds[f] {
         FeatureKind::Numerical => {
-            ctx.dataset.extract_sorted_numerical(
-                f,
-                structure_rows,
-                use_presort,
-                row_mult,
-                row_first_local,
-                &mut fs.sort_buf,
-                &mut fs.finite_local_order,
-                &mut fs.sorted_values,
-                &mut fs.distinct_cut_ends,
-                &mut fs.missing_local_positions,
-            );
-            let n_fin = fs.sorted_values.len();
-            let miss_n = fs.missing_local_positions.len() as u32;
-            if n_fin == 0 {
-                return false;
-            }
-            if fs.distinct_cut_ends.is_empty() && miss_n == 0 {
-                return false;
-            }
-
-            // Build tie groups (strictly increasing finite values v_0 < v_1 < ... < v_{G-1}).
-            fs.grp_val.clear();
-            fs.grp_cnt.clear();
-            fs.grp_g.clear();
-            fs.grp_w.clear();
-
-            let n_groups = fs.distinct_cut_ends.len() + 1;
-            if !is_mc {
-                let mut miss_g = 0.0_f64;
-                let mut miss_w = 0.0_f64;
-                for &lp in &fs.missing_local_positions {
-                    let r = structure_rows[lp as usize] as usize;
-                    miss_g += ctx.scalar_g[r];
-                    miss_w += ctx.weights_f64.as_deref().map_or(1.0_f64, |ws| ws[r]);
-                }
-
-                let mut start = 0usize;
-                for g_idx in 0..n_groups {
-                    let end = if g_idx < fs.distinct_cut_ends.len() {
-                        fs.distinct_cut_ends[g_idx] as usize
-                    } else {
-                        n_fin
-                    };
-                    let mut gg = 0.0_f64;
-                    let mut gw = 0.0_f64;
-                    for i in start..end {
-                        let r = structure_rows[fs.finite_local_order[i] as usize] as usize;
-                        gg += ctx.scalar_g[r];
-                        gw += ctx.weights_f64.as_deref().map_or(1.0_f64, |ws| ws[r]);
-                    }
-                    fs.grp_val.push(fs.sorted_values[start]);
-                    fs.grp_cnt.push((end - start) as u32);
-                    fs.grp_g.push(gg);
-                    fs.grp_w.push(gw);
-                    start = end;
-                }
-
-                // Reverse suffix accumulation (ZERO `fin - pref` subtraction cancellation!).
-                let mut acc_n = 0u32;
-                let mut acc_g = 0.0_f64;
-                let mut acc_w = 0.0_f64;
-                for g in (0..n_groups).rev() {
-                    acc_n += fs.grp_cnt[g];
-                    acc_g += fs.grp_g[g];
-                    acc_w += fs.grp_w[g];
-                    fs.suf_cnt[g] = acc_n;
-                    fs.suf_g[g] = acc_g;
-                    fs.suf_w[g] = acc_w;
-                }
-                let fin_n = fs.suf_cnt[0];
-                let fin_g = fs.suf_g[0];
-                let fin_w = fs.suf_w[0];
-
-                // Forward prefix scan over strict boundaries `0..(n_groups - 1)`.
-                let mut pref_n = 0u32;
-                let mut pref_g = 0.0_f64;
-                let mut pref_w = 0.0_f64;
-                for g in 0..n_groups.saturating_sub(1) {
-                    pref_n += fs.grp_cnt[g];
-                    pref_g += fs.grp_g[g];
-                    pref_w += fs.grp_w[g];
-                    let suf_n = fs.suf_cnt[g + 1];
-                    let suf_g = fs.suf_g[g + 1];
-                    let suf_w = fs.suf_w[g + 1];
-                    let threshold = safe_upper_bound_midpoint(fs.grp_val[g], fs.grp_val[g + 1]);
-
-                    if miss_n > 0 {
-                        if pref_n + miss_n >= min_leaf && suf_n >= min_leaf {
-                            let wl = pref_w + miss_w;
-                            let gain = eval_scalar_gain(
-                                ctx.task,
-                                parent_entropy,
-                                pref_g + miss_g,
-                                wl,
-                                suf_g,
-                                suf_w,
-                                parent_w,
-                                inv_w_root,
-                            );
-                            fs.try_accept_num(
-                                ExactSplitCandidate {
-                                    feature: feat_u32,
-                                    gain,
-                                    is_categorical: false,
-                                    threshold,
-                                    default_left: true,
-                                    cat_words: 0,
-                                },
-                                wl,
-                                suf_w,
-                                min_imp,
-                                allow_fb,
-                            );
-                        }
-                        if pref_n >= min_leaf && suf_n + miss_n >= min_leaf {
-                            let wr = suf_w + miss_w;
-                            let gain = eval_scalar_gain(
-                                ctx.task,
-                                parent_entropy,
-                                pref_g,
-                                pref_w,
-                                suf_g + miss_g,
-                                wr,
-                                parent_w,
-                                inv_w_root,
-                            );
-                            fs.try_accept_num(
-                                ExactSplitCandidate {
-                                    feature: feat_u32,
-                                    gain,
-                                    is_categorical: false,
-                                    threshold,
-                                    default_left: false,
-                                    cat_words: 0,
-                                },
-                                pref_w,
-                                wr,
-                                min_imp,
-                                allow_fb,
-                            );
-                        }
-                    } else if pref_n >= min_leaf && suf_n >= min_leaf {
-                        let gain = eval_scalar_gain(
-                            ctx.task,
-                            parent_entropy,
-                            pref_g,
-                            pref_w,
-                            suf_g,
-                            suf_w,
-                            parent_w,
-                            inv_w_root,
-                        );
-                        fs.try_accept_num(
-                            ExactSplitCandidate {
-                                feature: feat_u32,
-                                gain,
-                                is_categorical: false,
-                                threshold,
-                                default_left: pref_n >= suf_n,
-                                cat_words: 0,
-                            },
-                            pref_w,
-                            suf_w,
-                            min_imp,
-                            allow_fb,
-                        );
-                    }
-                }
-
-                // Pure missing-isolation cut `{all finite} vs {NaN}`.
-                if miss_n > 0 && fin_n >= min_leaf && miss_n >= min_leaf {
-                    let gain = eval_scalar_gain(
-                        ctx.task,
-                        parent_entropy,
-                        fin_g,
-                        fin_w,
-                        miss_g,
-                        miss_w,
-                        parent_w,
-                        inv_w_root,
-                    );
-                    fs.try_accept_num(
-                        ExactSplitCandidate {
-                            feature: feat_u32,
-                            gain,
-                            is_categorical: false,
-                            threshold: f64::INFINITY,
-                            default_left: false,
-                            cat_words: 0,
-                        },
-                        fin_w,
-                        miss_w,
-                        min_imp,
-                        allow_fb,
-                    );
-                }
+            if ctx.dataset.is_f32() {
+                evaluate_exact_numerical_f32(
+                    ctx,
+                    feat_u32,
+                    structure_rows,
+                    packed_mult,
+                    use_presort,
+                    row_mult,
+                    parent_w,
+                    parent_entropy,
+                    inv_w_root,
+                    min_imp,
+                    allow_fb,
+                    fs,
+                )
             } else {
-                let ForestTask::MulticlassClassification { criterion, .. } = ctx.task else {
-                    return false;
-                };
-                let Some(labels) = ctx.labels.as_deref() else {
-                    return false;
-                };
-                let k = num_classes;
-                fs.mc_miss_cw.fill(0.0);
-                let mut miss_w = 0.0_f64;
-                for &lp in &fs.missing_local_positions {
-                    let r = structure_rows[lp as usize] as usize;
-                    let w = ctx.weights_f64.as_deref().map_or(1.0_f64, |ws| ws[r]);
-                    fs.mc_miss_cw[usize::from(labels[r])] += w;
-                    miss_w += w;
-                }
-
-                let mut start = 0usize;
-                for g_idx in 0..n_groups {
-                    let end = if g_idx < fs.distinct_cut_ends.len() {
-                        fs.distinct_cut_ends[g_idx] as usize
-                    } else {
-                        n_fin
-                    };
-                    let off = g_idx * k;
-                    fs.grp_mc_cw[off..off + k].fill(0.0);
-                    let mut gw = 0.0_f64;
-                    for i in start..end {
-                        let r = structure_rows[fs.finite_local_order[i] as usize] as usize;
-                        let w = ctx.weights_f64.as_deref().map_or(1.0_f64, |ws| ws[r]);
-                        fs.grp_mc_cw[off + usize::from(labels[r])] += w;
-                        gw += w;
-                    }
-                    fs.grp_val.push(fs.sorted_values[start]);
-                    fs.grp_cnt.push((end - start) as u32);
-                    fs.grp_w.push(gw);
-                    start = end;
-                }
-
-                // Reverse suffix sums (zero subtraction cancellation).
-                let mut acc_n = 0u32;
-                let mut acc_w = 0.0_f64;
-                for g in (0..n_groups).rev() {
-                    acc_n += fs.grp_cnt[g];
-                    acc_w += fs.grp_w[g];
-                    fs.suf_cnt[g] = acc_n;
-                    fs.suf_w[g] = acc_w;
-                    let off = g * k;
-                    if g + 1 == n_groups {
-                        fs.suf_mc_cw[off..off + k].copy_from_slice(&fs.grp_mc_cw[off..off + k]);
-                    } else {
-                        let next_off = (g + 1) * k;
-                        for c in 0..k {
-                            fs.suf_mc_cw[off + c] =
-                                fs.grp_mc_cw[off + c] + fs.suf_mc_cw[next_off + c];
-                        }
-                    }
-                }
-                let fin_n = fs.suf_cnt[0];
-                let fin_w = fs.suf_w[0];
-
-                fs.mc_pref_cw.fill(0.0);
-                let mut pref_n = 0u32;
-                let mut pref_w = 0.0_f64;
-                for g in 0..n_groups.saturating_sub(1) {
-                    let g_off = g * k;
-                    for c in 0..k {
-                        fs.mc_pref_cw[c] += fs.grp_mc_cw[g_off + c];
-                    }
-                    pref_n += fs.grp_cnt[g];
-                    pref_w += fs.grp_w[g];
-                    let suf_n = fs.suf_cnt[g + 1];
-                    let suf_w = fs.suf_w[g + 1];
-                    let suf_off = (g + 1) * k;
-                    let threshold = safe_upper_bound_midpoint(fs.grp_val[g], fs.grp_val[g + 1]);
-
-                    if miss_n > 0 {
-                        if pref_n + miss_n >= min_leaf && suf_n >= min_leaf {
-                            for c in 0..k {
-                                fs.mc_trial_cw[c] = fs.mc_pref_cw[c] + fs.mc_miss_cw[c];
-                            }
-                            let wl = pref_w + miss_w;
-                            let gain = eval_multiclass_gain(
-                                criterion,
-                                parent_entropy,
-                                &fs.mc_trial_cw,
-                                wl,
-                                &fs.suf_mc_cw[suf_off..suf_off + k],
-                                suf_w,
-                                parent_w,
-                                inv_w_root,
-                            );
-                            fs.try_accept_num(
-                                ExactSplitCandidate {
-                                    feature: feat_u32,
-                                    gain,
-                                    is_categorical: false,
-                                    threshold,
-                                    default_left: true,
-                                    cat_words: 0,
-                                },
-                                wl,
-                                suf_w,
-                                min_imp,
-                                allow_fb,
-                            );
-                        }
-                        if pref_n >= min_leaf && suf_n + miss_n >= min_leaf {
-                            for c in 0..k {
-                                fs.mc_trial_cw[c] = fs.suf_mc_cw[suf_off + c] + fs.mc_miss_cw[c];
-                            }
-                            let wr = suf_w + miss_w;
-                            let gain = eval_multiclass_gain(
-                                criterion,
-                                parent_entropy,
-                                &fs.mc_pref_cw,
-                                pref_w,
-                                &fs.mc_trial_cw,
-                                wr,
-                                parent_w,
-                                inv_w_root,
-                            );
-                            fs.try_accept_num(
-                                ExactSplitCandidate {
-                                    feature: feat_u32,
-                                    gain,
-                                    is_categorical: false,
-                                    threshold,
-                                    default_left: false,
-                                    cat_words: 0,
-                                },
-                                pref_w,
-                                wr,
-                                min_imp,
-                                allow_fb,
-                            );
-                        }
-                    } else if pref_n >= min_leaf && suf_n >= min_leaf {
-                        let gain = eval_multiclass_gain(
-                            criterion,
-                            parent_entropy,
-                            &fs.mc_pref_cw,
-                            pref_w,
-                            &fs.suf_mc_cw[suf_off..suf_off + k],
-                            suf_w,
-                            parent_w,
-                            inv_w_root,
-                        );
-                        fs.try_accept_num(
-                            ExactSplitCandidate {
-                                feature: feat_u32,
-                                gain,
-                                is_categorical: false,
-                                threshold,
-                                default_left: pref_n >= suf_n,
-                                cat_words: 0,
-                            },
-                            pref_w,
-                            suf_w,
-                            min_imp,
-                            allow_fb,
-                        );
-                    }
-                }
-
-                if miss_n > 0 && fin_n >= min_leaf && miss_n >= min_leaf {
-                    let gain = eval_multiclass_gain(
-                        criterion,
-                        parent_entropy,
-                        &fs.suf_mc_cw[0..k],
-                        fin_w,
-                        &fs.mc_miss_cw,
-                        miss_w,
-                        parent_w,
-                        inv_w_root,
-                    );
-                    fs.try_accept_num(
-                        ExactSplitCandidate {
-                            feature: feat_u32,
-                            gain,
-                            is_categorical: false,
-                            threshold: f64::INFINITY,
-                            default_left: false,
-                            cat_words: 0,
-                        },
-                        fin_w,
-                        miss_w,
-                        min_imp,
-                        allow_fb,
-                    );
-                }
+                evaluate_exact_numerical_f64(
+                    ctx,
+                    feat_u32,
+                    structure_rows,
+                    use_presort,
+                    row_mult,
+                    parent_w,
+                    parent_entropy,
+                    inv_w_root,
+                    min_imp,
+                    allow_fb,
+                    fs,
+                )
             }
-            let _ = (parent_n, parent_mc_cw);
-            true
         }
         FeatureKind::Categorical { cardinality } => evaluate_exact_categorical(
             ctx,
@@ -2392,7 +4369,7 @@ fn route_row_down_exact_build_nodes(
                 }
             }
         } else {
-            let v = dataset.col_values[f * dataset.n_rows + row];
+            let v = dataset.value_f64(f, row);
             if v.is_nan() {
                 bn.default_left
             } else {
@@ -2407,7 +4384,9 @@ fn route_row_down_exact_build_nodes(
     }
 }
 
-/// Stable order-preserving partition of `active[start..start + len]` using `scratch[..len]`.
+/// Stable order-preserving partition of `active[start..start + len]` using `scratch[..len]`,
+/// returning `(n_left_entries, n_left_samples)`. When `packed_mult == true`, each entry packs
+/// `(row_id << 8) | mult` (`mult in 1..=255`).
 #[allow(clippy::too_many_arguments)]
 fn partition_exact_rows(
     dataset: &ExactDataset,
@@ -2415,22 +4394,25 @@ fn partition_exact_rows(
     scratch: &mut [u32],
     start: usize,
     len: usize,
+    packed_mult: bool,
     feature: u32,
     is_categorical: bool,
     threshold: f64,
     default_left: bool,
     cat_bs: &[u64],
-) -> usize {
+) -> (usize, usize) {
     let f = feature as usize;
     let slice = &mut active[start..start + len];
     let mut n_left = 0usize;
+    let mut n_left_samples = 0usize;
     let mut n_right = 0usize;
 
     if is_categorical {
         let codes = dataset.cat_codes[f].as_deref().unwrap_or(&[]);
         let words = cat_bs.len();
         for i in 0..len {
-            let r = slice[i];
+            let entry = slice[i];
+            let r = if packed_mult { entry >> 8 } else { entry };
             let code = codes[r as usize];
             let goes_left = if code == u32::MAX || ((code >> 6) as usize) >= words {
                 default_left
@@ -2438,15 +4420,115 @@ fn partition_exact_rows(
                 bitset_contains(cat_bs, code as usize)
             };
             if goes_left {
-                slice[n_left] = r;
+                slice[n_left] = entry;
                 n_left += 1;
+                n_left_samples += if packed_mult {
+                    (entry & 0xff) as usize
+                } else {
+                    1
+                };
             } else {
-                scratch[n_right] = r;
+                scratch[n_right] = entry;
                 n_right += 1;
             }
         }
+    } else if dataset.is_f32() {
+        let col_keys = dataset.col_slice_f32(f);
+        let has_missing = dataset.has_missing_col[f];
+        match f64_threshold_to_f32_max_left_key(threshold) {
+            Some(max_left_key) => {
+                if packed_mult {
+                    if !has_missing {
+                        for i in 0..len {
+                            let entry = slice[i];
+                            if col_keys[(entry >> 8) as usize] <= max_left_key {
+                                slice[n_left] = entry;
+                                n_left += 1;
+                                n_left_samples += (entry & 0xff) as usize;
+                            } else {
+                                scratch[n_right] = entry;
+                                n_right += 1;
+                            }
+                        }
+                    } else {
+                        for i in 0..len {
+                            let entry = slice[i];
+                            let k = col_keys[(entry >> 8) as usize];
+                            let goes_left = if k == F32_ORDER_KEY_NAN {
+                                default_left
+                            } else {
+                                k <= max_left_key
+                            };
+                            if goes_left {
+                                slice[n_left] = entry;
+                                n_left += 1;
+                                n_left_samples += (entry & 0xff) as usize;
+                            } else {
+                                scratch[n_right] = entry;
+                                n_right += 1;
+                            }
+                        }
+                    }
+                } else if !has_missing {
+                    for i in 0..len {
+                        let r = slice[i];
+                        if col_keys[r as usize] <= max_left_key {
+                            slice[n_left] = r;
+                            n_left += 1;
+                        } else {
+                            scratch[n_right] = r;
+                            n_right += 1;
+                        }
+                    }
+                    n_left_samples = n_left;
+                } else {
+                    for i in 0..len {
+                        let r = slice[i];
+                        let k = col_keys[r as usize];
+                        let goes_left = if k == F32_ORDER_KEY_NAN {
+                            default_left
+                        } else {
+                            k <= max_left_key
+                        };
+                        if goes_left {
+                            slice[n_left] = r;
+                            n_left += 1;
+                        } else {
+                            scratch[n_right] = r;
+                            n_right += 1;
+                        }
+                    }
+                    n_left_samples = n_left;
+                }
+            }
+            None => {
+                if !has_missing {
+                    scratch[..len].copy_from_slice(slice);
+                    n_right = len;
+                } else {
+                    for i in 0..len {
+                        let entry = slice[i];
+                        let r = if packed_mult { entry >> 8 } else { entry };
+                        let k = col_keys[r as usize];
+                        let goes_left = k == F32_ORDER_KEY_NAN && default_left;
+                        if goes_left {
+                            slice[n_left] = entry;
+                            n_left += 1;
+                            n_left_samples += if packed_mult {
+                                (entry & 0xff) as usize
+                            } else {
+                                1
+                            };
+                        } else {
+                            scratch[n_right] = entry;
+                            n_right += 1;
+                        }
+                    }
+                }
+            }
+        }
     } else {
-        let col = dataset.col_slice(f);
+        let col = dataset.col_slice_f64(f);
         for i in 0..len {
             let r = slice[i];
             let v = col[r as usize];
@@ -2463,22 +4545,31 @@ fn partition_exact_rows(
                 n_right += 1;
             }
         }
+        n_left_samples = n_left;
     }
 
     if n_right > 0 {
         slice[n_left..len].copy_from_slice(&scratch[..n_right]);
     }
-    n_left
+    (n_left, n_left_samples)
 }
 
 #[inline]
-fn exact_node_has_target_variation(ctx: &ExactSharedContext, rows: &[u32]) -> bool {
+fn exact_node_has_target_variation(
+    ctx: &ExactSharedContext,
+    rows: &[u32],
+    packed_mult: bool,
+) -> bool {
     match ctx.task {
         ForestTask::MulticlassClassification { .. } => true,
         ForestTask::Regression | ForestTask::BinaryClassification(_) => {
             let mut first: Option<f64> = None;
-            for &rid in rows {
-                let r = rid as usize;
+            for &entry in rows {
+                let r = if packed_mult {
+                    (entry >> 8) as usize
+                } else {
+                    entry as usize
+                };
                 let w = ctx.weights_f64.as_deref().map_or(1.0_f64, |ws| ws[r]);
                 if w > 0.0 {
                     let y = ctx.targets_f64[r];
@@ -2558,25 +4649,52 @@ fn build_exact_tree_into_ws(
     let mut tree_rng = master_rng.fork_stream(tree_idx as u64);
 
     // 1. Sample structure (and optional disjoint estimation) rows in monotone non-decreasing order.
+    let can_pack_mult = ctx.spec.bootstrap
+        && ctx.dataset.is_f32()
+        && !is_mc
+        && n_rows < (1usize << 24)
+        && ctx.dataset.max_cat_cardinality == 0
+        && (!ctx.spec.leaf_membership || ctx.spec.honesty.is_some());
+    let mut packed_mult = false;
+    let mut root_active_len = n_struct;
+
     if ctx.spec.oob_score {
         ws.in_bag_tmp.fill(0);
     }
     if ctx.spec.honesty.is_none() {
         if ctx.spec.bootstrap {
             ws.bag_counts[..n_rows].fill(0);
+            let mut max_cnt = 0u32;
             for _ in 0..n_draw {
                 let r = tree_rng.next_usize_below(n_rows);
                 ws.bag_counts[r] += 1;
+                if ws.bag_counts[r] > max_cnt {
+                    max_cnt = ws.bag_counts[r];
+                }
             }
+            packed_mult = can_pack_mult && max_cnt <= 255;
             let mut pos = 0usize;
-            for (r, &cnt) in ws.bag_counts[..n_rows].iter().enumerate() {
-                if cnt > 0 {
-                    if ctx.spec.oob_score {
-                        ws.in_bag_tmp[r >> 6] |= 1u64 << (r & 63);
-                    }
-                    for _ in 0..cnt {
-                        ws.active_rows[pos] = r as u32;
+            if packed_mult {
+                for (r, &cnt) in ws.bag_counts[..n_rows].iter().enumerate() {
+                    if cnt > 0 {
+                        if ctx.spec.oob_score {
+                            ws.in_bag_tmp[r >> 6] |= 1u64 << (r & 63);
+                        }
+                        ws.active_rows[pos] = ((r as u32) << 8) | cnt;
                         pos += 1;
+                    }
+                }
+                root_active_len = pos;
+            } else {
+                for (r, &cnt) in ws.bag_counts[..n_rows].iter().enumerate() {
+                    if cnt > 0 {
+                        if ctx.spec.oob_score {
+                            ws.in_bag_tmp[r >> 6] |= 1u64 << (r & 63);
+                        }
+                        for _ in 0..cnt {
+                            ws.active_rows[pos] = r as u32;
+                            pos += 1;
+                        }
                     }
                 }
             }
@@ -2658,25 +4776,45 @@ fn build_exact_tree_into_ws(
             }
         }
         ws.bag_counts[..n_rows].fill(0);
+        let mut max_cnt1 = 0u32;
         for _ in 0..n_struct {
             let r = ws.pool_p1[tree_rng.next_usize_below(p_1)] as usize;
             ws.bag_counts[r] += 1;
+            if ws.bag_counts[r] > max_cnt1 {
+                max_cnt1 = ws.bag_counts[r];
+            }
         }
         for _ in 0..n_est {
             let r = ws.pool_p2[tree_rng.next_usize_below(p_2)] as usize;
             ws.bag_counts[r] += 1;
         }
+        packed_mult = can_pack_mult && max_cnt1 <= 255;
         let mut out1 = 0usize;
-        for &row in &ws.pool_p1[..p_1] {
-            let cnt = ws.bag_counts[row as usize];
-            if cnt > 0 {
-                if ctx.spec.oob_score {
-                    let r = row as usize;
-                    ws.in_bag_tmp[r >> 6] |= 1u64 << (r & 63);
-                }
-                for _ in 0..cnt {
-                    ws.active_rows[out1] = row;
+        if packed_mult {
+            for &row in &ws.pool_p1[..p_1] {
+                let cnt = ws.bag_counts[row as usize];
+                if cnt > 0 {
+                    if ctx.spec.oob_score {
+                        let r = row as usize;
+                        ws.in_bag_tmp[r >> 6] |= 1u64 << (r & 63);
+                    }
+                    ws.active_rows[out1] = (row << 8) | cnt;
                     out1 += 1;
+                }
+            }
+            root_active_len = out1;
+        } else {
+            for &row in &ws.pool_p1[..p_1] {
+                let cnt = ws.bag_counts[row as usize];
+                if cnt > 0 {
+                    if ctx.spec.oob_score {
+                        let r = row as usize;
+                        ws.in_bag_tmp[r >> 6] |= 1u64 << (r & 63);
+                    }
+                    for _ in 0..cnt {
+                        ws.active_rows[out1] = row;
+                        out1 += 1;
+                    }
                 }
             }
         }
@@ -2705,10 +4843,23 @@ fn build_exact_tree_into_ws(
     let (root_g, root_w) = if !is_mc {
         let mut sg = 0.0_f64;
         let mut sw = 0.0_f64;
-        for &rid in &ws.active_rows[..n_struct] {
-            let r = rid as usize;
-            sg += ctx.scalar_g[r];
-            sw += ctx.weights_f64.as_deref().map_or(1.0_f64, |ws| ws[r]);
+        if packed_mult {
+            for &entry in &ws.active_rows[..root_active_len] {
+                let r = (entry >> 8) as usize;
+                let mult = entry & 0xff;
+                let gr = ctx.scalar_g[r];
+                let wr = ctx.weights_f64.as_deref().map_or(1.0_f64, |ws| ws[r]);
+                for _ in 0..mult {
+                    sg += gr;
+                    sw += wr;
+                }
+            }
+        } else {
+            for &rid in &ws.active_rows[..n_struct] {
+                let r = rid as usize;
+                sg += ctx.scalar_g[r];
+                sw += ctx.weights_f64.as_deref().map_or(1.0_f64, |ws| ws[r]);
+            }
         }
         (sg, sw)
     } else {
@@ -2731,7 +4882,7 @@ fn build_exact_tree_into_ws(
         sum_hess: root_w,
         sample_count: n_struct as u32,
         range_start: 0,
-        range_len: n_struct,
+        range_len: root_active_len,
         ..ExactBuildNode::default()
     });
 
@@ -2753,12 +4904,27 @@ fn build_exact_tree_into_ws(
         let gain_floor = if ctx.task == ForestTask::Regression {
             let mean = root_g * inv_w_root;
             let mut dispersion = 0.0_f64;
-            for &rid in &ws.active_rows[..n_struct] {
-                let r = rid as usize;
-                let w = ctx.weights_f64.as_deref().map_or(1.0_f64, |ws| ws[r]);
-                if w > 0.0 {
-                    let res = ctx.scalar_g[r] - w * mean;
-                    dispersion += res * res / w;
+            if packed_mult {
+                for &entry in &ws.active_rows[..root_active_len] {
+                    let r = (entry >> 8) as usize;
+                    let mult = entry & 0xff;
+                    let w = ctx.weights_f64.as_deref().map_or(1.0_f64, |ws| ws[r]);
+                    if w > 0.0 {
+                        let res = ctx.scalar_g[r] - w * mean;
+                        let term = res * res / w;
+                        for _ in 0..mult {
+                            dispersion += term;
+                        }
+                    }
+                }
+            } else {
+                for &rid in &ws.active_rows[..n_struct] {
+                    let r = rid as usize;
+                    let w = ctx.weights_f64.as_deref().map_or(1.0_f64, |ws| ws[r]);
+                    if w > 0.0 {
+                        let res = ctx.scalar_g[r] - w * mean;
+                        dispersion += res * res / w;
+                    }
                 }
             }
             64.0 * f64::EPSILON * (dispersion * inv_w_root)
@@ -2776,14 +4942,15 @@ fn build_exact_tree_into_ws(
         ws.dfs_stack.push(ExactDfsFrame {
             node_id: 0,
             start: 0,
-            len: n_struct,
+            len: root_active_len,
             depth: 0,
         });
 
         while let Some(frame) = ws.dfs_stack.pop() {
             let node = ws.build_nodes[frame.node_id];
             let node_rows = &ws.active_rows[frame.start..frame.start + frame.len];
-            let allow_fb = fallback_enabled && exact_node_has_target_variation(ctx, node_rows);
+            let allow_fb =
+                fallback_enabled && exact_node_has_target_variation(ctx, node_rows, packed_mult);
 
             let parent_entropy = match ctx.task {
                 ForestTask::BinaryClassification(ClassificationCriterion::Entropy) => {
@@ -2817,27 +4984,23 @@ fn build_exact_tree_into_ws(
 
             let use_presort = ctx.dataset.can_use_presort_for_node(frame.len, true);
             if use_presort {
-                for (pos, &r) in node_rows.iter().enumerate() {
-                    let ru = r as usize;
-                    if ws.row_mult[ru] == 0 {
-                        ws.row_first_local[ru] = pos as u32;
+                if packed_mult {
+                    for &entry in node_rows {
+                        ws.row_mult[(entry >> 8) as usize] = entry & 0xff;
                     }
-                    ws.row_mult[ru] += 1;
+                } else {
+                    for &r in node_rows {
+                        ws.row_mult[r as usize] += 1;
+                    }
                 }
             }
 
             ws.feat_scratch.reset_node();
-            let parent_mc = if is_mc {
-                let off = frame.node_id * num_classes;
-                &ws.mc_node_cw[off..off + num_classes]
-            } else {
-                &[]
-            };
 
             let can_parallel_cart = use_all_ordered
                 && pool.num_threads() > 1
                 && n_nt >= 2
-                && frame.len >= 256
+                && (node.sample_count as usize) >= 256
                 && cart_par.is_some();
 
             if can_parallel_cart {
@@ -2849,7 +5012,6 @@ fn build_exact_tree_into_ws(
                     }
                 }
                 let row_mult_ref = ws.row_mult.as_slice();
-                let row_first_ref = ws.row_first_local.as_slice();
                 par_scratch.for_each_dynamic(pool, n_nt, 1, |_tid, fs, frange| {
                     for fi in frange {
                         let feat_u32 = ctx.dataset.non_trivial_features[fi];
@@ -2857,13 +5019,11 @@ fn build_exact_tree_into_ws(
                             ctx,
                             feat_u32,
                             node_rows,
+                            packed_mult,
                             use_presort,
                             row_mult_ref,
-                            row_first_ref,
                             node.sum_hess,
-                            node.sample_count,
                             parent_entropy,
-                            parent_mc,
                             inv_w_root,
                             base_min_imp,
                             allow_fb,
@@ -2883,13 +5043,11 @@ fn build_exact_tree_into_ws(
                         ctx,
                         feat_u32,
                         node_rows,
+                        packed_mult,
                         use_presort,
                         &ws.row_mult,
-                        &ws.row_first_local,
                         node.sum_hess,
-                        node.sample_count,
                         parent_entropy,
-                        parent_mc,
                         inv_w_root,
                         base_min_imp,
                         allow_fb,
@@ -2909,13 +5067,11 @@ fn build_exact_tree_into_ws(
                         ctx,
                         feat_u32,
                         node_rows,
+                        packed_mult,
                         use_presort,
                         &ws.row_mult,
-                        &ws.row_first_local,
                         node.sum_hess,
-                        node.sample_count,
                         parent_entropy,
-                        parent_mc,
                         inv_w_root,
                         base_min_imp,
                         allow_fb,
@@ -2928,8 +5084,14 @@ fn build_exact_tree_into_ws(
             }
 
             if use_presort {
-                for &r in node_rows {
-                    ws.row_mult[r as usize] = 0;
+                if packed_mult {
+                    for &entry in node_rows {
+                        ws.row_mult[(entry >> 8) as usize] = 0;
+                    }
+                } else {
+                    for &r in node_rows {
+                        ws.row_mult[r as usize] = 0;
+                    }
                 }
             }
 
@@ -2938,12 +5100,13 @@ fn build_exact_tree_into_ws(
             };
 
             let cat_words = usize::from(best.cat_words);
-            let n_left = partition_exact_rows(
+            let (n_left, n_left_samples) = partition_exact_rows(
                 &ctx.dataset,
                 &mut ws.active_rows,
                 &mut ws.scratch_rows,
                 frame.start,
                 frame.len,
+                packed_mult,
                 best.feature,
                 best.is_categorical,
                 best.threshold,
@@ -2951,8 +5114,9 @@ fn build_exact_tree_into_ws(
                 ws.feat_scratch.winner_cat_bs(),
             );
             let n_right = frame.len - n_left;
-            if n_left < ctx.spec.min_samples_leaf as usize
-                || n_right < ctx.spec.min_samples_leaf as usize
+            let n_right_samples = (node.sample_count as usize) - n_left_samples;
+            if n_left_samples < ctx.spec.min_samples_leaf as usize
+                || n_right_samples < ctx.spec.min_samples_leaf as usize
             {
                 continue;
             }
@@ -2989,17 +5153,51 @@ fn build_exact_tree_into_ws(
             let (lg, lw, rg, rw) = if !is_mc {
                 let mut lg = 0.0_f64;
                 let mut lw = 0.0_f64;
-                for &rid in &ws.active_rows[left_start..left_start + n_left] {
-                    let r = rid as usize;
-                    lg += ctx.scalar_g[r];
-                    lw += ctx.weights_f64.as_deref().map_or(1.0_f64, |ws| ws[r]);
-                }
                 let mut rg = 0.0_f64;
                 let mut rw = 0.0_f64;
-                for &rid in &ws.active_rows[right_start..right_start + n_right] {
-                    let r = rid as usize;
-                    rg += ctx.scalar_g[r];
-                    rw += ctx.weights_f64.as_deref().map_or(1.0_f64, |ws| ws[r]);
+                if packed_mult {
+                    let weights = ctx.weights_f64.as_deref();
+                    for &entry in &ws.active_rows[left_start..left_start + n_left] {
+                        let r = (entry >> 8) as usize;
+                        let mult = entry & 0xff;
+                        let gr = ctx.scalar_g[r];
+                        let wr = weights.map_or(1.0_f64, |ws| ws[r]);
+                        if mult == 1 {
+                            lg += gr;
+                            lw += wr;
+                        } else {
+                            for _ in 0..mult {
+                                lg += gr;
+                                lw += wr;
+                            }
+                        }
+                    }
+                    for &entry in &ws.active_rows[right_start..right_start + n_right] {
+                        let r = (entry >> 8) as usize;
+                        let mult = entry & 0xff;
+                        let gr = ctx.scalar_g[r];
+                        let wr = weights.map_or(1.0_f64, |ws| ws[r]);
+                        if mult == 1 {
+                            rg += gr;
+                            rw += wr;
+                        } else {
+                            for _ in 0..mult {
+                                rg += gr;
+                                rw += wr;
+                            }
+                        }
+                    }
+                } else {
+                    for &rid in &ws.active_rows[left_start..left_start + n_left] {
+                        let r = rid as usize;
+                        lg += ctx.scalar_g[r];
+                        lw += ctx.weights_f64.as_deref().map_or(1.0_f64, |ws| ws[r]);
+                    }
+                    for &rid in &ws.active_rows[right_start..right_start + n_right] {
+                        let r = rid as usize;
+                        rg += ctx.scalar_g[r];
+                        rw += ctx.weights_f64.as_deref().map_or(1.0_f64, |ws| ws[r]);
+                    }
                 }
                 (lg, lw, rg, rw)
             } else {
@@ -3044,7 +5242,7 @@ fn build_exact_tree_into_ws(
                 is_leaf: true,
                 sum_grad: lg,
                 sum_hess: lw,
-                sample_count: n_left as u32,
+                sample_count: n_left_samples as u32,
                 range_start: left_start,
                 range_len: n_left,
                 ..ExactBuildNode::default()
@@ -3053,7 +5251,7 @@ fn build_exact_tree_into_ws(
                 is_leaf: true,
                 sum_grad: rg,
                 sum_hess: rw,
-                sample_count: n_right as u32,
+                sample_count: n_right_samples as u32,
                 range_start: right_start,
                 range_len: n_right,
                 ..ExactBuildNode::default()
@@ -3061,7 +5259,7 @@ fn build_exact_tree_into_ws(
 
             let can_left = can_exact_node_split(
                 ctx,
-                n_left,
+                n_left_samples,
                 child_depth,
                 lg,
                 lw,
@@ -3074,7 +5272,7 @@ fn build_exact_tree_into_ws(
             );
             let can_right = can_exact_node_split(
                 ctx,
-                n_right,
+                n_right_samples,
                 child_depth,
                 rg,
                 rw,
@@ -3086,7 +5284,7 @@ fn build_exact_tree_into_ws(
                 },
             );
 
-            if n_left <= n_right {
+            if n_left_samples <= n_right_samples {
                 if can_right {
                     ws.dfs_stack.push(ExactDfsFrame {
                         node_id: right_id,
@@ -3132,7 +5330,7 @@ fn build_exact_tree_into_ws(
     };
 
     // 4. Phase 3: BFS compilation + Huygens node_impurities() + honest est_leaf_ids.
-    compile_exact_build_nodes_to_bfs(ctx, ws, honest_zero_weight_root)?;
+    compile_exact_build_nodes_to_bfs(ctx, ws, honest_zero_weight_root, packed_mult)?;
     Ok(())
 }
 
@@ -3274,6 +5472,7 @@ fn compile_exact_build_nodes_to_bfs(
     ctx: &ExactSharedContext,
     ws: &mut ExactWorkerWorkspace,
     honest_zero_weight_root: bool,
+    packed_mult: bool,
 ) -> Result<()> {
     let n_trees_f = f64::from(ctx.spec.n_trees);
     let num_classes = ctx.num_classes();
@@ -3386,12 +5585,28 @@ fn compile_exact_build_nodes_to_bfs(
                 if !is_honest && bn.sum_hess > 0.0 {
                     let delta = ws.bfs_delta[idx_u];
                     let mut sse = 0.0_f64;
-                    for &rid in &ws.active_rows[bn.range_start..bn.range_start + bn.range_len] {
-                        let r = rid as usize;
-                        let w = ctx.weights_f64.as_deref().map_or(1.0_f64, |ws| ws[r]);
-                        if w > 0.0 {
-                            let d = (ctx.targets_f64[r] - ctx.y_bar_0) - delta;
-                            sse += w * d * d;
+                    if packed_mult {
+                        for &entry in &ws.active_rows[bn.range_start..bn.range_start + bn.range_len]
+                        {
+                            let r = (entry >> 8) as usize;
+                            let mult = entry & 0xff;
+                            let w = ctx.weights_f64.as_deref().map_or(1.0_f64, |ws| ws[r]);
+                            if w > 0.0 {
+                                let d = (ctx.targets_f64[r] - ctx.y_bar_0) - delta;
+                                let term = w * d * d;
+                                for _ in 0..mult {
+                                    sse += term;
+                                }
+                            }
+                        }
+                    } else {
+                        for &rid in &ws.active_rows[bn.range_start..bn.range_start + bn.range_len] {
+                            let r = rid as usize;
+                            let w = ctx.weights_f64.as_deref().map_or(1.0_f64, |ws| ws[r]);
+                            if w > 0.0 {
+                                let d = (ctx.targets_f64[r] - ctx.y_bar_0) - delta;
+                                sse += w * d * d;
+                            }
                         }
                     }
                     ws.bfs_sse[idx_u] = sse;
@@ -3660,7 +5875,7 @@ fn eval_exact_tree_leaf_id(dataset: &ExactDataset, tree: &FlatTree, row: usize) 
                 }
             }
         } else {
-            let v = dataset.col_values[f * dataset.n_rows + row];
+            let v = dataset.value_f64(f, row);
             if v.is_nan() {
                 node.default_left()
             } else {
@@ -3894,9 +6109,24 @@ fn build_exact_shared_context(
     spec: ForestTrainSpec,
     pool: &ThreadPool,
 ) -> Result<ExactSharedContext> {
-    let dataset = ExactDataset::from_block(view, feature_kinds, pool, "fit_forest_exact")?;
+    let n_cols_view = view.n_cols();
+    let mtry = if n_cols_view > 0 {
+        spec.max_features.resolve(n_cols_view)?
+    } else {
+        0
+    };
+    // Skip full-matrix upfront presort when `mtry < p / 2` (e.g. `MaxFeatures::Sqrt`) where
+    // per-node in-place `8B` sort + fused scan avoids upfront O(p * n log n) work and full-column
+    // random `row_mult` probes.
+    let enable_presort = mtry.saturating_mul(2) >= n_cols_view;
+    let dataset = ExactDataset::from_block(
+        view,
+        feature_kinds,
+        enable_presort,
+        pool,
+        "fit_forest_exact",
+    )?;
     let n_rows = dataset.n_rows;
-    let n_cols = dataset.n_cols;
 
     let (task, y_bar_0, targets_f64, scalar_g, weights_f64, labels) = match task_kind {
         ForestTaskInit::Regression => {
@@ -3980,7 +6210,6 @@ fn build_exact_shared_context(
     };
     let (n_struct, n_est, p_1, p_2) =
         resolve_honest_sizes(n_rows, n_draw, spec.bootstrap, spec.honesty)?;
-    let mtry = spec.max_features.resolve(n_cols)?;
 
     let depth_cap = 1usize
         .checked_shl(spec.max_depth.min(62))
@@ -4047,7 +6276,12 @@ pub(crate) fn fit_forest_exact(
         let mut ws = ExactWorkerWorkspace::new(&ctx);
         let mut par_scratch = if pool.num_threads() > 1 {
             Some(PerThreadScratch::try_new_with(pool.num_threads(), |_| {
-                ExactFeatureScratch::new(ctx.n_struct, ctx.dataset.max_cat_cardinality, num_classes)
+                ExactFeatureScratch::new(
+                    ctx.n_struct,
+                    ctx.dataset.max_cat_cardinality,
+                    num_classes,
+                    ctx.dataset.is_f32(),
+                )
             })?)
         } else {
             None
@@ -4392,7 +6626,12 @@ impl ExactForestWorkspace {
         let num_classes = ctx.num_classes();
         let workers = PerThreadScratch::try_new_with(n_slots, |_| ExactWorkerWorkspace::new(&ctx))?;
         let cart_par_scratch = PerThreadScratch::try_new_with(n_slots, |_| {
-            ExactFeatureScratch::new(ctx.n_struct, ctx.dataset.max_cat_cardinality, num_classes)
+            ExactFeatureScratch::new(
+                ctx.n_struct,
+                ctx.dataset.max_cat_cardinality,
+                num_classes,
+                ctx.dataset.is_f32(),
+            )
         })?;
         let serial_pool = ThreadPool::new(1)?;
         Ok(Self {
@@ -5044,7 +7283,7 @@ fn prepare_custom_fit(
         });
     }
 
-    let dataset = ExactDataset::from_block(view, None, pool, CTX)?;
+    let dataset = ExactDataset::from_block(view, None, false, pool, CTX)?;
     let n_rows = dataset.n_rows;
     let n_cols = dataset.n_cols;
 
@@ -5165,6 +7404,8 @@ struct CustomWorkerWorkspace<S> {
     active_weights: Vec<f64>,
     scratch_rows: Vec<u32>,
     scratch_weights: Vec<f64>,
+    sort_u64: Vec<u64>,
+    radix_tmp: Vec<u64>,
     sort_buf: Vec<ValPos>,
     finite_local_order: Vec<u32>,
     sorted_values: Vec<f64>,
@@ -5198,7 +7439,21 @@ impl<S> CustomWorkerWorkspace<S> {
             active_weights: vec![1.0_f64; m],
             scratch_rows: vec![0u32; m],
             scratch_weights: vec![1.0_f64; m],
-            sort_buf: Vec::with_capacity(m),
+            sort_u64: if ctx.dataset.is_f32() {
+                Vec::with_capacity(m)
+            } else {
+                Vec::new()
+            },
+            radix_tmp: if ctx.dataset.is_f32() {
+                vec![0u64; m]
+            } else {
+                Vec::new()
+            },
+            sort_buf: if ctx.dataset.is_f32() {
+                Vec::new()
+            } else {
+                Vec::with_capacity(m)
+            },
             finite_local_order: Vec::with_capacity(m),
             sorted_values: Vec::with_capacity(m),
             distinct_cut_ends: Vec::with_capacity(m),
@@ -5372,9 +7627,8 @@ fn build_custom_tree_into_ws<R: ExactSplitRule>(
                 ctx.dataset.extract_sorted_numerical(
                     feat_u32 as usize,
                     &ws.active_rows[frame.start..frame.start + frame.len],
-                    false,
-                    &[],
-                    &[],
+                    &mut ws.sort_u64,
+                    &mut ws.radix_tmp,
                     &mut ws.sort_buf,
                     &mut ws.finite_local_order,
                     &mut ws.sorted_values,
@@ -5490,32 +7744,58 @@ fn build_custom_tree_into_ws<R: ExactSplitRule>(
             };
 
             // Stable order-preserving partition of `active_rows` AND `active_weights`.
-            let col = ctx.dataset.col_slice(best_feat as usize);
             let rows_slice = &mut ws.active_rows[frame.start..frame.start + frame.len];
             let weights_slice = &mut ws.active_weights[frame.start..frame.start + frame.len];
             let mut n_left = 0usize;
             let mut n_right = 0usize;
             let mut lw = 0.0_f64;
             let mut rw = 0.0_f64;
-            for i in 0..frame.len {
-                let r = rows_slice[i];
-                let w = weights_slice[i];
-                let v = col[r as usize];
-                let goes_left = if v.is_nan() {
-                    best_dl
-                } else {
-                    v <= best_thresh
-                };
-                if goes_left {
-                    rows_slice[n_left] = r;
-                    weights_slice[n_left] = w;
-                    lw += w;
-                    n_left += 1;
-                } else {
-                    ws.scratch_rows[n_right] = r;
-                    ws.scratch_weights[n_right] = w;
-                    rw += w;
-                    n_right += 1;
+            if ctx.dataset.is_f32() {
+                let col_keys = ctx.dataset.col_slice_f32(best_feat as usize);
+                let max_left_key = f64_threshold_to_f32_max_left_key(best_thresh);
+                for i in 0..frame.len {
+                    let r = rows_slice[i];
+                    let w = weights_slice[i];
+                    let k = col_keys[r as usize];
+                    let goes_left = if k == F32_ORDER_KEY_NAN {
+                        best_dl
+                    } else {
+                        max_left_key.is_some_and(|mlk| k <= mlk)
+                    };
+                    if goes_left {
+                        rows_slice[n_left] = r;
+                        weights_slice[n_left] = w;
+                        lw += w;
+                        n_left += 1;
+                    } else {
+                        ws.scratch_rows[n_right] = r;
+                        ws.scratch_weights[n_right] = w;
+                        rw += w;
+                        n_right += 1;
+                    }
+                }
+            } else {
+                let col = ctx.dataset.col_slice_f64(best_feat as usize);
+                for i in 0..frame.len {
+                    let r = rows_slice[i];
+                    let w = weights_slice[i];
+                    let v = col[r as usize];
+                    let goes_left = if v.is_nan() {
+                        best_dl
+                    } else {
+                        v <= best_thresh
+                    };
+                    if goes_left {
+                        rows_slice[n_left] = r;
+                        weights_slice[n_left] = w;
+                        lw += w;
+                        n_left += 1;
+                    } else {
+                        ws.scratch_rows[n_right] = r;
+                        ws.scratch_weights[n_right] = w;
+                        rw += w;
+                        n_right += 1;
+                    }
                 }
             }
             if n_right > 0 {
@@ -6344,5 +8624,121 @@ impl FittedExactCustomForest {
             None,
             "FittedExactCustomForest::kernel_weights_block_seq",
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f32_order_key_bijection_monotonicity_and_threshold_cutoff_exact() {
+        let mut vals = vec![
+            -f32::MAX,
+            -1.0e38_f32,
+            -1.0_f32 - f32::EPSILON,
+            -1.0_f32,
+            -f32::MIN_POSITIVE,
+            -f32::from_bits(2),
+            -f32::from_bits(1),
+            -0.0_f32,
+            0.0_f32,
+            f32::from_bits(1),
+            f32::from_bits(2),
+            f32::MIN_POSITIVE,
+            1.0_f32,
+            f32::from_bits(1.0_f32.to_bits() + 1),
+            f32::from_bits(1.0_f32.to_bits() + 2),
+            1.0e38_f32,
+            f32::from_bits(f32::MAX.to_bits() - 1),
+            f32::MAX,
+        ];
+        // Canonical -0.0 == +0.0 key.
+        assert_eq!(f32_to_order_key(-0.0_f32), F32_ORDER_KEY_ZERO);
+        assert_eq!(f32_to_order_key(0.0_f32), F32_ORDER_KEY_ZERO);
+        assert_eq!(f32_to_order_key(f32::NAN), F32_ORDER_KEY_NAN);
+        assert_eq!(f32_to_order_key(f32::MAX), F32_ORDER_KEY_MAX_FINITE);
+        assert!(order_key_to_f64(F32_ORDER_KEY_NAN).is_nan());
+
+        // Strict roundtrip & monotonicity on canonical finite values.
+        vals.retain(|v| !v.is_sign_negative() || *v != 0.0);
+        for (i, &v) in vals.iter().enumerate() {
+            let k = f32_to_order_key(v);
+            assert!(k < F32_ORDER_KEY_NAN);
+            let decoded = order_key_to_f32(k);
+            assert_eq!(
+                decoded.to_bits(),
+                (if v == 0.0 { 0.0 } else { v }).to_bits()
+            );
+            assert_eq!(
+                order_key_to_f64(k).to_bits(),
+                canonicalize_f64(f64::from(v)).to_bits()
+            );
+            if i > 0 {
+                let prev_k = f32_to_order_key(vals[i - 1]);
+                assert!(prev_k < k, "order broken between {} and {}", vals[i - 1], v);
+            }
+        }
+
+        // Verify f64_threshold_to_f32_max_left_key matches `f64::from(v) <= thr` for EVERY pair's midpoint
+        // plus extreme f64 thresholds (-f64::MAX, f64::MAX, f64::INFINITY, +/-0.0, sub-f32 midpoints).
+        let mut thresholds = vec![
+            -f64::MAX,
+            f64::from(-f32::MAX).next_down(),
+            f64::from(-f32::MAX),
+            -1.0e-50,
+            -0.0_f64,
+            0.0_f64,
+            1.0e-50,
+            f64::from(f32::MAX),
+            f64::from(f32::MAX).next_up(),
+            f64::MAX,
+            f64::INFINITY,
+        ];
+        for pair in vals.windows(2) {
+            thresholds.push(safe_upper_bound_midpoint(
+                f64::from(pair[0]),
+                f64::from(pair[1]),
+            ));
+        }
+        for thr in thresholds {
+            let cutoff = f64_threshold_to_f32_max_left_key(thr);
+            for &v in &vals {
+                let k = f32_to_order_key(v);
+                let expected = f64::from(v) <= thr;
+                let actual = cutoff.is_some_and(|mlk| k <= mlk);
+                assert_eq!(
+                    actual, expected,
+                    "threshold {thr:e} vs f32 {v:e}: actual={actual} expected={expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sort_packed_u64_by_hi32_matches_unstable_across_all_size_regimes() {
+        let mut rng = Xoshiro256PlusPlus::from_seed(0x5047_u64);
+        for &n in &[1usize, 17, 255, 256, 700, 2_047, 2_048, 4_500] {
+            let mut src = Vec::with_capacity(n);
+            for i in 0..n {
+                // Mix heavy ties, negative floats, subnormals, and wide exponents.
+                let v: f32 = match i % 7 {
+                    0 => -0.0_f32,
+                    1 => 0.0_f32,
+                    2 => -f32::from_bits(1 + (i as u32 % 5)),
+                    3 => f32::from_bits(1 + (i as u32 % 5)),
+                    4 => (rng.next_f64() * 2.0 - 1.0) as f32 * 1.0e30_f32,
+                    _ => (rng.next_f64() * 20.0 - 10.0) as f32,
+                };
+                let k = f32_to_order_key(v);
+                src.push((u64::from(k) << 32) | (i as u64));
+            }
+            let mut oracle = src.clone();
+            oracle.sort_unstable();
+
+            let mut tmp = vec![0u64; n];
+            let sorted = sort_packed_u64_by_hi32(&mut src, &mut tmp);
+            assert_eq!(sorted, oracle.as_slice(), "mismatch at n={n}");
+        }
     }
 }
