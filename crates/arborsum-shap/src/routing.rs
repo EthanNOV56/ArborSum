@@ -7,6 +7,7 @@ use arborsum_core::{
 };
 
 use crate::config::CoverSource;
+use crate::linear::{LinearEdgeTables, precompute_linear_edge_tables};
 
 /// Zero-copy per-row feature accessor monomorphized across dense and sparse matrix views.
 pub(crate) trait RowHandle: Copy {
@@ -187,22 +188,12 @@ impl<T: FloatElement> MatrixRows for CsrSource<'_, T> {
     }
 }
 
-/// Evaluates whether a validated (non-infinite) feature value `raw_val` routes to `node.left_child`
-/// using all 6 `TreeNode` flags (`IS_LEAF`, `DEFAULT_LEFT`, `CATEGORICAL`, `STRICT_LT`,
-/// `ZERO_AS_MISSING`, `CAT_RIGHT_BITSET`) bit-for-bit identically to `TreeEnsemble::predict_*`.
-///
-/// Returns `Err(ArborError::InvalidData)` iff `node.is_categorical()` and `raw_val` is a finite
-/// non-integer float (`canonicalize_f64(raw_val).fract() != 0.0`).
-#[inline(always)]
-pub(crate) fn eval_node_goes_left_finite(
-    node: &TreeNode,
-    cat_bitsets: &[u64],
-    raw_val: f64,
-) -> Result<bool> {
+/// Cold out-of-line slow path for extended numerical flags and categorical splits so the hot
+/// numerical routing path stays compact inside L1i.
+#[cold]
+#[inline(never)]
+fn eval_node_goes_left_slow(node: &TreeNode, cat_bitsets: &[u64], raw_val: f64) -> Result<bool> {
     if !node.is_categorical() {
-        if !node.has_extended_routing() {
-            return Ok((raw_val <= node.threshold()) | (node.default_left() & raw_val.is_nan()));
-        }
         let is_missing = raw_val.is_nan()
             || (node.is_zero_as_missing() && raw_val.abs() <= TreeNode::LGB_ZERO_THRESHOLD);
         if is_missing {
@@ -250,6 +241,24 @@ pub(crate) fn eval_node_goes_left_finite(
             Ok(((word >> (code & 63)) & 1) != 0)
         }
     }
+}
+
+/// Evaluates whether a validated (non-infinite) feature value `raw_val` routes to `node.left_child`
+/// using all 6 `TreeNode` flags (`IS_LEAF`, `DEFAULT_LEFT`, `CATEGORICAL`, `STRICT_LT`,
+/// `ZERO_AS_MISSING`, `CAT_RIGHT_BITSET`) bit-for-bit identically to `TreeEnsemble::predict_*`.
+///
+/// Returns `Err(ArborError::InvalidData)` iff `node.is_categorical()` and `raw_val` is a finite
+/// non-integer float (`canonicalize_f64(raw_val).fract() != 0.0`).
+#[inline(always)]
+pub(crate) fn eval_node_goes_left_finite(
+    node: &TreeNode,
+    cat_bitsets: &[u64],
+    raw_val: f64,
+) -> Result<bool> {
+    if !node.is_categorical() && !node.has_extended_routing() {
+        return Ok((raw_val <= node.threshold()) | (node.default_left() & raw_val.is_nan()));
+    }
+    eval_node_goes_left_slow(node, cat_bitsets, raw_val)
 }
 
 /// Evaluates whether `raw_val` routes to `node.left_child`, also rejecting `±inf` explicitly.
@@ -332,6 +341,9 @@ pub(crate) struct CompiledShapTree {
     pub local_to_global: Vec<u32>,
     pub max_depth: usize,
     pub expected_value: f64,
+    /// Precomputed division-free Gauss-Legendre edge quadrature tables (empty for
+    /// `max_depth == 0` or interventional-only trees).
+    pub linear_tables: LinearEdgeTables,
 }
 
 /// Builds the dense local feature mapping `(local_feat, local_to_global)` for a tree.
@@ -416,6 +428,15 @@ fn compile_with_leaf_covers(
     }
 
     let (local_feat, local_to_global) = build_local_feature_map(nodes);
+    let max_depth = tree.max_depth() as usize;
+    let linear_tables = precompute_linear_edge_tables(
+        nodes,
+        &r_left,
+        &r_right,
+        &local_feat,
+        local_to_global.len(),
+        max_depth,
+    );
 
     Ok(CompiledShapTree {
         nodes: nodes.to_vec(),
@@ -424,8 +445,9 @@ fn compile_with_leaf_covers(
         r_right,
         local_feat,
         local_to_global,
-        max_depth: tree.max_depth() as usize,
+        max_depth,
         expected_value,
+        linear_tables,
     })
 }
 
@@ -516,6 +538,7 @@ pub(crate) fn compile_tree_for_interventional(tree: &FlatTree) -> CompiledShapTr
         local_to_global,
         max_depth: tree.max_depth() as usize,
         expected_value: 0.0,
+        linear_tables: LinearEdgeTables::default(),
     }
 }
 

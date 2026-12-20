@@ -6,8 +6,8 @@
 //! (`kappa = sum |w_q| / sum w_q = 1.0` across all depths `D >= 1`) and analytically cancelling
 //! `z_prev * z_e` on hot-to-cold divergence edges (`delta_e[q] = -1 / ((1 - u_q) * g_prev)`).
 
-use arborsum_core::Result;
 use arborsum_core::kernels::{axpy, dot};
+use arborsum_core::{ArborError, Result, TreeNode};
 
 use crate::routing::{CompiledShapTree, RowHandle, eval_node_goes_left_finite};
 
@@ -15,22 +15,26 @@ use crate::routing::{CompiledShapTree, RowHandle, eval_node_goes_left_finite};
 // Exact 53-bit Gauss-Legendre Quadrature Tables on [0, 1] for D <= 64
 // ---------------------------------------------------------------------------
 
-/// Precomputed Gauss-Legendre rule on `[0, 1]` storing full-precision `u`, `1 - u`, and `w`.
+/// Precomputed Gauss-Legendre rule on `[0, 1]` storing full-precision `u`, `1 - u`,
+/// `-1 / (1 - u)`, and `w`.
 #[derive(Clone, Copy, Debug)]
 struct FixedGlRule<const N: usize> {
     u: [f64; N],
     one_minus_u: [f64; N],
+    neg_inv_one_minus_u: [f64; N],
     w: [f64; N],
 }
 
 /// Expands the lower half (`u_half` in `(0, 0.5)`) of an even-order symmetric Gauss-Legendre rule
-/// into full-precision `[u, 1 - u, w]` arrays without `1.0 - u_hi` cancellation near `u = 1`.
+/// into full-precision `[u, 1 - u, -1 / (1 - u), w]` arrays without `1.0 - u_hi` cancellation
+/// near `u = 1`.
 const fn expand_even_gl<const HALF: usize, const FULL: usize>(
     u_half: [f64; HALF],
     w_half: [f64; HALF],
 ) -> FixedGlRule<FULL> {
     let mut u = [0.0_f64; FULL];
     let mut one_minus_u = [0.0_f64; FULL];
+    let mut neg_inv_one_minus_u = [0.0_f64; FULL];
     let mut w = [0.0_f64; FULL];
     let mut i = 0usize;
     while i < HALF {
@@ -39,19 +43,27 @@ const fn expand_even_gl<const HALF: usize, const FULL: usize>(
         let wi = w_half[i];
         u[i] = u_lo;
         one_minus_u[i] = u_hi;
+        neg_inv_one_minus_u[i] = -1.0 / u_hi;
         w[i] = wi;
         let mirror = FULL - 1 - i;
         u[mirror] = u_hi;
         one_minus_u[mirror] = u_lo;
+        neg_inv_one_minus_u[mirror] = -1.0 / u_lo;
         w[mirror] = wi;
         i += 1;
     }
-    FixedGlRule { u, one_minus_u, w }
+    FixedGlRule {
+        u,
+        one_minus_u,
+        neg_inv_one_minus_u,
+        w,
+    }
 }
 
 const GL_1: FixedGlRule<1> = FixedGlRule {
     u: [0.5],
     one_minus_u: [0.5],
+    neg_inv_one_minus_u: [-2.0],
     w: [1.0],
 };
 
@@ -144,6 +156,7 @@ const GL_32: FixedGlRule<32> = expand_even_gl(
 pub(crate) struct DynamicGlRule {
     pub u: Vec<f64>,
     pub one_minus_u: Vec<f64>,
+    pub neg_inv_one_minus_u: Vec<f64>,
     pub w: Vec<f64>,
 }
 
@@ -239,7 +252,188 @@ pub(crate) fn compute_dynamic_gl_rule(n: usize) -> DynamicGlRule {
         w[mirror] = wi;
     }
 
-    DynamicGlRule { u, one_minus_u, w }
+    let neg_inv_one_minus_u = one_minus_u.iter().map(|&omu| -1.0 / omu).collect();
+
+    DynamicGlRule {
+        u,
+        one_minus_u,
+        neg_inv_one_minus_u,
+        w,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Precomputed Division-Free Edge Quadrature Tables
+// ---------------------------------------------------------------------------
+
+/// Bitflag indicating the left child edge has `z_new == 0.0` (prune cold transitions).
+const EDGE_FLAG_LEFT_Z_ZERO: u8 = 1 << 0;
+
+/// Bitflag indicating the right child edge has `z_new == 0.0` (prune cold transitions).
+const EDGE_FLAG_RIGHT_Z_ZERO: u8 = 1 << 1;
+
+/// Precomputed division-free Gauss-Legendre edge quadrature tables for a [`CompiledShapTree`].
+///
+/// Because every internal node has a unique root-to-node path, both the ancestor repeated-feature
+/// cover product `saved_z` and edge ratios `z_e` are independent of the explained input row `x`.
+/// Precomputing `g_new / g_prev`, `delta_hot`, and repeated-feature cold scales once at explainer
+/// compilation eliminates **all** `f64` divisions (`vdivsd`) from hot per-row TreeSHAP evaluation.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LinearEdgeTables {
+    /// Quadrature order `NQ` for this tree (`0` when `max_depth == 0` or interventional-only).
+    pub nq: usize,
+    /// Compact internal-node index `0..num_internal` per tree node (`u32::MAX` for leaves).
+    pub internal_id: Vec<u32>,
+    /// Per-internal-node bitflags (`EDGE_FLAG_LEFT_Z_ZERO`, `EDGE_FLAG_RIGHT_Z_ZERO`).
+    pub node_flags: Vec<u8>,
+    /// Contiguous per-edge hot quadrature data of length `num_internal * 4 * nq`.
+    /// For internal node `id` and direction `dir in {0=left, 1=right}`:
+    /// `base = (id * 2 + dir) * (2 * nq)`:
+    /// - `[base .. base + nq]`: `p_mult_hot[q] = g_new / g_prev` (or `g_new` when `saved_z == 1.0`),
+    /// - `[base + nq .. base + 2*nq]`: `delta_hot[q] = saved_z * (1 - z_e) / (g_new * g_prev)`.
+    pub hot_quad: Vec<f64>,
+    /// Per-internal-node offset into [`Self::rep_cold_quad`], or `u32::MAX` when `saved_z == 1.0`.
+    pub rep_offset: Vec<u32>,
+    /// Compact side table for repeated-feature internal nodes (`saved_z != 1.0`).
+    /// Each entry occupies `1 + 2 * nq` elements:
+    /// `[saved_z, (1 - u_q) / g_prev[q] (len nq), -1 / ((1 - u_q) * g_prev[q]) (len nq)]`.
+    pub rep_cold_quad: Vec<f64>,
+}
+
+/// Precomputes division-free Gauss-Legendre edge quadrature tables for a compiled tree.
+pub(crate) fn precompute_linear_edge_tables(
+    nodes: &[TreeNode],
+    r_left: &[f64],
+    r_right: &[f64],
+    local_feat: &[u32],
+    num_local_feats: usize,
+    max_depth: usize,
+) -> LinearEdgeTables {
+    if max_depth == 0 || nodes.is_empty() || r_left.is_empty() {
+        return LinearEdgeTables::default();
+    }
+
+    let nq = quadrature_order_for_depth(max_depth);
+    let dyn_rule_storage;
+    let (u, omu): (&[f64], &[f64]) = match nq {
+        1 => (&GL_1.u, &GL_1.one_minus_u),
+        2 => (&GL_2.u, &GL_2.one_minus_u),
+        4 => (&GL_4.u, &GL_4.one_minus_u),
+        8 => (&GL_8.u, &GL_8.one_minus_u),
+        16 => (&GL_16.u, &GL_16.one_minus_u),
+        32 => (&GL_32.u, &GL_32.one_minus_u),
+        _ => {
+            dyn_rule_storage = compute_dynamic_gl_rule(nq);
+            (&dyn_rule_storage.u, &dyn_rule_storage.one_minus_u)
+        }
+    };
+
+    let mut internal_id = vec![u32::MAX; nodes.len()];
+    let mut num_internal = 0usize;
+    for (idx, node) in nodes.iter().enumerate() {
+        if !node.is_leaf() {
+            internal_id[idx] = num_internal as u32;
+            num_internal += 1;
+        }
+    }
+    if num_internal == 0 {
+        return LinearEdgeTables::default();
+    }
+
+    let mut node_flags = vec![0u8; num_internal];
+    let mut hot_quad = vec![0.0_f64; num_internal * 4 * nq];
+    let mut rep_offset = vec![u32::MAX; num_internal];
+    let mut rep_cold_quad = Vec::new();
+
+    let mut feat_z = vec![1.0_f64; num_local_feats.max(1)];
+    let mut stack: Vec<(usize, usize, f64, u8)> = Vec::with_capacity(max_depth + 1);
+    stack.push((0, 0, 1.0, 0));
+
+    while let Some(&mut (node_idx, lf, saved_z, ref mut stage)) = stack.last_mut() {
+        let node = &nodes[node_idx];
+        match *stage {
+            0 => {
+                if node.is_leaf() {
+                    stack.pop();
+                    continue;
+                }
+                let id = internal_id[node_idx] as usize;
+                let cur_lf = local_feat[node_idx] as usize;
+                let cur_saved_z = feat_z[cur_lf];
+
+                if cur_saved_z != 1.0 {
+                    let off = rep_cold_quad.len();
+                    rep_offset[id] = off as u32;
+                    rep_cold_quad.reserve(1 + 2 * nq);
+                    rep_cold_quad.push(cur_saved_z);
+                    for q in 0..nq {
+                        let g_prev = omu[q] * cur_saved_z + u[q];
+                        rep_cold_quad.push(omu[q] / g_prev);
+                    }
+                    for q in 0..nq {
+                        let g_prev = omu[q] * cur_saved_z + u[q];
+                        rep_cold_quad.push(-1.0 / (omu[q] * g_prev));
+                    }
+                }
+
+                let edge_zs = [r_left[node_idx], r_right[node_idx]];
+                for (dir, &z_e) in edge_zs.iter().enumerate() {
+                    let z_new = cur_saved_z * z_e;
+                    if z_new == 0.0 {
+                        node_flags[id] |= if dir == 0 {
+                            EDGE_FLAG_LEFT_Z_ZERO
+                        } else {
+                            EDGE_FLAG_RIGHT_Z_ZERO
+                        };
+                    }
+                    let base = (id * 2 + dir) * (2 * nq);
+                    if cur_saved_z == 1.0 {
+                        let one_minus_ze = 1.0 - z_e;
+                        for q in 0..nq {
+                            let g_new = omu[q] * z_e + u[q];
+                            hot_quad[base + q] = g_new;
+                            hot_quad[base + nq + q] = one_minus_ze / g_new;
+                        }
+                    } else {
+                        let num = cur_saved_z * (1.0 - z_e);
+                        for q in 0..nq {
+                            let g_prev = omu[q] * cur_saved_z + u[q];
+                            let g_new = omu[q] * z_new + u[q];
+                            hot_quad[base + q] = g_new / g_prev;
+                            hot_quad[base + nq + q] = num / (g_new * g_prev);
+                        }
+                    }
+                }
+
+                if let Some(top) = stack.last_mut() {
+                    top.1 = cur_lf;
+                    top.2 = cur_saved_z;
+                    top.3 = 1;
+                }
+                feat_z[cur_lf] = cur_saved_z * r_left[node_idx];
+                stack.push((node.left_child as usize, 0, 1.0, 0));
+            }
+            1 => {
+                feat_z[lf] = saved_z;
+                *stage = 2;
+                feat_z[lf] = saved_z * r_right[node_idx];
+                stack.push((node.right_child() as usize, 0, 1.0, 0));
+            }
+            _ => {
+                feat_z[lf] = saved_z;
+                stack.pop();
+            }
+        }
+    }
+
+    LinearEdgeTables {
+        nq,
+        internal_id,
+        node_flags,
+        hot_quad,
+        rep_offset,
+        rep_cold_quad,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -257,15 +451,143 @@ pub(crate) enum FeatureCondition {
     NotInS(u32),
 }
 
-/// Edge transition classification returned by edge preparation.
+/// Encoded source of edge delta vector `delta_e[0..NQ]` when returning from a non-leaf child.
+const DELTA_NONE: u8 = 0;
+const DELTA_HOT_LEFT: u8 = 1;
+const DELTA_HOT_RIGHT: u8 = 2;
+const DELTA_COLD_UNREP: u8 = 3;
+const DELTA_COLD_REP: u8 = 4;
+
+/// Edge transition classification returned by edge preparation for non-leaf children.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EdgeAction {
     /// Subtree contributes exact `0.0` across all coalitions; prune immediately.
     Prune,
-    /// Visit child, updating `feat_state` if unconditioned, with `delta_e == 0`.
+    /// Visit child, updating `feat_o` if unconditioned, with `delta_e == 0`.
     VisitNoDelta { mutated_state: bool },
-    /// Visit child, updating `feat_state`, and accumulate `dot(delta_e, B_child)` on return.
-    VisitWithDelta,
+    /// Visit child, updating `feat_o`, and accumulate `dot(delta_e, B_child)` on return.
+    VisitWithDelta { delta_kind: u8 },
+}
+
+/// Cold fallback delegating non-finite or overflowing dot products to `arborsum_core::kernels::dot`
+/// so exact `ArborError::InvalidFloat` diagnostics and overflow retries match unconditionally.
+#[cold]
+#[inline(never)]
+fn dot_cold(a: &[f64], b: &[f64]) -> Result<f64> {
+    dot(a, b)
+}
+
+/// Inline compile-time-sized Gauss-Legendre quadrature contraction over `NQ` nodes using
+/// 4-way parallel accumulators (breaking SSE2/AVX2 serial dependency chains) with cold exact
+/// fallback to `arborsum_core::kernels::dot`.
+#[inline(always)]
+fn contract_quad_const<const NQ: usize>(delta: &[f64], b: &[f64; NQ]) -> Result<f64> {
+    let delta = &delta[..NQ];
+    let sum = if NQ >= 4 {
+        let mut s0 = 0.0_f64;
+        let mut s1 = 0.0_f64;
+        let mut s2 = 0.0_f64;
+        let mut s3 = 0.0_f64;
+        let mut q = 0usize;
+        while q < NQ {
+            s0 += delta[q] * b[q];
+            s1 += delta[q + 1] * b[q + 1];
+            s2 += delta[q + 2] * b[q + 2];
+            s3 += delta[q + 3] * b[q + 3];
+            q += 4;
+        }
+        (s0 + s1) + (s2 + s3)
+    } else if NQ == 2 {
+        delta[0] * b[0] + delta[1] * b[1]
+    } else {
+        delta[0] * b[0]
+    };
+    if sum.is_finite() {
+        Ok(sum)
+    } else {
+        dot_cold(delta, b)
+    }
+}
+
+/// Inline compile-time-sized quadrature sum over `NQ` nodes using 4-way parallel accumulators.
+#[inline(always)]
+fn sum_quad_const<const NQ: usize>(vals: &[f64; NQ]) -> f64 {
+    if NQ >= 4 {
+        let mut s0 = 0.0_f64;
+        let mut s1 = 0.0_f64;
+        let mut s2 = 0.0_f64;
+        let mut s3 = 0.0_f64;
+        let mut q = 0usize;
+        while q < NQ {
+            s0 += vals[q];
+            s1 += vals[q + 1];
+            s2 += vals[q + 2];
+            s3 += vals[q + 3];
+            q += 4;
+        }
+        (s0 + s1) + (s2 + s3)
+    } else if NQ == 2 {
+        vals[0] + vals[1]
+    } else {
+        vals[0]
+    }
+}
+
+/// Abstraction over active-hot feature state `o_f` along the current root-to-node path.
+///
+/// Trees with `<= 64` distinct features use [`MaskFeatO`] (a single register `u64` bitmask with
+/// zero memory loads, stores, restores, or bounds checks); wider trees fall back to [`SliceFeatO`].
+trait FeatOAccess {
+    fn is_hot(&self, lf: usize) -> bool;
+    fn set_cold(&mut self, lf: usize) -> bool;
+    fn restore(&mut self, lf: usize, prev: bool);
+}
+
+/// Register-resident `u64` bitmask for trees with `<= 64` distinct local features.
+#[derive(Clone, Copy)]
+struct MaskFeatO(u64);
+
+impl FeatOAccess for MaskFeatO {
+    #[inline(always)]
+    fn is_hot(&self, lf: usize) -> bool {
+        ((self.0 >> lf) & 1) != 0
+    }
+
+    #[inline(always)]
+    fn set_cold(&mut self, lf: usize) -> bool {
+        let prev = ((self.0 >> lf) & 1) != 0;
+        self.0 &= !(1u64 << lf);
+        prev
+    }
+
+    #[inline(always)]
+    fn restore(&mut self, lf: usize, prev: bool) {
+        if prev {
+            self.0 |= 1u64 << lf;
+        }
+    }
+}
+
+/// Slice-backed `feat_o` fallback for trees with `> 64` distinct local features.
+struct SliceFeatO<'a>(&'a mut [bool]);
+
+impl FeatOAccess for SliceFeatO<'_> {
+    #[inline(always)]
+    fn is_hot(&self, lf: usize) -> bool {
+        self.0[lf]
+    }
+
+    #[inline(always)]
+    fn set_cold(&mut self, lf: usize) -> bool {
+        let prev = self.0[lf];
+        self.0[lf] = false;
+        prev
+    }
+
+    #[inline(always)]
+    fn restore(&mut self, lf: usize, prev: bool) {
+        self.0[lf] = prev;
+    }
 }
 
 /// Maximum tree depth eligible for zero-allocation stack single-row Linear TreeSHAP scratch.
@@ -281,12 +603,12 @@ pub(crate) const LINEAR_STACK_MAX_FEATS: usize = 128;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LinearStackFrame {
     node: u32,
+    internal_id: u32,
     local_feat: u32,
     global_feat: u32,
-    saved_z: f64,
     saved_o: bool,
     go_left: bool,
-    child_has_delta: bool,
+    child_delta_kind: u8,
     child_mutated_state: bool,
     left_pruned: bool,
     stage: u8,
@@ -295,12 +617,12 @@ pub(crate) struct LinearStackFrame {
 impl LinearStackFrame {
     pub(crate) const EMPTY: Self = Self {
         node: 0,
+        internal_id: 0,
         local_feat: 0,
         global_feat: 0,
-        saved_z: 1.0,
         saved_o: true,
         go_left: false,
-        child_has_delta: false,
+        child_delta_kind: DELTA_NONE,
         child_mutated_state: false,
         left_pruned: false,
         stage: 0,
@@ -312,8 +634,6 @@ pub(crate) struct LinearScratchRef<'a> {
     pub stride: usize,
     pub p_buf: &'a mut [f64],
     pub b_buf: &'a mut [f64],
-    pub delta_buf: &'a mut [f64],
-    pub feat_z: &'a mut [f64],
     pub feat_o: &'a mut [bool],
     pub stack: &'a mut [LinearStackFrame],
 }
@@ -326,8 +646,6 @@ pub(crate) struct LinearScratch {
     max_tree_features: usize,
     p_buf: Vec<f64>,
     b_buf: Vec<f64>,
-    delta_buf: Vec<f64>,
-    feat_z: Vec<f64>,
     feat_o: Vec<bool>,
     stack: Vec<LinearStackFrame>,
 }
@@ -345,8 +663,6 @@ impl LinearScratch {
             max_tree_features,
             p_buf: vec![0.0_f64; frames * stride],
             b_buf: vec![0.0_f64; frames * stride],
-            delta_buf: vec![0.0_f64; frames * stride],
-            feat_z: vec![1.0_f64; feat_cap],
             feat_o: vec![true; feat_cap],
             stack: vec![LinearStackFrame::EMPTY; frames],
         }
@@ -373,121 +689,400 @@ impl LinearScratch {
             stride: self.max_nq,
             p_buf: &mut self.p_buf,
             b_buf: &mut self.b_buf,
-            delta_buf: &mut self.delta_buf,
-            feat_z: &mut self.feat_z,
             feat_o: &mut self.feat_o,
             stack: &mut self.stack,
         }
     }
 }
 
-/// Prepares top-down product vector `p_child[0..NQ]` and edge multiplier `delta[0..NQ]` for
-/// fixed compile-time quadrature order `NQ` (unrolling cleanly into SIMD registers).
+/// Evaluates a Cold->Cold child edge (Case 3: `saved_o == false`, division-free, no delta).
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn prepare_edge_const<const NQ: usize>(
+fn eval_cold_stay_cold_const<
+    const NQ: usize,
+    const LOCAL_OUT: bool,
+    const CONDITIONED: bool,
+    R: RowHandle,
+    F: FeatOAccess,
+>(
+    tree: &CompiledShapTree,
+    row: R,
     rule: &FixedGlRule<NQ>,
     cond: FeatureCondition,
-    local_feat: u32,
+    internal_id: usize,
+    dir: usize,
+    child_idx: usize,
     z_e: f64,
-    o_e: bool,
-    saved_z: f64,
-    saved_o: bool,
-    p_parent: &[f64],
-    p_child: &mut [f64],
-    delta: &mut [f64],
-    feat_z: &mut [f64],
-    feat_o: &mut [bool],
-) -> EdgeAction {
-    match cond {
-        FeatureCondition::InS(cf) if cf == local_feat => {
-            if !o_e {
-                return EdgeAction::Prune;
-            }
-            p_child[..NQ].copy_from_slice(&p_parent[..NQ]);
-            return EdgeAction::VisitNoDelta {
-                mutated_state: false,
-            };
-        }
-        FeatureCondition::NotInS(cf) if cf == local_feat => {
-            if z_e == 0.0 {
-                return EdgeAction::Prune;
-            }
-            for q in 0..NQ {
-                p_child[q] = p_parent[q] * z_e;
-            }
-            return EdgeAction::VisitNoDelta {
-                mutated_state: false,
-            };
-        }
-        _ => {}
-    }
-
-    let z_new = saved_z * z_e;
-    let lf = local_feat as usize;
-
-    if saved_o && o_e {
-        // Case 1: Hot stays Hot.
-        if saved_z == 1.0 {
-            let one_minus_ze = 1.0 - z_e;
-            for q in 0..NQ {
-                let g_new = rule.one_minus_u[q] * z_e + rule.u[q];
-                p_child[q] = p_parent[q] * g_new;
-                delta[q] = one_minus_ze / g_new;
-            }
-        } else {
-            let num = saved_z * (1.0 - z_e);
-            for q in 0..NQ {
-                let g_prev = rule.one_minus_u[q] * saved_z + rule.u[q];
-                let g_new = rule.one_minus_u[q] * z_new + rule.u[q];
-                p_child[q] = p_parent[q] * (g_new / g_prev);
-                delta[q] = num / (g_new * g_prev);
-            }
-        }
-        feat_z[lf] = z_new;
-        feat_o[lf] = true;
-        EdgeAction::VisitWithDelta
-    } else if saved_o {
-        // Case 2: Hot diverges to Cold (`o_e == false`), `z_prev * z_e` cancelled analytically!
-        if z_new == 0.0 {
-            return EdgeAction::Prune;
-        }
-        if saved_z == 1.0 {
-            for q in 0..NQ {
-                let omu = rule.one_minus_u[q];
-                p_child[q] = p_parent[q] * (omu * z_e);
-                delta[q] = -1.0 / omu;
-            }
-        } else {
-            for q in 0..NQ {
-                let omu = rule.one_minus_u[q];
-                let g_prev = omu * saved_z + rule.u[q];
-                let g_new = omu * z_new;
-                p_child[q] = p_parent[q] * (g_new / g_prev);
-                delta[q] = -1.0 / (omu * g_prev);
-            }
-        }
-        feat_z[lf] = z_new;
-        feat_o[lf] = false;
-        EdgeAction::VisitWithDelta
+    p_parent: &[f64; NQ],
+    b_out: &mut [f64; NQ],
+    feat_o: &mut F,
+    phi_out: &mut [f64],
+    err_slot: &mut Option<ArborError>,
+) -> bool {
+    let z_zero_bit = if dir == 0 {
+        EDGE_FLAG_LEFT_Z_ZERO
     } else {
-        // Case 3: Cold stays Cold (division-free, `delta_e == 0`).
-        if z_new == 0.0 {
-            return EdgeAction::Prune;
+        EDGE_FLAG_RIGHT_Z_ZERO
+    };
+    if (tree.linear_tables.node_flags[internal_id] & z_zero_bit) != 0 {
+        *b_out = [0.0_f64; NQ];
+        return true;
+    }
+    let child_node = &tree.nodes[child_idx];
+    if child_node.is_leaf() {
+        let vz = child_node.leaf_value() * z_e;
+        for q in 0..NQ {
+            b_out[q] = p_parent[q] * vz;
         }
+        true
+    } else {
+        let mut p_child = [0.0_f64; NQ];
         for q in 0..NQ {
             p_child[q] = p_parent[q] * z_e;
         }
-        feat_z[lf] = z_new;
-        feat_o[lf] = false;
-        EdgeAction::VisitNoDelta {
-            mutated_state: true,
-        }
+        eval_node_const::<NQ, LOCAL_OUT, CONDITIONED, R, F>(
+            tree, row, rule, cond, child_idx, &p_child, b_out, feat_o, phi_out, err_slot,
+        )
     }
 }
 
-/// Core iterative two-pass Gauss-Legendre Linear TreeSHAP kernel specialized for compile-time `NQ`.
-fn eval_tree_linear_const<const NQ: usize, const LOCAL_OUT: bool, R: RowHandle>(
+/// Compact safe recursive two-pass Gauss-Legendre Linear TreeSHAP kernel (`max_depth <= 64`,
+/// `<= 64` bounded stack frames, zero heap allocations, precomputed division-free edge tables,
+/// and branchless hot/cold child pairing).
+///
+/// Writes `b_out` in-place and returns `true` on success (`false` after storing the error in
+/// `err_slot`), avoiding per-frame `Result<[f64; NQ], ArborError>` `sret` copies and drop glue.
+#[allow(clippy::too_many_arguments)]
+fn eval_node_const<
+    const NQ: usize,
+    const LOCAL_OUT: bool,
+    const CONDITIONED: bool,
+    R: RowHandle,
+    F: FeatOAccess,
+>(
+    tree: &CompiledShapTree,
+    row: R,
+    rule: &FixedGlRule<NQ>,
+    cond: FeatureCondition,
+    node_idx: usize,
+    p_node: &[f64; NQ],
+    b_out: &mut [f64; NQ],
+    feat_o: &mut F,
+    phi_out: &mut [f64],
+    err_slot: &mut Option<ArborError>,
+) -> bool {
+    let node = &tree.nodes[node_idx];
+    let val = row.feature_f64(node.feature as usize);
+    let go_left = match eval_node_goes_left_finite(node, &tree.cat_bitsets, val) {
+        Ok(b) => b,
+        Err(e) => {
+            *err_slot = Some(e);
+            return false;
+        }
+    };
+
+    let lf = tree.local_feat[node_idx];
+    let left_idx = node.left_child as usize;
+    let right_idx = node.right_child() as usize;
+
+    if CONDITIONED {
+        match cond {
+            FeatureCondition::InS(cf) if cf == lf => {
+                let child_idx = if go_left { left_idx } else { right_idx };
+                let child_node = &tree.nodes[child_idx];
+                if child_node.is_leaf() {
+                    let v = child_node.leaf_value();
+                    for q in 0..NQ {
+                        b_out[q] = p_node[q] * v;
+                    }
+                    return true;
+                }
+                return eval_node_const::<NQ, LOCAL_OUT, CONDITIONED, R, F>(
+                    tree, row, rule, cond, child_idx, p_node, b_out, feat_o, phi_out, err_slot,
+                );
+            }
+            FeatureCondition::NotInS(cf) if cf == lf => {
+                let z_l = tree.r_left[node_idx];
+                if z_l == 0.0 {
+                    *b_out = [0.0_f64; NQ];
+                } else {
+                    let child_node = &tree.nodes[left_idx];
+                    if child_node.is_leaf() {
+                        let vz = child_node.leaf_value() * z_l;
+                        for q in 0..NQ {
+                            b_out[q] = p_node[q] * vz;
+                        }
+                    } else {
+                        let mut p_child = [0.0_f64; NQ];
+                        for q in 0..NQ {
+                            p_child[q] = p_node[q] * z_l;
+                        }
+                        if !eval_node_const::<NQ, LOCAL_OUT, CONDITIONED, R, F>(
+                            tree, row, rule, cond, left_idx, &p_child, b_out, feat_o, phi_out,
+                            err_slot,
+                        ) {
+                            return false;
+                        }
+                    }
+                }
+                let z_r = tree.r_right[node_idx];
+                if z_r != 0.0 {
+                    let child_node = &tree.nodes[right_idx];
+                    if child_node.is_leaf() {
+                        let vz = child_node.leaf_value() * z_r;
+                        for q in 0..NQ {
+                            b_out[q] += p_node[q] * vz;
+                        }
+                    } else {
+                        let mut p_child = [0.0_f64; NQ];
+                        for q in 0..NQ {
+                            p_child[q] = p_node[q] * z_r;
+                        }
+                        let mut b_right = [0.0_f64; NQ];
+                        if !eval_node_const::<NQ, LOCAL_OUT, CONDITIONED, R, F>(
+                            tree,
+                            row,
+                            rule,
+                            cond,
+                            right_idx,
+                            &p_child,
+                            &mut b_right,
+                            feat_o,
+                            phi_out,
+                            err_slot,
+                        ) {
+                            return false;
+                        }
+                        for q in 0..NQ {
+                            b_out[q] += b_right[q];
+                        }
+                    }
+                }
+                return true;
+            }
+            _ => {}
+        }
+    }
+
+    let tables = &tree.linear_tables;
+    let internal_id = tables.internal_id[node_idx] as usize;
+    let lf_usize = lf as usize;
+
+    if feat_o.is_hot(lf_usize) {
+        let out_idx = if LOCAL_OUT {
+            lf_usize
+        } else {
+            node.feature as usize
+        };
+
+        // Branchlessly pair the hot child (Case 1) and cold child (Case 2) using `go_left`
+        // so neither child branches on `o_e`.
+        let (hot_dir, hot_idx, cold_dir, cold_idx, z_cold) = if go_left {
+            (0usize, left_idx, 1usize, right_idx, tree.r_right[node_idx])
+        } else {
+            (1usize, right_idx, 0usize, left_idx, tree.r_left[node_idx])
+        };
+
+        // --- Case 1: Hot child stays Hot (`feat_o[lf]` remains true), written into `b_out` ---
+        let base = (internal_id * 2 + hot_dir) * (2 * NQ);
+        let p_mult = &tables.hot_quad[base..base + NQ];
+        let delta_hot = &tables.hot_quad[base + NQ..base + 2 * NQ];
+        let hot_node = &tree.nodes[hot_idx];
+        if hot_node.is_leaf() {
+            let v = hot_node.leaf_value();
+            for q in 0..NQ {
+                b_out[q] = (p_node[q] * p_mult[q]) * v;
+            }
+        } else {
+            let mut p_child = [0.0_f64; NQ];
+            for q in 0..NQ {
+                p_child[q] = p_node[q] * p_mult[q];
+            }
+            if !eval_node_const::<NQ, LOCAL_OUT, CONDITIONED, R, F>(
+                tree, row, rule, cond, hot_idx, &p_child, b_out, feat_o, phi_out, err_slot,
+            ) {
+                return false;
+            }
+        }
+        let mut phi_delta = match contract_quad_const::<NQ>(delta_hot, b_out) {
+            Ok(v) => v,
+            Err(e) => {
+                *err_slot = Some(e);
+                return false;
+            }
+        };
+
+        // --- Case 2: Cold child diverges Hot -> Cold, accumulated directly into `b_out` ---
+        let cold_z_zero_bit = if cold_dir == 0 {
+            EDGE_FLAG_LEFT_Z_ZERO
+        } else {
+            EDGE_FLAG_RIGHT_Z_ZERO
+        };
+        if (tables.node_flags[internal_id] & cold_z_zero_bit) != 0 {
+            phi_out[out_idx] += phi_delta;
+            return true;
+        }
+
+        let cold_node = &tree.nodes[cold_idx];
+        let rep_off = tables.rep_offset[internal_id];
+        if rep_off == u32::MAX {
+            if cold_node.is_leaf() {
+                let vz = cold_node.leaf_value() * z_cold;
+                let mut pvz = [0.0_f64; NQ];
+                let mut b_cold = [0.0_f64; NQ];
+                for q in 0..NQ {
+                    let t = p_node[q] * vz;
+                    pvz[q] = t;
+                    let bq = t * rule.one_minus_u[q];
+                    b_cold[q] = bq;
+                    b_out[q] += bq;
+                }
+                let s = sum_quad_const::<NQ>(&pvz);
+                if s.is_finite() {
+                    phi_delta -= s;
+                } else {
+                    match dot_cold(&rule.neg_inv_one_minus_u, &b_cold) {
+                        Ok(v) => phi_delta += v,
+                        Err(e) => {
+                            *err_slot = Some(e);
+                            return false;
+                        }
+                    }
+                }
+            } else {
+                let mut p_child = [0.0_f64; NQ];
+                for q in 0..NQ {
+                    p_child[q] = (p_node[q] * z_cold) * rule.one_minus_u[q];
+                }
+                let mut b_cold = [0.0_f64; NQ];
+                let prev = feat_o.set_cold(lf_usize);
+                let ok = eval_node_const::<NQ, LOCAL_OUT, CONDITIONED, R, F>(
+                    tree,
+                    row,
+                    rule,
+                    cond,
+                    cold_idx,
+                    &p_child,
+                    &mut b_cold,
+                    feat_o,
+                    phi_out,
+                    err_slot,
+                );
+                feat_o.restore(lf_usize, prev);
+                if !ok {
+                    return false;
+                }
+                match contract_quad_const::<NQ>(&rule.neg_inv_one_minus_u, &b_cold) {
+                    Ok(v) => phi_delta += v,
+                    Err(e) => {
+                        *err_slot = Some(e);
+                        return false;
+                    }
+                }
+                for q in 0..NQ {
+                    b_out[q] += b_cold[q];
+                }
+            }
+        } else {
+            let off = rep_off as usize;
+            let z_new = tables.rep_cold_quad[off] * z_cold;
+            let cold_p_scale = &tables.rep_cold_quad[off + 1..off + 1 + NQ];
+            let delta_cold = &tables.rep_cold_quad[off + 1 + NQ..off + 1 + 2 * NQ];
+            let mut b_cold = [0.0_f64; NQ];
+            if cold_node.is_leaf() {
+                let vz_new = z_new * cold_node.leaf_value();
+                for q in 0..NQ {
+                    b_cold[q] = (p_node[q] * vz_new) * cold_p_scale[q];
+                }
+            } else {
+                let mut p_child = [0.0_f64; NQ];
+                for q in 0..NQ {
+                    p_child[q] = (p_node[q] * z_new) * cold_p_scale[q];
+                }
+                let prev = feat_o.set_cold(lf_usize);
+                let ok = eval_node_const::<NQ, LOCAL_OUT, CONDITIONED, R, F>(
+                    tree,
+                    row,
+                    rule,
+                    cond,
+                    cold_idx,
+                    &p_child,
+                    &mut b_cold,
+                    feat_o,
+                    phi_out,
+                    err_slot,
+                );
+                feat_o.restore(lf_usize, prev);
+                if !ok {
+                    return false;
+                }
+            }
+            match contract_quad_const::<NQ>(delta_cold, &b_cold) {
+                Ok(v) => phi_delta += v,
+                Err(e) => {
+                    *err_slot = Some(e);
+                    return false;
+                }
+            }
+            for q in 0..NQ {
+                b_out[q] += b_cold[q];
+            }
+        }
+
+        phi_out[out_idx] += phi_delta;
+        true
+    } else {
+        // --- Case 3: Both children stay Cold (no delta, no `feat_o` mutation) ---
+        if !eval_cold_stay_cold_const::<NQ, LOCAL_OUT, CONDITIONED, R, F>(
+            tree,
+            row,
+            rule,
+            cond,
+            internal_id,
+            0,
+            left_idx,
+            tree.r_left[node_idx],
+            p_node,
+            b_out,
+            feat_o,
+            phi_out,
+            err_slot,
+        ) {
+            return false;
+        }
+        let mut b_right = [0.0_f64; NQ];
+        if !eval_cold_stay_cold_const::<NQ, LOCAL_OUT, CONDITIONED, R, F>(
+            tree,
+            row,
+            rule,
+            cond,
+            internal_id,
+            1,
+            right_idx,
+            tree.r_right[node_idx],
+            p_node,
+            &mut b_right,
+            feat_o,
+            phi_out,
+            err_slot,
+        ) {
+            return false;
+        }
+        for q in 0..NQ {
+            b_out[q] += b_right[q];
+        }
+        true
+    }
+}
+
+/// Entry point for compile-time `NQ <= 32` (`max_depth <= 64`) Gauss-Legendre Linear TreeSHAP.
+#[inline]
+fn eval_tree_linear_const<
+    const NQ: usize,
+    const LOCAL_OUT: bool,
+    const CONDITIONED: bool,
+    R: RowHandle,
+>(
     tree: &CompiledShapTree,
     row: R,
     rule: &FixedGlRule<NQ>,
@@ -495,212 +1090,69 @@ fn eval_tree_linear_const<const NQ: usize, const LOCAL_OUT: bool, R: RowHandle>(
     scratch: &mut LinearScratchRef<'_>,
     phi_out: &mut [f64],
 ) -> Result<()> {
-    let nodes = &tree.nodes;
-    let cat_bitsets = &tree.cat_bitsets;
-    let r_left = &tree.r_left;
-    let r_right = &tree.r_right;
-    let local_feats = &tree.local_feat;
-    let stride = scratch.stride;
-
-    scratch.p_buf[..NQ].fill(1.0);
-    scratch.stack[0] = LinearStackFrame::EMPTY;
-    let mut stack_len = 1usize;
-
-    while stack_len > 0 {
-        let depth = stack_len - 1;
-        let top = scratch.stack[depth];
-        let node_idx = top.node as usize;
-        let node = &nodes[node_idx];
-        let d_off = depth * stride;
-
-        match top.stage {
-            0 => {
-                if node.is_leaf() {
-                    let v = node.leaf_value();
-                    let p_slice = &scratch.p_buf[d_off..d_off + NQ];
-                    let b_slice = &mut scratch.b_buf[d_off..d_off + NQ];
-                    for q in 0..NQ {
-                        b_slice[q] = (rule.w[q] * v) * p_slice[q];
-                    }
-                    stack_len -= 1;
-                    continue;
-                }
-
-                let val = row.feature_f64(node.feature as usize);
-                let go_left = eval_node_goes_left_finite(node, cat_bitsets, val)?;
-
-                let lf = local_feats[node_idx];
-                let saved_z = scratch.feat_z[lf as usize];
-                let saved_o = scratch.feat_o[lf as usize];
-
-                let c_off = (depth + 1) * stride;
-                let (p_head, p_tail) = scratch.p_buf.split_at_mut(c_off);
-                let p_parent = &p_head[d_off..d_off + NQ];
-                let p_child = &mut p_tail[..NQ];
-                let delta = &mut scratch.delta_buf[d_off..d_off + NQ];
-
-                let action = prepare_edge_const(
-                    rule,
-                    cond,
-                    lf,
-                    r_left[node_idx],
-                    go_left,
-                    saved_z,
-                    saved_o,
-                    p_parent,
-                    p_child,
-                    delta,
-                    scratch.feat_z,
-                    scratch.feat_o,
-                );
-
-                let (left_pruned, has_delta, mutated) = match action {
-                    EdgeAction::Prune => (true, false, false),
-                    EdgeAction::VisitNoDelta { mutated_state } => (false, false, mutated_state),
-                    EdgeAction::VisitWithDelta => (false, true, true),
-                };
-
-                let frame = &mut scratch.stack[depth];
-                frame.local_feat = lf;
-                frame.global_feat = node.feature;
-                frame.saved_z = saved_z;
-                frame.saved_o = saved_o;
-                frame.go_left = go_left;
-                frame.left_pruned = left_pruned;
-                frame.child_has_delta = has_delta;
-                frame.child_mutated_state = mutated;
-                frame.stage = 1;
-
-                if !left_pruned {
-                    scratch.stack[stack_len] = LinearStackFrame {
-                        node: node.left_child,
-                        ..LinearStackFrame::EMPTY
-                    };
-                    stack_len += 1;
-                }
-            }
-            1 => {
-                let c_off = (depth + 1) * stride;
-                let lf = top.local_feat;
-                if !top.left_pruned {
-                    if top.child_mutated_state {
-                        scratch.feat_z[lf as usize] = top.saved_z;
-                        scratch.feat_o[lf as usize] = top.saved_o;
-                    }
-                    if top.child_has_delta {
-                        let delta = &scratch.delta_buf[d_off..d_off + NQ];
-                        let b_child = &scratch.b_buf[c_off..c_off + NQ];
-                        let out_idx = if LOCAL_OUT {
-                            lf as usize
-                        } else {
-                            top.global_feat as usize
-                        };
-                        phi_out[out_idx] += dot(delta, b_child)?;
-                    }
-                    let (b_head, b_tail) = scratch.b_buf.split_at_mut(c_off);
-                    b_head[d_off..d_off + NQ].copy_from_slice(&b_tail[..NQ]);
-                } else {
-                    for slot in &mut scratch.b_buf[d_off..d_off + NQ] {
-                        *slot = 0.0;
-                    }
-                }
-
-                let (p_head, p_tail) = scratch.p_buf.split_at_mut(c_off);
-                let p_parent = &p_head[d_off..d_off + NQ];
-                let p_child = &mut p_tail[..NQ];
-                let delta = &mut scratch.delta_buf[d_off..d_off + NQ];
-
-                let action = prepare_edge_const(
-                    rule,
-                    cond,
-                    lf,
-                    r_right[node_idx],
-                    !top.go_left,
-                    top.saved_z,
-                    top.saved_o,
-                    p_parent,
-                    p_child,
-                    delta,
-                    scratch.feat_z,
-                    scratch.feat_o,
-                );
-
-                match action {
-                    EdgeAction::Prune => {
-                        stack_len -= 1;
-                    }
-                    EdgeAction::VisitNoDelta { mutated_state } => {
-                        let frame = &mut scratch.stack[depth];
-                        frame.child_has_delta = false;
-                        frame.child_mutated_state = mutated_state;
-                        frame.stage = 2;
-                        scratch.stack[stack_len] = LinearStackFrame {
-                            node: node.right_child(),
-                            ..LinearStackFrame::EMPTY
-                        };
-                        stack_len += 1;
-                    }
-                    EdgeAction::VisitWithDelta => {
-                        let frame = &mut scratch.stack[depth];
-                        frame.child_has_delta = true;
-                        frame.child_mutated_state = true;
-                        frame.stage = 2;
-                        scratch.stack[stack_len] = LinearStackFrame {
-                            node: node.right_child(),
-                            ..LinearStackFrame::EMPTY
-                        };
-                        stack_len += 1;
-                    }
-                }
-            }
-            _ => {
-                let c_off = (depth + 1) * stride;
-                let lf = top.local_feat;
-                if top.child_mutated_state {
-                    scratch.feat_z[lf as usize] = top.saved_z;
-                    scratch.feat_o[lf as usize] = top.saved_o;
-                }
-                if top.child_has_delta {
-                    let delta = &scratch.delta_buf[d_off..d_off + NQ];
-                    let b_child = &scratch.b_buf[c_off..c_off + NQ];
-                    let out_idx = if LOCAL_OUT {
-                        lf as usize
-                    } else {
-                        top.global_feat as usize
-                    };
-                    phi_out[out_idx] += dot(delta, b_child)?;
-                }
-                let (b_head, b_tail) = scratch.b_buf.split_at_mut(c_off);
-                let b_parent = &mut b_head[d_off..d_off + NQ];
-                let b_child = &b_tail[..NQ];
-                // The two fixed-size branches have unit weight. Keep the merge
-                // visible to the compiler alongside the quadrature calculation.
-                for q in 0..NQ {
-                    b_parent[q] += b_child[q];
-                }
-                stack_len -= 1;
-            }
-        }
+    if tree.nodes[0].is_leaf() {
+        return Ok(());
     }
+    // Fold Gauss-Legendre weights `w[0..NQ]` into root `p` once (strict linearity in `p_root`).
+    let p_root = rule.w;
+    let mut b_root = [0.0_f64; NQ];
+    let mut err_slot: Option<ArborError> = None;
 
-    Ok(())
+    let ok = if tree.local_to_global.len() <= 64 {
+        let mut mask = MaskFeatO(u64::MAX);
+        eval_node_const::<NQ, LOCAL_OUT, CONDITIONED, R, MaskFeatO>(
+            tree,
+            row,
+            rule,
+            cond,
+            0,
+            &p_root,
+            &mut b_root,
+            &mut mask,
+            phi_out,
+            &mut err_slot,
+        )
+    } else {
+        let mut slice_state = SliceFeatO(scratch.feat_o);
+        eval_node_const::<NQ, LOCAL_OUT, CONDITIONED, R, SliceFeatO<'_>>(
+            tree,
+            row,
+            rule,
+            cond,
+            0,
+            &p_root,
+            &mut b_root,
+            &mut slice_state,
+            phi_out,
+            &mut err_slot,
+        )
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(err_slot.unwrap_or(ArborError::InvalidData {
+            context: "eval_tree_linear_const",
+            reason: "internal error: missing failure payload".to_string(),
+        }))
+    }
 }
 
-/// Dynamic-order fallback edge preparation for rare trees with `max_depth > 64` (`nq > 32`).
+/// Dynamic-order fallback edge preparation for rare trees with `max_depth > 64` (`nq > 32`)
+/// using precomputed [`LinearEdgeTables`] (`0` `f64` divisions per explained row).
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn prepare_edge_dynamic(
     rule: &DynamicGlRule,
+    tables: &LinearEdgeTables,
     cond: FeatureCondition,
+    internal_id: usize,
+    dir: usize,
     local_feat: u32,
     z_e: f64,
     o_e: bool,
-    saved_z: f64,
     saved_o: bool,
     p_parent: &[f64],
     p_child: &mut [f64],
-    delta: &mut [f64],
-    feat_z: &mut [f64],
     feat_o: &mut [bool],
 ) -> EdgeAction {
     let nq = rule.u.len();
@@ -726,62 +1178,90 @@ fn prepare_edge_dynamic(
         _ => {}
     }
 
-    let z_new = saved_z * z_e;
     let lf = local_feat as usize;
 
     if saved_o && o_e {
-        if saved_z == 1.0 {
-            let one_minus_ze = 1.0 - z_e;
-            for q in 0..nq {
-                let g_new = rule.one_minus_u[q] * z_e + rule.u[q];
-                p_child[q] = p_parent[q] * g_new;
-                delta[q] = one_minus_ze / g_new;
-            }
-        } else {
-            let num = saved_z * (1.0 - z_e);
-            for q in 0..nq {
-                let g_prev = rule.one_minus_u[q] * saved_z + rule.u[q];
-                let g_new = rule.one_minus_u[q] * z_new + rule.u[q];
-                p_child[q] = p_parent[q] * (g_new / g_prev);
-                delta[q] = num / (g_new * g_prev);
-            }
+        let base = (internal_id * 2 + dir) * (2 * nq);
+        let p_mult = &tables.hot_quad[base..base + nq];
+        for q in 0..nq {
+            p_child[q] = p_parent[q] * p_mult[q];
         }
-        feat_z[lf] = z_new;
         feat_o[lf] = true;
-        EdgeAction::VisitWithDelta
+        EdgeAction::VisitWithDelta {
+            delta_kind: if dir == 0 {
+                DELTA_HOT_LEFT
+            } else {
+                DELTA_HOT_RIGHT
+            },
+        }
     } else if saved_o {
-        if z_new == 0.0 {
+        let z_zero_bit = if dir == 0 {
+            EDGE_FLAG_LEFT_Z_ZERO
+        } else {
+            EDGE_FLAG_RIGHT_Z_ZERO
+        };
+        if (tables.node_flags[internal_id] & z_zero_bit) != 0 {
             return EdgeAction::Prune;
         }
-        if saved_z == 1.0 {
+        let rep_off = tables.rep_offset[internal_id];
+        let delta_kind = if rep_off == u32::MAX {
             for q in 0..nq {
-                let omu = rule.one_minus_u[q];
-                p_child[q] = p_parent[q] * (omu * z_e);
-                delta[q] = -1.0 / omu;
+                p_child[q] = (p_parent[q] * z_e) * rule.one_minus_u[q];
             }
+            DELTA_COLD_UNREP
         } else {
+            let off = rep_off as usize;
+            let z_new = tables.rep_cold_quad[off] * z_e;
+            let cold_p_scale = &tables.rep_cold_quad[off + 1..off + 1 + nq];
             for q in 0..nq {
-                let omu = rule.one_minus_u[q];
-                let g_prev = omu * saved_z + rule.u[q];
-                let g_new = omu * z_new;
-                p_child[q] = p_parent[q] * (g_new / g_prev);
-                delta[q] = -1.0 / (omu * g_prev);
+                p_child[q] = (p_parent[q] * z_new) * cold_p_scale[q];
             }
-        }
-        feat_z[lf] = z_new;
+            DELTA_COLD_REP
+        };
         feat_o[lf] = false;
-        EdgeAction::VisitWithDelta
+        EdgeAction::VisitWithDelta { delta_kind }
     } else {
-        if z_new == 0.0 {
+        let z_zero_bit = if dir == 0 {
+            EDGE_FLAG_LEFT_Z_ZERO
+        } else {
+            EDGE_FLAG_RIGHT_Z_ZERO
+        };
+        if (tables.node_flags[internal_id] & z_zero_bit) != 0 {
             return EdgeAction::Prune;
         }
         for q in 0..nq {
             p_child[q] = p_parent[q] * z_e;
         }
-        feat_z[lf] = z_new;
         feat_o[lf] = false;
         EdgeAction::VisitNoDelta {
             mutated_state: true,
+        }
+    }
+}
+
+/// Resolves the precomputed delta slice for dynamic quadrature order `nq > 32`.
+#[inline]
+fn delta_slice_dynamic<'a>(
+    rule: &'a DynamicGlRule,
+    tables: &'a LinearEdgeTables,
+    internal_id: usize,
+    delta_kind: u8,
+) -> Option<&'a [f64]> {
+    let nq = rule.u.len();
+    match delta_kind {
+        DELTA_NONE => None,
+        DELTA_HOT_LEFT => {
+            let base = (internal_id * 2) * (2 * nq) + nq;
+            Some(&tables.hot_quad[base..base + nq])
+        }
+        DELTA_HOT_RIGHT => {
+            let base = (internal_id * 2 + 1) * (2 * nq) + nq;
+            Some(&tables.hot_quad[base..base + nq])
+        }
+        DELTA_COLD_UNREP => Some(&rule.neg_inv_one_minus_u),
+        _ => {
+            let off = tables.rep_offset[internal_id] as usize;
+            Some(&tables.rep_cold_quad[off + 1 + nq..off + 1 + 2 * nq])
         }
     }
 }
@@ -796,14 +1276,16 @@ fn eval_tree_linear_dynamic<const LOCAL_OUT: bool, R: RowHandle>(
     phi_out: &mut [f64],
 ) -> Result<()> {
     let nq = rule.u.len();
+    debug_assert_eq!(nq, tree.linear_tables.nq);
     let nodes = &tree.nodes;
     let cat_bitsets = &tree.cat_bitsets;
     let r_left = &tree.r_left;
     let r_right = &tree.r_right;
     let local_feats = &tree.local_feat;
+    let tables = &tree.linear_tables;
     let stride = scratch.stride;
 
-    scratch.p_buf[..nq].fill(1.0);
+    scratch.p_buf[..nq].copy_from_slice(&rule.w);
     scratch.stack[0] = LinearStackFrame::EMPTY;
     let mut stack_len = 1usize;
 
@@ -821,7 +1303,7 @@ fn eval_tree_linear_dynamic<const LOCAL_OUT: bool, R: RowHandle>(
                     let p_slice = &scratch.p_buf[d_off..d_off + nq];
                     let b_slice = &mut scratch.b_buf[d_off..d_off + nq];
                     for q in 0..nq {
-                        b_slice[q] = (rule.w[q] * v) * p_slice[q];
+                        b_slice[q] = p_slice[q] * v;
                     }
                     stack_len -= 1;
                     continue;
@@ -830,45 +1312,46 @@ fn eval_tree_linear_dynamic<const LOCAL_OUT: bool, R: RowHandle>(
                 let val = row.feature_f64(node.feature as usize);
                 let go_left = eval_node_goes_left_finite(node, cat_bitsets, val)?;
 
+                let internal_id = tables.internal_id[node_idx] as usize;
                 let lf = local_feats[node_idx];
-                let saved_z = scratch.feat_z[lf as usize];
                 let saved_o = scratch.feat_o[lf as usize];
 
                 let c_off = (depth + 1) * stride;
                 let (p_head, p_tail) = scratch.p_buf.split_at_mut(c_off);
                 let p_parent = &p_head[d_off..d_off + nq];
                 let p_child = &mut p_tail[..nq];
-                let delta = &mut scratch.delta_buf[d_off..d_off + nq];
 
                 let action = prepare_edge_dynamic(
                     rule,
+                    tables,
                     cond,
+                    internal_id,
+                    0,
                     lf,
                     r_left[node_idx],
                     go_left,
-                    saved_z,
                     saved_o,
                     p_parent,
                     p_child,
-                    delta,
-                    scratch.feat_z,
                     scratch.feat_o,
                 );
 
-                let (left_pruned, has_delta, mutated) = match action {
-                    EdgeAction::Prune => (true, false, false),
-                    EdgeAction::VisitNoDelta { mutated_state } => (false, false, mutated_state),
-                    EdgeAction::VisitWithDelta => (false, true, true),
+                let (left_pruned, delta_kind, mutated) = match action {
+                    EdgeAction::Prune => (true, DELTA_NONE, false),
+                    EdgeAction::VisitNoDelta { mutated_state } => {
+                        (false, DELTA_NONE, mutated_state)
+                    }
+                    EdgeAction::VisitWithDelta { delta_kind } => (false, delta_kind, true),
                 };
 
                 let frame = &mut scratch.stack[depth];
+                frame.internal_id = internal_id as u32;
                 frame.local_feat = lf;
                 frame.global_feat = node.feature;
-                frame.saved_z = saved_z;
                 frame.saved_o = saved_o;
                 frame.go_left = go_left;
                 frame.left_pruned = left_pruned;
-                frame.child_has_delta = has_delta;
+                frame.child_delta_kind = delta_kind;
                 frame.child_mutated_state = mutated;
                 frame.stage = 1;
 
@@ -883,13 +1366,14 @@ fn eval_tree_linear_dynamic<const LOCAL_OUT: bool, R: RowHandle>(
             1 => {
                 let c_off = (depth + 1) * stride;
                 let lf = top.local_feat;
+                let internal_id = top.internal_id as usize;
                 if !top.left_pruned {
                     if top.child_mutated_state {
-                        scratch.feat_z[lf as usize] = top.saved_z;
                         scratch.feat_o[lf as usize] = top.saved_o;
                     }
-                    if top.child_has_delta {
-                        let delta = &scratch.delta_buf[d_off..d_off + nq];
+                    if let Some(delta) =
+                        delta_slice_dynamic(rule, tables, internal_id, top.child_delta_kind)
+                    {
                         let b_child = &scratch.b_buf[c_off..c_off + nq];
                         let out_idx = if LOCAL_OUT {
                             lf as usize
@@ -909,20 +1393,19 @@ fn eval_tree_linear_dynamic<const LOCAL_OUT: bool, R: RowHandle>(
                 let (p_head, p_tail) = scratch.p_buf.split_at_mut(c_off);
                 let p_parent = &p_head[d_off..d_off + nq];
                 let p_child = &mut p_tail[..nq];
-                let delta = &mut scratch.delta_buf[d_off..d_off + nq];
 
                 let action = prepare_edge_dynamic(
                     rule,
+                    tables,
                     cond,
+                    internal_id,
+                    1,
                     lf,
                     r_right[node_idx],
                     !top.go_left,
-                    top.saved_z,
                     top.saved_o,
                     p_parent,
                     p_child,
-                    delta,
-                    scratch.feat_z,
                     scratch.feat_o,
                 );
 
@@ -932,7 +1415,7 @@ fn eval_tree_linear_dynamic<const LOCAL_OUT: bool, R: RowHandle>(
                     }
                     EdgeAction::VisitNoDelta { mutated_state } => {
                         let frame = &mut scratch.stack[depth];
-                        frame.child_has_delta = false;
+                        frame.child_delta_kind = DELTA_NONE;
                         frame.child_mutated_state = mutated_state;
                         frame.stage = 2;
                         scratch.stack[stack_len] = LinearStackFrame {
@@ -941,9 +1424,9 @@ fn eval_tree_linear_dynamic<const LOCAL_OUT: bool, R: RowHandle>(
                         };
                         stack_len += 1;
                     }
-                    EdgeAction::VisitWithDelta => {
+                    EdgeAction::VisitWithDelta { delta_kind } => {
                         let frame = &mut scratch.stack[depth];
-                        frame.child_has_delta = true;
+                        frame.child_delta_kind = delta_kind;
                         frame.child_mutated_state = true;
                         frame.stage = 2;
                         scratch.stack[stack_len] = LinearStackFrame {
@@ -957,12 +1440,13 @@ fn eval_tree_linear_dynamic<const LOCAL_OUT: bool, R: RowHandle>(
             _ => {
                 let c_off = (depth + 1) * stride;
                 let lf = top.local_feat;
+                let internal_id = top.internal_id as usize;
                 if top.child_mutated_state {
-                    scratch.feat_z[lf as usize] = top.saved_z;
                     scratch.feat_o[lf as usize] = top.saved_o;
                 }
-                if top.child_has_delta {
-                    let delta = &scratch.delta_buf[d_off..d_off + nq];
+                if let Some(delta) =
+                    delta_slice_dynamic(rule, tables, internal_id, top.child_delta_kind)
+                {
                     let b_child = &scratch.b_buf[c_off..c_off + nq];
                     let out_idx = if LOCAL_OUT {
                         lf as usize
@@ -997,28 +1481,77 @@ pub(crate) fn eval_tree_linear_dispatch_ref<const LOCAL_OUT: bool, R: RowHandle>
     if tree.max_depth == 0 {
         return Ok(());
     }
-    let result = match quadrature_order_for_depth(tree.max_depth) {
-        1 => eval_tree_linear_const::<1, LOCAL_OUT, R>(tree, row, &GL_1, cond, scratch, phi_out),
-        2 => eval_tree_linear_const::<2, LOCAL_OUT, R>(tree, row, &GL_2, cond, scratch, phi_out),
-        4 => eval_tree_linear_const::<4, LOCAL_OUT, R>(tree, row, &GL_4, cond, scratch, phi_out),
-        8 => eval_tree_linear_const::<8, LOCAL_OUT, R>(tree, row, &GL_8, cond, scratch, phi_out),
-        16 => eval_tree_linear_const::<16, LOCAL_OUT, R>(tree, row, &GL_16, cond, scratch, phi_out),
-        32 => eval_tree_linear_const::<32, LOCAL_OUT, R>(tree, row, &GL_32, cond, scratch, phi_out),
-        _ => {
-            if let Some(rule) = dynamic_rule {
-                eval_tree_linear_dynamic::<LOCAL_OUT, R>(tree, row, rule, cond, scratch, phi_out)
-            } else {
-                let fallback = compute_dynamic_gl_rule(quadrature_order_for_depth(tree.max_depth));
-                eval_tree_linear_dynamic::<LOCAL_OUT, R>(
-                    tree, row, &fallback, cond, scratch, phi_out,
-                )
+    let tree_nq = quadrature_order_for_depth(tree.max_depth);
+    let result = if matches!(cond, FeatureCondition::None) {
+        match tree_nq {
+            1 => eval_tree_linear_const::<1, LOCAL_OUT, false, R>(
+                tree, row, &GL_1, cond, scratch, phi_out,
+            ),
+            2 => eval_tree_linear_const::<2, LOCAL_OUT, false, R>(
+                tree, row, &GL_2, cond, scratch, phi_out,
+            ),
+            4 => eval_tree_linear_const::<4, LOCAL_OUT, false, R>(
+                tree, row, &GL_4, cond, scratch, phi_out,
+            ),
+            8 => eval_tree_linear_const::<8, LOCAL_OUT, false, R>(
+                tree, row, &GL_8, cond, scratch, phi_out,
+            ),
+            16 => eval_tree_linear_const::<16, LOCAL_OUT, false, R>(
+                tree, row, &GL_16, cond, scratch, phi_out,
+            ),
+            32 => eval_tree_linear_const::<32, LOCAL_OUT, false, R>(
+                tree, row, &GL_32, cond, scratch, phi_out,
+            ),
+            _ => {
+                if let Some(rule) = dynamic_rule.filter(|r| r.u.len() == tree_nq) {
+                    eval_tree_linear_dynamic::<LOCAL_OUT, R>(
+                        tree, row, rule, cond, scratch, phi_out,
+                    )
+                } else {
+                    let fallback = compute_dynamic_gl_rule(tree_nq);
+                    eval_tree_linear_dynamic::<LOCAL_OUT, R>(
+                        tree, row, &fallback, cond, scratch, phi_out,
+                    )
+                }
+            }
+        }
+    } else {
+        match tree_nq {
+            1 => eval_tree_linear_const::<1, LOCAL_OUT, true, R>(
+                tree, row, &GL_1, cond, scratch, phi_out,
+            ),
+            2 => eval_tree_linear_const::<2, LOCAL_OUT, true, R>(
+                tree, row, &GL_2, cond, scratch, phi_out,
+            ),
+            4 => eval_tree_linear_const::<4, LOCAL_OUT, true, R>(
+                tree, row, &GL_4, cond, scratch, phi_out,
+            ),
+            8 => eval_tree_linear_const::<8, LOCAL_OUT, true, R>(
+                tree, row, &GL_8, cond, scratch, phi_out,
+            ),
+            16 => eval_tree_linear_const::<16, LOCAL_OUT, true, R>(
+                tree, row, &GL_16, cond, scratch, phi_out,
+            ),
+            32 => eval_tree_linear_const::<32, LOCAL_OUT, true, R>(
+                tree, row, &GL_32, cond, scratch, phi_out,
+            ),
+            _ => {
+                if let Some(rule) = dynamic_rule.filter(|r| r.u.len() == tree_nq) {
+                    eval_tree_linear_dynamic::<LOCAL_OUT, R>(
+                        tree, row, rule, cond, scratch, phi_out,
+                    )
+                } else {
+                    let fallback = compute_dynamic_gl_rule(tree_nq);
+                    eval_tree_linear_dynamic::<LOCAL_OUT, R>(
+                        tree, row, &fallback, cond, scratch, phi_out,
+                    )
+                }
             }
         }
     };
     if result.is_err() {
         // A routing or reduction error can skip ancestors' normal DFS unwind.
         // The next row must start with the empty path even when scratch is reused.
-        scratch.feat_z.fill(1.0);
         scratch.feat_o.fill(true);
     }
     result
@@ -1371,7 +1904,6 @@ mod tests {
                     error,
                     arborsum_core::ArborError::InvalidFloat { .. }
                 ));
-                assert!(lin_scratch.feat_z.iter().all(|&v| v == 1.0));
                 assert!(lin_scratch.feat_o.iter().all(|&v| v));
                 compiled.nodes[3] = leaf;
                 phi_lin.fill(0.0);

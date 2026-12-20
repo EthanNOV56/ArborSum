@@ -180,7 +180,8 @@ impl ShapInteractionLayout {
 /// TreeSHAP algorithm selector.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TreeShapAlgorithm {
-    /// Automatically selects `O(T * L * ceil(D / 2))` Gauss-Legendre [`Self::Linear`] TreeSHAP.
+    /// Automatically selects [`Self::PathDependent`] for trivial ensembles (`max_depth <= 1`)
+    /// and `O(T * L * ceil(D / 2))` Gauss-Legendre [`Self::Linear`] TreeSHAP for `max_depth >= 2`.
     #[default]
     Auto,
     /// Exact `O(T * L * ceil(D / 2))` Gauss-Legendre Quadrature Linear TreeSHAP (`kappa = 1.0`).
@@ -206,7 +207,8 @@ pub enum CoverSource {
 /// Validated configuration for [`crate::TreeShapExplainer`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TreeShapConfig {
-    /// TreeSHAP algorithm (`Auto` -> `Linear`, `Linear`, or `PathDependent`).
+    /// TreeSHAP algorithm (`Auto` -> `PathDependent` for `max_depth <= 1`, `Linear` otherwise;
+    /// or explicit `Linear` / `PathDependent`).
     pub algorithm: TreeShapAlgorithm,
     /// Leaf cover weight source used to reconstruct conserved internal covers bottom-up.
     pub cover_source: CoverSource,
@@ -215,7 +217,7 @@ pub struct TreeShapConfig {
 }
 
 impl TreeShapConfig {
-    /// Creates a default [`TreeShapConfig`] (`Auto` -> `Linear`, `CoverSource::Auto`, auto threads).
+    /// Creates a default [`TreeShapConfig`] (`Auto`, `CoverSource::Auto`, auto threads).
     #[inline]
     pub const fn new() -> Self {
         Self {

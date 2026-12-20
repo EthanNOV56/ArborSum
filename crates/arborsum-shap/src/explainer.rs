@@ -34,13 +34,24 @@ use crate::routing::{
     validate_block_no_inf, validate_single_row_no_inf,
 };
 
-/// Stack-allocated worker slot capacity (zero heap allocations up to this many active threads).
+/// Stack-allocated dynamic tile slot capacity (zero heap allocations for any batch size).
 #[cfg(not(miri))]
-const MAX_STACK_WORKERS: usize = 256;
+const MAX_STACK_TILES: usize = 256;
 
-/// Reduced stack worker slot capacity under Miri.
+/// Reduced stack tile slot capacity under Miri.
 #[cfg(miri)]
-const MAX_STACK_WORKERS: usize = 32;
+const MAX_STACK_TILES: usize = 32;
+
+/// Target upper bound on rows per dynamic work-stealing tile.
+const DYNAMIC_ROW_TILE_MAX: usize = 16;
+
+/// Maximum ensemble depth at which [`TreeShapAlgorithm::Auto`] dispatches to
+/// [`TreeShapAlgorithm::PathDependent`].
+///
+/// With division-free precomputed edge quadrature tables, Gauss-Legendre [`TreeShapAlgorithm::Linear`]
+/// outperforms [`TreeShapAlgorithm::PathDependent`] from depth `2` (`NQ = 1`) onward; only
+/// trivial depth `<= 1` ensembles (stumps / single splits) use `PathDependent` under `Auto`.
+const AUTO_PATH_DEPENDENT_MAX_DEPTH: usize = 1;
 
 /// Minimum `(rows * trees)` work threshold before dispatching across multiple threads.
 #[cfg(not(miri))]
@@ -164,8 +175,8 @@ fn set_slot<'a>(slot: &mut OutChunkSlot<'a>, val: (usize, &'a mut [f64])) {
 }
 
 /// Dispatches `f(row_start, out_chunk, &mut worker_scratch)` in parallel across disjoint
-/// row-aligned chunks of `out` (`out.len() == n_rows * row_stride`) with zero `unsafe` and
-/// zero heap allocations up to [`MAX_STACK_WORKERS`] active threads.
+/// row-aligned dynamic tiles of `out` (`out.len() == n_rows * row_stride`) via an
+/// `AtomicUsize`-backed work-stealing cursor with zero `unsafe` and zero heap allocations.
 fn parallel_rows_with_scratch<S, F>(
     pool: &ThreadPool,
     scratch: &mut PerThreadScratch<S>,
@@ -193,47 +204,32 @@ where
         return Ok(());
     }
 
-    let base_rows = n_rows / active_threads;
-    let rem_rows = n_rows % active_threads;
+    // Pick a small dynamic tile (<= 16 rows) targeting >= 4 tiles per worker so fast cores
+    // claim extra tiles on heterogeneous P+E CPUs without ever exceeding the zero-alloc stack cap.
+    let target_tile = (n_rows / active_threads.saturating_mul(4)).clamp(1, DYNAMIC_ROW_TILE_MAX);
+    let tile_rows = target_tile.max(n_rows.div_ceil(MAX_STACK_TILES));
 
-    if active_threads <= MAX_STACK_WORKERS {
-        let mut slots: [OutChunkSlot<'_>; MAX_STACK_WORKERS] =
-            [const { Mutex::new(None) }; MAX_STACK_WORKERS];
-        let mut rest = out;
-        let mut row_offset = 0usize;
-        for (tid, slot) in slots.iter_mut().take(active_threads).enumerate() {
-            let chunk_rows = base_rows + usize::from(tid < rem_rows);
-            let (head, tail) = rest.split_at_mut(chunk_rows * row_stride);
-            set_slot(slot, (row_offset, head));
-            row_offset += chunk_rows;
-            rest = tail;
-        }
-        scratch.for_each_thread(pool, |tid, ws| {
-            if tid < active_threads
-                && let Some((start_row, chunk)) = take_slot(&slots[tid])
-            {
-                f(start_row, chunk, ws);
-            }
-        })?;
-    } else {
-        let mut slots: Vec<OutChunkSlot<'_>> = Vec::with_capacity(active_threads);
-        let mut rest = out;
-        let mut row_offset = 0usize;
-        for tid in 0..active_threads {
-            let chunk_rows = base_rows + usize::from(tid < rem_rows);
-            let (head, tail) = rest.split_at_mut(chunk_rows * row_stride);
-            slots.push(Mutex::new(Some((row_offset, head))));
-            row_offset += chunk_rows;
-            rest = tail;
-        }
-        scratch.for_each_thread(pool, |tid, ws| {
-            if let Some(slot) = slots.get(tid)
-                && let Some((start_row, chunk)) = take_slot(slot)
-            {
-                f(start_row, chunk, ws);
-            }
-        })?;
+    let mut slots: [OutChunkSlot<'_>; MAX_STACK_TILES] =
+        [const { Mutex::new(None) }; MAX_STACK_TILES];
+    let mut rest = out;
+    let mut row_offset = 0usize;
+    let mut n_tiles = 0usize;
+    while row_offset < n_rows {
+        let chunk_rows = tile_rows.min(n_rows - row_offset);
+        let (head, tail) = rest.split_at_mut(chunk_rows * row_stride);
+        set_slot(&mut slots[n_tiles], (row_offset, head));
+        row_offset += chunk_rows;
+        rest = tail;
+        n_tiles += 1;
     }
+
+    scratch.for_each_dynamic(pool, n_tiles, 1, |_tid, ws, tile_range| {
+        for tile_idx in tile_range {
+            if let Some((start_row, chunk)) = take_slot(&slots[tile_idx]) {
+                f(start_row, chunk, ws);
+            }
+        }
+    })?;
 
     Ok(())
 }
@@ -320,8 +316,9 @@ impl TreeShapExplainer {
         Ok(Self::from_compiled_trees(ensemble, trees, config))
     }
 
-    /// Compiles a [`TreeShapExplainer`] using default [`TreeShapConfig`] (`Auto` -> `Linear`,
-    /// `CoverSource::Auto`, auto-detected thread count).
+    /// Compiles a [`TreeShapExplainer`] using default [`TreeShapConfig`] (`Auto`: `PathDependent`
+    /// for `max_depth <= 1` and `Linear` for `max_depth >= 2`; `CoverSource::Auto`, auto-detected
+    /// thread count).
     pub fn from_ensemble(ensemble: &TreeEnsemble) -> Result<Self> {
         Self::new(ensemble, TreeShapConfig::default())
     }
@@ -478,9 +475,26 @@ impl TreeShapExplainer {
         &self.expected_values
     }
 
+    /// Resolves [`TreeShapAlgorithm::Auto`] to [`TreeShapAlgorithm::PathDependent`] for trivial
+    /// depth `<= 1` ensembles and [`TreeShapAlgorithm::Linear`] for `max_depth >= 2`,
+    /// while preserving explicit caller overrides.
+    #[inline]
+    const fn resolved_algorithm(&self) -> TreeShapAlgorithm {
+        match self.config.algorithm {
+            TreeShapAlgorithm::Auto => {
+                if self.max_depth <= AUTO_PATH_DEPENDENT_MAX_DEPTH {
+                    TreeShapAlgorithm::PathDependent
+                } else {
+                    TreeShapAlgorithm::Linear
+                }
+            }
+            explicit => explicit,
+        }
+    }
+
     /// Pre-allocates a reusable [`ShapWorkspace`] sized for `max_threads` worker threads.
     pub fn allocate_workspace(&self, max_threads: usize) -> Result<ShapWorkspace> {
-        match self.config.algorithm {
+        match self.resolved_algorithm() {
             TreeShapAlgorithm::Auto | TreeShapAlgorithm::Linear => ShapWorkspace::new_linear(
                 max_threads,
                 self.max_depth,
@@ -843,7 +857,7 @@ impl TreeShapExplainer {
                 actual: workspace.max_threads,
             });
         }
-        match self.config.algorithm {
+        match self.resolved_algorithm() {
             TreeShapAlgorithm::Auto | TreeShapAlgorithm::Linear => {
                 if !workspace.supports_linear {
                     return Err(ArborError::InvalidData {
@@ -906,7 +920,7 @@ impl TreeShapExplainer {
             return Ok(());
         }
         let stride = self.n_features + 1;
-        match self.config.algorithm {
+        match self.resolved_algorithm() {
             TreeShapAlgorithm::Auto | TreeShapAlgorithm::Linear => {
                 if self.max_depth <= LINEAR_STACK_MAX_DEPTH
                     && self.max_nq <= LINEAR_STACK_MAX_NQ
@@ -915,16 +929,12 @@ impl TreeShapExplainer {
                     const BUF_LEN: usize = (LINEAR_STACK_MAX_DEPTH + 1) * LINEAR_STACK_MAX_NQ;
                     let mut p_buf = [0.0_f64; BUF_LEN];
                     let mut b_buf = [0.0_f64; BUF_LEN];
-                    let mut delta_buf = [0.0_f64; BUF_LEN];
-                    let mut feat_z = [1.0_f64; LINEAR_STACK_MAX_FEATS];
                     let mut feat_o = [true; LINEAR_STACK_MAX_FEATS];
                     let mut stack = [LinearStackFrame::EMPTY; LINEAR_STACK_MAX_DEPTH + 1];
                     let mut sref = LinearScratchRef {
                         stride: self.max_nq.max(1),
                         p_buf: &mut p_buf,
                         b_buf: &mut b_buf,
-                        delta_buf: &mut delta_buf,
-                        feat_z: &mut feat_z,
                         feat_o: &mut feat_o,
                         stack: &mut stack,
                     };
@@ -1020,7 +1030,7 @@ impl TreeShapExplainer {
             return Ok(());
         }
         let stride = self.n_features + 1;
-        match self.config.algorithm {
+        match self.resolved_algorithm() {
             TreeShapAlgorithm::Auto | TreeShapAlgorithm::Linear => {
                 let Some(lin_scratch) = ws.linear.as_mut() else {
                     return Err(ArborError::InvalidData {
@@ -1904,5 +1914,111 @@ mod tests {
         let out = exp.explain_row_f64(&[0.8, 5.0]).expect("explain");
         assert!((out[0] + out[1] + out[2] - 3.25).abs() < 1e-13);
         assert_eq!(out[1].to_bits(), 0);
+    }
+
+    #[test]
+    fn auto_algorithm_selects_path_dependent_for_shallow_and_linear_for_deep() {
+        fn build_chain_ensemble(depth: usize) -> TreeEnsemble {
+            let mut nodes = Vec::with_capacity(2 * depth + 1);
+            let mut stats = Vec::with_capacity(2 * depth + 1);
+            for d in 0..depth {
+                let idx = (2 * d) as u32;
+                nodes.push(TreeNode::numerical_split(
+                    (d % 3) as u32,
+                    0.5,
+                    idx + 1,
+                    idx + 2,
+                    true,
+                    d as u8,
+                ));
+                stats.push(TreeNodeStat {
+                    sum_hess: (depth - d + 1) as f64,
+                    base_value: 0.0,
+                    split_gain: 0.5,
+                    sample_count: (depth - d + 1) as u32,
+                    parent: if d == 0 { LEAF_NODE_INDEX } else { idx - 2 },
+                });
+                nodes.push(TreeNode::leaf(d as f64, d as u32, (d + 1) as u8));
+                stats.push(TreeNodeStat {
+                    sum_hess: 1.0,
+                    base_value: d as f64,
+                    split_gain: 0.0,
+                    sample_count: 1,
+                    parent: idx,
+                });
+            }
+            nodes.push(TreeNode::leaf(depth as f64, depth as u32, depth as u8));
+            stats.push(TreeNodeStat {
+                sum_hess: 1.0,
+                base_value: depth as f64,
+                split_gain: 0.0,
+                sample_count: 1,
+                parent: (2 * (depth - 1)) as u32,
+            });
+            let tree = FlatTree::try_new(3, &nodes, Some(stats), Vec::new()).expect("chain");
+            TreeEnsemble::try_new(3, vec![0.0], PostTransform::Identity, vec![tree]).expect("ens")
+        }
+
+        // Trivial depth == 1: Auto resolves to PathDependent; explicit Linear override respected.
+        let shallow = build_chain_ensemble(1);
+        let auto_shallow = TreeShapExplainer::from_ensemble(&shallow).expect("auto shallow");
+        let lin_shallow = TreeShapExplainer::new(
+            &shallow,
+            TreeShapConfig::new().with_algorithm(TreeShapAlgorithm::Linear),
+        )
+        .expect("lin shallow");
+        let pd_shallow = TreeShapExplainer::new(
+            &shallow,
+            TreeShapConfig::new().with_algorithm(TreeShapAlgorithm::PathDependent),
+        )
+        .expect("pd shallow");
+        assert_eq!(
+            auto_shallow.resolved_algorithm(),
+            TreeShapAlgorithm::PathDependent
+        );
+        assert_eq!(lin_shallow.resolved_algorithm(), TreeShapAlgorithm::Linear);
+        assert_eq!(
+            pd_shallow.resolved_algorithm(),
+            TreeShapAlgorithm::PathDependent
+        );
+
+        // Depth >= 2 (tested at depth == 2 and depth == 4): Auto resolves to Linear;
+        // explicit PathDependent override respected.
+        for depth in [2usize, 4] {
+            let deep = build_chain_ensemble(depth);
+            let auto_deep = TreeShapExplainer::from_ensemble(&deep).expect("auto deep");
+            let pd_deep = TreeShapExplainer::new(
+                &deep,
+                TreeShapConfig::new().with_algorithm(TreeShapAlgorithm::PathDependent),
+            )
+            .expect("pd deep");
+            assert_eq!(auto_deep.resolved_algorithm(), TreeShapAlgorithm::Linear);
+            assert_eq!(
+                pd_deep.resolved_algorithm(),
+                TreeShapAlgorithm::PathDependent
+            );
+
+            // Exact numerical parity across Auto, Linear, and PathDependent.
+            let x = [0.25, 0.75, 0.1];
+            for (a, b) in auto_deep
+                .explain_row_f64(&x)
+                .expect("a")
+                .iter()
+                .zip(pd_deep.explain_row_f64(&x).expect("b"))
+            {
+                assert!((a - b).abs() < 1e-12);
+            }
+        }
+
+        // Exact numerical parity at depth == 1 across Auto and Linear.
+        let x = [0.25, 0.75, 0.1];
+        for (a, b) in auto_shallow
+            .explain_row_f64(&x)
+            .expect("a")
+            .iter()
+            .zip(lin_shallow.explain_row_f64(&x).expect("b"))
+        {
+            assert!((a - b).abs() < 1e-12);
+        }
     }
 }

@@ -908,15 +908,39 @@ fn m7_t11_validation_and_error_contracts() {
             ..
         })
     ));
+    let lin_exp = TreeShapExplainer::new(
+        &cat_ens,
+        TreeShapConfig::new().with_algorithm(TreeShapAlgorithm::Linear),
+    )
+    .expect("lin");
+    let mut ws4_lin = lin_exp.allocate_workspace(4).expect("ws4 lin");
     let pd_exp = TreeShapExplainer::new(
         &cat_ens,
         TreeShapConfig::new().with_algorithm(TreeShapAlgorithm::PathDependent),
     )
     .expect("pd");
     assert!(matches!(
-        pd_exp.explain_block_with_workspace_into(good_view.into(), &mut good_out, &mut ws4, &pool4),
+        pd_exp.explain_block_with_workspace_into(
+            good_view.into(),
+            &mut good_out,
+            &mut ws4_lin,
+            &pool4
+        ),
         Err(ArborError::InvalidData { .. })
     ));
+    // Auto on depth <= 1 selects PathDependent while respecting explicit Linear override.
+    assert!(matches!(
+        lin_exp.explain_block_with_workspace_into(
+            good_view.into(),
+            &mut good_out,
+            &mut ws4,
+            &pool4
+        ),
+        Err(ArborError::InvalidData { .. })
+    ));
+    pd_exp
+        .explain_block_with_workspace_into(good_view.into(), &mut good_out, &mut ws4, &pool4)
+        .expect("Auto on depth <= 1 allocates PathDependent workspace");
 }
 
 // ---------------------------------------------------------------------------
