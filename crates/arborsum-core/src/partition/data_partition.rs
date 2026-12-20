@@ -40,10 +40,10 @@ const FAST_CHUNK_BLOCKS: usize = 8;
 #[cfg(miri)]
 const FAST_CHUNK_BLOCKS: usize = 1;
 
-/// L2-resident row count threshold (`65,536` rows = `256 KiB` of `u32` indices) below which
+/// L2-resident row count threshold (`16,384` rows = `64 KiB` of `u32` indices) below which
 /// splits run inline with zero 3-barrier thread-pool overhead.
 #[cfg(not(miri))]
-const FAST_SERIAL_THRESHOLD: usize = 65_536;
+const FAST_SERIAL_THRESHOLD: usize = 16_384;
 
 /// Reduced parallel threshold under Miri so `split_parallel_fast` is exercised under Miri.
 #[cfg(miri)]
@@ -3241,5 +3241,52 @@ mod tests {
             + 2 * core::mem::size_of::<CachePadded<ThreadPartitionState>>().max(128)
             + 4 * 2 * 2;
         assert_eq!(exact, expected);
+    }
+
+    #[test]
+    fn fast_serial_threshold_boundary_parallel_deterministic_matches_serial() {
+        let sizes: &[usize] = if cfg!(miri) {
+            &[FAST_SERIAL_THRESHOLD, FAST_SERIAL_THRESHOLD + 1, 128]
+        } else {
+            &[FAST_SERIAL_THRESHOLD, FAST_SERIAL_THRESHOLD + 1, 30_000]
+        };
+        let det = DeterminismConfig {
+            seed: 7,
+            deterministic: true,
+            deterministic_row_block_size: 2048,
+        };
+        let pool1 = ThreadPool::new(1).unwrap();
+        let pool4 = ThreadPool::new(4).unwrap();
+        let dec = SplitDecision {
+            kind: SplitKind::Numerical { threshold: 127 },
+            missing_bin: Some(255),
+            default_left: true,
+        };
+        let backends: Vec<PartitionBackend> = if is_avx2_available() {
+            vec![PartitionBackend::Scalar, PartitionBackend::Avx2]
+        } else {
+            vec![PartitionBackend::Scalar]
+        };
+
+        for &n in sizes {
+            let bins = make_dense_bins(n, 256, 0xD47A_0000 + n as u64);
+            let col = PartitionColumn::DenseU8 {
+                bins: &bins,
+                num_bins: 256,
+            };
+            for &backend in &backends {
+                let mut part = DataPartition::try_new(n, 4).unwrap().with_backend(backend);
+                let mut idx1 = DoubleIndexBuf::try_new(n).unwrap();
+                let mut idx4 = DoubleIndexBuf::try_new(n).unwrap();
+                let (l1, r1) = part
+                    .split(&mut idx1, part.root_range(), col, dec, &det, &pool1)
+                    .unwrap();
+                let (l4, r4) = part
+                    .split(&mut idx4, part.root_range(), col, dec, &det, &pool4)
+                    .unwrap();
+                assert_eq!((l1, r1), (l4, r4));
+                assert_eq!(idx1.active(), idx4.active());
+            }
+        }
     }
 }

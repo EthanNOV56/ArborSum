@@ -73,6 +73,12 @@ const MAX_STACK_CLASSES: usize = 16;
 #[cfg(miri)]
 const MAX_STACK_CLASSES: usize = 8;
 
+/// Minimum row granularity per dynamic multiclass chunk (`AtomicUsize` work stealing).
+#[cfg(not(miri))]
+const MC_DYNAMIC_CHUNK_MIN_ROWS: usize = 2048;
+#[cfg(miri)]
+const MC_DYNAMIC_CHUNK_MIN_ROWS: usize = 16;
+
 /// Minimum row count to dispatch parallel gradient or block-reduction epochs.
 #[cfg(not(miri))]
 const PARALLEL_MIN_ROWS: usize = 4096;
@@ -331,6 +337,57 @@ fn multiclass_class_grad_hess_from_stats(
     (grad, hess)
 }
 
+/// Computes `(argmax_k, sum_non_argmax, z)` while caching `exp_buf[k] = (s_k - max_score).exp()`
+/// for all `k != argmax_k` (`row_scores.len() <= MAX_STACK_CLASSES`), delivering `0`-ULP
+/// bit-identity with [`multiclass_softmax_row_stats`] + [`multiclass_class_grad_hess_from_stats`]
+/// in a single `exp` pass.
+#[inline]
+fn multiclass_softmax_row_stats_cached(
+    row_scores: &[f64],
+    exp_buf: &mut [f64; MAX_STACK_CLASSES],
+) -> (usize, f64, f64) {
+    debug_assert!(row_scores.len() <= MAX_STACK_CLASSES);
+    let mut max_score = f64::NEG_INFINITY;
+    let mut argmax_k = 0usize;
+    for (k, &s) in row_scores.iter().enumerate() {
+        if s > max_score {
+            max_score = s;
+            argmax_k = k;
+        }
+    }
+    let mut sum_non_argmax = 0.0_f64;
+    for (k, &s) in row_scores.iter().enumerate() {
+        if k != argmax_k {
+            let e_k = (s - max_score).exp();
+            exp_buf[k] = e_k;
+            sum_non_argmax += e_k;
+        }
+    }
+    let z = 1.0 + sum_non_argmax;
+    (argmax_k, sum_non_argmax, z)
+}
+
+/// Cancellation-free `(p_k, q_k)` and Böhning-majorized `(grad_k, hess_k)` for one class `k`
+/// using the cached `e_k = (score_k - max_score).exp()` from [`multiclass_softmax_row_stats_cached`].
+#[inline]
+fn multiclass_class_grad_hess_from_cached(
+    e_k: f64,
+    k: usize,
+    true_class: usize,
+    argmax_k: usize,
+    sum_non_argmax: f64,
+    z: f64,
+) -> (f64, f64) {
+    let (p_k, q_k) = if k == argmax_k {
+        (1.0 / z, sum_non_argmax / z)
+    } else {
+        (e_k / z, (z - e_k) / z)
+    };
+    let grad = if k == true_class { -q_k } else { p_k };
+    let hess = (2.0 * p_k * q_k).max(GLM_HESS_FLOOR);
+    (grad, hess)
+}
+
 /// Computes unweighted cancellation-free multiclass softmax gradients and Böhning `2 * p_k * q_k`
 /// diagonal majorizer Hessians for one row into `out_grad` and `out_hess`.
 pub fn multiclass_softmax_row_grad_hess_f64(
@@ -369,19 +426,37 @@ pub fn multiclass_softmax_row_grad_hess_f64(
     }
     validate_finite_slice_f64("scores", row_scores)?;
 
-    let (max_score, argmax_k, sum_non_argmax, z) = multiclass_softmax_row_stats(row_scores);
-    for k in 0..k_total {
-        let (g, h) = multiclass_class_grad_hess_from_stats(
-            row_scores[k],
-            k,
-            true_class,
-            max_score,
-            argmax_k,
-            sum_non_argmax,
-            z,
-        );
-        out_grad[k] = g;
-        out_hess[k] = h;
+    if k_total <= MAX_STACK_CLASSES {
+        let mut exp_buf = [0.0_f64; MAX_STACK_CLASSES];
+        let (argmax_k, sum_non_argmax, z) =
+            multiclass_softmax_row_stats_cached(row_scores, &mut exp_buf);
+        for k in 0..k_total {
+            let (g, h) = multiclass_class_grad_hess_from_cached(
+                exp_buf[k],
+                k,
+                true_class,
+                argmax_k,
+                sum_non_argmax,
+                z,
+            );
+            out_grad[k] = g;
+            out_hess[k] = h;
+        }
+    } else {
+        let (max_score, argmax_k, sum_non_argmax, z) = multiclass_softmax_row_stats(row_scores);
+        for k in 0..k_total {
+            let (g, h) = multiclass_class_grad_hess_from_stats(
+                row_scores[k],
+                k,
+                true_class,
+                max_score,
+                argmax_k,
+                sum_non_argmax,
+                z,
+            );
+            out_grad[k] = g;
+            out_hess[k] = h;
+        }
     }
     Ok(())
 }
@@ -870,17 +945,27 @@ where
 
     let mut wave_start = 0usize;
     while wave_start < num_blocks {
-        let wave_len = (num_blocks - wave_start).min(wave_width);
+        let wave_len = (num_blocks - wave_start).min(MAX_PARALLEL_SLOTS);
+        let next_block = AtomicUsize::new(0);
         let first_err = AtomicUsize::new(usize::MAX);
 
-        pool.broadcast(|tid, _| {
-            if tid < wave_len {
-                let b = wave_start + tid;
+        pool.broadcast(|_tid, _| {
+            loop {
+                let local_b = next_block.fetch_add(1, Ordering::Relaxed);
+                if local_b >= wave_len {
+                    return;
+                }
+                let b = wave_start + local_b;
                 let start = b * block_size;
+                // Blocks are claimed in strictly ascending `start` order; once `start >= first_err`,
+                // no remaining block in this wave can contain an earlier invalid index.
+                if start >= first_err.load(Ordering::Relaxed) {
+                    return;
+                }
                 let end = (start + block_size).min(n);
                 match block_fn(start, end) {
                     Ok(vals) => {
-                        *slots[tid].lock().unwrap_or_else(|e| e.into_inner()) = vals;
+                        *slots[local_b].lock().unwrap_or_else(|e| e.into_inner()) = vals;
                     }
                     Err(bad_idx) => {
                         first_err.fetch_min(bad_idx, Ordering::Relaxed);
@@ -3421,12 +3506,14 @@ fn compute_multiclass_gradients_impl<G: GradSample>(
         1
     } else {
         pool.num_threads()
-            .min(n / PARALLEL_MIN_ROWS)
+            .saturating_mul(4)
+            .min(n / MC_DYNAMIC_CHUNK_MIN_ROWS)
             .clamp(1, MAX_MC_SLOTS)
     };
 
     if parts <= 1 {
         let mut sum_w = 0.0_f64;
+        let mut exp_buf = [0.0_f64; MAX_STACK_CLASSES];
         for row in 0..n {
             let y64 = targets.at_f64(row);
             if !y64.is_finite() || y64 < 0.0 || y64 >= k_f64 || y64.fract() != 0.0 {
@@ -3481,30 +3568,57 @@ fn compute_multiclass_gradients_impl<G: GradSample>(
 
             match kind {
                 MulticlassGradKind::Softmax => {
-                    let (max_score, argmax_k, sum_non_argmax, z) =
-                        multiclass_softmax_row_stats(row_scores);
-                    for (k, &s_k) in row_scores.iter().enumerate() {
-                        let (raw_g, raw_h) = multiclass_class_grad_hess_from_stats(
-                            s_k,
-                            k,
-                            true_class,
-                            max_score,
-                            argmax_k,
-                            sum_non_argmax,
-                            z,
-                        );
-                        let Some(gh) = G::from_f64_checked(raw_g * w64, raw_h * w64) else {
-                            return Err(diagnose_multiclass_error(
-                                ctx,
-                                targets_ctx,
-                                scores,
-                                targets,
-                                weights,
-                                num_classes,
-                                row,
-                            ));
-                        };
-                        out_gh[k * n + row] = gh;
+                    if k_total <= MAX_STACK_CLASSES {
+                        let (argmax_k, sum_non_argmax, z) =
+                            multiclass_softmax_row_stats_cached(row_scores, &mut exp_buf);
+                        for k in 0..k_total {
+                            let (raw_g, raw_h) = multiclass_class_grad_hess_from_cached(
+                                exp_buf[k],
+                                k,
+                                true_class,
+                                argmax_k,
+                                sum_non_argmax,
+                                z,
+                            );
+                            let Some(gh) = G::from_f64_checked(raw_g * w64, raw_h * w64) else {
+                                return Err(diagnose_multiclass_error(
+                                    ctx,
+                                    targets_ctx,
+                                    scores,
+                                    targets,
+                                    weights,
+                                    num_classes,
+                                    row,
+                                ));
+                            };
+                            out_gh[k * n + row] = gh;
+                        }
+                    } else {
+                        let (max_score, argmax_k, sum_non_argmax, z) =
+                            multiclass_softmax_row_stats(row_scores);
+                        for (k, &s_k) in row_scores.iter().enumerate() {
+                            let (raw_g, raw_h) = multiclass_class_grad_hess_from_stats(
+                                s_k,
+                                k,
+                                true_class,
+                                max_score,
+                                argmax_k,
+                                sum_non_argmax,
+                                z,
+                            );
+                            let Some(gh) = G::from_f64_checked(raw_g * w64, raw_h * w64) else {
+                                return Err(diagnose_multiclass_error(
+                                    ctx,
+                                    targets_ctx,
+                                    scores,
+                                    targets,
+                                    weights,
+                                    num_classes,
+                                    row,
+                                ));
+                            };
+                            out_gh[k * n + row] = gh;
+                        }
                     }
                 }
                 MulticlassGradKind::Ova => {
@@ -3552,8 +3666,8 @@ fn compute_multiclass_gradients_impl<G: GradSample>(
             [const { CacheLineAligned::new(Mutex::new(0.0)) }; MAX_MC_SLOTS];
 
         let mut row_start = 0usize;
-        for (tid, slot) in slots.iter().take(parts).enumerate() {
-            let len = base + usize::from(tid < rem);
+        for (chunk_idx, slot) in slots.iter().take(parts).enumerate() {
+            let len = base + usize::from(chunk_idx < rem);
             *slot.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some((row_start, len, [const { None }; MAX_STACK_CLASSES]));
             row_start += len;
@@ -3561,8 +3675,8 @@ fn compute_multiclass_gradients_impl<G: GradSample>(
 
         for (offset_k, class_slice) in batch_out.chunks_exact_mut(n).enumerate() {
             let mut rest = class_slice;
-            for (tid, slot) in slots.iter().take(parts).enumerate() {
-                let len = base + usize::from(tid < rem);
+            for (chunk_idx, slot) in slots.iter().take(parts).enumerate() {
+                let len = base + usize::from(chunk_idx < rem);
                 let (head, tail) = rest.split_at_mut(len);
                 if let Some((_, _, ref mut slices)) =
                     *slot.lock().unwrap_or_else(|e| e.into_inner())
@@ -3573,32 +3687,52 @@ fn compute_multiclass_gradients_impl<G: GradSample>(
             }
         }
 
+        let next_chunk = AtomicUsize::new(0);
         let first_err = AtomicUsize::new(usize::MAX);
-        pool.broadcast(|tid, _| {
-            if tid < parts
-                && let Some((start_row, len, mut slices)) =
-                    slots[tid].lock().unwrap_or_else(|e| e.into_inner()).take()
-            {
+        let use_stack_exp_cache = k_total <= MAX_STACK_CLASSES;
+        pool.broadcast(|_tid, _| {
+            let mut exp_buf = [0.0_f64; MAX_STACK_CLASSES];
+            loop {
+                let chunk_idx = next_chunk.fetch_add(1, Ordering::Relaxed);
+                if chunk_idx >= parts {
+                    return;
+                }
+                let Some((start_row, len, mut slices)) = slots[chunk_idx]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                else {
+                    continue;
+                };
+                // Chunks are ordered strictly ascending by `start_row`, so once
+                // `start_row >= first_err`, no remaining chunk can contain an earlier error.
+                if start_row >= first_err.load(Ordering::Relaxed) {
+                    return;
+                }
                 let mut local_w = 0.0_f64;
+                let mut had_err = false;
                 for local_r in 0..len {
                     let row = start_row + local_r;
                     let y64 = targets.at_f64(row);
                     if !y64.is_finite() || y64 < 0.0 || y64 >= k_f64 || y64.fract() != 0.0 {
                         first_err.fetch_min(row, Ordering::Relaxed);
-                        return;
+                        had_err = true;
+                        break;
                     }
                     let true_class = y64 as usize;
                     let row_scores = &scores[row * k_total..(row + 1) * k_total];
                     if row_scores.iter().any(|&s| !s.is_finite()) {
                         first_err.fetch_min(row, Ordering::Relaxed);
-                        return;
+                        had_err = true;
+                        break;
                     }
                     let w64 = match weights {
                         Some(ws) => {
                             let w = ws.at_f64(row);
                             if !w.is_finite() || w < 0.0 {
                                 first_err.fetch_min(row, Ordering::Relaxed);
-                                return;
+                                had_err = true;
+                                break;
                             }
                             if w == 0.0 {
                                 for s_opt in slices.iter_mut().take(batch_k) {
@@ -3616,25 +3750,60 @@ fn compute_multiclass_gradients_impl<G: GradSample>(
 
                     match kind {
                         MulticlassGradKind::Softmax => {
-                            let (max_score, argmax_k, sum_non_argmax, z) =
-                                multiclass_softmax_row_stats(row_scores);
-                            for (offset_k, s_opt) in slices.iter_mut().take(batch_k).enumerate() {
-                                let k = k_base + offset_k;
-                                let (raw_g, raw_h) = multiclass_class_grad_hess_from_stats(
-                                    row_scores[k],
-                                    k,
-                                    true_class,
-                                    max_score,
-                                    argmax_k,
-                                    sum_non_argmax,
-                                    z,
-                                );
-                                let Some(gh) = G::from_f64_checked(raw_g * w64, raw_h * w64) else {
-                                    first_err.fetch_min(row, Ordering::Relaxed);
-                                    return;
-                                };
-                                if let Some(dst) = s_opt.as_deref_mut() {
-                                    dst[local_r] = gh;
+                            if use_stack_exp_cache {
+                                let (argmax_k, sum_non_argmax, z) =
+                                    multiclass_softmax_row_stats_cached(row_scores, &mut exp_buf);
+                                for (offset_k, s_opt) in slices.iter_mut().take(batch_k).enumerate()
+                                {
+                                    let k = k_base + offset_k;
+                                    let (raw_g, raw_h) = multiclass_class_grad_hess_from_cached(
+                                        exp_buf[k],
+                                        k,
+                                        true_class,
+                                        argmax_k,
+                                        sum_non_argmax,
+                                        z,
+                                    );
+                                    let Some(gh) = G::from_f64_checked(raw_g * w64, raw_h * w64)
+                                    else {
+                                        first_err.fetch_min(row, Ordering::Relaxed);
+                                        had_err = true;
+                                        break;
+                                    };
+                                    if let Some(dst) = s_opt.as_deref_mut() {
+                                        dst[local_r] = gh;
+                                    }
+                                }
+                                if had_err {
+                                    break;
+                                }
+                            } else {
+                                let (max_score, argmax_k, sum_non_argmax, z) =
+                                    multiclass_softmax_row_stats(row_scores);
+                                for (offset_k, s_opt) in slices.iter_mut().take(batch_k).enumerate()
+                                {
+                                    let k = k_base + offset_k;
+                                    let (raw_g, raw_h) = multiclass_class_grad_hess_from_stats(
+                                        row_scores[k],
+                                        k,
+                                        true_class,
+                                        max_score,
+                                        argmax_k,
+                                        sum_non_argmax,
+                                        z,
+                                    );
+                                    let Some(gh) = G::from_f64_checked(raw_g * w64, raw_h * w64)
+                                    else {
+                                        first_err.fetch_min(row, Ordering::Relaxed);
+                                        had_err = true;
+                                        break;
+                                    };
+                                    if let Some(dst) = s_opt.as_deref_mut() {
+                                        dst[local_r] = gh;
+                                    }
+                                }
+                                if had_err {
+                                    break;
                                 }
                             }
                         }
@@ -3645,16 +3814,25 @@ fn compute_multiclass_gradients_impl<G: GradSample>(
                                 let (raw_g, raw_h) = binary_logloss_grad_hess_f64(z, row_scores[k]);
                                 let Some(gh) = G::from_f64_checked(raw_g * w64, raw_h * w64) else {
                                     first_err.fetch_min(row, Ordering::Relaxed);
-                                    return;
+                                    had_err = true;
+                                    break;
                                 };
                                 if let Some(dst) = s_opt.as_deref_mut() {
                                     dst[local_r] = gh;
                                 }
                             }
+                            if had_err {
+                                break;
+                            }
                         }
                     }
                 }
-                *weight_sums[tid].lock().unwrap_or_else(|e| e.into_inner()) = local_w;
+                if had_err {
+                    return;
+                }
+                *weight_sums[chunk_idx]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = local_w;
             }
         });
 
@@ -8379,5 +8557,236 @@ mod tests {
             ),
             "expected MulticlassOva::targets from eval_multiclass_ova_loss, got {err_loss:?}"
         );
+    }
+
+    #[test]
+    fn softmax_exp_cache_dynamic_chunks_and_wave_reduce_3_bit_exact() {
+        let pool1 = ThreadPool::new(1).unwrap();
+        let pool4 = ThreadPool::new(4).unwrap();
+        let n = if cfg!(miri) { 64 } else { 10_000 };
+        let k_cases: &[usize] = if cfg!(miri) {
+            &[3, 4, MAX_STACK_CLASSES, MAX_STACK_CLASSES + 1]
+        } else {
+            &[3, 4, 8, MAX_STACK_CLASSES, MAX_STACK_CLASSES + 3]
+        };
+
+        for &k in k_cases {
+            let mut rng = Xoshiro256PlusPlus::from_seed(0x50F7_0000 + k as u64);
+            let mut scores = Vec::with_capacity(n * k);
+            let mut targets = Vec::with_capacity(n);
+            let mut weights = Vec::with_capacity(n);
+            for r in 0..n {
+                for c in 0..k {
+                    let s = if r == 0 && c == 0 {
+                        500.0
+                    } else if r == 0 && c == 1 {
+                        -500.0
+                    } else if r == 1 {
+                        // Exact max tie across multiple classes
+                        12.5
+                    } else {
+                        (rng.next_f64() - 0.5) * 20.0
+                    };
+                    scores.push(s);
+                }
+                targets.push((r % k) as f32);
+                weights.push(if r % 19 == 0 {
+                    0.0_f32
+                } else {
+                    0.25 + (r % 5) as f32
+                });
+            }
+
+            let mut gh1 = vec![GradHess::default(); n * k];
+            let mut gh4 = vec![GradHess::default(); n * k];
+            compute_multiclass_softmax_gradients(
+                &scores,
+                &targets,
+                Some(&weights),
+                k as u32,
+                &mut gh1,
+                &pool1,
+            )
+            .unwrap();
+            compute_multiclass_softmax_gradients(
+                &scores,
+                &targets,
+                Some(&weights),
+                k as u32,
+                &mut gh4,
+                &pool4,
+            )
+            .unwrap();
+
+            // 1T == 4T 0-ULP bit identity across all classes and rows.
+            // (Under Miri, libm `exp()` injects small per-call ULP noise.)
+            for (i, (a, b)) in gh1.iter().zip(gh4.iter()).enumerate() {
+                #[cfg(not(miri))]
+                {
+                    assert_eq!(a.grad.to_bits(), b.grad.to_bits(), "K={k} idx={i} grad");
+                    assert_eq!(a.hess.to_bits(), b.hess.to_bits(), "K={k} idx={i} hess");
+                }
+                #[cfg(miri)]
+                {
+                    assert!(
+                        (a.grad - b.grad).abs() <= 1e-6 * a.grad.abs().max(1.0),
+                        "Miri K={k} idx={i} grad: {} vs {}",
+                        a.grad,
+                        b.grad
+                    );
+                    assert!(
+                        (a.hess - b.hess).abs() <= 1e-6 * a.hess.abs().max(1.0),
+                        "Miri K={k} idx={i} hess: {} vs {}",
+                        a.hess,
+                        b.hess
+                    );
+                }
+            }
+
+            // 0-ULP parity against uncached `multiclass_softmax_row_stats` + per-class oracle.
+            let check_rows = if cfg!(miri) { n.min(8) } else { n.min(64) };
+            for r in 0..check_rows {
+                let row_scores = &scores[r * k..(r + 1) * k];
+                let true_c = targets[r] as usize;
+                let w64 = f64::from(weights[r]);
+                let (max_s, argmax_k, sum_na, z) = multiclass_softmax_row_stats(row_scores);
+                let mut row_g = vec![0.0_f64; k];
+                let mut row_h = vec![0.0_f64; k];
+                multiclass_softmax_row_grad_hess_f64(row_scores, true_c, &mut row_g, &mut row_h)
+                    .unwrap();
+                for c in 0..k {
+                    let (ref_g, ref_h) = multiclass_class_grad_hess_from_stats(
+                        row_scores[c],
+                        c,
+                        true_c,
+                        max_s,
+                        argmax_k,
+                        sum_na,
+                        z,
+                    );
+                    let expected = if w64 == 0.0 {
+                        GradHess::default()
+                    } else {
+                        GradHess::from_f64_checked(ref_g * w64, ref_h * w64).unwrap()
+                    };
+                    let got = gh4[c * n + r];
+                    #[cfg(not(miri))]
+                    {
+                        assert_eq!(
+                            row_g[c].to_bits(),
+                            ref_g.to_bits(),
+                            "row_grad K={k} r={r} c={c}"
+                        );
+                        assert_eq!(
+                            row_h[c].to_bits(),
+                            ref_h.to_bits(),
+                            "row_hess K={k} r={r} c={c}"
+                        );
+                        assert_eq!(got.grad.to_bits(), expected.grad.to_bits());
+                        assert_eq!(got.hess.to_bits(), expected.hess.to_bits());
+                    }
+                    #[cfg(miri)]
+                    {
+                        assert!(
+                            row_g[c].to_bits().abs_diff(ref_g.to_bits()) <= 64
+                                || (row_g[c] - ref_g).abs() <= 1e-12 * ref_g.abs().max(1.0),
+                            "Miri row_grad K={k} r={r} c={c}: {} vs {}",
+                            row_g[c],
+                            ref_g
+                        );
+                        assert!(
+                            row_h[c].to_bits().abs_diff(ref_h.to_bits()) <= 64
+                                || (row_h[c] - ref_h).abs() <= 1e-12 * ref_h.abs().max(1.0),
+                            "Miri row_hess K={k} r={r} c={c}: {} vs {}",
+                            row_h[c],
+                            ref_h
+                        );
+                        assert!(
+                            (got.grad - expected.grad).abs() <= 1e-6 * expected.grad.abs().max(1.0)
+                        );
+                        assert!(
+                            (got.hess - expected.hess).abs() <= 1e-6 * expected.hess.abs().max(1.0)
+                        );
+                    }
+                }
+            }
+
+            // Deterministic earliest-index error across multiple dynamic multiclass chunks.
+            let mut bad_scores = scores.clone();
+            bad_scores[(n - 2) * k] = f64::NAN;
+            bad_scores[3 * k + 1] = f64::INFINITY;
+            let err4 = compute_multiclass_softmax_gradients(
+                &bad_scores,
+                &targets,
+                Some(&weights),
+                k as u32,
+                &mut gh4,
+                &pool4,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err4,
+                    ArborError::InvalidFloat {
+                        context: "scores",
+                        index,
+                        ..
+                    } if index == 3 * k + 1
+                ),
+                "expected earliest bad score index {}, got {err4:?}",
+                3 * k + 1
+            );
+        }
+
+        // Verify 1-epoch (`num_blocks <= MAX_PARALLEL_SLOTS`) AND multi-wave (`num_blocks > MAX_PARALLEL_SLOTS`)
+        // `wave_reduce_3` 0-ULP `1T == 4T` bit identity and earliest-index error determinism.
+        let wave_cases: &[(usize, usize)] = if cfg!(miri) {
+            &[(128, 8), (520, 8)] // 16 blocks (1 epoch) and 65 blocks (2 waves)
+        } else {
+            &[(30_000, 2048), (150_000, 2048)] // 15 blocks (1 epoch) and 74 blocks (2 waves)
+        };
+        for &(wn, bsz) in wave_cases {
+            let block_fn =
+                |start: usize, end: usize| -> core::result::Result<(f64, f64, f64), usize> {
+                    let mut a = 0.0_f64;
+                    let mut b = 0.0_f64;
+                    let mut c = 0.0_f64;
+                    for i in start..end {
+                        let x = (i as f64 + 1.0) * 1e-3;
+                        a += x * x;
+                        b += (x + 0.1).recip();
+                        c += if i % 2 == 0 { x } else { -0.5 * x };
+                    }
+                    Ok((a, b, c))
+                };
+            let build_err = |idx: usize| ArborError::InvalidFloat {
+                context: "wave_reduce_3_test",
+                index: idx,
+                value: f64::NAN,
+            };
+            let r1 = wave_reduce_3(wn, bsz, &pool1, block_fn, build_err).unwrap();
+            let r4 = wave_reduce_3(wn, bsz, &pool4, block_fn, build_err).unwrap();
+            assert_eq!(r1.0.to_bits(), r4.0.to_bits(), "wave_reduce_3 n={wn} v0");
+            assert_eq!(r1.1.to_bits(), r4.1.to_bits(), "wave_reduce_3 n={wn} v1");
+            assert_eq!(r1.2.to_bits(), r4.2.to_bits(), "wave_reduce_3 n={wn} v2");
+
+            // Earliest-index error when errors exist in multiple blocks.
+            let bad_a = bsz + 3;
+            let bad_b = wn - 1;
+            let err_fn =
+                |start: usize, end: usize| -> core::result::Result<(f64, f64, f64), usize> {
+                    for i in start..end {
+                        if i == bad_a || i == bad_b {
+                            return Err(i);
+                        }
+                    }
+                    Ok((1.0, 2.0, 3.0))
+                };
+            let e4 = wave_reduce_3(wn, bsz, &pool4, err_fn, build_err).unwrap_err();
+            assert!(
+                matches!(e4, ArborError::InvalidFloat { index, .. } if index == bad_a),
+                "expected earliest error {bad_a}, got {e4:?}"
+            );
+        }
     }
 }

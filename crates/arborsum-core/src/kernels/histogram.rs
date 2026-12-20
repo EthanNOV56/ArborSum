@@ -6543,6 +6543,252 @@ pub fn subtract_histograms_in_place(
     }
 }
 
+/// Winning split candidate returned by [`scan_unconstrained_numerical_split`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UnconstrainedSplitWinner {
+    /// Winning split gain `(gl^2 / (hl + reg_lambda) + gr^2 / (hr + reg_lambda) - parent_gain)`.
+    pub gain: f64,
+    /// Winning threshold bin index `t` (`left = 0..=t`, `right = (t + 1)..k_fin`).
+    pub threshold_bin: u16,
+    /// Total sample count in the left child (`sum_{b <= t} counts[b]`).
+    pub left_count: u32,
+    /// Accumulated `(sum_grad, sum_hess)` in the left child.
+    pub left_sum: HistBin,
+    /// Guarded `(sum_grad, sum_hess)` in the right child.
+    pub right_sum: HistBin,
+}
+
+/// Returns `true` iff a child `(sum_grad, sum_hess)` is finite, strictly positive-Hessian,
+/// and meets `min_child_weight` (evaluating to `false` if any operand is `NaN`).
+#[inline]
+pub(crate) fn child_sum_valid(sum_grad: f64, sum_hess: f64, min_child_weight: f64) -> bool {
+    sum_grad.is_finite() && sum_hess.is_finite() && sum_hess > 0.0 && sum_hess >= min_child_weight
+}
+
+/// Conservative early-skip predicate before calling [`right_sum_exact_suffix`] when
+/// `check_bin_cancellation` triggered on `diff = parent_sum - left_sum`.
+///
+/// Shared verbatim between the scalar oracle and the AVX2 split scanner so both paths are
+/// unconditionally `0`-ULP bit-identical even on arbitrary synthetic inputs.
+#[inline]
+pub(crate) fn should_skip_right_sum_exact_fallback(
+    parent_sum: HistBin,
+    hl: f64,
+    hr: f64,
+    k_fin: usize,
+    min_child_weight: f64,
+) -> bool {
+    min_child_weight > 0.0
+        && parent_sum.sum_hess >= 0.0
+        && hl >= 0.0
+        && hr.is_finite()
+        && k_fin <= 1024
+        && hr + (k_fin as f64 + 16.0) * 4.0 * f64::EPSILON * parent_sum.sum_hess.max(hl)
+            < min_child_weight
+}
+
+/// Exact right-child histogram suffix sum over non-empty bins `right_start..k_fin`.
+#[cold]
+#[inline(never)]
+pub(crate) fn right_sum_exact_suffix(
+    hist: &[HistBin],
+    counts: &[u32],
+    right_start: usize,
+    k_fin: usize,
+) -> HistBin {
+    let mut exact = HistBin::zero();
+    for b in right_start..k_fin {
+        if counts[b] > 0 {
+            exact.add_assign(hist[b]);
+        }
+    }
+    exact
+}
+
+/// Authoritative 100% safe scalar oracle for [`scan_unconstrained_numerical_split`].
+#[allow(clippy::too_many_arguments)]
+fn scan_unconstrained_numerical_split_scalar(
+    hist: &[HistBin],
+    counts: &[u32],
+    k_fin: usize,
+    parent_sum: HistBin,
+    parent_count: u32,
+    parent_gain: f64,
+    gain_threshold: f64,
+    min_child_samples: u32,
+    min_child_weight: f64,
+    reg_lambda: f64,
+) -> Option<UnconstrainedSplitWinner> {
+    let eff_min_samples = min_child_samples.max(1);
+    if parent_count
+        .checked_sub(eff_min_samples)
+        .is_none_or(|rem| rem < eff_min_samples)
+    {
+        return None;
+    }
+    let max_left_cnt = parent_count - eff_min_samples;
+    let scan_len = k_fin - 1;
+
+    let mut best_gain = gain_threshold;
+    let mut best_tb = 0u16;
+    let mut best_lcnt = 0u32;
+    let mut best_lsum = HistBin::zero();
+    let mut best_rsum = HistBin::zero();
+    let mut has_best = false;
+
+    let mut fin_l_sum = HistBin::zero();
+    let mut fin_l_cnt = 0u32;
+
+    for t in 0..scan_len {
+        let c = counts[t];
+        if c == 0 {
+            continue;
+        }
+        fin_l_sum.add_assign(hist[t]);
+        fin_l_cnt = fin_l_cnt.saturating_add(c);
+
+        if fin_l_cnt < eff_min_samples {
+            continue;
+        }
+        if fin_l_cnt > max_left_cnt {
+            break;
+        }
+
+        let gl = fin_l_sum.sum_grad;
+        let hl = fin_l_sum.sum_hess;
+        if !child_sum_valid(gl, hl, min_child_weight) {
+            continue;
+        }
+
+        let diff = HistBin::subtract(parent_sum, fin_l_sum);
+        let right_sum = if !check_bin_cancellation(parent_sum, fin_l_sum, diff) {
+            diff
+        } else if should_skip_right_sum_exact_fallback(
+            parent_sum,
+            hl,
+            diff.sum_hess,
+            k_fin,
+            min_child_weight,
+        ) {
+            continue;
+        } else {
+            right_sum_exact_suffix(hist, counts, t + 1, k_fin)
+        };
+
+        let gr = right_sum.sum_grad;
+        let hr = right_sum.sum_hess;
+        if !child_sum_valid(gr, hr, min_child_weight) {
+            continue;
+        }
+
+        let dl = hl + reg_lambda;
+        let dr = hr + reg_lambda;
+        let g = (gl * gl) / dl + (gr * gr) / dr - parent_gain;
+        if g > best_gain
+            && g.is_finite()
+            && ((dl >= 1.0 && dr >= 1.0) || ((-gl / dl).is_finite() && (-gr / dr).is_finite()))
+        {
+            best_gain = g;
+            best_tb = t as u16;
+            best_lcnt = fin_l_cnt;
+            best_lsum = fin_l_sum;
+            best_rsum = right_sum;
+            has_best = true;
+        }
+    }
+
+    if !has_best {
+        return None;
+    }
+    Some(UnconstrainedSplitWinner {
+        gain: best_gain,
+        threshold_bin: best_tb,
+        left_count: best_lcnt,
+        left_sum: best_lsum,
+        right_sum: best_rsum,
+    })
+}
+
+/// Scans an unconstrained numerical feature histogram `0..k_fin` (zero missing values,
+/// `reg_alpha == 0.0`, no monotone/step/path-smoothing constraints) and returns the best
+/// candidate split strictly beating `gain_threshold` under exact left-to-right
+/// `(gain DESC, threshold_bin ASC)` tie-breaking.
+///
+/// Guarantees `0`-ULP IEEE-754 bit identity between [`KernelBackend::Scalar`] and
+/// [`KernelBackend::Avx2`], zero heap allocations, and cancellation-guarded right-child sums.
+#[allow(clippy::too_many_arguments)]
+pub fn scan_unconstrained_numerical_split(
+    hist: &[HistBin],
+    counts: &[u32],
+    k_fin: usize,
+    parent_sum: HistBin,
+    parent_count: u32,
+    parent_gain: f64,
+    gain_threshold: f64,
+    min_child_samples: u32,
+    min_child_weight: f64,
+    reg_lambda: f64,
+    backend: KernelBackend,
+) -> Result<Option<UnconstrainedSplitWinner>> {
+    const CTX: &str = "scan_unconstrained_numerical_split";
+    let resolved = backend.resolve()?;
+    if hist.len() < k_fin {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: k_fin,
+            actual: hist.len(),
+        });
+    }
+    if counts.len() < k_fin {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: k_fin,
+            actual: counts.len(),
+        });
+    }
+    if k_fin <= 1 || k_fin > usize::from(u16::MAX) + 1 {
+        return Ok(None);
+    }
+
+    let winner = match resolved {
+        KernelBackend::Scalar | KernelBackend::Auto => scan_unconstrained_numerical_split_scalar(
+            hist,
+            counts,
+            k_fin,
+            parent_sum,
+            parent_count,
+            parent_gain,
+            gain_threshold,
+            min_child_samples,
+            min_child_weight,
+            reg_lambda,
+        ),
+        KernelBackend::Avx2 => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                crate::kernels::simd_x86::scan_unconstrained_numerical_split_avx2(
+                    hist,
+                    counts,
+                    k_fin,
+                    parent_sum,
+                    parent_count,
+                    parent_gain,
+                    gain_threshold,
+                    min_child_samples,
+                    min_child_weight,
+                    reg_lambda,
+                )
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                unreachable!("KernelBackend::resolve rejects Avx2 on non-x86_64 targets")
+            }
+        }
+    };
+
+    Ok(winner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9764,6 +10010,615 @@ mod tests {
             .unwrap();
             assert_eq!(ref_ic, mb_ic);
             assert_hist_bit_exact(&ref_ih, &mb_ih, "f64 det multi-block indexed");
+        }
+    }
+
+    fn assert_winner_bit_exact(
+        a: Option<UnconstrainedSplitWinner>,
+        b: Option<UnconstrainedSplitWinner>,
+        ctx: &str,
+    ) {
+        match (a, b) {
+            (None, None) => {}
+            (Some(wa), Some(wb)) => {
+                assert_eq!(wa.threshold_bin, wb.threshold_bin, "{ctx}: threshold_bin");
+                assert_eq!(wa.left_count, wb.left_count, "{ctx}: left_count");
+                assert_eq!(
+                    wa.gain.to_bits(),
+                    wb.gain.to_bits(),
+                    "{ctx}: gain ({} vs {})",
+                    wa.gain,
+                    wb.gain
+                );
+                assert_eq!(
+                    wa.left_sum.sum_grad.to_bits(),
+                    wb.left_sum.sum_grad.to_bits(),
+                    "{ctx}: left_sum.sum_grad"
+                );
+                assert_eq!(
+                    wa.left_sum.sum_hess.to_bits(),
+                    wb.left_sum.sum_hess.to_bits(),
+                    "{ctx}: left_sum.sum_hess"
+                );
+                assert_eq!(
+                    wa.right_sum.sum_grad.to_bits(),
+                    wb.right_sum.sum_grad.to_bits(),
+                    "{ctx}: right_sum.sum_grad"
+                );
+                assert_eq!(
+                    wa.right_sum.sum_hess.to_bits(),
+                    wb.right_sum.sum_hess.to_bits(),
+                    "{ctx}: right_sum.sum_hess"
+                );
+            }
+            (lhs, rhs) => panic!("{ctx}: winner mismatch: lhs={lhs:?}, rhs={rhs:?}"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_split_scan_backends(
+        hist: &[HistBin],
+        counts: &[u32],
+        k_fin: usize,
+        parent_sum: HistBin,
+        parent_count: u32,
+        parent_gain: f64,
+        gain_threshold: f64,
+        min_child_samples: u32,
+        min_child_weight: f64,
+        reg_lambda: f64,
+        ctx: &str,
+    ) -> Option<UnconstrainedSplitWinner> {
+        let scalar = scan_unconstrained_numerical_split(
+            hist,
+            counts,
+            k_fin,
+            parent_sum,
+            parent_count,
+            parent_gain,
+            gain_threshold,
+            min_child_samples,
+            min_child_weight,
+            reg_lambda,
+            KernelBackend::Scalar,
+        )
+        .unwrap();
+        let auto = scan_unconstrained_numerical_split(
+            hist,
+            counts,
+            k_fin,
+            parent_sum,
+            parent_count,
+            parent_gain,
+            gain_threshold,
+            min_child_samples,
+            min_child_weight,
+            reg_lambda,
+            KernelBackend::Auto,
+        )
+        .unwrap();
+        assert_winner_bit_exact(scalar, auto, &format!("{ctx} (Auto vs Scalar)"));
+        if is_avx2_available() {
+            let avx2 = scan_unconstrained_numerical_split(
+                hist,
+                counts,
+                k_fin,
+                parent_sum,
+                parent_count,
+                parent_gain,
+                gain_threshold,
+                min_child_samples,
+                min_child_weight,
+                reg_lambda,
+                KernelBackend::Avx2,
+            )
+            .unwrap();
+            assert_winner_bit_exact(scalar, avx2, &format!("{ctx} (Avx2 vs Scalar)"));
+        }
+        scalar
+    }
+
+    /// Independent naive unpruned reference calling `right_sum_exact_suffix` directly on every
+    /// cancellation without the early `min_child_weight` prune.
+    #[allow(clippy::too_many_arguments)]
+    fn naive_unpruned_split_reference(
+        hist: &[HistBin],
+        counts: &[u32],
+        k_fin: usize,
+        parent_sum: HistBin,
+        parent_count: u32,
+        parent_gain: f64,
+        gain_threshold: f64,
+        min_child_samples: u32,
+        min_child_weight: f64,
+        reg_lambda: f64,
+    ) -> Option<UnconstrainedSplitWinner> {
+        if k_fin <= 1 {
+            return None;
+        }
+        let eff_min_samples = min_child_samples.max(1);
+        let mut best: Option<UnconstrainedSplitWinner> = None;
+        let mut best_gain = gain_threshold;
+        let mut lsum = HistBin::zero();
+        let mut lcnt = 0u32;
+        for t in 0..k_fin - 1 {
+            let c = counts[t];
+            if c == 0 {
+                continue;
+            }
+            lsum.add_assign(hist[t]);
+            lcnt = lcnt.saturating_add(c);
+            if lcnt < eff_min_samples {
+                continue;
+            }
+            let Some(rcnt) = parent_count.checked_sub(lcnt) else {
+                break;
+            };
+            if rcnt < eff_min_samples {
+                break;
+            }
+            let diff = HistBin::subtract(parent_sum, lsum);
+            let rsum = if !check_bin_cancellation(parent_sum, lsum, diff) {
+                diff
+            } else {
+                right_sum_exact_suffix(hist, counts, t + 1, k_fin)
+            };
+            if !child_sum_valid(lsum.sum_grad, lsum.sum_hess, min_child_weight)
+                || !child_sum_valid(rsum.sum_grad, rsum.sum_hess, min_child_weight)
+            {
+                continue;
+            }
+            let dl = lsum.sum_hess + reg_lambda;
+            let dr = rsum.sum_hess + reg_lambda;
+            let g = (lsum.sum_grad * lsum.sum_grad) / dl + (rsum.sum_grad * rsum.sum_grad) / dr
+                - parent_gain;
+            if g > best_gain
+                && g.is_finite()
+                && ((dl >= 1.0 && dr >= 1.0)
+                    || ((-lsum.sum_grad / dl).is_finite() && (-rsum.sum_grad / dr).is_finite()))
+            {
+                best_gain = g;
+                best = Some(UnconstrainedSplitWinner {
+                    gain: g,
+                    threshold_bin: t as u16,
+                    left_count: lcnt,
+                    left_sum: lsum,
+                    right_sum: rsum,
+                });
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn scan_unconstrained_numerical_split_validation_and_edge_cases() {
+        // Shape mismatches rejected.
+        let h = [HistBin::zero(); 3];
+        let c = [1u32; 3];
+        assert!(matches!(
+            scan_unconstrained_numerical_split(
+                &h[..2],
+                &c,
+                3,
+                HistBin::zero(),
+                3,
+                0.0,
+                0.0,
+                1,
+                0.0,
+                1.0,
+                KernelBackend::Auto
+            ),
+            Err(ArborError::ShapeMismatch {
+                context: "scan_unconstrained_numerical_split",
+                expected: 3,
+                actual: 2
+            })
+        ));
+        assert!(matches!(
+            scan_unconstrained_numerical_split(
+                &h,
+                &c[..1],
+                3,
+                HistBin::zero(),
+                3,
+                0.0,
+                0.0,
+                1,
+                0.0,
+                1.0,
+                KernelBackend::Auto
+            ),
+            Err(ArborError::ShapeMismatch {
+                context: "scan_unconstrained_numerical_split",
+                expected: 3,
+                actual: 1
+            })
+        ));
+
+        // k_fin <= 1 returns Ok(None).
+        assert_eq!(
+            check_split_scan_backends(
+                &h,
+                &c,
+                0,
+                HistBin::zero(),
+                0,
+                0.0,
+                0.0,
+                1,
+                0.0,
+                1.0,
+                "k_fin=0"
+            ),
+            None
+        );
+        assert_eq!(
+            check_split_scan_backends(
+                &h,
+                &c,
+                1,
+                HistBin::zero(),
+                1,
+                0.0,
+                0.0,
+                1,
+                0.0,
+                1.0,
+                "k_fin=1"
+            ),
+            None
+        );
+
+        // Exact boundary min_child_samples (including 0 -> 1, exact half, > half, u32::MAX).
+        let hist4 = [
+            HistBin {
+                sum_grad: -4.0,
+                sum_hess: 2.0,
+            },
+            HistBin {
+                sum_grad: -2.0,
+                sum_hess: 2.0,
+            },
+            HistBin {
+                sum_grad: 2.0,
+                sum_hess: 2.0,
+            },
+            HistBin {
+                sum_grad: 4.0,
+                sum_hess: 2.0,
+            },
+        ];
+        let cnt4 = [2u32, 3, 3, 2];
+        let psum4 = HistBin {
+            sum_grad: 0.0,
+            sum_hess: 8.0,
+        };
+        for mcs in [0u32, 1, 2, 5, 6, 10, u32::MAX] {
+            let w = check_split_scan_backends(
+                &hist4,
+                &cnt4,
+                4,
+                psum4,
+                10,
+                0.0,
+                0.0,
+                mcs,
+                0.0,
+                1.0,
+                &format!("min_child_samples={mcs}"),
+            );
+            let r = naive_unpruned_split_reference(
+                &hist4, &cnt4, 4, psum4, 10, 0.0, 0.0, mcs, 0.0, 1.0,
+            );
+            assert_winner_bit_exact(w, r, &format!("naive min_child_samples={mcs}"));
+            if mcs == 5 {
+                assert_eq!(w.unwrap().threshold_bin, 1);
+                assert_eq!(w.unwrap().left_count, 5);
+            } else if mcs >= 6 {
+                assert_eq!(w, None);
+            }
+        }
+
+        // Exact tie-breaking: identical gain at bins 0, 1, 2, 3, 4 (within quad and across quad)
+        // AND empty `c == 0` bins interspersed.
+        let tie_hist = [
+            HistBin {
+                sum_grad: 1.0,
+                sum_hess: 1.0,
+            },
+            HistBin {
+                sum_grad: 0.0,
+                sum_hess: 0.0,
+            },
+            HistBin {
+                sum_grad: 0.0,
+                sum_hess: 0.0,
+            },
+            HistBin {
+                sum_grad: 0.0,
+                sum_hess: 0.0,
+            },
+            HistBin {
+                sum_grad: 0.0,
+                sum_hess: 0.0,
+            },
+            HistBin {
+                sum_grad: -1.0,
+                sum_hess: 1.0,
+            },
+        ];
+        let tie_cnt = [1u32, 0, 1, 1, 0, 1];
+        let tie_psum = HistBin {
+            sum_grad: 0.0,
+            sum_hess: 2.0,
+        };
+        let tie_w = check_split_scan_backends(
+            &tie_hist,
+            &tie_cnt,
+            6,
+            tie_psum,
+            4,
+            0.0,
+            0.0,
+            1,
+            0.0,
+            1.0,
+            "c==0 and equal-gain tie",
+        )
+        .unwrap();
+        // Bin 0, bin 2, and bin 3 all yield identical (gl=1, hl=1, gr=-1, hr=1); earliest bin 0 MUST win.
+        assert_eq!(tie_w.threshold_bin, 0);
+        assert_eq!(tie_w.left_count, 1);
+
+        // 1e12 outlier cancellation: both exact fallback (hr >= mcw) and early prune (hr < mcw).
+        let mut cancel_hist = vec![HistBin::zero(); 16];
+        let mut cancel_cnt = vec![0u32; 16];
+        cancel_hist[0] = HistBin {
+            sum_grad: 1e12,
+            sum_hess: 1e12,
+        };
+        cancel_cnt[0] = 10;
+        cancel_hist[1] = HistBin {
+            sum_grad: -1e12,
+            sum_hess: 1.0,
+        };
+        cancel_cnt[1] = 10;
+        for b in 2..16 {
+            cancel_hist[b] = HistBin {
+                sum_grad: if b < 10 { 2.0 } else { -2.0 },
+                sum_hess: if b < 14 { 0.5 } else { 1e-9 },
+            };
+            cancel_cnt[b] = 2;
+        }
+        let mut cancel_psum = HistBin::zero();
+        let mut cancel_pcnt = 0u32;
+        for b in 0..16 {
+            cancel_psum.add_assign(cancel_hist[b]);
+            cancel_pcnt += cancel_cnt[b];
+        }
+        for &mcw in &[0.0_f64, 1e-12, 1e-3, 1.0, 5.0] {
+            for &lambda in &[0.0_f64, 1.0] {
+                let pg =
+                    (cancel_psum.sum_grad * cancel_psum.sum_grad) / (cancel_psum.sum_hess + lambda);
+                let w = check_split_scan_backends(
+                    &cancel_hist,
+                    &cancel_cnt,
+                    16,
+                    cancel_psum,
+                    cancel_pcnt,
+                    pg,
+                    0.0,
+                    1,
+                    mcw,
+                    lambda,
+                    &format!("1e12 cancellation mcw={mcw} lambda={lambda}"),
+                );
+                let r = naive_unpruned_split_reference(
+                    &cancel_hist,
+                    &cancel_cnt,
+                    16,
+                    cancel_psum,
+                    cancel_pcnt,
+                    pg,
+                    0.0,
+                    1,
+                    mcw,
+                    lambda,
+                );
+                assert_winner_bit_exact(
+                    w,
+                    r,
+                    &format!("1e12 cancellation naive mcw={mcw} lambda={lambda}"),
+                );
+            }
+        }
+
+        // Subnormal dl / dr with reg_lambda == 0.0:
+        // Case A: finite gain AND finite (-gl/dl), (-gr/dr) -> accepted.
+        // Case B: finite gain (1e300) BUT non-finite (-gl/dl = -inf) -> rejected!
+        let sub_a_hist = [
+            HistBin {
+                sum_grad: 1e-160,
+                sum_hess: 1e-320,
+            },
+            HistBin {
+                sum_grad: -1.0,
+                sum_hess: 1.0,
+            },
+        ];
+        let sub_b_hist = [
+            HistBin {
+                sum_grad: 1e-10,
+                sum_hess: 1e-320,
+            },
+            HistBin {
+                sum_grad: -1.0,
+                sum_hess: 1.0,
+            },
+        ];
+        let sub_cnt = [1u32, 1];
+        let sub_a_psum = HistBin {
+            sum_grad: 1e-160 - 1.0,
+            sum_hess: 1.0 + 1e-320,
+        };
+        let sub_b_psum = HistBin {
+            sum_grad: 1e-10 - 1.0,
+            sum_hess: 1.0 + 1e-320,
+        };
+        let wa = check_split_scan_backends(
+            &sub_a_hist,
+            &sub_cnt,
+            2,
+            sub_a_psum,
+            2,
+            0.0,
+            0.0,
+            1,
+            0.0,
+            0.0,
+            "subnormal finite leaf weight",
+        );
+        assert!(wa.is_some());
+        let wb = check_split_scan_backends(
+            &sub_b_hist,
+            &sub_cnt,
+            2,
+            sub_b_psum,
+            2,
+            0.0,
+            0.0,
+            1,
+            0.0,
+            0.0,
+            "subnormal infinite leaf weight",
+        );
+        assert_eq!(wb, None);
+
+        // Adversarial NaN / ±inf / ±0.0 / negative & degenerate synthetic bins.
+        let weird_vals = [
+            0.0_f64,
+            -0.0,
+            1.0,
+            -1.0,
+            f64::MIN_POSITIVE,
+            1e-320,
+            1e150,
+            1e300,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        let mut adv_hist = Vec::with_capacity(weird_vals.len());
+        let mut adv_cnt = Vec::with_capacity(weird_vals.len());
+        for (i, &v) in weird_vals.iter().enumerate() {
+            adv_hist.push(HistBin {
+                sum_grad: v,
+                sum_hess: weird_vals[(i * 3 + 2) % weird_vals.len()],
+            });
+            adv_cnt.push(if i % 4 == 1 { 0 } else { 2 });
+        }
+        for &pg in &[0.0, -0.0, 1.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            for &gt in &[0.0, -0.0, -10.0, 1e-12, f64::NEG_INFINITY, f64::NAN] {
+                for &mcw in &[0.0, 1.0, f64::INFINITY, f64::NAN] {
+                    for &lam in &[0.0, 1.0, f64::NAN] {
+                        let psum = HistBin {
+                            sum_grad: pg,
+                            sum_hess: if pg.is_finite() { 5.0 } else { pg },
+                        };
+                        let _ = check_split_scan_backends(
+                            &adv_hist,
+                            &adv_cnt,
+                            adv_hist.len(),
+                            psum,
+                            20,
+                            pg,
+                            gt,
+                            1,
+                            mcw,
+                            lam,
+                            "adversarial float/synthetic",
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scan_unconstrained_numerical_split_zero_ulp_sweep_k_fin_0_to_300() {
+        let mut rng = Xoshiro256PlusPlus::from_seed(0xC0DE_5EED_0300);
+        let k_list: Vec<usize> = if cfg!(miri) {
+            let mut ks: Vec<usize> = (0..=18).collect();
+            ks.extend_from_slice(&[31, 32, 33, 64, 129, 255, 256, 300]);
+            ks
+        } else {
+            (0..=300).collect()
+        };
+
+        for k_fin in k_list {
+            let mut hist = vec![HistBin::zero(); k_fin];
+            let mut counts = vec![0u32; k_fin];
+            let mut psum = HistBin::zero();
+            let mut pcnt = 0u32;
+
+            for b in 0..k_fin {
+                // Mix dense runs, sparse gaps (`c == 0`), small right-tail hessians, and occasional outliers.
+                let empty = (k_fin % 3 == 0 && b % 5 == 2) || (k_fin % 7 == 0 && b % 2 == 1);
+                if empty {
+                    continue;
+                }
+                let c = (rng.next_usize_below(6) + 1) as u32;
+                let g = (rng.next_f64() - 0.5) * 20.0;
+                let h = if b + 4 >= k_fin && k_fin % 4 == 1 {
+                    1e-7 * (rng.next_f64() + 0.1)
+                } else {
+                    rng.next_f64() * 3.0 + 1e-4
+                };
+                hist[b] = HistBin {
+                    sum_grad: g,
+                    sum_hess: h,
+                };
+                counts[b] = c;
+                psum.add_assign(hist[b]);
+                pcnt += c;
+            }
+
+            let reg_lambda = if k_fin % 5 == 0 { 0.0 } else { 1.0 };
+            let min_child_weight = if k_fin % 2 == 0 { 0.0 } else { 1e-3 };
+            let min_child_samples = (k_fin as u32 % 4) + 1;
+            let parent_gain = if psum.sum_hess + reg_lambda > 0.0 {
+                (psum.sum_grad * psum.sum_grad) / (psum.sum_hess + reg_lambda)
+            } else {
+                0.0
+            };
+
+            let w = check_split_scan_backends(
+                &hist,
+                &counts,
+                k_fin,
+                psum,
+                pcnt,
+                parent_gain,
+                0.0,
+                min_child_samples,
+                min_child_weight,
+                reg_lambda,
+                &format!("sweep k_fin={k_fin}"),
+            );
+            let r = naive_unpruned_split_reference(
+                &hist,
+                &counts,
+                k_fin,
+                psum,
+                pcnt,
+                parent_gain,
+                0.0,
+                min_child_samples,
+                min_child_weight,
+                reg_lambda,
+            );
+            assert_winner_bit_exact(w, r, &format!("sweep naive k_fin={k_fin}"));
         }
     }
 }

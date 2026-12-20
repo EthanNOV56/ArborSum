@@ -303,9 +303,10 @@ pub fn transpose_row_to_col_widening<T: FloatElement>(
 
 pub use histogram::{
     DENSE_U16_MAX_4BUF_BINS, FeatureHistSlotMeta, KernelBackend, LeafHistLayout, SubtractionStatus,
-    build_column_histogram_contiguous, build_column_histogram_contiguous_f64,
-    build_column_histogram_det_block_contiguous, build_column_histogram_det_block_contiguous_f64,
-    build_column_histogram_det_block_indexed, build_column_histogram_det_block_indexed_f64,
+    UnconstrainedSplitWinner, build_column_histogram_contiguous,
+    build_column_histogram_contiguous_f64, build_column_histogram_det_block_contiguous,
+    build_column_histogram_det_block_contiguous_f64, build_column_histogram_det_block_indexed,
+    build_column_histogram_det_block_indexed_f64,
     build_column_histogram_det_multi_block_contiguous,
     build_column_histogram_det_multi_block_contiguous_f64,
     build_column_histogram_det_multi_block_indexed,
@@ -319,8 +320,8 @@ pub use histogram::{
     build_histogram_dense_u16_indexed_f64, build_histogram_sparse_contiguous,
     build_histogram_sparse_contiguous_f64, build_histogram_sparse_indexed,
     build_histogram_sparse_indexed_f64, gather_ordered_grads, gather_ordered_grads_f64,
-    merge_histograms, reconstruct_most_freq_bin_from_hist, subtract_histograms,
-    subtract_histograms_in_place,
+    merge_histograms, reconstruct_most_freq_bin_from_hist, scan_unconstrained_numerical_split,
+    subtract_histograms, subtract_histograms_in_place,
 };
 pub use objective::{
     BINARY_INIT_PROB_EPS, BINARY_LOGLOSS_HESS_FLOOR, GLM_HESS_FLOOR, LAMBDARANK_MAX_RELEVANCE,

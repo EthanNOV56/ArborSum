@@ -9,17 +9,18 @@
 #![deny(unsafe_code)]
 
 use core::arch::x86_64::{
-    __m128d, __m128i, __m256d, __m256i, _CMP_LE_OQ, _CMP_LT_OQ, _mm_add_pd, _mm_and_si128,
-    _mm_castsi128_ps, _mm_cmpeq_epi8, _mm_cvtps_pd, _mm_load_pd, _mm_loadl_epi64, _mm_loadu_si128,
-    _mm_max_epu8, _mm_min_epu8, _mm_movemask_epi8, _mm_set1_epi8, _mm_srli_epi16, _mm_store_pd,
-    _mm_storeu_si128, _mm_unpackhi_epi8, _mm_unpackhi_epi32, _mm_unpacklo_epi8, _mm_unpacklo_epi32,
-    _mm256_add_epi32, _mm256_add_pd, _mm256_and_pd, _mm256_andnot_pd, _mm256_castsi256_pd,
-    _mm256_castsi256_si128, _mm256_cmp_pd, _mm256_cmpeq_epi32, _mm256_cmpgt_epi32,
-    _mm256_cvtepi32_epi64, _mm256_extracti128_si256, _mm256_loadu_pd, _mm256_loadu_si256,
+    __m128d, __m128i, __m256d, __m256i, _CMP_GE_OQ, _CMP_GT_OQ, _CMP_LE_OQ, _CMP_LT_OQ, _mm_add_pd,
+    _mm_and_si128, _mm_castsi128_ps, _mm_cmpeq_epi8, _mm_cvtps_pd, _mm_load_pd, _mm_loadl_epi64,
+    _mm_loadu_si128, _mm_max_epu8, _mm_min_epu8, _mm_movemask_epi8, _mm_set1_epi8, _mm_setzero_pd,
+    _mm_srli_epi16, _mm_store_pd, _mm_storeu_si128, _mm_unpackhi_epi8, _mm_unpackhi_epi32,
+    _mm_unpacklo_epi8, _mm_unpacklo_epi32, _mm256_add_epi32, _mm256_add_pd, _mm256_and_pd,
+    _mm256_andnot_pd, _mm256_castpd128_pd256, _mm256_castsi256_pd, _mm256_castsi256_si128,
+    _mm256_cmp_pd, _mm256_cmpeq_epi32, _mm256_cmpgt_epi32, _mm256_cvtepi32_epi64, _mm256_div_pd,
+    _mm256_extracti128_si256, _mm256_insertf128_pd, _mm256_loadu_pd, _mm256_loadu_si256,
     _mm256_max_pd, _mm256_movemask_epi8, _mm256_movemask_pd, _mm256_mul_pd, _mm256_or_pd,
     _mm256_or_si256, _mm256_set_epi64x, _mm256_set1_epi32, _mm256_set1_pd, _mm256_setzero_pd,
     _mm256_setzero_si256, _mm256_storeu_pd, _mm256_storeu_si256, _mm256_sub_epi32, _mm256_sub_pd,
-    _mm256_testz_si256, _mm256_xor_si256,
+    _mm256_testz_si256, _mm256_unpackhi_pd, _mm256_unpacklo_pd, _mm256_xor_si256,
 };
 #[cfg(not(miri))]
 use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
@@ -28,9 +29,10 @@ use core::ops::Range;
 use crate::dataset::efb::INACTIVE_BUNDLE_BIN_SLOT;
 use crate::error::{ArborError, Result};
 use crate::kernels::histogram::{
-    CANCELLATION_RATIO_LIMIT, DENSE_U16_MAX_4BUF_BINS, SubtractionStatus, check_bin_cancellation,
-    count_overflow_error, count_underflow_error, invalid_bin_error, oob_row_error,
-    unpack_u4_nibble,
+    CANCELLATION_MG_SQ_LIMIT, CANCELLATION_R2_SAFE, CANCELLATION_RATIO_LIMIT,
+    DENSE_U16_MAX_4BUF_BINS, SubtractionStatus, UnconstrainedSplitWinner, check_bin_cancellation,
+    child_sum_valid, count_overflow_error, count_underflow_error, invalid_bin_error, oob_row_error,
+    right_sum_exact_suffix, should_skip_right_sum_exact_fallback, unpack_u4_nibble,
 };
 use crate::parallel::CacheLineAligned;
 use crate::types::{GradHess, HistBin};
@@ -76,6 +78,28 @@ fn store_hist_pair(pair: &mut [HistBin; 2], v: __m256d) {
     let ptr = core::ptr::from_mut(pair).cast::<f64>();
     // SAFETY: `pair` is a live exclusive mutable reference to `[HistBin; 2]` (4 contiguous
     // writable `f64` values = 32 bytes with full 32B provenance); `_mm256_storeu_pd` imposes no 32B alignment.
+    unsafe { _mm256_storeu_pd(ptr, v) };
+}
+
+/// Loads 4 contiguous `f64` lanes (32 bytes) into a 256-bit `__m256d` register with full 32B provenance.
+#[inline]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_code)]
+fn load_f64x4(chunk: &[f64; 4]) -> __m256d {
+    let ptr = core::ptr::from_ref(chunk).cast::<f64>();
+    // SAFETY: `chunk` is a live shared reference to `[f64; 4]` (4 contiguous initialized `f64`
+    // values = 32 bytes with full 32B provenance); `_mm256_loadu_pd` imposes no 32B alignment requirement.
+    unsafe { _mm256_loadu_pd(ptr) }
+}
+
+/// Stores a 256-bit `__m256d` register into 4 contiguous `f64` lanes (32 bytes) with full 32B provenance.
+#[inline]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_code)]
+fn store_f64x4(chunk: &mut [f64; 4], v: __m256d) {
+    let ptr = core::ptr::from_mut(chunk).cast::<f64>();
+    // SAFETY: `chunk` is a live exclusive mutable reference to `[f64; 4]` (4 contiguous writable
+    // `f64` values = 32 bytes with full 32B provenance); `_mm256_storeu_pd` imposes no 32B alignment requirement.
     unsafe { _mm256_storeu_pd(ptr, v) };
 }
 
@@ -3006,6 +3030,365 @@ pub(crate) fn build_bundle_hist_dense_u16_indexed_avx2(
             lut,
             group_bins,
             group_counts,
+        )
+    }
+}
+
+/// Single-entry `#[target_feature(enable = "avx2")]` full-feature unconstrained numerical split
+/// scanner using 4-wide `_mm256_div_pd` with zero per-batch `vzeroupper` transitions and exact
+/// `0`-ULP IEEE-754 bit identity against the safe scalar oracle.
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+fn scan_unconstrained_numerical_split_avx2_inner(
+    hist: &[HistBin],
+    counts: &[u32],
+    k_fin: usize,
+    parent_sum: HistBin,
+    parent_count: u32,
+    parent_gain: f64,
+    gain_threshold: f64,
+    min_child_samples: u32,
+    min_child_weight: f64,
+    reg_lambda: f64,
+) -> Option<UnconstrainedSplitWinner> {
+    let eff_min_samples = min_child_samples.max(1);
+    if parent_count
+        .checked_sub(eff_min_samples)
+        .is_none_or(|rem| rem < eff_min_samples)
+    {
+        return None;
+    }
+    let max_left_cnt = parent_count - eff_min_samples;
+    let scan_len = k_fin - 1;
+
+    let mut fin_l_vec = _mm_setzero_pd();
+    let mut fin_l_cnt = 0u32;
+    let mut t = 0usize;
+
+    // Prefix fast-forward: advance over empty bins and bins staying below `eff_min_samples`,
+    // stopping before the first non-empty bin reaching `eff_min_samples`.
+    while t < scan_len {
+        let c = counts[t];
+        if c == 0 {
+            t += 1;
+            continue;
+        }
+        let next_cnt = fin_l_cnt.saturating_add(c);
+        if next_cnt >= eff_min_samples {
+            break;
+        }
+        fin_l_vec = _mm_add_pd(fin_l_vec, load_hist_bin(&hist[t]));
+        fin_l_cnt = next_cnt;
+        t += 1;
+    }
+
+    if t >= scan_len {
+        return None;
+    }
+
+    let v_abs_mask = _mm256_set1_pd(f64::from_bits(0x7FFF_FFFF_FFFF_FFFF));
+    let v_inf = _mm256_set1_pd(f64::INFINITY);
+    let v_zero = _mm256_setzero_pd();
+    let v_pg = _mm256_set1_pd(parent_sum.sum_grad);
+    let v_ph = _mm256_set1_pd(parent_sum.sum_hess);
+    let v_abs_pg = _mm256_set1_pd(parent_sum.sum_grad.abs());
+    let v_r = _mm256_set1_pd(CANCELLATION_RATIO_LIMIT);
+    let v_mg_sq_limit = _mm256_set1_pd(CANCELLATION_MG_SQ_LIMIT);
+    let v_min_pos = _mm256_set1_pd(f64::MIN_POSITIVE);
+    let v_r2_safe = _mm256_set1_pd(CANCELLATION_R2_SAFE);
+    let v_min_weight = _mm256_set1_pd(min_child_weight);
+    let v_lambda = _mm256_set1_pd(reg_lambda);
+    let v_parent_gain = _mm256_set1_pd(parent_gain);
+
+    let mut best_gain = gain_threshold;
+    let mut v_best_gain = _mm256_set1_pd(best_gain);
+    let mut best_tb = 0u16;
+    let mut best_lcnt = 0u32;
+    let mut best_lsum = HistBin::zero();
+    let mut best_rsum = HistBin::zero();
+    let mut has_best = false;
+
+    while t < scan_len {
+        // Hybrid 4-candidate quad feeder: dense branchless quad on upper leaves; sparse/tail
+        // packer on deep or sparse leaves so zero divide lanes are wasted on empty bins.
+        let (len, l0, l1, l2, l3, tb4, lcnt4) = if t + 4 <= scan_len
+            && counts[t] != 0
+            && counts[t + 1] != 0
+            && counts[t + 2] != 0
+            && counts[t + 3] != 0
+            && fin_l_cnt
+                .saturating_add(counts[t])
+                .saturating_add(counts[t + 1])
+                .saturating_add(counts[t + 2])
+                .saturating_add(counts[t + 3])
+                <= max_left_cnt
+        {
+            let cnt0 = fin_l_cnt.saturating_add(counts[t]);
+            let cnt1 = cnt0.saturating_add(counts[t + 1]);
+            let cnt2 = cnt1.saturating_add(counts[t + 2]);
+            let cnt3 = cnt2.saturating_add(counts[t + 3]);
+            let v0 = _mm_add_pd(fin_l_vec, load_hist_bin(&hist[t]));
+            let v1 = _mm_add_pd(v0, load_hist_bin(&hist[t + 1]));
+            let v2 = _mm_add_pd(v1, load_hist_bin(&hist[t + 2]));
+            let v3 = _mm_add_pd(v2, load_hist_bin(&hist[t + 3]));
+            fin_l_vec = v3;
+            fin_l_cnt = cnt3;
+            let tbs = [t as u16, (t + 1) as u16, (t + 2) as u16, (t + 3) as u16];
+            t += 4;
+            (4usize, v0, v1, v2, v3, tbs, [cnt0, cnt1, cnt2, cnt3])
+        } else {
+            let mut l_vecs = [_mm_setzero_pd(); 4];
+            let mut tbs = [0u16; 4];
+            let mut cnts = [0u32; 4];
+            let mut packed = 0usize;
+            while packed < 4 && t < scan_len {
+                let c = counts[t];
+                if c == 0 {
+                    t += 1;
+                    continue;
+                }
+                let next_cnt = fin_l_cnt.saturating_add(c);
+                if next_cnt > max_left_cnt {
+                    t = scan_len;
+                    break;
+                }
+                fin_l_vec = _mm_add_pd(fin_l_vec, load_hist_bin(&hist[t]));
+                fin_l_cnt = next_cnt;
+                l_vecs[packed] = fin_l_vec;
+                tbs[packed] = t as u16;
+                cnts[packed] = fin_l_cnt;
+                packed += 1;
+                t += 1;
+            }
+            if packed == 0 {
+                break;
+            }
+            for j in packed..4 {
+                l_vecs[j] = l_vecs[0];
+            }
+            (
+                packed, l_vecs[0], l_vecs[1], l_vecs[2], l_vecs[3], tbs, cnts,
+            )
+        };
+
+        let active_mask_bits = (1i32 << len) - 1;
+
+        // Register transpose from 4 `[g, h]` XMM pairs to 4-wide SoA `gl4`, `hl4`.
+        let l02 = _mm256_insertf128_pd::<1>(_mm256_castpd128_pd256(l0), l2);
+        let l13 = _mm256_insertf128_pd::<1>(_mm256_castpd128_pd256(l1), l3);
+        let gl4 = _mm256_unpacklo_pd(l02, l13);
+        let hl4 = _mm256_unpackhi_pd(l02, l13);
+
+        // 4-wide guarded `right_sum = parent_sum - left_sum`.
+        let mut gr4 = _mm256_sub_pd(v_pg, gl4);
+        let mut hr4 = _mm256_sub_pd(v_ph, hl4);
+
+        let abs_gl4 = _mm256_and_pd(gl4, v_abs_mask);
+        let abs_gr4 = _mm256_and_pd(gr4, v_abs_mask);
+        let gr_fin = _mm256_cmp_pd::<_CMP_LT_OQ>(abs_gr4, v_inf);
+        let hr_fin = _mm256_cmp_pd::<_CMP_LT_OQ>(_mm256_and_pd(hr4, v_abs_mask), v_inf);
+        let hr_nonneg = _mm256_cmp_pd::<_CMP_LE_OQ>(v_zero, hr4);
+        let hess_ok = _mm256_cmp_pd::<_CMP_LE_OQ>(v_ph, _mm256_mul_pd(v_r, hr4));
+        let mg4 = _mm256_max_pd(v_abs_pg, abs_gl4);
+        let lin_ok = _mm256_cmp_pd::<_CMP_LE_OQ>(mg4, _mm256_mul_pd(v_r, abs_gr4));
+        let sq_ok = _mm256_and_pd(
+            _mm256_and_pd(
+                _mm256_cmp_pd::<_CMP_LE_OQ>(mg4, v_mg_sq_limit),
+                _mm256_cmp_pd::<_CMP_GE_OQ>(hr4, v_min_pos),
+            ),
+            _mm256_cmp_pd::<_CMP_LE_OQ>(_mm256_mul_pd(mg4, mg4), _mm256_mul_pd(v_r2_safe, hr4)),
+        );
+        let grad_ok = _mm256_or_pd(lin_ok, sq_ok);
+        let fast_no_cancel = _mm256_and_pd(
+            _mm256_and_pd(
+                _mm256_and_pd(gr_fin, hr_fin),
+                _mm256_and_pd(hr_nonneg, hess_ok),
+            ),
+            grad_ok,
+        );
+        let fast_ok_bits = _mm256_movemask_pd(fast_no_cancel);
+
+        if (fast_ok_bits & active_mask_bits) != active_mask_bits {
+            let mut gl_arr = [0.0_f64; 4];
+            let mut hl_arr = [0.0_f64; 4];
+            let mut gr_arr = [0.0_f64; 4];
+            let mut hr_arr = [0.0_f64; 4];
+            store_f64x4(&mut gl_arr, gl4);
+            store_f64x4(&mut hl_arr, hl4);
+            store_f64x4(&mut gr_arr, gr4);
+            store_f64x4(&mut hr_arr, hr4);
+
+            let mut patched = false;
+            for j in 0..len {
+                if (fast_ok_bits & (1 << j)) != 0 {
+                    continue;
+                }
+                let gl = gl_arr[j];
+                let hl = hl_arr[j];
+                if !child_sum_valid(gl, hl, min_child_weight) {
+                    hr_arr[j] = -1.0;
+                    patched = true;
+                    continue;
+                }
+                let left_bin = HistBin {
+                    sum_grad: gl,
+                    sum_hess: hl,
+                };
+                let diff = HistBin {
+                    sum_grad: gr_arr[j],
+                    sum_hess: hr_arr[j],
+                };
+                if check_bin_cancellation(parent_sum, left_bin, diff) {
+                    if should_skip_right_sum_exact_fallback(
+                        parent_sum,
+                        hl,
+                        diff.sum_hess,
+                        k_fin,
+                        min_child_weight,
+                    ) {
+                        hr_arr[j] = -1.0;
+                        patched = true;
+                    } else {
+                        let exact =
+                            right_sum_exact_suffix(hist, counts, usize::from(tb4[j]) + 1, k_fin);
+                        gr_arr[j] = exact.sum_grad;
+                        hr_arr[j] = exact.sum_hess;
+                        patched = true;
+                    }
+                }
+            }
+            if patched {
+                gr4 = load_f64x4(&gr_arr);
+                hr4 = load_f64x4(&hr_arr);
+            }
+        }
+
+        // 4-wide validity mask and exact IEEE-754 `_mm256_div_pd` gain evaluation (zero FMA).
+        let gl_fin = _mm256_cmp_pd::<_CMP_LT_OQ>(abs_gl4, v_inf);
+        let hl_fin = _mm256_cmp_pd::<_CMP_LT_OQ>(_mm256_and_pd(hl4, v_abs_mask), v_inf);
+        let gr_fin_post = _mm256_cmp_pd::<_CMP_LT_OQ>(_mm256_and_pd(gr4, v_abs_mask), v_inf);
+        let hr_fin_post = _mm256_cmp_pd::<_CMP_LT_OQ>(_mm256_and_pd(hr4, v_abs_mask), v_inf);
+        let hl_valid = _mm256_and_pd(
+            _mm256_cmp_pd::<_CMP_GT_OQ>(hl4, v_zero),
+            _mm256_cmp_pd::<_CMP_GE_OQ>(hl4, v_min_weight),
+        );
+        let hr_valid = _mm256_and_pd(
+            _mm256_cmp_pd::<_CMP_GT_OQ>(hr4, v_zero),
+            _mm256_cmp_pd::<_CMP_GE_OQ>(hr4, v_min_weight),
+        );
+        let valid_mask = _mm256_and_pd(
+            _mm256_and_pd(
+                _mm256_and_pd(gl_fin, hl_fin),
+                _mm256_and_pd(gr_fin_post, hr_fin_post),
+            ),
+            _mm256_and_pd(hl_valid, hr_valid),
+        );
+
+        let dl4 = _mm256_add_pd(hl4, v_lambda);
+        let dr4 = _mm256_add_pd(hr4, v_lambda);
+        let gain4 = _mm256_sub_pd(
+            _mm256_add_pd(
+                _mm256_div_pd(_mm256_mul_pd(gl4, gl4), dl4),
+                _mm256_div_pd(_mm256_mul_pd(gr4, gr4), dr4),
+            ),
+            v_parent_gain,
+        );
+        let gain_fin = _mm256_cmp_pd::<_CMP_LT_OQ>(_mm256_and_pd(gain4, v_abs_mask), v_inf);
+        let beats = _mm256_and_pd(
+            _mm256_and_pd(valid_mask, gain_fin),
+            _mm256_cmp_pd::<_CMP_GT_OQ>(gain4, v_best_gain),
+        );
+        let beats_bits = _mm256_movemask_pd(beats) & active_mask_bits;
+
+        if beats_bits != 0 {
+            let mut gains = [0.0_f64; 4];
+            let mut gls = [0.0_f64; 4];
+            let mut hls = [0.0_f64; 4];
+            let mut grs = [0.0_f64; 4];
+            let mut hrs = [0.0_f64; 4];
+            store_f64x4(&mut gains, gain4);
+            store_f64x4(&mut gls, gl4);
+            store_f64x4(&mut hls, hl4);
+            store_f64x4(&mut grs, gr4);
+            store_f64x4(&mut hrs, hr4);
+
+            for j in 0..len {
+                if (beats_bits & (1 << j)) != 0 {
+                    let g = gains[j];
+                    if g > best_gain {
+                        let gl = gls[j];
+                        let hl = hls[j];
+                        let gr = grs[j];
+                        let hr = hrs[j];
+                        let dl = hl + reg_lambda;
+                        let dr = hr + reg_lambda;
+                        if (dl >= 1.0 && dr >= 1.0)
+                            || ((-gl / dl).is_finite() && (-gr / dr).is_finite())
+                        {
+                            best_gain = g;
+                            best_tb = tb4[j];
+                            best_lcnt = lcnt4[j];
+                            best_lsum = HistBin {
+                                sum_grad: gl,
+                                sum_hess: hl,
+                            };
+                            best_rsum = HistBin {
+                                sum_grad: gr,
+                                sum_hess: hr,
+                            };
+                            has_best = true;
+                        }
+                    }
+                }
+            }
+            v_best_gain = _mm256_set1_pd(best_gain);
+        }
+    }
+
+    if !has_best {
+        return None;
+    }
+    Some(UnconstrainedSplitWinner {
+        gain: best_gain,
+        threshold_bin: best_tb,
+        left_count: best_lcnt,
+        left_sum: best_lsum,
+        right_sum: best_rsum,
+    })
+}
+
+/// Safe runtime-dispatched single-entry AVX2 unconstrained numerical split scanner.
+#[inline]
+#[allow(unsafe_code, clippy::too_many_arguments)]
+pub(crate) fn scan_unconstrained_numerical_split_avx2(
+    hist: &[HistBin],
+    counts: &[u32],
+    k_fin: usize,
+    parent_sum: HistBin,
+    parent_count: u32,
+    parent_gain: f64,
+    gain_threshold: f64,
+    min_child_samples: u32,
+    min_child_weight: f64,
+    reg_lambda: f64,
+) -> Option<UnconstrainedSplitWinner> {
+    assert!(
+        std::arch::is_x86_feature_detected!("avx2"),
+        "AVX2 unconstrained split scanner requires runtime AVX2 support"
+    );
+    // SAFETY: The immediately preceding `assert!` verified runtime AVX2 support on this `x86_64` host.
+    unsafe {
+        scan_unconstrained_numerical_split_avx2_inner(
+            hist,
+            counts,
+            k_fin,
+            parent_sum,
+            parent_count,
+            parent_gain,
+            gain_threshold,
+            min_child_samples,
+            min_child_weight,
+            reg_lambda,
         )
     }
 }
