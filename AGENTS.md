@@ -36,26 +36,42 @@ ArborSum defaults to safe Rust and permits targeted `unsafe` in performance-crit
    - an exact safe scalar oracle passes `0`-ULP differential tests; and
    - Miri strict-provenance (and `+avx2` where applicable) passes cleanly.
 2. **Explicit `// SAFETY:` proofs:** Every `unsafe` block and `unsafe fn` must document the exact aliasing, alignment, bounds, and memory-ordering invariants that make it sound.
-3. **Scalar oracle parity:** Every SIMD or `unsafe` hot kernel must have an exact safe scalar reference implementation tested against it via `0`-ULP differential unit and property tests (including tail lengths, unaligned sizes, and extreme float values).
+3. **Scalar oracle parity:** Every SIMD or `unsafe` hot kernel must have an independent safe scalar reference implementation tested against it via `0`-ULP differential unit and property tests (including tail lengths, unaligned sizes, and extreme float values), adhering to the Independent-Oracle Rule in §4.
 4. **Sanitizer & Miri gate:** Run Miri (strict provenance, plus `+avx2` where applicable) on pure-logic unsafe primitives and AddressSanitizer where applicable before merging unsafe changes.
 5. **Zero iteration-loop heap allocations:** Hot training and inference loops must reuse pre-allocated arena buffers rather than allocating per tree or per node.
 
 ---
 
-## 4. Numerical Rigor & Determinism Invariants
+## 4. Numerical Rigor, Independent Oracles & Determinism Invariants
 
-- **Precision split:** Sample-level `(grad, hess)` stored as `f32`; histogram accumulators, split gains, leaf values, and score updates accumulated in `f64`.
-- **No silent cancellation or NaN leaks:** Explicitly test histogram subtraction (`parent - smaller_child`) against exact recomputation on deep trees, extreme sample weights, constant/all-`NaN`/`±inf`/`±0.0`/subnormal features, and degenerate ranking groups.
-- **Determinism contract:** Same-thread-count runs must be deterministic by default. Under `deterministic = true`, 1-thread and N-thread executions must match bit-for-bit.
+- **Precision split:** Sample-level `(grad, hess)` defaults to `f32` (with opt-in `GradHessPrecision::F64`); histogram accumulators, split gains, leaf values, and score updates accumulate in `f64`.
+- **Independent-Oracle Rule (safe & unsafe alike):** Every SIMD/`unsafe` kernel and every safe algorithmic fast-path (e.g., pruning bounds, threshold pre-filters, fused loops, quantized/bundled paths, leaf renewal, exact/histogram splitters) must be differentially verified against an **independent** reference implementation (exact mathematical definition, unpruned naive scan, finite differences, or brute-force enumeration).
+  - **No shared shortcuts:** The oracle must **never** call non-trivial pruning, threshold-filtering, early-skip, or approximation helpers shared with the optimized code path (preventing tautological `0`-ULP agreement when both paths share an unsound bound).
+  - **Mandatory adversarial numerical vectors:** Differential and property tests must include extreme target/weight scales (`1e-50`, `1e-9`, `1.0`, `1e8`, `1e13`), subnormals, `2^40`-scale row-order vs. bin-bucketed accumulation drift, `NaN`/`±inf`/`±0.0`, constant/all-`NaN` columns, and degenerate ranking groups.
+- **No silent cancellation or NaN leaks:** Explicitly test histogram subtraction (`parent - smaller_child`) against exact recomputation on deep trees, extreme sample weights, and the adversarial numerical vectors above.
+- **Determinism contract:** Same-thread-count runs must be deterministic by default. Under `deterministic = true`, `1T` and `NT` executions must match bit-for-bit (`0` ULP) within each parallel mode.
 
 ---
 
-## 5. Build Budget & Verification Gates
+## 5. Tiered Oracle & Benchmark Policy
+
+Not every `pub` getter or builder warrants a standalone benchmark, but every hot computational path and mathematical contract requires explicit coverage. Classify every `pub` API change into one of three tiers (aligned with [docs/developer/benchmark-plan.md](docs/developer/benchmark-plan.md)):
+
+| Tier | Scope | Required Oracle Gate | Required Benchmark Gate |
+| :--- | :--- | :--- | :--- |
+| **Tier A (Hot Paths & Core Modes)** | All `unsafe`/SIMD kernels; safe algorithmic fast-paths & pruning filters; every `Objective`, `BoostingType`, `SplitStrategy`, `GradHessPrecision`, and `TreeShapAlgorithm`/interaction mode; all input view layouts (`RowMajor`, packed & strided `ColMajor`, `Csr`); sequential (`*_seq_into`) vs. parallel inference and leaf routing. | **Mandatory on PR:** Independent oracle (§4) + `1T == NT` (`deterministic = true`) and `seq == parallel` (`0`-ULP) parity + adversarial numerical vectors; **Cross-Ecosystem Rival Parity Gate** where mature ecosystem equivalents exist (e.g., LightGBM, XGBoost, CatBoost, scikit-learn, upstream `shap`). | **Mandatory on PR:** Reproducible `--release` benchmark entry in `arborsum-bench` measuring both **`1T` and `NT`** (and micro-batch crossover where applicable), plus **Cross-Ecosystem Rival Speed Gate** (`1T`/`NT`) via portable, out-of-repo-discoverable `arborsum-bench` drivers (no FFI/heavy deps in core crates, no hardcoded local paths). |
+| **Tier B (Composite Contracts & Invariants)** | Cross-feature interactions and stateful orchestration (e.g., `L1`/`Quantile`/`Mape` leaf renewal × monotone constraints × `path_smooth`, early stopping with `0`-tree baseline & unexhausted patience, scale equivariance `1e-50..1e13`, `HonestConfig` × custom split rules × OOB/kernel weights, pre-flight memory estimators). | **Mandatory on PR:** Composite property / invariant oracle tests covering boundary & failure modes. | Optional (covered transitively by Tier A end-to-end workloads unless profiling shows regression). |
+| **Tier C (Ergonomic Surface)** | Fluent config builders, read-only accessors, `into_ensemble` ownership moves, error display formatting, and L2 `arborsum` facade re-exports. | Unit / smoke / compile-time contract tests. | None. |
+
+---
+
+## 6. Build Budget & Verification Gates
 
 - **Serialize Cargo builds:** Never run concurrent `cargo` builds/tests against the same `target/` directory. Respect local CPU/RAM budgets (`CARGO_BUILD_JOBS=4` for background builds when parallel tasks are active).
-- **Pre-commit verification checklist:**
+- **Pre-commit & PR verification checklist:**
   - `cargo test --workspace` passes with zero warnings.
   - `cargo clippy --workspace --all-targets -- -D warnings` passes cleanly.
+  - Every new or modified **Tier A** hot path, kernel, objective, split strategy, view layout, or SHAP mode ships with an **independent oracle** (§4), a **`1T` + `NT` benchmark entry** in `arborsum-bench` (§5), and **cross-ecosystem rival parity & speed verification** (against mature rivals like LightGBM, XGBoost, CatBoost, scikit-learn, or upstream `shap` via portable, out-of-repo-discoverable `arborsum-bench` drivers) wherever an equivalent exists.
   - Unsafe primitives pass scalar-equivalence differential tests and Miri/ASan checks where changed.
   - Benchmark changes report reproducible `--release` timings and hardware-counter observations (`perf stat` when investigating hot paths).
 - **OSS hygiene red line:** Never commit machine-local absolute paths, personal notes, credentials, local `[patch]` overrides, or temporary scratch files. Every relative markdown link in `README.md`, `AGENTS.md`, and `docs/**` must point to an existing tracked file.

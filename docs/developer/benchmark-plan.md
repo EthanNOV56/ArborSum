@@ -4,14 +4,30 @@ This document specifies ArborSum's comprehensive benchmarking, cross-ecosystem a
 
 ---
 
-## 1. Existing `arborsum-bench` Baseline (`v0.2.1`)
+## 1. Existing `arborsum-bench` Baseline (`v0.2.1`) & Tiered Coverage Policy
 
 `arborsum-bench` already provides:
 - **Deterministic Synthetic Milestones (`bench-m1`–`bench-m7`):** Five canonical workloads (`DenseRegression`, `DenseBinary`, `StreamingQuantPanel`, `WideSparseEfb`, `CategoricalRich`).
 - **Live C++ Differential Oracles (`oracle-compare`):** Side-by-side training, prediction, and imported-model parity against C++ LightGBM v4 and XGBoost v3.5.0.
 - **Hybrid-PMU Profiling (`perf.rs`):** Enforces `taskset -c <LIST>` strictly *outside* `perf stat -x, --no-scale` with tier-aware missing-event handling so P-core vs. E-core PMU counters never silently multiplex or corrupt.
 
-The plan below expands `arborsum-bench` into a full industry-standard evaluation harness covering real-world datasets, 4-regime inference, Forests, TreeSHAP, synthetic stress matrices, statistical significance, and future GPU backends.
+### 1.1 Tier A / B / C Governance & Immediate `v0.2` Regression Coverage Checklist
+
+Per [`AGENTS.md`](../../AGENTS.md) §4–§5, benchmark and oracle obligations follow a **3-Tier policy** so hot paths never regress silently without bloating the harness with trivial getter benchmarks:
+- **Tier A (Mandatory Independent Oracle + `1T`/`NT` Bench + Cross-Ecosystem Rival Gate on PR):** All `unsafe`/SIMD kernels, safe algorithmic fast-paths and pruning filters, every `Objective`/`BoostingType`/`SplitStrategy`/`GradHessPrecision`/`TreeShapAlgorithm` mode, all input view layouts (`RowMajor`, packed & strided `ColMajor`, `Csr`), and `*_seq_into` / leaf-routing paths. Oracles must be **independent** (no shared pruning or threshold-filter helpers) and cover adversarial numerical scales (`1e-50..1e13`, subnormals, `2^40` accumulation drift, `NaN`/`±inf`/`±0.0`). Where mature ecosystem equivalents exist (LightGBM, XGBoost, CatBoost, scikit-learn, upstream `shap`), verify accuracy/numerical parity and `1T`/`NT` speed through portable, out-of-repo-discoverable `arborsum-bench` drivers without adding FFI/heavy dependencies to core crates or hardcoded local paths.
+- **Tier B (Mandatory Composite/Property Oracle, No Standalone Bench):** Cross-feature contracts (`L1`/`Quantile`/`Mape` leaf renewal × monotone × `path_smooth`, early stopping `0`-tree baseline & unexhausted patience, scale equivariance, `HonestConfig` × custom rules × OOB/kernel weights, memory estimators).
+- **Tier C (Unit/Smoke Tests Only):** Fluent config builders, accessors, `into_ensemble`, and L2 `arborsum` facade re-exports.
+
+**Immediate `v0.2` Tier-A Regression Coverage Checklist** (implemented by `arborsum-bench bench-v02`, complemented by `arborsum-bench bench-rivals` + [`crates/arborsum-bench/tools/rival_driver.py`](../../crates/arborsum-bench/tools/rival_driver.py) for portable cross-ecosystem parity and `1T`/`NT` speed verification against LightGBM, XGBoost, CatBoost, scikit-learn, and upstream `shap`):
+- [x] **Data & Binning (`1T` & `NT`):** Packed vs. strided `ColMajorView` `push_pass1` alongside `RowMajorView` and `CsrView`.
+- [x] **Core Kernels (`1T` & `NT`):** `scan_unconstrained_numerical_split`, `*_f64` histogram kernels, `det_block` / `det_multi_block`, `FlatTree::predict_leaf_*` / `visit_leaf_block_seq`, and `*_seq_into` vs. parallel micro-batch crossover (`B ∈ {1, 8, 32, 64}`).
+- [x] **GBDT (`1T` & `NT`):** `BoostingType::{Rf, Dart}`, `Mape`, `MulticlassOva`, `XeNdcg`, `GradHessPrecision::F64`, and `*_seq_into` micro-batch predict.
+- [x] **Forest (`1T` & `NT`):** `SplitStrategy::Exact` (`CartRegressor`, `CartClassifier` with `Gini`/`EntropyLn`), `HonestConfig`, `ExactCustomForestBuilder`, `ForestLeafMembership` + `SparseKernelWeights`, `f64` targets, and `*_seq_into`.
+- [x] **TreeSHAP (`1T` & `NT`):** `explain_interactions_block_into` (`ShapInteractionLayout`).
+
+Every new Tier-A capability landed in `v0.3+` must include both its independent oracle and its `1T`/`NT` regression benchmark entry in the same PR.
+
+The sections below expand `arborsum-bench` into a full industry-standard evaluation harness covering real-world datasets, 4-regime inference, Forests, TreeSHAP, synthetic stress matrices, statistical significance, and future GPU backends.
 
 ---
 
@@ -60,7 +76,7 @@ Because cache residency, branch prediction, and thread-pool dispatch overhead fl
 ### 4.1 Forest & Specialized Tree Benchmarks
 Baselines: **Ranger** (C++/R), **GRF** (C++/R), **scikit-learn** (`RandomForest*`, `ExtraTrees*`, `IsolationForest`), and **YDF**.
 - **Training Throughput:** `N ∈ {10k, 100k, 500k}`, `P ∈ {20, 100, 500}`, `T ∈ {100, 500}` comparing `SplitStrategy::Histogram` vs. `SplitStrategy::Exact` and Ranger's `variance`/`gini`/`extratrees`.
-- **Statistical Forest Engine Primitives:** Measure `HonestConfig` + node-level `Relabeler` / custom split rules (`ExactSplitRule` & `HistogramSplitRule`) + clustered/stratified/paired `ci_group_size` subsampling + `ForestLeafMembership` / `SparseKernelWeights` extraction throughput and CSR memory footprint against `grf` and `ranger` tree-building throughput (domain-specific Causal/IV/Survival estimator accuracy and CI coverage are validated in downstream statistical crates, not in `arborsum-forest`).
+- **Statistical Forest Engine Primitives:** Measure `HonestConfig` + node-level `Relabeler` / custom split rules (`ExactSplitRule` & `HistogramSplitRule`) + clustered/stratified/paired `paired_group_size` subsampling + `ForestLeafMembership` / `SparseKernelWeights` extraction throughput and CSR memory footprint against `grf` and `ranger` tree-building throughput (domain-specific Causal/IV/Survival estimator accuracy and CI coverage are validated in downstream statistical crates, not in `arborsum-forest`).
 - **Isolation Forest & EIF:** ROC-AUC / PR-AUC + throughput on Credit Fraud, Shuttle, Mammography, and ForestCover anomaly benchmarks vs. scikit-learn `IsolationForest`.
 - **OOB & Importance Overhead:** Wall-time delta with OOB scoring and MDI / Nembrini corrected MDI enabled vs. disabled.
 
