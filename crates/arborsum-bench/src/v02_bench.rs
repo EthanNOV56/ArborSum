@@ -1797,22 +1797,22 @@ where
         let seq_ms = time_median_ms(warmups, repeats, || {
             for _ in 0..inner_iters {
                 pred_seq(view, &mut out_seq)?;
+                black_box(&mut out_seq);
             }
-            black_box(&out_seq);
             Ok(())
         })?;
         let p1_ms = time_median_ms(warmups, repeats, || {
             for _ in 0..inner_iters {
                 pred_par(view, &mut out_1t, pool_1t)?;
+                black_box(&mut out_1t);
             }
-            black_box(&out_1t);
             Ok(())
         })?;
         let pnt_ms = time_median_ms(warmups, repeats, || {
             for _ in 0..inner_iters {
                 pred_par(view, &mut out_nt, pool_nt)?;
+                black_box(&mut out_nt);
             }
-            black_box(&out_nt);
             Ok(())
         })?;
 

@@ -30,6 +30,9 @@
 //!   histograms, leaf routing & `*_seq_into` micro-batch sweeps, GBDT `Rf`/`Dart`/`Mape`/
 //!   `MulticlassOva`/`XeNdcg`/`F64`, Forest `Exact`/`Honest`/`Custom`/`SparseKernelWeights`, and
 //!   SHAP `explain_interactions_block_into` (`arborsum-bench bench-v02`).
+//! - [`rivals_bench`]: Cross-ecosystem parity and `1T`/`NT` speed harness comparing ArborSum
+//!   against LightGBM, XGBoost, CatBoost, scikit-learn, and upstream `shap`
+//!   (`arborsum-bench bench-rivals`).
 //! - [`oracle`]: OSS-clean binary discovery and aligned LightGBM + `xgb_oracle` benchmarking.
 //! - [`report`]: Structured `serde_json` and GitHub-Flavored Markdown report rendering.
 
@@ -47,4 +50,5 @@ pub mod oracle;
 pub mod parity;
 pub mod perf;
 pub mod report;
+pub mod rivals_bench;
 pub mod v02_bench;

@@ -59,6 +59,10 @@ use arborsum_bench::report::{
     render_generate_markdown, render_oracle_compare_markdown, run_generate, write_json_file,
     write_text_file,
 };
+use arborsum_bench::rivals_bench::{
+    RivalsBenchConfig, RivalsBenchReport, RivalsScale, RivalsSuite, RuntimeDiscoverySource,
+    render_rivals_bench_markdown, resolve_runtime_binary_with, run_rivals_bench_with_env,
+};
 use arborsum_bench::v02_bench::{
     V02_KERNEL_WEIGHT_SUM_TOL, V02_MICRO_BATCH_SIZES, V02_SHAP_EFFICIENCY_TOL,
     V02_SHAP_SYMMETRY_TOL, V02BenchConfig, V02BenchReport, V02Scale, V02Suite,
@@ -5497,4 +5501,140 @@ fn bench_v02_smoke_cli_parity_validation_and_suite_filtering() {
     assert!(shap_only.gbdt.is_none());
     assert!(shap_only.forest.is_none());
     assert_eq!(shap_only.shap_interactions.len(), 2);
+}
+
+#[test]
+fn bench_rivals_discovery_precedence_validation_and_mock_driver_roundtrip() {
+    let tmp = TempDirGuard::new("bench_rivals_mock");
+
+    // 1. Discovery precedence: CLI flag > env var > PATH > NotFound.
+    let cli_bin = tmp.path().join("cli_py");
+    let env_bin = tmp.path().join("env_py");
+    let path_dir = tmp.path().join("bin_dir");
+    fs::create_dir_all(&path_dir).expect("create bin_dir");
+    let path_bin = path_dir.join("python3");
+    fs::write(&cli_bin, "").expect("write cli_py");
+    fs::write(&env_bin, "").expect("write env_py");
+    fs::write(&path_bin, "").expect("write path_py");
+
+    let (p, src) = resolve_runtime_binary_with(
+        Some(&cli_bin),
+        Some(env_bin.as_os_str()),
+        Some(path_dir.as_os_str()),
+        "python3",
+    );
+    assert_eq!(p.as_deref(), Some(cli_bin.as_path()));
+    assert_eq!(src, RuntimeDiscoverySource::CliFlag);
+
+    let (p2, src2) = resolve_runtime_binary_with(
+        None,
+        Some(env_bin.as_os_str()),
+        Some(path_dir.as_os_str()),
+        "python3",
+    );
+    assert_eq!(p2.as_deref(), Some(env_bin.as_path()));
+    assert_eq!(src2, RuntimeDiscoverySource::EnvVar);
+
+    let (p3, src3) = resolve_runtime_binary_with(None, None, Some(path_dir.as_os_str()), "python3");
+    assert_eq!(p3.as_deref(), Some(path_bin.as_path()));
+    assert_eq!(src3, RuntimeDiscoverySource::PathSearch);
+
+    let (p4, src4) = resolve_runtime_binary_with(None, None, None, "python3");
+    assert!(p4.is_none());
+    assert_eq!(src4, RuntimeDiscoverySource::NotFound);
+
+    // 2. Strict non-clamping validation & missing interpreter rejection.
+    let bad_threads = RivalsBenchConfig {
+        threads: Some(0),
+        smoke: true,
+        ..RivalsBenchConfig::default()
+    };
+    assert!(matches!(
+        run_rivals_bench_with_env(&bad_threads, None, None, None),
+        Err(ArborError::InvalidConfig {
+            field: "num_threads",
+            ..
+        })
+    ));
+
+    let bad_repeats = RivalsBenchConfig {
+        repeats: Some(0),
+        smoke: true,
+        ..RivalsBenchConfig::default()
+    };
+    assert!(matches!(
+        run_rivals_bench_with_env(&bad_repeats, None, None, None),
+        Err(ArborError::InvalidConfig {
+            field: "repeats",
+            ..
+        })
+    ));
+
+    let missing_py = RivalsBenchConfig {
+        smoke: true,
+        threads: Some(2),
+        repeats: Some(1),
+        ..RivalsBenchConfig::default()
+    };
+    assert!(matches!(
+        run_rivals_bench_with_env(&missing_py, None, None, None),
+        Err(ArborError::InvalidConfig {
+            field: "python_bin",
+            ..
+        })
+    ));
+
+    // 3. End-to-end mock driver roundtrip (no external ML packages required in unit test).
+    let mock_py = write_executable_script(
+        tmp.path(),
+        "mock_python.sh",
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+REQ="$2"
+RESP="$3"
+cat > "$RESP" <<'EOF'
+{
+  "versions": {"python": "3.14-mock", "lightgbm": "mock"},
+  "gbdt": {"training": [], "exported_models": []}
+}
+EOF
+"#,
+    );
+    let dummy_driver = tmp.path().join("dummy_driver.py");
+    fs::write(&dummy_driver, "# mock\n").expect("write dummy driver");
+
+    let cfg = RivalsBenchConfig {
+        suite: RivalsSuite::Gbdt,
+        scale: RivalsScale::Smoke,
+        threads: Some(2),
+        repeats: Some(1),
+        smoke: true,
+        python_bin: Some(mock_py),
+        driver_script: Some(dummy_driver),
+        ..RivalsBenchConfig::default()
+    };
+    let report = run_rivals_bench_with_env(&cfg, None, None, None).expect("mock rivals run");
+    assert_eq!(report.suite, "gbdt");
+    assert_eq!(report.scale, "smoke");
+    assert_eq!(report.effective_threads, 2);
+    assert_eq!(report.python_discovery, RuntimeDiscoverySource::CliFlag);
+    assert_eq!(report.gbdt.len(), 13);
+    assert!(report.gbdt.iter().all(|e| e.engine == "arborsum"));
+
+    let json = serde_json::to_string(&report).expect("serialize rivals json");
+    let parsed: RivalsBenchReport = serde_json::from_str(&json).expect("deserialize rivals json");
+    assert_eq!(parsed.arborsum_version, report.arborsum_version);
+    assert_eq!(parsed.suite, report.suite);
+    assert_eq!(parsed.gbdt.len(), report.gbdt.len());
+    for (a, b) in parsed.gbdt.iter().zip(report.gbdt.iter()) {
+        assert_eq!(a.task, b.task);
+        assert_eq!(a.engine, b.engine);
+        assert!((a.metric_value - b.metric_value).abs() < 1e-14);
+    }
+
+    let md = render_rivals_bench_markdown(&report);
+    assert!(md.contains("# ArborSum Cross-Ecosystem Rival Benchmark & Parity Report"));
+    assert!(md.contains("## Suite 1a: GBDT Training & Inference Parity"));
+    assert!(md.contains("`xendcg`"));
+    assert!(md.contains("`dart`"));
 }
