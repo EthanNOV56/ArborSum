@@ -33,6 +33,10 @@
 //! - [`rivals_bench`]: Cross-ecosystem parity and `1T`/`NT` speed harness comparing ArborSum
 //!   against LightGBM, XGBoost, CatBoost, scikit-learn, and upstream `shap`
 //!   (`arborsum-bench bench-rivals`).
+//! - [`r_rivals_bench`]: Cross-ecosystem R forest & statistical forest harness comparing
+//!   `arborsum-forest` against R `ranger` (RF & ExtraTrees, Reg/Clf, 8k & 50k) and R `grf`
+//!   (Honest `regression_forest` + `SparseKernelWeights` vs `grf::get_forest_weights()`)
+//!   (`arborsum-bench bench-r-rivals`).
 //! - [`oracle`]: OSS-clean binary discovery and aligned LightGBM + `xgb_oracle` benchmarking.
 //! - [`report`]: Structured `serde_json` and GitHub-Flavored Markdown report rendering.
 
@@ -49,6 +53,7 @@ pub mod m7_bench;
 pub mod oracle;
 pub mod parity;
 pub mod perf;
+pub mod r_rivals_bench;
 pub mod report;
 pub mod rivals_bench;
 pub mod v02_bench;

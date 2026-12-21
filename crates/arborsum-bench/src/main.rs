@@ -30,6 +30,10 @@ use arborsum_bench::m7_bench::{
     M7BenchConfig, M7Scale, M7Suite, render_m7_bench_markdown, run_m7_bench, run_m7_perf_worker,
 };
 use arborsum_bench::oracle::{OracleCompareConfig, run_oracle_compare};
+use arborsum_bench::r_rivals_bench::{
+    RRivalsBenchConfig, RRivalsScale, RRivalsSuite, render_r_rivals_bench_markdown,
+    run_r_rivals_bench,
+};
 use arborsum_bench::report::{
     render_generate_markdown, render_oracle_compare_markdown, run_generate, write_json_file,
     write_text_file,
@@ -87,6 +91,9 @@ enum Command {
     /// Run cross-ecosystem parity and 1T/NT speed benchmarks vs LightGBM, XGBoost, CatBoost, scikit-learn, and shap.
     #[command(name = "bench-rivals")]
     BenchRivals(BenchRivalsArgs),
+    /// Run cross-ecosystem R forest & statistical forest benchmarks vs `ranger` and `grf`.
+    #[command(name = "bench-r-rivals")]
+    BenchRRivals(BenchRRivalsArgs),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -214,6 +221,16 @@ impl From<ScaleArg> for V02Scale {
 }
 
 impl From<ScaleArg> for RivalsScale {
+    fn from(value: ScaleArg) -> Self {
+        match value {
+            ScaleArg::Smoke => Self::Smoke,
+            ScaleArg::Standard => Self::Standard,
+            ScaleArg::Full => Self::Full,
+        }
+    }
+}
+
+impl From<ScaleArg> for RRivalsScale {
     fn from(value: ScaleArg) -> Self {
         match value {
             ScaleArg::Smoke => Self::Smoke,
@@ -1214,6 +1231,72 @@ struct BenchRivalsArgs {
     md_out: Option<PathBuf>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum RRivalsSuiteArg {
+    /// Run both Suite 1 (`ranger`) and Suite 2 (`grf`).
+    #[value(name = "all")]
+    All,
+    /// Suite 1: ArborSum (`Hist` & `Exact`) vs R `ranger` (RF & ExtraTrees, Reg/Clf, 8k & 50k).
+    #[value(name = "ranger")]
+    Ranger,
+    /// Suite 2: ArborSum (`HonestConfig` + `SparseKernelWeights`) vs R `grf`.
+    #[value(name = "grf")]
+    Grf,
+}
+
+impl From<RRivalsSuiteArg> for RRivalsSuite {
+    fn from(value: RRivalsSuiteArg) -> Self {
+        match value {
+            RRivalsSuiteArg::All => Self::All,
+            RRivalsSuiteArg::Ranger => Self::Ranger,
+            RRivalsSuiteArg::Grf => Self::Grf,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct BenchRRivalsArgs {
+    /// Cross-ecosystem R forest suite selector (`all`, `ranger`, `grf`).
+    #[arg(long, value_enum, default_value_t = RRivalsSuiteArg::All)]
+    suite: RRivalsSuiteArg,
+    /// Dataset scale tier (`--smoke` overrides this to `smoke`).
+    #[arg(long, value_enum, default_value_t = ScaleArg::Standard)]
+    scale: ScaleArg,
+    /// Explicit N-thread count (omitted auto-detects L3-coherent cores).
+    #[arg(long)]
+    threads: Option<usize>,
+    /// Measurement repeat count (defaults to `1` in smoke, `3` in standard, `5` in full; `0` rejected).
+    #[arg(long)]
+    repeats: Option<usize>,
+    /// Busy-wait spin iterations before OS condition-variable parking.
+    #[arg(long, default_value_t = DEFAULT_SPIN_ITERS)]
+    spin_iters: u32,
+    /// Master deterministic PRNG seed.
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    /// Run fast smoke dimensions for CI and quick verification.
+    #[arg(long, default_value_t = false)]
+    smoke: bool,
+    /// Explicit `Rscript` executable path (overrides `ARBORSUM_BENCH_RSCRIPT` and `PATH`).
+    #[arg(long)]
+    rscript_bin: Option<PathBuf>,
+    /// Optional R library directory (overrides `ARBORSUM_BENCH_R_LIBS`, prepended to `R_LIBS_USER`).
+    #[arg(long)]
+    r_libs_dir: Option<PathBuf>,
+    /// Optional explicit path to `tools/rival_r_driver.R`.
+    #[arg(long)]
+    driver_script: Option<PathBuf>,
+    /// Optional persistent working directory for binary splits and R outputs.
+    #[arg(long)]
+    work_dir: Option<PathBuf>,
+    /// Optional path to write structured JSON report.
+    #[arg(long)]
+    json_out: Option<PathBuf>,
+    /// Optional path to write GitHub-Flavored Markdown report.
+    #[arg(long)]
+    md_out: Option<PathBuf>,
+}
+
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Generate(args) => {
@@ -1524,6 +1607,31 @@ fn run(cli: Cli) -> Result<()> {
             };
             let report = run_rivals_bench(&cfg)?;
             let md = render_rivals_bench_markdown(&report);
+            print!("{md}");
+            if let Some(md_path) = &args.md_out {
+                write_text_file(&md, md_path)?;
+            }
+            if let Some(json_path) = &args.json_out {
+                write_json_file(&report, json_path)?;
+            }
+            Ok(())
+        }
+        Command::BenchRRivals(args) => {
+            let cfg = RRivalsBenchConfig {
+                suite: args.suite.into(),
+                scale: args.scale.into(),
+                threads: args.threads,
+                repeats: args.repeats,
+                spin_iters: args.spin_iters,
+                seed: args.seed,
+                smoke: args.smoke,
+                rscript_bin: args.rscript_bin,
+                r_libs_dir: args.r_libs_dir,
+                driver_script: args.driver_script,
+                work_dir: args.work_dir,
+            };
+            let report = run_r_rivals_bench(&cfg)?;
+            let md = render_r_rivals_bench_markdown(&report);
             print!("{md}");
             if let Some(md_path) = &args.md_out {
                 write_text_file(&md, md_path)?;
