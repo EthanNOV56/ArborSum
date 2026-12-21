@@ -89,18 +89,34 @@ const ROW_WISE_MAX_AUTO_GROUPS: usize = 24;
 /// Minimum leaf row count before `ParallelMode::Auto` switches to `RowMajorMultiValBin`.
 const ROW_WISE_AUTO_MIN_ROWS: usize = 4_096;
 
+/// L1d cache working-set ceiling (`48 KiB`) above which per-thread row-wise histogram buffers
+/// spill out of L1d into L2.
+const ROW_WISE_L1D_HIST_BYTES: usize = 49_152;
+
 /// Minimum active histogram bins before parallelizing whole-slot merge or subtraction across `pool`.
 const PARALLEL_BIN_WORK_THRESHOLD: usize = 2_048;
 
-/// Minimum estimated leaf-histogram work (`leaf_rows * n_active_groups`) before dispatching
-/// a parallel `ThreadPool` barrier epoch for column-wise histogram construction.
-const MIN_PARALLEL_HIST_WORK: usize = 16_384;
+/// Target histogram row-bin work units (`~2.5 µs` of column/bundle work) per active worker thread
+/// for proportional column-wise thread sizing (`1..=pool.num_threads()`).
+#[cfg(not(miri))]
+const HIST_WORK_PER_THREAD: usize = 3_072;
+#[cfg(miri)]
+const HIST_WORK_PER_THREAD: usize = 64;
 
 /// Minimum rows before parallelizing leaf block-total reductions across `pool`.
-const PARALLEL_TOTAL_MIN_ROWS: usize = 12_288;
+#[cfg(not(miri))]
+const PARALLEL_TOTAL_MIN_ROWS: usize = 32_768;
+#[cfg(miri)]
+const PARALLEL_TOTAL_MIN_ROWS: usize = 64;
 
 /// Minimum in-bag rows before parallelizing 64B-slab-disjoint leaf score accumulation across `pool`.
 const PARALLEL_INBAG_SCORE_MIN_ROWS: usize = 8_192;
+
+/// Target nanosecond-calibrated split-evaluation / fused-subtraction work per active worker thread.
+#[cfg(not(miri))]
+const SPLIT_WORK_NS_PER_THREAD: usize = 3_500;
+#[cfg(miri)]
+const SPLIT_WORK_NS_PER_THREAD: usize = 64;
 
 /// Pure dataset-geometry predicate deciding whether `ParallelMode::Auto` belongs to the
 /// `RowMajorMultiValBin` (`RowWise`) deterministic family, with zero dependence on thread count.
@@ -1105,6 +1121,9 @@ type BlockTotalSlot<'a> = CacheLineAligned<Mutex<Option<(usize, &'a mut [HistBin
 /// Stack-allocated disjoint mutable score chunk assignment for parallel OOB / EvalSet updates.
 type OobScoreChunkSlot<'a> = CacheLineAligned<Mutex<Option<(Range<usize>, usize, &'a mut [f64])>>>;
 
+/// Stack-allocated exclusive per-thread `ThreadBuildScratch` handoff for subset-thread epochs.
+type ThreadScratchSlot<'a> = Mutex<Option<&'a mut ThreadBuildScratch>>;
+
 /// Zero-overhead objective dispatch allowing `GbdtWorkspace` to drive both static built-in
 /// objectives (including zero-alloc `LambdaRankScratch`) and arbitrary custom `&dyn Objective`.
 #[derive(Clone, Copy, Debug)]
@@ -1459,6 +1478,37 @@ impl ExecGroupCostProfile {
         };
         w.max(1)
     }
+
+    /// Estimates actual per-leaf row + bin-zeroing work units for proportional thread sizing.
+    #[inline]
+    fn estimate_thread_work(
+        &self,
+        leaf_rows: usize,
+        total_rows: usize,
+        grad_bytes: usize,
+    ) -> usize {
+        let base = if self.is_dense {
+            let rows_w = if self.num_members <= 1 {
+                leaf_rows
+            } else {
+                leaf_rows.saturating_mul(self.num_members)
+            };
+            rows_w.saturating_add(self.total_bins / 4)
+        } else {
+            let denom = total_rows.max(1) as u64;
+            let est_leaf_nnz =
+                ((self.nnz as u64).saturating_mul(leaf_rows as u64) / denom) as usize;
+            est_leaf_nnz
+                .saturating_mul(2)
+                .saturating_add(self.num_members.saturating_mul(32))
+        };
+        let scaled = if grad_bytes > 8 {
+            base.saturating_mul(3) / 2
+        } else {
+            base
+        };
+        scaled.max(1)
+    }
 }
 
 /// Pre-allocated per-bundle lookup and sub-feature masking workspace (`0` per-tree allocations).
@@ -1573,6 +1623,7 @@ pub struct GbdtWorkspace {
     active_chunk_mask: Vec<u64>,
     all_features_active: bool,
     total_active_bins: usize,
+    tree_split_scan_work_one: usize,
     node_features: Vec<usize>,
     feature_split_counts: Vec<u64>,
     feature_gain_sums: Vec<f64>,
@@ -2136,6 +2187,7 @@ impl GbdtWorkspace {
             active_chunk_mask: vec![0u64; chunk_mask_words],
             all_features_active: true,
             total_active_bins: 0,
+            tree_split_scan_work_one: 0,
             node_features: Vec::with_capacity(n_features),
             feature_split_counts: vec![0; n_features],
             feature_gain_sums: vec![0.0; n_features],
@@ -2227,6 +2279,26 @@ impl GbdtWorkspace {
                 };
                 if g_act == 0 || g_act > max_auto_groups {
                     return false;
+                }
+                if bytes_per_slot > ROW_WISE_L1D_HIST_BYTES {
+                    // When a full row-wise histogram slot exceeds the 48 KiB L1d cache, prefer
+                    // L1d-resident column-wise execution whenever `g_act` already saturates
+                    // `n_threads` or matches/exceeds the active deterministic row-block wave width.
+                    if g_act >= n_threads {
+                        return false;
+                    }
+                    if self.config.determinism.deterministic {
+                        let b_row = self.config.determinism.deterministic_row_block_size;
+                        let det_blocks = n_threads.min(leaf_rows.div_ceil(b_row));
+                        if det_blocks <= g_act {
+                            return false;
+                        }
+                    }
+                    let merge_floor = 8usize
+                        .saturating_mul(n_threads)
+                        .saturating_mul(self.total_active_bins)
+                        / g_act;
+                    return leaf_rows >= ROW_WISE_AUTO_MIN_ROWS.max(merge_floor);
                 }
                 let merge_floor = 4usize
                     .saturating_mul(n_threads)
@@ -2843,17 +2915,17 @@ impl GbdtWorkspace {
             return Ok(());
         }
 
-        let slots: [OobScoreChunkSlot<'_>; MAX_PARALLEL_SLOTS] =
+        let mut slots: [OobScoreChunkSlot<'_>; MAX_PARALLEL_SLOTS] =
             [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_PARALLEL_SLOTS];
         let base = n_rows / num_chunks;
         let rem = n_rows % num_chunks;
         let mut rest_scores: &mut [f64] = scores;
         let mut row_start = 0usize;
 
-        for (cid, slot) in slots.iter().take(num_chunks).enumerate() {
+        for (cid, slot) in slots.iter_mut().take(num_chunks).enumerate() {
             let len = base + usize::from(cid < rem);
             let (head, tail) = rest_scores.split_at_mut(len * k_out);
-            *slot.lock().unwrap_or_else(|e| e.into_inner()) =
+            *slot.get_mut().unwrap_or_else(|e| e.into_inner()) =
                 Some((row_start..row_start + len, row_start, head));
             row_start += len;
             rest_scores = tail;
@@ -2863,8 +2935,9 @@ impl GbdtWorkspace {
         let first_err_idx = AtomicUsize::new(usize::MAX);
         let first_err: Mutex<Option<ArborError>> = Mutex::new(None);
         let row_fn_ref = &row_fn;
+        let eff_threads = pool.num_threads().min(num_chunks);
 
-        pool.broadcast(|tid, _| {
+        pool.broadcast_up_to(eff_threads, |tid, _| {
             if tid >= num_chunks {
                 return;
             }
@@ -4028,12 +4101,32 @@ impl GbdtWorkspace {
     fn prepare_tree_execution_state(&mut self, dataset: &QuantizedDataset) {
         self.feature_active_flag.fill(false);
         let layout_feats = self.layout.features();
+        let col_metas = dataset.column_metas();
+        let base_num_fast = self.effective_reg.reg_alpha == 0.0
+            && self.effective_reg.max_delta_step.is_none()
+            && self.effective_reg.path_smooth == 0.0;
         let mut total_active_bins = 0usize;
+        let mut split_scan_work_one = 0usize;
         for &f in &self.tree_features {
             self.feature_active_flag[f] = true;
-            total_active_bins += usize::from(layout_feats[f].num_bins);
+            let nb = usize::from(layout_feats[f].num_bins);
+            total_active_bins += nb;
+            let meta = &col_metas[f];
+            let mono_sign = self.monotone_constraints.get(f).copied().unwrap_or(0);
+            let feat_scan_w = match meta.kind {
+                FeatureKind::Numerical => {
+                    if base_num_fast && !meta.has_missing && mono_sign == 0 {
+                        nb.saturating_mul(2)
+                    } else {
+                        nb.saturating_mul(28)
+                    }
+                }
+                FeatureKind::Categorical { .. } => nb.saturating_mul(48).saturating_add(256),
+            };
+            split_scan_work_one = split_scan_work_one.saturating_add(feat_scan_w);
         }
         self.total_active_bins = total_active_bins;
+        self.tree_split_scan_work_one = split_scan_work_one;
         self.all_features_active = self.tree_features.len() == self.valid_features.len();
 
         self.tree_features_slot_ordered.clear();
@@ -4182,22 +4275,26 @@ impl GbdtWorkspace {
                 *slot = acc;
             }
         } else {
-            let slots: [BlockTotalSlot<'_>; MAX_PARALLEL_SLOTS] =
+            let mut slots: [BlockTotalSlot<'_>; MAX_PARALLEL_SLOTS] =
                 [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_PARALLEL_SLOTS];
             let base = num_blocks / num_chunks;
             let rem = num_blocks % num_chunks;
             let mut rest: &mut [HistBin] = totals;
             let mut b_off = 0usize;
-            for (cid, slot) in slots.iter().take(num_chunks).enumerate() {
+            for (cid, slot) in slots.iter_mut().take(num_chunks).enumerate() {
                 let len = base + usize::from(cid < rem);
                 let (head, tail) = rest.split_at_mut(len);
-                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((b_off, head));
+                *slot.get_mut().unwrap_or_else(|e| e.into_inner()) = Some((b_off, head));
                 b_off += len;
                 rest = tail;
             }
 
             let next_chunk = AtomicUsize::new(0);
-            pool.broadcast(|tid, _| {
+            let eff_threads = pool
+                .num_threads()
+                .min(num_chunks)
+                .min((n / (PARALLEL_TOTAL_MIN_ROWS / 2).max(1)).max(2));
+            pool.broadcast_up_to(eff_threads, |tid, _| {
                 if tid >= num_chunks {
                     return;
                 }
@@ -4682,55 +4779,81 @@ impl GbdtWorkspace {
         let base_rows = leaf_rows / parts;
         let rem_rows = leaf_rows % parts;
 
-        thread_scratch.for_each_thread(pool, |tid, scratch| {
-            if tid >= parts {
-                return;
-            }
-            let c_start = tid * base_rows + tid.min(rem_rows);
-            let c_end = c_start + base_rows + usize::from(tid < rem_rows);
-            let chunk_grads = if is_contiguous {
-                &grads_all[range.start + c_start..range.start + c_end]
-            } else {
-                &ordered_grads[c_start..c_end]
-            };
-            let mut chunk_total = HistBin::zero();
-            for &gh in chunk_grads {
-                gh.accumulate_into(&mut chunk_total);
-            }
-            scratch.chunk_total = chunk_total;
-
-            let local_bins = scratch.local_hist.as_mut_slice();
-            let local_counts = scratch.local_counts.as_mut_slice();
-
-            let res = if is_contiguous {
-                G::rmb_build_block_contiguous(
-                    rmb,
-                    (range.start + c_start)..(range.start + c_end),
-                    chunk_grads,
-                    chunk_total,
-                    act_groups,
-                    act_mask,
-                    local_bins,
-                    local_counts,
-                )
-            } else {
-                G::rmb_build_block_indexed(
-                    rmb,
-                    &leaf_indices[c_start..c_end],
-                    chunk_grads,
-                    chunk_total,
-                    act_groups,
-                    act_mask,
-                    local_bins,
-                    local_counts,
-                )
-            };
-            if let Err(err) = res
-                && tid < first_err_idx.fetch_min(tid, Ordering::Relaxed)
+        {
+            let mut scratch_slots: [ThreadScratchSlot<'_>; MAX_PARALLEL_SLOTS] =
+                [const { Mutex::new(None) }; MAX_PARALLEL_SLOTS];
+            for (p_idx, padded_scratch) in thread_scratch
+                .as_padded_mut_slice()
+                .iter_mut()
+                .take(parts)
+                .enumerate()
             {
-                *first_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                *scratch_slots[p_idx]
+                    .get_mut()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(&mut padded_scratch.value);
             }
-        })?;
+            let next_part = AtomicUsize::new(0);
+
+            pool.broadcast_up_to(parts, |_tid, _| {
+                loop {
+                    let p_idx = next_part.fetch_add(1, Ordering::Relaxed);
+                    if p_idx >= parts {
+                        break;
+                    }
+                    let Some(scratch) = scratch_slots[p_idx]
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    else {
+                        continue;
+                    };
+                    let c_start = p_idx * base_rows + p_idx.min(rem_rows);
+                    let c_end = c_start + base_rows + usize::from(p_idx < rem_rows);
+                    let chunk_grads = if is_contiguous {
+                        &grads_all[range.start + c_start..range.start + c_end]
+                    } else {
+                        &ordered_grads[c_start..c_end]
+                    };
+                    let mut chunk_total = HistBin::zero();
+                    for &gh in chunk_grads {
+                        gh.accumulate_into(&mut chunk_total);
+                    }
+                    scratch.chunk_total = chunk_total;
+
+                    let local_bins = scratch.local_hist.as_mut_slice();
+                    let local_counts = scratch.local_counts.as_mut_slice();
+
+                    let res = if is_contiguous {
+                        G::rmb_build_block_contiguous(
+                            rmb,
+                            (range.start + c_start)..(range.start + c_end),
+                            chunk_grads,
+                            chunk_total,
+                            act_groups,
+                            act_mask,
+                            local_bins,
+                            local_counts,
+                        )
+                    } else {
+                        G::rmb_build_block_indexed(
+                            rmb,
+                            &leaf_indices[c_start..c_end],
+                            chunk_grads,
+                            chunk_total,
+                            act_groups,
+                            act_mask,
+                            local_bins,
+                            local_counts,
+                        )
+                    };
+                    if let Err(err) = res
+                        && p_idx < first_err_idx.fetch_min(p_idx, Ordering::Relaxed)
+                    {
+                        *first_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                    }
+                }
+            });
+        }
 
         if first_err_idx.load(Ordering::Relaxed) != usize::MAX {
             return Err(take_parallel_error(first_err, "build_leaf_histogram_fast"));
@@ -4968,14 +5091,22 @@ impl GbdtWorkspace {
     ) -> Result<()> {
         let leaf_rows = range.len;
         let n_active_groups = active_exec_groups.len();
-        let active_threads = if !allow_parallel
-            || n_active_groups <= 1
-            || pool.num_threads() <= 1
-            || leaf_rows.saturating_mul(n_active_groups) < MIN_PARALLEL_HIST_WORK
-        {
+        let mut total_weight = 0usize;
+        let mut thread_work = 0usize;
+        let grad_bytes = core::mem::size_of::<G>();
+        let active_threads = if !allow_parallel || n_active_groups <= 1 || pool.num_threads() <= 1 {
             1
         } else {
-            pool.num_threads().min(n_active_groups)
+            for &g_u32 in active_exec_groups {
+                let prof = &exec_group_profiles[g_u32 as usize];
+                total_weight =
+                    total_weight.saturating_add(prof.estimate_weight(leaf_rows, total_rows));
+                thread_work = thread_work
+                    .saturating_add(prof.estimate_thread_work(leaf_rows, total_rows, grad_bytes));
+            }
+            (thread_work / HIST_WORK_PER_THREAD)
+                .min(pool.num_threads())
+                .min(n_active_groups)
         };
 
         let columns = dataset.columns();
@@ -5017,20 +5148,22 @@ impl GbdtWorkspace {
             active_exec_groups,
             leaf_rows,
             total_rows,
+            total_weight,
             dst_bins,
             dst_counts,
             active_threads,
             &mut slots,
             &mut order,
         );
+        let eff_threads = active_threads.min(num_units);
 
         let next_task = AtomicUsize::new(0);
         let order_slice = &order[..num_units];
         let first_err_idx = AtomicUsize::new(usize::MAX);
         let first_err: Mutex<Option<ArborError>> = Mutex::new(None);
 
-        pool.broadcast(|tid, _| {
-            if tid >= num_units {
+        pool.broadcast_up_to(eff_threads, |tid, _| {
+            if tid >= eff_threads {
                 return;
             }
             loop {
@@ -5187,13 +5320,23 @@ impl GbdtWorkspace {
     ) -> Result<()> {
         let leaf_rows = range.len;
         let n_active_groups = active_exec_groups.len();
-        let active_threads = if n_active_groups <= 1
-            || pool.num_threads() <= 1
-            || leaf_rows.saturating_mul(n_active_groups) < MIN_PARALLEL_HIST_WORK
-        {
+        let mut total_weight = 0usize;
+        let mut thread_work = 0usize;
+        let grad_bytes = core::mem::size_of::<G>();
+        let active_threads = if n_active_groups <= 1 || pool.num_threads() <= 1 {
             1
         } else {
-            pool.num_threads().min(n_active_groups)
+            for &g_u32 in active_exec_groups {
+                let prof = &exec_group_profiles[g_u32 as usize];
+                total_weight =
+                    total_weight.saturating_add(prof.estimate_weight(leaf_rows, total_rows));
+                thread_work = thread_work
+                    .saturating_add(prof.estimate_thread_work(leaf_rows, total_rows, grad_bytes));
+            }
+            // Deterministic multi-block does per-block 1-buffer builds + merges (~1.5x single-pass).
+            (thread_work.saturating_mul(3) / (2 * HIST_WORK_PER_THREAD))
+                .min(pool.num_threads())
+                .min(n_active_groups)
         };
 
         let columns = dataset.columns();
@@ -5244,20 +5387,22 @@ impl GbdtWorkspace {
             active_exec_groups,
             leaf_rows,
             total_rows,
+            total_weight,
             dst_bins,
             dst_counts,
             active_threads,
             &mut slots,
             &mut order,
         );
+        let eff_threads = active_threads.min(num_units);
 
         let next_task = AtomicUsize::new(0);
         let order_slice = &order[..num_units];
         let first_err_idx = AtomicUsize::new(usize::MAX);
         let first_err: Mutex<Option<ArborError>> = Mutex::new(None);
 
-        thread_scratch.for_each_thread(pool, |tid, scratch| {
-            if tid >= num_units {
+        thread_scratch.for_each_dynamic(pool, eff_threads, 1, |_tid, scratch, _range| {
+            if next_task.load(Ordering::Relaxed) >= num_units {
                 return;
             }
             let tmp_bins = scratch.col_block_hist.as_mut_slice();
@@ -5479,47 +5624,70 @@ impl GbdtWorkspace {
             } else {
                 let first_err_idx = AtomicUsize::new(usize::MAX);
                 let first_err: Mutex<Option<ArborError>> = Mutex::new(None);
+                let mut scratch_slots: [ThreadScratchSlot<'_>; MAX_PARALLEL_SLOTS] =
+                    [const { Mutex::new(None) }; MAX_PARALLEL_SLOTS];
+                for (w_idx, padded_scratch) in thread_scratch
+                    .as_padded_mut_slice()
+                    .iter_mut()
+                    .take(wave_len)
+                    .enumerate()
+                {
+                    *scratch_slots[w_idx]
+                        .get_mut()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(&mut padded_scratch.value);
+                }
+                let next_blk = AtomicUsize::new(0);
 
-                thread_scratch.for_each_thread(pool, |tid, scratch| {
-                    if tid >= wave_len {
-                        return;
-                    }
-                    let b = wave_start + tid;
-                    let b_start = b * b_row;
-                    let b_end = (b_start + b_row).min(leaf_rows);
-                    let bt = block_totals[b];
-                    let local_bins = scratch.local_hist.as_mut_slice();
-                    let local_counts = scratch.local_counts.as_mut_slice();
+                pool.broadcast_up_to(wave_len, |_tid, _| {
+                    loop {
+                        let w_idx = next_blk.fetch_add(1, Ordering::Relaxed);
+                        if w_idx >= wave_len {
+                            break;
+                        }
+                        let Some(scratch) = scratch_slots[w_idx]
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                        else {
+                            continue;
+                        };
+                        let b = wave_start + w_idx;
+                        let b_start = b * b_row;
+                        let b_end = (b_start + b_row).min(leaf_rows);
+                        let bt = block_totals[b];
+                        let local_bins = scratch.local_hist.as_mut_slice();
+                        let local_counts = scratch.local_counts.as_mut_slice();
 
-                    let res = if is_contiguous {
-                        G::rmb_build_block_contiguous(
-                            rmb,
-                            (range.start + b_start)..(range.start + b_end),
-                            &grads_all[range.start + b_start..range.start + b_end],
-                            bt,
-                            act_groups,
-                            act_mask,
-                            local_bins,
-                            local_counts,
-                        )
-                    } else {
-                        G::rmb_build_block_indexed(
-                            rmb,
-                            &leaf_indices[b_start..b_end],
-                            &ordered_grads[b_start..b_end],
-                            bt,
-                            act_groups,
-                            act_mask,
-                            local_bins,
-                            local_counts,
-                        )
-                    };
-                    if let Err(err) = res
-                        && tid < first_err_idx.fetch_min(tid, Ordering::Relaxed)
-                    {
-                        *first_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                        let res = if is_contiguous {
+                            G::rmb_build_block_contiguous(
+                                rmb,
+                                (range.start + b_start)..(range.start + b_end),
+                                &grads_all[range.start + b_start..range.start + b_end],
+                                bt,
+                                act_groups,
+                                act_mask,
+                                local_bins,
+                                local_counts,
+                            )
+                        } else {
+                            G::rmb_build_block_indexed(
+                                rmb,
+                                &leaf_indices[b_start..b_end],
+                                &ordered_grads[b_start..b_end],
+                                bt,
+                                act_groups,
+                                act_mask,
+                                local_bins,
+                                local_counts,
+                            )
+                        };
+                        if let Err(err) = res
+                            && w_idx < first_err_idx.fetch_min(w_idx, Ordering::Relaxed)
+                        {
+                            *first_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                        }
                     }
-                })?;
+                });
 
                 if first_err_idx.load(Ordering::Relaxed) != usize::MAX {
                     return Err(take_parallel_error(
@@ -5586,24 +5754,29 @@ impl GbdtWorkspace {
             let mut slots: [FeatureHistChunkSlot<'_>; MAX_HIST_WORK_UNITS] =
                 [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_HIST_WORK_UNITS];
             let mut order = [0u8; MAX_HIST_WORK_UNITS];
+            let merge_threads = pool
+                .num_threads()
+                .min(n_active)
+                .min((total_active_bins.saturating_mul(wave_len) / 2_048).max(2));
             let num_units = distribute_feature_hist_work_units(
                 layout_feats,
                 tree_features,
                 total_active_bins,
                 dst_bins,
                 dst_counts,
-                pool.num_threads(),
+                merge_threads,
                 &mut slots,
                 &mut order,
             );
+            let eff_threads = merge_threads.min(num_units);
 
             let next_task = AtomicUsize::new(0);
             let order_slice = &order[..num_units];
             let first_err_idx = AtomicUsize::new(usize::MAX);
             let first_err: Mutex<Option<ArborError>> = Mutex::new(None);
 
-            pool.broadcast(|tid, _| {
-                if tid >= num_units {
+            pool.broadcast_up_to(eff_threads, |tid, _| {
+                if tid >= eff_threads {
                     return;
                 }
                 loop {
@@ -5665,13 +5838,13 @@ impl GbdtWorkspace {
             .saturating_mul(4)
             .min(nb.div_ceil(16))
             .clamp(1, MAX_PARALLEL_SLOTS);
-        let slots: [BinRangeChunkSlot<'_>; MAX_PARALLEL_SLOTS] =
+        let mut slots: [BinRangeChunkSlot<'_>; MAX_PARALLEL_SLOTS] =
             [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_PARALLEL_SLOTS];
 
         let mut rest_b = &mut dst_bins[off..off + nb];
         let mut rest_c = &mut dst_counts[off..off + nb];
         let mut cur = 0usize;
-        for (cid, slot) in slots.iter().take(num_chunks).enumerate() {
+        for (cid, slot) in slots.iter_mut().take(num_chunks).enumerate() {
             let remaining = nb - cur;
             let remaining_parts = num_chunks - cid;
             let len = if remaining_parts == 1 {
@@ -5684,7 +5857,7 @@ impl GbdtWorkspace {
             };
             let (hb, tb) = rest_b.split_at_mut(len);
             let (hc, tc) = rest_c.split_at_mut(len);
-            *slot.lock().unwrap_or_else(|e| e.into_inner()) =
+            *slot.get_mut().unwrap_or_else(|e| e.into_inner()) =
                 Some((off + cur..off + cur + len, hb, hc));
             cur += len;
             rest_b = tb;
@@ -5694,7 +5867,8 @@ impl GbdtWorkspace {
         let next_chunk = AtomicUsize::new(0);
         let first_err_idx = AtomicUsize::new(usize::MAX);
         let first_err: Mutex<Option<ArborError>> = Mutex::new(None);
-        pool.broadcast(|tid, _| {
+        let eff_threads = pool.num_threads().min(num_chunks);
+        pool.broadcast_up_to(eff_threads, |tid, _| {
             if tid >= num_chunks {
                 return;
             }
@@ -5793,9 +5967,29 @@ impl GbdtWorkspace {
         let total_active_bins = self.total_active_bins;
         let fused_feat_mask = &self.fused_feat_mask;
 
-        let run_parallel = pool.num_threads() > 1
-            && (tree_features.len() >= PARALLEL_SPLIT_MIN_FEATURES
-                || (total_active_bins >= PARALLEL_BIN_WORK_THRESHOLD && tree_features.len() > 1));
+        let n_scans = 1usize + usize::from(smaller_can_split);
+        let bounds_constrained =
+            !small_node.bounds.is_unconstrained() || !large_node.bounds.is_unconstrained();
+        let scan_one = if bounds_constrained {
+            self.tree_split_scan_work_one
+                .max(total_active_bins.saturating_mul(28))
+        } else {
+            self.tree_split_scan_work_one
+        };
+        let est_work_ns = total_active_bins.saturating_add(n_scans.saturating_mul(scan_one));
+        let sized_threads = if pool.num_threads() <= 1
+            || tree_features.len() <= 1
+            || (tree_features.len() < PARALLEL_SPLIT_MIN_FEATURES
+                && total_active_bins < PARALLEL_BIN_WORK_THRESHOLD)
+        {
+            1
+        } else {
+            (est_work_ns / SPLIT_WORK_NS_PER_THREAD)
+                .min(pool.num_threads())
+                .min(tree_features.len())
+                .min(MAX_PARALLEL_SLOTS)
+        };
+        let run_parallel = sized_threads > 1;
 
         let ((p_bins, p_counts), (s_bins, s_counts)) = self
             .arena
@@ -6000,11 +6194,11 @@ impl GbdtWorkspace {
             total_active_bins,
             p_bins,
             p_counts,
-            pool.num_threads(),
+            sized_threads,
             &mut slots,
             &mut order,
         );
-        let active_threads = pool.num_threads().min(num_units);
+        let active_threads = sized_threads.min(num_units);
 
         let next_task = AtomicUsize::new(0);
         let order_slice = &order[..num_units];
@@ -6014,26 +6208,29 @@ impl GbdtWorkspace {
         let small_bins_ref: &[HistBin] = s_bins;
         let small_counts_ref: &[u32] = s_counts;
 
+        for sc in self.arena.thread_scratch.iter_mut().take(active_threads) {
+            sc.best_split = None;
+            sc.best_is_cat = false;
+            sc.split_err = None;
+            sc.split_err_feat = usize::MAX;
+            sc.best_split_large = None;
+            sc.best_is_cat_large = false;
+            sc.split_err_large = None;
+            sc.split_err_feat_large = usize::MAX;
+            sc.split_ws.clear_best_categorical();
+            sc.best_cat_left_bins_large.clear();
+        }
+
         self.arena
             .thread_scratch
-            .for_each_thread(pool, |tid, scratch| {
-                scratch.best_split = None;
-                scratch.best_is_cat = false;
-                scratch.split_err = None;
-                scratch.split_err_feat = usize::MAX;
-                scratch.best_split_large = None;
-                scratch.best_is_cat_large = false;
-                scratch.split_err_large = None;
-                scratch.split_err_feat_large = usize::MAX;
-                if tid >= active_threads {
+            .for_each_dynamic(pool, active_threads, 1, |_tid, scratch, _range| {
+                if next_task.load(Ordering::Relaxed) >= num_units {
                     return;
                 }
-                scratch.split_ws.clear_best_categorical();
-                scratch.best_cat_left_bins_large.clear();
-                let mut local_small_best: Option<CandidateSplit> = None;
-                let mut local_small_is_cat = false;
-                let mut local_large_best: Option<CandidateSplit> = None;
-                let mut local_large_is_cat = false;
+                let mut local_small_best: Option<CandidateSplit> = scratch.best_split;
+                let mut local_small_is_cat = scratch.best_is_cat;
+                let mut local_large_best: Option<CandidateSplit> = scratch.best_split_large;
+                let mut local_large_is_cat = scratch.best_is_cat_large;
 
                 loop {
                     let task_pos = next_task.fetch_add(1, Ordering::Relaxed);
@@ -6413,7 +6610,50 @@ impl GbdtWorkspace {
         let layout_feats = self.layout.features();
         let node_features = &self.node_features;
 
-        if n_node_feats < PARALLEL_SPLIT_MIN_FEATURES || pool.num_threads() <= 1 {
+        let active_threads =
+            if n_node_feats < PARALLEL_SPLIT_MIN_FEATURES || pool.num_threads() <= 1 {
+                1
+            } else {
+                let est_work_ns = if n_node_feats == self.tree_features.len() {
+                    if parent_bounds.is_unconstrained() {
+                        self.tree_split_scan_work_one
+                    } else {
+                        self.tree_split_scan_work_one
+                            .max(self.total_active_bins.saturating_mul(28))
+                    }
+                } else {
+                    let base_num_fast = reg.reg_alpha == 0.0
+                        && reg.max_delta_step.is_none()
+                        && reg.path_smooth == 0.0
+                        && parent_bounds.is_unconstrained();
+                    let mut w = 0usize;
+                    for &f in node_features {
+                        let nb = usize::from(layout_feats[f].num_bins);
+                        let meta = &col_metas[f];
+                        let mono_sign = mono_constraints.get(f).copied().unwrap_or(0);
+                        let fw = match meta.kind {
+                            FeatureKind::Numerical => {
+                                if base_num_fast && !meta.has_missing && mono_sign == 0 {
+                                    nb.saturating_mul(2)
+                                } else {
+                                    nb.saturating_mul(28)
+                                }
+                            }
+                            FeatureKind::Categorical { .. } => {
+                                nb.saturating_mul(48).saturating_add(256)
+                            }
+                        };
+                        w = w.saturating_add(fw);
+                    }
+                    w
+                };
+                (est_work_ns / SPLIT_WORK_NS_PER_THREAD)
+                    .min(pool.num_threads())
+                    .min(n_node_feats)
+                    .min(MAX_PARALLEL_SLOTS)
+            };
+
+        if active_threads <= 1 {
             let (slot_bins, slot_counts) = self.arena.histograms.get_slot_and_counts(slot)?;
             self.main_split_ws.clear_best_categorical();
             let mut best: Option<CandidateSplit> = None;
@@ -6500,24 +6740,28 @@ impl GbdtWorkspace {
         }
 
         let (slot_bins, slot_counts) = self.arena.histograms.get_slot_and_counts(slot)?;
-        let active_threads = pool.num_threads().min(n_node_feats);
         let chunk_size = (n_node_feats / active_threads.saturating_mul(4)).clamp(1, 16);
         let next_feat = AtomicUsize::new(0);
         let first_err_feat = AtomicUsize::new(usize::MAX);
 
-        self.arena
-            .thread_scratch
-            .for_each_thread(pool, |tid, scratch| {
-                scratch.best_split = None;
-                scratch.best_is_cat = false;
-                scratch.split_err = None;
-                scratch.split_err_feat = usize::MAX;
-                if tid >= active_threads {
+        for sc in self.arena.thread_scratch.iter_mut().take(active_threads) {
+            sc.best_split = None;
+            sc.best_is_cat = false;
+            sc.split_err = None;
+            sc.split_err_feat = usize::MAX;
+            sc.split_ws.clear_best_categorical();
+        }
+
+        self.arena.thread_scratch.for_each_dynamic(
+            pool,
+            active_threads,
+            1,
+            |_tid, scratch, _range| {
+                if next_feat.load(Ordering::Relaxed) >= n_node_feats {
                     return;
                 }
-                scratch.split_ws.clear_best_categorical();
-                let mut local_best: Option<CandidateSplit> = None;
-                let mut local_is_cat = false;
+                let mut local_best: Option<CandidateSplit> = scratch.best_split;
+                let mut local_is_cat = scratch.best_is_cat;
 
                 loop {
                     let start = next_feat.fetch_add(chunk_size, Ordering::Relaxed);
@@ -6600,7 +6844,8 @@ impl GbdtWorkspace {
                 }
                 scratch.best_split = local_best;
                 scratch.best_is_cat = local_is_cat;
-            })?;
+            },
+        )?;
 
         let mut earliest_err_feat = usize::MAX;
         let mut earliest_err: Option<ArborError> = None;
@@ -7079,7 +7324,11 @@ impl GbdtWorkspace {
             }
 
             let next_chunk = AtomicUsize::new(0);
-            pool.broadcast(|tid, _| {
+            let eff_threads = pool
+                .num_threads()
+                .min(actual_chunks)
+                .min((n_rows.saturating_mul(k) / 4_096).max(2));
+            pool.broadcast_up_to(eff_threads, |tid, _| {
                 if tid >= actual_chunks {
                     return;
                 }
@@ -7181,7 +7430,7 @@ impl GbdtWorkspace {
             return Ok(());
         }
 
-        let slots: [OobScoreChunkSlot<'_>; MAX_PARALLEL_SLOTS] =
+        let mut slots: [OobScoreChunkSlot<'_>; MAX_PARALLEL_SLOTS] =
             [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_PARALLEL_SLOTS];
         let base = oob_indices.len() / num_chunks;
         let rem = oob_indices.len() % num_chunks;
@@ -7189,7 +7438,7 @@ impl GbdtWorkspace {
         let mut score_base_row = 0usize;
         let mut idx_pos = 0usize;
 
-        for (cid, slot) in slots.iter().take(num_chunks).enumerate() {
+        for (cid, slot) in slots.iter_mut().take(num_chunks).enumerate() {
             let chunk_len = base + usize::from(cid < rem);
             let chunk_end = idx_pos + chunk_len;
             let split_row = if cid + 1 < num_chunks {
@@ -7199,7 +7448,7 @@ impl GbdtWorkspace {
             };
             let take_rows = split_row - score_base_row;
             let (head, tail) = rest_scores.split_at_mut(take_rows * k);
-            *slot.lock().unwrap_or_else(|e| e.into_inner()) =
+            *slot.get_mut().unwrap_or_else(|e| e.into_inner()) =
                 Some((idx_pos..chunk_end, score_base_row, head));
             score_base_row = split_row;
             rest_scores = tail;
@@ -7209,8 +7458,9 @@ impl GbdtWorkspace {
         let next_chunk = AtomicUsize::new(0);
         let first_err_idx = AtomicUsize::new(usize::MAX);
         let first_err: Mutex<Option<ArborError>> = Mutex::new(None);
+        let eff_threads = pool.num_threads().min(num_chunks);
 
-        pool.broadcast(|tid, _| {
+        pool.broadcast_up_to(eff_threads, |tid, _| {
             if tid >= num_chunks {
                 return;
             }
@@ -7305,17 +7555,17 @@ impl GbdtWorkspace {
             return Ok(());
         }
 
-        let slots: [OobScoreChunkSlot<'_>; MAX_PARALLEL_SLOTS] =
+        let mut slots: [OobScoreChunkSlot<'_>; MAX_PARALLEL_SLOTS] =
             [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_PARALLEL_SLOTS];
         let base = n_val / num_chunks;
         let rem = n_val % num_chunks;
         let mut rest_scores: &mut [f64] = val_scores;
         let mut row_start = 0usize;
 
-        for (cid, slot) in slots.iter().take(num_chunks).enumerate() {
+        for (cid, slot) in slots.iter_mut().take(num_chunks).enumerate() {
             let len = base + usize::from(cid < rem);
             let (head, tail) = rest_scores.split_at_mut(len * k);
-            *slot.lock().unwrap_or_else(|e| e.into_inner()) =
+            *slot.get_mut().unwrap_or_else(|e| e.into_inner()) =
                 Some((row_start..row_start + len, row_start, head));
             row_start += len;
             rest_scores = tail;
@@ -7324,8 +7574,9 @@ impl GbdtWorkspace {
         let next_chunk = AtomicUsize::new(0);
         let first_err_idx = AtomicUsize::new(usize::MAX);
         let first_err: Mutex<Option<ArborError>> = Mutex::new(None);
+        let eff_threads = pool.num_threads().min(num_chunks);
 
-        pool.broadcast(|tid, _| {
+        pool.broadcast_up_to(eff_threads, |tid, _| {
             if tid >= num_chunks {
                 return;
             }
@@ -7417,24 +7668,25 @@ impl GbdtWorkspace {
             return Ok(());
         }
 
-        let slots: [OobScoreChunkSlot<'_>; MAX_PARALLEL_SLOTS] =
+        let mut slots: [OobScoreChunkSlot<'_>; MAX_PARALLEL_SLOTS] =
             [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_PARALLEL_SLOTS];
         let base = n_val_rows / num_chunks;
         let rem = n_val_rows % num_chunks;
         let mut rest_scores: &mut [f64] = val_scores;
         let mut row_start = 0usize;
 
-        for (cid, slot) in slots.iter().take(num_chunks).enumerate() {
+        for (cid, slot) in slots.iter_mut().take(num_chunks).enumerate() {
             let len = base + usize::from(cid < rem);
             let (head, tail) = rest_scores.split_at_mut(len * k);
-            *slot.lock().unwrap_or_else(|e| e.into_inner()) =
+            *slot.get_mut().unwrap_or_else(|e| e.into_inner()) =
                 Some((row_start..row_start + len, row_start, head));
             row_start += len;
             rest_scores = tail;
         }
 
         let next_chunk = AtomicUsize::new(0);
-        pool.broadcast(|tid, _| {
+        let eff_threads = pool.num_threads().min(num_chunks);
+        pool.broadcast_up_to(eff_threads, |tid, _| {
             if tid >= num_chunks {
                 return;
             }
@@ -7727,6 +7979,7 @@ fn distribute_exec_group_hist_work_units<'a>(
     active_exec_groups: &[u32],
     leaf_rows: usize,
     total_rows: usize,
+    total_weight: usize,
     dst_bins: &'a mut [HistBin],
     dst_counts: &'a mut [u32],
     active_threads: usize,
@@ -7736,15 +7989,8 @@ fn distribute_exec_group_hist_work_units<'a>(
     let n_active = active_exec_groups.len();
     let max_units = n_active.min(MAX_HIST_WORK_UNITS);
     let target_units = active_threads
-        .saturating_mul(3)
+        .saturating_mul(2)
         .clamp(active_threads.min(max_units), max_units);
-
-    let mut total_weight = 0usize;
-    for &g_u32 in active_exec_groups {
-        total_weight = total_weight.saturating_add(
-            exec_group_profiles[g_u32 as usize].estimate_weight(leaf_rows, total_rows),
-        );
-    }
 
     let mut unit_weights = [0usize; MAX_HIST_WORK_UNITS];
     let mut rest_bins = dst_bins;

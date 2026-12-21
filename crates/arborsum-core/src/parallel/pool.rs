@@ -21,19 +21,23 @@ pub const MAX_POOL_THREADS: usize = 4096;
 
 /// Default busy-wait spin iterations before parking on OS condition variable.
 ///
-/// Tuned (`2048` `PAUSE` hints ≈ 6–10 µs on modern x86_64) to stay spin-hot across
-/// multi-core barrier hops and small/medium tree leaves without risking infinite-spin
-/// preemption livelock.
+/// Tuned (`32_768` `PAUSE` hints ≈ 100–140 µs on modern x86_64) so active workers bridge
+/// short inline/subset leaf stages without falling into `futex_wait`/`futex_wake` kernel
+/// syscalls mid-tree, while excess unarmed workers do not reset their spin counter on subset
+/// epochs and park cleanly once idle.
 #[cfg(not(miri))]
-pub const DEFAULT_SPIN_ITERS: u32 = 2048;
+pub const DEFAULT_SPIN_ITERS: u32 = 32_768;
 
 /// Reduced busy-wait spin iterations under Miri so interpreter execution exercises both
 /// spinning and parking without excessive interpreter overhead.
 #[cfg(miri)]
 pub const DEFAULT_SPIN_ITERS: u32 = 4;
 
-/// Sentinel epoch published in [`Drop`] to instruct all worker threads to exit cleanly.
-const SHUTDOWN_EPOCH: u64 = u64::MAX;
+/// Sentinel packed state published in [`Drop`] to instruct all worker threads to exit cleanly.
+const SHUTDOWN_STATE: u64 = u64::MAX;
+
+/// Maximum 48-bit epoch counter before packing `(epoch << 16) | active_workers`.
+const MAX_PACKED_EPOCH: u64 = (u64::MAX >> 16) - 1;
 
 /// Monotonic generator assigning every [`ThreadPool`] instance a unique non-zero identity.
 static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
@@ -321,8 +325,9 @@ unsafe fn idle_worker(_ctx: *const (), _tid: usize) {}
 unsafe fn run_task_worker<T: WorkerTask>(ctx: *const (), tid: usize) {
     let task_ptr = ctx.cast::<T>();
     // SAFETY: `ctx` was created via `core::ptr::from_ref` from a live `&T` (`T: Sync`) on the
-    // dispatcher's stack before publishing the current epoch with `SeqCst`, and the dispatcher's
-    // `EpochGuard` blocks stack-frame exit (even on unwind) until all workers signal `done_count`.
+    // dispatcher's stack before publishing `shared.state` with `Release`, and the dispatcher's
+    // `EpochGuard` blocks stack-frame exit (even on unwind) until every armed worker publishes
+    // matching `done_epoch` observed with `Acquire`.
     let task = unsafe { &*task_ptr };
     task.exec(tid);
 }
@@ -345,23 +350,50 @@ impl RawJob {
     }
 }
 
+/// Per-worker cache-isolated completion and cold-park synchronization state.
+///
+/// Broadcast dispatch uses a single shared `SharedState::state` cache line (`(epoch << 16) |
+/// active_workers`) plus a 64-worker `parked_mask`, while each armed worker signals completion on
+/// its own 128-byte [`CachePadded`] `done_epoch` line (eliminating 13-way `LOCK XADD` cache-line
+/// serialization and per-worker dispatch fan-out writes).
+struct WorkerSlot {
+    /// Highest epoch completed by this worker (`0` initially).
+    done_epoch: AtomicU64,
+    /// Fallback parked flag used only when `worker_idx >= 64`.
+    parked_hi: AtomicBool,
+    /// Cold-path per-worker wakeup mutex and condvar (untouched while worker spins).
+    wake_mu: Mutex<()>,
+    wake_cv: Condvar,
+}
+
+impl WorkerSlot {
+    fn new() -> Self {
+        Self {
+            done_epoch: AtomicU64::new(0),
+            parked_hi: AtomicBool::new(false),
+            wake_mu: Mutex::new(()),
+            wake_cv: Condvar::new(),
+        }
+    }
+}
+
 /// Synchronization and job-publication state shared between dispatcher and background workers.
 struct SharedState {
     spin_iters: u32,
     num_workers: usize,
-    /// Monotonic generation counter: `0` initially, `+1` per epoch, `SHUTDOWN_EPOCH` on drop.
-    epoch: CachePadded<AtomicU64>,
-    /// Number of workers currently parked inside `wake_cv.wait`.
-    parked_workers: CachePadded<AtomicUsize>,
-    /// Number of workers that have finished the current epoch (`0..=num_workers`).
-    done_count: CachePadded<AtomicUsize>,
+    /// Single-cache-line broadcast state: `(epoch << 16) | (active_workers as u64)`, or
+    /// `SHUTDOWN_STATE` (`u64::MAX`) on drop.
+    state: CachePadded<AtomicU64>,
+    /// Bitmask of parked workers `0..64` (`1 << w_idx` set while worker `w_idx` is parked).
+    parked_mask: CachePadded<AtomicU64>,
+    /// Count of parked workers with `w_idx >= 64` (`0` for all `<= 65`-thread pools).
+    parked_extra: CachePadded<AtomicUsize>,
+    /// Per-worker completion & wakeup slots indexed by `worker_tid - 1` (`0..num_workers`).
+    workers: Box<[CachePadded<WorkerSlot>]>,
     /// Flag indicating the dispatcher thread is parked inside `done_cv.wait`.
     caller_parked: CachePadded<AtomicBool>,
-    /// Active job descriptor written by dispatcher between epochs and read by workers during epoch.
+    /// Active job descriptor written by dispatcher between epochs and read by armed workers.
     job: CacheLineAligned<UnsafeCell<RawJob>>,
-    /// Cold-path wakeup mutex and condvar (untouched while workers spin).
-    wake_mu: Mutex<()>,
-    wake_cv: Condvar,
     /// Cold-path completion mutex and condvar (untouched while workers finish within spin budget).
     done_mu: Mutex<()>,
     done_cv: Condvar,
@@ -378,25 +410,29 @@ struct SharedState {
 unsafe impl Send for SharedState {}
 
 // SAFETY: Concurrent access to `job` is strictly governed by the epoch barrier protocol:
-// the dispatcher (serialized by `PoolRuntime::dispatch_lock`) writes `job` only before
-// publishing `epoch` with `SeqCst` and resets it only after observing `done_count == num_workers`
-// with `Acquire`/`SeqCst`. Workers only read `job` after synchronizing-with `epoch` and before
-// incrementing `done_count` with `SeqCst`.
+// the dispatcher (serialized by `PoolRuntime::dispatch_lock`) writes `job` only before publishing
+// `state = (next_epoch << 16) | active_workers` (`Release`) and resets `job` only after observing
+// `workers[i].done_epoch == next_epoch` (`Acquire`) for every armed worker `i in 0..active_workers`
+// (unarmed workers `i >= active_workers` never read `job` for that epoch). Armed workers only read
+// `job` after `Acquire`-observing `(next_epoch, active_workers)` with `i < active_workers` and
+// before `Release`-storing `done_epoch = next_epoch`.
 #[allow(unsafe_code)]
 unsafe impl Sync for SharedState {}
 
 impl SharedState {
     fn new(num_workers: usize, spin_iters: u32) -> Self {
+        let workers: Vec<CachePadded<WorkerSlot>> = (0..num_workers)
+            .map(|_| CachePadded::new(WorkerSlot::new()))
+            .collect();
         Self {
             spin_iters,
             num_workers,
-            epoch: CachePadded::new(AtomicU64::new(0)),
-            parked_workers: CachePadded::new(AtomicUsize::new(0)),
-            done_count: CachePadded::new(AtomicUsize::new(0)),
+            state: CachePadded::new(AtomicU64::new(0)),
+            parked_mask: CachePadded::new(AtomicU64::new(0)),
+            parked_extra: CachePadded::new(AtomicUsize::new(0)),
+            workers: workers.into_boxed_slice(),
             caller_parked: CachePadded::new(AtomicBool::new(false)),
             job: CacheLineAligned::new(UnsafeCell::new(RawJob::idle())),
-            wake_mu: Mutex::new(()),
-            wake_cv: Condvar::new(),
             done_mu: Mutex::new(()),
             done_cv: Condvar::new(),
             has_panic: AtomicBool::new(false),
@@ -405,20 +441,49 @@ impl SharedState {
     }
 }
 
-/// RAII barrier guard ensuring all workers finish reading the caller's stack task before
+/// RAII barrier guard ensuring all armed workers finish reading the caller's stack task before
 /// the dispatcher's stack frame can return or unwind.
 struct EpochGuard<'a> {
     shared: &'a SharedState,
+    expected_epoch: u64,
+    active_workers: usize,
 }
 
 impl<'a> EpochGuard<'a> {
     #[inline]
-    fn arm(shared: &'a SharedState, next_epoch: u64) -> Self {
-        let guard = Self { shared };
-        shared.epoch.store(next_epoch, Ordering::SeqCst);
-        if shared.parked_workers.load(Ordering::SeqCst) != 0 {
-            let _wake_guard = shared.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
-            shared.wake_cv.notify_all();
+    fn arm(shared: &'a SharedState, next_epoch: u64, active_workers: usize) -> Self {
+        let guard = Self {
+            shared,
+            expected_epoch: next_epoch,
+            active_workers,
+        };
+        let packed = (next_epoch << 16) | (active_workers as u64);
+        shared.state.store(packed, Ordering::Release);
+        // Full `SeqCst` store-load barrier pairing with each worker's cold-path `parked_mask` +
+        // `SeqCst` fence + `state.load(Acquire)` Dekker protocol to prevent lost wakeups.
+        core::sync::atomic::fence(Ordering::SeqCst);
+
+        let active_mask = if active_workers >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << active_workers) - 1
+        };
+        let mut parked_active = shared.parked_mask.load(Ordering::Acquire) & active_mask;
+        while parked_active != 0 {
+            let w_idx = parked_active.trailing_zeros() as usize;
+            parked_active &= parked_active - 1;
+            let slot = &shared.workers[w_idx].value;
+            let _wake_guard = slot.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
+            slot.wake_cv.notify_one();
+        }
+        if active_workers > 64 && shared.parked_extra.load(Ordering::Acquire) != 0 {
+            for w_idx in 64..active_workers {
+                let slot = &shared.workers[w_idx].value;
+                if slot.parked_hi.load(Ordering::Acquire) {
+                    let _wake_guard = slot.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
+                    slot.wake_cv.notify_one();
+                }
+            }
         }
         guard
     }
@@ -426,42 +491,47 @@ impl<'a> EpochGuard<'a> {
 
 impl Drop for EpochGuard<'_> {
     fn drop(&mut self) {
-        let num_workers = self.shared.num_workers;
-        let mut done = self.shared.done_count.load(Ordering::Acquire);
-        if done < num_workers {
-            for _ in 0..self.shared.spin_iters {
-                core::hint::spin_loop();
-                done = self.shared.done_count.load(Ordering::Acquire);
-                if done >= num_workers {
-                    break;
+        let expected_ep = self.expected_epoch;
+        for w_idx in 0..self.active_workers {
+            let slot = &self.shared.workers[w_idx].value;
+            let mut done = slot.done_epoch.load(Ordering::Acquire);
+            if done != expected_ep {
+                for _ in 0..self.shared.spin_iters {
+                    core::hint::spin_loop();
+                    done = slot.done_epoch.load(Ordering::Acquire);
+                    if done == expected_ep {
+                        break;
+                    }
                 }
             }
-        }
-        if done < num_workers {
-            let mut guard = self
-                .shared
-                .done_mu
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            self.shared.caller_parked.store(true, Ordering::SeqCst);
-            while self.shared.done_count.load(Ordering::SeqCst) < num_workers {
-                guard = self
+            if done != expected_ep {
+                let mut guard = self
                     .shared
-                    .done_cv
-                    .wait(guard)
+                    .done_mu
+                    .lock()
                     .unwrap_or_else(|e| e.into_inner());
+                self.shared.caller_parked.store(true, Ordering::Release);
+                core::sync::atomic::fence(Ordering::SeqCst);
+                while slot.done_epoch.load(Ordering::Acquire) != expected_ep {
+                    guard = self
+                        .shared
+                        .done_cv
+                        .wait(guard)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+                self.shared.caller_parked.store(false, Ordering::Relaxed);
+                drop(guard);
             }
-            self.shared.caller_parked.store(false, Ordering::Relaxed);
-            drop(guard);
         }
 
         let job_ptr = self.shared.job.value.get();
         #[allow(unsafe_code)]
         {
-            // SAFETY: `done_count == num_workers` has been observed with `Acquire`/`SeqCst`,
-            // synchronizing-with every worker's `done_count.fetch_add(1, SeqCst)` via the
-            // release sequence, and the dispatcher holds `dispatch_lock`. No worker can read
-            // `job` until the next epoch is published.
+            // SAFETY: `workers[w_idx].done_epoch == expected_ep` has been observed with `Acquire`
+            // for every armed worker `w_idx in 0..active_workers`, synchronizing-with each armed
+            // worker's `done_epoch.store(active_ep, Release)`, while unarmed workers never read
+            // `job` in this epoch and the dispatcher holds `dispatch_lock`. No worker can read
+            // `job` until a subsequent epoch publishes a new `state`.
             unsafe {
                 job_ptr.write(RawJob::idle());
             }
@@ -471,45 +541,81 @@ impl Drop for EpochGuard<'_> {
 
 fn worker_main(shared: Arc<SharedState>, pool_id: u64, worker_tid: usize) {
     let _tls_guard = TlsPoolGuard::push(pool_id);
+    let w_idx = worker_tid - 1;
+    let slot = &shared.workers[w_idx].value;
+    let my_bit: u64 = if w_idx < 64 { 1u64 << w_idx } else { 0 };
     let mut last_epoch: u64 = 0;
 
     loop {
-        let mut observed = shared.epoch.load(Ordering::Acquire);
-        if observed == last_epoch {
-            for _ in 0..shared.spin_iters {
-                core::hint::spin_loop();
-                observed = shared.epoch.load(Ordering::Acquire);
-                if observed != last_epoch {
-                    break;
+        let mut spins_used: u32 = 0;
+        let active_ep = loop {
+            let st = shared.state.load(Ordering::Acquire);
+            if st == SHUTDOWN_STATE {
+                return;
+            }
+            let ep = st >> 16;
+            let act = (st & 0xFFFF) as usize;
+            if ep != last_epoch {
+                if w_idx < act {
+                    break ep;
                 }
+                // Subset epoch excluding this worker: advance `last_epoch` without resetting
+                // `spins_used` so excess workers park cleanly once their spin budget expires.
+                last_epoch = ep;
             }
-        }
+            if spins_used < shared.spin_iters {
+                core::hint::spin_loop();
+                spins_used += 1;
+                continue;
+            }
 
-        if observed == last_epoch {
-            let mut guard = shared.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
-            shared.parked_workers.fetch_add(1, Ordering::SeqCst);
-            observed = shared.epoch.load(Ordering::SeqCst);
-            while observed == last_epoch {
-                guard = shared
-                    .wake_cv
-                    .wait(guard)
-                    .unwrap_or_else(|e| e.into_inner());
-                observed = shared.epoch.load(Ordering::Acquire);
+            let mut guard = slot.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
+            if my_bit != 0 {
+                shared.parked_mask.fetch_or(my_bit, Ordering::Release);
+            } else {
+                slot.parked_hi.store(true, Ordering::Release);
+                shared.parked_extra.fetch_add(1, Ordering::Release);
             }
-            shared.parked_workers.fetch_sub(1, Ordering::Relaxed);
+            core::sync::atomic::fence(Ordering::SeqCst);
+
+            let woken_ep = loop {
+                let st_now = shared.state.load(Ordering::Acquire);
+                if st_now == SHUTDOWN_STATE {
+                    if my_bit != 0 {
+                        shared.parked_mask.fetch_and(!my_bit, Ordering::Relaxed);
+                    } else {
+                        slot.parked_hi.store(false, Ordering::Relaxed);
+                        shared.parked_extra.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    return;
+                }
+                let ep_now = st_now >> 16;
+                let act_now = (st_now & 0xFFFF) as usize;
+                if ep_now != last_epoch {
+                    if w_idx < act_now {
+                        break ep_now;
+                    }
+                    last_epoch = ep_now;
+                }
+                guard = slot.wake_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+            };
+
+            if my_bit != 0 {
+                shared.parked_mask.fetch_and(!my_bit, Ordering::Relaxed);
+            } else {
+                slot.parked_hi.store(false, Ordering::Relaxed);
+                shared.parked_extra.fetch_sub(1, Ordering::Relaxed);
+            }
             drop(guard);
-        }
-
-        if observed == SHUTDOWN_EPOCH {
-            return;
-        }
+            break woken_ep;
+        };
 
         let job_ptr = shared.job.value.get();
         #[allow(unsafe_code)]
         let job = {
-            // SAFETY: Observing `observed != last_epoch` with `Acquire`/`SeqCst`
-            // synchronizes-with the dispatcher's `epoch.store(next_epoch, SeqCst)` after it
-            // wrote `shared.job`, and `done_count` has not yet been incremented for this epoch.
+            // SAFETY: Observing `(active_ep, act)` with `w_idx < act` on `shared.state` via
+            // `Acquire` synchronizes-with the dispatcher's `state.store(packed, Release)` after
+            // writing `shared.job`, and `slot.done_epoch` has not yet been updated to `active_ep`.
             unsafe { job_ptr.read() }
         };
 
@@ -518,32 +624,33 @@ fn worker_main(shared: Arc<SharedState>, pool_id: u64, worker_tid: usize) {
             let ctx = job.ctx;
             #[allow(unsafe_code)]
             {
-                // SAFETY: `job` was read within the synchronized epoch prior to signaling
-                // `done_count`; `ctx` points to a live `Sync` task on the dispatcher's stack
+                // SAFETY: `job` was read within the synchronized epoch prior to storing
+                // `slot.done_epoch`; `ctx` points to a live `Sync` task on the dispatcher's stack
                 // kept alive by `EpochGuard`, and `worker_tid` uniquely identifies this worker.
                 unsafe { run(ctx, worker_tid) };
             }
         }));
 
         if let Err(payload) = res {
-            let mut slot = shared.panic_slot.lock().unwrap_or_else(|e| e.into_inner());
-            let leftover = if slot.is_none() {
-                *slot = Some(payload);
+            let mut p_slot = shared.panic_slot.lock().unwrap_or_else(|e| e.into_inner());
+            let leftover = if p_slot.is_none() {
+                *p_slot = Some(payload);
                 None
             } else {
                 Some(payload)
             };
-            drop(slot);
+            drop(p_slot);
             shared.has_panic.store(true, Ordering::Relaxed);
             if let Some(extra) = leftover {
                 let _ = std::panic::catch_unwind(AssertUnwindSafe(move || drop(extra)));
             }
         }
 
-        last_epoch = observed;
+        last_epoch = active_ep;
 
-        let prev = shared.done_count.fetch_add(1, Ordering::SeqCst);
-        if prev + 1 == shared.num_workers && shared.caller_parked.load(Ordering::SeqCst) {
+        slot.done_epoch.store(active_ep, Ordering::Release);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if shared.caller_parked.load(Ordering::Acquire) {
             let _done_guard = shared.done_mu.lock().unwrap_or_else(|e| e.into_inner());
             shared.done_cv.notify_one();
         }
@@ -552,7 +659,8 @@ fn worker_main(shared: Arc<SharedState>, pool_id: u64, worker_tid: usize) {
 
 struct PoolRuntime {
     shared: Arc<SharedState>,
-    dispatch_lock: Mutex<()>,
+    /// Serializes concurrent external dispatches and holds the monotonic pool epoch counter.
+    dispatch_lock: Mutex<u64>,
     workers: Vec<JoinHandle<()>>,
 }
 
@@ -626,7 +734,7 @@ impl ThreadPool {
             spin_iters,
             runtime: Some(PoolRuntime {
                 shared: Arc::clone(&shared),
-                dispatch_lock: Mutex::new(()),
+                dispatch_lock: Mutex::new(0u64),
                 workers: Vec::with_capacity(num_workers),
             }),
         };
@@ -701,7 +809,7 @@ impl ThreadPool {
             active_threads,
             f: &f,
         };
-        if !self.try_dispatch_task(&task) {
+        if !self.try_dispatch_task(&task, active_threads) {
             let _inline_guard = TlsPoolGuard::push(self.pool_id);
             f(0..len);
         }
@@ -711,7 +819,7 @@ impl ThreadPool {
     ///
     /// Passes `(thread_id, chunk_range)` where `0 <= thread_id < self.num_threads()`.
     /// Fast cores claim consecutive chunks via an atomic cursor without stalling behind slower
-    /// cores.
+    /// cores, while waking at most `len.div_ceil(chunk_size.max(1))` threads.
     /// - If `len == 0`, returns immediately without invoking `f`.
     /// - If `self.num_threads() == 1`, `len <= chunk_size.max(1)`, or called re-entrantly from
     ///   within this pool, executes `f(0, 0..len)` inline on the calling thread with zero barrier
@@ -724,7 +832,8 @@ impl ThreadPool {
             return;
         }
         let step = chunk_size.max(1).min(len);
-        if self.num_threads == 1 || len <= step || is_pool_active(self.pool_id) {
+        let active_threads = self.num_threads.min(len.div_ceil(step));
+        if active_threads <= 1 || is_pool_active(self.pool_id) {
             f(0, 0..len);
             return;
         }
@@ -732,13 +841,53 @@ impl ThreadPool {
         let task = DynamicTask {
             len,
             step,
-            use_fast_fetch_add: len <= usize::MAX / (self.num_threads + 2),
+            use_fast_fetch_add: len <= usize::MAX / (active_threads + 2),
             next_idx: CachePadded::new(AtomicUsize::new(0)),
             f: &f,
         };
-        if !self.try_dispatch_task(&task) {
+        if !self.try_dispatch_task(&task, active_threads) {
             let _inline_guard = TlsPoolGuard::push(self.pool_id);
             f(0, 0..len);
+        }
+    }
+
+    /// Executes `f(thread_id, active_threads)` once for each `thread_id` in
+    /// `0..self.num_threads().min(max_threads)`, leaving excess workers parked.
+    ///
+    /// - If `max_threads == 0`, returns immediately without invoking `f`.
+    /// - If `self.num_threads().min(max_threads) == 1`, executes `f(0, 1)` inline with zero
+    ///   synchronization.
+    /// - If called re-entrantly from within this pool, executes
+    ///   `for tid in 0..active_threads { f(tid, active_threads); }` sequentially on the calling
+    ///   thread to uphold the execution contract without deadlocking.
+    pub fn broadcast_up_to<F>(&self, max_threads: usize, f: F)
+    where
+        F: Fn(usize, usize) + Sync,
+    {
+        if max_threads == 0 {
+            return;
+        }
+        let active_threads = self.num_threads.min(max_threads);
+        if active_threads == 1 {
+            f(0, 1);
+            return;
+        }
+        if is_pool_active(self.pool_id) {
+            for tid in 0..active_threads {
+                f(tid, active_threads);
+            }
+            return;
+        }
+
+        let task = BroadcastTask {
+            num_threads: active_threads,
+            f: &f,
+        };
+        if !self.try_dispatch_task(&task, active_threads) {
+            let _inline_guard = TlsPoolGuard::push(self.pool_id);
+            for tid in 0..active_threads {
+                f(tid, active_threads);
+            }
         }
     }
 
@@ -753,42 +902,30 @@ impl ThreadPool {
     where
         F: Fn(usize, usize) + Sync,
     {
-        if self.num_threads == 1 {
-            f(0, 1);
-            return;
-        }
-        if is_pool_active(self.pool_id) {
-            for tid in 0..self.num_threads {
-                f(tid, self.num_threads);
-            }
-            return;
-        }
-
-        let task = BroadcastTask {
-            num_threads: self.num_threads,
-            f: &f,
-        };
-        if !self.try_dispatch_task(&task) {
-            let _inline_guard = TlsPoolGuard::push(self.pool_id);
-            for tid in 0..self.num_threads {
-                f(tid, self.num_threads);
-            }
-        }
+        self.broadcast_up_to(self.num_threads, f);
     }
 
-    /// Dispatches a stack-allocated task across all worker threads and thread `0`.
+    /// Dispatches a stack-allocated task across thread `0` and the first `active_threads - 1`
+    /// background worker threads, leaving remaining workers undisturbed.
     ///
     /// Returns `false` only when called from within another active pool while this pool's
     /// `dispatch_lock` is already held elsewhere, instructing the caller to fall back to inline
     /// execution to avoid cross-pool AB-BA deadlocks.
-    fn try_dispatch_task<T: WorkerTask>(&self, task: &T) -> bool {
+    fn try_dispatch_task<T: WorkerTask>(&self, task: &T, active_threads: usize) -> bool {
         let Some(runtime) = self.runtime.as_ref() else {
             task.exec(0);
             return true;
         };
+        let active_workers = active_threads
+            .saturating_sub(1)
+            .min(runtime.shared.num_workers);
+        if active_workers == 0 {
+            task.exec(0);
+            return true;
+        }
 
         let nested = is_any_pool_active();
-        let dispatch_guard = if nested {
+        let mut epoch_counter = if nested {
             match runtime.dispatch_lock.try_lock() {
                 Ok(guard) => guard,
                 Err(TryLockError::Poisoned(err)) => err.into_inner(),
@@ -809,14 +946,13 @@ impl ThreadPool {
         let tls_guard = TlsPoolGuard::push(self.pool_id);
 
         let shared = &runtime.shared;
-        let prev_epoch = shared.epoch.load(Ordering::Relaxed);
-        let next_epoch = prev_epoch.wrapping_add(1);
+        let next_epoch = epoch_counter.wrapping_add(1);
         assert!(
-            next_epoch < SHUTDOWN_EPOCH,
+            next_epoch <= MAX_PACKED_EPOCH,
             "ThreadPool epoch counter exhausted"
         );
+        *epoch_counter = next_epoch;
 
-        shared.done_count.store(0, Ordering::Relaxed);
         let epoch_task = EpochTask {
             task,
             ancestors: ancestors.as_ref(),
@@ -826,13 +962,14 @@ impl ThreadPool {
         #[allow(unsafe_code)]
         {
             // SAFETY: Caller holds `dispatch_lock` and no worker is active in an epoch
-            // (all prior workers synchronized via `done_count` before the previous epoch ended).
+            // (all previously armed workers synchronized via their `done_epoch` before the
+            // prior epoch ended).
             unsafe {
                 job_ptr.write(raw_job);
             }
         }
 
-        let epoch_guard = EpochGuard::arm(shared, next_epoch);
+        let epoch_guard = EpochGuard::arm(shared, next_epoch, active_workers);
 
         let caller_res = std::panic::catch_unwind(AssertUnwindSafe(|| {
             task.exec(0);
@@ -854,7 +991,7 @@ impl ThreadPool {
         };
 
         drop(tls_guard);
-        drop(dispatch_guard);
+        drop(epoch_counter);
 
         if let Err(caller_payload) = caller_res {
             drop(worker_panic);
@@ -871,14 +1008,29 @@ impl ThreadPool {
 impl Drop for ThreadPool {
     fn drop(&mut self) {
         if let Some(mut runtime) = self.runtime.take() {
-            runtime.shared.epoch.store(SHUTDOWN_EPOCH, Ordering::SeqCst);
+            runtime
+                .shared
+                .state
+                .store(SHUTDOWN_STATE, Ordering::Release);
+            core::sync::atomic::fence(Ordering::SeqCst);
+            let mut parked_lo = runtime.shared.parked_mask.load(Ordering::Acquire);
+            while parked_lo != 0 {
+                let w_idx = parked_lo.trailing_zeros() as usize;
+                parked_lo &= parked_lo - 1;
+                let slot = &runtime.shared.workers[w_idx].value;
+                let _wake_guard = slot.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
+                slot.wake_cv.notify_one();
+            }
+            if runtime.shared.num_workers > 64
+                && runtime.shared.parked_extra.load(Ordering::Acquire) != 0
             {
-                let _wake_guard = runtime
-                    .shared
-                    .wake_mu
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                runtime.shared.wake_cv.notify_all();
+                for slot_padded in runtime.shared.workers.iter().skip(64) {
+                    let slot = &slot_padded.value;
+                    if slot.parked_hi.load(Ordering::Acquire) {
+                        let _wake_guard = slot.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
+                        slot.wake_cv.notify_one();
+                    }
+                }
             }
             for handle in runtime.workers.drain(..) {
                 let _ = handle.join();
@@ -990,7 +1142,102 @@ mod tests {
 
         // Verify zero worker epochs were dispatched during inline bypasses.
         let runtime = pool.runtime.as_ref().expect("4T pool has runtime");
-        assert_eq!(runtime.shared.epoch.load(Ordering::Acquire), 0);
+        assert_eq!(runtime.shared.state.load(Ordering::Acquire), 0);
+        for slot in runtime.shared.workers.iter() {
+            assert_eq!(slot.value.done_epoch.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[test]
+    fn pool_subset_dispatch_leaves_excess_workers_undisturbed() {
+        let pool = ThreadPool::with_spin_iters(6, 0).expect("6T spin=0 pool must succeed");
+        thread::yield_now();
+
+        let mask = AtomicUsize::new(0);
+        pool.broadcast_up_to(0, |_, _| {
+            mask.fetch_or(1, Ordering::Relaxed);
+        });
+        assert_eq!(mask.load(Ordering::Relaxed), 0);
+
+        pool.broadcast_up_to(1, |tid, n| {
+            assert_eq!(tid, 0);
+            assert_eq!(n, 1);
+            mask.fetch_or(1, Ordering::Relaxed);
+        });
+        assert_eq!(mask.load(Ordering::Relaxed), 1);
+
+        mask.store(0, Ordering::Relaxed);
+        pool.broadcast_up_to(3, |tid, n| {
+            assert_eq!(n, 3);
+            assert!(tid < 3);
+            mask.fetch_or(1usize << tid, Ordering::Relaxed);
+        });
+        assert_eq!(mask.load(Ordering::Relaxed), 0b111);
+
+        // Only workers 0 and 1 (threads 1 and 2) executed epoch 1; workers 2..5 stayed at 0!
+        let runtime = pool.runtime.as_ref().expect("6T pool has runtime");
+        assert_eq!(
+            runtime.shared.workers[0]
+                .value
+                .done_epoch
+                .load(Ordering::Acquire),
+            1
+        );
+        assert_eq!(
+            runtime.shared.workers[1]
+                .value
+                .done_epoch
+                .load(Ordering::Acquire),
+            1
+        );
+        for w_idx in 2..5 {
+            assert_eq!(
+                runtime.shared.workers[w_idx]
+                    .value
+                    .done_epoch
+                    .load(Ordering::Acquire),
+                0
+            );
+        }
+
+        // `for_each_dynamic` with 2 chunks on a 6T pool runs only 2 threads (worker 0).
+        let dyn_sum = AtomicUsize::new(0);
+        pool.for_each_dynamic(10, 5, |tid, range| {
+            assert!(tid < 2, "expected tid < 2, got {tid}");
+            dyn_sum.fetch_add(range.sum::<usize>(), Ordering::Relaxed);
+        });
+        assert_eq!(dyn_sum.load(Ordering::Relaxed), (0..10).sum::<usize>());
+        assert_eq!(
+            runtime.shared.workers[0]
+                .value
+                .done_epoch
+                .load(Ordering::Acquire),
+            2
+        );
+        assert_eq!(
+            runtime.shared.workers[1]
+                .value
+                .done_epoch
+                .load(Ordering::Acquire),
+            1
+        );
+
+        // Subsequent full-width `broadcast` wakes all 5 workers cleanly to epoch 3.
+        let full_mask = AtomicUsize::new(0);
+        pool.broadcast(|tid, n| {
+            assert_eq!(n, 6);
+            full_mask.fetch_or(1usize << tid, Ordering::Relaxed);
+        });
+        assert_eq!(full_mask.load(Ordering::Relaxed), (1usize << 6) - 1);
+        for w_idx in 0..5 {
+            assert_eq!(
+                runtime.shared.workers[w_idx]
+                    .value
+                    .done_epoch
+                    .load(Ordering::Acquire),
+                3
+            );
+        }
     }
 
     #[test]
@@ -1432,7 +1679,7 @@ mod tests {
             next_idx: CachePadded::new(AtomicUsize::new(0)),
             f: &f,
         };
-        assert!(pool.try_dispatch_task(&guarded_task));
+        assert!(pool.try_dispatch_task(&guarded_task, pool.num_threads()));
         for hit in &hits_guarded {
             assert_eq!(hit.load(Ordering::Relaxed), 1);
         }
