@@ -41,6 +41,10 @@ use arborsum_bench::report::{
 use arborsum_bench::rivals_bench::{
     RivalsBenchConfig, RivalsScale, RivalsSuite, render_rivals_bench_markdown, run_rivals_bench,
 };
+use arborsum_bench::rivals_ext_bench::{
+    RivalsExtBenchConfig, RivalsExtScale, RivalsExtSuite, render_rivals_ext_bench_markdown,
+    run_rivals_ext_bench, run_rivals_ext_scale_worker,
+};
 use arborsum_bench::v02_bench::{
     V02BenchConfig, V02Scale, V02Suite, render_v02_bench_markdown, run_v02_bench,
 };
@@ -94,6 +98,9 @@ enum Command {
     /// Run cross-ecosystem R forest & statistical forest benchmarks vs `ranger` and `grf`.
     #[command(name = "bench-r-rivals")]
     BenchRRivals(BenchRRivalsArgs),
+    /// Run extended rival benchmarks: 4-regime inference (ONNX/lleaves/Treelite/YDF), real datasets, and large-scale GBDT.
+    #[command(name = "bench-rivals-ext")]
+    BenchRivalsExt(BenchRivalsExtArgs),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -231,6 +238,16 @@ impl From<ScaleArg> for RivalsScale {
 }
 
 impl From<ScaleArg> for RRivalsScale {
+    fn from(value: ScaleArg) -> Self {
+        match value {
+            ScaleArg::Smoke => Self::Smoke,
+            ScaleArg::Standard => Self::Standard,
+            ScaleArg::Full => Self::Full,
+        }
+    }
+}
+
+impl From<ScaleArg> for RivalsExtScale {
     fn from(value: ScaleArg) -> Self {
         match value {
             ScaleArg::Smoke => Self::Smoke,
@@ -1297,6 +1314,79 @@ struct BenchRRivalsArgs {
     md_out: Option<PathBuf>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum RivalsExtSuiteArg {
+    /// Run all three extended rival suites (`inference`, `real`, `scale`).
+    #[value(name = "all")]
+    All,
+    /// Suite 1: 4-regime inference comparison vs ONNX/lleaves/Treelite/YDF/LGB/XGB/CB.
+    #[value(name = "inference")]
+    Inference,
+    /// Suite 2: Real-world public datasets (California Housing & Covertype).
+    #[value(name = "real")]
+    Real,
+    /// Suite 3: Large-scale synthetic GBDT scaling (250k x 64 & 1M x 32, det vs non-det).
+    #[value(name = "scale")]
+    Scale,
+}
+
+impl From<RivalsExtSuiteArg> for RivalsExtSuite {
+    fn from(value: RivalsExtSuiteArg) -> Self {
+        match value {
+            RivalsExtSuiteArg::All => Self::All,
+            RivalsExtSuiteArg::Inference => Self::Inference,
+            RivalsExtSuiteArg::Real => Self::Real,
+            RivalsExtSuiteArg::Scale => Self::Scale,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct BenchRivalsExtArgs {
+    /// Extended rival suite selector (`all`, `inference`, `real`, `scale`).
+    #[arg(long, value_enum, default_value_t = RivalsExtSuiteArg::All)]
+    suite: RivalsExtSuiteArg,
+    /// Dataset scale tier (`--smoke` overrides this to `smoke`).
+    #[arg(long, value_enum, default_value_t = ScaleArg::Standard)]
+    scale: ScaleArg,
+    /// Explicit N-thread count (omitted auto-detects L3-coherent cores).
+    #[arg(long)]
+    threads: Option<usize>,
+    /// Measurement repeat count (defaults to `1` in smoke, `3` in standard, `5` in full; `0` rejected).
+    #[arg(long)]
+    repeats: Option<usize>,
+    /// Busy-wait spin iterations before OS condition-variable parking.
+    #[arg(long, default_value_t = DEFAULT_SPIN_ITERS)]
+    spin_iters: u32,
+    /// Master deterministic PRNG seed.
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    /// Run fast smoke dimensions for CI and quick verification.
+    #[arg(long, default_value_t = false)]
+    smoke: bool,
+    /// Explicit Python interpreter path (overrides `ARBORSUM_BENCH_PYTHON` and `PATH`).
+    #[arg(long)]
+    python_bin: Option<PathBuf>,
+    /// Out-of-repo public dataset cache directory (overrides `ARBORSUM_BENCH_DATA_DIR`).
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+    /// Optional explicit path to `tools/rival_ext_driver.py`.
+    #[arg(long)]
+    driver_script: Option<PathBuf>,
+    /// Optional persistent working directory for binary splits and exported models.
+    #[arg(long)]
+    work_dir: Option<PathBuf>,
+    /// Optional path to write structured JSON report.
+    #[arg(long)]
+    json_out: Option<PathBuf>,
+    /// Optional path to write GitHub-Flavored Markdown report.
+    #[arg(long)]
+    md_out: Option<PathBuf>,
+    /// Internal single-target worker used to measure isolated ArborSum peak RSS in Suite 3.
+    #[arg(long, hide = true)]
+    scale_worker: Option<String>,
+}
+
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Generate(args) => {
@@ -1632,6 +1722,35 @@ fn run(cli: Cli) -> Result<()> {
             };
             let report = run_r_rivals_bench(&cfg)?;
             let md = render_r_rivals_bench_markdown(&report);
+            print!("{md}");
+            if let Some(md_path) = &args.md_out {
+                write_text_file(&md, md_path)?;
+            }
+            if let Some(json_path) = &args.json_out {
+                write_json_file(&report, json_path)?;
+            }
+            Ok(())
+        }
+        Command::BenchRivalsExt(args) => {
+            if let Some(spec) = args.scale_worker {
+                return run_rivals_ext_scale_worker(&spec);
+            }
+            let cfg = RivalsExtBenchConfig {
+                suite: args.suite.into(),
+                scale: args.scale.into(),
+                threads: args.threads,
+                repeats: args.repeats,
+                spin_iters: args.spin_iters,
+                seed: args.seed,
+                smoke: args.smoke,
+                python_bin: args.python_bin,
+                data_dir: args.data_dir,
+                driver_script: args.driver_script,
+                work_dir: args.work_dir,
+                isolate_arborsum_scale_rss: true,
+            };
+            let report = run_rivals_ext_bench(&cfg)?;
+            let md = render_rivals_ext_bench_markdown(&report);
             print!("{md}");
             if let Some(md_path) = &args.md_out {
                 write_text_file(&md, md_path)?;

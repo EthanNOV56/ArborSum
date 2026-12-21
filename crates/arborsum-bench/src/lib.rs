@@ -37,6 +37,10 @@
 //!   `arborsum-forest` against R `ranger` (RF & ExtraTrees, Reg/Clf, 8k & 50k) and R `grf`
 //!   (Honest `regression_forest` + `SparseKernelWeights` vs `grf::get_forest_weights()`)
 //!   (`arborsum-bench bench-r-rivals`).
+//! - [`rivals_ext_bench`]: Extended cross-ecosystem rival harness covering 4-regime inference
+//!   (ONNX Runtime, `lleaves`, Treelite, YDF, LightGBM, XGBoost, CatBoost), real-world public
+//!   datasets (California Housing, Covertype), and large-scale synthetic GBDT scaling
+//!   (`arborsum-bench bench-rivals-ext`).
 //! - [`oracle`]: OSS-clean binary discovery and aligned LightGBM + `xgb_oracle` benchmarking.
 //! - [`report`]: Structured `serde_json` and GitHub-Flavored Markdown report rendering.
 
@@ -56,4 +60,5 @@ pub mod perf;
 pub mod r_rivals_bench;
 pub mod report;
 pub mod rivals_bench;
+pub mod rivals_ext_bench;
 pub mod v02_bench;
