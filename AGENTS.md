@@ -14,6 +14,7 @@ Prioritize **correctness, numerical accuracy, CPU performance, then composabilit
 2. **Replace, don't append:** Never leave dead shims, parallel legacy code paths, or uncalled `pub` helpers behind after a refactor.
 3. **Strict honesty:** Never claim an unbuilt crate, unverified numerical parity, or unexecuted benchmark as complete. Distinguish measured numbers from estimates.
 4. **Explicit failure semantics:** Reject invalid inputs, unsupported configurations, and degenerate states with structured errors rather than silently clamping or producing `NaN`/`inf`.
+5. **Portability & anti-overfitting red line (no machine- or benchmark-specific hacking):** Every optimization in library crates must be a principled, first-principles algorithm (e.g., cache-hierarchy tiling, portable/runtime-dispatched SIMD kernels, lock-free synchronization, guided/dynamic load balancing, work-proportional thread sizing) that generalizes across homogeneous servers (`x86_64`/`aarch64`), heterogeneous P/E CPUs, and arbitrary thread counts (`1..N`). Strictly forbid hardcoded host core counts, CPU-model sniffing, benchmark/dataset-shape triggers, or unprincipled single-machine magic constants tuned to a specific development host or benchmark suite.
 
 ---
 
@@ -73,5 +74,6 @@ Not every `pub` getter or builder warrants a standalone benchmark, but every hot
   - `cargo clippy --workspace --all-targets -- -D warnings` passes cleanly.
   - Every new or modified **Tier A** hot path, kernel, objective, split strategy, view layout, or SHAP mode ships with an **independent oracle** (§4), a **`1T` + `NT` benchmark entry** in `arborsum-bench` (§5), and **cross-ecosystem rival parity & speed verification** (against mature rivals like LightGBM, XGBoost, CatBoost, scikit-learn, or upstream `shap` via portable, out-of-repo-discoverable `arborsum-bench` drivers) wherever an equivalent exists.
   - Unsafe primitives pass scalar-equivalence differential tests and Miri/ASan checks where changed.
+  - **Portability & anti-local-hacking audit:** Performance changes contain zero hardcoded host core counts, CPU-model sniffing, benchmark/dataset-shape triggers, or unprincipled single-machine magic constants (§1.5); heuristics are justified by first-principles algorithmic or cache-hierarchy invariants.
   - Benchmark changes report reproducible `--release` timings and hardware-counter observations (`perf stat` when investigating hot paths).
 - **OSS hygiene red line:** Never commit machine-local absolute paths, personal notes, credentials, local `[patch]` overrides, or temporary scratch files. Every relative markdown link in `README.md`, `AGENTS.md`, and `docs/**` must point to an existing tracked file.
