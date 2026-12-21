@@ -103,6 +103,26 @@ bench-m6 *args:
 bench-m7 *args:
     cargo run --release -p arborsum-bench -- bench-m7 {{args}}
 
+# Run Tier-A v0.2.1 regression benchmarks across Binning, Core Kernels, GBDT, Forest, and SHAP
+bench-v02 *args:
+    cargo run --release -p arborsum-bench -- bench-v02 {{args}}
+
+# Sync the reproducible uv Python rival environment (pass `--extra ext` for ONNX/lleaves/Treelite/YDF)
+bench-py-sync *args:
+    uv sync --project crates/arborsum-bench/tools --frozen {{args}}
+
+# Run cross-ecosystem Python rival parity and 1T/NT speed benchmarks (LightGBM, XGBoost, CatBoost, scikit-learn, shap)
+bench-rivals *args:
+    cargo run --release -p arborsum-bench -- bench-rivals {{args}}
+
+# Run cross-ecosystem R forest rival benchmarks (ranger, grf)
+bench-r-rivals *args:
+    cargo run --release -p arborsum-bench -- bench-r-rivals {{args}}
+
+# Run extended cross-ecosystem rival benchmarks (4-regime inference, real datasets, large-scale GBDT)
+bench-rivals-ext *args:
+    cargo run --release -p arborsum-bench -- bench-rivals-ext {{args}}
+
 # Verify topological Crates.io packaging and dry-run publishing across all 5 publishable crates
 publish-check:
     cargo package --workspace --list
