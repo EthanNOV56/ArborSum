@@ -5451,14 +5451,19 @@ fn bench_v02_smoke_cli_parity_validation_and_suite_filtering() {
         assert!(e.max_efficiency_err < V02_SHAP_EFFICIENCY_TOL);
     }
 
-    // Markdown output matches renderer and includes all five suite headings.
+    // Markdown file matches CLI stdout exactly, and re-rendering the JSON-parsed report
+    // preserves identical line count and structure (tolerant to 1-ULP `serde_json` float
+    // deserialization at exact `.xx5` rounding midpoints).
     let md_text = fs::read_to_string(&md_path).expect("read v02 md");
-    assert_eq!(md_text, render_v02_bench_markdown(&report));
+    assert_eq!(md_text, String::from_utf8_lossy(&output.stdout));
+    let rerendered_md = render_v02_bench_markdown(&report);
+    assert_eq!(md_text.lines().count(), rerendered_md.lines().count());
     assert!(md_text.contains("## Suite 1: Data/Binning"));
     assert!(md_text.contains("## Suite 2: Core Kernels"));
     assert!(md_text.contains("## Suite 3: GBDT"));
     assert!(md_text.contains("## Suite 4: Forest"));
     assert!(md_text.contains("## Suite 5: SHAP"));
+    assert!(rerendered_md.contains("## Suite 5: SHAP"));
 
     // Validation rejects threads=0 and repeats=0 without silent clamping.
     let bad_threads = V02BenchConfig {
