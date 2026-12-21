@@ -57,7 +57,7 @@ RowMajorView / ColMajorView / CsrView (zero-copy RowBlockView)
    ├──► GbdtWorkspace (zero-alloc arena, Gbdt / Rf / Dart, F32 or F64 GradHess):
    │      • ParallelMode::Auto -> RowMajorMultiValBin (L1 dTLB <= 256 KiB) or ColWise LPT work-stealing
    │      • Histogram accumulation (f32 GradHess or f64 GradHessF64 -> f64 HistBin + u32 counts)
-   │      • Guarded subtraction (sub_depth < 8, 2^20 ratio guard -> NeedsRecompute fallback)
+   │      • Guarded subtraction (sub_depth < 32, 2^20 ratio guard -> NeedsRecompute fallback)
    │      • Split evaluation (exact -2*obj(w), Fisher categorical, monotone & interaction constraints)
    │      • DataPartition::split (branchless AVX2/scalar DoubleIndexBuf ping-pong)
    │      • Optional L1/Mape/Quantile leaf renewal & incremental EvalSet early stopping (with rtol)

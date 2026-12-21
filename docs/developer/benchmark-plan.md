@@ -81,7 +81,7 @@ Because cache residency, branch prediction, and thread-pool dispatch overhead fl
 ### 4.1 Forest & Specialized Tree Benchmarks
 Baselines: **Ranger** (C++/R), **GRF** (C++/R), **scikit-learn** (`RandomForest*`, `ExtraTrees*`, `IsolationForest`), and **YDF**.
 - **Training Throughput:** `N ∈ {10k, 100k, 500k}`, `P ∈ {20, 100, 500}`, `T ∈ {100, 500}` comparing `SplitStrategy::Histogram` vs. `SplitStrategy::Exact` and Ranger's `variance`/`gini`/`extratrees`.
-- **Statistical Forest Engine Primitives:** Measure `HonestConfig` + node-level `Relabeler` / custom split rules (`ExactSplitRule` & `HistogramSplitRule`) + clustered/stratified/paired `paired_group_size` subsampling + `ForestLeafMembership` / `SparseKernelWeights` extraction throughput and CSR memory footprint against `grf` and `ranger` tree-building throughput (domain-specific Causal/IV/Survival estimator accuracy and CI coverage are validated in downstream statistical crates, not in `arborsum-forest`).
+- **Extensible Custom Forest Engine Primitives:** Measure `HonestConfig` + node-level `Relabeler` / custom split rules (`ExactSplitRule` & `HistogramSplitRule`) + clustered/stratified/paired `paired_group_size` subsampling + `ForestLeafMembership` / `SparseKernelWeights` (including `weighted_quantiles_into`) extraction throughput and CSR memory footprint against `grf` and `ranger` tree-building throughput (domain-specific estimator accuracy and statistical inference stay in downstream crates, not in `arborsum-forest`).
 - **Isolation Forest & EIF:** ROC-AUC / PR-AUC + throughput on Credit Fraud, Shuttle, Mammography, and ForestCover anomaly benchmarks vs. scikit-learn `IsolationForest`.
 - **OOB & Importance Overhead:** Wall-time delta with OOB scoring and MDI / Nembrini corrected MDI enabled vs. disabled.
 
@@ -103,7 +103,7 @@ Extending `arborsum-core::synthetic`, these controlled generators isolate single
 | 1 | **Ultra-Sparse** | `95%`, `99%`, `99.5%` zero/default (`N = 500k, P = 500..2000`) | `SparseU8`/`SparseU16` fast path, EFB `<= 0.80×` profitability guard, CSR ingestion |
 | 2 | **High-Cardinality Categorical** | `K ∈ {32, 256, 1024, 4096}`, Zipfian vs. uniform | Fisher $O(K \log K)$ sort overhead, bitset width, ordered CTR regularization |
 | 3 | **Wide Matrices** | `P ∈ {1k, 2k, 5k, 10k}`, `N ∈ {10k, 100k}` | Column-wise LPT work-stealing, `HistogramPool` RAM vs. `estimate_training_bytes`, LLC miss rate |
-| 4 | **Deep Trees** | `max_depth ∈ {12, 16, 24, 32}`, `num_leaves ∈ {255, 1023, 4095}` | Subtraction `sub_depth < 8` & `2^20` cancellation fallback, deep-tree inference & SHAP |
+| 4 | **Deep Trees** | `max_depth ∈ {12, 16, 24, 32}`, `num_leaves ∈ {255, 1023, 4095}` | Subtraction `sub_depth < 32` & `2^20` cancellation fallback, deep-tree inference & SHAP |
 | 5 | **Skewed / Heavy-Tailed Weights** | Log-normal / Pareto weights in `[10^-6, 10^9]`, shifted `y + 1e12` | `GradHessPrecision::F32` vs. `F64` stability, catastrophic cancellation in MSE/subtraction |
 | 6 | **NaN-Heavy & Adversarial Floats** | `10%`, `50%`, `90%`, `100%` NaN; `±0.0`, subnormals, `±inf`, constant columns | `{all finite} vs {NaN}` isolation, `Trivial` 0-byte skip, zero NaN leaks into leaves |
 | 7 | **High-Class Multiclass** | `K ∈ {10, 20, 50, 100}` (`MulticlassSoftmax`, `MulticlassOva`, vector leaves) | `K`-tree-per-round memory scaling, softmax overflow stability, vector-leaf speedup |
@@ -119,7 +119,7 @@ Verification separates **(A) Imported-Model Execution Parity** (identical tree p
 | :--- | :--- | :--- | :--- |
 | **Imported Tree Inference** | LightGBM v4 `.txt`, XGBoost v3.5 `.json`/UBJ, ONNX Runtime, Treelite GTIL | `max_abs_diff`, `rmse` on raw margin & post-processed output | `<= 1e-12` (`f64` thresholds, LightGBM) / `<= 1e-5` (`f32` thresholds, XGBoost); `0` routing disagreements on non-boundary inputs |
 | **Regression GBDT** (`L2`, `L1`, `Huber`, `Mape`, `Poisson`, `Gamma`, `Tweedie`) | LightGBM, XGBoost, CatBoost | RMSE, MAE, MAPE, deviance | Within `±0.5%`–`1.0%` relative metric on shared splits; `Spearman rho >= 0.99` |
-| **Quantile & Distributional GBDT** | LightGBM, XGBoost, CatBoost | Pinball loss ($\tau \in \{0.05, 0.1, 0.5, 0.9, 0.95\}$), CRPS, empirical coverage | Pinball/CRPS within `±1%`; empirical coverage within `±2%` of nominal $\tau$; quantile monotonicity |
+| **Quantile & Multi-Output GBDT** | LightGBM, XGBoost, CatBoost | Pinball loss ($\tau \in \{0.05, 0.1, 0.5, 0.9, 0.95\}$), NLL, MultiRMSE | Pinball/NLL/MultiRMSE within `±1%`; empirical quantile monotonicity |
 | **Classification GBDT** (`Binary`, `Softmax`, `OVA`) | LightGBM, XGBoost, CatBoost, sklearn HGB | LogLoss, Brier, ROC-AUC, PR-AUC, Macro-F1 | LogLoss within `±0.5%`–`1.0%`; ROC-AUC within `±0.002` |
 | **Ranking GBDT** (`LambdaRank`, `XeNdcg`) | LightGBM, XGBoost | NDCG@{1, 3, 5, 10}, MAP | NDCG@10 within `±0.005` on MSLR-WEB10K / Yahoo LTR |
 | **Forests** (CART, RF, ET, Honest, IForest) | scikit-learn, Ranger, GRF | OOB RMSE/Acc, Test RMSE/AUC, MDI rank corr., exact single-tree split parity | Exact `Exact` CART split parity `<= 1e-10` on tie-free splits; RF/ET/IForest within `±1 SE` across seeds |

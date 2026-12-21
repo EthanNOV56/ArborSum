@@ -53,7 +53,7 @@
 - Pre-flight memory estimation: `TrainingMemoryEstimate`, `estimate_training_memory`, `estimate_training_bytes`, `estimate_quantized_training_memory`.
 - Key invariants:
   - Zero heap allocations inside tree-building iterations across all 12 objectives, `F32`/`F64` precision, `Gbdt`/`Rf`/`Dart`, and sequential prediction (verified by `crates/arborsum-gbdt/tests/zero_alloc_gbdt.rs`).
-  - `sub_depth < 8` chained subtraction cap + `SubtractionStatus::NeedsRecompute` exact recomputation fallback.
+  - `sub_depth < 32` chained subtraction cap + `SubtractionStatus::NeedsRecompute` exact recomputation fallback.
   - `ParallelMode::Auto` switches to `RowMajorMultiValBin` when slot bytes `<= 262_144`, active groups `<= 24` under `deterministic = true` (`<= max(2 * T, 24)` otherwise), and leaf rows `>= 4,096`.
   - Under `deterministic = true`, `1T == NT` to `0` ULP within each parallel mode (`ForceColWise`, `ForceRowWise`, `Auto`), plus `Unbundled == Lossless EFB` to `0` ULP within mode.
 
