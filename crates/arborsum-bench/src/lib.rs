@@ -25,6 +25,11 @@
 //! - [`m7_bench`]: Milestone M7 `arborsum-forest` throughput/OOB/ROC-AUC, `O(TLD^2)` vs `O(TLD)`
 //!   TreeSHAP depth scaling, and universal cross-model explainability benchmarks
 //!   (`arborsum-bench bench-m7`).
+//! - [`v02_bench`]: Tier-A `v0.2.1` regression benchmarks covering packed/strided `ColMajorView`
+//!   `push_pass1`, `scan_unconstrained_numerical_split`, `*_f64` & `det_block`/`det_multi_block`
+//!   histograms, leaf routing & `*_seq_into` micro-batch sweeps, GBDT `Rf`/`Dart`/`Mape`/
+//!   `MulticlassOva`/`XeNdcg`/`F64`, Forest `Exact`/`Honest`/`Custom`/`SparseKernelWeights`, and
+//!   SHAP `explain_interactions_block_into` (`arborsum-bench bench-v02`).
 //! - [`oracle`]: OSS-clean binary discovery and aligned LightGBM + `xgb_oracle` benchmarking.
 //! - [`report`]: Structured `serde_json` and GitHub-Flavored Markdown report rendering.
 
@@ -42,3 +47,4 @@ pub mod oracle;
 pub mod parity;
 pub mod perf;
 pub mod report;
+pub mod v02_bench;

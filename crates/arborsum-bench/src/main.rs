@@ -34,6 +34,9 @@ use arborsum_bench::report::{
     render_generate_markdown, render_oracle_compare_markdown, run_generate, write_json_file,
     write_text_file,
 };
+use arborsum_bench::v02_bench::{
+    V02BenchConfig, V02Scale, V02Suite, render_v02_bench_markdown, run_v02_bench,
+};
 use arborsum_core::{DEFAULT_SPIN_ITERS, Result, WorkloadKind, WorkloadScale};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
@@ -75,6 +78,9 @@ enum Command {
     /// Run Milestone M7 forest ensemble, TreeSHAP depth scaling, and cross-model explainability benchmarks.
     #[command(name = "bench-m7")]
     BenchM7(BenchM7Args),
+    /// Run Tier-A v0.2.1 regression benchmarks across Binning, Core Kernels, GBDT, Forest, and SHAP.
+    #[command(name = "bench-v02")]
+    BenchV02(BenchV02Args),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -182,6 +188,16 @@ impl From<ScaleArg> for M6Scale {
 }
 
 impl From<ScaleArg> for M7Scale {
+    fn from(value: ScaleArg) -> Self {
+        match value {
+            ScaleArg::Smoke => Self::Smoke,
+            ScaleArg::Standard => Self::Standard,
+            ScaleArg::Full => Self::Full,
+        }
+    }
+}
+
+impl From<ScaleArg> for V02Scale {
     fn from(value: ScaleArg) -> Self {
         match value {
             ScaleArg::Smoke => Self::Smoke,
@@ -1046,6 +1062,72 @@ struct BenchM7Args {
     perf_worker: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum V02SuiteArg {
+    /// Run all five Tier-A v0.2.1 regression suites (`binning`, `kernels`, `gbdt`, `forest`, `shap`).
+    #[value(name = "all")]
+    All,
+    /// Suite 1: Data/Binning (`ColMajorView` packed/strided, `RowMajorView`, `CsrView` `push_pass1`).
+    #[value(name = "binning")]
+    Binning,
+    /// Suite 2: Core Kernels (split scan, `*_f64`/`det_*` histograms, leaf predict, `*_seq_into`).
+    #[value(name = "kernels")]
+    Kernels,
+    /// Suite 3: GBDT (`Rf`, `Dart`, `Mape`, `MulticlassOva`, `XeNdcg`, `F64`, `*_seq_into`).
+    #[value(name = "gbdt")]
+    Gbdt,
+    /// Suite 4: Forest (`Exact`, `Honest`, `Custom`, `SparseKernelWeights`, `f64`, `*_seq_into`).
+    #[value(name = "forest")]
+    Forest,
+    /// Suite 5: SHAP (`explain_interactions_block_into`).
+    #[value(name = "shap")]
+    Shap,
+}
+
+impl From<V02SuiteArg> for V02Suite {
+    fn from(value: V02SuiteArg) -> Self {
+        match value {
+            V02SuiteArg::All => Self::All,
+            V02SuiteArg::Binning => Self::Binning,
+            V02SuiteArg::Kernels => Self::Kernels,
+            V02SuiteArg::Gbdt => Self::Gbdt,
+            V02SuiteArg::Forest => Self::Forest,
+            V02SuiteArg::Shap => Self::Shap,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct BenchV02Args {
+    /// Benchmark suite selector (`all`, `binning`, `kernels`, `gbdt`, `forest`, `shap`).
+    #[arg(long, value_enum, default_value_t = V02SuiteArg::All)]
+    suite: V02SuiteArg,
+    /// Dataset scale tier (`--smoke` overrides this to `smoke`).
+    #[arg(long, value_enum, default_value_t = ScaleArg::Standard)]
+    scale: ScaleArg,
+    /// Explicit thread count (omitted auto-detects L3-coherent cores via `CpuTopology::detect()`).
+    #[arg(long)]
+    threads: Option<usize>,
+    /// Measurement repeat count (defaults to `1` in smoke, `3` in standard, `5` in full; `0` rejected).
+    #[arg(long)]
+    repeats: Option<usize>,
+    /// Busy-wait spin iterations before OS condition-variable parking.
+    #[arg(long, default_value_t = DEFAULT_SPIN_ITERS)]
+    spin_iters: u32,
+    /// Master deterministic PRNG seed.
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    /// Run fast smoke dimensions and iteration counts for CI and verification.
+    #[arg(long, default_value_t = false)]
+    smoke: bool,
+    /// Optional path to write structured JSON report.
+    #[arg(long)]
+    json_out: Option<PathBuf>,
+    /// Optional path to write GitHub-Flavored Markdown report.
+    #[arg(long)]
+    md_out: Option<PathBuf>,
+}
+
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Generate(args) => {
@@ -1310,6 +1392,27 @@ fn run(cli: Cli) -> Result<()> {
             }
             let report = run_m7_bench(&cfg)?;
             let md = render_m7_bench_markdown(&report);
+            print!("{md}");
+            if let Some(md_path) = &args.md_out {
+                write_text_file(&md, md_path)?;
+            }
+            if let Some(json_path) = &args.json_out {
+                write_json_file(&report, json_path)?;
+            }
+            Ok(())
+        }
+        Command::BenchV02(args) => {
+            let cfg = V02BenchConfig {
+                suite: args.suite.into(),
+                scale: args.scale.into(),
+                threads: args.threads,
+                repeats: args.repeats,
+                spin_iters: args.spin_iters,
+                seed: args.seed,
+                smoke: args.smoke,
+            };
+            let report = run_v02_bench(&cfg)?;
+            let md = render_v02_bench_markdown(&report);
             print!("{md}");
             if let Some(md_path) = &args.md_out {
                 write_text_file(&md, md_path)?;

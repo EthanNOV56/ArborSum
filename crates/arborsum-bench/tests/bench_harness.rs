@@ -59,6 +59,11 @@ use arborsum_bench::report::{
     render_generate_markdown, render_oracle_compare_markdown, run_generate, write_json_file,
     write_text_file,
 };
+use arborsum_bench::v02_bench::{
+    V02_KERNEL_WEIGHT_SUM_TOL, V02_MICRO_BATCH_SIZES, V02_SHAP_EFFICIENCY_TOL,
+    V02_SHAP_SYMMETRY_TOL, V02BenchConfig, V02BenchReport, V02Scale, V02Suite,
+    render_v02_bench_markdown, run_v02_bench,
+};
 use arborsum_core::{
     ArborError, DEFAULT_SPIN_ITERS, FeatureKind, MAX_POOL_THREADS, SyntheticDataset, SyntheticSpec,
     WorkloadKind, WorkloadScale, is_avx2_available,
@@ -5336,4 +5341,160 @@ fn m7_t24_bench_m7_cli_smoke_reports_and_perf_worker_validation() {
     assert!(shap_only.forest.is_empty());
     assert_eq!(shap_only.shap_scaling.len(), 5);
     assert!(shap_only.cross_model.is_empty());
+}
+
+#[test]
+fn bench_v02_smoke_cli_parity_validation_and_suite_filtering() {
+    let tmp = TempDirGuard::new("bench_v02_smoke");
+    let json_path = tmp.path().join("v02_report.json");
+    let md_path = tmp.path().join("v02_report.md");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_arborsum-bench"))
+        .args([
+            "bench-v02",
+            "--smoke",
+            "--threads",
+            "2",
+            "--repeats",
+            "1",
+            "--seed",
+            "42",
+            "--json-out",
+            json_path.to_str().expect("utf8 json path"),
+            "--md-out",
+            md_path.to_str().expect("utf8 md path"),
+        ])
+        .output()
+        .expect("spawn arborsum-bench bench-v02");
+
+    assert!(
+        output.status.success(),
+        "bench-v02 CLI failed: status={}, stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let json_text = fs::read_to_string(&json_path).expect("read v02 json");
+    let report: V02BenchReport = serde_json::from_str(&json_text).expect("parse v02 json");
+    assert_eq!(report.arborsum_version, arborsum::VERSION);
+    assert_eq!(report.suite, "all");
+    assert_eq!(report.scale, "smoke");
+    assert!(report.smoke);
+    assert_eq!(report.effective_threads, 2);
+
+    // Suite 1 (`binning`): 7 views with exact missing/zero counts and finite packed/strided ratios.
+    let bin = report.binning.as_ref().expect("binning suite");
+    assert_eq!(bin.entries.len(), 7);
+    assert!(bin.col_f32_packed_vs_strided_1t_ratio > 0.0);
+    assert!(bin.col_f64_packed_vs_strided_1t_ratio > 0.0);
+    for e in &bin.entries {
+        assert!(e.counts_exact, "binning counts mismatch for {}", e.view);
+        assert!(e.time_1t_ms.is_finite() && e.time_1t_ms >= 0.0);
+        assert!(e.time_nt_ms.is_finite() && e.time_nt_ms >= 0.0);
+    }
+
+    // Suite 2 (`kernels`): split scan, f32/f64 + det histograms, leaf predict, micro-batch sweep.
+    let k = report.kernels.as_ref().expect("kernels suite");
+    assert_eq!(k.split_scan.len(), 2);
+    for e in &k.split_scan {
+        assert!(e.zero_ulp_scalar_vs_fast, "split scan k_fin={}", e.k_fin);
+    }
+    assert_eq!(k.histograms.len(), 14);
+    for e in &k.histograms {
+        assert!(e.parity_ok, "hist kernel {}/{}", e.kernel, e.precision);
+    }
+    assert_eq!(k.leaf_predict.len(), 4);
+    for e in &k.leaf_predict {
+        assert!(e.leaf_ids_exact, "leaf predict {}", e.method);
+    }
+    let batches: Vec<usize> = k.micro_batch.iter().map(|e| e.batch_size).collect();
+    assert_eq!(batches, V02_MICRO_BATCH_SIZES.to_vec());
+    for e in &k.micro_batch {
+        assert!(e.zero_ulp_exact, "tree-ensemble B={}", e.batch_size);
+    }
+
+    // Suite 3 (`gbdt`): 7 training cases + 4 micro-batch sizes.
+    let g = report.gbdt.as_ref().expect("gbdt suite");
+    assert_eq!(g.training.len(), 7);
+    for e in &g.training {
+        assert!(e.zero_ulp_1t_vs_nt, "gbdt {}", e.case_id);
+    }
+    assert_eq!(g.micro_batch.len(), V02_MICRO_BATCH_SIZES.len());
+    for e in &g.micro_batch {
+        assert!(e.zero_ulp_exact, "gbdt micro-batch B={}", e.batch_size);
+    }
+
+    // Suite 4 (`forest`): 7 training cases + SparseKernelWeights + 4 micro-batch sizes.
+    let f = report.forest.as_ref().expect("forest suite");
+    assert_eq!(f.training.len(), 7);
+    for e in &f.training {
+        assert!(e.zero_ulp_1t_vs_nt, "forest {}", e.case_id);
+    }
+    let kw = f.kernel_weights.as_ref().expect("kernel_weights");
+    assert!(kw.zero_ulp_1t_vs_nt);
+    assert!(kw.max_row_sum_err < V02_KERNEL_WEIGHT_SUM_TOL);
+    assert!(kw.weights_nnz > 0);
+    assert_eq!(f.micro_batch.len(), V02_MICRO_BATCH_SIZES.len());
+    for e in &f.micro_batch {
+        assert!(e.zero_ulp_exact, "forest micro-batch B={}", e.batch_size);
+    }
+
+    // Suite 5 (`shap`): interactions with 0-ULP 1T==NT, symmetry, and efficiency checks.
+    assert_eq!(report.shap_interactions.len(), 2);
+    for e in &report.shap_interactions {
+        assert!(e.zero_ulp_1t_vs_nt, "shap interactions P={}", e.n_features);
+        assert!(e.max_symmetry_err < V02_SHAP_SYMMETRY_TOL);
+        assert!(e.max_efficiency_err < V02_SHAP_EFFICIENCY_TOL);
+    }
+
+    // Markdown output matches renderer and includes all five suite headings.
+    let md_text = fs::read_to_string(&md_path).expect("read v02 md");
+    assert_eq!(md_text, render_v02_bench_markdown(&report));
+    assert!(md_text.contains("## Suite 1: Data/Binning"));
+    assert!(md_text.contains("## Suite 2: Core Kernels"));
+    assert!(md_text.contains("## Suite 3: GBDT"));
+    assert!(md_text.contains("## Suite 4: Forest"));
+    assert!(md_text.contains("## Suite 5: SHAP"));
+
+    // Validation rejects threads=0 and repeats=0 without silent clamping.
+    let bad_threads = V02BenchConfig {
+        threads: Some(0),
+        smoke: true,
+        ..V02BenchConfig::default()
+    };
+    assert!(matches!(
+        run_v02_bench(&bad_threads),
+        Err(ArborError::InvalidConfig {
+            field: "num_threads",
+            ..
+        })
+    ));
+    let bad_repeats = V02BenchConfig {
+        repeats: Some(0),
+        smoke: true,
+        ..V02BenchConfig::default()
+    };
+    assert!(matches!(
+        run_v02_bench(&bad_repeats),
+        Err(ArborError::InvalidConfig {
+            field: "repeats",
+            ..
+        })
+    ));
+
+    // Suite filtering executes only the selected suite.
+    let shap_only = run_v02_bench(&V02BenchConfig {
+        suite: V02Suite::Shap,
+        scale: V02Scale::Smoke,
+        smoke: true,
+        threads: Some(2),
+        repeats: Some(1),
+        ..V02BenchConfig::default()
+    })
+    .expect("v02 shap-only run");
+    assert!(shap_only.binning.is_none());
+    assert!(shap_only.kernels.is_none());
+    assert!(shap_only.gbdt.is_none());
+    assert!(shap_only.forest.is_none());
+    assert_eq!(shap_only.shap_interactions.len(), 2);
 }
