@@ -4,13 +4,55 @@
 //! per-depth stack frames) and `M7-Trap-SHAP-02` (unscaled polynomial formulation eliminating
 //! all divisions by `zero_fraction` `z_k` in both `EXTEND` and leaf `UNWIND_SUM`).
 
-use arborsum_core::Result;
 use arborsum_core::kernels::dot;
+use arborsum_core::{ArborError, Result};
 
-use crate::routing::{BetaWeightTable, CompiledShapTree, RowHandle, eval_node_goes_left_finite};
+use crate::routing::{
+    BetaWeightTable, CompiledShapTree, RowHandle, eval_node_goes_left_finite,
+    eval_numerical_node_goes_left_finite,
+};
 
 /// Maximum tree depth eligible for zero-allocation stack single-row Path-Dependent scratch.
 pub(crate) const PD_STACK_MAX_DEPTH: usize = 16;
+
+/// Maximum tree depth handled by the stack-resident in-place recursive Path-Dependent fast path
+/// (with two-leaf parent fusion and `u64` active/hot bitmasks).
+const PD_FAST_MAX_DEPTH: usize = 32;
+
+/// Maximum per-tree distinct feature count handled by the `u64`-bitmask Path-Dependent fast path.
+const PD_FAST_MAX_LOCAL_FEATS: usize = 64;
+
+#[cold]
+#[inline(never)]
+fn dot_cold(a: &[f64], b: &[f64]) -> Result<f64> {
+    dot(a, b)
+}
+
+#[inline(always)]
+fn dot_small_finite(
+    w: &[f64],
+    c: &[f64],
+    len: usize,
+    err_slot: &mut Option<ArborError>,
+) -> Option<f64> {
+    let w = &w[..len];
+    let c = &c[..len];
+    let mut sum = 0.0_f64;
+    for i in 0..len {
+        sum += w[i] * c[i];
+    }
+    if sum.is_finite() {
+        Some(sum)
+    } else {
+        match dot_cold(w, c) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                *err_slot = Some(e);
+                None
+            }
+        }
+    }
+}
 
 /// Iterative DFS stack entry for [`eval_tree_path_dependent`].
 #[derive(Clone, Copy, Debug)]
@@ -232,7 +274,14 @@ fn accumulate_leaf(
     // only if at least one active path feature has `o_k == false`.
     let has_cold = o_vals.iter().any(|&o| !o);
     let s_cold = if has_cold {
-        -v_leaf * dot(w_row, &c[..m])?
+        let mut err_slot = None;
+        let Some(d) = dot_small_finite(w_row, c, m, &mut err_slot) else {
+            return Err(err_slot.unwrap_or(ArborError::InvalidData {
+                context: "eval_tree_path_dependent",
+                reason: "internal error: missing dot failure payload".to_string(),
+            }));
+        };
+        -v_leaf * d
     } else {
         0.0
     };
@@ -255,6 +304,502 @@ fn accumulate_leaf(
     Ok(())
 }
 
+/// Stack-resident `Copy`-clean mutable state for the const-sized recursive Path-Dependent TreeSHAP
+/// walker (`max_depth < CAP`, `local_to_global.len() <= FEAT_CAP`, zero `Drop` glue, zero heap allocs).
+struct PdFastState<'a, const CAP: usize, const FEAT_CAP: usize> {
+    tree: &'a CompiledShapTree,
+    beta_weights: &'a BetaWeightTable,
+    x_local: [f64; FEAT_CAP],
+    phi_local: [f64; FEAT_CAP],
+    path_lf: [u8; CAP],
+    path_z: [f64; CAP],
+    feat_pos: [u8; FEAT_CAP],
+}
+
+#[inline(always)]
+fn dot_small_inline(w: &[f64], c: &[f64], len: usize) -> f64 {
+    let w = &w[..len];
+    let c = &c[..len];
+    let mut sum = 0.0_f64;
+    for i in 0..len {
+        sum += w[i] * c[i];
+    }
+    sum
+}
+
+/// Multi-feature ILP/SIMD downward polynomial unwind accumulating cold and hot Shapley
+/// contributions into `st.phi_local` (`scale == v_leaf` for single leaves, `1.0` for fused pairs
+/// where leaf values are already folded into `w_vec`).
+#[inline(always)]
+fn accumulate_unwound_features_fast<const CAP: usize, const FEAT_CAP: usize>(
+    st: &mut PdFastState<'_, CAP, FEAT_CAP>,
+    m: usize,
+    hot_mask: u64,
+    s_cold: f64,
+    scale: f64,
+    w_vec: &[f64],
+    coeffs: &[f64; CAP],
+) {
+    let fmask = FEAT_CAP - 1;
+    let mut cmask = (!hot_mask) & ((1u64 << m) - 1);
+    while cmask != 0 {
+        let k = cmask.trailing_zeros() as usize;
+        st.phi_local[(st.path_lf[k] as usize) & fmask] += s_cold;
+        cmask &= cmask - 1;
+    }
+
+    let mut hmask = hot_mask;
+    if hmask == 0 {
+        return;
+    }
+
+    let c_m = coeffs[m];
+    let w_last = w_vec[m - 1];
+    let c_inner = &coeffs[1..m];
+    let w_inner = &w_vec[..m - 1];
+    let mut rem = hmask.count_ones();
+
+    while rem >= 4 {
+        let k0 = hmask.trailing_zeros() as usize;
+        hmask &= hmask - 1;
+        let k1 = hmask.trailing_zeros() as usize;
+        hmask &= hmask - 1;
+        let k2 = hmask.trailing_zeros() as usize;
+        hmask &= hmask - 1;
+        let k3 = hmask.trailing_zeros() as usize;
+        hmask &= hmask - 1;
+        rem -= 4;
+
+        let z0 = st.path_z[k0];
+        let z1 = st.path_z[k1];
+        let z2 = st.path_z[k2];
+        let z3 = st.path_z[k3];
+        let mut q0 = c_m;
+        let mut q1 = c_m;
+        let mut q2 = c_m;
+        let mut q3 = c_m;
+        let a_init = w_last * c_m;
+        let mut a0 = a_init;
+        let mut a1 = a_init;
+        let mut a2 = a_init;
+        let mut a3 = a_init;
+
+        for (&ci1, &wi) in c_inner.iter().zip(w_inner).rev() {
+            q0 = ci1 - z0 * q0;
+            q1 = ci1 - z1 * q1;
+            q2 = ci1 - z2 * q2;
+            q3 = ci1 - z3 * q3;
+            a0 += wi * q0;
+            a1 += wi * q1;
+            a2 += wi * q2;
+            a3 += wi * q3;
+        }
+
+        st.phi_local[(st.path_lf[k0] as usize) & fmask] += scale * (1.0 - z0) * a0;
+        st.phi_local[(st.path_lf[k1] as usize) & fmask] += scale * (1.0 - z1) * a1;
+        st.phi_local[(st.path_lf[k2] as usize) & fmask] += scale * (1.0 - z2) * a2;
+        st.phi_local[(st.path_lf[k3] as usize) & fmask] += scale * (1.0 - z3) * a3;
+    }
+
+    if rem == 3 {
+        let k0 = hmask.trailing_zeros() as usize;
+        hmask &= hmask - 1;
+        let k1 = hmask.trailing_zeros() as usize;
+        hmask &= hmask - 1;
+        let k2 = hmask.trailing_zeros() as usize;
+
+        let z0 = st.path_z[k0];
+        let z1 = st.path_z[k1];
+        let z2 = st.path_z[k2];
+        let mut q0 = c_m;
+        let mut q1 = c_m;
+        let mut q2 = c_m;
+        let a_init = w_last * c_m;
+        let mut a0 = a_init;
+        let mut a1 = a_init;
+        let mut a2 = a_init;
+
+        for (&ci1, &wi) in c_inner.iter().zip(w_inner).rev() {
+            q0 = ci1 - z0 * q0;
+            q1 = ci1 - z1 * q1;
+            q2 = ci1 - z2 * q2;
+            a0 += wi * q0;
+            a1 += wi * q1;
+            a2 += wi * q2;
+        }
+
+        st.phi_local[(st.path_lf[k0] as usize) & fmask] += scale * (1.0 - z0) * a0;
+        st.phi_local[(st.path_lf[k1] as usize) & fmask] += scale * (1.0 - z1) * a1;
+        st.phi_local[(st.path_lf[k2] as usize) & fmask] += scale * (1.0 - z2) * a2;
+    } else if rem == 2 {
+        let k0 = hmask.trailing_zeros() as usize;
+        hmask &= hmask - 1;
+        let k1 = hmask.trailing_zeros() as usize;
+
+        let z0 = st.path_z[k0];
+        let z1 = st.path_z[k1];
+        let mut q0 = c_m;
+        let mut q1 = c_m;
+        let a_init = w_last * c_m;
+        let mut a0 = a_init;
+        let mut a1 = a_init;
+
+        for (&ci1, &wi) in c_inner.iter().zip(w_inner).rev() {
+            q0 = ci1 - z0 * q0;
+            q1 = ci1 - z1 * q1;
+            a0 += wi * q0;
+            a1 += wi * q1;
+        }
+
+        st.phi_local[(st.path_lf[k0] as usize) & fmask] += scale * (1.0 - z0) * a0;
+        st.phi_local[(st.path_lf[k1] as usize) & fmask] += scale * (1.0 - z1) * a1;
+    } else if rem == 1 {
+        let k0 = hmask.trailing_zeros() as usize;
+        let z0 = st.path_z[k0];
+        let mut q0 = c_m;
+        let mut a0 = w_last * c_m;
+        for (&ci1, &wi) in c_inner.iter().zip(w_inner).rev() {
+            q0 = ci1 - z0 * q0;
+            a0 += wi * q0;
+        }
+        st.phi_local[(st.path_lf[k0] as usize) & fmask] += scale * (1.0 - z0) * a0;
+    }
+}
+
+/// Accumulates a single terminal leaf's Shapley contributions into `st.phi_local`.
+#[inline(always)]
+fn accumulate_leaf_fast<const CAP: usize, const FEAT_CAP: usize>(
+    st: &mut PdFastState<'_, CAP, FEAT_CAP>,
+    m: usize,
+    hot_mask: u64,
+    coeffs: &[f64; CAP],
+    v_leaf: f64,
+) -> bool {
+    if m == 0 || v_leaf == 0.0 {
+        return true;
+    }
+    let w_row = st.beta_weights.row(m);
+    let all_hot_mask = (1u64 << m) - 1;
+    let s_cold = if hot_mask != all_hot_mask {
+        let d = dot_small_inline(w_row, coeffs, m);
+        if !d.is_finite() {
+            return false;
+        }
+        -v_leaf * d
+    } else {
+        0.0
+    };
+
+    accumulate_unwound_features_fast(st, m, hot_mask, s_cold, v_leaf, w_row, coeffs);
+    true
+}
+
+/// Out-of-line repeated-feature edge handler (`((active_mask >> lf) & 1) != 0`) keeping
+/// `walk_pd_fast`'s hot stack frame compact.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn step_child_repeated_pd_fast<const CAP: usize, const FEAT_CAP: usize, const HAS_CAT: bool>(
+    st: &mut PdFastState<'_, CAP, FEAT_CAP>,
+    child_idx: usize,
+    lf: usize,
+    z_e: f64,
+    o_e: bool,
+    m: usize,
+    active_mask: u64,
+    hot_mask: u64,
+    coeffs: &[f64; CAP],
+) -> bool {
+    let k = st.feat_pos[lf & (FEAT_CAP - 1)] as usize;
+    let z_old = st.path_z[k];
+    let o_old = ((hot_mask >> k) & 1) != 0;
+    let z_new = z_old * z_e;
+    let o_new = o_old && o_e;
+    if !o_new && z_new == 0.0 {
+        return true;
+    }
+    let mut c_child = [0.0_f64; CAP];
+    if !o_old {
+        for i in 0..=m {
+            c_child[i] = z_e * coeffs[i];
+        }
+    } else {
+        let mut q_tmp = [0.0_f64; CAP];
+        q_tmp[m - 1] = coeffs[m];
+        for i in (0..m - 1).rev() {
+            q_tmp[i] = coeffs[i + 1] - z_old * q_tmp[i + 1];
+        }
+        if o_new {
+            c_child[0] = z_new * q_tmp[0];
+            for i in 1..m {
+                c_child[i] = z_new * q_tmp[i] + q_tmp[i - 1];
+            }
+            c_child[m] = q_tmp[m - 1];
+        } else {
+            for i in 0..m {
+                c_child[i] = z_new * q_tmp[i];
+            }
+            c_child[m] = 0.0;
+        }
+    }
+    st.path_z[k] = z_new;
+    let next_hot = if o_new {
+        hot_mask
+    } else {
+        hot_mask & !(1u64 << k)
+    };
+    let child_node = &st.tree.nodes[child_idx];
+    let ok = if child_node.is_leaf() {
+        accumulate_leaf_fast(st, m, next_hot, &c_child, child_node.leaf_value())
+    } else {
+        walk_pd_fast::<CAP, FEAT_CAP, HAS_CAT>(st, child_idx, m, active_mask, next_hot, &c_child)
+    };
+    st.path_z[k] = z_old;
+    ok
+}
+
+/// Extends `coeffs[0..=m]` along a single child edge `(child_idx, lf, z_e, o_e)`
+/// and either accumulates the leaf directly or recurses into `walk_pd_fast`.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn step_child_pd_fast<const CAP: usize, const FEAT_CAP: usize, const HAS_CAT: bool>(
+    st: &mut PdFastState<'_, CAP, FEAT_CAP>,
+    child_idx: usize,
+    lf: usize,
+    z_e: f64,
+    o_e: bool,
+    m: usize,
+    active_mask: u64,
+    hot_mask: u64,
+    coeffs: &[f64; CAP],
+) -> bool {
+    let lf_bit = 1u64 << lf;
+    if (active_mask & lf_bit) == 0 {
+        if !o_e && z_e == 0.0 {
+            return true;
+        }
+        let mut c_child = [0.0_f64; CAP];
+        if o_e {
+            c_child[0] = z_e * coeffs[0];
+            for i in 1..=m {
+                c_child[i] = z_e * coeffs[i] + coeffs[i - 1];
+            }
+            c_child[m + 1] = coeffs[m];
+        } else {
+            for i in 0..=m {
+                c_child[i] = z_e * coeffs[i];
+            }
+            c_child[m + 1] = 0.0;
+        }
+        st.path_lf[m] = lf as u8;
+        st.path_z[m] = z_e;
+        st.feat_pos[lf & (FEAT_CAP - 1)] = m as u8;
+        let next_active = active_mask | lf_bit;
+        let next_hot = if o_e {
+            hot_mask | (1u64 << m)
+        } else {
+            hot_mask
+        };
+        let child_node = &st.tree.nodes[child_idx];
+        if child_node.is_leaf() {
+            accumulate_leaf_fast(st, m + 1, next_hot, &c_child, child_node.leaf_value())
+        } else {
+            walk_pd_fast::<CAP, FEAT_CAP, HAS_CAT>(
+                st,
+                child_idx,
+                m + 1,
+                next_active,
+                next_hot,
+                &c_child,
+            )
+        }
+    } else {
+        step_child_repeated_pd_fast::<CAP, FEAT_CAP, HAS_CAT>(
+            st,
+            child_idx,
+            lf,
+            z_e,
+            o_e,
+            m,
+            active_mask,
+            hot_mask,
+            coeffs,
+        )
+    }
+}
+
+/// Recursive division-free Path-Dependent DFS on internal node `node_idx` with algebraic
+/// two-leaf parent fusion and 4-way vectorized hot-feature unwind.
+fn walk_pd_fast<const CAP: usize, const FEAT_CAP: usize, const HAS_CAT: bool>(
+    st: &mut PdFastState<'_, CAP, FEAT_CAP>,
+    node_idx: usize,
+    m: usize,
+    active_mask: u64,
+    hot_mask: u64,
+    coeffs: &[f64; CAP],
+) -> bool {
+    let fmask = FEAT_CAP - 1;
+    let node = &st.tree.nodes[node_idx];
+    let lf = st.tree.local_feat[node_idx] as usize;
+    let val = st.x_local[lf & fmask];
+    let go_left = if HAS_CAT {
+        let Ok(b) = eval_node_goes_left_finite(node, &st.tree.cat_bitsets, val) else {
+            return false;
+        };
+        b
+    } else {
+        eval_numerical_node_goes_left_finite(node, val)
+    };
+
+    let left_idx = node.left_child as usize;
+    let right_idx = node.right_child() as usize;
+    let left_node = &st.tree.nodes[left_idx];
+    let right_node = &st.tree.nodes[right_idx];
+
+    // Algebraic Two-Leaf Parent Fusion: combine both sibling leaves directly against parent
+    // degree-`m` `coeffs` without extending polynomials to degree `m + 1`.
+    if left_node.is_leaf() && right_node.is_leaf() && ((active_mask >> lf) & 1) == 0 {
+        let (v_hot, v_cold, z_hot, z_cold) = if go_left {
+            (
+                left_node.leaf_value(),
+                right_node.leaf_value(),
+                st.tree.r_left[node_idx],
+                st.tree.r_right[node_idx],
+            )
+        } else {
+            (
+                right_node.leaf_value(),
+                left_node.leaf_value(),
+                st.tree.r_right[node_idx],
+                st.tree.r_left[node_idx],
+            )
+        };
+        if z_cold != 0.0 {
+            let m_next = m + 1;
+            let w_next = st.beta_weights.row(m_next);
+            let d_u = dot_small_inline(w_next, coeffs, m_next);
+            if !d_u.is_finite() {
+                return false;
+            }
+            st.phi_local[lf & fmask] += (v_hot * (1.0 - z_hot) - v_cold * z_cold) * d_u;
+
+            if m > 0 {
+                let a = v_hot * z_hot + v_cold * z_cold;
+                let b = v_hot;
+                let mut w_eff = [0.0_f64; CAP];
+                for i in 0..m {
+                    w_eff[i] = a * w_next[i] + b * w_next[i + 1];
+                }
+
+                let all_hot_mask = (1u64 << m) - 1;
+                let s_cold_fused = if hot_mask != all_hot_mask {
+                    let s_part = dot_small_inline(&w_eff, coeffs, m);
+                    let fused = -(s_part + a * w_next[m] * coeffs[m]);
+                    if !fused.is_finite() {
+                        return false;
+                    }
+                    fused
+                } else {
+                    0.0
+                };
+
+                accumulate_unwound_features_fast(
+                    st,
+                    m,
+                    hot_mask,
+                    s_cold_fused,
+                    1.0,
+                    &w_eff[..m],
+                    coeffs,
+                );
+            }
+            return true;
+        }
+    }
+
+    if !step_child_pd_fast::<CAP, FEAT_CAP, HAS_CAT>(
+        st,
+        left_idx,
+        lf,
+        st.tree.r_left[node_idx],
+        go_left,
+        m,
+        active_mask,
+        hot_mask,
+        coeffs,
+    ) {
+        return false;
+    }
+    step_child_pd_fast::<CAP, FEAT_CAP, HAS_CAT>(
+        st,
+        right_idx,
+        lf,
+        st.tree.r_right[node_idx],
+        !go_left,
+        m,
+        active_mask,
+        hot_mask,
+        coeffs,
+    )
+}
+
+#[inline]
+fn eval_tree_pd_fast_cap<const CAP: usize, const FEAT_CAP: usize, R: RowHandle>(
+    tree: &CompiledShapTree,
+    row: R,
+    beta_weights: &BetaWeightTable,
+    phi: &mut [f64],
+) -> bool {
+    if tree.nodes[0].is_leaf() {
+        return true;
+    }
+    let u_t = tree.local_to_global.len();
+    let mut st = PdFastState::<CAP, FEAT_CAP> {
+        tree,
+        beta_weights,
+        x_local: [0.0_f64; FEAT_CAP],
+        phi_local: [0.0_f64; FEAT_CAP],
+        path_lf: [0u8; CAP],
+        path_z: [0.0_f64; CAP],
+        feat_pos: [0u8; FEAT_CAP],
+    };
+    for (lf, &gf) in tree.local_to_global.iter().enumerate() {
+        st.x_local[lf] = row.feature_f64(gf as usize);
+    }
+    let mut root_coeffs = [0.0_f64; CAP];
+    root_coeffs[0] = 1.0;
+    let ok = if tree.cat_bitsets.is_empty() {
+        walk_pd_fast::<CAP, FEAT_CAP, false>(&mut st, 0, 0, 0, 0, &root_coeffs)
+    } else {
+        walk_pd_fast::<CAP, FEAT_CAP, true>(&mut st, 0, 0, 0, 0, &root_coeffs)
+    };
+    if ok && st.phi_local[..u_t].iter().all(|v| v.is_finite()) {
+        for (lf, &gf) in tree.local_to_global.iter().enumerate().take(u_t) {
+            phi[gf as usize] += st.phi_local[lf];
+        }
+        true
+    } else {
+        false
+    }
+}
+
+#[inline]
+fn eval_tree_pd_fast<R: RowHandle>(
+    tree: &CompiledShapTree,
+    row: R,
+    beta_weights: &BetaWeightTable,
+    phi: &mut [f64],
+) -> bool {
+    let small_feats = tree.local_to_global.len() <= 16;
+    match (tree.max_depth, small_feats) {
+        (0..=8, true) => eval_tree_pd_fast_cap::<9, 16, R>(tree, row, beta_weights, phi),
+        (0..=8, false) => eval_tree_pd_fast_cap::<9, 64, R>(tree, row, beta_weights, phi),
+        (9..=16, true) => eval_tree_pd_fast_cap::<17, 16, R>(tree, row, beta_weights, phi),
+        (9..=16, false) => eval_tree_pd_fast_cap::<17, 64, R>(tree, row, beta_weights, phi),
+        (_, true) => eval_tree_pd_fast_cap::<33, 16, R>(tree, row, beta_weights, phi),
+        (_, false) => eval_tree_pd_fast_cap::<33, 64, R>(tree, row, beta_weights, phi),
+    }
+}
+
 /// Evaluates exact Path-Dependent TreeSHAP for a single compiled tree on validated row `row`,
 /// accumulating feature attributions into `phi[0..n_features]` using borrowed scratch `scratch`.
 pub(crate) fn eval_tree_path_dependent_ref<R: RowHandle>(
@@ -265,6 +810,12 @@ pub(crate) fn eval_tree_path_dependent_ref<R: RowHandle>(
     phi: &mut [f64],
 ) -> Result<()> {
     if tree.max_depth == 0 {
+        return Ok(());
+    }
+    if tree.max_depth <= PD_FAST_MAX_DEPTH
+        && tree.local_to_global.len() <= PD_FAST_MAX_LOCAL_FEATS
+        && eval_tree_pd_fast(tree, row, beta_weights, phi)
+    {
         return Ok(());
     }
 
@@ -522,5 +1073,88 @@ mod tests {
             assert_eq!(phi[1].to_bits(), 0);
             assert_eq!(phi[2].to_bits(), 0);
         }
+    }
+
+    #[test]
+    fn near_f64_max_two_leaf_parent_fails_closed_into_per_leaf_fallback_without_partial_mutation() {
+        // Depth-2 tree with two-leaf parent under root (`f0 -> (leaf 0, f1 -> (leaf +1.5e308, leaf -1.5e308))`)
+        // where fused `w_eff` / `v_hot*(1-z_hot) - v_cold*z_cold` can overflow `f64::MAX` (`1.797e308`),
+        // verifying `eval_tree_pd_fast_cap` fails closed without partial `phi` mutation into the
+        // iterative fallback.
+        let big = 1.5e308_f64;
+        let nodes = vec![
+            TreeNode::numerical_split(0, 0.0, 1, 2, true, 0),
+            TreeNode::leaf(0.0, 0, 1),
+            TreeNode::numerical_split(1, 0.0, 3, 4, true, 1),
+            TreeNode::leaf(big, 1, 2),
+            TreeNode::leaf(-big, 2, 2),
+        ];
+        let stats = vec![
+            TreeNodeStat {
+                sum_hess: 10.0,
+                base_value: 0.0,
+                split_gain: 1.0,
+                sample_count: 10,
+                parent: LEAF_NODE_INDEX,
+            },
+            TreeNodeStat {
+                sum_hess: 5.0,
+                base_value: 0.0,
+                split_gain: 0.0,
+                sample_count: 5,
+                parent: 0,
+            },
+            TreeNodeStat {
+                sum_hess: 5.0,
+                base_value: 0.0,
+                split_gain: 1.0,
+                sample_count: 5,
+                parent: 0,
+            },
+            TreeNodeStat {
+                sum_hess: 2.5,
+                base_value: big,
+                split_gain: 0.0,
+                sample_count: 2,
+                parent: 2,
+            },
+            TreeNodeStat {
+                sum_hess: 2.5,
+                base_value: -big,
+                split_gain: 0.0,
+                sample_count: 3,
+                parent: 2,
+            },
+        ];
+        let tree = FlatTree::try_new(2, &nodes, Some(stats), Vec::new()).expect("tree");
+        let mut compiled = compile_tree_from_stats(&tree, 0, CoverSource::SumHess).expect("comp");
+        let beta = BetaWeightTable::new(compiled.max_depth);
+        let mut scratch = PathDependentScratch::new(compiled.max_depth);
+
+        for x in [[-1.0_f64, -1.0], [1.0, -1.0], [1.0, 1.0]] {
+            let mut phi = [0.0_f64; 2];
+            eval_tree_path_dependent(&compiled, x.as_slice(), &beta, &mut scratch, &mut phi)
+                .expect("eval near f64::MAX");
+            let oracle = brute_force_path_shap(&compiled, &x);
+            for j in 0..2 {
+                assert!(phi[j].is_finite(), "x={x:?} j={j} got {}", phi[j]);
+                assert!((phi[j] - oracle[j]).abs() <= 1e-12 * big);
+            }
+        }
+
+        // Force intermediate fused overflow (`z_hot = 0.1, z_cold = 0.9` -> `2.7e308 > f64::MAX`)
+        // while keeping `phi_0` prior accumulation to verify zero double-accumulation on fallback.
+        compiled.r_left[2] = 0.1;
+        compiled.r_right[2] = 0.9;
+        let mut phi_fb = [1.0_f64, 2.0_f64];
+        assert!(
+            !eval_tree_pd_fast(&compiled, [1.0_f64, -1.0].as_slice(), &beta, &mut phi_fb),
+            "must fail closed when fused sum overflows f64::MAX"
+        );
+        assert_eq!(
+            phi_fb,
+            [1.0_f64, 2.0_f64],
+            "phi must remain untouched on fail-closed exit"
+        );
     }
 }

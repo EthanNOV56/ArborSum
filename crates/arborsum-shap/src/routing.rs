@@ -249,14 +249,41 @@ fn eval_node_goes_left_slow(node: &TreeNode, cat_bitsets: &[u64], raw_val: f64) 
 ///
 /// Returns `Err(ArborError::InvalidData)` iff `node.is_categorical()` and `raw_val` is a finite
 /// non-integer float (`canonicalize_f64(raw_val).fract() != 0.0`).
+/// Infallible numerical split evaluation for trees with `cat_bitsets.is_empty()` (`!node.is_categorical()`),
+/// matching [`eval_node_goes_left_finite`] bit-for-bit without `Result<bool, ArborError>` enum/drop glue.
+#[inline(always)]
+pub(crate) fn eval_numerical_node_goes_left_finite(node: &TreeNode, raw_val: f64) -> bool {
+    if !node.is_zero_as_missing() {
+        let cmp = if node.is_strict_lt() {
+            raw_val < node.threshold()
+        } else {
+            raw_val <= node.threshold()
+        };
+        return cmp | (node.default_left() & raw_val.is_nan());
+    }
+    let is_missing = raw_val.is_nan() || raw_val.abs() <= TreeNode::LGB_ZERO_THRESHOLD;
+    if is_missing {
+        node.default_left()
+    } else if node.is_strict_lt() {
+        raw_val < node.threshold()
+    } else {
+        raw_val <= node.threshold()
+    }
+}
+
 #[inline(always)]
 pub(crate) fn eval_node_goes_left_finite(
     node: &TreeNode,
     cat_bitsets: &[u64],
     raw_val: f64,
 ) -> Result<bool> {
-    if !node.is_categorical() && !node.has_extended_routing() {
-        return Ok((raw_val <= node.threshold()) | (node.default_left() & raw_val.is_nan()));
+    if !node.is_categorical() && !node.is_zero_as_missing() {
+        let cmp = if node.is_strict_lt() {
+            raw_val < node.threshold()
+        } else {
+            raw_val <= node.threshold()
+        };
+        return Ok(cmp | (node.default_left() & raw_val.is_nan()));
     }
     eval_node_goes_left_slow(node, cat_bitsets, raw_val)
 }

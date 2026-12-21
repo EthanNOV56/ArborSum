@@ -293,6 +293,7 @@ pub struct TreeShapExplainer {
     max_depth: usize,
     max_nq: usize,
     max_tree_features: usize,
+    max_internal_nodes: usize,
     config: TreeShapConfig,
     expected_values: Vec<f64>,
     trees: Vec<CompiledShapTree>,
@@ -404,6 +405,7 @@ impl TreeShapExplainer {
         let mut expected_values = ensemble.base_scores().to_vec();
         let mut max_depth = 0usize;
         let mut max_tree_features = 0usize;
+        let mut max_internal_nodes = 0usize;
 
         for (t_idx, tree) in trees.iter().enumerate() {
             expected_values[t_idx % num_outputs] += tree.expected_value;
@@ -412,6 +414,9 @@ impl TreeShapExplainer {
             }
             if tree.local_to_global.len() > max_tree_features {
                 max_tree_features = tree.local_to_global.len();
+            }
+            if tree.linear_tables.num_internal > max_internal_nodes {
+                max_internal_nodes = tree.linear_tables.num_internal;
             }
         }
 
@@ -430,6 +435,7 @@ impl TreeShapExplainer {
             max_depth,
             max_nq,
             max_tree_features,
+            max_internal_nodes,
             config,
             expected_values,
             trees,
@@ -676,6 +682,7 @@ impl TreeShapExplainer {
             self.max_depth,
             self.max_nq,
             self.max_tree_features,
+            self.max_internal_nodes,
         );
         eval_row_interactions(
             &self.trees,
@@ -728,6 +735,7 @@ impl TreeShapExplainer {
                 self.max_depth,
                 self.max_nq,
                 self.max_tree_features,
+                self.max_internal_nodes,
             )
         })?;
 
@@ -1214,6 +1222,7 @@ impl TreeShapExplainer {
                 self.max_depth,
                 self.max_nq,
                 self.max_tree_features,
+                self.max_internal_nodes,
             );
             if let Err(err) = eval_row_interactions(
                 &self.trees,

@@ -9,7 +9,9 @@
 use arborsum_core::kernels::{axpy, dot, hadamard_mul_into, scale_into};
 use arborsum_core::{ArborError, Result, TreeNode};
 
-use crate::routing::{CompiledShapTree, RowHandle, eval_node_goes_left_finite};
+use crate::routing::{
+    CompiledShapTree, RowHandle, eval_node_goes_left_finite, eval_numerical_node_goes_left_finite,
+};
 
 // ---------------------------------------------------------------------------
 // Exact 53-bit Gauss-Legendre Quadrature Tables on [0, 1] for D <= 64
@@ -282,8 +284,16 @@ const EDGE_FLAG_RIGHT_Z_ZERO: u8 = 1 << 1;
 pub(crate) struct LinearEdgeTables {
     /// Quadrature order `NQ` for this tree (`0` when `max_depth == 0` or interventional-only).
     pub nq: usize,
+    /// Total number of internal split nodes in this tree.
+    pub num_internal: usize,
     /// Compact internal-node index `0..num_internal` per tree node (`u32::MAX` for leaves).
     pub internal_id: Vec<u32>,
+    /// Per-node `u64` bitmask of active local features (`0..num_local_feats`) appearing anywhere
+    /// inside `node`'s subtree (populated when `num_local_feats <= 64`, empty otherwise).
+    pub subtree_feat_mask: Vec<u64>,
+    /// `u64` bitmask of local features (`0..num_local_feats`) that split `>= 2` times along at
+    /// least one root-to-leaf path in this tree (`0` when all path features are distinct).
+    pub self_nested_mask: u64,
     /// Per-internal-node bitflags (`EDGE_FLAG_LEFT_Z_ZERO`, `EDGE_FLAG_RIGHT_Z_ZERO`).
     pub node_flags: Vec<u8>,
     /// Contiguous per-edge hot quadrature data of length `num_internal * 4 * nq`.
@@ -426,9 +436,33 @@ pub(crate) fn precompute_linear_edge_tables(
         }
     }
 
+    let mut self_nested_mask = 0u64;
+    let subtree_feat_mask = if num_local_feats <= 64 {
+        let mut masks = vec![0u64; nodes.len()];
+        for idx in (0..nodes.len()).rev() {
+            let node = &nodes[idx];
+            if !node.is_leaf() {
+                let lc = node.left_child as usize;
+                let rc = node.right_child() as usize;
+                let child_union = masks[lc] | masks[rc];
+                let bit = 1u64 << local_feat[idx];
+                if (child_union & bit) != 0 {
+                    self_nested_mask |= bit;
+                }
+                masks[idx] = bit | child_union;
+            }
+        }
+        masks
+    } else {
+        Vec::new()
+    };
+
     LinearEdgeTables {
         nq,
+        num_internal,
         internal_id,
+        subtree_feat_mask,
+        self_nested_mask,
         node_flags,
         hot_quad,
         rep_offset,
@@ -475,6 +509,31 @@ enum EdgeAction {
 #[inline(never)]
 fn dot_cold(a: &[f64], b: &[f64]) -> Result<f64> {
     dot(a, b)
+}
+
+#[inline(always)]
+fn contract_quad_fast<const NQ: usize>(delta: &[f64], b: &[f64; NQ]) -> Option<f64> {
+    let delta = &delta[..NQ];
+    let sum = if NQ >= 4 {
+        let mut s0 = 0.0_f64;
+        let mut s1 = 0.0_f64;
+        let mut s2 = 0.0_f64;
+        let mut s3 = 0.0_f64;
+        let mut q = 0usize;
+        while q < NQ {
+            s0 += delta[q] * b[q];
+            s1 += delta[q + 1] * b[q + 1];
+            s2 += delta[q + 2] * b[q + 2];
+            s3 += delta[q + 3] * b[q + 3];
+            q += 4;
+        }
+        (s0 + s1) + (s2 + s3)
+    } else if NQ == 2 {
+        delta[0] * b[0] + delta[1] * b[1]
+    } else {
+        delta[0] * b[0]
+    };
+    if sum.is_finite() { Some(sum) } else { None }
 }
 
 /// Inline compile-time-sized Gauss-Legendre quadrature contraction over `NQ` nodes using
@@ -1595,27 +1654,1264 @@ pub(crate) struct InteractionScratch {
     pub phi_uncond: Vec<f64>,
     pub phi_in: Vec<f64>,
     pub phi_out: Vec<f64>,
+    pub x_local: [f64; 64],
+    pub anc_lf: [usize; 65],
+    pub anc_delta: Vec<f64>,
+    pub go_left_cache: Vec<u8>,
+    pub feat_o_cache: Vec<u64>,
+    pub p_cache: Vec<f64>,
 }
 
 impl InteractionScratch {
     /// Allocates reusable buffers for an ensemble with `num_outputs`, `n_features`, `max_depth`,
-    /// `max_nq`, and `max_tree_features`.
+    /// `max_nq`, `max_tree_features`, and `max_internal_nodes`.
     pub(crate) fn new(
         num_outputs: usize,
         n_features: usize,
         max_depth: usize,
         max_nq: usize,
         max_tree_features: usize,
+        max_internal_nodes: usize,
     ) -> Self {
         let local_cap = max_tree_features.max(1);
+        let internal_cap = max_internal_nodes.max(1);
+        let nq_cap = max_nq.max(1);
+        let depth_cap = (max_depth + 1).max(1);
         Self {
             linear: LinearScratch::new(max_depth, max_nq, max_tree_features),
             main_phi: vec![0.0_f64; num_outputs * n_features],
             phi_uncond: vec![0.0_f64; local_cap],
             phi_in: vec![0.0_f64; local_cap],
             phi_out: vec![0.0_f64; local_cap],
+            x_local: [0.0_f64; 64],
+            anc_lf: [0usize; 65],
+            anc_delta: vec![0.0_f64; depth_cap * nq_cap],
+            go_left_cache: vec![0u8; internal_cap],
+            feat_o_cache: vec![0u64; internal_cap],
+            p_cache: vec![0.0_f64; internal_cap * nq_cap],
         }
     }
+}
+
+/// Evaluates a Cold->Cold child edge using cached per-internal-node `go_left` routing.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn eval_cached_cold_stay_cold_const<const NQ: usize, const CONDITIONED: bool>(
+    tree: &CompiledShapTree,
+    rule: &FixedGlRule<NQ>,
+    cond: FeatureCondition,
+    go_left_cache: &[u8],
+    internal_id: usize,
+    dir: usize,
+    child_idx: usize,
+    z_e: f64,
+    p_parent: &[f64; NQ],
+    b_out: &mut [f64; NQ],
+    feat_o: &mut MaskFeatO,
+    phi_out: &mut [f64],
+    err_slot: &mut Option<ArborError>,
+) -> bool {
+    let z_zero_bit = if dir == 0 {
+        EDGE_FLAG_LEFT_Z_ZERO
+    } else {
+        EDGE_FLAG_RIGHT_Z_ZERO
+    };
+    if (tree.linear_tables.node_flags[internal_id] & z_zero_bit) != 0 {
+        *b_out = [0.0_f64; NQ];
+        return true;
+    }
+    let child_node = &tree.nodes[child_idx];
+    if child_node.is_leaf() {
+        let vz = child_node.leaf_value() * z_e;
+        for q in 0..NQ {
+            b_out[q] = p_parent[q] * vz;
+        }
+        true
+    } else {
+        let mut p_child = [0.0_f64; NQ];
+        for q in 0..NQ {
+            p_child[q] = p_parent[q] * z_e;
+        }
+        eval_cached_subtree_const::<NQ, CONDITIONED>(
+            tree,
+            rule,
+            cond,
+            go_left_cache,
+            child_idx,
+            &p_child,
+            b_out,
+            feat_o,
+            phi_out,
+            err_slot,
+        )
+    }
+}
+
+/// Evaluates Gauss-Legendre Linear TreeSHAP on subtree `node_idx` into local `phi_out` reading
+/// pre-evaluated `go_left_cache[internal_id]` (zero matrix feature loads or flag branches).
+#[allow(clippy::too_many_arguments)]
+fn eval_cached_subtree_const<const NQ: usize, const CONDITIONED: bool>(
+    tree: &CompiledShapTree,
+    rule: &FixedGlRule<NQ>,
+    cond: FeatureCondition,
+    go_left_cache: &[u8],
+    node_idx: usize,
+    p_node: &[f64; NQ],
+    b_out: &mut [f64; NQ],
+    feat_o: &mut MaskFeatO,
+    phi_out: &mut [f64],
+    err_slot: &mut Option<ArborError>,
+) -> bool {
+    let node = &tree.nodes[node_idx];
+    let tables = &tree.linear_tables;
+    let internal_id = tables.internal_id[node_idx] as usize;
+    let go_left = go_left_cache[internal_id] != 0;
+    let lf = tree.local_feat[node_idx];
+    let left_idx = node.left_child as usize;
+    let right_idx = node.right_child() as usize;
+
+    if CONDITIONED {
+        match cond {
+            FeatureCondition::InS(cf) if cf == lf => {
+                let child_idx = if go_left { left_idx } else { right_idx };
+                let child_node = &tree.nodes[child_idx];
+                if child_node.is_leaf() {
+                    let v = child_node.leaf_value();
+                    for q in 0..NQ {
+                        b_out[q] = p_node[q] * v;
+                    }
+                    return true;
+                }
+                return eval_cached_subtree_const::<NQ, CONDITIONED>(
+                    tree,
+                    rule,
+                    cond,
+                    go_left_cache,
+                    child_idx,
+                    p_node,
+                    b_out,
+                    feat_o,
+                    phi_out,
+                    err_slot,
+                );
+            }
+            FeatureCondition::NotInS(cf) if cf == lf => {
+                let z_l = tree.r_left[node_idx];
+                if z_l == 0.0 {
+                    *b_out = [0.0_f64; NQ];
+                } else {
+                    let child_node = &tree.nodes[left_idx];
+                    if child_node.is_leaf() {
+                        let vz = child_node.leaf_value() * z_l;
+                        for q in 0..NQ {
+                            b_out[q] = p_node[q] * vz;
+                        }
+                    } else {
+                        let mut p_child = [0.0_f64; NQ];
+                        for q in 0..NQ {
+                            p_child[q] = p_node[q] * z_l;
+                        }
+                        if !eval_cached_subtree_const::<NQ, CONDITIONED>(
+                            tree,
+                            rule,
+                            cond,
+                            go_left_cache,
+                            left_idx,
+                            &p_child,
+                            b_out,
+                            feat_o,
+                            phi_out,
+                            err_slot,
+                        ) {
+                            return false;
+                        }
+                    }
+                }
+                let z_r = tree.r_right[node_idx];
+                if z_r != 0.0 {
+                    let child_node = &tree.nodes[right_idx];
+                    if child_node.is_leaf() {
+                        let vz = child_node.leaf_value() * z_r;
+                        for q in 0..NQ {
+                            b_out[q] += p_node[q] * vz;
+                        }
+                    } else {
+                        let mut p_child = [0.0_f64; NQ];
+                        for q in 0..NQ {
+                            p_child[q] = p_node[q] * z_r;
+                        }
+                        let mut b_right = [0.0_f64; NQ];
+                        if !eval_cached_subtree_const::<NQ, CONDITIONED>(
+                            tree,
+                            rule,
+                            cond,
+                            go_left_cache,
+                            right_idx,
+                            &p_child,
+                            &mut b_right,
+                            feat_o,
+                            phi_out,
+                            err_slot,
+                        ) {
+                            return false;
+                        }
+                        for q in 0..NQ {
+                            b_out[q] += b_right[q];
+                        }
+                    }
+                }
+                return true;
+            }
+            _ => {}
+        }
+    }
+
+    let lf_usize = lf as usize;
+    if feat_o.is_hot(lf_usize) {
+        let (hot_dir, hot_idx, cold_dir, cold_idx, z_cold) = if go_left {
+            (0usize, left_idx, 1usize, right_idx, tree.r_right[node_idx])
+        } else {
+            (1usize, right_idx, 0usize, left_idx, tree.r_left[node_idx])
+        };
+
+        let base = (internal_id * 2 + hot_dir) * (2 * NQ);
+        let p_mult = &tables.hot_quad[base..base + NQ];
+        let delta_hot = &tables.hot_quad[base + NQ..base + 2 * NQ];
+        let hot_node = &tree.nodes[hot_idx];
+        if hot_node.is_leaf() {
+            let v = hot_node.leaf_value();
+            for q in 0..NQ {
+                b_out[q] = (p_node[q] * p_mult[q]) * v;
+            }
+        } else {
+            let mut p_child = [0.0_f64; NQ];
+            for q in 0..NQ {
+                p_child[q] = p_node[q] * p_mult[q];
+            }
+            if !eval_cached_subtree_const::<NQ, CONDITIONED>(
+                tree,
+                rule,
+                cond,
+                go_left_cache,
+                hot_idx,
+                &p_child,
+                b_out,
+                feat_o,
+                phi_out,
+                err_slot,
+            ) {
+                return false;
+            }
+        }
+        let mut phi_delta = match contract_quad_const::<NQ>(delta_hot, b_out) {
+            Ok(v) => v,
+            Err(e) => {
+                *err_slot = Some(e);
+                return false;
+            }
+        };
+
+        let cold_z_zero_bit = if cold_dir == 0 {
+            EDGE_FLAG_LEFT_Z_ZERO
+        } else {
+            EDGE_FLAG_RIGHT_Z_ZERO
+        };
+        if (tables.node_flags[internal_id] & cold_z_zero_bit) != 0 {
+            phi_out[lf_usize] += phi_delta;
+            return true;
+        }
+
+        let cold_node = &tree.nodes[cold_idx];
+        let rep_off = tables.rep_offset[internal_id];
+        if rep_off == u32::MAX {
+            if cold_node.is_leaf() {
+                let vz = cold_node.leaf_value() * z_cold;
+                let mut pvz = [0.0_f64; NQ];
+                let mut b_cold = [0.0_f64; NQ];
+                for q in 0..NQ {
+                    let t = p_node[q] * vz;
+                    pvz[q] = t;
+                    let bq = t * rule.one_minus_u[q];
+                    b_cold[q] = bq;
+                    b_out[q] += bq;
+                }
+                let s = sum_quad_const::<NQ>(&pvz);
+                if s.is_finite() {
+                    phi_delta -= s;
+                } else {
+                    match dot_cold(&rule.neg_inv_one_minus_u, &b_cold) {
+                        Ok(v) => phi_delta += v,
+                        Err(e) => {
+                            *err_slot = Some(e);
+                            return false;
+                        }
+                    }
+                }
+            } else {
+                let mut p_child = [0.0_f64; NQ];
+                for q in 0..NQ {
+                    p_child[q] = (p_node[q] * z_cold) * rule.one_minus_u[q];
+                }
+                let mut b_cold = [0.0_f64; NQ];
+                let prev = feat_o.set_cold(lf_usize);
+                let ok = eval_cached_subtree_const::<NQ, CONDITIONED>(
+                    tree,
+                    rule,
+                    cond,
+                    go_left_cache,
+                    cold_idx,
+                    &p_child,
+                    &mut b_cold,
+                    feat_o,
+                    phi_out,
+                    err_slot,
+                );
+                feat_o.restore(lf_usize, prev);
+                if !ok {
+                    return false;
+                }
+                match contract_quad_const::<NQ>(&rule.neg_inv_one_minus_u, &b_cold) {
+                    Ok(v) => phi_delta += v,
+                    Err(e) => {
+                        *err_slot = Some(e);
+                        return false;
+                    }
+                }
+                for q in 0..NQ {
+                    b_out[q] += b_cold[q];
+                }
+            }
+        } else {
+            let off = rep_off as usize;
+            let z_new = tables.rep_cold_quad[off] * z_cold;
+            let cold_p_scale = &tables.rep_cold_quad[off + 1..off + 1 + NQ];
+            let delta_cold = &tables.rep_cold_quad[off + 1 + NQ..off + 1 + 2 * NQ];
+            let mut b_cold = [0.0_f64; NQ];
+            if cold_node.is_leaf() {
+                let vz_new = z_new * cold_node.leaf_value();
+                for q in 0..NQ {
+                    b_cold[q] = (p_node[q] * vz_new) * cold_p_scale[q];
+                }
+            } else {
+                let mut p_child = [0.0_f64; NQ];
+                for q in 0..NQ {
+                    p_child[q] = (p_node[q] * z_new) * cold_p_scale[q];
+                }
+                let prev = feat_o.set_cold(lf_usize);
+                let ok = eval_cached_subtree_const::<NQ, CONDITIONED>(
+                    tree,
+                    rule,
+                    cond,
+                    go_left_cache,
+                    cold_idx,
+                    &p_child,
+                    &mut b_cold,
+                    feat_o,
+                    phi_out,
+                    err_slot,
+                );
+                feat_o.restore(lf_usize, prev);
+                if !ok {
+                    return false;
+                }
+            }
+            match contract_quad_const::<NQ>(delta_cold, &b_cold) {
+                Ok(v) => phi_delta += v,
+                Err(e) => {
+                    *err_slot = Some(e);
+                    return false;
+                }
+            }
+            for q in 0..NQ {
+                b_out[q] += b_cold[q];
+            }
+        }
+
+        phi_out[lf_usize] += phi_delta;
+        true
+    } else {
+        if !eval_cached_cold_stay_cold_const::<NQ, CONDITIONED>(
+            tree,
+            rule,
+            cond,
+            go_left_cache,
+            internal_id,
+            0,
+            left_idx,
+            tree.r_left[node_idx],
+            p_node,
+            b_out,
+            feat_o,
+            phi_out,
+            err_slot,
+        ) {
+            return false;
+        }
+        let mut b_right = [0.0_f64; NQ];
+        if !eval_cached_cold_stay_cold_const::<NQ, CONDITIONED>(
+            tree,
+            rule,
+            cond,
+            go_left_cache,
+            internal_id,
+            1,
+            right_idx,
+            tree.r_right[node_idx],
+            p_node,
+            &mut b_right,
+            feat_o,
+            phi_out,
+            err_slot,
+        ) {
+            return false;
+        }
+        for q in 0..NQ {
+            b_out[q] += b_right[q];
+        }
+        true
+    }
+}
+
+/// Mutable state passed through the Step-1 single-pass main + non-self-nested interaction walk
+/// with zero `Drop` glue and zero per-tree buffer zeroing.
+struct SinglePassInterState<'a, const NQ: usize> {
+    tree: &'a CompiledShapTree,
+    rule: &'a FixedGlRule<NQ>,
+    p: usize,
+    self_nested_mask: u64,
+    x_local: &'a [f64; 64],
+    anc_lf: &'a mut [usize; 65],
+    anc_delta: &'a mut [f64],
+    phi_uncond: &'a mut [f64],
+    out_k: &'a mut [f64],
+    go_left_cache: &'a mut [u8],
+    feat_o_cache: &'a mut [u64],
+    p_cache: &'a mut [f64],
+}
+
+/// Cold->Cold helper for the Step-1 single-pass interaction walk, returning both `b_out` and
+/// bottom-up quadrature transfer factor `mh_out[q] = z_e * H_child[q]` (`0` when pruned).
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn eval_uncond_cache_cold_stay_cold_const<
+    const NQ: usize,
+    const CACHE_NODES: bool,
+    const HAS_CAT: bool,
+>(
+    st: &mut SinglePassInterState<'_, NQ>,
+    internal_id: usize,
+    dir: usize,
+    child_idx: usize,
+    z_e: f64,
+    p_parent: &[f64; NQ],
+    b_out: &mut [f64; NQ],
+    mh_out: &mut [f64; NQ],
+    feat_o: &mut MaskFeatO,
+    anc_len: usize,
+) -> bool {
+    let z_zero_bit = if dir == 0 {
+        EDGE_FLAG_LEFT_Z_ZERO
+    } else {
+        EDGE_FLAG_RIGHT_Z_ZERO
+    };
+    if (st.tree.linear_tables.node_flags[internal_id] & z_zero_bit) != 0 {
+        *b_out = [0.0_f64; NQ];
+        *mh_out = [0.0_f64; NQ];
+        return true;
+    }
+    let child_node = &st.tree.nodes[child_idx];
+    if child_node.is_leaf() {
+        let vz = child_node.leaf_value() * z_e;
+        for q in 0..NQ {
+            b_out[q] = p_parent[q] * vz;
+            mh_out[q] = vz;
+        }
+        true
+    } else {
+        let mut p_child = [0.0_f64; NQ];
+        for q in 0..NQ {
+            p_child[q] = p_parent[q] * z_e;
+        }
+        let mut h_child = [0.0_f64; NQ];
+        if !eval_uncond_and_cache_node_const::<NQ, CACHE_NODES, HAS_CAT>(
+            st,
+            child_idx,
+            &p_child,
+            b_out,
+            &mut h_child,
+            feat_o,
+            anc_len,
+        ) {
+            return false;
+        }
+        for q in 0..NQ {
+            mh_out[q] = z_e * h_child[q];
+        }
+        true
+    }
+}
+
+/// Step 1 of fast pairwise interactions: computes exact unconditioned main attributions `phi_uncond`,
+/// bottom-up transfer vectors `h_out[0..NQ]`, AND accumulates all non-self-nested pairwise
+/// interactions directly into `out_k[gi * p + gj]` and `out_k[gj * p + gi]` in a single `O(L * D * NQ)`
+/// tree walk (zero `Drop` glue, zero `a_mat` zeroing, zero post-pass `O(u_t^2)` scan).
+fn eval_uncond_and_cache_node_const<
+    const NQ: usize,
+    const CACHE_NODES: bool,
+    const HAS_CAT: bool,
+>(
+    st: &mut SinglePassInterState<'_, NQ>,
+    node_idx: usize,
+    p_node: &[f64; NQ],
+    b_out: &mut [f64; NQ],
+    h_out: &mut [f64; NQ],
+    feat_o: &mut MaskFeatO,
+    anc_len: usize,
+) -> bool {
+    let tree = st.tree;
+    let rule = st.rule;
+    let node = &tree.nodes[node_idx];
+    let lf_usize = tree.local_feat[node_idx] as usize;
+    let val = st.x_local[lf_usize & 63];
+    let go_left = if HAS_CAT {
+        let Ok(b) = eval_node_goes_left_finite(node, &tree.cat_bitsets, val) else {
+            return false;
+        };
+        b
+    } else {
+        eval_numerical_node_goes_left_finite(node, val)
+    };
+
+    let tables = &tree.linear_tables;
+    let internal_id = tables.internal_id[node_idx] as usize;
+    if CACHE_NODES {
+        st.go_left_cache[internal_id] = u8::from(go_left);
+        st.feat_o_cache[internal_id] = feat_o.0;
+        st.p_cache[internal_id * NQ..(internal_id + 1) * NQ].copy_from_slice(p_node);
+    }
+
+    let left_idx = node.left_child as usize;
+    let right_idx = node.right_child() as usize;
+
+    if feat_o.is_hot(lf_usize) {
+        let (hot_dir, hot_idx, cold_dir, cold_idx, z_cold) = if go_left {
+            (0usize, left_idx, 1usize, right_idx, tree.r_right[node_idx])
+        } else {
+            (1usize, right_idx, 0usize, left_idx, tree.r_left[node_idx])
+        };
+
+        let base = (internal_id * 2 + hot_dir) * (2 * NQ);
+        let p_mult = &tables.hot_quad[base..base + NQ];
+        let delta_hot = &tables.hot_quad[base + NQ..base + 2 * NQ];
+        let push_anc = ((st.self_nested_mask >> lf_usize) & 1) == 0;
+
+        let mut h_hot = [0.0_f64; NQ];
+        let hot_node = &tree.nodes[hot_idx];
+        if hot_node.is_leaf() {
+            let v = hot_node.leaf_value();
+            h_hot = [v; NQ];
+            for q in 0..NQ {
+                let pm = p_mult[q];
+                b_out[q] = (p_node[q] * pm) * v;
+                h_out[q] = pm * v;
+            }
+        } else {
+            let mut p_child = [0.0_f64; NQ];
+            for q in 0..NQ {
+                p_child[q] = p_node[q] * p_mult[q];
+            }
+            let next_anc_len = if push_anc {
+                st.anc_lf[anc_len] = lf_usize;
+                st.anc_delta[anc_len * NQ..(anc_len + 1) * NQ].copy_from_slice(delta_hot);
+                anc_len + 1
+            } else {
+                anc_len
+            };
+            if !eval_uncond_and_cache_node_const::<NQ, CACHE_NODES, HAS_CAT>(
+                st,
+                hot_idx,
+                &p_child,
+                b_out,
+                &mut h_hot,
+                feat_o,
+                next_anc_len,
+            ) {
+                return false;
+            }
+            for q in 0..NQ {
+                h_out[q] = p_mult[q] * h_hot[q];
+            }
+        }
+        let Some(mut phi_delta) = contract_quad_fast::<NQ>(delta_hot, b_out) else {
+            return false;
+        };
+
+        let cold_z_zero_bit = if cold_dir == 0 {
+            EDGE_FLAG_LEFT_Z_ZERO
+        } else {
+            EDGE_FLAG_RIGHT_Z_ZERO
+        };
+        if (tables.node_flags[internal_id] & cold_z_zero_bit) != 0 {
+            st.phi_uncond[lf_usize] += phi_delta;
+            return true;
+        }
+
+        let mut h_cold = [0.0_f64; NQ];
+        let cold_node = &tree.nodes[cold_idx];
+        let rep_off = tables.rep_offset[internal_id];
+        if rep_off == u32::MAX {
+            if cold_node.is_leaf() {
+                let v = cold_node.leaf_value();
+                h_cold = [v; NQ];
+                let vz = v * z_cold;
+                let mut pvz = [0.0_f64; NQ];
+                for q in 0..NQ {
+                    let t = p_node[q] * vz;
+                    pvz[q] = t;
+                    let omu = rule.one_minus_u[q];
+                    let bq = t * omu;
+                    b_out[q] += bq;
+                    h_out[q] += vz * omu;
+                }
+                let s = sum_quad_const::<NQ>(&pvz);
+                if !s.is_finite() {
+                    return false;
+                }
+                phi_delta -= s;
+            } else {
+                let mut p_child = [0.0_f64; NQ];
+                let mut m_cold = [0.0_f64; NQ];
+                for q in 0..NQ {
+                    let mc = z_cold * rule.one_minus_u[q];
+                    m_cold[q] = mc;
+                    p_child[q] = p_node[q] * mc;
+                }
+                let mut b_cold = [0.0_f64; NQ];
+                let next_anc_len = if push_anc {
+                    st.anc_lf[anc_len] = lf_usize;
+                    st.anc_delta[anc_len * NQ..(anc_len + 1) * NQ]
+                        .copy_from_slice(&rule.neg_inv_one_minus_u);
+                    anc_len + 1
+                } else {
+                    anc_len
+                };
+                let prev = feat_o.set_cold(lf_usize);
+                let ok = eval_uncond_and_cache_node_const::<NQ, CACHE_NODES, HAS_CAT>(
+                    st,
+                    cold_idx,
+                    &p_child,
+                    &mut b_cold,
+                    &mut h_cold,
+                    feat_o,
+                    next_anc_len,
+                );
+                feat_o.restore(lf_usize, prev);
+                if !ok {
+                    return false;
+                }
+                let Some(v_dot) = contract_quad_fast::<NQ>(&rule.neg_inv_one_minus_u, &b_cold)
+                else {
+                    return false;
+                };
+                phi_delta += v_dot;
+                for q in 0..NQ {
+                    b_out[q] += b_cold[q];
+                    h_out[q] += m_cold[q] * h_cold[q];
+                }
+            }
+        } else {
+            let off = rep_off as usize;
+            let z_new = tables.rep_cold_quad[off] * z_cold;
+            let cold_p_scale = &tables.rep_cold_quad[off + 1..off + 1 + NQ];
+            let delta_cold = &tables.rep_cold_quad[off + 1 + NQ..off + 1 + 2 * NQ];
+            let mut b_cold = [0.0_f64; NQ];
+            if cold_node.is_leaf() {
+                let v = cold_node.leaf_value();
+                h_cold = [v; NQ];
+                let vz_new = z_new * v;
+                for q in 0..NQ {
+                    let cps = cold_p_scale[q];
+                    b_cold[q] = (p_node[q] * vz_new) * cps;
+                    h_out[q] += vz_new * cps;
+                }
+            } else {
+                let mut p_child = [0.0_f64; NQ];
+                let mut m_cold = [0.0_f64; NQ];
+                for q in 0..NQ {
+                    let mc = z_new * cold_p_scale[q];
+                    m_cold[q] = mc;
+                    p_child[q] = p_node[q] * mc;
+                }
+                let prev = feat_o.set_cold(lf_usize);
+                let ok = eval_uncond_and_cache_node_const::<NQ, CACHE_NODES, HAS_CAT>(
+                    st,
+                    cold_idx,
+                    &p_child,
+                    &mut b_cold,
+                    &mut h_cold,
+                    feat_o,
+                    anc_len,
+                );
+                feat_o.restore(lf_usize, prev);
+                if !ok {
+                    return false;
+                }
+                for q in 0..NQ {
+                    h_out[q] += m_cold[q] * h_cold[q];
+                }
+            }
+            let Some(v_dot) = contract_quad_fast::<NQ>(delta_cold, &b_cold) else {
+                return false;
+            };
+            phi_delta += v_dot;
+            for q in 0..NQ {
+                b_out[q] += b_cold[q];
+            }
+        }
+
+        st.phi_uncond[lf_usize] += phi_delta;
+
+        // Propagate non-self-nested node `u`'s exact difference `d_b_u` directly up the active
+        // non-self-nested hot ancestor stack (`anc_len <= D`), accumulating symmetrically into `out_k`.
+        if push_anc && anc_len > 0 && z_cold != 0.0 {
+            let scale = 0.5 * z_cold;
+            let mut d_b = [0.0_f64; NQ];
+            for q in 0..NQ {
+                d_b[q] = (p_node[q] * scale) * (h_hot[q] - h_cold[q]);
+            }
+            let p = st.p;
+            let gj = tree.local_to_global[lf_usize] as usize;
+            for i in 0..anc_len {
+                let anc_lf = st.anc_lf[i];
+                let delta_slice = &st.anc_delta[i * NQ..(i + 1) * NQ];
+                let Some(v_dot) = contract_quad_fast::<NQ>(delta_slice, &d_b) else {
+                    return false;
+                };
+                let gi = tree.local_to_global[anc_lf] as usize;
+                st.out_k[gi * p + gj] += v_dot;
+                st.out_k[gj * p + gi] += v_dot;
+            }
+        }
+        true
+    } else {
+        let mut mh_left = [0.0_f64; NQ];
+        if !eval_uncond_cache_cold_stay_cold_const::<NQ, CACHE_NODES, HAS_CAT>(
+            st,
+            internal_id,
+            0,
+            left_idx,
+            tree.r_left[node_idx],
+            p_node,
+            b_out,
+            &mut mh_left,
+            feat_o,
+            anc_len,
+        ) {
+            return false;
+        }
+        let mut b_right = [0.0_f64; NQ];
+        let mut mh_right = [0.0_f64; NQ];
+        if !eval_uncond_cache_cold_stay_cold_const::<NQ, CACHE_NODES, HAS_CAT>(
+            st,
+            internal_id,
+            1,
+            right_idx,
+            tree.r_right[node_idx],
+            p_node,
+            &mut b_right,
+            &mut mh_right,
+            feat_o,
+            anc_len,
+        ) {
+            return false;
+        }
+        for q in 0..NQ {
+            b_out[q] += b_right[q];
+            h_out[q] = mh_left[q] + mh_right[q];
+        }
+        true
+    }
+}
+
+/// Step 2 of fast pairwise interactions: computes exact `d_phi = 0.5 * (phi^{InS(lj)} - phi^{NotInS(lj)})`
+/// in `O(L * D * NQ)` by pruning every subtree not containing `lj` (`(subtree_feat_mask & bit) == 0`),
+/// reusing cached `(go_left, feat_o, p_node)` above `lj`, and fusing `InS(lj) - NotInS(lj)` into a
+/// single pass below `lj`.
+#[allow(clippy::too_many_arguments)]
+fn eval_diff_above_const<const NQ: usize>(
+    tree: &CompiledShapTree,
+    rule: &FixedGlRule<NQ>,
+    lj: u32,
+    lj_bit: u64,
+    node_idx: usize,
+    go_left_cache: &[u8],
+    feat_o_cache: &[u64],
+    p_cache: &[f64],
+    d_b_out: &mut [f64; NQ],
+    d_phi: &mut [f64],
+    err_slot: &mut Option<ArborError>,
+) -> bool {
+    let node = &tree.nodes[node_idx];
+    let tables = &tree.linear_tables;
+    let internal_id = tables.internal_id[node_idx] as usize;
+    let lf = tree.local_feat[node_idx];
+    let go_left = go_left_cache[internal_id] != 0;
+    let left_idx = node.left_child as usize;
+    let right_idx = node.right_child() as usize;
+
+    if lf == lj {
+        // First split on `lj` along this root-to-node path: `p_node` and `feat_o` match Step 1.
+        let mut p_u = [0.0_f64; NQ];
+        p_u.copy_from_slice(&p_cache[internal_id * NQ..(internal_id + 1) * NQ]);
+        let saved_mask = feat_o_cache[internal_id];
+
+        let (hot_idx, cold_idx, z_hot, z_cold) = if go_left {
+            (
+                left_idx,
+                right_idx,
+                tree.r_left[node_idx],
+                tree.r_right[node_idx],
+            )
+        } else {
+            (
+                right_idx,
+                left_idx,
+                tree.r_right[node_idx],
+                tree.r_left[node_idx],
+            )
+        };
+
+        // 1. Hot child difference: `0.5 * (InS(lj) - NotInS(lj))`.
+        let mut d_b_hot = [0.0_f64; NQ];
+        if (tables.subtree_feat_mask[hot_idx] & lj_bit) == 0 {
+            let hot_node = &tree.nodes[hot_idx];
+            if hot_node.is_leaf() {
+                let s = 0.5 * z_cold * hot_node.leaf_value();
+                for q in 0..NQ {
+                    d_b_hot[q] = p_u[q] * s;
+                }
+            } else if z_cold != 0.0 {
+                let s = 0.5 * z_cold;
+                let mut p_in = [0.0_f64; NQ];
+                for q in 0..NQ {
+                    p_in[q] = p_u[q] * s;
+                }
+                let mut fo = MaskFeatO(saved_mask);
+                if !eval_cached_subtree_const::<NQ, false>(
+                    tree,
+                    rule,
+                    FeatureCondition::None,
+                    go_left_cache,
+                    hot_idx,
+                    &p_in,
+                    &mut d_b_hot,
+                    &mut fo,
+                    d_phi,
+                    err_slot,
+                ) {
+                    return false;
+                }
+            }
+        } else {
+            // `lj` repeats inside `hot_idx`: run conditioned `InS(lj)` (+0.5 * p_u) and
+            // `NotInS(lj)` (-0.5 * z_hot * p_u) on `hot_idx` only.
+            let mut p_in = [0.0_f64; NQ];
+            for q in 0..NQ {
+                p_in[q] = 0.5 * p_u[q];
+            }
+            let mut fo = MaskFeatO(saved_mask);
+            if !eval_cached_subtree_const::<NQ, true>(
+                tree,
+                rule,
+                FeatureCondition::InS(lj),
+                go_left_cache,
+                hot_idx,
+                &p_in,
+                &mut d_b_hot,
+                &mut fo,
+                d_phi,
+                err_slot,
+            ) {
+                return false;
+            }
+            if z_hot != 0.0 {
+                let s_out = -0.5 * z_hot;
+                let mut p_neg_out = [0.0_f64; NQ];
+                for q in 0..NQ {
+                    p_neg_out[q] = p_u[q] * s_out;
+                }
+                let mut b_neg_out = [0.0_f64; NQ];
+                let mut fo_out = MaskFeatO(saved_mask);
+                if !eval_cached_subtree_const::<NQ, true>(
+                    tree,
+                    rule,
+                    FeatureCondition::NotInS(lj),
+                    go_left_cache,
+                    hot_idx,
+                    &p_neg_out,
+                    &mut b_neg_out,
+                    &mut fo_out,
+                    d_phi,
+                    err_slot,
+                ) {
+                    return false;
+                }
+                for q in 0..NQ {
+                    d_b_hot[q] += b_neg_out[q];
+                }
+            }
+        }
+
+        // 2. Cold child difference: `InS(lj)` prunes `cold_idx` identically, so even when `lj`
+        //    repeats inside `cold_idx` only a single `-0.5 * z_cold * p_u` traversal is needed.
+        let mut d_b_cold = [0.0_f64; NQ];
+        if z_cold != 0.0 {
+            let cold_node = &tree.nodes[cold_idx];
+            if cold_node.is_leaf() {
+                let s = -0.5 * z_cold * cold_node.leaf_value();
+                for q in 0..NQ {
+                    d_b_cold[q] = p_u[q] * s;
+                }
+            } else {
+                let s = -0.5 * z_cold;
+                let mut p_in = [0.0_f64; NQ];
+                for q in 0..NQ {
+                    p_in[q] = p_u[q] * s;
+                }
+                let mut fo = MaskFeatO(saved_mask);
+                let ok = if (tables.subtree_feat_mask[cold_idx] & lj_bit) == 0 {
+                    eval_cached_subtree_const::<NQ, false>(
+                        tree,
+                        rule,
+                        FeatureCondition::None,
+                        go_left_cache,
+                        cold_idx,
+                        &p_in,
+                        &mut d_b_cold,
+                        &mut fo,
+                        d_phi,
+                        err_slot,
+                    )
+                } else {
+                    eval_cached_subtree_const::<NQ, true>(
+                        tree,
+                        rule,
+                        FeatureCondition::NotInS(lj),
+                        go_left_cache,
+                        cold_idx,
+                        &p_in,
+                        &mut d_b_cold,
+                        &mut fo,
+                        d_phi,
+                        err_slot,
+                    )
+                };
+                if !ok {
+                    return false;
+                }
+            }
+        }
+
+        for q in 0..NQ {
+            d_b_out[q] = d_b_hot[q] + d_b_cold[q];
+        }
+        return true;
+    }
+
+    // Strict ancestor of `lj`: skip any child whose subtree contains no split on `lj`.
+    let lf_usize = lf as usize;
+    let is_hot = ((feat_o_cache[internal_id] >> lf_usize) & 1) != 0;
+
+    if is_hot {
+        let (hot_dir, hot_idx, cold_dir, cold_idx) = if go_left {
+            (0usize, left_idx, 1usize, right_idx)
+        } else {
+            (1usize, right_idx, 0usize, left_idx)
+        };
+        let has_hot = (tables.subtree_feat_mask[hot_idx] & lj_bit) != 0;
+        let cold_z_zero_bit = if cold_dir == 0 {
+            EDGE_FLAG_LEFT_Z_ZERO
+        } else {
+            EDGE_FLAG_RIGHT_Z_ZERO
+        };
+        let has_cold = ((tables.node_flags[internal_id] & cold_z_zero_bit) == 0)
+            && ((tables.subtree_feat_mask[cold_idx] & lj_bit) != 0);
+
+        let mut phi_delta = 0.0_f64;
+        if has_hot {
+            if !eval_diff_above_const::<NQ>(
+                tree,
+                rule,
+                lj,
+                lj_bit,
+                hot_idx,
+                go_left_cache,
+                feat_o_cache,
+                p_cache,
+                d_b_out,
+                d_phi,
+                err_slot,
+            ) {
+                return false;
+            }
+            let base = (internal_id * 2 + hot_dir) * (2 * NQ);
+            let delta_hot = &tables.hot_quad[base + NQ..base + 2 * NQ];
+            match contract_quad_const::<NQ>(delta_hot, d_b_out) {
+                Ok(v) => phi_delta += v,
+                Err(e) => {
+                    *err_slot = Some(e);
+                    return false;
+                }
+            }
+        } else {
+            *d_b_out = [0.0_f64; NQ];
+        }
+
+        if has_cold {
+            let mut d_b_cold = [0.0_f64; NQ];
+            if !eval_diff_above_const::<NQ>(
+                tree,
+                rule,
+                lj,
+                lj_bit,
+                cold_idx,
+                go_left_cache,
+                feat_o_cache,
+                p_cache,
+                &mut d_b_cold,
+                d_phi,
+                err_slot,
+            ) {
+                return false;
+            }
+            let rep_off = tables.rep_offset[internal_id];
+            let delta_cold = if rep_off == u32::MAX {
+                &rule.neg_inv_one_minus_u[..]
+            } else {
+                let off = rep_off as usize;
+                &tables.rep_cold_quad[off + 1 + NQ..off + 1 + 2 * NQ]
+            };
+            match contract_quad_const::<NQ>(delta_cold, &d_b_cold) {
+                Ok(v) => phi_delta += v,
+                Err(e) => {
+                    *err_slot = Some(e);
+                    return false;
+                }
+            }
+            for q in 0..NQ {
+                d_b_out[q] += d_b_cold[q];
+            }
+        }
+
+        d_phi[lf_usize] += phi_delta;
+        true
+    } else {
+        let has_left = ((tables.node_flags[internal_id] & EDGE_FLAG_LEFT_Z_ZERO) == 0)
+            && ((tables.subtree_feat_mask[left_idx] & lj_bit) != 0);
+        let has_right = ((tables.node_flags[internal_id] & EDGE_FLAG_RIGHT_Z_ZERO) == 0)
+            && ((tables.subtree_feat_mask[right_idx] & lj_bit) != 0);
+
+        if has_left {
+            if !eval_diff_above_const::<NQ>(
+                tree,
+                rule,
+                lj,
+                lj_bit,
+                left_idx,
+                go_left_cache,
+                feat_o_cache,
+                p_cache,
+                d_b_out,
+                d_phi,
+                err_slot,
+            ) {
+                return false;
+            }
+        } else {
+            *d_b_out = [0.0_f64; NQ];
+        }
+
+        if has_right {
+            let mut d_b_right = [0.0_f64; NQ];
+            if !eval_diff_above_const::<NQ>(
+                tree,
+                rule,
+                lj,
+                lj_bit,
+                right_idx,
+                go_left_cache,
+                feat_o_cache,
+                p_cache,
+                &mut d_b_right,
+                d_phi,
+                err_slot,
+            ) {
+                return false;
+            }
+            for q in 0..NQ {
+                d_b_out[q] += d_b_right[q];
+            }
+        }
+        true
+    }
+}
+
+/// Evaluates all main effects and pairwise interactions for a single compiled tree (`u_t <= 64`,
+/// `NQ <= 32`) in `O(L * D * NQ)`:
+/// - Step 1 computes `phi_uncond` AND all non-self-nested pairwise interactions in a **single**
+///   tree pass (`Phi_{i, j} == A_{i, j} + A_{j, i}` via leaf-linearity decomposition).
+/// - Step 2 runs subtree-pruned difference walks **only** for the rare self-nested features
+///   (`self_nested_mask != 0`, `0` walks when all root-to-leaf path features are distinct!).
+#[allow(clippy::too_many_arguments)]
+fn eval_tree_interactions_fast_const<const NQ: usize, R: RowHandle>(
+    tree: &CompiledShapTree,
+    row: R,
+    rule: &FixedGlRule<NQ>,
+    p: usize,
+    k: usize,
+    scratch: &mut InteractionScratch,
+    out_k: &mut [f64],
+) -> Result<()> {
+    let u_t = tree.local_to_global.len();
+    let num_internal = tree.linear_tables.num_internal;
+    let self_nested_mask = tree.linear_tables.self_nested_mask;
+    scratch.phi_uncond[..u_t].fill(0.0);
+
+    for (lf, &gf) in tree.local_to_global.iter().enumerate() {
+        scratch.x_local[lf] = row.feature_f64(gf as usize);
+    }
+
+    let p_root = rule.w;
+    let mut b_root = [0.0_f64; NQ];
+    let mut h_root = [0.0_f64; NQ];
+    let mut mask = MaskFeatO(u64::MAX);
+
+    let ok = {
+        let has_cat = !tree.cat_bitsets.is_empty();
+        let cache_nodes = u_t >= 2 && self_nested_mask != 0;
+        let mut st = SinglePassInterState::<NQ> {
+            tree,
+            rule,
+            p,
+            self_nested_mask: if u_t < 2 { u64::MAX } else { self_nested_mask },
+            x_local: &scratch.x_local,
+            anc_lf: &mut scratch.anc_lf,
+            anc_delta: &mut scratch.anc_delta,
+            phi_uncond: &mut scratch.phi_uncond[..u_t],
+            out_k,
+            go_left_cache: &mut scratch.go_left_cache[..num_internal],
+            feat_o_cache: &mut scratch.feat_o_cache[..num_internal],
+            p_cache: &mut scratch.p_cache[..num_internal * NQ],
+        };
+        match (cache_nodes, has_cat) {
+            (false, false) => eval_uncond_and_cache_node_const::<NQ, false, false>(
+                &mut st,
+                0,
+                &p_root,
+                &mut b_root,
+                &mut h_root,
+                &mut mask,
+                0,
+            ),
+            (false, true) => eval_uncond_and_cache_node_const::<NQ, false, true>(
+                &mut st,
+                0,
+                &p_root,
+                &mut b_root,
+                &mut h_root,
+                &mut mask,
+                0,
+            ),
+            (true, false) => eval_uncond_and_cache_node_const::<NQ, true, false>(
+                &mut st,
+                0,
+                &p_root,
+                &mut b_root,
+                &mut h_root,
+                &mut mask,
+                0,
+            ),
+            (true, true) => eval_uncond_and_cache_node_const::<NQ, true, true>(
+                &mut st,
+                0,
+                &p_root,
+                &mut b_root,
+                &mut h_root,
+                &mut mask,
+                0,
+            ),
+        }
+    };
+
+    if !ok {
+        let mut lin_ref = scratch.linear.as_ref_mut();
+        eval_tree_linear_dispatch_ref::<true, R>(
+            tree,
+            row,
+            None,
+            FeatureCondition::None,
+            &mut lin_ref,
+            &mut scratch.phi_uncond[..u_t],
+        )?;
+        return Err(ArborError::InvalidData {
+            context: "eval_tree_interactions_fast_const",
+            reason: "internal error: unexpected non-finite quadrature reduction".to_string(),
+        });
+    }
+
+    let main_base = k * p;
+    for (li, &gi_u32) in tree.local_to_global.iter().enumerate() {
+        scratch.main_phi[main_base + (gi_u32 as usize)] += scratch.phi_uncond[li];
+    }
+
+    if u_t < 2 || self_nested_mask == 0 {
+        return Ok(());
+    }
+
+    // 2. Run subtree-pruned difference walks ONLY for self-nested features `lj` (`self_nested_mask`).
+    let mut d_phi = [0.0_f64; 64];
+    let mut d_b = [0.0_f64; NQ];
+    let mut diff_err: Option<ArborError> = None;
+    let mut nested_iter = self_nested_mask;
+
+    while nested_iter != 0 {
+        let lj = nested_iter.trailing_zeros() as usize;
+        nested_iter &= nested_iter - 1;
+        let gj = tree.local_to_global[lj] as usize;
+        d_phi[..u_t].fill(0.0);
+
+        if !eval_diff_above_const::<NQ>(
+            tree,
+            rule,
+            lj as u32,
+            1u64 << lj,
+            0,
+            &scratch.go_left_cache[..num_internal],
+            &scratch.feat_o_cache[..num_internal],
+            &scratch.p_cache[..num_internal * NQ],
+            &mut d_b,
+            &mut d_phi[..u_t],
+            &mut diff_err,
+        ) {
+            return Err(diff_err.unwrap_or(ArborError::InvalidData {
+                context: "eval_tree_interactions_fast_const",
+                reason: "internal error: missing failure payload".to_string(),
+            }));
+        }
+
+        for (li, &gi_u32) in tree.local_to_global.iter().enumerate() {
+            if li != lj {
+                let gi = gi_u32 as usize;
+                let val = d_phi[li];
+                out_k[gi * p + gj] += val;
+                if ((self_nested_mask >> li) & 1) == 0 {
+                    out_k[gj * p + gi] += val;
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// Evaluates exact conditioned Linear TreeSHAP pairwise interactions for a single row across all
@@ -1648,9 +2944,34 @@ pub(crate) fn eval_row_interactions<R: RowHandle>(
         }
         let k = tree_idx % num_outputs;
         let out_k = &mut out[k * out_stride..k * out_stride + p * p];
-        let main_k = &mut scratch.main_phi[k * p..(k + 1) * p];
+        let tree_nq = quadrature_order_for_depth(tree.max_depth);
 
-        // 1. Unconditioned main attributions for this tree.
+        if u_t <= 64 && tree_nq <= 32 {
+            match tree_nq {
+                1 => eval_tree_interactions_fast_const::<1, R>(
+                    tree, row, &GL_1, p, k, scratch, out_k,
+                )?,
+                2 => eval_tree_interactions_fast_const::<2, R>(
+                    tree, row, &GL_2, p, k, scratch, out_k,
+                )?,
+                4 => eval_tree_interactions_fast_const::<4, R>(
+                    tree, row, &GL_4, p, k, scratch, out_k,
+                )?,
+                8 => eval_tree_interactions_fast_const::<8, R>(
+                    tree, row, &GL_8, p, k, scratch, out_k,
+                )?,
+                16 => eval_tree_interactions_fast_const::<16, R>(
+                    tree, row, &GL_16, p, k, scratch, out_k,
+                )?,
+                _ => eval_tree_interactions_fast_const::<32, R>(
+                    tree, row, &GL_32, p, k, scratch, out_k,
+                )?,
+            }
+            continue;
+        }
+
+        // General fallback for wide/ultra-deep trees (`u_t > 64` or `max_depth > 64`).
+        let main_k = &mut scratch.main_phi[k * p..(k + 1) * p];
         scratch.phi_uncond[..u_t].fill(0.0);
         {
             let mut lin_ref = scratch.linear.as_ref_mut();
@@ -1667,12 +2988,10 @@ pub(crate) fn eval_row_interactions<R: RowHandle>(
             main_k[gi_u32 as usize] += scratch.phi_uncond[li];
         }
 
-        // Single-feature trees have zero off-diagonal pairwise interactions.
         if u_t < 2 {
             continue;
         }
 
-        // 2. Conditioned Linear TreeSHAP for each distinct feature `j` present in `tree`.
         for (lj, &gj_u32) in tree.local_to_global.iter().enumerate() {
             let gj = gj_u32 as usize;
             scratch.phi_in[..u_t].fill(0.0);
