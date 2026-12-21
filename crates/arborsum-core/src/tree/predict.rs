@@ -16,6 +16,16 @@
 
 #![deny(unsafe_code)]
 
+#[cfg(target_arch = "x86_64")]
+use core::arch::x86_64::{
+    __m128i, __m256, __m256d, __m256i, _CMP_GT_OQ, _CMP_UNORD_Q, _mm256_add_epi32, _mm256_add_pd,
+    _mm256_and_ps, _mm256_and_si256, _mm256_blendv_ps, _mm256_castps_si256, _mm256_castsi256_ps,
+    _mm256_castsi256_si128, _mm256_cmp_ps, _mm256_extracti128_si256, _mm256_i32gather_epi32,
+    _mm256_i32gather_pd, _mm256_i32gather_ps, _mm256_load_ps, _mm256_load_si256, _mm256_loadu_pd,
+    _mm256_or_ps, _mm256_permutevar8x32_epi32, _mm256_permutevar8x32_ps, _mm256_set1_epi32,
+    _mm256_set1_ps, _mm256_setr_epi32, _mm256_slli_epi32, _mm256_storeu_pd, _mm256_storeu_si256,
+    _mm256_sub_epi32,
+};
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -45,14 +55,15 @@ pub const INFER_TREE_TILE: usize = 32;
 /// Maximum tree depth supported by the stack-resident complete-binary [`FlatArrayTree`].
 const ARRAY_TREE_MAX_DEPTH: usize = 6;
 
-/// Maximum internal heap slots in [`FlatArrayTree`] (`2^6 - 1 = 63`).
-const ARRAY_TREE_MAX_INTERNAL: usize = (1usize << ARRAY_TREE_MAX_DEPTH) - 1;
+/// 1-indexed internal heap array length in [`FlatArrayTree`] (`2^6 = 64`; slot `0` is unused,
+/// root is at index `1`, and internal nodes for depth `D` occupy `1..(1 << D)`).
+const ARRAY_TREE_INTERNAL_SLOTS: usize = 1usize << ARRAY_TREE_MAX_DEPTH;
 
 /// Maximum terminal leaf value slots in [`FlatArrayTree`] (`2^6 = 64`).
 const ARRAY_TREE_MAX_LEAVES: usize = 1usize << ARRAY_TREE_MAX_DEPTH;
 
-/// Total heap slots used when materializing [`FlatArrayTree`] (`63 + 64 = 127`).
-const ARRAY_TREE_MAX_HEAP_NODES: usize = ARRAY_TREE_MAX_INTERNAL + ARRAY_TREE_MAX_LEAVES;
+/// Total 1-indexed heap slots used when materializing [`FlatArrayTree`] (`64 + 64 = 128`).
+const ARRAY_TREE_MAX_HEAP_NODES: usize = ARRAY_TREE_INTERNAL_SLOTS + ARRAY_TREE_MAX_LEAVES;
 
 /// Minimum active tile rows required before amortizing [`FlatArrayTree`] stack materialization
 /// for shallow trees (`max_depth <= 3`). Deeper trees require larger tiles via
@@ -153,15 +164,54 @@ const COL_MAJOR_TILE_MAX_COLS: usize = 16;
 /// odd row strides on multiples of 8 to avoid L1d set conflicts and 4K store-forwarding stalls).
 const COL_MAJOR_TILE_BUF_LEN: usize = COL_MAJOR_TILE_ROWS * (COL_MAJOR_TILE_MAX_COLS + 1);
 
-/// Stack-allocated parallel worker slot capacity (zero heap allocations up to this many active
-/// threads).
+/// Minimum dynamic parallel chunk height (in rows) for guided work-claiming across heterogeneous
+/// cores (`256` rows = 4×`INFER_ROW_TILE` keeps [`FlatArrayTree`] amortized and prevents false
+/// sharing on `out`, while letting fast and slow cores finish within `<2%` tail skew).
 #[cfg(not(miri))]
-const MAX_STACK_WORKERS: usize = 256;
+const PARALLEL_DYNAMIC_MIN_CHUNK: usize = 256;
 
-/// Reduced stack worker slot capacity under Miri to keep interpreter frames small while
-/// remaining zero-allocation for up to 32 threads.
+/// Reduced minimum dynamic parallel chunk height under Miri.
 #[cfg(miri)]
-const MAX_STACK_WORKERS: usize = 32;
+const PARALLEL_DYNAMIC_MIN_CHUNK: usize = 16;
+
+/// Tree batch width for 2D L1d-resident AVX2 `f32` cache tiling (`8` trees × `1280` bytes =
+/// `10 KiB`, leaving `~22 KiB` of a standard `32 KiB` L1d cache for active row features and
+/// outputs while amortizing flattening over the outer L2-resident row stripe).
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+const AVX2_F32_TREE_BATCH: usize = 8;
+#[cfg(all(target_arch = "x86_64", miri))]
+const AVX2_F32_TREE_BATCH: usize = 2;
+
+/// Computes the L1d-resident row sub-tile height for a 2D-tiled AVX2 `f32` tree batch from first
+/// principles so `sub_tile * (n_cols * 4 + num_outputs * 8) + AVX2_F32_TREE_BATCH * 1280 <= 32 KiB`
+/// across arbitrary feature widths `n_cols` and output arities `num_outputs` (rounded to a
+/// multiple of the 16-row `2x8` AVX2 loop stride).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+const fn avx2_f32_l1d_sub_tile(n_cols: usize, num_outputs: usize) -> usize {
+    #[cfg(miri)]
+    {
+        let _ = (n_cols, num_outputs);
+        32
+    }
+    #[cfg(not(miri))]
+    {
+        const L1D_DATA_BUDGET_BYTES: usize = 32_768 - AVX2_F32_TREE_BATCH * 1280;
+        let row_bytes = n_cols
+            .saturating_mul(core::mem::size_of::<f32>())
+            .saturating_add(num_outputs.saturating_mul(core::mem::size_of::<f64>()));
+        let denom = if row_bytes == 0 { 1 } else { row_bytes };
+        let raw = L1D_DATA_BUDGET_BYTES / denom;
+        let clamped = if raw < INFER_ROW_TILE {
+            INFER_ROW_TILE
+        } else if raw > 512 {
+            512
+        } else {
+            raw
+        };
+        clamped & !15
+    }
+}
 
 /// Minimum `(rows * trees)` work units before parallelizing batch traversal across [`ThreadPool`].
 #[cfg(not(miri))]
@@ -230,6 +280,24 @@ impl<T: FloatElement> FastRowHandle for ThinRowPtr<'_, T> {
     }
 }
 
+/// Sealed helper trait enabling zero-overhead compile-time specialization on `f32` vs `f64`
+/// dense row-major buffers without changing [`FloatElement`].
+trait PredictFloat: FloatElement {
+    #[inline(always)]
+    fn as_f32_slice(_slice: &[Self]) -> Option<&[f32]> {
+        None
+    }
+}
+
+impl PredictFloat for f32 {
+    #[inline(always)]
+    fn as_f32_slice(slice: &[Self]) -> Option<&[f32]> {
+        Some(slice)
+    }
+}
+
+impl PredictFloat for f64 {}
+
 /// Matrix abstraction providing `O(1)` zero-allocation [`RowHandle`]s and validated
 /// [`FastRowHandle`]s for tiled batch inference.
 #[allow(unsafe_code)]
@@ -280,6 +348,12 @@ trait MatrixRows: Sync {
     fn preferred_row_tile(&self, _num_outputs: usize) -> usize {
         INFER_ROW_TILE
     }
+
+    /// Returns `Some((data, n_cols))` iff this matrix is a contiguous row-major `f32` buffer.
+    #[inline(always)]
+    fn row_major_f32(&self) -> Option<(&[f32], usize)> {
+        None
+    }
 }
 
 impl<T: FloatElement> RowHandle for &[T] {
@@ -296,7 +370,7 @@ struct RowMajorSource<'a, T: FloatElement> {
 }
 
 #[allow(unsafe_code)]
-impl<T: FloatElement> MatrixRows for RowMajorSource<'_, T> {
+impl<T: PredictFloat> MatrixRows for RowMajorSource<'_, T> {
     type Row<'r>
         = &'r [T]
     where
@@ -384,11 +458,18 @@ impl<T: FloatElement> MatrixRows for RowMajorSource<'_, T> {
             let out_bytes = num_outputs
                 .saturating_mul(core::mem::size_of::<f64>())
                 .max(1);
-            let max_by_feat = 131_072 / row_bytes;
+            // Size the stripe to stay L2-resident (~256 KiB features + <=32 KiB outputs) while
+            // amortizing per-tree `FlatArrayTree` materialization across up to 2,048 rows.
+            let max_by_feat = 262_144 / row_bytes;
             let max_by_out = 32_768 / out_bytes;
-            let raw = max_by_feat.min(max_by_out).clamp(INFER_ROW_TILE, 512);
+            let raw = max_by_feat.min(max_by_out).clamp(INFER_ROW_TILE, 2048);
             (raw / INFER_ROW_TILE) * INFER_ROW_TILE
         }
+    }
+
+    #[inline(always)]
+    fn row_major_f32(&self) -> Option<(&[f32], usize)> {
+        T::as_f32_slice(self.data).map(|s| (s, self.n_cols))
     }
 }
 
@@ -800,27 +881,153 @@ impl ArrayInternalSlot {
     };
 }
 
-/// Zero-allocation L1d-resident complete binary tree array (`1520` bytes) for pure-numerical
+/// Zero-allocation L1d-resident complete binary tree array (`1536` bytes) for pure-numerical
 /// trees (`<=`, `<`, or mixed) with `1 <= max_depth <= 6`.
 ///
-/// Uses 0-indexed heap layout: root lives at `internal[0]`, children of slot `idx` live at
-/// `2 * idx + 1` (left) and `2 * idx + 2` (right), and after exactly `D = max_depth` branchless
-/// hops the terminal leaf value lives at `leaves[idx - ((1 << D) - 1)]`.
+/// Uses 1-indexed heap layout: slot `0` is unused padding, root lives at `internal[1]`, children
+/// of slot `idx` live at `2 * idx` (left) and `2 * idx + 1` (right), and after exactly
+/// `D = max_depth` branchless hops the terminal leaf value lives at `leaves[idx & ((1 << D) - 1)]`.
 struct FlatArrayTree {
-    internal: [ArrayInternalSlot; ARRAY_TREE_MAX_INTERNAL],
+    internal: [ArrayInternalSlot; ARRAY_TREE_INTERNAL_SLOTS],
     leaves: [f64; ARRAY_TREE_MAX_LEAVES],
 }
 
 const _: () = {
     assert!(core::mem::size_of::<ArrayInternalSlot>() == 16);
-    assert!(core::mem::size_of::<FlatArrayTree>() == 1520);
+    assert!(core::mem::size_of::<FlatArrayTree>() == 1536);
 };
+
+/// Maps a validated finite-or-`+inf` `f64` split threshold to the exact `f32` threshold `t32`
+/// such that for EVERY finite `v: f32`:
+/// - `strict_lt == false`: `(v <= t32) == (f64::from(v) <= threshold)`
+/// - `strict_lt == true`:  `(v <= t32) == (f64::from(v) <  threshold)`
+///
+/// For `v = NaN`, both `v <= t32` and `v > t32` are `false`, matching IEEE-754 `f64` identically.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn narrow_threshold_f64_to_f32_le(threshold: f64, strict_lt: bool) -> f32 {
+    debug_assert!(!threshold.is_nan() && threshold != f64::NEG_INFINITY);
+    if strict_lt {
+        if threshold > f64::from(f32::MAX) {
+            return f32::INFINITY;
+        }
+        if threshold <= f64::from(f32::MIN) {
+            return f32::NEG_INFINITY;
+        }
+        let c = threshold as f32;
+        if f64::from(c) < threshold {
+            c
+        } else {
+            c.next_down()
+        }
+    } else {
+        if threshold >= f64::from(f32::MAX) {
+            return f32::INFINITY;
+        }
+        if threshold < f64::from(f32::MIN) {
+            return f32::NEG_INFINITY;
+        }
+        let c = threshold as f32;
+        if f64::from(c) <= threshold {
+            c
+        } else {
+            c.next_down()
+        }
+    }
+}
+
+/// 32-byte aligned, 1-indexed SoA complete binary tree (`1280` bytes) with exact narrowed `f32`
+/// `<=` thresholds for AVX2 8-wide / 16-wide row-major `f32` traversal (`1 <= max_depth <= 6`).
+///
+/// Because every finite `f32` comparison (`<=` or `<`) against any `f64` threshold narrows
+/// losslessly (`0`-ULP exact) to a single `f32` `<=` threshold via
+/// [`narrow_threshold_f64_to_f32_le`], uniform `<=`, uniform `<`, and mixed `<`/`<=` trees all
+/// execute through the exact same branchless AVX2 kernel.
+#[cfg(target_arch = "x86_64")]
+#[repr(C, align(32))]
+struct FlatArrayTreeF32 {
+    thresholds: [f32; ARRAY_TREE_INTERNAL_SLOTS],
+    features: [u32; ARRAY_TREE_INTERNAL_SLOTS],
+    def_right_mask: [u32; ARRAY_TREE_INTERNAL_SLOTS],
+    leaves: [f64; ARRAY_TREE_MAX_LEAVES],
+}
+
+#[cfg(target_arch = "x86_64")]
+const _: () = {
+    assert!(core::mem::size_of::<FlatArrayTreeF32>() == 1280);
+    assert!(core::mem::align_of::<FlatArrayTreeF32>() == 32);
+};
+
+#[cfg(target_arch = "x86_64")]
+impl FlatArrayTreeF32 {
+    #[inline]
+    const fn empty() -> Self {
+        Self {
+            thresholds: [f32::INFINITY; ARRAY_TREE_INTERNAL_SLOTS],
+            features: [0; ARRAY_TREE_INTERNAL_SLOTS],
+            def_right_mask: [0; ARRAY_TREE_INTERNAL_SLOTS],
+            leaves: [0.0; ARRAY_TREE_MAX_LEAVES],
+        }
+    }
+
+    /// Materializes a validated pure-numerical [`FlatTree`] (`1 <= max_depth <= 6`) into `self`
+    /// using `src_nodes` as BFS scratch and exact `0`-ULP narrowed `f32` `<=` thresholds.
+    /// Returns `true` iff any materialized internal node routes `NaN` right.
+    #[inline(never)]
+    fn load_from_flat_tree(
+        &mut self,
+        nodes: &[TreeNode],
+        max_depth: usize,
+        src_nodes: &mut [u32; ARRAY_TREE_MAX_HEAP_NODES],
+    ) -> bool {
+        debug_assert!((1..=ARRAY_TREE_MAX_DEPTH).contains(&max_depth));
+        let num_leaves = 1usize << max_depth;
+        src_nodes[1] = 0;
+        let mut any_default_right = false;
+
+        for h in 1..num_leaves {
+            let src = src_nodes[h] as usize;
+            let node = &nodes[src];
+            let left_h = h << 1;
+            let right_h = left_h + 1;
+            let is_leaf = node.is_leaf();
+            debug_assert!(!is_leaf || (node.feature == 0 && !node.is_strict_lt()));
+            let default_right = (!is_leaf) & (!node.default_left());
+            any_default_right |= default_right;
+            self.thresholds[h] = if is_leaf {
+                f32::INFINITY
+            } else {
+                narrow_threshold_f64_to_f32_le(node.threshold_or_value, node.is_strict_lt())
+            };
+            self.features[h] = node.feature;
+            self.def_right_mask[h] = if default_right { u32::MAX } else { 0 };
+            src_nodes[left_h] = if is_leaf { src as u32 } else { node.left_child };
+            src_nodes[right_h] = if is_leaf {
+                src as u32
+            } else {
+                node.right_child_or_leaf_id
+            };
+        }
+
+        for (leaf_dst, &src) in self.leaves[..num_leaves]
+            .iter_mut()
+            .zip(&src_nodes[num_leaves..num_leaves + num_leaves])
+        {
+            let node = &nodes[src as usize];
+            debug_assert!(node.is_leaf());
+            *leaf_dst = node.threshold_or_value;
+        }
+        any_default_right
+    }
+}
 
 /// Reusable per-worker stack scratch holding [`FlatArrayTree`], its BFS node-index mapping, and
 /// Hybrid Top-6 sparse-tail compaction buffers so successive trees overwrite only active slots
 /// with zero per-tree stack zeroing or heap allocation.
 struct ArrayTreeScratch {
     tree: FlatArrayTree,
+    #[cfg(target_arch = "x86_64")]
+    tree_f32: FlatArrayTreeF32,
     src_nodes: [u32; ARRAY_TREE_MAX_HEAP_NODES],
     tile_vals: [f64; HYBRID_SUB_TILE],
     tail_rows: [u16; HYBRID_SUB_TILE],
@@ -832,9 +1039,11 @@ impl ArrayTreeScratch {
     fn new() -> Self {
         Self {
             tree: FlatArrayTree {
-                internal: [ArrayInternalSlot::DUMMY; ARRAY_TREE_MAX_INTERNAL],
+                internal: [ArrayInternalSlot::DUMMY; ARRAY_TREE_INTERNAL_SLOTS],
                 leaves: [0.0; ARRAY_TREE_MAX_LEAVES],
             },
+            #[cfg(target_arch = "x86_64")]
+            tree_f32: FlatArrayTreeF32::empty(),
             src_nodes: [0; ARRAY_TREE_MAX_HEAP_NODES],
             tile_vals: [0.0; HYBRID_SUB_TILE],
             tail_rows: [0; HYBRID_SUB_TILE],
@@ -842,26 +1051,35 @@ impl ArrayTreeScratch {
         }
     }
 
+    /// Materializes a validated pure-numerical [`FlatTree`] (`1 <= max_depth <= 6`) into the
+    /// 32-byte aligned SoA [`FlatArrayTreeF32`] using exact `0`-ULP narrowed `f32` `<=`
+    /// thresholds. Returns `true` iff any materialized internal node routes `NaN` right.
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn load_from_flat_tree_f32(&mut self, nodes: &[TreeNode], max_depth: usize) -> bool {
+        self.tree_f32
+            .load_from_flat_tree(nodes, max_depth, &mut self.src_nodes)
+    }
+
     /// Materializes a validated pure-numerical [`FlatTree`] with `1 <= max_depth <= 6` into
     /// `self.tree`, padding any short-branch leaves downward so every root-to-leaf path executes
     /// exactly `max_depth` branchless hops.
     ///
-    /// Executes branchlessly across `0..num_internal` to avoid ~50/50 `is_leaf()` branch
+    /// Executes branchlessly across `1..num_leaves` to avoid ~50/50 `is_leaf()` branch
     /// mispredictions on asymmetric leaf-wise trees.
     ///
     /// Returns `true` iff any materialized internal node routes `NaN` right (`!default_left()`).
     #[inline(never)]
     fn load_from_flat_tree(&mut self, nodes: &[TreeNode], max_depth: usize) -> bool {
         debug_assert!((1..=ARRAY_TREE_MAX_DEPTH).contains(&max_depth));
-        let num_internal = (1usize << max_depth) - 1;
         let num_leaves = 1usize << max_depth;
-        self.src_nodes[0] = 0;
+        self.src_nodes[1] = 0;
         let mut any_default_right = false;
 
-        for h in 0..num_internal {
+        for h in 1..num_leaves {
             let src = self.src_nodes[h] as usize;
             let node = &nodes[src];
-            let left_h = (h << 1) + 1;
+            let left_h = h << 1;
             let right_h = left_h + 1;
             let is_leaf = node.is_leaf();
             debug_assert!(!is_leaf || (node.feature == 0 && !node.is_strict_lt()));
@@ -887,7 +1105,7 @@ impl ArrayTreeScratch {
 
         for (leaf_dst, &src) in self.tree.leaves[..num_leaves]
             .iter_mut()
-            .zip(&self.src_nodes[num_internal..num_internal + num_leaves])
+            .zip(&self.src_nodes[num_leaves..num_leaves + num_leaves])
         {
             let node = &nodes[src as usize];
             debug_assert!(node.is_leaf());
@@ -899,7 +1117,7 @@ impl ArrayTreeScratch {
     /// Materializes levels `0..6` of any validated pure-numerical [`FlatTree`] (`max_depth > 6`)
     /// into `self.tree`, padding shallow branches (`depth <= 6`) down to depth 6 and storing the
     /// exact subtree continuation node index for every unexpanded depth-6 internal node in
-    /// `self.src_nodes[ARRAY_TREE_MAX_INTERNAL..ARRAY_TREE_MAX_HEAP_NODES]`.
+    /// `self.src_nodes[ARRAY_TREE_INTERNAL_SLOTS..ARRAY_TREE_MAX_HEAP_NODES]`.
     ///
     /// Returns `(cont_mask, any_default_right)` where bit `slot` (`0..64`) of `cont_mask` is `1`
     /// iff depth-6 slot `slot` requires tail pointer traversal starting at
@@ -907,13 +1125,13 @@ impl ArrayTreeScratch {
     /// materialized top-6 internal slot routes `NaN` right (`!default_left()`).
     #[inline(never)]
     fn load_from_flat_tree_hybrid(&mut self, nodes: &[TreeNode]) -> (u64, bool) {
-        self.src_nodes[0] = 0;
+        self.src_nodes[1] = 0;
         let mut any_default_right = false;
 
-        for h in 0..ARRAY_TREE_MAX_INTERNAL {
+        for h in 1..ARRAY_TREE_INTERNAL_SLOTS {
             let src = self.src_nodes[h] as usize;
             let node = &nodes[src];
-            let left_h = (h << 1) + 1;
+            let left_h = h << 1;
             let right_h = left_h + 1;
             let is_leaf = node.is_leaf();
             debug_assert!(!is_leaf || (node.feature == 0 && !node.is_strict_lt()));
@@ -938,7 +1156,7 @@ impl ArrayTreeScratch {
         }
 
         let mut cont_mask = 0u64;
-        let leaf_src = &self.src_nodes[ARRAY_TREE_MAX_INTERNAL..ARRAY_TREE_MAX_HEAP_NODES];
+        let leaf_src = &self.src_nodes[ARRAY_TREE_INTERNAL_SLOTS..ARRAY_TREE_MAX_HEAP_NODES];
         for (slot, (leaf_dst, &src)) in self.tree.leaves.iter_mut().zip(leaf_src).enumerate() {
             let node = &nodes[src as usize];
             let is_leaf = node.is_leaf();
@@ -956,7 +1174,7 @@ impl ArrayTreeScratch {
     /// [`Self::load_from_flat_tree_hybrid`].
     #[inline(always)]
     fn cont_nodes(&self) -> &[u32; ARRAY_TREE_MAX_LEAVES] {
-        self.src_nodes[ARRAY_TREE_MAX_INTERNAL..ARRAY_TREE_MAX_HEAP_NODES]
+        self.src_nodes[ARRAY_TREE_INTERNAL_SLOTS..ARRAY_TREE_MAX_HEAP_NODES]
             .try_into()
             .expect("depth-6 continuation slice has exact length ARRAY_TREE_MAX_LEAVES")
     }
@@ -1011,52 +1229,74 @@ fn eval_array_go_right<const MODE: u8>(
     }
 }
 
-/// Evaluates one branchless hop inside [`FlatArrayTree`].
+/// Evaluates one branchless 1-indexed hop inside [`FlatArrayTree`].
 ///
 /// # Safety
-/// Caller must guarantee `slot.feature as usize < matrix.feature_cols()` for `row`.
+/// Caller must guarantee `idx < ARRAY_TREE_INTERNAL_SLOTS` (`64`) and
+/// `arr.internal[idx].feature as usize < matrix.feature_cols()` for `row`.
 #[allow(unsafe_code)]
 #[inline(always)]
 unsafe fn step_array_slot<const MODE: u8, R: FastRowHandle>(
-    slot: &ArrayInternalSlot,
+    arr: &FlatArrayTree,
     row: R,
     idx: usize,
 ) -> usize {
+    debug_assert!(idx < ARRAY_TREE_INTERNAL_SLOTS);
+    // SAFETY: Caller guarantees `idx < ARRAY_TREE_INTERNAL_SLOTS`.
+    let slot = unsafe { arr.internal.get_unchecked(idx) };
     // SAFETY: Caller guarantees `slot.feature as usize < matrix.feature_cols()`.
     let val = unsafe { row.feature_f64_unchecked(slot.feature as usize) };
     let go_right =
         eval_array_go_right::<MODE>(val, slot.threshold, slot.default_right, slot.strict_lt);
-    (idx << 1) + 1 + usize::from(go_right)
+    (idx << 1) | usize::from(go_right)
 }
 
 /// Traverses [`FlatArrayTree`] of exact compile-time depth `D` (`1..=6`) for 1 row.
 ///
-/// Levels `0..D` are explicitly unrolled on `const D` so LLVM proves `idx < 63` statically at
-/// every level and eliminates all internal-array bounds checks.
+/// Levels `0..D` are explicitly unrolled on `const D` so every internal lookup is statically
+/// proven `< 64` with zero loop or bounds-check overhead.
 ///
 /// # Safety
-/// Caller must guarantee every materialized `arr.internal[0..(1<<D)-1].feature` is
-/// `< matrix.feature_cols()` for `row`.
+/// Caller must guarantee `1 <= D <= 6` and every materialized `arr.internal[1..(1<<D)].feature`
+/// is `< matrix.feature_cols()` for `row`.
 #[allow(unsafe_code)]
 #[inline(always)]
 unsafe fn eval_array_tree_1_const<const D: usize, const MODE: u8, R: FastRowHandle>(
     arr: &FlatArrayTree,
     row: R,
 ) -> f64 {
-    let mut idx = 0usize;
-    for _ in 0..D {
-        // SAFETY: Caller guarantees every materialized internal slot feature is in bounds of `row`.
-        idx = unsafe { step_array_slot::<MODE, _>(&arr.internal[idx], row, idx) };
+    // SAFETY: `idx = 1 < 64` and caller guarantees feature bounds.
+    let mut idx = unsafe { step_array_slot::<MODE, _>(arr, row, 1) };
+    if D >= 2 {
+        // SAFETY: `idx in 2..4 < 64` and caller guarantees feature bounds.
+        idx = unsafe { step_array_slot::<MODE, _>(arr, row, idx) };
     }
-    let leaf_base = (1usize << D) - 1;
-    arr.leaves[idx.wrapping_sub(leaf_base) & leaf_base]
+    if D >= 3 {
+        // SAFETY: `idx in 4..8 < 64` and caller guarantees feature bounds.
+        idx = unsafe { step_array_slot::<MODE, _>(arr, row, idx) };
+    }
+    if D >= 4 {
+        // SAFETY: `idx in 8..16 < 64` and caller guarantees feature bounds.
+        idx = unsafe { step_array_slot::<MODE, _>(arr, row, idx) };
+    }
+    if D >= 5 {
+        // SAFETY: `idx in 16..32 < 64` and caller guarantees feature bounds.
+        idx = unsafe { step_array_slot::<MODE, _>(arr, row, idx) };
+    }
+    if D >= 6 {
+        // SAFETY: `idx in 32..64 < 64` and caller guarantees feature bounds.
+        idx = unsafe { step_array_slot::<MODE, _>(arr, row, idx) };
+    }
+    let leaf_mask = (1usize << D) - 1;
+    // SAFETY: `leaf_mask < 64`, so `idx & leaf_mask < arr.leaves.len()`.
+    unsafe { *arr.leaves.get_unchecked(idx & leaf_mask) }
 }
 
 /// Advances 4 rows by one level inside [`FlatArrayTree`].
 ///
 /// # Safety
 /// Caller must guarantee every materialized internal slot feature is in bounds of `rows` and
-/// every `idx[k] < ARRAY_TREE_MAX_INTERNAL`.
+/// every `idx[k] < ARRAY_TREE_INTERNAL_SLOTS`.
 #[allow(unsafe_code)]
 #[inline(always)]
 unsafe fn step_array_level_4<const MODE: u8, R: FastRowHandle>(
@@ -1064,25 +1304,31 @@ unsafe fn step_array_level_4<const MODE: u8, R: FastRowHandle>(
     idx: &mut [usize; 4],
     rows: &[R; 4],
 ) {
-    for lane in 0..4 {
-        // SAFETY: Caller guarantees every materialized slot feature is in bounds of `rows`.
-        idx[lane] =
-            unsafe { step_array_slot::<MODE, _>(&arr.internal[idx[lane]], rows[lane], idx[lane]) };
-    }
+    // SAFETY: Caller guarantees `idx[0] < 64` and feature bounds for `rows[0]`.
+    idx[0] = unsafe { step_array_slot::<MODE, _>(arr, rows[0], idx[0]) };
+    // SAFETY: Caller guarantees `idx[1] < 64` and feature bounds for `rows[1]`.
+    idx[1] = unsafe { step_array_slot::<MODE, _>(arr, rows[1], idx[1]) };
+    // SAFETY: Caller guarantees `idx[2] < 64` and feature bounds for `rows[2]`.
+    idx[2] = unsafe { step_array_slot::<MODE, _>(arr, rows[2], idx[2]) };
+    // SAFETY: Caller guarantees `idx[3] < 64` and feature bounds for `rows[3]`.
+    idx[3] = unsafe { step_array_slot::<MODE, _>(arr, rows[3], idx[3]) };
 }
 
 /// Traverses [`FlatArrayTree`] of exact compile-time depth `D` (`1..=6`) for 4 rows in lockstep.
 ///
+/// Levels `0..D` are explicitly unrolled so 4 row pointers + 4 indices remain register-resident
+/// on x86_64 with zero stack spills and zero internal-array bounds checks.
+///
 /// # Safety
-/// Caller must guarantee every materialized `arr.internal[0..(1<<D)-1].feature` is in bounds of
-/// `rows`.
+/// Caller must guarantee `1 <= D <= 6` and every materialized `arr.internal[1..(1<<D)].feature`
+/// is in bounds of `rows`.
 #[allow(unsafe_code)]
 #[inline(always)]
 unsafe fn eval_array_tree_4_const<const D: usize, const MODE: u8, R: FastRowHandle>(
     arr: &FlatArrayTree,
     rows: [R; 4],
 ) -> [f64; 4] {
-    let root = arr.internal[0];
+    let root = arr.internal[1];
     let feat0 = root.feature as usize;
     let thresh0 = root.threshold;
     let dr0 = root.default_right;
@@ -1092,28 +1338,47 @@ unsafe fn eval_array_tree_4_const<const D: usize, const MODE: u8, R: FastRowHand
     for (slot_idx, &row) in idx.iter_mut().zip(&rows) {
         // SAFETY: Caller guarantees `feat0 < matrix.feature_cols()`.
         let val = unsafe { row.feature_f64_unchecked(feat0) };
-        *slot_idx = 1 + usize::from(eval_array_go_right::<MODE>(val, thresh0, dr0, lt0));
+        *slot_idx = 2 | usize::from(eval_array_go_right::<MODE>(val, thresh0, dr0, lt0));
     }
 
-    for _ in 1..D {
-        // SAFETY: Caller guarantees every materialized slot feature is in bounds of `rows`.
+    if D >= 2 {
+        // SAFETY: Every `idx[k]` is in `2..4 < 64` and feature bounds hold.
+        unsafe { step_array_level_4::<MODE, _>(arr, &mut idx, &rows) };
+    }
+    if D >= 3 {
+        // SAFETY: Every `idx[k]` is in `4..8 < 64` and feature bounds hold.
+        unsafe { step_array_level_4::<MODE, _>(arr, &mut idx, &rows) };
+    }
+    if D >= 4 {
+        // SAFETY: Every `idx[k]` is in `8..16 < 64` and feature bounds hold.
+        unsafe { step_array_level_4::<MODE, _>(arr, &mut idx, &rows) };
+    }
+    if D >= 5 {
+        // SAFETY: Every `idx[k]` is in `16..32 < 64` and feature bounds hold.
+        unsafe { step_array_level_4::<MODE, _>(arr, &mut idx, &rows) };
+    }
+    if D >= 6 {
+        // SAFETY: Every `idx[k]` is in `32..64 < 64` and feature bounds hold.
         unsafe { step_array_level_4::<MODE, _>(arr, &mut idx, &rows) };
     }
 
-    let leaf_base = (1usize << D) - 1;
-    [
-        arr.leaves[idx[0].wrapping_sub(leaf_base) & leaf_base],
-        arr.leaves[idx[1].wrapping_sub(leaf_base) & leaf_base],
-        arr.leaves[idx[2].wrapping_sub(leaf_base) & leaf_base],
-        arr.leaves[idx[3].wrapping_sub(leaf_base) & leaf_base],
-    ]
+    let leaf_mask = (1usize << D) - 1;
+    // SAFETY: `leaf_mask < 64`, so `idx[0] & leaf_mask < arr.leaves.len()`.
+    let v0 = unsafe { *arr.leaves.get_unchecked(idx[0] & leaf_mask) };
+    // SAFETY: `leaf_mask < 64`, so `idx[1] & leaf_mask < arr.leaves.len()`.
+    let v1 = unsafe { *arr.leaves.get_unchecked(idx[1] & leaf_mask) };
+    // SAFETY: `leaf_mask < 64`, so `idx[2] & leaf_mask < arr.leaves.len()`.
+    let v2 = unsafe { *arr.leaves.get_unchecked(idx[2] & leaf_mask) };
+    // SAFETY: `leaf_mask < 64`, so `idx[3] & leaf_mask < arr.leaves.len()`.
+    let v3 = unsafe { *arr.leaves.get_unchecked(idx[3] & leaf_mask) };
+    [v0, v1, v2, v3]
 }
 
 /// Advances 8 rows by one level inside [`FlatArrayTree`].
 ///
 /// # Safety
 /// Caller must guarantee every materialized internal slot feature is in bounds of `rows` and
-/// every `idx[k] < ARRAY_TREE_MAX_INTERNAL`.
+/// every `idx[k] < ARRAY_TREE_INTERNAL_SLOTS`.
 #[allow(unsafe_code)]
 #[inline(always)]
 unsafe fn step_array_level_8<const MODE: u8, R: FastRowHandle>(
@@ -1122,24 +1387,23 @@ unsafe fn step_array_level_8<const MODE: u8, R: FastRowHandle>(
     rows: &[R; 8],
 ) {
     for lane in 0..8 {
-        // SAFETY: Caller guarantees every materialized slot feature is in bounds of `rows`.
-        idx[lane] =
-            unsafe { step_array_slot::<MODE, _>(&arr.internal[idx[lane]], rows[lane], idx[lane]) };
+        // SAFETY: Caller guarantees `idx[lane] < 64` and feature bounds for `rows[lane]`.
+        idx[lane] = unsafe { step_array_slot::<MODE, _>(arr, rows[lane], idx[lane]) };
     }
 }
 
 /// Traverses [`FlatArrayTree`] of exact compile-time depth `D` (`1..=6`) for 8 rows in lockstep.
 ///
 /// # Safety
-/// Caller must guarantee every materialized `arr.internal[0..(1<<D)-1].feature` is in bounds of
-/// `rows`.
+/// Caller must guarantee `1 <= D <= 6` and every materialized `arr.internal[1..(1<<D)].feature`
+/// is in bounds of `rows`.
 #[allow(unsafe_code)]
 #[inline(always)]
 unsafe fn eval_array_tree_8_const<const D: usize, const MODE: u8, R: FastRowHandle>(
     arr: &FlatArrayTree,
     rows: [R; 8],
 ) -> [f64; 8] {
-    let root = arr.internal[0];
+    let root = arr.internal[1];
     let feat0 = root.feature as usize;
     let thresh0 = root.threshold;
     let dr0 = root.default_right;
@@ -1149,58 +1413,75 @@ unsafe fn eval_array_tree_8_const<const D: usize, const MODE: u8, R: FastRowHand
     for (slot_idx, &row) in idx.iter_mut().zip(&rows) {
         // SAFETY: Caller guarantees `feat0 < matrix.feature_cols()`.
         let val = unsafe { row.feature_f64_unchecked(feat0) };
-        *slot_idx = 1 + usize::from(eval_array_go_right::<MODE>(val, thresh0, dr0, lt0));
+        *slot_idx = 2 | usize::from(eval_array_go_right::<MODE>(val, thresh0, dr0, lt0));
     }
 
-    for _ in 1..D {
-        // SAFETY: Caller guarantees every materialized slot feature is in bounds of `rows`.
+    if D >= 2 {
+        // SAFETY: Every `idx[k]` is in `2..4 < 64` and feature bounds hold.
+        unsafe { step_array_level_8::<MODE, _>(arr, &mut idx, &rows) };
+    }
+    if D >= 3 {
+        // SAFETY: Every `idx[k]` is in `4..8 < 64` and feature bounds hold.
+        unsafe { step_array_level_8::<MODE, _>(arr, &mut idx, &rows) };
+    }
+    if D >= 4 {
+        // SAFETY: Every `idx[k]` is in `8..16 < 64` and feature bounds hold.
+        unsafe { step_array_level_8::<MODE, _>(arr, &mut idx, &rows) };
+    }
+    if D >= 5 {
+        // SAFETY: Every `idx[k]` is in `16..32 < 64` and feature bounds hold.
+        unsafe { step_array_level_8::<MODE, _>(arr, &mut idx, &rows) };
+    }
+    if D >= 6 {
+        // SAFETY: Every `idx[k]` is in `32..64 < 64` and feature bounds hold.
         unsafe { step_array_level_8::<MODE, _>(arr, &mut idx, &rows) };
     }
 
-    let leaf_base = (1usize << D) - 1;
-    [
-        arr.leaves[idx[0].wrapping_sub(leaf_base) & leaf_base],
-        arr.leaves[idx[1].wrapping_sub(leaf_base) & leaf_base],
-        arr.leaves[idx[2].wrapping_sub(leaf_base) & leaf_base],
-        arr.leaves[idx[3].wrapping_sub(leaf_base) & leaf_base],
-        arr.leaves[idx[4].wrapping_sub(leaf_base) & leaf_base],
-        arr.leaves[idx[5].wrapping_sub(leaf_base) & leaf_base],
-        arr.leaves[idx[6].wrapping_sub(leaf_base) & leaf_base],
-        arr.leaves[idx[7].wrapping_sub(leaf_base) & leaf_base],
-    ]
+    let leaf_mask = (1usize << D) - 1;
+    core::array::from_fn(|k| {
+        // SAFETY: `leaf_mask < 64`, so `idx[k] & leaf_mask < arr.leaves.len()`.
+        unsafe { *arr.leaves.get_unchecked(idx[k] & leaf_mask) }
+    })
 }
 
 /// Traverses levels `0..6` of [`FlatArrayTree`] for 1 row, returning the depth-6 slot index
 /// (`0..64`).
 ///
 /// # Safety
-/// Caller must guarantee every materialized `arr.internal[0..63].feature` is in bounds of `row`.
+/// Caller must guarantee every materialized `arr.internal[1..64].feature` is in bounds of `row`.
 #[allow(unsafe_code)]
 #[inline(always)]
 unsafe fn eval_array_tree_6_slot_1<const MODE: u8, R: FastRowHandle>(
     arr: &FlatArrayTree,
     row: R,
 ) -> usize {
-    let mut idx = 0usize;
-    for _ in 0..ARRAY_TREE_MAX_DEPTH {
-        // SAFETY: Caller guarantees every materialized slot feature is in bounds of `row`.
-        idx = unsafe { step_array_slot::<MODE, _>(&arr.internal[idx], row, idx) };
-    }
-    idx.wrapping_sub(ARRAY_TREE_MAX_INTERNAL) & ARRAY_TREE_MAX_INTERNAL
+    // SAFETY: `idx = 1 < 64` and caller guarantees feature bounds.
+    let idx = unsafe { step_array_slot::<MODE, _>(arr, row, 1) };
+    // SAFETY: `idx in 2..4 < 64` and caller guarantees feature bounds.
+    let idx = unsafe { step_array_slot::<MODE, _>(arr, row, idx) };
+    // SAFETY: `idx in 4..8 < 64` and caller guarantees feature bounds.
+    let idx = unsafe { step_array_slot::<MODE, _>(arr, row, idx) };
+    // SAFETY: `idx in 8..16 < 64` and caller guarantees feature bounds.
+    let idx = unsafe { step_array_slot::<MODE, _>(arr, row, idx) };
+    // SAFETY: `idx in 16..32 < 64` and caller guarantees feature bounds.
+    let idx = unsafe { step_array_slot::<MODE, _>(arr, row, idx) };
+    // SAFETY: `idx in 32..64 < 64` and caller guarantees feature bounds.
+    let idx = unsafe { step_array_slot::<MODE, _>(arr, row, idx) };
+    idx & (ARRAY_TREE_MAX_LEAVES - 1)
 }
 
 /// Traverses levels `0..6` of [`FlatArrayTree`] for 4 rows in lockstep, returning their depth-6
 /// slot indices (`0..64`).
 ///
 /// # Safety
-/// Caller must guarantee every materialized `arr.internal[0..63].feature` is in bounds of `rows`.
+/// Caller must guarantee every materialized `arr.internal[1..64].feature` is in bounds of `rows`.
 #[allow(unsafe_code)]
 #[inline(always)]
 unsafe fn eval_array_tree_6_slots_4<const MODE: u8, R: FastRowHandle>(
     arr: &FlatArrayTree,
     rows: [R; 4],
 ) -> [usize; 4] {
-    let root = arr.internal[0];
+    let root = arr.internal[1];
     let feat0 = root.feature as usize;
     let thresh0 = root.threshold;
     let dr0 = root.default_right;
@@ -1210,33 +1491,35 @@ unsafe fn eval_array_tree_6_slots_4<const MODE: u8, R: FastRowHandle>(
     for (slot_idx, &row) in idx.iter_mut().zip(&rows) {
         // SAFETY: Caller guarantees `feat0 < matrix.feature_cols()`.
         let val = unsafe { row.feature_f64_unchecked(feat0) };
-        *slot_idx = 1 + usize::from(eval_array_go_right::<MODE>(val, thresh0, dr0, lt0));
+        *slot_idx = 2 | usize::from(eval_array_go_right::<MODE>(val, thresh0, dr0, lt0));
     }
-    for _ in 1..ARRAY_TREE_MAX_DEPTH {
-        // SAFETY: Caller guarantees every materialized slot feature is in bounds of `rows`.
-        unsafe { step_array_level_4::<MODE, _>(arr, &mut idx, &rows) };
-    }
+    // SAFETY: Every `idx[k]` is in `2..4 < 64` and feature bounds hold.
+    unsafe { step_array_level_4::<MODE, _>(arr, &mut idx, &rows) };
+    // SAFETY: Every `idx[k]` is in `4..8 < 64` and feature bounds hold.
+    unsafe { step_array_level_4::<MODE, _>(arr, &mut idx, &rows) };
+    // SAFETY: Every `idx[k]` is in `8..16 < 64` and feature bounds hold.
+    unsafe { step_array_level_4::<MODE, _>(arr, &mut idx, &rows) };
+    // SAFETY: Every `idx[k]` is in `16..32 < 64` and feature bounds hold.
+    unsafe { step_array_level_4::<MODE, _>(arr, &mut idx, &rows) };
+    // SAFETY: Every `idx[k]` is in `32..64 < 64` and feature bounds hold.
+    unsafe { step_array_level_4::<MODE, _>(arr, &mut idx, &rows) };
 
-    [
-        idx[0].wrapping_sub(ARRAY_TREE_MAX_INTERNAL) & ARRAY_TREE_MAX_INTERNAL,
-        idx[1].wrapping_sub(ARRAY_TREE_MAX_INTERNAL) & ARRAY_TREE_MAX_INTERNAL,
-        idx[2].wrapping_sub(ARRAY_TREE_MAX_INTERNAL) & ARRAY_TREE_MAX_INTERNAL,
-        idx[3].wrapping_sub(ARRAY_TREE_MAX_INTERNAL) & ARRAY_TREE_MAX_INTERNAL,
-    ]
+    const MASK: usize = ARRAY_TREE_MAX_LEAVES - 1;
+    [idx[0] & MASK, idx[1] & MASK, idx[2] & MASK, idx[3] & MASK]
 }
 
 /// Traverses levels `0..6` of [`FlatArrayTree`] for 8 rows in lockstep, returning their depth-6
 /// slot indices (`0..64`).
 ///
 /// # Safety
-/// Caller must guarantee every materialized `arr.internal[0..63].feature` is in bounds of `rows`.
+/// Caller must guarantee every materialized `arr.internal[1..64].feature` is in bounds of `rows`.
 #[allow(unsafe_code)]
 #[inline(always)]
 unsafe fn eval_array_tree_6_slots_8<const MODE: u8, R: FastRowHandle>(
     arr: &FlatArrayTree,
     rows: [R; 8],
 ) -> [usize; 8] {
-    let root = arr.internal[0];
+    let root = arr.internal[1];
     let feat0 = root.feature as usize;
     let thresh0 = root.threshold;
     let dr0 = root.default_right;
@@ -1246,22 +1529,29 @@ unsafe fn eval_array_tree_6_slots_8<const MODE: u8, R: FastRowHandle>(
     for (slot_idx, &row) in idx.iter_mut().zip(&rows) {
         // SAFETY: Caller guarantees `feat0 < matrix.feature_cols()`.
         let val = unsafe { row.feature_f64_unchecked(feat0) };
-        *slot_idx = 1 + usize::from(eval_array_go_right::<MODE>(val, thresh0, dr0, lt0));
+        *slot_idx = 2 | usize::from(eval_array_go_right::<MODE>(val, thresh0, dr0, lt0));
     }
-    for _ in 1..ARRAY_TREE_MAX_DEPTH {
-        // SAFETY: Caller guarantees every materialized slot feature is in bounds of `rows`.
-        unsafe { step_array_level_8::<MODE, _>(arr, &mut idx, &rows) };
-    }
+    // SAFETY: Every `idx[k]` is in `2..4 < 64` and feature bounds hold.
+    unsafe { step_array_level_8::<MODE, _>(arr, &mut idx, &rows) };
+    // SAFETY: Every `idx[k]` is in `4..8 < 64` and feature bounds hold.
+    unsafe { step_array_level_8::<MODE, _>(arr, &mut idx, &rows) };
+    // SAFETY: Every `idx[k]` is in `8..16 < 64` and feature bounds hold.
+    unsafe { step_array_level_8::<MODE, _>(arr, &mut idx, &rows) };
+    // SAFETY: Every `idx[k]` is in `16..32 < 64` and feature bounds hold.
+    unsafe { step_array_level_8::<MODE, _>(arr, &mut idx, &rows) };
+    // SAFETY: Every `idx[k]` is in `32..64 < 64` and feature bounds hold.
+    unsafe { step_array_level_8::<MODE, _>(arr, &mut idx, &rows) };
 
+    const MASK: usize = ARRAY_TREE_MAX_LEAVES - 1;
     [
-        idx[0].wrapping_sub(ARRAY_TREE_MAX_INTERNAL) & ARRAY_TREE_MAX_INTERNAL,
-        idx[1].wrapping_sub(ARRAY_TREE_MAX_INTERNAL) & ARRAY_TREE_MAX_INTERNAL,
-        idx[2].wrapping_sub(ARRAY_TREE_MAX_INTERNAL) & ARRAY_TREE_MAX_INTERNAL,
-        idx[3].wrapping_sub(ARRAY_TREE_MAX_INTERNAL) & ARRAY_TREE_MAX_INTERNAL,
-        idx[4].wrapping_sub(ARRAY_TREE_MAX_INTERNAL) & ARRAY_TREE_MAX_INTERNAL,
-        idx[5].wrapping_sub(ARRAY_TREE_MAX_INTERNAL) & ARRAY_TREE_MAX_INTERNAL,
-        idx[6].wrapping_sub(ARRAY_TREE_MAX_INTERNAL) & ARRAY_TREE_MAX_INTERNAL,
-        idx[7].wrapping_sub(ARRAY_TREE_MAX_INTERNAL) & ARRAY_TREE_MAX_INTERNAL,
+        idx[0] & MASK,
+        idx[1] & MASK,
+        idx[2] & MASK,
+        idx[3] & MASK,
+        idx[4] & MASK,
+        idx[5] & MASK,
+        idx[6] & MASK,
+        idx[7] & MASK,
     ]
 }
 
@@ -1611,20 +1901,33 @@ fn eval_tree_general_leaf<R: RowHandle>(
     }
 }
 
-type OutChunkSlot<'a> = Mutex<Option<(usize, &'a mut [f64])>>;
+struct RowOutCursor<'a> {
+    next_row: usize,
+    rest: &'a mut [f64],
+}
 
-/// Dispatches `f(row_start, out_chunk)` in parallel across disjoint row-aligned mutable slices
-/// of `out` (`out.len() == n_rows * stride`) with zero `unsafe` and zero heap allocations up to
-/// `MAX_STACK_WORKERS` active threads.
-fn parallel_for_each_row_out<F>(
+/// Dispatches `f(&mut state, row_start, out_chunk)` across disjoint row-aligned mutable slices of
+/// `out` (`out.len() == n_rows * stride`) using guided dynamic work claiming, zero `unsafe`, and
+/// zero heap allocations for any thread count.
+///
+/// Guided chunk sizes start at `max_chunk_rows` (amortizing per-tree [`FlatArrayTree`] builds over
+/// L2-sized stripes) and taper smoothly down to `min_chunk_rows` (multiple of [`INFER_ROW_TILE`]
+/// = 64 rows = 512 bytes = 8 cache lines, eliminating both false sharing on `out` and P-core /
+/// E-core barrier tail skew). Each worker initializes `state` via `init()` once and reuses it
+/// across every chunk it claims.
+#[allow(clippy::too_many_arguments)]
+fn parallel_for_each_row_out_with<S, Init, F>(
     pool: Option<&ThreadPool>,
     n_rows: usize,
     stride: usize,
     min_grain: usize,
+    max_chunk_rows: usize,
     out: &mut [f64],
+    init: Init,
     f: F,
 ) where
-    F: Fn(usize, &mut [f64]) + Sync,
+    Init: Fn() -> S + Sync,
+    F: Fn(&mut S, usize, &mut [f64]) + Sync,
 {
     debug_assert_eq!(out.len(), n_rows * stride);
     if n_rows == 0 {
@@ -1632,62 +1935,57 @@ fn parallel_for_each_row_out<F>(
     }
     let max_parts = n_rows.div_ceil(min_grain.max(1));
     let Some(pool) = pool.filter(|p| p.num_threads() > 1 && max_parts > 1) else {
-        f(0, out);
+        let mut state = init();
+        f(&mut state, 0, out);
         return;
     };
     let active_threads = pool.num_threads().min(max_parts);
+    let max_step = max_chunk_rows.max(INFER_ROW_TILE);
+    let min_step = PARALLEL_DYNAMIC_MIN_CHUNK
+        .min(max_step)
+        .max(INFER_ROW_TILE.min(max_step));
 
-    let base_rows = n_rows / active_threads;
-    let rem_rows = n_rows % active_threads;
+    let cursor = Mutex::new(RowOutCursor {
+        next_row: 0,
+        rest: out,
+    });
 
-    if active_threads <= MAX_STACK_WORKERS {
-        let mut slots: [OutChunkSlot<'_>; MAX_STACK_WORKERS] =
-            [const { Mutex::new(None) }; MAX_STACK_WORKERS];
-        let mut rest = out;
-        let mut row_offset = 0usize;
-        for (tid, slot) in slots.iter_mut().take(active_threads).enumerate() {
-            let chunk_rows = base_rows + usize::from(tid < rem_rows);
-            let (head, tail) = rest.split_at_mut(chunk_rows * stride);
-            *slot.get_mut().unwrap_or_else(|e| e.into_inner()) = Some((row_offset, head));
-            row_offset += chunk_rows;
-            rest = tail;
-        }
-        pool.broadcast(|tid, _| {
-            if tid < active_threads {
-                let taken = slots[tid].lock().unwrap_or_else(|e| e.into_inner()).take();
-                if let Some((start_row, chunk)) = taken {
-                    f(start_row, chunk);
+    pool.broadcast_up_to(active_threads, |_tid, _| {
+        let mut state = init();
+        loop {
+            let claimed = {
+                let mut guard = cursor.lock().unwrap_or_else(|e| e.into_inner());
+                let remaining = guard.rest.len() / stride;
+                if remaining == 0 {
+                    None
+                } else {
+                    let guided = remaining / (active_threads * 2);
+                    let mut take = guided.clamp(min_step, max_step).min(remaining);
+                    if take < remaining && take >= INFER_ROW_TILE {
+                        take &= !(INFER_ROW_TILE - 1);
+                    }
+                    let start_row = guard.next_row;
+                    let rest = core::mem::take(&mut guard.rest);
+                    let (head, tail) = rest.split_at_mut(take * stride);
+                    guard.rest = tail;
+                    guard.next_row = start_row + take;
+                    Some((start_row, head))
                 }
-            }
-        });
-    } else {
-        let mut slots: Vec<OutChunkSlot<'_>> = Vec::with_capacity(active_threads);
-        let mut rest = out;
-        let mut row_offset = 0usize;
-        for tid in 0..active_threads {
-            let chunk_rows = base_rows + usize::from(tid < rem_rows);
-            let (head, tail) = rest.split_at_mut(chunk_rows * stride);
-            slots.push(Mutex::new(Some((row_offset, head))));
-            row_offset += chunk_rows;
-            rest = tail;
+            };
+            let Some((start_row, chunk)) = claimed else {
+                break;
+            };
+            f(&mut state, start_row, chunk);
         }
-        pool.broadcast(|tid, _| {
-            if let Some(slot) = slots.get(tid) {
-                let taken = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-                if let Some((start_row, chunk)) = taken {
-                    f(start_row, chunk);
-                }
-            }
-        });
-    }
+    });
 }
 
 /// Evaluates one compile-time depth `D` [`FlatArrayTree`] across a scalar (`num_outputs == 1`)
-/// output tile using 8-row, 4-row, and 1-row unrolling.
+/// output tile using explicitly unrolled 8-row, 4-row, and 1-row traversal.
 ///
 /// # Safety
 /// Caller must guarantee `row_start + tile_out.len() <= matrix.n_rows()` and every materialized
-/// slot feature in `arr.internal[0..(1<<D)-1]` is `< matrix.feature_cols()`.
+/// slot feature in `arr.internal[1..(1<<D)]` is `< matrix.feature_cols()`.
 #[allow(unsafe_code)]
 #[inline(never)]
 unsafe fn eval_array_tree_tile_scalar_const<const D: usize, const MODE: u8, M: MatrixRows>(
@@ -1724,6 +2022,761 @@ unsafe fn eval_array_tree_tile_scalar_const<const D: usize, const MODE: u8, M: M
         // SAFETY: Caller guarantees every materialized slot feature `< matrix.feature_cols()`.
         tile_out[lr] += unsafe { eval_array_tree_1_const::<D, MODE, _>(arr, row) };
         lr += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+mod avx2_array_f32 {
+    use super::*;
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn load_aligned_f32x8(chunk: &[f32; 8]) -> __m256 {
+        let ptr = core::ptr::from_ref(chunk).cast::<f32>();
+        debug_assert!(ptr.addr().is_multiple_of(32));
+        // SAFETY: `chunk` is a 32-byte aligned slice element inside `#[repr(C, align(32))]`
+        // `FlatArrayTreeF32::thresholds` with full 32-byte provenance.
+        unsafe { _mm256_load_ps(ptr) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn load_aligned_u32x8(chunk: &[u32; 8]) -> __m256i {
+        let ptr = core::ptr::from_ref(chunk).cast::<__m256i>();
+        debug_assert!(ptr.addr().is_multiple_of(32));
+        // SAFETY: `chunk` is a 32-byte aligned slice element inside `#[repr(C, align(32))]`
+        // `FlatArrayTreeF32::{features, def_right_mask}` with full 32-byte provenance.
+        unsafe { _mm256_load_si256(ptr) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn gather_f32(base: *const f32, indices: __m256i) -> __m256 {
+        // SAFETY: Caller guarantees every `i32` lane in `indices` is non-negative and within
+        // the live `&[f32]` slice from which `base` was derived.
+        unsafe { _mm256_i32gather_ps::<4>(base, indices) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn gather_u32(base: *const i32, indices: __m256i) -> __m256i {
+        // SAFETY: Caller guarantees every `i32` lane in `indices` is in `0..64` within the
+        // live `[u32; 64]` slice from which `base` was derived.
+        unsafe { _mm256_i32gather_epi32::<4>(base, indices) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn gather_f64x4(base: *const f64, indices: __m128i) -> __m256d {
+        // SAFETY: Caller guarantees every `i32` lane in `indices` is in `0..64` within the
+        // live `[f64; 64]` leaves array from which `base` was derived.
+        unsafe { _mm256_i32gather_pd::<8>(base, indices) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn add_store_f64x4(dst: &mut [f64; 4], vals: __m256d) {
+        let ptr = core::ptr::from_mut(dst).cast::<f64>();
+        // SAFETY: `dst` is a live exclusive reference to `[f64; 4]` (32 bytes, full provenance).
+        let cur = unsafe { _mm256_loadu_pd(ptr) };
+        let sum = _mm256_add_pd(cur, vals);
+        // SAFETY: `dst` is a live exclusive reference to `[f64; 4]` (32 bytes, full provenance).
+        unsafe { _mm256_storeu_pd(ptr, sum) };
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn store_u32x8(dst: &mut [u32; 8], v: __m256i) {
+        let ptr = core::ptr::from_mut(dst).cast::<__m256i>();
+        // SAFETY: `dst` is a live exclusive reference to `[u32; 8]` (32 bytes, full provenance).
+        unsafe { _mm256_storeu_si256(ptr, v) };
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn cmp_go_right<const MIXED_DEF: bool>(vals: __m256, thresh: __m256, dr: __m256) -> __m256i {
+        let gt = _mm256_cmp_ps::<_CMP_GT_OQ>(vals, thresh);
+        let mask = if MIXED_DEF {
+            let unord = _mm256_cmp_ps::<_CMP_UNORD_Q>(vals, thresh);
+            _mm256_or_ps(gt, _mm256_and_ps(unord, dr))
+        } else {
+            gt
+        };
+        _mm256_castps_si256(mask)
+    }
+
+    /// Evaluates two 8-row blocks (16 rows total) across levels `0..D` with low YMM register
+    /// pressure (loading level tables from L1d-resident `arr` on demand instead of hoisting all
+    /// levels into YMM registers, keeping `idx_a` and `idx_b` genuinely interleaved in flight).
+    ///
+    /// # Safety
+    /// Caller must guarantee `base_a` and `base_b` each derive from a live `&[f32]` covering at
+    /// least `8 * n_cols` elements, `8 * n_cols <= i32::MAX as usize`, and every
+    /// `arr.features[1..(1 << D)] < n_cols`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn eval_16_leaves<const D: usize, const MIXED_DEF: bool>(
+        arr: &FlatArrayTreeF32,
+        base_a: *const f32,
+        base_b: *const f32,
+        row_offsets: __m256i,
+        elem0: __m256i,
+    ) -> (__m256i, __m256i) {
+        let two = _mm256_set1_epi32(2);
+        let t0 = _mm256_set1_ps(arr.thresholds[1]);
+        let dr0 = _mm256_castsi256_ps(_mm256_set1_epi32(arr.def_right_mask[1] as i32));
+        // SAFETY: `elem0[k] = row_offsets[k] + arr.features[1] < 8 * n_cols`, inside `base_a`.
+        let va0 = unsafe { gather_f32(base_a, elem0) };
+        // SAFETY: `elem0[k] < 8 * n_cols`, inside `base_b`.
+        let vb0 = unsafe { gather_f32(base_b, elem0) };
+        let mut idx_a = _mm256_sub_epi32(two, cmp_go_right::<MIXED_DEF>(va0, t0, dr0));
+        let mut idx_b = _mm256_sub_epi32(two, cmp_go_right::<MIXED_DEF>(vb0, t0, dr0));
+
+        if D >= 2 {
+            let f_0_7 = load_aligned_u32x8(arr.features[0..8].try_into().unwrap());
+            let t_0_7 = load_aligned_f32x8(arr.thresholds[0..8].try_into().unwrap());
+            let fa = _mm256_permutevar8x32_epi32(f_0_7, idx_a);
+            let fb = _mm256_permutevar8x32_epi32(f_0_7, idx_b);
+            let ia = _mm256_add_epi32(row_offsets, fa);
+            let ib = _mm256_add_epi32(row_offsets, fb);
+            // SAFETY: `idx_a in 2..4`, `fa < n_cols`, so `ia[k] < 8 * n_cols`.
+            let va = unsafe { gather_f32(base_a, ia) };
+            // SAFETY: `idx_b in 2..4`, `fb < n_cols`, so `ib[k] < 8 * n_cols`.
+            let vb = unsafe { gather_f32(base_b, ib) };
+            let ta = _mm256_permutevar8x32_ps(t_0_7, idx_a);
+            let tb = _mm256_permutevar8x32_ps(t_0_7, idx_b);
+            let (dra, drb) = if MIXED_DEF {
+                let dr_0_7 = load_aligned_u32x8(arr.def_right_mask[0..8].try_into().unwrap());
+                (
+                    _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(dr_0_7, idx_a)),
+                    _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(dr_0_7, idx_b)),
+                )
+            } else {
+                (dr0, dr0)
+            };
+            idx_a = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx_a),
+                cmp_go_right::<MIXED_DEF>(va, ta, dra),
+            );
+            idx_b = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx_b),
+                cmp_go_right::<MIXED_DEF>(vb, tb, drb),
+            );
+        }
+
+        if D >= 3 {
+            let f_0_7 = load_aligned_u32x8(arr.features[0..8].try_into().unwrap());
+            let t_0_7 = load_aligned_f32x8(arr.thresholds[0..8].try_into().unwrap());
+            let fa = _mm256_permutevar8x32_epi32(f_0_7, idx_a);
+            let fb = _mm256_permutevar8x32_epi32(f_0_7, idx_b);
+            let ia = _mm256_add_epi32(row_offsets, fa);
+            let ib = _mm256_add_epi32(row_offsets, fb);
+            // SAFETY: `idx_a in 4..8`, `fa < n_cols`, so `ia[k] < 8 * n_cols`.
+            let va = unsafe { gather_f32(base_a, ia) };
+            // SAFETY: `idx_b in 4..8`, `fb < n_cols`, so `ib[k] < 8 * n_cols`.
+            let vb = unsafe { gather_f32(base_b, ib) };
+            let ta = _mm256_permutevar8x32_ps(t_0_7, idx_a);
+            let tb = _mm256_permutevar8x32_ps(t_0_7, idx_b);
+            let (dra, drb) = if MIXED_DEF {
+                let dr_0_7 = load_aligned_u32x8(arr.def_right_mask[0..8].try_into().unwrap());
+                (
+                    _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(dr_0_7, idx_a)),
+                    _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(dr_0_7, idx_b)),
+                )
+            } else {
+                (dr0, dr0)
+            };
+            idx_a = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx_a),
+                cmp_go_right::<MIXED_DEF>(va, ta, dra),
+            );
+            idx_b = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx_b),
+                cmp_go_right::<MIXED_DEF>(vb, tb, drb),
+            );
+        }
+
+        if D >= 4 {
+            let f_8_15 = load_aligned_u32x8(arr.features[8..16].try_into().unwrap());
+            let t_8_15 = load_aligned_f32x8(arr.thresholds[8..16].try_into().unwrap());
+            let fa = _mm256_permutevar8x32_epi32(f_8_15, idx_a);
+            let fb = _mm256_permutevar8x32_epi32(f_8_15, idx_b);
+            let ia = _mm256_add_epi32(row_offsets, fa);
+            let ib = _mm256_add_epi32(row_offsets, fb);
+            // SAFETY: `idx_a in 8..16` (low 3 bits select `0..8` of `f_8_15`), `fa < n_cols`.
+            let va = unsafe { gather_f32(base_a, ia) };
+            // SAFETY: `idx_b in 8..16`, `fb < n_cols`.
+            let vb = unsafe { gather_f32(base_b, ib) };
+            let ta = _mm256_permutevar8x32_ps(t_8_15, idx_a);
+            let tb = _mm256_permutevar8x32_ps(t_8_15, idx_b);
+            let (dra, drb) = if MIXED_DEF {
+                let dr_8_15 = load_aligned_u32x8(arr.def_right_mask[8..16].try_into().unwrap());
+                (
+                    _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(dr_8_15, idx_a)),
+                    _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(dr_8_15, idx_b)),
+                )
+            } else {
+                (dr0, dr0)
+            };
+            idx_a = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx_a),
+                cmp_go_right::<MIXED_DEF>(va, ta, dra),
+            );
+            idx_b = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx_b),
+                cmp_go_right::<MIXED_DEF>(vb, tb, drb),
+            );
+        }
+
+        if D >= 5 {
+            let f_16_23 = load_aligned_u32x8(arr.features[16..24].try_into().unwrap());
+            let f_24_31 = load_aligned_u32x8(arr.features[24..32].try_into().unwrap());
+            let sel_a = _mm256_castsi256_ps(_mm256_slli_epi32::<28>(idx_a));
+            let sel_b = _mm256_castsi256_ps(_mm256_slli_epi32::<28>(idx_b));
+            let fa = _mm256_castps_si256(_mm256_blendv_ps(
+                _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(f_16_23, idx_a)),
+                _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(f_24_31, idx_a)),
+                sel_a,
+            ));
+            let fb = _mm256_castps_si256(_mm256_blendv_ps(
+                _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(f_16_23, idx_b)),
+                _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(f_24_31, idx_b)),
+                sel_b,
+            ));
+            let ia = _mm256_add_epi32(row_offsets, fa);
+            let ib = _mm256_add_epi32(row_offsets, fb);
+            // SAFETY: `idx_a in 16..32`, `fa < n_cols`, so `ia[k] < 8 * n_cols`.
+            let va = unsafe { gather_f32(base_a, ia) };
+            // SAFETY: `idx_b in 16..32`, `fb < n_cols`, so `ib[k] < 8 * n_cols`.
+            let vb = unsafe { gather_f32(base_b, ib) };
+            let t_16_23 = load_aligned_f32x8(arr.thresholds[16..24].try_into().unwrap());
+            let t_24_31 = load_aligned_f32x8(arr.thresholds[24..32].try_into().unwrap());
+            let ta = _mm256_blendv_ps(
+                _mm256_permutevar8x32_ps(t_16_23, idx_a),
+                _mm256_permutevar8x32_ps(t_24_31, idx_a),
+                sel_a,
+            );
+            let tb = _mm256_blendv_ps(
+                _mm256_permutevar8x32_ps(t_16_23, idx_b),
+                _mm256_permutevar8x32_ps(t_24_31, idx_b),
+                sel_b,
+            );
+            let (dra, drb) = if MIXED_DEF {
+                let dr_16_23 = load_aligned_u32x8(arr.def_right_mask[16..24].try_into().unwrap());
+                let dr_24_31 = load_aligned_u32x8(arr.def_right_mask[24..32].try_into().unwrap());
+                (
+                    _mm256_blendv_ps(
+                        _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(dr_16_23, idx_a)),
+                        _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(dr_24_31, idx_a)),
+                        sel_a,
+                    ),
+                    _mm256_blendv_ps(
+                        _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(dr_16_23, idx_b)),
+                        _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(dr_24_31, idx_b)),
+                        sel_b,
+                    ),
+                )
+            } else {
+                (dr0, dr0)
+            };
+            idx_a = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx_a),
+                cmp_go_right::<MIXED_DEF>(va, ta, dra),
+            );
+            idx_b = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx_b),
+                cmp_go_right::<MIXED_DEF>(vb, tb, drb),
+            );
+        }
+
+        if D >= 6 {
+            let feat_ptr = arr.features.as_ptr().cast::<i32>();
+            let thresh_ptr = arr.thresholds.as_ptr();
+            // SAFETY: `idx_a in 32..64 < 64 == arr.features.len()`.
+            let fa = unsafe { gather_u32(feat_ptr, idx_a) };
+            // SAFETY: `idx_b in 32..64 < 64 == arr.features.len()`.
+            let fb = unsafe { gather_u32(feat_ptr, idx_b) };
+            let ia = _mm256_add_epi32(row_offsets, fa);
+            let ib = _mm256_add_epi32(row_offsets, fb);
+            // SAFETY: `fa < n_cols`, so `ia[k] < 8 * n_cols`.
+            let va = unsafe { gather_f32(base_a, ia) };
+            // SAFETY: `fb < n_cols`, so `ib[k] < 8 * n_cols`.
+            let vb = unsafe { gather_f32(base_b, ib) };
+            // SAFETY: `idx_a in 32..64 < 64 == arr.thresholds.len()`.
+            let ta = unsafe { gather_f32(thresh_ptr, idx_a) };
+            // SAFETY: `idx_b in 32..64 < 64 == arr.thresholds.len()`.
+            let tb = unsafe { gather_f32(thresh_ptr, idx_b) };
+            let (dra, drb) = if MIXED_DEF {
+                let dr_ptr = arr.def_right_mask.as_ptr().cast::<i32>();
+                // SAFETY: `idx_a in 32..64 < 64 == arr.def_right_mask.len()`.
+                let a = _mm256_castsi256_ps(unsafe { gather_u32(dr_ptr, idx_a) });
+                // SAFETY: `idx_b in 32..64 < 64 == arr.def_right_mask.len()`.
+                let b = _mm256_castsi256_ps(unsafe { gather_u32(dr_ptr, idx_b) });
+                (a, b)
+            } else {
+                (dr0, dr0)
+            };
+            idx_a = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx_a),
+                cmp_go_right::<MIXED_DEF>(va, ta, dra),
+            );
+            idx_b = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx_b),
+                cmp_go_right::<MIXED_DEF>(vb, tb, drb),
+            );
+        }
+
+        let mask = _mm256_set1_epi32(((1usize << D) - 1) as i32);
+        (_mm256_and_si256(idx_a, mask), _mm256_and_si256(idx_b, mask))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn eval_8_leaves<const D: usize, const MIXED_DEF: bool>(
+        arr: &FlatArrayTreeF32,
+        base: *const f32,
+        row_offsets: __m256i,
+        elem0: __m256i,
+    ) -> __m256i {
+        let two = _mm256_set1_epi32(2);
+        let t0 = _mm256_set1_ps(arr.thresholds[1]);
+        let dr0 = _mm256_castsi256_ps(_mm256_set1_epi32(arr.def_right_mask[1] as i32));
+        // SAFETY: `elem0[k] < 8 * n_cols`, strictly inside `base`.
+        let v0 = unsafe { gather_f32(base, elem0) };
+        let mut idx = _mm256_sub_epi32(two, cmp_go_right::<MIXED_DEF>(v0, t0, dr0));
+
+        if D >= 2 {
+            let f_0_7 = load_aligned_u32x8(arr.features[0..8].try_into().unwrap());
+            let t_0_7 = load_aligned_f32x8(arr.thresholds[0..8].try_into().unwrap());
+            let f = _mm256_permutevar8x32_epi32(f_0_7, idx);
+            let i = _mm256_add_epi32(row_offsets, f);
+            // SAFETY: `idx in 2..4`, `f < n_cols`, so `i[k] < 8 * n_cols`.
+            let v = unsafe { gather_f32(base, i) };
+            let t = _mm256_permutevar8x32_ps(t_0_7, idx);
+            let dr = if MIXED_DEF {
+                let dr_0_7 = load_aligned_u32x8(arr.def_right_mask[0..8].try_into().unwrap());
+                _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(dr_0_7, idx))
+            } else {
+                dr0
+            };
+            idx = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx),
+                cmp_go_right::<MIXED_DEF>(v, t, dr),
+            );
+        }
+        if D >= 3 {
+            let f_0_7 = load_aligned_u32x8(arr.features[0..8].try_into().unwrap());
+            let t_0_7 = load_aligned_f32x8(arr.thresholds[0..8].try_into().unwrap());
+            let f = _mm256_permutevar8x32_epi32(f_0_7, idx);
+            let i = _mm256_add_epi32(row_offsets, f);
+            // SAFETY: `idx in 4..8`, `f < n_cols`, so `i[k] < 8 * n_cols`.
+            let v = unsafe { gather_f32(base, i) };
+            let t = _mm256_permutevar8x32_ps(t_0_7, idx);
+            let dr = if MIXED_DEF {
+                let dr_0_7 = load_aligned_u32x8(arr.def_right_mask[0..8].try_into().unwrap());
+                _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(dr_0_7, idx))
+            } else {
+                dr0
+            };
+            idx = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx),
+                cmp_go_right::<MIXED_DEF>(v, t, dr),
+            );
+        }
+        if D >= 4 {
+            let f_8_15 = load_aligned_u32x8(arr.features[8..16].try_into().unwrap());
+            let t_8_15 = load_aligned_f32x8(arr.thresholds[8..16].try_into().unwrap());
+            let f = _mm256_permutevar8x32_epi32(f_8_15, idx);
+            let i = _mm256_add_epi32(row_offsets, f);
+            // SAFETY: `idx in 8..16`, `f < n_cols`, so `i[k] < 8 * n_cols`.
+            let v = unsafe { gather_f32(base, i) };
+            let t = _mm256_permutevar8x32_ps(t_8_15, idx);
+            let dr = if MIXED_DEF {
+                let dr_8_15 = load_aligned_u32x8(arr.def_right_mask[8..16].try_into().unwrap());
+                _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(dr_8_15, idx))
+            } else {
+                dr0
+            };
+            idx = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx),
+                cmp_go_right::<MIXED_DEF>(v, t, dr),
+            );
+        }
+        if D >= 5 {
+            let f_16_23 = load_aligned_u32x8(arr.features[16..24].try_into().unwrap());
+            let f_24_31 = load_aligned_u32x8(arr.features[24..32].try_into().unwrap());
+            let sel = _mm256_castsi256_ps(_mm256_slli_epi32::<28>(idx));
+            let f = _mm256_castps_si256(_mm256_blendv_ps(
+                _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(f_16_23, idx)),
+                _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(f_24_31, idx)),
+                sel,
+            ));
+            let i = _mm256_add_epi32(row_offsets, f);
+            // SAFETY: `idx in 16..32`, `f < n_cols`, so `i[k] < 8 * n_cols`.
+            let v = unsafe { gather_f32(base, i) };
+            let t_16_23 = load_aligned_f32x8(arr.thresholds[16..24].try_into().unwrap());
+            let t_24_31 = load_aligned_f32x8(arr.thresholds[24..32].try_into().unwrap());
+            let t = _mm256_blendv_ps(
+                _mm256_permutevar8x32_ps(t_16_23, idx),
+                _mm256_permutevar8x32_ps(t_24_31, idx),
+                sel,
+            );
+            let dr = if MIXED_DEF {
+                let dr_16_23 = load_aligned_u32x8(arr.def_right_mask[16..24].try_into().unwrap());
+                let dr_24_31 = load_aligned_u32x8(arr.def_right_mask[24..32].try_into().unwrap());
+                _mm256_blendv_ps(
+                    _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(dr_16_23, idx)),
+                    _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(dr_24_31, idx)),
+                    sel,
+                )
+            } else {
+                dr0
+            };
+            idx = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx),
+                cmp_go_right::<MIXED_DEF>(v, t, dr),
+            );
+        }
+        if D >= 6 {
+            let feat_ptr = arr.features.as_ptr().cast::<i32>();
+            let thresh_ptr = arr.thresholds.as_ptr();
+            // SAFETY: `idx in 32..64 < 64 == arr.features.len()`.
+            let f = unsafe { gather_u32(feat_ptr, idx) };
+            let i = _mm256_add_epi32(row_offsets, f);
+            // SAFETY: `f < n_cols`, so `i[k] < 8 * n_cols`.
+            let v = unsafe { gather_f32(base, i) };
+            // SAFETY: `idx in 32..64 < 64 == arr.thresholds.len()`.
+            let t = unsafe { gather_f32(thresh_ptr, idx) };
+            let dr = if MIXED_DEF {
+                let dr_ptr = arr.def_right_mask.as_ptr().cast::<i32>();
+                // SAFETY: `idx in 32..64 < 64 == arr.def_right_mask.len()`.
+                _mm256_castsi256_ps(unsafe { gather_u32(dr_ptr, idx) })
+            } else {
+                dr0
+            };
+            idx = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx),
+                cmp_go_right::<MIXED_DEF>(v, t, dr),
+            );
+        }
+
+        let mask = _mm256_set1_epi32(((1usize << D) - 1) as i32);
+        _mm256_and_si256(idx, mask)
+    }
+
+    #[inline(always)]
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+    unsafe fn eval_1_scalar<const D: usize, const MIXED_DEF: bool>(
+        arr: &FlatArrayTreeF32,
+        row: &[f32],
+    ) -> f64 {
+        let mut idx = 1usize;
+        for _ in 0..D {
+            debug_assert!(idx < ARRAY_TREE_INTERNAL_SLOTS);
+            // SAFETY: `idx < 64` at every level `0..D` (`D <= 6`).
+            let feat = unsafe { *arr.features.get_unchecked(idx) } as usize;
+            // SAFETY: `idx < 64`.
+            let thresh = unsafe { *arr.thresholds.get_unchecked(idx) };
+            // SAFETY: Caller guarantees every materialized `feat < row.len()`.
+            let val = unsafe { *row.get_unchecked(feat) };
+            let go_right = if MIXED_DEF {
+                // SAFETY: `idx < 64`.
+                let dr = unsafe { *arr.def_right_mask.get_unchecked(idx) } != 0;
+                if dr { !(val <= thresh) } else { val > thresh }
+            } else {
+                val > thresh
+            };
+            idx = (idx << 1) | usize::from(go_right);
+        }
+        let leaf_mask = (1usize << D) - 1;
+        // SAFETY: `leaf_mask < 64 == arr.leaves.len()`.
+        unsafe { *arr.leaves.get_unchecked(idx & leaf_mask) }
+    }
+
+    /// Evaluates one compile-time depth `D` [`FlatArrayTreeF32`] across a scalar (`K = 1`)
+    /// row-major `f32` tile via 16-row (2×8) AVX2 SIMD, 8-row AVX2 cleanup, and 1-row scalar tail.
+    ///
+    /// # Safety
+    /// Caller must guarantee AVX2 is supported on the current CPU,
+    /// `(row_start + tile_out.len()) * n_cols <= data.len()`, `8 * n_cols <= i32::MAX as usize`,
+    /// and every materialized `arr.features[1..(1 << D)] < n_cols`.
+    #[target_feature(enable = "avx2")]
+    #[inline(never)]
+    pub(super) unsafe fn eval_tile_scalar<const D: usize, const MIXED_DEF: bool>(
+        arr: &FlatArrayTreeF32,
+        data: &[f32],
+        n_cols: usize,
+        row_start: usize,
+        tile_out: &mut [f64],
+    ) {
+        let tile_rows = tile_out.len();
+        let tile_data = &data[row_start * n_cols..(row_start + tile_rows) * n_cols];
+        let tile_ptr = tile_data.as_ptr();
+        let stride8 = 8 * n_cols;
+        let s = n_cols as i32;
+        let row_offsets = _mm256_setr_epi32(0, s, 2 * s, 3 * s, 4 * s, 5 * s, 6 * s, 7 * s);
+        let elem0 = _mm256_add_epi32(row_offsets, _mm256_set1_epi32(arr.features[1] as i32));
+        let leaves_ptr = arr.leaves.as_ptr();
+
+        let mut lr = 0usize;
+        let mut row_off = 0usize;
+        while lr + 16 <= tile_rows {
+            // SAFETY: `row_off + 16 * n_cols <= tile_data.len()`, preserving `tile_data` provenance.
+            let base_a = unsafe { tile_ptr.add(row_off) };
+            // SAFETY: `row_off + 8 * n_cols + 8 * n_cols <= tile_data.len()`.
+            let base_b = unsafe { tile_ptr.add(row_off + stride8) };
+            // SAFETY: `base_a` and `base_b` each cover `8 * n_cols <= i32::MAX` elements inside
+            // `tile_data`, and caller guarantees every `arr.features[1..(1 << D)] < n_cols`.
+            let (la, lb) =
+                unsafe { eval_16_leaves::<D, MIXED_DEF>(arr, base_a, base_b, row_offsets, elem0) };
+            let la_lo = _mm256_castsi256_si128(la);
+            let la_hi = _mm256_extracti128_si256::<1>(la);
+            let lb_lo = _mm256_castsi256_si128(lb);
+            let lb_hi = _mm256_extracti128_si256::<1>(lb);
+            // SAFETY: Every lane in `la_lo` is masked to `0..(1 << D) <= 64`.
+            let va_lo = unsafe { gather_f64x4(leaves_ptr, la_lo) };
+            // SAFETY: Every lane in `la_hi` is masked to `0..(1 << D) <= 64`.
+            let va_hi = unsafe { gather_f64x4(leaves_ptr, la_hi) };
+            // SAFETY: Every lane in `lb_lo` is masked to `0..(1 << D) <= 64`.
+            let vb_lo = unsafe { gather_f64x4(leaves_ptr, lb_lo) };
+            // SAFETY: Every lane in `lb_hi` is masked to `0..(1 << D) <= 64`.
+            let vb_hi = unsafe { gather_f64x4(leaves_ptr, lb_hi) };
+            let out_chunk = &mut tile_out[lr..lr + 16];
+            add_store_f64x4((&mut out_chunk[0..4]).try_into().unwrap(), va_lo);
+            add_store_f64x4((&mut out_chunk[4..8]).try_into().unwrap(), va_hi);
+            add_store_f64x4((&mut out_chunk[8..12]).try_into().unwrap(), vb_lo);
+            add_store_f64x4((&mut out_chunk[12..16]).try_into().unwrap(), vb_hi);
+            lr += 16;
+            row_off += 16 * n_cols;
+        }
+        if lr + 8 <= tile_rows {
+            // SAFETY: `row_off + 8 * n_cols <= tile_data.len()`.
+            let base = unsafe { tile_ptr.add(row_off) };
+            // SAFETY: `base` covers `8 * n_cols <= i32::MAX` elements and feature bounds hold.
+            let leaves_idx =
+                unsafe { eval_8_leaves::<D, MIXED_DEF>(arr, base, row_offsets, elem0) };
+            let l_lo = _mm256_castsi256_si128(leaves_idx);
+            let l_hi = _mm256_extracti128_si256::<1>(leaves_idx);
+            // SAFETY: Every lane in `l_lo` is masked to `0..(1 << D) <= 64`.
+            let v_lo = unsafe { gather_f64x4(leaves_ptr, l_lo) };
+            // SAFETY: Every lane in `l_hi` is masked to `0..(1 << D) <= 64`.
+            let v_hi = unsafe { gather_f64x4(leaves_ptr, l_hi) };
+            let out_chunk = &mut tile_out[lr..lr + 8];
+            add_store_f64x4((&mut out_chunk[0..4]).try_into().unwrap(), v_lo);
+            add_store_f64x4((&mut out_chunk[4..8]).try_into().unwrap(), v_hi);
+            lr += 8;
+            row_off += stride8;
+        }
+        while lr < tile_rows {
+            let row = &tile_data[row_off..row_off + n_cols];
+            // SAFETY: Caller guarantees every materialized `arr.features[1..(1 << D)] < n_cols`.
+            tile_out[lr] += unsafe { eval_1_scalar::<D, MIXED_DEF>(arr, row) };
+            lr += 1;
+            row_off += n_cols;
+        }
+    }
+
+    /// Evaluates one compile-time depth `D` [`FlatArrayTreeF32`] into output channel `out_idx` of
+    /// a multi-output (`K > 1`) row-major `f32` tile via 16-row / 8-row AVX2 SIMD plus 1-row tail.
+    ///
+    /// # Safety
+    /// Caller must guarantee AVX2 is supported,
+    /// `(row_start + tile_out.len() / num_outputs) * n_cols <= data.len()`,
+    /// `8 * n_cols <= i32::MAX as usize`, `out_idx < num_outputs`, and every materialized
+    /// `arr.features[1..(1 << D)] < n_cols`.
+    #[target_feature(enable = "avx2")]
+    #[inline(never)]
+    pub(super) unsafe fn eval_tile_multi<const D: usize, const MIXED_DEF: bool>(
+        arr: &FlatArrayTreeF32,
+        data: &[f32],
+        n_cols: usize,
+        row_start: usize,
+        tile_out: &mut [f64],
+        num_outputs: usize,
+        out_idx: usize,
+    ) {
+        let tile_rows = tile_out.len() / num_outputs;
+        let tile_data = &data[row_start * n_cols..(row_start + tile_rows) * n_cols];
+        let tile_ptr = tile_data.as_ptr();
+        let stride8 = 8 * n_cols;
+        let s = n_cols as i32;
+        let row_offsets = _mm256_setr_epi32(0, s, 2 * s, 3 * s, 4 * s, 5 * s, 6 * s, 7 * s);
+        let elem0 = _mm256_add_epi32(row_offsets, _mm256_set1_epi32(arr.features[1] as i32));
+
+        let mut idxs_a = [0u32; 8];
+        let mut idxs_b = [0u32; 8];
+        let mut lr = 0usize;
+        let mut row_off = 0usize;
+        while lr + 16 <= tile_rows {
+            // SAFETY: `row_off + 16 * n_cols <= tile_data.len()`.
+            let base_a = unsafe { tile_ptr.add(row_off) };
+            // SAFETY: `row_off + 16 * n_cols <= tile_data.len()`.
+            let base_b = unsafe { tile_ptr.add(row_off + stride8) };
+            // SAFETY: `base_a` and `base_b` each cover `8 * n_cols <= i32::MAX` elements and
+            // feature bounds hold.
+            let (la, lb) =
+                unsafe { eval_16_leaves::<D, MIXED_DEF>(arr, base_a, base_b, row_offsets, elem0) };
+            store_u32x8(&mut idxs_a, la);
+            store_u32x8(&mut idxs_b, lb);
+            for (row_out, &slot) in tile_out[lr * num_outputs..(lr + 8) * num_outputs]
+                .chunks_exact_mut(num_outputs)
+                .zip(&idxs_a)
+            {
+                row_out[out_idx] += arr.leaves[slot as usize];
+            }
+            for (row_out, &slot) in tile_out[(lr + 8) * num_outputs..(lr + 16) * num_outputs]
+                .chunks_exact_mut(num_outputs)
+                .zip(&idxs_b)
+            {
+                row_out[out_idx] += arr.leaves[slot as usize];
+            }
+            lr += 16;
+            row_off += 16 * n_cols;
+        }
+        if lr + 8 <= tile_rows {
+            // SAFETY: `row_off + 8 * n_cols <= tile_data.len()`.
+            let base = unsafe { tile_ptr.add(row_off) };
+            // SAFETY: `base` covers `8 * n_cols <= i32::MAX` elements and feature bounds hold.
+            let la = unsafe { eval_8_leaves::<D, MIXED_DEF>(arr, base, row_offsets, elem0) };
+            store_u32x8(&mut idxs_a, la);
+            for (row_out, &slot) in tile_out[lr * num_outputs..(lr + 8) * num_outputs]
+                .chunks_exact_mut(num_outputs)
+                .zip(&idxs_a)
+            {
+                row_out[out_idx] += arr.leaves[slot as usize];
+            }
+            lr += 8;
+            row_off += stride8;
+        }
+        while lr < tile_rows {
+            let row = &tile_data[row_off..row_off + n_cols];
+            // SAFETY: Caller guarantees every materialized `arr.features[1..(1 << D)] < n_cols`.
+            tile_out[lr * num_outputs + out_idx] +=
+                unsafe { eval_1_scalar::<D, MIXED_DEF>(arr, row) };
+            lr += 1;
+            row_off += n_cols;
+        }
+    }
+
+    pub(super) fn eval_loaded_scalar(
+        arr: &FlatArrayTreeF32,
+        depth: usize,
+        any_default_right: bool,
+        data: &[f32],
+        n_cols: usize,
+        row_start: usize,
+        tile_out: &mut [f64],
+    ) {
+        assert!(
+            std::arch::is_x86_feature_detected!("avx2"),
+            "AVX2 dispatch invoked without CPU support"
+        );
+        let eval_fn: unsafe fn(&FlatArrayTreeF32, &[f32], usize, usize, &mut [f64]) =
+            match (depth, any_default_right) {
+                (1, false) => eval_tile_scalar::<1, false>,
+                (1, true) => eval_tile_scalar::<1, true>,
+                (2, false) => eval_tile_scalar::<2, false>,
+                (2, true) => eval_tile_scalar::<2, true>,
+                (3, false) => eval_tile_scalar::<3, false>,
+                (3, true) => eval_tile_scalar::<3, true>,
+                (4, false) => eval_tile_scalar::<4, false>,
+                (4, true) => eval_tile_scalar::<4, true>,
+                (5, false) => eval_tile_scalar::<5, false>,
+                (5, true) => eval_tile_scalar::<5, true>,
+                (_, false) => eval_tile_scalar::<6, false>,
+                (_, true) => eval_tile_scalar::<6, true>,
+            };
+        // SAFETY: Preceding `assert!` verified AVX2 support, caller verified row/feature bounds
+        // and `8 * n_cols <= i32::MAX`, and `arr` was populated from validated `FlatTree::nodes()`.
+        unsafe { eval_fn(arr, data, n_cols, row_start, tile_out) };
+    }
+
+    pub(super) fn dispatch_scalar(
+        scratch: &mut ArrayTreeScratch,
+        nodes: &[TreeNode],
+        depth: usize,
+        data: &[f32],
+        n_cols: usize,
+        row_start: usize,
+        tile_out: &mut [f64],
+    ) {
+        let any_default_right = scratch.load_from_flat_tree_f32(nodes, depth);
+        eval_loaded_scalar(
+            &scratch.tree_f32,
+            depth,
+            any_default_right,
+            data,
+            n_cols,
+            row_start,
+            tile_out,
+        );
+    }
+
+    type EvalMultiF32Fn =
+        unsafe fn(&FlatArrayTreeF32, &[f32], usize, usize, &mut [f64], usize, usize);
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn eval_loaded_multi(
+        arr: &FlatArrayTreeF32,
+        depth: usize,
+        any_default_right: bool,
+        data: &[f32],
+        n_cols: usize,
+        row_start: usize,
+        tile_out: &mut [f64],
+        num_outputs: usize,
+        out_idx: usize,
+    ) {
+        assert!(
+            std::arch::is_x86_feature_detected!("avx2"),
+            "AVX2 dispatch invoked without CPU support"
+        );
+        let eval_fn: EvalMultiF32Fn = match (depth, any_default_right) {
+            (1, false) => eval_tile_multi::<1, false>,
+            (1, true) => eval_tile_multi::<1, true>,
+            (2, false) => eval_tile_multi::<2, false>,
+            (2, true) => eval_tile_multi::<2, true>,
+            (3, false) => eval_tile_multi::<3, false>,
+            (3, true) => eval_tile_multi::<3, true>,
+            (4, false) => eval_tile_multi::<4, false>,
+            (4, true) => eval_tile_multi::<4, true>,
+            (5, false) => eval_tile_multi::<5, false>,
+            (5, true) => eval_tile_multi::<5, true>,
+            (_, false) => eval_tile_multi::<6, false>,
+            (_, true) => eval_tile_multi::<6, true>,
+        };
+        // SAFETY: Preceding `assert!` verified AVX2 support, caller verified row/feature/channel
+        // bounds and `8 * n_cols <= i32::MAX`, and `arr` was populated from validated `FlatTree`.
+        unsafe {
+            eval_fn(arr, data, n_cols, row_start, tile_out, num_outputs, out_idx);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dispatch_multi(
+        scratch: &mut ArrayTreeScratch,
+        nodes: &[TreeNode],
+        depth: usize,
+        data: &[f32],
+        n_cols: usize,
+        row_start: usize,
+        tile_out: &mut [f64],
+        num_outputs: usize,
+        out_idx: usize,
+    ) {
+        let any_default_right = scratch.load_from_flat_tree_f32(nodes, depth);
+        eval_loaded_multi(
+            &scratch.tree_f32,
+            depth,
+            any_default_right,
+            data,
+            n_cols,
+            row_start,
+            tile_out,
+            num_outputs,
+            out_idx,
+        );
     }
 }
 
@@ -1926,7 +2979,7 @@ unsafe fn eval_hybrid_sparse_tree_tile_scalar<const MODE: u8, const TAIL_CMP: u8
     let tile_rows = tile_out.len();
     let arr = &scratch.tree;
     let cont_nodes: &[u32; ARRAY_TREE_MAX_LEAVES] = scratch.src_nodes
-        [ARRAY_TREE_MAX_INTERNAL..ARRAY_TREE_MAX_HEAP_NODES]
+        [ARRAY_TREE_INTERNAL_SLOTS..ARRAY_TREE_MAX_HEAP_NODES]
         .try_into()
         .expect("depth-6 continuation slice has exact length ARRAY_TREE_MAX_LEAVES");
     let tile_vals = &mut scratch.tile_vals;
@@ -2103,6 +3156,16 @@ fn eval_numerical_tree_tile_scalar<M: MatrixRows>(
         let cmp_mode = tree_num_cmp_mode(tree);
         if max_depth <= ARRAY_TREE_MAX_DEPTH as u32 {
             let depth = max_depth as usize;
+            #[cfg(target_arch = "x86_64")]
+            if let Some((data, n_cols)) = matrix.row_major_f32()
+                && n_cols <= (i32::MAX as usize) / 8
+                && std::arch::is_x86_feature_detected!("avx2")
+            {
+                avx2_array_f32::dispatch_scalar(
+                    scratch, nodes, depth, data, n_cols, row_start, tile_out,
+                );
+                return;
+            }
             let any_default_right = scratch.load_from_flat_tree(nodes, depth);
             let mode = select_array_mode(cmp_mode, any_default_right);
             let eval_fn: unsafe fn(&FlatArrayTree, &M, usize, &mut [f64]) = match (depth, mode) {
@@ -2251,11 +3314,12 @@ fn eval_numerical_tree_tile_scalar<M: MatrixRows>(
 }
 
 /// Evaluates one compile-time depth `D` [`FlatArrayTree`] into output channel `out_idx` of a
-/// multi-output tile (`num_outputs > 1`) using 8-row, 4-row, and 1-row unrolling.
+/// multi-output tile (`num_outputs > 1`) using explicitly unrolled 8-row, 4-row, and 1-row
+/// traversal.
 ///
 /// # Safety
 /// Caller must guarantee `row_start + tile_out.len() / num_outputs <= matrix.n_rows()` and every
-/// materialized slot feature in `arr.internal[0..(1<<D)-1]` is `< matrix.feature_cols()`.
+/// materialized slot feature in `arr.internal[1..(1<<D)]` is `< matrix.feature_cols()`.
 #[allow(unsafe_code)]
 #[inline(never)]
 unsafe fn eval_array_tree_tile_multi_const<const D: usize, const MODE: u8, M: MatrixRows>(
@@ -2394,7 +3458,7 @@ unsafe fn eval_hybrid_sparse_tree_tile_multi<const MODE: u8, const TAIL_CMP: u8,
     let tile_rows = tile_out.len() / num_outputs;
     let arr = &scratch.tree;
     let cont_nodes: &[u32; ARRAY_TREE_MAX_LEAVES] = scratch.src_nodes
-        [ARRAY_TREE_MAX_INTERNAL..ARRAY_TREE_MAX_HEAP_NODES]
+        [ARRAY_TREE_INTERNAL_SLOTS..ARRAY_TREE_MAX_HEAP_NODES]
         .try_into()
         .expect("depth-6 continuation slice has exact length ARRAY_TREE_MAX_LEAVES");
     let tile_vals = &mut scratch.tile_vals;
@@ -2587,6 +3651,24 @@ fn eval_numerical_tree_tile_multi<M: MatrixRows>(
         let cmp_mode = tree_num_cmp_mode(tree);
         if max_depth <= ARRAY_TREE_MAX_DEPTH as u32 {
             let depth = max_depth as usize;
+            #[cfg(target_arch = "x86_64")]
+            if let Some((data, n_cols)) = matrix.row_major_f32()
+                && n_cols <= (i32::MAX as usize) / 8
+                && std::arch::is_x86_feature_detected!("avx2")
+            {
+                avx2_array_f32::dispatch_multi(
+                    scratch,
+                    nodes,
+                    depth,
+                    data,
+                    n_cols,
+                    row_start,
+                    tile_out,
+                    num_outputs,
+                    out_idx,
+                );
+                return;
+            }
             let any_default_right = scratch.load_from_flat_tree(nodes, depth);
             let mode = select_array_mode(cmp_mode, any_default_right);
             let eval_fn: unsafe fn(&FlatArrayTree, &M, usize, &mut [f64], usize, usize) =
@@ -2895,10 +3977,86 @@ fn eval_tile_scalar_numerical<M: MatrixRows>(
     tile_out: &mut [f64],
     scratch: &mut ArrayTreeScratch,
 ) {
-    if tile_out.is_empty() {
+    let tile_rows = tile_out.len();
+    if tile_rows == 0 {
         return;
     }
     tile_out.fill(base_score);
+
+    #[cfg(target_arch = "x86_64")]
+    if trees.len() >= 2
+        && let Some((data, n_cols)) = matrix.row_major_f32()
+        && n_cols <= (i32::MAX as usize) / 8
+        && tile_rows > avx2_f32_l1d_sub_tile(n_cols, 1)
+        && std::arch::is_x86_feature_detected!("avx2")
+    {
+        let sub_tile = avx2_f32_l1d_sub_tile(n_cols, 1);
+        assert!(
+            row_start
+                .checked_add(tile_rows)
+                .is_some_and(|end| end <= matrix.n_rows()),
+            "validated numerical tile row bounds violated"
+        );
+        let mut batch_trees = [const { FlatArrayTreeF32::empty() }; AVX2_F32_TREE_BATCH];
+        let mut batch_meta = [(0u8, false); AVX2_F32_TREE_BATCH];
+        let mut t_idx = 0usize;
+        while t_idx < trees.len() {
+            let d0 = trees[t_idx].max_depth();
+            if d0 >= 1 && d0 <= ARRAY_TREE_MAX_DEPTH as u32 {
+                let mut batch_len = 0usize;
+                while batch_len < AVX2_F32_TREE_BATCH && t_idx + batch_len < trees.len() {
+                    let tree = &trees[t_idx + batch_len];
+                    let d = tree.max_depth();
+                    if d == 0 || d > ARRAY_TREE_MAX_DEPTH as u32 {
+                        break;
+                    }
+                    assert!(
+                        tree.n_features() <= n_cols,
+                        "validated numerical tile feature bounds violated"
+                    );
+                    let any_dr = batch_trees[batch_len].load_from_flat_tree(
+                        tree.nodes(),
+                        d as usize,
+                        &mut scratch.src_nodes,
+                    );
+                    batch_meta[batch_len] = (d as u8, any_dr);
+                    batch_len += 1;
+                }
+                let mut sub_off = 0usize;
+                while sub_off < tile_rows {
+                    let sub_len = (tile_rows - sub_off).min(sub_tile);
+                    let sub_out = &mut tile_out[sub_off..sub_off + sub_len];
+                    for b in 0..batch_len {
+                        let (depth, any_dr) = batch_meta[b];
+                        avx2_array_f32::eval_loaded_scalar(
+                            &batch_trees[b],
+                            depth as usize,
+                            any_dr,
+                            data,
+                            n_cols,
+                            row_start + sub_off,
+                            sub_out,
+                        );
+                    }
+                    sub_off += sub_len;
+                }
+                t_idx += batch_len;
+            } else {
+                eval_numerical_tree_tile_scalar(
+                    &trees[t_idx],
+                    matrix,
+                    row_start,
+                    tile_out,
+                    scratch,
+                );
+                t_idx += 1;
+            }
+        }
+        if !raw_margin {
+            apply_post_transform_scalar(post_transform, tile_out);
+        }
+        return;
+    }
 
     for tree_tile in trees.chunks(INFER_TREE_TILE) {
         for tree in tree_tile {
@@ -2925,11 +4083,94 @@ fn eval_tile_multi_numerical<M: MatrixRows>(
     scratch: &mut ArrayTreeScratch,
 ) {
     let num_outputs = base_scores.len();
-    if tile_out.is_empty() {
+    let tile_rows = tile_out.len() / num_outputs;
+    if tile_rows == 0 {
         return;
     }
     for row_slice in tile_out.chunks_exact_mut(num_outputs) {
         row_slice.copy_from_slice(base_scores);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if trees.len() >= 2
+        && let Some((data, n_cols)) = matrix.row_major_f32()
+        && n_cols <= (i32::MAX as usize) / 8
+        && tile_rows > avx2_f32_l1d_sub_tile(n_cols, num_outputs)
+        && std::arch::is_x86_feature_detected!("avx2")
+    {
+        let sub_tile = avx2_f32_l1d_sub_tile(n_cols, num_outputs);
+        assert!(
+            row_start
+                .checked_add(tile_rows)
+                .is_some_and(|end| end <= matrix.n_rows()),
+            "validated numerical tile row bounds violated"
+        );
+        let mut batch_trees = [const { FlatArrayTreeF32::empty() }; AVX2_F32_TREE_BATCH];
+        let mut batch_meta = [(0u8, false, 0usize); AVX2_F32_TREE_BATCH];
+        let mut t_idx = 0usize;
+        while t_idx < trees.len() {
+            let d0 = trees[t_idx].max_depth();
+            if d0 >= 1 && d0 <= ARRAY_TREE_MAX_DEPTH as u32 {
+                let mut batch_len = 0usize;
+                while batch_len < AVX2_F32_TREE_BATCH && t_idx + batch_len < trees.len() {
+                    let tree = &trees[t_idx + batch_len];
+                    let d = tree.max_depth();
+                    if d == 0 || d > ARRAY_TREE_MAX_DEPTH as u32 {
+                        break;
+                    }
+                    assert!(
+                        tree.n_features() <= n_cols,
+                        "validated numerical tile feature bounds violated"
+                    );
+                    let any_dr = batch_trees[batch_len].load_from_flat_tree(
+                        tree.nodes(),
+                        d as usize,
+                        &mut scratch.src_nodes,
+                    );
+                    batch_meta[batch_len] = (d as u8, any_dr, (t_idx + batch_len) % num_outputs);
+                    batch_len += 1;
+                }
+                let mut sub_off = 0usize;
+                while sub_off < tile_rows {
+                    let sub_len = (tile_rows - sub_off).min(sub_tile);
+                    let sub_out =
+                        &mut tile_out[sub_off * num_outputs..(sub_off + sub_len) * num_outputs];
+                    for b in 0..batch_len {
+                        let (depth, any_dr, out_idx) = batch_meta[b];
+                        avx2_array_f32::eval_loaded_multi(
+                            &batch_trees[b],
+                            depth as usize,
+                            any_dr,
+                            data,
+                            n_cols,
+                            row_start + sub_off,
+                            sub_out,
+                            num_outputs,
+                            out_idx,
+                        );
+                    }
+                    sub_off += sub_len;
+                }
+                t_idx += batch_len;
+            } else {
+                eval_numerical_tree_tile_multi(
+                    &trees[t_idx],
+                    matrix,
+                    row_start,
+                    tile_out,
+                    num_outputs,
+                    t_idx % num_outputs,
+                    scratch,
+                );
+                t_idx += 1;
+            }
+        }
+        if !raw_margin {
+            for row_slice in tile_out.chunks_exact_mut(num_outputs) {
+                apply_post_transform_row(post_transform, row_slice);
+            }
+        }
+        return;
     }
 
     for (tile_idx, tree_tile) in trees.chunks(INFER_TREE_TILE).enumerate() {
@@ -3516,47 +4757,67 @@ impl TreeEnsemble {
         if self.is_fast_numerical() {
             if num_outputs == 1 {
                 let base_score = base_scores[0];
-                parallel_for_each_row_out(pool, n_rows, 1, min_grain, out, |chunk_start, chunk| {
-                    if !any_tree_uses_array_scratch(trees, chunk.len().min(row_tile)) {
-                        eval_tile_scalar_numerical_pointer_only(
-                            trees,
-                            base_score,
-                            post_transform,
-                            raw_margin,
-                            matrix,
-                            chunk_start,
-                            chunk,
-                        );
-                        return;
-                    }
-                    let mut scratch = ArrayTreeScratch::new();
-                    let mut tile_off = 0usize;
-                    while tile_off < chunk.len() {
-                        let tile_len = (chunk.len() - tile_off).min(row_tile);
-                        let tile_out = &mut chunk[tile_off..tile_off + tile_len];
-                        eval_tile_scalar_numerical(
-                            trees,
-                            base_score,
-                            post_transform,
-                            raw_margin,
-                            matrix,
-                            chunk_start + tile_off,
-                            tile_out,
-                            &mut scratch,
-                        );
-                        tile_off += tile_len;
-                    }
-                });
-            } else {
-                parallel_for_each_row_out(
+                if !any_tree_uses_array_scratch(trees, n_rows.min(row_tile)) {
+                    parallel_for_each_row_out_with(
+                        pool,
+                        n_rows,
+                        1,
+                        min_grain,
+                        row_tile,
+                        out,
+                        || (),
+                        |_, chunk_start, chunk| {
+                            eval_tile_scalar_numerical_pointer_only(
+                                trees,
+                                base_score,
+                                post_transform,
+                                raw_margin,
+                                matrix,
+                                chunk_start,
+                                chunk,
+                            );
+                        },
+                    );
+                    return Ok(());
+                }
+                parallel_for_each_row_out_with(
                     pool,
                     n_rows,
-                    num_outputs,
+                    1,
                     min_grain,
+                    row_tile,
                     out,
-                    |chunk_start, chunk| {
-                        let chunk_rows = chunk.len() / num_outputs;
-                        if !any_tree_uses_array_scratch(trees, chunk_rows.min(row_tile)) {
+                    ArrayTreeScratch::new,
+                    |scratch, chunk_start, chunk| {
+                        let mut tile_off = 0usize;
+                        while tile_off < chunk.len() {
+                            let tile_len = (chunk.len() - tile_off).min(row_tile);
+                            let tile_out = &mut chunk[tile_off..tile_off + tile_len];
+                            eval_tile_scalar_numerical(
+                                trees,
+                                base_score,
+                                post_transform,
+                                raw_margin,
+                                matrix,
+                                chunk_start + tile_off,
+                                tile_out,
+                                scratch,
+                            );
+                            tile_off += tile_len;
+                        }
+                    },
+                );
+            } else {
+                if !any_tree_uses_array_scratch(trees, n_rows.min(row_tile)) {
+                    parallel_for_each_row_out_with(
+                        pool,
+                        n_rows,
+                        num_outputs,
+                        min_grain,
+                        row_tile,
+                        out,
+                        || (),
+                        |_, chunk_start, chunk| {
                             eval_tile_multi_numerical_pointer_only(
                                 trees,
                                 base_scores,
@@ -3566,9 +4827,20 @@ impl TreeEnsemble {
                                 chunk_start,
                                 chunk,
                             );
-                            return;
-                        }
-                        let mut scratch = ArrayTreeScratch::new();
+                        },
+                    );
+                    return Ok(());
+                }
+                parallel_for_each_row_out_with(
+                    pool,
+                    n_rows,
+                    num_outputs,
+                    min_grain,
+                    row_tile,
+                    out,
+                    ArrayTreeScratch::new,
+                    |scratch, chunk_start, chunk| {
+                        let chunk_rows = chunk.len() / num_outputs;
                         let mut tile_off = 0usize;
                         while tile_off < chunk_rows {
                             let tile_len = (chunk_rows - tile_off).min(row_tile);
@@ -3582,7 +4854,7 @@ impl TreeEnsemble {
                                 matrix,
                                 chunk_start + tile_off,
                                 tile_out,
-                                &mut scratch,
+                                scratch,
                             );
                             tile_off += tile_len;
                         }
@@ -3593,14 +4865,15 @@ impl TreeEnsemble {
         }
 
         let earliest_err_row = AtomicUsize::new(usize::MAX);
-        parallel_for_each_row_out(
+        parallel_for_each_row_out_with(
             pool,
             n_rows,
             num_outputs,
             min_grain,
+            row_tile,
             out,
-            |chunk_start, chunk| {
-                let mut scratch = ArrayTreeScratch::new();
+            ArrayTreeScratch::new,
+            |scratch, chunk_start, chunk| {
                 let chunk_rows = chunk.len() / num_outputs;
                 let mut tile_off = 0usize;
                 while tile_off < chunk_rows {
@@ -3621,7 +4894,7 @@ impl TreeEnsemble {
                         global_start,
                         tile_out,
                         &earliest_err_row,
-                        &mut scratch,
+                        scratch,
                     );
                     tile_off += tile_len;
                 }
@@ -3676,15 +4949,16 @@ impl TreeEnsemble {
         let general = !self.is_fast_numerical();
         let earliest_err_row = AtomicUsize::new(usize::MAX);
         let tile_error = OnceLock::new();
-        parallel_for_each_row_out(
+        let max_chunk = tile_rows_cap.saturating_mul(4).max(tile_rows_cap);
+        parallel_for_each_row_out_with(
             pool,
             n_rows,
             num_outputs,
             min_grain,
+            max_chunk,
             out,
-            |chunk_start, chunk| {
-                let mut tile_rm = [0.0_f64; COL_MAJOR_TILE_BUF_LEN];
-                let mut scratch = ArrayTreeScratch::new();
+            || ([0.0_f64; COL_MAJOR_TILE_BUF_LEN], ArrayTreeScratch::new()),
+            |(tile_rm, scratch), chunk_start, chunk| {
                 let chunk_rows = chunk.len() / num_outputs;
                 for tile_off in (0..chunk_rows).step_by(tile_rows_cap) {
                     let global_start = chunk_start + tile_off;
@@ -3694,7 +4968,7 @@ impl TreeEnsemble {
                     let tile_len = (chunk_rows - tile_off).min(tile_rows_cap);
                     if !trees.is_empty()
                         && let Err(error) =
-                            view.copy_rows_to_f64(global_start, tile_len, row_stride, &mut tile_rm)
+                            view.copy_rows_to_f64(global_start, tile_len, row_stride, tile_rm)
                     {
                         tile_error.get_or_init(|| error);
                         break;
@@ -3717,7 +4991,7 @@ impl TreeEnsemble {
                             global_start,
                             tile_out,
                             &earliest_err_row,
-                            &mut scratch,
+                            scratch,
                         );
                     } else if num_outputs == 1 {
                         eval_tile_scalar_numerical(
@@ -3728,7 +5002,7 @@ impl TreeEnsemble {
                             &tile_src,
                             0,
                             tile_out,
-                            &mut scratch,
+                            scratch,
                         );
                     } else {
                         eval_tile_multi_numerical(
@@ -3739,7 +5013,7 @@ impl TreeEnsemble {
                             &tile_src,
                             0,
                             tile_out,
-                            &mut scratch,
+                            scratch,
                         );
                     }
                 }
@@ -3769,7 +5043,7 @@ impl TreeEnsemble {
         Ok(())
     }
 
-    fn predict_row_major_generic_into<T: FloatElement>(
+    fn predict_row_major_generic_into<T: PredictFloat>(
         &self,
         view: RowMajorView<'_, T>,
         raw_margin: bool,
