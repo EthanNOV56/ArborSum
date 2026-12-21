@@ -369,6 +369,9 @@ struct ValidatedTreeMeta {
     max_depth: u32,
     has_categorical: bool,
     has_extended_routing: bool,
+    has_strict_lt: bool,
+    has_le_numerical: bool,
+    has_zero_as_missing: bool,
     leaf_node_indices: Vec<u32>,
 }
 
@@ -435,6 +438,9 @@ fn validate_flat_tree_parts(
     let mut max_depth = 0u32;
     let mut has_categorical = false;
     let mut has_extended_routing = false;
+    let mut has_strict_lt = false;
+    let mut has_le_numerical = false;
+    let mut has_zero_as_missing = false;
 
     for (idx, node) in nodes.iter().enumerate() {
         if idx > 0 && parent_of[idx] == LEAF_NODE_INDEX {
@@ -669,6 +675,14 @@ fn validate_flat_tree_parts(
                         ),
                     });
                 }
+                if node.is_strict_lt() {
+                    has_strict_lt = true;
+                } else {
+                    has_le_numerical = true;
+                }
+                if node.is_zero_as_missing() {
+                    has_zero_as_missing = true;
+                }
             }
             has_extended_routing |= node.has_extended_routing();
         }
@@ -753,6 +767,9 @@ fn validate_flat_tree_parts(
         max_depth,
         has_categorical,
         has_extended_routing,
+        has_strict_lt,
+        has_le_numerical,
+        has_zero_as_missing,
         leaf_node_indices,
     })
 }
@@ -769,6 +786,9 @@ pub struct FlatTree {
     max_depth: u32,
     has_categorical: bool,
     has_extended_routing: bool,
+    has_strict_lt: bool,
+    has_le_numerical: bool,
+    has_zero_as_missing: bool,
     nodes: AlignedVec<TreeNode, 64>,
     leaf_node_indices: Vec<u32>,
     stats: Option<Vec<TreeNodeStat>>,
@@ -795,6 +815,9 @@ impl FlatTree {
             max_depth: meta.max_depth,
             has_categorical: meta.has_categorical,
             has_extended_routing: meta.has_extended_routing,
+            has_strict_lt: meta.has_strict_lt,
+            has_le_numerical: meta.has_le_numerical,
+            has_zero_as_missing: meta.has_zero_as_missing,
             nodes: aligned,
             leaf_node_indices: meta.leaf_node_indices,
             stats,
@@ -818,6 +841,9 @@ impl FlatTree {
             max_depth: meta.max_depth,
             has_categorical: meta.has_categorical,
             has_extended_routing: meta.has_extended_routing,
+            has_strict_lt: meta.has_strict_lt,
+            has_le_numerical: meta.has_le_numerical,
+            has_zero_as_missing: meta.has_zero_as_missing,
             nodes,
             leaf_node_indices: meta.leaf_node_indices,
             stats,
@@ -905,6 +931,33 @@ impl FlatTree {
         self.has_extended_routing
     }
 
+    /// Returns `true` if at least one numerical internal node sets [`TreeNode::FLAG_STRICT_LT`].
+    #[inline]
+    pub(crate) const fn has_strict_lt_splits(&self) -> bool {
+        self.has_strict_lt
+    }
+
+    /// Returns `true` if at least one numerical internal node uses `<=` (without `FLAG_STRICT_LT`).
+    #[inline]
+    pub(crate) const fn has_le_numerical_splits(&self) -> bool {
+        self.has_le_numerical
+    }
+
+    /// Returns `true` if at least one numerical internal node sets
+    /// [`TreeNode::FLAG_ZERO_AS_MISSING`].
+    #[inline]
+    pub(crate) const fn has_zero_as_missing_splits(&self) -> bool {
+        self.has_zero_as_missing
+    }
+
+    /// Returns `true` iff every internal node in this tree is a pure numerical split (`<=` or `<`)
+    /// without categorical bitsets or `FLAG_ZERO_AS_MISSING`, eligible for the fast branchless
+    /// `FlatArrayTree` / Hybrid Top-6 / 8-row ILP inference kernels.
+    #[inline]
+    pub(crate) const fn is_fast_numerical(&self) -> bool {
+        !self.has_categorical && !self.has_zero_as_missing
+    }
+
     /// Preflights finiteness of scaling every leaf value and every [`TreeNodeStat::base_value`]
     /// by `factor` without mutating the tree.
     fn check_scale_leaves(&self, factor: f64, context: &'static str) -> Result<()> {
@@ -982,6 +1035,7 @@ pub struct TreeEnsemble {
     trees: Vec<FlatTree>,
     has_categorical: bool,
     has_extended_routing: bool,
+    has_zero_as_missing: bool,
 }
 
 impl TreeEnsemble {
@@ -1055,6 +1109,7 @@ impl TreeEnsemble {
 
         let mut has_categorical = false;
         let mut has_extended_routing = false;
+        let mut has_zero_as_missing = false;
         for tree in &trees {
             if tree.n_features() != n_features {
                 return Err(ArborError::ShapeMismatch {
@@ -1065,6 +1120,7 @@ impl TreeEnsemble {
             }
             has_categorical |= tree.has_categorical_splits();
             has_extended_routing |= tree.has_extended_routing();
+            has_zero_as_missing |= tree.has_zero_as_missing_splits();
         }
 
         Ok(Self {
@@ -1075,6 +1131,7 @@ impl TreeEnsemble {
             trees,
             has_categorical,
             has_extended_routing,
+            has_zero_as_missing,
         })
     }
 
@@ -1100,6 +1157,7 @@ impl TreeEnsemble {
         }
         self.has_categorical |= tree.has_categorical_splits();
         self.has_extended_routing |= tree.has_extended_routing();
+        self.has_zero_as_missing |= tree.has_zero_as_missing_splits();
         self.trees.push(tree);
         Ok(())
     }
@@ -1133,6 +1191,7 @@ impl TreeEnsemble {
         self.trees.truncate(keep_trees);
         self.has_categorical = self.trees.iter().any(FlatTree::has_categorical_splits);
         self.has_extended_routing = self.trees.iter().any(FlatTree::has_extended_routing);
+        self.has_zero_as_missing = self.trees.iter().any(FlatTree::has_zero_as_missing_splits);
         Ok(())
     }
 
@@ -1225,6 +1284,14 @@ impl TreeEnsemble {
     #[inline]
     pub const fn has_extended_routing(&self) -> bool {
         self.has_extended_routing
+    }
+
+    /// Returns `true` iff every tree in this ensemble is pure numerical (`<=` and/or `<`) without
+    /// categorical splits or `FLAG_ZERO_AS_MISSING`, eligible for the fast branchless inference
+    /// kernels.
+    #[inline]
+    pub(crate) const fn is_fast_numerical(&self) -> bool {
+        !self.has_categorical && !self.has_zero_as_missing
     }
 
     /// Maximum depth across all trees in the ensemble (`0` if empty).
