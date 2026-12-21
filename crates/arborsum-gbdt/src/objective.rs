@@ -382,64 +382,133 @@ fn renew_quantile_leaf_value(
         });
     }
 
-    for (slot_idx, &row_u32) in ctx.leaf_rows.iter().enumerate() {
-        let row = row_u32 as usize;
-        if row >= n_rows {
-            return Err(ArborError::InvalidData {
-                context: CTX,
-                reason: format!("leaf row index {row} out of bounds for n_rows={n_rows}"),
-            });
-        }
-        let y = ctx.targets.targets.at_f64(row);
-        let f = ctx.scores[row];
-        if !y.is_finite() {
-            return Err(ArborError::InvalidFloat {
-                context: "targets",
-                index: row,
-                value: y,
-            });
-        }
-        if !f.is_finite() {
-            return Err(ArborError::InvalidFloat {
-                context: "scores",
-                index: row,
-                value: f,
-            });
-        }
-        let w_base = match ctx.targets.weights {
-            Some(ws) => {
-                let w = ws.at_f64(row);
-                if !w.is_finite() || w < 0.0 {
-                    return Err(ArborError::InvalidFloat {
-                        context: "weights",
-                        index: row,
-                        value: w,
-                    });
+    if ctx.targets.weights.is_none()
+        && ctx.goss_multipliers.is_none()
+        && !divide_weight_by_mape_denom
+    {
+        let scores = ctx.scores;
+        match ctx.targets.targets {
+            FloatSlice::F32(ys) => {
+                for (dst, &row_u32) in scratch[..m].iter_mut().zip(ctx.leaf_rows.iter()) {
+                    let row = row_u32 as usize;
+                    if row >= n_rows {
+                        return Err(ArborError::InvalidData {
+                            context: CTX,
+                            reason: format!(
+                                "leaf row index {row} out of bounds for n_rows={n_rows}"
+                            ),
+                        });
+                    }
+                    let y = f64::from(ys[row]);
+                    let f = scores[row];
+                    if !y.is_finite() {
+                        return Err(ArborError::InvalidFloat {
+                            context: "targets",
+                            index: row,
+                            value: y,
+                        });
+                    }
+                    if !f.is_finite() {
+                        return Err(ArborError::InvalidFloat {
+                            context: "scores",
+                            index: row,
+                            value: f,
+                        });
+                    }
+                    *dst = (y - f, 1.0);
                 }
-                w
             }
-            None => 1.0,
-        };
-        let w_goss = match ctx.goss_multipliers {
-            Some(gm) => {
-                let mult = gm[row];
-                if !mult.is_finite() || mult < 0.0 {
-                    return Err(ArborError::InvalidFloat {
-                        context: "goss_multipliers",
-                        index: row,
-                        value: mult,
-                    });
+            FloatSlice::F64(ys) => {
+                for (dst, &row_u32) in scratch[..m].iter_mut().zip(ctx.leaf_rows.iter()) {
+                    let row = row_u32 as usize;
+                    if row >= n_rows {
+                        return Err(ArborError::InvalidData {
+                            context: CTX,
+                            reason: format!(
+                                "leaf row index {row} out of bounds for n_rows={n_rows}"
+                            ),
+                        });
+                    }
+                    let y = ys[row];
+                    let f = scores[row];
+                    if !y.is_finite() {
+                        return Err(ArborError::InvalidFloat {
+                            context: "targets",
+                            index: row,
+                            value: y,
+                        });
+                    }
+                    if !f.is_finite() {
+                        return Err(ArborError::InvalidFloat {
+                            context: "scores",
+                            index: row,
+                            value: f,
+                        });
+                    }
+                    *dst = (y - f, 1.0);
                 }
-                mult
             }
-            None => 1.0,
-        };
-        let w_eff = if divide_weight_by_mape_denom {
-            (w_base / y.abs().max(1.0)) * w_goss
-        } else {
-            w_base * w_goss
-        };
-        scratch[slot_idx] = (y - f, w_eff);
+        }
+    } else {
+        for (slot_idx, &row_u32) in ctx.leaf_rows.iter().enumerate() {
+            let row = row_u32 as usize;
+            if row >= n_rows {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!("leaf row index {row} out of bounds for n_rows={n_rows}"),
+                });
+            }
+            let y = ctx.targets.targets.at_f64(row);
+            let f = ctx.scores[row];
+            if !y.is_finite() {
+                return Err(ArborError::InvalidFloat {
+                    context: "targets",
+                    index: row,
+                    value: y,
+                });
+            }
+            if !f.is_finite() {
+                return Err(ArborError::InvalidFloat {
+                    context: "scores",
+                    index: row,
+                    value: f,
+                });
+            }
+            let w_base = match ctx.targets.weights {
+                Some(ws) => {
+                    let w = ws.at_f64(row);
+                    if !w.is_finite() || w < 0.0 {
+                        return Err(ArborError::InvalidFloat {
+                            context: "weights",
+                            index: row,
+                            value: w,
+                        });
+                    }
+                    w
+                }
+                None => 1.0,
+            };
+            let w_goss = match ctx.goss_multipliers {
+                Some(gm) => {
+                    let mult = gm[row];
+                    if !mult.is_finite() || mult < 0.0 {
+                        return Err(ArborError::InvalidFloat {
+                            context: "goss_multipliers",
+                            index: row,
+                            value: mult,
+                        });
+                    }
+                    mult
+                }
+                None => 1.0,
+            };
+            let w_eff = if divide_weight_by_mape_denom {
+                (w_base / y.abs().max(1.0)) * w_goss
+            } else {
+                w_base * w_goss
+            };
+            scratch[slot_idx] = (y - f, w_eff);
+        }
     }
 
     solve_regularized_weighted_quantile_in_place(

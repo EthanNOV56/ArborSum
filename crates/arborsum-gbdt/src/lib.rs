@@ -14,7 +14,7 @@
 //! - [`builder`]: Zero-allocation [`GbdtWorkspace`] implementing unified leaf-wise & depth-wise
 //!   tree growth, `Gbdt`/`Rf`/`Dart` boosting modes, `GradHessPrecision::{F32, F64}`,
 //!   multi-output softmax/one-vs-all workspaces, `O(N)` GOSS sampling, `L1`/`Mape`/`Quantile` leaf
-//!   renewal, `sub_depth < 8` cancellation-guarded histogram subtraction, Knuth Algorithm S
+//!   renewal, `sub_depth < 32` cancellation-guarded histogram subtraction, Knuth Algorithm S
 //!   row/feature subsampling, quantized OOB & incremental validation score updates, pre-flight
 //!   [`estimate_training_memory`] / [`estimate_training_bytes`], and `0`-ULP `1T == NT`
 //!   determinism within each parallel mode (`ForceColWise`, `ForceRowWise`, `Auto`).

@@ -71,7 +71,7 @@ fn merge_earliest_error(best: &mut Option<IndexedError>, candidate: Option<Index
     }
 }
 
-/// Safe parallel mutable-slice chunk executor backed by [`ThreadPool::broadcast`].
+/// Safe parallel mutable-slice chunk executor backed by [`ThreadPool::for_each_dynamic`].
 fn parallel_for_each_mut_chunk<T: Send, F>(pool: &ThreadPool, slice: &mut [T], f: F)
 where
     F: Fn(usize, &mut [T]) + Sync,
@@ -84,23 +84,26 @@ where
         f(0, slice);
         return;
     }
-    let base_size = slice.len() / n_threads;
-    let remainder = slice.len() % n_threads;
-    let mut chunks: Vec<MutChunkSlot<'_, T>> = Vec::with_capacity(n_threads);
+    let n_chunks = (n_threads * 4).min(slice.len()).min(64);
+    let base_size = slice.len() / n_chunks;
+    let remainder = slice.len() % n_chunks;
+    let mut chunks: Vec<MutChunkSlot<'_, T>> = Vec::with_capacity(n_chunks);
     let mut rest = slice;
     let mut offset = 0usize;
-    for tid in 0..n_threads {
-        let len = base_size + usize::from(tid < remainder);
+    for cid in 0..n_chunks {
+        let len = base_size + usize::from(cid < remainder);
         let (head, tail) = rest.split_at_mut(len);
         chunks.push(Mutex::new(Some((offset, head))));
         offset += len;
         rest = tail;
     }
-    pool.broadcast(|tid, _| {
-        if let Some(slot) = chunks.get(tid) {
-            let taken = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some((start, chunk)) = taken {
-                f(start, chunk);
+    pool.for_each_dynamic(n_chunks, 1, |_, range| {
+        for cid in range {
+            if let Some(slot) = chunks.get(cid) {
+                let taken = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some((start, chunk)) = taken {
+                    f(start, chunk);
+                }
             }
         }
     });
@@ -658,7 +661,7 @@ impl StreamingQuantizer {
         let total_cells = body_rows.saturating_mul(n_cols);
         let total_tiles = body_rows.div_ceil(ROW_MAJOR_TILE_ROWS);
         let n_parts = if pool.num_threads() > 1 && total_cells >= PARALLEL_CELL_THRESHOLD {
-            pool.num_threads().min(total_tiles)
+            (pool.num_threads() * 4).min(total_tiles).min(64)
         } else {
             1
         };
@@ -763,26 +766,27 @@ impl StreamingQuantizer {
         }
         drop(rem_dense);
 
-        pool.broadcast(|tid, _| {
-            if tid < n_parts
-                && let Some(mut task) = tasks[tid].lock().unwrap_or_else(|e| e.into_inner()).take()
-            {
-                let mut staged_sparse: Vec<Vec<(u32, u16)>> =
-                    (0..n_sparse).map(|_| Vec::new()).collect();
-                let mut first_err: Option<IndexedError> = None;
-                quantize_row_major_strip(
-                    &quant_ctx,
-                    task.strip_start,
-                    task.strip_len,
-                    &mut task.dense_slices,
-                    &mut staged_sparse,
-                    &mut first_err,
-                );
-                *results[tid].lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(RowMajorStripResult {
-                        sparse: staged_sparse,
-                        first_err,
-                    });
+        pool.for_each_dynamic(n_parts, 1, |_, range| {
+            for pid in range {
+                if let Some(mut task) = tasks[pid].lock().unwrap_or_else(|e| e.into_inner()).take()
+                {
+                    let mut staged_sparse: Vec<Vec<(u32, u16)>> =
+                        (0..n_sparse).map(|_| Vec::new()).collect();
+                    let mut first_err: Option<IndexedError> = None;
+                    quantize_row_major_strip(
+                        &quant_ctx,
+                        task.strip_start,
+                        task.strip_len,
+                        &mut task.dense_slices,
+                        &mut staged_sparse,
+                        &mut first_err,
+                    );
+                    *results[pid].lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(RowMajorStripResult {
+                            sparse: staged_sparse,
+                            first_err,
+                        });
+                }
             }
         });
         drop(tasks);
@@ -1296,44 +1300,88 @@ fn quantize_row_major_strip<T: FloatElement>(
                     {
                         debug_assert_eq!(local_tile & 1, 0);
                         let mut lr = local_tile;
-                        while lr + 1 < max_local_r {
-                            let r0 = strip_start + lr;
-                            let r1 = r0 + 1;
-                            let b0 = match mapper.value_to_bin_training(
-                                data[r0 * n_cols + c].to_f64(),
-                                row_offset + r0,
-                            ) {
-                                Ok(bin) => (bin as u8) & 0x0F,
-                                Err(err) => {
-                                    merge_earliest_error(first_err, Some((r0, c, err)));
-                                    break;
+                        if let Some(num_fast) = mapper.numerical_fast_mapper() {
+                            while lr + 1 < max_local_r {
+                                let r0 = strip_start + lr;
+                                let r1 = r0 + 1;
+                                let b0 = match num_fast.value_to_bin_training(
+                                    data[r0 * n_cols + c].to_f64(),
+                                    row_offset + r0,
+                                ) {
+                                    Ok(bin) => (bin as u8) & 0x0F,
+                                    Err(err) => {
+                                        merge_earliest_error(first_err, Some((r0, c, err)));
+                                        break;
+                                    }
+                                };
+                                let b1 = match num_fast.value_to_bin_training(
+                                    data[r1 * n_cols + c].to_f64(),
+                                    row_offset + r1,
+                                ) {
+                                    Ok(bin) => (bin as u8) & 0x0F,
+                                    Err(err) => {
+                                        merge_earliest_error(first_err, Some((r1, c, err)));
+                                        break;
+                                    }
+                                };
+                                dst[lr >> 1] = b0 | (b1 << 4);
+                                lr += 2;
+                            }
+                            if lr < max_local_r && lr + 1 == max_local_r {
+                                let r0 = strip_start + lr;
+                                match num_fast.value_to_bin_training(
+                                    data[r0 * n_cols + c].to_f64(),
+                                    row_offset + r0,
+                                ) {
+                                    Ok(bin) => {
+                                        let byte = &mut dst[lr >> 1];
+                                        *byte = (*byte & 0xF0) | ((bin as u8) & 0x0F);
+                                    }
+                                    Err(err) => {
+                                        merge_earliest_error(first_err, Some((r0, c, err)));
+                                    }
                                 }
-                            };
-                            let b1 = match mapper.value_to_bin_training(
-                                data[r1 * n_cols + c].to_f64(),
-                                row_offset + r1,
-                            ) {
-                                Ok(bin) => (bin as u8) & 0x0F,
-                                Err(err) => {
-                                    merge_earliest_error(first_err, Some((r1, c, err)));
-                                    break;
-                                }
-                            };
-                            dst[lr >> 1] = b0 | (b1 << 4);
-                            lr += 2;
-                        }
-                        if lr < max_local_r && lr + 1 == max_local_r {
-                            let r0 = strip_start + lr;
-                            match mapper.value_to_bin_training(
-                                data[r0 * n_cols + c].to_f64(),
-                                row_offset + r0,
-                            ) {
-                                Ok(bin) => {
-                                    let byte = &mut dst[lr >> 1];
-                                    *byte = (*byte & 0xF0) | ((bin as u8) & 0x0F);
-                                }
-                                Err(err) => {
-                                    merge_earliest_error(first_err, Some((r0, c, err)));
+                            }
+                        } else {
+                            while lr + 1 < max_local_r {
+                                let r0 = strip_start + lr;
+                                let r1 = r0 + 1;
+                                let b0 = match mapper.value_to_bin_training(
+                                    data[r0 * n_cols + c].to_f64(),
+                                    row_offset + r0,
+                                ) {
+                                    Ok(bin) => (bin as u8) & 0x0F,
+                                    Err(err) => {
+                                        merge_earliest_error(first_err, Some((r0, c, err)));
+                                        break;
+                                    }
+                                };
+                                let b1 = match mapper.value_to_bin_training(
+                                    data[r1 * n_cols + c].to_f64(),
+                                    row_offset + r1,
+                                ) {
+                                    Ok(bin) => (bin as u8) & 0x0F,
+                                    Err(err) => {
+                                        merge_earliest_error(first_err, Some((r1, c, err)));
+                                        break;
+                                    }
+                                };
+                                dst[lr >> 1] = b0 | (b1 << 4);
+                                lr += 2;
+                            }
+                            if lr < max_local_r && lr + 1 == max_local_r {
+                                let r0 = strip_start + lr;
+                                match mapper.value_to_bin_training(
+                                    data[r0 * n_cols + c].to_f64(),
+                                    row_offset + r0,
+                                ) {
+                                    Ok(bin) => {
+                                        let byte = &mut dst[lr >> 1];
+                                        *byte = (*byte & 0xF0) | ((bin as u8) & 0x0F);
+                                    }
+                                    Err(err) => {
+                                        merge_earliest_error(first_err, Some((r0, c, err)));
+                                    }
                                 }
                             }
                         }
@@ -1343,14 +1391,32 @@ fn quantize_row_major_strip<T: FloatElement>(
                     if let DenseSliceMut::U8(dst) = &mut dense_slices[c]
                         && local_tile < max_local_r
                     {
-                        for (off, dst_slot) in dst[local_tile..max_local_r].iter_mut().enumerate() {
-                            let r = strip_start + local_tile + off;
-                            let val = data[r * n_cols + c].to_f64();
-                            match mapper.value_to_bin_training(val, row_offset + r) {
-                                Ok(bin) => *dst_slot = bin as u8,
-                                Err(err) => {
-                                    merge_earliest_error(first_err, Some((r, c, err)));
-                                    break;
+                        if let Some(num_fast) = mapper.numerical_fast_mapper() {
+                            for (off, dst_slot) in
+                                dst[local_tile..max_local_r].iter_mut().enumerate()
+                            {
+                                let r = strip_start + local_tile + off;
+                                let val = data[r * n_cols + c].to_f64();
+                                match num_fast.value_to_bin_training(val, row_offset + r) {
+                                    Ok(bin) => *dst_slot = bin as u8,
+                                    Err(err) => {
+                                        merge_earliest_error(first_err, Some((r, c, err)));
+                                        break;
+                                    }
+                                }
+                            }
+                        } else {
+                            for (off, dst_slot) in
+                                dst[local_tile..max_local_r].iter_mut().enumerate()
+                            {
+                                let r = strip_start + local_tile + off;
+                                let val = data[r * n_cols + c].to_f64();
+                                match mapper.value_to_bin_training(val, row_offset + r) {
+                                    Ok(bin) => *dst_slot = bin as u8,
+                                    Err(err) => {
+                                        merge_earliest_error(first_err, Some((r, c, err)));
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -1360,14 +1426,32 @@ fn quantize_row_major_strip<T: FloatElement>(
                     if let DenseSliceMut::U16(dst) = &mut dense_slices[c]
                         && local_tile < max_local_r
                     {
-                        for (off, dst_slot) in dst[local_tile..max_local_r].iter_mut().enumerate() {
-                            let r = strip_start + local_tile + off;
-                            let val = data[r * n_cols + c].to_f64();
-                            match mapper.value_to_bin_training(val, row_offset + r) {
-                                Ok(bin) => *dst_slot = bin,
-                                Err(err) => {
-                                    merge_earliest_error(first_err, Some((r, c, err)));
-                                    break;
+                        if let Some(num_fast) = mapper.numerical_fast_mapper() {
+                            for (off, dst_slot) in
+                                dst[local_tile..max_local_r].iter_mut().enumerate()
+                            {
+                                let r = strip_start + local_tile + off;
+                                let val = data[r * n_cols + c].to_f64();
+                                match num_fast.value_to_bin_training(val, row_offset + r) {
+                                    Ok(bin) => *dst_slot = bin,
+                                    Err(err) => {
+                                        merge_earliest_error(first_err, Some((r, c, err)));
+                                        break;
+                                    }
+                                }
+                            }
+                        } else {
+                            for (off, dst_slot) in
+                                dst[local_tile..max_local_r].iter_mut().enumerate()
+                            {
+                                let r = strip_start + local_tile + off;
+                                let val = data[r * n_cols + c].to_f64();
+                                match mapper.value_to_bin_training(val, row_offset + r) {
+                                    Ok(bin) => *dst_slot = bin,
+                                    Err(err) => {
+                                        merge_earliest_error(first_err, Some((r, c, err)));
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -1376,18 +1460,36 @@ fn quantize_row_major_strip<T: FloatElement>(
                 ColumnWriteMode::Sparse { most_freq_bin } => {
                     if let Some(slot) = ctx.sparse_slot_of_col[c] {
                         let out = &mut staged_sparse[slot];
-                        for lr in local_tile..max_local_r {
-                            let r = strip_start + lr;
-                            let val = data[r * n_cols + c].to_f64();
-                            match mapper.value_to_bin_training(val, row_offset + r) {
-                                Ok(bin) => {
-                                    if bin != most_freq_bin {
-                                        out.push(((row_offset + r) as u32, bin));
+                        if let Some(num_fast) = mapper.numerical_fast_mapper() {
+                            for lr in local_tile..max_local_r {
+                                let r = strip_start + lr;
+                                let val = data[r * n_cols + c].to_f64();
+                                match num_fast.value_to_bin_training(val, row_offset + r) {
+                                    Ok(bin) => {
+                                        if bin != most_freq_bin {
+                                            out.push(((row_offset + r) as u32, bin));
+                                        }
+                                    }
+                                    Err(err) => {
+                                        merge_earliest_error(first_err, Some((r, c, err)));
+                                        break;
                                     }
                                 }
-                                Err(err) => {
-                                    merge_earliest_error(first_err, Some((r, c, err)));
-                                    break;
+                            }
+                        } else {
+                            for lr in local_tile..max_local_r {
+                                let r = strip_start + lr;
+                                let val = data[r * n_cols + c].to_f64();
+                                match mapper.value_to_bin_training(val, row_offset + r) {
+                                    Ok(bin) => {
+                                        if bin != most_freq_bin {
+                                            out.push(((row_offset + r) as u32, bin));
+                                        }
+                                    }
+                                    Err(err) => {
+                                        merge_earliest_error(first_err, Some((r, c, err)));
+                                        break;
+                                    }
                                 }
                             }
                         }

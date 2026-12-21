@@ -79,11 +79,20 @@ const MC_DYNAMIC_CHUNK_MIN_ROWS: usize = 2048;
 #[cfg(miri)]
 const MC_DYNAMIC_CHUNK_MIN_ROWS: usize = 16;
 
-/// Minimum row count to dispatch parallel gradient or block-reduction epochs.
+/// Minimum row count to dispatch parallel gradient or block-reduction epochs for transcendental
+/// (`exp`/`ln_1p`) objectives.
 #[cfg(not(miri))]
 const PARALLEL_MIN_ROWS: usize = 4096;
 #[cfg(miri)]
 const PARALLEL_MIN_ROWS: usize = 32;
+
+/// Minimum row count to dispatch parallel gradient or loss-reduction epochs for arithmetic-only
+/// unit-Hessian objectives (`L2`, `L1`, `Mape`, `Huber`, `Quantile`), avoiding barrier overhead
+/// when the working set already fits in L2/L3 cache.
+#[cfg(not(miri))]
+const PARALLEL_ARITH_MIN_ROWS: usize = 32_768;
+#[cfg(miri)]
+const PARALLEL_ARITH_MIN_ROWS: usize = 32;
 
 /// Minimum query count to dispatch parallel `LambdaRank` epochs.
 #[cfg(not(miri))]
@@ -914,10 +923,25 @@ where
     F: Fn(usize, usize) -> core::result::Result<(f64, f64, f64), usize> + Sync,
     E: Fn(usize) -> ArborError,
 {
+    wave_reduce_3_with_min_rows(n, block_size, PARALLEL_MIN_ROWS, pool, block_fn, build_err)
+}
+
+fn wave_reduce_3_with_min_rows<F, E>(
+    n: usize,
+    block_size: usize,
+    min_parallel_rows: usize,
+    pool: &ThreadPool,
+    block_fn: F,
+    build_err: E,
+) -> Result<(f64, f64, f64)>
+where
+    F: Fn(usize, usize) -> core::result::Result<(f64, f64, f64), usize> + Sync,
+    E: Fn(usize) -> ArborError,
+{
     let num_blocks = n.div_ceil(block_size);
     let wave_width = pool.num_threads().min(MAX_PARALLEL_SLOTS);
 
-    if n < PARALLEL_MIN_ROWS || wave_width <= 1 || num_blocks <= 1 {
+    if n < min_parallel_rows || wave_width <= 1 || num_blocks <= 1 {
         let mut acc0 = 0.0f64;
         let mut acc1 = 0.0f64;
         let mut acc2 = 0.0f64;
@@ -948,8 +972,9 @@ where
         let wave_len = (num_blocks - wave_start).min(MAX_PARALLEL_SLOTS);
         let next_block = AtomicUsize::new(0);
         let first_err = AtomicUsize::new(usize::MAX);
+        let eff_threads = wave_width.min(wave_len);
 
-        pool.broadcast(|_tid, _| {
+        pool.broadcast_up_to(eff_threads, |_tid, _| {
             loop {
                 let local_b = next_block.fetch_add(1, Ordering::Relaxed);
                 if local_b >= wave_len {
@@ -1165,7 +1190,7 @@ fn wave_reduce_weighted_stats(
         let wave_len = (num_blocks - wave_start).min(wave_width);
         let first_err = AtomicUsize::new(usize::MAX);
 
-        pool.broadcast(|tid, _| {
+        pool.broadcast_up_to(wave_len, |tid, _| {
             if tid < wave_len {
                 let b = wave_start + tid;
                 let start = b * block_size;
@@ -1735,11 +1760,17 @@ fn parallel_compute_gradients<G: GradSample>(
     }
     validate_optional_weights_len(weights, n)?;
 
-    let parts = if n < PARALLEL_MIN_ROWS || pool.num_threads() <= 1 {
+    let min_rows = if kind.has_unit_hess() {
+        PARALLEL_ARITH_MIN_ROWS
+    } else {
+        PARALLEL_MIN_ROWS
+    };
+    let parts = if n < min_rows || pool.num_threads() <= 1 {
         1
     } else {
         pool.num_threads()
-            .min(n / PARALLEL_MIN_ROWS)
+            .saturating_mul(2)
+            .min(n / (min_rows / 2).max(1))
             .clamp(1, MAX_PARALLEL_SLOTS)
     };
 
@@ -1781,12 +1812,23 @@ fn parallel_compute_gradients<G: GradSample>(
         rest = tail;
     }
 
+    let next_chunk = AtomicUsize::new(0);
     let first_err = AtomicUsize::new(usize::MAX);
-    pool.broadcast(|tid, _| {
-        if tid < parts
-            && let Some((start, dst_chunk)) =
-                slots[tid].lock().unwrap_or_else(|e| e.into_inner()).take()
-        {
+    let eff_threads = pool.num_threads().min(parts);
+    pool.broadcast_up_to(eff_threads, |_tid, _| {
+        loop {
+            let cid = next_chunk.fetch_add(1, Ordering::Relaxed);
+            if cid >= parts {
+                return;
+            }
+            let Some((start, dst_chunk)) =
+                slots[cid].lock().unwrap_or_else(|e| e.into_inner()).take()
+            else {
+                continue;
+            };
+            if start >= first_err.load(Ordering::Relaxed) {
+                return;
+            }
             let mut local_w = 0.0f64;
             for (local_i, dst) in dst_chunk.iter_mut().enumerate() {
                 let idx = start + local_i;
@@ -1802,7 +1844,7 @@ fn parallel_compute_gradients<G: GradSample>(
                     }
                 }
             }
-            *weight_sums[tid].lock().unwrap_or_else(|e| e.into_inner()) = local_w;
+            *weight_sums[cid].lock().unwrap_or_else(|e| e.into_inner()) = local_w;
         }
     });
 
@@ -1849,9 +1891,15 @@ fn eval_scalar_loss_wave(
     }
     validate_optional_weights_len(weights, n)?;
 
-    let (sum_loss, sum_w, _) = wave_reduce_3(
+    let min_parallel_rows = if kind.has_unit_hess() {
+        PARALLEL_ARITH_MIN_ROWS
+    } else {
+        PARALLEL_MIN_ROWS
+    };
+    let (sum_loss, sum_w, _) = wave_reduce_3_with_min_rows(
         n,
         determinism.deterministic_row_block_size,
+        min_parallel_rows,
         pool,
         |start, end| {
             let mut b_loss = 0.0f64;
@@ -2322,6 +2370,8 @@ pub fn solve_regularized_weighted_quantile_in_place(
 
     let mut kept = 0usize;
     let mut sum_w = 0.0_f64;
+    let mut uniform_scaled: Option<f64> = None;
+    let mut is_uniform_scaled = params.reg_alpha == 0.0 && params.reg_lambda == 0.0;
     for i in 0..active_count {
         let (r, w) = pairs[i];
         if !r.is_finite() {
@@ -2345,6 +2395,13 @@ pub fn solve_regularized_weighted_quantile_in_place(
                     context: CTX,
                     reason: format!("scaled weight overflow at index {i}"),
                 });
+            }
+            if is_uniform_scaled {
+                match uniform_scaled {
+                    None => uniform_scaled = Some(scaled),
+                    Some(u) if u != scaled => is_uniform_scaled = false,
+                    _ => {}
+                }
             }
             let r_canon = if r == 0.0 { 0.0 } else { r };
             pairs[kept] = (r_canon, scaled);
@@ -2388,6 +2445,67 @@ pub fn solve_regularized_weighted_quantile_in_place(
             context: CTX,
             reason: format!("quantile subgradient threshold overflow: {threshold}"),
         });
+    }
+
+    // Exact `0`-ULP `O(kept)` selection fast path when unregularized (`reg_alpha == 0.0`,
+    // `reg_lambda == 0.0`) and all positive effective weights share an exact normal power-of-two
+    // step `c` (e.g. unweighted `Quantile` `c = 1.0` and `L1` `c = 2.0`), where every partial sum
+    // `m * c` (`1 <= m <= kept < 2^52`) is exact in IEEE-754 `f64` regardless of duplicate coalescing.
+    if is_uniform_scaled
+        && (kept as u64) <= (1u64 << 52)
+        && let Some(c) = uniform_scaled
+        && c >= f64::MIN_POSITIVE
+        && (c.to_bits() & 0x000f_ffff_ffff_ffff) == 0
+    {
+        let tie_tol = 1e-12 * threshold;
+        if 2.0 * tie_tol < c {
+            let q = (threshold / c).floor();
+            let m_base = if q <= 1.0 {
+                1usize
+            } else if q >= kept as f64 {
+                kept
+            } else {
+                q as usize
+            };
+            let c0 = m_base.saturating_sub(1).max(1);
+            let c1 = m_base.min(kept);
+            let c2 = m_base.saturating_add(1).min(kept);
+            let mut m = kept;
+            for cand in [c0, c1, c2] {
+                let s = (cand as f64) * c;
+                if (s - threshold).abs() <= tie_tol || s >= threshold {
+                    m = cand;
+                    break;
+                }
+            }
+            let idx = m - 1;
+            pairs[..kept].select_nth_unstable_by(idx, |a, b| a.0.total_cmp(&b.0));
+            let x_k = pairs[idx].0;
+            let s_m = (m as f64) * c;
+            let w_star = if (s_m - threshold).abs() <= tie_tol && idx + 1 < kept {
+                let mut x_next = pairs[idx + 1].0;
+                for &(x, _) in &pairs[idx + 2..kept] {
+                    if x.total_cmp(&x_next).is_lt() {
+                        x_next = x;
+                    }
+                }
+                if x_next == x_k {
+                    x_k
+                } else {
+                    (1.0 - params.alpha) * x_k + params.alpha * x_next
+                }
+            } else {
+                x_k
+            };
+            let out = finalize_renewed_leaf_weight(w_star, &params);
+            if !out.is_finite() {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!("computed renewed leaf weight is non-finite: {out}"),
+                });
+            }
+            return Ok(out);
+        }
     }
 
     // Strict in-place sort (0 heap allocations) with deterministic tie-breaking on equal x.
@@ -3690,7 +3808,8 @@ fn compute_multiclass_gradients_impl<G: GradSample>(
         let next_chunk = AtomicUsize::new(0);
         let first_err = AtomicUsize::new(usize::MAX);
         let use_stack_exp_cache = k_total <= MAX_STACK_CLASSES;
-        pool.broadcast(|_tid, _| {
+        let eff_threads = pool.num_threads().min(parts);
+        pool.broadcast_up_to(eff_threads, |_tid, _| {
             let mut exp_buf = [0.0_f64; MAX_STACK_CLASSES];
             loop {
                 let chunk_idx = next_chunk.fetch_add(1, Ordering::Relaxed);
@@ -3999,7 +4118,7 @@ fn compute_multiclass_gradients_for_class_impl<G: GradSample>(
     }
 
     let first_err = AtomicUsize::new(usize::MAX);
-    pool.broadcast(|tid, _| {
+    pool.broadcast_up_to(parts, |tid, _| {
         if tid < parts
             && let Some((start, dst_chunk)) =
                 slots[tid].lock().unwrap_or_else(|e| e.into_inner()).take()
@@ -4892,7 +5011,7 @@ where
     let thread_scratches = &scratch.slots;
     let first_err = AtomicUsize::new(usize::MAX);
 
-    pool.broadcast(|tid, _| {
+    pool.broadcast_up_to(parts, |tid, _| {
         if tid < parts
             && let Some((q_start, q_end, dst_chunk)) = chunk_slots[tid]
                 .lock()

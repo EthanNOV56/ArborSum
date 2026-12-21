@@ -145,6 +145,40 @@ fn f64_eq_with_nan(a: f64, b: f64) -> bool {
     (a.is_nan() && b.is_nan()) || a == b
 }
 
+/// Crate-internal pre-unwrapped numerical mapper view eliminating per-cell enum dispatch in Pass 2.
+#[derive(Clone, Copy)]
+pub(crate) struct NumericalFastMapper<'a> {
+    pub upper_bounds: &'a [f64],
+    pub missing_bin: Option<u16>,
+    pub is_trivial: bool,
+}
+
+impl NumericalFastMapper<'_> {
+    #[inline]
+    pub(crate) fn value_to_bin_training(self, value: f64, index: usize) -> Result<u16> {
+        if value.is_infinite() {
+            return Err(ArborError::InvalidFloat {
+                context: "BinMapper::value_to_bin_training",
+                index,
+                value,
+            });
+        }
+        if value.is_nan() {
+            return self.missing_bin.ok_or_else(|| ArborError::InvalidData {
+                context: "BinMapper::value_to_bin_training",
+                reason: format!(
+                    "encountered NaN at index {index} on feature fitted without missing_bin"
+                ),
+            });
+        }
+        if self.is_trivial {
+            return Ok(0);
+        }
+        let v = canonicalize_f64(value);
+        Ok(self.upper_bounds.partition_point(|&ub| ub < v) as u16)
+    }
+}
+
 /// Fitted value-to-bin quantizer for a numerical feature.
 #[derive(Clone, Debug)]
 pub struct NumericalBinMapper {
@@ -606,6 +640,19 @@ impl BinMapper {
     pub fn numerical_upper_bounds(&self) -> Option<&[f64]> {
         match &self.inner {
             BinMapperKind::Numerical(num) => Some(&num.upper_bounds),
+            BinMapperKind::Categorical(_) => None,
+        }
+    }
+
+    /// Returns a pre-unwrapped numerical fast-path view for tight Pass-2 quantization loops.
+    #[inline]
+    pub(crate) fn numerical_fast_mapper(&self) -> Option<NumericalFastMapper<'_>> {
+        match &self.inner {
+            BinMapperKind::Numerical(num) => Some(NumericalFastMapper {
+                upper_bounds: &num.upper_bounds,
+                missing_bin: self.missing_bin,
+                is_trivial: self.is_trivial,
+            }),
             BinMapperKind::Categorical(_) => None,
         }
     }

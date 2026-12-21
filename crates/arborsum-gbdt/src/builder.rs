@@ -7,7 +7,7 @@
 //!   `determinism.deterministic == true`, using native 4-buffer AVX2 `ColWise` single-pass
 //!   accumulation for pure-`ColWise` / wide `Auto` workloads and fixed
 //!   `deterministic_row_block_size` sequential block merging for `RowWise`-eligible workloads.
-//! - **Exact `sub_depth < 8` + [`SubtractionStatus::NeedsRecompute`] fallback** preventing
+//! - **Exact `sub_depth < 32` + [`SubtractionStatus::NeedsRecompute`] fallback** preventing
 //!   floating-point cancellation on deep trees and extreme sample weights (Trap T4).
 //! - **Deterministic Knuth Algorithm S** row and feature subsampling via
 //!   [`Xoshiro256PlusPlus::fork_stream`], plus zero-raw-matrix quantized OOB score updates.
@@ -73,7 +73,18 @@ const MAX_HIST_WORK_UNITS: usize = 64;
 const MAX_HIST_WORK_UNITS: usize = 32;
 
 /// Default maximum chained histogram subtraction depth before forcing exact row recomputation.
-const DEFAULT_MAX_HIST_SUB_DEPTH: u8 = 8;
+///
+/// Every subtraction step is additionally guarded per bin by `check_bin_cancellation` (`2^20`
+/// mantissa-loss / negative-Hessian trigger), so `32` avoids redundant `>300k`-row larger-child
+/// rebuilds on deep asymmetric leaf-wise trees while bounding worst-case cumulative ULP drift.
+const DEFAULT_MAX_HIST_SUB_DEPTH: u8 = 32;
+
+/// Minimum leaf row count (`65,536`) before splitting a large `ColWise` leaf across 2 disjoint
+/// `HistogramPool` slots (`2x` execution-group work units in a single barrier epoch).
+const COL_TWO_STRIPE_MIN_ROWS: usize = 65_536;
+
+/// Per-core L2 working-set byte ceiling (`128 KiB`) for 2-stripe `ColWise` accumulation.
+const COL_TWO_STRIPE_MAX_SLOT_BYTES: usize = 131_072;
 
 /// Soft RAM budget (`256 MiB`) capping the number of pre-allocated leaf histogram pool slots.
 const HIST_POOL_BUDGET_BYTES: usize = 256 * 1024 * 1024;
@@ -120,16 +131,23 @@ const SPLIT_WORK_NS_PER_THREAD: usize = 64;
 
 /// Pure dataset-geometry predicate deciding whether `ParallelMode::Auto` belongs to the
 /// `RowMajorMultiValBin` (`RowWise`) deterministic family, with zero dependence on thread count.
+///
+/// Requires BOTH the execution-group count AND the logical active feature count to stay within
+/// [`ROW_WISE_MAX_AUTO_GROUPS`] so wide EFB-bundled schemas (e.g. 54 features bundled into 15
+/// execution groups whose 58 KiB slot exceeds L1d) run single-pass 4-buffer AVX2 `ColWise`
+/// without materializing an unused `RowMajorMultiValBin` table or falling into 1-buffer merges.
 #[inline]
 pub(crate) fn auto_row_wise_dataset_eligible(
     n_rows: usize,
     bytes_per_slot_raw: usize,
     min_active_groups: usize,
+    min_active_features: usize,
 ) -> bool {
     n_rows >= ROW_WISE_AUTO_MIN_ROWS
         && bytes_per_slot_raw <= ROW_WISE_MAX_HIST_BYTES
         && min_active_groups > 0
         && min_active_groups <= ROW_WISE_MAX_AUTO_GROUPS
+        && min_active_features <= ROW_WISE_MAX_AUTO_GROUPS
 }
 
 /// Minimum OOB rows before parallelizing quantized OOB score updates across `pool`.
@@ -303,6 +321,13 @@ impl HistSlotManager {
         self.clock = self.clock.wrapping_add(1);
         self.owner[slot] = Some(new_owner);
         self.last_used[slot] = self.clock;
+    }
+
+    #[inline]
+    fn try_acquire_temp(&mut self) -> Option<usize> {
+        let slot = self.free_stack.pop()?;
+        self.owner[slot] = Some(usize::MAX);
+        Some(slot)
     }
 
     fn release(&mut self, slot: usize) {
@@ -1461,13 +1486,16 @@ impl ExecGroupCostProfile {
     #[inline]
     fn estimate_weight(&self, leaf_rows: usize, total_rows: usize) -> usize {
         let w = if self.is_dense {
-            if self.num_members <= 1 {
-                leaf_rows.saturating_add(self.total_bins.saturating_mul(2))
-            } else {
+            // A dense EFB bundle (`BundledColumn::DenseU8` / `DenseU16`) scans 1 bin per row plus
+            // 1 LUT lookup (~1.25x a single dense column), NOT `num_members` row passes.
+            let row_work = if self.num_members <= 1 {
                 leaf_rows
-                    .saturating_mul(self.num_members)
-                    .saturating_add(self.total_bins.saturating_mul(2))
-            }
+            } else {
+                leaf_rows.saturating_add(leaf_rows / 4)
+            };
+            row_work
+                .saturating_add(self.total_bins.saturating_mul(2))
+                .saturating_add(self.num_members.saturating_mul(16))
         } else {
             let denom = total_rows.max(1) as u64;
             let est_leaf_nnz =
@@ -1491,9 +1519,11 @@ impl ExecGroupCostProfile {
             let rows_w = if self.num_members <= 1 {
                 leaf_rows
             } else {
-                leaf_rows.saturating_mul(self.num_members)
+                leaf_rows.saturating_add(leaf_rows / 4)
             };
-            rows_w.saturating_add(self.total_bins / 4)
+            rows_w
+                .saturating_add(self.total_bins / 4)
+                .saturating_add(self.num_members.saturating_mul(8))
         } else {
             let denom = total_rows.max(1) as u64;
             let est_leaf_nnz =
@@ -1858,9 +1888,22 @@ impl GbdtWorkspace {
         } else {
             n_exec_groups
         };
+        let n_valid_features = valid_features.len();
+        let min_active_features = if n_valid_features == 0 {
+            0
+        } else if config.colsample_bytree < 1.0 {
+            ((n_valid_features as f64 * config.colsample_bytree).round() as usize)
+                .clamp(1, n_valid_features)
+        } else {
+            n_valid_features
+        };
 
-        let auto_row_wise_family =
-            auto_row_wise_dataset_eligible(n_rows, bytes_per_slot_raw, min_active_groups);
+        let auto_row_wise_family = auto_row_wise_dataset_eligible(
+            n_rows,
+            bytes_per_slot_raw,
+            min_active_groups,
+            min_active_features,
+        );
 
         let materialize_row_major = match config.parallelism.mode {
             ParallelMode::ForceColWise => false,
@@ -1869,11 +1912,13 @@ impl GbdtWorkspace {
                 if config.determinism.deterministic {
                     max_threads > 1 && auto_row_wise_family
                 } else {
+                    let max_nondet_groups = (2 * max_threads).max(ROW_WISE_MAX_AUTO_GROUPS);
                     max_threads > 1
                         && n_rows >= ROW_WISE_AUTO_MIN_ROWS
                         && bytes_per_slot_raw <= ROW_WISE_MAX_HIST_BYTES
                         && min_active_groups > 0
-                        && min_active_groups <= (2 * max_threads).max(ROW_WISE_MAX_AUTO_GROUPS)
+                        && min_active_groups <= max_nondet_groups
+                        && min_active_features <= max_nondet_groups
                 }
             }
         };
@@ -3586,12 +3631,21 @@ impl GbdtWorkspace {
                 }
             };
 
+            // Always preserve ascending row-index order within child leaves (`deterministic: true`
+            // on `DataPartition::split_feature`) even under `config.determinism.deterministic == false`:
+            // ascending leaf indices keep `Sparse` / EFB `Sparse` histograms on `O(nnz)` linear
+            // scans instead of `O(leaf_rows * log(nnz))` binary searches, preserve monotonic DRAM
+            // access in `gather_ordered_grads`, and enable 14T parallel slab score accumulation.
+            let order_preserving_det = arborsum_core::config::DeterminismConfig {
+                deterministic: true,
+                ..self.config.determinism
+            };
             let (left_range, right_range) = self.partitioner.split_feature(
                 &mut self.arena.indices,
                 parent_range,
                 dataset,
                 FeatureSplit::new(split.feature, decision),
-                &self.config.determinism,
+                &order_preserving_det,
                 pool,
             )?;
 
@@ -3599,8 +3653,7 @@ impl GbdtWorkspace {
             debug_assert_eq!(right_range.len, split.right_count as usize);
 
             let child_depth = parent_depth + 1;
-            let child_sorted =
-                parent_sorted && (self.config.determinism.deterministic || pool.num_threads() == 1);
+            let child_sorted = parent_sorted;
 
             let left_id = self.build_nodes.len();
             let right_id = left_id + 1;
@@ -3851,7 +3904,7 @@ impl GbdtWorkspace {
         //     `monotone_constraints`, `reg_alpha`, `max_delta_step`, `path_smooth`,
         //     and GOSS sample multipliers (Erratum E2).
         if self.needs_leaf_renewal {
-            self.renew_terminal_leaves(objective, targets)?;
+            self.renew_terminal_leaves(objective, targets, pool)?;
         }
 
         // 6. Compile BFS topological `TreeNode`s, `TreeNodeStat`s, `cat_bitsets`, and `quant_nodes`,
@@ -3875,6 +3928,7 @@ impl GbdtWorkspace {
         &mut self,
         objective: ObjectiveDispatch<'_>,
         targets: &TrainingTargets<'_>,
+        pool: &ThreadPool,
     ) -> Result<()> {
         let active = self.arena.indices.active();
         let scores = match self.config.boosting {
@@ -3898,6 +3952,173 @@ impl GbdtWorkspace {
             ObjectiveDispatch::Builtin(o) => o.renews_in_residual_units(),
             ObjectiveDispatch::Custom(o) => o.renews_in_residual_units(),
         };
+
+        let needs_internal_renewal = residual_units
+            && (reg.path_smooth > 0.0
+                || self
+                    .build_nodes
+                    .iter()
+                    .any(|n| !n.is_leaf() && self.monotone_sign(n.split_feature as usize) != 0));
+
+        // Fast zero-allocation parallel terminal-leaf renewal (`0`-ULP `1T == NT` parity) when
+        // internal nodes do not require sequential parent-first residual quantiles.
+        if !needs_internal_renewal && pool.num_threads() > 1 && self.last_bag_rows >= 1_024 {
+            if residual_units {
+                for b_id in 0..n_nodes {
+                    let b_node = self.build_nodes[b_id];
+                    if !b_node.is_leaf() {
+                        self.build_nodes[b_node.left_child as usize].bounds = b_node.bounds;
+                        self.build_nodes[b_node.right_child as usize].bounds = b_node.bounds;
+                    }
+                }
+            }
+
+            type LeafRenewTask<'a> = (usize, Option<f64>, &'a mut [(f64, f64)]);
+            let extra_per_leaf = usize::from(reg.reg_alpha > 0.0);
+            let scratch_cap = self.leaf_renewal_scratch.len();
+            let mut node_cursor = 0usize;
+
+            while node_cursor < n_nodes {
+                let mut slots: [CacheLineAligned<Mutex<Option<LeafRenewTask<'_>>>>;
+                    MAX_PARALLEL_SLOTS] =
+                    [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_PARALLEL_SLOTS];
+                let results: [CacheLineAligned<Mutex<Option<Result<f64>>>>; MAX_PARALLEL_SLOTS] =
+                    [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_PARALLEL_SLOTS];
+                let mut b_ids = [0usize; MAX_PARALLEL_SLOTS];
+                let mut leaf_lens = [0usize; MAX_PARALLEL_SLOTS];
+                let mut order = [0u8; MAX_PARALLEL_SLOTS];
+                let mut wave_count = 0usize;
+                let mut used_scratch = 0usize;
+
+                {
+                    let mut rest_scratch: &mut [(f64, f64)] =
+                        self.leaf_renewal_scratch.as_mut_slice();
+                    while node_cursor < n_nodes && wave_count < MAX_PARALLEL_SLOTS {
+                        let b_node = self.build_nodes[node_cursor];
+                        if !b_node.is_leaf() {
+                            node_cursor += 1;
+                            continue;
+                        }
+                        let req = b_node.range.len.saturating_add(extra_per_leaf);
+                        if req > scratch_cap {
+                            return Err(ArborError::ShapeMismatch {
+                                context: "Objective::renew_leaf_value",
+                                expected: req,
+                                actual: scratch_cap,
+                            });
+                        }
+                        if wave_count > 0 && used_scratch + req > scratch_cap {
+                            break;
+                        }
+                        let (head, tail) = rest_scratch.split_at_mut(req);
+                        rest_scratch = tail;
+                        used_scratch += req;
+
+                        let parent_weight = if b_node.parent_build_id == LEAF_NODE_INDEX
+                            || (residual_units && reg.path_smooth == 0.0)
+                        {
+                            None
+                        } else {
+                            Some(self.build_nodes[b_node.parent_build_id as usize].unshrunk_weight)
+                        };
+                        *slots[wave_count]
+                            .get_mut()
+                            .unwrap_or_else(|e| e.into_inner()) =
+                            Some((node_cursor, parent_weight, head));
+                        b_ids[wave_count] = node_cursor;
+                        leaf_lens[wave_count] = b_node.range.len;
+                        order[wave_count] = wave_count as u8;
+                        wave_count += 1;
+                        node_cursor += 1;
+                    }
+                }
+
+                if wave_count == 0 {
+                    break;
+                }
+
+                if wave_count == 1 {
+                    let Some((b_id, parent_weight, leaf_scratch)) =
+                        slots[0].get_mut().unwrap_or_else(|e| e.into_inner()).take()
+                    else {
+                        break;
+                    };
+                    let b_node = self.build_nodes[b_id];
+                    let ctx = LeafRenewalContext {
+                        leaf_rows: &active[b_node.range.as_range()],
+                        scores,
+                        targets,
+                        goss_multipliers: goss_mults,
+                        regularization: reg,
+                        parent_weight,
+                        min_bound: b_node.bounds.min,
+                        max_bound: b_node.bounds.max,
+                    };
+                    let renewed =
+                        objective.renew_leaf_value(b_node.unshrunk_weight, &ctx, leaf_scratch)?;
+                    self.build_nodes[b_id].unshrunk_weight = renewed;
+                    continue;
+                }
+
+                // LPT descending leaf size order avoids large-leaf stragglers at wave tail.
+                order[..wave_count].sort_unstable_by(|&a, &b| {
+                    leaf_lens[usize::from(b)]
+                        .cmp(&leaf_lens[usize::from(a)])
+                        .then_with(|| a.cmp(&b))
+                });
+
+                let build_nodes_ref = self.build_nodes.as_slice();
+                let order_slice = &order[..wave_count];
+                let next_task = AtomicUsize::new(0);
+                let eff_threads = pool
+                    .num_threads()
+                    .min(wave_count)
+                    .min((used_scratch / 512).max(2));
+
+                pool.broadcast_up_to(eff_threads, |_tid, _| {
+                    loop {
+                        let pos = next_task.fetch_add(1, Ordering::Relaxed);
+                        if pos >= wave_count {
+                            break;
+                        }
+                        let unit = usize::from(order_slice[pos]);
+                        let Some((b_id, parent_weight, leaf_scratch)) =
+                            slots[unit].lock().unwrap_or_else(|e| e.into_inner()).take()
+                        else {
+                            continue;
+                        };
+                        let b_node = build_nodes_ref[b_id];
+                        let ctx = LeafRenewalContext {
+                            leaf_rows: &active[b_node.range.as_range()],
+                            scores,
+                            targets,
+                            goss_multipliers: goss_mults,
+                            regularization: reg,
+                            parent_weight,
+                            min_bound: b_node.bounds.min,
+                            max_bound: b_node.bounds.max,
+                        };
+                        let res =
+                            objective.renew_leaf_value(b_node.unshrunk_weight, &ctx, leaf_scratch);
+                        *results[unit].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                    }
+                });
+
+                for (unit, &b_id) in b_ids.iter().take(wave_count).enumerate() {
+                    let res = results[unit]
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                        .ok_or_else(|| ArborError::InvalidData {
+                            context: "GbdtWorkspace::renew_terminal_leaves",
+                            reason: format!("missing parallel renewal result for node {b_id}"),
+                        })?;
+                    self.build_nodes[b_id].unshrunk_weight = res?;
+                }
+            }
+            return Ok(());
+        }
+
         // Build IDs are parent-first. A node's range still covers all of its
         // descendants after partitioning. Renew internal nodes only where their
         // residual quantile is needed for smoothing or a monotone separator.
@@ -4443,7 +4664,6 @@ impl GbdtWorkspace {
         }
 
         let use_row_wise = self.should_use_row_wise(leaf_rows, pool.num_threads());
-
         if self.config.determinism.deterministic {
             self.build_leaf_histogram_deterministic(
                 slot,
@@ -4525,6 +4745,48 @@ impl GbdtWorkspace {
             || (matches!(self.config.parallelism.mode, ParallelMode::Auto)
                 && !self.auto_row_wise_family);
         if col_wise_4buf_det {
+            let bytes_per_slot_raw = self
+                .layout
+                .total_padded_bins()
+                .saturating_mul(core::mem::size_of::<HistBin>() + core::mem::size_of::<u32>());
+            // Strictly thread-count- and bundle-count-independent predicate: `leaf_rows`,
+            // `num_blocks`, `bytes_per_slot_raw`, and `HistSlotManager` capacity depend solely on
+            // logical-feature bin layout and leaf geometry, guaranteeing bit-for-bit `0`-ULP
+            // `1T == NT` and `Unbundled == Lossless EFB` invariance when 2-stripe executes.
+            if leaf_rows >= COL_TWO_STRIPE_MIN_ROWS
+                && num_blocks >= 2
+                && bytes_per_slot_raw <= COL_TWO_STRIPE_MAX_SLOT_BYTES
+                && let Some(tmp_slot) = self.slot_mgr.try_acquire_temp()
+            {
+                let k_mid = num_blocks / 2;
+                let mid = k_mid * b_row;
+                let mut total_0 = HistBin::zero();
+                for &bt in &self.block_totals[..k_mid] {
+                    total_0.add_assign(bt);
+                }
+                let mut total_1 = HistBin::zero();
+                for &bt in &self.block_totals[k_mid..num_blocks] {
+                    total_1.add_assign(bt);
+                }
+                let res = self.build_two_stripe_col_wise(
+                    slot,
+                    tmp_slot,
+                    range,
+                    mid,
+                    is_contiguous,
+                    true,
+                    total_0,
+                    total_1,
+                    false,
+                    true,
+                    dataset,
+                    pool,
+                );
+                self.slot_mgr.release(tmp_slot);
+                res?;
+                return Ok(leaf_total);
+            }
+
             self.build_single_pass_col_wise(
                 slot,
                 range,
@@ -4606,7 +4868,7 @@ impl GbdtWorkspace {
         let grad_off = self.active_output_idx * self.n_rows;
 
         if !use_row_wise {
-            let (leaf_total, _) = match self.config.grad_hess_precision {
+            let (leaf_total, num_blocks) = match self.config.grad_hess_precision {
                 GradHessPrecision::F32 => {
                     let grads_all = &self.grads.as_slice()[grad_off..grad_off + self.n_rows];
                     let leaf_grads = if is_contiguous {
@@ -4637,6 +4899,46 @@ impl GbdtWorkspace {
                 }
             };
             if !self.active_exec_groups.is_empty() {
+                let bytes_per_slot_raw = self
+                    .layout
+                    .total_padded_bins()
+                    .saturating_mul(core::mem::size_of::<HistBin>() + core::mem::size_of::<u32>());
+                if n_threads > 1
+                    && leaf_rows >= COL_TWO_STRIPE_MIN_ROWS
+                    && num_blocks >= 2
+                    && bytes_per_slot_raw <= COL_TWO_STRIPE_MAX_SLOT_BYTES
+                    && self.active_exec_groups.len() < n_threads.saturating_mul(2)
+                    && let Some(tmp_slot) = self.slot_mgr.try_acquire_temp()
+                {
+                    let k_mid = num_blocks / 2;
+                    let mid = k_mid * block_size;
+                    let mut total_0 = HistBin::zero();
+                    for &bt in &self.block_totals[..k_mid] {
+                        total_0.add_assign(bt);
+                    }
+                    let mut total_1 = HistBin::zero();
+                    for &bt in &self.block_totals[k_mid..num_blocks] {
+                        total_1.add_assign(bt);
+                    }
+                    let res = self.build_two_stripe_col_wise(
+                        slot,
+                        tmp_slot,
+                        range,
+                        mid,
+                        is_contiguous,
+                        range_sorted,
+                        total_0,
+                        total_1,
+                        false,
+                        false,
+                        dataset,
+                        pool,
+                    );
+                    self.slot_mgr.release(tmp_slot);
+                    res?;
+                    return Ok(leaf_total);
+                }
+
                 self.build_single_pass_col_wise(
                     slot,
                     range,
@@ -5218,6 +5520,353 @@ impl GbdtWorkspace {
 
         if first_err_idx.load(Ordering::Relaxed) != usize::MAX {
             return Err(take_parallel_error(first_err, "build_single_pass_col_wise"));
+        }
+        Ok(())
+    }
+
+    /// Zero-allocation 2-stripe `ColWise` build over `(slot, tmp_slot)` exposing `2x` independent
+    /// `(stripe, execution_group)` work units in a single barrier epoch, followed by an exact
+    /// ascending `slot += tmp_slot` merge (`0`-ULP `1T == NT` and `Unbundled == Lossless EFB`).
+    #[allow(clippy::too_many_arguments)]
+    fn build_two_stripe_col_wise(
+        &mut self,
+        slot: usize,
+        tmp_slot: usize,
+        range: NodeRange,
+        mid: usize,
+        is_contiguous: bool,
+        range_sorted: bool,
+        total_0: HistBin,
+        total_1: HistBin,
+        single_det_1buf: bool,
+        bundle_det_1buf: bool,
+        dataset: &QuantizedDataset,
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        let leaf_rows = range.len;
+        let grad_off = self.active_output_idx * self.n_rows;
+        let leaf_indices = &self.arena.indices.active()[range.as_range()];
+        let ((dst0_bins, dst0_counts), (dst1_bins, dst1_counts)) = self
+            .arena
+            .histograms
+            .get_two_slots_and_counts_mut(slot, tmp_slot)?;
+
+        match self.config.grad_hess_precision {
+            GradHessPrecision::F32 => {
+                let grads_all = &self.grads.as_slice()[grad_off..grad_off + self.n_rows];
+                let leaf_grads = if is_contiguous {
+                    &grads_all[range.as_range()]
+                } else {
+                    &self.arena.ordered_grads.as_slice()[..leaf_rows]
+                };
+                Self::build_two_stripe_col_wise_generic(
+                    &self.execution_groups,
+                    &self.exec_group_spans,
+                    &self.exec_group_profiles,
+                    &self.active_exec_groups,
+                    &self.bundle_workspaces,
+                    self.layout.features(),
+                    &self.tree_features_slot_ordered,
+                    self.n_rows,
+                    range,
+                    mid,
+                    is_contiguous,
+                    range_sorted,
+                    leaf_indices,
+                    leaf_grads,
+                    total_0,
+                    total_1,
+                    single_det_1buf,
+                    bundle_det_1buf,
+                    dataset,
+                    dst0_bins,
+                    dst0_counts,
+                    dst1_bins,
+                    dst1_counts,
+                    pool,
+                )
+            }
+            GradHessPrecision::F64 => {
+                let grads_all = &self.grads_f64.as_slice()[grad_off..grad_off + self.n_rows];
+                let leaf_grads = if is_contiguous {
+                    &grads_all[range.as_range()]
+                } else {
+                    &self.arena.ordered_grads_f64.as_slice()[..leaf_rows]
+                };
+                Self::build_two_stripe_col_wise_generic(
+                    &self.execution_groups,
+                    &self.exec_group_spans,
+                    &self.exec_group_profiles,
+                    &self.active_exec_groups,
+                    &self.bundle_workspaces,
+                    self.layout.features(),
+                    &self.tree_features_slot_ordered,
+                    self.n_rows,
+                    range,
+                    mid,
+                    is_contiguous,
+                    range_sorted,
+                    leaf_indices,
+                    leaf_grads,
+                    total_0,
+                    total_1,
+                    single_det_1buf,
+                    bundle_det_1buf,
+                    dataset,
+                    dst0_bins,
+                    dst0_counts,
+                    dst1_bins,
+                    dst1_counts,
+                    pool,
+                )
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_two_stripe_col_wise_generic<G: GbdtGradExt>(
+        execution_groups: &[ExecutionGroup],
+        exec_group_spans: &[ExecGroupSpan],
+        exec_group_profiles: &[ExecGroupCostProfile],
+        active_exec_groups: &[u32],
+        bundle_workspaces: &[BundleWorkspace],
+        layout_feats: &[FeatureHistSlotMeta],
+        tree_features_slot_ordered: &[usize],
+        total_rows: usize,
+        range: NodeRange,
+        mid: usize,
+        is_contiguous: bool,
+        range_sorted: bool,
+        leaf_indices: &[u32],
+        leaf_grads: &[G],
+        total_0: HistBin,
+        total_1: HistBin,
+        single_det_1buf: bool,
+        bundle_det_1buf: bool,
+        dataset: &QuantizedDataset,
+        dst0_bins: &mut [HistBin],
+        dst0_counts: &mut [u32],
+        dst1_bins: &mut [HistBin],
+        dst1_counts: &mut [u32],
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        let rows_0 = mid;
+        let rows_1 = range.len - mid;
+        let range_0 = NodeRange::new(range.start, rows_0);
+        let range_1 = NodeRange::new(range.start + mid, rows_1);
+        let indices_0 = &leaf_indices[..mid];
+        let indices_1 = &leaf_indices[mid..];
+        let grads_0 = &leaf_grads[..mid];
+        let grads_1 = &leaf_grads[mid..];
+
+        let columns = dataset.columns();
+        let col_metas = dataset.column_metas();
+        let bundles = dataset.bundles();
+        let known_sorted = if range_sorted { Some(true) } else { None };
+
+        if pool.num_threads() <= 1 {
+            for &g_u32 in active_exec_groups {
+                build_exec_group_single_pass(
+                    execution_groups[g_u32 as usize],
+                    columns,
+                    col_metas,
+                    bundles,
+                    bundle_workspaces,
+                    layout_feats,
+                    0,
+                    range_0,
+                    is_contiguous,
+                    indices_0,
+                    grads_0,
+                    known_sorted,
+                    total_0,
+                    single_det_1buf,
+                    bundle_det_1buf,
+                    dst0_bins,
+                    dst0_counts,
+                )?;
+                build_exec_group_single_pass(
+                    execution_groups[g_u32 as usize],
+                    columns,
+                    col_metas,
+                    bundles,
+                    bundle_workspaces,
+                    layout_feats,
+                    0,
+                    range_1,
+                    is_contiguous,
+                    indices_1,
+                    grads_1,
+                    known_sorted,
+                    total_1,
+                    single_det_1buf,
+                    bundle_det_1buf,
+                    dst1_bins,
+                    dst1_counts,
+                )?;
+            }
+        } else {
+            let mut weight_0 = 0usize;
+            let mut weight_1 = 0usize;
+            for &g_u32 in active_exec_groups {
+                let prof = &exec_group_profiles[g_u32 as usize];
+                weight_0 = weight_0.saturating_add(prof.estimate_weight(rows_0, total_rows));
+                weight_1 = weight_1.saturating_add(prof.estimate_weight(rows_1, total_rows));
+            }
+            let n_active_groups = active_exec_groups.len();
+            let stripe_target_threads = pool.num_threads().min(n_active_groups).max(1);
+
+            let mut slots_0: [FeatureHistChunkSlot<'_>; MAX_HIST_WORK_UNITS] =
+                [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_HIST_WORK_UNITS];
+            let mut order_0 = [0u8; MAX_HIST_WORK_UNITS];
+            let num_0 = distribute_exec_group_hist_work_units(
+                exec_group_spans,
+                exec_group_profiles,
+                active_exec_groups,
+                rows_0,
+                total_rows,
+                weight_0,
+                dst0_bins,
+                dst0_counts,
+                stripe_target_threads,
+                &mut slots_0,
+                &mut order_0,
+            );
+
+            let mut slots_1: [FeatureHistChunkSlot<'_>; MAX_HIST_WORK_UNITS] =
+                [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_HIST_WORK_UNITS];
+            let mut order_1 = [0u8; MAX_HIST_WORK_UNITS];
+            let num_1 = distribute_exec_group_hist_work_units(
+                exec_group_spans,
+                exec_group_profiles,
+                active_exec_groups,
+                rows_1,
+                total_rows,
+                weight_1,
+                dst1_bins,
+                dst1_counts,
+                stripe_target_threads,
+                &mut slots_1,
+                &mut order_1,
+            );
+
+            let total_units = num_0 + num_1;
+            let eff_threads = pool.num_threads().min(total_units);
+            let max_pair = num_0.max(num_1);
+            // Interleave LPT queues `(stripe 0 rank k, stripe 1 rank k)` so the heaviest groups
+            // of both stripes execute first.
+            let mut combined = [(0u8, 0u8); MAX_HIST_WORK_UNITS * 2];
+            let mut c_len = 0usize;
+            for k in 0..max_pair {
+                if k < num_0 {
+                    combined[c_len] = (0, order_0[k]);
+                    c_len += 1;
+                }
+                if k < num_1 {
+                    combined[c_len] = (1, order_1[k]);
+                    c_len += 1;
+                }
+            }
+
+            let next_task = AtomicUsize::new(0);
+            let combined_slice = &combined[..c_len];
+            let first_err_idx = AtomicUsize::new(usize::MAX);
+            let first_err: Mutex<Option<ArborError>> = Mutex::new(None);
+
+            pool.broadcast_up_to(eff_threads, |tid, _| {
+                if tid >= eff_threads {
+                    return;
+                }
+                loop {
+                    let pos = next_task.fetch_add(1, Ordering::Relaxed);
+                    if pos >= c_len {
+                        break;
+                    }
+                    let (stripe_id, unit_u8) = combined_slice[pos];
+                    let unit_id = usize::from(unit_u8);
+                    let (unit_opt, s_range, s_indices, s_grads, s_total) = if stripe_id == 0 {
+                        (
+                            slots_0[unit_id]
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take(),
+                            range_0,
+                            indices_0,
+                            grads_0,
+                            total_0,
+                        )
+                    } else {
+                        (
+                            slots_1[unit_id]
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take(),
+                            range_1,
+                            indices_1,
+                            grads_1,
+                            total_1,
+                        )
+                    };
+                    let Some(HistWorkUnit {
+                        start,
+                        end,
+                        base_off,
+                        bins: bins_chunk,
+                        counts: counts_chunk,
+                    }) = unit_opt
+                    else {
+                        continue;
+                    };
+                    for &g_u32 in &active_exec_groups[(start as usize)..(end as usize)] {
+                        let g = g_u32 as usize;
+                        let res = build_exec_group_single_pass(
+                            execution_groups[g],
+                            columns,
+                            col_metas,
+                            bundles,
+                            bundle_workspaces,
+                            layout_feats,
+                            base_off,
+                            s_range,
+                            is_contiguous,
+                            s_indices,
+                            s_grads,
+                            known_sorted,
+                            s_total,
+                            single_det_1buf,
+                            bundle_det_1buf,
+                            bins_chunk,
+                            counts_chunk,
+                        );
+                        if let Err(err) = res {
+                            let err_key = (usize::from(stripe_id) << 24) | g;
+                            if err_key < first_err_idx.fetch_min(err_key, Ordering::Relaxed) {
+                                *first_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                            }
+                            return;
+                        }
+                    }
+                }
+            });
+
+            if first_err_idx.load(Ordering::Relaxed) != usize::MAX {
+                return Err(take_parallel_error(first_err, "build_two_stripe_col_wise"));
+            }
+        }
+
+        // Merge Stripe 1 (`dst1_*`) into Stripe 0 (`dst0_*`) across all active features (`0`-ULP
+        // per-bin addition, L2-resident `<= 128 KiB`).
+        for &f in tree_features_slot_ordered {
+            let fm = layout_feats[f];
+            let off = fm.slot_offset;
+            let nb = usize::from(fm.num_bins);
+            merge_histograms(
+                &mut dst0_bins[off..off + nb],
+                &mut dst0_counts[off..off + nb],
+                &dst1_bins[off..off + nb],
+                &dst1_counts[off..off + nb],
+                KernelBackend::Auto,
+            )?;
         }
         Ok(())
     }
@@ -7344,10 +7993,16 @@ impl GbdtWorkspace {
                     };
                     let r_start_u32 = r_start as u32;
                     let r_end_u32 = r_end as u32;
+                    let tile_rows = (32_768 / (k.saturating_mul(8)).max(8)).clamp(256, 4_096);
+                    let mut cursors = [(0usize, 0usize, 0.0_f64); 64];
+                    let mut n_ov = 0usize;
+                    let mut overflowed_cursors = false;
+
                     for b_node in build_nodes {
                         if !b_node.is_leaf() {
                             continue;
                         }
+                        let base_idx = b_node.range.start;
                         let leaf_idx = &active[b_node.range.as_range()];
                         let (Some(&first), Some(&last)) = (leaf_idx.first(), leaf_idx.last())
                         else {
@@ -7369,15 +8024,105 @@ impl GbdtWorkspace {
                         if lo >= hi {
                             continue;
                         }
-                        let delta = canonicalize_zero(b_node.unshrunk_weight * lr);
-                        if k == 1 {
-                            for &rid in &leaf_idx[lo..hi] {
-                                scores_chunk[rid as usize - r_start] += delta;
-                            }
+                        if n_ov < cursors.len() {
+                            cursors[n_ov] = (
+                                base_idx + lo,
+                                base_idx + hi,
+                                canonicalize_zero(b_node.unshrunk_weight * lr),
+                            );
+                            n_ov += 1;
                         } else {
-                            for &rid in &leaf_idx[lo..hi] {
-                                scores_chunk[(rid as usize - r_start) * k + output_idx] += delta;
+                            overflowed_cursors = true;
+                            break;
+                        }
+                    }
+
+                    if !overflowed_cursors {
+                        // Sub-tile `[r_start..r_end)` so `scores_chunk` stays L1d-resident across
+                        // all overlapping leaves with zero per-tile binary searches.
+                        let mut t_start = r_start;
+                        while t_start < r_end {
+                            let t_end = (t_start + tile_rows).min(r_end);
+                            let t_end_u32 = t_end as u32;
+                            if k == 1 {
+                                for (cur, end, delta) in &mut cursors[..n_ov] {
+                                    let d = *delta;
+                                    let mut p = *cur;
+                                    let e = *end;
+                                    while p < e {
+                                        let rid = active[p];
+                                        if rid >= t_end_u32 {
+                                            break;
+                                        }
+                                        scores_chunk[rid as usize - r_start] += d;
+                                        p += 1;
+                                    }
+                                    *cur = p;
+                                }
+                            } else {
+                                for (cur, end, delta) in &mut cursors[..n_ov] {
+                                    let d = *delta;
+                                    let mut p = *cur;
+                                    let e = *end;
+                                    while p < e {
+                                        let rid = active[p];
+                                        if rid >= t_end_u32 {
+                                            break;
+                                        }
+                                        scores_chunk[(rid as usize - r_start) * k + output_idx] +=
+                                            d;
+                                        p += 1;
+                                    }
+                                    *cur = p;
+                                }
                             }
+                            t_start = t_end;
+                        }
+                    } else {
+                        let mut t_start = r_start;
+                        while t_start < r_end {
+                            let t_end = (t_start + tile_rows).min(r_end);
+                            let t_start_u32 = t_start as u32;
+                            let t_end_u32 = t_end as u32;
+                            for b_node in build_nodes {
+                                if !b_node.is_leaf() {
+                                    continue;
+                                }
+                                let leaf_idx = &active[b_node.range.as_range()];
+                                let (Some(&first), Some(&last)) =
+                                    (leaf_idx.first(), leaf_idx.last())
+                                else {
+                                    continue;
+                                };
+                                if last < t_start_u32 || first >= t_end_u32 {
+                                    continue;
+                                }
+                                let lo = if first >= t_start_u32 {
+                                    0
+                                } else {
+                                    leaf_idx.partition_point(|&r| r < t_start_u32)
+                                };
+                                let hi = if last < t_end_u32 {
+                                    leaf_idx.len()
+                                } else {
+                                    lo + leaf_idx[lo..].partition_point(|&r| r < t_end_u32)
+                                };
+                                if lo >= hi {
+                                    continue;
+                                }
+                                let delta = canonicalize_zero(b_node.unshrunk_weight * lr);
+                                if k == 1 {
+                                    for &rid in &leaf_idx[lo..hi] {
+                                        scores_chunk[rid as usize - r_start] += delta;
+                                    }
+                                } else {
+                                    for &rid in &leaf_idx[lo..hi] {
+                                        scores_chunk[(rid as usize - r_start) * k + output_idx] +=
+                                            delta;
+                                    }
+                                }
+                            }
+                            t_start = t_end;
                         }
                     }
                 }
@@ -8214,6 +8959,7 @@ fn estimate_training_memory_core(
     b_feat: usize,
     b_slot: usize,
     n_exec_groups: usize,
+    n_valid_features: usize,
     row_major_elem_bytes: usize,
 ) -> Result<TrainingMemoryEstimate> {
     config.validate()?;
@@ -8275,8 +9021,20 @@ fn estimate_training_memory_core(
     } else {
         n_exec_groups
     };
-    let auto_row_wise_family =
-        auto_row_wise_dataset_eligible(n_rows, bytes_per_slot_raw, min_active_groups);
+    let min_active_features = if n_valid_features == 0 {
+        0
+    } else if config.colsample_bytree < 1.0 {
+        ((n_valid_features as f64 * config.colsample_bytree).round() as usize)
+            .clamp(1, n_valid_features)
+    } else {
+        n_valid_features
+    };
+    let auto_row_wise_family = auto_row_wise_dataset_eligible(
+        n_rows,
+        bytes_per_slot_raw,
+        min_active_groups,
+        min_active_features,
+    );
     let materialize_row_major = match config.parallelism.mode {
         ParallelMode::ForceColWise => false,
         ParallelMode::ForceRowWise => n_exec_groups > 0,
@@ -8284,11 +9042,13 @@ fn estimate_training_memory_core(
             if config.determinism.deterministic {
                 t > 1 && auto_row_wise_family
             } else {
+                let max_nondet_groups = (2 * t).max(ROW_WISE_MAX_AUTO_GROUPS);
                 t > 1
                     && n_rows >= ROW_WISE_AUTO_MIN_ROWS
                     && bytes_per_slot_raw <= ROW_WISE_MAX_HIST_BYTES
                     && min_active_groups > 0
-                    && min_active_groups <= (2 * t).max(ROW_WISE_MAX_AUTO_GROUPS)
+                    && min_active_groups <= max_nondet_groups
+                    && min_active_features <= max_nondet_groups
             }
         }
     };
@@ -8474,6 +9234,7 @@ pub fn estimate_training_memory(
         b_feat,
         b_slot,
         n_features,
+        n_features,
         row_major_elem_bytes,
     )
 }
@@ -8543,6 +9304,7 @@ pub fn estimate_quantized_training_memory(
     }
     let row_major_elem_bytes = if max_group_bins > 256 { 2 } else { 1 };
 
+    let n_valid_features = col_metas.iter().filter(|m| !m.is_trivial).count();
     estimate_training_memory_core(
         CTX,
         n_rows,
@@ -8553,6 +9315,7 @@ pub fn estimate_quantized_training_memory(
         b_feat,
         b_slot,
         n_exec_groups,
+        n_valid_features,
         row_major_elem_bytes,
     )
 }
@@ -8990,7 +9753,7 @@ mod tests {
         .unwrap();
         let train_targets = TrainingTargets::new(&targets).with_weights(&weights);
 
-        // Run 1: Production guarded subtraction (`sub_depth < 8` + `NeedsRecompute` fallback).
+        // Run 1: Production guarded subtraction (`sub_depth < 32` + `NeedsRecompute` fallback).
         let mut ws_sub = GbdtWorkspace::try_new(&cfg, &dataset, &mappers, &pool).unwrap();
         let mut buf_sub = ws_sub.allocate_tree_buffer();
         let base_sub = ws_sub

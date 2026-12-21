@@ -183,19 +183,343 @@ impl GlobalCatTracker {
     }
 }
 
+/// Number of reservoir slots grouped into each adaptive [`SparseReservoirPage`].
+const SPARSE_PAGE_SLOTS: usize = 256;
+
+/// Per-256-slot adaptive page inside [`ReservoirStorage::SparseRow`].
+///
+/// Uses an exact byte-size breakeven (`8 B/cell` dense `f64` vs `16 B/entry` `(u32, f64)` tuple,
+/// i.e. `50%` non-zero/missing density):
+/// - `Dense` stores a contiguous `len * n_cols` `f64` tile (`1` allocation per 256 rows, `8 B/cell`),
+///   eliminating per-row heap allocations and 16-byte tuple padding when dense matrices exceed
+///   [`MAX_DENSE_RESERVOIR_CELLS`].
+/// - `Sparse` stores a single flat `(u32, f64)` buffer plus `(offset, count)` slot ranges per
+///   256-row page (`1` arena per 256 rows instead of `256` separate `Vec`s), compacting dead
+///   entries from Algorithm R overwrites whenever tombstones exceed live entries.
+#[derive(Clone, Debug)]
+enum SparseReservoirPage {
+    Dense {
+        n_cols: usize,
+        len: usize,
+        values: Vec<f64>,
+    },
+    Sparse {
+        n_cols: usize,
+        ranges: Vec<(u32, u32)>,
+        entries: Vec<(u32, f64)>,
+        live_entries: usize,
+    },
+}
+
+impl SparseReservoirPage {
+    #[inline]
+    fn new_empty(n_cols: usize) -> Self {
+        Self::Sparse {
+            n_cols,
+            ranges: Vec::new(),
+            entries: Vec::new(),
+            live_entries: 0,
+        }
+    }
+
+    #[inline]
+    fn new_dense(n_cols: usize, len: usize) -> Self {
+        Self::Dense {
+            n_cols,
+            len,
+            values: vec![0.0_f64; len * n_cols],
+        }
+    }
+
+    #[inline]
+    fn ensure_len(&mut self, target_len: usize) {
+        match self {
+            Self::Dense {
+                n_cols,
+                len,
+                values,
+            } => {
+                if *len < target_len {
+                    values.resize(target_len * *n_cols, 0.0);
+                    *len = target_len;
+                }
+            }
+            Self::Sparse { ranges, .. } => {
+                if ranges.len() < target_len {
+                    ranges.resize(target_len, (0, 0));
+                }
+            }
+        }
+    }
+
+    fn promote_to_dense(&mut self) {
+        if let Self::Sparse {
+            n_cols,
+            ranges,
+            entries,
+            ..
+        } = self
+        {
+            let nc = *n_cols;
+            let len = ranges.len();
+            let mut values = vec![0.0_f64; len * nc];
+            for (r, &(off, cnt)) in ranges.iter().enumerate() {
+                let dst_row = &mut values[r * nc..(r + 1) * nc];
+                let start = off as usize;
+                let end = start + (cnt as usize);
+                for &(col_u32, v) in &entries[start..end] {
+                    dst_row[col_u32 as usize] = v;
+                }
+            }
+            *self = Self::Dense {
+                n_cols: nc,
+                len,
+                values,
+            };
+        }
+    }
+
+    fn compact_or_promote(&mut self) {
+        let should_promote = match self {
+            Self::Dense { .. } => false,
+            Self::Sparse {
+                n_cols,
+                ranges,
+                live_entries,
+                ..
+            } => !ranges.is_empty() && (*live_entries).saturating_mul(2) >= ranges.len() * *n_cols,
+        };
+        if should_promote {
+            self.promote_to_dense();
+            return;
+        }
+        if let Self::Sparse {
+            ranges,
+            entries,
+            live_entries,
+            ..
+        } = self
+            && entries.len() > (*live_entries).saturating_mul(2).max(64)
+        {
+            let mut compact = Vec::with_capacity(*live_entries);
+            for slot_range in ranges.iter_mut() {
+                let start = slot_range.0 as usize;
+                let cnt = slot_range.1 as usize;
+                if cnt == 0 {
+                    *slot_range = (0, 0);
+                } else {
+                    let new_off = compact.len() as u32;
+                    compact.extend_from_slice(&entries[start..start + cnt]);
+                    *slot_range = (new_off, cnt as u32);
+                }
+            }
+            *entries = compact;
+        }
+    }
+
+    fn update_from_row_major<T: FloatElement>(
+        &mut self,
+        base_slot: usize,
+        target_len: usize,
+        page_hits: &[(usize, usize)],
+        data: &[T],
+        n_cols: usize,
+    ) {
+        if let Self::Sparse { live_entries, .. } = self
+            && *live_entries == 0
+            && let Some(&(_, first_row)) = page_hits.first()
+        {
+            let row_slice = &data[first_row * n_cols..(first_row + 1) * n_cols];
+            let mut first_nnz = 0usize;
+            for &raw in row_slice {
+                let v = canonicalize_f64(raw.to_f64());
+                if v.is_nan() || v != 0.0 {
+                    first_nnz += 1;
+                }
+            }
+            if first_nnz.saturating_mul(2) >= n_cols {
+                *self = Self::Dense {
+                    n_cols,
+                    len: target_len,
+                    values: vec![0.0_f64; target_len * n_cols],
+                };
+            }
+        }
+        self.ensure_len(target_len);
+
+        match self {
+            Self::Dense { values, .. } => {
+                for &(slot, local_row) in page_hits {
+                    let local_s = slot - base_slot;
+                    let dst_row = &mut values[local_s * n_cols..(local_s + 1) * n_cols];
+                    let src_row = &data[local_row * n_cols..(local_row + 1) * n_cols];
+                    for (dst, &raw) in dst_row.iter_mut().zip(src_row.iter()) {
+                        *dst = canonicalize_f64(raw.to_f64());
+                    }
+                }
+            }
+            Self::Sparse {
+                ranges,
+                entries,
+                live_entries,
+                ..
+            } => {
+                for &(slot, local_row) in page_hits {
+                    let local_s = slot - base_slot;
+                    *live_entries -= ranges[local_s].1 as usize;
+                    let start = entries.len() as u32;
+                    let src_row = &data[local_row * n_cols..(local_row + 1) * n_cols];
+                    for (c, &raw) in src_row.iter().enumerate() {
+                        let v = canonicalize_f64(raw.to_f64());
+                        if v.is_nan() || v != 0.0 {
+                            entries.push((c as u32, v));
+                        }
+                    }
+                    let cnt = (entries.len() as u32) - start;
+                    ranges[local_s] = (start, cnt);
+                    *live_entries += cnt as usize;
+                }
+                self.compact_or_promote();
+            }
+        }
+    }
+
+    fn update_from_col_major<T: FloatElement>(
+        &mut self,
+        base_slot: usize,
+        target_len: usize,
+        page_hits: &[(usize, usize)],
+        data: &[T],
+        col_stride: usize,
+        n_cols: usize,
+    ) {
+        if let Self::Sparse { live_entries, .. } = self
+            && *live_entries == 0
+            && let Some(&(_, first_row)) = page_hits.first()
+        {
+            let mut first_nnz = 0usize;
+            for c in 0..n_cols {
+                let v = canonicalize_f64(data[c * col_stride + first_row].to_f64());
+                if v.is_nan() || v != 0.0 {
+                    first_nnz += 1;
+                }
+            }
+            if first_nnz.saturating_mul(2) >= n_cols {
+                *self = Self::Dense {
+                    n_cols,
+                    len: target_len,
+                    values: vec![0.0_f64; target_len * n_cols],
+                };
+            }
+        }
+        self.ensure_len(target_len);
+
+        match self {
+            Self::Dense { values, .. } => {
+                for &(slot, local_row) in page_hits {
+                    let local_s = slot - base_slot;
+                    let dst_row = &mut values[local_s * n_cols..(local_s + 1) * n_cols];
+                    for (c, dst) in dst_row.iter_mut().enumerate() {
+                        *dst = canonicalize_f64(data[c * col_stride + local_row].to_f64());
+                    }
+                }
+            }
+            Self::Sparse {
+                ranges,
+                entries,
+                live_entries,
+                ..
+            } => {
+                for &(slot, local_row) in page_hits {
+                    let local_s = slot - base_slot;
+                    *live_entries -= ranges[local_s].1 as usize;
+                    let start = entries.len() as u32;
+                    for c in 0..n_cols {
+                        let v = canonicalize_f64(data[c * col_stride + local_row].to_f64());
+                        if v.is_nan() || v != 0.0 {
+                            entries.push((c as u32, v));
+                        }
+                    }
+                    let cnt = (entries.len() as u32) - start;
+                    ranges[local_s] = (start, cnt);
+                    *live_entries += cnt as usize;
+                }
+                self.compact_or_promote();
+            }
+        }
+    }
+
+    fn update_from_csr<T: FloatElement>(
+        &mut self,
+        base_slot: usize,
+        target_len: usize,
+        page_hits: &[(usize, usize)],
+        view: CsrView<'_, T>,
+    ) {
+        let (indptr, indices, values) = (view.indptr(), view.indices(), view.values());
+        let base = view.base_offset();
+        self.ensure_len(target_len);
+        match self {
+            Self::Dense {
+                n_cols,
+                values: page_vals,
+                ..
+            } => {
+                let nc = *n_cols;
+                for &(slot, local_row) in page_hits {
+                    let local_s = slot - base_slot;
+                    let dst_row = &mut page_vals[local_s * nc..(local_s + 1) * nc];
+                    dst_row.fill(0.0);
+                    let start = indptr[local_row] - base;
+                    let end = indptr[local_row + 1] - base;
+                    for k in start..end {
+                        let v = canonicalize_f64(values[k].to_f64());
+                        if v.is_nan() || v != 0.0 {
+                            dst_row[indices[k] as usize] = v;
+                        }
+                    }
+                }
+            }
+            Self::Sparse {
+                ranges,
+                entries,
+                live_entries,
+                ..
+            } => {
+                for &(slot, local_row) in page_hits {
+                    let local_s = slot - base_slot;
+                    *live_entries -= ranges[local_s].1 as usize;
+                    let ent_start = entries.len() as u32;
+                    let start = indptr[local_row] - base;
+                    let end = indptr[local_row + 1] - base;
+                    for k in start..end {
+                        let v = canonicalize_f64(values[k].to_f64());
+                        if v.is_nan() || v != 0.0 {
+                            entries.push((indices[k], v));
+                        }
+                    }
+                    let cnt = (entries.len() as u32) - ent_start;
+                    ranges[local_s] = (ent_start, cnt);
+                    *live_entries += cnt as usize;
+                }
+                self.compact_or_promote();
+            }
+        }
+    }
+}
+
 /// Adaptive storage backend for sampled reservoir rows.
 #[derive(Clone, Debug)]
 enum ReservoirStorage {
     /// Column-major dense storage (`n_features` columns, each of length `sampled_rows <= K`).
     DenseCol { cols: Vec<Vec<f64>> },
-    /// Sparse row-major storage (`sampled_rows <= K` slots storing strictly ascending
-    /// `(col_idx, canonical_f64)` pairs with exact `0.0` entries omitted).
-    SparseRow { slots: Vec<Vec<(u32, f64)>> },
+    /// Adaptive paged row reservoir (`ceil(sampled_rows / 256)` pages).
+    SparseRow { pages: Vec<SparseReservoirPage> },
 }
 
 type ChunkSlot<'a, T> = Mutex<Option<(usize, &'a mut [T])>>;
 
-/// Safe parallel mutable-slice chunk executor backed by [`ThreadPool::broadcast`].
+/// Safe parallel mutable-slice chunk executor backed by [`ThreadPool::for_each_dynamic`].
 fn parallel_for_each_mut_chunk<T: Send, F>(pool: &ThreadPool, slice: &mut [T], f: F)
 where
     F: Fn(usize, &mut [T]) + Sync,
@@ -208,23 +532,26 @@ where
         f(0, slice);
         return;
     }
-    let base_size = slice.len() / n_threads;
-    let remainder = slice.len() % n_threads;
-    let mut chunks: Vec<ChunkSlot<'_, T>> = Vec::with_capacity(n_threads);
+    let n_chunks = (n_threads * 4).min(slice.len()).min(64);
+    let base_size = slice.len() / n_chunks;
+    let remainder = slice.len() % n_chunks;
+    let mut chunks: Vec<ChunkSlot<'_, T>> = Vec::with_capacity(n_chunks);
     let mut rest = slice;
     let mut offset = 0usize;
-    for tid in 0..n_threads {
-        let len = base_size + usize::from(tid < remainder);
+    for cid in 0..n_chunks {
+        let len = base_size + usize::from(cid < remainder);
         let (head, tail) = rest.split_at_mut(len);
         chunks.push(Mutex::new(Some((offset, head))));
         offset += len;
         rest = tail;
     }
-    pool.broadcast(|tid, _| {
-        if let Some(slot) = chunks.get(tid) {
-            let taken = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some((start, chunk)) = taken {
-                f(start, chunk);
+    pool.for_each_dynamic(n_chunks, 1, |_, range| {
+        for cid in range {
+            if let Some(slot) = chunks.get(cid) {
+                let taken = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some((start, chunk)) = taken {
+                    f(start, chunk);
+                }
             }
         }
     });
@@ -328,7 +655,7 @@ impl ReservoirSampler {
                 cols: (0..n_features).map(|_| Vec::new()).collect(),
             }
         } else {
-            ReservoirStorage::SparseRow { slots: Vec::new() }
+            ReservoirStorage::SparseRow { pages: Vec::new() }
         };
 
         let global_cat_trackers = feature_kinds
@@ -525,103 +852,184 @@ impl ReservoirSampler {
         let global_zero = self.global_zero_counts;
         let global_trackers = self.global_cat_trackers;
 
-        let inputs: Vec<ColFitInput> = match self.storage {
-            ReservoirStorage::DenseCol { cols } => cols
-                .into_iter()
-                .map(|values| ColFitInput::DenseCol { values })
-                .collect(),
-            ReservoirStorage::SparseRow { slots } => {
-                let mut missing_counts = vec![0usize; n_features];
-                let mut nz_counts = vec![0usize; n_features];
-                for row in &slots {
-                    for &(col_u32, v) in row {
-                        let c = col_u32 as usize;
-                        match feature_kinds[c] {
-                            FeatureKind::Numerical => {
-                                if v.is_nan() {
-                                    missing_counts[c] += 1;
-                                } else {
-                                    nz_counts[c] += 1;
-                                }
-                            }
-                            FeatureKind::Categorical { .. } => {
-                                if v.is_nan() || v < 0.0 {
-                                    missing_counts[c] += 1;
-                                } else {
-                                    nz_counts[c] += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                let mut buckets: Vec<ColFitInput> = (0..n_features)
-                    .map(|c| match feature_kinds[c] {
-                        FeatureKind::Numerical => ColFitInput::SparseNumerical {
-                            non_zero: Vec::with_capacity(nz_counts[c]),
-                            sampled_nan: missing_counts[c],
-                        },
-                        FeatureKind::Categorical { .. } => ColFitInput::SparseCategorical {
-                            non_zero_cats: Vec::with_capacity(nz_counts[c]),
-                            sampled_missing: missing_counts[c],
-                        },
-                    })
-                    .collect();
-
-                for row in slots {
-                    for (col_u32, v) in row {
-                        let c = col_u32 as usize;
-                        match &mut buckets[c] {
-                            ColFitInput::SparseNumerical { non_zero, .. } => {
-                                if !v.is_nan() {
-                                    non_zero.push(v);
-                                }
-                            }
-                            ColFitInput::SparseCategorical { non_zero_cats, .. } => {
-                                if !v.is_nan() && v > 0.0 {
-                                    non_zero_cats.push(v as u32);
-                                }
-                            }
-                            ColFitInput::DenseCol { .. } => {}
-                        }
-                    }
-                }
-                buckets
-            }
-        };
-
-        let input_slots: Vec<Mutex<Option<ColFitInput>>> = inputs
-            .into_iter()
-            .map(|inp| Mutex::new(Some(inp)))
-            .collect();
-        let output_slots: Vec<Mutex<Option<Result<BinMapper>>>> =
-            (0..n_features).map(|_| Mutex::new(None)).collect();
-
         let fit_ctx = ColumnFitContext {
             total_rows,
             sampled_rows,
             config: &config,
         };
-        pool.for_each_dynamic(n_features, 1, |_, range| {
-            for c in range {
-                let Some(input) = input_slots[c]
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take()
-                else {
-                    continue;
-                };
-                let res = fit_single_column(
-                    feature_kinds[c],
-                    input,
-                    global_missing[c],
-                    global_zero[c],
-                    &global_trackers[c],
-                    &fit_ctx,
-                );
-                *output_slots[c].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+        let output_slots: Vec<Mutex<Option<Result<BinMapper>>>> =
+            (0..n_features).map(|_| Mutex::new(None)).collect();
+
+        match self.storage {
+            ReservoirStorage::DenseCol { cols } => {
+                let input_slots: Vec<Mutex<Option<ColFitInput>>> = cols
+                    .into_iter()
+                    .map(|values| Mutex::new(Some(ColFitInput::DenseCol { values })))
+                    .collect();
+                pool.for_each_dynamic(n_features, 1, |_, range| {
+                    for c in range {
+                        let Some(input) = input_slots[c]
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                        else {
+                            continue;
+                        };
+                        let res = fit_single_column(
+                            feature_kinds[c],
+                            input,
+                            global_missing[c],
+                            global_zero[c],
+                            &global_trackers[c],
+                            &fit_ctx,
+                        );
+                        *output_slots[c].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                    }
+                });
             }
-        });
+            ReservoirStorage::SparseRow { pages } => {
+                let all_dense_pages = !pages.is_empty()
+                    && pages
+                        .iter()
+                        .all(|p| matches!(p, SparseReservoirPage::Dense { .. }));
+
+                if all_dense_pages {
+                    // Zero-transpose parallel extraction directly from contiguous dense pages:
+                    // pre-allocates at most `pool.num_threads()` reusable scratch vectors on the
+                    // caller thread so worker threads do not retain freed `>128 KiB` buffers in
+                    // per-thread allocator arenas, then drops both scratch and `pages` on the
+                    // caller thread.
+                    let n_workers = pool.num_threads().max(1);
+                    let has_num = feature_kinds
+                        .iter()
+                        .any(|k| matches!(k, FeatureKind::Numerical));
+                    let has_cat = feature_kinds
+                        .iter()
+                        .any(|k| matches!(k, FeatureKind::Categorical { .. }));
+                    let worker_scratch: Vec<Mutex<(Vec<f64>, Vec<u32>)>> = (0..n_workers)
+                        .map(|_| {
+                            let f_buf = if has_num {
+                                Vec::with_capacity(sampled_rows)
+                            } else {
+                                Vec::new()
+                            };
+                            let c_buf = if has_cat {
+                                Vec::with_capacity(sampled_rows)
+                            } else {
+                                Vec::new()
+                            };
+                            Mutex::new((f_buf, c_buf))
+                        })
+                        .collect();
+
+                    pool.for_each_dynamic(n_features, 1, |tid, range| {
+                        let slot_idx = tid.min(worker_scratch.len() - 1);
+                        let mut scratch = worker_scratch[slot_idx]
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let (f_buf, c_buf) = &mut *scratch;
+                        for c in range {
+                            let res = fit_single_column_from_dense_pages(
+                                &pages,
+                                c,
+                                feature_kinds[c],
+                                global_missing[c],
+                                global_zero[c],
+                                &global_trackers[c],
+                                &fit_ctx,
+                                f_buf,
+                                c_buf,
+                            );
+                            *output_slots[c].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                        }
+                    });
+                    drop(worker_scratch);
+                    drop(pages);
+                } else {
+                    // Parallel O(nnz) sharded CSC transpose across `pool`, dropping `pages` before
+                    // parallel per-column quantile fitting.
+                    let n_shards = if pool.num_threads() > 1 && pages.len() > 1 {
+                        pool.num_threads().min(pages.len()).min(64)
+                    } else {
+                        1
+                    };
+                    let base_p = pages.len() / n_shards.max(1);
+                    let rem_p = pages.len() % n_shards.max(1);
+                    let shard_slots: Vec<Mutex<Option<ReservoirShardCsc>>> =
+                        (0..n_shards).map(|_| Mutex::new(None)).collect();
+
+                    if n_shards <= 1 {
+                        let csc = build_reservoir_shard_csc(&pages, &feature_kinds);
+                        *shard_slots[0].lock().unwrap_or_else(|e| e.into_inner()) = Some(csc);
+                    } else {
+                        pool.for_each_dynamic(n_shards, 1, |_, range| {
+                            for s in range {
+                                let start_p = s * base_p + s.min(rem_p);
+                                let len_p = base_p + usize::from(s < rem_p);
+                                let csc = build_reservoir_shard_csc(
+                                    &pages[start_p..start_p + len_p],
+                                    &feature_kinds,
+                                );
+                                *shard_slots[s].lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(csc);
+                            }
+                        });
+                    }
+                    drop(pages);
+
+                    let shards: Vec<ReservoirShardCsc> = shard_slots
+                        .into_iter()
+                        .filter_map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take())
+                        .collect();
+
+                    pool.for_each_dynamic(n_features, 1, |_, range| {
+                        for c in range {
+                            let mut sampled_missing = 0usize;
+                            let mut total_nz = 0usize;
+                            for s in &shards {
+                                sampled_missing += s.missing[c];
+                                total_nz += s.col_offsets[c + 1] - s.col_offsets[c];
+                            }
+                            let input = match feature_kinds[c] {
+                                FeatureKind::Numerical => {
+                                    let mut non_zero = Vec::with_capacity(total_nz);
+                                    for s in &shards {
+                                        non_zero.extend_from_slice(
+                                            &s.vals[s.col_offsets[c]..s.col_offsets[c + 1]],
+                                        );
+                                    }
+                                    ColFitInput::SparseNumerical {
+                                        non_zero,
+                                        sampled_nan: sampled_missing,
+                                    }
+                                }
+                                FeatureKind::Categorical { .. } => {
+                                    let mut non_zero_cats = Vec::with_capacity(total_nz);
+                                    for s in &shards {
+                                        for &v in &s.vals[s.col_offsets[c]..s.col_offsets[c + 1]] {
+                                            non_zero_cats.push(v as u32);
+                                        }
+                                    }
+                                    ColFitInput::SparseCategorical {
+                                        non_zero_cats,
+                                        sampled_missing,
+                                    }
+                                }
+                            };
+                            let res = fit_single_column(
+                                feature_kinds[c],
+                                input,
+                                global_missing[c],
+                                global_zero[c],
+                                &global_trackers[c],
+                                &fit_ctx,
+                            );
+                            *output_slots[c].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                        }
+                    });
+                }
+            }
+        }
 
         let mut mappers = Vec::with_capacity(n_features);
         for (c, slot) in output_slots.into_iter().enumerate() {
@@ -702,16 +1110,36 @@ impl ReservoirSampler {
         if let ReservoirStorage::DenseCol { cols } = &mut self.storage {
             let sampled_rows = self.sampled_rows;
             let n_features = self.feature_kinds.len();
-            let mut slots: Vec<Vec<(u32, f64)>> = (0..sampled_rows).map(|_| Vec::new()).collect();
-            for (c, col_vals) in cols.iter().enumerate().take(n_features) {
-                let col_u32 = c as u32;
-                for (slot_idx, &v) in col_vals.iter().enumerate().take(sampled_rows) {
-                    if v.is_nan() || v != 0.0 {
-                        slots[slot_idx].push((col_u32, v));
+            let n_pages = sampled_rows.div_ceil(SPARSE_PAGE_SLOTS);
+            let mut pages: Vec<SparseReservoirPage> = Vec::with_capacity(n_pages);
+            for p_idx in 0..n_pages {
+                let base_slot = p_idx * SPARSE_PAGE_SLOTS;
+                let page_len = (sampled_rows - base_slot).min(SPARSE_PAGE_SLOTS);
+                let mut ranges = Vec::with_capacity(page_len);
+                let mut entries = Vec::new();
+                for local_s in 0..page_len {
+                    let slot_idx = base_slot + local_s;
+                    let start = entries.len() as u32;
+                    for (c, col_vals) in cols.iter().enumerate().take(n_features) {
+                        let v = col_vals[slot_idx];
+                        if v.is_nan() || v != 0.0 {
+                            entries.push((c as u32, v));
+                        }
                     }
+                    let cnt = (entries.len() as u32) - start;
+                    ranges.push((start, cnt));
                 }
+                let live_entries = entries.len();
+                let mut page = SparseReservoirPage::Sparse {
+                    n_cols: n_features,
+                    ranges,
+                    entries,
+                    live_entries,
+                };
+                page.compact_or_promote();
+                pages.push(page);
             }
-            self.storage = ReservoirStorage::SparseRow { slots };
+            self.storage = ReservoirStorage::SparseRow { pages };
         }
     }
 
@@ -834,30 +1262,58 @@ impl ReservoirSampler {
                         }
                     }
                 }
-                ReservoirStorage::SparseRow { slots } => {
-                    if slots.len() < new_sampled {
-                        slots.resize_with(new_sampled, Vec::new);
-                    }
-                    let update_slots = |base_slot: usize, slot_chunk: &mut [Vec<(u32, f64)>]| {
-                        let end_slot = base_slot + slot_chunk.len();
-                        let lo = hits.partition_point(|&(s, _)| s < base_slot);
-                        let hi = hits.partition_point(|&(s, _)| s < end_slot);
-                        for &(slot, local_row) in &hits[lo..hi] {
-                            let dst = &mut slot_chunk[slot - base_slot];
-                            dst.clear();
-                            let row_slice = &data[local_row * n_cols..(local_row + 1) * n_cols];
-                            for (c, &raw) in row_slice.iter().enumerate() {
+                ReservoirStorage::SparseRow { pages } => {
+                    let n_pages = new_sampled.div_ceil(SPARSE_PAGE_SLOTS);
+                    if pages.len() < n_pages {
+                        let prealloc_dense = if let Some(&(_, first_row)) = hits.first() {
+                            let row_slice = &data[first_row * n_cols..(first_row + 1) * n_cols];
+                            let mut first_nnz = 0usize;
+                            for &raw in row_slice {
                                 let v = canonicalize_f64(raw.to_f64());
                                 if v.is_nan() || v != 0.0 {
-                                    dst.push((c as u32, v));
+                                    first_nnz += 1;
                                 }
+                            }
+                            first_nnz.saturating_mul(2) >= n_cols
+                        } else {
+                            false
+                        };
+                        pages.reserve(n_pages - pages.len());
+                        for p_idx in pages.len()..n_pages {
+                            let base_slot = p_idx * SPARSE_PAGE_SLOTS;
+                            let target_len = (new_sampled - base_slot).min(SPARSE_PAGE_SLOTS);
+                            if prealloc_dense {
+                                pages.push(SparseReservoirPage::new_dense(n_cols, target_len));
+                            } else {
+                                pages.push(SparseReservoirPage::new_empty(n_cols));
+                            }
+                        }
+                    }
+                    let update_pages = |start_p: usize, page_chunk: &mut [SparseReservoirPage]| {
+                        for (off, page) in page_chunk.iter_mut().enumerate() {
+                            let p_idx = start_p + off;
+                            let base_slot = p_idx * SPARSE_PAGE_SLOTS;
+                            let target_len = (new_sampled - base_slot).min(SPARSE_PAGE_SLOTS);
+                            let end_slot = base_slot + target_len;
+                            let lo = hits.partition_point(|&(s, _)| s < base_slot);
+                            let hi = hits.partition_point(|&(s, _)| s < end_slot);
+                            if lo < hi {
+                                page.update_from_row_major(
+                                    base_slot,
+                                    target_len,
+                                    &hits[lo..hi],
+                                    data,
+                                    n_cols,
+                                );
+                            } else {
+                                page.ensure_len(target_len);
                             }
                         }
                     };
                     if pool.num_threads() > 1 && hits.len() * n_cols >= PARALLEL_CELL_THRESHOLD {
-                        parallel_for_each_mut_chunk(pool, slots, update_slots);
+                        parallel_for_each_mut_chunk(pool, pages, update_pages);
                     } else {
-                        update_slots(0, slots);
+                        update_pages(0, pages);
                     }
                 }
             }
@@ -1061,29 +1517,58 @@ impl ReservoirSampler {
                         fill_cols(0, cols);
                     }
                 }
-                ReservoirStorage::SparseRow { slots } => {
-                    if slots.len() < new_sampled {
-                        slots.resize_with(new_sampled, Vec::new);
-                    }
-                    let update_slots = |base_slot: usize, slot_chunk: &mut [Vec<(u32, f64)>]| {
-                        let end_slot = base_slot + slot_chunk.len();
-                        let lo = hits.partition_point(|&(s, _)| s < base_slot);
-                        let hi = hits.partition_point(|&(s, _)| s < end_slot);
-                        for &(slot, local_row) in &hits[lo..hi] {
-                            let dst = &mut slot_chunk[slot - base_slot];
-                            dst.clear();
+                ReservoirStorage::SparseRow { pages } => {
+                    let n_pages = new_sampled.div_ceil(SPARSE_PAGE_SLOTS);
+                    if pages.len() < n_pages {
+                        let prealloc_dense = if let Some(&(_, first_row)) = hits.first() {
+                            let mut first_nnz = 0usize;
                             for c in 0..n_cols {
-                                let v = canonicalize_f64(data[c * col_stride + local_row].to_f64());
+                                let v = canonicalize_f64(data[c * col_stride + first_row].to_f64());
                                 if v.is_nan() || v != 0.0 {
-                                    dst.push((c as u32, v));
+                                    first_nnz += 1;
                                 }
+                            }
+                            first_nnz.saturating_mul(2) >= n_cols
+                        } else {
+                            false
+                        };
+                        pages.reserve(n_pages - pages.len());
+                        for p_idx in pages.len()..n_pages {
+                            let base_slot = p_idx * SPARSE_PAGE_SLOTS;
+                            let target_len = (new_sampled - base_slot).min(SPARSE_PAGE_SLOTS);
+                            if prealloc_dense {
+                                pages.push(SparseReservoirPage::new_dense(n_cols, target_len));
+                            } else {
+                                pages.push(SparseReservoirPage::new_empty(n_cols));
+                            }
+                        }
+                    }
+                    let update_pages = |start_p: usize, page_chunk: &mut [SparseReservoirPage]| {
+                        for (off, page) in page_chunk.iter_mut().enumerate() {
+                            let p_idx = start_p + off;
+                            let base_slot = p_idx * SPARSE_PAGE_SLOTS;
+                            let target_len = (new_sampled - base_slot).min(SPARSE_PAGE_SLOTS);
+                            let end_slot = base_slot + target_len;
+                            let lo = hits.partition_point(|&(s, _)| s < base_slot);
+                            let hi = hits.partition_point(|&(s, _)| s < end_slot);
+                            if lo < hi {
+                                page.update_from_col_major(
+                                    base_slot,
+                                    target_len,
+                                    &hits[lo..hi],
+                                    data,
+                                    col_stride,
+                                    n_cols,
+                                );
+                            } else {
+                                page.ensure_len(target_len);
                             }
                         }
                     };
                     if pool.num_threads() > 1 && hits.len() * n_cols >= PARALLEL_CELL_THRESHOLD {
-                        parallel_for_each_mut_chunk(pool, slots, update_slots);
+                        parallel_for_each_mut_chunk(pool, pages, update_pages);
                     } else {
-                        update_slots(0, slots);
+                        update_pages(0, pages);
                     }
                 }
             }
@@ -1242,32 +1727,31 @@ impl ReservoirSampler {
         self.ensure_sparse_storage();
         let (hits, new_sampled) = self.select_block_hits(n_rows);
         if !hits.is_empty()
-            && let ReservoirStorage::SparseRow { slots } = &mut self.storage
+            && let ReservoirStorage::SparseRow { pages } = &mut self.storage
         {
-            if slots.len() < new_sampled {
-                slots.resize_with(new_sampled, Vec::new);
+            let n_pages = new_sampled.div_ceil(SPARSE_PAGE_SLOTS);
+            if pages.len() < n_pages {
+                pages.resize_with(n_pages, || SparseReservoirPage::new_empty(n_cols));
             }
-            let update_slots = |base_slot: usize, slot_chunk: &mut [Vec<(u32, f64)>]| {
-                let end_slot = base_slot + slot_chunk.len();
-                let lo = hits.partition_point(|&(s, _)| s < base_slot);
-                let hi = hits.partition_point(|&(s, _)| s < end_slot);
-                for &(slot, local_row) in &hits[lo..hi] {
-                    let dst = &mut slot_chunk[slot - base_slot];
-                    dst.clear();
-                    let start = indptr[local_row] - base;
-                    let end = indptr[local_row + 1] - base;
-                    for k in start..end {
-                        let v = canonicalize_f64(values[k].to_f64());
-                        if v.is_nan() || v != 0.0 {
-                            dst.push((indices[k], v));
-                        }
+            let update_pages = |start_p: usize, page_chunk: &mut [SparseReservoirPage]| {
+                for (off, page) in page_chunk.iter_mut().enumerate() {
+                    let p_idx = start_p + off;
+                    let base_slot = p_idx * SPARSE_PAGE_SLOTS;
+                    let target_len = (new_sampled - base_slot).min(SPARSE_PAGE_SLOTS);
+                    let end_slot = base_slot + target_len;
+                    let lo = hits.partition_point(|&(s, _)| s < base_slot);
+                    let hi = hits.partition_point(|&(s, _)| s < end_slot);
+                    if lo < hi {
+                        page.update_from_csr(base_slot, target_len, &hits[lo..hi], view);
+                    } else {
+                        page.ensure_len(target_len);
                     }
                 }
             };
             if pool.num_threads() > 1 && values.len() >= PARALLEL_CELL_THRESHOLD {
-                parallel_for_each_mut_chunk(pool, slots, update_slots);
+                parallel_for_each_mut_chunk(pool, pages, update_pages);
             } else {
-                update_slots(0, slots);
+                update_pages(0, pages);
             }
         }
 
@@ -1391,6 +1875,238 @@ fn accumulate_validated_csr_cell(
     }
 }
 
+struct ReservoirShardCsc {
+    col_offsets: Vec<usize>,
+    vals: Vec<f64>,
+    missing: Vec<usize>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fit_single_column_from_dense_pages(
+    pages: &[SparseReservoirPage],
+    col: usize,
+    kind: FeatureKind,
+    global_missing: usize,
+    global_zero: usize,
+    global_tracker: &GlobalCatTracker,
+    ctx: &ColumnFitContext<'_>,
+    f_buf: &mut Vec<f64>,
+    c_buf: &mut Vec<u32>,
+) -> Result<BinMapper> {
+    let total_rows = ctx.total_rows;
+    let sampled_rows = ctx.sampled_rows;
+    let config = ctx.config;
+    match kind {
+        FeatureKind::Numerical => {
+            f_buf.clear();
+            let mut sampled_nan = 0usize;
+            for page in pages {
+                if let SparseReservoirPage::Dense {
+                    n_cols,
+                    len,
+                    values,
+                } = page
+                {
+                    let stride = *n_cols;
+                    for r in 0..*len {
+                        let v = values[r * stride + col];
+                        if v.is_nan() {
+                            sampled_nan += 1;
+                        } else if v != 0.0 {
+                            f_buf.push(v);
+                        }
+                    }
+                }
+            }
+            let sampled_zero = sampled_rows - sampled_nan - f_buf.len();
+            BinMapper::fit_numerical_from_sample(
+                NumericalSampleStats {
+                    total_rows,
+                    global_nan_count: global_missing,
+                    sampled_rows,
+                    sampled_nan_count: sampled_nan,
+                    sampled_zero_count: sampled_zero,
+                    sampled_non_zero: f_buf.as_mut_slice(),
+                },
+                config,
+            )
+        }
+        FeatureKind::Categorical { cardinality } => {
+            c_buf.clear();
+            let mut sampled_missing = 0usize;
+            for page in pages {
+                if let SparseReservoirPage::Dense {
+                    n_cols,
+                    len,
+                    values,
+                } = page
+                {
+                    let stride = *n_cols;
+                    for r in 0..*len {
+                        let v = values[r * stride + col];
+                        if v.is_nan() || v < 0.0 {
+                            sampled_missing += 1;
+                        } else if v > 0.0 {
+                            c_buf.push(v as u32);
+                        }
+                    }
+                }
+            }
+            let sampled_zero = sampled_rows - sampled_missing - c_buf.len();
+            let global_coverage = if sampled_rows == total_rows {
+                GlobalCatCoverage::Complete
+            } else {
+                global_tracker.coverage(global_zero)
+            };
+            BinMapper::fit_categorical_from_sample(
+                CategoricalSampleStats {
+                    cardinality,
+                    total_rows,
+                    global_missing_count: global_missing,
+                    sampled_rows,
+                    sampled_missing_count: sampled_missing,
+                    sampled_zero_count: sampled_zero,
+                    sampled_non_zero_cats: c_buf.as_mut_slice(),
+                    global_coverage,
+                },
+                config,
+            )
+        }
+    }
+}
+
+fn build_reservoir_shard_csc(
+    pages: &[SparseReservoirPage],
+    feature_kinds: &[FeatureKind],
+) -> ReservoirShardCsc {
+    let n_features = feature_kinds.len();
+    let mut missing = vec![0usize; n_features];
+    let mut nz = vec![0usize; n_features];
+
+    for page in pages {
+        match page {
+            SparseReservoirPage::Dense {
+                n_cols,
+                len,
+                values,
+            } => {
+                let nc = *n_cols;
+                for r in 0..*len {
+                    let row = &values[r * nc..(r + 1) * nc];
+                    for (c, &v) in row.iter().enumerate() {
+                        match feature_kinds[c] {
+                            FeatureKind::Numerical => {
+                                if v.is_nan() {
+                                    missing[c] += 1;
+                                } else if v != 0.0 {
+                                    nz[c] += 1;
+                                }
+                            }
+                            FeatureKind::Categorical { .. } => {
+                                if v.is_nan() || v < 0.0 {
+                                    missing[c] += 1;
+                                } else if v > 0.0 {
+                                    nz[c] += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            SparseReservoirPage::Sparse {
+                ranges, entries, ..
+            } => {
+                for &(off, cnt) in ranges {
+                    let start = off as usize;
+                    let end = start + (cnt as usize);
+                    for &(col_u32, v) in &entries[start..end] {
+                        let c = col_u32 as usize;
+                        match feature_kinds[c] {
+                            FeatureKind::Numerical => {
+                                if v.is_nan() {
+                                    missing[c] += 1;
+                                } else if v != 0.0 {
+                                    nz[c] += 1;
+                                }
+                            }
+                            FeatureKind::Categorical { .. } => {
+                                if v.is_nan() || v < 0.0 {
+                                    missing[c] += 1;
+                                } else if v > 0.0 {
+                                    nz[c] += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut col_offsets = Vec::with_capacity(n_features + 1);
+    col_offsets.push(0);
+    let mut running = 0usize;
+    for &cnt in &nz {
+        running += cnt;
+        col_offsets.push(running);
+    }
+
+    let mut vals = vec![0.0_f64; running];
+    let mut cursors = col_offsets[..n_features].to_vec();
+
+    for page in pages {
+        match page {
+            SparseReservoirPage::Dense {
+                n_cols,
+                len,
+                values,
+            } => {
+                let nc = *n_cols;
+                for r in 0..*len {
+                    let row = &values[r * nc..(r + 1) * nc];
+                    for (c, &v) in row.iter().enumerate() {
+                        let keep = match feature_kinds[c] {
+                            FeatureKind::Numerical => !v.is_nan() && v != 0.0,
+                            FeatureKind::Categorical { .. } => !v.is_nan() && v > 0.0,
+                        };
+                        if keep {
+                            let dst = cursors[c];
+                            vals[dst] = v;
+                            cursors[c] = dst + 1;
+                        }
+                    }
+                }
+            }
+            SparseReservoirPage::Sparse {
+                ranges, entries, ..
+            } => {
+                for &(off, cnt) in ranges {
+                    let start = off as usize;
+                    let end = start + (cnt as usize);
+                    for &(col_u32, v) in &entries[start..end] {
+                        let c = col_u32 as usize;
+                        let keep = match feature_kinds[c] {
+                            FeatureKind::Numerical => !v.is_nan() && v != 0.0,
+                            FeatureKind::Categorical { .. } => !v.is_nan() && v > 0.0,
+                        };
+                        if keep {
+                            let dst = cursors[c];
+                            vals[dst] = v;
+                            cursors[c] = dst + 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    ReservoirShardCsc {
+        col_offsets,
+        vals,
+        missing,
+    }
+}
+
 struct ColumnFitContext<'a> {
     total_rows: usize,
     sampled_rows: usize,
@@ -1409,19 +2125,22 @@ fn fit_single_column(
     let sampled_rows = ctx.sampled_rows;
     let config = ctx.config;
     match (kind, input) {
-        (FeatureKind::Numerical, ColFitInput::DenseCol { values }) => {
+        (FeatureKind::Numerical, ColFitInput::DenseCol { mut values }) => {
             let mut sampled_nan = 0usize;
             let mut sampled_zero = 0usize;
-            let mut non_zero = Vec::new();
-            for v in values {
+            let mut write = 0usize;
+            for read in 0..values.len() {
+                let v = values[read];
                 if v.is_nan() {
                     sampled_nan += 1;
                 } else if v == 0.0 {
                     sampled_zero += 1;
                 } else {
-                    non_zero.push(v);
+                    values[write] = v;
+                    write += 1;
                 }
             }
+            values.truncate(write);
             BinMapper::fit_numerical_from_sample(
                 NumericalSampleStats {
                     total_rows,
@@ -1429,7 +2148,7 @@ fn fit_single_column(
                     sampled_rows,
                     sampled_nan_count: sampled_nan,
                     sampled_zero_count: sampled_zero,
-                    sampled_non_zero: &mut non_zero,
+                    sampled_non_zero: &mut values,
                 },
                 config,
             )

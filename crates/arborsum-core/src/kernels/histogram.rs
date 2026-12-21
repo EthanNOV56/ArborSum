@@ -462,6 +462,7 @@ fn gather_ordered_grads_generic<'a, G: GradSample>(
 
     let parts = pool
         .num_threads()
+        .saturating_mul(4)
         .min(indices.len() / PARALLEL_GATHER_MIN_ROWS)
         .clamp(1, MAX_GATHER_SLOTS);
     if parts <= 1 {
@@ -484,12 +485,23 @@ fn gather_ordered_grads_generic<'a, G: GradSample>(
         rest = tail;
     }
 
+    let next_chunk = AtomicUsize::new(0);
     let first_oob_pos = AtomicUsize::new(usize::MAX);
-    pool.broadcast_up_to(parts, |tid, _| {
-        if tid < parts
-            && let Some((start, dst_chunk)) =
-                slots[tid].lock().unwrap_or_else(|e| e.into_inner()).take()
-        {
+    let eff_threads = pool.num_threads().min(parts);
+    pool.broadcast_up_to(eff_threads, |_tid, _| {
+        loop {
+            let cid = next_chunk.fetch_add(1, Ordering::Relaxed);
+            if cid >= parts {
+                return;
+            }
+            let Some((start, dst_chunk)) =
+                slots[cid].lock().unwrap_or_else(|e| e.into_inner()).take()
+            else {
+                continue;
+            };
+            if start >= first_oob_pos.load(Ordering::Relaxed) {
+                return;
+            }
             let chunk_len = dst_chunk.len();
             for (local_i, (dst, &raw_idx)) in dst_chunk
                 .iter_mut()
