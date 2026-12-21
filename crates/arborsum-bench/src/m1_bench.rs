@@ -31,6 +31,8 @@ use arborsum_core::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::env_manifest::{RunEnvironment, append_environment_markdown};
+
 /// Feature count for leaf-histogram and arena-reuse benchmarks (matches C++ baseline).
 pub const M1_NUM_FEATURES: usize = 64;
 
@@ -289,6 +291,9 @@ pub struct M1BenchReport {
     pub smoke: bool,
     /// Detected host CPU and L3-cache topology.
     pub topology: TopologySummary,
+    /// Runtime hardware, toolchain, and Git provenance manifest.
+    #[serde(default)]
+    pub environment: RunEnvironment,
     /// Measured micro-benchmark entries.
     pub entries: Vec<M1BenchEntry>,
     /// Derived baseline-vs-optimized speedup ratios.
@@ -351,6 +356,7 @@ pub fn run_m1_bench(config: &M1BenchConfig) -> Result<M1BenchReport> {
         spin_iters: config.spin_iters,
         smoke: config.smoke,
         topology: TopologySummary::from_topology(&topology),
+        environment: RunEnvironment::detect(&topology),
         entries,
         ratios,
     })
@@ -376,6 +382,7 @@ pub fn render_m1_bench_markdown(report: &M1BenchReport) -> String {
         "# ArborSum M1 Micro-Benchmark Report (v{})\n",
         report.arborsum_version
     );
+    append_environment_markdown(&mut out, &report.environment);
 
     let thread_origin = match report.requested_threads {
         Some(n) => format!("{n} (explicit)"),

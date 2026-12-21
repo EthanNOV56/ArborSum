@@ -8,6 +8,7 @@ use arborsum_core::{ArborError, Result, SyntheticSpec, WorkloadKind, WorkloadSca
 use serde::{Deserialize, Serialize};
 
 use crate::csv_io::write_dataset_csv_file;
+use crate::env_manifest::{RunEnvironment, append_environment_markdown};
 use crate::oracle::{
     GroundTruthEval, OracleCompareReport, OracleRunStatus, categorical_feature_indices, scale_slug,
 };
@@ -64,6 +65,9 @@ pub struct GenerateReport {
     pub scale: String,
     /// Deterministic PRNG seed.
     pub seed: u64,
+    /// Runtime hardware, toolchain, and Git provenance manifest.
+    #[serde(default)]
+    pub environment: RunEnvironment,
     /// Per-workload generation summaries.
     pub workloads: Vec<GenerateWorkloadReport>,
 }
@@ -141,6 +145,7 @@ pub fn run_generate(
         arborsum_version: arborsum::VERSION.to_string(),
         scale: scale_slug(scale).to_string(),
         seed,
+        environment: RunEnvironment::detect_default(),
         workloads: entries,
     })
 }
@@ -153,6 +158,8 @@ pub fn render_generate_markdown(report: &GenerateReport) -> String {
         "# ArborSum Synthetic Workload Generation (v{}, scale=`{}`, seed=`{}`)\n",
         report.arborsum_version, report.scale, report.seed
     );
+    append_environment_markdown(&mut out, &report.environment);
+    out.push('\n');
     let _ = writeln!(
         out,
         "| Workload | Task | Shape | Checksum | Gen (ms) | Rows/s | NaN % | Zero % | CSV |"
@@ -196,6 +203,7 @@ pub fn render_oracle_compare_markdown(report: &OracleCompareReport) -> String {
         "# ArborSum Differential Oracle Comparison (v{})\n",
         report.arborsum_version
     );
+    append_environment_markdown(&mut out, &report.environment);
 
     let depth_str = report
         .max_depth

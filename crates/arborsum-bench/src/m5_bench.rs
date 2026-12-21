@@ -63,6 +63,7 @@ use arborsum_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::csv_io::{read_predictions_file, write_dataset_csv_file};
+use crate::env_manifest::{RunEnvironment, append_environment_markdown};
 use crate::m1_bench::TopologySummary;
 use crate::oracle::{
     DEFAULT_LIGHTGBM_EXE, DEFAULT_XGBOOST_EXE, ENV_LIGHTGBM_BIN, ENV_XGBOOST_BIN, ResolvedBinary,
@@ -761,6 +762,9 @@ pub struct M5BenchReport {
     pub xgboost_binary: Option<String>,
     /// Detected host CPU and L3-cache topology.
     pub topology: TopologySummary,
+    /// Runtime hardware, toolchain, and Git provenance manifest.
+    #[serde(default)]
+    pub environment: RunEnvironment,
     /// Suite 1: `CategoricalRich` binary & regression parity reports.
     pub categorical_parity: Vec<M5CategoricalTaskReport>,
     /// Suite 2: All 7 new M5 objective parity & speed reports.
@@ -919,6 +923,7 @@ pub fn run_m5_bench_with_env(
         lightgbm_binary: lgb_bin.map(|b| b.path.display().to_string()),
         xgboost_binary: xgb_bin.map(|b| b.path.display().to_string()),
         topology: TopologySummary::from_topology(&topology),
+        environment: RunEnvironment::detect(&topology),
         categorical_parity,
         objectives_suite,
         constraints_early_stop,
@@ -4383,6 +4388,7 @@ pub fn render_m5_bench_markdown(report: &M5BenchReport) -> String {
         out,
         "# ArborSum M5 Full Industrial GBDT & C++ Parity Report\n"
     );
+    append_environment_markdown(&mut out, &report.environment);
     let _ = writeln!(out, "- **ArborSum version:** `{}`", report.arborsum_version);
     let _ = writeln!(
         out,

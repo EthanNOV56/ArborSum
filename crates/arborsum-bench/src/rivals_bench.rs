@@ -31,6 +31,7 @@ use arborsum::prelude::*;
 use arborsum_core::{CpuTopology, DEFAULT_SPIN_ITERS, WorkloadScale, Xoshiro256PlusPlus};
 use serde::{Deserialize, Serialize};
 
+use crate::env_manifest::{RunEnvironment, append_environment_markdown};
 use crate::m1_bench::TopologySummary;
 use crate::parity::{max_abs_diff_f64, median_f64, multiclass_accuracy_from_probs};
 
@@ -484,6 +485,9 @@ pub struct RivalsBenchReport {
     pub rival_versions: BTreeMap<String, String>,
     /// Host CPU topology snapshot.
     pub topology: TopologySummary,
+    /// Runtime hardware, toolchain, and Git provenance manifest.
+    #[serde(default)]
+    pub environment: RunEnvironment,
     /// Suite 1a: GBDT training & prediction parity/speed entries.
     pub gbdt: Vec<RivalsGbdtEntry>,
     /// Suite 1b: Imported LightGBM / XGBoost exact inference parity entries.
@@ -2386,6 +2390,7 @@ pub fn run_rivals_bench_with_env(
         r_status,
         rival_versions: resp.versions,
         topology: TopologySummary::from_topology(&topology),
+        environment: RunEnvironment::detect(&topology),
         gbdt,
         gbdt_interop,
         forest_cart_parity,
@@ -2413,6 +2418,7 @@ pub fn render_rivals_bench_markdown(report: &RivalsBenchReport) -> String {
         "# ArborSum Cross-Ecosystem Rival Benchmark & Parity Report (v{})\n",
         report.arborsum_version
     );
+    append_environment_markdown(&mut out, &report.environment);
     let _ = writeln!(
         out,
         "- **Config:** suite=`{}`, scale=`{}`, threads=`1T / {}T`, repeats=`{}`, seed=`{}`",

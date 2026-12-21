@@ -19,6 +19,7 @@ use arborsum_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::csv_io::{read_predictions_file, write_dataset_csv_file};
+use crate::env_manifest::RunEnvironment;
 use crate::parity::{
     BinaryEvalMetrics, ParityMetrics, RegressionEvalMetrics, compute_parity, eval_binary_metrics,
     eval_regression_metrics,
@@ -217,6 +218,9 @@ pub struct WorkloadOracleReport {
 pub struct OracleCompareReport {
     /// Workspace facade version (`arborsum::VERSION`).
     pub arborsum_version: String,
+    /// Runtime hardware, toolchain, and Git provenance manifest.
+    #[serde(default)]
+    pub environment: RunEnvironment,
     /// Preset scale slug.
     pub scale: String,
     /// PRNG seed used for dataset generation and tree builders.
@@ -578,6 +582,7 @@ pub fn run_oracle_compare_with_env(
 
     Ok(OracleCompareReport {
         arborsum_version: arborsum::VERSION.to_string(),
+        environment: RunEnvironment::detect_default(),
         scale: scale_slug(cfg.scale).to_string(),
         seed: cfg.seed,
         threads: cfg.threads,

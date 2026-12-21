@@ -5,6 +5,7 @@
 //! in safe Rust (`#![forbid(unsafe_code)]`) for:
 //!
 //! - [`csv_io`]: Buffered `1 MiB` headerless CSV serialization and strict prediction parsing.
+//! - [`env_manifest`]: Zero-`build.rs` runtime hardware, toolchain, and Git provenance manifest.
 //! - [`parity`]: `f64` prediction parity diagnostics (`max_abs_diff`, `mean_abs_diff`, `rmse`,
 //!   `pearson_r`, exact tie-averaged midrank `spearman_rho`) and ground-truth evaluation metrics.
 //! - [`perf`]: Wall-clock timing, peak RSS capture, `taskset` CPU pinning outside `perf stat`,
@@ -47,6 +48,7 @@
 #![forbid(unsafe_code)]
 
 pub mod csv_io;
+pub mod env_manifest;
 pub mod m1_bench;
 pub mod m2_bench;
 pub mod m3_bench;

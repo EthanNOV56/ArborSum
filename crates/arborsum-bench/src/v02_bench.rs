@@ -56,6 +56,7 @@ use arborsum_core::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::env_manifest::{RunEnvironment, append_environment_markdown};
 use crate::m1_bench::TopologySummary;
 use crate::parity::{assert_f64_slice_bit_exact, median_f64};
 
@@ -532,6 +533,9 @@ pub struct V02BenchReport {
     pub avx2_available: bool,
     /// Host CPU topology snapshot.
     pub topology: TopologySummary,
+    /// Runtime hardware, toolchain, and Git provenance manifest.
+    #[serde(default)]
+    pub environment: RunEnvironment,
     /// Suite 1 (`binning`) summary, when run.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub binning: Option<V02BinningSummary>,
@@ -2938,6 +2942,7 @@ pub fn run_v02_bench(cfg: &V02BenchConfig) -> arborsum::Result<V02BenchReport> {
         seed: cfg.seed,
         avx2_available: is_avx2_available(),
         topology: TopologySummary::from_topology(&topology),
+        environment: RunEnvironment::detect(&topology),
         binning,
         kernels,
         gbdt,
@@ -2983,6 +2988,7 @@ pub fn render_v02_bench_markdown(report: &V02BenchReport) -> String {
         "# ArborSum Tier-A v0.2.1 Regression Benchmarks (v{})\n",
         report.arborsum_version
     );
+    append_environment_markdown(&mut out, &report.environment);
     let _ = writeln!(
         out,
         "- **Config:** suite=`{}`, scale=`{}`, smoke=`{}`, threads=`{}`, repeats=`{}`, spin_iters=`{}`, seed=`{}`, avx2=`{}`\n",

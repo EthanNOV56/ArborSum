@@ -66,6 +66,7 @@ use arborsum_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::csv_io::{read_predictions_file, write_dataset_csv_file};
+use crate::env_manifest::{RunEnvironment, append_environment_markdown};
 use crate::m1_bench::{LatencyStats, TopologySummary, compute_latency_stats_from_durations};
 use crate::oracle::{
     DEFAULT_LIGHTGBM_EXE, DEFAULT_XGBOOST_EXE, ENV_LIGHTGBM_BIN, ENV_XGBOOST_BIN, GroundTruthEval,
@@ -1039,6 +1040,9 @@ pub struct M4BenchReport {
     pub xgboost_binary: Option<String>,
     /// Detected host CPU and L3-cache topology.
     pub topology: TopologySummary,
+    /// Runtime hardware, toolchain, and Git provenance manifest.
+    #[serde(default)]
+    pub environment: RunEnvironment,
     /// Suite 1: storage footprint comparisons (`DenseU4` vs `DenseU8`, `DenseU16` vs `SparseU16`).
     pub storage_footprints: Vec<M4StorageFootprintEntry>,
     /// Suite 1: `DenseU4` & `DenseU16` histogram micro-kernels.
@@ -1227,6 +1231,7 @@ pub fn run_m4_bench_with_env(
         lightgbm_binary: lgb_bin.map(|b| b.path.display().to_string()),
         xgboost_binary: xgb_bin.map(|b| b.path.display().to_string()),
         topology: TopologySummary::from_topology(&topology),
+        environment: RunEnvironment::detect(&topology),
         storage_footprints,
         histogram_kernels,
         partition_kernels,
@@ -4810,6 +4815,7 @@ pub fn render_m4_bench_markdown(report: &M4BenchReport) -> String {
         "# ArborSum M4 Compression, Mode-Switching & C++ Parity Report (v{})\n",
         report.arborsum_version
     );
+    append_environment_markdown(&mut out, &report.environment);
 
     let thread_origin = match report.requested_threads {
         Some(n) => format!("{n} (explicit)"),

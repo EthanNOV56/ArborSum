@@ -38,6 +38,7 @@ use arborsum_core::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::env_manifest::{RunEnvironment, append_environment_markdown};
 use crate::m1_bench::{LatencyStats, TopologySummary, compute_latency_stats_from_durations};
 use crate::perf::{
     CommandRunOptions, PerfAvailability, PerfStatSummary, probe_perf_availability,
@@ -490,6 +491,9 @@ pub struct M2BenchReport {
     pub perf_availability: Option<PerfAvailability>,
     /// Detected host CPU and L3-cache topology.
     pub topology: TopologySummary,
+    /// Runtime hardware, toolchain, and Git provenance manifest.
+    #[serde(default)]
+    pub environment: RunEnvironment,
     /// Streaming quantization benchmark results.
     pub quantize_entries: Vec<QuantizeBenchEntry>,
     /// Dense and sparse sample partitioning benchmark results.
@@ -554,6 +558,7 @@ pub fn run_m2_bench(config: &M2BenchConfig) -> Result<M2BenchReport> {
         pin_cpus: config.pin_cpus.clone(),
         perf_availability,
         topology: TopologySummary::from_topology(&topology),
+        environment: RunEnvironment::detect(&topology),
         quantize_entries,
         partition_entries,
         speedups,
@@ -682,6 +687,7 @@ pub fn render_m2_bench_markdown(report: &M2BenchReport) -> String {
         "# ArborSum M2 Micro-Benchmark Report (v{})\n",
         report.arborsum_version
     );
+    append_environment_markdown(&mut out, &report.environment);
 
     let thread_origin = match report.requested_threads {
         Some(n) => format!("{n} (explicit)"),

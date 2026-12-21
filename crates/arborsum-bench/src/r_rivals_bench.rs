@@ -34,6 +34,7 @@ use arborsum_core::kernels::neumaier_sum;
 use arborsum_core::{CpuTopology, DEFAULT_SPIN_ITERS, WorkloadScale, Xoshiro256PlusPlus};
 use serde::{Deserialize, Serialize};
 
+use crate::env_manifest::{RunEnvironment, append_environment_markdown};
 use crate::m1_bench::TopologySummary;
 use crate::parity::{assert_f64_slice_bit_exact, median_f64, multiclass_accuracy_from_probs};
 use crate::rivals_bench::{ENV_BENCH_RSCRIPT, RuntimeDiscoverySource, resolve_runtime_binary_with};
@@ -441,6 +442,9 @@ pub struct RRivalsBenchReport {
     pub rival_versions: BTreeMap<String, String>,
     /// Host CPU topology snapshot.
     pub topology: TopologySummary,
+    /// Runtime hardware, toolchain, and Git provenance manifest.
+    #[serde(default)]
+    pub environment: RunEnvironment,
     /// Suite 1: ArborSum vs `ranger` entries across all dataset tiers.
     pub ranger: Vec<RRivalsRangerEntry>,
     /// Suite 2a: Honest Regression Forest vs `grf` entries.
@@ -1901,6 +1905,7 @@ pub fn run_r_rivals_bench_with_env(
         r_libs_discovery: r_libs_source,
         rival_versions: resp.versions,
         topology: TopologySummary::from_topology(&topology),
+        environment: RunEnvironment::detect(&topology),
         ranger,
         grf_honest,
         grf_kernel_weights,
@@ -1934,6 +1939,7 @@ pub fn render_r_rivals_bench_markdown(report: &RRivalsBenchReport) -> String {
         "# ArborSum R Forest & Statistical Forest Rival Benchmark Report (v{})\n",
         report.arborsum_version
     );
+    append_environment_markdown(&mut out, &report.environment);
     let _ = writeln!(
         out,
         "- **Config:** suite=`{}`, scale=`{}`, threads=`1T / {}T`, repeats=`{}`, seed=`{}`",

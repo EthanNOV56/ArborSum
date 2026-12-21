@@ -35,6 +35,7 @@ use arborsum::prelude::*;
 use arborsum_core::{CpuTopology, DEFAULT_SPIN_ITERS, WorkloadScale, Xoshiro256PlusPlus};
 use serde::{Deserialize, Serialize};
 
+use crate::env_manifest::{RunEnvironment, append_environment_markdown};
 use crate::m1_bench::TopologySummary;
 use crate::parity::{max_abs_diff_f64, median_f64};
 use crate::perf::read_self_peak_rss_kb;
@@ -475,6 +476,9 @@ pub struct RivalsExtBenchReport {
     pub rival_versions: BTreeMap<String, String>,
     /// Host CPU topology snapshot.
     pub topology: TopologySummary,
+    /// Runtime hardware, toolchain, and Git provenance manifest.
+    #[serde(default)]
+    pub environment: RunEnvironment,
     /// Suite 1 Regime 1: Online `B=1` warm latency quantiles.
     pub infer_online: Vec<InferOnlineEntry>,
     /// Suite 1 Regime 2: Micro-batch `B in {8, 32, 64}` latency & throughput.
@@ -2213,6 +2217,7 @@ pub fn run_rivals_ext_bench_with_env(
         data_dir_discovery: data_dir_source,
         rival_versions: resp.versions,
         topology: TopologySummary::from_topology(&topology),
+        environment: RunEnvironment::detect(&topology),
         infer_online,
         infer_micro,
         infer_large,
@@ -2243,6 +2248,7 @@ pub fn render_rivals_ext_bench_markdown(report: &RivalsExtBenchReport) -> String
         "# ArborSum Extended Rival Benchmark Report: 4-Regime Inference, Real Datasets & Large-Scale GBDT (v{})\n",
         report.arborsum_version
     );
+    append_environment_markdown(&mut out, &report.environment);
     let _ = writeln!(
         out,
         "- **Config:** suite=`{}`, scale=`{}`, threads=`1T / {}T`, repeats=`{}`, seed=`{}`",

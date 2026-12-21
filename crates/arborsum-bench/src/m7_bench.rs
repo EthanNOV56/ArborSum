@@ -38,6 +38,7 @@ use arborsum_core::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::env_manifest::{RunEnvironment, append_environment_markdown};
 use crate::m1_bench::TopologySummary;
 use crate::parity::{
     assert_f64_slice_bit_exact, eval_regression_metrics, max_abs_diff_f64, median_f64,
@@ -422,6 +423,9 @@ pub struct M7BenchReport {
     pub perf_availability: Option<PerfAvailability>,
     /// Detected host CPU topology.
     pub topology: TopologySummary,
+    /// Runtime hardware, toolchain, and Git provenance manifest.
+    #[serde(default)]
+    pub environment: RunEnvironment,
     /// Suite 1 (`forest`) results.
     pub forest: Vec<M7ForestBenchEntry>,
     /// Suite 2 (`shap-scaling`) results.
@@ -504,6 +508,7 @@ pub fn run_m7_bench(config: &M7BenchConfig) -> arborsum::Result<M7BenchReport> {
         pin_cpus: config.pin_cpus.clone(),
         perf_availability,
         topology: TopologySummary::from_topology(&topology),
+        environment: RunEnvironment::detect(&topology),
         forest,
         shap_scaling,
         cross_model,
@@ -2836,6 +2841,7 @@ pub fn render_m7_bench_markdown(report: &M7BenchReport) -> String {
         out,
         "# ArborSum M7 Forest Ensembles & TreeSHAP Benchmark Report\n"
     );
+    append_environment_markdown(&mut out, &report.environment);
     let _ = writeln!(out, "- **ArborSum version:** `{}`", report.arborsum_version);
     let _ = writeln!(out, "- **Suite:** `{}`", report.suite);
     let _ = writeln!(
