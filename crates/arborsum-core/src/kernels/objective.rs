@@ -4452,6 +4452,12 @@ fn compute_lambdarank_single_query<G: GradSample>(
             .then_with(|| a.cmp(&b))
     });
 
+    // Burges inverse score-gap weighting (`1 / (0.01 + |s_h - s_l|)`) activates whenever
+    // the query has non-constant scores (`s_max > s_min`), matching LightGBM
+    // (`lambdarank_norm = true`) and XGBoost (`lambdarank_normalization = true`).
+    let has_score_spread = q_scores[order[0] as usize] > q_scores[order[m - 1] as usize];
+    let mut sum_lambdas = 0.0_f64;
+
     // Truncate the outer rank loop at `ndcg_cut` (LightGBM `rank_objective.hpp:209`, XGBoost
     // `topk`): only pairs with at least one document inside the top-K receive lambdas, while both
     // ranks keep the full untruncated discount `1 / log2(r + 2)`.
@@ -4474,27 +4480,43 @@ fn compute_lambdarank_single_query<G: GradSample>(
             let delta_ndcg = (lambdarank_gain_f64(y_h) - lambdarank_gain_f64(y_l))
                 * (d_a - discounts[r_b]).abs()
                 * inv_idcg;
-            let ds = LAMBDARANK_SIGMA * (q_scores[h_idx] - q_scores[l_idx]);
+            let raw_ds = q_scores[h_idx] - q_scores[l_idx];
+            let delta_ndcg_eff = if has_score_spread {
+                delta_ndcg / (0.01 + raw_ds.abs())
+            } else {
+                delta_ndcg
+            };
+            let ds = LAMBDARANK_SIGMA * raw_ds;
             let (p_hl, q_hl) = sigmoid_pair_f64(ds);
-            let lambda = -LAMBDARANK_SIGMA * q_hl * delta_ndcg;
-            let curv = 2.0
-                * LAMBDARANK_SIGMA
+            let lambda = -LAMBDARANK_SIGMA * q_hl * delta_ndcg_eff;
+            let curv = LAMBDARANK_SIGMA
                 * LAMBDARANK_SIGMA
                 * (p_hl * q_hl).max(GLM_HESS_FLOOR)
-                * delta_ndcg;
+                * delta_ndcg_eff;
             g_acc[h_idx] += lambda;
             g_acc[l_idx] -= lambda;
             h_acc[h_idx] += curv;
             h_acc[l_idx] += curv;
+            sum_lambdas += 2.0 * lambda.abs();
         }
     }
+
+    // Cancellation-free per-query L1-log normalization `log2(1 + S) / S` via `ln_1p`,
+    // matching LightGBM / XGBoost while remaining smooth and accurate down to subnormal `S`.
+    let norm_factor = if sum_lambdas > 0.0 {
+        (sum_lambdas.ln_1p() / sum_lambdas) / core::f64::consts::LN_2
+    } else {
+        1.0 / core::f64::consts::LN_2
+    };
 
     for j in 0..m {
         if weights.is_some() && w0_canon == 0.0 {
             dst_gh[j] = G::default();
         } else {
             let w64 = if weights.is_some() { w0_canon } else { 1.0 };
-            let Some(gh) = G::from_f64_checked(g_acc[j] * w64, h_acc[j] * w64) else {
+            let Some(gh) =
+                G::from_f64_checked(g_acc[j] * norm_factor * w64, h_acc[j] * norm_factor * w64)
+            else {
                 return Err(start + j);
             };
             dst_gh[j] = gh;
@@ -4964,7 +4986,8 @@ pub fn compute_lambdarank_gradients_with_scratch_slice<G: GradSample>(
     )
 }
 
-/// Computes `LambdaRank` pairwise gradients and tight `2x` majorized diagonal Hessians using
+/// Computes `LambdaRank` pairwise gradients and exact `1x` diagonal Hessians (with Burges inverse
+/// score-gap weighting and cancellation-free per-query `log2(1 + S) / S` normalization) using
 /// pre-allocated [`LambdaRankScratch`] with **zero heap allocations** and `1T == NT` `0`-ULP
 /// determinism.
 #[allow(clippy::too_many_arguments)]
@@ -7373,13 +7396,15 @@ mod tests {
                     lambdarank_query_idcg_and_range(FloatSlice::F32(qt), 0, m, ndcg_cut);
                 let inv_idcg = 1.0 / idcg;
                 let mut order: Vec<usize> = (0..m).collect();
-                // Permutation fixed at base `scores`!
+                // Permutation and stop-gradient Burges weights fixed at base `scores`!
                 order.sort_unstable_by(|&a, &b| {
                     scores[offset + b]
                         .total_cmp(&scores[offset + a])
                         .then_with(|| a.cmp(&b))
                 });
-                let w_q = w_opt.map_or(1.0, |ws| f64::from(ws[offset]));
+                let has_spread = scores[offset + order[0]] > scores[offset + order[m - 1]];
+                let mut sum_lambdas = 0.0_f64;
+                let mut pairs: Vec<(usize, usize, f64)> = Vec::new();
                 for ra in 0..m.min(ndcg_cut) {
                     let a = order[ra];
                     let ya = qt[a] as u32;
@@ -7396,15 +7421,32 @@ mod tests {
                         let d_ndcg = (lambdarank_gain_f64(yh) - lambdarank_gain_f64(yl))
                             * (lambdarank_discount_f64(ra) - lambdarank_discount_f64(rb)).abs()
                             * inv_idcg;
-                        let ds = LAMBDARANK_SIGMA * (s[offset + h] - s[offset + l]);
-                        // ln(1 + exp(-ds))
-                        let pair_loss = if ds >= 0.0 {
-                            (-ds).exp().ln_1p()
+                        let base_raw_ds = scores[offset + h] - scores[offset + l];
+                        let d_ndcg_eff = if has_spread {
+                            d_ndcg / (0.01 + base_raw_ds.abs())
                         } else {
-                            -ds + ds.exp().ln_1p()
+                            d_ndcg
                         };
-                        total += w_q * d_ndcg * pair_loss;
+                        let (_, q0) = sigmoid_pair_f64(LAMBDARANK_SIGMA * base_raw_ds);
+                        sum_lambdas += 2.0 * (LAMBDARANK_SIGMA * q0 * d_ndcg_eff);
+                        pairs.push((h, l, d_ndcg_eff));
                     }
+                }
+                let norm_factor = if sum_lambdas > 0.0 {
+                    (sum_lambdas.ln_1p() / sum_lambdas) / core::f64::consts::LN_2
+                } else {
+                    1.0 / core::f64::consts::LN_2
+                };
+                let w_q = w_opt.map_or(1.0, |ws| f64::from(ws[offset]));
+                for (h, l, d_ndcg_eff) in pairs {
+                    let ds = LAMBDARANK_SIGMA * (s[offset + h] - s[offset + l]);
+                    // ln(1 + exp(-ds))
+                    let pair_loss = if ds >= 0.0 {
+                        (-ds).exp().ln_1p()
+                    } else {
+                        -ds + ds.exp().ln_1p()
+                    };
+                    total += w_q * norm_factor * d_ndcg_eff * pair_loss;
                 }
                 offset += m;
             }
@@ -7444,11 +7486,11 @@ mod tests {
                         "LambdaRank grad FD mismatch k={ndcg_k} i={i}: got {}, fd={fd_g}",
                         gh[i].grad
                     );
-                    // Tight 2x eigenvalue-majorized diagonal curvature => hess == 2 * d^2 Phi / ds_i^2.
+                    // Exact 1x diagonal curvature => hess == d^2 Phi / ds_i^2.
                     assert!(
-                        (0.5 * f64::from(gh[i].hess) - fd_h).abs() < 1e-5,
-                        "LambdaRank hess FD mismatch k={ndcg_k} i={i}: 0.5*hess={}, fd_h={fd_h}",
-                        0.5 * f64::from(gh[i].hess)
+                        (f64::from(gh[i].hess) - fd_h).abs() < 1e-5,
+                        "LambdaRank hess FD mismatch k={ndcg_k} i={i}: hess={}, fd_h={fd_h}",
+                        gh[i].hess
                     );
                 }
             }
@@ -7750,37 +7792,56 @@ mod tests {
             .unwrap();
         assert!(gh_full[2].grad < 0.0 && gh_full[2].hess > 0.0);
 
-        // Finite-difference exactness against the truncated pair potential
-        // Phi(s) = sum_{r_a < K, r_b > r_a, y differ} dNDCG * ln(1 + exp(-(s_h - s_l))).
+        // Finite-difference exactness against the truncated local tangent pair potential
+        // Phi(s) = sum_{r_a < K, r_b > r_a, y differ} norm_factor * dNDCG_eff * ln(1 + exp(-(s_h - s_l))).
         let m = scores.len();
         let (idcg, _, _) =
             lambdarank_query_idcg_and_range(FloatSlice::F32(&targets), 0, m, k as usize);
         let inv_idcg = 1.0 / idcg;
+        let has_spread = scores[0] > scores[m - 1];
+        let mut sum_lambdas = 0.0_f64;
+        let mut pairs: Vec<(usize, usize, f64)> = Vec::new();
+        for ra in 0..m.min(k as usize) {
+            let ya = targets[ra] as u32;
+            for (rb, &yb_f) in targets.iter().enumerate().skip(ra + 1) {
+                let yb = yb_f as u32;
+                if ya == yb {
+                    continue;
+                }
+                let (h, l, yh, yl) = if ya > yb {
+                    (ra, rb, ya, yb)
+                } else {
+                    (rb, ra, yb, ya)
+                };
+                let d_ndcg = (lambdarank_gain_f64(yh) - lambdarank_gain_f64(yl))
+                    * (lambdarank_discount_f64(ra) - lambdarank_discount_f64(rb)).abs()
+                    * inv_idcg;
+                let base_raw_ds = scores[h] - scores[l];
+                let d_ndcg_eff = if has_spread {
+                    d_ndcg / (0.01 + base_raw_ds.abs())
+                } else {
+                    d_ndcg
+                };
+                let (_, q0) = sigmoid_pair_f64(LAMBDARANK_SIGMA * base_raw_ds);
+                sum_lambdas += 2.0 * (LAMBDARANK_SIGMA * q0 * d_ndcg_eff);
+                pairs.push((h, l, d_ndcg_eff));
+            }
+        }
+        let norm_factor = if sum_lambdas > 0.0 {
+            (sum_lambdas.ln_1p() / sum_lambdas) / core::f64::consts::LN_2
+        } else {
+            1.0 / core::f64::consts::LN_2
+        };
         let potential = |s: &[f64]| -> f64 {
             let mut total = 0.0_f64;
-            for ra in 0..m.min(k as usize) {
-                let ya = targets[ra] as u32;
-                for (rb, &yb_f) in targets.iter().enumerate().skip(ra + 1) {
-                    let yb = yb_f as u32;
-                    if ya == yb {
-                        continue;
-                    }
-                    let (h, l, yh, yl) = if ya > yb {
-                        (ra, rb, ya, yb)
-                    } else {
-                        (rb, ra, yb, ya)
-                    };
-                    let d_ndcg = (lambdarank_gain_f64(yh) - lambdarank_gain_f64(yl))
-                        * (lambdarank_discount_f64(ra) - lambdarank_discount_f64(rb)).abs()
-                        * inv_idcg;
-                    let ds = LAMBDARANK_SIGMA * (s[h] - s[l]);
-                    let pair_loss = if ds >= 0.0 {
-                        (-ds).exp().ln_1p()
-                    } else {
-                        -ds + ds.exp().ln_1p()
-                    };
-                    total += d_ndcg * pair_loss;
-                }
+            for &(h, l, d_ndcg_eff) in &pairs {
+                let ds = LAMBDARANK_SIGMA * (s[h] - s[l]);
+                let pair_loss = if ds >= 0.0 {
+                    (-ds).exp().ln_1p()
+                } else {
+                    -ds + ds.exp().ln_1p()
+                };
+                total += norm_factor * d_ndcg_eff * pair_loss;
             }
             total
         };
@@ -7804,9 +7865,9 @@ mod tests {
                 gh_k[i].grad
             );
             assert!(
-                (0.5 * f64::from(gh_k[i].hess) - fd_h).abs() < 1e-5,
-                "truncated hess FD mismatch i={i}: 0.5*hess={}, fd={fd_h}",
-                0.5 * f64::from(gh_k[i].hess)
+                (f64::from(gh_k[i].hess) - fd_h).abs() < 1e-5,
+                "truncated hess FD mismatch i={i}: hess={}, fd={fd_h}",
+                gh_k[i].hess
             );
         }
     }

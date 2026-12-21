@@ -1149,7 +1149,9 @@ fn evaluate_gbdt_suite(
         ),
         (
             "lambdarank",
-            BoostingConfig::lambdarank(10).with_n_estimators(n_est),
+            // Match LightGBM's default `lambdarank_truncation_level = 30` and XGBoost's
+            // full-group training horizon while continuing to evaluate held-out `NdcgAtK(10)`.
+            BoostingConfig::lambdarank(30).with_n_estimators(n_est),
             &split.y_rank_train,
             Some(&split.rank_groups_train),
         ),
