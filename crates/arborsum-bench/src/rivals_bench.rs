@@ -52,6 +52,12 @@ pub const RIVALS_CART_EXACT_TOL: f64 = 1e-10;
 /// Strict parity tolerance for `f64` TreeSHAP vs upstream `shap` C++ / LightGBM `pred_contrib`.
 pub const RIVALS_SHAP_F64_TOL: f64 = 1e-10;
 
+/// Parity tolerance for interventional TreeSHAP against upstream `shap`'s C++ `tree_shap_indep`
+/// kernel, which computes per-`(tree, background)` contributions in `f32` (`~1e-7` rounding)
+/// before accumulating into `f64`. ArborSum itself stays exact `f64` and is separately gated
+/// against `<= RIVALS_LGB_INTEROP_TOL` (`1e-12`) Shapley efficiency error.
+pub const RIVALS_SHAP_INTERVENTIONAL_F32_TOL: f64 = 1e-5;
+
 /// Strict parity tolerance for `f32` XGBoost `pred_contribs` / `pred_interactions`.
 pub const RIVALS_SHAP_XGB_F32_TOL: f64 = 1e-4;
 
@@ -1938,18 +1944,30 @@ fn evaluate_shap_suite(
     })?;
     let shap_lgb_int = read_f64_bin(&rival.shap_lgb_int_path, main_len)?;
     let diff_lgb_int = max_abs_diff_f64(&out_lgb_int, &shap_lgb_int);
+    let mut pred_lgb_eval = vec![0.0_f64; n_eval];
+    lgb_ens.predict_block_into(eval_block, true, &mut pred_lgb_eval, pool_1t)?;
+    let stride = n_cols + 1;
+    let mut arbor_int_eff_err = 0.0_f64;
+    for r in 0..n_eval {
+        let row_sum: f64 = out_lgb_int[r * stride..(r + 1) * stride].iter().sum();
+        let err = (row_sum - pred_lgb_eval[r]).abs();
+        if err > arbor_int_eff_err {
+            arbor_int_eff_err = err;
+        }
+    }
     entries.push(RivalsShapEntry {
         model_source: "lightgbm".to_string(),
         mode: "interventional".to_string(),
         rival_engine: "shap-cpp".to_string(),
         max_abs_diff: diff_lgb_int,
-        tolerance: RIVALS_SHAP_F64_TOL,
-        parity_pass: diff_lgb_int <= RIVALS_SHAP_F64_TOL,
+        tolerance: RIVALS_SHAP_INTERVENTIONAL_F32_TOL,
+        parity_pass: diff_lgb_int <= RIVALS_SHAP_INTERVENTIONAL_F32_TOL
+            && arbor_int_eff_err <= RIVALS_LGB_INTEROP_TOL,
         arborsum_1t_ms: lgb_int_1t,
         arborsum_nt_ms: lgb_int_nt,
         rival_1t_ms: rival.shap_lgb_int_1t_ms,
         rival_nt_ms: None,
-        note: format!("bg={n_bg} rows"),
+        note: format!("bg={n_bg}, arbor_eff={arbor_int_eff_err:.2e}; shap C++ indep uses f32"),
     });
 
     // Pairwise Interactions on LightGBM model
