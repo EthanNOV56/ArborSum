@@ -24,7 +24,9 @@ use crate::binning::canonicalize_f64;
 use crate::error::{ArborError, Result};
 use crate::io::json::{JsonNumber, JsonValue, parse_json, write_json_f32, write_json_str};
 use crate::kernels::sigmoid_f64;
-use crate::tree::{FlatTree, LEAF_NODE_INDEX, PostTransform, TreeEnsemble, TreeNode};
+use crate::tree::{
+    EnsembleTrees, FlatTree, LEAF_NODE_INDEX, PostTransform, TreeEnsemble, TreeNode,
+};
 
 const CTX_IMPORT: &str = "TreeEnsemble::from_xgboost_json";
 const CTX_EXPORT: &str = "TreeEnsemble::to_xgboost_json";
@@ -1373,9 +1375,23 @@ impl TreeEnsemble {
     ///
     /// Applies inverse `MarginToProb` to [`TreeEnsemble::base_scores`], converts `<=` numerical
     /// thresholds to provably exact `f32::next_up()` strict `<` thresholds, applies lossless
-    /// child-swap categorical conversions, and writes standard `v3.5.0` schema fields
+    /// child-swap categorical conversions, materializes scalar (`leaf_vector_dim == 1`)
+    /// [`crate::tree::ObliviousTree`] ensembles losslessly via
+    /// [`crate::tree::ObliviousTree::to_flat_tree`], and writes standard `v3.5.0` schema fields
     /// (`version`, `parents[0] = 2147483647`, `iteration_indptr`, `tree_info`, `feature_types`).
+    ///
+    /// Fails closed with [`ArborError::InvalidData`] for vector-leaf ensembles
+    /// (`leaf_vector_dim > 1`).
     pub fn to_xgboost_json(&self) -> Result<String> {
+        if self.leaf_vector_dim() != 1 {
+            return Err(ArborError::InvalidData {
+                context: CTX_EXPORT,
+                reason: format!(
+                    "vector-leaf ensemble (leaf_vector_dim={}) is not supported for XGBoost JSON export",
+                    self.leaf_vector_dim()
+                ),
+            });
+        }
         let num_outputs = self.num_outputs();
         let (num_class_str, obj_json) = match (num_outputs, self.post_transform()) {
             (1, PostTransform::Identity) => (
@@ -1468,15 +1484,29 @@ impl TreeEnsemble {
         }
         base_score_param.push(']');
 
-        let trees = self.require_flat_scalar_trees(CTX_EXPORT)?;
         // Identify categorical features for `learner.feature_types`.
         let n_features = self.n_features();
         let mut is_cat_feature = vec![false; n_features];
-        for tree in trees {
-            if tree.has_categorical_splits() {
-                for node in tree.nodes() {
-                    if !node.is_leaf() && node.is_categorical() {
-                        is_cat_feature[node.feature as usize] = true;
+        match self.tree_storage() {
+            EnsembleTrees::Flat(trees) => {
+                for tree in trees {
+                    if tree.has_categorical_splits() {
+                        for node in tree.nodes() {
+                            if !node.is_leaf() && node.is_categorical() {
+                                is_cat_feature[node.feature as usize] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            EnsembleTrees::Oblivious(trees) => {
+                for tree in trees {
+                    if tree.has_categorical_splits() {
+                        for split in tree.splits() {
+                            if split.is_categorical() {
+                                is_cat_feature[split.feature as usize] = true;
+                            }
+                        }
                     }
                 }
             }
@@ -1509,11 +1539,24 @@ impl TreeEnsemble {
         out.push_str(",\"tree_info\":");
         write_i32_json_array(&mut out, &tree_info);
         out.push_str(",\"trees\":[");
-        for (t_idx, tree) in trees.iter().enumerate() {
-            if t_idx > 0 {
-                out.push(',');
+        match self.tree_storage() {
+            EnsembleTrees::Flat(trees) => {
+                for (t_idx, tree) in trees.iter().enumerate() {
+                    if t_idx > 0 {
+                        out.push(',');
+                    }
+                    write_xgb_tree_json(&mut out, t_idx, tree)?;
+                }
             }
-            write_xgb_tree_json(&mut out, t_idx, tree)?;
+            EnsembleTrees::Oblivious(trees) => {
+                for (t_idx, otree) in trees.iter().enumerate() {
+                    if t_idx > 0 {
+                        out.push(',');
+                    }
+                    let flat = otree.to_flat_tree()?;
+                    write_xgb_tree_json(&mut out, t_idx, &flat)?;
+                }
+            }
         }
         out.push_str("]},\"name\":\"gbtree\"},\"learner_model_param\":{\"base_score\":");
         write_json_str(&mut out, &base_score_param);

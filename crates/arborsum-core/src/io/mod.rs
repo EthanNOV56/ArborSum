@@ -3,10 +3,11 @@
 //! All modules in `arborsum_core::io` are 100% safe Rust (`#![deny(unsafe_code)]`, zero
 //! `unsafe` blocks) with zero external dependencies:
 //!
-//! - [`binary`]: Compact versioned little-endian `.arbor` v1 binary format with IEEE CRC-32
-//!   integrity trailers, anti-OOM pre-allocation checks, and Section 3 GBDT framing hooks.
+//! - [`binary`]: Compact versioned little-endian `.arbor` v3 binary format (with `0`-ULP
+//!   backward-compatible `v1` decode), IEEE CRC-32 integrity trailers, anti-OOM pre-allocation
+//!   checks, and Section 3 GBDT framing hooks.
 //! - [`json`]: Strict pure-Rust RFC-8259 JSON parser/writer (`MAX_JSON_DEPTH = 64`) and native
-//!   `"arborsum.tree_ensemble.v1"` `0`-ULP codec.
+//!   `"arborsum.tree_ensemble.v3"` `0`-ULP codec (with `v1`/`v2` backward-compatible decode).
 //! - [`lightgbm`]: Exact bidirectional LightGBM `v4.7.0.99` text model (`.txt`) codec.
 //! - [`xgboost`]: Exact bidirectional XGBoost `v3.5.0` JSON model (`.json`) codec.
 
@@ -19,8 +20,9 @@ pub mod xgboost;
 
 pub use binary::{
     ARBOR_FORMAT_VERSION, ARBOR_HEADER_SIZE, ARBOR_MAGIC, ARBOR_TRAILER_SIZE, BinaryReader,
-    BinaryWriter, GBDT_SECTION_MAGIC, SECTION_FLAG_GBDT_META, crc32_ieee,
-    decode_arbor_with_gbdt_section, encode_arbor_with_gbdt_section,
+    BinaryWriter, GBDT_SECTION_MAGIC, SECTION_FLAG_GBDT_META, SECTION_FLAG_OBLIVIOUS,
+    SECTION_FLAG_VECTOR_LEAF, crc32_ieee, decode_arbor_with_gbdt_section,
+    encode_arbor_with_gbdt_section,
 };
 pub use json::{
     JsonNumber, JsonValue, MAX_JSON_DEPTH, TREE_ENSEMBLE_JSON_FORMAT, TREE_ENSEMBLE_JSON_VERSION,
@@ -497,7 +499,7 @@ mod tests {
         assert!(err.to_string().contains("magic"), "got: {err}");
 
         // 5. Unsupported version, unknown section_flags, non-zero reserved_hdr (with valid CRC).
-        for (offset, val) in [(4usize, 2u8), (6, 0x02), (7, 0x80), (17, 1), (16, 9)] {
+        for (offset, val) in [(4usize, 2u8), (6, 0x08), (7, 0x80), (17, 1), (16, 9)] {
             let mut body = bytes[..bytes.len() - 4].to_vec();
             body[offset] = val;
             assert!(matches!(
@@ -522,22 +524,25 @@ mod tests {
             seal(w.into_vec())
         };
 
-        // 6a. num_trees = u32::MAX on tiny 44-byte stream.
-        let bomb_trees = make_hdr(4, 1, u32::MAX, 8, &0.0_f64.to_le_bytes());
+        // 6a. num_trees = u32::MAX on tiny 48-byte stream.
+        let mut tiny_sec2 = BinaryWriter::new();
+        tiny_sec2.write_u32(1); // leaf_vector_dim
+        tiny_sec2.write_f64(0.0); // base_score
+        let bomb_trees = make_hdr(4, 1, u32::MAX, tiny_sec2.len() as u64, tiny_sec2.as_slice());
         assert!(matches!(
             TreeEnsemble::from_arbor_bytes(&bomb_trees),
             Err(ArborError::InvalidData { .. })
         ));
 
-        // 6b. num_outputs = u32::MAX on tiny 36-byte stream.
-        let bomb_outputs = make_hdr(4, u32::MAX, 0, 0, &[]);
+        // 6b. num_outputs = u32::MAX on tiny 40-byte stream.
+        let bomb_outputs = make_hdr(4, u32::MAX, 0, 4, &1u32.to_le_bytes());
         assert!(matches!(
             TreeEnsemble::from_arbor_bytes(&bomb_outputs),
             Err(ArborError::InvalidData { .. })
         ));
 
         // 6c. ensemble_payload_len = u64::MAX.
-        let bomb_len = make_hdr(4, 1, 0, u64::MAX, &0.0_f64.to_le_bytes());
+        let bomb_len = make_hdr(4, 1, 0, u64::MAX, tiny_sec2.as_slice());
         assert!(matches!(
             TreeEnsemble::from_arbor_bytes(&bomb_len),
             Err(ArborError::InvalidData { .. })
@@ -545,12 +550,13 @@ mod tests {
 
         // 6d. Single tree declaring num_nodes = u32::MAX (odd!) on tiny buffer.
         let mut tree_hdr_bomb = BinaryWriter::new();
+        tree_hdr_bomb.write_u32(1); // leaf_vector_dim
         tree_hdr_bomb.write_f64(0.0); // base_score
         tree_hdr_bomb.write_u32(u32::MAX); // num_nodes
         tree_hdr_bomb.write_u8(0);
         tree_hdr_bomb.write_bytes(&[0, 0, 0]);
         tree_hdr_bomb.write_u32(0); // cat_words
-        tree_hdr_bomb.write_bytes(&[0u8; 32]); // satisfies MIN_TREE_RECORD_BYTES
+        tree_hdr_bomb.write_bytes(&[0u8; 32]); // satisfies minimum flat tree bytes
         let bomb_nodes = make_hdr(
             4,
             1,
@@ -565,6 +571,7 @@ mod tests {
 
         // 6e. Single tree declaring cat_bitset_words_len = u32::MAX on tiny buffer.
         let mut cat_bomb = BinaryWriter::new();
+        cat_bomb.write_u32(1); // leaf_vector_dim
         cat_bomb.write_f64(0.0);
         cat_bomb.write_u32(1); // num_nodes
         cat_bomb.write_u8(0);
@@ -755,12 +762,12 @@ mod tests {
         assert_ensembles_bit_exact(&ens, &decoded);
 
         // Reject invalid native JSON schema variants.
-        let bad_format = json.replace(TREE_ENSEMBLE_JSON_FORMAT, "other.format.v1");
+        let bad_format = json.replace(TREE_ENSEMBLE_JSON_FORMAT, "other.format.v3");
         assert!(matches!(
             TreeEnsemble::from_json_str(&bad_format),
             Err(ArborError::InvalidData { .. })
         ));
-        let bad_ver = json.replace("\"version\":1", "\"version\":2");
+        let bad_ver = json.replace("\"version\":3", "\"version\":2");
         assert!(matches!(
             TreeEnsemble::from_json_str(&bad_ver),
             Err(ArborError::InvalidData { .. })

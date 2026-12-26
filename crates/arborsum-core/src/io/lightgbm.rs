@@ -22,7 +22,9 @@ use core::fmt::Write as _;
 
 use crate::binning::canonicalize_f64;
 use crate::error::{ArborError, Result};
-use crate::tree::{FlatTree, LEAF_NODE_INDEX, PostTransform, TreeEnsemble, TreeNode, TreeNodeStat};
+use crate::tree::{
+    EnsembleTrees, FlatTree, LEAF_NODE_INDEX, PostTransform, TreeEnsemble, TreeNode, TreeNodeStat,
+};
 
 const CTX_IMPORT: &str = "TreeEnsemble::from_lightgbm_text";
 const CTX_EXPORT: &str = "TreeEnsemble::to_lightgbm_text";
@@ -1554,8 +1556,22 @@ impl TreeEnsemble {
     ///
     /// Bakes [`TreeEnsemble::base_scores`] into iteration 0 leaves (or synthesizes `num_outputs`
     /// 1-leaf bias stumps when empty), formats exact byte-accurate `tree_sizes`, emits all
-    /// mandatory LightGBM C++ header keys, and transforms categorical/strict-`<` splits cleanly.
+    /// mandatory LightGBM C++ header keys, materializes scalar (`leaf_vector_dim == 1`)
+    /// [`crate::tree::ObliviousTree`] ensembles losslessly via [`crate::tree::ObliviousTree::to_flat_tree`],
+    /// and transforms categorical/strict-`<` splits cleanly.
+    ///
+    /// Fails closed with [`ArborError::InvalidData`] for vector-leaf ensembles
+    /// (`leaf_vector_dim > 1`), since LightGBM `.txt` does not support multi-output vector leaves.
     pub fn to_lightgbm_text(&self) -> Result<String> {
+        if self.leaf_vector_dim() != 1 {
+            return Err(ArborError::InvalidData {
+                context: CTX_EXPORT,
+                reason: format!(
+                    "vector-leaf ensemble (leaf_vector_dim={}) is not supported for LightGBM text export",
+                    self.leaf_vector_dim()
+                ),
+            });
+        }
         let num_outputs = self.num_outputs();
         let (num_class, objective) = match (num_outputs, self.post_transform()) {
             (1, PostTransform::Identity) => (1usize, "regression".to_string()),
@@ -1585,7 +1601,6 @@ impl TreeEnsemble {
             });
         }
 
-        let trees = self.require_flat_scalar_trees(CTX_EXPORT)?;
         let mut tree_blocks: Vec<String> = Vec::new();
         if self.num_trees() == 0 {
             for (k, &base) in self.base_scores().iter().enumerate() {
@@ -1593,13 +1608,28 @@ impl TreeEnsemble {
             }
         } else {
             tree_blocks.reserve(self.num_trees());
-            for (t_idx, tree) in trees.iter().enumerate() {
-                let bias = if t_idx < num_outputs {
-                    self.base_scores()[t_idx]
-                } else {
-                    0.0
-                };
-                tree_blocks.push(format_lgb_tree_block(t_idx, tree, bias)?);
+            match self.tree_storage() {
+                EnsembleTrees::Flat(trees) => {
+                    for (t_idx, tree) in trees.iter().enumerate() {
+                        let bias = if t_idx < num_outputs {
+                            self.base_scores()[t_idx]
+                        } else {
+                            0.0
+                        };
+                        tree_blocks.push(format_lgb_tree_block(t_idx, tree, bias)?);
+                    }
+                }
+                EnsembleTrees::Oblivious(trees) => {
+                    for (t_idx, otree) in trees.iter().enumerate() {
+                        let bias = if t_idx < num_outputs {
+                            self.base_scores()[t_idx]
+                        } else {
+                            0.0
+                        };
+                        let flat = otree.to_flat_tree()?;
+                        tree_blocks.push(format_lgb_tree_block(t_idx, &flat, bias)?);
+                    }
+                }
             }
         }
 
