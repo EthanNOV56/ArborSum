@@ -5,8 +5,9 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use arborsum_core::{
-    ArborError, ColMajorView, FloatElement, ParallelismConfig, PerThreadScratch, Result,
-    RowBlockView, RowMajorView, ThreadPool, TreeEnsemble,
+    ArborError, ColMajorView, EnsembleTrees, FloatElement, MAX_OBLIVIOUS_DEPTH, ObliviousTree,
+    ParallelismConfig, PerThreadScratch, Result, RowBlockView, RowMajorView, ThreadPool,
+    TreeEnsemble, validate_row_block_no_inf,
 };
 
 use crate::config::{
@@ -14,24 +15,27 @@ use crate::config::{
     validate_parallelism,
 };
 use crate::interventional::{
-    INT_STACK_MAX_DEPTH, INT_STACK_MAX_FEATS, IntScratchRef, IntStackFrame, InterventionalScratch,
-    eval_tree_interventional,
+    INT_STACK_MAX_DEPTH, INT_STACK_MAX_FEATS, INT_VEC_STACK_MAX_DIM, IntScratchRef, IntStackFrame,
+    InterventionalScratch, eval_tree_interventional, eval_tree_interventional_vec,
 };
 use crate::linear::{
     DynamicGlRule, InteractionScratch, LINEAR_STACK_MAX_DEPTH, LINEAR_STACK_MAX_FEATS,
-    LINEAR_STACK_MAX_NQ, LinearScratch, LinearScratchRef, LinearStackFrame,
-    compute_dynamic_gl_rule, eval_row_interactions, eval_tree_linear_ref,
-    quadrature_order_for_depth,
+    LINEAR_STACK_MAX_NQ, LINEAR_VEC_STACK_MAX_DEPTH, LINEAR_VEC_STACK_MAX_DIM,
+    LINEAR_VEC_STACK_MAX_FEATS, LINEAR_VEC_STACK_MAX_NQ, LinearScratch, LinearScratchRef,
+    LinearStackFrame, compute_dynamic_gl_rule, eval_row_interactions, eval_tree_linear_ref,
+    eval_tree_linear_vec_ref, quadrature_order_for_depth,
 };
 use crate::path_dependent::{
     PD_STACK_MAX_DEPTH, PathDependentScratch, PdScratchRef, PdStackEntry,
-    eval_tree_path_dependent_ref,
+    eval_tree_path_dependent_ref, eval_tree_path_dependent_vec_ref,
 };
 use crate::routing::{
     BetaWeightTable, ColMajorContigSource, ColMajorStridedSource, CompiledShapTree, CsrSource,
-    MatrixRows, RowHandle, RowMajorSource, compile_tree_for_interventional,
-    compile_tree_from_leaf_counts, compile_tree_from_stats, route_row_to_leaf,
-    validate_block_no_inf, validate_single_row_no_inf,
+    MatrixRows, RowHandle, RowMajorSource, compile_oblivious_for_interventional,
+    compile_oblivious_from_leaf_counts, compile_oblivious_from_stats,
+    compile_tree_for_interventional, compile_tree_from_leaf_counts, compile_tree_from_stats,
+    route_row_to_leaf, route_row_to_oblivious_leaf, validate_block_no_inf,
+    validate_single_row_no_inf,
 };
 
 /// Stack-allocated dynamic tile slot capacity (zero heap allocations for any batch size).
@@ -91,6 +95,7 @@ pub struct ShapWorkspace {
     max_depth: usize,
     max_nq: usize,
     max_tree_features: usize,
+    max_leaf_dim: usize,
     supports_linear: bool,
     supports_path_dependent: bool,
     supports_interventional: bool,
@@ -109,9 +114,16 @@ impl ShapWorkspace {
         max_depth: usize,
         max_nq: usize,
         max_tree_features: usize,
+        max_leaf_dim: usize,
     ) -> Result<Self> {
+        let leaf_dim = max_leaf_dim.max(1);
         let scratch = PerThreadScratch::try_new_with(max_threads, |_| ShapWorkerScratch {
-            linear: Some(LinearScratch::new(max_depth, max_nq, max_tree_features)),
+            linear: Some(LinearScratch::new(
+                max_depth,
+                max_nq,
+                max_tree_features,
+                leaf_dim,
+            )),
             path_dependent: None,
             interventional: None,
         })?;
@@ -120,6 +132,7 @@ impl ShapWorkspace {
             max_depth,
             max_nq: max_nq.max(1),
             max_tree_features,
+            max_leaf_dim: leaf_dim,
             supports_linear: true,
             supports_path_dependent: false,
             supports_interventional: false,
@@ -138,6 +151,7 @@ impl ShapWorkspace {
             max_depth,
             max_nq: 1,
             max_tree_features: 0,
+            max_leaf_dim: 1,
             supports_linear: false,
             supports_path_dependent: true,
             supports_interventional: false,
@@ -149,17 +163,24 @@ impl ShapWorkspace {
         max_threads: usize,
         max_depth: usize,
         max_tree_features: usize,
+        max_leaf_dim: usize,
     ) -> Result<Self> {
+        let leaf_dim = max_leaf_dim.max(1);
         let scratch = PerThreadScratch::try_new_with(max_threads, |_| ShapWorkerScratch {
             linear: None,
             path_dependent: None,
-            interventional: Some(InterventionalScratch::new(max_depth, max_tree_features)),
+            interventional: Some(InterventionalScratch::new(
+                max_depth,
+                max_tree_features,
+                leaf_dim,
+            )),
         })?;
         Ok(Self {
             max_threads,
             max_depth,
             max_nq: 1,
             max_tree_features,
+            max_leaf_dim: leaf_dim,
             supports_linear: false,
             supports_path_dependent: false,
             supports_interventional: true,
@@ -250,7 +271,13 @@ where
 fn build_active_feats_per_output(trees: &[CompiledShapTree], num_outputs: usize) -> Vec<Vec<u32>> {
     let mut per_out = vec![Vec::<u32>::new(); num_outputs];
     for (t_idx, tree) in trees.iter().enumerate() {
-        per_out[t_idx % num_outputs].extend_from_slice(&tree.local_to_global);
+        if tree.leaf_dim == 1 {
+            per_out[t_idx % num_outputs].extend_from_slice(&tree.local_to_global);
+        } else {
+            for feats in &mut per_out {
+                feats.extend_from_slice(&tree.local_to_global);
+            }
+        }
     }
     for feats in &mut per_out {
         feats.sort_unstable();
@@ -302,6 +329,7 @@ fn attach_row_context(err: ArborError, row: usize, context: &'static str) -> Arb
 pub struct TreeShapExplainer {
     n_features: usize,
     num_outputs: usize,
+    leaf_vector_dim: usize,
     max_depth: usize,
     max_nq: usize,
     max_tree_features: usize,
@@ -317,41 +345,36 @@ pub struct TreeShapExplainer {
     dynamic_rule: Option<DynamicGlRule>,
 }
 
-/// Rejects oblivious or vector-leaf ensembles until C1d lands full multi-output/oblivious TreeSHAP.
-fn require_flat_scalar_trees<'a>(
-    ensemble: &'a TreeEnsemble,
-    context: &'static str,
-) -> Result<&'a [arborsum_core::FlatTree]> {
-    if ensemble.leaf_vector_dim() != 1 {
-        return Err(ArborError::InvalidData {
-            context,
-            reason: format!(
-                "vector-leaf ensemble (leaf_vector_dim={}) is not yet supported in {context}",
-                ensemble.leaf_vector_dim()
-            ),
-        });
-    }
-    ensemble
-        .flat_trees()
-        .ok_or_else(|| ArborError::InvalidData {
-            context,
-            reason: format!("oblivious tree ensemble is not yet supported in {context}"),
-        })
-}
-
 impl TreeShapExplainer {
-    /// Compiles a [`TreeShapExplainer`] from any [`TreeEnsemble`] carrying `TreeNodeStat` metadata.
+    /// Compiles a [`TreeShapExplainer`] from any [`TreeEnsemble`] (`FlatTree` or `ObliviousTree`,
+    /// scalar `V == 1` or multi-output vector-leaf `V == K >= 2`) carrying cover metadata
+    /// (`TreeNodeStat` or `ObliviousLeafStat`).
     ///
-    /// Returns [`ArborError::InvalidData`] if any tree in `ensemble` has `stats() == None` (such
+    /// Returns [`ArborError::InvalidData`] if any tree in `ensemble` lacks cover metadata (such
     /// as an imported XGBoost `.json` model), guiding callers to [`Self::from_background_cover`]
     /// or [`InterventionalTreeShapExplainer::new`].
     pub fn new(ensemble: &TreeEnsemble, config: TreeShapConfig) -> Result<Self> {
         config.validate()?;
-        let raw_trees = require_flat_scalar_trees(ensemble, "TreeShapExplainer::new")?;
-        let mut trees = Vec::with_capacity(raw_trees.len());
-        for (t_idx, tree) in raw_trees.iter().enumerate() {
-            trees.push(compile_tree_from_stats(tree, t_idx, config.cover_source)?);
-        }
+        let trees = match ensemble.tree_storage() {
+            EnsembleTrees::Flat(raw_trees) => {
+                let mut compiled = Vec::with_capacity(raw_trees.len());
+                for (t_idx, tree) in raw_trees.iter().enumerate() {
+                    compiled.push(compile_tree_from_stats(tree, t_idx, config.cover_source)?);
+                }
+                compiled
+            }
+            EnsembleTrees::Oblivious(raw_trees) => {
+                let mut compiled = Vec::with_capacity(raw_trees.len());
+                for (t_idx, tree) in raw_trees.iter().enumerate() {
+                    compiled.push(compile_oblivious_from_stats(
+                        tree,
+                        t_idx,
+                        config.cover_source,
+                    )?);
+                }
+                compiled
+            }
+        };
         Ok(Self::from_compiled_trees(ensemble, trees, config))
     }
 
@@ -362,9 +385,10 @@ impl TreeShapExplainer {
         Self::new(ensemble, TreeShapConfig::default())
     }
 
-    /// Calibrates exact empirical node covers by routing `background` through `ensemble` once,
-    /// unlocking `O(T * L * ceil(D / 2))` Gauss-Legendre Linear and Path-Dependent TreeSHAP on
-    /// `stats == None` models such as imported XGBoost `.json` ensembles.
+    /// Calibrates exact empirical node covers by routing `background` through `ensemble` once
+    /// (`O(M * D)` per oblivious tree), unlocking `O(T * L * ceil(D / 2))` Gauss-Legendre Linear
+    /// and Path-Dependent TreeSHAP on `stats == None` / `leaf_stats == None` models (both
+    /// [`FlatTree`](arborsum_core::FlatTree) and [`ObliviousTree`], scalar and vector-leaf).
     pub fn from_background_cover(
         ensemble: &TreeEnsemble,
         background: RowBlockView<'_>,
@@ -382,53 +406,97 @@ impl TreeShapExplainer {
         }
         validate_block_no_inf(background, pool, CTX)?;
 
-        let raw_trees = require_flat_scalar_trees(ensemble, CTX)?;
-        let n_trees = raw_trees.len();
-        let mut compiled = Vec::with_capacity(n_trees);
+        let mut compiled = Vec::with_capacity(ensemble.num_trees());
 
-        match background {
-            RowBlockView::RowMajorF32(v) => {
-                let src = RowMajorSource {
-                    data: v.data(),
-                    n_rows: v.n_rows(),
-                    n_cols: v.n_cols(),
-                };
-                count_and_compile_trees(raw_trees, &src, pool, CTX, &mut compiled)?;
-            }
-            RowBlockView::RowMajorF64(v) => {
-                let src = RowMajorSource {
-                    data: v.data(),
-                    n_rows: v.n_rows(),
-                    n_cols: v.n_cols(),
-                };
-                count_and_compile_trees(raw_trees, &src, pool, CTX, &mut compiled)?;
-            }
-            RowBlockView::ColMajorF32(v) => {
-                count_and_compile_col_major(raw_trees, v, pool, CTX, &mut compiled)?;
-            }
-            RowBlockView::ColMajorF64(v) => {
-                count_and_compile_col_major(raw_trees, v, pool, CTX, &mut compiled)?;
-            }
-            RowBlockView::CsrF32(v) => {
-                let src = CsrSource {
-                    n_rows: v.n_rows(),
-                    base: v.base_offset(),
-                    indptr: v.indptr(),
-                    indices: v.indices(),
-                    values: v.values(),
-                };
-                count_and_compile_trees(raw_trees, &src, pool, CTX, &mut compiled)?;
-            }
-            RowBlockView::CsrF64(v) => {
-                let src = CsrSource {
-                    n_rows: v.n_rows(),
-                    base: v.base_offset(),
-                    indptr: v.indptr(),
-                    indices: v.indices(),
-                    values: v.values(),
-                };
-                count_and_compile_trees(raw_trees, &src, pool, CTX, &mut compiled)?;
-            }
+        match ensemble.tree_storage() {
+            EnsembleTrees::Flat(raw_trees) => match background {
+                RowBlockView::RowMajorF32(v) => {
+                    let src = RowMajorSource {
+                        data: v.data(),
+                        n_rows: v.n_rows(),
+                        n_cols: v.n_cols(),
+                    };
+                    count_and_compile_trees(raw_trees, &src, pool, CTX, &mut compiled)?;
+                }
+                RowBlockView::RowMajorF64(v) => {
+                    let src = RowMajorSource {
+                        data: v.data(),
+                        n_rows: v.n_rows(),
+                        n_cols: v.n_cols(),
+                    };
+                    count_and_compile_trees(raw_trees, &src, pool, CTX, &mut compiled)?;
+                }
+                RowBlockView::ColMajorF32(v) => {
+                    count_and_compile_col_major(raw_trees, v, pool, CTX, &mut compiled)?;
+                }
+                RowBlockView::ColMajorF64(v) => {
+                    count_and_compile_col_major(raw_trees, v, pool, CTX, &mut compiled)?;
+                }
+                RowBlockView::CsrF32(v) => {
+                    let src = CsrSource {
+                        n_rows: v.n_rows(),
+                        base: v.base_offset(),
+                        indptr: v.indptr(),
+                        indices: v.indices(),
+                        values: v.values(),
+                    };
+                    count_and_compile_trees(raw_trees, &src, pool, CTX, &mut compiled)?;
+                }
+                RowBlockView::CsrF64(v) => {
+                    let src = CsrSource {
+                        n_rows: v.n_rows(),
+                        base: v.base_offset(),
+                        indptr: v.indptr(),
+                        indices: v.indices(),
+                        values: v.values(),
+                    };
+                    count_and_compile_trees(raw_trees, &src, pool, CTX, &mut compiled)?;
+                }
+            },
+            EnsembleTrees::Oblivious(raw_trees) => match background {
+                RowBlockView::RowMajorF32(v) => {
+                    let src = RowMajorSource {
+                        data: v.data(),
+                        n_rows: v.n_rows(),
+                        n_cols: v.n_cols(),
+                    };
+                    count_and_compile_oblivious_trees(raw_trees, &src, pool, CTX, &mut compiled)?;
+                }
+                RowBlockView::RowMajorF64(v) => {
+                    let src = RowMajorSource {
+                        data: v.data(),
+                        n_rows: v.n_rows(),
+                        n_cols: v.n_cols(),
+                    };
+                    count_and_compile_oblivious_trees(raw_trees, &src, pool, CTX, &mut compiled)?;
+                }
+                RowBlockView::ColMajorF32(v) => {
+                    count_and_compile_oblivious_col_major(raw_trees, v, pool, CTX, &mut compiled)?;
+                }
+                RowBlockView::ColMajorF64(v) => {
+                    count_and_compile_oblivious_col_major(raw_trees, v, pool, CTX, &mut compiled)?;
+                }
+                RowBlockView::CsrF32(v) => {
+                    let src = CsrSource {
+                        n_rows: v.n_rows(),
+                        base: v.base_offset(),
+                        indptr: v.indptr(),
+                        indices: v.indices(),
+                        values: v.values(),
+                    };
+                    count_and_compile_oblivious_trees(raw_trees, &src, pool, CTX, &mut compiled)?;
+                }
+                RowBlockView::CsrF64(v) => {
+                    let src = CsrSource {
+                        n_rows: v.n_rows(),
+                        base: v.base_offset(),
+                        indptr: v.indptr(),
+                        indices: v.indices(),
+                        values: v.values(),
+                    };
+                    count_and_compile_oblivious_trees(raw_trees, &src, pool, CTX, &mut compiled)?;
+                }
+            },
         }
 
         Ok(Self::from_compiled_trees(ensemble, compiled, config))
@@ -440,6 +508,7 @@ impl TreeShapExplainer {
         config: TreeShapConfig,
     ) -> Self {
         let num_outputs = ensemble.num_outputs();
+        let leaf_vector_dim = ensemble.leaf_vector_dim() as usize;
         let mut expected_values = ensemble.base_scores().to_vec();
         let mut max_depth = 0usize;
         let mut max_tree_features = 0usize;
@@ -449,7 +518,13 @@ impl TreeShapExplainer {
         let mut interaction_ops = 0usize;
 
         for (t_idx, tree) in trees.iter().enumerate() {
-            expected_values[t_idx % num_outputs] += tree.expected_value;
+            if tree.leaf_dim == 1 {
+                expected_values[t_idx % num_outputs] += tree.expected_values[0];
+            } else {
+                for (k, &ev) in tree.expected_values.iter().enumerate() {
+                    expected_values[k] += ev;
+                }
+            }
             if tree.max_depth > max_depth {
                 max_depth = tree.max_depth;
             }
@@ -459,11 +534,17 @@ impl TreeShapExplainer {
             if tree.linear_tables.num_internal > max_internal_nodes {
                 max_internal_nodes = tree.linear_tables.num_internal;
             }
-            let n_nodes = tree.nodes.len();
+            let n_nodes = tree.num_nodes();
             let tree_nq = quadrature_order_for_depth(tree.max_depth);
-            let tree_lin = n_nodes.saturating_mul(tree_nq);
+            let tree_lin = n_nodes
+                .saturating_mul(tree_nq)
+                .saturating_mul(tree.leaf_dim);
             linear_ops = linear_ops.saturating_add(tree_lin);
-            pd_ops = pd_ops.saturating_add(n_nodes.saturating_mul(tree.max_depth.max(1)));
+            pd_ops = pd_ops.saturating_add(
+                n_nodes
+                    .saturating_mul(tree.max_depth.max(1))
+                    .saturating_mul(tree.leaf_dim),
+            );
             interaction_ops = interaction_ops
                 .saturating_add(tree_lin.saturating_mul(tree.local_to_global.len().max(1)));
         }
@@ -499,6 +580,7 @@ impl TreeShapExplainer {
         Self {
             n_features: ensemble.n_features(),
             num_outputs,
+            leaf_vector_dim,
             max_depth,
             max_nq,
             max_tree_features,
@@ -576,6 +658,7 @@ impl TreeShapExplainer {
                 self.max_depth,
                 self.max_nq,
                 self.max_tree_features,
+                self.leaf_vector_dim,
             ),
             TreeShapAlgorithm::PathDependent => {
                 ShapWorkspace::new_path_dependent(max_threads, self.max_depth)
@@ -753,6 +836,7 @@ impl TreeShapExplainer {
             self.max_nq,
             self.max_tree_features,
             self.max_internal_nodes,
+            self.leaf_vector_dim,
         );
         eval_row_interactions(
             &self.trees,
@@ -764,6 +848,94 @@ impl TreeShapExplainer {
             &mut scratch,
             out,
         )
+    }
+
+    /// Exact sequential zero-thread-pool conditioned Linear TreeSHAP pairwise interaction values
+    /// for a batch matrix written into `out`
+    /// (`len == view.n_rows() * num_outputs() * (n_features()^2 + 1)`) with zero per-row heap
+    /// allocations and `0`-ULP parity with [`Self::explain_interactions_block_into`].
+    pub fn explain_interactions_block_seq_into(
+        &self,
+        view: RowBlockView<'_>,
+        out: &mut [f64],
+    ) -> Result<()> {
+        const CTX: &str = "TreeShapExplainer::explain_interactions_block_seq_into";
+        if view.n_cols() != self.n_features {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: self.n_features,
+                actual: view.n_cols(),
+            });
+        }
+        let expected_len = ShapInteractionLayout {
+            n_rows: view.n_rows(),
+            n_features: self.n_features,
+            num_outputs: self.num_outputs,
+        }
+        .checked_buffer_len()?;
+        if out.len() != expected_len {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: expected_len,
+                actual: out.len(),
+            });
+        }
+        validate_row_block_no_inf(view, None, CTX)?;
+
+        let mut scratch = InteractionScratch::new(
+            self.num_outputs,
+            self.n_features,
+            self.max_depth,
+            self.max_nq,
+            self.max_tree_features,
+            self.max_internal_nodes,
+            self.leaf_vector_dim,
+        );
+
+        match view {
+            RowBlockView::RowMajorF32(v) => {
+                let src = RowMajorSource {
+                    data: v.data(),
+                    n_rows: v.n_rows(),
+                    n_cols: v.n_cols(),
+                };
+                self.eval_interactions_matrix_seq(&src, out, &mut scratch, CTX)
+            }
+            RowBlockView::RowMajorF64(v) => {
+                let src = RowMajorSource {
+                    data: v.data(),
+                    n_rows: v.n_rows(),
+                    n_cols: v.n_cols(),
+                };
+                self.eval_interactions_matrix_seq(&src, out, &mut scratch, CTX)
+            }
+            RowBlockView::ColMajorF32(v) => {
+                self.eval_interactions_col_major_seq(v, out, &mut scratch, CTX)
+            }
+            RowBlockView::ColMajorF64(v) => {
+                self.eval_interactions_col_major_seq(v, out, &mut scratch, CTX)
+            }
+            RowBlockView::CsrF32(v) => {
+                let src = CsrSource {
+                    n_rows: v.n_rows(),
+                    base: v.base_offset(),
+                    indptr: v.indptr(),
+                    indices: v.indices(),
+                    values: v.values(),
+                };
+                self.eval_interactions_matrix_seq(&src, out, &mut scratch, CTX)
+            }
+            RowBlockView::CsrF64(v) => {
+                let src = CsrSource {
+                    n_rows: v.n_rows(),
+                    base: v.base_offset(),
+                    indptr: v.indptr(),
+                    indices: v.indices(),
+                    values: v.values(),
+                };
+                self.eval_interactions_matrix_seq(&src, out, &mut scratch, CTX)
+            }
+        }
     }
 
     /// Exact conditioned Linear TreeSHAP pairwise interaction values for a batch matrix written
@@ -806,6 +978,7 @@ impl TreeShapExplainer {
                 self.max_nq,
                 self.max_tree_features,
                 self.max_internal_nodes,
+                self.leaf_vector_dim,
             )
         })?;
 
@@ -946,17 +1119,20 @@ impl TreeShapExplainer {
                 if workspace.max_depth < self.max_depth
                     || workspace.max_nq < self.max_nq
                     || workspace.max_tree_features < self.max_tree_features
+                    || workspace.max_leaf_dim < self.leaf_vector_dim
                 {
                     return Err(ArborError::InvalidData {
                         context,
                         reason: format!(
-                            "workspace capacity (max_depth={}, max_nq={}, max_tree_features={}) is smaller than explainer requirements ({}, {}, {})",
+                            "workspace capacity (max_depth={}, max_nq={}, max_tree_features={}, max_leaf_dim={}) is smaller than explainer requirements ({}, {}, {}, {})",
                             workspace.max_depth,
                             workspace.max_nq,
                             workspace.max_tree_features,
+                            workspace.max_leaf_dim,
                             self.max_depth,
                             self.max_nq,
-                            self.max_tree_features
+                            self.max_tree_features,
+                            self.leaf_vector_dim
                         ),
                     });
                 }
@@ -998,48 +1174,107 @@ impl TreeShapExplainer {
             return Ok(());
         }
         let stride = self.n_features + 1;
+        let is_vector = self.leaf_vector_dim > 1;
         match self.resolved_algorithm() {
             TreeShapAlgorithm::Auto | TreeShapAlgorithm::Linear => {
-                if self.max_depth <= LINEAR_STACK_MAX_DEPTH
-                    && self.max_nq <= LINEAR_STACK_MAX_NQ
-                    && self.max_tree_features <= LINEAR_STACK_MAX_FEATS
+                if !is_vector {
+                    if self.max_depth <= LINEAR_STACK_MAX_DEPTH
+                        && self.max_nq <= LINEAR_STACK_MAX_NQ
+                        && self.max_tree_features <= LINEAR_STACK_MAX_FEATS
+                    {
+                        const BUF_LEN: usize = (LINEAR_STACK_MAX_DEPTH + 1) * LINEAR_STACK_MAX_NQ;
+                        let mut p_buf = [0.0_f64; BUF_LEN];
+                        let mut b_buf = [0.0_f64; BUF_LEN];
+                        let mut feat_o = [true; LINEAR_STACK_MAX_FEATS];
+                        let mut stack = [LinearStackFrame::EMPTY; LINEAR_STACK_MAX_DEPTH + 1];
+                        let mut sref = LinearScratchRef {
+                            stride: self.max_nq.max(1),
+                            p_buf: &mut p_buf,
+                            b_buf: &mut b_buf,
+                            b_aux: &mut [],
+                            phi_local: &mut [],
+                            feat_o: &mut feat_o,
+                            stack: &mut stack,
+                        };
+                        for (t_idx, tree) in self.trees.iter().enumerate() {
+                            let k = t_idx % self.num_outputs;
+                            let phi = &mut out_row[k * stride..k * stride + self.n_features];
+                            eval_tree_linear_ref(
+                                tree,
+                                row,
+                                self.dynamic_rule.as_ref(),
+                                &mut sref,
+                                phi,
+                            )?;
+                        }
+                    } else {
+                        let mut scratch = LinearScratch::new(
+                            self.max_depth,
+                            self.max_nq,
+                            self.max_tree_features,
+                            1,
+                        );
+                        let mut sref = scratch.as_ref_mut();
+                        for (t_idx, tree) in self.trees.iter().enumerate() {
+                            let k = t_idx % self.num_outputs;
+                            let phi = &mut out_row[k * stride..k * stride + self.n_features];
+                            eval_tree_linear_ref(
+                                tree,
+                                row,
+                                self.dynamic_rule.as_ref(),
+                                &mut sref,
+                                phi,
+                            )?;
+                        }
+                    }
+                } else if self.max_depth <= LINEAR_VEC_STACK_MAX_DEPTH
+                    && self.max_nq <= LINEAR_VEC_STACK_MAX_NQ
+                    && self.leaf_vector_dim <= LINEAR_VEC_STACK_MAX_DIM
+                    && self.max_tree_features <= LINEAR_VEC_STACK_MAX_FEATS
                 {
-                    const BUF_LEN: usize = (LINEAR_STACK_MAX_DEPTH + 1) * LINEAR_STACK_MAX_NQ;
-                    let mut p_buf = [0.0_f64; BUF_LEN];
-                    let mut b_buf = [0.0_f64; BUF_LEN];
-                    let mut feat_o = [true; LINEAR_STACK_MAX_FEATS];
-                    let mut stack = [LinearStackFrame::EMPTY; LINEAR_STACK_MAX_DEPTH + 1];
+                    const B_AUX_LEN: usize = (LINEAR_VEC_STACK_MAX_DEPTH + 2)
+                        * LINEAR_VEC_STACK_MAX_NQ
+                        * LINEAR_VEC_STACK_MAX_DIM;
+                    const PHI_LOCAL_LEN: usize =
+                        LINEAR_VEC_STACK_MAX_FEATS * LINEAR_VEC_STACK_MAX_DIM;
+                    let mut b_aux = [0.0_f64; B_AUX_LEN];
+                    let mut phi_local = [0.0_f64; PHI_LOCAL_LEN];
+                    let mut feat_o = [true; LINEAR_VEC_STACK_MAX_FEATS];
                     let mut sref = LinearScratchRef {
                         stride: self.max_nq.max(1),
-                        p_buf: &mut p_buf,
-                        b_buf: &mut b_buf,
+                        p_buf: &mut [],
+                        b_buf: &mut [],
+                        b_aux: &mut b_aux,
+                        phi_local: &mut phi_local,
                         feat_o: &mut feat_o,
-                        stack: &mut stack,
+                        stack: &mut [],
                     };
-                    for (t_idx, tree) in self.trees.iter().enumerate() {
-                        let k = t_idx % self.num_outputs;
-                        let phi = &mut out_row[k * stride..k * stride + self.n_features];
-                        eval_tree_linear_ref(
+                    for tree in &self.trees {
+                        eval_tree_linear_vec_ref(
                             tree,
                             row,
                             self.dynamic_rule.as_ref(),
                             &mut sref,
-                            phi,
+                            stride,
+                            out_row,
                         )?;
                     }
                 } else {
-                    let mut scratch =
-                        LinearScratch::new(self.max_depth, self.max_nq, self.max_tree_features);
+                    let mut scratch = LinearScratch::new(
+                        self.max_depth,
+                        self.max_nq,
+                        self.max_tree_features,
+                        self.leaf_vector_dim,
+                    );
                     let mut sref = scratch.as_ref_mut();
-                    for (t_idx, tree) in self.trees.iter().enumerate() {
-                        let k = t_idx % self.num_outputs;
-                        let phi = &mut out_row[k * stride..k * stride + self.n_features];
-                        eval_tree_linear_ref(
+                    for tree in &self.trees {
+                        eval_tree_linear_vec_ref(
                             tree,
                             row,
                             self.dynamic_rule.as_ref(),
                             &mut sref,
-                            phi,
+                            stride,
+                            out_row,
                         )?;
                     }
                 }
@@ -1065,30 +1300,56 @@ impl TreeShapExplainer {
                         q_tmp: &mut q_tmp,
                         stack: &mut stack,
                     };
-                    for (t_idx, tree) in self.trees.iter().enumerate() {
-                        let k = t_idx % self.num_outputs;
-                        let phi = &mut out_row[k * stride..k * stride + self.n_features];
-                        eval_tree_path_dependent_ref(
-                            tree,
-                            row,
-                            &self.beta_weights,
-                            &mut sref,
-                            phi,
-                        )?;
+                    if !is_vector {
+                        for (t_idx, tree) in self.trees.iter().enumerate() {
+                            let k = t_idx % self.num_outputs;
+                            let phi = &mut out_row[k * stride..k * stride + self.n_features];
+                            eval_tree_path_dependent_ref(
+                                tree,
+                                row,
+                                &self.beta_weights,
+                                &mut sref,
+                                phi,
+                            )?;
+                        }
+                    } else {
+                        for tree in &self.trees {
+                            eval_tree_path_dependent_vec_ref(
+                                tree,
+                                row,
+                                &self.beta_weights,
+                                &mut sref,
+                                stride,
+                                out_row,
+                            )?;
+                        }
                     }
                 } else {
                     let mut scratch = PathDependentScratch::new(self.max_depth);
                     let mut sref = scratch.as_ref_mut();
-                    for (t_idx, tree) in self.trees.iter().enumerate() {
-                        let k = t_idx % self.num_outputs;
-                        let phi = &mut out_row[k * stride..k * stride + self.n_features];
-                        eval_tree_path_dependent_ref(
-                            tree,
-                            row,
-                            &self.beta_weights,
-                            &mut sref,
-                            phi,
-                        )?;
+                    if !is_vector {
+                        for (t_idx, tree) in self.trees.iter().enumerate() {
+                            let k = t_idx % self.num_outputs;
+                            let phi = &mut out_row[k * stride..k * stride + self.n_features];
+                            eval_tree_path_dependent_ref(
+                                tree,
+                                row,
+                                &self.beta_weights,
+                                &mut sref,
+                                phi,
+                            )?;
+                        }
+                    } else {
+                        for tree in &self.trees {
+                            eval_tree_path_dependent_vec_ref(
+                                tree,
+                                row,
+                                &self.beta_weights,
+                                &mut sref,
+                                stride,
+                                out_row,
+                            )?;
+                        }
                     }
                 }
             }
@@ -1108,6 +1369,7 @@ impl TreeShapExplainer {
             return Ok(());
         }
         let stride = self.n_features + 1;
+        let is_vector = self.leaf_vector_dim > 1;
         match self.resolved_algorithm() {
             TreeShapAlgorithm::Auto | TreeShapAlgorithm::Linear => {
                 let Some(lin_scratch) = ws.linear.as_mut() else {
@@ -1119,11 +1381,31 @@ impl TreeShapExplainer {
                 debug_assert!(lin_scratch.max_depth() >= self.max_depth);
                 debug_assert!(lin_scratch.max_nq() >= self.max_nq);
                 debug_assert!(lin_scratch.max_tree_features() >= self.max_tree_features);
+                debug_assert!(lin_scratch.max_leaf_dim() >= self.leaf_vector_dim);
                 let mut sref = lin_scratch.as_ref_mut();
-                for (t_idx, tree) in self.trees.iter().enumerate() {
-                    let k = t_idx % self.num_outputs;
-                    let phi = &mut out_row[k * stride..k * stride + self.n_features];
-                    eval_tree_linear_ref(tree, row, self.dynamic_rule.as_ref(), &mut sref, phi)?;
+                if !is_vector {
+                    for (t_idx, tree) in self.trees.iter().enumerate() {
+                        let k = t_idx % self.num_outputs;
+                        let phi = &mut out_row[k * stride..k * stride + self.n_features];
+                        eval_tree_linear_ref(
+                            tree,
+                            row,
+                            self.dynamic_rule.as_ref(),
+                            &mut sref,
+                            phi,
+                        )?;
+                    }
+                } else {
+                    for tree in &self.trees {
+                        eval_tree_linear_vec_ref(
+                            tree,
+                            row,
+                            self.dynamic_rule.as_ref(),
+                            &mut sref,
+                            stride,
+                            out_row,
+                        )?;
+                    }
                 }
             }
             TreeShapAlgorithm::PathDependent => {
@@ -1135,10 +1417,29 @@ impl TreeShapExplainer {
                 };
                 debug_assert!(pd_scratch.max_depth() >= self.max_depth);
                 let mut sref = pd_scratch.as_ref_mut();
-                for (t_idx, tree) in self.trees.iter().enumerate() {
-                    let k = t_idx % self.num_outputs;
-                    let phi = &mut out_row[k * stride..k * stride + self.n_features];
-                    eval_tree_path_dependent_ref(tree, row, &self.beta_weights, &mut sref, phi)?;
+                if !is_vector {
+                    for (t_idx, tree) in self.trees.iter().enumerate() {
+                        let k = t_idx % self.num_outputs;
+                        let phi = &mut out_row[k * stride..k * stride + self.n_features];
+                        eval_tree_path_dependent_ref(
+                            tree,
+                            row,
+                            &self.beta_weights,
+                            &mut sref,
+                            phi,
+                        )?;
+                    }
+                } else {
+                    for tree in &self.trees {
+                        eval_tree_path_dependent_vec_ref(
+                            tree,
+                            row,
+                            &self.beta_weights,
+                            &mut sref,
+                            stride,
+                            out_row,
+                        )?;
+                    }
                 }
             }
         }
@@ -1218,6 +1519,49 @@ impl TreeShapExplainer {
         Ok(())
     }
 
+    fn eval_interactions_col_major_seq<T: FloatElement>(
+        &self,
+        view: ColMajorView<'_, T>,
+        out: &mut [f64],
+        scratch: &mut InteractionScratch,
+        context: &'static str,
+    ) -> Result<()> {
+        if let Some(data) = view.contiguous_data() {
+            let src = ColMajorContigSource {
+                data,
+                n_rows: view.n_rows(),
+            };
+            self.eval_interactions_matrix_seq(&src, out, scratch, context)
+        } else {
+            let src = ColMajorStridedSource { view };
+            self.eval_interactions_matrix_seq(&src, out, scratch, context)
+        }
+    }
+
+    fn eval_interactions_matrix_seq<M: MatrixRows>(
+        &self,
+        matrix: &M,
+        out: &mut [f64],
+        scratch: &mut InteractionScratch,
+        context: &'static str,
+    ) -> Result<()> {
+        let row_stride = self.num_outputs * (self.n_features * self.n_features + 1);
+        for (r, out_row) in out.chunks_exact_mut(row_stride).enumerate() {
+            eval_row_interactions(
+                &self.trees,
+                &self.expected_values,
+                &self.active_feats_per_output,
+                self.n_features,
+                self.dynamic_rule.as_ref(),
+                matrix.row(r),
+                scratch,
+                out_row,
+            )
+            .map_err(|err| attach_row_context(err, r, context))?;
+        }
+        Ok(())
+    }
+
     fn eval_interactions_col_major<T: FloatElement>(
         &self,
         view: ColMajorView<'_, T>,
@@ -1293,6 +1637,7 @@ impl TreeShapExplainer {
                 self.max_nq,
                 self.max_tree_features,
                 self.max_internal_nodes,
+                self.leaf_vector_dim,
             );
             if let Err(err) = eval_row_interactions(
                 &self.trees,
@@ -1420,16 +1765,128 @@ fn count_and_compile_col_major<T: FloatElement>(
     }
 }
 
+/// Counts empirical background leaf hits in `O(M * D)` per oblivious tree and compiles all trees
+/// for `from_background_cover`.
+fn count_and_compile_oblivious_trees<M: MatrixRows>(
+    raw_trees: &[ObliviousTree],
+    matrix: &M,
+    pool: &ThreadPool,
+    context: &'static str,
+    out: &mut Vec<CompiledShapTree>,
+) -> Result<()> {
+    let n_rows = matrix.n_rows();
+    let n_trees = raw_trees.len();
+    if n_trees == 0 {
+        return Ok(());
+    }
+
+    let run_parallel =
+        pool.num_threads() > 1 && n_trees > 1 && n_rows.saturating_mul(n_trees) >= 4096;
+    if !run_parallel {
+        for (t_idx, tree) in raw_trees.iter().enumerate() {
+            let mut counts = vec![0u64; 1usize << tree.depth()];
+            for r in 0..n_rows {
+                let leaf = route_row_to_oblivious_leaf(tree, matrix.row(r))
+                    .map_err(|e| attach_row_context(e, r, context))?;
+                counts[leaf] += 1;
+            }
+            out.push(compile_oblivious_from_leaf_counts(tree, &counts, t_idx)?);
+        }
+        return Ok(());
+    }
+
+    let slots: Vec<Mutex<Option<Result<CompiledShapTree>>>> =
+        (0..n_trees).map(|_| Mutex::new(None)).collect();
+    let earliest_err_row = AtomicUsize::new(usize::MAX);
+
+    pool.for_each_dynamic(n_trees, 1, |_tid, range| {
+        for t_idx in range {
+            let tree = &raw_trees[t_idx];
+            let mut counts = vec![0u64; 1usize << tree.depth()];
+            let mut tree_err = None;
+            for r in 0..n_rows {
+                if r >= earliest_err_row.load(Ordering::Relaxed) {
+                    break;
+                }
+                match route_row_to_oblivious_leaf(tree, matrix.row(r)) {
+                    Ok(leaf) => counts[leaf] += 1,
+                    Err(e) => {
+                        earliest_err_row.fetch_min(r, Ordering::Relaxed);
+                        tree_err = Some(attach_row_context(e, r, context));
+                        break;
+                    }
+                }
+            }
+            let res = match tree_err {
+                Some(e) => Err(e),
+                None => compile_oblivious_from_leaf_counts(tree, &counts, t_idx),
+            };
+            match slots[t_idx].lock() {
+                Ok(mut guard) => *guard = Some(res),
+                Err(poisoned) => *poisoned.into_inner() = Some(res),
+            }
+        }
+    });
+
+    let failed_row = earliest_err_row.load(Ordering::Relaxed);
+    if failed_row != usize::MAX {
+        for tree in raw_trees {
+            if let Err(e) = route_row_to_oblivious_leaf(tree, matrix.row(failed_row)) {
+                return Err(attach_row_context(e, failed_row, context));
+            }
+        }
+    }
+
+    for (t_idx, slot) in slots.into_iter().enumerate() {
+        let taken = match slot.into_inner() {
+            Ok(val) => val,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        match taken {
+            Some(Ok(compiled)) => out.push(compiled),
+            Some(Err(e)) => return Err(e),
+            None => {
+                return Err(ArborError::InvalidData {
+                    context,
+                    reason: format!("internal error: missing compiled tree slot {t_idx}"),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn count_and_compile_oblivious_col_major<T: FloatElement>(
+    raw_trees: &[ObliviousTree],
+    view: ColMajorView<'_, T>,
+    pool: &ThreadPool,
+    context: &'static str,
+    out: &mut Vec<CompiledShapTree>,
+) -> Result<()> {
+    if let Some(data) = view.contiguous_data() {
+        let src = ColMajorContigSource {
+            data,
+            n_rows: view.n_rows(),
+        };
+        count_and_compile_oblivious_trees(raw_trees, &src, pool, context, out)
+    } else {
+        let src = ColMajorStridedSource { view };
+        count_and_compile_oblivious_trees(raw_trees, &src, pool, context, out)
+    }
+}
+
 /// Exact Interventional TreeSHAP explainer (Lundberg et al., Nature MI 2020 Algorithm 3) for the
 /// interventional coalition game `v_x(S) = (1 / M) * sum_{m=0}^{M-1} f(x_S, z^(m)_{~S})`.
 ///
-/// Requires **zero** `TreeNodeStat` metadata on `ensemble` (explaining imported XGBoost `.json`
-/// models natively), satisfies Efficiency `phi_{0, k} + sum_j phi_{j, k}(x) == f_raw_k(x)` to
-/// `< 1e-12`, and matches the `O(2^p)` interventional brute-force oracle to `< 1e-12`.
+/// Requires **zero** cover metadata on `ensemble` (explaining imported XGBoost `.json` models,
+/// vector-leaf [`FlatTree`](arborsum_core::FlatTree)s, and [`ObliviousTree`]s natively),
+/// satisfies Efficiency `phi_{0, k} + sum_j phi_{j, k}(x) == f_raw_k(x)` to `< 1e-12`, and
+/// matches the `O(2^p)` interventional brute-force oracle to `< 1e-12`.
 #[derive(Clone, Debug)]
 pub struct InterventionalTreeShapExplainer {
     n_features: usize,
     num_outputs: usize,
+    leaf_vector_dim: usize,
     max_depth: usize,
     max_tree_features: usize,
     n_bg: usize,
@@ -1474,39 +1931,108 @@ impl InterventionalTreeShapExplainer {
         let mut background_f64 = vec![0.0_f64; total_cells];
         background.copy_to_row_major_f64(&mut background_f64)?;
 
-        // Compute exact expected raw predictions `phi_{0, k} = base_scores[k] + (1/M) sum_m sum_t f_t(z^m)`
+        // Compute exact expected raw predictions `phi_{0, k} = base_scores[k] + (1/M) sum_m sum_t f_{t,k}(z^m)`
         // in strict ascending `(t, m)` order for `0`-ULP determinism across thread counts.
         let num_outputs = ensemble.num_outputs();
-        let raw_trees = require_flat_scalar_trees(ensemble, CTX)?;
+        let leaf_vector_dim = ensemble.leaf_vector_dim() as usize;
         let mut expected_values = ensemble.base_scores().to_vec();
         let inv_m = 1.0 / (n_bg as f64);
 
-        for (t_idx, tree) in raw_trees.iter().enumerate() {
-            let mut tree_sum = 0.0_f64;
-            let nodes = tree.nodes();
-            for m in 0..n_bg {
-                let z_row = &background_f64[m * n_features..(m + 1) * n_features];
-                let leaf =
-                    route_row_to_leaf(tree, z_row).map_err(|e| attach_row_context(e, m, CTX))?;
-                tree_sum += nodes[leaf].leaf_value();
-            }
-            expected_values[t_idx % num_outputs] += tree_sum * inv_m;
-        }
-
-        let mut trees = Vec::with_capacity(raw_trees.len());
+        let mut trees = Vec::with_capacity(ensemble.num_trees());
         let mut max_depth = 0usize;
         let mut max_tree_features = 0usize;
         let mut total_depth = 0usize;
-        for tree in raw_trees {
-            let compiled = compile_tree_for_interventional(tree);
-            if compiled.max_depth > max_depth {
-                max_depth = compiled.max_depth;
+
+        match ensemble.tree_storage() {
+            EnsembleTrees::Flat(raw_trees) => {
+                let mut tree_sums = vec![0.0_f64; leaf_vector_dim];
+                for (t_idx, tree) in raw_trees.iter().enumerate() {
+                    let nodes = tree.nodes();
+                    if leaf_vector_dim == 1 {
+                        let mut tree_sum = 0.0_f64;
+                        for m in 0..n_bg {
+                            let z_row = &background_f64[m * n_features..(m + 1) * n_features];
+                            let leaf = route_row_to_leaf(tree, z_row)
+                                .map_err(|e| attach_row_context(e, m, CTX))?;
+                            tree_sum += nodes[leaf].leaf_value();
+                        }
+                        expected_values[t_idx % num_outputs] += tree_sum * inv_m;
+                    } else {
+                        let slab = tree.leaf_values().ok_or_else(|| ArborError::InvalidData {
+                            context: CTX,
+                            reason: format!(
+                                "vector-leaf flat tree {t_idx} missing leaf_values slab"
+                            ),
+                        })?;
+                        tree_sums.fill(0.0);
+                        for m in 0..n_bg {
+                            let z_row = &background_f64[m * n_features..(m + 1) * n_features];
+                            let leaf = route_row_to_leaf(tree, z_row)
+                                .map_err(|e| attach_row_context(e, m, CTX))?;
+                            let lid = nodes[leaf].leaf_id() as usize;
+                            let base = lid * leaf_vector_dim;
+                            for k in 0..leaf_vector_dim {
+                                tree_sums[k] += slab[base + k];
+                            }
+                        }
+                        for k in 0..leaf_vector_dim {
+                            expected_values[k] += tree_sums[k] * inv_m;
+                        }
+                    }
+
+                    let compiled = compile_tree_for_interventional(tree);
+                    if compiled.max_depth > max_depth {
+                        max_depth = compiled.max_depth;
+                    }
+                    if compiled.local_to_global.len() > max_tree_features {
+                        max_tree_features = compiled.local_to_global.len();
+                    }
+                    total_depth = total_depth
+                        .saturating_add(compiled.max_depth.max(1).saturating_mul(leaf_vector_dim));
+                    trees.push(compiled);
+                }
             }
-            if compiled.local_to_global.len() > max_tree_features {
-                max_tree_features = compiled.local_to_global.len();
+            EnsembleTrees::Oblivious(raw_trees) => {
+                let mut tree_sums = vec![0.0_f64; leaf_vector_dim];
+                for (t_idx, tree) in raw_trees.iter().enumerate() {
+                    let lv = tree.leaf_values();
+                    if leaf_vector_dim == 1 {
+                        let mut tree_sum = 0.0_f64;
+                        for m in 0..n_bg {
+                            let z_row = &background_f64[m * n_features..(m + 1) * n_features];
+                            let leaf = route_row_to_oblivious_leaf(tree, z_row)
+                                .map_err(|e| attach_row_context(e, m, CTX))?;
+                            tree_sum += lv[leaf];
+                        }
+                        expected_values[t_idx % num_outputs] += tree_sum * inv_m;
+                    } else {
+                        tree_sums.fill(0.0);
+                        for m in 0..n_bg {
+                            let z_row = &background_f64[m * n_features..(m + 1) * n_features];
+                            let leaf = route_row_to_oblivious_leaf(tree, z_row)
+                                .map_err(|e| attach_row_context(e, m, CTX))?;
+                            let base = leaf * leaf_vector_dim;
+                            for k in 0..leaf_vector_dim {
+                                tree_sums[k] += lv[base + k];
+                            }
+                        }
+                        for k in 0..leaf_vector_dim {
+                            expected_values[k] += tree_sums[k] * inv_m;
+                        }
+                    }
+
+                    let compiled = compile_oblivious_for_interventional(tree);
+                    if compiled.max_depth > max_depth {
+                        max_depth = compiled.max_depth;
+                    }
+                    if compiled.local_to_global.len() > max_tree_features {
+                        max_tree_features = compiled.local_to_global.len();
+                    }
+                    total_depth = total_depth
+                        .saturating_add(compiled.max_depth.max(1).saturating_mul(leaf_vector_dim));
+                    trees.push(compiled);
+                }
             }
-            total_depth = total_depth.saturating_add(compiled.max_depth.max(1));
-            trees.push(compiled);
         }
 
         let work_per_row = if trees.is_empty() {
@@ -1522,6 +2048,7 @@ impl InterventionalTreeShapExplainer {
         Ok(Self {
             n_features,
             num_outputs,
+            leaf_vector_dim,
             max_depth,
             max_tree_features,
             n_bg,
@@ -1560,7 +2087,12 @@ impl InterventionalTreeShapExplainer {
 
     /// Pre-allocates a reusable [`ShapWorkspace`] sized for `max_threads` worker threads.
     pub fn allocate_workspace(&self, max_threads: usize) -> Result<ShapWorkspace> {
-        ShapWorkspace::new_interventional(max_threads, self.max_depth, self.max_tree_features)
+        ShapWorkspace::new_interventional(
+            max_threads,
+            self.max_depth,
+            self.max_tree_features,
+            self.leaf_vector_dim,
+        )
     }
 
     /// Single-row zero-allocation interventional SHAP explanation for an `f32` row into `out`
@@ -1741,15 +2273,18 @@ impl InterventionalTreeShapExplainer {
         }
         if workspace.max_depth < self.max_depth
             || workspace.max_tree_features < self.max_tree_features
+            || workspace.max_leaf_dim < self.leaf_vector_dim
         {
             return Err(ArborError::InvalidData {
                 context,
                 reason: format!(
-                    "workspace capacity (max_depth={}, max_tree_features={}) is smaller than explainer requirements ({}, {})",
+                    "workspace capacity (max_depth={}, max_tree_features={}, max_leaf_dim={}) is smaller than explainer requirements ({}, {}, {})",
                     workspace.max_depth,
                     workspace.max_tree_features,
+                    workspace.max_leaf_dim,
                     self.max_depth,
-                    self.max_tree_features
+                    self.max_tree_features,
+                    self.leaf_vector_dim
                 ),
             });
         }
@@ -1771,49 +2306,91 @@ impl InterventionalTreeShapExplainer {
             return Ok(());
         }
         let stride = self.n_features + 1;
-        if self.max_depth <= INT_STACK_MAX_DEPTH && self.max_tree_features <= INT_STACK_MAX_FEATS {
+        let is_vector = self.leaf_vector_dim > 1;
+        if self.max_depth <= INT_STACK_MAX_DEPTH
+            && self.max_tree_features <= INT_STACK_MAX_FEATS
+            && self.leaf_vector_dim <= INT_VEC_STACK_MAX_DIM
+        {
             let mut feat_state = [0u8; INT_STACK_MAX_FEATS];
             let mut pos_feats = [0u32; INT_STACK_MAX_DEPTH + 1];
             let mut neg_feats = [0u32; INT_STACK_MAX_DEPTH + 1];
             let mut x_local = [0.0_f64; INT_STACK_MAX_FEATS];
+            let mut phi_local = [0.0_f64; MAX_OBLIVIOUS_DEPTH * INT_VEC_STACK_MAX_DIM];
             let mut stack = [IntStackFrame::EMPTY; INT_STACK_MAX_DEPTH + 1];
             let mut sref = IntScratchRef {
                 feat_state: &mut feat_state,
                 pos_feats: &mut pos_feats,
                 neg_feats: &mut neg_feats,
                 x_local: &mut x_local,
+                phi_local: &mut phi_local,
                 stack: &mut stack,
             };
-            for (t_idx, tree) in self.trees.iter().enumerate() {
-                let k = t_idx % self.num_outputs;
-                let phi = &mut out_row[k * stride..k * stride + self.n_features];
-                eval_tree_interventional(
-                    tree,
-                    row,
-                    &self.background_f64,
-                    self.n_bg,
-                    self.n_features,
-                    &self.beta_weights,
-                    &mut sref,
-                    phi,
-                )?;
+            if !is_vector {
+                for (t_idx, tree) in self.trees.iter().enumerate() {
+                    let k = t_idx % self.num_outputs;
+                    let phi = &mut out_row[k * stride..k * stride + self.n_features];
+                    eval_tree_interventional(
+                        tree,
+                        row,
+                        &self.background_f64,
+                        self.n_bg,
+                        self.n_features,
+                        &self.beta_weights,
+                        &mut sref,
+                        phi,
+                    )?;
+                }
+            } else {
+                for tree in &self.trees {
+                    eval_tree_interventional_vec(
+                        tree,
+                        row,
+                        &self.background_f64,
+                        self.n_bg,
+                        self.n_features,
+                        &self.beta_weights,
+                        &mut sref,
+                        stride,
+                        out_row,
+                    )?;
+                }
             }
         } else {
-            let mut scratch = InterventionalScratch::new(self.max_depth, self.max_tree_features);
+            let mut scratch = InterventionalScratch::new(
+                self.max_depth,
+                self.max_tree_features,
+                self.leaf_vector_dim,
+            );
             let mut sref = scratch.as_ref_mut();
-            for (t_idx, tree) in self.trees.iter().enumerate() {
-                let k = t_idx % self.num_outputs;
-                let phi = &mut out_row[k * stride..k * stride + self.n_features];
-                eval_tree_interventional(
-                    tree,
-                    row,
-                    &self.background_f64,
-                    self.n_bg,
-                    self.n_features,
-                    &self.beta_weights,
-                    &mut sref,
-                    phi,
-                )?;
+            if !is_vector {
+                for (t_idx, tree) in self.trees.iter().enumerate() {
+                    let k = t_idx % self.num_outputs;
+                    let phi = &mut out_row[k * stride..k * stride + self.n_features];
+                    eval_tree_interventional(
+                        tree,
+                        row,
+                        &self.background_f64,
+                        self.n_bg,
+                        self.n_features,
+                        &self.beta_weights,
+                        &mut sref,
+                        phi,
+                    )?;
+                }
+            } else {
+                for tree in &self.trees {
+                    eval_tree_interventional_vec(
+                        tree,
+                        row,
+                        &self.background_f64,
+                        self.n_bg,
+                        self.n_features,
+                        &self.beta_weights,
+                        &mut sref,
+                        stride,
+                        out_row,
+                    )?;
+                }
             }
         }
         Ok(())
@@ -1838,21 +2415,38 @@ impl InterventionalTreeShapExplainer {
         };
         debug_assert!(int_scratch.max_depth() >= self.max_depth);
         debug_assert!(int_scratch.max_tree_features() >= self.max_tree_features);
+        debug_assert!(int_scratch.max_leaf_dim() >= self.leaf_vector_dim);
         let stride = self.n_features + 1;
         let mut sref = int_scratch.as_ref_mut();
-        for (t_idx, tree) in self.trees.iter().enumerate() {
-            let k = t_idx % self.num_outputs;
-            let phi = &mut out_row[k * stride..k * stride + self.n_features];
-            eval_tree_interventional(
-                tree,
-                row,
-                &self.background_f64,
-                self.n_bg,
-                self.n_features,
-                &self.beta_weights,
-                &mut sref,
-                phi,
-            )?;
+        if self.leaf_vector_dim == 1 {
+            for (t_idx, tree) in self.trees.iter().enumerate() {
+                let k = t_idx % self.num_outputs;
+                let phi = &mut out_row[k * stride..k * stride + self.n_features];
+                eval_tree_interventional(
+                    tree,
+                    row,
+                    &self.background_f64,
+                    self.n_bg,
+                    self.n_features,
+                    &self.beta_weights,
+                    &mut sref,
+                    phi,
+                )?;
+            }
+        } else {
+            for tree in &self.trees {
+                eval_tree_interventional_vec(
+                    tree,
+                    row,
+                    &self.background_f64,
+                    self.n_bg,
+                    self.n_features,
+                    &self.beta_weights,
+                    &mut sref,
+                    stride,
+                    out_row,
+                )?;
+            }
         }
         Ok(())
     }

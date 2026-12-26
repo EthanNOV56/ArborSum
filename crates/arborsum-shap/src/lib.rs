@@ -2,9 +2,12 @@
 //! algorithms for ArborSum.
 //!
 //! `arborsum-shap` is a `#![forbid(unsafe_code)]` L1 crate operating
-//! directly on [`arborsum_core::TreeEnsemble`], seamlessly explaining ArborSum GBDT models,
-//! CART / Random Forest / ExtraTrees / Isolation Forest models, native `.arbor` / JSON models,
-//! and imported LightGBM `.txt` / XGBoost `.json` models.
+//! directly on [`arborsum_core::TreeEnsemble`] — supporting both greedy
+//! [`arborsum_core::FlatTree`] (scalar `V == 1` and multi-output vector-leaf `V == K >= 2`) and
+//! symmetric [`arborsum_core::ObliviousTree`] (`D <= 16`, `V == 1` and `V == K >= 2`, including
+//! empty symmetric cells), seamlessly explaining ArborSum GBDT models, CART / Random Forest /
+//! ExtraTrees / Isolation Forest models, native `.arbor` / JSON models, and imported LightGBM
+//! `.txt` / XGBoost `.json` models.
 //!
 //! # Algorithms
 //! - **Gauss-Legendre Quadrature Linear TreeSHAP** ([`TreeShapAlgorithm::Linear`], selected by

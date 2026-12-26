@@ -2,12 +2,15 @@
 //! row readers, bottom-up cover conservation, and overflow-free Beta-Binomial Shapley weights.
 
 use arborsum_core::{
-    ArborError, ColMajorView, FlatTree, FloatElement, Result, RowBlockView, ThreadPool, TreeNode,
-    canonicalize_f64, validate_row_block_no_inf, validate_slice_no_inf,
+    ArborError, ColMajorView, FlatTree, FloatElement, MAX_OBLIVIOUS_DEPTH, ObliviousSplit,
+    ObliviousTree, Result, RowBlockView, ThreadPool, TreeNode, canonicalize_f64,
+    validate_row_block_no_inf, validate_slice_no_inf,
 };
 
 use crate::config::CoverSource;
-use crate::linear::{LinearEdgeTables, precompute_linear_edge_tables};
+use crate::linear::{
+    LinearEdgeTables, precompute_linear_edge_tables, precompute_oblivious_linear_edge_tables,
+};
 
 /// Zero-copy per-row feature accessor monomorphized across dense and sparse matrix views.
 pub(crate) trait RowHandle: Copy {
@@ -306,6 +309,101 @@ pub(crate) fn eval_node_goes_left(
     eval_node_goes_left_finite(node, cat_bitsets, raw_val)
 }
 
+/// Cold out-of-line slow path for extended numerical flags and categorical oblivious splits.
+#[cold]
+#[inline(never)]
+fn eval_oblivious_split_goes_left_slow(
+    split: &ObliviousSplit,
+    cat_bitsets: &[u64],
+    raw_val: f64,
+) -> Result<bool> {
+    if !split.is_categorical() {
+        let is_missing = raw_val.is_nan()
+            || (split.is_zero_as_missing() && raw_val.abs() <= TreeNode::LGB_ZERO_THRESHOLD);
+        if is_missing {
+            return Ok(split.default_left());
+        }
+        if split.is_strict_lt() {
+            return Ok(raw_val < split.threshold());
+        }
+        return Ok(raw_val <= split.threshold());
+    }
+
+    if raw_val.is_nan() {
+        return Ok(split.default_left());
+    }
+    let v = canonicalize_f64(raw_val);
+    if v.fract() != 0.0 {
+        return Err(ArborError::InvalidData {
+            context: "eval_oblivious_split_goes_left",
+            reason: format!(
+                "categorical feature {} requires an integer value, got {v}",
+                split.feature
+            ),
+        });
+    }
+    if split.is_cat_right_bitset() {
+        if v < 0.0 || v > f64::from(u32::MAX) {
+            return Ok(true);
+        }
+        let code = v as u32;
+        let word_idx = (code >> 6) as usize;
+        let in_right = word_idx < usize::from(split.cat_bitset_words)
+            && ((cat_bitsets[(split.cat_bitset_offset as usize) + word_idx] >> (code & 63)) & 1)
+                != 0;
+        Ok(!in_right)
+    } else {
+        if v < 0.0 || v > f64::from(u32::MAX) {
+            return Ok(split.default_left());
+        }
+        let code = v as u32;
+        let word_idx = (code >> 6) as usize;
+        if word_idx >= usize::from(split.cat_bitset_words) {
+            Ok(split.default_left())
+        } else {
+            let word = cat_bitsets[(split.cat_bitset_offset as usize) + word_idx];
+            Ok(((word >> (code & 63)) & 1) != 0)
+        }
+    }
+}
+
+/// Evaluates whether a validated (non-infinite) feature value `raw_val` routes left (`bit = 0`)
+/// under an [`ObliviousSplit`] using all 5 routing flags (`DEFAULT_LEFT`, `CATEGORICAL`,
+/// `STRICT_LT`, `ZERO_AS_MISSING`, `CAT_RIGHT_BITSET`) identically to [`eval_node_goes_left_finite`].
+#[inline(always)]
+pub(crate) fn eval_oblivious_split_goes_left_finite(
+    split: &ObliviousSplit,
+    cat_bitsets: &[u64],
+    raw_val: f64,
+) -> Result<bool> {
+    if !split.is_categorical() && !split.is_zero_as_missing() {
+        let cmp = if split.is_strict_lt() {
+            raw_val < split.threshold()
+        } else {
+            raw_val <= split.threshold()
+        };
+        return Ok(cmp | (split.default_left() & raw_val.is_nan()));
+    }
+    eval_oblivious_split_goes_left_slow(split, cat_bitsets, raw_val)
+}
+
+/// Evaluates all `D <= MAX_OBLIVIOUS_DEPTH` oblivious level routing decisions ONCE per row into
+/// `level_go_left[0..D]` (`O(D)` hoist eliminating `RowHandle` loads and flag branches inside the
+/// implicit binary tree walk).
+#[inline]
+pub(crate) fn eval_oblivious_levels_goes_left<R: RowHandle>(
+    splits: &[ObliviousSplit],
+    cat_bitsets: &[u64],
+    row: R,
+    level_go_left: &mut [bool; MAX_OBLIVIOUS_DEPTH],
+) -> Result<()> {
+    for (lvl, split) in splits.iter().enumerate() {
+        let val = row.feature_f64(split.feature as usize);
+        level_go_left[lvl] = eval_oblivious_split_goes_left_finite(split, cat_bitsets, val)?;
+    }
+    Ok(())
+}
+
 /// Routes a validated (non-infinite) row down `tree` to its terminal leaf node index.
 #[inline]
 pub(crate) fn route_row_to_leaf<R: RowHandle>(tree: &FlatTree, row: R) -> Result<usize> {
@@ -325,6 +423,24 @@ pub(crate) fn route_row_to_leaf<R: RowHandle>(tree: &FlatTree, row: R) -> Result
             node.right_child() as usize
         };
     }
+}
+
+/// Routes a validated (non-infinite) row down an [`ObliviousTree`] in `O(D)` to its MSB-first
+/// leaf index `0..(1 << D)`.
+#[inline]
+pub(crate) fn route_row_to_oblivious_leaf<R: RowHandle>(
+    tree: &ObliviousTree,
+    row: R,
+) -> Result<usize> {
+    let splits = tree.splits();
+    let cat_bitsets = tree.cat_bitsets();
+    let mut idx = 0usize;
+    for split in splits {
+        let val = row.feature_f64(split.feature as usize);
+        let go_left = eval_oblivious_split_goes_left_finite(split, cat_bitsets, val)?;
+        idx = (idx << 1) | usize::from(!go_left);
+    }
+    Ok(idx)
 }
 
 /// Validates a single row slice for length parity and absence of `±inf`.
@@ -348,6 +464,26 @@ pub(crate) fn validate_block_no_inf(
     validate_row_block_no_inf(view, Some(pool), context)
 }
 
+/// Geometry backing a [`CompiledShapTree`]: either greedy [`FlatTree`] (`V == 1` or `V >= 2`)
+/// or compact symmetric [`ObliviousTree`] (`D <= 16`, `V == 1` or `V >= 2`).
+#[derive(Clone, Debug)]
+pub(crate) enum CompiledTreeKind {
+    /// Greedy flat decision tree (`leaf_values` empty when `leaf_dim == 1`, else
+    /// `num_leaves * leaf_dim` indexed `[node.leaf_id() as usize * leaf_dim + k]`).
+    Flat {
+        nodes: Vec<TreeNode>,
+        leaf_values: Vec<f64>,
+    },
+    /// Symmetric (oblivious) decision tree (`depth = D in 0..=16`,
+    /// `leaf_values.len() == (1 << D) * leaf_dim`, MSB-first leaf index).
+    Oblivious {
+        depth: usize,
+        splits: Vec<ObliviousSplit>,
+        level_local_feat: Vec<u32>,
+        leaf_values: Vec<f64>,
+    },
+}
+
 /// Compiled, cover-conserved decision tree representation optimized for Path-Dependent,
 /// Gauss-Legendre Linear, Conditioned Interactions, and Interventional TreeSHAP.
 ///
@@ -355,25 +491,42 @@ pub(crate) fn validate_block_no_inf(
 /// so per-worker feature-state arrays remain L1d-resident even on wide (`p = 10,000+`) datasets.
 #[derive(Clone, Debug)]
 pub(crate) struct CompiledShapTree {
-    pub nodes: Vec<TreeNode>,
+    pub kind: CompiledTreeKind,
+    /// Per-leaf output dimensionality (`V == 1` for scalar trees, `V == K >= 2` for vector-leaf).
+    pub leaf_dim: usize,
     pub cat_bitsets: Vec<u64>,
     /// Left child cover ratio `C[lc] / C[u]` (exact bottom-up conservation `r_left + r_right == 1`).
-    /// Empty for interventional-only trees.
+    /// Length `nodes.len()` for `Flat`, `num_internal = (1 << D) - 1` for `Oblivious`, or empty
+    /// for interventional-only trees.
     pub r_left: Vec<f64>,
     /// Right child cover ratio `C[rc] / C[u]`. Empty for interventional-only trees.
     pub r_right: Vec<f64>,
-    /// Dense local feature index `0..local_to_global.len()` per node (`0` for leaves).
+    /// Dense local feature index `0..local_to_global.len()` per node (`0` for leaves; empty for
+    /// `Oblivious`, which uses `level_local_feat`).
     pub local_feat: Vec<u32>,
     /// Sorted unique global feature indices split upon by this tree.
     pub local_to_global: Vec<u32>,
     pub max_depth: usize,
-    pub expected_value: f64,
+    /// Expected tree raw output per leaf vector lane (`len == leaf_dim`).
+    pub expected_values: Vec<f64>,
     /// Precomputed division-free Gauss-Legendre edge quadrature tables (empty for
     /// `max_depth == 0` or interventional-only trees).
     pub linear_tables: LinearEdgeTables,
 }
 
-/// Builds the dense local feature mapping `(local_feat, local_to_global)` for a tree.
+impl CompiledShapTree {
+    /// Logical node count (explicit `nodes.len()` for `Flat`, implicit `(1 << (D + 1)) - 1` for
+    /// `Oblivious`).
+    #[inline]
+    pub(crate) fn num_nodes(&self) -> usize {
+        match &self.kind {
+            CompiledTreeKind::Flat { nodes, .. } => nodes.len(),
+            CompiledTreeKind::Oblivious { depth, .. } => (1usize << (depth + 1)) - 1,
+        }
+    }
+}
+
+/// Builds the dense local feature mapping `(local_feat, local_to_global)` for a [`FlatTree`].
 fn build_local_feature_map(nodes: &[TreeNode]) -> (Vec<u32>, Vec<u32>) {
     let mut active: Vec<u32> = Vec::new();
     for node in nodes {
@@ -395,10 +548,27 @@ fn build_local_feature_map(nodes: &[TreeNode]) -> (Vec<u32>, Vec<u32>) {
     (local_feat, active)
 }
 
-/// Propagates leaf covers bottom-up (`C[u] = C[lc] + C[rc]`) and derives exact conserved cover
-/// ratios `r_left[u] + r_right[u] == 1.0` and tree expected value `sum_l (C[l] / C[0]) * v_l`.
+/// Builds the dense local feature mapping `(level_local_feat, local_to_global)` for an
+/// [`ObliviousTree`].
+fn build_oblivious_local_feature_map(splits: &[ObliviousSplit]) -> (Vec<u32>, Vec<u32>) {
+    let mut active: Vec<u32> = splits.iter().map(|s| s.feature).collect();
+    active.sort_unstable();
+    active.dedup();
+
+    let mut level_local_feat = vec![0u32; splits.len()];
+    for (lvl, split) in splits.iter().enumerate() {
+        if let Ok(pos) = active.binary_search(&split.feature) {
+            level_local_feat[lvl] = pos as u32;
+        }
+    }
+    (level_local_feat, active)
+}
+
+/// Propagates leaf covers bottom-up (`C[u] = C[lc] + C[rc]`) for a [`FlatTree`] (`V == 1` or
+/// `V >= 2`) and derives exact conserved cover ratios `r_left[u] + r_right[u] == 1.0` and tree
+/// expected values `sum_l (C[l] / C[0]) * v_{l, k}`.
 ///
-/// For zero-cover internal subtrees (possible only under empirical background calibration when a
+/// For zero-cover internal subtrees (possible under empirical background calibration when a
 /// branch received 0 background rows), assigns symmetric `0.5 / 0.5` ratios so shift-invariance
 /// and dummy-split cancellation remain exact everywhere while the parent edge entering the dead
 /// branch still carries `z_e = 0.0`.
@@ -410,6 +580,7 @@ fn compile_with_leaf_covers(
 ) -> Result<CompiledShapTree> {
     let nodes = tree.nodes();
     let n_nodes = nodes.len();
+    let leaf_dim = tree.leaf_vector_dim() as usize;
     let mut r_left = vec![0.0_f64; n_nodes];
     let mut r_right = vec![0.0_f64; n_nodes];
 
@@ -447,10 +618,23 @@ fn compile_with_leaf_covers(
         });
     }
 
-    let mut expected_value = 0.0_f64;
-    for (idx, node) in nodes.iter().enumerate() {
-        if node.is_leaf() && cover[idx] > 0.0 {
-            expected_value += (cover[idx] / root_cover) * node.leaf_value();
+    let mut expected_values = vec![0.0_f64; leaf_dim];
+    if leaf_dim == 1 {
+        for (idx, node) in nodes.iter().enumerate() {
+            if node.is_leaf() && cover[idx] > 0.0 {
+                expected_values[0] += (cover[idx] / root_cover) * node.leaf_value();
+            }
+        }
+    } else if let Some(slab) = tree.leaf_values() {
+        for (idx, node) in nodes.iter().enumerate() {
+            if node.is_leaf() && cover[idx] > 0.0 {
+                let w = cover[idx] / root_cover;
+                let lid = node.leaf_id() as usize;
+                let v_slice = &slab[lid * leaf_dim..(lid + 1) * leaf_dim];
+                for k in 0..leaf_dim {
+                    expected_values[k] += w * v_slice[k];
+                }
+            }
         }
     }
 
@@ -464,18 +648,258 @@ fn compile_with_leaf_covers(
         local_to_global.len(),
         max_depth,
     );
+    let leaf_values = if leaf_dim == 1 {
+        Vec::new()
+    } else {
+        tree.leaf_values().map_or_else(Vec::new, |s| s.to_vec())
+    };
 
     Ok(CompiledShapTree {
-        nodes: nodes.to_vec(),
+        kind: CompiledTreeKind::Flat {
+            nodes: nodes.to_vec(),
+            leaf_values,
+        },
+        leaf_dim,
         cat_bitsets: tree.cat_bitsets().to_vec(),
         r_left,
         r_right,
         local_feat,
         local_to_global,
         max_depth,
-        expected_value,
+        expected_values,
         linear_tables,
     })
+}
+
+/// Propagates leaf covers bottom-up across the implicit complete binary tree of an
+/// [`ObliviousTree`] (`D in 0..=16`, `V == 1` or `V >= 2`), applying the exact `0.5 / 0.5`
+/// zero-cover invariant on empty symmetric subtrees.
+fn compile_oblivious_with_leaf_covers(
+    tree: &ObliviousTree,
+    cover_leaf: &[f64],
+    tree_idx: usize,
+    context: &'static str,
+) -> Result<CompiledShapTree> {
+    let depth = tree.depth();
+    let num_leaves = 1usize << depth;
+    let num_internal = num_leaves - 1;
+    let leaf_dim = tree.leaf_vector_dim() as usize;
+    debug_assert_eq!(cover_leaf.len(), num_leaves);
+
+    let mut cover = vec![0.0_f64; num_internal + num_leaves];
+    cover[num_internal..].copy_from_slice(cover_leaf);
+
+    let mut r_left = vec![0.0_f64; num_internal];
+    let mut r_right = vec![0.0_f64; num_internal];
+
+    for u in (0..num_internal).rev() {
+        let c_left = cover[2 * u + 1];
+        let c_right = cover[2 * u + 2];
+        let c_tot = c_left + c_right;
+        if !c_tot.is_finite() {
+            return Err(ArborError::InvalidFloat {
+                context,
+                index: u,
+                value: c_tot,
+            });
+        }
+        cover[u] = c_tot;
+        if c_tot > 0.0 {
+            r_left[u] = c_left / c_tot;
+            r_right[u] = c_right / c_tot;
+        } else {
+            r_left[u] = 0.5;
+            r_right[u] = 0.5;
+        }
+    }
+
+    let root_cover = cover[0];
+    if !(root_cover > 0.0 && root_cover.is_finite()) {
+        return Err(ArborError::InvalidData {
+            context,
+            reason: format!(
+                "oblivious tree {tree_idx} has non-positive or non-finite root cover ({root_cover})"
+            ),
+        });
+    }
+
+    let lv = tree.leaf_values();
+    let mut expected_values = vec![0.0_f64; leaf_dim];
+    if depth == 0 {
+        expected_values.copy_from_slice(&lv[..leaf_dim]);
+    } else {
+        for (l, &cl) in cover_leaf.iter().enumerate() {
+            if cl > 0.0 {
+                let w = cl / root_cover;
+                let base = l * leaf_dim;
+                for k in 0..leaf_dim {
+                    expected_values[k] += w * lv[base + k];
+                }
+            }
+        }
+    }
+
+    let (level_local_feat, local_to_global) = build_oblivious_local_feature_map(tree.splits());
+    let linear_tables = precompute_oblivious_linear_edge_tables(
+        depth,
+        &r_left,
+        &r_right,
+        &level_local_feat,
+        local_to_global.len(),
+    );
+
+    Ok(CompiledShapTree {
+        kind: CompiledTreeKind::Oblivious {
+            depth,
+            splits: tree.splits().to_vec(),
+            level_local_feat,
+            leaf_values: lv.to_vec(),
+        },
+        leaf_dim,
+        cat_bitsets: tree.cat_bitsets().to_vec(),
+        r_left,
+        r_right,
+        local_feat: Vec::new(),
+        local_to_global,
+        max_depth: depth,
+        expected_values,
+        linear_tables,
+    })
+}
+
+/// Compiles an [`ObliviousTree`] with `ObliviousLeafStat` metadata into a cover-conserved
+/// [`CompiledShapTree`], permitting empty symmetric cells (`sample_count == 0, sum_hess == 0.0`).
+pub(crate) fn compile_oblivious_from_stats(
+    tree: &ObliviousTree,
+    tree_idx: usize,
+    cover_source: CoverSource,
+) -> Result<CompiledShapTree> {
+    const CTX: &str = "TreeShapExplainer::new";
+    let Some(stats) = tree.leaf_stats() else {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!(
+                "oblivious tree {tree_idx} has leaf_stats == None (missing ObliviousLeafStat metadata); use TreeShapExplainer::from_background_cover or InterventionalTreeShapExplainer::new instead"
+            ),
+        });
+    };
+
+    let num_leaves = 1usize << tree.depth();
+    if stats.len() != num_leaves {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: num_leaves,
+            actual: stats.len(),
+        });
+    }
+
+    let mut total_samples: u64 = 0;
+    let mut total_sum_hess = 0.0_f64;
+    let mut all_nonempty_pos_hess = true;
+
+    for (l, st) in stats.iter().enumerate() {
+        if !st.sum_hess.is_finite() {
+            return Err(ArborError::InvalidFloat {
+                context: CTX,
+                index: l,
+                value: st.sum_hess,
+            });
+        }
+        if st.sum_hess < 0.0 {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "oblivious tree {tree_idx} leaf {l} has negative sum_hess ({})",
+                    st.sum_hess
+                ),
+            });
+        }
+        if st.sample_count == 0 && st.sum_hess != 0.0 {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "oblivious tree {tree_idx} empty leaf {l} (sample_count == 0) has non-zero sum_hess ({})",
+                    st.sum_hess
+                ),
+            });
+        }
+        if st.sample_count > 0 && st.sum_hess <= 0.0 {
+            all_nonempty_pos_hess = false;
+        }
+        total_samples = total_samples.saturating_add(u64::from(st.sample_count));
+        total_sum_hess += st.sum_hess;
+    }
+
+    if total_samples == 0 {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!("oblivious tree {tree_idx} has total sample_count == 0 across leaves"),
+        });
+    }
+
+    let use_sum_hess = match cover_source {
+        CoverSource::Auto => {
+            all_nonempty_pos_hess && total_sum_hess > 0.0 && total_sum_hess.is_finite()
+        }
+        CoverSource::SumHess => {
+            if !all_nonempty_pos_hess || !(total_sum_hess > 0.0 && total_sum_hess.is_finite()) {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "oblivious tree {tree_idx} has a non-empty leaf with non-positive sum_hess or non-finite total sum_hess ({total_sum_hess}) under CoverSource::SumHess; use CoverSource::Auto or CoverSource::SampleCount"
+                    ),
+                });
+            }
+            true
+        }
+        CoverSource::SampleCount => false,
+    };
+
+    let mut cover_leaf = vec![0.0_f64; num_leaves];
+    for (l, st) in stats.iter().enumerate() {
+        cover_leaf[l] = if use_sum_hess {
+            st.sum_hess
+        } else {
+            f64::from(st.sample_count)
+        };
+    }
+
+    compile_oblivious_with_leaf_covers(tree, &cover_leaf, tree_idx, CTX)
+}
+
+/// Compiles an [`ObliviousTree`] using empirical leaf hit counts routed from a background dataset.
+pub(crate) fn compile_oblivious_from_leaf_counts(
+    tree: &ObliviousTree,
+    leaf_counts: &[u64],
+    tree_idx: usize,
+) -> Result<CompiledShapTree> {
+    const CTX: &str = "TreeShapExplainer::from_background_cover";
+    let cover_leaf: Vec<f64> = leaf_counts.iter().map(|&c| c as f64).collect();
+    compile_oblivious_with_leaf_covers(tree, &cover_leaf, tree_idx, CTX)
+}
+
+/// Compiles an [`ObliviousTree`] for exact Interventional TreeSHAP (requires no `ObliviousLeafStat`).
+pub(crate) fn compile_oblivious_for_interventional(tree: &ObliviousTree) -> CompiledShapTree {
+    let depth = tree.depth();
+    let leaf_dim = tree.leaf_vector_dim() as usize;
+    let (level_local_feat, local_to_global) = build_oblivious_local_feature_map(tree.splits());
+    CompiledShapTree {
+        kind: CompiledTreeKind::Oblivious {
+            depth,
+            splits: tree.splits().to_vec(),
+            level_local_feat,
+            leaf_values: tree.leaf_values().to_vec(),
+        },
+        leaf_dim,
+        cat_bitsets: tree.cat_bitsets().to_vec(),
+        r_left: Vec::new(),
+        r_right: Vec::new(),
+        local_feat: Vec::new(),
+        local_to_global,
+        max_depth: depth,
+        expected_values: vec![0.0_f64; leaf_dim],
+        linear_tables: LinearEdgeTables::default(),
+    }
 }
 
 /// Compiles a [`FlatTree`] with `TreeNodeStat` metadata into a cover-conserved [`CompiledShapTree`].
@@ -555,16 +979,26 @@ pub(crate) fn compile_tree_from_leaf_counts(
 /// Compiles a [`FlatTree`] for exact Interventional TreeSHAP (requires no `TreeNodeStat`).
 pub(crate) fn compile_tree_for_interventional(tree: &FlatTree) -> CompiledShapTree {
     let nodes = tree.nodes();
+    let leaf_dim = tree.leaf_vector_dim() as usize;
+    let leaf_values = if leaf_dim == 1 {
+        Vec::new()
+    } else {
+        tree.leaf_values().map_or_else(Vec::new, |s| s.to_vec())
+    };
     let (local_feat, local_to_global) = build_local_feature_map(nodes);
     CompiledShapTree {
-        nodes: nodes.to_vec(),
+        kind: CompiledTreeKind::Flat {
+            nodes: nodes.to_vec(),
+            leaf_values,
+        },
+        leaf_dim,
         cat_bitsets: tree.cat_bitsets().to_vec(),
         r_left: Vec::new(),
         r_right: Vec::new(),
         local_feat,
         local_to_global,
         max_depth: tree.max_depth() as usize,
-        expected_value: 0.0,
+        expected_values: vec![0.0_f64; leaf_dim],
         linear_tables: LinearEdgeTables::default(),
     }
 }
@@ -708,7 +1142,7 @@ mod tests {
             "conserved ratios must sum to 1.0"
         );
         let expected = (3.0001 * 2.0 + 7.0002 * 8.0) / (3.0001 + 7.0002);
-        assert!((compiled.expected_value - expected).abs() < 1e-15);
+        assert!((compiled.expected_values[0] - expected).abs() < 1e-15);
 
         // Verify parity against TreeEnsemble::predict_row_f64.
         let ens = TreeEnsemble::try_new(2, vec![0.0], PostTransform::Identity, vec![tree])

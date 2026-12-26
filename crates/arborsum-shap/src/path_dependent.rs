@@ -5,11 +5,11 @@
 //! all divisions by `zero_fraction` `z_k` in both `EXTEND` and leaf `UNWIND_SUM`).
 
 use arborsum_core::kernels::dot;
-use arborsum_core::{ArborError, Result};
+use arborsum_core::{ArborError, MAX_OBLIVIOUS_DEPTH, ObliviousSplit, Result, TreeNode};
 
 use crate::routing::{
-    BetaWeightTable, CompiledShapTree, RowHandle, eval_node_goes_left_finite,
-    eval_numerical_node_goes_left_finite,
+    BetaWeightTable, CompiledShapTree, CompiledTreeKind, RowHandle, eval_node_goes_left_finite,
+    eval_numerical_node_goes_left_finite, eval_oblivious_levels_goes_left,
 };
 
 /// Maximum tree depth eligible for zero-allocation stack single-row Path-Dependent scratch.
@@ -304,9 +304,68 @@ fn accumulate_leaf(
     Ok(())
 }
 
+/// Accumulates exact multi-output (`K >= 2`) leaf Shapley contributions into `out_row`
+/// (`out_row[k * out_stride + feat]`) via a single scalar polynomial unwind + outer-product FMA.
+#[inline]
+fn accumulate_leaf_vector(
+    scratch: &PdScratchRef<'_>,
+    depth: usize,
+    v_leaf: &[f64],
+    out_stride: usize,
+    beta_weights: &BetaWeightTable,
+    out_row: &mut [f64],
+) -> Result<()> {
+    let m = scratch.m_lens[depth];
+    if m == 0 {
+        return Ok(());
+    }
+    let cs = scratch.coeff_stride;
+    let fs = scratch.feat_stride;
+    let c = &scratch.coeffs[depth * cs..depth * cs + m + 1];
+    let feats = &scratch.feats[depth * fs..depth * fs + m];
+    let z_vals = &scratch.z_vals[depth * fs..depth * fs + m];
+    let o_vals = &scratch.o_vals[depth * fs..depth * fs + m];
+    let w_row = beta_weights.row(m);
+
+    let has_cold = o_vals.iter().any(|&o| !o);
+    let u_cold = if has_cold {
+        let mut err_slot = None;
+        let Some(d) = dot_small_finite(w_row, c, m, &mut err_slot) else {
+            return Err(err_slot.unwrap_or(ArborError::InvalidData {
+                context: "eval_tree_path_dependent_vec",
+                reason: "internal error: missing dot failure payload".to_string(),
+            }));
+        };
+        -d
+    } else {
+        0.0
+    };
+
+    for r in 0..m {
+        let feat = feats[r] as usize;
+        let u_r = if !o_vals[r] {
+            u_cold
+        } else {
+            let z_r = z_vals[r];
+            let mut q = c[m];
+            let mut acc = w_row[m - 1] * q;
+            for i in (0..m - 1).rev() {
+                q = c[i + 1] - z_r * q;
+                acc += w_row[i] * q;
+            }
+            (1.0 - z_r) * acc
+        };
+        for (k, &vk) in v_leaf.iter().enumerate() {
+            out_row[k * out_stride + feat] += vk * u_r;
+        }
+    }
+    Ok(())
+}
+
 /// Stack-resident `Copy`-clean mutable state for the const-sized recursive Path-Dependent TreeSHAP
 /// walker (`max_depth < CAP`, `local_to_global.len() <= FEAT_CAP`, zero `Drop` glue, zero heap allocs).
 struct PdFastState<'a, const CAP: usize, const FEAT_CAP: usize> {
+    nodes: &'a [TreeNode],
     tree: &'a CompiledShapTree,
     beta_weights: &'a BetaWeightTable,
     x_local: [f64; FEAT_CAP],
@@ -547,7 +606,7 @@ fn step_child_repeated_pd_fast<const CAP: usize, const FEAT_CAP: usize, const HA
     } else {
         hot_mask & !(1u64 << k)
     };
-    let child_node = &st.tree.nodes[child_idx];
+    let child_node = &st.nodes[child_idx];
     let ok = if child_node.is_leaf() {
         accumulate_leaf_fast(st, m, next_hot, &c_child, child_node.leaf_value())
     } else {
@@ -599,7 +658,7 @@ fn step_child_pd_fast<const CAP: usize, const FEAT_CAP: usize, const HAS_CAT: bo
         } else {
             hot_mask
         };
-        let child_node = &st.tree.nodes[child_idx];
+        let child_node = &st.nodes[child_idx];
         if child_node.is_leaf() {
             accumulate_leaf_fast(st, m + 1, next_hot, &c_child, child_node.leaf_value())
         } else {
@@ -638,7 +697,7 @@ fn walk_pd_fast<const CAP: usize, const FEAT_CAP: usize, const HAS_CAT: bool>(
     coeffs: &[f64; CAP],
 ) -> bool {
     let fmask = FEAT_CAP - 1;
-    let node = &st.tree.nodes[node_idx];
+    let node = &st.nodes[node_idx];
     let lf = st.tree.local_feat[node_idx] as usize;
     let val = st.x_local[lf & fmask];
     let go_left = if HAS_CAT {
@@ -652,8 +711,8 @@ fn walk_pd_fast<const CAP: usize, const FEAT_CAP: usize, const HAS_CAT: bool>(
 
     let left_idx = node.left_child as usize;
     let right_idx = node.right_child() as usize;
-    let left_node = &st.tree.nodes[left_idx];
-    let right_node = &st.tree.nodes[right_idx];
+    let left_node = &st.nodes[left_idx];
+    let right_node = &st.nodes[right_idx];
 
     // Algebraic Two-Leaf Parent Fusion: combine both sibling leaves directly against parent
     // degree-`m` `coeffs` without extending polynomials to degree `m + 1`.
@@ -744,16 +803,18 @@ fn walk_pd_fast<const CAP: usize, const FEAT_CAP: usize, const HAS_CAT: bool>(
 
 #[inline]
 fn eval_tree_pd_fast_cap<const CAP: usize, const FEAT_CAP: usize, R: RowHandle>(
+    nodes: &[TreeNode],
     tree: &CompiledShapTree,
     row: R,
     beta_weights: &BetaWeightTable,
     phi: &mut [f64],
 ) -> bool {
-    if tree.nodes[0].is_leaf() {
+    if nodes[0].is_leaf() {
         return true;
     }
     let u_t = tree.local_to_global.len();
     let mut st = PdFastState::<CAP, FEAT_CAP> {
+        nodes,
         tree,
         beta_weights,
         x_local: [0.0_f64; FEAT_CAP],
@@ -784,6 +845,7 @@ fn eval_tree_pd_fast_cap<const CAP: usize, const FEAT_CAP: usize, R: RowHandle>(
 
 #[inline]
 fn eval_tree_pd_fast<R: RowHandle>(
+    nodes: &[TreeNode],
     tree: &CompiledShapTree,
     row: R,
     beta_weights: &BetaWeightTable,
@@ -791,17 +853,116 @@ fn eval_tree_pd_fast<R: RowHandle>(
 ) -> bool {
     let small_feats = tree.local_to_global.len() <= 16;
     match (tree.max_depth, small_feats) {
-        (0..=8, true) => eval_tree_pd_fast_cap::<9, 16, R>(tree, row, beta_weights, phi),
-        (0..=8, false) => eval_tree_pd_fast_cap::<9, 64, R>(tree, row, beta_weights, phi),
-        (9..=16, true) => eval_tree_pd_fast_cap::<17, 16, R>(tree, row, beta_weights, phi),
-        (9..=16, false) => eval_tree_pd_fast_cap::<17, 64, R>(tree, row, beta_weights, phi),
-        (_, true) => eval_tree_pd_fast_cap::<33, 16, R>(tree, row, beta_weights, phi),
-        (_, false) => eval_tree_pd_fast_cap::<33, 64, R>(tree, row, beta_weights, phi),
+        (0..=8, true) => eval_tree_pd_fast_cap::<9, 16, R>(nodes, tree, row, beta_weights, phi),
+        (0..=8, false) => eval_tree_pd_fast_cap::<9, 64, R>(nodes, tree, row, beta_weights, phi),
+        (9..=16, true) => eval_tree_pd_fast_cap::<17, 16, R>(nodes, tree, row, beta_weights, phi),
+        (9..=16, false) => eval_tree_pd_fast_cap::<17, 64, R>(nodes, tree, row, beta_weights, phi),
+        (_, true) => eval_tree_pd_fast_cap::<33, 16, R>(nodes, tree, row, beta_weights, phi),
+        (_, false) => eval_tree_pd_fast_cap::<33, 64, R>(nodes, tree, row, beta_weights, phi),
     }
 }
 
-/// Evaluates exact Path-Dependent TreeSHAP for a single compiled tree on validated row `row`,
-/// accumulating feature attributions into `phi[0..n_features]` using borrowed scratch `scratch`.
+/// Evaluates exact Path-Dependent TreeSHAP on an [`ObliviousTree`] (`D in 1..=16`, `V == 1` or
+/// `V >= 2`) using the `O(D)` hoisted `level_go_left` array and implicit complete binary tree.
+#[allow(clippy::too_many_arguments)]
+fn eval_oblivious_path_dependent_impl<const VECTOR: bool, R: RowHandle>(
+    tree_depth: usize,
+    splits: &[ObliviousSplit],
+    leaf_values: &[f64],
+    leaf_dim: usize,
+    cat_bitsets: &[u64],
+    r_left: &[f64],
+    r_right: &[f64],
+    row: R,
+    beta_weights: &BetaWeightTable,
+    scratch: &mut PdScratchRef<'_>,
+    out_stride: usize,
+    out_buf: &mut [f64],
+) -> Result<()> {
+    if tree_depth == 0 {
+        return Ok(());
+    }
+    let mut level_go_left = [false; MAX_OBLIVIOUS_DEPTH];
+    eval_oblivious_levels_goes_left(splits, cat_bitsets, row, &mut level_go_left)?;
+
+    let num_internal = (1usize << tree_depth) - 1;
+    scratch.m_lens[0] = 0;
+    scratch.coeffs[0] = 1.0;
+    scratch.stack[0] = PdStackEntry {
+        node: 0,
+        go_left: false,
+        stage: 0,
+    };
+    let mut stack_len = 1usize;
+
+    while stack_len > 0 {
+        let depth = stack_len - 1;
+        let top = scratch.stack[depth];
+        let node_idx = top.node as usize;
+
+        match top.stage {
+            0 => {
+                if depth == tree_depth {
+                    let leaf_id = node_idx - num_internal;
+                    if VECTOR {
+                        let base = leaf_id * leaf_dim;
+                        accumulate_leaf_vector(
+                            scratch,
+                            depth,
+                            &leaf_values[base..base + leaf_dim],
+                            out_stride,
+                            beta_weights,
+                            out_buf,
+                        )?;
+                    } else {
+                        accumulate_leaf(
+                            scratch,
+                            depth,
+                            leaf_values[leaf_id],
+                            beta_weights,
+                            out_buf,
+                        )?;
+                    }
+                    stack_len -= 1;
+                    continue;
+                }
+                let feat = splits[depth].feature;
+                let go_left = level_go_left[depth];
+                scratch.stack[depth].go_left = go_left;
+                scratch.stack[depth].stage = 1;
+                if extend_child(scratch, depth, feat, r_left[node_idx], go_left) {
+                    scratch.stack[stack_len] = PdStackEntry {
+                        node: (2 * node_idx + 1) as u32,
+                        go_left: false,
+                        stage: 0,
+                    };
+                    stack_len += 1;
+                }
+            }
+            1 => {
+                let feat = splits[depth].feature;
+                scratch.stack[depth].stage = 2;
+                if extend_child(scratch, depth, feat, r_right[node_idx], !top.go_left) {
+                    scratch.stack[stack_len] = PdStackEntry {
+                        node: (2 * node_idx + 2) as u32,
+                        go_left: false,
+                        stage: 0,
+                    };
+                    stack_len += 1;
+                }
+            }
+            _ => {
+                stack_len -= 1;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Evaluates exact scalar (`V == 1`) Path-Dependent TreeSHAP for a single compiled tree (`Flat`
+/// or `Oblivious`) on validated row `row`, accumulating feature attributions into
+/// `phi[0..n_features]` using borrowed scratch `scratch`.
 pub(crate) fn eval_tree_path_dependent_ref<R: RowHandle>(
     tree: &CompiledShapTree,
     row: R,
@@ -809,17 +970,42 @@ pub(crate) fn eval_tree_path_dependent_ref<R: RowHandle>(
     scratch: &mut PdScratchRef<'_>,
     phi: &mut [f64],
 ) -> Result<()> {
+    debug_assert_eq!(tree.leaf_dim, 1);
     if tree.max_depth == 0 {
         return Ok(());
     }
+    let nodes = match &tree.kind {
+        CompiledTreeKind::Flat { nodes, .. } => nodes.as_slice(),
+        CompiledTreeKind::Oblivious {
+            depth,
+            splits,
+            leaf_values,
+            ..
+        } => {
+            return eval_oblivious_path_dependent_impl::<false, R>(
+                *depth,
+                splits,
+                leaf_values,
+                1,
+                &tree.cat_bitsets,
+                &tree.r_left,
+                &tree.r_right,
+                row,
+                beta_weights,
+                scratch,
+                0,
+                phi,
+            );
+        }
+    };
+
     if tree.max_depth <= PD_FAST_MAX_DEPTH
         && tree.local_to_global.len() <= PD_FAST_MAX_LOCAL_FEATS
-        && eval_tree_pd_fast(tree, row, beta_weights, phi)
+        && eval_tree_pd_fast(nodes, tree, row, beta_weights, phi)
     {
         return Ok(());
     }
 
-    let nodes = &tree.nodes;
     let cat_bitsets = &tree.cat_bitsets;
     let r_left = &tree.r_left;
     let r_right = &tree.r_right;
@@ -843,6 +1029,121 @@ pub(crate) fn eval_tree_path_dependent_ref<R: RowHandle>(
             0 => {
                 if node.is_leaf() {
                     accumulate_leaf(scratch, depth, node.leaf_value(), beta_weights, phi)?;
+                    stack_len -= 1;
+                    continue;
+                }
+                let val = row.feature_f64(node.feature as usize);
+                let go_left = eval_node_goes_left_finite(node, cat_bitsets, val)?;
+                scratch.stack[depth].go_left = go_left;
+                scratch.stack[depth].stage = 1;
+                if extend_child(scratch, depth, node.feature, r_left[node_idx], go_left) {
+                    scratch.stack[stack_len] = PdStackEntry {
+                        node: node.left_child,
+                        go_left: false,
+                        stage: 0,
+                    };
+                    stack_len += 1;
+                }
+            }
+            1 => {
+                scratch.stack[depth].stage = 2;
+                if extend_child(
+                    scratch,
+                    depth,
+                    node.feature,
+                    r_right[node_idx],
+                    !top.go_left,
+                ) {
+                    scratch.stack[stack_len] = PdStackEntry {
+                        node: node.right_child(),
+                        go_left: false,
+                        stage: 0,
+                    };
+                    stack_len += 1;
+                }
+            }
+            _ => {
+                stack_len -= 1;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Evaluates exact single-pass multi-output (`V == K >= 2`) Path-Dependent TreeSHAP for a single
+/// compiled tree (`Flat` or `Oblivious`) on validated row `row`, accumulating attributions into
+/// `out_row[k * out_stride + feat]` for all `k in 0..K`.
+pub(crate) fn eval_tree_path_dependent_vec_ref<R: RowHandle>(
+    tree: &CompiledShapTree,
+    row: R,
+    beta_weights: &BetaWeightTable,
+    scratch: &mut PdScratchRef<'_>,
+    out_stride: usize,
+    out_row: &mut [f64],
+) -> Result<()> {
+    debug_assert!(tree.leaf_dim >= 2);
+    if tree.max_depth == 0 {
+        return Ok(());
+    }
+    let leaf_dim = tree.leaf_dim;
+    let (nodes, leaf_values) = match &tree.kind {
+        CompiledTreeKind::Flat { nodes, leaf_values } => (nodes.as_slice(), leaf_values.as_slice()),
+        CompiledTreeKind::Oblivious {
+            depth,
+            splits,
+            leaf_values,
+            ..
+        } => {
+            return eval_oblivious_path_dependent_impl::<true, R>(
+                *depth,
+                splits,
+                leaf_values,
+                leaf_dim,
+                &tree.cat_bitsets,
+                &tree.r_left,
+                &tree.r_right,
+                row,
+                beta_weights,
+                scratch,
+                out_stride,
+                out_row,
+            );
+        }
+    };
+
+    let cat_bitsets = &tree.cat_bitsets;
+    let r_left = &tree.r_left;
+    let r_right = &tree.r_right;
+
+    scratch.m_lens[0] = 0;
+    scratch.coeffs[0] = 1.0;
+    scratch.stack[0] = PdStackEntry {
+        node: 0,
+        go_left: false,
+        stage: 0,
+    };
+    let mut stack_len = 1usize;
+
+    while stack_len > 0 {
+        let depth = stack_len - 1;
+        let top = scratch.stack[depth];
+        let node_idx = top.node as usize;
+        let node = &nodes[node_idx];
+
+        match top.stage {
+            0 => {
+                if node.is_leaf() {
+                    let lid = node.leaf_id() as usize;
+                    let base = lid * leaf_dim;
+                    accumulate_leaf_vector(
+                        scratch,
+                        depth,
+                        &leaf_values[base..base + leaf_dim],
+                        out_stride,
+                        beta_weights,
+                        out_row,
+                    )?;
                     stack_len -= 1;
                     continue;
                 }
@@ -913,7 +1214,10 @@ mod tests {
         let mut v = vec![0.0_f64; n_masks];
 
         fn eval_coalition(tree: &CompiledShapTree, x: &[f64], mask: usize, idx: usize) -> f64 {
-            let node = &tree.nodes[idx];
+            let CompiledTreeKind::Flat { nodes, .. } = &tree.kind else {
+                unreachable!("flat test tree");
+            };
+            let node = &nodes[idx];
             if node.is_leaf() {
                 return node.leaf_value();
             }
@@ -1147,8 +1451,17 @@ mod tests {
         compiled.r_left[2] = 0.1;
         compiled.r_right[2] = 0.9;
         let mut phi_fb = [1.0_f64, 2.0_f64];
+        let CompiledTreeKind::Flat { nodes, .. } = &compiled.kind else {
+            unreachable!("flat test tree");
+        };
         assert!(
-            !eval_tree_pd_fast(&compiled, [1.0_f64, -1.0].as_slice(), &beta, &mut phi_fb),
+            !eval_tree_pd_fast(
+                nodes,
+                &compiled,
+                [1.0_f64, -1.0].as_slice(),
+                &beta,
+                &mut phi_fb
+            ),
             "must fail closed when fused sum overflows f64::MAX"
         );
         assert_eq!(
