@@ -11,7 +11,7 @@ This manifest records the measured `--release` benchmark results for ArborSum's 
   - Compiler & Profile: `rustc 1.100.0 (0ef1bc386 2026-11-09)` · `--release` (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `x86_64-linux`) · SIMD runtime=`[sse4.2, avx2, fma]`
 - **Hardware & OS:** `Intel(R) Core(TM) Ultra 9 285H` · `16` online / `14` L3-coherent CPUs (allowed `0-15`) · `30.3 GiB` RAM · `Linux 7.0.0-56-generic` · `governor=powersave` · `smt=off`
 - **Benchmark Config:** `scale=standard`, `threads=1T / 14T`, `repeats=3` (median reported), `spin_iters=32768`, `seed=42`
-- **Rival Versions (`uv` lockfile):** `catboost==1.2.10`, `lightgbm==4.7.0`, `xgboost==3.4.1`, `sklearn==1.10.0`, `shap==0.54.1`, `onnxruntime==1.32.0`, `onnxmltools==1.17.0`, `skl2onnx==1.21.0`, `lleaves==1.3.0`, `llvmlite==0.44.0`, `treelite==4.8.1`, `tl2cgen==1.0.0`, `ydf==0.17.0`, `python==3.12.12`, `numpy==2.5.5`, `scipy==1.18.1`
+- **Rival Versions (`uv` lockfile + R):** `catboost==1.2.10`, `lightgbm==4.7.0`, `xgboost==3.4.1`, `sklearn==1.10.0`, `shap==0.54.1`, `onnxruntime==1.32.0`, `onnxmltools==1.17.0`, `skl2onnx==1.21.0`, `lleaves==1.3.0`, `llvmlite==0.44.0`, `treelite==4.8.1`, `tl2cgen==1.0.0`, `ydf==0.17.0`, `python==3.12.12`, `numpy==2.5.5`, `scipy==1.18.1`; R (`d1d51f1`): `R==4.5.2`, `ranger==0.18.0`, `grf==2.6.1`, `jsonlite==2.0.0`, `Matrix==1.7.4`
 - **Workspace Verification Gates (`34618f2`):**
   - `cargo fmt --all -- --check`: **PASS**
   - `cargo clippy --workspace --all-targets -- -D warnings`: **PASS (`0` warnings)**
@@ -173,9 +173,19 @@ In addition to the imported LightGBM/XGBoost parity table in [Cross-Ecosystem Pa
 
 ---
 
-## 5. Optional R Rivals Note (`bench-r-rivals`)
+## 5. R Forest Rivals (`bench-r-rivals`, `d1d51f1`, `R 4.5.2`, `ranger 0.18.0`, `grf 2.6.1`)
 
-During this release verification run, `Rscript` was present on the host, but R packages `ranger` and `grf` were not installed in host `.libPaths()` (`ranger=FALSE, grf=FALSE`), so `bench-r-rivals` exited cleanly with `R package 'ranger' is not installed in .libPaths()`. Forest accuracy and speed parity against `scikit-learn` (`Exact` CART, RF, `Exact`/`Hist` ExtraTrees, Isolation Forest) were verified in full via `bench-rivals` Suite 2 (`et-reg` `arborsum-exact` `1.01574` RMSE beating both `arborsum-hist` `1.02015` and `sklearn` `1.04817`). To include R `ranger`/`grf` comparisons on a host with those R packages installed, run `bench-r-rivals` below.
+Quiet serialized `--release` run (`scale=standard`, `threads=1T / 14T`, `repeats=3`, `seed=42`):
+
+| Suite / Workload | Engine | Accuracy / Metric | Train 1T (ms) | Train 14T (ms) | 1T / 14T vs Rival | Pred / Extract 14T (ms) |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: |
+| `standard-8k` `et-reg` (`64t`) | **`arborsum-exact`** / `ranger` | RMSE **`1.12772`** (`-0.83%`) vs `1.13713` | `91.98` / `379.34` | **`17.99`** / `187.64` | **`4.12× / 10.43×`** | **`0.788`** / `6.165` (`7.8×`) |
+| `large-50k` `et-reg` (`64t`) | **`arborsum-exact`** / `ranger` | RMSE **`1.22574`** (`-1.54%`) vs `1.24486` | `573.64` / `3001.39` | **`72.79`** / `1709.95` | **`5.23× / 23.49×`** | **`0.725`** / `17.171` (`23.7×`) |
+| `large-50k` `rf-reg` (`64t`) | `arborsum-hist` / **`exact`** / `ranger` | RMSE `0.8648` / **`0.8478`** (`-6.35%`) vs `0.9053` | `479.4` / `1123` / `4728` | **`56.89`** / `131.66` / `639.65` | **`9.86× / 11.24×`** (`hist`) | `1.257` / **`0.879`** / `17.438` |
+| `large-50k` `rf-clf` (`64t`) | **`arborsum-hist`** / `exact` / `ranger` | Acc **`0.7686`** / `0.7678` vs `0.7590` | `788.7` / `1894` / `5139` | **`114.01`** / `216.35` / `680.67` | **`6.52× / 5.97×`** (`hist`) | `1.150` / **`1.050`** / `26.418` |
+| `large-50k` `et-clf` (`64t`) | `arborsum-hist` / `exact` / `ranger` | Acc `0.6738` / `0.6692` vs `0.6750` | `459.9` / `697.1` / `2870` | **`74.25`** / `103.26` / `1862.06` | **`6.24× / 25.08×`** (`hist`) | **`1.018`** / `1.513` / `25.316` |
+| `honest-rf` (`8k×16, 200t`) | `arborsum-hist` / **`exact`** / `grf` | OOB $R^2$ **`0.91542`** / `0.91375` vs `0.91543` | `324.2` / **`311.2`** / `971.3` | `61.06` / **`36.63`** / `190.07` | **`3.12× / 5.19×`** (`exact`) | `3.368` / **`2.965`** / `47.223` (`15.9×`) |
+| `SparseKernelWeights` (`1k×8k`) | **`arborsum-exact`** / `hist` / `grf` | RowSum `0.00e0`, `W*y 7.99e-15` | **`38.71`** / `39.94` / `79.55` | **`15.21`** / `15.68` / `63.50` | **`2.06× / 4.17×`** (`exact`) | **`65.73 kQ/s`** vs `15.75 kQ/s` |
 
 ---
 

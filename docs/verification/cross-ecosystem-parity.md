@@ -6,7 +6,7 @@ All measurements below are taken directly from quiet serialized `--release` runs
 - **Build & Provenance:** `git 34618f2` (clean, `master`) across all suites (`bench-v02`, `bench-rivals`, and `bench-rivals-ext` `inference`, `real`, and `scale`) · `rustc 1.100.0 (0ef1bc386 2026-11-09)` · `release` (`x86_64-linux`) · SIMD runtime=`[sse4.2, avx2, fma]`
 - **Hardware:** `Intel(R) Core(TM) Ultra 9 285H` · `16` online / `14` L3-coherent CPUs (allowed `0-15`) · `30.3 GiB` RAM · `Linux 7.0.0-56-generic` · `governor=powersave` · `smt=off`
 - **Python Rival Environment:** `python==3.12.12`, `numpy==2.5.5`, `scipy==1.18.1`, `lightgbm==4.7.0`, `xgboost==3.4.1`, `catboost==1.2.10`, `sklearn==1.10.0`, `shap==0.54.1`, `onnxruntime==1.32.0`, `onnxmltools==1.17.0`, `skl2onnx==1.21.0`, `lleaves==1.3.0`, `llvmlite==0.44.0`, `treelite==4.8.1`, `tl2cgen==1.0.0`, `ydf==0.17.0`
-- **Optional R Rivals (`bench-r-rivals`):** `Rscript` was detected on the host, but R packages `ranger` and `grf` were not installed in host `.libPaths()` during this rerun (`ranger=FALSE, grf=FALSE`), so optional R forest comparisons were skipped (recorded in `bench-rivals` header and `bench-r-rivals` output).
+- **R Rival Environment (`bench-r-rivals`, `d1d51f1`):** `R==4.5.2`, `ranger==0.18.0`, `grf==2.6.1`, `jsonlite==2.0.0`, `Matrix==1.7.4` (live quiet `--release` run, `threads=1T / 14T`, `repeats=3`, `seed=42`).
 
 ---
 
@@ -130,6 +130,26 @@ Every task trains independently on shared deterministic splits (`1T` and `14T`, 
 
 - **Exact ExtraTrees (`v0.3`) Verdict:** `arborsum-exact` achieves **`1.01574`** RMSE on `et-reg` — beating both `arborsum-hist` (`1.02015`) and `sklearn` (`1.04817`) while training `3.69×` faster (`11.57 ms` vs `42.73 ms`) and predicting `20.3×` faster (`0.666 ms` vs `13.514 ms`) at `14T`.
 - **`v0.3` Forest Substrate Oracles:** `HistogramCustomForestBuilder` + `NodeRelabeler`, `SamplingStrategy::{Clustered, Stratified, Bootstrap, Subsample}` + `TreeGroupProvenance` (`paired_group_size`), and `SparseKernelWeights::weighted_quantiles_into` all pass independent scalar/dense oracle verification and `0`-ULP `1T == 14T` determinism in `bench-v02` Suites `4f`–`4g` and `cargo test --workspace`.
+
+### 3.3 R `ranger` (`0.18.0`) & R `grf` (`2.6.1`) Live Parity & Speed (`bench-r-rivals`, `d1d51f1`)
+
+| Tier (`N×P, T`) | Case | Engine | Metric | Test | OOB | Delta vs Rival | Train 1T / 14T (ms) | 1T / 14T vs Rival | Pred 1T / 14T (ms) |
+| :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `8k×16, 64t` | `rf-reg` | `arborsum-hist` / `exact` | `rmse` | **`0.79570`** / `0.82547` | `0.8080` / `0.8228` | `-1.54%` / `+2.15%` | `137.6/24.1` · `182.6/26.2` | `3.81×/3.33×` · `2.87×/3.06×` | `0.99/0.82` · `1.01/0.82` |
+| `8k×16, 64t` | `rf-reg` | `ranger` | `rmse` | `0.80813` | `0.8216` | — | `524.2 / 80.2` | — | `16.34 / 6.91` |
+| `8k×16, 64t` | `et-reg` (`v0.3`) | `arborsum-exact` / `hist` | `rmse` | **`1.12772`** / `1.15432` | **`1.1174`** / `1.1466` | **`-0.83%`** / `+1.51%` | `92.0/18.0` · `73.3/16.6` | **`4.12×/10.43×`** · `5.18×/11.31×` | `1.08/0.79` · `1.01/0.81` |
+| `8k×16, 64t` | `et-reg` | `ranger` | `rmse` | `1.13713` | `1.1320` | — | `379.3 / 187.6` | — | `14.63 / 6.17` |
+| `50k×20, 64t` | `rf-reg` | `arborsum-exact` / `hist` | `rmse` | **`0.84780`** / `0.86481` | **`0.8843`** / `0.8967` | **`-6.35%`** / `-4.48%` | `1123/131.7` · `479/56.9` | `4.21×/4.86×` · **`9.86×/11.24×`** | `2.55/0.88` · `2.50/1.26` |
+| `50k×20, 64t` | `rf-reg` | `ranger` | `rmse` | `0.90533` | `0.9417` | — | `4727.9 / 639.7` | — | `40.33 / 17.44` |
+| `50k×20, 64t` | `et-reg` (`v0.3`) | `arborsum-exact` / `hist` | `rmse` | **`1.22574`** / `1.25387` | **`1.2587`** / `1.2924` | **`-1.54%`** / `+0.72%` | `573.6/72.8` · `357.9/48.5` | **`5.23×/23.49×`** · `8.39×/35.23×` | `2.44/0.73` · `2.47/0.71` |
+| `50k×20, 64t` | `et-reg` | `ranger` | `rmse` | `1.24486` | `1.2745` | — | `3001.4 / 1710.0` | — | `37.14 / 17.17` |
+| `50k×20, 64t` | `rf-clf` / `et-clf` | `arborsum-hist` / `exact` | `acc` | `0.7686/0.7678` · `0.6738/0.6692` | — | `+1.26%/+1.16%` · `-0.18%/-0.86%` | `114/216` · `74.3/103.3` (`14T`) | `5.97×/3.15×` · `25.1×/18.0×` | `1.15/1.05` · `1.02/1.51` (`14T`) |
+| `8k×16, 200t` | `honest-rf` | `arborsum-hist` / `exact` | `oob R²` | `0.8425 / 0.8446` (`rmse`) | **`0.91542`** / `0.91375` | `grf 0.91543` | `324/61.1` · `311/36.6` | `3.00×/3.11×` · **`3.12×/5.19×`** | `4.48/3.37` · **`4.50/2.97`** |
+| `8k×16, 200t` | `honest-rf` | `grf` | `oob R²` | `0.83524` (`rmse`) | `0.91543` | — | `971.3 / 190.1` | — | `86.01 / 47.22` |
+| `1k×8k` | `kernel-weights` | `arborsum-exact` / `hist` | `CSR` | `RowSum 0.00e0` | `W*y 7.99e-15` | `grf 6.44e-15 / 2.49e-14` | **`38.7/15.2`** · `39.9/15.7` | **`2.06×/4.17×`** · `1.99×/4.05×` | `65.7 / 63.8 kQ/s` (`grf 15.8`) |
+
+- **R `ranger` ExtraTrees Gap Reversed:** Adding `SplitStrategy::Exact` (`O(m)` min/max random cutpoints without sorting) in `v0.3` completely eliminates the previous `Histogram` ExtraTrees RMSE gap (`+1.51%` on `8k`, `+0.72%` on `50k`) and **beats R `ranger` RMSE on both tiers (`-0.83%` on `8k`, `-1.54%` on `50k`)** while training **`10.4×–23.5×` faster** at `14T` and predicting **`7.8×–23.7×` faster**.
+- **R `grf` Honest & Kernel Weights Parity:** `arborsum-honest-hist` matches `grf` OOB $R^2$ to 5 significant digits (`0.91542` vs `0.91543`); `arborsum-honest-exact` trains **`5.19×` faster** (`36.6` vs `190.1 ms`), predicts **`15.9×` faster** (`2.97` vs `47.22 ms`), and extracts `SparseKernelWeights` **`4.17×` faster** (`65.7` vs `15.8 kQ/s`) with exact `0.00e0` row-sum conservation.
 
 ---
 
