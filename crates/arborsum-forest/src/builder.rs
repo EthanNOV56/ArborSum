@@ -52,6 +52,23 @@ const CANCELLATION_RATIO_LIMIT: f64 = 1_048_576.0;
 /// Maximum stack-allocated parallel dispatch wave width (zero heap allocations).
 const MAX_WAVE_SLOTS: usize = 64;
 
+/// Minimum `(node_rows * execution_groups)` histogram cell-updates per active worker thread
+/// required to amortize fork-join barrier synchronization and ordered-grad cache fills in
+/// standalone histogram CART (`n_trees == 1`).
+const MIN_HIST_CART_WORK_PER_THREAD: usize = 32_768;
+
+/// Computes the work-proportional active worker count (`1..=pool_threads.min(n_groups)`) for
+/// intra-node feature-parallel standalone histogram CART.
+#[inline]
+fn hist_cart_node_threads(pool_threads: usize, node_rows: usize, n_groups: usize) -> usize {
+    if pool_threads <= 1 || n_groups <= 1 || node_rows < 256 {
+        return 1;
+    }
+    let total_work = node_rows.saturating_mul(n_groups);
+    let work_threads = total_work / MIN_HIST_CART_WORK_PER_THREAD;
+    pool_threads.min(n_groups).min(work_threads).max(1)
+}
+
 /// Maximum per-worker `ClassHistPool` memory budget (`32 MiB`) before transparently switching to
 /// the L1d-compact 1-slot multiclass path.
 const MAX_MC_POOL_BYTES_PER_WORKER: usize = 32 * 1024 * 1024;
@@ -3168,7 +3185,8 @@ fn build_full_slot_histogram(
         };
         let (slot_bins, slot_counts) = hpool.get_slot_and_counts_mut(slot)?;
 
-        if pool.num_threads() <= 1 || groups.len() <= 1 || range.len < 256 {
+        let active_t = hist_cart_node_threads(pool.num_threads(), range.len, groups.len());
+        if active_t <= 1 {
             for &group in groups {
                 build_scalar_execution_group(
                     ctx,
@@ -3183,7 +3201,8 @@ fn build_full_slot_histogram(
             return Ok(());
         }
 
-        // Parallel zero-allocation dispatch across disjoint `ExecutionGroup` slice chunks.
+        // Parallel zero-allocation dispatch across disjoint `ExecutionGroup` slice chunks,
+        // waking only `active_t` workers via `broadcast_up_to` proportionally to node work.
         // Because `QuantizedDataset::build_leaf_hist_layout()` lays out `execution_groups`
         // contiguously in ascending slot order, we split `slot_bins` and `slot_counts` cleanly
         // into disjoint `&mut` sub-slices in waves of up to `MAX_WAVE_SLOTS`.
@@ -3223,8 +3242,14 @@ fn build_full_slot_histogram(
             }
 
             let err_slot: Mutex<Option<ArborError>> = Mutex::new(None);
-            pool.for_each_dynamic(wave_len, 1, |_tid, wrange| {
-                for w in wrange {
+            let next_w = core::sync::atomic::AtomicUsize::new(0);
+            let wave_threads = active_t.min(wave_len);
+            pool.broadcast_up_to(wave_threads, |_tid, _| {
+                loop {
+                    let w = next_w.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    if w >= wave_len {
+                        break;
+                    }
                     let taken = wave_slots[w]
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -4933,13 +4958,15 @@ fn compute_oob_parallel(
     let mut oob_out = vec![f64::NAN; n_rows * out_cols];
     let mut has_oob_row = vec![0u8; n_rows];
 
-    // Partition `oob_out` and `has_oob_row` into disjoint row chunks across `pool` (`0` unsafe).
-    let active_threads = pool.num_threads().min(n_rows.div_ceil(64).max(1));
+    // Partition `oob_out` and `has_oob_row` into 64-row word-aligned dynamic tasks across `pool`
+    // (`0` unsafe, tree-major inner loop in strict ascending `t = 0..n_trees` for `0`-ULP parity).
+    let active_threads = pool.num_threads().min(words_per_tree.max(1));
     let err_slot: Mutex<Option<ArborError>> = Mutex::new(None);
 
     if active_threads <= 1 {
-        eval_oob_row_chunk(
+        eval_oob_word_block(
             0,
+            words_per_tree,
             n_rows,
             dataset,
             quant_trees,
@@ -4951,33 +4978,43 @@ fn compute_oob_parallel(
             &mut has_oob_row,
         )?;
     } else {
-        type OobChunkSlot<'s> = Mutex<Option<(usize, usize, &'s mut [f64], &'s mut [u8])>>;
-        let mut chunks: Vec<OobChunkSlot<'_>> = Vec::with_capacity(active_threads);
-        let base = n_rows / active_threads;
-        let rem = n_rows % active_threads;
+        let target_tasks = active_threads.saturating_mul(4);
+        let words_per_task = (words_per_tree / target_tasks).clamp(1, 8);
+        let n_tasks = words_per_tree.div_ceil(words_per_task);
+        type OobTaskSlot<'s> = Mutex<Option<(usize, usize, &'s mut [f64], &'s mut [u8])>>;
+        let mut tasks: Vec<OobTaskSlot<'_>> = Vec::with_capacity(n_tasks);
         let mut rest_out = oob_out.as_mut_slice();
         let mut rest_flags = has_oob_row.as_mut_slice();
-        let mut row_cursor = 0usize;
-        for tid in 0..active_threads {
-            let chunk_rows = base + usize::from(tid < rem);
+        let mut w_cursor = 0usize;
+        while w_cursor < words_per_tree {
+            let w_end = (w_cursor + words_per_task).min(words_per_tree);
+            let r0 = w_cursor * 64;
+            let r1 = (w_end * 64).min(n_rows);
+            let chunk_rows = r1 - r0;
             let (my_out, tail_out) = rest_out.split_at_mut(chunk_rows * out_cols);
             let (my_flags, tail_flags) = rest_flags.split_at_mut(chunk_rows);
             rest_out = tail_out;
             rest_flags = tail_flags;
-            chunks.push(Mutex::new(Some((row_cursor, chunk_rows, my_out, my_flags))));
-            row_cursor += chunk_rows;
+            tasks.push(Mutex::new(Some((w_cursor, w_end, my_out, my_flags))));
+            w_cursor = w_end;
         }
 
-        pool.broadcast(|tid, _| {
-            if let Some(cell) = chunks.get(tid) {
-                let taken = cell
+        let next_task = core::sync::atomic::AtomicUsize::new(0);
+        pool.broadcast_up_to(active_threads.min(n_tasks), |_tid, _| {
+            loop {
+                let idx = next_task.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                if idx >= tasks.len() {
+                    break;
+                }
+                let taken = tasks[idx]
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .take();
-                if let Some((r0, len, my_out, my_flags)) = taken
-                    && let Err(e) = eval_oob_row_chunk(
-                        r0,
-                        len,
+                if let Some((w0, w1, my_out, my_flags)) = taken
+                    && let Err(e) = eval_oob_word_block(
+                        w0,
+                        w1,
+                        n_rows,
                         dataset,
                         quant_trees,
                         in_bag_bits,
@@ -4994,6 +5031,7 @@ fn compute_oob_parallel(
                     if eg.is_none() {
                         *eg = Some(e);
                     }
+                    return;
                 }
             }
         });
@@ -5062,9 +5100,10 @@ fn compute_oob_parallel(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn eval_oob_row_chunk(
-    row_start: usize,
-    chunk_rows: usize,
+fn eval_oob_word_block(
+    word_start: usize,
+    word_end: usize,
+    n_rows: usize,
     dataset: &QuantizedDataset,
     quant_trees: &[QuantTree],
     in_bag_bits: &[u64],
@@ -5074,87 +5113,116 @@ fn eval_oob_row_chunk(
     out_slice: &mut [f64],
     has_oob_slice: &mut [u8],
 ) -> Result<()> {
-    let n_trees = quant_trees.len();
-    for local_r in 0..chunk_rows {
-        let r = row_start + local_r;
-        let word_idx = r >> 6;
-        let bit_mask = 1u64 << (r & 63);
-        let row_out = &mut out_slice[local_r * out_cols..(local_r + 1) * out_cols];
+    let base_row = word_start * 64;
+    for word_idx in word_start..word_end {
+        let r0 = word_idx * 64;
+        let len = (n_rows - r0).min(64);
+        let valid_mask = if len == 64 {
+            u64::MAX
+        } else {
+            (1u64 << len) - 1
+        };
+        let local_base = r0 - base_row;
 
         match task {
             ForestTask::Regression => {
-                let mut sum_delta = 0.0_f64;
-                let mut cnt = 0usize;
+                let mut sums = [0.0_f64; 64];
+                let mut cnts = [0u32; 64];
                 for (t, qt) in quant_trees.iter().enumerate() {
-                    if (in_bag_bits[t * words_per_tree + word_idx] & bit_mask) == 0 {
-                        let leaf = qt.eval_leaf(dataset, r)?;
-                        sum_delta += leaf.unscaled_value;
-                        cnt += 1;
+                    let mut oob_bits = (!in_bag_bits[t * words_per_tree + word_idx]) & valid_mask;
+                    while oob_bits != 0 {
+                        let tz = oob_bits.trailing_zeros() as usize;
+                        oob_bits &= oob_bits - 1;
+                        let leaf = qt.eval_leaf(dataset, r0 + tz)?;
+                        sums[tz] += leaf.unscaled_value;
+                        cnts[tz] += 1;
                     }
                 }
-                if cnt > 0 {
-                    let mean_delta = if cnt == 1 {
-                        sum_delta
+                for tz in 0..len {
+                    let cnt = cnts[tz];
+                    let pos = local_base + tz;
+                    if cnt > 0 {
+                        out_slice[pos] = if cnt == 1 {
+                            sums[tz]
+                        } else {
+                            sums[tz] / f64::from(cnt)
+                        };
+                        has_oob_slice[pos] = 1;
                     } else {
-                        sum_delta / (cnt as f64)
-                    };
-                    row_out[0] = mean_delta;
-                    has_oob_slice[local_r] = 1;
-                } else {
-                    row_out[0] = f64::NAN;
-                    has_oob_slice[local_r] = 0;
+                        out_slice[pos] = f64::NAN;
+                        has_oob_slice[pos] = 0;
+                    }
                 }
             }
             ForestTask::BinaryClassification(_) => {
-                let mut sum_p1 = 0.0_f64;
-                let mut cnt = 0usize;
+                let mut sums = [0.0_f64; 64];
+                let mut cnts = [0u32; 64];
                 for (t, qt) in quant_trees.iter().enumerate() {
-                    if (in_bag_bits[t * words_per_tree + word_idx] & bit_mask) == 0 {
-                        let leaf = qt.eval_leaf(dataset, r)?;
-                        sum_p1 += leaf.unscaled_value;
-                        cnt += 1;
+                    let mut oob_bits = (!in_bag_bits[t * words_per_tree + word_idx]) & valid_mask;
+                    while oob_bits != 0 {
+                        let tz = oob_bits.trailing_zeros() as usize;
+                        oob_bits &= oob_bits - 1;
+                        let leaf = qt.eval_leaf(dataset, r0 + tz)?;
+                        sums[tz] += leaf.unscaled_value;
+                        cnts[tz] += 1;
                     }
                 }
-                if cnt > 0 {
-                    let p1 = if cnt == 1 {
-                        sum_p1
+                for tz in 0..len {
+                    let cnt = cnts[tz];
+                    let pos = local_base + tz;
+                    let row_out = &mut out_slice[pos * 2..(pos + 1) * 2];
+                    if cnt > 0 {
+                        let p1 = if cnt == 1 {
+                            sums[tz]
+                        } else {
+                            sums[tz] / f64::from(cnt)
+                        };
+                        row_out[0] = (1.0 - p1).max(0.0);
+                        row_out[1] = p1;
+                        has_oob_slice[pos] = 1;
                     } else {
-                        sum_p1 / (cnt as f64)
-                    };
-                    row_out[0] = (1.0 - p1).max(0.0);
-                    row_out[1] = p1;
-                    has_oob_slice[local_r] = 1;
-                } else {
-                    row_out.fill(f64::NAN);
-                    has_oob_slice[local_r] = 0;
+                        row_out.fill(f64::NAN);
+                        has_oob_slice[pos] = 0;
+                    }
                 }
             }
             ForestTask::MulticlassClassification { num_classes, .. } => {
-                row_out.fill(0.0);
-                let mut cnt = 0usize;
-                for t in 0..n_trees {
-                    if (in_bag_bits[t * words_per_tree + word_idx] & bit_mask) == 0 {
-                        let qt = &quant_trees[t];
-                        let leaf = qt.eval_leaf(dataset, r)?;
+                let block_out =
+                    &mut out_slice[local_base * num_classes..(local_base + len) * num_classes];
+                block_out.fill(0.0);
+                let mut cnts = [0u32; 64];
+                for (t, qt) in quant_trees.iter().enumerate() {
+                    let mut oob_bits = (!in_bag_bits[t * words_per_tree + word_idx]) & valid_mask;
+                    while oob_bits != 0 {
+                        let tz = oob_bits.trailing_zeros() as usize;
+                        oob_bits &= oob_bits - 1;
+                        let leaf = qt.eval_leaf(dataset, r0 + tz)?;
                         let lid = leaf.right_child_or_leaf_id as usize;
                         let probs =
                             &qt.unscaled_leaf_probs[lid * num_classes..(lid + 1) * num_classes];
+                        let row_out = &mut block_out[tz * num_classes..(tz + 1) * num_classes];
                         axpy(1.0, probs, row_out)?;
-                        cnt += 1;
+                        cnts[tz] += 1;
                     }
                 }
-                if cnt > 0 {
-                    if cnt > 1 {
-                        scal(1.0 / cnt as f64, row_out);
+                for tz in 0..len {
+                    let cnt = cnts[tz];
+                    let pos = local_base + tz;
+                    let row_out = &mut block_out[tz * num_classes..(tz + 1) * num_classes];
+                    if cnt > 0 {
+                        if cnt > 1 {
+                            scal(1.0 / f64::from(cnt), row_out);
+                        }
+                        has_oob_slice[pos] = 1;
+                    } else {
+                        row_out.fill(f64::NAN);
+                        has_oob_slice[pos] = 0;
                     }
-                    has_oob_slice[local_r] = 1;
-                } else {
-                    row_out.fill(f64::NAN);
-                    has_oob_slice[local_r] = 0;
                 }
             }
         }
     }
+    let _ = out_cols;
     Ok(())
 }
 

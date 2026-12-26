@@ -39,6 +39,38 @@ use crate::sampling::{SamplingStrategy, TreeGroupProvenance};
 /// configured thread pool rather than running inline on the calling thread.
 const CONVENIENCE_PARALLEL_PREDICT_WORK: usize = 8_192;
 
+/// Minimum matrix cells per worker thread before a one-shot standalone CART fit spawns
+/// additional OS worker threads (`16_384` cells = `64–128 KiB` per worker amortizes OS thread
+/// creation/teardown, quantization, and intra-tree barriers across `1..N` cores).
+const MIN_CART_ONE_SHOT_CELLS_PER_THREAD: usize = 16_384;
+
+/// Minimum matrix cells per worker thread for a one-shot pre-quantized standalone CART fit
+/// (no upfront quantization phase; matches `MIN_HIST_CART_WORK_PER_THREAD`).
+const MIN_CART_QUANTIZED_ONE_SHOT_CELLS_PER_THREAD: usize = 32_768;
+
+/// Constructs a work-proportionally sized one-shot [`ThreadPool`] for standalone single-tree
+/// CART convenience entrypoints (`fit_block*`, `fit_quantized*`), avoiding OS thread-spawn/join
+/// overhead when the input matrix cannot amortize all requested threads (`0`-ULP `1T == NT`).
+fn cart_one_shot_pool(
+    parallelism: &ParallelismConfig,
+    n_rows: usize,
+    n_cols: usize,
+    cells_per_thread: usize,
+) -> Result<ThreadPool> {
+    let requested = arborsum_core::CpuTopology::detect().resolve_num_threads(parallelism)?;
+    let work_cap = n_rows
+        .saturating_mul(n_cols)
+        .checked_div(cells_per_thread)
+        .unwrap_or(1)
+        .min(n_cols.max(1))
+        .max(1);
+    let capped = ParallelismConfig {
+        num_threads: Some(requested.min(work_cap).max(1)),
+        mode: parallelism.mode,
+    };
+    ThreadPool::from_config(&capped)
+}
+
 /// Maximum class count using stack scratch during single-row `predict_class_row_*` before falling
 /// back to a temporary heap buffer.
 const STACK_CLASS_PROBA_CAP: usize = 32;
@@ -1191,7 +1223,31 @@ macro_rules! impl_fitted_classifier_methods {
 /// Macro generating the symmetric `f32`/`f64`/`FloatSlice` and `*_with_pool` training entrypoints
 /// on all 6 supervised trainers.
 macro_rules! impl_supervised_trainer_entrypoints {
-    ($trainer:ident, $fitted:ident) => {
+    ($trainer:ident, $fitted:ident, cart) => {
+        impl_supervised_trainer_entrypoints!(
+            @inner $trainer,
+            $fitted,
+            |cfg: &ParallelismConfig, n_rows: usize, n_cols: usize| {
+                cart_one_shot_pool(cfg, n_rows, n_cols, MIN_CART_ONE_SHOT_CELLS_PER_THREAD)
+            },
+            |cfg: &ParallelismConfig, n_rows: usize, n_cols: usize| {
+                cart_one_shot_pool(cfg, n_rows, n_cols, MIN_CART_QUANTIZED_ONE_SHOT_CELLS_PER_THREAD)
+            }
+        );
+    };
+    ($trainer:ident, $fitted:ident, forest) => {
+        impl_supervised_trainer_entrypoints!(
+            @inner $trainer,
+            $fitted,
+            |cfg: &ParallelismConfig, _n_rows: usize, _n_cols: usize| {
+                ThreadPool::from_config(cfg)
+            },
+            |cfg: &ParallelismConfig, _n_rows: usize, _n_cols: usize| {
+                ThreadPool::from_config(cfg)
+            }
+        );
+    };
+    (@inner $trainer:ident, $fitted:ident, $block_pool:expr, $quant_pool:expr) => {
         impl $trainer {
             /// Fits from `view` with `f32` targets using the trainer's configured thread pool.
             ///
@@ -1203,7 +1259,7 @@ macro_rules! impl_supervised_trainer_entrypoints {
                 targets: &[f32],
                 options: ForestFitOptions<'_>,
             ) -> Result<$fitted> {
-                let pool = ThreadPool::from_config(&self.config.parallelism)?;
+                let pool = ($block_pool)(&self.config.parallelism, view.n_rows(), view.n_cols())?;
                 self.fit_block_with_pool(view, targets, options, &pool)
             }
 
@@ -1236,7 +1292,7 @@ macro_rules! impl_supervised_trainer_entrypoints {
                 targets: &[f64],
                 options: ForestFitOptions<'_>,
             ) -> Result<$fitted> {
-                let pool = ThreadPool::from_config(&self.config.parallelism)?;
+                let pool = ($block_pool)(&self.config.parallelism, view.n_rows(), view.n_cols())?;
                 self.fit_block_f64_with_pool(view, targets, options, &pool)
             }
 
@@ -1296,7 +1352,11 @@ macro_rules! impl_supervised_trainer_entrypoints {
                 targets: &[f32],
                 sample_weight: Option<&[f32]>,
             ) -> Result<$fitted> {
-                let pool = ThreadPool::from_config(&self.config.parallelism)?;
+                let pool = ($quant_pool)(
+                    &self.config.parallelism,
+                    dataset.n_rows(),
+                    dataset.n_features(),
+                )?;
                 self.fit_quantized_with_pool(dataset, mappers, targets, sample_weight, &pool)
             }
 
@@ -1336,7 +1396,11 @@ macro_rules! impl_supervised_trainer_entrypoints {
                 targets: &[f64],
                 sample_weight: Option<&[f64]>,
             ) -> Result<$fitted> {
-                let pool = ThreadPool::from_config(&self.config.parallelism)?;
+                let pool = ($quant_pool)(
+                    &self.config.parallelism,
+                    dataset.n_rows(),
+                    dataset.n_features(),
+                )?;
                 self.fit_quantized_f64_with_pool(dataset, mappers, targets, sample_weight, &pool)
             }
 
@@ -1508,7 +1572,7 @@ impl CartRegressor {
     }
 }
 
-impl_supervised_trainer_entrypoints!(CartRegressor, FittedCartRegressor);
+impl_supervised_trainer_entrypoints!(CartRegressor, FittedCartRegressor, cart);
 
 /// Fitted standalone CART regression model.
 #[derive(Clone, Debug)]
@@ -1683,7 +1747,7 @@ impl CartClassifier {
     }
 }
 
-impl_supervised_trainer_entrypoints!(CartClassifier, FittedCartClassifier);
+impl_supervised_trainer_entrypoints!(CartClassifier, FittedCartClassifier, cart);
 
 /// Fitted standalone CART classification model.
 #[derive(Clone, Debug)]
@@ -1859,7 +1923,7 @@ impl RandomForestRegressor {
     }
 }
 
-impl_supervised_trainer_entrypoints!(RandomForestRegressor, FittedRandomForestRegressor);
+impl_supervised_trainer_entrypoints!(RandomForestRegressor, FittedRandomForestRegressor, forest);
 
 /// Fitted Random Forest regression model.
 #[derive(Clone, Debug)]
@@ -2067,7 +2131,7 @@ impl RandomForestClassifier {
     }
 }
 
-impl_supervised_trainer_entrypoints!(RandomForestClassifier, FittedRandomForestClassifier);
+impl_supervised_trainer_entrypoints!(RandomForestClassifier, FittedRandomForestClassifier, forest);
 
 /// Fitted Random Forest classification model.
 #[derive(Clone, Debug)]
@@ -2264,7 +2328,7 @@ impl ExtraTreesRegressor {
     }
 }
 
-impl_supervised_trainer_entrypoints!(ExtraTreesRegressor, FittedExtraTreesRegressor);
+impl_supervised_trainer_entrypoints!(ExtraTreesRegressor, FittedExtraTreesRegressor, forest);
 
 /// Fitted Extremely Randomized Trees regression model.
 #[derive(Clone, Debug)]
@@ -2471,7 +2535,7 @@ impl ExtraTreesClassifier {
     }
 }
 
-impl_supervised_trainer_entrypoints!(ExtraTreesClassifier, FittedExtraTreesClassifier);
+impl_supervised_trainer_entrypoints!(ExtraTreesClassifier, FittedExtraTreesClassifier, forest);
 
 /// Fitted Extremely Randomized Trees classification model.
 #[derive(Clone, Debug)]

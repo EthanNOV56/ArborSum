@@ -18,17 +18,18 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::alloc::System;
 
 use arborsum_core::{
-    ArborError, BinningConfig, DeterminismConfig, FeatureKind, FlatTree, FloatSlice,
+    ArborError, BinningConfig, ColMajorView, DeterminismConfig, FeatureKind, FlatTree, FloatSlice,
     GradHessPrecision, QuantizedDataset, RowBlockView, RowMajorView, ThreadPool, WeightSlice,
     Xoshiro256PlusPlus,
 };
 use arborsum_forest::{
-    ClassificationCriterion, CustomFitError, ExactCustomForestBuilder, ExactCustomForestWorkspace,
-    ExactForestWorkspace, ExactSplitRule, ExtraTreesClassifier, ExtraTreesConfig,
-    ExtraTreesRegressor, FeatureHistogramView, ForestFitOptions, HistogramCustomForestBuilder,
-    HistogramCustomForestWorkspace, HistogramNodeContext, HistogramSplitChoice, HistogramSplitKind,
-    HistogramSplitRule, HonestConfig, IdentityRelabeler, MaxFeatures, NodeRelabeler,
-    NodeSplitContext, NumericalSplitChoice, RandomForestConfig, RandomForestRegressor,
+    CartClassifier, CartConfig, CartRegressor, ClassificationCriterion, CustomFitError,
+    ExactCustomForestBuilder, ExactCustomForestWorkspace, ExactForestWorkspace, ExactSplitRule,
+    ExtraTreesClassifier, ExtraTreesConfig, ExtraTreesRegressor, FeatureHistogramView,
+    ForestFitOptions, HistogramCustomForestBuilder, HistogramCustomForestWorkspace,
+    HistogramNodeContext, HistogramSplitChoice, HistogramSplitKind, HistogramSplitRule,
+    HonestConfig, IdentityRelabeler, MaxFeatures, NodeRelabeler, NodeSplitContext,
+    NumericalSplitChoice, RandomForestClassifier, RandomForestConfig, RandomForestRegressor,
     SortedNumericalFeature, SplitStrategy, TreeSampleSplit, binary_entropy_ln_split_gain,
     binary_entropy_split_gain, binary_gini_split_gain, binary_weighted_entropy,
     binary_weighted_entropy_ln, bitset_contains, mse_split_gain, multiclass_entropy_ln_split_gain,
@@ -1879,10 +1880,336 @@ fn run_exact_custom_forest_generic_ctx_determinism_and_zero_alloc() {
     assert!(l1 > 8);
 }
 
+fn run_opt_forest_packed_mult_mc_kernel_bitset_and_hist_cart_oracles() {
+    let pool1 = ThreadPool::new(1).unwrap();
+    let pool4 = ThreadPool::new(4).unwrap();
+    let mut rng = Xoshiro256PlusPlus::from_seed(0xF05E_5701);
+
+    // 1. Multiclass Exact RF + Exact ExtraTrees with `bootstrap = true` (`packed_mult`),
+    //    `mtry = Sqrt` (multi-tree fused presort), and OOB (64-row-word tree-major dynamic OOB):
+    //    strict `0`-ULP `1T == 4T` determinism and valid OOB accuracy.
+    {
+        let n_rows = 384usize;
+        let n_cols = 12usize;
+        let mut x = vec![0.0_f32; n_rows * n_cols];
+        let mut y_mc = vec![0.0_f32; n_rows];
+        for r in 0..n_rows {
+            for c in 0..n_cols {
+                x[r * n_cols + c] = ((rng.next_u64() as f64 / u64::MAX as f64) * 4.0 - 2.0) as f32;
+            }
+            let s = x[r * n_cols] + 0.7 * x[r * n_cols + 1] - 0.5 * x[r * n_cols + 2];
+            y_mc[r] = if s < -1.0 {
+                0.0
+            } else if s < 0.0 {
+                1.0
+            } else if s < 1.0 {
+                2.0
+            } else {
+                3.0
+            };
+        }
+        let view = RowMajorView::try_new(&x, n_rows, n_cols).unwrap();
+
+        let rf_cfg = RandomForestConfig::default()
+            .with_split_strategy(SplitStrategy::Exact)
+            .with_n_trees(16)
+            .with_max_depth(8)
+            .with_min_samples_leaf(3)
+            .with_max_features(MaxFeatures::Sqrt)
+            .with_bootstrap(true)
+            .with_oob_score(true)
+            .with_leaf_membership(true)
+            .with_seed(9101);
+        let rf1 = RandomForestClassifier::new(rf_cfg, ClassificationCriterion::Gini)
+            .unwrap()
+            .fit_block_with_pool(
+                RowBlockView::from(view),
+                &y_mc,
+                ForestFitOptions::new(),
+                &pool1,
+            )
+            .unwrap();
+        let rf4 = RandomForestClassifier::new(rf_cfg, ClassificationCriterion::Gini)
+            .unwrap()
+            .fit_block_with_pool(
+                RowBlockView::from(view),
+                &y_mc,
+                ForestFitOptions::new(),
+                &pool4,
+            )
+            .unwrap();
+        assert_trees_bit_exact(
+            "Exact MC RF packed_mult+presort 1T vs 4T",
+            rf1.ensemble().flat_trees().unwrap(),
+            rf4.ensemble().flat_trees().unwrap(),
+        );
+        assert_eq!(
+            rf1.oob_score().unwrap().to_bits(),
+            rf4.oob_score().unwrap().to_bits()
+        );
+        assert_f64_bit_exact(
+            "Exact MC RF OOB preds 1T vs 4T",
+            rf1.oob_decision_function().unwrap(),
+            rf4.oob_decision_function().unwrap(),
+        );
+        // Multiclass (`trees_stride == 4`) SparseKernelWeights `seq == 1T == 4T` parity.
+        let kw_mc_seq = rf4
+            .kernel_weights_block_seq(RowBlockView::from(view))
+            .unwrap();
+        let kw_mc_1t = rf4
+            .kernel_weights_block_with_pool(RowBlockView::from(view), &pool1)
+            .unwrap();
+        let kw_mc_4t = rf4
+            .kernel_weights_block_with_pool(RowBlockView::from(view), &pool4)
+            .unwrap();
+        assert_eq!(kw_mc_seq.indptr(), kw_mc_1t.indptr());
+        assert_eq!(kw_mc_seq.indices(), kw_mc_1t.indices());
+        assert_f64_bit_exact("MC kw seq vs 1T", kw_mc_seq.values(), kw_mc_1t.values());
+        assert_eq!(kw_mc_seq.indptr(), kw_mc_4t.indptr());
+        assert_eq!(kw_mc_seq.indices(), kw_mc_4t.indices());
+        assert_f64_bit_exact("MC kw seq vs 4T", kw_mc_seq.values(), kw_mc_4t.values());
+
+        let et_cfg = ExtraTreesConfig::default()
+            .with_split_strategy(SplitStrategy::Exact)
+            .with_n_trees(16)
+            .with_max_depth(8)
+            .with_min_samples_leaf(3)
+            .with_max_features(MaxFeatures::Sqrt)
+            .with_bootstrap(true)
+            .with_oob_score(true)
+            .with_seed(9102);
+        let et1 = ExtraTreesClassifier::new(et_cfg, ClassificationCriterion::Gini)
+            .unwrap()
+            .fit_block_with_pool(
+                RowBlockView::from(view),
+                &y_mc,
+                ForestFitOptions::new(),
+                &pool1,
+            )
+            .unwrap();
+        let et4 = ExtraTreesClassifier::new(et_cfg, ClassificationCriterion::Gini)
+            .unwrap()
+            .fit_block_with_pool(
+                RowBlockView::from(view),
+                &y_mc,
+                ForestFitOptions::new(),
+                &pool4,
+            )
+            .unwrap();
+        assert_trees_bit_exact(
+            "Exact MC ET bootstrap packed_mult 1T vs 4T",
+            et1.ensemble().flat_trees().unwrap(),
+            et4.ensemble().flat_trees().unwrap(),
+        );
+        assert_eq!(
+            et1.oob_score().unwrap().to_bits(),
+            et4.oob_score().unwrap().to_bits()
+        );
+    }
+
+    // 2. High-NNZ `SparseKernelWeights` (`n_train = 4_200 > 4096` multi-word `seen_l0` +
+    //    `total_nnz >= 8_192` Pass-2 dynamic parallel CSR scatter) across RowMajorF32,
+    //    RowMajorF64, and ColMajorF32 vs independent row-by-row dense oracle (`0`-ULP).
+    {
+        let n_train = 4_200usize;
+        let n_query = 128usize;
+        let n_cols = 8usize;
+        let mut x_tr = vec![0.0_f32; n_train * n_cols];
+        let mut y_tr = vec![0.0_f32; n_train];
+        for r in 0..n_train {
+            for c in 0..n_cols {
+                x_tr[r * n_cols + c] =
+                    ((rng.next_u64() as f64 / u64::MAX as f64) * 2.0 - 1.0) as f32;
+            }
+            y_tr[r] = 2.0 * x_tr[r * n_cols] - x_tr[r * n_cols + 1];
+        }
+        let mut x_q_f32 = vec![0.0_f32; n_query * n_cols];
+        let mut x_q_f64 = vec![0.0_f64; n_query * n_cols];
+        let mut x_q_col = vec![0.0_f32; n_query * n_cols];
+        for r in 0..n_query {
+            for c in 0..n_cols {
+                let v = ((rng.next_u64() as f64 / u64::MAX as f64) * 2.0 - 1.0) as f32;
+                x_q_f32[r * n_cols + c] = v;
+                x_q_f64[r * n_cols + c] = f64::from(v);
+                x_q_col[c * n_query + r] = v;
+            }
+        }
+        let tr_view = RowMajorView::try_new(&x_tr, n_train, n_cols).unwrap();
+        let rf = RandomForestRegressor::new(
+            RandomForestConfig::default()
+                .with_split_strategy(SplitStrategy::Exact)
+                .with_n_trees(24)
+                .with_max_depth(6)
+                .with_min_samples_leaf(12)
+                .with_honesty(Some(HonestConfig::default()))
+                .with_leaf_membership(true)
+                .with_seed(9103),
+        )
+        .unwrap()
+        .fit_block_with_pool(
+            RowBlockView::from(tr_view),
+            &y_tr,
+            ForestFitOptions::new(),
+            &pool4,
+        )
+        .unwrap();
+
+        let q_rm32 = RowBlockView::from(RowMajorView::try_new(&x_q_f32, n_query, n_cols).unwrap());
+        let q_rm64 = RowBlockView::from(RowMajorView::try_new(&x_q_f64, n_query, n_cols).unwrap());
+        let q_cm32 = RowBlockView::from(ColMajorView::try_new(&x_q_col, n_query, n_cols).unwrap());
+
+        let kw_seq = rf.kernel_weights_block_seq(q_rm32).unwrap();
+        let kw_1t = rf.kernel_weights_block_with_pool(q_rm32, &pool1).unwrap();
+        let kw_4t = rf.kernel_weights_block_with_pool(q_rm32, &pool4).unwrap();
+        let kw_f64 = rf.kernel_weights_block_with_pool(q_rm64, &pool4).unwrap();
+        let kw_col = rf.kernel_weights_block_with_pool(q_cm32, &pool4).unwrap();
+
+        assert!(
+            kw_4t.nnz() >= 8_192,
+            "expected Pass-2 parallel CSR path (>= 8192 NNZ), got {}",
+            kw_4t.nnz()
+        );
+        for (label, other) in [
+            ("1T", &kw_1t),
+            ("4T", &kw_4t),
+            ("RowMajorF64", &kw_f64),
+            ("ColMajorF32", &kw_col),
+        ] {
+            assert_eq!(kw_seq.indptr(), other.indptr(), "indptr mismatch ({label})");
+            assert_eq!(
+                kw_seq.indices(),
+                other.indices(),
+                "indices mismatch ({label})"
+            );
+            assert_f64_bit_exact(
+                &format!("kw values ({label})"),
+                kw_seq.values(),
+                other.values(),
+            );
+        }
+
+        // Independent dense row oracle check on sampled rows across `0..n_query`.
+        let mut dense_row = vec![0.0_f64; n_train];
+        for q in [0usize, 15, 16, 63, 64, n_query - 1] {
+            rf.kernel_weights_row_f32_into(&x_q_f32[q * n_cols..(q + 1) * n_cols], &mut dense_row)
+                .unwrap();
+            let (cols, vals) = kw_4t.row(q).unwrap();
+            let mut sum_w = 0.0_f64;
+            let mut pos = 0usize;
+            for (i, &dw) in dense_row.iter().enumerate() {
+                if dw != 0.0 {
+                    assert_eq!(cols[pos], i as u32);
+                    assert_eq!(vals[pos].to_bits(), dw.to_bits());
+                    sum_w += vals[pos];
+                    pos += 1;
+                }
+            }
+            assert_eq!(pos, cols.len());
+            assert!((sum_w - 1.0).abs() <= 1e-14);
+        }
+    }
+
+    // 3. Histogram CART work-proportional thread sizing: `0`-ULP `1T == 4T` across one-shot
+    //    `fit_row_major_f64` and caller-pool `fit_quantized_f64_with_pool`.
+    {
+        let n_rows = 2_048usize;
+        let n_cols = 16usize;
+        let mut x = vec![0.0_f64; n_rows * n_cols];
+        let mut y = vec![0.0_f64; n_rows];
+        for r in 0..n_rows {
+            for c in 0..n_cols {
+                x[r * n_cols + c] = (rng.next_u64() as f64 / u64::MAX as f64) * 4.0 - 2.0;
+            }
+            y[r] = 3.0 * x[r * n_cols] - 1.5 * x[r * n_cols + 1] + 0.25 * x[r * n_cols + 2];
+        }
+        let view = RowMajorView::try_new(&x, n_rows, n_cols).unwrap();
+        let c1 = CartRegressor::new(
+            CartConfig::default()
+                .with_split_strategy(SplitStrategy::Histogram)
+                .with_max_depth(8)
+                .with_min_samples_leaf(4)
+                .with_threads(1)
+                .with_seed(9104),
+        )
+        .unwrap();
+        let c4 = CartRegressor::new(
+            CartConfig::default()
+                .with_split_strategy(SplitStrategy::Histogram)
+                .with_max_depth(8)
+                .with_min_samples_leaf(4)
+                .with_threads(4)
+                .with_seed(9104),
+        )
+        .unwrap();
+        let m1 = c1.fit_row_major_f64(view, &y).unwrap();
+        let m4 = c4.fit_row_major_f64(view, &y).unwrap();
+        assert_trees_bit_exact(
+            "Hist CART one-shot 1T vs 4T",
+            m1.ensemble().flat_trees().unwrap(),
+            m4.ensemble().flat_trees().unwrap(),
+        );
+
+        let det = DeterminismConfig {
+            seed: 9104,
+            deterministic: true,
+            ..DeterminismConfig::default()
+        };
+        let (qds, mappers) = QuantizedDataset::from_block(
+            RowBlockView::from(view),
+            &vec![FeatureKind::Numerical; n_cols],
+            &BinningConfig::default(),
+            &det,
+            &pool4,
+        )
+        .unwrap();
+        let mq1 = c1
+            .fit_quantized_f64_with_pool(&qds, &mappers, &y, None, &pool1)
+            .unwrap();
+        let mq4 = c4
+            .fit_quantized_f64_with_pool(&qds, &mappers, &y, None, &pool4)
+            .unwrap();
+        assert_trees_bit_exact(
+            "Hist CART quantized_with_pool 1T vs 4T",
+            mq1.ensemble().flat_trees().unwrap(),
+            mq4.ensemble().flat_trees().unwrap(),
+        );
+
+        let y_cls: Vec<f64> = y.iter().map(|&v| if v > 0.0 { 1.0 } else { 0.0 }).collect();
+        let cc1 = CartClassifier::new(
+            CartConfig::default()
+                .with_split_strategy(SplitStrategy::Histogram)
+                .with_max_depth(8)
+                .with_min_samples_leaf(4)
+                .with_threads(1)
+                .with_seed(9105),
+            ClassificationCriterion::Gini,
+        )
+        .unwrap();
+        let cc4 = CartClassifier::new(
+            CartConfig::default()
+                .with_split_strategy(SplitStrategy::Histogram)
+                .with_max_depth(8)
+                .with_min_samples_leaf(4)
+                .with_threads(4)
+                .with_seed(9105),
+            ClassificationCriterion::Gini,
+        )
+        .unwrap();
+        let mc1 = cc1.fit_row_major_f64(view, &y_cls).unwrap();
+        let mc4 = cc4.fit_row_major_f64(view, &y_cls).unwrap();
+        assert_trees_bit_exact(
+            "Hist CART classifier one-shot 1T vs 4T",
+            mc1.ensemble().flat_trees().unwrap(),
+            mc4.ensemble().flat_trees().unwrap(),
+        );
+    }
+}
+
 #[test]
 fn v03_exact_et_and_custom_forest_oracle_suite() {
     run_exact_extratrees_independent_oracle_determinism_and_adversarial_scales();
     run_histogram_split_rule_mse_matches_builtin_histogram_rf_zero_ulp();
     run_non_invariant_node_relabeler_strictly_bypasses_subtraction_and_matches_oracle_zero_ulp();
     run_exact_custom_forest_generic_ctx_determinism_and_zero_alloc();
+    run_opt_forest_packed_mult_mc_kernel_bitset_and_hist_cart_oracles();
 }

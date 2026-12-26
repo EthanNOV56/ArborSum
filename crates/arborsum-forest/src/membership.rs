@@ -11,11 +11,12 @@
 //! `0`-ULP `1T == NT == seq` determinism, and clears only touched entries in
 //! $O(\text{nnz}_q \log \text{nnz}_q)$.
 
+use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::Mutex;
 
 use arborsum_core::{
     ArborError, CacheLineAligned, CsrView, FlatTree, FloatElement, PerThreadScratch, Result,
-    RowBlockView, ThreadPool, TreeEnsemble, canonicalize_f64, check_slice_shape,
+    RowBlockView, RowMajorView, ThreadPool, TreeEnsemble, canonicalize_f64, check_slice_shape,
     validate_row_block_no_inf, validate_slice_no_inf,
 };
 
@@ -1309,128 +1310,334 @@ pub(crate) fn eval_kernel_weights_row_into<T: FloatElement>(
     Ok(())
 }
 
-struct ChunkCsr {
-    row_lengths: Vec<usize>,
-    indices: Vec<u32>,
-    values: Vec<f64>,
-}
+/// Minimum total CSR non-zeros before parallelizing Pass-2 CSR copy & chunk deallocation.
+const PARALLEL_CSR_COPY_MIN_NNZ: usize = 8_192;
 
-fn eval_kernel_weights_chunk(
+/// Routes `b_len` query rows starting at `r0` into row-major `leaf_ids[..b_len * n_trees]`.
+///
+/// For dense row-major inputs with `trees_stride == 1`, delegates to `arborsum-core`'s 8-wide
+/// SIMD `predict_leaf_matrix_seq_into` on a zero-copy sub-view so every worker stays L1d-hot
+/// while preserving outer dynamic work-stealing across heterogeneous P/E cores.
+#[allow(clippy::too_many_arguments)]
+fn route_block_leaves(
     ensemble: &TreeEnsemble,
+    trees: &[FlatTree],
     trees_stride: usize,
-    mem: &ForestLeafMembership,
+    n_trees: usize,
     view: RowBlockView<'_>,
     r0: usize,
-    chunk_rows: usize,
+    b_len: usize,
+    leaf_ids: &mut [u32],
     context: &'static str,
-) -> Result<ChunkCsr> {
-    let n_trees = mem.n_trees();
-    let n_train = mem.n_train_rows();
-    let trees = ensemble
-        .flat_trees()
-        .ok_or_else(|| ArborError::InvalidData {
-            context,
-            reason: "ForestLeafMembership requires a FlatTree ensemble".to_string(),
-        })?;
-    let denom = n_trees as f64;
+) -> Result<()> {
+    if trees_stride == 1 && ensemble.num_trees() == n_trees {
+        match view {
+            RowBlockView::RowMajorF32(v) => {
+                let n_cols = v.n_cols();
+                let sub = RowMajorView::try_new(
+                    &v.data()[r0 * n_cols..(r0 + b_len) * n_cols],
+                    b_len,
+                    n_cols,
+                )?;
+                return ensemble.predict_leaf_matrix_seq_into(
+                    RowBlockView::RowMajorF32(sub),
+                    &mut leaf_ids[..b_len * n_trees],
+                );
+            }
+            RowBlockView::RowMajorF64(v) => {
+                let n_cols = v.n_cols();
+                let sub = RowMajorView::try_new(
+                    &v.data()[r0 * n_cols..(r0 + b_len) * n_cols],
+                    b_len,
+                    n_cols,
+                )?;
+                return ensemble.predict_leaf_matrix_seq_into(
+                    RowBlockView::RowMajorF64(sub),
+                    &mut leaf_ids[..b_len * n_trees],
+                );
+            }
+            _ => {}
+        }
+    }
+    route_block_leaves_tree_major(
+        trees,
+        trees_stride,
+        n_trees,
+        view,
+        r0,
+        b_len,
+        leaf_ids,
+        context,
+    )
+}
 
-    let mut acc = vec![0.0_f64; n_train];
-    let mut seen = vec![0u8; n_train];
-    let mut touched: Vec<u32> = Vec::new();
-    let mut row_lengths = Vec::with_capacity(chunk_rows);
-    let mut indices = Vec::new();
-    let mut values = Vec::new();
+/// Fast numerical-only leaf-ID traversal for `FlatTree`s with no categorical splits (`0`-ULP
+/// identical to [`eval_leaf_id_unchecked_inf`]).
+#[inline]
+fn eval_leaf_id_numerical_unchecked_inf<F>(tree: &FlatTree, get_feature: F) -> u32
+where
+    F: Fn(usize) -> f64,
+{
+    let nodes = tree.nodes();
+    let mut idx = 0usize;
+    loop {
+        let node = &nodes[idx];
+        if node.is_leaf() {
+            return node.leaf_id();
+        }
+        let raw_val = get_feature(node.feature as usize);
+        let is_missing = raw_val.is_nan()
+            || (node.is_zero_as_missing()
+                && raw_val.abs() <= arborsum_core::TreeNode::LGB_ZERO_THRESHOLD);
+        let goes_left = if is_missing {
+            node.default_left()
+        } else if node.is_strict_lt() {
+            raw_val < node.threshold()
+        } else {
+            raw_val <= node.threshold()
+        };
+        idx = if goes_left {
+            node.left_child as usize
+        } else {
+            node.right_child() as usize
+        };
+    }
+}
 
-    macro_rules! process_query_row {
-        ($get_feat:expr) => {{
-            for t in 0..n_trees {
-                let lid = eval_leaf_id_unchecked_inf(&trees[t * trees_stride], $get_feat, context)?
-                    as usize;
-                let (rows, weights) = mem.leaf_members_unchecked(t, lid);
-                for (&i, &w) in rows.iter().zip(weights.iter()) {
-                    let iu = i as usize;
-                    if seen[iu] == 0 {
-                        seen[iu] = 1;
-                        touched.push(i);
+/// Two-level hierarchical bitset Sparse Accumulator (`SPA`) that accumulates weights in strict
+/// ascending tree order and emits strictly ascending `(col_idx, weight)` CSR entries without
+/// sorting or clearing untouched `acc` entries (`0`-ULP identical to dense accumulation).
+struct KernelSpa {
+    acc: Vec<f64>,
+    seen_l1: Vec<u64>,
+    seen_l0: Vec<u64>,
+}
+
+impl KernelSpa {
+    fn new(n_train: usize) -> Self {
+        let n_l1 = n_train.div_ceil(64);
+        let n_l0 = n_l1.div_ceil(64);
+        Self {
+            acc: vec![0.0_f64; n_train],
+            seen_l1: vec![0u64; n_l1],
+            seen_l0: vec![0u64; n_l0],
+        }
+    }
+
+    #[inline]
+    fn accumulate_row_leaves(&mut self, mem: &ForestLeafMembership, row_leaves: &[u32]) {
+        let acc = self.acc.as_mut_slice();
+        let seen_l1 = self.seen_l1.as_mut_slice();
+        let seen_l0 = self.seen_l0.as_mut_slice();
+        for (t, &lid) in row_leaves.iter().enumerate() {
+            let (rows, weights) = mem.leaf_members_unchecked(t, lid as usize);
+            for (&i, &w) in rows.iter().zip(weights.iter()) {
+                let iu = i as usize;
+                let w_idx = iu >> 6;
+                let bit = 1u64 << (iu & 63);
+                let prev = seen_l1[w_idx];
+                if (prev & bit) == 0 {
+                    if prev == 0 {
+                        seen_l0[w_idx >> 6] |= 1u64 << (w_idx & 63);
                     }
+                    seen_l1[w_idx] = prev | bit;
+                    // `0.0 + w` matches zero-initialized `acc[iu] += w` even for `-0.0`.
+                    acc[iu] = 0.0_f64 + w;
+                } else {
                     acc[iu] += w;
                 }
             }
-            touched.sort_unstable();
-            row_lengths.push(touched.len());
-            for &i in &touched {
-                let iu = i as usize;
-                indices.push(i);
-                values.push(acc[iu] / denom);
-                acc[iu] = 0.0;
-                seen[iu] = 0;
-            }
-            touched.clear();
-        }};
+        }
     }
 
+    #[inline]
+    fn emit_sorted_row(
+        &mut self,
+        denom: f64,
+        indices: &mut Vec<u32>,
+        values: &mut Vec<f64>,
+    ) -> usize {
+        let start_nnz = indices.len();
+        let acc = self.acc.as_slice();
+        let seen_l1 = self.seen_l1.as_mut_slice();
+        for (l0_idx, l0_slot) in self.seen_l0.iter_mut().enumerate() {
+            let mut l0_bits = *l0_slot;
+            if l0_bits == 0 {
+                continue;
+            }
+            *l0_slot = 0;
+            let w_base = l0_idx << 6;
+            while l0_bits != 0 {
+                let tz0 = l0_bits.trailing_zeros() as usize;
+                l0_bits &= l0_bits - 1;
+                let w_idx = w_base + tz0;
+                let mut bits = seen_l1[w_idx];
+                seen_l1[w_idx] = 0;
+                let col_base = (w_idx << 6) as u32;
+                while bits != 0 {
+                    let tz1 = bits.trailing_zeros();
+                    bits &= bits - 1;
+                    let col = col_base + tz1;
+                    indices.push(col);
+                    values.push(acc[col as usize] / denom);
+                }
+            }
+        }
+        indices.len() - start_nnz
+    }
+}
+
+/// Routes `b_len` query rows starting at `r0` tree-major through `trees[t * trees_stride]`
+/// into row-major `leaf_ids[local_r * n_trees + t]` (`len >= b_len * n_trees`).
+#[allow(clippy::too_many_arguments)]
+fn route_block_leaves_tree_major(
+    trees: &[FlatTree],
+    trees_stride: usize,
+    n_trees: usize,
+    view: RowBlockView<'_>,
+    r0: usize,
+    b_len: usize,
+    leaf_ids: &mut [u32],
+    context: &'static str,
+) -> Result<()> {
     match view {
         RowBlockView::RowMajorF32(v) => {
             let n_cols = v.n_cols();
             let data = v.data();
-            for local_r in 0..chunk_rows {
-                let r = r0 + local_r;
-                let row = &data[r * n_cols..(r + 1) * n_cols];
-                process_query_row!(|f| f64::from(row[f]));
+            for t in 0..n_trees {
+                let tree = &trees[t * trees_stride];
+                if tree.cat_bitsets().is_empty() {
+                    for local_r in 0..b_len {
+                        let r = r0 + local_r;
+                        let row = &data[r * n_cols..(r + 1) * n_cols];
+                        leaf_ids[local_r * n_trees + t] =
+                            eval_leaf_id_numerical_unchecked_inf(tree, |f| f64::from(row[f]));
+                    }
+                } else {
+                    for local_r in 0..b_len {
+                        let r = r0 + local_r;
+                        let row = &data[r * n_cols..(r + 1) * n_cols];
+                        leaf_ids[local_r * n_trees + t] =
+                            eval_leaf_id_unchecked_inf(tree, |f| f64::from(row[f]), context)?;
+                    }
+                }
             }
         }
         RowBlockView::RowMajorF64(v) => {
             let n_cols = v.n_cols();
             let data = v.data();
-            for local_r in 0..chunk_rows {
-                let r = r0 + local_r;
-                let row = &data[r * n_cols..(r + 1) * n_cols];
-                process_query_row!(|f| row[f]);
+            for t in 0..n_trees {
+                let tree = &trees[t * trees_stride];
+                if tree.cat_bitsets().is_empty() {
+                    for local_r in 0..b_len {
+                        let r = r0 + local_r;
+                        let row = &data[r * n_cols..(r + 1) * n_cols];
+                        leaf_ids[local_r * n_trees + t] =
+                            eval_leaf_id_numerical_unchecked_inf(tree, |f| row[f]);
+                    }
+                } else {
+                    for local_r in 0..b_len {
+                        let r = r0 + local_r;
+                        let row = &data[r * n_cols..(r + 1) * n_cols];
+                        leaf_ids[local_r * n_trees + t] =
+                            eval_leaf_id_unchecked_inf(tree, |f| row[f], context)?;
+                    }
+                }
             }
         }
         RowBlockView::ColMajorF32(v) => {
-            for local_r in 0..chunk_rows {
-                let r = r0 + local_r;
-                process_query_row!(|f| v.get(r, f).map_or(0.0, FloatElement::to_f64));
+            for t in 0..n_trees {
+                let tree = &trees[t * trees_stride];
+                if tree.cat_bitsets().is_empty() {
+                    for local_r in 0..b_len {
+                        let r = r0 + local_r;
+                        leaf_ids[local_r * n_trees + t] =
+                            eval_leaf_id_numerical_unchecked_inf(tree, |f| {
+                                v.get(r, f).map_or(0.0, FloatElement::to_f64)
+                            });
+                    }
+                } else {
+                    for local_r in 0..b_len {
+                        let r = r0 + local_r;
+                        leaf_ids[local_r * n_trees + t] = eval_leaf_id_unchecked_inf(
+                            tree,
+                            |f| v.get(r, f).map_or(0.0, FloatElement::to_f64),
+                            context,
+                        )?;
+                    }
+                }
             }
         }
         RowBlockView::ColMajorF64(v) => {
-            for local_r in 0..chunk_rows {
-                let r = r0 + local_r;
-                process_query_row!(|f| v.get(r, f).unwrap_or(0.0));
+            for t in 0..n_trees {
+                let tree = &trees[t * trees_stride];
+                if tree.cat_bitsets().is_empty() {
+                    for local_r in 0..b_len {
+                        let r = r0 + local_r;
+                        leaf_ids[local_r * n_trees + t] =
+                            eval_leaf_id_numerical_unchecked_inf(tree, |f| {
+                                v.get(r, f).unwrap_or(0.0)
+                            });
+                    }
+                } else {
+                    for local_r in 0..b_len {
+                        let r = r0 + local_r;
+                        leaf_ids[local_r * n_trees + t] = eval_leaf_id_unchecked_inf(
+                            tree,
+                            |f| v.get(r, f).unwrap_or(0.0),
+                            context,
+                        )?;
+                    }
+                }
             }
         }
         RowBlockView::CsrF32(v) => {
-            for local_r in 0..chunk_rows {
+            for local_r in 0..b_len {
                 let r = r0 + local_r;
                 let (cols, vals) = v.row(r)?;
-                process_query_row!(|f| match cols.binary_search(&(f as u32)) {
-                    Ok(pos) => f64::from(vals[pos]),
-                    Err(_) => 0.0,
-                });
+                for t in 0..n_trees {
+                    let tree = &trees[t * trees_stride];
+                    leaf_ids[local_r * n_trees + t] = eval_leaf_id_unchecked_inf(
+                        tree,
+                        |f| match cols.binary_search(&(f as u32)) {
+                            Ok(pos) => f64::from(vals[pos]),
+                            Err(_) => 0.0,
+                        },
+                        context,
+                    )?;
+                }
             }
         }
         RowBlockView::CsrF64(v) => {
-            for local_r in 0..chunk_rows {
+            for local_r in 0..b_len {
                 let r = r0 + local_r;
                 let (cols, vals) = v.row(r)?;
-                process_query_row!(|f| match cols.binary_search(&(f as u32)) {
-                    Ok(pos) => vals[pos],
-                    Err(_) => 0.0,
-                });
+                for t in 0..n_trees {
+                    let tree = &trees[t * trees_stride];
+                    leaf_ids[local_r * n_trees + t] = eval_leaf_id_unchecked_inf(
+                        tree,
+                        |f| match cols.binary_search(&(f as u32)) {
+                            Ok(pos) => vals[pos],
+                            Err(_) => 0.0,
+                        },
+                        context,
+                    )?;
+                }
             }
         }
     }
-
-    Ok(ChunkCsr {
-        row_lengths,
-        indices,
-        values,
-    })
+    Ok(())
 }
 
-/// Evaluates sparse batch forest kernel weights over any [`RowBlockView`] using per-worker SPA
-/// buffers (`pool == None` runs pool-free sequentially on the calling thread; `0`-ULP
+struct BlockCsr {
+    row_lengths: Vec<usize>,
+    indices: Vec<u32>,
+    values: Vec<f64>,
+}
+
+/// Evaluates sparse batch forest kernel weights over any [`RowBlockView`] using per-worker
+/// two-level bitset SPA buffers, dynamic work-stealing across query blocks, and parallel Pass-2
+/// CSR scatter (`pool == None` runs pool-free sequentially on the calling thread; `0`-ULP
 /// `1T == NT == seq`).
 pub(crate) fn eval_kernel_weights_block(
     ensemble: &TreeEnsemble,
@@ -1448,10 +1655,17 @@ pub(crate) fn eval_kernel_weights_block(
             actual: view.n_cols(),
         });
     }
-    validate_row_block_no_inf(view, pool, context)?;
+    let trees = ensemble
+        .flat_trees()
+        .ok_or_else(|| ArborError::InvalidData {
+            context,
+            reason: "ForestLeafMembership requires a FlatTree ensemble".to_string(),
+        })?;
 
     let n_query = view.n_rows();
     let n_train = mem.n_train_rows();
+    let n_trees = mem.n_trees();
+    validate_row_block_no_inf(view, pool, context)?;
     if n_query == 0 {
         return Ok(SparseKernelWeights {
             n_query_rows: 0,
@@ -1465,79 +1679,227 @@ pub(crate) fn eval_kernel_weights_block(
     let n_parts = match pool {
         Some(p)
             if p.num_threads() > 1
-                && n_query.saturating_mul(mem.n_trees()) >= PARALLEL_KERNEL_MIN_WORK =>
+                && n_query.saturating_mul(n_trees) >= PARALLEL_KERNEL_MIN_WORK =>
         {
             p.num_threads().min(n_query).min(MAX_KERNEL_WORKERS)
         }
         _ => 1,
     };
 
+    let denom = n_trees as f64;
+
     if n_parts <= 1 {
-        let chunk =
-            eval_kernel_weights_chunk(ensemble, trees_stride, mem, view, 0, n_query, context)?;
+        // Amortize tree-node cache loads on 1T by routing up to 256 queries per SIMD batch
+        // (capped to keep the temporary leaf-ID buffer <= 8 MiB).
+        let seq_block_rows = (2_097_152 / n_trees.max(1)).clamp(16, 256).min(n_query);
+        let mut spa = KernelSpa::new(n_train);
         let mut indptr = Vec::with_capacity(n_query + 1);
         indptr.push(0usize);
+        let mut indices = Vec::new();
+        let mut values = Vec::new();
         let mut cursor = 0usize;
-        for len in chunk.row_lengths {
-            cursor += len;
-            indptr.push(cursor);
+        let mut leaf_buf = vec![0u32; seq_block_rows * n_trees];
+        let mut r0 = 0usize;
+        while r0 < n_query {
+            let b_len = (n_query - r0).min(seq_block_rows);
+            route_block_leaves(
+                ensemble,
+                trees,
+                trees_stride,
+                n_trees,
+                view,
+                r0,
+                b_len,
+                &mut leaf_buf,
+                context,
+            )?;
+            for local_r in 0..b_len {
+                let row_leaves = &leaf_buf[local_r * n_trees..(local_r + 1) * n_trees];
+                spa.accumulate_row_leaves(mem, row_leaves);
+                let row_nnz = spa.emit_sorted_row(denom, &mut indices, &mut values);
+                if r0 == 0 && local_r == 0 && n_query > 1 {
+                    let est = (row_nnz + row_nnz / 4 + 16).saturating_mul(n_query - 1);
+                    indices.reserve(est);
+                    values.reserve(est);
+                }
+                cursor += row_nnz;
+                indptr.push(cursor);
+            }
+            r0 += b_len;
+        }
+
+        return Ok(SparseKernelWeights {
+            n_query_rows: n_query,
+            n_train_rows: n_train,
+            indptr,
+            indices,
+            values,
+        });
+    }
+
+    let pool = pool.expect("n_parts > 1 requires Some(pool)");
+    let target_blocks = n_parts.saturating_mul(4);
+    let raw_block = (n_query / target_blocks).clamp(1, 32);
+    // Align blocks >= 8 down to a multiple of 8 so 8-wide SIMD leaf routing runs tail-free.
+    let block_rows = if raw_block >= 8 {
+        raw_block & !7
+    } else {
+        raw_block
+    };
+    let n_blocks = n_query.div_ceil(block_rows);
+    let block_slots: Vec<Mutex<Option<BlockCsr>>> =
+        (0..n_blocks).map(|_| Mutex::new(None)).collect();
+    let err_slots: [CacheLineAligned<Mutex<Option<ArborError>>>; MAX_KERNEL_WORKERS] =
+        [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_KERNEL_WORKERS];
+    let next_block = AtomicUsize::new(0);
+
+    pool.broadcast_up_to(n_parts, |tid, _| {
+        let mut spa = KernelSpa::new(n_train);
+        let mut local_leaf_buf = vec![0u32; block_rows * n_trees];
+        let mut est_row_nnz = 0usize;
+
+        loop {
+            let b = next_block.fetch_add(1, AtomicOrdering::Relaxed);
+            if b >= n_blocks {
+                break;
+            }
+            let r0 = b * block_rows;
+            let b_len = (n_query - r0).min(block_rows);
+            let mut row_lengths = Vec::with_capacity(b_len);
+            let init_cap = if est_row_nnz > 0 {
+                (est_row_nnz + est_row_nnz / 4 + 16).saturating_mul(b_len)
+            } else {
+                0
+            };
+            let mut b_indices = Vec::with_capacity(init_cap);
+            let mut b_values = Vec::with_capacity(init_cap);
+
+            if let Err(e) = route_block_leaves(
+                ensemble,
+                trees,
+                trees_stride,
+                n_trees,
+                view,
+                r0,
+                b_len,
+                &mut local_leaf_buf,
+                context,
+            ) {
+                let mut guard = err_slots[tid]
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.is_none() {
+                    *guard = Some(e);
+                }
+                return;
+            }
+            for local_r in 0..b_len {
+                let row_leaves = &local_leaf_buf[local_r * n_trees..(local_r + 1) * n_trees];
+                spa.accumulate_row_leaves(mem, row_leaves);
+                let row_nnz = spa.emit_sorted_row(denom, &mut b_indices, &mut b_values);
+                if est_row_nnz == 0 && b_len > 1 {
+                    est_row_nnz = row_nnz.max(1);
+                    let rem_est =
+                        (est_row_nnz + est_row_nnz / 4 + 16).saturating_mul(b_len - 1 - local_r);
+                    b_indices.reserve(rem_est);
+                    b_values.reserve(rem_est);
+                } else if row_nnz > est_row_nnz {
+                    est_row_nnz = row_nnz;
+                }
+                row_lengths.push(row_nnz);
+            }
+
+            *block_slots[b]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(BlockCsr {
+                row_lengths,
+                indices: b_indices,
+                values: b_values,
+            });
+        }
+    });
+
+    for slot in err_slots.iter().take(n_parts) {
+        if let Some(err) = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            return Err(err);
+        }
+    }
+
+    let mut blocks = Vec::with_capacity(n_blocks);
+    let mut indptr = Vec::with_capacity(n_query + 1);
+    indptr.push(0usize);
+    let mut total_nnz = 0usize;
+    for (b, slot) in block_slots.into_iter().enumerate() {
+        let block = slot
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ok_or_else(|| ArborError::InvalidData {
+                context,
+                reason: format!("missing parallel kernel weight block {b}"),
+            })?;
+        for &len in &block.row_lengths {
+            total_nnz += len;
+            indptr.push(total_nnz);
+        }
+        blocks.push(block);
+    }
+
+    if total_nnz < PARALLEL_CSR_COPY_MIN_NNZ {
+        let mut indices = Vec::with_capacity(total_nnz);
+        let mut values = Vec::with_capacity(total_nnz);
+        for block in blocks {
+            indices.extend_from_slice(&block.indices);
+            values.extend_from_slice(&block.values);
         }
         return Ok(SparseKernelWeights {
             n_query_rows: n_query,
             n_train_rows: n_train,
             indptr,
-            indices: chunk.indices,
-            values: chunk.values,
+            indices,
+            values,
         });
     }
 
-    let pool = pool.expect("n_parts > 1 requires Some(pool)");
-    let chunk_slots: [CacheLineAligned<Mutex<Option<Result<ChunkCsr>>>>; MAX_KERNEL_WORKERS] =
-        [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_KERNEL_WORKERS];
-    let base = n_query / n_parts;
-    let rem = n_query % n_parts;
+    // Dynamic parallel Pass-2 CSR scatter + parallel block deallocation: `vec![0; total_nnz]`
+    // allocates zeroed virtual pages in O(1) via `calloc`/`mmap` for large buffers, while workers
+    // dynamically claim block slices to touch/copy and drop `BlockCsr`s without P/E tail stalls.
+    let mut indices = vec![0u32; total_nnz];
+    let mut values = vec![0.0_f64; total_nnz];
+    type CopyTask<'a> = Mutex<Option<(BlockCsr, &'a mut [u32], &'a mut [f64])>>;
+    let mut copy_tasks: Vec<CopyTask<'_>> = Vec::with_capacity(n_blocks);
+    let mut rest_idx = indices.as_mut_slice();
+    let mut rest_val = values.as_mut_slice();
+    for blk in blocks {
+        let len = blk.indices.len();
+        let (my_idx, tail_idx) = rest_idx.split_at_mut(len);
+        let (my_val, tail_val) = rest_val.split_at_mut(len);
+        rest_idx = tail_idx;
+        rest_val = tail_val;
+        copy_tasks.push(Mutex::new(Some((blk, my_idx, my_val))));
+    }
 
-    pool.broadcast(|tid, _| {
-        if tid < n_parts {
-            let r0 = tid * base + tid.min(rem);
-            let len = base + usize::from(tid < rem);
-            let res =
-                eval_kernel_weights_chunk(ensemble, trees_stride, mem, view, r0, len, context);
-            *chunk_slots[tid]
+    let next_copy = AtomicUsize::new(0);
+    pool.broadcast_up_to(n_parts.min(n_blocks), |_tid, _| {
+        loop {
+            let b = next_copy.fetch_add(1, AtomicOrdering::Relaxed);
+            if b >= copy_tasks.len() {
+                break;
+            }
+            let taken = copy_tasks[b]
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(res);
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some((blk, dst_idx, dst_val)) = taken {
+                dst_idx.copy_from_slice(&blk.indices);
+                dst_val.copy_from_slice(&blk.values);
+                // `blk` drops here on the worker thread, parallelizing chunk deallocation.
+            }
         }
     });
-
-    let mut chunks = Vec::with_capacity(n_parts);
-    let mut total_nnz = 0usize;
-    for slot in chunk_slots.iter().take(n_parts) {
-        let res = slot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-            .ok_or_else(|| ArborError::InvalidData {
-                context,
-                reason: "missing parallel kernel weight chunk".to_string(),
-            })?;
-        let chunk = res?;
-        total_nnz += chunk.indices.len();
-        chunks.push(chunk);
-    }
-
-    let mut indptr = Vec::with_capacity(n_query + 1);
-    indptr.push(0usize);
-    let mut indices = Vec::with_capacity(total_nnz);
-    let mut values = Vec::with_capacity(total_nnz);
-    let mut cursor = 0usize;
-    for chunk in chunks {
-        for len in chunk.row_lengths {
-            cursor += len;
-            indptr.push(cursor);
-        }
-        indices.extend_from_slice(&chunk.indices);
-        values.extend_from_slice(&chunk.values);
-    }
 
     Ok(SparseKernelWeights {
         n_query_rows: n_query,
