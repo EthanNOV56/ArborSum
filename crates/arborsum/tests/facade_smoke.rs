@@ -520,9 +520,9 @@ fn m5_t23_custom_objective_and_custom_higher_is_better_metric_with_early_stoppin
 #[test]
 fn m6_facade_codecs_cross_framework_interop_extended_routing_and_determinism() {
     assert_eq!(io::ARBOR_FORMAT_VERSION, 3);
-    assert_eq!(GBDT_SECTION_VERSION, 2);
+    assert_eq!(GBDT_SECTION_VERSION, 3);
     assert_eq!(GBDT_MODEL_JSON_FORMAT, "arborsum.gbdt_model.v1");
-    assert_eq!(GBDT_MODEL_JSON_VERSION, 2);
+    assert_eq!(GBDT_MODEL_JSON_VERSION, 3);
 
     // 1. Train categorical + NaN binary model with early stopping and round-trip via .arbor & JSON.
     let cat_ds = SyntheticDataset::generate(&SyntheticSpec {
