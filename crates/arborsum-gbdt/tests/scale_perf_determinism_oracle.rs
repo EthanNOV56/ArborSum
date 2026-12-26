@@ -16,10 +16,14 @@ use arborsum_core::config::{
     BinningConfig, BoostingConfig, DeterminismConfig, ObjectiveSpec, ParallelMode,
 };
 use arborsum_core::dataset::{ColMajorView, CsrView, QuantizedDataset, RowMajorView};
-use arborsum_core::kernels::{QuantileRenewalParams, solve_regularized_weighted_quantile_in_place};
+use arborsum_core::kernels::{
+    LambdaRankScratch, QuantileRenewalParams, compute_lambdarank_gradients_with_scratch_slice,
+    compute_poisson_gradients_slice, eval_ndcg_loss_with_scratch, eval_poisson_loss_slice,
+    solve_regularized_weighted_quantile_in_place,
+};
 use arborsum_core::parallel::ThreadPool;
 use arborsum_core::rng::Xoshiro256PlusPlus;
-use arborsum_core::types::FeatureKind;
+use arborsum_core::types::{FeatureKind, FloatSlice, GradHessF64};
 use arborsum_gbdt::{
     FitOptions, GbdtBooster, GbdtModel, GbdtWorkspace, estimate_quantized_training_memory,
 };
@@ -806,5 +810,756 @@ fn quantile_and_l1_parallel_leaf_renewal_zero_ulp_1t_to_14t_across_scales() {
         } else {
             ref_mono = Some(preds);
         }
+    }
+}
+
+/// Independent naive `f64` reference oracle for clamped log-link Poisson loss, gradient, and
+/// Hessian (shares zero helpers with `arborsum_core::kernels::objective`).
+fn independent_poisson_sample_oracle(y: f64, score: f64) -> (f64, f64, f64) {
+    const CLAMP: f64 = 50.0;
+    const HESS_FLOOR: f64 = 1e-16;
+    let fc = score.clamp(-CLAMP, CLAMP);
+    let mu = fc.exp();
+    let loss = mu - y * fc;
+    let grad = mu - y;
+    let hess = if mu > HESS_FLOOR { mu } else { HESS_FLOOR };
+    (loss, grad, hess)
+}
+
+#[test]
+fn poisson_independent_oracle_adversarial_scales_and_1t_4t_14t_zero_ulp() {
+    let pool1 = ThreadPool::new(1).unwrap();
+    let pool4 = ThreadPool::new(4).unwrap();
+    let pool14 = ThreadPool::new(14).unwrap();
+    let det = DeterminismConfig {
+        seed: 7070,
+        deterministic: true,
+        deterministic_row_block_size: 256,
+    };
+
+    // 1. Direct kernel oracle: constant-score plateaus (exercising adjacent-score exp cache),
+    //    clamped margins (±19, ±50, ±500), ±0.0, zero weights, and extreme target/weight scales.
+    let mut rng = Xoshiro256PlusPlus::from_seed(0x9015_5011_0001);
+    let n = 4_096usize;
+    let mut scores = Vec::with_capacity(n);
+    for i in 0..n {
+        let s = match i {
+            0..=511 => 1.25_f64, // long constant plateau (iter-0 uniform score pattern)
+            512..=519 => -0.0_f64,
+            520..=527 => 0.0_f64,
+            528 => -19.0,
+            529 => 19.0,
+            530 => -200.0,
+            531 => 200.0,
+            532 => -1000.0,
+            533 => 1000.0,
+            534..=600 => -18.5,
+            _ if i % 7 == 0 => scores[i - 1], // short repeated runs
+            _ => rng.next_f64() * 26.0 - 13.0,
+        };
+        scores.push(s);
+    }
+
+    for &scale in &[1e-50_f64, 1e-9, 1.0, 1e8, 1e13] {
+        let targets: Vec<f64> = (0..n)
+            .map(|i| match i % 5 {
+                0 => 0.0,
+                1 => -0.0,
+                _ => (rng.next_f64() * 5.0) * scale,
+            })
+            .collect();
+        let weights: Vec<f64> = (0..n)
+            .map(|i| {
+                if i % 13 == 0 {
+                    0.0
+                } else {
+                    0.25 + rng.next_f64() * 3.0
+                }
+            })
+            .collect();
+
+        // Unweighted: independent oracle + 0-ULP 1T == 4T == 14T.
+        let mut gh1 = vec![GradHessF64::default(); n];
+        let mut gh4 = vec![GradHessF64::default(); n];
+        let mut gh14 = vec![GradHessF64::default(); n];
+        compute_poisson_gradients_slice(&scores, FloatSlice::F64(&targets), None, &mut gh1, &pool1)
+            .unwrap();
+        compute_poisson_gradients_slice(&scores, FloatSlice::F64(&targets), None, &mut gh4, &pool4)
+            .unwrap();
+        compute_poisson_gradients_slice(
+            &scores,
+            FloatSlice::F64(&targets),
+            None,
+            &mut gh14,
+            &pool14,
+        )
+        .unwrap();
+
+        for i in 0..n {
+            let (_, og, oh) = independent_poisson_sample_oracle(targets[i], scores[i]);
+            assert_eq!(gh1[i].grad.to_bits(), og.to_bits(), "scale={scale:e} i={i}");
+            assert_eq!(gh1[i].hess.to_bits(), oh.to_bits(), "scale={scale:e} i={i}");
+            assert_eq!(gh1[i].grad.to_bits(), gh4[i].grad.to_bits());
+            assert_eq!(gh1[i].hess.to_bits(), gh4[i].hess.to_bits());
+            assert_eq!(gh1[i].grad.to_bits(), gh14[i].grad.to_bits());
+            assert_eq!(gh1[i].hess.to_bits(), gh14[i].hess.to_bits());
+
+            // Central finite-difference verification on interior moderate-scale points.
+            if scale == 1.0 && scores[i].abs() < 8.0 && i < 640 && i % 17 == 0 {
+                let h1 = 1e-6;
+                let (lp, _, _) = independent_poisson_sample_oracle(targets[i], scores[i] + h1);
+                let (lm, _, _) = independent_poisson_sample_oracle(targets[i], scores[i] - h1);
+                let fd_g = (lp - lm) / (2.0 * h1);
+                let h2 = 1e-4;
+                let (lp2, _, _) = independent_poisson_sample_oracle(targets[i], scores[i] + h2);
+                let (lm2, _, _) = independent_poisson_sample_oracle(targets[i], scores[i] - h2);
+                let (l0, _, _) = independent_poisson_sample_oracle(targets[i], scores[i]);
+                let fd_h = (lp2 - 2.0 * l0 + lm2) / (h2 * h2);
+                assert!(
+                    (gh1[i].grad - fd_g).abs() <= 1e-7 * (1.0 + gh1[i].grad.abs()),
+                    "finite-diff grad mismatch at i={i}: {} vs {fd_g}",
+                    gh1[i].grad
+                );
+                assert!(
+                    (gh1[i].hess - fd_h).abs() <= 1e-6 * (1.0 + gh1[i].hess.abs()),
+                    "finite-diff hess mismatch at i={i}: {} vs {fd_h}",
+                    gh1[i].hess
+                );
+            }
+        }
+
+        let loss1 = eval_poisson_loss_slice(&scores, FloatSlice::F64(&targets), None, &det, &pool1)
+            .unwrap();
+        let loss4 = eval_poisson_loss_slice(&scores, FloatSlice::F64(&targets), None, &det, &pool4)
+            .unwrap();
+        let loss14 =
+            eval_poisson_loss_slice(&scores, FloatSlice::F64(&targets), None, &det, &pool14)
+                .unwrap();
+        assert_eq!(loss1.to_bits(), loss4.to_bits());
+        assert_eq!(loss1.to_bits(), loss14.to_bits());
+
+        // Weighted: independent oracle + 0-ULP 1T == 14T.
+        let mut wgh1 = vec![GradHessF64::default(); n];
+        let mut wgh14 = vec![GradHessF64::default(); n];
+        compute_poisson_gradients_slice(
+            &scores,
+            FloatSlice::F64(&targets),
+            Some(FloatSlice::F64(&weights)),
+            &mut wgh1,
+            &pool1,
+        )
+        .unwrap();
+        compute_poisson_gradients_slice(
+            &scores,
+            FloatSlice::F64(&targets),
+            Some(FloatSlice::F64(&weights)),
+            &mut wgh14,
+            &pool14,
+        )
+        .unwrap();
+        for i in 0..n {
+            if weights[i] == 0.0 {
+                assert_eq!(wgh1[i].grad.to_bits(), 0.0_f64.to_bits());
+                assert_eq!(wgh1[i].hess.to_bits(), 0.0_f64.to_bits());
+            } else {
+                let (_, og, oh) = independent_poisson_sample_oracle(targets[i], scores[i]);
+                assert_eq!(wgh1[i].grad.to_bits(), (og * weights[i]).to_bits());
+                assert_eq!(wgh1[i].hess.to_bits(), (oh * weights[i]).to_bits());
+            }
+            assert_eq!(wgh1[i].grad.to_bits(), wgh14[i].grad.to_bits());
+            assert_eq!(wgh1[i].hess.to_bits(), wgh14[i].hess.to_bits());
+        }
+        let wloss1 = eval_poisson_loss_slice(
+            &scores,
+            FloatSlice::F64(&targets),
+            Some(FloatSlice::F64(&weights)),
+            &det,
+            &pool1,
+        )
+        .unwrap();
+        let wloss14 = eval_poisson_loss_slice(
+            &scores,
+            FloatSlice::F64(&targets),
+            Some(FloatSlice::F64(&weights)),
+            &det,
+            &pool14,
+        )
+        .unwrap();
+        assert_eq!(wloss1.to_bits(), wloss14.to_bits());
+    }
+
+    // 2. End-to-end Poisson GBDT (exercises fast 4-wide `max_delta_step = Some(0.7)` numerical
+    //    split scanner, including 2^40-scale outlier sample weights + Auto/ColWise/RowWise 0-ULP).
+    let n_rows = 2_400usize;
+    let n_cols = 12usize;
+    let mut x = vec![0.0_f32; n_rows * n_cols];
+    let mut y = vec![0.0_f32; n_rows];
+    let mut extreme_w = vec![1.0_f64; n_rows];
+    for r in 0..n_rows {
+        let mut lin = 0.0_f64;
+        for c in 0..n_cols {
+            let v = (rng.next_f64() * 4.0 - 2.0) as f32;
+            x[r * n_cols + c] = v;
+            lin += f64::from(v) * if c % 3 == 0 { 0.35 } else { -0.18 };
+        }
+        y[r] = (lin.clamp(-3.0, 3.0).exp() * (0.5 + rng.next_f64())) as f32;
+        if r == 7 || r == 513 {
+            extreme_w[r] = 1.0e12; // triggers 2^20 cancellation fallback in right_sum_guarded
+        }
+    }
+    let view = RowMajorView::try_new(&x, n_rows, n_cols).unwrap();
+    let kinds = vec![FeatureKind::Numerical; n_cols];
+    let (qds, mappers) = QuantizedDataset::from_row_major_f32(
+        view,
+        &kinds,
+        &BinningConfig::default(),
+        &det,
+        &pool14,
+    )
+    .unwrap();
+
+    for mode in [
+        ParallelMode::Auto,
+        ParallelMode::ForceColWise,
+        ParallelMode::ForceRowWise,
+    ] {
+        let mut ref_model: Option<GbdtModel> = None;
+        let mut ref_preds: Option<Vec<f64>> = None;
+        for &(nt, pool) in &[(1usize, &pool1), (4, &pool4), (14, &pool14)] {
+            let mut cfg = BoostingConfig::poisson(0.7)
+                .with_n_estimators(12)
+                .with_learning_rate(0.1)
+                .with_leaf_wise(31, Some(6))
+                .with_min_child_samples(10)
+                .with_reg_lambda(1.0)
+                .with_threads(nt)
+                .with_parallel_mode(mode)
+                .with_deterministic(true);
+            cfg.determinism = det;
+            let model = GbdtBooster::new(cfg)
+                .unwrap()
+                .fit_quantized_with_pool(&qds, &mappers, &y, FitOptions::default(), pool)
+                .unwrap();
+            let preds = model.predict_row_major_f32(view).unwrap();
+            if let (Some(m0), Some(p0)) = (&ref_model, &ref_preds) {
+                assert_eq!(
+                    m0.ensemble(),
+                    model.ensemble(),
+                    "Poisson {mode:?} 1T != {nt}T"
+                );
+                assert_bits_eq(p0, &preds, &format!("Poisson {mode:?} 1T vs {nt}T preds"));
+            } else {
+                ref_model = Some(model);
+                ref_preds = Some(preds);
+            }
+        }
+    }
+
+    // Extreme 2^40-scale weight cancellation check under Poisson `max_delta_step`: 1T == 14T.
+    let y64: Vec<f64> = y.iter().map(|&v| f64::from(v)).collect();
+    let mut cfg_w = BoostingConfig::poisson(0.7)
+        .with_n_estimators(6)
+        .with_learning_rate(0.1)
+        .with_leaf_wise(15, Some(5))
+        .with_min_child_samples(5)
+        .with_threads(1)
+        .with_deterministic(true);
+    cfg_w.determinism = det;
+    let m_w1 = GbdtBooster::new(cfg_w.clone())
+        .unwrap()
+        .fit_quantized_f64_with_pool(
+            &qds,
+            &mappers,
+            &y64,
+            FitOptions::default().with_sample_weight_f64(&extreme_w),
+            &pool1,
+        )
+        .unwrap();
+    cfg_w.parallelism.num_threads = Some(14);
+    let m_w14 = GbdtBooster::new(cfg_w)
+        .unwrap()
+        .fit_quantized_f64_with_pool(
+            &qds,
+            &mappers,
+            &y64,
+            FitOptions::default().with_sample_weight_f64(&extreme_w),
+            &pool14,
+        )
+        .unwrap();
+    assert_eq!(m_w1.ensemble(), m_w14.ensemble());
+}
+
+/// Independent brute-force `O(m^2)` pairwise LambdaRank + NDCG@K oracle sharing zero helpers
+/// with `arborsum_core::kernels::objective`.
+fn independent_lambdarank_query_oracle(
+    q_scores: &[f64],
+    q_rels: &[u32],
+    w_q: f64,
+    ndcg_cut: usize,
+) -> (Vec<(f64, f64)>, f64) {
+    let m = q_scores.len();
+    let mut sorted_rels = q_rels.to_vec();
+    sorted_rels.sort_unstable_by(|a, b| b.cmp(a));
+    let limit = m.min(ndcg_cut);
+    let gain = |r: u32| -> f64 { ((1u64 << r) - 1) as f64 };
+    let disc = |rank: usize| -> f64 { 1.0 / ((rank + 2) as f64).log2() };
+    let mut idcg = 0.0_f64;
+    for (r, &rel) in sorted_rels.iter().take(limit).enumerate() {
+        if rel > 0 {
+            idcg += gain(rel) * disc(r);
+        }
+    }
+
+    let mut order: Vec<usize> = (0..m).collect();
+    order.sort_by(|&a, &b| q_scores[b].total_cmp(&q_scores[a]).then_with(|| a.cmp(&b)));
+
+    let ndcg = if idcg <= 0.0 {
+        1.0
+    } else {
+        let mut dcg = 0.0_f64;
+        for (r, &idx) in order.iter().take(limit).enumerate() {
+            if q_rels[idx] > 0 {
+                dcg += gain(q_rels[idx]) * disc(r);
+            }
+        }
+        (dcg / idcg).clamp(0.0, 1.0)
+    };
+
+    let min_rel = *q_rels.iter().min().unwrap_or(&0);
+    let max_rel = *q_rels.iter().max().unwrap_or(&0);
+    if m <= 1 || min_rel == max_rel || idcg <= 0.0 {
+        return (vec![(0.0, 0.0); m], ndcg);
+    }
+
+    let has_spread = q_scores[order[0]] > q_scores[order[m - 1]];
+    let mut g = vec![0.0_f64; m];
+    let mut h = vec![0.0_f64; m];
+    let mut sum_lambdas = 0.0_f64;
+    for (r_a, &a) in order.iter().enumerate().take(limit) {
+        for (r_b, &b) in order.iter().enumerate().take(m).skip(r_a + 1) {
+            if q_rels[a] == q_rels[b] {
+                continue;
+            }
+            let (hi, lo) = if q_rels[a] > q_rels[b] {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            let delta_ndcg =
+                (gain(q_rels[hi]) - gain(q_rels[lo])) * (disc(r_a) - disc(r_b)).abs() / idcg;
+            let raw_ds = q_scores[hi] - q_scores[lo];
+            let eff = if has_spread {
+                delta_ndcg / (0.01 + raw_ds.abs())
+            } else {
+                delta_ndcg
+            };
+            // Cancellation-free sigmoid (p, 1-p).
+            let (p, q) = if raw_ds >= 0.0 {
+                let e = (-raw_ds).exp();
+                (1.0 / (1.0 + e), e / (1.0 + e))
+            } else {
+                let e = raw_ds.exp();
+                (e / (1.0 + e), 1.0 / (1.0 + e))
+            };
+            let lam = -q * eff;
+            let curv = (p * q).max(1e-16) * eff;
+            g[hi] += lam;
+            g[lo] -= lam;
+            h[hi] += curv;
+            h[lo] += curv;
+            sum_lambdas += 2.0 * lam.abs();
+        }
+    }
+    let norm = if sum_lambdas > 0.0 {
+        (sum_lambdas.ln_1p() / sum_lambdas) / core::f64::consts::LN_2
+    } else {
+        1.0 / core::f64::consts::LN_2
+    };
+    let out = (0..m)
+        .map(|i| {
+            if w_q == 0.0 {
+                (0.0, 0.0)
+            } else {
+                (g[i] * norm * w_q, h[i] * norm * w_q)
+            }
+        })
+        .collect();
+    (out, ndcg)
+}
+
+#[test]
+fn lambdarank_uneven_groups_independent_oracle_and_1t_4t_14t_zero_ulp() {
+    let pool1 = ThreadPool::new(1).unwrap();
+    let pool4 = ThreadPool::new(4).unwrap();
+    let pool14 = ThreadPool::new(14).unwrap();
+    let det = DeterminismConfig {
+        seed: 8080,
+        deterministic: true,
+        deterministic_row_block_size: 256,
+    };
+
+    // Highly uneven group sizes spanning 1..130 rows across 80 queries (> MAX_PARALLEL_SLOTS = 64)
+    // including degenerate 1-row, all-zero, all-equal, score-tie, and zero-weight queries.
+    let size_pattern: [u32; 10] = [1, 2, 3, 7, 15, 20, 32, 65, 130, 5];
+    let mut groups = Vec::with_capacity(80);
+    for q in 0..80usize {
+        groups.push(size_pattern[q % size_pattern.len()]);
+    }
+    let total_rows: usize = groups.iter().map(|&g| g as usize).sum();
+
+    let mut rng = Xoshiro256PlusPlus::from_seed(0x1A1B_DA9A_0080);
+    let mut scores = Vec::with_capacity(total_rows);
+    let mut targets_f64 = Vec::with_capacity(total_rows);
+    let mut targets_f32 = Vec::with_capacity(total_rows);
+    let mut weights_f64 = Vec::with_capacity(total_rows);
+
+    for (q, &g) in groups.iter().enumerate() {
+        let m = g as usize;
+        let w_q = if q % 19 == 0 {
+            0.0
+        } else {
+            0.5 + (q % 5) as f64 * 0.75
+        };
+        for j in 0..m {
+            let rel: u32 = match q % 11 {
+                0 => 0, // all-zero relevance group
+                1 => 3, // all-equal positive relevance group
+                _ => (rng.next_u64() % 5) as u32,
+            };
+            let s = match q % 7 {
+                0 => 0.5,                                   // constant-score tie group (no score spread)
+                _ if j % 4 == 0 => ((j / 4) as f64) * 0.25, // partial ties
+                _ => rng.next_f64() * 8.0 - 4.0,
+            };
+            scores.push(s);
+            targets_f64.push(f64::from(rel));
+            targets_f32.push(rel as f32);
+            weights_f64.push(w_q);
+        }
+    }
+
+    let ndcg_cut = 10u32;
+    let mut scratch1 = LambdaRankScratch::try_from_groups(&groups, 1).unwrap();
+    let mut scratch4 = LambdaRankScratch::try_from_groups(&groups, 4).unwrap();
+    let mut scratch14 = LambdaRankScratch::try_from_groups(&groups, 14).unwrap();
+    let mut gh1 = vec![GradHessF64::default(); total_rows];
+    let mut gh4 = vec![GradHessF64::default(); total_rows];
+    let mut gh14 = vec![GradHessF64::default(); total_rows];
+
+    compute_lambdarank_gradients_with_scratch_slice(
+        &scores,
+        FloatSlice::F64(&targets_f64),
+        Some(FloatSlice::F64(&weights_f64)),
+        &groups,
+        ndcg_cut,
+        &mut gh1,
+        &mut scratch1,
+        &pool1,
+    )
+    .unwrap();
+    compute_lambdarank_gradients_with_scratch_slice(
+        &scores,
+        FloatSlice::F64(&targets_f64),
+        Some(FloatSlice::F64(&weights_f64)),
+        &groups,
+        ndcg_cut,
+        &mut gh4,
+        &mut scratch4,
+        &pool4,
+    )
+    .unwrap();
+    compute_lambdarank_gradients_with_scratch_slice(
+        &scores,
+        FloatSlice::F64(&targets_f64),
+        Some(FloatSlice::F64(&weights_f64)),
+        &groups,
+        ndcg_cut,
+        &mut gh14,
+        &mut scratch14,
+        &pool14,
+    )
+    .unwrap();
+
+    // 1. Compare every row against independent brute-force oracle AND check 0-ULP 1T == 4T == 14T.
+    let mut offset = 0usize;
+    let mut oracle_w_ndcg = 0.0_f64;
+    let mut oracle_w = 0.0_f64;
+    for &g in &groups {
+        let m = g as usize;
+        let q_rels: Vec<u32> = targets_f64[offset..offset + m]
+            .iter()
+            .map(|&v| v as u32)
+            .collect();
+        let w_q = weights_f64[offset];
+        let (expected_gh, q_ndcg) = independent_lambdarank_query_oracle(
+            &scores[offset..offset + m],
+            &q_rels,
+            w_q,
+            ndcg_cut as usize,
+        );
+        if w_q > 0.0 {
+            oracle_w_ndcg += w_q * q_ndcg;
+            oracle_w += w_q;
+        }
+        for (j, &(eg, eh)) in expected_gh.iter().enumerate().take(m) {
+            let idx = offset + j;
+            assert!(
+                (gh1[idx].grad - eg).abs() <= 1e-12 * (1.0 + eg.abs()),
+                "LambdaRank grad oracle mismatch at row {idx}: {} vs {eg}",
+                gh1[idx].grad
+            );
+            assert!(
+                (gh1[idx].hess - eh).abs() <= 1e-12 * (1.0 + eh.abs()),
+                "LambdaRank hess oracle mismatch at row {idx}: {} vs {eh}",
+                gh1[idx].hess
+            );
+            assert_eq!(gh1[idx].grad.to_bits(), gh4[idx].grad.to_bits());
+            assert_eq!(gh1[idx].hess.to_bits(), gh4[idx].hess.to_bits());
+            assert_eq!(gh1[idx].grad.to_bits(), gh14[idx].grad.to_bits());
+            assert_eq!(gh1[idx].hess.to_bits(), gh14[idx].hess.to_bits());
+        }
+        offset += m;
+    }
+
+    // 2. Multi-block parallel NDCG loss oracle + 0-ULP 1T == 4T == 14T.
+    let oracle_loss = (1.0 - oracle_w_ndcg / oracle_w).clamp(0.0, 1.0);
+    let loss1 = eval_ndcg_loss_with_scratch(
+        &scores,
+        FloatSlice::F64(&targets_f64),
+        Some(FloatSlice::F64(&weights_f64)),
+        &groups,
+        Some(ndcg_cut),
+        &det,
+        &mut scratch1,
+        &pool1,
+    )
+    .unwrap();
+    let loss4 = eval_ndcg_loss_with_scratch(
+        &scores,
+        FloatSlice::F64(&targets_f64),
+        Some(FloatSlice::F64(&weights_f64)),
+        &groups,
+        Some(ndcg_cut),
+        &det,
+        &mut scratch4,
+        &pool4,
+    )
+    .unwrap();
+    let loss14 = eval_ndcg_loss_with_scratch(
+        &scores,
+        FloatSlice::F64(&targets_f64),
+        Some(FloatSlice::F64(&weights_f64)),
+        &groups,
+        Some(ndcg_cut),
+        &det,
+        &mut scratch14,
+        &pool14,
+    )
+    .unwrap();
+    assert!(
+        (loss1 - oracle_loss).abs() <= 1e-12,
+        "NDCG loss oracle mismatch: {loss1} vs {oracle_loss}"
+    );
+    assert_eq!(loss1.to_bits(), loss4.to_bits());
+    assert_eq!(loss1.to_bits(), loss14.to_bits());
+
+    // 3. End-to-end LambdaRank GBDT fit on uneven groups: 0-ULP 1T == 4T == 14T.
+    let n_cols = 10usize;
+    let mut x = vec![0.0_f32; total_rows * n_cols];
+    for r in 0..total_rows {
+        let rel = f64::from(targets_f32[r]);
+        for c in 0..n_cols {
+            let signal = if c < 3 { rel * 0.45 } else { 0.0 };
+            x[r * n_cols + c] = (signal + rng.next_f64() * 2.0 - 1.0) as f32;
+        }
+    }
+    let view = RowMajorView::try_new(&x, total_rows, n_cols).unwrap();
+    let kinds = vec![FeatureKind::Numerical; n_cols];
+    let (qds, mappers) = QuantizedDataset::from_row_major_f32(
+        view,
+        &kinds,
+        &BinningConfig::default(),
+        &det,
+        &pool14,
+    )
+    .unwrap();
+
+    let mut ref_model: Option<GbdtModel> = None;
+    let mut ref_preds: Option<Vec<f64>> = None;
+    for &(nt, pool) in &[(1usize, &pool1), (4, &pool4), (14, &pool14)] {
+        let mut cfg = BoostingConfig::lambdarank(ndcg_cut)
+            .with_n_estimators(8)
+            .with_learning_rate(0.1)
+            .with_leaf_wise(23, Some(5))
+            .with_min_child_samples(10)
+            .with_threads(nt)
+            .with_deterministic(true);
+        cfg.determinism = det;
+        let model = GbdtBooster::new(cfg)
+            .unwrap()
+            .fit_quantized_with_pool(
+                &qds,
+                &mappers,
+                &targets_f32,
+                FitOptions::default().with_groups(&groups),
+                pool,
+            )
+            .unwrap();
+        let preds = model.predict_row_major_f32(view).unwrap();
+        if let (Some(m0), Some(p0)) = (&ref_model, &ref_preds) {
+            assert_eq!(
+                m0.ensemble(),
+                model.ensemble(),
+                "LambdaRank uneven groups 1T != {nt}T"
+            );
+            assert_bits_eq(
+                p0,
+                &preds,
+                &format!("LambdaRank uneven groups 1T vs {nt}T preds"),
+            );
+            let l0: Vec<f64> = m0.training_metrics().iter().map(|m| m.loss).collect();
+            let ln: Vec<f64> = model.training_metrics().iter().map(|m| m.loss).collect();
+            assert_bits_eq(
+                &l0,
+                &ln,
+                &format!("LambdaRank uneven groups 1T vs {nt}T loss history"),
+            );
+        } else {
+            ref_model = Some(model);
+            ref_preds = Some(preds);
+        }
+    }
+}
+
+#[test]
+fn force_row_wise_det_multiclass_k4_zero_ulp_1t_4t_14t_and_col_wise_parity() {
+    // Exercises multi-wave `build_det_multi_block_row_wise` + single-write parallel
+    // `merge_wave_into_slot` on K=4 MulticlassSoftmax and MulticlassOva across narrow and
+    // moderate widths, subsampling, colsampling, and 40 blocks/leaf (1T == 4T == 6T == 14T).
+    let n_rows = 4_800usize;
+    let n_cols = 14usize;
+    let mut rng = Xoshiro256PlusPlus::from_seed(0xE704_C400_4800);
+    let mut x = vec![0.0_f32; n_rows * n_cols];
+    let mut y = vec![0.0_f32; n_rows];
+
+    for r in 0..n_rows {
+        let mut acc = 0.0_f64;
+        for c in 0..n_cols {
+            let v = (rng.next_f64() * 6.0 - 3.0) as f32;
+            x[r * n_cols + c] = v;
+            acc += f64::from(v) * if c % 2 == 0 { 0.3 } else { -0.25 };
+        }
+        y[r] = (acc.rem_euclid(4.0).floor() as u32).min(3) as f32;
+    }
+
+    let view = RowMajorView::try_new(&x, n_rows, n_cols).unwrap();
+    let kinds = vec![FeatureKind::Numerical; n_cols];
+    let det = DeterminismConfig {
+        seed: 4444,
+        deterministic: true,
+        // 4_800 / 128 = 38 fixed blocks per root leaf -> multiple waves at 1T, 4T, 6T, and 14T!
+        deterministic_row_block_size: 128,
+    };
+
+    let pool1 = ThreadPool::new(1).unwrap();
+    let pool4 = ThreadPool::new(4).unwrap();
+    let pool6 = ThreadPool::new(6).unwrap();
+    let pool14 = ThreadPool::new(14).unwrap();
+    let pools = [(1usize, &pool1), (4, &pool4), (6, &pool6), (14, &pool14)];
+
+    let (qds, mappers) = QuantizedDataset::from_row_major_f32(
+        view,
+        &kinds,
+        &BinningConfig::default(),
+        &det,
+        &pool14,
+    )
+    .unwrap();
+
+    for &(label, obj, subsample, colsample) in &[
+        (
+            "softmax-k4-full",
+            ObjectiveSpec::MulticlassSoftmax { num_classes: 4 },
+            1.0_f64,
+            1.0_f64,
+        ),
+        (
+            "softmax-k4-sub-col",
+            ObjectiveSpec::MulticlassSoftmax { num_classes: 4 },
+            0.85_f64,
+            0.75_f64,
+        ),
+        (
+            "ova-k4-full",
+            ObjectiveSpec::MulticlassOva { num_classes: 4 },
+            1.0_f64,
+            1.0_f64,
+        ),
+    ] {
+        let mut ref_model: Option<GbdtModel> = None;
+        let mut ref_preds: Option<Vec<f64>> = None;
+
+        for &(nt, pool) in &pools {
+            let mut cfg = BoostingConfig::default()
+                .with_objective(obj)
+                .with_n_estimators(5)
+                .with_learning_rate(0.15)
+                .with_leaf_wise(23, Some(5))
+                .with_min_child_samples(15)
+                .with_reg_lambda(1.0)
+                .with_threads(nt)
+                .with_parallel_mode(ParallelMode::ForceRowWise)
+                .with_deterministic(true);
+            cfg.subsample = subsample;
+            cfg.colsample_bytree = colsample;
+            cfg.determinism = det;
+
+            let model = GbdtBooster::new(cfg)
+                .unwrap()
+                .fit_quantized_with_pool(&qds, &mappers, &y, FitOptions::default(), pool)
+                .unwrap();
+            let preds = model.predict_row_major_f32(view).unwrap();
+
+            if let (Some(m0), Some(p0)) = (&ref_model, &ref_preds) {
+                assert_eq!(
+                    m0.ensemble(),
+                    model.ensemble(),
+                    "ForceRowWise det=true {label}: 1T != {nt}T"
+                );
+                assert_bits_eq(
+                    p0,
+                    &preds,
+                    &format!("ForceRowWise det=true {label}: 1T vs {nt}T preds"),
+                );
+            } else {
+                ref_model = Some(model);
+                ref_preds = Some(preds);
+            }
+        }
+
+        // Cross-check `Auto` (`auto_row_wise_family == true` for 4_800 rows x 14 cols) matches
+        // `ForceRowWise` to 0 ULPs across `1T` and `14T`!
+        let mut cfg_auto = BoostingConfig::default()
+            .with_objective(obj)
+            .with_n_estimators(5)
+            .with_learning_rate(0.15)
+            .with_leaf_wise(23, Some(5))
+            .with_min_child_samples(15)
+            .with_reg_lambda(1.0)
+            .with_threads(14)
+            .with_parallel_mode(ParallelMode::Auto)
+            .with_deterministic(true);
+        cfg_auto.subsample = subsample;
+        cfg_auto.colsample_bytree = colsample;
+        cfg_auto.determinism = det;
+        let m_auto = GbdtBooster::new(cfg_auto)
+            .unwrap()
+            .fit_quantized_with_pool(&qds, &mappers, &y, FitOptions::default(), &pool14)
+            .unwrap();
+        assert_eq!(
+            ref_model.as_ref().unwrap().ensemble(),
+            m_auto.ensemble(),
+            "ForceRowWise vs Auto det=true {label}: 0-ULP family parity"
+        );
     }
 }

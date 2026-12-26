@@ -447,10 +447,23 @@ pub struct RivalsShapEntry {
     pub tolerance: f64,
     /// Whether `max_abs_diff <= tolerance`.
     pub parity_pass: bool,
-    /// ArborSum 1T explain wall time in milliseconds.
+    /// ArborSum 1T pure explain wall time in milliseconds.
     pub arborsum_1t_ms: f64,
-    /// ArborSum NT explain wall time in milliseconds.
+    /// ArborSum NT pure explain wall time in milliseconds.
     pub arborsum_nt_ms: f64,
+    /// Optional 1T empirical cover calibration (`from_background_cover`) wall time in milliseconds
+    /// for imported ensembles lacking native node-cover metadata (e.g. XGBoost `.json`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arborsum_cover_calib_1t_ms: Option<f64>,
+    /// Optional NT empirical cover calibration (`from_background_cover`) wall time in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arborsum_cover_calib_nt_ms: Option<f64>,
+    /// Optional 1T end-to-end (`arborsum_cover_calib_1t_ms + arborsum_1t_ms`) wall time in ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arborsum_total_1t_ms: Option<f64>,
+    /// Optional NT end-to-end (`arborsum_cover_calib_nt_ms + arborsum_nt_ms`) wall time in ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arborsum_total_nt_ms: Option<f64>,
     /// Rival 1T explain wall time in milliseconds.
     pub rival_1t_ms: f64,
     /// Optional rival NT explain wall time in milliseconds (`None` for single-threaded `shap` wheel).
@@ -1879,6 +1892,10 @@ fn evaluate_shap_suite(
         parity_pass: diff_lgb_shap <= RIVALS_SHAP_F64_TOL,
         arborsum_1t_ms: lgb_lin_1t,
         arborsum_nt_ms: lgb_lin_nt,
+        arborsum_cover_calib_1t_ms: None,
+        arborsum_cover_calib_nt_ms: None,
+        arborsum_total_1t_ms: None,
+        arborsum_total_nt_ms: None,
         rival_1t_ms: rival.shap_lgb_pd_1t_ms,
         rival_nt_ms: None,
         note: "shap wheel is 1T C++".to_string(),
@@ -1892,6 +1909,10 @@ fn evaluate_shap_suite(
         parity_pass: diff_lgb_pc <= RIVALS_SHAP_F64_TOL,
         arborsum_1t_ms: lgb_lin_1t,
         arborsum_nt_ms: lgb_lin_nt,
+        arborsum_cover_calib_1t_ms: None,
+        arborsum_cover_calib_nt_ms: None,
+        arborsum_total_1t_ms: None,
+        arborsum_total_nt_ms: None,
         rival_1t_ms: rival.lgb_pred_contrib_1t_ms,
         rival_nt_ms: Some(rival.lgb_pred_contrib_nt_ms),
         note: "exact imported .txt".to_string(),
@@ -1927,6 +1948,10 @@ fn evaluate_shap_suite(
         parity_pass: diff_lgb_pd <= RIVALS_SHAP_F64_TOL,
         arborsum_1t_ms: lgb_pd_1t,
         arborsum_nt_ms: lgb_pd_nt,
+        arborsum_cover_calib_1t_ms: None,
+        arborsum_cover_calib_nt_ms: None,
+        arborsum_total_1t_ms: None,
+        arborsum_total_nt_ms: None,
         rival_1t_ms: rival.shap_lgb_pd_1t_ms,
         rival_nt_ms: None,
         note: "O(TLD^2) vs shap 1T".to_string(),
@@ -1969,6 +1994,10 @@ fn evaluate_shap_suite(
             && arbor_int_eff_err <= RIVALS_LGB_INTEROP_TOL,
         arborsum_1t_ms: lgb_int_1t,
         arborsum_nt_ms: lgb_int_nt,
+        arborsum_cover_calib_1t_ms: None,
+        arborsum_cover_calib_nt_ms: None,
+        arborsum_total_1t_ms: None,
+        arborsum_total_nt_ms: None,
         rival_1t_ms: rival.shap_lgb_int_1t_ms,
         rival_nt_ms: None,
         note: format!("bg={n_bg}, arbor_eff={arbor_int_eff_err:.2e}; shap C++ indep uses f32"),
@@ -1997,6 +2026,10 @@ fn evaluate_shap_suite(
         parity_pass: diff_lgb_inter <= RIVALS_SHAP_F64_TOL,
         arborsum_1t_ms: lgb_inter_1t,
         arborsum_nt_ms: lgb_inter_nt,
+        arborsum_cover_calib_1t_ms: None,
+        arborsum_cover_calib_nt_ms: None,
+        arborsum_total_1t_ms: None,
+        arborsum_total_nt_ms: None,
         rival_1t_ms: rival.shap_lgb_inter_1t_ms,
         rival_nt_ms: None,
         note: "P x P symmetric + bias".to_string(),
@@ -2004,16 +2037,27 @@ fn evaluate_shap_suite(
 
     // --- XGBoost model: calibrate exact covers via from_background_cover(x_train) ---
     // For unweighted L2 regression, XGBoost `sum_hessian` equals exact `x_train` node counts.
-    let xgb_exp_lin = TreeShapExplainer::from_background_cover(
-        &xgb_ens,
-        train_block,
-        TreeShapConfig {
-            algorithm: TreeShapAlgorithm::Linear,
-            cover_source: CoverSource::Auto,
-            parallelism: ParallelismConfig::default(),
-        },
-        pool_nt,
-    )?;
+    // Measure empirical cover calibration separately from pure `explain_block_into` so both
+    // apples-to-apples pure TreeSHAP speed and end-to-end (calibrate + explain) speed are reported.
+    let xgb_shap_cfg = TreeShapConfig {
+        algorithm: TreeShapAlgorithm::Linear,
+        cover_source: CoverSource::Auto,
+        parallelism: ParallelismConfig::default(),
+    };
+    let xgb_calib_1t = time_median_ms(warmups, repeats, || {
+        let exp =
+            TreeShapExplainer::from_background_cover(&xgb_ens, train_block, xgb_shap_cfg, pool_1t)?;
+        black_box(&exp);
+        Ok(())
+    })?;
+    let xgb_calib_nt = time_median_ms(warmups, repeats, || {
+        let exp =
+            TreeShapExplainer::from_background_cover(&xgb_ens, train_block, xgb_shap_cfg, pool_nt)?;
+        black_box(&exp);
+        Ok(())
+    })?;
+    let xgb_exp_lin =
+        TreeShapExplainer::from_background_cover(&xgb_ens, train_block, xgb_shap_cfg, pool_nt)?;
     let mut out_xgb_lin = vec![0.0_f64; main_len];
     let xgb_lin_1t = time_median_ms(warmups, repeats, || {
         xgb_exp_lin.explain_block_into(eval_block, &mut out_xgb_lin, pool_1t)?;
@@ -2029,6 +2073,11 @@ fn evaluate_shap_suite(
     let xgb_pc = read_f64_bin(&rival.xgb_pred_contribs_path, main_len)?;
     let diff_xgb_shap = max_abs_diff_f64(&out_xgb_lin, &shap_xgb_pd);
     let diff_xgb_pc = max_abs_diff_f64(&out_xgb_lin, &xgb_pc);
+    let xgb_lin_total_1t = xgb_calib_1t + xgb_lin_1t;
+    let xgb_lin_total_nt = xgb_calib_nt + xgb_lin_nt;
+    let xgb_lin_note = format!(
+        "pure explain; cover_calib(train) 1T={xgb_calib_1t:.3}ms NT={xgb_calib_nt:.3}ms, e2e 1T={xgb_lin_total_1t:.3}ms NT={xgb_lin_total_nt:.3}ms; XGB f32"
+    );
     entries.push(RivalsShapEntry {
         model_source: "xgboost".to_string(),
         mode: "linear-treeshap".to_string(),
@@ -2038,9 +2087,13 @@ fn evaluate_shap_suite(
         parity_pass: diff_xgb_shap <= RIVALS_SHAP_XGB_F32_TOL,
         arborsum_1t_ms: xgb_lin_1t,
         arborsum_nt_ms: xgb_lin_nt,
+        arborsum_cover_calib_1t_ms: Some(xgb_calib_1t),
+        arborsum_cover_calib_nt_ms: Some(xgb_calib_nt),
+        arborsum_total_1t_ms: Some(xgb_lin_total_1t),
+        arborsum_total_nt_ms: Some(xgb_lin_total_nt),
         rival_1t_ms: rival.shap_xgb_pd_1t_ms,
         rival_nt_ms: None,
-        note: "from_background_cover(train), XGB f32".to_string(),
+        note: xgb_lin_note.clone(),
     });
     entries.push(RivalsShapEntry {
         model_source: "xgboost".to_string(),
@@ -2051,9 +2104,13 @@ fn evaluate_shap_suite(
         parity_pass: diff_xgb_pc <= RIVALS_SHAP_XGB_F32_TOL,
         arborsum_1t_ms: xgb_lin_1t,
         arborsum_nt_ms: xgb_lin_nt,
+        arborsum_cover_calib_1t_ms: Some(xgb_calib_1t),
+        arborsum_cover_calib_nt_ms: Some(xgb_calib_nt),
+        arborsum_total_1t_ms: Some(xgb_lin_total_1t),
+        arborsum_total_nt_ms: Some(xgb_lin_total_nt),
         rival_1t_ms: rival.xgb_pred_contribs_1t_ms,
         rival_nt_ms: Some(rival.xgb_pred_contribs_nt_ms),
-        note: "from_background_cover(train), XGB f32".to_string(),
+        note: xgb_lin_note,
     });
 
     // Pairwise Interactions on XGBoost model
@@ -2072,6 +2129,8 @@ fn evaluate_shap_suite(
     let xgb_pi = read_f64_bin(&rival.xgb_pred_interactions_path, inter_len)?;
     let diff_xgb_inter_shap = max_abs_diff_f64(&out_xgb_inter, &shap_xgb_inter);
     let diff_xgb_pi = max_abs_diff_f64(&out_xgb_inter, &xgb_pi);
+    let xgb_inter_total_1t = xgb_calib_1t + xgb_inter_1t;
+    let xgb_inter_total_nt = xgb_calib_nt + xgb_inter_nt;
     entries.push(RivalsShapEntry {
         model_source: "xgboost".to_string(),
         mode: "interactions".to_string(),
@@ -2081,9 +2140,15 @@ fn evaluate_shap_suite(
         parity_pass: diff_xgb_inter_shap <= RIVALS_SHAP_XGB_F32_TOL,
         arborsum_1t_ms: xgb_inter_1t,
         arborsum_nt_ms: xgb_inter_nt,
+        arborsum_cover_calib_1t_ms: Some(xgb_calib_1t),
+        arborsum_cover_calib_nt_ms: Some(xgb_calib_nt),
+        arborsum_total_1t_ms: Some(xgb_inter_total_1t),
+        arborsum_total_nt_ms: Some(xgb_inter_total_nt),
         rival_1t_ms: rival.shap_xgb_inter_1t_ms,
         rival_nt_ms: None,
-        note: "XGB f32 thresholds/outputs".to_string(),
+        note: format!(
+            "pure explain; cover_calib(train) 1T={xgb_calib_1t:.3}ms NT={xgb_calib_nt:.3}ms; XGB f32 thresholds/outputs"
+        ),
     });
     entries.push(RivalsShapEntry {
         model_source: "xgboost".to_string(),
@@ -2094,9 +2159,15 @@ fn evaluate_shap_suite(
         parity_pass: diff_xgb_pi <= RIVALS_SHAP_XGB_F32_TOL,
         arborsum_1t_ms: xgb_inter_1t,
         arborsum_nt_ms: xgb_inter_nt,
+        arborsum_cover_calib_1t_ms: Some(xgb_calib_1t),
+        arborsum_cover_calib_nt_ms: Some(xgb_calib_nt),
+        arborsum_total_1t_ms: Some(xgb_inter_total_1t),
+        arborsum_total_nt_ms: Some(xgb_inter_total_nt),
         rival_1t_ms: rival.xgb_pred_interactions_1t_ms,
         rival_nt_ms: Some(rival.xgb_pred_interactions_nt_ms),
-        note: "XGB f32 outputs".to_string(),
+        note: format!(
+            "pure explain; cover_calib(train) 1T={xgb_calib_1t:.3}ms NT={xgb_calib_nt:.3}ms; XGB f32 outputs"
+        ),
     });
 
     Ok(entries)
@@ -2572,19 +2643,17 @@ pub fn render_rivals_bench_markdown(report: &RivalsBenchReport) -> String {
         );
         let _ = writeln!(
             out,
-            "| Model | Mode | Rival | Max Abs Diff | Tol | Parity | Arbor 1T (ms) | Arbor NT (ms) | Rival 1T (ms) | Rival NT (ms) | Note |"
+            "| Model | Mode | Rival | Max Abs Diff | Tol | Parity | Arbor Explain 1T (ms) | Arbor Explain NT (ms) | Cover Calib 1T (ms) | Cover Calib NT (ms) | Arbor E2E 1T (ms) | Arbor E2E NT (ms) | Rival 1T (ms) | Rival NT (ms) | Note |"
         );
         let _ = writeln!(
             out,
-            "| :--- | :--- | :--- | ---: | ---: | :---: | ---: | ---: | ---: | ---: | :--- |"
+            "| :--- | :--- | :--- | ---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |"
         );
+        let fmt_opt = |v: Option<f64>| v.map_or_else(|| "-".to_string(), |x| format!("{x:.3}"));
         for e in &report.shap {
-            let rnt = e
-                .rival_nt_ms
-                .map_or_else(|| "-".to_string(), |v| format!("{v:.3}"));
             let _ = writeln!(
                 out,
-                "| `{}` | `{}` | `{}` | {:.2e} | {:.0e} | {} | {:.3} | {:.3} | {:.3} | {} | {} |",
+                "| `{}` | `{}` | `{}` | {:.2e} | {:.0e} | {} | {:.3} | {:.3} | {} | {} | {} | {} | {:.3} | {} | {} |",
                 e.model_source,
                 e.mode,
                 e.rival_engine,
@@ -2593,8 +2662,12 @@ pub fn render_rivals_bench_markdown(report: &RivalsBenchReport) -> String {
                 if e.parity_pass { "PASS" } else { "FAIL" },
                 e.arborsum_1t_ms,
                 e.arborsum_nt_ms,
+                fmt_opt(e.arborsum_cover_calib_1t_ms),
+                fmt_opt(e.arborsum_cover_calib_nt_ms),
+                fmt_opt(e.arborsum_total_1t_ms),
+                fmt_opt(e.arborsum_total_nt_ms),
                 e.rival_1t_ms,
-                rnt,
+                fmt_opt(e.rival_nt_ms),
                 e.note
             );
         }
@@ -2602,4 +2675,52 @@ pub fn render_rivals_bench_markdown(report: &RivalsBenchReport) -> String {
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rivals_shap_entry_backward_compatible_serde_and_split_timing_markdown() {
+        // Legacy JSON lacking the 4 optional cover calibration / end-to-end fields must parse.
+        let legacy_json = r#"{
+            "model_source": "xgboost",
+            "mode": "linear-treeshap",
+            "rival_engine": "shap-cpp",
+            "max_abs_diff": 1.2e-5,
+            "tolerance": 1e-4,
+            "parity_pass": true,
+            "arborsum_1t_ms": 1.42,
+            "arborsum_nt_ms": 0.31,
+            "rival_1t_ms": 5.10,
+            "note": "legacy"
+        }"#;
+        let parsed: RivalsShapEntry = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.arborsum_cover_calib_1t_ms, None);
+        assert_eq!(parsed.arborsum_cover_calib_nt_ms, None);
+        assert_eq!(parsed.arborsum_total_1t_ms, None);
+        assert_eq!(parsed.arborsum_total_nt_ms, None);
+
+        let split_entry = RivalsShapEntry {
+            model_source: "xgboost".to_string(),
+            mode: "linear-treeshap".to_string(),
+            rival_engine: "shap-cpp".to_string(),
+            max_abs_diff: 1.2e-5,
+            tolerance: 1e-4,
+            parity_pass: true,
+            arborsum_1t_ms: 1.42,
+            arborsum_nt_ms: 0.31,
+            arborsum_cover_calib_1t_ms: Some(3.96),
+            arborsum_cover_calib_nt_ms: Some(0.62),
+            arborsum_total_1t_ms: Some(5.38),
+            arborsum_total_nt_ms: Some(0.93),
+            rival_1t_ms: 5.10,
+            rival_nt_ms: None,
+            note: "pure explain; cover_calib(train) 1T=3.960ms NT=0.620ms".to_string(),
+        };
+        let encoded = serde_json::to_string(&split_entry).unwrap();
+        let decoded: RivalsShapEntry = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, split_entry);
+    }
 }

@@ -24,11 +24,11 @@ use arborsum_core::arena::{AlignedVec, ArenaSpec, HistogramPool, TrainingScratch
 use arborsum_core::binning::{BinMapperKind, BinMappers};
 use arborsum_core::config::{
     BoostingConfig, BoostingType, DartConfig, GradHessPrecision, ObjectiveSpec, ParallelMode,
-    RegularizationConfig, TreeGrowthPolicy,
+    RegularizationConfig, TreeGrowthConfig, TreeGrowthPolicy,
 };
 use arborsum_core::dataset::{
-    BundledColumn, ExecutionGroup, FeatureColumn, INACTIVE_BUNDLE_BIN_SLOT, QuantizedDataset,
-    RowMajorMultiValBin, check_slice_shape, validate_finite_slice_f64,
+    BundledColumn, ExecutionGroup, FeatureColumn, FeatureColumnMeta, INACTIVE_BUNDLE_BIN_SLOT,
+    QuantizedDataset, RowMajorMultiValBin, check_slice_shape, validate_finite_slice_f64,
 };
 use arborsum_core::error::{ArborError, Result};
 use arborsum_core::kernels::histogram::{
@@ -59,8 +59,372 @@ use crate::split::{
     MonotoneBounds, SplitWorkspace, canonicalize_zero, compute_leaf_weight_with_bounds,
     encode_raw_categorical_bitset, evaluate_categorical_feature_split,
     evaluate_numerical_feature_split_with_bounds, fill_quantized_categorical_bitset_with_missing,
-    propagate_monotone_bounds, validate_monotone_constraints,
+    leaf_gain_given_weight, propagate_monotone_bounds, validate_monotone_constraints,
 };
+
+/// `2^20` magnitude cancellation threshold matching `crate::split::SCALAR_CANCELLATION_RATIO`.
+const FAST_NUM_CANCELLATION_RATIO: f64 = 1_048_576.0;
+const FAST_NUM_CANCELLATION_R2_SAFE: f64 =
+    FAST_NUM_CANCELLATION_RATIO * FAST_NUM_CANCELLATION_RATIO * 0.999_999_999;
+const FAST_NUM_CANCELLATION_MG_SQ_LIMIT: f64 = 1.0e150;
+
+#[cold]
+#[inline(never)]
+fn fast_num_diff_cancelled_exact(parent: HistBin, left: HistBin, diff: HistBin) -> bool {
+    let dg = diff.sum_grad;
+    let dh = diff.sum_hess;
+    if !dg.is_finite() || !dh.is_finite() || dh < 0.0 {
+        return true;
+    }
+    if parent.sum_hess > 0.0 && parent.sum_hess > FAST_NUM_CANCELLATION_RATIO * dh {
+        return true;
+    }
+    let mg = parent.sum_grad.abs().max(left.sum_grad.abs());
+    mg > FAST_NUM_CANCELLATION_RATIO * dg.abs().max(dh.max(0.0).sqrt())
+}
+
+#[inline]
+fn fast_num_diff_cancelled(parent: HistBin, left: HistBin, diff: HistBin) -> bool {
+    let dg = diff.sum_grad;
+    let dh = diff.sum_hess;
+    if !dg.is_finite() || !dh.is_finite() || dh < 0.0 {
+        return true;
+    }
+    if parent.sum_hess > 0.0 && parent.sum_hess > FAST_NUM_CANCELLATION_RATIO * dh {
+        return true;
+    }
+    let mg = parent.sum_grad.abs().max(left.sum_grad.abs());
+    if mg <= FAST_NUM_CANCELLATION_RATIO * dg.abs() {
+        return false;
+    }
+    if mg <= FAST_NUM_CANCELLATION_MG_SQ_LIMIT
+        && dh >= f64::MIN_POSITIVE
+        && mg * mg <= FAST_NUM_CANCELLATION_R2_SAFE * dh
+    {
+        return false;
+    }
+    fast_num_diff_cancelled_exact(parent, left, diff)
+}
+
+#[cold]
+#[inline(never)]
+fn fast_num_right_sum_exact_fallback(
+    hist: &[HistBin],
+    counts: &[u32],
+    right_start: usize,
+    k_fin: usize,
+) -> HistBin {
+    let mut exact = HistBin::zero();
+    for b in right_start..k_fin {
+        if counts[b] > 0 {
+            exact.add_assign(hist[b]);
+        }
+    }
+    exact
+}
+
+#[inline]
+fn fast_num_right_sum_guarded(
+    parent_sum: HistBin,
+    left_sum: HistBin,
+    hist: &[HistBin],
+    counts: &[u32],
+    right_start: usize,
+    k_fin: usize,
+) -> HistBin {
+    let diff = HistBin::subtract(parent_sum, left_sum);
+    if !fast_num_diff_cancelled(parent_sum, left_sum, diff) {
+        return diff;
+    }
+    fast_num_right_sum_exact_fallback(hist, counts, right_start, k_fin)
+}
+
+/// Branchless 4-lane `[f64; 4]` Trap-T5 `-2 * obj(w)` evaluator for `max_delta_step`-clamped
+/// numerical splits (`reg_alpha == 0.0`, `path_smooth == 0.0`, unconstrained monotone bounds).
+///
+/// Auto-vectorizes cleanly to 2x/4x SIMD `divpd`/`minpd`/`maxpd`/`fmadd` while preserving
+/// unconditional `0`-ULP IEEE-754 bit-identity with `evaluate_numerical_feature_split_with_bounds`.
+#[inline(always)]
+fn eval_batch4_max_delta_step(
+    l_gs: [f64; 4],
+    l_hs: [f64; 4],
+    r_gs: [f64; 4],
+    r_hs: [f64; 4],
+    lambda: f64,
+    step: f64,
+    parent_gain: f64,
+) -> ([f64; 4], [f64; 4], [f64; 4]) {
+    let mut gains = [0.0_f64; 4];
+    let mut w_ls = [0.0_f64; 4];
+    let mut w_rs = [0.0_f64; 4];
+    let neg_step = -step;
+    for k in 0..4 {
+        let gl = l_gs[k];
+        let dl = l_hs[k] + lambda;
+        let wl_c = ((-gl) / dl).clamp(neg_step, step);
+        let wl = if wl_c == 0.0 { 0.0 } else { wl_c };
+
+        let gr = r_gs[k];
+        let dr = r_hs[k] + lambda;
+        let wr_c = ((-gr) / dr).clamp(neg_step, step);
+        let wr = if wr_c == 0.0 { 0.0 } else { wr_c };
+
+        let gain_l = -(2.0 * gl * wl + dl * wl * wl);
+        let gain_r = -(2.0 * gr * wr + dr * wr * wr);
+        gains[k] = gain_l + gain_r - parent_gain;
+        w_ls[k] = wl;
+        w_rs[k] = wr;
+    }
+    (gains, w_ls, w_rs)
+}
+
+/// Fast 4-wide batched numerical split scanner for the `max_delta_step`-only unconstrained
+/// regime (notably `Poisson`, which sets `max_delta_step = Some(0.7)` by default).
+///
+/// Guarantees exact `0`-ULP bit-identity with `evaluate_numerical_feature_split_with_bounds`
+/// (including `2^20` cancellation fallback, `-0.0` canonicalization, Trap-T5 `-2 * obj(w)` gain,
+/// relative noise floor `64 * EPS * |parent_gain|`, and `(gain DESC, threshold_bin ASC)` tie-break).
+#[allow(clippy::too_many_arguments)]
+fn evaluate_numerical_feature_split_fast_max_delta_step(
+    feature: usize,
+    meta: &FeatureColumnMeta,
+    hist: &[HistBin],
+    counts: &[u32],
+    parent_sum: HistBin,
+    parent_count: u32,
+    parent_weight: f64,
+    growth: &TreeGrowthConfig,
+    reg: &RegularizationConfig,
+    step: f64,
+) -> Option<CandidateSplit> {
+    if meta.is_trivial || meta.num_bins <= 1 {
+        return None;
+    }
+    let nb = usize::from(meta.num_bins);
+    if hist.len() < nb || counts.len() < nb {
+        return None;
+    }
+    let k_fin = usize::from(meta.num_non_missing_bins());
+    if k_fin <= 1 {
+        return None;
+    }
+    let min_samples = growth.min_child_samples;
+    if parent_count < min_samples.saturating_mul(2)
+        || !parent_sum.sum_grad.is_finite()
+        || !parent_sum.sum_hess.is_finite()
+        || parent_sum.sum_hess <= 0.0
+        || !parent_weight.is_finite()
+    {
+        return None;
+    }
+
+    let parent_gain = leaf_gain_given_weight(parent_sum, reg, parent_weight);
+    if !parent_gain.is_finite() {
+        return None;
+    }
+    let gain_threshold = growth
+        .min_split_gain
+        .max(64.0 * f64::EPSILON * parent_gain.abs());
+    let min_child_weight = growth.min_child_weight;
+    let lambda = reg.reg_lambda;
+    let max_left_cnt = parent_count - min_samples;
+
+    let mut best_gain = gain_threshold;
+    let mut has_best = false;
+    let mut best_tb = 0u16;
+    let mut best_wl = 0.0_f64;
+    let mut best_wr = 0.0_f64;
+    let mut best_ls = HistBin::zero();
+    let mut best_rs = HistBin::zero();
+    let mut best_lc = 0u32;
+
+    let mut b_len = 0usize;
+    let mut b_tbs = [0u16; 4];
+    let mut b_lcs = [0u32; 4];
+    let mut b_lgs = [0.0_f64; 4];
+    let mut b_lhs = [1.0_f64; 4];
+    let mut b_rgs = [0.0_f64; 4];
+    let mut b_rhs = [1.0_f64; 4];
+
+    let mut fin_l_sum = HistBin::zero();
+    let mut fin_l_cnt = 0u32;
+
+    for t in 0..(k_fin - 1) {
+        let c = counts[t];
+        if c == 0 {
+            continue;
+        }
+        fin_l_sum.add_assign(hist[t]);
+        fin_l_cnt = fin_l_cnt.saturating_add(c);
+        if fin_l_cnt < min_samples {
+            continue;
+        }
+        if fin_l_cnt > max_left_cnt {
+            break;
+        }
+        if fin_l_cnt >= parent_count {
+            break;
+        }
+        if !fin_l_sum.sum_grad.is_finite()
+            || !fin_l_sum.sum_hess.is_finite()
+            || fin_l_sum.sum_hess <= 0.0
+            || fin_l_sum.sum_hess < min_child_weight
+        {
+            continue;
+        }
+
+        let right_sum =
+            fast_num_right_sum_guarded(parent_sum, fin_l_sum, hist, counts, t + 1, k_fin);
+        if !right_sum.sum_grad.is_finite()
+            || !right_sum.sum_hess.is_finite()
+            || right_sum.sum_hess <= 0.0
+            || right_sum.sum_hess < min_child_weight
+        {
+            continue;
+        }
+
+        b_tbs[b_len] = t as u16;
+        b_lcs[b_len] = fin_l_cnt;
+        b_lgs[b_len] = fin_l_sum.sum_grad;
+        b_lhs[b_len] = fin_l_sum.sum_hess;
+        b_rgs[b_len] = right_sum.sum_grad;
+        b_rhs[b_len] = right_sum.sum_hess;
+        b_len += 1;
+
+        if b_len == 4 {
+            let (gains, w_ls, w_rs) =
+                eval_batch4_max_delta_step(b_lgs, b_lhs, b_rgs, b_rhs, lambda, step, parent_gain);
+            for k in 0..4 {
+                let g = gains[k];
+                let wl = w_ls[k];
+                let wr = w_rs[k];
+                if wl.is_finite() && wr.is_finite() && g.is_finite() && g > best_gain {
+                    best_gain = g;
+                    has_best = true;
+                    best_tb = b_tbs[k];
+                    best_wl = wl;
+                    best_wr = wr;
+                    best_ls = HistBin {
+                        sum_grad: b_lgs[k],
+                        sum_hess: b_lhs[k],
+                    };
+                    best_rs = HistBin {
+                        sum_grad: b_rgs[k],
+                        sum_hess: b_rhs[k],
+                    };
+                    best_lc = b_lcs[k];
+                }
+            }
+            b_len = 0;
+        }
+    }
+
+    if b_len > 0 {
+        for k in b_len..4 {
+            b_lgs[k] = 0.0;
+            b_lhs[k] = 1.0;
+            b_rgs[k] = 0.0;
+            b_rhs[k] = 1.0;
+        }
+        let (gains, w_ls, w_rs) =
+            eval_batch4_max_delta_step(b_lgs, b_lhs, b_rgs, b_rhs, lambda, step, parent_gain);
+        for k in 0..b_len {
+            let g = gains[k];
+            let wl = w_ls[k];
+            let wr = w_rs[k];
+            if wl.is_finite() && wr.is_finite() && g.is_finite() && g > best_gain {
+                best_gain = g;
+                has_best = true;
+                best_tb = b_tbs[k];
+                best_wl = wl;
+                best_wr = wr;
+                best_ls = HistBin {
+                    sum_grad: b_lgs[k],
+                    sum_hess: b_lhs[k],
+                };
+                best_rs = HistBin {
+                    sum_grad: b_rgs[k],
+                    sum_hess: b_rhs[k],
+                };
+                best_lc = b_lcs[k];
+            }
+        }
+    }
+
+    if !has_best {
+        return None;
+    }
+
+    let best_rc = parent_count - best_lc;
+    Some(CandidateSplit {
+        gain: best_gain,
+        feature,
+        threshold_bin: best_tb,
+        default_left: best_lc >= best_rc,
+        left_weight: best_wl,
+        right_weight: best_wr,
+        left_sum: best_ls,
+        right_sum: best_rs,
+        left_count: best_lc,
+        right_count: best_rc,
+    })
+}
+
+/// Dispatches numerical feature split evaluation, routing the `max_delta_step`-only unconstrained
+/// zero-missing path (e.g. `Poisson`) through [`evaluate_numerical_feature_split_fast_max_delta_step`]
+/// and all other regimes directly to [`evaluate_numerical_feature_split_with_bounds`].
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn evaluate_numerical_feature_split_dispatch(
+    feature: usize,
+    meta: &FeatureColumnMeta,
+    hist: &[HistBin],
+    counts: &[u32],
+    parent_sum: HistBin,
+    parent_count: u32,
+    parent_weight: f64,
+    growth: &TreeGrowthConfig,
+    reg: &RegularizationConfig,
+    monotone_sign: i8,
+    bounds: MonotoneBounds,
+) -> Option<CandidateSplit> {
+    if reg.reg_alpha == 0.0
+        && reg.reg_lambda >= 0.0
+        && reg.path_smooth == 0.0
+        && monotone_sign == 0
+        && bounds.is_unconstrained()
+        && let Some(step) = reg.max_delta_step
+    {
+        let nb = usize::from(meta.num_bins);
+        if nb > 1 && counts.len() >= nb && (!meta.has_missing || counts[nb - 1] == 0) {
+            return evaluate_numerical_feature_split_fast_max_delta_step(
+                feature,
+                meta,
+                hist,
+                counts,
+                parent_sum,
+                parent_count,
+                parent_weight,
+                growth,
+                reg,
+                step,
+            );
+        }
+    }
+    evaluate_numerical_feature_split_with_bounds(
+        feature,
+        meta,
+        hist,
+        counts,
+        parent_sum,
+        parent_count,
+        parent_weight,
+        growth,
+        reg,
+        monotone_sign,
+        bounds,
+    )
+}
 
 /// Maximum concurrent stack-allocated worker slots per parallel epoch (`0` heap allocations).
 const MAX_PARALLEL_SLOTS: usize = 64;
@@ -4326,6 +4690,9 @@ impl GbdtWorkspace {
         let base_num_fast = self.effective_reg.reg_alpha == 0.0
             && self.effective_reg.max_delta_step.is_none()
             && self.effective_reg.path_smooth == 0.0;
+        let base_num_step_fast = self.effective_reg.reg_alpha == 0.0
+            && self.effective_reg.max_delta_step.is_some()
+            && self.effective_reg.path_smooth == 0.0;
         let mut total_active_bins = 0usize;
         let mut split_scan_work_one = 0usize;
         for &f in &self.tree_features {
@@ -4338,6 +4705,8 @@ impl GbdtWorkspace {
                 FeatureKind::Numerical => {
                     if base_num_fast && !meta.has_missing && mono_sign == 0 {
                         nb.saturating_mul(2)
+                    } else if base_num_step_fast && !meta.has_missing && mono_sign == 0 {
+                        nb.saturating_mul(5)
                     } else {
                         nb.saturating_mul(28)
                     }
@@ -4605,23 +4974,6 @@ impl GbdtWorkspace {
                 );
                 Ok(total)
             }
-        }
-    }
-
-    /// Zeroes active `tree_features` bins inside `slot` without touching unused features.
-    fn zero_active_features_in_slot(
-        layout: &LeafHistLayout,
-        tree_features: &[usize],
-        dst_bins: &mut [HistBin],
-        dst_counts: &mut [u32],
-    ) {
-        let metas = layout.features();
-        for &f in tree_features {
-            let fm = metas[f];
-            let start = fm.slot_offset;
-            let end = start + usize::from(fm.num_bins);
-            dst_bins[start..end].fill(HistBin::zero());
-            dst_counts[start..end].fill(0);
         }
     }
 
@@ -5003,6 +5355,7 @@ impl GbdtWorkspace {
                     &self.active_chunk_mask,
                     &self.layout,
                     &self.tree_features_slot_ordered,
+                    self.total_active_bins,
                     &mut self.arena.histograms,
                     &mut self.arena.thread_scratch,
                     self.arena.indices.active(),
@@ -5025,6 +5378,7 @@ impl GbdtWorkspace {
                     &self.active_chunk_mask,
                     &self.layout,
                     &self.tree_features_slot_ordered,
+                    self.total_active_bins,
                     &mut self.arena.histograms,
                     &mut self.arena.thread_scratch,
                     self.arena.indices.active(),
@@ -5048,6 +5402,7 @@ impl GbdtWorkspace {
         active_chunk_mask: &[u64],
         layout: &LeafHistLayout,
         tree_features_slot_ordered: &[usize],
+        total_active_bins: usize,
         histograms: &mut HistogramPool,
         thread_scratch: &mut arborsum_core::arena::PerThreadScratch<ThreadBuildScratch>,
         indices_active: &[u32],
@@ -5168,20 +5523,16 @@ impl GbdtWorkspace {
 
         if !tree_features_slot_ordered.is_empty() {
             let (dst_bins, dst_counts) = histograms.get_slot_and_counts_mut(slot)?;
-            Self::zero_active_features_in_slot(
-                layout,
-                tree_features_slot_ordered,
-                dst_bins,
-                dst_counts,
-            );
             let scratches = thread_scratch.as_padded_slice();
             Self::merge_wave_into_slot(
                 layout,
                 tree_features_slot_ordered,
+                total_active_bins,
                 dst_bins,
                 dst_counts,
                 scratches,
                 parts,
+                true,
                 pool,
             )?;
         }
@@ -6142,6 +6493,7 @@ impl GbdtWorkspace {
                     &self.active_chunk_mask,
                     &self.layout,
                     &self.tree_features_slot_ordered,
+                    self.total_active_bins,
                     &self.block_totals[..num_blocks],
                     &mut self.arena.histograms,
                     &mut self.arena.thread_scratch,
@@ -6166,6 +6518,7 @@ impl GbdtWorkspace {
                     &self.active_chunk_mask,
                     &self.layout,
                     &self.tree_features_slot_ordered,
+                    self.total_active_bins,
                     &self.block_totals[..num_blocks],
                     &mut self.arena.histograms,
                     &mut self.arena.thread_scratch,
@@ -6191,6 +6544,7 @@ impl GbdtWorkspace {
         active_chunk_mask: &[u64],
         layout: &LeafHistLayout,
         tree_features_slot_ordered: &[usize],
+        total_active_bins: usize,
         block_totals: &[HistBin],
         histograms: &mut HistogramPool,
         thread_scratch: &mut arborsum_core::arena::PerThreadScratch<ThreadBuildScratch>,
@@ -6217,19 +6571,47 @@ impl GbdtWorkspace {
         };
         let leaf_indices = &indices_active[range.as_range()];
 
-        {
-            let (dst_bins, dst_counts) = histograms.get_slot_and_counts_mut(slot)?;
-            Self::zero_active_features_in_slot(
-                layout,
-                tree_features_slot_ordered,
-                dst_bins,
-                dst_counts,
-            );
+        if tree_features_slot_ordered.is_empty() {
+            return Ok(());
         }
 
         let mut wave_start = 0usize;
         while wave_start < num_blocks {
             let wave_len = (num_blocks - wave_start).min(wave_width);
+            let overwrite = wave_start == 0;
+
+            // Single-block initial wave (e.g. `1T`): build block 0 directly into `(dst_bins, dst_counts)`
+            // with zero intermediate scratch write or merge.
+            if wave_len == 1 && overwrite {
+                let b_end = b_row.min(leaf_rows);
+                let bt = block_totals[0];
+                let (dst_bins, dst_counts) = histograms.get_slot_and_counts_mut(slot)?;
+                if is_contiguous {
+                    G::rmb_build_block_contiguous(
+                        rmb,
+                        range.start..(range.start + b_end),
+                        &grads_all[range.start..range.start + b_end],
+                        bt,
+                        act_groups,
+                        act_mask,
+                        dst_bins,
+                        dst_counts,
+                    )?;
+                } else {
+                    G::rmb_build_block_indexed(
+                        rmb,
+                        &leaf_indices[..b_end],
+                        &ordered_grads[..b_end],
+                        bt,
+                        act_groups,
+                        act_mask,
+                        dst_bins,
+                        dst_counts,
+                    )?;
+                }
+                wave_start += 1;
+                continue;
+            }
 
             // Epoch 1: Build up to `wave_len` fixed row blocks in parallel into `thread_scratch`.
             if wave_len == 1 {
@@ -6352,10 +6734,12 @@ impl GbdtWorkspace {
             Self::merge_wave_into_slot(
                 layout,
                 tree_features_slot_ordered,
+                total_active_bins,
                 dst_bins,
                 dst_counts,
                 scratches,
                 wave_len,
+                overwrite,
                 pool,
             )?;
 
@@ -6365,62 +6749,232 @@ impl GbdtWorkspace {
         Ok(())
     }
 
+    /// Single-write 4-bin register-tiled deterministic ascending merge of `scratches[0..wave_len]`
+    /// covering global bin offset `global_off .. global_off + d_b.len()`.
+    ///
+    /// When `overwrite == true`, accumulates from `HistBin::zero()` without reading `(d_b, d_c)`.
+    /// Preserves bit-for-bit `0`-ULP left-associative summation `(((init + s_0) + s_1) + ...)`
+    /// and exact `u32` count overflow detection (`wave_len <= 64`, so `u64` sum cannot wrap).
+    #[inline]
+    fn merge_wave_bin_range_ascending(
+        d_b: &mut [HistBin],
+        d_c: &mut [u32],
+        scratches: &[arborsum_core::parallel::CachePadded<ThreadBuildScratch>],
+        wave_len: usize,
+        global_off: usize,
+        overwrite: bool,
+    ) -> Result<()> {
+        let len = d_b.len();
+        debug_assert_eq!(len, d_c.len());
+        let active_scratches = &scratches[..wave_len];
+        let u32_max_u64 = u64::from(u32::MAX);
+
+        let mut i = 0usize;
+        while i + 4 <= len {
+            let (mut g, mut h, mut c) = if overwrite {
+                ([0.0_f64; 4], [0.0_f64; 4], [0u64; 4])
+            } else {
+                (
+                    [
+                        d_b[i].sum_grad,
+                        d_b[i + 1].sum_grad,
+                        d_b[i + 2].sum_grad,
+                        d_b[i + 3].sum_grad,
+                    ],
+                    [
+                        d_b[i].sum_hess,
+                        d_b[i + 1].sum_hess,
+                        d_b[i + 2].sum_hess,
+                        d_b[i + 3].sum_hess,
+                    ],
+                    [
+                        u64::from(d_c[i]),
+                        u64::from(d_c[i + 1]),
+                        u64::from(d_c[i + 2]),
+                        u64::from(d_c[i + 3]),
+                    ],
+                )
+            };
+            let g_off = global_off + i;
+            for s in active_scratches {
+                let sb = &s.value.local_hist.as_slice()[g_off..g_off + 4];
+                let sc = &s.value.local_counts.as_slice()[g_off..g_off + 4];
+                g[0] += sb[0].sum_grad;
+                g[1] += sb[1].sum_grad;
+                g[2] += sb[2].sum_grad;
+                g[3] += sb[3].sum_grad;
+                h[0] += sb[0].sum_hess;
+                h[1] += sb[1].sum_hess;
+                h[2] += sb[2].sum_hess;
+                h[3] += sb[3].sum_hess;
+                c[0] += u64::from(sc[0]);
+                c[1] += u64::from(sc[1]);
+                c[2] += u64::from(sc[2]);
+                c[3] += u64::from(sc[3]);
+            }
+            if (c[0] | c[1] | c[2] | c[3]) > u32_max_u64 {
+                return Err(ArborError::InvalidData {
+                    context: "merge_wave_into_slot",
+                    reason: "histogram bin count overflows u32 during wave merge".to_string(),
+                });
+            }
+            d_b[i] = HistBin {
+                sum_grad: g[0],
+                sum_hess: h[0],
+            };
+            d_b[i + 1] = HistBin {
+                sum_grad: g[1],
+                sum_hess: h[1],
+            };
+            d_b[i + 2] = HistBin {
+                sum_grad: g[2],
+                sum_hess: h[2],
+            };
+            d_b[i + 3] = HistBin {
+                sum_grad: g[3],
+                sum_hess: h[3],
+            };
+            d_c[i] = c[0] as u32;
+            d_c[i + 1] = c[1] as u32;
+            d_c[i + 2] = c[2] as u32;
+            d_c[i + 3] = c[3] as u32;
+            i += 4;
+        }
+
+        while i < len {
+            let (mut g, mut h, mut c) = if overwrite {
+                (0.0_f64, 0.0_f64, 0u64)
+            } else {
+                (d_b[i].sum_grad, d_b[i].sum_hess, u64::from(d_c[i]))
+            };
+            let g_idx = global_off + i;
+            for s in active_scratches {
+                let sb = s.value.local_hist.as_slice()[g_idx];
+                let sc = s.value.local_counts.as_slice()[g_idx];
+                g += sb.sum_grad;
+                h += sb.sum_hess;
+                c += u64::from(sc);
+            }
+            if c > u32_max_u64 {
+                return Err(ArborError::InvalidData {
+                    context: "merge_wave_into_slot",
+                    reason: "histogram bin count overflows u32 during wave merge".to_string(),
+                });
+            }
+            d_b[i] = HistBin {
+                sum_grad: g,
+                sum_hess: h,
+            };
+            d_c[i] = c as u32;
+            i += 1;
+        }
+
+        Ok(())
+    }
+
     /// Merges `scratches[0..wave_len]` in exact ascending `k = 0..wave_len` order across all
     /// active `tree_features` into `(dst_bins, dst_counts)` with zero `unsafe` and zero allocations.
+    #[allow(clippy::too_many_arguments)]
     fn merge_wave_into_slot(
         layout: &LeafHistLayout,
         tree_features: &[usize],
+        total_active_bins: usize,
         dst_bins: &mut [HistBin],
         dst_counts: &mut [u32],
         scratches: &[arborsum_core::parallel::CachePadded<ThreadBuildScratch>],
         wave_len: usize,
+        overwrite: bool,
         pool: &ThreadPool,
     ) -> Result<()> {
         let layout_feats = layout.features();
-        let total_active_bins: usize = tree_features
-            .iter()
-            .map(|&f| usize::from(layout_feats[f].num_bins))
-            .sum();
+        let total_merge_ops = total_active_bins.saturating_mul(wave_len);
 
-        if total_active_bins < PARALLEL_BIN_WORK_THRESHOLD || pool.num_threads() <= 1 {
+        if total_merge_ops < PARALLEL_BIN_WORK_THRESHOLD || pool.num_threads() <= 1 {
             for &f in tree_features {
                 let fm = layout_feats[f];
                 let off = fm.slot_offset;
                 let nb = usize::from(fm.num_bins);
-                let d_b = &mut dst_bins[off..off + nb];
-                let d_c = &mut dst_counts[off..off + nb];
-                for s in scratches.iter().take(wave_len) {
-                    let s_b = &s.value.local_hist.as_slice()[off..off + nb];
-                    let s_c = &s.value.local_counts.as_slice()[off..off + nb];
-                    merge_histograms(d_b, d_c, s_b, s_c, KernelBackend::Auto)?;
-                }
+                Self::merge_wave_bin_range_ascending(
+                    &mut dst_bins[off..off + nb],
+                    &mut dst_counts[off..off + nb],
+                    scratches,
+                    wave_len,
+                    off,
+                    overwrite,
+                )?;
             }
             return Ok(());
         }
 
         let n_active = tree_features.len();
         if n_active >= 2 {
-            let mut slots: [FeatureHistChunkSlot<'_>; MAX_HIST_WORK_UNITS] =
-                [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_HIST_WORK_UNITS];
-            let mut order = [0u8; MAX_HIST_WORK_UNITS];
+            // Partition slot-ordered active features directly into balanced contiguous stripes
+            // (zero LPT sorting overhead, dynamic claiming for P/E load balance).
             let merge_threads = pool
                 .num_threads()
                 .min(n_active)
-                .min((total_active_bins.saturating_mul(wave_len) / 2_048).max(2));
-            let num_units = distribute_feature_hist_work_units(
-                layout_feats,
-                tree_features,
-                total_active_bins,
-                dst_bins,
-                dst_counts,
-                merge_threads,
-                &mut slots,
-                &mut order,
-            );
-            let eff_threads = merge_threads.min(num_units);
+                .min((total_merge_ops / 1_024).max(2));
+            let target_units = merge_threads
+                .saturating_mul(2)
+                .min(n_active)
+                .min(MAX_PARALLEL_SLOTS);
+            let mut slots: [FeatureHistChunkSlot<'_>; MAX_PARALLEL_SLOTS] =
+                [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_PARALLEL_SLOTS];
 
+            let mut num_units = 0usize;
+            let mut f_cursor = 0usize;
+            let mut rem_bins = total_active_bins;
+            let mut slice_base = 0usize;
+            let mut rest_bins = dst_bins;
+            let mut rest_counts = dst_counts;
+
+            for u in 0..target_units {
+                if f_cursor >= n_active {
+                    break;
+                }
+                let rem_units = target_units - u;
+                let max_f_end = n_active - (rem_units - 1);
+                let f_end = if rem_units == 1 {
+                    n_active
+                } else {
+                    let target_b = (rem_bins / rem_units).max(1);
+                    let mut acc_b = 0usize;
+                    let mut cur = f_cursor;
+                    while cur < max_f_end {
+                        acc_b += usize::from(layout_feats[tree_features[cur]].num_bins);
+                        cur += 1;
+                        if acc_b >= target_b {
+                            break;
+                        }
+                    }
+                    rem_bins = rem_bins.saturating_sub(acc_b);
+                    cur
+                };
+
+                let last_fm = layout_feats[tree_features[f_end - 1]];
+                let global_end = last_fm.slot_offset + usize::from(last_fm.num_bins);
+                let split_len = global_end - slice_base;
+                let (b_head, b_tail) = rest_bins.split_at_mut(split_len);
+                let (c_head, c_tail) = rest_counts.split_at_mut(split_len);
+
+                *slots[num_units]
+                    .get_mut()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(HistWorkUnit {
+                    start: f_cursor as u32,
+                    end: f_end as u32,
+                    base_off: slice_base,
+                    bins: b_head,
+                    counts: c_head,
+                });
+                num_units += 1;
+                slice_base = global_end;
+                rest_bins = b_tail;
+                rest_counts = c_tail;
+                f_cursor = f_end;
+            }
+
+            let eff_threads = merge_threads.min(num_units);
             let next_task = AtomicUsize::new(0);
-            let order_slice = &order[..num_units];
             let first_err_idx = AtomicUsize::new(usize::MAX);
             let first_err: Mutex<Option<ArborError>> = Mutex::new(None);
 
@@ -6429,11 +6983,10 @@ impl GbdtWorkspace {
                     return;
                 }
                 loop {
-                    let task_pos = next_task.fetch_add(1, Ordering::Relaxed);
-                    if task_pos >= num_units {
+                    let unit_id = next_task.fetch_add(1, Ordering::Relaxed);
+                    if unit_id >= num_units {
                         break;
                     }
-                    let unit_id = usize::from(order_slice[task_pos]);
                     let Some(HistWorkUnit {
                         start,
                         end,
@@ -6452,20 +7005,18 @@ impl GbdtWorkspace {
                         let off = fm.slot_offset;
                         let rel_off = off - base_off;
                         let nb = usize::from(fm.num_bins);
-                        let d_b = &mut bins_chunk[rel_off..rel_off + nb];
-                        let d_c = &mut counts_chunk[rel_off..rel_off + nb];
-                        for s in scratches.iter().take(wave_len) {
-                            let s_b = &s.value.local_hist.as_slice()[off..off + nb];
-                            let s_c = &s.value.local_counts.as_slice()[off..off + nb];
-                            if let Err(err) =
-                                merge_histograms(d_b, d_c, s_b, s_c, KernelBackend::Auto)
-                            {
-                                if f < first_err_idx.fetch_min(f, Ordering::Relaxed) {
-                                    *first_err.lock().unwrap_or_else(|e| e.into_inner()) =
-                                        Some(err);
-                                }
-                                return;
+                        if let Err(err) = Self::merge_wave_bin_range_ascending(
+                            &mut bins_chunk[rel_off..rel_off + nb],
+                            &mut counts_chunk[rel_off..rel_off + nb],
+                            scratches,
+                            wave_len,
+                            off,
+                            overwrite,
+                        ) {
+                            if f < first_err_idx.fetch_min(f, Ordering::Relaxed) {
+                                *first_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
                             }
+                            return;
                         }
                     }
                 }
@@ -6477,7 +7028,7 @@ impl GbdtWorkspace {
             return Ok(());
         }
 
-        // Single huge active feature (`>= 2048` bins, e.g. SparseU16): split its bin range in 16-bin chunks.
+        // Single huge active feature (`total_merge_ops >= 2048`, e.g. SparseU16): split in 16-bin chunks.
         let f = tree_features[0];
         let fm = layout_feats[f];
         let off = fm.slot_offset;
@@ -6531,15 +7082,18 @@ impl GbdtWorkspace {
                 else {
                     continue;
                 };
-                for s in scratches.iter().take(wave_len) {
-                    let s_b = &s.value.local_hist.as_slice()[bin_range.clone()];
-                    let s_c = &s.value.local_counts.as_slice()[bin_range.clone()];
-                    if let Err(err) = merge_histograms(d_b, d_c, s_b, s_c, KernelBackend::Auto) {
-                        if cid < first_err_idx.fetch_min(cid, Ordering::Relaxed) {
-                            *first_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
-                        }
-                        return;
+                if let Err(err) = Self::merge_wave_bin_range_ascending(
+                    d_b,
+                    d_c,
+                    scratches,
+                    wave_len,
+                    bin_range.start,
+                    overwrite,
+                ) {
+                    if cid < first_err_idx.fetch_min(cid, Ordering::Relaxed) {
+                        *first_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
                     }
+                    return;
                 }
             }
         });
@@ -6680,7 +7234,7 @@ impl GbdtWorkspace {
                 if eval_small && sc[mfb] != small_node.count {
                     match meta.kind {
                         FeatureKind::Numerical => {
-                            if let Some(cand) = evaluate_numerical_feature_split_with_bounds(
+                            if let Some(cand) = evaluate_numerical_feature_split_dispatch(
                                 f,
                                 meta,
                                 sb,
@@ -6732,7 +7286,7 @@ impl GbdtWorkspace {
                 if eval_large && pc[mfb] != large_node.count {
                     match meta.kind {
                         FeatureKind::Numerical => {
-                            if let Some(cand) = evaluate_numerical_feature_split_with_bounds(
+                            if let Some(cand) = evaluate_numerical_feature_split_dispatch(
                                 f,
                                 meta,
                                 pb,
@@ -6870,9 +7424,11 @@ impl GbdtWorkspace {
             sc.best_cat_left_bins_large.clear();
         }
 
-        self.arena
-            .thread_scratch
-            .for_each_dynamic(pool, active_threads, 1, |_tid, scratch, _range| {
+        self.arena.thread_scratch.for_each_dynamic(
+            pool,
+            active_threads,
+            1,
+            |_tid, scratch, _range| {
                 if next_task.load(Ordering::Relaxed) >= num_units {
                     return;
                 }
@@ -6936,7 +7492,7 @@ impl GbdtWorkspace {
                         if eval_small && sc[mfb] != small_node.count {
                             match meta.kind {
                                 FeatureKind::Numerical => {
-                                    if let Some(cand) = evaluate_numerical_feature_split_with_bounds(
+                                    if let Some(cand) = evaluate_numerical_feature_split_dispatch(
                                         f,
                                         meta,
                                         sb,
@@ -7002,7 +7558,7 @@ impl GbdtWorkspace {
                         if eval_large && pc[mfb] != large_node.count {
                             match meta.kind {
                                 FeatureKind::Numerical => {
-                                    if let Some(cand) = evaluate_numerical_feature_split_with_bounds(
+                                    if let Some(cand) = evaluate_numerical_feature_split_dispatch(
                                         f,
                                         meta,
                                         pb,
@@ -7068,7 +7624,8 @@ impl GbdtWorkspace {
                 scratch.best_is_cat = local_small_is_cat;
                 scratch.best_split_large = local_large_best;
                 scratch.best_is_cat_large = local_large_is_cat;
-            })?;
+            },
+        )?;
 
         if first_sub_err_idx.load(Ordering::Relaxed) != usize::MAX {
             return Err(take_parallel_error(
@@ -7259,48 +7816,55 @@ impl GbdtWorkspace {
         let layout_feats = self.layout.features();
         let node_features = &self.node_features;
 
-        let active_threads =
-            if n_node_feats < PARALLEL_SPLIT_MIN_FEATURES || pool.num_threads() <= 1 {
-                1
-            } else {
-                let est_work_ns = if n_node_feats == self.tree_features.len() {
-                    if parent_bounds.is_unconstrained() {
-                        self.tree_split_scan_work_one
-                    } else {
-                        self.tree_split_scan_work_one
-                            .max(self.total_active_bins.saturating_mul(28))
-                    }
+        let active_threads = if n_node_feats < PARALLEL_SPLIT_MIN_FEATURES
+            || pool.num_threads() <= 1
+        {
+            1
+        } else {
+            let est_work_ns = if n_node_feats == self.tree_features.len() {
+                if parent_bounds.is_unconstrained() {
+                    self.tree_split_scan_work_one
                 } else {
-                    let base_num_fast = reg.reg_alpha == 0.0
-                        && reg.max_delta_step.is_none()
-                        && reg.path_smooth == 0.0
-                        && parent_bounds.is_unconstrained();
-                    let mut w = 0usize;
-                    for &f in node_features {
-                        let nb = usize::from(layout_feats[f].num_bins);
-                        let meta = &col_metas[f];
-                        let mono_sign = mono_constraints.get(f).copied().unwrap_or(0);
-                        let fw = match meta.kind {
-                            FeatureKind::Numerical => {
-                                if base_num_fast && !meta.has_missing && mono_sign == 0 {
-                                    nb.saturating_mul(2)
-                                } else {
-                                    nb.saturating_mul(28)
-                                }
+                    self.tree_split_scan_work_one
+                        .max(self.total_active_bins.saturating_mul(28))
+                }
+            } else {
+                let base_num_fast = reg.reg_alpha == 0.0
+                    && reg.max_delta_step.is_none()
+                    && reg.path_smooth == 0.0
+                    && parent_bounds.is_unconstrained();
+                let base_num_step_fast = reg.reg_alpha == 0.0
+                    && reg.max_delta_step.is_some()
+                    && reg.path_smooth == 0.0
+                    && parent_bounds.is_unconstrained();
+                let mut w = 0usize;
+                for &f in node_features {
+                    let nb = usize::from(layout_feats[f].num_bins);
+                    let meta = &col_metas[f];
+                    let mono_sign = mono_constraints.get(f).copied().unwrap_or(0);
+                    let fw = match meta.kind {
+                        FeatureKind::Numerical => {
+                            if base_num_fast && !meta.has_missing && mono_sign == 0 {
+                                nb.saturating_mul(2)
+                            } else if base_num_step_fast && !meta.has_missing && mono_sign == 0 {
+                                nb.saturating_mul(5)
+                            } else {
+                                nb.saturating_mul(28)
                             }
-                            FeatureKind::Categorical { .. } => {
-                                nb.saturating_mul(48).saturating_add(256)
-                            }
-                        };
-                        w = w.saturating_add(fw);
-                    }
-                    w
-                };
-                (est_work_ns / SPLIT_WORK_NS_PER_THREAD)
-                    .min(pool.num_threads())
-                    .min(n_node_feats)
-                    .min(MAX_PARALLEL_SLOTS)
+                        }
+                        FeatureKind::Categorical { .. } => {
+                            nb.saturating_mul(48).saturating_add(256)
+                        }
+                    };
+                    w = w.saturating_add(fw);
+                }
+                w
             };
+            (est_work_ns / SPLIT_WORK_NS_PER_THREAD)
+                .min(pool.num_threads())
+                .min(n_node_feats)
+                .min(MAX_PARALLEL_SLOTS)
+        };
 
         if active_threads <= 1 {
             let (slot_bins, slot_counts) = self.arena.histograms.get_slot_and_counts(slot)?;
@@ -7322,7 +7886,7 @@ impl GbdtWorkspace {
                 let mono_sign = mono_constraints.get(f).copied().unwrap_or(0);
                 match meta.kind {
                     FeatureKind::Numerical => {
-                        if let Some(cand) = evaluate_numerical_feature_split_with_bounds(
+                        if let Some(cand) = evaluate_numerical_feature_split_dispatch(
                             f,
                             meta,
                             &slot_bins[off..off + nb],
@@ -7434,7 +7998,7 @@ impl GbdtWorkspace {
                         let mono_sign = mono_constraints.get(f).copied().unwrap_or(0);
                         match meta.kind {
                             FeatureKind::Numerical => {
-                                if let Some(cand) = evaluate_numerical_feature_split_with_bounds(
+                                if let Some(cand) = evaluate_numerical_feature_split_dispatch(
                                     f,
                                     meta,
                                     &slot_bins[off..off + nb],
@@ -12137,5 +12701,150 @@ mod tests {
             trees_4t_sub.len(),
             trees_4t_recomp.len()
         );
+    }
+
+    #[test]
+    fn fast_max_delta_step_numerical_split_matches_general_oracle_zero_ulp() {
+        let mut rng = Xoshiro256PlusPlus::from_seed(0x9015_5011_4847);
+        let bin_counts = [2u16, 3, 4, 5, 6, 7, 8, 9, 15, 16, 63, 255];
+        let scales = [1e-50_f64, 1e-9, 1.0, 1e8, 1e13];
+        let steps = [0.05_f64, 0.7, 5.0];
+        let lambdas = [0.0_f64, 1.0];
+
+        for &nb in &bin_counts {
+            for &scale in &scales {
+                for &step in &steps {
+                    for &lambda in &lambdas {
+                        let n_bins = usize::from(nb);
+                        let mut hist = vec![HistBin::zero(); n_bins];
+                        let mut counts = vec![0u32; n_bins];
+                        let mut parent_sum = HistBin::zero();
+                        let mut parent_count = 0u32;
+
+                        for b in 0..n_bins {
+                            // Leave some empty bins to test batching across sparse gaps.
+                            if n_bins > 4 && b % 5 == 2 {
+                                continue;
+                            }
+                            let c = 1 + (rng.next_u64() % 12) as u32;
+                            let g = match b % 6 {
+                                0 => -0.0,
+                                1 => 0.0,
+                                2 if b == 2 && scale == 1.0 => 1.0e12,
+                                3 if b == 3 && scale == 1.0 => -1.0e12,
+                                _ => (rng.next_f64() * 10.0 - 5.0) * scale,
+                            };
+                            let h = (0.1 + rng.next_f64() * 4.0) * scale;
+                            hist[b] = HistBin {
+                                sum_grad: g,
+                                sum_hess: h,
+                            };
+                            counts[b] = c;
+                            parent_sum.add_assign(hist[b]);
+                            parent_count += c;
+                        }
+
+                        let meta = FeatureColumnMeta {
+                            kind: FeatureKind::Numerical,
+                            num_bins: nb,
+                            has_missing: false,
+                            missing_bin: None,
+                            most_freq_bin: 0,
+                            default_bin: 0,
+                            sparse_rate: 0.0,
+                            is_trivial: false,
+                        };
+                        let growth = TreeGrowthConfig {
+                            policy: TreeGrowthPolicy::LeafWise {
+                                num_leaves: 31,
+                                max_depth: None,
+                            },
+                            min_child_samples: 1,
+                            min_child_weight: 0.0,
+                            min_split_gain: 0.0,
+                        };
+                        let reg = RegularizationConfig {
+                            reg_lambda: lambda,
+                            reg_alpha: 0.0,
+                            max_delta_step: Some(step),
+                            path_smooth: 0.0,
+                            ..RegularizationConfig::default()
+                        };
+                        let parent_weight = compute_leaf_weight_with_bounds(
+                            parent_sum,
+                            parent_count,
+                            &reg,
+                            None,
+                            MonotoneBounds::UNCONSTRAINED,
+                        );
+
+                        let fast = evaluate_numerical_feature_split_fast_max_delta_step(
+                            3,
+                            &meta,
+                            &hist,
+                            &counts,
+                            parent_sum,
+                            parent_count,
+                            parent_weight,
+                            &growth,
+                            &reg,
+                            step,
+                        );
+                        let general = evaluate_numerical_feature_split_with_bounds(
+                            3,
+                            &meta,
+                            &hist,
+                            &counts,
+                            parent_sum,
+                            parent_count,
+                            parent_weight,
+                            &growth,
+                            &reg,
+                            0,
+                            MonotoneBounds::UNCONSTRAINED,
+                        );
+
+                        match (fast, general) {
+                            (None, None) => {}
+                            (Some(a), Some(b)) => {
+                                assert_eq!(a.feature, b.feature);
+                                assert_eq!(a.threshold_bin, b.threshold_bin);
+                                assert_eq!(a.default_left, b.default_left);
+                                assert_eq!(a.left_count, b.left_count);
+                                assert_eq!(a.right_count, b.right_count);
+                                assert_eq!(
+                                    a.gain.to_bits(),
+                                    b.gain.to_bits(),
+                                    "gain 0-ULP mismatch nb={nb} scale={scale:e} step={step} lambda={lambda}: {} vs {}",
+                                    a.gain,
+                                    b.gain
+                                );
+                                assert_eq!(a.left_weight.to_bits(), b.left_weight.to_bits());
+                                assert_eq!(a.right_weight.to_bits(), b.right_weight.to_bits());
+                                assert_eq!(
+                                    a.left_sum.sum_grad.to_bits(),
+                                    b.left_sum.sum_grad.to_bits()
+                                );
+                                assert_eq!(
+                                    a.left_sum.sum_hess.to_bits(),
+                                    b.left_sum.sum_hess.to_bits()
+                                );
+                                assert_eq!(
+                                    a.right_sum.sum_grad.to_bits(),
+                                    b.right_sum.sum_grad.to_bits()
+                                );
+                                assert_eq!(
+                                    a.right_sum.sum_hess.to_bits(),
+                                    b.right_sum.sum_hess.to_bits()
+                                );
+                            }
+                            (a, b) => panic!(
+                                "Some/None mismatch nb={nb} scale={scale:e} step={step} lambda={lambda}: fast={a:?} general={b:?}"
+                            ),
+                        }
+                    }
+                }
+            }
+        }
     }
 }
