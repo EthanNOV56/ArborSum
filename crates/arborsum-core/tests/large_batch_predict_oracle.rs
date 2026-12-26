@@ -11,12 +11,16 @@
 //! - Multi-output `K = 1` and `K = 4` across `Identity`, `Sigmoid`, `Exp`, and `Softmax`;
 //! - All 6 `RowBlockView` variants (`RowMajor`, `ColMajor`, `Csr`; `f32` & `f64`) plus strided
 //!   `ColMajor` with `±inf` sentinel padding;
-//! - Non-tile-aligned batch sizes (`B = 1, 63, 64, 65, 95, 96, 97, 1000, 10003`);
+//! - Non-tile-aligned batch sizes (`B = 1, 7, 8, 16, 24, 32, 48, 63, 64, 65, 95, 96, 97, 512,
+//!   1000, 5000, 10003`);
+//! - All three Hybrid Top-6 (`max_depth > 6`) depth-6 frontier density regimes (`ones == 64`
+//!   complete, `48 <= ones < 64` high-density RF/ET, `1 <= ones < 48` sparse leaf-wise / deep
+//!   chains up to `d = 260`), plus zero-allocation (`CountingAllocator == 0`) verification;
 //! - Adversarial numerical vectors (`f64` thresholds bracketing `f32` representable boundaries,
 //!   `±f32::MAX`, `±f32::MIN_POSITIVE`, `±f32::from_bits(1)`, `-0.0`, `+0.0`, `±1e-50`, `±1e13`,
 //!   `+inf` splits, `NaN` columns, and earliest-row `±inf` / categorical fractional rejection).
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 use arborsum_core::dataset::{ColMajorView, CsrView, RowBlockView, RowMajorView};
 use arborsum_core::error::ArborError;
@@ -25,6 +29,96 @@ use arborsum_core::rng::Xoshiro256PlusPlus;
 use arborsum_core::tree::{
     FlatTree, LGB_ZERO_AS_MISSING_THRESHOLD, PostTransform, TreeEnsemble, TreeNode,
 };
+
+#[cfg(not(miri))]
+#[allow(unsafe_code)]
+mod counting_alloc {
+    use core::alloc::{GlobalAlloc, Layout};
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::alloc::System;
+    use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+    pub(super) struct CountingAllocator;
+
+    static TRACKING: AtomicBool = AtomicBool::new(false);
+    static ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static REALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static ALLOC_LOCK: RwLock<()> = RwLock::new(());
+
+    // SAFETY: Every method delegates directly to `std::alloc::System` with identical arguments
+    // after updating lock-free atomic counters.
+    unsafe impl GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            if TRACKING.load(Ordering::Relaxed) {
+                ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+            }
+            // SAFETY: Caller upholds the `GlobalAlloc::alloc` contract for `layout`.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // SAFETY: Caller upholds the `GlobalAlloc::dealloc` contract for `(ptr, layout)`.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            if TRACKING.load(Ordering::Relaxed) {
+                ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+            }
+            // SAFETY: Caller upholds the `GlobalAlloc::alloc_zeroed` contract for `layout`.
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            if TRACKING.load(Ordering::Relaxed) {
+                REALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+            }
+            // SAFETY: Caller upholds the `GlobalAlloc::realloc` contract for `(ptr, layout, new_size)`.
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    #[global_allocator]
+    static GLOBAL: CountingAllocator = CountingAllocator;
+
+    pub(super) fn shared_guard() -> RwLockReadGuard<'static, ()> {
+        ALLOC_LOCK.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn exclusive_guard() -> RwLockWriteGuard<'static, ()> {
+        ALLOC_LOCK.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn reset_and_start() {
+        ALLOC_CALLS.store(0, Ordering::SeqCst);
+        REALLOC_CALLS.store(0, Ordering::SeqCst);
+        TRACKING.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) fn stop_and_read() -> (usize, usize) {
+        TRACKING.store(false, Ordering::SeqCst);
+        (
+            ALLOC_CALLS.load(Ordering::SeqCst),
+            REALLOC_CALLS.load(Ordering::SeqCst),
+        )
+    }
+}
+
+#[cfg(not(miri))]
+fn shared_test_guard() -> impl Drop {
+    counting_alloc::shared_guard()
+}
+
+#[cfg(miri)]
+struct NoopGuard;
+#[cfg(miri)]
+impl Drop for NoopGuard {
+    fn drop(&mut self) {}
+}
+#[cfg(miri)]
+fn shared_test_guard() -> NoopGuard {
+    NoopGuard
+}
 
 /// Independent safe scalar oracle traversing a single [`FlatTree`] from first principles.
 fn oracle_eval_tree(tree: &FlatTree, row: &[f64]) -> f64 {
@@ -400,6 +494,7 @@ fn to_csr_f64(rm: &[f64], n_rows: usize, n_cols: usize) -> (Vec<usize>, Vec<u32>
 /// values, `NaN`, and `LE`/`LT`/`MIXED` × `default_left`/`default_right`/`mixed`) at `0` ULP.
 #[test]
 fn large_batch_f32_threshold_narrowing_adversarial_zero_ulp_oracle() {
+    let _guard = shared_test_guard();
     let anchors: &[f32] = &[
         -f32::MAX,
         -1.0e8_f32,
@@ -550,6 +645,7 @@ fn large_batch_f32_threshold_narrowing_adversarial_zero_ulp_oracle() {
 /// 1000, 10003`.
 #[test]
 fn large_batch_all_layouts_sizes_depths_multi_output_and_threads_zero_ulp() {
+    let _guard = shared_test_guard();
     let mut rng = Xoshiro256PlusPlus::from_seed(0x000C_AFEB_EEF1_0003_u64);
     const N_COLS: usize = 12;
     let thresholds: Vec<f64> = vec![
@@ -659,12 +755,16 @@ fn large_batch_all_layouts_sizes_depths_multi_output_and_threads_zero_ulp() {
         ]
     };
 
-    // Non-tile-aligned batch sizes exercising pointer-only, 1x/4x/8x/16x AVX2 tails, 2D sub-tiles,
+    // Non-tile-aligned batch sizes exercising pointer-only, R2 min-tile crossovers (16, 24, 32,
+    // 48), ColMajor tiered stack buffers (16, 64, 512), 1x/4x/8x/16x AVX2 tails, 2D sub-tiles,
     // guided dynamic chunks, and large-batch scaling.
     let batch_sizes: &[usize] = if cfg!(miri) {
-        &[1, 17, 35, 65]
+        &[1, 7, 16, 17, 32, 35, 65]
     } else {
-        &[1, 63, 64, 65, 95, 96, 97, 1000, 10003]
+        &[
+            1, 7, 8, 15, 16, 17, 23, 24, 31, 32, 33, 47, 48, 49, 63, 64, 65, 95, 96, 97, 512, 1000,
+            5000, 10003,
+        ]
     };
 
     let max_b = *batch_sizes.iter().max().unwrap();
@@ -808,6 +908,7 @@ fn large_batch_all_layouts_sizes_depths_multi_output_and_threads_zero_ulp() {
 /// under guided dynamic parallel chunking across `seq`, `1T`, `4T`, and `14T`.
 #[test]
 fn large_batch_guided_dynamic_earliest_error_determinism() {
+    let _guard = shared_test_guard();
     const N_COLS: usize = 6;
     let n_rows: usize = if cfg!(miri) { 97 } else { 5003 };
     let mut x = vec![1.0_f32; n_rows * N_COLS];
@@ -908,4 +1009,714 @@ fn large_batch_guided_dynamic_earliest_error_determinism() {
             other => panic!("expected InvalidFloat, got {other:?}"),
         }
     }
+}
+
+/// Builds a pure-numerical [`FlatTree`] with an exact controllable number of continuing depth-6
+/// frontier slots (`continuing_slots in 1..=64`) and tail depth `tail_extra_depth >= 1` (yielding
+/// total `max_depth = 6 + tail_extra_depth`, including `> 255` when `tail_extra_depth >= 250`).
+///
+/// When `all_neg_zero_leaves` is `true`, every leaf (both shallow `d <= 6` and deep `d > 6`) has
+/// value `-0.0` so any spurious `+0.0` accumulator addition flips the IEEE-754 sign bit.
+#[allow(clippy::too_many_arguments)]
+fn build_controlled_frontier_hybrid_tree(
+    rng: &mut Xoshiro256PlusPlus,
+    n_features: usize,
+    continuing_slots: usize,
+    tail_extra_depth: usize,
+    cmp: CmpMode,
+    def: DefaultDir,
+    thresholds: &[f64],
+    all_neg_zero_leaves: bool,
+) -> FlatTree {
+    assert!((1..=64).contains(&continuing_slots));
+    assert!(tail_extra_depth >= 1);
+
+    struct BuilderNode {
+        is_leaf: bool,
+        feature: u32,
+        threshold: f64,
+        default_left: bool,
+        strict_lt: bool,
+        left: usize,
+        right: usize,
+        leaf_value: f64,
+        depth: usize,
+    }
+
+    let next_split = |rng: &mut Xoshiro256PlusPlus, sc: &mut usize| -> (u32, f64, bool, bool) {
+        let feat = ((rng.next_u64() as usize) % n_features) as u32;
+        let threshold = thresholds[(rng.next_u64() as usize) % thresholds.len()];
+        let dl = match def {
+            DefaultDir::AllLeft => true,
+            DefaultDir::AllRight => false,
+            DefaultDir::Mixed => (rng.next_u64() & 1) == 0,
+        };
+        let lt = match cmp {
+            CmpMode::Le => false,
+            CmpMode::Lt => true,
+            CmpMode::Mixed => (*sc & 1) == 0,
+        };
+        *sc += 1;
+        (feat, threshold, dl, lt)
+    };
+
+    let next_leaf_val = |rng: &mut Xoshiro256PlusPlus| -> f64 {
+        if all_neg_zero_leaves {
+            -0.0
+        } else {
+            (rng.next_f64() - 0.5) * 0.5
+        }
+    };
+
+    let mut split_counter = 0usize;
+    // Build complete binary top of depth 6: internal nodes at 0..63, depth-6 frontier at 63..127.
+    let mut nodes = Vec::with_capacity(256);
+    for idx in 0..63usize {
+        let d = (usize::BITS - (idx + 1).leading_zeros() - 1) as usize;
+        let (feat, threshold, dl, lt) = next_split(rng, &mut split_counter);
+        nodes.push(BuilderNode {
+            is_leaf: false,
+            feature: feat,
+            threshold,
+            default_left: dl,
+            strict_lt: lt,
+            left: 2 * idx + 1,
+            right: 2 * idx + 2,
+            leaf_value: 0.0,
+            depth: d,
+        });
+    }
+    for _ in 0..64usize {
+        let lv = next_leaf_val(rng);
+        nodes.push(BuilderNode {
+            is_leaf: true,
+            feature: 0,
+            threshold: 0.0,
+            default_left: true,
+            strict_lt: false,
+            left: 0,
+            right: 0,
+            leaf_value: lv,
+            depth: 6,
+        });
+    }
+
+    // Deterministically spread `continuing_slots` across `0..64` so both continuing and
+    // early-terminated slots are interleaved across the depth-6 frontier.
+    let mut chosen = [false; 64];
+    for k in 0..continuing_slots {
+        let slot = (k * 37 + 11) & 63;
+        chosen[slot] = true;
+    }
+
+    for (slot, &is_cont) in chosen.iter().enumerate() {
+        if !is_cont {
+            continue;
+        }
+        let mut cur = 63 + slot;
+        // First selected slot grows all the way to `6 + tail_extra_depth`; other continuing slots
+        // grow `1..=min(tail_extra_depth, 6)` extra levels to exercise staggered leaf depths in
+        // 8-row/4-row lockstep continuation.
+        let extra = if slot == ((11) & 63) {
+            tail_extra_depth
+        } else {
+            1 + (slot % tail_extra_depth.min(6))
+        };
+        for step in 0..extra {
+            let cur_depth = 6 + step;
+            let left = nodes.len();
+            let right = left + 1;
+            let (feat, threshold, dl, lt) = next_split(rng, &mut split_counter);
+            nodes[cur].is_leaf = false;
+            nodes[cur].feature = feat;
+            nodes[cur].threshold = threshold;
+            nodes[cur].default_left = dl;
+            nodes[cur].strict_lt = lt;
+            nodes[cur].left = left;
+            nodes[cur].right = right;
+            for _ in 0..2 {
+                let lv = next_leaf_val(rng);
+                nodes.push(BuilderNode {
+                    is_leaf: true,
+                    feature: 0,
+                    threshold: 0.0,
+                    default_left: true,
+                    strict_lt: false,
+                    left: 0,
+                    right: 0,
+                    leaf_value: lv,
+                    depth: cur_depth + 1,
+                });
+            }
+            cur = if (step & 1) == 0 { left } else { right };
+        }
+    }
+
+    let mut leaf_id = 0u32;
+    let flat: Vec<TreeNode> = nodes
+        .iter()
+        .map(|n| {
+            let d_u8 = n.depth.min(usize::from(u8::MAX)) as u8;
+            if n.is_leaf {
+                let id = leaf_id;
+                leaf_id += 1;
+                TreeNode::leaf(n.leaf_value, id, d_u8)
+            } else {
+                TreeNode::numerical_split_with_flags(
+                    n.feature,
+                    n.threshold,
+                    n.left as u32,
+                    n.right as u32,
+                    n.default_left,
+                    n.strict_lt,
+                    false,
+                    d_u8,
+                )
+            }
+        })
+        .collect();
+    FlatTree::try_new(n_features, &flat, None, Vec::new()).unwrap()
+}
+
+/// Verifies `0`-ULP parity (`single == seq == 1T == 4T == 14T`) across all 3 Top-6 Hybrid
+/// frontier regimes (`64/64` complete, `48..63` high-density RF/ET, `1..47` sparse + `d = 260`
+/// exceeding `u8::MAX`), `-0.0` sign-bit preservation on `RowMajorF32` and `ColMajorF32` (packed &
+/// strided), narrow (`32`), boundary (`64`), and wide (`68`) `ColMajorView<f32|f64>`, and `Csr`.
+#[test]
+fn large_batch_deep_hybrid_three_frontier_regimes_neg_zero_and_col_major_f32_zero_ulp() {
+    let _guard = shared_test_guard();
+    let mut rng = Xoshiro256PlusPlus::from_seed(0x00A3_D12F_32C0_0105_u64);
+    let thresholds: Vec<f64> = vec![
+        -2.5,
+        -0.75,
+        -f64::from(f32::MIN_POSITIVE),
+        -0.0,
+        0.0,
+        f64::from(f32::from_bits(1)),
+        0.25,
+        1.5,
+        3.0,
+        f64::INFINITY,
+    ];
+
+    let pool1 = ThreadPool::new(1).unwrap();
+    let pool4 = ThreadPool::new(if cfg!(miri) { 2 } else { 4 }).unwrap();
+    let pool14 = ThreadPool::new(if cfg!(miri) { 3 } else { 14 }).unwrap();
+
+    // 1. IEEE-754 `-0.0` sign-bit preservation across all 3 hybrid frontier regimes on f32 AVX2
+    //    (RowMajorF32 + packed & strided ColMajorF32).
+    {
+        const NZ_COLS: usize = 8;
+        let nz_trees = vec![
+            build_controlled_frontier_hybrid_tree(
+                &mut rng,
+                NZ_COLS,
+                64,
+                6,
+                CmpMode::Le,
+                DefaultDir::AllLeft,
+                &thresholds,
+                true,
+            ),
+            build_controlled_frontier_hybrid_tree(
+                &mut rng,
+                NZ_COLS,
+                56,
+                6,
+                CmpMode::Lt,
+                DefaultDir::Mixed,
+                &thresholds,
+                true,
+            ),
+            build_controlled_frontier_hybrid_tree(
+                &mut rng,
+                NZ_COLS,
+                7,
+                8,
+                CmpMode::Mixed,
+                DefaultDir::AllRight,
+                &thresholds,
+                true,
+            ),
+        ];
+        let nz_ens =
+            TreeEnsemble::try_new(NZ_COLS, vec![-0.0], PostTransform::Identity, nz_trees).unwrap();
+        let nz_batches: &[usize] = if cfg!(miri) {
+            &[1, 16, 35]
+        } else {
+            &[1, 8, 16, 32, 48, 64, 97, 520]
+        };
+        let max_nz = *nz_batches.iter().max().unwrap();
+        let mut x_nz = vec![0.0_f32; max_nz * NZ_COLS];
+        for (i, v) in x_nz.iter_mut().enumerate() {
+            *v = match i % 7 {
+                0 => f32::NAN,
+                1 => -0.0_f32,
+                2 => 0.0_f32,
+                3 => f32::from_bits(1),
+                _ => ((rng.next_f64() - 0.5) * 6.0) as f32,
+            };
+        }
+        for &b in nz_batches {
+            let x_sub = &x_nz[..b * NZ_COLS];
+            let rm = RowMajorView::try_new(x_sub, b, NZ_COLS).unwrap();
+            let cm_buf = to_col_major(x_sub, b, NZ_COLS, b + 5, f32::NEG_INFINITY);
+            let cm = ColMajorView::try_new_strided(&cm_buf, b, NZ_COLS, b + 5).unwrap();
+
+            let mut out_rm = vec![0.0_f64; b];
+            let mut out_cm_seq = vec![0.0_f64; b];
+            let mut out_cm_nt = vec![0.0_f64; b];
+            nz_ens
+                .predict_row_major_f32_seq_into(rm, true, &mut out_rm)
+                .unwrap();
+            nz_ens
+                .predict_col_major_f32_seq_into(cm, true, &mut out_cm_seq)
+                .unwrap();
+            nz_ens
+                .predict_block_into(RowBlockView::from(cm), true, &mut out_cm_nt, &pool4)
+                .unwrap();
+
+            for r in 0..b {
+                assert_eq!(
+                    out_rm[r].to_bits(),
+                    (-0.0_f64).to_bits(),
+                    "RowMajorF32 -0.0 sign bit lost at B={b} row={r}"
+                );
+                assert_eq!(
+                    out_cm_seq[r].to_bits(),
+                    (-0.0_f64).to_bits(),
+                    "ColMajorF32 seq -0.0 sign bit lost at B={b} row={r}"
+                );
+                assert_eq!(
+                    out_cm_nt[r].to_bits(),
+                    (-0.0_f64).to_bits(),
+                    "ColMajorF32 NT -0.0 sign bit lost at B={b} row={r}"
+                );
+            }
+        }
+    }
+
+    // 2. Full differential oracle across feature widths {32 (narrow ColMajor L2 stripe),
+    //    64 (ColMajor max transpose boundary), 68 (wide ColMajor fallback)} and K in {1, 4}.
+    let col_widths: &[usize] = if cfg!(miri) { &[12, 20] } else { &[32, 64, 68] };
+    let batch_sizes: &[usize] = if cfg!(miri) {
+        &[1, 16, 33]
+    } else {
+        &[1, 7, 8, 16, 32, 48, 64, 96, 504, 512, 2503]
+    };
+
+    for &n_cols in col_widths {
+        let frontier_specs: &[(usize, usize, CmpMode, DefaultDir)] = if cfg!(miri) {
+            &[
+                (64, 4, CmpMode::Le, DefaultDir::AllLeft),
+                (52, 5, CmpMode::Lt, DefaultDir::Mixed),
+                (5, 6, CmpMode::Mixed, DefaultDir::AllRight),
+            ]
+        } else {
+            &[
+                (64, 6, CmpMode::Le, DefaultDir::AllLeft),
+                (64, 8, CmpMode::Lt, DefaultDir::Mixed),
+                (63, 6, CmpMode::Mixed, DefaultDir::Mixed),
+                (56, 7, CmpMode::Le, DefaultDir::AllRight),
+                (48, 9, CmpMode::Lt, DefaultDir::AllLeft),
+                (47, 6, CmpMode::Mixed, DefaultDir::Mixed),
+                (19, 10, CmpMode::Le, DefaultDir::Mixed),
+                (1, 14, CmpMode::Lt, DefaultDir::AllRight),
+                // Guard depth > u8::MAX (6 + 254 = 260) against u8 depth truncation!
+                (3, 254, CmpMode::Mixed, DefaultDir::Mixed),
+            ]
+        };
+
+        for k in [1usize, 4usize] {
+            let mut trees = Vec::new();
+            // Interleave shallow (d = 0, 3, 5, 6) and deep hybrid trees within 8-tree AVX2 and
+            // 4-tree general batches.
+            trees.push(FlatTree::try_stump(n_cols, -0.125, None).unwrap());
+            trees.push(build_numerical_tree(
+                &mut rng,
+                n_cols,
+                5,
+                CmpMode::Le,
+                DefaultDir::Mixed,
+                false,
+                &thresholds,
+                0.3,
+            ));
+            for &(ones, extra_d, cmp, def) in frontier_specs {
+                trees.push(build_controlled_frontier_hybrid_tree(
+                    &mut rng,
+                    n_cols,
+                    ones,
+                    extra_d,
+                    cmp,
+                    def,
+                    &thresholds,
+                    false,
+                ));
+                trees.push(build_numerical_tree(
+                    &mut rng,
+                    n_cols,
+                    6,
+                    cmp,
+                    def,
+                    true,
+                    &thresholds,
+                    0.3,
+                ));
+            }
+            while !trees.len().is_multiple_of(k) {
+                trees.push(build_controlled_frontier_hybrid_tree(
+                    &mut rng,
+                    n_cols,
+                    55,
+                    6,
+                    CmpMode::Mixed,
+                    DefaultDir::Mixed,
+                    &thresholds,
+                    false,
+                ));
+            }
+            let post = if k == 1 {
+                PostTransform::Identity
+            } else {
+                PostTransform::Softmax
+            };
+            let base_scores: Vec<f64> = (0..k).map(|c| 0.1 * (c as f64) - 0.15).collect();
+            let ens = TreeEnsemble::try_new(n_cols, base_scores, post, trees).unwrap();
+            let uses_exp = post != PostTransform::Identity;
+
+            let max_b = *batch_sizes.iter().max().unwrap();
+            let mut x_f32 = vec![0.0_f32; max_b * n_cols];
+            for v in &mut x_f32 {
+                let u = rng.next_u64();
+                *v = if (u & 15) == 0 {
+                    f32::NAN
+                } else if (u & 31) == 1 {
+                    -0.0_f32
+                } else if (u & 31) == 2 {
+                    f32::from_bits(1)
+                } else {
+                    ((rng.next_f64() - 0.5) * 6.0) as f32
+                };
+            }
+            let x_f64: Vec<f64> = x_f32.iter().map(|&v| f64::from(v)).collect();
+
+            for &b in batch_sizes {
+                let x32 = &x_f32[..b * n_cols];
+                let x64 = &x_f64[..b * n_cols];
+
+                let mut oracle = vec![0.0_f64; b * k];
+                for r in 0..b {
+                    let row = &x64[r * n_cols..(r + 1) * n_cols];
+                    let exp_row = oracle_eval_ensemble_row(&ens, row, false);
+                    oracle[r * k..(r + 1) * k].copy_from_slice(&exp_row);
+                }
+
+                let rm32 = RowMajorView::try_new(x32, b, n_cols).unwrap();
+                let rm64 = RowMajorView::try_new(x64, b, n_cols).unwrap();
+                let cm32_buf = to_col_major(x32, b, n_cols, b, 0.0_f32);
+                let cm32 = ColMajorView::try_new(&cm32_buf, b, n_cols).unwrap();
+                let stride = b + 9;
+                let cm32_s_buf = to_col_major(x32, b, n_cols, stride, f32::INFINITY);
+                let cm32_s = ColMajorView::try_new_strided(&cm32_s_buf, b, n_cols, stride).unwrap();
+                let cm64_s_buf = to_col_major(x64, b, n_cols, stride, f64::NEG_INFINITY);
+                let cm64_s = ColMajorView::try_new_strided(&cm64_s_buf, b, n_cols, stride).unwrap();
+                let (ind32, idx32, val32) = to_csr_f32(x32, b, n_cols);
+                let csr32 = CsrView::try_new(b, n_cols, &ind32, &idx32, &val32).unwrap();
+
+                let mut out_seq = vec![0.0_f64; b * k];
+                let mut out_1t = vec![0.0_f64; b * k];
+                let mut out_4t = vec![0.0_f64; b * k];
+                let mut out_14t = vec![0.0_f64; b * k];
+
+                for (v_name, view) in [
+                    ("RowMajorF32", RowBlockView::from(rm32)),
+                    ("RowMajorF64", RowBlockView::from(rm64)),
+                    ("ColMajorF32-packed", RowBlockView::from(cm32)),
+                    ("ColMajorF32-strided", RowBlockView::from(cm32_s)),
+                    ("ColMajorF64-strided", RowBlockView::from(cm64_s)),
+                    ("CsrF32", RowBlockView::from(csr32)),
+                ] {
+                    ens.predict_block_seq_into(view, false, &mut out_seq)
+                        .unwrap();
+                    ens.predict_block_into(view, false, &mut out_1t, &pool1)
+                        .unwrap();
+                    ens.predict_block_into(view, false, &mut out_4t, &pool4)
+                        .unwrap();
+                    ens.predict_block_into(view, false, &mut out_14t, &pool14)
+                        .unwrap();
+
+                    let tag = format!("cols={n_cols} K={k} B={b} {v_name}");
+                    assert_pred_eq(&out_seq, &oracle, uses_exp, &format!("{tag} seq"));
+                    assert_pred_eq(&out_1t, &oracle, uses_exp, &format!("{tag} 1T"));
+                    assert_pred_eq(&out_4t, &oracle, uses_exp, &format!("{tag} 4T"));
+                    assert_pred_eq(&out_14t, &oracle, uses_exp, &format!("{tag} 14T"));
+                }
+            }
+        }
+    }
+}
+
+/// Verifies strictly zero heap allocations (`CountingAllocator == 0`) across sequential and
+/// parallel (`1T`, `4T`) batch inference covering AVX2 Top-6 + Spill (`d > 6` dense, high-density,
+/// and sparse frontiers), native `f32`/`f64` stack-transposed `ColMajorView` (micro, medium, and
+/// L2-striped batches), wide `ColMajorView`, and `CsrView`.
+#[cfg(not(miri))]
+#[test]
+fn large_batch_deep_hybrid_and_col_major_zero_alloc_gate() {
+    let _exclusive = counting_alloc::exclusive_guard();
+    let mut rng = Xoshiro256PlusPlus::from_seed(0x00A3_0A11_0C00_0001_u64);
+    let thresholds = [-1.5, -0.25, 0.0, 0.5, 1.75, f64::INFINITY];
+
+    let build_mixed_deep_trees = |rng: &mut Xoshiro256PlusPlus, n_cols: usize| -> Vec<FlatTree> {
+        vec![
+            FlatTree::try_stump(n_cols, 0.05, None).unwrap(),
+            build_numerical_tree(
+                rng,
+                n_cols,
+                4,
+                CmpMode::Le,
+                DefaultDir::AllLeft,
+                false,
+                &thresholds,
+                0.25,
+            ),
+            build_numerical_tree(
+                rng,
+                n_cols,
+                6,
+                CmpMode::Mixed,
+                DefaultDir::Mixed,
+                true,
+                &thresholds,
+                0.25,
+            ),
+            build_controlled_frontier_hybrid_tree(
+                rng,
+                n_cols,
+                64,
+                6,
+                CmpMode::Le,
+                DefaultDir::AllLeft,
+                &thresholds,
+                false,
+            ),
+            build_controlled_frontier_hybrid_tree(
+                rng,
+                n_cols,
+                56,
+                6,
+                CmpMode::Lt,
+                DefaultDir::Mixed,
+                &thresholds,
+                false,
+            ),
+            build_controlled_frontier_hybrid_tree(
+                rng,
+                n_cols,
+                9,
+                8,
+                CmpMode::Mixed,
+                DefaultDir::AllRight,
+                &thresholds,
+                false,
+            ),
+            build_numerical_tree(
+                rng,
+                n_cols,
+                6,
+                CmpMode::Lt,
+                DefaultDir::AllLeft,
+                false,
+                &thresholds,
+                0.25,
+            ),
+            build_controlled_frontier_hybrid_tree(
+                rng,
+                n_cols,
+                52,
+                6,
+                CmpMode::Le,
+                DefaultDir::Mixed,
+                &thresholds,
+                false,
+            ),
+            build_controlled_frontier_hybrid_tree(
+                rng,
+                n_cols,
+                64,
+                5,
+                CmpMode::Mixed,
+                DefaultDir::Mixed,
+                &thresholds,
+                false,
+            ),
+            build_numerical_tree(
+                rng,
+                n_cols,
+                5,
+                CmpMode::Le,
+                DefaultDir::Mixed,
+                false,
+                &thresholds,
+                0.25,
+            ),
+            build_controlled_frontier_hybrid_tree(
+                rng,
+                n_cols,
+                4,
+                10,
+                CmpMode::Le,
+                DefaultDir::AllLeft,
+                &thresholds,
+                false,
+            ),
+            build_numerical_tree(
+                rng,
+                n_cols,
+                6,
+                CmpMode::Mixed,
+                DefaultDir::AllRight,
+                true,
+                &thresholds,
+                0.25,
+            ),
+        ]
+    };
+
+    const COLS_NARROW: usize = 32;
+    const COLS_WIDE: usize = 68;
+    const MAX_B: usize = 2500;
+
+    let ens_k1 = TreeEnsemble::try_new(
+        COLS_NARROW,
+        vec![0.1],
+        PostTransform::Identity,
+        build_mixed_deep_trees(&mut rng, COLS_NARROW),
+    )
+    .unwrap();
+    let ens_k4 = TreeEnsemble::try_new(
+        COLS_NARROW,
+        vec![0.1, -0.1, 0.05, 0.2],
+        PostTransform::Softmax,
+        build_mixed_deep_trees(&mut rng, COLS_NARROW),
+    )
+    .unwrap();
+    let ens_wide = TreeEnsemble::try_new(
+        COLS_WIDE,
+        vec![-0.05],
+        PostTransform::Sigmoid,
+        build_mixed_deep_trees(&mut rng, COLS_WIDE),
+    )
+    .unwrap();
+
+    let mut x32 = vec![0.0_f32; MAX_B * COLS_NARROW];
+    for v in &mut x32 {
+        *v = if (rng.next_u64() & 15) == 0 {
+            f32::NAN
+        } else {
+            ((rng.next_f64() - 0.5) * 4.0) as f32
+        };
+    }
+    let x64: Vec<f64> = x32.iter().map(|&v| f64::from(v)).collect();
+    let cm32_strided = to_col_major(&x32, MAX_B, COLS_NARROW, MAX_B + 11, f32::INFINITY);
+    let cm64_strided = to_col_major(&x64, MAX_B, COLS_NARROW, MAX_B + 11, f64::NEG_INFINITY);
+    let (csr_ind, csr_idx, csr_val) = to_csr_f32(&x32, MAX_B, COLS_NARROW);
+
+    let mut x32_wide = vec![0.25_f32; MAX_B * COLS_WIDE];
+    for (i, v) in x32_wide.iter_mut().enumerate() {
+        if i % 19 == 0 {
+            *v = f32::NAN;
+        }
+    }
+    let cm32_wide_buf = to_col_major(&x32_wide, MAX_B, COLS_WIDE, MAX_B + 5, f32::NEG_INFINITY);
+
+    let pool1 = ThreadPool::new(1).unwrap();
+    let pool4 = ThreadPool::new(4).unwrap();
+    // Warm worker thread TLS outside the zero-allocation window.
+    pool1.broadcast(|_, _| {});
+    pool4.broadcast(|_, _| {});
+
+    let mut out_k1 = vec![0.0_f64; MAX_B];
+    let mut out_k4 = vec![0.0_f64; MAX_B * 4];
+
+    let csr_full = CsrView::try_new(MAX_B, COLS_NARROW, &csr_ind, &csr_idx, &csr_val).unwrap();
+    let cm_wide_full =
+        ColMajorView::try_new_strided(&cm32_wide_buf, MAX_B, COLS_WIDE, MAX_B + 5).unwrap();
+
+    counting_alloc::reset_and_start();
+
+    for &b in &[1usize, 8, 16, 32, 48, 64, 96, 512, MAX_B] {
+        let rm32 = RowMajorView::try_new(&x32[..b * COLS_NARROW], b, COLS_NARROW).unwrap();
+        let rm64 = RowMajorView::try_new(&x64[..b * COLS_NARROW], b, COLS_NARROW).unwrap();
+        let cm32 =
+            ColMajorView::try_new_strided(&cm32_strided, b, COLS_NARROW, MAX_B + 11).unwrap();
+        let cm64 =
+            ColMajorView::try_new_strided(&cm64_strided, b, COLS_NARROW, MAX_B + 11).unwrap();
+
+        ens_k1
+            .predict_row_major_f32_seq_into(rm32, false, &mut out_k1[..b])
+            .unwrap();
+        ens_k1
+            .predict_row_major_f32_into(rm32, false, &mut out_k1[..b], &pool4)
+            .unwrap();
+        ens_k1
+            .predict_row_major_f64_into(rm64, false, &mut out_k1[..b], &pool4)
+            .unwrap();
+        ens_k1
+            .predict_col_major_f32_seq_into(cm32, false, &mut out_k1[..b])
+            .unwrap();
+        ens_k1
+            .predict_block_into(RowBlockView::from(cm32), false, &mut out_k1[..b], &pool1)
+            .unwrap();
+        ens_k1
+            .predict_block_into(RowBlockView::from(cm32), false, &mut out_k1[..b], &pool4)
+            .unwrap();
+        ens_k1
+            .predict_block_into(RowBlockView::from(cm64), false, &mut out_k1[..b], &pool4)
+            .unwrap();
+
+        ens_k4
+            .predict_block_seq_into(RowBlockView::from(cm32), false, &mut out_k4[..b * 4])
+            .unwrap();
+        ens_k4
+            .predict_block_into(
+                RowBlockView::from(cm32),
+                false,
+                &mut out_k4[..b * 4],
+                &pool4,
+            )
+            .unwrap();
+        ens_k4
+            .predict_block_into(
+                RowBlockView::from(rm64),
+                false,
+                &mut out_k4[..b * 4],
+                &pool4,
+            )
+            .unwrap();
+    }
+
+    ens_k1
+        .predict_csr_f32_seq_into(csr_full, false, &mut out_k1)
+        .unwrap();
+    ens_k1
+        .predict_block_into(RowBlockView::from(csr_full), false, &mut out_k1, &pool4)
+        .unwrap();
+    ens_wide
+        .predict_col_major_f32_seq_into(cm_wide_full, false, &mut out_k1)
+        .unwrap();
+    ens_wide
+        .predict_block_into(RowBlockView::from(cm_wide_full), false, &mut out_k1, &pool4)
+        .unwrap();
+
+    let (allocs, reallocs) = counting_alloc::stop_and_read();
+    assert_eq!(
+        allocs, 0,
+        "expected 0 heap allocations across deep hybrid & ColMajor predict paths, got {allocs}"
+    );
+    assert_eq!(
+        reallocs, 0,
+        "expected 0 heap reallocations across deep hybrid & ColMajor predict paths, got {reallocs}"
+    );
 }
