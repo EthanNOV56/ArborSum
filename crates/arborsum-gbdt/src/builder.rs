@@ -478,6 +478,72 @@ const PARALLEL_CLASS_TREE_MAX_ROWS: usize = 65_536;
 /// Soft RAM cap (`64 MiB`) for pre-allocated parallel multi-class tree-worker arenas.
 const PARALLEL_CLASS_BATCHER_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
+/// First-principles cost-model weights (nanosecond scale) comparing class-level parallelism
+/// (`ParallelClassBatcher`: `min(K, T)` threads, `1` barrier per boosting round) against
+/// feature-level parallelism (`ColWise`: `min(G_act, T)` threads, ~2 barriers per built leaf).
+const PARALLEL_CLASS_HIST_NS_PER_CELL: f64 = 0.5;
+const PARALLEL_CLASS_FAST_BIN_NS: f64 = 1.5;
+const PARALLEL_CLASS_GENERAL_BIN_NS: f64 = 16.0;
+const PARALLEL_CLASS_LEAF_BARRIER_NS: f64 = 16_000.0;
+
+/// First-principles cost model deciding whether class-level parallel batching
+/// (`ParallelClassBatcher`, running `K` independent `1T` class trees concurrently in one barrier
+/// epoch) beats per-tree feature-parallel `ColWise` across `n_threads`.
+///
+/// Compares wave-adjusted makespan concurrency `C_class = K / ceil(K / min(K, T))` against
+/// `C_feat = G_act / ceil(G_act / min(G_act, T))`:
+/// - Whenever `C_class >= C_feat` (e.g., `K >= T` or `K >= G_act`), class-level batching matches
+///   or exceeds feature-level concurrency while removing `~2 * L` barriers per class.
+/// - Otherwise (`C_feat > C_class`), class-level batching wins only when estimated per-leaf
+///   compute is small enough (barrier-bound) that the lost concurrency
+///   `t_leaf * (1 / C_class - 1 / C_feat)` is smaller than the per-leaf synchronization cost.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn should_enable_parallel_class_batcher(
+    num_outputs: usize,
+    n_threads: usize,
+    n_exec_groups: usize,
+    max_tree_leaves: usize,
+    total_group_nnz: usize,
+    fast_split_bins: usize,
+    general_split_bins: usize,
+    subsample: f64,
+    colsample_frac: f64,
+) -> bool {
+    if num_outputs < 2 || n_threads < 2 || n_exec_groups == 0 {
+        return false;
+    }
+    let col_frac = colsample_frac.clamp(0.0, 1.0);
+    let active_groups = ((n_exec_groups as f64) * col_frac).round() as usize;
+    let active_groups = active_groups.clamp(1, n_exec_groups);
+
+    let class_workers = num_outputs.min(n_threads);
+    let class_waves = num_outputs.div_ceil(class_workers);
+    let c_class = (num_outputs as f64) / (class_waves as f64);
+
+    let feat_workers = active_groups.min(n_threads);
+    let feat_waves = active_groups.div_ceil(feat_workers);
+    let c_feat = (active_groups as f64) / (feat_waves as f64);
+
+    if c_class >= c_feat {
+        return true;
+    }
+
+    let leaves = (max_tree_leaves.max(2)) as f64;
+    let depth_est = leaves.log2().max(1.0);
+    let row_frac = subsample.clamp(0.0, 1.0);
+    // Smaller-child histogram subtraction builds roughly `(1 + 0.5 * log2(L))` full-dataset
+    // passes distributed across `L` built leaves.
+    let hist_cells_per_leaf =
+        ((total_group_nnz as f64) * row_frac * col_frac) * (1.0 + 0.5 * depth_est) / leaves;
+    let hist_ns = hist_cells_per_leaf * PARALLEL_CLASS_HIST_NS_PER_CELL;
+    let split_ns = ((fast_split_bins as f64) * PARALLEL_CLASS_FAST_BIN_NS
+        + (general_split_bins as f64) * PARALLEL_CLASS_GENERAL_BIN_NS)
+        * col_frac;
+    let leaf_compute_ns = hist_ns + split_ns;
+    let lost_parallel_ns = leaf_compute_ns * ((1.0 / c_class) - (1.0 / c_feat));
+    lost_parallel_ns < PARALLEL_CLASS_LEAF_BARRIER_NS
+}
+
 /// Soft RAM budget (`256 MiB`) capping the number of pre-allocated leaf histogram pool slots.
 const HIST_POOL_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 
@@ -3206,16 +3272,55 @@ impl GbdtWorkspace {
                 )
             };
 
-        let parallel_class_batcher = if !is_oblivious
+        let parallel_class_cost_favorable = if !is_oblivious
             && leaf_vector_dim == 1
             && num_outputs >= 2
+            && max_threads >= 2
+            && n_rows <= PARALLEL_CLASS_TREE_MAX_ROWS
+        {
+            let global_fast_split = effective_reg.reg_alpha == 0.0
+                && effective_reg.max_delta_step.is_none()
+                && effective_reg.path_smooth == 0.0;
+            let mut fast_split_bins = 0usize;
+            let mut general_split_bins = 0usize;
+            for &f in &valid_features {
+                let meta = &col_metas[f];
+                let bins = usize::from(meta.num_bins);
+                let mono = monotone_constraints.get(f).copied().unwrap_or(0);
+                if global_fast_split
+                    && matches!(meta.kind, FeatureKind::Numerical)
+                    && meta.missing_bin.is_none()
+                    && mono == 0
+                {
+                    fast_split_bins = fast_split_bins.saturating_add(bins);
+                } else {
+                    general_split_bins = general_split_bins.saturating_add(bins);
+                }
+            }
+            let total_group_nnz: usize = exec_group_profiles
+                .iter()
+                .fold(0usize, |acc, p| acc.saturating_add(p.nnz));
+            should_enable_parallel_class_batcher(
+                num_outputs,
+                max_threads,
+                n_exec_groups,
+                max_tree_leaves,
+                total_group_nnz,
+                fast_split_bins,
+                general_split_bins,
+                config.subsample,
+                config.colsample_bytree * config.colsample_bynode,
+            )
+        } else {
+            false
+        };
+
+        let parallel_class_batcher = if parallel_class_cost_favorable
             && matches!(config.boosting, BoostingType::Gbdt)
             && !matches!(config.parallelism.mode, ParallelMode::ForceRowWise)
             && !needs_leaf_renewal
             && custom_objective.is_none()
-            && max_threads >= 2
             && train_rows_owned.is_none()
-            && n_rows <= PARALLEL_CLASS_TREE_MAX_ROWS
             && config.goss.is_none()
         {
             let gh_b = match config.grad_hess_precision {
@@ -18272,6 +18377,66 @@ mod tests {
         let ws_row_1t = GbdtWorkspace::try_new(&cfg_row_1t, &ds_narrow, &m_narrow, &pool1).unwrap();
         assert!(ws_row_1t.has_row_major_bin());
         assert!(ws_row_1t.should_use_row_wise(64, 1));
+
+        // First-principles cost model for `ParallelClassBatcher` across concurrency & compute regimes:
+        // - Barrier-bound fast AVX2 numerical split (`16k x 20, K=4, T=14`) -> enabled.
+        assert!(should_enable_parallel_class_batcher(
+            4,
+            14,
+            20,
+            31,
+            16_000 * 20,
+            20 * 255,
+            0,
+            1.0,
+            1.0,
+        ));
+        // - Compute-bound general/missing split (`16k x 32, K=4, T=14`) -> disabled so `ColWise` uses `T=14`.
+        assert!(!should_enable_parallel_class_batcher(
+            4,
+            14,
+            32,
+            31,
+            16_384 * 32,
+            0,
+            32 * 256,
+            1.0,
+            1.0,
+        ));
+        // - Same workload when `K >= T` (`T=4`) -> enabled (`C_class == C_feat`, saves all inner barriers).
+        assert!(should_enable_parallel_class_batcher(
+            4,
+            4,
+            32,
+            31,
+            16_384 * 32,
+            0,
+            32 * 256,
+            1.0,
+            1.0,
+        ));
+        // - Large compute-bound histogram workload (`64k x 32, K=4, T=14`) -> disabled.
+        assert!(!should_enable_parallel_class_batcher(
+            4,
+            14,
+            32,
+            31,
+            65_536 * 32,
+            32 * 255,
+            0,
+            1.0,
+            1.0,
+        ));
+        // - Degenerate / single-thread / single-output -> disabled.
+        assert!(!should_enable_parallel_class_batcher(
+            1, 14, 20, 31, 16_000, 5100, 0, 1.0, 1.0
+        ));
+        assert!(!should_enable_parallel_class_batcher(
+            4, 1, 20, 31, 16_000, 5100, 0, 1.0, 1.0
+        ));
+        assert!(!should_enable_parallel_class_batcher(
+            4, 14, 0, 31, 0, 0, 0, 1.0, 1.0
+        ));
 
         // (b) 8192 x 80 dense (255 bins): W_hist = 80 * 256 * 20 = 409,600 B > 256 KiB!
         let (ds_wide, m_wide) = make_dense_255(8_192, 80);
