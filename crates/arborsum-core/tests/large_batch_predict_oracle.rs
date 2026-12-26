@@ -1719,4 +1719,502 @@ fn large_batch_deep_hybrid_and_col_major_zero_alloc_gate() {
         reallocs, 0,
         "expected 0 heap reallocations across deep hybrid & ColMajor predict paths, got {reallocs}"
     );
+
+    // Also verify `CountingAllocator == 0` across shared-topology vector-leaf prediction
+    // (`K in {3, 4, 7}`, compact + deep `d12` trees, RowMajor / ColMajor / Csr, seq & 4T).
+    for &k in &[3usize, 4, 7] {
+        let logical_trees = build_mixed_deep_trees(&mut rng, COLS_NARROW);
+        let n_logical = logical_trees.len();
+        let mut flat_trees = Vec::with_capacity(n_logical * k);
+        let mut leaf_vectors = Vec::new();
+        let mut tree_offsets = Vec::with_capacity(n_logical);
+        for tree in &logical_trees {
+            tree_offsets.push(leaf_vectors.len());
+            let n_leaves = tree.num_leaves() as usize;
+            let mut per_leaf_vals = vec![0.0_f64; n_leaves * k];
+            for l in 0..n_leaves {
+                let mut sum = 0.0_f64;
+                for c in 0..k {
+                    let v = 0.1 + rng.next_f64();
+                    per_leaf_vals[l * k + c] = v;
+                    sum += v;
+                }
+                for c in 0..k {
+                    per_leaf_vals[l * k + c] /= sum * (n_logical as f64);
+                }
+            }
+            leaf_vectors.extend_from_slice(&per_leaf_vals);
+            for _ in 0..k {
+                flat_trees.push(tree.clone());
+            }
+        }
+        let shared_ens = TreeEnsemble::try_new(
+            COLS_NARROW,
+            vec![0.0; k],
+            PostTransform::Identity,
+            flat_trees,
+        )
+        .unwrap();
+        let mut out_shared = vec![0.0_f64; MAX_B * k];
+
+        counting_alloc::reset_and_start();
+        for &b in &[1usize, 8, 16, 32, 64, 128, 512, MAX_B] {
+            let rm32 = RowMajorView::try_new(&x32[..b * COLS_NARROW], b, COLS_NARROW).unwrap();
+            let rm64 = RowMajorView::try_new(&x64[..b * COLS_NARROW], b, COLS_NARROW).unwrap();
+            let cm32 =
+                ColMajorView::try_new_strided(&cm32_strided, b, COLS_NARROW, MAX_B + 11).unwrap();
+            shared_ens
+                .predict_shared_topology_block_seq_into(
+                    n_logical,
+                    &leaf_vectors,
+                    &tree_offsets,
+                    false,
+                    RowBlockView::from(rm32),
+                    &mut out_shared[..b * k],
+                )
+                .unwrap();
+            shared_ens
+                .predict_shared_topology_block_into(
+                    n_logical,
+                    &leaf_vectors,
+                    &tree_offsets,
+                    false,
+                    RowBlockView::from(rm32),
+                    &mut out_shared[..b * k],
+                    &pool4,
+                )
+                .unwrap();
+            shared_ens
+                .predict_shared_topology_block_into(
+                    n_logical,
+                    &leaf_vectors,
+                    &tree_offsets,
+                    false,
+                    RowBlockView::from(rm64),
+                    &mut out_shared[..b * k],
+                    &pool4,
+                )
+                .unwrap();
+            shared_ens
+                .predict_shared_topology_block_into(
+                    n_logical,
+                    &leaf_vectors,
+                    &tree_offsets,
+                    false,
+                    RowBlockView::from(cm32),
+                    &mut out_shared[..b * k],
+                    &pool4,
+                )
+                .unwrap();
+        }
+        shared_ens
+            .predict_shared_topology_block_into(
+                n_logical,
+                &leaf_vectors,
+                &tree_offsets,
+                false,
+                RowBlockView::from(csr_full),
+                &mut out_shared,
+                &pool4,
+            )
+            .unwrap();
+        let (s_allocs, s_reallocs) = counting_alloc::stop_and_read();
+        assert_eq!(
+            s_allocs, 0,
+            "K={k}: expected 0 heap allocations in shared-topology predict, got {s_allocs}"
+        );
+        assert_eq!(
+            s_reallocs, 0,
+            "K={k}: expected 0 heap reallocations in shared-topology predict, got {s_reallocs}"
+        );
+    }
+}
+
+/// Builds a full dense `depth`-level numerical tree (`2^depth` leaves, `2^(depth+1) - 1` nodes)
+/// to explicitly exercise large-tree (`nodes.len() * 32 > 24 KiB`) single-tree L1d streaming
+/// alongside compact batched trees.
+fn build_full_balanced_tree(
+    rng: &mut Xoshiro256PlusPlus,
+    n_features: usize,
+    depth: usize,
+    thresholds: &[f64],
+) -> FlatTree {
+    let n_internal = (1usize << depth) - 1;
+    let n_leaves = 1usize << depth;
+    let mut nodes = Vec::with_capacity(n_internal + n_leaves);
+    for idx in 0..n_internal {
+        let d = (usize::BITS - (idx + 1).leading_zeros() - 1) as u8;
+        let feat = ((rng.next_u64() as usize) % n_features) as u32;
+        let thr = thresholds[(rng.next_u64() as usize) % thresholds.len()];
+        let dl = (rng.next_u64() & 1) == 0;
+        let lt = (idx & 3) == 1;
+        nodes.push(TreeNode::numerical_split_with_flags(
+            feat,
+            thr,
+            (2 * idx + 1) as u32,
+            (2 * idx + 2) as u32,
+            dl,
+            lt,
+            false,
+            d,
+        ));
+    }
+    for l in 0..n_leaves {
+        nodes.push(TreeNode::leaf(
+            (rng.next_f64() - 0.5) * 0.25,
+            l as u32,
+            depth as u8,
+        ));
+    }
+    FlatTree::try_new(n_features, &nodes, None, Vec::new()).unwrap()
+}
+
+/// Verifies `0`-ULP parity for `TreeEnsemble::predict_shared_topology_block_{seq_,}into` AND
+/// large-tree (`> 24 KiB` active nodes) adaptive `batch_len == 1` streaming against both the
+/// independent safe scalar oracle and `TreeEnsemble::predict_block_seq_into` across:
+/// - `K in {3, 4, 7}` (specialized `K = 3, 4` and general `K = 7`),
+/// - depths `0..=11` including full `d = 10` (`2,047` nodes = `65.5 KiB`) and all 3 Hybrid Top-6
+///   frontier regimes (`64/64`, `48..63`, `1..47`),
+/// - all layouts (`RowMajor`, packed & strided `ColMajor`, `Csr`; `f32` & `f64`),
+/// - crossover batch sizes (`1, 7, 16, 32, 48, 64, 96, 128, 129, 512, 2051`),
+/// - `-0.0` sign-bit preservation and categorical earliest-row error determinism.
+#[test]
+fn large_batch_shared_topology_and_large_tree_adaptive_batch_zero_ulp_oracle() {
+    let _guard = shared_test_guard();
+    let mut rng = Xoshiro256PlusPlus::from_seed(0xB101_54A7_E001_u64);
+    let thresholds = [-2.0, -0.5, -0.0, 0.0, 0.5, 1.5, f64::INFINITY];
+    const N_COLS: usize = 16;
+
+    let pool1 = ThreadPool::new(1).unwrap();
+    let pool4 = ThreadPool::new(if cfg!(miri) { 2 } else { 4 }).unwrap();
+    let pool14 = ThreadPool::new(if cfg!(miri) { 3 } else { 14 }).unwrap();
+
+    // Build canonical topology trees mixing stumps, d=4, d=6, full balanced d=10 (> 64 KiB on
+    // native to trigger adaptive batch_len == 1), and all 3 hybrid frontier regimes.
+    let canonical_trees: Vec<FlatTree> = if cfg!(miri) {
+        vec![
+            FlatTree::try_stump(N_COLS, 0.0, None).unwrap(),
+            build_numerical_tree(
+                &mut rng,
+                N_COLS,
+                4,
+                CmpMode::Le,
+                DefaultDir::AllLeft,
+                false,
+                &thresholds,
+                0.2,
+            ),
+            build_numerical_tree(
+                &mut rng,
+                N_COLS,
+                6,
+                CmpMode::Mixed,
+                DefaultDir::Mixed,
+                true,
+                &thresholds,
+                0.2,
+            ),
+            build_controlled_frontier_hybrid_tree(
+                &mut rng,
+                N_COLS,
+                64,
+                4,
+                CmpMode::Le,
+                DefaultDir::AllLeft,
+                &thresholds,
+                false,
+            ),
+            build_controlled_frontier_hybrid_tree(
+                &mut rng,
+                N_COLS,
+                52,
+                5,
+                CmpMode::Lt,
+                DefaultDir::Mixed,
+                &thresholds,
+                false,
+            ),
+            build_controlled_frontier_hybrid_tree(
+                &mut rng,
+                N_COLS,
+                9,
+                6,
+                CmpMode::Mixed,
+                DefaultDir::AllRight,
+                &thresholds,
+                false,
+            ),
+        ]
+    } else {
+        vec![
+            FlatTree::try_stump(N_COLS, 0.0, None).unwrap(),
+            build_numerical_tree(
+                &mut rng,
+                N_COLS,
+                3,
+                CmpMode::Le,
+                DefaultDir::AllLeft,
+                false,
+                &thresholds,
+                0.2,
+            ),
+            build_numerical_tree(
+                &mut rng,
+                N_COLS,
+                6,
+                CmpMode::Mixed,
+                DefaultDir::Mixed,
+                true,
+                &thresholds,
+                0.2,
+            ),
+            build_full_balanced_tree(&mut rng, N_COLS, 10, &thresholds),
+            build_controlled_frontier_hybrid_tree(
+                &mut rng,
+                N_COLS,
+                64,
+                6,
+                CmpMode::Le,
+                DefaultDir::AllLeft,
+                &thresholds,
+                false,
+            ),
+            build_controlled_frontier_hybrid_tree(
+                &mut rng,
+                N_COLS,
+                56,
+                6,
+                CmpMode::Lt,
+                DefaultDir::Mixed,
+                &thresholds,
+                false,
+            ),
+            build_controlled_frontier_hybrid_tree(
+                &mut rng,
+                N_COLS,
+                11,
+                8,
+                CmpMode::Mixed,
+                DefaultDir::AllRight,
+                &thresholds,
+                false,
+            ),
+            build_full_balanced_tree(&mut rng, N_COLS, 10, &thresholds),
+        ]
+    };
+
+    let batches: &[usize] = if cfg!(miri) {
+        &[1, 16, 35]
+    } else {
+        &[1, 7, 16, 32, 48, 64, 96, 128, 129, 512, 2051]
+    };
+    let max_b = *batches.iter().max().unwrap();
+    let mut x32_full = vec![0.0_f32; max_b * N_COLS];
+    for v in &mut x32_full {
+        let u = rng.next_u64();
+        *v = if (u & 15) == 0 {
+            f32::NAN
+        } else if (u & 31) == 1 {
+            -0.0_f32
+        } else {
+            ((rng.next_f64() - 0.5) * 5.0) as f32
+        };
+    }
+    let x64_full: Vec<f64> = x32_full.iter().map(|&v| f64::from(v)).collect();
+
+    // 1. Scalar K=1 adaptive large-tree (`batch_len == 1`) 0-ULP oracle check.
+    {
+        let ens_k1 = TreeEnsemble::try_new(
+            N_COLS,
+            vec![0.125],
+            PostTransform::Identity,
+            canonical_trees.clone(),
+        )
+        .unwrap();
+        let b = max_b;
+        let mut oracle = vec![0.0_f64; b];
+        for r in 0..b {
+            oracle[r] =
+                oracle_eval_ensemble_row(&ens_k1, &x64_full[r * N_COLS..(r + 1) * N_COLS], false)
+                    [0];
+        }
+        let rm32 = RowMajorView::try_new(&x32_full, b, N_COLS).unwrap();
+        let rm64 = RowMajorView::try_new(&x64_full, b, N_COLS).unwrap();
+        let mut o_seq = vec![0.0_f64; b];
+        let mut o_1t = vec![0.0_f64; b];
+        let mut o_14t = vec![0.0_f64; b];
+        for (name, view) in [
+            ("rm32", RowBlockView::from(rm32)),
+            ("rm64", RowBlockView::from(rm64)),
+        ] {
+            ens_k1
+                .predict_block_seq_into(view, false, &mut o_seq)
+                .unwrap();
+            ens_k1
+                .predict_block_into(view, false, &mut o_1t, &pool1)
+                .unwrap();
+            ens_k1
+                .predict_block_into(view, false, &mut o_14t, &pool14)
+                .unwrap();
+            assert_bits_eq(&o_seq, &oracle, &format!("large-tree K=1 {name} seq"));
+            assert_bits_eq(&o_1t, &oracle, &format!("large-tree K=1 {name} 1T"));
+            assert_bits_eq(&o_14t, &oracle, &format!("large-tree K=1 {name} 14T"));
+        }
+    }
+
+    // 2. Shared-topology vector-leaf `K in {3, 4, 7}` 0-ULP oracle check.
+    let ks: &[usize] = if cfg!(miri) { &[3, 4] } else { &[3, 4, 7] };
+    let n_logical = canonical_trees.len();
+    for &k in ks {
+        let mut flat_trees = Vec::with_capacity(n_logical * k);
+        let mut leaf_vectors = Vec::new();
+        let mut tree_offsets = Vec::with_capacity(n_logical);
+
+        for tree in &canonical_trees {
+            tree_offsets.push(leaf_vectors.len());
+            let n_leaves = tree.num_leaves() as usize;
+            let mut per_leaf = vec![0.0_f64; n_leaves * k];
+            for l in 0..n_leaves {
+                let mut sum = 0.0_f64;
+                for c in 0..k {
+                    let v = 0.05 + rng.next_f64();
+                    per_leaf[l * k + c] = v;
+                    sum += v;
+                }
+                for c in 0..k {
+                    per_leaf[l * k + c] /= sum * (n_logical as f64);
+                }
+            }
+            leaf_vectors.extend_from_slice(&per_leaf);
+            for c in 0..k {
+                let mut nodes_c = tree.nodes().to_vec();
+                for node in &mut nodes_c {
+                    if node.is_leaf() {
+                        let lid = node.leaf_id() as usize;
+                        node.threshold_or_value = per_leaf[lid * k + c];
+                    }
+                }
+                flat_trees.push(
+                    FlatTree::try_new(N_COLS, &nodes_c, None, tree.cat_bitsets().to_vec()).unwrap(),
+                );
+            }
+        }
+        let ens = TreeEnsemble::try_new(N_COLS, vec![0.0; k], PostTransform::Identity, flat_trees)
+            .unwrap();
+
+        for &b in batches {
+            let x32 = &x32_full[..b * N_COLS];
+            let x64 = &x64_full[..b * N_COLS];
+            let mut oracle = vec![0.0_f64; b * k];
+            for r in 0..b {
+                let expected =
+                    oracle_eval_ensemble_row(&ens, &x64[r * N_COLS..(r + 1) * N_COLS], false);
+                oracle[r * k..(r + 1) * k].copy_from_slice(&expected);
+            }
+
+            let rm32 = RowMajorView::try_new(x32, b, N_COLS).unwrap();
+            let rm64 = RowMajorView::try_new(x64, b, N_COLS).unwrap();
+            let cm32_buf = to_col_major(x32, b, N_COLS, b + 5, f32::INFINITY);
+            let cm32 = ColMajorView::try_new_strided(&cm32_buf, b, N_COLS, b + 5).unwrap();
+            let cm64_buf = to_col_major(x64, b, N_COLS, b + 5, f64::NEG_INFINITY);
+            let cm64 = ColMajorView::try_new_strided(&cm64_buf, b, N_COLS, b + 5).unwrap();
+            let (ind32, idx32, val32) = to_csr_f32(x32, b, N_COLS);
+            let csr32 = CsrView::try_new(b, N_COLS, &ind32, &idx32, &val32).unwrap();
+
+            // Verify bit-identity against standard `predict_block_seq_into` as well as oracle.
+            let mut ref_ens = vec![0.0_f64; b * k];
+            ens.predict_block_seq_into(RowBlockView::from(rm32), false, &mut ref_ens)
+                .unwrap();
+            assert_bits_eq(
+                &ref_ens,
+                &oracle,
+                &format!("K={k} B={b} ensemble vs oracle"),
+            );
+
+            let mut out_seq = vec![0.0_f64; b * k];
+            let mut out_1t = vec![0.0_f64; b * k];
+            let mut out_4t = vec![0.0_f64; b * k];
+            let mut out_14t = vec![0.0_f64; b * k];
+
+            for (v_name, view) in [
+                ("RowMajorF32", RowBlockView::from(rm32)),
+                ("RowMajorF64", RowBlockView::from(rm64)),
+                ("ColMajorF32-strided", RowBlockView::from(cm32)),
+                ("ColMajorF64-strided", RowBlockView::from(cm64)),
+                ("CsrF32", RowBlockView::from(csr32)),
+            ] {
+                ens.predict_shared_topology_block_seq_into(
+                    n_logical,
+                    &leaf_vectors,
+                    &tree_offsets,
+                    false,
+                    view,
+                    &mut out_seq,
+                )
+                .unwrap();
+                ens.predict_shared_topology_block_into(
+                    n_logical,
+                    &leaf_vectors,
+                    &tree_offsets,
+                    false,
+                    view,
+                    &mut out_1t,
+                    &pool1,
+                )
+                .unwrap();
+                ens.predict_shared_topology_block_into(
+                    n_logical,
+                    &leaf_vectors,
+                    &tree_offsets,
+                    false,
+                    view,
+                    &mut out_4t,
+                    &pool4,
+                )
+                .unwrap();
+                ens.predict_shared_topology_block_into(
+                    n_logical,
+                    &leaf_vectors,
+                    &tree_offsets,
+                    false,
+                    view,
+                    &mut out_14t,
+                    &pool14,
+                )
+                .unwrap();
+
+                let tag = format!("shared K={k} B={b} {v_name}");
+                assert_bits_eq(&out_seq, &oracle, &format!("{tag} seq"));
+                assert_bits_eq(&out_1t, &oracle, &format!("{tag} 1T"));
+                assert_bits_eq(&out_4t, &oracle, &format!("{tag} 4T"));
+                assert_bits_eq(&out_14t, &oracle, &format!("{tag} 14T"));
+            }
+        }
+
+        // Validation error contracts: wrong logical tree count or truncated table rejected cleanly.
+        let rm_small = RowMajorView::try_new(&x32_full[..N_COLS], 1, N_COLS).unwrap();
+        let mut small_out = vec![0.0_f64; k];
+        assert!(matches!(
+            ens.predict_shared_topology_block_seq_into(
+                n_logical + 1,
+                &leaf_vectors,
+                &tree_offsets,
+                false,
+                RowBlockView::from(rm_small),
+                &mut small_out,
+            ),
+            Err(ArborError::ShapeMismatch { .. })
+        ));
+        assert!(matches!(
+            ens.predict_shared_topology_block_seq_into(
+                n_logical,
+                &leaf_vectors[..leaf_vectors.len() - 1],
+                &tree_offsets,
+                false,
+                RowBlockView::from(rm_small),
+                &mut small_out,
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+    }
 }

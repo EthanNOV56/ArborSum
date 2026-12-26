@@ -14,9 +14,10 @@
 //!      supervised models at +1e13 offset and 1e-9 micro-scale.
 //!   7. `fit_block_with_pool`, `fit_quantized_with_pool`, and `into_ensemble` across all 7 families.
 
+use arborsum_core::tree::LGB_ZERO_AS_MISSING_THRESHOLD;
 use arborsum_core::{
     ArborError, BinningConfig, ColMajorView, CsrView, DeterminismConfig, FeatureKind, FloatSlice,
-    GradHessPrecision, QuantizedDataset, RowBlockView, RowMajorView, ThreadPool,
+    GradHessPrecision, QuantizedDataset, RowBlockView, RowMajorView, ThreadPool, TreeEnsemble,
 };
 use arborsum_forest::{
     CartClassifier, CartConfig, CartRegressor, ClassificationCriterion, ExtraTreesClassifier,
@@ -27,6 +28,83 @@ use arborsum_forest::{
     multiclass_entropy_ln_split_gain, multiclass_entropy_split_gain, multiclass_weighted_entropy,
     multiclass_weighted_entropy_ln,
 };
+
+#[allow(unsafe_code)]
+mod counting_alloc {
+    use core::alloc::{GlobalAlloc, Layout};
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::alloc::System;
+    use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+    pub(super) struct CountingAllocator;
+
+    static TRACKING: AtomicBool = AtomicBool::new(false);
+    static ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static REALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static ALLOC_LOCK: RwLock<()> = RwLock::new(());
+
+    // SAFETY: Delegates directly to `std::alloc::System` with identical arguments after updating
+    // lock-free atomic allocation counters.
+    unsafe impl GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            if TRACKING.load(Ordering::Relaxed) {
+                ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+            }
+            // SAFETY: Caller upholds the `GlobalAlloc::alloc` contract for `layout`.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // SAFETY: Caller upholds the `GlobalAlloc::dealloc` contract for `(ptr, layout)`.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            if TRACKING.load(Ordering::Relaxed) {
+                ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+            }
+            // SAFETY: Caller upholds the `GlobalAlloc::alloc_zeroed` contract for `layout`.
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            if TRACKING.load(Ordering::Relaxed) {
+                REALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+            }
+            // SAFETY: Caller upholds the `GlobalAlloc::realloc` contract for `(ptr, layout, new_size)`.
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    #[global_allocator]
+    static GLOBAL: CountingAllocator = CountingAllocator;
+
+    pub(super) fn shared_guard() -> RwLockReadGuard<'static, ()> {
+        ALLOC_LOCK.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn exclusive_guard() -> RwLockWriteGuard<'static, ()> {
+        ALLOC_LOCK.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn reset_and_start() {
+        ALLOC_CALLS.store(0, Ordering::SeqCst);
+        REALLOC_CALLS.store(0, Ordering::SeqCst);
+        TRACKING.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) fn stop_and_read() -> (usize, usize) {
+        TRACKING.store(false, Ordering::SeqCst);
+        (
+            ALLOC_CALLS.load(Ordering::SeqCst),
+            REALLOC_CALLS.load(Ordering::SeqCst),
+        )
+    }
+}
+
+fn shared_test_guard() -> impl Drop {
+    counting_alloc::shared_guard()
+}
 
 fn lcg_next(state: &mut u64) -> f64 {
     *state = state
@@ -195,6 +273,7 @@ fn verify_huygens_split_gains(
 
 #[test]
 fn f64_offset_1e13_invariance_cart_and_rf_with_oob() {
+    let _guard = shared_test_guard();
     const N: usize = 4096;
     const COLS: usize = 6;
     let (x, y_raw) = make_reg_data_f64(N, COLS, 0x4401);
@@ -312,6 +391,7 @@ fn f64_offset_1e13_invariance_cart_and_rf_with_oob() {
 
 #[test]
 fn f64_micro_scale_1e_9_and_1e_50_equivariance() {
+    let _guard = shared_test_guard();
     let (x, y_unit) = make_reg_data_f64(512, 4, 0x5502);
     let view = RowMajorView::try_new(&x, 512, 4).unwrap();
 
@@ -372,6 +452,7 @@ fn f64_micro_scale_1e_9_and_1e_50_equivariance() {
 
 #[test]
 fn f64_extreme_weights_rejection_and_deep_tree_stability() {
+    let _guard = shared_test_guard();
     let (x, y) = make_reg_data_f64(256, 4, 0x6603);
     let view = RowMajorView::try_new(&x, 256, 4).unwrap();
     let block = RowBlockView::from(view);
@@ -505,6 +586,7 @@ fn f64_extreme_weights_rejection_and_deep_tree_stability() {
 
 #[test]
 fn f64_integer_weight_equals_row_replicated_cart_reg_bin_and_multiclass() {
+    let _guard = shared_test_guard();
     let n_base = 80usize;
     let n_cols = 4usize;
     let mut rng = 0x7704u64;
@@ -648,6 +730,7 @@ fn f64_integer_weight_equals_row_replicated_cart_reg_bin_and_multiclass() {
 
 #[test]
 fn f64_zero_ulp_1t_vs_4t_determinism_rf_and_et() {
+    let _guard = shared_test_guard();
     let (x, y_reg) = make_reg_data_f64(320, 6, 0x8805);
     let (_, y_clf) = make_clf_data_f64(320, 6, 3, 0x8805);
     let w: Vec<f64> = (0..320).map(|i| 0.5 + (i % 5) as f64 * 0.35).collect();
@@ -767,6 +850,7 @@ fn f64_zero_ulp_1t_vs_4t_determinism_rf_and_et() {
 
 #[test]
 fn seq_predict_zero_ulp_parity_all_seven_models_and_layouts() {
+    let _guard = shared_test_guard();
     let n_rows = 96usize;
     let n_cols = 4usize;
     let (x64, y_reg) = make_reg_data_f64(n_rows, n_cols, 0x1717);
@@ -1053,6 +1137,7 @@ fn seq_predict_zero_ulp_parity_all_seven_models_and_layouts() {
 
 #[test]
 fn parity_18_1_max_depth_zero_and_65_rejection() {
+    let _guard = shared_test_guard();
     let (x, y_reg) = make_reg_data_f64(64, 3, 0x1801);
     let (_, y_clf) = make_clf_data_f64(64, 3, 2, 0x1801);
     let view = RowMajorView::try_new(&x, 64, 3).unwrap();
@@ -1181,6 +1266,7 @@ fn parity_18_1_max_depth_zero_and_65_rejection() {
 
 #[test]
 fn parity_18_2_non_bootstrap_oob_and_zero_oob_nan() {
+    let _guard = shared_test_guard();
     let (x, y_reg) = make_reg_data_f64(128, 4, 0x1802);
     let (_, y_clf) = make_clf_data_f64(128, 4, 3, 0x1802);
     let view = RowMajorView::try_new(&x, 128, 4).unwrap();
@@ -1311,6 +1397,7 @@ fn parity_18_2_non_bootstrap_oob_and_zero_oob_nan() {
 
 #[test]
 fn parity_18_3_single_class_binary_and_soft_binary_targets() {
+    let _guard = shared_test_guard();
     let (x, _) = make_reg_data_f64(48, 3, 0x1803);
     let view = RowMajorView::try_new(&x, 48, 3).unwrap();
     let all_zero = vec![0.0_f64; 48];
@@ -1486,6 +1573,7 @@ fn parity_18_3_single_class_binary_and_soft_binary_targets() {
 
 #[test]
 fn parity_18_4_entropy_ln_exact_ln2_scaling() {
+    let _guard = shared_test_guard();
     let ln2 = std::f64::consts::LN_2;
 
     let h2 = binary_weighted_entropy(3.5, 10.0);
@@ -1571,6 +1659,7 @@ fn parity_18_4_entropy_ln_exact_ln2_scaling() {
 
 #[test]
 fn parity_18_5_zero_gain_balanced_tiebreak_xor_and_constant_guards() {
+    let _guard = shared_test_guard();
     let x_xor = vec![0.0_f64, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0];
     let y_xor = vec![0.0_f64, 1.0, 1.0, 0.0];
     let view = RowMajorView::try_new(&x_xor, 4, 2).unwrap();
@@ -1686,6 +1775,7 @@ fn parity_18_5_zero_gain_balanced_tiebreak_xor_and_constant_guards() {
 
 #[test]
 fn parity_18_6_and_18_7_impurities_with_pool_and_into_ensemble() {
+    let _guard = shared_test_guard();
     let (x, y_reg) = make_reg_data_f64(128, 4, 0x1867);
     let (_, y_clf) = make_clf_data_f64(128, 4, 3, 0x1867);
     let view = RowMajorView::try_new(&x, 128, 4).unwrap();
@@ -1884,6 +1974,7 @@ fn parity_18_6_and_18_7_impurities_with_pool_and_into_ensemble() {
 
 #[test]
 fn audit_p0_1_f32_leaf_membership_zero_ulp_parity_and_pure_constant_leaf_impurity() {
+    let _guard = shared_test_guard();
     let n_rows = 128usize;
     let n_cols = 4usize;
     let (x, y_reg_raw) = make_reg_data_f64(n_rows, n_cols, 0xA001);
@@ -2363,6 +2454,7 @@ fn independent_oracle_best_depth1_split(
 
 #[test]
 fn multiclass_hist_missing_independent_scalar_oracle_k2_k3_k7_k32() {
+    let _guard = shared_test_guard();
     let pool = ThreadPool::new(2).unwrap();
     let bin_cfg = BinningConfig {
         max_bin: 32,
@@ -2483,6 +2575,7 @@ fn multiclass_hist_missing_independent_scalar_oracle_k2_k3_k7_k32() {
 
 #[test]
 fn multiclass_hist_rf_and_et_missing_nan_zero_ulp_determinism_k2_k3_k7_k32() {
+    let _guard = shared_test_guard();
     for &k in &[2usize, 3, 7, 32] {
         let n_rows = if k == 32 { 384 } else { 256 };
         let (x, y, kinds) =
@@ -2600,6 +2693,7 @@ fn multiclass_hist_rf_and_et_missing_nan_zero_ulp_determinism_k2_k3_k7_k32() {
 
 #[test]
 fn multiclass_hist_missing_adversarial_weight_scales_1e_50_1e13_and_subnormals() {
+    let _guard = shared_test_guard();
     for &k in &[3usize, 7, 32] {
         let n_rows = if k == 32 { 320 } else { 224 };
         let (x, y, kinds) =
@@ -2786,5 +2880,411 @@ fn multiclass_hist_missing_adversarial_weight_scales_1e_50_1e13_and_subnormals()
                 assert!(pv.is_finite() && (0.0..=1.0).contains(&pv));
             }
         }
+    }
+}
+
+/// Independent naive scalar oracle traversing `ensemble.trees()` directly from first principles
+/// with zero shared fast-path helpers (`AGENTS.md` §4).
+fn naive_scalar_eval_ensemble_row(ens: &TreeEnsemble, row: &[f64]) -> Vec<f64> {
+    let k = ens.num_outputs();
+    let mut out = ens.base_scores().to_vec();
+    for (t_idx, tree) in ens.trees().iter().enumerate() {
+        let nodes = tree.nodes();
+        let bitsets = tree.cat_bitsets();
+        let mut idx = 0usize;
+        let leaf_val = loop {
+            let node = &nodes[idx];
+            if node.is_leaf() {
+                break node.leaf_value();
+            }
+            let val = row[node.feature as usize];
+            let go_left = if node.is_categorical() {
+                if val.is_nan() {
+                    node.default_left()
+                } else {
+                    let v = if val == 0.0 { 0.0 } else { val };
+                    assert_eq!(v.fract(), 0.0);
+                    if v < 0.0 || v > f64::from(u32::MAX) {
+                        if node.is_cat_right_bitset() {
+                            true
+                        } else {
+                            node.default_left()
+                        }
+                    } else {
+                        let code = v as u32;
+                        let w = (code >> 6) as usize;
+                        if node.is_cat_right_bitset() {
+                            let in_right = w < usize::from(node.cat_bitset_words)
+                                && ((bitsets[node.cat_bitset_offset as usize + w] >> (code & 63))
+                                    & 1)
+                                    != 0;
+                            !in_right
+                        } else if w >= usize::from(node.cat_bitset_words) {
+                            node.default_left()
+                        } else {
+                            ((bitsets[node.cat_bitset_offset as usize + w] >> (code & 63)) & 1) != 0
+                        }
+                    }
+                }
+            } else {
+                let is_missing = val.is_nan()
+                    || (node.is_zero_as_missing() && val.abs() <= LGB_ZERO_AS_MISSING_THRESHOLD);
+                if is_missing {
+                    node.default_left()
+                } else if node.is_strict_lt() {
+                    val < node.threshold()
+                } else {
+                    val <= node.threshold()
+                }
+            };
+            idx = if go_left {
+                node.left_child as usize
+            } else {
+                node.right_child() as usize
+            };
+        };
+        out[t_idx % k] += leaf_val;
+    }
+    out
+}
+
+fn make_k_class_data_f64(
+    n_rows: usize,
+    n_cols: usize,
+    n_classes: usize,
+    seed: u64,
+) -> (Vec<f64>, Vec<f64>) {
+    let mut rng = seed;
+    let mut x = vec![0.0_f64; n_rows * n_cols];
+    let mut y = vec![0.0_f64; n_rows];
+    for r in 0..n_rows {
+        for c in 0..n_cols {
+            x[r * n_cols + c] = lcg_next(&mut rng);
+        }
+        let s = 1.6 * x[r * n_cols] - 1.1 * x[r * n_cols + 1 % n_cols]
+            + 0.7 * x[r * n_cols + 2 % n_cols];
+        // Map score linearly across `0..n_classes` and guarantee all classes appear.
+        let bucket = (((s + 3.4) / 6.8) * n_classes as f64).floor() as isize;
+        let cls = if r < n_classes {
+            r
+        } else {
+            bucket.clamp(0, (n_classes - 1) as isize) as usize
+        };
+        y[r] = cls as f64;
+    }
+    (x, y)
+}
+
+#[test]
+fn multiclass_predict_proba_independent_naive_scalar_oracle_all_layouts_and_threads() {
+    let _guard = shared_test_guard();
+    let pool1 = ThreadPool::new(1).unwrap();
+    let pool4 = ThreadPool::new(4).unwrap();
+    let pool14 = ThreadPool::new(14).unwrap();
+
+    for &k in &[3usize, 4, 7] {
+        let n_fit = 640usize;
+        let n_eval = 520usize;
+        let n_num = 10usize;
+        let n_cat = 2usize;
+        let n_cols = n_num + n_cat;
+
+        // 1. Pure-numerical deep (max_depth = 12) RF (Hist & Exact) and ExtraTrees classifiers.
+        let (x_fit_num, y_fit_num) = make_k_class_data_f64(n_fit, n_cols, k, 0xA1B0 + k as u64);
+        let (mut x_eval_num64, _) = make_k_class_data_f64(n_eval, n_cols, k, 0xA2B0 + k as u64);
+        // Inject NaNs and -0.0 into evaluation matrix to exercise missing routing & sign bits.
+        for (i, v) in x_eval_num64.iter_mut().enumerate() {
+            if i % 37 == 0 {
+                *v = f64::NAN;
+            } else if i % 41 == 0 {
+                *v = -0.0;
+            }
+        }
+        let x_eval_num32: Vec<f32> = x_eval_num64.iter().map(|&v| v as f32).collect();
+        let x_eval_num64_from_f32: Vec<f64> = x_eval_num32.iter().map(|&v| f64::from(v)).collect();
+
+        let fit_view = RowMajorView::try_new(&x_fit_num, n_fit, n_cols).unwrap();
+        let rf_hist = RandomForestClassifier::new(
+            RandomForestConfig::default()
+                .with_n_trees(24)
+                .with_split_strategy(SplitStrategy::Histogram)
+                .with_max_depth(12)
+                .with_min_samples_leaf(2)
+                .with_threads(4)
+                .with_seed(0xC100 + k as u64),
+            ClassificationCriterion::Gini,
+        )
+        .unwrap()
+        .fit_row_major_f64(fit_view, &y_fit_num)
+        .unwrap();
+
+        let rf_exact = RandomForestClassifier::new(
+            RandomForestConfig::default()
+                .with_n_trees(12)
+                .with_split_strategy(SplitStrategy::Exact)
+                .with_max_depth(10)
+                .with_min_samples_leaf(2)
+                .with_threads(4)
+                .with_seed(0xC200 + k as u64),
+            ClassificationCriterion::EntropyLn,
+        )
+        .unwrap()
+        .fit_row_major_f64(fit_view, &y_fit_num)
+        .unwrap();
+
+        let et_hist = ExtraTreesClassifier::new(
+            ExtraTreesConfig::default()
+                .with_n_trees(24)
+                .with_max_depth(12)
+                .with_min_samples_leaf(2)
+                .with_threads(4)
+                .with_seed(0xC300 + k as u64),
+            ClassificationCriterion::Gini,
+        )
+        .unwrap()
+        .fit_row_major_f64(fit_view, &y_fit_num)
+        .unwrap();
+
+        // Check batches across micro (1, 16, 32), medium (64, 128), and large (520) regimes.
+        for &b in &[1usize, 16, 32, 64, 128, n_eval] {
+            let rm32 = RowMajorView::try_new(&x_eval_num32[..b * n_cols], b, n_cols).unwrap();
+            let rm64 =
+                RowMajorView::try_new(&x_eval_num64_from_f32[..b * n_cols], b, n_cols).unwrap();
+            let cm32_p = row_major_to_col_major(&x_eval_num32[..b * n_cols], b, n_cols);
+            let cm64_p = row_major_to_col_major(&x_eval_num64_from_f32[..b * n_cols], b, n_cols);
+            let cm32 = ColMajorView::try_new(&cm32_p, b, n_cols).unwrap();
+            let cm64 = ColMajorView::try_new(&cm64_p, b, n_cols).unwrap();
+            let (mut scm32_d, s32) =
+                row_major_to_strided_col_major(&x_eval_num32[..b * n_cols], b, n_cols, 5);
+            for c in 0..n_cols {
+                for pad_r in b..s32 {
+                    scm32_d[c * s32 + pad_r] = f32::INFINITY;
+                }
+            }
+            let (mut scm64_d, s64) =
+                row_major_to_strided_col_major(&x_eval_num64_from_f32[..b * n_cols], b, n_cols, 7);
+            for c in 0..n_cols {
+                for pad_r in b..s64 {
+                    scm64_d[c * s64 + pad_r] = f64::NEG_INFINITY;
+                }
+            }
+            let scm32 = ColMajorView::try_new_strided(&scm32_d, b, n_cols, s32).unwrap();
+            let scm64 = ColMajorView::try_new_strided(&scm64_d, b, n_cols, s64).unwrap();
+            let (ip32, idx32, val32) = row_major_to_csr(&x_eval_num32[..b * n_cols], b, n_cols);
+            let csr32 = CsrView::try_new(b, n_cols, &ip32, &idx32, &val32).unwrap();
+            let (ip64, idx64, val64) =
+                row_major_to_csr(&x_eval_num64_from_f32[..b * n_cols], b, n_cols);
+            let csr64 = CsrView::try_new(b, n_cols, &ip64, &idx64, &val64).unwrap();
+
+            let views: [(&str, RowBlockView<'_>); 8] = [
+                ("rm32", RowBlockView::from(rm32)),
+                ("rm64", RowBlockView::from(rm64)),
+                ("cm32", RowBlockView::from(cm32)),
+                ("cm64", RowBlockView::from(cm64)),
+                ("scm32", RowBlockView::from(scm32)),
+                ("scm64", RowBlockView::from(scm64)),
+                ("csr32", RowBlockView::from(csr32)),
+                ("csr64", RowBlockView::from(csr64)),
+            ];
+
+            macro_rules! verify_clf_model {
+                ($model:expr, $mname:expr) => {{
+                    let mut oracle = vec![0.0_f64; b * k];
+                    let mut single32 = vec![0.0_f64; k];
+                    let mut single64 = vec![0.0_f64; k];
+                    for r in 0..b {
+                        let r64 = &x_eval_num64_from_f32[r * n_cols..(r + 1) * n_cols];
+                        let r32 = &x_eval_num32[r * n_cols..(r + 1) * n_cols];
+                        let exp = naive_scalar_eval_ensemble_row($model.ensemble(), r64);
+                        oracle[r * k..(r + 1) * k].copy_from_slice(&exp);
+                        if b <= 64 || r < 8 || r + 8 >= b {
+                            $model
+                                .predict_proba_row_f32_into(r32, &mut single32)
+                                .unwrap();
+                            $model
+                                .predict_proba_row_f64_into(r64, &mut single64)
+                                .unwrap();
+                            assert_bits_eq(
+                                &single32,
+                                &exp,
+                                &format!("{} K={k} B={b} row={r} single_f32", $mname),
+                            );
+                            assert_bits_eq(
+                                &single64,
+                                &exp,
+                                &format!("{} K={k} B={b} row={r} single_f64", $mname),
+                            );
+                        }
+                    }
+                    let mut ens_out = vec![0.0_f64; b * k];
+                    $model
+                        .ensemble()
+                        .predict_block_into(RowBlockView::from(rm32), false, &mut ens_out, &pool4)
+                        .unwrap();
+                    assert_bits_eq(
+                        &ens_out,
+                        &oracle,
+                        &format!("{} K={k} B={b} ensemble", $mname),
+                    );
+
+                    let mut out_seq = vec![0.0_f64; b * k];
+                    let mut out_1t = vec![0.0_f64; b * k];
+                    let mut out_4t = vec![0.0_f64; b * k];
+                    let mut out_14t = vec![0.0_f64; b * k];
+                    for (vname, view) in views {
+                        $model
+                            .predict_proba_block_seq_into(view, &mut out_seq)
+                            .unwrap();
+                        $model
+                            .predict_proba_block_into(view, &mut out_1t, &pool1)
+                            .unwrap();
+                        $model
+                            .predict_proba_block_into(view, &mut out_4t, &pool4)
+                            .unwrap();
+                        $model
+                            .predict_proba_block_into(view, &mut out_14t, &pool14)
+                            .unwrap();
+                        let tag = format!("{} K={k} B={b} {vname}", $mname);
+                        assert_bits_eq(&out_seq, &oracle, &format!("{tag} seq"));
+                        assert_bits_eq(&out_1t, &oracle, &format!("{tag} 1T"));
+                        assert_bits_eq(&out_4t, &oracle, &format!("{tag} 4T"));
+                        assert_bits_eq(&out_14t, &oracle, &format!("{tag} 14T"));
+                    }
+                }};
+            }
+
+            verify_clf_model!(rf_hist, "RF-Hist-d12");
+            verify_clf_model!(rf_exact, "RF-Exact-d10");
+            verify_clf_model!(et_hist, "ET-Hist-d12");
+        }
+
+        // 2. Mixed numerical + categorical + NaN missingness multiclass RF classifier.
+        let (x_cat, y_cat, kinds) =
+            make_multiclass_missing_data_f64(256, n_num, n_cat, k, 0.18, 0xC400 + k as u64);
+        let cat_view = RowMajorView::try_new(&x_cat, 256, n_cols).unwrap();
+        let rf_cat = RandomForestClassifier::new(
+            RandomForestConfig::default()
+                .with_n_trees(16)
+                .with_max_depth(8)
+                .with_min_samples_leaf(3)
+                .with_threads(4)
+                .with_seed(0xC500 + k as u64),
+            ClassificationCriterion::Gini,
+        )
+        .unwrap()
+        .fit_block_f64(
+            RowBlockView::from(cat_view),
+            &y_cat,
+            ForestFitOptions::new().with_feature_kinds(&kinds),
+        )
+        .unwrap();
+
+        let mut oracle_cat = vec![0.0_f64; 256 * k];
+        for r in 0..256 {
+            let exp = naive_scalar_eval_ensemble_row(
+                rf_cat.ensemble(),
+                &x_cat[r * n_cols..(r + 1) * n_cols],
+            );
+            oracle_cat[r * k..(r + 1) * k].copy_from_slice(&exp);
+        }
+        let mut p_seq = vec![0.0_f64; 256 * k];
+        let mut p_1t = vec![0.0_f64; 256 * k];
+        let mut p_14t = vec![0.0_f64; 256 * k];
+        rf_cat
+            .predict_proba_block_seq_into(RowBlockView::from(cat_view), &mut p_seq)
+            .unwrap();
+        rf_cat
+            .predict_proba_block_into(RowBlockView::from(cat_view), &mut p_1t, &pool1)
+            .unwrap();
+        rf_cat
+            .predict_proba_block_into(RowBlockView::from(cat_view), &mut p_14t, &pool14)
+            .unwrap();
+        assert_bits_eq(&p_seq, &oracle_cat, &format!("RF-Cat K={k} seq"));
+        assert_bits_eq(&p_1t, &oracle_cat, &format!("RF-Cat K={k} 1T"));
+        assert_bits_eq(&p_14t, &oracle_cat, &format!("RF-Cat K={k} 14T"));
+    }
+}
+
+#[test]
+fn multiclass_predict_proba_zero_alloc_counting_allocator_gate() {
+    let _exclusive = counting_alloc::exclusive_guard();
+    let pool1 = ThreadPool::new(1).unwrap();
+    let pool4 = ThreadPool::new(4).unwrap();
+    pool1.broadcast(|_, _| {});
+    pool4.broadcast(|_, _| {});
+
+    const N_ROWS: usize = 512;
+    const N_COLS: usize = 12;
+
+    for &k in &[3usize, 4, 7] {
+        let (x64, y) = make_k_class_data_f64(N_ROWS, N_COLS, k, 0xD100 + k as u64);
+        let x32: Vec<f32> = x64.iter().map(|&v| v as f32).collect();
+        let rm32 = RowMajorView::try_new(&x32, N_ROWS, N_COLS).unwrap();
+        let rm64 = RowMajorView::try_new(&x64, N_ROWS, N_COLS).unwrap();
+        let (scm32_buf, s32) = row_major_to_strided_col_major(&x32, N_ROWS, N_COLS, 5);
+        let scm32 = ColMajorView::try_new_strided(&scm32_buf, N_ROWS, N_COLS, s32).unwrap();
+        let (scm64_buf, s64) = row_major_to_strided_col_major(&x64, N_ROWS, N_COLS, 5);
+        let scm64 = ColMajorView::try_new_strided(&scm64_buf, N_ROWS, N_COLS, s64).unwrap();
+        let (ip32, idx32, val32) = row_major_to_csr(&x32, N_ROWS, N_COLS);
+        let csr32 = CsrView::try_new(N_ROWS, N_COLS, &ip32, &idx32, &val32).unwrap();
+
+        let rf = RandomForestClassifier::new(
+            RandomForestConfig::default()
+                .with_n_trees(16)
+                .with_max_depth(12)
+                .with_min_samples_leaf(2)
+                .with_threads(4)
+                .with_seed(0xD200 + k as u64),
+            ClassificationCriterion::Gini,
+        )
+        .unwrap()
+        .fit_row_major_f64(rm64, &y)
+        .unwrap();
+
+        let et = ExtraTreesClassifier::new(
+            ExtraTreesConfig::default()
+                .with_n_trees(16)
+                .with_max_depth(12)
+                .with_min_samples_leaf(2)
+                .with_threads(4)
+                .with_seed(0xD300 + k as u64),
+            ClassificationCriterion::Gini,
+        )
+        .unwrap()
+        .fit_row_major_f64(rm64, &y)
+        .unwrap();
+
+        let mut out = vec![0.0_f64; N_ROWS * k];
+        let mut row_out = vec![0.0_f64; k];
+
+        counting_alloc::reset_and_start();
+        for view in [
+            RowBlockView::from(rm32),
+            RowBlockView::from(rm64),
+            RowBlockView::from(scm32),
+            RowBlockView::from(scm64),
+            RowBlockView::from(csr32),
+        ] {
+            rf.predict_proba_block_seq_into(view, &mut out).unwrap();
+            rf.predict_proba_block_into(view, &mut out, &pool1).unwrap();
+            rf.predict_proba_block_into(view, &mut out, &pool4).unwrap();
+            et.predict_proba_block_seq_into(view, &mut out).unwrap();
+            et.predict_proba_block_into(view, &mut out, &pool4).unwrap();
+        }
+        rf.predict_proba_row_f32_into(&x32[..N_COLS], &mut row_out)
+            .unwrap();
+        rf.predict_proba_row_f64_into(&x64[..N_COLS], &mut row_out)
+            .unwrap();
+        let _ = rf.predict_class_row_f32(&x32[..N_COLS]).unwrap();
+        let _ = rf.predict_class_row_f64(&x64[..N_COLS]).unwrap();
+        let (allocs, reallocs) = counting_alloc::stop_and_read();
+        assert_eq!(
+            allocs, 0,
+            "K={k}: expected 0 heap allocations in multiclass predict_proba/predict_class, got {allocs}"
+        );
+        assert_eq!(
+            reallocs, 0,
+            "K={k}: expected 0 heap reallocations in multiclass predict_proba/predict_class, got {reallocs}"
+        );
     }
 }

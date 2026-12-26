@@ -53,13 +53,25 @@ const DYNAMIC_ROW_TILE_MAX: usize = 16;
 /// trivial depth `<= 1` ensembles (stumps / single splits) use `PathDependent` under `Auto`.
 const AUTO_PATH_DEPENDENT_MAX_DEPTH: usize = 1;
 
-/// Minimum `(rows * trees)` work threshold before dispatching across multiple threads.
+/// Minimum normalized `(rows * standard_tree_units)` work threshold before dispatching TreeSHAP
+/// across multiple worker threads.
 #[cfg(not(miri))]
 const PARALLEL_SHAP_WORK: usize = 512;
 
 /// Reduced parallel work threshold under Miri.
 #[cfg(miri)]
 const PARALLEL_SHAP_WORK: usize = 8;
+
+/// Minimum normalized work units per active worker partition once `PARALLEL_SHAP_WORK` is reached
+/// (`PARALLEL_SHAP_WORK / 2` guarantees `>= 2` partitions right at the parallel crossover).
+const PARALLEL_SHAP_MIN_WORKER_WORK: usize = PARALLEL_SHAP_WORK / 2;
+
+/// Reference `(num_nodes * N_q)` operation count of a canonical shallow `d = 6` (`N_q = 4`,
+/// `<= 64` nodes) GBDT tree, normalizing per-row TreeSHAP complexity into standard tree units.
+const REF_LINEAR_TREE_SHAP_OPS: usize = 256;
+
+/// Reference traversal depth of a canonical shallow `d = 6` tree for interventional routing work.
+const REF_INTERVENTIONAL_TREE_DEPTH: usize = 6;
 
 /// Per-thread scratch state held inside [`ShapWorkspace`].
 #[derive(Clone, Debug)]
@@ -247,14 +259,14 @@ fn build_active_feats_per_output(trees: &[CompiledShapTree], num_outputs: usize)
     per_out
 }
 
-/// Computes a balanced minimum row grain for parallel TreeSHAP dispatch.
+/// Computes a balanced minimum row grain for parallel TreeSHAP dispatch from complexity-normalized
+/// `work_per_row` units.
 #[inline]
 fn shap_min_grain(n_rows: usize, work_per_row: usize) -> usize {
-    let w = work_per_row.max(1);
-    if n_rows.saturating_mul(w) < PARALLEL_SHAP_WORK {
+    if work_per_row == 0 || n_rows.saturating_mul(work_per_row) < PARALLEL_SHAP_WORK {
         n_rows.max(1)
     } else {
-        (PARALLEL_SHAP_WORK / w).clamp(1, 64)
+        (PARALLEL_SHAP_MIN_WORKER_WORK / work_per_row).clamp(1, 64)
     }
 }
 
@@ -294,6 +306,9 @@ pub struct TreeShapExplainer {
     max_nq: usize,
     max_tree_features: usize,
     max_internal_nodes: usize,
+    linear_work_per_row: usize,
+    pd_work_per_row: usize,
+    interaction_work_per_row: usize,
     config: TreeShapConfig,
     expected_values: Vec<f64>,
     trees: Vec<CompiledShapTree>,
@@ -406,6 +421,9 @@ impl TreeShapExplainer {
         let mut max_depth = 0usize;
         let mut max_tree_features = 0usize;
         let mut max_internal_nodes = 0usize;
+        let mut linear_ops = 0usize;
+        let mut pd_ops = 0usize;
+        let mut interaction_ops = 0usize;
 
         for (t_idx, tree) in trees.iter().enumerate() {
             expected_values[t_idx % num_outputs] += tree.expected_value;
@@ -418,7 +436,33 @@ impl TreeShapExplainer {
             if tree.linear_tables.num_internal > max_internal_nodes {
                 max_internal_nodes = tree.linear_tables.num_internal;
             }
+            let n_nodes = tree.nodes.len();
+            let tree_nq = quadrature_order_for_depth(tree.max_depth);
+            let tree_lin = n_nodes.saturating_mul(tree_nq);
+            linear_ops = linear_ops.saturating_add(tree_lin);
+            pd_ops = pd_ops.saturating_add(n_nodes.saturating_mul(tree.max_depth.max(1)));
+            interaction_ops = interaction_ops
+                .saturating_add(tree_lin.saturating_mul(tree.local_to_global.len().max(1)));
         }
+
+        let n_trees = trees.len();
+        let linear_work_per_row = if n_trees == 0 {
+            0
+        } else {
+            linear_ops.div_ceil(REF_LINEAR_TREE_SHAP_OPS).max(n_trees)
+        };
+        let pd_work_per_row = if n_trees == 0 {
+            0
+        } else {
+            pd_ops.div_ceil(REF_LINEAR_TREE_SHAP_OPS).max(n_trees)
+        };
+        let interaction_work_per_row = if n_trees == 0 {
+            0
+        } else {
+            interaction_ops
+                .div_ceil(REF_LINEAR_TREE_SHAP_OPS)
+                .max(n_trees.saturating_mul(max_tree_features.max(1)))
+        };
 
         let active_feats_per_output = build_active_feats_per_output(&trees, num_outputs);
         let max_nq = quadrature_order_for_depth(max_depth);
@@ -436,6 +480,9 @@ impl TreeShapExplainer {
             max_nq,
             max_tree_features,
             max_internal_nodes,
+            linear_work_per_row,
+            pd_work_per_row,
+            interaction_work_per_row,
             config,
             expected_values,
             trees,
@@ -1105,7 +1152,11 @@ impl TreeShapExplainer {
     ) -> Result<()> {
         let n_rows = matrix.n_rows();
         let row_stride = self.num_outputs * (self.n_features + 1);
-        let min_grain = shap_min_grain(n_rows, self.trees.len());
+        let work_per_row = match self.resolved_algorithm() {
+            TreeShapAlgorithm::Auto | TreeShapAlgorithm::Linear => self.linear_work_per_row,
+            TreeShapAlgorithm::PathDependent => self.pd_work_per_row,
+        };
+        let min_grain = shap_min_grain(n_rows, work_per_row);
         let earliest_err = AtomicUsize::new(usize::MAX);
 
         parallel_rows_with_scratch(
@@ -1174,11 +1225,7 @@ impl TreeShapExplainer {
     ) -> Result<()> {
         let n_rows = matrix.n_rows();
         let row_stride = self.num_outputs * (self.n_features * self.n_features + 1);
-        let work_per_row = self
-            .trees
-            .len()
-            .saturating_mul(self.max_tree_features.max(1));
-        let min_grain = shap_min_grain(n_rows, work_per_row);
+        let min_grain = shap_min_grain(n_rows, self.interaction_work_per_row);
         let earliest_err = AtomicUsize::new(usize::MAX);
 
         parallel_rows_with_scratch(
@@ -1363,6 +1410,7 @@ pub struct InterventionalTreeShapExplainer {
     max_depth: usize,
     max_tree_features: usize,
     n_bg: usize,
+    work_per_row: usize,
     parallelism: ParallelismConfig,
     background_f64: Vec<f64>,
     expected_values: Vec<f64>,
@@ -1425,6 +1473,7 @@ impl InterventionalTreeShapExplainer {
         let mut trees = Vec::with_capacity(raw_trees.len());
         let mut max_depth = 0usize;
         let mut max_tree_features = 0usize;
+        let mut total_depth = 0usize;
         for tree in raw_trees {
             let compiled = compile_tree_for_interventional(tree);
             if compiled.max_depth > max_depth {
@@ -1433,9 +1482,18 @@ impl InterventionalTreeShapExplainer {
             if compiled.local_to_global.len() > max_tree_features {
                 max_tree_features = compiled.local_to_global.len();
             }
+            total_depth = total_depth.saturating_add(compiled.max_depth.max(1));
             trees.push(compiled);
         }
 
+        let work_per_row = if trees.is_empty() {
+            0
+        } else {
+            total_depth
+                .saturating_mul(n_bg)
+                .div_ceil(REF_INTERVENTIONAL_TREE_DEPTH)
+                .max(trees.len().saturating_mul(n_bg))
+        };
         let beta_weights = BetaWeightTable::new(max_depth);
 
         Ok(Self {
@@ -1444,6 +1502,7 @@ impl InterventionalTreeShapExplainer {
             max_depth,
             max_tree_features,
             n_bg,
+            work_per_row,
             parallelism,
             background_f64,
             expected_values,
@@ -1805,7 +1864,7 @@ impl InterventionalTreeShapExplainer {
     ) -> Result<()> {
         let n_rows = matrix.n_rows();
         let row_stride = self.num_outputs * (self.n_features + 1);
-        let min_grain = shap_min_grain(n_rows, self.trees.len().saturating_mul(self.n_bg));
+        let min_grain = shap_min_grain(n_rows, self.work_per_row);
         let earliest_err = AtomicUsize::new(usize::MAX);
 
         parallel_rows_with_scratch(
@@ -2028,6 +2087,181 @@ mod tests {
             .zip(lin_shallow.explain_row_f64(&x).expect("b"))
         {
             assert!((a - b).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn deep_dynamic_linear_shap_parallel_grain_and_zero_ulp_1t_vs_nt_parity() {
+        const N_FEATS: usize = 16;
+        const N_TREES: usize = 8;
+        const N_ROWS: usize = 64;
+
+        // Shallow d=4 (8 trees, <=64 nodes, N_q=2) preserves exact 1-unit-per-tree baseline.
+        let shallow_trees: Vec<FlatTree> = (0..N_TREES)
+            .map(|t| {
+                let nodes = vec![
+                    TreeNode::numerical_split((t % N_FEATS) as u32, 0.0, 1, 2, true, 0),
+                    TreeNode::leaf(-0.25, 0, 1),
+                    TreeNode::leaf(0.5, 1, 1),
+                ];
+                let stats = vec![
+                    TreeNodeStat {
+                        sum_hess: 20.0,
+                        base_value: 0.125,
+                        split_gain: 1.0,
+                        sample_count: 20,
+                        parent: LEAF_NODE_INDEX,
+                    },
+                    TreeNodeStat {
+                        sum_hess: 10.0,
+                        base_value: -0.25,
+                        split_gain: 0.0,
+                        sample_count: 10,
+                        parent: 0,
+                    },
+                    TreeNodeStat {
+                        sum_hess: 10.0,
+                        base_value: 0.5,
+                        split_gain: 0.0,
+                        sample_count: 10,
+                        parent: 0,
+                    },
+                ];
+                FlatTree::try_new(N_FEATS, &nodes, Some(stats), Vec::new()).expect("shallow")
+            })
+            .collect();
+        let shallow_ens =
+            TreeEnsemble::try_new(N_FEATS, vec![0.1], PostTransform::Identity, shallow_trees)
+                .expect("shallow ens");
+        let shallow_exp = TreeShapExplainer::new(
+            &shallow_ens,
+            TreeShapConfig::new().with_algorithm(TreeShapAlgorithm::Linear),
+        )
+        .expect("shallow exp");
+        assert_eq!(shallow_exp.linear_work_per_row, N_TREES);
+
+        // Deep d=72 & d=96 (8 trees, 64 rows): complexity-aware work_per_row dispatches across
+        // all threads (min_grain == 1 -> 64 partitions >= 14T) with 0-ULP 1T == 4T == 14T parity.
+        let pool1 = ThreadPool::new(1).expect("1T");
+        let pool4 = ThreadPool::new(4).expect("4T");
+        let pool14 = ThreadPool::new(14).expect("14T");
+
+        let mut x_f32 = vec![0.0_f32; N_ROWS * N_FEATS];
+        for (i, slot) in x_f32.iter_mut().enumerate() {
+            *slot = if i % 19 == 0 {
+                f32::NAN
+            } else {
+                (((i * 37 + 11) % 101) as f32 - 50.0) * 0.02
+            };
+        }
+        let view =
+            RowBlockView::from(RowMajorView::try_new(&x_f32, N_ROWS, N_FEATS).expect("view"));
+
+        for depth in [72usize, 96usize] {
+            let n_nodes = 2 * depth + 1;
+            let trees: Vec<FlatTree> = (0..N_TREES)
+                .map(|t| {
+                    let mut nodes = Vec::with_capacity(n_nodes);
+                    let mut stats = vec![
+                        TreeNodeStat {
+                            sum_hess: 0.0,
+                            base_value: 0.0,
+                            split_gain: 0.0,
+                            sample_count: 1,
+                            parent: LEAF_NODE_INDEX,
+                        };
+                        n_nodes
+                    ];
+                    for d in 0..depth {
+                        let idx = (2 * d) as u32;
+                        let feat = ((d * 3 + t * 5) % N_FEATS) as u32;
+                        let thr = ((d as f64) / (depth as f64) - 0.5) * 1.6;
+                        nodes.push(TreeNode::numerical_split(
+                            feat,
+                            thr,
+                            idx + 1,
+                            idx + 2,
+                            ((d + t) & 1) == 0,
+                            d as u8,
+                        ));
+                        let lv = ((d + t) as f64 * 0.013) - 0.4;
+                        nodes.push(TreeNode::leaf(lv, d as u32, (d + 1) as u8));
+                        let cnt = 8u32 + ((d + t) as u32 % 5);
+                        stats[2 * d + 1] = TreeNodeStat {
+                            sum_hess: f64::from(cnt),
+                            base_value: lv,
+                            split_gain: 0.0,
+                            sample_count: cnt,
+                            parent: idx,
+                        };
+                    }
+                    let last_lv = 0.25 - (t as f64) * 0.03;
+                    nodes.push(TreeNode::leaf(last_lv, depth as u32, depth as u8));
+                    stats[2 * depth] = TreeNodeStat {
+                        sum_hess: 11.0,
+                        base_value: last_lv,
+                        split_gain: 0.0,
+                        sample_count: 11,
+                        parent: (2 * (depth - 1)) as u32,
+                    };
+                    for d in (0..depth).rev() {
+                        let l = stats[2 * d + 1];
+                        let r = stats[2 * d + 2];
+                        let sh = l.sum_hess + r.sum_hess;
+                        stats[2 * d] = TreeNodeStat {
+                            sum_hess: sh,
+                            base_value: (l.sum_hess * l.base_value + r.sum_hess * r.base_value)
+                                / sh,
+                            split_gain: 0.25,
+                            sample_count: l.sample_count + r.sample_count,
+                            parent: if d == 0 {
+                                LEAF_NODE_INDEX
+                            } else {
+                                (2 * (d - 1)) as u32
+                            },
+                        };
+                    }
+                    FlatTree::try_new(N_FEATS, &nodes, Some(stats), Vec::new()).expect("deep tree")
+                })
+                .collect();
+            let ens = TreeEnsemble::try_new(N_FEATS, vec![0.125], PostTransform::Identity, trees)
+                .expect("deep ens");
+            let exp = TreeShapExplainer::from_ensemble(&ens).expect("deep exp");
+
+            let grain = shap_min_grain(N_ROWS, exp.linear_work_per_row);
+            assert!(
+                N_ROWS.div_ceil(grain) >= 14,
+                "depth={depth}: expected >=14 parallel partitions for 64x8 deep LinearSHAP, got grain={grain} (work_per_row={})",
+                exp.linear_work_per_row
+            );
+
+            let out_len = N_ROWS * (N_FEATS + 1);
+            let mut out_1t = vec![0.0_f64; out_len];
+            let mut out_4t = vec![0.0_f64; out_len];
+            let mut out_14t = vec![0.0_f64; out_len];
+            let mut ws1 = exp.allocate_workspace(1).expect("ws1");
+            let mut ws4 = exp.allocate_workspace(4).expect("ws4");
+            let mut ws14 = exp.allocate_workspace(14).expect("ws14");
+
+            exp.explain_block_with_workspace_into(view, &mut out_1t, &mut ws1, &pool1)
+                .expect("1T");
+            exp.explain_block_with_workspace_into(view, &mut out_4t, &mut ws4, &pool4)
+                .expect("4T");
+            exp.explain_block_with_workspace_into(view, &mut out_14t, &mut ws14, &pool14)
+                .expect("14T");
+
+            for r in 0..N_ROWS {
+                let single = exp
+                    .explain_row_f32(&x_f32[r * N_FEATS..(r + 1) * N_FEATS])
+                    .expect("single");
+                let stride = N_FEATS + 1;
+                for (c, &expected) in single.iter().enumerate().take(stride) {
+                    let idx = r * stride + c;
+                    assert_eq!(expected.to_bits(), out_1t[idx].to_bits());
+                    assert_eq!(out_1t[idx].to_bits(), out_4t[idx].to_bits());
+                    assert_eq!(out_1t[idx].to_bits(), out_14t[idx].to_bits());
+                }
+            }
         }
     }
 }

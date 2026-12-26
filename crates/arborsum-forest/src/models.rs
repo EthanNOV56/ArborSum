@@ -12,14 +12,11 @@
 //!   to `model.ensemble().predict_block_into(...)` (`M7-Trap-FOR-04`),
 //! - `0`-ULP `1T == NT` deterministic training, OOB predictions/scores, and MDI importances.
 
-use std::sync::Mutex;
-
-use arborsum_core::kernels::vec_add_in_place;
 use arborsum_core::{
-    ArborError, BinMappers, BinningConfig, CacheLineAligned, ColMajorView, CsrView,
-    DeterminismConfig, FeatureKind, FlatTree, FloatElement, ParallelismConfig, QuantizedDataset,
-    Result, RowBlockView, RowMajorView, TargetSlice, ThreadPool, TreeEnsemble, WeightSlice,
-    canonicalize_f64, check_slice_shape, validate_row_block_no_inf, validate_slice_no_inf,
+    ArborError, BinMappers, BinningConfig, ColMajorView, CsrView, DeterminismConfig, FeatureKind,
+    FlatTree, FloatElement, ParallelismConfig, QuantizedDataset, Result, RowBlockView,
+    RowMajorView, TargetSlice, ThreadPool, TreeEnsemble, WeightSlice, canonicalize_f64,
+    check_slice_shape, validate_slice_no_inf,
 };
 
 use crate::builder::{
@@ -41,8 +38,9 @@ use crate::membership::{
 /// configured thread pool rather than running inline on the calling thread.
 const CONVENIENCE_PARALLEL_PREDICT_WORK: usize = 8_192;
 
-/// Maximum stack-allocated worker slots for zero-allocation parallel batch inference.
-const MAX_INFER_WORKERS: usize = 64;
+/// Maximum class count using stack scratch during single-row `predict_class_row_*` before falling
+/// back to a temporary heap buffer.
+const STACK_CLASS_PROBA_CAP: usize = 32;
 
 fn reject_quantized_for_exact(strategy: SplitStrategy) -> Result<()> {
     if strategy == SplitStrategy::Exact {
@@ -50,138 +48,6 @@ fn reject_quantized_for_exact(strategy: SplitStrategy) -> Result<()> {
             field: "split_strategy",
             reason: "fit_quantized* is incompatible with SplitStrategy::Exact; use fit_block* or SplitStrategy::Histogram".to_string(),
         });
-    }
-    Ok(())
-}
-
-/// Evaluates `view` rows `[r0..r0 + len)` into `out_chunk` (`len * num_classes`) in 1 tree
-/// traversal per tree (`K >= 3`), bit-for-bit (`0` ULP) identical to `TreeEnsemble::predict_*`.
-#[allow(clippy::too_many_arguments)]
-fn eval_multiclass_proba_chunk(
-    ensemble: &TreeEnsemble,
-    n_trees: usize,
-    num_classes: usize,
-    tree_leaf_probs: &[f64],
-    tree_leaf_prob_offsets: &[usize],
-    view: RowBlockView<'_>,
-    r0: usize,
-    chunk_rows: usize,
-    out_chunk: &mut [f64],
-) -> Result<()> {
-    const CTX: &str = "predict_proba";
-    let trees = ensemble.trees();
-    match view {
-        RowBlockView::RowMajorF32(v) => {
-            let n_cols = v.n_cols();
-            let data = v.data();
-            for local_r in 0..chunk_rows {
-                let row = &data[(r0 + local_r) * n_cols..(r0 + local_r + 1) * n_cols];
-                let row_out = &mut out_chunk[local_r * num_classes..(local_r + 1) * num_classes];
-                row_out.fill(0.0);
-                for t in 0..n_trees {
-                    let lid = eval_leaf_id_unchecked_inf(
-                        &trees[t * num_classes],
-                        |f| f64::from(row[f]),
-                        CTX,
-                    )? as usize;
-                    let base = tree_leaf_prob_offsets[t] + lid * num_classes;
-                    let probs = &tree_leaf_probs[base..base + num_classes];
-                    vec_add_in_place(row_out, probs)?;
-                }
-            }
-        }
-        RowBlockView::RowMajorF64(v) => {
-            let n_cols = v.n_cols();
-            let data = v.data();
-            for local_r in 0..chunk_rows {
-                let row = &data[(r0 + local_r) * n_cols..(r0 + local_r + 1) * n_cols];
-                let row_out = &mut out_chunk[local_r * num_classes..(local_r + 1) * num_classes];
-                row_out.fill(0.0);
-                for t in 0..n_trees {
-                    let lid = eval_leaf_id_unchecked_inf(&trees[t * num_classes], |f| row[f], CTX)?
-                        as usize;
-                    let base = tree_leaf_prob_offsets[t] + lid * num_classes;
-                    let probs = &tree_leaf_probs[base..base + num_classes];
-                    vec_add_in_place(row_out, probs)?;
-                }
-            }
-        }
-        RowBlockView::ColMajorF32(v) => {
-            for local_r in 0..chunk_rows {
-                let r = r0 + local_r;
-                let row_out = &mut out_chunk[local_r * num_classes..(local_r + 1) * num_classes];
-                row_out.fill(0.0);
-                for t in 0..n_trees {
-                    let lid = eval_leaf_id_unchecked_inf(
-                        &trees[t * num_classes],
-                        |f| v.get(r, f).map_or(0.0, FloatElement::to_f64),
-                        CTX,
-                    )? as usize;
-                    let base = tree_leaf_prob_offsets[t] + lid * num_classes;
-                    let probs = &tree_leaf_probs[base..base + num_classes];
-                    vec_add_in_place(row_out, probs)?;
-                }
-            }
-        }
-        RowBlockView::ColMajorF64(v) => {
-            for local_r in 0..chunk_rows {
-                let r = r0 + local_r;
-                let row_out = &mut out_chunk[local_r * num_classes..(local_r + 1) * num_classes];
-                row_out.fill(0.0);
-                for t in 0..n_trees {
-                    let lid = eval_leaf_id_unchecked_inf(
-                        &trees[t * num_classes],
-                        |f| v.get(r, f).unwrap_or(0.0),
-                        CTX,
-                    )? as usize;
-                    let base = tree_leaf_prob_offsets[t] + lid * num_classes;
-                    let probs = &tree_leaf_probs[base..base + num_classes];
-                    vec_add_in_place(row_out, probs)?;
-                }
-            }
-        }
-        RowBlockView::CsrF32(v) => {
-            for local_r in 0..chunk_rows {
-                let r = r0 + local_r;
-                let (cols, vals) = v.row(r)?;
-                let row_out = &mut out_chunk[local_r * num_classes..(local_r + 1) * num_classes];
-                row_out.fill(0.0);
-                for t in 0..n_trees {
-                    let lid = eval_leaf_id_unchecked_inf(
-                        &trees[t * num_classes],
-                        |f| match cols.binary_search(&(f as u32)) {
-                            Ok(pos) => f64::from(vals[pos]),
-                            Err(_) => 0.0,
-                        },
-                        CTX,
-                    )? as usize;
-                    let base = tree_leaf_prob_offsets[t] + lid * num_classes;
-                    let probs = &tree_leaf_probs[base..base + num_classes];
-                    vec_add_in_place(row_out, probs)?;
-                }
-            }
-        }
-        RowBlockView::CsrF64(v) => {
-            for local_r in 0..chunk_rows {
-                let r = r0 + local_r;
-                let (cols, vals) = v.row(r)?;
-                let row_out = &mut out_chunk[local_r * num_classes..(local_r + 1) * num_classes];
-                row_out.fill(0.0);
-                for t in 0..n_trees {
-                    let lid = eval_leaf_id_unchecked_inf(
-                        &trees[t * num_classes],
-                        |f| match cols.binary_search(&(f as u32)) {
-                            Ok(pos) => vals[pos],
-                            Err(_) => 0.0,
-                        },
-                        CTX,
-                    )? as usize;
-                    let base = tree_leaf_prob_offsets[t] + lid * num_classes;
-                    let probs = &tree_leaf_probs[base..base + num_classes];
-                    vec_add_in_place(row_out, probs)?;
-                }
-            }
-        }
     }
     Ok(())
 }
@@ -369,7 +235,9 @@ impl FittedClassifierCore {
                 eval_leaf_id_unchecked_inf(&trees[t * k], |f| row[f].to_f64(), context)? as usize;
             let base = self.tree_leaf_prob_offsets[t] + lid * k;
             let probs = &self.tree_leaf_probs[base..base + k];
-            vec_add_in_place(out, probs)?;
+            for (dst, &p) in out.iter_mut().zip(probs) {
+                *dst += p;
+            }
         }
         Ok(())
     }
@@ -397,16 +265,12 @@ impl FittedClassifierCore {
             return Ok(());
         }
 
-        validate_row_block_no_inf(view, None, CTX)?;
-        eval_multiclass_proba_chunk(
-            &self.ensemble,
+        self.ensemble.predict_shared_topology_block_seq_into(
             self.n_trees,
-            self.num_classes,
             &self.tree_leaf_probs,
             &self.tree_leaf_prob_offsets,
+            false,
             view,
-            0,
-            n_rows,
             out,
         )
     }
@@ -439,92 +303,15 @@ impl FittedClassifierCore {
             return Ok(());
         }
 
-        validate_row_block_no_inf(view, Some(pool), CTX)?;
-
-        let work = n_rows.saturating_mul(self.n_trees);
-        let n_parts = if pool.num_threads() <= 1 || work < CONVENIENCE_PARALLEL_PREDICT_WORK {
-            1
-        } else {
-            pool.num_threads().min(n_rows).min(MAX_INFER_WORKERS)
-        };
-
-        if n_parts <= 1 {
-            return eval_multiclass_proba_chunk(
-                &self.ensemble,
-                self.n_trees,
-                self.num_classes,
-                &self.tree_leaf_probs,
-                &self.tree_leaf_prob_offsets,
-                view,
-                0,
-                n_rows,
-                out,
-            );
-        }
-
-        type InferChunkSlot<'s> = CacheLineAligned<Mutex<Option<(usize, usize, &'s mut [f64])>>>;
-        let slots: [InferChunkSlot<'_>; MAX_INFER_WORKERS] =
-            [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_INFER_WORKERS];
-        let base = n_rows / n_parts;
-        let rem = n_rows % n_parts;
-        let mut rest = out;
-        let mut r_cursor = 0usize;
-        for (tid, slot) in slots.iter().take(n_parts).enumerate() {
-            let len = base + usize::from(tid < rem);
-            let (head, tail) = rest.split_at_mut(len * self.num_classes);
-            rest = tail;
-            *slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((r_cursor, len, head));
-            r_cursor += len;
-        }
-
-        let err_slots: [Mutex<Option<(usize, ArborError)>>; MAX_INFER_WORKERS] =
-            [const { Mutex::new(None) }; MAX_INFER_WORKERS];
-        pool.broadcast(|tid, _| {
-            if tid < n_parts
-                && let Some((r0, len, chunk)) = slots[tid]
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take()
-                && let Err(e) = eval_multiclass_proba_chunk(
-                    &self.ensemble,
-                    self.n_trees,
-                    self.num_classes,
-                    &self.tree_leaf_probs,
-                    &self.tree_leaf_prob_offsets,
-                    view,
-                    r0,
-                    len,
-                    chunk,
-                )
-            {
-                *err_slots[tid]
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((r0, e));
-            }
-        });
-
-        let mut best_err: Option<(usize, ArborError)> = None;
-        for cell in err_slots.iter().take(n_parts) {
-            if let Some((r0, e)) = cell
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take()
-            {
-                let replace = match &best_err {
-                    None => true,
-                    Some((br, _)) => r0 < *br,
-                };
-                if replace {
-                    best_err = Some((r0, e));
-                }
-            }
-        }
-        if let Some((_, err)) = best_err {
-            return Err(err);
-        }
-        Ok(())
+        self.ensemble.predict_shared_topology_block_into(
+            self.n_trees,
+            &self.tree_leaf_probs,
+            &self.tree_leaf_prob_offsets,
+            false,
+            view,
+            out,
+            pool,
+        )
     }
 
     fn predict_proba_block(&self, view: RowBlockView<'_>) -> Result<Vec<f64>> {
@@ -554,10 +341,11 @@ impl FittedClassifierCore {
     }
 
     fn predict_class_row_f32(&self, row: &[f32]) -> Result<u32> {
-        if self.num_classes == 2 {
-            let mut buf = [0.0_f64; 2];
-            self.predict_proba_row_generic_into(row, &mut buf, "predict_class_row_f32")?;
-            return Ok(argmax_class(&buf));
+        if self.num_classes <= STACK_CLASS_PROBA_CAP {
+            let mut buf = [0.0_f64; STACK_CLASS_PROBA_CAP];
+            let slice = &mut buf[..self.num_classes];
+            self.predict_proba_row_generic_into(row, slice, "predict_class_row_f32")?;
+            return Ok(argmax_class(slice));
         }
         let mut buf = vec![0.0_f64; self.num_classes];
         self.predict_proba_row_generic_into(row, &mut buf, "predict_class_row_f32")?;
@@ -565,10 +353,11 @@ impl FittedClassifierCore {
     }
 
     fn predict_class_row_f64(&self, row: &[f64]) -> Result<u32> {
-        if self.num_classes == 2 {
-            let mut buf = [0.0_f64; 2];
-            self.predict_proba_row_generic_into(row, &mut buf, "predict_class_row_f64")?;
-            return Ok(argmax_class(&buf));
+        if self.num_classes <= STACK_CLASS_PROBA_CAP {
+            let mut buf = [0.0_f64; STACK_CLASS_PROBA_CAP];
+            let slice = &mut buf[..self.num_classes];
+            self.predict_proba_row_generic_into(row, slice, "predict_class_row_f64")?;
+            return Ok(argmax_class(slice));
         }
         let mut buf = vec![0.0_f64; self.num_classes];
         self.predict_proba_row_generic_into(row, &mut buf, "predict_class_row_f64")?;
