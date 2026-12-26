@@ -497,7 +497,8 @@ impl GbdtBooster {
             });
         }
 
-        let objective = self.resolve_objective(options.custom_objective)?;
+        let resolved = self.resolve_objective(options.custom_objective)?;
+        let objective = resolved.as_dispatch();
         let num_outputs = objective.num_outputs();
         if num_outputs == 0 {
             return Err(ArborError::InvalidConfig {
@@ -509,6 +510,7 @@ impl GbdtBooster {
             targets,
             weights: options.sample_weight,
             groups: options.groups,
+            row_indices: None,
         };
         objective.validate_targets(&train_targets, n_rows)?;
         validate_optional_init_score(options.init_score, n_rows, num_outputs)?;
@@ -673,7 +675,8 @@ impl GbdtBooster {
         }
         validate_dataset_and_mappers(dataset, mappers)?;
 
-        let objective = self.resolve_objective(options.custom_objective)?;
+        let resolved = self.resolve_objective(options.custom_objective)?;
+        let objective = resolved.as_dispatch();
         let num_outputs = objective.num_outputs();
         if num_outputs == 0 {
             return Err(ArborError::InvalidConfig {
@@ -685,6 +688,7 @@ impl GbdtBooster {
             targets,
             weights: options.sample_weight,
             groups: options.groups,
+            row_indices: None,
         };
         objective.validate_targets(&train_targets, dataset.n_rows())?;
         validate_optional_init_score(options.init_score, dataset.n_rows(), num_outputs)?;
@@ -916,10 +920,10 @@ impl GbdtBooster {
     fn resolve_objective<'a>(
         &self,
         custom_objective: Option<&'a dyn Objective>,
-    ) -> Result<ObjectiveDispatch<'a>> {
+    ) -> Result<ResolvedObjective<'a>> {
         match custom_objective {
-            Some(obj) => Ok(ObjectiveDispatch::Custom(obj)),
-            None => Ok(ObjectiveDispatch::Builtin(BuiltinObjective::from_spec(
+            Some(obj) => Ok(ResolvedObjective::Custom(obj)),
+            None => Ok(ResolvedObjective::Builtin(BuiltinObjective::from_spec(
                 self.config.objective.clone(),
             )?)),
         }
@@ -966,6 +970,7 @@ impl GbdtBooster {
             targets: eval_set.targets,
             weights: eval_set.sample_weight,
             groups: eval_set.groups,
+            row_indices: None,
         };
         metric.validate_targets(&targets, n_val_rows)?;
         validate_optional_init_score(eval_set.init_score, n_val_rows, num_outputs)?;
@@ -1607,7 +1612,23 @@ impl GbdtModel {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
+enum ResolvedObjective<'a> {
+    Builtin(BuiltinObjective),
+    Custom(&'a dyn Objective),
+}
+
+impl<'a> ResolvedObjective<'a> {
+    #[inline]
+    fn as_dispatch(&self) -> ObjectiveDispatch<'_> {
+        match self {
+            Self::Builtin(o) => ObjectiveDispatch::Builtin(o),
+            Self::Custom(o) => ObjectiveDispatch::Custom(*o),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 enum MetricDispatch<'a> {
     Builtin(BuiltinMetric),
     Custom(&'a dyn Metric),
@@ -1615,7 +1636,7 @@ enum MetricDispatch<'a> {
 
 impl MetricDispatch<'_> {
     #[inline]
-    fn name(self) -> &'static str {
+    fn name(&self) -> &'static str {
         match self {
             Self::Builtin(m) => m.name(),
             Self::Custom(m) => m.name(),
@@ -1623,7 +1644,7 @@ impl MetricDispatch<'_> {
     }
 
     #[inline]
-    fn higher_is_better(self) -> bool {
+    fn higher_is_better(&self) -> bool {
         match self {
             Self::Builtin(m) => m.higher_is_better(),
             Self::Custom(m) => m.higher_is_better(),
@@ -1631,7 +1652,7 @@ impl MetricDispatch<'_> {
     }
 
     #[inline]
-    fn num_outputs(self) -> usize {
+    fn num_outputs(&self) -> usize {
         match self {
             Self::Builtin(m) => m.num_outputs(),
             Self::Custom(m) => m.num_outputs(),
@@ -1639,7 +1660,7 @@ impl MetricDispatch<'_> {
     }
 
     #[inline]
-    fn validate_targets(self, eval: &EvalTargets<'_>, n_rows: usize) -> Result<()> {
+    fn validate_targets(&self, eval: &EvalTargets<'_>, n_rows: usize) -> Result<()> {
         match self {
             Self::Builtin(m) => m.validate_targets(eval, n_rows),
             Self::Custom(m) => m.validate_targets(eval, n_rows),
@@ -1648,7 +1669,7 @@ impl MetricDispatch<'_> {
 
     #[inline]
     fn evaluate_with_scratch(
-        self,
+        &self,
         raw_scores: &[f64],
         eval: &EvalTargets<'_>,
         order_scratch: &mut [u32],

@@ -14,6 +14,11 @@ use std::sync::Mutex;
 use arborsum_core::config::ObjectiveSpec;
 use arborsum_core::dataset::check_slice_shape;
 use arborsum_core::error::{ArborError, Result};
+use arborsum_core::kernels::objective::{
+    gamma_deviance_sample, normal_nll_loss_sample, quantile_loss_sample,
+    validate_multi_quantile_alphas, validate_multi_rmse_targets_slice,
+    validate_strictly_positive_targets_slice,
+};
 use arborsum_core::kernels::{
     BINARY_INIT_PROB_EPS, binary_logloss_sample, mape_loss_sample, multiclass_ova_loss_sample,
 };
@@ -637,15 +642,19 @@ pub fn accuracy_at_threshold_f64(
 // M5 Extensible Metric Trait & EvalTargets
 // ============================================================================
 
-/// Borrowed target, optional sample-weight, and optional ranking-group view passed to [`Metric`].
+/// Borrowed target, optional sample-weight, optional ranking-group, and optional row-index
+/// view passed to [`Metric`].
 #[derive(Clone, Copy, Debug)]
 pub struct EvalTargets<'a> {
-    /// Per-sample ground-truth targets (`f32` or `f64`) of length `n_rows`.
+    /// Per-sample ground-truth targets (`f32` or `f64`) of length `n_rows * metric.target_cols()`.
     pub targets: FloatSlice<'a>,
     /// Optional non-negative finite per-sample weights (`f32` or `f64`) of length `n_rows`.
     pub weights: Option<FloatSlice<'a>>,
     /// Optional ranking query group sizes (each `>= 1`, summing to `n_rows`).
     pub groups: Option<&'a [u32]>,
+    /// Optional original row indices (`len == n_rows`) when evaluating a row subset, enabling
+    /// zero-copy auxiliary column lookups by custom metrics.
+    pub row_indices: Option<&'a [u32]>,
 }
 
 impl<'a> EvalTargets<'a> {
@@ -656,6 +665,7 @@ impl<'a> EvalTargets<'a> {
             targets: FloatSlice::F32(targets),
             weights: None,
             groups: None,
+            row_indices: None,
         }
     }
 
@@ -666,6 +676,7 @@ impl<'a> EvalTargets<'a> {
             targets: FloatSlice::F64(targets),
             weights: None,
             groups: None,
+            row_indices: None,
         }
     }
 
@@ -676,6 +687,7 @@ impl<'a> EvalTargets<'a> {
             targets,
             weights: None,
             groups: None,
+            row_indices: None,
         }
     }
 
@@ -707,16 +719,93 @@ impl<'a> EvalTargets<'a> {
         self
     }
 
-    /// Returns the number of target rows.
+    /// Attaches optional original row indices for subset evaluation.
+    #[inline]
+    pub const fn with_row_indices(mut self, row_indices: &'a [u32]) -> Self {
+        self.row_indices = Some(row_indices);
+        self
+    }
+
+    /// Returns the number of target elements (`n_rows * target_cols`).
     #[inline]
     pub const fn len(&self) -> usize {
         self.targets.len()
     }
 
-    /// Returns `true` when there are zero target rows.
+    /// Returns `true` when there are zero target elements.
     #[inline]
     pub const fn is_empty(&self) -> bool {
         self.targets.is_empty()
+    }
+}
+
+/// Reusable pre-allocated scratch buffers threaded through [`Metric::evaluate_with_eval_scratch`]
+/// so sorting or stateful custom metrics allocate zero heap bytes per evaluation round.
+#[derive(Clone, Debug, Default)]
+pub struct EvalScratch {
+    /// Reusable `u32` sort-order / permutation buffer (used by [`BinaryAuc`], [`NdcgAtK`], and
+    /// sorting custom metrics).
+    pub order_buf: Vec<u32>,
+    /// Reusable `f64` working buffer for custom metrics.
+    pub f64_buf: Vec<f64>,
+    /// Reusable `(f64, f64)` paired working buffer for custom metrics.
+    pub pair_buf: Vec<(f64, f64)>,
+}
+
+impl EvalScratch {
+    /// Creates an empty [`EvalScratch`].
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            order_buf: Vec::new(),
+            f64_buf: Vec::new(),
+            pair_buf: Vec::new(),
+        }
+    }
+
+    /// Pre-allocates `order_buf` (length `n_rows`) plus `f64_buf` and `pair_buf` capacities for
+    /// `n_rows` validation rows.
+    pub fn with_rows(n_rows: usize) -> Self {
+        Self {
+            order_buf: vec![0_u32; n_rows],
+            f64_buf: Vec::with_capacity(n_rows),
+            pair_buf: Vec::with_capacity(n_rows),
+        }
+    }
+
+    /// Ensures `order_buf` has at least `len` elements and returns `&mut order_buf[..len]`.
+    #[inline]
+    pub fn ensure_order_len(&mut self, len: usize) -> &mut [u32] {
+        if self.order_buf.len() < len {
+            self.order_buf.resize(len, 0);
+        }
+        &mut self.order_buf[..len]
+    }
+
+    /// Ensures `f64_buf` has at least `len` elements and returns `&mut f64_buf[..len]`.
+    #[inline]
+    pub fn ensure_f64_len(&mut self, len: usize) -> &mut [f64] {
+        if self.f64_buf.len() < len {
+            self.f64_buf.resize(len, 0.0);
+        }
+        &mut self.f64_buf[..len]
+    }
+
+    /// Ensures `pair_buf` has at least `len` elements and returns `&mut pair_buf[..len]`.
+    #[inline]
+    pub fn ensure_pair_len(&mut self, len: usize) -> &mut [(f64, f64)] {
+        if self.pair_buf.len() < len {
+            self.pair_buf.resize(len, (0.0, 0.0));
+        }
+        &mut self.pair_buf[..len]
+    }
+
+    /// Clears lengths without releasing backing capacity.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.order_buf.clear();
+        self.f64_buf.clear();
+        self.pair_buf.clear();
     }
 }
 
@@ -735,9 +824,21 @@ pub trait Metric: Send + Sync + core::fmt::Debug {
         false
     }
 
-    /// Expected number of raw margin outputs per row (`1` for scalar tasks, `K >= 3` for multiclass).
+    /// Expected number of raw margin outputs per row (`1` for scalar tasks, `K >= 2` for
+    /// multi-output tasks).
     fn num_outputs(&self) -> usize {
         1
+    }
+
+    /// Expected number of target columns per row in [`EvalTargets::targets`] (default `1`;
+    /// [`MultiRmse`] returns `num_targets`).
+    fn target_cols(&self) -> usize {
+        1
+    }
+
+    /// Optional one-time hook pre-sizing [`EvalScratch`] for `n_rows` validation rows.
+    fn prepare_eval_scratch(&self, n_rows: usize, scratch: &mut EvalScratch) {
+        let _ = scratch.ensure_order_len(n_rows);
     }
 
     /// Validates that `eval` targets, optional sample weights, and optional ranking groups satisfy
@@ -766,6 +867,23 @@ pub trait Metric: Send + Sync + core::fmt::Debug {
         pool: &ThreadPool,
     ) -> Result<f64> {
         self.evaluate(raw_scores, eval, pool)
+    }
+
+    /// Zero-allocation evaluation entry point receiving reusable [`EvalScratch`] buffers.
+    ///
+    /// Default implementation delegates to [`Metric::evaluate_with_scratch`] using
+    /// `scratch.order_buf`.
+    fn evaluate_with_eval_scratch(
+        &self,
+        raw_scores: &[f64],
+        eval: &EvalTargets<'_>,
+        scratch: &mut EvalScratch,
+        pool: &ThreadPool,
+    ) -> Result<f64> {
+        let tcols = self.target_cols().max(1);
+        let n_rows = eval.targets.len() / tcols;
+        let order = scratch.ensure_order_len(n_rows);
+        self.evaluate_with_scratch(raw_scores, eval, order, pool)
     }
 }
 
@@ -1005,6 +1123,7 @@ fn parse_relevance_label(y: f64) -> Option<u32> {
 enum ScalarTargetDomain {
     AnyFinite,
     NonNegative,
+    StrictlyPositive,
     UnitInterval,
 }
 
@@ -1017,6 +1136,7 @@ impl ScalarTargetDomain {
         match self {
             Self::AnyFinite => true,
             Self::NonNegative => y >= 0.0,
+            Self::StrictlyPositive => y > 0.0,
             Self::UnitInterval => (0.0..=1.0).contains(&y),
         }
     }
@@ -1053,6 +1173,14 @@ fn diagnose_scalar_eval_error(
                 return ArborError::InvalidData {
                     context,
                     reason: format!("targets must be >= 0.0, got {y} at index {idx}"),
+                };
+            }
+        }
+        ScalarTargetDomain::StrictlyPositive => {
+            if y <= 0.0 {
+                return ArborError::InvalidData {
+                    context,
+                    reason: format!("targets must be > 0.0, got {y} at index {idx}"),
                 };
             }
         }
@@ -2662,11 +2790,457 @@ impl Metric for NdcgAtK {
 }
 
 // ============================================================================
+// v0.3 Metrics: GammaDeviance, MultiRmse, MultiPinball, NormalNll
+// ============================================================================
+
+/// Weighted normalized Gamma unit deviance (`"gamma_deviance"`, lower is better) for strictly
+/// positive targets `y_i > 0.0` and log-link raw margins.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GammaDeviance;
+
+impl Metric for GammaDeviance {
+    #[inline]
+    fn name(&self) -> &'static str {
+        "gamma_deviance"
+    }
+
+    fn validate_targets(&self, eval: &EvalTargets<'_>, n_rows: usize) -> Result<()> {
+        reject_metric_groups(eval, self.name())?;
+        validate_target_slice_header("GammaDeviance::targets", eval, n_rows)?;
+        validate_strictly_positive_targets_slice(eval.targets, n_rows, "GammaDeviance::targets")?;
+        validate_optional_weights_positive_sum(eval.weights)
+    }
+
+    fn evaluate(
+        &self,
+        raw_scores: &[f64],
+        eval: &EvalTargets<'_>,
+        pool: &ThreadPool,
+    ) -> Result<f64> {
+        eval_weighted_scalar_loss(
+            "GammaDeviance::evaluate",
+            self.name(),
+            raw_scores,
+            eval,
+            pool,
+            ScalarTargetDomain::StrictlyPositive,
+            gamma_deviance_sample,
+        )
+    }
+}
+
+/// Weighted multi-target root mean squared error (`"multi_rmse"`, lower is better) for
+/// `num_targets >= 2` contiguous row-major targets and predictions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MultiRmse {
+    num_targets: usize,
+}
+
+impl MultiRmse {
+    /// Constructs a validated [`MultiRmse`] metric requiring `num_targets >= 2`.
+    pub fn new(num_targets: usize) -> Result<Self> {
+        if num_targets < 2 {
+            return Err(ArborError::InvalidConfig {
+                field: "num_targets",
+                reason: format!("must be >= 2 for MultiRmse, got {num_targets}"),
+            });
+        }
+        Ok(Self { num_targets })
+    }
+
+    /// Returns the number of target columns `K`.
+    #[inline]
+    pub const fn num_targets(&self) -> usize {
+        self.num_targets
+    }
+}
+
+impl Metric for MultiRmse {
+    #[inline]
+    fn name(&self) -> &'static str {
+        "multi_rmse"
+    }
+
+    #[inline]
+    fn num_outputs(&self) -> usize {
+        self.num_targets
+    }
+
+    #[inline]
+    fn target_cols(&self) -> usize {
+        self.num_targets
+    }
+
+    fn validate_targets(&self, eval: &EvalTargets<'_>, n_rows: usize) -> Result<()> {
+        reject_metric_groups(eval, self.name())?;
+        validate_multi_rmse_targets_slice(eval.targets, n_rows, self.num_targets)?;
+        if let Some(ws) = eval.weights {
+            if ws.len() != n_rows {
+                return Err(ArborError::ShapeMismatch {
+                    context: "weights",
+                    expected: n_rows,
+                    actual: ws.len(),
+                });
+            }
+            validate_optional_weights_positive_sum(Some(ws))?;
+        }
+        Ok(())
+    }
+
+    fn evaluate(
+        &self,
+        raw_scores: &[f64],
+        eval: &EvalTargets<'_>,
+        pool: &ThreadPool,
+    ) -> Result<f64> {
+        const CTX: &str = "MultiRmse::evaluate";
+        reject_metric_groups(eval, self.name())?;
+        let k_total = self.num_targets;
+        if eval.targets.is_empty() || !eval.targets.len().is_multiple_of(k_total) {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "targets length ({}) must be a non-zero multiple of num_targets ({k_total})",
+                    eval.targets.len()
+                ),
+            });
+        }
+        let n_rows = eval.targets.len() / k_total;
+        check_slice_shape(CTX, raw_scores.len(), n_rows, k_total)?;
+        if let Some(ws) = eval.weights
+            && ws.len() != n_rows
+        {
+            return Err(ArborError::ShapeMismatch {
+                context: "weights",
+                expected: n_rows,
+                actual: ws.len(),
+            });
+        }
+
+        let (sum_sq, sum_w) = metric_wave_reduce_2(
+            n_rows,
+            METRIC_BLOCK_SIZE,
+            METRIC_PARALLEL_MIN_ROWS,
+            pool,
+            |start, end| {
+                let mut b_sq = 0.0_f64;
+                let mut b_w = 0.0_f64;
+                for i in start..end {
+                    let w = match eval.weights {
+                        Some(ws) => {
+                            let wv = ws.at_f64(i);
+                            if !wv.is_finite() || wv < 0.0 {
+                                return Err(i);
+                            }
+                            wv
+                        }
+                        None => 1.0,
+                    };
+                    let base = i * k_total;
+                    let mut row_sq = 0.0_f64;
+                    for k in 0..k_total {
+                        let y = eval.targets.at_f64(base + k);
+                        let f = raw_scores[base + k];
+                        if !y.is_finite() || !f.is_finite() {
+                            return Err(i);
+                        }
+                        if w > 0.0 {
+                            let d = f - y;
+                            row_sq += d * d;
+                        }
+                    }
+                    if w > 0.0 {
+                        b_sq += w * row_sq;
+                        b_w += w;
+                    }
+                }
+                Ok((b_sq, b_w))
+            },
+            |bad_row| {
+                let base = bad_row * k_total;
+                for k in 0..k_total {
+                    let y = eval.targets.at_f64(base + k);
+                    if !y.is_finite() {
+                        return ArborError::InvalidFloat {
+                            context: "targets",
+                            index: base + k,
+                            value: y,
+                        };
+                    }
+                    let f = raw_scores[base + k];
+                    if !f.is_finite() {
+                        return ArborError::InvalidFloat {
+                            context: "raw_scores",
+                            index: base + k,
+                            value: f,
+                        };
+                    }
+                }
+                let w = eval.weights.map_or(1.0, |ws| ws.at_f64(bad_row));
+                ArborError::InvalidFloat {
+                    context: "weights",
+                    index: bad_row,
+                    value: w,
+                }
+            },
+        )?;
+
+        check_positive_weight_sum(sum_w)?;
+        let mean_sq = sum_sq / ((k_total as f64) * sum_w);
+        if !mean_sq.is_finite() {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!("computed MultiRmse MSE is non-finite: {mean_sq}"),
+            });
+        }
+        Ok(mean_sq.sqrt())
+    }
+}
+
+/// Weighted mean multi-quantile pinball loss (`"multi_pinball"`, lower is better) across
+/// strictly ascending `alphas` in `(0.0, 1.0)` for 1D targets and `K`-output raw margins.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MultiPinball {
+    alphas: Vec<f64>,
+}
+
+impl MultiPinball {
+    /// Constructs a validated [`MultiPinball`] metric for strictly ascending `alphas` in `(0, 1)`.
+    pub fn new(alphas: Vec<f64>) -> Result<Self> {
+        validate_multi_quantile_alphas(&alphas)?;
+        Ok(Self { alphas })
+    }
+
+    /// Returns the strictly ascending target quantiles.
+    #[inline]
+    pub fn alphas(&self) -> &[f64] {
+        &self.alphas
+    }
+}
+
+impl Metric for MultiPinball {
+    #[inline]
+    fn name(&self) -> &'static str {
+        "multi_pinball"
+    }
+
+    #[inline]
+    fn num_outputs(&self) -> usize {
+        self.alphas.len()
+    }
+
+    fn validate_targets(&self, eval: &EvalTargets<'_>, n_rows: usize) -> Result<()> {
+        validate_finite_regression_targets("MultiPinball::targets", self.name(), eval, n_rows)
+    }
+
+    fn evaluate(
+        &self,
+        raw_scores: &[f64],
+        eval: &EvalTargets<'_>,
+        pool: &ThreadPool,
+    ) -> Result<f64> {
+        const CTX: &str = "MultiPinball::evaluate";
+        reject_metric_groups(eval, self.name())?;
+        let k_total = self.alphas.len();
+        let n = validate_eval_header(CTX, raw_scores, eval, k_total)?;
+
+        let (sum_loss, sum_w) = metric_wave_reduce_2(
+            n,
+            METRIC_BLOCK_SIZE,
+            METRIC_PARALLEL_MIN_ROWS,
+            pool,
+            |start, end| {
+                let mut b_loss = 0.0_f64;
+                let mut b_w = 0.0_f64;
+                for i in start..end {
+                    let y = eval.targets.at_f64(i);
+                    if !y.is_finite() {
+                        return Err(i);
+                    }
+                    let w = match eval.weights {
+                        Some(ws) => {
+                            let wv = ws.at_f64(i);
+                            if !wv.is_finite() || wv < 0.0 {
+                                return Err(i);
+                            }
+                            wv
+                        }
+                        None => 1.0,
+                    };
+                    let base = i * k_total;
+                    let mut row_loss = 0.0_f64;
+                    for (k, &alpha) in self.alphas.iter().enumerate() {
+                        let f = raw_scores[base + k];
+                        if !f.is_finite() {
+                            return Err(i);
+                        }
+                        if w > 0.0 {
+                            row_loss += quantile_loss_sample(y, f, alpha);
+                        }
+                    }
+                    if w > 0.0 {
+                        b_loss += w * row_loss;
+                        b_w += w;
+                    }
+                }
+                Ok((b_loss, b_w))
+            },
+            |bad_row| {
+                let y = eval.targets.at_f64(bad_row);
+                if !y.is_finite() {
+                    return ArborError::InvalidFloat {
+                        context: "targets",
+                        index: bad_row,
+                        value: y,
+                    };
+                }
+                let base = bad_row * k_total;
+                for k in 0..k_total {
+                    let f = raw_scores[base + k];
+                    if !f.is_finite() {
+                        return ArborError::InvalidFloat {
+                            context: "raw_scores",
+                            index: base + k,
+                            value: f,
+                        };
+                    }
+                }
+                let w = eval.weights.map_or(1.0, |ws| ws.at_f64(bad_row));
+                ArborError::InvalidFloat {
+                    context: "weights",
+                    index: bad_row,
+                    value: w,
+                }
+            },
+        )?;
+
+        check_positive_weight_sum(sum_w)?;
+        let val = sum_loss / ((k_total as f64) * sum_w);
+        if !val.is_finite() {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!("computed MultiPinball loss is non-finite: {val}"),
+            });
+        }
+        Ok(val)
+    }
+}
+
+/// Weighted mean heteroscedastic Gaussian negative log-likelihood (`"normal_nll"`, lower is
+/// better) evaluated directly on 2-output `[mu, log_sigma]` raw margins with `log_sigma` clamped
+/// to `[-15.0, 15.0]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NormalNll;
+
+impl Metric for NormalNll {
+    #[inline]
+    fn name(&self) -> &'static str {
+        "normal_nll"
+    }
+
+    #[inline]
+    fn num_outputs(&self) -> usize {
+        2
+    }
+
+    fn validate_targets(&self, eval: &EvalTargets<'_>, n_rows: usize) -> Result<()> {
+        validate_finite_regression_targets("NormalNll::targets", self.name(), eval, n_rows)
+    }
+
+    fn evaluate(
+        &self,
+        raw_scores: &[f64],
+        eval: &EvalTargets<'_>,
+        pool: &ThreadPool,
+    ) -> Result<f64> {
+        const CTX: &str = "NormalNll::evaluate";
+        reject_metric_groups(eval, self.name())?;
+        let n = validate_eval_header(CTX, raw_scores, eval, 2)?;
+
+        let (sum_loss, sum_w) = metric_wave_reduce_2(
+            n,
+            METRIC_BLOCK_SIZE,
+            METRIC_PARALLEL_MIN_ROWS,
+            pool,
+            |start, end| {
+                let mut b_loss = 0.0_f64;
+                let mut b_w = 0.0_f64;
+                for i in start..end {
+                    let y = eval.targets.at_f64(i);
+                    let mu = raw_scores[2 * i];
+                    let ls = raw_scores[2 * i + 1];
+                    if !y.is_finite() || !mu.is_finite() || !ls.is_finite() {
+                        return Err(i);
+                    }
+                    let w = match eval.weights {
+                        Some(ws) => {
+                            let wv = ws.at_f64(i);
+                            if !wv.is_finite() || wv < 0.0 {
+                                return Err(i);
+                            }
+                            wv
+                        }
+                        None => 1.0,
+                    };
+                    if w > 0.0 {
+                        b_loss += w * normal_nll_loss_sample(y, mu, ls);
+                        b_w += w;
+                    }
+                }
+                Ok((b_loss, b_w))
+            },
+            |bad_row| {
+                let y = eval.targets.at_f64(bad_row);
+                if !y.is_finite() {
+                    return ArborError::InvalidFloat {
+                        context: "targets",
+                        index: bad_row,
+                        value: y,
+                    };
+                }
+                let mu = raw_scores[2 * bad_row];
+                if !mu.is_finite() {
+                    return ArborError::InvalidFloat {
+                        context: "raw_scores",
+                        index: 2 * bad_row,
+                        value: mu,
+                    };
+                }
+                let ls = raw_scores[2 * bad_row + 1];
+                if !ls.is_finite() {
+                    return ArborError::InvalidFloat {
+                        context: "raw_scores",
+                        index: 2 * bad_row + 1,
+                        value: ls,
+                    };
+                }
+                let w = eval.weights.map_or(1.0, |ws| ws.at_f64(bad_row));
+                ArborError::InvalidFloat {
+                    context: "weights",
+                    index: bad_row,
+                    value: w,
+                }
+            },
+        )?;
+
+        check_positive_weight_sum(sum_w)?;
+        let val = sum_loss / sum_w;
+        if !val.is_finite() {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!("computed NormalNll loss is non-finite: {val}"),
+            });
+        }
+        Ok(val)
+    }
+}
+
+// ============================================================================
 // BuiltinMetric Static-Dispatch Enum
 // ============================================================================
 
-/// Zero-allocation static-dispatch enum over all 13 built-in [`Metric`] implementations.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Zero-allocation static-dispatch enum over all 17 built-in [`Metric`] implementations.
+#[derive(Clone, Debug, PartialEq)]
 pub enum BuiltinMetric {
     /// Root mean squared error (`"rmse"`).
     Rmse(Rmse),
@@ -2682,6 +3256,8 @@ pub enum BuiltinMetric {
     PoissonDeviance(PoissonDeviance),
     /// Normalized Tweedie deviance (`"tweedie_deviance"`).
     TweedieDeviance(TweedieDeviance),
+    /// Normalized Gamma deviance (`"gamma_deviance"`).
+    GammaDeviance(GammaDeviance),
     /// Binary logistic cross-entropy loss (`"binary_logloss"`).
     BinaryLogLoss(BinaryLogLoss),
     /// Weighted ROC-AUC (`"auc"`).
@@ -2692,6 +3268,12 @@ pub enum BuiltinMetric {
     MulticlassOvaLogLoss(MulticlassOvaLogLoss),
     /// Multiclass classification error rate (`"multi_error"`).
     MulticlassError(MulticlassError),
+    /// Multi-target root mean squared error (`"multi_rmse"`).
+    MultiRmse(MultiRmse),
+    /// Mean multi-quantile pinball loss (`"multi_pinball"`).
+    MultiPinball(MultiPinball),
+    /// Heteroscedastic Gaussian negative log-likelihood (`"normal_nll"`).
+    NormalNll(NormalNll),
     /// Ranking NDCG@K (`"ndcg"`).
     NdcgAtK(NdcgAtK),
 }
@@ -2710,6 +3292,7 @@ impl BuiltinMetric {
             ObjectiveSpec::Tweedie { variance_power } => Ok(Self::TweedieDeviance(
                 TweedieDeviance::new(*variance_power)?,
             )),
+            ObjectiveSpec::Gamma => Ok(Self::GammaDeviance(GammaDeviance)),
             ObjectiveSpec::BinaryLogLoss => Ok(Self::BinaryLogLoss(BinaryLogLoss)),
             ObjectiveSpec::MulticlassSoftmax { num_classes } => Ok(Self::MulticlassLogLoss(
                 MulticlassLogLoss::new(*num_classes as usize)?,
@@ -2717,21 +3300,19 @@ impl BuiltinMetric {
             ObjectiveSpec::MulticlassOva { num_classes } => Ok(Self::MulticlassOvaLogLoss(
                 MulticlassOvaLogLoss::new(*num_classes as usize)?,
             )),
+            ObjectiveSpec::MultiRMSE { num_targets } => {
+                Ok(Self::MultiRmse(MultiRmse::new(*num_targets)?))
+            }
+            ObjectiveSpec::MultiQuantile { alphas } => {
+                Ok(Self::MultiPinball(MultiPinball::new(alphas.clone())?))
+            }
+            ObjectiveSpec::NormalNLL => Ok(Self::NormalNll(NormalNll)),
             ObjectiveSpec::LambdaRank { ndcg_truncation } => {
                 Ok(Self::NdcgAtK(NdcgAtK::new(Some(*ndcg_truncation))?))
             }
             ObjectiveSpec::XeNdcg { ndcg_truncation } => {
                 Ok(Self::NdcgAtK(NdcgAtK::new(*ndcg_truncation)?))
             }
-            ObjectiveSpec::Gamma
-            | ObjectiveSpec::MultiRMSE { .. }
-            | ObjectiveSpec::MultiQuantile { .. }
-            | ObjectiveSpec::NormalNLL => Err(ArborError::InvalidConfig {
-                field: "objective",
-                reason: format!(
-                    "default metric for {spec:?} is not yet implemented in arborsum-gbdt"
-                ),
-            }),
         }
     }
 }
@@ -2747,11 +3328,15 @@ impl Metric for BuiltinMetric {
             Self::QuantileLoss(m) => m.name(),
             Self::PoissonDeviance(m) => m.name(),
             Self::TweedieDeviance(m) => m.name(),
+            Self::GammaDeviance(m) => m.name(),
             Self::BinaryLogLoss(m) => m.name(),
             Self::BinaryAuc(m) => m.name(),
             Self::MulticlassLogLoss(m) => m.name(),
             Self::MulticlassOvaLogLoss(m) => m.name(),
             Self::MulticlassError(m) => m.name(),
+            Self::MultiRmse(m) => m.name(),
+            Self::MultiPinball(m) => m.name(),
+            Self::NormalNll(m) => m.name(),
             Self::NdcgAtK(m) => m.name(),
         }
     }
@@ -2766,11 +3351,15 @@ impl Metric for BuiltinMetric {
             Self::QuantileLoss(m) => m.higher_is_better(),
             Self::PoissonDeviance(m) => m.higher_is_better(),
             Self::TweedieDeviance(m) => m.higher_is_better(),
+            Self::GammaDeviance(m) => m.higher_is_better(),
             Self::BinaryLogLoss(m) => m.higher_is_better(),
             Self::BinaryAuc(m) => m.higher_is_better(),
             Self::MulticlassLogLoss(m) => m.higher_is_better(),
             Self::MulticlassOvaLogLoss(m) => m.higher_is_better(),
             Self::MulticlassError(m) => m.higher_is_better(),
+            Self::MultiRmse(m) => m.higher_is_better(),
+            Self::MultiPinball(m) => m.higher_is_better(),
+            Self::NormalNll(m) => m.higher_is_better(),
             Self::NdcgAtK(m) => m.higher_is_better(),
         }
     }
@@ -2785,12 +3374,24 @@ impl Metric for BuiltinMetric {
             Self::QuantileLoss(m) => m.num_outputs(),
             Self::PoissonDeviance(m) => m.num_outputs(),
             Self::TweedieDeviance(m) => m.num_outputs(),
+            Self::GammaDeviance(m) => m.num_outputs(),
             Self::BinaryLogLoss(m) => m.num_outputs(),
             Self::BinaryAuc(m) => m.num_outputs(),
             Self::MulticlassLogLoss(m) => m.num_outputs(),
             Self::MulticlassOvaLogLoss(m) => m.num_outputs(),
             Self::MulticlassError(m) => m.num_outputs(),
+            Self::MultiRmse(m) => m.num_outputs(),
+            Self::MultiPinball(m) => m.num_outputs(),
+            Self::NormalNll(m) => m.num_outputs(),
             Self::NdcgAtK(m) => m.num_outputs(),
+        }
+    }
+
+    #[inline]
+    fn target_cols(&self) -> usize {
+        match self {
+            Self::MultiRmse(m) => m.target_cols(),
+            _ => 1,
         }
     }
 
@@ -2804,11 +3405,15 @@ impl Metric for BuiltinMetric {
             Self::QuantileLoss(m) => m.validate_targets(eval, n_rows),
             Self::PoissonDeviance(m) => m.validate_targets(eval, n_rows),
             Self::TweedieDeviance(m) => m.validate_targets(eval, n_rows),
+            Self::GammaDeviance(m) => m.validate_targets(eval, n_rows),
             Self::BinaryLogLoss(m) => m.validate_targets(eval, n_rows),
             Self::BinaryAuc(m) => m.validate_targets(eval, n_rows),
             Self::MulticlassLogLoss(m) => m.validate_targets(eval, n_rows),
             Self::MulticlassOvaLogLoss(m) => m.validate_targets(eval, n_rows),
             Self::MulticlassError(m) => m.validate_targets(eval, n_rows),
+            Self::MultiRmse(m) => m.validate_targets(eval, n_rows),
+            Self::MultiPinball(m) => m.validate_targets(eval, n_rows),
+            Self::NormalNll(m) => m.validate_targets(eval, n_rows),
             Self::NdcgAtK(m) => m.validate_targets(eval, n_rows),
         }
     }
@@ -2828,11 +3433,15 @@ impl Metric for BuiltinMetric {
             Self::QuantileLoss(m) => m.evaluate(raw_scores, eval, pool),
             Self::PoissonDeviance(m) => m.evaluate(raw_scores, eval, pool),
             Self::TweedieDeviance(m) => m.evaluate(raw_scores, eval, pool),
+            Self::GammaDeviance(m) => m.evaluate(raw_scores, eval, pool),
             Self::BinaryLogLoss(m) => m.evaluate(raw_scores, eval, pool),
             Self::BinaryAuc(m) => m.evaluate(raw_scores, eval, pool),
             Self::MulticlassLogLoss(m) => m.evaluate(raw_scores, eval, pool),
             Self::MulticlassOvaLogLoss(m) => m.evaluate(raw_scores, eval, pool),
             Self::MulticlassError(m) => m.evaluate(raw_scores, eval, pool),
+            Self::MultiRmse(m) => m.evaluate(raw_scores, eval, pool),
+            Self::MultiPinball(m) => m.evaluate(raw_scores, eval, pool),
+            Self::NormalNll(m) => m.evaluate(raw_scores, eval, pool),
             Self::NdcgAtK(m) => m.evaluate(raw_scores, eval, pool),
         }
     }
@@ -2857,6 +3466,9 @@ impl Metric for BuiltinMetric {
             Self::TweedieDeviance(m) => {
                 m.evaluate_with_scratch(raw_scores, eval, order_scratch, pool)
             }
+            Self::GammaDeviance(m) => {
+                m.evaluate_with_scratch(raw_scores, eval, order_scratch, pool)
+            }
             Self::BinaryLogLoss(m) => {
                 m.evaluate_with_scratch(raw_scores, eval, order_scratch, pool)
             }
@@ -2870,6 +3482,9 @@ impl Metric for BuiltinMetric {
             Self::MulticlassError(m) => {
                 m.evaluate_with_scratch(raw_scores, eval, order_scratch, pool)
             }
+            Self::MultiRmse(m) => m.evaluate_with_scratch(raw_scores, eval, order_scratch, pool),
+            Self::MultiPinball(m) => m.evaluate_with_scratch(raw_scores, eval, order_scratch, pool),
+            Self::NormalNll(m) => m.evaluate_with_scratch(raw_scores, eval, order_scratch, pool),
             Self::NdcgAtK(m) => m.evaluate_with_scratch(raw_scores, eval, order_scratch, pool),
         }
     }
@@ -4355,21 +4970,25 @@ mod tests {
                 targets: FloatSlice::F32(&reg_y),
                 weights: w_opt.map(FloatSlice::F32),
                 groups: None,
+                row_indices: None,
             };
             let eval_pos = EvalTargets {
                 targets: FloatSlice::F32(&pos_y),
                 weights: w_opt.map(FloatSlice::F32),
                 groups: None,
+                row_indices: None,
             };
             let eval_bin = EvalTargets {
                 targets: FloatSlice::F32(&bin_y),
                 weights: w_opt.map(FloatSlice::F32),
                 groups: None,
+                row_indices: None,
             };
             let eval_mc = EvalTargets {
                 targets: FloatSlice::F32(&mc_y),
                 weights: w_opt.map(FloatSlice::F32),
                 groups: None,
+                row_indices: None,
             };
 
             let assert_det = |m: &dyn Metric, sc: &[f64], ev: &EvalTargets<'_>| {
@@ -4415,6 +5034,7 @@ mod tests {
                     targets: FloatSlice::F32(&rank_y),
                     weights: q_weights.as_deref().map(FloatSlice::F32),
                     groups: Some(grps.as_slice()),
+                    row_indices: None,
                 };
                 let r1 = ndcg10
                     .evaluate_with_scratch(&scores, &eval_rank, &mut scratch1, &pool1)

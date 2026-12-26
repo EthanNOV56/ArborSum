@@ -487,7 +487,7 @@ fn scalar_diff_cancelled_exact(parent: HistBin, left: HistBin, diff: HistBin) ->
 /// while eliminating per-bin `.sqrt()` on `>99.99%` of bins via the two-sided squared fast-accept
 /// guard matching `arborsum_core::kernels::histogram::check_bin_cancellation`.
 #[inline]
-fn scalar_diff_cancelled(parent: HistBin, left: HistBin, diff: HistBin) -> bool {
+pub(crate) fn scalar_diff_cancelled(parent: HistBin, left: HistBin, diff: HistBin) -> bool {
     let dg = diff.sum_grad;
     let dh = diff.sum_hess;
     if !dg.is_finite() || !dh.is_finite() || dh < 0.0 {
@@ -1024,6 +1024,9 @@ pub struct SplitWorkspace {
     quant_left_bitset: Vec<u64>,
     best_cat_left_bins: Vec<u16>,
     best_quant_left_bitset: Vec<u64>,
+    vec_left_sums: Vec<HistBin>,
+    vec_active_sums: Vec<HistBin>,
+    vec_parent_gains: Vec<f64>,
 }
 
 impl SplitWorkspace {
@@ -1036,13 +1039,23 @@ impl SplitWorkspace {
     /// Pre-allocates all scratch buffers for features with up to `max_bins` discrete bins so
     /// hot split-finding loops perform zero heap allocations.
     pub fn with_max_bins(max_bins: usize) -> Self {
+        Self::with_max_bins_and_outputs(max_bins, 1)
+    }
+
+    /// Pre-allocates all scratch buffers for features with up to `max_bins` discrete bins and
+    /// vector leaves of dimension up to `max_outputs` (`>= 1`).
+    pub fn with_max_bins_and_outputs(max_bins: usize, max_outputs: usize) -> Self {
         let max_words = max_bins.div_ceil(64);
+        let k_cap = max_outputs.max(1);
         Self {
             cat_entries: Vec::with_capacity(max_bins),
             cat_left_bins: Vec::with_capacity(max_bins),
             quant_left_bitset: Vec::with_capacity(max_words),
             best_cat_left_bins: Vec::with_capacity(max_bins),
             best_quant_left_bitset: Vec::with_capacity(max_words),
+            vec_left_sums: Vec::with_capacity(k_cap),
+            vec_active_sums: Vec::with_capacity(k_cap),
+            vec_parent_gains: Vec::with_capacity(k_cap),
         }
     }
 
@@ -1286,8 +1299,7 @@ pub fn evaluate_categorical_feature_split(
     workspace.cat_entries.clear();
     let mut active_total_sum = HistBin::zero();
     let mut active_total_cnt = 0u32;
-    for b in 0..k_non_missing {
-        let c = counts[b];
+    for (b, &c) in counts.iter().enumerate().take(k_non_missing) {
         if c == 0 {
             continue;
         }
@@ -2094,6 +2106,871 @@ impl InteractionTracker {
             }
         }
     }
+}
+
+// ============================================================================
+// Vector-Leaf Split Evaluators (K >= 2 Outputs, Single Node)
+// ============================================================================
+
+/// Winning split candidate for a single vector-leaf node (`K >= 2` outputs).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VectorCandidateSplit {
+    /// Summed split loss reduction across all `K` outputs (`> gain_threshold`, finite).
+    pub gain: f64,
+    /// Zero-based logical feature index.
+    pub feature: usize,
+    /// Inclusive upper-bound numerical bin index (or categorical cut rank).
+    pub threshold_bin: u16,
+    /// Routing direction for `missing_bin` and unseen inference `NaN`s (`true` => left).
+    pub default_left: bool,
+    /// Exact integer left-child sample count (`>= eff_min_samples`).
+    pub left_count: u32,
+    /// Exact integer right-child sample count (`>= eff_min_samples`).
+    pub right_count: u32,
+}
+
+impl VectorCandidateSplit {
+    /// Strict total-order tie-breaking comparator:
+    /// `(gain DESC, feature ASC, threshold_bin ASC, default_left DESC)`.
+    #[inline]
+    pub fn is_better_than(&self, other: &Self) -> bool {
+        if !self.gain.is_finite() {
+            return false;
+        }
+        if !other.gain.is_finite() {
+            return true;
+        }
+        if self.gain != other.gain {
+            self.gain > other.gain
+        } else {
+            (self.feature, self.threshold_bin, !self.default_left)
+                < (other.feature, other.threshold_bin, !other.default_left)
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn vector_right_sum_num_guarded(
+    parent_sum: HistBin,
+    left_sum: HistBin,
+    hist: &[HistBin],
+    counts: &[u32],
+    k_outputs: usize,
+    out_k: usize,
+    right_start: usize,
+    k_fin: usize,
+    right_miss: Option<HistBin>,
+) -> HistBin {
+    let diff = HistBin::subtract(parent_sum, left_sum);
+    if !scalar_diff_cancelled(parent_sum, left_sum, diff) {
+        return diff;
+    }
+    let mut exact = HistBin::zero();
+    for b in right_start..k_fin {
+        if counts[b] > 0 {
+            exact.add_assign(hist[b * k_outputs + out_k]);
+        }
+    }
+    if let Some(mb) = right_miss {
+        exact.add_assign(mb);
+    }
+    exact
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn vector_right_sum_cat_onehot_guarded(
+    parent_sum: HistBin,
+    left_sum: HistBin,
+    hist: &[HistBin],
+    entries: &[CatBinEntry],
+    skip_idx: usize,
+    k_outputs: usize,
+    out_k: usize,
+    right_miss: Option<HistBin>,
+) -> HistBin {
+    let diff = HistBin::subtract(parent_sum, left_sum);
+    if !scalar_diff_cancelled(parent_sum, left_sum, diff) {
+        return diff;
+    }
+    let mut exact = HistBin::zero();
+    for (idx, entry) in entries.iter().enumerate() {
+        if idx != skip_idx {
+            exact.add_assign(hist[usize::from(entry.bin_id) * k_outputs + out_k]);
+        }
+    }
+    if let Some(mb) = right_miss {
+        exact.add_assign(mb);
+    }
+    exact
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn vector_right_sum_cat_fisher_guarded(
+    parent_sum: HistBin,
+    left_sum: HistBin,
+    hist: &[HistBin],
+    entries: &[CatBinEntry],
+    right_start: usize,
+    k_outputs: usize,
+    out_k: usize,
+    right_miss: Option<HistBin>,
+) -> HistBin {
+    let diff = HistBin::subtract(parent_sum, left_sum);
+    if !scalar_diff_cancelled(parent_sum, left_sum, diff) {
+        return diff;
+    }
+    let mut exact = HistBin::zero();
+    for entry in &entries[right_start..] {
+        exact.add_assign(hist[usize::from(entry.bin_id) * k_outputs + out_k]);
+    }
+    if let Some(mb) = right_miss {
+        exact.add_assign(mb);
+    }
+    exact
+}
+
+/// Evaluates all valid numerical thresholds for a single vector-leaf node (`K >= 1` outputs)
+/// using output-contiguous histograms `hist[bin * K + k]` and shared `counts[bin]`.
+///
+/// Matches the exact multi-output gain formula, cancellation-guarded right-sum fallback,
+/// monotone constraint handling, and total-order tie-breaking of the single-cell oblivious
+/// level-0 rule. Performs zero heap allocations when `workspace` is pre-sized via
+/// [`SplitWorkspace::with_max_bins_and_outputs`].
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_vector_numerical_feature_split(
+    feature: usize,
+    meta: &FeatureColumnMeta,
+    hist: &[HistBin],
+    counts: &[u32],
+    k_outputs: usize,
+    parent_sums: &[HistBin],
+    parent_count: u32,
+    parent_weights: &[f64],
+    growth: &TreeGrowthConfig,
+    reg: &RegularizationConfig,
+    monotone_sign: i8,
+    bounds: &[MonotoneBounds],
+    workspace: &mut SplitWorkspace,
+) -> Option<VectorCandidateSplit> {
+    if k_outputs == 0
+        || !matches!(monotone_sign, -1..=1)
+        || meta.is_trivial
+        || meta.num_bins <= 1
+        || parent_sums.len() != k_outputs
+        || parent_weights.len() != k_outputs
+        || bounds.len() != k_outputs
+    {
+        return None;
+    }
+    let nb = usize::from(meta.num_bins);
+    if hist.len() < nb.checked_mul(k_outputs)? || counts.len() < nb {
+        return None;
+    }
+    let k_fin = usize::from(meta.num_non_missing_bins());
+    if k_fin == 0 || parent_count < growth.min_child_samples.saturating_mul(2) {
+        return None;
+    }
+
+    workspace.vec_parent_gains.clear();
+    let mut parent_gain_abs_sum = 0.0_f64;
+    let mut any_open_bound = false;
+    for k in 0..k_outputs {
+        let b = bounds[k];
+        if !b.is_valid()
+            || !parent_sums[k].sum_grad.is_finite()
+            || !parent_sums[k].sum_hess.is_finite()
+            || !parent_weights[k].is_finite()
+        {
+            return None;
+        }
+        if b.min != b.max {
+            any_open_bound = true;
+        }
+        let pg = leaf_gain_with_bounds(parent_sums[k], reg, parent_weights[k], b);
+        if !pg.is_finite() {
+            return None;
+        }
+        workspace.vec_parent_gains.push(pg);
+        parent_gain_abs_sum += pg.abs();
+    }
+    if !any_open_bound {
+        return None;
+    }
+
+    let gain_threshold = growth
+        .min_split_gain
+        .max(64.0 * f64::EPSILON * parent_gain_abs_sum);
+
+    let (miss_offset, miss_cnt) = if meta.has_missing {
+        let mb = nb - 1;
+        (Some(mb * k_outputs), counts[mb])
+    } else {
+        (None, 0)
+    };
+    let total_fin_cnt = parent_count.saturating_sub(miss_cnt);
+
+    workspace.vec_left_sums.clear();
+    workspace.vec_left_sums.resize(k_outputs, HistBin::zero());
+
+    let mut best: Option<VectorCandidateSplit> = None;
+
+    let eval_cand = |best: &mut Option<VectorCandidateSplit>,
+                     threshold_bin: u16,
+                     default_left: bool,
+                     left_cnt: u32,
+                     right_cnt: u32,
+                     left_sums: &[HistBin],
+                     add_miss_left: bool,
+                     right_start: usize,
+                     right_has_miss: bool,
+                     parent_gains: &[f64]| {
+        if left_cnt < growth.min_child_samples || right_cnt < growth.min_child_samples {
+            return;
+        }
+        let mut total_gain = 0.0_f64;
+        let mut any_valid_output = false;
+        for k in 0..k_outputs {
+            let mut l_sum = left_sums[k];
+            if add_miss_left && let Some(mo) = miss_offset {
+                l_sum.add_assign(hist[mo + k]);
+            }
+            let r_miss = if right_has_miss {
+                miss_offset.map(|mo| hist[mo + k])
+            } else {
+                None
+            };
+            let r_sum = if right_start >= k_fin && right_has_miss {
+                r_miss.unwrap_or_else(HistBin::zero)
+            } else {
+                vector_right_sum_num_guarded(
+                    parent_sums[k],
+                    l_sum,
+                    hist,
+                    counts,
+                    k_outputs,
+                    k,
+                    right_start,
+                    k_fin,
+                    r_miss,
+                )
+            };
+
+            if !l_sum.sum_grad.is_finite()
+                || !l_sum.sum_hess.is_finite()
+                || !r_sum.sum_grad.is_finite()
+                || !r_sum.sum_hess.is_finite()
+                || l_sum.sum_hess <= 0.0
+                || r_sum.sum_hess <= 0.0
+                || l_sum.sum_hess < growth.min_child_weight
+                || r_sum.sum_hess < growth.min_child_weight
+            {
+                continue;
+            }
+            let b = bounds[k];
+            let wl =
+                compute_leaf_weight_with_bounds(l_sum, left_cnt, reg, Some(parent_weights[k]), b);
+            let wr =
+                compute_leaf_weight_with_bounds(r_sum, right_cnt, reg, Some(parent_weights[k]), b);
+            if !wl.is_finite() || !wr.is_finite() {
+                continue;
+            }
+            if (monotone_sign == 1 && wl > wr) || (monotone_sign == -1 && wl < wr) {
+                return;
+            }
+            let lg = leaf_gain_with_bounds(l_sum, reg, wl, b);
+            let rg = leaf_gain_with_bounds(r_sum, reg, wr, b);
+            total_gain += lg + rg - parent_gains[k];
+            any_valid_output = true;
+        }
+        if !any_valid_output || !total_gain.is_finite() || total_gain <= gain_threshold {
+            return;
+        }
+        let cand = VectorCandidateSplit {
+            gain: total_gain,
+            feature,
+            threshold_bin,
+            default_left,
+            left_count: left_cnt,
+            right_count: right_cnt,
+        };
+        if best.as_ref().is_none_or(|b| cand.is_better_than(b)) {
+            *best = Some(cand);
+        }
+    };
+
+    let mut fin_l_cnt = 0u32;
+    for (t, &c) in counts.iter().enumerate().take(k_fin.saturating_sub(1)) {
+        if c == 0 {
+            continue;
+        }
+        let bin_off = t * k_outputs;
+        for k in 0..k_outputs {
+            workspace.vec_left_sums[k].add_assign(hist[bin_off + k]);
+        }
+        fin_l_cnt = fin_l_cnt.saturating_add(c);
+
+        if fin_l_cnt == 0 || fin_l_cnt >= total_fin_cnt {
+            continue;
+        }
+        let tb = t as u16;
+        if miss_cnt == 0 {
+            let Some(right_cnt) = parent_count.checked_sub(fin_l_cnt) else {
+                continue;
+            };
+            let default_left = fin_l_cnt >= right_cnt;
+            eval_cand(
+                &mut best,
+                tb,
+                default_left,
+                fin_l_cnt,
+                right_cnt,
+                &workspace.vec_left_sums,
+                false,
+                t + 1,
+                false,
+                &workspace.vec_parent_gains,
+            );
+        } else {
+            let left_cnt_dl = fin_l_cnt.saturating_add(miss_cnt);
+            if let Some(right_cnt_dl) = parent_count.checked_sub(left_cnt_dl) {
+                eval_cand(
+                    &mut best,
+                    tb,
+                    true,
+                    left_cnt_dl,
+                    right_cnt_dl,
+                    &workspace.vec_left_sums,
+                    true,
+                    t + 1,
+                    false,
+                    &workspace.vec_parent_gains,
+                );
+            }
+            if let Some(right_cnt_dr) = parent_count.checked_sub(fin_l_cnt) {
+                eval_cand(
+                    &mut best,
+                    tb,
+                    false,
+                    fin_l_cnt,
+                    right_cnt_dr,
+                    &workspace.vec_left_sums,
+                    false,
+                    t + 1,
+                    true,
+                    &workspace.vec_parent_gains,
+                );
+            }
+        }
+    }
+
+    // Pure `{all finite} vs {NaN}` boundary split at `t = k_fin - 1`.
+    if miss_cnt > 0 && total_fin_cnt > 0 {
+        let last_fin = k_fin - 1;
+        if counts[last_fin] > 0 {
+            let bin_off = last_fin * k_outputs;
+            for k in 0..k_outputs {
+                workspace.vec_left_sums[k].add_assign(hist[bin_off + k]);
+            }
+            fin_l_cnt = fin_l_cnt.saturating_add(counts[last_fin]);
+        }
+        if fin_l_cnt > 0 {
+            eval_cand(
+                &mut best,
+                last_fin as u16,
+                false,
+                fin_l_cnt,
+                miss_cnt,
+                &workspace.vec_left_sums,
+                false,
+                k_fin,
+                true,
+                &workspace.vec_parent_gains,
+            );
+        }
+    }
+
+    best
+}
+
+/// Evaluates optimal categorical partitioning for a single vector-leaf node (`K >= 1` outputs)
+/// using exact one-vs-rest when `k_act <= max_cat_to_onehot` and dominant-output Fisher sorting
+/// (`k* = argmax_k sum_b G_{b,k}^2 / (H_{b,k} + cat_smooth)`) when `k_act > max_cat_to_onehot`.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_vector_categorical_feature_split(
+    feature: usize,
+    meta: &FeatureColumnMeta,
+    hist: &[HistBin],
+    counts: &[u32],
+    k_outputs: usize,
+    parent_sums: &[HistBin],
+    parent_count: u32,
+    parent_weights: &[f64],
+    growth: &TreeGrowthConfig,
+    reg: &RegularizationConfig,
+    cat_params: CategoricalSplitParams,
+    monotone_sign: i8,
+    bounds: &[MonotoneBounds],
+    workspace: &mut SplitWorkspace,
+) -> Result<Option<VectorCandidateSplit>> {
+    workspace.cat_left_bins.clear();
+    workspace.quant_left_bitset.clear();
+
+    if !matches!(meta.kind, FeatureKind::Categorical { .. }) {
+        return Err(ArborError::InvalidConfig {
+            field: "feature_kind",
+            reason: format!(
+                "evaluate_vector_categorical_feature_split requires FeatureKind::Categorical at feature {feature}"
+            ),
+        });
+    }
+    if monotone_sign != 0 {
+        return Err(ArborError::InvalidConfig {
+            field: "monotone_constraints",
+            reason: format!(
+                "cannot apply non-zero monotone constraint ({monotone_sign}) to categorical feature {feature}"
+            ),
+        });
+    }
+    cat_params.validate()?;
+    if k_outputs == 0
+        || parent_sums.len() != k_outputs
+        || parent_weights.len() != k_outputs
+        || bounds.len() != k_outputs
+    {
+        return Ok(None);
+    }
+    if meta.is_trivial || meta.num_bins <= 1 {
+        return Ok(None);
+    }
+    let nb = usize::from(meta.num_bins);
+    if hist.len() < nb.saturating_mul(k_outputs) || counts.len() < nb {
+        return Ok(None);
+    }
+    let k_non_missing = usize::from(meta.num_non_missing_bins());
+    if k_non_missing == 0 {
+        return Ok(None);
+    }
+
+    let eff_min_samples = growth.min_child_samples.max(cat_params.min_data_per_group);
+    if parent_count < eff_min_samples.saturating_mul(2) {
+        return Ok(None);
+    }
+
+    let (miss_offset, miss_cnt, miss_bin_id) = if meta.has_missing {
+        let mb = meta.missing_bin.map_or(nb - 1, usize::from);
+        if mb >= nb {
+            return Ok(None);
+        }
+        (Some(mb * k_outputs), counts[mb], mb as u16)
+    } else {
+        (None, 0, k_non_missing as u16)
+    };
+
+    let cat_reg = RegularizationConfig {
+        reg_lambda: reg.reg_lambda + reg.cat_l2,
+        ..*reg
+    };
+    workspace.vec_parent_gains.clear();
+    let mut parent_gain_abs_sum = 0.0_f64;
+    let mut any_open_bound = false;
+    for k in 0..k_outputs {
+        let b = bounds[k];
+        if !b.is_valid()
+            || !parent_sums[k].sum_grad.is_finite()
+            || !parent_sums[k].sum_hess.is_finite()
+            || !parent_weights[k].is_finite()
+        {
+            return Ok(None);
+        }
+        if b.min != b.max {
+            any_open_bound = true;
+        }
+        let pw_eval = if reg.cat_l2 > 0.0 {
+            compute_leaf_weight_with_bounds(parent_sums[k], parent_count, &cat_reg, None, b)
+        } else {
+            parent_weights[k]
+        };
+        let pg = leaf_gain_with_bounds(parent_sums[k], &cat_reg, pw_eval, b);
+        if !pg.is_finite() {
+            return Ok(None);
+        }
+        workspace.vec_parent_gains.push(pg);
+        parent_gain_abs_sum += pg.abs();
+    }
+    if !any_open_bound {
+        return Ok(None);
+    }
+    let gain_threshold = growth
+        .min_split_gain
+        .max(64.0 * f64::EPSILON * parent_gain_abs_sum);
+
+    workspace.cat_entries.clear();
+    workspace.vec_active_sums.clear();
+    workspace.vec_active_sums.resize(k_outputs, HistBin::zero());
+    let mut active_total_cnt = 0u32;
+    for (b, &c) in counts.iter().enumerate().take(k_non_missing) {
+        if c == 0 {
+            continue;
+        }
+        let off = b * k_outputs;
+        for k in 0..k_outputs {
+            let hb = hist[off + k];
+            if !hb.sum_grad.is_finite() || !hb.sum_hess.is_finite() || hb.sum_hess < 0.0 {
+                return Ok(None);
+            }
+            workspace.vec_active_sums[k].add_assign(hb);
+        }
+        workspace.cat_entries.push(CatBinEntry {
+            bin_id: b as u16,
+            count: c,
+            sum: HistBin::zero(),
+            ratio: 0.0,
+        });
+        active_total_cnt = active_total_cnt.saturating_add(c);
+    }
+
+    let k_act = workspace.cat_entries.len();
+    if k_act == 0 || (k_act == 1 && (miss_cnt == 0 || !cat_params.allow_missing_branch)) {
+        return Ok(None);
+    }
+
+    let mut best: Option<(VectorCandidateSplit, CatWinnerKind)> = None;
+
+    let eval_cand_slice = |best: &mut Option<(VectorCandidateSplit, CatWinnerKind)>,
+                           cut_rank: u16,
+                           default_left: bool,
+                           left_cnt: u32,
+                           right_cnt: u32,
+                           left_sums: &[HistBin],
+                           right_fn: &dyn Fn(usize, HistBin) -> HistBin,
+                           kind: CatWinnerKind,
+                           parent_gains: &[f64]| {
+        if left_cnt < eff_min_samples || right_cnt < eff_min_samples {
+            return;
+        }
+        let mut total_gain = 0.0_f64;
+        let mut any_valid_output = false;
+        for k in 0..k_outputs {
+            let l_sum = left_sums[k];
+            let r_sum = right_fn(k, l_sum);
+            if !l_sum.sum_grad.is_finite()
+                || !l_sum.sum_hess.is_finite()
+                || !r_sum.sum_grad.is_finite()
+                || !r_sum.sum_hess.is_finite()
+                || l_sum.sum_hess <= 0.0
+                || r_sum.sum_hess <= 0.0
+                || l_sum.sum_hess < growth.min_child_weight
+                || r_sum.sum_hess < growth.min_child_weight
+            {
+                continue;
+            }
+            let b = bounds[k];
+            let wl = compute_leaf_weight_with_bounds(
+                l_sum,
+                left_cnt,
+                &cat_reg,
+                Some(parent_weights[k]),
+                b,
+            );
+            let wr = compute_leaf_weight_with_bounds(
+                r_sum,
+                right_cnt,
+                &cat_reg,
+                Some(parent_weights[k]),
+                b,
+            );
+            if !wl.is_finite() || !wr.is_finite() {
+                continue;
+            }
+            let lg = leaf_gain_with_bounds(l_sum, &cat_reg, wl, b);
+            let rg = leaf_gain_with_bounds(r_sum, &cat_reg, wr, b);
+            total_gain += lg + rg - parent_gains[k];
+            any_valid_output = true;
+        }
+        if !any_valid_output || !total_gain.is_finite() || total_gain <= gain_threshold {
+            return;
+        }
+        let cand = VectorCandidateSplit {
+            gain: total_gain,
+            feature,
+            threshold_bin: cut_rank,
+            default_left,
+            left_count: left_cnt,
+            right_count: right_cnt,
+        };
+        if best.as_ref().is_none_or(|(b, _)| cand.is_better_than(b)) {
+            *best = Some((cand, kind));
+        }
+    };
+
+    workspace.vec_left_sums.clear();
+    workspace.vec_left_sums.resize(k_outputs, HistBin::zero());
+
+    if k_act <= reg.max_cat_to_onehot as usize {
+        let entries = workspace.cat_entries.as_slice();
+        let parent_gains = workspace.vec_parent_gains.as_slice();
+        for (idx, entry) in entries.iter().enumerate() {
+            let cut_rank = entry.bin_id;
+            let bin_off = usize::from(entry.bin_id) * k_outputs;
+
+            if let Some(right_cnt) = parent_count.checked_sub(entry.count) {
+                workspace.vec_left_sums[..k_outputs]
+                    .copy_from_slice(&hist[bin_off..bin_off + k_outputs]);
+                let rfn = |k: usize, ls: HistBin| {
+                    let r_miss = (miss_cnt > 0).then(|| hist[miss_offset.unwrap() + k]);
+                    vector_right_sum_cat_onehot_guarded(
+                        parent_sums[k],
+                        ls,
+                        hist,
+                        entries,
+                        idx,
+                        k_outputs,
+                        k,
+                        r_miss,
+                    )
+                };
+                eval_cand_slice(
+                    &mut best,
+                    cut_rank,
+                    false,
+                    entry.count,
+                    right_cnt,
+                    &workspace.vec_left_sums,
+                    &rfn,
+                    CatWinnerKind::OneHot(entry.bin_id),
+                    parent_gains,
+                );
+            }
+
+            if miss_cnt > 0
+                && let Some(mo) = miss_offset
+            {
+                let left_cnt_dl = entry.count.saturating_add(miss_cnt);
+                if let Some(right_cnt_dl) = parent_count.checked_sub(left_cnt_dl) {
+                    for k in 0..k_outputs {
+                        let mut ls = hist[bin_off + k];
+                        ls.add_assign(hist[mo + k]);
+                        workspace.vec_left_sums[k] = ls;
+                    }
+                    let rfn = |k: usize, ls: HistBin| {
+                        vector_right_sum_cat_onehot_guarded(
+                            parent_sums[k],
+                            ls,
+                            hist,
+                            entries,
+                            idx,
+                            k_outputs,
+                            k,
+                            None,
+                        )
+                    };
+                    eval_cand_slice(
+                        &mut best,
+                        cut_rank,
+                        true,
+                        left_cnt_dl,
+                        right_cnt_dl,
+                        &workspace.vec_left_sums,
+                        &rfn,
+                        CatWinnerKind::OneHot(entry.bin_id),
+                        parent_gains,
+                    );
+                }
+            }
+        }
+
+        if cat_params.allow_missing_branch
+            && miss_cnt > 0
+            && active_total_cnt > 0
+            && let Some(mo) = miss_offset
+        {
+            workspace.vec_left_sums[..k_outputs].copy_from_slice(&hist[mo..mo + k_outputs]);
+            let active_sums = workspace.vec_active_sums.as_slice();
+            let rfn = |k: usize, _ls: HistBin| active_sums[k];
+            eval_cand_slice(
+                &mut best,
+                miss_bin_id,
+                true,
+                miss_cnt,
+                active_total_cnt,
+                &workspace.vec_left_sums,
+                &rfn,
+                CatWinnerKind::PureMissing,
+                parent_gains,
+            );
+        }
+    } else {
+        // Dominant Fisher output k* = argmax_k sum_b G_{b,k}^2 / (H_{b,k} + cat_smooth) (ties k ASC).
+        let mut best_k = 0usize;
+        let mut best_score = f64::NEG_INFINITY;
+        for k in 0..k_outputs {
+            let mut score = 0.0_f64;
+            for entry in &workspace.cat_entries {
+                let hb = hist[usize::from(entry.bin_id) * k_outputs + k];
+                let denom = hb.sum_hess + reg.cat_smooth;
+                if denom > 0.0 {
+                    score += (hb.sum_grad * hb.sum_grad) / denom;
+                }
+            }
+            if score > best_score {
+                best_score = score;
+                best_k = k;
+            }
+        }
+        for entry in &mut workspace.cat_entries {
+            let hb = hist[usize::from(entry.bin_id) * k_outputs + best_k];
+            let denom = hb.sum_hess + reg.cat_smooth;
+            entry.ratio = if denom > 0.0 {
+                canonicalize_zero(hb.sum_grad / denom)
+            } else {
+                0.0
+            };
+        }
+        workspace.cat_entries.sort_unstable_by(|a, b| {
+            a.ratio
+                .total_cmp(&b.ratio)
+                .then_with(|| a.bin_id.cmp(&b.bin_id))
+        });
+
+        let entries = workspace.cat_entries.as_slice();
+        let parent_gains = workspace.vec_parent_gains.as_slice();
+        let active_sums = workspace.vec_active_sums.as_slice();
+
+        if cat_params.allow_missing_branch
+            && miss_cnt > 0
+            && active_total_cnt > 0
+            && let Some(mo) = miss_offset
+        {
+            workspace.vec_left_sums[..k_outputs].copy_from_slice(&hist[mo..mo + k_outputs]);
+            let rfn = |k: usize, _ls: HistBin| active_sums[k];
+            eval_cand_slice(
+                &mut best,
+                0,
+                true,
+                miss_cnt,
+                active_total_cnt,
+                &workspace.vec_left_sums,
+                &rfn,
+                CatWinnerKind::PureMissing,
+                parent_gains,
+            );
+        }
+
+        let max_thr = cat_params.max_cat_threshold as usize;
+        let scan_all = k_act - 1 <= max_thr;
+        let left_cuts = max_thr / 2;
+        let right_cuts = max_thr - left_cuts;
+
+        workspace.vec_left_sums.fill(HistBin::zero());
+        let mut prefix_cnt = 0u32;
+        for (p_idx, entry) in entries.iter().enumerate().take(k_act - 1) {
+            let bin_off = usize::from(entry.bin_id) * k_outputs;
+            for k in 0..k_outputs {
+                workspace.vec_left_sums[k].add_assign(hist[bin_off + k]);
+            }
+            prefix_cnt = prefix_cnt.saturating_add(entry.count);
+            let p = p_idx + 1;
+            let keep = scan_all || p <= left_cuts || (k_act - p) <= right_cuts;
+            if !keep {
+                continue;
+            }
+            let cut_rank = p as u16;
+            if let Some(right_cnt) = parent_count.checked_sub(prefix_cnt) {
+                let rfn = |k: usize, ls: HistBin| {
+                    let r_miss = (miss_cnt > 0).then(|| hist[miss_offset.unwrap() + k]);
+                    vector_right_sum_cat_fisher_guarded(
+                        parent_sums[k],
+                        ls,
+                        hist,
+                        entries,
+                        p,
+                        k_outputs,
+                        k,
+                        r_miss,
+                    )
+                };
+                eval_cand_slice(
+                    &mut best,
+                    cut_rank,
+                    false,
+                    prefix_cnt,
+                    right_cnt,
+                    &workspace.vec_left_sums,
+                    &rfn,
+                    CatWinnerKind::FisherPrefix(p),
+                    parent_gains,
+                );
+            }
+            if miss_cnt > 0
+                && let Some(mo) = miss_offset
+            {
+                let left_cnt_dl = prefix_cnt.saturating_add(miss_cnt);
+                if let Some(right_cnt_dl) = parent_count.checked_sub(left_cnt_dl) {
+                    for k in 0..k_outputs {
+                        workspace.vec_left_sums[k].add_assign(hist[mo + k]);
+                    }
+                    let rfn = |k: usize, ls: HistBin| {
+                        vector_right_sum_cat_fisher_guarded(
+                            parent_sums[k],
+                            ls,
+                            hist,
+                            entries,
+                            p,
+                            k_outputs,
+                            k,
+                            None,
+                        )
+                    };
+                    eval_cand_slice(
+                        &mut best,
+                        cut_rank,
+                        true,
+                        left_cnt_dl,
+                        right_cnt_dl,
+                        &workspace.vec_left_sums,
+                        &rfn,
+                        CatWinnerKind::FisherPrefix(p),
+                        parent_gains,
+                    );
+                    for k in 0..k_outputs {
+                        workspace.vec_left_sums[k] =
+                            HistBin::subtract(workspace.vec_left_sums[k], hist[mo + k]);
+                    }
+                }
+            }
+        }
+    }
+
+    let Some((winner, kind)) = best else {
+        return Ok(None);
+    };
+
+    match kind {
+        CatWinnerKind::OneHot(bin_id) => {
+            workspace.cat_left_bins.push(bin_id);
+        }
+        CatWinnerKind::PureMissing => {}
+        CatWinnerKind::FisherPrefix(p) => {
+            for entry in &workspace.cat_entries[..p] {
+                workspace.cat_left_bins.push(entry.bin_id);
+            }
+            workspace.cat_left_bins.sort_unstable();
+        }
+    }
+    let quant_words = nb.div_ceil(64);
+    workspace.quant_left_bitset.resize(quant_words, 0u64);
+    fill_quantized_categorical_bitset_with_missing(
+        &workspace.cat_left_bins,
+        meta.missing_bin,
+        winner.default_left,
+        meta.num_bins,
+        &mut workspace.quant_left_bitset,
+    );
+
+    Ok(Some(winner))
 }
 
 #[cfg(test)]

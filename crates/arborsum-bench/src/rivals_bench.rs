@@ -1017,6 +1017,7 @@ fn eval_gbdt_metric(
         targets: FloatSlice::F32(&split.y_rank_test),
         weights: None,
         groups: Some(&split.rank_groups_test),
+        row_indices: None,
     };
 
     match task {

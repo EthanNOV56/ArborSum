@@ -49,6 +49,25 @@ pub const POISSON_SCORE_CLAMP: f64 = 50.0;
 /// Symmetric raw-margin clamp `[-50.0, 50.0]` for `Tweedie` log-link gradients and Hessians.
 pub const TWEEDIE_SCORE_CLAMP: f64 = 50.0;
 
+/// Symmetric raw-margin clamp `[-50.0, 50.0]` for `Gamma` log-link gradients and Hessians.
+pub const GAMMA_SCORE_CLAMP: f64 = 50.0;
+
+/// Lower clamp bound for `NormalNLL` log-scale raw margin (`sigma >= exp(-15)`).
+pub const NORMAL_NLL_LOG_SIGMA_MIN: f64 = -15.0;
+
+/// Upper clamp bound for `NormalNLL` log-scale raw margin (`sigma <= exp(+15)`).
+pub const NORMAL_NLL_LOG_SIGMA_MAX: f64 = 15.0;
+
+/// Minimum unscaled location curvature floor (`1e-16`) for `NormalNLL` (`exp(-30) > 1e-16`).
+pub const NORMAL_NLL_MU_HESS_FLOOR: f64 = GLM_HESS_FLOOR;
+
+/// Minimum unscaled log-scale curvature floor (`1e-2`) for `NormalNLL`, bounding `z = 0` unshrunk
+/// Newton steps to `-100.0` while staying exact (`2 * z^2`) for all `|z| >= 0.070711`.
+pub const NORMAL_NLL_LOG_SIGMA_HESS_FLOOR: f64 = 1e-2;
+
+/// Constant `0.5 * ln(2 * pi)` for exact Gaussian negative log-likelihood evaluation.
+pub const HALF_LN_2PI: f64 = 0.918_938_533_204_672_7;
+
 /// Minimum class prior probability epsilon for `MulticlassSoftmax` zero-sum log-prior init.
 pub const MULTICLASS_INIT_PROB_EPS: f64 = 1e-15;
 
@@ -282,6 +301,63 @@ pub fn tweedie_grad_hess_f64(target: f64, raw_score: f64, variance_power: f64) -
     let grad = -target * e1 + e2;
     let hess = (-target * a * e1 + b * e2).max(GLM_HESS_FLOOR);
     (grad, hess)
+}
+
+/// Per-sample clamped log-link Gamma negative log-likelihood `y * exp(-f_c) + f_c` for `y > 0.0`.
+#[inline]
+pub fn gamma_loss_sample(target: f64, raw_score: f64) -> f64 {
+    let f_c = raw_score.clamp(-GAMMA_SCORE_CLAMP, GAMMA_SCORE_CLAMP);
+    target * (-f_c).exp() + f_c
+}
+
+/// Per-sample clamped log-link Gamma unit deviance `2 * (y * exp(-f_c) - 1 - (ln(y) - f_c)) >= 0.0`
+/// for `y > 0.0`, using `exp_m1(u) - u` near `u = ln(y) - f_c == 0` to eliminate cancellation.
+#[inline]
+pub fn gamma_deviance_sample(target: f64, raw_score: f64) -> f64 {
+    let f_c = raw_score.clamp(-GAMMA_SCORE_CLAMP, GAMMA_SCORE_CLAMP);
+    let u = target.ln() - f_c;
+    let term = if u.abs() < 1.0 {
+        u.exp_m1() - u
+    } else {
+        target * (-f_c).exp() - 1.0 - u
+    };
+    (2.0 * term).max(0.0)
+}
+
+/// Unweighted `(grad, hess)` in `f64` for clamped log-link Gamma regression (`y > 0.0`):
+/// `grad = 1.0 - y * exp(-f_c)`, `hess = (y * exp(-f_c)).max(GLM_HESS_FLOOR)`.
+#[inline]
+pub fn gamma_grad_hess_f64(target: f64, raw_score: f64) -> (f64, f64) {
+    let f_c = raw_score.clamp(-GAMMA_SCORE_CLAMP, GAMMA_SCORE_CLAMP);
+    let ratio = target * (-f_c).exp();
+    (1.0 - ratio, ratio.max(GLM_HESS_FLOOR))
+}
+
+/// Per-sample clamped Gaussian negative log-likelihood
+/// `0.5 * ln(2 * pi) + s_c + 0.5 * ((mu - y) * exp(-s_c))^2` with `s_c = clamp(log_sigma, -15, 15)`.
+#[inline]
+pub fn normal_nll_loss_sample(target: f64, mu: f64, log_sigma: f64) -> f64 {
+    let s_c = log_sigma.clamp(NORMAL_NLL_LOG_SIGMA_MIN, NORMAL_NLL_LOG_SIGMA_MAX);
+    let inv_sigma = (-s_c).exp();
+    let z = (mu - target) * inv_sigma;
+    HALF_LN_2PI + s_c + 0.5 * z * z
+}
+
+/// Unweighted `((g_mu, h_mu), (g_log_sigma, h_log_sigma))` in `f64` for `NormalNLL` with
+/// `s_c = clamp(log_sigma, -15, 15)` and positive Hessian floors applied prior to sample weights.
+#[inline]
+pub fn normal_nll_grad_hess_f64(target: f64, mu: f64, log_sigma: f64) -> ((f64, f64), (f64, f64)) {
+    let s_c = log_sigma.clamp(NORMAL_NLL_LOG_SIGMA_MIN, NORMAL_NLL_LOG_SIGMA_MAX);
+    let inv_sigma = (-s_c).exp();
+    let inv_var = (-2.0 * s_c).exp();
+    let r = mu - target;
+    let z = r * inv_sigma;
+    let z2 = z * z;
+    let g_mu = r * inv_var;
+    let h_mu = inv_var.max(NORMAL_NLL_MU_HESS_FLOOR);
+    let g_s = 1.0 - z2;
+    let h_s = (2.0 * z2).max(NORMAL_NLL_LOG_SIGMA_HESS_FLOOR);
+    ((g_mu, h_mu), (g_s, h_s))
 }
 
 /// Computes `(max_score, argmax_k, sum_non_argmax, z)` for a validated finite row of `K >= 3`
@@ -659,6 +735,101 @@ pub fn validate_non_negative_targets(
     context: &'static str,
 ) -> Result<()> {
     validate_non_negative_targets_slice(FloatSlice::F32(targets), expected_len, context)
+}
+
+/// Validates non-empty finite strictly positive targets (`f32` or `f64`, `y_i > 0.0`) for
+/// `Gamma` regression and `GammaDeviance`.
+pub fn validate_strictly_positive_targets_slice(
+    targets: FloatSlice<'_>,
+    expected_len: usize,
+    context: &'static str,
+) -> Result<()> {
+    if expected_len == 0 {
+        return Err(ArborError::InvalidData {
+            context,
+            reason: "expected_len must be >= 1, got 0".to_string(),
+        });
+    }
+    if targets.len() != expected_len {
+        return Err(ArborError::ShapeMismatch {
+            context: "targets",
+            expected: expected_len,
+            actual: targets.len(),
+        });
+    }
+    for (idx, y) in targets.iter_f64().enumerate() {
+        if !y.is_finite() {
+            return Err(ArborError::InvalidFloat {
+                context: "targets",
+                index: idx,
+                value: y,
+            });
+        }
+        if y <= 0.0 {
+            return Err(ArborError::InvalidData {
+                context,
+                reason: format!("target at index {idx} must be > 0.0, got {y}"),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Validates strictly ascending `MultiQuantile` quantiles `alphas` in `(0.0, 1.0)`.
+pub fn validate_multi_quantile_alphas(alphas: &[f64]) -> Result<()> {
+    if alphas.is_empty() {
+        return Err(ArborError::InvalidConfig {
+            field: "alphas",
+            reason: "MultiQuantile requires at least 1 quantile alpha".to_string(),
+        });
+    }
+    let mut prev = f64::NEG_INFINITY;
+    for (idx, &a) in alphas.iter().enumerate() {
+        if !a.is_finite() || a <= 0.0 || a >= 1.0 {
+            return Err(ArborError::InvalidConfig {
+                field: "alphas",
+                reason: format!("alphas[{idx}] must be finite and in (0.0, 1.0), got {a}"),
+            });
+        }
+        if a <= prev {
+            return Err(ArborError::InvalidConfig {
+                field: "alphas",
+                reason: format!(
+                    "alphas must be strictly ascending: alphas[{}] ({prev}) >= alphas[{idx}] ({a})",
+                    idx - 1
+                ),
+            });
+        }
+        prev = a;
+    }
+    Ok(())
+}
+
+/// Validates contiguous row-major `MultiRMSE` targets of shape `(n_rows, num_targets)` with
+/// `num_targets >= 2` and all finite values.
+pub fn validate_multi_rmse_targets_slice(
+    targets: FloatSlice<'_>,
+    n_rows: usize,
+    num_targets: usize,
+) -> Result<()> {
+    const CTX: &str = "MultiRMSE::targets";
+    if num_targets < 2 {
+        return Err(ArborError::InvalidConfig {
+            field: "num_targets",
+            reason: format!("must be >= 2 for MultiRMSE, got {num_targets}"),
+        });
+    }
+    if n_rows == 0 {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: "n_rows must be >= 1, got 0".to_string(),
+        });
+    }
+    check_slice_shape("targets", targets.len(), n_rows, num_targets)?;
+    match targets {
+        FloatSlice::F32(s) => validate_finite_slice_f32("targets", s),
+        FloatSlice::F64(s) => validate_finite_slice_f64("targets", s),
+    }
 }
 
 /// Validates non-empty integer class labels (`f32` or `f64`) in `0..num_classes` (`num_classes >= 3`)
@@ -1594,6 +1765,10 @@ fn diagnose_gradient_error(
                 context: "Tweedie::targets",
                 reason: format!("target at index {idx} must be >= 0.0, got {y}"),
             },
+            GradObjective::Gamma => ArborError::InvalidData {
+                context: "Gamma::targets",
+                reason: format!("target at index {idx} must be > 0.0, got {y}"),
+            },
             _ => ArborError::InvalidFloat {
                 context: "targets",
                 index: idx,
@@ -1635,6 +1810,7 @@ enum GradObjective {
     Quantile { alpha: f64 },
     Poisson,
     Tweedie { variance_power: f64 },
+    Gamma,
     BinaryLogLoss,
 }
 
@@ -1649,6 +1825,7 @@ impl GradObjective {
             Self::Quantile { .. } => "compute_quantile_gradients",
             Self::Poisson => "compute_poisson_gradients",
             Self::Tweedie { .. } => "compute_tweedie_gradients",
+            Self::Gamma => "compute_gamma_gradients",
             Self::BinaryLogLoss => "compute_binary_logloss_gradients",
         }
     }
@@ -1663,6 +1840,7 @@ impl GradObjective {
             Self::Quantile { .. } => "eval_quantile_loss",
             Self::Poisson => "eval_poisson_loss",
             Self::Tweedie { .. } => "eval_tweedie_loss",
+            Self::Gamma => "eval_gamma_loss",
             Self::BinaryLogLoss => "eval_binary_logloss_raw",
         }
     }
@@ -1683,6 +1861,7 @@ impl GradObjective {
         match self {
             Self::L2 | Self::L1 | Self::Mape | Self::Huber { .. } | Self::Quantile { .. } => true,
             Self::Poisson | Self::Tweedie { .. } => target >= 0.0,
+            Self::Gamma => target > 0.0,
             Self::BinaryLogLoss => (0.0..=1.0).contains(&target),
         }
     }
@@ -1699,6 +1878,7 @@ impl GradObjective {
             Self::Tweedie { variance_power } => {
                 tweedie_grad_hess_f64(target, score, variance_power)
             }
+            Self::Gamma => gamma_grad_hess_f64(target, score),
             Self::BinaryLogLoss => binary_logloss_grad_hess_f64(target, score),
         }
     }
@@ -1716,6 +1896,7 @@ impl GradObjective {
             Self::Quantile { alpha } => quantile_loss_sample(target, score, alpha),
             Self::Poisson => poisson_loss_sample(target, score),
             Self::Tweedie { variance_power } => tweedie_loss_sample(target, score, variance_power),
+            Self::Gamma => gamma_loss_sample(target, score),
             Self::BinaryLogLoss => binary_logloss_sample(target, score),
         }
     }
@@ -6572,6 +6753,1609 @@ pub fn eval_lambdarank_ndcg_loss(
         determinism,
         pool,
     )
+}
+
+// ============================================================================
+// v0.3 Objectives: Gamma, MultiRMSE, MultiQuantile, NormalNLL
+// ============================================================================
+
+/// Computes the closed-form log-link initial score `ln(weighted_mean(y))` for `Gamma`
+/// regression (`y_i > 0.0`, `1T == NT` `0`-ULP bit-identical across `1e-50..1e13` scales).
+pub fn gamma_init_score_slice(
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    determinism: &DeterminismConfig,
+    pool: &ThreadPool,
+) -> Result<f64> {
+    const CTX: &str = "gamma_init_score";
+    determinism.validate()?;
+    let n = validate_non_empty_targets(CTX, targets)?;
+    validate_strictly_positive_targets_slice(targets, n, "Gamma::targets")?;
+    let mean_y = weighted_mean_f64_deterministic(
+        targets,
+        weights,
+        determinism.deterministic_row_block_size,
+        pool,
+    )?;
+    let init = canonicalize_f64(mean_y.ln());
+    if !init.is_finite() {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!("computed initial score is non-finite: {init}"),
+        });
+    }
+    Ok(init)
+}
+
+/// Computes sample-level clamped log-link Gamma gradients into `&mut [G]` (`GradHess` or
+/// `GradHessF64`) with zero heap allocations and `w_i == 0.0 => (0.0, 0.0)`.
+pub fn compute_gamma_gradients_slice<G: GradSample>(
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    out_gh: &mut [G],
+    pool: &ThreadPool,
+) -> Result<()> {
+    parallel_compute_gradients(GradObjective::Gamma, scores, targets, weights, out_gh, pool)
+}
+
+/// Evaluates weighted clamped log-link Gamma negative log-likelihood
+/// `sum(w_i * (y_i * exp(-f_c) + f_c)) / sum(w_i)` (`1T == NT` `0`-ULP bit-identical).
+pub fn eval_gamma_loss_slice(
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    determinism: &DeterminismConfig,
+    pool: &ThreadPool,
+) -> Result<f64> {
+    eval_scalar_loss_wave(
+        GradObjective::Gamma,
+        scores,
+        targets,
+        weights,
+        determinism,
+        pool,
+    )
+}
+
+/// Computes deterministic Sterbenz-anchored weighted means for each target column `0..num_targets`
+/// of contiguous row-major `MultiRMSE` targets (`1T == NT` `0`-ULP bit-identical).
+pub fn multi_rmse_init_scores_slice(
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    num_targets: usize,
+    determinism: &DeterminismConfig,
+    pool: &ThreadPool,
+) -> Result<Vec<f64>> {
+    const CTX: &str = "multi_rmse_init_scores";
+    determinism.validate()?;
+    if num_targets < 2 {
+        return Err(ArborError::InvalidConfig {
+            field: "num_targets",
+            reason: format!("must be >= 2 for MultiRMSE, got {num_targets}"),
+        });
+    }
+    if targets.is_empty() || !targets.len().is_multiple_of(num_targets) {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!(
+                "targets length ({}) must be a non-zero multiple of num_targets ({num_targets})",
+                targets.len()
+            ),
+        });
+    }
+    let n_rows = targets.len() / num_targets;
+    validate_multi_rmse_targets_slice(targets, n_rows, num_targets)?;
+    if let Some(ws) = weights {
+        validate_weights_slice(ws, n_rows)?;
+    }
+
+    let block_size = determinism.deterministic_row_block_size;
+    let mut inits = Vec::with_capacity(num_targets);
+    for k in 0..num_targets {
+        let (sum_wy, sum_w, _) = wave_reduce_3_with_min_rows(
+            n_rows,
+            block_size,
+            PARALLEL_ARITH_MIN_ROWS,
+            pool,
+            |start, end| {
+                let mut b_wy = 0.0_f64;
+                let mut b_w = 0.0_f64;
+                match weights {
+                    Some(ws) => {
+                        for i in start..end {
+                            let w = ws.at_f64(i);
+                            if w > 0.0 {
+                                b_wy += w * targets.at_f64(i * num_targets + k);
+                                b_w += w;
+                            }
+                        }
+                    }
+                    None => {
+                        for i in start..end {
+                            b_wy += targets.at_f64(i * num_targets + k);
+                        }
+                        b_w = (end - start) as f64;
+                    }
+                }
+                Ok((b_wy, b_w, 0.0))
+            },
+            |bad_idx| ArborError::InvalidData {
+                context: CTX,
+                reason: format!("invalid multi_rmse target at row {bad_idx}"),
+            },
+        )?;
+
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        let mut max_w = 0.0_f64;
+        for i in 0..n_rows {
+            let w = weights.map_or(1.0, |ws| ws.at_f64(i));
+            if w > 0.0 {
+                let y = targets.at_f64(i * num_targets + k);
+                if y < min_y {
+                    min_y = y;
+                }
+                if y > max_y {
+                    max_y = y;
+                }
+                if w > max_w {
+                    max_w = w;
+                }
+            }
+        }
+        let mean_k = if min_y == max_y {
+            canonicalize_f64(min_y)
+        } else if (min_y > 0.0 || max_y < 0.0)
+            && (max_y - min_y) < 0.25 * min_y.abs().max(max_y.abs())
+        {
+            let anchor = (0.5 * min_y + 0.5 * max_y).clamp(min_y, max_y);
+            let w_scale = if max_w > 0.0 && !(max_w * (max_y - min_y)).is_finite() {
+                max_w
+            } else {
+                1.0
+            };
+            let (sum_wd, sum_ws, _) = wave_reduce_3_with_min_rows(
+                n_rows,
+                block_size,
+                PARALLEL_ARITH_MIN_ROWS,
+                pool,
+                |start, end| {
+                    let mut b_wd = 0.0_f64;
+                    let mut b_ws = 0.0_f64;
+                    for i in start..end {
+                        let w = weights.map_or(1.0, |ws| ws.at_f64(i));
+                        if w > 0.0 {
+                            let ws_i = w / w_scale;
+                            b_wd += ws_i * (targets.at_f64(i * num_targets + k) - anchor);
+                            b_ws += ws_i;
+                        }
+                    }
+                    Ok((b_wd, b_ws, 0.0))
+                },
+                |bad_idx| ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!("invalid multi_rmse target at row {bad_idx}"),
+                },
+            )?;
+            canonicalize_f64((anchor + sum_wd / sum_ws).clamp(min_y, max_y))
+        } else if sum_wy.is_finite() && sum_w.is_finite() && sum_w > 0.0 {
+            canonicalize_f64((sum_wy / sum_w).clamp(min_y, max_y))
+        } else {
+            let inv_w = if max_w > 0.0 { 1.0 / max_w } else { 1.0 };
+            let (sum_wd, sum_ws, _) = wave_reduce_3_with_min_rows(
+                n_rows,
+                block_size,
+                PARALLEL_ARITH_MIN_ROWS,
+                pool,
+                |start, end| {
+                    let mut b_wd = 0.0_f64;
+                    let mut b_ws = 0.0_f64;
+                    for i in start..end {
+                        let w = weights.map_or(1.0, |ws| ws.at_f64(i));
+                        if w > 0.0 {
+                            let ws_i = w * inv_w;
+                            b_wd += ws_i * targets.at_f64(i * num_targets + k);
+                            b_ws += ws_i;
+                        }
+                    }
+                    Ok((b_wd, b_ws, 0.0))
+                },
+                |bad_idx| ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!("invalid multi_rmse target at row {bad_idx}"),
+                },
+            )?;
+            canonicalize_f64((sum_wd / sum_ws).clamp(min_y, max_y))
+        };
+        if !mean_k.is_finite() {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!("computed MultiRMSE init_score[{k}] is non-finite: {mean_k}"),
+            });
+        }
+        inits.push(mean_k);
+    }
+    Ok(inits)
+}
+
+/// Computes `MultiRMSE` `(grad, hess)` for a single target channel `output_idx < num_targets`
+/// into `out_gh[0..n_rows]` from row-major `scores[i * K + k]` and `targets[i * K + k]` with zero
+/// heap allocations.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_multi_rmse_gradients_for_output_slice<G: GradSample>(
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    num_targets: usize,
+    output_idx: usize,
+    out_gh: &mut [G],
+    pool: &ThreadPool,
+) -> Result<()> {
+    const CTX: &str = "compute_multi_rmse_gradients_for_output";
+    if num_targets < 2 {
+        return Err(ArborError::InvalidConfig {
+            field: "num_targets",
+            reason: format!("must be >= 2 for MultiRMSE, got {num_targets}"),
+        });
+    }
+    if output_idx >= num_targets {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!(
+                "output_idx ({output_idx}) out of bounds for num_targets={num_targets}"
+            ),
+        });
+    }
+    let n_rows = out_gh.len();
+    if n_rows == 0 {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: "n_rows must be >= 1, got 0".to_string(),
+        });
+    }
+    check_slice_shape(CTX, scores.len(), n_rows, num_targets)?;
+    check_slice_shape("targets", targets.len(), n_rows, num_targets)?;
+    validate_optional_weights_len(weights, n_rows)?;
+
+    let parts = if n_rows < PARALLEL_ARITH_MIN_ROWS || pool.num_threads() <= 1 {
+        1
+    } else {
+        pool.num_threads()
+            .saturating_mul(2)
+            .min(n_rows / (PARALLEL_ARITH_MIN_ROWS / 2).max(1))
+            .clamp(1, MAX_PARALLEL_SLOTS)
+    };
+
+    let eval_chunk = |start: usize, dst: &mut [G]| -> core::result::Result<f64, usize> {
+        let mut sum_w = 0.0_f64;
+        for (local_i, slot) in dst.iter_mut().enumerate() {
+            let row = start + local_i;
+            let idx = row * num_targets + output_idx;
+            let f = scores[idx];
+            let y = targets.at_f64(idx);
+            if !f.is_finite() || !y.is_finite() {
+                return Err(row);
+            }
+            let w = match weights {
+                Some(ws) => {
+                    let wv = ws.at_f64(row);
+                    if !wv.is_finite() || wv < 0.0 {
+                        return Err(row);
+                    }
+                    wv
+                }
+                None => 1.0,
+            };
+            if w == 0.0 {
+                *slot = G::default();
+            } else {
+                let g = (f - y) * w;
+                let Some(gh) = G::from_f64_checked(g, w) else {
+                    return Err(row);
+                };
+                *slot = gh;
+                sum_w += w;
+            }
+        }
+        Ok(sum_w)
+    };
+
+    let diagnose_err = |row: usize| -> ArborError {
+        let idx = row * num_targets + output_idx;
+        let y = targets.at_f64(idx);
+        if !y.is_finite() {
+            return ArborError::InvalidFloat {
+                context: "targets",
+                index: idx,
+                value: y,
+            };
+        }
+        let f = scores[idx];
+        if !f.is_finite() {
+            return ArborError::InvalidFloat {
+                context: "scores",
+                index: idx,
+                value: f,
+            };
+        }
+        if let Some(ws) = weights {
+            let w = ws.at_f64(row);
+            if !w.is_finite() || w < 0.0 {
+                return ArborError::InvalidFloat {
+                    context: "weights",
+                    index: row,
+                    value: w,
+                };
+            }
+        }
+        ArborError::InvalidFloat {
+            context: CTX,
+            index: idx,
+            value: f,
+        }
+    };
+
+    if parts <= 1 {
+        let sum_w = eval_chunk(0, out_gh).map_err(diagnose_err)?;
+        if weights.is_some() && (!sum_w.is_finite() || sum_w <= 0.0) {
+            return Err(ArborError::InvalidData {
+                context: "weights",
+                reason: format!("total sample weight must be finite and > 0.0, got {sum_w}"),
+            });
+        }
+        return Ok(());
+    }
+
+    let slots: [GradChunkSlot<'_, G>; MAX_PARALLEL_SLOTS] =
+        [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_PARALLEL_SLOTS];
+    let weight_sums: [CacheLineAligned<Mutex<f64>>; MAX_PARALLEL_SLOTS] =
+        [const { CacheLineAligned::new(Mutex::new(0.0)) }; MAX_PARALLEL_SLOTS];
+    let base = n_rows / parts;
+    let rem = n_rows % parts;
+    let mut rest = out_gh;
+    let mut offset = 0usize;
+    for (t, slot) in slots.iter().take(parts).enumerate() {
+        let len = base + usize::from(t < rem);
+        let (head, tail) = rest.split_at_mut(len);
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((offset, head));
+        offset += len;
+        rest = tail;
+    }
+
+    let next_chunk = AtomicUsize::new(0);
+    let first_err = AtomicUsize::new(usize::MAX);
+    let eff_threads = pool.num_threads().min(parts);
+    pool.broadcast_up_to(eff_threads, |_tid, _| {
+        loop {
+            let cid = next_chunk.fetch_add(1, Ordering::Relaxed);
+            if cid >= parts {
+                return;
+            }
+            let Some((start, dst_chunk)) =
+                slots[cid].lock().unwrap_or_else(|e| e.into_inner()).take()
+            else {
+                continue;
+            };
+            if start >= first_err.load(Ordering::Relaxed) {
+                return;
+            }
+            match eval_chunk(start, dst_chunk) {
+                Ok(local_w) => {
+                    *weight_sums[cid].lock().unwrap_or_else(|e| e.into_inner()) = local_w;
+                }
+                Err(bad_row) => {
+                    first_err.fetch_min(bad_row, Ordering::Relaxed);
+                    return;
+                }
+            }
+        }
+    });
+
+    let err_row = first_err.load(Ordering::Relaxed);
+    if err_row != usize::MAX {
+        return Err(diagnose_err(err_row));
+    }
+    if weights.is_some() {
+        let mut sum_w = 0.0_f64;
+        for w_slot in weight_sums.iter().take(parts) {
+            sum_w += *w_slot.lock().unwrap_or_else(|e| e.into_inner());
+        }
+        if !sum_w.is_finite() || sum_w <= 0.0 {
+            return Err(ArborError::InvalidData {
+                context: "weights",
+                reason: format!("total sample weight must be finite and > 0.0, got {sum_w}"),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Computes `MultiRMSE` `(grad, hess)` across all `K = num_targets` outputs in class-major layout
+/// `out_gh[k * n_rows + row]` from row-major `scores[row * K + k]` and `targets[row * K + k]`
+/// with zero heap allocations.
+pub fn compute_multi_rmse_gradients_slice<G: GradSample>(
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    num_targets: usize,
+    out_gh: &mut [G],
+    pool: &ThreadPool,
+) -> Result<()> {
+    const CTX: &str = "compute_multi_rmse_gradients";
+    if num_targets < 2 {
+        return Err(ArborError::InvalidConfig {
+            field: "num_targets",
+            reason: format!("must be >= 2 for MultiRMSE, got {num_targets}"),
+        });
+    }
+    if targets.is_empty() || !targets.len().is_multiple_of(num_targets) {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!(
+                "targets length ({}) must be a non-zero multiple of num_targets ({num_targets})",
+                targets.len()
+            ),
+        });
+    }
+    let n_rows = targets.len() / num_targets;
+    check_slice_shape(CTX, scores.len(), n_rows, num_targets)?;
+    check_slice_shape(CTX, out_gh.len(), n_rows, num_targets)?;
+    validate_optional_weights_len(weights, n_rows)?;
+
+    for k in 0..num_targets {
+        let dst = &mut out_gh[k * n_rows..(k + 1) * n_rows];
+        compute_multi_rmse_gradients_for_output_slice(
+            scores,
+            targets,
+            weights,
+            num_targets,
+            k,
+            dst,
+            pool,
+        )?;
+    }
+    Ok(())
+}
+
+/// Evaluates deterministic weighted mean squared error across all `K = num_targets` outputs:
+/// `sum_i w_i * sum_k (f_{i,k} - y_{i,k})^2 / (K * sum_i w_i)` (`1T == NT` `0`-ULP).
+pub fn eval_multi_rmse_mse_slice(
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    num_targets: usize,
+    determinism: &DeterminismConfig,
+    pool: &ThreadPool,
+) -> Result<f64> {
+    const CTX: &str = "eval_multi_rmse_mse";
+    determinism.validate()?;
+    if num_targets < 2 {
+        return Err(ArborError::InvalidConfig {
+            field: "num_targets",
+            reason: format!("must be >= 2 for MultiRMSE, got {num_targets}"),
+        });
+    }
+    if targets.is_empty() || !targets.len().is_multiple_of(num_targets) {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!(
+                "targets length ({}) must be a non-zero multiple of num_targets ({num_targets})",
+                targets.len()
+            ),
+        });
+    }
+    let n_rows = targets.len() / num_targets;
+    check_slice_shape(CTX, scores.len(), n_rows, num_targets)?;
+    validate_optional_weights_len(weights, n_rows)?;
+
+    let (sum_sq, sum_w, _) = wave_reduce_3_with_min_rows(
+        n_rows,
+        determinism.deterministic_row_block_size,
+        PARALLEL_ARITH_MIN_ROWS,
+        pool,
+        |start, end| {
+            let mut b_sq = 0.0_f64;
+            let mut b_w = 0.0_f64;
+            for i in start..end {
+                let w = match weights {
+                    Some(ws) => {
+                        let wv = ws.at_f64(i);
+                        if !wv.is_finite() || wv < 0.0 {
+                            return Err(i);
+                        }
+                        wv
+                    }
+                    None => 1.0,
+                };
+                let base = i * num_targets;
+                let mut row_sq = 0.0_f64;
+                for k in 0..num_targets {
+                    let f = scores[base + k];
+                    let y = targets.at_f64(base + k);
+                    if !f.is_finite() || !y.is_finite() {
+                        return Err(i);
+                    }
+                    if w > 0.0 {
+                        let d = f - y;
+                        row_sq += d * d;
+                    }
+                }
+                if w > 0.0 {
+                    b_sq += w * row_sq;
+                    b_w += w;
+                }
+            }
+            Ok((b_sq, b_w, 0.0))
+        },
+        |bad_row| {
+            let base = bad_row * num_targets;
+            for k in 0..num_targets {
+                let y = targets.at_f64(base + k);
+                if !y.is_finite() {
+                    return ArborError::InvalidFloat {
+                        context: "targets",
+                        index: base + k,
+                        value: y,
+                    };
+                }
+                let f = scores[base + k];
+                if !f.is_finite() {
+                    return ArborError::InvalidFloat {
+                        context: "scores",
+                        index: base + k,
+                        value: f,
+                    };
+                }
+            }
+            let w = weights.map_or(1.0, |ws| ws.at_f64(bad_row));
+            ArborError::InvalidFloat {
+                context: "weights",
+                index: bad_row,
+                value: w,
+            }
+        },
+    )?;
+
+    if !sum_w.is_finite() || sum_w <= 0.0 {
+        return Err(ArborError::InvalidData {
+            context: "weights",
+            reason: format!("total sample weight must be finite and > 0.0, got {sum_w}"),
+        });
+    }
+    let mse = sum_sq / ((num_targets as f64) * sum_w);
+    if !mse.is_finite() {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!("computed MultiRMSE MSE is non-finite: {mse}"),
+        });
+    }
+    Ok(mse)
+}
+
+/// Computes `MultiQuantile` initial scores in `O(N log N + K)` via a single sort & coalesce,
+/// achieving `0`-ULP bit-identity with calling `quantile_init_score_slice` per `alpha_k`.
+pub fn multi_quantile_init_scores_slice(
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    alphas: &[f64],
+    determinism: &DeterminismConfig,
+    _pool: &ThreadPool,
+) -> Result<Vec<f64>> {
+    const CTX: &str = "multi_quantile_init_scores";
+    determinism.validate()?;
+    validate_multi_quantile_alphas(alphas)?;
+    let n = validate_non_empty_targets(CTX, targets)?;
+    validate_optional_weights_len(weights, n)?;
+
+    let mut pairs = Vec::with_capacity(n);
+    let mut sum_w = 0.0_f64;
+    match weights {
+        Some(ws) => {
+            for i in 0..n {
+                let y = targets.at_f64(i);
+                if !y.is_finite() {
+                    return Err(ArborError::InvalidFloat {
+                        context: "targets",
+                        index: i,
+                        value: y,
+                    });
+                }
+                let w = ws.at_f64(i);
+                if !w.is_finite() || w < 0.0 {
+                    return Err(ArborError::InvalidFloat {
+                        context: "weights",
+                        index: i,
+                        value: w,
+                    });
+                }
+                if w > 0.0 {
+                    sum_w += w;
+                    let y_canon = if y == 0.0 { 0.0 } else { y };
+                    pairs.push((y_canon, w));
+                }
+            }
+        }
+        None => {
+            for i in 0..n {
+                let y = targets.at_f64(i);
+                if !y.is_finite() {
+                    return Err(ArborError::InvalidFloat {
+                        context: "targets",
+                        index: i,
+                        value: y,
+                    });
+                }
+                let y_canon = if y == 0.0 { 0.0 } else { y };
+                pairs.push((y_canon, 1.0));
+            }
+            sum_w = n as f64;
+        }
+    }
+
+    if !sum_w.is_finite() || sum_w <= 0.0 {
+        return Err(ArborError::InvalidData {
+            context: "weights",
+            reason: format!("total sample weight must be finite and > 0.0, got {sum_w}"),
+        });
+    }
+
+    pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+
+    // Coalesce identical target values once.
+    let mut k_len = 0usize;
+    for i in 0..pairs.len() {
+        let (x, w) = pairs[i];
+        if k_len > 0 && pairs[k_len - 1].0 == x {
+            pairs[k_len - 1].1 += w;
+        } else {
+            pairs[k_len] = (x, w);
+            k_len += 1;
+        }
+    }
+
+    // Single monotone pass over coalesced breakpoints (alphas are strictly ascending),
+    // matching `solve_regularized_weighted_quantile_in_place` unregularized branch to `0` ULPs.
+    let mut out = vec![canonicalize_f64(pairs[k_len - 1].0); alphas.len()];
+    let mut a_idx = 0usize;
+    let mut s_prev = 0.0_f64;
+    for k in 0..k_len {
+        let (x_k, jump_k) = pairs[k];
+        let s_after = s_prev + jump_k;
+        while a_idx < alphas.len() {
+            let alpha = alphas[a_idx];
+            let threshold = alpha * sum_w;
+            let tie_tol = 1e-12 * threshold;
+            if (s_after - threshold).abs() <= tie_tol && k + 1 < k_len {
+                let x_next = pairs[k + 1].0;
+                let sol = (1.0 - alpha) * x_k + alpha * x_next;
+                out[a_idx] = canonicalize_f64(sol);
+                a_idx += 1;
+            } else if s_after >= threshold {
+                out[a_idx] = canonicalize_f64(x_k);
+                a_idx += 1;
+            } else {
+                break;
+            }
+        }
+        if a_idx == alphas.len() {
+            break;
+        }
+        s_prev = s_after;
+    }
+
+    Ok(out)
+}
+
+/// Computes `MultiQuantile` pinball `(grad, hess)` for a single quantile channel `output_idx`
+/// into `out_gh[0..n_rows]` from row-major `scores[i * K + k]` and 1D `targets[i]` (`0` allocs).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_multi_quantile_gradients_for_output_slice<G: GradSample>(
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    alphas: &[f64],
+    output_idx: usize,
+    out_gh: &mut [G],
+    pool: &ThreadPool,
+) -> Result<()> {
+    const CTX: &str = "compute_multi_quantile_gradients_for_output";
+    validate_multi_quantile_alphas(alphas)?;
+    let k_total = alphas.len();
+    if output_idx >= k_total {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!("output_idx ({output_idx}) out of bounds for K={k_total}"),
+        });
+    }
+    let n_rows = validate_non_empty_targets(CTX, targets)?;
+    check_slice_shape(CTX, scores.len(), n_rows, k_total)?;
+    if out_gh.len() != n_rows {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: n_rows,
+            actual: out_gh.len(),
+        });
+    }
+    validate_optional_weights_len(weights, n_rows)?;
+
+    let alpha = alphas[output_idx];
+    let parts = if n_rows < PARALLEL_ARITH_MIN_ROWS || pool.num_threads() <= 1 {
+        1
+    } else {
+        pool.num_threads()
+            .saturating_mul(2)
+            .min(n_rows / (PARALLEL_ARITH_MIN_ROWS / 2).max(1))
+            .clamp(1, MAX_PARALLEL_SLOTS)
+    };
+
+    let eval_chunk = |start: usize, dst: &mut [G]| -> core::result::Result<f64, usize> {
+        let mut sum_w = 0.0_f64;
+        for (local_i, slot) in dst.iter_mut().enumerate() {
+            let row = start + local_i;
+            let f = scores[row * k_total + output_idx];
+            let y = targets.at_f64(row);
+            if !f.is_finite() || !y.is_finite() {
+                return Err(row);
+            }
+            let w = match weights {
+                Some(ws) => {
+                    let wv = ws.at_f64(row);
+                    if !wv.is_finite() || wv < 0.0 {
+                        return Err(row);
+                    }
+                    wv
+                }
+                None => 1.0,
+            };
+            if w == 0.0 {
+                *slot = G::default();
+            } else {
+                let (g_raw, h_raw) = quantile_grad_hess_f64(y, f, alpha);
+                let Some(gh) = G::from_f64_checked(g_raw * w, h_raw * w) else {
+                    return Err(row);
+                };
+                *slot = gh;
+                sum_w += w;
+            }
+        }
+        Ok(sum_w)
+    };
+
+    let diagnose_err = |row: usize| -> ArborError {
+        let y = targets.at_f64(row);
+        if !y.is_finite() {
+            return ArborError::InvalidFloat {
+                context: "targets",
+                index: row,
+                value: y,
+            };
+        }
+        let idx = row * k_total + output_idx;
+        let f = scores[idx];
+        if !f.is_finite() {
+            return ArborError::InvalidFloat {
+                context: "scores",
+                index: idx,
+                value: f,
+            };
+        }
+        if let Some(ws) = weights {
+            let w = ws.at_f64(row);
+            if !w.is_finite() || w < 0.0 {
+                return ArborError::InvalidFloat {
+                    context: "weights",
+                    index: row,
+                    value: w,
+                };
+            }
+        }
+        ArborError::InvalidFloat {
+            context: CTX,
+            index: idx,
+            value: f,
+        }
+    };
+
+    if parts <= 1 {
+        let sum_w = eval_chunk(0, out_gh).map_err(diagnose_err)?;
+        if weights.is_some() && (!sum_w.is_finite() || sum_w <= 0.0) {
+            return Err(ArborError::InvalidData {
+                context: "weights",
+                reason: format!("total sample weight must be finite and > 0.0, got {sum_w}"),
+            });
+        }
+        return Ok(());
+    }
+
+    let slots: [GradChunkSlot<'_, G>; MAX_PARALLEL_SLOTS] =
+        [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_PARALLEL_SLOTS];
+    let weight_sums: [CacheLineAligned<Mutex<f64>>; MAX_PARALLEL_SLOTS] =
+        [const { CacheLineAligned::new(Mutex::new(0.0)) }; MAX_PARALLEL_SLOTS];
+    let base = n_rows / parts;
+    let rem = n_rows % parts;
+    let mut rest = out_gh;
+    let mut offset = 0usize;
+    for (t, slot) in slots.iter().take(parts).enumerate() {
+        let len = base + usize::from(t < rem);
+        let (head, tail) = rest.split_at_mut(len);
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((offset, head));
+        offset += len;
+        rest = tail;
+    }
+
+    let next_chunk = AtomicUsize::new(0);
+    let first_err = AtomicUsize::new(usize::MAX);
+    let eff_threads = pool.num_threads().min(parts);
+    pool.broadcast_up_to(eff_threads, |_tid, _| {
+        loop {
+            let cid = next_chunk.fetch_add(1, Ordering::Relaxed);
+            if cid >= parts {
+                return;
+            }
+            let Some((start, dst_chunk)) =
+                slots[cid].lock().unwrap_or_else(|e| e.into_inner()).take()
+            else {
+                continue;
+            };
+            if start >= first_err.load(Ordering::Relaxed) {
+                return;
+            }
+            match eval_chunk(start, dst_chunk) {
+                Ok(local_w) => {
+                    *weight_sums[cid].lock().unwrap_or_else(|e| e.into_inner()) = local_w;
+                }
+                Err(bad_row) => {
+                    first_err.fetch_min(bad_row, Ordering::Relaxed);
+                    return;
+                }
+            }
+        }
+    });
+
+    let err_row = first_err.load(Ordering::Relaxed);
+    if err_row != usize::MAX {
+        return Err(diagnose_err(err_row));
+    }
+    if weights.is_some() {
+        let mut sum_w = 0.0_f64;
+        for w_slot in weight_sums.iter().take(parts) {
+            sum_w += *w_slot.lock().unwrap_or_else(|e| e.into_inner());
+        }
+        if !sum_w.is_finite() || sum_w <= 0.0 {
+            return Err(ArborError::InvalidData {
+                context: "weights",
+                reason: format!("total sample weight must be finite and > 0.0, got {sum_w}"),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Computes `MultiQuantile` pinball `(grad, hess)` across all `K = alphas.len()` outputs in
+/// class-major layout `out_gh[k * n_rows + row]` from row-major `scores[row * K + k]` and 1D
+/// `targets[row]` with zero heap allocations.
+pub fn compute_multi_quantile_gradients_slice<G: GradSample>(
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    alphas: &[f64],
+    out_gh: &mut [G],
+    pool: &ThreadPool,
+) -> Result<()> {
+    const CTX: &str = "compute_multi_quantile_gradients";
+    validate_multi_quantile_alphas(alphas)?;
+    let k_total = alphas.len();
+    let n_rows = validate_non_empty_targets(CTX, targets)?;
+    check_slice_shape(CTX, scores.len(), n_rows, k_total)?;
+    check_slice_shape(CTX, out_gh.len(), n_rows, k_total)?;
+    validate_optional_weights_len(weights, n_rows)?;
+
+    for k in 0..k_total {
+        let dst = &mut out_gh[k * n_rows..(k + 1) * n_rows];
+        compute_multi_quantile_gradients_for_output_slice(
+            scores, targets, weights, alphas, k, dst, pool,
+        )?;
+    }
+    Ok(())
+}
+
+/// Evaluates deterministic weighted mean pinball loss across all `K = alphas.len()` quantiles:
+/// `sum_i w_i * sum_k rho_{alpha_k}(y_i - f_{i,k}) / (K * sum_i w_i)` (`1T == NT` `0`-ULP).
+pub fn eval_multi_quantile_loss_slice(
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    alphas: &[f64],
+    determinism: &DeterminismConfig,
+    pool: &ThreadPool,
+) -> Result<f64> {
+    const CTX: &str = "eval_multi_quantile_loss";
+    determinism.validate()?;
+    validate_multi_quantile_alphas(alphas)?;
+    let k_total = alphas.len();
+    let n_rows = validate_non_empty_targets(CTX, targets)?;
+    check_slice_shape(CTX, scores.len(), n_rows, k_total)?;
+    validate_optional_weights_len(weights, n_rows)?;
+
+    let (sum_loss, sum_w, _) = wave_reduce_3_with_min_rows(
+        n_rows,
+        determinism.deterministic_row_block_size,
+        PARALLEL_ARITH_MIN_ROWS,
+        pool,
+        |start, end| {
+            let mut b_loss = 0.0_f64;
+            let mut b_w = 0.0_f64;
+            for i in start..end {
+                let y = targets.at_f64(i);
+                if !y.is_finite() {
+                    return Err(i);
+                }
+                let w = match weights {
+                    Some(ws) => {
+                        let wv = ws.at_f64(i);
+                        if !wv.is_finite() || wv < 0.0 {
+                            return Err(i);
+                        }
+                        wv
+                    }
+                    None => 1.0,
+                };
+                let base = i * k_total;
+                let mut row_loss = 0.0_f64;
+                for (k, &alpha) in alphas.iter().enumerate() {
+                    let f = scores[base + k];
+                    if !f.is_finite() {
+                        return Err(i);
+                    }
+                    if w > 0.0 {
+                        row_loss += quantile_loss_sample(y, f, alpha);
+                    }
+                }
+                if w > 0.0 {
+                    b_loss += w * row_loss;
+                    b_w += w;
+                }
+            }
+            Ok((b_loss, b_w, 0.0))
+        },
+        |bad_row| {
+            let y = targets.at_f64(bad_row);
+            if !y.is_finite() {
+                return ArborError::InvalidFloat {
+                    context: "targets",
+                    index: bad_row,
+                    value: y,
+                };
+            }
+            let base = bad_row * k_total;
+            for k in 0..k_total {
+                let f = scores[base + k];
+                if !f.is_finite() {
+                    return ArborError::InvalidFloat {
+                        context: "scores",
+                        index: base + k,
+                        value: f,
+                    };
+                }
+            }
+            let w = weights.map_or(1.0, |ws| ws.at_f64(bad_row));
+            ArborError::InvalidFloat {
+                context: "weights",
+                index: bad_row,
+                value: w,
+            }
+        },
+    )?;
+
+    if !sum_w.is_finite() || sum_w <= 0.0 {
+        return Err(ArborError::InvalidData {
+            context: "weights",
+            reason: format!("total sample weight must be finite and > 0.0, got {sum_w}"),
+        });
+    }
+    let loss = sum_loss / ((k_total as f64) * sum_w);
+    if !loss.is_finite() {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!("computed MultiQuantile loss is non-finite: {loss}"),
+        });
+    }
+    Ok(loss)
+}
+
+/// Computes deterministic two-pass centered initial scores `[mu_0, log_sigma_0]` for `NormalNLL`
+/// (`0`-ULP `1T == NT`, exact zero-variance & `1e-50..1e13` scale safe).
+pub fn normal_nll_init_scores_slice(
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    determinism: &DeterminismConfig,
+    pool: &ThreadPool,
+) -> Result<Vec<f64>> {
+    const CTX: &str = "normal_nll_init_scores";
+    determinism.validate()?;
+    let n_rows = validate_non_empty_targets(CTX, targets)?;
+    validate_optional_weights_len(weights, n_rows)?;
+
+    let block_size = determinism.deterministic_row_block_size;
+    let mu0 = weighted_mean_f64_deterministic(targets, weights, block_size, pool)?;
+
+    let (sum_w_sq, sum_w, _) = wave_reduce_3_with_min_rows(
+        n_rows,
+        block_size,
+        PARALLEL_ARITH_MIN_ROWS,
+        pool,
+        |start, end| {
+            let mut b_sq = 0.0_f64;
+            let mut b_w = 0.0_f64;
+            match weights {
+                Some(ws) => {
+                    for i in start..end {
+                        let w = ws.at_f64(i);
+                        if w > 0.0 {
+                            let d = targets.at_f64(i) - mu0;
+                            b_sq += w * (d * d);
+                            b_w += w;
+                        }
+                    }
+                }
+                None => {
+                    for i in start..end {
+                        let d = targets.at_f64(i) - mu0;
+                        b_sq += d * d;
+                    }
+                    b_w = (end - start) as f64;
+                }
+            }
+            Ok((b_sq, b_w, 0.0))
+        },
+        |bad_idx| ArborError::InvalidData {
+            context: CTX,
+            reason: format!("invalid target at index {bad_idx}"),
+        },
+    )?;
+
+    let min_var = (2.0 * NORMAL_NLL_LOG_SIGMA_MIN).exp();
+    let max_var = (2.0 * NORMAL_NLL_LOG_SIGMA_MAX).exp();
+
+    let log_sigma0 = if sum_w_sq.is_finite() && sum_w.is_finite() && sum_w > 0.0 {
+        let var = sum_w_sq / sum_w;
+        if var <= min_var {
+            NORMAL_NLL_LOG_SIGMA_MIN
+        } else if var >= max_var {
+            NORMAL_NLL_LOG_SIGMA_MAX
+        } else {
+            canonicalize_f64(
+                (0.5 * var.ln()).clamp(NORMAL_NLL_LOG_SIGMA_MIN, NORMAL_NLL_LOG_SIGMA_MAX),
+            )
+        }
+    } else {
+        // Overflow-safe rescaled variance fallback for extreme `|y - mu0| > 1e150`.
+        let mut max_dev = 0.0_f64;
+        let mut max_w = 0.0_f64;
+        for i in 0..n_rows {
+            let w = weights.map_or(1.0, |ws| ws.at_f64(i));
+            if w > 0.0 {
+                let d = (targets.at_f64(i) - mu0).abs();
+                if d > max_dev {
+                    max_dev = d;
+                }
+                if w > max_w {
+                    max_w = w;
+                }
+            }
+        }
+        let inv_d = power_of_two_inv_scale(max_dev);
+        let inv_w = if max_w > 0.0 { 1.0 / max_w } else { 1.0 };
+        let (sum_sq_s, sum_w_s, _) = wave_reduce_3_with_min_rows(
+            n_rows,
+            block_size,
+            PARALLEL_ARITH_MIN_ROWS,
+            pool,
+            |start, end| {
+                let mut b_sq = 0.0_f64;
+                let mut b_w = 0.0_f64;
+                for i in start..end {
+                    let w = weights.map_or(1.0, |ws| ws.at_f64(i));
+                    if w > 0.0 {
+                        let ds = (targets.at_f64(i) - mu0) * inv_d;
+                        let ws_i = w * inv_w;
+                        b_sq += ws_i * (ds * ds);
+                        b_w += ws_i;
+                    }
+                }
+                Ok((b_sq, b_w, 0.0))
+            },
+            |bad_idx| ArborError::InvalidData {
+                context: CTX,
+                reason: format!("invalid target at index {bad_idx}"),
+            },
+        )?;
+        let var_s = sum_sq_s / sum_w_s;
+        let log_s = if var_s <= 0.0 {
+            NORMAL_NLL_LOG_SIGMA_MIN
+        } else {
+            (0.5 * var_s.ln() - inv_d.ln())
+                .clamp(NORMAL_NLL_LOG_SIGMA_MIN, NORMAL_NLL_LOG_SIGMA_MAX)
+        };
+        canonicalize_f64(log_s)
+    };
+
+    Ok(vec![mu0, log_sigma0])
+}
+
+/// Computes `NormalNLL` `(grad, hess)` across BOTH outputs (`0 => mu`, `1 => log_sigma`) in
+/// class-major layout `out_gh[k * n_rows + row]` from row-major `scores[2 * row + k]` with zero
+/// heap allocations and `w_i == 0.0 => (0.0, 0.0)`.
+pub fn compute_normal_nll_gradients_slice<G: GradSample>(
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    out_gh: &mut [G],
+    pool: &ThreadPool,
+) -> Result<()> {
+    const CTX: &str = "compute_normal_nll_gradients";
+    let n_rows = validate_non_empty_targets(CTX, targets)?;
+    check_slice_shape(CTX, scores.len(), n_rows, 2)?;
+    check_slice_shape(CTX, out_gh.len(), n_rows, 2)?;
+    validate_optional_weights_len(weights, n_rows)?;
+
+    let (out_mu, out_ls) = out_gh.split_at_mut(n_rows);
+    let parts = if n_rows < PARALLEL_MIN_ROWS || pool.num_threads() <= 1 {
+        1
+    } else {
+        pool.num_threads()
+            .saturating_mul(2)
+            .min(n_rows / (PARALLEL_MIN_ROWS / 2).max(1))
+            .clamp(1, MAX_PARALLEL_SLOTS)
+    };
+
+    let eval_chunk =
+        |start: usize, dst_mu: &mut [G], dst_ls: &mut [G]| -> core::result::Result<f64, usize> {
+            let mut sum_w = 0.0_f64;
+            for local_i in 0..dst_mu.len() {
+                let row = start + local_i;
+                let mu = scores[2 * row];
+                let ls = scores[2 * row + 1];
+                let y = targets.at_f64(row);
+                if !mu.is_finite() || !ls.is_finite() || !y.is_finite() {
+                    return Err(row);
+                }
+                let w = match weights {
+                    Some(ws) => {
+                        let wv = ws.at_f64(row);
+                        if !wv.is_finite() || wv < 0.0 {
+                            return Err(row);
+                        }
+                        wv
+                    }
+                    None => 1.0,
+                };
+                if w == 0.0 {
+                    dst_mu[local_i] = G::default();
+                    dst_ls[local_i] = G::default();
+                } else {
+                    let ((g_mu, h_mu), (g_s, h_s)) = normal_nll_grad_hess_f64(y, mu, ls);
+                    let Some(gh_mu) = G::from_f64_checked(g_mu * w, h_mu * w) else {
+                        return Err(row);
+                    };
+                    let Some(gh_ls) = G::from_f64_checked(g_s * w, h_s * w) else {
+                        return Err(row);
+                    };
+                    dst_mu[local_i] = gh_mu;
+                    dst_ls[local_i] = gh_ls;
+                    sum_w += w;
+                }
+            }
+            Ok(sum_w)
+        };
+
+    let diagnose_err = |row: usize| -> ArborError {
+        let y = targets.at_f64(row);
+        if !y.is_finite() {
+            return ArborError::InvalidFloat {
+                context: "targets",
+                index: row,
+                value: y,
+            };
+        }
+        let mu = scores[2 * row];
+        if !mu.is_finite() {
+            return ArborError::InvalidFloat {
+                context: "scores",
+                index: 2 * row,
+                value: mu,
+            };
+        }
+        let ls = scores[2 * row + 1];
+        if !ls.is_finite() {
+            return ArborError::InvalidFloat {
+                context: "scores",
+                index: 2 * row + 1,
+                value: ls,
+            };
+        }
+        if let Some(ws) = weights {
+            let w = ws.at_f64(row);
+            if !w.is_finite() || w < 0.0 {
+                return ArborError::InvalidFloat {
+                    context: "weights",
+                    index: row,
+                    value: w,
+                };
+            }
+        }
+        ArborError::InvalidFloat {
+            context: CTX,
+            index: 2 * row,
+            value: mu,
+        }
+    };
+
+    if parts <= 1 {
+        let sum_w = eval_chunk(0, out_mu, out_ls).map_err(diagnose_err)?;
+        if weights.is_some() && (!sum_w.is_finite() || sum_w <= 0.0) {
+            return Err(ArborError::InvalidData {
+                context: "weights",
+                reason: format!("total sample weight must be finite and > 0.0, got {sum_w}"),
+            });
+        }
+        return Ok(());
+    }
+
+    type DualGradChunkSlot<'a, G> =
+        CacheLineAligned<Mutex<Option<(usize, &'a mut [G], &'a mut [G])>>>;
+    let slots: [DualGradChunkSlot<'_, G>; MAX_PARALLEL_SLOTS] =
+        [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_PARALLEL_SLOTS];
+    let weight_sums: [CacheLineAligned<Mutex<f64>>; MAX_PARALLEL_SLOTS] =
+        [const { CacheLineAligned::new(Mutex::new(0.0)) }; MAX_PARALLEL_SLOTS];
+    let base = n_rows / parts;
+    let rem = n_rows % parts;
+    let mut rest_mu = out_mu;
+    let mut rest_ls = out_ls;
+    let mut offset = 0usize;
+    for (t, slot) in slots.iter().take(parts).enumerate() {
+        let len = base + usize::from(t < rem);
+        let (head_mu, tail_mu) = rest_mu.split_at_mut(len);
+        let (head_ls, tail_ls) = rest_ls.split_at_mut(len);
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((offset, head_mu, head_ls));
+        offset += len;
+        rest_mu = tail_mu;
+        rest_ls = tail_ls;
+    }
+
+    let next_chunk = AtomicUsize::new(0);
+    let first_err = AtomicUsize::new(usize::MAX);
+    let eff_threads = pool.num_threads().min(parts);
+    pool.broadcast_up_to(eff_threads, |_tid, _| {
+        loop {
+            let cid = next_chunk.fetch_add(1, Ordering::Relaxed);
+            if cid >= parts {
+                return;
+            }
+            let Some((start, dst_mu, dst_ls)) =
+                slots[cid].lock().unwrap_or_else(|e| e.into_inner()).take()
+            else {
+                continue;
+            };
+            if start >= first_err.load(Ordering::Relaxed) {
+                return;
+            }
+            match eval_chunk(start, dst_mu, dst_ls) {
+                Ok(local_w) => {
+                    *weight_sums[cid].lock().unwrap_or_else(|e| e.into_inner()) = local_w;
+                }
+                Err(bad_row) => {
+                    first_err.fetch_min(bad_row, Ordering::Relaxed);
+                    return;
+                }
+            }
+        }
+    });
+
+    let err_row = first_err.load(Ordering::Relaxed);
+    if err_row != usize::MAX {
+        return Err(diagnose_err(err_row));
+    }
+    if weights.is_some() {
+        let mut sum_w = 0.0_f64;
+        for w_slot in weight_sums.iter().take(parts) {
+            sum_w += *w_slot.lock().unwrap_or_else(|e| e.into_inner());
+        }
+        if !sum_w.is_finite() || sum_w <= 0.0 {
+            return Err(ArborError::InvalidData {
+                context: "weights",
+                reason: format!("total sample weight must be finite and > 0.0, got {sum_w}"),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Computes `NormalNLL` `(grad, hess)` for a single output (`0 => mu`, `1 => log_sigma`) into
+/// `out_gh[0..n_rows]` from row-major `scores[2 * row + k]` with zero heap allocations.
+pub fn compute_normal_nll_gradients_for_output_slice<G: GradSample>(
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    output_idx: usize,
+    out_gh: &mut [G],
+    pool: &ThreadPool,
+) -> Result<()> {
+    const CTX: &str = "compute_normal_nll_gradients_for_output";
+    if output_idx >= 2 {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!("output_idx ({output_idx}) out of bounds for NormalNLL (2 outputs)"),
+        });
+    }
+    let n_rows = validate_non_empty_targets(CTX, targets)?;
+    check_slice_shape(CTX, scores.len(), n_rows, 2)?;
+    if out_gh.len() != n_rows {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: n_rows,
+            actual: out_gh.len(),
+        });
+    }
+    validate_optional_weights_len(weights, n_rows)?;
+
+    let parts = if n_rows < PARALLEL_MIN_ROWS || pool.num_threads() <= 1 {
+        1
+    } else {
+        pool.num_threads()
+            .saturating_mul(2)
+            .min(n_rows / (PARALLEL_MIN_ROWS / 2).max(1))
+            .clamp(1, MAX_PARALLEL_SLOTS)
+    };
+
+    let eval_chunk = |start: usize, dst: &mut [G]| -> core::result::Result<f64, usize> {
+        let mut sum_w = 0.0_f64;
+        for (local_i, slot) in dst.iter_mut().enumerate() {
+            let row = start + local_i;
+            let mu = scores[2 * row];
+            let ls = scores[2 * row + 1];
+            let y = targets.at_f64(row);
+            if !mu.is_finite() || !ls.is_finite() || !y.is_finite() {
+                return Err(row);
+            }
+            let w = match weights {
+                Some(ws) => {
+                    let wv = ws.at_f64(row);
+                    if !wv.is_finite() || wv < 0.0 {
+                        return Err(row);
+                    }
+                    wv
+                }
+                None => 1.0,
+            };
+            if w == 0.0 {
+                *slot = G::default();
+            } else {
+                let (gh_mu, gh_ls) = normal_nll_grad_hess_f64(y, mu, ls);
+                let (g_raw, h_raw) = if output_idx == 0 { gh_mu } else { gh_ls };
+                let Some(gh) = G::from_f64_checked(g_raw * w, h_raw * w) else {
+                    return Err(row);
+                };
+                *slot = gh;
+                sum_w += w;
+            }
+        }
+        Ok(sum_w)
+    };
+
+    let diagnose_err = |row: usize| -> ArborError {
+        let y = targets.at_f64(row);
+        if !y.is_finite() {
+            return ArborError::InvalidFloat {
+                context: "targets",
+                index: row,
+                value: y,
+            };
+        }
+        let mu = scores[2 * row];
+        if !mu.is_finite() {
+            return ArborError::InvalidFloat {
+                context: "scores",
+                index: 2 * row,
+                value: mu,
+            };
+        }
+        let ls = scores[2 * row + 1];
+        if !ls.is_finite() {
+            return ArborError::InvalidFloat {
+                context: "scores",
+                index: 2 * row + 1,
+                value: ls,
+            };
+        }
+        if let Some(ws) = weights {
+            let w = ws.at_f64(row);
+            if !w.is_finite() || w < 0.0 {
+                return ArborError::InvalidFloat {
+                    context: "weights",
+                    index: row,
+                    value: w,
+                };
+            }
+        }
+        ArborError::InvalidFloat {
+            context: CTX,
+            index: 2 * row + output_idx,
+            value: scores[2 * row + output_idx],
+        }
+    };
+
+    if parts <= 1 {
+        let sum_w = eval_chunk(0, out_gh).map_err(diagnose_err)?;
+        if weights.is_some() && (!sum_w.is_finite() || sum_w <= 0.0) {
+            return Err(ArborError::InvalidData {
+                context: "weights",
+                reason: format!("total sample weight must be finite and > 0.0, got {sum_w}"),
+            });
+        }
+        return Ok(());
+    }
+
+    let slots: [GradChunkSlot<'_, G>; MAX_PARALLEL_SLOTS] =
+        [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_PARALLEL_SLOTS];
+    let weight_sums: [CacheLineAligned<Mutex<f64>>; MAX_PARALLEL_SLOTS] =
+        [const { CacheLineAligned::new(Mutex::new(0.0)) }; MAX_PARALLEL_SLOTS];
+    let base = n_rows / parts;
+    let rem = n_rows % parts;
+    let mut rest = out_gh;
+    let mut offset = 0usize;
+    for (t, slot) in slots.iter().take(parts).enumerate() {
+        let len = base + usize::from(t < rem);
+        let (head, tail) = rest.split_at_mut(len);
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((offset, head));
+        offset += len;
+        rest = tail;
+    }
+
+    let next_chunk = AtomicUsize::new(0);
+    let first_err = AtomicUsize::new(usize::MAX);
+    let eff_threads = pool.num_threads().min(parts);
+    pool.broadcast_up_to(eff_threads, |_tid, _| {
+        loop {
+            let cid = next_chunk.fetch_add(1, Ordering::Relaxed);
+            if cid >= parts {
+                return;
+            }
+            let Some((start, dst_chunk)) =
+                slots[cid].lock().unwrap_or_else(|e| e.into_inner()).take()
+            else {
+                continue;
+            };
+            if start >= first_err.load(Ordering::Relaxed) {
+                return;
+            }
+            match eval_chunk(start, dst_chunk) {
+                Ok(local_w) => {
+                    *weight_sums[cid].lock().unwrap_or_else(|e| e.into_inner()) = local_w;
+                }
+                Err(bad_row) => {
+                    first_err.fetch_min(bad_row, Ordering::Relaxed);
+                    return;
+                }
+            }
+        }
+    });
+
+    let err_row = first_err.load(Ordering::Relaxed);
+    if err_row != usize::MAX {
+        return Err(diagnose_err(err_row));
+    }
+    if weights.is_some() {
+        let mut sum_w = 0.0_f64;
+        for w_slot in weight_sums.iter().take(parts) {
+            sum_w += *w_slot.lock().unwrap_or_else(|e| e.into_inner());
+        }
+        if !sum_w.is_finite() || sum_w <= 0.0 {
+            return Err(ArborError::InvalidData {
+                context: "weights",
+                reason: format!("total sample weight must be finite and > 0.0, got {sum_w}"),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Evaluates deterministic weighted mean Gaussian negative log-likelihood
+/// `sum_i w_i * (0.5*ln(2*pi) + s_c + 0.5 * ((mu_i - y_i) * exp(-s_c))^2) / sum_i w_i`
+/// (`1T == NT` `0`-ULP bit-identical).
+pub fn eval_normal_nll_loss_slice(
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    determinism: &DeterminismConfig,
+    pool: &ThreadPool,
+) -> Result<f64> {
+    const CTX: &str = "eval_normal_nll_loss";
+    determinism.validate()?;
+    let n_rows = validate_non_empty_targets(CTX, targets)?;
+    check_slice_shape(CTX, scores.len(), n_rows, 2)?;
+    validate_optional_weights_len(weights, n_rows)?;
+
+    let (sum_loss, sum_w, _) = wave_reduce_3(
+        n_rows,
+        determinism.deterministic_row_block_size,
+        pool,
+        |start, end| {
+            let mut b_loss = 0.0_f64;
+            let mut b_w = 0.0_f64;
+            for i in start..end {
+                let y = targets.at_f64(i);
+                let mu = scores[2 * i];
+                let ls = scores[2 * i + 1];
+                if !y.is_finite() || !mu.is_finite() || !ls.is_finite() {
+                    return Err(i);
+                }
+                let w = match weights {
+                    Some(ws) => {
+                        let wv = ws.at_f64(i);
+                        if !wv.is_finite() || wv < 0.0 {
+                            return Err(i);
+                        }
+                        wv
+                    }
+                    None => 1.0,
+                };
+                if w > 0.0 {
+                    b_loss += w * normal_nll_loss_sample(y, mu, ls);
+                    b_w += w;
+                }
+            }
+            Ok((b_loss, b_w, 0.0))
+        },
+        |bad_row| {
+            let y = targets.at_f64(bad_row);
+            if !y.is_finite() {
+                return ArborError::InvalidFloat {
+                    context: "targets",
+                    index: bad_row,
+                    value: y,
+                };
+            }
+            let mu = scores[2 * bad_row];
+            if !mu.is_finite() {
+                return ArborError::InvalidFloat {
+                    context: "scores",
+                    index: 2 * bad_row,
+                    value: mu,
+                };
+            }
+            let ls = scores[2 * bad_row + 1];
+            if !ls.is_finite() {
+                return ArborError::InvalidFloat {
+                    context: "scores",
+                    index: 2 * bad_row + 1,
+                    value: ls,
+                };
+            }
+            let w = weights.map_or(1.0, |ws| ws.at_f64(bad_row));
+            ArborError::InvalidFloat {
+                context: "weights",
+                index: bad_row,
+                value: w,
+            }
+        },
+    )?;
+
+    if !sum_w.is_finite() || sum_w <= 0.0 {
+        return Err(ArborError::InvalidData {
+            context: "weights",
+            reason: format!("total sample weight must be finite and > 0.0, got {sum_w}"),
+        });
+    }
+    let loss = sum_loss / sum_w;
+    if !loss.is_finite() {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!("computed NormalNLL loss is non-finite: {loss}"),
+        });
+    }
+    Ok(loss)
 }
 
 #[cfg(test)]

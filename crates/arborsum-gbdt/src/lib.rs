@@ -123,12 +123,14 @@ pub mod io;
 pub mod metrics;
 pub mod model;
 pub mod objective;
+pub mod oblivious;
 pub mod split;
 
 pub use arborsum_core::{
     ArborError, BoostingConfig, BoostingType, DartConfig, FeatureKind, FlatTree, FloatSlice,
-    GossConfig, GradHess, GradHessF64, GradHessPrecision, ObjectiveSpec, PostTransform, Result,
-    TargetSlice, TreeEnsemble, TreeGrowthConfig, TreeGrowthPolicy, WeightSlice,
+    GossConfig, GradHess, GradHessF64, GradHessPrecision, MultiOutputStrategy, ObjectiveSpec,
+    ObliviousLeafStat, ObliviousSplit, ObliviousTree, PostTransform, Result, TargetSlice,
+    TreeEnsemble, TreeGrowthConfig, TreeGrowthPolicy, WeightSlice,
 };
 pub use builder::{
     CompiledTreeBuffer, GbdtWorkspace, TrainingMemoryEstimate, estimate_quantized_training_memory,
@@ -136,23 +138,28 @@ pub use builder::{
 };
 pub use io::{GBDT_MODEL_JSON_FORMAT, GBDT_MODEL_JSON_VERSION, GBDT_SECTION_VERSION};
 pub use metrics::{
-    BinaryAuc, BinaryLogLoss, BuiltinMetric, EarlyStopAction, EarlyStoppingTracker, EvalTargets,
-    HuberLoss, Mae, Mape, Metric, MulticlassError, MulticlassLogLoss, MulticlassOvaLogLoss,
-    NdcgAtK, PoissonDeviance, QuantileLoss, Rmse, TrainingMetric, TweedieDeviance,
+    BinaryAuc, BinaryLogLoss, BuiltinMetric, EarlyStopAction, EarlyStoppingTracker, EvalScratch,
+    EvalTargets, GammaDeviance, HuberLoss, Mae, Mape, Metric, MultiPinball, MultiRmse,
+    MulticlassError, MulticlassLogLoss, MulticlassOvaLogLoss, NdcgAtK, NormalNll, PoissonDeviance,
+    QuantileLoss, Rmse, TrainingMetric, TweedieDeviance,
 };
 pub use model::{EvalFeatures, EvalSet, FitOptions, GbdtBooster, GbdtModel};
 pub use objective::{
-    BinaryLogLossObjective, HuberObjective, L1Objective, L2Objective, LambdaRankObjective,
-    LeafRenewalContext, MapeObjective, MulticlassOvaObjective, MulticlassSoftmaxObjective,
-    Objective, PoissonObjective, QuantileObjective, TrainingTargets, TweedieObjective,
-    XeNdcgObjective, objective_from_spec, validate_supported_objective,
+    BinaryLogLossObjective, GammaObjective, HuberObjective, L1Objective, L2Objective,
+    LambdaRankObjective, LeafRenewalContext, MapeObjective, MultiQuantileObjective,
+    MultiRmseObjective, MulticlassOvaObjective, MulticlassSoftmaxObjective, NormalNllObjective,
+    Objective, ObjectiveScratch, PoissonObjective, QuantileObjective, TrainingTargets,
+    TweedieObjective, XeNdcgObjective, objective_from_spec, validate_supported_objective,
 };
+pub use oblivious::CompiledObliviousTreeBuffer;
 pub use split::{
     CandidateSplit, CatBinEntry, CategoricalSplitParams, DEFAULT_MAX_CAT_THRESHOLD,
-    InteractionTracker, MAX_RAW_CAT_BITSET_ID, MonotoneBounds, SplitWorkspace, compute_leaf_weight,
-    compute_leaf_weight_with_bounds, compute_node_score_at_weight, encode_raw_categorical_bitset,
+    InteractionTracker, MAX_RAW_CAT_BITSET_ID, MonotoneBounds, SplitWorkspace,
+    VectorCandidateSplit, compute_leaf_weight, compute_leaf_weight_with_bounds,
+    compute_node_score_at_weight, encode_raw_categorical_bitset,
     evaluate_categorical_feature_split, evaluate_numerical_feature_split,
-    evaluate_numerical_feature_split_with_bounds, fill_quantized_categorical_bitset,
+    evaluate_numerical_feature_split_with_bounds, evaluate_vector_categorical_feature_split,
+    evaluate_vector_numerical_feature_split, fill_quantized_categorical_bitset,
     fill_quantized_categorical_bitset_with_missing, leaf_gain, leaf_gain_given_weight,
     leaf_gain_unconstrained, leaf_gain_with_bounds, propagate_monotone_bounds, soft_threshold_l1,
     validate_monotone_constraints,
