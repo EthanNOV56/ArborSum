@@ -905,7 +905,11 @@ struct ExtCovtypeResp {
 #[derive(Deserialize)]
 struct ExtCovModelItem {
     engine: String,
+    #[serde(default)]
+    train_1t_ms: Option<f64>,
     train_nt_ms: f64,
+    #[serde(default)]
+    predict_1t_ms: Option<f64>,
     predict_nt_ms: f64,
     raw_pred_path: String,
     note: String,
@@ -1111,6 +1115,12 @@ fn run_arbor_scale_case(
 
 #[allow(clippy::too_many_arguments)]
 fn evaluate_inference_suite(
+    x_train: &[f32],
+    y_train: &[f32],
+    n_train: usize,
+    n_trees: u32,
+    max_depth: u32,
+    seed: u64,
     x_large: &[f32],
     n_large: usize,
     n_cols: usize,
@@ -1313,6 +1323,92 @@ fn evaluate_inference_suite(
                 max_abs_diff: r.max_abs_diff,
                 parity_pass: p_pass,
                 note: r.note.clone(),
+            });
+        }
+
+        // For the LightGBM source block (which includes CatBoost depth-6 oblivious), also
+        // benchmark ArborSum's matched Oblivious depth-6 ensemble across all 4 inference regimes.
+        if src == "lightgbm" {
+            let rm_tr = RowMajorView::try_new(x_train, n_train, n_cols)?;
+            let ob_cfg = BoostingConfig::l2()
+                .with_n_estimators(n_trees)
+                .with_learning_rate(0.1)
+                .with_oblivious(max_depth as usize)
+                .with_max_bin(254)
+                .with_reg_lambda(1.0)
+                .with_min_child_samples(20)
+                .with_seed(seed)
+                .with_deterministic(true)
+                .with_threads(pool_nt.num_threads());
+            let ob_model = GbdtBooster::new(ob_cfg)?.fit_row_major_f32(rm_tr, y_train)?;
+            let ob_ens = ob_model.ensemble();
+
+            let (p50, p95, p99, mean) = time_online_us(online_warmup, n_online_queries, |i| {
+                let off = (i % pool_size) * n_cols;
+                let v = ob_ens.predict_row_f32(&x_large[off..off + n_cols])?;
+                black_box(v);
+                Ok(())
+            })?;
+            online_all.push(InferOnlineEntry {
+                source: src.to_string(),
+                engine: "arborsum-oblivious-d6".to_string(),
+                n_queries: n_online_queries,
+                p50_us: p50,
+                p95_us: p95,
+                p99_us: p99,
+                mean_us: mean,
+                note: "matched depth-6 oblivious (own trees)".to_string(),
+            });
+
+            for &b in micro_batches {
+                let rv = RowMajorView::try_new(&x_large[..b * n_cols], b, n_cols)?;
+                let blk = RowBlockView::from(rv);
+                let mut out_b = vec![0.0_f64; b];
+                let med_ms = time_median_ms(micro_warmups, micro_repeats, || {
+                    ob_ens.predict_block_seq_into(blk, false, &mut out_b)?;
+                    black_box(&out_b);
+                    Ok(())
+                })?;
+                let med_us = med_ms * 1_000.0;
+                let mrows = if med_ms > 0.0 {
+                    ((b as f64) / (med_ms * 1e-3)) / 1e6
+                } else {
+                    0.0
+                };
+                micro_all.push(InferMicroEntry {
+                    source: src.to_string(),
+                    engine: "arborsum-oblivious-d6".to_string(),
+                    batch_size: b,
+                    latency_us: med_us,
+                    mrows_per_s: mrows,
+                    note: "matched depth-6 oblivious (own trees)".to_string(),
+                });
+            }
+
+            let mut ob_1t = vec![0.0_f64; n_large];
+            let mut ob_nt = vec![0.0_f64; n_large];
+            let ob_t1_ms = time_median_ms(warmups, repeats, || {
+                ob_ens.predict_row_major_f32_seq_into(rm_large, false, &mut ob_1t)?;
+                black_box(&ob_1t);
+                Ok(())
+            })?;
+            let ob_tnt_ms = time_median_ms(warmups, repeats, || {
+                ob_ens.predict_row_major_f32_into(rm_large, false, &mut ob_nt, pool_nt)?;
+                black_box(&ob_nt);
+                Ok(())
+            })?;
+            let ob_diff = max_abs_diff_f64(&ob_1t, &ob_nt);
+            large_all.push(InferLargeEntry {
+                source: src.to_string(),
+                engine: "arborsum-oblivious-d6".to_string(),
+                n_rows: n_large,
+                time_1t_ms: ob_t1_ms,
+                mrows_1t: ((n_large as f64) / (ob_t1_ms * 1e-3)) / 1e6,
+                time_nt_ms: ob_tnt_ms,
+                mrows_nt: ((n_large as f64) / (ob_tnt_ms * 1e-3)) / 1e6,
+                max_abs_diff: ob_diff,
+                parity_pass: None,
+                note: format!("matched depth-6 oblivious (1T==NT diff={ob_diff:.0e})"),
             });
         }
     }
@@ -1656,7 +1752,7 @@ fn evaluate_real_suite(
         }
     }
 
-    // --- 2b. Covertype (581,012 x 54, 7-class, NT) ---
+    // --- 2b. Covertype (581,012 x 54, 7-class, LeafWise NT + Oblivious VectorLeaf 1T/NT vs CatBoost) ---
     if let Some(cov) = &rival.covtype {
         let x_tr = read_f32_bin(&cov.x_train_f32, cov.n_train * cov.n_cols)?;
         let y_tr = read_f32_bin(&cov.y_train_f32, cov.n_train)?;
@@ -1667,6 +1763,7 @@ fn evaluate_real_suite(
         let targets = EvalTargets::new(&y_te);
         let mc_loss = MulticlassLogLoss::new(cov.num_classes)?;
 
+        // 1. ArborSum LeafWise SeparateTrees (NT)
         for (eng_label, det_flag) in [("arborsum-det", true), ("arborsum-nondet", false)] {
             let cfg = BoostingConfig::multiclass(cov.num_classes as u32)
                 .with_n_estimators(cov.rounds)
@@ -1692,6 +1789,7 @@ fn evaluate_real_suite(
                 black_box(&raw);
                 Ok(())
             })?;
+            let mrows_nt = ((cov.n_test as f64) / (pred_nt_ms * 1e-3)) / 1e6;
             let ll = mc_loss.evaluate(&raw, &targets, pool_1t)?;
             let acc = multiclass_accuracy_from_logits(&y_te, &raw, cov.num_classes)?;
             models_out.push(RealModelEntry {
@@ -1706,7 +1804,75 @@ fn evaluate_real_suite(
                 train_nt_ms,
                 predict_1t_ms: None,
                 predict_nt_ms: pred_nt_ms,
-                note: format!("rounds={}, det={det_flag}", cov.rounds),
+                note: format!(
+                    "rounds={}, det={det_flag}, NT={mrows_nt:.2} Mrows/s",
+                    cov.rounds
+                ),
+            });
+        }
+
+        // 2. ArborSum Oblivious depth-6 + VectorLeaf (1T & NT, matched hyperparams with CatBoost)
+        for (eng_label, det_flag) in [
+            ("arborsum-oblivious-vl-det", true),
+            ("arborsum-oblivious-vl-nondet", false),
+        ] {
+            let base_cfg = BoostingConfig::multiclass(cov.num_classes as u32)
+                .with_n_estimators(cov.rounds)
+                .with_learning_rate(0.1)
+                .with_oblivious(6)
+                .with_multi_output_strategy(MultiOutputStrategy::VectorLeaf)
+                .with_max_bin(254)
+                .with_reg_lambda(1.0)
+                .with_min_child_samples(20)
+                .with_min_child_weight(1.0)
+                .with_seed(seed)
+                .with_deterministic(det_flag);
+
+            let b1 = GbdtBooster::new(base_cfg.clone().with_threads(1))?;
+            let t1_0 = Instant::now();
+            let m1 = b1.fit_row_major_f32(rm_tr, &y_tr)?;
+            black_box(m1.num_trees());
+            let train_1t_ms = t1_0.elapsed().as_secs_f64() * 1_000.0;
+
+            let bnt = GbdtBooster::new(base_cfg.with_threads(n_threads))?;
+            let tnt_0 = Instant::now();
+            let model = bnt.fit_row_major_f32(rm_tr, &y_tr)?;
+            let train_nt_ms = tnt_0.elapsed().as_secs_f64() * 1_000.0;
+
+            let mut raw = vec![0.0_f64; cov.n_test * cov.num_classes];
+            let pred_1t_ms = time_median_ms(1, repeats.max(1), || {
+                model
+                    .ensemble()
+                    .predict_row_major_f32_seq_into(rm_te, true, &mut raw)?;
+                black_box(&raw);
+                Ok(())
+            })?;
+            let pred_nt_ms = time_median_ms(1, repeats.max(1), || {
+                model
+                    .ensemble()
+                    .predict_row_major_f32_into(rm_te, true, &mut raw, pool_nt)?;
+                black_box(&raw);
+                Ok(())
+            })?;
+            let mrows_1t = ((cov.n_test as f64) / (pred_1t_ms * 1e-3)) / 1e6;
+            let mrows_nt = ((cov.n_test as f64) / (pred_nt_ms * 1e-3)) / 1e6;
+            let ll = mc_loss.evaluate(&raw, &targets, pool_1t)?;
+            let acc = multiclass_accuracy_from_logits(&y_te, &raw, cov.num_classes)?;
+            models_out.push(RealModelEntry {
+                dataset: "covtype".to_string(),
+                task: "covtype-multiclass".to_string(),
+                engine: eng_label.to_string(),
+                metric_name: "multiclass_logloss".to_string(),
+                metric_value: ll,
+                secondary_metric_name: Some("top1_acc".to_string()),
+                secondary_metric_value: Some(acc),
+                train_1t_ms: Some(train_1t_ms),
+                train_nt_ms,
+                predict_1t_ms: Some(pred_1t_ms),
+                predict_nt_ms: pred_nt_ms,
+                note: format!(
+                    "oblivious d=6 VectorLeaf, det={det_flag}, 1T={mrows_1t:.2} / NT={mrows_nt:.2} Mrows/s"
+                ),
             });
         }
 
@@ -1714,6 +1880,14 @@ fn evaluate_real_suite(
             let raw = read_f64_bin(&item.raw_pred_path, cov.n_test * cov.num_classes)?;
             let ll = mc_loss.evaluate(&raw, &targets, pool_1t)?;
             let acc = multiclass_accuracy_from_logits(&y_te, &raw, cov.num_classes)?;
+            let mrows_nt = ((cov.n_test as f64) / (item.predict_nt_ms * 1e-3)) / 1e6;
+            let note = match item.predict_1t_ms {
+                Some(p1) if p1 > 0.0 => {
+                    let mrows_1t = ((cov.n_test as f64) / (p1 * 1e-3)) / 1e6;
+                    format!("{}, 1T={mrows_1t:.2} / NT={mrows_nt:.2} Mrows/s", item.note)
+                }
+                _ => format!("{}, NT={mrows_nt:.2} Mrows/s", item.note),
+            };
             models_out.push(RealModelEntry {
                 dataset: "covtype".to_string(),
                 task: "covtype-multiclass".to_string(),
@@ -1722,11 +1896,11 @@ fn evaluate_real_suite(
                 metric_value: ll,
                 secondary_metric_name: Some("top1_acc".to_string()),
                 secondary_metric_value: Some(acc),
-                train_1t_ms: None,
+                train_1t_ms: item.train_1t_ms,
                 train_nt_ms: item.train_nt_ms,
-                predict_1t_ms: None,
+                predict_1t_ms: item.predict_1t_ms,
                 predict_nt_ms: item.predict_nt_ms,
-                note: item.note.clone(),
+                note,
             });
         }
     }
@@ -1977,7 +2151,7 @@ pub fn run_rivals_ext_bench_with_env(
     };
 
     // Suite 1 data materialization.
-    let infer_x_large = if cfg.suite.includes_inference() {
+    let infer_data = if cfg.suite.includes_inference() {
         let (x_tr, y_tr, _) = generate_regression_and_binary(inf_tr, inf_p, cfg.seed ^ 0x1AFE_0001);
         let (x_lg, _, _) = generate_regression_and_binary(inf_large, inf_p, cfg.seed ^ 0x1AFE_0002);
         let req = ExtInferReq {
@@ -1993,7 +2167,7 @@ pub fn run_rivals_ext_bench_with_env(
             y_train_f32: write_f32_bin(&work_dir.path.join("infer_y_tr.bin"), &y_tr)?,
             x_large_f32: write_f32_bin(&work_dir.path.join("infer_x_lg.bin"), &x_lg)?,
         };
-        Some((x_lg, req))
+        Some((x_tr, y_tr, x_lg, req))
     } else {
         None
     };
@@ -2096,7 +2270,7 @@ pub fn run_rivals_ext_bench_with_env(
         warmups,
         repeats,
         seed: cfg.seed,
-        inference: infer_x_large.as_ref().map(|(_, r)| ExtInferReq {
+        inference: infer_data.as_ref().map(|(_, _, _, r)| ExtInferReq {
             n_train: r.n_train,
             n_large: r.n_large,
             n_cols: r.n_cols,
@@ -2156,10 +2330,16 @@ pub fn run_rivals_ext_bench_with_env(
 
     let mut diagnostics = Vec::new();
 
-    let (infer_online, infer_micro, infer_large) = match (&infer_x_large, &resp.inference) {
-        (Some((x_lg, _)), Some(r)) => {
+    let (infer_online, infer_micro, infer_large) = match (&infer_data, &resp.inference) {
+        (Some((x_tr, y_tr, x_lg, _)), Some(r)) => {
             diagnostics.extend(r.unavailable.iter().cloned());
             evaluate_inference_suite(
+                x_tr,
+                y_tr,
+                inf_tr,
+                inf_trees,
+                6,
+                cfg.seed,
                 x_lg,
                 inf_large,
                 inf_p,

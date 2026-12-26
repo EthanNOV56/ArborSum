@@ -2152,3 +2152,438 @@ fn facade_forest_honest_exact_custom_entropy_ln_and_impurities_smoke() {
     assert!(mem_opt.is_some());
     assert_eq!(imps.len(), 3);
 }
+
+// v0.3 facade smoke tests using strictly `arborsum::*` and `arborsum::prelude::*`.
+struct FacadeHistMseRule;
+
+impl arborsum::prelude::HistogramSplitRule<()> for FacadeHistMseRule {
+    type Scratch = ();
+    type Error = std::convert::Infallible;
+
+    fn make_scratch(&self, _max_bins: usize) -> std::result::Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn score_histogram(
+        &self,
+        node: &arborsum::prelude::HistogramNodeContext<'_>,
+        feature: &arborsum::prelude::FeatureHistogramView<'_>,
+        _ctx: &(),
+        _cat_bitset_out: &mut [u64],
+        _scratch: &mut Self::Scratch,
+    ) -> std::result::Result<Option<arborsum::prelude::HistogramSplitChoice>, Self::Error> {
+        let k_fin = feature.meta.num_non_missing_bins() as usize;
+        if k_fin < 2 {
+            return Ok(None);
+        }
+        let mut best: Option<arborsum::prelude::HistogramSplitChoice> = None;
+        let mut gl = 0.0_f64;
+        let mut hl = 0.0_f64;
+        let mut nl = 0u32;
+        let total_n = node.structure_rows.len() as u32;
+        for b in 0..(k_fin - 1) {
+            gl += feature.bins[b].sum_grad;
+            hl += feature.bins[b].sum_hess;
+            nl += feature.counts[b];
+            let nr = total_n.saturating_sub(nl);
+            if nl < node.min_samples_leaf || nr < node.min_samples_leaf {
+                continue;
+            }
+            let gr = node.sum_grad - gl;
+            let hr = node.sum_hess - hl;
+            if hl <= 0.0 || hr <= 0.0 {
+                continue;
+            }
+            let mu_l = gl / hl;
+            let mu_r = gr / hr;
+            let diff = mu_l - mu_r;
+            let score = (hl * hr) / (node.sum_hess * node.root_weight) * diff * diff;
+            if score >= node.min_split_score && best.is_none_or(|prev| score > prev.score) {
+                best = Some(arborsum::prelude::HistogramSplitChoice {
+                    kind: arborsum::prelude::HistogramSplitKind::Numerical {
+                        threshold_bin: b as u16,
+                    },
+                    default_left: None,
+                    score,
+                });
+            }
+        }
+        Ok(best)
+    }
+}
+
+#[test]
+fn v03_facade_oblivious_vector_leaf_objectives_continuation_and_forest_substrate() {
+    use arborsum::prelude::*;
+
+    assert_eq!(MAX_OBLIVIOUS_DEPTH, 16);
+
+    // Deterministic synthetic data (160 rows x 4 features).
+    let n_rows = 160usize;
+    let n_train = 128usize;
+    let n_test = n_rows - n_train;
+    let n_cols = 4usize;
+    let mut x = vec![0.0_f32; n_rows * n_cols];
+    let mut y_reg = vec![0.0_f32; n_rows];
+    let mut y_pos = vec![0.0_f32; n_rows];
+    let mut y_mc = vec![0.0_f32; n_rows];
+    let mut y_multi = vec![0.0_f32; n_rows * 3];
+
+    for r in 0..n_rows {
+        let t = (r as f64) / (n_rows as f64) * 4.0 - 2.0;
+        let x0 = t as f32;
+        let x1 = (((r * 13) % 29) as f32 / 29.0) * 3.0 - 1.5;
+        let x2 = (((r * 7) % 19) as f32 / 19.0) * 2.0 - 1.0;
+        let x3 = (((r * 11) % 23) as f32 / 23.0) - 0.5;
+        x[r * n_cols] = x0;
+        x[r * n_cols + 1] = x1;
+        x[r * n_cols + 2] = x2;
+        x[r * n_cols + 3] = x3;
+
+        let s = 1.6 * f64::from(x0) - 1.1 * f64::from(x1) + 0.5 * f64::from(x2);
+        y_reg[r] = s as f32;
+        y_pos[r] = ((0.3 * s).clamp(-2.0, 2.0).exp() * 2.0 + 0.5) as f32;
+        y_mc[r] = if s < -0.9 {
+            0.0
+        } else if s < 0.0 {
+            1.0
+        } else if s < 0.9 {
+            2.0
+        } else {
+            3.0
+        };
+        y_multi[r * 3] = s as f32;
+        y_multi[r * 3 + 1] = (0.7 * s + 0.6 * f64::from(x2)) as f32;
+        y_multi[r * 3 + 2] = (-0.5 * s + 0.8 * f64::from(x3)) as f32;
+    }
+
+    let tr_view = RowMajorView::try_new(&x[..n_train * n_cols], n_train, n_cols).unwrap();
+    let te_view = RowMajorView::try_new(&x[n_train * n_cols..], n_test, n_cols).unwrap();
+    let pool_1t = ThreadPool::new(1).unwrap();
+    let pool_2t = ThreadPool::new(2).unwrap();
+
+    // 1. Oblivious + VectorLeaf Multiclass GBDT: fit, predict, TreeSHAP, .arbor v3 & JSON v3 round-trip.
+    let ob_cfg = BoostingConfig::multiclass(4)
+        .with_oblivious(4)
+        .with_multi_output_strategy(MultiOutputStrategy::VectorLeaf)
+        .with_n_estimators(12)
+        .with_learning_rate(0.15)
+        .with_min_child_samples(4)
+        .with_deterministic(true)
+        .with_threads(2)
+        .with_seed(301);
+    let ob_model = GbdtBooster::new(ob_cfg)
+        .unwrap()
+        .fit_row_major_f32(tr_view, &y_mc[..n_train])
+        .unwrap();
+    assert!(matches!(
+        ob_model.ensemble().tree_storage(),
+        EnsembleTrees::Oblivious(_)
+    ));
+    let ob_trees: &[ObliviousTree] = ob_model.ensemble().oblivious_trees().unwrap();
+    assert_eq!(ob_trees.len(), 12);
+    let _split_ref: &ObliviousSplit = &ob_trees[0].splits()[0];
+    let _stat_ref: &ObliviousLeafStat = &ob_trees[0].leaf_stats().unwrap()[0];
+
+    let ob_raw = ob_model.predict_raw_row_major_f32(te_view).unwrap();
+    assert_eq!(ob_raw.len(), n_test * 4);
+    let ob_arbor = ob_model.to_arbor_bytes();
+    let ob_dec = GbdtModel::from_arbor_bytes(&ob_arbor).unwrap();
+    assert_eq!(ob_dec, ob_model);
+    let ob_json = ob_model.to_json_string().unwrap();
+    let ob_json_dec = GbdtModel::from_json_str(&ob_json).unwrap();
+    assert_eq!(ob_json_dec, ob_model);
+
+    let ob_shap = TreeShapExplainer::new(
+        ob_model.ensemble(),
+        TreeShapConfig::new().with_algorithm(TreeShapAlgorithm::Linear),
+    )
+    .unwrap();
+    let shap_len = ShapOutputLayout {
+        n_rows: n_test,
+        n_features: n_cols,
+    }
+    .checked_multi_output_buffer_len(4)
+    .unwrap();
+    let mut phi_1t = vec![0.0_f64; shap_len];
+    let mut phi_2t = vec![0.0_f64; shap_len];
+    ob_shap
+        .explain_block_into(te_view.into(), &mut phi_1t, &pool_1t)
+        .unwrap();
+    ob_shap
+        .explain_block_into(te_view.into(), &mut phi_2t, &pool_2t)
+        .unwrap();
+    for (&a, &b) in phi_1t.iter().zip(&phi_2t) {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+    let stride = n_cols + 1;
+    for r in 0..n_test {
+        for k in 0..4 {
+            let base = (r * 4 + k) * stride;
+            let sum: f64 = phi_1t[base..base + stride].iter().sum();
+            assert!((sum - ob_raw[r * 4 + k]).abs() < 1e-10);
+        }
+    }
+
+    // 2. Gamma, MultiRMSE, MultiQuantile, NormalNLL via facade prelude.
+    let _scratch_obj = ObjectiveScratch::default();
+    let _scratch_eval = EvalScratch::default();
+    let _obj_gamma = GammaObjective;
+    let _obj_mrmse = MultiRmseObjective::try_new(3).unwrap();
+    let _obj_mq = MultiQuantileObjective::try_new(vec![0.1, 0.5, 0.9]).unwrap();
+    let _obj_nnll = NormalNllObjective;
+
+    let gamma_model = GbdtBooster::new(
+        BoostingConfig::gamma()
+            .with_n_estimators(10)
+            .with_learning_rate(0.1)
+            .with_min_child_samples(4)
+            .with_threads(2),
+    )
+    .unwrap()
+    .fit_row_major_f32(tr_view, &y_pos[..n_train])
+    .unwrap();
+    let gamma_raw = gamma_model.predict_raw_row_major_f32(te_view).unwrap();
+    let gamma_dev = GammaDeviance
+        .evaluate(
+            &gamma_raw,
+            &arborsum::EvalTargets::new(&y_pos[n_train..]),
+            &pool_1t,
+        )
+        .unwrap();
+    assert!(gamma_dev.is_finite() && gamma_dev >= 0.0);
+
+    let mrmse_model = GbdtBooster::new(
+        BoostingConfig::multi_rmse(3)
+            .with_multi_output_strategy(MultiOutputStrategy::VectorLeaf)
+            .with_n_estimators(10)
+            .with_learning_rate(0.1)
+            .with_min_child_samples(4)
+            .with_threads(2),
+    )
+    .unwrap()
+    .fit_row_major_f32(tr_view, &y_multi[..n_train * 3])
+    .unwrap();
+    let mrmse_raw = mrmse_model.predict_raw_row_major_f32(te_view).unwrap();
+    let mrmse_val = MultiRmse::new(3)
+        .unwrap()
+        .evaluate(
+            &mrmse_raw,
+            &arborsum::EvalTargets::new(&y_multi[n_train * 3..]),
+            &pool_1t,
+        )
+        .unwrap();
+    assert!(mrmse_val.is_finite() && mrmse_val >= 0.0);
+
+    let mq_model = GbdtBooster::new(
+        BoostingConfig::multi_quantile(vec![0.1, 0.5, 0.9])
+            .with_multi_output_strategy(MultiOutputStrategy::VectorLeaf)
+            .with_n_estimators(10)
+            .with_learning_rate(0.1)
+            .with_min_child_samples(4)
+            .with_threads(2),
+    )
+    .unwrap()
+    .fit_row_major_f32(tr_view, &y_reg[..n_train])
+    .unwrap();
+    let mq_raw = mq_model.predict_raw_row_major_f32(te_view).unwrap();
+    let mq_loss = MultiPinball::new(vec![0.1, 0.5, 0.9])
+        .unwrap()
+        .evaluate(
+            &mq_raw,
+            &arborsum::EvalTargets::new(&y_reg[n_train..]),
+            &pool_1t,
+        )
+        .unwrap();
+    assert!(mq_loss.is_finite() && mq_loss >= 0.0);
+
+    let nnll_model = GbdtBooster::new(
+        BoostingConfig::normal_nll()
+            .with_multi_output_strategy(MultiOutputStrategy::VectorLeaf)
+            .with_n_estimators(10)
+            .with_learning_rate(0.1)
+            .with_min_child_samples(4)
+            .with_threads(2),
+    )
+    .unwrap()
+    .fit_row_major_f32(tr_view, &y_reg[..n_train])
+    .unwrap();
+    let nnll_raw = nnll_model.predict_raw_row_major_f32(te_view).unwrap();
+    let nnll_loss = NormalNll
+        .evaluate(
+            &nnll_raw,
+            &arborsum::EvalTargets::new(&y_reg[n_train..]),
+            &pool_1t,
+        )
+        .unwrap();
+    assert!(nnll_loss.is_finite());
+
+    // 3. fit_continue + with_train_rows + EvalFeatures::QuantizedSubset + predict_leaf_matrix + predict_block_with_range.
+    let full_view = RowMajorView::try_new(&x, n_rows, n_cols).unwrap();
+    let kinds = vec![FeatureKind::Numerical; n_cols];
+    let (qds, mappers) = arborsum::QuantizedDataset::from_block(
+        full_view.into(),
+        &kinds,
+        &BinningConfig::default(),
+        &DeterminismConfig::default(),
+        &pool_2t,
+    )
+    .unwrap();
+    let train_rows: Vec<u32> = (0..n_train as u32).collect();
+    let val_rows: Vec<u32> = (n_train as u32..n_rows as u32).collect();
+
+    let cont_cfg = BoostingConfig::l2()
+        .with_n_estimators(10)
+        .with_learning_rate(0.1)
+        .with_min_child_samples(4)
+        .with_deterministic(true)
+        .with_threads(2)
+        .with_seed(302);
+    let eval_sub = EvalSet::from_quantized_subset(&qds, &val_rows, &y_reg[n_train..]);
+    let full_10 = GbdtBooster::new(cont_cfg.clone())
+        .unwrap()
+        .fit_quantized_with_options(
+            &qds,
+            &mappers,
+            &y_reg[..n_train],
+            FitOptions::new()
+                .with_train_rows(&train_rows)
+                .with_eval_set(eval_sub),
+        )
+        .unwrap();
+    let first_5 = GbdtBooster::new(cont_cfg.clone().with_n_estimators(5))
+        .unwrap()
+        .fit_quantized_with_options(
+            &qds,
+            &mappers,
+            &y_reg[..n_train],
+            FitOptions::new().with_train_rows(&train_rows),
+        )
+        .unwrap();
+    let cont_10 = GbdtBooster::new(cont_cfg)
+        .unwrap()
+        .fit_continue_with_options(
+            &first_5,
+            &qds,
+            &mappers,
+            &y_reg[..n_train],
+            5,
+            FitOptions::new().with_train_rows(&train_rows),
+        )
+        .unwrap();
+    assert_eq!(full_10.ensemble(), cont_10.ensemble());
+
+    let mut leaf_mat = vec![0u32; n_test * 10];
+    cont_10
+        .predict_leaf_matrix_into(te_view.into(), &mut leaf_mat, &pool_2t)
+        .unwrap();
+    let mut range_out = vec![0.0_f64; n_test];
+    cont_10
+        .predict_block_with_range_into(te_view.into(), 0..5, false, &mut range_out, &pool_2t)
+        .unwrap();
+    let first_5_preds = first_5.predict_row_major_f32(te_view).unwrap();
+    for (&r, &p) in range_out.iter().zip(&first_5_preds) {
+        assert_eq!(r.to_bits(), p.to_bits());
+    }
+
+    // 4. Exact ExtraTrees (Regressor & Classifier).
+    let et_reg = ExtraTreesRegressor::new(
+        ExtraTreesConfig::default()
+            .with_n_trees(12)
+            .with_max_depth(5)
+            .with_split_strategy(SplitStrategy::Exact)
+            .with_threads(2)
+            .with_seed(303),
+    )
+    .unwrap()
+    .fit_row_major_f32(tr_view, &y_reg[..n_train])
+    .unwrap();
+    assert!(
+        et_reg
+            .predict_row_f32(&x[n_train * n_cols..(n_train + 1) * n_cols])
+            .unwrap()
+            .is_finite()
+    );
+
+    let et_clf = ExtraTreesClassifier::new(
+        ExtraTreesConfig::default()
+            .with_n_trees(12)
+            .with_max_depth(5)
+            .with_split_strategy(SplitStrategy::Exact)
+            .with_threads(2)
+            .with_seed(304),
+        ClassificationCriterion::Gini,
+    )
+    .unwrap()
+    .fit_row_major_f32(tr_view, &y_mc[..n_train])
+    .unwrap();
+    assert_eq!(et_clf.num_classes(), 4);
+
+    // 5. HistogramCustomForestBuilder with IdentityRelabeler.
+    let y_tr_f64: Vec<f64> = y_reg[..n_train].iter().map(|&v| f64::from(v)).collect();
+    let hcf: FittedHistogramCustomForest = HistogramCustomForestBuilder::new(8)
+        .with_max_depth(4)
+        .with_min_samples_leaf(4)
+        .with_leaf_membership(true)
+        .with_threads(2)
+        .with_seed(305)
+        .fit_block(
+            tr_view.into(),
+            &FacadeHistMseRule,
+            &IdentityRelabeler,
+            &(),
+            ForestFitOptions::new(),
+            Some(&y_tr_f64),
+        )
+        .unwrap();
+    assert_eq!(hcf.num_trees(), 8);
+    assert!(hcf.leaf_membership().is_some());
+
+    // 6. SamplingStrategy::Clustered + HonestConfig + paired_group_size + TreeGroupProvenance + weighted_quantiles_into.
+    let cluster_ids: Vec<u32> = (0..n_train).map(|i| (i / 4) as u32).collect();
+    let strategy = SamplingStrategy::Clustered { cluster_ids };
+    let clustered_rf = RandomForestRegressor::new(
+        RandomForestConfig::default()
+            .with_n_trees(12)
+            .with_max_depth(4)
+            .with_min_samples_leaf(2)
+            .with_bootstrap(false)
+            .with_max_samples(SubsampleSpec::Fraction(0.5))
+            .with_honesty(HonestConfig::new(0.5))
+            .with_paired_group_size(2)
+            .with_leaf_membership(true)
+            .with_threads(2)
+            .with_seed(306),
+    )
+    .unwrap()
+    .fit_block(
+        tr_view.into(),
+        &y_reg[..n_train],
+        ForestFitOptions::new().with_sampling_strategy(&strategy),
+    )
+    .unwrap();
+    let prov: &TreeGroupProvenance = clustered_rf.group_provenance().unwrap();
+    assert_eq!(prov.n_trees(), 12);
+    assert_eq!(prov.paired_group_size(), 2);
+    assert_eq!(prov.n_groups(), 6);
+
+    let kw = clustered_rf
+        .kernel_weights_block_with_pool(te_view.into(), &pool_2t)
+        .unwrap();
+    let alphas = [0.1_f64, 0.5, 0.9];
+    let mut q_seq = vec![0.0_f64; n_test * alphas.len()];
+    let mut q_par = vec![0.0_f64; n_test * alphas.len()];
+    let mut q_ws = WeightedQuantileWorkspace::try_new(kw.max_row_nnz().max(1), 1).unwrap();
+    kw.weighted_quantiles_seq_into_with_workspace(&y_tr_f64, &alphas, &mut q_seq, &mut q_ws)
+        .unwrap();
+    kw.weighted_quantiles_into(&y_tr_f64, &alphas, &mut q_par, &pool_2t)
+        .unwrap();
+    for (&a, &b) in q_seq.iter().zip(&q_par) {
+        assert_eq!(a.to_bits(), b.to_bits());
+        assert!(a.is_finite());
+    }
+    for r in 0..n_test {
+        assert!(q_par[r * 3] <= q_par[r * 3 + 1] + 1e-12);
+        assert!(q_par[r * 3 + 1] <= q_par[r * 3 + 2] + 1e-12);
+    }
+}

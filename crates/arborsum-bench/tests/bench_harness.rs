@@ -5623,7 +5623,7 @@ EOF
     assert_eq!(report.scale, "smoke");
     assert_eq!(report.effective_threads, 2);
     assert_eq!(report.python_discovery, RuntimeDiscoverySource::CliFlag);
-    assert_eq!(report.gbdt.len(), 13);
+    assert_eq!(report.gbdt.len(), 17);
     assert!(report.gbdt.iter().all(|e| e.engine == "arborsum"));
 
     let json = serde_json::to_string(&report).expect("serialize rivals json");
@@ -5642,4 +5642,8 @@ EOF
     assert!(md.contains("## Suite 1a: GBDT Training & Inference Parity"));
     assert!(md.contains("`xendcg`"));
     assert!(md.contains("`dart`"));
+    assert!(md.contains("`gamma`"));
+    assert!(md.contains("`multi-rmse`"));
+    assert!(md.contains("`multi-quantile`"));
+    assert!(md.contains("`normal-nll`"));
 }

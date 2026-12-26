@@ -7,25 +7,35 @@
 //!   inference, serialization, and TreeSHAP explainability.
 //! - [`core`]: L0 LinearSpan-backed numeric primitives (`FloatSlice`, `GradHess`, `GradHessF64`),
 //!   structured [`ArborError`] / [`Result`], strict non-clamping configs (`GradHessPrecision`,
-//!   `BoostingType`, `DartConfig`), SIMD histogram kernels, streaming quantization & EFB, flat
-//!   tree IR ([`FlatTree`], [`TreeEnsemble`]), leaf-ID routing, and tiled/sequential CPU inference.
-//! - [`io`]: Zero-dependency `.arbor` binary (v1 envelope / v2 GBDT section with v1 backward
+//!   `BoostingType`, `DartConfig`, `MultiOutputStrategy`, `TreeGrowthPolicy`), SIMD histogram
+//!   kernels, streaming quantization & EFB, flat & symmetric oblivious tree IR ([`FlatTree`],
+//!   [`ObliviousTree`], [`ObliviousSplit`], [`ObliviousLeafStat`], [`EnsembleTrees`],
+//!   [`TreeEnsemble`]), leaf-ID routing, and tiled/sequential CPU inference.
+//! - [`io`]: Zero-dependency `.arbor` binary (v3 envelope / v3 GBDT section with v1/v2 backward
 //!   compatibility), strict RFC-8259 JSON, and bidirectional LightGBM `.txt` / XGBoost `.json`
 //!   model codecs.
 //! - [`gbdt`]: L1 histogram Gradient Boosted Decision Trees ([`GbdtBooster`], [`GbdtModel`],
-//!   12 built-in objectives + custom [`Objective`], 13 built-in metrics + custom [`Metric`],
-//!   `Gbdt`/`Rf`/`Dart` boosting modes, `f32`/`f64` targets and gradient precision, Fisher
-//!   categoricals, GOSS, monotone & interaction constraints, `rtol` early stopping, pre-flight
-//!   memory estimation, and pool-free sequential prediction).
+//!   16 built-in objectives including `Gamma`, `MultiRMSE`, `MultiQuantile`, and `NormalNLL` +
+//!   custom [`Objective`] / [`ObjectiveScratch`] / [`LeafRenewalContext`], 17 built-in metrics +
+//!   custom [`Metric`] / [`EvalScratch`], `LeafWise`/`DepthWise`/`Oblivious` growth,
+//!   `SeparateTrees`/`VectorLeaf` multi-output layouts, `Gbdt`/`Rf`/`Dart` boosting modes,
+//!   incremental `fit_continue` & zero-copy `with_train_rows`, `f32`/`f64` targets and gradient
+//!   precision, Fisher categoricals, GOSS, monotone & interaction constraints, `rtol` early
+//!   stopping, pre-flight memory estimation, and pool-free sequential prediction).
 //! - [`forest`]: L1 decision trees and forest ensembles — standalone CART ([`CartRegressor`],
 //!   [`CartClassifier`]), bagged Random Forests ([`RandomForestRegressor`],
-//!   [`RandomForestClassifier`]), ExtraTrees ([`ExtraTreesRegressor`], [`ExtraTreesClassifier`]),
-//!   continuous [`IsolationForest`], honest subsampling & leaf pruning ([`HonestConfig`]),
-//!   leaf membership & sparse kernel weights ([`ForestLeafMembership`], [`SparseKernelWeights`]),
-//!   exact numerical splitting ([`SplitStrategy::Exact`]), and user-supplied custom exact split
-//!   rules ([`ExactSplitRule`], [`ExactCustomForestBuilder`]).
-//! - [`shap`]: L1 universal TreeSHAP explainability operating on any [`TreeEnsemble`] — exact
-//!   $O(T L \lceil D/2 \rceil)$ Gauss-Legendre Linear TreeSHAP, $O(T L D^2)$ division-free
+//!   [`RandomForestClassifier`]), ExtraTrees ([`ExtraTreesRegressor`], [`ExtraTreesClassifier`],
+//!   both `Histogram` and `Exact`), continuous [`IsolationForest`], honest subsampling & leaf
+//!   pruning ([`HonestConfig`]), clustered/stratified/paired half-sample sampling
+//!   ([`SamplingStrategy`], [`TreeGroupProvenance`]), leaf membership & sparse kernel weights /
+//!   weighted order-statistic quantiles ([`ForestLeafMembership`], [`SparseKernelWeights`],
+//!   [`WeightedQuantileWorkspace`]), exact numerical splitting ([`SplitStrategy::Exact`]), and
+//!   user-supplied custom exact & quantized histogram split rules ([`ExactSplitRule`],
+//!   [`ExactCustomForestBuilder`], [`HistogramSplitRule`], [`NodeRelabeler`],
+//!   [`HistogramCustomForestBuilder`]).
+//! - [`shap`]: L1 universal TreeSHAP explainability operating on any [`TreeEnsemble`] (both
+//!   greedy [`FlatTree`] and symmetric [`ObliviousTree`], scalar and multi-output vector-leaf) —
+//!   exact $O(T L \lceil D/2 \rceil)$ Gauss-Legendre Linear TreeSHAP, $O(T L D^2)$ division-free
 //!   Path-Dependent TreeSHAP, symmetric pairwise SHAP interactions, exact Interventional TreeSHAP,
 //!   and empirical background-cover calibration.
 //!
@@ -128,39 +138,45 @@
 pub use arborsum_core as core;
 pub use arborsum_core::io;
 pub use arborsum_forest as forest;
-pub use arborsum_forest::{exact, membership};
+pub use arborsum_forest::{exact, histogram_custom, membership, sampling};
 pub use arborsum_gbdt as gbdt;
 pub use arborsum_gbdt::metrics;
 pub use arborsum_shap as shap;
 
 pub use arborsum_core::{
     ArborError, BinMapper, BinMappers, BinningConfig, BoostingConfig, BoostingType, ColMajorView,
-    CsrView, DartConfig, DeterminismConfig, FeatureKind, FlatTree, FloatSlice, FloatSliceIter,
-    GossConfig, GradHess, GradHessF64, GradHessPrecision, ObjectiveSpec, ParallelMode,
-    ParallelismConfig, PostTransform, QuantizedDataset, RegularizationConfig, Result, RowBlockView,
-    RowMajorView, TargetSlice, ThreadPool, TreeEnsemble, TreeGrowthConfig, TreeGrowthPolicy,
-    WeightSlice,
+    CsrView, DartConfig, DeterminismConfig, EnsembleTrees, FeatureKind, FlatTree, FloatSlice,
+    FloatSliceIter, GossConfig, GradHess, GradHessF64, GradHessPrecision, MAX_OBLIVIOUS_DEPTH,
+    MultiOutputStrategy, ObjectiveSpec, ObliviousLeafStat, ObliviousSplit, ObliviousTree,
+    ParallelMode, ParallelismConfig, PostTransform, QuantizedDataset, RegularizationConfig, Result,
+    RowBlockView, RowMajorView, TargetSlice, ThreadPool, TreeEnsemble, TreeGrowthConfig,
+    TreeGrowthPolicy, WeightSlice,
 };
 pub use arborsum_forest::{
     CartClassifier, CartConfig, CartRegressor, ClassificationCriterion, CustomFitError,
     ExactCustomForestBuilder, ExactCustomForestWorkspace, ExactForestWorkspace, ExactSplitRule,
-    ExtraTreesClassifier, ExtraTreesConfig, ExtraTreesRegressor, FittedCartClassifier,
-    FittedCartRegressor, FittedExactCustomForest, FittedExtraTreesClassifier,
-    FittedExtraTreesRegressor, FittedIsolationForest, FittedRandomForestClassifier,
-    FittedRandomForestRegressor, ForestConfig, ForestFitOptions, ForestLeafMembership,
-    HonestConfig, IsolationForest, IsolationForestConfig, MaxFeatures, NodeSplitContext,
-    NumericalSplitChoice, RandomForestClassifier, RandomForestConfig, RandomForestRegressor,
-    RegressionCriterion, SortedNumericalFeature, SparseKernelWeights, SplitStrategy, SubsampleSpec,
-    TreeSampleSplit,
+    ExtraTreesClassifier, ExtraTreesConfig, ExtraTreesRegressor, FeatureHistogramView,
+    FittedCartClassifier, FittedCartRegressor, FittedExactCustomForest, FittedExtraTreesClassifier,
+    FittedExtraTreesRegressor, FittedHistogramCustomForest, FittedIsolationForest,
+    FittedRandomForestClassifier, FittedRandomForestRegressor, ForestConfig, ForestFitOptions,
+    ForestLeafMembership, HistogramCustomFitError, HistogramCustomForestBuilder,
+    HistogramCustomForestWorkspace, HistogramNodeContext, HistogramSplitChoice, HistogramSplitKind,
+    HistogramSplitRule, HonestConfig, IdentityRelabeler, IsolationForest, IsolationForestConfig,
+    MaxFeatures, NodeRelabeler, NodeSplitContext, NumericalSplitChoice, RandomForestClassifier,
+    RandomForestConfig, RandomForestRegressor, RegressionCriterion, SamplingStrategy,
+    SortedNumericalFeature, SparseKernelWeights, SplitStrategy, SubsampleSpec, TreeGroupProvenance,
+    TreeSamplePlan, TreeSampleSplit, WeightedQuantileWorkspace,
 };
 pub use arborsum_gbdt::{
     BinaryAuc, BinaryLogLoss, BuiltinMetric, EarlyStopAction, EarlyStoppingTracker, EvalFeatures,
-    EvalSet, EvalTargets, FitOptions, GBDT_MODEL_JSON_FORMAT, GBDT_MODEL_JSON_VERSION,
-    GBDT_SECTION_VERSION, GbdtBooster, GbdtModel, HuberLoss, LeafRenewalContext, Mae, Mape,
-    MapeObjective, Metric, MulticlassError, MulticlassLogLoss, MulticlassOvaLogLoss,
-    MulticlassOvaObjective, NdcgAtK, Objective, PoissonDeviance, QuantileLoss, Rmse,
-    TrainingMemoryEstimate, TrainingMetric, TrainingTargets, TweedieDeviance, XeNdcgObjective,
-    estimate_quantized_training_memory, estimate_training_bytes, estimate_training_memory,
+    EvalScratch, EvalSet, EvalTargets, FitOptions, GBDT_MODEL_JSON_FORMAT, GBDT_MODEL_JSON_VERSION,
+    GBDT_SECTION_VERSION, GammaDeviance, GammaObjective, GbdtBooster, GbdtModel, HuberLoss,
+    LeafRenewalContext, Mae, Mape, MapeObjective, Metric, MultiPinball, MultiQuantileObjective,
+    MultiRmse, MultiRmseObjective, MulticlassError, MulticlassLogLoss, MulticlassOvaLogLoss,
+    MulticlassOvaObjective, NdcgAtK, NormalNll, NormalNllObjective, Objective, ObjectiveScratch,
+    PoissonDeviance, QuantileLoss, Rmse, TrainingMemoryEstimate, TrainingMetric, TrainingTargets,
+    TweedieDeviance, XeNdcgObjective, estimate_quantized_training_memory, estimate_training_bytes,
+    estimate_training_memory,
 };
 pub use arborsum_shap::{
     CoverSource, InterventionalTreeShapExplainer, ShapInteractionLayout, ShapOutputLayout,
@@ -176,24 +192,32 @@ pub mod prelude {
         ArborError, BinaryAuc, BinaryLogLoss, BinningConfig, BoostingConfig, BoostingType,
         CartClassifier, CartConfig, CartRegressor, ClassificationCriterion, ColMajorView,
         CoverSource, CsrView, CustomFitError, DartConfig, DeterminismConfig, EarlyStopAction,
-        EarlyStoppingTracker, EvalFeatures, EvalSet, ExactCustomForestBuilder,
-        ExactCustomForestWorkspace, ExactForestWorkspace, ExactSplitRule, ExtraTreesClassifier,
-        ExtraTreesConfig, ExtraTreesRegressor, FeatureKind, FitOptions, FittedCartClassifier,
-        FittedCartRegressor, FittedExactCustomForest, FittedExtraTreesClassifier,
-        FittedExtraTreesRegressor, FittedIsolationForest, FittedRandomForestClassifier,
+        EarlyStoppingTracker, EnsembleTrees, EvalFeatures, EvalScratch, EvalSet,
+        ExactCustomForestBuilder, ExactCustomForestWorkspace, ExactForestWorkspace, ExactSplitRule,
+        ExtraTreesClassifier, ExtraTreesConfig, ExtraTreesRegressor, FeatureHistogramView,
+        FeatureKind, FitOptions, FittedCartClassifier, FittedCartRegressor,
+        FittedExactCustomForest, FittedExtraTreesClassifier, FittedExtraTreesRegressor,
+        FittedHistogramCustomForest, FittedIsolationForest, FittedRandomForestClassifier,
         FittedRandomForestRegressor, FlatTree, FloatSlice, ForestConfig, ForestFitOptions,
-        ForestLeafMembership, GbdtBooster, GbdtModel, GossConfig, GradHess, GradHessF64,
-        GradHessPrecision, HonestConfig, HuberLoss, InterventionalTreeShapExplainer,
-        IsolationForest, IsolationForestConfig, Mae, Mape, MapeObjective, MaxFeatures, Metric,
+        ForestLeafMembership, GammaDeviance, GammaObjective, GbdtBooster, GbdtModel, GossConfig,
+        GradHess, GradHessF64, GradHessPrecision, HistogramCustomFitError,
+        HistogramCustomForestBuilder, HistogramCustomForestWorkspace, HistogramNodeContext,
+        HistogramSplitChoice, HistogramSplitKind, HistogramSplitRule, HonestConfig, HuberLoss,
+        IdentityRelabeler, InterventionalTreeShapExplainer, IsolationForest, IsolationForestConfig,
+        LeafRenewalContext, MAX_OBLIVIOUS_DEPTH, Mae, Mape, MapeObjective, MaxFeatures, Metric,
+        MultiOutputStrategy, MultiPinball, MultiQuantileObjective, MultiRmse, MultiRmseObjective,
         MulticlassError, MulticlassLogLoss, MulticlassOvaLogLoss, MulticlassOvaObjective, NdcgAtK,
-        NodeSplitContext, NumericalSplitChoice, Objective, ObjectiveSpec, ParallelMode,
-        ParallelismConfig, PoissonDeviance, PostTransform, QuantileLoss, RandomForestClassifier,
-        RandomForestConfig, RandomForestRegressor, RegressionCriterion, RegularizationConfig, Rmse,
-        RowBlockView, RowMajorView, ShapInteractionLayout, ShapOutputLayout, ShapWorkspace,
+        NodeRelabeler, NodeSplitContext, NormalNll, NormalNllObjective, NumericalSplitChoice,
+        Objective, ObjectiveScratch, ObjectiveSpec, ObliviousLeafStat, ObliviousSplit,
+        ObliviousTree, ParallelMode, ParallelismConfig, PoissonDeviance, PostTransform,
+        QuantileLoss, RandomForestClassifier, RandomForestConfig, RandomForestRegressor,
+        RegressionCriterion, RegularizationConfig, Rmse, RowBlockView, RowMajorView,
+        SamplingStrategy, ShapInteractionLayout, ShapOutputLayout, ShapWorkspace,
         SortedNumericalFeature, SparseKernelWeights, SplitStrategy, SubsampleSpec, TargetSlice,
-        ThreadPool, TrainingMemoryEstimate, TreeEnsemble, TreeGrowthConfig, TreeGrowthPolicy,
-        TreeSampleSplit, TreeShapAlgorithm, TreeShapConfig, TreeShapExplainer, TweedieDeviance,
-        WeightSlice, XeNdcgObjective, estimate_quantized_training_memory, estimate_training_bytes,
+        ThreadPool, TrainingMemoryEstimate, TreeEnsemble, TreeGroupProvenance, TreeGrowthConfig,
+        TreeGrowthPolicy, TreeSamplePlan, TreeSampleSplit, TreeShapAlgorithm, TreeShapConfig,
+        TreeShapExplainer, TweedieDeviance, WeightSlice, WeightedQuantileWorkspace,
+        XeNdcgObjective, estimate_quantized_training_memory, estimate_training_bytes,
         estimate_training_memory,
     };
 }

@@ -89,13 +89,13 @@ enum Command {
     /// Run Milestone M7 forest ensemble, TreeSHAP depth scaling, and cross-model explainability benchmarks.
     #[command(name = "bench-m7")]
     BenchM7(BenchM7Args),
-    /// Run Tier-A v0.2.1 regression benchmarks across Binning, Core Kernels, GBDT, Forest, and SHAP.
+    /// Run Tier-A v0.2.1 / v0.3 regression benchmarks across Binning, Core Kernels, GBDT, Forest, and SHAP.
     #[command(name = "bench-v02")]
     BenchV02(BenchV02Args),
     /// Run cross-ecosystem parity and 1T/NT speed benchmarks vs LightGBM, XGBoost, CatBoost, scikit-learn, and shap.
     #[command(name = "bench-rivals")]
     BenchRivals(BenchRivalsArgs),
-    /// Run cross-ecosystem R forest & statistical forest benchmarks vs `ranger` and `grf`.
+    /// Run cross-ecosystem R random forest, extra-trees, and honest forest benchmarks vs `ranger` and `grf`.
     #[command(name = "bench-r-rivals")]
     BenchRRivals(BenchRRivalsArgs),
     /// Run extended rival benchmarks: 4-regime inference (ONNX/lleaves/Treelite/YDF), real datasets, and large-scale GBDT.

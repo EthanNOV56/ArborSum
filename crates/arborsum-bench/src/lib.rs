@@ -34,7 +34,7 @@
 //! - [`rivals_bench`]: Cross-ecosystem parity and `1T`/`NT` speed harness comparing ArborSum
 //!   against LightGBM, XGBoost, CatBoost, scikit-learn, and upstream `shap`
 //!   (`arborsum-bench bench-rivals`).
-//! - [`r_rivals_bench`]: Cross-ecosystem R forest & statistical forest harness comparing
+//! - [`r_rivals_bench`]: Cross-ecosystem R random forest, extra-trees, and honest forest harness comparing
 //!   `arborsum-forest` against R `ranger` (RF & ExtraTrees, Reg/Clf, 8k & 50k) and R `grf`
 //!   (Honest `regression_forest` + `SparseKernelWeights` vs `grf::get_forest_weights()`)
 //!   (`arborsum-bench bench-r-rivals`).

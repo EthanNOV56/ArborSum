@@ -1120,10 +1120,10 @@ def _run_real_suite(req: dict[str, Any], work_dir: Path) -> dict[str, Any]:
             }
         )
 
-        # CatBoost MulticlassSoftmax (NT)
+        # CatBoost MulticlassSoftmax (1T & NT, symmetric depth-6)
         y_tr_i32 = y_tr.astype(np.int32)
 
-        def fit_cov_cb() -> cb.CatBoost:
+        def fit_cov_cb(nt: int) -> cb.CatBoost:
             m = cb.CatBoost(
                 {
                     "loss_function": "MultiClass",
@@ -1133,7 +1133,7 @@ def _run_real_suite(req: dict[str, Any], work_dir: Path) -> dict[str, Any]:
                     "l2_leaf_reg": 1.0,
                     "border_count": 254,
                     "random_seed": seed,
-                    "thread_count": threads_nt,
+                    "thread_count": nt,
                     "verbose": False,
                     "allow_writing_files": False,
                 }
@@ -1141,7 +1141,13 @@ def _run_real_suite(req: dict[str, Any], work_dir: Path) -> dict[str, Any]:
             m.fit(x_tr, y_tr_i32)
             return m
 
-        t_cb, m_cb = _time_median_ms(cov_warmups, cov_repeats, fit_cov_cb)
+        t_cb_1t, _ = _time_median_ms(cov_warmups, cov_repeats, lambda: fit_cov_cb(1))
+        t_cb, m_cb = _time_median_ms(cov_warmups, cov_repeats, lambda: fit_cov_cb(threads_nt))
+        p_cb_1t_ms, _ = _time_median_ms(
+            1,
+            max(1, repeats),
+            lambda: m_cb.predict(x_te, prediction_type="RawFormulaVal", thread_count=1),
+        )
         p_cb_ms, pred_cb = _time_median_ms(
             1,
             max(1, repeats),
@@ -1150,7 +1156,9 @@ def _run_real_suite(req: dict[str, Any], work_dir: Path) -> dict[str, Any]:
         cov_models.append(
             {
                 "engine": "catboost",
+                "train_1t_ms": t_cb_1t,
                 "train_nt_ms": t_cb,
+                "predict_1t_ms": p_cb_1t_ms,
                 "predict_nt_ms": p_cb_ms,
                 "raw_pred_path": _save_f64(work_dir / "cov_cb_raw.f64", np.asarray(pred_cb, dtype=np.float64)),
                 "note": "symmetric depth-6",

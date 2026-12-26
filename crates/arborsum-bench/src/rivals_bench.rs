@@ -649,6 +649,8 @@ struct GbdtDatasetSplit {
     y_pos_test: Vec<f32>,
     y_rank_train: Vec<f32>,
     y_rank_test: Vec<f32>,
+    y_multi_train: Vec<f32>,
+    y_multi_test: Vec<f32>,
     rank_groups_train: Vec<u32>,
     rank_groups_test: Vec<u32>,
 }
@@ -678,6 +680,7 @@ fn generate_gbdt_split(
     let mut y_mc = vec![0.0_f32; n_total];
     let mut y_pos = vec![0.0_f32; n_total];
     let mut y_rank = vec![0.0_f32; n_total];
+    let mut y_multi = vec![0.0_f32; n_total * 3];
 
     for r in 0..n_total {
         let base = r * n_cols;
@@ -708,9 +711,19 @@ fn generate_gbdt_split(
         } else {
             3.0
         };
-        // Strictly positive smooth target for MAPE / Poisson / Tweedie.
+        // Strictly positive smooth target for MAPE / Poisson / Tweedie / Gamma.
         y_pos[r] = ((0.35 * y).clamp(-2.5, 2.5).exp() * 2.5 + 0.5) as f32;
         y_rank[r] = ((y + 3.0).clamp(0.0, 4.99)).floor() as f32;
+        // Correlated 3-target matrix for MultiRMSE (K = 3).
+        let x0 = f64::from(x_all[base]);
+        let x1 = f64::from(x_all[base + 1]);
+        let x2 = f64::from(x_all[base + 2.min(n_cols - 1)]);
+        let x3 = f64::from(x_all[base + 3.min(n_cols - 1)]);
+        let n1 = (rng.next_f64() - 0.5) * 0.5;
+        let n2 = (rng.next_f64() - 0.5) * 0.5;
+        y_multi[r * 3] = y as f32;
+        y_multi[r * 3 + 1] = (0.6 * y - 0.8 * x0 + 0.5 * x2 + n1) as f32;
+        y_multi[r * 3 + 2] = (-0.5 * y + 0.9 * x1 - 0.6 * x3 + n2) as f32;
     }
 
     let split_x = n_train * n_cols;
@@ -730,6 +743,8 @@ fn generate_gbdt_split(
         y_pos_test: y_pos[n_train..].to_vec(),
         y_rank_train: y_rank[..n_train].to_vec(),
         y_rank_test: y_rank[n_train..].to_vec(),
+        y_multi_train: y_multi[..n_train * 3].to_vec(),
+        y_multi_test: y_multi[n_train * 3..].to_vec(),
         rank_groups_train: build_groups(n_train, 20),
         rank_groups_test: build_groups(n_test, 20),
     }
@@ -869,6 +884,7 @@ struct DriverGbdtReq {
     y_mc_train: String,
     y_pos_train: String,
     y_rank_train: String,
+    y_multi_train: String,
     rank_groups_train: String,
 }
 
@@ -909,6 +925,7 @@ struct DriverShapReq {
     max_depth: u32,
     x_train_f32: String,
     y_train_f32: String,
+    y_mc_train_f32: String,
     x_eval_f32: String,
     x_bg_f32: String,
 }
@@ -997,6 +1014,12 @@ struct DriverShapResp {
     shap_xgb_pd_1t_ms: f64,
     shap_xgb_inter_path: String,
     shap_xgb_inter_1t_ms: f64,
+    #[serde(default)]
+    cb_mc_shap_1t_ms: Option<f64>,
+    #[serde(default)]
+    cb_mc_shap_nt_ms: Option<f64>,
+    #[serde(default)]
+    shap_cb_mc_1t_ms: Option<f64>,
 }
 
 // ============================================================================
@@ -1013,6 +1036,7 @@ fn eval_gbdt_metric(
     let targets_bin = EvalTargets::new(&split.y_bin_test);
     let targets_mc = EvalTargets::new(&split.y_mc_test);
     let targets_pos = EvalTargets::new(&split.y_pos_test);
+    let targets_multi = EvalTargets::new(&split.y_multi_test);
     let targets_rank = EvalTargets {
         targets: FloatSlice::F32(&split.y_rank_test),
         weights: None,
@@ -1066,6 +1090,26 @@ fn eval_gbdt_metric(
             false,
             TweedieDeviance::new(1.5)?.evaluate(raw_preds, &targets_pos, pool_1t)?,
         )),
+        "gamma" => Ok((
+            "gamma_deviance",
+            false,
+            GammaDeviance.evaluate(raw_preds, &targets_pos, pool_1t)?,
+        )),
+        "multi-rmse" => Ok((
+            "multi_rmse(K=3)",
+            false,
+            MultiRmse::new(3)?.evaluate(raw_preds, &targets_multi, pool_1t)?,
+        )),
+        "multi-quantile" => Ok((
+            "multi_pinball(0.1,0.5,0.9)",
+            false,
+            MultiPinball::new(vec![0.1, 0.5, 0.9])?.evaluate(raw_preds, &targets_reg, pool_1t)?,
+        )),
+        "normal-nll" => Ok((
+            "normal_nll",
+            false,
+            NormalNll.evaluate(raw_preds, &targets_reg, pool_1t)?,
+        )),
         "lambdarank" | "xendcg" => Ok((
             "ndcg@10",
             true,
@@ -1081,6 +1125,8 @@ fn eval_gbdt_metric(
 fn task_num_outputs(task: &str) -> usize {
     match task {
         "multiclass-softmax" | "multiclass-ova" => 4,
+        "multi-rmse" | "multi-quantile" => 3,
+        "normal-nll" => 2,
         _ => 1,
     }
 }
@@ -1200,6 +1246,36 @@ fn evaluate_gbdt_suite(
             "dart",
             BoostingConfig::l2()
                 .with_dart(DartConfig::default())
+                .with_n_estimators(n_est),
+            &split.y_reg_train,
+            None,
+        ),
+        (
+            "gamma",
+            BoostingConfig::gamma().with_n_estimators(n_est),
+            &split.y_pos_train,
+            None,
+        ),
+        (
+            "multi-rmse",
+            BoostingConfig::multi_rmse(3)
+                .with_multi_output_strategy(MultiOutputStrategy::VectorLeaf)
+                .with_n_estimators(n_est_mc),
+            &split.y_multi_train,
+            None,
+        ),
+        (
+            "multi-quantile",
+            BoostingConfig::multi_quantile(vec![0.1, 0.5, 0.9])
+                .with_multi_output_strategy(MultiOutputStrategy::VectorLeaf)
+                .with_n_estimators(n_est_mc),
+            &split.y_reg_train,
+            None,
+        ),
+        (
+            "normal-nll",
+            BoostingConfig::normal_nll()
+                .with_multi_output_strategy(MultiOutputStrategy::VectorLeaf)
                 .with_n_estimators(n_est),
             &split.y_reg_train,
             None,
@@ -1626,10 +1702,14 @@ fn evaluate_forest_suite(
         });
     }
 
-    // ExtraTrees Regressor
-    {
+    // ExtraTrees Regressor (Histogram & Exact vs sklearn)
+    for (eng_label, strat) in [
+        ("arborsum-hist", SplitStrategy::Histogram),
+        ("arborsum-exact", SplitStrategy::Exact),
+    ] {
         let base = ExtraTreesConfig::default()
             .with_n_trees(n_trees)
+            .with_split_strategy(strat)
             .with_max_depth(max_depth)
             .with_min_samples_leaf(min_leaf)
             .with_max_features(MaxFeatures::Sqrt)
@@ -1666,7 +1746,7 @@ fn evaluate_forest_suite(
         let rmse_val = Rmse.evaluate(&out, &reg_targets, pool_1t)?;
         ensembles.push(RivalsForestEntry {
             case_id: "et-reg".to_string(),
-            engine: "arborsum-hist".to_string(),
+            engine: eng_label.to_string(),
             metric_name: "rmse".to_string(),
             metric_value: rmse_val,
             train_1t_ms: t1,
@@ -1690,10 +1770,14 @@ fn evaluate_forest_suite(
         });
     }
 
-    // ExtraTrees Classifier
-    {
+    // ExtraTrees Classifier (Histogram & Exact vs sklearn)
+    for (eng_label, strat) in [
+        ("arborsum-hist", SplitStrategy::Histogram),
+        ("arborsum-exact", SplitStrategy::Exact),
+    ] {
         let base = ExtraTreesConfig::default()
             .with_n_trees(n_trees)
+            .with_split_strategy(strat)
             .with_max_depth(max_depth)
             .with_min_samples_leaf(min_leaf)
             .with_max_features(MaxFeatures::Sqrt)
@@ -1731,7 +1815,7 @@ fn evaluate_forest_suite(
         let acc = multiclass_accuracy_from_probs(&split.y_mc_test, &out, 4)?;
         ensembles.push(RivalsForestEntry {
             case_id: "et-clf".to_string(),
-            engine: "arborsum-hist".to_string(),
+            engine: eng_label.to_string(),
             metric_name: "accuracy".to_string(),
             metric_value: acc,
             train_1t_ms: t1,
@@ -1823,12 +1907,16 @@ fn evaluate_forest_suite(
 #[allow(clippy::too_many_arguments)]
 fn evaluate_shap_suite(
     x_train: &[f32],
+    y_mc_train: &[f32],
     n_train: usize,
     x_eval: &[f32],
     n_eval: usize,
     x_bg: &[f32],
     n_bg: usize,
     n_cols: usize,
+    n_trees: u32,
+    max_depth: u32,
+    seed: u64,
     warmups: usize,
     repeats: usize,
     pool_1t: &ThreadPool,
@@ -2171,6 +2259,122 @@ fn evaluate_shap_suite(
         ),
     });
 
+    // --- Multi-output Oblivious VectorLeaf (K = 4, depth = max_depth) TreeSHAP ---
+    // Native ObliviousTree carries exact ObliviousLeafStat (zero cover calibration needed).
+    // Verify Linear == PathDependent and multi-output Efficiency; compare timing vs CatBoost
+    // native multi-output ShapValues (1T & NT) and upstream `shap` (1T) when available.
+    let rm_tr = RowMajorView::try_new(x_train, n_train, n_cols)?;
+    let ob_mc_model = GbdtBooster::new(
+        BoostingConfig::multiclass(4)
+            .with_oblivious(max_depth as usize)
+            .with_multi_output_strategy(MultiOutputStrategy::VectorLeaf)
+            .with_n_estimators(n_trees)
+            .with_learning_rate(0.1)
+            .with_reg_lambda(1.0)
+            .with_min_child_samples(10)
+            .with_deterministic(true)
+            .with_seed(seed)
+            .with_threads(pool_nt.num_threads()),
+    )?
+    .fit_row_major_f32(rm_tr, y_mc_train)?;
+    let ob_ens = ob_mc_model.ensemble();
+    let ob_lin_exp = TreeShapExplainer::new(
+        ob_ens,
+        TreeShapConfig {
+            algorithm: TreeShapAlgorithm::Linear,
+            cover_source: CoverSource::Auto,
+            parallelism: ParallelismConfig::default(),
+        },
+    )?;
+    let ob_pd_exp = TreeShapExplainer::new(
+        ob_ens,
+        TreeShapConfig {
+            algorithm: TreeShapAlgorithm::PathDependent,
+            cover_source: CoverSource::Auto,
+            parallelism: ParallelismConfig::default(),
+        },
+    )?;
+    let ob_buf_len = ShapOutputLayout {
+        n_rows: n_eval,
+        n_features: n_cols,
+    }
+    .checked_multi_output_buffer_len(4)?;
+    let mut ob_lin_1t_buf = vec![0.0_f64; ob_buf_len];
+    let mut ob_lin_nt_buf = vec![0.0_f64; ob_buf_len];
+    let mut ob_pd_buf = vec![0.0_f64; ob_buf_len];
+    let ob_lin_1t_ms = time_median_ms(warmups, repeats, || {
+        ob_lin_exp.explain_block_into(eval_block, &mut ob_lin_1t_buf, pool_1t)?;
+        black_box(&ob_lin_1t_buf);
+        Ok(())
+    })?;
+    let ob_lin_nt_ms = time_median_ms(warmups, repeats, || {
+        ob_lin_exp.explain_block_into(eval_block, &mut ob_lin_nt_buf, pool_nt)?;
+        black_box(&ob_lin_nt_buf);
+        Ok(())
+    })?;
+    let ob_pd_1t_ms = time_median_ms(warmups, repeats, || {
+        ob_pd_exp.explain_block_into(eval_block, &mut ob_pd_buf, pool_1t)?;
+        black_box(&ob_pd_buf);
+        Ok(())
+    })?;
+    let ob_diff_lin_pd = max_abs_diff_f64(&ob_lin_1t_buf, &ob_pd_buf);
+    let ob_diff_1t_nt = max_abs_diff_f64(&ob_lin_1t_buf, &ob_lin_nt_buf);
+    let mut ob_raw_eval = vec![0.0_f64; n_eval * 4];
+    ob_ens.predict_block_into(eval_block, true, &mut ob_raw_eval, pool_1t)?;
+    let mut ob_eff_err = 0.0_f64;
+    for r in 0..n_eval {
+        for k in 0..4 {
+            let base = (r * 4 + k) * stride;
+            let s: f64 = ob_lin_1t_buf[base..base + stride].iter().sum();
+            ob_eff_err = ob_eff_err.max((s - ob_raw_eval[r * 4 + k]).abs());
+        }
+    }
+    let ob_oracle_err = ob_diff_lin_pd.max(ob_eff_err).max(ob_diff_1t_nt);
+    entries.push(RivalsShapEntry {
+        model_source: "arborsum-oblivious-vl-mc4".to_string(),
+        mode: "linear-treeshap".to_string(),
+        rival_engine: if rival.cb_mc_shap_1t_ms.is_some() {
+            "catboost-shap-values".to_string()
+        } else {
+            "arborsum-path-dependent-oracle".to_string()
+        },
+        max_abs_diff: ob_oracle_err,
+        tolerance: RIVALS_SHAP_F64_TOL,
+        parity_pass: ob_oracle_err <= RIVALS_SHAP_F64_TOL,
+        arborsum_1t_ms: ob_lin_1t_ms,
+        arborsum_nt_ms: ob_lin_nt_ms,
+        arborsum_cover_calib_1t_ms: None,
+        arborsum_cover_calib_nt_ms: None,
+        arborsum_total_1t_ms: None,
+        arborsum_total_nt_ms: None,
+        rival_1t_ms: rival.cb_mc_shap_1t_ms.unwrap_or(ob_pd_1t_ms),
+        rival_nt_ms: rival.cb_mc_shap_nt_ms,
+        note: format!(
+            "K=4 d={max_depth} T={n_trees}; native ObliviousLeafStat (0 calib), lin_vs_pd={ob_diff_lin_pd:.2e}, eff={ob_eff_err:.2e}, pd_1t={ob_pd_1t_ms:.2}ms"
+        ),
+    });
+    if let Some(shap_cb_1t) = rival.shap_cb_mc_1t_ms {
+        entries.push(RivalsShapEntry {
+            model_source: "arborsum-oblivious-vl-mc4".to_string(),
+            mode: "linear-treeshap".to_string(),
+            rival_engine: "shap-cpp-catboost".to_string(),
+            max_abs_diff: ob_oracle_err,
+            tolerance: RIVALS_SHAP_F64_TOL,
+            parity_pass: ob_oracle_err <= RIVALS_SHAP_F64_TOL,
+            arborsum_1t_ms: ob_lin_1t_ms,
+            arborsum_nt_ms: ob_lin_nt_ms,
+            arborsum_cover_calib_1t_ms: None,
+            arborsum_cover_calib_nt_ms: None,
+            arborsum_total_1t_ms: None,
+            arborsum_total_nt_ms: None,
+            rival_1t_ms: shap_cb_1t,
+            rival_nt_ms: None,
+            note: format!(
+                "K=4 d={max_depth} T={n_trees}; matched CatBoost oblivious vs shap 1T C++"
+            ),
+        });
+    }
+
     Ok(entries)
 }
 
@@ -2263,6 +2467,10 @@ pub fn run_rivals_bench_with_env(
             y_mc_train: write_f32_bin(&work_dir.path.join("gbdt_y_mc.bin"), &s.y_mc_train)?,
             y_pos_train: write_f32_bin(&work_dir.path.join("gbdt_y_pos.bin"), &s.y_pos_train)?,
             y_rank_train: write_f32_bin(&work_dir.path.join("gbdt_y_rank.bin"), &s.y_rank_train)?,
+            y_multi_train: write_f32_bin(
+                &work_dir.path.join("gbdt_y_multi.bin"),
+                &s.y_multi_train,
+            )?,
             rank_groups_train: write_u32_bin(
                 &work_dir.path.join("gbdt_rank_grp.bin"),
                 &s.rank_groups_train,
@@ -2338,6 +2546,7 @@ pub fn run_rivals_bench_with_env(
             max_depth: shap_depth,
             x_train_f32: write_f32_bin(&work_dir.path.join("shap_x_tr.bin"), &s.x_train)?,
             y_train_f32: write_f32_bin(&work_dir.path.join("shap_y_tr.bin"), &s.y_reg_train)?,
+            y_mc_train_f32: write_f32_bin(&work_dir.path.join("shap_y_mc_tr.bin"), &s.y_mc_train)?,
             x_eval_f32: write_f32_bin(&work_dir.path.join("shap_x_ev.bin"), eval_slice)?,
             x_bg_f32: write_f32_bin(&work_dir.path.join("shap_x_bg.bin"), bg_slice)?,
         })
@@ -2443,8 +2652,22 @@ pub fn run_rivals_bench_with_env(
             let eval_slice = &s.x_test[..shap_eval * shap_p];
             let bg_slice = &s.x_test[shap_eval * shap_p..(shap_eval + shap_bg) * shap_p];
             evaluate_shap_suite(
-                &s.x_train, shap_tr, eval_slice, shap_eval, bg_slice, shap_bg, shap_p, warmups,
-                repeats, &pool_1t, &pool_nt, r,
+                &s.x_train,
+                &s.y_mc_train,
+                shap_tr,
+                eval_slice,
+                shap_eval,
+                bg_slice,
+                shap_bg,
+                shap_p,
+                shap_trees,
+                shap_depth,
+                cfg.seed,
+                warmups,
+                repeats,
+                &pool_1t,
+                &pool_nt,
+                r,
             )?
         }
         _ => Vec::new(),

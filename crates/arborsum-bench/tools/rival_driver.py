@@ -105,6 +105,11 @@ def _run_gbdt_suite(req: dict[str, Any], work_dir: Path) -> dict[str, Any]:
     y_mc_tr = _load_f32(cfg["y_mc_train"], (n_train,))
     y_pos_tr = _load_f32(cfg["y_pos_train"], (n_train,))
     y_rank_tr = _load_f32(cfg["y_rank_train"], (n_train,))
+    y_multi_tr = (
+        _load_f32(cfg["y_multi_train"], (n_train, 3))
+        if cfg.get("y_multi_train")
+        else None
+    )
     rank_groups_tr = _load_u32(cfg["rank_groups_train"])
     rank_gid_tr = _group_ids_from_sizes(rank_groups_tr)
 
@@ -491,6 +496,80 @@ def _run_gbdt_suite(req: dict[str, Any], work_dir: Path) -> dict[str, Any]:
         },
         y_reg_tr,
         n_est,
+    )
+
+    # 14. Gamma (log-link GammaDeviance vs LightGBM `gamma` & XGBoost `reg:gamma`)
+    run_lgb_case("gamma", {"objective": "gamma"}, y_pos_tr, n_est)
+    run_xgb_case("gamma", {"objective": "reg:gamma"}, y_pos_tr, n_est)
+
+    # 15. MultiRMSE (K = 3 vs CatBoost `MultiRMSE` & XGBoost multi-target `reg:squarederror`)
+    if y_multi_tr is not None:
+        run_cb_case("multi-rmse", "MultiRMSE", y_multi_tr, n_est_mc)
+        run_xgb_case(
+            "multi-rmse",
+            {"objective": "reg:squarederror", "multi_strategy": "multi_output_tree"},
+            y_multi_tr,
+            n_est_mc,
+            note="multi_output_tree",
+        )
+
+    # 16. MultiQuantile (alphas = [0.1, 0.5, 0.9] vs CatBoost `MultiQuantile`)
+    run_cb_case(
+        "multi-quantile",
+        "MultiQuantile:alpha=0.1,0.5,0.9",
+        y_reg_tr,
+        n_est_mc,
+    )
+
+    # 17. NormalNLL vs CatBoost `RMSEWithUncertainty`
+    # CatBoost `prediction_type="RMSEWithUncertainty"` returns `(n_test, 2)` `[mean, variance]`;
+    # convert `variance` to `log_sigma = 0.5 * ln(max(var, 1e-30))` so Rust `NormalNll` scores
+    # both models under the identical Gaussian NLL `0.5*ln(2*pi) + log_sigma + 0.5*((y-mu)/sigma)^2`.
+    def fit_cb_unc(n_threads: int) -> cb.CatBoost:
+        m = cb.CatBoost(
+            {
+                "loss_function": "RMSEWithUncertainty",
+                "iterations": n_est,
+                "depth": max_depth,
+                "learning_rate": lr,
+                "l2_leaf_reg": reg_lambda,
+                "border_count": min(max_bin, 254),
+                "random_seed": seed,
+                "thread_count": n_threads,
+                "verbose": False,
+                "allow_writing_files": False,
+            }
+        )
+        m.fit(x_train, y_reg_tr)
+        return m
+
+    cb_u_t1, _ = _time_median_ms(warmups, repeats, lambda: fit_cb_unc(1))
+    cb_u_tnt, cb_u_model = _time_median_ms(warmups, repeats, lambda: fit_cb_unc(threads_nt))
+    cb_u_p1, _ = _time_median_ms(
+        warmups,
+        repeats,
+        lambda: cb_u_model.predict(x_test, prediction_type="RMSEWithUncertainty", thread_count=1),
+    )
+    cb_u_pnt, cb_u_pred = _time_median_ms(
+        warmups,
+        repeats,
+        lambda: cb_u_model.predict(
+            x_test, prediction_type="RMSEWithUncertainty", thread_count=threads_nt
+        ),
+    )
+    cb_u_arr = np.asarray(cb_u_pred, dtype=np.float64).reshape(n_test, 2)
+    cb_u_mu_logsigma = np.empty((n_test, 2), dtype=np.float64)
+    cb_u_mu_logsigma[:, 0] = cb_u_arr[:, 0]
+    cb_u_mu_logsigma[:, 1] = 0.5 * np.log(np.maximum(cb_u_arr[:, 1], 1e-30))
+    record(
+        "normal-nll",
+        "catboost",
+        cb_u_t1,
+        cb_u_tnt,
+        cb_u_p1,
+        cb_u_pnt,
+        cb_u_mu_logsigma,
+        note="RMSEWithUncertainty -> (mu, 0.5*ln(var))",
     )
 
     return {"training": results, "exported_models": exported_models}
@@ -882,6 +961,54 @@ def _run_shap_suite(req: dict[str, Any], work_dir: Path) -> dict[str, Any]:
     )
     shap_xgb_inter_path = _save_f64(work_dir / "shap_xgb_interactions.f64", shap_xgb_inter_flat)
 
+    # 5. Multi-output oblivious TreeSHAP timing reference (CatBoost MultiClass K=4, depth=max_depth)
+    cb_mc_shap_1t_ms: float | None = None
+    cb_mc_shap_nt_ms: float | None = None
+    shap_cb_mc_1t_ms: float | None = None
+    if cfg.get("y_mc_train_f32"):
+        import catboost as cb
+
+        y_mc_train = _load_f32(cfg["y_mc_train_f32"], (n_train,)).astype(np.int32)
+        cb_mc_model = cb.CatBoost(
+            {
+                "loss_function": "MultiClass",
+                "iterations": n_trees,
+                "depth": max_depth,
+                "learning_rate": 0.1,
+                "l2_leaf_reg": 1.0,
+                "border_count": 254,
+                "random_seed": seed,
+                "thread_count": threads_nt,
+                "verbose": False,
+                "allow_writing_files": False,
+            }
+        )
+        cb_mc_model.fit(x_train, y_mc_train)
+        eval_pool = cb.Pool(x_eval)
+        cb_mc_shap_1t_ms, _ = _time_median_ms(
+            warmups,
+            repeats,
+            lambda: cb_mc_model.get_feature_importance(
+                eval_pool, type="ShapValues", thread_count=1
+            ),
+        )
+        cb_mc_shap_nt_ms, _ = _time_median_ms(
+            warmups,
+            repeats,
+            lambda: cb_mc_model.get_feature_importance(
+                eval_pool, type="ShapValues", thread_count=threads_nt
+            ),
+        )
+        try:
+            exp_cb_mc = shap.TreeExplainer(
+                cb_mc_model, feature_perturbation="tree_path_dependent"
+            )
+            shap_cb_mc_1t_ms, _ = _time_median_ms(
+                warmups, repeats, lambda: exp_cb_mc.shap_values(x_eval)
+            )
+        except Exception:
+            shap_cb_mc_1t_ms = None
+
     return {
         "lgb_model_path": str(lgb_model_path),
         "xgb_model_path": str(xgb_model_path),
@@ -904,6 +1031,9 @@ def _run_shap_suite(req: dict[str, Any], work_dir: Path) -> dict[str, Any]:
         "shap_xgb_pd_1t_ms": shap_xgb_pd_ms,
         "shap_xgb_inter_path": shap_xgb_inter_path,
         "shap_xgb_inter_1t_ms": shap_xgb_inter_ms,
+        "cb_mc_shap_1t_ms": cb_mc_shap_1t_ms,
+        "cb_mc_shap_nt_ms": cb_mc_shap_nt_ms,
+        "shap_cb_mc_1t_ms": shap_cb_mc_1t_ms,
     }
 
 

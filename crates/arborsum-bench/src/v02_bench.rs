@@ -467,6 +467,41 @@ pub struct V02TrainEntry {
     pub detail: String,
 }
 
+/// Suite 3c (`gbdt`): `v0.3` Oblivious, Vector-Leaf, Leaf-Matrix, and Range Inference entry.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct V02ObliviousPredictEntry {
+    /// Case identifier (e.g. `"oblivious-d6-l2"`, `"oblivious-vl-mc7"`, `"predict-leaf-matrix-into"`).
+    pub case_id: String,
+    /// Input view layout (`"row-major-f32"` or `"col-major-f32-packed"`).
+    pub view: String,
+    /// Evaluation row count.
+    pub n_rows: usize,
+    /// Feature column count.
+    pub n_cols: usize,
+    /// Number of trees in the evaluated ensemble.
+    pub num_trees: usize,
+    /// Number of outputs `K` per row.
+    pub num_outputs: usize,
+    /// 1-thread median inference wall time in milliseconds.
+    pub time_1t_ms: f64,
+    /// N-thread median inference wall time in milliseconds.
+    pub time_nt_ms: f64,
+    /// 1-thread throughput in million rows per second.
+    pub mrows_per_sec_1t: f64,
+    /// N-thread throughput in million rows per second.
+    pub mrows_per_sec_nt: f64,
+    /// Parallel scaling speedup (`time_1t_ms / time_nt_ms`).
+    pub scaling_speedup: f64,
+    /// Optional 1T speedup relative to the matched `FlatTree` baseline (`flat_1t / self_1t`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speedup_vs_flat_1t: Option<f64>,
+    /// Optional NT speedup relative to the matched `FlatTree` baseline (`flat_nt / self_nt`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speedup_vs_flat_nt: Option<f64>,
+    /// Strict `0`-ULP parity (`seq == pool_nt` and `ColMajor == RowMajor`).
+    pub zero_ulp_exact: bool,
+}
+
 /// Suite 3 (`gbdt`) report.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct V02GbdtReport {
@@ -474,6 +509,14 @@ pub struct V02GbdtReport {
     pub training: Vec<V02TrainEntry>,
     /// `GbdtModel::*_seq_into` vs parallel micro-batch sweep (`B = 1, 8, 32, 64`).
     pub micro_batch: Vec<V02MicroBatchEntry>,
+    /// `v0.3` Tier-A GBDT training cases (`Oblivious`, `VectorLeaf`, `Gamma`, `MultiRMSE`,
+    /// `MultiQuantile`, `NormalNLL`, `fit_continue` + `with_train_rows`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub v03_training: Vec<V02TrainEntry>,
+    /// `v0.3` Tier-A inference throughput & speedup entries (`Oblivious` `D=6`/`D=8`, `mc-7`
+    /// `VectorLeaf`, `predict_leaf_matrix_into`, `predict_block_with_range_into`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub v03_predict: Vec<V02ObliviousPredictEntry>,
 }
 
 /// Suite 4b: `ForestLeafMembership` + `SparseKernelWeights` extraction benchmark entry.
@@ -534,6 +577,27 @@ pub struct V02DeepForestPredictEntry {
     pub zero_ulp_exact: bool,
 }
 
+/// Suite 4f (`forest`): `SparseKernelWeights::weighted_quantiles_into` benchmark entry.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct V02WeightedQuantilesEntry {
+    /// Number of query rows evaluated.
+    pub n_query_rows: usize,
+    /// Number of quantiles evaluated per query row.
+    pub n_alphas: usize,
+    /// Non-zero weight entries in the CSR kernel matrix.
+    pub weights_nnz: usize,
+    /// 1-thread `weighted_quantiles_seq_into` median time in milliseconds.
+    pub time_1t_ms: f64,
+    /// N-thread `weighted_quantiles_into` median time in milliseconds.
+    pub time_nt_ms: f64,
+    /// N-thread query throughput in thousand queries per second.
+    pub kqueries_per_sec_nt: f64,
+    /// Parallel scaling speedup (`time_1t_ms / time_nt_ms`).
+    pub scaling_speedup: f64,
+    /// Strict `0`-ULP `1T == NT` equality and monotone quantile ordering check.
+    pub zero_ulp_1t_vs_nt: bool,
+}
+
 /// Suite 4 (`forest`) report.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct V02ForestReport {
@@ -550,6 +614,48 @@ pub struct V02ForestReport {
     /// Deep `d12` Forest `predict_block_into` (`E1` guard).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deep_predict: Vec<V02DeepForestPredictEntry>,
+    /// `v0.3` Tier-A forest training cases (`Exact ExtraTrees`, `HistogramCustomForestBuilder`,
+    /// `SamplingStrategy::Clustered` + `TreeGroupProvenance`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub v03_training: Vec<V02TrainEntry>,
+    /// `v0.3` `SparseKernelWeights::weighted_quantiles_into` (`1T` vs `NT`) benchmark entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v03_weighted_quantiles: Option<V02WeightedQuantilesEntry>,
+}
+
+/// Suite 5c (`shap`): `v0.3` Oblivious & Vector-Leaf TreeSHAP entry.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct V02ShapObliviousEntry {
+    /// Case identifier (`"oblivious-d6-scalar"`, `"oblivious-d6-vl-mc7"`, `"flattree-vl-mc7"`).
+    pub case_id: String,
+    /// Feature dimension `P`.
+    pub n_features: usize,
+    /// Number of trees in the explained ensemble.
+    pub n_trees: usize,
+    /// Maximum tree depth.
+    pub max_depth: u32,
+    /// Number of outputs `K`.
+    pub num_outputs: usize,
+    /// Number of explained evaluation rows.
+    pub n_eval_rows: usize,
+    /// 1-thread median Linear TreeSHAP wall time in milliseconds.
+    pub time_1t_ms: f64,
+    /// N-thread median Linear TreeSHAP wall time in milliseconds.
+    pub time_nt_ms: f64,
+    /// 1-thread latency per row in microseconds.
+    pub us_per_row_1t: f64,
+    /// N-thread latency per row in microseconds.
+    pub us_per_row_nt: f64,
+    /// N-thread throughput in rows per second.
+    pub rows_per_sec_nt: f64,
+    /// Parallel scaling speedup (`time_1t_ms / time_nt_ms`).
+    pub scaling_speedup: f64,
+    /// Maximum efficiency residual `max |sum_j phi_{k,j} + bias_k - f_raw_k(x)|`.
+    pub max_efficiency_err: f64,
+    /// Maximum residual between Linear and PathDependent TreeSHAP.
+    pub max_lin_vs_pd_err: f64,
+    /// Strict `0`-ULP `1T == NT` determinism verification.
+    pub zero_ulp_1t_vs_nt: bool,
 }
 
 /// Suite 5b (`shap`): Deep `max_depth > 64` dynamic-quadrature Linear TreeSHAP (`C3` guard).
@@ -655,6 +761,9 @@ pub struct V02BenchReport {
     /// Suite 5b (`shap`) deep `max_depth > 64` dynamic LinearSHAP entries (`C3` guard), when run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shap_deep_linear: Vec<V02ShapDeepLinearEntry>,
+    /// Suite 5c (`shap`) `v0.3` Oblivious & Vector-Leaf TreeSHAP entries, when run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shap_v03_oblivious: Vec<V02ShapObliviousEntry>,
 }
 
 // ============================================================================
@@ -2339,10 +2448,500 @@ fn run_gbdt_suite(
         |v, out, pool| m_base.predict_row_major_f32_into(v, out, pool),
     )?;
 
+    let (v03_training, v03_predict) = bench_gbdt_v03_suite(scale, repeats, seed, warmups, pool_nt)?;
+
     Ok(V02GbdtReport {
         training,
         micro_batch,
+        v03_training,
+        v03_predict,
     })
+}
+
+fn bench_gbdt_v03_suite(
+    scale: V02Scale,
+    repeats: usize,
+    seed: u64,
+    warmups: usize,
+    pool_nt: &ThreadPool,
+) -> arborsum::Result<(Vec<V02TrainEntry>, Vec<V02ObliviousPredictEntry>)> {
+    let n_threads = pool_nt.num_threads();
+    let (n_rows, n_cols, n_est, n_est_mc, n_eval) = match scale {
+        V02Scale::Smoke => (1_200usize, 12usize, 10u32, 6u32, 2_000usize),
+        V02Scale::Standard => (12_000usize, 20usize, 30u32, 16u32, 40_000usize),
+        V02Scale::Full => (24_000usize, 32usize, 50u32, 24u32, 80_000usize),
+    };
+
+    let data = generate_dense_data(n_rows, n_cols, seed ^ 0x0300_1111);
+    let eval_data = generate_dense_data(n_eval, n_cols, seed ^ 0x0300_2222);
+    let rm_tr = RowMajorView::try_new(&data.row_major_f32, n_rows, n_cols)?;
+    let rm_ev = RowMajorView::try_new(&eval_data.row_major_f32, n_eval, n_cols)?;
+    let cm_ev_buf = transpose_row_to_col_major(&eval_data.row_major_f32, n_eval, n_cols, n_eval);
+    let cm_ev = ColMajorView::try_new(&cm_ev_buf, n_eval, n_cols)?;
+
+    // Build 7-class targets and 3-target MultiRMSE matrix deterministically from `data`.
+    let mut y_mc7 = vec![0.0_f32; n_rows];
+    let mut y_multi3 = vec![0.0_f32; n_rows * 3];
+    for r in 0..n_rows {
+        let y = f64::from(data.y_reg_f32[r]);
+        let cls = (((y + 4.5) / 9.0).clamp(0.0, 0.9999) * 7.0).floor() as u32;
+        y_mc7[r] = cls as f32;
+        let x0_raw = f64::from(data.row_major_f32[r * n_cols]);
+        let x1_raw = f64::from(data.row_major_f32[r * n_cols + 1]);
+        let x0 = if x0_raw.is_finite() { x0_raw } else { 0.0 };
+        let x1 = if x1_raw.is_finite() { x1_raw } else { 0.0 };
+        y_multi3[r * 3] = y as f32;
+        y_multi3[r * 3 + 1] = (0.7 * y - 0.6 * x0) as f32;
+        y_multi3[r * 3 + 2] = (-0.5 * y + 0.8 * x1) as f32;
+    }
+
+    let mut v03_training = Vec::with_capacity(9);
+    let mut v03_predict = Vec::with_capacity(14);
+
+    // Helper closure to benchmark 1T & NT training with 0-ULP 1T == NT verification.
+    let mut bench_train_case = |case_id: &str,
+                                cfg: BoostingConfig,
+                                y_tr: &[f32],
+                                detail: &str|
+     -> arborsum::Result<GbdtModel> {
+        let cfg1 = cfg.clone().with_threads(1);
+        let cfgnt = cfg.with_threads(n_threads);
+        let b1 = GbdtBooster::new(cfg1)?;
+        let bnt = GbdtBooster::new(cfgnt)?;
+
+        let mut m1_opt = None;
+        let t1 = time_median_ms(warmups, repeats, || {
+            let m = b1.fit_row_major_f32(rm_tr, y_tr)?;
+            black_box(m.num_trees());
+            m1_opt = Some(m);
+            Ok(())
+        })?;
+        let mut mnt_opt = None;
+        let tnt = time_median_ms(warmups, repeats, || {
+            let m = bnt.fit_row_major_f32(rm_tr, y_tr)?;
+            black_box(m.num_trees());
+            mnt_opt = Some(m);
+            Ok(())
+        })?;
+        let m1 = m1_opt.ok_or_else(|| ArborError::InvalidData {
+            context: "v02_bench::gbdt_v03",
+            reason: format!("missing 1T model for {case_id}"),
+        })?;
+        let mnt = mnt_opt.ok_or_else(|| ArborError::InvalidData {
+            context: "v02_bench::gbdt_v03",
+            reason: format!("missing NT model for {case_id}"),
+        })?;
+        let p1 = m1.predict_raw_row_major_f32(rm_tr)?;
+        let pnt = mnt.predict_raw_row_major_f32(rm_tr)?;
+        let zero_ulp = assert_f64_slice_bit_exact("v02_bench::gbdt_v03", &p1, &pnt).is_ok();
+        v03_training.push(V02TrainEntry {
+            case_id: case_id.to_string(),
+            n_rows,
+            n_cols,
+            num_trees: mnt.num_trees(),
+            fit_1t_ms: t1,
+            fit_nt_ms: tnt,
+            scaling_speedup: safe_ratio(t1, tnt),
+            zero_ulp_1t_vs_nt: zero_ulp,
+            detail: detail.to_string(),
+        });
+        Ok(mnt)
+    };
+
+    // 1. Oblivious D=6 & D=8 scalar L2
+    let ob_d6 = bench_train_case(
+        "oblivious-d6-l2",
+        BoostingConfig::l2()
+            .with_oblivious(6)
+            .with_n_estimators(n_est)
+            .with_learning_rate(0.1)
+            .with_min_child_samples(10)
+            .with_deterministic(true)
+            .with_seed(seed ^ 0x0301),
+        &data.y_reg_f32,
+        "Oblivious(6), L2",
+    )?;
+    let ob_d8 = bench_train_case(
+        "oblivious-d8-l2",
+        BoostingConfig::l2()
+            .with_oblivious(8)
+            .with_n_estimators(n_est)
+            .with_learning_rate(0.1)
+            .with_min_child_samples(10)
+            .with_deterministic(true)
+            .with_seed(seed ^ 0x0302),
+        &data.y_reg_f32,
+        "Oblivious(8), L2",
+    )?;
+
+    // 2. Oblivious D=6 VectorLeaf (K=7) & FlatTree LeafWise VectorLeaf (K=7)
+    let ob_vl_mc7 = bench_train_case(
+        "oblivious-d6-vl-mc7",
+        BoostingConfig::multiclass(7)
+            .with_oblivious(6)
+            .with_multi_output_strategy(MultiOutputStrategy::VectorLeaf)
+            .with_n_estimators(n_est_mc)
+            .with_learning_rate(0.1)
+            .with_min_child_samples(10)
+            .with_deterministic(true)
+            .with_seed(seed ^ 0x0303),
+        &y_mc7,
+        "Oblivious(6), VectorLeaf, K=7",
+    )?;
+    let flat_vl_mc7 = bench_train_case(
+        "flattree-vl-mc7",
+        BoostingConfig::multiclass(7)
+            .with_leaf_wise(31, Some(6))
+            .with_multi_output_strategy(MultiOutputStrategy::VectorLeaf)
+            .with_n_estimators(n_est_mc)
+            .with_learning_rate(0.1)
+            .with_min_child_samples(10)
+            .with_deterministic(true)
+            .with_seed(seed ^ 0x0304),
+        &y_mc7,
+        "LeafWise(31,d=6), VectorLeaf, K=7",
+    )?;
+
+    // 3. New v0.3 Objectives: Gamma, MultiRMSE, MultiQuantile, NormalNLL
+    let _gamma_m = bench_train_case(
+        "gamma",
+        BoostingConfig::gamma()
+            .with_leaf_wise(31, Some(6))
+            .with_n_estimators(n_est)
+            .with_learning_rate(0.1)
+            .with_min_child_samples(10)
+            .with_deterministic(true)
+            .with_seed(seed ^ 0x0305),
+        &data.y_pos_f32,
+        "ObjectiveSpec::Gamma",
+    )?;
+    let _mrmse_m = bench_train_case(
+        "multi-rmse-k3",
+        BoostingConfig::multi_rmse(3)
+            .with_leaf_wise(31, Some(6))
+            .with_multi_output_strategy(MultiOutputStrategy::VectorLeaf)
+            .with_n_estimators(n_est_mc)
+            .with_learning_rate(0.1)
+            .with_min_child_samples(10)
+            .with_deterministic(true)
+            .with_seed(seed ^ 0x0306),
+        &y_multi3,
+        "MultiRMSE(K=3), VectorLeaf",
+    )?;
+    let _mq_m = bench_train_case(
+        "multi-quantile-k3",
+        BoostingConfig::multi_quantile(vec![0.1, 0.5, 0.9])
+            .with_leaf_wise(31, Some(6))
+            .with_multi_output_strategy(MultiOutputStrategy::VectorLeaf)
+            .with_n_estimators(n_est_mc)
+            .with_learning_rate(0.1)
+            .with_min_child_samples(10)
+            .with_deterministic(true)
+            .with_seed(seed ^ 0x0307),
+        &data.y_reg_f32,
+        "MultiQuantile([0.1,0.5,0.9]), VectorLeaf",
+    )?;
+    let _nnll_m = bench_train_case(
+        "normal-nll",
+        BoostingConfig::normal_nll()
+            .with_leaf_wise(31, Some(6))
+            .with_multi_output_strategy(MultiOutputStrategy::VectorLeaf)
+            .with_n_estimators(n_est)
+            .with_learning_rate(0.1)
+            .with_min_child_samples(10)
+            .with_deterministic(true)
+            .with_seed(seed ^ 0x0308),
+        &data.y_reg_f32,
+        "NormalNLL([mu,log_sigma]), VectorLeaf",
+    )?;
+
+    // 4. fit_continue + FitOptions::with_train_rows (half + half == full 0-ULP check)
+    {
+        let kinds = vec![FeatureKind::Numerical; n_cols];
+        let (qds, mappers) = arborsum::QuantizedDataset::from_block(
+            RowBlockView::from(rm_tr),
+            &kinds,
+            &BinningConfig::default(),
+            &DeterminismConfig::default(),
+            pool_nt,
+        )?;
+        let sub_n = (n_rows * 4) / 5;
+        let train_rows: Vec<u32> = (0..sub_n as u32).collect();
+        let half = (n_est / 2).max(2);
+        let cont_cfg = BoostingConfig::l2()
+            .with_leaf_wise(31, Some(6))
+            .with_n_estimators(half)
+            .with_learning_rate(0.1)
+            .with_min_child_samples(10)
+            .with_deterministic(true)
+            .with_seed(seed ^ 0x0309);
+        let b1 = GbdtBooster::new(cont_cfg.clone().with_threads(1))?;
+        let bnt = GbdtBooster::new(cont_cfg.with_threads(n_threads))?;
+        let opts = FitOptions::new().with_train_rows(&train_rows);
+        let base_m =
+            bnt.fit_quantized_with_options(&qds, &mappers, &data.y_reg_f32[..sub_n], opts)?;
+
+        let mut c1_opt = None;
+        let t1 = time_median_ms(warmups, repeats, || {
+            let m = b1.fit_continue_with_options(
+                &base_m,
+                &qds,
+                &mappers,
+                &data.y_reg_f32[..sub_n],
+                half,
+                opts,
+            )?;
+            black_box(m.num_trees());
+            c1_opt = Some(m);
+            Ok(())
+        })?;
+        let mut cnt_opt = None;
+        let tnt = time_median_ms(warmups, repeats, || {
+            let m = bnt.fit_continue_with_options(
+                &base_m,
+                &qds,
+                &mappers,
+                &data.y_reg_f32[..sub_n],
+                half,
+                opts,
+            )?;
+            black_box(m.num_trees());
+            cnt_opt = Some(m);
+            Ok(())
+        })?;
+        let c1 = c1_opt.ok_or_else(|| ArborError::InvalidData {
+            context: "v02_bench::fit_continue",
+            reason: "missing 1T continued model".to_string(),
+        })?;
+        let cnt = cnt_opt.ok_or_else(|| ArborError::InvalidData {
+            context: "v02_bench::fit_continue",
+            reason: "missing NT continued model".to_string(),
+        })?;
+        let full_one_shot = GbdtBooster::new(
+            BoostingConfig::l2()
+                .with_leaf_wise(31, Some(6))
+                .with_n_estimators(half * 2)
+                .with_learning_rate(0.1)
+                .with_min_child_samples(10)
+                .with_deterministic(true)
+                .with_seed(seed ^ 0x0309)
+                .with_threads(n_threads),
+        )?
+        .fit_quantized_with_options(&qds, &mappers, &data.y_reg_f32[..sub_n], opts)?;
+        let zero_ulp =
+            c1.ensemble() == cnt.ensemble() && cnt.ensemble() == full_one_shot.ensemble();
+        v03_training.push(V02TrainEntry {
+            case_id: "fit-continue-and-subset".to_string(),
+            n_rows: sub_n,
+            n_cols,
+            num_trees: cnt.num_trees(),
+            fit_1t_ms: t1,
+            fit_nt_ms: tnt,
+            scaling_speedup: safe_ratio(t1, tnt),
+            zero_ulp_1t_vs_nt: zero_ulp,
+            detail: format!("with_train_rows({sub_n}) + fit_continue(+{half}) == one-shot"),
+        });
+    }
+
+    // 5. Inference comparisons: FlatTree vs Oblivious (D=6, D=8, mc-7 VectorLeaf) on RowMajor & ColMajor
+    let flat_d6 = GbdtBooster::new(
+        BoostingConfig::l2()
+            .with_leaf_wise(64, Some(6))
+            .with_n_estimators(n_est)
+            .with_learning_rate(0.1)
+            .with_min_child_samples(10)
+            .with_deterministic(true)
+            .with_seed(seed ^ 0x0301)
+            .with_threads(n_threads),
+    )?
+    .fit_row_major_f32(rm_tr, &data.y_reg_f32)?;
+
+    let flat_d8 = GbdtBooster::new(
+        BoostingConfig::l2()
+            .with_leaf_wise(255, Some(8))
+            .with_n_estimators(n_est)
+            .with_learning_rate(0.1)
+            .with_min_child_samples(10)
+            .with_deterministic(true)
+            .with_seed(seed ^ 0x0302)
+            .with_threads(n_threads),
+    )?
+    .fit_row_major_f32(rm_tr, &data.y_reg_f32)?;
+
+    let flat_sep_mc7 = GbdtBooster::new(
+        BoostingConfig::multiclass(7)
+            .with_leaf_wise(64, Some(6))
+            .with_n_estimators(n_est_mc)
+            .with_learning_rate(0.1)
+            .with_min_child_samples(10)
+            .with_deterministic(true)
+            .with_seed(seed ^ 0x0303)
+            .with_threads(n_threads),
+    )?
+    .fit_row_major_f32(rm_tr, &y_mc7)?;
+
+    let mut bench_predict_pair = |case_id: &str,
+                                  model: &GbdtModel,
+                                  flat_ref_rm: Option<(f64, f64)>,
+                                  flat_ref_cm: Option<(f64, f64)>|
+     -> arborsum::Result<((f64, f64), (f64, f64))> {
+        let ens = model.ensemble();
+        let k_out = ens.num_outputs();
+        let mut rm_seq = vec![0.0_f64; n_eval * k_out];
+        let mut rm_par = vec![0.0_f64; n_eval * k_out];
+        let rm_1t = time_median_ms(warmups, repeats, || {
+            ens.predict_block_seq_into(RowBlockView::from(rm_ev), true, &mut rm_seq)?;
+            black_box(&rm_seq);
+            Ok(())
+        })?;
+        let rm_nt = time_median_ms(warmups, repeats, || {
+            ens.predict_block_into(RowBlockView::from(rm_ev), true, &mut rm_par, pool_nt)?;
+            black_box(&rm_par);
+            Ok(())
+        })?;
+        let rm_ok = assert_f64_slice_bit_exact("v02_bench::v03_pred_rm", &rm_seq, &rm_par).is_ok();
+        v03_predict.push(V02ObliviousPredictEntry {
+            case_id: case_id.to_string(),
+            view: "row-major-f32".to_string(),
+            n_rows: n_eval,
+            n_cols,
+            num_trees: ens.num_trees(),
+            num_outputs: k_out,
+            time_1t_ms: rm_1t,
+            time_nt_ms: rm_nt,
+            mrows_per_sec_1t: safe_ratio(n_eval as f64, rm_1t * 1_000.0),
+            mrows_per_sec_nt: safe_ratio(n_eval as f64, rm_nt * 1_000.0),
+            scaling_speedup: safe_ratio(rm_1t, rm_nt),
+            speedup_vs_flat_1t: flat_ref_rm.map(|(f1, _)| safe_ratio(f1, rm_1t)),
+            speedup_vs_flat_nt: flat_ref_rm.map(|(_, fn_)| safe_ratio(fn_, rm_nt)),
+            zero_ulp_exact: rm_ok,
+        });
+
+        let mut cm_seq = vec![0.0_f64; n_eval * k_out];
+        let mut cm_par = vec![0.0_f64; n_eval * k_out];
+        let cm_1t = time_median_ms(warmups, repeats, || {
+            ens.predict_block_seq_into(RowBlockView::from(cm_ev), true, &mut cm_seq)?;
+            black_box(&cm_seq);
+            Ok(())
+        })?;
+        let cm_nt = time_median_ms(warmups, repeats, || {
+            ens.predict_block_into(RowBlockView::from(cm_ev), true, &mut cm_par, pool_nt)?;
+            black_box(&cm_par);
+            Ok(())
+        })?;
+        let cm_ok = assert_f64_slice_bit_exact("v02_bench::v03_pred_cm", &cm_seq, &cm_par).is_ok()
+            && assert_f64_slice_bit_exact("v02_bench::v03_pred_cm_rm", &rm_seq, &cm_seq).is_ok();
+        v03_predict.push(V02ObliviousPredictEntry {
+            case_id: case_id.to_string(),
+            view: "col-major-f32-packed".to_string(),
+            n_rows: n_eval,
+            n_cols,
+            num_trees: ens.num_trees(),
+            num_outputs: k_out,
+            time_1t_ms: cm_1t,
+            time_nt_ms: cm_nt,
+            mrows_per_sec_1t: safe_ratio(n_eval as f64, cm_1t * 1_000.0),
+            mrows_per_sec_nt: safe_ratio(n_eval as f64, cm_nt * 1_000.0),
+            scaling_speedup: safe_ratio(cm_1t, cm_nt),
+            speedup_vs_flat_1t: flat_ref_cm.map(|(f1, _)| safe_ratio(f1, cm_1t)),
+            speedup_vs_flat_nt: flat_ref_cm.map(|(_, fn_)| safe_ratio(fn_, cm_nt)),
+            zero_ulp_exact: cm_ok,
+        });
+
+        Ok(((rm_1t, rm_nt), (cm_1t, cm_nt)))
+    };
+
+    let (fd6_rm, fd6_cm) = bench_predict_pair("flat-d6-l2", &flat_d6, None, None)?;
+    let _ = bench_predict_pair("oblivious-d6-l2", &ob_d6, Some(fd6_rm), Some(fd6_cm))?;
+
+    let (fd8_rm, fd8_cm) = bench_predict_pair("flat-d8-l2", &flat_d8, None, None)?;
+    let _ = bench_predict_pair("oblivious-d8-l2", &ob_d8, Some(fd8_rm), Some(fd8_cm))?;
+
+    let (fmc7_rm, fmc7_cm) = bench_predict_pair("flat-sep-mc7", &flat_sep_mc7, None, None)?;
+    let _ = bench_predict_pair("oblivious-vl-mc7", &ob_vl_mc7, Some(fmc7_rm), Some(fmc7_cm))?;
+    let _ = bench_predict_pair(
+        "flattree-vl-mc7",
+        &flat_vl_mc7,
+        Some(fmc7_rm),
+        Some(fmc7_cm),
+    )?;
+
+    // 6. predict_leaf_matrix_into & predict_block_with_range_into (1T seq vs NT pool)
+    {
+        let n_t = ob_d6.num_trees();
+        let mut lm_seq = vec![0u32; n_eval * n_t];
+        let mut lm_par = vec![0u32; n_eval * n_t];
+        let lm_1t = time_median_ms(warmups, repeats, || {
+            ob_d6.predict_leaf_matrix_seq_into(RowBlockView::from(rm_ev), &mut lm_seq)?;
+            black_box(&lm_seq);
+            Ok(())
+        })?;
+        let lm_nt = time_median_ms(warmups, repeats, || {
+            ob_d6.predict_leaf_matrix_into(RowBlockView::from(rm_ev), &mut lm_par, pool_nt)?;
+            black_box(&lm_par);
+            Ok(())
+        })?;
+        v03_predict.push(V02ObliviousPredictEntry {
+            case_id: "predict-leaf-matrix-into".to_string(),
+            view: "row-major-f32".to_string(),
+            n_rows: n_eval,
+            n_cols,
+            num_trees: n_t,
+            num_outputs: 1,
+            time_1t_ms: lm_1t,
+            time_nt_ms: lm_nt,
+            mrows_per_sec_1t: safe_ratio(n_eval as f64, lm_1t * 1_000.0),
+            mrows_per_sec_nt: safe_ratio(n_eval as f64, lm_nt * 1_000.0),
+            scaling_speedup: safe_ratio(lm_1t, lm_nt),
+            speedup_vs_flat_1t: None,
+            speedup_vs_flat_nt: None,
+            zero_ulp_exact: lm_seq == lm_par,
+        });
+
+        let half_t = (n_t / 2).max(1);
+        let mut rng_seq = vec![0.0_f64; n_eval];
+        let mut rng_par = vec![0.0_f64; n_eval];
+        let r_1t = time_median_ms(warmups, repeats, || {
+            ob_d6.predict_block_with_range_seq_into(
+                RowBlockView::from(rm_ev),
+                0..half_t,
+                true,
+                &mut rng_seq,
+            )?;
+            black_box(&rng_seq);
+            Ok(())
+        })?;
+        let r_nt = time_median_ms(warmups, repeats, || {
+            ob_d6.predict_block_with_range_into(
+                RowBlockView::from(rm_ev),
+                0..half_t,
+                true,
+                &mut rng_par,
+                pool_nt,
+            )?;
+            black_box(&rng_par);
+            Ok(())
+        })?;
+        v03_predict.push(V02ObliviousPredictEntry {
+            case_id: "predict-block-with-range-into".to_string(),
+            view: "row-major-f32".to_string(),
+            n_rows: n_eval,
+            n_cols,
+            num_trees: half_t,
+            num_outputs: 1,
+            time_1t_ms: r_1t,
+            time_nt_ms: r_nt,
+            mrows_per_sec_1t: safe_ratio(n_eval as f64, r_1t * 1_000.0),
+            mrows_per_sec_nt: safe_ratio(n_eval as f64, r_nt * 1_000.0),
+            scaling_speedup: safe_ratio(r_1t, r_nt),
+            speedup_vs_flat_1t: None,
+            speedup_vs_flat_nt: None,
+            zero_ulp_exact: assert_f64_slice_bit_exact("v02_bench::range", &rng_seq, &rng_par)
+                .is_ok(),
+        });
+    }
+
+    Ok((v03_training, v03_predict))
 }
 
 // ============================================================================
@@ -2969,13 +3568,399 @@ fn run_forest_suite(
     // M2 Guard (c): Deep `d12` Forest `predict_block_into` (`E1` guard, e.g. `5k x 32`, 100t `d12`).
     let deep_predict = bench_forest_deep_predict(scale, repeats, seed, pool_1t, pool_nt, warmups)?;
 
+    // v0.3 Tier-A Forest training & CSR weighted quantiles benchmarks.
+    let (v03_training, v03_weighted_quantiles) = bench_forest_v03_suite(
+        &data, &kwnt, n_rows, n_cols, n_trees, repeats, seed, warmups, pool_1t, pool_nt,
+    )?;
+
     Ok(V02ForestReport {
         training,
         kernel_weights,
         micro_batch,
         multiclass_missing,
         deep_predict,
+        v03_training,
+        v03_weighted_quantiles,
     })
+}
+
+struct BenchHistMseRule;
+
+impl HistogramSplitRule<()> for BenchHistMseRule {
+    type Scratch = ();
+    type Error = core::convert::Infallible;
+
+    fn make_scratch(&self, _max_bins: usize) -> core::result::Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn score_histogram(
+        &self,
+        node: &HistogramNodeContext<'_>,
+        feature: &FeatureHistogramView<'_>,
+        _ctx: &(),
+        _cat_bitset_out: &mut [u64],
+        _scratch: &mut Self::Scratch,
+    ) -> core::result::Result<Option<HistogramSplitChoice>, Self::Error> {
+        let k_fin = feature.meta.num_non_missing_bins() as usize;
+        if k_fin < 2 {
+            return Ok(None);
+        }
+        let total_n = node.structure_rows.len() as u32;
+        let (miss_g, miss_h, miss_n) = match feature.meta.missing_bin {
+            Some(mb) => {
+                let idx = mb as usize;
+                (
+                    feature.bins[idx].sum_grad,
+                    feature.bins[idx].sum_hess,
+                    feature.counts[idx],
+                )
+            }
+            None => (0.0, 0.0, 0),
+        };
+        let mut best: Option<HistogramSplitChoice> = None;
+        let mut gl = 0.0_f64;
+        let mut hl = 0.0_f64;
+        let mut nl = 0u32;
+        for b in 0..(k_fin - 1) {
+            gl += feature.bins[b].sum_grad;
+            hl += feature.bins[b].sum_hess;
+            nl += feature.counts[b];
+            let eval_dir = |dl: Option<bool>, best: &mut Option<HistogramSplitChoice>| {
+                let (l_g, l_h, l_n) = if dl == Some(true) {
+                    (gl + miss_g, hl + miss_h, nl + miss_n)
+                } else {
+                    (gl, hl, nl)
+                };
+                let r_n = total_n.saturating_sub(l_n);
+                if l_n < node.min_samples_leaf || r_n < node.min_samples_leaf {
+                    return;
+                }
+                let r_g = node.sum_grad - l_g;
+                let r_h = node.sum_hess - l_h;
+                if l_h <= 0.0 || r_h <= 0.0 {
+                    return;
+                }
+                let diff = l_g / l_h - r_g / r_h;
+                let score = (l_h * r_h) / (node.sum_hess * node.root_weight) * diff * diff;
+                if score >= node.min_split_score && best.is_none_or(|prev| score > prev.score) {
+                    *best = Some(HistogramSplitChoice {
+                        kind: HistogramSplitKind::Numerical {
+                            threshold_bin: b as u16,
+                        },
+                        default_left: dl,
+                        score,
+                    });
+                }
+            };
+            if miss_n == 0 {
+                eval_dir(None, &mut best);
+            } else {
+                eval_dir(Some(false), &mut best);
+                eval_dir(Some(true), &mut best);
+            }
+        }
+        Ok(best)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bench_forest_v03_suite(
+    data: &SyntheticDenseData,
+    kw: &SparseKernelWeights,
+    n_rows: usize,
+    n_cols: usize,
+    n_trees: u32,
+    repeats: usize,
+    seed: u64,
+    warmups: usize,
+    pool_1t: &ThreadPool,
+    pool_nt: &ThreadPool,
+) -> arborsum::Result<(Vec<V02TrainEntry>, Option<V02WeightedQuantilesEntry>)> {
+    let n_threads = pool_nt.num_threads();
+    let rm_f32 = RowMajorView::try_new(&data.row_major_f32, n_rows, n_cols)?;
+    let mut v03_training = Vec::with_capacity(4);
+
+    // 1. Exact ExtraTreesRegressor
+    {
+        let base = ExtraTreesConfig::default()
+            .with_n_trees(n_trees)
+            .with_split_strategy(SplitStrategy::Exact)
+            .with_max_depth(8)
+            .with_min_samples_leaf(4)
+            .with_max_features(MaxFeatures::Sqrt)
+            .with_seed(seed ^ 0x03F1);
+        let m1_cfg = ExtraTreesRegressor::new(base.with_threads(1))?;
+        let mnt_cfg = ExtraTreesRegressor::new(base.with_threads(n_threads))?;
+        let mut m1_opt = None;
+        let t1 = time_median_ms(warmups, repeats, || {
+            let m = m1_cfg.fit_row_major_f32(rm_f32, &data.y_reg_f32)?;
+            black_box(m.ensemble().num_trees());
+            m1_opt = Some(m);
+            Ok(())
+        })?;
+        let mut mnt_opt = None;
+        let tnt = time_median_ms(warmups, repeats, || {
+            let m = mnt_cfg.fit_row_major_f32(rm_f32, &data.y_reg_f32)?;
+            black_box(m.ensemble().num_trees());
+            mnt_opt = Some(m);
+            Ok(())
+        })?;
+        let m1 = m1_opt.ok_or_else(|| ArborError::InvalidData {
+            context: "v02_bench::forest_v03",
+            reason: "missing 1T et-reg-exact".to_string(),
+        })?;
+        let mnt = mnt_opt.ok_or_else(|| ArborError::InvalidData {
+            context: "v02_bench::forest_v03",
+            reason: "missing NT et-reg-exact".to_string(),
+        })?;
+        let p1 = m1.predict_row_major_f32(rm_f32)?;
+        let pnt = mnt.predict_row_major_f32(rm_f32)?;
+        v03_training.push(V02TrainEntry {
+            case_id: "et-reg-exact".to_string(),
+            n_rows,
+            n_cols,
+            num_trees: mnt.ensemble().num_trees(),
+            fit_1t_ms: t1,
+            fit_nt_ms: tnt,
+            scaling_speedup: safe_ratio(t1, tnt),
+            zero_ulp_1t_vs_nt: assert_f64_slice_bit_exact("v02_bench::et_reg_exact", &p1, &pnt)
+                .is_ok(),
+            detail: "SplitStrategy::Exact, O(m) min/max".to_string(),
+        });
+    }
+
+    // 2. Exact ExtraTreesClassifier
+    {
+        let base = ExtraTreesConfig::default()
+            .with_n_trees(n_trees)
+            .with_split_strategy(SplitStrategy::Exact)
+            .with_max_depth(8)
+            .with_min_samples_leaf(4)
+            .with_max_features(MaxFeatures::Sqrt)
+            .with_seed(seed ^ 0x03F2);
+        let m1_cfg =
+            ExtraTreesClassifier::new(base.with_threads(1), ClassificationCriterion::Gini)?;
+        let mnt_cfg =
+            ExtraTreesClassifier::new(base.with_threads(n_threads), ClassificationCriterion::Gini)?;
+        let mut m1_opt = None;
+        let t1 = time_median_ms(warmups, repeats, || {
+            let m = m1_cfg.fit_row_major_f32(rm_f32, &data.y_multiclass_f32)?;
+            black_box(m.ensemble().num_trees());
+            m1_opt = Some(m);
+            Ok(())
+        })?;
+        let mut mnt_opt = None;
+        let tnt = time_median_ms(warmups, repeats, || {
+            let m = mnt_cfg.fit_row_major_f32(rm_f32, &data.y_multiclass_f32)?;
+            black_box(m.ensemble().num_trees());
+            mnt_opt = Some(m);
+            Ok(())
+        })?;
+        let m1 = m1_opt.ok_or_else(|| ArborError::InvalidData {
+            context: "v02_bench::forest_v03",
+            reason: "missing 1T et-clf-exact".to_string(),
+        })?;
+        let mnt = mnt_opt.ok_or_else(|| ArborError::InvalidData {
+            context: "v02_bench::forest_v03",
+            reason: "missing NT et-clf-exact".to_string(),
+        })?;
+        let mut p1 = vec![0.0_f64; n_rows * m1.num_classes()];
+        let mut pnt = vec![0.0_f64; n_rows * mnt.num_classes()];
+        m1.predict_proba_block_into(RowBlockView::from(rm_f32), &mut p1, pool_1t)?;
+        mnt.predict_proba_block_into(RowBlockView::from(rm_f32), &mut pnt, pool_nt)?;
+        v03_training.push(V02TrainEntry {
+            case_id: "et-clf-exact".to_string(),
+            n_rows,
+            n_cols,
+            num_trees: mnt.ensemble().num_trees(),
+            fit_1t_ms: t1,
+            fit_nt_ms: tnt,
+            scaling_speedup: safe_ratio(t1, tnt),
+            zero_ulp_1t_vs_nt: assert_f64_slice_bit_exact("v02_bench::et_clf_exact", &p1, &pnt)
+                .is_ok(),
+            detail: "SplitStrategy::Exact, Gini, K=4".to_string(),
+        });
+    }
+
+    // 3. HistogramCustomForestBuilder with custom MSE HistogramSplitRule + IdentityRelabeler
+    {
+        let base = HistogramCustomForestBuilder::new(n_trees)
+            .with_max_depth(8)
+            .with_min_samples_leaf(4)
+            .with_max_features(MaxFeatures::Sqrt)
+            .with_leaf_membership(true)
+            .with_seed(seed ^ 0x03F3);
+        let b1 = base.with_threads(1);
+        let bnt = base.with_threads(n_threads);
+        let mut m1_opt = None;
+        let t1 = time_median_ms(warmups, repeats, || {
+            let m = b1
+                .fit_block_with_pool(
+                    RowBlockView::from(rm_f32),
+                    &BenchHistMseRule,
+                    &IdentityRelabeler,
+                    &(),
+                    ForestFitOptions::new(),
+                    Some(&data.y_reg_f64),
+                    pool_1t,
+                )
+                .map_err(|e| match e {
+                    HistogramCustomFitError::Arbor(a) => a,
+                    HistogramCustomFitError::Rule(x) | HistogramCustomFitError::Relabeler(x) => {
+                        match x {}
+                    }
+                })?;
+            black_box(m.num_trees());
+            m1_opt = Some(m);
+            Ok(())
+        })?;
+        let mut mnt_opt = None;
+        let tnt = time_median_ms(warmups, repeats, || {
+            let m = bnt
+                .fit_block_with_pool(
+                    RowBlockView::from(rm_f32),
+                    &BenchHistMseRule,
+                    &IdentityRelabeler,
+                    &(),
+                    ForestFitOptions::new(),
+                    Some(&data.y_reg_f64),
+                    pool_nt,
+                )
+                .map_err(|e| match e {
+                    HistogramCustomFitError::Arbor(a) => a,
+                    HistogramCustomFitError::Rule(x) | HistogramCustomFitError::Relabeler(x) => {
+                        match x {}
+                    }
+                })?;
+            black_box(m.num_trees());
+            mnt_opt = Some(m);
+            Ok(())
+        })?;
+        let m1 = m1_opt.ok_or_else(|| ArborError::InvalidData {
+            context: "v02_bench::forest_v03",
+            reason: "missing 1T histogram-custom".to_string(),
+        })?;
+        let mnt = mnt_opt.ok_or_else(|| ArborError::InvalidData {
+            context: "v02_bench::forest_v03",
+            reason: "missing NT histogram-custom".to_string(),
+        })?;
+        let mut p1 = vec![0.0_f64; n_rows];
+        let mut pnt = vec![0.0_f64; n_rows];
+        m1.predict_block_seq_into(RowBlockView::from(rm_f32), &mut p1)?;
+        mnt.predict_block_into(RowBlockView::from(rm_f32), &mut pnt, pool_nt)?;
+        v03_training.push(V02TrainEntry {
+            case_id: "histogram-custom-mse".to_string(),
+            n_rows,
+            n_cols,
+            num_trees: mnt.num_trees(),
+            fit_1t_ms: t1,
+            fit_nt_ms: tnt,
+            scaling_speedup: safe_ratio(t1, tnt),
+            zero_ulp_1t_vs_nt: assert_f64_slice_bit_exact("v02_bench::hist_custom", &p1, &pnt)
+                .is_ok(),
+            detail: "HistogramCustomForestBuilder + IdentityRelabeler".to_string(),
+        });
+    }
+
+    // 4. SamplingStrategy::Clustered + HonestConfig + paired_group_size + TreeGroupProvenance
+    {
+        let paired_trees = (n_trees / 2).max(2) * 2;
+        let cluster_ids: Vec<u32> = (0..n_rows).map(|r| (r / 8) as u32).collect();
+        let strategy = SamplingStrategy::Clustered { cluster_ids };
+        let base = RandomForestConfig::default()
+            .with_n_trees(paired_trees)
+            .with_max_depth(8)
+            .with_min_samples_leaf(4)
+            .with_max_features(MaxFeatures::Sqrt)
+            .with_bootstrap(false)
+            .with_max_samples(SubsampleSpec::Fraction(0.5))
+            .with_honesty(HonestConfig::new(0.5))
+            .with_paired_group_size(2)
+            .with_leaf_membership(true)
+            .with_seed(seed ^ 0x03F4);
+        let m1_cfg = RandomForestRegressor::new(base.with_threads(1))?;
+        let mnt_cfg = RandomForestRegressor::new(base.with_threads(n_threads))?;
+        let opts = ForestFitOptions::new().with_sampling_strategy(&strategy);
+        let mut m1_opt = None;
+        let t1 = time_median_ms(warmups, repeats, || {
+            let m = m1_cfg.fit_block(RowBlockView::from(rm_f32), &data.y_reg_f32, opts)?;
+            black_box(m.ensemble().num_trees());
+            m1_opt = Some(m);
+            Ok(())
+        })?;
+        let mut mnt_opt = None;
+        let tnt = time_median_ms(warmups, repeats, || {
+            let m = mnt_cfg.fit_block(RowBlockView::from(rm_f32), &data.y_reg_f32, opts)?;
+            black_box(m.ensemble().num_trees());
+            mnt_opt = Some(m);
+            Ok(())
+        })?;
+        let m1 = m1_opt.ok_or_else(|| ArborError::InvalidData {
+            context: "v02_bench::forest_v03",
+            reason: "missing 1T clustered RF".to_string(),
+        })?;
+        let mnt = mnt_opt.ok_or_else(|| ArborError::InvalidData {
+            context: "v02_bench::forest_v03",
+            reason: "missing NT clustered RF".to_string(),
+        })?;
+        let p1 = m1.predict_row_major_f32(rm_f32)?;
+        let pnt = mnt.predict_row_major_f32(rm_f32)?;
+        let prov_ok = m1.group_provenance() == mnt.group_provenance()
+            && mnt
+                .group_provenance()
+                .is_some_and(|p| p.n_groups() == (paired_trees as usize) / 2);
+        v03_training.push(V02TrainEntry {
+            case_id: "rf-clustered-honest-paired".to_string(),
+            n_rows,
+            n_cols,
+            num_trees: mnt.ensemble().num_trees(),
+            fit_1t_ms: t1,
+            fit_nt_ms: tnt,
+            scaling_speedup: safe_ratio(t1, tnt),
+            zero_ulp_1t_vs_nt: prov_ok
+                && assert_f64_slice_bit_exact("v02_bench::clustered_rf", &p1, &pnt).is_ok(),
+            detail: "SamplingStrategy::Clustered, Honest, paired_group_size=2".to_string(),
+        });
+    }
+
+    // 5. SparseKernelWeights::weighted_quantiles_into (1T seq vs NT pool)
+    let alphas = [0.1_f64, 0.5, 0.9];
+    let n_q = kw.n_query_rows();
+    let mut q_seq = vec![0.0_f64; n_q * alphas.len()];
+    let mut q_par = vec![0.0_f64; n_q * alphas.len()];
+    let q_1t_ms = time_median_ms(warmups, repeats, || {
+        kw.weighted_quantiles_seq_into(&data.y_reg_f64, &alphas, &mut q_seq)?;
+        black_box(&q_seq);
+        Ok(())
+    })?;
+    let q_nt_ms = time_median_ms(warmups, repeats, || {
+        kw.weighted_quantiles_into(&data.y_reg_f64, &alphas, &mut q_par, pool_nt)?;
+        black_box(&q_par);
+        Ok(())
+    })?;
+    let mut monotone_ok = true;
+    for r in 0..n_q {
+        if !(q_par[r * 3] <= q_par[r * 3 + 1] + 1e-12
+            && q_par[r * 3 + 1] <= q_par[r * 3 + 2] + 1e-12)
+        {
+            monotone_ok = false;
+            break;
+        }
+    }
+    let wq_entry = Some(V02WeightedQuantilesEntry {
+        n_query_rows: n_q,
+        n_alphas: alphas.len(),
+        weights_nnz: kw.nnz(),
+        time_1t_ms: q_1t_ms,
+        time_nt_ms: q_nt_ms,
+        kqueries_per_sec_nt: safe_ratio(n_q as f64, q_nt_ms),
+        scaling_speedup: safe_ratio(q_1t_ms, q_nt_ms),
+        zero_ulp_1t_vs_nt: monotone_ok
+            && assert_f64_slice_bit_exact("v02_bench::weighted_quantiles", &q_seq, &q_par).is_ok(),
+    });
+
+    Ok((v03_training, wq_entry))
 }
 
 fn generate_multiclass_missing_f32(
@@ -3646,6 +4631,12 @@ pub fn run_v02_bench(cfg: &V02BenchConfig) -> arborsum::Result<V02BenchReport> {
         Vec::new()
     };
 
+    let shap_v03_oblivious = if cfg.suite.includes_shap() {
+        run_shap_v03_oblivious_suite(effective_scale, repeats, cfg.seed, &pool_1t, &pool_nt)?
+    } else {
+        Vec::new()
+    };
+
     Ok(V02BenchReport {
         arborsum_version: arborsum::VERSION.to_string(),
         suite: cfg.suite.slug().to_string(),
@@ -3664,7 +4655,154 @@ pub fn run_v02_bench(cfg: &V02BenchConfig) -> arborsum::Result<V02BenchReport> {
         forest,
         shap_interactions,
         shap_deep_linear,
+        shap_v03_oblivious,
     })
+}
+
+fn run_shap_v03_oblivious_suite(
+    scale: V02Scale,
+    repeats: usize,
+    seed: u64,
+    pool_1t: &ThreadPool,
+    pool_nt: &ThreadPool,
+) -> arborsum::Result<Vec<V02ShapObliviousEntry>> {
+    let warmups = usize::from(scale != V02Scale::Smoke);
+    let (n_train, n_eval, n_cols, n_trees) = match scale {
+        V02Scale::Smoke => (400usize, 32usize, 10usize, 8u32),
+        V02Scale::Standard => (4_000usize, 256usize, 16usize, 32u32),
+        V02Scale::Full => (6_000usize, 512usize, 20usize, 48u32),
+    };
+    let n_threads = pool_nt.num_threads();
+    let tr_data = generate_dense_data(n_train, n_cols, seed ^ 0x54A9_0301);
+    let ev_data = generate_dense_data(n_eval, n_cols, seed ^ 0x54A9_0302);
+    let rm_tr = RowMajorView::try_new(&tr_data.row_major_f32, n_train, n_cols)?;
+    let rm_ev = RowMajorView::try_new(&ev_data.row_major_f32, n_eval, n_cols)?;
+    let ev_block = RowBlockView::from(rm_ev);
+
+    let mut y_mc7 = vec![0.0_f32; n_train];
+    for r in 0..n_train {
+        let y = f64::from(tr_data.y_reg_f32[r]);
+        y_mc7[r] = ((((y + 4.5) / 9.0).clamp(0.0, 0.9999) * 7.0).floor() as u32) as f32;
+    }
+
+    let cases: [(&str, BoostingConfig, &[f32]); 3] = [
+        (
+            "oblivious-d6-scalar",
+            BoostingConfig::l2()
+                .with_oblivious(6)
+                .with_n_estimators(n_trees)
+                .with_learning_rate(0.1)
+                .with_min_child_samples(8)
+                .with_deterministic(true)
+                .with_seed(seed ^ 0x54A9_0311)
+                .with_threads(n_threads),
+            &tr_data.y_reg_f32,
+        ),
+        (
+            "oblivious-d6-vl-mc7",
+            BoostingConfig::multiclass(7)
+                .with_oblivious(6)
+                .with_multi_output_strategy(MultiOutputStrategy::VectorLeaf)
+                .with_n_estimators(n_trees)
+                .with_learning_rate(0.1)
+                .with_min_child_samples(8)
+                .with_deterministic(true)
+                .with_seed(seed ^ 0x54A9_0312)
+                .with_threads(n_threads),
+            &y_mc7,
+        ),
+        (
+            "flattree-vl-mc7",
+            BoostingConfig::multiclass(7)
+                .with_leaf_wise(31, Some(6))
+                .with_multi_output_strategy(MultiOutputStrategy::VectorLeaf)
+                .with_n_estimators(n_trees)
+                .with_learning_rate(0.1)
+                .with_min_child_samples(8)
+                .with_deterministic(true)
+                .with_seed(seed ^ 0x54A9_0313)
+                .with_threads(n_threads),
+            &y_mc7,
+        ),
+    ];
+
+    let mut entries = Vec::with_capacity(cases.len());
+    let stride = n_cols + 1;
+    for (case_id, cfg, y_tr) in cases {
+        let model = GbdtBooster::new(cfg)?.fit_row_major_f32(rm_tr, y_tr)?;
+        let ens = model.ensemble();
+        let k_out = ens.num_outputs();
+        let exp_lin = TreeShapExplainer::new(
+            ens,
+            TreeShapConfig {
+                algorithm: TreeShapAlgorithm::Linear,
+                cover_source: CoverSource::Auto,
+                parallelism: ParallelismConfig::default(),
+            },
+        )?;
+        let exp_pd = TreeShapExplainer::new(
+            ens,
+            TreeShapConfig {
+                algorithm: TreeShapAlgorithm::PathDependent,
+                cover_source: CoverSource::Auto,
+                parallelism: ParallelismConfig::default(),
+            },
+        )?;
+        let buf_len = ShapOutputLayout {
+            n_rows: n_eval,
+            n_features: n_cols,
+        }
+        .checked_multi_output_buffer_len(k_out)?;
+        let mut out_1t = vec![0.0_f64; buf_len];
+        let mut out_nt = vec![0.0_f64; buf_len];
+        let mut out_pd = vec![0.0_f64; buf_len];
+
+        let time_1t_ms = time_median_ms(warmups, repeats, || {
+            exp_lin.explain_block_into(ev_block, &mut out_1t, pool_1t)?;
+            black_box(&out_1t);
+            Ok(())
+        })?;
+        let time_nt_ms = time_median_ms(warmups, repeats, || {
+            exp_lin.explain_block_into(ev_block, &mut out_nt, pool_nt)?;
+            black_box(&out_nt);
+            Ok(())
+        })?;
+        exp_pd.explain_block_into(ev_block, &mut out_pd, pool_nt)?;
+
+        let zero_ulp = assert_f64_slice_bit_exact("v02_bench::shap_v03", &out_1t, &out_nt).is_ok();
+        let mut max_lin_vs_pd_err = 0.0_f64;
+        for (&a, &b) in out_nt.iter().zip(&out_pd) {
+            max_lin_vs_pd_err = max_lin_vs_pd_err.max((a - b).abs());
+        }
+        let mut raw_preds = vec![0.0_f64; n_eval * k_out];
+        ens.predict_block_seq_into(ev_block, true, &mut raw_preds)?;
+        let mut max_eff_err = 0.0_f64;
+        for r in 0..n_eval {
+            for k in 0..k_out {
+                let base = (r * k_out + k) * stride;
+                let sum_k = neumaier_sum(&out_nt[base..base + stride])?;
+                max_eff_err = max_eff_err.max((sum_k - raw_preds[r * k_out + k]).abs());
+            }
+        }
+        entries.push(V02ShapObliviousEntry {
+            case_id: case_id.to_string(),
+            n_features: n_cols,
+            n_trees: ens.num_trees(),
+            max_depth: ens.max_depth(),
+            num_outputs: k_out,
+            n_eval_rows: n_eval,
+            time_1t_ms,
+            time_nt_ms,
+            us_per_row_1t: (time_1t_ms * 1_000.0) / (n_eval as f64),
+            us_per_row_nt: (time_nt_ms * 1_000.0) / (n_eval as f64),
+            rows_per_sec_nt: safe_ratio(n_eval as f64 * 1_000.0, time_nt_ms),
+            scaling_speedup: safe_ratio(time_1t_ms, time_nt_ms),
+            max_efficiency_err: max_eff_err,
+            max_lin_vs_pd_err,
+            zero_ulp_1t_vs_nt: zero_ulp,
+        });
+    }
+    Ok(entries)
 }
 
 fn render_micro_batch_table(out: &mut String, entries: &[V02MicroBatchEntry]) {
@@ -3919,6 +5057,79 @@ pub fn render_v02_bench_markdown(report: &V02BenchReport) -> String {
             "### 3b. `GbdtModel::*_seq_into` Micro-Batch Predict Sweep\n"
         );
         render_micro_batch_table(&mut out, &g.micro_batch);
+
+        if !g.v03_training.is_empty() {
+            let _ = writeln!(
+                out,
+                "### 3c. `v0.3` GBDT Training (`Oblivious`, `VectorLeaf`, New Objectives, `fit_continue`)\n"
+            );
+            let _ = writeln!(
+                out,
+                "| Case | Shape | Trees | 1T (ms) | NT (ms) | Scaling | 0-ULP | Detail |"
+            );
+            let _ = writeln!(
+                out,
+                "| :--- | ---: | ---: | ---: | ---: | ---: | :---: | :--- |"
+            );
+            for e in &g.v03_training {
+                let _ = writeln!(
+                    out,
+                    "| `{}` | {} x {} | {} | {:.2} | {:.2} | {:.2}x | {} | {} |",
+                    e.case_id,
+                    e.n_rows,
+                    e.n_cols,
+                    e.num_trees,
+                    e.fit_1t_ms,
+                    e.fit_nt_ms,
+                    e.scaling_speedup,
+                    if e.zero_ulp_1t_vs_nt { "PASS" } else { "FAIL" },
+                    e.detail
+                );
+            }
+            out.push('\n');
+        }
+
+        if !g.v03_predict.is_empty() {
+            let _ = writeln!(
+                out,
+                "### 3d. `v0.3` Oblivious, Vector-Leaf, Leaf-Matrix & Range Inference (`1T` & `NT`)\n"
+            );
+            let _ = writeln!(
+                out,
+                "| Case | View | Shape | Trees | `K` | 1T (ms) | NT (ms) | 1T Mrows/s | NT Mrows/s | Scaling | vs Flat 1T | vs Flat NT | 0-ULP |"
+            );
+            let _ = writeln!(
+                out,
+                "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |"
+            );
+            for e in &g.v03_predict {
+                let s1 = e
+                    .speedup_vs_flat_1t
+                    .map_or_else(|| "-".to_string(), |v| format!("{v:.2}x"));
+                let snt = e
+                    .speedup_vs_flat_nt
+                    .map_or_else(|| "-".to_string(), |v| format!("{v:.2}x"));
+                let _ = writeln!(
+                    out,
+                    "| `{}` | `{}` | {} x {} | {} | {} | {:.3} | {:.3} | {:.2} | {:.2} | {:.2}x | {} | {} | {} |",
+                    e.case_id,
+                    e.view,
+                    e.n_rows,
+                    e.n_cols,
+                    e.num_trees,
+                    e.num_outputs,
+                    e.time_1t_ms,
+                    e.time_nt_ms,
+                    e.mrows_per_sec_1t,
+                    e.mrows_per_sec_nt,
+                    e.scaling_speedup,
+                    s1,
+                    snt,
+                    if e.zero_ulp_exact { "PASS" } else { "FAIL" }
+                );
+            }
+            out.push('\n');
+        }
     }
 
     if let Some(f) = &report.forest {
@@ -4046,9 +5257,70 @@ pub fn render_v02_bench_markdown(report: &V02BenchReport) -> String {
             }
             out.push('\n');
         }
+
+        if !f.v03_training.is_empty() {
+            let _ = writeln!(
+                out,
+                "### 4f. `v0.3` Forest Substrate (`Exact ExtraTrees`, `HistogramCustomForestBuilder`, `Clustered` + `TreeGroupProvenance`)\n"
+            );
+            let _ = writeln!(
+                out,
+                "| Case | Shape | Trees | 1T (ms) | NT (ms) | Scaling | 0-ULP | Detail |"
+            );
+            let _ = writeln!(
+                out,
+                "| :--- | ---: | ---: | ---: | ---: | ---: | :---: | :--- |"
+            );
+            for e in &f.v03_training {
+                let _ = writeln!(
+                    out,
+                    "| `{}` | {} x {} | {} | {:.2} | {:.2} | {:.2}x | {} | {} |",
+                    e.case_id,
+                    e.n_rows,
+                    e.n_cols,
+                    e.num_trees,
+                    e.fit_1t_ms,
+                    e.fit_nt_ms,
+                    e.scaling_speedup,
+                    if e.zero_ulp_1t_vs_nt { "PASS" } else { "FAIL" },
+                    e.detail
+                );
+            }
+            out.push('\n');
+        }
+
+        if let Some(wq) = &f.v03_weighted_quantiles {
+            let _ = writeln!(
+                out,
+                "### 4g. `v0.3` `SparseKernelWeights::weighted_quantiles_into` (`1T` & `NT`)\n"
+            );
+            let _ = writeln!(
+                out,
+                "| Queries | Alphas | Weights NNZ | 1T seq (ms) | NT pool (ms) | NT kq/s | Scaling | 0-ULP |"
+            );
+            let _ = writeln!(
+                out,
+                "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |"
+            );
+            let _ = writeln!(
+                out,
+                "| {} | {} | {} | {:.3} | {:.3} | {:.1} | {:.2}x | {} |\n",
+                wq.n_query_rows,
+                wq.n_alphas,
+                wq.weights_nnz,
+                wq.time_1t_ms,
+                wq.time_nt_ms,
+                wq.kqueries_per_sec_nt,
+                wq.scaling_speedup,
+                if wq.zero_ulp_1t_vs_nt { "PASS" } else { "FAIL" }
+            );
+        }
     }
 
-    if !report.shap_interactions.is_empty() || !report.shap_deep_linear.is_empty() {
+    if !report.shap_interactions.is_empty()
+        || !report.shap_deep_linear.is_empty()
+        || !report.shap_v03_oblivious.is_empty()
+    {
         let _ = writeln!(
             out,
             "## Suite 5: SHAP (`explain_interactions_block_into` & Deep `d>64` Dynamic LinearSHAP)\n"
@@ -4112,6 +5384,41 @@ pub fn render_v02_bench_markdown(report: &V02BenchReport) -> String {
                     e.rows_per_sec_nt,
                     e.scaling_speedup,
                     e.max_efficiency_err,
+                    if e.zero_ulp_1t_vs_nt { "PASS" } else { "FAIL" }
+                );
+            }
+            out.push('\n');
+        }
+        if !report.shap_v03_oblivious.is_empty() {
+            let _ = writeln!(
+                out,
+                "### 5c. `v0.3` Oblivious & Vector-Leaf TreeSHAP (`1T` & `NT`)\n"
+            );
+            let _ = writeln!(
+                out,
+                "| Case | `P` | Trees | Depth | `K` | Rows | 1T (ms) | NT (ms) | 1T us/row | NT us/row | Scaling | Eff Err | Lin vs PD | 0-ULP |"
+            );
+            let _ = writeln!(
+                out,
+                "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |"
+            );
+            for e in &report.shap_v03_oblivious {
+                let _ = writeln!(
+                    out,
+                    "| `{}` | {} | {} | {} | {} | {} | {:.2} | {:.2} | {:.1} | {:.1} | {:.2}x | {:.2e} | {:.2e} | {} |",
+                    e.case_id,
+                    e.n_features,
+                    e.n_trees,
+                    e.max_depth,
+                    e.num_outputs,
+                    e.n_eval_rows,
+                    e.time_1t_ms,
+                    e.time_nt_ms,
+                    e.us_per_row_1t,
+                    e.us_per_row_nt,
+                    e.scaling_speedup,
+                    e.max_efficiency_err,
+                    e.max_lin_vs_pd_err,
                     if e.zero_ulp_1t_vs_nt { "PASS" } else { "FAIL" }
                 );
             }
@@ -4213,5 +5520,38 @@ mod tests {
         assert!(md.contains("`et-mc-hist-missing-oob`"));
         assert!(md.contains("### 4e. Deep `d12` Forest Predict"));
         assert!(md.contains("### 5b. Deep `max_depth > 64` Dynamic LinearSHAP"));
+
+        // v0.3 Tier-A smoke guards across GBDT, Forest, and SHAP.
+        let g = report.gbdt.as_ref().expect("gbdt suite");
+        assert_eq!(g.v03_training.len(), 9);
+        for e in &g.v03_training {
+            assert!(e.zero_ulp_1t_vs_nt, "v03_training {}", e.case_id);
+        }
+        assert_eq!(g.v03_predict.len(), 16);
+        for e in &g.v03_predict {
+            assert!(e.zero_ulp_exact, "v03_predict {}/{}", e.case_id, e.view);
+        }
+        assert_eq!(f.v03_training.len(), 4);
+        for e in &f.v03_training {
+            assert!(e.zero_ulp_1t_vs_nt, "forest v03_training {}", e.case_id);
+        }
+        let wq = f
+            .v03_weighted_quantiles
+            .as_ref()
+            .expect("v03_weighted_quantiles");
+        assert!(wq.zero_ulp_1t_vs_nt);
+        assert_eq!(report.shap_v03_oblivious.len(), 3);
+        for e in &report.shap_v03_oblivious {
+            assert!(e.zero_ulp_1t_vs_nt, "shap_v03_oblivious {}", e.case_id);
+            assert!(e.max_efficiency_err < V02_SHAP_EFFICIENCY_TOL);
+            assert!(e.max_lin_vs_pd_err < V02_SHAP_EFFICIENCY_TOL);
+        }
+        assert!(md.contains("### 3c. `v0.3` GBDT Training"));
+        assert!(
+            md.contains("### 3d. `v0.3` Oblivious, Vector-Leaf, Leaf-Matrix & Range Inference")
+        );
+        assert!(md.contains("### 4f. `v0.3` Forest Substrate"));
+        assert!(md.contains("### 4g. `v0.3` `SparseKernelWeights::weighted_quantiles_into`"));
+        assert!(md.contains("### 5c. `v0.3` Oblivious & Vector-Leaf TreeSHAP"));
     }
 }

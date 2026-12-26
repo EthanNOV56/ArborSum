@@ -265,8 +265,8 @@ EOF
     assert_eq!(report.arborsum_version, arborsum::VERSION);
     assert_eq!(report.suite, "ranger");
     assert_eq!(report.scale, "smoke");
-    // 2 smoke dataset tiers x 6 ArborSum entries (rf-reg hist/exact, rf-clf hist/exact, et-reg, et-clf) = 12
-    assert_eq!(report.ranger.len(), 12);
+    // 2 smoke dataset tiers x 8 ArborSum entries (rf-reg hist/exact, rf-clf hist/exact, et-reg hist/exact, et-clf hist/exact) = 16
+    assert_eq!(report.ranger.len(), 16);
     assert!(report.grf_honest.is_empty());
     assert!(report.grf_kernel_weights.is_empty());
     for e in &report.ranger {
@@ -277,6 +277,8 @@ EOF
 
     let md_text = fs::read_to_string(&md_path).expect("read r_rivals md");
     assert_eq!(md_text, render_r_rivals_bench_markdown(&report));
-    assert!(md_text.contains("# ArborSum R Forest & Statistical Forest Rival Benchmark Report"));
+    assert!(md_text.contains(
+        "# ArborSum R Forest (Random Forest, ExtraTrees & Honest Forest) Rival Benchmark Report"
+    ));
     assert!(md_text.contains("## Suite 1: ArborSum (`Hist` & `Exact`) vs R `ranger`"));
 }

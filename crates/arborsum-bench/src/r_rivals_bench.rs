@@ -1,7 +1,7 @@
-//! Cross-ecosystem R forest & statistical forest rival benchmarks comparing `arborsum-forest`
-//! against R `ranger` (Random Forest & ExtraTrees regression/classification across medium and
-//! large scaling tiers) and R `grf` (Honest `regression_forest` + `SparseKernelWeights` vs
-//! `grf::get_forest_weights()`).
+//! Cross-ecosystem R forest (random forest, extra-trees, and honest forest) rival benchmarks
+//! comparing `arborsum-forest` against R `ranger` (Random Forest & ExtraTrees regression /
+//! classification across medium and large scaling tiers) and R `grf` (Honest `regression_forest` +
+//! `SparseKernelWeights` vs `grf::get_forest_weights()`).
 //!
 //! `r_rivals_bench` is implemented entirely in safe Rust (`#![forbid(unsafe_code)]`) with zero
 //! non-test `.unwrap()`/`.expect()`/`panic!()` calls and zero hardcoded machine paths:
@@ -1152,10 +1152,14 @@ fn evaluate_ranger_suite(
             });
         }
 
-        // 3. ExtraTreesRegressor (Histogram vs ranger extratrees)
-        {
+        // 3. ExtraTreesRegressor (Histogram & Exact vs ranger extratrees)
+        for (eng_label, strat) in [
+            ("arborsum-hist", SplitStrategy::Histogram),
+            ("arborsum-exact", SplitStrategy::Exact),
+        ] {
             let base = ExtraTreesConfig::default()
                 .with_n_trees(ds.n_trees)
+                .with_split_strategy(strat)
                 .with_max_depth(ds.max_depth)
                 .with_min_samples_leaf(ds.min_samples_leaf)
                 .with_max_features(MaxFeatures::Sqrt)
@@ -1206,7 +1210,7 @@ fn evaluate_ranger_suite(
                 n_cols: ds.n_cols,
                 n_trees: ds.n_trees,
                 case_id: "et-reg".to_string(),
-                engine: "arborsum-hist".to_string(),
+                engine: eng_label.to_string(),
                 metric_name: "rmse".to_string(),
                 higher_is_better: false,
                 test_metric: test_rmse,
@@ -1257,10 +1261,14 @@ fn evaluate_ranger_suite(
             });
         }
 
-        // 4. ExtraTreesClassifier (Histogram vs ranger extratrees probability forest)
-        {
+        // 4. ExtraTreesClassifier (Histogram & Exact vs ranger extratrees probability forest)
+        for (eng_label, strat) in [
+            ("arborsum-hist", SplitStrategy::Histogram),
+            ("arborsum-exact", SplitStrategy::Exact),
+        ] {
             let base = ExtraTreesConfig::default()
                 .with_n_trees(ds.n_trees)
+                .with_split_strategy(strat)
                 .with_max_depth(ds.max_depth)
                 .with_min_samples_leaf(ds.min_samples_leaf)
                 .with_max_features(MaxFeatures::Sqrt)
@@ -1317,7 +1325,7 @@ fn evaluate_ranger_suite(
                 n_cols: ds.n_cols,
                 n_trees: ds.n_trees,
                 case_id: "et-clf".to_string(),
-                engine: "arborsum-hist".to_string(),
+                engine: eng_label.to_string(),
                 metric_name: "accuracy".to_string(),
                 higher_is_better: true,
                 test_metric: test_acc,
@@ -1936,7 +1944,7 @@ pub fn render_r_rivals_bench_markdown(report: &RRivalsBenchReport) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "# ArborSum R Forest & Statistical Forest Rival Benchmark Report (v{})\n",
+        "# ArborSum R Forest (Random Forest, ExtraTrees & Honest Forest) Rival Benchmark Report (v{})\n",
         report.arborsum_version
     );
     append_environment_markdown(&mut out, &report.environment);
