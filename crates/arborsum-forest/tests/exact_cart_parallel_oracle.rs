@@ -247,6 +247,7 @@ enum BruteNode {
         feature: u32,
         threshold: f64,
         default_left: bool,
+        gain: f64,
         sample_count: u32,
         left: Box<BruteNode>,
         right: Box<BruteNode>,
@@ -514,9 +515,9 @@ fn brute_build_cart(
         feature,
         threshold,
         default_left,
+        gain,
         left_rows,
         right_rows,
-        ..
     }) = best
     else {
         return BruteNode::Leaf {
@@ -558,6 +559,7 @@ fn brute_build_cart(
         feature,
         threshold,
         default_left,
+        gain,
         sample_count,
         left,
         right,
@@ -604,6 +606,7 @@ fn assert_flat_tree_matches_brute(
                 feature,
                 threshold,
                 default_left,
+                gain,
                 sample_count,
                 left,
                 right,
@@ -628,6 +631,15 @@ fn assert_flat_tree_matches_brute(
                 assert_eq!(
                     st.sample_count, *sample_count,
                     "{label} node {idx}: sample_count"
+                );
+                let rel_tol = 1e-13 * gain.abs().max(1.0);
+                assert!(
+                    (st.split_gain - *gain).abs() <= rel_tol,
+                    "{label} node {idx}: split_gain {} vs brute oracle {} (diff {:e} > tol {:e})",
+                    st.split_gain,
+                    gain,
+                    (st.split_gain - *gain).abs(),
+                    rel_tol
                 );
                 check_node(label, nodes, stats, tn.left_child as usize, left);
                 check_node(label, nodes, stats, tn.right_child() as usize, right);
@@ -1647,5 +1659,765 @@ fn exact_forest_workspace_zero_alloc_across_72t_to_1t_pool_switches() {
             ws_rf6.build_trees_zero_alloc(pool).unwrap()
         });
         assert_eq!(got, rf6_leaves, "ws_rf6::{step}: leaf count mismatch");
+    }
+}
+
+// ============================================================================
+// 6. E3 Exact Entropy / EntropyLn Independent Oracle (`K in {2, 3, 4, 7, 16}`),
+//    Weighted & Unweighted, Ties, NaN Missingness, Categorical `m > 8`
+// ============================================================================
+
+#[test]
+fn exact_entropy_and_entropy_ln_independent_oracle_k2_k3_k4_k7_k16() {
+    let _guard = ALLOC_TEST_GATE.read().unwrap_or_else(|e| e.into_inner());
+
+    let pool1 = ThreadPool::new(1).unwrap();
+    let pool4 = ThreadPool::new(4).unwrap();
+    let pool14 = ThreadPool::new(14).unwrap();
+
+    // `n_rows = 288 > MIN_PARALLEL_CART_NODE_SAMPLES (256)` exercises parallel Exact CART on 4T/14T.
+    let n_rows = 288usize;
+    let n_cols = 8usize;
+    let mut rng = Xoshiro256PlusPlus::from_seed(0xE323_4716);
+    let mut x_f32 = vec![0.0_f32; n_rows * n_cols];
+    let mut x_f64 = vec![0.0_f64; n_rows * n_cols];
+    let mut weights = vec![1.0_f64; n_rows];
+
+    for r in 0..n_rows {
+        weights[r] = 0.15 + 3.7 * rng.next_f64();
+        for c in 0..n_cols {
+            let v: f32 = if c == 1 && r % 7 == 0 {
+                // Single finite value + NaN (pure missing-isolation candidate).
+                f32::NAN
+            } else if c == 1 {
+                2.25_f32
+            } else if (r * 11 + c * 5) % 17 == 0 {
+                f32::NAN
+            } else if c == 2 || (r + c) % 9 == 0 {
+                // Heavy ties (including multi-class tie groups!).
+                ((r % 6) as f32) * 0.5 - 1.25
+            } else {
+                ((rng.next_f64() * 2.0 - 1.0) * (1.0 + 0.17 * (c as f64))) as f32
+            };
+            x_f32[r * n_cols + c] = v;
+            x_f64[r * n_cols + c] = f64::from(v);
+        }
+    }
+
+    let view_f32 = RowMajorView::try_new(&x_f32, n_rows, n_cols).unwrap();
+    let view_f64 = RowMajorView::try_new(&x_f64, n_rows, n_cols).unwrap();
+    let all_rows: Vec<usize> = (0..n_rows).collect();
+    let unit_w = vec![1.0_f64; n_rows];
+
+    for &k in &[2usize, 3, 4, 7, 16] {
+        let mut y = vec![0.0_f64; n_rows];
+        for r in 0..n_rows {
+            let f0 = if x_f64[r * n_cols].is_nan() {
+                1.4
+            } else {
+                x_f64[r * n_cols]
+            };
+            let f2 = if x_f64[r * n_cols + 2].is_nan() {
+                -0.6
+            } else {
+                x_f64[r * n_cols + 2]
+            };
+            let f5 = if x_f64[r * n_cols + 5].is_nan() {
+                0.8
+            } else {
+                x_f64[r * n_cols + 5]
+            };
+            // Deterministic signal mixing continuous cuts, ties, and missingness across all K classes.
+            let raw = ((f0 * 2.3 + f2 * 1.1 - f5 * 1.7 + 4.0) * (k as f64) * 0.37).floor();
+            let cls = (raw.rem_euclid(k as f64) as usize) % k;
+            y[r] = cls as f64;
+        }
+        // Guarantee every class `0..k` appears at least twice so `num_classes == k`.
+        for c in 0..k {
+            y[c] = c as f64;
+            y[k + c] = c as f64;
+        }
+
+        for (w_label, use_weights) in [("unweighted", false), ("weighted", true)] {
+            let w_ref = if use_weights { &weights } else { &unit_w };
+            let root_w: f64 = w_ref.iter().sum();
+
+            for (cname, crit) in [
+                ("Entropy", ClassificationCriterion::Entropy),
+                ("EntropyLn", ClassificationCriterion::EntropyLn),
+            ] {
+                let brute = brute_build_cart(
+                    &all_rows,
+                    &x_f64,
+                    n_cols,
+                    &y,
+                    w_ref,
+                    root_w,
+                    0,
+                    3,
+                    2,
+                    4,
+                    1e-15,
+                    BruteTask::Classification {
+                        criterion: crit,
+                        num_classes: k,
+                    },
+                );
+
+                let cfg = CartConfig::default()
+                    .with_split_strategy(SplitStrategy::Exact)
+                    .with_max_depth(3)
+                    .with_min_samples_leaf(4)
+                    .with_deterministic(true)
+                    .with_seed(0xE3 + k as u64);
+                let clf = CartClassifier::new(cfg, crit).unwrap();
+
+                let mut baseline: Option<TreeEnsemble> = None;
+                for (vname, view) in [
+                    ("F32", RowBlockView::RowMajorF32(view_f32)),
+                    ("F64", RowBlockView::RowMajorF64(view_f64)),
+                ] {
+                    for pool in [&pool1, &pool4, &pool14] {
+                        let opts = if use_weights {
+                            ForestFitOptions::default().with_sample_weight_f64(&weights)
+                        } else {
+                            ForestFitOptions::default()
+                        };
+                        let fitted = clf.fit_block_f64_with_pool(view, &y, opts, pool).unwrap();
+                        let lbl = format!(
+                            "E3Oracle::K={k}::{w_label}::{cname}::{vname}::T={}",
+                            pool.num_threads()
+                        );
+                        assert_eq!(fitted.num_classes(), k, "{lbl}: num_classes");
+                        assert_flat_tree_matches_brute(
+                            &lbl,
+                            fitted.ensemble(),
+                            &brute,
+                            &x_f64,
+                            n_cols,
+                        );
+                        if let Some(ref base) = baseline {
+                            assert_ensemble_zero_ulp(&lbl, base, fitted.ensemble());
+                        } else {
+                            baseline = Some(fitted.ensemble().clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Also verify Exact Categorical `m > 8` (`cardinality = 14`, `K = 4`, weighted & unweighted,
+    // with `NaN` missingness) under `Entropy` and `EntropyLn` for `1T == 14T` `0`-ULP determinism
+    // and Huygens split-gain identity (`<= 1e-13`).
+    let mut x_cat = x_f64.clone();
+    let mut kinds = vec![FeatureKind::Numerical; n_cols];
+    kinds[3] = FeatureKind::Categorical { cardinality: 14 };
+    kinds[6] = FeatureKind::Categorical { cardinality: 12 };
+    let mut y_k4 = vec![0.0_f64; n_rows];
+    for r in 0..n_rows {
+        let cat3 = (r * 5 + 1) % 14;
+        let cat6 = (r * 3 + 2) % 12;
+        x_cat[r * n_cols + 3] = if r % 13 == 0 { f64::NAN } else { cat3 as f64 };
+        x_cat[r * n_cols + 6] = if r % 19 == 0 { f64::NAN } else { cat6 as f64 };
+        y_k4[r] = ((cat3 / 4 + usize::from(cat6 >= 6)) % 4) as f64;
+    }
+    let cat_view = RowMajorView::try_new(&x_cat, n_rows, n_cols).unwrap();
+    for use_weights in [false, true] {
+        for crit in [
+            ClassificationCriterion::Entropy,
+            ClassificationCriterion::EntropyLn,
+        ] {
+            let cfg = CartConfig::default()
+                .with_split_strategy(SplitStrategy::Exact)
+                .with_max_depth(4)
+                .with_min_samples_leaf(3)
+                .with_deterministic(true)
+                .with_seed(0xCA7E);
+            let clf = CartClassifier::new(cfg, crit).unwrap();
+            let make_opts = || {
+                let o = ForestFitOptions::default().with_feature_kinds(&kinds);
+                if use_weights {
+                    o.with_sample_weight_f64(&weights)
+                } else {
+                    o
+                }
+            };
+            let m1 = clf
+                .fit_block_f64_with_pool(
+                    RowBlockView::RowMajorF64(cat_view),
+                    &y_k4,
+                    make_opts(),
+                    &pool1,
+                )
+                .unwrap();
+            let m14 = clf
+                .fit_block_f64_with_pool(
+                    RowBlockView::RowMajorF64(cat_view),
+                    &y_k4,
+                    make_opts(),
+                    &pool14,
+                )
+                .unwrap();
+            assert_ensemble_zero_ulp(
+                &format!("E3Cat(m>8,{crit:?},w={use_weights})"),
+                m1.ensemble(),
+                m14.ensemble(),
+            );
+            // Verify Huygens gain conservation on every internal node of tree 0.
+            let t0 = &m1.ensemble().trees()[0];
+            let imps = m1.tree_node_impurities(0).unwrap();
+            let stats = t0.stats().unwrap();
+            let root_w = stats[0].sum_hess;
+            for (nid, node) in t0.nodes().iter().enumerate() {
+                if !node.is_leaf() {
+                    let lc = node.left_child as usize;
+                    let rc = node.right_child() as usize;
+                    let expected_gain = (stats[nid].sum_hess / root_w) * imps[nid]
+                        - (stats[lc].sum_hess / root_w) * imps[lc]
+                        - (stats[rc].sum_hess / root_w) * imps[rc];
+                    assert!(
+                        (stats[nid].split_gain - expected_gain).abs()
+                            <= 1e-13 * expected_gain.abs().max(1.0),
+                        "E3Cat({crit:?},w={use_weights}) node {nid}: gain {} vs Huygens {expected_gain}",
+                        stats[nid].split_gain
+                    );
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 7. E3 Adversarial Numerical Vectors: `1e-162..1e13`, `2^40` Weight Ratios,
+//    Exact-Tie Survivor Replay, `0`-ULP `1T == NT`
+// ============================================================================
+
+#[test]
+fn exact_entropy_adversarial_weight_scales_subnormals_and_2p40_cancellation_oracle() {
+    let _guard = ALLOC_TEST_GATE.read().unwrap_or_else(|e| e.into_inner());
+
+    let pool1 = ThreadPool::new(1).unwrap();
+    let pool14 = ThreadPool::new(14).unwrap();
+
+    // Part A: Weight scales `1e-162`, `1e-50`, `1e-9`, `1.0`, `1e8`, `1e13` across `K in {2, 4, 7}`.
+    let n_rows = 128usize;
+    let n_cols = 6usize;
+    let mut rng = Xoshiro256PlusPlus::from_seed(0xAD7E_E301);
+    let mut x = vec![0.0_f64; n_rows * n_cols];
+    let mut base_w = vec![1.0_f64; n_rows];
+    for r in 0..n_rows {
+        base_w[r] = 0.25 + 2.5 * rng.next_f64();
+        for c in 0..n_cols {
+            x[r * n_cols + c] = if (r * 7 + c * 3) % 19 == 0 {
+                f64::NAN
+            } else if c == 4 {
+                ((r % 5) as f64) * 0.5
+            } else {
+                (rng.next_f64() * 2.0 - 1.0) * (1.0 + 0.2 * (c as f64))
+            };
+        }
+    }
+    let view = RowMajorView::try_new(&x, n_rows, n_cols).unwrap();
+    let all_rows: Vec<usize> = (0..n_rows).collect();
+
+    for &k in &[2usize, 4, 7] {
+        let mut y = vec![0.0_f64; n_rows];
+        for r in 0..n_rows {
+            let v0 = if x[r * n_cols].is_nan() {
+                1.0
+            } else {
+                x[r * n_cols]
+            };
+            let v2 = if x[r * n_cols + 2].is_nan() {
+                -0.5
+            } else {
+                x[r * n_cols + 2]
+            };
+            y[r] = (((v0 * 2.1 - v2 * 1.4 + 3.5) * (k as f64) * 0.31)
+                .floor()
+                .rem_euclid(k as f64) as usize
+                % k) as f64;
+        }
+        for (c, slot) in y.iter_mut().enumerate().take(k) {
+            *slot = c as f64;
+        }
+
+        for &w_scale in &[1e-162_f64, 1e-50, 1e-9, 1.0, 1e8, 1e13] {
+            let w_scaled: Vec<f64> = base_w.iter().map(|&w| w * w_scale).collect();
+            let root_w: f64 = w_scaled.iter().sum();
+
+            for crit in [
+                ClassificationCriterion::Entropy,
+                ClassificationCriterion::EntropyLn,
+            ] {
+                let brute = brute_build_cart(
+                    &all_rows,
+                    &x,
+                    n_cols,
+                    &y,
+                    &w_scaled,
+                    root_w,
+                    0,
+                    3,
+                    2,
+                    3,
+                    1e-15,
+                    BruteTask::Classification {
+                        criterion: crit,
+                        num_classes: k,
+                    },
+                );
+                let cfg = CartConfig::default()
+                    .with_split_strategy(SplitStrategy::Exact)
+                    .with_max_depth(3)
+                    .with_min_samples_leaf(3)
+                    .with_deterministic(true)
+                    .with_seed(0x5CA1E);
+                let clf = CartClassifier::new(cfg, crit).unwrap();
+                let m1 = clf
+                    .fit_block_f64_with_pool(
+                        RowBlockView::RowMajorF64(view),
+                        &y,
+                        ForestFitOptions::default().with_sample_weight_f64(&w_scaled),
+                        &pool1,
+                    )
+                    .unwrap();
+                let m14 = clf
+                    .fit_block_f64_with_pool(
+                        RowBlockView::RowMajorF64(view),
+                        &y,
+                        ForestFitOptions::default().with_sample_weight_f64(&w_scaled),
+                        &pool14,
+                    )
+                    .unwrap();
+                let lbl = format!("E3Scale(K={k},w={w_scale:e},{crit:?})");
+                assert_flat_tree_matches_brute(&lbl, m1.ensemble(), &brute, &x, n_cols);
+                assert_ensemble_zero_ulp(&lbl, m1.ensemble(), m14.ensemble());
+            }
+        }
+    }
+
+    // Part B: `2^40` weight ratio cancellation trap!
+    // Place giant-weight rows (`w = 2^40 = 1.099511627776e12`) at the smallest feature values,
+    // followed by unit-weight (`w = 1.0`) rows where the true optimal split lies deep in the right
+    // tail (or separates the giant-weight block from mixed unit-weight classes). Naive incremental
+    // right-side subtraction (`right_w -= w_giant`) suffers catastrophic cancellation on the tail!
+    let n_2p40 = 96usize;
+    let p_2p40 = 4usize;
+    let mut x_2p40 = vec![0.0_f64; n_2p40 * p_2p40];
+    let mut y_2p40 = vec![0.0_f64; n_2p40];
+    let mut w_2p40 = vec![1.0_f64; n_2p40];
+    let giant = (1u64 << 40) as f64;
+    for r in 0..n_2p40 {
+        x_2p40[r * p_2p40] = r as f64;
+        x_2p40[r * p_2p40 + 1] = ((r * 7) % n_2p40) as f64;
+        x_2p40[r * p_2p40 + 2] = if r % 11 == 0 {
+            f64::NAN
+        } else {
+            (r % 16) as f64
+        };
+        x_2p40[r * p_2p40 + 3] = (n_2p40 - r) as f64;
+        if r < 4 {
+            // Giant weights on class 0 at the very front of feature 0!
+            w_2p40[r] = giant;
+            y_2p40[r] = 0.0;
+        } else if r < 8 {
+            // Second giant-weight block on class 1 right after.
+            w_2p40[r] = giant * 0.5;
+            y_2p40[r] = 1.0;
+        } else {
+            // Unit-weight rows cleanly separated at `r < 52` vs `r >= 52` across classes 0..4!
+            w_2p40[r] = 1.0;
+            y_2p40[r] = if r < 52 {
+                (2 + (r % 2)) as f64
+            } else {
+                (r % 2) as f64
+            };
+        }
+    }
+    let view_2p40 = RowMajorView::try_new(&x_2p40, n_2p40, p_2p40).unwrap();
+    let rows_2p40: Vec<usize> = (0..n_2p40).collect();
+    let root_w_2p40: f64 = w_2p40.iter().sum();
+
+    for crit in [
+        ClassificationCriterion::Entropy,
+        ClassificationCriterion::EntropyLn,
+    ] {
+        let brute = brute_build_cart(
+            &rows_2p40,
+            &x_2p40,
+            p_2p40,
+            &y_2p40,
+            &w_2p40,
+            root_w_2p40,
+            0,
+            4,
+            2,
+            2,
+            1e-15,
+            BruteTask::Classification {
+                criterion: crit,
+                num_classes: 4,
+            },
+        );
+        let cfg = CartConfig::default()
+            .with_split_strategy(SplitStrategy::Exact)
+            .with_max_depth(4)
+            .with_min_samples_leaf(2)
+            .with_deterministic(true)
+            .with_seed(0x240);
+        let clf = CartClassifier::new(cfg, crit).unwrap();
+        let m1 = clf
+            .fit_block_f64_with_pool(
+                RowBlockView::RowMajorF64(view_2p40),
+                &y_2p40,
+                ForestFitOptions::default().with_sample_weight_f64(&w_2p40),
+                &pool1,
+            )
+            .unwrap();
+        let m14 = clf
+            .fit_block_f64_with_pool(
+                RowBlockView::RowMajorF64(view_2p40),
+                &y_2p40,
+                ForestFitOptions::default().with_sample_weight_f64(&w_2p40),
+                &pool14,
+            )
+            .unwrap();
+        let lbl = format!("E3_2p40_Cancellation({crit:?})");
+        assert_flat_tree_matches_brute(&lbl, m1.ensemble(), &brute, &x_2p40, p_2p40);
+        assert_ensemble_zero_ulp(&lbl, m1.ensemble(), m14.ensemble());
+    }
+
+    // Part C: Exact-tie & near-tie survivor replay torture!
+    // 1. Mirrored distribution `r.min(31 - r) / 4` guarantees mirrored left/right cuts achieve
+    //    within `<= 1 ULP` of the global peak (exercising `entropy_survivors.len() >= 2` replay!).
+    // 2. Equal-size mirrored distribution (`L` and `R` swapped with equal `|L| = |R| = 16`, or
+    //    identical-gain cuts on features 0 and 1) guarantees `0`-ULP ties matching `brute_build_cart`.
+    let n_sym = 32usize;
+    let mut x_sym = vec![0.0_f64; n_sym * 2];
+    let mut y_sym = vec![0.0_f64; n_sym];
+    let w_sym = vec![1.0_f64; n_sym];
+    for r in 0..n_sym {
+        x_sym[r * 2] = r as f64;
+        x_sym[r * 2 + 1] = ((r * 3) % n_sym) as f64;
+        let mirror = r.min(n_sym - 1 - r);
+        y_sym[r] = (mirror / 4) as f64;
+    }
+    let view_sym = RowMajorView::try_new(&x_sym, n_sym, 2).unwrap();
+    let rows_sym: Vec<usize> = (0..n_sym).collect();
+    for use_w in [false, true] {
+        for crit in [
+            ClassificationCriterion::Entropy,
+            ClassificationCriterion::EntropyLn,
+        ] {
+            let brute = brute_build_cart(
+                &rows_sym,
+                &x_sym,
+                2,
+                &y_sym,
+                &w_sym,
+                n_sym as f64,
+                0,
+                1,
+                2,
+                2,
+                1e-15,
+                BruteTask::Classification {
+                    criterion: crit,
+                    num_classes: 4,
+                },
+            );
+            let clf = CartClassifier::new(
+                CartConfig::default()
+                    .with_split_strategy(SplitStrategy::Exact)
+                    .with_max_depth(1)
+                    .with_min_samples_leaf(2)
+                    .with_deterministic(true)
+                    .with_seed(0x71E5),
+                crit,
+            )
+            .unwrap();
+            let opts = if use_w {
+                ForestFitOptions::default().with_sample_weight_f64(&w_sym)
+            } else {
+                ForestFitOptions::default()
+            };
+            let m1 = clf
+                .fit_block_f64_with_pool(RowBlockView::RowMajorF64(view_sym), &y_sym, opts, &pool1)
+                .unwrap();
+            let m14 = clf
+                .fit_block_f64_with_pool(
+                    RowBlockView::RowMajorF64(view_sym),
+                    &y_sym,
+                    if use_w {
+                        ForestFitOptions::default().with_sample_weight_f64(&w_sym)
+                    } else {
+                        ForestFitOptions::default()
+                    },
+                    &pool14,
+                )
+                .unwrap();
+            assert_ensemble_zero_ulp(
+                &format!("E3SymTieReplay({crit:?},w={use_w})::1T_vs_14T"),
+                m1.ensemble(),
+                m14.ensemble(),
+            );
+            let got_gain = m1.ensemble().trees()[0].stats().unwrap()[0].split_gain;
+            let BruteNode::Split {
+                gain: brute_gain, ..
+            } = brute
+            else {
+                panic!("expected root split on E3SymTieReplay");
+            };
+            assert!(
+                (got_gain - brute_gain).abs() <= 1e-13 * brute_gain.abs().max(1.0),
+                "E3SymTieReplay({crit:?},w={use_w}): root gain {got_gain} vs brute {brute_gain}"
+            );
+            // Both mirrored cuts (`7.5` and `23.5`) achieve exact mathematical maximum gain;
+            // verify the chosen cut is one of the exact symmetric optima.
+            let got_thr = m1.ensemble().trees()[0].nodes()[0].threshold();
+            assert!(
+                got_thr == 7.5 || got_thr == 23.5,
+                "E3SymTieReplay({crit:?},w={use_w}): unexpected threshold {got_thr}"
+            );
+        }
+    }
+
+    // Identical-copy 2-feature exact 0-ULP tie: feature 0 MUST win ties over feature 1.
+    let mut x_tie2 = vec![0.0_f64; n_sym * 2];
+    let mut y_tie2 = vec![0.0_f64; n_sym];
+    for r in 0..n_sym {
+        x_tie2[r * 2] = r as f64;
+        x_tie2[r * 2 + 1] = r as f64;
+        y_tie2[r] = ((r / 8) % 4) as f64;
+    }
+    let view_tie2 = RowMajorView::try_new(&x_tie2, n_sym, 2).unwrap();
+    for use_w in [false, true] {
+        for crit in [
+            ClassificationCriterion::Entropy,
+            ClassificationCriterion::EntropyLn,
+        ] {
+            let brute = brute_build_cart(
+                &rows_sym,
+                &x_tie2,
+                2,
+                &y_tie2,
+                &w_sym,
+                n_sym as f64,
+                0,
+                3,
+                2,
+                2,
+                1e-15,
+                BruteTask::Classification {
+                    criterion: crit,
+                    num_classes: 4,
+                },
+            );
+            let clf = CartClassifier::new(
+                CartConfig::default()
+                    .with_split_strategy(SplitStrategy::Exact)
+                    .with_max_depth(3)
+                    .with_min_samples_leaf(2)
+                    .with_deterministic(true)
+                    .with_seed(0x71E6),
+                crit,
+            )
+            .unwrap();
+            let opts = if use_w {
+                ForestFitOptions::default().with_sample_weight_f64(&w_sym)
+            } else {
+                ForestFitOptions::default()
+            };
+            let m1 = clf
+                .fit_block_f64_with_pool(
+                    RowBlockView::RowMajorF64(view_tie2),
+                    &y_tie2,
+                    opts,
+                    &pool1,
+                )
+                .unwrap();
+            assert_flat_tree_matches_brute(
+                &format!("E3ExactFeatTie({crit:?},w={use_w})"),
+                m1.ensemble(),
+                &brute,
+                &x_tie2,
+                2,
+            );
+        }
+    }
+}
+
+// ============================================================================
+// 8. E3 Zero-Allocation Torture (`CountingAllocator == 0`) for Entropy / EntropyLn
+//    across Unweighted (`K=2, K=16`) and Weighted (`K=7`, `2^40` + Cat + NaN)
+// ============================================================================
+
+#[test]
+fn exact_entropy_workspace_zero_alloc_weighted_unweighted_k2_k4_k16() {
+    let _exclusive = ALLOC_TEST_GATE.write().unwrap_or_else(|e| e.into_inner());
+
+    let pool1 = ThreadPool::new(1).unwrap();
+    let pool4 = ThreadPool::new(4).unwrap();
+    let pool14 = ThreadPool::new(14).unwrap();
+    for p in [&pool1, &pool4, &pool14] {
+        p.broadcast(|_, _| {});
+    }
+
+    let n_rows = 512usize;
+    let n_cols = 10usize;
+    let mut rng = Xoshiro256PlusPlus::from_seed(0x0E3A_110C);
+    let mut x_f32 = vec![0.0_f32; n_rows * n_cols];
+    let mut x_f64 = vec![0.0_f64; n_rows * n_cols];
+    let mut y_k2 = vec![0.0_f64; n_rows];
+    let mut y_k7 = vec![0.0_f64; n_rows];
+    let mut y_k16 = vec![0.0_f64; n_rows];
+    let mut w_2p40 = vec![1.0_f64; n_rows];
+    let mut kinds = vec![FeatureKind::Numerical; n_cols];
+    kinds[9] = FeatureKind::Categorical { cardinality: 12 };
+
+    for r in 0..n_rows {
+        w_2p40[r] = if r < 8 {
+            (1u64 << 40) as f64
+        } else {
+            0.5 + rng.next_f64() * 2.0
+        };
+        for c in 0..n_cols {
+            let v: f32 = if c == 9 {
+                if r % 15 == 0 {
+                    f32::NAN
+                } else {
+                    ((r * 5 + 1) % 12) as f32
+                }
+            } else if (r + c * 3) % 17 == 0 {
+                f32::NAN
+            } else {
+                (rng.next_f64() * 2.0 - 1.0) as f32
+            };
+            x_f32[r * n_cols + c] = v;
+            x_f64[r * n_cols + c] = f64::from(v);
+        }
+        let f0 = if x_f64[r * n_cols].is_nan() {
+            0.5
+        } else {
+            x_f64[r * n_cols]
+        };
+        let f1 = if x_f64[r * n_cols + 1].is_nan() {
+            -0.5
+        } else {
+            x_f64[r * n_cols + 1]
+        };
+        let f2 = if x_f64[r * n_cols + 2].is_nan() {
+            0.2
+        } else {
+            x_f64[r * n_cols + 2]
+        };
+        y_k2[r] = f64::from(u8::from((f0 * f1 + 0.6 * f2 > 0.0) ^ (r % 5 == 0)));
+        y_k7[r] = ((r * 3 + usize::from(f1 > 0.0)) % 7) as f64;
+        y_k16[r] = ((r * 7 + usize::from(f2 > 0.0)) % 16) as f64;
+    }
+
+    let v32 = RowMajorView::try_new(&x_f32, n_rows, n_cols).unwrap();
+    let v64 = RowMajorView::try_new(&x_f64, n_rows, n_cols).unwrap();
+
+    // 1. Unweighted K=2 Entropy & EntropyLn (F32).
+    for crit in [
+        ClassificationCriterion::Entropy,
+        ClassificationCriterion::EntropyLn,
+    ] {
+        let mut ws = ExactForestWorkspace::try_new_classification(
+            RowBlockView::RowMajorF32(v32),
+            None,
+            FloatSlice::from_f64(&y_k2),
+            None,
+            crit,
+            1,
+            Some(6),
+            2,
+            4,
+            MaxFeatures::All,
+            false,
+            None,
+            false,
+            11,
+            14,
+            &pool14,
+        )
+        .unwrap();
+        let l1 = assert_zero_alloc(&format!("ws_e3_k2_{crit:?}_1T"), || {
+            ws.build_trees_zero_alloc(&pool1).unwrap()
+        });
+        let l14 = assert_zero_alloc(&format!("ws_e3_k2_{crit:?}_14T"), || {
+            ws.build_trees_zero_alloc(&pool14).unwrap()
+        });
+        assert_eq!(l1, l14);
+        assert!(l1 >= 8);
+    }
+
+    // 2. Unweighted K=16 EntropyLn (F32, NaN missingness + categorical).
+    {
+        let mut ws = ExactForestWorkspace::try_new_classification(
+            RowBlockView::RowMajorF32(v32),
+            Some(&kinds),
+            FloatSlice::from_f64(&y_k16),
+            None,
+            ClassificationCriterion::EntropyLn,
+            1,
+            Some(6),
+            2,
+            4,
+            MaxFeatures::All,
+            false,
+            None,
+            false,
+            16,
+            14,
+            &pool14,
+        )
+        .unwrap();
+        let l1 = assert_zero_alloc("ws_e3_k16_unweighted_1T", || {
+            ws.build_trees_zero_alloc(&pool1).unwrap()
+        });
+        let l4 = assert_zero_alloc("ws_e3_k16_unweighted_4T", || {
+            ws.build_trees_zero_alloc(&pool4).unwrap()
+        });
+        let l14 = assert_zero_alloc("ws_e3_k16_unweighted_14T", || {
+            ws.build_trees_zero_alloc(&pool14).unwrap()
+        });
+        assert_eq!(l1, l4);
+        assert_eq!(l1, l14);
+        assert!(l1 >= 10);
+    }
+
+    // 3. Weighted K=7 EntropyLn (F64, 2^40 weights + NaN + categorical m > 8).
+    {
+        let mut ws = ExactForestWorkspace::try_new_classification(
+            RowBlockView::RowMajorF64(v64),
+            Some(&kinds),
+            FloatSlice::from_f64(&y_k7),
+            Some(FloatSlice::from_f64(&w_2p40)),
+            ClassificationCriterion::EntropyLn,
+            1,
+            Some(5),
+            2,
+            4,
+            MaxFeatures::All,
+            false,
+            None,
+            false,
+            7,
+            14,
+            &pool14,
+        )
+        .unwrap();
+        let l1 = assert_zero_alloc("ws_e3_k7_weighted_2p40_1T", || {
+            ws.build_trees_zero_alloc(&pool1).unwrap()
+        });
+        let l14 = assert_zero_alloc("ws_e3_k7_weighted_2p40_14T", || {
+            ws.build_trees_zero_alloc(&pool14).unwrap()
+        });
+        assert_eq!(l1, l14);
+        assert!(l1 >= 8);
     }
 }

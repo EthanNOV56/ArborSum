@@ -32,9 +32,11 @@ use crate::builder::{
 };
 use crate::config::{ClassificationCriterion, HonestConfig, MAX_FOREST_DEPTH, MaxFeatures};
 use crate::impurity::{
-    ForestTask, MAX_RAW_CAT_BITSET_ID, MIN_SPLIT_GAIN_EPS, binary_node_impurity, bitset_contains,
-    eval_multiclass_gain, eval_scalar_gain, multiclass_node_impurity,
-    prepare_classification_targets, prepare_regression_targets,
+    ForestTask, MAX_EXACT_INT_XLNX_LEN, MAX_RAW_CAT_BITSET_ID, MIN_SPLIT_GAIN_EPS,
+    binary_entropy_chi2_filter_scale, binary_node_impurity, bitset_contains, build_unit_xlnx_table,
+    entropy_int_table_err_bound, entropy_scaled_err_bound, eval_multiclass_gain, eval_scalar_gain,
+    multiclass_node_impurity, neg_x_ln_x_unit, pow2_norm_scale, prepare_classification_targets,
+    prepare_regression_targets,
 };
 use crate::membership::{
     ForestLeafMembership, PARALLEL_KERNEL_MIN_WORK, SparseKernelWeights, TreeLeafMembership,
@@ -1115,11 +1117,24 @@ struct ExactFeatureScratch {
     suf_g: Vec<f64>,
     suf_w: Vec<f64>,
     // Multiclass tie-group buffers (`max_groups * K`).
+    grp_single_cls: Vec<u16>,
     grp_mc_cw: Vec<f64>,
     suf_mc_cw: Vec<f64>,
     mc_pref_cw: Vec<f64>,
+    mc_right_cw: Vec<f64>,
     mc_miss_cw: Vec<f64>,
     mc_trial_cw: Vec<f64>,
+    mc_peak_pref_cw: Vec<f64>,
+    mc_fin_cnt: Vec<u32>,
+    mc_miss_cnt: Vec<u32>,
+    mc_left_cnt: Vec<u32>,
+    mc_right_cnt: Vec<u32>,
+    mc_peak_left_cnt: Vec<u32>,
+    mc_left_xlnx: Vec<f64>,
+    mc_right_xlnx: Vec<f64>,
+    mc_left_miss_xlnx: Vec<f64>,
+    mc_right_miss_xlnx: Vec<f64>,
+    entropy_survivors: Vec<(usize, f64)>,
     // Raw categorical accumulator buffers (`len == max_cat_cardinality`).
     cat_cnt: Vec<u32>,
     cat_g: Vec<f64>,
@@ -1185,6 +1200,11 @@ impl ExactFeatureScratch {
             suf_cnt: vec![0u32; cat_suf_cap],
             suf_g: vec![0.0_f64; cat_suf_cap],
             suf_w: vec![0.0_f64; cat_suf_cap],
+            grp_single_cls: if is_mc {
+                Vec::with_capacity(m)
+            } else {
+                Vec::new()
+            },
             grp_mc_cw: if is_mc {
                 vec![0.0_f64; m * mc_k]
             } else {
@@ -1196,8 +1216,24 @@ impl ExactFeatureScratch {
                 Vec::new()
             },
             mc_pref_cw: vec![0.0_f64; mc_k],
+            mc_right_cw: vec![0.0_f64; mc_k],
             mc_miss_cw: vec![0.0_f64; mc_k],
             mc_trial_cw: vec![0.0_f64; mc_k],
+            mc_peak_pref_cw: vec![0.0_f64; mc_k],
+            mc_fin_cnt: vec![0u32; mc_k],
+            mc_miss_cnt: vec![0u32; mc_k],
+            mc_left_cnt: vec![0u32; mc_k],
+            mc_right_cnt: vec![0u32; mc_k],
+            mc_peak_left_cnt: vec![0u32; mc_k],
+            mc_left_xlnx: vec![0.0_f64; mc_k],
+            mc_right_xlnx: vec![0.0_f64; mc_k],
+            mc_left_miss_xlnx: vec![0.0_f64; mc_k],
+            mc_right_miss_xlnx: vec![0.0_f64; mc_k],
+            entropy_survivors: if is_mc {
+                Vec::with_capacity(m.saturating_mul(2).saturating_add(2))
+            } else {
+                Vec::new()
+            },
             cat_cnt: vec![0u32; max_cat_cardinality],
             cat_g: vec![0.0_f64; max_cat_cardinality],
             cat_w: vec![0.0_f64; max_cat_cardinality],
@@ -1432,6 +1468,9 @@ struct ExactSharedContext {
     /// Native `f64` sample weight `w_i` (`1.0` when unweighted).
     weights_f64: Option<Vec<f64>>,
     labels: Option<Vec<u16>>,
+    /// Precomputed `n * ln(n)` lookup table (`len == n_struct + 1`) for unweighted hard-label
+    /// `Entropy` / `EntropyLn` classification when `n_struct <= MAX_EXACT_INT_XLNX_LEN`.
+    unit_xlnx: Vec<f64>,
     max_leaves: usize,
     max_nodes: usize,
     cat_words_cap: usize,
@@ -1694,6 +1733,1421 @@ fn fast_filter_passes(lhs: f64, rhs: f64) -> bool {
 /// (`threshold = f64::INFINITY, default_left = false`).
 const PURE_MISSING_CUT_IDX: usize = usize::MAX;
 
+/// Computes the conservative upper bound `max_child_ent` on unscaled natural-log child entropy
+/// `E_ln(L) + E_ln(R)` for unweighted integer-count binary/multiclass entropy filtering.
+#[inline(always)]
+fn entropy_unscaled_max_child(
+    criterion: ClassificationCriterion,
+    parent_ent_ln: f64,
+    inv_w_root: f64,
+    floor_gain: f64,
+    beta: f64,
+) -> f64 {
+    let unit_mult = match criterion {
+        ClassificationCriterion::EntropyLn => 1.0_f64,
+        ClassificationCriterion::Entropy => core::f64::consts::LOG2_E,
+        ClassificationCriterion::Gini => 1.0_f64,
+    };
+    let denom = inv_w_root * unit_mult;
+    let thresh_de = if floor_gain > 1e-290 && denom > 0.0 && denom.is_finite() {
+        let d = (floor_gain / denom) * (1.0 - 1e-11);
+        if d.is_finite() && d > 0.0 { d } else { 0.0 }
+    } else {
+        0.0
+    };
+    parent_ent_ln - thresh_de + beta
+}
+
+/// Computes the conservative upper bound `max_child_ent` on power-of-2 scaled (`scale`) natural-log
+/// child entropy `scale * (E_ln(L) + E_ln(R))` for weighted entropy filtering.
+#[inline(always)]
+fn entropy_scaled_max_child(
+    criterion: ClassificationCriterion,
+    parent_ent_scaled_ln: f64,
+    inv_scale: f64,
+    inv_w_root: f64,
+    floor_gain: f64,
+    beta: f64,
+) -> f64 {
+    let unit_mult = match criterion {
+        ClassificationCriterion::EntropyLn => 1.0_f64,
+        ClassificationCriterion::Entropy => core::f64::consts::LOG2_E,
+        ClassificationCriterion::Gini => 1.0_f64,
+    };
+    let denom = inv_scale * inv_w_root * unit_mult;
+    let thresh_de = if floor_gain > 1e-290 && denom > 0.0 && denom.is_finite() {
+        let d = (floor_gain / denom) * (1.0 - 1e-11);
+        if d.is_finite() && d > 0.0 { d } else { 0.0 }
+    } else {
+        0.0
+    };
+    parent_ent_scaled_ln - thresh_de + beta
+}
+
+/// Fast `unit_xlnx` integer-count child-entropy filter for unweighted hard-label binary (`K = 2`)
+/// `Entropy` and `EntropyLn` splits (6 L1d table loads, 0 `ln`/`log2` calls).
+#[inline(always)]
+fn binary_int_entropy_passes(
+    unit_xlnx: &[f64],
+    s_l: f64,
+    n_l: u32,
+    s_r: f64,
+    n_r: u32,
+    max_child_ent: f64,
+) -> bool {
+    let nl = n_l as usize;
+    let nr = n_r as usize;
+    if nl >= unit_xlnx.len() || nr >= unit_xlnx.len() {
+        return true;
+    }
+    let l1 = s_l as usize;
+    let r1 = s_r as usize;
+    if l1 > nl || r1 > nr {
+        return true;
+    }
+    let e_l = (unit_xlnx[nl] - unit_xlnx[nl - l1] - unit_xlnx[l1]).max(0.0);
+    let e_r = (unit_xlnx[nr] - unit_xlnx[nr - r1] - unit_xlnx[r1]).max(0.0);
+    let child_ent = e_l + e_r;
+    !child_ent.is_finite() || child_ent <= max_child_ent
+}
+
+#[derive(Clone, Copy)]
+enum McGroupCoord {
+    F32,
+    F64,
+}
+
+#[inline(always)]
+fn mc_threshold_at(coord: McGroupCoord, fs: &ExactFeatureScratch, g: usize) -> f64 {
+    match coord {
+        McGroupCoord::F32 => safe_upper_bound_midpoint(
+            f64::from(order_key_to_f32(fs.grp_key[g])),
+            f64::from(order_key_to_f32(fs.grp_key[g + 1])),
+        ),
+        McGroupCoord::F64 => safe_upper_bound_midpoint(fs.grp_val[g], fs.grp_val[g + 1]),
+    }
+}
+
+/// Unified multiclass (`K >= 3`) split-scoring kernel shared across `F32` and `F64` exact storage:
+/// - **Unweighted `Entropy` / `EntropyLn` (`unit_xlnx` table available):** single-pass L1d integer
+///   count scan updating ONLY touched class(es) per tie-group (`0` `f64::ln()` / `f64::log2()` calls
+///   and `0` divisions in the scan) with certified interval tightening + peak-first exact
+///   `eval_multiclass_gain` confirmation (`0`-ULP identical to unpruned scan).
+/// - **Unweighted `Gini`:** compact single-class-aware L1d scan with deferred single midpoint.
+/// - **Weighted (or `n_struct > MAX_EXACT_INT_XLNX_LEN`) `Entropy` / `EntropyLn`:** exact
+///   power-of-2 node scaling (`scale = 2^{-(e+2)}`, zero significand rounding) + subtraction-free
+///   reverse suffix + touched-class `mc_left_xlnx`/`mc_right_xlnx` caching (`O(touched)` `ln()`
+///   calls instead of `2K`, zero cancellation drift) + peak-first exact confirmation (`0`-ULP).
+/// - **Weighted `Gini`:** subtraction-free reverse suffix + touched-class prefix + deferred midpoint.
+#[allow(clippy::too_many_arguments)]
+fn score_exact_mc_groups(
+    coord: McGroupCoord,
+    criterion: ClassificationCriterion,
+    feat_u32: u32,
+    k: usize,
+    n_groups: usize,
+    n_multi: usize,
+    is_unweighted: bool,
+    unit_xlnx: &[f64],
+    fin_n_unweighted: u32,
+    miss_n: u32,
+    miss_w: f64,
+    min_leaf: u32,
+    parent_w: f64,
+    parent_entropy: f64,
+    inv_w_root: f64,
+    min_imp: f64,
+    allow_fb: bool,
+    fs: &mut ExactFeatureScratch,
+) {
+    let is_entropy = matches!(
+        criterion,
+        ClassificationCriterion::Entropy | ClassificationCriterion::EntropyLn
+    );
+    let allow_fb_now = allow_fb && fs.best.is_none();
+
+    if is_unweighted {
+        let fin_n = fin_n_unweighted;
+        let fin_w = f64::from(fin_n);
+        let parent_n = fin_n + miss_n;
+
+        if is_entropy && !unit_xlnx.is_empty() && (parent_n as usize) < unit_xlnx.len() {
+            let parent_ent_ln = match criterion {
+                ClassificationCriterion::EntropyLn => parent_entropy,
+                ClassificationCriterion::Entropy => parent_entropy * core::f64::consts::LN_2,
+                ClassificationCriterion::Gini => 0.0,
+            };
+            let beta = entropy_int_table_err_bound(
+                k,
+                unit_xlnx[parent_n as usize],
+                parent_ent_ln,
+                parent_n,
+            );
+            let floor_gain = fs.best.map_or(min_imp, |b| b.gain.max(min_imp));
+            let cross_max_child_ent =
+                entropy_unscaled_max_child(criterion, parent_ent_ln, inv_w_root, floor_gain, beta);
+            let mut active_max_child_ent = cross_max_child_ent;
+
+            fs.mc_left_cnt[..k].fill(0);
+            fs.mc_right_cnt[..k].copy_from_slice(&fs.mc_fin_cnt[..k]);
+            fs.mc_left_xlnx[..k].fill(0.0);
+            for c in 0..k {
+                fs.mc_right_xlnx[c] = unit_xlnx[fs.mc_fin_cnt[c] as usize];
+            }
+            if miss_n > 0 {
+                for c in 0..k {
+                    let mc = fs.mc_miss_cnt[c];
+                    fs.mc_left_miss_xlnx[c] = unit_xlnx[mc as usize];
+                    fs.mc_right_miss_xlnx[c] = unit_xlnx[(fs.mc_fin_cnt[c] + mc) as usize];
+                }
+            }
+
+            fs.entropy_survivors.clear();
+            let mut min_child_ent = f64::INFINITY;
+            let mut peak_tag = usize::MAX;
+            let mut peak_pref_n = 0u32;
+            let mut local_fb: Option<(f64, usize)> = None;
+            let mut multi_idx = 0usize;
+            let mut pref_n = 0u32;
+
+            if miss_n == 0 {
+                for g in 0..n_groups.saturating_sub(1) {
+                    let single_cls = fs.grp_single_cls[g];
+                    let g_cnt = fs.grp_cnt[g];
+                    if single_cls != u16::MAX {
+                        let c = usize::from(single_cls);
+                        let lc = fs.mc_left_cnt[c] + g_cnt;
+                        let rc = fs.mc_right_cnt[c] - g_cnt;
+                        fs.mc_left_cnt[c] = lc;
+                        fs.mc_right_cnt[c] = rc;
+                        fs.mc_left_xlnx[c] = unit_xlnx[lc as usize];
+                        fs.mc_right_xlnx[c] = unit_xlnx[rc as usize];
+                    } else {
+                        let off = multi_idx * k;
+                        multi_idx += 1;
+                        for c in 0..k {
+                            let cnt = fs.grp_mc_cw[off + c] as u32;
+                            if cnt > 0 {
+                                let lc = fs.mc_left_cnt[c] + cnt;
+                                let rc = fs.mc_right_cnt[c] - cnt;
+                                fs.mc_left_cnt[c] = lc;
+                                fs.mc_right_cnt[c] = rc;
+                                fs.mc_left_xlnx[c] = unit_xlnx[lc as usize];
+                                fs.mc_right_xlnx[c] = unit_xlnx[rc as usize];
+                            }
+                        }
+                    }
+                    pref_n += g_cnt;
+                    let suf_n = fin_n - pref_n;
+                    if pref_n >= min_leaf && suf_n >= min_leaf {
+                        let mut sum_c = 0.0_f64;
+                        for c in 0..k {
+                            sum_c += fs.mc_left_xlnx[c] + fs.mc_right_xlnx[c];
+                        }
+                        let child_ent = (unit_xlnx[pref_n as usize] + unit_xlnx[suf_n as usize]
+                            - sum_c)
+                            .max(0.0);
+                        if child_ent <= active_max_child_ent || !child_ent.is_finite() {
+                            fs.entropy_survivors.push((g, child_ent));
+                            if child_ent < min_child_ent {
+                                min_child_ent = child_ent;
+                                peak_tag = g;
+                                peak_pref_n = pref_n;
+                                fs.mc_peak_left_cnt[..k].copy_from_slice(&fs.mc_left_cnt[..k]);
+                                let tight = min_child_ent + 2.0 * beta;
+                                if tight < active_max_child_ent {
+                                    active_max_child_ent = tight;
+                                }
+                            }
+                        }
+                        if allow_fb_now {
+                            let bal = f64::from(pref_n.min(suf_n));
+                            if local_fb.is_none_or(|(bbal, _)| bal > bbal) {
+                                local_fb = Some((bal, g));
+                            }
+                        }
+                    }
+                }
+            } else {
+                for g in 0..n_groups.saturating_sub(1) {
+                    let single_cls = fs.grp_single_cls[g];
+                    let g_cnt = fs.grp_cnt[g];
+                    if single_cls != u16::MAX {
+                        let c = usize::from(single_cls);
+                        let lc = fs.mc_left_cnt[c] + g_cnt;
+                        let rc = fs.mc_right_cnt[c] - g_cnt;
+                        fs.mc_left_cnt[c] = lc;
+                        fs.mc_right_cnt[c] = rc;
+                        fs.mc_left_xlnx[c] = unit_xlnx[lc as usize];
+                        fs.mc_right_xlnx[c] = unit_xlnx[rc as usize];
+                        let mc = fs.mc_miss_cnt[c];
+                        fs.mc_left_miss_xlnx[c] = unit_xlnx[(lc + mc) as usize];
+                        fs.mc_right_miss_xlnx[c] = unit_xlnx[(rc + mc) as usize];
+                    } else {
+                        let off = multi_idx * k;
+                        multi_idx += 1;
+                        for c in 0..k {
+                            let cnt = fs.grp_mc_cw[off + c] as u32;
+                            if cnt > 0 {
+                                let lc = fs.mc_left_cnt[c] + cnt;
+                                let rc = fs.mc_right_cnt[c] - cnt;
+                                fs.mc_left_cnt[c] = lc;
+                                fs.mc_right_cnt[c] = rc;
+                                fs.mc_left_xlnx[c] = unit_xlnx[lc as usize];
+                                fs.mc_right_xlnx[c] = unit_xlnx[rc as usize];
+                                let mc = fs.mc_miss_cnt[c];
+                                fs.mc_left_miss_xlnx[c] = unit_xlnx[(lc + mc) as usize];
+                                fs.mc_right_miss_xlnx[c] = unit_xlnx[(rc + mc) as usize];
+                            }
+                        }
+                    }
+                    pref_n += g_cnt;
+                    let suf_n = fin_n - pref_n;
+
+                    // Direction 1: default_left = true (`tag = g << 1`)
+                    let l_n = pref_n + miss_n;
+                    if l_n >= min_leaf && suf_n >= min_leaf {
+                        let mut sum_c = 0.0_f64;
+                        for c in 0..k {
+                            sum_c += fs.mc_left_miss_xlnx[c] + fs.mc_right_xlnx[c];
+                        }
+                        let child_ent =
+                            (unit_xlnx[l_n as usize] + unit_xlnx[suf_n as usize] - sum_c).max(0.0);
+                        let tag = g << 1;
+                        if child_ent <= active_max_child_ent || !child_ent.is_finite() {
+                            fs.entropy_survivors.push((tag, child_ent));
+                            if child_ent < min_child_ent {
+                                min_child_ent = child_ent;
+                                peak_tag = tag;
+                                peak_pref_n = pref_n;
+                                fs.mc_peak_left_cnt[..k].copy_from_slice(&fs.mc_left_cnt[..k]);
+                                let tight = min_child_ent + 2.0 * beta;
+                                if tight < active_max_child_ent {
+                                    active_max_child_ent = tight;
+                                }
+                            }
+                        }
+                        if allow_fb_now {
+                            let bal = f64::from(l_n.min(suf_n));
+                            if local_fb.is_none_or(|(bbal, _)| bal > bbal) {
+                                local_fb = Some((bal, tag));
+                            }
+                        }
+                    }
+
+                    // Direction 2: default_left = false (`tag = (g << 1) | 1`)
+                    let r_n = suf_n + miss_n;
+                    if pref_n >= min_leaf && r_n >= min_leaf {
+                        let mut sum_c = 0.0_f64;
+                        for c in 0..k {
+                            sum_c += fs.mc_left_xlnx[c] + fs.mc_right_miss_xlnx[c];
+                        }
+                        let child_ent =
+                            (unit_xlnx[pref_n as usize] + unit_xlnx[r_n as usize] - sum_c).max(0.0);
+                        let tag = (g << 1) | 1;
+                        if child_ent <= active_max_child_ent || !child_ent.is_finite() {
+                            fs.entropy_survivors.push((tag, child_ent));
+                            if child_ent < min_child_ent {
+                                min_child_ent = child_ent;
+                                peak_tag = tag;
+                                peak_pref_n = pref_n;
+                                fs.mc_peak_left_cnt[..k].copy_from_slice(&fs.mc_left_cnt[..k]);
+                                let tight = min_child_ent + 2.0 * beta;
+                                if tight < active_max_child_ent {
+                                    active_max_child_ent = tight;
+                                }
+                            }
+                        }
+                        if allow_fb_now {
+                            let bal = f64::from(pref_n.min(r_n));
+                            if local_fb.is_none_or(|(bbal, _)| bal > bbal) {
+                                local_fb = Some((bal, tag));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Peak-first exact confirmation across retained survivors.
+            if !fs.entropy_survivors.is_empty() {
+                let cutoff = (min_child_ent + 2.0 * beta).min(cross_max_child_ent);
+                fs.entropy_survivors
+                    .retain(|&(_, ce)| !ce.is_finite() || ce <= cutoff);
+                if fs.entropy_survivors.len() == 1 && fs.entropy_survivors[0].0 == peak_tag {
+                    let (g, dl) = if miss_n == 0 {
+                        (peak_tag, peak_pref_n >= fin_n - peak_pref_n)
+                    } else {
+                        (peak_tag >> 1, (peak_tag & 1) == 0)
+                    };
+                    let pref_n = peak_pref_n;
+                    let suf_n = fin_n - pref_n;
+                    let (wl, wr) = if miss_n == 0 {
+                        for c in 0..k {
+                            let lc = fs.mc_peak_left_cnt[c];
+                            fs.mc_pref_cw[c] = f64::from(lc);
+                            fs.mc_right_cw[c] = f64::from(fs.mc_fin_cnt[c] - lc);
+                        }
+                        (f64::from(pref_n), f64::from(suf_n))
+                    } else if dl {
+                        for c in 0..k {
+                            let lc = fs.mc_peak_left_cnt[c];
+                            fs.mc_pref_cw[c] = f64::from(lc) + fs.mc_miss_cw[c];
+                            fs.mc_right_cw[c] = f64::from(fs.mc_fin_cnt[c] - lc);
+                        }
+                        (f64::from(pref_n) + miss_w, f64::from(suf_n))
+                    } else {
+                        for c in 0..k {
+                            let lc = fs.mc_peak_left_cnt[c];
+                            fs.mc_pref_cw[c] = f64::from(lc);
+                            fs.mc_right_cw[c] = f64::from(fs.mc_fin_cnt[c] - lc) + fs.mc_miss_cw[c];
+                        }
+                        (f64::from(pref_n), f64::from(suf_n) + miss_w)
+                    };
+                    let gain = eval_multiclass_gain(
+                        criterion,
+                        parent_entropy,
+                        &fs.mc_pref_cw[..k],
+                        wl,
+                        &fs.mc_right_cw[..k],
+                        wr,
+                        parent_w,
+                        inv_w_root,
+                    );
+                    if gain.is_finite() && gain > min_imp {
+                        let threshold = mc_threshold_at(coord, fs, g);
+                        fs.try_accept_num(
+                            ExactSplitCandidate {
+                                feature: feat_u32,
+                                gain,
+                                is_categorical: false,
+                                threshold,
+                                default_left: dl,
+                                cat_words: 0,
+                            },
+                            wl,
+                            wr,
+                            min_imp,
+                            false,
+                        );
+                    }
+                } else if !fs.entropy_survivors.is_empty() {
+                    // Exact ascending-tag replay across tied/near-tied survivors (`0`-ULP ties).
+                    let last_tag = fs.entropy_survivors[fs.entropy_survivors.len() - 1].0;
+                    let max_g = if miss_n == 0 { last_tag } else { last_tag >> 1 };
+                    fs.mc_left_cnt[..k].fill(0);
+                    fs.mc_right_cnt[..k].copy_from_slice(&fs.mc_fin_cnt[..k]);
+                    let mut rep_multi = 0usize;
+                    let mut rep_pref_n = 0u32;
+                    let mut s_idx = 0usize;
+                    let n_surv = fs.entropy_survivors.len();
+                    let mut local_best: Option<(f64, usize, bool, f64, f64)> = None;
+
+                    for g in 0..=max_g {
+                        let single_cls = fs.grp_single_cls[g];
+                        let g_cnt = fs.grp_cnt[g];
+                        if single_cls != u16::MAX {
+                            let c = usize::from(single_cls);
+                            fs.mc_left_cnt[c] += g_cnt;
+                            fs.mc_right_cnt[c] -= g_cnt;
+                        } else {
+                            let off = rep_multi * k;
+                            rep_multi += 1;
+                            for c in 0..k {
+                                let cnt = fs.grp_mc_cw[off + c] as u32;
+                                fs.mc_left_cnt[c] += cnt;
+                                fs.mc_right_cnt[c] -= cnt;
+                            }
+                        }
+                        rep_pref_n += g_cnt;
+                        let rep_suf_n = fin_n - rep_pref_n;
+
+                        while s_idx < n_surv {
+                            let tag = fs.entropy_survivors[s_idx].0;
+                            let sg = if miss_n == 0 { tag } else { tag >> 1 };
+                            if sg != g {
+                                break;
+                            }
+                            s_idx += 1;
+                            let dl = if miss_n == 0 {
+                                rep_pref_n >= rep_suf_n
+                            } else {
+                                (tag & 1) == 0
+                            };
+                            let (wl, wr) = if miss_n == 0 {
+                                for c in 0..k {
+                                    fs.mc_pref_cw[c] = f64::from(fs.mc_left_cnt[c]);
+                                    fs.mc_right_cw[c] = f64::from(fs.mc_right_cnt[c]);
+                                }
+                                (f64::from(rep_pref_n), f64::from(rep_suf_n))
+                            } else if dl {
+                                for c in 0..k {
+                                    fs.mc_pref_cw[c] =
+                                        f64::from(fs.mc_left_cnt[c]) + fs.mc_miss_cw[c];
+                                    fs.mc_right_cw[c] = f64::from(fs.mc_right_cnt[c]);
+                                }
+                                (f64::from(rep_pref_n) + miss_w, f64::from(rep_suf_n))
+                            } else {
+                                for c in 0..k {
+                                    fs.mc_pref_cw[c] = f64::from(fs.mc_left_cnt[c]);
+                                    fs.mc_right_cw[c] =
+                                        f64::from(fs.mc_right_cnt[c]) + fs.mc_miss_cw[c];
+                                }
+                                (f64::from(rep_pref_n), f64::from(rep_suf_n) + miss_w)
+                            };
+                            let gain = eval_multiclass_gain(
+                                criterion,
+                                parent_entropy,
+                                &fs.mc_pref_cw[..k],
+                                wl,
+                                &fs.mc_right_cw[..k],
+                                wr,
+                                parent_w,
+                                inv_w_root,
+                            );
+                            if gain.is_finite()
+                                && gain > min_imp
+                                && local_best.is_none_or(|(bg, _, _, _, _)| gain > bg)
+                            {
+                                local_best = Some((gain, g, dl, wl, wr));
+                            }
+                        }
+                    }
+
+                    if let Some((gain, g, dl, wl, wr)) = local_best {
+                        let threshold = mc_threshold_at(coord, fs, g);
+                        fs.try_accept_num(
+                            ExactSplitCandidate {
+                                feature: feat_u32,
+                                gain,
+                                is_categorical: false,
+                                threshold,
+                                default_left: dl,
+                                cat_words: 0,
+                            },
+                            wl,
+                            wr,
+                            min_imp,
+                            false,
+                        );
+                    }
+                }
+            }
+
+            if allow_fb_now
+                && fs.best.is_none()
+                && let Some((bal, fb_tag)) = local_fb
+            {
+                let (g, dl) = if miss_n == 0 {
+                    // For unweighted no-missing fallback, compute `pref_n >= suf_n` via balance.
+                    let mut p_n = 0u32;
+                    for &c in &fs.grp_cnt[..=fb_tag] {
+                        p_n += c;
+                    }
+                    (fb_tag, p_n >= fin_n - p_n)
+                } else {
+                    (fb_tag >> 1, (fb_tag & 1) == 0)
+                };
+                let threshold = mc_threshold_at(coord, fs, g);
+                fs.try_accept_num(
+                    ExactSplitCandidate {
+                        feature: feat_u32,
+                        gain: 0.0,
+                        is_categorical: false,
+                        threshold,
+                        default_left: dl,
+                        cat_words: 0,
+                    },
+                    bal,
+                    bal,
+                    min_imp,
+                    true,
+                );
+            }
+
+            if miss_n > 0 && fin_n >= min_leaf && miss_n >= min_leaf {
+                for c in 0..k {
+                    fs.mc_pref_cw[c] = f64::from(fs.mc_fin_cnt[c]);
+                }
+                let gain = eval_multiclass_gain(
+                    criterion,
+                    parent_entropy,
+                    &fs.mc_pref_cw[..k],
+                    fin_w,
+                    &fs.mc_miss_cw[..k],
+                    miss_w,
+                    parent_w,
+                    inv_w_root,
+                );
+                fs.try_accept_num(
+                    ExactSplitCandidate {
+                        feature: feat_u32,
+                        gain,
+                        is_categorical: false,
+                        threshold: f64::INFINITY,
+                        default_left: false,
+                        cat_words: 0,
+                    },
+                    fin_w,
+                    miss_w,
+                    min_imp,
+                    allow_fb,
+                );
+            }
+            return;
+        }
+
+        // Unweighted Gini (or unweighted Entropy with `parent_n > MAX_EXACT_INT_XLNX_LEN`):
+        // compact L1d integer-count scan with zero `suf_mc_cw` traffic and single deferred midpoint.
+        fs.mc_left_cnt[..k].fill(0);
+        fs.mc_right_cnt[..k].copy_from_slice(&fs.mc_fin_cnt[..k]);
+        fs.mc_pref_cw[..k].fill(0.0);
+        for c in 0..k {
+            fs.mc_right_cw[c] = f64::from(fs.mc_fin_cnt[c]);
+        }
+        let mut multi_idx = 0usize;
+        let mut pref_n = 0u32;
+        let mut local_best: Option<(f64, usize, bool, f64, f64)> = None;
+        let mut local_fb: Option<(f64, usize, bool)> = None;
+
+        for g in 0..n_groups.saturating_sub(1) {
+            let single_cls = fs.grp_single_cls[g];
+            let g_cnt = fs.grp_cnt[g];
+            if single_cls != u16::MAX {
+                let c = usize::from(single_cls);
+                let lc = fs.mc_left_cnt[c] + g_cnt;
+                let rc = fs.mc_right_cnt[c] - g_cnt;
+                fs.mc_left_cnt[c] = lc;
+                fs.mc_right_cnt[c] = rc;
+                fs.mc_pref_cw[c] = f64::from(lc);
+                fs.mc_right_cw[c] = f64::from(rc);
+            } else {
+                let off = multi_idx * k;
+                multi_idx += 1;
+                for c in 0..k {
+                    let cnt = fs.grp_mc_cw[off + c] as u32;
+                    if cnt > 0 {
+                        let lc = fs.mc_left_cnt[c] + cnt;
+                        let rc = fs.mc_right_cnt[c] - cnt;
+                        fs.mc_left_cnt[c] = lc;
+                        fs.mc_right_cnt[c] = rc;
+                        fs.mc_pref_cw[c] = f64::from(lc);
+                        fs.mc_right_cw[c] = f64::from(rc);
+                    }
+                }
+            }
+            pref_n += g_cnt;
+            let suf_n = fin_n - pref_n;
+            let pref_w = f64::from(pref_n);
+            let suf_w = f64::from(suf_n);
+
+            if miss_n > 0 {
+                if pref_n + miss_n >= min_leaf && suf_n >= min_leaf {
+                    for c in 0..k {
+                        fs.mc_trial_cw[c] = fs.mc_pref_cw[c] + fs.mc_miss_cw[c];
+                    }
+                    let wl = pref_w + miss_w;
+                    let gain = eval_multiclass_gain(
+                        criterion,
+                        parent_entropy,
+                        &fs.mc_trial_cw[..k],
+                        wl,
+                        &fs.mc_right_cw[..k],
+                        suf_w,
+                        parent_w,
+                        inv_w_root,
+                    );
+                    if gain.is_finite() && gain > min_imp {
+                        if local_best.is_none_or(|(bg, _, _, _, _)| gain > bg) {
+                            local_best = Some((gain, g, true, wl, suf_w));
+                        }
+                    } else if allow_fb_now && local_best.is_none() && wl > 0.0 && suf_w > 0.0 {
+                        let bal = wl.min(suf_w);
+                        if local_fb.is_none_or(|(bbal, _, _)| bal > bbal) {
+                            local_fb = Some((bal, g, true));
+                        }
+                    }
+                }
+                if pref_n >= min_leaf && suf_n + miss_n >= min_leaf {
+                    for c in 0..k {
+                        fs.mc_trial_cw[c] = fs.mc_right_cw[c] + fs.mc_miss_cw[c];
+                    }
+                    let wr = suf_w + miss_w;
+                    let gain = eval_multiclass_gain(
+                        criterion,
+                        parent_entropy,
+                        &fs.mc_pref_cw[..k],
+                        pref_w,
+                        &fs.mc_trial_cw[..k],
+                        wr,
+                        parent_w,
+                        inv_w_root,
+                    );
+                    if gain.is_finite() && gain > min_imp {
+                        if local_best.is_none_or(|(bg, _, _, _, _)| gain > bg) {
+                            local_best = Some((gain, g, false, pref_w, wr));
+                        }
+                    } else if allow_fb_now && local_best.is_none() && pref_w > 0.0 && wr > 0.0 {
+                        let bal = pref_w.min(wr);
+                        if local_fb.is_none_or(|(bbal, _, _)| bal > bbal) {
+                            local_fb = Some((bal, g, false));
+                        }
+                    }
+                }
+            } else if pref_n >= min_leaf && suf_n >= min_leaf {
+                let gain = eval_multiclass_gain(
+                    criterion,
+                    parent_entropy,
+                    &fs.mc_pref_cw[..k],
+                    pref_w,
+                    &fs.mc_right_cw[..k],
+                    suf_w,
+                    parent_w,
+                    inv_w_root,
+                );
+                let dl = pref_n >= suf_n;
+                if gain.is_finite() && gain > min_imp {
+                    if local_best.is_none_or(|(bg, _, _, _, _)| gain > bg) {
+                        local_best = Some((gain, g, dl, pref_w, suf_w));
+                    }
+                } else if allow_fb_now && local_best.is_none() && pref_w > 0.0 && suf_w > 0.0 {
+                    let bal = pref_w.min(suf_w);
+                    if local_fb.is_none_or(|(bbal, _, _)| bal > bbal) {
+                        local_fb = Some((bal, g, dl));
+                    }
+                }
+            }
+        }
+
+        if let Some((gain, g, dl, wl, wr)) = local_best {
+            let threshold = mc_threshold_at(coord, fs, g);
+            fs.try_accept_num(
+                ExactSplitCandidate {
+                    feature: feat_u32,
+                    gain,
+                    is_categorical: false,
+                    threshold,
+                    default_left: dl,
+                    cat_words: 0,
+                },
+                wl,
+                wr,
+                min_imp,
+                false,
+            );
+        } else if let Some((bal, g, dl)) = local_fb {
+            let threshold = mc_threshold_at(coord, fs, g);
+            fs.try_accept_num(
+                ExactSplitCandidate {
+                    feature: feat_u32,
+                    gain: 0.0,
+                    is_categorical: false,
+                    threshold,
+                    default_left: dl,
+                    cat_words: 0,
+                },
+                bal,
+                bal,
+                min_imp,
+                true,
+            );
+        }
+
+        if miss_n > 0 && fin_n >= min_leaf && miss_n >= min_leaf {
+            for c in 0..k {
+                fs.mc_pref_cw[c] = f64::from(fs.mc_fin_cnt[c]);
+            }
+            let gain = eval_multiclass_gain(
+                criterion,
+                parent_entropy,
+                &fs.mc_pref_cw[..k],
+                fin_w,
+                &fs.mc_miss_cw[..k],
+                miss_w,
+                parent_w,
+                inv_w_root,
+            );
+            fs.try_accept_num(
+                ExactSplitCandidate {
+                    feature: feat_u32,
+                    gain,
+                    is_categorical: false,
+                    threshold: f64::INFINITY,
+                    default_left: false,
+                    cat_words: 0,
+                },
+                fin_w,
+                miss_w,
+                min_imp,
+                allow_fb,
+            );
+        }
+        return;
+    }
+
+    // Weighted multiclass path: subtraction-free reverse suffix sums (`0`-ULP cancellation-free).
+    let mut acc_n = 0u32;
+    let mut acc_w = 0.0_f64;
+    let mut multi_rev = n_multi;
+    for g in (0..n_groups).rev() {
+        acc_n += fs.grp_cnt[g];
+        let gw = fs.grp_w[g];
+        acc_w += gw;
+        fs.suf_cnt[g] = acc_n;
+        fs.suf_w[g] = acc_w;
+        let off = g * k;
+        let single_cls = fs.grp_single_cls[g];
+        if g + 1 == n_groups {
+            if single_cls != u16::MAX {
+                fs.suf_mc_cw[off..off + k].fill(0.0);
+                fs.suf_mc_cw[off + usize::from(single_cls)] = gw;
+            } else {
+                multi_rev -= 1;
+                let m_off = multi_rev * k;
+                fs.suf_mc_cw[off..off + k].copy_from_slice(&fs.grp_mc_cw[m_off..m_off + k]);
+            }
+        } else {
+            let next_off = (g + 1) * k;
+            if single_cls != u16::MAX {
+                for c in 0..k {
+                    fs.suf_mc_cw[off + c] = fs.suf_mc_cw[next_off + c];
+                }
+                let cls = usize::from(single_cls);
+                fs.suf_mc_cw[off + cls] = gw + fs.suf_mc_cw[next_off + cls];
+            } else {
+                multi_rev -= 1;
+                let m_off = multi_rev * k;
+                for c in 0..k {
+                    fs.suf_mc_cw[off + c] = fs.grp_mc_cw[m_off + c] + fs.suf_mc_cw[next_off + c];
+                }
+            }
+        }
+    }
+    let fin_n = fs.suf_cnt[0];
+    let fin_w = fs.suf_w[0];
+
+    if is_entropy && let Some((scale, inv_scale)) = pow2_norm_scale(parent_w) {
+        let parent_ent_ln = match criterion {
+            ClassificationCriterion::EntropyLn => parent_entropy,
+            ClassificationCriterion::Entropy => parent_entropy * core::f64::consts::LN_2,
+            ClassificationCriterion::Gini => 0.0,
+        };
+        let parent_ent_scaled_ln = scale * parent_ent_ln;
+        let beta = entropy_scaled_err_bound(k);
+        let floor_gain = fs.best.map_or(min_imp, |b| b.gain.max(min_imp));
+        let cross_max_child_ent = entropy_scaled_max_child(
+            criterion,
+            parent_ent_scaled_ln,
+            inv_scale,
+            inv_w_root,
+            floor_gain,
+            beta,
+        );
+        let mut active_max_child_ent = cross_max_child_ent;
+
+        fs.mc_pref_cw[..k].fill(0.0);
+        fs.mc_left_xlnx[..k].fill(0.0);
+        for c in 0..k {
+            fs.mc_right_xlnx[c] = neg_x_ln_x_unit(fs.suf_mc_cw[c] * scale);
+        }
+        if miss_n > 0 {
+            for c in 0..k {
+                let mw = fs.mc_miss_cw[c];
+                fs.mc_left_miss_xlnx[c] = neg_x_ln_x_unit(mw * scale);
+                fs.mc_right_miss_xlnx[c] = neg_x_ln_x_unit((fs.suf_mc_cw[c] + mw) * scale);
+            }
+        }
+
+        fs.entropy_survivors.clear();
+        let mut min_child_ent = f64::INFINITY;
+        let mut peak_tag = usize::MAX;
+        let mut peak_pref_w = 0.0_f64;
+        let mut peak_pref_n = 0u32;
+        let mut local_fb: Option<(f64, usize, bool)> = None;
+        let mut multi_idx = 0usize;
+        let mut pref_n = 0u32;
+        let mut pref_w = 0.0_f64;
+
+        for g in 0..n_groups.saturating_sub(1) {
+            let suf_off = (g + 1) * k;
+            let single_cls = fs.grp_single_cls[g];
+            if single_cls != u16::MAX {
+                let c = usize::from(single_cls);
+                let gw = fs.grp_w[g];
+                let lw = fs.mc_pref_cw[c] + gw;
+                fs.mc_pref_cw[c] = lw;
+                if gw > 0.0 {
+                    let rw = fs.suf_mc_cw[suf_off + c];
+                    fs.mc_left_xlnx[c] = neg_x_ln_x_unit(lw * scale);
+                    fs.mc_right_xlnx[c] = neg_x_ln_x_unit(rw * scale);
+                    if miss_n > 0 {
+                        let mw = fs.mc_miss_cw[c];
+                        fs.mc_left_miss_xlnx[c] = neg_x_ln_x_unit((lw + mw) * scale);
+                        fs.mc_right_miss_xlnx[c] = neg_x_ln_x_unit((rw + mw) * scale);
+                    }
+                }
+            } else {
+                let m_off = multi_idx * k;
+                multi_idx += 1;
+                for c in 0..k {
+                    let gw = fs.grp_mc_cw[m_off + c];
+                    if gw > 0.0 {
+                        let lw = fs.mc_pref_cw[c] + gw;
+                        fs.mc_pref_cw[c] = lw;
+                        let rw = fs.suf_mc_cw[suf_off + c];
+                        fs.mc_left_xlnx[c] = neg_x_ln_x_unit(lw * scale);
+                        fs.mc_right_xlnx[c] = neg_x_ln_x_unit(rw * scale);
+                        if miss_n > 0 {
+                            let mw = fs.mc_miss_cw[c];
+                            fs.mc_left_miss_xlnx[c] = neg_x_ln_x_unit((lw + mw) * scale);
+                            fs.mc_right_miss_xlnx[c] = neg_x_ln_x_unit((rw + mw) * scale);
+                        }
+                    }
+                }
+            }
+            pref_n += fs.grp_cnt[g];
+            pref_w += fs.grp_w[g];
+            let suf_n = fs.suf_cnt[g + 1];
+            let suf_w = fs.suf_w[g + 1];
+
+            if miss_n == 0 {
+                if pref_n >= min_leaf && suf_n >= min_leaf && pref_w > 0.0 && suf_w > 0.0 {
+                    let wl_s = pref_w * scale;
+                    let wr_s = suf_w * scale;
+                    let child_ent = if wl_s > 0.0 && wr_s > 0.0 {
+                        let mut s_l = 0.0_f64;
+                        let mut s_r = 0.0_f64;
+                        let mut wl_sum = 0.0_f64;
+                        let mut wr_sum = 0.0_f64;
+                        for c in 0..k {
+                            s_l += fs.mc_left_xlnx[c];
+                            s_r += fs.mc_right_xlnx[c];
+                            wl_sum += fs.mc_pref_cw[c];
+                            wr_sum += fs.suf_mc_cw[suf_off + c];
+                        }
+                        let b_l = -((wl_sum * scale) * wl_s.ln());
+                        let b_r = -((wr_sum * scale) * wr_s.ln());
+                        (s_l - b_l).max(0.0) + (s_r - b_r).max(0.0)
+                    } else {
+                        0.0_f64
+                    };
+                    if child_ent <= active_max_child_ent || !child_ent.is_finite() {
+                        fs.entropy_survivors.push((g, child_ent));
+                        if child_ent < min_child_ent {
+                            min_child_ent = child_ent;
+                            peak_tag = g;
+                            peak_pref_w = pref_w;
+                            peak_pref_n = pref_n;
+                            fs.mc_peak_pref_cw[..k].copy_from_slice(&fs.mc_pref_cw[..k]);
+                            let tight = min_child_ent + 2.0 * beta;
+                            if tight < active_max_child_ent {
+                                active_max_child_ent = tight;
+                            }
+                        }
+                    }
+                    if allow_fb_now {
+                        let bal = pref_w.min(suf_w);
+                        if local_fb.is_none_or(|(bbal, _, _)| bal > bbal) {
+                            local_fb = Some((bal, g, pref_n >= suf_n));
+                        }
+                    }
+                }
+            } else {
+                // Direction 1: default_left = true (`tag = g << 1`)
+                let wl = pref_w + miss_w;
+                if pref_n + miss_n >= min_leaf && suf_n >= min_leaf && wl > 0.0 && suf_w > 0.0 {
+                    let wl_s = wl * scale;
+                    let wr_s = suf_w * scale;
+                    let child_ent = if wl_s > 0.0 && wr_s > 0.0 {
+                        let mut s_l = 0.0_f64;
+                        let mut s_r = 0.0_f64;
+                        let mut wl_sum = 0.0_f64;
+                        let mut wr_sum = 0.0_f64;
+                        for c in 0..k {
+                            s_l += fs.mc_left_miss_xlnx[c];
+                            s_r += fs.mc_right_xlnx[c];
+                            wl_sum += fs.mc_pref_cw[c] + fs.mc_miss_cw[c];
+                            wr_sum += fs.suf_mc_cw[suf_off + c];
+                        }
+                        let b_l = -((wl_sum * scale) * wl_s.ln());
+                        let b_r = -((wr_sum * scale) * wr_s.ln());
+                        (s_l - b_l).max(0.0) + (s_r - b_r).max(0.0)
+                    } else {
+                        0.0_f64
+                    };
+                    let tag = g << 1;
+                    if child_ent <= active_max_child_ent || !child_ent.is_finite() {
+                        fs.entropy_survivors.push((tag, child_ent));
+                        if child_ent < min_child_ent {
+                            min_child_ent = child_ent;
+                            peak_tag = tag;
+                            peak_pref_w = pref_w;
+                            peak_pref_n = pref_n;
+                            fs.mc_peak_pref_cw[..k].copy_from_slice(&fs.mc_pref_cw[..k]);
+                            let tight = min_child_ent + 2.0 * beta;
+                            if tight < active_max_child_ent {
+                                active_max_child_ent = tight;
+                            }
+                        }
+                    }
+                    if allow_fb_now {
+                        let bal = wl.min(suf_w);
+                        if local_fb.is_none_or(|(bbal, _, _)| bal > bbal) {
+                            local_fb = Some((bal, g, true));
+                        }
+                    }
+                }
+                // Direction 2: default_left = false (`tag = (g << 1) | 1`)
+                let wr = suf_w + miss_w;
+                if pref_n >= min_leaf && suf_n + miss_n >= min_leaf && pref_w > 0.0 && wr > 0.0 {
+                    let wl_s = pref_w * scale;
+                    let wr_s = wr * scale;
+                    let child_ent = if wl_s > 0.0 && wr_s > 0.0 {
+                        let mut s_l = 0.0_f64;
+                        let mut s_r = 0.0_f64;
+                        let mut wl_sum = 0.0_f64;
+                        let mut wr_sum = 0.0_f64;
+                        for c in 0..k {
+                            s_l += fs.mc_left_xlnx[c];
+                            s_r += fs.mc_right_miss_xlnx[c];
+                            wl_sum += fs.mc_pref_cw[c];
+                            wr_sum += fs.suf_mc_cw[suf_off + c] + fs.mc_miss_cw[c];
+                        }
+                        let b_l = -((wl_sum * scale) * wl_s.ln());
+                        let b_r = -((wr_sum * scale) * wr_s.ln());
+                        (s_l - b_l).max(0.0) + (s_r - b_r).max(0.0)
+                    } else {
+                        0.0_f64
+                    };
+                    let tag = (g << 1) | 1;
+                    if child_ent <= active_max_child_ent || !child_ent.is_finite() {
+                        fs.entropy_survivors.push((tag, child_ent));
+                        if child_ent < min_child_ent {
+                            min_child_ent = child_ent;
+                            peak_tag = tag;
+                            peak_pref_w = pref_w;
+                            peak_pref_n = pref_n;
+                            fs.mc_peak_pref_cw[..k].copy_from_slice(&fs.mc_pref_cw[..k]);
+                            let tight = min_child_ent + 2.0 * beta;
+                            if tight < active_max_child_ent {
+                                active_max_child_ent = tight;
+                            }
+                        }
+                    }
+                    if allow_fb_now {
+                        let bal = pref_w.min(wr);
+                        if local_fb.is_none_or(|(bbal, _, _)| bal > bbal) {
+                            local_fb = Some((bal, g, false));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Peak-first exact confirmation for weighted Entropy / EntropyLn (`0`-ULP exact).
+        if !fs.entropy_survivors.is_empty() {
+            let cutoff = (min_child_ent + 2.0 * beta).min(cross_max_child_ent);
+            fs.entropy_survivors
+                .retain(|&(_, ce)| !ce.is_finite() || ce <= cutoff);
+            if fs.entropy_survivors.len() == 1 && fs.entropy_survivors[0].0 == peak_tag {
+                let (g, dl) = if miss_n == 0 {
+                    (peak_tag, peak_pref_n >= fs.suf_cnt[peak_tag + 1])
+                } else {
+                    (peak_tag >> 1, (peak_tag & 1) == 0)
+                };
+                let suf_off = (g + 1) * k;
+                let suf_w = fs.suf_w[g + 1];
+                let (gain, wl, wr) = if miss_n == 0 {
+                    let gain = eval_multiclass_gain(
+                        criterion,
+                        parent_entropy,
+                        &fs.mc_peak_pref_cw[..k],
+                        peak_pref_w,
+                        &fs.suf_mc_cw[suf_off..suf_off + k],
+                        suf_w,
+                        parent_w,
+                        inv_w_root,
+                    );
+                    (gain, peak_pref_w, suf_w)
+                } else if dl {
+                    for c in 0..k {
+                        fs.mc_trial_cw[c] = fs.mc_peak_pref_cw[c] + fs.mc_miss_cw[c];
+                    }
+                    let wl = peak_pref_w + miss_w;
+                    let gain = eval_multiclass_gain(
+                        criterion,
+                        parent_entropy,
+                        &fs.mc_trial_cw[..k],
+                        wl,
+                        &fs.suf_mc_cw[suf_off..suf_off + k],
+                        suf_w,
+                        parent_w,
+                        inv_w_root,
+                    );
+                    (gain, wl, suf_w)
+                } else {
+                    for c in 0..k {
+                        fs.mc_trial_cw[c] = fs.suf_mc_cw[suf_off + c] + fs.mc_miss_cw[c];
+                    }
+                    let wr = suf_w + miss_w;
+                    let gain = eval_multiclass_gain(
+                        criterion,
+                        parent_entropy,
+                        &fs.mc_peak_pref_cw[..k],
+                        peak_pref_w,
+                        &fs.mc_trial_cw[..k],
+                        wr,
+                        parent_w,
+                        inv_w_root,
+                    );
+                    (gain, peak_pref_w, wr)
+                };
+                if gain.is_finite() && gain > min_imp {
+                    let threshold = mc_threshold_at(coord, fs, g);
+                    fs.try_accept_num(
+                        ExactSplitCandidate {
+                            feature: feat_u32,
+                            gain,
+                            is_categorical: false,
+                            threshold,
+                            default_left: dl,
+                            cat_words: 0,
+                        },
+                        wl,
+                        wr,
+                        min_imp,
+                        false,
+                    );
+                }
+            } else if !fs.entropy_survivors.is_empty() {
+                let last_tag = fs.entropy_survivors[fs.entropy_survivors.len() - 1].0;
+                let max_g = if miss_n == 0 { last_tag } else { last_tag >> 1 };
+                fs.mc_pref_cw[..k].fill(0.0);
+                let mut rep_multi = 0usize;
+                let mut rep_pref_n = 0u32;
+                let mut rep_pref_w = 0.0_f64;
+                let mut s_idx = 0usize;
+                let n_surv = fs.entropy_survivors.len();
+                let mut local_best: Option<(f64, usize, bool, f64, f64)> = None;
+
+                for g in 0..=max_g {
+                    let single_cls = fs.grp_single_cls[g];
+                    if single_cls != u16::MAX {
+                        fs.mc_pref_cw[usize::from(single_cls)] += fs.grp_w[g];
+                    } else {
+                        let m_off = rep_multi * k;
+                        rep_multi += 1;
+                        for c in 0..k {
+                            fs.mc_pref_cw[c] += fs.grp_mc_cw[m_off + c];
+                        }
+                    }
+                    rep_pref_n += fs.grp_cnt[g];
+                    rep_pref_w += fs.grp_w[g];
+                    let suf_n = fs.suf_cnt[g + 1];
+                    let suf_w = fs.suf_w[g + 1];
+                    let suf_off = (g + 1) * k;
+
+                    while s_idx < n_surv {
+                        let tag = fs.entropy_survivors[s_idx].0;
+                        let sg = if miss_n == 0 { tag } else { tag >> 1 };
+                        if sg != g {
+                            break;
+                        }
+                        s_idx += 1;
+                        let dl = if miss_n == 0 {
+                            rep_pref_n >= suf_n
+                        } else {
+                            (tag & 1) == 0
+                        };
+                        let (gain, wl, wr) = if miss_n == 0 {
+                            let gain = eval_multiclass_gain(
+                                criterion,
+                                parent_entropy,
+                                &fs.mc_pref_cw[..k],
+                                rep_pref_w,
+                                &fs.suf_mc_cw[suf_off..suf_off + k],
+                                suf_w,
+                                parent_w,
+                                inv_w_root,
+                            );
+                            (gain, rep_pref_w, suf_w)
+                        } else if dl {
+                            for c in 0..k {
+                                fs.mc_trial_cw[c] = fs.mc_pref_cw[c] + fs.mc_miss_cw[c];
+                            }
+                            let wl = rep_pref_w + miss_w;
+                            let gain = eval_multiclass_gain(
+                                criterion,
+                                parent_entropy,
+                                &fs.mc_trial_cw[..k],
+                                wl,
+                                &fs.suf_mc_cw[suf_off..suf_off + k],
+                                suf_w,
+                                parent_w,
+                                inv_w_root,
+                            );
+                            (gain, wl, suf_w)
+                        } else {
+                            for c in 0..k {
+                                fs.mc_trial_cw[c] = fs.suf_mc_cw[suf_off + c] + fs.mc_miss_cw[c];
+                            }
+                            let wr = suf_w + miss_w;
+                            let gain = eval_multiclass_gain(
+                                criterion,
+                                parent_entropy,
+                                &fs.mc_pref_cw[..k],
+                                rep_pref_w,
+                                &fs.mc_trial_cw[..k],
+                                wr,
+                                parent_w,
+                                inv_w_root,
+                            );
+                            (gain, rep_pref_w, wr)
+                        };
+                        if gain.is_finite()
+                            && gain > min_imp
+                            && local_best.is_none_or(|(bg, _, _, _, _)| gain > bg)
+                        {
+                            local_best = Some((gain, g, dl, wl, wr));
+                        }
+                    }
+                }
+
+                if let Some((gain, g, dl, wl, wr)) = local_best {
+                    let threshold = mc_threshold_at(coord, fs, g);
+                    fs.try_accept_num(
+                        ExactSplitCandidate {
+                            feature: feat_u32,
+                            gain,
+                            is_categorical: false,
+                            threshold,
+                            default_left: dl,
+                            cat_words: 0,
+                        },
+                        wl,
+                        wr,
+                        min_imp,
+                        false,
+                    );
+                }
+            }
+        }
+
+        if allow_fb_now
+            && fs.best.is_none()
+            && let Some((bal, g, dl)) = local_fb
+        {
+            let threshold = mc_threshold_at(coord, fs, g);
+            fs.try_accept_num(
+                ExactSplitCandidate {
+                    feature: feat_u32,
+                    gain: 0.0,
+                    is_categorical: false,
+                    threshold,
+                    default_left: dl,
+                    cat_words: 0,
+                },
+                bal,
+                bal,
+                min_imp,
+                true,
+            );
+        }
+
+        if miss_n > 0 && fin_n >= min_leaf && miss_n >= min_leaf {
+            let gain = eval_multiclass_gain(
+                criterion,
+                parent_entropy,
+                &fs.suf_mc_cw[0..k],
+                fin_w,
+                &fs.mc_miss_cw[..k],
+                miss_w,
+                parent_w,
+                inv_w_root,
+            );
+            fs.try_accept_num(
+                ExactSplitCandidate {
+                    feature: feat_u32,
+                    gain,
+                    is_categorical: false,
+                    threshold: f64::INFINITY,
+                    default_left: false,
+                    cat_words: 0,
+                },
+                fin_w,
+                miss_w,
+                min_imp,
+                allow_fb,
+            );
+        }
+        return;
+    }
+
+    // Weighted Gini (or extreme-scale weighted Entropy outside `[1e-250, 1e250]`):
+    // direct exact scan with single-class fast prefix updates and deferred midpoint.
+    fs.mc_pref_cw[..k].fill(0.0);
+    let mut multi_idx = 0usize;
+    let mut pref_n = 0u32;
+    let mut pref_w = 0.0_f64;
+    let mut local_best: Option<(f64, usize, bool, f64, f64)> = None;
+    let mut local_fb: Option<(f64, usize, bool)> = None;
+
+    for g in 0..n_groups.saturating_sub(1) {
+        let single_cls = fs.grp_single_cls[g];
+        if single_cls != u16::MAX {
+            fs.mc_pref_cw[usize::from(single_cls)] += fs.grp_w[g];
+        } else {
+            let m_off = multi_idx * k;
+            multi_idx += 1;
+            for c in 0..k {
+                fs.mc_pref_cw[c] += fs.grp_mc_cw[m_off + c];
+            }
+        }
+        pref_n += fs.grp_cnt[g];
+        pref_w += fs.grp_w[g];
+        let suf_n = fs.suf_cnt[g + 1];
+        let suf_w = fs.suf_w[g + 1];
+        let suf_off = (g + 1) * k;
+
+        if miss_n > 0 {
+            if pref_n + miss_n >= min_leaf && suf_n >= min_leaf {
+                for c in 0..k {
+                    fs.mc_trial_cw[c] = fs.mc_pref_cw[c] + fs.mc_miss_cw[c];
+                }
+                let wl = pref_w + miss_w;
+                let gain = eval_multiclass_gain(
+                    criterion,
+                    parent_entropy,
+                    &fs.mc_trial_cw[..k],
+                    wl,
+                    &fs.suf_mc_cw[suf_off..suf_off + k],
+                    suf_w,
+                    parent_w,
+                    inv_w_root,
+                );
+                if gain.is_finite() && gain > min_imp {
+                    if local_best.is_none_or(|(bg, _, _, _, _)| gain > bg) {
+                        local_best = Some((gain, g, true, wl, suf_w));
+                    }
+                } else if allow_fb_now && local_best.is_none() && wl > 0.0 && suf_w > 0.0 {
+                    let bal = wl.min(suf_w);
+                    if local_fb.is_none_or(|(bbal, _, _)| bal > bbal) {
+                        local_fb = Some((bal, g, true));
+                    }
+                }
+            }
+            if pref_n >= min_leaf && suf_n + miss_n >= min_leaf {
+                for c in 0..k {
+                    fs.mc_trial_cw[c] = fs.suf_mc_cw[suf_off + c] + fs.mc_miss_cw[c];
+                }
+                let wr = suf_w + miss_w;
+                let gain = eval_multiclass_gain(
+                    criterion,
+                    parent_entropy,
+                    &fs.mc_pref_cw[..k],
+                    pref_w,
+                    &fs.mc_trial_cw[..k],
+                    wr,
+                    parent_w,
+                    inv_w_root,
+                );
+                if gain.is_finite() && gain > min_imp {
+                    if local_best.is_none_or(|(bg, _, _, _, _)| gain > bg) {
+                        local_best = Some((gain, g, false, pref_w, wr));
+                    }
+                } else if allow_fb_now && local_best.is_none() && pref_w > 0.0 && wr > 0.0 {
+                    let bal = pref_w.min(wr);
+                    if local_fb.is_none_or(|(bbal, _, _)| bal > bbal) {
+                        local_fb = Some((bal, g, false));
+                    }
+                }
+            }
+        } else if pref_n >= min_leaf && suf_n >= min_leaf {
+            let gain = eval_multiclass_gain(
+                criterion,
+                parent_entropy,
+                &fs.mc_pref_cw[..k],
+                pref_w,
+                &fs.suf_mc_cw[suf_off..suf_off + k],
+                suf_w,
+                parent_w,
+                inv_w_root,
+            );
+            let dl = pref_n >= suf_n;
+            if gain.is_finite() && gain > min_imp {
+                if local_best.is_none_or(|(bg, _, _, _, _)| gain > bg) {
+                    local_best = Some((gain, g, dl, pref_w, suf_w));
+                }
+            } else if allow_fb_now && local_best.is_none() && pref_w > 0.0 && suf_w > 0.0 {
+                let bal = pref_w.min(suf_w);
+                if local_fb.is_none_or(|(bbal, _, _)| bal > bbal) {
+                    local_fb = Some((bal, g, dl));
+                }
+            }
+        }
+    }
+
+    if let Some((gain, g, dl, wl, wr)) = local_best {
+        let threshold = mc_threshold_at(coord, fs, g);
+        fs.try_accept_num(
+            ExactSplitCandidate {
+                feature: feat_u32,
+                gain,
+                is_categorical: false,
+                threshold,
+                default_left: dl,
+                cat_words: 0,
+            },
+            wl,
+            wr,
+            min_imp,
+            false,
+        );
+    } else if let Some((bal, g, dl)) = local_fb {
+        let threshold = mc_threshold_at(coord, fs, g);
+        fs.try_accept_num(
+            ExactSplitCandidate {
+                feature: feat_u32,
+                gain: 0.0,
+                is_categorical: false,
+                threshold,
+                default_left: dl,
+                cat_words: 0,
+            },
+            bal,
+            bal,
+            min_imp,
+            true,
+        );
+    }
+
+    if miss_n > 0 && fin_n >= min_leaf && miss_n >= min_leaf {
+        let gain = eval_multiclass_gain(
+            criterion,
+            parent_entropy,
+            &fs.suf_mc_cw[0..k],
+            fin_w,
+            &fs.mc_miss_cw[..k],
+            miss_w,
+            parent_w,
+            inv_w_root,
+        );
+        fs.try_accept_num(
+            ExactSplitCandidate {
+                feature: feat_u32,
+                gain,
+                is_categorical: false,
+                threshold: f64::INFINITY,
+                default_left: false,
+                cat_words: 0,
+            },
+            fin_w,
+            miss_w,
+            min_imp,
+            allow_fb,
+        );
+    }
+}
+
 /// Updates feature-local best / fallback state for a single evaluated scalar cut during a
 /// descending-group reverse scan (where every later finite cut has strictly smaller threshold and,
 /// at equal group `g`, `default_left == true` is evaluated after `default_left == false`).
@@ -1800,6 +3254,7 @@ fn evaluate_exact_numerical_f32(
     let mut miss_w = 0.0_f64;
     if is_mc {
         fs.mc_miss_cw.fill(0.0);
+        fs.mc_miss_cnt.fill(0);
     }
 
     let sorted: &[u64] = if use_presort {
@@ -1844,7 +3299,9 @@ fn evaluate_exact_numerical_f32(
                         if !is_mc {
                             miss_g += ctx.scalar_g[ru];
                         } else if let Some(lbls) = labels {
-                            fs.mc_miss_cw[usize::from(lbls[ru])] += w;
+                            let cls = usize::from(lbls[ru]);
+                            fs.mc_miss_cw[cls] += w;
+                            fs.mc_miss_cnt[cls] += 1;
                         }
                     } else {
                         let g_r = if !is_mc { ctx.scalar_g[ru] } else { 0.0 };
@@ -1853,7 +3310,9 @@ fn evaluate_exact_numerical_f32(
                             if !is_mc {
                                 miss_g += g_r;
                             } else if let Some(lbls) = labels {
-                                fs.mc_miss_cw[usize::from(lbls[ru])] += w;
+                                let cls = usize::from(lbls[ru]);
+                                fs.mc_miss_cw[cls] += w;
+                                fs.mc_miss_cnt[cls] += 1;
                             }
                         }
                     }
@@ -1985,7 +3444,9 @@ fn evaluate_exact_numerical_f32(
                     if !is_mc {
                         miss_g += ctx.scalar_g[ru];
                     } else if let Some(lbls) = labels {
-                        fs.mc_miss_cw[usize::from(lbls[ru])] += w;
+                        let cls = usize::from(lbls[ru]);
+                        fs.mc_miss_cw[cls] += w;
+                        fs.mc_miss_cnt[cls] += 1;
                     }
                 } else {
                     let g_r = if !is_mc { ctx.scalar_g[ru] } else { 0.0 };
@@ -1994,7 +3455,9 @@ fn evaluate_exact_numerical_f32(
                         if !is_mc {
                             miss_g += g_r;
                         } else if let Some(lbls) = labels {
-                            fs.mc_miss_cw[usize::from(lbls[ru])] += w;
+                            let cls = usize::from(lbls[ru]);
+                            fs.mc_miss_cw[cls] += w;
+                            fs.mc_miss_cnt[cls] += 1;
                         }
                     }
                 }
@@ -2235,11 +3698,15 @@ fn evaluate_exact_numerical_f32(
 
         let groups = &fs.scalar_groups_f32[..n_groups];
         let n_fin_u32 = groups[n_groups - 1].pref_n;
+        let parent_g_est = groups[n_groups - 1].pref_g + miss_g;
         let prev_best_gain = fs.best.map_or(0.0_f64, |b| b.gain);
         let allow_fb_now = allow_fb && fs.best.is_none();
         let fast_filter_scale = match ctx.task {
             ForestTask::Regression => 1.0_f64,
             ForestTask::BinaryClassification(ClassificationCriterion::Gini) => 2.0_f64,
+            ForestTask::BinaryClassification(
+                crit @ (ClassificationCriterion::Entropy | ClassificationCriterion::EntropyLn),
+            ) => binary_entropy_chi2_filter_scale(crit, parent_g_est, parent_w),
             _ => 0.0_f64,
         };
         let use_fast_filter = fast_filter_scale > 0.0
@@ -2267,6 +3734,34 @@ fn evaluate_exact_numerical_f32(
             0.0_f64
         };
         let err_bound = 16.0 * f64::EPSILON * (abs_g_sum + miss_g.abs()) * parent_w;
+        let bin_ent_crit = match ctx.task {
+            ForestTask::BinaryClassification(
+                crit @ (ClassificationCriterion::Entropy | ClassificationCriterion::EntropyLn),
+            ) if ctx.weights_f64.is_none()
+                && !ctx.unit_xlnx.is_empty()
+                && ((n_fin_u32 + miss_n) as usize) < ctx.unit_xlnx.len() =>
+            {
+                Some(crit)
+            }
+            _ => None,
+        };
+        let (bin_parent_ent_ln, bin_ent_beta, mut bin_max_child_ent) = if let Some(crit) =
+            bin_ent_crit
+        {
+            let parent_n = n_fin_u32 + miss_n;
+            let pe_ln = match crit {
+                ClassificationCriterion::EntropyLn => parent_entropy,
+                ClassificationCriterion::Entropy => parent_entropy * core::f64::consts::LN_2,
+                ClassificationCriterion::Gini => 0.0,
+            };
+            let beta =
+                entropy_int_table_err_bound(2, ctx.unit_xlnx[parent_n as usize], pe_ln, parent_n);
+            let floor = prev_best_gain.max(min_imp);
+            let max_ce = entropy_unscaled_max_child(crit, pe_ln, inv_w_root, floor, beta);
+            (pe_ln, beta, max_ce)
+        } else {
+            (0.0_f64, 0.0_f64, f64::INFINITY)
+        };
 
         let mut local_best: Option<(f64, usize, bool)> = None;
         let mut local_fb: Option<(f64, usize, bool)> = None;
@@ -2287,7 +3782,20 @@ fn evaluate_exact_numerical_f32(
                             let adj = num.abs() + err_bound;
                             let lhs = adj * adj;
                             let rhs = best_raw_thresh * wl_wr;
-                            if fast_filter_passes(lhs, rhs) {
+                            let pass_ent = if let Some(_crit) = bin_ent_crit {
+                                (allow_fb_now && local_best.is_none())
+                                    || binary_int_entropy_passes(
+                                        &ctx.unit_xlnx,
+                                        grp.pref_g,
+                                        pref_n,
+                                        suf_g,
+                                        suf_n,
+                                        bin_max_child_ent,
+                                    )
+                            } else {
+                                true
+                            };
+                            if fast_filter_passes(lhs, rhs) && pass_ent {
                                 let gain = eval_scalar_gain(
                                     ctx.task,
                                     parent_entropy,
@@ -2312,6 +3820,15 @@ fn evaluate_exact_numerical_f32(
                                     &mut local_fb,
                                     &mut best_raw_thresh,
                                 );
+                                if let (Some(crit), Some((bg, _, _))) = (bin_ent_crit, local_best) {
+                                    bin_max_child_ent = entropy_unscaled_max_child(
+                                        crit,
+                                        bin_parent_ent_ln,
+                                        inv_w_root,
+                                        bg.max(prev_best_gain),
+                                        bin_ent_beta,
+                                    );
+                                }
                             }
                         }
                         suf_g += grp.grp_g;
@@ -2324,30 +3841,54 @@ fn evaluate_exact_numerical_f32(
                         if pref_n >= min_leaf && suf_n >= min_leaf {
                             let pref_w = f64::from(pref_n);
                             let suf_w = f64::from(suf_n);
-                            let gain = eval_scalar_gain(
-                                ctx.task,
-                                parent_entropy,
-                                grp.pref_g,
-                                pref_w,
-                                suf_g,
-                                suf_w,
-                                parent_w,
-                                inv_w_root,
-                            );
-                            update_local_scalar_best(
-                                gain,
-                                g,
-                                pref_n >= suf_n,
-                                pref_w,
-                                suf_w,
-                                min_imp,
-                                allow_fb_now,
-                                prev_best_gain,
-                                raw_scale,
-                                &mut local_best,
-                                &mut local_fb,
-                                &mut best_raw_thresh,
-                            );
+                            let pass_ent = if bin_ent_crit.is_some() {
+                                (allow_fb_now && local_best.is_none())
+                                    || binary_int_entropy_passes(
+                                        &ctx.unit_xlnx,
+                                        grp.pref_g,
+                                        pref_n,
+                                        suf_g,
+                                        suf_n,
+                                        bin_max_child_ent,
+                                    )
+                            } else {
+                                true
+                            };
+                            if pass_ent {
+                                let gain = eval_scalar_gain(
+                                    ctx.task,
+                                    parent_entropy,
+                                    grp.pref_g,
+                                    pref_w,
+                                    suf_g,
+                                    suf_w,
+                                    parent_w,
+                                    inv_w_root,
+                                );
+                                update_local_scalar_best(
+                                    gain,
+                                    g,
+                                    pref_n >= suf_n,
+                                    pref_w,
+                                    suf_w,
+                                    min_imp,
+                                    allow_fb_now,
+                                    prev_best_gain,
+                                    raw_scale,
+                                    &mut local_best,
+                                    &mut local_fb,
+                                    &mut best_raw_thresh,
+                                );
+                                if let (Some(crit), Some((bg, _, _))) = (bin_ent_crit, local_best) {
+                                    bin_max_child_ent = entropy_unscaled_max_child(
+                                        crit,
+                                        bin_parent_ent_ln,
+                                        inv_w_root,
+                                        bg.max(prev_best_gain),
+                                        bin_ent_beta,
+                                    );
+                                }
+                            }
                         }
                         suf_g += grp.grp_g;
                     }
@@ -2370,7 +3911,20 @@ fn evaluate_exact_numerical_f32(
                         } else {
                             true
                         };
-                        if pass {
+                        let pass_ent = if pass && bin_ent_crit.is_some() {
+                            (allow_fb_now && local_best.is_none())
+                                || binary_int_entropy_passes(
+                                    &ctx.unit_xlnx,
+                                    grp.pref_g,
+                                    pref_n,
+                                    sr,
+                                    suf_n + miss_n,
+                                    bin_max_child_ent,
+                                )
+                        } else {
+                            pass
+                        };
+                        if pass_ent {
                             let gain = eval_scalar_gain(
                                 ctx.task,
                                 parent_entropy,
@@ -2395,6 +3949,15 @@ fn evaluate_exact_numerical_f32(
                                 &mut local_fb,
                                 &mut best_raw_thresh,
                             );
+                            if let (Some(crit), Some((bg, _, _))) = (bin_ent_crit, local_best) {
+                                bin_max_child_ent = entropy_unscaled_max_child(
+                                    crit,
+                                    bin_parent_ent_ln,
+                                    inv_w_root,
+                                    bg.max(prev_best_gain),
+                                    bin_ent_beta,
+                                );
+                            }
                         }
                     }
                     if pref_n + miss_n >= min_leaf && suf_n >= min_leaf {
@@ -2407,7 +3970,20 @@ fn evaluate_exact_numerical_f32(
                         } else {
                             true
                         };
-                        if pass {
+                        let pass_ent = if pass && bin_ent_crit.is_some() {
+                            (allow_fb_now && local_best.is_none())
+                                || binary_int_entropy_passes(
+                                    &ctx.unit_xlnx,
+                                    sl,
+                                    pref_n + miss_n,
+                                    suf_g,
+                                    suf_n,
+                                    bin_max_child_ent,
+                                )
+                        } else {
+                            pass
+                        };
+                        if pass_ent {
                             let gain = eval_scalar_gain(
                                 ctx.task,
                                 parent_entropy,
@@ -2432,6 +4008,15 @@ fn evaluate_exact_numerical_f32(
                                 &mut local_fb,
                                 &mut best_raw_thresh,
                             );
+                            if let (Some(crit), Some((bg, _, _))) = (bin_ent_crit, local_best) {
+                                bin_max_child_ent = entropy_unscaled_max_child(
+                                    crit,
+                                    bin_parent_ent_ln,
+                                    inv_w_root,
+                                    bg.max(prev_best_gain),
+                                    bin_ent_beta,
+                                );
+                            }
                         }
                     }
                     suf_g += grp.grp_g;
@@ -2674,7 +4259,8 @@ fn evaluate_exact_numerical_f32(
         return true;
     }
 
-    // Multiclass (`K >= 3`) on `F32` storage.
+    // Multiclass (`K >= 3`) on `F32` storage: single-class-aware compact tie-grouping
+    // dispatched to the unified `score_exact_mc_groups` kernel (`0`-ULP identical to `F64`).
     let ForestTask::MulticlassClassification { criterion, .. } = ctx.task else {
         return false;
     };
@@ -2682,216 +4268,141 @@ fn evaluate_exact_numerical_f32(
         return false;
     };
     let weights = ctx.weights_f64.as_deref();
+    let is_unweighted = weights.is_none();
     let k = num_classes;
     fs.grp_key.clear();
     fs.grp_cnt.clear();
-    fs.grp_w.clear();
+    fs.grp_single_cls.clear();
+    if !is_unweighted {
+        fs.grp_w.clear();
+    } else {
+        fs.mc_fin_cnt[..k].fill(0);
+    }
 
     let mut n_groups = 0usize;
-    {
+    let mut n_multi = 0usize;
+    let mut fin_n_unweighted = 0u32;
+    if let Some(ws) = weights {
         let first = sorted[0];
         let mut cur_key = (first >> 32) as u32;
         let r0 = first as u32 as usize;
-        let w0 = weights.map_or(1.0_f64, |ws| ws[r0]);
+        let w0 = ws[r0];
+        let c0 = usize::from(labels[r0]);
         let mut cur_cnt = 1u32;
         let mut cur_w = w0;
-        fs.grp_mc_cw[0..k].fill(0.0);
-        fs.grp_mc_cw[usize::from(labels[r0])] = w0;
+        let mut cur_cls = c0 as u16;
+        let mut cur_c0_w = w0;
 
         for &packed in &sorted[1..] {
             let key = (packed >> 32) as u32;
             let r = packed as u32 as usize;
-            let w = weights.map_or(1.0_f64, |ws| ws[r]);
+            let w = ws[r];
+            let cls = usize::from(labels[r]);
             if key != cur_key {
                 fs.grp_key.push(cur_key);
                 fs.grp_cnt.push(cur_cnt);
+                fs.grp_single_cls.push(cur_cls);
                 fs.grp_w.push(cur_w);
                 n_groups += 1;
-                let off = n_groups * k;
-                fs.grp_mc_cw[off..off + k].fill(0.0);
-                fs.grp_mc_cw[off + usize::from(labels[r])] = w;
                 cur_key = key;
                 cur_cnt = 1;
                 cur_w = w;
+                cur_cls = cls as u16;
+                cur_c0_w = w;
             } else {
                 cur_cnt += 1;
                 cur_w += w;
-                let off = n_groups * k;
-                fs.grp_mc_cw[off + usize::from(labels[r])] += w;
+                if cur_cls == cls as u16 {
+                    cur_c0_w += w;
+                } else if cur_cls != u16::MAX {
+                    let off = n_multi * k;
+                    fs.grp_mc_cw[off..off + k].fill(0.0);
+                    fs.grp_mc_cw[off + usize::from(cur_cls)] = cur_c0_w;
+                    fs.grp_mc_cw[off + cls] = w;
+                    cur_cls = u16::MAX;
+                    n_multi += 1;
+                } else {
+                    let off = (n_multi - 1) * k;
+                    fs.grp_mc_cw[off + cls] += w;
+                }
             }
         }
         fs.grp_key.push(cur_key);
         fs.grp_cnt.push(cur_cnt);
+        fs.grp_single_cls.push(cur_cls);
         fs.grp_w.push(cur_w);
         n_groups += 1;
+    } else {
+        let first = sorted[0];
+        let mut cur_key = (first >> 32) as u32;
+        let r0 = first as u32 as usize;
+        let c0 = usize::from(labels[r0]);
+        fs.mc_fin_cnt[c0] += 1;
+        let mut cur_cnt = 1u32;
+        let mut cur_cls = c0 as u16;
+
+        for &packed in &sorted[1..] {
+            let key = (packed >> 32) as u32;
+            let r = packed as u32 as usize;
+            let cls = usize::from(labels[r]);
+            fs.mc_fin_cnt[cls] += 1;
+            if key != cur_key {
+                fs.grp_key.push(cur_key);
+                fs.grp_cnt.push(cur_cnt);
+                fs.grp_single_cls.push(cur_cls);
+                n_groups += 1;
+                cur_key = key;
+                cur_cnt = 1;
+                cur_cls = cls as u16;
+            } else {
+                if cur_cls == cls as u16 {
+                    cur_cnt += 1;
+                } else if cur_cls != u16::MAX {
+                    let off = n_multi * k;
+                    fs.grp_mc_cw[off..off + k].fill(0.0);
+                    fs.grp_mc_cw[off + usize::from(cur_cls)] = f64::from(cur_cnt);
+                    fs.grp_mc_cw[off + cls] = 1.0_f64;
+                    cur_cnt += 1;
+                    cur_cls = u16::MAX;
+                    n_multi += 1;
+                } else {
+                    let off = (n_multi - 1) * k;
+                    fs.grp_mc_cw[off + cls] += 1.0_f64;
+                    cur_cnt += 1;
+                }
+            }
+        }
+        fs.grp_key.push(cur_key);
+        fs.grp_cnt.push(cur_cnt);
+        fs.grp_single_cls.push(cur_cls);
+        n_groups += 1;
+        fin_n_unweighted = sorted.len() as u32;
     }
 
     if n_groups == 1 && miss_n == 0 {
         return false;
     }
 
-    // Reverse suffix sums (zero subtraction cancellation).
-    let mut acc_n = 0u32;
-    let mut acc_w = 0.0_f64;
-    for g in (0..n_groups).rev() {
-        acc_n += fs.grp_cnt[g];
-        acc_w += fs.grp_w[g];
-        fs.suf_cnt[g] = acc_n;
-        fs.suf_w[g] = acc_w;
-        let off = g * k;
-        if g + 1 == n_groups {
-            fs.suf_mc_cw[off..off + k].copy_from_slice(&fs.grp_mc_cw[off..off + k]);
-        } else {
-            let next_off = (g + 1) * k;
-            for c in 0..k {
-                fs.suf_mc_cw[off + c] = fs.grp_mc_cw[off + c] + fs.suf_mc_cw[next_off + c];
-            }
-        }
-    }
-    let fin_n = fs.suf_cnt[0];
-    let fin_w = fs.suf_w[0];
-
-    fs.mc_pref_cw.fill(0.0);
-    let mut pref_n = 0u32;
-    let mut pref_w = 0.0_f64;
-    for g in 0..n_groups.saturating_sub(1) {
-        let g_off = g * k;
-        for c in 0..k {
-            fs.mc_pref_cw[c] += fs.grp_mc_cw[g_off + c];
-        }
-        pref_n += fs.grp_cnt[g];
-        pref_w += fs.grp_w[g];
-        let suf_n = fs.suf_cnt[g + 1];
-        let suf_w = fs.suf_w[g + 1];
-        let suf_off = (g + 1) * k;
-
-        if miss_n > 0 {
-            if pref_n + miss_n >= min_leaf && suf_n >= min_leaf {
-                for c in 0..k {
-                    fs.mc_trial_cw[c] = fs.mc_pref_cw[c] + fs.mc_miss_cw[c];
-                }
-                let wl = pref_w + miss_w;
-                let gain = eval_multiclass_gain(
-                    criterion,
-                    parent_entropy,
-                    &fs.mc_trial_cw,
-                    wl,
-                    &fs.suf_mc_cw[suf_off..suf_off + k],
-                    suf_w,
-                    parent_w,
-                    inv_w_root,
-                );
-                let threshold = safe_upper_bound_midpoint(
-                    f64::from(order_key_to_f32(fs.grp_key[g])),
-                    f64::from(order_key_to_f32(fs.grp_key[g + 1])),
-                );
-                fs.try_accept_num(
-                    ExactSplitCandidate {
-                        feature: feat_u32,
-                        gain,
-                        is_categorical: false,
-                        threshold,
-                        default_left: true,
-                        cat_words: 0,
-                    },
-                    wl,
-                    suf_w,
-                    min_imp,
-                    allow_fb,
-                );
-            }
-            if pref_n >= min_leaf && suf_n + miss_n >= min_leaf {
-                for c in 0..k {
-                    fs.mc_trial_cw[c] = fs.suf_mc_cw[suf_off + c] + fs.mc_miss_cw[c];
-                }
-                let wr = suf_w + miss_w;
-                let gain = eval_multiclass_gain(
-                    criterion,
-                    parent_entropy,
-                    &fs.mc_pref_cw,
-                    pref_w,
-                    &fs.mc_trial_cw,
-                    wr,
-                    parent_w,
-                    inv_w_root,
-                );
-                let threshold = safe_upper_bound_midpoint(
-                    f64::from(order_key_to_f32(fs.grp_key[g])),
-                    f64::from(order_key_to_f32(fs.grp_key[g + 1])),
-                );
-                fs.try_accept_num(
-                    ExactSplitCandidate {
-                        feature: feat_u32,
-                        gain,
-                        is_categorical: false,
-                        threshold,
-                        default_left: false,
-                        cat_words: 0,
-                    },
-                    pref_w,
-                    wr,
-                    min_imp,
-                    allow_fb,
-                );
-            }
-        } else if pref_n >= min_leaf && suf_n >= min_leaf {
-            let gain = eval_multiclass_gain(
-                criterion,
-                parent_entropy,
-                &fs.mc_pref_cw,
-                pref_w,
-                &fs.suf_mc_cw[suf_off..suf_off + k],
-                suf_w,
-                parent_w,
-                inv_w_root,
-            );
-            let threshold = safe_upper_bound_midpoint(
-                f64::from(order_key_to_f32(fs.grp_key[g])),
-                f64::from(order_key_to_f32(fs.grp_key[g + 1])),
-            );
-            fs.try_accept_num(
-                ExactSplitCandidate {
-                    feature: feat_u32,
-                    gain,
-                    is_categorical: false,
-                    threshold,
-                    default_left: pref_n >= suf_n,
-                    cat_words: 0,
-                },
-                pref_w,
-                suf_w,
-                min_imp,
-                allow_fb,
-            );
-        }
-    }
-
-    if miss_n > 0 && fin_n >= min_leaf && miss_n >= min_leaf {
-        let gain = eval_multiclass_gain(
-            criterion,
-            parent_entropy,
-            &fs.suf_mc_cw[0..k],
-            fin_w,
-            &fs.mc_miss_cw,
-            miss_w,
-            parent_w,
-            inv_w_root,
-        );
-        fs.try_accept_num(
-            ExactSplitCandidate {
-                feature: feat_u32,
-                gain,
-                is_categorical: false,
-                threshold: f64::INFINITY,
-                default_left: false,
-                cat_words: 0,
-            },
-            fin_w,
-            miss_w,
-            min_imp,
-            allow_fb,
-        );
-    }
+    score_exact_mc_groups(
+        McGroupCoord::F32,
+        criterion,
+        feat_u32,
+        k,
+        n_groups,
+        n_multi,
+        is_unweighted,
+        &ctx.unit_xlnx,
+        fin_n_unweighted,
+        miss_n,
+        miss_w,
+        min_leaf,
+        parent_w,
+        parent_entropy,
+        inv_w_root,
+        min_imp,
+        allow_fb,
+        fs,
+    );
     true
 }
 
@@ -2927,6 +4438,7 @@ fn evaluate_exact_numerical_f64(
     let mut miss_w = 0.0_f64;
     if is_mc {
         fs.mc_miss_cw.fill(0.0);
+        fs.mc_miss_cnt.fill(0);
     }
 
     fs.sort_buf.clear();
@@ -2957,7 +4469,9 @@ fn evaluate_exact_numerical_f64(
                     if !is_mc {
                         miss_g += ctx.scalar_g[ru];
                     } else if let Some(lbls) = labels {
-                        fs.mc_miss_cw[usize::from(lbls[ru])] += w;
+                        let cls = usize::from(lbls[ru]);
+                        fs.mc_miss_cw[cls] += w;
+                        fs.mc_miss_cnt[cls] += 1;
                     }
                 }
             }
@@ -2997,7 +4511,9 @@ fn evaluate_exact_numerical_f64(
                     if !is_mc {
                         miss_g += ctx.scalar_g[ru];
                     } else if let Some(lbls) = labels {
-                        fs.mc_miss_cw[usize::from(lbls[ru])] += w;
+                        let cls = usize::from(lbls[ru]);
+                        fs.mc_miss_cw[cls] += w;
+                        fs.mc_miss_cnt[cls] += 1;
                     }
                 } else {
                     match first_v {
@@ -3090,11 +4606,15 @@ fn evaluate_exact_numerical_f64(
             return false;
         }
 
+        let parent_g_est = fs.pref_g[n_groups - 1] + miss_g;
         let prev_best_gain = fs.best.map_or(0.0_f64, |b| b.gain);
         let allow_fb_now = allow_fb && fs.best.is_none();
         let fast_filter_scale = match ctx.task {
             ForestTask::Regression => 1.0_f64,
             ForestTask::BinaryClassification(ClassificationCriterion::Gini) => 2.0_f64,
+            ForestTask::BinaryClassification(
+                crit @ (ClassificationCriterion::Entropy | ClassificationCriterion::EntropyLn),
+            ) => binary_entropy_chi2_filter_scale(crit, parent_g_est, parent_w),
             _ => 0.0_f64,
         };
         let use_fast_filter = fast_filter_scale > 0.0
@@ -3122,6 +4642,34 @@ fn evaluate_exact_numerical_f64(
             0.0_f64
         };
         let err_bound = 16.0 * f64::EPSILON * (abs_g_sum + miss_g.abs()) * parent_w;
+        let bin_ent_crit = match ctx.task {
+            ForestTask::BinaryClassification(
+                crit @ (ClassificationCriterion::Entropy | ClassificationCriterion::EntropyLn),
+            ) if weights.is_none()
+                && !ctx.unit_xlnx.is_empty()
+                && ((n_fin_u32 + miss_n) as usize) < ctx.unit_xlnx.len() =>
+            {
+                Some(crit)
+            }
+            _ => None,
+        };
+        let (bin_parent_ent_ln, bin_ent_beta, mut bin_max_child_ent) = if let Some(crit) =
+            bin_ent_crit
+        {
+            let parent_n = n_fin_u32 + miss_n;
+            let pe_ln = match crit {
+                ClassificationCriterion::EntropyLn => parent_entropy,
+                ClassificationCriterion::Entropy => parent_entropy * core::f64::consts::LN_2,
+                ClassificationCriterion::Gini => 0.0,
+            };
+            let beta =
+                entropy_int_table_err_bound(2, ctx.unit_xlnx[parent_n as usize], pe_ln, parent_n);
+            let floor = prev_best_gain.max(min_imp);
+            let max_ce = entropy_unscaled_max_child(crit, pe_ln, inv_w_root, floor, beta);
+            (pe_ln, beta, max_ce)
+        } else {
+            (0.0_f64, 0.0_f64, f64::INFINITY)
+        };
 
         let mut local_best: Option<(f64, usize, bool)> = None;
         let mut local_fb: Option<(f64, usize, bool)> = None;
@@ -3158,7 +4706,20 @@ fn evaluate_exact_numerical_f64(
                     } else {
                         true
                     };
-                    if pass {
+                    let pass_ent = if pass && bin_ent_crit.is_some() {
+                        (allow_fb_now && local_best.is_none())
+                            || binary_int_entropy_passes(
+                                &ctx.unit_xlnx,
+                                p_g,
+                                p_n,
+                                sr,
+                                s_n + miss_n,
+                                bin_max_child_ent,
+                            )
+                    } else {
+                        pass
+                    };
+                    if pass_ent {
                         let gain = eval_scalar_gain(
                             ctx.task,
                             parent_entropy,
@@ -3183,6 +4744,15 @@ fn evaluate_exact_numerical_f64(
                             &mut local_fb,
                             &mut best_raw_thresh,
                         );
+                        if let (Some(crit), Some((bg, _, _))) = (bin_ent_crit, local_best) {
+                            bin_max_child_ent = entropy_unscaled_max_child(
+                                crit,
+                                bin_parent_ent_ln,
+                                inv_w_root,
+                                bg.max(prev_best_gain),
+                                bin_ent_beta,
+                            );
+                        }
                     }
                 }
                 if p_n + miss_n >= min_leaf && s_n >= min_leaf {
@@ -3195,7 +4765,20 @@ fn evaluate_exact_numerical_f64(
                     } else {
                         true
                     };
-                    if pass {
+                    let pass_ent = if pass && bin_ent_crit.is_some() {
+                        (allow_fb_now && local_best.is_none())
+                            || binary_int_entropy_passes(
+                                &ctx.unit_xlnx,
+                                sl,
+                                p_n + miss_n,
+                                suf_g,
+                                s_n,
+                                bin_max_child_ent,
+                            )
+                    } else {
+                        pass
+                    };
+                    if pass_ent {
                         let gain = eval_scalar_gain(
                             ctx.task,
                             parent_entropy,
@@ -3220,6 +4803,15 @@ fn evaluate_exact_numerical_f64(
                             &mut local_fb,
                             &mut best_raw_thresh,
                         );
+                        if let (Some(crit), Some((bg, _, _))) = (bin_ent_crit, local_best) {
+                            bin_max_child_ent = entropy_unscaled_max_child(
+                                crit,
+                                bin_parent_ent_ln,
+                                inv_w_root,
+                                bg.max(prev_best_gain),
+                                bin_ent_beta,
+                            );
+                        }
                     }
                 }
             } else if p_n >= min_leaf && s_n >= min_leaf {
@@ -3230,7 +4822,20 @@ fn evaluate_exact_numerical_f64(
                 } else {
                     true
                 };
-                if pass {
+                let pass_ent = if pass && bin_ent_crit.is_some() {
+                    (allow_fb_now && local_best.is_none())
+                        || binary_int_entropy_passes(
+                            &ctx.unit_xlnx,
+                            p_g,
+                            p_n,
+                            suf_g,
+                            s_n,
+                            bin_max_child_ent,
+                        )
+                } else {
+                    pass
+                };
+                if pass_ent {
                     let gain = eval_scalar_gain(
                         ctx.task,
                         parent_entropy,
@@ -3255,6 +4860,15 @@ fn evaluate_exact_numerical_f64(
                         &mut local_fb,
                         &mut best_raw_thresh,
                     );
+                    if let (Some(crit), Some((bg, _, _))) = (bin_ent_crit, local_best) {
+                        bin_max_child_ent = entropy_unscaled_max_child(
+                            crit,
+                            bin_parent_ent_ln,
+                            inv_w_root,
+                            bg.max(prev_best_gain),
+                            bin_ent_beta,
+                        );
+                    }
                 }
             }
 
@@ -3340,7 +4954,8 @@ fn evaluate_exact_numerical_f64(
         return true;
     }
 
-    // Multiclass (`K >= 3`) on `F64` storage.
+    // Multiclass (`K >= 3`) on `F64` storage: single-class-aware compact tie-grouping
+    // dispatched to the unified `score_exact_mc_groups` kernel (`0`-ULP identical to `F32`).
     let ForestTask::MulticlassClassification { criterion, .. } = ctx.task else {
         return false;
     };
@@ -3348,203 +4963,139 @@ fn evaluate_exact_numerical_f64(
         return false;
     };
     let weights = ctx.weights_f64.as_deref();
+    let is_unweighted = weights.is_none();
     let k = num_classes;
     fs.grp_val.clear();
     fs.grp_cnt.clear();
-    fs.grp_w.clear();
+    fs.grp_single_cls.clear();
+    if !is_unweighted {
+        fs.grp_w.clear();
+    } else {
+        fs.mc_fin_cnt[..k].fill(0);
+    }
 
     let mut n_groups = 0usize;
-    {
+    let mut n_multi = 0usize;
+    let mut fin_n_unweighted = 0u32;
+    if let Some(ws) = weights {
         let vp0 = fs.sort_buf[0];
         let mut cur_val = vp0.val;
         let r0 = vp0.local_pos as usize;
-        let w0 = weights.map_or(1.0_f64, |ws| ws[r0]);
+        let w0 = ws[r0];
+        let c0 = usize::from(labels[r0]);
         let mut cur_cnt = 1u32;
         let mut cur_w = w0;
-        fs.grp_mc_cw[0..k].fill(0.0);
-        fs.grp_mc_cw[usize::from(labels[r0])] = w0;
+        let mut cur_cls = c0 as u16;
+        let mut cur_c0_w = w0;
 
         for &vp in &fs.sort_buf[1..] {
             let r = vp.local_pos as usize;
-            let w = weights.map_or(1.0_f64, |ws| ws[r]);
+            let w = ws[r];
+            let cls = usize::from(labels[r]);
             if vp.val != cur_val {
                 fs.grp_val.push(cur_val);
                 fs.grp_cnt.push(cur_cnt);
+                fs.grp_single_cls.push(cur_cls);
                 fs.grp_w.push(cur_w);
                 n_groups += 1;
-                let off = n_groups * k;
-                fs.grp_mc_cw[off..off + k].fill(0.0);
-                fs.grp_mc_cw[off + usize::from(labels[r])] = w;
                 cur_val = vp.val;
                 cur_cnt = 1;
                 cur_w = w;
+                cur_cls = cls as u16;
+                cur_c0_w = w;
             } else {
                 cur_cnt += 1;
                 cur_w += w;
-                let off = n_groups * k;
-                fs.grp_mc_cw[off + usize::from(labels[r])] += w;
+                if cur_cls == cls as u16 {
+                    cur_c0_w += w;
+                } else if cur_cls != u16::MAX {
+                    let off = n_multi * k;
+                    fs.grp_mc_cw[off..off + k].fill(0.0);
+                    fs.grp_mc_cw[off + usize::from(cur_cls)] = cur_c0_w;
+                    fs.grp_mc_cw[off + cls] = w;
+                    cur_cls = u16::MAX;
+                    n_multi += 1;
+                } else {
+                    let off = (n_multi - 1) * k;
+                    fs.grp_mc_cw[off + cls] += w;
+                }
             }
         }
         fs.grp_val.push(cur_val);
         fs.grp_cnt.push(cur_cnt);
+        fs.grp_single_cls.push(cur_cls);
         fs.grp_w.push(cur_w);
         n_groups += 1;
+    } else {
+        let vp0 = fs.sort_buf[0];
+        let mut cur_val = vp0.val;
+        let r0 = vp0.local_pos as usize;
+        let c0 = usize::from(labels[r0]);
+        fs.mc_fin_cnt[c0] += 1;
+        let mut cur_cnt = 1u32;
+        let mut cur_cls = c0 as u16;
+
+        for &vp in &fs.sort_buf[1..] {
+            let r = vp.local_pos as usize;
+            let cls = usize::from(labels[r]);
+            fs.mc_fin_cnt[cls] += 1;
+            if vp.val != cur_val {
+                fs.grp_val.push(cur_val);
+                fs.grp_cnt.push(cur_cnt);
+                fs.grp_single_cls.push(cur_cls);
+                n_groups += 1;
+                cur_val = vp.val;
+                cur_cnt = 1;
+                cur_cls = cls as u16;
+            } else {
+                if cur_cls == cls as u16 {
+                    cur_cnt += 1;
+                } else if cur_cls != u16::MAX {
+                    let off = n_multi * k;
+                    fs.grp_mc_cw[off..off + k].fill(0.0);
+                    fs.grp_mc_cw[off + usize::from(cur_cls)] = f64::from(cur_cnt);
+                    fs.grp_mc_cw[off + cls] = 1.0_f64;
+                    cur_cnt += 1;
+                    cur_cls = u16::MAX;
+                    n_multi += 1;
+                } else {
+                    let off = (n_multi - 1) * k;
+                    fs.grp_mc_cw[off + cls] += 1.0_f64;
+                    cur_cnt += 1;
+                }
+            }
+        }
+        fs.grp_val.push(cur_val);
+        fs.grp_cnt.push(cur_cnt);
+        fs.grp_single_cls.push(cur_cls);
+        n_groups += 1;
+        fin_n_unweighted = n_fin_u32;
     }
 
     if n_groups == 1 && miss_n == 0 {
         return false;
     }
 
-    let mut acc_n = 0u32;
-    let mut acc_w = 0.0_f64;
-    for g in (0..n_groups).rev() {
-        acc_n += fs.grp_cnt[g];
-        acc_w += fs.grp_w[g];
-        fs.suf_cnt[g] = acc_n;
-        fs.suf_w[g] = acc_w;
-        let off = g * k;
-        if g + 1 == n_groups {
-            fs.suf_mc_cw[off..off + k].copy_from_slice(&fs.grp_mc_cw[off..off + k]);
-        } else {
-            let next_off = (g + 1) * k;
-            for c in 0..k {
-                fs.suf_mc_cw[off + c] = fs.grp_mc_cw[off + c] + fs.suf_mc_cw[next_off + c];
-            }
-        }
-    }
-    let fin_n = fs.suf_cnt[0];
-    let fin_w = fs.suf_w[0];
-
-    fs.mc_pref_cw.fill(0.0);
-    let mut pref_n = 0u32;
-    let mut pref_w = 0.0_f64;
-    for g in 0..n_groups.saturating_sub(1) {
-        let g_off = g * k;
-        for c in 0..k {
-            fs.mc_pref_cw[c] += fs.grp_mc_cw[g_off + c];
-        }
-        pref_n += fs.grp_cnt[g];
-        pref_w += fs.grp_w[g];
-        let suf_n = fs.suf_cnt[g + 1];
-        let suf_w = fs.suf_w[g + 1];
-        let suf_off = (g + 1) * k;
-        let threshold = safe_upper_bound_midpoint(fs.grp_val[g], fs.grp_val[g + 1]);
-
-        if miss_n > 0 {
-            if pref_n + miss_n >= min_leaf && suf_n >= min_leaf {
-                for c in 0..k {
-                    fs.mc_trial_cw[c] = fs.mc_pref_cw[c] + fs.mc_miss_cw[c];
-                }
-                let wl = pref_w + miss_w;
-                let gain = eval_multiclass_gain(
-                    criterion,
-                    parent_entropy,
-                    &fs.mc_trial_cw,
-                    wl,
-                    &fs.suf_mc_cw[suf_off..suf_off + k],
-                    suf_w,
-                    parent_w,
-                    inv_w_root,
-                );
-                fs.try_accept_num(
-                    ExactSplitCandidate {
-                        feature: feat_u32,
-                        gain,
-                        is_categorical: false,
-                        threshold,
-                        default_left: true,
-                        cat_words: 0,
-                    },
-                    wl,
-                    suf_w,
-                    min_imp,
-                    allow_fb,
-                );
-            }
-            if pref_n >= min_leaf && suf_n + miss_n >= min_leaf {
-                for c in 0..k {
-                    fs.mc_trial_cw[c] = fs.suf_mc_cw[suf_off + c] + fs.mc_miss_cw[c];
-                }
-                let wr = suf_w + miss_w;
-                let gain = eval_multiclass_gain(
-                    criterion,
-                    parent_entropy,
-                    &fs.mc_pref_cw,
-                    pref_w,
-                    &fs.mc_trial_cw,
-                    wr,
-                    parent_w,
-                    inv_w_root,
-                );
-                fs.try_accept_num(
-                    ExactSplitCandidate {
-                        feature: feat_u32,
-                        gain,
-                        is_categorical: false,
-                        threshold,
-                        default_left: false,
-                        cat_words: 0,
-                    },
-                    pref_w,
-                    wr,
-                    min_imp,
-                    allow_fb,
-                );
-            }
-        } else if pref_n >= min_leaf && suf_n >= min_leaf {
-            let gain = eval_multiclass_gain(
-                criterion,
-                parent_entropy,
-                &fs.mc_pref_cw,
-                pref_w,
-                &fs.suf_mc_cw[suf_off..suf_off + k],
-                suf_w,
-                parent_w,
-                inv_w_root,
-            );
-            fs.try_accept_num(
-                ExactSplitCandidate {
-                    feature: feat_u32,
-                    gain,
-                    is_categorical: false,
-                    threshold,
-                    default_left: pref_n >= suf_n,
-                    cat_words: 0,
-                },
-                pref_w,
-                suf_w,
-                min_imp,
-                allow_fb,
-            );
-        }
-    }
-
-    if miss_n > 0 && fin_n >= min_leaf && miss_n >= min_leaf {
-        let gain = eval_multiclass_gain(
-            criterion,
-            parent_entropy,
-            &fs.suf_mc_cw[0..k],
-            fin_w,
-            &fs.mc_miss_cw,
-            miss_w,
-            parent_w,
-            inv_w_root,
-        );
-        fs.try_accept_num(
-            ExactSplitCandidate {
-                feature: feat_u32,
-                gain,
-                is_categorical: false,
-                threshold: f64::INFINITY,
-                default_left: false,
-                cat_words: 0,
-            },
-            fin_w,
-            miss_w,
-            min_imp,
-            allow_fb,
-        );
-    }
+    score_exact_mc_groups(
+        McGroupCoord::F64,
+        criterion,
+        feat_u32,
+        k,
+        n_groups,
+        n_multi,
+        is_unweighted,
+        &ctx.unit_xlnx,
+        fin_n_unweighted,
+        miss_n,
+        miss_w,
+        min_leaf,
+        parent_w,
+        parent_entropy,
+        inv_w_root,
+        min_imp,
+        allow_fb,
+        fs,
+    );
     true
 }
 
@@ -4240,7 +5791,26 @@ fn evaluate_exact_categorical(
                 }
             }
 
-            // K per-class probability sweeps.
+            // K per-class probability sweeps (with touched-class entropy pre-filtering and
+            // deferred bitset materialization on non-winning cuts).
+            let cat_ent_norm = if matches!(
+                criterion,
+                ClassificationCriterion::Entropy | ClassificationCriterion::EntropyLn
+            ) {
+                pow2_norm_scale(parent_w).map(|(scale, inv_scale)| {
+                    let pe_ln = match criterion {
+                        ClassificationCriterion::EntropyLn => parent_entropy,
+                        ClassificationCriterion::Entropy => {
+                            parent_entropy * core::f64::consts::LN_2
+                        }
+                        ClassificationCriterion::Gini => 0.0,
+                    };
+                    (scale, inv_scale, scale * pe_ln, entropy_scaled_err_bound(k))
+                })
+            } else {
+                None
+            };
+
             for class_idx in 0..k {
                 fs.cat_order.clear();
                 for &cat in &fs.active_cats {
@@ -4279,132 +5849,313 @@ fn evaluate_exact_categorical(
                 }
 
                 fs.mc_pref_cw.fill(0.0);
+                let mut cat_max_ce = f64::INFINITY;
+                if let Some((scale, inv_scale, pe_s_ln, beta)) = cat_ent_norm {
+                    fs.mc_left_xlnx[..k].fill(0.0);
+                    for cls in 0..k {
+                        fs.mc_right_xlnx[cls] = neg_x_ln_x_unit(fs.suf_mc_cw[cls] * scale);
+                    }
+                    if miss_n > 0 {
+                        for cls in 0..k {
+                            let mw = fs.mc_miss_cw[cls];
+                            fs.mc_left_miss_xlnx[cls] = neg_x_ln_x_unit(mw * scale);
+                            fs.mc_right_miss_xlnx[cls] =
+                                neg_x_ln_x_unit((fs.suf_mc_cw[cls] + mw) * scale);
+                        }
+                    }
+                    let floor = fs.best.map_or(min_imp, |b| b.gain.max(min_imp));
+                    cat_max_ce = entropy_scaled_max_child(
+                        criterion, pe_s_ln, inv_scale, inv_w_root, floor, beta,
+                    );
+                }
+
                 let mut l_n = 0u32;
                 let mut l_w = 0.0_f64;
                 for i in 0..(m - 1) {
                     let ci = fs.cat_order[i].1 as usize;
                     let c_off = ci * k;
+                    let suf_off = (i + 1) * k;
                     l_n += fs.cat_cnt[ci];
                     l_w += fs.cat_w[ci];
-                    for cls in 0..k {
-                        fs.mc_pref_cw[cls] += fs.cat_mc_cw[c_off + cls];
+                    if let Some((scale, _, _, _)) = cat_ent_norm {
+                        for cls in 0..k {
+                            let cw_add = fs.cat_mc_cw[c_off + cls];
+                            if cw_add > 0.0 {
+                                let lw_c = fs.mc_pref_cw[cls] + cw_add;
+                                fs.mc_pref_cw[cls] = lw_c;
+                                let rw_c = fs.suf_mc_cw[suf_off + cls];
+                                fs.mc_left_xlnx[cls] = neg_x_ln_x_unit(lw_c * scale);
+                                fs.mc_right_xlnx[cls] = neg_x_ln_x_unit(rw_c * scale);
+                                if miss_n > 0 {
+                                    let mw = fs.mc_miss_cw[cls];
+                                    fs.mc_left_miss_xlnx[cls] =
+                                        neg_x_ln_x_unit((lw_c + mw) * scale);
+                                    fs.mc_right_miss_xlnx[cls] =
+                                        neg_x_ln_x_unit((rw_c + mw) * scale);
+                                }
+                            }
+                        }
+                    } else {
+                        for cls in 0..k {
+                            fs.mc_pref_cw[cls] += fs.cat_mc_cw[c_off + cls];
+                        }
                     }
                     let r_n = fs.suf_cnt[i + 1];
                     let r_w = fs.suf_w[i + 1];
-                    let suf_off = (i + 1) * k;
 
                     if miss_n > 0 {
                         if l_n + miss_n >= min_leaf && r_n >= min_leaf {
-                            fs.cand_cat_bs[..cat_words].fill(u64::MAX);
-                            for j in (i + 1)..m {
-                                let rc = fs.cat_order[j].1 as usize;
-                                fs.cand_cat_bs[rc >> 6] &= !(1u64 << (rc & 63));
-                            }
-                            for cls in 0..k {
-                                fs.mc_trial_cw[cls] = fs.mc_pref_cw[cls] + fs.mc_miss_cw[cls];
-                            }
                             let wl = l_w + miss_w;
-                            let gain = eval_multiclass_gain(
-                                criterion,
-                                parent_entropy,
-                                &fs.mc_trial_cw,
-                                wl,
-                                &fs.suf_mc_cw[suf_off..suf_off + k],
-                                r_w,
-                                parent_w,
-                                inv_w_root,
-                            );
-                            fs.try_accept_cat(
-                                ExactSplitCandidate {
-                                    feature: feat_u32,
-                                    gain,
-                                    is_categorical: true,
-                                    threshold: 0.0,
-                                    default_left: true,
-                                    cat_words: cat_words as u16,
-                                },
-                                cat_words,
-                                wl,
-                                r_w,
-                                min_imp,
-                                allow_fb,
-                            );
+                            let pass_ent = if let Some((scale, _, _, _)) = cat_ent_norm
+                                && !(allow_fb && fs.best.is_none())
+                                && wl > 0.0
+                                && r_w > 0.0
+                            {
+                                let wl_s = wl * scale;
+                                let wr_s = r_w * scale;
+                                if wl_s > 0.0 && wr_s > 0.0 {
+                                    let mut s_l = 0.0_f64;
+                                    let mut s_r = 0.0_f64;
+                                    let mut wl_sum = 0.0_f64;
+                                    let mut wr_sum = 0.0_f64;
+                                    for cls in 0..k {
+                                        s_l += fs.mc_left_miss_xlnx[cls];
+                                        s_r += fs.mc_right_xlnx[cls];
+                                        wl_sum += fs.mc_pref_cw[cls] + fs.mc_miss_cw[cls];
+                                        wr_sum += fs.suf_mc_cw[suf_off + cls];
+                                    }
+                                    let ce = (s_l + (wl_sum * scale) * wl_s.ln()).max(0.0)
+                                        + (s_r + (wr_sum * scale) * wr_s.ln()).max(0.0);
+                                    !ce.is_finite() || ce <= cat_max_ce
+                                } else {
+                                    true
+                                }
+                            } else {
+                                true
+                            };
+                            if pass_ent {
+                                for cls in 0..k {
+                                    fs.mc_trial_cw[cls] = fs.mc_pref_cw[cls] + fs.mc_miss_cw[cls];
+                                }
+                                let gain = eval_multiclass_gain(
+                                    criterion,
+                                    parent_entropy,
+                                    &fs.mc_trial_cw,
+                                    wl,
+                                    &fs.suf_mc_cw[suf_off..suf_off + k],
+                                    r_w,
+                                    parent_w,
+                                    inv_w_root,
+                                );
+                                let need_bs = (gain.is_finite()
+                                    && gain > min_imp
+                                    && fs.best.is_none_or(|b| gain >= b.gain))
+                                    || (fs.best.is_none() && allow_fb && wl > 0.0 && r_w > 0.0);
+                                if need_bs {
+                                    fs.cand_cat_bs[..cat_words].fill(u64::MAX);
+                                    for j in (i + 1)..m {
+                                        let rc = fs.cat_order[j].1 as usize;
+                                        fs.cand_cat_bs[rc >> 6] &= !(1u64 << (rc & 63));
+                                    }
+                                    fs.try_accept_cat(
+                                        ExactSplitCandidate {
+                                            feature: feat_u32,
+                                            gain,
+                                            is_categorical: true,
+                                            threshold: 0.0,
+                                            default_left: true,
+                                            cat_words: cat_words as u16,
+                                        },
+                                        cat_words,
+                                        wl,
+                                        r_w,
+                                        min_imp,
+                                        allow_fb,
+                                    );
+                                    if let (Some((_, inv_scale, pe_s_ln, beta)), Some(b)) =
+                                        (cat_ent_norm, fs.best)
+                                    {
+                                        cat_max_ce = entropy_scaled_max_child(
+                                            criterion,
+                                            pe_s_ln,
+                                            inv_scale,
+                                            inv_w_root,
+                                            b.gain.max(min_imp),
+                                            beta,
+                                        );
+                                    }
+                                }
+                            }
                         }
                         if l_n >= min_leaf && r_n + miss_n >= min_leaf {
-                            fs.cand_cat_bs[..cat_words].fill(0);
-                            for j in 0..=i {
-                                set_bit(&mut fs.cand_cat_bs, fs.cat_order[j].1 as usize);
-                            }
-                            for cls in 0..k {
-                                fs.mc_trial_cw[cls] =
-                                    fs.suf_mc_cw[suf_off + cls] + fs.mc_miss_cw[cls];
-                            }
                             let wr = r_w + miss_w;
+                            let pass_ent = if let Some((scale, _, _, _)) = cat_ent_norm
+                                && !(allow_fb && fs.best.is_none())
+                                && l_w > 0.0
+                                && wr > 0.0
+                            {
+                                let wl_s = l_w * scale;
+                                let wr_s = wr * scale;
+                                if wl_s > 0.0 && wr_s > 0.0 {
+                                    let mut s_l = 0.0_f64;
+                                    let mut s_r = 0.0_f64;
+                                    let mut wl_sum = 0.0_f64;
+                                    let mut wr_sum = 0.0_f64;
+                                    for cls in 0..k {
+                                        s_l += fs.mc_left_xlnx[cls];
+                                        s_r += fs.mc_right_miss_xlnx[cls];
+                                        wl_sum += fs.mc_pref_cw[cls];
+                                        wr_sum += fs.suf_mc_cw[suf_off + cls] + fs.mc_miss_cw[cls];
+                                    }
+                                    let ce = (s_l + (wl_sum * scale) * wl_s.ln()).max(0.0)
+                                        + (s_r + (wr_sum * scale) * wr_s.ln()).max(0.0);
+                                    !ce.is_finite() || ce <= cat_max_ce
+                                } else {
+                                    true
+                                }
+                            } else {
+                                true
+                            };
+                            if pass_ent {
+                                for cls in 0..k {
+                                    fs.mc_trial_cw[cls] =
+                                        fs.suf_mc_cw[suf_off + cls] + fs.mc_miss_cw[cls];
+                                }
+                                let gain = eval_multiclass_gain(
+                                    criterion,
+                                    parent_entropy,
+                                    &fs.mc_pref_cw,
+                                    l_w,
+                                    &fs.mc_trial_cw,
+                                    wr,
+                                    parent_w,
+                                    inv_w_root,
+                                );
+                                let need_bs = (gain.is_finite()
+                                    && gain > min_imp
+                                    && fs.best.is_none_or(|b| gain >= b.gain))
+                                    || (fs.best.is_none() && allow_fb && l_w > 0.0 && wr > 0.0);
+                                if need_bs {
+                                    fs.cand_cat_bs[..cat_words].fill(0);
+                                    for j in 0..=i {
+                                        set_bit(&mut fs.cand_cat_bs, fs.cat_order[j].1 as usize);
+                                    }
+                                    fs.try_accept_cat(
+                                        ExactSplitCandidate {
+                                            feature: feat_u32,
+                                            gain,
+                                            is_categorical: true,
+                                            threshold: 0.0,
+                                            default_left: false,
+                                            cat_words: cat_words as u16,
+                                        },
+                                        cat_words,
+                                        l_w,
+                                        wr,
+                                        min_imp,
+                                        allow_fb,
+                                    );
+                                    if let (Some((_, inv_scale, pe_s_ln, beta)), Some(b)) =
+                                        (cat_ent_norm, fs.best)
+                                    {
+                                        cat_max_ce = entropy_scaled_max_child(
+                                            criterion,
+                                            pe_s_ln,
+                                            inv_scale,
+                                            inv_w_root,
+                                            b.gain.max(min_imp),
+                                            beta,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    } else if l_n >= min_leaf && r_n >= min_leaf {
+                        let pass_ent = if let Some((scale, _, _, _)) = cat_ent_norm
+                            && !(allow_fb && fs.best.is_none())
+                            && l_w > 0.0
+                            && r_w > 0.0
+                        {
+                            let wl_s = l_w * scale;
+                            let wr_s = r_w * scale;
+                            if wl_s > 0.0 && wr_s > 0.0 {
+                                let mut s_l = 0.0_f64;
+                                let mut s_r = 0.0_f64;
+                                let mut wl_sum = 0.0_f64;
+                                let mut wr_sum = 0.0_f64;
+                                for cls in 0..k {
+                                    s_l += fs.mc_left_xlnx[cls];
+                                    s_r += fs.mc_right_xlnx[cls];
+                                    wl_sum += fs.mc_pref_cw[cls];
+                                    wr_sum += fs.suf_mc_cw[suf_off + cls];
+                                }
+                                let ce = (s_l + (wl_sum * scale) * wl_s.ln()).max(0.0)
+                                    + (s_r + (wr_sum * scale) * wr_s.ln()).max(0.0);
+                                !ce.is_finite() || ce <= cat_max_ce
+                            } else {
+                                true
+                            }
+                        } else {
+                            true
+                        };
+                        if pass_ent {
+                            let dl = l_n >= r_n;
                             let gain = eval_multiclass_gain(
                                 criterion,
                                 parent_entropy,
                                 &fs.mc_pref_cw,
                                 l_w,
-                                &fs.mc_trial_cw,
-                                wr,
+                                &fs.suf_mc_cw[suf_off..suf_off + k],
+                                r_w,
                                 parent_w,
                                 inv_w_root,
                             );
-                            fs.try_accept_cat(
-                                ExactSplitCandidate {
-                                    feature: feat_u32,
-                                    gain,
-                                    is_categorical: true,
-                                    threshold: 0.0,
-                                    default_left: false,
-                                    cat_words: cat_words as u16,
-                                },
-                                cat_words,
-                                l_w,
-                                wr,
-                                min_imp,
-                                allow_fb,
-                            );
-                        }
-                    } else if l_n >= min_leaf && r_n >= min_leaf {
-                        let dl = l_n >= r_n;
-                        if dl {
-                            fs.cand_cat_bs[..cat_words].fill(u64::MAX);
-                            for j in (i + 1)..m {
-                                let rc = fs.cat_order[j].1 as usize;
-                                fs.cand_cat_bs[rc >> 6] &= !(1u64 << (rc & 63));
+                            let need_bs = (gain.is_finite()
+                                && gain > min_imp
+                                && fs.best.is_none_or(|b| gain >= b.gain))
+                                || (fs.best.is_none() && allow_fb && l_w > 0.0 && r_w > 0.0);
+                            if need_bs {
+                                if dl {
+                                    fs.cand_cat_bs[..cat_words].fill(u64::MAX);
+                                    for j in (i + 1)..m {
+                                        let rc = fs.cat_order[j].1 as usize;
+                                        fs.cand_cat_bs[rc >> 6] &= !(1u64 << (rc & 63));
+                                    }
+                                } else {
+                                    fs.cand_cat_bs[..cat_words].fill(0);
+                                    for j in 0..=i {
+                                        set_bit(&mut fs.cand_cat_bs, fs.cat_order[j].1 as usize);
+                                    }
+                                }
+                                fs.try_accept_cat(
+                                    ExactSplitCandidate {
+                                        feature: feat_u32,
+                                        gain,
+                                        is_categorical: true,
+                                        threshold: 0.0,
+                                        default_left: dl,
+                                        cat_words: cat_words as u16,
+                                    },
+                                    cat_words,
+                                    l_w,
+                                    r_w,
+                                    min_imp,
+                                    allow_fb,
+                                );
+                                if let (Some((_, inv_scale, pe_s_ln, beta)), Some(b)) =
+                                    (cat_ent_norm, fs.best)
+                                {
+                                    cat_max_ce = entropy_scaled_max_child(
+                                        criterion,
+                                        pe_s_ln,
+                                        inv_scale,
+                                        inv_w_root,
+                                        b.gain.max(min_imp),
+                                        beta,
+                                    );
+                                }
                             }
-                        } else {
-                            fs.cand_cat_bs[..cat_words].fill(0);
-                            for j in 0..=i {
-                                set_bit(&mut fs.cand_cat_bs, fs.cat_order[j].1 as usize);
-                            }
                         }
-                        let gain = eval_multiclass_gain(
-                            criterion,
-                            parent_entropy,
-                            &fs.mc_pref_cw,
-                            l_w,
-                            &fs.suf_mc_cw[suf_off..suf_off + k],
-                            r_w,
-                            parent_w,
-                            inv_w_root,
-                        );
-                        fs.try_accept_cat(
-                            ExactSplitCandidate {
-                                feature: feat_u32,
-                                gain,
-                                is_categorical: true,
-                                threshold: 0.0,
-                                default_left: dl,
-                                cat_words: cat_words as u16,
-                            },
-                            cat_words,
-                            l_w,
-                            r_w,
-                            min_imp,
-                            allow_fb,
-                        );
                     }
                 }
             }
@@ -4791,7 +6542,7 @@ fn exact_feature_score_mult(task: ForestTask) -> usize {
         | ForestTask::BinaryClassification(ClassificationCriterion::Gini) => 2,
         ForestTask::BinaryClassification(
             ClassificationCriterion::Entropy | ClassificationCriterion::EntropyLn,
-        ) => 8,
+        ) => 6,
         ForestTask::MulticlassClassification {
             criterion: ClassificationCriterion::Gini,
             num_classes,
@@ -4799,7 +6550,7 @@ fn exact_feature_score_mult(task: ForestTask) -> usize {
         ForestTask::MulticlassClassification {
             criterion: ClassificationCriterion::Entropy | ClassificationCriterion::EntropyLn,
             num_classes,
-        } => 2usize.saturating_add(num_classes.saturating_mul(6)),
+        } => 2usize.saturating_add(num_classes.saturating_mul(4)),
     }
 }
 
@@ -6488,6 +8239,24 @@ fn build_exact_shared_context(
         0
     };
 
+    let use_unit_xlnx = weights_f64.is_none()
+        && !spec.soft_binary_targets
+        && n_struct <= MAX_EXACT_INT_XLNX_LEN
+        && matches!(
+            task,
+            ForestTask::BinaryClassification(
+                ClassificationCriterion::Entropy | ClassificationCriterion::EntropyLn
+            ) | ForestTask::MulticlassClassification {
+                criterion: ClassificationCriterion::Entropy | ClassificationCriterion::EntropyLn,
+                ..
+            }
+        );
+    let unit_xlnx = if use_unit_xlnx {
+        build_unit_xlnx_table(n_struct)
+    } else {
+        Vec::new()
+    };
+
     Ok(ExactSharedContext {
         dataset,
         task,
@@ -6503,6 +8272,7 @@ fn build_exact_shared_context(
         scalar_g,
         weights_f64,
         labels,
+        unit_xlnx,
         max_leaves,
         max_nodes,
         cat_words_cap,

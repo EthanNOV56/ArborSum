@@ -923,6 +923,111 @@ pub fn multiclass_entropy_ln_split_gain(
     ((parent_entropy - e_l - e_r) * inv_w_root).max(0.0)
 }
 
+/// Maximum structure sample count (`65,536`, `512 KiB` `f64` table) for precomputing exact integer
+/// `n * ln(n)` lookup tables in unweighted exact classification contexts.
+pub(crate) const MAX_EXACT_INT_XLNX_LEN: usize = 65_536;
+
+/// Precomputes `table[0..=max_n]` with `table[n] = (n as f64) * (n as f64).ln()` for `n >= 2`
+/// and `table[0] = table[1] = 0.0`.
+pub(crate) fn build_unit_xlnx_table(max_n: usize) -> Vec<f64> {
+    let mut table = vec![0.0_f64; max_n + 1];
+    for (n, slot) in table.iter_mut().enumerate().skip(2) {
+        let nf = n as f64;
+        *slot = nf * nf.ln();
+    }
+    table
+}
+
+/// Returns exact IEEE-754 power-of-2 `(scale, inv_scale)` (`scale = 2^{-(e + 2)}`,
+/// `inv_scale = 2^{e + 2}`, `scale * inv_scale == 1.0`) for `w in [1e-250, 1e250]` such that
+/// `w * scale in [0.25, 0.5)` with zero significand rounding.
+///
+/// Keeping `w * scale < 0.5` guarantees that every child weight `w_u * scale` and per-class weight
+/// `w_{u, c} * scale` stays strictly below `1.0` (even under row- vs sorted-order floating-point
+/// summation drift), so `-(x * ln(x)) >= 0.0` is strictly non-negative without cancellation across `1.0`.
+#[inline(always)]
+pub(crate) fn pow2_norm_scale(w: f64) -> Option<(f64, f64)> {
+    if !(1e-250..=1e250).contains(&w) {
+        return None;
+    }
+    let biased_exp = ((w.to_bits() >> 52) & 0x7ff) as i32;
+    let e = biased_exp - 1023;
+    let scale_bits = ((1021 - e) as u64) << 52;
+    let inv_scale_bits = ((1025 + e) as u64) << 52;
+    Some((f64::from_bits(scale_bits), f64::from_bits(inv_scale_bits)))
+}
+
+/// Evaluates `-x * ln(x) >= 0.0` for power-of-2 normalized weight `x in [0.0, 1.0)`.
+#[inline(always)]
+pub(crate) fn neg_x_ln_x_unit(x: f64) -> f64 {
+    if x > 0.0 {
+        (-(x * x.ln())).max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// Conservative IEEE-754 absolute error upper bound on unscaled integer-table child entropy
+/// `(n_L * ln(n_L) + n_R * ln(n_R)) - sum_c (n_{L,c} * ln(n_{L,c}) + n_{R,c} * ln(n_{R,c}))`
+/// relative to exact `E_ln(L) + E_ln(R)` (or `LN_2 * (E_2(L) + E_2(R))`).
+#[inline(always)]
+pub(crate) fn entropy_int_table_err_bound(
+    num_classes: usize,
+    max_tot_xlnx: f64,
+    parent_ent_ln: f64,
+    parent_n: u32,
+) -> f64 {
+    let factor = 16.0 * ((4 * num_classes + 16) as f64) * f64::EPSILON;
+    factor * (max_tot_xlnx + parent_ent_ln + f64::from(parent_n) + 1.0) + 1e-290
+}
+
+/// Conservative IEEE-754 absolute error upper bound on power-of-2 normalized (`w * scale < 0.55`)
+/// child entropy `(S_L - B_L) + (S_R - B_R)` relative to `scale * (E_ln(L) + E_ln(R))`.
+///
+/// Since `0 <= -u * ln(u) <= e^{-1} < 0.37` for all `u in [0, 1]`, `S_L + S_R < 0.74 * K` holds
+/// uniformly across all weight distributions (including `2^40` near-pure weight ratios and subnormals).
+#[inline(always)]
+pub(crate) fn entropy_scaled_err_bound(num_classes: usize) -> f64 {
+    32.0 * ((4 * num_classes + 16) as f64) * (num_classes as f64) * f64::EPSILON + 1e-290
+}
+
+/// Proven Pearson $\chi^2$ / KL upper-bound prefactor for division-free binary (`K = 2`)
+/// `Entropy` and `EntropyLn` split pre-filtering:
+///
+/// By $\ln(u) \le u - 1$ for all $u > 0$, for any binary partition $P = L \sqcup R$ with
+/// $W_L + W_R = W_P$ and $w_{1,L} + w_{1,R} = S_P$:
+/// $$E_{\ln}(P) - E_{\ln}(L) - E_{\ln}(R) \le \frac{W_P}{S_P (W_P - S_P)} \frac{(w_{1,L} W_R - w_{1,R} W_L)^2}{W_L W_R}.$$
+///
+/// Returns `0.0` (disabling the fast pre-filter) when extreme class imbalance (`> 1e12` scale)
+/// or non-finite intermediates occur.
+#[inline(always)]
+pub(crate) fn binary_entropy_chi2_filter_scale(
+    criterion: ClassificationCriterion,
+    sum_grad: f64,
+    sum_hess: f64,
+) -> f64 {
+    let s1 = sum_grad;
+    let s0 = sum_hess - sum_grad;
+    if s1 <= 0.0 || s0 <= 0.0 || sum_hess <= 0.0 {
+        return 0.0;
+    }
+    let denom = s1 * s0;
+    if denom <= 0.0 || !denom.is_finite() {
+        return 0.0;
+    }
+    let base = (sum_hess * sum_hess) / denom;
+    let scaled = match criterion {
+        ClassificationCriterion::EntropyLn => base,
+        ClassificationCriterion::Entropy => base * core::f64::consts::LOG2_E,
+        ClassificationCriterion::Gini => 2.0,
+    };
+    if scaled.is_finite() && scaled <= 1e12 {
+        scaled * (1.0 + 1e-11)
+    } else {
+        0.0
+    }
+}
+
 /// Evaluates per-node classification impurity $I(u) \ge 0.0$ for binary ($K = 2$) nodes.
 #[inline]
 pub(crate) fn binary_node_impurity(
@@ -2641,6 +2746,83 @@ fn evaluate_multiclass_categorical(
                     params,
                     scratch,
                 );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pow2_norm_scale_and_chi2_entropy_bounds_are_exact_and_sound() {
+        for &w in &[
+            1e-250_f64,
+            1e-162,
+            1e-50,
+            1e-9,
+            0.5,
+            1.0,
+            1.999_999_999_999_999_8,
+            2.0,
+            4096.0,
+            1e8,
+            1e13,
+            1e250,
+        ] {
+            let (s, inv_s) = pow2_norm_scale(w).expect("in range");
+            assert_eq!((s * inv_s).to_bits(), 1.0_f64.to_bits());
+            let ws = w * s;
+            assert!(
+                (0.25..0.5).contains(&ws),
+                "w={w:e}: expected w*s in [0.25, 0.5), got {ws}"
+            );
+            assert_eq!((ws * inv_s).to_bits(), w.to_bits());
+        }
+        assert!(pow2_norm_scale(1e-260).is_none());
+        assert!(pow2_norm_scale(1e260).is_none());
+        assert!(pow2_norm_scale(0.0).is_none());
+        assert!(pow2_norm_scale(f64::NAN).is_none());
+
+        // Verify binary Pearson chi^2 upper bound holds strictly across diverse (w1_l, w_l, w1_r, w_r).
+        let mut rng = Xoshiro256PlusPlus::from_seed(0xE472_0911);
+        for _ in 0..2_000 {
+            let w_l = 0.01 + 100.0 * rng.next_f64();
+            let w_r = 0.01 + 100.0 * rng.next_f64();
+            let w1_l = w_l * rng.next_f64();
+            let w1_r = w_r * rng.next_f64();
+            let w_p = w_l + w_r;
+            let s_p = w1_l + w1_r;
+            let inv_w_root = 1.0 / w_p;
+
+            for crit in [
+                ClassificationCriterion::EntropyLn,
+                ClassificationCriterion::Entropy,
+            ] {
+                let scale = binary_entropy_chi2_filter_scale(crit, s_p, w_p);
+                if scale > 0.0 {
+                    let parent_ent = match crit {
+                        ClassificationCriterion::EntropyLn => binary_weighted_entropy_ln(s_p, w_p),
+                        ClassificationCriterion::Entropy => binary_weighted_entropy(s_p, w_p),
+                        ClassificationCriterion::Gini => 0.0,
+                    };
+                    let exact_gain = match crit {
+                        ClassificationCriterion::EntropyLn => binary_entropy_ln_split_gain(
+                            parent_ent, w1_l, w_l, w1_r, w_r, inv_w_root,
+                        ),
+                        ClassificationCriterion::Entropy => {
+                            binary_entropy_split_gain(parent_ent, w1_l, w_l, w1_r, w_r, inv_w_root)
+                        }
+                        ClassificationCriterion::Gini => 0.0,
+                    };
+                    let num = w1_l * w_r - w1_r * w_l;
+                    let upper_gain = scale * inv_w_root * (num * num) / (w_p * w_l * w_r);
+                    assert!(
+                        upper_gain + 1e-15 >= exact_gain,
+                        "{crit:?}: chi2 upper {upper_gain:e} < exact {exact_gain:e}"
+                    );
+                }
             }
         }
     }
