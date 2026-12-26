@@ -195,7 +195,7 @@ fn twenty_boosting_iterations_allocate_zero_heap_bytes_across_all_modes() {
         };
 
         let cfg = BoostingConfig {
-            objective: sc.objective,
+            objective: sc.objective.clone(),
             n_estimators: NUM_ITERS as u32,
             learning_rate: 0.1,
             subsample: sc.subsample,

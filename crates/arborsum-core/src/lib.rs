@@ -48,8 +48,8 @@ pub use binning::{
 };
 pub use config::{
     BinningConfig, BoostingConfig, BoostingType, DartConfig, DeterminismConfig, GossConfig,
-    GradHessPrecision, ObjectiveSpec, ParallelMode, ParallelismConfig, RegularizationConfig,
-    TreeGrowthConfig, TreeGrowthPolicy,
+    GradHessPrecision, MultiOutputStrategy, ObjectiveSpec, ParallelMode, ParallelismConfig,
+    RegularizationConfig, TreeGrowthConfig, TreeGrowthPolicy,
 };
 pub use dataset::{
     BundledColumn, ColMajorColsIter, ColMajorView, ColumnChunkWriter, CsrView,
@@ -132,8 +132,9 @@ pub use partition::{
 pub use rng::{SplitMix64, Xoshiro256PlusPlus};
 pub use synthetic::{CsrMatrix, SyntheticDataset, SyntheticSpec, WorkloadKind, WorkloadScale};
 pub use tree::{
-    FlatTree, INFER_ROW_TILE, INFER_TREE_TILE, LEAF_NODE_INDEX, NODE_FLAG_CATEGORICAL,
-    NODE_FLAG_DEFAULT_LEFT, NODE_FLAG_IS_LEAF, PostTransform, TreeEnsemble, TreeNode, TreeNodeStat,
+    EnsembleTrees, FlatTree, INFER_ROW_TILE, INFER_TREE_TILE, LEAF_NODE_INDEX, MAX_OBLIVIOUS_DEPTH,
+    NODE_FLAG_CATEGORICAL, NODE_FLAG_DEFAULT_LEFT, NODE_FLAG_IS_LEAF, ObliviousLeafStat,
+    ObliviousSplit, ObliviousTree, PostTransform, TreeEnsemble, TreeNode, TreeNodeStat,
     exp_link_f64,
 };
 pub use types::{

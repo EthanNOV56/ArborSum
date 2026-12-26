@@ -9505,14 +9505,15 @@ impl TreeEnsemble {
                 actual: self.num_outputs(),
             });
         }
+        let trees = self.require_flat_scalar_trees(context)?;
         validate_slice_no_inf(row, self.n_features(), context)?;
         let mut acc = self.base_scores()[0];
         if self.is_fast_numerical() {
-            for tree in self.trees() {
+            for tree in trees {
                 acc += eval_tree_numerical_1_auto(tree, row);
             }
         } else {
-            for tree in self.trees() {
+            for tree in trees {
                 let leaf = eval_tree_general_leaf(tree, row).map_err(|(feat, val)| {
                     ArborError::InvalidData {
                         context,
@@ -9543,14 +9544,15 @@ impl TreeEnsemble {
                 actual: out.len(),
             });
         }
+        let trees = self.require_flat_scalar_trees(context)?;
         validate_slice_no_inf(row, self.n_features(), context)?;
         out.copy_from_slice(self.base_scores());
         if self.is_fast_numerical() {
-            for (tree_idx, tree) in self.trees().iter().enumerate() {
+            for (tree_idx, tree) in trees.iter().enumerate() {
                 out[tree_idx % num_outputs] += eval_tree_numerical_1_auto(tree, row);
             }
         } else {
-            for (tree_idx, tree) in self.trees().iter().enumerate() {
+            for (tree_idx, tree) in trees.iter().enumerate() {
                 let leaf = eval_tree_general_leaf(tree, row).map_err(|(feat, val)| {
                     ArborError::InvalidData {
                         context,
@@ -9649,7 +9651,7 @@ impl TreeEnsemble {
     ) -> Result<()> {
         let n_rows = matrix.n_rows();
         let num_outputs = self.num_outputs();
-        let trees = self.trees();
+        let trees = self.require_flat_scalar_trees(context)?;
         let base_scores = self.base_scores();
         let post_transform = self.post_transform();
         let min_grain = infer_min_grain(n_rows, trees.len());
@@ -9931,7 +9933,7 @@ impl TreeEnsemble {
         let n_rows = view.n_rows();
         let n_cols = view.n_cols();
         let num_outputs = self.num_outputs();
-        let trees = self.trees();
+        let trees = self.require_flat_scalar_trees(context)?;
         let base_scores = self.base_scores();
         let post_transform = self.post_transform();
         let min_grain = infer_min_grain(n_rows, trees.len());
@@ -10064,7 +10066,7 @@ impl TreeEnsemble {
         context: &'static str,
     ) -> Result<()> {
         let n_rows = view.n_rows();
-        let trees = self.trees();
+        let trees = self.require_flat_scalar_trees(context)?;
         if self.is_fast_numerical()
             && n_rows <= COL_MAJOR_MICRO_ROWS
             && !any_tree_uses_array_scratch(trees, n_rows)
@@ -10472,11 +10474,12 @@ impl TreeEnsemble {
                         "n_logical_trees ({n_logical_trees}) * num_outputs ({num_outputs}) overflows usize"
                     ),
                 })?;
-        if self.trees().len() != expected_trees {
+        let trees = self.require_flat_scalar_trees(context)?;
+        if trees.len() != expected_trees {
             return Err(ArborError::ShapeMismatch {
                 context,
                 expected: expected_trees,
-                actual: self.trees().len(),
+                actual: trees.len(),
             });
         }
         if tree_vector_offsets.len() != n_logical_trees {
@@ -10486,7 +10489,6 @@ impl TreeEnsemble {
                 actual: tree_vector_offsets.len(),
             });
         }
-        let trees = self.trees();
         let mut all_fast_numerical = true;
         for (t, &off) in tree_vector_offsets.iter().enumerate() {
             let tree = &trees[t * num_outputs];
@@ -10531,7 +10533,7 @@ impl TreeEnsemble {
     ) -> Result<()> {
         let n_rows = matrix.n_rows();
         let num_outputs = self.num_outputs();
-        let trees = self.trees();
+        let trees = self.require_flat_scalar_trees(context)?;
         let base_scores = self.base_scores();
         let post_transform = self.post_transform();
         let min_grain = infer_min_grain(n_rows, n_logical_trees);
@@ -10685,7 +10687,7 @@ impl TreeEnsemble {
         let n_rows = view.n_rows();
         let n_cols = view.n_cols();
         let num_outputs = self.num_outputs();
-        let trees = self.trees();
+        let trees = self.require_flat_scalar_trees(context)?;
         let base_scores = self.base_scores();
         let post_transform = self.post_transform();
         let min_grain = infer_min_grain(n_rows, n_logical_trees);
@@ -10812,7 +10814,7 @@ impl TreeEnsemble {
     ) -> Result<()> {
         let n_rows = view.n_rows();
         let num_outputs = self.num_outputs();
-        let trees = self.trees();
+        let trees = self.require_flat_scalar_trees(context)?;
         if all_fast_numerical
             && n_rows <= COL_MAJOR_MICRO_ROWS
             && !any_shared_tree_uses_array_scratch(trees, n_logical_trees, num_outputs, n_rows)
@@ -11099,7 +11101,7 @@ impl TreeEnsemble {
     /// Pool-free zero-allocation cache-tiled sequential batch inference for shared-topology
     /// multi-output ensembles (such as multiclass CART / Random Forest / ExtraTrees classifiers).
     ///
-    /// Traverses each canonical topology tree `self.trees()[t * self.num_outputs()]` (`0..n_logical_trees`)
+    /// Traverses each canonical topology tree `self.flat_trees()[t * self.num_outputs()]` (`0..n_logical_trees`)
     /// **once** per row using the same AVX2 [`FlatArrayTreeF32`], Hybrid Top-6, and stack-transposed
     /// [`ColMajorView`] kernels as [`Self::predict_block_seq_into`], accumulating each reached leaf's
     /// `self.num_outputs()`-element vector from
@@ -12579,7 +12581,7 @@ mod tests {
             )
             .unwrap();
         eval_tile_scalar_numerical(
-            ens_id.trees(),
+            ens_id.flat_trees().unwrap(),
             -0.25,
             PostTransform::Identity,
             false,
@@ -12589,7 +12591,7 @@ mod tests {
             &mut scratch,
         );
         eval_tile_multi_numerical(
-            ens_id.trees(),
+            ens_id.flat_trees().unwrap(),
             &[0.1, 0.2, 0.3],
             PostTransform::Softmax,
             false,
@@ -12600,7 +12602,7 @@ mod tests {
         );
         let empty_err = AtomicUsize::new(usize::MAX);
         eval_tile_categorical(
-            ens_id.trees(),
+            ens_id.flat_trees().unwrap(),
             &[0.1],
             PostTransform::Identity,
             false,

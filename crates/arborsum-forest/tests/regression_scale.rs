@@ -26,7 +26,7 @@ fn small_responses_keep_informative_numerical_and_categorical_splits() -> Result
         let cart = CartRegressor::new(cfg)?;
         let unit = cart.fit_block(view.into(), &y, options)?;
         let tiny = cart.fit_block(view.into(), &small, options)?;
-        assert_eq!(tiny.ensemble().trees()[0].num_leaves(), 2);
+        assert_eq!(tiny.ensemble().flat_trees().unwrap()[0].num_leaves(), 2);
         for v in [0., 1.] {
             // Weighted sample products (e.g. 3 * 1e-8) round once to f32.
             let expected = f64::from(1e-8_f32) * unit.predict_row_f32(&[v])?;
@@ -38,7 +38,7 @@ fn small_responses_keep_informative_numerical_and_categorical_splits() -> Result
             &small,
             options,
         )?;
-        assert_eq!(gated.ensemble().trees()[0].num_leaves(), 1);
+        assert_eq!(gated.ensemble().flat_trees().unwrap()[0].num_leaves(), 1);
 
         let rf = RandomForestRegressor::new(
             RandomForestConfig::default()
@@ -67,7 +67,7 @@ fn unweighted_step_function_scales_exactly_at_small_target_magnitudes() -> Resul
     let cart = CartRegressor::new(CartConfig::default().with_threads(1))?;
     let unit: Vec<_> = x.iter().map(|&v| if v < 0.5 { -1. } else { 1. }).collect();
     let reference = cart.fit_row_major_f32(view, &unit)?;
-    let leaves = reference.ensemble().trees()[0].num_leaves();
+    let leaves = reference.ensemble().flat_trees().unwrap()[0].num_leaves();
     assert!(leaves > 1);
     for scale in [1e-8_f32, 1e-20_f32] {
         let y: Vec<_> = x
@@ -75,7 +75,10 @@ fn unweighted_step_function_scales_exactly_at_small_target_magnitudes() -> Resul
             .map(|&v| if v < 0.5 { -scale } else { scale })
             .collect();
         let model = cart.fit_row_major_f32(view, &y)?;
-        assert_eq!(model.ensemble().trees()[0].num_leaves(), leaves);
+        assert_eq!(
+            model.ensemble().flat_trees().unwrap()[0].num_leaves(),
+            leaves
+        );
         assert_eq!(model.predict_row_f32(&[0.])?, -f64::from(scale));
         assert_eq!(model.predict_row_f32(&[0.9])?, f64::from(scale));
     }

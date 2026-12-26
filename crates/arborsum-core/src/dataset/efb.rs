@@ -341,6 +341,60 @@ impl BundledColumn {
         }
     }
 
+    /// Slices pre-validated rows `rows` from this bundled column, preserving storage layout and
+    /// 64-byte alignment.
+    pub(crate) fn slice_rows(&self, rows: &[u32], strictly_ascending: bool) -> Result<Self> {
+        let m = rows.len();
+        match self {
+            Self::DenseU8 { bins } => {
+                let src = bins.as_slice();
+                let mut dst = AlignedVec::<u8, 64>::try_with_capacity(m)?;
+                for &r in rows {
+                    dst.try_push(src[r as usize])?;
+                }
+                Ok(Self::DenseU8 { bins: dst })
+            }
+            Self::DenseU16 { bins } => {
+                let src = bins.as_slice();
+                let mut dst = AlignedVec::<u16, 64>::try_with_capacity(m)?;
+                for &r in rows {
+                    dst.try_push(src[r as usize])?;
+                }
+                Ok(Self::DenseU16 { bins: dst })
+            }
+            Self::SparseU8 {
+                row_indices, bins, ..
+            } => {
+                let (dst_rows, dst_bins) = slice_sparse_bundle_entries(
+                    row_indices.as_slice(),
+                    bins.as_slice(),
+                    rows,
+                    strictly_ascending,
+                )?;
+                Ok(Self::SparseU8 {
+                    num_rows: m,
+                    row_indices: dst_rows,
+                    bins: dst_bins,
+                })
+            }
+            Self::SparseU16 {
+                row_indices, bins, ..
+            } => {
+                let (dst_rows, dst_bins) = slice_sparse_bundle_entries(
+                    row_indices.as_slice(),
+                    bins.as_slice(),
+                    rows,
+                    strictly_ascending,
+                )?;
+                Ok(Self::SparseU16 {
+                    num_rows: m,
+                    row_indices: dst_rows,
+                    bins: dst_bins,
+                })
+            }
+        }
+    }
+
     /// Returns the raw bundle-encoded bin (`0..total_bins`) at `row`.
     ///
     /// Returns [`ArborError::InvalidData`] if `row >= self.num_rows()`.
@@ -645,7 +699,77 @@ impl EffectiveLut<'_> {
     }
 }
 
+fn slice_sparse_bundle_entries<B: Copy>(
+    src_rows: &[u32],
+    src_bins: &[B],
+    rows: &[u32],
+    strictly_ascending: bool,
+) -> Result<(AlignedVec<u32, 64>, AlignedVec<B, 64>)> {
+    let mut dst_rows = AlignedVec::<u32, 64>::new();
+    let mut dst_bins = AlignedVec::<B, 64>::new();
+    if src_rows.is_empty() || rows.is_empty() {
+        return Ok((dst_rows, dst_bins));
+    }
+    if strictly_ascending {
+        if rows.len().saturating_mul(8) < src_rows.len() {
+            let mut sp = 0usize;
+            for (new_r, &old_r) in rows.iter().enumerate() {
+                if sp >= src_rows.len() {
+                    break;
+                }
+                if src_rows[sp] < old_r {
+                    sp += src_rows[sp..].partition_point(|&sr| sr < old_r);
+                }
+                if sp < src_rows.len() && src_rows[sp] == old_r {
+                    dst_rows.try_push(new_r as u32)?;
+                    dst_bins.try_push(src_bins[sp])?;
+                    sp += 1;
+                }
+            }
+        } else {
+            let mut sp = 0usize;
+            for (new_r, &old_r) in rows.iter().enumerate() {
+                while sp < src_rows.len() && src_rows[sp] < old_r {
+                    sp += 1;
+                }
+                if sp >= src_rows.len() {
+                    break;
+                }
+                if src_rows[sp] == old_r {
+                    dst_rows.try_push(new_r as u32)?;
+                    dst_bins.try_push(src_bins[sp])?;
+                    sp += 1;
+                }
+            }
+        }
+    } else {
+        for (new_r, &old_r) in rows.iter().enumerate() {
+            if let Ok(idx) = src_rows.binary_search(&old_r) {
+                dst_rows.try_push(new_r as u32)?;
+                dst_bins.try_push(src_bins[idx])?;
+            }
+        }
+    }
+    Ok((dst_rows, dst_bins))
+}
+
 impl FeatureBundle {
+    /// Slices pre-validated rows `rows` from this bundle, preserving all sub-feature metadata and
+    /// encoded bin offsets.
+    pub(crate) fn slice_rows(&self, rows: &[u32], strictly_ascending: bool) -> Result<Self> {
+        let column = self.column.slice_rows(rows, strictly_ascending)?;
+        Ok(Self {
+            sub_features: self.sub_features.clone(),
+            total_bins: self.total_bins,
+            conflict_count: if self.conflict_count == 0 {
+                0
+            } else {
+                self.conflict_count.min(rows.len())
+            },
+            column,
+        })
+    }
+
     /// Returns the constituent logical sub-features in strictly ascending `feature` order.
     #[inline]
     pub fn sub_features(&self) -> &[EfbSubFeature] {

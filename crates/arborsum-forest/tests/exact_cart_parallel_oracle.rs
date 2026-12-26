@@ -144,9 +144,10 @@ fn assert_ensemble_zero_ulp(label: &str, expected: &TreeEnsemble, actual: &TreeE
         actual.base_scores(),
     );
     for (t, (et, at)) in expected
-        .trees()
+        .flat_trees()
+        .unwrap()
         .iter()
-        .zip(actual.trees().iter())
+        .zip(actual.flat_trees().unwrap().iter())
         .enumerate()
     {
         assert_eq!(
@@ -573,7 +574,7 @@ fn assert_flat_tree_matches_brute(
     x_query: &[f64],
     n_cols: usize,
 ) {
-    let root_tree = &ensemble.trees()[0];
+    let root_tree = &ensemble.flat_trees().unwrap()[0];
     assert_eq!(
         root_tree.num_leaves(),
         brute.num_leaves() as u32,
@@ -733,7 +734,7 @@ fn issue_22_p_lt_threads_multi_depth_cart_and_1tree_rf_zero_ulp() {
         let ref_model = cart
             .fit_block_f64_with_pool(view, &y_reg, ForestFitOptions::default(), &pools[0])
             .unwrap();
-        let ref_tree = &ref_model.ensemble().trees()[0];
+        let ref_tree = &ref_model.ensemble().flat_trees().unwrap()[0];
         assert_eq!(
             ref_tree.max_depth(),
             6,
@@ -789,7 +790,7 @@ fn issue_22_p_lt_threads_multi_depth_cart_and_1tree_rf_zero_ulp() {
                     &pools[0],
                 )
                 .unwrap();
-            let ref_t0 = &ref_m.ensemble().trees()[0];
+            let ref_t0 = &ref_m.ensemble().flat_trees().unwrap()[0];
             assert!(
                 ref_t0.max_depth() >= 5 && ref_t0.num_leaves() >= 20,
                 "CartClassifier({crit_name},{k_label}) truncated: depth={}, leaves={}",
@@ -849,7 +850,7 @@ fn issue_22_p_lt_threads_multi_depth_cart_and_1tree_rf_zero_ulp() {
                 &pools[0],
             )
             .unwrap();
-        assert!(ref_m.ensemble().trees()[0].num_leaves() >= 12);
+        assert!(ref_m.ensemble().flat_trees().unwrap()[0].num_leaves() >= 12);
         let ref_p = ref_m.predict_row_major_f32(check_f32).unwrap();
         let ref_oob = ref_m.oob_predictions().unwrap();
 
@@ -900,7 +901,7 @@ fn issue_22_p_lt_threads_multi_depth_cart_and_1tree_rf_zero_ulp() {
                 &pools[0],
             )
             .unwrap();
-        assert!(ref_m.ensemble().trees()[0].num_leaves() >= 16);
+        assert!(ref_m.ensemble().flat_trees().unwrap()[0].num_leaves() >= 16);
         for (pool, &t) in pools.iter().zip(thread_counts.iter()).skip(1) {
             let m = rf_clf
                 .fit_block_with_pool(
@@ -956,7 +957,7 @@ fn issue_22_p_lt_threads_multi_depth_cart_and_1tree_rf_zero_ulp() {
                 pool8,
             )
             .unwrap();
-        assert!(m1.ensemble().trees()[0].max_depth() >= 4);
+        assert!(m1.ensemble().flat_trees().unwrap()[0].max_depth() >= 4);
         assert_ensemble_zero_ulp(
             &format!("CartReg(p={p_small},T=8)"),
             m1.ensemble(),
@@ -1018,17 +1019,17 @@ fn issue_22_gt_64_threads_t72_no_worker_truncation_or_stale_leak() {
                 &pool1,
             )
             .unwrap();
-        let root_feat = m1.ensemble().trees()[0].nodes()[0].feature;
+        let root_feat = m1.ensemble().flat_trees().unwrap()[0].nodes()[0].feature;
         assert!(
             root_feat >= 64,
             "expected planted root split on feature >= 64, got {root_feat}"
         );
         assert!(
-            m1.ensemble().trees()[0].max_depth() >= 4
-                && m1.ensemble().trees()[0].num_leaves() >= 10,
+            m1.ensemble().flat_trees().unwrap()[0].max_depth() >= 4
+                && m1.ensemble().flat_trees().unwrap()[0].num_leaves() >= 10,
             "expected deep tree, got depth={} leaves={}",
-            m1.ensemble().trees()[0].max_depth(),
-            m1.ensemble().trees()[0].num_leaves()
+            m1.ensemble().flat_trees().unwrap()[0].max_depth(),
+            m1.ensemble().flat_trees().unwrap()[0].num_leaves()
         );
 
         for (lbl, pool) in [("14T", &pool14), ("64T", &pool64), ("72T", &pool72)] {
@@ -1084,8 +1085,11 @@ fn issue_22_gt_64_threads_t72_no_worker_truncation_or_stale_leak() {
                 &pool1,
             )
             .unwrap();
-        assert_eq!(m1.ensemble().trees()[0].nodes()[0].feature, 70);
-        assert_eq!(m1.ensemble().trees()[0].max_depth(), 5);
+        assert_eq!(
+            m1.ensemble().flat_trees().unwrap()[0].nodes()[0].feature,
+            70
+        );
+        assert_eq!(m1.ensemble().flat_trees().unwrap()[0].max_depth(), 5);
 
         for (lbl, pool) in [("14T", &pool14), ("64T", &pool64), ("72T", &pool72)] {
             let m = reg
@@ -1418,7 +1422,7 @@ fn adversarial_numerical_vectors_and_constant_nan_columns_1t_eq_nt() {
                 .unwrap();
 
             // Constant & all-NaN columns (0, 1, 2, 3, 6) must NEVER be split on!
-            for node in m1.ensemble().trees()[0].nodes() {
+            for node in m1.ensemble().flat_trees().unwrap()[0].nodes() {
                 if !node.is_leaf() {
                     assert!(
                         !matches!(node.feature, 0 | 1 | 2 | 3 | 6),
@@ -1865,7 +1869,7 @@ fn exact_entropy_and_entropy_ln_independent_oracle_k2_k3_k4_k7_k16() {
                 m14.ensemble(),
             );
             // Verify Huygens gain conservation on every internal node of tree 0.
-            let t0 = &m1.ensemble().trees()[0];
+            let t0 = &m1.ensemble().flat_trees().unwrap()[0];
             let imps = m1.tree_node_impurities(0).unwrap();
             let stats = t0.stats().unwrap();
             let root_w = stats[0].sum_hess;
@@ -2163,7 +2167,7 @@ fn exact_entropy_adversarial_weight_scales_subnormals_and_2p40_cancellation_orac
                 m1.ensemble(),
                 m14.ensemble(),
             );
-            let got_gain = m1.ensemble().trees()[0].stats().unwrap()[0].split_gain;
+            let got_gain = m1.ensemble().flat_trees().unwrap()[0].stats().unwrap()[0].split_gain;
             let BruteNode::Split {
                 gain: brute_gain, ..
             } = brute
@@ -2176,7 +2180,7 @@ fn exact_entropy_adversarial_weight_scales_subnormals_and_2p40_cancellation_orac
             );
             // Both mirrored cuts (`7.5` and `23.5`) achieve exact mathematical maximum gain;
             // verify the chosen cut is one of the exact symmetric optima.
-            let got_thr = m1.ensemble().trees()[0].nodes()[0].threshold();
+            let got_thr = m1.ensemble().flat_trees().unwrap()[0].nodes()[0].threshold();
             assert!(
                 got_thr == 7.5 || got_thr == 23.5,
                 "E3SymTieReplay({crit:?},w={use_w}): unexpected threshold {got_thr}"

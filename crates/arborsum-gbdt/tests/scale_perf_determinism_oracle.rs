@@ -700,7 +700,7 @@ fn quantile_and_l1_parallel_leaf_renewal_zero_ulp_1t_to_14t_across_scales() {
     .unwrap();
 
     // Case A: Unweighted Quantile(0.9) (31 leaves & 75 leaves > 64 multi-wave) + L1 + Mape across scales.
-    for &(label, obj, num_leaves, reg_alpha, subsample, scale) in &[
+    for (label, obj, num_leaves, reg_alpha, subsample, scale) in [
         (
             "q90-31leaves-scale1",
             ObjectiveSpec::Quantile { alpha: 0.9 },
@@ -756,7 +756,7 @@ fn quantile_and_l1_parallel_leaf_renewal_zero_ulp_1t_to_14t_across_scales() {
 
         for &(nt, pool) in &pools {
             let mut cfg = BoostingConfig::default()
-                .with_objective(obj)
+                .with_objective(obj.clone())
                 .with_n_estimators(10)
                 .with_learning_rate(0.1)
                 .with_leaf_wise(num_leaves, None)
@@ -1476,7 +1476,7 @@ fn force_row_wise_det_multiclass_k4_zero_ulp_1t_4t_14t_and_col_wise_parity() {
     )
     .unwrap();
 
-    for &(label, obj, subsample, colsample) in &[
+    for (label, obj, subsample, colsample) in [
         (
             "softmax-k4-full",
             ObjectiveSpec::MulticlassSoftmax { num_classes: 4 },
@@ -1501,7 +1501,7 @@ fn force_row_wise_det_multiclass_k4_zero_ulp_1t_4t_14t_and_col_wise_parity() {
 
         for &(nt, pool) in &pools {
             let mut cfg = BoostingConfig::default()
-                .with_objective(obj)
+                .with_objective(obj.clone())
                 .with_n_estimators(5)
                 .with_learning_rate(0.15)
                 .with_leaf_wise(23, Some(5))

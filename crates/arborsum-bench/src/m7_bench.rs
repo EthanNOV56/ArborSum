@@ -1597,7 +1597,8 @@ fn run_suite2_shap_scaling(
             config.seed ^ 0x7201 ^ u64::from(depth),
         )?;
         let actual_max_depth = ensemble
-            .trees()
+            .flat_trees()
+            .unwrap()
             .iter()
             .map(FlatTree::max_depth)
             .max()
@@ -1608,7 +1609,7 @@ fn run_suite2_shap_scaling(
                 reason: format!("expected actual_max_depth == {depth}, got {actual_max_depth}"),
             });
         }
-        let leaves_per_tree = ensemble.trees()[0].num_leaves() as usize;
+        let leaves_per_tree = ensemble.flat_trees().unwrap()[0].num_leaves() as usize;
         let raw_preds = ensemble.predict_block(view.into(), true, pool_nt)?;
 
         let exp_lin = TreeShapExplainer::new(

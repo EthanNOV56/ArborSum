@@ -362,6 +362,60 @@ fn push_sparse_entry<B: SparseBinElem>(
     Ok(())
 }
 
+fn slice_sparse_column_entries<B: Copy>(
+    src_rows: &[u32],
+    src_bins: &[B],
+    rows: &[u32],
+    strictly_ascending: bool,
+) -> Result<(AlignedVec<u32, 64>, AlignedVec<B, 64>)> {
+    let mut dst_rows = AlignedVec::<u32, 64>::new();
+    let mut dst_bins = AlignedVec::<B, 64>::new();
+    if src_rows.is_empty() || rows.is_empty() {
+        return Ok((dst_rows, dst_bins));
+    }
+    if strictly_ascending {
+        if rows.len().saturating_mul(8) < src_rows.len() {
+            let mut sp = 0usize;
+            for (new_r, &old_r) in rows.iter().enumerate() {
+                if sp >= src_rows.len() {
+                    break;
+                }
+                if src_rows[sp] < old_r {
+                    sp += src_rows[sp..].partition_point(|&sr| sr < old_r);
+                }
+                if sp < src_rows.len() && src_rows[sp] == old_r {
+                    dst_rows.try_push(new_r as u32)?;
+                    dst_bins.try_push(src_bins[sp])?;
+                    sp += 1;
+                }
+            }
+        } else {
+            let mut sp = 0usize;
+            for (new_r, &old_r) in rows.iter().enumerate() {
+                while sp < src_rows.len() && src_rows[sp] < old_r {
+                    sp += 1;
+                }
+                if sp >= src_rows.len() {
+                    break;
+                }
+                if src_rows[sp] == old_r {
+                    dst_rows.try_push(new_r as u32)?;
+                    dst_bins.try_push(src_bins[sp])?;
+                    sp += 1;
+                }
+            }
+        }
+    } else {
+        for (new_r, &old_r) in rows.iter().enumerate() {
+            if let Ok(idx) = src_rows.binary_search(&old_r) {
+                dst_rows.try_push(new_r as u32)?;
+                dst_bins.try_push(src_bins[idx])?;
+            }
+        }
+    }
+    Ok((dst_rows, dst_bins))
+}
+
 fn extend_sparse_entries<B: SparseBinElem>(
     context: &'static str,
     pairs: &[(u32, u16)],
@@ -806,6 +860,94 @@ impl FeatureColumn {
                 *most_freq_bin,
                 row,
             ),
+        }
+    }
+
+    /// Slices rows `rows` from this column, preserving exact storage layout and alignment.
+    ///
+    /// Caller must pre-validate that `rows` is non-empty, `rows.len() <= u32::MAX`, and every
+    /// index is strictly `< self.num_rows()`.
+    pub(crate) fn slice_rows(&self, rows: &[u32], strictly_ascending: bool) -> Result<Self> {
+        let m = rows.len();
+        match self {
+            Self::Trivial { .. } => Ok(Self::Trivial { num_rows: m }),
+            Self::DenseU4 { packed_bins, .. } => {
+                let src = packed_bins.as_slice();
+                let mut dst = AlignedVec::<u8, 64>::try_zeroed(m.div_ceil(2))?;
+                let dst_slice = dst.as_mut_slice();
+                let mut i = 0usize;
+                while i + 1 < m {
+                    let r0 = rows[i] as usize;
+                    let lo = (src[r0 >> 1] >> ((r0 & 1) << 2)) & 0x0F;
+                    let r1 = rows[i + 1] as usize;
+                    let hi = (src[r1 >> 1] >> ((r1 & 1) << 2)) & 0x0F;
+                    dst_slice[i >> 1] = lo | (hi << 4);
+                    i += 2;
+                }
+                if i < m {
+                    let r0 = rows[i] as usize;
+                    let lo = (src[r0 >> 1] >> ((r0 & 1) << 2)) & 0x0F;
+                    dst_slice[i >> 1] = lo;
+                }
+                Ok(Self::DenseU4 {
+                    num_rows: m,
+                    packed_bins: dst,
+                })
+            }
+            Self::DenseU8 { bins } => {
+                let src = bins.as_slice();
+                let mut dst = AlignedVec::<u8, 64>::try_with_capacity(m)?;
+                for &r in rows {
+                    dst.try_push(src[r as usize])?;
+                }
+                Ok(Self::DenseU8 { bins: dst })
+            }
+            Self::DenseU16 { bins } => {
+                let src = bins.as_slice();
+                let mut dst = AlignedVec::<u16, 64>::try_with_capacity(m)?;
+                for &r in rows {
+                    dst.try_push(src[r as usize])?;
+                }
+                Ok(Self::DenseU16 { bins: dst })
+            }
+            Self::SparseU8 {
+                row_indices,
+                bins,
+                most_freq_bin,
+                ..
+            } => {
+                let (dst_rows, dst_bins) = slice_sparse_column_entries(
+                    row_indices.as_slice(),
+                    bins.as_slice(),
+                    rows,
+                    strictly_ascending,
+                )?;
+                Ok(Self::SparseU8 {
+                    num_rows: m,
+                    row_indices: dst_rows,
+                    bins: dst_bins,
+                    most_freq_bin: *most_freq_bin,
+                })
+            }
+            Self::SparseU16 {
+                row_indices,
+                bins,
+                most_freq_bin,
+                ..
+            } => {
+                let (dst_rows, dst_bins) = slice_sparse_column_entries(
+                    row_indices.as_slice(),
+                    bins.as_slice(),
+                    rows,
+                    strictly_ascending,
+                )?;
+                Ok(Self::SparseU16 {
+                    num_rows: m,
+                    row_indices: dst_rows,
+                    bins: dst_bins,
+                    most_freq_bin: *most_freq_bin,
+                })
+            }
         }
     }
 

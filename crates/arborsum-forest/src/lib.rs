@@ -508,8 +508,8 @@ mod tests {
             .unwrap();
 
         // Identical tree split structure!
-        let nodes_base = m_base.ensemble().trees()[0].nodes();
-        let nodes_shift = m_shift.ensemble().trees()[0].nodes();
+        let nodes_base = m_base.ensemble().flat_trees().unwrap()[0].nodes();
+        let nodes_shift = m_shift.ensemble().flat_trees().unwrap()[0].nodes();
         assert_eq!(nodes_base.len(), nodes_shift.len());
         for (nb, ns) in nodes_base.iter().zip(nodes_shift.iter()) {
             assert_eq!(nb.is_leaf(), ns.is_leaf());
@@ -615,7 +615,7 @@ mod tests {
         let preds_reg = cart_reg.predict_row_major_f32(view).unwrap();
         let r2 = r2_score(&preds_reg, &y_reg);
         assert!(r2 > 0.999, "expected exact CART R^2 > 0.999, got {r2}");
-        assert!(cart_reg.ensemble().trees()[0].has_categorical_splits());
+        assert!(cart_reg.ensemble().flat_trees().unwrap()[0].has_categorical_splits());
 
         // Test rare/unseen category routing (category 7 never seen in training) + NaN without error.
         let unseen_pred = cart_reg.predict_row_f32(&[f32::NAN, 7.0, 0.0]).unwrap();
@@ -677,8 +677,8 @@ mod tests {
             ForestFitOptions::new().with_feature_kinds(&kinds),
         )
         .unwrap();
-        assert!(shallow.ensemble().trees()[0].max_depth() <= 2);
-        for stat in shallow.ensemble().trees()[0].stats().unwrap() {
+        assert!(shallow.ensemble().flat_trees().unwrap()[0].max_depth() <= 2);
+        for stat in shallow.ensemble().flat_trees().unwrap()[0].stats().unwrap() {
             assert!(stat.sample_count >= 20);
         }
 
@@ -686,7 +686,7 @@ mod tests {
             .unwrap()
             .fit_row_major_f32(view, &y_reg)
             .unwrap();
-        assert_eq!(stump.ensemble().trees()[0].num_leaves(), 1);
+        assert_eq!(stump.ensemble().flat_trees().unwrap()[0].num_leaves(), 1);
         assert!(stump.feature_importances().iter().all(|&v| v == 0.0));
 
         // Sample weights shift leaf means cleanly toward upweighted rows.
@@ -1111,7 +1111,8 @@ mod tests {
         assert!(
             et_cat
                 .ensemble()
-                .trees()
+                .flat_trees()
+                .unwrap()
                 .iter()
                 .any(FlatTree::has_categorical_splits)
         );
@@ -1255,7 +1256,7 @@ mod tests {
                 .collect();
             let ens_eh = model.ensemble().predict_row_f64(&row_f64).unwrap();
             let mut manual_eh = 0.0_f64;
-            for tree in model.ensemble().trees() {
+            for tree in model.ensemble().flat_trees().unwrap() {
                 let nodes = tree.nodes();
                 let stats = tree.stats().unwrap();
                 let mut idx = 0usize;

@@ -297,9 +297,9 @@ fn post_transform_from_tag(tag: u8, context: &'static str) -> Result<PostTransfo
 }
 
 /// Computes the exact serialized byte length of Section 2 (`TreeEnsemble` payload).
-fn ensemble_payload_byte_len(ensemble: &TreeEnsemble) -> usize {
+fn ensemble_payload_byte_len(ensemble: &TreeEnsemble, trees: &[FlatTree]) -> usize {
     let mut total = ensemble.num_outputs().saturating_mul(8);
-    for tree in ensemble.trees() {
+    for tree in trees {
         let n_nodes = tree.num_nodes();
         total = total.saturating_add(12);
         total = total.saturating_add(n_nodes.saturating_mul(SERIALIZED_NODE_BYTES));
@@ -320,7 +320,10 @@ pub fn encode_arbor_with_gbdt_section(
     ensemble: &TreeEnsemble,
     gbdt_section_body: Option<&[u8]>,
 ) -> Vec<u8> {
-    let payload_len = ensemble_payload_byte_len(ensemble);
+    let trees = ensemble
+        .require_flat_scalar_trees("encode_arbor_with_gbdt_section")
+        .expect("v1 .arbor binary encoder only supports scalar FlatTree ensembles");
+    let payload_len = ensemble_payload_byte_len(ensemble, trees);
     let section3_len = gbdt_section_body.map_or(0, |b| 12 + b.len());
     let total_len = ARBOR_HEADER_SIZE + payload_len + section3_len + ARBOR_TRAILER_SIZE;
 
@@ -346,7 +349,7 @@ pub fn encode_arbor_with_gbdt_section(
     for &base in ensemble.base_scores() {
         w.write_f64(base);
     }
-    for tree in ensemble.trees() {
+    for tree in trees {
         let nodes = tree.nodes();
         let stats = tree.stats();
         let bitsets = tree.cat_bitsets();

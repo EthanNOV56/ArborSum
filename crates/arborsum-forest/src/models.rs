@@ -219,7 +219,14 @@ impl FittedClassifierCore {
         }
         if self.num_classes == 2 {
             let mut p1 = self.ensemble.base_scores()[0];
-            for tree in self.ensemble.trees() {
+            let trees = self
+                .ensemble
+                .flat_trees()
+                .ok_or_else(|| ArborError::InvalidData {
+                    context,
+                    reason: "forest classifier requires a FlatTree ensemble".to_string(),
+                })?;
+            for tree in trees {
                 p1 += eval_tree_leaf_value_unchecked_inf(tree, |f| row[f].to_f64())?;
             }
             out[0] = (1.0 - p1).max(0.0);
@@ -229,7 +236,13 @@ impl FittedClassifierCore {
 
         out.fill(0.0);
         let k = self.num_classes;
-        let trees = self.ensemble.trees();
+        let trees = self
+            .ensemble
+            .flat_trees()
+            .ok_or_else(|| ArborError::InvalidData {
+                context,
+                reason: "forest classifier requires a FlatTree ensemble".to_string(),
+            })?;
         for t in 0..self.n_trees {
             let lid =
                 eval_leaf_id_unchecked_inf(&trees[t * k], |f| row[f].to_f64(), context)? as usize;

@@ -6,8 +6,11 @@ use core::ops::Index;
 
 use crate::binning::math::{canonicalize_f64, safe_upper_bound_midpoint};
 use crate::binning::reservoir::ReservoirSampler;
-use crate::config::BinningConfig;
-use crate::dataset::validate_finite_slice_f64;
+use crate::binning::streaming::{DEFAULT_STREAMING_BLOCK_ROWS, StreamingRowBlockBuilder};
+use crate::config::{BinningConfig, DeterminismConfig};
+use crate::dataset::{
+    ColMajorView, CsrView, FloatElement, RowBlockView, RowMajorView, validate_finite_slice_f64,
+};
 use crate::error::{ArborError, Result};
 use crate::parallel::ThreadPool;
 use crate::types::FeatureKind;
@@ -1515,6 +1518,91 @@ impl BinMappers {
         Ok(Self { mappers })
     }
 
+    /// Fits per-feature [`BinMappers`] using only the validated, strictly ascending
+    /// (deduplicated and ordered) `row_indices` subset of `view`.
+    ///
+    /// Streams bounded chunks through [`StreamingRowBlockBuilder`] so the fitted mappers are
+    /// bit-identical (`0`-ULP) to fitting on a materialized subset block and strictly
+    /// deterministic (`1T == NT`) across all `RowBlockView` layouts (`RowMajor`, `ColMajor`,
+    /// `Csr`; `f32`/`f64`).
+    ///
+    /// Fails closed on empty, unsorted, duplicate, or out-of-bounds `row_indices`, on
+    /// `feature_kinds.len() != view.n_cols()`, on invalid configs, and on `±inf` or invalid
+    /// categorical entries inside the selected rows.
+    pub fn fit_row_subset(
+        view: RowBlockView<'_>,
+        row_indices: &[u32],
+        feature_kinds: &[FeatureKind],
+        binning: &BinningConfig,
+        determinism: &DeterminismConfig,
+        pool: &ThreadPool,
+    ) -> Result<Self> {
+        const CTX: &str = "BinMappers::fit_row_subset";
+        let n_cols = view.n_cols();
+        let n_rows = view.n_rows();
+        if feature_kinds.len() != n_cols {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: n_cols,
+                actual: feature_kinds.len(),
+            });
+        }
+        if row_indices.is_empty() {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: "row_indices must be non-empty".to_string(),
+            });
+        }
+        let mut prev: Option<u32> = None;
+        for (pos, &r) in row_indices.iter().enumerate() {
+            if (r as usize) >= n_rows {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!("row_indices[{pos}] = {r} out of bounds for n_rows={n_rows}"),
+                });
+            }
+            if let Some(p) = prev
+                && r <= p
+            {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "row_indices must be strictly ascending (deduplicated & ordered): \
+                         index {} ({p}) followed by index {pos} ({r})",
+                        pos - 1
+                    ),
+                });
+            }
+            prev = Some(r);
+        }
+
+        let mut builder =
+            StreamingRowBlockBuilder::try_new(feature_kinds.to_vec(), *binning, *determinism)?;
+
+        match view {
+            RowBlockView::RowMajorF32(v) => {
+                push_subset_row_major(v, row_indices, &mut builder, pool)?;
+            }
+            RowBlockView::RowMajorF64(v) => {
+                push_subset_row_major(v, row_indices, &mut builder, pool)?;
+            }
+            RowBlockView::ColMajorF32(v) => {
+                push_subset_col_major(v, row_indices, &mut builder, pool)?;
+            }
+            RowBlockView::ColMajorF64(v) => {
+                push_subset_col_major(v, row_indices, &mut builder, pool)?;
+            }
+            RowBlockView::CsrF32(v) => {
+                push_subset_csr(v, row_indices, &mut builder, pool)?;
+            }
+            RowBlockView::CsrF64(v) => {
+                push_subset_csr(v, row_indices, &mut builder, pool)?;
+            }
+        }
+
+        builder.finish_mappers(pool)
+    }
+
     /// Number of features in this schema (`>= 1`).
     #[inline]
     pub fn len(&self) -> usize {
@@ -1544,6 +1632,132 @@ impl BinMappers {
     pub fn iter(&self) -> core::slice::Iter<'_, BinMapper> {
         self.mappers.iter()
     }
+}
+
+trait SubsetViewFloat: FloatElement {
+    fn wrap_row_major(view: RowMajorView<'_, Self>) -> RowBlockView<'_>;
+    fn wrap_col_major(view: ColMajorView<'_, Self>) -> RowBlockView<'_>;
+    fn wrap_csr(view: CsrView<'_, Self>) -> RowBlockView<'_>;
+}
+
+impl SubsetViewFloat for f32 {
+    #[inline]
+    fn wrap_row_major(view: RowMajorView<'_, Self>) -> RowBlockView<'_> {
+        RowBlockView::RowMajorF32(view)
+    }
+
+    #[inline]
+    fn wrap_col_major(view: ColMajorView<'_, Self>) -> RowBlockView<'_> {
+        RowBlockView::ColMajorF32(view)
+    }
+
+    #[inline]
+    fn wrap_csr(view: CsrView<'_, Self>) -> RowBlockView<'_> {
+        RowBlockView::CsrF32(view)
+    }
+}
+
+impl SubsetViewFloat for f64 {
+    #[inline]
+    fn wrap_row_major(view: RowMajorView<'_, Self>) -> RowBlockView<'_> {
+        RowBlockView::RowMajorF64(view)
+    }
+
+    #[inline]
+    fn wrap_col_major(view: ColMajorView<'_, Self>) -> RowBlockView<'_> {
+        RowBlockView::ColMajorF64(view)
+    }
+
+    #[inline]
+    fn wrap_csr(view: CsrView<'_, Self>) -> RowBlockView<'_> {
+        RowBlockView::CsrF64(view)
+    }
+}
+
+/// Streams validated row-index subsets of a [`RowMajorView`] into [`StreamingRowBlockBuilder`]
+/// in bounded staging chunks.
+fn push_subset_row_major<T: SubsetViewFloat>(
+    view: RowMajorView<'_, T>,
+    row_indices: &[u32],
+    builder: &mut StreamingRowBlockBuilder,
+    pool: &ThreadPool,
+) -> Result<()> {
+    const MAX_STAGED_CELLS: usize = 4_194_304;
+    let n_cols = view.n_cols();
+    let chunk_rows = DEFAULT_STREAMING_BLOCK_ROWS.min((MAX_STAGED_CELLS / n_cols.max(1)).max(1));
+    let data = view.data();
+    let mut staged = Vec::<T>::with_capacity(row_indices.len().min(chunk_rows) * n_cols);
+    for chunk in row_indices.chunks(chunk_rows) {
+        staged.clear();
+        for &r in chunk {
+            let start = (r as usize) * n_cols;
+            staged.extend_from_slice(&data[start..start + n_cols]);
+        }
+        let sub = RowMajorView::try_new(&staged, chunk.len(), n_cols)?;
+        builder.push_pass1(T::wrap_row_major(sub), pool)?;
+    }
+    Ok(())
+}
+
+/// Streams validated row-index subsets of a [`ColMajorView`] into [`StreamingRowBlockBuilder`]
+/// in bounded staging chunks.
+fn push_subset_col_major<T: SubsetViewFloat>(
+    view: ColMajorView<'_, T>,
+    row_indices: &[u32],
+    builder: &mut StreamingRowBlockBuilder,
+    pool: &ThreadPool,
+) -> Result<()> {
+    const MAX_STAGED_CELLS: usize = 4_194_304;
+    let n_cols = view.n_cols();
+    let chunk_rows = DEFAULT_STREAMING_BLOCK_ROWS.min((MAX_STAGED_CELLS / n_cols.max(1)).max(1));
+    let mut staged = Vec::<T>::with_capacity(row_indices.len().min(chunk_rows) * n_cols);
+    for chunk in row_indices.chunks(chunk_rows) {
+        staged.clear();
+        for col in view.cols_iter() {
+            for &r in chunk {
+                staged.push(col[r as usize]);
+            }
+        }
+        let sub = ColMajorView::try_new(&staged, chunk.len(), n_cols)?;
+        builder.push_pass1(T::wrap_col_major(sub), pool)?;
+    }
+    Ok(())
+}
+
+/// Streams validated row-index subsets of a [`CsrView`] into [`StreamingRowBlockBuilder`] without
+/// densifying omitted zero entries.
+fn push_subset_csr<T: SubsetViewFloat>(
+    view: CsrView<'_, T>,
+    row_indices: &[u32],
+    builder: &mut StreamingRowBlockBuilder,
+    pool: &ThreadPool,
+) -> Result<()> {
+    let n_cols = view.n_cols();
+    let base = view.base_offset();
+    let indptr = view.indptr();
+    let indices = view.indices();
+    let values = view.values();
+    let mut sub_indptr = Vec::<usize>::with_capacity(DEFAULT_STREAMING_BLOCK_ROWS + 1);
+    let mut sub_indices = Vec::<u32>::new();
+    let mut sub_values = Vec::<T>::new();
+
+    for chunk in row_indices.chunks(DEFAULT_STREAMING_BLOCK_ROWS) {
+        sub_indptr.clear();
+        sub_indices.clear();
+        sub_values.clear();
+        sub_indptr.push(0);
+        for &r in chunk {
+            let rr = r as usize;
+            let start = indptr[rr] - base;
+            let end = indptr[rr + 1] - base;
+            sub_indices.extend_from_slice(&indices[start..end]);
+            sub_values.extend_from_slice(&values[start..end]);
+            sub_indptr.push(sub_values.len());
+        }
+        let sub = CsrView::try_new(chunk.len(), n_cols, &sub_indptr, &sub_indices, &sub_values)?;
+        builder.push_pass1(T::wrap_csr(sub), pool)?;
+    }
+    Ok(())
 }
 
 impl Index<usize> for BinMappers {

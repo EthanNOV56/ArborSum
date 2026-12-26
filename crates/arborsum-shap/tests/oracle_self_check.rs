@@ -124,7 +124,7 @@ fn brute_force_shap_interactions_for_output(
 
     // Precompute f_x(S) for all 2^p coalitions S
     let mut f_val = vec![ensemble.base_scores()[output_idx]; n_masks];
-    for (tree_idx, tree) in ensemble.trees().iter().enumerate() {
+    for (tree_idx, tree) in ensemble.flat_trees().unwrap().iter().enumerate() {
         if tree_idx % k_out != output_idx {
             continue;
         }

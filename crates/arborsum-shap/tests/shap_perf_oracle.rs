@@ -124,14 +124,15 @@ fn oracle_2p_main_and_interactions(
     assert!(p <= 8);
     let n_masks = 1usize << p;
     let ratios: Vec<(Vec<f64>, Vec<f64>)> = ens
-        .trees()
+        .flat_trees()
+        .unwrap()
         .iter()
         .enumerate()
         .map(|(t, tr)| independent_leaf_covers(tr, leaf_overrides.map(|ov| ov[t].as_slice())))
         .collect();
 
     let mut f_val = vec![ens.base_scores()[0]; n_masks];
-    for (t, tree) in ens.trees().iter().enumerate() {
+    for (t, tree) in ens.flat_trees().unwrap().iter().enumerate() {
         let (rl, rr) = &ratios[t];
         for (mask, slot) in f_val.iter_mut().enumerate() {
             *slot += independent_eval_coalition(tree, rl, rr, row, mask, 0);

@@ -234,7 +234,7 @@ fn verify_huygens_split_gains(
     let n_logical_trees = ensemble.num_trees() / stride;
     let mut offset = 0usize;
     for t_idx in 0..n_logical_trees {
-        let tree = &ensemble.trees()[t_idx * stride];
+        let tree = &ensemble.flat_trees().unwrap()[t_idx * stride];
         let nodes = tree.nodes();
         let stats = tree.stats().unwrap();
         let n_nodes = nodes.len();
@@ -301,8 +301,8 @@ fn f64_offset_1e13_invariance_cart_and_rf_with_oob() {
         .fit_row_major_f64(view, &y_shift)
         .unwrap();
 
-    let t_base = &c_base.ensemble().trees()[0];
-    let t_shift = &c_shift.ensemble().trees()[0];
+    let t_base = &c_base.ensemble().flat_trees().unwrap()[0];
+    let t_shift = &c_shift.ensemble().flat_trees().unwrap()[0];
     assert_eq!(t_base.nodes().len(), t_shift.nodes().len());
     for (nb, ns) in t_base.nodes().iter().zip(t_shift.nodes().iter()) {
         assert_eq!(nb.is_leaf(), ns.is_leaf());
@@ -345,9 +345,10 @@ fn f64_offset_1e13_invariance_cart_and_rf_with_oob() {
 
     for (tb, ts) in rf_base
         .ensemble()
-        .trees()
+        .flat_trees()
+        .unwrap()
         .iter()
-        .zip(rf_shift.ensemble().trees().iter())
+        .zip(rf_shift.ensemble().flat_trees().unwrap().iter())
     {
         assert_eq!(tb.nodes().len(), ts.nodes().len());
         for (nb, ns) in tb.nodes().iter().zip(ts.nodes().iter()) {
@@ -405,7 +406,7 @@ fn f64_micro_scale_1e_9_and_1e_50_equivariance() {
         .unwrap()
         .fit_row_major_f64(view, &y_unit)
         .unwrap();
-    assert!(m_unit.ensemble().trees()[0].num_leaves() > 1);
+    assert!(m_unit.ensemble().flat_trees().unwrap()[0].num_leaves() > 1);
     let p_unit = m_unit.predict_row_major_f64(view).unwrap();
 
     for &scale in &[1.0e-9_f64, 1.0e-50_f64] {
@@ -414,8 +415,8 @@ fn f64_micro_scale_1e_9_and_1e_50_equivariance() {
             .unwrap()
             .fit_row_major_f64(view, &y_scaled)
             .unwrap();
-        let t_u = &m_unit.ensemble().trees()[0];
-        let t_s = &m_scaled.ensemble().trees()[0];
+        let t_u = &m_unit.ensemble().flat_trees().unwrap()[0];
+        let t_s = &m_scaled.ensemble().flat_trees().unwrap()[0];
         assert!(
             t_s.num_leaves() > 1,
             "scale {scale:e} collapsed to stump unexpectedly"
@@ -508,7 +509,7 @@ fn f64_extreme_weights_rejection_and_deep_tree_stability() {
         .unwrap();
     let p_deep = m_deep.predict_row_major_f64(view).unwrap();
     assert!(p_deep.iter().all(|v| v.is_finite()));
-    for stat in m_deep.ensemble().trees()[0].stats().unwrap() {
+    for stat in m_deep.ensemble().flat_trees().unwrap()[0].stats().unwrap() {
         assert!(stat.sum_hess.is_finite() && stat.sum_hess >= 0.0);
         assert!(stat.split_gain.is_finite() && stat.split_gain >= 0.0);
     }
@@ -1191,8 +1192,8 @@ fn parity_18_1_max_depth_zero_and_65_rejection() {
         .unwrap()
         .fit_row_major_f64(view, &y_reg)
         .unwrap();
-        assert_eq!(cr.ensemble().trees()[0].max_depth(), 0);
-        assert_eq!(cr.ensemble().trees()[0].num_leaves(), 1);
+        assert_eq!(cr.ensemble().flat_trees().unwrap()[0].max_depth(), 0);
+        assert_eq!(cr.ensemble().flat_trees().unwrap()[0].num_leaves(), 1);
         assert!(cr.feature_importances().iter().all(|&v| v == 0.0));
 
         let cc = CartClassifier::new(
@@ -1204,8 +1205,8 @@ fn parity_18_1_max_depth_zero_and_65_rejection() {
         .unwrap()
         .fit_row_major_f64(view, &y_clf)
         .unwrap();
-        assert_eq!(cc.ensemble().trees()[0].max_depth(), 0);
-        assert_eq!(cc.ensemble().trees()[0].num_leaves(), 1);
+        assert_eq!(cc.ensemble().flat_trees().unwrap()[0].max_depth(), 0);
+        assert_eq!(cc.ensemble().flat_trees().unwrap()[0].num_leaves(), 1);
         assert!(cc.feature_importances().iter().all(|&v| v == 0.0));
 
         let rf = RandomForestRegressor::new(
@@ -1217,7 +1218,7 @@ fn parity_18_1_max_depth_zero_and_65_rejection() {
         .unwrap()
         .fit_row_major_f64(view, &y_reg)
         .unwrap();
-        for t in rf.ensemble().trees() {
+        for t in rf.ensemble().flat_trees().unwrap() {
             assert_eq!(t.max_depth(), 0);
             assert_eq!(t.num_leaves(), 1);
         }
@@ -1233,7 +1234,7 @@ fn parity_18_1_max_depth_zero_and_65_rejection() {
     .unwrap()
     .fit_row_major_f64(view, &y_clf)
     .unwrap();
-    for t in et.ensemble().trees() {
+    for t in et.ensemble().flat_trees().unwrap() {
         assert_eq!(t.max_depth(), 0);
         assert_eq!(t.num_leaves(), 1);
     }
@@ -1247,7 +1248,7 @@ fn parity_18_1_max_depth_zero_and_65_rejection() {
     .unwrap()
     .fit_row_major_f64(view)
     .unwrap();
-    for t in iso.ensemble().trees() {
+    for t in iso.ensemble().flat_trees().unwrap() {
         assert_eq!(t.max_depth(), 0);
         assert_eq!(t.num_leaves(), 1);
     }
@@ -1627,8 +1628,8 @@ fn parity_18_4_entropy_ln_exact_ln2_scaling() {
             .fit_row_major_f64(view, y)
             .unwrap();
 
-            let t_b = &m_bits.ensemble().trees()[0];
-            let t_n = &m_nats.ensemble().trees()[0];
+            let t_b = &m_bits.ensemble().flat_trees().unwrap()[0];
+            let t_n = &m_nats.ensemble().flat_trees().unwrap()[0];
             assert_eq!(
                 t_b.nodes().len(),
                 t_n.nodes().len(),
@@ -1676,7 +1677,7 @@ fn parity_18_5_zero_gain_balanced_tiebreak_xor_and_constant_guards() {
         .unwrap()
         .fit_row_major_f64(view, &y_xor)
         .unwrap();
-        assert_eq!(reg_off.ensemble().trees()[0].num_leaves(), 1);
+        assert_eq!(reg_off.ensemble().flat_trees().unwrap()[0].num_leaves(), 1);
 
         let reg_on = CartRegressor::new(
             CartConfig::default()
@@ -1727,7 +1728,10 @@ fn parity_18_5_zero_gain_balanced_tiebreak_xor_and_constant_guards() {
         .unwrap()
         .fit_row_major_f64(view, &y_xor)
         .unwrap();
-        assert_eq!(reg_guarded.ensemble().trees()[0].num_leaves(), 1);
+        assert_eq!(
+            reg_guarded.ensemble().flat_trees().unwrap()[0].num_leaves(),
+            1
+        );
 
         let y_const_soft = vec![0.2_f64; 4];
         let clf_const = CartClassifier::new(
@@ -1744,7 +1748,7 @@ fn parity_18_5_zero_gain_balanced_tiebreak_xor_and_constant_guards() {
         .fit_row_major_f64(view, &y_const_soft)
         .unwrap();
         assert_eq!(
-            clf_const.ensemble().trees()[0].num_leaves(),
+            clf_const.ensemble().flat_trees().unwrap()[0].num_leaves(),
             1,
             "constant soft-binary node must not split under {strat:?}"
         );
@@ -1762,7 +1766,7 @@ fn parity_18_5_zero_gain_balanced_tiebreak_xor_and_constant_guards() {
         .fit_row_major_f64(view, &y_const_reg)
         .unwrap();
         assert_eq!(
-            reg_const.ensemble().trees()[0].num_leaves(),
+            reg_const.ensemble().flat_trees().unwrap()[0].num_leaves(),
             1,
             "constant regression node must not split under {strat:?}"
         );
@@ -2118,7 +2122,7 @@ fn audit_p0_1_f32_leaf_membership_zero_ulp_parity_and_pure_constant_leaf_impurit
     .unwrap()
     .fit_row_major_f64(v_step, &y_step)
     .unwrap();
-    let tree = &cart_step.ensemble().trees()[0];
+    let tree = &cart_step.ensemble().flat_trees().unwrap()[0];
     let imp = cart_step.tree_node_impurities(0).unwrap();
     assert_eq!(tree.num_leaves(), 2);
     for (nid, node) in tree.nodes().iter().enumerate() {
@@ -2521,8 +2525,8 @@ fn multiclass_hist_missing_independent_scalar_oracle_k2_k3_k7_k32() {
             let p4 = m4.predict_proba_row_major_f64(view).unwrap();
             assert_bits_eq(&p1, &p4, &format!("CART K={k} {criterion:?} 1T==4T"));
 
-            let root = &m1.ensemble().trees()[0].nodes()[0];
-            let root_stat = &m1.ensemble().trees()[0].stats().unwrap()[0];
+            let root = &m1.ensemble().flat_trees().unwrap()[0].nodes()[0];
+            let root_stat = &m1.ensemble().flat_trees().unwrap()[0].stats().unwrap()[0];
             assert!(!root.is_leaf(), "K={k} {criterion:?}: root must split");
             assert!(
                 (root_stat.split_gain - o_gain).abs() <= 1e-11 * o_gain.max(1.0),
@@ -2883,12 +2887,12 @@ fn multiclass_hist_missing_adversarial_weight_scales_1e_50_1e13_and_subnormals()
     }
 }
 
-/// Independent naive scalar oracle traversing `ensemble.trees()` directly from first principles
+/// Independent naive scalar oracle traversing `ensemble.flat_trees().unwrap()` directly from first principles
 /// with zero shared fast-path helpers (`AGENTS.md` §4).
 fn naive_scalar_eval_ensemble_row(ens: &TreeEnsemble, row: &[f64]) -> Vec<f64> {
     let k = ens.num_outputs();
     let mut out = ens.base_scores().to_vec();
-    for (t_idx, tree) in ens.trees().iter().enumerate() {
+    for (t_idx, tree) in ens.flat_trees().unwrap().iter().enumerate() {
         let nodes = tree.nodes();
         let bitsets = tree.cat_bitsets();
         let mut idx = 0usize;

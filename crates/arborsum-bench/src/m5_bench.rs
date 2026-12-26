@@ -1248,7 +1248,7 @@ fn run_suite1_categorical_parity(
         let (mut fisher_metrics, fisher_preds, fisher_model, fisher_det_ok) =
             run_arborsum_categorical_engine(
                 config,
-                objective,
+                objective.clone(),
                 n_estimators,
                 effective_threads,
                 effective_repeats,
@@ -1281,7 +1281,7 @@ fn run_suite1_categorical_parity(
         let (adv_rows, raw_vs_quant_ok, raw_vs_quant_diff) =
             verify_adversarial_raw_vs_quant_categorical_parity(
                 config,
-                objective,
+                objective.clone(),
                 n_estimators,
                 effective_threads,
                 &train_ds,
@@ -1303,7 +1303,7 @@ fn run_suite1_categorical_parity(
         let (mut num_metrics, num_preds, _num_model, _num_det_ok) =
             run_arborsum_categorical_engine(
                 config,
-                objective,
+                objective.clone(),
                 n_estimators,
                 effective_threads,
                 effective_repeats,
@@ -1375,7 +1375,12 @@ fn run_suite1_categorical_parity(
                     config,
                     perf_active,
                     |preds| {
-                        evaluate_cat_task_predictions(objective, &test_ds.targets, preds, pool_nt)
+                        evaluate_cat_task_predictions(
+                            objective.clone(),
+                            &test_ds.targets,
+                            preds,
+                            pool_nt,
+                        )
                     },
                 )?;
                 preds_by_engine.insert(M5Engine::Lightgbm, lgb_preds);
@@ -1422,7 +1427,12 @@ fn run_suite1_categorical_parity(
                     config,
                     perf_active,
                     |preds| {
-                        evaluate_cat_task_predictions(objective, &test_ds.targets, preds, pool_nt)
+                        evaluate_cat_task_predictions(
+                            objective.clone(),
+                            &test_ds.targets,
+                            preds,
+                            pool_nt,
+                        )
                     },
                 )?;
                 preds_by_engine.insert(M5Engine::Xgboost, xgb_preds);
@@ -1491,7 +1501,7 @@ fn run_arborsum_categorical_engine(
     pool_1t: &ThreadPool,
 ) -> Result<(M5EngineRunMetrics, Vec<f64>, GbdtModel, bool)> {
     let cfg = build_m5_boosting_config(
-        objective,
+        objective.clone(),
         n_estimators,
         config.learning_rate,
         config.num_leaves,
@@ -1584,7 +1594,7 @@ fn run_arborsum_categorical_engine(
     let train_total_ms = quantize_ms + boost_ms;
     let cat_splits = count_categorical_splits(model.ensemble());
     let validation = evaluate_cat_task_arborsum(
-        objective,
+        objective.clone(),
         &test_ds.targets,
         &last_raw_preds,
         &last_preds,
@@ -1643,7 +1653,7 @@ fn verify_adversarial_raw_vs_quant_categorical_parity(
     let adv_view = RowMajorView::try_new(&adv_feats, n_adv, n_cols)?;
     let check_trees = n_estimators.min(if config.is_smoke() { n_estimators } else { 15 });
     let cfg = build_m5_boosting_config(
-        objective,
+        objective.clone(),
         check_trees,
         config.learning_rate,
         config.num_leaves,
@@ -2224,7 +2234,7 @@ fn run_arborsum_objective_case(
 
     let zero_nan_ok = last_raw_preds.iter().all(|v| v.is_finite())
         && last_preds.iter().all(|v| v.is_finite())
-        && model.ensemble().trees().iter().all(|t| {
+        && model.ensemble().flat_trees().unwrap().iter().all(|t| {
             t.nodes().iter().all(|n| {
                 if n.is_leaf() {
                     n.threshold_or_value.is_finite()
@@ -2791,7 +2801,7 @@ fn run_suite3b_monotone_constraints(
     let mut reports = Vec::with_capacity(cases.len());
     for (obj_slug, metric_name, objective, note, worker_target) in cases {
         let unc_cfg = build_m5_boosting_config(
-            objective,
+            objective.clone(),
             n_estimators,
             config.learning_rate,
             config.num_leaves,
@@ -3127,7 +3137,7 @@ fn audit_whole_path_interaction_constraints(
     let mut total_paths = 0usize;
     let mut illegal_paths = 0usize;
 
-    for tree in ensemble.trees() {
+    for tree in ensemble.flat_trees().unwrap() {
         let nodes = tree.nodes();
         let mut stack: Vec<(usize, Vec<usize>)> = vec![(0, Vec::new())];
         while let Some((idx, mut path_feats)) = stack.pop() {
@@ -3267,7 +3277,7 @@ fn run_single_early_stopping_case(
     let va_view = RowMajorView::try_new(&val_ds.features, val_ds.n_rows, val_ds.n_cols)?;
 
     let es_cfg = build_early_stop_config(
-        objective,
+        objective.clone(),
         max_estimators,
         Some(patience),
         effective_threads,
@@ -3325,7 +3335,7 @@ fn run_single_early_stopping_case(
     // pure training time + naive post-hoc full-ensemble batch re-evaluation cost and verify
     // 0-ULP parity at every single executed iteration!
     let ref_cfg = build_early_stop_config(
-        objective,
+        objective.clone(),
         executed_iterations as u32,
         None,
         effective_threads,
@@ -3367,7 +3377,7 @@ fn run_single_early_stopping_case(
     for (iter_idx, incr_rec) in es_model.eval_metrics().iter().enumerate() {
         let base_t = iter_idx * ref_ens.num_outputs();
         for k in 0..ref_ens.num_outputs() {
-            prefix_ens.push_tree(ref_ens.trees()[base_t + k].clone())?;
+            prefix_ens.push_tree(ref_ens.flat_trees().unwrap()[base_t + k].clone())?;
         }
         let t_eval = Instant::now();
         prefix_ens.predict_row_major_f32_into(va_view, true, &mut batch_raw_buf, pool_nt)?;
@@ -4999,7 +5009,8 @@ fn verify_1t_vs_nt_model_determinism(
 
     let check_trees = (check_iters as usize) * model_nt.num_outputs();
     if model_nt.ensemble().base_scores() != alt_model.ensemble().base_scores()
-        || model_nt.ensemble().trees().get(..check_trees) != Some(alt_model.ensemble().trees())
+        || model_nt.ensemble().flat_trees().unwrap().get(..check_trees)
+            != Some(alt_model.ensemble().flat_trees().unwrap())
     {
         return Err(ArborError::InvalidData {
             context: "m5_bench::determinism",
@@ -5029,7 +5040,8 @@ fn verify_1t_vs_nt_model_determinism(
 
 fn count_categorical_splits(ensemble: &TreeEnsemble) -> usize {
     ensemble
-        .trees()
+        .flat_trees()
+        .unwrap()
         .iter()
         .map(|tree: &FlatTree| {
             tree.nodes()

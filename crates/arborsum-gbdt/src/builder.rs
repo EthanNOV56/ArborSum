@@ -1817,6 +1817,9 @@ fn compute_max_tree_leaves(config: &BoostingConfig, n_rows: usize) -> usize {
             let depth_cap = 1usize.checked_shl(max_depth).unwrap_or(usize::MAX);
             max_leaves.map_or(depth_cap, |l| (l as usize).min(depth_cap))
         }
+        TreeGrowthPolicy::Oblivious { depth } => 1usize
+            .checked_shl(depth.min(62) as u32)
+            .unwrap_or(usize::MAX),
     };
     policy_cap.min(sample_cap).max(1)
 }
@@ -2033,7 +2036,7 @@ impl GbdtWorkspace {
         pool: &ThreadPool,
     ) -> Result<Self> {
         config.validate()?;
-        let builtin = BuiltinObjective::from_spec(config.objective)?;
+        let builtin = BuiltinObjective::from_spec(config.objective.clone())?;
         Self::try_new_internal(
             config,
             builtin,
@@ -2054,7 +2057,7 @@ impl GbdtWorkspace {
         pool: &ThreadPool,
     ) -> Result<Self> {
         config.validate()?;
-        let fallback_builtin = BuiltinObjective::from_spec(config.objective)?;
+        let fallback_builtin = BuiltinObjective::from_spec(config.objective.clone())?;
         Self::try_new_internal(
             config,
             fallback_builtin,
@@ -2074,6 +2077,20 @@ impl GbdtWorkspace {
         pool: &ThreadPool,
     ) -> Result<Self> {
         validate_dataset_and_mappers(dataset, mappers)?;
+        if matches!(config.growth.policy, TreeGrowthPolicy::Oblivious { .. }) {
+            return Err(ArborError::InvalidConfig {
+                field: "growth.policy",
+                reason:
+                    "TreeGrowthPolicy::Oblivious training is not yet implemented in arborsum-gbdt"
+                        .to_string(),
+            });
+        }
+        if config.multi_output_strategy == arborsum_core::MultiOutputStrategy::VectorLeaf {
+            return Err(ArborError::InvalidConfig {
+                field: "multi_output_strategy",
+                reason: "MultiOutputStrategy::VectorLeaf training is not yet implemented in arborsum-gbdt".to_string(),
+            });
+        }
 
         let num_outputs = dispatch.num_outputs();
         if num_outputs == 0 {
@@ -3879,6 +3896,12 @@ impl GbdtWorkspace {
                 max_depth,
                 true,
             ),
+            TreeGrowthPolicy::Oblivious { .. } => {
+                return Err(ArborError::InvalidConfig {
+                    field: "growth.policy",
+                    reason: "TreeGrowthPolicy::Oblivious training is not yet implemented in arborsum-gbdt".to_string(),
+                });
+            }
         };
 
         // 4. Initialize root node (id = 0).
@@ -9527,7 +9550,7 @@ fn estimate_training_memory_core(
     row_major_elem_bytes: usize,
 ) -> Result<TrainingMemoryEstimate> {
     config.validate()?;
-    validate_supported_objective(config.objective)?;
+    validate_supported_objective(config.objective.clone())?;
     if n_rows == 0 {
         return Err(ArborError::InvalidData {
             context,
@@ -9769,7 +9792,7 @@ pub fn estimate_training_memory(
 ) -> Result<TrainingMemoryEstimate> {
     const CTX: &str = "estimate_training_memory";
     config.validate()?;
-    validate_supported_objective(config.objective)?;
+    validate_supported_objective(config.objective.clone())?;
     if n_rows == 0 {
         return Err(ArborError::InvalidData {
             context: CTX,
@@ -9831,7 +9854,7 @@ pub fn estimate_quantized_training_memory(
 ) -> Result<TrainingMemoryEstimate> {
     const CTX: &str = "estimate_quantized_training_memory";
     config.validate()?;
-    validate_supported_objective(config.objective)?;
+    validate_supported_objective(config.objective.clone())?;
     let n_rows = dataset.n_rows();
     let n_features = dataset.n_features();
     let layout = dataset.build_leaf_hist_layout()?;
@@ -9954,7 +9977,7 @@ mod tests {
             .unwrap()
             .fit_row_major_f32(view, &l2_targets)
             .unwrap();
-        assert_eq!(model_l2.ensemble().trees()[0].num_leaves(), 4);
+        assert_eq!(model_l2.ensemble().flat_trees().unwrap()[0].num_leaves(), 4);
         let preds_l2 = model_l2.predict_row_major_f32(view).unwrap();
         for (pred, &y) in preds_l2.iter().zip(&l2_targets) {
             assert!(
@@ -9992,7 +10015,10 @@ mod tests {
             .unwrap()
             .fit_row_major_f32(view, &bin_targets)
             .unwrap();
-        assert_eq!(model_bin.ensemble().trees()[0].num_leaves(), 4);
+        assert_eq!(
+            model_bin.ensemble().flat_trees().unwrap()[0].num_leaves(),
+            4
+        );
         for &(x0, x1, r) in &[
             (-2.0_f32, -2.0_f32, 0.1_f64),
             (-2.0_f32, 2.0_f32, 0.3_f64),
@@ -10127,7 +10153,7 @@ mod tests {
             .unwrap()
             .fit_row_major_f32(view, &ds.targets)
             .unwrap();
-        for tree in model_lw.ensemble().trees() {
+        for tree in model_lw.ensemble().flat_trees().unwrap() {
             assert!(tree.num_leaves() <= 15);
             assert!(tree.max_depth() <= 5);
             assert_eq!(tree.num_leaves(), 15);
@@ -10172,7 +10198,7 @@ mod tests {
             .unwrap()
             .fit_row_major_f32(asym_view, &asym_y)
             .unwrap();
-        let t0 = &asym_model.ensemble().trees()[0];
+        let t0 = &asym_model.ensemble().flat_trees().unwrap()[0];
         assert_eq!(t0.num_leaves(), 3);
         let root = t0.nodes()[0];
         let lc = t0.nodes()[root.left_child as usize];
@@ -10202,7 +10228,7 @@ mod tests {
             .unwrap()
             .fit_row_major_f32(view, &ds.targets)
             .unwrap();
-        for tree in model_dw.ensemble().trees() {
+        for tree in model_dw.ensemble().flat_trees().unwrap() {
             assert_eq!(tree.num_leaves(), 11);
             assert!(tree.max_depth() <= 4);
         }
@@ -10221,7 +10247,7 @@ mod tests {
             .unwrap()
             .fit_row_major_f32(ramp_view, &ramp_y)
             .unwrap();
-        let ramp_tree = &model_ramp.ensemble().trees()[0];
+        let ramp_tree = &model_ramp.ensemble().flat_trees().unwrap()[0];
         assert_eq!(ramp_tree.num_leaves(), 11);
         assert_eq!(ramp_tree.max_depth(), 4);
         let nodes = ramp_tree.nodes();
@@ -10435,7 +10461,7 @@ mod tests {
             .unwrap()
             .fit_row_major_f32(nan_view, &y_l2)
             .unwrap();
-        for t in m_nan.ensemble().trees() {
+        for t in m_nan.ensemble().flat_trees().unwrap() {
             assert_eq!(t.num_leaves(), 1);
             assert_eq!(t.max_depth(), 0);
         }
@@ -10454,7 +10480,7 @@ mod tests {
             .unwrap()
             .fit_row_major_f32(const_view, &y_bin)
             .unwrap();
-        for t in m_const.ensemble().trees() {
+        for t in m_const.ensemble().flat_trees().unwrap() {
             assert_eq!(t.num_leaves(), 1);
         }
         for p in m_const.predict_row_major_f32(const_view).unwrap() {
@@ -10469,7 +10495,7 @@ mod tests {
             .unwrap()
             .fit_row_major_f32(vary_view, &const_y)
             .unwrap();
-        for t in m_cy.ensemble().trees() {
+        for t in m_cy.ensemble().flat_trees().unwrap() {
             assert_eq!(t.num_leaves(), 1);
         }
         for p in m_cy.predict_row_major_f32(vary_view).unwrap() {
@@ -10486,7 +10512,7 @@ mod tests {
             .unwrap()
             .fit_row_major_f32(small_view, &small_y)
             .unwrap();
-        for t in m_small.ensemble().trees() {
+        for t in m_small.ensemble().flat_trees().unwrap() {
             assert_eq!(t.num_leaves(), 1);
         }
         for p in m_small.predict_row_major_f32(small_view).unwrap() {
@@ -11446,7 +11472,7 @@ mod tests {
             );
 
             // Exact structural consistency across every internal split (no root/child/partition desync).
-            for tree in model_lossy_4t.ensemble().trees() {
+            for tree in model_lossy_4t.ensemble().flat_trees().unwrap() {
                 let stats = tree.stats().unwrap();
                 let nodes = tree.nodes();
                 let mut leaf_samples = 0u64;
@@ -12550,7 +12576,7 @@ mod tests {
             ] {
                 let make_cfg = |threads: usize| {
                     let mut c = BoostingConfig::default()
-                        .with_objective(obj)
+                        .with_objective(obj.clone())
                         .with_n_estimators(4)
                         .with_learning_rate(0.15)
                         .with_leaf_wise(15, Some(5))

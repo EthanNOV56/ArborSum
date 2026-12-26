@@ -322,7 +322,24 @@ impl GbdtBooster {
     /// [`ArborError::InvalidConfig`].
     pub fn new(config: BoostingConfig) -> Result<Self> {
         config.validate()?;
-        validate_supported_objective(config.objective)?;
+        validate_supported_objective(config.objective.clone())?;
+        if matches!(
+            config.growth.policy,
+            arborsum_core::TreeGrowthPolicy::Oblivious { .. }
+        ) {
+            return Err(ArborError::InvalidConfig {
+                field: "growth.policy",
+                reason:
+                    "TreeGrowthPolicy::Oblivious training is not yet implemented in arborsum-gbdt"
+                        .to_string(),
+            });
+        }
+        if config.multi_output_strategy == arborsum_core::MultiOutputStrategy::VectorLeaf {
+            return Err(ArborError::InvalidConfig {
+                field: "multi_output_strategy",
+                reason: "MultiOutputStrategy::VectorLeaf training is not yet implemented in arborsum-gbdt".to_string(),
+            });
+        }
         Ok(Self { config })
     }
 
@@ -903,7 +920,7 @@ impl GbdtBooster {
         match custom_objective {
             Some(obj) => Ok(ObjectiveDispatch::Custom(obj)),
             None => Ok(ObjectiveDispatch::Builtin(BuiltinObjective::from_spec(
-                self.config.objective,
+                self.config.objective.clone(),
             )?)),
         }
     }
@@ -1664,15 +1681,31 @@ fn recompute_feature_importance(ensemble: &TreeEnsemble) -> (Vec<u64>, Vec<f64>)
     let n_features = ensemble.n_features();
     let mut split_counts = vec![0_u64; n_features];
     let mut gain_sums = vec![0.0_f64; n_features];
-    for tree in ensemble.trees() {
-        let nodes = tree.nodes();
-        let stats = tree.stats();
-        for (idx, node) in nodes.iter().enumerate() {
-            if !node.is_leaf() {
-                let feat = node.feature as usize;
-                split_counts[feat] += 1;
-                if let Some(st) = stats {
-                    gain_sums[feat] += st[idx].split_gain;
+    match ensemble.tree_storage() {
+        arborsum_core::EnsembleTrees::Flat(trees) => {
+            for tree in trees {
+                let nodes = tree.nodes();
+                let stats = tree.stats();
+                for (idx, node) in nodes.iter().enumerate() {
+                    if !node.is_leaf() {
+                        let feat = node.feature as usize;
+                        split_counts[feat] += 1;
+                        if let Some(st) = stats {
+                            gain_sums[feat] += st[idx].split_gain;
+                        }
+                    }
+                }
+            }
+        }
+        arborsum_core::EnsembleTrees::Oblivious(trees) => {
+            for tree in trees {
+                let gains = tree.level_split_gains();
+                for (lvl, split) in tree.splits().iter().enumerate() {
+                    let feat = split.feature as usize;
+                    split_counts[feat] += 1;
+                    if let Some(gs) = gains {
+                        gain_sums[feat] += gs[lvl];
+                    }
                 }
             }
         }
@@ -2032,7 +2065,7 @@ mod tests {
         ];
         for obj in valid_objectives {
             let cfg = BoostingConfig {
-                objective: obj,
+                objective: obj.clone(),
                 ..BoostingConfig::default()
             };
             assert!(
@@ -2055,7 +2088,7 @@ mod tests {
             ObjectiveSpec::LambdaRank { ndcg_truncation: 0 },
         ] {
             let cfg = BoostingConfig {
-                objective: bad_obj,
+                objective: bad_obj.clone(),
                 ..BoostingConfig::default()
             };
             assert!(
@@ -2238,7 +2271,8 @@ mod tests {
         let total_splits: u64 = model.feature_importance_split().iter().sum();
         let expected_internal_nodes: u64 = model
             .ensemble()
-            .trees()
+            .flat_trees()
+            .unwrap()
             .iter()
             .map(|t| (t.num_leaves() - 1) as u64)
             .sum();
@@ -2747,7 +2781,7 @@ mod tests {
                 < pois_model.training_metrics().first().unwrap().loss
         );
         // Every leaf value must obey |leaf_val| <= learning_rate * effective_max_delta_step.
-        for tree in pois_model.ensemble().trees() {
+        for tree in pois_model.ensemble().flat_trees().unwrap() {
             for node in tree.nodes() {
                 if node.is_leaf() {
                     assert!(
@@ -3051,7 +3085,7 @@ mod tests {
                     .all(|v| v.is_finite())
             );
             assert!(model.training_metrics().iter().all(|m| m.loss.is_finite()));
-            for tree in model.ensemble().trees() {
+            for tree in model.ensemble().flat_trees().unwrap() {
                 for node in tree.nodes() {
                     if node.is_leaf() {
                         assert!(node.leaf_value().is_finite());
@@ -3126,7 +3160,8 @@ mod tests {
         assert!(
             cat_model
                 .ensemble()
-                .trees()
+                .flat_trees()
+                .unwrap()
                 .iter()
                 .any(arborsum_core::FlatTree::has_categorical_splits),
             "expected Fisher categorical splits on CategoricalRich"
@@ -3399,7 +3434,7 @@ mod tests {
             label: &str,
         ) {
             let mut total_paths = 0usize;
-            for (t_idx, tree) in ensemble.trees().iter().enumerate() {
+            for (t_idx, tree) in ensemble.flat_trees().unwrap().iter().enumerate() {
                 let nodes = tree.nodes();
                 let mut stack: Vec<(usize, Vec<usize>)> = vec![(0, Vec::new())];
                 while let Some((idx, mut path_feats)) = stack.pop() {

@@ -211,7 +211,8 @@ fn brute_force_path_dependent_ensemble(
     let k_out = ens.num_outputs();
     let n_masks = 1usize << p;
     let ratios: Vec<(Vec<f64>, Vec<f64>)> = ens
-        .trees()
+        .flat_trees()
+        .unwrap()
         .iter()
         .map(|t| oracle_tree_conserved_ratios(t, cover_source))
         .collect();
@@ -221,7 +222,7 @@ fn brute_force_path_dependent_ensemble(
         for (k, vk) in v.iter_mut().enumerate() {
             vk[s_mask] = ens.base_scores()[k];
         }
-        for (t_idx, tree) in ens.trees().iter().enumerate() {
+        for (t_idx, tree) in ens.flat_trees().unwrap().iter().enumerate() {
             let (rl, rr) = &ratios[t_idx];
             v[t_idx % k_out][s_mask] += oracle_eval_tree_coalition(tree, rl, rr, x, s_mask, 0);
         }
@@ -259,7 +260,8 @@ fn brute_force_interactions_ensemble(
     let k_out = ens.num_outputs();
     let n_masks = 1usize << p;
     let ratios: Vec<(Vec<f64>, Vec<f64>)> = ens
-        .trees()
+        .flat_trees()
+        .unwrap()
         .iter()
         .map(|t| oracle_tree_conserved_ratios(t, cover_source))
         .collect();
@@ -269,7 +271,7 @@ fn brute_force_interactions_ensemble(
         for (k, vk) in v.iter_mut().enumerate() {
             vk[s_mask] = ens.base_scores()[k];
         }
-        for (t_idx, tree) in ens.trees().iter().enumerate() {
+        for (t_idx, tree) in ens.flat_trees().unwrap().iter().enumerate() {
             let (rl, rr) = &ratios[t_idx];
             v[t_idx % k_out][s_mask] += oracle_eval_tree_coalition(tree, rl, rr, x, s_mask, 0);
         }
@@ -1999,7 +2001,13 @@ end of trees
     let xgb_json = native_ens.to_xgboost_json().expect("to_xgboost_json");
     let xgb_ens = TreeEnsemble::from_xgboost_json(&xgb_json).expect("from_xgboost_json");
     assert!(xgb_ens.has_extended_routing());
-    assert!(xgb_ens.trees().iter().all(|t| t.stats().is_none()));
+    assert!(
+        xgb_ens
+            .flat_trees()
+            .unwrap()
+            .iter()
+            .all(|t| t.stats().is_none())
+    );
     assert!(TreeShapExplainer::from_ensemble(&xgb_ens).is_err());
 
     // Build background covering numerical + categorical codes (0..4) + OOB (99) + NaN.
@@ -2056,7 +2064,7 @@ end of trees
     .expect("xgb int");
 
     // Extract an exact split threshold from xgb_ens to test `<` vs `<=` boundary precision!
-    let boundary_thresh = xgb_ens.trees()[0]
+    let boundary_thresh = xgb_ens.flat_trees().unwrap()[0]
         .nodes()
         .iter()
         .find(|n| !n.is_leaf() && !n.is_categorical())

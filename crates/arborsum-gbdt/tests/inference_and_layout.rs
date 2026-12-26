@@ -52,7 +52,8 @@ fn both_growth_policies_support_depth_zero_and_roundtrip() -> Result<()> {
         assert!(
             model
                 .ensemble()
-                .trees()
+                .flat_trees()
+                .unwrap()
                 .iter()
                 .all(|t| t.num_leaves() == 1 && t.max_depth() == 0)
         );

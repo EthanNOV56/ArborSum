@@ -238,48 +238,54 @@ fn require_checked_mul(
 
 fn write_boosting_config_binary(w: &mut BinaryWriter, cfg: &BoostingConfig) {
     // 1. ObjectiveSpec
-    match cfg.objective {
+    match &cfg.objective {
         ObjectiveSpec::L2 => w.write_u8(0),
         ObjectiveSpec::L1 => w.write_u8(1),
         ObjectiveSpec::Huber { delta } => {
             w.write_u8(2);
-            w.write_f64(delta);
+            w.write_f64(*delta);
         }
         ObjectiveSpec::Quantile { alpha } => {
             w.write_u8(3);
-            w.write_f64(alpha);
+            w.write_f64(*alpha);
         }
         ObjectiveSpec::Poisson { max_delta_step } => {
             w.write_u8(4);
-            w.write_f64(max_delta_step);
+            w.write_f64(*max_delta_step);
         }
         ObjectiveSpec::Tweedie { variance_power } => {
             w.write_u8(5);
-            w.write_f64(variance_power);
+            w.write_f64(*variance_power);
         }
         ObjectiveSpec::BinaryLogLoss => w.write_u8(6),
         ObjectiveSpec::MulticlassSoftmax { num_classes } => {
             w.write_u8(7);
-            w.write_u32(num_classes);
+            w.write_u32(*num_classes);
         }
         ObjectiveSpec::LambdaRank { ndcg_truncation } => {
             w.write_u8(8);
-            w.write_u32(ndcg_truncation);
+            w.write_u32(*ndcg_truncation);
         }
         ObjectiveSpec::Mape => w.write_u8(9),
         ObjectiveSpec::MulticlassOva { num_classes } => {
             w.write_u8(10);
-            w.write_u32(num_classes);
+            w.write_u32(*num_classes);
         }
         ObjectiveSpec::XeNdcg { ndcg_truncation } => {
             w.write_u8(11);
-            match ndcg_truncation {
+            match *ndcg_truncation {
                 None => w.write_u8(0),
                 Some(k) => {
                     w.write_u8(1);
                     w.write_u32(k);
                 }
             }
+        }
+        ObjectiveSpec::Gamma
+        | ObjectiveSpec::MultiRMSE { .. }
+        | ObjectiveSpec::MultiQuantile { .. }
+        | ObjectiveSpec::NormalNLL => {
+            unreachable!("v2 GBDT binary encoder does not support v0.3 objectives")
         }
     }
 
@@ -327,6 +333,9 @@ fn write_boosting_config_binary(w: &mut BinaryWriter, cfg: &BoostingConfig) {
                     w.write_u32(l);
                 }
             }
+        }
+        TreeGrowthPolicy::Oblivious { .. } => {
+            unreachable!("v2 GBDT binary encoder does not support Oblivious policy")
         }
     }
     w.write_u32(cfg.growth.min_child_samples);
@@ -711,6 +720,7 @@ fn read_boosting_config_binary(
         early_stopping_rounds,
         boosting,
         grad_hess_precision,
+        multi_output_strategy: arborsum_core::MultiOutputStrategy::SeparateTrees,
     };
     cfg.validate()?;
     Ok(cfg)
@@ -1060,27 +1070,27 @@ fn req_opt_f64(obj: &JsonValue, key: &str) -> Result<Option<f64>> {
 
 fn write_boosting_config_json(out: &mut String, cfg: &BoostingConfig) -> Result<()> {
     out.push_str("{\"objective\":");
-    match cfg.objective {
+    match &cfg.objective {
         ObjectiveSpec::L2 => out.push_str("{\"kind\":\"l2\"}"),
         ObjectiveSpec::L1 => out.push_str("{\"kind\":\"l1\"}"),
         ObjectiveSpec::Huber { delta } => {
             out.push_str("{\"kind\":\"huber\",\"delta\":");
-            write_json_f64(out, delta, JSON_CTX_ENCODE)?;
+            write_json_f64(out, *delta, JSON_CTX_ENCODE)?;
             out.push('}');
         }
         ObjectiveSpec::Quantile { alpha } => {
             out.push_str("{\"kind\":\"quantile\",\"alpha\":");
-            write_json_f64(out, alpha, JSON_CTX_ENCODE)?;
+            write_json_f64(out, *alpha, JSON_CTX_ENCODE)?;
             out.push('}');
         }
         ObjectiveSpec::Poisson { max_delta_step } => {
             out.push_str("{\"kind\":\"poisson\",\"max_delta_step\":");
-            write_json_f64(out, max_delta_step, JSON_CTX_ENCODE)?;
+            write_json_f64(out, *max_delta_step, JSON_CTX_ENCODE)?;
             out.push('}');
         }
         ObjectiveSpec::Tweedie { variance_power } => {
             out.push_str("{\"kind\":\"tweedie\",\"variance_power\":");
-            write_json_f64(out, variance_power, JSON_CTX_ENCODE)?;
+            write_json_f64(out, *variance_power, JSON_CTX_ENCODE)?;
             out.push('}');
         }
         ObjectiveSpec::BinaryLogLoss => out.push_str("{\"kind\":\"binary_logloss\"}"),
@@ -1105,12 +1115,24 @@ fn write_boosting_config_json(out: &mut String, cfg: &BoostingConfig) -> Result<
         }
         ObjectiveSpec::XeNdcg { ndcg_truncation } => {
             out.push_str("{\"kind\":\"xendcg\",\"ndcg_truncation\":");
-            match ndcg_truncation {
+            match *ndcg_truncation {
                 None => out.push_str("null}"),
                 Some(k) => {
                     let _ = write!(out, "{k}}}");
                 }
             }
+        }
+        ObjectiveSpec::Gamma
+        | ObjectiveSpec::MultiRMSE { .. }
+        | ObjectiveSpec::MultiQuantile { .. }
+        | ObjectiveSpec::NormalNLL => {
+            return Err(ArborError::InvalidData {
+                context: JSON_CTX_ENCODE,
+                reason: format!(
+                    "v2 GBDT JSON encoder does not yet support objective {:?}",
+                    cfg.objective
+                ),
+            });
         }
     }
 
@@ -1176,6 +1198,12 @@ fn write_boosting_config_json(out: &mut String, cfg: &BoostingConfig) -> Result<
                     let _ = write!(out, "{l}}}");
                 }
             }
+        }
+        TreeGrowthPolicy::Oblivious { .. } => {
+            return Err(ArborError::InvalidData {
+                context: JSON_CTX_ENCODE,
+                reason: "v2 GBDT JSON encoder does not yet support Oblivious policy".to_string(),
+            });
         }
     }
     let _ = write!(
@@ -1628,6 +1656,7 @@ fn parse_boosting_config_json(val: &JsonValue) -> Result<BoostingConfig> {
         early_stopping_rounds,
         boosting,
         grad_hess_precision,
+        multi_output_strategy: arborsum_core::MultiOutputStrategy::SeparateTrees,
     };
     cfg.validate()?;
     Ok(cfg)
@@ -2188,9 +2217,10 @@ mod tests {
         }
         for (t_idx, (ta, tb)) in orig
             .ensemble()
-            .trees()
+            .flat_trees()
+            .unwrap()
             .iter()
-            .zip(dec.ensemble().trees())
+            .zip(dec.ensemble().flat_trees().unwrap())
             .enumerate()
         {
             for (n_idx, (na, nb)) in ta.nodes().iter().zip(tb.nodes()).enumerate() {
@@ -2376,12 +2406,12 @@ mod tests {
 
         for (idx, case) in all_objectives.iter().enumerate() {
             let label = case.label;
-            let objective = case.objective;
+            let objective = case.objective.clone();
             let ty = case.ty;
             let vy = case.vy;
             let is_rank = case.is_rank;
             let mut cfg = BoostingConfig {
-                objective,
+                objective: objective.clone(),
                 n_estimators: 8,
                 learning_rate: 0.15,
                 colsample_bytree: 0.9,
@@ -2733,9 +2763,10 @@ mod tests {
                 let row = &features[(train_rows + r) * n_cols..(train_rows + r + 1) * n_cols];
                 for (t_idx, (t_nat, t_xgb)) in model
                     .ensemble()
-                    .trees()
+                    .flat_trees()
+                    .unwrap()
                     .iter()
-                    .zip(xgb_ens.trees())
+                    .zip(xgb_ens.flat_trees().unwrap())
                     .enumerate()
                 {
                     let leaf_nat = t_nat.predict_row_f32(row).unwrap();

@@ -715,7 +715,7 @@ fn oracle_grad_hess_f64_precision_and_scale_equivariance() {
             .expect("fit unit");
         let p_unit = m_unit.predict_row_major_f64(view).expect("p unit");
         assert!(
-            m_unit.ensemble().trees()[0].num_leaves() > 1,
+            m_unit.ensemble().flat_trees().unwrap()[0].num_leaves() > 1,
             "{name} unit tree must split"
         );
 
@@ -735,8 +735,8 @@ fn oracle_grad_hess_f64_precision_and_scale_equivariance() {
 
             // Check non-collapse and scale equivariance pred(s * y) == s * pred(y)
             assert_eq!(
-                m_s1.ensemble().trees()[0].num_leaves(),
-                m_unit.ensemble().trees()[0].num_leaves(),
+                m_s1.ensemble().flat_trees().unwrap()[0].num_leaves(),
+                m_unit.ensemble().flat_trees().unwrap()[0].num_leaves(),
                 "{name} scale={s:e} tree 0 leaf count collapsed/changed!"
             );
             for (r, (&ps, &pu)) in p_s1.iter().zip(&p_unit).enumerate() {
@@ -1183,7 +1183,8 @@ fn oracle_composite_leaf_renewal_monotone_and_path_smooth() {
         // Ensure trees actually split (not degenerate single-leaf bypass!)
         let total_leaves: usize = m1
             .ensemble()
-            .trees()
+            .flat_trees()
+            .unwrap()
             .iter()
             .map(|t| t.num_leaves() as usize)
             .sum();

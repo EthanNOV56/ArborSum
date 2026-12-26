@@ -317,6 +317,28 @@ pub struct TreeShapExplainer {
     dynamic_rule: Option<DynamicGlRule>,
 }
 
+/// Rejects oblivious or vector-leaf ensembles until C1d lands full multi-output/oblivious TreeSHAP.
+fn require_flat_scalar_trees<'a>(
+    ensemble: &'a TreeEnsemble,
+    context: &'static str,
+) -> Result<&'a [arborsum_core::FlatTree]> {
+    if ensemble.leaf_vector_dim() != 1 {
+        return Err(ArborError::InvalidData {
+            context,
+            reason: format!(
+                "vector-leaf ensemble (leaf_vector_dim={}) is not yet supported in {context}",
+                ensemble.leaf_vector_dim()
+            ),
+        });
+    }
+    ensemble
+        .flat_trees()
+        .ok_or_else(|| ArborError::InvalidData {
+            context,
+            reason: format!("oblivious tree ensemble is not yet supported in {context}"),
+        })
+}
+
 impl TreeShapExplainer {
     /// Compiles a [`TreeShapExplainer`] from any [`TreeEnsemble`] carrying `TreeNodeStat` metadata.
     ///
@@ -325,8 +347,9 @@ impl TreeShapExplainer {
     /// or [`InterventionalTreeShapExplainer::new`].
     pub fn new(ensemble: &TreeEnsemble, config: TreeShapConfig) -> Result<Self> {
         config.validate()?;
-        let mut trees = Vec::with_capacity(ensemble.num_trees());
-        for (t_idx, tree) in ensemble.trees().iter().enumerate() {
+        let raw_trees = require_flat_scalar_trees(ensemble, "TreeShapExplainer::new")?;
+        let mut trees = Vec::with_capacity(raw_trees.len());
+        for (t_idx, tree) in raw_trees.iter().enumerate() {
             trees.push(compile_tree_from_stats(tree, t_idx, config.cover_source)?);
         }
         Ok(Self::from_compiled_trees(ensemble, trees, config))
@@ -359,8 +382,8 @@ impl TreeShapExplainer {
         }
         validate_block_no_inf(background, pool, CTX)?;
 
-        let n_trees = ensemble.num_trees();
-        let raw_trees = ensemble.trees();
+        let raw_trees = require_flat_scalar_trees(ensemble, CTX)?;
+        let n_trees = raw_trees.len();
         let mut compiled = Vec::with_capacity(n_trees);
 
         match background {
@@ -1454,7 +1477,7 @@ impl InterventionalTreeShapExplainer {
         // Compute exact expected raw predictions `phi_{0, k} = base_scores[k] + (1/M) sum_m sum_t f_t(z^m)`
         // in strict ascending `(t, m)` order for `0`-ULP determinism across thread counts.
         let num_outputs = ensemble.num_outputs();
-        let raw_trees = ensemble.trees();
+        let raw_trees = require_flat_scalar_trees(ensemble, CTX)?;
         let mut expected_values = ensemble.base_scores().to_vec();
         let inv_m = 1.0 / (n_bg as f64);
 

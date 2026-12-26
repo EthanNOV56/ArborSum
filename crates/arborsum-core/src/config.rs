@@ -1,6 +1,7 @@
 //! Strict, non-clamping validated configuration primitives.
 
 use crate::error::{ArborError, Result};
+use crate::tree::MAX_OBLIVIOUS_DEPTH;
 
 /// Maximum supported leaf count for leaf-wise tree growth.
 pub const MAX_LEAF_WISE_LEAVES: u32 = 131_072;
@@ -314,6 +315,11 @@ pub enum TreeGrowthPolicy {
         /// Optional cap on total leaves (`>= 2` when specified).
         max_leaves: Option<u32>,
     },
+    /// Symmetric (oblivious) level-shared split expansion producing `2^depth` leaves.
+    Oblivious {
+        /// Symmetric tree depth (`1..=MAX_OBLIVIOUS_DEPTH`).
+        depth: usize,
+    },
 }
 
 impl Default for TreeGrowthPolicy {
@@ -369,8 +375,27 @@ impl TreeGrowthPolicy {
                 }
                 Ok(())
             }
+            Self::Oblivious { depth } => {
+                if !(1..=MAX_OBLIVIOUS_DEPTH).contains(&depth) {
+                    return Err(invalid_config(
+                        "depth",
+                        format!("must be in 1..={MAX_OBLIVIOUS_DEPTH}, got {depth}"),
+                    ));
+                }
+                Ok(())
+            }
         }
     }
+}
+
+/// Multi-output tree layout strategy for objectives with `num_outputs >= 2`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MultiOutputStrategy {
+    /// Build `num_outputs` independent scalar trees per boosting iteration (default).
+    #[default]
+    SeparateTrees,
+    /// Build a single vector-leaf tree per boosting iteration emitting all `num_outputs` values.
+    VectorLeaf,
 }
 
 /// Tree growth and split eligibility constraints.
@@ -435,6 +460,14 @@ impl TreeGrowthConfig {
             max_depth,
             max_leaves: max_leaves.into(),
         };
+        self
+    }
+
+    /// Selects symmetric (oblivious) tree growth with `depth` in `1..=MAX_OBLIVIOUS_DEPTH`.
+    #[inline]
+    #[must_use]
+    pub const fn with_oblivious(mut self, depth: usize) -> Self {
+        self.policy = TreeGrowthPolicy::Oblivious { depth };
         self
     }
 
@@ -832,7 +865,7 @@ impl BoostingType {
 }
 
 /// Built-in loss objective specification.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum ObjectiveSpec {
     /// Mean squared error (L2 regression).
     #[default]
@@ -861,6 +894,20 @@ pub enum ObjectiveSpec {
         /// Variance power strictly between `1.0` and `2.0`.
         variance_power: f64,
     },
+    /// Gamma deviance regression with log link (`y_i > 0.0`).
+    Gamma,
+    /// Multi-target squared-error regression (`num_targets >= 2`).
+    MultiRMSE {
+        /// Number of continuous target outputs (`>= 2`).
+        num_targets: usize,
+    },
+    /// Joint multi-quantile (pinball) regression with strictly ascending `alphas` in `(0.0, 1.0)`.
+    MultiQuantile {
+        /// Strictly ascending target quantiles in `(0.0, 1.0)`.
+        alphas: Vec<f64>,
+    },
+    /// Heteroscedastic Gaussian negative log-likelihood predicting `[mu, log_sigma]`.
+    NormalNLL,
     /// Binary logistic cross-entropy loss.
     BinaryLogLoss,
     /// Multiclass softmax cross-entropy loss (`num_classes >= 3`).
@@ -888,11 +935,16 @@ pub enum ObjectiveSpec {
 impl ObjectiveSpec {
     /// Validates objective-specific hyperparameters.
     pub fn validate(&self) -> Result<()> {
-        match *self {
-            Self::L2 | Self::L1 | Self::Mape | Self::BinaryLogLoss => Ok(()),
-            Self::Huber { delta } => validate_positive_finite("delta", delta),
+        match self {
+            Self::L2
+            | Self::L1
+            | Self::Mape
+            | Self::Gamma
+            | Self::NormalNLL
+            | Self::BinaryLogLoss => Ok(()),
+            Self::Huber { delta } => validate_positive_finite("delta", *delta),
             Self::Quantile { alpha } => {
-                if !alpha.is_finite() || alpha <= 0.0 || alpha >= 1.0 {
+                if !alpha.is_finite() || *alpha <= 0.0 || *alpha >= 1.0 {
                     return Err(invalid_config(
                         "alpha",
                         format!("must be finite and in (0.0, 1.0), got {alpha}"),
@@ -901,10 +953,10 @@ impl ObjectiveSpec {
                 Ok(())
             }
             Self::Poisson { max_delta_step } => {
-                validate_positive_finite("max_delta_step", max_delta_step)
+                validate_positive_finite("max_delta_step", *max_delta_step)
             }
             Self::Tweedie { variance_power } => {
-                if !variance_power.is_finite() || variance_power <= 1.0 || variance_power >= 2.0 {
+                if !variance_power.is_finite() || *variance_power <= 1.0 || *variance_power >= 2.0 {
                     return Err(invalid_config(
                         "variance_power",
                         format!("must be finite and in (1.0, 2.0), got {variance_power}"),
@@ -912,8 +964,46 @@ impl ObjectiveSpec {
                 }
                 Ok(())
             }
+            Self::MultiRMSE { num_targets } => {
+                if *num_targets < 2 {
+                    return Err(invalid_config(
+                        "num_targets",
+                        format!(
+                            "must be >= 2 for MultiRMSE (use L2 for 1 target), got {num_targets}"
+                        ),
+                    ));
+                }
+                Ok(())
+            }
+            Self::MultiQuantile { alphas } => {
+                if alphas.is_empty() {
+                    return Err(invalid_config(
+                        "alphas",
+                        "must contain at least 1 quantile in (0.0, 1.0)",
+                    ));
+                }
+                for (idx, &alpha) in alphas.iter().enumerate() {
+                    if !alpha.is_finite() || alpha <= 0.0 || alpha >= 1.0 {
+                        return Err(invalid_config(
+                            "alphas",
+                            format!("alphas[{idx}] must be finite and in (0.0, 1.0), got {alpha}"),
+                        ));
+                    }
+                    if idx > 0 && alphas[idx - 1] >= alpha {
+                        return Err(invalid_config(
+                            "alphas",
+                            format!(
+                                "alphas must be strictly ascending: alphas[{}] ({}) >= alphas[{idx}] ({alpha})",
+                                idx - 1,
+                                alphas[idx - 1]
+                            ),
+                        ));
+                    }
+                }
+                Ok(())
+            }
             Self::MulticlassSoftmax { num_classes } => {
-                if num_classes < 3 {
+                if *num_classes < 3 {
                     return Err(invalid_config(
                         "num_classes",
                         format!(
@@ -924,7 +1014,7 @@ impl ObjectiveSpec {
                 Ok(())
             }
             Self::MulticlassOva { num_classes } => {
-                if num_classes < 3 {
+                if *num_classes < 3 {
                     return Err(invalid_config(
                         "num_classes",
                         format!(
@@ -935,7 +1025,7 @@ impl ObjectiveSpec {
                 Ok(())
             }
             Self::LambdaRank { ndcg_truncation } => {
-                if ndcg_truncation == 0 {
+                if *ndcg_truncation == 0 {
                     return Err(invalid_config("ndcg_truncation", "must be >= 1, got 0"));
                 }
                 Ok(())
@@ -1015,6 +1105,8 @@ pub struct BoostingConfig {
     pub boosting: BoostingType,
     /// Sample-level gradient storage precision (`F32` default or high-precision `F64`).
     pub grad_hess_precision: GradHessPrecision,
+    /// Multi-output tree layout strategy (`SeparateTrees` default or `VectorLeaf`).
+    pub multi_output_strategy: MultiOutputStrategy,
 }
 
 impl Default for BoostingConfig {
@@ -1037,6 +1129,7 @@ impl Default for BoostingConfig {
             early_stopping_rounds: None,
             boosting: BoostingType::default(),
             grad_hess_precision: GradHessPrecision::default(),
+            multi_output_strategy: MultiOutputStrategy::default(),
         }
     }
 }
@@ -1089,6 +1182,34 @@ impl BoostingConfig {
     #[must_use]
     pub fn tweedie(variance_power: f64) -> Self {
         Self::default().with_objective(ObjectiveSpec::Tweedie { variance_power })
+    }
+
+    /// Creates a Gamma deviance regression configuration with log link (`y_i > 0.0`).
+    #[inline]
+    #[must_use]
+    pub fn gamma() -> Self {
+        Self::default().with_objective(ObjectiveSpec::Gamma)
+    }
+
+    /// Creates a multi-target squared-error regression configuration (`num_targets >= 2`).
+    #[inline]
+    #[must_use]
+    pub fn multi_rmse(num_targets: usize) -> Self {
+        Self::default().with_objective(ObjectiveSpec::MultiRMSE { num_targets })
+    }
+
+    /// Creates a joint multi-quantile regression configuration with strictly ascending `alphas`.
+    #[inline]
+    #[must_use]
+    pub fn multi_quantile(alphas: Vec<f64>) -> Self {
+        Self::default().with_objective(ObjectiveSpec::MultiQuantile { alphas })
+    }
+
+    /// Creates a heteroscedastic Gaussian NLL configuration predicting `[mu, log_sigma]`.
+    #[inline]
+    #[must_use]
+    pub fn normal_nll() -> Self {
+        Self::default().with_objective(ObjectiveSpec::NormalNLL)
     }
 
     /// Creates a binary logistic cross-entropy classification configuration.
@@ -1198,6 +1319,14 @@ impl BoostingConfig {
     #[must_use]
     pub fn with_depth_wise(mut self, max_depth: u32, max_leaves: impl Into<Option<u32>>) -> Self {
         self.growth = self.growth.with_depth_wise(max_depth, max_leaves);
+        self
+    }
+
+    /// Configures symmetric (oblivious) tree growth with `depth` in `1..=MAX_OBLIVIOUS_DEPTH`.
+    #[inline]
+    #[must_use]
+    pub fn with_oblivious(mut self, depth: usize) -> Self {
+        self.growth = self.growth.with_oblivious(depth);
         self
     }
 
@@ -1409,6 +1538,14 @@ impl BoostingConfig {
     #[must_use]
     pub fn with_grad_hess_precision(mut self, precision: GradHessPrecision) -> Self {
         self.grad_hess_precision = precision;
+        self
+    }
+
+    /// Sets the multi-output tree layout strategy (`SeparateTrees` default or `VectorLeaf`).
+    #[inline]
+    #[must_use]
+    pub fn with_multi_output_strategy(mut self, strategy: MultiOutputStrategy) -> Self {
+        self.multi_output_strategy = strategy;
         self
     }
 
@@ -2514,5 +2651,87 @@ mod tests {
                 .validate(),
             "goss",
         );
+    }
+
+    #[test]
+    fn v03_oblivious_multi_output_and_new_objectives_validation() {
+        // TreeGrowthPolicy::Oblivious { depth } in 1..=MAX_OBLIVIOUS_DEPTH.
+        for valid_d in [1usize, 6, MAX_OBLIVIOUS_DEPTH] {
+            assert!(
+                TreeGrowthPolicy::Oblivious { depth: valid_d }
+                    .validate()
+                    .is_ok()
+            );
+            let cfg = BoostingConfig::l2().with_oblivious(valid_d);
+            assert_eq!(
+                cfg.growth.policy,
+                TreeGrowthPolicy::Oblivious { depth: valid_d }
+            );
+            assert!(cfg.validate().is_ok());
+        }
+        for bad_d in [0usize, MAX_OBLIVIOUS_DEPTH + 1, 64] {
+            assert_invalid_field(
+                TreeGrowthPolicy::Oblivious { depth: bad_d }.validate(),
+                "depth",
+            );
+        }
+
+        // MultiOutputStrategy default & fluent builder.
+        assert_eq!(
+            BoostingConfig::default().multi_output_strategy,
+            MultiOutputStrategy::SeparateTrees
+        );
+        let vec_cfg = BoostingConfig::multiclass(7)
+            .with_oblivious(6)
+            .with_multi_output_strategy(MultiOutputStrategy::VectorLeaf);
+        assert_eq!(
+            vec_cfg.multi_output_strategy,
+            MultiOutputStrategy::VectorLeaf
+        );
+        assert!(vec_cfg.validate().is_ok());
+
+        // Gamma & NormalNLL.
+        assert_eq!(BoostingConfig::gamma().objective, ObjectiveSpec::Gamma);
+        assert!(BoostingConfig::gamma().validate().is_ok());
+        assert_eq!(
+            BoostingConfig::normal_nll().objective,
+            ObjectiveSpec::NormalNLL
+        );
+        assert!(BoostingConfig::normal_nll().validate().is_ok());
+
+        // MultiRMSE { num_targets >= 2 }.
+        assert!(BoostingConfig::multi_rmse(2).validate().is_ok());
+        assert!(BoostingConfig::multi_rmse(8).validate().is_ok());
+        for bad_k in [0usize, 1] {
+            assert_invalid_field(
+                ObjectiveSpec::MultiRMSE { num_targets: bad_k }.validate(),
+                "num_targets",
+            );
+        }
+
+        // MultiQuantile { alphas } strictly ascending in (0.0, 1.0).
+        assert!(BoostingConfig::multi_quantile(vec![0.5]).validate().is_ok());
+        assert!(
+            BoostingConfig::multi_quantile(vec![0.05, 0.5, 0.95])
+                .validate()
+                .is_ok()
+        );
+        for bad_alphas in [
+            vec![],
+            vec![0.0],
+            vec![1.0],
+            vec![-0.1, 0.5],
+            vec![0.5, 1.1],
+            vec![f64::NAN],
+            vec![0.2, f64::INFINITY],
+            vec![0.5, 0.5],
+            vec![0.7, 0.3],
+            vec![0.1, 0.6, 0.4],
+        ] {
+            assert_invalid_field(
+                ObjectiveSpec::MultiQuantile { alphas: bad_alphas }.validate(),
+                "alphas",
+            );
+        }
     }
 }

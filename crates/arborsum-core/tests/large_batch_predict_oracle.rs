@@ -183,7 +183,7 @@ fn oracle_eval_tree(tree: &FlatTree, row: &[f64]) -> f64 {
 fn oracle_eval_ensemble_row(ens: &TreeEnsemble, row: &[f64], raw_margin: bool) -> Vec<f64> {
     let k = ens.num_outputs();
     let mut out = ens.base_scores().to_vec();
-    for (t_idx, tree) in ens.trees().iter().enumerate() {
+    for (t_idx, tree) in ens.flat_trees().unwrap().iter().enumerate() {
         out[t_idx % k] += oracle_eval_tree(tree, row);
     }
     if !raw_margin {

@@ -2262,7 +2262,7 @@ fn build_mixed_categorical_infer_ensemble(
     };
     let mut rng = Xoshiro256PlusPlus::from_seed(seed ^ 0x62CA_7001);
     let mut mixed_trees = Vec::with_capacity(num_trees as usize);
-    let cat_trees = cat_model.ensemble().trees();
+    let cat_trees = cat_model.ensemble().flat_trees().unwrap();
     for i in 0..cat_trees.len().max(n_num_trees) {
         if i < cat_trees.len() {
             mixed_trees.push(cat_trees[i].clone());
@@ -2583,7 +2583,8 @@ fn measure_infer_scenario(
     let batch_nt_mrows_per_sec = (n_rows as f64) / (med_nt_ns.max(1.0) * 1e-3);
     let scaling_speedup = batch_1t_ns_per_row / batch_nt_ns_per_row.max(1e-9);
     let max_tree_depth = ensemble
-        .trees()
+        .flat_trees()
+        .unwrap()
         .iter()
         .map(FlatTree::max_depth)
         .max()
@@ -3767,7 +3768,8 @@ fn run_arborsum_train_engine(
     )?;
     let check_n = (check_trees as usize) * wl.num_outputs();
     if model.ensemble().base_scores() != alt_model.ensemble().base_scores()
-        || model.ensemble().trees().get(..check_n) != Some(alt_model.ensemble().trees())
+        || model.ensemble().flat_trees().unwrap().get(..check_n)
+            != Some(alt_model.ensemble().flat_trees().unwrap())
     {
         return Err(ArborError::InvalidData {
             context: "run_arborsum_train_engine::determinism",

@@ -253,7 +253,7 @@ fn oracle_exact_cart_regressor_and_node_impurities() {
         )
         .expect("fit cart reg");
 
-    let tree = &model.ensemble().trees()[0];
+    let tree = &model.ensemble().flat_trees().unwrap()[0];
     let impurities = model.tree_node_impurities(0).expect("impurities");
     assert_eq!(impurities.len(), tree.nodes().len());
 
@@ -409,7 +409,7 @@ fn oracle_exact_cart_classifier_gini_entropy_entropy_ln_and_impurities() {
                 .expect("fit cart cls");
 
             // Check impurities on tree 0 (for binary, 1 tree; for multiclass, K trees share exact same topology)
-            let tree = &model.ensemble().trees()[0];
+            let tree = &model.ensemble().flat_trees().unwrap()[0];
             let impurities = model.tree_node_impurities(0).expect("cls impurities");
             assert_eq!(impurities.len(), tree.nodes().len());
 
@@ -511,7 +511,7 @@ fn oracle_exact_cart_classifier_gini_entropy_entropy_ln_and_impurities() {
                 0,
                 &all_rows,
                 0,
-                model.ensemble().trees(),
+                model.ensemble().flat_trees().unwrap(),
                 impurities,
                 &x,
                 n_cols,
@@ -587,7 +587,7 @@ fn oracle_honest_config_strict_non_leakage_and_exact_estimation_leaves() {
 
     // Collect the exact set of estimation rows I_2 across all leaves of tree 0
     let mut is_est_row = vec![false; n_rows];
-    let tree_orig = &m_orig.ensemble().trees()[0];
+    let tree_orig = &m_orig.ensemble().flat_trees().unwrap()[0];
     assert!(tree_orig.num_leaves() >= 2, "honest tree must split");
     for leaf_id in 0..tree_orig.num_leaves() {
         let (rows, weights) = mem.leaf_members(0, leaf_id).expect("leaf_members");
@@ -648,7 +648,7 @@ fn oracle_honest_config_strict_non_leakage_and_exact_estimation_leaves() {
             ForestFitOptions::new().with_sample_weight_f64(&w),
         )
         .expect("fit mut");
-    let tree_mut = &m_mut.ensemble().trees()[0];
+    let tree_mut = &m_mut.ensemble().flat_trees().unwrap()[0];
     assert_eq!(tree_orig.nodes().len(), tree_mut.nodes().len());
 
     // Every internal node MUST be 0-ULP bit-identical (zero leakage from I_2 into split choices!)
@@ -712,7 +712,7 @@ fn oracle_honest_config_strict_non_leakage_and_exact_estimation_leaves() {
         .expect("fit honest cls");
     let mem_c = mc_orig.leaf_membership().expect("cls mem");
     let mut is_est_c = vec![false; n_rows];
-    for leaf_id in 0..mc_orig.ensemble().trees()[0].num_leaves() {
+    for leaf_id in 0..mc_orig.ensemble().flat_trees().unwrap()[0].num_leaves() {
         let (rows, _) = mem_c.leaf_members(0, leaf_id).expect("cls leaf members");
         for &r in rows {
             is_est_c[r as usize] = true;
@@ -734,10 +734,10 @@ fn oracle_honest_config_strict_non_leakage_and_exact_estimation_leaves() {
         )
         .expect("fit honest cls mut");
 
-    for (idx, (a, b)) in mc_orig.ensemble().trees()[0]
+    for (idx, (a, b)) in mc_orig.ensemble().flat_trees().unwrap()[0]
         .nodes()
         .iter()
-        .zip(mc_mut.ensemble().trees()[0].nodes())
+        .zip(mc_mut.ensemble().flat_trees().unwrap()[0].nodes())
         .enumerate()
     {
         assert_eq!(a.is_leaf(), b.is_leaf());
@@ -757,7 +757,8 @@ fn oracle_honest_config_strict_non_leakage_and_exact_estimation_leaves() {
                     .filter(|&(&r, _)| y_cls_mut[r as usize] as usize == c)
                     .map(|(_, &lw)| lw)
                     .sum();
-                let leaf_val = mc_mut.ensemble().trees()[c].nodes()[idx].threshold_or_value;
+                let leaf_val =
+                    mc_mut.ensemble().flat_trees().unwrap()[c].nodes()[idx].threshold_or_value;
                 assert!(
                     (leaf_val - c_num / den).abs() <= 1e-11,
                     "honest cls leaf {} class {c} proba mismatch: {} vs {}",
@@ -947,7 +948,7 @@ fn oracle_exact_custom_forest_builder_and_kernel_weights() {
         .expect("custom fit 4T");
 
     // Tree 0 root MUST split on feature 1 (proving custom |mean_L - mean_R| rule governed split!)
-    assert_eq!(m1.ensemble().trees()[0].nodes()[0].feature, 1);
+    assert_eq!(m1.ensemble().flat_trees().unwrap()[0].nodes()[0].feature, 1);
 
     // 1T == 4T bit-exact
     let p1 = m1.predict_block(view.into()).expect("p1");
@@ -966,7 +967,7 @@ fn oracle_exact_custom_forest_builder_and_kernel_weights() {
     let kw_seq = m4.kernel_weights_block_seq(view.into()).expect("kw seq");
     verify_kernel_weights_against_brute_oracle(
         "ExactCustomForest",
-        m4.ensemble().trees(),
+        m4.ensemble().flat_trees().unwrap(),
         mem,
         &kw_par,
         &kw_seq,
@@ -1134,7 +1135,7 @@ fn oracle_leaf_membership_and_sparse_kernel_weights_rf_reg_and_cls() {
         let mem = model.leaf_membership().expect("mem");
         verify_kernel_weights_against_brute_oracle(
             &format!("RFReg(honest={})", honest.is_some()),
-            model.ensemble().trees(),
+            model.ensemble().flat_trees().unwrap(),
             mem,
             &kw_par,
             &kw_seq,
@@ -1364,7 +1365,7 @@ fn oracle_forest_f64_vs_widened_f32_seq_vs_par_and_scale_equivariance() {
         .fit_row_major_f64(v64, &y_f64)
         .expect("fit unit cart");
     let p_unit = m_unit.predict_row_major_f64(v64).expect("p unit");
-    let unit_leaves = m_unit.ensemble().trees()[0].num_leaves();
+    let unit_leaves = m_unit.ensemble().flat_trees().unwrap()[0].num_leaves();
     assert!(unit_leaves >= 4, "unit cart must grow multiple leaves");
 
     for &scale in &[1e-155_f64, 1e-50, 1e-9, 1e8, 1e13] {
@@ -1373,7 +1374,7 @@ fn oracle_forest_f64_vs_widened_f32_seq_vs_par_and_scale_equivariance() {
             .expect("scaled cart")
             .fit_row_major_f64(v64, &y_scaled)
             .expect("fit scaled cart");
-        let t_s = &m_s.ensemble().trees()[0];
+        let t_s = &m_s.ensemble().flat_trees().unwrap()[0];
         let p_s = m_s.predict_row_major_f64(v64).expect("p scaled");
 
         assert_eq!(
@@ -1383,7 +1384,7 @@ fn oracle_forest_f64_vs_widened_f32_seq_vs_par_and_scale_equivariance() {
             t_s.num_leaves()
         );
         // Verify identical split features and thresholds
-        for (idx, (nu, ns)) in m_unit.ensemble().trees()[0]
+        for (idx, (nu, ns)) in m_unit.ensemble().flat_trees().unwrap()[0]
             .nodes()
             .iter()
             .zip(t_s.nodes())
@@ -1422,7 +1423,7 @@ fn oracle_forest_f64_vs_widened_f32_seq_vs_par_and_scale_equivariance() {
             .expect("fit xsub");
         let p_xsub = m_xsub.predict_row_major_f64(v_sub).expect("p xsub");
         assert_eq!(
-            m_xsub.ensemble().trees()[0].num_leaves(),
+            m_xsub.ensemble().flat_trees().unwrap()[0].num_leaves(),
             unit_leaves,
             "subnormal features collapsed exact CART topology"
         );
@@ -1479,7 +1480,7 @@ fn oracle_forest_f64_vs_widened_f32_seq_vs_par_and_scale_equivariance() {
                 ForestFitOptions::new().with_sample_weight_f64(&w_iso),
             )
             .expect("fit iso");
-        let root = &m_iso.ensemble().trees()[0].nodes()[0];
+        let root = &m_iso.ensemble().flat_trees().unwrap()[0].nodes()[0];
         assert!(!root.is_leaf(), "pure-missing isolation must split");
         assert_eq!(root.feature, 1);
         assert_eq!(root.threshold_or_value, f64::INFINITY);

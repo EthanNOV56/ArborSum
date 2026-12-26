@@ -3,7 +3,8 @@
 #![deny(unsafe_code)]
 
 use crate::binning::{
-    BinMappers, DEFAULT_STREAMING_BLOCK_ROWS, MAX_DENSE_RESERVOIR_CELLS, StreamingRowBlockBuilder,
+    BinMappers, DEFAULT_STREAMING_BLOCK_ROWS, MAX_DENSE_RESERVOIR_CELLS, StreamingQuantizer,
+    StreamingRowBlockBuilder,
 };
 use crate::config::{BinningConfig, DeterminismConfig};
 use crate::dataset::column::{FeatureColumn, FeatureColumnMeta};
@@ -794,8 +795,75 @@ impl QuantizedDataset {
             start = end;
         }
 
-        let mut quantizer = builder.finish_pass1(pool)?;
+        let quantizer = builder.finish_pass1(pool)?;
+        Self::finish_from_quantizer(view, quantizer, binning, pool)
+    }
 
+    /// Quantizes any zero-copy [`RowBlockView`] using pre-fitted [`BinMappers`] without refitting
+    /// mappers, streaming internal `16,384`-row sub-blocks through [`StreamingQuantizer`] and
+    /// applying optional EFB bundling per `binning`.
+    ///
+    /// Fails closed on feature-count mismatch (`ShapeMismatch`), per-feature [`FeatureKind`]
+    /// mismatch (`InvalidData`), invalid `binning` config, `±inf`, invalid categoricals, or
+    /// missing values on features fitted without `missing_bin`.
+    pub fn from_block_with_mappers(
+        view: RowBlockView<'_>,
+        feature_kinds: &[FeatureKind],
+        mappers: &BinMappers,
+        binning: &BinningConfig,
+        pool: &ThreadPool,
+    ) -> Result<Self> {
+        const CTX: &str = "QuantizedDataset::from_block_with_mappers";
+        binning.validate()?;
+        let n_cols = view.n_cols();
+        if feature_kinds.len() != n_cols {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: n_cols,
+                actual: feature_kinds.len(),
+            });
+        }
+        if mappers.len() != n_cols {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: n_cols,
+                actual: mappers.len(),
+            });
+        }
+        for (f, (&expected_kind, mapper)) in feature_kinds
+            .iter()
+            .zip(mappers.as_slice().iter())
+            .enumerate()
+        {
+            if mapper.feature_kind() != expected_kind {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "feature {f} kind mismatch: expected {expected_kind:?}, mapper has {:?}",
+                        mapper.feature_kind()
+                    ),
+                });
+            }
+        }
+
+        let quantizer = StreamingQuantizer::try_from_mappers(
+            mappers.clone(),
+            view.n_rows(),
+            binning.sparse_threshold,
+        )?;
+        let (dataset, _) = Self::finish_from_quantizer(view, quantizer, binning, pool)?;
+        Ok(dataset)
+    }
+
+    /// Streams `view` through a ready Pass-2 [`StreamingQuantizer`] and applies optional EFB
+    /// bundling.
+    fn finish_from_quantizer(
+        view: RowBlockView<'_>,
+        mut quantizer: StreamingQuantizer,
+        binning: &BinningConfig,
+        pool: &ThreadPool,
+    ) -> Result<(Self, BinMappers)> {
+        let n_rows = view.n_rows();
         let mut start = 0usize;
         while start < n_rows {
             let end = (start + DEFAULT_STREAMING_BLOCK_ROWS).min(n_rows);
@@ -833,6 +901,61 @@ impl QuantizedDataset {
             }
         }
         Ok((dataset, mappers))
+    }
+
+    /// Slices the selected `rows` into a new validated [`QuantizedDataset`], preserving all
+    /// per-feature metadata, `Trivial`/`DenseU4`/`DenseU8`/`DenseU16`/`SparseU8`/`SparseU16`
+    /// column layouts, EFB bundles, and `ExecutionGroup` ordering (enabling `0`-ULP identical
+    /// [`RowMajorMultiValBin`] construction).
+    ///
+    /// Fails closed on empty `rows` or any out-of-bounds row index `>= self.n_rows()`.
+    pub fn slice_rows(&self, rows: &[u32]) -> Result<Self> {
+        const CTX: &str = "QuantizedDataset::slice_rows";
+        if rows.is_empty() {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: "rows must be non-empty".to_string(),
+            });
+        }
+        if u32::try_from(rows.len()).is_err() {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!("rows.len() ({}) exceeds u32::MAX", rows.len()),
+            });
+        }
+
+        let mut strictly_ascending = true;
+        let mut prev: Option<u32> = None;
+        for (pos, &r) in rows.iter().enumerate() {
+            if (r as usize) >= self.n_rows {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!("rows[{pos}] = {r} out of bounds for n_rows={}", self.n_rows),
+                });
+            }
+            if let Some(p) = prev
+                && r <= p
+            {
+                strictly_ascending = false;
+            }
+            prev = Some(r);
+        }
+
+        let mut sliced_columns = Vec::with_capacity(self.n_features);
+        for col in &self.columns {
+            sliced_columns.push(col.slice_rows(rows, strictly_ascending)?);
+        }
+        let mut sliced_bundles = Vec::with_capacity(self.bundles.len());
+        for bundle in &self.bundles {
+            sliced_bundles.push(bundle.slice_rows(rows, strictly_ascending)?);
+        }
+
+        Self::try_new_with_bundles(
+            rows.len(),
+            sliced_columns,
+            self.column_meta.clone(),
+            sliced_bundles,
+        )
     }
 
     /// Quantizes a validated row-major `f32` matrix view via [`Self::from_block`].
@@ -1634,5 +1757,431 @@ mod tests {
             QuantizedDataset::estimate_quantization_bytes(100_000, 100, &bin_u8).unwrap();
         assert!(res_large > 0);
         assert!(ds_large > ds_u8);
+    }
+
+    #[test]
+    fn issue20_fit_row_subset_and_from_block_with_mappers_zero_ulp_all_layouts() {
+        #[cfg(miri)]
+        const N_FULL: usize = 48;
+        #[cfg(not(miri))]
+        const N_FULL: usize = 640;
+
+        let kinds = [
+            FeatureKind::Numerical,
+            FeatureKind::Numerical,
+            FeatureKind::Categorical { cardinality: 16 },
+            FeatureKind::Numerical,
+        ];
+        let n_cols = kinds.len();
+
+        let mut rm_f32 = vec![0.0_f32; N_FULL * n_cols];
+        for r in 0..N_FULL {
+            // Col 0: continuous with NaN and -0.0
+            rm_f32[r * n_cols] = if r % 19 == 0 {
+                f32::NAN
+            } else if r % 11 == 0 {
+                -0.0
+            } else {
+                ((r as f32) * 0.37).sin() * 100.0
+            };
+            // Col 1: sparse numerical
+            rm_f32[r * n_cols + 1] = if r % 7 == 0 {
+                (r % 23) as f32 + 1.0
+            } else {
+                0.0
+            };
+            // Col 2: categorical with missing
+            rm_f32[r * n_cols + 2] = if r % 29 == 0 {
+                f32::NAN
+            } else {
+                (r % 9) as f32
+            };
+            // Col 3: constant trivial column
+            rm_f32[r * n_cols + 3] = 42.0;
+        }
+        let rm_f64: Vec<f64> = rm_f32.iter().map(|&v| f64::from(v)).collect();
+
+        // Build ColMajor & CSR representations of the full dataset.
+        let mut cm_f32 = Vec::with_capacity(N_FULL * n_cols);
+        let mut cm_f64 = Vec::with_capacity(N_FULL * n_cols);
+        for c in 0..n_cols {
+            for r in 0..N_FULL {
+                cm_f32.push(rm_f32[r * n_cols + c]);
+                cm_f64.push(rm_f64[r * n_cols + c]);
+            }
+        }
+        let mut indptr = Vec::with_capacity(N_FULL + 1);
+        let mut indices = Vec::new();
+        let mut csr_f32_vals = Vec::new();
+        let mut csr_f64_vals = Vec::new();
+        indptr.push(0);
+        for r in 0..N_FULL {
+            for c in 0..n_cols {
+                let v = rm_f32[r * n_cols + c];
+                if v.is_nan() || v != 0.0 {
+                    indices.push(c as u32);
+                    csr_f32_vals.push(v);
+                    csr_f64_vals.push(f64::from(v));
+                }
+            }
+            indptr.push(csr_f32_vals.len());
+        }
+
+        // Select a non-contiguous strictly ascending row subset (train fold).
+        let subset_rows: Vec<u32> = (0..N_FULL as u32).filter(|&r| r % 3 != 1).collect();
+        let mut mat_sub_f32 = Vec::with_capacity(subset_rows.len() * n_cols);
+        for &r in &subset_rows {
+            let start = (r as usize) * n_cols;
+            mat_sub_f32.extend_from_slice(&rm_f32[start..start + n_cols]);
+        }
+
+        // Exercise both exact fit and reservoir subsampling (`subsample_for_bin < subset_rows.len()`).
+        let binning = BinningConfig {
+            max_bin: 32,
+            min_data_in_bin: 2,
+            subsample_for_bin: (subset_rows.len() / 2).max(8),
+            enable_efb: true,
+            max_efb_conflict_rate: 0.0,
+            sparse_threshold: 0.7,
+        };
+        let det = DeterminismConfig::new()
+            .with_seed(1337)
+            .with_deterministic(true);
+        let pool1 = ThreadPool::new(1).unwrap();
+        let pool4 = ThreadPool::new(4).unwrap();
+
+        let sub_view_direct =
+            RowMajorView::try_new(&mat_sub_f32, subset_rows.len(), n_cols).unwrap();
+        let (ds_direct, m_direct) = QuantizedDataset::from_block(
+            RowBlockView::from(sub_view_direct),
+            &kinds,
+            &binning,
+            &det,
+            &pool1,
+        )
+        .unwrap();
+
+        let views: [RowBlockView<'_>; 6] = [
+            RowBlockView::from(RowMajorView::try_new(&rm_f32, N_FULL, n_cols).unwrap()),
+            RowBlockView::from(RowMajorView::try_new(&rm_f64, N_FULL, n_cols).unwrap()),
+            RowBlockView::from(ColMajorView::try_new(&cm_f32, N_FULL, n_cols).unwrap()),
+            RowBlockView::from(ColMajorView::try_new(&cm_f64, N_FULL, n_cols).unwrap()),
+            RowBlockView::from(
+                CsrView::try_new(N_FULL, n_cols, &indptr, &indices, &csr_f32_vals).unwrap(),
+            ),
+            RowBlockView::from(
+                CsrView::try_new(N_FULL, n_cols, &indptr, &indices, &csr_f64_vals).unwrap(),
+            ),
+        ];
+
+        for (v_idx, &v) in views.iter().enumerate() {
+            let m_1t = BinMappers::fit_row_subset(v, &subset_rows, &kinds, &binning, &det, &pool1)
+                .unwrap();
+            let m_4t = BinMappers::fit_row_subset(v, &subset_rows, &kinds, &binning, &det, &pool4)
+                .unwrap();
+            assert_eq!(
+                m_1t, m_direct,
+                "layout {v_idx}: fit_row_subset 1T != direct"
+            );
+            assert_eq!(
+                m_4t, m_direct,
+                "layout {v_idx}: fit_row_subset 4T != direct"
+            );
+
+            let q_1t =
+                QuantizedDataset::from_block_with_mappers(v, &kinds, &m_1t, &binning, &pool1)
+                    .unwrap();
+            let q_4t =
+                QuantizedDataset::from_block_with_mappers(v, &kinds, &m_4t, &binning, &pool4)
+                    .unwrap();
+            assert_eq!(
+                q_1t, q_4t,
+                "layout {v_idx}: from_block_with_mappers 1T != 4T"
+            );
+            assert_eq!(q_1t.n_rows(), N_FULL);
+            for (sub_i, &orig_r) in subset_rows.iter().enumerate() {
+                for f in 0..n_cols {
+                    assert_eq!(
+                        q_1t.bin_at(orig_r as usize, f).unwrap(),
+                        ds_direct.bin_at(sub_i, f).unwrap()
+                    );
+                }
+            }
+        }
+
+        // Verify `±inf` OUTSIDE `subset_rows` does not pollute `fit_row_subset`, while `±inf`
+        // INSIDE `subset_rows` is rejected!
+        let mut rm_with_outside_inf = rm_f32.clone();
+        rm_with_outside_inf[n_cols] = f32::INFINITY; // row 1 is not in subset_rows (1 % 3 == 1)
+        let m_outside_inf = BinMappers::fit_row_subset(
+            RowBlockView::from(
+                RowMajorView::try_new(&rm_with_outside_inf, N_FULL, n_cols).unwrap(),
+            ),
+            &subset_rows,
+            &kinds,
+            &binning,
+            &det,
+            &pool1,
+        )
+        .unwrap();
+        assert_eq!(m_outside_inf, m_direct);
+
+        let mut rm_with_inside_inf = rm_f32.clone();
+        rm_with_inside_inf[0] = f32::NEG_INFINITY; // row 0 IS in subset_rows
+        assert!(matches!(
+            BinMappers::fit_row_subset(
+                RowBlockView::from(
+                    RowMajorView::try_new(&rm_with_inside_inf, N_FULL, n_cols).unwrap()
+                ),
+                &subset_rows,
+                &kinds,
+                &binning,
+                &det,
+                &pool1,
+            ),
+            Err(ArborError::InvalidFloat { .. })
+        ));
+
+        // Fail-closed validation checks on fit_row_subset and from_block_with_mappers.
+        let full_view = RowBlockView::from(RowMajorView::try_new(&rm_f32, N_FULL, n_cols).unwrap());
+        assert!(matches!(
+            BinMappers::fit_row_subset(full_view, &[], &kinds, &binning, &det, &pool1),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            BinMappers::fit_row_subset(full_view, &[0, 2, 2, 5], &kinds, &binning, &det, &pool1),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            BinMappers::fit_row_subset(full_view, &[0, 5, 3], &kinds, &binning, &det, &pool1),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            BinMappers::fit_row_subset(
+                full_view,
+                &[0, N_FULL as u32],
+                &kinds,
+                &binning,
+                &det,
+                &pool1
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            BinMappers::fit_row_subset(full_view, &[0, 1], &kinds[..2], &binning, &det, &pool1),
+            Err(ArborError::ShapeMismatch { .. })
+        ));
+
+        // from_block_with_mappers rejects feature count and FeatureKind mismatches.
+        assert!(matches!(
+            QuantizedDataset::from_block_with_mappers(
+                full_view,
+                &kinds[..2],
+                &m_direct,
+                &binning,
+                &pool1
+            ),
+            Err(ArborError::ShapeMismatch { .. })
+        ));
+        let mut wrong_kinds = kinds;
+        wrong_kinds[2] = FeatureKind::Numerical;
+        assert!(matches!(
+            QuantizedDataset::from_block_with_mappers(
+                full_view,
+                &wrong_kinds,
+                &m_direct,
+                &binning,
+                &pool1
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+        wrong_kinds[2] = FeatureKind::Categorical { cardinality: 32 };
+        assert!(matches!(
+            QuantizedDataset::from_block_with_mappers(
+                full_view,
+                &wrong_kinds,
+                &m_direct,
+                &binning,
+                &pool1
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+    }
+
+    #[test]
+    fn issue20_slice_rows_zero_ulp_across_u4_u8_u16_sparse_efb_nan_and_row_major_bin() {
+        use crate::types::{GradHess, HistBin};
+
+        #[cfg(miri)]
+        const N_FULL: usize = 64;
+        #[cfg(not(miri))]
+        const N_FULL: usize = 512;
+
+        // Schema designed to hit EVERY column & bundle storage variant:
+        // col 0: Trivial (constant)
+        // col 1: DenseU4 (<= 16 bins, with NaN)
+        // col 2: DenseU8 (32 bins, with NaN)
+        // col 3: DenseU16 (> 256 bins when not miri)
+        // col 4: SparseU8 (unbundled or bundled)
+        // col 5..13: 8 mutually-exclusive sparse features -> EFB bundle!
+        // col 13: SparseU16 (> 256 bins, >70% zeros)
+        let n_cols = 14usize;
+        let mut data = vec![0.0_f64; N_FULL * n_cols];
+        for r in 0..N_FULL {
+            data[r * n_cols] = 7.0; // Trivial
+            data[r * n_cols + 1] = if r % 13 == 0 {
+                f64::NAN
+            } else {
+                (r % 8) as f64
+            }; // DenseU4 (9 bins <= 16)
+            data[r * n_cols + 2] = if r % 17 == 0 {
+                f64::NAN
+            } else {
+                (r % 30) as f64 - 15.0
+            }; // DenseU8 (31 bins)
+            data[r * n_cols + 3] = (r as f64) * 1.25 - 100.0; // DenseU16 (up to 512 distinct)
+            data[r * n_cols + 4] = if r % 5 == 0 {
+                ((r % 19) + 1) as f64
+            } else {
+                0.0
+            }; // SparseU8
+            // Disjoint one-hot/multi-hot block (cols 5..13) -> lossless EFB bundle
+            let active = 5 + (r % 8);
+            if r % 9 != 0 {
+                data[r * n_cols + active] = ((r % 5) + 1) as f64;
+            }
+            // SparseU16: 80% zeros, >256 distinct non-zeros when N_FULL == 512
+            if r % 5 == 0 {
+                data[r * n_cols + 13] = (r as f64) + 1.0;
+            }
+        }
+
+        let kinds = vec![FeatureKind::Numerical; n_cols];
+        let binning = BinningConfig {
+            max_bin: 400,
+            min_data_in_bin: 1,
+            subsample_for_bin: N_FULL,
+            enable_efb: true,
+            max_efb_conflict_rate: 0.0,
+            sparse_threshold: 0.7,
+        };
+        let det = DeterminismConfig::new()
+            .with_seed(99)
+            .with_deterministic(true);
+        let pool = ThreadPool::new(2).unwrap();
+
+        let full_view = RowBlockView::from(RowMajorView::try_new(&data, N_FULL, n_cols).unwrap());
+        let (full_ds, mappers) =
+            QuantizedDataset::from_block(full_view, &kinds, &binning, &det, &pool).unwrap();
+
+        assert!(full_ds.column(0).unwrap().is_trivial());
+        assert!(full_ds.column(1).unwrap().is_dense_u4());
+        assert!(full_ds.column(2).unwrap().is_dense_u8());
+        #[cfg(not(miri))]
+        assert!(full_ds.column(3).unwrap().is_dense_u16());
+        assert!(full_ds.num_bundles() >= 1);
+
+        // Test 3 distinct slice regimes:
+        // 1. Odd-length small strictly ascending subset (tests DenseU4 odd-tail + binary-search sparse path)
+        // 2. Even-length large strictly ascending subset (tests two-pointer merge sparse path)
+        // 3. Unsorted subset with duplicates (tests general binary-search sparse path)
+        let small_odd: Vec<u32> = vec![0, 3, 7, 13, 19, 27, 31];
+        let large_even: Vec<u32> = (0..N_FULL as u32).filter(|&r| r % 2 == 0).collect();
+        let unsorted_dup: Vec<u32> = vec![15, 2, 15, 0, 29, 7, 2];
+
+        for rows in [&small_odd, &large_even, &unsorted_dup] {
+            let sliced = full_ds.slice_rows(rows).unwrap();
+            assert_eq!(sliced.n_rows(), rows.len());
+            assert_eq!(sliced.n_features(), n_cols);
+            assert_eq!(sliced.num_bundles(), full_ds.num_bundles());
+            assert_eq!(sliced.execution_groups(), full_ds.execution_groups());
+
+            // Materialize the exact raw subset block and quantize directly with the same mappers!
+            let mut sub_raw = Vec::with_capacity(rows.len() * n_cols);
+            for &r in rows {
+                let start = (r as usize) * n_cols;
+                sub_raw.extend_from_slice(&data[start..start + n_cols]);
+            }
+            let sub_view =
+                RowBlockView::from(RowMajorView::try_new(&sub_raw, rows.len(), n_cols).unwrap());
+            let direct_sub = QuantizedDataset::from_block_with_mappers(
+                sub_view, &kinds, &mappers, &binning, &pool,
+            )
+            .unwrap();
+
+            // Exact bin_at 0-ULP parity across every cell!
+            for (i, &orig_r) in rows.iter().enumerate() {
+                for f in 0..n_cols {
+                    let b_sliced = sliced.bin_at(i, f).unwrap();
+                    let b_full = full_ds.bin_at(orig_r as usize, f).unwrap();
+                    let b_direct = direct_sub.bin_at(i, f).unwrap();
+                    assert_eq!(b_sliced, b_full, "slice vs full mismatch at ({i}, {f})");
+                    assert_eq!(b_sliced, b_direct, "slice vs direct mismatch at ({i}, {f})");
+                }
+            }
+
+            // Exact 0-ULP RowMajorMultiValBin histogram parity!
+            let layout_s = sliced.build_leaf_hist_layout().unwrap();
+            let layout_d = direct_sub.build_leaf_hist_layout().unwrap();
+            let rmb_s = sliced
+                .build_row_major_bin(&layout_s, binning.sparse_threshold, &pool)
+                .unwrap();
+            let rmb_d = direct_sub
+                .build_row_major_bin(&layout_d, binning.sparse_threshold, &pool)
+                .unwrap();
+
+            let grads: Vec<GradHess> = (0..rows.len())
+                .map(|i| GradHess::new((i as f32) * 0.25 - 2.0, 1.0 + (i % 4) as f32 * 0.5))
+                .collect();
+            let mut total = HistBin::zero();
+            for &gh in &grads {
+                total.accumulate(gh);
+            }
+            let mut hs = vec![HistBin::zero(); layout_s.total_padded_bins()];
+            let mut cs = vec![0u32; layout_s.total_padded_bins()];
+            let mut hd = vec![HistBin::zero(); layout_d.total_padded_bins()];
+            let mut cd = vec![0u32; layout_d.total_padded_bins()];
+            rmb_s
+                .build_block_contiguous(0..rows.len(), &grads, total, None, None, &mut hs, &mut cs)
+                .unwrap();
+            rmb_d
+                .build_block_contiguous(0..rows.len(), &grads, total, None, None, &mut hd, &mut cd)
+                .unwrap();
+
+            for f in 0..n_cols {
+                let fms = layout_s.feature_meta(f).unwrap();
+                let fmd = layout_d.feature_meta(f).unwrap();
+                assert_eq!(fms.is_trivial, fmd.is_trivial);
+                assert_eq!(fms.num_bins, fmd.num_bins);
+                if fms.is_trivial {
+                    continue;
+                }
+                for b in 0..usize::from(fms.num_bins) {
+                    assert_eq!(cs[fms.slot_offset + b], cd[fmd.slot_offset + b]);
+                    assert_eq!(
+                        hs[fms.slot_offset + b].sum_grad.to_bits(),
+                        hd[fmd.slot_offset + b].sum_grad.to_bits()
+                    );
+                    assert_eq!(
+                        hs[fms.slot_offset + b].sum_hess.to_bits(),
+                        hd[fmd.slot_offset + b].sum_hess.to_bits()
+                    );
+                }
+            }
+        }
+
+        // Fail-closed on empty rows and OOB row indices.
+        assert!(matches!(
+            full_ds.slice_rows(&[]),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            full_ds.slice_rows(&[0, N_FULL as u32]),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            full_ds.slice_rows(&[u32::MAX]),
+            Err(ArborError::InvalidData { .. })
+        ));
     }
 }

@@ -36,7 +36,7 @@ fn renewal_preserves_response_units_with_monotonicity_and_smoothing() -> Result<
             let scaled = booster
                 .fit_row_major_f32(view, &big)?
                 .predict_row_major_f32(view)?;
-            let objective = arborsum_gbdt::objective_from_spec(base.objective)?;
+            let objective = arborsum_gbdt::objective_from_spec(base.objective.clone())?;
             let dynamic = booster.fit_row_major_f32_with_options(
                 view,
                 &big,

@@ -285,7 +285,8 @@ fn m5_t26_facade_reexports_categorical_goss_and_early_stopping_smoke() {
     assert!(
         model
             .ensemble()
-            .trees()
+            .flat_trees()
+            .unwrap()
             .iter()
             .any(arborsum::core::FlatTree::has_categorical_splits)
     );
@@ -1297,7 +1298,8 @@ fn m7_t21_gbdt_treeshap_parity_across_six_tasks() {
     assert!(
         cat_model
             .ensemble()
-            .trees()
+            .flat_trees()
+            .unwrap()
             .iter()
             .any(FlatTree::has_categorical_splits)
     );
@@ -1843,7 +1845,7 @@ fn facade_gbdt_f64_parity_leaf_routing_seq_and_memory_smoke() {
             .is_finite()
     );
 
-    let tree0 = &model_f64.ensemble().trees()[0];
+    let tree0 = &model_f64.ensemble().flat_trees().unwrap()[0];
     assert_eq!(tree0.leaf_node_indices().len(), tree0.num_leaves() as usize);
     let mut leaf_ids = vec![0u32; 24];
     tree0
@@ -2065,14 +2067,15 @@ fn facade_forest_honest_exact_custom_entropy_ln_and_impurities_smoke() {
     assert_eq!(membership.n_trees(), 8);
     let exact_total_nodes: usize = rf_exact
         .ensemble()
-        .trees()
+        .flat_trees()
+        .unwrap()
         .iter()
         .map(|t| t.nodes().len())
         .sum();
     assert_eq!(rf_exact.node_impurities().len(), exact_total_nodes);
     assert_eq!(
         rf_exact.tree_node_impurities(0).unwrap().len(),
-        rf_exact.ensemble().trees()[0].nodes().len()
+        rf_exact.ensemble().flat_trees().unwrap()[0].nodes().len()
     );
 
     let kw: SparseKernelWeights = rf_exact.kernel_weights_block_seq(te.into()).unwrap();
@@ -2107,14 +2110,15 @@ fn facade_forest_honest_exact_custom_entropy_ln_and_impurities_smoke() {
     assert!(rf_ent_ln.bin_mappers().is_some());
     let ent_total_nodes: usize = rf_ent_ln
         .ensemble()
-        .trees()
+        .flat_trees()
+        .unwrap()
         .iter()
         .map(|t| t.nodes().len())
         .sum();
     assert_eq!(rf_ent_ln.node_impurities().len(), ent_total_nodes);
     assert_eq!(
         rf_ent_ln.tree_node_impurities(0).unwrap().len(),
-        rf_ent_ln.ensemble().trees()[0].nodes().len()
+        rf_ent_ln.ensemble().flat_trees().unwrap()[0].nodes().len()
     );
 
     // #11: ExactSplitRule + ExactCustomForestBuilder + TreeSampleSplit + FittedExactCustomForest.

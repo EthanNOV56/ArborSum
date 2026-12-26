@@ -35,7 +35,13 @@ use arborsum_gbdt::{
 
 fn assert_same_split_topology(a: &TreeEnsemble, b: &TreeEnsemble, label: &str) {
     assert_eq!(a.num_trees(), b.num_trees(), "{label}: num_trees mismatch");
-    for (t_idx, (ta, tb)) in a.trees().iter().zip(b.trees().iter()).enumerate() {
+    for (t_idx, (ta, tb)) in a
+        .flat_trees()
+        .unwrap()
+        .iter()
+        .zip(b.flat_trees().unwrap().iter())
+        .enumerate()
+    {
         assert_eq!(
             ta.nodes().len(),
             tb.nodes().len(),
@@ -252,7 +258,8 @@ fn issue4_micro_scale_1e_minus_9_and_1e_minus_50_equivariance() -> Result<()> {
             assert!(
                 m_scaled
                     .ensemble()
-                    .trees()
+                    .flat_trees()
+                    .unwrap()
                     .iter()
                     .any(|t| t.num_leaves() > 1),
                 "{label} (scale={scale:e}) collapsed to constant stumps"
@@ -303,7 +310,8 @@ fn issue4_micro_scale_1e_minus_9_and_1e_minus_50_equivariance() -> Result<()> {
             assert!(
                 m_pois_s
                     .ensemble()
-                    .trees()
+                    .flat_trees()
+                    .unwrap()
                     .iter()
                     .any(|t| t.num_leaves() > 1),
                 "Poisson scale={scale:e} collapsed to constant stumps"
@@ -880,7 +888,7 @@ fn issue4_and_issue8_zero_ulp_1t_eq_4t_and_modes_all_12_objectives_f64() -> Resu
     for (obj, y, grps) in all_12 {
         let make_cfg = |threads: usize, mode: ParallelMode| {
             let mut c = BoostingConfig::default()
-                .with_objective(obj)
+                .with_objective(obj.clone())
                 .with_n_estimators(3)
                 .with_learning_rate(0.15)
                 .with_leaf_wise(8, Some(4))
@@ -1085,8 +1093,8 @@ fn issue8_multiclass_ova_exact_k_binary_zero_ulp_parity_and_interop() -> Result<
         );
         for t in 0..6 {
             assert_eq!(
-                &ova_model.ensemble().trees()[t * k + c],
-                &bin_model.ensemble().trees()[t],
+                &ova_model.ensemble().flat_trees().unwrap()[t * k + c],
+                &bin_model.ensemble().flat_trees().unwrap()[t],
                 "class {c} tree {t} mismatch against independent BinaryLogLoss"
             );
         }
@@ -1799,11 +1807,11 @@ fn issue14_into_ensemble_moves_without_cloning_and_handles_zero_tree_baseline() 
     )?
     .fit_row_major_f64(view, &y)?;
     let expected_bytes = model.ensemble().to_arbor_bytes();
-    let expected_ptr = model.ensemble().trees().as_ptr();
-    assert!(!model.ensemble().trees().is_empty());
+    let expected_ptr = model.ensemble().flat_trees().unwrap().as_ptr();
+    assert!(!model.ensemble().flat_trees().unwrap().is_empty());
 
     let moved = model.into_ensemble();
-    assert_eq!(moved.trees().as_ptr(), expected_ptr);
+    assert_eq!(moved.flat_trees().unwrap().as_ptr(), expected_ptr);
     assert_eq!(moved.to_arbor_bytes(), expected_bytes);
 
     // Zero-tree baseline after early stopping.
@@ -1878,7 +1886,7 @@ fn issue15a_training_memory_estimator_exact_deltas_monotonicity_and_validation()
     ] {
         let c32 = cfg_base
             .clone()
-            .with_objective(obj)
+            .with_objective(obj.clone())
             .with_grad_hess_precision(GradHessPrecision::F32);
         let c64 = c32.clone().with_grad_hess_precision(GradHessPrecision::F64);
         let e32 = estimate_training_memory(n, f, &c32)?;

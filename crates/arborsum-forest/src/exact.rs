@@ -7930,7 +7930,12 @@ fn compute_exact_oob_parallel(
 
     let mut oob_out = vec![f64::NAN; n_rows * out_cols];
     let mut has_oob_row = vec![0u8; n_rows];
-    let trees = ensemble.trees();
+    let trees = ensemble
+        .flat_trees()
+        .ok_or_else(|| ArborError::InvalidData {
+            context: "compute_exact_oob_predictions",
+            reason: "exact forest OOB requires a FlatTree ensemble".to_string(),
+        })?;
 
     let eval_chunk = |r0: usize,
                       len: usize,
@@ -10951,7 +10956,7 @@ mod tests {
                     .fit_block_f64(view, &y, ForestFitOptions::default())
                     .unwrap()
             };
-            let tree = &fitted.ensemble().trees()[0];
+            let tree = &fitted.ensemble().flat_trees().unwrap()[0];
             let root = tree.nodes()[0];
             assert!(!root.is_leaf(), "expected split (is_f32={is_f32})");
             assert_eq!(root.feature, 0);
@@ -10987,7 +10992,7 @@ mod tests {
                     .fit_block_f64(view, &y, ForestFitOptions::default())
                     .unwrap()
             };
-            let tree = &fitted.ensemble().trees()[0];
+            let tree = &fitted.ensemble().flat_trees().unwrap()[0];
             let root = tree.nodes()[0];
             assert!(
                 !root.is_leaf(),

@@ -66,7 +66,7 @@ mod tests {
         }
         let mut out = ensemble.base_scores().to_vec();
         let num_outputs = ensemble.num_outputs();
-        for (tree_idx, tree) in ensemble.trees().iter().enumerate() {
+        for (tree_idx, tree) in ensemble.flat_trees().unwrap().iter().enumerate() {
             let leaf = eval_tree_leaf_ref(tree, row)?;
             out[tree_idx % num_outputs] += leaf.leaf_value();
         }
@@ -112,7 +112,7 @@ mod tests {
         row: &[f64],
     ) -> Result<Vec<u32>> {
         let mut ids = Vec::with_capacity(ensemble.num_trees());
-        for tree in ensemble.trees() {
+        for tree in ensemble.flat_trees().unwrap() {
             ids.push(eval_tree_leaf_ref(tree, row)?.leaf_id());
         }
         Ok(ids)
@@ -218,7 +218,13 @@ mod tests {
                 "base_scores[{i}] bit mismatch: {sa:?} vs {sb:?}"
             );
         }
-        for (t_idx, (ta, tb)) in a.trees().iter().zip(b.trees()).enumerate() {
+        for (t_idx, (ta, tb)) in a
+            .flat_trees()
+            .unwrap()
+            .iter()
+            .zip(b.flat_trees().unwrap())
+            .enumerate()
+        {
             assert_eq!(ta.num_nodes(), tb.num_nodes(), "tree {t_idx} node count");
             assert_eq!(
                 ta.cat_bitsets(),
@@ -954,10 +960,11 @@ mod tests {
         );
 
         let ens = TreeEnsemble::from_lightgbm_text(&lgb_cat_txt).unwrap();
+        let ens_trees = ens.flat_trees().unwrap();
         assert_eq!(ens.num_trees(), 3);
-        assert!(ens.trees()[0].stats().is_none()); // negative split_gain & 0 leaf_count dropped cleanly
-        assert_eq!(ens.trees()[1].num_nodes(), 1);
-        assert_eq!(ens.trees()[2].num_nodes(), 1);
+        assert!(ens_trees[0].stats().is_none()); // negative split_gain & 0 leaf_count dropped cleanly
+        assert_eq!(ens_trees[1].num_nodes(), 1);
+        assert_eq!(ens_trees[2].num_nodes(), 1);
 
         // average_output across 3 iterations:
         // Left cats (0,31,32,63,64,70) => (30 + 6 + 3) / 3 = 13.0
@@ -1260,10 +1267,11 @@ mod tests {
         }"#;
 
         let ens = TreeEnsemble::from_xgboost_json(xgb_dart).unwrap();
+        let ens_trees = ens.flat_trees().unwrap();
         assert_eq!(ens.num_trees(), 2);
-        assert_eq!(ens.trees()[0].num_nodes(), 3); // 5 - 2 deleted compacted cleanly!
-        assert!(ens.trees()[0].stats().is_none()); // never fabricates sample_count
-        assert_eq!(ens.trees()[1].num_nodes(), 1);
+        assert_eq!(ens_trees[0].num_nodes(), 3); // 5 - 2 deleted compacted cleanly!
+        assert!(ens_trees[0].stats().is_none()); // never fabricates sample_count
+        assert_eq!(ens_trees[1].num_nodes(), 1);
 
         // x0 = 1.0 (< 1.5 -> left): base 0.5 + 2.0*0.5 + 0.25*2.0 = 2.0
         assert_eq!(eval_reference_raw(&ens, &[1.0, 0.0], true).unwrap()[0], 2.0);
@@ -1446,10 +1454,11 @@ mod tests {
                 assert_eq!(parents0, i64::from(i32::MAX));
 
                 let re = TreeEnsemble::from_xgboost_json(&xgb_json).unwrap();
+                let re_trees = re.flat_trees().unwrap();
                 assert!(re.has_extended_routing());
-                assert!(re.trees()[0].nodes()[0].is_strict_lt());
+                assert!(re_trees[0].nodes()[0].is_strict_lt());
 
-                let cond_f32 = re.trees()[0].nodes()[0].threshold() as f32;
+                let cond_f32 = re_trees[0].nodes()[0].threshold() as f32;
                 let probe_f32s = [
                     -f32::MAX,
                     (-f32::MAX).next_up(),
@@ -1507,7 +1516,10 @@ mod tests {
         // Round-trip strict_lt preserves exact threshold (0 ULP drift!).
         let re_strict =
             TreeEnsemble::from_xgboost_json(&strict_ens.to_xgboost_json().unwrap()).unwrap();
-        assert_eq!(re_strict.trees()[0].nodes()[0].threshold(), 1.5);
+        assert_eq!(
+            re_strict.flat_trees().unwrap()[0].nodes()[0].threshold(),
+            1.5
+        );
 
         // Reject finite tau >= f64::from(f32::MAX) on `<=` export.
         for bad_tau in [f64::from(f32::MAX), f64::MAX] {

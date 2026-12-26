@@ -586,7 +586,12 @@ pub(crate) fn eval_kernel_weights_row_into<T: FloatElement>(
     }
     out.fill(0.0);
     let n_trees = mem.n_trees();
-    let trees = ensemble.trees();
+    let trees = ensemble
+        .flat_trees()
+        .ok_or_else(|| ArborError::InvalidData {
+            context,
+            reason: "ForestLeafMembership requires a FlatTree ensemble".to_string(),
+        })?;
     for t in 0..n_trees {
         let lid =
             eval_leaf_id_unchecked_inf(&trees[t * trees_stride], |f| row[f].to_f64(), context)?
@@ -622,7 +627,12 @@ fn eval_kernel_weights_chunk(
 ) -> Result<ChunkCsr> {
     let n_trees = mem.n_trees();
     let n_train = mem.n_train_rows();
-    let trees = ensemble.trees();
+    let trees = ensemble
+        .flat_trees()
+        .ok_or_else(|| ArborError::InvalidData {
+            context,
+            reason: "ForestLeafMembership requires a FlatTree ensemble".to_string(),
+        })?;
     let denom = n_trees as f64;
 
     let mut acc = vec![0.0_f64; n_train];

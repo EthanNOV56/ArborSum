@@ -2082,13 +2082,15 @@ fn run_kernels_suite(
     .fit_row_major_f32(fit_view, &fit_data.y_reg_f32)?;
 
     let ensemble = model.ensemble();
-    let first_tree = ensemble
-        .trees()
-        .first()
-        .ok_or_else(|| ArborError::InvalidData {
-            context: "v02_bench::run_kernels_suite",
-            reason: "fitted ensemble unexpectedly had 0 trees".to_string(),
-        })?;
+    let first_tree =
+        ensemble
+            .flat_trees()
+            .unwrap()
+            .first()
+            .ok_or_else(|| ArborError::InvalidData {
+                context: "v02_bench::run_kernels_suite",
+                reason: "fitted ensemble unexpectedly had 0 trees".to_string(),
+            })?;
     let leaf_predict = bench_leaf_predict_kernels(first_tree, n_cols, scale, repeats, seed)?;
 
     let micro_batch = bench_micro_batch_sweep(
@@ -3206,7 +3208,8 @@ fn bench_forest_deep_predict(
     let ensemble = model.ensemble();
     let actual_max_depth = ensemble.max_depth();
     let total_leaves: usize = ensemble
-        .trees()
+        .flat_trees()
+        .unwrap()
         .iter()
         .map(|t| t.num_leaves() as usize)
         .sum();

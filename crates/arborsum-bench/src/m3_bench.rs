@@ -2438,7 +2438,7 @@ fn run_arborsum_engine(
         ObjectiveSpec::L2
     };
     let boost_cfg = config.build_boosting_config(
-        objective,
+        objective.clone(),
         policy,
         config.n_estimators,
         train_ds.n_rows,
@@ -2520,7 +2520,8 @@ fn run_arborsum_engine(
         )?;
         let check_n = check_trees as usize;
         if model.ensemble().base_scores() != alt_model.ensemble().base_scores()
-            || model.ensemble().trees().get(..check_n) != Some(alt_model.ensemble().trees())
+            || model.ensemble().flat_trees().unwrap().get(..check_n)
+                != Some(alt_model.ensemble().flat_trees().unwrap())
         {
             return Err(ArborError::InvalidData {
                 context: "run_arborsum_engine::determinism",
@@ -2543,7 +2544,8 @@ fn run_arborsum_engine(
     let eval = evaluate_predictions(test_ds, &preds)?;
     let total_leaves: usize = model
         .ensemble()
-        .trees()
+        .flat_trees()
+        .unwrap()
         .iter()
         .map(|t| t.num_leaves() as usize)
         .sum();
@@ -3113,13 +3115,15 @@ fn measure_model_inference(
     let batch_nt_secs = (batch_nt_stats.median_ns * 1e-9).max(1e-12);
     let total_leaves: usize = model
         .ensemble()
-        .trees()
+        .flat_trees()
+        .unwrap()
         .iter()
         .map(|t| t.num_leaves() as usize)
         .sum();
     let num_leaves = match model.config().growth.policy {
         TreeGrowthPolicy::LeafWise { num_leaves, .. } => num_leaves,
         TreeGrowthPolicy::DepthWise { max_leaves, .. } => max_leaves.unwrap_or(0),
+        TreeGrowthPolicy::Oblivious { depth } => 1u32 << depth,
     };
     let checksum_u64 = checksum_f64_slice(batch_out_nt);
 

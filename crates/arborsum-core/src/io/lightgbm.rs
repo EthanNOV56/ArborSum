@@ -1585,6 +1585,7 @@ impl TreeEnsemble {
             });
         }
 
+        let trees = self.require_flat_scalar_trees(CTX_EXPORT)?;
         let mut tree_blocks: Vec<String> = Vec::new();
         if self.num_trees() == 0 {
             for (k, &base) in self.base_scores().iter().enumerate() {
@@ -1592,7 +1593,7 @@ impl TreeEnsemble {
             }
         } else {
             tree_blocks.reserve(self.num_trees());
-            for (t_idx, tree) in self.trees().iter().enumerate() {
+            for (t_idx, tree) in trees.iter().enumerate() {
                 let bias = if t_idx < num_outputs {
                     self.base_scores()[t_idx]
                 } else {

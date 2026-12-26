@@ -63,7 +63,7 @@ fn assert_bits_eq(a: &[f64], b: &[f64], ctx: &str) {
 /// Verifies structural, BFS, dense leaf_id, cover conservation, expectation conservation
 /// (the core TreeSHAP Local Accuracy invariants), and `.arbor` v1 binary + JSON roundtrips.
 fn verify_pruned_tree_invariants_and_codecs(ensemble: &TreeEnsemble, ctx: &str) {
-    for (t_idx, tree) in ensemble.trees().iter().enumerate() {
+    for (t_idx, tree) in ensemble.flat_trees().unwrap().iter().enumerate() {
         let nodes = tree.nodes();
         let n_nodes = nodes.len();
         let n_leaves = tree.num_leaves() as usize;
@@ -330,8 +330,8 @@ fn honest_zero_i2_leakage_and_oob_oracle_plus_kernel_weights_determinism() {
             .unwrap()
             .fit_block_f64(block, &y_corrupt, ForestFitOptions::new())
             .unwrap();
-        let tb = &m_base.ensemble().trees()[0];
-        let tc = &m_corrupt.ensemble().trees()[0];
+        let tb = &m_base.ensemble().flat_trees().unwrap()[0];
+        let tc = &m_corrupt.ensemble().flat_trees().unwrap()[0];
         assert_eq!(tb.nodes().len(), tc.nodes().len());
         for (nb, nc) in tb.nodes().iter().zip(tc.nodes().iter()) {
             assert_eq!(nb.is_leaf(), nc.is_leaf());
@@ -585,7 +585,7 @@ fn exact_512_point_stump_sweep_mse_gini_entropy_entropy_ln() {
         .fit_row_major_f64(view, &y)
         .unwrap();
         assert!(m_mse.bin_mappers().is_none());
-        let thr = m_mse.ensemble().trees()[0].nodes()[0].threshold_or_value;
+        let thr = m_mse.ensemble().flat_trees().unwrap()[0].nodes()[0].threshold_or_value;
         assert_eq!(
             thr.to_bits(),
             expected_thr.to_bits(),
@@ -609,7 +609,7 @@ fn exact_512_point_stump_sweep_mse_gini_entropy_entropy_ln() {
                 .unwrap()
                 .fit_row_major_f64(view, &y)
                 .unwrap();
-                let cthr = m_clf.ensemble().trees()[0].nodes()[0].threshold_or_value;
+                let cthr = m_clf.ensemble().flat_trees().unwrap()[0].nodes()[0].threshold_or_value;
                 assert_eq!(
                     cthr.to_bits(),
                     expected_thr.to_bits(),
@@ -635,7 +635,7 @@ fn exact_ieee754_boundaries_nan_categorical_and_determinism() {
     .unwrap()
     .fit_row_major_f64(RowMajorView::try_new(&x_zero, 4, 1).unwrap(), &y_zero)
     .unwrap();
-    assert_eq!(m_zero.ensemble().trees()[0].num_leaves(), 1);
+    assert_eq!(m_zero.ensemble().flat_trees().unwrap()[0].num_leaves(), 1);
 
     // 2. Overflow-safe midpoints & 1-ULP neighbors separate strictly
     let pairs = [
@@ -658,7 +658,7 @@ fn exact_ieee754_boundaries_nan_categorical_and_determinism() {
         .unwrap()
         .fit_row_major_f64(v, &y)
         .unwrap();
-        let thr = m.ensemble().trees()[0].nodes()[0].threshold_or_value;
+        let thr = m.ensemble().flat_trees().unwrap()[0].nodes()[0].threshold_or_value;
         assert!(thr.is_finite(), "non-finite threshold for ({a:e}, {b:e})");
         assert!(
             a <= thr && b > thr,
@@ -1035,7 +1035,7 @@ fn custom_exact_rule_rho_w_balance_gate_and_constant_stump() {
         .fit_block(block, &splits, &rule, None, Some(&leaf_targets))
         .unwrap();
 
-    let tree = &fitted.ensemble().trees()[0];
+    let tree = &fitted.ensemble().flat_trees().unwrap()[0];
     assert_eq!(tree.num_leaves(), 2);
     assert_eq!(tree.nodes()[0].feature, 0);
     assert_eq!(
@@ -1077,7 +1077,7 @@ fn custom_exact_rule_rho_w_balance_gate_and_constant_stump() {
         .with_min_samples_leaf(2)
         .fit_block(block, &splits, &stump_rule, None, Some(&leaf_targets))
         .unwrap();
-    assert_eq!(stump.ensemble().trees()[0].num_leaves(), 1);
+    assert_eq!(stump.ensemble().flat_trees().unwrap()[0].num_leaves(), 1);
 }
 
 #[test]
@@ -1146,9 +1146,10 @@ fn custom_exact_rule_error_propagation_zero_i2_leakage_and_validation() {
 
     for (t1, t2) in m1
         .ensemble()
-        .trees()
+        .flat_trees()
+        .unwrap()
         .iter()
-        .zip(m2.ensemble().trees().iter())
+        .zip(m2.ensemble().flat_trees().unwrap().iter())
     {
         assert_eq!(t1.nodes().len(), t2.nodes().len());
         for (n1, n2) in t1.nodes().iter().zip(t2.nodes().iter()) {

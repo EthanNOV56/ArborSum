@@ -246,6 +246,20 @@ impl StreamingRowBlockBuilder {
         }
     }
 
+    /// Completes Pass 1 and fits all per-feature [`BinMapper`]s in parallel across `pool` without
+    /// allocating Pass-2 [`ColumnChunkWriter`]s.
+    ///
+    /// Rejects calling `finish_mappers` after `0` ingested rows with [`ArborError::InvalidData`].
+    pub fn finish_mappers(self, pool: &ThreadPool) -> Result<BinMappers> {
+        if self.sampler.total_rows() == 0 {
+            return Err(ArborError::InvalidData {
+                context: "StreamingRowBlockBuilder::finish_mappers",
+                reason: "cannot finish Pass 1 after 0 ingested rows".to_string(),
+            });
+        }
+        self.sampler.finish(pool)
+    }
+
     /// Completes Pass 1, fits all per-feature [`BinMapper`]s in parallel across `pool`,
     /// pre-allocates [`ColumnChunkWriter`]s for the exact observed `total_rows`, and transitions
     /// into [`StreamingQuantizer`] for Pass 2.

@@ -2700,29 +2700,38 @@ impl BuiltinMetric {
     /// Returns the canonical default evaluation metric matching a validated [`ObjectiveSpec`].
     pub fn default_for_objective(spec: &ObjectiveSpec) -> Result<Self> {
         spec.validate()?;
-        match *spec {
+        match spec {
             ObjectiveSpec::L2 => Ok(Self::Rmse(Rmse)),
             ObjectiveSpec::L1 => Ok(Self::Mae(Mae)),
             ObjectiveSpec::Mape => Ok(Self::Mape(Mape)),
-            ObjectiveSpec::Huber { delta } => Ok(Self::HuberLoss(HuberLoss::new(delta)?)),
-            ObjectiveSpec::Quantile { alpha } => Ok(Self::QuantileLoss(QuantileLoss::new(alpha)?)),
+            ObjectiveSpec::Huber { delta } => Ok(Self::HuberLoss(HuberLoss::new(*delta)?)),
+            ObjectiveSpec::Quantile { alpha } => Ok(Self::QuantileLoss(QuantileLoss::new(*alpha)?)),
             ObjectiveSpec::Poisson { .. } => Ok(Self::PoissonDeviance(PoissonDeviance)),
-            ObjectiveSpec::Tweedie { variance_power } => {
-                Ok(Self::TweedieDeviance(TweedieDeviance::new(variance_power)?))
-            }
+            ObjectiveSpec::Tweedie { variance_power } => Ok(Self::TweedieDeviance(
+                TweedieDeviance::new(*variance_power)?,
+            )),
             ObjectiveSpec::BinaryLogLoss => Ok(Self::BinaryLogLoss(BinaryLogLoss)),
             ObjectiveSpec::MulticlassSoftmax { num_classes } => Ok(Self::MulticlassLogLoss(
-                MulticlassLogLoss::new(num_classes as usize)?,
+                MulticlassLogLoss::new(*num_classes as usize)?,
             )),
             ObjectiveSpec::MulticlassOva { num_classes } => Ok(Self::MulticlassOvaLogLoss(
-                MulticlassOvaLogLoss::new(num_classes as usize)?,
+                MulticlassOvaLogLoss::new(*num_classes as usize)?,
             )),
             ObjectiveSpec::LambdaRank { ndcg_truncation } => {
-                Ok(Self::NdcgAtK(NdcgAtK::new(Some(ndcg_truncation))?))
+                Ok(Self::NdcgAtK(NdcgAtK::new(Some(*ndcg_truncation))?))
             }
             ObjectiveSpec::XeNdcg { ndcg_truncation } => {
-                Ok(Self::NdcgAtK(NdcgAtK::new(ndcg_truncation)?))
+                Ok(Self::NdcgAtK(NdcgAtK::new(*ndcg_truncation)?))
             }
+            ObjectiveSpec::Gamma
+            | ObjectiveSpec::MultiRMSE { .. }
+            | ObjectiveSpec::MultiQuantile { .. }
+            | ObjectiveSpec::NormalNLL => Err(ArborError::InvalidConfig {
+                field: "objective",
+                reason: format!(
+                    "default metric for {spec:?} is not yet implemented in arborsum-gbdt"
+                ),
+            }),
         }
     }
 }
@@ -3991,11 +4000,11 @@ mod tests {
             ),
         ];
 
-        for &(spec, expected_name, expected_hib, expected_outputs) in cases {
-            let m = BuiltinMetric::default_for_objective(&spec).unwrap();
-            assert_eq!(m.name(), expected_name);
-            assert_eq!(m.higher_is_better(), expected_hib);
-            assert_eq!(m.num_outputs(), expected_outputs);
+        for (spec, expected_name, expected_hib, expected_outputs) in cases {
+            let m = BuiltinMetric::default_for_objective(spec).unwrap();
+            assert_eq!(m.name(), *expected_name);
+            assert_eq!(m.higher_is_better(), *expected_hib);
+            assert_eq!(m.num_outputs(), *expected_outputs);
         }
 
         // Invalid ObjectiveSpec rejected cleanly.

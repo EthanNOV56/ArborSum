@@ -12,6 +12,9 @@ use crate::binning::canonicalize_f64;
 use crate::dataset::validate_finite_slice_f64;
 use crate::error::{ArborError, Result};
 
+/// Maximum supported oblivious (symmetric) decision-tree depth (`2^16 = 65,536` leaves).
+pub const MAX_OBLIVIOUS_DEPTH: usize = 16;
+
 /// Sentinel stored in [`TreeNode::left_child`] identifying a leaf node, and in
 /// [`TreeNodeStat::parent`] identifying root node `0`.
 pub const LEAF_NODE_INDEX: u32 = u32::MAX;
@@ -774,16 +777,88 @@ fn validate_flat_tree_parts(
     })
 }
 
+/// Validates vector-leaf slab invariants and checked byte-size bounds for [`FlatTree`].
+fn validate_flat_leaf_vector_slab(
+    num_leaves: u32,
+    leaf_vector_dim: u32,
+    leaf_values: Option<&[f64]>,
+) -> Result<()> {
+    const CTX: &str = "FlatTree::leaf_values";
+    if leaf_vector_dim == 0 {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: "leaf_vector_dim must be >= 1, got 0".to_string(),
+        });
+    }
+    if leaf_vector_dim == 1 {
+        if leaf_values.is_some() {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: "leaf_values must be None when leaf_vector_dim == 1".to_string(),
+            });
+        }
+        return Ok(());
+    }
+
+    let k = usize::try_from(leaf_vector_dim).map_err(|_| ArborError::InvalidData {
+        context: CTX,
+        reason: format!("leaf_vector_dim ({leaf_vector_dim}) overflows usize"),
+    })?;
+    let nl = usize::try_from(num_leaves).map_err(|_| ArborError::InvalidData {
+        context: CTX,
+        reason: format!("num_leaves ({num_leaves}) overflows usize"),
+    })?;
+    let expected_len = nl.checked_mul(k).ok_or_else(|| ArborError::InvalidData {
+        context: CTX,
+        reason: format!("num_leaves ({nl}) * leaf_vector_dim ({k}) overflows usize"),
+    })?;
+    let expected_bytes = expected_len
+        .checked_mul(core::mem::size_of::<f64>())
+        .ok_or_else(|| ArborError::InvalidData {
+            context: CTX,
+            reason: format!("vector-leaf slab byte size ({expected_len} * 8) overflows usize"),
+        })?;
+    if expected_bytes > isize::MAX as usize {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!(
+                "vector-leaf slab byte size ({expected_bytes}) exceeds maximum allocation size"
+            ),
+        });
+    }
+
+    let vals = leaf_values.ok_or_else(|| ArborError::InvalidData {
+        context: CTX,
+        reason: format!(
+            "leaf_values must be Some of length {expected_len} when leaf_vector_dim == {leaf_vector_dim}"
+        ),
+    })?;
+    if vals.len() != expected_len {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: expected_len,
+            actual: vals.len(),
+        });
+    }
+    validate_finite_slice_f64(CTX, vals)?;
+    Ok(())
+}
+
 /// Validated, cache-aligned flat decision tree stored in topological forward order.
 ///
 /// Every internal node at index `idx` strictly satisfies `idx < left_child < nodes.len()` and
 /// `idx < right_child < nodes.len()`, making cycles mathematically impossible and guaranteeing
 /// forward-only cache traversal terminating in `< nodes.len()` steps.
+///
+/// For scalar trees (`leaf_vector_dim == 1`), `leaf_values` is `None` and every leaf value lives
+/// inline in [`TreeNode::threshold_or_value`]. For vector-leaf trees (`leaf_vector_dim >= 2`),
+/// `leaf_values` holds a 64-byte aligned contiguous `num_leaves * leaf_vector_dim` `f64` slab.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FlatTree {
     n_features: usize,
     num_leaves: u32,
     max_depth: u32,
+    leaf_vector_dim: u32,
     has_categorical: bool,
     has_extended_routing: bool,
     has_strict_lt: bool,
@@ -791,28 +866,55 @@ pub struct FlatTree {
     has_zero_as_missing: bool,
     nodes: AlignedVec<TreeNode, 64>,
     leaf_node_indices: Vec<u32>,
+    leaf_values: Option<AlignedVec<f64, 64>>,
     stats: Option<Vec<TreeNodeStat>>,
     cat_bitsets: Vec<u64>,
 }
 
 impl FlatTree {
-    /// Constructs a validated [`FlatTree`] from a slice of [`TreeNode`]s, copying them into a
-    /// 64-byte aligned [`AlignedVec`].
+    /// Constructs a validated scalar (`leaf_vector_dim == 1`) [`FlatTree`] from a slice of
+    /// [`TreeNode`]s, copying them into a 64-byte aligned [`AlignedVec`].
     pub fn try_new(
         n_features: usize,
         nodes: &[TreeNode],
         stats: Option<Vec<TreeNodeStat>>,
         cat_bitsets: Vec<u64>,
     ) -> Result<Self> {
+        Self::try_new_vector(n_features, nodes, 1, None, stats, cat_bitsets)
+    }
+
+    /// Constructs a validated [`FlatTree`] with explicit `leaf_vector_dim` (`>= 1`) and optional
+    /// contiguous `num_leaves * leaf_vector_dim` vector-leaf slab (`None` iff
+    /// `leaf_vector_dim == 1`, `Some` iff `leaf_vector_dim >= 2`).
+    pub fn try_new_vector(
+        n_features: usize,
+        nodes: &[TreeNode],
+        leaf_vector_dim: u32,
+        leaf_values: Option<&[f64]>,
+        stats: Option<Vec<TreeNodeStat>>,
+        cat_bitsets: Vec<u64>,
+    ) -> Result<Self> {
         let meta = validate_flat_tree_parts(n_features, nodes, stats.as_deref(), &cat_bitsets)?;
+        validate_flat_leaf_vector_slab(meta.num_leaves, leaf_vector_dim, leaf_values)?;
         let mut aligned = AlignedVec::<TreeNode, 64>::try_with_capacity(nodes.len())?;
         for &node in nodes {
             aligned.try_push(node)?;
         }
+        let aligned_leaf_values = match leaf_values {
+            None => None,
+            Some(vals) => {
+                let mut slab = AlignedVec::<f64, 64>::try_with_capacity(vals.len())?;
+                for &v in vals {
+                    slab.try_push(v)?;
+                }
+                Some(slab)
+            }
+        };
         Ok(Self {
             n_features,
             num_leaves: meta.num_leaves,
             max_depth: meta.max_depth,
+            leaf_vector_dim,
             has_categorical: meta.has_categorical,
             has_extended_routing: meta.has_extended_routing,
             has_strict_lt: meta.has_strict_lt,
@@ -820,25 +922,45 @@ impl FlatTree {
             has_zero_as_missing: meta.has_zero_as_missing,
             nodes: aligned,
             leaf_node_indices: meta.leaf_node_indices,
+            leaf_values: aligned_leaf_values,
             stats,
             cat_bitsets,
         })
     }
 
-    /// Constructs a validated [`FlatTree`] by taking ownership of a pre-populated 64-byte aligned
-    /// [`AlignedVec`] without copying nodes.
+    /// Constructs a validated scalar (`leaf_vector_dim == 1`) [`FlatTree`] by taking ownership of
+    /// a pre-populated 64-byte aligned [`AlignedVec`] without copying nodes.
     pub fn try_from_aligned(
         n_features: usize,
         nodes: AlignedVec<TreeNode, 64>,
         stats: Option<Vec<TreeNodeStat>>,
         cat_bitsets: Vec<u64>,
     ) -> Result<Self> {
+        Self::try_from_aligned_vector(n_features, nodes, 1, None, stats, cat_bitsets)
+    }
+
+    /// Constructs a validated [`FlatTree`] by taking ownership of pre-populated 64-byte aligned
+    /// node and optional vector-leaf slabs without copying.
+    pub fn try_from_aligned_vector(
+        n_features: usize,
+        nodes: AlignedVec<TreeNode, 64>,
+        leaf_vector_dim: u32,
+        leaf_values: Option<AlignedVec<f64, 64>>,
+        stats: Option<Vec<TreeNodeStat>>,
+        cat_bitsets: Vec<u64>,
+    ) -> Result<Self> {
         let meta =
             validate_flat_tree_parts(n_features, nodes.as_slice(), stats.as_deref(), &cat_bitsets)?;
+        validate_flat_leaf_vector_slab(
+            meta.num_leaves,
+            leaf_vector_dim,
+            leaf_values.as_ref().map(AlignedVec::as_slice),
+        )?;
         Ok(Self {
             n_features,
             num_leaves: meta.num_leaves,
             max_depth: meta.max_depth,
+            leaf_vector_dim,
             has_categorical: meta.has_categorical,
             has_extended_routing: meta.has_extended_routing,
             has_strict_lt: meta.has_strict_lt,
@@ -846,12 +968,13 @@ impl FlatTree {
             has_zero_as_missing: meta.has_zero_as_missing,
             nodes,
             leaf_node_indices: meta.leaf_node_indices,
+            leaf_values,
             stats,
             cat_bitsets,
         })
     }
 
-    /// Constructs a validated single-leaf constant stump tree predicting `leaf_value`.
+    /// Constructs a validated single-leaf scalar constant stump tree predicting `leaf_value`.
     pub fn try_stump(
         n_features: usize,
         leaf_value: f64,
@@ -860,6 +983,39 @@ impl FlatTree {
         let root = TreeNode::leaf(leaf_value, 0, 0);
         let stats = stat.map(|s| vec![s]);
         Self::try_new(n_features, &[root], stats, Vec::new())
+    }
+
+    /// Constructs a validated single-leaf constant stump tree predicting `leaf_values`
+    /// (`len >= 1`; stores inline when `len == 1` and in the vector-leaf slab when `len >= 2`).
+    pub fn try_vector_stump(
+        n_features: usize,
+        leaf_values: &[f64],
+        stat: Option<TreeNodeStat>,
+    ) -> Result<Self> {
+        const CTX: &str = "FlatTree::try_vector_stump";
+        if leaf_values.is_empty() {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: "leaf_values must contain at least 1 output".to_string(),
+            });
+        }
+        let dim = u32::try_from(leaf_values.len()).map_err(|_| ArborError::InvalidData {
+            context: CTX,
+            reason: format!("leaf_values.len() ({}) exceeds u32::MAX", leaf_values.len()),
+        })?;
+        if dim == 1 {
+            return Self::try_stump(n_features, leaf_values[0], stat);
+        }
+        let root = TreeNode::leaf(0.0, 0, 0);
+        let stats = stat.map(|s| vec![s]);
+        Self::try_new_vector(
+            n_features,
+            &[root],
+            dim,
+            Some(leaf_values),
+            stats,
+            Vec::new(),
+        )
     }
 
     /// Number of input features expected by this tree (`>= 1`).
@@ -878,6 +1034,45 @@ impl FlatTree {
     #[inline]
     pub const fn max_depth(&self) -> u32 {
         self.max_depth
+    }
+
+    /// Per-leaf output vector dimensionality (`1` for scalar trees, `K >= 2` for vector-leaf trees).
+    #[inline]
+    pub const fn leaf_vector_dim(&self) -> u32 {
+        self.leaf_vector_dim
+    }
+
+    /// Optional contiguous `num_leaves * leaf_vector_dim` vector-leaf slab (`None` when
+    /// `leaf_vector_dim == 1`, `Some` when `leaf_vector_dim >= 2`).
+    #[inline]
+    pub fn leaf_values(&self) -> Option<&[f64]> {
+        self.leaf_values.as_ref().map(AlignedVec::as_slice)
+    }
+
+    /// Optional 64-byte aligned vector-leaf slab (`None` when `leaf_vector_dim == 1`).
+    #[inline]
+    pub fn leaf_values_aligned(&self) -> Option<&AlignedVec<f64, 64>> {
+        self.leaf_values.as_ref()
+    }
+
+    /// Returns the output slice of length `leaf_vector_dim()` for dense leaf identifier
+    /// `leaf_id` (`0..num_leaves()`), or `None` if `leaf_id >= num_leaves()`.
+    #[inline]
+    pub fn leaf_value_slice(&self, leaf_id: u32) -> Option<&[f64]> {
+        let lid = leaf_id as usize;
+        if lid >= self.num_leaves as usize {
+            return None;
+        }
+        if let Some(slab) = &self.leaf_values {
+            let k = self.leaf_vector_dim as usize;
+            let start = lid * k;
+            Some(&slab.as_slice()[start..start + k])
+        } else {
+            let node_idx = self.leaf_node_indices[lid] as usize;
+            Some(core::slice::from_ref(
+                &self.nodes.as_slice()[node_idx].threshold_or_value,
+            ))
+        }
     }
 
     /// Total number of nodes (internal + leaves, always odd and `>= 1`).
@@ -980,6 +1175,18 @@ impl FlatTree {
                 }
             }
         }
+        if let Some(slab) = &self.leaf_values {
+            for (idx, &val) in slab.as_slice().iter().enumerate() {
+                let scaled = canonicalize_f64(val * factor);
+                if !scaled.is_finite() {
+                    return Err(ArborError::InvalidFloat {
+                        context,
+                        index: idx,
+                        value: scaled,
+                    });
+                }
+            }
+        }
         if let Some(stats) = &self.stats {
             for (idx, stat) in stats.iter().enumerate() {
                 let scaled = canonicalize_f64(stat.base_value * factor);
@@ -1002,6 +1209,11 @@ impl FlatTree {
                 node.threshold_or_value = canonicalize_f64(node.threshold_or_value * factor);
             }
         }
+        if let Some(slab) = &mut self.leaf_values {
+            for val in slab.as_mut_slice() {
+                *val = canonicalize_f64(*val * factor);
+            }
+        }
         if let Some(stats) = &mut self.stats {
             for stat in stats.iter_mut() {
                 stat.base_value = canonicalize_f64(stat.base_value * factor);
@@ -1012,9 +1224,10 @@ impl FlatTree {
     /// Scales every leaf prediction value and every [`TreeNodeStat::base_value`] in place by
     /// `factor` (canonicalizing `-0.0` to `+0.0`).
     ///
-    /// Performs an atomic finiteness preflight across `factor`, all leaves, and all stats before
-    /// mutating any node: if `factor` is non-finite or any scaled value overflows to `±inf`,
-    /// returns [`ArborError::InvalidFloat`] leaving the tree completely unmodified.
+    /// Performs an atomic finiteness preflight across `factor`, all leaves, any vector-leaf slab,
+    /// and all stats before mutating any node: if `factor` is non-finite or any scaled value
+    /// overflows to `±inf`, returns [`ArborError::InvalidFloat`] leaving the tree completely
+    /// unmodified.
     pub fn scale_leaves(&mut self, factor: f64) -> Result<()> {
         self.check_scale_leaves(factor, "FlatTree::scale_leaves")?;
         self.apply_scale_leaves_unchecked(factor);
@@ -1022,90 +1235,1141 @@ impl FlatTree {
     }
 }
 
-/// Ordered ensemble of validated [`FlatTree`]s with base margins and prediction link transform.
+/// Bitmask of valid [`ObliviousSplit::flags`] bits (`NODE_FLAGS_KNOWN_MASK` without
+/// `NODE_FLAG_IS_LEAF`).
+const OBLIVIOUS_SPLIT_FLAGS_MASK: u8 = NODE_FLAGS_KNOWN_MASK & !NODE_FLAG_IS_LEAF;
+
+/// Cache-aligned single-level split descriptor for an [`ObliviousTree`] (`32` bytes, zero
+/// implicit padding, exact 2 splits per 64-byte cache line).
 ///
-/// For single-output models (`num_outputs == 1`), every tree contributes to output `0`.
-/// For multi-output models (`num_outputs > 1`), tree `t` contributes to output `t % num_outputs`.
+/// Reuses the exact `NODE_FLAG_*` routing bitflags of [`TreeNode`] (excluding
+/// [`NODE_FLAG_IS_LEAF`]).
+#[repr(C, align(32))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ObliviousSplit {
+    /// Numerical split threshold (`fval <= threshold` -> left unless [`NODE_FLAG_STRICT_LT`]),
+    /// or `0.0` for categorical splits.
+    pub threshold: f64,
+    /// Zero-based feature index (`0..n_features`).
+    pub feature: u32,
+    /// Start index into [`ObliviousTree::cat_bitsets`] (`u64` words) for categorical splits (`0`
+    /// otherwise).
+    pub cat_bitset_offset: u32,
+    /// Word length in [`ObliviousTree::cat_bitsets`] for categorical splits (`0` otherwise).
+    pub cat_bitset_words: u16,
+    /// Packed `NODE_FLAG_*` routing flags (never sets [`NODE_FLAG_IS_LEAF`]).
+    pub flags: u8,
+    /// Reserved zero-initialized bytes ensuring a padding-free 32-byte layout.
+    pub reserved: [u8; 13],
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<ObliviousSplit>() == 32);
+    assert!(core::mem::align_of::<ObliviousSplit>() == 32);
+    assert!(core::mem::offset_of!(ObliviousSplit, threshold) == 0);
+    assert!(core::mem::offset_of!(ObliviousSplit, feature) == 8);
+    assert!(core::mem::offset_of!(ObliviousSplit, cat_bitset_offset) == 12);
+    assert!(core::mem::offset_of!(ObliviousSplit, cat_bitset_words) == 16);
+    assert!(core::mem::offset_of!(ObliviousSplit, flags) == 18);
+    assert!(core::mem::offset_of!(ObliviousSplit, reserved) == 19);
+};
+
+impl ObliviousSplit {
+    /// Constructs a numerical level split (`fval <= threshold` routes left; `NaN` routes left
+    /// iff `default_left`).
+    #[inline]
+    pub const fn numerical(feature: u32, threshold: f64, default_left: bool) -> Self {
+        let flags = if default_left {
+            NODE_FLAG_DEFAULT_LEFT
+        } else {
+            0
+        };
+        Self {
+            threshold,
+            feature,
+            cat_bitset_offset: 0,
+            cat_bitset_words: 0,
+            flags,
+            reserved: [0u8; 13],
+        }
+    }
+
+    /// Constructs a numerical level split with explicit extended routing flags.
+    #[inline]
+    pub const fn numerical_with_flags(
+        feature: u32,
+        threshold: f64,
+        default_left: bool,
+        strict_lt: bool,
+        zero_as_missing: bool,
+    ) -> Self {
+        let mut flags = 0u8;
+        if default_left {
+            flags |= NODE_FLAG_DEFAULT_LEFT;
+        }
+        if strict_lt {
+            flags |= NODE_FLAG_STRICT_LT;
+        }
+        if zero_as_missing {
+            flags |= NODE_FLAG_ZERO_AS_MISSING;
+        }
+        Self {
+            threshold,
+            feature,
+            cat_bitset_offset: 0,
+            cat_bitset_words: 0,
+            flags,
+            reserved: [0u8; 13],
+        }
+    }
+
+    /// Constructs a categorical level split referencing
+    /// `cat_bitsets[cat_bitset_offset .. cat_bitset_offset + cat_bitset_words]`.
+    #[inline]
+    pub const fn categorical(
+        feature: u32,
+        cat_bitset_offset: u32,
+        cat_bitset_words: u16,
+        default_left: bool,
+    ) -> Self {
+        let flags = NODE_FLAG_CATEGORICAL
+            | if default_left {
+                NODE_FLAG_DEFAULT_LEFT
+            } else {
+                0
+            };
+        Self {
+            threshold: 0.0,
+            feature,
+            cat_bitset_offset,
+            cat_bitset_words,
+            flags,
+            reserved: [0u8; 13],
+        }
+    }
+
+    /// Constructs a categorical level split using right-going bitset semantics
+    /// ([`NODE_FLAG_CAT_RIGHT_BITSET`]).
+    #[inline]
+    pub const fn categorical_right_bitset(
+        feature: u32,
+        cat_bitset_offset: u32,
+        cat_bitset_words: u16,
+        default_left: bool,
+    ) -> Self {
+        let flags = NODE_FLAG_CATEGORICAL
+            | NODE_FLAG_CAT_RIGHT_BITSET
+            | if default_left {
+                NODE_FLAG_DEFAULT_LEFT
+            } else {
+                0
+            };
+        Self {
+            threshold: 0.0,
+            feature,
+            cat_bitset_offset,
+            cat_bitset_words,
+            flags,
+            reserved: [0u8; 13],
+        }
+    }
+
+    /// Returns `true` if missing (`NaN` / unseen category) values route left (`bit = 0`).
+    #[inline]
+    pub const fn default_left(&self) -> bool {
+        (self.flags & NODE_FLAG_DEFAULT_LEFT) != 0
+    }
+
+    /// Returns `true` if this level split evaluates a categorical bitset.
+    #[inline]
+    pub const fn is_categorical(&self) -> bool {
+        (self.flags & NODE_FLAG_CATEGORICAL) != 0
+    }
+
+    /// Returns `true` if this numerical split uses strict `fval < threshold` comparison.
+    #[inline]
+    pub const fn is_strict_lt(&self) -> bool {
+        (self.flags & NODE_FLAG_STRICT_LT) != 0
+    }
+
+    /// Returns `true` if this numerical split treats `|fval| <= 1e-35_f32 as f64` as missing.
+    #[inline]
+    pub const fn is_zero_as_missing(&self) -> bool {
+        (self.flags & NODE_FLAG_ZERO_AS_MISSING) != 0
+    }
+
+    /// Returns `true` if this categorical split encodes the right-going category set.
+    #[inline]
+    pub const fn is_cat_right_bitset(&self) -> bool {
+        (self.flags & NODE_FLAG_CAT_RIGHT_BITSET) != 0
+    }
+
+    /// Returns `true` if this split sets any extended routing flag.
+    #[inline]
+    pub const fn has_extended_routing(&self) -> bool {
+        (self.flags & NODE_FLAGS_EXTENDED_MASK) != 0
+    }
+
+    /// Returns the numerical split threshold (valid for numerical splits).
+    #[inline]
+    pub const fn threshold(&self) -> f64 {
+        self.threshold
+    }
+
+    /// Returns the zero-based feature index.
+    #[inline]
+    pub const fn feature(&self) -> u32 {
+        self.feature
+    }
+}
+
+/// Cold per-leaf cover statistics for an [`ObliviousTree`] (length `1 << depth`).
+///
+/// Unlike greedy [`FlatTree`] (`sample_count >= 1`), symmetric split intersections legitimately
+/// produce empty leaf cells with `sample_count == 0` and `sum_hess == 0.0`. Across all `2^D`
+/// leaves of an [`ObliviousTree`], `sum(sample_count) >= 1` is enforced.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ObliviousLeafStat {
+    /// Hessian sum (GBDT cover) or weighted sample count reaching this leaf cell (`>= 0.0`;
+    /// strictly `0.0` whenever `sample_count == 0`).
+    pub sum_hess: f64,
+    /// Exact training sample count reaching this leaf cell (`>= 0`).
+    pub sample_count: u32,
+}
+
+/// Summary extracted during [`validate_oblivious_tree_parts`].
+struct ValidatedObliviousMeta {
+    has_categorical: bool,
+    has_extended_routing: bool,
+    has_strict_lt: bool,
+    has_le_numerical: bool,
+    has_zero_as_missing: bool,
+}
+
+/// Validates all structural, numerical, categorical, vector-leaf, anti-OOM, and leaf-stat
+/// invariants of an [`ObliviousTree`].
+fn validate_oblivious_tree_parts(
+    n_features: usize,
+    splits: &[ObliviousSplit],
+    leaf_values: &[f64],
+    leaf_vector_dim: u32,
+    cat_bitsets: &[u64],
+    leaf_stats: Option<&[ObliviousLeafStat]>,
+    level_split_gains: Option<&[f64]>,
+) -> Result<ValidatedObliviousMeta> {
+    const CTX: &str = "ObliviousTree::try_new";
+
+    if n_features == 0 {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: "n_features must be >= 1, got 0".to_string(),
+        });
+    }
+    if u32::try_from(n_features).is_err() {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!("n_features ({n_features}) exceeds u32::MAX"),
+        });
+    }
+    let depth = splits.len();
+    if depth > MAX_OBLIVIOUS_DEPTH {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!(
+                "oblivious tree depth ({depth}) exceeds MAX_OBLIVIOUS_DEPTH ({MAX_OBLIVIOUS_DEPTH})"
+            ),
+        });
+    }
+    if leaf_vector_dim == 0 {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: "leaf_vector_dim must be >= 1, got 0".to_string(),
+        });
+    }
+
+    let num_leaves = 1usize << depth;
+    let k = usize::try_from(leaf_vector_dim).map_err(|_| ArborError::InvalidData {
+        context: CTX,
+        reason: format!("leaf_vector_dim ({leaf_vector_dim}) overflows usize"),
+    })?;
+    let expected_vals = num_leaves
+        .checked_mul(k)
+        .ok_or_else(|| ArborError::InvalidData {
+            context: CTX,
+            reason: format!("num_leaves ({num_leaves}) * leaf_vector_dim ({k}) overflows usize"),
+        })?;
+    let expected_bytes = expected_vals
+        .checked_mul(core::mem::size_of::<f64>())
+        .ok_or_else(|| ArborError::InvalidData {
+            context: CTX,
+            reason: format!(
+                "oblivious leaf_values byte size ({expected_vals} * 8) overflows usize"
+            ),
+        })?;
+    if expected_bytes > isize::MAX as usize {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!(
+                "oblivious leaf_values byte size ({expected_bytes}) exceeds maximum allocation size"
+            ),
+        });
+    }
+    if leaf_values.len() != expected_vals {
+        return Err(ArborError::ShapeMismatch {
+            context: "ObliviousTree::leaf_values",
+            expected: expected_vals,
+            actual: leaf_values.len(),
+        });
+    }
+    validate_finite_slice_f64("ObliviousTree::leaf_values", leaf_values)?;
+
+    let mut has_categorical = false;
+    let mut has_extended_routing = false;
+    let mut has_strict_lt = false;
+    let mut has_le_numerical = false;
+    let mut has_zero_as_missing = false;
+
+    for (lvl, split) in splits.iter().enumerate() {
+        if (split.flags & NODE_FLAG_IS_LEAF) != 0 {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "oblivious split level {lvl} must not set NODE_FLAG_IS_LEAF (flags=0x{:02x})",
+                    split.flags
+                ),
+            });
+        }
+        if (split.flags & !OBLIVIOUS_SPLIT_FLAGS_MASK) != 0 {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "oblivious split level {lvl} has unknown flag bits: 0x{:02x}",
+                    split.flags
+                ),
+            });
+        }
+        if split.reserved != [0u8; 13] {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!("oblivious split level {lvl} reserved bytes must be all zeros"),
+            });
+        }
+        let feat = split.feature as usize;
+        if feat >= n_features {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "oblivious split level {lvl} feature index {feat} out of bounds for n_features={n_features}"
+                ),
+            });
+        }
+
+        if split.is_categorical() {
+            has_categorical = true;
+            if (split.flags & (NODE_FLAG_STRICT_LT | NODE_FLAG_ZERO_AS_MISSING)) != 0 {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "categorical oblivious split level {lvl} must not set numerical-only flags (flags=0x{:02x})",
+                        split.flags
+                    ),
+                });
+            }
+            if split.threshold.is_nan() || split.threshold != 0.0 {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "categorical oblivious split level {lvl} must have threshold == 0.0, got {}",
+                        split.threshold
+                    ),
+                });
+            }
+            if split.cat_bitset_words == 0 {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "categorical oblivious split level {lvl} must have cat_bitset_words >= 1, got 0"
+                    ),
+                });
+            }
+            let offset =
+                usize::try_from(split.cat_bitset_offset).map_err(|_| ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "categorical oblivious split level {lvl} cat_bitset_offset overflows usize"
+                    ),
+                })?;
+            let words = usize::from(split.cat_bitset_words);
+            let end = offset
+                .checked_add(words)
+                .ok_or_else(|| ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "categorical oblivious split level {lvl} cat_bitset range ({offset} + {words}) overflows usize"
+                    ),
+                })?;
+            if end > cat_bitsets.len() {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "categorical oblivious split level {lvl} cat_bitset range {offset}..{end} exceeds cat_bitsets.len() ({})",
+                        cat_bitsets.len()
+                    ),
+                });
+            }
+        } else {
+            if (split.flags & NODE_FLAG_CAT_RIGHT_BITSET) != 0 {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "numerical oblivious split level {lvl} must not set categorical-only flag FLAG_CAT_RIGHT_BITSET (flags=0x{:02x})",
+                        split.flags
+                    ),
+                });
+            }
+            if split.threshold.is_nan() || split.threshold == f64::NEG_INFINITY {
+                return Err(ArborError::InvalidFloat {
+                    context: "ObliviousTree::threshold",
+                    index: lvl,
+                    value: split.threshold,
+                });
+            }
+            if split.cat_bitset_offset != 0 || split.cat_bitset_words != 0 {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "numerical oblivious split level {lvl} must have zero cat_bitset_offset and cat_bitset_words"
+                    ),
+                });
+            }
+            if split.is_strict_lt() {
+                has_strict_lt = true;
+            } else {
+                has_le_numerical = true;
+            }
+            if split.is_zero_as_missing() {
+                has_zero_as_missing = true;
+            }
+        }
+        has_extended_routing |= split.has_extended_routing();
+    }
+
+    if let Some(stats) = leaf_stats {
+        if stats.len() != num_leaves {
+            return Err(ArborError::ShapeMismatch {
+                context: "ObliviousTree::leaf_stats",
+                expected: num_leaves,
+                actual: stats.len(),
+            });
+        }
+        let mut total_samples: u64 = 0;
+        for (leaf_idx, stat) in stats.iter().enumerate() {
+            if !stat.sum_hess.is_finite() {
+                return Err(ArborError::InvalidFloat {
+                    context: "ObliviousTree::leaf_stats.sum_hess",
+                    index: leaf_idx,
+                    value: stat.sum_hess,
+                });
+            }
+            if stat.sum_hess < 0.0 {
+                return Err(ArborError::InvalidData {
+                    context: "ObliviousTree::leaf_stats",
+                    reason: format!(
+                        "leaf {leaf_idx} sum_hess must be >= 0.0, got {}",
+                        stat.sum_hess
+                    ),
+                });
+            }
+            if stat.sample_count == 0 && stat.sum_hess != 0.0 {
+                return Err(ArborError::InvalidData {
+                    context: "ObliviousTree::leaf_stats",
+                    reason: format!(
+                        "empty leaf {leaf_idx} (sample_count == 0) must have sum_hess == 0.0, got {}",
+                        stat.sum_hess
+                    ),
+                });
+            }
+            total_samples = total_samples.saturating_add(u64::from(stat.sample_count));
+        }
+        if total_samples == 0 {
+            return Err(ArborError::InvalidData {
+                context: "ObliviousTree::leaf_stats",
+                reason: "sum of sample_count across all oblivious leaves must be >= 1, got 0"
+                    .to_string(),
+            });
+        }
+    }
+
+    if let Some(gains) = level_split_gains {
+        if gains.len() != depth {
+            return Err(ArborError::ShapeMismatch {
+                context: "ObliviousTree::level_split_gains",
+                expected: depth,
+                actual: gains.len(),
+            });
+        }
+        for (lvl, &gain) in gains.iter().enumerate() {
+            if !gain.is_finite() {
+                return Err(ArborError::InvalidFloat {
+                    context: "ObliviousTree::level_split_gains",
+                    index: lvl,
+                    value: gain,
+                });
+            }
+            if gain < 0.0 {
+                return Err(ArborError::InvalidData {
+                    context: "ObliviousTree::level_split_gains",
+                    reason: format!("level {lvl} split gain must be >= 0.0, got {gain}"),
+                });
+            }
+        }
+    }
+
+    Ok(ValidatedObliviousMeta {
+        has_categorical,
+        has_extended_routing,
+        has_strict_lt,
+        has_le_numerical,
+        has_zero_as_missing,
+    })
+}
+
+/// First-class compact symmetric (oblivious) decision tree (`0 <= depth <= MAX_OBLIVIOUS_DEPTH`).
+///
+/// Every level `lvl in 0..depth` applies a single shared [`ObliviousSplit`] across all nodes at
+/// that level. Leaf table `leaf_values` has length `(1 << depth) * leaf_vector_dim` and is
+/// indexed **MSB-first**: starting from `idx = 0`, each level updates
+/// `idx = (idx << 1) | usize::from(!goes_left)` so `idx >> (depth - lvl)` is the exact ancestor
+/// cell index at level `lvl`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ObliviousTree {
+    n_features: usize,
+    leaf_vector_dim: u32,
+    has_categorical: bool,
+    has_extended_routing: bool,
+    has_strict_lt: bool,
+    has_le_numerical: bool,
+    has_zero_as_missing: bool,
+    splits: AlignedVec<ObliviousSplit, 64>,
+    leaf_values: AlignedVec<f64, 64>,
+    cat_bitsets: Vec<u64>,
+    leaf_stats: Option<Vec<ObliviousLeafStat>>,
+    level_split_gains: Option<Vec<f64>>,
+}
+
+impl ObliviousTree {
+    /// Constructs a validated [`ObliviousTree`], copying `splits` and `leaf_values` into
+    /// 64-byte aligned [`AlignedVec`] buffers.
+    pub fn try_new(
+        n_features: usize,
+        splits: &[ObliviousSplit],
+        leaf_values: &[f64],
+        leaf_vector_dim: u32,
+        cat_bitsets: Vec<u64>,
+        leaf_stats: Option<Vec<ObliviousLeafStat>>,
+        level_split_gains: Option<Vec<f64>>,
+    ) -> Result<Self> {
+        let meta = validate_oblivious_tree_parts(
+            n_features,
+            splits,
+            leaf_values,
+            leaf_vector_dim,
+            &cat_bitsets,
+            leaf_stats.as_deref(),
+            level_split_gains.as_deref(),
+        )?;
+        let mut aligned_splits = AlignedVec::<ObliviousSplit, 64>::try_with_capacity(splits.len())?;
+        for &s in splits {
+            aligned_splits.try_push(s)?;
+        }
+        let mut aligned_leaves = AlignedVec::<f64, 64>::try_with_capacity(leaf_values.len())?;
+        for &v in leaf_values {
+            aligned_leaves.try_push(v)?;
+        }
+        Ok(Self {
+            n_features,
+            leaf_vector_dim,
+            has_categorical: meta.has_categorical,
+            has_extended_routing: meta.has_extended_routing,
+            has_strict_lt: meta.has_strict_lt,
+            has_le_numerical: meta.has_le_numerical,
+            has_zero_as_missing: meta.has_zero_as_missing,
+            splits: aligned_splits,
+            leaf_values: aligned_leaves,
+            cat_bitsets,
+            leaf_stats,
+            level_split_gains,
+        })
+    }
+
+    /// Constructs a validated [`ObliviousTree`] by taking ownership of pre-populated 64-byte
+    /// aligned split and leaf-value buffers without copying.
+    pub fn try_from_aligned(
+        n_features: usize,
+        splits: AlignedVec<ObliviousSplit, 64>,
+        leaf_values: AlignedVec<f64, 64>,
+        leaf_vector_dim: u32,
+        cat_bitsets: Vec<u64>,
+        leaf_stats: Option<Vec<ObliviousLeafStat>>,
+        level_split_gains: Option<Vec<f64>>,
+    ) -> Result<Self> {
+        let meta = validate_oblivious_tree_parts(
+            n_features,
+            splits.as_slice(),
+            leaf_values.as_slice(),
+            leaf_vector_dim,
+            &cat_bitsets,
+            leaf_stats.as_deref(),
+            level_split_gains.as_deref(),
+        )?;
+        Ok(Self {
+            n_features,
+            leaf_vector_dim,
+            has_categorical: meta.has_categorical,
+            has_extended_routing: meta.has_extended_routing,
+            has_strict_lt: meta.has_strict_lt,
+            has_le_numerical: meta.has_le_numerical,
+            has_zero_as_missing: meta.has_zero_as_missing,
+            splits,
+            leaf_values,
+            cat_bitsets,
+            leaf_stats,
+            level_split_gains,
+        })
+    }
+
+    /// Constructs a validated depth-0 constant stump [`ObliviousTree`] predicting `leaf_values`.
+    pub fn try_stump(
+        n_features: usize,
+        leaf_values: &[f64],
+        leaf_stat: Option<ObliviousLeafStat>,
+    ) -> Result<Self> {
+        const CTX: &str = "ObliviousTree::try_stump";
+        if leaf_values.is_empty() {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: "leaf_values must contain at least 1 output".to_string(),
+            });
+        }
+        let dim = u32::try_from(leaf_values.len()).map_err(|_| ArborError::InvalidData {
+            context: CTX,
+            reason: format!("leaf_values.len() ({}) exceeds u32::MAX", leaf_values.len()),
+        })?;
+        let stats = leaf_stat.map(|s| vec![s]);
+        Self::try_new(n_features, &[], leaf_values, dim, Vec::new(), stats, None)
+    }
+
+    /// Number of input features expected by this tree (`>= 1`).
+    #[inline]
+    pub const fn n_features(&self) -> usize {
+        self.n_features
+    }
+
+    /// Tree depth (`0..=MAX_OBLIVIOUS_DEPTH`).
+    #[inline]
+    pub fn depth(&self) -> usize {
+        self.splits.len()
+    }
+
+    /// Maximum depth as `u32` (identical to [`Self::depth`]).
+    #[inline]
+    pub fn max_depth(&self) -> u32 {
+        self.splits.len() as u32
+    }
+
+    /// Number of terminal leaves (`1 << depth()`).
+    #[inline]
+    pub fn num_leaves(&self) -> u32 {
+        1u32 << self.splits.len()
+    }
+
+    /// Equivalent implicit complete binary tree node count (`(1 << (depth() + 1)) - 1`).
+    #[inline]
+    pub fn num_nodes(&self) -> usize {
+        (1usize << (self.splits.len() + 1)) - 1
+    }
+
+    /// Per-leaf output vector dimensionality (`>= 1`).
+    #[inline]
+    pub const fn leaf_vector_dim(&self) -> u32 {
+        self.leaf_vector_dim
+    }
+
+    /// Slice of shared per-level splits (length `== depth()`).
+    #[inline]
+    pub fn splits(&self) -> &[ObliviousSplit] {
+        self.splits.as_slice()
+    }
+
+    /// Underlying 64-byte aligned split storage.
+    #[inline]
+    pub fn splits_aligned(&self) -> &AlignedVec<ObliviousSplit, 64> {
+        &self.splits
+    }
+
+    /// Contiguous MSB-first leaf value table of length `(1 << depth()) * leaf_vector_dim()`.
+    #[inline]
+    pub fn leaf_values(&self) -> &[f64] {
+        self.leaf_values.as_slice()
+    }
+
+    /// Underlying 64-byte aligned leaf value storage.
+    #[inline]
+    pub fn leaf_values_aligned(&self) -> &AlignedVec<f64, 64> {
+        &self.leaf_values
+    }
+
+    /// Returns the output slice of length `leaf_vector_dim()` for MSB-first leaf index `leaf_id`
+    /// (`0..num_leaves()`), or `None` if `leaf_id >= num_leaves()`.
+    #[inline]
+    pub fn leaf_value_slice(&self, leaf_id: u32) -> Option<&[f64]> {
+        let lid = leaf_id as usize;
+        if lid >= (1usize << self.splits.len()) {
+            return None;
+        }
+        let k = self.leaf_vector_dim as usize;
+        let start = lid * k;
+        Some(&self.leaf_values.as_slice()[start..start + k])
+    }
+
+    /// Packed categorical split bitset words referenced by categorical level splits.
+    #[inline]
+    pub fn cat_bitsets(&self) -> &[u64] {
+        &self.cat_bitsets
+    }
+
+    /// Optional per-leaf cover statistics of length `1 << depth()`.
+    #[inline]
+    pub fn leaf_stats(&self) -> Option<&[ObliviousLeafStat]> {
+        self.leaf_stats.as_deref()
+    }
+
+    /// Optional per-level split gains of length `depth()`.
+    #[inline]
+    pub fn level_split_gains(&self) -> Option<&[f64]> {
+        self.level_split_gains.as_deref()
+    }
+
+    /// Returns `true` if at least one level uses a categorical bitset split.
+    #[inline]
+    pub const fn has_categorical_splits(&self) -> bool {
+        self.has_categorical
+    }
+
+    /// Returns `true` if at least one level sets an extended routing flag.
+    #[inline]
+    pub const fn has_extended_routing(&self) -> bool {
+        self.has_extended_routing
+    }
+
+    /// Returns `true` if at least one numerical level sets [`NODE_FLAG_STRICT_LT`].
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) const fn has_strict_lt_splits(&self) -> bool {
+        self.has_strict_lt
+    }
+
+    /// Returns `true` if at least one numerical level uses `<=` (without `NODE_FLAG_STRICT_LT`).
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) const fn has_le_numerical_splits(&self) -> bool {
+        self.has_le_numerical
+    }
+
+    /// Returns `true` if at least one numerical level sets [`NODE_FLAG_ZERO_AS_MISSING`].
+    #[inline]
+    pub(crate) const fn has_zero_as_missing_splits(&self) -> bool {
+        self.has_zero_as_missing
+    }
+
+    /// Returns `true` iff every level split is pure numerical (`<=` or `<`) without categorical
+    /// bitsets or `NODE_FLAG_ZERO_AS_MISSING`.
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) const fn is_fast_numerical(&self) -> bool {
+        !self.has_categorical && !self.has_zero_as_missing
+    }
+
+    /// Preflights finiteness of scaling every leaf value by `factor` without mutating the tree.
+    fn check_scale_leaves(&self, factor: f64, context: &'static str) -> Result<()> {
+        if !factor.is_finite() {
+            return Err(ArborError::InvalidFloat {
+                context,
+                index: 0,
+                value: factor,
+            });
+        }
+        for (idx, &val) in self.leaf_values.as_slice().iter().enumerate() {
+            let scaled = canonicalize_f64(val * factor);
+            if !scaled.is_finite() {
+                return Err(ArborError::InvalidFloat {
+                    context,
+                    index: idx,
+                    value: scaled,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies pre-validated leaf scaling in place.
+    fn apply_scale_leaves_unchecked(&mut self, factor: f64) {
+        for val in self.leaf_values.as_mut_slice() {
+            *val = canonicalize_f64(*val * factor);
+        }
+    }
+
+    /// Scales every leaf value in place by `factor` (canonicalizing `-0.0` to `+0.0`).
+    ///
+    /// Performs an atomic finiteness preflight across `factor` and all leaves before mutating:
+    /// on [`ArborError::InvalidFloat`], the tree is left completely unmodified.
+    pub fn scale_leaves(&mut self, factor: f64) -> Result<()> {
+        self.check_scale_leaves(factor, "ObliviousTree::scale_leaves")?;
+        self.apply_scale_leaves_unchecked(factor);
+        Ok(())
+    }
+
+    /// Losslessly materializes this compact [`ObliviousTree`] into an explicit complete-binary
+    /// [`FlatTree`] preserving exact MSB-first traversal parity for both scalar (`K == 1`) and
+    /// vector-leaf (`K >= 2`) trees.
+    ///
+    /// When `leaf_stats` is present and every leaf has `sample_count >= 1` (no empty symmetric
+    /// cells) without integer or float overflow during bottom-up aggregation, exact per-node
+    /// [`TreeNodeStat`]s are populated. Whenever any symmetric cell is empty (`sample_count == 0`),
+    /// `stats` is omitted (`None`) rather than fabricating artificial sample counts.
+    pub fn to_flat_tree(&self) -> Result<FlatTree> {
+        let depth = self.depth();
+        let num_leaves = 1usize << depth;
+        let num_internal = num_leaves - 1;
+        let total_nodes = num_internal + num_leaves;
+
+        let mut nodes = AlignedVec::<TreeNode, 64>::try_with_capacity(total_nodes)?;
+        for lvl in 0..depth {
+            let split = self.splits[lvl];
+            let level_nodes = 1usize << lvl;
+            let level_start = level_nodes - 1;
+            let depth_u8 = lvl as u8;
+            for c in 0..level_nodes {
+                let u = level_start + c;
+                let lc = (2 * u + 1) as u32;
+                let rc = (2 * u + 2) as u32;
+                nodes.try_push(TreeNode {
+                    threshold_or_value: split.threshold,
+                    left_child: lc,
+                    right_child_or_leaf_id: rc,
+                    feature: split.feature,
+                    cat_bitset_offset: split.cat_bitset_offset,
+                    cat_bitset_words: split.cat_bitset_words,
+                    flags: split.flags,
+                    depth: depth_u8,
+                    reserved: 0,
+                })?;
+            }
+        }
+
+        let leaf_depth_u8 = depth as u8;
+        let k = self.leaf_vector_dim;
+        if k == 1 {
+            for leaf_id in 0..num_leaves {
+                nodes.try_push(TreeNode::leaf(
+                    self.leaf_values[leaf_id],
+                    leaf_id as u32,
+                    leaf_depth_u8,
+                ))?;
+            }
+        } else {
+            for leaf_id in 0..num_leaves {
+                nodes.try_push(TreeNode::leaf(0.0, leaf_id as u32, leaf_depth_u8))?;
+            }
+        }
+
+        let flat_stats = self.materialize_flat_stats(num_internal, num_leaves);
+        let flat_leaf_values = if k == 1 {
+            None
+        } else {
+            let mut slab = AlignedVec::<f64, 64>::try_with_capacity(self.leaf_values.len())?;
+            for &v in self.leaf_values.as_slice() {
+                slab.try_push(v)?;
+            }
+            Some(slab)
+        };
+
+        FlatTree::try_from_aligned_vector(
+            self.n_features,
+            nodes,
+            k,
+            flat_leaf_values,
+            flat_stats,
+            self.cat_bitsets.clone(),
+        )
+    }
+
+    /// Aggregates per-leaf [`ObliviousLeafStat`] bottom-up into [`TreeNodeStat`] iff every leaf
+    /// is non-empty (`sample_count >= 1`) and all aggregated counts and Hessian sums stay valid.
+    fn materialize_flat_stats(
+        &self,
+        num_internal: usize,
+        num_leaves: usize,
+    ) -> Option<Vec<TreeNodeStat>> {
+        let leaf_stats = self.leaf_stats.as_deref()?;
+        if leaf_stats.iter().any(|s| s.sample_count == 0) {
+            return None;
+        }
+        let total_nodes = num_internal + num_leaves;
+        let mut stats = vec![
+            TreeNodeStat {
+                sum_hess: 0.0,
+                base_value: 0.0,
+                split_gain: 0.0,
+                sample_count: 1,
+                parent: LEAF_NODE_INDEX,
+            };
+            total_nodes
+        ];
+        let is_scalar = self.leaf_vector_dim == 1;
+        for (leaf_id, st) in leaf_stats.iter().enumerate() {
+            let u = num_internal + leaf_id;
+            let parent = if u == 0 {
+                LEAF_NODE_INDEX
+            } else {
+                ((u - 1) / 2) as u32
+            };
+            stats[u] = TreeNodeStat {
+                sum_hess: st.sum_hess,
+                base_value: if is_scalar {
+                    self.leaf_values[leaf_id]
+                } else {
+                    0.0
+                },
+                split_gain: 0.0,
+                sample_count: st.sample_count,
+                parent,
+            };
+        }
+        for u in (0..num_internal).rev() {
+            let lc = 2 * u + 1;
+            let rc = 2 * u + 2;
+            let sample_count = stats[lc].sample_count.checked_add(stats[rc].sample_count)?;
+            let sum_hess = stats[lc].sum_hess + stats[rc].sum_hess;
+            if !sum_hess.is_finite() {
+                return None;
+            }
+            let base_value = if is_scalar {
+                if sum_hess > 0.0 {
+                    let w = (stats[lc].sum_hess * stats[lc].base_value
+                        + stats[rc].sum_hess * stats[rc].base_value)
+                        / sum_hess;
+                    if !w.is_finite() {
+                        return None;
+                    }
+                    w
+                } else {
+                    let total_c = f64::from(sample_count);
+                    let w = (f64::from(stats[lc].sample_count) * stats[lc].base_value
+                        + f64::from(stats[rc].sample_count) * stats[rc].base_value)
+                        / total_c;
+                    if !w.is_finite() {
+                        return None;
+                    }
+                    w
+                }
+            } else {
+                0.0
+            };
+            let parent = if u == 0 {
+                LEAF_NODE_INDEX
+            } else {
+                ((u - 1) / 2) as u32
+            };
+            stats[u] = TreeNodeStat {
+                sum_hess,
+                base_value,
+                split_gain: 0.0,
+                sample_count,
+                parent,
+            };
+        }
+        Some(stats)
+    }
+}
+
+/// Homogeneous backing storage for [`TreeEnsemble`].
+#[derive(Clone, Debug, PartialEq)]
+enum EnsembleStorage {
+    Flat(Vec<FlatTree>),
+    Oblivious(Vec<ObliviousTree>),
+}
+
+/// Borrowed typed view over a [`TreeEnsemble`]'s homogeneous tree storage.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EnsembleTrees<'a> {
+    /// Ensemble stores greedy/general [`FlatTree`]s.
+    Flat(&'a [FlatTree]),
+    /// Ensemble stores symmetric [`ObliviousTree`]s.
+    Oblivious(&'a [ObliviousTree]),
+}
+
+impl EnsembleTrees<'_> {
+    /// Returns the number of trees in this ensemble view.
+    #[inline]
+    pub const fn len(&self) -> usize {
+        match self {
+            Self::Flat(t) => t.len(),
+            Self::Oblivious(t) => t.len(),
+        }
+    }
+
+    /// Returns `true` if this ensemble view contains zero trees.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns `true` if this ensemble stores [`ObliviousTree`]s.
+    #[inline]
+    pub const fn is_oblivious(&self) -> bool {
+        matches!(self, Self::Oblivious(_))
+    }
+}
+
+/// Validates [`TreeEnsemble`] header fields and returns `(num_outputs, trees_per_iteration)`.
+fn validate_ensemble_header(
+    context: &'static str,
+    n_features: usize,
+    base_scores: &[f64],
+    post_transform: PostTransform,
+    leaf_vector_dim: u32,
+) -> Result<(usize, usize)> {
+    if n_features == 0 {
+        return Err(ArborError::InvalidData {
+            context,
+            reason: "n_features must be >= 1, got 0".to_string(),
+        });
+    }
+    if u32::try_from(n_features).is_err() {
+        return Err(ArborError::InvalidData {
+            context,
+            reason: format!("n_features ({n_features}) exceeds u32::MAX"),
+        });
+    }
+    if base_scores.is_empty() {
+        return Err(ArborError::InvalidConfig {
+            field: "base_scores",
+            reason: "must contain at least 1 output base score".to_string(),
+        });
+    }
+    validate_finite_slice_f64("TreeEnsemble::base_scores", base_scores)?;
+
+    let num_outputs = base_scores.len();
+    match post_transform {
+        PostTransform::Identity => {}
+        PostTransform::Sigmoid => {
+            if num_outputs != 1 && num_outputs < 3 {
+                return Err(ArborError::InvalidConfig {
+                    field: "post_transform",
+                    reason: format!(
+                        "PostTransform::Sigmoid requires num_outputs == 1 or num_outputs >= 3, got {num_outputs}"
+                    ),
+                });
+            }
+        }
+        PostTransform::Exp => {
+            if num_outputs != 1 {
+                return Err(ArborError::InvalidConfig {
+                    field: "post_transform",
+                    reason: format!(
+                        "PostTransform::Exp requires num_outputs == 1, got {num_outputs}"
+                    ),
+                });
+            }
+        }
+        PostTransform::Softmax => {
+            if num_outputs < 3 {
+                return Err(ArborError::InvalidConfig {
+                    field: "post_transform",
+                    reason: format!(
+                        "PostTransform::Softmax requires num_outputs >= 3, got {num_outputs}"
+                    ),
+                });
+            }
+        }
+    }
+
+    let dim = leaf_vector_dim as usize;
+    if leaf_vector_dim == 0 || (dim != 1 && dim != num_outputs) {
+        return Err(ArborError::InvalidConfig {
+            field: "leaf_vector_dim",
+            reason: format!(
+                "leaf_vector_dim must be 1 or num_outputs ({num_outputs}), got {leaf_vector_dim}"
+            ),
+        });
+    }
+    let trees_per_iteration = num_outputs / dim;
+    Ok((num_outputs, trees_per_iteration))
+}
+
+/// Ordered homogeneous ensemble of validated [`FlatTree`]s or [`ObliviousTree`]s with base
+/// margins, uniform `leaf_vector_dim` (`1` or `num_outputs`), and prediction link transform.
+///
+/// Every boosting iteration contributes `trees_per_iteration() == num_outputs() / leaf_vector_dim()`
+/// trees:
+/// - Scalar single-output (`num_outputs == 1, leaf_vector_dim == 1`): `1` tree/iteration.
+/// - Classic multi-output (`num_outputs == K, leaf_vector_dim == 1`): `K` trees/iteration
+///   (tree `t` contributes to output `t % K`).
+/// - Vector-leaf multi-output (`num_outputs == K, leaf_vector_dim == K`): `1` tree/iteration
+///   (each tree contributes to all `K` outputs simultaneously).
 #[derive(Clone, Debug, PartialEq)]
 pub struct TreeEnsemble {
     n_features: usize,
     num_outputs: usize,
+    leaf_vector_dim: u32,
+    trees_per_iteration: usize,
     base_scores: Vec<f64>,
     post_transform: PostTransform,
-    trees: Vec<FlatTree>,
+    storage: EnsembleStorage,
     has_categorical: bool,
     has_extended_routing: bool,
     has_zero_as_missing: bool,
 }
 
 impl TreeEnsemble {
-    /// Constructs a validated [`TreeEnsemble`].
+    /// Constructs a validated [`FlatTree`]-backed [`TreeEnsemble`].
     ///
-    /// Rejects zero or `> u32::MAX` `n_features`, empty or non-finite `base_scores`, incompatible
-    /// `(post_transform, base_scores.len())` combinations, and any tree whose `n_features()`
-    /// differs from `n_features`.
+    /// Infers `leaf_vector_dim` from `trees[0]` when non-empty (defaulting to `1` when empty) and
+    /// enforces uniform `n_features()` and `leaf_vector_dim()` across every tree.
     pub fn try_new(
         n_features: usize,
         base_scores: Vec<f64>,
         post_transform: PostTransform,
         trees: Vec<FlatTree>,
     ) -> Result<Self> {
+        let leaf_vector_dim = trees.first().map_or(1, FlatTree::leaf_vector_dim);
+        Self::try_new_with_leaf_dim(
+            n_features,
+            base_scores,
+            post_transform,
+            leaf_vector_dim,
+            trees,
+        )
+    }
+
+    /// Constructs a validated [`FlatTree`]-backed [`TreeEnsemble`] with explicit uniform
+    /// `leaf_vector_dim` (`1` or `base_scores.len()`).
+    pub fn try_new_with_leaf_dim(
+        n_features: usize,
+        base_scores: Vec<f64>,
+        post_transform: PostTransform,
+        leaf_vector_dim: u32,
+        trees: Vec<FlatTree>,
+    ) -> Result<Self> {
         const CTX: &str = "TreeEnsemble::try_new";
-
-        if n_features == 0 {
-            return Err(ArborError::InvalidData {
-                context: CTX,
-                reason: "n_features must be >= 1, got 0".to_string(),
-            });
-        }
-        if u32::try_from(n_features).is_err() {
-            return Err(ArborError::InvalidData {
-                context: CTX,
-                reason: format!("n_features ({n_features}) exceeds u32::MAX"),
-            });
-        }
-        if base_scores.is_empty() {
-            return Err(ArborError::InvalidConfig {
-                field: "base_scores",
-                reason: "must contain at least 1 output base score".to_string(),
-            });
-        }
-        validate_finite_slice_f64("TreeEnsemble::base_scores", &base_scores)?;
-
-        let num_outputs = base_scores.len();
-        match post_transform {
-            PostTransform::Identity => {}
-            PostTransform::Sigmoid => {
-                if num_outputs != 1 && num_outputs < 3 {
-                    return Err(ArborError::InvalidConfig {
-                        field: "post_transform",
-                        reason: format!(
-                            "PostTransform::Sigmoid requires num_outputs == 1 or num_outputs >= 3, got {num_outputs}"
-                        ),
-                    });
-                }
-            }
-            PostTransform::Exp => {
-                if num_outputs != 1 {
-                    return Err(ArborError::InvalidConfig {
-                        field: "post_transform",
-                        reason: format!(
-                            "PostTransform::Exp requires num_outputs == 1, got {num_outputs}"
-                        ),
-                    });
-                }
-            }
-            PostTransform::Softmax => {
-                if num_outputs < 3 {
-                    return Err(ArborError::InvalidConfig {
-                        field: "post_transform",
-                        reason: format!(
-                            "PostTransform::Softmax requires num_outputs >= 3, got {num_outputs}"
-                        ),
-                    });
-                }
-            }
-        }
+        let (num_outputs, trees_per_iteration) = validate_ensemble_header(
+            CTX,
+            n_features,
+            &base_scores,
+            post_transform,
+            leaf_vector_dim,
+        )?;
 
         let mut has_categorical = false;
         let mut has_extended_routing = false;
@@ -1118,6 +2382,15 @@ impl TreeEnsemble {
                     actual: tree.n_features(),
                 });
             }
+            if tree.leaf_vector_dim() != leaf_vector_dim {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "tree leaf_vector_dim ({}) mismatches ensemble leaf_vector_dim ({leaf_vector_dim})",
+                        tree.leaf_vector_dim()
+                    ),
+                });
+            }
             has_categorical |= tree.has_categorical_splits();
             has_extended_routing |= tree.has_extended_routing();
             has_zero_as_missing |= tree.has_zero_as_missing_splits();
@@ -1126,97 +2399,273 @@ impl TreeEnsemble {
         Ok(Self {
             n_features,
             num_outputs,
+            leaf_vector_dim,
+            trees_per_iteration,
             base_scores,
             post_transform,
-            trees,
+            storage: EnsembleStorage::Flat(trees),
             has_categorical,
             has_extended_routing,
             has_zero_as_missing,
         })
     }
 
-    /// Constructs an empty validated [`TreeEnsemble`] ready for incremental [`Self::push_tree`].
+    /// Constructs a validated [`ObliviousTree`]-backed [`TreeEnsemble`] with explicit uniform
+    /// `leaf_vector_dim` (`1` or `base_scores.len()`).
+    pub fn from_oblivious(
+        n_features: usize,
+        base_scores: Vec<f64>,
+        post_transform: PostTransform,
+        leaf_vector_dim: u32,
+        trees: Vec<ObliviousTree>,
+    ) -> Result<Self> {
+        const CTX: &str = "TreeEnsemble::from_oblivious";
+        let (num_outputs, trees_per_iteration) = validate_ensemble_header(
+            CTX,
+            n_features,
+            &base_scores,
+            post_transform,
+            leaf_vector_dim,
+        )?;
+
+        let mut has_categorical = false;
+        let mut has_extended_routing = false;
+        let mut has_zero_as_missing = false;
+        for tree in &trees {
+            if tree.n_features() != n_features {
+                return Err(ArborError::ShapeMismatch {
+                    context: "TreeEnsemble::oblivious_trees",
+                    expected: n_features,
+                    actual: tree.n_features(),
+                });
+            }
+            if tree.leaf_vector_dim() != leaf_vector_dim {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "oblivious tree leaf_vector_dim ({}) mismatches ensemble leaf_vector_dim ({leaf_vector_dim})",
+                        tree.leaf_vector_dim()
+                    ),
+                });
+            }
+            has_categorical |= tree.has_categorical_splits();
+            has_extended_routing |= tree.has_extended_routing();
+            has_zero_as_missing |= tree.has_zero_as_missing_splits();
+        }
+
+        Ok(Self {
+            n_features,
+            num_outputs,
+            leaf_vector_dim,
+            trees_per_iteration,
+            base_scores,
+            post_transform,
+            storage: EnsembleStorage::Oblivious(trees),
+            has_categorical,
+            has_extended_routing,
+            has_zero_as_missing,
+        })
+    }
+
+    /// Constructs an empty validated scalar [`FlatTree`] [`TreeEnsemble`] ready for incremental
+    /// [`Self::push_tree`].
     pub fn try_empty(
         n_features: usize,
         base_scores: Vec<f64>,
         post_transform: PostTransform,
     ) -> Result<Self> {
-        Self::try_new(n_features, base_scores, post_transform, Vec::new())
+        Self::try_new_with_leaf_dim(n_features, base_scores, post_transform, 1, Vec::new())
     }
 
-    /// Appends a validated [`FlatTree`] to this ensemble.
+    /// Constructs an empty validated [`FlatTree`] [`TreeEnsemble`] with explicit uniform
+    /// `leaf_vector_dim` (`1` or `base_scores.len()`).
+    pub fn try_empty_with_leaf_dim(
+        n_features: usize,
+        base_scores: Vec<f64>,
+        post_transform: PostTransform,
+        leaf_vector_dim: u32,
+    ) -> Result<Self> {
+        Self::try_new_with_leaf_dim(
+            n_features,
+            base_scores,
+            post_transform,
+            leaf_vector_dim,
+            Vec::new(),
+        )
+    }
+
+    /// Constructs an empty validated [`ObliviousTree`] [`TreeEnsemble`] with explicit uniform
+    /// `leaf_vector_dim` (`1` or `base_scores.len()`).
+    pub fn try_empty_oblivious(
+        n_features: usize,
+        base_scores: Vec<f64>,
+        post_transform: PostTransform,
+        leaf_vector_dim: u32,
+    ) -> Result<Self> {
+        Self::from_oblivious(
+            n_features,
+            base_scores,
+            post_transform,
+            leaf_vector_dim,
+            Vec::new(),
+        )
+    }
+
+    /// Appends a validated [`FlatTree`] to a flat-backed ensemble.
     ///
-    /// Returns [`ArborError::ShapeMismatch`] if `tree.n_features() != self.n_features()`.
+    /// Rejects oblivious ensembles, `n_features` mismatch, or `leaf_vector_dim` mismatch.
     pub fn push_tree(&mut self, tree: FlatTree) -> Result<()> {
+        const CTX: &str = "TreeEnsemble::push_tree";
         if tree.n_features() != self.n_features {
             return Err(ArborError::ShapeMismatch {
-                context: "TreeEnsemble::push_tree",
+                context: CTX,
                 expected: self.n_features,
                 actual: tree.n_features(),
             });
         }
+        if tree.leaf_vector_dim() != self.leaf_vector_dim {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "tree leaf_vector_dim ({}) mismatches ensemble leaf_vector_dim ({})",
+                    tree.leaf_vector_dim(),
+                    self.leaf_vector_dim
+                ),
+            });
+        }
+        let EnsembleStorage::Flat(trees) = &mut self.storage else {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: "cannot push FlatTree into an ObliviousTree ensemble".to_string(),
+            });
+        };
         self.has_categorical |= tree.has_categorical_splits();
         self.has_extended_routing |= tree.has_extended_routing();
         self.has_zero_as_missing |= tree.has_zero_as_missing_splits();
-        self.trees.push(tree);
+        trees.push(tree);
+        Ok(())
+    }
+
+    /// Appends a validated [`ObliviousTree`] to an oblivious-backed ensemble.
+    ///
+    /// Rejects flat ensembles, `n_features` mismatch, or `leaf_vector_dim` mismatch.
+    pub fn push_oblivious_tree(&mut self, tree: ObliviousTree) -> Result<()> {
+        const CTX: &str = "TreeEnsemble::push_oblivious_tree";
+        if tree.n_features() != self.n_features {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: self.n_features,
+                actual: tree.n_features(),
+            });
+        }
+        if tree.leaf_vector_dim() != self.leaf_vector_dim {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "oblivious tree leaf_vector_dim ({}) mismatches ensemble leaf_vector_dim ({})",
+                    tree.leaf_vector_dim(),
+                    self.leaf_vector_dim
+                ),
+            });
+        }
+        let EnsembleStorage::Oblivious(trees) = &mut self.storage else {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: "cannot push ObliviousTree into a FlatTree ensemble".to_string(),
+            });
+        };
+        self.has_categorical |= tree.has_categorical_splits();
+        self.has_extended_routing |= tree.has_extended_routing();
+        self.has_zero_as_missing |= tree.has_zero_as_missing_splits();
+        trees.push(tree);
         Ok(())
     }
 
     /// Reserves capacity for at least `additional` more trees without changing logical length.
     pub fn reserve_trees(&mut self, additional: usize) {
-        self.trees.reserve(additional);
+        match &mut self.storage {
+            EnsembleStorage::Flat(trees) => trees.reserve(additional),
+            EnsembleStorage::Oblivious(trees) => trees.reserve(additional),
+        }
     }
 
     /// Truncates the ensemble in-place to the first `keep_trees` trees (`keep_trees <= num_trees()`),
-    /// requiring `keep_trees % num_outputs == 0` so multi-output iterations are never split.
+    /// requiring `keep_trees % trees_per_iteration() == 0` so multi-output iterations are never
+    /// split.
     pub fn truncate_trees(&mut self, keep_trees: usize) -> Result<()> {
-        if keep_trees > self.trees.len() {
+        let current = self.num_trees();
+        if keep_trees > current {
+            return Err(ArborError::InvalidConfig {
+                field: "keep_trees",
+                reason: format!("keep_trees ({keep_trees}) exceeds num_trees ({current})"),
+            });
+        }
+        if !keep_trees.is_multiple_of(self.trees_per_iteration) {
             return Err(ArborError::InvalidConfig {
                 field: "keep_trees",
                 reason: format!(
-                    "keep_trees ({keep_trees}) exceeds num_trees ({})",
-                    self.trees.len()
+                    "keep_trees ({keep_trees}) must be a multiple of trees_per_iteration ({})",
+                    self.trees_per_iteration
                 ),
             });
         }
-        if !keep_trees.is_multiple_of(self.num_outputs) {
-            return Err(ArborError::InvalidConfig {
-                field: "keep_trees",
-                reason: format!(
-                    "keep_trees ({keep_trees}) must be a multiple of num_outputs ({})",
-                    self.num_outputs
-                ),
-            });
+        match &mut self.storage {
+            EnsembleStorage::Flat(trees) => {
+                trees.truncate(keep_trees);
+                self.has_categorical = trees.iter().any(FlatTree::has_categorical_splits);
+                self.has_extended_routing = trees.iter().any(FlatTree::has_extended_routing);
+                self.has_zero_as_missing = trees.iter().any(FlatTree::has_zero_as_missing_splits);
+            }
+            EnsembleStorage::Oblivious(trees) => {
+                trees.truncate(keep_trees);
+                self.has_categorical = trees.iter().any(ObliviousTree::has_categorical_splits);
+                self.has_extended_routing = trees.iter().any(ObliviousTree::has_extended_routing);
+                self.has_zero_as_missing =
+                    trees.iter().any(ObliviousTree::has_zero_as_missing_splits);
+            }
         }
-        self.trees.truncate(keep_trees);
-        self.has_categorical = self.trees.iter().any(FlatTree::has_categorical_splits);
-        self.has_extended_routing = self.trees.iter().any(FlatTree::has_extended_routing);
-        self.has_zero_as_missing = self.trees.iter().any(FlatTree::has_zero_as_missing_splits);
         Ok(())
     }
 
-    /// Scales all leaves (and [`TreeNodeStat::base_value`]s) of the tree at `tree_idx` in place
-    /// by `factor`.
+    /// Scales all leaves (and any [`TreeNodeStat::base_value`]s) of the tree at `tree_idx` in
+    /// place by `factor`.
     ///
     /// Rejects out-of-bounds `tree_idx` with [`ArborError::InvalidData`] and non-finite or
     /// overflowing scaling with [`ArborError::InvalidFloat`] without mutating the ensemble.
     pub fn scale_tree(&mut self, tree_idx: usize, factor: f64) -> Result<()> {
         const CTX: &str = "TreeEnsemble::scale_tree";
-        let num_trees = self.trees.len();
-        let tree = self
-            .trees
-            .get_mut(tree_idx)
-            .ok_or_else(|| ArborError::InvalidData {
-                context: CTX,
-                reason: format!("tree_idx ({tree_idx}) out of bounds for num_trees ({num_trees})"),
-            })?;
-        tree.check_scale_leaves(factor, CTX)?;
-        tree.apply_scale_leaves_unchecked(factor);
+        let num_trees = self.num_trees();
+        match &mut self.storage {
+            EnsembleStorage::Flat(trees) => {
+                let tree = trees
+                    .get_mut(tree_idx)
+                    .ok_or_else(|| ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!(
+                            "tree_idx ({tree_idx}) out of bounds for num_trees ({num_trees})"
+                        ),
+                    })?;
+                tree.check_scale_leaves(factor, CTX)?;
+                tree.apply_scale_leaves_unchecked(factor);
+            }
+            EnsembleStorage::Oblivious(trees) => {
+                let tree = trees
+                    .get_mut(tree_idx)
+                    .ok_or_else(|| ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!(
+                            "tree_idx ({tree_idx}) out of bounds for num_trees ({num_trees})"
+                        ),
+                    })?;
+                tree.check_scale_leaves(factor, CTX)?;
+                tree.apply_scale_leaves_unchecked(factor);
+            }
+        }
         Ok(())
     }
 
-    /// Scales all leaves (and [`TreeNodeStat::base_value`]s) across every tree in the ensemble
-    /// in place by `factor`.
+    /// Scales all leaves (and any [`TreeNodeStat::base_value`]s) across every tree in the
+    /// ensemble in place by `factor`.
     ///
     /// Atomically preflights `factor` and every tree before mutating any tree, leaving the entire
     /// ensemble unmodified on [`ArborError::InvalidFloat`].
@@ -1229,11 +2678,23 @@ impl TreeEnsemble {
                 value: factor,
             });
         }
-        for tree in &self.trees {
-            tree.check_scale_leaves(factor, CTX)?;
-        }
-        for tree in &mut self.trees {
-            tree.apply_scale_leaves_unchecked(factor);
+        match &mut self.storage {
+            EnsembleStorage::Flat(trees) => {
+                for tree in trees.iter() {
+                    tree.check_scale_leaves(factor, CTX)?;
+                }
+                for tree in trees.iter_mut() {
+                    tree.apply_scale_leaves_unchecked(factor);
+                }
+            }
+            EnsembleStorage::Oblivious(trees) => {
+                for tree in trees.iter() {
+                    tree.check_scale_leaves(factor, CTX)?;
+                }
+                for tree in trees.iter_mut() {
+                    tree.apply_scale_leaves_unchecked(factor);
+                }
+            }
         }
         Ok(())
     }
@@ -1250,10 +2711,31 @@ impl TreeEnsemble {
         self.num_outputs
     }
 
+    /// Uniform per-leaf output dimensionality (`1` or `num_outputs()`).
+    #[inline]
+    pub const fn leaf_vector_dim(&self) -> u32 {
+        self.leaf_vector_dim
+    }
+
+    /// Number of trees per boosting iteration (`num_outputs() / leaf_vector_dim()`).
+    #[inline]
+    pub const fn trees_per_iteration(&self) -> usize {
+        self.trees_per_iteration
+    }
+
     /// Number of trees currently in this ensemble.
     #[inline]
     pub fn num_trees(&self) -> usize {
-        self.trees.len()
+        match &self.storage {
+            EnsembleStorage::Flat(trees) => trees.len(),
+            EnsembleStorage::Oblivious(trees) => trees.len(),
+        }
+    }
+
+    /// Returns `true` if this ensemble stores symmetric [`ObliviousTree`]s.
+    #[inline]
+    pub const fn is_oblivious(&self) -> bool {
+        matches!(self.storage, EnsembleStorage::Oblivious(_))
     }
 
     /// Per-output initial margin offsets (length `== num_outputs()`).
@@ -1268,10 +2750,52 @@ impl TreeEnsemble {
         self.post_transform
     }
 
-    /// Ordered slice of trees in this ensemble.
+    /// Returns the ordered slice of [`FlatTree`]s when this ensemble is flat-backed, or `None`
+    /// for an [`ObliviousTree`] ensemble.
     #[inline]
-    pub fn trees(&self) -> &[FlatTree] {
-        &self.trees
+    pub fn flat_trees(&self) -> Option<&[FlatTree]> {
+        match &self.storage {
+            EnsembleStorage::Flat(trees) => Some(trees),
+            EnsembleStorage::Oblivious(_) => None,
+        }
+    }
+
+    /// Returns the ordered slice of [`ObliviousTree`]s when this ensemble is oblivious-backed, or
+    /// `None` for a [`FlatTree`] ensemble.
+    #[inline]
+    pub fn oblivious_trees(&self) -> Option<&[ObliviousTree]> {
+        match &self.storage {
+            EnsembleStorage::Oblivious(trees) => Some(trees),
+            EnsembleStorage::Flat(_) => None,
+        }
+    }
+
+    /// Returns a typed borrowed view over the ensemble's homogeneous tree storage.
+    #[inline]
+    pub fn tree_storage(&self) -> EnsembleTrees<'_> {
+        match &self.storage {
+            EnsembleStorage::Flat(trees) => EnsembleTrees::Flat(trees),
+            EnsembleStorage::Oblivious(trees) => EnsembleTrees::Oblivious(trees),
+        }
+    }
+
+    /// Internal guard for paths that currently support only scalar (`leaf_vector_dim == 1`)
+    /// [`FlatTree`] ensembles, failing closed with [`ArborError::InvalidData`] otherwise.
+    #[inline]
+    pub(crate) fn require_flat_scalar_trees(&self, context: &'static str) -> Result<&[FlatTree]> {
+        if self.leaf_vector_dim != 1 {
+            return Err(ArborError::InvalidData {
+                context,
+                reason: format!(
+                    "vector-leaf ensemble (leaf_vector_dim={}) is not yet supported in {context}",
+                    self.leaf_vector_dim
+                ),
+            });
+        }
+        self.flat_trees().ok_or_else(|| ArborError::InvalidData {
+            context,
+            reason: format!("oblivious tree ensemble is not yet supported in {context}"),
+        })
     }
 
     /// Returns `true` if any tree in this ensemble contains a categorical split.
@@ -1297,23 +2821,36 @@ impl TreeEnsemble {
     /// Maximum depth across all trees in the ensemble (`0` if empty).
     #[inline]
     pub fn max_depth(&self) -> u32 {
-        self.trees
-            .iter()
-            .map(FlatTree::max_depth)
-            .max()
-            .unwrap_or(0)
+        match &self.storage {
+            EnsembleStorage::Flat(trees) => {
+                trees.iter().map(FlatTree::max_depth).max().unwrap_or(0)
+            }
+            EnsembleStorage::Oblivious(trees) => trees
+                .iter()
+                .map(ObliviousTree::max_depth)
+                .max()
+                .unwrap_or(0),
+        }
     }
 
     /// Total node count summed across all trees in the ensemble.
     #[inline]
     pub fn total_nodes(&self) -> usize {
-        self.trees.iter().map(FlatTree::num_nodes).sum()
+        match &self.storage {
+            EnsembleStorage::Flat(trees) => trees.iter().map(FlatTree::num_nodes).sum(),
+            EnsembleStorage::Oblivious(trees) => trees.iter().map(ObliviousTree::num_nodes).sum(),
+        }
     }
 
     /// Total leaf count summed across all trees in the ensemble.
     #[inline]
     pub fn total_leaves(&self) -> usize {
-        self.trees.iter().map(|t| t.num_leaves() as usize).sum()
+        match &self.storage {
+            EnsembleStorage::Flat(trees) => trees.iter().map(|t| t.num_leaves() as usize).sum(),
+            EnsembleStorage::Oblivious(trees) => {
+                trees.iter().map(|t| t.num_leaves() as usize).sum()
+            }
+        }
     }
 }
 
@@ -2167,13 +3704,19 @@ mod tests {
 
         // scale_tree modifies only the targeted tree.
         ens.scale_tree(0, 0.5).unwrap();
-        assert_eq!(ens.trees()[0].nodes()[2].leaf_value(), -0.125);
-        assert_eq!(ens.trees()[1], huge_leaf_orig);
+        assert_eq!(ens.flat_trees().unwrap()[0].nodes()[2].leaf_value(), -0.125);
+        assert_eq!(ens.flat_trees().unwrap()[1], huge_leaf_orig);
 
         // scale_all_trees scales every tree cleanly.
         ens.scale_all_trees(0.5).unwrap();
-        assert_eq!(ens.trees()[0].nodes()[2].leaf_value(), -0.0625);
-        assert_eq!(ens.trees()[1].nodes()[4].leaf_value(), 0.5e308);
+        assert_eq!(
+            ens.flat_trees().unwrap()[0].nodes()[2].leaf_value(),
+            -0.0625
+        );
+        assert_eq!(
+            ens.flat_trees().unwrap()[1].nodes()[4].leaf_value(),
+            0.5e308
+        );
 
         // Empty ensemble: finite factor succeeds, non-finite factor rejected.
         let mut empty = TreeEnsemble::try_empty(4, vec![0.0], PostTransform::Identity).unwrap();
@@ -2181,6 +3724,619 @@ mod tests {
         assert!(matches!(
             empty.scale_all_trees(f64::NAN),
             Err(ArborError::InvalidFloat { index: 0, .. })
+        ));
+    }
+
+    /// Independent scalar reference evaluator for an [`ObliviousSplit`] / [`TreeNode`] 5-flag rule.
+    fn oracle_eval_split_goes_left(
+        fval: f64,
+        threshold: f64,
+        flags: u8,
+        cat_bitset_offset: u32,
+        cat_bitset_words: u16,
+        cat_bitsets: &[u64],
+    ) -> bool {
+        let default_left = (flags & NODE_FLAG_DEFAULT_LEFT) != 0;
+        let is_cat = (flags & NODE_FLAG_CATEGORICAL) != 0;
+        if is_cat {
+            if fval.is_nan() {
+                return default_left;
+            }
+            let v = canonicalize_f64(fval);
+            let is_right_bitset = (flags & NODE_FLAG_CAT_RIGHT_BITSET) != 0;
+            if v < 0.0 || v.fract() != 0.0 {
+                return if is_right_bitset { true } else { default_left };
+            }
+            let code = v as u64;
+            let word_idx = (code >> 6) as usize;
+            let bit_idx = (code & 63) as u32;
+            let in_bitset = if word_idx < usize::from(cat_bitset_words) {
+                let word = cat_bitsets[cat_bitset_offset as usize + word_idx];
+                ((word >> bit_idx) & 1) != 0
+            } else {
+                false
+            };
+            if is_right_bitset {
+                !in_bitset
+            } else {
+                in_bitset
+            }
+        } else {
+            let zero_as_missing = (flags & NODE_FLAG_ZERO_AS_MISSING) != 0;
+            if fval.is_nan() || (zero_as_missing && fval.abs() <= LGB_ZERO_AS_MISSING_THRESHOLD) {
+                return default_left;
+            }
+            if (flags & NODE_FLAG_STRICT_LT) != 0 {
+                fval < threshold
+            } else {
+                fval <= threshold
+            }
+        }
+    }
+
+    fn oracle_eval_oblivious<'a>(tree: &'a ObliviousTree, row: &[f64]) -> (u32, &'a [f64]) {
+        let mut idx = 0usize;
+        for split in tree.splits() {
+            let goes_left = oracle_eval_split_goes_left(
+                row[split.feature as usize],
+                split.threshold,
+                split.flags,
+                split.cat_bitset_offset,
+                split.cat_bitset_words,
+                tree.cat_bitsets(),
+            );
+            idx = (idx << 1) | usize::from(!goes_left);
+        }
+        let lid = idx as u32;
+        (lid, tree.leaf_value_slice(lid).unwrap())
+    }
+
+    fn oracle_eval_flat<'a>(tree: &'a FlatTree, row: &[f64]) -> (u32, &'a [f64]) {
+        let nodes = tree.nodes();
+        let mut cur = 0usize;
+        while !nodes[cur].is_leaf() {
+            let n = &nodes[cur];
+            let goes_left = oracle_eval_split_goes_left(
+                row[n.feature as usize],
+                n.threshold_or_value,
+                n.flags,
+                n.cat_bitset_offset,
+                n.cat_bitset_words,
+                tree.cat_bitsets(),
+            );
+            cur = if goes_left {
+                n.left_child as usize
+            } else {
+                n.right_child_or_leaf_id as usize
+            };
+        }
+        let lid = nodes[cur].leaf_id();
+        (lid, tree.leaf_value_slice(lid).unwrap())
+    }
+
+    #[test]
+    fn v03_flat_tree_vector_leaf_slab_invariants_and_anti_oom() {
+        assert_eq!(core::mem::size_of::<TreeNode>(), 32);
+        assert_eq!(core::mem::align_of::<TreeNode>(), 32);
+
+        // Scalar tree has leaf_vector_dim == 1, leaf_values == None, and 1-element leaf_value_slice.
+        let scalar = FlatTree::try_new(4, &sample_three_leaf_nodes(), None, Vec::new()).unwrap();
+        assert_eq!(scalar.leaf_vector_dim(), 1);
+        assert!(scalar.leaf_values().is_none());
+        assert_eq!(scalar.leaf_value_slice(0), Some(&[-0.25][..]));
+        assert_eq!(scalar.leaf_value_slice(1), Some(&[0.5][..]));
+        assert_eq!(scalar.leaf_value_slice(2), Some(&[1.25][..]));
+        assert_eq!(scalar.leaf_value_slice(3), None);
+
+        // Vector-leaf FlatTree (3 leaves x K=4 outputs = 12 f64s, 64B aligned).
+        let vals: Vec<f64> = (0..12).map(|i| (i as f64) * 0.25 - 1.5).collect();
+        let mut vtree = FlatTree::try_new_vector(
+            4,
+            &sample_three_leaf_nodes(),
+            4,
+            Some(&vals),
+            Some(sample_three_leaf_stats()),
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(vtree.leaf_vector_dim(), 4);
+        assert!(
+            vtree
+                .leaf_values_aligned()
+                .unwrap()
+                .as_ptr()
+                .addr()
+                .is_multiple_of(64)
+        );
+        assert_eq!(vtree.leaf_values(), Some(vals.as_slice()));
+        assert_eq!(vtree.leaf_value_slice(0), Some(&vals[0..4]));
+        assert_eq!(vtree.leaf_value_slice(1), Some(&vals[4..8]));
+        assert_eq!(vtree.leaf_value_slice(2), Some(&vals[8..12]));
+        assert_eq!(vtree.leaf_value_slice(3), None);
+
+        // try_vector_stump handles K=1 and K>=2, rejects empty.
+        assert!(matches!(
+            FlatTree::try_vector_stump(2, &[], None),
+            Err(ArborError::InvalidData { .. })
+        ));
+        let s1 = FlatTree::try_vector_stump(2, &[3.5], None).unwrap();
+        assert_eq!(s1.leaf_vector_dim(), 1);
+        assert!(s1.leaf_values().is_none());
+        assert_eq!(s1.leaf_value_slice(0), Some(&[3.5][..]));
+        let s3 = FlatTree::try_vector_stump(2, &[1.0, -2.0, 3.0], None).unwrap();
+        assert_eq!(s3.leaf_vector_dim(), 3);
+        assert_eq!(s3.leaf_value_slice(0), Some(&[1.0, -2.0, 3.0][..]));
+
+        // Atomic scale_leaves updates vector-leaf slab and rolls back on overflow.
+        let vtree_orig = vtree.clone();
+        vtree.scale_leaves(2.0).unwrap();
+        for (i, &got) in vtree.leaf_values().unwrap().iter().enumerate() {
+            assert_eq!(got, vals[i] * 2.0);
+        }
+        vtree.scale_leaves(-0.0).unwrap();
+        for &got in vtree.leaf_values().unwrap() {
+            assert_eq!(got.to_bits(), 0.0_f64.to_bits());
+        }
+        let mut huge_vals = vals.clone();
+        huge_vals[11] = 1e308;
+        let mut vtree_huge = FlatTree::try_new_vector(
+            4,
+            &sample_three_leaf_nodes(),
+            4,
+            Some(&huge_vals),
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        let vtree_huge_orig = vtree_huge.clone();
+        assert!(matches!(
+            vtree_huge.scale_leaves(10.0),
+            Err(ArborError::InvalidFloat { index: 11, .. })
+        ));
+        assert_eq!(vtree_huge, vtree_huge_orig);
+        drop(vtree_orig);
+
+        // Domain & anti-OOM rejections.
+        assert!(matches!(
+            FlatTree::try_new_vector(4, &sample_three_leaf_nodes(), 0, None, None, Vec::new()),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            FlatTree::try_new_vector(
+                4,
+                &sample_three_leaf_nodes(),
+                1,
+                Some(&[0.0, 1.0, 2.0]),
+                None,
+                Vec::new()
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            FlatTree::try_new_vector(4, &sample_three_leaf_nodes(), 2, None, None, Vec::new()),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            FlatTree::try_new_vector(
+                4,
+                &sample_three_leaf_nodes(),
+                2,
+                Some(&[0.0; 5]),
+                None,
+                Vec::new()
+            ),
+            Err(ArborError::ShapeMismatch {
+                expected: 6,
+                actual: 5,
+                ..
+            })
+        ));
+        let mut nan_vals = vals.clone();
+        nan_vals[7] = f64::NAN;
+        assert!(matches!(
+            FlatTree::try_new_vector(
+                4,
+                &sample_three_leaf_nodes(),
+                4,
+                Some(&nan_vals),
+                None,
+                Vec::new()
+            ),
+            Err(ArborError::InvalidFloat { index: 7, .. })
+        ));
+        // Anti-OOM: checked_mul / length mismatch rejected without allocating.
+        assert!(matches!(
+            FlatTree::try_new_vector(
+                4,
+                &sample_three_leaf_nodes(),
+                u32::MAX,
+                Some(&[]),
+                None,
+                Vec::new()
+            ),
+            Err(ArborError::ShapeMismatch { .. } | ArborError::InvalidData { .. })
+        ));
+    }
+
+    #[test]
+    fn v03_oblivious_split_layout_and_tree_validation() {
+        assert_eq!(core::mem::size_of::<ObliviousSplit>(), 32);
+        assert_eq!(core::mem::align_of::<ObliviousSplit>(), 32);
+        assert_send_sync::<ObliviousSplit>();
+        assert_send_sync::<ObliviousLeafStat>();
+        assert_send_sync::<ObliviousTree>();
+        assert_send_sync::<EnsembleTrees<'static>>();
+
+        // Depth 0 stump (scalar & vector).
+        let s0 = ObliviousTree::try_stump(
+            3,
+            &[1.25, -0.75],
+            Some(ObliviousLeafStat {
+                sum_hess: 10.0,
+                sample_count: 10,
+            }),
+        )
+        .unwrap();
+        assert_eq!(s0.depth(), 0);
+        assert_eq!(s0.num_leaves(), 1);
+        assert_eq!(s0.num_nodes(), 1);
+        assert_eq!(s0.leaf_vector_dim(), 2);
+        assert_eq!(s0.leaf_value_slice(0), Some(&[1.25, -0.75][..]));
+        assert_eq!(s0.leaf_value_slice(1), None);
+
+        // Empty symmetric cells permitted (`sample_count == 0 => sum_hess == 0.0`), total >= 1.
+        let splits = vec![
+            ObliviousSplit::numerical(0, 1.0, true),
+            ObliviousSplit::numerical(1, -0.5, false),
+        ];
+        let leaf_values = vec![1.0, 2.0, 3.0, 4.0];
+        let stats_with_empty = vec![
+            ObliviousLeafStat {
+                sum_hess: 0.0,
+                sample_count: 0,
+            },
+            ObliviousLeafStat {
+                sum_hess: 5.5,
+                sample_count: 5,
+            },
+            ObliviousLeafStat {
+                sum_hess: 0.0,
+                sample_count: 0,
+            },
+            ObliviousLeafStat {
+                sum_hess: 0.0,
+                sample_count: 2,
+            },
+        ];
+        let tree = ObliviousTree::try_new(
+            4,
+            &splits,
+            &leaf_values,
+            1,
+            Vec::new(),
+            Some(stats_with_empty),
+            Some(vec![1.5, 0.25]),
+        )
+        .unwrap();
+        assert_eq!(tree.depth(), 2);
+        assert_eq!(tree.num_leaves(), 4);
+        assert_eq!(tree.num_nodes(), 7);
+        assert!(tree.splits_aligned().as_ptr().addr().is_multiple_of(64));
+        assert!(
+            tree.leaf_values_aligned()
+                .as_ptr()
+                .addr()
+                .is_multiple_of(64)
+        );
+
+        // Reject empty cell with non-zero sum_hess.
+        let bad_empty_hess = vec![
+            ObliviousLeafStat {
+                sum_hess: 0.1,
+                sample_count: 0,
+            },
+            ObliviousLeafStat {
+                sum_hess: 1.0,
+                sample_count: 1,
+            },
+            ObliviousLeafStat {
+                sum_hess: 0.0,
+                sample_count: 0,
+            },
+            ObliviousLeafStat {
+                sum_hess: 0.0,
+                sample_count: 0,
+            },
+        ];
+        assert!(matches!(
+            ObliviousTree::try_new(
+                4,
+                &splits,
+                &leaf_values,
+                1,
+                Vec::new(),
+                Some(bad_empty_hess),
+                None
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+
+        // Reject all-empty stats (`sum(sample_count) == 0`).
+        let all_empty = vec![
+            ObliviousLeafStat {
+                sum_hess: 0.0,
+                sample_count: 0,
+            };
+            4
+        ];
+        assert!(matches!(
+            ObliviousTree::try_new(
+                4,
+                &splits,
+                &leaf_values,
+                1,
+                Vec::new(),
+                Some(all_empty),
+                None
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+
+        // Reject depth > MAX_OBLIVIOUS_DEPTH (17 splits).
+        let too_deep = vec![ObliviousSplit::numerical(0, 0.0, true); MAX_OBLIVIOUS_DEPTH + 1];
+        assert!(matches!(
+            ObliviousTree::try_new(2, &too_deep, &[], 1, Vec::new(), None, None),
+            Err(ArborError::InvalidData { .. })
+        ));
+
+        // Anti-OOM at depth = 16 with huge leaf_vector_dim.
+        let depth16 = vec![ObliviousSplit::numerical(0, 0.0, true); MAX_OBLIVIOUS_DEPTH];
+        assert!(matches!(
+            ObliviousTree::try_new(2, &depth16, &[], u32::MAX, Vec::new(), None, None),
+            Err(ArborError::ShapeMismatch { .. } | ArborError::InvalidData { .. })
+        ));
+
+        // Reject IS_LEAF flag, unknown flags, non-zero reserved, bad flag combos, bad threshold.
+        let mut is_leaf_split = ObliviousSplit::numerical(0, 0.0, true);
+        is_leaf_split.flags |= NODE_FLAG_IS_LEAF;
+        assert!(matches!(
+            ObliviousTree::try_new(2, &[is_leaf_split], &[0.0, 1.0], 1, Vec::new(), None, None),
+            Err(ArborError::InvalidData { .. })
+        ));
+
+        let mut bad_res = ObliviousSplit::numerical(0, 0.0, true);
+        bad_res.reserved[12] = 1;
+        assert!(matches!(
+            ObliviousTree::try_new(2, &[bad_res], &[0.0, 1.0], 1, Vec::new(), None, None),
+            Err(ArborError::InvalidData { .. })
+        ));
+
+        let mut bad_cat_flag = ObliviousSplit::categorical(0, 0, 1, true);
+        bad_cat_flag.flags |= NODE_FLAG_STRICT_LT;
+        assert!(matches!(
+            ObliviousTree::try_new(2, &[bad_cat_flag], &[0.0, 1.0], 1, vec![0b1], None, None),
+            Err(ArborError::InvalidData { .. })
+        ));
+
+        let mut bad_num_flag = ObliviousSplit::numerical(0, 0.0, true);
+        bad_num_flag.flags |= NODE_FLAG_CAT_RIGHT_BITSET;
+        assert!(matches!(
+            ObliviousTree::try_new(2, &[bad_num_flag], &[0.0, 1.0], 1, Vec::new(), None, None),
+            Err(ArborError::InvalidData { .. })
+        ));
+
+        let bad_thr = ObliviousSplit::numerical(0, f64::NAN, true);
+        assert!(matches!(
+            ObliviousTree::try_new(2, &[bad_thr], &[0.0, 1.0], 1, Vec::new(), None, None),
+            Err(ArborError::InvalidFloat { index: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn v03_oblivious_to_flat_tree_bit_exact_oracle() {
+        // Depth 5 mixing <=, STRICT_LT, ZERO_AS_MISSING, categorical left-bitset (multi-word > 64),
+        // categorical right-bitset, AND repeated feature 0!
+        let cat_bitsets = vec![
+            (1u64 << 0) | (1u64 << 3) | (1u64 << 63), // words 0..2: left-bitset cats {0,3,63,65}
+            1u64 << 1,                                // cat 65
+            (1u64 << 2) | (1u64 << 5),                // word 2: right-bitset cats {2,5}
+        ];
+        let splits = vec![
+            ObliviousSplit::numerical(0, 1.5, true), // lvl 0: f0 <= 1.5, NaN->L
+            ObliviousSplit::numerical_with_flags(1, 0.0, false, true, true), // lvl 1: f1 < 0.0, |f1|<=1e-35 -> missing(R)
+            ObliviousSplit::categorical(2, 0, 2, false), // lvl 2: f2 in {0,3,63,65} -> L
+            ObliviousSplit::categorical_right_bitset(3, 2, 1, true), // lvl 3: f3 in {2,5} -> R, NaN->L
+            ObliviousSplit::numerical_with_flags(0, -2.0, false, true, false), // lvl 4: repeated f0 < -2.0, NaN->R
+        ];
+        let depth = splits.len();
+        let num_leaves = 1usize << depth;
+
+        let probe_rows: Vec<[f64; 4]> = vec![
+            [-3.0, -1.0, 0.0, 0.0],
+            [-2.0, 0.0, 3.0, 2.0],
+            [-2.0_f64.next_down(), 1e-36, 63.0, 5.0],
+            [1.5, -1e-36, 65.0, 7.0],
+            [1.5_f64.next_up(), -0.0, 64.0, -1.0],
+            [f64::NAN, f64::NAN, f64::NAN, f64::NAN],
+            [0.0, 0.25, 999.0, f64::NAN],
+            [10.0, -5.0, -3.0, 2.0],
+        ];
+
+        for k in [1u32, 3u32, 7u32] {
+            let leaf_values: Vec<f64> = (0..num_leaves * (k as usize))
+                .map(|i| ((i as f64) * 0.37 - 11.25) * if i % 2 == 0 { 1.0 } else { -1.0 })
+                .collect();
+
+            // 1. All non-empty stats -> to_flat_tree preserves exact bottom-up stats!
+            let full_stats: Vec<ObliviousLeafStat> = (0..num_leaves)
+                .map(|l| ObliviousLeafStat {
+                    sum_hess: (l as f64) * 1.5 + 1.0,
+                    sample_count: (l as u32) + 1,
+                })
+                .collect();
+            let ob_full = ObliviousTree::try_new(
+                4,
+                &splits,
+                &leaf_values,
+                k,
+                cat_bitsets.clone(),
+                Some(full_stats.clone()),
+                Some(vec![5.0, 4.0, 3.0, 2.0, 1.0]),
+            )
+            .unwrap();
+            let flat_full = ob_full.to_flat_tree().unwrap();
+            assert_eq!(flat_full.leaf_vector_dim(), k);
+            assert_eq!(flat_full.num_leaves(), num_leaves as u32);
+            assert_eq!(flat_full.max_depth(), depth as u32);
+            let fstats = flat_full
+                .stats()
+                .expect("non-empty oblivious stats preserved");
+            let total_samples: u32 = full_stats.iter().map(|s| s.sample_count).sum();
+            assert_eq!(fstats[0].sample_count, total_samples);
+
+            // 2. Empty symmetric cells -> to_flat_tree cleanly omits stats (no fabrication).
+            let mut sparse_stats = full_stats.clone();
+            for l in (0..num_leaves).step_by(2) {
+                sparse_stats[l] = ObliviousLeafStat {
+                    sum_hess: 0.0,
+                    sample_count: 0,
+                };
+            }
+            let ob_empty = ObliviousTree::try_new(
+                4,
+                &splits,
+                &leaf_values,
+                k,
+                cat_bitsets.clone(),
+                Some(sparse_stats),
+                None,
+            )
+            .unwrap();
+            let flat_empty = ob_empty.to_flat_tree().unwrap();
+            assert!(flat_empty.stats().is_none());
+
+            // 3. Bit-exact traversal & leaf-vector parity across all probe rows!
+            let scalar_ens = if k == 1 {
+                Some(
+                    TreeEnsemble::try_new(
+                        4,
+                        vec![0.0],
+                        PostTransform::Identity,
+                        vec![flat_empty.clone()],
+                    )
+                    .unwrap(),
+                )
+            } else {
+                None
+            };
+            for row in &probe_rows {
+                let (ob_lid, ob_vals) = oracle_eval_oblivious(&ob_empty, row);
+                let (fl_lid, fl_vals) = oracle_eval_flat(&flat_empty, row);
+                let (fl_full_lid, fl_full_vals) = oracle_eval_flat(&flat_full, row);
+                assert_eq!(ob_lid, fl_lid);
+                assert_eq!(ob_lid, fl_full_lid);
+                assert_eq!(ob_vals.len(), k as usize);
+                for o in 0..(k as usize) {
+                    assert_eq!(ob_vals[o].to_bits(), fl_vals[o].to_bits());
+                    assert_eq!(ob_vals[o].to_bits(), fl_full_vals[o].to_bits());
+                }
+                if let Some(ens) = &scalar_ens {
+                    let pred = ens.predict_row_raw_f64(row).unwrap();
+                    assert_eq!(pred.to_bits(), ob_vals[0].to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn v03_homogeneous_tree_ensemble_oblivious_and_vector_leaf_contracts() {
+        let splits = vec![ObliviousSplit::numerical(0, 0.5, true)];
+        let ob_scalar =
+            ObliviousTree::try_new(3, &splits, &[-1.0, 2.0], 1, Vec::new(), None, None).unwrap();
+        let ob_vec4 = ObliviousTree::try_new(
+            3,
+            &splits,
+            &[1.0, 2.0, 3.0, 4.0, -1.0, -2.0, -3.0, -4.0],
+            4,
+            Vec::new(),
+            None,
+            None,
+        )
+        .unwrap();
+
+        // Vector-leaf Oblivious ensemble: num_outputs=4, leaf_vector_dim=4 => trees_per_iteration=1!
+        let mut ens_ob = TreeEnsemble::from_oblivious(
+            3,
+            vec![0.0; 4],
+            PostTransform::Softmax,
+            4,
+            vec![ob_vec4.clone(), ob_vec4.clone(), ob_vec4.clone()],
+        )
+        .unwrap();
+        assert!(ens_ob.is_oblivious());
+        assert!(ens_ob.flat_trees().is_none());
+        assert_eq!(ens_ob.oblivious_trees().unwrap().len(), 3);
+        assert!(matches!(
+            ens_ob.tree_storage(),
+            EnsembleTrees::Oblivious(ts) if ts.len() == 3
+        ));
+        assert_eq!(ens_ob.leaf_vector_dim(), 4);
+        assert_eq!(ens_ob.trees_per_iteration(), 1);
+        assert_eq!(ens_ob.num_trees(), 3);
+        assert_eq!(ens_ob.max_depth(), 1);
+        assert_eq!(ens_ob.total_leaves(), 6);
+        assert_eq!(ens_ob.total_nodes(), 9);
+
+        // Truncate by arbitrary iteration count works because trees_per_iteration == 1.
+        ens_ob.truncate_trees(2).unwrap();
+        assert_eq!(ens_ob.num_trees(), 2);
+
+        // Atomic scaling works on Oblivious ensemble.
+        ens_ob.scale_tree(0, 0.5).unwrap();
+        assert_eq!(
+            ens_ob.oblivious_trees().unwrap()[0].leaf_value_slice(0),
+            Some(&[0.5, 1.0, 1.5, 2.0][..])
+        );
+        ens_ob.scale_all_trees(2.0).unwrap();
+        assert_eq!(
+            ens_ob.oblivious_trees().unwrap()[0].leaf_value_slice(0),
+            Some(&[1.0, 2.0, 3.0, 4.0][..])
+        );
+
+        // Cross-type push & leaf_vector_dim mismatch fail closed.
+        let flat_stump = FlatTree::try_stump(3, 0.0, None).unwrap();
+        assert!(matches!(
+            ens_ob.push_tree(flat_stump),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            ens_ob.push_oblivious_tree(ob_scalar.clone()),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            TreeEnsemble::from_oblivious(3, vec![0.0; 3], PostTransform::Softmax, 2, Vec::new()),
+            Err(ArborError::InvalidConfig {
+                field: "leaf_vector_dim",
+                ..
+            })
+        ));
+
+        // Fail-closed C1b/C1c stubs on Oblivious and vector-leaf ensembles.
+        assert!(matches!(
+            ens_ob.predict_row_raw_f64_into(&[0.0, 0.0, 0.0], &mut [0.0; 4]),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            ens_ob.to_json_string(),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            ens_ob.to_lightgbm_text(),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            ens_ob.to_xgboost_json(),
+            Err(ArborError::InvalidData { .. })
         ));
     }
 }

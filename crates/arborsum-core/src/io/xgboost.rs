@@ -1468,10 +1468,11 @@ impl TreeEnsemble {
         }
         base_score_param.push(']');
 
+        let trees = self.require_flat_scalar_trees(CTX_EXPORT)?;
         // Identify categorical features for `learner.feature_types`.
         let n_features = self.n_features();
         let mut is_cat_feature = vec![false; n_features];
-        for tree in self.trees() {
+        for tree in trees {
             if tree.has_categorical_splits() {
                 for node in tree.nodes() {
                     if !node.is_leaf() && node.is_categorical() {
@@ -1508,7 +1509,7 @@ impl TreeEnsemble {
         out.push_str(",\"tree_info\":");
         write_i32_json_array(&mut out, &tree_info);
         out.push_str(",\"trees\":[");
-        for (t_idx, tree) in self.trees().iter().enumerate() {
+        for (t_idx, tree) in trees.iter().enumerate() {
             if t_idx > 0 {
                 out.push(',');
             }

@@ -2650,7 +2650,8 @@ fn run_efb_compression_micro(
     }
     let lossless_train_predict_bit_exact = if config.deterministic {
         if model_unb.ensemble().base_scores() != model_lossless.ensemble().base_scores()
-            || model_unb.ensemble().trees() != model_lossless.ensemble().trees()
+            || model_unb.ensemble().flat_trees().unwrap()
+                != model_lossless.ensemble().flat_trees().unwrap()
         {
             return Err(ArborError::InvalidData {
                 context: "run_efb_compression_micro",
@@ -3240,7 +3241,8 @@ fn run_mode_switching_suite(
                     ("ForceColWise", &model_col, &p_col)
                 };
             if expected_family_model.ensemble().base_scores() != model_auto.ensemble().base_scores()
-                || expected_family_model.ensemble().trees() != model_auto.ensemble().trees()
+                || expected_family_model.ensemble().flat_trees().unwrap()
+                    != model_auto.ensemble().flat_trees().unwrap()
             {
                 return Err(ArborError::InvalidData {
                     context: "run_mode_switching_suite::0ulp",
@@ -3301,8 +3303,8 @@ fn run_mode_switching_suite(
                     pool_1t,
                 )?;
                 if model_nt.ensemble().base_scores() != model_1t.ensemble().base_scores()
-                    || model_nt.ensemble().trees().get(..check_n)
-                        != Some(model_1t.ensemble().trees())
+                    || model_nt.ensemble().flat_trees().unwrap().get(..check_n)
+                        != Some(model_1t.ensemble().flat_trees().unwrap())
                 {
                     return Err(ArborError::InvalidData {
                         context: "run_mode_switching_suite::1t_vs_nt",
@@ -3498,7 +3500,8 @@ fn run_mode_switching_wide_sparse(
 
     let lossless_bit_exact_verified = if config.deterministic {
         if model_unb.ensemble().base_scores() != model_lossless.ensemble().base_scores()
-            || model_unb.ensemble().trees() != model_lossless.ensemble().trees()
+            || model_unb.ensemble().flat_trees().unwrap()
+                != model_lossless.ensemble().flat_trees().unwrap()
         {
             return Err(ArborError::InvalidData {
                 context: "run_mode_switching_wide_sparse::lossless",
@@ -3694,7 +3697,9 @@ fn run_single_m4_oracle_workload(
                     predictions_by_engine.get(&M4OracleEngine::ArborsumUnbundled),
                     predictions_by_engine.get(&M4OracleEngine::ArborsumEfbLossless),
                 ) {
-                    if m_unb.ensemble().trees() != m_l0.ensemble().trees() {
+                    if m_unb.ensemble().flat_trees().unwrap()
+                        != m_l0.ensemble().flat_trees().unwrap()
+                    {
                         return Err(ArborError::InvalidData {
                             context: "run_single_m4_oracle_workload::wide_sparse_efb",
                             reason: "Unbundled != Lossless EFB ensemble under deterministic=true"
@@ -4094,7 +4099,8 @@ fn run_arborsum_m4_engine(
         )?;
         let check_n = check_trees as usize;
         if model.ensemble().base_scores() != alt_model.ensemble().base_scores()
-            || model.ensemble().trees().get(..check_n) != Some(alt_model.ensemble().trees())
+            || model.ensemble().flat_trees().unwrap().get(..check_n)
+                != Some(alt_model.ensemble().flat_trees().unwrap())
         {
             return Err(ArborError::InvalidData {
                 context: "run_arborsum_m4_engine::determinism",
@@ -4113,7 +4119,8 @@ fn run_arborsum_m4_engine(
     let eval = GroundTruthEval::Regression(eval_regression_metrics(&test_ds.targets, &preds)?);
     let total_leaves: usize = model
         .ensemble()
-        .trees()
+        .flat_trees()
+        .unwrap()
         .iter()
         .map(|t| t.num_leaves() as usize)
         .sum();

@@ -721,8 +721,9 @@ pub fn write_tree_ensemble_json(out: &mut String, ensemble: &TreeEnsemble) -> Re
         }
         write_json_f64(out, score, CTX)?;
     }
+    let trees = ensemble.require_flat_scalar_trees(CTX)?;
     out.push_str("],\"trees\":[");
-    for (t_idx, tree) in ensemble.trees().iter().enumerate() {
+    for (t_idx, tree) in trees.iter().enumerate() {
         if t_idx > 0 {
             out.push(',');
         }

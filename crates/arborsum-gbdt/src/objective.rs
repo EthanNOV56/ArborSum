@@ -2034,7 +2034,17 @@ impl Objective for XeNdcgObjective {
 /// `Quantile`, `Poisson`, `Tweedie`, `BinaryLogLoss`, `MulticlassSoftmax`, `MulticlassOva`,
 /// `LambdaRank`, `XeNdcg`).
 pub fn validate_supported_objective(spec: ObjectiveSpec) -> Result<()> {
-    spec.validate()
+    spec.validate()?;
+    match spec {
+        ObjectiveSpec::Gamma
+        | ObjectiveSpec::MultiRMSE { .. }
+        | ObjectiveSpec::MultiQuantile { .. }
+        | ObjectiveSpec::NormalNLL => Err(ArborError::InvalidConfig {
+            field: "objective",
+            reason: format!("objective {spec:?} is not yet implemented in arborsum-gbdt"),
+        }),
+        _ => Ok(()),
+    }
 }
 
 /// Instantiates a boxed [`Objective`] implementation for any validated [`ObjectiveSpec`].
@@ -2065,6 +2075,13 @@ pub fn objective_from_spec(spec: ObjectiveSpec) -> Result<Box<dyn Objective>> {
         ObjectiveSpec::XeNdcg { ndcg_truncation } => {
             Ok(Box::new(XeNdcgObjective { ndcg_truncation }))
         }
+        ObjectiveSpec::Gamma
+        | ObjectiveSpec::MultiRMSE { .. }
+        | ObjectiveSpec::MultiQuantile { .. }
+        | ObjectiveSpec::NormalNLL => Err(ArborError::InvalidConfig {
+            field: "objective",
+            reason: format!("objective {spec:?} is not yet implemented in arborsum-gbdt"),
+        }),
     }
 }
 
@@ -2116,6 +2133,13 @@ impl BuiltinObjective {
             ObjectiveSpec::XeNdcg { ndcg_truncation } => {
                 Ok(Self::XeNdcg(XeNdcgObjective { ndcg_truncation }))
             }
+            ObjectiveSpec::Gamma
+            | ObjectiveSpec::MultiRMSE { .. }
+            | ObjectiveSpec::MultiQuantile { .. }
+            | ObjectiveSpec::NormalNLL => Err(ArborError::InvalidConfig {
+                field: "objective",
+                reason: format!("objective {spec:?} is not yet implemented in arborsum-gbdt"),
+            }),
         }
     }
 
@@ -2601,9 +2625,9 @@ mod tests {
         ];
 
         for (spec, name, metric, outputs, transform, renewal) in specs {
-            assert!(validate_supported_objective(spec).is_ok());
+            assert!(validate_supported_objective(spec.clone()).is_ok());
 
-            let boxed = objective_from_spec(spec).unwrap();
+            let boxed = objective_from_spec(spec.clone()).unwrap();
             assert_eq!(boxed.name(), name);
             assert_eq!(boxed.default_metric_name(), metric);
             assert_eq!(boxed.num_outputs(), outputs);
