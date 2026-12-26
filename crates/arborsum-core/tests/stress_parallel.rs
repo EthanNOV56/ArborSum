@@ -171,3 +171,117 @@ fn repeated_multi_worker_panic_recovery_stress() {
     });
     assert_eq!(mask.load(Ordering::Relaxed), (1usize << 8) - 1);
 }
+
+#[test]
+fn oversubscribed_barrier_preemption_torture() {
+    // Force `T > physical_cores` oversubscription (`36` threads) so OS scheduler preemption and
+    // runqueue sharing occur on every barrier; verifies the multi-phase spin -> yield -> park
+    // backoff completes rapidly without convoy starvation, lost wakeups, or deadlocks.
+    const THREADS: usize = 36;
+    let pool = ThreadPool::new(THREADS).expect("36-thread oversubscribed pool must succeed");
+
+    for epoch in 0..400usize {
+        match epoch % 4 {
+            0 => {
+                let len = 256 + (epoch % 97);
+                let expected: u64 = ((len as u64) * ((len as u64) - 1)) / 2;
+                let sum = AtomicU64::new(0);
+                pool.for_each_range(len, 2, |range| {
+                    let partial: u64 = range.map(|i| i as u64).sum();
+                    sum.fetch_add(partial, Ordering::Relaxed);
+                });
+                assert_eq!(
+                    sum.load(Ordering::Relaxed),
+                    expected,
+                    "oversubscribed static mismatch at epoch {epoch}"
+                );
+            }
+            1 => {
+                let len = 300usize;
+                let expected: u64 = ((len as u64) * ((len as u64) - 1)) / 2;
+                let sum = AtomicU64::new(0);
+                pool.for_each_dynamic(len, 3, |tid, range| {
+                    assert!(tid < THREADS);
+                    if (tid + epoch).is_multiple_of(11) {
+                        thread::yield_now();
+                    }
+                    let partial: u64 = range.map(|i| i as u64).sum();
+                    sum.fetch_add(partial, Ordering::Relaxed);
+                });
+                assert_eq!(
+                    sum.load(Ordering::Relaxed),
+                    expected,
+                    "oversubscribed dynamic mismatch at epoch {epoch}"
+                );
+            }
+            2 => {
+                // Subset dispatch (`1..=THREADS`) leaving remaining oversubscribed workers idle/parked.
+                let active = 2 + (epoch % (THREADS - 1));
+                let mask = AtomicU64::new(0);
+                pool.broadcast_up_to(active, |tid, n| {
+                    assert_eq!(n, active);
+                    assert!(tid < active);
+                    mask.fetch_or(1u64 << tid, Ordering::Relaxed);
+                });
+                assert_eq!(
+                    mask.load(Ordering::Relaxed),
+                    (1u64 << active) - 1,
+                    "oversubscribed subset broadcast mismatch at epoch {epoch}"
+                );
+            }
+            _ => {
+                let mask = AtomicU64::new(0);
+                pool.broadcast(|tid, n| {
+                    assert_eq!(n, THREADS);
+                    mask.fetch_or(1u64 << tid, Ordering::Relaxed);
+                });
+                assert_eq!(
+                    mask.load(Ordering::Relaxed),
+                    (1u64 << THREADS) - 1,
+                    "oversubscribed full broadcast mismatch at epoch {epoch}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn asymmetric_straggler_and_caller_preemption_stress() {
+    // Exercises multi-straggler epochs where both caller (`tid == 0`) and multiple workers
+    // experience simulated preemption / hybrid frequency skew across spin, yield, and park phases.
+    const THREADS: usize = 14;
+    let pool = ThreadPool::new(THREADS).expect("14-thread pool must succeed");
+    let mut rng = SplitMix64::new(0x00E8_2048_5EED_2026);
+
+    for round in 0..250usize {
+        if round.is_multiple_of(25) {
+            // Force occasional full worker park transitions between bursts.
+            thread::sleep(Duration::from_micros(180 + (rng.next_u64() % 120)));
+        }
+        let straggler_a = (rng.next_u64() as usize) % THREADS;
+        let straggler_b = (rng.next_u64() as usize) % THREADS;
+        let delay_us = rng.next_u64() % 80;
+
+        let mask = AtomicU64::new(0);
+        let sum = AtomicU64::new(0);
+        pool.broadcast(|tid, n| {
+            assert_eq!(n, THREADS);
+            if tid == straggler_a || tid == straggler_b {
+                if delay_us > 40 {
+                    thread::sleep(Duration::from_micros(delay_us - 40));
+                } else {
+                    for _ in 0..4 {
+                        thread::yield_now();
+                    }
+                }
+            }
+            mask.fetch_or(1u64 << tid, Ordering::Relaxed);
+            sum.fetch_add((tid as u64) + 1, Ordering::Relaxed);
+        });
+        assert_eq!(mask.load(Ordering::Relaxed), (1u64 << THREADS) - 1);
+        assert_eq!(
+            sum.load(Ordering::Relaxed),
+            ((THREADS * (THREADS + 1)) / 2) as u64
+        );
+    }
+}

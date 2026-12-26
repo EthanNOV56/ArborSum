@@ -19,19 +19,46 @@ use crate::parallel::topology::CpuTopology;
 /// Maximum supported worker-pool thread count.
 pub const MAX_POOL_THREADS: usize = 4096;
 
-/// Default busy-wait spin iterations before parking on OS condition variable.
+/// Default active wait iterations (tight spin + cooperative scheduler yield) before parking
+/// on an OS condition variable.
 ///
-/// Tuned (`32_768` `PAUSE` hints ≈ 100–140 µs on modern x86_64) so active workers bridge
-/// short inline/subset leaf stages without falling into `futex_wait`/`futex_wake` kernel
-/// syscalls mid-tree, while excess unarmed workers do not reset their spin counter on subset
-/// epochs and park cleanly once idle.
+/// Uses a portable three-phase backoff:
+/// 1. Tight user-space `core::hint::spin_loop()` (`<= 256` iterations, `0` syscalls) for
+///    sub-microsecond L3-coherent barrier handoffs;
+/// 2. Cooperative backoff (`thread::yield_now()` interleaved every `32` `spin_loop()` hints
+///    up to `DEFAULT_SPIN_ITERS = 2_048`) so preempted or oversubscribed sibling threads get
+///    scheduled immediately without paying full `futex`/`Condvar` sleep-wake latency on
+///    short hybrid-core skew;
+/// 3. OS condition-variable sleep (`0%` idle CPU) once the active budget expires.
 #[cfg(not(miri))]
-pub const DEFAULT_SPIN_ITERS: u32 = 32_768;
+pub const DEFAULT_SPIN_ITERS: u32 = 2_048;
 
-/// Reduced busy-wait spin iterations under Miri so interpreter execution exercises both
-/// spinning and parking without excessive interpreter overhead.
+/// Reduced active wait iterations under Miri so interpreter execution exercises all three phases
+/// (tight spin, `yield_now()`, and condition-variable parking) without excessive overhead.
 #[cfg(miri)]
 pub const DEFAULT_SPIN_ITERS: u32 = 4;
+
+/// Maximum pure user-space `spin_loop()` iterations in Phase 1 before Phase 2 cooperative
+/// `thread::yield_now()` backoff begins.
+const TIGHT_SPIN_CAP: u32 = 256;
+
+/// Power-of-2 bitmask controlling `spin_loop()` stride (`32` steps) between `thread::yield_now()`
+/// calls during Phase 2 cooperative backoff.
+const YIELD_SPIN_MASK: u32 = 31;
+
+/// Executes one portable active-wait step (`0 <= spins_used < spin_iters` with `spin_iters > 0`):
+/// pure user-space `spin_loop()` during Phase 1 (`spins_used < tight_limit`), transitioning into
+/// periodic `thread::yield_now()` during Phase 2 so OS-preempted or oversubscribed peers can run
+/// without starving behind non-yielding busy loops.
+#[inline]
+fn backoff_step(spins_used: u32, spin_iters: u32) {
+    let tight_limit = (spin_iters >> 2).clamp(1, TIGHT_SPIN_CAP);
+    if spins_used < tight_limit || ((spins_used - tight_limit) & YIELD_SPIN_MASK) != 0 {
+        core::hint::spin_loop();
+    } else {
+        thread::yield_now();
+    }
+}
 
 /// Sentinel packed state published in [`Drop`] to instruct all worker threads to exit cleanly.
 const SHUTDOWN_STATE: u64 = u64::MAX;
@@ -492,26 +519,39 @@ impl<'a> EpochGuard<'a> {
 impl Drop for EpochGuard<'_> {
     fn drop(&mut self) {
         let expected_ep = self.expected_epoch;
+        let spin_iters = self.shared.spin_iters;
+        // Share one epoch-level active-wait budget across all armed workers so total caller
+        // spin+yield time per barrier is strictly bounded by `spin_iters`, never multiplied by
+        // `active_workers` under preemption or oversubscription.
+        let mut spins_used: u32 = 0;
+        let mut first_unfinished: Option<usize> = None;
+
         for w_idx in 0..self.active_workers {
             let slot = &self.shared.workers[w_idx].value;
-            let mut done = slot.done_epoch.load(Ordering::Acquire);
-            if done != expected_ep {
-                for _ in 0..self.shared.spin_iters {
-                    core::hint::spin_loop();
-                    done = slot.done_epoch.load(Ordering::Acquire);
-                    if done == expected_ep {
-                        break;
-                    }
+            while slot.done_epoch.load(Ordering::Acquire) != expected_ep {
+                if spins_used < spin_iters {
+                    backoff_step(spins_used, spin_iters);
+                    spins_used += 1;
+                } else {
+                    first_unfinished = Some(w_idx);
+                    break;
                 }
             }
-            if done != expected_ep {
-                let mut guard = self
-                    .shared
-                    .done_mu
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                self.shared.caller_parked.store(true, Ordering::Release);
-                core::sync::atomic::fence(Ordering::SeqCst);
+            if first_unfinished.is_some() {
+                break;
+            }
+        }
+
+        if let Some(start_w_idx) = first_unfinished {
+            let mut guard = self
+                .shared
+                .done_mu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.shared.caller_parked.store(true, Ordering::Release);
+            core::sync::atomic::fence(Ordering::SeqCst);
+            for w_idx in start_w_idx..self.active_workers {
+                let slot = &self.shared.workers[w_idx].value;
                 while slot.done_epoch.load(Ordering::Acquire) != expected_ep {
                     guard = self
                         .shared
@@ -519,9 +559,9 @@ impl Drop for EpochGuard<'_> {
                         .wait(guard)
                         .unwrap_or_else(|e| e.into_inner());
                 }
-                self.shared.caller_parked.store(false, Ordering::Relaxed);
-                drop(guard);
             }
+            self.shared.caller_parked.store(false, Ordering::Relaxed);
+            drop(guard);
         }
 
         let job_ptr = self.shared.job.value.get();
@@ -564,7 +604,7 @@ fn worker_main(shared: Arc<SharedState>, pool_id: u64, worker_tid: usize) {
                 last_epoch = ep;
             }
             if spins_used < shared.spin_iters {
-                core::hint::spin_loop();
+                backoff_step(spins_used, shared.spin_iters);
                 spins_used += 1;
                 continue;
             }
@@ -1726,5 +1766,37 @@ mod tests {
         let auto_pool =
             ThreadPool::from_config(&ParallelismConfig::default()).expect("default config valid");
         assert!(auto_pool.num_threads() >= 1);
+    }
+
+    #[test]
+    fn pool_multiphase_spin_yield_park_budgets_and_multi_straggler_barrier() {
+        #[cfg(miri)]
+        let budgets = [0u32, 1, 4, 8];
+        #[cfg(not(miri))]
+        let budgets = [0u32, 1, 4, 16, 512, DEFAULT_SPIN_ITERS];
+
+        for &spin_iters in &budgets {
+            let pool = ThreadPool::with_spin_iters(4, spin_iters).expect("4T pool must succeed");
+            assert_eq!(pool.spin_iters(), spin_iters);
+
+            for round in 0..8usize {
+                if round % 3 == 0 {
+                    thread::yield_now();
+                }
+                let mask = AtomicUsize::new(0);
+                pool.broadcast(|tid, n| {
+                    assert_eq!(n, 4);
+                    // Delay multiple workers (`tid == 1` and `tid == 3`) so the caller exercises
+                    // shared-budget spin -> yield -> single-lock park drain across stragglers.
+                    if tid == 1 || tid == 3 {
+                        for _ in 0..(1 + (round % 3)) {
+                            thread::yield_now();
+                        }
+                    }
+                    mask.fetch_or(1usize << tid, Ordering::Relaxed);
+                });
+                assert_eq!(mask.load(Ordering::Relaxed), 0b1111);
+            }
+        }
     }
 }

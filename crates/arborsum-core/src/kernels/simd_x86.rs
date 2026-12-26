@@ -407,8 +407,8 @@ fn first_invalid_bin_32_u4(
 
 #[cold]
 #[inline(never)]
-fn first_oob_row_4_ctx(context: &'static str, idx4: [u32; 4], num_rows: usize) -> ArborError {
-    for rid in idx4 {
+fn first_oob_row_4_ctx(context: &'static str, idx4: &[u32; 4], num_rows: usize) -> ArborError {
+    for &rid in idx4 {
         if (rid as usize) >= num_rows {
             return oob_row_error(context, rid, num_rows);
         }
@@ -418,7 +418,7 @@ fn first_oob_row_4_ctx(context: &'static str, idx4: [u32; 4], num_rows: usize) -
 
 #[cold]
 #[inline(never)]
-fn first_oob_row_4(idx4: [u32; 4], bins_len: usize) -> ArborError {
+fn first_oob_row_4(idx4: &[u32; 4], bins_len: usize) -> ArborError {
     first_oob_row_4_ctx("build_histogram_dense_u8_indexed", idx4, bins_len)
 }
 
@@ -512,34 +512,40 @@ fn build_dense_u8_indexed_monomorph<const FULL_U8: bool>(
     out_hist: &mut [HistBin],
     out_counts: &mut [u32],
 ) -> Result<()> {
+    const U8_L1D_PREFETCH_ROWS: usize = 32_768;
     let nb = usize::from(num_bins);
     let nb_u8 = if FULL_U8 { 0u8 } else { num_bins as u8 };
-    let n = indices.len();
+    let n = indices.len().min(ordered_grads.len());
     let bins_len = bins.len();
 
-    out_hist[..nb].fill(HistBin::zero());
-    out_counts[..nb].fill(0);
+    let out_hist = &mut out_hist[..nb];
+    let out_counts = &mut out_counts[..nb];
+    out_hist.fill(HistBin::zero());
+    out_counts.fill(0);
 
     let multi_buf_threshold = (4 * nb).max(256);
-    let (idx_chunks, idx_tail) = indices.as_chunks::<4>();
-    let (gh_chunks, gh_tail) = ordered_grads.as_chunks::<4>();
+    let (idx_chunks, idx_tail) = indices[..n].as_chunks::<4>();
+    let (gh_chunks, gh_tail) = ordered_grads[..n].as_chunks::<4>();
+    let n_chunks = idx_chunks.len();
+    let gh_chunks = &gh_chunks[..n_chunks];
 
     if n >= multi_buf_threshold {
         let mut acc = FourBufAccum::zeroed();
 
-        if bins_len > 1_048_576 {
+        if bins_len > U8_L1D_PREFETCH_ROWS {
             let bins_base = bins.as_ptr();
-            let n_chunks = idx_chunks.len();
-            for (chunk_idx, (&idx4, gh4)) in idx_chunks.iter().zip(gh_chunks.iter()).enumerate() {
-                // Software prefetch `PF_DIST = 32` rows (8 chunks) ahead when `bins` > 1 MiB.
+            for chunk_idx in 0..n_chunks {
+                // Software prefetch `PF_DIST = 32` rows (8 chunks) ahead when `bins` exceeds L1d (`32 KiB`).
                 if chunk_idx + 8 < n_chunks {
-                    let pf = idx_chunks[chunk_idx + 8];
+                    let pf = &idx_chunks[chunk_idx + 8];
                     prefetch_t0(bins_base.wrapping_add(pf[0] as usize));
                     prefetch_t0(bins_base.wrapping_add(pf[1] as usize));
                     prefetch_t0(bins_base.wrapping_add(pf[2] as usize));
                     prefetch_t0(bins_base.wrapping_add(pf[3] as usize));
                 }
 
+                let idx4 = &idx_chunks[chunk_idx];
+                let gh4 = &gh_chunks[chunk_idx];
                 let r0 = idx4[0] as usize;
                 let r1 = idx4[1] as usize;
                 let r2 = idx4[2] as usize;
@@ -576,7 +582,9 @@ fn build_dense_u8_indexed_monomorph<const FULL_U8: bool>(
                 acc.cnt[3].value[i3] += 1;
             }
         } else {
-            for (chunk_idx, (&idx4, gh4)) in idx_chunks.iter().zip(gh_chunks.iter()).enumerate() {
+            for chunk_idx in 0..n_chunks {
+                let idx4 = &idx_chunks[chunk_idx];
+                let gh4 = &gh_chunks[chunk_idx];
                 let r0 = idx4[0] as usize;
                 let r1 = idx4[1] as usize;
                 let r2 = idx4[2] as usize;
@@ -616,7 +624,9 @@ fn build_dense_u8_indexed_monomorph<const FULL_U8: bool>(
 
         merge_4bufs_avx2(&acc, nb, out_hist, out_counts);
     } else {
-        for (chunk_idx, (&idx4, gh4)) in idx_chunks.iter().zip(gh_chunks.iter()).enumerate() {
+        for chunk_idx in 0..n_chunks {
+            let idx4 = &idx_chunks[chunk_idx];
+            let gh4 = &gh_chunks[chunk_idx];
             let r0 = idx4[0] as usize;
             let r1 = idx4[1] as usize;
             let r2 = idx4[2] as usize;
@@ -638,16 +648,13 @@ fn build_dense_u8_indexed_monomorph<const FULL_U8: bool>(
             }
 
             let i0 = usize::from(b0);
-            accumulate_hist_bin_avx2(&mut out_hist[i0], &gh4[0]);
-            out_counts[i0] += 1;
             let i1 = usize::from(b1);
-            accumulate_hist_bin_avx2(&mut out_hist[i1], &gh4[1]);
-            out_counts[i1] += 1;
             let i2 = usize::from(b2);
-            accumulate_hist_bin_avx2(&mut out_hist[i2], &gh4[2]);
-            out_counts[i2] += 1;
             let i3 = usize::from(b3);
-            accumulate_hist_bin_avx2(&mut out_hist[i3], &gh4[3]);
+            accumulate_hist_4_avx2(out_hist, [i0, i1, i2, i3], gh4);
+            out_counts[i0] += 1;
+            out_counts[i1] += 1;
+            out_counts[i2] += 1;
             out_counts[i3] += 1;
         }
     }
@@ -955,8 +962,11 @@ fn build_dense_u4_indexed_monomorph<const FULL_U4: bool>(
     out_counts[..nb].fill(0);
 
     let multi_buf_threshold = (4 * nb).max(64);
-    let (idx_chunks, idx_tail) = indices.as_chunks::<4>();
-    let (gh_chunks, gh_tail) = ordered_grads.as_chunks::<4>();
+    let n = n.min(ordered_grads.len());
+    let (idx_chunks, idx_tail) = indices[..n].as_chunks::<4>();
+    let (gh_chunks, gh_tail) = ordered_grads[..n].as_chunks::<4>();
+    let n_chunks = idx_chunks.len();
+    let gh_chunks = &gh_chunks[..n_chunks];
 
     if n >= multi_buf_threshold {
         let mut acc = FourBufAccum16 {
@@ -964,16 +974,17 @@ fn build_dense_u4_indexed_monomorph<const FULL_U4: bool>(
             cnt: [CacheLineAligned::new([0u32; 16]); 4],
         };
         let packed_base = packed_bins.as_ptr();
-        let n_chunks = idx_chunks.len();
 
-        for (chunk_idx, (&idx4, gh4)) in idx_chunks.iter().zip(gh_chunks.iter()).enumerate() {
+        for chunk_idx in 0..n_chunks {
             if chunk_idx + 8 < n_chunks {
-                let pf = idx_chunks[chunk_idx + 8];
+                let pf = &idx_chunks[chunk_idx + 8];
                 prefetch_t0(packed_base.wrapping_add((pf[0] as usize) >> 1));
                 prefetch_t0(packed_base.wrapping_add((pf[1] as usize) >> 1));
                 prefetch_t0(packed_base.wrapping_add((pf[2] as usize) >> 1));
                 prefetch_t0(packed_base.wrapping_add((pf[3] as usize) >> 1));
             }
+            let idx4 = &idx_chunks[chunk_idx];
+            let gh4 = &gh_chunks[chunk_idx];
             let r0 = idx4[0] as usize;
             let r1 = idx4[1] as usize;
             let r2 = idx4[2] as usize;
@@ -1277,6 +1288,12 @@ fn build_histogram_dense_u16_contiguous_avx2_inner(
     Ok(())
 }
 
+/// L1d residency threshold for `u16` bin arrays (`16,384 * 2 B = 32 KiB`).
+///
+/// Above this length, indexed `bins[r]` lookups exceed L1d alongside the active histogram and
+/// benefit from non-faulting software `PREFETCHT0` lookahead (`PF_DIST = 32` rows).
+const U16_L1D_PREFETCH_ROWS: usize = 16_384;
+
 /// Regime A (`num_bins <= 384 && n >= 4 * num_bins`) AVX2 4-buffer stack accumulator (`30.0 KiB`)
 /// for indexed `DenseU16` histograms, isolated with `#[inline(never)]`.
 #[inline(never)]
@@ -1292,25 +1309,29 @@ fn build_dense_u16_indexed_4buf_avx2(
     const CTX: &str = "build_histogram_dense_u16_indexed";
     let nb = usize::from(num_bins);
     let bins_len = bins.len();
-    let (idx_chunks, idx_tail) = indices.as_chunks::<4>();
-    let (gh_chunks, gh_tail) = ordered_grads.as_chunks::<4>();
+    let n = indices.len().min(ordered_grads.len());
+    let (idx_chunks, idx_tail) = indices[..n].as_chunks::<4>();
+    let (gh_chunks, gh_tail) = ordered_grads[..n].as_chunks::<4>();
+    let n_chunks = idx_chunks.len();
+    let gh_chunks = &gh_chunks[..n_chunks];
 
     let mut acc = FourBufAccum384 {
         hist: [CacheLineAligned::new([HistBin::zero(); DENSE_U16_MAX_4BUF_BINS]); 4],
         cnt: [CacheLineAligned::new([0u32; DENSE_U16_MAX_4BUF_BINS]); 4],
     };
 
-    if bins_len > 1_048_576 {
+    if bins_len > U16_L1D_PREFETCH_ROWS {
         let bins_base = bins.as_ptr();
-        let n_chunks = idx_chunks.len();
-        for (chunk_idx, (&idx4, gh4)) in idx_chunks.iter().zip(gh_chunks.iter()).enumerate() {
+        for chunk_idx in 0..n_chunks {
             if chunk_idx + 8 < n_chunks {
-                let pf = idx_chunks[chunk_idx + 8];
+                let pf = &idx_chunks[chunk_idx + 8];
                 prefetch_t0(bins_base.wrapping_add(pf[0] as usize).cast::<u8>());
                 prefetch_t0(bins_base.wrapping_add(pf[1] as usize).cast::<u8>());
                 prefetch_t0(bins_base.wrapping_add(pf[2] as usize).cast::<u8>());
                 prefetch_t0(bins_base.wrapping_add(pf[3] as usize).cast::<u8>());
             }
+            let idx4 = &idx_chunks[chunk_idx];
+            let gh4 = &gh_chunks[chunk_idx];
             let r0 = idx4[0] as usize;
             let r1 = idx4[1] as usize;
             let r2 = idx4[2] as usize;
@@ -1348,7 +1369,9 @@ fn build_dense_u16_indexed_4buf_avx2(
             acc.cnt[3].value[i3] += 1;
         }
     } else {
-        for (chunk_idx, (&idx4, gh4)) in idx_chunks.iter().zip(gh_chunks.iter()).enumerate() {
+        for chunk_idx in 0..n_chunks {
+            let idx4 = &idx_chunks[chunk_idx];
+            let gh4 = &gh_chunks[chunk_idx];
             let r0 = idx4[0] as usize;
             let r1 = idx4[1] as usize;
             let r2 = idx4[2] as usize;
@@ -1405,7 +1428,7 @@ fn build_dense_u16_indexed_4buf_avx2(
         out_counts,
     );
 
-    let tail_base = idx_chunks.len() * 4;
+    let tail_base = n_chunks * 4;
     for (k, (&rid, gh)) in idx_tail.iter().zip(gh_tail.iter()).enumerate() {
         let Some(&b) = bins.get(rid as usize) else {
             return Err(oob_row_error(CTX, rid, bins_len));
@@ -1432,39 +1455,45 @@ fn build_histogram_dense_u16_indexed_avx2_inner(
 ) -> Result<()> {
     const CTX: &str = "build_histogram_dense_u16_indexed";
     let nb = usize::from(num_bins);
-    let n = indices.len();
+    let n = indices.len().min(ordered_grads.len());
     let bins_len = bins.len();
 
-    out_hist[..nb].fill(HistBin::zero());
-    out_counts[..nb].fill(0);
+    let out_hist = &mut out_hist[..nb];
+    let out_counts = &mut out_counts[..nb];
+    out_hist.fill(HistBin::zero());
+    out_counts.fill(0);
 
     if nb <= DENSE_U16_MAX_4BUF_BINS && n >= 4 * nb {
         return build_dense_u16_indexed_4buf_avx2(
             bins,
-            indices,
-            ordered_grads,
+            &indices[..n],
+            &ordered_grads[..n],
             num_bins,
             out_hist,
             out_counts,
         );
     }
 
-    let (idx_chunks, idx_tail) = indices.as_chunks::<4>();
-    let (gh_chunks, gh_tail) = ordered_grads.as_chunks::<4>();
+    let (idx_chunks, idx_tail) = indices[..n].as_chunks::<4>();
+    let (gh_chunks, gh_tail) = ordered_grads[..n].as_chunks::<4>();
+    let n_chunks = idx_chunks.len();
+    let gh_chunks = &gh_chunks[..n_chunks];
 
-    if bins_len > 1_048_576 {
+    if bins_len > U16_L1D_PREFETCH_ROWS {
         let bins_base = bins.as_ptr();
-        let n_chunks = idx_chunks.len();
-        for (chunk_idx, (&idx4, gh4)) in idx_chunks.iter().zip(gh_chunks.iter()).enumerate() {
-            // Branchless `PF_DIST = 32` rows ahead prefetch on `bins` when `bins` exceeds L2 (`> 2 MiB`).
+        for chunk_idx in 0..n_chunks {
+            // Non-faulting `PF_DIST = 32` rows (8 quads) ahead prefetch on `bins` once `bins`
+            // exceeds L1d (`32 KiB`), hiding L2/L3 load latency without copying `idx4` to stack.
             if chunk_idx + 8 < n_chunks {
-                let pf = idx_chunks[chunk_idx + 8];
+                let pf = &idx_chunks[chunk_idx + 8];
                 prefetch_t0(bins_base.wrapping_add(pf[0] as usize).cast::<u8>());
                 prefetch_t0(bins_base.wrapping_add(pf[1] as usize).cast::<u8>());
                 prefetch_t0(bins_base.wrapping_add(pf[2] as usize).cast::<u8>());
                 prefetch_t0(bins_base.wrapping_add(pf[3] as usize).cast::<u8>());
             }
 
+            let idx4 = &idx_chunks[chunk_idx];
+            let gh4 = &gh_chunks[chunk_idx];
             let r0 = idx4[0] as usize;
             let r1 = idx4[1] as usize;
             let r2 = idx4[2] as usize;
@@ -1487,20 +1516,20 @@ fn build_histogram_dense_u16_indexed_avx2_inner(
             }
 
             let i0 = usize::from(b0);
-            accumulate_hist_bin_avx2(&mut out_hist[i0], &gh4[0]);
-            out_counts[i0] += 1;
             let i1 = usize::from(b1);
-            accumulate_hist_bin_avx2(&mut out_hist[i1], &gh4[1]);
-            out_counts[i1] += 1;
             let i2 = usize::from(b2);
-            accumulate_hist_bin_avx2(&mut out_hist[i2], &gh4[2]);
-            out_counts[i2] += 1;
             let i3 = usize::from(b3);
-            accumulate_hist_bin_avx2(&mut out_hist[i3], &gh4[3]);
+
+            accumulate_hist_4_avx2(out_hist, [i0, i1, i2, i3], gh4);
+            out_counts[i0] += 1;
+            out_counts[i1] += 1;
+            out_counts[i2] += 1;
             out_counts[i3] += 1;
         }
     } else {
-        for (chunk_idx, (&idx4, gh4)) in idx_chunks.iter().zip(gh_chunks.iter()).enumerate() {
+        for chunk_idx in 0..n_chunks {
+            let idx4 = &idx_chunks[chunk_idx];
+            let gh4 = &gh_chunks[chunk_idx];
             let r0 = idx4[0] as usize;
             let r1 = idx4[1] as usize;
             let r2 = idx4[2] as usize;
@@ -1523,21 +1552,19 @@ fn build_histogram_dense_u16_indexed_avx2_inner(
             }
 
             let i0 = usize::from(b0);
-            accumulate_hist_bin_avx2(&mut out_hist[i0], &gh4[0]);
-            out_counts[i0] += 1;
             let i1 = usize::from(b1);
-            accumulate_hist_bin_avx2(&mut out_hist[i1], &gh4[1]);
-            out_counts[i1] += 1;
             let i2 = usize::from(b2);
-            accumulate_hist_bin_avx2(&mut out_hist[i2], &gh4[2]);
-            out_counts[i2] += 1;
             let i3 = usize::from(b3);
-            accumulate_hist_bin_avx2(&mut out_hist[i3], &gh4[3]);
+
+            accumulate_hist_4_avx2(out_hist, [i0, i1, i2, i3], gh4);
+            out_counts[i0] += 1;
+            out_counts[i1] += 1;
+            out_counts[i2] += 1;
             out_counts[i3] += 1;
         }
     }
 
-    let tail_base = idx_chunks.len() * 4;
+    let tail_base = n_chunks * 4;
     for (k, (&rid, gh)) in idx_tail.iter().zip(gh_tail.iter()).enumerate() {
         let Some(&b) = bins.get(rid as usize) else {
             return Err(oob_row_error(CTX, rid, bins_len));
@@ -2539,20 +2566,24 @@ fn build_bundle_hist_dense_u8_indexed_avx2_inner(
     let num_rows = bins.len();
     let bins_base = bins.as_ptr();
     let group_len = group_bins.len().min(group_counts.len());
-    let (idx_chunks, idx_tail) = indices.as_chunks::<4>();
-    let (gh_chunks, gh_tail) = ordered_grads.as_chunks::<4>();
+    let n = indices.len().min(ordered_grads.len());
+    let (idx_chunks, idx_tail) = indices[..n].as_chunks::<4>();
+    let (gh_chunks, gh_tail) = ordered_grads[..n].as_chunks::<4>();
     let n_chunks = idx_chunks.len();
+    let gh_chunks = &gh_chunks[..n_chunks];
 
-    if !deterministic_1buf && indices.len() >= 4 * total {
+    if !deterministic_1buf && n >= 4 * total {
         let mut acc = FourBufAccum::zeroed();
-        for (chunk_idx, (&idx4, gh4)) in idx_chunks.iter().zip(gh_chunks.iter()).enumerate() {
+        for chunk_idx in 0..n_chunks {
             if chunk_idx + 8 < n_chunks {
-                let pf = idx_chunks[chunk_idx + 8];
+                let pf = &idx_chunks[chunk_idx + 8];
                 prefetch_t0(bins_base.wrapping_add(pf[0] as usize));
                 prefetch_t0(bins_base.wrapping_add(pf[1] as usize));
                 prefetch_t0(bins_base.wrapping_add(pf[2] as usize));
                 prefetch_t0(bins_base.wrapping_add(pf[3] as usize));
             }
+            let idx4 = &idx_chunks[chunk_idx];
+            let gh4 = &gh_chunks[chunk_idx];
             let r0 = idx4[0] as usize;
             let r1 = idx4[1] as usize;
             let r2 = idx4[2] as usize;
@@ -2605,14 +2636,16 @@ fn build_bundle_hist_dense_u8_indexed_avx2_inner(
             group_counts[dst] = merged_c.value[eb];
         }
     } else {
-        for (chunk_idx, (&idx4, gh4)) in idx_chunks.iter().zip(gh_chunks.iter()).enumerate() {
+        for chunk_idx in 0..n_chunks {
             if chunk_idx + 8 < n_chunks {
-                let pf = idx_chunks[chunk_idx + 8];
+                let pf = &idx_chunks[chunk_idx + 8];
                 prefetch_t0(bins_base.wrapping_add(pf[0] as usize));
                 prefetch_t0(bins_base.wrapping_add(pf[1] as usize));
                 prefetch_t0(bins_base.wrapping_add(pf[2] as usize));
                 prefetch_t0(bins_base.wrapping_add(pf[3] as usize));
             }
+            let idx4 = &idx_chunks[chunk_idx];
+            let gh4 = &gh_chunks[chunk_idx];
             let r0 = idx4[0] as usize;
             let r1 = idx4[1] as usize;
             let r2 = idx4[2] as usize;
@@ -2808,18 +2841,22 @@ fn build_bundle_hist_dense_u16_indexed_avx2_inner(
     let num_rows = bins.len();
     let bins_base = bins.as_ptr();
     let group_len = group_bins.len().min(group_counts.len());
-    let (idx_chunks, idx_tail) = indices.as_chunks::<4>();
-    let (gh_chunks, gh_tail) = ordered_grads.as_chunks::<4>();
+    let n = indices.len().min(ordered_grads.len());
+    let (idx_chunks, idx_tail) = indices[..n].as_chunks::<4>();
+    let (gh_chunks, gh_tail) = ordered_grads[..n].as_chunks::<4>();
     let n_chunks = idx_chunks.len();
+    let gh_chunks = &gh_chunks[..n_chunks];
 
-    for (chunk_idx, (&idx4, gh4)) in idx_chunks.iter().zip(gh_chunks.iter()).enumerate() {
+    for chunk_idx in 0..n_chunks {
         if chunk_idx + 8 < n_chunks {
-            let pf = idx_chunks[chunk_idx + 8];
+            let pf = &idx_chunks[chunk_idx + 8];
             prefetch_t0(bins_base.wrapping_add(pf[0] as usize).cast::<u8>());
             prefetch_t0(bins_base.wrapping_add(pf[1] as usize).cast::<u8>());
             prefetch_t0(bins_base.wrapping_add(pf[2] as usize).cast::<u8>());
             prefetch_t0(bins_base.wrapping_add(pf[3] as usize).cast::<u8>());
         }
+        let idx4 = &idx_chunks[chunk_idx];
+        let gh4 = &gh_chunks[chunk_idx];
         let r0 = idx4[0] as usize;
         let r1 = idx4[1] as usize;
         let r2 = idx4[2] as usize;
@@ -3379,5 +3416,195 @@ pub(crate) fn scan_unconstrained_numerical_split_avx2(
             min_child_weight,
             reg_lambda,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernels::histogram::{KernelBackend, build_histogram_dense_u16_indexed};
+    use crate::rng::SplitMix64;
+
+    /// Independent naive scalar oracle accumulating `(f64::from(g), f64::from(h))` row-by-row
+    /// in ascending leaf-index order (`0`-ULP reference for `nb > DENSE_U16_MAX_4BUF_BINS` and
+    /// small-leaf 1-buffer paths).
+    fn independent_naive_u16_indexed_oracle(
+        bins: &[u16],
+        indices: &[u32],
+        ordered_grads: &[GradHess],
+        num_bins: u16,
+    ) -> (Vec<HistBin>, Vec<u32>) {
+        let nb = usize::from(num_bins);
+        let mut hist = vec![HistBin::zero(); nb];
+        let mut counts = vec![0u32; nb];
+        for (&rid, &gh) in indices.iter().zip(ordered_grads.iter()) {
+            let b = usize::from(bins[rid as usize]);
+            hist[b].sum_grad += f64::from(gh.grad);
+            hist[b].sum_hess += f64::from(gh.hess);
+            counts[b] += 1;
+        }
+        (hist, counts)
+    }
+
+    #[test]
+    fn dense_u16_indexed_avx2_zero_ulp_parity_across_regimes_and_adversarial_scales() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut rng = SplitMix64::new(0x00E4_2048_ABCD_2026);
+        let adversarial_f32: [f32; 8] = [
+            0.0,
+            -0.0,
+            f32::from_bits(1),
+            1e-30,
+            -1e-12,
+            1.0,
+            -16_777_216.0, // -2^24
+            1e20,
+        ];
+
+        #[cfg(miri)]
+        let cases: &[(usize, usize, u16)] = &[
+            (64, 0, 2048),
+            (64, 1, 2048),
+            (64, 3, 2048),
+            (64, 7, 2048),
+            (128, 35, 384),
+            (128, 37, 385),
+            (16_400, 67, 2048), // crosses U16_L1D_PREFETCH_ROWS (16,384) under Miri!
+        ];
+        #[cfg(not(miri))]
+        let cases: &[(usize, usize, u16)] = &[
+            (128, 0, 1),
+            (128, 3, 16),
+            (2_048, 1_600, 384),
+            (2_048, 1_603, 385),
+            (16_384, 4_095, 1_024),
+            (16_385, 4_097, 2_048),
+            (262_144, 32_768, 2_048),
+        ];
+
+        for &(total_rows, leaf_rows, num_bins) in cases {
+            let mut bins = vec![0u16; total_rows];
+            for slot in &mut bins {
+                *slot = (rng.next_u64() % u64::from(num_bins)) as u16;
+            }
+            let mut indices = vec![0u32; leaf_rows];
+            let mut grads = vec![GradHess::new(0.0, 0.0); leaf_rows];
+            for i in 0..leaf_rows {
+                let x = rng.next_u64();
+                // Mix colliding same-quad indices with strided lookups.
+                indices[i] = if i % 9 == 4 && i > 0 {
+                    indices[i - 1]
+                } else {
+                    (x as usize % total_rows) as u32
+                };
+                let g = if i % 7 == 0 {
+                    adversarial_f32[(x as usize) & 7]
+                } else {
+                    (((x >> 40) as f32) * (1.0 / 16_777_216.0) - 0.5) * 4.0
+                };
+                let h = if i % 11 == 0 {
+                    adversarial_f32[((x >> 8) as usize) & 7].abs()
+                } else {
+                    0.05 + (((x >> 16) & 0xFF_FFFF) as f32) * (1.0 / 16_777_216.0)
+                };
+                grads[i] = GradHess::new(g, h);
+            }
+
+            let nb = usize::from(num_bins);
+            // Deliberately pass oversized output slices (`nb + 7`) to test sub-slice bounds.
+            let mut hist_scalar = vec![HistBin::zero(); nb + 7];
+            let mut cnt_scalar = vec![0u32; nb + 7];
+            let mut hist_avx2 = vec![HistBin::zero(); nb + 7];
+            let mut cnt_avx2 = vec![0u32; nb + 7];
+
+            build_histogram_dense_u16_indexed(
+                &bins,
+                &indices,
+                &grads,
+                num_bins,
+                &mut hist_scalar,
+                &mut cnt_scalar,
+                KernelBackend::Scalar,
+            )
+            .unwrap();
+            build_histogram_dense_u16_indexed(
+                &bins,
+                &indices,
+                &grads,
+                num_bins,
+                &mut hist_avx2,
+                &mut cnt_avx2,
+                KernelBackend::Avx2,
+            )
+            .unwrap();
+
+            assert_eq!(cnt_scalar[..nb], cnt_avx2[..nb]);
+            for b in 0..nb {
+                assert_eq!(
+                    hist_scalar[b].sum_grad.to_bits(),
+                    hist_avx2[b].sum_grad.to_bits(),
+                    "grad ULP mismatch at bin {b} (rows={total_rows}, leaf={leaf_rows}, nb={num_bins})"
+                );
+                assert_eq!(
+                    hist_scalar[b].sum_hess.to_bits(),
+                    hist_avx2[b].sum_hess.to_bits(),
+                    "hess ULP mismatch at bin {b} (rows={total_rows}, leaf={leaf_rows}, nb={num_bins})"
+                );
+            }
+
+            if nb > DENSE_U16_MAX_4BUF_BINS || leaf_rows < 4 * nb {
+                let (ora_h, ora_c) =
+                    independent_naive_u16_indexed_oracle(&bins, &indices, &grads, num_bins);
+                assert_eq!(ora_c, cnt_avx2[..nb]);
+                for b in 0..nb {
+                    assert_eq!(ora_h[b].sum_grad.to_bits(), hist_avx2[b].sum_grad.to_bits());
+                    assert_eq!(ora_h[b].sum_hess.to_bits(), hist_avx2[b].sum_hess.to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dense_u16_indexed_avx2_matches_scalar_error_precedence() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut bins = vec![0u16; 32];
+        bins[5] = 512; // invalid bin (>= 500)
+        let grads = vec![GradHess::new(1.0, 1.0); 11];
+
+        for bad_indices in [
+            vec![1, 2, 32, 5, 0, 0, 0, 0, 0, 0, 0], // OOB row at lane 2 before invalid bin at lane 3
+            vec![1, 5, 2, 3, 99, 0, 0, 0, 0, 0, 0], // invalid bin in chunk 0 before OOB row in chunk 1
+            vec![0, 1, 2, 3, 4, 6, 7, 8, 0, 5, 99], // invalid bin in tail before OOB row in tail
+        ] {
+            let mut hs = vec![HistBin::zero(); 500];
+            let mut cs = vec![0u32; 500];
+            let mut ha = vec![HistBin::zero(); 500];
+            let mut ca = vec![0u32; 500];
+            let err_s = build_histogram_dense_u16_indexed(
+                &bins,
+                &bad_indices,
+                &grads,
+                500,
+                &mut hs,
+                &mut cs,
+                KernelBackend::Scalar,
+            )
+            .unwrap_err();
+            let err_a = build_histogram_dense_u16_indexed(
+                &bins,
+                &bad_indices,
+                &grads,
+                500,
+                &mut ha,
+                &mut ca,
+                KernelBackend::Avx2,
+            )
+            .unwrap_err();
+            assert_eq!(err_s, err_a);
+        }
     }
 }

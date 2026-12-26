@@ -186,6 +186,19 @@ impl GlobalCatTracker {
 /// Number of reservoir slots grouped into each adaptive [`SparseReservoirPage`].
 const SPARSE_PAGE_SLOTS: usize = 256;
 
+/// Column tile width (`4` columns <= half of an 8-way L1d cache set) used when transposing
+/// column-major inputs into row-major dense reservoir pages, preventing set-associative cache
+/// thrashing on power-of-2 column strides while keeping 32-byte contiguous destination writes.
+const COL_MAJOR_PAGE_COL_TILE: usize = 4;
+
+/// Row sub-tile height (`64` rows) bounding active destination page lines inside L1d/L2 across
+/// column tiles during column-major reservoir updates.
+const COL_MAJOR_PAGE_HIT_TILE: usize = 64;
+
+/// Prime row-offset rotation stride (`521` rows, coprime to every power-of-2 cache-set count)
+/// de-phasing concurrent column scans across threads on power-of-2-strided column-major matrices.
+const COL_PHASE_STRIDE_ROWS: usize = 521;
+
 /// Per-256-slot adaptive page inside [`ReservoirStorage::SparseRow`].
 ///
 /// Uses an exact byte-size breakeven (`8 B/cell` dense `f64` vs `16 B/entry` `(u32, f64)` tuple,
@@ -384,6 +397,75 @@ impl SparseReservoirPage {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn update_from_row_major_contiguous<T: FloatElement>(
+        &mut self,
+        base_slot: usize,
+        target_len: usize,
+        slot_start: usize,
+        row_start: usize,
+        count: usize,
+        data: &[T],
+        n_cols: usize,
+    ) {
+        if let Self::Sparse { live_entries, .. } = self
+            && *live_entries == 0
+            && count > 0
+        {
+            let row_slice = &data[row_start * n_cols..(row_start + 1) * n_cols];
+            let mut first_nnz = 0usize;
+            for &raw in row_slice {
+                let v = canonicalize_f64(raw.to_f64());
+                if v.is_nan() || v != 0.0 {
+                    first_nnz += 1;
+                }
+            }
+            if first_nnz.saturating_mul(2) >= n_cols {
+                *self = Self::Dense {
+                    n_cols,
+                    len: target_len,
+                    values: vec![0.0_f64; target_len * n_cols],
+                };
+            }
+        }
+        self.ensure_len(target_len);
+
+        let local_s0 = slot_start - base_slot;
+        match self {
+            Self::Dense { values, .. } => {
+                let dst = &mut values[local_s0 * n_cols..(local_s0 + count) * n_cols];
+                let src = &data[row_start * n_cols..(row_start + count) * n_cols];
+                for (d, &raw) in dst.iter_mut().zip(src.iter()) {
+                    *d = canonicalize_f64(raw.to_f64());
+                }
+            }
+            Self::Sparse {
+                ranges,
+                entries,
+                live_entries,
+                ..
+            } => {
+                for i in 0..count {
+                    let local_s = local_s0 + i;
+                    let local_row = row_start + i;
+                    *live_entries -= ranges[local_s].1 as usize;
+                    let start = entries.len() as u32;
+                    let src_row = &data[local_row * n_cols..(local_row + 1) * n_cols];
+                    for (c, &raw) in src_row.iter().enumerate() {
+                        let v = canonicalize_f64(raw.to_f64());
+                        if v.is_nan() || v != 0.0 {
+                            entries.push((c as u32, v));
+                        }
+                    }
+                    let cnt = (entries.len() as u32) - start;
+                    ranges[local_s] = (start, cnt);
+                    *live_entries += cnt as usize;
+                }
+                self.compact_or_promote();
+            }
+        }
+    }
+
     fn update_from_col_major<T: FloatElement>(
         &mut self,
         base_slot: usize,
@@ -416,11 +498,35 @@ impl SparseReservoirPage {
 
         match self {
             Self::Dense { values, .. } => {
-                for &(slot, local_row) in page_hits {
-                    let local_s = slot - base_slot;
-                    let dst_row = &mut values[local_s * n_cols..(local_s + 1) * n_cols];
-                    for (c, dst) in dst_row.iter_mut().enumerate() {
-                        *dst = canonicalize_f64(data[c * col_stride + local_row].to_f64());
+                // Cache-associativity-safe `HIT_TILE × COL_TILE` (`64 × 4`) tiling: keeps at most
+                // 4 source column streams active in L1d simultaneously (avoiding 8/12/16-way L1/L2
+                // set-conflict thrashing on power-of-2 `col_stride`) while writing contiguous
+                // 32-byte row segments in `values`.
+                for hit_chunk in page_hits.chunks(COL_MAJOR_PAGE_HIT_TILE) {
+                    let mut c0 = 0usize;
+                    while c0 + COL_MAJOR_PAGE_COL_TILE <= n_cols {
+                        let col0 = &data[c0 * col_stride..];
+                        let col1 = &data[(c0 + 1) * col_stride..];
+                        let col2 = &data[(c0 + 2) * col_stride..];
+                        let col3 = &data[(c0 + 3) * col_stride..];
+                        for &(slot, local_row) in hit_chunk {
+                            let row_off = (slot - base_slot) * n_cols + c0;
+                            let dst = &mut values[row_off..row_off + COL_MAJOR_PAGE_COL_TILE];
+                            dst[0] = canonicalize_f64(col0[local_row].to_f64());
+                            dst[1] = canonicalize_f64(col1[local_row].to_f64());
+                            dst[2] = canonicalize_f64(col2[local_row].to_f64());
+                            dst[3] = canonicalize_f64(col3[local_row].to_f64());
+                        }
+                        c0 += COL_MAJOR_PAGE_COL_TILE;
+                    }
+                    if c0 < n_cols {
+                        for &(slot, local_row) in hit_chunk {
+                            let local_s = slot - base_slot;
+                            let dst_row = &mut values[local_s * n_cols..(local_s + 1) * n_cols];
+                            for (c, dst) in dst_row.iter_mut().enumerate().skip(c0) {
+                                *dst = canonicalize_f64(data[c * col_stride + local_row].to_f64());
+                            }
+                        }
                     }
                 }
             }
@@ -432,6 +538,143 @@ impl SparseReservoirPage {
             } => {
                 for &(slot, local_row) in page_hits {
                     let local_s = slot - base_slot;
+                    *live_entries -= ranges[local_s].1 as usize;
+                    let start = entries.len() as u32;
+                    for c in 0..n_cols {
+                        let v = canonicalize_f64(data[c * col_stride + local_row].to_f64());
+                        if v.is_nan() || v != 0.0 {
+                            entries.push((c as u32, v));
+                        }
+                    }
+                    let cnt = (entries.len() as u32) - start;
+                    ranges[local_s] = (start, cnt);
+                    *live_entries += cnt as usize;
+                }
+                self.compact_or_promote();
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_from_col_major_contiguous<T: FloatElement>(
+        &mut self,
+        base_slot: usize,
+        target_len: usize,
+        slot_start: usize,
+        row_start: usize,
+        count: usize,
+        data: &[T],
+        col_stride: usize,
+        n_cols: usize,
+    ) {
+        if let Self::Sparse { live_entries, .. } = self
+            && *live_entries == 0
+            && count > 0
+        {
+            let mut first_nnz = 0usize;
+            for c in 0..n_cols {
+                let v = canonicalize_f64(data[c * col_stride + row_start].to_f64());
+                if v.is_nan() || v != 0.0 {
+                    first_nnz += 1;
+                }
+            }
+            if first_nnz.saturating_mul(2) >= n_cols {
+                *self = Self::Dense {
+                    n_cols,
+                    len: target_len,
+                    values: vec![0.0_f64; target_len * n_cols],
+                };
+            }
+        }
+        self.ensure_len(target_len);
+
+        let local_s0 = slot_start - base_slot;
+        match self {
+            Self::Dense { values, .. } => {
+                // `64 × 4` outer tile with `4 × 4` inner register transpose: 4 contiguous column
+                // loads transpose into 4 contiguous 32-byte row writes with <= 4 active L1d ways.
+                let mut r_off = 0usize;
+                while r_off < count {
+                    let tile_rows = (count - r_off).min(COL_MAJOR_PAGE_HIT_TILE);
+                    let src_r0 = row_start + r_off;
+                    let dst_s0 = local_s0 + r_off;
+
+                    let mut c0 = 0usize;
+                    while c0 + COL_MAJOR_PAGE_COL_TILE <= n_cols {
+                        let col0 =
+                            &data[c0 * col_stride + src_r0..c0 * col_stride + src_r0 + tile_rows];
+                        let col1 = &data[(c0 + 1) * col_stride + src_r0
+                            ..(c0 + 1) * col_stride + src_r0 + tile_rows];
+                        let col2 = &data[(c0 + 2) * col_stride + src_r0
+                            ..(c0 + 2) * col_stride + src_r0 + tile_rows];
+                        let col3 = &data[(c0 + 3) * col_stride + src_r0
+                            ..(c0 + 3) * col_stride + src_r0 + tile_rows];
+
+                        let mut i = 0usize;
+                        while i + 4 <= tile_rows {
+                            let v00 = canonicalize_f64(col0[i].to_f64());
+                            let v10 = canonicalize_f64(col0[i + 1].to_f64());
+                            let v20 = canonicalize_f64(col0[i + 2].to_f64());
+                            let v30 = canonicalize_f64(col0[i + 3].to_f64());
+
+                            let v01 = canonicalize_f64(col1[i].to_f64());
+                            let v11 = canonicalize_f64(col1[i + 1].to_f64());
+                            let v21 = canonicalize_f64(col1[i + 2].to_f64());
+                            let v31 = canonicalize_f64(col1[i + 3].to_f64());
+
+                            let v02 = canonicalize_f64(col2[i].to_f64());
+                            let v12 = canonicalize_f64(col2[i + 1].to_f64());
+                            let v22 = canonicalize_f64(col2[i + 2].to_f64());
+                            let v32 = canonicalize_f64(col2[i + 3].to_f64());
+
+                            let v03 = canonicalize_f64(col3[i].to_f64());
+                            let v13 = canonicalize_f64(col3[i + 1].to_f64());
+                            let v23 = canonicalize_f64(col3[i + 2].to_f64());
+                            let v33 = canonicalize_f64(col3[i + 3].to_f64());
+
+                            let d0_off = (dst_s0 + i) * n_cols + c0;
+                            values[d0_off..d0_off + 4].copy_from_slice(&[v00, v01, v02, v03]);
+                            let d1_off = (dst_s0 + i + 1) * n_cols + c0;
+                            values[d1_off..d1_off + 4].copy_from_slice(&[v10, v11, v12, v13]);
+                            let d2_off = (dst_s0 + i + 2) * n_cols + c0;
+                            values[d2_off..d2_off + 4].copy_from_slice(&[v20, v21, v22, v23]);
+                            let d3_off = (dst_s0 + i + 3) * n_cols + c0;
+                            values[d3_off..d3_off + 4].copy_from_slice(&[v30, v31, v32, v33]);
+                            i += 4;
+                        }
+                        while i < tile_rows {
+                            let d_off = (dst_s0 + i) * n_cols + c0;
+                            let dst = &mut values[d_off..d_off + 4];
+                            dst[0] = canonicalize_f64(col0[i].to_f64());
+                            dst[1] = canonicalize_f64(col1[i].to_f64());
+                            dst[2] = canonicalize_f64(col2[i].to_f64());
+                            dst[3] = canonicalize_f64(col3[i].to_f64());
+                            i += 1;
+                        }
+                        c0 += COL_MAJOR_PAGE_COL_TILE;
+                    }
+                    if c0 < n_cols {
+                        for i in 0..tile_rows {
+                            let local_row = src_r0 + i;
+                            let local_s = dst_s0 + i;
+                            let dst_row = &mut values[local_s * n_cols..(local_s + 1) * n_cols];
+                            for (c, dst) in dst_row.iter_mut().enumerate().skip(c0) {
+                                *dst = canonicalize_f64(data[c * col_stride + local_row].to_f64());
+                            }
+                        }
+                    }
+                    r_off += tile_rows;
+                }
+            }
+            Self::Sparse {
+                ranges,
+                entries,
+                live_entries,
+                ..
+            } => {
+                for i in 0..count {
+                    let local_s = local_s0 + i;
+                    let local_row = row_start + i;
                     *live_entries -= ranges[local_s].1 as usize;
                     let start = entries.len() as u32;
                     for c in 0..n_cols {
@@ -506,6 +749,69 @@ impl SparseReservoirPage {
             }
         }
     }
+
+    fn update_from_csr_contiguous<T: FloatElement>(
+        &mut self,
+        base_slot: usize,
+        target_len: usize,
+        slot_start: usize,
+        row_start: usize,
+        count: usize,
+        view: CsrView<'_, T>,
+    ) {
+        let (indptr, indices, values) = (view.indptr(), view.indices(), view.values());
+        let base = view.base_offset();
+        self.ensure_len(target_len);
+        let local_s0 = slot_start - base_slot;
+        match self {
+            Self::Dense {
+                n_cols,
+                values: page_vals,
+                ..
+            } => {
+                let nc = *n_cols;
+                for i in 0..count {
+                    let local_s = local_s0 + i;
+                    let local_row = row_start + i;
+                    let dst_row = &mut page_vals[local_s * nc..(local_s + 1) * nc];
+                    dst_row.fill(0.0);
+                    let start = indptr[local_row] - base;
+                    let end = indptr[local_row + 1] - base;
+                    for k in start..end {
+                        let v = canonicalize_f64(values[k].to_f64());
+                        if v.is_nan() || v != 0.0 {
+                            dst_row[indices[k] as usize] = v;
+                        }
+                    }
+                }
+            }
+            Self::Sparse {
+                ranges,
+                entries,
+                live_entries,
+                ..
+            } => {
+                for i in 0..count {
+                    let local_s = local_s0 + i;
+                    let local_row = row_start + i;
+                    *live_entries -= ranges[local_s].1 as usize;
+                    let ent_start = entries.len() as u32;
+                    let start = indptr[local_row] - base;
+                    let end = indptr[local_row + 1] - base;
+                    for k in start..end {
+                        let v = canonicalize_f64(values[k].to_f64());
+                        if v.is_nan() || v != 0.0 {
+                            entries.push((indices[k], v));
+                        }
+                    }
+                    let cnt = (entries.len() as u32) - ent_start;
+                    ranges[local_s] = (ent_start, cnt);
+                    *live_entries += cnt as usize;
+                }
+                self.compact_or_promote();
+            }
+        }
+    }
 }
 
 /// Adaptive storage backend for sampled reservoir rows.
@@ -555,6 +861,42 @@ where
             }
         }
     });
+}
+
+/// Deduplicated reservoir slot selections for an ingested row block.
+enum BlockHits {
+    /// Zero reservoir slots selected from this block.
+    Empty,
+    /// Every row `r in 0..len` maps deterministically to `slot = start_slot + r` without heap
+    /// allocation (`prev_total + n_rows <= max_sample_rows`).
+    Contiguous { start_slot: usize, len: usize },
+    /// Deduplicated `(slot, local_row)` pairs sorted in ascending `slot` order.
+    Sampled(Vec<(usize, usize)>),
+}
+
+impl BlockHits {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Contiguous { len, .. } => *len,
+            Self::Sampled(hits) => hits.len(),
+        }
+    }
+
+    #[inline]
+    fn first_local_row(&self) -> Option<usize> {
+        match self {
+            Self::Empty => None,
+            Self::Contiguous { .. } => Some(0),
+            Self::Sampled(hits) => hits.first().map(|&(_, r)| r),
+        }
+    }
 }
 
 /// Deduplicates `(slot, local_row)` hits generated in ascending `local_row` order so each
@@ -1085,10 +1427,25 @@ impl ReservoirSampler {
         Ok(())
     }
 
-    fn select_block_hits(&mut self, n_rows: usize) -> (Vec<(usize, usize)>, usize) {
+    fn select_block_hits(&mut self, n_rows: usize) -> (BlockHits, usize) {
         let prev_total = self.total_rows;
         let k = self.max_sample_rows;
-        let mut hits = Vec::new();
+        let end_total = prev_total + n_rows;
+        if k == 0 || n_rows == 0 {
+            return (BlockHits::Empty, prev_total.min(k));
+        }
+        if end_total <= k {
+            return (
+                BlockHits::Contiguous {
+                    start_slot: prev_total,
+                    len: n_rows,
+                },
+                end_total,
+            );
+        }
+
+        let prefix_fill = k.saturating_sub(prev_total);
+        let mut hits = Vec::with_capacity(prefix_fill.saturating_add(64));
         for r in 0..n_rows {
             let global_row = prev_total + r;
             if global_row < k {
@@ -1100,10 +1457,13 @@ impl ReservoirSampler {
                 }
             }
         }
-        let has_overwrites = prev_total + n_rows > k;
-        deduplicate_slot_hits(&mut hits, has_overwrites);
-        let new_sampled = (prev_total + n_rows).min(k);
-        (hits, new_sampled)
+        deduplicate_slot_hits(&mut hits, true);
+        let block_hits = if hits.is_empty() {
+            BlockHits::Empty
+        } else {
+            BlockHits::Sampled(hits)
+        };
+        (block_hits, k)
     }
 
     fn ensure_sparse_storage(&mut self) {
@@ -1236,6 +1596,7 @@ impl ReservoirSampler {
         // Validation succeeded — now update RNG and reservoir atomically.
         let (hits, new_sampled) = self.select_block_hits(n_rows);
         if !hits.is_empty() {
+            let hit_count = hits.len();
             match &mut self.storage {
                 ReservoirStorage::DenseCol { cols } => {
                     for col_buf in cols.iter_mut() {
@@ -1243,21 +1604,48 @@ impl ReservoirSampler {
                             col_buf.resize(new_sampled, 0.0);
                         }
                     }
-                    if pool.num_threads() > 1 && hits.len() * n_cols >= PARALLEL_CELL_THRESHOLD {
+                    if pool.num_threads() > 1 && hit_count * n_cols >= PARALLEL_CELL_THRESHOLD {
                         parallel_for_each_mut_chunk(pool, cols, |start_c, col_chunk| {
                             for (off, col_buf) in col_chunk.iter_mut().enumerate() {
                                 let c = start_c + off;
-                                for &(slot, local_row) in &hits {
-                                    col_buf[slot] =
-                                        canonicalize_f64(data[local_row * n_cols + c].to_f64());
+                                match &hits {
+                                    BlockHits::Empty => {}
+                                    BlockHits::Contiguous { start_slot, len } => {
+                                        for r in 0..*len {
+                                            col_buf[*start_slot + r] =
+                                                canonicalize_f64(data[r * n_cols + c].to_f64());
+                                        }
+                                    }
+                                    BlockHits::Sampled(pairs) => {
+                                        for &(slot, local_row) in pairs {
+                                            col_buf[slot] = canonicalize_f64(
+                                                data[local_row * n_cols + c].to_f64(),
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         });
                     } else {
-                        for &(slot, local_row) in &hits {
-                            let row_slice = &data[local_row * n_cols..(local_row + 1) * n_cols];
-                            for (c, &raw) in row_slice.iter().enumerate() {
-                                cols[c][slot] = canonicalize_f64(raw.to_f64());
+                        match &hits {
+                            BlockHits::Empty => {}
+                            BlockHits::Contiguous { start_slot, len } => {
+                                for r in 0..*len {
+                                    let slot = *start_slot + r;
+                                    let row_slice = &data[r * n_cols..(r + 1) * n_cols];
+                                    for (c, &raw) in row_slice.iter().enumerate() {
+                                        cols[c][slot] = canonicalize_f64(raw.to_f64());
+                                    }
+                                }
+                            }
+                            BlockHits::Sampled(pairs) => {
+                                for &(slot, local_row) in pairs {
+                                    let row_slice =
+                                        &data[local_row * n_cols..(local_row + 1) * n_cols];
+                                    for (c, &raw) in row_slice.iter().enumerate() {
+                                        cols[c][slot] = canonicalize_f64(raw.to_f64());
+                                    }
+                                }
                             }
                         }
                     }
@@ -1265,7 +1653,7 @@ impl ReservoirSampler {
                 ReservoirStorage::SparseRow { pages } => {
                     let n_pages = new_sampled.div_ceil(SPARSE_PAGE_SLOTS);
                     if pages.len() < n_pages {
-                        let prealloc_dense = if let Some(&(_, first_row)) = hits.first() {
+                        let prealloc_dense = if let Some(first_row) = hits.first_local_row() {
                             let row_slice = &data[first_row * n_cols..(first_row + 1) * n_cols];
                             let mut first_nnz = 0usize;
                             for &raw in row_slice {
@@ -1295,22 +1683,44 @@ impl ReservoirSampler {
                             let base_slot = p_idx * SPARSE_PAGE_SLOTS;
                             let target_len = (new_sampled - base_slot).min(SPARSE_PAGE_SLOTS);
                             let end_slot = base_slot + target_len;
-                            let lo = hits.partition_point(|&(s, _)| s < base_slot);
-                            let hi = hits.partition_point(|&(s, _)| s < end_slot);
-                            if lo < hi {
-                                page.update_from_row_major(
-                                    base_slot,
-                                    target_len,
-                                    &hits[lo..hi],
-                                    data,
-                                    n_cols,
-                                );
-                            } else {
-                                page.ensure_len(target_len);
+                            match &hits {
+                                BlockHits::Empty => page.ensure_len(target_len),
+                                BlockHits::Contiguous { start_slot, len } => {
+                                    let ov_start = (*start_slot).max(base_slot);
+                                    let ov_end = (*start_slot + *len).min(end_slot);
+                                    if ov_start < ov_end {
+                                        page.update_from_row_major_contiguous(
+                                            base_slot,
+                                            target_len,
+                                            ov_start,
+                                            ov_start - *start_slot,
+                                            ov_end - ov_start,
+                                            data,
+                                            n_cols,
+                                        );
+                                    } else {
+                                        page.ensure_len(target_len);
+                                    }
+                                }
+                                BlockHits::Sampled(pairs) => {
+                                    let lo = pairs.partition_point(|&(s, _)| s < base_slot);
+                                    let hi = pairs.partition_point(|&(s, _)| s < end_slot);
+                                    if lo < hi {
+                                        page.update_from_row_major(
+                                            base_slot,
+                                            target_len,
+                                            &pairs[lo..hi],
+                                            data,
+                                            n_cols,
+                                        );
+                                    } else {
+                                        page.ensure_len(target_len);
+                                    }
+                                }
                             }
                         }
                     };
-                    if pool.num_threads() > 1 && hits.len() * n_cols >= PARALLEL_CELL_THRESHOLD {
+                    if pool.num_threads() > 1 && hit_count * n_cols >= PARALLEL_CELL_THRESHOLD {
                         parallel_for_each_mut_chunk(pool, pages, update_pages);
                     } else {
                         update_pages(0, pages);
@@ -1460,19 +1870,40 @@ impl ReservoirSampler {
                     let col_start = c * col_stride;
                     let col_slice = &data[col_start..col_start + n_rows];
                     let kind = feature_kinds[c];
-                    for (r, &raw) in col_slice.iter().enumerate() {
-                        let val = raw.to_f64();
-                        if let Err(err) = validate_cell(val, kind, CTX, prev_total + r) {
-                            stats.first_err = Some((r, c, err));
-                            break;
-                        }
-                        accumulate_validated_dense_cell(
-                            val,
+                    // Rotate each column's starting row by a prime stride (`c * 521 mod n_rows`)
+                    // so concurrent threads scanning power-of-2-strided columns never march in
+                    // lockstep through identical L2/L3 cache sets.
+                    let split_r = c.wrapping_mul(COL_PHASE_STRIDE_ROWS) % n_rows;
+                    let res_hi = validate_and_accumulate_col_slice(
+                        &col_slice[split_r..],
+                        split_r,
+                        prev_total,
+                        kind,
+                        CTX,
+                        &mut stats.missing,
+                        &mut stats.zero,
+                        &mut stats.tracker,
+                    );
+                    let res_lo = if split_r > 0 {
+                        validate_and_accumulate_col_slice(
+                            &col_slice[..split_r],
+                            0,
+                            prev_total,
                             kind,
+                            CTX,
                             &mut stats.missing,
                             &mut stats.zero,
                             &mut stats.tracker,
-                        );
+                        )
+                    } else {
+                        Ok(())
+                    };
+                    // `0..split_r` strictly precedes `split_r..n_rows`, preserving deterministic
+                    // earliest-(row, col) error precedence regardless of `split_r`.
+                    if let Err((r, err)) = res_lo {
+                        stats.first_err = Some((r, c, err));
+                    } else if let Err((r, err)) = res_hi {
+                        stats.first_err = Some((r, c, err));
                     }
                 }
             });
@@ -1494,6 +1925,7 @@ impl ReservoirSampler {
 
         let (hits, new_sampled) = self.select_block_hits(n_rows);
         if !hits.is_empty() {
+            let hit_count = hits.len();
             match &mut self.storage {
                 ReservoirStorage::DenseCol { cols } => {
                     for col_buf in cols.iter_mut() {
@@ -1501,17 +1933,53 @@ impl ReservoirSampler {
                             col_buf.resize(new_sampled, 0.0);
                         }
                     }
+                    let parallel_fill =
+                        pool.num_threads() > 1 && hit_count * n_cols >= PARALLEL_CELL_THRESHOLD;
                     let fill_cols = |start_c: usize, col_chunk: &mut [Vec<f64>]| {
                         for (off, col_buf) in col_chunk.iter_mut().enumerate() {
                             let c = start_c + off;
                             let col_start = c * col_stride;
                             let col_slice = &data[col_start..col_start + n_rows];
-                            for &(slot, local_row) in &hits {
-                                col_buf[slot] = canonicalize_f64(col_slice[local_row].to_f64());
+                            match &hits {
+                                BlockHits::Empty => {}
+                                BlockHits::Contiguous { start_slot, len } => {
+                                    let dst = &mut col_buf[*start_slot..*start_slot + *len];
+                                    let src = &col_slice[..*len];
+                                    let split = if parallel_fill {
+                                        c.wrapping_mul(COL_PHASE_STRIDE_ROWS) % *len
+                                    } else {
+                                        0
+                                    };
+                                    for (d, &raw) in
+                                        dst[split..].iter_mut().zip(src[split..].iter())
+                                    {
+                                        *d = canonicalize_f64(raw.to_f64());
+                                    }
+                                    for (d, &raw) in
+                                        dst[..split].iter_mut().zip(src[..split].iter())
+                                    {
+                                        *d = canonicalize_f64(raw.to_f64());
+                                    }
+                                }
+                                BlockHits::Sampled(pairs) => {
+                                    let split = if parallel_fill {
+                                        c.wrapping_mul(COL_PHASE_STRIDE_ROWS) % pairs.len()
+                                    } else {
+                                        0
+                                    };
+                                    for &(slot, local_row) in &pairs[split..] {
+                                        col_buf[slot] =
+                                            canonicalize_f64(col_slice[local_row].to_f64());
+                                    }
+                                    for &(slot, local_row) in &pairs[..split] {
+                                        col_buf[slot] =
+                                            canonicalize_f64(col_slice[local_row].to_f64());
+                                    }
+                                }
                             }
                         }
                     };
-                    if pool.num_threads() > 1 && hits.len() * n_cols >= PARALLEL_CELL_THRESHOLD {
+                    if parallel_fill {
                         parallel_for_each_mut_chunk(pool, cols, fill_cols);
                     } else {
                         fill_cols(0, cols);
@@ -1520,7 +1988,7 @@ impl ReservoirSampler {
                 ReservoirStorage::SparseRow { pages } => {
                     let n_pages = new_sampled.div_ceil(SPARSE_PAGE_SLOTS);
                     if pages.len() < n_pages {
-                        let prealloc_dense = if let Some(&(_, first_row)) = hits.first() {
+                        let prealloc_dense = if let Some(first_row) = hits.first_local_row() {
                             let mut first_nnz = 0usize;
                             for c in 0..n_cols {
                                 let v = canonicalize_f64(data[c * col_stride + first_row].to_f64());
@@ -1549,23 +2017,46 @@ impl ReservoirSampler {
                             let base_slot = p_idx * SPARSE_PAGE_SLOTS;
                             let target_len = (new_sampled - base_slot).min(SPARSE_PAGE_SLOTS);
                             let end_slot = base_slot + target_len;
-                            let lo = hits.partition_point(|&(s, _)| s < base_slot);
-                            let hi = hits.partition_point(|&(s, _)| s < end_slot);
-                            if lo < hi {
-                                page.update_from_col_major(
-                                    base_slot,
-                                    target_len,
-                                    &hits[lo..hi],
-                                    data,
-                                    col_stride,
-                                    n_cols,
-                                );
-                            } else {
-                                page.ensure_len(target_len);
+                            match &hits {
+                                BlockHits::Empty => page.ensure_len(target_len),
+                                BlockHits::Contiguous { start_slot, len } => {
+                                    let ov_start = (*start_slot).max(base_slot);
+                                    let ov_end = (*start_slot + *len).min(end_slot);
+                                    if ov_start < ov_end {
+                                        page.update_from_col_major_contiguous(
+                                            base_slot,
+                                            target_len,
+                                            ov_start,
+                                            ov_start - *start_slot,
+                                            ov_end - ov_start,
+                                            data,
+                                            col_stride,
+                                            n_cols,
+                                        );
+                                    } else {
+                                        page.ensure_len(target_len);
+                                    }
+                                }
+                                BlockHits::Sampled(pairs) => {
+                                    let lo = pairs.partition_point(|&(s, _)| s < base_slot);
+                                    let hi = pairs.partition_point(|&(s, _)| s < end_slot);
+                                    if lo < hi {
+                                        page.update_from_col_major(
+                                            base_slot,
+                                            target_len,
+                                            &pairs[lo..hi],
+                                            data,
+                                            col_stride,
+                                            n_cols,
+                                        );
+                                    } else {
+                                        page.ensure_len(target_len);
+                                    }
+                                }
                             }
                         }
                     };
-                    if pool.num_threads() > 1 && hits.len() * n_cols >= PARALLEL_CELL_THRESHOLD {
+                    if pool.num_threads() > 1 && hit_count * n_cols >= PARALLEL_CELL_THRESHOLD {
                         parallel_for_each_mut_chunk(pool, pages, update_pages);
                     } else {
                         update_pages(0, pages);
@@ -1739,12 +2230,33 @@ impl ReservoirSampler {
                     let base_slot = p_idx * SPARSE_PAGE_SLOTS;
                     let target_len = (new_sampled - base_slot).min(SPARSE_PAGE_SLOTS);
                     let end_slot = base_slot + target_len;
-                    let lo = hits.partition_point(|&(s, _)| s < base_slot);
-                    let hi = hits.partition_point(|&(s, _)| s < end_slot);
-                    if lo < hi {
-                        page.update_from_csr(base_slot, target_len, &hits[lo..hi], view);
-                    } else {
-                        page.ensure_len(target_len);
+                    match &hits {
+                        BlockHits::Empty => page.ensure_len(target_len),
+                        BlockHits::Contiguous { start_slot, len } => {
+                            let ov_start = (*start_slot).max(base_slot);
+                            let ov_end = (*start_slot + *len).min(end_slot);
+                            if ov_start < ov_end {
+                                page.update_from_csr_contiguous(
+                                    base_slot,
+                                    target_len,
+                                    ov_start,
+                                    ov_start - *start_slot,
+                                    ov_end - ov_start,
+                                    view,
+                                );
+                            } else {
+                                page.ensure_len(target_len);
+                            }
+                        }
+                        BlockHits::Sampled(pairs) => {
+                            let lo = pairs.partition_point(|&(s, _)| s < base_slot);
+                            let hi = pairs.partition_point(|&(s, _)| s < end_slot);
+                            if lo < hi {
+                                page.update_from_csr(base_slot, target_len, &pairs[lo..hi], view);
+                            } else {
+                                page.ensure_len(target_len);
+                            }
+                        }
                     }
                 }
             };
@@ -1789,6 +2301,68 @@ struct ColStats {
     zero: usize,
     tracker: GlobalCatTracker,
     first_err: Option<IndexedError>,
+}
+
+/// Validates and accumulates a contiguous column sub-slice `[row_base .. row_base + slice.len()]`
+/// with `FeatureKind` hoisted outside the inner loop.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn validate_and_accumulate_col_slice<T: FloatElement>(
+    slice: &[T],
+    row_base: usize,
+    prev_total: usize,
+    kind: FeatureKind,
+    context: &'static str,
+    missing_count: &mut usize,
+    zero_count: &mut usize,
+    tracker: &mut GlobalCatTracker,
+) -> core::result::Result<(), (usize, ArborError)> {
+    let mut loc_missing = 0usize;
+    let mut loc_zero = 0usize;
+    match kind {
+        FeatureKind::Numerical => {
+            for (i, &raw) in slice.iter().enumerate() {
+                let val = raw.to_f64();
+                if val.is_infinite() {
+                    return Err((
+                        row_base + i,
+                        ArborError::InvalidFloat {
+                            context,
+                            index: prev_total + row_base + i,
+                            value: val,
+                        },
+                    ));
+                }
+                if val.is_nan() {
+                    loc_missing += 1;
+                } else if val == 0.0 {
+                    loc_zero += 1;
+                }
+            }
+        }
+        FeatureKind::Categorical { cardinality } => {
+            for (i, &raw) in slice.iter().enumerate() {
+                let val = raw.to_f64();
+                let global_row = prev_total + row_base + i;
+                if let Err(err) =
+                    validate_categorical_training_value(val, cardinality, context, global_row)
+                {
+                    return Err((row_base + i, err));
+                }
+                let v = canonicalize_f64(val);
+                if v.is_nan() || v < 0.0 {
+                    loc_missing += 1;
+                } else if v == 0.0 {
+                    loc_zero += 1;
+                } else {
+                    tracker.mark_positive(v as u32);
+                }
+            }
+        }
+    }
+    *missing_count += loc_missing;
+    *zero_count += loc_zero;
+    Ok(())
 }
 
 #[inline]
@@ -2993,5 +3567,120 @@ mod tests {
             .push_csr_f32(N, n_cols, &indptr, &indices, &csr_vals, &pool4)
             .unwrap_err();
         assert!(matches!(err_csr, ArborError::InvalidData { .. }));
+    }
+
+    #[test]
+    fn col_major_pow2_stride_tiled_sparse_and_dense_reservoirs_match_row_major_zero_ulp() {
+        // Test non-multiple-of-4 feature count (`35` cols) so both `COL_TILE = 4` and tail
+        // columns execute across BOTH `SparseRow` (`subsample_for_bin * 35 > 4,194,304`) and
+        // `DenseCol` reservoirs, across `Contiguous` (`N <= K`) and `Sampled` (`N > K`) blocks,
+        // and across power-of-2 vs `+17` padded strides (`1T == NT`).
+        #[cfg(miri)]
+        const N_ROWS: usize = 64;
+        #[cfg(not(miri))]
+        const N_ROWS: usize = 4_096;
+        #[cfg(miri)]
+        const N_COLS: usize = 11;
+        #[cfg(not(miri))]
+        const N_COLS: usize = 35;
+
+        let mut kinds = vec![FeatureKind::Numerical; N_COLS];
+        kinds[2] = FeatureKind::Categorical { cardinality: 16 };
+        kinds[N_COLS - 1] = FeatureKind::Categorical { cardinality: 64 };
+
+        let mut rng = Xoshiro256PlusPlus::from_seed(0x00E6_0512_0000_2026);
+        let mut rm = vec![0.0_f64; N_ROWS * N_COLS];
+        for r in 0..N_ROWS {
+            for c in 0..N_COLS {
+                let u = rng.next_u64();
+                rm[r * N_COLS + c] = match kinds[c] {
+                    FeatureKind::Numerical => match u % 29 {
+                        0 => f64::NAN,
+                        1 => 0.0,
+                        2 => -0.0,
+                        3 => f64::from_bits(1),
+                        _ => ((u >> 16) as f64) * 1e-9 - 250.0,
+                    },
+                    FeatureKind::Categorical { cardinality } => match u % 19 {
+                        0 => f64::NAN,
+                        1 => -1.0,
+                        2 => -0.0,
+                        _ => (u % u64::from(cardinality)) as f64,
+                    },
+                };
+            }
+        }
+
+        let cm_pow2 = dense_to_col_major(&rm, N_ROWS, N_COLS);
+        let stride_pad = N_ROWS + 17;
+        let mut cm_padded = vec![f64::INFINITY; stride_pad * N_COLS];
+        for c in 0..N_COLS {
+            cm_padded[c * stride_pad..c * stride_pad + N_ROWS]
+                .copy_from_slice(&cm_pow2[c * N_ROWS..(c + 1) * N_ROWS]);
+        }
+
+        let pool1 = ThreadPool::new(1).unwrap();
+        let pool_nt = ThreadPool::new(4).unwrap();
+
+        // Regime 1: `SparseRow` (`200_000 * 35 = 7,000,000 > MAX_DENSE_RESERVOIR_CELLS`) with `N <= K`.
+        // Regime 2: `SparseRow` with `N > K` (`130_000 * 35 = 4,550,000 > 4,194,304`, pushed twice or with small K?
+        // For `N > K` in `SparseRow`, push in chunks; for `N > K` in `DenseCol`, set `K = N_ROWS / 3`).
+        for subsample in [400_000usize, N_ROWS / 3] {
+            let cfg = BinningConfig {
+                max_bin: 32,
+                min_data_in_bin: 2,
+                subsample_for_bin: subsample.max(16),
+                ..BinningConfig::default()
+            };
+
+            let mut s_ref = ReservoirSampler::try_new(kinds.clone(), cfg, 12345).unwrap();
+            s_ref
+                .push_row_major_f64(&rm, N_ROWS, N_COLS, &pool1)
+                .unwrap();
+            let exp_missing = s_ref.global_missing_counts().to_vec();
+            let exp_zero = s_ref.global_zero_counts().to_vec();
+            let exp_mappers = s_ref.finish(&pool1).unwrap();
+
+            for pool in [&pool1, &pool_nt] {
+                let mut s_pow2 = ReservoirSampler::try_new(kinds.clone(), cfg, 12345).unwrap();
+                s_pow2
+                    .push_col_major_f64(&cm_pow2, N_ROWS, N_COLS, pool)
+                    .unwrap();
+                assert_eq!(s_pow2.global_missing_counts(), exp_missing.as_slice());
+                assert_eq!(s_pow2.global_zero_counts(), exp_zero.as_slice());
+                assert_eq!(s_pow2.finish(pool).unwrap(), exp_mappers);
+
+                let mut s_pad = ReservoirSampler::try_new(kinds.clone(), cfg, 12345).unwrap();
+                s_pad
+                    .push_col_major_strided_f64(&cm_padded, N_ROWS, N_COLS, stride_pad, 0, pool)
+                    .unwrap();
+                assert_eq!(s_pad.global_missing_counts(), exp_missing.as_slice());
+                assert_eq!(s_pad.global_zero_counts(), exp_zero.as_slice());
+                assert_eq!(s_pad.finish(pool).unwrap(), exp_mappers);
+            }
+        }
+
+        // Verify phase-rotated `split_r` error precedence: when a rotated column has errors BOTH
+        // before and after `split_r = (c * 521) % N_ROWS`, the strictly earlier row ALWAYS wins!
+        let mut cm_err = cm_pow2;
+        let test_col = 3usize;
+        let split_r = (test_col * COL_PHASE_STRIDE_ROWS) % N_ROWS;
+        assert!(split_r > 2 && split_r + 2 < N_ROWS);
+        cm_err[test_col * N_ROWS + (split_r + 1)] = f64::NEG_INFINITY;
+        cm_err[test_col * N_ROWS + 1] = f64::INFINITY;
+        let cfg_err = BinningConfig::default();
+        let mut s1 = ReservoirSampler::try_new(kinds.clone(), cfg_err, 9).unwrap();
+        let mut s4 = ReservoirSampler::try_new(kinds, cfg_err, 9).unwrap();
+        let e1 = s1
+            .push_col_major_f64(&cm_err, N_ROWS, N_COLS, &pool1)
+            .unwrap_err();
+        let e4 = s4
+            .push_col_major_f64(&cm_err, N_ROWS, N_COLS, &pool_nt)
+            .unwrap_err();
+        assert_eq!(e1, e4);
+        assert!(matches!(
+            e4,
+            ArborError::InvalidFloat { index: 1, value, .. } if value == f64::INFINITY
+        ));
     }
 }
