@@ -34,7 +34,7 @@
 //!      `lightgbm-col-nobundle`) and XGBoost (`xgboost-lossguide`) on:
 //!      - `dense-u4-lowcard` (low-cardinality `<= 16` bins with `most_freq_bin > 0` on half the columns)
 //!      - `wide-sparse-efb` (`WideSparseEfb` comparing Unbundled, Lossless EFB, Lossy EFB, LightGBM EFB on/off, XGBoost)
-//!      - `low-feat-high-row` (`16`-feature dense regression highlighting `RowMajorMultiValBin` + `Auto`)
+//!      - `low-feat-high-row` (`8`-feature dense regression highlighting `RowMajorMultiValBin` + `Auto`)
 
 #![forbid(unsafe_code)]
 
@@ -86,6 +86,8 @@ const M4_MICRO_SEED: u64 = 0xA4B0_5404_C0DE_4004;
 
 /// 64-entry L1 dTLB working-set ceiling matching `arborsum-gbdt` (`256 KiB`).
 const ROW_WISE_MAX_HIST_BYTES: usize = 262_144;
+/// L1d cache working-set ceiling (`48 KiB`) matching `arborsum-gbdt` (`ROW_WISE_L1D_HIST_BYTES`).
+const ROW_WISE_L1D_HIST_BYTES: usize = 49_152;
 /// Auto-mode active execution group threshold matching `arborsum-gbdt`.
 const ROW_WISE_MAX_AUTO_GROUPS: usize = 24;
 /// Auto-mode minimum row count matching `arborsum-gbdt`.
@@ -3057,7 +3059,7 @@ fn run_mode_switching_suite(
 ) -> Result<Suite2Results> {
     let (n_rows, feat_counts, n_trees, num_leaves): (usize, &[usize], u32, u32) = match scale {
         // `8_192 >= ROW_WISE_AUTO_MIN_ROWS (4_096)` ensures `Auto` genuinely materializes
-        // `RowMajorMultiValBin` for `F in {4, 16}` and allocates `0 B` for `F = 64` even in smoke!
+        // `RowMajorMultiValBin` for `F = 4` (`<= 48 KiB` L1d) and allocates `0 B` for `F in {16, 64}` even in smoke!
         M4Scale::Smoke => (8_192, &[4, 16, 64], 5, 15),
         M4Scale::Standard => (40_000, &[4, 8, 16, 32, 64], 15, 31),
         M4Scale::Full => (1_000_000, &[4, 8, 16, 32, 64, 128], 20, 63),
@@ -3151,16 +3153,23 @@ fn run_mode_switching_suite(
         let auto_has_row_major_bin = ws_auto.has_row_major_bin();
         let auto_row_major_bytes = ws_auto.row_major_storage_bytes();
 
-        let max_auto_groups = if config.deterministic {
-            ROW_WISE_MAX_AUTO_GROUPS
+        let expected_auto = if config.deterministic {
+            threads > 1
+                && n_rows >= ROW_WISE_AUTO_MIN_ROWS
+                && slot_hist_bytes <= ROW_WISE_L1D_HIST_BYTES
+                && n_exec_groups > 0
+                && n_exec_groups <= ROW_WISE_MAX_AUTO_GROUPS
+                && n_features <= ROW_WISE_MAX_AUTO_GROUPS
         } else {
-            (2 * threads).max(ROW_WISE_MAX_AUTO_GROUPS)
+            let max_nondet_groups = (2 * threads).max(ROW_WISE_MAX_AUTO_GROUPS);
+            threads > 1
+                && n_rows >= ROW_WISE_AUTO_MIN_ROWS
+                && slot_hist_bytes <= ROW_WISE_MAX_HIST_BYTES
+                && (slot_hist_bytes <= ROW_WISE_L1D_HIST_BYTES || n_exec_groups < threads)
+                && n_exec_groups > 0
+                && n_exec_groups <= max_nondet_groups
+                && n_features <= max_nondet_groups
         };
-        let expected_auto = threads > 1
-            && n_rows >= ROW_WISE_AUTO_MIN_ROWS
-            && slot_hist_bytes <= ROW_WISE_MAX_HIST_BYTES
-            && n_exec_groups > 0
-            && n_exec_groups <= max_auto_groups;
         let auto_cost_model_verified = !ws_col.has_row_major_bin()
             && col_wise_row_major_bytes == 0
             && ws_row.has_row_major_bin()
@@ -3231,9 +3240,10 @@ fn run_mode_switching_suite(
             // (`ForceRowWise` when `auto_row_wise_family`, `ForceColWise` otherwise) at `0` ULP,
             // including under `--threads 1` where `1T` skips `RowMajorMultiValBin` allocation.
             let auto_row_wise_family = n_rows >= ROW_WISE_AUTO_MIN_ROWS
-                && slot_hist_bytes <= ROW_WISE_MAX_HIST_BYTES
+                && slot_hist_bytes <= ROW_WISE_L1D_HIST_BYTES
                 && n_exec_groups > 0
-                && n_exec_groups <= ROW_WISE_MAX_AUTO_GROUPS;
+                && n_exec_groups <= ROW_WISE_MAX_AUTO_GROUPS
+                && n_features <= ROW_WISE_MAX_AUTO_GROUPS;
             let (expected_family_label, expected_family_model, expected_family_preds) =
                 if auto_row_wise_family {
                     ("ForceRowWise", &model_row, &p_row)
@@ -4504,13 +4514,14 @@ fn generate_m4_oracle_dataset(
         }
         M4OracleWorkload::LowFeatHighRow => {
             // In smoke use `8_192` rows (`train_rows = 6_554 >= ROW_WISE_AUTO_MIN_ROWS (4_096)`)
+            // and `8` features (`40 KiB <= ROW_WISE_L1D_HIST_BYTES (48 KiB)`)
             // so `Auto` genuinely materializes `RowMajorMultiValBin` even in `--smoke`.
             let n_rows = match scale {
                 M4Scale::Smoke => 8_192,
                 M4Scale::Standard => 100_000,
                 M4Scale::Full => 1_000_000,
             };
-            generate_dense_crossover_dataset(n_rows, 16, seed ^ 0x4003)
+            generate_dense_crossover_dataset(n_rows, 8, seed ^ 0x4003)
         }
     }
 }
@@ -4592,7 +4603,7 @@ fn generate_dense_u4_lowcard_dataset(
 }
 
 /// Generates a deterministic continuous `n_rows x n_cols` dense numerical regression dataset
-/// for `mode-switching` sweeps (`F in {4..128}`) and `low-feat-high-row` (`16` features).
+/// for `mode-switching` sweeps (`F in {4..128}`) and `low-feat-high-row` (`8` features).
 fn generate_dense_crossover_dataset(
     n_rows: usize,
     n_cols: usize,

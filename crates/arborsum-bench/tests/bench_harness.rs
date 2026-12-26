@@ -2959,7 +2959,7 @@ fn m4_bench_cli_smoke_emits_valid_json_and_markdown() {
         assert!(entry.bit_exact_all_modes_and_threads);
         assert_eq!(entry.col_wise_row_major_bytes, 0);
         assert!(entry.row_wise_row_major_bytes > 0);
-        if entry.n_features <= 16 {
+        if entry.n_features <= 8 {
             assert!(entry.auto_has_row_major_bin);
             assert!(entry.auto_row_major_bytes > 0);
         } else {
@@ -3295,8 +3295,8 @@ fn m4_bench_mode_switching_cost_model_and_bit_exact_1t_vs_nt() {
         assert!(e1.bit_exact_all_modes_and_threads);
     }
 
-    // On 3T, Auto materializes RowMajorMultiValBin for F in {4, 16} and allocates 0 B for F=64;
-    // every feature count produces the exact same 0-ULP checksum as 1T!
+    // On 3T, Auto materializes RowMajorMultiValBin for F=4 (<= 48 KiB L1d) and allocates 0 B
+    // for F in {16, 64}; every feature count produces the exact same 0-ULP checksum as 1T!
     for (e1, e3) in report_1t
         .mode_switching_sweep
         .iter()
@@ -3310,7 +3310,7 @@ fn m4_bench_mode_switching_cost_model_and_bit_exact_1t_vs_nt() {
         );
         assert!(e3.auto_cost_model_verified);
         assert!(e3.bit_exact_all_modes_and_threads);
-        if e3.n_features <= 16 {
+        if e3.n_features <= 8 {
             assert!(e3.auto_has_row_major_bin);
             assert!(e3.auto_row_major_bytes > 0);
         } else {
