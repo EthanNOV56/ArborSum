@@ -427,10 +427,56 @@ pub(crate) fn sum_vector_ordered_grads<G: GradSample>(
     let num_blocks = len.div_ceil(bs);
     let sum_block = |b_start: usize, b_end: usize, acc: &mut [HistBin]| {
         acc.fill(HistBin::zero());
-        for pos in b_start..b_end {
-            let src = &ordered_gh[pos * k_outputs..(pos + 1) * k_outputs];
-            for k in 0..k_outputs {
-                src[k].accumulate_into(&mut acc[k]);
+        match k_outputs {
+            2 => {
+                let mut a0 = HistBin::zero();
+                let mut a1 = HistBin::zero();
+                for chunk in ordered_gh[b_start * 2..b_end * 2].as_chunks::<2>().0 {
+                    chunk[0].accumulate_into(&mut a0);
+                    chunk[1].accumulate_into(&mut a1);
+                }
+                acc[0] = a0;
+                acc[1] = a1;
+            }
+            3 => {
+                let mut a0 = HistBin::zero();
+                let mut a1 = HistBin::zero();
+                let mut a2 = HistBin::zero();
+                for chunk in ordered_gh[b_start * 3..b_end * 3].as_chunks::<3>().0 {
+                    chunk[0].accumulate_into(&mut a0);
+                    chunk[1].accumulate_into(&mut a1);
+                    chunk[2].accumulate_into(&mut a2);
+                }
+                acc[0] = a0;
+                acc[1] = a1;
+                acc[2] = a2;
+            }
+            4 => {
+                let mut a = [HistBin::zero(); 4];
+                for chunk in ordered_gh[b_start * 4..b_end * 4].as_chunks::<4>().0 {
+                    chunk[0].accumulate_into(&mut a[0]);
+                    chunk[1].accumulate_into(&mut a[1]);
+                    chunk[2].accumulate_into(&mut a[2]);
+                    chunk[3].accumulate_into(&mut a[3]);
+                }
+                acc[..4].copy_from_slice(&a);
+            }
+            7 => {
+                let mut a = [HistBin::zero(); 7];
+                for chunk in ordered_gh[b_start * 7..b_end * 7].as_chunks::<7>().0 {
+                    for k in 0..7 {
+                        chunk[k].accumulate_into(&mut a[k]);
+                    }
+                }
+                acc[..7].copy_from_slice(&a);
+            }
+            _ => {
+                for pos in b_start..b_end {
+                    let src = &ordered_gh[pos * k_outputs..(pos + 1) * k_outputs];
+                    for k in 0..k_outputs {
+                        src[k].accumulate_into(&mut acc[k]);
+                    }
+                }
             }
         }
     };
@@ -520,11 +566,63 @@ pub(crate) fn sum_vector_indexed_grads<G: GradSample>(
     let num_blocks = len.div_ceil(bs);
     let sum_block = |b_start: usize, b_end: usize, acc: &mut [HistBin]| {
         acc.fill(HistBin::zero());
-        for &r in &indices[b_start..b_end] {
-            let row = r as usize;
-            let src = &row_gh[row * k_outputs..(row + 1) * k_outputs];
-            for k in 0..k_outputs {
-                src[k].accumulate_into(&mut acc[k]);
+        match k_outputs {
+            2 => {
+                let mut a0 = HistBin::zero();
+                let mut a1 = HistBin::zero();
+                for &r in &indices[b_start..b_end] {
+                    let base = (r as usize) * 2;
+                    row_gh[base].accumulate_into(&mut a0);
+                    row_gh[base + 1].accumulate_into(&mut a1);
+                }
+                acc[0] = a0;
+                acc[1] = a1;
+            }
+            3 => {
+                let mut a0 = HistBin::zero();
+                let mut a1 = HistBin::zero();
+                let mut a2 = HistBin::zero();
+                for &r in &indices[b_start..b_end] {
+                    let base = (r as usize) * 3;
+                    row_gh[base].accumulate_into(&mut a0);
+                    row_gh[base + 1].accumulate_into(&mut a1);
+                    row_gh[base + 2].accumulate_into(&mut a2);
+                }
+                acc[0] = a0;
+                acc[1] = a1;
+                acc[2] = a2;
+            }
+            4 => {
+                let mut a = [HistBin::zero(); 4];
+                for &r in &indices[b_start..b_end] {
+                    let base = (r as usize) * 4;
+                    let src = &row_gh[base..base + 4];
+                    src[0].accumulate_into(&mut a[0]);
+                    src[1].accumulate_into(&mut a[1]);
+                    src[2].accumulate_into(&mut a[2]);
+                    src[3].accumulate_into(&mut a[3]);
+                }
+                acc[..4].copy_from_slice(&a);
+            }
+            7 => {
+                let mut a = [HistBin::zero(); 7];
+                for &r in &indices[b_start..b_end] {
+                    let base = (r as usize) * 7;
+                    let src = &row_gh[base..base + 7];
+                    for k in 0..7 {
+                        src[k].accumulate_into(&mut a[k]);
+                    }
+                }
+                acc[..7].copy_from_slice(&a);
+            }
+            _ => {
+                for &r in &indices[b_start..b_end] {
+                    let row = r as usize;
+                    let src = &row_gh[row * k_outputs..(row + 1) * k_outputs];
+                    for k in 0..k_outputs {
+                        src[k].accumulate_into(&mut acc[k]);
+                    }
+                }
             }
         }
     };
@@ -609,6 +707,69 @@ fn accum_row_k<G: GradSample, const K: usize>(
     }
 }
 
+/// Const-generic dense `u8` contiguous histogram accumulation with 4-row unrolled bin loads
+/// and exact ascending accumulation order (`0`-ULP identical to scalar row-by-row).
+#[inline]
+fn accum_dense_u8_contiguous_k<G: GradSample, const K: usize>(
+    bslice: &[u8],
+    ordered_gh: &[G],
+    hist: &mut [HistBin],
+    counts: &mut [u32],
+) {
+    let n = bslice.len();
+    let mut i = 0usize;
+    let n4 = n & !3usize;
+    while i < n4 {
+        let b0 = usize::from(bslice[i]);
+        let b1 = usize::from(bslice[i + 1]);
+        let b2 = usize::from(bslice[i + 2]);
+        let b3 = usize::from(bslice[i + 3]);
+        let g_off = i * K;
+        accum_row_k::<G, K>(hist, counts, b0, &ordered_gh[g_off..g_off + K]);
+        accum_row_k::<G, K>(hist, counts, b1, &ordered_gh[g_off + K..g_off + 2 * K]);
+        accum_row_k::<G, K>(hist, counts, b2, &ordered_gh[g_off + 2 * K..g_off + 3 * K]);
+        accum_row_k::<G, K>(hist, counts, b3, &ordered_gh[g_off + 3 * K..g_off + 4 * K]);
+        i += 4;
+    }
+    while i < n {
+        let b = usize::from(bslice[i]);
+        accum_row_k::<G, K>(hist, counts, b, &ordered_gh[i * K..(i + 1) * K]);
+        i += 1;
+    }
+}
+
+/// Const-generic dense `u8` indexed histogram accumulation with 4-row unrolled index/bin loads
+/// and exact ascending accumulation order (`0`-ULP identical to scalar row-by-row).
+#[inline]
+fn accum_dense_u8_indexed_k<G: GradSample, const K: usize>(
+    bins: &[u8],
+    indices: &[u32],
+    ordered_gh: &[G],
+    hist: &mut [HistBin],
+    counts: &mut [u32],
+) {
+    let n = indices.len();
+    let mut i = 0usize;
+    let n4 = n & !3usize;
+    while i < n4 {
+        let b0 = usize::from(bins[indices[i] as usize]);
+        let b1 = usize::from(bins[indices[i + 1] as usize]);
+        let b2 = usize::from(bins[indices[i + 2] as usize]);
+        let b3 = usize::from(bins[indices[i + 3] as usize]);
+        let g_off = i * K;
+        accum_row_k::<G, K>(hist, counts, b0, &ordered_gh[g_off..g_off + K]);
+        accum_row_k::<G, K>(hist, counts, b1, &ordered_gh[g_off + K..g_off + 2 * K]);
+        accum_row_k::<G, K>(hist, counts, b2, &ordered_gh[g_off + 2 * K..g_off + 3 * K]);
+        accum_row_k::<G, K>(hist, counts, b3, &ordered_gh[g_off + 3 * K..g_off + 4 * K]);
+        i += 4;
+    }
+    while i < n {
+        let b = usize::from(bins[indices[i] as usize]);
+        accum_row_k::<G, K>(hist, counts, b, &ordered_gh[i * K..(i + 1) * K]);
+        i += 1;
+    }
+}
+
 /// Dynamic fallback inner accumulation for `K > 8`.
 #[inline(always)]
 fn accum_row_dyn<G: GradSample>(
@@ -684,27 +845,15 @@ fn accum_dense_u8_contiguous<G: GradSample>(
     counts: &mut [u32],
 ) {
     let bslice = &bins[row_start..row_start + len];
-    macro_rules! run_k {
-        ($k:expr) => {
-            for (pos, &b) in bslice.iter().enumerate() {
-                accum_row_k::<G, $k>(
-                    hist,
-                    counts,
-                    usize::from(b),
-                    &ordered_gh[pos * $k..(pos + 1) * $k],
-                );
-            }
-        };
-    }
     match k_outputs {
-        1 => run_k!(1),
-        2 => run_k!(2),
-        3 => run_k!(3),
-        4 => run_k!(4),
-        5 => run_k!(5),
-        6 => run_k!(6),
-        7 => run_k!(7),
-        8 => run_k!(8),
+        1 => accum_dense_u8_contiguous_k::<G, 1>(bslice, ordered_gh, hist, counts),
+        2 => accum_dense_u8_contiguous_k::<G, 2>(bslice, ordered_gh, hist, counts),
+        3 => accum_dense_u8_contiguous_k::<G, 3>(bslice, ordered_gh, hist, counts),
+        4 => accum_dense_u8_contiguous_k::<G, 4>(bslice, ordered_gh, hist, counts),
+        5 => accum_dense_u8_contiguous_k::<G, 5>(bslice, ordered_gh, hist, counts),
+        6 => accum_dense_u8_contiguous_k::<G, 6>(bslice, ordered_gh, hist, counts),
+        7 => accum_dense_u8_contiguous_k::<G, 7>(bslice, ordered_gh, hist, counts),
+        8 => accum_dense_u8_contiguous_k::<G, 8>(bslice, ordered_gh, hist, counts),
         _ => {
             for (pos, &b) in bslice.iter().enumerate() {
                 accum_row_dyn(
@@ -730,23 +879,15 @@ fn accum_dense_u8_indexed<G: GradSample>(
     hist: &mut [HistBin],
     counts: &mut [u32],
 ) {
-    macro_rules! run_k {
-        ($k:expr) => {
-            for (pos, &row_u32) in indices.iter().enumerate() {
-                let b = usize::from(bins[row_u32 as usize]);
-                accum_row_k::<G, $k>(hist, counts, b, &ordered_gh[pos * $k..(pos + 1) * $k]);
-            }
-        };
-    }
     match k_outputs {
-        1 => run_k!(1),
-        2 => run_k!(2),
-        3 => run_k!(3),
-        4 => run_k!(4),
-        5 => run_k!(5),
-        6 => run_k!(6),
-        7 => run_k!(7),
-        8 => run_k!(8),
+        1 => accum_dense_u8_indexed_k::<G, 1>(bins, indices, ordered_gh, hist, counts),
+        2 => accum_dense_u8_indexed_k::<G, 2>(bins, indices, ordered_gh, hist, counts),
+        3 => accum_dense_u8_indexed_k::<G, 3>(bins, indices, ordered_gh, hist, counts),
+        4 => accum_dense_u8_indexed_k::<G, 4>(bins, indices, ordered_gh, hist, counts),
+        5 => accum_dense_u8_indexed_k::<G, 5>(bins, indices, ordered_gh, hist, counts),
+        6 => accum_dense_u8_indexed_k::<G, 6>(bins, indices, ordered_gh, hist, counts),
+        7 => accum_dense_u8_indexed_k::<G, 7>(bins, indices, ordered_gh, hist, counts),
+        8 => accum_dense_u8_indexed_k::<G, 8>(bins, indices, ordered_gh, hist, counts),
         _ => {
             for (pos, &row_u32) in indices.iter().enumerate() {
                 let b = usize::from(bins[row_u32 as usize]);
@@ -2075,6 +2216,49 @@ fn build_scalar_exec_group_f64(
     );
 }
 
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn subtract_vector_feature_guarded_k<const K: usize>(
+    parent_bins: &[HistBin],
+    parent_counts: &[u32],
+    built_bins: &[HistBin],
+    built_counts: &[u32],
+    nb: usize,
+    dst_bins: &mut [HistBin],
+    dst_counts: &mut [u32],
+) -> SubtractionStatus {
+    let (p_chunks, _) = parent_bins[..nb * K].as_chunks::<K>();
+    let (b_chunks, _) = built_bins[..nb * K].as_chunks::<K>();
+    let (d_chunks, _) = dst_bins[..nb * K].as_chunks_mut::<K>();
+    for (b, ((p_row, b_row), d_row)) in p_chunks
+        .iter()
+        .zip(b_chunks.iter())
+        .zip(d_chunks.iter_mut())
+        .enumerate()
+    {
+        let Some(dc) = parent_counts[b].checked_sub(built_counts[b]) else {
+            return SubtractionStatus::NeedsRecompute;
+        };
+        dst_counts[b] = dc;
+        if dc == 0 {
+            for d in d_row.iter_mut() {
+                *d = HistBin::zero();
+            }
+        } else {
+            for k in 0..K {
+                let p_bk = p_row[k];
+                let b_bk = b_row[k];
+                let diff = HistBin::subtract(p_bk, b_bk);
+                if scalar_diff_cancelled(p_bk, b_bk, diff) {
+                    return SubtractionStatus::NeedsRecompute;
+                }
+                d_row[k] = diff;
+            }
+        }
+    }
+    SubtractionStatus::Exact
+}
+
 /// Guarded per-feature vector histogram subtraction (`dst = parent - built`) with exact
 /// `dc == 0 => zero all K` and `2^20` cancellation check on every `(bin, k)`.
 #[inline]
@@ -2089,27 +2273,76 @@ pub(crate) fn subtract_vector_feature_guarded(
     dst_bins: &mut [HistBin],
     dst_counts: &mut [u32],
 ) -> SubtractionStatus {
-    for b in 0..nb {
-        let Some(dc) = parent_counts[b].checked_sub(built_counts[b]) else {
-            return SubtractionStatus::NeedsRecompute;
-        };
-        dst_counts[b] = dc;
-        let off = b * k_outputs;
-        if dc == 0 {
-            dst_bins[off..off + k_outputs].fill(HistBin::zero());
-        } else {
-            for k in 0..k_outputs {
-                let p_bk = parent_bins[off + k];
-                let b_bk = built_bins[off + k];
-                let diff = HistBin::subtract(p_bk, b_bk);
-                if scalar_diff_cancelled(p_bk, b_bk, diff) {
+    match k_outputs {
+        1 => subtract_vector_feature_guarded_k::<1>(
+            parent_bins,
+            parent_counts,
+            built_bins,
+            built_counts,
+            nb,
+            dst_bins,
+            dst_counts,
+        ),
+        2 => subtract_vector_feature_guarded_k::<2>(
+            parent_bins,
+            parent_counts,
+            built_bins,
+            built_counts,
+            nb,
+            dst_bins,
+            dst_counts,
+        ),
+        3 => subtract_vector_feature_guarded_k::<3>(
+            parent_bins,
+            parent_counts,
+            built_bins,
+            built_counts,
+            nb,
+            dst_bins,
+            dst_counts,
+        ),
+        4 => subtract_vector_feature_guarded_k::<4>(
+            parent_bins,
+            parent_counts,
+            built_bins,
+            built_counts,
+            nb,
+            dst_bins,
+            dst_counts,
+        ),
+        7 => subtract_vector_feature_guarded_k::<7>(
+            parent_bins,
+            parent_counts,
+            built_bins,
+            built_counts,
+            nb,
+            dst_bins,
+            dst_counts,
+        ),
+        _ => {
+            for b in 0..nb {
+                let Some(dc) = parent_counts[b].checked_sub(built_counts[b]) else {
                     return SubtractionStatus::NeedsRecompute;
+                };
+                dst_counts[b] = dc;
+                let off = b * k_outputs;
+                if dc == 0 {
+                    dst_bins[off..off + k_outputs].fill(HistBin::zero());
+                } else {
+                    for k in 0..k_outputs {
+                        let p_bk = parent_bins[off + k];
+                        let b_bk = built_bins[off + k];
+                        let diff = HistBin::subtract(p_bk, b_bk);
+                        if scalar_diff_cancelled(p_bk, b_bk, diff) {
+                            return SubtractionStatus::NeedsRecompute;
+                        }
+                        dst_bins[off + k] = diff;
+                    }
                 }
-                dst_bins[off + k] = diff;
             }
+            SubtractionStatus::Exact
         }
     }
-    SubtractionStatus::Exact
 }
 
 // ============================================================================
@@ -2123,6 +2356,10 @@ struct ObliviousSplitThreadScratch {
     left_cnts: Vec<u32>,
     parent_gains: Vec<f64>,
     level_bin_cnt: Vec<u32>,
+    /// Per-bin accumulated gain sum for cell-outer L1d-resident numerical split scanning.
+    bin_gains: Vec<f64>,
+    /// Per-bin non-empty valid-cell split marker (`0`/`1`) for cell-outer numerical scanning.
+    bin_split_any: Vec<u8>,
     cat_entries: Vec<CatBinEntry>,
     cat_agg_sums: Vec<HistBin>,
     cat_cell_active_sums: Vec<HistBin>,
@@ -2147,6 +2384,8 @@ impl ObliviousSplitThreadScratch {
             left_cnts: vec![0u32; max_cells],
             parent_gains: vec![0.0_f64; ck],
             level_bin_cnt: vec![0u32; max_feature_bins],
+            bin_gains: vec![0.0_f64; max_feature_bins],
+            bin_split_any: vec![0u8; max_feature_bins],
             cat_entries: Vec::with_capacity(max_feature_bins),
             cat_agg_sums: vec![HistBin::zero(); max_feature_bins.saturating_mul(k_outputs)],
             cat_cell_active_sums: vec![HistBin::zero(); ck],
@@ -2352,6 +2591,217 @@ where
     Some(total_gain)
 }
 
+/// Cold exact suffix summation fallback for a single `(cell, k)` when scalar `parent - left`
+/// triggers `2^20` cancellation inside the cell-outer numerical scanner.
+#[cold]
+#[inline(never)]
+fn oblivious_right_sum_exact_k<const K: usize>(
+    c_bin: &[HistBin],
+    c_cnt: &[u32],
+    start_b: usize,
+    k_fin: usize,
+    k: usize,
+) -> HistBin {
+    let mut exact = HistBin::zero();
+    for b in start_b..k_fin {
+        if c_cnt[b] > 0 {
+            exact.add_assign(c_bin[b * K + k]);
+        }
+    }
+    exact
+}
+
+/// Cell-outer L1d-resident unconstrained numerical level-split scanner specialized for const `K`.
+///
+/// Visits each cell `c` in `non_empty_cells` sequentially in ascending order, keeping `c`'s entire
+/// contiguous `[0..k_fin, 0..K]` histogram hot in L1d and `left_sum: [HistBin; K]` in registers,
+/// accumulating `bin_gains[t]` in the exact `((0.0 + dg(c_0, 0)) + dg(c_0, 1)) + ...` order for
+/// `0`-ULP bit-for-bit identity with the general bin-outer `eval_level_candidate_gain` path.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_oblivious_numerical_fast_unconstrained_k<const K: usize>(
+    feature: usize,
+    slot_off: usize,
+    k_fin: usize,
+    total_samples: u64,
+    total_fin_cnt: u64,
+    cell_bins: &[HistBin],
+    cell_counts: &[u32],
+    cell_bin_stride: usize,
+    cell_cnt_stride: usize,
+    non_empty_cells: &[usize],
+    cell_ranges: &[NodeRange],
+    cell_sums: &[HistBin],
+    growth: &TreeGrowthConfig,
+    reg_lambda: f64,
+    gain_threshold: f64,
+    scratch: &mut ObliviousSplitThreadScratch,
+) -> Option<LevelSplitCandidate> {
+    let n_cuts = k_fin.saturating_sub(1);
+    if n_cuts == 0 {
+        return None;
+    }
+
+    let eff_min_samples = growth.min_child_samples;
+    let min_child_weight = growth.min_child_weight;
+    let two_min_samples = eff_min_samples.saturating_mul(2);
+
+    let bin_gains = &mut scratch.bin_gains[..n_cuts];
+    let bin_split_any = &mut scratch.bin_split_any[..n_cuts];
+    let level_bin_cnt = &scratch.level_bin_cnt[..n_cuts];
+    let parent_gains = &scratch.parent_gains;
+    bin_gains.fill(0.0);
+    bin_split_any.fill(0);
+
+    for &c in non_empty_cells {
+        let n_c = cell_ranges[c].len as u32;
+        if n_c < two_min_samples {
+            continue;
+        }
+        let ck_base = c * K;
+        let mut p_sum = [HistBin::zero(); K];
+        let mut p_gain = [0.0_f64; K];
+        p_sum.copy_from_slice(&cell_sums[ck_base..ck_base + K]);
+        p_gain.copy_from_slice(&parent_gains[ck_base..ck_base + K]);
+
+        let c_cnt =
+            &cell_counts[c * cell_cnt_stride + slot_off..c * cell_cnt_stride + slot_off + k_fin];
+        let c_bin = &cell_bins
+            [c * cell_bin_stride + slot_off * K..c * cell_bin_stride + (slot_off + k_fin) * K];
+
+        let mut nl = 0u32;
+        let mut l_sum = [HistBin::zero(); K];
+        let mut prev_dg = [0.0_f64; K];
+        let mut prev_valid = [false; K];
+        let mut prev_any = false;
+        let mut have_cached = false;
+
+        for t in 0..n_cuts {
+            let cnt = c_cnt[t];
+            if cnt > 0 {
+                nl = nl.saturating_add(cnt);
+                let b_off = t * K;
+                for k in 0..K {
+                    l_sum[k].add_assign(c_bin[b_off + k]);
+                }
+                have_cached = false;
+                if nl < eff_min_samples {
+                    continue;
+                }
+                let Some(nr) = n_c.checked_sub(nl) else {
+                    break;
+                };
+                if nr < eff_min_samples {
+                    break;
+                }
+            } else {
+                if level_bin_cnt[t] == 0 {
+                    continue;
+                }
+                if nl < eff_min_samples {
+                    continue;
+                }
+                if have_cached {
+                    if prev_any {
+                        bin_split_any[t] = 1;
+                        let mut acc = bin_gains[t];
+                        for k in 0..K {
+                            if prev_valid[k] {
+                                acc += prev_dg[k];
+                            }
+                        }
+                        bin_gains[t] = acc;
+                    }
+                    continue;
+                }
+            }
+
+            let mut any_k = false;
+            let mut acc = bin_gains[t];
+            for k in 0..K {
+                let ls = l_sum[k];
+                let ps = p_sum[k];
+                let diff = HistBin::subtract(ps, ls);
+                let rs = if !scalar_diff_cancelled(ps, ls, diff) {
+                    diff
+                } else {
+                    oblivious_right_sum_exact_k::<K>(c_bin, c_cnt, t + 1, k_fin, k)
+                };
+                if !ls.sum_grad.is_finite()
+                    || !ls.sum_hess.is_finite()
+                    || !rs.sum_grad.is_finite()
+                    || !rs.sum_hess.is_finite()
+                    || ls.sum_hess <= 0.0
+                    || rs.sum_hess <= 0.0
+                    || ls.sum_hess < min_child_weight
+                    || rs.sum_hess < min_child_weight
+                {
+                    prev_valid[k] = false;
+                    continue;
+                }
+                let dl = ls.sum_hess + reg_lambda;
+                let dr = rs.sum_hess + reg_lambda;
+                if dl <= 0.0 || dr <= 0.0 {
+                    prev_valid[k] = false;
+                    continue;
+                }
+                if (dl < 1e-150 && !(-ls.sum_grad / dl).is_finite())
+                    || (dr < 1e-150 && !(-rs.sum_grad / dr).is_finite())
+                {
+                    prev_valid[k] = false;
+                    continue;
+                }
+                let lg = (ls.sum_grad * ls.sum_grad) / dl;
+                let rg = (rs.sum_grad * rs.sum_grad) / dr;
+                let dg = lg + rg - p_gain[k];
+                prev_dg[k] = dg;
+                prev_valid[k] = true;
+                any_k = true;
+                acc += dg;
+            }
+            prev_any = any_k;
+            have_cached = true;
+            if any_k {
+                bin_split_any[t] = 1;
+                bin_gains[t] = acc;
+            }
+        }
+    }
+
+    let min_s = u64::from(eff_min_samples);
+    let mut best: Option<LevelSplitCandidate> = None;
+    let mut fin_l_total = 0u64;
+    for t in 0..n_cuts {
+        let lvl_c = level_bin_cnt[t];
+        if lvl_c == 0 {
+            continue;
+        }
+        fin_l_total += u64::from(lvl_c);
+        if fin_l_total == 0 || fin_l_total >= total_fin_cnt {
+            continue;
+        }
+        let total_r = total_samples - fin_l_total;
+        if fin_l_total < min_s || total_r < min_s || bin_split_any[t] == 0 {
+            continue;
+        }
+        let gain = bin_gains[t];
+        if !gain.is_finite() || gain <= gain_threshold {
+            continue;
+        }
+        let cand = LevelSplitCandidate {
+            gain,
+            feature,
+            threshold_bin: t as u16,
+            default_left: fin_l_total >= total_r,
+            is_categorical: false,
+        };
+        if best.as_ref().is_none_or(|b| cand.is_better_than(b)) {
+            best = Some(cand);
+        }
+    }
+
+    best
+}
+
 /// Evaluates all numerical split thresholds for one feature `f` across `non_empty_cells` using
 /// cached per-cell histograms (`cell_bins[c * cell_bin_stride + (slot_off + b) * K + k]`).
 #[allow(clippy::too_many_arguments)]
@@ -2405,12 +2855,13 @@ fn evaluate_oblivious_numerical_feature(
         .max(64.0 * f64::EPSILON * parent_gain_abs_sum);
 
     // Aggregate per-bin counts across active cells to skip completely empty bins in O(1).
-    scratch.level_bin_cnt[..nb].fill(0);
+    let lvl_cnt = &mut scratch.level_bin_cnt[..nb];
+    lvl_cnt.fill(0);
     for &c in non_empty_cells {
         let cnts =
             &cell_counts[c * cell_cnt_stride + slot_off..c * cell_cnt_stride + slot_off + nb];
-        for b in 0..nb {
-            scratch.level_bin_cnt[b] = scratch.level_bin_cnt[b].saturating_add(cnts[b]);
+        for (dst, &src) in lvl_cnt.iter_mut().zip(cnts.iter()) {
+            *dst = dst.saturating_add(src);
         }
     }
     let (miss_bin_idx, total_miss_cnt) = if meta.has_missing {
@@ -2420,6 +2871,122 @@ fn evaluate_oblivious_numerical_feature(
         (None, 0)
     };
     let total_fin_cnt = total_samples.saturating_sub(u64::from(total_miss_cnt));
+
+    // Fast L1d-resident cell-outer unconstrained path (`0`-ULP bit-identical to general path).
+    if total_miss_cnt == 0
+        && reg.reg_alpha == 0.0
+        && reg.max_delta_step.is_none()
+        && reg.path_smooth == 0.0
+        && monotone_sign == 0
+        && non_empty_cells.iter().all(|&c| {
+            let ck_base = c * k_outputs;
+            (0..k_outputs).all(|k| cell_bounds[ck_base + k].is_unconstrained())
+        })
+    {
+        match k_outputs {
+            1 => {
+                return evaluate_oblivious_numerical_fast_unconstrained_k::<1>(
+                    feature,
+                    slot_off,
+                    k_fin,
+                    total_samples,
+                    total_fin_cnt,
+                    cell_bins,
+                    cell_counts,
+                    cell_bin_stride,
+                    cell_cnt_stride,
+                    non_empty_cells,
+                    cell_ranges,
+                    cell_sums,
+                    growth,
+                    reg.reg_lambda,
+                    gain_threshold,
+                    scratch,
+                );
+            }
+            2 => {
+                return evaluate_oblivious_numerical_fast_unconstrained_k::<2>(
+                    feature,
+                    slot_off,
+                    k_fin,
+                    total_samples,
+                    total_fin_cnt,
+                    cell_bins,
+                    cell_counts,
+                    cell_bin_stride,
+                    cell_cnt_stride,
+                    non_empty_cells,
+                    cell_ranges,
+                    cell_sums,
+                    growth,
+                    reg.reg_lambda,
+                    gain_threshold,
+                    scratch,
+                );
+            }
+            3 => {
+                return evaluate_oblivious_numerical_fast_unconstrained_k::<3>(
+                    feature,
+                    slot_off,
+                    k_fin,
+                    total_samples,
+                    total_fin_cnt,
+                    cell_bins,
+                    cell_counts,
+                    cell_bin_stride,
+                    cell_cnt_stride,
+                    non_empty_cells,
+                    cell_ranges,
+                    cell_sums,
+                    growth,
+                    reg.reg_lambda,
+                    gain_threshold,
+                    scratch,
+                );
+            }
+            4 => {
+                return evaluate_oblivious_numerical_fast_unconstrained_k::<4>(
+                    feature,
+                    slot_off,
+                    k_fin,
+                    total_samples,
+                    total_fin_cnt,
+                    cell_bins,
+                    cell_counts,
+                    cell_bin_stride,
+                    cell_cnt_stride,
+                    non_empty_cells,
+                    cell_ranges,
+                    cell_sums,
+                    growth,
+                    reg.reg_lambda,
+                    gain_threshold,
+                    scratch,
+                );
+            }
+            7 => {
+                return evaluate_oblivious_numerical_fast_unconstrained_k::<7>(
+                    feature,
+                    slot_off,
+                    k_fin,
+                    total_samples,
+                    total_fin_cnt,
+                    cell_bins,
+                    cell_counts,
+                    cell_bin_stride,
+                    cell_cnt_stride,
+                    non_empty_cells,
+                    cell_ranges,
+                    cell_sums,
+                    growth,
+                    reg.reg_lambda,
+                    gain_threshold,
+                    scratch,
+                );
+            }
+            _ => {}
+        }
+    }
 
     for &c in non_empty_cells {
         scratch.left_cnts[c] = 0;
