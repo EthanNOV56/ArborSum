@@ -4321,15 +4321,15 @@ mod tests {
             })
         ));
 
-        // Fail-closed C1b/C1c stubs on Oblivious and vector-leaf ensembles.
-        assert!(matches!(
-            ens_ob.predict_row_raw_f64_into(&[0.0, 0.0, 0.0], &mut [0.0; 4]),
-            Err(ArborError::InvalidData { .. })
-        ));
-        assert!(matches!(
-            ens_ob.to_json_string(),
-            Err(ArborError::InvalidData { .. })
-        ));
+        // C1b/C1c native prediction & JSON v3 round-trip succeed on Oblivious vector-leaf
+        // ensembles, while LightGBM/XGBoost exporters fail closed on vector-leaf (`K > 1`).
+        let mut pred_buf = [0.0_f64; 4];
+        assert!(
+            ens_ob
+                .predict_row_raw_f64_into(&[0.0, 0.0, 0.0], &mut pred_buf)
+                .is_ok()
+        );
+        assert!(ens_ob.to_json_string().is_ok());
         assert!(matches!(
             ens_ob.to_lightgbm_text(),
             Err(ArborError::InvalidData { .. })

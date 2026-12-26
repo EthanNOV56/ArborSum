@@ -519,7 +519,7 @@ fn m5_t23_custom_objective_and_custom_higher_is_better_metric_with_early_stoppin
 // round-trips, imported extended-routing inference, and 0-ULP 1T == NT determinism on WideSparseEfb.
 #[test]
 fn m6_facade_codecs_cross_framework_interop_extended_routing_and_determinism() {
-    assert_eq!(io::ARBOR_FORMAT_VERSION, 1);
+    assert_eq!(io::ARBOR_FORMAT_VERSION, 3);
     assert_eq!(GBDT_SECTION_VERSION, 2);
     assert_eq!(GBDT_MODEL_JSON_FORMAT, "arborsum.gbdt_model.v1");
     assert_eq!(GBDT_MODEL_JSON_VERSION, 2);
