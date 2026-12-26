@@ -425,6 +425,213 @@ pub(crate) fn route_row_to_leaf<R: RowHandle>(tree: &FlatTree, row: R) -> Result
     }
 }
 
+/// 8-row interleaved branchless numerical leaf-hit counter for pure-numerical [`FlatTree`]s
+/// (`!has_cat && !has_zero_as_missing`). Hides dependent node/feature load latency across 8
+/// independent lanes and eliminates split-direction branch mispredictions.
+fn count_flat_numerical_hits<const STRICT_MODE: u8, M: MatrixRows>(
+    nodes: &[TreeNode],
+    matrix: &M,
+    counts: &mut [u64],
+) {
+    let n_rows = matrix.n_rows();
+    if nodes.is_empty() || nodes[0].is_leaf() {
+        if !counts.is_empty() {
+            counts[0] += n_rows as u64;
+        }
+        return;
+    }
+    let mut r = 0usize;
+    while r + 8 <= n_rows {
+        let rows = [
+            matrix.row(r),
+            matrix.row(r + 1),
+            matrix.row(r + 2),
+            matrix.row(r + 3),
+            matrix.row(r + 4),
+            matrix.row(r + 5),
+            matrix.row(r + 6),
+            matrix.row(r + 7),
+        ];
+        let mut idx = [0usize; 8];
+        loop {
+            let mut any_internal = false;
+            for k in 0..8 {
+                let node = &nodes[idx[k]];
+                if !node.is_leaf() {
+                    any_internal = true;
+                    let val = rows[k].feature_f64(node.feature as usize);
+                    let cmp = match STRICT_MODE {
+                        0 => val <= node.threshold(),
+                        1 => val < node.threshold(),
+                        _ => {
+                            if node.is_strict_lt() {
+                                val < node.threshold()
+                            } else {
+                                val <= node.threshold()
+                            }
+                        }
+                    };
+                    let go_left = cmp | (node.default_left() & val.is_nan());
+                    idx[k] = if go_left {
+                        node.left_child as usize
+                    } else {
+                        node.right_child() as usize
+                    };
+                }
+            }
+            if !any_internal {
+                break;
+            }
+        }
+        for &leaf in &idx {
+            counts[leaf] += 1;
+        }
+        r += 8;
+    }
+    while r < n_rows {
+        let row = matrix.row(r);
+        let mut idx = 0usize;
+        loop {
+            let node = &nodes[idx];
+            if node.is_leaf() {
+                break;
+            }
+            let val = row.feature_f64(node.feature as usize);
+            let cmp = match STRICT_MODE {
+                0 => val <= node.threshold(),
+                1 => val < node.threshold(),
+                _ => {
+                    if node.is_strict_lt() {
+                        val < node.threshold()
+                    } else {
+                        val <= node.threshold()
+                    }
+                }
+            };
+            let go_left = cmp | (node.default_left() & val.is_nan());
+            idx = if go_left {
+                node.left_child as usize
+            } else {
+                node.right_child() as usize
+            };
+        }
+        counts[idx] += 1;
+        r += 1;
+    }
+}
+
+/// Counts leaf hits across all rows of `matrix` for a pure-numerical [`FlatTree`] (`returns true`),
+/// or returns `false` if the tree contains categorical or `ZERO_AS_MISSING` splits so callers can
+/// fall back to exact row-error-reporting traversal.
+pub(crate) fn try_count_flat_numerical_hits<M: MatrixRows>(
+    tree: &FlatTree,
+    matrix: &M,
+    counts: &mut [u64],
+) -> bool {
+    if !tree.cat_bitsets().is_empty() {
+        return false;
+    }
+    let nodes = tree.nodes();
+    let mut any_strict = false;
+    let mut any_non_strict = false;
+    for node in nodes {
+        if !node.is_leaf() {
+            if node.is_categorical() || node.is_zero_as_missing() {
+                return false;
+            }
+            if node.is_strict_lt() {
+                any_strict = true;
+            } else {
+                any_non_strict = true;
+            }
+        }
+    }
+    if !any_strict {
+        count_flat_numerical_hits::<0, M>(nodes, matrix, counts);
+    } else if !any_non_strict {
+        count_flat_numerical_hits::<1, M>(nodes, matrix, counts);
+    } else {
+        count_flat_numerical_hits::<2, M>(nodes, matrix, counts);
+    }
+    true
+}
+
+/// Counts leaf hits across all rows of `matrix` for a pure-numerical [`ObliviousTree`]
+/// (`returns true`), or returns `false` if any level has categorical or `ZERO_AS_MISSING` flags.
+pub(crate) fn try_count_oblivious_numerical_hits<M: MatrixRows>(
+    tree: &ObliviousTree,
+    matrix: &M,
+    counts: &mut [u64],
+) -> bool {
+    if !tree.cat_bitsets().is_empty() {
+        return false;
+    }
+    let splits = tree.splits();
+    for split in splits {
+        if split.is_categorical() || split.is_zero_as_missing() {
+            return false;
+        }
+    }
+    let n_rows = matrix.n_rows();
+    if splits.is_empty() {
+        if !counts.is_empty() {
+            counts[0] += n_rows as u64;
+        }
+        return true;
+    }
+    let mut r = 0usize;
+    while r + 8 <= n_rows {
+        let rows = [
+            matrix.row(r),
+            matrix.row(r + 1),
+            matrix.row(r + 2),
+            matrix.row(r + 3),
+            matrix.row(r + 4),
+            matrix.row(r + 5),
+            matrix.row(r + 6),
+            matrix.row(r + 7),
+        ];
+        let mut idx = [0usize; 8];
+        for split in splits {
+            let feat = split.feature as usize;
+            let thresh = split.threshold();
+            let strict_lt = split.is_strict_lt();
+            let def_left = split.default_left();
+            for k in 0..8 {
+                let val = rows[k].feature_f64(feat);
+                let cmp = if strict_lt {
+                    val < thresh
+                } else {
+                    val <= thresh
+                };
+                let go_left = cmp | (def_left & val.is_nan());
+                idx[k] = (idx[k] << 1) | usize::from(!go_left);
+            }
+        }
+        for &leaf in &idx {
+            counts[leaf] += 1;
+        }
+        r += 8;
+    }
+    while r < n_rows {
+        let row = matrix.row(r);
+        let mut idx = 0usize;
+        for split in splits {
+            let val = row.feature_f64(split.feature as usize);
+            let cmp = if split.is_strict_lt() {
+                val < split.threshold()
+            } else {
+                val <= split.threshold()
+            };
+            let go_left = cmp | (split.default_left() & val.is_nan());
+            idx = (idx << 1) | usize::from(!go_left);
+        }
+        counts[idx] += 1;
+        r += 1;
+    }
+    true
+}
+
 /// Routes a validated (non-infinite) row down an [`ObliviousTree`] in `O(D)` to its MSB-first
 /// leaf index `0..(1 << D)`.
 #[inline]
@@ -527,7 +734,7 @@ impl CompiledShapTree {
 }
 
 /// Builds the dense local feature mapping `(local_feat, local_to_global)` for a [`FlatTree`].
-fn build_local_feature_map(nodes: &[TreeNode]) -> (Vec<u32>, Vec<u32>) {
+pub(crate) fn build_local_feature_map(nodes: &[TreeNode]) -> (Vec<u32>, Vec<u32>) {
     let mut active: Vec<u32> = Vec::new();
     for node in nodes {
         if !node.is_leaf() {
@@ -550,7 +757,7 @@ fn build_local_feature_map(nodes: &[TreeNode]) -> (Vec<u32>, Vec<u32>) {
 
 /// Builds the dense local feature mapping `(level_local_feat, local_to_global)` for an
 /// [`ObliviousTree`].
-fn build_oblivious_local_feature_map(splits: &[ObliviousSplit]) -> (Vec<u32>, Vec<u32>) {
+pub(crate) fn build_oblivious_local_feature_map(splits: &[ObliviousSplit]) -> (Vec<u32>, Vec<u32>) {
     let mut active: Vec<u32> = splits.iter().map(|s| s.feature).collect();
     active.sort_unstable();
     active.dedup();
@@ -878,30 +1085,6 @@ pub(crate) fn compile_oblivious_from_leaf_counts(
     compile_oblivious_with_leaf_covers(tree, &cover_leaf, tree_idx, CTX)
 }
 
-/// Compiles an [`ObliviousTree`] for exact Interventional TreeSHAP (requires no `ObliviousLeafStat`).
-pub(crate) fn compile_oblivious_for_interventional(tree: &ObliviousTree) -> CompiledShapTree {
-    let depth = tree.depth();
-    let leaf_dim = tree.leaf_vector_dim() as usize;
-    let (level_local_feat, local_to_global) = build_oblivious_local_feature_map(tree.splits());
-    CompiledShapTree {
-        kind: CompiledTreeKind::Oblivious {
-            depth,
-            splits: tree.splits().to_vec(),
-            level_local_feat,
-            leaf_values: tree.leaf_values().to_vec(),
-        },
-        leaf_dim,
-        cat_bitsets: tree.cat_bitsets().to_vec(),
-        r_left: Vec::new(),
-        r_right: Vec::new(),
-        local_feat: Vec::new(),
-        local_to_global,
-        max_depth: depth,
-        expected_values: vec![0.0_f64; leaf_dim],
-        linear_tables: LinearEdgeTables::default(),
-    }
-}
-
 /// Compiles a [`FlatTree`] with `TreeNodeStat` metadata into a cover-conserved [`CompiledShapTree`].
 pub(crate) fn compile_tree_from_stats(
     tree: &FlatTree,
@@ -974,33 +1157,6 @@ pub(crate) fn compile_tree_from_leaf_counts(
         }
     }
     compile_with_leaf_covers(tree, leaf_covers, tree_idx, CTX)
-}
-
-/// Compiles a [`FlatTree`] for exact Interventional TreeSHAP (requires no `TreeNodeStat`).
-pub(crate) fn compile_tree_for_interventional(tree: &FlatTree) -> CompiledShapTree {
-    let nodes = tree.nodes();
-    let leaf_dim = tree.leaf_vector_dim() as usize;
-    let leaf_values = if leaf_dim == 1 {
-        Vec::new()
-    } else {
-        tree.leaf_values().map_or_else(Vec::new, |s| s.to_vec())
-    };
-    let (local_feat, local_to_global) = build_local_feature_map(nodes);
-    CompiledShapTree {
-        kind: CompiledTreeKind::Flat {
-            nodes: nodes.to_vec(),
-            leaf_values,
-        },
-        leaf_dim,
-        cat_bitsets: tree.cat_bitsets().to_vec(),
-        r_left: Vec::new(),
-        r_right: Vec::new(),
-        local_feat,
-        local_to_global,
-        max_depth: tree.max_depth() as usize,
-        expected_values: vec![0.0_f64; leaf_dim],
-        linear_tables: LinearEdgeTables::default(),
-    }
 }
 
 /// Overflow-free exact Beta-Binomial Shapley weight table:

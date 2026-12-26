@@ -277,6 +277,124 @@ const EDGE_FLAG_RIGHT_Z_ZERO: u8 = 1 << 1;
 
 /// Precomputed division-free Gauss-Legendre edge quadrature tables for a [`CompiledShapTree`].
 ///
+const FAST_LIN_FLAG_DEFAULT_LEFT: u8 = 1 << 0;
+const FAST_LIN_FLAG_STRICT_LT: u8 = 1 << 1;
+const FAST_LIN_FLAG_LEFT_Z_ZERO: u8 = 1 << 2;
+const FAST_LIN_FLAG_RIGHT_Z_ZERO: u8 = 1 << 3;
+
+/// Pre-flattened cache-compact internal node bundling split metadata, inline child leaf values,
+/// and precomputed division-free hot edge quadrature tables into one contiguous slice.
+///
+/// Built at compile time strictly for pure-numerical, bounded-magnitude (`|leaf| <= 1e150`,
+/// `|table| <= 1e100`) scalar `FlatTree`s with `num_local_feats <= 64` and `nq in {1, 2, 3, 4, 8}`,
+/// reducing hot Linear TreeSHAP traversal to a single array index per internal node with zero
+/// `Result`/categorical/overflow-check glue.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LinearHotNode<const NQ: usize> {
+    threshold: f64,
+    r_child: [f64; 2],
+    leaf_val: [f64; 2],
+    hot_p_mult: [[f64; NQ]; 2],
+    hot_delta: [[f64; NQ]; 2],
+    child: [u32; 2],
+    feature: u32,
+    rep_offset: u32,
+    local_feat: u16,
+    flags: u8,
+}
+
+impl<const NQ: usize> LinearHotNode<NQ> {
+    #[inline(always)]
+    fn eval_goes_left(&self, raw_val: f64) -> bool {
+        let cmp = if (self.flags & FAST_LIN_FLAG_STRICT_LT) != 0 {
+            raw_val < self.threshold
+        } else {
+            raw_val <= self.threshold
+        };
+        cmp | (((self.flags & FAST_LIN_FLAG_DEFAULT_LEFT) != 0) & raw_val.is_nan())
+    }
+}
+
+/// Typed storage for pre-flattened pure-numerical Linear TreeSHAP nodes.
+#[derive(Clone, Debug, Default)]
+pub(crate) enum FastLinearNodes {
+    #[default]
+    None,
+    N1(Vec<LinearHotNode<1>>),
+    N2(Vec<LinearHotNode<2>>),
+    N4(Vec<LinearHotNode<4>>),
+    N8(Vec<LinearHotNode<8>>),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_fast_linear_nodes_const<const NQ: usize>(
+    nodes: &[TreeNode],
+    internal_id: &[u32],
+    r_left: &[f64],
+    r_right: &[f64],
+    local_feat: &[u32],
+    node_flags: &[u8],
+    hot_quad: &[f64],
+    rep_offset: &[u32],
+    num_internal: usize,
+) -> Vec<LinearHotNode<NQ>> {
+    let mut out = Vec::with_capacity(num_internal);
+    for (idx, node) in nodes.iter().enumerate() {
+        if node.is_leaf() {
+            continue;
+        }
+        let id = internal_id[idx] as usize;
+        let lc = node.left_child as usize;
+        let rc = node.right_child() as usize;
+        let lc_node = &nodes[lc];
+        let rc_node = &nodes[rc];
+        let (left_child, left_val) = if lc_node.is_leaf() {
+            (u32::MAX, lc_node.leaf_value())
+        } else {
+            (internal_id[lc], 0.0)
+        };
+        let (right_child, right_val) = if rc_node.is_leaf() {
+            (u32::MAX, rc_node.leaf_value())
+        } else {
+            (internal_id[rc], 0.0)
+        };
+        let mut hot_p_mult = [[0.0_f64; NQ]; 2];
+        let mut hot_delta = [[0.0_f64; NQ]; 2];
+        for dir in 0..2 {
+            let base = (id * 2 + dir) * (2 * NQ);
+            hot_p_mult[dir].copy_from_slice(&hot_quad[base..base + NQ]);
+            hot_delta[dir].copy_from_slice(&hot_quad[base + NQ..base + 2 * NQ]);
+        }
+        let mut flags = 0u8;
+        if node.default_left() {
+            flags |= FAST_LIN_FLAG_DEFAULT_LEFT;
+        }
+        if node.is_strict_lt() {
+            flags |= FAST_LIN_FLAG_STRICT_LT;
+        }
+        let nf = node_flags[id];
+        if (nf & EDGE_FLAG_LEFT_Z_ZERO) != 0 {
+            flags |= FAST_LIN_FLAG_LEFT_Z_ZERO;
+        }
+        if (nf & EDGE_FLAG_RIGHT_Z_ZERO) != 0 {
+            flags |= FAST_LIN_FLAG_RIGHT_Z_ZERO;
+        }
+        out.push(LinearHotNode {
+            threshold: node.threshold(),
+            r_child: [r_left[idx], r_right[idx]],
+            leaf_val: [left_val, right_val],
+            hot_p_mult,
+            hot_delta,
+            child: [left_child, right_child],
+            feature: node.feature,
+            rep_offset: rep_offset[id],
+            local_feat: local_feat[idx] as u16,
+            flags,
+        });
+    }
+    out
+}
+
 /// Because every internal node has a unique root-to-node path, both the ancestor repeated-feature
 /// cover product `saved_z` and edge ratios `z_e` are independent of the explained input row `x`.
 /// Precomputing `g_new / g_prev`, `delta_hot`, and repeated-feature cold scales once at explainer
@@ -309,6 +427,8 @@ pub(crate) struct LinearEdgeTables {
     /// Each entry occupies `1 + 2 * nq` elements:
     /// `[saved_z, (1 - u_q) / g_prev[q] (len nq), -1 / ((1 - u_q) * g_prev[q]) (len nq)]`.
     pub rep_cold_quad: Vec<f64>,
+    /// Pre-flattened pure-numerical hot node table for zero-overhead scalar `FlatTree` walks.
+    pub fast_nodes: FastLinearNodes,
 }
 
 /// Precomputes division-free Gauss-Legendre edge quadrature tables for a compiled tree.
@@ -458,6 +578,73 @@ pub(crate) fn precompute_linear_edge_tables(
         Vec::new()
     };
 
+    let fast_eligible = num_local_feats <= 64
+        && matches!(nq, 1 | 2 | 4 | 8)
+        && nodes.iter().all(|n| {
+            if n.is_leaf() {
+                let v = n.leaf_value();
+                v.is_finite() && v.abs() <= 1e150
+            } else {
+                !n.is_categorical() && !n.is_zero_as_missing()
+            }
+        })
+        && hot_quad.iter().all(|&v| v.is_finite() && v.abs() <= 1e100)
+        && rep_cold_quad
+            .iter()
+            .all(|&v| v.is_finite() && v.abs() <= 1e100);
+
+    let fast_nodes = if fast_eligible {
+        match nq {
+            1 => FastLinearNodes::N1(build_fast_linear_nodes_const::<1>(
+                nodes,
+                &internal_id,
+                r_left,
+                r_right,
+                local_feat,
+                &node_flags,
+                &hot_quad,
+                &rep_offset,
+                num_internal,
+            )),
+            2 => FastLinearNodes::N2(build_fast_linear_nodes_const::<2>(
+                nodes,
+                &internal_id,
+                r_left,
+                r_right,
+                local_feat,
+                &node_flags,
+                &hot_quad,
+                &rep_offset,
+                num_internal,
+            )),
+            4 => FastLinearNodes::N4(build_fast_linear_nodes_const::<4>(
+                nodes,
+                &internal_id,
+                r_left,
+                r_right,
+                local_feat,
+                &node_flags,
+                &hot_quad,
+                &rep_offset,
+                num_internal,
+            )),
+            8 => FastLinearNodes::N8(build_fast_linear_nodes_const::<8>(
+                nodes,
+                &internal_id,
+                r_left,
+                r_right,
+                local_feat,
+                &node_flags,
+                &hot_quad,
+                &rep_offset,
+                num_internal,
+            )),
+            _ => FastLinearNodes::None,
+        }
+    } else {
+        FastLinearNodes::None
+    };
+
     LinearEdgeTables {
         nq,
         num_internal,
@@ -468,6 +655,7 @@ pub(crate) fn precompute_linear_edge_tables(
         hot_quad,
         rep_offset,
         rep_cold_quad,
+        fast_nodes,
     }
 }
 
@@ -599,6 +787,7 @@ pub(crate) fn precompute_oblivious_linear_edge_tables(
         hot_quad,
         rep_offset,
         rep_cold_quad,
+        fast_nodes: FastLinearNodes::None,
     }
 }
 
@@ -660,6 +849,8 @@ fn contract_quad_fast<const NQ: usize>(delta: &[f64], b: &[f64; NQ]) -> Option<f
             q += 4;
         }
         (s0 + s1) + (s2 + s3)
+    } else if NQ == 3 {
+        delta[0] * b[0] + delta[1] * b[1] + delta[2] * b[2]
     } else if NQ == 2 {
         delta[0] * b[0] + delta[1] * b[1]
     } else {
@@ -688,6 +879,8 @@ fn contract_quad_const<const NQ: usize>(delta: &[f64], b: &[f64; NQ]) -> Result<
             q += 4;
         }
         (s0 + s1) + (s2 + s3)
+    } else if NQ == 3 {
+        delta[0] * b[0] + delta[1] * b[1] + delta[2] * b[2]
     } else if NQ == 2 {
         delta[0] * b[0] + delta[1] * b[1]
     } else {
@@ -721,6 +914,8 @@ fn contract_quad_slice_const<const NQ: usize>(delta: &[f64], b: &[f64]) -> Resul
             q += 4;
         }
         (s0 + s1) + (s2 + s3)
+    } else if NQ == 3 {
+        delta[0] * b[0] + delta[1] * b[1] + delta[2] * b[2]
     } else if NQ == 2 {
         delta[0] * b[0] + delta[1] * b[1]
     } else {
@@ -750,10 +945,66 @@ fn sum_quad_const<const NQ: usize>(vals: &[f64; NQ]) -> f64 {
             q += 4;
         }
         (s0 + s1) + (s2 + s3)
+    } else if NQ == 3 {
+        vals[0] + vals[1] + vals[2]
     } else if NQ == 2 {
         vals[0] + vals[1]
     } else {
         vals[0]
+    }
+}
+
+/// Overflow-free array contraction for bounded-magnitude pre-flattened trees (zero bounds checks
+/// and zero `dot_cold` branches; exact same reduction tree as [`contract_quad_const`]).
+#[inline(always)]
+fn contract_quad_arr<const NQ: usize>(delta: &[f64; NQ], b: &[f64; NQ]) -> f64 {
+    if NQ >= 4 {
+        let mut s0 = 0.0_f64;
+        let mut s1 = 0.0_f64;
+        let mut s2 = 0.0_f64;
+        let mut s3 = 0.0_f64;
+        let mut q = 0usize;
+        while q < NQ {
+            s0 += delta[q] * b[q];
+            s1 += delta[q + 1] * b[q + 1];
+            s2 += delta[q + 2] * b[q + 2];
+            s3 += delta[q + 3] * b[q + 3];
+            q += 4;
+        }
+        (s0 + s1) + (s2 + s3)
+    } else if NQ == 3 {
+        delta[0] * b[0] + delta[1] * b[1] + delta[2] * b[2]
+    } else if NQ == 2 {
+        delta[0] * b[0] + delta[1] * b[1]
+    } else {
+        delta[0] * b[0]
+    }
+}
+
+/// Slice-to-array overflow-free contraction for `rep_cold_quad` on bounded-magnitude trees.
+#[inline(always)]
+fn contract_quad_slice_bounded<const NQ: usize>(delta: &[f64], b: &[f64; NQ]) -> f64 {
+    let delta = &delta[..NQ];
+    if NQ >= 4 {
+        let mut s0 = 0.0_f64;
+        let mut s1 = 0.0_f64;
+        let mut s2 = 0.0_f64;
+        let mut s3 = 0.0_f64;
+        let mut q = 0usize;
+        while q < NQ {
+            s0 += delta[q] * b[q];
+            s1 += delta[q + 1] * b[q + 1];
+            s2 += delta[q + 2] * b[q + 2];
+            s3 += delta[q + 3] * b[q + 3];
+            q += 4;
+        }
+        (s0 + s1) + (s2 + s3)
+    } else if NQ == 3 {
+        delta[0] * b[0] + delta[1] * b[1] + delta[2] * b[2]
+    } else if NQ == 2 {
+        delta[0] * b[0] + delta[1] * b[1]
+    } else {
+        delta[0] * b[0]
     }
 }
 
@@ -1365,6 +1616,278 @@ fn eval_node_const<
             b_out[q] += b_right[q];
         }
         true
+    }
+}
+
+/// Compact read-only context passed by single pointer across fast pre-flattened Linear TreeSHAP
+/// recursive calls.
+struct FastLinearCtx<'a, const NQ: usize, R: RowHandle> {
+    nodes: &'a [LinearHotNode<NQ>],
+    rep_cold_quad: &'a [f64],
+    rule: &'a FixedGlRule<NQ>,
+    row: R,
+}
+
+/// Fast Cold->Cold child evaluation on pre-flattened pure-numerical nodes (`HAS_REP == true`).
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn eval_flat_fast_cold_stay_cold<const NQ: usize, const LOCAL_OUT: bool, R: RowHandle>(
+    ctx: &FastLinearCtx<'_, NQ, R>,
+    child_id: u32,
+    leaf_val: f64,
+    z_e: f64,
+    z_zero: bool,
+    feat_o: u64,
+    p_parent: &[f64; NQ],
+    b_out: &mut [f64; NQ],
+    phi_out: &mut [f64],
+) {
+    if z_zero {
+        *b_out = [0.0_f64; NQ];
+        return;
+    }
+    if child_id == u32::MAX {
+        let vz = leaf_val * z_e;
+        for q in 0..NQ {
+            b_out[q] = p_parent[q] * vz;
+        }
+    } else {
+        let mut p_child = [0.0_f64; NQ];
+        for q in 0..NQ {
+            p_child[q] = p_parent[q] * z_e;
+        }
+        eval_flat_fast_node::<NQ, LOCAL_OUT, true, R>(
+            ctx,
+            child_id as usize,
+            feat_o,
+            &p_child,
+            b_out,
+            phi_out,
+        );
+    }
+}
+
+/// Fast pre-flattened pure-numerical Linear TreeSHAP kernel (`#![forbid(unsafe_code)]`,
+/// unconditioned, `num_local_feats <= 64`, bounded finite leaves/tables).
+///
+/// Reduces each internal node visit to ONE contiguous array index (`ctx.nodes[id]`) with
+/// inline leaf values, register-passed `feat_o: u64`, zero `Result`/drop glue, and zero
+/// per-node finiteness branches.
+fn eval_flat_fast_node<
+    const NQ: usize,
+    const LOCAL_OUT: bool,
+    const HAS_REP: bool,
+    R: RowHandle,
+>(
+    ctx: &FastLinearCtx<'_, NQ, R>,
+    id: usize,
+    feat_o: u64,
+    p_node: &[f64; NQ],
+    b_out: &mut [f64; NQ],
+    phi_out: &mut [f64],
+) {
+    let n = &ctx.nodes[id];
+    let lf = usize::from(n.local_feat);
+
+    if HAS_REP && ((feat_o >> lf) & 1) == 0 {
+        // Case 3: Both children stay Cold (no delta, no `feat_o` mutation).
+        eval_flat_fast_cold_stay_cold::<NQ, LOCAL_OUT, R>(
+            ctx,
+            n.child[0],
+            n.leaf_val[0],
+            n.r_child[0],
+            (n.flags & FAST_LIN_FLAG_LEFT_Z_ZERO) != 0,
+            feat_o,
+            p_node,
+            b_out,
+            phi_out,
+        );
+        let mut b_right = [0.0_f64; NQ];
+        eval_flat_fast_cold_stay_cold::<NQ, LOCAL_OUT, R>(
+            ctx,
+            n.child[1],
+            n.leaf_val[1],
+            n.r_child[1],
+            (n.flags & FAST_LIN_FLAG_RIGHT_Z_ZERO) != 0,
+            feat_o,
+            p_node,
+            &mut b_right,
+            phi_out,
+        );
+        for q in 0..NQ {
+            b_out[q] += b_right[q];
+        }
+        return;
+    }
+
+    let val = ctx.row.feature_f64(n.feature as usize);
+    let hot_dir = usize::from(!n.eval_goes_left(val));
+    let cold_dir = hot_dir ^ 1;
+    let out_idx = if LOCAL_OUT { lf } else { n.feature as usize };
+
+    let hot_child = n.child[hot_dir];
+    let cold_child = n.child[cold_dir];
+    let hot_p_mult = &n.hot_p_mult[hot_dir];
+    let z_cold = n.r_child[cold_dir];
+    let cold_z_zero = ((n.flags >> (2 + cold_dir)) & 1) != 0;
+
+    // Two-leaf parent fast path (`saved_z == 1.0`, >= 50% of internal nodes in balanced trees):
+    // skips all recursive calls and `b_cold` stack slots while matching `eval_node_const` and
+    // multi-output `V >= 2` to 0 ULP.
+    if (!HAS_REP || n.rep_offset == u32::MAX) && (hot_child & cold_child) == u32::MAX {
+        let hot_val = n.leaf_val[hot_dir];
+        for q in 0..NQ {
+            b_out[q] = (p_node[q] * hot_p_mult[q]) * hot_val;
+        }
+        let mut phi_delta = contract_quad_arr::<NQ>(&n.hot_delta[hot_dir], b_out);
+        if !cold_z_zero {
+            let vz = n.leaf_val[cold_dir] * z_cold;
+            let mut pvz = [0.0_f64; NQ];
+            for q in 0..NQ {
+                let t = p_node[q] * vz;
+                pvz[q] = t;
+                b_out[q] += t * ctx.rule.one_minus_u[q];
+            }
+            phi_delta -= sum_quad_const::<NQ>(&pvz);
+        }
+        phi_out[out_idx] += phi_delta;
+        return;
+    }
+
+    // Case 1: Hot child stays Hot.
+    if hot_child == u32::MAX {
+        let hot_val = n.leaf_val[hot_dir];
+        for q in 0..NQ {
+            b_out[q] = (p_node[q] * hot_p_mult[q]) * hot_val;
+        }
+    } else {
+        let mut p_child = [0.0_f64; NQ];
+        for q in 0..NQ {
+            p_child[q] = p_node[q] * hot_p_mult[q];
+        }
+        eval_flat_fast_node::<NQ, LOCAL_OUT, HAS_REP, R>(
+            ctx,
+            hot_child as usize,
+            feat_o,
+            &p_child,
+            b_out,
+            phi_out,
+        );
+    }
+    let mut phi_delta = contract_quad_arr::<NQ>(&n.hot_delta[hot_dir], b_out);
+
+    // Case 2: Cold child diverges Hot -> Cold.
+    if cold_z_zero {
+        phi_out[out_idx] += phi_delta;
+        return;
+    }
+
+    let cold_feat_o = if HAS_REP {
+        feat_o & !(1u64 << lf)
+    } else {
+        feat_o
+    };
+
+    if !HAS_REP || n.rep_offset == u32::MAX {
+        if cold_child == u32::MAX {
+            let vz = n.leaf_val[cold_dir] * z_cold;
+            let mut pvz = [0.0_f64; NQ];
+            for q in 0..NQ {
+                let t = p_node[q] * vz;
+                pvz[q] = t;
+                b_out[q] += t * ctx.rule.one_minus_u[q];
+            }
+            phi_delta -= sum_quad_const::<NQ>(&pvz);
+        } else {
+            let mut p_child = [0.0_f64; NQ];
+            for q in 0..NQ {
+                p_child[q] = (p_node[q] * z_cold) * ctx.rule.one_minus_u[q];
+            }
+            let mut b_cold = [0.0_f64; NQ];
+            eval_flat_fast_node::<NQ, LOCAL_OUT, HAS_REP, R>(
+                ctx,
+                cold_child as usize,
+                cold_feat_o,
+                &p_child,
+                &mut b_cold,
+                phi_out,
+            );
+            phi_delta += contract_quad_arr::<NQ>(&ctx.rule.neg_inv_one_minus_u, &b_cold);
+            for q in 0..NQ {
+                b_out[q] += b_cold[q];
+            }
+        }
+    } else {
+        let off = n.rep_offset as usize;
+        let z_new = ctx.rep_cold_quad[off] * z_cold;
+        let cold_p_scale = &ctx.rep_cold_quad[off + 1..off + 1 + NQ];
+        let delta_cold = &ctx.rep_cold_quad[off + 1 + NQ..off + 1 + 2 * NQ];
+        let mut b_cold = [0.0_f64; NQ];
+        if cold_child == u32::MAX {
+            let vz_new = z_new * n.leaf_val[cold_dir];
+            for q in 0..NQ {
+                b_cold[q] = (p_node[q] * vz_new) * cold_p_scale[q];
+            }
+        } else {
+            let mut p_child = [0.0_f64; NQ];
+            for q in 0..NQ {
+                p_child[q] = (p_node[q] * z_new) * cold_p_scale[q];
+            }
+            eval_flat_fast_node::<NQ, LOCAL_OUT, true, R>(
+                ctx,
+                cold_child as usize,
+                cold_feat_o,
+                &p_child,
+                &mut b_cold,
+                phi_out,
+            );
+        }
+        phi_delta += contract_quad_slice_bounded::<NQ>(delta_cold, &b_cold);
+        for q in 0..NQ {
+            b_out[q] += b_cold[q];
+        }
+    }
+
+    phi_out[out_idx] += phi_delta;
+}
+
+#[inline]
+fn eval_flat_fast_tree<const NQ: usize, const LOCAL_OUT: bool, R: RowHandle>(
+    nodes: &[LinearHotNode<NQ>],
+    rep_cold_quad: &[f64],
+    self_nested_mask: u64,
+    rule: &FixedGlRule<NQ>,
+    row: R,
+    phi_out: &mut [f64],
+) {
+    if nodes.is_empty() {
+        return;
+    }
+    let ctx = FastLinearCtx {
+        nodes,
+        rep_cold_quad,
+        rule,
+        row,
+    };
+    let mut b_root = [0.0_f64; NQ];
+    if self_nested_mask == 0 {
+        eval_flat_fast_node::<NQ, LOCAL_OUT, false, R>(
+            &ctx,
+            0,
+            u64::MAX,
+            &rule.w,
+            &mut b_root,
+            phi_out,
+        );
+    } else {
+        eval_flat_fast_node::<NQ, LOCAL_OUT, true, R>(
+            &ctx,
+            0,
+            u64::MAX,
+            &rule.w,
+            &mut b_root,
+            phi_out,
+        );
     }
 }
 
@@ -3721,6 +4244,53 @@ pub(crate) fn eval_tree_linear_dispatch_ref<const LOCAL_OUT: bool, R: RowHandle>
     };
     let tree_nq = quadrature_order_for_depth(tree.max_depth);
     let result = if matches!(cond, FeatureCondition::None) {
+        match &tree.linear_tables.fast_nodes {
+            FastLinearNodes::N1(fast) => {
+                eval_flat_fast_tree::<1, LOCAL_OUT, R>(
+                    fast,
+                    &tree.linear_tables.rep_cold_quad,
+                    tree.linear_tables.self_nested_mask,
+                    &GL_1,
+                    row,
+                    phi_out,
+                );
+                return Ok(());
+            }
+            FastLinearNodes::N2(fast) => {
+                eval_flat_fast_tree::<2, LOCAL_OUT, R>(
+                    fast,
+                    &tree.linear_tables.rep_cold_quad,
+                    tree.linear_tables.self_nested_mask,
+                    &GL_2,
+                    row,
+                    phi_out,
+                );
+                return Ok(());
+            }
+            FastLinearNodes::N4(fast) => {
+                eval_flat_fast_tree::<4, LOCAL_OUT, R>(
+                    fast,
+                    &tree.linear_tables.rep_cold_quad,
+                    tree.linear_tables.self_nested_mask,
+                    &GL_4,
+                    row,
+                    phi_out,
+                );
+                return Ok(());
+            }
+            FastLinearNodes::N8(fast) => {
+                eval_flat_fast_tree::<8, LOCAL_OUT, R>(
+                    fast,
+                    &tree.linear_tables.rep_cold_quad,
+                    tree.linear_tables.self_nested_mask,
+                    &GL_8,
+                    row,
+                    phi_out,
+                );
+                return Ok(());
+            }
+            FastLinearNodes::None => {}
+        }
         match tree_nq {
             1 => eval_tree_linear_const::<1, LOCAL_OUT, false, R>(
                 &view, row, &GL_1, cond, scratch, phi_out,
@@ -5859,6 +6429,7 @@ mod tests {
             if matches!(depth, 4 | 70) {
                 // Force a dot-product error below the root in both dispatch paths.
                 // Reuse this same scratch for the parity check below.
+                let saved_fast = core::mem::take(&mut compiled.linear_tables.fast_nodes);
                 let leaf = match &mut compiled.kind {
                     CompiledTreeKind::Flat { nodes, .. } => {
                         let old = nodes[3];
@@ -5883,6 +6454,7 @@ mod tests {
                 if let CompiledTreeKind::Flat { nodes, .. } = &mut compiled.kind {
                     nodes[3] = leaf;
                 }
+                compiled.linear_tables.fast_nodes = saved_fast;
                 phi_lin.fill(0.0);
             }
 
