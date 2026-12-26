@@ -15,7 +15,9 @@
 //!    - `det_block` and `det_multi_block` (`contiguous` & `indexed`, `f32` & `f64`, `1T` & `NT`),
 //!    - `FlatTree::predict_leaf_f32` / `predict_leaf_block_seq_into` / `visit_leaf_block_seq`,
 //!    - `TreeEnsemble::*_seq_into` vs parallel `predict_row_major_f32_into` micro-batch sweep
-//!      (`B in {1, 8, 32, 64}`).
+//!      (`B in {1, 8, 32, 64}`),
+//!    - large-batch `TreeEnsemble::predict_block_into` across `RowMajor` and `ColMajor` packed &
+//!      strided (`f32` and `f64`) views.
 //! 3. **GBDT (`gbdt`)**:
 //!    - `1T` & `NT` training for `Gbdt` (`F32` baseline vs `GradHessPrecision::F64` + `f64` targets),
 //!      `BoostingType::Rf`, `BoostingType::Dart`, `ObjectiveSpec::Mape`,
@@ -25,11 +27,13 @@
 //!    - `1T` & `NT` training for `SplitStrategy::Exact` (`CartRegressor` `f64` vs Histogram,
 //!      `CartClassifier` `Gini` / `EntropyLn`), `RandomForestRegressor` with `HonestConfig` +
 //!      `leaf_membership` (`Exact` `f64` & `Histogram` `f32`), and `ExactCustomForestBuilder`,
-//!      plus `ForestLeafMembership` + `SparseKernelWeights` extraction (`1T` seq vs `NT` pool)
-//!      and `*_seq_into` micro-batch predict sweep (`B in {1, 8, 32, 64}`).
+//!      plus `ForestLeafMembership` + `SparseKernelWeights` extraction (`1T` seq vs `NT` pool),
+//!      `*_seq_into` micro-batch predict sweep (`B in {1, 8, 32, 64}`), multiclass Histogram
+//!      RF/ET with `~18%` `NaN` missingness & OOB (`K = 7`), and deep `d12` Forest predict.
 //! 5. **SHAP (`shap`)**:
 //!    - `TreeShapExplainer::explain_interactions_block_into` (`1T` & `NT`) across feature counts
-//!      with `0`-ULP `1T == NT`, interaction symmetry, and sum-to-margin efficiency checks.
+//!      with `0`-ULP `1T == NT`, interaction symmetry, and sum-to-margin efficiency checks, plus
+//!      deep `max_depth > 64` dynamic-quadrature Linear TreeSHAP (`1T` & `NT`).
 
 #![forbid(unsafe_code)]
 
@@ -42,7 +46,8 @@ use arborsum::prelude::*;
 use arborsum_core::kernels::neumaier_sum;
 use arborsum_core::{
     AlignedVec, CpuTopology, DEFAULT_SPIN_ITERS, FeatureColumn, FeatureColumnMeta, HistBin,
-    KernelBackend, PerThreadScratch, StreamingRowBlockBuilder, WorkloadScale, Xoshiro256PlusPlus,
+    KernelBackend, LEAF_NODE_INDEX, PerThreadScratch, PostTransform, StreamingRowBlockBuilder,
+    TreeNode, TreeNodeStat, WorkloadScale, Xoshiro256PlusPlus,
     build_column_histogram_det_block_contiguous, build_column_histogram_det_block_contiguous_f64,
     build_column_histogram_det_multi_block_contiguous,
     build_column_histogram_det_multi_block_contiguous_f64,
@@ -393,6 +398,36 @@ pub struct V02MicroBatchEntry {
     pub zero_ulp_exact: bool,
 }
 
+/// Suite 2e: Large-batch `TreeEnsemble::predict_block_into` across `RowMajor` and `ColMajor`
+/// packed/strided (`f32` & `f64`) views (M2 LinearSpan tile-transpose & widen guard).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct V02ColMajorPredictEntry {
+    /// View label (e.g. `"row-major-f32"`, `"col-major-f32-packed"`, `"col-major-f32-strided"`,
+    /// `"row-major-f64"`, `"col-major-f64-packed"`, `"col-major-f64-strided"`).
+    pub view: String,
+    /// Evaluation rows.
+    pub n_rows: usize,
+    /// Feature columns.
+    pub n_cols: usize,
+    /// Number of trees in the evaluated ensemble.
+    pub num_trees: usize,
+    /// Column stride (`None` for row-major).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub col_stride: Option<usize>,
+    /// 1-thread median wall time in milliseconds.
+    pub time_1t_ms: f64,
+    /// N-thread median wall time in milliseconds.
+    pub time_nt_ms: f64,
+    /// 1-thread throughput in million rows per second.
+    pub mrows_per_sec_1t: f64,
+    /// N-thread throughput in million rows per second.
+    pub mrows_per_sec_nt: f64,
+    /// Parallel scaling speedup (`time_1t_ms / time_nt_ms`).
+    pub scaling_speedup: f64,
+    /// Strict `0`-ULP parity (`1T == NT` and exact agreement with `RowMajorView` reference).
+    pub zero_ulp_exact: bool,
+}
+
 /// Aggregated Suite 2 (`kernels`) report.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct V02KernelsReport {
@@ -404,6 +439,9 @@ pub struct V02KernelsReport {
     pub leaf_predict: Vec<V02LeafPredictEntry>,
     /// `TreeEnsemble::*_seq_into` vs parallel micro-batch sweep (`B = 1, 8, 32, 64`).
     pub micro_batch: Vec<V02MicroBatchEntry>,
+    /// Large-batch `TreeEnsemble::predict_block_into` across `ColMajorView<f32|f64>` packed & strided.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub col_major_predict: Vec<V02ColMajorPredictEntry>,
 }
 
 /// Training benchmark entry shared by Suite 3 (`gbdt`) and Suite 4 (`forest`).
@@ -467,6 +505,35 @@ pub struct V02KernelWeightsEntry {
     pub zero_ulp_1t_vs_nt: bool,
 }
 
+/// Suite 4e: Deep `d12` Forest `predict_block_into` (`E1` regression guard).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct V02DeepForestPredictEntry {
+    /// View label (`"row-major-f32"`, `"col-major-f32-packed"`).
+    pub view: String,
+    /// Evaluation rows.
+    pub n_rows: usize,
+    /// Feature columns.
+    pub n_cols: usize,
+    /// Number of trees in the fitted deep forest.
+    pub num_trees: usize,
+    /// Realized maximum depth across the fitted forest (`> 6`).
+    pub actual_max_depth: u32,
+    /// Mean leaf count per tree.
+    pub mean_leaves_per_tree: f64,
+    /// 1-thread median predict wall time in milliseconds.
+    pub time_1t_ms: f64,
+    /// N-thread median predict wall time in milliseconds.
+    pub time_nt_ms: f64,
+    /// 1-thread throughput in million rows per second.
+    pub mrows_per_sec_1t: f64,
+    /// N-thread throughput in million rows per second.
+    pub mrows_per_sec_nt: f64,
+    /// Parallel scaling speedup (`time_1t_ms / time_nt_ms`).
+    pub scaling_speedup: f64,
+    /// Strict `0`-ULP parity (`seq == 1T == NT` and `ColMajor == RowMajor`).
+    pub zero_ulp_exact: bool,
+}
+
 /// Suite 4 (`forest`) report.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct V02ForestReport {
@@ -477,6 +544,41 @@ pub struct V02ForestReport {
     pub kernel_weights: Option<V02KernelWeightsEntry>,
     /// Forest `*_seq_into` vs parallel micro-batch sweep (`B = 1, 8, 32, 64`).
     pub micro_batch: Vec<V02MicroBatchEntry>,
+    /// Multiclass Histogram RF/ET with `~18%` `NaN` missingness and OOB scoring (`K = 7`, M1/M2 guard).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub multiclass_missing: Vec<V02TrainEntry>,
+    /// Deep `d12` Forest `predict_block_into` (`E1` guard).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deep_predict: Vec<V02DeepForestPredictEntry>,
+}
+
+/// Suite 5b (`shap`): Deep `max_depth > 64` dynamic-quadrature Linear TreeSHAP (`C3` guard).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct V02ShapDeepLinearEntry {
+    /// Feature dimension `P`.
+    pub n_features: usize,
+    /// Number of trees in the synthetic deep ensemble.
+    pub n_trees: usize,
+    /// Realized maximum tree depth (`> 64`, exercising `eval_tree_linear_dynamic`).
+    pub max_depth: u32,
+    /// Number of explained evaluation rows.
+    pub n_eval_rows: usize,
+    /// 1-thread median wall time in milliseconds.
+    pub time_1t_ms: f64,
+    /// N-thread median wall time in milliseconds.
+    pub time_nt_ms: f64,
+    /// 1-thread latency per row in microseconds.
+    pub us_per_row_1t: f64,
+    /// N-thread latency per row in microseconds.
+    pub us_per_row_nt: f64,
+    /// N-thread throughput in rows per second.
+    pub rows_per_sec_nt: f64,
+    /// Parallel scaling speedup (`time_1t_ms / time_nt_ms`).
+    pub scaling_speedup: f64,
+    /// Maximum efficiency error `max |sum_j phi_j + bias - f_raw(x)|`.
+    pub max_efficiency_err: f64,
+    /// Strict `0`-ULP `1T == NT` determinism verification.
+    pub zero_ulp_1t_vs_nt: bool,
 }
 
 /// Suite 5 (`shap`): `TreeShapExplainer::explain_interactions_block_into` entry.
@@ -550,6 +652,9 @@ pub struct V02BenchReport {
     pub forest: Option<V02ForestReport>,
     /// Suite 5 (`shap`) `explain_interactions_block_into` entries, when run.
     pub shap_interactions: Vec<V02ShapInteractionEntry>,
+    /// Suite 5b (`shap`) deep `max_depth > 64` dynamic LinearSHAP entries (`C3` guard), when run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shap_deep_linear: Vec<V02ShapDeepLinearEntry>,
 }
 
 // ============================================================================
@@ -1842,6 +1947,111 @@ where
     Ok(entries)
 }
 
+fn bench_col_major_predict_kernels(
+    ensemble: &TreeEnsemble,
+    n_cols: usize,
+    scale: V02Scale,
+    repeats: usize,
+    seed: u64,
+    pool_1t: &ThreadPool,
+    pool_nt: &ThreadPool,
+) -> arborsum::Result<Vec<V02ColMajorPredictEntry>> {
+    let n_rows = match scale {
+        V02Scale::Smoke => 2_048,
+        V02Scale::Standard => 32_768,
+        V02Scale::Full => 131_072,
+    };
+    let warmups = usize::from(scale != V02Scale::Smoke);
+    let data = generate_dense_data(n_rows, n_cols, seed ^ 0xC01A_0001);
+    let col_stride = n_rows + V02_COL_STRIDE_PAD;
+    let col_f32_packed = transpose_row_to_col_major(&data.row_major_f32, n_rows, n_cols, n_rows);
+    let col_f32_strided =
+        transpose_row_to_col_major(&data.row_major_f32, n_rows, n_cols, col_stride);
+    let col_f64_packed = transpose_row_to_col_major(&data.row_major_f64, n_rows, n_cols, n_rows);
+    let col_f64_strided =
+        transpose_row_to_col_major(&data.row_major_f64, n_rows, n_cols, col_stride);
+
+    let rm_f32 = RowMajorView::try_new(&data.row_major_f32, n_rows, n_cols)?;
+    let cm_f32_packed = ColMajorView::try_new(&col_f32_packed, n_rows, n_cols)?;
+    let cm_f32_strided =
+        ColMajorView::try_new_strided(&col_f32_strided, n_rows, n_cols, col_stride)?;
+    let rm_f64 = RowMajorView::try_new(&data.row_major_f64, n_rows, n_cols)?;
+    let cm_f64_packed = ColMajorView::try_new(&col_f64_packed, n_rows, n_cols)?;
+    let cm_f64_strided =
+        ColMajorView::try_new_strided(&col_f64_strided, n_rows, n_cols, col_stride)?;
+
+    let mut out_1t = vec![0.0_f64; n_rows];
+    let mut out_nt = vec![0.0_f64; n_rows];
+
+    let mut bench_one = |label: &str,
+                         block: RowBlockView<'_>,
+                         stride_opt: Option<usize>,
+                         ref_out: Option<&[f64]>|
+     -> arborsum::Result<(V02ColMajorPredictEntry, Vec<f64>)> {
+        let time_1t_ms = time_median_ms(warmups, repeats, || {
+            ensemble.predict_block_into(block, false, &mut out_1t, pool_1t)?;
+            black_box(&out_1t);
+            Ok(())
+        })?;
+        let time_nt_ms = time_median_ms(warmups, repeats, || {
+            ensemble.predict_block_into(block, false, &mut out_nt, pool_nt)?;
+            black_box(&out_nt);
+            Ok(())
+        })?;
+        let mut exact =
+            assert_f64_slice_bit_exact("v02_bench::col_major_predict_1t_nt", &out_1t, &out_nt)
+                .is_ok();
+        if let Some(reference) = ref_out {
+            exact &=
+                assert_f64_slice_bit_exact("v02_bench::col_major_predict_ref", &out_nt, reference)
+                    .is_ok();
+        }
+        let entry = V02ColMajorPredictEntry {
+            view: label.to_string(),
+            n_rows,
+            n_cols,
+            num_trees: ensemble.num_trees(),
+            col_stride: stride_opt,
+            time_1t_ms,
+            time_nt_ms,
+            mrows_per_sec_1t: safe_ratio(n_rows as f64, time_1t_ms * 1_000.0),
+            mrows_per_sec_nt: safe_ratio(n_rows as f64, time_nt_ms * 1_000.0),
+            scaling_speedup: safe_ratio(time_1t_ms, time_nt_ms),
+            zero_ulp_exact: exact,
+        };
+        Ok((entry, out_nt.clone()))
+    };
+
+    let (e_rm32, ref32) = bench_one("row-major-f32", RowBlockView::from(rm_f32), None, None)?;
+    let (e_cm32p, _) = bench_one(
+        "col-major-f32-packed",
+        RowBlockView::from(cm_f32_packed),
+        Some(n_rows),
+        Some(&ref32),
+    )?;
+    let (e_cm32s, _) = bench_one(
+        "col-major-f32-strided",
+        RowBlockView::from(cm_f32_strided),
+        Some(col_stride),
+        Some(&ref32),
+    )?;
+    let (e_rm64, ref64) = bench_one("row-major-f64", RowBlockView::from(rm_f64), None, None)?;
+    let (e_cm64p, _) = bench_one(
+        "col-major-f64-packed",
+        RowBlockView::from(cm_f64_packed),
+        Some(n_rows),
+        Some(&ref64),
+    )?;
+    let (e_cm64s, _) = bench_one(
+        "col-major-f64-strided",
+        RowBlockView::from(cm_f64_strided),
+        Some(col_stride),
+        Some(&ref64),
+    )?;
+
+    Ok(vec![e_rm32, e_cm32p, e_cm32s, e_rm64, e_cm64p, e_cm64s])
+}
+
 fn run_kernels_suite(
     scale: V02Scale,
     repeats: usize,
@@ -1894,11 +2104,15 @@ fn run_kernels_suite(
         |v, out, pool| ensemble.predict_row_major_f32_into(v, false, out, pool),
     )?;
 
+    let col_major_predict =
+        bench_col_major_predict_kernels(ensemble, n_cols, scale, repeats, seed, pool_1t, pool_nt)?;
+
     Ok(V02KernelsReport {
         split_scan,
         histograms,
         leaf_predict,
         micro_batch,
+        col_major_predict,
     })
 }
 
@@ -2746,11 +2960,305 @@ fn run_forest_suite(
         |v, out, pool| rf_exact_honest.predict_block_into(RowBlockView::from(v), out, pool),
     )?;
 
+    // M2 Guard (a): Multiclass Histogram RF & ET with ~18% NaN missingness and OOB (`K = 7`).
+    let multiclass_missing =
+        bench_forest_multiclass_missing(scale, repeats, seed, n_threads, warmups)?;
+
+    // M2 Guard (c): Deep `d12` Forest `predict_block_into` (`E1` guard, e.g. `5k x 32`, 100t `d12`).
+    let deep_predict = bench_forest_deep_predict(scale, repeats, seed, pool_1t, pool_nt, warmups)?;
+
     Ok(V02ForestReport {
         training,
         kernel_weights,
         micro_batch,
+        multiclass_missing,
+        deep_predict,
     })
+}
+
+fn generate_multiclass_missing_f32(
+    n_rows: usize,
+    n_cols: usize,
+    n_classes: usize,
+    nan_rate: f64,
+    seed: u64,
+) -> (Vec<f32>, Vec<f32>) {
+    let mut rng = Xoshiro256PlusPlus::from_seed(seed);
+    let mut x = vec![0.0_f32; n_rows * n_cols];
+    let mut y = vec![0.0_f32; n_rows];
+    for (r, y_slot) in y.iter_mut().enumerate() {
+        let base = r * n_cols;
+        let mut signal = 0.0_f64;
+        for c in 0..n_cols {
+            let u = rng.next_f64();
+            if u < nan_rate {
+                x[base + c] = f32::NAN;
+            } else {
+                let v = (rng.next_f64() - 0.5) * 4.0;
+                x[base + c] = v as f32;
+                if c < 6 {
+                    let w = match c {
+                        0 => 1.7,
+                        1 => -1.3,
+                        2 => 0.9,
+                        3 => -0.7,
+                        4 => 0.5,
+                        _ => -0.4,
+                    };
+                    signal += w * v;
+                }
+            }
+        }
+        let noise = (rng.next_f64() - 0.5) * 0.4;
+        let cls = if r < n_classes {
+            r
+        } else {
+            let norm = ((signal + noise) + 5.5) / 11.0;
+            ((norm.clamp(0.0, 0.999_999) * (n_classes as f64)).floor() as usize).min(n_classes - 1)
+        };
+        *y_slot = cls as f32;
+    }
+    (x, y)
+}
+
+fn bench_forest_multiclass_missing(
+    scale: V02Scale,
+    repeats: usize,
+    seed: u64,
+    n_threads: usize,
+    warmups: usize,
+) -> arborsum::Result<Vec<V02TrainEntry>> {
+    const N_CLASSES: usize = 7;
+    const NAN_RATE: f64 = 0.18;
+    let (n_rows, n_cols, n_trees, max_depth) = match scale {
+        V02Scale::Smoke => (512, 16, 8u32, 8u32),
+        V02Scale::Standard => (4_096, 20, 32u32, 10u32),
+        V02Scale::Full => (16_384, 24, 64u32, 10u32),
+    };
+    let (x, y) =
+        generate_multiclass_missing_f32(n_rows, n_cols, N_CLASSES, NAN_RATE, seed ^ 0xA17C_0007);
+    let view = RowMajorView::try_new(&x, n_rows, n_cols)?;
+    let check_rows = n_rows.min(128);
+    let check_view = RowMajorView::try_new(&x[..check_rows * n_cols], check_rows, n_cols)?;
+
+    let mut entries = Vec::with_capacity(2);
+
+    // 1. RandomForestClassifier Histogram + K=7 + ~18% NaN + OOB
+    {
+        let base = RandomForestConfig::default()
+            .with_n_trees(n_trees)
+            .with_split_strategy(SplitStrategy::Histogram)
+            .with_max_depth(max_depth)
+            .with_min_samples_leaf(3)
+            .with_max_features(MaxFeatures::Sqrt)
+            .with_oob_score(true)
+            .with_seed(seed ^ 0xA17C_0011);
+        let rf1 = RandomForestClassifier::new(base.with_threads(1), ClassificationCriterion::Gini)?;
+        let rfnt = RandomForestClassifier::new(
+            base.with_threads(n_threads),
+            ClassificationCriterion::Gini,
+        )?;
+
+        let mut m1 = None;
+        let t1 = time_median_ms(warmups, repeats, || {
+            let m = rf1.fit_row_major_f32(view, &y)?;
+            black_box(m.ensemble().num_trees());
+            m1 = Some(m);
+            Ok(())
+        })?;
+        let mut mnt = None;
+        let tnt = time_median_ms(warmups, repeats, || {
+            let m = rfnt.fit_row_major_f32(view, &y)?;
+            black_box(m.ensemble().num_trees());
+            mnt = Some(m);
+            Ok(())
+        })?;
+        let m1 = m1.ok_or_else(|| ArborError::InvalidData {
+            context: "v02_bench::forest_mc_missing",
+            reason: "missing rf mc missing 1T".to_string(),
+        })?;
+        let mnt = mnt.ok_or_else(|| ArborError::InvalidData {
+            context: "v02_bench::forest_mc_missing",
+            reason: "missing rf mc missing NT".to_string(),
+        })?;
+        let p1 = m1.predict_proba_row_major_f32(check_view)?;
+        let pnt = mnt.predict_proba_row_major_f32(check_view)?;
+        let oob_ok = match (m1.oob_decision_function(), mnt.oob_decision_function()) {
+            (Some(o1), Some(ont)) => {
+                o1.len() == ont.len()
+                    && o1
+                        .iter()
+                        .zip(ont.iter())
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+            }
+            _ => false,
+        };
+        let oob_acc = mnt.oob_score().unwrap_or(f64::NAN);
+        entries.push(V02TrainEntry {
+            case_id: "rf-mc-hist-missing-oob".to_string(),
+            n_rows,
+            n_cols,
+            num_trees: n_trees as usize,
+            fit_1t_ms: t1,
+            fit_nt_ms: tnt,
+            scaling_speedup: safe_ratio(t1, tnt),
+            zero_ulp_1t_vs_nt: oob_ok
+                && oob_acc.is_finite()
+                && assert_f64_slice_bit_exact("v02_bench::rf_mc_missing", &p1, &pnt).is_ok(),
+            detail: format!("Histogram, Gini, K={N_CLASSES}, 18% NaN, OOB acc={oob_acc:.3}"),
+        });
+    }
+
+    // 2. ExtraTreesClassifier Histogram + K=7 + ~18% NaN + OOB
+    {
+        let base = ExtraTreesConfig::default()
+            .with_n_trees(n_trees)
+            .with_max_depth(max_depth)
+            .with_min_samples_leaf(3)
+            .with_max_features(MaxFeatures::Sqrt)
+            .with_bootstrap(true)
+            .with_oob_score(true)
+            .with_seed(seed ^ 0xA17C_0022);
+        let et1 = ExtraTreesClassifier::new(base.with_threads(1), ClassificationCriterion::Gini)?;
+        let etnt =
+            ExtraTreesClassifier::new(base.with_threads(n_threads), ClassificationCriterion::Gini)?;
+
+        let mut m1 = None;
+        let t1 = time_median_ms(warmups, repeats, || {
+            let m = et1.fit_row_major_f32(view, &y)?;
+            black_box(m.ensemble().num_trees());
+            m1 = Some(m);
+            Ok(())
+        })?;
+        let mut mnt = None;
+        let tnt = time_median_ms(warmups, repeats, || {
+            let m = etnt.fit_row_major_f32(view, &y)?;
+            black_box(m.ensemble().num_trees());
+            mnt = Some(m);
+            Ok(())
+        })?;
+        let m1 = m1.ok_or_else(|| ArborError::InvalidData {
+            context: "v02_bench::forest_mc_missing",
+            reason: "missing et mc missing 1T".to_string(),
+        })?;
+        let mnt = mnt.ok_or_else(|| ArborError::InvalidData {
+            context: "v02_bench::forest_mc_missing",
+            reason: "missing et mc missing NT".to_string(),
+        })?;
+        let p1 = m1.predict_proba_row_major_f32(check_view)?;
+        let pnt = mnt.predict_proba_row_major_f32(check_view)?;
+        let oob_ok = match (m1.oob_decision_function(), mnt.oob_decision_function()) {
+            (Some(o1), Some(ont)) => {
+                o1.len() == ont.len()
+                    && o1
+                        .iter()
+                        .zip(ont.iter())
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+            }
+            _ => false,
+        };
+        let oob_acc = mnt.oob_score().unwrap_or(f64::NAN);
+        entries.push(V02TrainEntry {
+            case_id: "et-mc-hist-missing-oob".to_string(),
+            n_rows,
+            n_cols,
+            num_trees: n_trees as usize,
+            fit_1t_ms: t1,
+            fit_nt_ms: tnt,
+            scaling_speedup: safe_ratio(t1, tnt),
+            zero_ulp_1t_vs_nt: oob_ok
+                && oob_acc.is_finite()
+                && assert_f64_slice_bit_exact("v02_bench::et_mc_missing", &p1, &pnt).is_ok(),
+            detail: format!("ExtraTrees Hist, Gini, K={N_CLASSES}, 18% NaN, OOB acc={oob_acc:.3}"),
+        });
+    }
+
+    Ok(entries)
+}
+
+fn bench_forest_deep_predict(
+    scale: V02Scale,
+    repeats: usize,
+    seed: u64,
+    pool_1t: &ThreadPool,
+    pool_nt: &ThreadPool,
+    warmups: usize,
+) -> arborsum::Result<Vec<V02DeepForestPredictEntry>> {
+    let (fit_rows, eval_rows, n_cols, n_trees, min_leaf) = match scale {
+        V02Scale::Smoke => (1_024, 1_024, 16, 16u32, 1u32),
+        V02Scale::Standard => (5_000, 5_000, 32, 100u32, 2u32),
+        V02Scale::Full => (10_000, 20_000, 32, 100u32, 2u32),
+    };
+    let fit_data = generate_dense_data(fit_rows, n_cols, seed ^ 0xD120_0001);
+    let fit_view = RowMajorView::try_new(&fit_data.row_major_f32, fit_rows, n_cols)?;
+
+    let model = ExtraTreesRegressor::new(
+        ExtraTreesConfig::default()
+            .with_n_trees(n_trees)
+            .with_max_depth(12)
+            .with_min_samples_leaf(min_leaf)
+            .with_max_features(MaxFeatures::Sqrt)
+            .with_threads(pool_nt.num_threads())
+            .with_seed(seed ^ 0xD120_0002),
+    )?
+    .fit_row_major_f32(fit_view, &fit_data.y_reg_f32)?;
+
+    let ensemble = model.ensemble();
+    let actual_max_depth = ensemble.max_depth();
+    let total_leaves: usize = ensemble
+        .trees()
+        .iter()
+        .map(|t| t.num_leaves() as usize)
+        .sum();
+    let mean_leaves_per_tree = safe_ratio(total_leaves as f64, ensemble.num_trees() as f64);
+
+    let eval_data = generate_dense_data(eval_rows, n_cols, seed ^ 0xD120_0003);
+    let eval_cm_f32 =
+        transpose_row_to_col_major(&eval_data.row_major_f32, eval_rows, n_cols, eval_rows);
+    let rm_view = RowMajorView::try_new(&eval_data.row_major_f32, eval_rows, n_cols)?;
+    let cm_view = ColMajorView::try_new(&eval_cm_f32, eval_rows, n_cols)?;
+
+    let mut out_seq = vec![0.0_f64; eval_rows];
+    model.predict_row_major_f32_seq_into(rm_view, &mut out_seq)?;
+
+    let mut out_1t = vec![0.0_f64; eval_rows];
+    let mut out_nt = vec![0.0_f64; eval_rows];
+
+    let mut bench_view = |label: &str,
+                          block: RowBlockView<'_>|
+     -> arborsum::Result<V02DeepForestPredictEntry> {
+        let time_1t_ms = time_median_ms(warmups, repeats, || {
+            model.predict_block_into(block, &mut out_1t, pool_1t)?;
+            black_box(&out_1t);
+            Ok(())
+        })?;
+        let time_nt_ms = time_median_ms(warmups, repeats, || {
+            model.predict_block_into(block, &mut out_nt, pool_nt)?;
+            black_box(&out_nt);
+            Ok(())
+        })?;
+        let exact = assert_f64_slice_bit_exact("v02_bench::deep_forest_seq_1t", &out_seq, &out_1t)
+            .is_ok()
+            && assert_f64_slice_bit_exact("v02_bench::deep_forest_1t_nt", &out_1t, &out_nt).is_ok();
+        Ok(V02DeepForestPredictEntry {
+            view: label.to_string(),
+            n_rows: eval_rows,
+            n_cols,
+            num_trees: ensemble.num_trees(),
+            actual_max_depth,
+            mean_leaves_per_tree,
+            time_1t_ms,
+            time_nt_ms,
+            mrows_per_sec_1t: safe_ratio(eval_rows as f64, time_1t_ms * 1_000.0),
+            mrows_per_sec_nt: safe_ratio(eval_rows as f64, time_nt_ms * 1_000.0),
+            scaling_speedup: safe_ratio(time_1t_ms, time_nt_ms),
+            zero_ulp_exact: exact,
+        })
+    };
+
+    let e_rm = bench_view("row-major-f32", RowBlockView::from(rm_view))?;
+    let e_cm = bench_view("col-major-f32-packed", RowBlockView::from(cm_view))?;
+    Ok(vec![e_rm, e_cm])
 }
 
 // ============================================================================
@@ -2863,6 +3371,204 @@ fn run_shap_suite(
     Ok(entries)
 }
 
+/// Builds a deterministic well-conditioned synthetic [`TreeEnsemble`] whose trees have exact
+/// `max_depth == target_depth` (`> 64`) and valid positive cover stats to exercise
+/// `eval_tree_linear_dynamic` (`C3` guard).
+fn build_deep_dynamic_shap_ensemble(
+    n_features: usize,
+    n_trees: usize,
+    target_depth: u32,
+    seed: u64,
+) -> arborsum::Result<TreeEnsemble> {
+    let mut rng = Xoshiro256PlusPlus::from_seed(seed);
+    let mut trees = Vec::with_capacity(n_trees);
+    let d_usize = target_depth as usize;
+    let n_nodes = 2 * d_usize + 1;
+
+    for t in 0..n_trees {
+        let mut nodes = Vec::with_capacity(n_nodes);
+        let mut stats = vec![
+            TreeNodeStat {
+                sum_hess: 0.0,
+                base_value: 0.0,
+                split_gain: 0.0,
+                sample_count: 1,
+                parent: LEAF_NODE_INDEX,
+            };
+            n_nodes
+        ];
+
+        for d in 0..d_usize {
+            let idx = (2 * d) as u32;
+            let u8_d = d.min(usize::from(u8::MAX)) as u8;
+            let leaf_u8_d = (d + 1).min(usize::from(u8::MAX)) as u8;
+            let feat = ((d * 5 + t * 7) % n_features) as u32;
+            let thr = (rng.next_f64() - 0.5) * 1.8;
+            let default_left = ((d + t) & 1) == 0;
+            nodes.push(TreeNode::numerical_split(
+                feat,
+                thr,
+                idx + 1,
+                idx + 2,
+                default_left,
+                u8_d,
+            ));
+
+            let leaf_val = (rng.next_f64() - 0.5) * 0.25;
+            nodes.push(TreeNode::leaf(leaf_val, d as u32, leaf_u8_d));
+            let leaf_cnt = 10u32 + ((d + t) as u32 % 7);
+            stats[2 * d + 1] = TreeNodeStat {
+                sum_hess: f64::from(leaf_cnt),
+                base_value: leaf_val,
+                split_gain: 0.0,
+                sample_count: leaf_cnt,
+                parent: idx,
+            };
+        }
+
+        let last_leaf_val = (rng.next_f64() - 0.5) * 0.25;
+        nodes.push(TreeNode::leaf(
+            last_leaf_val,
+            target_depth,
+            d_usize.min(usize::from(u8::MAX)) as u8,
+        ));
+        let last_cnt = 12u32 + (t as u32 % 5);
+        stats[2 * d_usize] = TreeNodeStat {
+            sum_hess: f64::from(last_cnt),
+            base_value: last_leaf_val,
+            split_gain: 0.0,
+            sample_count: last_cnt,
+            parent: (2 * (d_usize - 1)) as u32,
+        };
+
+        for d in (0..d_usize).rev() {
+            let left = stats[2 * d + 1];
+            let right = stats[2 * d + 2];
+            let sum_h = left.sum_hess + right.sum_hess;
+            let cnt = left.sample_count + right.sample_count;
+            let base_v =
+                (left.sum_hess * left.base_value + right.sum_hess * right.base_value) / sum_h;
+            let parent = if d == 0 {
+                LEAF_NODE_INDEX
+            } else {
+                (2 * (d - 1)) as u32
+            };
+            stats[2 * d] = TreeNodeStat {
+                sum_hess: sum_h,
+                base_value: base_v,
+                split_gain: 1.0,
+                sample_count: cnt,
+                parent,
+            };
+            stats[2 * d + 2].parent = (2 * d) as u32;
+        }
+
+        trees.push(FlatTree::try_new(
+            n_features,
+            &nodes,
+            Some(stats),
+            Vec::new(),
+        )?);
+    }
+
+    TreeEnsemble::try_new(n_features, vec![0.25_f64], PostTransform::Identity, trees)
+}
+
+fn run_shap_deep_linear_suite(
+    scale: V02Scale,
+    repeats: usize,
+    seed: u64,
+    pool_1t: &ThreadPool,
+    pool_nt: &ThreadPool,
+) -> arborsum::Result<Vec<V02ShapDeepLinearEntry>> {
+    let (depths, n_features, n_trees, n_eval_rows): (&[u32], usize, usize, usize) = match scale {
+        V02Scale::Smoke => (&[72], 16, 4, 16),
+        V02Scale::Standard => (&[72, 96], 32, 8, 64),
+        V02Scale::Full => (&[72, 96], 32, 16, 128),
+    };
+    let warmups = usize::from(scale != V02Scale::Smoke);
+
+    let mut entries = Vec::with_capacity(depths.len());
+    for &depth in depths {
+        let ensemble = build_deep_dynamic_shap_ensemble(
+            n_features,
+            n_trees,
+            depth,
+            seed ^ u64::from(depth) ^ 0x54D6_0001,
+        )?;
+        let explainer = TreeShapExplainer::from_ensemble(&ensemble)?;
+
+        let eval_data = generate_dense_data(
+            n_eval_rows,
+            n_features,
+            seed ^ u64::from(depth) ^ 0x54D6_0002,
+        );
+        let eval_view = RowMajorView::try_new(&eval_data.row_major_f32, n_eval_rows, n_features)?;
+        let eval_block = RowBlockView::from(eval_view);
+
+        let stride = n_features + 1;
+        let buf_len = n_eval_rows * stride;
+        let mut out_1t = vec![0.0_f64; buf_len];
+        let mut out_nt = vec![0.0_f64; buf_len];
+        let mut ws_1t = explainer.allocate_workspace(pool_1t.num_threads())?;
+        let mut ws_nt = explainer.allocate_workspace(pool_nt.num_threads())?;
+
+        let time_1t_ms = time_median_ms(warmups, repeats, || {
+            explainer.explain_block_with_workspace_into(
+                eval_block,
+                &mut out_1t,
+                &mut ws_1t,
+                pool_1t,
+            )?;
+            black_box(&out_1t);
+            Ok(())
+        })?;
+        let time_nt_ms = time_median_ms(warmups, repeats, || {
+            explainer.explain_block_with_workspace_into(
+                eval_block,
+                &mut out_nt,
+                &mut ws_nt,
+                pool_nt,
+            )?;
+            black_box(&out_nt);
+            Ok(())
+        })?;
+
+        let zero_ulp =
+            assert_f64_slice_bit_exact("v02_bench::shap_deep_linear", &out_1t, &out_nt).is_ok();
+
+        let mut raw_preds = vec![0.0_f64; n_eval_rows];
+        ensemble.predict_row_major_f32_seq_into(eval_view, false, &mut raw_preds)?;
+        let mut max_eff_err = 0.0_f64;
+        for (r, &raw_pred) in raw_preds.iter().enumerate() {
+            let row_slice = &out_nt[r * stride..(r + 1) * stride];
+            let sum_all = neumaier_sum(row_slice)?;
+            let eff_err = (sum_all - raw_pred).abs();
+            if eff_err > max_eff_err {
+                max_eff_err = eff_err;
+            }
+        }
+
+        let us_1t = (time_1t_ms * 1_000.0) / (n_eval_rows as f64);
+        let us_nt = (time_nt_ms * 1_000.0) / (n_eval_rows as f64);
+        entries.push(V02ShapDeepLinearEntry {
+            n_features,
+            n_trees: ensemble.num_trees(),
+            max_depth: ensemble.max_depth(),
+            n_eval_rows,
+            time_1t_ms,
+            time_nt_ms,
+            us_per_row_1t: us_1t,
+            us_per_row_nt: us_nt,
+            rows_per_sec_nt: safe_ratio(n_eval_rows as f64 * 1_000.0, time_nt_ms),
+            scaling_speedup: safe_ratio(time_1t_ms, time_nt_ms),
+            max_efficiency_err: max_eff_err,
+            zero_ulp_1t_vs_nt: zero_ulp,
+        });
+    }
+    Ok(entries)
+}
+
 // ============================================================================
 // Public Entrypoint & Markdown Renderer
 // ============================================================================
@@ -2931,6 +3637,12 @@ pub fn run_v02_bench(cfg: &V02BenchConfig) -> arborsum::Result<V02BenchReport> {
         Vec::new()
     };
 
+    let shap_deep_linear = if cfg.suite.includes_shap() {
+        run_shap_deep_linear_suite(effective_scale, repeats, cfg.seed, &pool_1t, &pool_nt)?
+    } else {
+        Vec::new()
+    };
+
     Ok(V02BenchReport {
         arborsum_version: arborsum::VERSION.to_string(),
         suite: cfg.suite.slug().to_string(),
@@ -2948,6 +3660,7 @@ pub fn run_v02_bench(cfg: &V02BenchConfig) -> arborsum::Result<V02BenchReport> {
         gbdt,
         forest,
         shap_interactions,
+        shap_deep_linear,
     })
 }
 
@@ -3134,6 +3847,42 @@ pub fn render_v02_bench_markdown(report: &V02BenchReport) -> String {
             "### 2d. `TreeEnsemble::*_seq_into` vs Parallel Micro-Batch Sweep\n"
         );
         render_micro_batch_table(&mut out, &k.micro_batch);
+
+        if !k.col_major_predict.is_empty() {
+            let _ = writeln!(
+                out,
+                "### 2e. Large-Batch `TreeEnsemble::predict_block_into` (`RowMajor` & `ColMajor` Packed/Strided)\n"
+            );
+            let _ = writeln!(
+                out,
+                "| View | Shape | Trees | Stride | 1T (ms) | NT (ms) | 1T Mrows/s | NT Mrows/s | Scaling | 0-ULP |"
+            );
+            let _ = writeln!(
+                out,
+                "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |"
+            );
+            for e in &k.col_major_predict {
+                let stride = e
+                    .col_stride
+                    .map_or_else(|| "-".to_string(), |s| s.to_string());
+                let _ = writeln!(
+                    out,
+                    "| `{}` | {} x {} | {} | {} | {:.3} | {:.3} | {:.2} | {:.2} | {:.2}x | {} |",
+                    e.view,
+                    e.n_rows,
+                    e.n_cols,
+                    e.num_trees,
+                    stride,
+                    e.time_1t_ms,
+                    e.time_nt_ms,
+                    e.mrows_per_sec_1t,
+                    e.mrows_per_sec_nt,
+                    e.scaling_speedup,
+                    if e.zero_ulp_exact { "PASS" } else { "FAIL" }
+                );
+            }
+            out.push('\n');
+        }
     }
 
     if let Some(g) = &report.gbdt {
@@ -3232,42 +3981,234 @@ pub fn render_v02_bench_markdown(report: &V02BenchReport) -> String {
             "### 4c. Forest `*_seq_into` Micro-Batch Predict Sweep\n"
         );
         render_micro_batch_table(&mut out, &f.micro_batch);
-    }
 
-    if !report.shap_interactions.is_empty() {
-        let _ = writeln!(
-            out,
-            "## Suite 5: SHAP (`explain_interactions_block_into` 1T & NT)\n"
-        );
-        let _ = writeln!(
-            out,
-            "| Features `P` | Trees | Depth | Rows | 1T (ms) | NT (ms) | 1T us/row | NT us/row | NT rows/s | Scaling | Sym Err | Eff Err | 0-ULP |"
-        );
-        let _ = writeln!(
-            out,
-            "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |"
-        );
-        for e in &report.shap_interactions {
+        if !f.multiclass_missing.is_empty() {
             let _ = writeln!(
                 out,
-                "| {} | {} | {} | {} | {:.2} | {:.2} | {:.1} | {:.1} | {:.1} | {:.2}x | {:.2e} | {:.2e} | {} |",
-                e.n_features,
-                e.n_trees,
-                e.max_depth,
-                e.n_eval_rows,
-                e.time_1t_ms,
-                e.time_nt_ms,
-                e.us_per_row_1t,
-                e.us_per_row_nt,
-                e.rows_per_sec_nt,
-                e.scaling_speedup,
-                e.max_symmetry_err,
-                e.max_efficiency_err,
-                if e.zero_ulp_1t_vs_nt { "PASS" } else { "FAIL" }
+                "### 4d. Multiclass Histogram RF/ET with `~18%` `NaN` & OOB (`K = 7`)\n"
             );
+            let _ = writeln!(
+                out,
+                "| Case | Shape | Trees | 1T (ms) | NT (ms) | Scaling | 0-ULP | Detail |"
+            );
+            let _ = writeln!(
+                out,
+                "| :--- | ---: | ---: | ---: | ---: | ---: | :---: | :--- |"
+            );
+            for e in &f.multiclass_missing {
+                let _ = writeln!(
+                    out,
+                    "| `{}` | {} x {} | {} | {:.2} | {:.2} | {:.2}x | {} | {} |",
+                    e.case_id,
+                    e.n_rows,
+                    e.n_cols,
+                    e.num_trees,
+                    e.fit_1t_ms,
+                    e.fit_nt_ms,
+                    e.scaling_speedup,
+                    if e.zero_ulp_1t_vs_nt { "PASS" } else { "FAIL" },
+                    e.detail
+                );
+            }
+            out.push('\n');
         }
-        out.push('\n');
+
+        if !f.deep_predict.is_empty() {
+            let _ = writeln!(out, "### 4e. Deep `d12` Forest Predict (`E1` Guard)\n");
+            let _ = writeln!(
+                out,
+                "| View | Shape | Trees | Depth | Mean Leaves | 1T (ms) | NT (ms) | 1T Mrows/s | NT Mrows/s | Scaling | 0-ULP |"
+            );
+            let _ = writeln!(
+                out,
+                "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |"
+            );
+            for e in &f.deep_predict {
+                let _ = writeln!(
+                    out,
+                    "| `{}` | {} x {} | {} | {} | {:.1} | {:.3} | {:.3} | {:.2} | {:.2} | {:.2}x | {} |",
+                    e.view,
+                    e.n_rows,
+                    e.n_cols,
+                    e.num_trees,
+                    e.actual_max_depth,
+                    e.mean_leaves_per_tree,
+                    e.time_1t_ms,
+                    e.time_nt_ms,
+                    e.mrows_per_sec_1t,
+                    e.mrows_per_sec_nt,
+                    e.scaling_speedup,
+                    if e.zero_ulp_exact { "PASS" } else { "FAIL" }
+                );
+            }
+            out.push('\n');
+        }
+    }
+
+    if !report.shap_interactions.is_empty() || !report.shap_deep_linear.is_empty() {
+        let _ = writeln!(
+            out,
+            "## Suite 5: SHAP (`explain_interactions_block_into` & Deep `d>64` Dynamic LinearSHAP)\n"
+        );
+        if !report.shap_interactions.is_empty() {
+            let _ = writeln!(out, "### 5a. `explain_interactions_block_into` (1T & NT)\n");
+            let _ = writeln!(
+                out,
+                "| Features `P` | Trees | Depth | Rows | 1T (ms) | NT (ms) | 1T us/row | NT us/row | NT rows/s | Scaling | Sym Err | Eff Err | 0-ULP |"
+            );
+            let _ = writeln!(
+                out,
+                "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |"
+            );
+            for e in &report.shap_interactions {
+                let _ = writeln!(
+                    out,
+                    "| {} | {} | {} | {} | {:.2} | {:.2} | {:.1} | {:.1} | {:.1} | {:.2}x | {:.2e} | {:.2e} | {} |",
+                    e.n_features,
+                    e.n_trees,
+                    e.max_depth,
+                    e.n_eval_rows,
+                    e.time_1t_ms,
+                    e.time_nt_ms,
+                    e.us_per_row_1t,
+                    e.us_per_row_nt,
+                    e.rows_per_sec_nt,
+                    e.scaling_speedup,
+                    e.max_symmetry_err,
+                    e.max_efficiency_err,
+                    if e.zero_ulp_1t_vs_nt { "PASS" } else { "FAIL" }
+                );
+            }
+            out.push('\n');
+        }
+        if !report.shap_deep_linear.is_empty() {
+            let _ = writeln!(
+                out,
+                "### 5b. Deep `max_depth > 64` Dynamic LinearSHAP (`C3` Guard)\n"
+            );
+            let _ = writeln!(
+                out,
+                "| Features `P` | Trees | Depth | Rows | 1T (ms) | NT (ms) | 1T us/row | NT us/row | NT rows/s | Scaling | Eff Err | 0-ULP |"
+            );
+            let _ = writeln!(
+                out,
+                "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |"
+            );
+            for e in &report.shap_deep_linear {
+                let _ = writeln!(
+                    out,
+                    "| {} | {} | {} | {} | {:.2} | {:.2} | {:.1} | {:.1} | {:.1} | {:.2}x | {:.2e} | {} |",
+                    e.n_features,
+                    e.n_trees,
+                    e.max_depth,
+                    e.n_eval_rows,
+                    e.time_1t_ms,
+                    e.time_nt_ms,
+                    e.us_per_row_1t,
+                    e.us_per_row_nt,
+                    e.rows_per_sec_nt,
+                    e.scaling_speedup,
+                    e.max_efficiency_err,
+                    if e.zero_ulp_1t_vs_nt { "PASS" } else { "FAIL" }
+                );
+            }
+            out.push('\n');
+        }
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m2_regression_guards_smoke_zero_ulp_and_markdown_roundtrip() {
+        let report = run_v02_bench(&V02BenchConfig {
+            suite: V02Suite::All,
+            scale: V02Scale::Smoke,
+            smoke: true,
+            threads: Some(2),
+            repeats: Some(1),
+            ..V02BenchConfig::default()
+        })
+        .expect("v02 smoke run");
+
+        // Guard (b): Large-batch ColMajorView<f32|f64> packed & strided TreeEnsemble::predict_block_into
+        let k = report.kernels.as_ref().expect("kernels suite");
+        assert_eq!(k.col_major_predict.len(), 6);
+        for e in &k.col_major_predict {
+            assert!(e.zero_ulp_exact, "col_major_predict {}", e.view);
+            assert!(e.time_1t_ms.is_finite() && e.time_nt_ms.is_finite());
+        }
+
+        // Guard (a): Multiclass Histogram RF & ET with ~18% NaN & OOB (K = 7)
+        let f = report.forest.as_ref().expect("forest suite");
+        assert_eq!(f.multiclass_missing.len(), 2);
+        assert_eq!(f.multiclass_missing[0].case_id, "rf-mc-hist-missing-oob");
+        assert_eq!(f.multiclass_missing[1].case_id, "et-mc-hist-missing-oob");
+        for e in &f.multiclass_missing {
+            assert!(e.zero_ulp_1t_vs_nt, "multiclass_missing {}", e.case_id);
+        }
+
+        // Guard (c): Deep d12 Forest predict (E1 guard)
+        assert_eq!(f.deep_predict.len(), 2);
+        for e in &f.deep_predict {
+            assert!(
+                e.actual_max_depth > 6,
+                "deep_predict {} depth={}",
+                e.view,
+                e.actual_max_depth
+            );
+            assert!(e.zero_ulp_exact, "deep_predict {}", e.view);
+        }
+
+        // Guard (d): Deep d>64 dynamic LinearSHAP (C3 guard)
+        assert_eq!(report.shap_deep_linear.len(), 1);
+        for e in &report.shap_deep_linear {
+            assert!(e.max_depth > 64, "expected depth > 64, got {}", e.max_depth);
+            assert!(e.zero_ulp_1t_vs_nt, "shap_deep_linear d={}", e.max_depth);
+            assert!(
+                e.max_efficiency_err < V02_SHAP_EFFICIENCY_TOL,
+                "shap_deep_linear d={} eff_err={:e}",
+                e.max_depth,
+                e.max_efficiency_err
+            );
+        }
+
+        let json = serde_json::to_string(&report).expect("serialize v02 report");
+        let parsed: V02BenchReport = serde_json::from_str(&json).expect("deserialize v02 report");
+        assert_eq!(parsed.shap_deep_linear.len(), 1);
+        assert_eq!(
+            parsed
+                .forest
+                .as_ref()
+                .expect("forest")
+                .multiclass_missing
+                .len(),
+            2
+        );
+        assert_eq!(
+            parsed.forest.as_ref().expect("forest").deep_predict.len(),
+            2
+        );
+        assert_eq!(
+            parsed
+                .kernels
+                .as_ref()
+                .expect("kernels")
+                .col_major_predict
+                .len(),
+            6
+        );
+
+        let md = render_v02_bench_markdown(&report);
+        assert!(md.contains("`col-major-f32-packed`"));
+        assert!(md.contains("`col-major-f64-strided`"));
+        assert!(md.contains("`rf-mc-hist-missing-oob`"));
+        assert!(md.contains("`et-mc-hist-missing-oob`"));
+        assert!(md.contains("### 4e. Deep `d12` Forest Predict"));
+        assert!(md.contains("### 5b. Deep `max_depth > 64` Dynamic LinearSHAP"));
+    }
 }

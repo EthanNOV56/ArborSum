@@ -19,7 +19,6 @@
 
 use core::cmp::Ordering;
 
-use arborsum_core::kernels::vec_add_into;
 use arborsum_core::{
     ArborError, FeatureColumnMeta, FeatureKind, FloatSlice, GradHess, GradHessF64,
     GradHessPrecision, HistBin, Result, ThreadPool, Xoshiro256PlusPlus, canonicalize_f64,
@@ -1859,6 +1858,23 @@ pub(crate) fn evaluate_multiclass_feature(
     true
 }
 
+/// Adds two already-validated non-negative finite per-class weight slices into `dst`.
+///
+/// `mc_left_w`/`mc_right_w` and `mc_miss_w` are disjoint subsets of the finite parent class-weight
+/// totals (`parent_cw[c] <= parent_w`), so elementwise `a[c] + b[c]` cannot overflow or produce
+/// `NaN` and is `0`-ULP identical to `vec_add_into`. Using a direct inline slice loop avoids
+/// per-candidate SIMD dispatch and `vzeroupper` overhead on short slices (`K = 3..7`) inside the
+/// missing-value split hot loop while preserving non-mutating scratch semantics (no `+=`/`-=`
+/// cancellation drift on `mc_left_w`/`mc_right_w`).
+#[inline]
+fn add_class_weights_into(dst: &mut [f64], a: &[f64], b: &[f64]) {
+    debug_assert_eq!(dst.len(), a.len());
+    debug_assert_eq!(dst.len(), b.len());
+    for ((out, &lhs), &rhs) in dst.iter_mut().zip(a.iter()).zip(b.iter()) {
+        *out = lhs + rhs;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_mc_split_with_missing_numerical(
     feature: u32,
@@ -1878,16 +1894,12 @@ fn eval_mc_split_with_missing_numerical(
 ) {
     if miss_n > 0 {
         // Direction 1: default_left = true (L = pref + miss, R = suf)
-        // Non-mutating `vec_add_into` avoids `+=` then `-=` cancellation drift on `mc_left_w`.
-        if pref_n + miss_n >= params.min_samples_leaf
-            && suf_n >= params.min_samples_leaf
-            && vec_add_into(
+        if pref_n + miss_n >= params.min_samples_leaf && suf_n >= params.min_samples_leaf {
+            add_class_weights_into(
                 &mut scratch.mc_trial_w,
                 &scratch.mc_left_w,
                 &scratch.mc_miss_w,
-            )
-            .is_ok()
-        {
+            );
             let wl = pref_w + miss_w;
             let gain = eval_multiclass_gain(
                 criterion,
@@ -1915,15 +1927,12 @@ fn eval_mc_split_with_missing_numerical(
             );
         }
         // Direction 2: default_left = false (L = pref, R = suf + miss)
-        if pref_n >= params.min_samples_leaf
-            && suf_n + miss_n >= params.min_samples_leaf
-            && vec_add_into(
+        if pref_n >= params.min_samples_leaf && suf_n + miss_n >= params.min_samples_leaf {
+            add_class_weights_into(
                 &mut scratch.mc_trial_w,
                 &scratch.mc_right_w,
                 &scratch.mc_miss_w,
-            )
-            .is_ok()
-        {
+            );
             let wr = suf_w + miss_w;
             let gain = eval_multiclass_gain(
                 criterion,
@@ -1997,15 +2006,12 @@ fn eval_mc_split_with_missing_categorical(
     scratch: &mut SplitEvalScratch,
 ) {
     if miss_n > 0 {
-        if l_n + miss_n >= params.min_samples_leaf
-            && r_n >= params.min_samples_leaf
-            && vec_add_into(
+        if l_n + miss_n >= params.min_samples_leaf && r_n >= params.min_samples_leaf {
+            add_class_weights_into(
                 &mut scratch.mc_trial_w,
                 &scratch.mc_left_w,
                 &scratch.mc_miss_w,
-            )
-            .is_ok()
-        {
+            );
             let wl = l_w + miss_w;
             let gain = eval_multiclass_gain(
                 criterion,
@@ -2033,15 +2039,12 @@ fn eval_mc_split_with_missing_categorical(
                 params,
             );
         }
-        if l_n >= params.min_samples_leaf
-            && r_n + miss_n >= params.min_samples_leaf
-            && vec_add_into(
+        if l_n >= params.min_samples_leaf && r_n + miss_n >= params.min_samples_leaf {
+            add_class_weights_into(
                 &mut scratch.mc_trial_w,
                 &scratch.mc_right_w,
                 &scratch.mc_miss_w,
-            )
-            .is_ok()
-        {
+            );
             let wr = r_w + miss_w;
             let gain = eval_multiclass_gain(
                 criterion,

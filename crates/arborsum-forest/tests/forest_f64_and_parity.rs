@@ -2040,3 +2040,751 @@ fn audit_p0_1_f32_leaf_membership_zero_ulp_parity_and_pure_constant_leaf_impurit
         }
     }
 }
+
+// =========================================================================
+// M1 Regression & Independent Scalar Oracle Parity:
+// Multiclass Histogram RF / ET / CART with NaN missingness (`K = 2, 3, 7, 32`)
+// and adversarial sample-weight scales (`1e-50`, `1e13`, subnormals).
+// =========================================================================
+
+fn make_multiclass_missing_data_f64(
+    n_rows: usize,
+    n_num_cols: usize,
+    n_cat_cols: usize,
+    n_classes: usize,
+    nan_rate: f64,
+    seed: u64,
+) -> (Vec<f64>, Vec<f64>, Vec<FeatureKind>) {
+    let n_cols = n_num_cols + n_cat_cols;
+    let mut rng = seed;
+    let mut x = vec![0.0_f64; n_rows * n_cols];
+    let mut y = vec![0.0_f64; n_rows];
+    let mut kinds = Vec::with_capacity(n_cols);
+    for _ in 0..n_num_cols {
+        kinds.push(FeatureKind::Numerical);
+    }
+    for _ in 0..n_cat_cols {
+        kinds.push(FeatureKind::Categorical { cardinality: 6 });
+    }
+
+    for (r, y_slot) in y.iter_mut().enumerate() {
+        let base = r * n_cols;
+        let mut score = 0.0_f64;
+        for c in 0..n_num_cols {
+            let u = 0.5 * (lcg_next(&mut rng) + 1.0);
+            if u < nan_rate {
+                x[base + c] = f64::NAN;
+            } else {
+                let v = lcg_next(&mut rng) * 2.5;
+                x[base + c] = v;
+                if c == 0 {
+                    score += 2.2 * v;
+                } else if c == 1 {
+                    score -= 1.5 * v;
+                } else if c == 2 {
+                    score += 0.8 * v;
+                }
+            }
+        }
+        for c in 0..n_cat_cols {
+            let u = 0.5 * (lcg_next(&mut rng) + 1.0);
+            if u < nan_rate {
+                x[base + n_num_cols + c] = f64::NAN;
+            } else {
+                let cat = ((0.5 * (lcg_next(&mut rng) + 1.0) * 6.0).floor() as usize).min(5);
+                x[base + n_num_cols + c] = cat as f64;
+                score += ((cat as f64) - 2.5) * 0.45;
+            }
+        }
+        // Guarantee every class 0..n_classes appears cleanly even for K=32.
+        let cls = if r < n_classes {
+            r
+        } else {
+            let norm = (score + 5.0) / 10.0;
+            let bucket = (norm.clamp(0.0, 0.999_999) * (n_classes as f64)).floor() as usize;
+            bucket.min(n_classes - 1)
+        };
+        *y_slot = cls as f64;
+    }
+    (x, y, kinds)
+}
+
+/// Completely independent naive scalar impurity oracle (zero shared library impurity/split helpers).
+fn naive_scalar_impurity(class_w: &[f64], criterion: ClassificationCriterion) -> f64 {
+    let w_total: f64 = class_w.iter().copied().sum();
+    if w_total <= 0.0 {
+        return 0.0;
+    }
+    match criterion {
+        ClassificationCriterion::Gini => {
+            let mut sum_sq = 0.0_f64;
+            for &wc in class_w {
+                let p = wc / w_total;
+                sum_sq += p * p;
+            }
+            (1.0 - sum_sq).max(0.0)
+        }
+        ClassificationCriterion::Entropy => {
+            let mut h = 0.0_f64;
+            for &wc in class_w {
+                if wc > 0.0 {
+                    let p = wc / w_total;
+                    h -= p * p.log2();
+                }
+            }
+            h.max(0.0)
+        }
+        ClassificationCriterion::EntropyLn => {
+            let mut h = 0.0_f64;
+            for &wc in class_w {
+                if wc > 0.0 {
+                    let p = wc / w_total;
+                    h -= p * p.ln();
+                }
+            }
+            h.max(0.0)
+        }
+    }
+}
+
+/// Independent brute-force depth-1 numerical + categorical (exact `m <= 6` subsets) histogram
+/// split oracle over a quantized dataset, never calling any library impurity or split helper.
+fn independent_oracle_best_depth1_split(
+    qd: &QuantizedDataset,
+    y: &[f64],
+    weights: &[f64],
+    n_classes: usize,
+    criterion: ClassificationCriterion,
+    min_samples_leaf: u32,
+) -> Option<(u32, bool, u16, u64, bool, f64)> {
+    let n_rows = qd.n_rows();
+    let n_cols = qd.column_metas().len();
+    let mut parent_cw = vec![0.0_f64; n_classes];
+    for r in 0..n_rows {
+        parent_cw[y[r] as usize] += weights[r];
+    }
+    let parent_w: f64 = parent_cw.iter().copied().sum();
+    let parent_imp = naive_scalar_impurity(&parent_cw, criterion);
+
+    // (feature, is_cat, threshold_or_low_bin, cat_mask, default_left, gain)
+    let mut best: Option<(u32, bool, u16, u64, bool, f64)> = None;
+
+    for f in 0..n_cols {
+        let meta = qd.column_meta(f).unwrap();
+        let nb = usize::from(meta.num_bins);
+        if nb < 2 {
+            continue;
+        }
+        let mut bin_cw = vec![vec![0.0_f64; n_classes]; nb];
+        let mut bin_cnt = vec![0u32; nb];
+        for r in 0..n_rows {
+            let b = usize::from(qd.bin_at(r, f).unwrap());
+            bin_cw[b][y[r] as usize] += weights[r];
+            bin_cnt[b] += 1;
+        }
+        let k_fin = usize::from(meta.num_non_missing_bins());
+        let (miss_cw, miss_cnt) = match meta.missing_bin {
+            Some(mb) => (bin_cw[usize::from(mb)].clone(), bin_cnt[usize::from(mb)]),
+            None => (vec![0.0_f64; n_classes], 0u32),
+        };
+
+        let mut consider = |is_cat: bool,
+                            thr: u16,
+                            cat_mask: u64,
+                            l_cw: &[f64],
+                            l_cnt: u32,
+                            r_cw: &[f64],
+                            r_cnt: u32,
+                            default_left: bool| {
+            if l_cnt < min_samples_leaf || r_cnt < min_samples_leaf {
+                return;
+            }
+            let w_l: f64 = l_cw.iter().copied().sum();
+            let w_r: f64 = r_cw.iter().copied().sum();
+            if w_l <= 0.0 || w_r <= 0.0 {
+                return;
+            }
+            let imp_l = naive_scalar_impurity(l_cw, criterion);
+            let imp_r = naive_scalar_impurity(r_cw, criterion);
+            let gain = ((parent_w * parent_imp - w_l * imp_l - w_r * imp_r) / parent_w).max(0.0);
+            if gain <= 1e-15 {
+                return;
+            }
+            let better = match best {
+                None => true,
+                Some((_, _, _, _, _, prev_gain)) => gain > prev_gain + 1e-13,
+            };
+            if better {
+                best = Some((f as u32, is_cat, thr, cat_mask, default_left, gain));
+            }
+        };
+
+        match meta.kind {
+            FeatureKind::Numerical => {
+                for cut in 0..k_fin.saturating_sub(1) {
+                    let mut pref_cw = vec![0.0_f64; n_classes];
+                    let mut suf_cw = vec![0.0_f64; n_classes];
+                    let mut pref_cnt = 0u32;
+                    let mut suf_cnt = 0u32;
+                    for b in 0..k_fin {
+                        if b <= cut {
+                            pref_cnt += bin_cnt[b];
+                            for c in 0..n_classes {
+                                pref_cw[c] += bin_cw[b][c];
+                            }
+                        } else {
+                            suf_cnt += bin_cnt[b];
+                            for c in 0..n_classes {
+                                suf_cw[c] += bin_cw[b][c];
+                            }
+                        }
+                    }
+                    if pref_cnt == 0 || suf_cnt == 0 {
+                        continue;
+                    }
+                    if miss_cnt > 0 {
+                        let mut l_plus = pref_cw.clone();
+                        for c in 0..n_classes {
+                            l_plus[c] += miss_cw[c];
+                        }
+                        consider(
+                            false,
+                            cut as u16,
+                            0,
+                            &l_plus,
+                            pref_cnt + miss_cnt,
+                            &suf_cw,
+                            suf_cnt,
+                            true,
+                        );
+                        let mut r_plus = suf_cw.clone();
+                        for c in 0..n_classes {
+                            r_plus[c] += miss_cw[c];
+                        }
+                        consider(
+                            false,
+                            cut as u16,
+                            0,
+                            &pref_cw,
+                            pref_cnt,
+                            &r_plus,
+                            suf_cnt + miss_cnt,
+                            false,
+                        );
+                    } else {
+                        consider(
+                            false,
+                            cut as u16,
+                            0,
+                            &pref_cw,
+                            pref_cnt,
+                            &suf_cw,
+                            suf_cnt,
+                            pref_cnt >= suf_cnt,
+                        );
+                    }
+                }
+            }
+            FeatureKind::Categorical { .. } => {
+                let active: Vec<usize> = (0..k_fin).filter(|&b| bin_cnt[b] > 0).collect();
+                if active.len() < 2 || active.len() > 8 {
+                    continue;
+                }
+                let n_subsets = 1usize << (active.len() - 1);
+                for mask_idx in 1..n_subsets {
+                    let mut l_cw = vec![0.0_f64; n_classes];
+                    let mut r_cw = vec![0.0_f64; n_classes];
+                    let mut l_cnt = 0u32;
+                    let mut r_cnt = 0u32;
+                    let mut cat_mask = 0u64;
+                    let mut low_bin = u16::MAX;
+                    for (bit, &b) in active.iter().enumerate() {
+                        if (mask_idx & (1usize << bit)) != 0 {
+                            l_cnt += bin_cnt[b];
+                            cat_mask |= 1u64 << b;
+                            low_bin = low_bin.min(b as u16);
+                            for c in 0..n_classes {
+                                l_cw[c] += bin_cw[b][c];
+                            }
+                        } else {
+                            r_cnt += bin_cnt[b];
+                            for c in 0..n_classes {
+                                r_cw[c] += bin_cw[b][c];
+                            }
+                        }
+                    }
+                    if miss_cnt > 0 {
+                        let mut l_plus = l_cw.clone();
+                        for c in 0..n_classes {
+                            l_plus[c] += miss_cw[c];
+                        }
+                        consider(
+                            true,
+                            low_bin,
+                            cat_mask,
+                            &l_plus,
+                            l_cnt + miss_cnt,
+                            &r_cw,
+                            r_cnt,
+                            true,
+                        );
+                        let mut r_plus = r_cw.clone();
+                        for c in 0..n_classes {
+                            r_plus[c] += miss_cw[c];
+                        }
+                        consider(
+                            true,
+                            low_bin,
+                            cat_mask,
+                            &l_cw,
+                            l_cnt,
+                            &r_plus,
+                            r_cnt + miss_cnt,
+                            false,
+                        );
+                    } else {
+                        consider(
+                            true,
+                            low_bin,
+                            cat_mask,
+                            &l_cw,
+                            l_cnt,
+                            &r_cw,
+                            r_cnt,
+                            l_cnt >= r_cnt,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+#[test]
+fn multiclass_hist_missing_independent_scalar_oracle_k2_k3_k7_k32() {
+    let pool = ThreadPool::new(2).unwrap();
+    let bin_cfg = BinningConfig {
+        max_bin: 32,
+        ..BinningConfig::default()
+    };
+    let det_cfg = DeterminismConfig {
+        seed: 0x0AAC_1E01,
+        deterministic: true,
+        ..DeterminismConfig::default()
+    };
+
+    for &k in &[2usize, 3, 7, 32] {
+        let n_rows = if k == 32 { 384 } else { 256 };
+        let (x, y, kinds) =
+            make_multiclass_missing_data_f64(n_rows, 4, 2, k, 0.22, 0xA100 + k as u64);
+        let weights: Vec<f64> = (0..n_rows)
+            .map(|r| 0.5 + ((r * 13 + 7) % 11) as f64 * 0.25)
+            .collect();
+        let view = RowMajorView::try_new(&x, n_rows, 6).unwrap();
+        let (qd, mappers) =
+            QuantizedDataset::from_row_major_f64(view, &kinds, &bin_cfg, &det_cfg, &pool).unwrap();
+
+        for &criterion in &[
+            ClassificationCriterion::Gini,
+            ClassificationCriterion::Entropy,
+            ClassificationCriterion::EntropyLn,
+        ] {
+            let oracle = independent_oracle_best_depth1_split(&qd, &y, &weights, k, criterion, 4)
+                .expect("oracle must find a valid depth-1 split");
+            let (o_feat, o_is_cat, o_bin, _o_mask, o_def_left, o_gain) = oracle;
+
+            let cfg_1t = CartConfig::default()
+                .with_split_strategy(SplitStrategy::Histogram)
+                .with_max_depth(1)
+                .with_min_samples_leaf(4)
+                .with_binning(bin_cfg)
+                .with_threads(1)
+                .with_seed(17);
+            let cfg_4t = cfg_1t.with_threads(4);
+
+            let m1 = CartClassifier::new(cfg_1t, criterion)
+                .unwrap()
+                .fit_quantized_targets_with_pool(
+                    &qd,
+                    &mappers,
+                    FloatSlice::F64(&y),
+                    Some(FloatSlice::F64(&weights)),
+                    &ThreadPool::new(1).unwrap(),
+                )
+                .unwrap();
+            let m4 = CartClassifier::new(cfg_4t, criterion)
+                .unwrap()
+                .fit_quantized_targets_with_pool(
+                    &qd,
+                    &mappers,
+                    FloatSlice::F64(&y),
+                    Some(FloatSlice::F64(&weights)),
+                    &ThreadPool::new(4).unwrap(),
+                )
+                .unwrap();
+
+            // 0-ULP 1T == 4T determinism
+            let p1 = m1.predict_proba_row_major_f64(view).unwrap();
+            let p4 = m4.predict_proba_row_major_f64(view).unwrap();
+            assert_bits_eq(&p1, &p4, &format!("CART K={k} {criterion:?} 1T==4T"));
+
+            let root = &m1.ensemble().trees()[0].nodes()[0];
+            let root_stat = &m1.ensemble().trees()[0].stats().unwrap()[0];
+            assert!(!root.is_leaf(), "K={k} {criterion:?}: root must split");
+            assert!(
+                (root_stat.split_gain - o_gain).abs() <= 1e-11 * o_gain.max(1.0),
+                "K={k} {criterion:?}: split_gain mismatch model={:.16e} oracle={:.16e}",
+                root_stat.split_gain,
+                o_gain
+            );
+            assert_eq!(
+                root.feature, o_feat,
+                "K={k} {criterion:?}: feature mismatch"
+            );
+            assert_eq!(
+                root.is_categorical(),
+                o_is_cat,
+                "K={k} {criterion:?}: kind mismatch"
+            );
+            assert_eq!(
+                root.default_left(),
+                o_def_left,
+                "K={k} {criterion:?}: default_left mismatch"
+            );
+            if !o_is_cat {
+                let expected_thr = mappers
+                    .get(o_feat as usize)
+                    .unwrap()
+                    .numerical_upper_bounds()
+                    .unwrap()[usize::from(o_bin)];
+                assert_eq!(
+                    root.threshold().to_bits(),
+                    expected_thr.to_bits(),
+                    "K={k} {criterion:?}: threshold mismatch"
+                );
+            }
+
+            // Verify every row's predicted probabilities sum to 1.0 and are finite in [0, 1].
+            for r in 0..n_rows {
+                let row_p = &p1[r * k..(r + 1) * k];
+                let sum_p: f64 = row_p.iter().copied().sum();
+                assert!(
+                    (sum_p - 1.0).abs() < 1e-12,
+                    "K={k} {criterion:?} row {r}: prob sum {sum_p}"
+                );
+                for &pv in row_p {
+                    assert!(pv.is_finite() && (0.0..=1.0).contains(&pv));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn multiclass_hist_rf_and_et_missing_nan_zero_ulp_determinism_k2_k3_k7_k32() {
+    for &k in &[2usize, 3, 7, 32] {
+        let n_rows = if k == 32 { 384 } else { 256 };
+        let (x, y, kinds) =
+            make_multiclass_missing_data_f64(n_rows, 5, 2, k, 0.20, 0xB200 + k as u64);
+        let view = RowMajorView::try_new(&x, n_rows, 7).unwrap();
+        let block = RowBlockView::from(view);
+        let fit_opts = ForestFitOptions::new().with_feature_kinds(&kinds);
+
+        // RandomForestClassifier (Histogram + OOB)
+        let rf_base = RandomForestConfig::default()
+            .with_n_trees(12)
+            .with_split_strategy(SplitStrategy::Histogram)
+            .with_max_depth(6)
+            .with_min_samples_leaf(3)
+            .with_max_features(MaxFeatures::Sqrt)
+            .with_oob_score(true)
+            .with_seed(0xC300 + k as u64);
+
+        for &crit in &[
+            ClassificationCriterion::Gini,
+            ClassificationCriterion::Entropy,
+        ] {
+            let m1 = RandomForestClassifier::new(rf_base.with_threads(1), crit)
+                .unwrap()
+                .fit_block_f64(block, &y, fit_opts)
+                .unwrap();
+            let m4 = RandomForestClassifier::new(rf_base.with_threads(4), crit)
+                .unwrap()
+                .fit_block_f64(block, &y, fit_opts)
+                .unwrap();
+
+            let p1 = m1.predict_proba_row_major_f64(view).unwrap();
+            let p4 = m4.predict_proba_row_major_f64(view).unwrap();
+            let mut p_seq = vec![0.0_f64; n_rows * k];
+            m1.predict_proba_row_major_f64_seq_into(view, &mut p_seq)
+                .unwrap();
+
+            assert_bits_eq(&p1, &p4, &format!("RF hist NaN K={k} {crit:?} 1T==4T"));
+            assert_bits_eq(&p1, &p_seq, &format!("RF hist NaN K={k} {crit:?} seq==1T"));
+            assert_bits_eq(
+                m1.oob_decision_function().unwrap(),
+                m4.oob_decision_function().unwrap(),
+                &format!("RF hist NaN K={k} {crit:?} OOB decision 1T==4T"),
+            );
+            assert_eq!(
+                m1.oob_score().unwrap().to_bits(),
+                m4.oob_score().unwrap().to_bits(),
+                "RF hist NaN K={k} {crit:?} OOB score 1T==4T"
+            );
+            assert_bits_eq(
+                m1.node_impurities(),
+                m4.node_impurities(),
+                &format!("RF hist NaN K={k} {crit:?} impurities 1T==4T"),
+            );
+            assert_eq!(
+                m1.ensemble().to_arbor_bytes(),
+                m4.ensemble().to_arbor_bytes(),
+                "RF hist NaN K={k} {crit:?} .arbor bytes 1T==4T"
+            );
+            verify_huygens_split_gains(
+                m1.ensemble(),
+                m1.node_impurities(),
+                k,
+                1e-11,
+                &format!("RF hist NaN K={k} {crit:?}"),
+            );
+        }
+
+        // ExtraTreesClassifier (Histogram + OOB + EntropyLn)
+        let et_base = ExtraTreesConfig::default()
+            .with_n_trees(12)
+            .with_max_depth(6)
+            .with_min_samples_leaf(3)
+            .with_max_features(MaxFeatures::Sqrt)
+            .with_bootstrap(true)
+            .with_oob_score(true)
+            .with_seed(0xD400 + k as u64);
+
+        for &crit in &[
+            ClassificationCriterion::Gini,
+            ClassificationCriterion::EntropyLn,
+        ] {
+            let e1 = ExtraTreesClassifier::new(et_base.with_threads(1), crit)
+                .unwrap()
+                .fit_block_f64(block, &y, fit_opts)
+                .unwrap();
+            let e4 = ExtraTreesClassifier::new(et_base.with_threads(4), crit)
+                .unwrap()
+                .fit_block_f64(block, &y, fit_opts)
+                .unwrap();
+
+            let p1 = e1.predict_proba_row_major_f64(view).unwrap();
+            let p4 = e4.predict_proba_row_major_f64(view).unwrap();
+            assert_bits_eq(&p1, &p4, &format!("ET hist NaN K={k} {crit:?} 1T==4T"));
+            assert_bits_eq(
+                e1.oob_decision_function().unwrap(),
+                e4.oob_decision_function().unwrap(),
+                &format!("ET hist NaN K={k} {crit:?} OOB decision 1T==4T"),
+            );
+            assert_eq!(
+                e1.ensemble().to_arbor_bytes(),
+                e4.ensemble().to_arbor_bytes(),
+                "ET hist NaN K={k} {crit:?} .arbor bytes 1T==4T"
+            );
+            verify_huygens_split_gains(
+                e1.ensemble(),
+                e1.node_impurities(),
+                k,
+                1e-11,
+                &format!("ET hist NaN K={k} {crit:?}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn multiclass_hist_missing_adversarial_weight_scales_1e_50_1e13_and_subnormals() {
+    for &k in &[3usize, 7, 32] {
+        let n_rows = if k == 32 { 320 } else { 224 };
+        let (x, y, kinds) =
+            make_multiclass_missing_data_f64(n_rows, 4, 2, k, 0.22, 0xE500 + k as u64);
+        let view = RowMajorView::try_new(&x, n_rows, 6).unwrap();
+        let block = RowBlockView::from(view);
+
+        let base_weights: Vec<f64> = (0..n_rows)
+            .map(|r| 0.5 + ((r * 7 + 3) % 9) as f64 * 0.25)
+            .collect();
+
+        let rf_cfg = RandomForestConfig::default()
+            .with_n_trees(8)
+            .with_split_strategy(SplitStrategy::Histogram)
+            .with_max_depth(5)
+            .with_min_samples_leaf(3)
+            .with_max_features(MaxFeatures::Sqrt)
+            .with_oob_score(true)
+            .with_grad_hess_precision(GradHessPrecision::F64)
+            .with_seed(0xF600 + k as u64);
+
+        let m_unit =
+            RandomForestClassifier::new(rf_cfg.with_threads(2), ClassificationCriterion::Gini)
+                .unwrap()
+                .fit_block_f64(
+                    block,
+                    &y,
+                    ForestFitOptions::new()
+                        .with_feature_kinds(&kinds)
+                        .with_sample_weight_f64(&base_weights),
+                )
+                .unwrap();
+        let p_unit = m_unit.predict_proba_row_major_f64(view).unwrap();
+
+        // 1. Exact power-of-2 extreme scales (~1e-50, ~1e-40 f32-subnormal, ~1.76e13):
+        //    mantissas are bit-exact in IEEE-754, so the entire forest must be 0-ULP scale-invariant.
+        for &pow2_scale in &[2.0_f64.powi(-166), 2.0_f64.powi(-133), 2.0_f64.powi(44)] {
+            let scaled_w: Vec<f64> = base_weights.iter().map(|&w| w * pow2_scale).collect();
+            let opts = ForestFitOptions::new()
+                .with_feature_kinds(&kinds)
+                .with_sample_weight_f64(&scaled_w);
+
+            let m1 =
+                RandomForestClassifier::new(rf_cfg.with_threads(1), ClassificationCriterion::Gini)
+                    .unwrap()
+                    .fit_block_f64(block, &y, opts)
+                    .unwrap();
+            let m4 =
+                RandomForestClassifier::new(rf_cfg.with_threads(4), ClassificationCriterion::Gini)
+                    .unwrap()
+                    .fit_block_f64(block, &y, opts)
+                    .unwrap();
+
+            let p1 = m1.predict_proba_row_major_f64(view).unwrap();
+            let p4 = m4.predict_proba_row_major_f64(view).unwrap();
+            assert_bits_eq(
+                &p1,
+                &p4,
+                &format!("RF hist NaN K={k} pow2_scale={pow2_scale:e} 1T==4T"),
+            );
+            assert_bits_eq(
+                &p_unit,
+                &p1,
+                &format!("RF hist NaN K={k} pow2_scale={pow2_scale:e} == unit"),
+            );
+            assert!(m1.oob_score().unwrap().is_finite());
+        }
+
+        // 2. Decimal extreme scales (`1e-50`, `1e-40`, `1e13`): verify 0-ULP 1T == 4T determinism,
+        //    finite valid probabilities, Huygens split-gain identity, and depth-1 CART invariance.
+        let cart_cfg = CartConfig::default()
+            .with_split_strategy(SplitStrategy::Histogram)
+            .with_max_depth(1)
+            .with_min_samples_leaf(3)
+            .with_threads(2)
+            .with_seed(0xF650 + k as u64);
+        let cart_unit = CartClassifier::new(cart_cfg, ClassificationCriterion::Gini)
+            .unwrap()
+            .fit_block_f64(
+                block,
+                &y,
+                ForestFitOptions::new()
+                    .with_feature_kinds(&kinds)
+                    .with_sample_weight_f64(&base_weights),
+            )
+            .unwrap();
+        let cart_p_unit = cart_unit.predict_proba_row_major_f64(view).unwrap();
+
+        for &scale in &[1.0e-50_f64, 1.0e-40_f64, 1.0e13_f64] {
+            let scaled_w: Vec<f64> = base_weights.iter().map(|&w| w * scale).collect();
+            let opts = ForestFitOptions::new()
+                .with_feature_kinds(&kinds)
+                .with_sample_weight_f64(&scaled_w);
+
+            let m1 =
+                RandomForestClassifier::new(rf_cfg.with_threads(1), ClassificationCriterion::Gini)
+                    .unwrap()
+                    .fit_block_f64(block, &y, opts)
+                    .unwrap();
+            let m4 =
+                RandomForestClassifier::new(rf_cfg.with_threads(4), ClassificationCriterion::Gini)
+                    .unwrap()
+                    .fit_block_f64(block, &y, opts)
+                    .unwrap();
+
+            let p1 = m1.predict_proba_row_major_f64(view).unwrap();
+            let p4 = m4.predict_proba_row_major_f64(view).unwrap();
+            assert_bits_eq(
+                &p1,
+                &p4,
+                &format!("RF hist NaN K={k} scale={scale:e} 1T==4T"),
+            );
+            assert!(m1.oob_score().unwrap().is_finite());
+            for r in 0..n_rows {
+                let row_p = &p1[r * k..(r + 1) * k];
+                let s: f64 = row_p.iter().copied().sum();
+                assert!(
+                    (s - 1.0).abs() < 1e-12,
+                    "K={k} scale={scale:e} row {r}: sum={s}"
+                );
+                for &pv in row_p {
+                    assert!(pv.is_finite() && (0.0..=1.0).contains(&pv));
+                }
+            }
+            verify_huygens_split_gains(
+                m1.ensemble(),
+                m1.node_impurities(),
+                k,
+                1e-11,
+                &format!("RF hist NaN K={k} scale={scale:e}"),
+            );
+
+            let cart_scaled = CartClassifier::new(cart_cfg, ClassificationCriterion::Gini)
+                .unwrap()
+                .fit_block_f64(block, &y, opts)
+                .unwrap();
+            let cart_p_scaled = cart_scaled.predict_proba_row_major_f64(view).unwrap();
+            for (idx, (&pu, &ps)) in cart_p_unit.iter().zip(cart_p_scaled.iter()).enumerate() {
+                assert!(
+                    ps.is_finite() && (pu - ps).abs() < 1e-12,
+                    "CART K={k} scale={scale:e} idx={idx}: unit={pu:.16e} scaled={ps:.16e}"
+                );
+            }
+        }
+
+        // 3. True f64 subnormal weights (`5.0e-315`) mixed with normal `1.0` weights:
+        //    exercises subnormal + subnormal and subnormal + normal class-weight addition in
+        //    `eval_mc_split_with_missing_{numerical,categorical}` with zero NaN leaks and
+        //    0-ULP 1T == 4T determinism.
+        let subnormal = 5.0e-315_f64;
+        assert!(subnormal.is_subnormal());
+        let mixed_sub_w: Vec<f64> = (0..n_rows)
+            .map(|r| if r % 3 == 0 { subnormal } else { 1.0 })
+            .collect();
+        let opts_sub = ForestFitOptions::new()
+            .with_feature_kinds(&kinds)
+            .with_sample_weight_f64(&mixed_sub_w);
+
+        let ms1 =
+            RandomForestClassifier::new(rf_cfg.with_threads(1), ClassificationCriterion::Entropy)
+                .unwrap()
+                .fit_block_f64(block, &y, opts_sub)
+                .unwrap();
+        let ms4 =
+            RandomForestClassifier::new(rf_cfg.with_threads(4), ClassificationCriterion::Entropy)
+                .unwrap()
+                .fit_block_f64(block, &y, opts_sub)
+                .unwrap();
+        let ps1 = ms1.predict_proba_row_major_f64(view).unwrap();
+        let ps4 = ms4.predict_proba_row_major_f64(view).unwrap();
+        assert_bits_eq(
+            &ps1,
+            &ps4,
+            &format!("RF hist NaN K={k} mixed-subnormal 1T==4T"),
+        );
+        for r in 0..n_rows {
+            let row_p = &ps1[r * k..(r + 1) * k];
+            let s: f64 = row_p.iter().copied().sum();
+            assert!(
+                (s - 1.0).abs() < 1e-12,
+                "K={k} mixed-subnormal row {r}: sum={s}"
+            );
+            for &pv in row_p {
+                assert!(pv.is_finite() && (0.0..=1.0).contains(&pv));
+            }
+        }
+    }
+}
