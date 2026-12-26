@@ -9,6 +9,9 @@ use arborsum_core::{
     ParallelismConfig, Result, WeightSlice,
 };
 
+pub use crate::sampling::SamplingStrategy;
+use crate::sampling::validate_paired_group_size;
+
 /// Maximum supported tree depth for CART, Random Forest, ExtraTrees, and Isolation Forest.
 pub const MAX_FOREST_DEPTH: u32 = 64;
 
@@ -36,8 +39,9 @@ fn validate_oob_config(
     oob_score: bool,
     bootstrap: bool,
     max_samples: Option<SubsampleSpec>,
+    paired_group_size: Option<usize>,
 ) -> Result<()> {
-    if oob_score && !bootstrap {
+    if oob_score && !bootstrap && paired_group_size.is_none() {
         let has_oob_possible = match max_samples {
             None => false,
             Some(SubsampleSpec::Fraction(f)) => f < 1.0,
@@ -46,7 +50,7 @@ fn validate_oob_config(
         if !has_oob_possible {
             return Err(invalid_config(
                 "oob_score",
-                "requires bootstrap == true or subsampling with max_samples < n_rows",
+                "requires bootstrap == true, paired_group_size.is_some(), or subsampling with max_samples < n_rows",
             ));
         }
     }
@@ -623,6 +627,9 @@ pub struct RandomForestConfig {
     pub grad_hess_precision: GradHessPrecision,
     /// Optional honest sample-splitting configuration separating structure ($I_1$) and leaf estimation ($I_2$).
     pub honesty: Option<HonestConfig>,
+    /// Optional paired half-sample group size (`>= 2`, must divide `n_trees`), grouping consecutive
+    /// trees into shared outer half-samples recorded in [`TreeGroupProvenance`](crate::TreeGroupProvenance).
+    pub paired_group_size: Option<usize>,
     /// Whether to retain compact CSR training-row leaf membership for kernel weight evaluation (default `false`).
     pub leaf_membership: bool,
     /// Allow continuous binary targets in `[0.0, 1.0]` for binary classification (default `false`).
@@ -653,6 +660,7 @@ impl Default for RandomForestConfig {
             split_strategy: SplitStrategy::Histogram,
             grad_hess_precision: GradHessPrecision::F32,
             honesty: None,
+            paired_group_size: None,
             leaf_membership: false,
             soft_binary_targets: false,
             zero_gain_balanced_tiebreak: false,
@@ -678,6 +686,7 @@ impl From<ForestConfig> for RandomForestConfig {
             split_strategy: cfg.split_strategy,
             grad_hess_precision: cfg.grad_hess_precision,
             honesty: None,
+            paired_group_size: None,
             leaf_membership: false,
             soft_binary_targets: false,
             zero_gain_balanced_tiebreak: false,
@@ -773,6 +782,13 @@ impl RandomForestConfig {
         self
     }
 
+    /// Sets optional paired half-sample group size (`>= 2`, must divide `n_trees`).
+    #[inline]
+    pub fn with_paired_group_size(mut self, paired_group_size: impl Into<Option<usize>>) -> Self {
+        self.paired_group_size = paired_group_size.into();
+        self
+    }
+
     /// Enables or disables storing compact CSR leaf membership for kernel weights.
     #[inline]
     pub const fn with_leaf_membership(mut self, leaf_membership: bool) -> Self {
@@ -840,7 +856,13 @@ impl RandomForestConfig {
         if let Some(ms) = self.max_samples {
             ms.validate()?;
         }
-        validate_oob_config(self.oob_score, self.bootstrap, self.max_samples)?;
+        validate_paired_group_size(self.paired_group_size, self.n_trees)?;
+        validate_oob_config(
+            self.oob_score,
+            self.bootstrap,
+            self.max_samples,
+            self.paired_group_size,
+        )?;
         if let Some(h) = self.honesty {
             h.validate()?;
         }
@@ -874,12 +896,17 @@ pub struct ExtraTreesConfig {
     /// Optional subsample size when `bootstrap == true` (or without replacement when `bootstrap == false`).
     pub max_samples: Option<SubsampleSpec>,
     /// Out-of-bag score (`false` default; rejected if `oob_score == true` while `bootstrap == false`
-    /// and `max_samples` does not subsample below `n_rows`).
+    /// and neither `paired_group_size` nor `max_samples < n_rows` is active).
     pub oob_score: bool,
+    /// Numerical split-finding engine (`Histogram` default, or continuous `Exact`).
+    pub split_strategy: SplitStrategy,
     /// Per-sample gradient/weight precision for histogram accumulation (`F32` default, or `F64`).
     pub grad_hess_precision: GradHessPrecision,
     /// Optional honest sample-splitting configuration separating structure ($I_1$) and leaf estimation ($I_2$).
     pub honesty: Option<HonestConfig>,
+    /// Optional paired half-sample group size (`>= 2`, must divide `n_trees`), grouping consecutive
+    /// trees into shared outer half-samples recorded in [`TreeGroupProvenance`](crate::TreeGroupProvenance).
+    pub paired_group_size: Option<usize>,
     /// Whether to retain compact CSR training-row leaf membership for kernel weight evaluation (default `false`).
     pub leaf_membership: bool,
     /// Allow continuous binary targets in `[0.0, 1.0]` for binary classification (default `false`).
@@ -905,8 +932,10 @@ impl Default for ExtraTreesConfig {
             bootstrap: false,
             max_samples: None,
             oob_score: false,
+            split_strategy: SplitStrategy::Histogram,
             grad_hess_precision: GradHessPrecision::F32,
             honesty: None,
+            paired_group_size: None,
             leaf_membership: false,
             soft_binary_targets: false,
             binning: BinningConfig::default(),
@@ -987,6 +1016,13 @@ impl ExtraTreesConfig {
         self
     }
 
+    /// Sets the numerical split-finding engine (`Histogram` or `Exact`).
+    #[inline]
+    pub const fn with_split_strategy(mut self, split_strategy: SplitStrategy) -> Self {
+        self.split_strategy = split_strategy;
+        self
+    }
+
     /// Sets the sample gradient/weight storage precision (`F32` or `F64`).
     #[inline]
     pub const fn with_grad_hess_precision(mut self, precision: GradHessPrecision) -> Self {
@@ -998,6 +1034,13 @@ impl ExtraTreesConfig {
     #[inline]
     pub fn with_honesty(mut self, honesty: impl Into<Option<HonestConfig>>) -> Self {
         self.honesty = honesty.into();
+        self
+    }
+
+    /// Sets optional paired half-sample group size (`>= 2`, must divide `n_trees`).
+    #[inline]
+    pub fn with_paired_group_size(mut self, paired_group_size: impl Into<Option<usize>>) -> Self {
+        self.paired_group_size = paired_group_size.into();
         self
     }
 
@@ -1061,7 +1104,13 @@ impl ExtraTreesConfig {
         if let Some(ms) = self.max_samples {
             ms.validate()?;
         }
-        validate_oob_config(self.oob_score, self.bootstrap, self.max_samples)?;
+        validate_paired_group_size(self.paired_group_size, self.n_trees)?;
+        validate_oob_config(
+            self.oob_score,
+            self.bootstrap,
+            self.max_samples,
+            self.paired_group_size,
+        )?;
         if let Some(h) = self.honesty {
             h.validate()?;
         }
@@ -1185,22 +1234,25 @@ impl IsolationForestConfig {
     }
 }
 
-/// Optional per-fit metadata (categorical feature kinds and non-negative sample weights).
+/// Optional per-fit metadata (categorical feature kinds, sample weights, and sampling geometry).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ForestFitOptions<'a> {
     /// Optional logical feature domain kinds (`len == n_cols`; defaults to all [`FeatureKind::Numerical`]).
     pub feature_kinds: Option<&'a [FeatureKind]>,
     /// Optional finite non-negative sample weights (`len == n_rows`, `sum > 0.0`).
     pub sample_weight: Option<WeightSlice<'a>>,
+    /// Optional row sampling geometry (`Uniform` default, `Clustered`, or `Stratified`).
+    pub sampling_strategy: Option<&'a SamplingStrategy>,
 }
 
 impl<'a> ForestFitOptions<'a> {
-    /// Creates default empty fit options (all numerical features, unit sample weights).
+    /// Creates default empty fit options (all numerical features, unit sample weights, uniform sampling).
     #[inline]
     pub const fn new() -> Self {
         Self {
             feature_kinds: None,
             sample_weight: None,
+            sampling_strategy: None,
         }
     }
 
@@ -1229,6 +1281,14 @@ impl<'a> ForestFitOptions<'a> {
     #[inline]
     pub const fn with_sample_weight_slice(mut self, sample_weight: WeightSlice<'a>) -> Self {
         self.sample_weight = Some(sample_weight);
+        self
+    }
+
+    /// Attaches a row sampling geometry ([`SamplingStrategy::Uniform`],
+    /// [`SamplingStrategy::Clustered`], or [`SamplingStrategy::Stratified`]).
+    #[inline]
+    pub const fn with_sampling_strategy(mut self, sampling_strategy: &'a SamplingStrategy) -> Self {
+        self.sampling_strategy = Some(sampling_strategy);
         self
     }
 }

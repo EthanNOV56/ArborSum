@@ -33,7 +33,8 @@ use arborsum_core::{
 };
 
 use crate::config::{
-    ClassificationCriterion, HonestConfig, MAX_FOREST_DEPTH, MaxFeatures, SubsampleSpec,
+    ClassificationCriterion, HonestConfig, MAX_FOREST_DEPTH, MaxFeatures, SamplingStrategy,
+    SubsampleSpec,
 };
 use crate::impurity::{
     CutSelection, ForestTask, MAX_RAW_CAT_BITSET_ID, MIN_SPLIT_GAIN_EPS, PreparedGradHess,
@@ -43,6 +44,7 @@ use crate::impurity::{
     prepare_regression_targets,
 };
 use crate::membership::{ForestLeafMembership, TreeLeafMembership};
+use crate::sampling::{PreparedSamplingContext, SamplingScratch, TreeGroupProvenance};
 
 /// Magnitude cancellation ratio limit (`2^20`, retaining >= 32 valid `f64` mantissa bits).
 const CANCELLATION_RATIO_LIMIT: f64 = 1_048_576.0;
@@ -72,6 +74,7 @@ pub(crate) struct ForestTrainSpec {
     pub cut_selection: CutSelection,
     pub grad_hess_precision: GradHessPrecision,
     pub honesty: Option<HonestConfig>,
+    pub paired_group_size: Option<usize>,
     pub leaf_membership: bool,
     pub soft_binary_targets: bool,
     pub zero_gain_balanced_tiebreak: bool,
@@ -385,7 +388,7 @@ fn split_two_disjoint<T>(
 }
 
 #[inline]
-fn check_scalar_bin_cancellation(parent: HistBin, sub: HistBin, diff: HistBin) -> bool {
+pub(crate) fn check_scalar_bin_cancellation(parent: HistBin, sub: HistBin, diff: HistBin) -> bool {
     if !diff.sum_grad.is_finite() || !diff.sum_hess.is_finite() || diff.sum_hess < 0.0 {
         return true;
     }
@@ -677,6 +680,7 @@ struct ForestSharedContext<'a> {
     n_est: usize,
     p_1: usize,
     p_2: usize,
+    sampling: PreparedSamplingContext,
     use_subtraction: bool,
     y_bar_0: f64,
     base_gh: Option<Vec<GradHess>>,
@@ -698,6 +702,7 @@ impl<'a> ForestSharedContext<'a> {
         mappers: &'a BinMappers,
         task: ForestTask,
         spec: ForestTrainSpec,
+        sampling_strategy: Option<&SamplingStrategy>,
         y_bar_0: f64,
         prepared_gh: Option<PreparedGradHess>,
         targets_f64: Vec<f64>,
@@ -708,12 +713,35 @@ impl<'a> ForestSharedContext<'a> {
         let n_rows = dataset.n_rows();
         let n_features = dataset.n_features();
 
-        let n_draw = match spec.max_samples {
-            Some(ms) => ms.resolve(n_rows, false)?,
-            None => n_rows,
+        let sampling = PreparedSamplingContext::try_new(
+            n_rows,
+            spec.n_trees,
+            spec.bootstrap,
+            spec.max_samples,
+            spec.honesty,
+            sampling_strategy,
+            spec.paired_group_size,
+            spec.determinism.seed,
+        )?;
+
+        let (n_draw, n_struct, n_est, p_1, p_2) = if sampling.is_default_uniform_unpaired() {
+            let nd = match spec.max_samples {
+                Some(ms) => ms.resolve(n_rows, false)?,
+                None => n_rows,
+            };
+            let (ns, ne, p1, p2) = resolve_honest_sizes(n_rows, nd, spec.bootstrap, spec.honesty)?;
+            (nd, ns, ne, p1, p2)
+        } else {
+            (
+                sampling
+                    .max_struct_len()
+                    .saturating_add(sampling.max_est_len()),
+                sampling.max_struct_len(),
+                sampling.max_est_len(),
+                0,
+                0,
+            )
         };
-        let (n_struct, n_est, p_1, p_2) =
-            resolve_honest_sizes(n_rows, n_draw, spec.bootstrap, spec.honesty)?;
         let mtry = spec.max_features.resolve(n_features)?;
 
         let layout = dataset.build_leaf_hist_layout()?;
@@ -804,6 +832,7 @@ impl<'a> ForestSharedContext<'a> {
             n_est,
             p_1,
             p_2,
+            sampling,
             use_subtraction,
             y_bar_0,
             base_gh,
@@ -830,7 +859,7 @@ impl<'a> ForestSharedContext<'a> {
 }
 
 #[inline]
-fn compute_subtraction_slot_cap(max_depth: u32, n_draw: usize) -> usize {
+pub(crate) fn compute_subtraction_slot_cap(max_depth: u32, n_draw: usize) -> usize {
     let log2_n = (n_draw.max(2).ilog2()) as usize;
     (max_depth as usize).min(log2_n) + 2
 }
@@ -843,6 +872,8 @@ struct ForestWorkerWorkspace {
     ordered_grads_f64: Option<OrderedGradBufF64>,
     partition: DataPartition,
     bag_counts: Vec<u32>,
+    sampling_scratch: Option<SamplingScratch>,
+    actual_est_len: usize,
     feat_perm: Vec<u32>,
     scalar_pool: Option<HistogramPool>,
     scalar_single_bins: Vec<HistBin>,
@@ -888,17 +919,18 @@ impl ForestWorkerWorkspace {
         let is_reg = ctx.task == ForestTask::Regression;
         let is_honest = ctx.spec.honesty.is_some();
         let slot_cap = compute_subtraction_slot_cap(ctx.spec.max_depth, ctx.n_struct);
+        let index_cap = n_rows.max(ctx.n_struct);
 
-        let indices = DoubleIndexBuf::try_new(n_rows)?;
+        let indices = DoubleIndexBuf::try_new(index_cap)?;
         let (ordered_grads, ordered_grads_f64) = if !is_mc {
             match ctx.spec.grad_hess_precision {
-                GradHessPrecision::F32 => (Some(OrderedGradBuf::try_new(n_rows)?), None),
-                GradHessPrecision::F64 => (None, Some(OrderedGradBufF64::try_new(n_rows)?)),
+                GradHessPrecision::F32 => (Some(OrderedGradBuf::try_new(index_cap)?), None),
+                GradHessPrecision::F64 => (None, Some(OrderedGradBufF64::try_new(index_cap)?)),
             }
         } else {
             (None, None)
         };
-        let partition = DataPartition::try_new(n_rows, partition_threads)?;
+        let partition = DataPartition::try_new(index_cap, partition_threads)?;
 
         let (scalar_pool, scalar_single_bins, scalar_single_counts) = if !is_mc {
             if ctx.use_subtraction {
@@ -1046,12 +1078,20 @@ impl ForestWorkerWorkspace {
             (Vec::new(), Vec::new(), Vec::new())
         };
 
+        let sampling_scratch = if ctx.sampling.is_default_uniform_unpaired() {
+            None
+        } else {
+            Some(SamplingScratch::new(&ctx.sampling))
+        };
+
         Ok(Self {
             indices,
             ordered_grads,
             ordered_grads_f64,
             partition,
             bag_counts: vec![0u32; n_rows],
+            sampling_scratch,
+            actual_est_len: ctx.n_est,
             feat_perm: ctx.non_trivial_features.clone(),
             scalar_pool,
             scalar_single_bins,
@@ -1108,6 +1148,7 @@ pub(crate) struct ForestFitOutput {
     pub node_impurities: Vec<f64>,
     pub tree_node_offsets: Vec<usize>,
     pub leaf_membership: Option<ForestLeafMembership>,
+    pub group_provenance: Option<TreeGroupProvenance>,
 }
 
 /// Validates hyperparameters for direct workspace constructors (`ForestBuilderWorkspace`,
@@ -1175,6 +1216,7 @@ pub struct ForestBuilderWorkspace {
     n_est: usize,
     p_1: usize,
     p_2: usize,
+    sampling: PreparedSamplingContext,
     use_subtraction: bool,
     y_bar_0: f64,
     base_gh: Option<Vec<GradHess>>,
@@ -1298,6 +1340,7 @@ impl ForestBuilderWorkspace {
             },
             grad_hess_precision,
             honesty,
+            paired_group_size: None,
             leaf_membership: false,
             soft_binary_targets: false,
             zero_gain_balanced_tiebreak: false,
@@ -1422,6 +1465,7 @@ impl ForestBuilderWorkspace {
             },
             grad_hess_precision,
             honesty,
+            paired_group_size: None,
             leaf_membership: false,
             soft_binary_targets,
             zero_gain_balanced_tiebreak: false,
@@ -1465,6 +1509,7 @@ impl ForestBuilderWorkspace {
             mappers,
             task,
             spec,
+            None,
             y_bar_0,
             prepared_gh,
             targets_f64,
@@ -1506,6 +1551,7 @@ impl ForestBuilderWorkspace {
             n_est: ctx.n_est,
             p_1: ctx.p_1,
             p_2: ctx.p_2,
+            sampling: ctx.sampling,
             use_subtraction: ctx.use_subtraction,
             y_bar_0: ctx.y_bar_0,
             base_gh: ctx.base_gh,
@@ -1565,6 +1611,7 @@ impl ForestBuilderWorkspace {
             n_est: self.n_est,
             p_1: self.p_1,
             p_2: self.p_2,
+            sampling: &self.sampling,
             use_subtraction: self.use_subtraction,
             y_bar_0: self.y_bar_0,
             base_gh: self.base_gh.as_deref(),
@@ -1650,6 +1697,7 @@ struct ForestSharedContextRef<'a> {
     n_est: usize,
     p_1: usize,
     p_2: usize,
+    sampling: &'a PreparedSamplingContext,
     use_subtraction: bool,
     y_bar_0: f64,
     base_gh: Option<&'a [GradHess]>,
@@ -1684,11 +1732,13 @@ struct BuiltTreeSlot {
 
 /// Core shared training entry point for CART, Random Forest, and ExtraTrees (Regression &
 /// Classification).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn fit_forest_quantized(
     dataset: &QuantizedDataset,
     mappers: &BinMappers,
     targets: FloatSlice<'_>,
     sample_weight: Option<FloatSlice<'_>>,
+    sampling_strategy: Option<&SamplingStrategy>,
     task_kind: ForestTaskInit,
     spec: ForestTrainSpec,
     pool: &ThreadPool,
@@ -1747,6 +1797,7 @@ pub(crate) fn fit_forest_quantized(
         mappers,
         task,
         spec,
+        sampling_strategy,
         y_bar_0,
         prepared_gh,
         targets_f64,
@@ -1768,6 +1819,7 @@ pub(crate) fn fit_forest_quantized(
         n_est: owned_ctx.n_est,
         p_1: owned_ctx.p_1,
         p_2: owned_ctx.p_2,
+        sampling: &owned_ctx.sampling,
         use_subtraction: owned_ctx.use_subtraction,
         y_bar_0: owned_ctx.y_bar_0,
         base_gh: owned_ctx.base_gh.as_deref(),
@@ -1979,6 +2031,7 @@ pub(crate) fn fit_forest_quantized(
         node_impurities,
         tree_node_offsets,
         leaf_membership,
+        group_provenance: owned_ctx.sampling.provenance().cloned(),
     })
 }
 
@@ -2003,8 +2056,8 @@ fn materialize_slot(
         if ctx.spec.honesty.is_some() {
             Some(TreeLeafMembership::from_leaf_draws(
                 ws.compiled_buf.num_leaves as usize,
-                &ws.est_indices[..ctx.n_est],
-                &ws.est_leaf_ids[..ctx.n_est],
+                &ws.est_indices[..ws.actual_est_len],
+                &ws.est_leaf_ids[..ws.actual_est_len],
                 ctx.sample_weight_f64,
             ))
         } else {
@@ -2049,164 +2102,189 @@ fn build_tree_into_worker_buf(
     let mut tree_rng = master_rng.fork_stream(tree_idx as u64);
 
     // 1. Sample structure (and optional disjoint estimation) indices into
-    //    `ws.indices.active_mut()[0..n_struct]` (and `ws.est_indices[0..n_est]`) in
-    //    monotone non-decreasing order (`M7-Trap-FOR-02` & #6).
-    if ctx.spec.oob_score {
-        ws.in_bag_tmp.fill(0);
-    }
-    if ctx.spec.honesty.is_none() {
-        // Preserve v0.1.3 PRNG consumption bit-for-bit when honesty == None.
-        if ctx.spec.bootstrap {
-            ws.bag_counts[..n_rows].fill(0);
-            for _ in 0..n_draw {
-                let r = tree_rng.next_usize_below(n_rows);
-                ws.bag_counts[r] += 1;
-            }
-            let mut pos = 0usize;
-            let active = ws.indices.active_mut();
-            for (r, &cnt) in ws.bag_counts[..n_rows].iter().enumerate() {
-                if cnt > 0 {
-                    if ctx.spec.oob_score {
+    //    `ws.indices.active_mut()[0..actual_struct_len]` (and `ws.est_indices[0..actual_est_len]`)
+    //    in monotone non-decreasing order (`M7-Trap-FOR-02` & #6).
+    let actual_struct_len: usize;
+    let actual_est_len: usize;
+    if !ctx.sampling.is_default_uniform_unpaired() {
+        let Some(samp_scratch) = ws.sampling_scratch.as_mut() else {
+            return Err(ArborError::InvalidData {
+                context: "build_tree_into_worker_buf",
+                reason: "missing SamplingScratch for non-default sampling strategy".to_string(),
+            });
+        };
+        let drawn = ctx.sampling.draw_tree_sample(
+            tree_idx,
+            &mut tree_rng,
+            samp_scratch,
+            ws.indices.active_mut(),
+            &mut ws.est_indices,
+            &mut ws.in_bag_tmp,
+            ctx.spec.oob_score,
+        );
+        actual_struct_len = drawn.struct_len;
+        actual_est_len = drawn.est_len;
+    } else {
+        actual_struct_len = n_struct;
+        actual_est_len = n_est;
+        if ctx.spec.oob_score {
+            ws.in_bag_tmp.fill(0);
+        }
+        if ctx.spec.honesty.is_none() {
+            // Preserve v0.1.3 PRNG consumption bit-for-bit when honesty == None.
+            if ctx.spec.bootstrap {
+                ws.bag_counts[..n_rows].fill(0);
+                for _ in 0..n_draw {
+                    let r = tree_rng.next_usize_below(n_rows);
+                    ws.bag_counts[r] += 1;
+                }
+                let mut pos = 0usize;
+                let active = ws.indices.active_mut();
+                for (r, &cnt) in ws.bag_counts[..n_rows].iter().enumerate() {
+                    if cnt > 0 {
+                        if ctx.spec.oob_score {
+                            ws.in_bag_tmp[r >> 6] |= 1u64 << (r & 63);
+                        }
+                        for _ in 0..cnt {
+                            active[pos] = r as u32;
+                            pos += 1;
+                        }
+                    }
+                }
+            } else if n_draw < n_rows {
+                // Without-replacement uniform subset in strictly ascending order via Knuth Algorithm S.
+                let mut pos = 0usize;
+                let active = ws.indices.active_mut();
+                for r in 0..n_rows {
+                    let needed = n_draw - pos;
+                    if needed == 0 {
+                        break;
+                    }
+                    let remaining = n_rows - r;
+                    if tree_rng.next_usize_below(remaining) < needed {
+                        active[pos] = r as u32;
+                        pos += 1;
+                        if ctx.spec.oob_score {
+                            ws.in_bag_tmp[r >> 6] |= 1u64 << (r & 63);
+                        }
+                    }
+                }
+            } else {
+                ws.indices.reset_identity();
+                if ctx.spec.oob_score {
+                    for r in 0..n_rows {
                         ws.in_bag_tmp[r >> 6] |= 1u64 << (r & 63);
                     }
-                    for _ in 0..cnt {
-                        active[pos] = r as u32;
+                }
+            }
+        } else if !ctx.spec.bootstrap {
+            // Honest without-replacement (#6 §1.1):
+            // 1. Draw S_b of size n_draw in strictly ascending order into `ws.bag_counts[0..n_draw]`.
+            if n_draw == n_rows {
+                for (r, slot) in ws.bag_counts.iter_mut().enumerate().take(n_rows) {
+                    *slot = r as u32;
+                }
+            } else {
+                let mut pos = 0usize;
+                for r in 0..n_rows {
+                    let needed = n_draw - pos;
+                    if needed == 0 {
+                        break;
+                    }
+                    let remaining = n_rows - r;
+                    if tree_rng.next_usize_below(remaining) < needed {
+                        ws.bag_counts[pos] = r as u32;
                         pos += 1;
                     }
                 }
             }
-        } else if n_draw < n_rows {
-            // Without-replacement uniform subset in strictly ascending order via Knuth Algorithm S.
-            let mut pos = 0usize;
+            // 2. Partition S_b in one forward Knuth Algorithm S pass into disjoint I_1 and I_2.
+            let mut pos1 = 0usize;
+            let mut pos2 = 0usize;
             let active = ws.indices.active_mut();
-            for r in 0..n_rows {
-                let needed = n_draw - pos;
-                if needed == 0 {
-                    break;
+            for k in 0..n_draw {
+                let row = ws.bag_counts[k];
+                if ctx.spec.oob_score {
+                    let r = row as usize;
+                    ws.in_bag_tmp[r >> 6] |= 1u64 << (r & 63);
                 }
-                let remaining = n_rows - r;
-                if tree_rng.next_usize_below(remaining) < needed {
-                    active[pos] = r as u32;
-                    pos += 1;
+                let need1 = n_struct - pos1;
+                let rem = n_draw - k;
+                if need1 > 0 && tree_rng.next_usize_below(rem) < need1 {
+                    active[pos1] = row;
+                    pos1 += 1;
+                } else {
+                    ws.est_indices[pos2] = row;
+                    pos2 += 1;
+                }
+            }
+        } else {
+            // Honest bootstrap: Disjoint-Pool Multinomial (#6 §1.1).
+            let p_1 = ctx.p_1;
+            let p_2 = ctx.p_2;
+            let mut pos1 = 0usize;
+            let mut pos2 = 0usize;
+            for r in 0..n_rows {
+                let need1 = p_1 - pos1;
+                let rem = n_rows - r;
+                if need1 > 0 && tree_rng.next_usize_below(rem) < need1 {
+                    ws.pool_p1[pos1] = r as u32;
+                    pos1 += 1;
+                } else {
+                    ws.pool_p2[pos2] = r as u32;
+                    pos2 += 1;
+                }
+            }
+            ws.bag_counts[..n_rows].fill(0);
+            for _ in 0..n_struct {
+                let r = ws.pool_p1[tree_rng.next_usize_below(p_1)] as usize;
+                ws.bag_counts[r] += 1;
+            }
+            for _ in 0..n_est {
+                let r = ws.pool_p2[tree_rng.next_usize_below(p_2)] as usize;
+                ws.bag_counts[r] += 1;
+            }
+            let mut out1 = 0usize;
+            let active = ws.indices.active_mut();
+            for &row in &ws.pool_p1[..p_1] {
+                let cnt = ws.bag_counts[row as usize];
+                if cnt > 0 {
                     if ctx.spec.oob_score {
+                        let r = row as usize;
                         ws.in_bag_tmp[r >> 6] |= 1u64 << (r & 63);
+                    }
+                    for _ in 0..cnt {
+                        active[out1] = row;
+                        out1 += 1;
                     }
                 }
             }
-        } else {
-            ws.indices.reset_identity();
-            if ctx.spec.oob_score {
-                for r in 0..n_rows {
-                    ws.in_bag_tmp[r >> 6] |= 1u64 << (r & 63);
-                }
-            }
-        }
-    } else if !ctx.spec.bootstrap {
-        // Honest without-replacement (#6 §1.1):
-        // 1. Draw S_b of size n_draw in strictly ascending order into `ws.bag_counts[0..n_draw]`.
-        if n_draw == n_rows {
-            for (r, slot) in ws.bag_counts.iter_mut().enumerate().take(n_rows) {
-                *slot = r as u32;
-            }
-        } else {
-            let mut pos = 0usize;
-            for r in 0..n_rows {
-                let needed = n_draw - pos;
-                if needed == 0 {
-                    break;
-                }
-                let remaining = n_rows - r;
-                if tree_rng.next_usize_below(remaining) < needed {
-                    ws.bag_counts[pos] = r as u32;
-                    pos += 1;
-                }
-            }
-        }
-        // 2. Partition S_b in one forward Knuth Algorithm S pass into disjoint I_1 and I_2.
-        let mut pos1 = 0usize;
-        let mut pos2 = 0usize;
-        let active = ws.indices.active_mut();
-        for k in 0..n_draw {
-            let row = ws.bag_counts[k];
-            if ctx.spec.oob_score {
-                let r = row as usize;
-                ws.in_bag_tmp[r >> 6] |= 1u64 << (r & 63);
-            }
-            let need1 = n_struct - pos1;
-            let rem = n_draw - k;
-            if need1 > 0 && tree_rng.next_usize_below(rem) < need1 {
-                active[pos1] = row;
-                pos1 += 1;
-            } else {
-                ws.est_indices[pos2] = row;
-                pos2 += 1;
-            }
-        }
-    } else {
-        // Honest bootstrap: Disjoint-Pool Multinomial (#6 §1.1).
-        let p_1 = ctx.p_1;
-        let p_2 = ctx.p_2;
-        let mut pos1 = 0usize;
-        let mut pos2 = 0usize;
-        for r in 0..n_rows {
-            let need1 = p_1 - pos1;
-            let rem = n_rows - r;
-            if need1 > 0 && tree_rng.next_usize_below(rem) < need1 {
-                ws.pool_p1[pos1] = r as u32;
-                pos1 += 1;
-            } else {
-                ws.pool_p2[pos2] = r as u32;
-                pos2 += 1;
-            }
-        }
-        ws.bag_counts[..n_rows].fill(0);
-        for _ in 0..n_struct {
-            let r = ws.pool_p1[tree_rng.next_usize_below(p_1)] as usize;
-            ws.bag_counts[r] += 1;
-        }
-        for _ in 0..n_est {
-            let r = ws.pool_p2[tree_rng.next_usize_below(p_2)] as usize;
-            ws.bag_counts[r] += 1;
-        }
-        let mut out1 = 0usize;
-        let active = ws.indices.active_mut();
-        for &row in &ws.pool_p1[..p_1] {
-            let cnt = ws.bag_counts[row as usize];
-            if cnt > 0 {
-                if ctx.spec.oob_score {
-                    let r = row as usize;
-                    ws.in_bag_tmp[r >> 6] |= 1u64 << (r & 63);
-                }
-                for _ in 0..cnt {
-                    active[out1] = row;
-                    out1 += 1;
-                }
-            }
-        }
-        let mut out2 = 0usize;
-        for &row in &ws.pool_p2[..p_2] {
-            let cnt = ws.bag_counts[row as usize];
-            if cnt > 0 {
-                if ctx.spec.oob_score {
-                    let r = row as usize;
-                    ws.in_bag_tmp[r >> 6] |= 1u64 << (r & 63);
-                }
-                for _ in 0..cnt {
-                    ws.est_indices[out2] = row;
-                    out2 += 1;
+            let mut out2 = 0usize;
+            for &row in &ws.pool_p2[..p_2] {
+                let cnt = ws.bag_counts[row as usize];
+                if cnt > 0 {
+                    if ctx.spec.oob_score {
+                        let r = row as usize;
+                        ws.in_bag_tmp[r >> 6] |= 1u64 << (r & 63);
+                    }
+                    for _ in 0..cnt {
+                        ws.est_indices[out2] = row;
+                        out2 += 1;
+                    }
                 }
             }
         }
     }
+    ws.actual_est_len = actual_est_len;
 
-    let root_range = NodeRange::new(0, n_struct);
+    let root_range = NodeRange::new(0, actual_struct_len);
 
     // 2. Reset transient per-tree build buffers (zero heap allocations).
     ws.build_nodes.clear();
     ws.build_quant_cat_bitsets.clear();
     ws.dfs_stack.clear();
     ws.compiled_buf.clear();
-    let slot_cap = compute_subtraction_slot_cap(ctx.spec.max_depth, n_struct);
+    let slot_cap = compute_subtraction_slot_cap(ctx.spec.max_depth, ctx.n_struct);
     ws.reset_free_slots(slot_cap);
 
     // 3. Compute exact root statistics on structure sample (`W_root`, `S_root` or `cw_root[0..K]`).
@@ -2233,7 +2311,7 @@ fn build_tree_into_worker_buf(
         is_leaf: true,
         sum_grad: root_sum_grad,
         sum_hess: root_sum_hess,
-        sample_count: n_struct as u32,
+        sample_count: actual_struct_len as u32,
         range_start: root_range.start,
         range_len: root_range.len,
         ..BuildNode::default()
@@ -2680,7 +2758,7 @@ fn phase2_honest_prune(
     ctx: &ForestSharedContextRef<'_>,
     ws: &mut ForestWorkerWorkspace,
 ) -> Result<bool> {
-    let n_est = ctx.n_est;
+    let n_est = ws.actual_est_len;
     let num_classes = ctx.num_classes();
     let is_mc = num_classes >= 3;
     let nb_nodes = ws.build_nodes.len();
@@ -4725,10 +4803,11 @@ fn compile_build_nodes_to_bfs(
 
     // Route honest estimation draws to surviving BFS leaves for leaf membership & leaf SSE.
     if is_honest && (is_reg || ctx.spec.leaf_membership) {
+        let n_est = ws.actual_est_len;
         if honest_zero_weight_root {
-            ws.est_leaf_ids[..ctx.n_est].fill(0);
+            ws.est_leaf_ids[..n_est].fill(0);
         } else {
-            for j in 0..ctx.n_est {
+            for j in 0..n_est {
                 let rid = ws.est_indices[j] as usize;
                 let u = route_row_down_build_nodes(
                     ctx.dataset,

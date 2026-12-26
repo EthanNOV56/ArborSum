@@ -14,8 +14,9 @@
 use std::sync::Mutex;
 
 use arborsum_core::{
-    ArborError, CacheLineAligned, CsrView, FlatTree, FloatElement, Result, RowBlockView,
-    ThreadPool, TreeEnsemble, canonicalize_f64, validate_row_block_no_inf, validate_slice_no_inf,
+    ArborError, CacheLineAligned, CsrView, FlatTree, FloatElement, PerThreadScratch, Result,
+    RowBlockView, ThreadPool, TreeEnsemble, canonicalize_f64, check_slice_shape,
+    validate_row_block_no_inf, validate_slice_no_inf,
 };
 
 use crate::impurity::bitset_contains;
@@ -25,6 +26,15 @@ const MAX_KERNEL_WORKERS: usize = 64;
 
 /// Minimum `(query_rows * trees)` work before parallelizing batch kernel weight evaluation.
 pub(crate) const PARALLEL_KERNEL_MIN_WORK: usize = 1_024;
+
+/// Stack scratch capacity (`16 KiB` per worker) for zero-allocation weighted quantile evaluation.
+const STACK_QUANTILE_ROW_CAP: usize = 1_024;
+
+/// Minimum total CSR non-zeros before parallelizing weighted quantile evaluation over `ThreadPool`.
+const PARALLEL_QUANTILE_MIN_NNZ: usize = 4_096;
+
+/// Stack-allocated per-worker mutable chunk slot for parallel weighted quantile evaluation.
+type QuantileChunkSlot<'a> = CacheLineAligned<Mutex<Option<(usize, usize, &'a mut [f64])>>>;
 
 /// Compact two-level CSR storage of normalized per-leaf training-row weights across a forest.
 ///
@@ -392,6 +402,105 @@ pub struct SparseKernelWeights {
 }
 
 impl SparseKernelWeights {
+    /// Constructs a validated [`SparseKernelWeights`] directly from raw CSR buffers.
+    ///
+    /// Validates `indptr.len() == n_query_rows + 1`, monotone `indptr` ending at `indices.len()`,
+    /// `indices.len() == values.len()`, strictly ascending in-bounds column indices per row, and
+    /// finite non-negative weights.
+    ///
+    /// # Errors
+    /// Returns [`ArborError`] if any CSR structural or numerical invariant is violated.
+    pub fn try_new(
+        n_query_rows: usize,
+        n_train_rows: usize,
+        indptr: Vec<usize>,
+        indices: Vec<u32>,
+        values: Vec<f64>,
+    ) -> Result<Self> {
+        const CTX: &str = "SparseKernelWeights::try_new";
+        if indptr.len() != n_query_rows.saturating_add(1) {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: n_query_rows.saturating_add(1),
+                actual: indptr.len(),
+            });
+        }
+        if indices.len() != values.len() {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: indices.len(),
+                actual: values.len(),
+            });
+        }
+        if indptr[0] != 0 || indptr[n_query_rows] != indices.len() {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "indptr endpoints must be 0 and {} (got {} and {})",
+                    indices.len(),
+                    indptr[0],
+                    indptr[n_query_rows]
+                ),
+            });
+        }
+        for q in 0..n_query_rows {
+            let start = indptr[q];
+            let end = indptr[q + 1];
+            if end < start || end > indices.len() {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "non-monotone or out-of-bounds indptr at row {q}: {start}..{end}"
+                    ),
+                });
+            }
+            let mut prev_col: Option<u32> = None;
+            for pos in start..end {
+                let col = indices[pos];
+                if (col as usize) >= n_train_rows {
+                    return Err(ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!(
+                            "column index {col} at row {q} out of bounds for n_train_rows={n_train_rows}"
+                        ),
+                    });
+                }
+                if let Some(prev) = prev_col
+                    && col <= prev
+                {
+                    return Err(ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!(
+                            "column indices in row {q} must be strictly ascending ({prev} followed by {col})"
+                        ),
+                    });
+                }
+                prev_col = Some(col);
+                let w = values[pos];
+                if !w.is_finite() {
+                    return Err(ArborError::InvalidFloat {
+                        context: CTX,
+                        index: pos,
+                        value: w,
+                    });
+                }
+                if w < 0.0 {
+                    return Err(ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!("negative kernel weight {w} at row {q}, pos {pos}"),
+                    });
+                }
+            }
+        }
+        Ok(Self {
+            n_query_rows,
+            n_train_rows,
+            indptr,
+            indices,
+            values,
+        })
+    }
+
     /// Number of query rows.
     #[inline]
     pub fn n_query_rows(&self) -> usize {
@@ -469,6 +578,596 @@ impl SparseKernelWeights {
             &self.values,
         )
     }
+
+    /// Returns the maximum non-zero count across all query rows.
+    #[inline]
+    pub fn max_row_nnz(&self) -> usize {
+        let mut max_nnz = 0usize;
+        for q in 0..self.n_query_rows {
+            let len = self.indptr[q + 1] - self.indptr[q];
+            if len > max_nnz {
+                max_nnz = len;
+            }
+        }
+        max_nnz
+    }
+
+    /// Evaluates weighted order-statistic quantiles sequentially into row-major `out` of shape
+    /// `[n_query_rows, alphas.len()]` with zero heap allocations whenever `max_row_nnz <= 1024`.
+    ///
+    /// For each query row $q$ with positive-weight entries $\{(i_j, w_j)\}$ and finite training
+    /// targets $y$, collapses duplicate $y$ values into strictly ascending values
+    /// $v_0 < \dots < v_{u-1}$ with aggregated weights $W_k > 0$ and total weight
+    /// $W_{\text{tot}} = \sum_k W_k$ (via Neumaier compensated summation), returning
+    /// $Q_q(\alpha) = \min \{ v_k : \sum_{r=0}^k W_r \ge \alpha \cdot W_{\text{tot}} \}$ for
+    /// every $\alpha \in \text{alphas}$ (sorted or arbitrary order).
+    ///
+    /// # Errors
+    /// Fails closed on shape mismatch, empty or out-of-`(0, 1)` `alphas`, non-finite `y`,
+    /// negative/non-finite weights, or any query row with zero positive total weight.
+    pub fn weighted_quantiles_seq_into(
+        &self,
+        y: &[f64],
+        alphas: &[f64],
+        out: &mut [f64],
+    ) -> Result<()> {
+        const CTX: &str = "SparseKernelWeights::weighted_quantiles_seq_into";
+        let alphas_sorted = validate_weighted_quantile_inputs(self, y, alphas, out.len(), CTX)?;
+        if self.n_query_rows == 0 {
+            return Ok(());
+        }
+        let max_nnz = self.max_row_nnz();
+        if max_nnz <= STACK_QUANTILE_ROW_CAP {
+            let mut stack_buf = [(0.0_f64, 0.0_f64); STACK_QUANTILE_ROW_CAP];
+            eval_weighted_quantiles_chunk(
+                self,
+                0,
+                self.n_query_rows,
+                y,
+                alphas,
+                alphas_sorted,
+                out,
+                &mut stack_buf[..max_nnz.max(1)],
+                CTX,
+            )
+        } else {
+            let mut heap_buf = vec![(0.0_f64, 0.0_f64); max_nnz];
+            eval_weighted_quantiles_chunk(
+                self,
+                0,
+                self.n_query_rows,
+                y,
+                alphas,
+                alphas_sorted,
+                out,
+                &mut heap_buf,
+                CTX,
+            )
+        }
+    }
+
+    /// Evaluates weighted order-statistic quantiles in parallel over `pool` into row-major `out`
+    /// of shape `[n_query_rows, alphas.len()]`, guaranteed `0`-ULP bit-identical to
+    /// [`Self::weighted_quantiles_seq_into`].
+    ///
+    /// Executes with zero heap allocations whenever `max_row_nnz <= 1024`. For guaranteed zero
+    /// heap allocations on arbitrarily wide CSR rows (`max_row_nnz > 1024`), use
+    /// [`Self::weighted_quantiles_into_with_workspace`].
+    ///
+    /// # Errors
+    /// Fails closed on shape mismatch, empty or out-of-`(0, 1)` `alphas`, non-finite `y`,
+    /// negative/non-finite weights, or any query row with zero positive total weight.
+    pub fn weighted_quantiles_into(
+        &self,
+        y: &[f64],
+        alphas: &[f64],
+        out: &mut [f64],
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        const CTX: &str = "SparseKernelWeights::weighted_quantiles_into";
+        let alphas_sorted = validate_weighted_quantile_inputs(self, y, alphas, out.len(), CTX)?;
+        if self.n_query_rows == 0 {
+            return Ok(());
+        }
+        let n_q = self.n_query_rows;
+        let q_cols = alphas.len();
+        let n_parts = if pool.num_threads() > 1
+            && self.nnz().saturating_mul(q_cols.max(1)) >= PARALLEL_QUANTILE_MIN_NNZ
+        {
+            pool.num_threads().min(n_q).min(MAX_KERNEL_WORKERS)
+        } else {
+            1
+        };
+
+        if n_parts <= 1 {
+            return self.weighted_quantiles_seq_into(y, alphas, out);
+        }
+
+        let max_nnz = self.max_row_nnz();
+        let chunk_slots: [QuantileChunkSlot<'_>; MAX_KERNEL_WORKERS] =
+            [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_KERNEL_WORKERS];
+        let err_slots: [CacheLineAligned<Mutex<Option<ArborError>>>; MAX_KERNEL_WORKERS] =
+            [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_KERNEL_WORKERS];
+
+        let base = n_q / n_parts;
+        let rem = n_q % n_parts;
+        let mut rest_out = out;
+        let mut r0 = 0usize;
+        for (tid, slot) in chunk_slots.iter().enumerate().take(n_parts) {
+            let len = base + usize::from(tid < rem);
+            let (my_out, tail) = rest_out.split_at_mut(len * q_cols);
+            rest_out = tail;
+            *slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((r0, len, my_out));
+            r0 += len;
+        }
+
+        pool.broadcast_up_to(n_parts, |tid, _| {
+            let taken = chunk_slots[tid]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some((start_q, chunk_q, my_out)) = taken {
+                let res = if max_nnz <= STACK_QUANTILE_ROW_CAP {
+                    let mut stack_buf = [(0.0_f64, 0.0_f64); STACK_QUANTILE_ROW_CAP];
+                    eval_weighted_quantiles_chunk(
+                        self,
+                        start_q,
+                        chunk_q,
+                        y,
+                        alphas,
+                        alphas_sorted,
+                        my_out,
+                        &mut stack_buf[..max_nnz.max(1)],
+                        CTX,
+                    )
+                } else {
+                    let mut heap_buf = vec![(0.0_f64, 0.0_f64); max_nnz];
+                    eval_weighted_quantiles_chunk(
+                        self,
+                        start_q,
+                        chunk_q,
+                        y,
+                        alphas,
+                        alphas_sorted,
+                        my_out,
+                        &mut heap_buf,
+                        CTX,
+                    )
+                };
+                if let Err(e) = res {
+                    *err_slots[tid]
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(e);
+                }
+            }
+        });
+
+        for slot in err_slots.iter().take(n_parts) {
+            if let Some(err) = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluates weighted order-statistic quantiles sequentially using a pre-allocated
+    /// [`WeightedQuantileWorkspace`], guaranteeing strictly zero heap allocations for any row width.
+    ///
+    /// # Errors
+    /// Fails closed on validation errors or if `workspace.max_row_nnz() < self.max_row_nnz()`.
+    pub fn weighted_quantiles_seq_into_with_workspace(
+        &self,
+        y: &[f64],
+        alphas: &[f64],
+        out: &mut [f64],
+        workspace: &mut WeightedQuantileWorkspace,
+    ) -> Result<()> {
+        const CTX: &str = "SparseKernelWeights::weighted_quantiles_seq_into_with_workspace";
+        let alphas_sorted = validate_weighted_quantile_inputs(self, y, alphas, out.len(), CTX)?;
+        if self.n_query_rows == 0 {
+            return Ok(());
+        }
+        let max_nnz = self.max_row_nnz();
+        if max_nnz > workspace.max_row_nnz {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "row nnz {max_nnz} exceeds pre-allocated WeightedQuantileWorkspace capacity {}",
+                    workspace.max_row_nnz
+                ),
+            });
+        }
+        let buf = workspace
+            .workers
+            .iter_mut()
+            .next()
+            .ok_or_else(|| ArborError::InvalidData {
+                context: CTX,
+                reason: "WeightedQuantileWorkspace has zero worker slots".to_string(),
+            })?;
+        eval_weighted_quantiles_chunk(
+            self,
+            0,
+            self.n_query_rows,
+            y,
+            alphas,
+            alphas_sorted,
+            out,
+            &mut buf[..max_nnz.max(1)],
+            CTX,
+        )
+    }
+
+    /// Evaluates weighted order-statistic quantiles in parallel over `pool` using a pre-allocated
+    /// [`WeightedQuantileWorkspace`], guaranteeing strictly zero heap allocations for any row width.
+    ///
+    /// # Errors
+    /// Fails closed on validation errors or if workspace capacity/thread count is insufficient.
+    pub fn weighted_quantiles_into_with_workspace(
+        &self,
+        y: &[f64],
+        alphas: &[f64],
+        out: &mut [f64],
+        workspace: &mut WeightedQuantileWorkspace,
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        const CTX: &str = "SparseKernelWeights::weighted_quantiles_into_with_workspace";
+        let alphas_sorted = validate_weighted_quantile_inputs(self, y, alphas, out.len(), CTX)?;
+        if self.n_query_rows == 0 {
+            return Ok(());
+        }
+        let max_nnz = self.max_row_nnz();
+        if max_nnz > workspace.max_row_nnz {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "row nnz {max_nnz} exceeds pre-allocated WeightedQuantileWorkspace capacity {}",
+                    workspace.max_row_nnz
+                ),
+            });
+        }
+        let n_q = self.n_query_rows;
+        let q_cols = alphas.len();
+        let n_parts = if pool.num_threads() > 1
+            && self.nnz().saturating_mul(q_cols.max(1)) >= PARALLEL_QUANTILE_MIN_NNZ
+        {
+            pool.num_threads()
+                .min(workspace.workers.num_threads())
+                .min(n_q)
+                .min(MAX_KERNEL_WORKERS)
+        } else {
+            1
+        };
+        if n_parts <= 1 {
+            return self.weighted_quantiles_seq_into_with_workspace(y, alphas, out, workspace);
+        }
+
+        let chunk_slots: [QuantileChunkSlot<'_>; MAX_KERNEL_WORKERS] =
+            [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_KERNEL_WORKERS];
+        let err_slots: [CacheLineAligned<Mutex<Option<ArborError>>>; MAX_KERNEL_WORKERS] =
+            [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_KERNEL_WORKERS];
+
+        let base = n_q / n_parts;
+        let rem = n_q % n_parts;
+        let mut rest_out = out;
+        let mut r0 = 0usize;
+        for (tid, slot) in chunk_slots.iter().enumerate().take(n_parts) {
+            let len = base + usize::from(tid < rem);
+            let (my_out, tail) = rest_out.split_at_mut(len * q_cols);
+            rest_out = tail;
+            *slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((r0, len, my_out));
+            r0 += len;
+        }
+
+        workspace
+            .workers
+            .for_each_dynamic(pool, n_parts, 1, |_tid, buf, part_range| {
+                for pid in part_range {
+                    let taken = chunk_slots[pid]
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    if let Some((start_q, chunk_q, my_out)) = taken
+                        && let Err(e) = eval_weighted_quantiles_chunk(
+                            self,
+                            start_q,
+                            chunk_q,
+                            y,
+                            alphas,
+                            alphas_sorted,
+                            my_out,
+                            &mut buf[..max_nnz.max(1)],
+                            CTX,
+                        )
+                    {
+                        *err_slots[pid]
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(e);
+                    }
+                }
+            })?;
+
+        for slot in err_slots.iter().take(n_parts) {
+            if let Some(err) = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    /// Allocating sequential convenience wrapper returning row-major `[n_query_rows, alphas.len()]`.
+    ///
+    /// # Errors
+    /// Propagates any validation or numerical error from [`Self::weighted_quantiles_seq_into`].
+    pub fn weighted_quantiles(&self, y: &[f64], alphas: &[f64]) -> Result<Vec<f64>> {
+        let len =
+            self.n_query_rows
+                .checked_mul(alphas.len())
+                .ok_or_else(|| ArborError::InvalidData {
+                    context: "SparseKernelWeights::weighted_quantiles",
+                    reason: "output buffer length overflowed usize".to_string(),
+                })?;
+        let mut out = vec![0.0_f64; len];
+        self.weighted_quantiles_seq_into(y, alphas, &mut out)?;
+        Ok(out)
+    }
+
+    /// Allocating parallel convenience wrapper returning row-major `[n_query_rows, alphas.len()]`.
+    ///
+    /// # Errors
+    /// Propagates any validation or numerical error from [`Self::weighted_quantiles_into`].
+    pub fn weighted_quantiles_with_pool(
+        &self,
+        y: &[f64],
+        alphas: &[f64],
+        pool: &ThreadPool,
+    ) -> Result<Vec<f64>> {
+        let len =
+            self.n_query_rows
+                .checked_mul(alphas.len())
+                .ok_or_else(|| ArborError::InvalidData {
+                    context: "SparseKernelWeights::weighted_quantiles_with_pool",
+                    reason: "output buffer length overflowed usize".to_string(),
+                })?;
+        let mut out = vec![0.0_f64; len];
+        self.weighted_quantiles_into(y, alphas, &mut out, pool)?;
+        Ok(out)
+    }
+}
+
+/// Reusable pre-allocated per-worker scratch workspace for guaranteed zero-allocation
+/// [`SparseKernelWeights::weighted_quantiles_seq_into_with_workspace`] and
+/// [`SparseKernelWeights::weighted_quantiles_into_with_workspace`] on arbitrarily wide CSR rows.
+pub struct WeightedQuantileWorkspace {
+    max_row_nnz: usize,
+    workers: PerThreadScratch<Vec<(f64, f64)>>,
+}
+
+impl core::fmt::Debug for WeightedQuantileWorkspace {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WeightedQuantileWorkspace")
+            .field("max_row_nnz", &self.max_row_nnz)
+            .field("num_threads", &self.workers.num_threads())
+            .finish()
+    }
+}
+
+impl WeightedQuantileWorkspace {
+    /// Pre-allocates per-worker `(value, weight)` sort buffers for up to `max_row_nnz` entries
+    /// per CSR row across `max_threads` worker threads.
+    ///
+    /// # Errors
+    /// Returns [`ArborError::InvalidConfig`] if `max_threads == 0`.
+    pub fn try_new(max_row_nnz: usize, max_threads: usize) -> Result<Self> {
+        if max_threads == 0 {
+            return Err(ArborError::InvalidConfig {
+                field: "max_threads",
+                reason: "must be >= 1, got 0".to_string(),
+            });
+        }
+        let cap = max_row_nnz.max(1);
+        let workers =
+            PerThreadScratch::try_new_with(max_threads, |_| vec![(0.0_f64, 0.0_f64); cap])?;
+        Ok(Self {
+            max_row_nnz: cap,
+            workers,
+        })
+    }
+
+    /// Pre-allocated maximum CSR row non-zero capacity supported without reallocation.
+    #[inline]
+    pub fn max_row_nnz(&self) -> usize {
+        self.max_row_nnz
+    }
+}
+
+fn validate_weighted_quantile_inputs(
+    kw: &SparseKernelWeights,
+    y: &[f64],
+    alphas: &[f64],
+    out_len: usize,
+    context: &'static str,
+) -> Result<bool> {
+    if y.len() != kw.n_train_rows {
+        return Err(ArborError::ShapeMismatch {
+            context,
+            expected: kw.n_train_rows,
+            actual: y.len(),
+        });
+    }
+    for (idx, &yi) in y.iter().enumerate() {
+        if !yi.is_finite() {
+            return Err(ArborError::InvalidFloat {
+                context,
+                index: idx,
+                value: yi,
+            });
+        }
+    }
+    if alphas.is_empty() {
+        return Err(ArborError::InvalidConfig {
+            field: "alphas",
+            reason: "must be non-empty".to_string(),
+        });
+    }
+    let mut is_sorted = true;
+    let mut prev_a = 0.0_f64;
+    for (idx, &a) in alphas.iter().enumerate() {
+        if !a.is_finite() || a <= 0.0 || a >= 1.0 {
+            return Err(ArborError::InvalidConfig {
+                field: "alphas",
+                reason: format!("alphas[{idx}] must be finite and strictly in (0, 1), got {a}"),
+            });
+        }
+        if idx > 0 && a < prev_a {
+            is_sorted = false;
+        }
+        prev_a = a;
+    }
+    check_slice_shape(context, out_len, kw.n_query_rows, alphas.len())?;
+    Ok(is_sorted)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_weighted_quantiles_chunk(
+    kw: &SparseKernelWeights,
+    start_q: usize,
+    chunk_q: usize,
+    y: &[f64],
+    alphas: &[f64],
+    alphas_sorted: bool,
+    out: &mut [f64],
+    pairs: &mut [(f64, f64)],
+    context: &'static str,
+) -> Result<()> {
+    let q_cols = alphas.len();
+    for local_q in 0..chunk_q {
+        let q = start_q + local_q;
+        let row_start = kw.indptr[q];
+        let row_end = kw.indptr[q + 1];
+        let row_cols = &kw.indices[row_start..row_end];
+        let row_vals = &kw.values[row_start..row_end];
+
+        let mut m = 0usize;
+        let mut max_w = 0.0_f64;
+        for (pos, (&col, &w)) in row_cols.iter().zip(row_vals.iter()).enumerate() {
+            if !w.is_finite() {
+                return Err(ArborError::InvalidFloat {
+                    context,
+                    index: row_start + pos,
+                    value: w,
+                });
+            }
+            if w < 0.0 {
+                return Err(ArborError::InvalidData {
+                    context,
+                    reason: format!("negative weight {w} in row {q}"),
+                });
+            }
+            if w > 0.0 {
+                let yi = canonicalize_f64(y[col as usize]);
+                pairs[m] = (yi, w);
+                m += 1;
+                if w > max_w {
+                    max_w = w;
+                }
+            }
+        }
+        if m == 0 || max_w <= 0.0 {
+            return Err(ArborError::InvalidData {
+                context,
+                reason: format!("query row {q} has zero positive total weight"),
+            });
+        }
+
+        // Rescale extreme exponents outside [1e-150, 1e150] so summation cannot overflow or
+        // underflow to subnormal zero; standard scales including 1e-50..1e13 stay exact.
+        if max_w > 1.0e150 || max_w < 1.0e-150 {
+            let inv_max = 1.0 / max_w;
+            for p in &mut pairs[..m] {
+                p.1 *= inv_max;
+            }
+        }
+
+        pairs[..m].sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+
+        // Collapse duplicate y values and compute Neumaier compensated cumulative weights in place.
+        let mut u = 0usize;
+        let mut cum_sum = 0.0_f64;
+        let mut cum_comp = 0.0_f64;
+        let mut prev_c = 0.0_f64;
+        let mut i = 0usize;
+        while i < m {
+            let val = pairs[i].0;
+            let mut run_sum = pairs[i].1;
+            let mut run_comp = 0.0_f64;
+            let mut j = i + 1;
+            while j < m && pairs[j].0 == val {
+                let wj = pairs[j].1;
+                let t = run_sum + wj;
+                if run_sum.abs() >= wj.abs() {
+                    run_comp += (run_sum - t) + wj;
+                } else {
+                    run_comp += (wj - t) + run_sum;
+                }
+                run_sum = t;
+                j += 1;
+            }
+            let w_unique = run_sum + run_comp;
+            let t = cum_sum + w_unique;
+            if cum_sum.abs() >= w_unique.abs() {
+                cum_comp += (cum_sum - t) + w_unique;
+            } else {
+                cum_comp += (w_unique - t) + cum_sum;
+            }
+            cum_sum = t;
+            let c_k = (cum_sum + cum_comp).max(prev_c);
+            prev_c = c_k;
+            pairs[u] = (val, c_k);
+            u += 1;
+            i = j;
+        }
+
+        let w_tot = pairs[u - 1].1;
+        if !w_tot.is_finite() || w_tot <= 0.0 {
+            return Err(ArborError::InvalidData {
+                context,
+                reason: format!("query row {q} produced invalid total weight {w_tot}"),
+            });
+        }
+
+        let row_out = &mut out[local_q * q_cols..(local_q + 1) * q_cols];
+        if alphas_sorted {
+            let mut k = 0usize;
+            for (ai, &alpha) in alphas.iter().enumerate() {
+                let target = alpha * w_tot;
+                while k + 1 < u && pairs[k].1 < target {
+                    k += 1;
+                }
+                row_out[ai] = pairs[k].0;
+            }
+        } else {
+            let unique_slice = &pairs[..u];
+            for (ai, &alpha) in alphas.iter().enumerate() {
+                let target = alpha * w_tot;
+                let idx = unique_slice.partition_point(|&(_, c)| c < target);
+                row_out[ai] = unique_slice[idx.min(u - 1)].0;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Returns [`ArborError::InvalidConfig`] when `leaf_membership` was not enabled during fit.

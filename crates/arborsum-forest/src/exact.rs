@@ -14,6 +14,7 @@
 
 use core::cmp::Ordering;
 use core::fmt;
+use core::marker::PhantomData;
 use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::Mutex;
 
@@ -30,9 +31,11 @@ use crate::builder::{
     ForestFitOutput, ForestTaskInit, ForestTrainSpec, argmax_class, compute_oob_regression_r2,
     resolve_honest_sizes, validate_feature_kinds, validate_workspace_params,
 };
-use crate::config::{ClassificationCriterion, HonestConfig, MAX_FOREST_DEPTH, MaxFeatures};
+use crate::config::{
+    ClassificationCriterion, HonestConfig, MAX_FOREST_DEPTH, MaxFeatures, SamplingStrategy,
+};
 use crate::impurity::{
-    ForestTask, MAX_EXACT_INT_XLNX_LEN, MAX_RAW_CAT_BITSET_ID, MIN_SPLIT_GAIN_EPS,
+    CutSelection, ForestTask, MAX_EXACT_INT_XLNX_LEN, MAX_RAW_CAT_BITSET_ID, MIN_SPLIT_GAIN_EPS,
     binary_entropy_chi2_filter_scale, binary_node_impurity, bitset_contains, build_unit_xlnx_table,
     entropy_int_table_err_bound, entropy_scaled_err_bound, eval_multiclass_gain, eval_scalar_gain,
     multiclass_node_impurity, neg_x_ln_x_unit, pow2_norm_scale, prepare_classification_targets,
@@ -41,6 +44,10 @@ use crate::impurity::{
 use crate::membership::{
     ForestLeafMembership, PARALLEL_KERNEL_MIN_WORK, SparseKernelWeights, TreeLeafMembership,
     eval_kernel_weights_block, eval_kernel_weights_row_into,
+};
+use crate::sampling::{
+    PreparedSamplingContext, SamplingScratch, TreeGroupProvenance, TreeSamplePlan,
+    validate_paired_group_size,
 };
 
 /// Maximum memory budget (`128 MiB`) for upfront shared column presort indices.
@@ -1142,6 +1149,7 @@ struct ExactFeatureScratch {
     cat_mc_cw: Vec<f64>,
     active_cats: Vec<u32>,
     cat_order: Vec<(f64, u32)>,
+    et_subset_mask: Vec<u64>,
     cand_cat_bs: Vec<u64>,
     best_cat_bs: Vec<u64>,
     fb_cat_bs: Vec<u64>,
@@ -1244,6 +1252,7 @@ impl ExactFeatureScratch {
             },
             active_cats: Vec::with_capacity(max_cat_cardinality),
             cat_order: Vec::with_capacity(max_cat_cardinality),
+            et_subset_mask: vec![0u64; cat_words],
             cand_cat_bs: vec![0u64; cat_words],
             best_cat_bs: vec![0u64; cat_words],
             fb_cat_bs: vec![0u64; cat_words],
@@ -1461,6 +1470,7 @@ struct ExactSharedContext {
     n_est: usize,
     p_1: usize,
     p_2: usize,
+    sampling: PreparedSamplingContext,
     y_bar_0: f64,
     targets_f64: Vec<f64>,
     /// Native `f64` centered gradient `w_i * (y_i - y_bar_0)` (regression) or `w_i * y_i` (binary).
@@ -1492,6 +1502,8 @@ struct ExactWorkerWorkspace {
     active_rows: Vec<u32>,
     scratch_rows: Vec<u32>,
     bag_counts: Vec<u32>,
+    sampling_scratch: Option<SamplingScratch>,
+    actual_est_len: usize,
     row_mult: Vec<u32>,
     feat_perm: Vec<u32>,
     dfs_stack: Vec<ExactDfsFrame>,
@@ -1546,10 +1558,18 @@ impl ExactWorkerWorkspace {
             0
         };
 
+        let sampling_scratch = if ctx.sampling.is_default_uniform_unpaired() {
+            None
+        } else {
+            Some(SamplingScratch::new(&ctx.sampling))
+        };
+
         Self {
             active_rows: vec![0u32; ctx.n_struct.max(1)],
             scratch_rows: vec![0u32; ctx.n_struct.max(1)],
             bag_counts: vec![0u32; n_rows],
+            sampling_scratch,
+            actual_est_len: ctx.n_est,
             row_mult: vec![0u32; n_rows],
             feat_perm: ctx.dataset.non_trivial_features.clone(),
             dfs_stack: Vec::with_capacity((ctx.spec.max_depth as usize) + 2),
@@ -5099,11 +5119,1248 @@ fn evaluate_exact_numerical_f64(
     true
 }
 
+/// Derives a deterministic, thread-count-independent PRNG stream for an exact ExtraTrees
+/// candidate evaluation at `(tree_idx, node_id, feature)`.
+#[inline]
+fn extra_trees_feature_rng(
+    master_rng: &Xoshiro256PlusPlus,
+    tree_idx: usize,
+    node_id: usize,
+    feature: u32,
+) -> Xoshiro256PlusPlus {
+    let stream = (tree_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (node_id as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ u64::from(feature).wrapping_mul(0x94D0_49BB_1331_11EB)
+        ^ 0xE7A1_53E2_91C4_7D05;
+    master_rng.fork_stream(stream)
+}
+
+/// Draws an overflow-safe continuous uniform random cutpoint $t \in [v_{\min}, v_{\max})$
+/// guaranteeing $v_{\min} \le t < v_{\max}$ so both left (`x <= t`) and right (`x > t`)
+/// partitions are strictly non-empty for any finite $v_{\min} < v_{\max}$.
+#[inline]
+fn draw_uniform_continuous_cutpoint(v_min: f64, v_max: f64, rng: &mut Xoshiro256PlusPlus) -> f64 {
+    debug_assert!(v_min.is_finite() && v_max.is_finite() && v_min < v_max);
+    let u = rng.next_f64();
+    let span = v_max - v_min;
+    let raw_t = if span.is_finite() {
+        v_min + u * span
+    } else {
+        // Opposite-sign extreme magnitudes where `v_max - v_min` overflows `f64::MAX`:
+        // convex combination of opposite-sign terms is guaranteed finite.
+        (1.0 - u) * v_min + u * v_max
+    };
+    let clamped = if !raw_t.is_finite() || raw_t >= v_max {
+        let down = v_max.next_down();
+        if down >= v_min && down < v_max {
+            down
+        } else {
+            v_min
+        }
+    } else if raw_t < v_min {
+        v_min
+    } else {
+        raw_t
+    };
+    canonicalize_f64(clamped)
+}
+
+/// Draws an unbiased uniform proper non-empty subset mask over `0..m` (`m >= 2`).
+fn draw_exact_et_proper_subset_mask(m: usize, rng: &mut Xoshiro256PlusPlus, out_mask: &mut [u64]) {
+    debug_assert!(m >= 2);
+    let words = m.div_ceil(64);
+    let tail_bits = m & 63;
+    let tail_mask = if tail_bits == 0 {
+        u64::MAX
+    } else {
+        (1u64 << tail_bits) - 1
+    };
+    loop {
+        let mut ones = 0usize;
+        for (w_idx, slot) in out_mask[..words].iter_mut().enumerate() {
+            let mut word = rng.next_u64();
+            if w_idx + 1 == words {
+                word &= tail_mask;
+            }
+            *slot = word;
+            ones += word.count_ones() as usize;
+        }
+        if ones > 0 && ones < m {
+            return;
+        }
+    }
+}
+
+/// Single-pass $O(m)$ min/max + overflow-safe continuous uniform random cutpoint search for
+/// `f32` numerical columns under `ExtraTrees` `SplitStrategy::Exact` (zero sorting, zero heap
+/// allocations, subtraction-free left/right accumulation).
+#[allow(clippy::too_many_arguments)]
+fn evaluate_exact_extra_random_numerical_f32(
+    ctx: &ExactSharedContext,
+    feat_u32: u32,
+    n_random_splits: u32,
+    structure_rows: &[u32],
+    packed_mult: bool,
+    parent_w: f64,
+    parent_entropy: f64,
+    inv_w_root: f64,
+    min_imp: f64,
+    allow_fb: bool,
+    rng: &mut Xoshiro256PlusPlus,
+    fs: &mut ExactFeatureScratch,
+) -> bool {
+    let col = ctx.dataset.col_slice_f32(feat_u32 as usize);
+    let num_classes = ctx.num_classes();
+    let is_mc = num_classes >= 3;
+    let min_leaf = ctx.spec.min_samples_leaf;
+
+    let mut min_key = u32::MAX;
+    let mut max_key = 0u32;
+    let mut fin_n = 0u32;
+    let mut miss_n = 0u32;
+    let mut fin_g = 0.0_f64;
+    let mut fin_w = 0.0_f64;
+    let mut miss_g = 0.0_f64;
+    let mut miss_w = 0.0_f64;
+
+    if is_mc {
+        fs.mc_pref_cw.fill(0.0);
+        fs.mc_miss_cw.fill(0.0);
+        if let Some(labels) = ctx.labels.as_deref() {
+            for &rid in structure_rows {
+                let r = rid as usize;
+                let key = col[r];
+                let w = ctx.weights_f64.as_deref().map_or(1.0_f64, |ws| ws[r]);
+                let cls = usize::from(labels[r]);
+                if key == F32_ORDER_KEY_NAN {
+                    miss_n += 1;
+                    miss_w += w;
+                    fs.mc_miss_cw[cls] += w;
+                } else {
+                    if key < min_key {
+                        min_key = key;
+                    }
+                    if key > max_key {
+                        max_key = key;
+                    }
+                    fin_n += 1;
+                    fin_w += w;
+                    fs.mc_pref_cw[cls] += w;
+                }
+            }
+        }
+    } else if packed_mult {
+        for &entry in structure_rows {
+            let r = (entry >> 8) as usize;
+            let mult = entry & 0xff;
+            let key = col[r];
+            let g = ctx.scalar_g[r];
+            let w = ctx.weights_f64.as_deref().map_or(1.0_f64, |ws| ws[r]);
+            let mult_f = f64::from(mult);
+            if key == F32_ORDER_KEY_NAN {
+                miss_n += mult;
+                miss_g += g * mult_f;
+                miss_w += w * mult_f;
+            } else {
+                if key < min_key {
+                    min_key = key;
+                }
+                if key > max_key {
+                    max_key = key;
+                }
+                fin_n += mult;
+                fin_g += g * mult_f;
+                fin_w += w * mult_f;
+            }
+        }
+    } else {
+        for &rid in structure_rows {
+            let r = rid as usize;
+            let key = col[r];
+            let g = ctx.scalar_g[r];
+            let w = ctx.weights_f64.as_deref().map_or(1.0_f64, |ws| ws[r]);
+            if key == F32_ORDER_KEY_NAN {
+                miss_n += 1;
+                miss_g += g;
+                miss_w += w;
+            } else {
+                if key < min_key {
+                    min_key = key;
+                }
+                if key > max_key {
+                    max_key = key;
+                }
+                fin_n += 1;
+                fin_g += g;
+                fin_w += w;
+            }
+        }
+    }
+
+    if fin_n == 0 {
+        return false;
+    }
+
+    if min_key == max_key {
+        if miss_n == 0 {
+            return false;
+        }
+        // Only `{all finite} vs {NaN}` is possible when `miss_n > 0`.
+        if fin_n >= min_leaf && miss_n >= min_leaf {
+            let gain = if !is_mc {
+                eval_scalar_gain(
+                    ctx.task,
+                    parent_entropy,
+                    fin_g,
+                    fin_w,
+                    miss_g,
+                    miss_w,
+                    parent_w,
+                    inv_w_root,
+                )
+            } else {
+                let ForestTask::MulticlassClassification { criterion, .. } = ctx.task else {
+                    return true;
+                };
+                eval_multiclass_gain(
+                    criterion,
+                    parent_entropy,
+                    &fs.mc_pref_cw,
+                    fin_w,
+                    &fs.mc_miss_cw,
+                    miss_w,
+                    parent_w,
+                    inv_w_root,
+                )
+            };
+            fs.try_accept_num(
+                ExactSplitCandidate {
+                    feature: feat_u32,
+                    gain,
+                    is_categorical: false,
+                    threshold: f64::INFINITY,
+                    default_left: false,
+                    cat_words: 0,
+                },
+                fin_w,
+                miss_w,
+                min_imp,
+                allow_fb,
+            );
+        }
+        return true;
+    }
+
+    let v_min = order_key_to_f64(min_key);
+    let v_max = order_key_to_f64(max_key);
+    if v_min.partial_cmp(&v_max) != Some(Ordering::Less) {
+        return false;
+    }
+
+    for _ in 0..n_random_splits {
+        let thresh = draw_uniform_continuous_cutpoint(v_min, v_max, rng);
+        let Some(max_left_key) = f64_threshold_to_f32_max_left_key(thresh) else {
+            continue;
+        };
+
+        if !is_mc {
+            let mut l_n = 0u32;
+            let mut r_n = 0u32;
+            let mut l_g = 0.0_f64;
+            let mut l_w = 0.0_f64;
+            let mut r_g = 0.0_f64;
+            let mut r_w = 0.0_f64;
+            if packed_mult {
+                for &entry in structure_rows {
+                    let r = (entry >> 8) as usize;
+                    let key = col[r];
+                    if key == F32_ORDER_KEY_NAN {
+                        continue;
+                    }
+                    let mult = entry & 0xff;
+                    let mult_f = f64::from(mult);
+                    let g = ctx.scalar_g[r] * mult_f;
+                    let w = ctx.weights_f64.as_deref().map_or(1.0_f64, |ws| ws[r]) * mult_f;
+                    if key <= max_left_key {
+                        l_n += mult;
+                        l_g += g;
+                        l_w += w;
+                    } else {
+                        r_n += mult;
+                        r_g += g;
+                        r_w += w;
+                    }
+                }
+            } else {
+                for &rid in structure_rows {
+                    let r = rid as usize;
+                    let key = col[r];
+                    if key == F32_ORDER_KEY_NAN {
+                        continue;
+                    }
+                    let g = ctx.scalar_g[r];
+                    let w = ctx.weights_f64.as_deref().map_or(1.0_f64, |ws| ws[r]);
+                    if key <= max_left_key {
+                        l_n += 1;
+                        l_g += g;
+                        l_w += w;
+                    } else {
+                        r_n += 1;
+                        r_g += g;
+                        r_w += w;
+                    }
+                }
+            }
+
+            if miss_n > 0 {
+                if l_n + miss_n >= min_leaf && r_n >= min_leaf {
+                    let wl = l_w + miss_w;
+                    let gain = eval_scalar_gain(
+                        ctx.task,
+                        parent_entropy,
+                        l_g + miss_g,
+                        wl,
+                        r_g,
+                        r_w,
+                        parent_w,
+                        inv_w_root,
+                    );
+                    fs.try_accept_num(
+                        ExactSplitCandidate {
+                            feature: feat_u32,
+                            gain,
+                            is_categorical: false,
+                            threshold: thresh,
+                            default_left: true,
+                            cat_words: 0,
+                        },
+                        wl,
+                        r_w,
+                        min_imp,
+                        allow_fb,
+                    );
+                }
+                if l_n >= min_leaf && r_n + miss_n >= min_leaf {
+                    let wr = r_w + miss_w;
+                    let gain = eval_scalar_gain(
+                        ctx.task,
+                        parent_entropy,
+                        l_g,
+                        l_w,
+                        r_g + miss_g,
+                        wr,
+                        parent_w,
+                        inv_w_root,
+                    );
+                    fs.try_accept_num(
+                        ExactSplitCandidate {
+                            feature: feat_u32,
+                            gain,
+                            is_categorical: false,
+                            threshold: thresh,
+                            default_left: false,
+                            cat_words: 0,
+                        },
+                        l_w,
+                        wr,
+                        min_imp,
+                        allow_fb,
+                    );
+                }
+            } else if l_n >= min_leaf && r_n >= min_leaf {
+                let gain = eval_scalar_gain(
+                    ctx.task,
+                    parent_entropy,
+                    l_g,
+                    l_w,
+                    r_g,
+                    r_w,
+                    parent_w,
+                    inv_w_root,
+                );
+                fs.try_accept_num(
+                    ExactSplitCandidate {
+                        feature: feat_u32,
+                        gain,
+                        is_categorical: false,
+                        threshold: thresh,
+                        default_left: l_n >= r_n,
+                        cat_words: 0,
+                    },
+                    l_w,
+                    r_w,
+                    min_imp,
+                    allow_fb,
+                );
+            }
+        } else {
+            let ForestTask::MulticlassClassification { criterion, .. } = ctx.task else {
+                return true;
+            };
+            fs.mc_pref_cw.fill(0.0);
+            fs.mc_right_cw.fill(0.0);
+            let mut l_n = 0u32;
+            let mut r_n = 0u32;
+            let mut l_w = 0.0_f64;
+            let mut r_w = 0.0_f64;
+            if let Some(labels) = ctx.labels.as_deref() {
+                for &rid in structure_rows {
+                    let r = rid as usize;
+                    let key = col[r];
+                    if key == F32_ORDER_KEY_NAN {
+                        continue;
+                    }
+                    let w = ctx.weights_f64.as_deref().map_or(1.0_f64, |ws| ws[r]);
+                    let cls = usize::from(labels[r]);
+                    if key <= max_left_key {
+                        l_n += 1;
+                        l_w += w;
+                        fs.mc_pref_cw[cls] += w;
+                    } else {
+                        r_n += 1;
+                        r_w += w;
+                        fs.mc_right_cw[cls] += w;
+                    }
+                }
+            }
+
+            if miss_n > 0 {
+                if l_n + miss_n >= min_leaf && r_n >= min_leaf {
+                    for c in 0..num_classes {
+                        fs.mc_trial_cw[c] = fs.mc_pref_cw[c] + fs.mc_miss_cw[c];
+                    }
+                    let wl = l_w + miss_w;
+                    let gain = eval_multiclass_gain(
+                        criterion,
+                        parent_entropy,
+                        &fs.mc_trial_cw,
+                        wl,
+                        &fs.mc_right_cw,
+                        r_w,
+                        parent_w,
+                        inv_w_root,
+                    );
+                    fs.try_accept_num(
+                        ExactSplitCandidate {
+                            feature: feat_u32,
+                            gain,
+                            is_categorical: false,
+                            threshold: thresh,
+                            default_left: true,
+                            cat_words: 0,
+                        },
+                        wl,
+                        r_w,
+                        min_imp,
+                        allow_fb,
+                    );
+                }
+                if l_n >= min_leaf && r_n + miss_n >= min_leaf {
+                    for c in 0..num_classes {
+                        fs.mc_trial_cw[c] = fs.mc_right_cw[c] + fs.mc_miss_cw[c];
+                    }
+                    let wr = r_w + miss_w;
+                    let gain = eval_multiclass_gain(
+                        criterion,
+                        parent_entropy,
+                        &fs.mc_pref_cw,
+                        l_w,
+                        &fs.mc_trial_cw,
+                        wr,
+                        parent_w,
+                        inv_w_root,
+                    );
+                    fs.try_accept_num(
+                        ExactSplitCandidate {
+                            feature: feat_u32,
+                            gain,
+                            is_categorical: false,
+                            threshold: thresh,
+                            default_left: false,
+                            cat_words: 0,
+                        },
+                        l_w,
+                        wr,
+                        min_imp,
+                        allow_fb,
+                    );
+                }
+            } else if l_n >= min_leaf && r_n >= min_leaf {
+                let gain = eval_multiclass_gain(
+                    criterion,
+                    parent_entropy,
+                    &fs.mc_pref_cw,
+                    l_w,
+                    &fs.mc_right_cw,
+                    r_w,
+                    parent_w,
+                    inv_w_root,
+                );
+                fs.try_accept_num(
+                    ExactSplitCandidate {
+                        feature: feat_u32,
+                        gain,
+                        is_categorical: false,
+                        threshold: thresh,
+                        default_left: l_n >= r_n,
+                        cat_words: 0,
+                    },
+                    l_w,
+                    r_w,
+                    min_imp,
+                    allow_fb,
+                );
+            }
+        }
+    }
+
+    true
+}
+
+/// Single-pass $O(m)$ min/max + overflow-safe continuous uniform random cutpoint search for
+/// `f64` numerical columns under `ExtraTrees` `SplitStrategy::Exact` (zero sorting, zero heap
+/// allocations, subtraction-free left/right accumulation).
+#[allow(clippy::too_many_arguments)]
+fn evaluate_exact_extra_random_numerical_f64(
+    ctx: &ExactSharedContext,
+    feat_u32: u32,
+    n_random_splits: u32,
+    structure_rows: &[u32],
+    parent_w: f64,
+    parent_entropy: f64,
+    inv_w_root: f64,
+    min_imp: f64,
+    allow_fb: bool,
+    rng: &mut Xoshiro256PlusPlus,
+    fs: &mut ExactFeatureScratch,
+) -> bool {
+    let col = ctx.dataset.col_slice_f64(feat_u32 as usize);
+    let num_classes = ctx.num_classes();
+    let is_mc = num_classes >= 3;
+    let min_leaf = ctx.spec.min_samples_leaf;
+
+    let mut v_min = f64::INFINITY;
+    let mut v_max = f64::NEG_INFINITY;
+    let mut fin_n = 0u32;
+    let mut miss_n = 0u32;
+    let mut fin_g = 0.0_f64;
+    let mut fin_w = 0.0_f64;
+    let mut miss_g = 0.0_f64;
+    let mut miss_w = 0.0_f64;
+
+    if is_mc {
+        fs.mc_pref_cw.fill(0.0);
+        fs.mc_miss_cw.fill(0.0);
+        if let Some(labels) = ctx.labels.as_deref() {
+            for &rid in structure_rows {
+                let r = rid as usize;
+                let v = col[r];
+                let w = ctx.weights_f64.as_deref().map_or(1.0_f64, |ws| ws[r]);
+                let cls = usize::from(labels[r]);
+                if v.is_nan() {
+                    miss_n += 1;
+                    miss_w += w;
+                    fs.mc_miss_cw[cls] += w;
+                } else {
+                    let vc = canonicalize_f64(v);
+                    if vc < v_min {
+                        v_min = vc;
+                    }
+                    if vc > v_max {
+                        v_max = vc;
+                    }
+                    fin_n += 1;
+                    fin_w += w;
+                    fs.mc_pref_cw[cls] += w;
+                }
+            }
+        }
+    } else {
+        for &rid in structure_rows {
+            let r = rid as usize;
+            let v = col[r];
+            let g = ctx.scalar_g[r];
+            let w = ctx.weights_f64.as_deref().map_or(1.0_f64, |ws| ws[r]);
+            if v.is_nan() {
+                miss_n += 1;
+                miss_g += g;
+                miss_w += w;
+            } else {
+                let vc = canonicalize_f64(v);
+                if vc < v_min {
+                    v_min = vc;
+                }
+                if vc > v_max {
+                    v_max = vc;
+                }
+                fin_n += 1;
+                fin_g += g;
+                fin_w += w;
+            }
+        }
+    }
+
+    if fin_n == 0 {
+        return false;
+    }
+
+    if v_min == v_max {
+        if miss_n == 0 {
+            return false;
+        }
+        if fin_n >= min_leaf && miss_n >= min_leaf {
+            let gain = if !is_mc {
+                eval_scalar_gain(
+                    ctx.task,
+                    parent_entropy,
+                    fin_g,
+                    fin_w,
+                    miss_g,
+                    miss_w,
+                    parent_w,
+                    inv_w_root,
+                )
+            } else {
+                let ForestTask::MulticlassClassification { criterion, .. } = ctx.task else {
+                    return true;
+                };
+                eval_multiclass_gain(
+                    criterion,
+                    parent_entropy,
+                    &fs.mc_pref_cw,
+                    fin_w,
+                    &fs.mc_miss_cw,
+                    miss_w,
+                    parent_w,
+                    inv_w_root,
+                )
+            };
+            fs.try_accept_num(
+                ExactSplitCandidate {
+                    feature: feat_u32,
+                    gain,
+                    is_categorical: false,
+                    threshold: f64::INFINITY,
+                    default_left: false,
+                    cat_words: 0,
+                },
+                fin_w,
+                miss_w,
+                min_imp,
+                allow_fb,
+            );
+        }
+        return true;
+    }
+
+    for _ in 0..n_random_splits {
+        let thresh = draw_uniform_continuous_cutpoint(v_min, v_max, rng);
+        if !is_mc {
+            let mut l_n = 0u32;
+            let mut r_n = 0u32;
+            let mut l_g = 0.0_f64;
+            let mut l_w = 0.0_f64;
+            let mut r_g = 0.0_f64;
+            let mut r_w = 0.0_f64;
+            for &rid in structure_rows {
+                let r = rid as usize;
+                let v = col[r];
+                if v.is_nan() {
+                    continue;
+                }
+                let g = ctx.scalar_g[r];
+                let w = ctx.weights_f64.as_deref().map_or(1.0_f64, |ws| ws[r]);
+                if v <= thresh {
+                    l_n += 1;
+                    l_g += g;
+                    l_w += w;
+                } else {
+                    r_n += 1;
+                    r_g += g;
+                    r_w += w;
+                }
+            }
+
+            if miss_n > 0 {
+                if l_n + miss_n >= min_leaf && r_n >= min_leaf {
+                    let wl = l_w + miss_w;
+                    let gain = eval_scalar_gain(
+                        ctx.task,
+                        parent_entropy,
+                        l_g + miss_g,
+                        wl,
+                        r_g,
+                        r_w,
+                        parent_w,
+                        inv_w_root,
+                    );
+                    fs.try_accept_num(
+                        ExactSplitCandidate {
+                            feature: feat_u32,
+                            gain,
+                            is_categorical: false,
+                            threshold: thresh,
+                            default_left: true,
+                            cat_words: 0,
+                        },
+                        wl,
+                        r_w,
+                        min_imp,
+                        allow_fb,
+                    );
+                }
+                if l_n >= min_leaf && r_n + miss_n >= min_leaf {
+                    let wr = r_w + miss_w;
+                    let gain = eval_scalar_gain(
+                        ctx.task,
+                        parent_entropy,
+                        l_g,
+                        l_w,
+                        r_g + miss_g,
+                        wr,
+                        parent_w,
+                        inv_w_root,
+                    );
+                    fs.try_accept_num(
+                        ExactSplitCandidate {
+                            feature: feat_u32,
+                            gain,
+                            is_categorical: false,
+                            threshold: thresh,
+                            default_left: false,
+                            cat_words: 0,
+                        },
+                        l_w,
+                        wr,
+                        min_imp,
+                        allow_fb,
+                    );
+                }
+            } else if l_n >= min_leaf && r_n >= min_leaf {
+                let gain = eval_scalar_gain(
+                    ctx.task,
+                    parent_entropy,
+                    l_g,
+                    l_w,
+                    r_g,
+                    r_w,
+                    parent_w,
+                    inv_w_root,
+                );
+                fs.try_accept_num(
+                    ExactSplitCandidate {
+                        feature: feat_u32,
+                        gain,
+                        is_categorical: false,
+                        threshold: thresh,
+                        default_left: l_n >= r_n,
+                        cat_words: 0,
+                    },
+                    l_w,
+                    r_w,
+                    min_imp,
+                    allow_fb,
+                );
+            }
+        } else {
+            let ForestTask::MulticlassClassification { criterion, .. } = ctx.task else {
+                return true;
+            };
+            fs.mc_pref_cw.fill(0.0);
+            fs.mc_right_cw.fill(0.0);
+            let mut l_n = 0u32;
+            let mut r_n = 0u32;
+            let mut l_w = 0.0_f64;
+            let mut r_w = 0.0_f64;
+            if let Some(labels) = ctx.labels.as_deref() {
+                for &rid in structure_rows {
+                    let r = rid as usize;
+                    let v = col[r];
+                    if v.is_nan() {
+                        continue;
+                    }
+                    let w = ctx.weights_f64.as_deref().map_or(1.0_f64, |ws| ws[r]);
+                    let cls = usize::from(labels[r]);
+                    if v <= thresh {
+                        l_n += 1;
+                        l_w += w;
+                        fs.mc_pref_cw[cls] += w;
+                    } else {
+                        r_n += 1;
+                        r_w += w;
+                        fs.mc_right_cw[cls] += w;
+                    }
+                }
+            }
+
+            if miss_n > 0 {
+                if l_n + miss_n >= min_leaf && r_n >= min_leaf {
+                    for c in 0..num_classes {
+                        fs.mc_trial_cw[c] = fs.mc_pref_cw[c] + fs.mc_miss_cw[c];
+                    }
+                    let wl = l_w + miss_w;
+                    let gain = eval_multiclass_gain(
+                        criterion,
+                        parent_entropy,
+                        &fs.mc_trial_cw,
+                        wl,
+                        &fs.mc_right_cw,
+                        r_w,
+                        parent_w,
+                        inv_w_root,
+                    );
+                    fs.try_accept_num(
+                        ExactSplitCandidate {
+                            feature: feat_u32,
+                            gain,
+                            is_categorical: false,
+                            threshold: thresh,
+                            default_left: true,
+                            cat_words: 0,
+                        },
+                        wl,
+                        r_w,
+                        min_imp,
+                        allow_fb,
+                    );
+                }
+                if l_n >= min_leaf && r_n + miss_n >= min_leaf {
+                    for c in 0..num_classes {
+                        fs.mc_trial_cw[c] = fs.mc_right_cw[c] + fs.mc_miss_cw[c];
+                    }
+                    let wr = r_w + miss_w;
+                    let gain = eval_multiclass_gain(
+                        criterion,
+                        parent_entropy,
+                        &fs.mc_pref_cw,
+                        l_w,
+                        &fs.mc_trial_cw,
+                        wr,
+                        parent_w,
+                        inv_w_root,
+                    );
+                    fs.try_accept_num(
+                        ExactSplitCandidate {
+                            feature: feat_u32,
+                            gain,
+                            is_categorical: false,
+                            threshold: thresh,
+                            default_left: false,
+                            cat_words: 0,
+                        },
+                        l_w,
+                        wr,
+                        min_imp,
+                        allow_fb,
+                    );
+                }
+            } else if l_n >= min_leaf && r_n >= min_leaf {
+                let gain = eval_multiclass_gain(
+                    criterion,
+                    parent_entropy,
+                    &fs.mc_pref_cw,
+                    l_w,
+                    &fs.mc_right_cw,
+                    r_w,
+                    parent_w,
+                    inv_w_root,
+                );
+                fs.try_accept_num(
+                    ExactSplitCandidate {
+                        feature: feat_u32,
+                        gain,
+                        is_categorical: false,
+                        threshold: thresh,
+                        default_left: l_n >= r_n,
+                        cat_words: 0,
+                    },
+                    l_w,
+                    r_w,
+                    min_imp,
+                    allow_fb,
+                );
+            }
+        }
+    }
+
+    true
+}
+
+/// Evaluates raw categorical random proper-subset partitions under `ExtraTrees`
+/// `SplitStrategy::Exact` (zero 255-bin folding, zero heap allocations, subtraction-free).
+#[allow(clippy::too_many_arguments)]
+fn evaluate_exact_extra_random_categorical(
+    ctx: &ExactSharedContext,
+    feat_u32: u32,
+    cardinality: usize,
+    n_random_splits: u32,
+    structure_rows: &[u32],
+    parent_w: f64,
+    parent_entropy: f64,
+    inv_w_root: f64,
+    min_imp: f64,
+    allow_fb: bool,
+    rng: &mut Xoshiro256PlusPlus,
+    fs: &mut ExactFeatureScratch,
+) -> bool {
+    let f = feat_u32 as usize;
+    let Some(codes) = ctx.dataset.cat_codes[f].as_deref() else {
+        return false;
+    };
+    let num_classes = ctx.num_classes();
+    let is_mc = num_classes >= 3;
+    let min_leaf = ctx.spec.min_samples_leaf;
+    let cat_words = cardinality.div_ceil(64).max(1);
+
+    fs.active_cats.clear();
+    let mut miss_n = 0u32;
+    let mut miss_g = 0.0_f64;
+    let mut miss_w = 0.0_f64;
+    if is_mc {
+        fs.mc_miss_cw.fill(0.0);
+    }
+
+    for &rid in structure_rows {
+        let r = rid as usize;
+        let code = codes[r];
+        let w = ctx.weights_f64.as_deref().map_or(1.0_f64, |ws| ws[r]);
+        if code == u32::MAX {
+            miss_n += 1;
+            miss_w += w;
+            if !is_mc {
+                miss_g += ctx.scalar_g[r];
+            } else if let Some(labels) = ctx.labels.as_deref() {
+                fs.mc_miss_cw[usize::from(labels[r])] += w;
+            }
+        } else {
+            let ci = code as usize;
+            if fs.cat_cnt[ci] == 0 {
+                fs.active_cats.push(code);
+            }
+            fs.cat_cnt[ci] += 1;
+            fs.cat_w[ci] += w;
+            if !is_mc {
+                fs.cat_g[ci] += ctx.scalar_g[r];
+            } else if let Some(labels) = ctx.labels.as_deref() {
+                fs.cat_mc_cw[ci * num_classes + usize::from(labels[r])] += w;
+            }
+        }
+    }
+
+    let m = fs.active_cats.len();
+    if m == 0 || (m == 1 && miss_n == 0) {
+        for &c in &fs.active_cats {
+            let ci = c as usize;
+            fs.cat_cnt[ci] = 0;
+            fs.cat_g[ci] = 0.0;
+            fs.cat_w[ci] = 0.0;
+            if is_mc {
+                let off = ci * num_classes;
+                fs.cat_mc_cw[off..off + num_classes].fill(0.0);
+            }
+        }
+        return false;
+    }
+
+    fs.active_cats.sort_unstable();
+
+    if m == 1 {
+        let only_c = fs.active_cats[0] as usize;
+        let fin_n = fs.cat_cnt[only_c];
+        let fin_w = fs.cat_w[only_c];
+        if miss_n > 0 && fin_n >= min_leaf && miss_n >= min_leaf {
+            fs.cand_cat_bs[..cat_words].fill(0);
+            set_bit(&mut fs.cand_cat_bs, only_c);
+            let gain = if !is_mc {
+                eval_scalar_gain(
+                    ctx.task,
+                    parent_entropy,
+                    fs.cat_g[only_c],
+                    fin_w,
+                    miss_g,
+                    miss_w,
+                    parent_w,
+                    inv_w_root,
+                )
+            } else if let ForestTask::MulticlassClassification { criterion, .. } = ctx.task {
+                let off = only_c * num_classes;
+                eval_multiclass_gain(
+                    criterion,
+                    parent_entropy,
+                    &fs.cat_mc_cw[off..off + num_classes],
+                    fin_w,
+                    &fs.mc_miss_cw,
+                    miss_w,
+                    parent_w,
+                    inv_w_root,
+                )
+            } else {
+                0.0
+            };
+            fs.try_accept_cat(
+                ExactSplitCandidate {
+                    feature: feat_u32,
+                    gain,
+                    is_categorical: true,
+                    threshold: f64::from(only_c as u32),
+                    default_left: false,
+                    cat_words: cat_words as u16,
+                },
+                cat_words,
+                fin_w,
+                miss_w,
+                min_imp,
+                allow_fb,
+            );
+        }
+    } else {
+        let mask_words = m.div_ceil(64);
+        for _ in 0..n_random_splits {
+            draw_exact_et_proper_subset_mask(m, rng, &mut fs.et_subset_mask[..mask_words]);
+            let mut l_n = 0u32;
+            let mut r_n = 0u32;
+            let mut l_g = 0.0_f64;
+            let mut l_w = 0.0_f64;
+            let mut r_g = 0.0_f64;
+            let mut r_w = 0.0_f64;
+            let mut lowest_left = u32::MAX;
+            if is_mc {
+                fs.mc_pref_cw.fill(0.0);
+                fs.mc_right_cw.fill(0.0);
+            }
+
+            for idx in 0..m {
+                let c = fs.active_cats[idx];
+                let ci = c as usize;
+                let in_left = bitset_contains(&fs.et_subset_mask[..mask_words], idx);
+                if in_left {
+                    if c < lowest_left {
+                        lowest_left = c;
+                    }
+                    l_n += fs.cat_cnt[ci];
+                    l_w += fs.cat_w[ci];
+                    if !is_mc {
+                        l_g += fs.cat_g[ci];
+                    } else {
+                        let off = ci * num_classes;
+                        for k in 0..num_classes {
+                            fs.mc_pref_cw[k] += fs.cat_mc_cw[off + k];
+                        }
+                    }
+                } else {
+                    r_n += fs.cat_cnt[ci];
+                    r_w += fs.cat_w[ci];
+                    if !is_mc {
+                        r_g += fs.cat_g[ci];
+                    } else {
+                        let off = ci * num_classes;
+                        for k in 0..num_classes {
+                            fs.mc_right_cw[k] += fs.cat_mc_cw[off + k];
+                        }
+                    }
+                }
+            }
+
+            let build_bs =
+                |default_left: bool, active_cats: &[u32], mask: &[u64], cand_bs: &mut [u64]| {
+                    if default_left {
+                        cand_bs[..cat_words].fill(u64::MAX);
+                        for (idx, &c) in active_cats.iter().enumerate() {
+                            if !bitset_contains(mask, idx) {
+                                let ci = c as usize;
+                                cand_bs[ci >> 6] &= !(1u64 << (ci & 63));
+                            }
+                        }
+                    } else {
+                        cand_bs[..cat_words].fill(0);
+                        for (idx, &c) in active_cats.iter().enumerate() {
+                            if bitset_contains(mask, idx) {
+                                set_bit(cand_bs, c as usize);
+                            }
+                        }
+                    }
+                };
+
+            if miss_n > 0 {
+                if l_n + miss_n >= min_leaf && r_n >= min_leaf {
+                    build_bs(
+                        true,
+                        &fs.active_cats,
+                        &fs.et_subset_mask[..mask_words],
+                        &mut fs.cand_cat_bs,
+                    );
+                    let wl = l_w + miss_w;
+                    let gain = if !is_mc {
+                        eval_scalar_gain(
+                            ctx.task,
+                            parent_entropy,
+                            l_g + miss_g,
+                            wl,
+                            r_g,
+                            r_w,
+                            parent_w,
+                            inv_w_root,
+                        )
+                    } else if let ForestTask::MulticlassClassification { criterion, .. } = ctx.task
+                    {
+                        for k in 0..num_classes {
+                            fs.mc_trial_cw[k] = fs.mc_pref_cw[k] + fs.mc_miss_cw[k];
+                        }
+                        eval_multiclass_gain(
+                            criterion,
+                            parent_entropy,
+                            &fs.mc_trial_cw,
+                            wl,
+                            &fs.mc_right_cw,
+                            r_w,
+                            parent_w,
+                            inv_w_root,
+                        )
+                    } else {
+                        0.0
+                    };
+                    fs.try_accept_cat(
+                        ExactSplitCandidate {
+                            feature: feat_u32,
+                            gain,
+                            is_categorical: true,
+                            threshold: f64::from(lowest_left),
+                            default_left: true,
+                            cat_words: cat_words as u16,
+                        },
+                        cat_words,
+                        wl,
+                        r_w,
+                        min_imp,
+                        allow_fb,
+                    );
+                }
+                if l_n >= min_leaf && r_n + miss_n >= min_leaf {
+                    build_bs(
+                        false,
+                        &fs.active_cats,
+                        &fs.et_subset_mask[..mask_words],
+                        &mut fs.cand_cat_bs,
+                    );
+                    let wr = r_w + miss_w;
+                    let gain = if !is_mc {
+                        eval_scalar_gain(
+                            ctx.task,
+                            parent_entropy,
+                            l_g,
+                            l_w,
+                            r_g + miss_g,
+                            wr,
+                            parent_w,
+                            inv_w_root,
+                        )
+                    } else if let ForestTask::MulticlassClassification { criterion, .. } = ctx.task
+                    {
+                        for k in 0..num_classes {
+                            fs.mc_trial_cw[k] = fs.mc_right_cw[k] + fs.mc_miss_cw[k];
+                        }
+                        eval_multiclass_gain(
+                            criterion,
+                            parent_entropy,
+                            &fs.mc_pref_cw,
+                            l_w,
+                            &fs.mc_trial_cw,
+                            wr,
+                            parent_w,
+                            inv_w_root,
+                        )
+                    } else {
+                        0.0
+                    };
+                    fs.try_accept_cat(
+                        ExactSplitCandidate {
+                            feature: feat_u32,
+                            gain,
+                            is_categorical: true,
+                            threshold: f64::from(lowest_left),
+                            default_left: false,
+                            cat_words: cat_words as u16,
+                        },
+                        cat_words,
+                        l_w,
+                        wr,
+                        min_imp,
+                        allow_fb,
+                    );
+                }
+            } else if l_n >= min_leaf && r_n >= min_leaf {
+                let default_left = l_n >= r_n;
+                build_bs(
+                    default_left,
+                    &fs.active_cats,
+                    &fs.et_subset_mask[..mask_words],
+                    &mut fs.cand_cat_bs,
+                );
+                let gain = if !is_mc {
+                    eval_scalar_gain(
+                        ctx.task,
+                        parent_entropy,
+                        l_g,
+                        l_w,
+                        r_g,
+                        r_w,
+                        parent_w,
+                        inv_w_root,
+                    )
+                } else if let ForestTask::MulticlassClassification { criterion, .. } = ctx.task {
+                    eval_multiclass_gain(
+                        criterion,
+                        parent_entropy,
+                        &fs.mc_pref_cw,
+                        l_w,
+                        &fs.mc_right_cw,
+                        r_w,
+                        parent_w,
+                        inv_w_root,
+                    )
+                } else {
+                    0.0
+                };
+                fs.try_accept_cat(
+                    ExactSplitCandidate {
+                        feature: feat_u32,
+                        gain,
+                        is_categorical: true,
+                        threshold: f64::from(lowest_left),
+                        default_left,
+                        cat_words: cat_words as u16,
+                    },
+                    cat_words,
+                    l_w,
+                    r_w,
+                    min_imp,
+                    allow_fb,
+                );
+            }
+        }
+    }
+
+    for &c in &fs.active_cats {
+        let ci = c as usize;
+        fs.cat_cnt[ci] = 0;
+        fs.cat_g[ci] = 0.0;
+        fs.cat_w[ci] = 0.0;
+        if is_mc {
+            let off = ci * num_classes;
+            fs.cat_mc_cw[off..off + num_classes].fill(0.0);
+        }
+    }
+    true
+}
+
 /// Evaluates a single numerical or categorical feature in `Exact` mode into `fs` with zero heap
 /// allocations, returning `true` iff the feature was non-constant on `structure_rows`.
 #[allow(clippy::too_many_arguments)]
 fn evaluate_exact_feature(
     ctx: &ExactSharedContext,
+    tree_idx: usize,
+    node_id: usize,
+    master_rng: &Xoshiro256PlusPlus,
     feat_u32: u32,
     structure_rows: &[u32],
     packed_mult: bool,
@@ -5117,6 +6374,58 @@ fn evaluate_exact_feature(
     fs: &mut ExactFeatureScratch,
 ) -> bool {
     let f = feat_u32 as usize;
+
+    if let CutSelection::ExtraRandom { n_random_splits } = ctx.spec.cut_selection {
+        let mut feat_rng = extra_trees_feature_rng(master_rng, tree_idx, node_id, feat_u32);
+        return match ctx.dataset.feature_kinds[f] {
+            FeatureKind::Numerical => {
+                if ctx.dataset.is_f32() {
+                    evaluate_exact_extra_random_numerical_f32(
+                        ctx,
+                        feat_u32,
+                        n_random_splits,
+                        structure_rows,
+                        packed_mult,
+                        parent_w,
+                        parent_entropy,
+                        inv_w_root,
+                        min_imp,
+                        allow_fb,
+                        &mut feat_rng,
+                        fs,
+                    )
+                } else {
+                    evaluate_exact_extra_random_numerical_f64(
+                        ctx,
+                        feat_u32,
+                        n_random_splits,
+                        structure_rows,
+                        parent_w,
+                        parent_entropy,
+                        inv_w_root,
+                        min_imp,
+                        allow_fb,
+                        &mut feat_rng,
+                        fs,
+                    )
+                }
+            }
+            FeatureKind::Categorical { cardinality } => evaluate_exact_extra_random_categorical(
+                ctx,
+                feat_u32,
+                cardinality as usize,
+                n_random_splits,
+                structure_rows,
+                parent_w,
+                parent_entropy,
+                inv_w_root,
+                min_imp,
+                allow_fb,
+                &mut feat_rng,
+                fs,
+            ),
+        };
+    }
 
     match ctx.dataset.feature_kinds[f] {
         FeatureKind::Numerical => {
@@ -6638,162 +7947,204 @@ fn build_exact_tree_into_ws(
     let mut tree_rng = master_rng.fork_stream(tree_idx as u64);
 
     // 1. Sample structure (and optional disjoint estimation) rows in monotone non-decreasing order.
-    let can_pack_mult = ctx.spec.bootstrap
+    let is_default_sampling = ctx.sampling.is_default_uniform_unpaired();
+    let can_pack_mult = is_default_sampling
+        && ctx.spec.bootstrap
         && ctx.dataset.is_f32()
         && !is_mc
         && n_rows < (1usize << 24)
         && ctx.dataset.max_cat_cardinality == 0
         && (!ctx.spec.leaf_membership || ctx.spec.honesty.is_some());
     let mut packed_mult = false;
-    let mut root_active_len = n_struct;
+    let actual_struct_len: usize;
+    let actual_est_len: usize;
+    let mut root_active_len: usize;
 
-    if ctx.spec.oob_score {
-        ws.in_bag_tmp.fill(0);
-    }
-    if ctx.spec.honesty.is_none() {
-        if ctx.spec.bootstrap {
-            ws.bag_counts[..n_rows].fill(0);
-            let mut max_cnt = 0u32;
-            for _ in 0..n_draw {
-                let r = tree_rng.next_usize_below(n_rows);
-                ws.bag_counts[r] += 1;
-                if ws.bag_counts[r] > max_cnt {
-                    max_cnt = ws.bag_counts[r];
-                }
-            }
-            packed_mult = can_pack_mult && max_cnt <= 255;
-            let mut pos = 0usize;
-            if packed_mult {
-                for (r, &cnt) in ws.bag_counts[..n_rows].iter().enumerate() {
-                    if cnt > 0 {
-                        if ctx.spec.oob_score {
-                            ws.in_bag_tmp[r >> 6] |= 1u64 << (r & 63);
-                        }
-                        ws.active_rows[pos] = ((r as u32) << 8) | cnt;
-                        pos += 1;
+    if !is_default_sampling {
+        let Some(samp_scratch) = ws.sampling_scratch.as_mut() else {
+            return Err(ArborError::InvalidData {
+                context: "build_exact_tree_into_ws",
+                reason: "missing SamplingScratch for non-default sampling strategy".to_string(),
+            });
+        };
+        let drawn = ctx.sampling.draw_tree_sample(
+            tree_idx,
+            &mut tree_rng,
+            samp_scratch,
+            &mut ws.active_rows,
+            &mut ws.est_indices,
+            &mut ws.in_bag_tmp,
+            ctx.spec.oob_score,
+        );
+        actual_struct_len = drawn.struct_len;
+        actual_est_len = drawn.est_len;
+        root_active_len = actual_struct_len;
+    } else {
+        actual_struct_len = n_struct;
+        actual_est_len = n_est;
+        root_active_len = n_struct;
+        if ctx.spec.oob_score {
+            ws.in_bag_tmp.fill(0);
+        }
+        if ctx.spec.honesty.is_none() {
+            if ctx.spec.bootstrap {
+                ws.bag_counts[..n_rows].fill(0);
+                let mut max_cnt = 0u32;
+                for _ in 0..n_draw {
+                    let r = tree_rng.next_usize_below(n_rows);
+                    ws.bag_counts[r] += 1;
+                    if ws.bag_counts[r] > max_cnt {
+                        max_cnt = ws.bag_counts[r];
                     }
                 }
-                root_active_len = pos;
-            } else {
-                for (r, &cnt) in ws.bag_counts[..n_rows].iter().enumerate() {
-                    if cnt > 0 {
-                        if ctx.spec.oob_score {
-                            ws.in_bag_tmp[r >> 6] |= 1u64 << (r & 63);
-                        }
-                        for _ in 0..cnt {
-                            ws.active_rows[pos] = r as u32;
+                packed_mult = can_pack_mult && max_cnt <= 255;
+                let mut pos = 0usize;
+                if packed_mult {
+                    for (r, &cnt) in ws.bag_counts[..n_rows].iter().enumerate() {
+                        if cnt > 0 {
+                            if ctx.spec.oob_score {
+                                ws.in_bag_tmp[r >> 6] |= 1u64 << (r & 63);
+                            }
+                            ws.active_rows[pos] = ((r as u32) << 8) | cnt;
                             pos += 1;
                         }
                     }
+                    root_active_len = pos;
+                } else {
+                    for (r, &cnt) in ws.bag_counts[..n_rows].iter().enumerate() {
+                        if cnt > 0 {
+                            if ctx.spec.oob_score {
+                                ws.in_bag_tmp[r >> 6] |= 1u64 << (r & 63);
+                            }
+                            for _ in 0..cnt {
+                                ws.active_rows[pos] = r as u32;
+                                pos += 1;
+                            }
+                        }
+                    }
                 }
-            }
-        } else if n_draw < n_rows {
-            let mut pos = 0usize;
-            for r in 0..n_rows {
-                let needed = n_draw - pos;
-                if needed == 0 {
-                    break;
+            } else if n_draw < n_rows {
+                let mut pos = 0usize;
+                for r in 0..n_rows {
+                    let needed = n_draw - pos;
+                    if needed == 0 {
+                        break;
+                    }
+                    let remaining = n_rows - r;
+                    if tree_rng.next_usize_below(remaining) < needed {
+                        ws.active_rows[pos] = r as u32;
+                        pos += 1;
+                        if ctx.spec.oob_score {
+                            ws.in_bag_tmp[r >> 6] |= 1u64 << (r & 63);
+                        }
+                    }
                 }
-                let remaining = n_rows - r;
-                if tree_rng.next_usize_below(remaining) < needed {
-                    ws.active_rows[pos] = r as u32;
-                    pos += 1;
+            } else {
+                for r in 0..n_rows {
+                    ws.active_rows[r] = r as u32;
                     if ctx.spec.oob_score {
                         ws.in_bag_tmp[r >> 6] |= 1u64 << (r & 63);
                     }
                 }
             }
-        } else {
-            for r in 0..n_rows {
-                ws.active_rows[r] = r as u32;
+        } else if !ctx.spec.bootstrap {
+            if n_draw == n_rows {
+                for (r, slot) in ws.bag_counts.iter_mut().enumerate().take(n_rows) {
+                    *slot = r as u32;
+                }
+            } else {
+                let mut pos = 0usize;
+                for r in 0..n_rows {
+                    let needed = n_draw - pos;
+                    if needed == 0 {
+                        break;
+                    }
+                    let remaining = n_rows - r;
+                    if tree_rng.next_usize_below(remaining) < needed {
+                        ws.bag_counts[pos] = r as u32;
+                        pos += 1;
+                    }
+                }
+            }
+            let mut pos1 = 0usize;
+            let mut pos2 = 0usize;
+            for k in 0..n_draw {
+                let row = ws.bag_counts[k];
                 if ctx.spec.oob_score {
+                    let r = row as usize;
                     ws.in_bag_tmp[r >> 6] |= 1u64 << (r & 63);
                 }
-            }
-        }
-    } else if !ctx.spec.bootstrap {
-        if n_draw == n_rows {
-            for (r, slot) in ws.bag_counts.iter_mut().enumerate().take(n_rows) {
-                *slot = r as u32;
+                let need1 = n_struct - pos1;
+                let rem = n_draw - k;
+                if need1 > 0 && tree_rng.next_usize_below(rem) < need1 {
+                    ws.active_rows[pos1] = row;
+                    pos1 += 1;
+                } else {
+                    ws.est_indices[pos2] = row;
+                    pos2 += 1;
+                }
             }
         } else {
-            let mut pos = 0usize;
+            let p_1 = ctx.p_1;
+            let p_2 = ctx.p_2;
+            let mut pos1 = 0usize;
+            let mut pos2 = 0usize;
             for r in 0..n_rows {
-                let needed = n_draw - pos;
-                if needed == 0 {
-                    break;
+                let need1 = p_1 - pos1;
+                let rem = n_rows - r;
+                if need1 > 0 && tree_rng.next_usize_below(rem) < need1 {
+                    ws.pool_p1[pos1] = r as u32;
+                    pos1 += 1;
+                } else {
+                    ws.pool_p2[pos2] = r as u32;
+                    pos2 += 1;
                 }
-                let remaining = n_rows - r;
-                if tree_rng.next_usize_below(remaining) < needed {
-                    ws.bag_counts[pos] = r as u32;
-                    pos += 1;
+            }
+            ws.bag_counts[..n_rows].fill(0);
+            let mut max_cnt1 = 0u32;
+            for _ in 0..n_struct {
+                let r = ws.pool_p1[tree_rng.next_usize_below(p_1)] as usize;
+                ws.bag_counts[r] += 1;
+                if ws.bag_counts[r] > max_cnt1 {
+                    max_cnt1 = ws.bag_counts[r];
                 }
             }
-        }
-        let mut pos1 = 0usize;
-        let mut pos2 = 0usize;
-        for k in 0..n_draw {
-            let row = ws.bag_counts[k];
-            if ctx.spec.oob_score {
-                let r = row as usize;
-                ws.in_bag_tmp[r >> 6] |= 1u64 << (r & 63);
+            for _ in 0..n_est {
+                let r = ws.pool_p2[tree_rng.next_usize_below(p_2)] as usize;
+                ws.bag_counts[r] += 1;
             }
-            let need1 = n_struct - pos1;
-            let rem = n_draw - k;
-            if need1 > 0 && tree_rng.next_usize_below(rem) < need1 {
-                ws.active_rows[pos1] = row;
-                pos1 += 1;
-            } else {
-                ws.est_indices[pos2] = row;
-                pos2 += 1;
-            }
-        }
-    } else {
-        let p_1 = ctx.p_1;
-        let p_2 = ctx.p_2;
-        let mut pos1 = 0usize;
-        let mut pos2 = 0usize;
-        for r in 0..n_rows {
-            let need1 = p_1 - pos1;
-            let rem = n_rows - r;
-            if need1 > 0 && tree_rng.next_usize_below(rem) < need1 {
-                ws.pool_p1[pos1] = r as u32;
-                pos1 += 1;
-            } else {
-                ws.pool_p2[pos2] = r as u32;
-                pos2 += 1;
-            }
-        }
-        ws.bag_counts[..n_rows].fill(0);
-        let mut max_cnt1 = 0u32;
-        for _ in 0..n_struct {
-            let r = ws.pool_p1[tree_rng.next_usize_below(p_1)] as usize;
-            ws.bag_counts[r] += 1;
-            if ws.bag_counts[r] > max_cnt1 {
-                max_cnt1 = ws.bag_counts[r];
-            }
-        }
-        for _ in 0..n_est {
-            let r = ws.pool_p2[tree_rng.next_usize_below(p_2)] as usize;
-            ws.bag_counts[r] += 1;
-        }
-        packed_mult = can_pack_mult && max_cnt1 <= 255;
-        let mut out1 = 0usize;
-        if packed_mult {
-            for &row in &ws.pool_p1[..p_1] {
-                let cnt = ws.bag_counts[row as usize];
-                if cnt > 0 {
-                    if ctx.spec.oob_score {
-                        let r = row as usize;
-                        ws.in_bag_tmp[r >> 6] |= 1u64 << (r & 63);
+            packed_mult = can_pack_mult && max_cnt1 <= 255;
+            let mut out1 = 0usize;
+            if packed_mult {
+                for &row in &ws.pool_p1[..p_1] {
+                    let cnt = ws.bag_counts[row as usize];
+                    if cnt > 0 {
+                        if ctx.spec.oob_score {
+                            let r = row as usize;
+                            ws.in_bag_tmp[r >> 6] |= 1u64 << (r & 63);
+                        }
+                        ws.active_rows[out1] = (row << 8) | cnt;
+                        out1 += 1;
                     }
-                    ws.active_rows[out1] = (row << 8) | cnt;
-                    out1 += 1;
+                }
+                root_active_len = out1;
+            } else {
+                for &row in &ws.pool_p1[..p_1] {
+                    let cnt = ws.bag_counts[row as usize];
+                    if cnt > 0 {
+                        if ctx.spec.oob_score {
+                            let r = row as usize;
+                            ws.in_bag_tmp[r >> 6] |= 1u64 << (r & 63);
+                        }
+                        for _ in 0..cnt {
+                            ws.active_rows[out1] = row;
+                            out1 += 1;
+                        }
+                    }
                 }
             }
-            root_active_len = out1;
-        } else {
-            for &row in &ws.pool_p1[..p_1] {
+            let mut out2 = 0usize;
+            for &row in &ws.pool_p2[..p_2] {
                 let cnt = ws.bag_counts[row as usize];
                 if cnt > 0 {
                     if ctx.spec.oob_score {
@@ -6801,27 +8152,14 @@ fn build_exact_tree_into_ws(
                         ws.in_bag_tmp[r >> 6] |= 1u64 << (r & 63);
                     }
                     for _ in 0..cnt {
-                        ws.active_rows[out1] = row;
-                        out1 += 1;
+                        ws.est_indices[out2] = row;
+                        out2 += 1;
                     }
                 }
             }
         }
-        let mut out2 = 0usize;
-        for &row in &ws.pool_p2[..p_2] {
-            let cnt = ws.bag_counts[row as usize];
-            if cnt > 0 {
-                if ctx.spec.oob_score {
-                    let r = row as usize;
-                    ws.in_bag_tmp[r >> 6] |= 1u64 << (r & 63);
-                }
-                for _ in 0..cnt {
-                    ws.est_indices[out2] = row;
-                    out2 += 1;
-                }
-            }
-        }
     }
+    ws.actual_est_len = actual_est_len;
 
     ws.build_nodes.clear();
     ws.build_cat_bitsets.clear();
@@ -6844,7 +8182,7 @@ fn build_exact_tree_into_ws(
                 }
             }
         } else {
-            for &rid in &ws.active_rows[..n_struct] {
+            for &rid in &ws.active_rows[..actual_struct_len] {
                 let r = rid as usize;
                 sg += ctx.scalar_g[r];
                 sw += ctx.weights_f64.as_deref().map_or(1.0_f64, |ws| ws[r]);
@@ -6855,7 +8193,7 @@ fn build_exact_tree_into_ws(
         ws.mc_node_cw[0..num_classes].fill(0.0);
         let mut sw = 0.0_f64;
         if let Some(labels) = ctx.labels.as_deref() {
-            for &rid in &ws.active_rows[..n_struct] {
+            for &rid in &ws.active_rows[..actual_struct_len] {
                 let r = rid as usize;
                 let w = ctx.weights_f64.as_deref().map_or(1.0_f64, |ws| ws[r]);
                 ws.mc_node_cw[usize::from(labels[r])] += w;
@@ -6869,7 +8207,7 @@ fn build_exact_tree_into_ws(
         is_leaf: true,
         sum_grad: root_g,
         sum_hess: root_w,
-        sample_count: n_struct as u32,
+        sample_count: actual_struct_len as u32,
         range_start: 0,
         range_len: root_active_len,
         ..ExactBuildNode::default()
@@ -6877,7 +8215,7 @@ fn build_exact_tree_into_ws(
 
     let can_split_root = can_exact_node_split(
         ctx,
-        n_struct,
+        actual_struct_len,
         0,
         root_g,
         root_w,
@@ -6907,7 +8245,7 @@ fn build_exact_tree_into_ws(
                     }
                 }
             } else {
-                for &rid in &ws.active_rows[..n_struct] {
+                for &rid in &ws.active_rows[..actual_struct_len] {
                     let r = rid as usize;
                     let w = ctx.weights_f64.as_deref().map_or(1.0_f64, |ws| ws[r]);
                     if w > 0.0 {
@@ -7030,6 +8368,9 @@ fn build_exact_tree_into_ws(
                             let feat_u32 = ctx.dataset.non_trivial_features[fi];
                             let _ = evaluate_exact_feature(
                                 ctx,
+                                tree_idx,
+                                frame.node_id,
+                                master_rng,
                                 feat_u32,
                                 node_rows,
                                 packed_mult,
@@ -7055,6 +8396,9 @@ fn build_exact_tree_into_ws(
                 for &feat_u32 in &ctx.dataset.non_trivial_features {
                     let _ = evaluate_exact_feature(
                         ctx,
+                        tree_idx,
+                        frame.node_id,
+                        master_rng,
                         feat_u32,
                         node_rows,
                         packed_mult,
@@ -7079,6 +8423,9 @@ fn build_exact_tree_into_ws(
                     let feat_u32 = ws.feat_perm[remaining];
                     let non_const = evaluate_exact_feature(
                         ctx,
+                        tree_idx,
+                        frame.node_id,
+                        master_rng,
                         feat_u32,
                         node_rows,
                         packed_mult,
@@ -7349,7 +8696,7 @@ fn build_exact_tree_into_ws(
 }
 
 fn phase2_exact_honest_prune(ctx: &ExactSharedContext, ws: &mut ExactWorkerWorkspace) -> bool {
-    let n_est = ctx.n_est;
+    let n_est = ws.actual_est_len;
     let num_classes = ctx.num_classes();
     let is_mc = num_classes >= 3;
     let nb_nodes = ws.build_nodes.len();
@@ -7758,10 +9105,11 @@ fn compile_exact_build_nodes_to_bfs(
     }
 
     if is_honest && (is_reg || ctx.spec.leaf_membership) {
+        let n_est = ws.actual_est_len;
         if honest_zero_weight_root {
-            ws.est_leaf_ids[..ctx.n_est].fill(0);
+            ws.est_leaf_ids[..n_est].fill(0);
         } else {
-            for j in 0..ctx.n_est {
+            for j in 0..n_est {
                 let rid = ws.est_indices[j] as usize;
                 let u = route_row_down_exact_build_nodes(
                     &ctx.dataset,
@@ -7832,8 +9180,8 @@ fn materialize_exact_slot(
         if ctx.spec.honesty.is_some() {
             Some(TreeLeafMembership::from_leaf_draws(
                 ws.compiled_num_leaves as usize,
-                &ws.est_indices[..ctx.n_est],
-                &ws.est_leaf_ids[..ctx.n_est],
+                &ws.est_indices[..ws.actual_est_len],
+                &ws.est_leaf_ids[..ws.actual_est_len],
                 ctx.weights_f64.as_deref(),
             ))
         } else {
@@ -8119,11 +9467,13 @@ fn compute_exact_oob_parallel(
     Ok((score, oob_out))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_exact_shared_context(
     view: RowBlockView<'_>,
     feature_kinds: Option<&[FeatureKind]>,
     targets: FloatSlice<'_>,
     sample_weight: Option<FloatSlice<'_>>,
+    sampling_strategy: Option<&SamplingStrategy>,
     task_kind: ForestTaskInit,
     spec: ForestTrainSpec,
     pool: &ThreadPool,
@@ -8134,10 +9484,10 @@ fn build_exact_shared_context(
     } else {
         0
     };
-    // Skip full-matrix upfront presort when `mtry < p / 2` (e.g. `MaxFeatures::Sqrt`) where
-    // per-node in-place `8B` sort + fused scan avoids upfront O(p * n log n) work and full-column
-    // random `row_mult` probes.
-    let enable_presort = mtry.saturating_mul(2) >= n_cols_view;
+    // Skip full-matrix upfront presort for ExtraTrees (which never sorts continuous features!)
+    // and when `mtry < p / 2` (e.g. `MaxFeatures::Sqrt`).
+    let is_extra_random = matches!(spec.cut_selection, CutSelection::ExtraRandom { .. });
+    let enable_presort = !is_extra_random && mtry.saturating_mul(2) >= n_cols_view;
     let dataset = ExactDataset::from_block(
         view,
         feature_kinds,
@@ -8223,12 +9573,35 @@ fn build_exact_shared_context(
         }
     };
 
-    let n_draw = match spec.max_samples {
-        Some(ms) => ms.resolve(n_rows, false)?,
-        None => n_rows,
+    let sampling = PreparedSamplingContext::try_new(
+        n_rows,
+        spec.n_trees,
+        spec.bootstrap,
+        spec.max_samples,
+        spec.honesty,
+        sampling_strategy,
+        spec.paired_group_size,
+        spec.determinism.seed,
+    )?;
+
+    let (n_draw, n_struct, n_est, p_1, p_2) = if sampling.is_default_uniform_unpaired() {
+        let nd = match spec.max_samples {
+            Some(ms) => ms.resolve(n_rows, false)?,
+            None => n_rows,
+        };
+        let (ns, ne, p1, p2) = resolve_honest_sizes(n_rows, nd, spec.bootstrap, spec.honesty)?;
+        (nd, ns, ne, p1, p2)
+    } else {
+        (
+            sampling
+                .max_struct_len()
+                .saturating_add(sampling.max_est_len()),
+            sampling.max_struct_len(),
+            sampling.max_est_len(),
+            0,
+            0,
+        )
     };
-    let (n_struct, n_est, p_1, p_2) =
-        resolve_honest_sizes(n_rows, n_draw, spec.bootstrap, spec.honesty)?;
 
     let depth_cap = 1usize
         .checked_shl(spec.max_depth.min(62))
@@ -8272,6 +9645,7 @@ fn build_exact_shared_context(
         n_est,
         p_1,
         p_2,
+        sampling,
         y_bar_0,
         targets_f64,
         scalar_g,
@@ -8291,6 +9665,7 @@ pub(crate) fn fit_forest_exact(
     feature_kinds: Option<&[FeatureKind]>,
     targets: FloatSlice<'_>,
     sample_weight: Option<FloatSlice<'_>>,
+    sampling_strategy: Option<&SamplingStrategy>,
     task_kind: ForestTaskInit,
     spec: ForestTrainSpec,
     pool: &ThreadPool,
@@ -8300,6 +9675,7 @@ pub(crate) fn fit_forest_exact(
         feature_kinds,
         targets,
         sample_weight,
+        sampling_strategy,
         task_kind,
         spec,
         pool,
@@ -8529,6 +9905,7 @@ pub(crate) fn fit_forest_exact(
         node_impurities,
         tree_node_offsets,
         leaf_membership,
+        group_provenance: ctx.sampling.provenance().cloned(),
     })
 }
 
@@ -8599,6 +9976,7 @@ impl ExactForestWorkspace {
             cut_selection: crate::impurity::CutSelection::Best,
             grad_hess_precision: GradHessPrecision::F64,
             honesty,
+            paired_group_size: None,
             leaf_membership: false,
             soft_binary_targets: false,
             zero_gain_balanced_tiebreak: false,
@@ -8613,6 +9991,74 @@ impl ExactForestWorkspace {
             feature_kinds,
             targets,
             sample_weight,
+            None,
+            ForestTaskInit::Regression,
+            spec,
+            pool,
+        )?;
+        Self::from_ctx(ctx, max_threads)
+    }
+
+    /// Pre-allocates an exact continuous `f64` ExtraTrees regression forest workspace.
+    ///
+    /// # Errors
+    /// Returns [`ArborError`] if inputs, feature kinds, targets, weights, or configuration are invalid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_new_extra_trees_regression(
+        view: RowBlockView<'_>,
+        feature_kinds: Option<&[FeatureKind]>,
+        targets: FloatSlice<'_>,
+        sample_weight: Option<FloatSlice<'_>>,
+        n_trees: u32,
+        max_depth: Option<u32>,
+        min_samples_split: u32,
+        min_samples_leaf: u32,
+        max_features: MaxFeatures,
+        n_random_splits: u32,
+        bootstrap: bool,
+        honesty: Option<HonestConfig>,
+        seed: u64,
+        max_threads: usize,
+        pool: &ThreadPool,
+    ) -> Result<Self> {
+        validate_workspace_params(
+            n_trees,
+            max_depth,
+            min_samples_split,
+            min_samples_leaf,
+            max_features,
+            Some(n_random_splits),
+            honesty,
+        )?;
+        let spec = ForestTrainSpec {
+            n_trees,
+            max_depth: max_depth.unwrap_or(MAX_FOREST_DEPTH),
+            min_samples_split,
+            min_samples_leaf,
+            max_features,
+            min_impurity_decrease: 0.0,
+            bootstrap,
+            max_samples: None,
+            oob_score: false,
+            cut_selection: CutSelection::ExtraRandom { n_random_splits },
+            grad_hess_precision: GradHessPrecision::F64,
+            honesty,
+            paired_group_size: None,
+            leaf_membership: false,
+            soft_binary_targets: false,
+            zero_gain_balanced_tiebreak: false,
+            determinism: DeterminismConfig {
+                seed,
+                deterministic: true,
+                ..DeterminismConfig::default()
+            },
+        };
+        let ctx = build_exact_shared_context(
+            view,
+            feature_kinds,
+            targets,
+            sample_weight,
+            None,
             ForestTaskInit::Regression,
             spec,
             pool,
@@ -8665,6 +10111,7 @@ impl ExactForestWorkspace {
             cut_selection: crate::impurity::CutSelection::Best,
             grad_hess_precision: GradHessPrecision::F64,
             honesty,
+            paired_group_size: None,
             leaf_membership: false,
             soft_binary_targets,
             zero_gain_balanced_tiebreak: false,
@@ -8679,6 +10126,76 @@ impl ExactForestWorkspace {
             feature_kinds,
             targets,
             sample_weight,
+            None,
+            ForestTaskInit::Classification(criterion),
+            spec,
+            pool,
+        )?;
+        Self::from_ctx(ctx, max_threads)
+    }
+
+    /// Pre-allocates an exact continuous `f64` ExtraTrees classification forest workspace.
+    ///
+    /// # Errors
+    /// Returns [`ArborError`] if inputs, feature kinds, targets, weights, or configuration are invalid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_new_extra_trees_classification(
+        view: RowBlockView<'_>,
+        feature_kinds: Option<&[FeatureKind]>,
+        targets: FloatSlice<'_>,
+        sample_weight: Option<FloatSlice<'_>>,
+        criterion: ClassificationCriterion,
+        n_trees: u32,
+        max_depth: Option<u32>,
+        min_samples_split: u32,
+        min_samples_leaf: u32,
+        max_features: MaxFeatures,
+        n_random_splits: u32,
+        bootstrap: bool,
+        honesty: Option<HonestConfig>,
+        soft_binary_targets: bool,
+        seed: u64,
+        max_threads: usize,
+        pool: &ThreadPool,
+    ) -> Result<Self> {
+        validate_workspace_params(
+            n_trees,
+            max_depth,
+            min_samples_split,
+            min_samples_leaf,
+            max_features,
+            Some(n_random_splits),
+            honesty,
+        )?;
+        let spec = ForestTrainSpec {
+            n_trees,
+            max_depth: max_depth.unwrap_or(MAX_FOREST_DEPTH),
+            min_samples_split,
+            min_samples_leaf,
+            max_features,
+            min_impurity_decrease: 0.0,
+            bootstrap,
+            max_samples: None,
+            oob_score: false,
+            cut_selection: CutSelection::ExtraRandom { n_random_splits },
+            grad_hess_precision: GradHessPrecision::F64,
+            honesty,
+            paired_group_size: None,
+            leaf_membership: false,
+            soft_binary_targets,
+            zero_gain_balanced_tiebreak: false,
+            determinism: DeterminismConfig {
+                seed,
+                deterministic: true,
+                ..DeterminismConfig::default()
+            },
+        };
+        let ctx = build_exact_shared_context(
+            view,
+            feature_kinds,
+            targets,
+            sample_weight,
+            None,
             ForestTaskInit::Classification(criterion),
             spec,
             pool,
@@ -8884,8 +10401,9 @@ pub struct NumericalSplitChoice {
 }
 
 /// Statically dispatched, zero-allocation custom numerical split rule for
-/// [`ExactCustomForestBuilder`].
-pub trait ExactSplitRule: Send + Sync {
+/// [`ExactCustomForestBuilder`], optionally parameterized by an arbitrary read-only `&Ctx: Sync`
+/// payload (defaulting to `Ctx = ()` for context-free rules).
+pub trait ExactSplitRule<Ctx: Sync = ()>: Send + Sync {
     /// Per-worker reusable scratch buffer pre-allocated once per worker thread.
     type Scratch: Send;
     /// Custom rule error type returned through [`CustomFitError::Rule`].
@@ -8900,10 +10418,11 @@ pub trait ExactSplitRule: Send + Sync {
         max_node_samples: usize,
     ) -> core::result::Result<Self::Scratch, Self::Error>;
 
-    /// Prepares node-level state in `scratch` before candidate feature scans.
+    /// Prepares node-level state in `scratch` before candidate feature scans (context-free hook).
     ///
     /// Returning `Ok(false)` terminates growth at this node (making it a leaf) without scanning
-    /// any candidate features.
+    /// any candidate features. Rules carrying a non-unit `Ctx` may implement
+    /// [`Self::prepare_node_with_ctx`] directly.
     ///
     /// # Errors
     /// Returns `Self::Error` if node preparation fails.
@@ -8911,10 +10430,31 @@ pub trait ExactSplitRule: Send + Sync {
         &self,
         node: &NodeSplitContext<'_>,
         scratch: &mut Self::Scratch,
-    ) -> core::result::Result<bool, Self::Error>;
+    ) -> core::result::Result<bool, Self::Error> {
+        let _ = (node, scratch);
+        Ok(true)
+    }
 
-    /// Evaluates a single sorted numerical feature at `node`, returning `Ok(Some(choice))` for
-    /// the best feasible cut on this feature or `Ok(None)` if no cut is admissible.
+    /// Context-aware node preparation hook receiving the shared read-only `&Ctx: Sync` payload.
+    ///
+    /// Defaults to forwarding to [`Self::prepare_node`].
+    ///
+    /// # Errors
+    /// Returns `Self::Error` if node preparation fails.
+    fn prepare_node_with_ctx(
+        &self,
+        node: &NodeSplitContext<'_>,
+        ctx: &Ctx,
+        scratch: &mut Self::Scratch,
+    ) -> core::result::Result<bool, Self::Error> {
+        let _ = ctx;
+        self.prepare_node(node, scratch)
+    }
+
+    /// Evaluates a single sorted numerical feature at `node` (context-free hook), returning
+    /// `Ok(Some(choice))` for the best feasible cut on this feature or `Ok(None)` if no cut is
+    /// admissible. Rules carrying a non-unit `Ctx` may implement [`Self::score_feature_with_ctx`]
+    /// directly.
     ///
     /// # Errors
     /// Returns `Self::Error` if scoring encounters a rule-specific failure.
@@ -8923,7 +10463,27 @@ pub trait ExactSplitRule: Send + Sync {
         node: &NodeSplitContext<'_>,
         feature: &SortedNumericalFeature<'_>,
         scratch: &mut Self::Scratch,
-    ) -> core::result::Result<Option<NumericalSplitChoice>, Self::Error>;
+    ) -> core::result::Result<Option<NumericalSplitChoice>, Self::Error> {
+        let _ = (node, feature, scratch);
+        Ok(None)
+    }
+
+    /// Context-aware feature scoring hook receiving the shared read-only `&Ctx: Sync` payload.
+    ///
+    /// Defaults to forwarding to [`Self::score_feature`].
+    ///
+    /// # Errors
+    /// Returns `Self::Error` if scoring encounters a rule-specific failure.
+    fn score_feature_with_ctx(
+        &self,
+        node: &NodeSplitContext<'_>,
+        feature: &SortedNumericalFeature<'_>,
+        ctx: &Ctx,
+        scratch: &mut Self::Scratch,
+    ) -> core::result::Result<Option<NumericalSplitChoice>, Self::Error> {
+        let _ = ctx;
+        self.score_feature(node, feature, scratch)
+    }
 }
 
 /// Externally supplied per-tree row assignment for [`ExactCustomForestBuilder`].
@@ -9015,6 +10575,9 @@ pub struct ExactCustomForestBuilder {
     pub max_features: MaxFeatures,
     /// Minimum split score required to accept a candidate split (`>= 0.0`, finite, default `0.0`).
     pub min_split_score: f64,
+    /// Optional paired half-sample group size (`>= 2`, must divide `n_trees`) when generating
+    /// sample plans via [`TreeSamplePlan`].
+    pub paired_group_size: Option<usize>,
     /// Whether to retain compact CSR leaf membership for kernel weights (default `true`).
     pub leaf_membership: bool,
     /// Thread-pool parallelism settings.
@@ -9032,6 +10595,7 @@ impl Default for ExactCustomForestBuilder {
             min_samples_leaf: 1,
             max_features: MaxFeatures::All,
             min_split_score: 0.0,
+            paired_group_size: None,
             leaf_membership: true,
             parallelism: ParallelismConfig::default(),
             determinism: DeterminismConfig::default(),
@@ -9088,6 +10652,13 @@ impl ExactCustomForestBuilder {
     #[inline]
     pub const fn with_min_split_score(mut self, min_split_score: f64) -> Self {
         self.min_split_score = min_split_score;
+        self
+    }
+
+    /// Sets the optional paired half-sample group size (`>= 2`, must divide `n_trees`).
+    #[inline]
+    pub fn with_paired_group_size(mut self, paired_group_size: impl Into<Option<usize>>) -> Self {
+        self.paired_group_size = paired_group_size.into();
         self
     }
 
@@ -9157,18 +10728,20 @@ impl ExactCustomForestBuilder {
                 reason: format!("must be finite and >= 0.0, got {}", self.min_split_score),
             });
         }
+        validate_paired_group_size(self.paired_group_size, self.n_trees)?;
         self.parallelism.validate()?;
         self.determinism.validate()?;
         Ok(())
     }
 
-    /// Fits a custom-rule forest over `view` using externally provided per-tree `sample_splits`.
+    /// Fits a custom-rule forest over `view` using externally provided per-tree `sample_splits`
+    /// and a context-free rule (`Ctx = ()`).
     ///
     /// # Errors
     /// Returns [`CustomFitError::Arbor`] on validation/data errors or [`CustomFitError::Rule`]
     /// for rule failures (deterministically reporting the lowest failing `tree_idx` across
     /// thread counts).
-    pub fn fit_block<R: ExactSplitRule>(
+    pub fn fit_block<R: ExactSplitRule<()>>(
         &self,
         view: RowBlockView<'_>,
         sample_splits: &[TreeSampleSplit<'_>],
@@ -9176,29 +10749,110 @@ impl ExactCustomForestBuilder {
         sample_weight: Option<WeightSlice<'_>>,
         leaf_targets: Option<&[f64]>,
     ) -> core::result::Result<FittedExactCustomForest, CustomFitError<R::Error>> {
+        self.fit_block_with_ctx(view, sample_splits, rule, &(), sample_weight, leaf_targets)
+    }
+
+    /// Fits a custom-rule forest over `view` using externally provided per-tree `sample_splits`
+    /// and an arbitrary read-only `&Ctx: Sync` payload.
+    ///
+    /// # Errors
+    /// Returns [`CustomFitError::Arbor`] on validation/data errors or [`CustomFitError::Rule`]
+    /// for rule failures (deterministically reporting the lowest failing `tree_idx` across
+    /// thread counts).
+    pub fn fit_block_with_ctx<Ctx: Sync, R: ExactSplitRule<Ctx>>(
+        &self,
+        view: RowBlockView<'_>,
+        sample_splits: &[TreeSampleSplit<'_>],
+        rule: &R,
+        ctx: &Ctx,
+        sample_weight: Option<WeightSlice<'_>>,
+        leaf_targets: Option<&[f64]>,
+    ) -> core::result::Result<FittedExactCustomForest, CustomFitError<R::Error>> {
         self.validate()?;
         let pool = ThreadPool::from_config(&self.parallelism)?;
-        self.fit_block_with_pool(
+        self.fit_block_with_ctx_and_pool(
             view,
             sample_splits,
             rule,
+            ctx,
             sample_weight,
             leaf_targets,
             &pool,
         )
     }
 
-    /// Fits a custom-rule forest over `view` using an existing [`ThreadPool`].
+    /// Fits a custom-rule forest over `view` using a materialized [`TreeSamplePlan`] (propagating
+    /// any [`TreeGroupProvenance`] onto the fitted model) and an arbitrary read-only `&Ctx: Sync`.
+    ///
+    /// # Errors
+    /// Returns [`CustomFitError::Arbor`] on validation/data errors or [`CustomFitError::Rule`]
+    /// for rule failures.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fit_block_with_plan_and_ctx<Ctx: Sync, R: ExactSplitRule<Ctx>>(
+        &self,
+        view: RowBlockView<'_>,
+        plan: &TreeSamplePlan,
+        rule: &R,
+        ctx: &Ctx,
+        sample_weight: Option<WeightSlice<'_>>,
+        leaf_targets: Option<&[f64]>,
+        pool: &ThreadPool,
+    ) -> core::result::Result<FittedExactCustomForest, CustomFitError<R::Error>> {
+        let splits = plan.as_sample_splits();
+        let mut fitted = self.fit_block_with_ctx_and_pool(
+            view,
+            &splits,
+            rule,
+            ctx,
+            sample_weight,
+            leaf_targets,
+            pool,
+        )?;
+        fitted.group_provenance = plan.group_provenance().cloned();
+        Ok(fitted)
+    }
+
+    /// Fits a custom-rule forest over `view` using an existing [`ThreadPool`] and a context-free
+    /// rule (`Ctx = ()`).
     ///
     /// # Errors
     /// Returns [`CustomFitError::Arbor`] on validation/data errors or [`CustomFitError::Rule`]
     /// for rule failures (deterministically reporting the lowest failing `tree_idx` across
     /// thread counts).
-    pub fn fit_block_with_pool<R: ExactSplitRule>(
+    pub fn fit_block_with_pool<R: ExactSplitRule<()>>(
         &self,
         view: RowBlockView<'_>,
         sample_splits: &[TreeSampleSplit<'_>],
         rule: &R,
+        sample_weight: Option<WeightSlice<'_>>,
+        leaf_targets: Option<&[f64]>,
+        pool: &ThreadPool,
+    ) -> core::result::Result<FittedExactCustomForest, CustomFitError<R::Error>> {
+        self.fit_block_with_ctx_and_pool(
+            view,
+            sample_splits,
+            rule,
+            &(),
+            sample_weight,
+            leaf_targets,
+            pool,
+        )
+    }
+
+    /// Fits a custom-rule forest over `view` using an existing [`ThreadPool`] and an arbitrary
+    /// read-only `&Ctx: Sync` payload.
+    ///
+    /// # Errors
+    /// Returns [`CustomFitError::Arbor`] on validation/data errors or [`CustomFitError::Rule`]
+    /// for rule failures (deterministically reporting the lowest failing `tree_idx` across
+    /// thread counts).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fit_block_with_ctx_and_pool<Ctx: Sync, R: ExactSplitRule<Ctx>>(
+        &self,
+        view: RowBlockView<'_>,
+        sample_splits: &[TreeSampleSplit<'_>],
+        rule: &R,
+        user_ctx: &Ctx,
         sample_weight: Option<WeightSlice<'_>>,
         leaf_targets: Option<&[f64]>,
         pool: &ThreadPool,
@@ -9253,6 +10907,7 @@ impl ExactCustomForestBuilder {
                     t,
                     sample_splits[t],
                     rule,
+                    user_ctx,
                     &master_rng,
                     ws,
                 )
@@ -9301,7 +10956,7 @@ impl ExactCustomForestBuilder {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
             else {
                 return Err(CustomFitError::Arbor(ArborError::InvalidData {
-                    context: "ExactCustomForestBuilder::fit_block_with_pool",
+                    context: "ExactCustomForestBuilder::fit_block_with_ctx_and_pool",
                     reason: format!("missing built custom tree slot {t}"),
                 }));
             };
@@ -9352,6 +11007,7 @@ impl ExactCustomForestBuilder {
             ensemble,
             feature_importances: mdi,
             leaf_membership,
+            group_provenance: None,
         })
     }
 }
@@ -9608,11 +11264,12 @@ struct CustomBuiltSlot {
     leaf_membership: Option<TreeLeafMembership>,
 }
 
-fn build_custom_tree_into_ws<R: ExactSplitRule>(
+fn build_custom_tree_into_ws<Ctx: Sync, R: ExactSplitRule<Ctx>>(
     ctx: &PreparedCustomContext,
     tree_idx: usize,
     split: TreeSampleSplit<'_>,
     rule: &R,
+    user_ctx: &Ctx,
     master_rng: &Xoshiro256PlusPlus,
     ws: &mut CustomWorkerWorkspace<R::Scratch>,
 ) -> core::result::Result<(), CustomFitError<R::Error>> {
@@ -9701,7 +11358,7 @@ fn build_custom_tree_into_ws<R: ExactSplitRule>(
             };
 
             let should_continue = rule
-                .prepare_node(&node_ctx, &mut ws.rule_scratch)
+                .prepare_node_with_ctx(&node_ctx, user_ctx, &mut ws.rule_scratch)
                 .map_err(CustomFitError::Rule)?;
             if !should_continue {
                 continue;
@@ -9767,7 +11424,12 @@ fn build_custom_tree_into_ws<R: ExactSplitRule>(
                 };
 
                 let choice_opt = rule
-                    .score_feature(&node_ctx_ref, &sorted_feat, &mut ws.rule_scratch)
+                    .score_feature_with_ctx(
+                        &node_ctx_ref,
+                        &sorted_feat,
+                        user_ctx,
+                        &mut ws.rule_scratch,
+                    )
                     .map_err(CustomFitError::Rule)?;
 
                 if let Some(choice) = choice_opt {
@@ -10241,14 +11903,15 @@ fn materialize_custom_slot<S>(
 
 /// Reusable zero-allocation workspace for verifying custom [`ExactSplitRule`] hot loops
 /// under `CountingAllocator`.
-pub struct ExactCustomForestWorkspace<R: ExactSplitRule> {
+pub struct ExactCustomForestWorkspace<R: ExactSplitRule<Ctx>, Ctx: Sync = ()> {
     ctx: PreparedCustomContext,
     workers: PerThreadScratch<Option<CustomWorkerWorkspace<R::Scratch>>>,
     stamp: Vec<u32>,
     stamp_gen: u32,
+    _ctx_marker: PhantomData<fn(&Ctx)>,
 }
 
-impl<R: ExactSplitRule> fmt::Debug for ExactCustomForestWorkspace<R> {
+impl<R: ExactSplitRule<Ctx>, Ctx: Sync> fmt::Debug for ExactCustomForestWorkspace<R, Ctx> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ExactCustomForestWorkspace")
             .field("n_trees", &self.ctx.builder.n_trees)
@@ -10259,14 +11922,58 @@ impl<R: ExactSplitRule> fmt::Debug for ExactCustomForestWorkspace<R> {
     }
 }
 
-impl<R: ExactSplitRule> ExactCustomForestWorkspace<R> {
-    /// Pre-allocates per-worker framework and custom rule scratch buffers.
+impl<R: ExactSplitRule<()>> ExactCustomForestWorkspace<R, ()> {
+    /// Pre-allocates per-worker framework and custom rule scratch buffers for a context-free rule.
     ///
     /// # Errors
     /// Returns [`CustomFitError::Arbor`] on validation failure or [`CustomFitError::Rule`] if
     /// [`ExactSplitRule::make_scratch`] fails.
     #[allow(clippy::too_many_arguments)]
     pub fn try_new(
+        builder: ExactCustomForestBuilder,
+        view: RowBlockView<'_>,
+        sample_splits: &[TreeSampleSplit<'_>],
+        rule: &R,
+        sample_weight: Option<WeightSlice<'_>>,
+        leaf_targets: Option<&[f64]>,
+        max_threads: usize,
+        pool: &ThreadPool,
+    ) -> core::result::Result<Self, CustomFitError<R::Error>> {
+        Self::try_new_with_ctx(
+            builder,
+            view,
+            sample_splits,
+            rule,
+            sample_weight,
+            leaf_targets,
+            max_threads,
+            pool,
+        )
+    }
+
+    /// Runs `n_trees` custom-rule tree builds into pre-allocated worker buffers with **zero
+    /// per-node / per-threshold heap allocations**, returning total compiled leaves.
+    ///
+    /// # Errors
+    /// Propagates [`CustomFitError::Arbor`] or [`CustomFitError::Rule`].
+    pub fn build_trees_zero_alloc(
+        &mut self,
+        sample_splits: &[TreeSampleSplit<'_>],
+        rule: &R,
+        pool: &ThreadPool,
+    ) -> core::result::Result<usize, CustomFitError<R::Error>> {
+        self.build_trees_zero_alloc_with_ctx(sample_splits, rule, &(), pool)
+    }
+}
+
+impl<Ctx: Sync, R: ExactSplitRule<Ctx>> ExactCustomForestWorkspace<R, Ctx> {
+    /// Pre-allocates per-worker framework and custom rule scratch buffers for a context-aware rule.
+    ///
+    /// # Errors
+    /// Returns [`CustomFitError::Arbor`] on validation failure or [`CustomFitError::Rule`] if
+    /// [`ExactSplitRule::make_scratch`] fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_new_with_ctx(
         builder: ExactCustomForestBuilder,
         view: RowBlockView<'_>,
         sample_splits: &[TreeSampleSplit<'_>],
@@ -10307,20 +12014,22 @@ impl<R: ExactSplitRule> ExactCustomForestWorkspace<R> {
             workers,
             stamp,
             stamp_gen: 0,
+            _ctx_marker: PhantomData,
         })
     }
 
-    /// Runs `n_trees` custom-rule tree builds into pre-allocated worker buffers with **zero
-    /// per-node / per-threshold heap allocations**, returning total compiled leaves.
+    /// Runs `n_trees` custom-rule tree builds with `&Ctx: Sync` into pre-allocated worker buffers
+    /// with **zero per-node / per-threshold heap allocations**, returning total compiled leaves.
     ///
     /// # Errors
     /// Propagates [`CustomFitError::Arbor`] (including invalid/oversized/overlapping
     /// `sample_splits`) or [`CustomFitError::Rule`] (deterministically lowest `tree_idx` error
     /// across thread counts).
-    pub fn build_trees_zero_alloc(
+    pub fn build_trees_zero_alloc_with_ctx(
         &mut self,
         sample_splits: &[TreeSampleSplit<'_>],
         rule: &R,
+        user_ctx: &Ctx,
         pool: &ThreadPool,
     ) -> core::result::Result<usize, CustomFitError<R::Error>> {
         let n_trees = self.ctx.builder.n_trees as usize;
@@ -10421,8 +12130,15 @@ impl<R: ExactSplitRule> ExactCustomForestWorkspace<R> {
                     if t >= min_failed.load(AtomicOrdering::Acquire) {
                         return;
                     }
-                    match build_custom_tree_into_ws(ctx, t, sample_splits[t], rule, &master_rng, ws)
-                    {
+                    match build_custom_tree_into_ws(
+                        ctx,
+                        t,
+                        sample_splits[t],
+                        rule,
+                        user_ctx,
+                        &master_rng,
+                        ws,
+                    ) {
                         Ok(()) => {
                             total_leaves.fetch_add(
                                 ws.compiled_num_leaves as usize,
@@ -10465,6 +12181,7 @@ pub struct FittedExactCustomForest {
     ensemble: TreeEnsemble,
     feature_importances: Vec<f64>,
     leaf_membership: Option<ForestLeafMembership>,
+    group_provenance: Option<TreeGroupProvenance>,
 }
 
 impl FittedExactCustomForest {
@@ -10519,6 +12236,12 @@ impl FittedExactCustomForest {
     #[inline]
     pub fn leaf_membership(&self) -> Option<&ForestLeafMembership> {
         self.leaf_membership.as_ref()
+    }
+
+    /// Returns paired half-sample group provenance when fitted from a paired [`TreeSamplePlan`].
+    #[inline]
+    pub fn group_provenance(&self) -> Option<&TreeGroupProvenance> {
+        self.group_provenance.as_ref()
     }
 
     /// Predicts a single `f32` row.
@@ -11039,6 +12762,7 @@ mod tests {
             cut_selection: crate::impurity::CutSelection::Best,
             grad_hess_precision: GradHessPrecision::F64,
             honesty: None,
+            paired_group_size: None,
             leaf_membership: false,
             soft_binary_targets: false,
             zero_gain_balanced_tiebreak: false,
@@ -11054,6 +12778,7 @@ mod tests {
                 RowBlockView::RowMajorF32(v),
                 None,
                 FloatSlice::from_f64(&y),
+                None,
                 None,
                 ForestTaskInit::Regression,
                 make_spec(),
@@ -11074,6 +12799,7 @@ mod tests {
                 RowBlockView::RowMajorF32(v),
                 None,
                 FloatSlice::from_f64(&y),
+                None,
                 None,
                 ForestTaskInit::Regression,
                 make_spec(),
@@ -11100,6 +12826,7 @@ mod tests {
                 RowBlockView::RowMajorF32(v),
                 None,
                 FloatSlice::from_f64(&y),
+                None,
                 None,
                 ForestTaskInit::Classification(ClassificationCriterion::EntropyLn),
                 make_spec(),

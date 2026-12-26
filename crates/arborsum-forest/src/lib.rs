@@ -104,10 +104,12 @@
 pub mod builder;
 pub mod config;
 pub mod exact;
+pub mod histogram_custom;
 pub mod impurity;
 pub mod isolation;
 pub mod membership;
 pub mod models;
+pub mod sampling;
 
 pub use arborsum_core::{
     ArborError, BinMappers, BinningConfig, ColMajorView, CsrView, DeterminismConfig, FeatureKind,
@@ -119,12 +121,17 @@ pub use builder::{CompiledForestTreeBuf, ForestBuilderWorkspace};
 pub use config::{
     CartConfig, ClassificationCriterion, ExtraTreesConfig, ForestConfig, ForestFitOptions,
     HonestConfig, IsolationForestConfig, MAX_FOREST_DEPTH, MaxFeatures, RandomForestConfig,
-    RegressionCriterion, SplitStrategy, SubsampleSpec,
+    RegressionCriterion, SamplingStrategy, SplitStrategy, SubsampleSpec,
 };
 pub use exact::{
     CustomFitError, ExactCustomForestBuilder, ExactCustomForestWorkspace, ExactForestWorkspace,
     ExactSplitRule, FittedExactCustomForest, NodeSplitContext, NumericalSplitChoice,
     SortedNumericalFeature, TreeSampleSplit,
+};
+pub use histogram_custom::{
+    FeatureHistogramView, FittedHistogramCustomForest, HistogramCustomFitError,
+    HistogramCustomForestBuilder, HistogramCustomForestWorkspace, HistogramNodeContext,
+    HistogramSplitChoice, HistogramSplitKind, HistogramSplitRule, IdentityRelabeler, NodeRelabeler,
 };
 pub use impurity::{
     MAX_FOREST_CLASSES, MAX_RAW_CAT_BITSET_ID, MIN_SPLIT_GAIN_EPS, binary_entropy_ln_split_gain,
@@ -137,13 +144,14 @@ pub use isolation::{
     FittedIsolationForest, IsolationBuilderWorkspace, IsolationForest,
     anomaly_score_from_mean_path, average_path_length,
 };
-pub use membership::{ForestLeafMembership, SparseKernelWeights};
+pub use membership::{ForestLeafMembership, SparseKernelWeights, WeightedQuantileWorkspace};
 pub use models::{
     CartClassifier, CartRegressor, ExtraTreesClassifier, ExtraTreesRegressor, FittedCartClassifier,
     FittedCartRegressor, FittedExtraTreesClassifier, FittedExtraTreesRegressor,
     FittedRandomForestClassifier, FittedRandomForestRegressor, RandomForestClassifier,
     RandomForestRegressor,
 };
+pub use sampling::{TreeGroupProvenance, TreeSamplePlan};
 
 #[cfg(test)]
 mod tests {
@@ -172,8 +180,14 @@ mod tests {
         assert_send_sync::<IsolationForest>();
         assert_send_sync::<FittedIsolationForest>();
         assert_send_sync::<FittedExactCustomForest>();
+        assert_send_sync::<FittedHistogramCustomForest>();
         assert_send_sync::<ForestLeafMembership>();
         assert_send_sync::<SparseKernelWeights>();
+        assert_send_sync::<WeightedQuantileWorkspace>();
+        assert_send_sync::<SamplingStrategy>();
+        assert_send_sync::<TreeGroupProvenance>();
+        assert_send_sync::<TreeSamplePlan>();
+        assert_send_sync::<IdentityRelabeler>();
         assert_send_sync::<ExactForestWorkspace>();
     }
 

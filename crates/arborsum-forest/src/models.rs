@@ -33,6 +33,7 @@ use crate::membership::{
     ForestLeafMembership, PARALLEL_KERNEL_MIN_WORK, SparseKernelWeights, eval_kernel_weights_block,
     eval_kernel_weights_row_into, eval_leaf_id_unchecked_inf,
 };
+use crate::sampling::{SamplingStrategy, TreeGroupProvenance};
 
 /// Minimum `(rows * trees)` work units before convenience allocating predict methods spawn a
 /// configured thread pool rather than running inline on the calling thread.
@@ -78,6 +79,7 @@ struct FittedRegressorCore {
     node_impurities: Vec<f64>,
     tree_node_offsets: Vec<usize>,
     leaf_membership: Option<ForestLeafMembership>,
+    group_provenance: Option<TreeGroupProvenance>,
     parallelism: ParallelismConfig,
 }
 
@@ -96,6 +98,7 @@ impl FittedRegressorCore {
             node_impurities: output.node_impurities,
             tree_node_offsets: output.tree_node_offsets,
             leaf_membership: output.leaf_membership,
+            group_provenance: output.group_provenance,
             parallelism,
         }
     }
@@ -160,6 +163,7 @@ struct FittedClassifierCore {
     node_impurities: Vec<f64>,
     tree_node_offsets: Vec<usize>,
     leaf_membership: Option<ForestLeafMembership>,
+    group_provenance: Option<TreeGroupProvenance>,
     parallelism: ParallelismConfig,
 }
 
@@ -185,6 +189,7 @@ impl FittedClassifierCore {
             node_impurities: output.node_impurities,
             tree_node_offsets: output.tree_node_offsets,
             leaf_membership: output.leaf_membership,
+            group_provenance: output.group_provenance,
             parallelism,
         }
     }
@@ -1401,6 +1406,7 @@ impl CartRegressor {
             cut_selection: CutSelection::Best,
             grad_hess_precision: self.config.grad_hess_precision,
             honesty: self.config.honesty,
+            paired_group_size: None,
             leaf_membership: self.config.leaf_membership,
             soft_binary_targets: false,
             zero_gain_balanced_tiebreak: self.config.zero_gain_balanced_tiebreak,
@@ -1428,13 +1434,24 @@ impl CartRegressor {
                     &self.config.determinism,
                     pool,
                 )?;
-                self.fit_quantized_targets_with_pool(
+                let out = fit_forest_quantized(
                     &dataset,
                     &mappers,
                     targets,
                     options.sample_weight,
+                    options.sampling_strategy,
+                    ForestTaskInit::Regression,
+                    self.train_spec(),
                     pool,
-                )
+                )?;
+                Ok(FittedCartRegressor {
+                    config: self.config,
+                    core: FittedRegressorCore::from_output(
+                        Some(mappers),
+                        self.config.parallelism,
+                        out,
+                    ),
+                })
             }
             SplitStrategy::Exact => {
                 let out = fit_forest_exact(
@@ -1442,6 +1459,7 @@ impl CartRegressor {
                     options.feature_kinds,
                     targets,
                     options.sample_weight,
+                    options.sampling_strategy,
                     ForestTaskInit::Regression,
                     self.train_spec(),
                     pool,
@@ -1474,6 +1492,7 @@ impl CartRegressor {
             mappers,
             targets,
             sample_weight,
+            None,
             ForestTaskInit::Regression,
             self.train_spec(),
             pool,
@@ -1552,6 +1571,7 @@ impl CartClassifier {
             cut_selection: CutSelection::Best,
             grad_hess_precision: self.config.grad_hess_precision,
             honesty: self.config.honesty,
+            paired_group_size: None,
             leaf_membership: self.config.leaf_membership,
             soft_binary_targets: self.config.soft_binary_targets,
             zero_gain_balanced_tiebreak: self.config.zero_gain_balanced_tiebreak,
@@ -1579,13 +1599,26 @@ impl CartClassifier {
                     &self.config.determinism,
                     pool,
                 )?;
-                self.fit_quantized_targets_with_pool(
+                let out = fit_forest_quantized(
                     &dataset,
                     &mappers,
                     targets,
                     options.sample_weight,
+                    options.sampling_strategy,
+                    ForestTaskInit::Classification(self.criterion),
+                    self.train_spec(),
                     pool,
-                )
+                )?;
+                Ok(FittedCartClassifier {
+                    config: self.config,
+                    core: FittedClassifierCore::from_output(
+                        self.criterion,
+                        1,
+                        Some(mappers),
+                        self.config.parallelism,
+                        out,
+                    ),
+                })
             }
             SplitStrategy::Exact => {
                 let out = fit_forest_exact(
@@ -1593,6 +1626,7 @@ impl CartClassifier {
                     options.feature_kinds,
                     targets,
                     options.sample_weight,
+                    options.sampling_strategy,
                     ForestTaskInit::Classification(self.criterion),
                     self.train_spec(),
                     pool,
@@ -1631,6 +1665,7 @@ impl CartClassifier {
             mappers,
             targets,
             sample_weight,
+            None,
             ForestTaskInit::Classification(self.criterion),
             self.train_spec(),
             pool,
@@ -1707,6 +1742,7 @@ impl RandomForestRegressor {
             cut_selection: CutSelection::Best,
             grad_hess_precision: self.config.grad_hess_precision,
             honesty: self.config.honesty,
+            paired_group_size: self.config.paired_group_size,
             leaf_membership: self.config.leaf_membership,
             soft_binary_targets: false,
             zero_gain_balanced_tiebreak: self.config.zero_gain_balanced_tiebreak,
@@ -1734,11 +1770,12 @@ impl RandomForestRegressor {
                     &self.config.determinism,
                     pool,
                 )?;
-                self.fit_quantized_targets_with_pool(
+                self.fit_quantized_targets_with_sampling_pool(
                     &dataset,
                     &mappers,
                     targets,
                     options.sample_weight,
+                    options.sampling_strategy,
                     pool,
                 )
             }
@@ -1748,6 +1785,7 @@ impl RandomForestRegressor {
                     options.feature_kinds,
                     targets,
                     options.sample_weight,
+                    options.sampling_strategy,
                     ForestTaskInit::Regression,
                     self.train_spec(),
                     pool,
@@ -1774,12 +1812,38 @@ impl RandomForestRegressor {
         sample_weight: Option<WeightSlice<'_>>,
         pool: &ThreadPool,
     ) -> Result<FittedRandomForestRegressor> {
+        self.fit_quantized_targets_with_sampling_pool(
+            dataset,
+            mappers,
+            targets,
+            sample_weight,
+            None,
+            pool,
+        )
+    }
+
+    /// Fits a Random Forest regressor from a pre-quantized [`QuantizedDataset`] with an explicit
+    /// [`SamplingStrategy`] using `pool`.
+    ///
+    /// # Errors
+    /// Returns [`ArborError::InvalidConfig`] if `split_strategy == SplitStrategy::Exact`, or any
+    /// data/validation error.
+    pub fn fit_quantized_targets_with_sampling_pool(
+        &self,
+        dataset: &QuantizedDataset,
+        mappers: &BinMappers,
+        targets: TargetSlice<'_>,
+        sample_weight: Option<WeightSlice<'_>>,
+        sampling_strategy: Option<&SamplingStrategy>,
+        pool: &ThreadPool,
+    ) -> Result<FittedRandomForestRegressor> {
         reject_quantized_for_exact(self.config.split_strategy)?;
         let out = fit_forest_quantized(
             dataset,
             mappers,
             targets,
             sample_weight,
+            sampling_strategy,
             ForestTaskInit::Regression,
             self.train_spec(),
             pool,
@@ -1823,6 +1887,12 @@ impl FittedRandomForestRegressor {
     #[inline]
     pub fn oob_predictions(&self) -> Option<&[f64]> {
         self.core.oob_predictions.as_deref()
+    }
+
+    /// Returns paired half-sample group provenance when `paired_group_size` was enabled.
+    #[inline]
+    pub fn group_provenance(&self) -> Option<&TreeGroupProvenance> {
+        self.core.group_provenance.as_ref()
     }
 }
 
@@ -1872,6 +1942,7 @@ impl RandomForestClassifier {
             cut_selection: CutSelection::Best,
             grad_hess_precision: self.config.grad_hess_precision,
             honesty: self.config.honesty,
+            paired_group_size: self.config.paired_group_size,
             leaf_membership: self.config.leaf_membership,
             soft_binary_targets: self.config.soft_binary_targets,
             zero_gain_balanced_tiebreak: self.config.zero_gain_balanced_tiebreak,
@@ -1899,11 +1970,12 @@ impl RandomForestClassifier {
                     &self.config.determinism,
                     pool,
                 )?;
-                self.fit_quantized_targets_with_pool(
+                self.fit_quantized_targets_with_sampling_pool(
                     &dataset,
                     &mappers,
                     targets,
                     options.sample_weight,
+                    options.sampling_strategy,
                     pool,
                 )
             }
@@ -1913,6 +1985,7 @@ impl RandomForestClassifier {
                     options.feature_kinds,
                     targets,
                     options.sample_weight,
+                    options.sampling_strategy,
                     ForestTaskInit::Classification(self.criterion),
                     self.train_spec(),
                     pool,
@@ -1945,12 +2018,38 @@ impl RandomForestClassifier {
         sample_weight: Option<WeightSlice<'_>>,
         pool: &ThreadPool,
     ) -> Result<FittedRandomForestClassifier> {
+        self.fit_quantized_targets_with_sampling_pool(
+            dataset,
+            mappers,
+            targets,
+            sample_weight,
+            None,
+            pool,
+        )
+    }
+
+    /// Fits a Random Forest classifier from a pre-quantized [`QuantizedDataset`] with an explicit
+    /// [`SamplingStrategy`] using `pool`.
+    ///
+    /// # Errors
+    /// Returns [`ArborError::InvalidConfig`] if `split_strategy == SplitStrategy::Exact`, or any
+    /// data/validation error.
+    pub fn fit_quantized_targets_with_sampling_pool(
+        &self,
+        dataset: &QuantizedDataset,
+        mappers: &BinMappers,
+        targets: TargetSlice<'_>,
+        sample_weight: Option<WeightSlice<'_>>,
+        sampling_strategy: Option<&SamplingStrategy>,
+        pool: &ThreadPool,
+    ) -> Result<FittedRandomForestClassifier> {
         reject_quantized_for_exact(self.config.split_strategy)?;
         let out = fit_forest_quantized(
             dataset,
             mappers,
             targets,
             sample_weight,
+            sampling_strategy,
             ForestTaskInit::Classification(self.criterion),
             self.train_spec(),
             pool,
@@ -1995,6 +2094,12 @@ impl FittedRandomForestClassifier {
     #[inline]
     pub fn oob_decision_function(&self) -> Option<&[f64]> {
         self.core.oob_decision_function.as_deref()
+    }
+
+    /// Returns paired half-sample group provenance when `paired_group_size` was enabled.
+    #[inline]
+    pub fn group_provenance(&self) -> Option<&TreeGroupProvenance> {
+        self.core.group_provenance.as_ref()
     }
 }
 
@@ -2042,6 +2147,7 @@ impl ExtraTreesRegressor {
             },
             grad_hess_precision: self.config.grad_hess_precision,
             honesty: self.config.honesty,
+            paired_group_size: self.config.paired_group_size,
             leaf_membership: self.config.leaf_membership,
             soft_binary_targets: false,
             zero_gain_balanced_tiebreak: false,
@@ -2060,27 +2166,49 @@ impl ExtraTreesRegressor {
         options: ForestFitOptions<'_>,
         pool: &ThreadPool,
     ) -> Result<FittedExtraTreesRegressor> {
-        let (dataset, mappers) = quantize_for_fit(
-            view,
-            options,
-            &self.config.binning,
-            &self.config.determinism,
-            pool,
-        )?;
-        self.fit_quantized_targets_with_pool(
-            &dataset,
-            &mappers,
-            targets,
-            options.sample_weight,
-            pool,
-        )
+        match self.config.split_strategy {
+            SplitStrategy::Histogram => {
+                let (dataset, mappers) = quantize_for_fit(
+                    view,
+                    options,
+                    &self.config.binning,
+                    &self.config.determinism,
+                    pool,
+                )?;
+                self.fit_quantized_targets_with_sampling_pool(
+                    &dataset,
+                    &mappers,
+                    targets,
+                    options.sample_weight,
+                    options.sampling_strategy,
+                    pool,
+                )
+            }
+            SplitStrategy::Exact => {
+                let out = fit_forest_exact(
+                    view,
+                    options.feature_kinds,
+                    targets,
+                    options.sample_weight,
+                    options.sampling_strategy,
+                    ForestTaskInit::Regression,
+                    self.train_spec(),
+                    pool,
+                )?;
+                Ok(FittedExtraTreesRegressor {
+                    config: self.config,
+                    core: FittedRegressorCore::from_output(None, self.config.parallelism, out),
+                })
+            }
+        }
     }
 
     /// Fits an ExtraTrees regressor from a pre-quantized [`QuantizedDataset`] and [`TargetSlice`]
     /// using `pool`.
     ///
     /// # Errors
-    /// Returns [`ArborError`] on invalid data, targets, weights, or configuration.
+    /// Returns [`ArborError::InvalidConfig`] if `split_strategy == SplitStrategy::Exact`, or any
+    /// data/validation error.
     pub fn fit_quantized_targets_with_pool(
         &self,
         dataset: &QuantizedDataset,
@@ -2089,11 +2217,38 @@ impl ExtraTreesRegressor {
         sample_weight: Option<WeightSlice<'_>>,
         pool: &ThreadPool,
     ) -> Result<FittedExtraTreesRegressor> {
+        self.fit_quantized_targets_with_sampling_pool(
+            dataset,
+            mappers,
+            targets,
+            sample_weight,
+            None,
+            pool,
+        )
+    }
+
+    /// Fits an ExtraTrees regressor from a pre-quantized [`QuantizedDataset`] with an explicit
+    /// [`SamplingStrategy`] using `pool`.
+    ///
+    /// # Errors
+    /// Returns [`ArborError::InvalidConfig`] if `split_strategy == SplitStrategy::Exact`, or any
+    /// data/validation error.
+    pub fn fit_quantized_targets_with_sampling_pool(
+        &self,
+        dataset: &QuantizedDataset,
+        mappers: &BinMappers,
+        targets: TargetSlice<'_>,
+        sample_weight: Option<WeightSlice<'_>>,
+        sampling_strategy: Option<&SamplingStrategy>,
+        pool: &ThreadPool,
+    ) -> Result<FittedExtraTreesRegressor> {
+        reject_quantized_for_exact(self.config.split_strategy)?;
         let out = fit_forest_quantized(
             dataset,
             mappers,
             targets,
             sample_weight,
+            sampling_strategy,
             ForestTaskInit::Regression,
             self.train_spec(),
             pool,
@@ -2135,6 +2290,12 @@ impl FittedExtraTreesRegressor {
     #[inline]
     pub fn oob_predictions(&self) -> Option<&[f64]> {
         self.core.oob_predictions.as_deref()
+    }
+
+    /// Returns paired half-sample group provenance when `paired_group_size` was enabled.
+    #[inline]
+    pub fn group_provenance(&self) -> Option<&TreeGroupProvenance> {
+        self.core.group_provenance.as_ref()
     }
 }
 
@@ -2185,6 +2346,7 @@ impl ExtraTreesClassifier {
             },
             grad_hess_precision: self.config.grad_hess_precision,
             honesty: self.config.honesty,
+            paired_group_size: self.config.paired_group_size,
             leaf_membership: self.config.leaf_membership,
             soft_binary_targets: self.config.soft_binary_targets,
             zero_gain_balanced_tiebreak: false,
@@ -2203,27 +2365,55 @@ impl ExtraTreesClassifier {
         options: ForestFitOptions<'_>,
         pool: &ThreadPool,
     ) -> Result<FittedExtraTreesClassifier> {
-        let (dataset, mappers) = quantize_for_fit(
-            view,
-            options,
-            &self.config.binning,
-            &self.config.determinism,
-            pool,
-        )?;
-        self.fit_quantized_targets_with_pool(
-            &dataset,
-            &mappers,
-            targets,
-            options.sample_weight,
-            pool,
-        )
+        match self.config.split_strategy {
+            SplitStrategy::Histogram => {
+                let (dataset, mappers) = quantize_for_fit(
+                    view,
+                    options,
+                    &self.config.binning,
+                    &self.config.determinism,
+                    pool,
+                )?;
+                self.fit_quantized_targets_with_sampling_pool(
+                    &dataset,
+                    &mappers,
+                    targets,
+                    options.sample_weight,
+                    options.sampling_strategy,
+                    pool,
+                )
+            }
+            SplitStrategy::Exact => {
+                let out = fit_forest_exact(
+                    view,
+                    options.feature_kinds,
+                    targets,
+                    options.sample_weight,
+                    options.sampling_strategy,
+                    ForestTaskInit::Classification(self.criterion),
+                    self.train_spec(),
+                    pool,
+                )?;
+                Ok(FittedExtraTreesClassifier {
+                    config: self.config,
+                    core: FittedClassifierCore::from_output(
+                        self.criterion,
+                        self.config.n_trees as usize,
+                        None,
+                        self.config.parallelism,
+                        out,
+                    ),
+                })
+            }
+        }
     }
 
     /// Fits an ExtraTrees classifier from a pre-quantized [`QuantizedDataset`] and [`TargetSlice`]
     /// using `pool`.
     ///
     /// # Errors
-    /// Returns [`ArborError`] on invalid data, targets, weights, or configuration.
+    /// Returns [`ArborError::InvalidConfig`] if `split_strategy == SplitStrategy::Exact`, or any
+    /// data/validation error.
     pub fn fit_quantized_targets_with_pool(
         &self,
         dataset: &QuantizedDataset,
@@ -2232,11 +2422,38 @@ impl ExtraTreesClassifier {
         sample_weight: Option<WeightSlice<'_>>,
         pool: &ThreadPool,
     ) -> Result<FittedExtraTreesClassifier> {
+        self.fit_quantized_targets_with_sampling_pool(
+            dataset,
+            mappers,
+            targets,
+            sample_weight,
+            None,
+            pool,
+        )
+    }
+
+    /// Fits an ExtraTrees classifier from a pre-quantized [`QuantizedDataset`] with an explicit
+    /// [`SamplingStrategy`] using `pool`.
+    ///
+    /// # Errors
+    /// Returns [`ArborError::InvalidConfig`] if `split_strategy == SplitStrategy::Exact`, or any
+    /// data/validation error.
+    pub fn fit_quantized_targets_with_sampling_pool(
+        &self,
+        dataset: &QuantizedDataset,
+        mappers: &BinMappers,
+        targets: TargetSlice<'_>,
+        sample_weight: Option<WeightSlice<'_>>,
+        sampling_strategy: Option<&SamplingStrategy>,
+        pool: &ThreadPool,
+    ) -> Result<FittedExtraTreesClassifier> {
+        reject_quantized_for_exact(self.config.split_strategy)?;
         let out = fit_forest_quantized(
             dataset,
             mappers,
             targets,
             sample_weight,
+            sampling_strategy,
             ForestTaskInit::Classification(self.criterion),
             self.train_spec(),
             pool,
@@ -2280,6 +2497,12 @@ impl FittedExtraTreesClassifier {
     #[inline]
     pub fn oob_decision_function(&self) -> Option<&[f64]> {
         self.core.oob_decision_function.as_deref()
+    }
+
+    /// Returns paired half-sample group provenance when `paired_group_size` was enabled.
+    #[inline]
+    pub fn group_provenance(&self) -> Option<&TreeGroupProvenance> {
+        self.core.group_provenance.as_ref()
     }
 }
 
