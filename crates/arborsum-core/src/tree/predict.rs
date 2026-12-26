@@ -9659,7 +9659,8 @@ impl TreeEnsemble {
         if self.is_fast_numerical() {
             if num_outputs == 1 {
                 let base_score = base_scores[0];
-                if !any_tree_uses_array_scratch(trees, n_rows.min(max_chunk_rows)) {
+                let effective_tile = n_rows.min(max_chunk_rows);
+                if !any_tree_uses_array_scratch(trees, effective_tile) {
                     parallel_for_each_row_out_with(
                         pool,
                         n_rows,
@@ -9678,6 +9679,81 @@ impl TreeEnsemble {
                                 chunk_start,
                                 chunk,
                             );
+                        },
+                    );
+                    return Ok(());
+                }
+                #[cfg(target_arch = "x86_64")]
+                if effective_tile < ARRAY_TREE_MAX_MIN_TILE_ROWS
+                    && let Some((data, n_cols)) = matrix.row_major_f32()
+                    && n_cols <= (i32::MAX as usize) / 8
+                    && std::arch::is_x86_feature_detected!("avx2")
+                {
+                    parallel_for_each_row_out_with(
+                        pool,
+                        n_rows,
+                        1,
+                        min_grain,
+                        max_chunk_rows,
+                        out,
+                        || (FlatArrayTreeF32::empty(), [0u32; ARRAY_TREE_MAX_HEAP_NODES]),
+                        |(arr, src_nodes), chunk_start, chunk| {
+                            if chunk.is_empty() {
+                                return;
+                            }
+                            chunk.fill(base_score);
+                            let tile_rows = chunk.len();
+                            assert!(
+                                chunk_start
+                                    .checked_add(tile_rows)
+                                    .is_some_and(|end| end <= matrix.n_rows()),
+                                "validated numerical tile row bounds violated"
+                            );
+                            for tree in trees {
+                                let nodes = tree.nodes();
+                                let d = tree.max_depth();
+                                if d == 0 {
+                                    let leaf_val = nodes[0].threshold_or_value;
+                                    for acc in chunk.iter_mut() {
+                                        *acc += leaf_val;
+                                    }
+                                    continue;
+                                }
+                                assert!(
+                                    tree.n_features() <= n_cols,
+                                    "validated numerical tile feature bounds violated"
+                                );
+                                if d <= ARRAY_TREE_MAX_DEPTH as u32
+                                    && tile_rows >= array_tree_min_tile_rows(d)
+                                {
+                                    let any_dr =
+                                        arr.load_from_flat_tree(nodes, d as usize, src_nodes);
+                                    avx2_array_f32::eval_loaded_scalar(
+                                        arr,
+                                        d as usize,
+                                        any_dr,
+                                        data,
+                                        n_cols,
+                                        chunk_start,
+                                        chunk,
+                                    );
+                                } else {
+                                    #[allow(unsafe_code)]
+                                    // SAFETY: Upfront `assert!`s prove row/feature bounds and
+                                    // `tree` is validated fast-numerical.
+                                    unsafe {
+                                        eval_pointer_tree_tile_scalar_auto(
+                                            tree,
+                                            matrix,
+                                            chunk_start,
+                                            chunk,
+                                        )
+                                    };
+                                }
+                            }
+                            if !raw_margin {
+                                apply_post_transform_scalar(post_transform, chunk);
+                            }
                         },
                     );
                     return Ok(());
@@ -14617,6 +14693,162 @@ end of trees
                 .unwrap();
             assert_eq!(out_wc[r].to_bits(), single.to_bits());
             assert_eq!(out_ws[r].to_bits(), single.to_bits());
+        }
+    }
+
+    #[test]
+    fn micro_batch_compact_avx2_f32_mixed_depth_zero_ulp_parity() {
+        use crate::rng::SplitMix64;
+
+        let mut rng = SplitMix64::new(0xB64_5EED);
+        let n_cols = 20usize;
+
+        // Mix stump (d=0), shallow (d=3), d=6 (complete FlatArrayTreeF32), and deep (d=8, pointer
+        // fallback at B < 128) with both `<=` and `<` and mixed `default_left`.
+        let mut trees = Vec::new();
+        trees.push(
+            FlatTree::try_new(n_cols, &[TreeNode::leaf(0.125, 0, 0)], None, Vec::new()).unwrap(),
+        );
+        for &(target_depth, strict_lt) in
+            &[(3u32, false), (6u32, false), (6u32, true), (8u32, true)]
+        {
+            struct Tmp {
+                depth: u32,
+                is_leaf: bool,
+                feat: u32,
+                thr: f64,
+                def_left: bool,
+                left: u32,
+                right: u32,
+                val: f64,
+            }
+            let mut tmp = vec![Tmp {
+                depth: 0,
+                is_leaf: true,
+                feat: 0,
+                thr: 0.0,
+                def_left: true,
+                left: 0,
+                right: 0,
+                val: 0.0,
+            }];
+            let mut leaves = vec![0usize];
+            for _ in 0..30 {
+                let eligible: Vec<usize> = leaves
+                    .iter()
+                    .copied()
+                    .filter(|&i| tmp[i].depth < target_depth)
+                    .collect();
+                if eligible.is_empty() {
+                    break;
+                }
+                let pick = eligible[(rng.next_u64() as usize) % eligible.len()];
+                let d = tmp[pick].depth;
+                let li = tmp.len() as u32;
+                let ri = li + 1;
+                tmp[pick].is_leaf = false;
+                tmp[pick].feat = ((rng.next_u64() as usize) % n_cols) as u32;
+                tmp[pick].thr = ((rng.next_u64() as f64) / (u64::MAX as f64)) * 2.0 - 1.0;
+                tmp[pick].def_left = (rng.next_u64() & 1) == 0;
+                tmp[pick].left = li;
+                tmp[pick].right = ri;
+                for _ in 0..2 {
+                    tmp.push(Tmp {
+                        depth: d + 1,
+                        is_leaf: true,
+                        feat: 0,
+                        thr: 0.0,
+                        def_left: true,
+                        left: 0,
+                        right: 0,
+                        val: ((rng.next_u64() & 0xFFFF) as f64 / 65536.0) - 0.5,
+                    });
+                }
+                leaves.retain(|&x| x != pick);
+                leaves.push(li as usize);
+                leaves.push(ri as usize);
+            }
+            let mut leaf_id = 0u32;
+            let nodes: Vec<TreeNode> = tmp
+                .into_iter()
+                .map(|t| {
+                    if t.is_leaf {
+                        let id = leaf_id;
+                        leaf_id += 1;
+                        TreeNode::leaf(t.val, id, t.depth as u8)
+                    } else if strict_lt {
+                        TreeNode::numerical_split_with_flags(
+                            t.feat,
+                            t.thr,
+                            t.left,
+                            t.right,
+                            t.def_left,
+                            true,
+                            false,
+                            t.depth as u8,
+                        )
+                    } else {
+                        TreeNode::numerical_split(
+                            t.feat,
+                            t.thr,
+                            t.left,
+                            t.right,
+                            t.def_left,
+                            t.depth as u8,
+                        )
+                    }
+                })
+                .collect();
+            trees.push(FlatTree::try_new(n_cols, &nodes, None, Vec::new()).unwrap());
+        }
+
+        let ens = TreeEnsemble::try_new(n_cols, vec![0.25], PostTransform::Sigmoid, trees).unwrap();
+        let mut x: Vec<f32> = (0..96 * n_cols)
+            .map(|i| {
+                if i % 13 == 0 {
+                    f32::NAN
+                } else if i % 17 == 0 {
+                    -0.0_f32
+                } else {
+                    ((rng.next_u64() as f64) / (u64::MAX as f64)) as f32 * 2.0 - 1.0
+                }
+            })
+            .collect();
+        x[1] = f32::MIN_POSITIVE;
+        x[2] = -f32::MIN_POSITIVE;
+
+        let pool = ThreadPool::new(2).unwrap();
+        let batch_sizes: &[usize] = if cfg!(miri) {
+            &[16usize, 24]
+        } else {
+            &[16usize, 32, 64, 96]
+        };
+        for &b in batch_sizes {
+            let rv = RowMajorView::try_new(&x[..b * n_cols], b, n_cols).unwrap();
+            for &raw_margin in &[true, false] {
+                let mut out_seq = vec![0.0_f64; b];
+                let mut out_par = vec![0.0_f64; b];
+                ens.predict_block_seq_into(RowBlockView::from(rv), raw_margin, &mut out_seq)
+                    .unwrap();
+                ens.predict_block_into(RowBlockView::from(rv), raw_margin, &mut out_par, &pool)
+                    .unwrap();
+                for r in 0..b {
+                    let row = &x[r * n_cols..(r + 1) * n_cols];
+                    let expected = if raw_margin {
+                        ens.predict_row_raw_f32(row).unwrap()
+                    } else {
+                        ens.predict_row_f32(row).unwrap()
+                    };
+                    if raw_margin || !cfg!(miri) {
+                        assert_eq!(out_seq[r].to_bits(), expected.to_bits());
+                        assert_eq!(out_par[r].to_bits(), expected.to_bits());
+                    } else {
+                        // Miri injects deliberate non-deterministic ULP jitter into `f64::exp()`.
+                        assert!((out_seq[r] - expected).abs() <= 1e-12);
+                        assert!((out_par[r] - expected).abs() <= 1e-12);
+                    }
+                }
+            }
         }
     }
 }

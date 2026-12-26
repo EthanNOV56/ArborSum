@@ -19,19 +19,19 @@ use crate::parallel::topology::CpuTopology;
 /// Maximum supported worker-pool thread count.
 pub const MAX_POOL_THREADS: usize = 4096;
 
-/// Default active wait iterations (tight spin + cooperative scheduler yield) before parking
+/// Default active wait iterations (tight spin + terminal cooperative yield) before parking
 /// on an OS condition variable.
 ///
 /// Uses a portable three-phase backoff:
-/// 1. Tight user-space `core::hint::spin_loop()` (`<= 256` iterations, `0` syscalls) for
-///    sub-microsecond L3-coherent barrier handoffs;
-/// 2. Cooperative backoff (`thread::yield_now()` interleaved every `32` `spin_loop()` hints
-///    up to `DEFAULT_SPIN_ITERS = 2_048`) so preempted or oversubscribed sibling threads get
-///    scheduled immediately without paying full `futex`/`Condvar` sleep-wake latency on
-///    short hybrid-core skew;
+/// 1. Tight user-space `core::hint::spin_loop()` (`min(spin_iters - 1, TIGHT_SPIN_CAP)`,
+///    `32_767` iterations at default `32_768`, `0` syscalls) so normal multi-core and hybrid-core
+///    barrier skew completes without kernel `sched_yield` migration/contention or `futex` latency;
+/// 2. Cooperative yield (`thread::yield_now()` at the end of the active budget, or every `1_024`
+///    steps if a caller explicitly configures `spin_iters > TIGHT_SPIN_CAP + 1`) so preempted or
+///    oversubscribed sibling threads get scheduled cleanly before parking;
 /// 3. OS condition-variable sleep (`0%` idle CPU) once the active budget expires.
 #[cfg(not(miri))]
-pub const DEFAULT_SPIN_ITERS: u32 = 2_048;
+pub const DEFAULT_SPIN_ITERS: u32 = 32_768;
 
 /// Reduced active wait iterations under Miri so interpreter execution exercises all three phases
 /// (tight spin, `yield_now()`, and condition-variable parking) without excessive overhead.
@@ -40,19 +40,19 @@ pub const DEFAULT_SPIN_ITERS: u32 = 4;
 
 /// Maximum pure user-space `spin_loop()` iterations in Phase 1 before Phase 2 cooperative
 /// `thread::yield_now()` backoff begins.
-const TIGHT_SPIN_CAP: u32 = 256;
+const TIGHT_SPIN_CAP: u32 = 32_767;
 
-/// Power-of-2 bitmask controlling `spin_loop()` stride (`32` steps) between `thread::yield_now()`
+/// Power-of-2 bitmask controlling `spin_loop()` stride (`1_024` steps) between `thread::yield_now()`
 /// calls during Phase 2 cooperative backoff.
-const YIELD_SPIN_MASK: u32 = 31;
+const YIELD_SPIN_MASK: u32 = 1_023;
 
 /// Executes one portable active-wait step (`0 <= spins_used < spin_iters` with `spin_iters > 0`):
 /// pure user-space `spin_loop()` during Phase 1 (`spins_used < tight_limit`), transitioning into
-/// periodic `thread::yield_now()` during Phase 2 so OS-preempted or oversubscribed peers can run
-/// without starving behind non-yielding busy loops.
+/// cooperative `thread::yield_now()` at the tail of the active wait budget so OS-preempted or
+/// oversubscribed peers can run without causing mid-barrier `sched_yield` storms.
 #[inline]
 fn backoff_step(spins_used: u32, spin_iters: u32) {
-    let tight_limit = (spin_iters >> 2).clamp(1, TIGHT_SPIN_CAP);
+    let tight_limit = spin_iters.saturating_sub(1).min(TIGHT_SPIN_CAP);
     if spins_used < tight_limit || ((spins_used - tight_limit) & YIELD_SPIN_MASK) != 0 {
         core::hint::spin_loop();
     } else {
