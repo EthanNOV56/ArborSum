@@ -2218,3 +2218,91 @@ fn large_batch_shared_topology_and_large_tree_adaptive_batch_zero_ulp_oracle() {
         ));
     }
 }
+
+#[test]
+fn micro_batch_no_nan_and_mixed_default_zero_ulp_oracle() {
+    let _guard = shared_test_guard();
+    let mut rng = Xoshiro256PlusPlus::from_seed(0x0024_B326_4001);
+    const N_COLS: usize = 32;
+    let adversarial_thresholds = [
+        -f64::from(f32::MAX) * 2.0,
+        f64::from(f32::MIN),
+        -1.5,
+        -1e-50,
+        -0.0,
+        0.0,
+        1e-50,
+        f64::from(f32::from_bits(1)),
+        0.25,
+        1.5,
+        f64::from(f32::MAX),
+        f64::from(f32::MAX) * 2.0,
+        f64::INFINITY,
+    ];
+    let mut trees = Vec::new();
+    for (i, &depth) in [0usize, 1, 2, 3, 4, 5, 6, 6, 6, 7, 8].iter().enumerate() {
+        let cmp = match i % 3 {
+            0 => CmpMode::Le,
+            1 => CmpMode::Lt,
+            _ => CmpMode::Mixed,
+        };
+        trees.push(build_numerical_tree(
+            &mut rng,
+            N_COLS,
+            depth,
+            cmp,
+            DefaultDir::Mixed,
+            i % 2 == 0,
+            &adversarial_thresholds,
+            0.5,
+        ));
+    }
+    let ens = TreeEnsemble::try_new(N_COLS, vec![0.125], PostTransform::Identity, trees).unwrap();
+    let pool4 = ThreadPool::new(4).unwrap();
+
+    #[cfg(miri)]
+    let batch_sizes: &[usize] = &[1, 8, 16, 32, 64];
+    #[cfg(not(miri))]
+    let batch_sizes: &[usize] = &[1, 8, 15, 16, 24, 31, 32, 48, 63, 64, 65, 96, 128];
+
+    for has_nan in [false, true] {
+        let mut x32 = vec![0.0_f32; 128 * N_COLS];
+        for (idx, slot) in x32.iter_mut().enumerate() {
+            let u = rng.next_f64();
+            *slot = if has_nan && (idx % 37 == 0) {
+                f32::NAN
+            } else if idx % 19 == 0 {
+                -0.0_f32
+            } else if idx % 23 == 0 {
+                f32::from_bits(1)
+            } else if idx % 29 == 0 {
+                -f32::from_bits(1)
+            } else if idx % 31 == 0 {
+                f32::MAX
+            } else if idx % 41 == 0 {
+                f32::MIN
+            } else {
+                ((u - 0.5) * 4.0) as f32
+            };
+        }
+        let x64: Vec<f64> = x32.iter().map(|&v| f64::from(v)).collect();
+
+        for &b in batch_sizes {
+            let mut oracle = vec![0.0_f64; b];
+            for r in 0..b {
+                oracle[r] =
+                    oracle_eval_ensemble_row(&ens, &x64[r * N_COLS..(r + 1) * N_COLS], false)[0];
+            }
+            let rv = RowMajorView::try_new(&x32[..b * N_COLS], b, N_COLS).unwrap();
+            let mut out_seq = vec![0.0_f64; b];
+            let mut out_par = vec![0.0_f64; b];
+            ens.predict_block_seq_into(RowBlockView::from(rv), false, &mut out_seq)
+                .unwrap();
+            ens.predict_block_into(RowBlockView::from(rv), false, &mut out_par, &pool4)
+                .unwrap();
+            let tag = format!("micro B={b} has_nan={has_nan}");
+            assert_bits_eq(&out_seq, &oracle, &format!("{tag} seq"));
+            assert_bits_eq(&out_par, &oracle, &format!("{tag} 4T"));
+        }
+    }
+}

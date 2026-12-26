@@ -1872,3 +1872,174 @@ fn oblivious_vector_and_issue20_zero_alloc_gate() {
         "expected 0 heap allocations and 0 reallocations across all Oblivious / Vector-Leaf / #20 hot paths, got allocs={allocs}, reallocs={reallocs}"
     );
 }
+
+#[test]
+fn predict_leaf_matrix_batched_transpose_all_layouts_and_counts_zero_ulp_oracle() {
+    let _guard = shared_test_guard();
+    let mut rng = Xoshiro256PlusPlus::from_seed(0x0024_1EA7_F001);
+    const N_COLS: usize = 12;
+    #[cfg(miri)]
+    const N_ROWS: usize = 35;
+    #[cfg(not(miri))]
+    const N_ROWS: usize = 147;
+    let thresholds = [-1.5, -0.25, 0.0, 0.25, 1.5, f64::INFINITY];
+
+    let mut x32 = vec![0.0_f32; N_ROWS * N_COLS];
+    for (i, slot) in x32.iter_mut().enumerate() {
+        *slot = if i % 43 == 0 {
+            f32::NAN
+        } else {
+            ((rng.next_f64() - 0.5) * 4.0) as f32
+        };
+    }
+    let x64: Vec<f64> = x32.iter().map(|&v| f64::from(v)).collect();
+    let stride = N_ROWS + 11;
+    let cm32 = to_col_major(&x32, N_ROWS, N_COLS, stride, f32::INFINITY);
+    let cm64 = to_col_major(&x64, N_ROWS, N_COLS, stride, f64::NEG_INFINITY);
+    let (indptr32, indices32, vals32) = to_csr_f32(&x32, N_ROWS, N_COLS);
+    let (indptr64, indices64, vals64) = to_csr_f64(&x64, N_ROWS, N_COLS);
+
+    let rm32_v = RowMajorView::try_new(&x32, N_ROWS, N_COLS).unwrap();
+    let rm64_v = RowMajorView::try_new(&x64, N_ROWS, N_COLS).unwrap();
+    let cm32_v = ColMajorView::try_new_strided(&cm32, N_ROWS, N_COLS, stride).unwrap();
+    let cm64_v = ColMajorView::try_new_strided(&cm64, N_ROWS, N_COLS, stride).unwrap();
+    let csr32_v = CsrView::try_new(N_ROWS, N_COLS, &indptr32, &indices32, &vals32).unwrap();
+    let csr64_v = CsrView::try_new(N_ROWS, N_COLS, &indptr64, &indices64, &vals64).unwrap();
+
+    let pool1 = ThreadPool::new(1).unwrap();
+    let pool4 = ThreadPool::new(4).unwrap();
+
+    // Exercise exact 8-tree transpose, partial `< 8` tail, and multi-32-tree block boundary.
+    #[cfg(miri)]
+    let tree_counts: &[usize] = &[7, 9];
+    #[cfg(not(miri))]
+    let tree_counts: &[usize] = &[1, 7, 8, 9, 30, 35];
+    for &n_trees in tree_counts {
+        // 1. Oblivious ensemble (both uniform depth=6 and mixed depths 0..=9).
+        for uniform in [true, false] {
+            let ob_trees: Vec<ObliviousTree> = (0..n_trees)
+                .map(|t| {
+                    let d = if uniform { 6 } else { t % 10 };
+                    build_oblivious_numerical_tree(
+                        &mut rng,
+                        N_COLS,
+                        d,
+                        1,
+                        &thresholds,
+                        0.5,
+                        true,
+                        true,
+                        false,
+                    )
+                })
+                .collect();
+            let ob_ens = TreeEnsemble::from_oblivious(
+                N_COLS,
+                vec![0.0],
+                PostTransform::Identity,
+                1,
+                ob_trees.clone(),
+            )
+            .unwrap();
+
+            let mut expected = vec![0u32; N_ROWS * n_trees];
+            for r in 0..N_ROWS {
+                let row = &x64[r * N_COLS..(r + 1) * N_COLS];
+                for (t, tree) in ob_trees.iter().enumerate() {
+                    expected[r * n_trees + t] = oracle_eval_oblivious_leaf(tree, row);
+                }
+            }
+
+            let mut out_seq = vec![0u32; N_ROWS * n_trees];
+            let mut out_1t = vec![0u32; N_ROWS * n_trees];
+            let mut out_4t = vec![0u32; N_ROWS * n_trees];
+            for (v_name, view) in [
+                ("rm32", RowBlockView::from(rm32_v)),
+                ("rm64", RowBlockView::from(rm64_v)),
+                ("cm32", RowBlockView::from(cm32_v)),
+                ("cm64", RowBlockView::from(cm64_v)),
+                ("csr32", RowBlockView::from(csr32_v)),
+                ("csr64", RowBlockView::from(csr64_v)),
+            ] {
+                ob_ens
+                    .predict_leaf_matrix_seq_into(view, &mut out_seq)
+                    .unwrap();
+                ob_ens
+                    .predict_leaf_matrix_into(view, &mut out_1t, &pool1)
+                    .unwrap();
+                ob_ens
+                    .predict_leaf_matrix_into(view, &mut out_4t, &pool4)
+                    .unwrap();
+                assert_eq!(
+                    out_seq, expected,
+                    "ob T={n_trees} uniform={uniform} {v_name} seq"
+                );
+                assert_eq!(
+                    out_1t, expected,
+                    "ob T={n_trees} uniform={uniform} {v_name} 1T"
+                );
+                assert_eq!(
+                    out_4t, expected,
+                    "ob T={n_trees} uniform={uniform} {v_name} 4T"
+                );
+            }
+        }
+
+        // 2. FlatTree ensemble mixing stumps (`d=0`), AVX2 (`d in 1..=6`), and deep (`d=8`).
+        let flat_trees: Vec<FlatTree> = (0..n_trees)
+            .map(|t| {
+                let d = match t % 5 {
+                    0 => 0,
+                    1 => 3,
+                    2 => 5,
+                    3 => 6,
+                    _ => 8,
+                };
+                build_oblivious_numerical_tree(
+                    &mut rng,
+                    N_COLS,
+                    d,
+                    1,
+                    &thresholds,
+                    0.5,
+                    true,
+                    true,
+                    false,
+                )
+                .to_flat_tree()
+                .unwrap()
+            })
+            .collect();
+        let flat_ens = TreeEnsemble::try_new(
+            N_COLS,
+            vec![0.0],
+            PostTransform::Identity,
+            flat_trees.clone(),
+        )
+        .unwrap();
+        let mut expected = vec![0u32; N_ROWS * n_trees];
+        for r in 0..N_ROWS {
+            let row = &x64[r * N_COLS..(r + 1) * N_COLS];
+            for (t, tree) in flat_trees.iter().enumerate() {
+                expected[r * n_trees + t] = oracle_eval_flat_leaf(tree, row);
+            }
+        }
+        let mut out_seq = vec![0u32; N_ROWS * n_trees];
+        let mut out_4t = vec![0u32; N_ROWS * n_trees];
+        for (v_name, view) in [
+            ("rm32", RowBlockView::from(rm32_v)),
+            ("rm64", RowBlockView::from(rm64_v)),
+            ("cm32", RowBlockView::from(cm32_v)),
+            ("csr32", RowBlockView::from(csr32_v)),
+        ] {
+            flat_ens
+                .predict_leaf_matrix_seq_into(view, &mut out_seq)
+                .unwrap();
+            flat_ens
+                .predict_leaf_matrix_into(view, &mut out_4t, &pool4)
+                .unwrap();
+            assert_eq!(out_seq, expected, "flat T={n_trees} {v_name} seq");
+            assert_eq!(out_4t, expected, "flat T={n_trees} {v_name} 4T");
+        }
+    }
+}
