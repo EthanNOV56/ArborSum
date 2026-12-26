@@ -67,8 +67,21 @@ const F32_ORDER_KEY_ZERO: u32 = 0x8000_0000;
 /// Minimum `(rows * trees)` work units before convenience allocating predict methods spawn a pool.
 const CONVENIENCE_PARALLEL_PREDICT_WORK: usize = 8_192;
 
-/// Maximum stack-allocated worker slots for parallel CART exact feature evaluation.
-const MAX_CART_WORKERS: usize = 64;
+/// Minimum node sample count before intra-node feature-parallel CART evaluation is considered.
+const MIN_PARALLEL_CART_NODE_SAMPLES: usize = 256;
+
+/// Minimum estimated element-pass work units per active worker thread (`16_384` operations,
+/// ~35 µs of L1/L2 compute) required to amortize fork-join barrier synchronization, cross-core
+/// cache-line fills, and dynamic work-stealing tail quantization.
+const MIN_EXACT_CART_WORK_PER_THREAD: usize = 16_384;
+
+/// Minimum matrix cell count per active worker thread (`32_768` cells = `128 KiB` `f32` /
+/// `256 KiB` `f64`) before parallelizing RowMajor-to-ColMajor transposition.
+const MIN_EXACT_TRANSPOSE_CELLS_PER_THREAD: usize = 32_768;
+
+/// Minimum estimated sort work units per active worker thread (`32_768` `n * log2(n)` / radix
+/// operations) before parallelizing upfront column presorting.
+const MIN_EXACT_PRESORT_WORK_PER_THREAD: usize = 32_768;
 
 // ============================================================================
 // Shared ExactDataset & Hybrid Presort / L1d Per-Node Extraction
@@ -381,8 +394,12 @@ impl ExactDataset {
             RowBlockView::RowMajorF32(v) => {
                 let data = v.data();
                 let mut col_keys = vec![0u32; total_cells];
-                let active_t = pool.num_threads().min(n_cols).max(1);
-                if active_t <= 1 || total_cells < 16_384 {
+                let active_t = pool
+                    .num_threads()
+                    .min(n_cols)
+                    .min(total_cells / MIN_EXACT_TRANSPOSE_CELLS_PER_THREAD)
+                    .max(1);
+                if active_t <= 1 {
                     const TILE_R: usize = 64;
                     let mut r0 = 0usize;
                     while r0 < n_rows {
@@ -409,7 +426,7 @@ impl ExactDataset {
                         slots.push(Mutex::new(Some((c_cur, c_cnt, mine))));
                         c_cur += c_cnt;
                     }
-                    pool.broadcast(|tid, _| {
+                    pool.broadcast_up_to(active_t, |tid, _| {
                         if let Some(cell) = slots.get(tid)
                             && let Some((c_start, c_cnt, dst)) = cell
                                 .lock()
@@ -437,8 +454,12 @@ impl ExactDataset {
             RowBlockView::RowMajorF64(v) => {
                 let data = v.data();
                 let mut col_values = vec![0.0_f64; total_cells];
-                let active_t = pool.num_threads().min(n_cols).max(1);
-                if active_t <= 1 || total_cells < 16_384 {
+                let active_t = pool
+                    .num_threads()
+                    .min(n_cols)
+                    .min(total_cells / MIN_EXACT_TRANSPOSE_CELLS_PER_THREAD)
+                    .max(1);
+                if active_t <= 1 {
                     const TILE_R: usize = 64;
                     let mut r0 = 0usize;
                     while r0 < n_rows {
@@ -465,7 +486,7 @@ impl ExactDataset {
                         slots.push(Mutex::new(Some((c_cur, c_cnt, mine))));
                         c_cur += c_cnt;
                     }
-                    pool.broadcast(|tid, _| {
+                    pool.broadcast_up_to(active_t, |tid, _| {
                         if let Some(cell) = slots.get(tid)
                             && let Some((c_start, c_cnt, dst)) = cell
                                 .lock()
@@ -623,37 +644,127 @@ impl ExactDataset {
             }
         }
 
-        // Build shared presorted finite row indices in parallel only when enabled and within budget.
+        // Build shared presorted finite row indices only when enabled and within budget,
+        // sizing worker threads proportionally to total column-sort work.
+        let num_presort_cols = kinds
+            .iter()
+            .filter(|&&k| matches!(k, FeatureKind::Numerical))
+            .count();
         let use_presort = enable_presort
+            && num_presort_cols > 0
             && n_rows >= MIN_PRESORT_ROWS
             && total_cells
                 .checked_mul(core::mem::size_of::<u32>())
                 .is_some_and(|bytes| bytes <= MAX_PRESORT_BYTES);
 
         let (presorted_finite_rows, presorted_offsets) = if use_presort {
-            let per_col_slots: Vec<Mutex<Vec<u32>>> =
-                (0..n_cols).map(|_| Mutex::new(Vec::new())).collect();
-            pool.for_each_dynamic(n_cols, 1, |_tid, crange| {
-                for c in crange {
-                    if !matches!(kinds[c], FeatureKind::Numerical) {
-                        continue;
+            let per_col_work = exact_feature_sort_work(
+                matches!(storage, ExactColStorage::F32(_)),
+                n_rows,
+                n_rows,
+                false,
+            );
+            let total_presort_work = num_presort_cols.saturating_mul(per_col_work);
+            let presort_threads = pool
+                .num_threads()
+                .min(num_presort_cols)
+                .min(total_presort_work / MIN_EXACT_PRESORT_WORK_PER_THREAD)
+                .max(1);
+
+            if presort_threads <= 1 {
+                let mut offsets = Vec::with_capacity(n_cols + 1);
+                offsets.push(0usize);
+                let mut flat = Vec::with_capacity(num_presort_cols.saturating_mul(n_rows));
+                match &storage {
+                    ExactColStorage::F32(keys) => {
+                        let mut packed = Vec::with_capacity(n_rows);
+                        let mut tmp = vec![0u64; n_rows];
+                        for (c, &kind) in kinds.iter().enumerate() {
+                            if matches!(kind, FeatureKind::Numerical) {
+                                let col = &keys[c * n_rows..(c + 1) * n_rows];
+                                packed.clear();
+                                for (r, &k) in col.iter().enumerate() {
+                                    if k != F32_ORDER_KEY_NAN {
+                                        packed.push((u64::from(k) << 32) | (r as u64));
+                                    }
+                                }
+                                let n_fin = packed.len();
+                                let sorted =
+                                    sort_packed_u64_by_hi32(&mut packed, &mut tmp[..n_fin]);
+                                flat.extend(sorted.iter().map(|&p| p as u32));
+                            }
+                            offsets.push(flat.len());
+                        }
                     }
-                    let rows = match &storage {
-                        ExactColStorage::F32(keys) => {
+                    ExactColStorage::F64(vals) => {
+                        let mut pairs = Vec::with_capacity(n_rows);
+                        for (c, &kind) in kinds.iter().enumerate() {
+                            if matches!(kind, FeatureKind::Numerical) {
+                                let col = &vals[c * n_rows..(c + 1) * n_rows];
+                                pairs.clear();
+                                for (r, &v) in col.iter().enumerate() {
+                                    if !v.is_nan() {
+                                        pairs.push(ValPos {
+                                            val: v,
+                                            local_pos: r as u32,
+                                        });
+                                    }
+                                }
+                                pairs.sort_unstable_by(|a, b| {
+                                    a.val
+                                        .total_cmp(&b.val)
+                                        .then_with(|| a.local_pos.cmp(&b.local_pos))
+                                });
+                                flat.extend(pairs.iter().map(|vp| vp.local_pos));
+                            }
+                            offsets.push(flat.len());
+                        }
+                    }
+                }
+                (flat, offsets)
+            } else {
+                let per_col_slots: Vec<Mutex<Vec<u32>>> =
+                    (0..n_cols).map(|_| Mutex::new(Vec::new())).collect();
+                let next_col = AtomicUsize::new(0);
+                pool.broadcast_up_to(presort_threads, |_tid, _| match &storage {
+                    ExactColStorage::F32(keys) => {
+                        let mut packed = Vec::with_capacity(n_rows);
+                        let mut tmp = vec![0u64; n_rows];
+                        loop {
+                            let c = next_col.fetch_add(1, AtomicOrdering::Relaxed);
+                            if c >= n_cols {
+                                break;
+                            }
+                            if !matches!(kinds[c], FeatureKind::Numerical) {
+                                continue;
+                            }
                             let col = &keys[c * n_rows..(c + 1) * n_rows];
-                            let mut packed = Vec::with_capacity(n_rows);
+                            packed.clear();
                             for (r, &k) in col.iter().enumerate() {
                                 if k != F32_ORDER_KEY_NAN {
                                     packed.push((u64::from(k) << 32) | (r as u64));
                                 }
                             }
-                            let mut tmp = vec![0u64; packed.len()];
-                            let sorted = sort_packed_u64_by_hi32(&mut packed, &mut tmp);
-                            sorted.iter().map(|&p| p as u32).collect()
+                            let n_fin = packed.len();
+                            let sorted = sort_packed_u64_by_hi32(&mut packed, &mut tmp[..n_fin]);
+                            let rows: Vec<u32> = sorted.iter().map(|&p| p as u32).collect();
+                            *per_col_slots[c]
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = rows;
                         }
-                        ExactColStorage::F64(vals) => {
+                    }
+                    ExactColStorage::F64(vals) => {
+                        let mut pairs = Vec::with_capacity(n_rows);
+                        loop {
+                            let c = next_col.fetch_add(1, AtomicOrdering::Relaxed);
+                            if c >= n_cols {
+                                break;
+                            }
+                            if !matches!(kinds[c], FeatureKind::Numerical) {
+                                continue;
+                            }
                             let col = &vals[c * n_rows..(c + 1) * n_rows];
-                            let mut pairs = Vec::with_capacity(n_rows);
+                            pairs.clear();
                             for (r, &v) in col.iter().enumerate() {
                                 if !v.is_nan() {
                                     pairs.push(ValPos {
@@ -667,31 +778,31 @@ impl ExactDataset {
                                     .total_cmp(&b.val)
                                     .then_with(|| a.local_pos.cmp(&b.local_pos))
                             });
-                            pairs.iter().map(|vp| vp.local_pos).collect()
+                            let rows: Vec<u32> = pairs.iter().map(|vp| vp.local_pos).collect();
+                            *per_col_slots[c]
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = rows;
                         }
-                    };
-                    *per_col_slots[c]
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = rows;
+                    }
+                });
+                let mut offsets = Vec::with_capacity(n_cols + 1);
+                offsets.push(0usize);
+                let mut total_len = 0usize;
+                let mut cols_vec = Vec::with_capacity(n_cols);
+                for slot in per_col_slots {
+                    let v = slot
+                        .into_inner()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    total_len += v.len();
+                    offsets.push(total_len);
+                    cols_vec.push(v);
                 }
-            });
-            let mut offsets = Vec::with_capacity(n_cols + 1);
-            offsets.push(0usize);
-            let mut total_len = 0usize;
-            let mut cols_vec = Vec::with_capacity(n_cols);
-            for slot in per_col_slots {
-                let v = slot
-                    .into_inner()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                total_len += v.len();
-                offsets.push(total_len);
-                cols_vec.push(v);
+                let mut flat = Vec::with_capacity(total_len);
+                for v in cols_vec {
+                    flat.extend_from_slice(&v);
+                }
+                (flat, offsets)
             }
-            let mut flat = Vec::with_capacity(total_len);
-            for v in cols_vec {
-                flat.extend_from_slice(&v);
-            }
-            (flat, offsets)
         } else {
             (Vec::new(), Vec::new())
         };
@@ -4645,13 +4756,126 @@ fn can_exact_node_split(
     }
 }
 
+/// Monotonically non-decreasing per-feature extraction/sort operation estimate for `m_entries`
+/// active node entries over a dataset of `n_rows` rows.
+#[inline]
+fn exact_feature_sort_work(
+    is_f32: bool,
+    n_rows: usize,
+    m_entries: usize,
+    use_presort: bool,
+) -> usize {
+    let m = m_entries.max(1);
+    if use_presort {
+        n_rows.saturating_add(m)
+    } else if is_f32 {
+        let log2_m = (m.max(2).ilog2() as usize).max(1);
+        let cmp_work = m.saturating_mul(log2_m);
+        if m >= RADIX_SORT_MIN_LEN {
+            // Continuous monotone upper cap matching 4-pass 8-bit / 3-pass 11-bit radix passes.
+            cmp_work.min(m.saturating_mul(4).saturating_add(1_024))
+        } else {
+            cmp_work
+        }
+    } else {
+        let log2_m = (m.max(2).ilog2() as usize).max(1);
+        m.saturating_mul(2).saturating_mul(log2_m)
+    }
+}
+
+/// Per-sample tie-grouping and impurity-scoring operation multiplier for `task`.
+#[inline]
+fn exact_feature_score_mult(task: ForestTask) -> usize {
+    match task {
+        ForestTask::Regression
+        | ForestTask::BinaryClassification(ClassificationCriterion::Gini) => 2,
+        ForestTask::BinaryClassification(
+            ClassificationCriterion::Entropy | ClassificationCriterion::EntropyLn,
+        ) => 8,
+        ForestTask::MulticlassClassification {
+            criterion: ClassificationCriterion::Gini,
+            num_classes,
+        } => 2usize.saturating_add(num_classes),
+        ForestTask::MulticlassClassification {
+            criterion: ClassificationCriterion::Entropy | ClassificationCriterion::EntropyLn,
+            num_classes,
+        } => 2usize.saturating_add(num_classes.saturating_mul(6)),
+    }
+}
+
+/// Computes the work-proportional active worker count (`1..=pool_threads.min(n_nt)`) for
+/// intra-node feature-parallel Exact CART split evaluation at a single node.
+#[inline]
+fn exact_cart_node_threads(
+    ctx: &ExactSharedContext,
+    pool_threads: usize,
+    m_entries: usize,
+    sample_count: usize,
+    use_presort: bool,
+) -> usize {
+    let n_nt = ctx.dataset.non_trivial_features.len();
+    if ctx.mtry < n_nt
+        || pool_threads <= 1
+        || n_nt < 2
+        || sample_count < MIN_PARALLEL_CART_NODE_SAMPLES
+    {
+        return 1;
+    }
+    let sort_work = exact_feature_sort_work(
+        ctx.dataset.is_f32(),
+        ctx.dataset.n_rows,
+        m_entries,
+        use_presort,
+    );
+    let score_mult = exact_feature_score_mult(ctx.task);
+    let cat_extra = ctx.dataset.max_cat_cardinality.min(sample_count);
+    let score_work = sample_count
+        .max(m_entries)
+        .saturating_add(cat_extra)
+        .saturating_mul(score_mult);
+    let per_feat_work = sort_work.saturating_add(score_work);
+    let total_work = n_nt.saturating_mul(per_feat_work);
+    let work_threads = total_work / MIN_EXACT_CART_WORK_PER_THREAD;
+    pool_threads.min(n_nt).min(work_threads).max(1)
+}
+
+/// Monotone upper bound on [`exact_cart_node_threads`] across all nodes of a single-tree build
+/// for `ctx` when executed on a pool with up to `max_pool_threads` threads.
+#[inline]
+fn max_exact_cart_threads(ctx: &ExactSharedContext, max_pool_threads: usize) -> usize {
+    let max_m = ctx.n_struct;
+    if ctx.dataset.presorted_offsets.is_empty() {
+        return exact_cart_node_threads(ctx, max_pool_threads, max_m, max_m, false);
+    }
+    let t_presort = exact_cart_node_threads(ctx, max_pool_threads, max_m, max_m, true);
+    // Binary-search the largest `m_entries <= max_m` where `can_use_presort_for_node(m, true)` is false.
+    let mut lo = 0usize;
+    let mut hi = max_m;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if ctx.dataset.can_use_presort_for_node(mid, true) {
+            hi = mid - 1;
+        } else {
+            lo = mid;
+        }
+    }
+    if lo == 0 {
+        t_presort
+    } else {
+        let max_samples_no_presort = if ctx.spec.bootstrap { max_m } else { lo };
+        let t_no_presort =
+            exact_cart_node_threads(ctx, max_pool_threads, lo, max_samples_no_presort, false);
+        t_no_presort.max(t_presort)
+    }
+}
+
 /// Builds a single exact tree `tree_idx` into `ws.compiled_*` with **zero heap allocations**.
 fn build_exact_tree_into_ws(
     ctx: &ExactSharedContext,
     tree_idx: usize,
     master_rng: &Xoshiro256PlusPlus,
     ws: &mut ExactWorkerWorkspace,
-    cart_par_scratch: Option<&mut PerThreadScratch<ExactFeatureScratch>>,
+    cart_par_scratch: Option<&mut PerThreadScratch<Option<ExactFeatureScratch>>>,
     pool: &ThreadPool,
 ) -> Result<()> {
     let n_rows = ctx.dataset.n_rows;
@@ -4952,6 +5176,9 @@ fn build_exact_tree_into_ws(
         let use_all_ordered = ctx.mtry >= n_nt;
 
         let mut cart_par = cart_par_scratch;
+        let allocated_cart_t = cart_par
+            .as_ref()
+            .map_or(0, |ps| ps.iter().take_while(|slot| slot.is_some()).count());
 
         ws.dfs_stack.push(ExactDfsFrame {
             node_id: 0,
@@ -5011,43 +5238,65 @@ fn build_exact_tree_into_ws(
 
             ws.feat_scratch.reset_node();
 
-            let can_parallel_cart = use_all_ordered
-                && pool.num_threads() > 1
-                && n_nt >= 2
-                && (node.sample_count as usize) >= 256
-                && cart_par.is_some();
+            let active_t = if use_all_ordered && allocated_cart_t > 1 {
+                exact_cart_node_threads(
+                    ctx,
+                    pool.num_threads(),
+                    frame.len,
+                    node.sample_count as usize,
+                    use_presort,
+                )
+                .min(allocated_cart_t)
+            } else {
+                1
+            };
 
-            if can_parallel_cart {
-                let par_scratch = cart_par.as_deref_mut().expect("checked is_some");
-                let active_t = pool.num_threads().min(n_nt).min(MAX_CART_WORKERS);
-                for tid in 0..active_t {
-                    if let Some(s) = par_scratch.get_mut(tid) {
+            if active_t > 1 {
+                let par_scratch = cart_par.as_deref_mut().expect("allocated_cart_t > 1");
+                for slot_opt in par_scratch.iter_mut().take(active_t) {
+                    if let Some(s) = slot_opt.as_mut() {
                         s.reset_node();
                     }
                 }
+                let next_fi = AtomicUsize::new(0);
                 let row_mult_ref = ws.row_mult.as_slice();
-                par_scratch.for_each_dynamic(pool, n_nt, 1, |_tid, fs, frange| {
-                    for fi in frange {
-                        let feat_u32 = ctx.dataset.non_trivial_features[fi];
-                        let _ = evaluate_exact_feature(
-                            ctx,
-                            feat_u32,
-                            node_rows,
-                            packed_mult,
-                            use_presort,
-                            row_mult_ref,
-                            node.sum_hess,
-                            parent_entropy,
-                            inv_w_root,
-                            base_min_imp,
-                            allow_fb,
-                            fs,
-                        );
-                    }
-                })?;
-                // Deterministic reduction across workers in ascending tid order.
-                for tid in 0..par_scratch.num_threads() {
-                    if let Some(s) = par_scratch.get_mut(tid) {
+                par_scratch.for_each_dynamic(
+                    pool,
+                    active_t,
+                    1,
+                    |_tid, slot_opt, _slot_range| {
+                        if next_fi.load(AtomicOrdering::Relaxed) >= n_nt {
+                            return;
+                        }
+                        let Some(fs) = slot_opt.as_mut() else {
+                            return;
+                        };
+                        loop {
+                            let fi = next_fi.fetch_add(1, AtomicOrdering::Relaxed);
+                            if fi >= n_nt {
+                                break;
+                            }
+                            let feat_u32 = ctx.dataset.non_trivial_features[fi];
+                            let _ = evaluate_exact_feature(
+                                ctx,
+                                feat_u32,
+                                node_rows,
+                                packed_mult,
+                                use_presort,
+                                row_mult_ref,
+                                node.sum_hess,
+                                parent_entropy,
+                                inv_w_root,
+                                base_min_imp,
+                                allow_fb,
+                                fs,
+                            );
+                        }
+                    },
+                )?;
+                // Deterministic reduction across strictly the `0..active_t` active workers.
+                for slot_opt in par_scratch.iter().take(active_t) {
+                    if let Some(s) = slot_opt.as_ref() {
                         ws.feat_scratch.merge_from(s);
                     }
                 }
@@ -6038,7 +6287,7 @@ fn compute_exact_oob_parallel(
             r_cursor += chunk_rows;
         }
         let err_slot: Mutex<Option<ArborError>> = Mutex::new(None);
-        pool.broadcast(|tid, _| {
+        pool.broadcast_up_to(active_threads, |tid, _| {
             if let Some(cell) = chunks.get(tid)
                 && let Some((r0, len, my_out, my_flags)) = cell
                     .lock()
@@ -6288,14 +6537,19 @@ pub(crate) fn fit_forest_exact(
 
     let mut built_slots: Vec<Option<ExactBuiltSlot>> = if n_trees == 1 {
         let mut ws = ExactWorkerWorkspace::new(&ctx);
-        let mut par_scratch = if pool.num_threads() > 1 {
-            Some(PerThreadScratch::try_new_with(pool.num_threads(), |_| {
-                ExactFeatureScratch::new(
-                    ctx.n_struct,
-                    ctx.dataset.max_cat_cardinality,
-                    num_classes,
-                    ctx.dataset.is_f32(),
-                )
+        let max_cart_t = max_exact_cart_threads(&ctx, pool.num_threads());
+        let mut par_scratch = if max_cart_t > 1 {
+            Some(PerThreadScratch::try_new_with(pool.num_threads(), |tid| {
+                if tid < max_cart_t {
+                    Some(ExactFeatureScratch::new(
+                        ctx.n_struct,
+                        ctx.dataset.max_cat_cardinality,
+                        num_classes,
+                        ctx.dataset.is_f32(),
+                    ))
+                } else {
+                    None
+                }
             })?)
         } else {
             None
@@ -6303,8 +6557,13 @@ pub(crate) fn fit_forest_exact(
         build_exact_tree_into_ws(&ctx, 0, &master_rng, &mut ws, par_scratch.as_mut(), pool)?;
         vec![Some(materialize_exact_slot(&ctx, &ws)?)]
     } else {
-        let mut workers = PerThreadScratch::try_new_with(pool.num_threads(), |_| {
-            ExactWorkerWorkspace::new(&ctx)
+        let max_worker_t = pool.num_threads().min(n_trees);
+        let mut workers = PerThreadScratch::try_new_with(pool.num_threads(), |tid| {
+            if tid < max_worker_t {
+                Some(ExactWorkerWorkspace::new(&ctx))
+            } else {
+                None
+            }
         })?;
         let serial_pool = ThreadPool::new(1)?;
         let result_slots: Vec<Mutex<Option<ExactBuiltSlot>>> =
@@ -6313,7 +6572,10 @@ pub(crate) fn fit_forest_exact(
         let err_slots: Vec<Mutex<Option<ArborError>>> =
             (0..n_trees).map(|_| Mutex::new(None)).collect();
 
-        workers.for_each_dynamic(pool, n_trees, 1, |_tid, ws, tree_range| {
+        workers.for_each_dynamic(pool, n_trees, 1, |_tid, ws_opt, tree_range| {
+            let Some(ws) = ws_opt.as_mut() else {
+                return;
+            };
             for t in tree_range {
                 if t >= min_failed.load(AtomicOrdering::Acquire) {
                     return;
@@ -6500,8 +6762,8 @@ pub(crate) fn fit_forest_exact(
 /// to perform zero heap allocations across `1T` and `NT`.
 pub struct ExactForestWorkspace {
     ctx: ExactSharedContext,
-    workers: PerThreadScratch<ExactWorkerWorkspace>,
-    cart_par_scratch: PerThreadScratch<ExactFeatureScratch>,
+    workers: PerThreadScratch<Option<ExactWorkerWorkspace>>,
+    cart_par_scratch: PerThreadScratch<Option<ExactFeatureScratch>>,
     serial_pool: ThreadPool,
 }
 
@@ -6651,15 +6913,32 @@ impl ExactForestWorkspace {
 
     fn from_ctx(ctx: ExactSharedContext, max_threads: usize) -> Result<Self> {
         let n_slots = max_threads.max(1);
+        let n_trees = ctx.spec.n_trees as usize;
         let num_classes = ctx.num_classes();
-        let workers = PerThreadScratch::try_new_with(n_slots, |_| ExactWorkerWorkspace::new(&ctx))?;
-        let cart_par_scratch = PerThreadScratch::try_new_with(n_slots, |_| {
-            ExactFeatureScratch::new(
-                ctx.n_struct,
-                ctx.dataset.max_cat_cardinality,
-                num_classes,
-                ctx.dataset.is_f32(),
-            )
+        let max_worker_t = n_slots.min(n_trees.max(1));
+        let max_cart_t = if n_trees == 1 {
+            max_exact_cart_threads(&ctx, n_slots)
+        } else {
+            0
+        };
+        let workers = PerThreadScratch::try_new_with(n_slots, |tid| {
+            if tid < max_worker_t {
+                Some(ExactWorkerWorkspace::new(&ctx))
+            } else {
+                None
+            }
+        })?;
+        let cart_par_scratch = PerThreadScratch::try_new_with(n_slots, |tid| {
+            if tid < max_cart_t {
+                Some(ExactFeatureScratch::new(
+                    ctx.n_struct,
+                    ctx.dataset.max_cat_cardinality,
+                    num_classes,
+                    ctx.dataset.is_f32(),
+                ))
+            } else {
+                None
+            }
         })?;
         let serial_pool = ThreadPool::new(1)?;
         Ok(Self {
@@ -6676,10 +6955,17 @@ impl ExactForestWorkspace {
     /// # Errors
     /// Returns [`ArborError`] if tree construction encounters an internal bounds or validation failure.
     pub fn build_trees_zero_alloc(&mut self, pool: &ThreadPool) -> Result<usize> {
+        if self.workers.num_threads() < pool.num_threads() {
+            return Err(ArborError::ShapeMismatch {
+                context: "PerThreadScratch",
+                expected: pool.num_threads(),
+                actual: self.workers.num_threads(),
+            });
+        }
         let master_rng = Xoshiro256PlusPlus::from_seed(self.ctx.spec.determinism.seed);
         let n_trees = self.ctx.spec.n_trees as usize;
         if n_trees == 1 {
-            let Some(ws) = self.workers.get_mut(0) else {
+            let Some(ws) = self.workers.get_mut(0).and_then(Option::as_mut) else {
                 return Err(ArborError::InvalidData {
                     context: "ExactForestWorkspace::build_trees_zero_alloc",
                     reason: "worker slot 0 unavailable".to_string(),
@@ -6701,7 +6987,10 @@ impl ExactForestWorkspace {
         let first_err: Mutex<Option<ArborError>> = Mutex::new(None);
         let total_leaves = AtomicUsize::new(0);
         self.workers
-            .for_each_dynamic(pool, n_trees, 1, |_tid, ws, tree_range| {
+            .for_each_dynamic(pool, n_trees, 1, |_tid, ws_opt, tree_range| {
+                let Some(ws) = ws_opt.as_mut() else {
+                    return;
+                };
                 for t in tree_range {
                     if first_err
                         .lock()
@@ -8940,6 +9229,111 @@ mod tests {
                 oracle_gain.to_bits()
             );
             assert_eq!(fitted.feature_importances(), &[1.0]);
+        }
+    }
+
+    #[test]
+    fn work_proportional_cart_thread_sizing_monotonicity_and_bounds() {
+        // 1. Verify `exact_feature_sort_work` is strictly non-decreasing across all `m`
+        //    including the 255->256 and 2047->2048 radix transitions.
+        for is_f32 in [true, false] {
+            for use_presort in [false, true] {
+                let mut prev = 0usize;
+                for m in 1..=4_096 {
+                    let w = exact_feature_sort_work(is_f32, 4_096, m, use_presort);
+                    assert!(
+                        w >= prev,
+                        "non-monotone sort work at m={m} (is_f32={is_f32}, presort={use_presort}): {w} < {prev}"
+                    );
+                    prev = w;
+                }
+            }
+        }
+
+        let pool1 = ThreadPool::new(1).unwrap();
+        let make_spec = || ForestTrainSpec {
+            n_trees: 1,
+            max_depth: 8,
+            min_samples_split: 2,
+            min_samples_leaf: 1,
+            max_features: MaxFeatures::All,
+            min_impurity_decrease: 0.0,
+            bootstrap: false,
+            max_samples: None,
+            oob_score: false,
+            cut_selection: crate::impurity::CutSelection::Best,
+            grad_hess_precision: GradHessPrecision::F64,
+            honesty: None,
+            leaf_membership: false,
+            soft_binary_targets: false,
+            zero_gain_balanced_tiebreak: false,
+            determinism: DeterminismConfig::default(),
+        };
+
+        // 2. Smoke dataset (512 x 12 regression) stays inline (`max_exact_cart_threads == 1`).
+        {
+            let x: Vec<f32> = (0..(512 * 12)).map(|i| (i % 97) as f32).collect();
+            let y: Vec<f64> = (0..512).map(|i| i as f64).collect();
+            let v = RowMajorView::try_new(&x, 512, 12).unwrap();
+            let ctx = build_exact_shared_context(
+                RowBlockView::RowMajorF32(v),
+                None,
+                FloatSlice::from_f64(&y),
+                None,
+                ForestTaskInit::Regression,
+                make_spec(),
+                &pool1,
+            )
+            .unwrap();
+            assert_eq!(max_exact_cart_threads(&ctx, 14), 1);
+            assert_eq!(max_exact_cart_threads(&ctx, 72), 1);
+        }
+
+        // 3. `p = 8, n = 4096` regression activates all 8 feature threads at root on T >= 8,
+        //    tapers smoothly on smaller nodes, and never exceeds `max_exact_cart_threads`.
+        {
+            let x: Vec<f32> = (0..(4_096 * 8)).map(|i| ((i * 7) % 509) as f32).collect();
+            let y: Vec<f64> = (0..4_096).map(|i| (i % 31) as f64).collect();
+            let v = RowMajorView::try_new(&x, 4_096, 8).unwrap();
+            let ctx = build_exact_shared_context(
+                RowBlockView::RowMajorF32(v),
+                None,
+                FloatSlice::from_f64(&y),
+                None,
+                ForestTaskInit::Regression,
+                make_spec(),
+                &pool1,
+            )
+            .unwrap();
+            let cap14 = max_exact_cart_threads(&ctx, 14);
+            assert_eq!(cap14, 8);
+            assert_eq!(exact_cart_node_threads(&ctx, 14, 4_096, 4_096, true), 8);
+            assert!(exact_cart_node_threads(&ctx, 14, 1_024, 1_024, true) < 8);
+            assert_eq!(exact_cart_node_threads(&ctx, 14, 128, 128, false), 1);
+            for m in [1usize, 64, 255, 256, 511, 512, 1_024, 2_048, 4_096] {
+                let use_presort = ctx.dataset.can_use_presort_for_node(m, true);
+                assert!(exact_cart_node_threads(&ctx, 14, m, m, use_presort) <= cap14);
+            }
+        }
+
+        // 4. `p = 76, n = 800, K = 4, EntropyLn` exercises `active_t = 72 > 64` (zero 64-cap truncation).
+        {
+            let x: Vec<f32> = (0..(800 * 76)).map(|i| ((i * 13) % 251) as f32).collect();
+            let y: Vec<f64> = (0..800).map(|i| (i % 4) as f64).collect();
+            let v = RowMajorView::try_new(&x, 800, 76).unwrap();
+            let ctx = build_exact_shared_context(
+                RowBlockView::RowMajorF32(v),
+                None,
+                FloatSlice::from_f64(&y),
+                None,
+                ForestTaskInit::Classification(ClassificationCriterion::EntropyLn),
+                make_spec(),
+                &pool1,
+            )
+            .unwrap();
+            let cap72 = max_exact_cart_threads(&ctx, 72);
+            assert_eq!(cap72, 72);
+            assert_eq!(exact_cart_node_threads(&ctx, 72, 800, 800, true), 72);
         }
     }
 }
