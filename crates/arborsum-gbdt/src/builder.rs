@@ -2263,6 +2263,7 @@ struct VectorFlatState {
     expand_queue: Vec<VectorQueueEntry>,
     tmp_sum_a: Vec<HistBin>,
     tmp_sum_b: Vec<HistBin>,
+    sub_cancelled: Vec<AtomicBool>,
 }
 
 impl VectorFlatState {
@@ -2270,6 +2271,7 @@ impl VectorFlatState {
     fn try_new(
         k_outputs: usize,
         n_rows: usize,
+        n_features: usize,
         max_tree_leaves: usize,
         max_nodes: usize,
         precision: GradHessPrecision,
@@ -2369,6 +2371,7 @@ impl VectorFlatState {
             expand_queue: Vec::with_capacity(max_tree_leaves.saturating_add(1)),
             tmp_sum_a: vec![HistBin::zero(); k_outputs],
             tmp_sum_b: vec![HistBin::zero(); k_outputs],
+            sub_cancelled: (0..n_features).map(|_| AtomicBool::new(false)).collect(),
         })
     }
 
@@ -3108,6 +3111,7 @@ impl GbdtWorkspace {
             Some(VectorFlatState::try_new(
                 leaf_vector_dim,
                 n_rows,
+                n_features,
                 max_tree_leaves,
                 max_nodes,
                 config.grad_hess_precision,
@@ -10533,13 +10537,20 @@ impl GbdtWorkspace {
         };
 
         if leaf_dim == 1 {
+            accumulate_oblivious_leaves_into_scores(
+                leaf_ranges,
+                q_leaves,
+                active,
+                target_scores,
+                n_rows,
+                num_outputs,
+                1,
+                output_idx,
+                bag_rows,
+                is_root_contiguous,
+                pool,
+            );
             if num_outputs == 1 {
-                for (leaf_id, range) in leaf_ranges.iter().enumerate() {
-                    let delta = q_leaves[leaf_id];
-                    for &row_u32 in &active[range.as_range()] {
-                        target_scores[row_u32 as usize] += delta;
-                    }
-                }
                 for &row_u32 in &active[bag_rows..n_rows] {
                     let r = row_u32 as usize;
                     let ds_row = match train_rows_ref {
@@ -10550,12 +10561,6 @@ impl GbdtWorkspace {
                     target_scores[r] += q_leaves[leaf_id];
                 }
             } else {
-                for (leaf_id, range) in leaf_ranges.iter().enumerate() {
-                    let delta = q_leaves[leaf_id];
-                    for &row_u32 in &active[range.as_range()] {
-                        target_scores[(row_u32 as usize) * num_outputs + output_idx] += delta;
-                    }
-                }
                 for &row_u32 in &active[bag_rows..n_rows] {
                     let r = row_u32 as usize;
                     let ds_row = match train_rows_ref {
@@ -10567,16 +10572,21 @@ impl GbdtWorkspace {
                 }
             }
         } else {
-            // Vector-leaf (`leaf_dim == num_outputs >= 2`): update ALL `K` output channels in one pass!
-            for (leaf_id, range) in leaf_ranges.iter().enumerate() {
-                let lv = &q_leaves[leaf_id * leaf_dim..(leaf_id + 1) * leaf_dim];
-                for &row_u32 in &active[range.as_range()] {
-                    let base = (row_u32 as usize) * leaf_dim;
-                    for k in 0..leaf_dim {
-                        target_scores[base + k] += lv[k];
-                    }
-                }
-            }
+            // Vector-leaf (`leaf_dim == num_outputs >= 2`): parallel L1d-tiled update of ALL `K`
+            // output channels in one pass (`0`-ULP `1T == NT`, zero false sharing, zero allocs)!
+            accumulate_oblivious_leaves_into_scores(
+                leaf_ranges,
+                q_leaves,
+                active,
+                target_scores,
+                n_rows,
+                num_outputs,
+                leaf_dim,
+                0,
+                bag_rows,
+                is_root_contiguous,
+                pool,
+            );
             for &row_u32 in &active[bag_rows..n_rows] {
                 let r = row_u32 as usize;
                 let ds_row = match train_rows_ref {
@@ -11154,7 +11164,9 @@ impl GbdtWorkspace {
                 self.build_nodes[small_id].sub_depth = 0;
                 self.build_vector_node_histogram(small_id, small_slot, false, dataset, pool);
 
-                // Transfer parent slot to large child and subtract small child per feature with `2^20` guard.
+                // Transfer parent slot to large child and fuse guarded subtraction + sibling split
+                // scanning in ONE L1d-hot barrier when `colsample_bynode >= 1.0` & no interaction
+                // constraints (`0`-ULP `1T == NT`, zero heap allocs).
                 self.vector_flat
                     .as_mut()
                     .unwrap()
@@ -11162,18 +11174,19 @@ impl GbdtWorkspace {
                     .transfer(parent_slot, large_id);
                 self.build_nodes[large_id].hist_slot = Some(parent_slot);
                 self.build_nodes[large_id].sub_depth = parent_node.sub_depth.saturating_add(1);
-                self.subtract_vector_node_histogram_in_place(
-                    parent_slot,
-                    small_slot,
-                    large_id,
-                    dataset,
-                    pool,
-                );
 
-                if small_can {
-                    if let Some((cand, is_cat)) = self.find_best_vector_node_split(
-                        small_id, small_slot, &tree_rng, cat_params, dataset, pool,
-                    )? {
+                if self.config.colsample_bynode >= 1.0 && !self.interaction_tracker.is_active() {
+                    let (small_best, large_best) = self.subtract_and_find_best_vector_splits(
+                        parent_slot,
+                        small_slot,
+                        small_id,
+                        large_id,
+                        small_can,
+                        cat_params,
+                        dataset,
+                        pool,
+                    )?;
+                    if let Some((cand, is_cat)) = small_best {
                         self.vector_flat.as_mut().unwrap().push_queue(
                             VectorQueueEntry {
                                 build_node_id: small_id,
@@ -11186,29 +11199,67 @@ impl GbdtWorkspace {
                     } else if let Some(s) = self.build_nodes[small_id].hist_slot.take() {
                         self.vector_flat.as_mut().unwrap().slot_mgr.release(s);
                     }
-                } else if let Some(s) = self.build_nodes[small_id].hist_slot.take() {
-                    self.vector_flat.as_mut().unwrap().slot_mgr.release(s);
-                }
-
-                if let Some((cand, is_cat)) = self.find_best_vector_node_split(
-                    large_id,
-                    parent_slot,
-                    &tree_rng,
-                    cat_params,
-                    dataset,
-                    pool,
-                )? {
-                    self.vector_flat.as_mut().unwrap().push_queue(
-                        VectorQueueEntry {
-                            build_node_id: large_id,
-                            depth: child_depth,
-                            split: cand,
-                            is_categorical: is_cat,
-                        },
-                        is_depth_wise,
+                    if let Some((cand, is_cat)) = large_best {
+                        self.vector_flat.as_mut().unwrap().push_queue(
+                            VectorQueueEntry {
+                                build_node_id: large_id,
+                                depth: child_depth,
+                                split: cand,
+                                is_categorical: is_cat,
+                            },
+                            is_depth_wise,
+                        );
+                    } else if let Some(s) = self.build_nodes[large_id].hist_slot.take() {
+                        self.vector_flat.as_mut().unwrap().slot_mgr.release(s);
+                    }
+                } else {
+                    self.subtract_vector_node_histogram_in_place(
+                        parent_slot,
+                        small_slot,
+                        large_id,
+                        dataset,
+                        pool,
                     );
-                } else if let Some(s) = self.build_nodes[large_id].hist_slot.take() {
-                    self.vector_flat.as_mut().unwrap().slot_mgr.release(s);
+                    if small_can {
+                        if let Some((cand, is_cat)) = self.find_best_vector_node_split(
+                            small_id, small_slot, &tree_rng, cat_params, dataset, pool,
+                        )? {
+                            self.vector_flat.as_mut().unwrap().push_queue(
+                                VectorQueueEntry {
+                                    build_node_id: small_id,
+                                    depth: child_depth,
+                                    split: cand,
+                                    is_categorical: is_cat,
+                                },
+                                is_depth_wise,
+                            );
+                        } else if let Some(s) = self.build_nodes[small_id].hist_slot.take() {
+                            self.vector_flat.as_mut().unwrap().slot_mgr.release(s);
+                        }
+                    } else if let Some(s) = self.build_nodes[small_id].hist_slot.take() {
+                        self.vector_flat.as_mut().unwrap().slot_mgr.release(s);
+                    }
+
+                    if let Some((cand, is_cat)) = self.find_best_vector_node_split(
+                        large_id,
+                        parent_slot,
+                        &tree_rng,
+                        cat_params,
+                        dataset,
+                        pool,
+                    )? {
+                        self.vector_flat.as_mut().unwrap().push_queue(
+                            VectorQueueEntry {
+                                build_node_id: large_id,
+                                depth: child_depth,
+                                split: cand,
+                                is_categorical: is_cat,
+                            },
+                            is_depth_wise,
+                        );
+                    } else if let Some(s) = self.build_nodes[large_id].hist_slot.take() {
+                        self.vector_flat.as_mut().unwrap().slot_mgr.release(s);
+                    }
                 }
             } else {
                 if let Some(ps) = parent_slot_opt {
@@ -11247,14 +11298,14 @@ impl GbdtWorkspace {
 
         // Optional exact zero-allocation multi-output leaf renewal (e.g. `MultiQuantile`).
         if self.needs_leaf_renewal {
-            self.renew_vector_flat_leaves(custom_objective, targets)?;
+            self.renew_vector_flat_leaves(custom_objective, targets, pool)?;
         }
 
         // Compile BFS topological vector-leaf `FlatTree` into `out` and `self.quant_nodes`.
         self.compile_vector_bfs_into_buffer(dataset, mappers, out)?;
 
         // Update ALL `K` training score channels (in-bag + OOB).
-        self.update_scores_after_vector_flat_tree(bag_rows, dataset)?;
+        self.update_scores_after_vector_flat_tree(bag_rows, dataset, pool)?;
 
         self.prepared_grad_iter = None;
         Ok(())
@@ -11321,60 +11372,203 @@ impl GbdtWorkspace {
             &mut vf.hist_bins.as_mut_slice()[slot * slot_bin_stride..(slot + 1) * slot_bin_stride];
         let slot_counts = &mut vf.hist_counts.as_mut_slice()
             [slot * slot_cnt_stride..(slot + 1) * slot_cnt_stride];
+        let n_active_groups = self.active_exec_groups.len();
+        let est_work = range
+            .len
+            .saturating_mul(n_active_groups)
+            .saturating_mul(k_outputs);
+        let hist_threads = (est_work / 4_096)
+            .min(pool.num_threads())
+            .min(n_active_groups);
 
-        for &g_u32 in &self.active_exec_groups {
-            let g_idx = g_u32 as usize;
-            let group = self.execution_groups[g_idx];
-            let span = self.exec_group_spans[g_idx];
-            let gb = &mut slot_bins
-                [span.slot_start * k_outputs..(span.slot_start + span.slot_len) * k_outputs];
-            let gc = &mut slot_counts[span.slot_start..span.slot_start + span.slot_len];
-            match precision {
-                GradHessPrecision::F32 => {
-                    let gh = if contiguous_root {
-                        &vf.row_gh_f32.as_slice()[..range.len * k_outputs]
-                    } else {
-                        &vf.ordered_gh_f32.as_slice()[..range.len * k_outputs]
-                    };
-                    build_vector_exec_group(
-                        group,
-                        span,
-                        dataset,
-                        &self.layout,
-                        &self.bundle_workspaces,
-                        idxs,
-                        ds_contiguous.then_some(0),
-                        ds_sorted,
-                        gh,
-                        k_outputs,
-                        n_sums,
-                        gb,
-                        gc,
-                    );
-                }
-                GradHessPrecision::F64 => {
-                    let gh = if contiguous_root {
-                        &vf.row_gh_f64.as_slice()[..range.len * k_outputs]
-                    } else {
-                        &vf.ordered_gh_f64.as_slice()[..range.len * k_outputs]
-                    };
-                    build_vector_exec_group(
-                        group,
-                        span,
-                        dataset,
-                        &self.layout,
-                        &self.bundle_workspaces,
-                        idxs,
-                        ds_contiguous.then_some(0),
-                        ds_sorted,
-                        gh,
-                        k_outputs,
-                        n_sums,
-                        gb,
-                        gc,
-                    );
+        if hist_threads <= 1 {
+            for &g_u32 in &self.active_exec_groups {
+                let g_idx = g_u32 as usize;
+                let group = self.execution_groups[g_idx];
+                let span = self.exec_group_spans[g_idx];
+                let gb = &mut slot_bins
+                    [span.slot_start * k_outputs..(span.slot_start + span.slot_len) * k_outputs];
+                let gc = &mut slot_counts[span.slot_start..span.slot_start + span.slot_len];
+                match precision {
+                    GradHessPrecision::F32 => {
+                        let gh = if contiguous_root {
+                            &vf.row_gh_f32.as_slice()[..range.len * k_outputs]
+                        } else {
+                            &vf.ordered_gh_f32.as_slice()[..range.len * k_outputs]
+                        };
+                        build_vector_exec_group(
+                            group,
+                            span,
+                            dataset,
+                            &self.layout,
+                            &self.bundle_workspaces,
+                            idxs,
+                            ds_contiguous.then_some(0),
+                            ds_sorted,
+                            gh,
+                            k_outputs,
+                            n_sums,
+                            gb,
+                            gc,
+                        );
+                    }
+                    GradHessPrecision::F64 => {
+                        let gh = if contiguous_root {
+                            &vf.row_gh_f64.as_slice()[..range.len * k_outputs]
+                        } else {
+                            &vf.ordered_gh_f64.as_slice()[..range.len * k_outputs]
+                        };
+                        build_vector_exec_group(
+                            group,
+                            span,
+                            dataset,
+                            &self.layout,
+                            &self.bundle_workspaces,
+                            idxs,
+                            ds_contiguous.then_some(0),
+                            ds_sorted,
+                            gh,
+                            k_outputs,
+                            n_sums,
+                            gb,
+                            gc,
+                        );
+                    }
                 }
             }
+            return;
+        }
+
+        // Parallel column/bundle-group histogram build in LPT-ordered waves (`0`-ULP `1T == NT`,
+        // zero heap allocations, `#![forbid(unsafe_code)]`).
+        type VecGroupUnit<'a> = (usize, &'a mut [HistBin], &'a mut [u32]);
+        let mut rest_bins: &mut [HistBin] = slot_bins;
+        let mut rest_counts: &mut [u32] = slot_counts;
+        let mut slot_pos = 0usize;
+        let mut grp_cursor = 0usize;
+        let n_rows_total = self.n_rows;
+
+        while grp_cursor < n_active_groups {
+            let mut wave_slots: [CacheLineAligned<Mutex<Option<VecGroupUnit<'_>>>>;
+                MAX_PARALLEL_SLOTS] =
+                [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_PARALLEL_SLOTS];
+            let mut weights = [0usize; MAX_PARALLEL_SLOTS];
+            let mut order = [0u8; MAX_PARALLEL_SLOTS];
+            let mut wave_len = 0usize;
+
+            while grp_cursor < n_active_groups && wave_len < MAX_PARALLEL_SLOTS {
+                let g_idx = self.active_exec_groups[grp_cursor] as usize;
+                let span = self.exec_group_spans[g_idx];
+                let skip = span.slot_start - slot_pos;
+                let (_, ab) = rest_bins.split_at_mut(skip * k_outputs);
+                let (_, ac) = rest_counts.split_at_mut(skip);
+                let (gb, tb) = ab.split_at_mut(span.slot_len * k_outputs);
+                let (gc, tc) = ac.split_at_mut(span.slot_len);
+                rest_bins = tb;
+                rest_counts = tc;
+                slot_pos = span.slot_start + span.slot_len;
+
+                *wave_slots[wave_len]
+                    .get_mut()
+                    .unwrap_or_else(|e| e.into_inner()) = Some((g_idx, gb, gc));
+                weights[wave_len] =
+                    self.exec_group_profiles[g_idx].estimate_weight(range.len, n_rows_total);
+                order[wave_len] = wave_len as u8;
+                wave_len += 1;
+                grp_cursor += 1;
+            }
+
+            if wave_len == 0 {
+                break;
+            }
+            // Insertion sort `order[..wave_len]` by descending estimated work (LPT scheduling).
+            for i in 1..wave_len {
+                let key = order[i];
+                let kw = weights[usize::from(key)];
+                let mut j = i;
+                while j > 0 && weights[usize::from(order[j - 1])] < kw {
+                    order[j] = order[j - 1];
+                    j -= 1;
+                }
+                order[j] = key;
+            }
+
+            let next_u = AtomicUsize::new(0);
+            let eff_t = hist_threads.min(wave_len);
+            let order_slice = &order[..wave_len];
+            let exec_groups_ref = self.execution_groups.as_slice();
+            let exec_spans_ref = self.exec_group_spans.as_slice();
+            let layout_ref = &self.layout;
+            let bw_ref = self.bundle_workspaces.as_slice();
+            let row_gh_f32_ref = vf.row_gh_f32.as_slice();
+            let ord_gh_f32_ref = vf.ordered_gh_f32.as_slice();
+            let row_gh_f64_ref = vf.row_gh_f64.as_slice();
+            let ord_gh_f64_ref = vf.ordered_gh_f64.as_slice();
+
+            pool.broadcast_up_to(eff_t, |_tid, _| {
+                loop {
+                    let pos = next_u.fetch_add(1, Ordering::Relaxed);
+                    if pos >= wave_len {
+                        return;
+                    }
+                    let u = usize::from(order_slice[pos]);
+                    let Some((g_idx, gb, gc)) = wave_slots[u]
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    else {
+                        continue;
+                    };
+                    let group = exec_groups_ref[g_idx];
+                    let span = exec_spans_ref[g_idx];
+                    match precision {
+                        GradHessPrecision::F32 => {
+                            let gh = if contiguous_root {
+                                &row_gh_f32_ref[..range.len * k_outputs]
+                            } else {
+                                &ord_gh_f32_ref[..range.len * k_outputs]
+                            };
+                            build_vector_exec_group(
+                                group,
+                                span,
+                                dataset,
+                                layout_ref,
+                                bw_ref,
+                                idxs,
+                                ds_contiguous.then_some(0),
+                                ds_sorted,
+                                gh,
+                                k_outputs,
+                                n_sums,
+                                gb,
+                                gc,
+                            );
+                        }
+                        GradHessPrecision::F64 => {
+                            let gh = if contiguous_root {
+                                &row_gh_f64_ref[..range.len * k_outputs]
+                            } else {
+                                &ord_gh_f64_ref[..range.len * k_outputs]
+                            };
+                            build_vector_exec_group(
+                                group,
+                                span,
+                                dataset,
+                                layout_ref,
+                                bw_ref,
+                                idxs,
+                                ds_contiguous.then_some(0),
+                                ds_sorted,
+                                gh,
+                                k_outputs,
+                                n_sums,
+                                gb,
+                                gc,
+                            );
+                        }
+                    }
+                }
+            });
         }
     }
 
@@ -11397,129 +11591,350 @@ impl GbdtWorkspace {
         let layout_feats = self.layout.features();
         let col_metas = dataset.column_metas();
         let columns = dataset.columns();
+        let ordered_feats = self.tree_features_slot_ordered.as_slice();
+        let n_feats = ordered_feats.len();
 
-        let mut gathered = false;
-        for &f in &self.tree_features {
-            let fm = layout_feats[f];
-            let off = fm.slot_offset;
-            let nb = usize::from(col_metas[f].num_bins);
-            let status = {
-                let (small_b, large_b) = if small_slot < parent_large_slot {
-                    let (lo, hi) = vf
-                        .hist_bins
-                        .as_mut_slice()
-                        .split_at_mut(parent_large_slot * bin_stride);
-                    (
-                        &lo[small_slot * bin_stride..(small_slot + 1) * bin_stride],
-                        &mut hi[..bin_stride],
-                    )
-                } else {
-                    let (lo, hi) = vf
-                        .hist_bins
-                        .as_mut_slice()
-                        .split_at_mut(small_slot * bin_stride);
-                    (
-                        &hi[..bin_stride],
-                        &mut lo
-                            [parent_large_slot * bin_stride..(parent_large_slot + 1) * bin_stride],
-                    )
-                };
-                let (small_c, large_c) = if small_slot < parent_large_slot {
-                    let (lo, hi) = vf
-                        .hist_counts
-                        .as_mut_slice()
-                        .split_at_mut(parent_large_slot * cnt_stride);
-                    (
-                        &lo[small_slot * cnt_stride..(small_slot + 1) * cnt_stride],
-                        &mut hi[..cnt_stride],
-                    )
-                } else {
-                    let (lo, hi) = vf
-                        .hist_counts
-                        .as_mut_slice()
-                        .split_at_mut(small_slot * cnt_stride);
-                    (
-                        &hi[..cnt_stride],
-                        &mut lo
-                            [parent_large_slot * cnt_stride..(parent_large_slot + 1) * cnt_stride],
-                    )
-                };
+        let sub_items = cnt_stride.saturating_mul(k_outputs);
+        let sub_threads = (sub_items / 4_096)
+            .min(pool.num_threads())
+            .min(n_feats)
+            .min(MAX_PARALLEL_SLOTS);
+        let use_parallel = sub_threads >= 2 && n_feats >= 4;
 
-                let mut cancelled = false;
-                for b in 0..nb {
-                    let sb = off + b;
-                    let Some(dc) = large_c[sb].checked_sub(small_c[sb]) else {
-                        cancelled = true;
-                        break;
-                    };
-                    large_c[sb] = dc;
-                    let bo = sb * k_outputs;
-                    if dc == 0 {
-                        large_b[bo..bo + k_outputs].fill(HistBin::zero());
+        if !use_parallel {
+            let mut gathered = false;
+            for &f in ordered_feats {
+                let fm = layout_feats[f];
+                let off = fm.slot_offset;
+                let nb = usize::from(col_metas[f].num_bins);
+                let status = {
+                    let (small_b, large_b) = if small_slot < parent_large_slot {
+                        let (lo, hi) = vf
+                            .hist_bins
+                            .as_mut_slice()
+                            .split_at_mut(parent_large_slot * bin_stride);
+                        (
+                            &lo[small_slot * bin_stride..(small_slot + 1) * bin_stride],
+                            &mut hi[..bin_stride],
+                        )
                     } else {
-                        for k in 0..k_outputs {
-                            let p_bk = large_b[bo + k];
-                            let s_bk = small_b[bo + k];
-                            let diff = HistBin::subtract(p_bk, s_bk);
-                            if scalar_diff_cancelled(p_bk, s_bk, diff) {
-                                cancelled = true;
+                        let (lo, hi) = vf
+                            .hist_bins
+                            .as_mut_slice()
+                            .split_at_mut(small_slot * bin_stride);
+                        (
+                            &hi[..bin_stride],
+                            &mut lo[parent_large_slot * bin_stride
+                                ..(parent_large_slot + 1) * bin_stride],
+                        )
+                    };
+                    let (small_c, large_c) = if small_slot < parent_large_slot {
+                        let (lo, hi) = vf
+                            .hist_counts
+                            .as_mut_slice()
+                            .split_at_mut(parent_large_slot * cnt_stride);
+                        (
+                            &lo[small_slot * cnt_stride..(small_slot + 1) * cnt_stride],
+                            &mut hi[..cnt_stride],
+                        )
+                    } else {
+                        let (lo, hi) = vf
+                            .hist_counts
+                            .as_mut_slice()
+                            .split_at_mut(small_slot * cnt_stride);
+                        (
+                            &hi[..cnt_stride],
+                            &mut lo[parent_large_slot * cnt_stride
+                                ..(parent_large_slot + 1) * cnt_stride],
+                        )
+                    };
+
+                    let mut cancelled = false;
+                    for b in 0..nb {
+                        let sb = off + b;
+                        let Some(dc) = large_c[sb].checked_sub(small_c[sb]) else {
+                            cancelled = true;
+                            break;
+                        };
+                        large_c[sb] = dc;
+                        let bo = sb * k_outputs;
+                        if dc == 0 {
+                            large_b[bo..bo + k_outputs].fill(HistBin::zero());
+                        } else {
+                            for k in 0..k_outputs {
+                                let p_bk = large_b[bo + k];
+                                let s_bk = small_b[bo + k];
+                                let diff = HistBin::subtract(p_bk, s_bk);
+                                if scalar_diff_cancelled(p_bk, s_bk, diff) {
+                                    cancelled = true;
+                                    break;
+                                }
+                                large_b[bo + k] = diff;
+                            }
+                            if cancelled {
                                 break;
                             }
-                            large_b[bo + k] = diff;
-                        }
-                        if cancelled {
-                            break;
                         }
                     }
+                    if cancelled {
+                        SubtractionStatus::NeedsRecompute
+                    } else {
+                        SubtractionStatus::Exact
+                    }
+                };
+
+                if status == SubtractionStatus::NeedsRecompute {
+                    let has_subset = self.train_rows.is_some();
+                    let ds_sorted = !has_subset || self.train_rows_sorted;
+                    if !gathered {
+                        if let Some(tr) = self.train_rows.as_deref() {
+                            for (dst, &local) in self.subset_ds_indices[..range.len]
+                                .iter_mut()
+                                .zip(idxs.iter())
+                            {
+                                *dst = tr[local as usize];
+                            }
+                        }
+                        match precision {
+                            GradHessPrecision::F32 => gather_vector_ordered_grads(
+                                vf.row_gh_f32.as_slice(),
+                                idxs,
+                                k_outputs,
+                                &mut vf.ordered_gh_f32.as_mut_slice()[..range.len * k_outputs],
+                                pool,
+                            ),
+                            GradHessPrecision::F64 => gather_vector_ordered_grads(
+                                vf.row_gh_f64.as_slice(),
+                                idxs,
+                                k_outputs,
+                                &mut vf.ordered_gh_f64.as_mut_slice()[..range.len * k_outputs],
+                                pool,
+                            ),
+                        }
+                        gathered = true;
+                    }
+                    let ds_idxs = if has_subset {
+                        &self.subset_ds_indices[..range.len]
+                    } else {
+                        idxs
+                    };
+                    let dst_b = &mut vf.hist_bins.as_mut_slice()[parent_large_slot * bin_stride
+                        + off * k_outputs
+                        ..parent_large_slot * bin_stride + (off + nb) * k_outputs];
+                    let dst_c = &mut vf.hist_counts.as_mut_slice()[parent_large_slot * cnt_stride
+                        + off
+                        ..parent_large_slot * cnt_stride + off + nb];
+                    let n_sums = &vf.node_sums[large_id * k_outputs..(large_id + 1) * k_outputs];
+                    match precision {
+                        GradHessPrecision::F32 => build_vector_single_feature_direct(
+                            &columns[f],
+                            &col_metas[f],
+                            ds_idxs,
+                            None,
+                            ds_sorted,
+                            &vf.ordered_gh_f32.as_slice()[..range.len * k_outputs],
+                            k_outputs,
+                            n_sums,
+                            dst_b,
+                            dst_c,
+                        ),
+                        GradHessPrecision::F64 => build_vector_single_feature_direct(
+                            &columns[f],
+                            &col_metas[f],
+                            ds_idxs,
+                            None,
+                            ds_sorted,
+                            &vf.ordered_gh_f64.as_slice()[..range.len * k_outputs],
+                            k_outputs,
+                            n_sums,
+                            dst_b,
+                            dst_c,
+                        ),
+                    }
                 }
-                if cancelled {
-                    SubtractionStatus::NeedsRecompute
-                } else {
-                    SubtractionStatus::Exact
-                }
+            }
+            return;
+        }
+
+        // Parallel feature-chunk subtraction (`0`-ULP `1T == NT`, zero heap allocs).
+        let any_cancelled = AtomicBool::new(false);
+        {
+            let (small_b, large_b) = if small_slot < parent_large_slot {
+                let (lo, hi) = vf
+                    .hist_bins
+                    .as_mut_slice()
+                    .split_at_mut(parent_large_slot * bin_stride);
+                (
+                    &lo[small_slot * bin_stride..(small_slot + 1) * bin_stride],
+                    &mut hi[..bin_stride],
+                )
+            } else {
+                let (lo, hi) = vf
+                    .hist_bins
+                    .as_mut_slice()
+                    .split_at_mut(small_slot * bin_stride);
+                (
+                    &hi[..bin_stride],
+                    &mut lo[parent_large_slot * bin_stride..(parent_large_slot + 1) * bin_stride],
+                )
+            };
+            let (small_c, large_c) = if small_slot < parent_large_slot {
+                let (lo, hi) = vf
+                    .hist_counts
+                    .as_mut_slice()
+                    .split_at_mut(parent_large_slot * cnt_stride);
+                (
+                    &lo[small_slot * cnt_stride..(small_slot + 1) * cnt_stride],
+                    &mut hi[..cnt_stride],
+                )
+            } else {
+                let (lo, hi) = vf
+                    .hist_counts
+                    .as_mut_slice()
+                    .split_at_mut(small_slot * cnt_stride);
+                (
+                    &hi[..cnt_stride],
+                    &mut lo[parent_large_slot * cnt_stride..(parent_large_slot + 1) * cnt_stride],
+                )
             };
 
-            if status == SubtractionStatus::NeedsRecompute {
-                let has_subset = self.train_rows.is_some();
-                let ds_sorted = !has_subset || self.train_rows_sorted;
-                if !gathered {
-                    if let Some(tr) = self.train_rows.as_deref() {
-                        for (dst, &local) in self.subset_ds_indices[..range.len]
-                            .iter_mut()
-                            .zip(idxs.iter())
-                        {
-                            *dst = tr[local as usize];
+            let num_chunks = sub_threads;
+            type SubChunk<'a> = (usize, usize, usize, &'a mut [HistBin], &'a mut [u32]);
+            let mut slots: [CacheLineAligned<Mutex<Option<SubChunk<'_>>>>; MAX_PARALLEL_SLOTS] =
+                [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_PARALLEL_SLOTS];
+            let mut rest_b: &mut [HistBin] = large_b;
+            let mut rest_c: &mut [u32] = large_c;
+            let mut cur_slot_pos = 0usize;
+            let base = n_feats / num_chunks;
+            let rem = n_feats % num_chunks;
+            let mut f_start = 0usize;
+            let mut actual_chunks = 0usize;
+            for c_idx in 0..num_chunks {
+                let f_len = base + usize::from(c_idx < rem);
+                if f_len == 0 {
+                    continue;
+                }
+                let f_end = f_start + f_len;
+                let first_off = layout_feats[ordered_feats[f_start]].slot_offset;
+                let last_f = ordered_feats[f_end - 1];
+                let last_end =
+                    layout_feats[last_f].slot_offset + usize::from(col_metas[last_f].num_bins);
+                let skip = first_off - cur_slot_pos;
+                let span_len = last_end - first_off;
+                let (_, ab) = rest_b.split_at_mut(skip * k_outputs);
+                let (_, ac) = rest_c.split_at_mut(skip);
+                let (hb, tb) = ab.split_at_mut(span_len * k_outputs);
+                let (hc, tc) = ac.split_at_mut(span_len);
+                rest_b = tb;
+                rest_c = tc;
+                cur_slot_pos = last_end;
+                *slots[actual_chunks]
+                    .get_mut()
+                    .unwrap_or_else(|e| e.into_inner()) = Some((f_start, f_end, first_off, hb, hc));
+                actual_chunks += 1;
+                f_start = f_end;
+            }
+
+            let next_c = AtomicUsize::new(0);
+            let sub_cancelled_ref = vf.sub_cancelled.as_slice();
+            let eff_t = pool.num_threads().min(actual_chunks);
+            pool.broadcast_up_to(eff_t, |_tid, _| {
+                loop {
+                    let cid = next_c.fetch_add(1, Ordering::Relaxed);
+                    if cid >= actual_chunks {
+                        return;
+                    }
+                    let Some((fs, fe, base_off, lb_chunk, lc_chunk)) =
+                        slots[cid].lock().unwrap_or_else(|e| e.into_inner()).take()
+                    else {
+                        continue;
+                    };
+                    for &f in &ordered_feats[fs..fe] {
+                        let off = layout_feats[f].slot_offset;
+                        let rel = off - base_off;
+                        let nb = usize::from(col_metas[f].num_bins);
+                        let mut cancelled = false;
+                        for b in 0..nb {
+                            let sb = off + b;
+                            let rb = rel + b;
+                            let Some(dc) = lc_chunk[rb].checked_sub(small_c[sb]) else {
+                                cancelled = true;
+                                break;
+                            };
+                            lc_chunk[rb] = dc;
+                            let sbo = sb * k_outputs;
+                            let rbo = rb * k_outputs;
+                            if dc == 0 {
+                                lb_chunk[rbo..rbo + k_outputs].fill(HistBin::zero());
+                            } else {
+                                for k in 0..k_outputs {
+                                    let p_bk = lb_chunk[rbo + k];
+                                    let s_bk = small_b[sbo + k];
+                                    let diff = HistBin::subtract(p_bk, s_bk);
+                                    if scalar_diff_cancelled(p_bk, s_bk, diff) {
+                                        cancelled = true;
+                                        break;
+                                    }
+                                    lb_chunk[rbo + k] = diff;
+                                }
+                                if cancelled {
+                                    break;
+                                }
+                            }
+                        }
+                        if cancelled {
+                            sub_cancelled_ref[f].store(true, Ordering::Relaxed);
+                            any_cancelled.store(true, Ordering::Relaxed);
                         }
                     }
-                    match precision {
-                        GradHessPrecision::F32 => gather_vector_ordered_grads(
-                            vf.row_gh_f32.as_slice(),
-                            idxs,
-                            k_outputs,
-                            &mut vf.ordered_gh_f32.as_mut_slice()[..range.len * k_outputs],
-                            pool,
-                        ),
-                        GradHessPrecision::F64 => gather_vector_ordered_grads(
-                            vf.row_gh_f64.as_slice(),
-                            idxs,
-                            k_outputs,
-                            &mut vf.ordered_gh_f64.as_mut_slice()[..range.len * k_outputs],
-                            pool,
-                        ),
-                    }
-                    gathered = true;
                 }
-                let ds_idxs = if has_subset {
-                    &self.subset_ds_indices[..range.len]
-                } else {
-                    idxs
-                };
+            });
+        }
+
+        if any_cancelled.load(Ordering::Relaxed) {
+            let has_subset = self.train_rows.is_some();
+            let ds_sorted = !has_subset || self.train_rows_sorted;
+            if let Some(tr) = self.train_rows.as_deref() {
+                for (dst, &local) in self.subset_ds_indices[..range.len]
+                    .iter_mut()
+                    .zip(idxs.iter())
+                {
+                    *dst = tr[local as usize];
+                }
+            }
+            match precision {
+                GradHessPrecision::F32 => gather_vector_ordered_grads(
+                    vf.row_gh_f32.as_slice(),
+                    idxs,
+                    k_outputs,
+                    &mut vf.ordered_gh_f32.as_mut_slice()[..range.len * k_outputs],
+                    pool,
+                ),
+                GradHessPrecision::F64 => gather_vector_ordered_grads(
+                    vf.row_gh_f64.as_slice(),
+                    idxs,
+                    k_outputs,
+                    &mut vf.ordered_gh_f64.as_mut_slice()[..range.len * k_outputs],
+                    pool,
+                ),
+            }
+            let ds_idxs = if has_subset {
+                &self.subset_ds_indices[..range.len]
+            } else {
+                idxs
+            };
+            let n_sums = &vf.node_sums[large_id * k_outputs..(large_id + 1) * k_outputs];
+            for &f in ordered_feats {
+                if !vf.sub_cancelled[f].swap(false, Ordering::Relaxed) {
+                    continue;
+                }
+                let off = layout_feats[f].slot_offset;
+                let nb = usize::from(col_metas[f].num_bins);
                 let dst_b = &mut vf.hist_bins.as_mut_slice()[parent_large_slot * bin_stride
                     + off * k_outputs
                     ..parent_large_slot * bin_stride + (off + nb) * k_outputs];
                 let dst_c = &mut vf.hist_counts.as_mut_slice()[parent_large_slot * cnt_stride + off
                     ..parent_large_slot * cnt_stride + off + nb];
-                let n_sums = &vf.node_sums[large_id * k_outputs..(large_id + 1) * k_outputs];
                 match precision {
                     GradHessPrecision::F32 => build_vector_single_feature_direct(
                         &columns[f],
@@ -11558,10 +11973,11 @@ impl GbdtWorkspace {
         tree_rng: &Xoshiro256PlusPlus,
         cat_params: CategoricalSplitParams,
         dataset: &QuantizedDataset,
-        _pool: &ThreadPool,
+        pool: &ThreadPool,
     ) -> Result<Option<(VectorCandidateSplit, bool)>> {
         self.sample_features_for_node(node_id, tree_rng);
-        if self.node_features.is_empty() {
+        let n_node_feats = self.node_features.len();
+        if n_node_feats == 0 {
             return Ok(None);
         }
 
@@ -11578,82 +11994,796 @@ impl GbdtWorkspace {
         let layout_feats = self.layout.features();
         let col_metas = dataset.column_metas();
 
-        let mut ws = vf.split_ws[0].lock().unwrap_or_else(|e| e.into_inner());
-        ws.clear_best_categorical();
-        let mut best: Option<(VectorCandidateSplit, bool)> = None;
+        let eff_bins = self
+            .total_active_bins
+            .min(n_node_feats.saturating_mul(n_count as usize));
+        let split_items = eff_bins.saturating_mul(k_outputs);
+        let split_threads = (split_items / 512)
+            .min(pool.num_threads())
+            .min(n_node_feats)
+            .min(vf.split_ws.len())
+            .min(MAX_PARALLEL_SLOTS);
+        let use_parallel = split_threads >= 2 && n_node_feats >= PARALLEL_SPLIT_MIN_FEATURES;
 
-        for &f in &self.node_features {
-            let meta = &col_metas[f];
-            let fm = layout_feats[f];
-            let off = fm.slot_offset;
-            let nb = usize::from(meta.num_bins);
-            let f_bins = &slot_bins[off * k_outputs..(off + nb) * k_outputs];
-            let f_counts = &slot_counts[off..off + nb];
-            let mono = self.monotone_constraints.get(f).copied().unwrap_or(0);
+        if !use_parallel {
+            let mut ws = vf.split_ws[0].lock().unwrap_or_else(|e| e.into_inner());
+            ws.clear_best_categorical();
+            let mut best: Option<(VectorCandidateSplit, bool)> = None;
 
-            let (cand_opt, is_cat) = match meta.kind {
-                FeatureKind::Numerical => (
-                    evaluate_vector_numerical_feature_split(
-                        f,
-                        meta,
-                        f_bins,
-                        f_counts,
-                        k_outputs,
-                        n_sums,
-                        n_count,
-                        n_weights,
-                        &self.config.growth,
-                        &self.effective_reg,
-                        mono,
-                        n_bounds,
-                        &mut ws,
+            for &f in &self.node_features {
+                let meta = &col_metas[f];
+                let fm = layout_feats[f];
+                let off = fm.slot_offset;
+                let nb = usize::from(meta.num_bins);
+                let f_counts = &slot_counts[off..off + nb];
+                if f_counts[usize::from(meta.most_freq_bin)] == n_count {
+                    continue;
+                }
+                let f_bins = &slot_bins[off * k_outputs..(off + nb) * k_outputs];
+                let mono = self.monotone_constraints.get(f).copied().unwrap_or(0);
+
+                let (cand_opt, is_cat) = match meta.kind {
+                    FeatureKind::Numerical => (
+                        evaluate_vector_numerical_feature_split(
+                            f,
+                            meta,
+                            f_bins,
+                            f_counts,
+                            k_outputs,
+                            n_sums,
+                            n_count,
+                            n_weights,
+                            &self.config.growth,
+                            &self.effective_reg,
+                            mono,
+                            n_bounds,
+                            &mut ws,
+                        ),
+                        false,
                     ),
-                    false,
-                ),
-                FeatureKind::Categorical { .. } => (
-                    evaluate_vector_categorical_feature_split(
-                        f,
-                        meta,
-                        f_bins,
-                        f_counts,
-                        k_outputs,
-                        n_sums,
-                        n_count,
-                        n_weights,
-                        &self.config.growth,
-                        &self.effective_reg,
-                        cat_params,
-                        mono,
-                        n_bounds,
-                        &mut ws,
-                    )?,
-                    true,
-                ),
-            };
-            if let Some(c) = cand_opt
-                && best.as_ref().is_none_or(|(b, _)| c.is_better_than(b))
-            {
-                best = Some((c, is_cat));
-                if is_cat {
-                    ws.save_current_as_best_categorical();
+                    FeatureKind::Categorical { .. } => (
+                        evaluate_vector_categorical_feature_split(
+                            f,
+                            meta,
+                            f_bins,
+                            f_counts,
+                            k_outputs,
+                            n_sums,
+                            n_count,
+                            n_weights,
+                            &self.config.growth,
+                            &self.effective_reg,
+                            cat_params,
+                            mono,
+                            n_bounds,
+                            &mut ws,
+                        )?,
+                        true,
+                    ),
+                };
+                if let Some(c) = cand_opt
+                    && best.as_ref().is_none_or(|(b, _)| c.is_better_than(b))
+                {
+                    best = Some((c, is_cat));
+                    if is_cat {
+                        ws.save_current_as_best_categorical();
+                    }
                 }
             }
+
+            if let Some((_, true)) = best {
+                let qbs = ws.best_quant_left_bitset();
+                let words = qbs.len();
+                let bs_start = node_id * self.max_cat_words;
+                self.node_cat_bitsets[bs_start..bs_start + words].copy_from_slice(qbs);
+                self.node_cat_bitset_words[node_id] = words as u16;
+            }
+            return Ok(best);
         }
 
-        if let Some((_, true)) = best {
+        // Parallel dynamic feature split scan (`0`-ULP `1T == NT` via strict total-order
+        // reduction across threads, zero heap allocations).
+        let eff_t = split_threads;
+        type ThreadVectorBestSlot = CacheLineAligned<Mutex<Option<(VectorCandidateSplit, bool)>>>;
+        let thread_best: [ThreadVectorBestSlot; MAX_PARALLEL_SLOTS] =
+            [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_PARALLEL_SLOTS];
+        let next_f = AtomicUsize::new(0);
+        let first_err_feat = AtomicUsize::new(usize::MAX);
+        let first_err: Mutex<Option<ArborError>> = Mutex::new(None);
+
+        let node_features_ref = self.node_features.as_slice();
+        let mono_ref = self.monotone_constraints.as_slice();
+        let growth_ref = &self.config.growth;
+        let reg_ref = &self.effective_reg;
+        let split_ws_ref = vf.split_ws.as_slice();
+
+        pool.broadcast_up_to(eff_t, |tid, _| {
+            if tid >= eff_t {
+                return;
+            }
+            let mut ws = split_ws_ref[tid].lock().unwrap_or_else(|e| e.into_inner());
+            ws.clear_best_categorical();
+            let mut local_best: Option<(VectorCandidateSplit, bool)> = None;
+
+            loop {
+                let idx = next_f.fetch_add(1, Ordering::Relaxed);
+                if idx >= n_node_feats {
+                    break;
+                }
+                let f = node_features_ref[idx];
+                if f >= first_err_feat.load(Ordering::Relaxed) {
+                    break;
+                }
+                let meta = &col_metas[f];
+                let fm = layout_feats[f];
+                let off = fm.slot_offset;
+                let nb = usize::from(meta.num_bins);
+                let f_counts = &slot_counts[off..off + nb];
+                if f_counts[usize::from(meta.most_freq_bin)] == n_count {
+                    continue;
+                }
+                let f_bins = &slot_bins[off * k_outputs..(off + nb) * k_outputs];
+                let mono = mono_ref.get(f).copied().unwrap_or(0);
+
+                let res = match meta.kind {
+                    FeatureKind::Numerical => Ok((
+                        evaluate_vector_numerical_feature_split(
+                            f, meta, f_bins, f_counts, k_outputs, n_sums, n_count, n_weights,
+                            growth_ref, reg_ref, mono, n_bounds, &mut ws,
+                        ),
+                        false,
+                    )),
+                    FeatureKind::Categorical { .. } => evaluate_vector_categorical_feature_split(
+                        f, meta, f_bins, f_counts, k_outputs, n_sums, n_count, n_weights,
+                        growth_ref, reg_ref, cat_params, mono, n_bounds, &mut ws,
+                    )
+                    .map(|c| (c, true)),
+                };
+                match res {
+                    Ok((Some(c), is_cat)) => {
+                        if local_best.as_ref().is_none_or(|(b, _)| c.is_better_than(b)) {
+                            local_best = Some((c, is_cat));
+                            if is_cat {
+                                ws.save_current_as_best_categorical();
+                            }
+                        }
+                    }
+                    Ok((None, _)) => {}
+                    Err(err) => {
+                        if f < first_err_feat.fetch_min(f, Ordering::Relaxed) {
+                            *first_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                        }
+                        break;
+                    }
+                }
+            }
+            *thread_best[tid].lock().unwrap_or_else(|e| e.into_inner()) = local_best;
+        });
+
+        if first_err_feat.load(Ordering::Relaxed) != usize::MAX {
+            return Err(take_parallel_error(
+                first_err,
+                "find_best_vector_node_split",
+            ));
+        }
+
+        let mut global_best: Option<(VectorCandidateSplit, bool)> = None;
+        let mut winning_tid = 0usize;
+        for (tid, slot_b) in thread_best.iter().take(eff_t).enumerate() {
+            if let Some((c, is_cat)) = *slot_b.lock().unwrap_or_else(|e| e.into_inner())
+                && global_best
+                    .as_ref()
+                    .is_none_or(|(b, _)| c.is_better_than(b))
+            {
+                global_best = Some((c, is_cat));
+                winning_tid = tid;
+            }
+        }
+        if let Some((_, true)) = global_best {
+            let ws = vf.split_ws[winning_tid]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let qbs = ws.best_quant_left_bitset();
             let words = qbs.len();
             let bs_start = node_id * self.max_cat_words;
             self.node_cat_bitsets[bs_start..bs_start + words].copy_from_slice(qbs);
             self.node_cat_bitset_words[node_id] = words as u16;
         }
-        Ok(best)
+        Ok(global_best)
+    }
+
+    /// Fused L1d-hot guarded subtraction (`large = parent - small`) + sibling split evaluation
+    /// across ALL `tree_features_slot_ordered` in ONE barrier (`0`-ULP `1T == NT`, zero heap
+    /// allocations, `#![forbid(unsafe_code)]`).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn subtract_and_find_best_vector_splits(
+        &mut self,
+        parent_large_slot: usize,
+        small_slot: usize,
+        small_id: usize,
+        large_id: usize,
+        small_can: bool,
+        cat_params: CategoricalSplitParams,
+        dataset: &QuantizedDataset,
+        pool: &ThreadPool,
+    ) -> Result<(
+        Option<(VectorCandidateSplit, bool)>,
+        Option<(VectorCandidateSplit, bool)>,
+    )> {
+        let ordered_feats = self.tree_features_slot_ordered.as_slice();
+        let n_feats = ordered_feats.len();
+        if n_feats == 0 {
+            return Ok((None, None));
+        }
+
+        let vf = self.vector_flat.as_mut().unwrap();
+        let k_outputs = vf.k_outputs;
+        let bin_stride = vf.slot_bin_stride;
+        let cnt_stride = vf.total_padded_bins;
+        let layout_feats = self.layout.features();
+        let col_metas = dataset.column_metas();
+        let columns = dataset.columns();
+        let mono_ref = self.monotone_constraints.as_slice();
+        let growth_ref = &self.config.growth;
+        let reg_ref = &self.effective_reg;
+
+        let sums_s = &vf.node_sums[small_id * k_outputs..(small_id + 1) * k_outputs];
+        let weights_s = &vf.node_weights[small_id * k_outputs..(small_id + 1) * k_outputs];
+        let bounds_s = &vf.node_bounds[small_id * k_outputs..(small_id + 1) * k_outputs];
+        let count_s = self.build_nodes[small_id].count;
+
+        let sums_l = &vf.node_sums[large_id * k_outputs..(large_id + 1) * k_outputs];
+        let weights_l = &vf.node_weights[large_id * k_outputs..(large_id + 1) * k_outputs];
+        let bounds_l = &vf.node_bounds[large_id * k_outputs..(large_id + 1) * k_outputs];
+        let count_l = self.build_nodes[large_id].count;
+
+        let eff_bins = self
+            .total_active_bins
+            .min(n_feats.saturating_mul(count_l as usize))
+            .saturating_add(if small_can {
+                self.total_active_bins
+                    .min(n_feats.saturating_mul(count_s as usize))
+            } else {
+                0
+            });
+        let eff_t = if pool.num_threads() <= 1 || n_feats < PARALLEL_SPLIT_MIN_FEATURES {
+            1
+        } else {
+            (eff_bins.saturating_mul(k_outputs) / 512)
+                .min(pool.num_threads())
+                .min(n_feats)
+                .min(vf.split_ws.len())
+                .clamp(1, MAX_PARALLEL_SLOTS)
+        };
+
+        let any_cancelled = AtomicBool::new(false);
+        let any_cat_winner = AtomicBool::new(false);
+        let mut best_s: Option<(VectorCandidateSplit, bool)> = None;
+        let mut best_l: Option<(VectorCandidateSplit, bool)> = None;
+
+        {
+            let (small_b, large_b) = if small_slot < parent_large_slot {
+                let (lo, hi) = vf
+                    .hist_bins
+                    .as_mut_slice()
+                    .split_at_mut(parent_large_slot * bin_stride);
+                (
+                    &lo[small_slot * bin_stride..(small_slot + 1) * bin_stride],
+                    &mut hi[..bin_stride],
+                )
+            } else {
+                let (lo, hi) = vf
+                    .hist_bins
+                    .as_mut_slice()
+                    .split_at_mut(small_slot * bin_stride);
+                (
+                    &hi[..bin_stride],
+                    &mut lo[parent_large_slot * bin_stride..(parent_large_slot + 1) * bin_stride],
+                )
+            };
+            let (small_c, large_c) = if small_slot < parent_large_slot {
+                let (lo, hi) = vf
+                    .hist_counts
+                    .as_mut_slice()
+                    .split_at_mut(parent_large_slot * cnt_stride);
+                (
+                    &lo[small_slot * cnt_stride..(small_slot + 1) * cnt_stride],
+                    &mut hi[..cnt_stride],
+                )
+            } else {
+                let (lo, hi) = vf
+                    .hist_counts
+                    .as_mut_slice()
+                    .split_at_mut(small_slot * cnt_stride);
+                (
+                    &hi[..cnt_stride],
+                    &mut lo[parent_large_slot * cnt_stride..(parent_large_slot + 1) * cnt_stride],
+                )
+            };
+
+            if eff_t <= 1 {
+                let mut ws = vf.split_ws[0].lock().unwrap_or_else(|e| e.into_inner());
+                for &f in ordered_feats {
+                    let off = layout_feats[f].slot_offset;
+                    let meta = &col_metas[f];
+                    let nb = usize::from(meta.num_bins);
+                    let sb_f = &small_b[off * k_outputs..(off + nb) * k_outputs];
+                    let sc_f = &small_c[off..off + nb];
+                    let lb_f = &mut large_b[off * k_outputs..(off + nb) * k_outputs];
+                    let lc_f = &mut large_c[off..off + nb];
+
+                    let mut cancelled = false;
+                    for b in 0..nb {
+                        let Some(dc) = lc_f[b].checked_sub(sc_f[b]) else {
+                            cancelled = true;
+                            break;
+                        };
+                        lc_f[b] = dc;
+                        let bo = b * k_outputs;
+                        if dc == 0 {
+                            lb_f[bo..bo + k_outputs].fill(HistBin::zero());
+                        } else {
+                            for k in 0..k_outputs {
+                                let p_bk = lb_f[bo + k];
+                                let s_bk = sb_f[bo + k];
+                                let diff = HistBin::subtract(p_bk, s_bk);
+                                if scalar_diff_cancelled(p_bk, s_bk, diff) {
+                                    cancelled = true;
+                                    break;
+                                }
+                                lb_f[bo + k] = diff;
+                            }
+                            if cancelled {
+                                break;
+                            }
+                        }
+                    }
+
+                    let mono = mono_ref.get(f).copied().unwrap_or(0);
+                    if small_can && sc_f[usize::from(meta.most_freq_bin)] != count_s {
+                        let (cand_opt, is_cat) = match meta.kind {
+                            FeatureKind::Numerical => (
+                                evaluate_vector_numerical_feature_split(
+                                    f, meta, sb_f, sc_f, k_outputs, sums_s, count_s, weights_s,
+                                    growth_ref, reg_ref, mono, bounds_s, &mut ws,
+                                ),
+                                false,
+                            ),
+                            FeatureKind::Categorical { .. } => (
+                                evaluate_vector_categorical_feature_split(
+                                    f, meta, sb_f, sc_f, k_outputs, sums_s, count_s, weights_s,
+                                    growth_ref, reg_ref, cat_params, mono, bounds_s, &mut ws,
+                                )?,
+                                true,
+                            ),
+                        };
+                        if let Some(c) = cand_opt
+                            && best_s.as_ref().is_none_or(|(b, _)| c.is_better_than(b))
+                        {
+                            best_s = Some((c, is_cat));
+                            if is_cat {
+                                any_cat_winner.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    }
+
+                    if cancelled {
+                        vf.sub_cancelled[f].store(true, Ordering::Relaxed);
+                        any_cancelled.store(true, Ordering::Relaxed);
+                    } else if lc_f[usize::from(meta.most_freq_bin)] != count_l {
+                        let (cand_opt, is_cat) = match meta.kind {
+                            FeatureKind::Numerical => (
+                                evaluate_vector_numerical_feature_split(
+                                    f, meta, lb_f, lc_f, k_outputs, sums_l, count_l, weights_l,
+                                    growth_ref, reg_ref, mono, bounds_l, &mut ws,
+                                ),
+                                false,
+                            ),
+                            FeatureKind::Categorical { .. } => (
+                                evaluate_vector_categorical_feature_split(
+                                    f, meta, lb_f, lc_f, k_outputs, sums_l, count_l, weights_l,
+                                    growth_ref, reg_ref, cat_params, mono, bounds_l, &mut ws,
+                                )?,
+                                true,
+                            ),
+                        };
+                        if let Some(c) = cand_opt
+                            && best_l.as_ref().is_none_or(|(b, _)| c.is_better_than(b))
+                        {
+                            best_l = Some((c, is_cat));
+                            if is_cat {
+                                any_cat_winner.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Parallel wave splitting `large_b` / `large_c` into per-feature (or fine-chunk)
+                // disjoint slices so subtraction + both sibling scans happen in ONE L1d-hot pass!
+                type FusedFeatUnit<'a> = (usize, usize, usize, &'a mut [HistBin], &'a mut [u32]);
+                let num_units = n_feats.min(MAX_PARALLEL_SLOTS);
+                let mut units: [CacheLineAligned<Mutex<Option<FusedFeatUnit<'_>>>>;
+                    MAX_PARALLEL_SLOTS] =
+                    [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_PARALLEL_SLOTS];
+                let mut rest_b: &mut [HistBin] = large_b;
+                let mut rest_c: &mut [u32] = large_c;
+                let mut cur_slot_pos = 0usize;
+                let base = n_feats / num_units;
+                let rem = n_feats % num_units;
+                let mut f_start = 0usize;
+                let mut actual_units = 0usize;
+                for u_idx in 0..num_units {
+                    let f_len = base + usize::from(u_idx < rem);
+                    if f_len == 0 {
+                        continue;
+                    }
+                    let f_end = f_start + f_len;
+                    let first_off = layout_feats[ordered_feats[f_start]].slot_offset;
+                    let last_f = ordered_feats[f_end - 1];
+                    let last_end =
+                        layout_feats[last_f].slot_offset + usize::from(col_metas[last_f].num_bins);
+                    let skip = first_off - cur_slot_pos;
+                    let span_len = last_end - first_off;
+                    let (_, ab) = rest_b.split_at_mut(skip * k_outputs);
+                    let (_, ac) = rest_c.split_at_mut(skip);
+                    let (hb, tb) = ab.split_at_mut(span_len * k_outputs);
+                    let (hc, tc) = ac.split_at_mut(span_len);
+                    rest_b = tb;
+                    rest_c = tc;
+                    cur_slot_pos = last_end;
+                    *units[actual_units]
+                        .get_mut()
+                        .unwrap_or_else(|e| e.into_inner()) =
+                        Some((f_start, f_end, first_off, hb, hc));
+                    actual_units += 1;
+                    f_start = f_end;
+                }
+
+                let thread_best_s: [CacheLineAligned<Mutex<Option<(VectorCandidateSplit, bool)>>>;
+                    MAX_PARALLEL_SLOTS] =
+                    [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_PARALLEL_SLOTS];
+                let thread_best_l: [CacheLineAligned<Mutex<Option<(VectorCandidateSplit, bool)>>>;
+                    MAX_PARALLEL_SLOTS] =
+                    [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_PARALLEL_SLOTS];
+                let next_u = AtomicUsize::new(0);
+                let first_err_feat = AtomicUsize::new(usize::MAX);
+                let first_err: Mutex<Option<ArborError>> = Mutex::new(None);
+                let split_ws_ref = vf.split_ws.as_slice();
+                let sub_cancelled_ref = vf.sub_cancelled.as_slice();
+                let run_t = eff_t.min(actual_units);
+
+                pool.broadcast_up_to(run_t, |tid, _| {
+                    if tid >= run_t {
+                        return;
+                    }
+                    let mut ws = split_ws_ref[tid].lock().unwrap_or_else(|e| e.into_inner());
+                    let mut local_s: Option<(VectorCandidateSplit, bool)> = None;
+                    let mut local_l: Option<(VectorCandidateSplit, bool)> = None;
+
+                    loop {
+                        let uid = next_u.fetch_add(1, Ordering::Relaxed);
+                        if uid >= actual_units {
+                            break;
+                        }
+                        let Some((fs, fe, base_off, lb_chunk, lc_chunk)) =
+                            units[uid].lock().unwrap_or_else(|e| e.into_inner()).take()
+                        else {
+                            continue;
+                        };
+                        for &f in &ordered_feats[fs..fe] {
+                            let off = layout_feats[f].slot_offset;
+                            let rel = off - base_off;
+                            let meta = &col_metas[f];
+                            let nb = usize::from(meta.num_bins);
+                            let sb_f = &small_b[off * k_outputs..(off + nb) * k_outputs];
+                            let sc_f = &small_c[off..off + nb];
+                            let lb_f = &mut lb_chunk[rel * k_outputs..(rel + nb) * k_outputs];
+                            let lc_f = &mut lc_chunk[rel..rel + nb];
+
+                            let mut cancelled = false;
+                            for b in 0..nb {
+                                let Some(dc) = lc_f[b].checked_sub(sc_f[b]) else {
+                                    cancelled = true;
+                                    break;
+                                };
+                                lc_f[b] = dc;
+                                let bo = b * k_outputs;
+                                if dc == 0 {
+                                    lb_f[bo..bo + k_outputs].fill(HistBin::zero());
+                                } else {
+                                    for k in 0..k_outputs {
+                                        let p_bk = lb_f[bo + k];
+                                        let s_bk = sb_f[bo + k];
+                                        let diff = HistBin::subtract(p_bk, s_bk);
+                                        if scalar_diff_cancelled(p_bk, s_bk, diff) {
+                                            cancelled = true;
+                                            break;
+                                        }
+                                        lb_f[bo + k] = diff;
+                                    }
+                                    if cancelled {
+                                        break;
+                                    }
+                                }
+                            }
+                            if cancelled {
+                                sub_cancelled_ref[f].store(true, Ordering::Relaxed);
+                                any_cancelled.store(true, Ordering::Relaxed);
+                            }
+
+                            if f >= first_err_feat.load(Ordering::Relaxed) {
+                                continue;
+                            }
+                            let mono = mono_ref.get(f).copied().unwrap_or(0);
+
+                            if small_can && sc_f[usize::from(meta.most_freq_bin)] != count_s {
+                                let res = match meta.kind {
+                                    FeatureKind::Numerical => Ok((
+                                        evaluate_vector_numerical_feature_split(
+                                            f, meta, sb_f, sc_f, k_outputs, sums_s, count_s,
+                                            weights_s, growth_ref, reg_ref, mono, bounds_s,
+                                            &mut ws,
+                                        ),
+                                        false,
+                                    )),
+                                    FeatureKind::Categorical { .. } => {
+                                        evaluate_vector_categorical_feature_split(
+                                            f, meta, sb_f, sc_f, k_outputs, sums_s, count_s,
+                                            weights_s, growth_ref, reg_ref, cat_params, mono,
+                                            bounds_s, &mut ws,
+                                        )
+                                        .map(|c| (c, true))
+                                    }
+                                };
+                                match res {
+                                    Ok((Some(c), is_cat)) => {
+                                        if local_s.as_ref().is_none_or(|(b, _)| c.is_better_than(b))
+                                        {
+                                            local_s = Some((c, is_cat));
+                                            if is_cat {
+                                                any_cat_winner.store(true, Ordering::Relaxed);
+                                            }
+                                        }
+                                    }
+                                    Ok((None, _)) => {}
+                                    Err(err) => {
+                                        if f < first_err_feat.fetch_min(f, Ordering::Relaxed) {
+                                            *first_err.lock().unwrap_or_else(|e| e.into_inner()) =
+                                                Some(err);
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+
+                            if !cancelled && lc_f[usize::from(meta.most_freq_bin)] != count_l {
+                                let res = match meta.kind {
+                                    FeatureKind::Numerical => Ok((
+                                        evaluate_vector_numerical_feature_split(
+                                            f, meta, lb_f, lc_f, k_outputs, sums_l, count_l,
+                                            weights_l, growth_ref, reg_ref, mono, bounds_l,
+                                            &mut ws,
+                                        ),
+                                        false,
+                                    )),
+                                    FeatureKind::Categorical { .. } => {
+                                        evaluate_vector_categorical_feature_split(
+                                            f, meta, lb_f, lc_f, k_outputs, sums_l, count_l,
+                                            weights_l, growth_ref, reg_ref, cat_params, mono,
+                                            bounds_l, &mut ws,
+                                        )
+                                        .map(|c| (c, true))
+                                    }
+                                };
+                                match res {
+                                    Ok((Some(c), is_cat)) => {
+                                        if local_l.as_ref().is_none_or(|(b, _)| c.is_better_than(b))
+                                        {
+                                            local_l = Some((c, is_cat));
+                                            if is_cat {
+                                                any_cat_winner.store(true, Ordering::Relaxed);
+                                            }
+                                        }
+                                    }
+                                    Ok((None, _)) => {}
+                                    Err(err) => {
+                                        if f < first_err_feat.fetch_min(f, Ordering::Relaxed) {
+                                            *first_err.lock().unwrap_or_else(|e| e.into_inner()) =
+                                                Some(err);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    *thread_best_s[tid].lock().unwrap_or_else(|e| e.into_inner()) = local_s;
+                    *thread_best_l[tid].lock().unwrap_or_else(|e| e.into_inner()) = local_l;
+                });
+
+                if first_err_feat.load(Ordering::Relaxed) != usize::MAX {
+                    return Err(take_parallel_error(
+                        first_err,
+                        "subtract_and_find_best_vector_splits",
+                    ));
+                }
+                for tid in 0..run_t {
+                    if let Some((c, is_cat)) =
+                        *thread_best_s[tid].lock().unwrap_or_else(|e| e.into_inner())
+                        && best_s.as_ref().is_none_or(|(b, _)| c.is_better_than(b))
+                    {
+                        best_s = Some((c, is_cat));
+                    }
+                    if let Some((c, is_cat)) =
+                        *thread_best_l[tid].lock().unwrap_or_else(|e| e.into_inner())
+                        && best_l.as_ref().is_none_or(|(b, _)| c.is_better_than(b))
+                    {
+                        best_l = Some((c, is_cat));
+                    }
+                }
+            }
+        }
+
+        // Rare `<0.001%` fallback: recompute ONLY cancelled features of `large_id` directly from
+        // rows and evaluate their split candidates into `best_l`.
+        if any_cancelled.load(Ordering::Relaxed) {
+            let range = self.build_nodes[large_id].range;
+            let active = self.arena.indices.active();
+            let idxs = &active[range.as_range()];
+            let precision = self.config.grad_hess_precision;
+            let has_subset = self.train_rows.is_some();
+            let ds_sorted = !has_subset || self.train_rows_sorted;
+            if let Some(tr) = self.train_rows.as_deref() {
+                for (dst, &local) in self.subset_ds_indices[..range.len]
+                    .iter_mut()
+                    .zip(idxs.iter())
+                {
+                    *dst = tr[local as usize];
+                }
+            }
+            match precision {
+                GradHessPrecision::F32 => gather_vector_ordered_grads(
+                    vf.row_gh_f32.as_slice(),
+                    idxs,
+                    k_outputs,
+                    &mut vf.ordered_gh_f32.as_mut_slice()[..range.len * k_outputs],
+                    pool,
+                ),
+                GradHessPrecision::F64 => gather_vector_ordered_grads(
+                    vf.row_gh_f64.as_slice(),
+                    idxs,
+                    k_outputs,
+                    &mut vf.ordered_gh_f64.as_mut_slice()[..range.len * k_outputs],
+                    pool,
+                ),
+            }
+            let ds_idxs = if has_subset {
+                &self.subset_ds_indices[..range.len]
+            } else {
+                idxs
+            };
+            let mut ws = vf.split_ws[0].lock().unwrap_or_else(|e| e.into_inner());
+            for &f in ordered_feats {
+                if !vf.sub_cancelled[f].swap(false, Ordering::Relaxed) {
+                    continue;
+                }
+                let off = layout_feats[f].slot_offset;
+                let meta = &col_metas[f];
+                let nb = usize::from(meta.num_bins);
+                let dst_b = &mut vf.hist_bins.as_mut_slice()[parent_large_slot * bin_stride
+                    + off * k_outputs
+                    ..parent_large_slot * bin_stride + (off + nb) * k_outputs];
+                let dst_c = &mut vf.hist_counts.as_mut_slice()[parent_large_slot * cnt_stride + off
+                    ..parent_large_slot * cnt_stride + off + nb];
+                match precision {
+                    GradHessPrecision::F32 => build_vector_single_feature_direct(
+                        &columns[f],
+                        meta,
+                        ds_idxs,
+                        None,
+                        ds_sorted,
+                        &vf.ordered_gh_f32.as_slice()[..range.len * k_outputs],
+                        k_outputs,
+                        sums_l,
+                        dst_b,
+                        dst_c,
+                    ),
+                    GradHessPrecision::F64 => build_vector_single_feature_direct(
+                        &columns[f],
+                        meta,
+                        ds_idxs,
+                        None,
+                        ds_sorted,
+                        &vf.ordered_gh_f64.as_slice()[..range.len * k_outputs],
+                        k_outputs,
+                        sums_l,
+                        dst_b,
+                        dst_c,
+                    ),
+                }
+                if dst_c[usize::from(meta.most_freq_bin)] != count_l {
+                    let mono = mono_ref.get(f).copied().unwrap_or(0);
+                    let (cand_opt, is_cat) = match meta.kind {
+                        FeatureKind::Numerical => (
+                            evaluate_vector_numerical_feature_split(
+                                f, meta, dst_b, dst_c, k_outputs, sums_l, count_l, weights_l,
+                                growth_ref, reg_ref, mono, bounds_l, &mut ws,
+                            ),
+                            false,
+                        ),
+                        FeatureKind::Categorical { .. } => (
+                            evaluate_vector_categorical_feature_split(
+                                f, meta, dst_b, dst_c, k_outputs, sums_l, count_l, weights_l,
+                                growth_ref, reg_ref, cat_params, mono, bounds_l, &mut ws,
+                            )?,
+                            true,
+                        ),
+                    };
+                    if let Some(c) = cand_opt
+                        && best_l.as_ref().is_none_or(|(b, _)| c.is_better_than(b))
+                    {
+                        best_l = Some((c, is_cat));
+                        if is_cat {
+                            any_cat_winner.store(true, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Materialize winning categorical quantized bitset(s) if either sibling won on a
+        // categorical feature (`O(nb)` once per split).
+        if any_cat_winner.load(Ordering::Relaxed) {
+            let all_bins = vf.hist_bins.as_slice();
+            let all_counts = vf.hist_counts.as_slice();
+            let mut ws = vf.split_ws[0].lock().unwrap_or_else(|e| e.into_inner());
+            for (best_opt, nid, slot_idx, n_sums, n_weights, n_bounds, n_count) in [
+                (
+                    best_s, small_id, small_slot, sums_s, weights_s, bounds_s, count_s,
+                ),
+                (
+                    best_l,
+                    large_id,
+                    parent_large_slot,
+                    sums_l,
+                    weights_l,
+                    bounds_l,
+                    count_l,
+                ),
+            ] {
+                if let Some((cand, true)) = best_opt {
+                    let f = cand.feature;
+                    let meta = &col_metas[f];
+                    let off = layout_feats[f].slot_offset;
+                    let nb = usize::from(meta.num_bins);
+                    let mono = mono_ref.get(f).copied().unwrap_or(0);
+                    let s_bins = &all_bins[slot_idx * bin_stride + off * k_outputs
+                        ..slot_idx * bin_stride + (off + nb) * k_outputs];
+                    let s_counts =
+                        &all_counts[slot_idx * cnt_stride + off..slot_idx * cnt_stride + off + nb];
+                    ws.clear_best_categorical();
+                    let _ = evaluate_vector_categorical_feature_split(
+                        f, meta, s_bins, s_counts, k_outputs, n_sums, n_count, n_weights,
+                        growth_ref, reg_ref, cat_params, mono, n_bounds, &mut ws,
+                    )?;
+                    ws.save_current_as_best_categorical();
+                    let qbs = ws.best_quant_left_bitset();
+                    let words = qbs.len();
+                    let bs_start = nid * self.max_cat_words;
+                    self.node_cat_bitsets[bs_start..bs_start + words].copy_from_slice(qbs);
+                    self.node_cat_bitset_words[nid] = words as u16;
+                }
+            }
+        }
+
+        Ok((best_s, best_l))
     }
 
     fn renew_vector_flat_leaves(
         &mut self,
         custom_objective: Option<&dyn Objective>,
         targets: &TrainingTargets<'_>,
+        pool: &ThreadPool,
     ) -> Result<()> {
         let objective = match custom_objective {
             Some(c) => ObjectiveDispatch::Custom(c),
@@ -11680,6 +12810,159 @@ impl GbdtWorkspace {
         let reg = &self.effective_reg;
         let residual_units = objective.renews_in_residual_units();
         let n_nodes = self.build_nodes.len();
+        let any_mono = self.monotone_constraints.iter().any(|&s| s != 0);
+        let needs_parent_first = residual_units && (reg.path_smooth > 0.0 || any_mono);
+
+        if pool.num_threads() > 1 && !needs_parent_first && n_nodes >= 3 {
+            // Propagate unconstrained/inherited bounds down to terminal leaves first if needed.
+            if residual_units {
+                for b_id in 0..n_nodes {
+                    let b_node = self.build_nodes[b_id];
+                    if !b_node.is_leaf() {
+                        let lc = b_node.left_child as usize;
+                        let rc = b_node.right_child as usize;
+                        for k in 0..k_outputs {
+                            let pb = vf.node_bounds[b_id * k_outputs + k];
+                            vf.node_bounds[lc * k_outputs + k] = pb;
+                            vf.node_bounds[rc * k_outputs + k] = pb;
+                        }
+                    }
+                }
+            }
+
+            type VecLeafRenewTask<'a> = (usize, &'a mut [f64], &'a mut [(f64, f64)]);
+            let extra_per_leaf = usize::from(reg.reg_alpha > 0.0);
+            let scratch_cap = self.leaf_renewal_scratch.len();
+            let mut node_cursor = 0usize;
+
+            while node_cursor < n_nodes {
+                let mut slots: [CacheLineAligned<Mutex<Option<VecLeafRenewTask<'_>>>>;
+                    MAX_PARALLEL_SLOTS] =
+                    [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_PARALLEL_SLOTS];
+                let mut leaf_lens = [0usize; MAX_PARALLEL_SLOTS];
+                let mut order = [0u8; MAX_PARALLEL_SLOTS];
+                let mut wave_count = 0usize;
+                let mut used_scratch = 0usize;
+
+                {
+                    let mut rest_scratch: &mut [(f64, f64)] =
+                        self.leaf_renewal_scratch.as_mut_slice();
+                    let mut rest_weights: &mut [f64] =
+                        &mut vf.node_weights[node_cursor * k_outputs..n_nodes * k_outputs];
+                    let mut w_node_pos = node_cursor;
+
+                    while node_cursor < n_nodes && wave_count < MAX_PARALLEL_SLOTS {
+                        let b_node = self.build_nodes[node_cursor];
+                        if !b_node.is_leaf() {
+                            node_cursor += 1;
+                            continue;
+                        }
+                        let req = b_node.range.len.saturating_add(extra_per_leaf);
+                        if req > scratch_cap {
+                            return Err(ArborError::ShapeMismatch {
+                                context: "Objective::renew_leaf_value",
+                                expected: req,
+                                actual: scratch_cap,
+                            });
+                        }
+                        if wave_count > 0 && used_scratch + req > scratch_cap {
+                            break;
+                        }
+                        let (s_head, s_tail) = rest_scratch.split_at_mut(req);
+                        rest_scratch = s_tail;
+                        used_scratch += req;
+
+                        let skip_nodes = node_cursor - w_node_pos;
+                        let (_, aw) = rest_weights.split_at_mut(skip_nodes * k_outputs);
+                        let (w_head, w_tail) = aw.split_at_mut(k_outputs);
+                        rest_weights = w_tail;
+                        w_node_pos = node_cursor + 1;
+
+                        *slots[wave_count]
+                            .get_mut()
+                            .unwrap_or_else(|e| e.into_inner()) =
+                            Some((node_cursor, w_head, s_head));
+                        leaf_lens[wave_count] = b_node.range.len;
+                        order[wave_count] = wave_count as u8;
+                        wave_count += 1;
+                        node_cursor += 1;
+                    }
+                }
+
+                if wave_count == 0 {
+                    break;
+                }
+                // LPT sort by descending leaf row count.
+                for i in 1..wave_count {
+                    let key = order[i];
+                    let kl = leaf_lens[usize::from(key)];
+                    let mut j = i;
+                    while j > 0 && leaf_lens[usize::from(order[j - 1])] < kl {
+                        order[j] = order[j - 1];
+                        j -= 1;
+                    }
+                    order[j] = key;
+                }
+
+                let next_u = AtomicUsize::new(0);
+                let first_err_node = AtomicUsize::new(usize::MAX);
+                let first_err: Mutex<Option<ArborError>> = Mutex::new(None);
+                let build_nodes_ref = self.build_nodes.as_slice();
+                let node_bounds_ref = vf.node_bounds.as_slice();
+                let order_slice = &order[..wave_count];
+                let eff_t = pool.num_threads().min(wave_count);
+
+                pool.broadcast_up_to(eff_t, |_tid, _| {
+                    loop {
+                        let pos = next_u.fetch_add(1, Ordering::Relaxed);
+                        if pos >= wave_count {
+                            return;
+                        }
+                        let u = usize::from(order_slice[pos]);
+                        let Some((b_id, w_slice, leaf_scratch)) =
+                            slots[u].lock().unwrap_or_else(|e| e.into_inner()).take()
+                        else {
+                            continue;
+                        };
+                        if b_id >= first_err_node.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        let b_node = build_nodes_ref[b_id];
+                        let rows = &active[b_node.range.as_range()];
+                        for k in 0..k_outputs {
+                            let b = node_bounds_ref[b_id * k_outputs + k];
+                            let ctx = LeafRenewalContext {
+                                leaf_rows: rows,
+                                scores,
+                                targets,
+                                goss_multipliers: goss_mults,
+                                regularization: reg,
+                                parent_weight: None,
+                                min_bound: b.min,
+                                max_bound: b.max,
+                                output_idx: k,
+                                num_outputs,
+                            };
+                            match objective.renew_leaf_value(w_slice[k], &ctx, leaf_scratch) {
+                                Ok(renewed) => w_slice[k] = renewed,
+                                Err(err) => {
+                                    if b_id < first_err_node.fetch_min(b_id, Ordering::Relaxed) {
+                                        *first_err.lock().unwrap_or_else(|e| e.into_inner()) =
+                                            Some(err);
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                });
+
+                if first_err_node.load(Ordering::Relaxed) != usize::MAX {
+                    return Err(take_parallel_error(first_err, "renew_vector_flat_leaves"));
+                }
+            }
+            return Ok(());
+        }
 
         for b_id in 0..n_nodes {
             let b_node = self.build_nodes[b_id];
@@ -11941,6 +13224,7 @@ impl GbdtWorkspace {
         &mut self,
         bag_rows: usize,
         dataset: &QuantizedDataset,
+        pool: &ThreadPool,
     ) -> Result<()> {
         let vf = self.vector_flat.as_ref().unwrap();
         let k_outputs = vf.k_outputs;
@@ -11951,16 +13235,251 @@ impl GbdtWorkspace {
             BoostingType::Rf => self.rf_tree_sum.as_mut_slice(),
         };
 
-        // In-bag rows directly via leaf `NodeRange`s (`0` tree traversals!).
-        for (b_id, b_node) in self.build_nodes.iter().enumerate() {
-            if !b_node.is_leaf() {
-                continue;
+        // In-bag rows directly via leaf `NodeRange`s (`0` tree traversals!): parallel 64B-slab-
+        // disjoint L1d-tiled pass when all terminal leaves have ascending sorted row ranges.
+        let all_sorted = self
+            .build_nodes
+            .iter()
+            .all(|n| !n.is_leaf() || n.range_sorted);
+        if bag_rows >= PARALLEL_INBAG_SCORE_MIN_ROWS
+            && pool.num_threads() > 1
+            && self.n_rows <= u32::MAX as usize
+            && all_sorted
+        {
+            let n_rows = self.n_rows;
+            let num_chunks = pool
+                .num_threads()
+                .saturating_mul(2)
+                .min(n_rows / 1_024)
+                .clamp(2, MAX_PARALLEL_SLOTS);
+            let slab_rows_base = n_rows.div_ceil(num_chunks).next_multiple_of(8);
+            let mut slots: [InBagScoreSlabSlot<'_>; MAX_PARALLEL_SLOTS] =
+                [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_PARALLEL_SLOTS];
+            let mut rest_scores: &mut [f64] = target_scores;
+            let mut row_start = 0usize;
+            let mut actual_chunks = 0usize;
+
+            while row_start < n_rows && actual_chunks < num_chunks {
+                let row_end = if actual_chunks + 1 == num_chunks {
+                    n_rows
+                } else {
+                    (row_start + slab_rows_base).min(n_rows)
+                };
+                let take_rows = row_end - row_start;
+                let (head, tail) = rest_scores.split_at_mut(take_rows * k_outputs);
+                *slots[actual_chunks]
+                    .get_mut()
+                    .unwrap_or_else(|e| e.into_inner()) = Some((row_start, row_end, head));
+                row_start = row_end;
+                rest_scores = tail;
+                actual_chunks += 1;
             }
-            let w_off = b_id * k_outputs;
-            for &row_u32 in &active[b_node.range.as_range()] {
-                let s_off = (row_u32 as usize) * k_outputs;
-                for k in 0..k_outputs {
-                    target_scores[s_off + k] += canonicalize_zero(vf.node_weights[w_off + k] * lr);
+
+            let next_chunk = AtomicUsize::new(0);
+            let eff_threads = pool
+                .num_threads()
+                .min(actual_chunks)
+                .min((n_rows.saturating_mul(k_outputs) / 4_096).max(2));
+            let build_nodes_ref = self.build_nodes.as_slice();
+            let node_weights_ref = vf.node_weights.as_slice();
+
+            pool.broadcast_up_to(eff_threads, |tid, _| {
+                if tid >= actual_chunks {
+                    return;
+                }
+                loop {
+                    let cid = next_chunk.fetch_add(1, Ordering::Relaxed);
+                    if cid >= actual_chunks {
+                        break;
+                    }
+                    let Some((r_start, r_end, scores_chunk)) =
+                        slots[cid].lock().unwrap_or_else(|e| e.into_inner()).take()
+                    else {
+                        continue;
+                    };
+                    let r_start_u32 = r_start as u32;
+                    let r_end_u32 = r_end as u32;
+                    let tile_rows =
+                        (32_768 / (k_outputs.saturating_mul(8)).max(8)).clamp(256, 4_096);
+                    let mut cursors = [(0usize, 0usize, 0usize); 64];
+                    let mut n_ov = 0usize;
+                    let mut overflowed = false;
+
+                    for (b_id, b_node) in build_nodes_ref.iter().enumerate() {
+                        if !b_node.is_leaf() {
+                            continue;
+                        }
+                        let base_idx = b_node.range.start;
+                        let leaf_idx = &active[b_node.range.as_range()];
+                        let (Some(&first), Some(&last)) = (leaf_idx.first(), leaf_idx.last())
+                        else {
+                            continue;
+                        };
+                        if last < r_start_u32 || first >= r_end_u32 {
+                            continue;
+                        }
+                        let lo = if first >= r_start_u32 {
+                            0
+                        } else {
+                            leaf_idx.partition_point(|&r| r < r_start_u32)
+                        };
+                        let hi = if last < r_end_u32 {
+                            leaf_idx.len()
+                        } else {
+                            lo + leaf_idx[lo..].partition_point(|&r| r < r_end_u32)
+                        };
+                        if lo >= hi {
+                            continue;
+                        }
+                        if n_ov < cursors.len() {
+                            cursors[n_ov] = (base_idx + lo, base_idx + hi, b_id);
+                            n_ov += 1;
+                        } else {
+                            overflowed = true;
+                            break;
+                        }
+                    }
+
+                    if !overflowed {
+                        let mut t_start = r_start;
+                        while t_start < r_end {
+                            let t_end = (t_start + tile_rows).min(r_end);
+                            let t_end_u32 = t_end as u32;
+                            for (cur, end, b_id) in &mut cursors[..n_ov] {
+                                let w_off = (*b_id) * k_outputs;
+                                let mut p = *cur;
+                                let e = *end;
+                                match k_outputs {
+                                    2 => {
+                                        let d0 = canonicalize_zero(node_weights_ref[w_off] * lr);
+                                        let d1 =
+                                            canonicalize_zero(node_weights_ref[w_off + 1] * lr);
+                                        while p < e {
+                                            let rid = active[p];
+                                            if rid >= t_end_u32 {
+                                                break;
+                                            }
+                                            let s = (rid as usize - r_start) * 2;
+                                            scores_chunk[s] += d0;
+                                            scores_chunk[s + 1] += d1;
+                                            p += 1;
+                                        }
+                                    }
+                                    3 => {
+                                        let d0 = canonicalize_zero(node_weights_ref[w_off] * lr);
+                                        let d1 =
+                                            canonicalize_zero(node_weights_ref[w_off + 1] * lr);
+                                        let d2 =
+                                            canonicalize_zero(node_weights_ref[w_off + 2] * lr);
+                                        while p < e {
+                                            let rid = active[p];
+                                            if rid >= t_end_u32 {
+                                                break;
+                                            }
+                                            let s = (rid as usize - r_start) * 3;
+                                            scores_chunk[s] += d0;
+                                            scores_chunk[s + 1] += d1;
+                                            scores_chunk[s + 2] += d2;
+                                            p += 1;
+                                        }
+                                    }
+                                    7 => {
+                                        let d0 = canonicalize_zero(node_weights_ref[w_off] * lr);
+                                        let d1 =
+                                            canonicalize_zero(node_weights_ref[w_off + 1] * lr);
+                                        let d2 =
+                                            canonicalize_zero(node_weights_ref[w_off + 2] * lr);
+                                        let d3 =
+                                            canonicalize_zero(node_weights_ref[w_off + 3] * lr);
+                                        let d4 =
+                                            canonicalize_zero(node_weights_ref[w_off + 4] * lr);
+                                        let d5 =
+                                            canonicalize_zero(node_weights_ref[w_off + 5] * lr);
+                                        let d6 =
+                                            canonicalize_zero(node_weights_ref[w_off + 6] * lr);
+                                        while p < e {
+                                            let rid = active[p];
+                                            if rid >= t_end_u32 {
+                                                break;
+                                            }
+                                            let s = (rid as usize - r_start) * 7;
+                                            scores_chunk[s] += d0;
+                                            scores_chunk[s + 1] += d1;
+                                            scores_chunk[s + 2] += d2;
+                                            scores_chunk[s + 3] += d3;
+                                            scores_chunk[s + 4] += d4;
+                                            scores_chunk[s + 5] += d5;
+                                            scores_chunk[s + 6] += d6;
+                                            p += 1;
+                                        }
+                                    }
+                                    _ => {
+                                        while p < e {
+                                            let rid = active[p];
+                                            if rid >= t_end_u32 {
+                                                break;
+                                            }
+                                            let s = (rid as usize - r_start) * k_outputs;
+                                            for k in 0..k_outputs {
+                                                scores_chunk[s + k] += canonicalize_zero(
+                                                    node_weights_ref[w_off + k] * lr,
+                                                );
+                                            }
+                                            p += 1;
+                                        }
+                                    }
+                                }
+                                *cur = p;
+                            }
+                            t_start = t_end;
+                        }
+                    } else {
+                        for (b_id, b_node) in build_nodes_ref.iter().enumerate() {
+                            if !b_node.is_leaf() {
+                                continue;
+                            }
+                            let leaf_idx = &active[b_node.range.as_range()];
+                            let (Some(&first), Some(&last)) = (leaf_idx.first(), leaf_idx.last())
+                            else {
+                                continue;
+                            };
+                            if last < r_start_u32 || first >= r_end_u32 {
+                                continue;
+                            }
+                            let lo = if first >= r_start_u32 {
+                                0
+                            } else {
+                                leaf_idx.partition_point(|&r| r < r_start_u32)
+                            };
+                            let hi = if last < r_end_u32 {
+                                leaf_idx.len()
+                            } else {
+                                lo + leaf_idx[lo..].partition_point(|&r| r < r_end_u32)
+                            };
+                            let w_off = b_id * k_outputs;
+                            for &rid in &leaf_idx[lo..hi] {
+                                let s = (rid as usize - r_start) * k_outputs;
+                                for k in 0..k_outputs {
+                                    scores_chunk[s + k] +=
+                                        canonicalize_zero(node_weights_ref[w_off + k] * lr);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        } else {
+            for (b_id, b_node) in self.build_nodes.iter().enumerate() {
+                if !b_node.is_leaf() {
+                    continue;
+                }
+                let w_off = b_id * k_outputs;
+                for &row_u32 in &active[b_node.range.as_range()] {
+                    let s_off = (row_u32 as usize) * k_outputs;
+                    for k in 0..k_outputs {
+                        target_scores[s_off + k] +=
+                            canonicalize_zero(vf.node_weights[w_off + k] * lr);
+                    }
                 }
             }
         }
@@ -11996,6 +13515,320 @@ impl GbdtWorkspace {
         }
         Ok(())
     }
+}
+
+/// Parallel 64B-slab-disjoint L1d-tiled in-bag score accumulation for symmetric (`ObliviousTree`)
+/// leaves (`leaf_dim == 1` or `leaf_dim >= 2`, `0`-ULP `1T == NT`, zero heap allocations).
+#[allow(clippy::too_many_arguments)]
+fn accumulate_oblivious_leaves_into_scores(
+    leaf_ranges: &[NodeRange],
+    q_leaves: &[f64],
+    active: &[u32],
+    target_scores: &mut [f64],
+    n_rows: usize,
+    num_outputs: usize,
+    leaf_dim: usize,
+    output_idx: usize,
+    bag_rows: usize,
+    ranges_sorted: bool,
+    pool: &ThreadPool,
+) {
+    let row_stride = num_outputs;
+    let use_parallel = bag_rows >= PARALLEL_INBAG_SCORE_MIN_ROWS
+        && pool.num_threads() > 1
+        && n_rows <= u32::MAX as usize
+        && ranges_sorted;
+
+    if !use_parallel {
+        if leaf_dim == 1 {
+            if num_outputs == 1 {
+                for (leaf_id, range) in leaf_ranges.iter().enumerate() {
+                    let delta = q_leaves[leaf_id];
+                    for &row_u32 in &active[range.as_range()] {
+                        target_scores[row_u32 as usize] += delta;
+                    }
+                }
+            } else {
+                for (leaf_id, range) in leaf_ranges.iter().enumerate() {
+                    let delta = q_leaves[leaf_id];
+                    for &row_u32 in &active[range.as_range()] {
+                        target_scores[(row_u32 as usize) * num_outputs + output_idx] += delta;
+                    }
+                }
+            }
+        } else {
+            for (leaf_id, range) in leaf_ranges.iter().enumerate() {
+                let lv = &q_leaves[leaf_id * leaf_dim..(leaf_id + 1) * leaf_dim];
+                for &row_u32 in &active[range.as_range()] {
+                    let base = (row_u32 as usize) * leaf_dim;
+                    for k in 0..leaf_dim {
+                        target_scores[base + k] += lv[k];
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    let num_chunks = pool
+        .num_threads()
+        .saturating_mul(2)
+        .min(n_rows / 1_024)
+        .clamp(2, MAX_PARALLEL_SLOTS);
+    let slab_rows_base = n_rows.div_ceil(num_chunks).next_multiple_of(8);
+    let mut slots: [InBagScoreSlabSlot<'_>; MAX_PARALLEL_SLOTS] =
+        [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_PARALLEL_SLOTS];
+    let mut rest_scores: &mut [f64] = target_scores;
+    let mut row_start = 0usize;
+    let mut actual_chunks = 0usize;
+
+    while row_start < n_rows && actual_chunks < num_chunks {
+        let row_end = if actual_chunks + 1 == num_chunks {
+            n_rows
+        } else {
+            (row_start + slab_rows_base).min(n_rows)
+        };
+        let take_rows = row_end - row_start;
+        let (head, tail) = rest_scores.split_at_mut(take_rows * row_stride);
+        *slots[actual_chunks]
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner()) = Some((row_start, row_end, head));
+        row_start = row_end;
+        rest_scores = tail;
+        actual_chunks += 1;
+    }
+
+    let next_chunk = AtomicUsize::new(0);
+    let eff_threads = pool
+        .num_threads()
+        .min(actual_chunks)
+        .min((n_rows.saturating_mul(row_stride) / 4_096).max(2));
+
+    pool.broadcast_up_to(eff_threads, |tid, _| {
+        if tid >= actual_chunks {
+            return;
+        }
+        loop {
+            let cid = next_chunk.fetch_add(1, Ordering::Relaxed);
+            if cid >= actual_chunks {
+                break;
+            }
+            let Some((r_start, r_end, scores_chunk)) =
+                slots[cid].lock().unwrap_or_else(|e| e.into_inner()).take()
+            else {
+                continue;
+            };
+            let r_start_u32 = r_start as u32;
+            let r_end_u32 = r_end as u32;
+            let tile_rows = (32_768 / (row_stride.saturating_mul(8)).max(8)).clamp(256, 4_096);
+            let mut cursors = [(0usize, 0usize, 0usize); 64];
+            let mut n_ov = 0usize;
+            let mut overflowed = false;
+
+            for (leaf_id, range) in leaf_ranges.iter().enumerate() {
+                if range.len == 0 {
+                    continue;
+                }
+                let leaf_idx = &active[range.as_range()];
+                let (Some(&first), Some(&last)) = (leaf_idx.first(), leaf_idx.last()) else {
+                    continue;
+                };
+                if last < r_start_u32 || first >= r_end_u32 {
+                    continue;
+                }
+                let lo = if first >= r_start_u32 {
+                    0
+                } else {
+                    leaf_idx.partition_point(|&r| r < r_start_u32)
+                };
+                let hi = if last < r_end_u32 {
+                    leaf_idx.len()
+                } else {
+                    lo + leaf_idx[lo..].partition_point(|&r| r < r_end_u32)
+                };
+                if lo >= hi {
+                    continue;
+                }
+                if n_ov < cursors.len() {
+                    cursors[n_ov] = (range.start + lo, range.start + hi, leaf_id);
+                    n_ov += 1;
+                } else {
+                    overflowed = true;
+                    break;
+                }
+            }
+
+            if !overflowed {
+                let mut t_start = r_start;
+                while t_start < r_end {
+                    let t_end = (t_start + tile_rows).min(r_end);
+                    let t_end_u32 = t_end as u32;
+                    if leaf_dim == 1 {
+                        if num_outputs == 1 {
+                            for (cur, end, leaf_id) in &mut cursors[..n_ov] {
+                                let d = q_leaves[*leaf_id];
+                                let mut p = *cur;
+                                let e = *end;
+                                while p < e {
+                                    let rid = active[p];
+                                    if rid >= t_end_u32 {
+                                        break;
+                                    }
+                                    scores_chunk[rid as usize - r_start] += d;
+                                    p += 1;
+                                }
+                                *cur = p;
+                            }
+                        } else {
+                            for (cur, end, leaf_id) in &mut cursors[..n_ov] {
+                                let d = q_leaves[*leaf_id];
+                                let mut p = *cur;
+                                let e = *end;
+                                while p < e {
+                                    let rid = active[p];
+                                    if rid >= t_end_u32 {
+                                        break;
+                                    }
+                                    scores_chunk
+                                        [(rid as usize - r_start) * num_outputs + output_idx] += d;
+                                    p += 1;
+                                }
+                                *cur = p;
+                            }
+                        }
+                    } else {
+                        for (cur, end, leaf_id) in &mut cursors[..n_ov] {
+                            let lv = &q_leaves[(*leaf_id) * leaf_dim..(*leaf_id + 1) * leaf_dim];
+                            let mut p = *cur;
+                            let e = *end;
+                            match leaf_dim {
+                                2 => {
+                                    let (d0, d1) = (lv[0], lv[1]);
+                                    while p < e {
+                                        let rid = active[p];
+                                        if rid >= t_end_u32 {
+                                            break;
+                                        }
+                                        let s = (rid as usize - r_start) * 2;
+                                        scores_chunk[s] += d0;
+                                        scores_chunk[s + 1] += d1;
+                                        p += 1;
+                                    }
+                                }
+                                3 => {
+                                    let (d0, d1, d2) = (lv[0], lv[1], lv[2]);
+                                    while p < e {
+                                        let rid = active[p];
+                                        if rid >= t_end_u32 {
+                                            break;
+                                        }
+                                        let s = (rid as usize - r_start) * 3;
+                                        scores_chunk[s] += d0;
+                                        scores_chunk[s + 1] += d1;
+                                        scores_chunk[s + 2] += d2;
+                                        p += 1;
+                                    }
+                                }
+                                4 => {
+                                    let (d0, d1, d2, d3) = (lv[0], lv[1], lv[2], lv[3]);
+                                    while p < e {
+                                        let rid = active[p];
+                                        if rid >= t_end_u32 {
+                                            break;
+                                        }
+                                        let s = (rid as usize - r_start) * 4;
+                                        scores_chunk[s] += d0;
+                                        scores_chunk[s + 1] += d1;
+                                        scores_chunk[s + 2] += d2;
+                                        scores_chunk[s + 3] += d3;
+                                        p += 1;
+                                    }
+                                }
+                                7 => {
+                                    let (d0, d1, d2, d3, d4, d5, d6) =
+                                        (lv[0], lv[1], lv[2], lv[3], lv[4], lv[5], lv[6]);
+                                    while p < e {
+                                        let rid = active[p];
+                                        if rid >= t_end_u32 {
+                                            break;
+                                        }
+                                        let s = (rid as usize - r_start) * 7;
+                                        scores_chunk[s] += d0;
+                                        scores_chunk[s + 1] += d1;
+                                        scores_chunk[s + 2] += d2;
+                                        scores_chunk[s + 3] += d3;
+                                        scores_chunk[s + 4] += d4;
+                                        scores_chunk[s + 5] += d5;
+                                        scores_chunk[s + 6] += d6;
+                                        p += 1;
+                                    }
+                                }
+                                _ => {
+                                    while p < e {
+                                        let rid = active[p];
+                                        if rid >= t_end_u32 {
+                                            break;
+                                        }
+                                        let s = (rid as usize - r_start) * leaf_dim;
+                                        for k in 0..leaf_dim {
+                                            scores_chunk[s + k] += lv[k];
+                                        }
+                                        p += 1;
+                                    }
+                                }
+                            }
+                            *cur = p;
+                        }
+                    }
+                    t_start = t_end;
+                }
+            } else {
+                for (leaf_id, range) in leaf_ranges.iter().enumerate() {
+                    if range.len == 0 {
+                        continue;
+                    }
+                    let leaf_idx = &active[range.as_range()];
+                    let (Some(&first), Some(&last)) = (leaf_idx.first(), leaf_idx.last()) else {
+                        continue;
+                    };
+                    if last < r_start_u32 || first >= r_end_u32 {
+                        continue;
+                    }
+                    let lo = if first >= r_start_u32 {
+                        0
+                    } else {
+                        leaf_idx.partition_point(|&r| r < r_start_u32)
+                    };
+                    let hi = if last < r_end_u32 {
+                        leaf_idx.len()
+                    } else {
+                        lo + leaf_idx[lo..].partition_point(|&r| r < r_end_u32)
+                    };
+                    if leaf_dim == 1 {
+                        let d = q_leaves[leaf_id];
+                        if num_outputs == 1 {
+                            for &rid in &leaf_idx[lo..hi] {
+                                scores_chunk[rid as usize - r_start] += d;
+                            }
+                        } else {
+                            for &rid in &leaf_idx[lo..hi] {
+                                scores_chunk
+                                    [(rid as usize - r_start) * num_outputs + output_idx] += d;
+                            }
+                        }
+                    } else {
+                        let lv = &q_leaves[leaf_id * leaf_dim..(leaf_id + 1) * leaf_dim];
+                        for &rid in &leaf_idx[lo..hi] {
+                            let s = (rid as usize - r_start) * leaf_dim;
+                            for k in 0..leaf_dim {
+                                scores_chunk[s + k] += lv[k];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
 }
 
 #[inline]

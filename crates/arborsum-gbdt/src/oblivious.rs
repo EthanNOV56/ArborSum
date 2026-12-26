@@ -17,7 +17,7 @@
 
 #![forbid(unsafe_code)]
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use arborsum_core::arena::{AlignedVec, DoubleIndexBuf};
@@ -54,6 +54,10 @@ pub(crate) const OBLIVIOUS_HIST_POOL_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 
 /// Maximum stack-allocated worker slots per parallel wave (`0` heap allocations).
 const MAX_OBLIVIOUS_SLOTS: usize = 64;
+
+/// Maximum `(cell, exec_group[, stripe])` work units dispatched in a single LPT-balanced
+/// histogram build wave (`0` heap allocations).
+const MAX_BUILD_WAVE_SLOTS: usize = 256;
 
 /// Minimum `(rows * K)` work before parallelizing row-interleaved pack/gather.
 #[cfg(not(miri))]
@@ -455,21 +459,26 @@ pub(crate) fn sum_vector_ordered_grads<G: GradSample>(
     }
 
     if k_outputs <= 16 {
-        let wave_width = pool.num_threads().min(MAX_OBLIVIOUS_SLOTS);
         let slots: [CacheLineAligned<Mutex<[HistBin; 16]>>; MAX_OBLIVIOUS_SLOTS] =
             [const { CacheLineAligned::new(Mutex::new([HistBin::zero(); 16])) };
                 MAX_OBLIVIOUS_SLOTS];
         let mut wave_start = 0usize;
         while wave_start < num_blocks {
-            let wave_len = (num_blocks - wave_start).min(wave_width);
-            pool.broadcast_up_to(wave_len, |tid, _| {
-                if tid < wave_len {
-                    let b = wave_start + tid;
+            let wave_len = (num_blocks - wave_start).min(MAX_OBLIVIOUS_SLOTS);
+            let next_b = AtomicUsize::new(0);
+            let eff_t = pool.num_threads().min(wave_len);
+            pool.broadcast_up_to(eff_t, |_tid, _| {
+                loop {
+                    let local_b = next_b.fetch_add(1, Ordering::Relaxed);
+                    if local_b >= wave_len {
+                        return;
+                    }
+                    let b = wave_start + local_b;
                     let s = b * bs;
                     let e = (s + bs).min(len);
                     let mut local = [HistBin::zero(); 16];
                     sum_block(s, e, &mut local[..k_outputs]);
-                    *slots[tid].lock().unwrap_or_else(|e| e.into_inner()) = local;
+                    *slots[local_b].lock().unwrap_or_else(|e| e.into_inner()) = local;
                 }
             });
             for slot in slots.iter().take(wave_len) {
@@ -544,21 +553,26 @@ pub(crate) fn sum_vector_indexed_grads<G: GradSample>(
     }
 
     if k_outputs <= 16 {
-        let wave_width = pool.num_threads().min(MAX_OBLIVIOUS_SLOTS);
         let slots: [CacheLineAligned<Mutex<[HistBin; 16]>>; MAX_OBLIVIOUS_SLOTS] =
             [const { CacheLineAligned::new(Mutex::new([HistBin::zero(); 16])) };
                 MAX_OBLIVIOUS_SLOTS];
         let mut wave_start = 0usize;
         while wave_start < num_blocks {
-            let wave_len = (num_blocks - wave_start).min(wave_width);
-            pool.broadcast_up_to(wave_len, |tid, _| {
-                if tid < wave_len {
-                    let b = wave_start + tid;
+            let wave_len = (num_blocks - wave_start).min(MAX_OBLIVIOUS_SLOTS);
+            let next_b = AtomicUsize::new(0);
+            let eff_t = pool.num_threads().min(wave_len);
+            pool.broadcast_up_to(eff_t, |_tid, _| {
+                loop {
+                    let local_b = next_b.fetch_add(1, Ordering::Relaxed);
+                    if local_b >= wave_len {
+                        return;
+                    }
+                    let b = wave_start + local_b;
                     let s = b * bs;
                     let e = (s + bs).min(len);
                     let mut local = [HistBin::zero(); 16];
                     sum_block(s, e, &mut local[..k_outputs]);
-                    *slots[tid].lock().unwrap_or_else(|e| e.into_inner()) = local;
+                    *slots[local_b].lock().unwrap_or_else(|e| e.into_inner()) = local;
                 }
             });
             for slot in slots.iter().take(wave_len) {
@@ -1338,37 +1352,586 @@ pub(crate) fn build_vector_exec_group<G: GradSample>(
             }
 
             // Reconstruct `most_freq_bin` per active sub-feature with `2^20` cancellation fallback.
-            let layout_feats = layout.features();
-            for (sub_pos, sub_feat) in bundle.sub_features().iter().enumerate() {
-                if !bw.active_sub_flags[sub_pos] {
-                    continue;
+            finalize_vector_bundle_mfb(
+                bundle,
+                bw,
+                span,
+                dataset,
+                layout,
+                indices,
+                contiguous_start,
+                indices_sorted,
+                ordered_gh,
+                k_outputs,
+                cell_sums,
+                group_bins,
+                group_counts,
+            );
+        }
+    }
+}
+
+/// Accumulates raw bin sums for a row stripe of an [`ExecutionGroup`] (`Single` or `Bundle`)
+/// WITHOUT reconstructing `most_freq_bin` on sparse or bundled columns (so multiple stripes can
+/// be merged in strict ascending order before a single final `most_freq_bin` reconstruction).
+#[allow(clippy::too_many_arguments)]
+fn accum_vector_exec_group_raw<G: GradSample>(
+    group: ExecutionGroup,
+    span: ExecGroupSpan,
+    dataset: &QuantizedDataset,
+    bundle_workspaces: &[BundleWorkspace],
+    indices: &[u32],
+    contiguous_start: Option<usize>,
+    indices_sorted: bool,
+    ordered_gh: &[G],
+    k_outputs: usize,
+    group_bins: &mut [HistBin],
+    group_counts: &mut [u32],
+) {
+    let len = indices.len();
+    match group {
+        ExecutionGroup::Single { feature } => {
+            let f = feature as usize;
+            let col = &dataset.columns()[f];
+            let meta = &dataset.column_metas()[f];
+            let nb = usize::from(meta.num_bins);
+            group_bins[..nb * k_outputs].fill(HistBin::zero());
+            group_counts[..nb].fill(0);
+            if len == 0 || meta.is_trivial {
+                return;
+            }
+            match col {
+                FeatureColumn::Trivial { .. } => {
+                    group_counts[0] = len as u32;
                 }
-                let sf = sub_feat.feature as usize;
-                let fm = layout_feats[sf];
-                let rel_off = fm.slot_offset - span.slot_start;
-                let meta = &dataset.column_metas()[sf];
-                let nb = usize::from(meta.num_bins);
-                let mfb = usize::from(meta.most_freq_bin);
-                let sub_bins = &mut group_bins[rel_off * k_outputs..(rel_off + nb) * k_outputs];
-                let sub_counts = &mut group_counts[rel_off..rel_off + nb];
-                if reconstruct_vector_most_freq_bin(
-                    sub_bins, sub_counts, nb, mfb, k_outputs, cell_sums, len as u32,
-                ) == SubtractionStatus::NeedsRecompute
-                {
-                    build_vector_single_feature_direct(
-                        &dataset.columns()[sf],
-                        meta,
-                        indices,
-                        contiguous_start,
-                        indices_sorted,
-                        ordered_gh,
-                        k_outputs,
-                        cell_sums,
-                        sub_bins,
-                        sub_counts,
-                    );
+                FeatureColumn::DenseU4 { packed_bins, .. } => {
+                    if let Some(start) = contiguous_start {
+                        for pos in 0..len {
+                            let r = start + pos;
+                            let byte = packed_bins[r >> 1];
+                            let b = usize::from(if (r & 1) == 0 { byte & 0x0f } else { byte >> 4 });
+                            accum_row_dyn(
+                                group_bins,
+                                group_counts,
+                                b,
+                                &ordered_gh[pos * k_outputs..(pos + 1) * k_outputs],
+                                k_outputs,
+                            );
+                        }
+                    } else {
+                        for (pos, &r_u32) in indices.iter().enumerate() {
+                            let r = r_u32 as usize;
+                            let byte = packed_bins[r >> 1];
+                            let b = usize::from(if (r & 1) == 0 { byte & 0x0f } else { byte >> 4 });
+                            accum_row_dyn(
+                                group_bins,
+                                group_counts,
+                                b,
+                                &ordered_gh[pos * k_outputs..(pos + 1) * k_outputs],
+                                k_outputs,
+                            );
+                        }
+                    }
+                }
+                FeatureColumn::DenseU8 { bins } => {
+                    if let Some(start) = contiguous_start {
+                        accum_dense_u8_contiguous(
+                            bins,
+                            start,
+                            len,
+                            ordered_gh,
+                            k_outputs,
+                            group_bins,
+                            group_counts,
+                        );
+                    } else {
+                        accum_dense_u8_indexed(
+                            bins,
+                            indices,
+                            ordered_gh,
+                            k_outputs,
+                            group_bins,
+                            group_counts,
+                        );
+                    }
+                }
+                FeatureColumn::DenseU16 { bins } => {
+                    if let Some(start) = contiguous_start {
+                        for (pos, &b) in bins[start..start + len].iter().enumerate() {
+                            accum_row_dyn(
+                                group_bins,
+                                group_counts,
+                                usize::from(b),
+                                &ordered_gh[pos * k_outputs..(pos + 1) * k_outputs],
+                                k_outputs,
+                            );
+                        }
+                    } else {
+                        for (pos, &r_u32) in indices.iter().enumerate() {
+                            let b = usize::from(bins[r_u32 as usize]);
+                            accum_row_dyn(
+                                group_bins,
+                                group_counts,
+                                b,
+                                &ordered_gh[pos * k_outputs..(pos + 1) * k_outputs],
+                                k_outputs,
+                            );
+                        }
+                    }
+                }
+                FeatureColumn::SparseU8 {
+                    row_indices, bins, ..
+                } => {
+                    if let Some(start) = contiguous_start {
+                        let end = start + len;
+                        let mut sp = row_indices.partition_point(|&r| (r as usize) < start);
+                        while sp < row_indices.len() {
+                            let r = row_indices[sp] as usize;
+                            if r >= end {
+                                break;
+                            }
+                            let pos = r - start;
+                            accum_row_dyn(
+                                group_bins,
+                                group_counts,
+                                usize::from(bins[sp]),
+                                &ordered_gh[pos * k_outputs..(pos + 1) * k_outputs],
+                                k_outputs,
+                            );
+                            sp += 1;
+                        }
+                    } else if indices_sorted {
+                        let first_r = indices[0] as usize;
+                        let mut sp = row_indices.partition_point(|&sr| (sr as usize) < first_r);
+                        for (pos, &r_u32) in indices.iter().enumerate() {
+                            let r = r_u32 as usize;
+                            if sp < row_indices.len() && (row_indices[sp] as usize) < r {
+                                let next = sp + 1;
+                                if next < row_indices.len() && (row_indices[next] as usize) < r {
+                                    sp +=
+                                        row_indices[sp..].partition_point(|&sr| (sr as usize) < r);
+                                } else {
+                                    sp = next;
+                                }
+                            }
+                            if sp < row_indices.len() && (row_indices[sp] as usize) == r {
+                                accum_row_dyn(
+                                    group_bins,
+                                    group_counts,
+                                    usize::from(bins[sp]),
+                                    &ordered_gh[pos * k_outputs..(pos + 1) * k_outputs],
+                                    k_outputs,
+                                );
+                                sp += 1;
+                            }
+                        }
+                    } else {
+                        for (pos, &r_u32) in indices.iter().enumerate() {
+                            if let Ok(sp) = row_indices.binary_search(&r_u32) {
+                                accum_row_dyn(
+                                    group_bins,
+                                    group_counts,
+                                    usize::from(bins[sp]),
+                                    &ordered_gh[pos * k_outputs..(pos + 1) * k_outputs],
+                                    k_outputs,
+                                );
+                            }
+                        }
+                    }
+                }
+                FeatureColumn::SparseU16 {
+                    row_indices, bins, ..
+                } => {
+                    if let Some(start) = contiguous_start {
+                        let end = start + len;
+                        let mut sp = row_indices.partition_point(|&r| (r as usize) < start);
+                        while sp < row_indices.len() {
+                            let r = row_indices[sp] as usize;
+                            if r >= end {
+                                break;
+                            }
+                            let pos = r - start;
+                            accum_row_dyn(
+                                group_bins,
+                                group_counts,
+                                usize::from(bins[sp]),
+                                &ordered_gh[pos * k_outputs..(pos + 1) * k_outputs],
+                                k_outputs,
+                            );
+                            sp += 1;
+                        }
+                    } else if indices_sorted {
+                        let first_r = indices[0] as usize;
+                        let mut sp = row_indices.partition_point(|&sr| (sr as usize) < first_r);
+                        for (pos, &r_u32) in indices.iter().enumerate() {
+                            let r = r_u32 as usize;
+                            if sp < row_indices.len() && (row_indices[sp] as usize) < r {
+                                let next = sp + 1;
+                                if next < row_indices.len() && (row_indices[next] as usize) < r {
+                                    sp +=
+                                        row_indices[sp..].partition_point(|&sr| (sr as usize) < r);
+                                } else {
+                                    sp = next;
+                                }
+                            }
+                            if sp < row_indices.len() && (row_indices[sp] as usize) == r {
+                                accum_row_dyn(
+                                    group_bins,
+                                    group_counts,
+                                    usize::from(bins[sp]),
+                                    &ordered_gh[pos * k_outputs..(pos + 1) * k_outputs],
+                                    k_outputs,
+                                );
+                                sp += 1;
+                            }
+                        }
+                    } else {
+                        for (pos, &r_u32) in indices.iter().enumerate() {
+                            if let Ok(sp) = row_indices.binary_search(&r_u32) {
+                                accum_row_dyn(
+                                    group_bins,
+                                    group_counts,
+                                    usize::from(bins[sp]),
+                                    &ordered_gh[pos * k_outputs..(pos + 1) * k_outputs],
+                                    k_outputs,
+                                );
+                            }
+                        }
+                    }
                 }
             }
+        }
+        ExecutionGroup::Bundle { bundle_id } => {
+            let b_idx = bundle_id as usize;
+            let bundle = &dataset.bundles()[b_idx];
+            let bw = &bundle_workspaces[b_idx];
+            let lut = if bw.all_subs_active {
+                bw.base_lut.as_slice()
+            } else {
+                bw.masked_lut.as_slice()
+            };
+
+            group_bins[..span.slot_len * k_outputs].fill(HistBin::zero());
+            group_counts[..span.slot_len].fill(0);
+            if len == 0 {
+                return;
+            }
+
+            macro_rules! accum_bundle_bin_raw {
+                ($bb:expr, $pos:expr) => {{
+                    let rel_u32 = lut[usize::from($bb)];
+                    if rel_u32 != INACTIVE_BUNDLE_BIN_SLOT {
+                        let rel = rel_u32 as usize;
+                        let pos = $pos;
+                        match k_outputs {
+                            1 => accum_row_k::<G, 1>(
+                                group_bins,
+                                group_counts,
+                                rel,
+                                &ordered_gh[pos..pos + 1],
+                            ),
+                            2 => accum_row_k::<G, 2>(
+                                group_bins,
+                                group_counts,
+                                rel,
+                                &ordered_gh[pos * 2..(pos + 1) * 2],
+                            ),
+                            3 => accum_row_k::<G, 3>(
+                                group_bins,
+                                group_counts,
+                                rel,
+                                &ordered_gh[pos * 3..(pos + 1) * 3],
+                            ),
+                            4 => accum_row_k::<G, 4>(
+                                group_bins,
+                                group_counts,
+                                rel,
+                                &ordered_gh[pos * 4..(pos + 1) * 4],
+                            ),
+                            7 => accum_row_k::<G, 7>(
+                                group_bins,
+                                group_counts,
+                                rel,
+                                &ordered_gh[pos * 7..(pos + 1) * 7],
+                            ),
+                            _ => accum_row_dyn(
+                                group_bins,
+                                group_counts,
+                                rel,
+                                &ordered_gh[pos * k_outputs..(pos + 1) * k_outputs],
+                                k_outputs,
+                            ),
+                        }
+                    }
+                }};
+            }
+
+            match bundle.column() {
+                BundledColumn::DenseU8 { bins } => {
+                    if let Some(start) = contiguous_start {
+                        for (pos, &bb) in bins[start..start + len].iter().enumerate() {
+                            accum_bundle_bin_raw!(bb, pos);
+                        }
+                    } else {
+                        for (pos, &r_u32) in indices.iter().enumerate() {
+                            accum_bundle_bin_raw!(bins[r_u32 as usize], pos);
+                        }
+                    }
+                }
+                BundledColumn::DenseU16 { bins } => {
+                    if let Some(start) = contiguous_start {
+                        for (pos, &bb) in bins[start..start + len].iter().enumerate() {
+                            accum_bundle_bin_raw!(bb, pos);
+                        }
+                    } else {
+                        for (pos, &r_u32) in indices.iter().enumerate() {
+                            accum_bundle_bin_raw!(bins[r_u32 as usize], pos);
+                        }
+                    }
+                }
+                BundledColumn::SparseU8 {
+                    row_indices, bins, ..
+                } => {
+                    if let Some(start) = contiguous_start {
+                        let end = start + len;
+                        let mut sp = row_indices.partition_point(|&r| (r as usize) < start);
+                        while sp < row_indices.len() {
+                            let r = row_indices[sp] as usize;
+                            if r >= end {
+                                break;
+                            }
+                            accum_bundle_bin_raw!(bins[sp], r - start);
+                            sp += 1;
+                        }
+                    } else if indices_sorted {
+                        let first_r = indices[0] as usize;
+                        let mut sp = row_indices.partition_point(|&sr| (sr as usize) < first_r);
+                        for (pos, &r_u32) in indices.iter().enumerate() {
+                            let r = r_u32 as usize;
+                            if sp < row_indices.len() && (row_indices[sp] as usize) < r {
+                                let next = sp + 1;
+                                if next < row_indices.len() && (row_indices[next] as usize) < r {
+                                    sp +=
+                                        row_indices[sp..].partition_point(|&sr| (sr as usize) < r);
+                                } else {
+                                    sp = next;
+                                }
+                            }
+                            if sp < row_indices.len() && (row_indices[sp] as usize) == r {
+                                accum_bundle_bin_raw!(bins[sp], pos);
+                                sp += 1;
+                            }
+                        }
+                    } else {
+                        for (pos, &r_u32) in indices.iter().enumerate() {
+                            if let Ok(sp) = row_indices.binary_search(&r_u32) {
+                                accum_bundle_bin_raw!(bins[sp], pos);
+                            }
+                        }
+                    }
+                }
+                BundledColumn::SparseU16 {
+                    row_indices, bins, ..
+                } => {
+                    if let Some(start) = contiguous_start {
+                        let end = start + len;
+                        let mut sp = row_indices.partition_point(|&r| (r as usize) < start);
+                        while sp < row_indices.len() {
+                            let r = row_indices[sp] as usize;
+                            if r >= end {
+                                break;
+                            }
+                            accum_bundle_bin_raw!(bins[sp], r - start);
+                            sp += 1;
+                        }
+                    } else if indices_sorted {
+                        let first_r = indices[0] as usize;
+                        let mut sp = row_indices.partition_point(|&sr| (sr as usize) < first_r);
+                        for (pos, &r_u32) in indices.iter().enumerate() {
+                            let r = r_u32 as usize;
+                            if sp < row_indices.len() && (row_indices[sp] as usize) < r {
+                                let next = sp + 1;
+                                if next < row_indices.len() && (row_indices[next] as usize) < r {
+                                    sp +=
+                                        row_indices[sp..].partition_point(|&sr| (sr as usize) < r);
+                                } else {
+                                    sp = next;
+                                }
+                            }
+                            if sp < row_indices.len() && (row_indices[sp] as usize) == r {
+                                accum_bundle_bin_raw!(bins[sp], pos);
+                                sp += 1;
+                            }
+                        }
+                    } else {
+                        for (pos, &r_u32) in indices.iter().enumerate() {
+                            if let Ok(sp) = row_indices.binary_search(&r_u32) {
+                                accum_bundle_bin_raw!(bins[sp], pos);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Reconstructs `most_freq_bin` for all active sub-features of a [`FeatureBundle`] with `2^20`
+/// direct recompute fallback.
+#[allow(clippy::too_many_arguments)]
+fn finalize_vector_bundle_mfb<G: GradSample>(
+    bundle: &arborsum_core::dataset::FeatureBundle,
+    bw: &BundleWorkspace,
+    span: ExecGroupSpan,
+    dataset: &QuantizedDataset,
+    layout: &LeafHistLayout,
+    indices: &[u32],
+    contiguous_start: Option<usize>,
+    indices_sorted: bool,
+    ordered_gh: &[G],
+    k_outputs: usize,
+    cell_sums: &[HistBin],
+    group_bins: &mut [HistBin],
+    group_counts: &mut [u32],
+) {
+    let len = indices.len();
+    let layout_feats = layout.features();
+    for (sub_pos, sub_feat) in bundle.sub_features().iter().enumerate() {
+        if !bw.active_sub_flags[sub_pos] {
+            continue;
+        }
+        let sf = sub_feat.feature as usize;
+        let fm = layout_feats[sf];
+        let rel_off = fm.slot_offset - span.slot_start;
+        let meta = &dataset.column_metas()[sf];
+        let nb = usize::from(meta.num_bins);
+        let mfb = usize::from(meta.most_freq_bin);
+        let sub_bins = &mut group_bins[rel_off * k_outputs..(rel_off + nb) * k_outputs];
+        let sub_counts = &mut group_counts[rel_off..rel_off + nb];
+        if reconstruct_vector_most_freq_bin(
+            sub_bins, sub_counts, nb, mfb, k_outputs, cell_sums, len as u32,
+        ) == SubtractionStatus::NeedsRecompute
+        {
+            build_vector_single_feature_direct(
+                &dataset.columns()[sf],
+                meta,
+                indices,
+                contiguous_start,
+                indices_sorted,
+                ordered_gh,
+                k_outputs,
+                cell_sums,
+                sub_bins,
+                sub_counts,
+            );
+        }
+    }
+}
+
+/// Finalizes `most_freq_bin` after merging raw stripes of an [`ExecutionGroup`].
+#[allow(clippy::too_many_arguments)]
+fn finalize_vector_exec_group_mfb<G: GradSample>(
+    group: ExecutionGroup,
+    span: ExecGroupSpan,
+    dataset: &QuantizedDataset,
+    layout: &LeafHistLayout,
+    bundle_workspaces: &[BundleWorkspace],
+    indices: &[u32],
+    contiguous_start: Option<usize>,
+    indices_sorted: bool,
+    ordered_gh: &[G],
+    k_outputs: usize,
+    cell_sums: &[HistBin],
+    group_bins: &mut [HistBin],
+    group_counts: &mut [u32],
+) {
+    let len = indices.len();
+    if len == 0 {
+        return;
+    }
+    match group {
+        ExecutionGroup::Single { feature } => {
+            let f = feature as usize;
+            let col = &dataset.columns()[f];
+            let meta = &dataset.column_metas()[f];
+            let nb = usize::from(meta.num_bins);
+            match col {
+                FeatureColumn::Trivial { .. } => {
+                    group_counts[0] = len as u32;
+                    group_bins[..k_outputs].copy_from_slice(&cell_sums[..k_outputs]);
+                }
+                FeatureColumn::SparseU8 { most_freq_bin, .. } => {
+                    let mfb = usize::from(*most_freq_bin);
+                    if reconstruct_vector_most_freq_bin(
+                        &mut group_bins[..nb * k_outputs],
+                        &mut group_counts[..nb],
+                        nb,
+                        mfb,
+                        k_outputs,
+                        cell_sums,
+                        len as u32,
+                    ) == SubtractionStatus::NeedsRecompute
+                    {
+                        build_vector_single_feature_direct(
+                            col,
+                            meta,
+                            indices,
+                            contiguous_start,
+                            indices_sorted,
+                            ordered_gh,
+                            k_outputs,
+                            cell_sums,
+                            &mut group_bins[..nb * k_outputs],
+                            &mut group_counts[..nb],
+                        );
+                    }
+                }
+                FeatureColumn::SparseU16 { most_freq_bin, .. } => {
+                    let mfb = usize::from(*most_freq_bin);
+                    if reconstruct_vector_most_freq_bin(
+                        &mut group_bins[..nb * k_outputs],
+                        &mut group_counts[..nb],
+                        nb,
+                        mfb,
+                        k_outputs,
+                        cell_sums,
+                        len as u32,
+                    ) == SubtractionStatus::NeedsRecompute
+                    {
+                        build_vector_single_feature_direct(
+                            col,
+                            meta,
+                            indices,
+                            contiguous_start,
+                            indices_sorted,
+                            ordered_gh,
+                            k_outputs,
+                            cell_sums,
+                            &mut group_bins[..nb * k_outputs],
+                            &mut group_counts[..nb],
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        ExecutionGroup::Bundle { bundle_id } => {
+            let b_idx = bundle_id as usize;
+            finalize_vector_bundle_mfb(
+                &dataset.bundles()[b_idx],
+                &bundle_workspaces[b_idx],
+                span,
+                dataset,
+                layout,
+                indices,
+                contiguous_start,
+                indices_sorted,
+                ordered_gh,
+                k_outputs,
+                cell_sums,
+                group_bins,
+                group_counts,
+            );
         }
     }
 }
@@ -1668,9 +2231,69 @@ where
         return None;
     }
 
-    let single_cell = non_empty_cells.len() == 1;
+    let fast_unconstrained = eff_reg.reg_alpha == 0.0
+        && eff_reg.max_delta_step.is_none()
+        && eff_reg.path_smooth == 0.0
+        && monotone_sign == 0
+        && non_empty_cells.iter().all(|&c| {
+            let ck_base = c * k_outputs;
+            (0..k_outputs).all(|k| cell_bounds[ck_base + k].is_unconstrained())
+        });
+
     let mut total_gain = 0.0_f64;
     let mut at_least_one_cell_split = false;
+
+    if fast_unconstrained {
+        let reg_lambda = eff_reg.reg_lambda;
+        let min_child_weight = growth.min_child_weight;
+        for &c in non_empty_cells {
+            let n_c = cell_ranges[c].len as u32;
+            let nl = left_cnts[c];
+            let Some(nr) = n_c.checked_sub(nl) else {
+                continue;
+            };
+            if nl < eff_min_samples || nr < eff_min_samples {
+                continue;
+            }
+            let ck_base = c * k_outputs;
+            for k in 0..k_outputs {
+                let ck = ck_base + k;
+                let l_sum = left_sums[ck];
+                let r_sum = right_sum_fn(c, k, l_sum);
+                if !l_sum.sum_grad.is_finite()
+                    || !l_sum.sum_hess.is_finite()
+                    || !r_sum.sum_grad.is_finite()
+                    || !r_sum.sum_hess.is_finite()
+                    || l_sum.sum_hess <= 0.0
+                    || r_sum.sum_hess <= 0.0
+                    || l_sum.sum_hess < min_child_weight
+                    || r_sum.sum_hess < min_child_weight
+                {
+                    continue;
+                }
+                let dl = l_sum.sum_hess + reg_lambda;
+                let dr = r_sum.sum_hess + reg_lambda;
+                if dl <= 0.0 || dr <= 0.0 {
+                    continue;
+                }
+                if (dl < 1e-150 && !(-l_sum.sum_grad / dl).is_finite())
+                    || (dr < 1e-150 && !(-r_sum.sum_grad / dr).is_finite())
+                {
+                    continue;
+                }
+                at_least_one_cell_split = true;
+                let lg = (l_sum.sum_grad * l_sum.sum_grad) / dl;
+                let rg = (r_sum.sum_grad * r_sum.sum_grad) / dr;
+                total_gain += lg + rg - parent_gains[ck];
+            }
+        }
+        if !at_least_one_cell_split || !total_gain.is_finite() || total_gain <= gain_threshold {
+            return None;
+        }
+        return Some(total_gain);
+    }
+
+    let single_cell = non_empty_cells.len() == 1;
 
     for &c in non_empty_cells {
         let n_c = cell_ranges[c].len as u32;
@@ -2671,6 +3294,8 @@ pub(crate) struct ObliviousBuildWorkspace {
     /// Reusable single-cell temporary sum buffer (`len == K`).
     tmp_sum_a: Vec<HistBin>,
     tmp_sum_b: Vec<HistBin>,
+    /// Per-parent cancellation flags for parallel Step-B subtraction (`len == pool_cells`).
+    sub_cancelled_parents: Vec<AtomicBool>,
 }
 
 impl ObliviousBuildWorkspace {
@@ -2819,6 +3444,7 @@ impl ObliviousBuildWorkspace {
             level_features: Vec::with_capacity(n_features),
             tmp_sum_a: vec![HistBin::zero(); k_outputs],
             tmp_sum_b: vec![HistBin::zero(); k_outputs],
+            sub_cancelled_parents: (0..pool_cells).map(|_| AtomicBool::new(false)).collect(),
         })
     }
 
@@ -3370,30 +3996,199 @@ impl ObliviousBuildWorkspace {
             }
         }
         if !root_contiguous && total_build_rows > 0 {
-            for &c in &self.build_cells {
-                let range = self.cell_ranges[c];
-                let off = self.build_cell_ordered_off[c];
-                let idxs = &active_indices[range.as_range()];
+            let n_bc = self.build_cells.len();
+            if n_bc >= 2
+                && total_build_rows.saturating_mul(k_outputs) >= PARALLEL_PACK_MIN_ITEMS
+                && pool.num_threads() > 1
+            {
+                // Single-barrier multi-cell gather across all `build_cells` (splitting large cells
+                // into balanced sub-chunks so skewed cells load-balance across all threads).
+                let target_chunks = pool
+                    .num_threads()
+                    .saturating_mul(2)
+                    .clamp(n_bc, MAX_OBLIVIOUS_SLOTS);
+                let chunk_rows = total_build_rows.div_ceil(target_chunks).max(1_024);
+
                 match precision {
                     GradHessPrecision::F32 => {
-                        gather_vector_ordered_grads(
-                            self.row_gh_f32.as_slice(),
-                            idxs,
-                            k_outputs,
-                            &mut self.ordered_gh_f32.as_mut_slice()
-                                [off * k_outputs..(off + range.len) * k_outputs],
-                            pool,
-                        );
+                        type CellGatherSlot<'a> =
+                            CacheLineAligned<Mutex<Option<(&'a [u32], &'a mut [GradHess])>>>;
+                        let mut slots: [CellGatherSlot<'_>; MAX_OBLIVIOUS_SLOTS] =
+                            [const { CacheLineAligned::new(Mutex::new(None)) };
+                                MAX_OBLIVIOUS_SLOTS];
+                        let mut n_tasks = 0usize;
+                        let mut rest_dst =
+                            &mut self.ordered_gh_f32.as_mut_slice()[..total_build_rows * k_outputs];
+                        for &c in &self.build_cells {
+                            let range = self.cell_ranges[c];
+                            if range.len == 0 {
+                                continue;
+                            }
+                            let (cell_dst, tail_dst) = rest_dst.split_at_mut(range.len * k_outputs);
+                            rest_dst = tail_dst;
+                            let mut cell_idxs = &active_indices[range.as_range()];
+                            let mut cur_dst = cell_dst;
+                            while !cell_idxs.is_empty() {
+                                let rem_slots = MAX_OBLIVIOUS_SLOTS - n_tasks;
+                                let take = if rem_slots <= 1 {
+                                    cell_idxs.len()
+                                } else {
+                                    cell_idxs.len().min(chunk_rows)
+                                };
+                                let (hi, ti) = cell_idxs.split_at(take);
+                                let (hd, td) = cur_dst.split_at_mut(take * k_outputs);
+                                *slots[n_tasks].get_mut().unwrap_or_else(|e| e.into_inner()) =
+                                    Some((hi, hd));
+                                n_tasks += 1;
+                                cell_idxs = ti;
+                                cur_dst = td;
+                            }
+                        }
+                        let row_gh = self.row_gh_f32.as_slice();
+                        let next_t = AtomicUsize::new(0);
+                        let eff_t = pool.num_threads().min(n_tasks);
+                        pool.broadcast_up_to(eff_t, |_tid, _| {
+                            loop {
+                                let u = next_t.fetch_add(1, Ordering::Relaxed);
+                                if u >= n_tasks {
+                                    return;
+                                }
+                                let Some((idxs, dst)) =
+                                    slots[u].lock().unwrap_or_else(|e| e.into_inner()).take()
+                                else {
+                                    continue;
+                                };
+                                match k_outputs {
+                                    1 => {
+                                        for (pos, &r) in idxs.iter().enumerate() {
+                                            dst[pos] = row_gh[r as usize];
+                                        }
+                                    }
+                                    2 => {
+                                        for (pos, &r) in idxs.iter().enumerate() {
+                                            let s = (r as usize) * 2;
+                                            let d = pos * 2;
+                                            dst[d] = row_gh[s];
+                                            dst[d + 1] = row_gh[s + 1];
+                                        }
+                                    }
+                                    3 => {
+                                        for (pos, &r) in idxs.iter().enumerate() {
+                                            let s = (r as usize) * 3;
+                                            let d = pos * 3;
+                                            dst[d..d + 3].copy_from_slice(&row_gh[s..s + 3]);
+                                        }
+                                    }
+                                    4 => {
+                                        for (pos, &r) in idxs.iter().enumerate() {
+                                            let s = (r as usize) * 4;
+                                            let d = pos * 4;
+                                            dst[d..d + 4].copy_from_slice(&row_gh[s..s + 4]);
+                                        }
+                                    }
+                                    7 => {
+                                        for (pos, &r) in idxs.iter().enumerate() {
+                                            let s = (r as usize) * 7;
+                                            let d = pos * 7;
+                                            dst[d..d + 7].copy_from_slice(&row_gh[s..s + 7]);
+                                        }
+                                    }
+                                    _ => {
+                                        for (pos, &r) in idxs.iter().enumerate() {
+                                            let s = (r as usize) * k_outputs;
+                                            let d = pos * k_outputs;
+                                            dst[d..d + k_outputs]
+                                                .copy_from_slice(&row_gh[s..s + k_outputs]);
+                                        }
+                                    }
+                                }
+                            }
+                        });
                     }
                     GradHessPrecision::F64 => {
-                        gather_vector_ordered_grads(
-                            self.row_gh_f64.as_slice(),
-                            idxs,
-                            k_outputs,
-                            &mut self.ordered_gh_f64.as_mut_slice()
-                                [off * k_outputs..(off + range.len) * k_outputs],
-                            pool,
-                        );
+                        type CellGatherSlot64<'a> =
+                            CacheLineAligned<Mutex<Option<(&'a [u32], &'a mut [GradHessF64])>>>;
+                        let mut slots: [CellGatherSlot64<'_>; MAX_OBLIVIOUS_SLOTS] =
+                            [const { CacheLineAligned::new(Mutex::new(None)) };
+                                MAX_OBLIVIOUS_SLOTS];
+                        let mut n_tasks = 0usize;
+                        let mut rest_dst =
+                            &mut self.ordered_gh_f64.as_mut_slice()[..total_build_rows * k_outputs];
+                        for &c in &self.build_cells {
+                            let range = self.cell_ranges[c];
+                            if range.len == 0 {
+                                continue;
+                            }
+                            let (cell_dst, tail_dst) = rest_dst.split_at_mut(range.len * k_outputs);
+                            rest_dst = tail_dst;
+                            let mut cell_idxs = &active_indices[range.as_range()];
+                            let mut cur_dst = cell_dst;
+                            while !cell_idxs.is_empty() {
+                                let rem_slots = MAX_OBLIVIOUS_SLOTS - n_tasks;
+                                let take = if rem_slots <= 1 {
+                                    cell_idxs.len()
+                                } else {
+                                    cell_idxs.len().min(chunk_rows)
+                                };
+                                let (hi, ti) = cell_idxs.split_at(take);
+                                let (hd, td) = cur_dst.split_at_mut(take * k_outputs);
+                                *slots[n_tasks].get_mut().unwrap_or_else(|e| e.into_inner()) =
+                                    Some((hi, hd));
+                                n_tasks += 1;
+                                cell_idxs = ti;
+                                cur_dst = td;
+                            }
+                        }
+                        let row_gh = self.row_gh_f64.as_slice();
+                        let next_t = AtomicUsize::new(0);
+                        let eff_t = pool.num_threads().min(n_tasks);
+                        pool.broadcast_up_to(eff_t, |_tid, _| {
+                            loop {
+                                let u = next_t.fetch_add(1, Ordering::Relaxed);
+                                if u >= n_tasks {
+                                    return;
+                                }
+                                let Some((idxs, dst)) =
+                                    slots[u].lock().unwrap_or_else(|e| e.into_inner()).take()
+                                else {
+                                    continue;
+                                };
+                                for (pos, &r) in idxs.iter().enumerate() {
+                                    let s = (r as usize) * k_outputs;
+                                    let d = pos * k_outputs;
+                                    dst[d..d + k_outputs]
+                                        .copy_from_slice(&row_gh[s..s + k_outputs]);
+                                }
+                            }
+                        });
+                    }
+                }
+            } else {
+                for &c in &self.build_cells {
+                    let range = self.cell_ranges[c];
+                    let off = self.build_cell_ordered_off[c];
+                    let idxs = &active_indices[range.as_range()];
+                    match precision {
+                        GradHessPrecision::F32 => {
+                            gather_vector_ordered_grads(
+                                self.row_gh_f32.as_slice(),
+                                idxs,
+                                k_outputs,
+                                &mut self.ordered_gh_f32.as_mut_slice()
+                                    [off * k_outputs..(off + range.len) * k_outputs],
+                                pool,
+                            );
+                        }
+                        GradHessPrecision::F64 => {
+                            gather_vector_ordered_grads(
+                                self.row_gh_f64.as_slice(),
+                                idxs,
+                                k_outputs,
+                                &mut self.ordered_gh_f64.as_mut_slice()
+                                    [off * k_outputs..(off + range.len) * k_outputs],
+                                pool,
+                            );
+                        }
                     }
                 }
             }
@@ -3417,10 +4212,12 @@ impl ObliviousBuildWorkspace {
         };
 
         // Step A: Build histograms for every `(exec_group, build_cell)` pair.
-        // Under `deterministic == true`, stripe eligibility MUST NOT depend on `pool.num_threads()`
-        // so `1T`, `4T`, and `14T` accumulate and merge the exact same stripes (`0` ULP).
+        // Under `deterministic == true`, stripe eligibility & count MUST NOT depend on
+        // `pool.num_threads()` so `1T`, `4T`, and `14T` accumulate and merge the exact same
+        // stripes in the exact same order (`0` ULP).
         let n_build_cells = self.build_cells.len();
         let total_units = n_active_groups.saturating_mul(n_build_cells);
+        let free_slots = self.pool_cells.saturating_sub(num_cells);
         let det_stripe_eligible = if determinism.deterministic {
             k_outputs <= 16
                 && total_units > 0
@@ -3430,11 +4227,580 @@ impl ObliviousBuildWorkspace {
             k_outputs <= 16
                 && pool.num_threads() > 1
                 && total_units > 0
-                && total_units < 2 * pool.num_threads()
+                && total_units < 32usize.max(2 * pool.num_threads())
                 && total_build_rows >= DET_STRIPE_MIN_ROWS
         };
 
-        if det_stripe_eligible {
+        if det_stripe_eligible
+            && free_slots >= n_build_cells
+            && n_build_cells <= MAX_OBLIVIOUS_SLOTS
+        {
+            // Unused-slot multi-stripe parallel build for BOTH `Single` and `Bundle` groups!
+            // Stripe 0 of build cell `c` writes directly into `curr_bins[c]`; stripes `1..s_cnt`
+            // write into unused pool slots `num_cells..`, so all `(cell, group, stripe)` tasks
+            // execute in ONE LPT-balanced parallel wave followed by ONE parallel merge wave!
+            let max_s_by_slots = (free_slots / n_build_cells) + 1;
+            let target_s = 64usize
+                .div_ceil(total_units)
+                .clamp(2, 6)
+                .min(max_s_by_slots);
+
+            let mut cell_s_cnt = [1usize; MAX_OBLIVIOUS_SLOTS];
+            let mut cell_scratch_base = [0usize; MAX_OBLIVIOUS_SLOTS];
+            let mut next_scratch_slot = num_cells;
+            for (ci, &c) in self.build_cells.iter().enumerate() {
+                let r_len = self.cell_ranges[c].len;
+                let sc = if r_len >= DET_STRIPE_MIN_ROWS {
+                    target_s.min((r_len / 4_096).max(1))
+                } else {
+                    1
+                };
+                cell_s_cnt[ci] = sc;
+                cell_scratch_base[ci] = next_scratch_slot;
+                next_scratch_slot += sc - 1;
+            }
+
+            // Build table mapping every active slot -> `(build_cell_idx, stripe_idx)`.
+            let total_used_slots = next_scratch_slot;
+            let mut slot_info = [(usize::MAX, 0usize); MAX_OBLIVIOUS_SLOTS];
+            let mut slot_list = [0usize; MAX_OBLIVIOUS_SLOTS];
+            let mut n_slot_list = 0usize;
+            for (ci, &c) in self.build_cells.iter().enumerate() {
+                slot_info[c] = (ci, 0);
+                slot_list[n_slot_list] = c;
+                n_slot_list += 1;
+            }
+            for (ci, &_c) in self.build_cells.iter().enumerate() {
+                let sc = cell_s_cnt[ci];
+                let sb = cell_scratch_base[ci];
+                for s_idx in 1..sc {
+                    let s_slot = sb + (s_idx - 1);
+                    slot_info[s_slot] = (ci, s_idx);
+                    slot_list[n_slot_list] = s_slot;
+                    n_slot_list += 1;
+                }
+            }
+            // `slot_list[..n_slot_list]` is already strictly ascending (`build_cells` < `num_cells`
+            // followed by sequential scratch slots `num_cells..total_used_slots`)!
+
+            if pool.num_threads() <= 1 {
+                for &s_slot in &slot_list[..n_slot_list] {
+                    let (ci, s_idx) = slot_info[s_slot];
+                    let c = self.build_cells[ci];
+                    let sc = cell_s_cnt[ci];
+                    let range = self.cell_ranges[c];
+                    let ord_off = self.build_cell_ordered_off[c];
+                    let s_len_step = range.len.div_ceil(sc).max(1);
+                    let s_lo = (s_idx * s_len_step).min(range.len);
+                    let s_hi = ((s_idx + 1) * s_len_step).min(range.len);
+                    let cell_idxs = if train_rows.is_some() {
+                        &subset_ds_indices[ord_off + s_lo..ord_off + s_hi]
+                    } else {
+                        &active_indices[range.start + s_lo..range.start + s_hi]
+                    };
+                    for &g_u32 in active_exec_groups {
+                        let g_idx = g_u32 as usize;
+                        let group = execution_groups[g_idx];
+                        let span = exec_group_spans[g_idx];
+                        let dst_b = &mut curr_bins[s_slot * cell_bin_stride
+                            + span.slot_start * k_outputs
+                            ..s_slot * cell_bin_stride
+                                + (span.slot_start + span.slot_len) * k_outputs];
+                        let dst_c = &mut curr_counts[s_slot * cell_cnt_stride + span.slot_start
+                            ..s_slot * cell_cnt_stride + span.slot_start + span.slot_len];
+                        match precision {
+                            GradHessPrecision::F32 => {
+                                let gh = if root_contiguous {
+                                    &self.row_gh_f32.as_slice()[s_lo * k_outputs..s_hi * k_outputs]
+                                } else {
+                                    &self.ordered_gh_f32.as_slice()
+                                        [(ord_off + s_lo) * k_outputs..(ord_off + s_hi) * k_outputs]
+                                };
+                                accum_vector_exec_group_raw(
+                                    group,
+                                    span,
+                                    dataset,
+                                    bundle_workspaces,
+                                    cell_idxs,
+                                    ds_contiguous.then_some(s_lo),
+                                    ds_indices_sorted,
+                                    gh,
+                                    k_outputs,
+                                    dst_b,
+                                    dst_c,
+                                );
+                            }
+                            GradHessPrecision::F64 => {
+                                let gh = if root_contiguous {
+                                    &self.row_gh_f64.as_slice()[s_lo * k_outputs..s_hi * k_outputs]
+                                } else {
+                                    &self.ordered_gh_f64.as_slice()
+                                        [(ord_off + s_lo) * k_outputs..(ord_off + s_hi) * k_outputs]
+                                };
+                                accum_vector_exec_group_raw(
+                                    group,
+                                    span,
+                                    dataset,
+                                    bundle_workspaces,
+                                    cell_idxs,
+                                    ds_contiguous.then_some(s_lo),
+                                    ds_indices_sorted,
+                                    gh,
+                                    k_outputs,
+                                    dst_b,
+                                    dst_c,
+                                );
+                            }
+                        }
+                    }
+                }
+
+                // Merge stripes `1..sc` into slot `c` in strict ascending order + finalize `mfb`.
+                let (primary_bins, scratch_bins) =
+                    curr_bins.split_at_mut(num_cells * cell_bin_stride);
+                let (primary_counts, scratch_counts) =
+                    curr_counts.split_at_mut(num_cells * cell_cnt_stride);
+                for (ci, &c) in self.build_cells.iter().enumerate() {
+                    let sc = cell_s_cnt[ci];
+                    let sb = cell_scratch_base[ci];
+                    let range = self.cell_ranges[c];
+                    let ord_off = self.build_cell_ordered_off[c];
+                    let cell_idxs = if train_rows.is_some() {
+                        &subset_ds_indices[ord_off..ord_off + range.len]
+                    } else {
+                        &active_indices[range.as_range()]
+                    };
+                    let c_sums = &self.cell_sums[c * k_outputs..(c + 1) * k_outputs];
+                    for &g_u32 in active_exec_groups {
+                        let g_idx = g_u32 as usize;
+                        let group = execution_groups[g_idx];
+                        let span = exec_group_spans[g_idx];
+                        let dst_b = &mut primary_bins[c * cell_bin_stride
+                            + span.slot_start * k_outputs
+                            ..c * cell_bin_stride + (span.slot_start + span.slot_len) * k_outputs];
+                        let dst_c = &mut primary_counts[c * cell_cnt_stride + span.slot_start
+                            ..c * cell_cnt_stride + span.slot_start + span.slot_len];
+                        for s_idx in 1..sc {
+                            let rel_slot = (sb + (s_idx - 1)) - num_cells;
+                            let src_b = &scratch_bins[rel_slot * cell_bin_stride
+                                + span.slot_start * k_outputs
+                                ..rel_slot * cell_bin_stride
+                                    + (span.slot_start + span.slot_len) * k_outputs];
+                            let src_c = &scratch_counts[rel_slot * cell_cnt_stride + span.slot_start
+                                ..rel_slot * cell_cnt_stride + span.slot_start + span.slot_len];
+                            for b in 0..span.slot_len {
+                                let cnt = src_c[b];
+                                if cnt > 0 {
+                                    dst_c[b] += cnt;
+                                    let bo = b * k_outputs;
+                                    for k in 0..k_outputs {
+                                        dst_b[bo + k].add_assign(src_b[bo + k]);
+                                    }
+                                }
+                            }
+                        }
+                        match precision {
+                            GradHessPrecision::F32 => {
+                                let gh = if root_contiguous {
+                                    &self.row_gh_f32.as_slice()[..range.len * k_outputs]
+                                } else {
+                                    &self.ordered_gh_f32.as_slice()
+                                        [ord_off * k_outputs..(ord_off + range.len) * k_outputs]
+                                };
+                                finalize_vector_exec_group_mfb(
+                                    group,
+                                    span,
+                                    dataset,
+                                    layout,
+                                    bundle_workspaces,
+                                    cell_idxs,
+                                    ds_contiguous.then_some(0),
+                                    ds_indices_sorted,
+                                    gh,
+                                    k_outputs,
+                                    c_sums,
+                                    dst_b,
+                                    dst_c,
+                                );
+                            }
+                            GradHessPrecision::F64 => {
+                                let gh = if root_contiguous {
+                                    &self.row_gh_f64.as_slice()[..range.len * k_outputs]
+                                } else {
+                                    &self.ordered_gh_f64.as_slice()
+                                        [ord_off * k_outputs..(ord_off + range.len) * k_outputs]
+                                };
+                                finalize_vector_exec_group_mfb(
+                                    group,
+                                    span,
+                                    dataset,
+                                    layout,
+                                    bundle_workspaces,
+                                    cell_idxs,
+                                    ds_contiguous.then_some(0),
+                                    ds_indices_sorted,
+                                    gh,
+                                    k_outputs,
+                                    c_sums,
+                                    dst_b,
+                                    dst_c,
+                                );
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Parallel wave 1: build ALL `(slot, group)` stripes in LPT-sorted waves
+                // (`MAX_BUILD_WAVE_SLOTS = 256` -> single barrier for Covertype levels 0..2!).
+                type StripeBuildUnit<'a> = (usize, usize, usize, &'a mut [HistBin], &'a mut [u32]);
+                let mut rest_bins = &mut curr_bins[..total_used_slots * cell_bin_stride];
+                let mut rest_counts = &mut curr_counts[..total_used_slots * cell_cnt_stride];
+                let mut prev_slot = 0usize;
+                let mut s_cursor = 0usize;
+                let mut grp_cursor = 0usize;
+                let mut within_slot_bins: &mut [HistBin] = &mut [];
+                let mut within_slot_counts: &mut [u32] = &mut [];
+                let mut within_slot_pos = 0usize;
+
+                while s_cursor < n_slot_list {
+                    let mut wave_slots: [CacheLineAligned<Mutex<Option<StripeBuildUnit<'_>>>>;
+                        MAX_BUILD_WAVE_SLOTS] =
+                        [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_BUILD_WAVE_SLOTS];
+                    let mut weights = [0usize; MAX_BUILD_WAVE_SLOTS];
+                    let mut order = [0u16; MAX_BUILD_WAVE_SLOTS];
+                    let mut wave_len = 0usize;
+
+                    while s_cursor < n_slot_list && wave_len < MAX_BUILD_WAVE_SLOTS {
+                        let s_slot = slot_list[s_cursor];
+                        let (ci, s_idx) = slot_info[s_slot];
+                        if grp_cursor == 0 {
+                            let skip_slots = s_slot - prev_slot;
+                            let (_, ab) = rest_bins.split_at_mut(skip_slots * cell_bin_stride);
+                            let (_, ac) = rest_counts.split_at_mut(skip_slots * cell_cnt_stride);
+                            let (sb, tb) = ab.split_at_mut(cell_bin_stride);
+                            let (sc, tc) = ac.split_at_mut(cell_cnt_stride);
+                            within_slot_bins = sb;
+                            within_slot_counts = sc;
+                            within_slot_pos = 0;
+                            rest_bins = tb;
+                            rest_counts = tc;
+                            prev_slot = s_slot + 1;
+                        }
+                        let c = self.build_cells[ci];
+                        let r_len = self.cell_ranges[c].len;
+                        let s_rows = r_len.div_ceil(cell_s_cnt[ci]).max(1);
+
+                        while grp_cursor < n_active_groups && wave_len < MAX_BUILD_WAVE_SLOTS {
+                            let g_idx = active_exec_groups[grp_cursor] as usize;
+                            let span = exec_group_spans[g_idx];
+                            let skip_s = span.slot_start - within_slot_pos;
+                            let (_, ab) = within_slot_bins.split_at_mut(skip_s * k_outputs);
+                            let (_, ac) = within_slot_counts.split_at_mut(skip_s);
+                            let (gb, tb) = ab.split_at_mut(span.slot_len * k_outputs);
+                            let (gc, tc) = ac.split_at_mut(span.slot_len);
+                            within_slot_bins = tb;
+                            within_slot_counts = tc;
+                            within_slot_pos = span.slot_start + span.slot_len;
+
+                            let g_mult = match execution_groups[g_idx] {
+                                ExecutionGroup::Bundle { .. } => 3,
+                                ExecutionGroup::Single { .. } => 2,
+                            };
+                            *wave_slots[wave_len]
+                                .get_mut()
+                                .unwrap_or_else(|e| e.into_inner()) =
+                                Some((ci, s_idx, g_idx, gb, gc));
+                            weights[wave_len] = s_rows.saturating_mul(g_mult);
+                            order[wave_len] = wave_len as u16;
+                            wave_len += 1;
+                            grp_cursor += 1;
+                        }
+                        if grp_cursor >= n_active_groups {
+                            grp_cursor = 0;
+                            s_cursor += 1;
+                        }
+                    }
+
+                    if wave_len == 0 {
+                        break;
+                    }
+                    // LPT insertion sort (heaviest bundles & stripes dispatched first).
+                    for i in 1..wave_len {
+                        let key = order[i];
+                        let kw = weights[usize::from(key)];
+                        let mut j = i;
+                        while j > 0 && weights[usize::from(order[j - 1])] < kw {
+                            order[j] = order[j - 1];
+                            j -= 1;
+                        }
+                        order[j] = key;
+                    }
+
+                    let next_u = AtomicUsize::new(0);
+                    let eff_t = pool.num_threads().min(wave_len);
+                    let order_slice = &order[..wave_len];
+                    let build_cells_ref = self.build_cells.as_slice();
+                    let cell_ranges_ref = self.cell_ranges.as_slice();
+                    let ord_off_ref = self.build_cell_ordered_off.as_slice();
+                    let row_gh_f32_ref = self.row_gh_f32.as_slice();
+                    let ord_gh_f32_ref = self.ordered_gh_f32.as_slice();
+                    let row_gh_f64_ref = self.row_gh_f64.as_slice();
+                    let ord_gh_f64_ref = self.ordered_gh_f64.as_slice();
+                    let subset_ds_ref: &[u32] = subset_ds_indices;
+
+                    pool.broadcast_up_to(eff_t, |_tid, _| {
+                        loop {
+                            let pos = next_u.fetch_add(1, Ordering::Relaxed);
+                            if pos >= wave_len {
+                                return;
+                            }
+                            let u = usize::from(order_slice[pos]);
+                            let Some((ci, s_idx, g_idx, dst_b, dst_c)) = wave_slots[u]
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take()
+                            else {
+                                continue;
+                            };
+                            let c = build_cells_ref[ci];
+                            let sc = cell_s_cnt[ci];
+                            let range = cell_ranges_ref[c];
+                            let ord_off = ord_off_ref[c];
+                            let s_len_step = range.len.div_ceil(sc).max(1);
+                            let s_lo = (s_idx * s_len_step).min(range.len);
+                            let s_hi = ((s_idx + 1) * s_len_step).min(range.len);
+                            let cell_idxs = if train_rows.is_some() {
+                                &subset_ds_ref[ord_off + s_lo..ord_off + s_hi]
+                            } else {
+                                &active_indices[range.start + s_lo..range.start + s_hi]
+                            };
+                            let group = execution_groups[g_idx];
+                            let span = exec_group_spans[g_idx];
+                            match precision {
+                                GradHessPrecision::F32 => {
+                                    let gh = if root_contiguous {
+                                        &row_gh_f32_ref[s_lo * k_outputs..s_hi * k_outputs]
+                                    } else {
+                                        &ord_gh_f32_ref[(ord_off + s_lo) * k_outputs
+                                            ..(ord_off + s_hi) * k_outputs]
+                                    };
+                                    accum_vector_exec_group_raw(
+                                        group,
+                                        span,
+                                        dataset,
+                                        bundle_workspaces,
+                                        cell_idxs,
+                                        ds_contiguous.then_some(s_lo),
+                                        ds_indices_sorted,
+                                        gh,
+                                        k_outputs,
+                                        dst_b,
+                                        dst_c,
+                                    );
+                                }
+                                GradHessPrecision::F64 => {
+                                    let gh = if root_contiguous {
+                                        &row_gh_f64_ref[s_lo * k_outputs..s_hi * k_outputs]
+                                    } else {
+                                        &ord_gh_f64_ref[(ord_off + s_lo) * k_outputs
+                                            ..(ord_off + s_hi) * k_outputs]
+                                    };
+                                    accum_vector_exec_group_raw(
+                                        group,
+                                        span,
+                                        dataset,
+                                        bundle_workspaces,
+                                        cell_idxs,
+                                        ds_contiguous.then_some(s_lo),
+                                        ds_indices_sorted,
+                                        gh,
+                                        k_outputs,
+                                        dst_b,
+                                        dst_c,
+                                    );
+                                }
+                            }
+                        }
+                    });
+                }
+
+                // Parallel wave 2: merge stripes `1..sc` in strict ascending order into slot `c`
+                // AND finalize `most_freq_bin` across ALL `(cell, group)` pairs in ONE barrier!
+                let (primary_bins, scratch_bins) =
+                    curr_bins.split_at_mut(num_cells * cell_bin_stride);
+                let (primary_counts, scratch_counts) =
+                    curr_counts.split_at_mut(num_cells * cell_cnt_stride);
+                let scratch_bins_ro: &[HistBin] = scratch_bins;
+                let scratch_counts_ro: &[u32] = scratch_counts;
+
+                type MergeUnit<'a> = (usize, usize, &'a mut [HistBin], &'a mut [u32]);
+                let mut rest_pb: &mut [HistBin] = primary_bins;
+                let mut rest_pc: &mut [u32] = primary_counts;
+                let mut prev_c = 0usize;
+                let mut ci_cur = 0usize;
+                let mut g_cur = 0usize;
+                let mut cell_pb: &mut [HistBin] = &mut [];
+                let mut cell_pc: &mut [u32] = &mut [];
+                let mut cell_pos = 0usize;
+
+                while ci_cur < n_build_cells {
+                    let mut merge_slots: [CacheLineAligned<Mutex<Option<MergeUnit<'_>>>>;
+                        MAX_BUILD_WAVE_SLOTS] =
+                        [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_BUILD_WAVE_SLOTS];
+                    let mut m_len = 0usize;
+
+                    while ci_cur < n_build_cells && m_len < MAX_BUILD_WAVE_SLOTS {
+                        let c = self.build_cells[ci_cur];
+                        if g_cur == 0 {
+                            let skip_c = c - prev_c;
+                            let (_, ab) = rest_pb.split_at_mut(skip_c * cell_bin_stride);
+                            let (_, ac) = rest_pc.split_at_mut(skip_c * cell_cnt_stride);
+                            let (cb, tb) = ab.split_at_mut(cell_bin_stride);
+                            let (cc, tc) = ac.split_at_mut(cell_cnt_stride);
+                            cell_pb = cb;
+                            cell_pc = cc;
+                            cell_pos = 0;
+                            rest_pb = tb;
+                            rest_pc = tc;
+                            prev_c = c + 1;
+                        }
+                        while g_cur < n_active_groups && m_len < MAX_BUILD_WAVE_SLOTS {
+                            let g_idx = active_exec_groups[g_cur] as usize;
+                            let span = exec_group_spans[g_idx];
+                            let skip_s = span.slot_start - cell_pos;
+                            let (_, ab) = cell_pb.split_at_mut(skip_s * k_outputs);
+                            let (_, ac) = cell_pc.split_at_mut(skip_s);
+                            let (gb, tb) = ab.split_at_mut(span.slot_len * k_outputs);
+                            let (gc, tc) = ac.split_at_mut(span.slot_len);
+                            cell_pb = tb;
+                            cell_pc = tc;
+                            cell_pos = span.slot_start + span.slot_len;
+                            *merge_slots[m_len]
+                                .get_mut()
+                                .unwrap_or_else(|e| e.into_inner()) = Some((ci_cur, g_idx, gb, gc));
+                            m_len += 1;
+                            g_cur += 1;
+                        }
+                        if g_cur >= n_active_groups {
+                            g_cur = 0;
+                            ci_cur += 1;
+                        }
+                    }
+
+                    if m_len == 0 {
+                        break;
+                    }
+                    let next_m = AtomicUsize::new(0);
+                    let eff_t = pool.num_threads().min(m_len);
+                    let build_cells_ref = self.build_cells.as_slice();
+                    let cell_ranges_ref = self.cell_ranges.as_slice();
+                    let cell_sums_ref = self.cell_sums.as_slice();
+                    let ord_off_ref = self.build_cell_ordered_off.as_slice();
+                    let row_gh_f32_ref = self.row_gh_f32.as_slice();
+                    let ord_gh_f32_ref = self.ordered_gh_f32.as_slice();
+                    let row_gh_f64_ref = self.row_gh_f64.as_slice();
+                    let ord_gh_f64_ref = self.ordered_gh_f64.as_slice();
+                    let subset_ds_ref: &[u32] = subset_ds_indices;
+
+                    pool.broadcast_up_to(eff_t, |_tid, _| {
+                        loop {
+                            let u = next_m.fetch_add(1, Ordering::Relaxed);
+                            if u >= m_len {
+                                return;
+                            }
+                            let Some((ci, g_idx, dst_b, dst_c)) = merge_slots[u]
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take()
+                            else {
+                                continue;
+                            };
+                            let c = build_cells_ref[ci];
+                            let sc = cell_s_cnt[ci];
+                            let sb = cell_scratch_base[ci];
+                            let group = execution_groups[g_idx];
+                            let span = exec_group_spans[g_idx];
+                            for s_idx in 1..sc {
+                                let rel_slot = (sb + (s_idx - 1)) - num_cells;
+                                let src_b = &scratch_bins_ro[rel_slot * cell_bin_stride
+                                    + span.slot_start * k_outputs
+                                    ..rel_slot * cell_bin_stride
+                                        + (span.slot_start + span.slot_len) * k_outputs];
+                                let src_c = &scratch_counts_ro[rel_slot * cell_cnt_stride
+                                    + span.slot_start
+                                    ..rel_slot * cell_cnt_stride + span.slot_start + span.slot_len];
+                                for b in 0..span.slot_len {
+                                    let cnt = src_c[b];
+                                    if cnt > 0 {
+                                        dst_c[b] += cnt;
+                                        let bo = b * k_outputs;
+                                        for k in 0..k_outputs {
+                                            dst_b[bo + k].add_assign(src_b[bo + k]);
+                                        }
+                                    }
+                                }
+                            }
+                            let range = cell_ranges_ref[c];
+                            let ord_off = ord_off_ref[c];
+                            let cell_idxs = if train_rows.is_some() {
+                                &subset_ds_ref[ord_off..ord_off + range.len]
+                            } else {
+                                &active_indices[range.as_range()]
+                            };
+                            let c_sums = &cell_sums_ref[c * k_outputs..(c + 1) * k_outputs];
+                            match precision {
+                                GradHessPrecision::F32 => {
+                                    let gh = if root_contiguous {
+                                        &row_gh_f32_ref[..range.len * k_outputs]
+                                    } else {
+                                        &ord_gh_f32_ref
+                                            [ord_off * k_outputs..(ord_off + range.len) * k_outputs]
+                                    };
+                                    finalize_vector_exec_group_mfb(
+                                        group,
+                                        span,
+                                        dataset,
+                                        layout,
+                                        bundle_workspaces,
+                                        cell_idxs,
+                                        ds_contiguous.then_some(0),
+                                        ds_indices_sorted,
+                                        gh,
+                                        k_outputs,
+                                        c_sums,
+                                        dst_b,
+                                        dst_c,
+                                    );
+                                }
+                                GradHessPrecision::F64 => {
+                                    let gh = if root_contiguous {
+                                        &row_gh_f64_ref[..range.len * k_outputs]
+                                    } else {
+                                        &ord_gh_f64_ref
+                                            [ord_off * k_outputs..(ord_off + range.len) * k_outputs]
+                                    };
+                                    finalize_vector_exec_group_mfb(
+                                        group,
+                                        span,
+                                        dataset,
+                                        layout,
+                                        bundle_workspaces,
+                                        cell_idxs,
+                                        ds_contiguous.then_some(0),
+                                        ds_indices_sorted,
+                                        gh,
+                                        k_outputs,
+                                        c_sums,
+                                        dst_b,
+                                        dst_c,
+                                    );
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        } else if det_stripe_eligible {
             // Fixed-block deterministic stripe parallelization per `(cell, group)` (`0`-ULP `1T == NT`).
             let bs = determinism.deterministic_row_block_size.max(32);
             let stripe_len = bs.saturating_mul(16).max(bs);
@@ -3785,7 +5151,8 @@ impl ObliviousBuildWorkspace {
                 }
             } else {
                 // Parallel wave over disjoint `(cell, exec_group)` slices using zero-alloc stack
-                // slots (`MAX_OBLIVIOUS_SLOTS` per wave) for `#![forbid(unsafe_code)]` soundness.
+                // slots (`MAX_BUILD_WAVE_SLOTS = 256` per wave) with LPT scheduling by descending
+                // estimated work (`range.len * group_cost`) for `#![forbid(unsafe_code)]` soundness.
                 type BuildUnit<'a> = (usize, usize, &'a mut [HistBin], &'a mut [u32]);
                 let mut rest_bins = &mut curr_bins[..num_cells * cell_bin_stride];
                 let mut rest_counts = &mut curr_counts[..num_cells * cell_cnt_stride];
@@ -3800,11 +5167,13 @@ impl ObliviousBuildWorkspace {
 
                 while cell_cursor < n_build_cells {
                     let mut wave_slots: [CacheLineAligned<Mutex<Option<BuildUnit<'_>>>>;
-                        MAX_OBLIVIOUS_SLOTS] =
-                        [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_OBLIVIOUS_SLOTS];
+                        MAX_BUILD_WAVE_SLOTS] =
+                        [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_BUILD_WAVE_SLOTS];
+                    let mut weights = [0usize; MAX_BUILD_WAVE_SLOTS];
+                    let mut order = [0u16; MAX_BUILD_WAVE_SLOTS];
                     let mut wave_len = 0usize;
 
-                    while cell_cursor < n_build_cells && wave_len < MAX_OBLIVIOUS_SLOTS {
+                    while cell_cursor < n_build_cells && wave_len < MAX_BUILD_WAVE_SLOTS {
                         let c = self.build_cells[cell_cursor];
                         if grp_cursor == 0 {
                             let skip_cells = c - prev_cell;
@@ -3821,8 +5190,9 @@ impl ObliviousBuildWorkspace {
                             rest_counts = tc;
                             prev_cell = c + 1;
                         }
+                        let c_rows = self.cell_ranges[c].len;
 
-                        while grp_cursor < n_active_groups && wave_len < MAX_OBLIVIOUS_SLOTS {
+                        while grp_cursor < n_active_groups && wave_len < MAX_BUILD_WAVE_SLOTS {
                             let g_idx = active_exec_groups[grp_cursor] as usize;
                             let span = exec_group_spans[g_idx];
                             let skip_s = span.slot_start - within_cell_slot_pos;
@@ -3834,9 +5204,15 @@ impl ObliviousBuildWorkspace {
                             within_cell_counts = tc;
                             within_cell_slot_pos = span.slot_start + span.slot_len;
 
+                            let g_mult = match execution_groups[g_idx] {
+                                ExecutionGroup::Bundle { .. } => 3,
+                                ExecutionGroup::Single { .. } => 2,
+                            };
                             *wave_slots[wave_len]
                                 .get_mut()
                                 .unwrap_or_else(|e| e.into_inner()) = Some((c, g_idx, gb, gc));
+                            weights[wave_len] = c_rows.saturating_mul(g_mult);
+                            order[wave_len] = wave_len as u16;
                             wave_len += 1;
                             grp_cursor += 1;
                         }
@@ -3850,8 +5226,21 @@ impl ObliviousBuildWorkspace {
                     if wave_len == 0 {
                         break;
                     }
+                    // LPT insertion sort (largest cells & bundles dispatched first).
+                    for i in 1..wave_len {
+                        let key = order[i];
+                        let kw = weights[usize::from(key)];
+                        let mut j = i;
+                        while j > 0 && weights[usize::from(order[j - 1])] < kw {
+                            order[j] = order[j - 1];
+                            j -= 1;
+                        }
+                        order[j] = key;
+                    }
+
                     let next_u = AtomicUsize::new(0);
                     let eff_t = pool.num_threads().min(wave_len);
+                    let order_slice = &order[..wave_len];
                     let cell_ranges_ref = self.cell_ranges.as_slice();
                     let cell_sums_ref = self.cell_sums.as_slice();
                     let ord_off_ref = self.build_cell_ordered_off.as_slice();
@@ -3863,10 +5252,11 @@ impl ObliviousBuildWorkspace {
 
                     pool.broadcast_up_to(eff_t, |_tid, _| {
                         loop {
-                            let u = next_u.fetch_add(1, Ordering::Relaxed);
-                            if u >= wave_len {
+                            let pos = next_u.fetch_add(1, Ordering::Relaxed);
+                            if pos >= wave_len {
                                 return;
                             }
+                            let u = usize::from(order_slice[pos]);
                             let Some((c, g_idx, dst_bins, dst_counts)) = wave_slots[u]
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -3977,138 +5367,375 @@ impl ObliviousBuildWorkspace {
         if level >= 1 {
             let num_parents = num_cells / 2;
             let layout_feats = layout.features();
-            for p in 0..num_parents {
-                let left_c = 2 * p;
-                let right_c = 2 * p + 1;
-                let n_l = self.cell_ranges[left_c].len;
-                let n_r = self.cell_ranges[right_c].len;
-                if n_l == 0 && n_r == 0 {
-                    continue;
-                }
-                if n_l == 0 || n_r == 0 {
-                    let non_empty_c = if n_l > 0 { left_c } else { right_c };
-                    let p_b = &prev_bins[p * cell_bin_stride..(p + 1) * cell_bin_stride];
-                    let p_c = &prev_counts[p * cell_cnt_stride..(p + 1) * cell_cnt_stride];
-                    curr_bins[non_empty_c * cell_bin_stride..(non_empty_c + 1) * cell_bin_stride]
-                        .copy_from_slice(p_b);
-                    curr_counts[non_empty_c * cell_cnt_stride..(non_empty_c + 1) * cell_cnt_stride]
-                        .copy_from_slice(p_c);
-                    continue;
-                }
+            let sub_work = num_parents.saturating_mul(cell_bin_stride);
+            let use_par_sub = pool.num_threads() > 1 && num_parents >= 2 && sub_work >= 4_096;
 
-                let smaller = if n_l <= n_r { left_c } else { right_c };
-                let larger = smaller ^ 1;
-                let (smaller_b, larger_b) = if smaller < larger {
-                    let (lo, hi) = curr_bins.split_at_mut(larger * cell_bin_stride);
-                    (
-                        &lo[smaller * cell_bin_stride..(smaller + 1) * cell_bin_stride],
-                        &mut hi[..cell_bin_stride],
-                    )
-                } else {
-                    let (lo, hi) = curr_bins.split_at_mut(smaller * cell_bin_stride);
-                    (
-                        &hi[..cell_bin_stride],
-                        &mut lo[larger * cell_bin_stride..(larger + 1) * cell_bin_stride],
-                    )
-                };
-                let (smaller_c, larger_c) = if smaller < larger {
-                    let (lo, hi) = curr_counts.split_at_mut(larger * cell_cnt_stride);
-                    (
-                        &lo[smaller * cell_cnt_stride..(smaller + 1) * cell_cnt_stride],
-                        &mut hi[..cell_cnt_stride],
-                    )
-                } else {
-                    let (lo, hi) = curr_counts.split_at_mut(smaller * cell_cnt_stride);
-                    (
-                        &hi[..cell_cnt_stride],
-                        &mut lo[larger * cell_cnt_stride..(larger + 1) * cell_cnt_stride],
-                    )
-                };
-                let parent_b = &prev_bins[p * cell_bin_stride..(p + 1) * cell_bin_stride];
-                let parent_c = &prev_counts[p * cell_cnt_stride..(p + 1) * cell_cnt_stride];
+            if use_par_sub {
+                let any_cancelled = AtomicBool::new(false);
+                let mut rest_cb = &mut curr_bins[..num_cells * cell_bin_stride];
+                let mut rest_cc = &mut curr_counts[..num_cells * cell_cnt_stride];
+                let mut p_cursor = 0usize;
 
-                let larger_range = self.cell_ranges[larger];
-                let larger_idxs = &active_indices[larger_range.as_range()];
-                let larger_sums = &self.cell_sums[larger * k_outputs..(larger + 1) * k_outputs];
-                let mut gathered_larger_for_fallback = false;
+                while p_cursor < num_parents {
+                    type ParentPairUnit<'a> = (usize, &'a mut [HistBin], &'a mut [u32]);
+                    let mut slots: [CacheLineAligned<Mutex<Option<ParentPairUnit<'_>>>>;
+                        MAX_OBLIVIOUS_SLOTS] =
+                        [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_OBLIVIOUS_SLOTS];
+                    let mut wave_len = 0usize;
 
-                for &f in &self.level_features {
-                    let fm = layout_feats[f];
-                    let off = fm.slot_offset;
-                    let nb = usize::from(dataset.column_metas()[f].num_bins);
-                    let status = subtract_vector_feature_guarded(
-                        &parent_b[off * k_outputs..(off + nb) * k_outputs],
-                        &parent_c[off..off + nb],
-                        &smaller_b[off * k_outputs..(off + nb) * k_outputs],
-                        &smaller_c[off..off + nb],
-                        nb,
-                        k_outputs,
-                        &mut larger_b[off * k_outputs..(off + nb) * k_outputs],
-                        &mut larger_c[off..off + nb],
-                    );
-                    if status == SubtractionStatus::NeedsRecompute {
-                        // Recompute ONLY `(f, larger)` directly from rows on `2^20` cancellation.
-                        if !gathered_larger_for_fallback {
-                            if let Some(tr) = train_rows {
-                                for (slot, &local) in subset_ds_indices[..larger_range.len]
-                                    .iter_mut()
-                                    .zip(larger_idxs.iter())
+                    while p_cursor < num_parents && wave_len < MAX_OBLIVIOUS_SLOTS {
+                        let (pb_pair, tb) = rest_cb.split_at_mut(2 * cell_bin_stride);
+                        let (pc_pair, tc) = rest_cc.split_at_mut(2 * cell_cnt_stride);
+                        rest_cb = tb;
+                        rest_cc = tc;
+                        *slots[wave_len].get_mut().unwrap_or_else(|e| e.into_inner()) =
+                            Some((p_cursor, pb_pair, pc_pair));
+                        wave_len += 1;
+                        p_cursor += 1;
+                    }
+
+                    let next_u = AtomicUsize::new(0);
+                    let eff_t = pool.num_threads().min(wave_len);
+                    let cell_ranges_ref = self.cell_ranges.as_slice();
+                    let level_feats_ref = self.level_features.as_slice();
+                    let col_metas = dataset.column_metas();
+                    let sub_cancel_ref = self.sub_cancelled_parents.as_slice();
+
+                    pool.broadcast_up_to(eff_t, |_tid, _| {
+                        loop {
+                            let u = next_u.fetch_add(1, Ordering::Relaxed);
+                            if u >= wave_len {
+                                return;
+                            }
+                            let Some((p, pair_b, pair_c)) =
+                                slots[u].lock().unwrap_or_else(|e| e.into_inner()).take()
+                            else {
+                                continue;
+                            };
+                            let n_l = cell_ranges_ref[2 * p].len;
+                            let n_r = cell_ranges_ref[2 * p + 1].len;
+                            if n_l == 0 && n_r == 0 {
+                                continue;
+                            }
+                            let parent_b =
+                                &prev_bins[p * cell_bin_stride..(p + 1) * cell_bin_stride];
+                            let parent_c =
+                                &prev_counts[p * cell_cnt_stride..(p + 1) * cell_cnt_stride];
+                            let (left_b, right_b) = pair_b.split_at_mut(cell_bin_stride);
+                            let (left_c, right_c) = pair_c.split_at_mut(cell_cnt_stride);
+
+                            if n_l == 0 || n_r == 0 {
+                                if n_l > 0 {
+                                    left_b.copy_from_slice(parent_b);
+                                    left_c.copy_from_slice(parent_c);
+                                } else {
+                                    right_b.copy_from_slice(parent_b);
+                                    right_c.copy_from_slice(parent_c);
+                                }
+                                continue;
+                            }
+
+                            let (smaller_b, larger_b, smaller_c, larger_c): (
+                                &[HistBin],
+                                &mut [HistBin],
+                                &[u32],
+                                &mut [u32],
+                            ) = if n_l <= n_r {
+                                (left_b, right_b, left_c, right_c)
+                            } else {
+                                (right_b, left_b, right_c, left_c)
+                            };
+
+                            let mut p_cancelled = false;
+                            for &f in level_feats_ref {
+                                let off = layout_feats[f].slot_offset;
+                                let nb = usize::from(col_metas[f].num_bins);
+                                if subtract_vector_feature_guarded(
+                                    &parent_b[off * k_outputs..(off + nb) * k_outputs],
+                                    &parent_c[off..off + nb],
+                                    &smaller_b[off * k_outputs..(off + nb) * k_outputs],
+                                    &smaller_c[off..off + nb],
+                                    nb,
+                                    k_outputs,
+                                    &mut larger_b[off * k_outputs..(off + nb) * k_outputs],
+                                    &mut larger_c[off..off + nb],
+                                ) == SubtractionStatus::NeedsRecompute
                                 {
-                                    *slot = tr[local as usize];
+                                    p_cancelled = true;
                                 }
                             }
+                            if p_cancelled {
+                                sub_cancel_ref[p].store(true, Ordering::Relaxed);
+                                any_cancelled.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    });
+                }
+
+                // Rare `<0.001%` fallback: recompute ONLY the cancelled `(p, f)` features.
+                if any_cancelled.load(Ordering::Relaxed) {
+                    for p in 0..num_parents {
+                        if !self.sub_cancelled_parents[p].swap(false, Ordering::Relaxed) {
+                            continue;
+                        }
+                        let left_c = 2 * p;
+                        let right_c = 2 * p + 1;
+                        let n_l = self.cell_ranges[left_c].len;
+                        let n_r = self.cell_ranges[right_c].len;
+                        let smaller = if n_l <= n_r { left_c } else { right_c };
+                        let larger = smaller ^ 1;
+                        let (smaller_b, larger_b) = if smaller < larger {
+                            let (lo, hi) = curr_bins.split_at_mut(larger * cell_bin_stride);
+                            (
+                                &lo[smaller * cell_bin_stride..(smaller + 1) * cell_bin_stride],
+                                &mut hi[..cell_bin_stride],
+                            )
+                        } else {
+                            let (lo, hi) = curr_bins.split_at_mut(smaller * cell_bin_stride);
+                            (
+                                &hi[..cell_bin_stride],
+                                &mut lo[larger * cell_bin_stride..(larger + 1) * cell_bin_stride],
+                            )
+                        };
+                        let (smaller_c, larger_c) = if smaller < larger {
+                            let (lo, hi) = curr_counts.split_at_mut(larger * cell_cnt_stride);
+                            (
+                                &lo[smaller * cell_cnt_stride..(smaller + 1) * cell_cnt_stride],
+                                &mut hi[..cell_cnt_stride],
+                            )
+                        } else {
+                            let (lo, hi) = curr_counts.split_at_mut(smaller * cell_cnt_stride);
+                            (
+                                &hi[..cell_cnt_stride],
+                                &mut lo[larger * cell_cnt_stride..(larger + 1) * cell_cnt_stride],
+                            )
+                        };
+                        let parent_b = &prev_bins[p * cell_bin_stride..(p + 1) * cell_bin_stride];
+                        let parent_c = &prev_counts[p * cell_cnt_stride..(p + 1) * cell_cnt_stride];
+                        let larger_range = self.cell_ranges[larger];
+                        let larger_idxs = &active_indices[larger_range.as_range()];
+                        let larger_sums =
+                            &self.cell_sums[larger * k_outputs..(larger + 1) * k_outputs];
+                        let mut gathered_larger_for_fallback = false;
+
+                        for &f in &self.level_features {
+                            let off = layout_feats[f].slot_offset;
+                            let nb = usize::from(dataset.column_metas()[f].num_bins);
+                            if subtract_vector_feature_guarded(
+                                &parent_b[off * k_outputs..(off + nb) * k_outputs],
+                                &parent_c[off..off + nb],
+                                &smaller_b[off * k_outputs..(off + nb) * k_outputs],
+                                &smaller_c[off..off + nb],
+                                nb,
+                                k_outputs,
+                                &mut larger_b[off * k_outputs..(off + nb) * k_outputs],
+                                &mut larger_c[off..off + nb],
+                            ) == SubtractionStatus::NeedsRecompute
+                            {
+                                if !gathered_larger_for_fallback {
+                                    if let Some(tr) = train_rows {
+                                        for (slot, &local) in subset_ds_indices[..larger_range.len]
+                                            .iter_mut()
+                                            .zip(larger_idxs.iter())
+                                        {
+                                            *slot = tr[local as usize];
+                                        }
+                                    }
+                                    match precision {
+                                        GradHessPrecision::F32 => gather_vector_ordered_grads(
+                                            self.row_gh_f32.as_slice(),
+                                            larger_idxs,
+                                            k_outputs,
+                                            &mut self.ordered_gh_f32.as_mut_slice()
+                                                [..larger_range.len * k_outputs],
+                                            pool,
+                                        ),
+                                        GradHessPrecision::F64 => gather_vector_ordered_grads(
+                                            self.row_gh_f64.as_slice(),
+                                            larger_idxs,
+                                            k_outputs,
+                                            &mut self.ordered_gh_f64.as_mut_slice()
+                                                [..larger_range.len * k_outputs],
+                                            pool,
+                                        ),
+                                    }
+                                    gathered_larger_for_fallback = true;
+                                }
+                                let meta = &dataset.column_metas()[f];
+                                let col = &dataset.columns()[f];
+                                let ds_larger = if train_rows.is_some() {
+                                    &subset_ds_indices[..larger_range.len]
+                                } else {
+                                    larger_idxs
+                                };
+                                match precision {
+                                    GradHessPrecision::F32 => build_vector_single_feature_direct(
+                                        col,
+                                        meta,
+                                        ds_larger,
+                                        None,
+                                        ds_indices_sorted,
+                                        &self.ordered_gh_f32.as_slice()
+                                            [..larger_range.len * k_outputs],
+                                        k_outputs,
+                                        larger_sums,
+                                        &mut larger_b[off * k_outputs..(off + nb) * k_outputs],
+                                        &mut larger_c[off..off + nb],
+                                    ),
+                                    GradHessPrecision::F64 => build_vector_single_feature_direct(
+                                        col,
+                                        meta,
+                                        ds_larger,
+                                        None,
+                                        ds_indices_sorted,
+                                        &self.ordered_gh_f64.as_slice()
+                                            [..larger_range.len * k_outputs],
+                                        k_outputs,
+                                        larger_sums,
+                                        &mut larger_b[off * k_outputs..(off + nb) * k_outputs],
+                                        &mut larger_c[off..off + nb],
+                                    ),
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for p in 0..num_parents {
+                    let left_c = 2 * p;
+                    let right_c = 2 * p + 1;
+                    let n_l = self.cell_ranges[left_c].len;
+                    let n_r = self.cell_ranges[right_c].len;
+                    if n_l == 0 && n_r == 0 {
+                        continue;
+                    }
+                    if n_l == 0 || n_r == 0 {
+                        let non_empty_c = if n_l > 0 { left_c } else { right_c };
+                        let p_b = &prev_bins[p * cell_bin_stride..(p + 1) * cell_bin_stride];
+                        let p_c = &prev_counts[p * cell_cnt_stride..(p + 1) * cell_cnt_stride];
+                        curr_bins
+                            [non_empty_c * cell_bin_stride..(non_empty_c + 1) * cell_bin_stride]
+                            .copy_from_slice(p_b);
+                        curr_counts
+                            [non_empty_c * cell_cnt_stride..(non_empty_c + 1) * cell_cnt_stride]
+                            .copy_from_slice(p_c);
+                        continue;
+                    }
+
+                    let smaller = if n_l <= n_r { left_c } else { right_c };
+                    let larger = smaller ^ 1;
+                    let (smaller_b, larger_b) = if smaller < larger {
+                        let (lo, hi) = curr_bins.split_at_mut(larger * cell_bin_stride);
+                        (
+                            &lo[smaller * cell_bin_stride..(smaller + 1) * cell_bin_stride],
+                            &mut hi[..cell_bin_stride],
+                        )
+                    } else {
+                        let (lo, hi) = curr_bins.split_at_mut(smaller * cell_bin_stride);
+                        (
+                            &hi[..cell_bin_stride],
+                            &mut lo[larger * cell_bin_stride..(larger + 1) * cell_bin_stride],
+                        )
+                    };
+                    let (smaller_c, larger_c) = if smaller < larger {
+                        let (lo, hi) = curr_counts.split_at_mut(larger * cell_cnt_stride);
+                        (
+                            &lo[smaller * cell_cnt_stride..(smaller + 1) * cell_cnt_stride],
+                            &mut hi[..cell_cnt_stride],
+                        )
+                    } else {
+                        let (lo, hi) = curr_counts.split_at_mut(smaller * cell_cnt_stride);
+                        (
+                            &hi[..cell_cnt_stride],
+                            &mut lo[larger * cell_cnt_stride..(larger + 1) * cell_cnt_stride],
+                        )
+                    };
+                    let parent_b = &prev_bins[p * cell_bin_stride..(p + 1) * cell_bin_stride];
+                    let parent_c = &prev_counts[p * cell_cnt_stride..(p + 1) * cell_cnt_stride];
+
+                    let larger_range = self.cell_ranges[larger];
+                    let larger_idxs = &active_indices[larger_range.as_range()];
+                    let larger_sums = &self.cell_sums[larger * k_outputs..(larger + 1) * k_outputs];
+                    let mut gathered_larger_for_fallback = false;
+
+                    for &f in &self.level_features {
+                        let fm = layout_feats[f];
+                        let off = fm.slot_offset;
+                        let nb = usize::from(dataset.column_metas()[f].num_bins);
+                        let status = subtract_vector_feature_guarded(
+                            &parent_b[off * k_outputs..(off + nb) * k_outputs],
+                            &parent_c[off..off + nb],
+                            &smaller_b[off * k_outputs..(off + nb) * k_outputs],
+                            &smaller_c[off..off + nb],
+                            nb,
+                            k_outputs,
+                            &mut larger_b[off * k_outputs..(off + nb) * k_outputs],
+                            &mut larger_c[off..off + nb],
+                        );
+                        if status == SubtractionStatus::NeedsRecompute {
+                            // Recompute ONLY `(f, larger)` directly from rows on `2^20` cancellation.
+                            if !gathered_larger_for_fallback {
+                                if let Some(tr) = train_rows {
+                                    for (slot, &local) in subset_ds_indices[..larger_range.len]
+                                        .iter_mut()
+                                        .zip(larger_idxs.iter())
+                                    {
+                                        *slot = tr[local as usize];
+                                    }
+                                }
+                                match precision {
+                                    GradHessPrecision::F32 => gather_vector_ordered_grads(
+                                        self.row_gh_f32.as_slice(),
+                                        larger_idxs,
+                                        k_outputs,
+                                        &mut self.ordered_gh_f32.as_mut_slice()
+                                            [..larger_range.len * k_outputs],
+                                        pool,
+                                    ),
+                                    GradHessPrecision::F64 => gather_vector_ordered_grads(
+                                        self.row_gh_f64.as_slice(),
+                                        larger_idxs,
+                                        k_outputs,
+                                        &mut self.ordered_gh_f64.as_mut_slice()
+                                            [..larger_range.len * k_outputs],
+                                        pool,
+                                    ),
+                                }
+                                gathered_larger_for_fallback = true;
+                            }
+                            let meta = &dataset.column_metas()[f];
+                            let col = &dataset.columns()[f];
+                            let ds_larger = if train_rows.is_some() {
+                                &subset_ds_indices[..larger_range.len]
+                            } else {
+                                larger_idxs
+                            };
                             match precision {
-                                GradHessPrecision::F32 => gather_vector_ordered_grads(
-                                    self.row_gh_f32.as_slice(),
-                                    larger_idxs,
+                                GradHessPrecision::F32 => build_vector_single_feature_direct(
+                                    col,
+                                    meta,
+                                    ds_larger,
+                                    None,
+                                    ds_indices_sorted,
+                                    &self.ordered_gh_f32.as_slice()[..larger_range.len * k_outputs],
                                     k_outputs,
-                                    &mut self.ordered_gh_f32.as_mut_slice()
-                                        [..larger_range.len * k_outputs],
-                                    pool,
+                                    larger_sums,
+                                    &mut larger_b[off * k_outputs..(off + nb) * k_outputs],
+                                    &mut larger_c[off..off + nb],
                                 ),
-                                GradHessPrecision::F64 => gather_vector_ordered_grads(
-                                    self.row_gh_f64.as_slice(),
-                                    larger_idxs,
+                                GradHessPrecision::F64 => build_vector_single_feature_direct(
+                                    col,
+                                    meta,
+                                    ds_larger,
+                                    None,
+                                    ds_indices_sorted,
+                                    &self.ordered_gh_f64.as_slice()[..larger_range.len * k_outputs],
                                     k_outputs,
-                                    &mut self.ordered_gh_f64.as_mut_slice()
-                                        [..larger_range.len * k_outputs],
-                                    pool,
+                                    larger_sums,
+                                    &mut larger_b[off * k_outputs..(off + nb) * k_outputs],
+                                    &mut larger_c[off..off + nb],
                                 ),
                             }
-                            gathered_larger_for_fallback = true;
-                        }
-                        let meta = &dataset.column_metas()[f];
-                        let col = &dataset.columns()[f];
-                        let ds_larger = if train_rows.is_some() {
-                            &subset_ds_indices[..larger_range.len]
-                        } else {
-                            larger_idxs
-                        };
-                        match precision {
-                            GradHessPrecision::F32 => build_vector_single_feature_direct(
-                                col,
-                                meta,
-                                ds_larger,
-                                None,
-                                ds_indices_sorted,
-                                &self.ordered_gh_f32.as_slice()[..larger_range.len * k_outputs],
-                                k_outputs,
-                                larger_sums,
-                                &mut larger_b[off * k_outputs..(off + nb) * k_outputs],
-                                &mut larger_c[off..off + nb],
-                            ),
-                            GradHessPrecision::F64 => build_vector_single_feature_direct(
-                                col,
-                                meta,
-                                ds_larger,
-                                None,
-                                ds_indices_sorted,
-                                &self.ordered_gh_f64.as_slice()[..larger_range.len * k_outputs],
-                                k_outputs,
-                                larger_sums,
-                                &mut larger_b[off * k_outputs..(off + nb) * k_outputs],
-                                &mut larger_c[off..off + nb],
-                            ),
                         }
                     }
                 }
@@ -4594,9 +6221,14 @@ impl ObliviousBuildWorkspace {
         let mut order_preserving_det = *determinism;
         order_preserving_det.deterministic = true;
 
-        // For 1 or 2 huge cells (or single-threaded / small bag), use `DataPartition::split_feature`
-        // (or zero-copy `split_feature_subset` when training on a row subset).
-        if num_cells < 4 || pool.num_threads() <= 1 || bag_rows < PARALLEL_CELL_PART_MIN_ROWS {
+        // When `num_cells < pool.num_threads().min(8)` (e.g. levels 0, 1, 2 on wide thread pools)
+        // or single-threaded / small bag, use `DataPartition::split_feature` (full-width parallel
+        // per cell) instead of starving threads on `num_cells` cells.
+        let min_cells_for_cell_par = pool.num_threads().clamp(4, 8);
+        if num_cells < min_cells_for_cell_par
+            || pool.num_threads() <= 1
+            || bag_rows < PARALLEL_CELL_PART_MIN_ROWS
+        {
             for c in 0..num_cells {
                 let r = self.cell_ranges[c];
                 if r.len == 0 {
@@ -4625,7 +6257,8 @@ impl ObliviousBuildWorkspace {
         }
 
         // Parallel cell-level partition in ONE barrier epoch per wave (`<= MAX_OBLIVIOUS_SLOTS`
-        // cells per wave), 100% order-preserving (`0`-ULP `1T == NT`) and `#![forbid(unsafe_code)]`.
+        // cells per wave), LPT-sorted by descending cell size, 100% order-preserving
+        // (`0`-ULP `1T == NT`) and `#![forbid(unsafe_code)]`.
         let col = dataset.partition_column(feature)?;
         let num_bins = col.num_bins();
         decision.validate(num_bins)?;
@@ -4652,6 +6285,8 @@ impl ObliviousBuildWorkspace {
             let mut slots: [CellPartSlot<'_>; MAX_OBLIVIOUS_SLOTS] =
                 [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_OBLIVIOUS_SLOTS];
             let mut wave_cells = [0usize; MAX_OBLIVIOUS_SLOTS];
+            let mut cell_lens = [0usize; MAX_OBLIVIOUS_SLOTS];
+            let mut order = [0u8; MAX_OBLIVIOUS_SLOTS];
             let mut wave_len = 0usize;
 
             while cursor < num_cells && wave_len < MAX_OBLIVIOUS_SLOTS {
@@ -4669,26 +6304,41 @@ impl ObliviousBuildWorkspace {
                 rest_scratch = ts;
                 *slots[wave_len].get_mut().unwrap_or_else(|e| e.into_inner()) = Some((c, ha, hs));
                 wave_cells[wave_len] = c;
+                cell_lens[wave_len] = r.len;
+                order[wave_len] = wave_len as u8;
                 wave_len += 1;
             }
 
             if wave_len == 0 {
                 break;
             }
+            // LPT insertion sort by descending cell length so largest cells start first.
+            for i in 1..wave_len {
+                let key = order[i];
+                let kl = cell_lens[usize::from(key)];
+                let mut j = i;
+                while j > 0 && cell_lens[usize::from(order[j - 1])] < kl {
+                    order[j] = order[j - 1];
+                    j -= 1;
+                }
+                order[j] = key;
+            }
 
             let out_left_cnt: [CacheLineAligned<AtomicUsize>; MAX_OBLIVIOUS_SLOTS] =
                 [const { CacheLineAligned::new(AtomicUsize::new(0)) }; MAX_OBLIVIOUS_SLOTS];
             let next_u = AtomicUsize::new(0);
             let eff_t = pool.num_threads().min(wave_len);
+            let order_slice = &order[..wave_len];
             let raw_col = &dataset.columns()[feature];
             let bundles_ref = dataset.bundles();
 
             pool.broadcast_up_to(eff_t, |_tid, _| {
                 loop {
-                    let u = next_u.fetch_add(1, Ordering::Relaxed);
-                    if u >= wave_len {
+                    let pos = next_u.fetch_add(1, Ordering::Relaxed);
+                    if pos >= wave_len {
                         return;
                     }
+                    let u = usize::from(order_slice[pos]);
                     let Some((_c, act, scr)) =
                         slots[u].lock().unwrap_or_else(|e| e.into_inner()).take()
                     else {
@@ -4706,6 +6356,47 @@ impl ObliviousBuildWorkspace {
                                 };
                                 let b = usize::from(bins[ds_row]);
                                 if u8_lut[b] != 0 {
+                                    scr[l_pos] = row_u32;
+                                    l_pos += 1;
+                                } else {
+                                    r_pos -= 1;
+                                    scr[r_pos] = row_u32;
+                                }
+                            }
+                        }
+                        FeatureColumn::SparseU8 {
+                            row_indices,
+                            bins,
+                            most_freq_bin,
+                            ..
+                        } if use_u8_lut
+                            && train_rows.is_none()
+                            && act.windows(2).all(|w| w[0] < w[1]) =>
+                        {
+                            let mfb_left = u8_lut[usize::from(*most_freq_bin)] != 0;
+                            let mut sp = if let Some(&first_r) = act.first() {
+                                row_indices.partition_point(|&sr| sr < first_r)
+                            } else {
+                                0
+                            };
+                            for &row_u32 in act.iter() {
+                                if sp < row_indices.len() && row_indices[sp] < row_u32 {
+                                    let next = sp + 1;
+                                    if next < row_indices.len() && row_indices[next] < row_u32 {
+                                        sp += row_indices[sp..].partition_point(|&sr| sr < row_u32);
+                                    } else {
+                                        sp = next;
+                                    }
+                                }
+                                let goes_left =
+                                    if sp < row_indices.len() && row_indices[sp] == row_u32 {
+                                        let gl = u8_lut[usize::from(bins[sp])] != 0;
+                                        sp += 1;
+                                        gl
+                                    } else {
+                                        mfb_left
+                                    };
+                                if goes_left {
                                     scr[l_pos] = row_u32;
                                     l_pos += 1;
                                 } else {
@@ -4771,6 +6462,265 @@ impl ObliviousBuildWorkspace {
         pool: &ThreadPool,
     ) -> Result<()> {
         let k_outputs = self.k_outputs;
+        let bs = block_size.max(32);
+
+        // When `num_cells >= 4` and `pool.num_threads() > 1`, compute all smaller-child exact
+        // block-ordered vector sums in ONE LPT-sorted parallel wave (`0`-ULP `1T == NT`, zero
+        // heap allocs) instead of calling `sum_vector_indexed_grads` serially per cell!
+        if num_cells >= 4 && pool.num_threads() > 1 && k_outputs <= 16 {
+            let mut total_small = 0usize;
+            for c in 0..num_cells {
+                let nl = self.next_cell_ranges[2 * c].len;
+                let nr = self.next_cell_ranges[2 * c + 1].len;
+                if nl > 0 && nr > 0 {
+                    total_small += nl.min(nr);
+                }
+            }
+            if total_small.saturating_mul(k_outputs) >= 4_096 {
+                let mut rest_sums = &mut self.next_cell_sums[..2 * num_cells * k_outputs];
+                let mut c_cursor = 0usize;
+
+                while c_cursor < num_cells {
+                    type CellSumUnit<'a> = (usize, &'a mut [HistBin]);
+                    let mut slots: [CacheLineAligned<Mutex<Option<CellSumUnit<'_>>>>;
+                        MAX_OBLIVIOUS_SLOTS] =
+                        [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_OBLIVIOUS_SLOTS];
+                    let mut small_lens = [0usize; MAX_OBLIVIOUS_SLOTS];
+                    let mut order = [0u8; MAX_OBLIVIOUS_SLOTS];
+                    let mut wave_len = 0usize;
+
+                    while c_cursor < num_cells && wave_len < MAX_OBLIVIOUS_SLOTS {
+                        let c = c_cursor;
+                        c_cursor += 1;
+                        let (pair_s, tail_s) = rest_sums.split_at_mut(2 * k_outputs);
+                        rest_sums = tail_s;
+                        let nl = self.next_cell_ranges[2 * c].len;
+                        let nr = self.next_cell_ranges[2 * c + 1].len;
+                        if nl == 0 || nr == 0 {
+                            continue;
+                        }
+                        *slots[wave_len].get_mut().unwrap_or_else(|e| e.into_inner()) =
+                            Some((c, pair_s));
+                        small_lens[wave_len] = nl.min(nr);
+                        order[wave_len] = wave_len as u8;
+                        wave_len += 1;
+                    }
+
+                    if wave_len == 0 {
+                        continue;
+                    }
+                    // LPT sort by descending smaller-child length.
+                    for i in 1..wave_len {
+                        let key = order[i];
+                        let kl = small_lens[usize::from(key)];
+                        let mut j = i;
+                        while j > 0 && small_lens[usize::from(order[j - 1])] < kl {
+                            order[j] = order[j - 1];
+                            j -= 1;
+                        }
+                        order[j] = key;
+                    }
+
+                    let next_u = AtomicUsize::new(0);
+                    let eff_t = pool.num_threads().min(wave_len);
+                    let order_slice = &order[..wave_len];
+                    let cell_sums_ref = self.cell_sums.as_slice();
+                    let next_ranges_ref = self.next_cell_ranges.as_slice();
+                    let row_gh_f32_ref = self.row_gh_f32.as_slice();
+                    let row_gh_f64_ref = self.row_gh_f64.as_slice();
+
+                    pool.broadcast_up_to(eff_t, |_tid, _| {
+                        let sum_range_exact = |idxs: &[u32], dst: &mut [HistBin]| {
+                            dst.fill(HistBin::zero());
+                            let n = idxs.len();
+                            let num_blocks = n.div_ceil(bs);
+                            let mut b_acc = [HistBin::zero(); 16];
+                            match precision {
+                                GradHessPrecision::F32 => {
+                                    for b in 0..num_blocks {
+                                        let s = b * bs;
+                                        let e = (s + bs).min(n);
+                                        b_acc[..k_outputs].fill(HistBin::zero());
+                                        for &r in &idxs[s..e] {
+                                            let row = r as usize;
+                                            let src = &row_gh_f32_ref
+                                                [row * k_outputs..(row + 1) * k_outputs];
+                                            for k in 0..k_outputs {
+                                                src[k].accumulate_into(&mut b_acc[k]);
+                                            }
+                                        }
+                                        for k in 0..k_outputs {
+                                            dst[k].add_assign(b_acc[k]);
+                                        }
+                                    }
+                                }
+                                GradHessPrecision::F64 => {
+                                    for b in 0..num_blocks {
+                                        let s = b * bs;
+                                        let e = (s + bs).min(n);
+                                        b_acc[..k_outputs].fill(HistBin::zero());
+                                        for &r in &idxs[s..e] {
+                                            let row = r as usize;
+                                            let src = &row_gh_f64_ref
+                                                [row * k_outputs..(row + 1) * k_outputs];
+                                            for k in 0..k_outputs {
+                                                src[k].accumulate_into(&mut b_acc[k]);
+                                            }
+                                        }
+                                        for k in 0..k_outputs {
+                                            dst[k].add_assign(b_acc[k]);
+                                        }
+                                    }
+                                }
+                            }
+                        };
+
+                        loop {
+                            let pos = next_u.fetch_add(1, Ordering::Relaxed);
+                            if pos >= wave_len {
+                                return;
+                            }
+                            let u = usize::from(order_slice[pos]);
+                            let Some((c, pair_s)) =
+                                slots[u].lock().unwrap_or_else(|e| e.into_inner()).take()
+                            else {
+                                continue;
+                            };
+                            let lr = next_ranges_ref[2 * c];
+                            let rr = next_ranges_ref[2 * c + 1];
+                            let left_smaller = lr.len <= rr.len;
+                            let (small_range, large_range) =
+                                if left_smaller { (lr, rr) } else { (rr, lr) };
+                            let mut s_sum = [HistBin::zero(); 16];
+                            let mut l_sum = [HistBin::zero(); 16];
+                            sum_range_exact(
+                                &active_indices[small_range.as_range()],
+                                &mut s_sum[..k_outputs],
+                            );
+                            let p_base = c * k_outputs;
+                            let mut need_recompute = false;
+                            for k in 0..k_outputs {
+                                let p_s = cell_sums_ref[p_base + k];
+                                let diff = HistBin::subtract(p_s, s_sum[k]);
+                                if scalar_diff_cancelled(p_s, s_sum[k], diff) {
+                                    need_recompute = true;
+                                    break;
+                                }
+                                l_sum[k] = diff;
+                            }
+                            if need_recompute {
+                                sum_range_exact(
+                                    &active_indices[large_range.as_range()],
+                                    &mut l_sum[..k_outputs],
+                                );
+                            }
+                            let (dst_l, dst_r) = pair_s.split_at_mut(k_outputs);
+                            if left_smaller {
+                                dst_l.copy_from_slice(&s_sum[..k_outputs]);
+                                dst_r.copy_from_slice(&l_sum[..k_outputs]);
+                            } else {
+                                dst_l.copy_from_slice(&l_sum[..k_outputs]);
+                                dst_r.copy_from_slice(&s_sum[..k_outputs]);
+                            }
+                        }
+                    });
+                }
+
+                // Finish weights & monotone bounds (cheap O(num_cells * K) scalar loop).
+                for c in 0..num_cells {
+                    let p_base = c * k_outputs;
+                    let l_idx = 2 * c;
+                    let r_idx = 2 * c + 1;
+                    let l_base = l_idx * k_outputs;
+                    let r_base = r_idx * k_outputs;
+                    let n_p = self.cell_ranges[c].len as u32;
+                    let n_l = self.next_cell_ranges[l_idx].len as u32;
+                    let n_r = self.next_cell_ranges[r_idx].len as u32;
+
+                    if n_p == 0 {
+                        self.next_cell_sums[l_base..l_base + k_outputs].fill(HistBin::zero());
+                        self.next_cell_sums[r_base..r_base + k_outputs].fill(HistBin::zero());
+                        for k in 0..k_outputs {
+                            let pw = self.cell_weights[p_base + k];
+                            let pb = self.cell_bounds[p_base + k];
+                            self.next_cell_weights[l_base + k] = pw;
+                            self.next_cell_weights[r_base + k] = pw;
+                            self.next_cell_bounds[l_base + k] = pb;
+                            self.next_cell_bounds[r_base + k] = pb;
+                        }
+                        continue;
+                    }
+                    if n_l == 0 || n_r == 0 {
+                        let left_empty = n_l == 0;
+                        for k in 0..k_outputs {
+                            let p_sum = self.cell_sums[p_base + k];
+                            let pw = self.cell_weights[p_base + k];
+                            let pb = self.cell_bounds[p_base + k];
+                            let w_non_empty =
+                                compute_leaf_weight_with_bounds(p_sum, n_p, eff_reg, Some(pw), pb);
+                            let w_empty_raw = if eff_reg.path_smooth > 0.0 {
+                                pb.clamp(pw)
+                            } else {
+                                pb.clamp(0.0)
+                            };
+                            let (mut wl, mut wr) = if left_empty {
+                                (w_empty_raw, w_non_empty)
+                            } else {
+                                (w_non_empty, w_empty_raw)
+                            };
+                            if (monotone_sign == 1 && wl > wr) || (monotone_sign == -1 && wl < wr) {
+                                if left_empty {
+                                    wl = wr;
+                                } else {
+                                    wr = wl;
+                                }
+                            }
+                            let (bl, br) = pb.propagate(monotone_sign, wl, wr)?;
+                            if left_empty {
+                                self.next_cell_sums[l_base + k] = HistBin::zero();
+                                self.next_cell_sums[r_base + k] = p_sum;
+                            } else {
+                                self.next_cell_sums[l_base + k] = p_sum;
+                                self.next_cell_sums[r_base + k] = HistBin::zero();
+                            }
+                            self.next_cell_weights[l_base + k] = wl;
+                            self.next_cell_weights[r_base + k] = wr;
+                            self.next_cell_bounds[l_base + k] = bl;
+                            self.next_cell_bounds[r_base + k] = br;
+                        }
+                        continue;
+                    }
+                    for k in 0..k_outputs {
+                        let sum_l = self.next_cell_sums[l_base + k];
+                        let sum_r = self.next_cell_sums[r_base + k];
+                        let pw = self.cell_weights[p_base + k];
+                        let pb = self.cell_bounds[p_base + k];
+                        let mut wl =
+                            compute_leaf_weight_with_bounds(sum_l, n_l, eff_reg, Some(pw), pb);
+                        let mut wr =
+                            compute_leaf_weight_with_bounds(sum_r, n_r, eff_reg, Some(pw), pb);
+                        if (monotone_sign == 1 && wl > wr) || (monotone_sign == -1 && wl < wr) {
+                            let w_pool = compute_leaf_weight_with_bounds(
+                                self.cell_sums[p_base + k],
+                                n_p,
+                                eff_reg,
+                                Some(pw),
+                                pb,
+                            );
+                            wl = w_pool;
+                            wr = w_pool;
+                        }
+                        let (bl, br) = pb.propagate(monotone_sign, wl, wr)?;
+                        self.next_cell_weights[l_base + k] = wl;
+                        self.next_cell_weights[r_base + k] = wr;
+                        self.next_cell_bounds[l_base + k] = bl;
+                        self.next_cell_bounds[r_base + k] = br;
+                    }
+                }
+                return Ok(());
+            }
+        }
+
         for c in 0..num_cells {
             let p_base = c * k_outputs;
             let l_idx = 2 * c;

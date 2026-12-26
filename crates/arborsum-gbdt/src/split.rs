@@ -2270,13 +2270,17 @@ pub fn evaluate_vector_numerical_feature_split(
         return None;
     }
     let k_fin = usize::from(meta.num_non_missing_bins());
-    if k_fin == 0 || parent_count < growth.min_child_samples.saturating_mul(2) {
+    if k_fin == 0
+        || parent_count < growth.min_child_samples.saturating_mul(2)
+        || counts[usize::from(meta.most_freq_bin)] == parent_count
+    {
         return None;
     }
 
     workspace.vec_parent_gains.clear();
     let mut parent_gain_abs_sum = 0.0_f64;
     let mut any_open_bound = false;
+    let mut all_unconstrained = true;
     for k in 0..k_outputs {
         let b = bounds[k];
         if !b.is_valid()
@@ -2288,6 +2292,9 @@ pub fn evaluate_vector_numerical_feature_split(
         }
         if b.min != b.max {
             any_open_bound = true;
+        }
+        if !b.is_unconstrained() {
+            all_unconstrained = false;
         }
         let pg = leaf_gain_with_bounds(parent_sums[k], reg, parent_weights[k], b);
         if !pg.is_finite() {
@@ -2311,6 +2318,297 @@ pub fn evaluate_vector_numerical_feature_split(
         (None, 0)
     };
     let total_fin_cnt = parent_count.saturating_sub(miss_cnt);
+
+    // Exact 0-ULP unconstrained fast path (`reg_alpha == 0 && max_delta_step.is_none() &&
+    // path_smooth == 0 && monotone_sign == 0 && all_unconstrained`), handling BOTH `miss_cnt == 0`
+    // and `miss_cnt > 0`: eliminates redundant per-bin weight divisions (`compute_leaf_weight`)
+    // and constraint branches.
+    if reg.reg_alpha == 0.0
+        && reg.max_delta_step.is_none()
+        && reg.path_smooth == 0.0
+        && monotone_sign == 0
+        && all_unconstrained
+        && k_outputs <= 16
+    {
+        let min_child_samples = growth.min_child_samples;
+        let min_child_weight = growth.min_child_weight;
+        let reg_lambda = reg.reg_lambda;
+        let parent_gains = workspace.vec_parent_gains.as_slice();
+        let mut best: Option<VectorCandidateSplit> = None;
+        let mut left_sums = [HistBin::zero(); 16];
+        let mut miss_bins = [HistBin::zero(); 16];
+        if let Some(mo) = miss_offset {
+            miss_bins[..k_outputs].copy_from_slice(&hist[mo..mo + k_outputs]);
+        }
+
+        let eval_fast = |best: &mut Option<VectorCandidateSplit>,
+                         threshold_bin: u16,
+                         default_left: bool,
+                         left_cnt: u32,
+                         right_cnt: u32,
+                         left_sums: &[HistBin; 16],
+                         add_miss_left: bool,
+                         right_start: usize,
+                         right_has_miss: bool| {
+            if left_cnt < min_child_samples || right_cnt < min_child_samples {
+                return;
+            }
+            let mut total_gain = 0.0_f64;
+            let mut any_valid_output = false;
+            for k in 0..k_outputs {
+                let mut l_sum = left_sums[k];
+                if add_miss_left {
+                    l_sum.add_assign(miss_bins[k]);
+                }
+                let r_miss = right_has_miss.then_some(miss_bins[k]);
+                let r_sum = if right_start >= k_fin && right_has_miss {
+                    miss_bins[k]
+                } else {
+                    vector_right_sum_num_guarded(
+                        parent_sums[k],
+                        l_sum,
+                        hist,
+                        counts,
+                        k_outputs,
+                        k,
+                        right_start,
+                        k_fin,
+                        r_miss,
+                    )
+                };
+                if !l_sum.sum_grad.is_finite()
+                    || !l_sum.sum_hess.is_finite()
+                    || !r_sum.sum_grad.is_finite()
+                    || !r_sum.sum_hess.is_finite()
+                    || l_sum.sum_hess <= 0.0
+                    || r_sum.sum_hess <= 0.0
+                    || l_sum.sum_hess < min_child_weight
+                    || r_sum.sum_hess < min_child_weight
+                {
+                    continue;
+                }
+                let dl = l_sum.sum_hess + reg_lambda;
+                let dr = r_sum.sum_hess + reg_lambda;
+                if dl <= 0.0 || dr <= 0.0 {
+                    continue;
+                }
+                if (dl < 1e-150 && !(-l_sum.sum_grad / dl).is_finite())
+                    || (dr < 1e-150 && !(-r_sum.sum_grad / dr).is_finite())
+                {
+                    continue;
+                }
+                let lg = (l_sum.sum_grad * l_sum.sum_grad) / dl;
+                let rg = (r_sum.sum_grad * r_sum.sum_grad) / dr;
+                total_gain += lg + rg - parent_gains[k];
+                any_valid_output = true;
+            }
+            if !any_valid_output || !total_gain.is_finite() || total_gain <= gain_threshold {
+                return;
+            }
+            let cand = VectorCandidateSplit {
+                gain: total_gain,
+                feature,
+                threshold_bin,
+                default_left,
+                left_count: left_cnt,
+                right_count: right_cnt,
+            };
+            if best.as_ref().is_none_or(|b| cand.is_better_than(b)) {
+                *best = Some(cand);
+            }
+        };
+
+        let mut fin_l_cnt = 0u32;
+        if miss_cnt == 0 {
+            macro_rules! scan_no_miss_k {
+                ($k_const:expr) => {{
+                    let mut ls = [HistBin::zero(); $k_const];
+                    let mut ps = [HistBin::zero(); $k_const];
+                    let mut pg = [0.0_f64; $k_const];
+                    ps.copy_from_slice(&parent_sums[..$k_const]);
+                    pg.copy_from_slice(&parent_gains[..$k_const]);
+                    for (t, &c) in counts.iter().enumerate().take(k_fin.saturating_sub(1)) {
+                        if c == 0 {
+                            continue;
+                        }
+                        let bin_off = t * $k_const;
+                        for k in 0..$k_const {
+                            ls[k].add_assign(hist[bin_off + k]);
+                        }
+                        fin_l_cnt = fin_l_cnt.saturating_add(c);
+                        if fin_l_cnt < min_child_samples {
+                            continue;
+                        }
+                        let Some(right_cnt) = parent_count.checked_sub(fin_l_cnt) else {
+                            break;
+                        };
+                        if right_cnt < min_child_samples {
+                            break;
+                        }
+                        let mut total_gain = 0.0_f64;
+                        let mut any_valid = false;
+                        for k in 0..$k_const {
+                            let l_sum = ls[k];
+                            let r_sum = vector_right_sum_num_guarded(
+                                ps[k],
+                                l_sum,
+                                hist,
+                                counts,
+                                $k_const,
+                                k,
+                                t + 1,
+                                k_fin,
+                                None,
+                            );
+                            if !l_sum.sum_grad.is_finite()
+                                || !l_sum.sum_hess.is_finite()
+                                || !r_sum.sum_grad.is_finite()
+                                || !r_sum.sum_hess.is_finite()
+                                || l_sum.sum_hess <= 0.0
+                                || r_sum.sum_hess <= 0.0
+                                || l_sum.sum_hess < min_child_weight
+                                || r_sum.sum_hess < min_child_weight
+                            {
+                                continue;
+                            }
+                            let dl = l_sum.sum_hess + reg_lambda;
+                            let dr = r_sum.sum_hess + reg_lambda;
+                            if dl <= 0.0 || dr <= 0.0 {
+                                continue;
+                            }
+                            if (dl < 1e-150 && !(-l_sum.sum_grad / dl).is_finite())
+                                || (dr < 1e-150 && !(-r_sum.sum_grad / dr).is_finite())
+                            {
+                                continue;
+                            }
+                            let lg = (l_sum.sum_grad * l_sum.sum_grad) / dl;
+                            let rg = (r_sum.sum_grad * r_sum.sum_grad) / dr;
+                            total_gain += lg + rg - pg[k];
+                            any_valid = true;
+                        }
+                        if !any_valid || !total_gain.is_finite() || total_gain <= gain_threshold {
+                            continue;
+                        }
+                        let cand = VectorCandidateSplit {
+                            gain: total_gain,
+                            feature,
+                            threshold_bin: t as u16,
+                            default_left: fin_l_cnt >= right_cnt,
+                            left_count: fin_l_cnt,
+                            right_count: right_cnt,
+                        };
+                        if best.as_ref().is_none_or(|b| cand.is_better_than(b)) {
+                            best = Some(cand);
+                        }
+                    }
+                }};
+            }
+            match k_outputs {
+                2 => scan_no_miss_k!(2),
+                3 => scan_no_miss_k!(3),
+                4 => scan_no_miss_k!(4),
+                7 => scan_no_miss_k!(7),
+                _ => {
+                    for (t, &c) in counts.iter().enumerate().take(k_fin.saturating_sub(1)) {
+                        if c == 0 {
+                            continue;
+                        }
+                        let bin_off = t * k_outputs;
+                        for k in 0..k_outputs {
+                            left_sums[k].add_assign(hist[bin_off + k]);
+                        }
+                        fin_l_cnt = fin_l_cnt.saturating_add(c);
+                        if fin_l_cnt < min_child_samples {
+                            continue;
+                        }
+                        let Some(right_cnt) = parent_count.checked_sub(fin_l_cnt) else {
+                            break;
+                        };
+                        if right_cnt < min_child_samples {
+                            break;
+                        }
+                        eval_fast(
+                            &mut best,
+                            t as u16,
+                            fin_l_cnt >= right_cnt,
+                            fin_l_cnt,
+                            right_cnt,
+                            &left_sums,
+                            false,
+                            t + 1,
+                            false,
+                        );
+                    }
+                }
+            }
+        } else {
+            for (t, &c) in counts.iter().enumerate().take(k_fin.saturating_sub(1)) {
+                if c == 0 {
+                    continue;
+                }
+                let bin_off = t * k_outputs;
+                for k in 0..k_outputs {
+                    left_sums[k].add_assign(hist[bin_off + k]);
+                }
+                fin_l_cnt = fin_l_cnt.saturating_add(c);
+                if fin_l_cnt == 0 || fin_l_cnt >= total_fin_cnt {
+                    continue;
+                }
+                let tb = t as u16;
+                let left_cnt_dl = fin_l_cnt.saturating_add(miss_cnt);
+                if let Some(right_cnt_dl) = parent_count.checked_sub(left_cnt_dl) {
+                    eval_fast(
+                        &mut best,
+                        tb,
+                        true,
+                        left_cnt_dl,
+                        right_cnt_dl,
+                        &left_sums,
+                        true,
+                        t + 1,
+                        false,
+                    );
+                }
+                if let Some(right_cnt_dr) = parent_count.checked_sub(fin_l_cnt) {
+                    eval_fast(
+                        &mut best,
+                        tb,
+                        false,
+                        fin_l_cnt,
+                        right_cnt_dr,
+                        &left_sums,
+                        false,
+                        t + 1,
+                        true,
+                    );
+                }
+            }
+            if total_fin_cnt > 0 {
+                let last_fin = k_fin - 1;
+                if counts[last_fin] > 0 {
+                    let bin_off = last_fin * k_outputs;
+                    for k in 0..k_outputs {
+                        left_sums[k].add_assign(hist[bin_off + k]);
+                    }
+                    fin_l_cnt = fin_l_cnt.saturating_add(counts[last_fin]);
+                }
+                if fin_l_cnt > 0 {
+                    eval_fast(
+                        &mut best,
+                        last_fin as u16,
+                        false,
+                        fin_l_cnt,
+                        miss_cnt,
+                        &left_sums,
+                        false,
+                        k_fin,
+                        true,
+                    );
+                }
+            }
+        }
+        return best;
+    }
 
     workspace.vec_left_sums.clear();
     workspace.vec_left_sums.resize(k_outputs, HistBin::zero());

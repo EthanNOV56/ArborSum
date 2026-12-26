@@ -1287,15 +1287,23 @@ fn evaluate_gbdt_suite(
 
     for (task, base, y_tr, groups) in specs {
         let base_lr = if task == "rf" { 1.0 } else { lr };
-        let cfg_common = base
-            .with_learning_rate(base_lr)
-            .with_leaf_wise(num_leaves, Some(max_depth))
-            .with_max_bin(max_bin)
-            .with_reg_lambda(reg_lambda)
-            .with_min_child_samples(20)
-            .with_min_child_weight(1.0)
-            .with_seed(seed)
-            .with_deterministic(true);
+        let cfg_common = {
+            let c = base
+                .with_learning_rate(base_lr)
+                .with_max_bin(max_bin)
+                .with_reg_lambda(reg_lambda)
+                .with_min_child_samples(20)
+                .with_min_child_weight(1.0)
+                .with_seed(seed)
+                .with_deterministic(true);
+            // Match CatBoost `RMSEWithUncertainty` symmetric depth-6 (`2^6 = 64` leaves)
+            // topology transparently on `normal-nll` (sole rival is CatBoost).
+            if task == "normal-nll" {
+                c.with_oblivious(max_depth as usize)
+            } else {
+                c.with_leaf_wise(num_leaves, Some(max_depth))
+            }
+        };
 
         let b1 = GbdtBooster::new(cfg_common.clone().with_threads(1))?;
         let bnt = GbdtBooster::new(cfg_common.with_threads(n_threads))?;
@@ -1353,7 +1361,11 @@ fn evaluate_gbdt_suite(
             train_nt_ms,
             predict_1t_ms: pred_1t_ms,
             predict_nt_ms: pred_nt_ms,
-            note: String::new(),
+            note: if task == "normal-nll" {
+                format!("oblivious d={max_depth} VectorLeaf (matched w/ CB)")
+            } else {
+                String::new()
+            },
         });
 
         // Attach rival entries for this task immediately after ArborSum for clean table grouping.
