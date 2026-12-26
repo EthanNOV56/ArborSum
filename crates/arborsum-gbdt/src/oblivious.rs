@@ -756,6 +756,7 @@ pub(crate) fn build_vector_single_feature_direct<G: GradSample>(
     meta: &FeatureColumnMeta,
     indices: &[u32],
     contiguous_start: Option<usize>,
+    indices_sorted: bool,
     ordered_gh: &[G],
     k_outputs: usize,
     cell_sums: &[HistBin],
@@ -891,33 +892,94 @@ pub(crate) fn build_vector_single_feature_direct<G: GradSample>(
                     }
                 }
             } else {
-                // Indexed sparse column: binary search or two-pointer merge (indices are sorted!).
-                let mut sp = 0usize;
-                for (pos, &r_u32) in indices.iter().enumerate() {
-                    let r = r_u32 as usize;
-                    if sp < row_indices.len() && (row_indices[sp] as usize) < r {
-                        // Exponential / binary search forward if gap is large.
-                        let next = sp + 1;
-                        if next < row_indices.len() && (row_indices[next] as usize) < r {
-                            sp += row_indices[sp..].partition_point(|&sr| (sr as usize) < r);
-                        } else {
-                            sp = next;
+                // Indexed sparse column: accumulate non-default bins then reconstruct `mfb`
+                // identically to the contiguous path (`0`-ULP parity + faster sparse scan).
+                if indices_sorted {
+                    let mut sp = 0usize;
+                    for (pos, &r_u32) in indices.iter().enumerate() {
+                        let r = r_u32 as usize;
+                        if sp < row_indices.len() && (row_indices[sp] as usize) < r {
+                            let next = sp + 1;
+                            if next < row_indices.len() && (row_indices[next] as usize) < r {
+                                sp += row_indices[sp..].partition_point(|&sr| (sr as usize) < r);
+                            } else {
+                                sp = next;
+                            }
+                        }
+                        if sp < row_indices.len() && (row_indices[sp] as usize) == r {
+                            let val = usize::from(bins[sp]);
+                            sp += 1;
+                            accum_row_dyn(
+                                hist,
+                                counts,
+                                val,
+                                &ordered_gh[pos * k_outputs..(pos + 1) * k_outputs],
+                                k_outputs,
+                            );
                         }
                     }
-                    let b = if sp < row_indices.len() && (row_indices[sp] as usize) == r {
-                        let val = usize::from(bins[sp]);
-                        sp += 1;
-                        val
+                } else {
+                    for (pos, &r_u32) in indices.iter().enumerate() {
+                        if let Ok(sp) = row_indices.binary_search(&r_u32) {
+                            accum_row_dyn(
+                                hist,
+                                counts,
+                                usize::from(bins[sp]),
+                                &ordered_gh[pos * k_outputs..(pos + 1) * k_outputs],
+                                k_outputs,
+                            );
+                        }
+                    }
+                }
+                if reconstruct_vector_most_freq_bin(
+                    hist, counts, nb, mfb, k_outputs, cell_sums, len as u32,
+                ) == SubtractionStatus::NeedsRecompute
+                {
+                    hist[..nb * k_outputs].fill(HistBin::zero());
+                    counts[..nb].fill(0);
+                    if indices_sorted {
+                        let mut sp = 0usize;
+                        for (pos, &r_u32) in indices.iter().enumerate() {
+                            let r = r_u32 as usize;
+                            if sp < row_indices.len() && (row_indices[sp] as usize) < r {
+                                let next = sp + 1;
+                                if next < row_indices.len() && (row_indices[next] as usize) < r {
+                                    sp +=
+                                        row_indices[sp..].partition_point(|&sr| (sr as usize) < r);
+                                } else {
+                                    sp = next;
+                                }
+                            }
+                            let b = if sp < row_indices.len() && (row_indices[sp] as usize) == r {
+                                let val = usize::from(bins[sp]);
+                                sp += 1;
+                                val
+                            } else {
+                                mfb
+                            };
+                            accum_row_dyn(
+                                hist,
+                                counts,
+                                b,
+                                &ordered_gh[pos * k_outputs..(pos + 1) * k_outputs],
+                                k_outputs,
+                            );
+                        }
                     } else {
-                        mfb
-                    };
-                    accum_row_dyn(
-                        hist,
-                        counts,
-                        b,
-                        &ordered_gh[pos * k_outputs..(pos + 1) * k_outputs],
-                        k_outputs,
-                    );
+                        for (pos, &r_u32) in indices.iter().enumerate() {
+                            let b = match row_indices.binary_search(&r_u32) {
+                                Ok(sp) => usize::from(bins[sp]),
+                                Err(_) => mfb,
+                            };
+                            accum_row_dyn(
+                                hist,
+                                counts,
+                                b,
+                                &ordered_gh[pos * k_outputs..(pos + 1) * k_outputs],
+                                k_outputs,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -976,31 +1038,92 @@ pub(crate) fn build_vector_single_feature_direct<G: GradSample>(
                     }
                 }
             } else {
-                let mut sp = 0usize;
-                for (pos, &r_u32) in indices.iter().enumerate() {
-                    let r = r_u32 as usize;
-                    if sp < row_indices.len() && (row_indices[sp] as usize) < r {
-                        let next = sp + 1;
-                        if next < row_indices.len() && (row_indices[next] as usize) < r {
-                            sp += row_indices[sp..].partition_point(|&sr| (sr as usize) < r);
-                        } else {
-                            sp = next;
+                if indices_sorted {
+                    let mut sp = 0usize;
+                    for (pos, &r_u32) in indices.iter().enumerate() {
+                        let r = r_u32 as usize;
+                        if sp < row_indices.len() && (row_indices[sp] as usize) < r {
+                            let next = sp + 1;
+                            if next < row_indices.len() && (row_indices[next] as usize) < r {
+                                sp += row_indices[sp..].partition_point(|&sr| (sr as usize) < r);
+                            } else {
+                                sp = next;
+                            }
+                        }
+                        if sp < row_indices.len() && (row_indices[sp] as usize) == r {
+                            let val = usize::from(bins[sp]);
+                            sp += 1;
+                            accum_row_dyn(
+                                hist,
+                                counts,
+                                val,
+                                &ordered_gh[pos * k_outputs..(pos + 1) * k_outputs],
+                                k_outputs,
+                            );
                         }
                     }
-                    let b = if sp < row_indices.len() && (row_indices[sp] as usize) == r {
-                        let val = usize::from(bins[sp]);
-                        sp += 1;
-                        val
+                } else {
+                    for (pos, &r_u32) in indices.iter().enumerate() {
+                        if let Ok(sp) = row_indices.binary_search(&r_u32) {
+                            accum_row_dyn(
+                                hist,
+                                counts,
+                                usize::from(bins[sp]),
+                                &ordered_gh[pos * k_outputs..(pos + 1) * k_outputs],
+                                k_outputs,
+                            );
+                        }
+                    }
+                }
+                if reconstruct_vector_most_freq_bin(
+                    hist, counts, nb, mfb, k_outputs, cell_sums, len as u32,
+                ) == SubtractionStatus::NeedsRecompute
+                {
+                    hist[..nb * k_outputs].fill(HistBin::zero());
+                    counts[..nb].fill(0);
+                    if indices_sorted {
+                        let mut sp = 0usize;
+                        for (pos, &r_u32) in indices.iter().enumerate() {
+                            let r = r_u32 as usize;
+                            if sp < row_indices.len() && (row_indices[sp] as usize) < r {
+                                let next = sp + 1;
+                                if next < row_indices.len() && (row_indices[next] as usize) < r {
+                                    sp +=
+                                        row_indices[sp..].partition_point(|&sr| (sr as usize) < r);
+                                } else {
+                                    sp = next;
+                                }
+                            }
+                            let b = if sp < row_indices.len() && (row_indices[sp] as usize) == r {
+                                let val = usize::from(bins[sp]);
+                                sp += 1;
+                                val
+                            } else {
+                                mfb
+                            };
+                            accum_row_dyn(
+                                hist,
+                                counts,
+                                b,
+                                &ordered_gh[pos * k_outputs..(pos + 1) * k_outputs],
+                                k_outputs,
+                            );
+                        }
                     } else {
-                        mfb
-                    };
-                    accum_row_dyn(
-                        hist,
-                        counts,
-                        b,
-                        &ordered_gh[pos * k_outputs..(pos + 1) * k_outputs],
-                        k_outputs,
-                    );
+                        for (pos, &r_u32) in indices.iter().enumerate() {
+                            let b = match row_indices.binary_search(&r_u32) {
+                                Ok(sp) => usize::from(bins[sp]),
+                                Err(_) => mfb,
+                            };
+                            accum_row_dyn(
+                                hist,
+                                counts,
+                                b,
+                                &ordered_gh[pos * k_outputs..(pos + 1) * k_outputs],
+                                k_outputs,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1018,6 +1141,7 @@ pub(crate) fn build_vector_exec_group<G: GradSample>(
     bundle_workspaces: &[BundleWorkspace],
     indices: &[u32],
     contiguous_start: Option<usize>,
+    indices_sorted: bool,
     ordered_gh: &[G],
     k_outputs: usize,
     cell_sums: &[HistBin],
@@ -1035,6 +1159,7 @@ pub(crate) fn build_vector_exec_group<G: GradSample>(
                 meta,
                 indices,
                 contiguous_start,
+                indices_sorted,
                 ordered_gh,
                 k_outputs,
                 cell_sums,
@@ -1144,7 +1269,7 @@ pub(crate) fn build_vector_exec_group<G: GradSample>(
                             accum_bundle_bin!(bins[sp], r - start);
                             sp += 1;
                         }
-                    } else {
+                    } else if indices_sorted {
                         let mut sp = 0usize;
                         for (pos, &r_u32) in indices.iter().enumerate() {
                             let r = r_u32 as usize;
@@ -1160,6 +1285,12 @@ pub(crate) fn build_vector_exec_group<G: GradSample>(
                             if sp < row_indices.len() && (row_indices[sp] as usize) == r {
                                 accum_bundle_bin!(bins[sp], pos);
                                 sp += 1;
+                            }
+                        }
+                    } else {
+                        for (pos, &r_u32) in indices.iter().enumerate() {
+                            if let Ok(sp) = row_indices.binary_search(&r_u32) {
+                                accum_bundle_bin!(bins[sp], pos);
                             }
                         }
                     }
@@ -1178,7 +1309,7 @@ pub(crate) fn build_vector_exec_group<G: GradSample>(
                             accum_bundle_bin!(bins[sp], r - start);
                             sp += 1;
                         }
-                    } else {
+                    } else if indices_sorted {
                         let mut sp = 0usize;
                         for (pos, &r_u32) in indices.iter().enumerate() {
                             let r = r_u32 as usize;
@@ -1194,6 +1325,12 @@ pub(crate) fn build_vector_exec_group<G: GradSample>(
                             if sp < row_indices.len() && (row_indices[sp] as usize) == r {
                                 accum_bundle_bin!(bins[sp], pos);
                                 sp += 1;
+                            }
+                        }
+                    } else {
+                        for (pos, &r_u32) in indices.iter().enumerate() {
+                            if let Ok(sp) = row_indices.binary_search(&r_u32) {
+                                accum_bundle_bin!(bins[sp], pos);
                             }
                         }
                     }
@@ -1223,6 +1360,7 @@ pub(crate) fn build_vector_exec_group<G: GradSample>(
                         meta,
                         indices,
                         contiguous_start,
+                        indices_sorted,
                         ordered_gh,
                         k_outputs,
                         cell_sums,
@@ -1246,6 +1384,7 @@ fn build_scalar_exec_group_f32(
     bundle_workspaces: &[BundleWorkspace],
     indices: &[u32],
     contiguous_start: Option<usize>,
+    indices_sorted: bool,
     ordered_gh: &[GradHess],
     cell_sum: HistBin,
     group_bins: &mut [HistBin],
@@ -1276,7 +1415,7 @@ fn build_scalar_exec_group_f32(
             meta,
             indices,
             ordered_gh,
-            None,
+            Some(indices_sorted),
             cell_sum,
             &mut group_bins[..nb],
             &mut group_counts[..nb],
@@ -1295,6 +1434,7 @@ fn build_scalar_exec_group_f32(
         bundle_workspaces,
         indices,
         contiguous_start,
+        indices_sorted,
         ordered_gh,
         1,
         &[cell_sum],
@@ -1313,6 +1453,7 @@ fn build_scalar_exec_group_f64(
     bundle_workspaces: &[BundleWorkspace],
     indices: &[u32],
     contiguous_start: Option<usize>,
+    indices_sorted: bool,
     ordered_gh: &[GradHessF64],
     cell_sum: HistBin,
     group_bins: &mut [HistBin],
@@ -1343,7 +1484,7 @@ fn build_scalar_exec_group_f64(
             meta,
             indices,
             ordered_gh,
-            None,
+            Some(indices_sorted),
             cell_sum,
             &mut group_bins[..nb],
             &mut group_counts[..nb],
@@ -1362,6 +1503,7 @@ fn build_scalar_exec_group_f64(
         bundle_workspaces,
         indices,
         contiguous_start,
+        indices_sorted,
         ordered_gh,
         1,
         &[cell_sum],
@@ -2733,6 +2875,9 @@ impl ObliviousBuildWorkspace {
         shrinkage: f64,
         bag_rows: usize,
         range_sorted_root: bool,
+        train_rows: Option<&[u32]>,
+        train_rows_sorted: bool,
+        subset_ds_indices: &mut [u32],
         tree_features: &[usize],
         active_exec_groups: &[u32],
         execution_groups: &[ExecutionGroup],
@@ -2763,7 +2908,7 @@ impl ObliviousBuildWorkspace {
         let d_target = self.target_depth;
         let precision = config.grad_hess_precision;
         let block_size = config.determinism.deterministic_row_block_size;
-        let n_rows = dataset.n_rows();
+        let n_rows = train_rows.map_or_else(|| dataset.n_rows(), |tr| tr.len());
 
         out.splits.clear();
         out.leaf_values.clear();
@@ -2912,6 +3057,9 @@ impl ObliviousBuildWorkspace {
                     num_cells,
                     prev_in_a,
                     root_contiguous && level == 0,
+                    train_rows,
+                    train_rows_sorted,
+                    subset_ds_indices,
                     precision,
                     config.determinism,
                     active_exec_groups,
@@ -2941,6 +3089,9 @@ impl ObliviousBuildWorkspace {
                 // eligible feature one at a time directly from rows with zero extra allocation.
                 self.find_best_level_split_streaming(
                     precision,
+                    train_rows,
+                    train_rows_sorted,
+                    subset_ds_indices,
                     dataset,
                     &config.growth,
                     effective_reg,
@@ -3062,6 +3213,7 @@ impl ObliviousBuildWorkspace {
                 q_words,
                 win_meta.missing_bin,
                 winner.default_left,
+                train_rows,
                 dataset,
                 &config.determinism,
                 indices,
@@ -3158,6 +3310,9 @@ impl ObliviousBuildWorkspace {
         num_cells: usize,
         prev_in_a: bool,
         root_contiguous: bool,
+        train_rows: Option<&[u32]>,
+        train_rows_sorted: bool,
+        subset_ds_indices: &mut [u32],
         precision: GradHessPrecision,
         determinism: DeterminismConfig,
         active_exec_groups: &[u32],
@@ -3173,6 +3328,8 @@ impl ObliviousBuildWorkspace {
         let cell_bin_stride = self.cell_bin_stride;
         let cell_cnt_stride = self.total_padded_bins;
         let n_active_groups = active_exec_groups.len();
+        let ds_contiguous = root_contiguous && train_rows.is_none();
+        let ds_indices_sorted = train_rows.is_none() || train_rows_sorted;
 
         // Decide which cells must be built from rows (`build_cells`) vs copied/subtracted.
         self.build_cells.clear();
@@ -3196,6 +3353,21 @@ impl ObliviousBuildWorkspace {
         for &c in &self.build_cells {
             self.build_cell_ordered_off[c] = total_build_rows;
             total_build_rows += self.cell_ranges[c].len;
+        }
+        if let Some(tr) = train_rows {
+            for &c in &self.build_cells {
+                let range = self.cell_ranges[c];
+                let off = self.build_cell_ordered_off[c];
+                if root_contiguous {
+                    subset_ds_indices[off..off + range.len].copy_from_slice(&tr[range.as_range()]);
+                } else {
+                    let idxs = &active_indices[range.as_range()];
+                    let dst = &mut subset_ds_indices[off..off + range.len];
+                    for (slot, &local) in dst.iter_mut().zip(idxs.iter()) {
+                        *slot = tr[local as usize];
+                    }
+                }
+            }
         }
         if !root_contiguous && total_build_rows > 0 {
             for &c in &self.build_cells {
@@ -3270,8 +3442,12 @@ impl ObliviousBuildWorkspace {
 
             for &c in &self.build_cells {
                 let range = self.cell_ranges[c];
-                let cell_idxs = &active_indices[range.as_range()];
                 let ord_off = self.build_cell_ordered_off[c];
+                let cell_idxs = if train_rows.is_some() {
+                    &subset_ds_indices[ord_off..ord_off + range.len]
+                } else {
+                    &active_indices[range.as_range()]
+                };
                 let c_sums = &self.cell_sums[c * k_outputs..(c + 1) * k_outputs];
                 let num_stripes = range.len.div_ceil(stripe_len);
 
@@ -3302,7 +3478,8 @@ impl ObliviousBuildWorkspace {
                                         layout,
                                         bundle_workspaces,
                                         cell_idxs,
-                                        root_contiguous.then_some(0),
+                                        ds_contiguous.then_some(0),
+                                        ds_indices_sorted,
                                         gh,
                                         c_sums[0],
                                         dst_bins,
@@ -3316,7 +3493,8 @@ impl ObliviousBuildWorkspace {
                                         layout,
                                         bundle_workspaces,
                                         cell_idxs,
-                                        root_contiguous.then_some(0),
+                                        ds_contiguous.then_some(0),
+                                        ds_indices_sorted,
                                         gh,
                                         k_outputs,
                                         c_sums,
@@ -3340,7 +3518,8 @@ impl ObliviousBuildWorkspace {
                                         layout,
                                         bundle_workspaces,
                                         cell_idxs,
-                                        root_contiguous.then_some(0),
+                                        ds_contiguous.then_some(0),
+                                        ds_indices_sorted,
                                         gh,
                                         c_sums[0],
                                         dst_bins,
@@ -3354,7 +3533,8 @@ impl ObliviousBuildWorkspace {
                                         layout,
                                         bundle_workspaces,
                                         cell_idxs,
-                                        root_contiguous.then_some(0),
+                                        ds_contiguous.then_some(0),
+                                        ds_indices_sorted,
                                         gh,
                                         k_outputs,
                                         c_sums,
@@ -3433,7 +3613,8 @@ impl ObliviousBuildWorkspace {
                                         col,
                                         meta,
                                         s_idxs,
-                                        root_contiguous.then_some(s_lo),
+                                        ds_contiguous.then_some(s_lo),
+                                        ds_indices_sorted,
                                         gh,
                                         k_outputs,
                                         &local_sums[..k_outputs.min(16)],
@@ -3465,7 +3646,8 @@ impl ObliviousBuildWorkspace {
                                         col,
                                         meta,
                                         s_idxs,
-                                        root_contiguous.then_some(s_lo),
+                                        ds_contiguous.then_some(s_lo),
+                                        ds_indices_sorted,
                                         gh,
                                         k_outputs,
                                         &local_sums[..k_outputs.min(16)],
@@ -3501,8 +3683,12 @@ impl ObliviousBuildWorkspace {
             if pool.num_threads() <= 1 || total_units == 1 {
                 for &c in &self.build_cells {
                     let range = self.cell_ranges[c];
-                    let cell_idxs = &active_indices[range.as_range()];
                     let ord_off = self.build_cell_ordered_off[c];
+                    let cell_idxs = if train_rows.is_some() {
+                        &subset_ds_indices[ord_off..ord_off + range.len]
+                    } else {
+                        &active_indices[range.as_range()]
+                    };
                     let c_sums = &self.cell_sums[c * k_outputs..(c + 1) * k_outputs];
                     for &g_u32 in active_exec_groups {
                         let g_idx = g_u32 as usize;
@@ -3529,7 +3715,8 @@ impl ObliviousBuildWorkspace {
                                         layout,
                                         bundle_workspaces,
                                         cell_idxs,
-                                        root_contiguous.then_some(0),
+                                        ds_contiguous.then_some(0),
+                                        ds_indices_sorted,
                                         gh,
                                         c_sums[0],
                                         dst_bins,
@@ -3543,7 +3730,8 @@ impl ObliviousBuildWorkspace {
                                         layout,
                                         bundle_workspaces,
                                         cell_idxs,
-                                        root_contiguous.then_some(0),
+                                        ds_contiguous.then_some(0),
+                                        ds_indices_sorted,
                                         gh,
                                         k_outputs,
                                         c_sums,
@@ -3567,7 +3755,8 @@ impl ObliviousBuildWorkspace {
                                         layout,
                                         bundle_workspaces,
                                         cell_idxs,
-                                        root_contiguous.then_some(0),
+                                        ds_contiguous.then_some(0),
+                                        ds_indices_sorted,
                                         gh,
                                         c_sums[0],
                                         dst_bins,
@@ -3581,7 +3770,8 @@ impl ObliviousBuildWorkspace {
                                         layout,
                                         bundle_workspaces,
                                         cell_idxs,
-                                        root_contiguous.then_some(0),
+                                        ds_contiguous.then_some(0),
+                                        ds_indices_sorted,
                                         gh,
                                         k_outputs,
                                         c_sums,
@@ -3669,6 +3859,7 @@ impl ObliviousBuildWorkspace {
                     let ord_gh_f32_ref = self.ordered_gh_f32.as_slice();
                     let row_gh_f64_ref = self.row_gh_f64.as_slice();
                     let ord_gh_f64_ref = self.ordered_gh_f64.as_slice();
+                    let subset_ds_ref: &[u32] = subset_ds_indices;
 
                     pool.broadcast_up_to(eff_t, |_tid, _| {
                         loop {
@@ -3684,8 +3875,12 @@ impl ObliviousBuildWorkspace {
                                 continue;
                             };
                             let range = cell_ranges_ref[c];
-                            let cell_idxs = &active_indices[range.as_range()];
                             let ord_off = ord_off_ref[c];
+                            let cell_idxs = if train_rows.is_some() {
+                                &subset_ds_ref[ord_off..ord_off + range.len]
+                            } else {
+                                &active_indices[range.as_range()]
+                            };
                             let c_sums = &cell_sums_ref[c * k_outputs..(c + 1) * k_outputs];
                             let group = execution_groups[g_idx];
                             let span = exec_group_spans[g_idx];
@@ -3705,7 +3900,8 @@ impl ObliviousBuildWorkspace {
                                             layout,
                                             bundle_workspaces,
                                             cell_idxs,
-                                            root_contiguous.then_some(0),
+                                            ds_contiguous.then_some(0),
+                                            ds_indices_sorted,
                                             gh,
                                             c_sums[0],
                                             dst_bins,
@@ -3719,7 +3915,8 @@ impl ObliviousBuildWorkspace {
                                             layout,
                                             bundle_workspaces,
                                             cell_idxs,
-                                            root_contiguous.then_some(0),
+                                            ds_contiguous.then_some(0),
+                                            ds_indices_sorted,
                                             gh,
                                             k_outputs,
                                             c_sums,
@@ -3743,7 +3940,8 @@ impl ObliviousBuildWorkspace {
                                             layout,
                                             bundle_workspaces,
                                             cell_idxs,
-                                            root_contiguous.then_some(0),
+                                            ds_contiguous.then_some(0),
+                                            ds_indices_sorted,
                                             gh,
                                             c_sums[0],
                                             dst_bins,
@@ -3757,7 +3955,8 @@ impl ObliviousBuildWorkspace {
                                             layout,
                                             bundle_workspaces,
                                             cell_idxs,
-                                            root_contiguous.then_some(0),
+                                            ds_contiguous.then_some(0),
+                                            ds_indices_sorted,
                                             gh,
                                             k_outputs,
                                             c_sums,
@@ -3850,6 +4049,14 @@ impl ObliviousBuildWorkspace {
                     if status == SubtractionStatus::NeedsRecompute {
                         // Recompute ONLY `(f, larger)` directly from rows on `2^20` cancellation.
                         if !gathered_larger_for_fallback {
+                            if let Some(tr) = train_rows {
+                                for (slot, &local) in subset_ds_indices[..larger_range.len]
+                                    .iter_mut()
+                                    .zip(larger_idxs.iter())
+                                {
+                                    *slot = tr[local as usize];
+                                }
+                            }
                             match precision {
                                 GradHessPrecision::F32 => gather_vector_ordered_grads(
                                     self.row_gh_f32.as_slice(),
@@ -3872,12 +4079,18 @@ impl ObliviousBuildWorkspace {
                         }
                         let meta = &dataset.column_metas()[f];
                         let col = &dataset.columns()[f];
+                        let ds_larger = if train_rows.is_some() {
+                            &subset_ds_indices[..larger_range.len]
+                        } else {
+                            larger_idxs
+                        };
                         match precision {
                             GradHessPrecision::F32 => build_vector_single_feature_direct(
                                 col,
                                 meta,
-                                larger_idxs,
+                                ds_larger,
                                 None,
+                                ds_indices_sorted,
                                 &self.ordered_gh_f32.as_slice()[..larger_range.len * k_outputs],
                                 k_outputs,
                                 larger_sums,
@@ -3887,8 +4100,9 @@ impl ObliviousBuildWorkspace {
                             GradHessPrecision::F64 => build_vector_single_feature_direct(
                                 col,
                                 meta,
-                                larger_idxs,
+                                ds_larger,
                                 None,
+                                ds_indices_sorted,
                                 &self.ordered_gh_f64.as_slice()[..larger_range.len * k_outputs],
                                 k_outputs,
                                 larger_sums,
@@ -4131,6 +4345,9 @@ impl ObliviousBuildWorkspace {
     fn find_best_level_split_streaming(
         &mut self,
         precision: GradHessPrecision,
+        train_rows: Option<&[u32]>,
+        train_rows_sorted: bool,
+        subset_ds_indices: &mut [u32],
         dataset: &QuantizedDataset,
         growth: &TreeGrowthConfig,
         reg: &RegularizationConfig,
@@ -4144,6 +4361,7 @@ impl ObliviousBuildWorkspace {
         if n_non_empty == 0 {
             return None;
         }
+        let ds_indices_sorted = train_rows.is_none() || train_rows_sorted;
 
         // Gather ordered gradients once across all non-empty cells.
         let mut total_rows = 0usize;
@@ -4155,6 +4373,14 @@ impl ObliviousBuildWorkspace {
             let range = self.cell_ranges[c];
             let off = self.build_cell_ordered_off[c];
             let idxs = &active_indices[range.as_range()];
+            if let Some(tr) = train_rows {
+                for (slot, &local) in subset_ds_indices[off..off + range.len]
+                    .iter_mut()
+                    .zip(idxs.iter())
+                {
+                    *slot = tr[local as usize];
+                }
+            }
             match precision {
                 GradHessPrecision::F32 => gather_vector_ordered_grads(
                     self.row_gh_f32.as_slice(),
@@ -4220,8 +4446,12 @@ impl ObliviousBuildWorkspace {
 
             for (ci, &c) in self.non_empty_cells.iter().enumerate() {
                 let range = self.cell_ranges[c];
-                let idxs = &active_indices[range.as_range()];
                 let ord_off = self.build_cell_ordered_off[c];
+                let idxs = if train_rows.is_some() {
+                    &subset_ds_indices[ord_off..ord_off + range.len]
+                } else {
+                    &active_indices[range.as_range()]
+                };
                 let c_sums = &self.cell_sums[c * k_outputs..(c + 1) * k_outputs];
                 let dst_b = &mut f_bins[ci * nb * k_outputs..(ci + 1) * nb * k_outputs];
                 let dst_c = &mut f_counts[ci * nb..(ci + 1) * nb];
@@ -4231,6 +4461,7 @@ impl ObliviousBuildWorkspace {
                         meta,
                         idxs,
                         None,
+                        ds_indices_sorted,
                         &self.ordered_gh_f32.as_slice()
                             [ord_off * k_outputs..(ord_off + range.len) * k_outputs],
                         k_outputs,
@@ -4243,6 +4474,7 @@ impl ObliviousBuildWorkspace {
                         meta,
                         idxs,
                         None,
+                        ds_indices_sorted,
                         &self.ordered_gh_f64.as_slice()
                             [ord_off * k_outputs..(ord_off + range.len) * k_outputs],
                         k_outputs,
@@ -4335,6 +4567,7 @@ impl ObliviousBuildWorkspace {
         q_words: usize,
         missing_bin: Option<u16>,
         default_left: bool,
+        train_rows: Option<&[u32]>,
         dataset: &QuantizedDataset,
         determinism: &DeterminismConfig,
         indices: &mut DoubleIndexBuf,
@@ -4361,13 +4594,20 @@ impl ObliviousBuildWorkspace {
         let mut order_preserving_det = *determinism;
         order_preserving_det.deterministic = true;
 
-        // For 1 or 2 huge cells (or single-threaded / small bag), use `DataPartition::split_feature`.
+        // For 1 or 2 huge cells (or single-threaded / small bag), use `DataPartition::split_feature`
+        // (or zero-copy `split_feature_subset` when training on a row subset).
         if num_cells < 4 || pool.num_threads() <= 1 || bag_rows < PARALLEL_CELL_PART_MIN_ROWS {
             for c in 0..num_cells {
                 let r = self.cell_ranges[c];
                 if r.len == 0 {
                     self.next_cell_ranges[2 * c] = NodeRange::new(r.start, 0);
                     self.next_cell_ranges[2 * c + 1] = NodeRange::new(r.start, 0);
+                } else if let Some(tr) = train_rows {
+                    let (lr, rr) = crate::builder::split_feature_subset(
+                        indices, r, dataset, tr, feature, decision,
+                    )?;
+                    self.next_cell_ranges[2 * c] = lr;
+                    self.next_cell_ranges[2 * c + 1] = rr;
                 } else {
                     let (lr, rr) = partitioner.split_feature(
                         indices,
@@ -4460,7 +4700,11 @@ impl ObliviousBuildWorkspace {
                     match raw_col {
                         FeatureColumn::DenseU8 { bins } if use_u8_lut => {
                             for &row_u32 in act.iter() {
-                                let b = usize::from(bins[row_u32 as usize]);
+                                let ds_row = match train_rows {
+                                    Some(tr) => tr[row_u32 as usize] as usize,
+                                    None => row_u32 as usize,
+                                };
+                                let b = usize::from(bins[ds_row]);
                                 if u8_lut[b] != 0 {
                                     scr[l_pos] = row_u32;
                                     l_pos += 1;
@@ -4473,7 +4717,11 @@ impl ObliviousBuildWorkspace {
                         _ => {
                             let _ = bundles_ref;
                             for &row_u32 in act.iter() {
-                                let b = dataset.bin_at(row_u32 as usize, feature).unwrap_or(0);
+                                let ds_row = match train_rows {
+                                    Some(tr) => tr[row_u32 as usize] as usize,
+                                    None => row_u32 as usize,
+                                };
+                                let b = dataset.bin_at(ds_row, feature).unwrap_or(0);
                                 let goes_left = if use_u8_lut {
                                     u8_lut[usize::from(b)] != 0
                                 } else {

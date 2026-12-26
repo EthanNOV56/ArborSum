@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use arborsum_core::binning::{BinLookup, BinMapper, BinMappers};
-use arborsum_core::config::{BoostingConfig, BoostingType};
+use arborsum_core::config::{BoostingConfig, BoostingType, MultiOutputStrategy, TreeGrowthPolicy};
 use arborsum_core::dataset::{
     ColMajorView, CsrView, QuantizedDataset, RowBlockView, RowMajorView, check_slice_shape,
     validate_finite_slice_f64,
@@ -21,11 +21,13 @@ use arborsum_core::types::{FeatureKind, FloatSlice};
 
 use crate::builder::{
     EVAL_UNSEEN_MISSING_BIN, GbdtWorkspace, ObjectiveDispatch, TrainingMemoryEstimate,
-    estimate_training_bytes, estimate_training_memory, validate_dataset_and_mappers,
-    validate_feature_kinds,
+    estimate_training_bytes, estimate_training_memory, eval_ensemble_into_block_bins_scores,
+    eval_ensemble_into_quantized_scores, validate_dataset_and_mappers, validate_feature_kinds,
+    validate_row_subset,
 };
 use crate::metrics::{
-    BuiltinMetric, EarlyStopAction, EarlyStoppingTracker, EvalTargets, Metric, TrainingMetric,
+    BuiltinMetric, EarlyStopAction, EarlyStoppingTracker, EvalScratch, EvalTargets, Metric,
+    TrainingMetric,
 };
 use crate::objective::{
     BuiltinObjective, Objective, TrainingTargets, validate_supported_objective,
@@ -49,6 +51,14 @@ pub enum EvalFeatures<'a> {
     Block(RowBlockView<'a>),
     /// Pre-quantized validation dataset sharing the training [`BinMappers`] schema.
     Quantized(&'a QuantizedDataset),
+    /// Zero-copy row subset of a shared pre-quantized [`QuantizedDataset`] without copying
+    /// feature columns.
+    QuantizedSubset {
+        /// Shared pre-quantized dataset.
+        dataset: &'a QuantizedDataset,
+        /// Validated in-bounds row indices into `dataset` (`len >= 1`, each `< dataset.n_rows()`).
+        rows: &'a [u32],
+    },
 }
 
 impl EvalFeatures<'_> {
@@ -58,6 +68,7 @@ impl EvalFeatures<'_> {
         match self {
             Self::Block(b) => b.n_rows(),
             Self::Quantized(q) => q.n_rows(),
+            Self::QuantizedSubset { rows, .. } => rows.len(),
         }
     }
 
@@ -67,6 +78,7 @@ impl EvalFeatures<'_> {
         match self {
             Self::Block(b) => b.n_cols(),
             Self::Quantized(q) => q.n_features(),
+            Self::QuantizedSubset { dataset, .. } => dataset.n_features(),
         }
     }
 }
@@ -157,6 +169,46 @@ impl<'a> EvalSet<'a> {
         }
     }
 
+    /// Constructs an [`EvalSet`] from a zero-copy row subset of a shared pre-quantized
+    /// [`QuantizedDataset`] and `f32` targets aligned 1:1 with `rows`.
+    #[inline]
+    pub const fn from_quantized_subset(
+        dataset: &'a QuantizedDataset,
+        rows: &'a [u32],
+        targets: &'a [f32],
+    ) -> Self {
+        Self::from_quantized_subset_targets(dataset, rows, FloatSlice::F32(targets))
+    }
+
+    /// Constructs an [`EvalSet`] from a zero-copy row subset of a shared pre-quantized
+    /// [`QuantizedDataset`] and `f64` targets aligned 1:1 with `rows`.
+    #[inline]
+    pub const fn from_quantized_subset_f64(
+        dataset: &'a QuantizedDataset,
+        rows: &'a [u32],
+        targets: &'a [f64],
+    ) -> Self {
+        Self::from_quantized_subset_targets(dataset, rows, FloatSlice::F64(targets))
+    }
+
+    /// Constructs an [`EvalSet`] from a zero-copy row subset of a shared pre-quantized
+    /// [`QuantizedDataset`] and [`FloatSlice`] targets aligned 1:1 with `rows`.
+    #[inline]
+    pub const fn from_quantized_subset_targets(
+        dataset: &'a QuantizedDataset,
+        rows: &'a [u32],
+        targets: FloatSlice<'a>,
+    ) -> Self {
+        Self {
+            features: EvalFeatures::QuantizedSubset { dataset, rows },
+            targets,
+            sample_weight: None,
+            init_score: None,
+            groups: None,
+            metric: None,
+        }
+    }
+
     /// Attaches `f32` validation sample weights of length `n_val_rows`.
     #[inline]
     pub const fn with_sample_weight(mut self, sample_weight: &'a [f32]) -> Self {
@@ -224,11 +276,20 @@ pub struct FitOptions<'a> {
     /// [`EarlyStoppingTracker`]: minimization requires `score < best - rtol * |best|`,
     /// maximization requires `score > best + rtol * |best|`.
     pub early_stopping_rtol: f64,
+    /// Optional zero-copy row-subset indices (`len >= 1`, strictly unique, each `< dataset.n_rows()`)
+    /// for training directly on a shared [`QuantizedDataset`] (or raw feature matrix) without
+    /// re-binning or copying feature columns.
+    ///
+    /// When `Some(rows)`, `targets` (`len == rows.len() * objective.target_cols()`),
+    /// `sample_weight` (`len == rows.len()`), `init_score` (`len == rows.len() * num_outputs`),
+    /// and `groups` (summing to `rows.len()`) are aligned 1:1 with `rows`, and
+    /// [`TrainingTargets::row_indices`] receives `Some(rows)`.
+    pub train_rows: Option<&'a [u32]>,
 }
 
 impl<'a> FitOptions<'a> {
     /// Constructs default empty options (unweighted, auto-initialized, all-numerical, ungrouped,
-    /// `early_stopping_rtol = 0.0`).
+    /// `early_stopping_rtol = 0.0`, full dataset).
     #[inline]
     pub const fn new() -> Self {
         Self {
@@ -239,6 +300,7 @@ impl<'a> FitOptions<'a> {
             eval_set: None,
             custom_objective: None,
             early_stopping_rtol: 0.0,
+            train_rows: None,
         }
     }
 
@@ -304,14 +366,24 @@ impl<'a> FitOptions<'a> {
         self.early_stopping_rtol = rtol;
         self
     }
+
+    /// Restricts training to a zero-copy row subset `train_rows` of the supplied dataset without
+    /// re-binning or copying feature columns (must be non-empty, in-bounds, and strictly unique).
+    #[inline]
+    pub const fn with_train_rows(mut self, train_rows: &'a [u32]) -> Self {
+        self.train_rows = Some(train_rows);
+        self
+    }
 }
 
-/// Validated GBDT training driver supporting all 12 built-in objectives (`L2`, `L1`, `Mape`,
-/// `Huber`, `Quantile`, `Poisson`, `Tweedie`, `BinaryLogLoss`, `MulticlassSoftmax`,
-/// `MulticlassOva`, `LambdaRank`, `XeNdcg`), `Gbdt`/`Rf`/`Dart` boosting modes, native `f64`
-/// targets/weights & `GradHessPrecision::{F32, F64}`, custom `&dyn Objective`, Fisher optimal
-/// categorical splits, GOSS, monotone & interaction constraints, and incremental `EvalSet` early
-/// stopping with optional relative tolerance `rtol`.
+/// Validated GBDT training driver supporting all 16 built-in objectives (`L2`, `L1`, `Mape`,
+/// `Huber`, `Quantile`, `Poisson`, `Tweedie`, `Gamma`, `BinaryLogLoss`, `MulticlassSoftmax`,
+/// `MulticlassOva`, `MultiRMSE`, `MultiQuantile`, `NormalNLL`, `LambdaRank`, `XeNdcg`),
+/// `LeafWise`/`DepthWise`/`Oblivious` tree growth, `SeparateTrees`/`VectorLeaf` multi-output
+/// layouts, `Gbdt`/`Rf`/`Dart` boosting modes, native `f64` targets/weights &
+/// `GradHessPrecision::{F32, F64}`, custom `&dyn Objective`, Fisher optimal categorical splits,
+/// GOSS, monotone & interaction constraints, zero-copy row-subset training/eval, incremental
+/// `fit_continue` continuation, and incremental `EvalSet` early stopping with optional `rtol`.
 #[derive(Clone, Debug)]
 pub struct GbdtBooster {
     config: BoostingConfig,
@@ -323,23 +395,6 @@ impl GbdtBooster {
     pub fn new(config: BoostingConfig) -> Result<Self> {
         config.validate()?;
         validate_supported_objective(config.objective.clone())?;
-        if matches!(
-            config.growth.policy,
-            arborsum_core::TreeGrowthPolicy::Oblivious { .. }
-        ) {
-            return Err(ArborError::InvalidConfig {
-                field: "growth.policy",
-                reason:
-                    "TreeGrowthPolicy::Oblivious training is not yet implemented in arborsum-gbdt"
-                        .to_string(),
-            });
-        }
-        if config.multi_output_strategy == arborsum_core::MultiOutputStrategy::VectorLeaf {
-            return Err(ArborError::InvalidConfig {
-                field: "multi_output_strategy",
-                reason: "MultiOutputStrategy::VectorLeaf training is not yet implemented in arborsum-gbdt".to_string(),
-            });
-        }
         Ok(Self { config })
     }
 
@@ -497,6 +552,14 @@ impl GbdtBooster {
             });
         }
 
+        let n_train = match options.train_rows {
+            Some(rows) => {
+                let _ = validate_row_subset("FitOptions::train_rows", rows, n_rows, true)?;
+                rows.len()
+            }
+            None => n_rows,
+        };
+
         let resolved = self.resolve_objective(options.custom_objective)?;
         let objective = resolved.as_dispatch();
         let num_outputs = objective.num_outputs();
@@ -510,10 +573,10 @@ impl GbdtBooster {
             targets,
             weights: options.sample_weight,
             groups: options.groups,
-            row_indices: None,
+            row_indices: options.train_rows,
         };
-        objective.validate_targets(&train_targets, n_rows)?;
-        validate_optional_init_score(options.init_score, n_rows, num_outputs)?;
+        objective.validate_targets(&train_targets, n_train)?;
+        validate_optional_init_score(options.init_score, n_train, num_outputs)?;
 
         let kinds_buf: Vec<FeatureKind>;
         let feature_kinds: &[FeatureKind] = match options.feature_kinds {
@@ -533,7 +596,13 @@ impl GbdtBooster {
             let _ = InteractionTracker::try_new(n_cols, 1, ic)?;
         }
         if let Some(eval_set) = options.eval_set {
-            let _ = self.validate_eval_set_header(eval_set, n_cols, num_outputs)?;
+            let _ = self.validate_eval_set_header(
+                eval_set,
+                n_cols,
+                num_outputs,
+                objective.target_cols(),
+                options.custom_objective.is_some(),
+            )?;
         }
 
         let (dataset, mappers) = QuantizedDataset::from_block(
@@ -675,6 +744,15 @@ impl GbdtBooster {
         }
         validate_dataset_and_mappers(dataset, mappers)?;
 
+        let n_train = match options.train_rows {
+            Some(rows) => {
+                let _ =
+                    validate_row_subset("FitOptions::train_rows", rows, dataset.n_rows(), true)?;
+                rows.len()
+            }
+            None => dataset.n_rows(),
+        };
+
         let resolved = self.resolve_objective(options.custom_objective)?;
         let objective = resolved.as_dispatch();
         let num_outputs = objective.num_outputs();
@@ -688,40 +766,54 @@ impl GbdtBooster {
             targets,
             weights: options.sample_weight,
             groups: options.groups,
-            row_indices: None,
+            row_indices: options.train_rows,
         };
-        objective.validate_targets(&train_targets, dataset.n_rows())?;
-        validate_optional_init_score(options.init_score, dataset.n_rows(), num_outputs)?;
+        objective.validate_targets(&train_targets, n_train)?;
+        validate_optional_init_score(options.init_score, n_train, num_outputs)?;
 
-        let mut workspace = match objective {
-            ObjectiveDispatch::Builtin(_) => {
-                GbdtWorkspace::try_new(&self.config, dataset, mappers, pool)?
-            }
-            ObjectiveDispatch::Custom(custom_obj) => GbdtWorkspace::try_new_for_objective(
-                &self.config,
-                custom_obj,
-                dataset,
-                mappers,
-                pool,
-            )?,
-        };
+        let mut workspace = GbdtWorkspace::try_new_with_train_rows(
+            &self.config,
+            options.custom_objective,
+            options.train_rows,
+            dataset,
+            mappers,
+            pool,
+        )?;
         let base_scores =
             workspace.init_scores_impl(objective, &train_targets, options.init_score, pool)?;
-        let mut tree_buf = workspace.allocate_tree_buffer();
 
         let n_estimators = self.config.n_estimators as usize;
+        let trees_per_iter = workspace.trees_per_iteration();
+        let leaf_vector_dim = workspace.leaf_vector_dim();
+        let is_oblivious = workspace.is_oblivious();
         let total_trees_cap =
             n_estimators
-                .checked_mul(num_outputs)
+                .checked_mul(trees_per_iter)
                 .ok_or_else(|| ArborError::InvalidData {
                     context: "GbdtBooster::fit_quantized_with_pool",
-                    reason: "n_estimators * num_outputs overflows usize".to_string(),
+                    reason: "n_estimators * trees_per_iteration overflows usize".to_string(),
                 })?;
-        let mut ensemble = TreeEnsemble::try_empty(
-            dataset.n_features(),
-            base_scores.clone(),
-            objective.post_transform(),
-        )?;
+        let mut ensemble = if is_oblivious {
+            TreeEnsemble::try_empty_oblivious(
+                dataset.n_features(),
+                base_scores.clone(),
+                objective.post_transform(),
+                leaf_vector_dim as u32,
+            )?
+        } else if leaf_vector_dim >= 2 {
+            TreeEnsemble::try_empty_with_leaf_dim(
+                dataset.n_features(),
+                base_scores.clone(),
+                objective.post_transform(),
+                leaf_vector_dim as u32,
+            )?
+        } else {
+            TreeEnsemble::try_empty(
+                dataset.n_features(),
+                base_scores.clone(),
+                objective.post_transform(),
+            )?
+        };
         ensemble.reserve_trees(total_trees_cap);
 
         let mut eval_state = match options.eval_set {
@@ -729,6 +821,8 @@ impl GbdtBooster {
                 eval_set,
                 dataset.n_features(),
                 num_outputs,
+                objective.target_cols(),
+                options.custom_objective.is_some(),
                 &base_scores,
                 options.early_stopping_rtol,
                 mappers,
@@ -743,140 +837,31 @@ impl GbdtBooster {
         } else {
             Vec::new()
         };
-        let metric_name = objective.default_metric_name();
-        let n_features = dataset.n_features();
-        let is_rf = matches!(self.config.boosting, BoostingType::Rf);
-        let is_dart = matches!(self.config.boosting, BoostingType::Dart(_));
-        // Track prefix lengths, so zero represents the initial scores. Histories
-        // still contain one entry per executed boosting round, indexed from zero.
         let early_stopping = self.config.early_stopping_rounds.is_some();
         if early_stopping && let Some(es) = &mut eval_state {
-            let baseline = es.metric.evaluate_with_scratch(
+            let baseline = es.metric.evaluate_with_eval_scratch(
                 &es.scores,
                 &es.targets,
-                &mut es.order_scratch,
+                &mut es.eval_scratch,
                 pool,
             )?;
             es.tracker.record(0, baseline)?;
         }
 
-        for iter_idx in 0..n_estimators {
-            workspace.prepare_iteration_gradients_impl(
-                iter_idx,
-                Some(dataset),
-                objective,
-                &train_targets,
-                pool,
-            )?;
-
-            // For DART rounds with active dropout, apply exact `v_new - v_old` leaf rescaling
-            // deltas to validation scores BEFORE `workspace` rescales `dart_quant_nodes`, and
-            // rescale the dropped `TreeEnsemble` trees by `alpha_drop`.
-            if is_dart && workspace.dart_has_dropped() {
-                let alpha_drop = workspace.dart_current_drop_scale();
-                if let Some(ref mut es) = eval_state {
-                    match &es.features {
-                        PreparedEvalFeatures::Quantized(qd) => {
-                            workspace.apply_dart_dropped_delta_to_quantized_eval(
-                                qd,
-                                &mut es.scores,
-                                pool,
-                            )?;
-                        }
-                        PreparedEvalFeatures::BlockBins { bins, n_rows } => {
-                            workspace.apply_dart_dropped_delta_to_block_eval(
-                                bins,
-                                *n_rows,
-                                &mut es.scores,
-                                pool,
-                            )?;
-                        }
-                    }
-                }
-                for &s in workspace.dart_dropped_iters() {
-                    for c in 0..num_outputs {
-                        ensemble.scale_tree(s * num_outputs + c, alpha_drop)?;
-                    }
-                }
-            }
-
-            for output_idx in 0..num_outputs {
-                workspace.build_tree_for_output_impl(
-                    iter_idx,
-                    output_idx,
-                    objective,
-                    dataset,
-                    mappers,
-                    &train_targets,
-                    pool,
-                    &mut tree_buf,
-                )?;
-                let tree = tree_buf.to_flat_tree(n_features)?;
-                ensemble.push_tree(tree)?;
-
-                if let Some(ref mut es) = eval_state {
-                    let target_buf = if is_rf {
-                        &mut es.rf_val_tree_sum
-                    } else {
-                        &mut es.scores
-                    };
-                    match &es.features {
-                        PreparedEvalFeatures::Quantized(qd) => {
-                            workspace.update_quantized_scores_for_last_tree(
-                                qd, output_idx, target_buf, pool,
-                            )?;
-                        }
-                        PreparedEvalFeatures::BlockBins { bins, n_rows } => {
-                            workspace.update_eval_block_scores_for_last_tree(
-                                bins, *n_rows, output_idx, target_buf, pool,
-                            )?;
-                        }
-                    }
-                }
-            }
-
-            if is_rf && let Some(ref mut es) = eval_state {
-                let m = (iter_idx + 1) as f64;
-                for ((dst, &init_s), &sum_s) in es
-                    .scores
-                    .iter_mut()
-                    .zip(es.val_init_scores.iter())
-                    .zip(es.rf_val_tree_sum.iter())
-                {
-                    *dst = init_s + sum_s / m;
-                }
-            }
-
-            match workspace.eval_training_loss_impl(objective, &train_targets, pool) {
-                Ok(loss) => training_metrics.push(TrainingMetric {
-                    iteration: iter_idx,
-                    metric_name,
-                    loss,
-                }),
-                Err(ArborError::InvalidConfig {
-                    field: "objective", ..
-                }) if matches!(objective, ObjectiveDispatch::Custom(_)) => {}
-                Err(err) => return Err(err),
-            }
-
-            if let Some(ref mut es) = eval_state {
-                let val_score = es.metric.evaluate_with_scratch(
-                    &es.scores,
-                    &es.targets,
-                    &mut es.order_scratch,
-                    pool,
-                )?;
-                eval_metrics.push(TrainingMetric {
-                    iteration: iter_idx,
-                    metric_name: es.metric.name(),
-                    loss: val_score,
-                });
-                let action = es.tracker.record(iter_idx + 1, val_score)?;
-                if early_stopping && matches!(action, EarlyStopAction::Stop { .. }) {
-                    break;
-                }
-            }
-        }
+        self.run_boosting_rounds(
+            0,
+            n_estimators,
+            &mut workspace,
+            &mut ensemble,
+            objective,
+            dataset,
+            mappers,
+            &train_targets,
+            &mut eval_state,
+            &mut training_metrics,
+            &mut eval_metrics,
+            pool,
+        )?;
 
         let (best_prefix, best_score) = match eval_state {
             Some(es) => (es.tracker.best_iteration(), es.tracker.best_score()),
@@ -885,10 +870,10 @@ impl GbdtBooster {
         let best_iteration = best_prefix.and_then(|n| n.checked_sub(1));
         let (feature_importance_split, feature_importance_gain) = if early_stopping
             && let Some(n) = best_prefix
-            && n * num_outputs < ensemble.num_trees()
+            && n * trees_per_iter < ensemble.num_trees()
         {
             // This includes budget exhaustion during the patience window.
-            ensemble.truncate_trees(n * num_outputs)?;
+            ensemble.truncate_trees(n * trees_per_iter)?;
             recompute_feature_importance(&ensemble)
         } else {
             (
@@ -897,8 +882,8 @@ impl GbdtBooster {
             )
         };
 
-        if is_rf {
-            let m_final = ensemble.num_trees() / num_outputs;
+        if matches!(self.config.boosting, BoostingType::Rf) {
+            let m_final = ensemble.num_trees() / trees_per_iter;
             if m_final >= 1 {
                 ensemble.scale_all_trees(1.0 / (m_final as f64))?;
             }
@@ -915,6 +900,676 @@ impl GbdtBooster {
             best_iteration,
             best_score,
         })
+    }
+
+    /// Incrementally continues training an existing [`GbdtModel`] for `additional_rounds`
+    /// (`>= 1`) on a pre-quantized [`QuantizedDataset`] and `f32` targets.
+    ///
+    /// Uses strictly round-indexed deterministic PRNG streams (`prev_iters .. prev_iters +
+    /// additional_rounds`) and exact left-to-right quantized score reconstruction so continuing
+    /// `50 + 50` rounds matches a single `100`-round fit bit-for-bit (`0` ULP) under
+    /// `deterministic = true` across `LeafWise`, `DepthWise`, `Oblivious`, `VectorLeaf`,
+    /// `SeparateTrees`, `GOSS`, row/column subsampling, and custom objectives.
+    pub fn fit_continue(
+        &self,
+        prev_model: &GbdtModel,
+        dataset: &QuantizedDataset,
+        mappers: &BinMappers,
+        targets: &[f32],
+        additional_rounds: u32,
+    ) -> Result<GbdtModel> {
+        self.fit_continue_with_options(
+            prev_model,
+            dataset,
+            mappers,
+            targets,
+            additional_rounds,
+            FitOptions::default(),
+        )
+    }
+
+    /// Incrementally continues training an existing [`GbdtModel`] for `additional_rounds`
+    /// (`>= 1`) with [`FitOptions`] and `f32` targets.
+    pub fn fit_continue_with_options(
+        &self,
+        prev_model: &GbdtModel,
+        dataset: &QuantizedDataset,
+        mappers: &BinMappers,
+        targets: &[f32],
+        additional_rounds: u32,
+        options: FitOptions<'_>,
+    ) -> Result<GbdtModel> {
+        let pool = ThreadPool::from_config(&self.config.parallelism)?;
+        self.fit_continue_targets_with_pool(
+            prev_model,
+            dataset,
+            mappers,
+            FloatSlice::F32(targets),
+            additional_rounds,
+            options,
+            &pool,
+        )
+    }
+
+    /// Incrementally continues training an existing [`GbdtModel`] for `additional_rounds`
+    /// (`>= 1`) on a pre-quantized [`QuantizedDataset`] and native `f64` targets.
+    pub fn fit_continue_f64(
+        &self,
+        prev_model: &GbdtModel,
+        dataset: &QuantizedDataset,
+        mappers: &BinMappers,
+        targets: &[f64],
+        additional_rounds: u32,
+    ) -> Result<GbdtModel> {
+        self.fit_continue_f64_with_options(
+            prev_model,
+            dataset,
+            mappers,
+            targets,
+            additional_rounds,
+            FitOptions::default(),
+        )
+    }
+
+    /// Incrementally continues training an existing [`GbdtModel`] for `additional_rounds`
+    /// (`>= 1`) with [`FitOptions`] and native `f64` targets.
+    pub fn fit_continue_f64_with_options(
+        &self,
+        prev_model: &GbdtModel,
+        dataset: &QuantizedDataset,
+        mappers: &BinMappers,
+        targets: &[f64],
+        additional_rounds: u32,
+        options: FitOptions<'_>,
+    ) -> Result<GbdtModel> {
+        let pool = ThreadPool::from_config(&self.config.parallelism)?;
+        self.fit_continue_targets_with_pool(
+            prev_model,
+            dataset,
+            mappers,
+            FloatSlice::F64(targets),
+            additional_rounds,
+            options,
+            &pool,
+        )
+    }
+
+    /// Incrementally continues training an existing [`GbdtModel`] for `additional_rounds`
+    /// (`>= 1`) using [`FloatSlice`] targets and a caller-provided [`ThreadPool`].
+    ///
+    /// Fails closed on `additional_rounds == 0`, unsupported boosting modes (`Rf`/`Dart`), or
+    /// any model/config/schema mismatch (`n_features`, `mappers`, `num_outputs`,
+    /// `post_transform`, `objective`, `leaf_vector_dim`, `multi_output_strategy`,
+    /// `Oblivious` vs `FlatTree` storage).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fit_continue_targets_with_pool(
+        &self,
+        prev_model: &GbdtModel,
+        dataset: &QuantizedDataset,
+        mappers: &BinMappers,
+        targets: FloatSlice<'_>,
+        additional_rounds: u32,
+        options: FitOptions<'_>,
+        pool: &ThreadPool,
+    ) -> Result<GbdtModel> {
+        const CTX: &str = "GbdtBooster::fit_continue";
+        if additional_rounds == 0 {
+            return Err(ArborError::InvalidConfig {
+                field: "additional_rounds",
+                reason: "must be >= 1, got 0".to_string(),
+            });
+        }
+        validate_early_stopping_rtol(options.early_stopping_rtol)?;
+
+        if self.config.early_stopping_rounds.is_some() && options.eval_set.is_none() {
+            return Err(ArborError::InvalidConfig {
+                field: "early_stopping_rounds",
+                reason: "early_stopping_rounds requires FitOptions::eval_set to be provided"
+                    .to_string(),
+            });
+        }
+
+        match self.config.boosting {
+            BoostingType::Gbdt => {}
+            BoostingType::Rf => {
+                return Err(ArborError::InvalidConfig {
+                    field: "boosting",
+                    reason: "fit_continue is not supported for BoostingType::Rf because fitted RF trees are already scaled by 1/M".to_string(),
+                });
+            }
+            BoostingType::Dart(_) => {
+                return Err(ArborError::InvalidConfig {
+                    field: "boosting",
+                    reason: "fit_continue is not supported for BoostingType::Dart because historical dropout weights and rescaled fit scores are not persisted in GbdtModel".to_string(),
+                });
+            }
+        }
+        if prev_model.config().boosting != self.config.boosting {
+            return Err(ArborError::InvalidConfig {
+                field: "boosting",
+                reason: format!(
+                    "booster boosting mode {:?} does not match prev_model boosting mode {:?}",
+                    self.config.boosting,
+                    prev_model.config().boosting
+                ),
+            });
+        }
+
+        if dataset.n_features() != prev_model.n_features() {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: prev_model.n_features(),
+                actual: dataset.n_features(),
+            });
+        }
+        if let Some(kinds) = options.feature_kinds {
+            validate_feature_kinds(kinds, dataset.n_features())?;
+            if kinds != dataset.feature_kinds() {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason:
+                        "FitOptions::feature_kinds disagree with QuantizedDataset feature_kinds"
+                            .to_string(),
+                });
+            }
+        }
+        validate_dataset_and_mappers(dataset, mappers)?;
+        if mappers != prev_model.mappers() {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: "mappers do not match prev_model.mappers()".to_string(),
+            });
+        }
+
+        let n_train = match options.train_rows {
+            Some(rows) => {
+                let _ =
+                    validate_row_subset("FitOptions::train_rows", rows, dataset.n_rows(), true)?;
+                rows.len()
+            }
+            None => dataset.n_rows(),
+        };
+
+        let resolved = self.resolve_objective(options.custom_objective)?;
+        let objective = resolved.as_dispatch();
+        let num_outputs = objective.num_outputs();
+        if num_outputs == 0 {
+            return Err(ArborError::InvalidConfig {
+                field: "objective",
+                reason: "objective num_outputs must be >= 1, got 0".to_string(),
+            });
+        }
+        if prev_model.num_outputs() != num_outputs {
+            return Err(ArborError::InvalidConfig {
+                field: "objective",
+                reason: format!(
+                    "prev_model num_outputs ({}) does not match booster objective num_outputs ({num_outputs})",
+                    prev_model.num_outputs()
+                ),
+            });
+        }
+        if prev_model.ensemble().post_transform() != objective.post_transform() {
+            return Err(ArborError::InvalidConfig {
+                field: "objective",
+                reason: format!(
+                    "prev_model post_transform ({:?}) does not match booster objective post_transform ({:?})",
+                    prev_model.ensemble().post_transform(),
+                    objective.post_transform()
+                ),
+            });
+        }
+        if options.custom_objective.is_none()
+            && prev_model.config().objective != self.config.objective
+        {
+            return Err(ArborError::InvalidConfig {
+                field: "objective",
+                reason: format!(
+                    "prev_model objective ({:?}) does not match booster objective ({:?})",
+                    prev_model.config().objective,
+                    self.config.objective
+                ),
+            });
+        }
+
+        let is_oblivious = matches!(
+            self.config.growth.policy,
+            TreeGrowthPolicy::Oblivious { .. }
+        );
+        if prev_model.ensemble().oblivious_trees().is_some() != is_oblivious {
+            return Err(ArborError::InvalidConfig {
+                field: "growth.policy",
+                reason: "cannot continue an ObliviousTree model with a FlatTree growth policy or vice versa".to_string(),
+            });
+        }
+        let expected_leaf_dim = if self.config.multi_output_strategy
+            == MultiOutputStrategy::VectorLeaf
+            && num_outputs >= 2
+        {
+            num_outputs
+        } else {
+            1
+        };
+        if prev_model.ensemble().leaf_vector_dim() as usize != expected_leaf_dim {
+            return Err(ArborError::InvalidConfig {
+                field: "multi_output_strategy",
+                reason: format!(
+                    "prev_model leaf_vector_dim ({}) does not match booster expected leaf_vector_dim ({expected_leaf_dim})",
+                    prev_model.ensemble().leaf_vector_dim()
+                ),
+            });
+        }
+        if num_outputs >= 2
+            && prev_model.config().multi_output_strategy != self.config.multi_output_strategy
+        {
+            return Err(ArborError::InvalidConfig {
+                field: "multi_output_strategy",
+                reason: format!(
+                    "prev_model multi_output_strategy ({:?}) does not match booster ({:?})",
+                    prev_model.config().multi_output_strategy,
+                    self.config.multi_output_strategy
+                ),
+            });
+        }
+
+        let trees_per_iter = num_outputs / expected_leaf_dim;
+        if !prev_model.num_trees().is_multiple_of(trees_per_iter) {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "prev_model num_trees ({}) is not a multiple of trees_per_iteration ({trees_per_iter})",
+                    prev_model.num_trees()
+                ),
+            });
+        }
+        let prev_iters = prev_model.num_trees() / trees_per_iter;
+        let end_iter = prev_iters
+            .checked_add(additional_rounds as usize)
+            .ok_or_else(|| ArborError::InvalidConfig {
+                field: "additional_rounds",
+                reason: "prev_iterations + additional_rounds overflows usize".to_string(),
+            })?;
+        let end_iter_u32 = u32::try_from(end_iter).map_err(|_| ArborError::InvalidConfig {
+            field: "additional_rounds",
+            reason: format!("total iterations ({end_iter}) exceeds u32::MAX"),
+        })?;
+
+        if options.init_score.is_some()
+            && prev_model
+                .ensemble()
+                .base_scores()
+                .iter()
+                .any(|&b| b != 0.0)
+        {
+            return Err(ArborError::InvalidConfig {
+                field: "init_score",
+                reason: "FitOptions::init_score cannot be supplied to fit_continue when prev_model has non-zero base_scores".to_string(),
+            });
+        }
+
+        let train_targets = TrainingTargets {
+            targets,
+            weights: options.sample_weight,
+            groups: options.groups,
+            row_indices: options.train_rows,
+        };
+        objective.validate_targets(&train_targets, n_train)?;
+        validate_optional_init_score(options.init_score, n_train, num_outputs)?;
+
+        let mut effective_config = self.config.clone();
+        effective_config.n_estimators = end_iter_u32;
+
+        let mut workspace = GbdtWorkspace::try_new_with_train_rows(
+            &effective_config,
+            options.custom_objective,
+            options.train_rows,
+            dataset,
+            mappers,
+            pool,
+        )?;
+        workspace.init_continue_state_impl(
+            objective,
+            prev_model.ensemble(),
+            prev_model.feature_importance_split(),
+            prev_model.feature_importance_gain(),
+            dataset,
+            mappers,
+            &train_targets,
+            options.init_score,
+            pool,
+        )?;
+
+        let mut ensemble = prev_model.ensemble().clone();
+        let add_trees = (additional_rounds as usize)
+            .checked_mul(trees_per_iter)
+            .ok_or_else(|| ArborError::InvalidData {
+                context: CTX,
+                reason: "additional_rounds * trees_per_iteration overflows usize".to_string(),
+            })?;
+        ensemble.reserve_trees(add_trees);
+
+        let mut eval_state = match options.eval_set {
+            Some(eval_set) => {
+                let mut es = self.prepare_eval_state(
+                    eval_set,
+                    dataset.n_features(),
+                    num_outputs,
+                    objective.target_cols(),
+                    options.custom_objective.is_some(),
+                    prev_model.ensemble().base_scores(),
+                    options.early_stopping_rtol,
+                    mappers,
+                    pool,
+                )?;
+                match &es.features {
+                    PreparedEvalFeatures::Quantized(qd) => {
+                        eval_ensemble_into_quantized_scores(
+                            prev_model.ensemble(),
+                            mappers,
+                            qd,
+                            None,
+                            &mut es.scores,
+                            pool,
+                        )?;
+                    }
+                    PreparedEvalFeatures::QuantizedSubset { dataset: qd, rows } => {
+                        eval_ensemble_into_quantized_scores(
+                            prev_model.ensemble(),
+                            mappers,
+                            qd,
+                            Some(rows),
+                            &mut es.scores,
+                            pool,
+                        )?;
+                    }
+                    PreparedEvalFeatures::BlockBins { bins, n_rows } => {
+                        eval_ensemble_into_block_bins_scores(
+                            prev_model.ensemble(),
+                            mappers,
+                            bins,
+                            *n_rows,
+                            &mut es.scores,
+                            pool,
+                        )?;
+                    }
+                }
+                Some(es)
+            }
+            None => None,
+        };
+
+        let mut training_metrics = prev_model.training_metrics().to_vec();
+        training_metrics.reserve(additional_rounds as usize);
+        let mut eval_metrics = prev_model.eval_metrics().to_vec();
+        if eval_state.is_some() {
+            eval_metrics.reserve(additional_rounds as usize);
+        }
+
+        let early_stopping = effective_config.early_stopping_rounds.is_some();
+        if let Some(es) = &mut eval_state {
+            if early_stopping {
+                let baseline = es.metric.evaluate_with_eval_scratch(
+                    &es.scores,
+                    &es.targets,
+                    &mut es.eval_scratch,
+                    pool,
+                )?;
+                es.tracker.record(prev_iters, baseline)?;
+            } else if !prev_model.eval_metrics().is_empty()
+                && prev_model
+                    .eval_metrics()
+                    .last()
+                    .is_some_and(|m| m.metric_name == es.metric.name())
+            {
+                for m in prev_model.eval_metrics() {
+                    let _ = es.tracker.record(m.iteration + 1, m.loss)?;
+                }
+            }
+        }
+
+        self.run_boosting_rounds(
+            prev_iters,
+            end_iter,
+            &mut workspace,
+            &mut ensemble,
+            objective,
+            dataset,
+            mappers,
+            &train_targets,
+            &mut eval_state,
+            &mut training_metrics,
+            &mut eval_metrics,
+            pool,
+        )?;
+
+        let (best_iteration, best_score, feature_importance_split, feature_importance_gain) =
+            if let Some(es) = eval_state {
+                let best_prefix = es.tracker.best_iteration();
+                let best_score = es.tracker.best_score();
+                let best_iter = best_prefix.and_then(|n| n.checked_sub(1));
+                let (imp_split, imp_gain) = if early_stopping
+                    && let Some(n) = best_prefix
+                    && n * trees_per_iter < ensemble.num_trees()
+                {
+                    ensemble.truncate_trees(n * trees_per_iter)?;
+                    recompute_feature_importance(&ensemble)
+                } else {
+                    (
+                        workspace.feature_importance_split().to_vec(),
+                        workspace.feature_importance_gain().to_vec(),
+                    )
+                };
+                (best_iter, best_score, imp_split, imp_gain)
+            } else {
+                // No eval_set during continuation: preserve previous best_iteration/best_score
+                // only when valid for the expanded non-empty ensemble.
+                let (bi, bs) = match (prev_model.best_iteration(), prev_model.best_score()) {
+                    (Some(i), Some(s)) => (Some(i), Some(s)),
+                    _ => (None, None),
+                };
+                (
+                    bi,
+                    bs,
+                    workspace.feature_importance_split().to_vec(),
+                    workspace.feature_importance_gain().to_vec(),
+                )
+            };
+
+        Ok(GbdtModel {
+            config: effective_config,
+            ensemble,
+            mappers: mappers.clone(),
+            feature_importance_split,
+            feature_importance_gain,
+            training_metrics,
+            eval_metrics,
+            best_iteration,
+            best_score,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_boosting_rounds(
+        &self,
+        start_iter: usize,
+        end_iter: usize,
+        workspace: &mut GbdtWorkspace,
+        ensemble: &mut TreeEnsemble,
+        objective: ObjectiveDispatch<'_>,
+        dataset: &QuantizedDataset,
+        mappers: &BinMappers,
+        train_targets: &TrainingTargets<'_>,
+        eval_state: &mut Option<PreparedEvalState<'_>>,
+        training_metrics: &mut Vec<TrainingMetric>,
+        eval_metrics: &mut Vec<TrainingMetric>,
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        let n_features = dataset.n_features();
+        let trees_per_iter = workspace.trees_per_iteration();
+        let is_oblivious = workspace.is_oblivious();
+        let is_rf = matches!(self.config.boosting, BoostingType::Rf);
+        let is_dart = matches!(self.config.boosting, BoostingType::Dart(_));
+        let early_stopping = self.config.early_stopping_rounds.is_some();
+        let metric_name = objective.default_metric_name();
+
+        let mut flat_buf = if is_oblivious {
+            None
+        } else {
+            Some(workspace.allocate_tree_buffer())
+        };
+        let mut oblivious_buf = if is_oblivious {
+            Some(workspace.allocate_oblivious_tree_buffer())
+        } else {
+            None
+        };
+
+        for iter_idx in start_iter..end_iter {
+            workspace.prepare_iteration_gradients_impl(
+                iter_idx,
+                Some(dataset),
+                objective,
+                train_targets,
+                pool,
+            )?;
+
+            // For DART rounds with active dropout, apply exact `v_new - v_old` leaf rescaling
+            // deltas to validation scores BEFORE `workspace` rescales `dart_quant_nodes`, and
+            // rescale the dropped `TreeEnsemble` trees by `alpha_drop`.
+            if is_dart && workspace.dart_has_dropped() {
+                let alpha_drop = workspace.dart_current_drop_scale();
+                if let Some(es) = eval_state.as_mut() {
+                    match &es.features {
+                        PreparedEvalFeatures::Quantized(qd) => {
+                            workspace.apply_dart_dropped_delta_to_quantized_eval(
+                                qd,
+                                &mut es.scores,
+                                pool,
+                            )?;
+                        }
+                        PreparedEvalFeatures::QuantizedSubset { dataset: qd, rows } => {
+                            workspace.apply_dart_dropped_delta_to_quantized_subset_eval(
+                                qd,
+                                rows,
+                                &mut es.scores,
+                                pool,
+                            )?;
+                        }
+                        PreparedEvalFeatures::BlockBins { bins, n_rows } => {
+                            workspace.apply_dart_dropped_delta_to_block_eval(
+                                bins,
+                                *n_rows,
+                                &mut es.scores,
+                                pool,
+                            )?;
+                        }
+                    }
+                }
+                for &s in workspace.dart_dropped_iters() {
+                    for c in 0..trees_per_iter {
+                        ensemble.scale_tree(s * trees_per_iter + c, alpha_drop)?;
+                    }
+                }
+            }
+
+            for output_idx in 0..trees_per_iter {
+                if is_oblivious {
+                    let ob_buf = oblivious_buf.as_mut().unwrap();
+                    workspace.build_oblivious_tree_for_output_impl(
+                        iter_idx,
+                        output_idx,
+                        objective,
+                        dataset,
+                        mappers,
+                        train_targets,
+                        pool,
+                        ob_buf,
+                    )?;
+                    let tree = ob_buf.to_oblivious_tree(n_features)?;
+                    ensemble.push_oblivious_tree(tree)?;
+                } else {
+                    let tree_buf = flat_buf.as_mut().unwrap();
+                    workspace.build_tree_for_output_impl(
+                        iter_idx,
+                        output_idx,
+                        objective,
+                        dataset,
+                        mappers,
+                        train_targets,
+                        pool,
+                        tree_buf,
+                    )?;
+                    let tree = tree_buf.to_flat_tree(n_features)?;
+                    ensemble.push_tree(tree)?;
+                }
+
+                if let Some(es) = eval_state.as_mut() {
+                    let target_buf = if is_rf {
+                        &mut es.rf_val_tree_sum
+                    } else {
+                        &mut es.scores
+                    };
+                    match &es.features {
+                        PreparedEvalFeatures::Quantized(qd) => {
+                            workspace.update_quantized_scores_for_last_tree(
+                                qd, output_idx, target_buf, pool,
+                            )?;
+                        }
+                        PreparedEvalFeatures::QuantizedSubset { dataset: qd, rows } => {
+                            workspace.update_quantized_subset_scores_for_last_tree(
+                                qd, rows, output_idx, target_buf, pool,
+                            )?;
+                        }
+                        PreparedEvalFeatures::BlockBins { bins, n_rows } => {
+                            workspace.update_eval_block_scores_for_last_tree(
+                                bins, *n_rows, output_idx, target_buf, pool,
+                            )?;
+                        }
+                    }
+                }
+            }
+
+            if is_rf && let Some(es) = eval_state.as_mut() {
+                let m = (iter_idx + 1) as f64;
+                for ((dst, &init_s), &sum_s) in es
+                    .scores
+                    .iter_mut()
+                    .zip(es.val_init_scores.iter())
+                    .zip(es.rf_val_tree_sum.iter())
+                {
+                    *dst = init_s + sum_s / m;
+                }
+            }
+
+            match workspace.eval_training_loss_impl(objective, train_targets, pool) {
+                Ok(loss) => training_metrics.push(TrainingMetric {
+                    iteration: iter_idx,
+                    metric_name,
+                    loss,
+                }),
+                Err(ArborError::InvalidConfig {
+                    field: "objective", ..
+                }) if matches!(objective, ObjectiveDispatch::Custom(_)) => {}
+                Err(err) => return Err(err),
+            }
+
+            if let Some(es) = eval_state.as_mut() {
+                let val_score = es.metric.evaluate_with_eval_scratch(
+                    &es.scores,
+                    &es.targets,
+                    &mut es.eval_scratch,
+                    pool,
+                )?;
+                eval_metrics.push(TrainingMetric {
+                    iteration: iter_idx,
+                    metric_name: es.metric.name(),
+                    loss: val_score,
+                });
+                let action = es.tracker.record(iter_idx + 1, val_score)?;
+                if early_stopping && matches!(action, EarlyStopAction::Stop { .. }) {
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn resolve_objective<'a>(
@@ -934,6 +1589,8 @@ impl GbdtBooster {
         eval_set: EvalSet<'a>,
         n_features: usize,
         num_outputs: usize,
+        target_cols: usize,
+        has_custom_objective: bool,
     ) -> Result<(MetricDispatch<'a>, EvalTargets<'a>, usize)> {
         let n_val_rows = eval_set.features.n_rows();
         let n_val_cols = eval_set.features.n_cols();
@@ -950,8 +1607,21 @@ impl GbdtBooster {
                 reason: "validation set must contain at least 1 row".to_string(),
             });
         }
+        let row_indices = match eval_set.features {
+            EvalFeatures::QuantizedSubset { dataset, rows } => {
+                let _ = validate_row_subset("eval_set.features", rows, dataset.n_rows(), false)?;
+                Some(rows)
+            }
+            EvalFeatures::Block(_) | EvalFeatures::Quantized(_) => None,
+        };
         let metric = match eval_set.metric {
             Some(m) => MetricDispatch::Custom(m),
+            None if has_custom_objective => {
+                return Err(ArborError::InvalidConfig {
+                    field: "eval_set.metric",
+                    reason: "FitOptions::custom_objective requires an explicit EvalSet::metric (cannot silently fall back to a default built-in validation metric)".to_string(),
+                });
+            }
             None => MetricDispatch::Builtin(BuiltinMetric::default_for_objective(
                 &self.config.objective,
             )?),
@@ -966,11 +1636,21 @@ impl GbdtBooster {
                 ),
             });
         }
+        if metric.target_cols() != target_cols {
+            return Err(ArborError::InvalidConfig {
+                field: "eval_set.metric",
+                reason: format!(
+                    "validation metric '{}' expects {} target columns, but objective expects {target_cols}",
+                    metric.name(),
+                    metric.target_cols()
+                ),
+            });
+        }
         let targets = EvalTargets {
             targets: eval_set.targets,
             weights: eval_set.sample_weight,
             groups: eval_set.groups,
-            row_indices: None,
+            row_indices,
         };
         metric.validate_targets(&targets, n_val_rows)?;
         validate_optional_init_score(eval_set.init_score, n_val_rows, num_outputs)?;
@@ -983,18 +1663,29 @@ impl GbdtBooster {
         eval_set: EvalSet<'a>,
         n_features: usize,
         num_outputs: usize,
+        target_cols: usize,
+        has_custom_objective: bool,
         base_scores: &[f64],
         early_stopping_rtol: f64,
         mappers: &BinMappers,
         pool: &ThreadPool,
     ) -> Result<PreparedEvalState<'a>> {
-        let (metric, targets, n_val_rows) =
-            self.validate_eval_set_header(eval_set, n_features, num_outputs)?;
+        let (metric, targets, n_val_rows) = self.validate_eval_set_header(
+            eval_set,
+            n_features,
+            num_outputs,
+            target_cols,
+            has_custom_objective,
+        )?;
 
         let features = match eval_set.features {
             EvalFeatures::Quantized(qd) => {
                 validate_dataset_and_mappers(qd, mappers)?;
                 PreparedEvalFeatures::Quantized(qd)
+            }
+            EvalFeatures::QuantizedSubset { dataset: qd, rows } => {
+                validate_dataset_and_mappers(qd, mappers)?;
+                PreparedEvalFeatures::QuantizedSubset { dataset: qd, rows }
             }
             EvalFeatures::Block(block) => {
                 let bins = quantize_eval_block(block, mappers, pool)?;
@@ -1036,6 +1727,9 @@ impl GbdtBooster {
             early_stopping_rtol,
         )?;
 
+        let mut eval_scratch = EvalScratch::new();
+        metric.prepare_eval_scratch(n_val_rows, &mut eval_scratch);
+
         Ok(PreparedEvalState {
             features,
             targets,
@@ -1043,7 +1737,7 @@ impl GbdtBooster {
             scores,
             val_init_scores,
             rf_val_tree_sum,
-            order_scratch: vec![0_u32; n_val_rows],
+            eval_scratch,
             tracker,
         })
     }
@@ -1082,6 +1776,25 @@ impl GbdtModel {
     ) -> Result<Self> {
         const CTX: &str = "GbdtModel::from_validated_parts";
         config.validate()?;
+
+        let is_oblivious = matches!(config.growth.policy, TreeGrowthPolicy::Oblivious { .. });
+        if ensemble.oblivious_trees().is_some() != is_oblivious {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason:
+                    "ensemble tree storage (Flat vs Oblivious) disagrees with config.growth.policy"
+                        .to_string(),
+            });
+        }
+        if ensemble.leaf_vector_dim() >= 2
+            && config.multi_output_strategy != MultiOutputStrategy::VectorLeaf
+        {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: "vector-leaf ensemble requires MultiOutputStrategy::VectorLeaf in config"
+                    .to_string(),
+            });
+        }
 
         let n_features = ensemble.n_features();
         if mappers.len() != n_features {
@@ -1222,11 +1935,29 @@ impl GbdtModel {
         self.ensemble.num_outputs()
     }
 
-    /// Number of trees in the ensemble (equals `(best_iteration + 1) * num_outputs` when truncated
-    /// by early stopping).
+    /// Number of trees in the ensemble (equals `(best_iteration + 1) * trees_per_iteration()`
+    /// when truncated by early stopping).
     #[inline]
     pub fn num_trees(&self) -> usize {
         self.ensemble.num_trees()
+    }
+
+    /// Number of outputs stored per leaf (`1` for scalar trees, `num_outputs` for vector-leaf).
+    #[inline]
+    pub fn leaf_vector_dim(&self) -> usize {
+        self.ensemble.leaf_vector_dim() as usize
+    }
+
+    /// Number of trees emitted per boosting iteration (`num_outputs() / leaf_vector_dim()`).
+    #[inline]
+    pub fn trees_per_iteration(&self) -> usize {
+        self.ensemble.trees_per_iteration()
+    }
+
+    /// Number of completed boosting iterations retained in the ensemble.
+    #[inline]
+    pub fn num_iterations(&self) -> usize {
+        self.ensemble.num_trees() / self.ensemble.trees_per_iteration()
     }
 
     /// Total number of internal tree splits performed on each feature across the retained ensemble.
@@ -1562,6 +2293,65 @@ impl GbdtModel {
         self.ensemble.predict_block_into(view, false, out, pool)
     }
 
+    /// Non-mutating pool-free sequential batch inference evaluating only `tree_range` of trees
+    /// (starting from `base_scores()` and applying `post_transform()` when `!raw_margin`).
+    ///
+    /// Validates `tree_range.start <= tree_range.end <= self.num_trees()` and alignment with
+    /// `self.trees_per_iteration()`, matching `truncate_trees(k)` + `predict_block_seq_into` to
+    /// `0` ULP for `0..k` with zero heap allocations.
+    #[inline]
+    pub fn predict_block_with_range_seq_into(
+        &self,
+        view: RowBlockView<'_>,
+        tree_range: Range<usize>,
+        raw_margin: bool,
+        out: &mut [f64],
+    ) -> Result<()> {
+        self.ensemble
+            .predict_block_with_range_seq_into(view, tree_range, raw_margin, out)
+    }
+
+    /// Non-mutating zero-allocation parallel batch inference evaluating only `tree_range` of
+    /// trees, bit-for-bit (`0` ULP) identical to [`Self::predict_block_with_range_seq_into`].
+    #[inline]
+    pub fn predict_block_with_range_into(
+        &self,
+        view: RowBlockView<'_>,
+        tree_range: Range<usize>,
+        raw_margin: bool,
+        out: &mut [f64],
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        self.ensemble
+            .predict_block_with_range_into(view, tree_range, raw_margin, out, pool)
+    }
+
+    /// Pool-free sequential batch leaf-index routing over any [`RowBlockView`], writing a
+    /// row-major `view.n_rows() * self.num_trees()` matrix of `u32` leaf IDs into `out_leaves`
+    /// with zero heap allocations.
+    #[inline]
+    pub fn predict_leaf_matrix_seq_into(
+        &self,
+        view: RowBlockView<'_>,
+        out_leaves: &mut [u32],
+    ) -> Result<()> {
+        self.ensemble.predict_leaf_matrix_seq_into(view, out_leaves)
+    }
+
+    /// Zero-allocation parallel batch leaf-index routing over any [`RowBlockView`], writing a
+    /// row-major `view.n_rows() * self.num_trees()` matrix of `u32` leaf IDs into `out_leaves`,
+    /// bit-for-bit identical to [`Self::predict_leaf_matrix_seq_into`].
+    #[inline]
+    pub fn predict_leaf_matrix_into(
+        &self,
+        view: RowBlockView<'_>,
+        out_leaves: &mut [u32],
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        self.ensemble
+            .predict_leaf_matrix_into(view, out_leaves, pool)
+    }
+
     /// Predicts raw additive margins for a row-major `f32` matrix view.
     pub fn predict_raw_row_major_f32(&self, view: RowMajorView<'_, f32>) -> Result<Vec<f64>> {
         self.predict_block_alloc(RowBlockView::from(view), true)
@@ -1660,6 +2450,22 @@ impl MetricDispatch<'_> {
     }
 
     #[inline]
+    fn target_cols(&self) -> usize {
+        match self {
+            Self::Builtin(m) => m.target_cols(),
+            Self::Custom(m) => m.target_cols(),
+        }
+    }
+
+    #[inline]
+    fn prepare_eval_scratch(&self, n_rows: usize, scratch: &mut EvalScratch) {
+        match self {
+            Self::Builtin(m) => m.prepare_eval_scratch(n_rows, scratch),
+            Self::Custom(m) => m.prepare_eval_scratch(n_rows, scratch),
+        }
+    }
+
+    #[inline]
     fn validate_targets(&self, eval: &EvalTargets<'_>, n_rows: usize) -> Result<()> {
         match self {
             Self::Builtin(m) => m.validate_targets(eval, n_rows),
@@ -1668,23 +2474,30 @@ impl MetricDispatch<'_> {
     }
 
     #[inline]
-    fn evaluate_with_scratch(
+    fn evaluate_with_eval_scratch(
         &self,
         raw_scores: &[f64],
         eval: &EvalTargets<'_>,
-        order_scratch: &mut [u32],
+        scratch: &mut EvalScratch,
         pool: &ThreadPool,
     ) -> Result<f64> {
         match self {
-            Self::Builtin(m) => m.evaluate_with_scratch(raw_scores, eval, order_scratch, pool),
-            Self::Custom(m) => m.evaluate_with_scratch(raw_scores, eval, order_scratch, pool),
+            Self::Builtin(m) => m.evaluate_with_eval_scratch(raw_scores, eval, scratch, pool),
+            Self::Custom(m) => m.evaluate_with_eval_scratch(raw_scores, eval, scratch, pool),
         }
     }
 }
 
 enum PreparedEvalFeatures<'a> {
     Quantized(&'a QuantizedDataset),
-    BlockBins { bins: Vec<u16>, n_rows: usize },
+    QuantizedSubset {
+        dataset: &'a QuantizedDataset,
+        rows: &'a [u32],
+    },
+    BlockBins {
+        bins: Vec<u16>,
+        n_rows: usize,
+    },
 }
 
 struct PreparedEvalState<'a> {
@@ -1694,7 +2507,7 @@ struct PreparedEvalState<'a> {
     scores: Vec<f64>,
     val_init_scores: Vec<f64>,
     rf_val_tree_sum: Vec<f64>,
-    order_scratch: Vec<u32>,
+    eval_scratch: EvalScratch,
     tracker: EarlyStoppingTracker,
 }
 

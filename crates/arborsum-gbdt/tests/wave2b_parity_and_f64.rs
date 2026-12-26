@@ -757,14 +757,28 @@ fn issue4_custom_objective_f64_and_legacy_rejection() -> Result<()> {
         })
     ));
 
-    // Native F64 custom objective succeeds with f64 EvalSet and matches built-in L2!
+    // Native F64 custom objective fails closed when EvalSet omits an explicit metric (#19),
+    // and succeeds with an explicit metric (`Rmse`), matching built-in L2!
     let native = NativeF64Obj;
+    assert!(matches!(
+        GbdtBooster::new(cfg_f64.clone())?.fit_row_major_f64_with_options(
+            view,
+            &y,
+            FitOptions::new()
+                .with_custom_objective(&native)
+                .with_eval_set(EvalSet::from_row_major_f64(view, &y)),
+        ),
+        Err(ArborError::InvalidConfig {
+            field: "eval_set.metric",
+            ..
+        })
+    ));
     let m_custom = GbdtBooster::new(cfg_f64.clone())?.fit_row_major_f64_with_options(
         view,
         &y,
         FitOptions::new()
             .with_custom_objective(&native)
-            .with_eval_set(EvalSet::from_row_major_f64(view, &y)),
+            .with_eval_set(EvalSet::from_row_major_f64(view, &y).with_metric(&arborsum_gbdt::Rmse)),
     )?;
     let m_builtin = GbdtBooster::new(cfg_f64)?.fit_row_major_f64(view, &y)?;
     assert_eq!(m_custom.ensemble(), m_builtin.ensemble());

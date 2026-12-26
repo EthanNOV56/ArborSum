@@ -3,26 +3,28 @@
 //! `arborsum-gbdt` is a 100% safe-Rust (`#![forbid(unsafe_code)]`) L1
 //! algorithm crate built strictly atop `arborsum-core`:
 //!
-//! - [`objective`]: Extensible [`Objective`] trait, [`TrainingTargets`], [`LeafRenewalContext`],
-//!   and all 12 built-in objectives (`L2`, `L1`, `Mape`, `Huber`, `Quantile`, `Poisson`,
-//!   `Tweedie`, `BinaryLogLoss`, `MulticlassSoftmax`, `MulticlassOva`, `LambdaRank`, `XeNdcg`).
+//! - [`objective`]: Extensible [`Objective`] trait, [`TrainingTargets`], [`ObjectiveScratch`],
+//!   [`LeafRenewalContext`], and all 16 built-in objectives (`L2`, `L1`, `Mape`, `Huber`,
+//!   `Quantile`, `Poisson`, `Tweedie`, `Gamma`, `BinaryLogLoss`, `MulticlassSoftmax`,
+//!   `MulticlassOva`, `MultiRMSE`, `MultiQuantile`, `NormalNLL`, `LambdaRank`, `XeNdcg`).
 //! - [`split`]: Exact `-2 * obj(w)` gain evaluation, L1/L2/`max_delta_step`/`path_smooth`
 //!   regularization, single-pass missing-value routing, `{all finite} vs {NaN}` isolation,
 //!   exact Fisher `O(K log K)` optimal categorical partitioning with complement-aware raw-category
 //!   bitset encoding, monotone bound propagation, packed-`u64` whole-path interaction constraints,
 //!   exact integer `u32` bin counts, and strict total-order tie-breaking.
-//! - [`builder`]: Zero-allocation [`GbdtWorkspace`] implementing unified leaf-wise & depth-wise
-//!   tree growth, `Gbdt`/`Rf`/`Dart` boosting modes, `GradHessPrecision::{F32, F64}`,
-//!   multi-output softmax/one-vs-all workspaces, `O(N)` GOSS sampling, `L1`/`Mape`/`Quantile` leaf
-//!   renewal, `sub_depth < 32` cancellation-guarded histogram subtraction, Knuth Algorithm S
-//!   row/feature subsampling, quantized OOB & incremental validation score updates, pre-flight
-//!   [`estimate_training_memory`] / [`estimate_training_bytes`], and `0`-ULP `1T == NT`
-//!   determinism within each parallel mode (`ForceColWise`, `ForceRowWise`, `Auto`).
-//! - [`model`]: User-facing [`GbdtBooster`], [`FitOptions`], [`EvalSet`], [`EvalFeatures`],
-//!   and [`GbdtModel`] fit/predict/sequential-predict/early-stopping APIs.
-//! - [`io`]: Zero-dependency `.arbor` binary, strict RFC-8259 JSON, and LightGBM/XGBoost
-//!   export codecs for [`GbdtModel`].
-//! - [`metrics`]: Extensible [`Metric`] trait, 13 built-in deterministic metrics,
+//! - [`builder`] & [`oblivious`]: Zero-allocation [`GbdtWorkspace`] implementing unified
+//!   leaf-wise, depth-wise, and symmetric oblivious tree growth, `SeparateTrees` & `VectorLeaf`
+//!   multi-output layouts, `Gbdt`/`Rf`/`Dart` boosting modes, `GradHessPrecision::{F32, F64}`,
+//!   `O(N)` GOSS sampling, `L1`/`Mape`/`Quantile`/`MultiQuantile` leaf renewal, `sub_depth < 32`
+//!   and `2^20` cancellation-guarded histogram subtraction, Knuth Algorithm S row/feature
+//!   subsampling, zero-copy row-subset training/eval, pre-flight [`estimate_training_memory`] /
+//!   [`estimate_training_bytes`], and `0`-ULP `1T == NT` determinism.
+//! - [`model`]: User-facing [`GbdtBooster`], [`FitOptions`] (including `with_train_rows`),
+//!   [`EvalSet`], [`EvalFeatures`] (including `QuantizedSubset`), and [`GbdtModel`]
+//!   fit/continue/predict/leaf-matrix/tree-range/early-stopping APIs.
+//! - [`io`]: Zero-dependency `.arbor` v3 binary, strict RFC-8259 JSON v3 (with v1/v2
+//!   backward-compatible decode), and LightGBM/XGBoost export codecs for [`GbdtModel`].
+//! - [`metrics`]: Extensible [`Metric`] trait, [`EvalScratch`], 17 built-in deterministic metrics,
 //!   [`EarlyStoppingTracker`] (with optional `rtol`), and weighted `f32`/`f64` evaluation helpers.
 //!
 //! # Examples

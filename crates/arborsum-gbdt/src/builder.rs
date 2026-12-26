@@ -20,7 +20,9 @@ use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use arborsum_core::arena::{AlignedVec, ArenaSpec, HistogramPool, TrainingScratchArena};
+use arborsum_core::arena::{
+    AlignedVec, ArenaSpec, DoubleIndexBuf, HistogramPool, TrainingScratchArena,
+};
 use arborsum_core::binning::{BinMapperKind, BinMappers};
 use arborsum_core::config::{
     BoostingConfig, BoostingType, DartConfig, GradHessPrecision, MultiOutputStrategy,
@@ -49,7 +51,8 @@ use arborsum_core::parallel::{CacheLineAligned, CpuTopology, ThreadPool};
 use arborsum_core::partition::{DataPartition, FeatureSplit, NodeRange, SplitDecision, SplitKind};
 use arborsum_core::rng::{SplitMix64, Xoshiro256PlusPlus};
 use arborsum_core::tree::{
-    FlatTree, LEAF_NODE_INDEX, ObliviousTree, PostTransform, TreeNode, TreeNodeStat,
+    EnsembleTrees, FlatTree, LEAF_NODE_INDEX, ObliviousTree, PostTransform, TreeEnsemble, TreeNode,
+    TreeNodeStat,
 };
 use arborsum_core::types::{FeatureKind, GradHess, GradHessF64, GradSample, HistBin};
 
@@ -58,10 +61,10 @@ use crate::objective::{
     validate_supported_objective,
 };
 use crate::oblivious::{
-    CompiledObliviousTreeBuffer, ObliviousBuildWorkspace, build_vector_exec_group,
-    build_vector_single_feature_direct, gather_vector_ordered_grads, pack_row_interleaved_grads,
-    route_eval_block_row_oblivious, route_quantized_row_oblivious, sum_vector_indexed_grads,
-    sum_vector_ordered_grads,
+    CompiledObliviousTreeBuffer, ObliviousBuildWorkspace, QuantObliviousSplit,
+    build_vector_exec_group, build_vector_single_feature_direct, gather_vector_ordered_grads,
+    pack_row_interleaved_grads, route_eval_block_row_oblivious, route_quantized_row_oblivious,
+    sum_vector_indexed_grads, sum_vector_ordered_grads,
 };
 use crate::split::{
     CandidateSplit, CategoricalSplitParams, DEFAULT_MAX_CAT_THRESHOLD, InteractionTracker,
@@ -929,6 +932,173 @@ struct DartTreeSpan {
     cat_len: usize,
 }
 
+/// Unsorted sparse indexed single-pass histogram builder matching `arborsum-core`'s sorted
+/// `sparse_indexed_impl` MFB reconstruction (`leaf_total - non_mfb_sum` with guarded
+/// cancellation fallback) bit-for-bit (`0` ULP) so shuffled `FitOptions::with_train_rows`
+/// matches materialized `QuantizedDataset::slice_rows` to `0` ULPs on standalone sparse columns.
+#[allow(clippy::too_many_arguments)]
+fn build_sparse_column_unsorted_mfb_match<G: GradSample>(
+    col: &FeatureColumn,
+    meta: &FeatureColumnMeta,
+    leaf_indices: &[u32],
+    leaf_grads: &[G],
+    leaf_total: HistBin,
+    dst_b: &mut [HistBin],
+    dst_c: &mut [u32],
+) -> Result<()> {
+    const CTX: &str = "build_sparse_column_unsorted_mfb_match";
+    let nb = usize::from(meta.num_bins);
+    let mfb = usize::from(meta.most_freq_bin);
+    if nb == 0 || mfb >= nb || dst_b.len() < nb || dst_c.len() < nb {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!(
+                "invalid sparse histogram shape: num_bins={nb}, most_freq_bin={mfb}, dst_b={}, dst_c={}",
+                dst_b.len(),
+                dst_c.len()
+            ),
+        });
+    }
+    if leaf_indices.len() != leaf_grads.len() {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: leaf_indices.len(),
+            actual: leaf_grads.len(),
+        });
+    }
+    let Ok(leaf_count) = u32::try_from(leaf_indices.len()) else {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!("index count {} exceeds u32::MAX", leaf_indices.len()),
+        });
+    };
+    dst_b[..nb].fill(HistBin::zero());
+    dst_c[..nb].fill(0);
+    if leaf_count == 0 {
+        return Ok(());
+    }
+
+    let mut non_mfb_sum = HistBin::zero();
+    let mut non_mfb_count = 0u32;
+    let row_indices_slice: &[u32] = match col {
+        FeatureColumn::SparseU8 {
+            num_rows,
+            row_indices,
+            bins,
+            most_freq_bin,
+        } => {
+            if usize::from(*most_freq_bin) != mfb {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "SparseU8 most_freq_bin ({most_freq_bin}) != meta.most_freq_bin ({mfb})"
+                    ),
+                });
+            }
+            let r_idx = row_indices.as_slice();
+            let b_slice = bins.as_slice();
+            for (&rid, &gh) in leaf_indices.iter().zip(leaf_grads.iter()) {
+                if (rid as usize) >= *num_rows {
+                    return Err(ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!("row index {rid} out of bounds for num_rows={num_rows}"),
+                    });
+                }
+                if let Ok(p) = r_idx.binary_search(&rid) {
+                    let b = usize::from(b_slice[p]);
+                    if b >= nb || b == mfb {
+                        return Err(ArborError::InvalidData {
+                            context: CTX,
+                            reason: format!(
+                                "invalid sparse bin {b} at entry {p} (num_bins={nb}, mfb={mfb})"
+                            ),
+                        });
+                    }
+                    gh.accumulate_into(&mut dst_b[b]);
+                    dst_c[b] += 1;
+                    gh.accumulate_into(&mut non_mfb_sum);
+                    non_mfb_count += 1;
+                }
+            }
+            r_idx
+        }
+        FeatureColumn::SparseU16 {
+            num_rows,
+            row_indices,
+            bins,
+            most_freq_bin,
+        } => {
+            if usize::from(*most_freq_bin) != mfb {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!(
+                        "SparseU16 most_freq_bin ({most_freq_bin}) != meta.most_freq_bin ({mfb})"
+                    ),
+                });
+            }
+            let r_idx = row_indices.as_slice();
+            let b_slice = bins.as_slice();
+            for (&rid, &gh) in leaf_indices.iter().zip(leaf_grads.iter()) {
+                if (rid as usize) >= *num_rows {
+                    return Err(ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!("row index {rid} out of bounds for num_rows={num_rows}"),
+                    });
+                }
+                if let Ok(p) = r_idx.binary_search(&rid) {
+                    let b = usize::from(b_slice[p]);
+                    if b >= nb || b == mfb {
+                        return Err(ArborError::InvalidData {
+                            context: CTX,
+                            reason: format!(
+                                "invalid sparse bin {b} at entry {p} (num_bins={nb}, mfb={mfb})"
+                            ),
+                        });
+                    }
+                    gh.accumulate_into(&mut dst_b[b]);
+                    dst_c[b] += 1;
+                    gh.accumulate_into(&mut non_mfb_sum);
+                    non_mfb_count += 1;
+                }
+            }
+            r_idx
+        }
+        _ => unreachable!("called only for SparseU8/SparseU16"),
+    };
+
+    let mfb_count = leaf_count - non_mfb_count;
+    dst_c[mfb] = mfb_count;
+    if mfb_count == 0 {
+        dst_b[mfb] = HistBin::zero();
+    } else if non_mfb_count == 0 {
+        dst_b[mfb] = leaf_total;
+    } else {
+        let mut parent_b = [leaf_total];
+        let mut parent_c = [leaf_count];
+        let sib_b = [non_mfb_sum];
+        let sib_c = [non_mfb_count];
+        let status = subtract_histograms_in_place(
+            &mut parent_b,
+            &mut parent_c,
+            &sib_b,
+            &sib_c,
+            KernelBackend::Auto,
+        )?;
+        if status == SubtractionStatus::Exact {
+            dst_b[mfb] = parent_b[0];
+        } else {
+            let mut mfb_hist = HistBin::zero();
+            for (&rid, &gh) in leaf_indices.iter().zip(leaf_grads.iter()) {
+                if row_indices_slice.binary_search(&rid).is_err() {
+                    gh.accumulate_into(&mut mfb_hist);
+                }
+            }
+            dst_b[mfb] = mfb_hist;
+        }
+    }
+    Ok(())
+}
+
 /// Internal monomorphization bridge unifying `GradHess` (`F32`) and `GradHessF64` (`F64`)
 /// across all column, EFB bundle, and `RowMajorMultiValBin` histogram builders with zero code
 /// duplication and zero impact on the default `F32` AVX2 hot path.
@@ -954,6 +1124,7 @@ trait GbdtGradExt: GradSample {
         meta: &arborsum_core::dataset::FeatureColumnMeta,
         range: NodeRange,
         is_contiguous: bool,
+        known_sorted: Option<bool>,
         leaf_indices: &[u32],
         grads_all: &[Self],
         ordered_grads: &[Self],
@@ -987,6 +1158,7 @@ trait GbdtGradExt: GradSample {
         bundle: &arborsum_core::dataset::FeatureBundle,
         range: NodeRange,
         is_contiguous: bool,
+        known_sorted: Option<bool>,
         leaf_indices: &[u32],
         grads_all: &[Self],
         ordered_grads: &[Self],
@@ -1075,6 +1247,21 @@ impl GbdtGradExt for GradHess {
                 dst_c,
                 KernelBackend::Auto,
             )
+        } else if known_sorted != Some(true)
+            && matches!(
+                col,
+                FeatureColumn::SparseU8 { .. } | FeatureColumn::SparseU16 { .. }
+            )
+        {
+            build_sparse_column_unsorted_mfb_match(
+                col,
+                meta,
+                leaf_indices,
+                leaf_grads,
+                leaf_total,
+                dst_b,
+                dst_c,
+            )
         } else {
             build_column_histogram_indexed(
                 col,
@@ -1096,6 +1283,7 @@ impl GbdtGradExt for GradHess {
         meta: &arborsum_core::dataset::FeatureColumnMeta,
         range: NodeRange,
         is_contiguous: bool,
+        known_sorted: Option<bool>,
         leaf_indices: &[u32],
         grads_all: &[Self],
         ordered_grads: &[Self],
@@ -1125,7 +1313,7 @@ impl GbdtGradExt for GradHess {
                 meta,
                 leaf_indices,
                 ordered_grads,
-                Some(true),
+                known_sorted,
                 block_totals,
                 b_row,
                 tmp_bins,
@@ -1185,6 +1373,7 @@ impl GbdtGradExt for GradHess {
         bundle: &arborsum_core::dataset::FeatureBundle,
         range: NodeRange,
         is_contiguous: bool,
+        known_sorted: Option<bool>,
         leaf_indices: &[u32],
         grads_all: &[Self],
         ordered_grads: &[Self],
@@ -1216,7 +1405,7 @@ impl GbdtGradExt for GradHess {
             bundle.build_histograms_det_multi_block_indexed(
                 leaf_indices,
                 ordered_grads,
-                Some(true),
+                known_sorted,
                 block_totals,
                 b_row,
                 slot_start,
@@ -1324,6 +1513,21 @@ impl GbdtGradExt for GradHessF64 {
                 dst_c,
                 KernelBackend::Auto,
             )
+        } else if known_sorted != Some(true)
+            && matches!(
+                col,
+                FeatureColumn::SparseU8 { .. } | FeatureColumn::SparseU16 { .. }
+            )
+        {
+            build_sparse_column_unsorted_mfb_match(
+                col,
+                meta,
+                leaf_indices,
+                leaf_grads,
+                leaf_total,
+                dst_b,
+                dst_c,
+            )
         } else {
             build_column_histogram_indexed_f64(
                 col,
@@ -1345,6 +1549,7 @@ impl GbdtGradExt for GradHessF64 {
         meta: &arborsum_core::dataset::FeatureColumnMeta,
         range: NodeRange,
         is_contiguous: bool,
+        known_sorted: Option<bool>,
         leaf_indices: &[u32],
         grads_all: &[Self],
         ordered_grads: &[Self],
@@ -1374,7 +1579,7 @@ impl GbdtGradExt for GradHessF64 {
                 meta,
                 leaf_indices,
                 ordered_grads,
-                Some(true),
+                known_sorted,
                 block_totals,
                 b_row,
                 tmp_bins,
@@ -1434,6 +1639,7 @@ impl GbdtGradExt for GradHessF64 {
         bundle: &arborsum_core::dataset::FeatureBundle,
         range: NodeRange,
         is_contiguous: bool,
+        known_sorted: Option<bool>,
         leaf_indices: &[u32],
         grads_all: &[Self],
         ordered_grads: &[Self],
@@ -1465,7 +1671,7 @@ impl GbdtGradExt for GradHessF64 {
             bundle.build_histograms_det_multi_block_indexed_f64(
                 leaf_indices,
                 ordered_grads,
-                Some(true),
+                known_sorted,
                 block_totals,
                 b_row,
                 slot_start,
@@ -1571,6 +1777,14 @@ impl ObjectiveDispatch<'_> {
         match self {
             Self::Builtin(o) => o.num_outputs(),
             Self::Custom(o) => o.num_outputs(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn target_cols(self) -> usize {
+        match self {
+            Self::Builtin(o) => o.target_cols(),
+            Self::Custom(o) => o.target_cols(),
         }
     }
 
@@ -2232,6 +2446,10 @@ pub struct GbdtWorkspace {
     effective_reg: RegularizationConfig,
     needs_leaf_renewal: bool,
     n_rows: usize,
+    dataset_n_rows: usize,
+    train_rows: Option<Vec<u32>>,
+    train_rows_sorted: bool,
+    subset_ds_indices: Vec<u32>,
     n_features: usize,
     max_threads: usize,
     max_tree_leaves: usize,
@@ -2319,7 +2537,7 @@ impl GbdtWorkspace {
     ) -> Result<Self> {
         config.validate()?;
         let builtin = BuiltinObjective::from_spec(config.objective.clone())?;
-        Self::try_new_internal(config, builtin, None, dataset, mappers, pool)
+        Self::try_new_internal(config, builtin, None, None, dataset, mappers, pool)
     }
 
     /// Pre-allocates a zero-iteration-allocation [`GbdtWorkspace`] sized for an arbitrary custom
@@ -2337,6 +2555,30 @@ impl GbdtWorkspace {
             config,
             fallback_builtin,
             Some(objective),
+            None,
+            dataset,
+            mappers,
+            pool,
+        )
+    }
+
+    /// Crate-internal constructor supporting optional zero-copy `train_rows` row-subset training
+    /// on a shared [`QuantizedDataset`] without copying feature columns.
+    pub(crate) fn try_new_with_train_rows(
+        config: &BoostingConfig,
+        custom_objective: Option<&dyn Objective>,
+        train_rows: Option<&[u32]>,
+        dataset: &QuantizedDataset,
+        mappers: &BinMappers,
+        pool: &ThreadPool,
+    ) -> Result<Self> {
+        config.validate()?;
+        let fallback_builtin = BuiltinObjective::from_spec(config.objective.clone())?;
+        Self::try_new_internal(
+            config,
+            fallback_builtin,
+            custom_objective,
+            train_rows,
             dataset,
             mappers,
             pool,
@@ -2347,6 +2589,7 @@ impl GbdtWorkspace {
         config: &BoostingConfig,
         objective: BuiltinObjective,
         custom_objective: Option<&dyn Objective>,
+        train_rows: Option<&[u32]>,
         dataset: &QuantizedDataset,
         mappers: &BinMappers,
         pool: &ThreadPool,
@@ -2373,6 +2616,14 @@ impl GbdtWorkspace {
         } else {
             1
         };
+        if matches!(config.boosting, BoostingType::Dart(_))
+            && (is_oblivious || leaf_vector_dim >= 2)
+        {
+            return Err(ArborError::InvalidConfig {
+                field: "boosting",
+                reason: "BoostingType::Dart is only supported for scalar FlatTree ensembles (LeafWise/DepthWise with SeparateTrees)".to_string(),
+            });
+        }
         let trees_per_iteration = num_outputs / leaf_vector_dim;
 
         let needs_leaf_renewal = dispatch.needs_leaf_renewal();
@@ -2381,7 +2632,20 @@ impl GbdtWorkspace {
             dispatch.effective_max_delta_step(config.regularization.max_delta_step);
         effective_reg.validate()?;
 
-        let n_rows = dataset.n_rows();
+        let dataset_n_rows = dataset.n_rows();
+        let (n_rows, train_rows_owned, train_rows_sorted) = match train_rows {
+            Some(rows) => {
+                let sorted =
+                    validate_row_subset("FitOptions::train_rows", rows, dataset_n_rows, true)?;
+                (rows.len(), Some(rows.to_vec()), sorted)
+            }
+            None => (dataset_n_rows, None, true),
+        };
+        let subset_ds_indices = if train_rows_owned.is_some() {
+            vec![0u32; n_rows]
+        } else {
+            Vec::new()
+        };
         let n_features = dataset.n_features();
         let max_threads = pool.num_threads();
         let layout = dataset.build_leaf_hist_layout()?;
@@ -2554,20 +2818,26 @@ impl GbdtWorkspace {
             min_active_features,
         );
 
-        let materialize_row_major = match config.parallelism.mode {
-            ParallelMode::ForceColWise => false,
-            ParallelMode::ForceRowWise => n_exec_groups > 0,
-            ParallelMode::Auto => {
-                if config.determinism.deterministic {
-                    max_threads > 1 && auto_row_wise_family
-                } else {
-                    let max_nondet_groups = (2 * max_threads).max(ROW_WISE_MAX_AUTO_GROUPS);
-                    max_threads > 1
-                        && n_rows >= ROW_WISE_AUTO_MIN_ROWS
-                        && bytes_per_slot_raw <= ROW_WISE_MAX_HIST_BYTES
-                        && min_active_groups > 0
-                        && min_active_groups <= max_nondet_groups
-                        && min_active_features <= max_nondet_groups
+        let materialize_row_major = if train_rows_owned.is_some() {
+            // Zero-copy row-subset training avoids materializing an `N_full`-row RowMajor table;
+            // deterministic col-wise multi-block matches row-wise to `0` ULP.
+            false
+        } else {
+            match config.parallelism.mode {
+                ParallelMode::ForceColWise => false,
+                ParallelMode::ForceRowWise => n_exec_groups > 0,
+                ParallelMode::Auto => {
+                    if config.determinism.deterministic {
+                        max_threads > 1 && auto_row_wise_family
+                    } else {
+                        let max_nondet_groups = (2 * max_threads).max(ROW_WISE_MAX_AUTO_GROUPS);
+                        max_threads > 1
+                            && n_rows >= ROW_WISE_AUTO_MIN_ROWS
+                            && bytes_per_slot_raw <= ROW_WISE_MAX_HIST_BYTES
+                            && min_active_groups > 0
+                            && min_active_groups <= max_nondet_groups
+                            && min_active_features <= max_nondet_groups
+                    }
                 }
             }
         };
@@ -2580,8 +2850,9 @@ impl GbdtWorkspace {
         let needs_row_wise_buf = row_major_bin.is_some();
 
         let needs_col_block_scratch = config.determinism.deterministic
-            && matches!(config.parallelism.mode, ParallelMode::Auto)
-            && auto_row_wise_family;
+            && ((matches!(config.parallelism.mode, ParallelMode::Auto) && auto_row_wise_family)
+                || (train_rows_owned.is_some()
+                    && matches!(config.parallelism.mode, ParallelMode::ForceRowWise)));
         let max_group_slot_bins = if needs_col_block_scratch {
             exec_group_spans
                 .iter()
@@ -2858,6 +3129,10 @@ impl GbdtWorkspace {
             effective_reg,
             needs_leaf_renewal,
             n_rows,
+            dataset_n_rows,
+            train_rows: train_rows_owned,
+            train_rows_sorted,
+            subset_ds_indices,
             n_features,
             max_threads,
             max_tree_leaves,
@@ -3338,6 +3613,98 @@ impl GbdtWorkspace {
         }
     }
 
+    /// Initializes workspace scores and feature importances for incremental continuation
+    /// (`GbdtBooster::fit_continue`) by evaluating `prev_ensemble` onto `self.scores` in exact
+    /// ascending tree order (`0`-ULP identical to uninterrupted training).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn init_continue_state_impl(
+        &mut self,
+        objective: ObjectiveDispatch<'_>,
+        prev_ensemble: &TreeEnsemble,
+        prev_split_importance: &[u64],
+        prev_gain_importance: &[f64],
+        dataset: &QuantizedDataset,
+        mappers: &BinMappers,
+        targets: &TrainingTargets<'_>,
+        init_score: Option<&[f64]>,
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        const CTX: &str = "GbdtWorkspace::init_continue_state";
+        let num_outputs_obj = objective.num_outputs();
+        if num_outputs_obj != self.num_outputs {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: self.num_outputs,
+                actual: num_outputs_obj,
+            });
+        }
+        objective.validate_targets(targets, self.n_rows)?;
+        if matches!(objective, ObjectiveDispatch::Builtin(_))
+            && matches!(
+                self.objective,
+                BuiltinObjective::LambdaRank(_) | BuiltinObjective::XeNdcg(_)
+            )
+            && let Some(groups) = targets.groups
+        {
+            self.ensure_lambdarank_scratch(groups)?;
+        }
+
+        if prev_split_importance.len() != self.n_features {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: self.n_features,
+                actual: prev_split_importance.len(),
+            });
+        }
+        if prev_gain_importance.len() != self.n_features {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: self.n_features,
+                actual: prev_gain_importance.len(),
+            });
+        }
+        self.feature_split_counts
+            .copy_from_slice(prev_split_importance);
+        self.feature_gain_sums.copy_from_slice(prev_gain_importance);
+        self.prepared_grad_iter = None;
+        self.goss_active_this_iter = false;
+
+        let k = self.num_outputs;
+        let base_scores = prev_ensemble.base_scores();
+        if base_scores.len() != k {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: k,
+                actual: base_scores.len(),
+            });
+        }
+
+        if let Some(custom) = init_score {
+            check_slice_shape("init_score", custom.len(), self.n_rows, k)?;
+            validate_finite_slice_f64("init_score", custom)?;
+            self.scores.as_mut_slice().copy_from_slice(custom);
+        } else {
+            let scores = self.scores.as_mut_slice();
+            if k == 1 {
+                scores.fill(base_scores[0]);
+            } else {
+                for row_chunk in scores.chunks_exact_mut(k) {
+                    row_chunk.copy_from_slice(base_scores);
+                }
+            }
+        }
+
+        eval_ensemble_into_quantized_scores(
+            prev_ensemble,
+            mappers,
+            dataset,
+            self.train_rows.as_deref(),
+            self.scores.as_mut_slice(),
+            pool,
+        )?;
+        Ok(())
+    }
+
     fn init_scores_opt(
         &mut self,
         custom_objective: Option<&dyn Objective>,
@@ -3679,15 +4046,20 @@ impl GbdtWorkspace {
             let dart_cats = &self.dart_quant_cat_bitsets;
             let spans = &self.dart_tree_spans;
             let dropped = &self.dart_dropped_iters;
+            let train_rows_ref = self.train_rows.as_deref();
             let dst = self.dart_fit_scores.as_mut_slice();
 
             Self::apply_quant_rows_parallel(n_rows, k_out, dst, pool, |r, row_scores| {
+                let ds_row = match train_rows_ref {
+                    Some(tr) => tr[r] as usize,
+                    None => r,
+                };
                 for &s in dropped {
                     for (c, score_slot) in row_scores.iter_mut().enumerate() {
                         let span = spans[s * k_out + c];
                         let q_nodes = &dart_nodes[span.node_start..span.node_start + span.node_len];
                         let q_cats = &dart_cats[span.cat_start..span.cat_start + span.cat_len];
-                        *score_slot -= eval_quant_tree(q_nodes, q_cats, dataset, r)?;
+                        *score_slot -= eval_quant_tree(q_nodes, q_cats, dataset, ds_row)?;
                     }
                 }
                 Ok(())
@@ -3705,9 +4077,14 @@ impl GbdtWorkspace {
                 let dart_cats = &self.dart_quant_cat_bitsets;
                 let spans = &self.dart_tree_spans;
                 let is_dropped = &self.dart_is_dropped[..t];
+                let train_rows_ref = self.train_rows.as_deref();
                 let dst = self.dart_fit_scores.as_mut_slice();
 
                 Self::apply_quant_rows_parallel(n_rows, k_out, dst, pool, |r, row_scores| {
+                    let ds_row = match train_rows_ref {
+                        Some(tr) => tr[r] as usize,
+                        None => r,
+                    };
                     for (s, &flag) in is_dropped.iter().enumerate() {
                         if flag != 0 {
                             continue;
@@ -3717,7 +4094,7 @@ impl GbdtWorkspace {
                             let q_nodes =
                                 &dart_nodes[span.node_start..span.node_start + span.node_len];
                             let q_cats = &dart_cats[span.cat_start..span.cat_start + span.cat_len];
-                            *score_slot += eval_quant_tree(q_nodes, q_cats, dataset, r)?;
+                            *score_slot += eval_quant_tree(q_nodes, q_cats, dataset, ds_row)?;
                         }
                     }
                     Ok(())
@@ -3846,6 +4223,48 @@ impl GbdtWorkspace {
                     let q_nodes = &dart_nodes[span.node_start..span.node_start + span.node_len];
                     let q_cats = &dart_cats[span.cat_start..span.cat_start + span.cat_len];
                     let v_old = eval_quant_tree(q_nodes, q_cats, dataset, r)?;
+                    let v_new = canonicalize_zero(v_old * alpha);
+                    *score_slot += v_new - v_old;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Applies exact per-row leaf rescaling delta for all DART dropped iterations onto a
+    /// zero-copy row subset of a pre-quantized validation dataset (`EvalFeatures::QuantizedSubset`).
+    pub(crate) fn apply_dart_dropped_delta_to_quantized_subset_eval(
+        &self,
+        dataset: &QuantizedDataset,
+        rows: &[u32],
+        val_scores: &mut [f64],
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        if !self.dart_has_dropped {
+            return Ok(());
+        }
+        let n_val = rows.len();
+        let k_out = self.num_outputs;
+        check_slice_shape(
+            "GbdtWorkspace::apply_dart_dropped_delta_to_quantized_subset_eval",
+            val_scores.len(),
+            n_val,
+            k_out,
+        )?;
+        let alpha = self.dart_current_drop_scale;
+        let dart_nodes = &self.dart_quant_nodes;
+        let dart_cats = &self.dart_quant_cat_bitsets;
+        let spans = &self.dart_tree_spans;
+        let dropped = &self.dart_dropped_iters;
+
+        Self::apply_quant_rows_parallel(n_val, k_out, val_scores, pool, |r, row_scores| {
+            let ds_row = rows[r] as usize;
+            for &s in dropped {
+                for (c, score_slot) in row_scores.iter_mut().enumerate() {
+                    let span = spans[s * k_out + c];
+                    let q_nodes = &dart_nodes[span.node_start..span.node_start + span.node_len];
+                    let q_cats = &dart_cats[span.cat_start..span.cat_start + span.cat_len];
+                    let v_old = eval_quant_tree(q_nodes, q_cats, dataset, ds_row)?;
                     let v_new = canonicalize_zero(v_old * alpha);
                     *score_slot += v_new - v_old;
                 }
@@ -4250,6 +4669,35 @@ impl GbdtWorkspace {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_oblivious_tree_for_output_impl(
+        &mut self,
+        iter_idx: usize,
+        output_idx: usize,
+        objective: ObjectiveDispatch<'_>,
+        dataset: &QuantizedDataset,
+        mappers: &BinMappers,
+        targets: &TrainingTargets<'_>,
+        pool: &ThreadPool,
+        out: &mut CompiledObliviousTreeBuffer,
+    ) -> Result<()> {
+        match objective {
+            ObjectiveDispatch::Builtin(_) => self.build_oblivious_tree_for_output_opt(
+                iter_idx, output_idx, None, dataset, mappers, targets, pool, out,
+            ),
+            ObjectiveDispatch::Custom(c) => self.build_oblivious_tree_for_output_opt(
+                iter_idx,
+                output_idx,
+                Some(c),
+                dataset,
+                mappers,
+                targets,
+                pool,
+                out,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn build_tree_for_output_impl(
         &mut self,
         iter_idx: usize,
@@ -4334,10 +4782,10 @@ impl GbdtWorkspace {
         out: &mut CompiledTreeBuffer,
     ) -> Result<()> {
         const CTX: &str = "GbdtWorkspace::build_next_tree_into_buffer";
-        if dataset.n_rows() != self.n_rows {
+        if dataset.n_rows() != self.dataset_n_rows {
             return Err(ArborError::ShapeMismatch {
                 context: CTX,
-                expected: self.n_rows,
+                expected: self.dataset_n_rows,
                 actual: dataset.n_rows(),
             });
         }
@@ -4601,14 +5049,25 @@ impl GbdtWorkspace {
                 deterministic: true,
                 ..self.config.determinism
             };
-            let (left_range, right_range) = self.partitioner.split_feature(
-                &mut self.arena.indices,
-                parent_range,
-                dataset,
-                FeatureSplit::new(split.feature, decision),
-                &order_preserving_det,
-                pool,
-            )?;
+            let (left_range, right_range) = if let Some(tr) = self.train_rows.as_deref() {
+                split_feature_subset(
+                    &mut self.arena.indices,
+                    parent_range,
+                    dataset,
+                    tr,
+                    split.feature,
+                    decision,
+                )?
+            } else {
+                self.partitioner.split_feature(
+                    &mut self.arena.indices,
+                    parent_range,
+                    dataset,
+                    FeatureSplit::new(split.feature, decision),
+                    &order_preserving_det,
+                    pool,
+                )?
+            };
 
             debug_assert_eq!(left_range.len, split.left_count as usize);
             debug_assert_eq!(right_range.len, split.right_count as usize);
@@ -5596,6 +6055,7 @@ impl GbdtWorkspace {
     ) -> Result<HistBin> {
         let leaf_rows = range.len;
         let grad_off = self.active_output_idx * self.n_rows;
+        let has_subset = self.train_rows.is_some();
         match self.config.grad_hess_precision {
             GradHessPrecision::F32 => {
                 if !is_contiguous {
@@ -5606,6 +6066,10 @@ impl GbdtWorkspace {
                         &self.arena.indices.active()[range.as_range()],
                         pool,
                     )?;
+                } else if has_subset {
+                    let grads_all = &self.grads.as_slice()[grad_off..grad_off + self.n_rows];
+                    self.arena.ordered_grads.as_mut_slice()[..leaf_rows]
+                        .copy_from_slice(&grads_all[range.as_range()]);
                 }
             }
             GradHessPrecision::F64 => {
@@ -5617,6 +6081,23 @@ impl GbdtWorkspace {
                         &self.arena.indices.active()[range.as_range()],
                         pool,
                     )?;
+                } else if has_subset {
+                    let grads_all = &self.grads_f64.as_slice()[grad_off..grad_off + self.n_rows];
+                    self.arena.ordered_grads_f64.as_mut_slice()[..leaf_rows]
+                        .copy_from_slice(&grads_all[range.as_range()]);
+                }
+            }
+        }
+        if let Some(tr) = self.train_rows.as_deref() {
+            if is_contiguous {
+                self.subset_ds_indices[..leaf_rows].copy_from_slice(&tr[range.as_range()]);
+            } else {
+                let active = &self.arena.indices.active()[range.as_range()];
+                for (dst, &local) in self.subset_ds_indices[..leaf_rows]
+                    .iter_mut()
+                    .zip(active.iter())
+                {
+                    *dst = tr[local as usize];
                 }
             }
         }
@@ -6259,12 +6740,19 @@ impl GbdtWorkspace {
     ) -> Result<()> {
         let leaf_rows = range.len;
         let grad_off = self.active_output_idx * self.n_rows;
-        let leaf_indices = &self.arena.indices.active()[range.as_range()];
+        let has_subset = self.train_rows.is_some();
+        let eff_contiguous = is_contiguous && !has_subset;
+        let eff_sorted = range_sorted && (!has_subset || self.train_rows_sorted);
+        let leaf_indices = if has_subset {
+            &self.subset_ds_indices[..leaf_rows]
+        } else {
+            &self.arena.indices.active()[range.as_range()]
+        };
         let (dst_bins, dst_counts) = self.arena.histograms.get_slot_and_counts_mut(slot)?;
         match self.config.grad_hess_precision {
             GradHessPrecision::F32 => {
                 let grads_all = &self.grads.as_slice()[grad_off..grad_off + self.n_rows];
-                let leaf_grads = if is_contiguous {
+                let leaf_grads = if eff_contiguous {
                     &grads_all[range.as_range()]
                 } else {
                     &self.arena.ordered_grads.as_slice()[..leaf_rows]
@@ -6278,8 +6766,8 @@ impl GbdtWorkspace {
                     self.layout.features(),
                     self.n_rows,
                     range,
-                    is_contiguous,
-                    range_sorted,
+                    eff_contiguous,
+                    eff_sorted,
                     leaf_indices,
                     leaf_grads,
                     leaf_total,
@@ -6294,7 +6782,7 @@ impl GbdtWorkspace {
             }
             GradHessPrecision::F64 => {
                 let grads_all = &self.grads_f64.as_slice()[grad_off..grad_off + self.n_rows];
-                let leaf_grads = if is_contiguous {
+                let leaf_grads = if eff_contiguous {
                     &grads_all[range.as_range()]
                 } else {
                     &self.arena.ordered_grads_f64.as_slice()[..leaf_rows]
@@ -6308,8 +6796,8 @@ impl GbdtWorkspace {
                     self.layout.features(),
                     self.n_rows,
                     range,
-                    is_contiguous,
-                    range_sorted,
+                    eff_contiguous,
+                    eff_sorted,
                     leaf_indices,
                     leaf_grads,
                     leaf_total,
@@ -6502,7 +6990,14 @@ impl GbdtWorkspace {
     ) -> Result<()> {
         let leaf_rows = range.len;
         let grad_off = self.active_output_idx * self.n_rows;
-        let leaf_indices = &self.arena.indices.active()[range.as_range()];
+        let has_subset = self.train_rows.is_some();
+        let eff_contiguous = is_contiguous && !has_subset;
+        let eff_sorted = range_sorted && (!has_subset || self.train_rows_sorted);
+        let leaf_indices = if has_subset {
+            &self.subset_ds_indices[..leaf_rows]
+        } else {
+            &self.arena.indices.active()[range.as_range()]
+        };
         let ((dst0_bins, dst0_counts), (dst1_bins, dst1_counts)) = self
             .arena
             .histograms
@@ -6511,7 +7006,7 @@ impl GbdtWorkspace {
         match self.config.grad_hess_precision {
             GradHessPrecision::F32 => {
                 let grads_all = &self.grads.as_slice()[grad_off..grad_off + self.n_rows];
-                let leaf_grads = if is_contiguous {
+                let leaf_grads = if eff_contiguous {
                     &grads_all[range.as_range()]
                 } else {
                     &self.arena.ordered_grads.as_slice()[..leaf_rows]
@@ -6527,8 +7022,8 @@ impl GbdtWorkspace {
                     self.n_rows,
                     range,
                     mid,
-                    is_contiguous,
-                    range_sorted,
+                    eff_contiguous,
+                    eff_sorted,
                     leaf_indices,
                     leaf_grads,
                     total_0,
@@ -6545,7 +7040,7 @@ impl GbdtWorkspace {
             }
             GradHessPrecision::F64 => {
                 let grads_all = &self.grads_f64.as_slice()[grad_off..grad_off + self.n_rows];
-                let leaf_grads = if is_contiguous {
+                let leaf_grads = if eff_contiguous {
                     &grads_all[range.as_range()]
                 } else {
                     &self.arena.ordered_grads_f64.as_slice()[..leaf_rows]
@@ -6561,8 +7056,8 @@ impl GbdtWorkspace {
                     self.n_rows,
                     range,
                     mid,
-                    is_contiguous,
-                    range_sorted,
+                    eff_contiguous,
+                    eff_sorted,
                     leaf_indices,
                     leaf_grads,
                     total_0,
@@ -6845,7 +7340,14 @@ impl GbdtWorkspace {
         let leaf_rows = range.len;
         let grad_off = self.active_output_idx * self.n_rows;
         let block_totals = &self.block_totals[..num_blocks];
-        let leaf_indices = &self.arena.indices.active()[range.as_range()];
+        let has_subset = self.train_rows.is_some();
+        let eff_contiguous = is_contiguous && !has_subset;
+        let known_sorted = Some(!has_subset || self.train_rows_sorted);
+        let leaf_indices = if has_subset {
+            &self.subset_ds_indices[..leaf_rows]
+        } else {
+            &self.arena.indices.active()[range.as_range()]
+        };
         let (dst_bins, dst_counts) = self.arena.histograms.get_slot_and_counts_mut(slot)?;
 
         match self.config.grad_hess_precision {
@@ -6862,7 +7364,8 @@ impl GbdtWorkspace {
                     self.n_rows,
                     &mut self.arena.thread_scratch,
                     range,
-                    is_contiguous,
+                    eff_contiguous,
+                    known_sorted,
                     leaf_indices,
                     grads_all,
                     ordered_grads,
@@ -6887,7 +7390,8 @@ impl GbdtWorkspace {
                     self.n_rows,
                     &mut self.arena.thread_scratch,
                     range,
-                    is_contiguous,
+                    eff_contiguous,
+                    known_sorted,
                     leaf_indices,
                     grads_all,
                     ordered_grads,
@@ -6914,6 +7418,7 @@ impl GbdtWorkspace {
         thread_scratch: &mut arborsum_core::arena::PerThreadScratch<ThreadBuildScratch>,
         range: NodeRange,
         is_contiguous: bool,
+        known_sorted: Option<bool>,
         leaf_indices: &[u32],
         grads_all: &[G],
         ordered_grads: &[G],
@@ -6970,6 +7475,7 @@ impl GbdtWorkspace {
                     0,
                     range,
                     is_contiguous,
+                    known_sorted,
                     leaf_indices,
                     grads_all,
                     ordered_grads,
@@ -7046,6 +7552,7 @@ impl GbdtWorkspace {
                         base_off,
                         range,
                         is_contiguous,
+                        known_sorted,
                         leaf_indices,
                         grads_all,
                         ordered_grads,
@@ -8951,6 +9458,7 @@ impl GbdtWorkspace {
                     &self.quant_nodes,
                     &self.quant_cat_bitsets,
                     self.arena.indices.active(),
+                    self.train_rows.as_deref(),
                     self.scores.as_mut_slice(),
                     self.n_rows,
                     k,
@@ -8967,6 +9475,7 @@ impl GbdtWorkspace {
                     &self.quant_nodes,
                     &self.quant_cat_bitsets,
                     self.arena.indices.active(),
+                    self.train_rows.as_deref(),
                     self.rf_tree_sum.as_mut_slice(),
                     self.n_rows,
                     k,
@@ -9016,6 +9525,7 @@ impl GbdtWorkspace {
                         &self.quant_nodes,
                         &self.quant_cat_bitsets,
                         self.arena.indices.active(),
+                        self.train_rows.as_deref(),
                         self.scores.as_mut_slice(),
                         self.n_rows,
                         k,
@@ -9070,22 +9580,27 @@ impl GbdtWorkspace {
         let dart_cats = &self.dart_quant_cat_bitsets;
         let spans = &self.dart_tree_spans;
         let dropped = &self.dart_dropped_iters;
+        let train_rows_ref = self.train_rows.as_deref();
         let dst = self.scores.as_mut_slice();
 
         Self::apply_quant_rows_parallel(self.n_rows, k_out, dst, pool, |r, row_scores| {
+            let ds_row = match train_rows_ref {
+                Some(tr) => tr[r] as usize,
+                None => r,
+            };
             for &s in dropped {
                 for (c, score_slot) in row_scores.iter_mut().enumerate() {
                     let span = spans[s * k_out + c];
                     let q_nodes = &dart_nodes[span.node_start..span.node_start + span.node_len];
                     let q_cats = &dart_cats[span.cat_start..span.cat_start + span.cat_len];
-                    *score_slot += eval_quant_tree(q_nodes, q_cats, dataset, r)?;
+                    *score_slot += eval_quant_tree(q_nodes, q_cats, dataset, ds_row)?;
                 }
             }
             for (c, score_slot) in row_scores.iter_mut().enumerate() {
                 let span = spans[iter_idx * k_out + c];
                 let q_nodes = &dart_nodes[span.node_start..span.node_start + span.node_len];
                 let q_cats = &dart_cats[span.cat_start..span.cat_start + span.cat_len];
-                *score_slot += eval_quant_tree(q_nodes, q_cats, dataset, r)?;
+                *score_slot += eval_quant_tree(q_nodes, q_cats, dataset, ds_row)?;
             }
             Ok(())
         })?;
@@ -9100,6 +9615,7 @@ impl GbdtWorkspace {
         quant_nodes: &[QuantTreeNode],
         quant_cat_bitsets: &[u64],
         active: &[u32],
+        train_rows: Option<&[u32]>,
         scores: &mut [f64],
         n_rows: usize,
         k: usize,
@@ -9325,7 +9841,11 @@ impl GbdtWorkspace {
         if oob_indices.len() < PARALLEL_OOB_MIN_ROWS || pool.num_threads() <= 1 {
             for &rid in oob_indices {
                 let r = rid as usize;
-                let delta = eval_quant_tree(quant_nodes, quant_cat_bitsets, dataset, r)?;
+                let ds_row = match train_rows {
+                    Some(tr) => tr[r] as usize,
+                    None => r,
+                };
+                let delta = eval_quant_tree(quant_nodes, quant_cat_bitsets, dataset, ds_row)?;
                 scores[r * k + output_idx] += delta;
             }
             return Ok(());
@@ -9341,7 +9861,11 @@ impl GbdtWorkspace {
         if num_chunks <= 1 {
             for &rid in oob_indices {
                 let r = rid as usize;
-                let delta = eval_quant_tree(quant_nodes, quant_cat_bitsets, dataset, r)?;
+                let ds_row = match train_rows {
+                    Some(tr) => tr[r] as usize,
+                    None => r,
+                };
+                let delta = eval_quant_tree(quant_nodes, quant_cat_bitsets, dataset, ds_row)?;
                 scores[r * k + output_idx] += delta;
             }
             return Ok(());
@@ -9393,7 +9917,11 @@ impl GbdtWorkspace {
                 };
                 for &rid in &oob_indices[oob_range] {
                     let r = rid as usize;
-                    match eval_quant_tree(quant_nodes, quant_cat_bitsets, dataset, r) {
+                    let ds_row = match train_rows {
+                        Some(tr) => tr[r] as usize,
+                        None => r,
+                    };
+                    match eval_quant_tree(quant_nodes, quant_cat_bitsets, dataset, ds_row) {
                         Ok(delta) => {
                             scores_chunk[(r - base_row) * k + output_idx] += delta;
                         }
@@ -9549,6 +10077,108 @@ impl GbdtWorkspace {
     }
 
     /// Incrementally adds the most recently built tree's predictions for output channel
+    /// `output_idx` into row-major `val_scores` (`len == rows.len() * self.num_outputs()`)
+    /// over a zero-copy row subset `rows` of a shared pre-quantized [`QuantizedDataset`] with
+    /// **zero heap allocations** and **zero feature copying**.
+    pub(crate) fn update_quantized_subset_scores_for_last_tree(
+        &self,
+        dataset: &QuantizedDataset,
+        rows: &[u32],
+        output_idx: usize,
+        val_scores: &mut [f64],
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        const CTX: &str = "GbdtWorkspace::update_quantized_subset_scores_for_last_tree";
+        if dataset.n_features() != self.n_features {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: self.n_features,
+                actual: dataset.n_features(),
+            });
+        }
+        let n_val = rows.len();
+        let k = self.num_outputs;
+        check_slice_shape(CTX, val_scores.len(), n_val, k)?;
+
+        if self.is_oblivious {
+            let ob = self
+                .oblivious_ws
+                .as_ref()
+                .ok_or_else(|| ArborError::InvalidData {
+                    context: CTX,
+                    reason: "oblivious workspace not initialized".to_string(),
+                })?;
+            let leaf_dim = self.leaf_vector_dim;
+            let q_splits = ob.quant_splits.as_slice();
+            let q_cats = ob.quant_cat_bitsets.as_slice();
+            let q_leaves = ob.quant_leaf_values.as_slice();
+            if leaf_dim == 1 {
+                if output_idx >= k {
+                    return Err(ArborError::InvalidData {
+                        context: CTX,
+                        reason: format!(
+                            "output_idx {output_idx} out of bounds for num_outputs={k}"
+                        ),
+                    });
+                }
+                for (local_r, &ds_r) in rows.iter().enumerate() {
+                    let lid =
+                        route_quantized_row_oblivious(dataset, ds_r as usize, q_splits, q_cats);
+                    val_scores[local_r * k + output_idx] += q_leaves[lid];
+                }
+            } else {
+                for (local_r, &ds_r) in rows.iter().enumerate() {
+                    let lid =
+                        route_quantized_row_oblivious(dataset, ds_r as usize, q_splits, q_cats);
+                    let lv = &q_leaves[lid * leaf_dim..(lid + 1) * leaf_dim];
+                    let base = local_r * leaf_dim;
+                    for c in 0..leaf_dim {
+                        val_scores[base + c] += lv[c];
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        if self.quant_nodes.is_empty() {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: "no tree has been compiled into workspace yet".to_string(),
+            });
+        }
+        if output_idx >= k {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!("output_idx {output_idx} out of bounds for num_outputs={k}"),
+            });
+        }
+
+        if let Some(vf) = self.vector_flat.as_ref() {
+            let q_nodes = self.quant_nodes.as_slice();
+            let q_cats = self.quant_cat_bitsets.as_slice();
+            let q_leaves = vf.quant_leaf_values.as_slice();
+            for (local_r, &ds_r) in rows.iter().enumerate() {
+                let lid = eval_quant_tree_leaf_id(q_nodes, q_cats, dataset, ds_r as usize)?;
+                let lv = &q_leaves[lid * k..(lid + 1) * k];
+                let base = local_r * k;
+                for c in 0..k {
+                    val_scores[base + c] += lv[c];
+                }
+            }
+            return Ok(());
+        }
+
+        let quant_nodes = &self.quant_nodes;
+        let quant_cat_bitsets = &self.quant_cat_bitsets;
+        Self::apply_quant_rows_parallel(n_val, k, val_scores, pool, |local_r, row_scores| {
+            let ds_row = rows[local_r] as usize;
+            let delta = eval_quant_tree(quant_nodes, quant_cat_bitsets, dataset, ds_row)?;
+            row_scores[output_idx] += delta;
+            Ok(())
+        })
+    }
+
+    /// Incrementally adds the most recently built tree's predictions for output channel
     /// `output_idx` into row-major `val_scores` (`len == n_val_rows * self.num_outputs()`)
     /// over a pre-quantized row-major validation bin matrix `eval_bins`
     /// (`len == n_val_rows * self.n_features`, using [`EVAL_UNSEEN_MISSING_BIN`] for unseen
@@ -9680,10 +10310,10 @@ impl GbdtWorkspace {
         mappers: &BinMappers,
         pool: &ThreadPool,
     ) -> Result<()> {
-        if dataset.n_rows() != self.n_rows {
+        if dataset.n_rows() != self.dataset_n_rows {
             return Err(ArborError::ShapeMismatch {
                 context: ctx,
-                expected: self.n_rows,
+                expected: self.dataset_n_rows,
                 actual: dataset.n_rows(),
             });
         }
@@ -9857,6 +10487,9 @@ impl GbdtWorkspace {
             shrinkage,
             bag_rows,
             is_root_contiguous,
+            self.train_rows.as_deref(),
+            self.train_rows_sorted,
+            &mut self.subset_ds_indices,
             &self.tree_features,
             &self.active_exec_groups,
             &self.execution_groups,
@@ -9889,6 +10522,7 @@ impl GbdtWorkspace {
         let ob_ref = self.oblivious_ws.as_ref().unwrap();
         let leaf_ranges = ob_ref.final_leaf_ranges(depth);
         let active = self.arena.indices.active();
+        let train_rows_ref = self.train_rows.as_deref();
         let q_splits = ob_ref.quant_splits.as_slice();
         let q_cats = ob_ref.quant_cat_bitsets.as_slice();
         let q_leaves = ob_ref.quant_leaf_values.as_slice();
@@ -9908,7 +10542,11 @@ impl GbdtWorkspace {
                 }
                 for &row_u32 in &active[bag_rows..n_rows] {
                     let r = row_u32 as usize;
-                    let leaf_id = route_quantized_row_oblivious(dataset, r, q_splits, q_cats);
+                    let ds_row = match train_rows_ref {
+                        Some(tr) => tr[r] as usize,
+                        None => r,
+                    };
+                    let leaf_id = route_quantized_row_oblivious(dataset, ds_row, q_splits, q_cats);
                     target_scores[r] += q_leaves[leaf_id];
                 }
             } else {
@@ -9920,7 +10558,11 @@ impl GbdtWorkspace {
                 }
                 for &row_u32 in &active[bag_rows..n_rows] {
                     let r = row_u32 as usize;
-                    let leaf_id = route_quantized_row_oblivious(dataset, r, q_splits, q_cats);
+                    let ds_row = match train_rows_ref {
+                        Some(tr) => tr[r] as usize,
+                        None => r,
+                    };
+                    let leaf_id = route_quantized_row_oblivious(dataset, ds_row, q_splits, q_cats);
                     target_scores[r * num_outputs + output_idx] += q_leaves[leaf_id];
                 }
             }
@@ -9937,7 +10579,11 @@ impl GbdtWorkspace {
             }
             for &row_u32 in &active[bag_rows..n_rows] {
                 let r = row_u32 as usize;
-                let leaf_id = route_quantized_row_oblivious(dataset, r, q_splits, q_cats);
+                let ds_row = match train_rows_ref {
+                    Some(tr) => tr[r] as usize,
+                    None => r,
+                };
+                let leaf_id = route_quantized_row_oblivious(dataset, ds_row, q_splits, q_cats);
                 let lv = &q_leaves[leaf_id * leaf_dim..(leaf_id + 1) * leaf_dim];
                 let base = r * leaf_dim;
                 for k in 0..leaf_dim {
@@ -10306,14 +10952,25 @@ impl GbdtWorkspace {
                 }
             };
 
-            let (left_range, right_range) = self.partitioner.split_feature(
-                &mut self.arena.indices,
-                parent_node.range,
-                dataset,
-                FeatureSplit::new(feat, decision),
-                &order_preserving_det,
-                pool,
-            )?;
+            let (left_range, right_range) = if let Some(tr) = self.train_rows.as_deref() {
+                split_feature_subset(
+                    &mut self.arena.indices,
+                    parent_node.range,
+                    dataset,
+                    tr,
+                    feat,
+                    decision,
+                )?
+            } else {
+                self.partitioner.split_feature(
+                    &mut self.arena.indices,
+                    parent_node.range,
+                    dataset,
+                    FeatureSplit::new(feat, decision),
+                    &order_preserving_det,
+                    pool,
+                )?
+            };
 
             let left_id = self.build_nodes.len();
             let right_id = left_id + 1;
@@ -10615,7 +11272,27 @@ impl GbdtWorkspace {
         let k_outputs = vf.k_outputs;
         let range = self.build_nodes[node_id].range;
         let active = self.arena.indices.active();
-        let idxs = &active[range.as_range()];
+        let local_idxs = &active[range.as_range()];
+        let has_subset = self.train_rows.is_some();
+        let ds_contiguous = contiguous_root && !has_subset;
+        let ds_sorted = !has_subset || self.train_rows_sorted;
+        if let Some(tr) = self.train_rows.as_deref() {
+            if contiguous_root {
+                self.subset_ds_indices[..range.len].copy_from_slice(&tr[range.as_range()]);
+            } else {
+                for (dst, &local) in self.subset_ds_indices[..range.len]
+                    .iter_mut()
+                    .zip(local_idxs.iter())
+                {
+                    *dst = tr[local as usize];
+                }
+            }
+        }
+        let idxs = if has_subset {
+            &self.subset_ds_indices[..range.len]
+        } else {
+            local_idxs
+        };
         let precision = self.config.grad_hess_precision;
         let slot_bin_stride = vf.slot_bin_stride;
         let slot_cnt_stride = vf.total_padded_bins;
@@ -10624,14 +11301,14 @@ impl GbdtWorkspace {
             match precision {
                 GradHessPrecision::F32 => gather_vector_ordered_grads(
                     vf.row_gh_f32.as_slice(),
-                    idxs,
+                    local_idxs,
                     k_outputs,
                     &mut vf.ordered_gh_f32.as_mut_slice()[..range.len * k_outputs],
                     pool,
                 ),
                 GradHessPrecision::F64 => gather_vector_ordered_grads(
                     vf.row_gh_f64.as_slice(),
-                    idxs,
+                    local_idxs,
                     k_outputs,
                     &mut vf.ordered_gh_f64.as_mut_slice()[..range.len * k_outputs],
                     pool,
@@ -10666,7 +11343,8 @@ impl GbdtWorkspace {
                         &self.layout,
                         &self.bundle_workspaces,
                         idxs,
-                        contiguous_root.then_some(0),
+                        ds_contiguous.then_some(0),
+                        ds_sorted,
                         gh,
                         k_outputs,
                         n_sums,
@@ -10687,7 +11365,8 @@ impl GbdtWorkspace {
                         &self.layout,
                         &self.bundle_workspaces,
                         idxs,
-                        contiguous_root.then_some(0),
+                        ds_contiguous.then_some(0),
+                        ds_sorted,
                         gh,
                         k_outputs,
                         n_sums,
@@ -10801,7 +11480,17 @@ impl GbdtWorkspace {
             };
 
             if status == SubtractionStatus::NeedsRecompute {
+                let has_subset = self.train_rows.is_some();
+                let ds_sorted = !has_subset || self.train_rows_sorted;
                 if !gathered {
+                    if let Some(tr) = self.train_rows.as_deref() {
+                        for (dst, &local) in self.subset_ds_indices[..range.len]
+                            .iter_mut()
+                            .zip(idxs.iter())
+                        {
+                            *dst = tr[local as usize];
+                        }
+                    }
                     match precision {
                         GradHessPrecision::F32 => gather_vector_ordered_grads(
                             vf.row_gh_f32.as_slice(),
@@ -10820,6 +11509,11 @@ impl GbdtWorkspace {
                     }
                     gathered = true;
                 }
+                let ds_idxs = if has_subset {
+                    &self.subset_ds_indices[..range.len]
+                } else {
+                    idxs
+                };
                 let dst_b = &mut vf.hist_bins.as_mut_slice()[parent_large_slot * bin_stride
                     + off * k_outputs
                     ..parent_large_slot * bin_stride + (off + nb) * k_outputs];
@@ -10830,8 +11524,9 @@ impl GbdtWorkspace {
                     GradHessPrecision::F32 => build_vector_single_feature_direct(
                         &columns[f],
                         &col_metas[f],
-                        idxs,
+                        ds_idxs,
                         None,
+                        ds_sorted,
                         &vf.ordered_gh_f32.as_slice()[..range.len * k_outputs],
                         k_outputs,
                         n_sums,
@@ -10841,8 +11536,9 @@ impl GbdtWorkspace {
                     GradHessPrecision::F64 => build_vector_single_feature_direct(
                         &columns[f],
                         &col_metas[f],
-                        idxs,
+                        ds_idxs,
                         None,
+                        ds_sorted,
                         &vf.ordered_gh_f64.as_slice()[..range.len * k_outputs],
                         k_outputs,
                         n_sums,
@@ -11273,9 +11969,14 @@ impl GbdtWorkspace {
         let q_nodes = self.quant_nodes.as_slice();
         let q_cats = self.quant_cat_bitsets.as_slice();
         let q_leaves = vf.quant_leaf_values.as_slice();
+        let train_rows_ref = self.train_rows.as_deref();
         for &row_u32 in &active[bag_rows..self.n_rows] {
             let r = row_u32 as usize;
-            let leaf_id = eval_quant_tree_leaf_id(q_nodes, q_cats, dataset, r)?;
+            let ds_row = match train_rows_ref {
+                Some(tr) => tr[r] as usize,
+                None => r,
+            };
+            let leaf_id = eval_quant_tree_leaf_id(q_nodes, q_cats, dataset, ds_row)?;
             let lv = &q_leaves[leaf_id * k_outputs..(leaf_id + 1) * k_outputs];
             let s_off = r * k_outputs;
             for k in 0..k_outputs {
@@ -11426,6 +12127,798 @@ fn eval_quant_tree_row_bins(
     }
 }
 
+/// Validates a row-subset index slice against `dataset_n_rows`, returning `Ok(is_strictly_ascending)`.
+///
+/// Fails closed with [`ArborError::InvalidData`] on empty slices, length `> u32::MAX`, any
+/// out-of-bounds index `>= dataset_n_rows`, and (when `require_unique == true`) any duplicate
+/// row index.
+pub(crate) fn validate_row_subset(
+    context: &'static str,
+    rows: &[u32],
+    dataset_n_rows: usize,
+    require_unique: bool,
+) -> Result<bool> {
+    if rows.is_empty() {
+        return Err(ArborError::InvalidData {
+            context,
+            reason: "row subset must be non-empty".to_string(),
+        });
+    }
+    if u32::try_from(rows.len()).is_err() {
+        return Err(ArborError::InvalidData {
+            context,
+            reason: format!("row subset length ({}) exceeds u32::MAX", rows.len()),
+        });
+    }
+    let mut strictly_ascending = true;
+    let mut prev: Option<u32> = None;
+    for (pos, &r) in rows.iter().enumerate() {
+        if (r as usize) >= dataset_n_rows {
+            return Err(ArborError::InvalidData {
+                context,
+                reason: format!(
+                    "row index at position {pos} ({r}) out of bounds for n_rows={dataset_n_rows}"
+                ),
+            });
+        }
+        if let Some(p) = prev
+            && r <= p
+        {
+            strictly_ascending = false;
+        }
+        prev = Some(r);
+    }
+    if require_unique && !strictly_ascending {
+        let mut seen = vec![0u64; dataset_n_rows.div_ceil(64)];
+        for (pos, &r) in rows.iter().enumerate() {
+            let idx = r as usize;
+            let word = idx >> 6;
+            let mask = 1u64 << (idx & 63);
+            if (seen[word] & mask) != 0 {
+                return Err(ArborError::InvalidData {
+                    context,
+                    reason: format!("duplicate row index {r} at position {pos}"),
+                });
+            }
+            seen[word] |= mask;
+        }
+    }
+    Ok(strictly_ascending)
+}
+
+/// Zero-allocation order-preserving feature partition for zero-copy row-subset training
+/// (`indices.active()[range]` holds local row IDs `0..train_rows.len()` mapped to dataset row
+/// `train_rows[local]`).
+pub(crate) fn split_feature_subset(
+    indices: &mut DoubleIndexBuf,
+    range: NodeRange,
+    dataset: &QuantizedDataset,
+    train_rows: &[u32],
+    feature: usize,
+    decision: SplitDecision<'_>,
+) -> Result<(NodeRange, NodeRange)> {
+    let col = dataset.partition_column(feature)?;
+    let num_bins = col.num_bins();
+    decision.validate(num_bins)?;
+
+    let mut u8_lut = [0u8; 256];
+    let use_u8_lut = num_bins <= 256;
+    if use_u8_lut {
+        for (b, slot) in u8_lut.iter_mut().enumerate().take(usize::from(num_bins)) {
+            *slot = u8::from(decision.eval_bin(b as u16));
+        }
+    }
+
+    let (active_all, scratch_all) = indices.both_mut();
+    let act = &mut active_all[range.as_range()];
+    let scr = &mut scratch_all[range.as_range()];
+    let n = act.len();
+    let mut l_pos = 0usize;
+    let mut r_pos = n;
+    let raw_col = &dataset.columns()[feature];
+
+    match raw_col {
+        FeatureColumn::DenseU8 { bins } if use_u8_lut => {
+            for &local_u32 in act.iter() {
+                let ds_row = train_rows[local_u32 as usize] as usize;
+                if u8_lut[usize::from(bins[ds_row])] != 0 {
+                    scr[l_pos] = local_u32;
+                    l_pos += 1;
+                } else {
+                    r_pos -= 1;
+                    scr[r_pos] = local_u32;
+                }
+            }
+        }
+        FeatureColumn::DenseU4 { packed_bins, .. } if use_u8_lut => {
+            for &local_u32 in act.iter() {
+                let ds_row = train_rows[local_u32 as usize] as usize;
+                let byte = packed_bins[ds_row >> 1];
+                let b = usize::from(if (ds_row & 1) == 0 {
+                    byte & 0x0f
+                } else {
+                    byte >> 4
+                });
+                if u8_lut[b] != 0 {
+                    scr[l_pos] = local_u32;
+                    l_pos += 1;
+                } else {
+                    r_pos -= 1;
+                    scr[r_pos] = local_u32;
+                }
+            }
+        }
+        _ => {
+            for &local_u32 in act.iter() {
+                let ds_row = train_rows[local_u32 as usize] as usize;
+                let b = dataset.bin_at(ds_row, feature)?;
+                let goes_left = if use_u8_lut {
+                    u8_lut[usize::from(b)] != 0
+                } else {
+                    decision.eval_bin(b)
+                };
+                if goes_left {
+                    scr[l_pos] = local_u32;
+                    l_pos += 1;
+                } else {
+                    r_pos -= 1;
+                    scr[r_pos] = local_u32;
+                }
+            }
+        }
+    }
+
+    scr[l_pos..n].reverse();
+    act.copy_from_slice(scr);
+    Ok((
+        NodeRange::new(range.start, l_pos),
+        NodeRange::new(range.start + l_pos, n - l_pos),
+    ))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CompiledQuantNode {
+    feature: u32,
+    threshold_bin: u16,
+    always_right_finite: bool,
+    missing_bin: Option<u16>,
+    default_left: bool,
+    is_leaf: bool,
+    is_categorical: bool,
+    cat_bitset_offset: u32,
+    cat_bitset_words: u16,
+    left_child: u32,
+    right_child: u32,
+    leaf_id: u32,
+    leaf_value: f64,
+}
+
+#[inline]
+fn eval_compiled_quant_node_bin(
+    node: CompiledQuantNode,
+    quant_cat_bitsets: &[u64],
+    bin: u16,
+) -> bool {
+    if bin == EVAL_UNSEEN_MISSING_BIN {
+        return node.default_left;
+    }
+    if node.missing_bin == Some(bin) {
+        return node.default_left;
+    }
+    if node.is_categorical {
+        let start = node.cat_bitset_offset as usize;
+        let words = usize::from(node.cat_bitset_words);
+        let w = usize::from(bin) >> 6;
+        if w < words {
+            ((quant_cat_bitsets[start + w] >> (bin & 63)) & 1) != 0
+        } else {
+            false
+        }
+    } else if node.always_right_finite {
+        false
+    } else {
+        bin <= node.threshold_bin
+    }
+}
+
+fn compile_flat_tree_for_quantized_eval(
+    tree: &FlatTree,
+    mappers: &BinMappers,
+    out_nodes: &mut Vec<CompiledQuantNode>,
+    out_cats: &mut Vec<u64>,
+) -> Result<()> {
+    const CTX: &str = "eval_ensemble_into_quantized_scores";
+    out_nodes.clear();
+    out_cats.clear();
+    let mapper_slice = mappers.as_slice();
+    let raw_cat_bitsets = tree.cat_bitsets();
+
+    for node in tree.nodes() {
+        if node.is_leaf() {
+            out_nodes.push(CompiledQuantNode {
+                feature: 0,
+                threshold_bin: 0,
+                always_right_finite: false,
+                missing_bin: None,
+                default_left: false,
+                is_leaf: true,
+                is_categorical: false,
+                cat_bitset_offset: 0,
+                cat_bitset_words: 0,
+                left_child: LEAF_NODE_INDEX,
+                right_child: LEAF_NODE_INDEX,
+                leaf_id: node.leaf_id(),
+                leaf_value: node.leaf_value(),
+            });
+            continue;
+        }
+        let feat = node.feature as usize;
+        let mapper = mapper_slice
+            .get(feat)
+            .ok_or_else(|| ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "tree feature {feat} out of bounds for mappers len={}",
+                    mapper_slice.len()
+                ),
+            })?;
+        let missing_bin = mapper.missing_bin();
+        let default_left = node.default_left();
+
+        if node.is_categorical() {
+            let BinMapperKind::Categorical(cat) = mapper.kind() else {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!("categorical split on numerical feature {feat}"),
+                });
+            };
+            let raw_start = node.cat_bitset_offset as usize;
+            let raw_words = usize::from(node.cat_bitset_words);
+            let raw_bs = &raw_cat_bitsets[raw_start..raw_start + raw_words];
+            let q_words = usize::from(mapper.num_bins()).div_ceil(64);
+            let q_off = out_cats.len() as u32;
+            out_cats.resize(out_cats.len() + q_words, 0u64);
+            let q_bs = &mut out_cats[q_off as usize..q_off as usize + q_words];
+            for (b, &cat_id) in cat.bin_to_category().iter().enumerate() {
+                let w = (cat_id >> 6) as usize;
+                let goes_left = if w < raw_bs.len() {
+                    ((raw_bs[w] >> (cat_id & 63)) & 1) != 0
+                } else {
+                    default_left
+                };
+                if goes_left {
+                    q_bs[b >> 6] |= 1u64 << (b & 63);
+                }
+            }
+            if let Some(mb) = missing_bin
+                && default_left
+            {
+                let mb_u = usize::from(mb);
+                q_bs[mb_u >> 6] |= 1u64 << (mb_u & 63);
+            }
+            out_nodes.push(CompiledQuantNode {
+                feature: node.feature,
+                threshold_bin: 0,
+                always_right_finite: false,
+                missing_bin,
+                default_left,
+                is_leaf: false,
+                is_categorical: true,
+                cat_bitset_offset: q_off,
+                cat_bitset_words: q_words as u16,
+                left_child: node.left_child,
+                right_child: node.right_child(),
+                leaf_id: 0,
+                leaf_value: 0.0,
+            });
+        } else {
+            let BinMapperKind::Numerical(num) = mapper.kind() else {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!("numerical split on categorical feature {feat}"),
+                });
+            };
+            let ubs = num.upper_bounds();
+            let thresh = node.threshold_or_value;
+            let left_cnt = if node.is_strict_lt() {
+                ubs.partition_point(|&ub| ub < thresh)
+            } else {
+                ubs.partition_point(|&ub| ub <= thresh)
+            };
+            let (always_right_finite, threshold_bin) = if left_cnt == 0 {
+                (true, 0)
+            } else {
+                (false, (left_cnt - 1) as u16)
+            };
+            out_nodes.push(CompiledQuantNode {
+                feature: node.feature,
+                threshold_bin,
+                always_right_finite,
+                missing_bin,
+                default_left,
+                is_leaf: false,
+                is_categorical: false,
+                cat_bitset_offset: 0,
+                cat_bitset_words: 0,
+                left_child: node.left_child,
+                right_child: node.right_child(),
+                leaf_id: 0,
+                leaf_value: 0.0,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn compile_oblivious_tree_for_quantized_eval(
+    tree: &ObliviousTree,
+    mappers: &BinMappers,
+    out_splits: &mut Vec<QuantObliviousSplit>,
+    out_always_right: &mut Vec<bool>,
+    out_cats: &mut Vec<u64>,
+) -> Result<()> {
+    const CTX: &str = "eval_ensemble_into_quantized_scores";
+    out_splits.clear();
+    out_always_right.clear();
+    out_cats.clear();
+    let mapper_slice = mappers.as_slice();
+    let raw_cat_bitsets = tree.cat_bitsets();
+
+    for split in tree.splits() {
+        let feat = split.feature as usize;
+        let mapper = mapper_slice
+            .get(feat)
+            .ok_or_else(|| ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "oblivious split feature {feat} out of bounds for mappers len={}",
+                    mapper_slice.len()
+                ),
+            })?;
+        let missing_bin = mapper.missing_bin().unwrap_or(u16::MAX);
+        let default_left = split.default_left();
+
+        if split.is_categorical() {
+            let BinMapperKind::Categorical(cat) = mapper.kind() else {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!("categorical split on numerical feature {feat}"),
+                });
+            };
+            let raw_start = split.cat_bitset_offset as usize;
+            let raw_words = usize::from(split.cat_bitset_words);
+            let raw_bs = &raw_cat_bitsets[raw_start..raw_start + raw_words];
+            let q_words = usize::from(mapper.num_bins()).div_ceil(64);
+            let q_off = out_cats.len() as u32;
+            out_cats.resize(out_cats.len() + q_words, 0u64);
+            let q_bs = &mut out_cats[q_off as usize..q_off as usize + q_words];
+            for (b, &cat_id) in cat.bin_to_category().iter().enumerate() {
+                let w = (cat_id >> 6) as usize;
+                let goes_left = if w < raw_bs.len() {
+                    ((raw_bs[w] >> (cat_id & 63)) & 1) != 0
+                } else {
+                    default_left
+                };
+                if goes_left {
+                    q_bs[b >> 6] |= 1u64 << (b & 63);
+                }
+            }
+            if missing_bin != u16::MAX && default_left {
+                let mb_u = usize::from(missing_bin);
+                q_bs[mb_u >> 6] |= 1u64 << (mb_u & 63);
+            }
+            out_splits.push(QuantObliviousSplit {
+                feature: split.feature,
+                threshold_bin: 0,
+                missing_bin,
+                default_left,
+                is_categorical: true,
+                cat_bitset_offset: q_off,
+                cat_bitset_words: q_words as u16,
+            });
+            out_always_right.push(false);
+        } else {
+            let BinMapperKind::Numerical(num) = mapper.kind() else {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!("numerical split on categorical feature {feat}"),
+                });
+            };
+            let ubs = num.upper_bounds();
+            let thresh = split.threshold;
+            let left_cnt = if split.is_strict_lt() {
+                ubs.partition_point(|&ub| ub < thresh)
+            } else {
+                ubs.partition_point(|&ub| ub <= thresh)
+            };
+            let (always_right, threshold_bin) = if left_cnt == 0 {
+                (true, 0)
+            } else {
+                (false, (left_cnt - 1) as u16)
+            };
+            out_splits.push(QuantObliviousSplit {
+                feature: split.feature,
+                threshold_bin,
+                missing_bin,
+                default_left,
+                is_categorical: false,
+                cat_bitset_offset: 0,
+                cat_bitset_words: 0,
+            });
+            out_always_right.push(always_right);
+        }
+    }
+    Ok(())
+}
+
+/// Evaluates all trees in `ensemble` in exact ascending order `0..ensemble.num_trees()` onto
+/// `scores` (`len == n_eval_rows * ensemble.num_outputs()`), matching the exact floating-point
+/// accumulation order of incremental boosting (`0`-ULP parity).
+pub(crate) fn eval_ensemble_into_quantized_scores(
+    ensemble: &TreeEnsemble,
+    mappers: &BinMappers,
+    dataset: &QuantizedDataset,
+    row_subset: Option<&[u32]>,
+    scores: &mut [f64],
+    pool: &ThreadPool,
+) -> Result<()> {
+    const CTX: &str = "eval_ensemble_into_quantized_scores";
+    let n_rows = row_subset.map_or_else(|| dataset.n_rows(), |r| r.len());
+    let k = ensemble.num_outputs();
+    let leaf_dim = ensemble.leaf_vector_dim() as usize;
+    check_slice_shape(CTX, scores.len(), n_rows, k)?;
+    if ensemble.num_trees() == 0 {
+        return Ok(());
+    }
+
+    match ensemble.tree_storage() {
+        EnsembleTrees::Flat(trees) => {
+            let mut q_nodes = Vec::new();
+            let mut q_cats = Vec::new();
+            for (t_idx, tree) in trees.iter().enumerate() {
+                compile_flat_tree_for_quantized_eval(tree, mappers, &mut q_nodes, &mut q_cats)?;
+                let nodes_ref = q_nodes.as_slice();
+                let cats_ref = q_cats.as_slice();
+                if leaf_dim == 1 {
+                    let out_c = t_idx % k;
+                    GbdtWorkspace::apply_quant_rows_parallel(
+                        n_rows,
+                        k,
+                        scores,
+                        pool,
+                        |r, row_scores| {
+                            let ds_row = row_subset.map_or(r, |rs| rs[r] as usize);
+                            let mut idx = 0usize;
+                            loop {
+                                let node = nodes_ref[idx];
+                                if node.is_leaf {
+                                    row_scores[out_c] += node.leaf_value;
+                                    return Ok(());
+                                }
+                                let bin = dataset.bin_at(ds_row, node.feature as usize)?;
+                                idx = if eval_compiled_quant_node_bin(node, cats_ref, bin) {
+                                    node.left_child as usize
+                                } else {
+                                    node.right_child as usize
+                                };
+                            }
+                        },
+                    )?;
+                } else {
+                    let leaf_vals = tree.leaf_values().ok_or_else(|| ArborError::InvalidData {
+                        context: CTX,
+                        reason: "vector-leaf FlatTree missing leaf_values slab".to_string(),
+                    })?;
+                    GbdtWorkspace::apply_quant_rows_parallel(
+                        n_rows,
+                        k,
+                        scores,
+                        pool,
+                        |r, row_scores| {
+                            let ds_row = row_subset.map_or(r, |rs| rs[r] as usize);
+                            let mut idx = 0usize;
+                            loop {
+                                let node = nodes_ref[idx];
+                                if node.is_leaf {
+                                    let lid = node.leaf_id as usize;
+                                    let lv = &leaf_vals[lid * leaf_dim..(lid + 1) * leaf_dim];
+                                    for c in 0..leaf_dim {
+                                        row_scores[c] += lv[c];
+                                    }
+                                    return Ok(());
+                                }
+                                let bin = dataset.bin_at(ds_row, node.feature as usize)?;
+                                idx = if eval_compiled_quant_node_bin(node, cats_ref, bin) {
+                                    node.left_child as usize
+                                } else {
+                                    node.right_child as usize
+                                };
+                            }
+                        },
+                    )?;
+                }
+            }
+        }
+        EnsembleTrees::Oblivious(trees) => {
+            let mut q_splits = Vec::new();
+            let mut always_right = Vec::new();
+            let mut q_cats = Vec::new();
+            for (t_idx, tree) in trees.iter().enumerate() {
+                compile_oblivious_tree_for_quantized_eval(
+                    tree,
+                    mappers,
+                    &mut q_splits,
+                    &mut always_right,
+                    &mut q_cats,
+                )?;
+                let splits_ref = q_splits.as_slice();
+                let ar_ref = always_right.as_slice();
+                let cats_ref = q_cats.as_slice();
+                let leaf_vals = tree.leaf_values();
+                if leaf_dim == 1 {
+                    let out_c = t_idx % k;
+                    GbdtWorkspace::apply_quant_rows_parallel(
+                        n_rows,
+                        k,
+                        scores,
+                        pool,
+                        |r, row_scores| {
+                            let ds_row = row_subset.map_or(r, |rs| rs[r] as usize);
+                            let mut lid = 0usize;
+                            for (sp, &ar) in splits_ref.iter().zip(ar_ref.iter()) {
+                                let bin = dataset.bin_at(ds_row, sp.feature as usize)?;
+                                let goes_left = if bin == sp.missing_bin {
+                                    sp.default_left
+                                } else if sp.is_categorical {
+                                    let w = usize::from(bin) >> 6;
+                                    if w < usize::from(sp.cat_bitset_words) {
+                                        ((cats_ref[sp.cat_bitset_offset as usize + w]
+                                            >> (bin & 63))
+                                            & 1)
+                                            != 0
+                                    } else {
+                                        false
+                                    }
+                                } else if ar {
+                                    false
+                                } else {
+                                    bin <= sp.threshold_bin
+                                };
+                                lid = (lid << 1) | usize::from(!goes_left);
+                            }
+                            row_scores[out_c] += leaf_vals[lid];
+                            Ok(())
+                        },
+                    )?;
+                } else {
+                    GbdtWorkspace::apply_quant_rows_parallel(
+                        n_rows,
+                        k,
+                        scores,
+                        pool,
+                        |r, row_scores| {
+                            let ds_row = row_subset.map_or(r, |rs| rs[r] as usize);
+                            let mut lid = 0usize;
+                            for (sp, &ar) in splits_ref.iter().zip(ar_ref.iter()) {
+                                let bin = dataset.bin_at(ds_row, sp.feature as usize)?;
+                                let goes_left = if bin == sp.missing_bin {
+                                    sp.default_left
+                                } else if sp.is_categorical {
+                                    let w = usize::from(bin) >> 6;
+                                    if w < usize::from(sp.cat_bitset_words) {
+                                        ((cats_ref[sp.cat_bitset_offset as usize + w]
+                                            >> (bin & 63))
+                                            & 1)
+                                            != 0
+                                    } else {
+                                        false
+                                    }
+                                } else if ar {
+                                    false
+                                } else {
+                                    bin <= sp.threshold_bin
+                                };
+                                lid = (lid << 1) | usize::from(!goes_left);
+                            }
+                            let lv = &leaf_vals[lid * leaf_dim..(lid + 1) * leaf_dim];
+                            for c in 0..leaf_dim {
+                                row_scores[c] += lv[c];
+                            }
+                            Ok(())
+                        },
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Evaluates all trees in `ensemble` in exact ascending order `0..ensemble.num_trees()` onto
+/// `scores` over pre-quantized row-major validation bins `eval_bins` (`n_rows * n_features`).
+pub(crate) fn eval_ensemble_into_block_bins_scores(
+    ensemble: &TreeEnsemble,
+    mappers: &BinMappers,
+    eval_bins: &[u16],
+    n_rows: usize,
+    scores: &mut [f64],
+    pool: &ThreadPool,
+) -> Result<()> {
+    const CTX: &str = "eval_ensemble_into_block_bins_scores";
+    let n_features = ensemble.n_features();
+    let k = ensemble.num_outputs();
+    let leaf_dim = ensemble.leaf_vector_dim() as usize;
+    check_slice_shape(CTX, eval_bins.len(), n_rows, n_features)?;
+    check_slice_shape(CTX, scores.len(), n_rows, k)?;
+    if ensemble.num_trees() == 0 {
+        return Ok(());
+    }
+
+    match ensemble.tree_storage() {
+        EnsembleTrees::Flat(trees) => {
+            let mut q_nodes = Vec::new();
+            let mut q_cats = Vec::new();
+            for (t_idx, tree) in trees.iter().enumerate() {
+                compile_flat_tree_for_quantized_eval(tree, mappers, &mut q_nodes, &mut q_cats)?;
+                let nodes_ref = q_nodes.as_slice();
+                let cats_ref = q_cats.as_slice();
+                if leaf_dim == 1 {
+                    let out_c = t_idx % k;
+                    GbdtWorkspace::apply_quant_rows_parallel(
+                        n_rows,
+                        k,
+                        scores,
+                        pool,
+                        |r, row_scores| {
+                            let rb = &eval_bins[r * n_features..(r + 1) * n_features];
+                            let mut idx = 0usize;
+                            loop {
+                                let node = nodes_ref[idx];
+                                if node.is_leaf {
+                                    row_scores[out_c] += node.leaf_value;
+                                    return Ok(());
+                                }
+                                let bin = rb[node.feature as usize];
+                                idx = if eval_compiled_quant_node_bin(node, cats_ref, bin) {
+                                    node.left_child as usize
+                                } else {
+                                    node.right_child as usize
+                                };
+                            }
+                        },
+                    )?;
+                } else {
+                    let leaf_vals = tree.leaf_values().ok_or_else(|| ArborError::InvalidData {
+                        context: CTX,
+                        reason: "vector-leaf FlatTree missing leaf_values slab".to_string(),
+                    })?;
+                    GbdtWorkspace::apply_quant_rows_parallel(
+                        n_rows,
+                        k,
+                        scores,
+                        pool,
+                        |r, row_scores| {
+                            let rb = &eval_bins[r * n_features..(r + 1) * n_features];
+                            let mut idx = 0usize;
+                            loop {
+                                let node = nodes_ref[idx];
+                                if node.is_leaf {
+                                    let lid = node.leaf_id as usize;
+                                    let lv = &leaf_vals[lid * leaf_dim..(lid + 1) * leaf_dim];
+                                    for c in 0..leaf_dim {
+                                        row_scores[c] += lv[c];
+                                    }
+                                    return Ok(());
+                                }
+                                let bin = rb[node.feature as usize];
+                                idx = if eval_compiled_quant_node_bin(node, cats_ref, bin) {
+                                    node.left_child as usize
+                                } else {
+                                    node.right_child as usize
+                                };
+                            }
+                        },
+                    )?;
+                }
+            }
+        }
+        EnsembleTrees::Oblivious(trees) => {
+            let mut q_splits = Vec::new();
+            let mut always_right = Vec::new();
+            let mut q_cats = Vec::new();
+            for (t_idx, tree) in trees.iter().enumerate() {
+                compile_oblivious_tree_for_quantized_eval(
+                    tree,
+                    mappers,
+                    &mut q_splits,
+                    &mut always_right,
+                    &mut q_cats,
+                )?;
+                let splits_ref = q_splits.as_slice();
+                let ar_ref = always_right.as_slice();
+                let cats_ref = q_cats.as_slice();
+                let leaf_vals = tree.leaf_values();
+                if leaf_dim == 1 {
+                    let out_c = t_idx % k;
+                    GbdtWorkspace::apply_quant_rows_parallel(
+                        n_rows,
+                        k,
+                        scores,
+                        pool,
+                        |r, row_scores| {
+                            let rb = &eval_bins[r * n_features..(r + 1) * n_features];
+                            let mut lid = 0usize;
+                            for (sp, &ar) in splits_ref.iter().zip(ar_ref.iter()) {
+                                let bin = rb[sp.feature as usize];
+                                let goes_left =
+                                    if bin == EVAL_UNSEEN_MISSING_BIN || bin == sp.missing_bin {
+                                        sp.default_left
+                                    } else if sp.is_categorical {
+                                        let w = usize::from(bin) >> 6;
+                                        if w < usize::from(sp.cat_bitset_words) {
+                                            ((cats_ref[sp.cat_bitset_offset as usize + w]
+                                                >> (bin & 63))
+                                                & 1)
+                                                != 0
+                                        } else {
+                                            false
+                                        }
+                                    } else if ar {
+                                        false
+                                    } else {
+                                        bin <= sp.threshold_bin
+                                    };
+                                lid = (lid << 1) | usize::from(!goes_left);
+                            }
+                            row_scores[out_c] += leaf_vals[lid];
+                            Ok(())
+                        },
+                    )?;
+                } else {
+                    GbdtWorkspace::apply_quant_rows_parallel(
+                        n_rows,
+                        k,
+                        scores,
+                        pool,
+                        |r, row_scores| {
+                            let rb = &eval_bins[r * n_features..(r + 1) * n_features];
+                            let mut lid = 0usize;
+                            for (sp, &ar) in splits_ref.iter().zip(ar_ref.iter()) {
+                                let bin = rb[sp.feature as usize];
+                                let goes_left =
+                                    if bin == EVAL_UNSEEN_MISSING_BIN || bin == sp.missing_bin {
+                                        sp.default_left
+                                    } else if sp.is_categorical {
+                                        let w = usize::from(bin) >> 6;
+                                        if w < usize::from(sp.cat_bitset_words) {
+                                            ((cats_ref[sp.cat_bitset_offset as usize + w]
+                                                >> (bin & 63))
+                                                & 1)
+                                                != 0
+                                        } else {
+                                            false
+                                        }
+                                    } else if ar {
+                                        false
+                                    } else {
+                                        bin <= sp.threshold_bin
+                                    };
+                                lid = (lid << 1) | usize::from(!goes_left);
+                            }
+                            let lv = &leaf_vals[lid * leaf_dim..(lid + 1) * leaf_dim];
+                            for c in 0..leaf_dim {
+                                row_scores[c] += lv[c];
+                            }
+                            Ok(())
+                        },
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Builds a single-pass histogram for one [`ExecutionGroup`] (either unbundled `Single` or
 /// multi-feature EFB `Bundle`) directly into `(bins_chunk, counts_chunk)` starting at `base_off`.
 #[allow(clippy::too_many_arguments)]
@@ -11511,6 +13004,7 @@ fn build_exec_group_det_multi_block<G: GbdtGradExt>(
     base_off: usize,
     range: NodeRange,
     is_contiguous: bool,
+    known_sorted: Option<bool>,
     leaf_indices: &[u32],
     grads_all: &[G],
     ordered_grads: &[G],
@@ -11534,6 +13028,7 @@ fn build_exec_group_det_multi_block<G: GbdtGradExt>(
                 &col_metas[f],
                 range,
                 is_contiguous,
+                known_sorted,
                 leaf_indices,
                 grads_all,
                 ordered_grads,
@@ -11559,6 +13054,7 @@ fn build_exec_group_det_multi_block<G: GbdtGradExt>(
                 bundle,
                 range,
                 is_contiguous,
+                known_sorted,
                 leaf_indices,
                 grads_all,
                 ordered_grads,

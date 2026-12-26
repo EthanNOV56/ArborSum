@@ -1,20 +1,24 @@
-//! Zero-dependency `.arbor` v1 binary, strict RFC-8259 JSON, and LightGBM/XGBoost export codecs
-//! for [`GbdtModel`].
+//! Zero-dependency `.arbor` v3 binary, strict RFC-8259 JSON v3, and LightGBM/XGBoost export codecs
+//! for [`GbdtModel`] (preserving `0`-ULP backward-compatible decode of `v1` and `v2` payloads).
 //!
 //! All code in this module is 100% safe Rust (`#![forbid(unsafe_code)]`) with zero external
 //! dependencies:
 //!
-//! - **`.arbor` v1 binary:** Reuses `arborsum_core::io::{encode_arbor_with_gbdt_section,
-//!   decode_arbor_with_gbdt_section}` with Section 3 `"GBDT"` metadata encoding the full
-//!   [`BoostingConfig`], [`BinMappers`], feature importances, training/validation metric history,
-//!   and early-stopping metadata (`0`-ULP bit-exact IEEE-754 round-trip, IEEE CRC-32 protected,
-//!   anti-OOM bounds-checked). Files written by [`GbdtModel::to_arbor_bytes`] can also be loaded
-//!   directly by [`arborsum_core::tree::TreeEnsemble::from_arbor_bytes`].
-//! - **Strict RFC-8259 JSON (`"arborsum.gbdt_model.v1"`):** Reuses `arborsum_core::io::json`
+//! - **`.arbor` v3 binary:** Reuses `arborsum_core::io::{encode_arbor_with_gbdt_section,
+//!   decode_arbor_with_gbdt_section}` with Section 3 `"GBDT"` metadata (`GBDT_SECTION_VERSION = 3`,
+//!   backward-compatible with `v1` and `v2` on decode) encoding the full [`BoostingConfig`]
+//!   (including `TreeGrowthPolicy::Oblivious`, `MultiOutputStrategy`, and `v0.3` objectives),
+//!   [`BinMappers`], feature importances, training/validation metric history, and early-stopping
+//!   metadata (`0`-ULP bit-exact IEEE-754 round-trip, IEEE CRC-32 protected, anti-OOM
+//!   bounds-checked). Files written by [`GbdtModel::to_arbor_bytes`] can also be loaded directly
+//!   by [`arborsum_core::tree::TreeEnsemble::from_arbor_bytes`].
+//! - **Strict RFC-8259 JSON (`version = 3`):** Reuses `arborsum_core::io::json`
 //!   (`MAX_JSON_DEPTH = 64`, `0`-ULP shortest round-trip `f64`, lossless 16-hex `u64` seeds &
-//!   cat bitsets, explicit `null` / `has_pos_inf_bound` encoding for `BinMapper` sentinels).
+//!   cat bitsets, explicit `null` / `has_pos_inf_bound` encoding for `BinMapper` sentinels;
+//!   `v1` and `v2` payloads remain backward-compatible on decode).
 //! - **Cross-framework export:** Direct [`GbdtModel::to_lightgbm_text`] and
-//!   [`GbdtModel::to_xgboost_json`] delegates to [`arborsum_core::tree::TreeEnsemble`].
+//!   [`GbdtModel::to_xgboost_json`] delegates to [`arborsum_core::tree::TreeEnsemble`]
+//!   (lossless scalar `ObliviousTree` export; fail-closed on vector-leaf ensembles).
 
 #![forbid(unsafe_code)]
 
@@ -24,8 +28,8 @@ use std::path::Path;
 use arborsum_core::binning::{BinMapper, BinMapperKind, BinMappers};
 use arborsum_core::config::{
     BinningConfig, BoostingConfig, BoostingType, DartConfig, DeterminismConfig, GossConfig,
-    GradHessPrecision, ObjectiveSpec, ParallelMode, ParallelismConfig, RegularizationConfig,
-    TreeGrowthConfig, TreeGrowthPolicy,
+    GradHessPrecision, MultiOutputStrategy, ObjectiveSpec, ParallelMode, ParallelismConfig,
+    RegularizationConfig, TreeGrowthConfig, TreeGrowthPolicy,
 };
 use arborsum_core::error::{ArborError, Result};
 use arborsum_core::io::{
@@ -37,19 +41,22 @@ use arborsum_core::io::{
 use crate::metrics::TrainingMetric;
 use crate::model::GbdtModel;
 
-/// Section 3 `"GBDT"` binary sub-format version (`2`; v1 payloads remain backward-compatible on decode).
-pub const GBDT_SECTION_VERSION: u16 = 2;
+/// Section 3 `"GBDT"` binary sub-format version (`3`; `v1` and `v2` payloads remain
+/// backward-compatible on decode).
+pub const GBDT_SECTION_VERSION: u16 = 3;
 
 const GBDT_SECTION_VERSION_V1: u16 = 1;
+const GBDT_SECTION_VERSION_V2: u16 = 2;
 
 /// Format tag emitted in native [`GbdtModel`] RFC-8259 JSON root objects.
 pub const GBDT_MODEL_JSON_FORMAT: &str = "arborsum.gbdt_model.v1";
 
-/// Format version emitted in native [`GbdtModel`] RFC-8259 JSON root objects (`2`; v1 JSON payloads
-/// remain backward-compatible on decode).
-pub const GBDT_MODEL_JSON_VERSION: u32 = 2;
+/// Format version emitted in native [`GbdtModel`] RFC-8259 JSON root objects (`3`; `v1` and `v2`
+/// JSON payloads remain backward-compatible on decode).
+pub const GBDT_MODEL_JSON_VERSION: u32 = 3;
 
 const GBDT_MODEL_JSON_VERSION_V1: u32 = 1;
+const GBDT_MODEL_JSON_VERSION_V2: u32 = 2;
 
 const BIN_CTX_DECODE: &str = "GbdtModel::from_arbor_bytes";
 const JSON_CTX_ENCODE: &str = "GbdtModel::to_json_string";
@@ -93,6 +100,12 @@ fn metric_name_to_tag(name: &str) -> u8 {
         "multiclass_ova" => 17,
         "multi_error" => 18,
         "xendcg" => 19,
+        "gamma" => 20,
+        "gamma_deviance" => 21,
+        "multi_rmse" => 22,
+        "multi_quantile" => 23,
+        "multi_pinball" => 24,
+        "normal_nll" => 25,
         _ => 255,
     }
 }
@@ -120,6 +133,12 @@ fn metric_tag_to_name(tag: u8, context: &'static str) -> Result<&'static str> {
         17 => Ok("multiclass_ova"),
         18 => Ok("multi_error"),
         19 => Ok("xendcg"),
+        20 => Ok("gamma"),
+        21 => Ok("gamma_deviance"),
+        22 => Ok("multi_rmse"),
+        23 => Ok("multi_quantile"),
+        24 => Ok("multi_pinball"),
+        25 => Ok("normal_nll"),
         255 => Ok("custom"),
         other => Err(ArborError::InvalidData {
             context,
@@ -151,6 +170,12 @@ fn canonical_metric_name(name: &str) -> &'static str {
         "multiclass_ova" => "multiclass_ova",
         "multi_error" => "multi_error",
         "xendcg" => "xendcg",
+        "gamma" => "gamma",
+        "gamma_deviance" => "gamma_deviance",
+        "multi_rmse" => "multi_rmse",
+        "multi_quantile" => "multi_quantile",
+        "multi_pinball" => "multi_pinball",
+        "normal_nll" => "normal_nll",
         _ => "custom",
     }
 }
@@ -178,6 +203,12 @@ fn metric_name_from_json_str(name: &str) -> Result<&'static str> {
         "multiclass_ova" => Ok("multiclass_ova"),
         "multi_error" => Ok("multi_error"),
         "xendcg" => Ok("xendcg"),
+        "gamma" => Ok("gamma"),
+        "gamma_deviance" => Ok("gamma_deviance"),
+        "multi_rmse" => Ok("multi_rmse"),
+        "multi_quantile" => Ok("multi_quantile"),
+        "multi_pinball" => Ok("multi_pinball"),
+        "normal_nll" => Ok("normal_nll"),
         "custom" => Ok("custom"),
         other => Err(ArborError::InvalidData {
             context: JSON_CTX_DECODE,
@@ -281,12 +312,19 @@ fn write_boosting_config_binary(w: &mut BinaryWriter, cfg: &BoostingConfig) {
                 }
             }
         }
-        ObjectiveSpec::Gamma
-        | ObjectiveSpec::MultiRMSE { .. }
-        | ObjectiveSpec::MultiQuantile { .. }
-        | ObjectiveSpec::NormalNLL => {
-            unreachable!("v2 GBDT binary encoder does not support v0.3 objectives")
+        ObjectiveSpec::Gamma => w.write_u8(12),
+        ObjectiveSpec::MultiRMSE { num_targets } => {
+            w.write_u8(13);
+            w.write_u64(*num_targets as u64);
         }
+        ObjectiveSpec::MultiQuantile { alphas } => {
+            w.write_u8(14);
+            w.write_u32(alphas.len() as u32);
+            for &a in alphas {
+                w.write_f64(a);
+            }
+        }
+        ObjectiveSpec::NormalNLL => w.write_u8(15),
     }
 
     // 2. Scalar boosting hyperparameters
@@ -334,8 +372,9 @@ fn write_boosting_config_binary(w: &mut BinaryWriter, cfg: &BoostingConfig) {
                 }
             }
         }
-        TreeGrowthPolicy::Oblivious { .. } => {
-            unreachable!("v2 GBDT binary encoder does not support Oblivious policy")
+        TreeGrowthPolicy::Oblivious { depth } => {
+            w.write_u8(2);
+            w.write_u32(depth as u32);
         }
     }
     w.write_u32(cfg.growth.min_child_samples);
@@ -457,6 +496,12 @@ fn write_boosting_config_binary(w: &mut BinaryWriter, cfg: &BoostingConfig) {
         GradHessPrecision::F32 => w.write_u8(0),
         GradHessPrecision::F64 => w.write_u8(1),
     }
+
+    // 14. MultiOutputStrategy (v3)
+    match cfg.multi_output_strategy {
+        MultiOutputStrategy::SeparateTrees => w.write_u8(0),
+        MultiOutputStrategy::VectorLeaf => w.write_u8(1),
+    }
 }
 
 fn read_boosting_config_binary(
@@ -485,11 +530,11 @@ fn read_boosting_config_binary(
         8 => ObjectiveSpec::LambdaRank {
             ndcg_truncation: r.read_u32()?,
         },
-        9 if sec_version >= GBDT_SECTION_VERSION => ObjectiveSpec::Mape,
-        10 if sec_version >= GBDT_SECTION_VERSION => ObjectiveSpec::MulticlassOva {
+        9 if sec_version >= GBDT_SECTION_VERSION_V2 => ObjectiveSpec::Mape,
+        10 if sec_version >= GBDT_SECTION_VERSION_V2 => ObjectiveSpec::MulticlassOva {
             num_classes: r.read_u32()?,
         },
-        11 if sec_version >= GBDT_SECTION_VERSION => {
+        11 if sec_version >= GBDT_SECTION_VERSION_V2 => {
             let ndcg_truncation = if read_bool(r, "objective.xendcg.has_ndcg_truncation")? {
                 Some(r.read_u32()?)
             } else {
@@ -497,6 +542,20 @@ fn read_boosting_config_binary(
             };
             ObjectiveSpec::XeNdcg { ndcg_truncation }
         }
+        12 if sec_version >= GBDT_SECTION_VERSION => ObjectiveSpec::Gamma,
+        13 if sec_version >= GBDT_SECTION_VERSION => ObjectiveSpec::MultiRMSE {
+            num_targets: read_usize_from_u64(r, "objective.multi_rmse.num_targets")?,
+        },
+        14 if sec_version >= GBDT_SECTION_VERSION => {
+            let len = read_usize_from_u32(r, "objective.multi_quantile.alphas.len")?;
+            require_checked_mul(r, len, 8, "objective.multi_quantile.alphas")?;
+            let mut alphas = Vec::with_capacity(len);
+            for _ in 0..len {
+                alphas.push(r.read_f64()?);
+            }
+            ObjectiveSpec::MultiQuantile { alphas }
+        }
+        15 if sec_version >= GBDT_SECTION_VERSION => ObjectiveSpec::NormalNLL,
         other => {
             return Err(ArborError::InvalidData {
                 context: BIN_CTX_DECODE,
@@ -545,6 +604,9 @@ fn read_boosting_config_binary(
                 max_leaves,
             }
         }
+        2 if sec_version >= GBDT_SECTION_VERSION => TreeGrowthPolicy::Oblivious {
+            depth: read_usize_from_u32(r, "growth.oblivious.depth")?,
+        },
         other => {
             return Err(ArborError::InvalidData {
                 context: BIN_CTX_DECODE,
@@ -652,7 +714,7 @@ fn read_boosting_config_binary(
         None
     };
 
-    let (boosting, grad_hess_precision) = if sec_version >= GBDT_SECTION_VERSION {
+    let (boosting, grad_hess_precision) = if sec_version >= GBDT_SECTION_VERSION_V2 {
         let boosting = match r.read_u8()? {
             0 => BoostingType::Gbdt,
             1 => BoostingType::Rf,
@@ -702,6 +764,21 @@ fn read_boosting_config_binary(
         (BoostingType::Gbdt, GradHessPrecision::F32)
     };
 
+    let multi_output_strategy = if sec_version >= GBDT_SECTION_VERSION {
+        match r.read_u8()? {
+            0 => MultiOutputStrategy::SeparateTrees,
+            1 => MultiOutputStrategy::VectorLeaf,
+            other => {
+                return Err(ArborError::InvalidData {
+                    context: BIN_CTX_DECODE,
+                    reason: format!("unknown MultiOutputStrategy tag {other}"),
+                });
+            }
+        }
+    } else {
+        MultiOutputStrategy::SeparateTrees
+    };
+
     let cfg = BoostingConfig {
         objective,
         n_estimators,
@@ -720,7 +797,7 @@ fn read_boosting_config_binary(
         early_stopping_rounds,
         boosting,
         grad_hess_precision,
-        multi_output_strategy: arborsum_core::MultiOutputStrategy::SeparateTrees,
+        multi_output_strategy,
     };
     cfg.validate()?;
     Ok(cfg)
@@ -1122,18 +1199,24 @@ fn write_boosting_config_json(out: &mut String, cfg: &BoostingConfig) -> Result<
                 }
             }
         }
-        ObjectiveSpec::Gamma
-        | ObjectiveSpec::MultiRMSE { .. }
-        | ObjectiveSpec::MultiQuantile { .. }
-        | ObjectiveSpec::NormalNLL => {
-            return Err(ArborError::InvalidData {
-                context: JSON_CTX_ENCODE,
-                reason: format!(
-                    "v2 GBDT JSON encoder does not yet support objective {:?}",
-                    cfg.objective
-                ),
-            });
+        ObjectiveSpec::Gamma => out.push_str("{\"kind\":\"gamma\"}"),
+        ObjectiveSpec::MultiRMSE { num_targets } => {
+            let _ = write!(
+                out,
+                "{{\"kind\":\"multi_rmse\",\"num_targets\":{num_targets}}}"
+            );
         }
+        ObjectiveSpec::MultiQuantile { alphas } => {
+            out.push_str("{\"kind\":\"multi_quantile\",\"alphas\":[");
+            for (idx, &a) in alphas.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_json_f64(out, a, JSON_CTX_ENCODE)?;
+            }
+            out.push_str("]}");
+        }
+        ObjectiveSpec::NormalNLL => out.push_str("{\"kind\":\"normal_nll\"}"),
     }
 
     let _ = write!(
@@ -1199,11 +1282,8 @@ fn write_boosting_config_json(out: &mut String, cfg: &BoostingConfig) -> Result<
                 }
             }
         }
-        TreeGrowthPolicy::Oblivious { .. } => {
-            return Err(ArborError::InvalidData {
-                context: JSON_CTX_ENCODE,
-                reason: "v2 GBDT JSON encoder does not yet support Oblivious policy".to_string(),
-            });
+        TreeGrowthPolicy::Oblivious { depth } => {
+            let _ = write!(out, "{{\"kind\":\"oblivious\",\"depth\":{depth}}}");
         }
     }
     let _ = write!(
@@ -1365,6 +1445,14 @@ fn write_boosting_config_json(out: &mut String, cfg: &BoostingConfig) -> Result<
     };
     write_json_str(out, prec_str);
 
+    // MultiOutputStrategy (v3)
+    out.push_str(",\"multi_output_strategy\":");
+    let mos_str = match cfg.multi_output_strategy {
+        MultiOutputStrategy::SeparateTrees => "separate_trees",
+        MultiOutputStrategy::VectorLeaf => "vector_leaf",
+    };
+    write_json_str(out, mos_str);
+
     out.push('}');
     Ok(())
 }
@@ -1387,6 +1475,7 @@ fn parse_boosting_config_json(val: &JsonValue) -> Result<BoostingConfig> {
         "tweedie" => ObjectiveSpec::Tweedie {
             variance_power: req_f64(obj_val, "variance_power")?,
         },
+        "gamma" => ObjectiveSpec::Gamma,
         "binary_logloss" => ObjectiveSpec::BinaryLogLoss,
         "multiclass_softmax" => ObjectiveSpec::MulticlassSoftmax {
             num_classes: req_u32(obj_val, "num_classes")?,
@@ -1394,6 +1483,22 @@ fn parse_boosting_config_json(val: &JsonValue) -> Result<BoostingConfig> {
         "multiclass_ova" => ObjectiveSpec::MulticlassOva {
             num_classes: req_u32(obj_val, "num_classes")?,
         },
+        "multi_rmse" => ObjectiveSpec::MultiRMSE {
+            num_targets: req_usize_exact(obj_val, "num_targets")?,
+        },
+        "multi_quantile" => {
+            let alphas_arr = req_arr(obj_val, "alphas")?;
+            let mut alphas = Vec::with_capacity(alphas_arr.len());
+            for (idx, item) in alphas_arr.iter().enumerate() {
+                let a = item.as_f64().ok_or_else(|| ArborError::InvalidData {
+                    context: JSON_CTX_DECODE,
+                    reason: format!("objective.alphas[{idx}] must be a finite JSON number"),
+                })?;
+                alphas.push(a);
+            }
+            ObjectiveSpec::MultiQuantile { alphas }
+        }
+        "normal_nll" => ObjectiveSpec::NormalNLL,
         "lambdarank" => ObjectiveSpec::LambdaRank {
             ndcg_truncation: req_u32(obj_val, "ndcg_truncation")?,
         },
@@ -1434,6 +1539,9 @@ fn parse_boosting_config_json(val: &JsonValue) -> Result<BoostingConfig> {
         "depth_wise" => TreeGrowthPolicy::DepthWise {
             max_depth: req_u32(pol_val, "max_depth")?,
             max_leaves: req_opt_u32(pol_val, "max_leaves")?,
+        },
+        "oblivious" => TreeGrowthPolicy::Oblivious {
+            depth: req_usize_exact(pol_val, "depth")?,
         },
         other => {
             return Err(ArborError::InvalidData {
@@ -1624,6 +1732,27 @@ fn parse_boosting_config_json(val: &JsonValue) -> Result<BoostingConfig> {
         },
     };
 
+    // Optional backward-compatible `multi_output_strategy` (defaults to `SeparateTrees` in v1/v2).
+    let multi_output_strategy = match val.get("multi_output_strategy") {
+        None => MultiOutputStrategy::SeparateTrees,
+        Some(mos_val) => match mos_val.as_str() {
+            Some("separate_trees") => MultiOutputStrategy::SeparateTrees,
+            Some("vector_leaf") => MultiOutputStrategy::VectorLeaf,
+            Some(other) => {
+                return Err(ArborError::InvalidData {
+                    context: JSON_CTX_DECODE,
+                    reason: format!("unknown multi_output_strategy '{other}'"),
+                });
+            }
+            None => {
+                return Err(ArborError::InvalidData {
+                    context: JSON_CTX_DECODE,
+                    reason: "field 'multi_output_strategy' must be a JSON string".to_string(),
+                });
+            }
+        },
+    };
+
     // Validate optional `rtol` if supplied in external/forward JSON payloads (defaults to 0.0).
     if let Some(rtol_val) = val.get("rtol") {
         let rtol = rtol_val.as_f64().ok_or_else(|| ArborError::InvalidData {
@@ -1656,7 +1785,7 @@ fn parse_boosting_config_json(val: &JsonValue) -> Result<BoostingConfig> {
         early_stopping_rounds,
         boosting,
         grad_hess_precision,
-        multi_output_strategy: arborsum_core::MultiOutputStrategy::SeparateTrees,
+        multi_output_strategy,
     };
     cfg.validate()?;
     Ok(cfg)
@@ -1907,11 +2036,14 @@ impl GbdtModel {
 
         let mut r = BinaryReader::new(sec3_bytes, BIN_CTX_DECODE);
         let sec_version = r.read_u16()?;
-        if sec_version != GBDT_SECTION_VERSION_V1 && sec_version != GBDT_SECTION_VERSION {
+        if sec_version != GBDT_SECTION_VERSION_V1
+            && sec_version != GBDT_SECTION_VERSION_V2
+            && sec_version != GBDT_SECTION_VERSION
+        {
             return Err(ArborError::InvalidData {
                 context: BIN_CTX_DECODE,
                 reason: format!(
-                    "unsupported Section 3 GBDT version {sec_version}, expected {GBDT_SECTION_VERSION_V1} or {GBDT_SECTION_VERSION}"
+                    "unsupported Section 3 GBDT version {sec_version}, expected {GBDT_SECTION_VERSION_V1}, {GBDT_SECTION_VERSION_V2}, or {GBDT_SECTION_VERSION}"
                 ),
             });
         }
@@ -2052,11 +2184,14 @@ impl GbdtModel {
             });
         }
         let version = req_u32(&root, "version")?;
-        if version != GBDT_MODEL_JSON_VERSION_V1 && version != GBDT_MODEL_JSON_VERSION {
+        if version != GBDT_MODEL_JSON_VERSION_V1
+            && version != GBDT_MODEL_JSON_VERSION_V2
+            && version != GBDT_MODEL_JSON_VERSION
+        {
             return Err(ArborError::InvalidData {
                 context: JSON_CTX_DECODE,
                 reason: format!(
-                    "unsupported JSON version {version}, expected {GBDT_MODEL_JSON_VERSION_V1} or {GBDT_MODEL_JSON_VERSION}"
+                    "unsupported JSON version {version}, expected {GBDT_MODEL_JSON_VERSION_V1}, {GBDT_MODEL_JSON_VERSION_V2}, or {GBDT_MODEL_JSON_VERSION}"
                 ),
             });
         }
@@ -2833,10 +2968,11 @@ mod tests {
             .fit_row_major_f64(view, &y_reg)
             .unwrap();
 
-        let mut v2_cfg_bytes = BinaryWriter::new();
-        write_boosting_config_binary(&mut v2_cfg_bytes, base_model.config());
-        // Strip the trailing 2 v2 bytes (`BoostingType::Gbdt` = 1 byte + `GradHessPrecision::F32` = 1 byte).
-        let v1_cfg_slice = &v2_cfg_bytes.as_slice()[..v2_cfg_bytes.as_slice().len() - 2];
+        let mut v3_cfg_bytes = BinaryWriter::new();
+        write_boosting_config_binary(&mut v3_cfg_bytes, base_model.config());
+        // Strip the trailing 3 v2/v3 bytes (`BoostingType::Gbdt` + `GradHessPrecision::F32` +
+        // `MultiOutputStrategy::SeparateTrees`) to construct a genuine v1 payload.
+        let v1_cfg_slice = &v3_cfg_bytes.as_slice()[..v3_cfg_bytes.as_slice().len() - 3];
         let mut v1_sec3 = BinaryWriter::new();
         v1_sec3.write_u16(GBDT_SECTION_VERSION_V1);
         v1_sec3.write_bytes(v1_cfg_slice);
@@ -2861,35 +2997,73 @@ mod tests {
             decoded_v1.config().grad_hess_precision,
             GradHessPrecision::F32
         );
+        assert_eq!(
+            decoded_v1.config().multi_output_strategy,
+            MultiOutputStrategy::SeparateTrees
+        );
 
-        // 2. Construct a v1 JSON payload (`"version": 1` with `"boosting"` and
-        //    `"grad_hess_precision"` omitted) and verify clean backward-compatible decode.
-        let v2_json = base_model.to_json_string().unwrap();
+        // 1b. Construct a genuine v2 binary Section 3 payload (`sec_version == 2`, stripping only
+        //     the trailing v3 `MultiOutputStrategy` byte) and verify clean decode.
+        let v2_cfg_slice = &v3_cfg_bytes.as_slice()[..v3_cfg_bytes.as_slice().len() - 1];
+        let mut v2_sec3 = BinaryWriter::new();
+        v2_sec3.write_u16(GBDT_SECTION_VERSION_V2);
+        v2_sec3.write_bytes(v2_cfg_slice);
+        write_bin_mappers_binary(&mut v2_sec3, base_model.mappers());
+        for &c in base_model.feature_importance_split() {
+            v2_sec3.write_u64(c);
+        }
+        for &g in base_model.feature_importance_gain() {
+            v2_sec3.write_f64(g);
+        }
+        write_metrics_binary(&mut v2_sec3, base_model.training_metrics());
+        write_metrics_binary(&mut v2_sec3, base_model.eval_metrics());
+        v2_sec3.write_u8(0);
+        v2_sec3.write_u8(0);
+        let v2_bytes =
+            encode_arbor_with_gbdt_section(base_model.ensemble(), Some(v2_sec3.as_slice()));
+        let decoded_v2 = GbdtModel::from_arbor_bytes(&v2_bytes).unwrap();
+        assert_eq!(decoded_v2, base_model);
+
+        // 2. Construct genuine v1 and v2 JSON payloads and verify backward-compatible decode.
+        let v3_json = base_model.to_json_string().unwrap();
+        let v2_json = v3_json
+            .replacen("\"version\":3,", "\"version\":2,", 1)
+            .replace(",\"multi_output_strategy\":\"separate_trees\"", "");
+        let decoded_v2_json = GbdtModel::from_json_str(&v2_json).unwrap();
+        assert_eq!(decoded_v2_json, base_model);
+
         let v1_json = v2_json
-            .replace("\"version\":2,", "\"version\":1,")
+            .replacen("\"version\":2,", "\"version\":1,", 1)
             .replace(",\"boosting\":{\"kind\":\"gbdt\"}", "")
             .replace(",\"grad_hess_precision\":\"f32\"", "");
         let decoded_v1_json = GbdtModel::from_json_str(&v1_json).unwrap();
         assert_eq!(decoded_v1_json, base_model);
 
-        // Reject invalid `grad_hess_precision`, `boosting.kind`, and negative `rtol` in JSON.
+        // Reject invalid `grad_hess_precision`, `boosting.kind`, `multi_output_strategy`,
+        // negative `rtol`, and unsupported `version: 4` in JSON.
         assert!(matches!(
-            GbdtModel::from_json_str(&v2_json.replace("\"f32\"", "\"bf16\"")),
+            GbdtModel::from_json_str(&v3_json.replace("\"f32\"", "\"bf16\"")),
             Err(ArborError::InvalidData { .. })
         ));
         assert!(matches!(
-            GbdtModel::from_json_str(&v2_json.replace("\"kind\":\"gbdt\"", "\"kind\":\"unknown\"")),
+            GbdtModel::from_json_str(&v3_json.replace("\"kind\":\"gbdt\"", "\"kind\":\"unknown\"")),
             Err(ArborError::InvalidData { .. })
         ));
         assert!(matches!(
-            GbdtModel::from_json_str(&v2_json.replace(
+            GbdtModel::from_json_str(
+                &v3_json.replace("\"separate_trees\"", "\"unknown_strategy\"")
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            GbdtModel::from_json_str(&v3_json.replace(
                 "\"grad_hess_precision\":\"f32\"",
                 "\"grad_hess_precision\":\"f32\",\"rtol\":-0.1"
             )),
             Err(ArborError::InvalidData { .. })
         ));
         assert!(matches!(
-            GbdtModel::from_json_str(&v2_json.replace("\"version\":2,", "\"version\":3,")),
+            GbdtModel::from_json_str(&v3_json.replacen("\"version\":3,", "\"version\":4,", 1)),
             Err(ArborError::InvalidData { .. })
         ));
 
