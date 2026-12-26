@@ -777,3 +777,312 @@ fn pd_and_interactions_const_specialization_boundaries_depth_and_feature_counts(
         }
     }
 }
+
+#[test]
+fn hot_pd_and_fused_diff_interactions_match_2p_oracle_across_tiles_and_triple_repeats() {
+    use arborsum_core::{ObliviousLeafStat, ObliviousSplit, ObliviousTree};
+
+    // Builds an asymmetric pure-numerical tree of target `max_depth` with heavy self-nesting
+    // (features repeating 3-4x on hot and cold branches, mixed two-leaf/single-leaf parents,
+    // and optional `STRICT_LT` flags) so `PdHotNode`, `eval_fast_fused_diff_in_hot`, and
+    // tree-outer L1d row tiling are thoroughly stressed against the `2^p` coalition oracle.
+    fn build_self_nested_tree(
+        rng: &mut Xoshiro256PlusPlus,
+        p: usize,
+        max_depth: usize,
+        strict_lt: bool,
+    ) -> FlatTree {
+        let mut nodes: Vec<TreeNode> = Vec::new();
+        let mut parents: Vec<u32> = Vec::new();
+        let mut leaf_id = 0u32;
+
+        #[allow(clippy::too_many_arguments)]
+        fn rec(
+            rng: &mut Xoshiro256PlusPlus,
+            p: usize,
+            depth: usize,
+            max_depth: usize,
+            strict_lt: bool,
+            parent: u32,
+            nodes: &mut Vec<TreeNode>,
+            parents: &mut Vec<u32>,
+            leaf_id: &mut u32,
+        ) -> u32 {
+            let idx = nodes.len() as u32;
+            let make_leaf = depth >= max_depth || (depth >= 2 && rng.next_u64().is_multiple_of(5));
+            if make_leaf {
+                let v = (rng.next_f64() - 0.5) * 4.0;
+                nodes.push(TreeNode::leaf(v, *leaf_id, depth as u8));
+                parents.push(parent);
+                *leaf_id += 1;
+                return idx;
+            }
+            // Bias toward features 0..3 so paths repeat the same feature 3-4 times!
+            let feat = if !rng.next_u64().is_multiple_of(3) {
+                (rng.next_u64() % 3) as u32
+            } else {
+                (rng.next_u64() % (p as u64)) as u32
+            };
+            let thresh = (rng.next_f64() - 0.5) * 2.0;
+            let def_left = (rng.next_u64() & 1) == 0;
+            nodes.push(TreeNode::leaf(0.0, 0, 0)); // placeholder
+            parents.push(parent);
+            let lc = rec(
+                rng,
+                p,
+                depth + 1,
+                max_depth,
+                strict_lt,
+                idx,
+                nodes,
+                parents,
+                leaf_id,
+            );
+            let rc = rec(
+                rng,
+                p,
+                depth + 1,
+                max_depth,
+                strict_lt,
+                idx,
+                nodes,
+                parents,
+                leaf_id,
+            );
+            nodes[idx as usize] = TreeNode::numerical_split_with_flags(
+                feat,
+                thresh,
+                lc,
+                rc,
+                def_left,
+                strict_lt,
+                false,
+                depth as u8,
+            );
+            idx
+        }
+
+        rec(
+            rng,
+            p,
+            0,
+            max_depth,
+            strict_lt,
+            LEAF_NODE_INDEX,
+            &mut nodes,
+            &mut parents,
+            &mut leaf_id,
+        );
+        let n = nodes.len();
+        let mut hess = vec![0.0_f64; n];
+        for i in (0..n).rev() {
+            if nodes[i].is_leaf() {
+                hess[i] = 1.0 + (rng.next_u64() % 7) as f64;
+            } else {
+                hess[i] =
+                    hess[nodes[i].left_child as usize] + hess[nodes[i].right_child() as usize];
+            }
+        }
+        let stats: Vec<TreeNodeStat> = (0..n).map(|i| stat(hess[i], parents[i])).collect();
+        FlatTree::try_new(p, &nodes, Some(stats), Vec::new()).expect("tree")
+    }
+
+    let p = 6usize;
+    let mut rng = Xoshiro256PlusPlus::from_seed(0x9E37_79B9_7F4A_7C15);
+    let mut trees = Vec::with_capacity(6);
+    for t in 0..6 {
+        let depth = 5 + (t % 3); // depths 5, 6, 7 -> NQ=4
+        trees.push(build_self_nested_tree(&mut rng, p, depth, t % 2 == 1));
+    }
+    let ens = TreeEnsemble::try_new(p, vec![0.375], PostTransform::Identity, trees).expect("ens");
+
+    let exp_lin = TreeShapExplainer::new(
+        &ens,
+        TreeShapConfig::new().with_algorithm(TreeShapAlgorithm::Linear),
+    )
+    .expect("lin");
+    let exp_pd = TreeShapExplainer::new(
+        &ens,
+        TreeShapConfig::new().with_algorithm(TreeShapAlgorithm::PathDependent),
+    )
+    .expect("pd");
+
+    let pool1 = ThreadPool::new(1).expect("p1");
+    let pool4 = ThreadPool::new(4).expect("p4");
+
+    // Sweep tile boundary row counts (straddling `INTER_L1_TILE_MAX = 8` and `SHAP_L1_ROW_TILE = 16`).
+    for &n_rows in &[1usize, 7, 8, 9, 15, 16, 17, 25] {
+        let mut x_data = Vec::with_capacity(n_rows * p);
+        for r in 0..n_rows {
+            for j in 0..p {
+                if (r + j).is_multiple_of(13) {
+                    x_data.push(f64::NAN);
+                } else {
+                    x_data.push((rng.next_f64() - 0.5) * 3.0);
+                }
+            }
+        }
+        let rm = RowMajorView::try_new(&x_data, n_rows, p).expect("rm");
+
+        let pd_len = n_rows * (p + 1);
+        let mut pd_1t = vec![0.0_f64; pd_len];
+        let mut pd_4t = vec![0.0_f64; pd_len];
+        exp_pd
+            .explain_block_into(rm.into(), &mut pd_1t, &pool1)
+            .expect("pd 1T");
+        exp_pd
+            .explain_block_into(rm.into(), &mut pd_4t, &pool4)
+            .expect("pd 4T");
+        assert_eq!(
+            pd_1t.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            pd_4t.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "PD 1T vs 4T 0-ULP mismatch at n_rows={n_rows}"
+        );
+
+        let inter_stride = p * p + 1;
+        let inter_len = n_rows * inter_stride;
+        let mut inter_seq = vec![0.0_f64; inter_len];
+        let mut inter_1t = vec![0.0_f64; inter_len];
+        let mut inter_4t = vec![0.0_f64; inter_len];
+        exp_lin
+            .explain_interactions_block_seq_into(rm.into(), &mut inter_seq)
+            .expect("inter seq");
+        exp_lin
+            .explain_interactions_block_into(rm.into(), &mut inter_1t, &pool1)
+            .expect("inter 1T");
+        exp_lin
+            .explain_interactions_block_into(rm.into(), &mut inter_4t, &pool4)
+            .expect("inter 4T");
+        assert_eq!(
+            inter_seq.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            inter_1t.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "Interactions seq vs 1T 0-ULP mismatch at n_rows={n_rows}"
+        );
+        assert_eq!(
+            inter_1t.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            inter_4t.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "Interactions 1T vs 4T 0-ULP mismatch at n_rows={n_rows}"
+        );
+
+        // Check representative rows against single-row 0-ULP and independent 2^p coalition oracle.
+        for r in [0usize, n_rows / 2, n_rows - 1] {
+            let row = &x_data[r * p..(r + 1) * p];
+            let mut pd_single = vec![0.0_f64; p + 1];
+            exp_pd
+                .explain_row_f64_into(row, &mut pd_single)
+                .expect("pd single");
+            for j in 0..=p {
+                assert_eq!(
+                    pd_single[j].to_bits(),
+                    pd_1t[r * (p + 1) + j].to_bits(),
+                    "PD single vs tiled batch mismatch at n_rows={n_rows} r={r} j={j}"
+                );
+            }
+
+            let mut inter_single = vec![0.0_f64; inter_stride];
+            exp_lin
+                .explain_interactions_row_f64_into(row, &mut inter_single)
+                .expect("inter single");
+            for idx in 0..inter_stride {
+                assert_eq!(
+                    inter_single[idx].to_bits(),
+                    inter_1t[r * inter_stride + idx].to_bits(),
+                    "Interactions single vs tiled batch mismatch at n_rows={n_rows} r={r} idx={idx}"
+                );
+            }
+
+            let (oracle_phi, oracle_inter, oracle_bias) =
+                oracle_2p_main_and_interactions(&ens, row, None);
+            assert!((pd_single[p] - oracle_bias).abs() <= 1e-12);
+            assert!((inter_single[p * p] - oracle_bias).abs() <= 1e-12);
+            for j in 0..p {
+                assert!(
+                    (pd_single[j] - oracle_phi[j]).abs() <= 1e-12,
+                    "PD vs 2^p oracle at r={r} j={j}: got {}, oracle {}",
+                    pd_single[j],
+                    oracle_phi[j]
+                );
+            }
+            for i in 0..p {
+                for j in 0..p {
+                    assert_eq!(
+                        inter_single[i * p + j].to_bits(),
+                        inter_single[j * p + i].to_bits(),
+                        "exact symmetry required"
+                    );
+                    assert!(
+                        (inter_single[i * p + j] - oracle_inter[i * p + j]).abs() <= 1e-12,
+                        "Inter vs 2^p oracle at r={r} ({i},{j}): got {}, oracle {}",
+                        inter_single[i * p + j],
+                        oracle_inter[i * p + j]
+                    );
+                }
+            }
+        }
+    }
+
+    // Verify ObliviousTree fast PathDependent with repeated split features + empty zero-cover cells.
+    let splits = vec![
+        ObliviousSplit::numerical(0, 0.0, true),
+        ObliviousSplit::numerical(1, -0.25, false),
+        ObliviousSplit::numerical(0, 0.5, true),
+        ObliviousSplit::numerical(2, 0.1, true),
+        ObliviousSplit::numerical(1, 0.4, true),
+    ];
+    let n_leaves = 1usize << splits.len();
+    let leaf_values: Vec<f64> = (0..n_leaves).map(|i| ((i as f64) * 0.37).sin()).collect();
+    let leaf_stats: Vec<ObliviousLeafStat> = (0..n_leaves)
+        .map(|i| {
+            if i.is_multiple_of(7) {
+                ObliviousLeafStat {
+                    sum_hess: 0.0,
+                    sample_count: 0,
+                }
+            } else {
+                ObliviousLeafStat {
+                    sum_hess: (1 + (i % 5)) as f64,
+                    sample_count: (1 + (i % 5)) as u32,
+                }
+            }
+        })
+        .collect();
+    let ob_tree = ObliviousTree::try_new(
+        4,
+        &splits,
+        &leaf_values,
+        1,
+        Vec::new(),
+        Some(leaf_stats),
+        None,
+    )
+    .expect("ob");
+    let ob_ens =
+        TreeEnsemble::from_oblivious(4, vec![0.2], PostTransform::Identity, 1, vec![ob_tree])
+            .expect("ob ens");
+    let ob_lin = TreeShapExplainer::new(
+        &ob_ens,
+        TreeShapConfig::new().with_algorithm(TreeShapAlgorithm::Linear),
+    )
+    .expect("ob lin");
+    let ob_pd = TreeShapExplainer::new(
+        &ob_ens,
+        TreeShapConfig::new().with_algorithm(TreeShapAlgorithm::PathDependent),
+    )
+    .expect("ob pd");
+    for x in [
+        [-0.5, -0.5, -0.5, 99.0],
+        [0.25, 0.1, 0.5, f64::NAN],
+        [0.8, 0.9, -0.2, 0.0],
+    ] {
+        let a = ob_lin.explain_row_f64(&x).expect("ob lin");
+        let b = ob_pd.explain_row_f64(&x).expect("ob pd");
+        for j in 0..=4 {
+            assert!(
+                (a[j] - b[j]).abs() <= 1e-12,
+                "Oblivious PD vs Linear mismatch at x={x:?} j={j}: lin={} pd={}",
+                a[j],
+                b[j]
+            );
+        }
+    }
+}

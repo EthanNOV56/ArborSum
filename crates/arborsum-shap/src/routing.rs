@@ -11,6 +11,7 @@ use crate::config::CoverSource;
 use crate::linear::{
     LinearEdgeTables, precompute_linear_edge_tables, precompute_oblivious_linear_edge_tables,
 };
+use crate::path_dependent::{FastPdTree, build_fast_pd_tree};
 
 /// Zero-copy per-row feature accessor monomorphized across dense and sparse matrix views.
 pub(crate) trait RowHandle: Copy {
@@ -719,6 +720,8 @@ pub(crate) struct CompiledShapTree {
     /// Precomputed division-free Gauss-Legendre edge quadrature tables (empty for
     /// `max_depth == 0` or interventional-only trees).
     pub linear_tables: LinearEdgeTables,
+    /// Pre-flattened pure-numerical hot-node table for fast scalar Path-Dependent TreeSHAP.
+    pub fast_pd: FastPdTree,
 }
 
 impl CompiledShapTree {
@@ -855,6 +858,16 @@ fn compile_with_leaf_covers(
         local_to_global.len(),
         max_depth,
     );
+    let fast_pd = build_fast_pd_tree(
+        nodes,
+        &linear_tables.internal_id,
+        &r_left,
+        &r_right,
+        &local_feat,
+        local_to_global.len(),
+        max_depth,
+        leaf_dim,
+    );
     let leaf_values = if leaf_dim == 1 {
         Vec::new()
     } else {
@@ -875,6 +888,7 @@ fn compile_with_leaf_covers(
         max_depth,
         expected_values,
         linear_tables,
+        fast_pd,
     })
 }
 
@@ -954,6 +968,8 @@ fn compile_oblivious_with_leaf_covers(
         &level_local_feat,
         local_to_global.len(),
     );
+    let oblivious_bounded =
+        leaf_dim == 1 && depth >= 1 && lv.iter().all(|v| v.is_finite() && v.abs() <= 1e150);
 
     Ok(CompiledShapTree {
         kind: CompiledTreeKind::Oblivious {
@@ -971,6 +987,11 @@ fn compile_oblivious_with_leaf_covers(
         max_depth: depth,
         expected_values,
         linear_tables,
+        fast_pd: FastPdTree {
+            nodes: Vec::new(),
+            has_rep: false,
+            oblivious_bounded,
+        },
     })
 }
 

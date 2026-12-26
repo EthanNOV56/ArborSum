@@ -22,6 +22,204 @@ const PD_FAST_MAX_DEPTH: usize = 32;
 /// Maximum per-tree distinct feature count handled by the `u64`-bitmask Path-Dependent fast path.
 const PD_FAST_MAX_LOCAL_FEATS: usize = 64;
 
+const PD_FLAG_DEFAULT_LEFT: u8 = 1 << 0;
+const PD_FLAG_STRICT_LT: u8 = 1 << 1;
+const PD_FLAG_LEFT_Z_ZERO: u8 = 1 << 2;
+const PD_FLAG_RIGHT_Z_ZERO: u8 = 1 << 3;
+const PD_FLAG_TWO_LEAF: u8 = 1 << 4;
+
+/// Pre-flattened cache-compact internal node (`56` bytes, <= 1 cache line) for pure-numerical,
+/// bounded-magnitude (`|leaf| <= 1e150`, `max_depth <= 32`) scalar `FlatTree` Path-Dependent
+/// TreeSHAP.
+///
+/// Bundles split metadata, both child cover ratios, inline child leaf values, compact child
+/// indices (`u32::MAX` for leaves), and static ancestor repeat slot `rep_slot` (`u8::MAX` if
+/// first appearance of `feature` on the root-to-node path, else exact slot `k < m`), reducing
+/// every internal node visit to ONE contiguous array index with zero `active_mask`, zero
+/// `feat_pos`, zero per-tree `x_local`/`phi_local` zeroing, and zero finiteness checks.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PdHotNode {
+    threshold: f64,
+    r_child: [f64; 2],
+    leaf_val: [f64; 2],
+    child: [u32; 2],
+    feature: u32,
+    rep_slot: u8,
+    flags: u8,
+}
+
+impl PdHotNode {
+    #[inline(always)]
+    fn eval_goes_left(&self, raw_val: f64) -> bool {
+        let cmp = if (self.flags & PD_FLAG_STRICT_LT) != 0 {
+            raw_val < self.threshold
+        } else {
+            raw_val <= self.threshold
+        };
+        cmp | (((self.flags & PD_FLAG_DEFAULT_LEFT) != 0) & raw_val.is_nan())
+    }
+}
+
+/// Pre-flattened Path-Dependent fast-path metadata stored on [`CompiledShapTree`].
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FastPdTree {
+    pub nodes: Vec<PdHotNode>,
+    pub has_rep: bool,
+    pub oblivious_bounded: bool,
+}
+
+/// Builds pre-flattened [`PdHotNode`]s for a pure-numerical, bounded-magnitude scalar `FlatTree`
+/// (`max_depth in 1..=32`). Returns an empty [`FastPdTree`] if ineligible so callers fall back
+/// cleanly to the general categorical / extreme-magnitude / deep walker.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_fast_pd_tree(
+    nodes: &[TreeNode],
+    internal_id: &[u32],
+    r_left: &[f64],
+    r_right: &[f64],
+    local_feat: &[u32],
+    num_local_feats: usize,
+    max_depth: usize,
+    leaf_dim: usize,
+) -> FastPdTree {
+    if leaf_dim != 1 || max_depth == 0 || max_depth > PD_FAST_MAX_DEPTH || nodes.is_empty() {
+        return FastPdTree::default();
+    }
+    if nodes[0].is_leaf() || internal_id.len() != nodes.len() {
+        return FastPdTree::default();
+    }
+    let eligible = nodes.iter().all(|n| {
+        if n.is_leaf() {
+            let v = n.leaf_value();
+            v.is_finite() && v.abs() <= 1e150
+        } else {
+            !n.is_categorical() && !n.is_zero_as_missing()
+        }
+    });
+    if !eligible {
+        return FastPdTree::default();
+    }
+
+    let num_internal = nodes.iter().filter(|n| !n.is_leaf()).count();
+    let mut out = vec![
+        PdHotNode {
+            threshold: 0.0,
+            r_child: [0.0; 2],
+            leaf_val: [0.0; 2],
+            child: [u32::MAX; 2],
+            feature: 0,
+            rep_slot: u8::MAX,
+            flags: 0,
+        };
+        num_internal
+    ];
+
+    // Static DFS to assign exact root-to-node `rep_slot` (slot index `k < m` when `lf` already
+    // appeared as an ancestor, else `u8::MAX`).
+    let mut slot_by_lf = vec![u8::MAX; num_local_feats.max(1)];
+    let mut has_rep = false;
+    // Stack entries: (node_idx, m_depth, prev_slot, stage)
+    let mut stack: Vec<(usize, u8, u8, u8)> = Vec::with_capacity(max_depth + 1);
+    stack.push((0, 0, u8::MAX, 0));
+
+    while let Some((node_idx, m, prev_slot, stage)) = stack.last_mut() {
+        let idx = *node_idx;
+        let node = &nodes[idx];
+        let lf = local_feat[idx] as usize;
+        match *stage {
+            0 => {
+                let cur_m = *m;
+                let existing = slot_by_lf[lf];
+                *prev_slot = existing;
+                if existing != u8::MAX {
+                    has_rep = true;
+                } else {
+                    slot_by_lf[lf] = cur_m;
+                }
+
+                let id = internal_id[idx] as usize;
+                let lc = node.left_child as usize;
+                let rc = node.right_child() as usize;
+                let lc_node = &nodes[lc];
+                let rc_node = &nodes[rc];
+                let (left_child, left_val) = if lc_node.is_leaf() {
+                    (u32::MAX, lc_node.leaf_value())
+                } else {
+                    (internal_id[lc], 0.0)
+                };
+                let (right_child, right_val) = if rc_node.is_leaf() {
+                    (u32::MAX, rc_node.leaf_value())
+                } else {
+                    (internal_id[rc], 0.0)
+                };
+
+                let mut flags = 0u8;
+                if node.default_left() {
+                    flags |= PD_FLAG_DEFAULT_LEFT;
+                }
+                if node.is_strict_lt() {
+                    flags |= PD_FLAG_STRICT_LT;
+                }
+                if r_left[idx] == 0.0 {
+                    flags |= PD_FLAG_LEFT_Z_ZERO;
+                }
+                if r_right[idx] == 0.0 {
+                    flags |= PD_FLAG_RIGHT_Z_ZERO;
+                }
+                if left_child == u32::MAX && right_child == u32::MAX {
+                    flags |= PD_FLAG_TWO_LEAF;
+                }
+
+                out[id] = PdHotNode {
+                    threshold: node.threshold(),
+                    r_child: [r_left[idx], r_right[idx]],
+                    leaf_val: [left_val, right_val],
+                    child: [left_child, right_child],
+                    feature: node.feature,
+                    rep_slot: existing,
+                    flags,
+                };
+
+                *stage = 1;
+                let next_m = if existing == u8::MAX {
+                    cur_m + 1
+                } else {
+                    cur_m
+                };
+                if !lc_node.is_leaf() {
+                    stack.push((lc, next_m, u8::MAX, 0));
+                }
+            }
+            1 => {
+                let cur_m = *m;
+                let existing = *prev_slot;
+                *stage = 2;
+                let rc = node.right_child() as usize;
+                if !nodes[rc].is_leaf() {
+                    let next_m = if existing == u8::MAX {
+                        cur_m + 1
+                    } else {
+                        cur_m
+                    };
+                    stack.push((rc, next_m, u8::MAX, 0));
+                }
+            }
+            _ => {
+                if *prev_slot == u8::MAX {
+                    slot_by_lf[lf] = u8::MAX;
+                }
+                stack.pop();
+            }
+        }
+    }
+
+    FastPdTree {
+        nodes: out,
+        has_rep,
+        oblivious_bounded: false,
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn dot_cold(a: &[f64], b: &[f64]) -> Result<f64> {
@@ -359,6 +557,870 @@ fn accumulate_leaf_vector(
             out_row[k * out_stride + feat] += vk * u_r;
         }
     }
+    Ok(())
+}
+
+/// Stack-resident state for the pre-flattened pure-numerical [`PdHotNode`] Path-Dependent
+/// TreeSHAP walker (`max_depth < CAP`, bounded finite leaves `|v| <= 1e150`, zero `x_local` /
+/// `phi_local` / `feat_pos` zeroing, zero `active_mask`, zero finiteness checks).
+struct PdHotState<'a, const CAP: usize, R: RowHandle> {
+    nodes: &'a [PdHotNode],
+    beta_weights: &'a BetaWeightTable,
+    row: R,
+    phi: &'a mut [f64],
+    path_feat: [u32; CAP],
+    path_z: [f64; CAP],
+}
+
+/// Multi-feature ILP downward polynomial unwind writing directly to `st.phi[path_feat[k]]`.
+#[inline(always)]
+fn accumulate_unwound_hot<const CAP: usize, R: RowHandle>(
+    st: &mut PdHotState<'_, CAP, R>,
+    m: usize,
+    hot_mask: u64,
+    s_cold: f64,
+    scale: f64,
+    w_vec: &[f64],
+    coeffs: &[f64; CAP],
+) {
+    let mut cmask = (!hot_mask) & ((1u64 << m) - 1);
+    while cmask != 0 {
+        let k = cmask.trailing_zeros() as usize;
+        st.phi[st.path_feat[k] as usize] += s_cold;
+        cmask &= cmask - 1;
+    }
+
+    let mut hmask = hot_mask;
+    if hmask == 0 {
+        return;
+    }
+
+    let c_m = coeffs[m];
+    let w_last = w_vec[m - 1];
+    let c_inner = &coeffs[1..m];
+    let w_inner = &w_vec[..m - 1];
+    let mut rem = hmask.count_ones();
+
+    while rem >= 4 {
+        let k0 = hmask.trailing_zeros() as usize;
+        hmask &= hmask - 1;
+        let k1 = hmask.trailing_zeros() as usize;
+        hmask &= hmask - 1;
+        let k2 = hmask.trailing_zeros() as usize;
+        hmask &= hmask - 1;
+        let k3 = hmask.trailing_zeros() as usize;
+        hmask &= hmask - 1;
+        rem -= 4;
+
+        let z0 = st.path_z[k0];
+        let z1 = st.path_z[k1];
+        let z2 = st.path_z[k2];
+        let z3 = st.path_z[k3];
+        let mut q0 = c_m;
+        let mut q1 = c_m;
+        let mut q2 = c_m;
+        let mut q3 = c_m;
+        let a_init = w_last * c_m;
+        let mut a0 = a_init;
+        let mut a1 = a_init;
+        let mut a2 = a_init;
+        let mut a3 = a_init;
+
+        for (&ci1, &wi) in c_inner.iter().zip(w_inner).rev() {
+            q0 = ci1 - z0 * q0;
+            q1 = ci1 - z1 * q1;
+            q2 = ci1 - z2 * q2;
+            q3 = ci1 - z3 * q3;
+            a0 += wi * q0;
+            a1 += wi * q1;
+            a2 += wi * q2;
+            a3 += wi * q3;
+        }
+
+        st.phi[st.path_feat[k0] as usize] += scale * (1.0 - z0) * a0;
+        st.phi[st.path_feat[k1] as usize] += scale * (1.0 - z1) * a1;
+        st.phi[st.path_feat[k2] as usize] += scale * (1.0 - z2) * a2;
+        st.phi[st.path_feat[k3] as usize] += scale * (1.0 - z3) * a3;
+    }
+
+    if rem == 3 {
+        let k0 = hmask.trailing_zeros() as usize;
+        hmask &= hmask - 1;
+        let k1 = hmask.trailing_zeros() as usize;
+        hmask &= hmask - 1;
+        let k2 = hmask.trailing_zeros() as usize;
+
+        let z0 = st.path_z[k0];
+        let z1 = st.path_z[k1];
+        let z2 = st.path_z[k2];
+        let mut q0 = c_m;
+        let mut q1 = c_m;
+        let mut q2 = c_m;
+        let a_init = w_last * c_m;
+        let mut a0 = a_init;
+        let mut a1 = a_init;
+        let mut a2 = a_init;
+
+        for (&ci1, &wi) in c_inner.iter().zip(w_inner).rev() {
+            q0 = ci1 - z0 * q0;
+            q1 = ci1 - z1 * q1;
+            q2 = ci1 - z2 * q2;
+            a0 += wi * q0;
+            a1 += wi * q1;
+            a2 += wi * q2;
+        }
+
+        st.phi[st.path_feat[k0] as usize] += scale * (1.0 - z0) * a0;
+        st.phi[st.path_feat[k1] as usize] += scale * (1.0 - z1) * a1;
+        st.phi[st.path_feat[k2] as usize] += scale * (1.0 - z2) * a2;
+    } else if rem == 2 {
+        let k0 = hmask.trailing_zeros() as usize;
+        hmask &= hmask - 1;
+        let k1 = hmask.trailing_zeros() as usize;
+
+        let z0 = st.path_z[k0];
+        let z1 = st.path_z[k1];
+        let mut q0 = c_m;
+        let mut q1 = c_m;
+        let a_init = w_last * c_m;
+        let mut a0 = a_init;
+        let mut a1 = a_init;
+
+        for (&ci1, &wi) in c_inner.iter().zip(w_inner).rev() {
+            q0 = ci1 - z0 * q0;
+            q1 = ci1 - z1 * q1;
+            a0 += wi * q0;
+            a1 += wi * q1;
+        }
+
+        st.phi[st.path_feat[k0] as usize] += scale * (1.0 - z0) * a0;
+        st.phi[st.path_feat[k1] as usize] += scale * (1.0 - z1) * a1;
+    } else if rem == 1 {
+        let k0 = hmask.trailing_zeros() as usize;
+        let z0 = st.path_z[k0];
+        let mut q0 = c_m;
+        let mut a0 = w_last * c_m;
+        for (&ci1, &wi) in c_inner.iter().zip(w_inner).rev() {
+            q0 = ci1 - z0 * q0;
+            a0 += wi * q0;
+        }
+        st.phi[st.path_feat[k0] as usize] += scale * (1.0 - z0) * a0;
+    }
+}
+
+#[inline(always)]
+fn accumulate_leaf_hot<const CAP: usize, R: RowHandle>(
+    st: &mut PdHotState<'_, CAP, R>,
+    m: usize,
+    hot_mask: u64,
+    coeffs: &[f64; CAP],
+    v_leaf: f64,
+) {
+    if m == 0 || v_leaf == 0.0 {
+        return;
+    }
+    let w_row = st.beta_weights.row(m);
+    let all_hot_mask = (1u64 << m) - 1;
+    let s_cold = if hot_mask != all_hot_mask {
+        -v_leaf * dot_small_inline(w_row, coeffs, m)
+    } else {
+        0.0
+    };
+    accumulate_unwound_hot(st, m, hot_mask, s_cold, v_leaf, w_row, coeffs);
+}
+
+/// Out-of-line repeated-feature handler (`n.rep_slot != u8::MAX`) that unwinds `(z_old * x + y)`
+/// ONCE and reuses `q_tmp` across both hot and cold children.
+#[inline(never)]
+fn walk_pd_hot_repeated<const CAP: usize, R: RowHandle>(
+    st: &mut PdHotState<'_, CAP, R>,
+    n: &PdHotNode,
+    hot_dir: usize,
+    cold_dir: usize,
+    m: usize,
+    hot_mask: u64,
+    coeffs: &[f64; CAP],
+) {
+    let k = n.rep_slot as usize;
+    let z_old = st.path_z[k];
+    let o_old = ((hot_mask >> k) & 1) != 0;
+    let hot_child = n.child[hot_dir];
+    let cold_child = n.child[cold_dir];
+    let z_hot = n.r_child[hot_dir];
+    let z_cold = n.r_child[cold_dir];
+
+    if !o_old {
+        let z_new_hot = z_old * z_hot;
+        if z_new_hot != 0.0 {
+            let mut c_child = [0.0_f64; CAP];
+            for i in 0..=m {
+                c_child[i] = z_hot * coeffs[i];
+            }
+            st.path_z[k] = z_new_hot;
+            if hot_child == u32::MAX {
+                accumulate_leaf_hot(st, m, hot_mask, &c_child, n.leaf_val[hot_dir]);
+            } else {
+                walk_pd_hot::<CAP, true, R>(st, hot_child as usize, m, hot_mask, &c_child);
+            }
+        }
+        let z_new_cold = z_old * z_cold;
+        if z_new_cold != 0.0 {
+            let mut c_child = [0.0_f64; CAP];
+            for i in 0..=m {
+                c_child[i] = z_cold * coeffs[i];
+            }
+            st.path_z[k] = z_new_cold;
+            if cold_child == u32::MAX {
+                accumulate_leaf_hot(st, m, hot_mask, &c_child, n.leaf_val[cold_dir]);
+            } else {
+                walk_pd_hot::<CAP, true, R>(st, cold_child as usize, m, hot_mask, &c_child);
+            }
+        }
+        st.path_z[k] = z_old;
+        return;
+    }
+
+    // Unwind `(z_old * x + y)` ONCE and reuse `q_tmp[0..m]` for both hot and cold children.
+    let mut q_tmp = [0.0_f64; CAP];
+    q_tmp[m - 1] = coeffs[m];
+    for i in (0..m - 1).rev() {
+        q_tmp[i] = coeffs[i + 1] - z_old * q_tmp[i + 1];
+    }
+
+    // Hot child: `o_new = true`, `z_new = z_old * z_hot`.
+    let z_new_hot = z_old * z_hot;
+    let mut c_hot = [0.0_f64; CAP];
+    c_hot[0] = z_new_hot * q_tmp[0];
+    for i in 1..m {
+        c_hot[i] = z_new_hot * q_tmp[i] + q_tmp[i - 1];
+    }
+    c_hot[m] = q_tmp[m - 1];
+    st.path_z[k] = z_new_hot;
+    if hot_child == u32::MAX {
+        accumulate_leaf_hot(st, m, hot_mask, &c_hot, n.leaf_val[hot_dir]);
+    } else {
+        walk_pd_hot::<CAP, true, R>(st, hot_child as usize, m, hot_mask, &c_hot);
+    }
+
+    // Cold child: `o_new = false`, `z_new = z_old * z_cold`.
+    let z_new_cold = z_old * z_cold;
+    if z_new_cold != 0.0 {
+        let mut c_cold = [0.0_f64; CAP];
+        for i in 0..m {
+            c_cold[i] = z_new_cold * q_tmp[i];
+        }
+        let next_hot = hot_mask & !(1u64 << k);
+        st.path_z[k] = z_new_cold;
+        if cold_child == u32::MAX {
+            accumulate_leaf_hot(st, m, next_hot, &c_cold, n.leaf_val[cold_dir]);
+        } else {
+            walk_pd_hot::<CAP, true, R>(st, cold_child as usize, m, next_hot, &c_cold);
+        }
+    }
+
+    st.path_z[k] = z_old;
+}
+
+/// Pre-flattened branchless recursive Path-Dependent DFS on [`PdHotNode`]s:
+/// - Single array index `st.nodes[id]` per internal node with inline leaf values.
+/// - Branchless `hot_dir`/`cold_dir` with specialized `o_e == true` / `o_e == false` edges.
+/// - Algebraic leaf fusion for two-leaf parents, hot-leaf children, AND cold-leaf children
+///   (no leaf child ever extends a polynomial to degree `m + 1`).
+fn walk_pd_hot<const CAP: usize, const HAS_REP: bool, R: RowHandle>(
+    st: &mut PdHotState<'_, CAP, R>,
+    id: usize,
+    m: usize,
+    hot_mask: u64,
+    coeffs: &[f64; CAP],
+) {
+    let n = &st.nodes[id];
+    let val = st.row.feature_f64(n.feature as usize);
+    let hot_dir = usize::from(!n.eval_goes_left(val));
+    let cold_dir = hot_dir ^ 1;
+
+    if HAS_REP && n.rep_slot != u8::MAX {
+        walk_pd_hot_repeated::<CAP, R>(st, n, hot_dir, cold_dir, m, hot_mask, coeffs);
+        return;
+    }
+
+    let hot_child = n.child[hot_dir];
+    let cold_child = n.child[cold_dir];
+    let z_hot = n.r_child[hot_dir];
+    let z_cold = n.r_child[cold_dir];
+    let cold_z_zero = ((n.flags >> (2 + cold_dir)) & 1) != 0;
+
+    // Case 1: Both children are leaves (Two-Leaf Parent Fusion, valid even when `z_cold == 0.0`).
+    if (n.flags & PD_FLAG_TWO_LEAF) != 0 {
+        let v_hot = n.leaf_val[hot_dir];
+        let v_cold = n.leaf_val[cold_dir];
+        let m_next = m + 1;
+        let w_next = st.beta_weights.row(m_next);
+        let all_hot_mask = (1u64 << m) - 1;
+        let has_cold = hot_mask != all_hot_mask;
+
+        if m == 0 {
+            st.phi[n.feature as usize] += (v_hot * (1.0 - z_hot) - v_cold * z_cold) * coeffs[0];
+            return;
+        }
+
+        // Fuse `d_u = sum_{i=0}^{m} w_next[i] * coeffs[i]` and `d_shift = sum_{i=0}^{m-1} w_next[i+1] * coeffs[i]`
+        // in a single pass when cold ancestors exist, avoiding a second pass over `w_eff`.
+        let mut d_u = 0.0_f64;
+        let mut d_shift = 0.0_f64;
+        if has_cold {
+            for i in 0..m {
+                let ci = coeffs[i];
+                d_u += w_next[i] * ci;
+                d_shift += w_next[i + 1] * ci;
+            }
+            d_u += w_next[m] * coeffs[m];
+        } else {
+            d_u = dot_small_inline(w_next, coeffs, m_next);
+        }
+        st.phi[n.feature as usize] += (v_hot * (1.0 - z_hot) - v_cold * z_cold) * d_u;
+
+        let a = v_hot * z_hot + v_cold * z_cold;
+        let b = v_hot;
+        let s_cold_fused = if has_cold {
+            -(a * d_u + b * d_shift)
+        } else {
+            0.0
+        };
+        if hot_mask == 0 {
+            for k in 0..m {
+                st.phi[st.path_feat[k] as usize] += s_cold_fused;
+            }
+            return;
+        }
+        let mut w_eff = [0.0_f64; CAP];
+        for i in 0..m {
+            w_eff[i] = a * w_next[i] + b * w_next[i + 1];
+        }
+        accumulate_unwound_hot(st, m, hot_mask, s_cold_fused, 1.0, &w_eff[..m], coeffs);
+        return;
+    }
+
+    // Case 2: Hot child is a leaf, cold child is internal — accumulate hot leaf on degree-`m`.
+    if hot_child == u32::MAX {
+        let v_hot = n.leaf_val[hot_dir];
+        if v_hot != 0.0 {
+            if m == 0 {
+                st.phi[n.feature as usize] += v_hot * (1.0 - z_hot) * coeffs[0];
+            } else {
+                let m_next = m + 1;
+                let w_next = st.beta_weights.row(m_next);
+                let all_hot_mask = (1u64 << m) - 1;
+                let has_cold = hot_mask != all_hot_mask;
+                let mut d_u = 0.0_f64;
+                let mut d_shift = 0.0_f64;
+                if has_cold {
+                    for i in 0..m {
+                        let ci = coeffs[i];
+                        d_u += w_next[i] * ci;
+                        d_shift += w_next[i + 1] * ci;
+                    }
+                    d_u += w_next[m] * coeffs[m];
+                } else {
+                    d_u = dot_small_inline(w_next, coeffs, m_next);
+                }
+                st.phi[n.feature as usize] += v_hot * (1.0 - z_hot) * d_u;
+                let a = v_hot * z_hot;
+                let b = v_hot;
+                let s_cold_hot = if has_cold {
+                    -(a * d_u + b * d_shift)
+                } else {
+                    0.0
+                };
+                if hot_mask == 0 {
+                    for k in 0..m {
+                        st.phi[st.path_feat[k] as usize] += s_cold_hot;
+                    }
+                } else {
+                    let mut w_eff = [0.0_f64; CAP];
+                    for i in 0..m {
+                        w_eff[i] = a * w_next[i] + b * w_next[i + 1];
+                    }
+                    accumulate_unwound_hot(st, m, hot_mask, s_cold_hot, 1.0, &w_eff[..m], coeffs);
+                }
+            }
+        }
+        if !cold_z_zero {
+            let mut c_cold = [0.0_f64; CAP];
+            for i in 0..=m {
+                c_cold[i] = z_cold * coeffs[i];
+            }
+            st.path_feat[m] = n.feature;
+            st.path_z[m] = z_cold;
+            walk_pd_hot::<CAP, HAS_REP, R>(st, cold_child as usize, m + 1, hot_mask, &c_cold);
+        }
+        return;
+    }
+
+    // Case 3: Cold child is a leaf, hot child is internal — accumulate cold leaf on degree-`m`.
+    if cold_child == u32::MAX {
+        if !cold_z_zero {
+            let v_cold = n.leaf_val[cold_dir];
+            if v_cold != 0.0 {
+                let vz = v_cold * z_cold;
+                let m_next = m + 1;
+                let w_next = st.beta_weights.row(m_next);
+                let s_cold = -vz * dot_small_inline(w_next, coeffs, m_next);
+                st.phi[n.feature as usize] += s_cold;
+                if m > 0 {
+                    accumulate_unwound_hot(st, m, hot_mask, s_cold, vz, &w_next[..m], coeffs);
+                }
+            }
+        }
+        let mut c_hot = [0.0_f64; CAP];
+        c_hot[0] = z_hot * coeffs[0];
+        for i in 1..=m {
+            c_hot[i] = z_hot * coeffs[i] + coeffs[i - 1];
+        }
+        c_hot[m + 1] = coeffs[m];
+        st.path_feat[m] = n.feature;
+        st.path_z[m] = z_hot;
+        walk_pd_hot::<CAP, HAS_REP, R>(
+            st,
+            hot_child as usize,
+            m + 1,
+            hot_mask | (1u64 << m),
+            &c_hot,
+        );
+        return;
+    }
+
+    // Case 4: Both children are internal.
+    let mut c_hot = [0.0_f64; CAP];
+    c_hot[0] = z_hot * coeffs[0];
+    for i in 1..=m {
+        c_hot[i] = z_hot * coeffs[i] + coeffs[i - 1];
+    }
+    c_hot[m + 1] = coeffs[m];
+    st.path_feat[m] = n.feature;
+    st.path_z[m] = z_hot;
+    walk_pd_hot::<CAP, HAS_REP, R>(
+        st,
+        hot_child as usize,
+        m + 1,
+        hot_mask | (1u64 << m),
+        &c_hot,
+    );
+
+    if !cold_z_zero {
+        let mut c_cold = [0.0_f64; CAP];
+        for i in 0..=m {
+            c_cold[i] = z_cold * coeffs[i];
+        }
+        st.path_z[m] = z_cold;
+        walk_pd_hot::<CAP, HAS_REP, R>(st, cold_child as usize, m + 1, hot_mask, &c_cold);
+    }
+}
+
+#[inline]
+fn eval_tree_pd_hot_cap<const CAP: usize, R: RowHandle>(
+    nodes: &[PdHotNode],
+    has_rep: bool,
+    row: R,
+    beta_weights: &BetaWeightTable,
+    phi: &mut [f64],
+) {
+    let mut st = PdHotState::<CAP, R> {
+        nodes,
+        beta_weights,
+        row,
+        phi,
+        path_feat: [0u32; CAP],
+        path_z: [0.0_f64; CAP],
+    };
+    let mut root_coeffs = [0.0_f64; CAP];
+    root_coeffs[0] = 1.0;
+    if has_rep {
+        walk_pd_hot::<CAP, true, R>(&mut st, 0, 0, 0, &root_coeffs);
+    } else {
+        walk_pd_hot::<CAP, false, R>(&mut st, 0, 0, 0, &root_coeffs);
+    }
+}
+
+#[inline]
+fn eval_tree_pd_hot<R: RowHandle>(
+    tree: &CompiledShapTree,
+    row: R,
+    beta_weights: &BetaWeightTable,
+    phi: &mut [f64],
+) {
+    let nodes = &tree.fast_pd.nodes;
+    let has_rep = tree.fast_pd.has_rep;
+    match tree.max_depth {
+        0..=8 => eval_tree_pd_hot_cap::<9, R>(nodes, has_rep, row, beta_weights, phi),
+        9..=16 => eval_tree_pd_hot_cap::<17, R>(nodes, has_rep, row, beta_weights, phi),
+        _ => eval_tree_pd_hot_cap::<33, R>(nodes, has_rep, row, beta_weights, phi),
+    }
+}
+
+/// Stack-resident state for fast scalar [`ObliviousTree`] Path-Dependent TreeSHAP with hoisted
+/// level routing and penultimate-level two-leaf parent fusion.
+struct ObliviousPdFastState<'a, const CAP: usize> {
+    depth: usize,
+    num_internal: usize,
+    r_left: &'a [f64],
+    r_right: &'a [f64],
+    leaf_values: &'a [f64],
+    beta_weights: &'a BetaWeightTable,
+    level_go_left: [bool; MAX_OBLIVIOUS_DEPTH],
+    level_feat: [u32; MAX_OBLIVIOUS_DEPTH],
+    level_rep_slot: [u8; MAX_OBLIVIOUS_DEPTH],
+    phi: &'a mut [f64],
+    path_feat: [u32; CAP],
+    path_z: [f64; CAP],
+}
+
+#[inline(always)]
+fn accumulate_unwound_oblivious<const CAP: usize>(
+    st: &mut ObliviousPdFastState<'_, CAP>,
+    m: usize,
+    hot_mask: u64,
+    s_cold: f64,
+    scale: f64,
+    w_vec: &[f64],
+    coeffs: &[f64; CAP],
+) {
+    let mut cmask = (!hot_mask) & ((1u64 << m) - 1);
+    while cmask != 0 {
+        let k = cmask.trailing_zeros() as usize;
+        st.phi[st.path_feat[k] as usize] += s_cold;
+        cmask &= cmask - 1;
+    }
+
+    let mut hmask = hot_mask;
+    if hmask == 0 {
+        return;
+    }
+
+    let c_m = coeffs[m];
+    let w_last = w_vec[m - 1];
+    let c_inner = &coeffs[1..m];
+    let w_inner = &w_vec[..m - 1];
+    let mut rem = hmask.count_ones();
+
+    while rem >= 4 {
+        let k0 = hmask.trailing_zeros() as usize;
+        hmask &= hmask - 1;
+        let k1 = hmask.trailing_zeros() as usize;
+        hmask &= hmask - 1;
+        let k2 = hmask.trailing_zeros() as usize;
+        hmask &= hmask - 1;
+        let k3 = hmask.trailing_zeros() as usize;
+        hmask &= hmask - 1;
+        rem -= 4;
+
+        let z0 = st.path_z[k0];
+        let z1 = st.path_z[k1];
+        let z2 = st.path_z[k2];
+        let z3 = st.path_z[k3];
+        let mut q0 = c_m;
+        let mut q1 = c_m;
+        let mut q2 = c_m;
+        let mut q3 = c_m;
+        let a_init = w_last * c_m;
+        let mut a0 = a_init;
+        let mut a1 = a_init;
+        let mut a2 = a_init;
+        let mut a3 = a_init;
+
+        for (&ci1, &wi) in c_inner.iter().zip(w_inner).rev() {
+            q0 = ci1 - z0 * q0;
+            q1 = ci1 - z1 * q1;
+            q2 = ci1 - z2 * q2;
+            q3 = ci1 - z3 * q3;
+            a0 += wi * q0;
+            a1 += wi * q1;
+            a2 += wi * q2;
+            a3 += wi * q3;
+        }
+
+        st.phi[st.path_feat[k0] as usize] += scale * (1.0 - z0) * a0;
+        st.phi[st.path_feat[k1] as usize] += scale * (1.0 - z1) * a1;
+        st.phi[st.path_feat[k2] as usize] += scale * (1.0 - z2) * a2;
+        st.phi[st.path_feat[k3] as usize] += scale * (1.0 - z3) * a3;
+    }
+
+    while hmask != 0 {
+        let k0 = hmask.trailing_zeros() as usize;
+        hmask &= hmask - 1;
+        let z0 = st.path_z[k0];
+        let mut q0 = c_m;
+        let mut a0 = w_last * c_m;
+        for (&ci1, &wi) in c_inner.iter().zip(w_inner).rev() {
+            q0 = ci1 - z0 * q0;
+            a0 += wi * q0;
+        }
+        st.phi[st.path_feat[k0] as usize] += scale * (1.0 - z0) * a0;
+    }
+}
+
+#[inline(always)]
+fn accumulate_leaf_oblivious<const CAP: usize>(
+    st: &mut ObliviousPdFastState<'_, CAP>,
+    m: usize,
+    hot_mask: u64,
+    coeffs: &[f64; CAP],
+    v_leaf: f64,
+) {
+    if m == 0 || v_leaf == 0.0 {
+        return;
+    }
+    let w_row = st.beta_weights.row(m);
+    let all_hot_mask = (1u64 << m) - 1;
+    let s_cold = if hot_mask != all_hot_mask {
+        -v_leaf * dot_small_inline(w_row, coeffs, m)
+    } else {
+        0.0
+    };
+    accumulate_unwound_oblivious(st, m, hot_mask, s_cold, v_leaf, w_row, coeffs);
+}
+
+fn walk_oblivious_pd_fast<const CAP: usize>(
+    st: &mut ObliviousPdFastState<'_, CAP>,
+    node_idx: usize,
+    level: usize,
+    m: usize,
+    hot_mask: u64,
+    coeffs: &[f64; CAP],
+) {
+    let go_left = st.level_go_left[level];
+    let feat = st.level_feat[level];
+    let rep_slot = st.level_rep_slot[level];
+    let left_idx = 2 * node_idx + 1;
+    let right_idx = 2 * node_idx + 2;
+    let (hot_idx, cold_idx, z_hot, z_cold) = if go_left {
+        (
+            left_idx,
+            right_idx,
+            st.r_left[node_idx],
+            st.r_right[node_idx],
+        )
+    } else {
+        (
+            right_idx,
+            left_idx,
+            st.r_right[node_idx],
+            st.r_left[node_idx],
+        )
+    };
+    let is_penultimate = level + 1 == st.depth;
+
+    if rep_slot == u8::MAX {
+        if is_penultimate {
+            let v_hot = st.leaf_values[hot_idx - st.num_internal];
+            let v_cold = st.leaf_values[cold_idx - st.num_internal];
+            let m_next = m + 1;
+            let w_next = st.beta_weights.row(m_next);
+            let d_u = dot_small_inline(w_next, coeffs, m_next);
+            st.phi[feat as usize] += (v_hot * (1.0 - z_hot) - v_cold * z_cold) * d_u;
+            if m > 0 {
+                let a = v_hot * z_hot + v_cold * z_cold;
+                let b = v_hot;
+                let mut w_eff = [0.0_f64; CAP];
+                for i in 0..m {
+                    w_eff[i] = a * w_next[i] + b * w_next[i + 1];
+                }
+                let all_hot_mask = (1u64 << m) - 1;
+                let s_cold_fused = if hot_mask != all_hot_mask {
+                    -(dot_small_inline(&w_eff, coeffs, m) + a * w_next[m] * coeffs[m])
+                } else {
+                    0.0
+                };
+                accumulate_unwound_oblivious(
+                    st,
+                    m,
+                    hot_mask,
+                    s_cold_fused,
+                    1.0,
+                    &w_eff[..m],
+                    coeffs,
+                );
+            }
+            return;
+        }
+
+        let mut c_hot = [0.0_f64; CAP];
+        c_hot[0] = z_hot * coeffs[0];
+        for i in 1..=m {
+            c_hot[i] = z_hot * coeffs[i] + coeffs[i - 1];
+        }
+        c_hot[m + 1] = coeffs[m];
+        st.path_feat[m] = feat;
+        st.path_z[m] = z_hot;
+        walk_oblivious_pd_fast::<CAP>(
+            st,
+            hot_idx,
+            level + 1,
+            m + 1,
+            hot_mask | (1u64 << m),
+            &c_hot,
+        );
+
+        if z_cold != 0.0 {
+            let mut c_cold = [0.0_f64; CAP];
+            for i in 0..=m {
+                c_cold[i] = z_cold * coeffs[i];
+            }
+            st.path_z[m] = z_cold;
+            walk_oblivious_pd_fast::<CAP>(st, cold_idx, level + 1, m + 1, hot_mask, &c_cold);
+        }
+        return;
+    }
+
+    // Repeated feature at `level` (slot `k = rep_slot`).
+    let k = rep_slot as usize;
+    let z_old = st.path_z[k];
+    let o_old = ((hot_mask >> k) & 1) != 0;
+
+    if !o_old {
+        let z_new_hot = z_old * z_hot;
+        if z_new_hot != 0.0 {
+            let mut c_child = [0.0_f64; CAP];
+            for i in 0..=m {
+                c_child[i] = z_hot * coeffs[i];
+            }
+            st.path_z[k] = z_new_hot;
+            if is_penultimate {
+                accumulate_leaf_oblivious(
+                    st,
+                    m,
+                    hot_mask,
+                    &c_child,
+                    st.leaf_values[hot_idx - st.num_internal],
+                );
+            } else {
+                walk_oblivious_pd_fast::<CAP>(st, hot_idx, level + 1, m, hot_mask, &c_child);
+            }
+        }
+        let z_new_cold = z_old * z_cold;
+        if z_new_cold != 0.0 {
+            let mut c_child = [0.0_f64; CAP];
+            for i in 0..=m {
+                c_child[i] = z_cold * coeffs[i];
+            }
+            st.path_z[k] = z_new_cold;
+            if is_penultimate {
+                accumulate_leaf_oblivious(
+                    st,
+                    m,
+                    hot_mask,
+                    &c_child,
+                    st.leaf_values[cold_idx - st.num_internal],
+                );
+            } else {
+                walk_oblivious_pd_fast::<CAP>(st, cold_idx, level + 1, m, hot_mask, &c_child);
+            }
+        }
+        st.path_z[k] = z_old;
+        return;
+    }
+
+    let mut q_tmp = [0.0_f64; CAP];
+    q_tmp[m - 1] = coeffs[m];
+    for i in (0..m - 1).rev() {
+        q_tmp[i] = coeffs[i + 1] - z_old * q_tmp[i + 1];
+    }
+
+    let z_new_hot = z_old * z_hot;
+    let mut c_hot = [0.0_f64; CAP];
+    c_hot[0] = z_new_hot * q_tmp[0];
+    for i in 1..m {
+        c_hot[i] = z_new_hot * q_tmp[i] + q_tmp[i - 1];
+    }
+    c_hot[m] = q_tmp[m - 1];
+    st.path_z[k] = z_new_hot;
+    if is_penultimate {
+        accumulate_leaf_oblivious(
+            st,
+            m,
+            hot_mask,
+            &c_hot,
+            st.leaf_values[hot_idx - st.num_internal],
+        );
+    } else {
+        walk_oblivious_pd_fast::<CAP>(st, hot_idx, level + 1, m, hot_mask, &c_hot);
+    }
+
+    let z_new_cold = z_old * z_cold;
+    if z_new_cold != 0.0 {
+        let mut c_cold = [0.0_f64; CAP];
+        for i in 0..m {
+            c_cold[i] = z_new_cold * q_tmp[i];
+        }
+        let next_hot = hot_mask & !(1u64 << k);
+        st.path_z[k] = z_new_cold;
+        if is_penultimate {
+            accumulate_leaf_oblivious(
+                st,
+                m,
+                next_hot,
+                &c_cold,
+                st.leaf_values[cold_idx - st.num_internal],
+            );
+        } else {
+            walk_oblivious_pd_fast::<CAP>(st, cold_idx, level + 1, m, next_hot, &c_cold);
+        }
+    }
+    st.path_z[k] = z_old;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_oblivious_pd_fast_cap<const CAP: usize, R: RowHandle>(
+    tree_depth: usize,
+    splits: &[ObliviousSplit],
+    leaf_values: &[f64],
+    cat_bitsets: &[u64],
+    r_left: &[f64],
+    r_right: &[f64],
+    row: R,
+    beta_weights: &BetaWeightTable,
+    phi: &mut [f64],
+) -> Result<()> {
+    let mut level_go_left = [false; MAX_OBLIVIOUS_DEPTH];
+    eval_oblivious_levels_goes_left(splits, cat_bitsets, row, &mut level_go_left)?;
+
+    let mut level_feat = [0u32; MAX_OBLIVIOUS_DEPTH];
+    let mut level_rep_slot = [u8::MAX; MAX_OBLIVIOUS_DEPTH];
+    let mut seen_feats = [0u32; MAX_OBLIVIOUS_DEPTH];
+    let mut seen_len = 0usize;
+    for (lvl, split) in splits.iter().enumerate() {
+        let f = split.feature;
+        level_feat[lvl] = f;
+        let mut found = u8::MAX;
+        for (slot, &sf) in seen_feats.iter().enumerate().take(seen_len) {
+            if sf == f {
+                found = slot as u8;
+                break;
+            }
+        }
+        if found == u8::MAX {
+            seen_feats[seen_len] = f;
+            seen_len += 1;
+        }
+        level_rep_slot[lvl] = found;
+    }
+
+    let mut st = ObliviousPdFastState::<CAP> {
+        depth: tree_depth,
+        num_internal: (1usize << tree_depth) - 1,
+        r_left,
+        r_right,
+        leaf_values,
+        beta_weights,
+        level_go_left,
+        level_feat,
+        level_rep_slot,
+        phi,
+        path_feat: [0u32; CAP],
+        path_z: [0.0_f64; CAP],
+    };
+    let mut root_coeffs = [0.0_f64; CAP];
+    root_coeffs[0] = 1.0;
+    walk_oblivious_pd_fast::<CAP>(&mut st, 0, 0, 0, 0, &root_coeffs);
     Ok(())
 }
 
@@ -982,6 +2044,33 @@ pub(crate) fn eval_tree_path_dependent_ref<R: RowHandle>(
             leaf_values,
             ..
         } => {
+            if tree.fast_pd.oblivious_bounded {
+                return if *depth <= 8 {
+                    eval_oblivious_pd_fast_cap::<9, R>(
+                        *depth,
+                        splits,
+                        leaf_values,
+                        &tree.cat_bitsets,
+                        &tree.r_left,
+                        &tree.r_right,
+                        row,
+                        beta_weights,
+                        phi,
+                    )
+                } else {
+                    eval_oblivious_pd_fast_cap::<17, R>(
+                        *depth,
+                        splits,
+                        leaf_values,
+                        &tree.cat_bitsets,
+                        &tree.r_left,
+                        &tree.r_right,
+                        row,
+                        beta_weights,
+                        phi,
+                    )
+                };
+            }
             return eval_oblivious_path_dependent_impl::<false, R>(
                 *depth,
                 splits,
@@ -998,6 +2087,11 @@ pub(crate) fn eval_tree_path_dependent_ref<R: RowHandle>(
             );
         }
     };
+
+    if !tree.fast_pd.nodes.is_empty() {
+        eval_tree_pd_hot(tree, row, beta_weights, phi);
+        return Ok(());
+    }
 
     if tree.max_depth <= PD_FAST_MAX_DEPTH
         && tree.local_to_global.len() <= PD_FAST_MAX_LOCAL_FEATS
