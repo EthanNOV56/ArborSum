@@ -6,8 +6,17 @@
 //! (`kappa = sum |w_q| / sum w_q = 1.0` across all depths `D >= 1`) and analytically cancelling
 //! `z_prev * z_e` on hot-to-cold divergence edges (`delta_e[q] = -1 / ((1 - u_q) * g_prev)`).
 
-use arborsum_core::kernels::{axpy, dot, hadamard_mul_into, scale_into};
-use arborsum_core::{ArborError, MAX_OBLIVIOUS_DEPTH, Result, TreeNode};
+use arborsum_core::kernels::dot;
+use arborsum_core::kernels::shap_simd::{
+    FixedGlSimdRule, LIN_SIMD_FLAG_DEFAULT_LEFT, LIN_SIMD_FLAG_LEFT_Z_ZERO,
+    LIN_SIMD_FLAG_RIGHT_Z_ZERO, LIN_SIMD_FLAG_STRICT_LT, LinearSimdNode, ObliviousLinearSimdView,
+    ShapFeatureCond, eval_linear_hot_interactions_simd, eval_linear_hot_tree_simd,
+    eval_oblivious_linear_vec_simd, finalize_interactions_matrix_simd, resolve_shap_backend,
+    shap_inter_propagate_ancestors, shap_quad_add_in_place, shap_quad_dot_checked,
+    shap_quad_hadamard_into, shap_quad_scale_into, shap_quad_scale_mul_into,
+    shap_vec_contract_quad_add, shap_vec_outer_init,
+};
+use arborsum_core::{ArborError, KernelBackend, MAX_OBLIVIOUS_DEPTH, Result, TreeNode};
 
 use crate::routing::{
     CompiledShapTree, CompiledTreeKind, MatrixRows, RowHandle, eval_node_goes_left_finite,
@@ -20,13 +29,7 @@ use crate::routing::{
 
 /// Precomputed Gauss-Legendre rule on `[0, 1]` storing full-precision `u`, `1 - u`,
 /// `-1 / (1 - u)`, and `w`.
-#[derive(Clone, Copy, Debug)]
-struct FixedGlRule<const N: usize> {
-    u: [f64; N],
-    one_minus_u: [f64; N],
-    neg_inv_one_minus_u: [f64; N],
-    w: [f64; N],
-}
+type FixedGlRule<const N: usize> = FixedGlSimdRule<N>;
 
 /// Expands the lower half (`u_half` in `(0, 0.5)`) of an even-order symmetric Gauss-Legendre rule
 /// into full-precision `[u, 1 - u, -1 / (1 - u), w]` arrays without `1.0 - u_hi` cancellation
@@ -275,45 +278,9 @@ const EDGE_FLAG_LEFT_Z_ZERO: u8 = 1 << 0;
 /// Bitflag indicating the right child edge has `z_new == 0.0` (prune cold transitions).
 const EDGE_FLAG_RIGHT_Z_ZERO: u8 = 1 << 1;
 
-/// Precomputed division-free Gauss-Legendre edge quadrature tables for a [`CompiledShapTree`].
-///
-const FAST_LIN_FLAG_DEFAULT_LEFT: u8 = 1 << 0;
-const FAST_LIN_FLAG_STRICT_LT: u8 = 1 << 1;
-const FAST_LIN_FLAG_LEFT_Z_ZERO: u8 = 1 << 2;
-const FAST_LIN_FLAG_RIGHT_Z_ZERO: u8 = 1 << 3;
-
 /// Pre-flattened cache-compact internal node bundling split metadata, inline child leaf values,
 /// and precomputed division-free hot edge quadrature tables into one contiguous slice.
-///
-/// Built at compile time strictly for pure-numerical, bounded-magnitude (`|leaf| <= 1e150`,
-/// `|table| <= 1e100`) scalar `FlatTree`s with `num_local_feats <= 64` and `nq in {1, 2, 3, 4, 8}`,
-/// reducing hot Linear TreeSHAP traversal to a single array index per internal node with zero
-/// `Result`/categorical/overflow-check glue.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct LinearHotNode<const NQ: usize> {
-    threshold: f64,
-    r_child: [f64; 2],
-    leaf_val: [f64; 2],
-    hot_p_mult: [[f64; NQ]; 2],
-    hot_delta: [[f64; NQ]; 2],
-    child: [u32; 2],
-    feature: u32,
-    rep_offset: u32,
-    local_feat: u16,
-    flags: u8,
-}
-
-impl<const NQ: usize> LinearHotNode<NQ> {
-    #[inline(always)]
-    fn eval_goes_left(&self, raw_val: f64) -> bool {
-        let cmp = if (self.flags & FAST_LIN_FLAG_STRICT_LT) != 0 {
-            raw_val < self.threshold
-        } else {
-            raw_val <= self.threshold
-        };
-        cmp | (((self.flags & FAST_LIN_FLAG_DEFAULT_LEFT) != 0) & raw_val.is_nan())
-    }
-}
+pub(crate) type LinearHotNode<const NQ: usize> = LinearSimdNode<NQ>;
 
 /// Typed storage for pre-flattened pure-numerical Linear TreeSHAP nodes.
 #[derive(Clone, Debug, Default)]
@@ -367,17 +334,17 @@ fn build_fast_linear_nodes_const<const NQ: usize>(
         }
         let mut flags = 0u8;
         if node.default_left() {
-            flags |= FAST_LIN_FLAG_DEFAULT_LEFT;
+            flags |= LIN_SIMD_FLAG_DEFAULT_LEFT;
         }
         if node.is_strict_lt() {
-            flags |= FAST_LIN_FLAG_STRICT_LT;
+            flags |= LIN_SIMD_FLAG_STRICT_LT;
         }
         let nf = node_flags[id];
         if (nf & EDGE_FLAG_LEFT_Z_ZERO) != 0 {
-            flags |= FAST_LIN_FLAG_LEFT_Z_ZERO;
+            flags |= LIN_SIMD_FLAG_LEFT_Z_ZERO;
         }
         if (nf & EDGE_FLAG_RIGHT_Z_ZERO) != 0 {
-            flags |= FAST_LIN_FLAG_RIGHT_Z_ZERO;
+            flags |= LIN_SIMD_FLAG_RIGHT_Z_ZERO;
         }
         out.push(LinearHotNode {
             threshold: node.threshold(),
@@ -910,41 +877,6 @@ fn contract_quad_const<const NQ: usize>(delta: &[f64], b: &[f64; NQ]) -> Result<
     }
 }
 
-/// Inline compile-time-sized Gauss-Legendre quadrature contraction over a slice `b[0..NQ]`
-/// using the identical 4-way parallel reduction as [`contract_quad_const`] (`0`-ULP parity
-/// between multi-output `V >= 2` and `K` scalar trees).
-#[inline(always)]
-fn contract_quad_slice_const<const NQ: usize>(delta: &[f64], b: &[f64]) -> Result<f64> {
-    let delta = &delta[..NQ];
-    let b = &b[..NQ];
-    let sum = if NQ >= 4 {
-        let mut s0 = 0.0_f64;
-        let mut s1 = 0.0_f64;
-        let mut s2 = 0.0_f64;
-        let mut s3 = 0.0_f64;
-        let mut q = 0usize;
-        while q < NQ {
-            s0 += delta[q] * b[q];
-            s1 += delta[q + 1] * b[q + 1];
-            s2 += delta[q + 2] * b[q + 2];
-            s3 += delta[q + 3] * b[q + 3];
-            q += 4;
-        }
-        (s0 + s1) + (s2 + s3)
-    } else if NQ == 3 {
-        delta[0] * b[0] + delta[1] * b[1] + delta[2] * b[2]
-    } else if NQ == 2 {
-        delta[0] * b[0] + delta[1] * b[1]
-    } else {
-        delta[0] * b[0]
-    };
-    if sum.is_finite() {
-        Ok(sum)
-    } else {
-        dot_cold(delta, b)
-    }
-}
-
 /// Inline compile-time-sized quadrature sum over `NQ` nodes using 4-way parallel accumulators.
 #[inline(always)]
 fn sum_quad_const<const NQ: usize>(vals: &[f64; NQ]) -> f64 {
@@ -968,60 +900,6 @@ fn sum_quad_const<const NQ: usize>(vals: &[f64; NQ]) -> f64 {
         vals[0] + vals[1]
     } else {
         vals[0]
-    }
-}
-
-/// Overflow-free array contraction for bounded-magnitude pre-flattened trees (zero bounds checks
-/// and zero `dot_cold` branches; exact same reduction tree as [`contract_quad_const`]).
-#[inline(always)]
-fn contract_quad_arr<const NQ: usize>(delta: &[f64; NQ], b: &[f64; NQ]) -> f64 {
-    if NQ >= 4 {
-        let mut s0 = 0.0_f64;
-        let mut s1 = 0.0_f64;
-        let mut s2 = 0.0_f64;
-        let mut s3 = 0.0_f64;
-        let mut q = 0usize;
-        while q < NQ {
-            s0 += delta[q] * b[q];
-            s1 += delta[q + 1] * b[q + 1];
-            s2 += delta[q + 2] * b[q + 2];
-            s3 += delta[q + 3] * b[q + 3];
-            q += 4;
-        }
-        (s0 + s1) + (s2 + s3)
-    } else if NQ == 3 {
-        delta[0] * b[0] + delta[1] * b[1] + delta[2] * b[2]
-    } else if NQ == 2 {
-        delta[0] * b[0] + delta[1] * b[1]
-    } else {
-        delta[0] * b[0]
-    }
-}
-
-/// Slice-to-array overflow-free contraction for `rep_cold_quad` on bounded-magnitude trees.
-#[inline(always)]
-fn contract_quad_slice_bounded<const NQ: usize>(delta: &[f64], b: &[f64; NQ]) -> f64 {
-    let delta = &delta[..NQ];
-    if NQ >= 4 {
-        let mut s0 = 0.0_f64;
-        let mut s1 = 0.0_f64;
-        let mut s2 = 0.0_f64;
-        let mut s3 = 0.0_f64;
-        let mut q = 0usize;
-        while q < NQ {
-            s0 += delta[q] * b[q];
-            s1 += delta[q + 1] * b[q + 1];
-            s2 += delta[q + 2] * b[q + 2];
-            s3 += delta[q + 3] * b[q + 3];
-            q += 4;
-        }
-        (s0 + s1) + (s2 + s3)
-    } else if NQ == 3 {
-        delta[0] * b[0] + delta[1] * b[1] + delta[2] * b[2]
-    } else if NQ == 2 {
-        delta[0] * b[0] + delta[1] * b[1]
-    } else {
-        delta[0] * b[0]
     }
 }
 
@@ -1636,276 +1514,36 @@ fn eval_node_const<
     }
 }
 
-/// Compact read-only context passed by single pointer across fast pre-flattened Linear TreeSHAP
-/// recursive calls.
-struct FastLinearCtx<'a, const NQ: usize, R: RowHandle> {
-    nodes: &'a [LinearHotNode<NQ>],
-    rep_cold_quad: &'a [f64],
-    rule: &'a FixedGlRule<NQ>,
-    row: R,
-}
-
-/// Fast Cold->Cold child evaluation on pre-flattened pure-numerical nodes (`HAS_REP == true`).
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn eval_flat_fast_cold_stay_cold<const NQ: usize, const LOCAL_OUT: bool, R: RowHandle>(
-    ctx: &FastLinearCtx<'_, NQ, R>,
-    child_id: u32,
-    leaf_val: f64,
-    z_e: f64,
-    z_zero: bool,
-    feat_o: u64,
-    p_parent: &[f64; NQ],
-    b_out: &mut [f64; NQ],
-    phi_out: &mut [f64],
-) {
-    if z_zero {
-        *b_out = [0.0_f64; NQ];
-        return;
-    }
-    if child_id == u32::MAX {
-        let vz = leaf_val * z_e;
-        for q in 0..NQ {
-            b_out[q] = p_parent[q] * vz;
-        }
-    } else {
-        let mut p_child = [0.0_f64; NQ];
-        for q in 0..NQ {
-            p_child[q] = p_parent[q] * z_e;
-        }
-        eval_flat_fast_node::<NQ, LOCAL_OUT, true, R>(
-            ctx,
-            child_id as usize,
-            feat_o,
-            &p_child,
-            b_out,
-            phi_out,
-        );
-    }
-}
-
-/// Fast pre-flattened pure-numerical Linear TreeSHAP kernel (`#![forbid(unsafe_code)]`,
-/// unconditioned, `num_local_feats <= 64`, bounded finite leaves/tables).
-///
-/// Reduces each internal node visit to ONE contiguous array index (`ctx.nodes[id]`) with
-/// inline leaf values, register-passed `feat_o: u64`, zero `Result`/drop glue, and zero
-/// per-node finiteness branches.
-fn eval_flat_fast_node<
-    const NQ: usize,
-    const LOCAL_OUT: bool,
-    const HAS_REP: bool,
-    R: RowHandle,
->(
-    ctx: &FastLinearCtx<'_, NQ, R>,
-    id: usize,
-    feat_o: u64,
-    p_node: &[f64; NQ],
-    b_out: &mut [f64; NQ],
-    phi_out: &mut [f64],
-) {
-    let n = &ctx.nodes[id];
-    let lf = usize::from(n.local_feat);
-
-    if HAS_REP && ((feat_o >> lf) & 1) == 0 {
-        // Case 3: Both children stay Cold (no delta, no `feat_o` mutation).
-        eval_flat_fast_cold_stay_cold::<NQ, LOCAL_OUT, R>(
-            ctx,
-            n.child[0],
-            n.leaf_val[0],
-            n.r_child[0],
-            (n.flags & FAST_LIN_FLAG_LEFT_Z_ZERO) != 0,
-            feat_o,
-            p_node,
-            b_out,
-            phi_out,
-        );
-        let mut b_right = [0.0_f64; NQ];
-        eval_flat_fast_cold_stay_cold::<NQ, LOCAL_OUT, R>(
-            ctx,
-            n.child[1],
-            n.leaf_val[1],
-            n.r_child[1],
-            (n.flags & FAST_LIN_FLAG_RIGHT_Z_ZERO) != 0,
-            feat_o,
-            p_node,
-            &mut b_right,
-            phi_out,
-        );
-        for q in 0..NQ {
-            b_out[q] += b_right[q];
-        }
-        return;
-    }
-
-    let val = ctx.row.feature_f64(n.feature as usize);
-    let hot_dir = usize::from(!n.eval_goes_left(val));
-    let cold_dir = hot_dir ^ 1;
-    let out_idx = if LOCAL_OUT { lf } else { n.feature as usize };
-
-    let hot_child = n.child[hot_dir];
-    let cold_child = n.child[cold_dir];
-    let hot_p_mult = &n.hot_p_mult[hot_dir];
-    let z_cold = n.r_child[cold_dir];
-    let cold_z_zero = ((n.flags >> (2 + cold_dir)) & 1) != 0;
-
-    // Two-leaf parent fast path (`saved_z == 1.0`, >= 50% of internal nodes in balanced trees):
-    // skips all recursive calls and `b_cold` stack slots while matching `eval_node_const` and
-    // multi-output `V >= 2` to 0 ULP.
-    if (!HAS_REP || n.rep_offset == u32::MAX) && (hot_child & cold_child) == u32::MAX {
-        let hot_val = n.leaf_val[hot_dir];
-        for q in 0..NQ {
-            b_out[q] = (p_node[q] * hot_p_mult[q]) * hot_val;
-        }
-        let mut phi_delta = contract_quad_arr::<NQ>(&n.hot_delta[hot_dir], b_out);
-        if !cold_z_zero {
-            let vz = n.leaf_val[cold_dir] * z_cold;
-            let mut pvz = [0.0_f64; NQ];
-            for q in 0..NQ {
-                let t = p_node[q] * vz;
-                pvz[q] = t;
-                b_out[q] += t * ctx.rule.one_minus_u[q];
-            }
-            phi_delta -= sum_quad_const::<NQ>(&pvz);
-        }
-        phi_out[out_idx] += phi_delta;
-        return;
-    }
-
-    // Case 1: Hot child stays Hot.
-    if hot_child == u32::MAX {
-        let hot_val = n.leaf_val[hot_dir];
-        for q in 0..NQ {
-            b_out[q] = (p_node[q] * hot_p_mult[q]) * hot_val;
-        }
-    } else {
-        let mut p_child = [0.0_f64; NQ];
-        for q in 0..NQ {
-            p_child[q] = p_node[q] * hot_p_mult[q];
-        }
-        eval_flat_fast_node::<NQ, LOCAL_OUT, HAS_REP, R>(
-            ctx,
-            hot_child as usize,
-            feat_o,
-            &p_child,
-            b_out,
-            phi_out,
-        );
-    }
-    let mut phi_delta = contract_quad_arr::<NQ>(&n.hot_delta[hot_dir], b_out);
-
-    // Case 2: Cold child diverges Hot -> Cold.
-    if cold_z_zero {
-        phi_out[out_idx] += phi_delta;
-        return;
-    }
-
-    let cold_feat_o = if HAS_REP {
-        feat_o & !(1u64 << lf)
-    } else {
-        feat_o
-    };
-
-    if !HAS_REP || n.rep_offset == u32::MAX {
-        if cold_child == u32::MAX {
-            let vz = n.leaf_val[cold_dir] * z_cold;
-            let mut pvz = [0.0_f64; NQ];
-            for q in 0..NQ {
-                let t = p_node[q] * vz;
-                pvz[q] = t;
-                b_out[q] += t * ctx.rule.one_minus_u[q];
-            }
-            phi_delta -= sum_quad_const::<NQ>(&pvz);
-        } else {
-            let mut p_child = [0.0_f64; NQ];
-            for q in 0..NQ {
-                p_child[q] = (p_node[q] * z_cold) * ctx.rule.one_minus_u[q];
-            }
-            let mut b_cold = [0.0_f64; NQ];
-            eval_flat_fast_node::<NQ, LOCAL_OUT, HAS_REP, R>(
-                ctx,
-                cold_child as usize,
-                cold_feat_o,
-                &p_child,
-                &mut b_cold,
-                phi_out,
-            );
-            phi_delta += contract_quad_arr::<NQ>(&ctx.rule.neg_inv_one_minus_u, &b_cold);
-            for q in 0..NQ {
-                b_out[q] += b_cold[q];
-            }
-        }
-    } else {
-        let off = n.rep_offset as usize;
-        let z_new = ctx.rep_cold_quad[off] * z_cold;
-        let cold_p_scale = &ctx.rep_cold_quad[off + 1..off + 1 + NQ];
-        let delta_cold = &ctx.rep_cold_quad[off + 1 + NQ..off + 1 + 2 * NQ];
-        let mut b_cold = [0.0_f64; NQ];
-        if cold_child == u32::MAX {
-            let vz_new = z_new * n.leaf_val[cold_dir];
-            for q in 0..NQ {
-                b_cold[q] = (p_node[q] * vz_new) * cold_p_scale[q];
-            }
-        } else {
-            let mut p_child = [0.0_f64; NQ];
-            for q in 0..NQ {
-                p_child[q] = (p_node[q] * z_new) * cold_p_scale[q];
-            }
-            eval_flat_fast_node::<NQ, LOCAL_OUT, true, R>(
-                ctx,
-                cold_child as usize,
-                cold_feat_o,
-                &p_child,
-                &mut b_cold,
-                phi_out,
-            );
-        }
-        phi_delta += contract_quad_slice_bounded::<NQ>(delta_cold, &b_cold);
-        for q in 0..NQ {
-            b_out[q] += b_cold[q];
-        }
-    }
-
-    phi_out[out_idx] += phi_delta;
-}
-
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn eval_flat_fast_tree<const NQ: usize, const LOCAL_OUT: bool, R: RowHandle>(
     nodes: &[LinearHotNode<NQ>],
     rep_cold_quad: &[f64],
     self_nested_mask: u64,
+    local_to_global: &[u32],
     rule: &FixedGlRule<NQ>,
     row: R,
     phi_out: &mut [f64],
+    backend: KernelBackend,
 ) {
     if nodes.is_empty() {
         return;
     }
-    let ctx = FastLinearCtx {
+    let u_t = local_to_global.len();
+    let mut x_local = [0.0_f64; 64];
+    for (lf, &gf) in local_to_global.iter().enumerate() {
+        x_local[lf] = row.feature_f64(gf as usize);
+    }
+    eval_linear_hot_tree_simd::<NQ>(
         nodes,
         rep_cold_quad,
+        self_nested_mask,
         rule,
-        row,
-    };
-    let mut b_root = [0.0_f64; NQ];
-    if self_nested_mask == 0 {
-        eval_flat_fast_node::<NQ, LOCAL_OUT, false, R>(
-            &ctx,
-            0,
-            u64::MAX,
-            &rule.w,
-            &mut b_root,
-            phi_out,
-        );
-    } else {
-        eval_flat_fast_node::<NQ, LOCAL_OUT, true, R>(
-            &ctx,
-            0,
-            u64::MAX,
-            &rule.w,
-            &mut b_root,
-            phi_out,
-        );
-    }
+        &x_local[..u_t],
+        LOCAL_OUT,
+        phi_out,
+        backend,
+    );
 }
 
 /// Entry point for compile-time `NQ <= 32` (`max_depth <= 64`) Gauss-Legendre Linear TreeSHAP.
@@ -1987,6 +1625,7 @@ fn prepare_edge_dynamic(
     p_parent: &[f64],
     p_child: &mut [f64],
     feat_o: &mut [bool],
+    backend: KernelBackend,
 ) -> EdgeAction {
     let nq = rule.u.len();
     match cond {
@@ -2003,7 +1642,7 @@ fn prepare_edge_dynamic(
             if z_e == 0.0 {
                 return EdgeAction::Prune;
             }
-            let _ = scale_into(&mut p_child[..nq], z_e, &p_parent[..nq]);
+            shap_quad_scale_into(&mut p_child[..nq], z_e, &p_parent[..nq], backend);
             return EdgeAction::VisitNoDelta {
                 mutated_state: false,
             };
@@ -2016,7 +1655,7 @@ fn prepare_edge_dynamic(
     if saved_o && o_e {
         let base = (internal_id * 2 + dir) * (2 * nq);
         let p_mult = &tables.hot_quad[base..base + nq];
-        let _ = hadamard_mul_into(&mut p_child[..nq], &p_parent[..nq], p_mult);
+        shap_quad_hadamard_into(&mut p_child[..nq], &p_parent[..nq], p_mult, backend);
         feat_o[lf] = true;
         EdgeAction::VisitWithDelta {
             delta_kind: if dir == 0 {
@@ -2036,17 +1675,25 @@ fn prepare_edge_dynamic(
         }
         let rep_off = tables.rep_offset[internal_id];
         let delta_kind = if rep_off == u32::MAX {
-            for q in 0..nq {
-                p_child[q] = (p_parent[q] * z_e) * rule.one_minus_u[q];
-            }
+            shap_quad_scale_mul_into(
+                &mut p_child[..nq],
+                &p_parent[..nq],
+                z_e,
+                &rule.one_minus_u[..nq],
+                backend,
+            );
             DELTA_COLD_UNREP
         } else {
             let off = rep_off as usize;
             let z_new = tables.rep_cold_quad[off] * z_e;
             let cold_p_scale = &tables.rep_cold_quad[off + 1..off + 1 + nq];
-            for q in 0..nq {
-                p_child[q] = (p_parent[q] * z_new) * cold_p_scale[q];
-            }
+            shap_quad_scale_mul_into(
+                &mut p_child[..nq],
+                &p_parent[..nq],
+                z_new,
+                cold_p_scale,
+                backend,
+            );
             DELTA_COLD_REP
         };
         feat_o[lf] = false;
@@ -2060,7 +1707,7 @@ fn prepare_edge_dynamic(
         if (tables.node_flags[internal_id] & z_zero_bit) != 0 {
             return EdgeAction::Prune;
         }
-        let _ = scale_into(&mut p_child[..nq], z_e, &p_parent[..nq]);
+        shap_quad_scale_into(&mut p_child[..nq], z_e, &p_parent[..nq], backend);
         feat_o[lf] = false;
         EdgeAction::VisitNoDelta {
             mutated_state: true,
@@ -2106,6 +1753,7 @@ fn eval_tree_linear_dynamic<const LOCAL_OUT: bool, R: RowHandle>(
 ) -> Result<()> {
     let nq = rule.u.len();
     debug_assert_eq!(nq, tree.linear_tables.nq);
+    let backend = resolve_shap_backend(KernelBackend::Auto);
     let nodes = &tree.nodes;
     let cat_bitsets = &tree.cat_bitsets;
     let r_left = &tree.r_left;
@@ -2131,9 +1779,7 @@ fn eval_tree_linear_dynamic<const LOCAL_OUT: bool, R: RowHandle>(
                     let v = node.leaf_value();
                     let p_slice = &scratch.p_buf[d_off..d_off + nq];
                     let b_slice = &mut scratch.b_buf[d_off..d_off + nq];
-                    for q in 0..nq {
-                        b_slice[q] = p_slice[q] * v;
-                    }
+                    shap_quad_scale_into(b_slice, v, p_slice, backend);
                     stack_len -= 1;
                     continue;
                 }
@@ -2163,6 +1809,7 @@ fn eval_tree_linear_dynamic<const LOCAL_OUT: bool, R: RowHandle>(
                     p_parent,
                     p_child,
                     scratch.feat_o,
+                    backend,
                 );
 
                 let (left_pruned, delta_kind, mutated) = match action {
@@ -2209,7 +1856,7 @@ fn eval_tree_linear_dynamic<const LOCAL_OUT: bool, R: RowHandle>(
                         } else {
                             top.global_feat as usize
                         };
-                        phi_out[out_idx] += dot(delta, b_child)?;
+                        phi_out[out_idx] += shap_quad_dot_checked(delta, b_child, backend)?;
                     }
                     let (b_head, b_tail) = scratch.b_buf.split_at_mut(c_off);
                     b_head[d_off..d_off + nq].copy_from_slice(&b_tail[..nq]);
@@ -2236,6 +1883,7 @@ fn eval_tree_linear_dynamic<const LOCAL_OUT: bool, R: RowHandle>(
                     p_parent,
                     p_child,
                     scratch.feat_o,
+                    backend,
                 );
 
                 match action {
@@ -2282,12 +1930,12 @@ fn eval_tree_linear_dynamic<const LOCAL_OUT: bool, R: RowHandle>(
                     } else {
                         top.global_feat as usize
                     };
-                    phi_out[out_idx] += dot(delta, b_child)?;
+                    phi_out[out_idx] += shap_quad_dot_checked(delta, b_child, backend)?;
                 }
                 let (b_head, b_tail) = scratch.b_buf.split_at_mut(c_off);
                 let b_parent = &mut b_head[d_off..d_off + nq];
                 let b_child = &b_tail[..nq];
-                axpy(1.0, b_child, b_parent)?;
+                shap_quad_add_in_place(b_parent, b_child, backend);
                 stack_len -= 1;
             }
         }
@@ -2296,7 +1944,8 @@ fn eval_tree_linear_dynamic<const LOCAL_OUT: bool, R: RowHandle>(
     Ok(())
 }
 
-/// Evaluates a Cold->Cold child edge for a vector-leaf (`K >= 2`) [`FlatTree`].
+/// Evaluates a Cold->Cold child edge for a vector-leaf (`K >= 2`) [`FlatTree`] in
+/// output-contiguous `[q * k_dim + k]` layout.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn eval_flat_vec_cold_stay_cold_const<
@@ -2320,6 +1969,7 @@ fn eval_flat_vec_cold_stay_cold_const<
     b_aux: &mut [f64],
     feat_o: &mut F,
     phi_local: &mut [f64],
+    backend: KernelBackend,
     err_slot: &mut Option<ArborError>,
 ) -> bool {
     let k_nq = k_dim * NQ;
@@ -2336,13 +1986,11 @@ fn eval_flat_vec_cold_stay_cold_const<
     if child_node.is_leaf() {
         let lid = child_node.leaf_id() as usize;
         let v_slice = &leaf_values[lid * k_dim..(lid + 1) * k_dim];
-        for (k, &vk) in v_slice.iter().enumerate() {
-            let vz = vk * z_e;
-            let b_k = &mut b_out[k * NQ..(k + 1) * NQ];
-            for q in 0..NQ {
-                b_k[q] = p_parent[q] * vz;
-            }
+        let mut p_s = [0.0_f64; NQ];
+        for q in 0..NQ {
+            p_s[q] = p_parent[q] * z_e;
         }
+        shap_vec_outer_init(&p_s, v_slice, NQ, k_dim, b_out, backend);
         true
     } else {
         let mut p_child = [0.0_f64; NQ];
@@ -2362,14 +2010,14 @@ fn eval_flat_vec_cold_stay_cold_const<
             b_aux,
             feat_o,
             phi_local,
+            backend,
             err_slot,
         )
     }
 }
 
 /// Single-pass multi-output (`K >= 2`) recursive Gauss-Legendre Linear TreeSHAP kernel for
-/// vector-leaf [`FlatTree`] (`max_depth <= 64`, zero runtime divisions, zero heap allocations,
-/// `0`-ULP identical per output `k` to running `K` scalar trees).
+/// vector-leaf [`FlatTree`] (`max_depth <= 64`, output-contiguous `[q * k_dim + k]` SIMD layout).
 #[allow(clippy::too_many_arguments)]
 fn eval_flat_vec_node_const<
     const NQ: usize,
@@ -2389,6 +2037,7 @@ fn eval_flat_vec_node_const<
     b_aux: &mut [f64],
     feat_o: &mut F,
     phi_local: &mut [f64],
+    backend: KernelBackend,
     err_slot: &mut Option<ArborError>,
 ) -> bool {
     let k_nq = k_dim * NQ;
@@ -2414,12 +2063,7 @@ fn eval_flat_vec_node_const<
                 if child_node.is_leaf() {
                     let lid = child_node.leaf_id() as usize;
                     let v_slice = &leaf_values[lid * k_dim..(lid + 1) * k_dim];
-                    for (k, &vk) in v_slice.iter().enumerate() {
-                        let b_k = &mut b_out[k * NQ..(k + 1) * NQ];
-                        for q in 0..NQ {
-                            b_k[q] = p_node[q] * vk;
-                        }
-                    }
+                    shap_vec_outer_init(p_node, v_slice, NQ, k_dim, b_out, backend);
                     return true;
                 }
                 return eval_flat_vec_node_const::<NQ, CONDITIONED, R, F>(
@@ -2435,6 +2079,7 @@ fn eval_flat_vec_node_const<
                     b_aux,
                     feat_o,
                     phi_local,
+                    backend,
                     err_slot,
                 );
             }
@@ -2448,13 +2093,11 @@ fn eval_flat_vec_node_const<
                     if child_node.is_leaf() {
                         let lid = child_node.leaf_id() as usize;
                         let v_slice = &leaf_values[lid * k_dim..(lid + 1) * k_dim];
-                        for (k, &vk) in v_slice.iter().enumerate() {
-                            let vz = vk * z_l;
-                            let b_k = &mut b_out[k * NQ..(k + 1) * NQ];
-                            for q in 0..NQ {
-                                b_k[q] = p_node[q] * vz;
-                            }
+                        let mut p_s = [0.0_f64; NQ];
+                        for q in 0..NQ {
+                            p_s[q] = p_node[q] * z_l;
                         }
+                        shap_vec_outer_init(&p_s, v_slice, NQ, k_dim, b_out, backend);
                     } else {
                         let mut p_child = [0.0_f64; NQ];
                         for q in 0..NQ {
@@ -2473,6 +2116,7 @@ fn eval_flat_vec_node_const<
                             b_next_aux,
                             feat_o,
                             phi_local,
+                            backend,
                             err_slot,
                         ) {
                             return false;
@@ -2485,13 +2129,12 @@ fn eval_flat_vec_node_const<
                     if child_node.is_leaf() {
                         let lid = child_node.leaf_id() as usize;
                         let v_slice = &leaf_values[lid * k_dim..(lid + 1) * k_dim];
-                        for (k, &vk) in v_slice.iter().enumerate() {
-                            let vz = vk * z_r;
-                            let b_k = &mut b_out[k * NQ..(k + 1) * NQ];
-                            for q in 0..NQ {
-                                b_k[q] += p_node[q] * vz;
-                            }
+                        let mut p_s = [0.0_f64; NQ];
+                        for q in 0..NQ {
+                            p_s[q] = p_node[q] * z_r;
                         }
+                        shap_vec_outer_init(&p_s, v_slice, NQ, k_dim, b_second, backend);
+                        shap_quad_add_in_place(&mut b_out[..k_nq], &b_second[..k_nq], backend);
                     } else {
                         let mut p_child = [0.0_f64; NQ];
                         for q in 0..NQ {
@@ -2510,13 +2153,12 @@ fn eval_flat_vec_node_const<
                             b_next_aux,
                             feat_o,
                             phi_local,
+                            backend,
                             err_slot,
                         ) {
                             return false;
                         }
-                        for i in 0..k_nq {
-                            b_out[i] += b_second[i];
-                        }
+                        shap_quad_add_in_place(&mut b_out[..k_nq], &b_second[..k_nq], backend);
                     }
                 }
                 return true;
@@ -2546,12 +2188,11 @@ fn eval_flat_vec_node_const<
         if hot_node.is_leaf() {
             let lid = hot_node.leaf_id() as usize;
             let v_slice = &leaf_values[lid * k_dim..(lid + 1) * k_dim];
-            for (k, &vk) in v_slice.iter().enumerate() {
-                let b_k = &mut b_out[k * NQ..(k + 1) * NQ];
-                for q in 0..NQ {
-                    b_k[q] = (p_node[q] * p_mult[q]) * vk;
-                }
+            let mut p_s = [0.0_f64; NQ];
+            for q in 0..NQ {
+                p_s[q] = p_node[q] * p_mult[q];
             }
+            shap_vec_outer_init(&p_s, v_slice, NQ, k_dim, b_out, backend);
         } else {
             let mut p_child = [0.0_f64; NQ];
             for q in 0..NQ {
@@ -2570,19 +2211,22 @@ fn eval_flat_vec_node_const<
                 b_next_aux,
                 feat_o,
                 phi_local,
+                backend,
                 err_slot,
             ) {
                 return false;
             }
         }
-        for k in 0..k_dim {
-            match contract_quad_slice_const::<NQ>(delta_hot, &b_out[k * NQ..(k + 1) * NQ]) {
-                Ok(v) => phi_local[phi_base + k] += v,
-                Err(e) => {
-                    *err_slot = Some(e);
-                    return false;
-                }
-            }
+        if let Err(e) = shap_vec_contract_quad_add(
+            delta_hot,
+            b_out,
+            NQ,
+            k_dim,
+            &mut phi_local[phi_base..phi_base + k_dim],
+            backend,
+        ) {
+            *err_slot = Some(e);
+            return false;
         }
 
         // --- Case 2: Cold child diverges Hot -> Cold ---
@@ -2605,13 +2249,12 @@ fn eval_flat_vec_node_const<
                     let vz = vk * z_cold;
                     let mut pvz = [0.0_f64; NQ];
                     let mut b_cold_k = [0.0_f64; NQ];
-                    let b_k = &mut b_out[k * NQ..(k + 1) * NQ];
                     for q in 0..NQ {
                         let t = p_node[q] * vz;
                         pvz[q] = t;
                         let bq = t * rule.one_minus_u[q];
                         b_cold_k[q] = bq;
-                        b_k[q] += bq;
+                        b_out[q * k_dim + k] += bq;
                     }
                     let s = sum_quad_const::<NQ>(&pvz);
                     if s.is_finite() {
@@ -2645,27 +2288,25 @@ fn eval_flat_vec_node_const<
                     b_next_aux,
                     feat_o,
                     phi_local,
+                    backend,
                     err_slot,
                 );
                 feat_o.restore(lf_usize, prev);
                 if !ok {
                     return false;
                 }
-                for k in 0..k_dim {
-                    match contract_quad_slice_const::<NQ>(
-                        &rule.neg_inv_one_minus_u,
-                        &b_second[k * NQ..(k + 1) * NQ],
-                    ) {
-                        Ok(v) => phi_local[phi_base + k] += v,
-                        Err(e) => {
-                            *err_slot = Some(e);
-                            return false;
-                        }
-                    }
+                if let Err(e) = shap_vec_contract_quad_add(
+                    &rule.neg_inv_one_minus_u,
+                    b_second,
+                    NQ,
+                    k_dim,
+                    &mut phi_local[phi_base..phi_base + k_dim],
+                    backend,
+                ) {
+                    *err_slot = Some(e);
+                    return false;
                 }
-                for i in 0..k_nq {
-                    b_out[i] += b_second[i];
-                }
+                shap_quad_add_in_place(&mut b_out[..k_nq], &b_second[..k_nq], backend);
             }
         } else {
             let off = rep_off as usize;
@@ -2675,13 +2316,11 @@ fn eval_flat_vec_node_const<
             if cold_node.is_leaf() {
                 let lid = cold_node.leaf_id() as usize;
                 let v_slice = &leaf_values[lid * k_dim..(lid + 1) * k_dim];
-                for (k, &vk) in v_slice.iter().enumerate() {
-                    let vz_new = z_new * vk;
-                    let b_ck = &mut b_second[k * NQ..(k + 1) * NQ];
-                    for q in 0..NQ {
-                        b_ck[q] = (p_node[q] * vz_new) * cold_p_scale[q];
-                    }
+                let mut p_s = [0.0_f64; NQ];
+                for q in 0..NQ {
+                    p_s[q] = (p_node[q] * z_new) * cold_p_scale[q];
                 }
+                shap_vec_outer_init(&p_s, v_slice, NQ, k_dim, b_second, backend);
             } else {
                 let mut p_child = [0.0_f64; NQ];
                 for q in 0..NQ {
@@ -2701,6 +2340,7 @@ fn eval_flat_vec_node_const<
                     b_next_aux,
                     feat_o,
                     phi_local,
+                    backend,
                     err_slot,
                 );
                 feat_o.restore(lf_usize, prev);
@@ -2708,18 +2348,18 @@ fn eval_flat_vec_node_const<
                     return false;
                 }
             }
-            for k in 0..k_dim {
-                match contract_quad_slice_const::<NQ>(delta_cold, &b_second[k * NQ..(k + 1) * NQ]) {
-                    Ok(v) => phi_local[phi_base + k] += v,
-                    Err(e) => {
-                        *err_slot = Some(e);
-                        return false;
-                    }
-                }
+            if let Err(e) = shap_vec_contract_quad_add(
+                delta_cold,
+                b_second,
+                NQ,
+                k_dim,
+                &mut phi_local[phi_base..phi_base + k_dim],
+                backend,
+            ) {
+                *err_slot = Some(e);
+                return false;
             }
-            for i in 0..k_nq {
-                b_out[i] += b_second[i];
-            }
+            shap_quad_add_in_place(&mut b_out[..k_nq], &b_second[..k_nq], backend);
         }
 
         true
@@ -2741,6 +2381,7 @@ fn eval_flat_vec_node_const<
             b_next_aux,
             feat_o,
             phi_local,
+            backend,
             err_slot,
         ) {
             return false;
@@ -2761,13 +2402,12 @@ fn eval_flat_vec_node_const<
             b_next_aux,
             feat_o,
             phi_local,
+            backend,
             err_slot,
         ) {
             return false;
         }
-        for i in 0..k_nq {
-            b_out[i] += b_second[i];
-        }
+        shap_quad_add_in_place(&mut b_out[..k_nq], &b_second[..k_nq], backend);
         true
     }
 }
@@ -2788,6 +2428,7 @@ fn eval_tree_linear_flat_vec_const<const NQ: usize, const CONDITIONED: bool, R: 
     if view.nodes[0].is_leaf() {
         return Ok(());
     }
+    let backend = resolve_shap_backend(KernelBackend::Auto);
     let k_nq = k_dim * NQ;
     let (b_root, b_aux) = scratch.b_aux.split_at_mut(k_nq);
     let p_root = rule.w;
@@ -2808,6 +2449,7 @@ fn eval_tree_linear_flat_vec_const<const NQ: usize, const CONDITIONED: bool, R: 
             b_aux,
             &mut mask,
             phi_local,
+            backend,
             &mut err_slot,
         )
     } else {
@@ -2825,6 +2467,7 @@ fn eval_tree_linear_flat_vec_const<const NQ: usize, const CONDITIONED: bool, R: 
             b_aux,
             &mut slice_state,
             phi_local,
+            backend,
             &mut err_slot,
         )
     };
@@ -2853,6 +2496,7 @@ fn eval_tree_linear_flat_vec_dynamic<R: RowHandle>(
 ) -> Result<()> {
     let nq = rule.u.len();
     debug_assert_eq!(nq, view.linear_tables.nq);
+    let backend = resolve_shap_backend(KernelBackend::Auto);
     let nodes = view.nodes;
     let cat_bitsets = view.cat_bitsets;
     let r_left = view.r_left;
@@ -2882,12 +2526,7 @@ fn eval_tree_linear_flat_vec_dynamic<R: RowHandle>(
                     let v_slice = &leaf_values[lid * k_dim..(lid + 1) * k_dim];
                     let p_slice = &scratch.p_buf[d_p..d_p + nq];
                     let b_slice = &mut scratch.b_buf[d_b..d_b + k_nq];
-                    for (k, &vk) in v_slice.iter().enumerate() {
-                        let b_k = &mut b_slice[k * nq..(k + 1) * nq];
-                        for q in 0..nq {
-                            b_k[q] = p_slice[q] * vk;
-                        }
-                    }
+                    shap_vec_outer_init(p_slice, v_slice, nq, k_dim, b_slice, backend);
                     stack_len -= 1;
                     continue;
                 }
@@ -2917,6 +2556,7 @@ fn eval_tree_linear_flat_vec_dynamic<R: RowHandle>(
                     p_parent,
                     p_child,
                     scratch.feat_o,
+                    backend,
                 );
 
                 let (left_pruned, delta_kind, mutated) = match action {
@@ -2960,9 +2600,14 @@ fn eval_tree_linear_flat_vec_dynamic<R: RowHandle>(
                     {
                         let b_child = &scratch.b_buf[c_b..c_b + k_nq];
                         let phi_base = (lf as usize) * k_dim;
-                        for k in 0..k_dim {
-                            phi_local[phi_base + k] += dot(delta, &b_child[k * nq..(k + 1) * nq])?;
-                        }
+                        shap_vec_contract_quad_add(
+                            delta,
+                            b_child,
+                            nq,
+                            k_dim,
+                            &mut phi_local[phi_base..phi_base + k_dim],
+                            backend,
+                        )?;
                     }
                     let (b_head, b_tail) = scratch.b_buf.split_at_mut(c_b);
                     b_head[d_b..d_b + k_nq].copy_from_slice(&b_tail[..k_nq]);
@@ -2987,6 +2632,7 @@ fn eval_tree_linear_flat_vec_dynamic<R: RowHandle>(
                     p_parent,
                     p_child,
                     scratch.feat_o,
+                    backend,
                 );
 
                 match action {
@@ -3029,14 +2675,19 @@ fn eval_tree_linear_flat_vec_dynamic<R: RowHandle>(
                 {
                     let b_child = &scratch.b_buf[c_b..c_b + k_nq];
                     let phi_base = (lf as usize) * k_dim;
-                    for k in 0..k_dim {
-                        phi_local[phi_base + k] += dot(delta, &b_child[k * nq..(k + 1) * nq])?;
-                    }
+                    shap_vec_contract_quad_add(
+                        delta,
+                        b_child,
+                        nq,
+                        k_dim,
+                        &mut phi_local[phi_base..phi_base + k_dim],
+                        backend,
+                    )?;
                 }
                 let (b_head, b_tail) = scratch.b_buf.split_at_mut(c_b);
                 let b_parent = &mut b_head[d_b..d_b + k_nq];
                 let b_child = &b_tail[..k_nq];
-                axpy(1.0, b_child, b_parent)?;
+                shap_quad_add_in_place(b_parent, b_child, backend);
                 stack_len -= 1;
             }
         }
@@ -3440,451 +3091,6 @@ fn eval_oblivious_node_const<const NQ: usize, const CONDITIONED: bool>(
     }
 }
 
-/// Evaluates a Cold->Cold child edge for a vector-leaf (`K >= 2`) [`ObliviousTree`].
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn eval_oblivious_vec_cold_stay_cold_const<const NQ: usize, const CONDITIONED: bool>(
-    ov: &ObliviousShapView<'_>,
-    k_dim: usize,
-    level_go_left: &[bool; MAX_OBLIVIOUS_DEPTH],
-    rule: &FixedGlRule<NQ>,
-    cond: FeatureCondition,
-    lvl: usize,
-    u: usize,
-    dir: usize,
-    child_u: usize,
-    z_e: f64,
-    p_parent: &[f64; NQ],
-    b_out: &mut [f64],
-    b_aux: &mut [f64],
-    feat_o: &mut MaskFeatO,
-    phi_local: &mut [f64],
-    err_slot: &mut Option<ArborError>,
-) -> bool {
-    let k_nq = k_dim * NQ;
-    let z_zero_bit = if dir == 0 {
-        EDGE_FLAG_LEFT_Z_ZERO
-    } else {
-        EDGE_FLAG_RIGHT_Z_ZERO
-    };
-    if (ov.linear_tables.node_flags[u] & z_zero_bit) != 0 {
-        b_out[..k_nq].fill(0.0);
-        return true;
-    }
-    if lvl + 1 == ov.depth {
-        let lid = child_u - ov.num_internal;
-        let v_slice = &ov.leaf_values[lid * k_dim..(lid + 1) * k_dim];
-        for (k, &vk) in v_slice.iter().enumerate() {
-            let vz = vk * z_e;
-            let b_k = &mut b_out[k * NQ..(k + 1) * NQ];
-            for q in 0..NQ {
-                b_k[q] = p_parent[q] * vz;
-            }
-        }
-        true
-    } else {
-        let mut p_child = [0.0_f64; NQ];
-        for q in 0..NQ {
-            p_child[q] = p_parent[q] * z_e;
-        }
-        eval_oblivious_vec_node_const::<NQ, CONDITIONED>(
-            ov,
-            k_dim,
-            level_go_left,
-            rule,
-            cond,
-            lvl + 1,
-            child_u,
-            &p_child,
-            b_out,
-            b_aux,
-            feat_o,
-            phi_local,
-            err_slot,
-        )
-    }
-}
-
-/// Multi-output (`K >= 2`) Gauss-Legendre Linear TreeSHAP over an implicit complete binary
-/// [`ObliviousTree`] (`D <= 16`, `NQ <= 8`), reading hoisted `level_go_left[lvl]`.
-#[allow(clippy::too_many_arguments)]
-fn eval_oblivious_vec_node_const<const NQ: usize, const CONDITIONED: bool>(
-    ov: &ObliviousShapView<'_>,
-    k_dim: usize,
-    level_go_left: &[bool; MAX_OBLIVIOUS_DEPTH],
-    rule: &FixedGlRule<NQ>,
-    cond: FeatureCondition,
-    lvl: usize,
-    u: usize,
-    p_node: &[f64; NQ],
-    b_out: &mut [f64],
-    b_aux: &mut [f64],
-    feat_o: &mut MaskFeatO,
-    phi_local: &mut [f64],
-    err_slot: &mut Option<ArborError>,
-) -> bool {
-    let k_nq = k_dim * NQ;
-    let go_left = level_go_left[lvl];
-    let lf = ov.level_local_feat[lvl];
-    let left_u = 2 * u + 1;
-    let right_u = 2 * u + 2;
-    let children_are_leaves = lvl + 1 == ov.depth;
-
-    if CONDITIONED {
-        match cond {
-            FeatureCondition::InS(cf) if cf == lf => {
-                let child_u = if go_left { left_u } else { right_u };
-                if children_are_leaves {
-                    let lid = child_u - ov.num_internal;
-                    let v_slice = &ov.leaf_values[lid * k_dim..(lid + 1) * k_dim];
-                    for (k, &vk) in v_slice.iter().enumerate() {
-                        let b_k = &mut b_out[k * NQ..(k + 1) * NQ];
-                        for q in 0..NQ {
-                            b_k[q] = p_node[q] * vk;
-                        }
-                    }
-                    return true;
-                }
-                return eval_oblivious_vec_node_const::<NQ, CONDITIONED>(
-                    ov,
-                    k_dim,
-                    level_go_left,
-                    rule,
-                    cond,
-                    lvl + 1,
-                    child_u,
-                    p_node,
-                    b_out,
-                    b_aux,
-                    feat_o,
-                    phi_local,
-                    err_slot,
-                );
-            }
-            FeatureCondition::NotInS(cf) if cf == lf => {
-                let (b_second, b_next_aux) = b_aux.split_at_mut(k_nq);
-                let z_l = ov.r_left[u];
-                if z_l == 0.0 {
-                    b_out[..k_nq].fill(0.0);
-                } else if children_are_leaves {
-                    let lid = left_u - ov.num_internal;
-                    let v_slice = &ov.leaf_values[lid * k_dim..(lid + 1) * k_dim];
-                    for (k, &vk) in v_slice.iter().enumerate() {
-                        let vz = vk * z_l;
-                        let b_k = &mut b_out[k * NQ..(k + 1) * NQ];
-                        for q in 0..NQ {
-                            b_k[q] = p_node[q] * vz;
-                        }
-                    }
-                } else {
-                    let mut p_child = [0.0_f64; NQ];
-                    for q in 0..NQ {
-                        p_child[q] = p_node[q] * z_l;
-                    }
-                    if !eval_oblivious_vec_node_const::<NQ, CONDITIONED>(
-                        ov,
-                        k_dim,
-                        level_go_left,
-                        rule,
-                        cond,
-                        lvl + 1,
-                        left_u,
-                        &p_child,
-                        b_out,
-                        b_next_aux,
-                        feat_o,
-                        phi_local,
-                        err_slot,
-                    ) {
-                        return false;
-                    }
-                }
-                let z_r = ov.r_right[u];
-                if z_r != 0.0 {
-                    if children_are_leaves {
-                        let lid = right_u - ov.num_internal;
-                        let v_slice = &ov.leaf_values[lid * k_dim..(lid + 1) * k_dim];
-                        for (k, &vk) in v_slice.iter().enumerate() {
-                            let vz = vk * z_r;
-                            let b_k = &mut b_out[k * NQ..(k + 1) * NQ];
-                            for q in 0..NQ {
-                                b_k[q] += p_node[q] * vz;
-                            }
-                        }
-                    } else {
-                        let mut p_child = [0.0_f64; NQ];
-                        for q in 0..NQ {
-                            p_child[q] = p_node[q] * z_r;
-                        }
-                        if !eval_oblivious_vec_node_const::<NQ, CONDITIONED>(
-                            ov,
-                            k_dim,
-                            level_go_left,
-                            rule,
-                            cond,
-                            lvl + 1,
-                            right_u,
-                            &p_child,
-                            b_second,
-                            b_next_aux,
-                            feat_o,
-                            phi_local,
-                            err_slot,
-                        ) {
-                            return false;
-                        }
-                        for i in 0..k_nq {
-                            b_out[i] += b_second[i];
-                        }
-                    }
-                }
-                return true;
-            }
-            _ => {}
-        }
-    }
-
-    let tables = ov.linear_tables;
-    let lf_usize = lf as usize;
-    let (b_second, b_next_aux) = b_aux.split_at_mut(k_nq);
-
-    if feat_o.is_hot(lf_usize) {
-        let phi_base = lf_usize * k_dim;
-        let (hot_dir, hot_u, cold_dir, cold_u, z_cold) = if go_left {
-            (0usize, left_u, 1usize, right_u, ov.r_right[u])
-        } else {
-            (1usize, right_u, 0usize, left_u, ov.r_left[u])
-        };
-
-        let base = (u * 2 + hot_dir) * (2 * NQ);
-        let p_mult = &tables.hot_quad[base..base + NQ];
-        let delta_hot = &tables.hot_quad[base + NQ..base + 2 * NQ];
-        if children_are_leaves {
-            let lid = hot_u - ov.num_internal;
-            let v_slice = &ov.leaf_values[lid * k_dim..(lid + 1) * k_dim];
-            for (k, &vk) in v_slice.iter().enumerate() {
-                let b_k = &mut b_out[k * NQ..(k + 1) * NQ];
-                for q in 0..NQ {
-                    b_k[q] = (p_node[q] * p_mult[q]) * vk;
-                }
-            }
-        } else {
-            let mut p_child = [0.0_f64; NQ];
-            for q in 0..NQ {
-                p_child[q] = p_node[q] * p_mult[q];
-            }
-            if !eval_oblivious_vec_node_const::<NQ, CONDITIONED>(
-                ov,
-                k_dim,
-                level_go_left,
-                rule,
-                cond,
-                lvl + 1,
-                hot_u,
-                &p_child,
-                b_out,
-                b_next_aux,
-                feat_o,
-                phi_local,
-                err_slot,
-            ) {
-                return false;
-            }
-        }
-        for k in 0..k_dim {
-            match contract_quad_slice_const::<NQ>(delta_hot, &b_out[k * NQ..(k + 1) * NQ]) {
-                Ok(v) => phi_local[phi_base + k] += v,
-                Err(e) => {
-                    *err_slot = Some(e);
-                    return false;
-                }
-            }
-        }
-
-        let cold_z_zero_bit = if cold_dir == 0 {
-            EDGE_FLAG_LEFT_Z_ZERO
-        } else {
-            EDGE_FLAG_RIGHT_Z_ZERO
-        };
-        if (tables.node_flags[u] & cold_z_zero_bit) != 0 {
-            return true;
-        }
-
-        let rep_off = tables.rep_offset[u];
-        if rep_off == u32::MAX {
-            if children_are_leaves {
-                let lid = cold_u - ov.num_internal;
-                let v_slice = &ov.leaf_values[lid * k_dim..(lid + 1) * k_dim];
-                for (k, &vk) in v_slice.iter().enumerate() {
-                    let vz = vk * z_cold;
-                    let mut pvz = [0.0_f64; NQ];
-                    let mut b_cold_k = [0.0_f64; NQ];
-                    let b_k = &mut b_out[k * NQ..(k + 1) * NQ];
-                    for q in 0..NQ {
-                        let t = p_node[q] * vz;
-                        pvz[q] = t;
-                        let bq = t * rule.one_minus_u[q];
-                        b_cold_k[q] = bq;
-                        b_k[q] += bq;
-                    }
-                    let s = sum_quad_const::<NQ>(&pvz);
-                    if s.is_finite() {
-                        phi_local[phi_base + k] -= s;
-                    } else {
-                        match dot_cold(&rule.neg_inv_one_minus_u, &b_cold_k) {
-                            Ok(v) => phi_local[phi_base + k] += v,
-                            Err(e) => {
-                                *err_slot = Some(e);
-                                return false;
-                            }
-                        }
-                    }
-                }
-            } else {
-                let mut p_child = [0.0_f64; NQ];
-                for q in 0..NQ {
-                    p_child[q] = (p_node[q] * z_cold) * rule.one_minus_u[q];
-                }
-                let prev = feat_o.set_cold(lf_usize);
-                let ok = eval_oblivious_vec_node_const::<NQ, CONDITIONED>(
-                    ov,
-                    k_dim,
-                    level_go_left,
-                    rule,
-                    cond,
-                    lvl + 1,
-                    cold_u,
-                    &p_child,
-                    b_second,
-                    b_next_aux,
-                    feat_o,
-                    phi_local,
-                    err_slot,
-                );
-                feat_o.restore(lf_usize, prev);
-                if !ok {
-                    return false;
-                }
-                for k in 0..k_dim {
-                    match contract_quad_slice_const::<NQ>(
-                        &rule.neg_inv_one_minus_u,
-                        &b_second[k * NQ..(k + 1) * NQ],
-                    ) {
-                        Ok(v) => phi_local[phi_base + k] += v,
-                        Err(e) => {
-                            *err_slot = Some(e);
-                            return false;
-                        }
-                    }
-                }
-                for i in 0..k_nq {
-                    b_out[i] += b_second[i];
-                }
-            }
-        } else {
-            let off = rep_off as usize;
-            let z_new = tables.rep_cold_quad[off] * z_cold;
-            let cold_p_scale = &tables.rep_cold_quad[off + 1..off + 1 + NQ];
-            let delta_cold = &tables.rep_cold_quad[off + 1 + NQ..off + 1 + 2 * NQ];
-            if children_are_leaves {
-                let lid = cold_u - ov.num_internal;
-                let v_slice = &ov.leaf_values[lid * k_dim..(lid + 1) * k_dim];
-                for (k, &vk) in v_slice.iter().enumerate() {
-                    let vz_new = z_new * vk;
-                    let b_ck = &mut b_second[k * NQ..(k + 1) * NQ];
-                    for q in 0..NQ {
-                        b_ck[q] = (p_node[q] * vz_new) * cold_p_scale[q];
-                    }
-                }
-            } else {
-                let mut p_child = [0.0_f64; NQ];
-                for q in 0..NQ {
-                    p_child[q] = (p_node[q] * z_new) * cold_p_scale[q];
-                }
-                let prev = feat_o.set_cold(lf_usize);
-                let ok = eval_oblivious_vec_node_const::<NQ, CONDITIONED>(
-                    ov,
-                    k_dim,
-                    level_go_left,
-                    rule,
-                    cond,
-                    lvl + 1,
-                    cold_u,
-                    &p_child,
-                    b_second,
-                    b_next_aux,
-                    feat_o,
-                    phi_local,
-                    err_slot,
-                );
-                feat_o.restore(lf_usize, prev);
-                if !ok {
-                    return false;
-                }
-            }
-            for k in 0..k_dim {
-                match contract_quad_slice_const::<NQ>(delta_cold, &b_second[k * NQ..(k + 1) * NQ]) {
-                    Ok(v) => phi_local[phi_base + k] += v,
-                    Err(e) => {
-                        *err_slot = Some(e);
-                        return false;
-                    }
-                }
-            }
-            for i in 0..k_nq {
-                b_out[i] += b_second[i];
-            }
-        }
-
-        true
-    } else {
-        if !eval_oblivious_vec_cold_stay_cold_const::<NQ, CONDITIONED>(
-            ov,
-            k_dim,
-            level_go_left,
-            rule,
-            cond,
-            lvl,
-            u,
-            0,
-            left_u,
-            ov.r_left[u],
-            p_node,
-            b_out,
-            b_next_aux,
-            feat_o,
-            phi_local,
-            err_slot,
-        ) {
-            return false;
-        }
-        if !eval_oblivious_vec_cold_stay_cold_const::<NQ, CONDITIONED>(
-            ov,
-            k_dim,
-            level_go_left,
-            rule,
-            cond,
-            lvl,
-            u,
-            1,
-            right_u,
-            ov.r_right[u],
-            p_node,
-            b_second,
-            b_next_aux,
-            feat_o,
-            phi_local,
-            err_slot,
-        ) {
-            return false;
-        }
-        for i in 0..k_nq {
-            b_out[i] += b_second[i];
-        }
-        true
-    }
-}
-
 /// Dispatches scalar (`V == 1`) [`ObliviousTree`] Linear TreeSHAP with pre-hoisted `level_go_left`
 /// into `phi_local[0..U_t]`.
 fn eval_oblivious_linear_scalar_with_levels(
@@ -4047,7 +3253,7 @@ fn eval_oblivious_linear_scalar_with_levels(
 }
 
 /// Dispatches multi-output (`K >= 2`) [`ObliviousTree`] Linear TreeSHAP with pre-hoisted
-/// `level_go_left` into `phi_local[0 .. U_t * K]`.
+/// `level_go_left` into `phi_local[0 .. U_t * K]` via the isolated L0 SIMD kernel.
 fn eval_oblivious_linear_vec_with_levels(
     ov: &ObliviousShapView<'_>,
     k_dim: usize,
@@ -4059,148 +3265,32 @@ fn eval_oblivious_linear_vec_with_levels(
     if ov.depth == 0 {
         return Ok(());
     }
-    let tree_nq = quadrature_order_for_depth(ov.depth);
-    let k_nq = k_dim * tree_nq;
-    let (b_root, b_aux) = b_aux_buf.split_at_mut(k_nq);
-    let mut err_slot: Option<ArborError> = None;
-    let mut mask = MaskFeatO(u64::MAX);
-
-    let ok = if matches!(cond, FeatureCondition::None) {
-        match tree_nq {
-            1 => eval_oblivious_vec_node_const::<1, false>(
-                ov,
-                k_dim,
-                level_go_left,
-                &GL_1,
-                cond,
-                0,
-                0,
-                &GL_1.w,
-                b_root,
-                b_aux,
-                &mut mask,
-                phi_local,
-                &mut err_slot,
-            ),
-            2 => eval_oblivious_vec_node_const::<2, false>(
-                ov,
-                k_dim,
-                level_go_left,
-                &GL_2,
-                cond,
-                0,
-                0,
-                &GL_2.w,
-                b_root,
-                b_aux,
-                &mut mask,
-                phi_local,
-                &mut err_slot,
-            ),
-            4 => eval_oblivious_vec_node_const::<4, false>(
-                ov,
-                k_dim,
-                level_go_left,
-                &GL_4,
-                cond,
-                0,
-                0,
-                &GL_4.w,
-                b_root,
-                b_aux,
-                &mut mask,
-                phi_local,
-                &mut err_slot,
-            ),
-            _ => eval_oblivious_vec_node_const::<8, false>(
-                ov,
-                k_dim,
-                level_go_left,
-                &GL_8,
-                cond,
-                0,
-                0,
-                &GL_8.w,
-                b_root,
-                b_aux,
-                &mut mask,
-                phi_local,
-                &mut err_slot,
-            ),
-        }
-    } else {
-        match tree_nq {
-            1 => eval_oblivious_vec_node_const::<1, true>(
-                ov,
-                k_dim,
-                level_go_left,
-                &GL_1,
-                cond,
-                0,
-                0,
-                &GL_1.w,
-                b_root,
-                b_aux,
-                &mut mask,
-                phi_local,
-                &mut err_slot,
-            ),
-            2 => eval_oblivious_vec_node_const::<2, true>(
-                ov,
-                k_dim,
-                level_go_left,
-                &GL_2,
-                cond,
-                0,
-                0,
-                &GL_2.w,
-                b_root,
-                b_aux,
-                &mut mask,
-                phi_local,
-                &mut err_slot,
-            ),
-            4 => eval_oblivious_vec_node_const::<4, true>(
-                ov,
-                k_dim,
-                level_go_left,
-                &GL_4,
-                cond,
-                0,
-                0,
-                &GL_4.w,
-                b_root,
-                b_aux,
-                &mut mask,
-                phi_local,
-                &mut err_slot,
-            ),
-            _ => eval_oblivious_vec_node_const::<8, true>(
-                ov,
-                k_dim,
-                level_go_left,
-                &GL_8,
-                cond,
-                0,
-                0,
-                &GL_8.w,
-                b_root,
-                b_aux,
-                &mut mask,
-                phi_local,
-                &mut err_slot,
-            ),
-        }
+    let simd_view = ObliviousLinearSimdView {
+        depth: ov.depth,
+        level_local_feat: ov.level_local_feat,
+        leaf_values: ov.leaf_values,
+        r_left: ov.r_left,
+        r_right: ov.r_right,
+        node_flags: &ov.linear_tables.node_flags,
+        hot_quad: &ov.linear_tables.hot_quad,
+        rep_offset: &ov.linear_tables.rep_offset,
+        rep_cold_quad: &ov.linear_tables.rep_cold_quad,
     };
-
-    if ok {
-        Ok(())
-    } else {
-        Err(err_slot.unwrap_or(ArborError::InvalidData {
-            context: "eval_oblivious_linear_vec_with_levels",
-            reason: "internal error: missing failure payload".to_string(),
-        }))
-    }
+    let simd_cond = match cond {
+        FeatureCondition::None => ShapFeatureCond::None,
+        FeatureCondition::InS(cf) => ShapFeatureCond::InS(cf),
+        FeatureCondition::NotInS(cf) => ShapFeatureCond::NotInS(cf),
+    };
+    let backend = resolve_shap_backend(KernelBackend::Auto);
+    eval_oblivious_linear_vec_simd(
+        &simd_view,
+        k_dim,
+        level_go_left,
+        simd_cond,
+        b_aux_buf,
+        phi_local,
+        backend,
+    )
 }
 
 /// Dispatches exact scalar (`V == 1`) Gauss-Legendre Linear TreeSHAP for `tree` (`Flat` or
@@ -4261,15 +3351,18 @@ pub(crate) fn eval_tree_linear_dispatch_ref<const LOCAL_OUT: bool, R: RowHandle>
     };
     let tree_nq = quadrature_order_for_depth(tree.max_depth);
     let result = if matches!(cond, FeatureCondition::None) {
+        let backend = resolve_shap_backend(KernelBackend::Auto);
         match &tree.linear_tables.fast_nodes {
             FastLinearNodes::N1(fast) => {
                 eval_flat_fast_tree::<1, LOCAL_OUT, R>(
                     fast,
                     &tree.linear_tables.rep_cold_quad,
                     tree.linear_tables.self_nested_mask,
+                    &tree.local_to_global,
                     &GL_1,
                     row,
                     phi_out,
+                    backend,
                 );
                 return Ok(());
             }
@@ -4278,9 +3371,11 @@ pub(crate) fn eval_tree_linear_dispatch_ref<const LOCAL_OUT: bool, R: RowHandle>
                     fast,
                     &tree.linear_tables.rep_cold_quad,
                     tree.linear_tables.self_nested_mask,
+                    &tree.local_to_global,
                     &GL_2,
                     row,
                     phi_out,
+                    backend,
                 );
                 return Ok(());
             }
@@ -4289,9 +3384,11 @@ pub(crate) fn eval_tree_linear_dispatch_ref<const LOCAL_OUT: bool, R: RowHandle>
                     fast,
                     &tree.linear_tables.rep_cold_quad,
                     tree.linear_tables.self_nested_mask,
+                    &tree.local_to_global,
                     &GL_4,
                     row,
                     phi_out,
+                    backend,
                 );
                 return Ok(());
             }
@@ -4300,9 +3397,11 @@ pub(crate) fn eval_tree_linear_dispatch_ref<const LOCAL_OUT: bool, R: RowHandle>
                     fast,
                     &tree.linear_tables.rep_cold_quad,
                     tree.linear_tables.self_nested_mask,
+                    &tree.local_to_global,
                     &GL_8,
                     row,
                     phi_out,
+                    backend,
                 );
                 return Ok(());
             }
@@ -4841,1173 +3940,6 @@ impl InteractionScratch {
     }
 }
 
-/// Stack-resident state for pre-flattened Step-1 pairwise interaction walks on [`LinearHotNode`].
-struct FastInterState<'a, const NQ: usize, R: RowHandle> {
-    nodes: &'a [LinearHotNode<NQ>],
-    rep_cold_quad: &'a [f64],
-    rule: &'a FixedGlRule<NQ>,
-    row: R,
-    p: usize,
-    self_nested_mask: u64,
-    anc_gf: [usize; 17],
-    anc_delta: [[f64; NQ]; 17],
-    main_k: &'a mut [f64],
-    out_k: &'a mut [f64],
-    hot_dir_cache: &'a mut [u8],
-    feat_o_cache: &'a mut [u64],
-    p_cache: &'a mut [f64],
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn eval_fast_inter_cold_stay_cold<const NQ: usize, R: RowHandle>(
-    st: &mut FastInterState<'_, NQ, R>,
-    child_id: u32,
-    leaf_val: f64,
-    z_e: f64,
-    z_zero: bool,
-    feat_o: u64,
-    p_parent: &[f64; NQ],
-    b_out: &mut [f64; NQ],
-    mh_out: &mut [f64; NQ],
-    anc_len: usize,
-) {
-    if z_zero {
-        *b_out = [0.0_f64; NQ];
-        *mh_out = [0.0_f64; NQ];
-        return;
-    }
-    if child_id == u32::MAX {
-        let vz = leaf_val * z_e;
-        for q in 0..NQ {
-            b_out[q] = p_parent[q] * vz;
-            mh_out[q] = vz;
-        }
-    } else {
-        let mut p_child = [0.0_f64; NQ];
-        for q in 0..NQ {
-            p_child[q] = p_parent[q] * z_e;
-        }
-        let mut h_child = [0.0_f64; NQ];
-        eval_fast_uncond_inter_node::<NQ, true, R>(
-            st,
-            child_id as usize,
-            feat_o,
-            &p_child,
-            b_out,
-            &mut h_child,
-            anc_len,
-        );
-        for q in 0..NQ {
-            mh_out[q] = z_e * h_child[q];
-        }
-    }
-}
-
-/// Pre-flattened Step-1 pairwise interaction walk on [`LinearHotNode`] (`HAS_REP == false` implies
-/// zero self-nested features and zero node caching; `HAS_REP == true` caches `(hot_dir, feat_o, p)`
-/// for Step-2 pruned difference walks).
-fn eval_fast_uncond_inter_node<const NQ: usize, const HAS_REP: bool, R: RowHandle>(
-    st: &mut FastInterState<'_, NQ, R>,
-    id: usize,
-    feat_o: u64,
-    p_node: &[f64; NQ],
-    b_out: &mut [f64; NQ],
-    h_out: &mut [f64; NQ],
-    anc_len: usize,
-) {
-    let n = &st.nodes[id];
-    let lf = usize::from(n.local_feat);
-    let val = st.row.feature_f64(n.feature as usize);
-    let hot_dir = usize::from(!n.eval_goes_left(val));
-    let cold_dir = hot_dir ^ 1;
-
-    if HAS_REP {
-        st.hot_dir_cache[id] = hot_dir as u8;
-        st.feat_o_cache[id] = feat_o;
-
-        if ((feat_o >> lf) & 1) == 0 {
-            let mut mh_left = [0.0_f64; NQ];
-            eval_fast_inter_cold_stay_cold::<NQ, R>(
-                st,
-                n.child[0],
-                n.leaf_val[0],
-                n.r_child[0],
-                (n.flags & FAST_LIN_FLAG_LEFT_Z_ZERO) != 0,
-                feat_o,
-                p_node,
-                b_out,
-                &mut mh_left,
-                anc_len,
-            );
-            let mut b_right = [0.0_f64; NQ];
-            let mut mh_right = [0.0_f64; NQ];
-            eval_fast_inter_cold_stay_cold::<NQ, R>(
-                st,
-                n.child[1],
-                n.leaf_val[1],
-                n.r_child[1],
-                (n.flags & FAST_LIN_FLAG_RIGHT_Z_ZERO) != 0,
-                feat_o,
-                p_node,
-                &mut b_right,
-                &mut mh_right,
-                anc_len,
-            );
-            for q in 0..NQ {
-                b_out[q] += b_right[q];
-                h_out[q] = mh_left[q] + mh_right[q];
-            }
-            return;
-        }
-    }
-
-    let hot_child = n.child[hot_dir];
-    let cold_child = n.child[cold_dir];
-    let hot_p_mult = &n.hot_p_mult[hot_dir];
-    let hot_delta = &n.hot_delta[hot_dir];
-    let z_cold = n.r_child[cold_dir];
-    let cold_z_zero = ((n.flags >> (2 + cold_dir)) & 1) != 0;
-    let push_anc = !HAS_REP || ((st.self_nested_mask >> lf) & 1) == 0;
-    let gf = n.feature as usize;
-
-    // Step 2 only reads `p_cache[id]` at hot splits on self-nested features (`!push_anc`).
-    if HAS_REP && !push_anc {
-        st.p_cache[id * NQ..(id + 1) * NQ].copy_from_slice(p_node);
-    }
-
-    // Two-leaf parent fast path (`saved_z == 1.0`, >= 50% of internal nodes): zero recursive calls.
-    if (!HAS_REP || n.rep_offset == u32::MAX) && (hot_child & cold_child) == u32::MAX {
-        let hot_val = n.leaf_val[hot_dir];
-        for q in 0..NQ {
-            let pm = hot_p_mult[q];
-            b_out[q] = (p_node[q] * pm) * hot_val;
-            h_out[q] = pm * hot_val;
-        }
-        let mut phi_delta = contract_quad_arr::<NQ>(hot_delta, b_out);
-        if !cold_z_zero {
-            let cold_val = n.leaf_val[cold_dir];
-            let vz = cold_val * z_cold;
-            let mut pvz = [0.0_f64; NQ];
-            for q in 0..NQ {
-                let t = p_node[q] * vz;
-                pvz[q] = t;
-                let omu = st.rule.one_minus_u[q];
-                b_out[q] += t * omu;
-                h_out[q] += vz * omu;
-            }
-            phi_delta -= sum_quad_const::<NQ>(&pvz);
-            st.main_k[gf] += phi_delta;
-            if push_anc && anc_len > 0 {
-                let s = 0.5 * z_cold * (hot_val - cold_val);
-                let mut d_b = [0.0_f64; NQ];
-                for q in 0..NQ {
-                    d_b[q] = p_node[q] * s;
-                }
-                let p = st.p;
-                for i in 0..anc_len {
-                    let gi = st.anc_gf[i];
-                    let v_dot = contract_quad_arr::<NQ>(&st.anc_delta[i], &d_b);
-                    st.out_k[gi * p + gf] += v_dot;
-                    st.out_k[gf * p + gi] += v_dot;
-                }
-            }
-        } else {
-            st.main_k[gf] += phi_delta;
-        }
-        return;
-    }
-
-    let mut h_hot = [0.0_f64; NQ];
-    if hot_child == u32::MAX {
-        let v = n.leaf_val[hot_dir];
-        h_hot = [v; NQ];
-        for q in 0..NQ {
-            let pm = hot_p_mult[q];
-            b_out[q] = (p_node[q] * pm) * v;
-            h_out[q] = pm * v;
-        }
-    } else {
-        let mut p_child = [0.0_f64; NQ];
-        for q in 0..NQ {
-            p_child[q] = p_node[q] * hot_p_mult[q];
-        }
-        let next_anc_len = if push_anc {
-            st.anc_gf[anc_len] = gf;
-            st.anc_delta[anc_len] = *hot_delta;
-            anc_len + 1
-        } else {
-            anc_len
-        };
-        eval_fast_uncond_inter_node::<NQ, HAS_REP, R>(
-            st,
-            hot_child as usize,
-            feat_o,
-            &p_child,
-            b_out,
-            &mut h_hot,
-            next_anc_len,
-        );
-        for q in 0..NQ {
-            h_out[q] = hot_p_mult[q] * h_hot[q];
-        }
-    }
-    let mut phi_delta = contract_quad_arr::<NQ>(hot_delta, b_out);
-
-    if cold_z_zero {
-        st.main_k[gf] += phi_delta;
-        return;
-    }
-
-    let cold_feat_o = if HAS_REP {
-        feat_o & !(1u64 << lf)
-    } else {
-        feat_o
-    };
-
-    let mut h_cold = [0.0_f64; NQ];
-    if !HAS_REP || n.rep_offset == u32::MAX {
-        if cold_child == u32::MAX {
-            let v = n.leaf_val[cold_dir];
-            h_cold = [v; NQ];
-            let vz = v * z_cold;
-            let mut pvz = [0.0_f64; NQ];
-            for q in 0..NQ {
-                let t = p_node[q] * vz;
-                pvz[q] = t;
-                let omu = st.rule.one_minus_u[q];
-                b_out[q] += t * omu;
-                h_out[q] += vz * omu;
-            }
-            phi_delta -= sum_quad_const::<NQ>(&pvz);
-        } else {
-            let mut p_child = [0.0_f64; NQ];
-            let mut m_cold = [0.0_f64; NQ];
-            for q in 0..NQ {
-                let mc = z_cold * st.rule.one_minus_u[q];
-                m_cold[q] = mc;
-                p_child[q] = p_node[q] * mc;
-            }
-            let mut b_cold = [0.0_f64; NQ];
-            let next_anc_len = if push_anc {
-                st.anc_gf[anc_len] = gf;
-                st.anc_delta[anc_len] = st.rule.neg_inv_one_minus_u;
-                anc_len + 1
-            } else {
-                anc_len
-            };
-            eval_fast_uncond_inter_node::<NQ, HAS_REP, R>(
-                st,
-                cold_child as usize,
-                cold_feat_o,
-                &p_child,
-                &mut b_cold,
-                &mut h_cold,
-                next_anc_len,
-            );
-            phi_delta += contract_quad_arr::<NQ>(&st.rule.neg_inv_one_minus_u, &b_cold);
-            for q in 0..NQ {
-                b_out[q] += b_cold[q];
-                h_out[q] += m_cold[q] * h_cold[q];
-            }
-        }
-    } else {
-        let off = n.rep_offset as usize;
-        let z_new = st.rep_cold_quad[off] * z_cold;
-        let cold_p_scale = &st.rep_cold_quad[off + 1..off + 1 + NQ];
-        let delta_cold = &st.rep_cold_quad[off + 1 + NQ..off + 1 + 2 * NQ];
-        let mut b_cold = [0.0_f64; NQ];
-        if cold_child == u32::MAX {
-            let v = n.leaf_val[cold_dir];
-            h_cold = [v; NQ];
-            let vz_new = z_new * v;
-            for q in 0..NQ {
-                let cps = cold_p_scale[q];
-                b_cold[q] = (p_node[q] * vz_new) * cps;
-                h_out[q] += vz_new * cps;
-            }
-        } else {
-            let mut p_child = [0.0_f64; NQ];
-            let mut m_cold = [0.0_f64; NQ];
-            for q in 0..NQ {
-                let mc = z_new * cold_p_scale[q];
-                m_cold[q] = mc;
-                p_child[q] = p_node[q] * mc;
-            }
-            eval_fast_uncond_inter_node::<NQ, true, R>(
-                st,
-                cold_child as usize,
-                cold_feat_o,
-                &p_child,
-                &mut b_cold,
-                &mut h_cold,
-                anc_len,
-            );
-            for q in 0..NQ {
-                h_out[q] += m_cold[q] * h_cold[q];
-            }
-        }
-        phi_delta += contract_quad_slice_bounded::<NQ>(delta_cold, &b_cold);
-        for q in 0..NQ {
-            b_out[q] += b_cold[q];
-        }
-    }
-
-    st.main_k[gf] += phi_delta;
-
-    if push_anc && anc_len > 0 {
-        let scale = 0.5 * z_cold;
-        let mut d_b = [0.0_f64; NQ];
-        for q in 0..NQ {
-            d_b[q] = (p_node[q] * scale) * (h_hot[q] - h_cold[q]);
-        }
-        let p = st.p;
-        for i in 0..anc_len {
-            let gi = st.anc_gf[i];
-            let v_dot = contract_quad_arr::<NQ>(&st.anc_delta[i], &d_b);
-            st.out_k[gi * p + gf] += v_dot;
-            st.out_k[gf * p + gi] += v_dot;
-        }
-    }
-}
-
-/// Compact read-only context passed by single pointer across pre-flattened Step-2 difference walks.
-struct FastDiffCtx<'a, const NQ: usize> {
-    nodes: &'a [LinearHotNode<NQ>],
-    subtree_mask: &'a [u64],
-    rep_cold_quad: &'a [f64],
-    rule: &'a FixedGlRule<NQ>,
-    hot_dir_cache: &'a [u8],
-    feat_o_cache: &'a [u64],
-    p_cache: &'a [f64],
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn eval_fast_cached_child<const NQ: usize, const COND_MODE: u8>(
-    ctx: &FastDiffCtx<'_, NQ>,
-    child_id: usize,
-    cond_lf: u16,
-    cond_bit: u64,
-    feat_o: u64,
-    p_child: &[f64; NQ],
-    b_out: &mut [f64; NQ],
-    d_phi: &mut [f64; 64],
-) {
-    if COND_MODE == 0 || (ctx.subtree_mask[child_id] & cond_bit) == 0 {
-        eval_fast_cached_subtree::<NQ, 0>(
-            ctx, child_id, cond_lf, cond_bit, feat_o, p_child, b_out, d_phi,
-        );
-    } else {
-        eval_fast_cached_subtree::<NQ, COND_MODE>(
-            ctx, child_id, cond_lf, cond_bit, feat_o, p_child, b_out, d_phi,
-        );
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn eval_fast_cached_cold_stay_cold<const NQ: usize, const COND_MODE: u8>(
-    ctx: &FastDiffCtx<'_, NQ>,
-    child_id: u32,
-    leaf_val: f64,
-    z_e: f64,
-    z_zero: bool,
-    cond_lf: u16,
-    cond_bit: u64,
-    feat_o: u64,
-    p_parent: &[f64; NQ],
-    b_out: &mut [f64; NQ],
-    d_phi: &mut [f64; 64],
-) {
-    if z_zero {
-        *b_out = [0.0_f64; NQ];
-        return;
-    }
-    if child_id == u32::MAX {
-        let vz = leaf_val * z_e;
-        for q in 0..NQ {
-            b_out[q] = p_parent[q] * vz;
-        }
-    } else {
-        let mut p_child = [0.0_f64; NQ];
-        for q in 0..NQ {
-            p_child[q] = p_parent[q] * z_e;
-        }
-        eval_fast_cached_child::<NQ, COND_MODE>(
-            ctx,
-            child_id as usize,
-            cond_lf,
-            cond_bit,
-            feat_o,
-            &p_child,
-            b_out,
-            d_phi,
-        );
-    }
-}
-
-/// Pre-flattened Step-2 cached subtree evaluator (`COND_MODE`: `0 = None`, `2 = NotInS`)
-/// with inline leaves, two-leaf parent fast path, register `feat_o`, and immediate downgrade to
-/// `COND_MODE = 0` once a child subtree contains no further splits on `cond_lf`.
-#[allow(clippy::too_many_arguments)]
-fn eval_fast_cached_subtree<const NQ: usize, const COND_MODE: u8>(
-    ctx: &FastDiffCtx<'_, NQ>,
-    id: usize,
-    cond_lf: u16,
-    cond_bit: u64,
-    feat_o: u64,
-    p_node: &[f64; NQ],
-    b_out: &mut [f64; NQ],
-    d_phi: &mut [f64; 64],
-) {
-    let n = &ctx.nodes[id];
-    let hot_dir = usize::from(ctx.hot_dir_cache[id]);
-
-    if COND_MODE == 2 && n.local_feat == cond_lf {
-        eval_fast_cached_cold_stay_cold::<NQ, 2>(
-            ctx,
-            n.child[0],
-            n.leaf_val[0],
-            n.r_child[0],
-            (n.flags & FAST_LIN_FLAG_LEFT_Z_ZERO) != 0,
-            cond_lf,
-            cond_bit,
-            feat_o,
-            p_node,
-            b_out,
-            d_phi,
-        );
-        if (n.flags & FAST_LIN_FLAG_RIGHT_Z_ZERO) == 0 {
-            let mut b_right = [0.0_f64; NQ];
-            eval_fast_cached_cold_stay_cold::<NQ, 2>(
-                ctx,
-                n.child[1],
-                n.leaf_val[1],
-                n.r_child[1],
-                false,
-                cond_lf,
-                cond_bit,
-                feat_o,
-                p_node,
-                &mut b_right,
-                d_phi,
-            );
-            for q in 0..NQ {
-                b_out[q] += b_right[q];
-            }
-        }
-        return;
-    }
-
-    let lf = usize::from(n.local_feat);
-    if ((feat_o >> lf) & 1) == 0 {
-        eval_fast_cached_cold_stay_cold::<NQ, COND_MODE>(
-            ctx,
-            n.child[0],
-            n.leaf_val[0],
-            n.r_child[0],
-            (n.flags & FAST_LIN_FLAG_LEFT_Z_ZERO) != 0,
-            cond_lf,
-            cond_bit,
-            feat_o,
-            p_node,
-            b_out,
-            d_phi,
-        );
-        let mut b_right = [0.0_f64; NQ];
-        eval_fast_cached_cold_stay_cold::<NQ, COND_MODE>(
-            ctx,
-            n.child[1],
-            n.leaf_val[1],
-            n.r_child[1],
-            (n.flags & FAST_LIN_FLAG_RIGHT_Z_ZERO) != 0,
-            cond_lf,
-            cond_bit,
-            feat_o,
-            p_node,
-            &mut b_right,
-            d_phi,
-        );
-        for q in 0..NQ {
-            b_out[q] += b_right[q];
-        }
-        return;
-    }
-
-    let cold_dir = hot_dir ^ 1;
-    let hot_child = n.child[hot_dir];
-    let cold_child = n.child[cold_dir];
-    let hot_p_mult = &n.hot_p_mult[hot_dir];
-    let z_cold = n.r_child[cold_dir];
-    let cold_z_zero = ((n.flags >> (2 + cold_dir)) & 1) != 0;
-
-    // Two-leaf parent fast path (zero recursive calls, valid even when `COND_MODE != 0` since
-    // neither child is internal and `n.local_feat != cond_lf`).
-    if n.rep_offset == u32::MAX && (hot_child & cold_child) == u32::MAX {
-        let hot_val = n.leaf_val[hot_dir];
-        for q in 0..NQ {
-            b_out[q] = (p_node[q] * hot_p_mult[q]) * hot_val;
-        }
-        let mut phi_delta = contract_quad_arr::<NQ>(&n.hot_delta[hot_dir], b_out);
-        if !cold_z_zero {
-            let vz = n.leaf_val[cold_dir] * z_cold;
-            let mut pvz = [0.0_f64; NQ];
-            for q in 0..NQ {
-                let t = p_node[q] * vz;
-                pvz[q] = t;
-                b_out[q] += t * ctx.rule.one_minus_u[q];
-            }
-            phi_delta -= sum_quad_const::<NQ>(&pvz);
-        }
-        d_phi[lf & 63] += phi_delta;
-        return;
-    }
-
-    if hot_child == u32::MAX {
-        let v = n.leaf_val[hot_dir];
-        for q in 0..NQ {
-            b_out[q] = (p_node[q] * hot_p_mult[q]) * v;
-        }
-    } else {
-        let mut p_child = [0.0_f64; NQ];
-        for q in 0..NQ {
-            p_child[q] = p_node[q] * hot_p_mult[q];
-        }
-        eval_fast_cached_child::<NQ, COND_MODE>(
-            ctx,
-            hot_child as usize,
-            cond_lf,
-            cond_bit,
-            feat_o,
-            &p_child,
-            b_out,
-            d_phi,
-        );
-    }
-    let mut phi_delta = contract_quad_arr::<NQ>(&n.hot_delta[hot_dir], b_out);
-
-    if cold_z_zero {
-        d_phi[lf & 63] += phi_delta;
-        return;
-    }
-
-    let cold_feat_o = feat_o & !(1u64 << lf);
-    if n.rep_offset == u32::MAX {
-        if cold_child == u32::MAX {
-            let vz = n.leaf_val[cold_dir] * z_cold;
-            let mut pvz = [0.0_f64; NQ];
-            for q in 0..NQ {
-                let t = p_node[q] * vz;
-                pvz[q] = t;
-                b_out[q] += t * ctx.rule.one_minus_u[q];
-            }
-            phi_delta -= sum_quad_const::<NQ>(&pvz);
-        } else {
-            let mut p_child = [0.0_f64; NQ];
-            for q in 0..NQ {
-                p_child[q] = (p_node[q] * z_cold) * ctx.rule.one_minus_u[q];
-            }
-            let mut b_cold = [0.0_f64; NQ];
-            eval_fast_cached_child::<NQ, COND_MODE>(
-                ctx,
-                cold_child as usize,
-                cond_lf,
-                cond_bit,
-                cold_feat_o,
-                &p_child,
-                &mut b_cold,
-                d_phi,
-            );
-            phi_delta += contract_quad_arr::<NQ>(&ctx.rule.neg_inv_one_minus_u, &b_cold);
-            for q in 0..NQ {
-                b_out[q] += b_cold[q];
-            }
-        }
-    } else {
-        let off = n.rep_offset as usize;
-        let z_new = ctx.rep_cold_quad[off] * z_cold;
-        let cold_p_scale = &ctx.rep_cold_quad[off + 1..off + 1 + NQ];
-        let delta_cold = &ctx.rep_cold_quad[off + 1 + NQ..off + 1 + 2 * NQ];
-        let mut b_cold = [0.0_f64; NQ];
-        if cold_child == u32::MAX {
-            let vz_new = z_new * n.leaf_val[cold_dir];
-            for q in 0..NQ {
-                b_cold[q] = (p_node[q] * vz_new) * cold_p_scale[q];
-            }
-        } else {
-            let mut p_child = [0.0_f64; NQ];
-            for q in 0..NQ {
-                p_child[q] = (p_node[q] * z_new) * cold_p_scale[q];
-            }
-            eval_fast_cached_child::<NQ, COND_MODE>(
-                ctx,
-                cold_child as usize,
-                cond_lf,
-                cond_bit,
-                cold_feat_o,
-                &p_child,
-                &mut b_cold,
-                d_phi,
-            );
-        }
-        phi_delta += contract_quad_slice_bounded::<NQ>(delta_cold, &b_cold);
-        for q in 0..NQ {
-            b_out[q] += b_cold[q];
-        }
-    }
-
-    d_phi[lf & 63] += phi_delta;
-}
-
-/// Fused single-pass evaluator for `F(InS(lj), p_in) + F(NotInS(lj), -z_acc * p_in)` inside
-/// a hot subtree where `lj` repeats. Every node in the subtree is visited at most ONCE (instead
-/// of running separate `InS(lj)` and `NotInS(lj)` walks): any branch not containing `lj` collapses
-/// immediately by linearity into a single unconditioned call with `(1.0 - z_acc) * p_child`.
-#[allow(clippy::too_many_arguments)]
-fn eval_fast_fused_diff_in_hot<const NQ: usize>(
-    ctx: &FastDiffCtx<'_, NQ>,
-    id: usize,
-    lj: u16,
-    lj_bit: u64,
-    feat_o: u64,
-    p_in: &[f64; NQ],
-    z_acc: f64,
-    b_out: &mut [f64; NQ],
-    d_phi: &mut [f64; 64],
-) {
-    let n = &ctx.nodes[id];
-    let hot_dir = usize::from(ctx.hot_dir_cache[id]);
-    let cold_dir = hot_dir ^ 1;
-
-    if n.local_feat == lj {
-        // Subsequent split on `lj`: `InS(lj)` routes only to `hot_dir` with `p_in`;
-        // `NotInS(lj)` routes to `hot_dir` with `-z_acc * z_hot2 * p_in` and `cold_dir` with
-        // `-z_acc * z_cold2 * p_in`.
-        let hot_child = n.child[hot_dir];
-        let cold_child = n.child[cold_dir];
-        let z_hot2 = n.r_child[hot_dir];
-        let z_cold2 = n.r_child[cold_dir];
-        let z_acc_hot = z_acc * z_hot2;
-        let diff_hot = 1.0 - z_acc_hot;
-
-        let mut b_hot = [0.0_f64; NQ];
-        if hot_child == u32::MAX {
-            let s = diff_hot * n.leaf_val[hot_dir];
-            for q in 0..NQ {
-                b_hot[q] = p_in[q] * s;
-            }
-        } else if (ctx.subtree_mask[hot_child as usize] & lj_bit) == 0 {
-            if diff_hot != 0.0 {
-                let mut p_scaled = [0.0_f64; NQ];
-                for q in 0..NQ {
-                    p_scaled[q] = p_in[q] * diff_hot;
-                }
-                eval_fast_cached_subtree::<NQ, 0>(
-                    ctx,
-                    hot_child as usize,
-                    lj,
-                    lj_bit,
-                    feat_o,
-                    &p_scaled,
-                    &mut b_hot,
-                    d_phi,
-                );
-            }
-        } else {
-            eval_fast_fused_diff_in_hot::<NQ>(
-                ctx,
-                hot_child as usize,
-                lj,
-                lj_bit,
-                feat_o,
-                p_in,
-                z_acc_hot,
-                &mut b_hot,
-                d_phi,
-            );
-        }
-
-        let mut b_cold = [0.0_f64; NQ];
-        let s_cold = -z_acc * z_cold2;
-        if s_cold != 0.0 {
-            if cold_child == u32::MAX {
-                let s = s_cold * n.leaf_val[cold_dir];
-                for q in 0..NQ {
-                    b_cold[q] = p_in[q] * s;
-                }
-            } else {
-                let mut p_scaled = [0.0_f64; NQ];
-                for q in 0..NQ {
-                    p_scaled[q] = p_in[q] * s_cold;
-                }
-                eval_fast_cached_child::<NQ, 2>(
-                    ctx,
-                    cold_child as usize,
-                    lj,
-                    lj_bit,
-                    feat_o,
-                    &p_scaled,
-                    &mut b_cold,
-                    d_phi,
-                );
-            }
-        }
-
-        for q in 0..NQ {
-            b_out[q] = b_hot[q] + b_cold[q];
-        }
-        return;
-    }
-
-    let diff_scale = 1.0 - z_acc;
-    let lf = usize::from(n.local_feat);
-    if ((feat_o >> lf) & 1) == 0 {
-        // Cold -> Cold on both children: collapse any child without `lj` immediately.
-        let left_z_zero = (n.flags & FAST_LIN_FLAG_LEFT_Z_ZERO) != 0;
-        if left_z_zero {
-            *b_out = [0.0_f64; NQ];
-        } else {
-            let lc = n.child[0];
-            let zl = n.r_child[0];
-            if lc == u32::MAX {
-                let s = diff_scale * zl * n.leaf_val[0];
-                for q in 0..NQ {
-                    b_out[q] = p_in[q] * s;
-                }
-            } else if (ctx.subtree_mask[lc as usize] & lj_bit) == 0 {
-                if diff_scale != 0.0 {
-                    let s = diff_scale * zl;
-                    let mut p_child = [0.0_f64; NQ];
-                    for q in 0..NQ {
-                        p_child[q] = p_in[q] * s;
-                    }
-                    eval_fast_cached_subtree::<NQ, 0>(
-                        ctx,
-                        lc as usize,
-                        lj,
-                        lj_bit,
-                        feat_o,
-                        &p_child,
-                        b_out,
-                        d_phi,
-                    );
-                } else {
-                    *b_out = [0.0_f64; NQ];
-                }
-            } else {
-                let mut p_child = [0.0_f64; NQ];
-                for q in 0..NQ {
-                    p_child[q] = p_in[q] * zl;
-                }
-                eval_fast_fused_diff_in_hot::<NQ>(
-                    ctx,
-                    lc as usize,
-                    lj,
-                    lj_bit,
-                    feat_o,
-                    &p_child,
-                    z_acc,
-                    b_out,
-                    d_phi,
-                );
-            }
-        }
-
-        if (n.flags & FAST_LIN_FLAG_RIGHT_Z_ZERO) == 0 {
-            let rc = n.child[1];
-            let zr = n.r_child[1];
-            let mut b_right = [0.0_f64; NQ];
-            if rc == u32::MAX {
-                let s = diff_scale * zr * n.leaf_val[1];
-                for q in 0..NQ {
-                    b_right[q] = p_in[q] * s;
-                }
-            } else if (ctx.subtree_mask[rc as usize] & lj_bit) == 0 {
-                if diff_scale != 0.0 {
-                    let s = diff_scale * zr;
-                    let mut p_child = [0.0_f64; NQ];
-                    for q in 0..NQ {
-                        p_child[q] = p_in[q] * s;
-                    }
-                    eval_fast_cached_subtree::<NQ, 0>(
-                        ctx,
-                        rc as usize,
-                        lj,
-                        lj_bit,
-                        feat_o,
-                        &p_child,
-                        &mut b_right,
-                        d_phi,
-                    );
-                }
-            } else {
-                let mut p_child = [0.0_f64; NQ];
-                for q in 0..NQ {
-                    p_child[q] = p_in[q] * zr;
-                }
-                eval_fast_fused_diff_in_hot::<NQ>(
-                    ctx,
-                    rc as usize,
-                    lj,
-                    lj_bit,
-                    feat_o,
-                    &p_child,
-                    z_acc,
-                    &mut b_right,
-                    d_phi,
-                );
-            }
-            for q in 0..NQ {
-                b_out[q] += b_right[q];
-            }
-        }
-        return;
-    }
-
-    let hot_child = n.child[hot_dir];
-    let cold_child = n.child[cold_dir];
-    let hot_p_mult = &n.hot_p_mult[hot_dir];
-    let z_cold = n.r_child[cold_dir];
-    let cold_z_zero = ((n.flags >> (2 + cold_dir)) & 1) != 0;
-
-    // Hot child stays Hot.
-    if hot_child == u32::MAX {
-        let s = diff_scale * n.leaf_val[hot_dir];
-        for q in 0..NQ {
-            b_out[q] = (p_in[q] * hot_p_mult[q]) * s;
-        }
-    } else if (ctx.subtree_mask[hot_child as usize] & lj_bit) == 0 {
-        if diff_scale != 0.0 {
-            let mut p_child = [0.0_f64; NQ];
-            for q in 0..NQ {
-                p_child[q] = (p_in[q] * diff_scale) * hot_p_mult[q];
-            }
-            eval_fast_cached_subtree::<NQ, 0>(
-                ctx,
-                hot_child as usize,
-                lj,
-                lj_bit,
-                feat_o,
-                &p_child,
-                b_out,
-                d_phi,
-            );
-        } else {
-            *b_out = [0.0_f64; NQ];
-        }
-    } else {
-        let mut p_child = [0.0_f64; NQ];
-        for q in 0..NQ {
-            p_child[q] = p_in[q] * hot_p_mult[q];
-        }
-        eval_fast_fused_diff_in_hot::<NQ>(
-            ctx,
-            hot_child as usize,
-            lj,
-            lj_bit,
-            feat_o,
-            &p_child,
-            z_acc,
-            b_out,
-            d_phi,
-        );
-    }
-    let mut phi_delta = contract_quad_arr::<NQ>(&n.hot_delta[hot_dir], b_out);
-
-    if cold_z_zero {
-        d_phi[lf & 63] += phi_delta;
-        return;
-    }
-
-    let cold_feat_o = feat_o & !(1u64 << lf);
-    if n.rep_offset == u32::MAX {
-        if cold_child == u32::MAX {
-            let vz = (diff_scale * z_cold) * n.leaf_val[cold_dir];
-            let mut pvz = [0.0_f64; NQ];
-            for q in 0..NQ {
-                let t = p_in[q] * vz;
-                pvz[q] = t;
-                b_out[q] += t * ctx.rule.one_minus_u[q];
-            }
-            phi_delta -= sum_quad_const::<NQ>(&pvz);
-        } else if (ctx.subtree_mask[cold_child as usize] & lj_bit) == 0 {
-            if diff_scale != 0.0 {
-                let s = diff_scale * z_cold;
-                let mut p_child = [0.0_f64; NQ];
-                for q in 0..NQ {
-                    p_child[q] = (p_in[q] * s) * ctx.rule.one_minus_u[q];
-                }
-                let mut b_cold = [0.0_f64; NQ];
-                eval_fast_cached_subtree::<NQ, 0>(
-                    ctx,
-                    cold_child as usize,
-                    lj,
-                    lj_bit,
-                    cold_feat_o,
-                    &p_child,
-                    &mut b_cold,
-                    d_phi,
-                );
-                phi_delta += contract_quad_arr::<NQ>(&ctx.rule.neg_inv_one_minus_u, &b_cold);
-                for q in 0..NQ {
-                    b_out[q] += b_cold[q];
-                }
-            }
-        } else {
-            let mut p_child = [0.0_f64; NQ];
-            for q in 0..NQ {
-                p_child[q] = (p_in[q] * z_cold) * ctx.rule.one_minus_u[q];
-            }
-            let mut b_cold = [0.0_f64; NQ];
-            eval_fast_fused_diff_in_hot::<NQ>(
-                ctx,
-                cold_child as usize,
-                lj,
-                lj_bit,
-                cold_feat_o,
-                &p_child,
-                z_acc,
-                &mut b_cold,
-                d_phi,
-            );
-            phi_delta += contract_quad_arr::<NQ>(&ctx.rule.neg_inv_one_minus_u, &b_cold);
-            for q in 0..NQ {
-                b_out[q] += b_cold[q];
-            }
-        }
-    } else {
-        let off = n.rep_offset as usize;
-        let z_new = ctx.rep_cold_quad[off] * z_cold;
-        let cold_p_scale = &ctx.rep_cold_quad[off + 1..off + 1 + NQ];
-        let delta_cold = &ctx.rep_cold_quad[off + 1 + NQ..off + 1 + 2 * NQ];
-        let mut b_cold = [0.0_f64; NQ];
-        if cold_child == u32::MAX {
-            let vz_new = (diff_scale * z_new) * n.leaf_val[cold_dir];
-            for q in 0..NQ {
-                b_cold[q] = (p_in[q] * vz_new) * cold_p_scale[q];
-            }
-            phi_delta += contract_quad_slice_bounded::<NQ>(delta_cold, &b_cold);
-            for q in 0..NQ {
-                b_out[q] += b_cold[q];
-            }
-        } else if (ctx.subtree_mask[cold_child as usize] & lj_bit) == 0 {
-            if diff_scale != 0.0 {
-                let s = diff_scale * z_new;
-                let mut p_child = [0.0_f64; NQ];
-                for q in 0..NQ {
-                    p_child[q] = (p_in[q] * s) * cold_p_scale[q];
-                }
-                eval_fast_cached_subtree::<NQ, 0>(
-                    ctx,
-                    cold_child as usize,
-                    lj,
-                    lj_bit,
-                    cold_feat_o,
-                    &p_child,
-                    &mut b_cold,
-                    d_phi,
-                );
-                phi_delta += contract_quad_slice_bounded::<NQ>(delta_cold, &b_cold);
-                for q in 0..NQ {
-                    b_out[q] += b_cold[q];
-                }
-            }
-        } else {
-            let mut p_child = [0.0_f64; NQ];
-            for q in 0..NQ {
-                p_child[q] = (p_in[q] * z_new) * cold_p_scale[q];
-            }
-            eval_fast_fused_diff_in_hot::<NQ>(
-                ctx,
-                cold_child as usize,
-                lj,
-                lj_bit,
-                cold_feat_o,
-                &p_child,
-                z_acc,
-                &mut b_cold,
-                d_phi,
-            );
-            phi_delta += contract_quad_slice_bounded::<NQ>(delta_cold, &b_cold);
-            for q in 0..NQ {
-                b_out[q] += b_cold[q];
-            }
-        }
-    }
-
-    d_phi[lf & 63] += phi_delta;
-}
-
-/// Pre-flattened Step-2 subtree-pruned difference walk for a self-nested feature `lj`.
-fn eval_fast_diff_above<const NQ: usize>(
-    ctx: &FastDiffCtx<'_, NQ>,
-    lj: u16,
-    lj_bit: u64,
-    id: usize,
-    d_b_out: &mut [f64; NQ],
-    d_phi: &mut [f64; 64],
-) {
-    let n = &ctx.nodes[id];
-    let hot_dir = usize::from(ctx.hot_dir_cache[id]);
-    let cold_dir = hot_dir ^ 1;
-    let hot_child = n.child[hot_dir];
-    let cold_child = n.child[cold_dir];
-
-    if n.local_feat == lj {
-        let mut p_u = [0.0_f64; NQ];
-        p_u.copy_from_slice(&ctx.p_cache[id * NQ..(id + 1) * NQ]);
-        let saved_mask = ctx.feat_o_cache[id];
-        let z_hot = n.r_child[hot_dir];
-        let z_cold = n.r_child[cold_dir];
-        let cold_z_zero = ((n.flags >> (2 + cold_dir)) & 1) != 0;
-
-        let mut d_b_hot = [0.0_f64; NQ];
-        if hot_child == u32::MAX {
-            let s = 0.5 * z_cold * n.leaf_val[hot_dir];
-            for q in 0..NQ {
-                d_b_hot[q] = p_u[q] * s;
-            }
-        } else if (ctx.subtree_mask[hot_child as usize] & lj_bit) == 0 {
-            if !cold_z_zero {
-                let s = 0.5 * z_cold;
-                let mut p_in = [0.0_f64; NQ];
-                for q in 0..NQ {
-                    p_in[q] = p_u[q] * s;
-                }
-                eval_fast_cached_subtree::<NQ, 0>(
-                    ctx,
-                    hot_child as usize,
-                    lj,
-                    lj_bit,
-                    saved_mask,
-                    &p_in,
-                    &mut d_b_hot,
-                    d_phi,
-                );
-            }
-        } else {
-            let mut p_in = [0.0_f64; NQ];
-            for q in 0..NQ {
-                p_in[q] = 0.5 * p_u[q];
-            }
-            eval_fast_fused_diff_in_hot::<NQ>(
-                ctx,
-                hot_child as usize,
-                lj,
-                lj_bit,
-                saved_mask,
-                &p_in,
-                z_hot,
-                &mut d_b_hot,
-                d_phi,
-            );
-        }
-
-        let mut d_b_cold = [0.0_f64; NQ];
-        if !cold_z_zero {
-            if cold_child == u32::MAX {
-                let s = -0.5 * z_cold * n.leaf_val[cold_dir];
-                for q in 0..NQ {
-                    d_b_cold[q] = p_u[q] * s;
-                }
-            } else {
-                let s = -0.5 * z_cold;
-                let mut p_in = [0.0_f64; NQ];
-                for q in 0..NQ {
-                    p_in[q] = p_u[q] * s;
-                }
-                if (ctx.subtree_mask[cold_child as usize] & lj_bit) == 0 {
-                    eval_fast_cached_subtree::<NQ, 0>(
-                        ctx,
-                        cold_child as usize,
-                        lj,
-                        lj_bit,
-                        saved_mask,
-                        &p_in,
-                        &mut d_b_cold,
-                        d_phi,
-                    );
-                } else {
-                    eval_fast_cached_subtree::<NQ, 2>(
-                        ctx,
-                        cold_child as usize,
-                        lj,
-                        lj_bit,
-                        saved_mask,
-                        &p_in,
-                        &mut d_b_cold,
-                        d_phi,
-                    );
-                }
-            }
-        }
-
-        for q in 0..NQ {
-            d_b_out[q] = d_b_hot[q] + d_b_cold[q];
-        }
-        return;
-    }
-
-    let lf = usize::from(n.local_feat);
-    let is_hot = ((ctx.feat_o_cache[id] >> lf) & 1) != 0;
-
-    if is_hot {
-        let has_hot =
-            hot_child != u32::MAX && ((ctx.subtree_mask[hot_child as usize] & lj_bit) != 0);
-        let cold_z_zero = ((n.flags >> (2 + cold_dir)) & 1) != 0;
-        let has_cold = !cold_z_zero
-            && cold_child != u32::MAX
-            && ((ctx.subtree_mask[cold_child as usize] & lj_bit) != 0);
-
-        let mut phi_delta = 0.0_f64;
-        if has_hot {
-            eval_fast_diff_above::<NQ>(ctx, lj, lj_bit, hot_child as usize, d_b_out, d_phi);
-            phi_delta += contract_quad_arr::<NQ>(&n.hot_delta[hot_dir], d_b_out);
-        } else {
-            *d_b_out = [0.0_f64; NQ];
-        }
-
-        if has_cold {
-            let mut d_b_cold = [0.0_f64; NQ];
-            eval_fast_diff_above::<NQ>(ctx, lj, lj_bit, cold_child as usize, &mut d_b_cold, d_phi);
-            if n.rep_offset == u32::MAX {
-                phi_delta += contract_quad_arr::<NQ>(&ctx.rule.neg_inv_one_minus_u, &d_b_cold);
-            } else {
-                let off = n.rep_offset as usize;
-                let delta_cold = &ctx.rep_cold_quad[off + 1 + NQ..off + 1 + 2 * NQ];
-                phi_delta += contract_quad_slice_bounded::<NQ>(delta_cold, &d_b_cold);
-            }
-            for q in 0..NQ {
-                d_b_out[q] += d_b_cold[q];
-            }
-        }
-
-        d_phi[lf & 63] += phi_delta;
-    } else {
-        let has_left = (n.flags & FAST_LIN_FLAG_LEFT_Z_ZERO) == 0
-            && n.child[0] != u32::MAX
-            && ((ctx.subtree_mask[n.child[0] as usize] & lj_bit) != 0);
-        let has_right = (n.flags & FAST_LIN_FLAG_RIGHT_Z_ZERO) == 0
-            && n.child[1] != u32::MAX
-            && ((ctx.subtree_mask[n.child[1] as usize] & lj_bit) != 0);
-
-        if has_left {
-            eval_fast_diff_above::<NQ>(ctx, lj, lj_bit, n.child[0] as usize, d_b_out, d_phi);
-        } else {
-            *d_b_out = [0.0_f64; NQ];
-        }
-
-        if has_right {
-            let mut d_b_right = [0.0_f64; NQ];
-            eval_fast_diff_above::<NQ>(ctx, lj, lj_bit, n.child[1] as usize, &mut d_b_right, d_phi);
-            for q in 0..NQ {
-                d_b_out[q] += d_b_right[q];
-            }
-        }
-    }
-}
-
 /// Evaluates a Cold->Cold child edge using cached per-internal-node `go_left` routing.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
@@ -6394,8 +4326,9 @@ struct SinglePassInterState<'a, const NQ: usize> {
     rule: &'a FixedGlRule<NQ>,
     p: usize,
     self_nested_mask: u64,
+    backend: KernelBackend,
     x_local: &'a [f64; 64],
-    anc_lf: &'a mut [usize; 65],
+    anc_gf: &'a mut [usize; 65],
     anc_delta: &'a mut [f64],
     phi_uncond: &'a mut [f64],
     out_k: &'a mut [f64],
@@ -6536,7 +4469,7 @@ fn eval_uncond_and_cache_node_const<
                 p_child[q] = p_node[q] * p_mult[q];
             }
             let next_anc_len = if push_anc {
-                st.anc_lf[anc_len] = lf_usize;
+                st.anc_gf[anc_len] = tree.local_to_global[lf_usize] as usize;
                 st.anc_delta[anc_len * NQ..(anc_len + 1) * NQ].copy_from_slice(delta_hot);
                 anc_len + 1
             } else {
@@ -6603,7 +4536,7 @@ fn eval_uncond_and_cache_node_const<
                 }
                 let mut b_cold = [0.0_f64; NQ];
                 let next_anc_len = if push_anc {
-                    st.anc_lf[anc_len] = lf_usize;
+                    st.anc_gf[anc_len] = tree.local_to_global[lf_usize] as usize;
                     st.anc_delta[anc_len * NQ..(anc_len + 1) * NQ]
                         .copy_from_slice(&rule.neg_inv_one_minus_u);
                     anc_len + 1
@@ -6687,24 +4620,26 @@ fn eval_uncond_and_cache_node_const<
         st.phi_uncond[lf_usize] += phi_delta;
 
         // Propagate non-self-nested node `u`'s exact difference `d_b_u` directly up the active
-        // non-self-nested hot ancestor stack (`anc_len <= D`), accumulating symmetrically into `out_k`.
+        // non-self-nested hot ancestor stack (`anc_len <= D`) via batched L0 SIMD contractions.
         if push_anc && anc_len > 0 && z_cold != 0.0 {
             let scale = 0.5 * z_cold;
             let mut d_b = [0.0_f64; NQ];
             for q in 0..NQ {
                 d_b[q] = (p_node[q] * scale) * (h_hot[q] - h_cold[q]);
             }
-            let p = st.p;
             let gj = tree.local_to_global[lf_usize] as usize;
-            for i in 0..anc_len {
-                let anc_lf = st.anc_lf[i];
-                let delta_slice = &st.anc_delta[i * NQ..(i + 1) * NQ];
-                let Some(v_dot) = contract_quad_fast::<NQ>(delta_slice, &d_b) else {
-                    return false;
-                };
-                let gi = tree.local_to_global[anc_lf] as usize;
-                st.out_k[gi * p + gj] += v_dot;
-                st.out_k[gj * p + gi] += v_dot;
+            if !shap_inter_propagate_ancestors(
+                st.anc_gf,
+                st.anc_delta,
+                anc_len,
+                &d_b,
+                NQ,
+                gj,
+                st.p,
+                st.out_k,
+                st.backend,
+            ) {
+                return false;
             }
         }
         true
@@ -7111,8 +5046,9 @@ fn eval_tree_interactions_fast_const<const NQ: usize, R: RowHandle>(
             rule,
             p,
             self_nested_mask: if u_t < 2 { u64::MAX } else { self_nested_mask },
+            backend: resolve_shap_backend(KernelBackend::Auto),
             x_local: &scratch.x_local,
-            anc_lf: &mut scratch.anc_lf,
+            anc_gf: &mut scratch.anc_lf,
             anc_delta: &mut scratch.anc_delta,
             phi_uncond: &mut scratch.phi_uncond[..u_t],
             out_k,
@@ -7700,93 +5636,27 @@ fn eval_tree_interactions_hot_slices<const NQ: usize, R: RowHandle>(
     if fast_nodes.is_empty() || u_t == 0 {
         return;
     }
-    let self_nested_mask = tree.linear_tables.self_nested_mask;
-    if u_t < 2 {
-        eval_flat_fast_tree::<NQ, false, R>(
-            fast_nodes,
-            &tree.linear_tables.rep_cold_quad,
-            self_nested_mask,
-            rule,
-            row,
-            main_k,
-        );
-        return;
+    let mut x_local = [0.0_f64; 64];
+    for (lf, &gf) in tree.local_to_global.iter().enumerate() {
+        x_local[lf] = row.feature_f64(gf as usize);
     }
-
-    let mut b_root = [0.0_f64; NQ];
-    let mut h_root = [0.0_f64; NQ];
-
-    {
-        let mut st = FastInterState::<NQ, R> {
-            nodes: fast_nodes,
-            rep_cold_quad: &tree.linear_tables.rep_cold_quad,
-            rule,
-            row,
-            p,
-            self_nested_mask,
-            anc_gf: [0usize; 17],
-            anc_delta: [[0.0_f64; NQ]; 17],
-            main_k,
-            out_k,
-            hot_dir_cache,
-            feat_o_cache,
-            p_cache,
-        };
-        if self_nested_mask == 0 {
-            eval_fast_uncond_inter_node::<NQ, false, R>(
-                &mut st,
-                0,
-                u64::MAX,
-                &rule.w,
-                &mut b_root,
-                &mut h_root,
-                0,
-            );
-            return;
-        }
-        eval_fast_uncond_inter_node::<NQ, true, R>(
-            &mut st,
-            0,
-            u64::MAX,
-            &rule.w,
-            &mut b_root,
-            &mut h_root,
-            0,
-        );
-    }
-
-    let ctx = FastDiffCtx::<NQ> {
-        nodes: fast_nodes,
-        subtree_mask: &tree.linear_tables.internal_subtree_mask,
-        rep_cold_quad: &tree.linear_tables.rep_cold_quad,
+    let backend = resolve_shap_backend(KernelBackend::Auto);
+    eval_linear_hot_interactions_simd::<NQ>(
+        fast_nodes,
+        &tree.linear_tables.internal_subtree_mask,
+        &tree.linear_tables.rep_cold_quad,
+        tree.linear_tables.self_nested_mask,
+        &tree.local_to_global,
         rule,
+        &x_local[..u_t],
+        p,
         hot_dir_cache,
         feat_o_cache,
         p_cache,
-    };
-    let mut d_phi = [0.0_f64; 64];
-    let mut d_b = [0.0_f64; NQ];
-    let mut nested_iter = self_nested_mask;
-
-    while nested_iter != 0 {
-        let lj = nested_iter.trailing_zeros() as usize;
-        nested_iter &= nested_iter - 1;
-        let gj = tree.local_to_global[lj] as usize;
-        d_phi[..u_t].fill(0.0);
-
-        eval_fast_diff_above::<NQ>(&ctx, lj as u16, 1u64 << lj, 0, &mut d_b, &mut d_phi);
-
-        for (li, &gi_u32) in tree.local_to_global.iter().enumerate() {
-            if li != lj {
-                let gi = gi_u32 as usize;
-                let val = d_phi[li];
-                out_k[gi * p + gj] += val;
-                if ((self_nested_mask >> li) & 1) == 0 {
-                    out_k[gj * p + gi] += val;
-                }
-            }
-        }
-    }
+        main_k,
+        out_k,
+        backend,
+    );
 }
 
 /// Symmetrizes off-diagonals (`Sym Err == 0.00e0`) and sets exact main-effect diagonals strictly
@@ -7799,32 +5669,11 @@ fn finalize_row_interactions(
     out_row: &mut [f64],
 ) {
     let out_stride = p * p + 1;
+    let backend = resolve_shap_backend(KernelBackend::Auto);
     for (k, active) in active_feats_per_output.iter().enumerate() {
         let out_k = &mut out_row[k * out_stride..k * out_stride + p * p];
         let main_k = &main_row[k * p..(k + 1) * p];
-        let n_active = active.len();
-
-        for a in 0..n_active {
-            let gi = active[a] as usize;
-            for &gj_u32 in &active[a + 1..] {
-                let gj = gj_u32 as usize;
-                let sym = 0.5 * (out_k[gi * p + gj] + out_k[gj * p + gi]);
-                out_k[gi * p + gj] = sym;
-                out_k[gj * p + gi] = sym;
-            }
-        }
-
-        for &gi_u32 in active {
-            let gi = gi_u32 as usize;
-            let mut off_sum = 0.0_f64;
-            for &gj_u32 in active {
-                let gj = gj_u32 as usize;
-                if gj != gi {
-                    off_sum += out_k[gi * p + gj];
-                }
-            }
-            out_k[gi * p + gi] = main_k[gi] - off_sum;
-        }
+        finalize_interactions_matrix_simd(active, p, main_k, out_k, backend);
     }
 }
 

@@ -22,6 +22,7 @@
 pub mod histogram;
 pub mod math;
 pub mod objective;
+pub mod shap_simd;
 #[cfg(target_arch = "x86_64")]
 mod simd_avx512;
 #[cfg(target_arch = "x86_64")]
@@ -374,6 +375,17 @@ pub use objective::{
     validate_multiclass_targets, validate_multiclass_targets_slice, validate_non_negative_targets,
     validate_non_negative_targets_slice, validate_weights, validate_weights_slice,
     weighted_mean_f64_deterministic, xendcg_query_rng,
+};
+pub use shap_simd::{
+    FixedGlSimdRule, LIN_SIMD_FLAG_DEFAULT_LEFT, LIN_SIMD_FLAG_LEFT_Z_ZERO,
+    LIN_SIMD_FLAG_RIGHT_Z_ZERO, LIN_SIMD_FLAG_STRICT_LT, LinearSimdNode, ObliviousLinearSimdView,
+    ShapFeatureCond, eval_linear_hot_interactions_simd, eval_linear_hot_tree_simd,
+    eval_oblivious_linear_vec_simd, finalize_interactions_matrix_simd, is_shap_avx2_fma_available,
+    pd_accumulate_unwound_leaf_scalar, pd_accumulate_unwound_leaf_vec, pd_fused_leaf_weights,
+    pd_poly_extend_cold, pd_poly_extend_hot, pd_poly_unwind_single, resolve_shap_backend,
+    shap_inter_propagate_ancestors, shap_quad_add_in_place, shap_quad_dot_checked,
+    shap_quad_hadamard_into, shap_quad_scale_into, shap_quad_scale_mul_into,
+    shap_vec_contract_quad_add, shap_vec_outer_init,
 };
 pub use vector_hist::{
     VectorUnconstrainedSplitWinner, accum_vector_bundle_raw_contiguous,
