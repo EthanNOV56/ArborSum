@@ -2,7 +2,8 @@
 //!
 //! This module enforces `#![deny(unsafe_code)]`; `ir.rs` is 100% safe Rust and targeted,
 //! audited `#[allow(unsafe_code)]` blocks are confined strictly to validated unchecked inner-loop
-//! indexing in `predict.rs` (verified by `0`-ULP safe scalar oracles and Miri strict-provenance):
+//! indexing and runtime-dispatched AVX2 / AVX-512 SIMD kernels in `predict.rs` and
+//! `predict_avx512.rs` (verified by `0`-ULP safe scalar oracles and Miri strict-provenance):
 //!
 //! - [`TreeNode`]: 32-byte `#[repr(C, align(32))]` hot decision-tree node (two nodes per 64-byte
 //!   cache line) storing `f64` split thresholds / leaf outputs, forward topological child indices,
@@ -25,6 +26,8 @@
 
 mod ir;
 mod predict;
+#[cfg(target_arch = "x86_64")]
+mod predict_avx512;
 
 pub use ir::{
     EnsembleTrees, FlatTree, LEAF_NODE_INDEX, LGB_ZERO_AS_MISSING_THRESHOLD, MAX_OBLIVIOUS_DEPTH,

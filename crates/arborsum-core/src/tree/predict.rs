@@ -41,12 +41,103 @@ use crate::dataset::{
     validate_slice_no_inf,
 };
 use crate::error::{ArborError, Result};
+#[cfg(target_arch = "x86_64")]
+use crate::kernels::is_avx512_available;
 use crate::kernels::sigmoid_f64;
 use crate::parallel::ThreadPool;
 use crate::tree::ir::{
     EnsembleTrees, FlatTree, LGB_ZERO_AS_MISSING_THRESHOLD, MAX_OBLIVIOUS_DEPTH, NODE_FLAG_IS_LEAF,
     ObliviousSplit, ObliviousTree, PostTransform, TreeEnsemble, TreeNode,
 };
+#[cfg(target_arch = "x86_64")]
+use crate::tree::predict_avx512;
+
+/// Runtime SIMD dispatch backend for CPU tree inference, resolved once at batch entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PredictSimdMode {
+    Scalar,
+    #[cfg(target_arch = "x86_64")]
+    Avx2,
+    #[cfg(target_arch = "x86_64")]
+    Avx512,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_SIMD_OVERRIDE: core::cell::Cell<Option<PredictSimdMode>> =
+        const { core::cell::Cell::new(None) };
+}
+
+impl PredictSimdMode {
+    #[inline]
+    pub(super) fn detect() -> Self {
+        #[cfg(test)]
+        if let Some(forced) = TEST_SIMD_OVERRIDE.with(core::cell::Cell::get) {
+            return forced;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_avx512_available() {
+                return Self::Avx512;
+            }
+            if std::arch::is_x86_feature_detected!("avx2") {
+                return Self::Avx2;
+            }
+        }
+        Self::Scalar
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    const fn has_avx512(self) -> bool {
+        matches!(self, Self::Avx512)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    const fn has_avx2(self) -> bool {
+        matches!(self, Self::Avx2 | Self::Avx512)
+    }
+
+    #[inline(always)]
+    fn simd_f32_lanes_for_cols(self, is_rm_f32: bool, n_cols: usize) -> usize {
+        if !is_rm_f32 {
+            return 0;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if self.has_avx512() && n_cols <= predict_avx512::AVX512_MAX_GATHER_COLS {
+                return 16;
+            }
+            if self.has_avx2() && n_cols <= (i32::MAX as usize) / 8 {
+                return 8;
+            }
+        }
+        let _ = n_cols;
+        0
+    }
+
+    #[inline(always)]
+    fn simd_f32_lanes<M: MatrixRows>(self, matrix: &M) -> usize {
+        match matrix.row_major_f32() {
+            Some((_, n_cols)) => self.simd_f32_lanes_for_cols(true, n_cols),
+            None => 0,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn with_forced_simd_mode<R>(mode: PredictSimdMode, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<PredictSimdMode>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_SIMD_OVERRIDE.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = TEST_SIMD_OVERRIDE.with(|cell| cell.replace(Some(mode)));
+    let _guard = Reset(prev);
+    f()
+}
 
 /// Row tile height for cache-tiled batch inference (`64` rows keep output accumulators and
 /// active feature slices resident in L1d).
@@ -57,27 +148,28 @@ pub const INFER_ROW_TILE: usize = 64;
 pub const INFER_TREE_TILE: usize = 32;
 
 /// Maximum tree depth supported by the stack-resident complete-binary [`FlatArrayTree`].
-const ARRAY_TREE_MAX_DEPTH: usize = 6;
+pub(super) const ARRAY_TREE_MAX_DEPTH: usize = 6;
 
 /// 1-indexed internal heap array length in [`FlatArrayTree`] (`2^6 = 64`; slot `0` is unused,
 /// root is at index `1`, and internal nodes for depth `D` occupy `1..(1 << D)`).
-const ARRAY_TREE_INTERNAL_SLOTS: usize = 1usize << ARRAY_TREE_MAX_DEPTH;
+pub(super) const ARRAY_TREE_INTERNAL_SLOTS: usize = 1usize << ARRAY_TREE_MAX_DEPTH;
 
 /// Maximum terminal leaf value slots in [`FlatArrayTree`] (`2^6 = 64`).
-const ARRAY_TREE_MAX_LEAVES: usize = 1usize << ARRAY_TREE_MAX_DEPTH;
+pub(super) const ARRAY_TREE_MAX_LEAVES: usize = 1usize << ARRAY_TREE_MAX_DEPTH;
 
 /// Total 1-indexed heap slots used when materializing [`FlatArrayTree`] (`64 + 64 = 128`).
-const ARRAY_TREE_MAX_HEAP_NODES: usize = ARRAY_TREE_INTERNAL_SLOTS + ARRAY_TREE_MAX_LEAVES;
+pub(super) const ARRAY_TREE_MAX_HEAP_NODES: usize =
+    ARRAY_TREE_INTERNAL_SLOTS + ARRAY_TREE_MAX_LEAVES;
 
 /// Minimum active tile rows required before amortizing [`FlatArrayTree`] stack materialization
 /// for shallow trees (`max_depth <= 3`). Deeper trees require larger tiles via
-/// [`array_tree_min_tile_rows`] so stack materialization always amortizes cleanly over 8-row ILP
-/// pointer chasing.
+/// [`flat_tree_min_simd_tile_rows`] so stack materialization always amortizes cleanly over 8-row
+/// ILP pointer chasing.
 const ARRAY_TREE_MIN_TILE_ROWS: usize = 16;
 
-/// Maximum threshold returned by [`array_tree_min_tile_rows`] (`2 * HYBRID_SUB_TILE = 128` rows on
-/// native targets so Hybrid Top-6 materialization always amortizes across at least two full
-/// 64-row compaction sub-tiles).
+/// Maximum threshold returned by [`flat_tree_min_simd_tile_rows`] (`2 * HYBRID_SUB_TILE = 128`
+/// rows on native targets so Hybrid Top-6 materialization always amortizes across at least two
+/// full 64-row compaction sub-tiles for large deep trees).
 #[cfg(not(miri))]
 const ARRAY_TREE_MAX_MIN_TILE_ROWS: usize = 128;
 #[cfg(miri)]
@@ -85,36 +177,52 @@ const ARRAY_TREE_MAX_MIN_TILE_ROWS: usize = ARRAY_TREE_MIN_TILE_ROWS;
 
 /// Returns the minimum tile row count at which [`FlatArrayTree`] / [`FlatArrayTreeF32`] /
 /// Hybrid Top-6 materialization amortizes over 8-row lockstep pointer chasing for a tree of
-/// depth `max_depth`.
+/// depth `max_depth` and `num_leaves` leaves on a SIMD width of `simd_f32_lanes` (`16` for
+/// AVX-512, `8` for AVX2, `0` for general `MatrixRows`).
 ///
-/// Derived from build-vs-traverse cost: materializing `2^D` internal and leaf slots (including
-/// exact `f64 -> f32` Galois threshold narrowing) requires `B >= 2^D` rows to break even against
-/// direct 8-row pointer chasing (`16` for `d <= 3`, `32` for `d == 4`, `48` for `d == 5`, and `64`
-/// for `d == 6`), while `d > 6` Hybrid Top-6 materializes `64` top-level slots plus `64`
-/// continuation descriptors (`128 = 2 * HYBRID_SUB_TILE` rows).
+/// Derived from first-principles build-vs-traverse cost: Top-`min(D, 6)` materialization visits
+/// at most `min(num_leaves - 1, 63)` distinct internal nodes, so leaf-wise `d > 6` trees with
+/// `<= 64` leaves (`<= 63` internal nodes) break even at `32` rows under `8..=16`-lane SIMD.
 #[inline(always)]
-const fn array_tree_min_tile_rows(max_depth: u32) -> usize {
+pub(crate) const fn flat_tree_min_simd_tile_rows(
+    max_depth: u32,
+    num_leaves: u32,
+    simd_f32_lanes: usize,
+) -> usize {
     #[cfg(miri)]
     {
-        let _ = max_depth;
+        let _ = (max_depth, num_leaves, simd_f32_lanes);
         ARRAY_TREE_MIN_TILE_ROWS
     }
     #[cfg(not(miri))]
     {
-        match max_depth {
-            0..=3 => ARRAY_TREE_MIN_TILE_ROWS,
-            4 => 32,
-            5 => 48,
-            6 => 64,
-            _ => ARRAY_TREE_MAX_MIN_TILE_ROWS,
+        if max_depth <= 3 || num_leaves <= 8 {
+            16
+        } else if max_depth == 4 || num_leaves <= 16 {
+            if simd_f32_lanes >= 16 { 16 } else { 32 }
+        } else if max_depth <= 6 || num_leaves <= 64 {
+            // Covers d in 5..=6 AND leaf-wise d > 6 trees with <= 64 leaves
+            // (<= 63 internal nodes total -> Top-6 build cost <= complete d=6 tree!).
+            if simd_f32_lanes >= 8 {
+                32
+            } else if max_depth == 5 || num_leaves <= 32 {
+                48
+            } else {
+                64
+            }
+        } else if num_leaves <= 128 || (simd_f32_lanes >= 16 && num_leaves <= 256) {
+            // Single 64-row HybridSparseBuffers sub-tile amortizes 63 Top-6 slots.
+            64
+        } else {
+            ARRAY_TREE_MAX_MIN_TILE_ROWS
         }
     }
 }
 
 /// Pure-numerical split comparison mode for pointer-chasing traversal.
-const NUM_CMP_LE: u8 = 0;
-const NUM_CMP_LT: u8 = 1;
-const NUM_CMP_MIXED: u8 = 2;
+pub(super) const NUM_CMP_LE: u8 = 0;
+pub(super) const NUM_CMP_LT: u8 = 1;
+pub(super) const NUM_CMP_MIXED: u8 = 2;
 
 /// Specialized [`FlatArrayTree`] / Hybrid Top-6 routing mode combining comparison operator
 /// (`<=`, `<`, or mixed per-node) and missing-value direction (`default_left` uniform vs mixed).
@@ -126,7 +234,7 @@ const ARRAY_MODE_MIXED: u8 = 4;
 
 /// Returns the pure-numerical comparison mode for a validated fast-numerical [`FlatTree`].
 #[inline(always)]
-const fn tree_num_cmp_mode(tree: &FlatTree) -> u8 {
+pub(super) const fn tree_num_cmp_mode(tree: &FlatTree) -> u8 {
     if !tree.has_strict_lt_splits() {
         NUM_CMP_LE
     } else if !tree.has_le_numerical_splits() {
@@ -151,11 +259,11 @@ const fn select_array_mode(cmp_mode: u8, any_default_right: bool) -> u8 {
 
 /// Sub-tile height for Hybrid Top-6 + Sparse Tail stack compaction (`64` rows keeps `tile_vals`,
 /// `tail_rows`, and `tail_nodes` = `896` bytes hot in L1d with zero heap allocation).
-const HYBRID_SUB_TILE: usize = 64;
+pub(super) const HYBRID_SUB_TILE: usize = 64;
 
 /// Minimum continuing depth-6 frontier slots (`>= 48` of `64`, i.e. `>= 75%`) at which direct
 /// 8-row continuation evaluation outperforms 64-row sparse compaction buffer round-trips.
-const HYBRID_DENSE_FRONTIER_MIN_SLOTS: u32 = 48;
+pub(super) const HYBRID_DENSE_FRONTIER_MIN_SLOTS: u32 = 48;
 
 /// Compact row capacity for tiny micro-batches (`n_rows <= 16`) on narrow [`ColMajorView`]
 /// matrices, avoiding large stack-buffer zeroing when [`FlatArrayTree`] is inactive.
@@ -220,9 +328,9 @@ const MAX_CHUNK_AMORTIZE_ROWS: usize = 32;
 /// = `12 KiB`, leaving `~20 KiB` of a standard `32 KiB` L1d cache for active row features and
 /// outputs while amortizing flattening over the outer L2-resident row stripe).
 #[cfg(all(target_arch = "x86_64", not(miri)))]
-const AVX2_F32_TREE_BATCH: usize = 8;
+pub(super) const AVX2_F32_TREE_BATCH: usize = 8;
 #[cfg(all(target_arch = "x86_64", miri))]
-const AVX2_F32_TREE_BATCH: usize = 2;
+pub(super) const AVX2_F32_TREE_BATCH: usize = 2;
 
 /// Computes the L1d-resident row sub-tile height for a 2D-tiled AVX2 `f32` tree batch from first
 /// principles so `sub_tile * (n_cols * 4 + num_outputs * 8) + AVX2_F32_TREE_BATCH * 1536 <= 32 KiB`
@@ -230,7 +338,7 @@ const AVX2_F32_TREE_BATCH: usize = 2;
 /// multiple of the 16-row `2x8` AVX2 loop stride).
 #[cfg(target_arch = "x86_64")]
 #[inline]
-const fn avx2_f32_l1d_sub_tile(n_cols: usize, num_outputs: usize) -> usize {
+pub(super) const fn avx2_f32_l1d_sub_tile(n_cols: usize, num_outputs: usize) -> usize {
     #[cfg(miri)]
     {
         let _ = (n_cols, num_outputs);
@@ -264,15 +372,15 @@ const GENERAL_TREE_BATCH: usize = 2;
 
 /// Tree batch width cap for 2D L1d-resident AVX2 `f32` [`ObliviousTree`] cache tiling.
 #[cfg(all(target_arch = "x86_64", not(miri)))]
-const OBLIVIOUS_AVX2_TREE_BATCH: usize = 8;
+pub(super) const OBLIVIOUS_AVX2_TREE_BATCH: usize = 8;
 #[cfg(all(target_arch = "x86_64", miri))]
-const OBLIVIOUS_AVX2_TREE_BATCH: usize = 2;
+pub(super) const OBLIVIOUS_AVX2_TREE_BATCH: usize = 2;
 
 /// Computes the L1d-resident row sub-tile height for direct contiguous `ColMajor<f32>` AVX2
 /// [`ObliviousTree`] batches (`sub_tile * (num_outputs * 8 + 8 * 4) <= 24 KiB`, 16-row aligned).
 #[cfg(target_arch = "x86_64")]
 #[inline]
-const fn oblivious_col_major_f32_l1d_sub_tile(num_outputs: usize) -> usize {
+pub(super) const fn oblivious_col_major_f32_l1d_sub_tile(num_outputs: usize) -> usize {
     #[cfg(miri)]
     {
         let _ = num_outputs;
@@ -303,17 +411,17 @@ const fn oblivious_col_major_f32_l1d_sub_tile(num_outputs: usize) -> usize {
 /// (`> 24 KiB` active `TreeNode`s, e.g. `d12` Random Forest / ExtraTrees) stream `1` tree at a
 /// time across the L2 row stripe without L1d/L2 thrashing.
 #[cfg(not(miri))]
-const L1D_TREE_BATCH_BUDGET_BYTES: usize = 24_576;
+pub(super) const L1D_TREE_BATCH_BUDGET_BYTES: usize = 24_576;
 #[cfg(miri)]
-const L1D_TREE_BATCH_BUDGET_BYTES: usize = 16_384;
+pub(super) const L1D_TREE_BATCH_BUDGET_BYTES: usize = 16_384;
 
 /// Bounded branchless `cmov` lockstep burst depth (`6` levels beyond Top-6, covering `depth <= 12`
 /// with zero early-leaf branch mispredictions or premature scalar fallback).
-const LOCKSTEP_BURST_LEVELS: usize = 6;
+pub(super) const LOCKSTEP_BURST_LEVELS: usize = 6;
 
 /// Returns the active byte footprint of `tree` during 2D sub-tiled traversal.
 #[inline(always)]
-fn tree_batch_active_bytes(
+pub(super) fn tree_batch_active_bytes(
     tree: &FlatTree,
     array_tree_bytes: usize,
     extra_leaf_table_bytes: usize,
@@ -389,7 +497,7 @@ const PARALLEL_FLAT_WORK_PER_THREAD: usize = 32;
 
 /// Zero-copy per-row feature reader monomorphized over dense row-major, dense column-major,
 /// and CSR sparse views.
-trait RowHandle: Copy {
+pub(super) trait RowHandle: Copy {
     fn feature_f64(self, feat: usize) -> f64;
 }
 
@@ -397,7 +505,7 @@ trait RowHandle: Copy {
 /// tree kernels after upfront verification that `row < matrix.n_rows()` and
 /// `tree.n_features() <= matrix.feature_cols()`.
 #[allow(unsafe_code)]
-trait FastRowHandle: Copy {
+pub(super) trait FastRowHandle: Copy {
     /// Reads feature `feat` widened to `f64` without per-hop bounds checks.
     ///
     /// # Safety
@@ -419,7 +527,7 @@ impl<T: FloatElement> FastRowHandle for &[T] {
 ///
 /// Halves per-row register pressure (8 bytes vs 16-byte fat `&[T]`) across 8-row lockstep
 /// traversal and eliminates 48 redundant feature bounds checks per octad.
-struct ThinRowPtr<'a, T: FloatElement> {
+pub(super) struct ThinRowPtr<'a, T: FloatElement> {
     ptr: *const T,
     _marker: PhantomData<&'a T>,
 }
@@ -477,7 +585,7 @@ impl PredictFloat for f64 {
 /// Matrix abstraction providing `O(1)` zero-allocation [`RowHandle`]s and validated
 /// [`FastRowHandle`]s for tiled batch inference.
 #[allow(unsafe_code)]
-trait MatrixRows: Sync {
+pub(super) trait MatrixRows: Sync {
     type Row<'r>: RowHandle
     where
         Self: 'r;
@@ -553,10 +661,10 @@ impl<T: FloatElement> RowHandle for &[T] {
     }
 }
 
-struct RowMajorSource<'a, T: FloatElement> {
-    data: &'a [T],
-    n_rows: usize,
-    n_cols: usize,
+pub(super) struct RowMajorSource<'a, T: FloatElement> {
+    pub(super) data: &'a [T],
+    pub(super) n_rows: usize,
+    pub(super) n_cols: usize,
 }
 
 #[allow(unsafe_code)]
@@ -918,7 +1026,7 @@ fn softmax_in_place(scores: &mut [f64]) {
 
 /// Applies a scalar (`num_outputs == 1`) post-transform in place across a contiguous slice.
 #[inline]
-fn apply_post_transform_scalar(post_transform: PostTransform, values: &mut [f64]) {
+pub(super) fn apply_post_transform_scalar(post_transform: PostTransform, values: &mut [f64]) {
     match post_transform {
         PostTransform::Identity => {}
         PostTransform::Sigmoid => {
@@ -939,7 +1047,7 @@ fn apply_post_transform_scalar(post_transform: PostTransform, values: &mut [f64]
 
 /// Applies `post_transform` in place to a single output vector of length `num_outputs`.
 #[inline]
-fn apply_post_transform_row(post_transform: PostTransform, row_out: &mut [f64]) {
+pub(super) fn apply_post_transform_row(post_transform: PostTransform, row_out: &mut [f64]) {
     match post_transform {
         PostTransform::Identity => {}
         PostTransform::Sigmoid => {
@@ -1146,7 +1254,7 @@ impl FlatArrayTree {
     ///
     /// Returns `true` iff any materialized internal node routes `NaN` right (`!default_left()`).
     #[inline(never)]
-    fn load_from_flat_tree(
+    pub(super) fn load_from_flat_tree(
         &mut self,
         nodes: &[TreeNode],
         max_depth: usize,
@@ -1201,7 +1309,7 @@ impl FlatArrayTree {
     ///
     /// Returns `(cont_mask, any_default_right)`.
     #[inline(never)]
-    fn load_from_flat_tree_hybrid(
+    pub(super) fn load_from_flat_tree_hybrid(
         &mut self,
         nodes: &[TreeNode],
         src_nodes: &mut [u32; ARRAY_TREE_MAX_HEAP_NODES],
@@ -1315,11 +1423,11 @@ fn narrow_threshold_f64_to_f32_le(threshold: f64, strict_lt: bool) -> f32 {
 /// execute through the exact same branchless AVX2 kernel.
 #[cfg(target_arch = "x86_64")]
 #[repr(C, align(32))]
-struct FlatArrayTreeF32 {
-    thresholds: [f32; ARRAY_TREE_INTERNAL_SLOTS],
-    features: [u32; ARRAY_TREE_INTERNAL_SLOTS],
-    def_right_mask: [u32; ARRAY_TREE_INTERNAL_SLOTS],
-    leaves: [f64; ARRAY_TREE_MAX_LEAVES],
+pub(super) struct FlatArrayTreeF32 {
+    pub(super) thresholds: [f32; ARRAY_TREE_INTERNAL_SLOTS],
+    pub(super) features: [u32; ARRAY_TREE_INTERNAL_SLOTS],
+    pub(super) def_right_mask: [u32; ARRAY_TREE_INTERNAL_SLOTS],
+    pub(super) leaves: [f64; ARRAY_TREE_MAX_LEAVES],
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1331,7 +1439,7 @@ const _: () = {
 #[cfg(target_arch = "x86_64")]
 impl FlatArrayTreeF32 {
     #[inline]
-    const fn empty() -> Self {
+    pub(super) const fn empty() -> Self {
         Self {
             thresholds: [f32::INFINITY; ARRAY_TREE_INTERNAL_SLOTS],
             features: [0; ARRAY_TREE_INTERNAL_SLOTS],
@@ -1354,7 +1462,7 @@ impl FlatArrayTreeF32 {
     /// `1 <= max_depth <= ARRAY_TREE_MAX_DEPTH`.
     #[allow(unsafe_code)]
     #[inline]
-    unsafe fn load_from_flat_tree_fast<const CMP: u8, const NO_NAN: bool>(
+    pub(super) unsafe fn load_from_flat_tree_fast<const CMP: u8, const NO_NAN: bool>(
         &mut self,
         nodes: &[TreeNode],
         max_depth: usize,
@@ -1468,7 +1576,7 @@ impl FlatArrayTreeF32 {
     /// `max_depth > ARRAY_TREE_MAX_DEPTH`.
     #[allow(unsafe_code)]
     #[inline]
-    unsafe fn load_from_flat_tree_hybrid_fast<const CMP: u8, const NO_NAN: bool>(
+    pub(super) unsafe fn load_from_flat_tree_hybrid_fast<const CMP: u8, const NO_NAN: bool>(
         &mut self,
         nodes: &[TreeNode],
         src_nodes: &mut [u32; ARRAY_TREE_MAX_HEAP_NODES],
@@ -1540,7 +1648,7 @@ impl FlatArrayTreeF32 {
     /// using `src_nodes` as BFS scratch and exact `0`-ULP narrowed `f32` `<=` thresholds.
     /// Returns `true` iff any materialized internal node routes `NaN` right.
     #[inline(never)]
-    fn load_from_flat_tree(
+    pub(super) fn load_from_flat_tree(
         &mut self,
         nodes: &[TreeNode],
         max_depth: usize,
@@ -1593,7 +1701,7 @@ impl FlatArrayTreeF32 {
     ///
     /// Returns `(cont_mask, any_default_right)`.
     #[inline(never)]
-    fn load_from_flat_tree_hybrid(
+    pub(super) fn load_from_flat_tree_hybrid(
         &mut self,
         nodes: &[TreeNode],
         src_nodes: &mut [u32; ARRAY_TREE_MAX_HEAP_NODES],
@@ -1644,7 +1752,7 @@ impl FlatArrayTreeF32 {
 /// Populates `slot_lids[0..(1 << max_depth)]` from `src_nodes[(1 << max_depth)..(2 << max_depth)]`
 /// for a complete `1 <= max_depth <= 6` [`FlatArrayTree`] / [`FlatArrayTreeF32`].
 #[inline]
-fn populate_slot_leaf_ids_complete(
+pub(super) fn populate_slot_leaf_ids_complete(
     nodes: &[TreeNode],
     max_depth: usize,
     src_nodes: &[u32; ARRAY_TREE_MAX_HEAP_NODES],
@@ -1664,7 +1772,7 @@ fn populate_slot_leaf_ids_complete(
 /// Populates `slot_lids[0..64]` for early depth-`<= 6` leaves (`((cont_mask >> s) & 1) == 0`)
 /// from `cont_nodes[0..64]`.
 #[inline]
-fn populate_slot_leaf_ids_hybrid(
+pub(super) fn populate_slot_leaf_ids_hybrid(
     nodes: &[TreeNode],
     cont_mask: u64,
     cont_nodes: &[u32; ARRAY_TREE_MAX_LEAVES],
@@ -1684,7 +1792,12 @@ fn populate_slot_leaf_ids_hybrid(
 /// Accumulates `tree_probs[lid * num_outputs .. (lid + 1) * num_outputs]` into `row_out` in place
 /// without short-slice runtime SIMD dispatch overhead.
 #[inline(always)]
-fn acc_shared_probs_1(row_out: &mut [f64], lid: u32, tree_probs: &[f64], num_outputs: usize) {
+pub(super) fn acc_shared_probs_1(
+    row_out: &mut [f64],
+    lid: u32,
+    tree_probs: &[f64],
+    num_outputs: usize,
+) {
     let base = (lid as usize) * num_outputs;
     let probs = &tree_probs[base..base + num_outputs];
     match num_outputs {
@@ -1766,21 +1879,21 @@ fn acc_shared_probs_8(out_8: &mut [f64], lids: &[u32; 8], tree_probs: &[f64], nu
 /// Reusable per-worker stack scratch holding [`FlatArrayTree`], [`FlatArrayTreeF32`], its BFS
 /// node-index mapping, slot leaf-ID mapping, and Hybrid Top-6 sparse-tail compaction buffers so
 /// successive trees overwrite only active slots with zero per-tree stack zeroing or heap allocation.
-struct ArrayTreeScratch {
+pub(super) struct ArrayTreeScratch {
     tree: FlatArrayTree,
     #[cfg(target_arch = "x86_64")]
-    tree_f32: FlatArrayTreeF32,
-    src_nodes: [u32; ARRAY_TREE_MAX_HEAP_NODES],
-    slot_lids: [u32; ARRAY_TREE_MAX_LEAVES],
-    tile_vals: [f64; HYBRID_SUB_TILE],
-    tile_lids: [u32; HYBRID_SUB_TILE],
-    tail_rows: [u16; HYBRID_SUB_TILE],
-    tail_nodes: [u32; HYBRID_SUB_TILE],
+    pub(super) tree_f32: FlatArrayTreeF32,
+    pub(super) src_nodes: [u32; ARRAY_TREE_MAX_HEAP_NODES],
+    pub(super) slot_lids: [u32; ARRAY_TREE_MAX_LEAVES],
+    pub(super) tile_vals: [f64; HYBRID_SUB_TILE],
+    pub(super) tile_lids: [u32; HYBRID_SUB_TILE],
+    pub(super) tail_rows: [u16; HYBRID_SUB_TILE],
+    pub(super) tail_nodes: [u32; HYBRID_SUB_TILE],
 }
 
 impl ArrayTreeScratch {
     #[inline]
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             tree: FlatArrayTree::empty(),
             #[cfg(target_arch = "x86_64")]
@@ -2860,6 +2973,13 @@ unsafe fn eval_array_tree_tile_scalar_const<const D: usize, const MODE: u8, M: M
 }
 
 #[cfg(target_arch = "x86_64")]
+pub(super) use avx2_array_f32::{
+    COMPACT_DEEP_MAX_NODES, COMPACT_FLAG_IS_LEAF, CompactNodeF32, build_compact_nodes,
+    compact_deep_min_rows, finish_f32_1_leaf_node_from_internal_mode,
+    finish_f32_4_leaf_nodes_rows_mode, finish_f32_8_leaf_nodes_rows_mode, step_compact_f32,
+};
+
+#[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
 mod avx2_array_f32 {
     use super::*;
@@ -3741,22 +3861,27 @@ mod avx2_array_f32 {
         }
     }
 
-    /// Minimum micro-batch row count at which 16-wide AVX2 `FlatArrayTreeF32` materialization
-    /// breaks even against 8-row lockstep pointer chasing: `16` rows for `d <= 3` and `32` rows
-    /// (`2 × 16`-row AVX2 iterations) for `d in 4..=6`.
-    #[inline(always)]
-    pub(super) const fn avx2_f32_min_tile_rows(max_depth: u32) -> usize {
-        #[cfg(miri)]
-        {
-            let _ = max_depth;
-            ARRAY_TREE_MIN_TILE_ROWS
-        }
-        #[cfg(not(miri))]
-        {
-            match max_depth {
-                0..=3 => ARRAY_TREE_MIN_TILE_ROWS,
-                4..=6 => 32,
-                _ => ARRAY_TREE_MAX_MIN_TILE_ROWS,
+    /// Stack-resident scratch for micro-batch (`16 <= B < 128`) AVX2 evaluation including
+    /// Hybrid Top-6 (`d > 6`) leaf-wise trees without allocating an unused `f64` [`FlatArrayTree`].
+    pub(super) struct MicroBatchAvx2Scratch {
+        arr: FlatArrayTreeF32,
+        src_nodes: [u32; ARRAY_TREE_MAX_HEAP_NODES],
+        cont_nodes: [u32; ARRAY_TREE_MAX_LEAVES],
+        tile_vals: [f64; HYBRID_SUB_TILE],
+        tail_rows: [u16; HYBRID_SUB_TILE],
+        tail_nodes: [u32; HYBRID_SUB_TILE],
+    }
+
+    impl MicroBatchAvx2Scratch {
+        #[inline]
+        pub(super) const fn new() -> Self {
+            Self {
+                arr: FlatArrayTreeF32::empty(),
+                src_nodes: [0; ARRAY_TREE_MAX_HEAP_NODES],
+                cont_nodes: [0; ARRAY_TREE_MAX_LEAVES],
+                tile_vals: [0.0; HYBRID_SUB_TILE],
+                tail_rows: [0; HYBRID_SUB_TILE],
+                tail_nodes: [0; HYBRID_SUB_TILE],
             }
         }
     }
@@ -3773,8 +3898,7 @@ mod avx2_array_f32 {
         n_cols: usize,
         row_start: usize,
         tile_out: &mut [f64],
-        arr: &mut FlatArrayTreeF32,
-        src_nodes: &mut [u32; ARRAY_TREE_MAX_HEAP_NODES],
+        ms: &mut MicroBatchAvx2Scratch,
     ) {
         let tile_rows = tile_out.len();
         tile_out.fill(base_score);
@@ -3797,20 +3921,33 @@ mod avx2_array_f32 {
                 }
                 continue;
             }
-            if d <= ARRAY_TREE_MAX_DEPTH as u32 && tile_rows >= avx2_f32_min_tile_rows(d) {
+            let min_rows = flat_tree_min_simd_tile_rows(d, tree.num_leaves(), 8);
+            if d <= ARRAY_TREE_MAX_DEPTH as u32 && tile_rows >= min_rows {
                 let du = d as usize;
                 let any_dr = match tree_num_cmp_mode(tree) {
                     // SAFETY: `tree` is validated fast-numerical with `1 <= d <= 6`.
                     NUM_CMP_LE => unsafe {
-                        arr.load_from_flat_tree_fast::<NUM_CMP_LE, NO_NAN>(nodes, du, src_nodes)
+                        ms.arr.load_from_flat_tree_fast::<NUM_CMP_LE, NO_NAN>(
+                            nodes,
+                            du,
+                            &mut ms.src_nodes,
+                        )
                     },
                     // SAFETY: `tree` is validated fast-numerical with `1 <= d <= 6`.
                     NUM_CMP_LT => unsafe {
-                        arr.load_from_flat_tree_fast::<NUM_CMP_LT, NO_NAN>(nodes, du, src_nodes)
+                        ms.arr.load_from_flat_tree_fast::<NUM_CMP_LT, NO_NAN>(
+                            nodes,
+                            du,
+                            &mut ms.src_nodes,
+                        )
                     },
                     // SAFETY: `tree` is validated fast-numerical with `1 <= d <= 6`.
                     _ => unsafe {
-                        arr.load_from_flat_tree_fast::<NUM_CMP_MIXED, NO_NAN>(nodes, du, src_nodes)
+                        ms.arr.load_from_flat_tree_fast::<NUM_CMP_MIXED, NO_NAN>(
+                            nodes,
+                            du,
+                            &mut ms.src_nodes,
+                        )
                     },
                 };
                 if NO_NAN || !any_dr {
@@ -3818,7 +3955,7 @@ mod avx2_array_f32 {
                         // SAFETY: Caller verified row/feature bounds and `8 * n_cols <= i32::MAX`.
                         1 => unsafe {
                             eval_tile_scalar_inlined::<1, false>(
-                                arr,
+                                &ms.arr,
                                 tile_data,
                                 n_cols,
                                 row_offsets,
@@ -3828,7 +3965,7 @@ mod avx2_array_f32 {
                         // SAFETY: Caller verified bounds.
                         2 => unsafe {
                             eval_tile_scalar_inlined::<2, false>(
-                                arr,
+                                &ms.arr,
                                 tile_data,
                                 n_cols,
                                 row_offsets,
@@ -3838,7 +3975,7 @@ mod avx2_array_f32 {
                         // SAFETY: Caller verified bounds.
                         3 => unsafe {
                             eval_tile_scalar_inlined::<3, false>(
-                                arr,
+                                &ms.arr,
                                 tile_data,
                                 n_cols,
                                 row_offsets,
@@ -3848,7 +3985,7 @@ mod avx2_array_f32 {
                         // SAFETY: Caller verified bounds.
                         4 => unsafe {
                             eval_tile_scalar_inlined::<4, false>(
-                                arr,
+                                &ms.arr,
                                 tile_data,
                                 n_cols,
                                 row_offsets,
@@ -3858,7 +3995,7 @@ mod avx2_array_f32 {
                         // SAFETY: Caller verified bounds.
                         5 => unsafe {
                             eval_tile_scalar_inlined::<5, false>(
-                                arr,
+                                &ms.arr,
                                 tile_data,
                                 n_cols,
                                 row_offsets,
@@ -3868,7 +4005,7 @@ mod avx2_array_f32 {
                         // SAFETY: Caller verified bounds.
                         _ => unsafe {
                             eval_tile_scalar_inlined::<6, false>(
-                                arr,
+                                &ms.arr,
                                 tile_data,
                                 n_cols,
                                 row_offsets,
@@ -3881,7 +4018,7 @@ mod avx2_array_f32 {
                         // SAFETY: Caller verified bounds.
                         1 => unsafe {
                             eval_tile_scalar_inlined::<1, true>(
-                                arr,
+                                &ms.arr,
                                 tile_data,
                                 n_cols,
                                 row_offsets,
@@ -3891,7 +4028,7 @@ mod avx2_array_f32 {
                         // SAFETY: Caller verified bounds.
                         2 => unsafe {
                             eval_tile_scalar_inlined::<2, true>(
-                                arr,
+                                &ms.arr,
                                 tile_data,
                                 n_cols,
                                 row_offsets,
@@ -3901,7 +4038,7 @@ mod avx2_array_f32 {
                         // SAFETY: Caller verified bounds.
                         3 => unsafe {
                             eval_tile_scalar_inlined::<3, true>(
-                                arr,
+                                &ms.arr,
                                 tile_data,
                                 n_cols,
                                 row_offsets,
@@ -3911,7 +4048,7 @@ mod avx2_array_f32 {
                         // SAFETY: Caller verified bounds.
                         4 => unsafe {
                             eval_tile_scalar_inlined::<4, true>(
-                                arr,
+                                &ms.arr,
                                 tile_data,
                                 n_cols,
                                 row_offsets,
@@ -3921,7 +4058,7 @@ mod avx2_array_f32 {
                         // SAFETY: Caller verified bounds.
                         5 => unsafe {
                             eval_tile_scalar_inlined::<5, true>(
-                                arr,
+                                &ms.arr,
                                 tile_data,
                                 n_cols,
                                 row_offsets,
@@ -3931,7 +4068,7 @@ mod avx2_array_f32 {
                         // SAFETY: Caller verified bounds.
                         _ => unsafe {
                             eval_tile_scalar_inlined::<6, true>(
-                                arr,
+                                &ms.arr,
                                 tile_data,
                                 n_cols,
                                 row_offsets,
@@ -3940,6 +4077,54 @@ mod avx2_array_f32 {
                         },
                     }
                 }
+            } else if d > ARRAY_TREE_MAX_DEPTH as u32 && tile_rows >= min_rows {
+                let cmp_mode = tree_num_cmp_mode(tree);
+                let (cont_mask, any_dr) = match cmp_mode {
+                    // SAFETY: `tree` is validated fast-numerical with `d > 6`.
+                    NUM_CMP_LE => unsafe {
+                        ms.arr
+                            .load_from_flat_tree_hybrid_fast::<NUM_CMP_LE, NO_NAN>(
+                                nodes,
+                                &mut ms.src_nodes,
+                                &mut ms.cont_nodes,
+                            )
+                    },
+                    // SAFETY: Same contract.
+                    NUM_CMP_LT => unsafe {
+                        ms.arr
+                            .load_from_flat_tree_hybrid_fast::<NUM_CMP_LT, NO_NAN>(
+                                nodes,
+                                &mut ms.src_nodes,
+                                &mut ms.cont_nodes,
+                            )
+                    },
+                    // SAFETY: Same contract.
+                    _ => unsafe {
+                        ms.arr
+                            .load_from_flat_tree_hybrid_fast::<NUM_CMP_MIXED, NO_NAN>(
+                                nodes,
+                                &mut ms.src_nodes,
+                                &mut ms.cont_nodes,
+                            )
+                    },
+                };
+                eval_loaded_hybrid_scalar_mode(
+                    &ms.arr,
+                    &ms.cont_nodes,
+                    cont_mask,
+                    any_dr && !NO_NAN,
+                    NO_NAN,
+                    cmp_mode,
+                    tree.n_features(),
+                    nodes,
+                    data,
+                    n_cols,
+                    row_start,
+                    tile_out,
+                    &mut ms.tile_vals,
+                    &mut ms.tail_rows,
+                    &mut ms.tail_nodes,
+                );
             } else {
                 // SAFETY: Caller verified row/feature bounds and `NO_NAN` invariant.
                 unsafe {
@@ -3964,8 +4149,7 @@ mod avx2_array_f32 {
         n_cols: usize,
         row_start: usize,
         tile_out: &mut [f64],
-        arr: &mut FlatArrayTreeF32,
-        src_nodes: &mut [u32; ARRAY_TREE_MAX_HEAP_NODES],
+        ms: &mut MicroBatchAvx2Scratch,
     ) {
         assert!(
             std::arch::is_x86_feature_detected!("avx2"),
@@ -4006,8 +4190,7 @@ mod avx2_array_f32 {
                     n_cols,
                     row_start,
                     tile_out,
-                    arr,
-                    src_nodes,
+                    ms,
                 );
             }
         } else {
@@ -4022,8 +4205,7 @@ mod avx2_array_f32 {
                     n_cols,
                     row_start,
                     tile_out,
-                    arr,
-                    src_nodes,
+                    ms,
                 );
             }
         }
@@ -4502,7 +4684,10 @@ mod avx2_array_f32 {
 
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn finish_f32_1_leaf_node_from_internal_mode<const CMP: u8, const NO_NAN: bool>(
+    pub(in crate::tree) unsafe fn finish_f32_1_leaf_node_from_internal_mode<
+        const CMP: u8,
+        const NO_NAN: bool,
+    >(
         nodes: &[TreeNode],
         idx: usize,
         row_ptr: *const f32,
@@ -4533,7 +4718,7 @@ mod avx2_array_f32 {
 
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn finish_f32_4_leaf_nodes_rows_mode<
+    pub(in crate::tree) unsafe fn finish_f32_4_leaf_nodes_rows_mode<
         const CMP: u8,
         const KNOWN_INTERNAL: bool,
         const NO_NAN: bool,
@@ -4598,7 +4783,7 @@ mod avx2_array_f32 {
 
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn finish_f32_8_leaf_nodes_rows_mode<
+    pub(in crate::tree) unsafe fn finish_f32_8_leaf_nodes_rows_mode<
         const CMP: u8,
         const KNOWN_INTERNAL: bool,
         const NO_NAN: bool,
@@ -5563,22 +5748,22 @@ mod avx2_array_f32 {
     /// on internal nodes and exact `f64` leaf values on leaves with self-looping leaf indices.
     #[repr(C, align(16))]
     #[derive(Clone, Copy)]
-    struct CompactNodeF32 {
+    pub(in crate::tree) struct CompactNodeF32 {
         /// Leaf: `leaf_value.to_bits()`.
         /// Internal: `u64::from(narrowed_le_f32.to_bits())`.
-        payload: u64,
+        pub(in crate::tree) payload: u64,
         /// Left child index (internal) or self index (leaf).
-        left: u16,
+        pub(in crate::tree) left: u16,
         /// Right child index (internal) or self index (leaf).
-        right: u16,
+        pub(in crate::tree) right: u16,
         /// Feature index (internal) or `0` (leaf).
-        feature: u16,
+        pub(in crate::tree) feature: u16,
         /// Bit 0: `IS_LEAF`, Bit 1: `DEFAULT_RIGHT`.
-        flags: u8,
+        pub(in crate::tree) flags: u8,
         _pad: u8,
     }
 
-    const COMPACT_FLAG_IS_LEAF: u8 = 0x01;
+    pub(in crate::tree) const COMPACT_FLAG_IS_LEAF: u8 = 0x01;
     const COMPACT_FLAG_DEF_RIGHT: u8 = 0x02;
 
     const _: () = {
@@ -5590,15 +5775,15 @@ mod avx2_array_f32 {
     /// (`4096 * 16B = 64 KiB` on native; `512` under Miri), covering realistic `d <= 12` RF/ET
     /// trees (`~900-2000` leaves = `1800-4000` nodes).
     #[cfg(not(miri))]
-    const COMPACT_DEEP_MAX_NODES: usize = 4096;
+    pub(in crate::tree) const COMPACT_DEEP_MAX_NODES: usize = 4096;
     #[cfg(miri)]
-    const COMPACT_DEEP_MAX_NODES: usize = 512;
+    pub(in crate::tree) const COMPACT_DEEP_MAX_NODES: usize = 512;
 
     /// Minimum tile row count at which linear [`CompactNodeF32`] compaction (`O(nodes.len())`)
     /// amortizes over `32B TreeNode` pointer chasing on the `d > 6` tail (`>= nodes.len()` so
     /// rebuilding the compact table never dominates small `ColMajor` or parallel chunks).
     #[inline(always)]
-    const fn compact_deep_min_rows(n_nodes: usize) -> usize {
+    pub(in crate::tree) const fn compact_deep_min_rows(n_nodes: usize) -> usize {
         #[cfg(miri)]
         {
             let _ = n_nodes;
@@ -5611,7 +5796,7 @@ mod avx2_array_f32 {
     }
 
     #[inline(always)]
-    fn build_compact_nodes<const CMP: u8>(
+    pub(in crate::tree) fn build_compact_nodes<const CMP: u8>(
         nodes: &[TreeNode],
         buf: &mut [MaybeUninit<CompactNodeF32>; COMPACT_DEEP_MAX_NODES],
     ) {
@@ -5655,7 +5840,10 @@ mod avx2_array_f32 {
 
     #[inline(always)]
     #[allow(clippy::neg_cmp_op_on_partial_ord)]
-    fn step_compact_f32<const NO_NAN: bool>(node: &CompactNodeF32, val: f32) -> usize {
+    pub(in crate::tree) fn step_compact_f32<const NO_NAN: bool>(
+        node: &CompactNodeF32,
+        val: f32,
+    ) -> usize {
         let thresh = f32::from_bits(node.payload as u32);
         let go_right = if NO_NAN {
             val > thresh
@@ -7904,7 +8092,7 @@ unsafe fn eval_pointer_tree_tile_scalar_mode<const CMP: u8, const NO_NAN: bool, 
 /// `tree.n_features() <= matrix.feature_cols()`, and `NO_NAN` accuracy.
 #[allow(unsafe_code)]
 #[inline(always)]
-unsafe fn eval_pointer_tree_tile_scalar_auto_mode<const NO_NAN: bool, M: MatrixRows>(
+pub(super) unsafe fn eval_pointer_tree_tile_scalar_auto_mode<const NO_NAN: bool, M: MatrixRows>(
     tree: &FlatTree,
     matrix: &M,
     row_start: usize,
@@ -8198,6 +8386,7 @@ fn eval_numerical_tree_tile_scalar<M: MatrixRows>(
     row_start: usize,
     tile_out: &mut [f64],
     scratch: &mut ArrayTreeScratch,
+    simd_mode: PredictSimdMode,
 ) {
     let tile_rows = tile_out.len();
     if tile_rows == 0 {
@@ -8222,29 +8411,54 @@ fn eval_numerical_tree_tile_scalar<M: MatrixRows>(
         "validated numerical tile bounds violated"
     );
 
-    if tile_rows >= array_tree_min_tile_rows(max_depth) {
+    let simd_lanes = simd_mode.simd_f32_lanes(matrix);
+    if tile_rows >= flat_tree_min_simd_tile_rows(max_depth, tree.num_leaves(), simd_lanes) {
         let cmp_mode = tree_num_cmp_mode(tree);
         #[cfg(target_arch = "x86_64")]
-        if let Some((data, n_cols)) = matrix.row_major_f32()
-            && n_cols <= (i32::MAX as usize) / 8
-            && std::arch::is_x86_feature_detected!("avx2")
-        {
-            if max_depth <= ARRAY_TREE_MAX_DEPTH as u32 {
-                avx2_array_f32::dispatch_scalar(
-                    scratch,
-                    nodes,
-                    max_depth as usize,
-                    data,
-                    n_cols,
-                    row_start,
-                    tile_out,
-                );
-            } else {
-                avx2_array_f32::dispatch_hybrid_scalar(
-                    scratch, nodes, cmp_mode, data, n_cols, row_start, tile_out,
-                );
+        if let Some((data, n_cols)) = matrix.row_major_f32() {
+            if simd_mode.has_avx512() && n_cols <= predict_avx512::AVX512_MAX_GATHER_COLS {
+                if max_depth <= ARRAY_TREE_MAX_DEPTH as u32 {
+                    predict_avx512::dispatch_scalar(
+                        scratch,
+                        nodes,
+                        max_depth as usize,
+                        data,
+                        n_cols,
+                        row_start,
+                        tile_out,
+                    );
+                } else {
+                    predict_avx512::dispatch_hybrid_scalar(
+                        scratch,
+                        tree.n_features(),
+                        nodes,
+                        cmp_mode,
+                        data,
+                        n_cols,
+                        row_start,
+                        tile_out,
+                    );
+                }
+                return;
             }
-            return;
+            if simd_mode.has_avx2() && n_cols <= (i32::MAX as usize) / 8 {
+                if max_depth <= ARRAY_TREE_MAX_DEPTH as u32 {
+                    avx2_array_f32::dispatch_scalar(
+                        scratch,
+                        nodes,
+                        max_depth as usize,
+                        data,
+                        n_cols,
+                        row_start,
+                        tile_out,
+                    );
+                } else {
+                    avx2_array_f32::dispatch_hybrid_scalar(
+                        scratch, nodes, cmp_mode, data, n_cols, row_start, tile_out,
+                    );
+                }
+                return;
+            }
         }
 
         let (depth_tag, cont_mask, any_default_right) = if max_depth <= ARRAY_TREE_MAX_DEPTH as u32
@@ -8877,6 +9091,7 @@ fn eval_numerical_tree_tile_multi<M: MatrixRows>(
     num_outputs: usize,
     out_idx: usize,
     scratch: &mut ArrayTreeScratch,
+    simd_mode: PredictSimdMode,
 ) {
     let tile_rows = tile_out.len() / num_outputs;
     if tile_rows == 0 {
@@ -8901,39 +9116,67 @@ fn eval_numerical_tree_tile_multi<M: MatrixRows>(
         "validated numerical tile bounds violated"
     );
 
-    if tile_rows >= array_tree_min_tile_rows(max_depth) {
+    let simd_lanes = simd_mode.simd_f32_lanes(matrix);
+    if tile_rows >= flat_tree_min_simd_tile_rows(max_depth, tree.num_leaves(), simd_lanes) {
         let cmp_mode = tree_num_cmp_mode(tree);
         #[cfg(target_arch = "x86_64")]
-        if let Some((data, n_cols)) = matrix.row_major_f32()
-            && n_cols <= (i32::MAX as usize) / 8
-            && std::arch::is_x86_feature_detected!("avx2")
-        {
-            if max_depth <= ARRAY_TREE_MAX_DEPTH as u32 {
-                avx2_array_f32::dispatch_multi(
-                    scratch,
-                    nodes,
-                    max_depth as usize,
-                    data,
-                    n_cols,
-                    row_start,
-                    tile_out,
-                    num_outputs,
-                    out_idx,
-                );
-            } else {
-                avx2_array_f32::dispatch_hybrid_multi(
-                    scratch,
-                    nodes,
-                    cmp_mode,
-                    data,
-                    n_cols,
-                    row_start,
-                    tile_out,
-                    num_outputs,
-                    out_idx,
-                );
+        if let Some((data, n_cols)) = matrix.row_major_f32() {
+            if simd_mode.has_avx512() && n_cols <= predict_avx512::AVX512_MAX_GATHER_COLS {
+                if max_depth <= ARRAY_TREE_MAX_DEPTH as u32 {
+                    predict_avx512::dispatch_multi(
+                        scratch,
+                        nodes,
+                        max_depth as usize,
+                        data,
+                        n_cols,
+                        row_start,
+                        tile_out,
+                        num_outputs,
+                        out_idx,
+                    );
+                } else {
+                    predict_avx512::dispatch_hybrid_multi(
+                        scratch,
+                        nodes,
+                        cmp_mode,
+                        data,
+                        n_cols,
+                        row_start,
+                        tile_out,
+                        num_outputs,
+                        out_idx,
+                    );
+                }
+                return;
             }
-            return;
+            if simd_mode.has_avx2() && n_cols <= (i32::MAX as usize) / 8 {
+                if max_depth <= ARRAY_TREE_MAX_DEPTH as u32 {
+                    avx2_array_f32::dispatch_multi(
+                        scratch,
+                        nodes,
+                        max_depth as usize,
+                        data,
+                        n_cols,
+                        row_start,
+                        tile_out,
+                        num_outputs,
+                        out_idx,
+                    );
+                } else {
+                    avx2_array_f32::dispatch_hybrid_multi(
+                        scratch,
+                        nodes,
+                        cmp_mode,
+                        data,
+                        n_cols,
+                        row_start,
+                        tile_out,
+                        num_outputs,
+                        out_idx,
+                    );
+                }
+                return;
+            }
         }
 
         let (depth_tag, cont_mask, any_default_right) = if max_depth <= ARRAY_TREE_MAX_DEPTH as u32
@@ -8982,33 +9225,39 @@ fn eval_numerical_tree_tile_multi<M: MatrixRows>(
 }
 
 /// Returns `true` iff any tree in `trees` would materialize [`FlatArrayTree`] for a tile of
-/// `tile_rows` rows.
+/// `tile_rows` rows on `simd_f32_lanes`.
 #[inline]
-fn any_tree_uses_array_scratch(trees: &[FlatTree], tile_rows: usize) -> bool {
+fn any_tree_uses_array_scratch(
+    trees: &[FlatTree],
+    tile_rows: usize,
+    simd_f32_lanes: usize,
+) -> bool {
     if tile_rows < ARRAY_TREE_MIN_TILE_ROWS {
         return false;
     }
     if tile_rows >= ARRAY_TREE_MAX_MIN_TILE_ROWS {
         return trees.iter().any(|t| t.max_depth() > 0);
     }
-    trees
-        .iter()
-        .any(|t| t.max_depth() > 0 && tile_rows >= array_tree_min_tile_rows(t.max_depth()))
+    trees.iter().any(|t| {
+        t.max_depth() > 0
+            && tile_rows
+                >= flat_tree_min_simd_tile_rows(t.max_depth(), t.num_leaves(), simd_f32_lanes)
+    })
 }
 
 #[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy)]
-struct Avx2BatchTreeMeta {
-    tree_idx: usize,
-    depth_tag: u8,
-    any_default_right: bool,
-    tail_cmp_mode: u8,
-    cont_mask: u64,
+pub(super) struct Avx2BatchTreeMeta {
+    pub(super) tree_idx: usize,
+    pub(super) depth_tag: u8,
+    pub(super) any_default_right: bool,
+    pub(super) tail_cmp_mode: u8,
+    pub(super) cont_mask: u64,
 }
 
 #[cfg(target_arch = "x86_64")]
 impl Avx2BatchTreeMeta {
-    const EMPTY: Self = Self {
+    pub(super) const EMPTY: Self = Self {
         tree_idx: 0,
         depth_tag: 0,
         any_default_right: false,
@@ -9036,7 +9285,7 @@ impl GeneralBatchTreeMeta {
 
 /// Evaluates one small scalar (`num_outputs == 1`) tile directly via stump/8-row pointer chasing
 /// without initializing [`ArrayTreeScratch`] on the stack.
-#[allow(unsafe_code)]
+#[allow(unsafe_code, clippy::too_many_arguments)]
 fn eval_tile_scalar_numerical_pointer_only<M: MatrixRows>(
     trees: &[FlatTree],
     base_score: f64,
@@ -9045,6 +9294,7 @@ fn eval_tile_scalar_numerical_pointer_only<M: MatrixRows>(
     matrix: &M,
     row_start: usize,
     tile_out: &mut [f64],
+    simd_mode: PredictSimdMode,
 ) {
     let tile_rows = tile_out.len();
     if tile_rows == 0 {
@@ -9061,14 +9311,21 @@ fn eval_tile_scalar_numerical_pointer_only<M: MatrixRows>(
 
     #[cfg(target_arch = "x86_64")]
     let rm_f32_no_nan = tile_rows >= 8
-        && std::arch::is_x86_feature_detected!("avx2")
         && matrix.row_major_f32().is_some_and(|(data, n_cols)| {
-            !avx2_array_f32::slice_has_nan_f32(
-                &data[row_start * n_cols..(row_start + tile_rows) * n_cols],
-            )
+            let slice = &data[row_start * n_cols..(row_start + tile_rows) * n_cols];
+            if simd_mode.has_avx512() {
+                !predict_avx512::slice_has_nan_f32(slice)
+            } else if simd_mode.has_avx2() {
+                !avx2_array_f32::slice_has_nan_f32(slice)
+            } else {
+                false
+            }
         });
     #[cfg(not(target_arch = "x86_64"))]
-    let rm_f32_no_nan = false;
+    let rm_f32_no_nan = {
+        let _ = simd_mode;
+        false
+    };
 
     if rm_f32_no_nan {
         for tree in trees {
@@ -9194,11 +9451,34 @@ fn eval_tile_scalar_numerical<M: MatrixRows>(
     row_start: usize,
     tile_out: &mut [f64],
     scratch: &mut ArrayTreeScratch,
+    simd_mode: PredictSimdMode,
 ) {
     let tile_rows = tile_out.len();
     if tile_rows == 0 {
         return;
     }
+
+    #[cfg(target_arch = "x86_64")]
+    if trees.len() >= 2
+        && let Some((data, n_cols)) = matrix.row_major_f32()
+        && tile_rows >= ARRAY_TREE_MAX_MIN_TILE_ROWS
+        && simd_mode.has_avx512()
+        && n_cols <= predict_avx512::AVX512_MAX_GATHER_COLS
+    {
+        predict_avx512::eval_tile_scalar_avx512(
+            trees,
+            base_score,
+            post_transform,
+            raw_margin,
+            data,
+            n_cols,
+            row_start,
+            tile_out,
+            scratch,
+        );
+        return;
+    }
+
     tile_out.fill(base_score);
 
     #[cfg(target_arch = "x86_64")]
@@ -9206,7 +9486,7 @@ fn eval_tile_scalar_numerical<M: MatrixRows>(
         && let Some((data, n_cols)) = matrix.row_major_f32()
         && n_cols <= (i32::MAX as usize) / 8
         && tile_rows >= ARRAY_TREE_MAX_MIN_TILE_ROWS
-        && std::arch::is_x86_feature_detected!("avx2")
+        && simd_mode.has_avx2()
     {
         let sub_tile = avx2_f32_l1d_sub_tile(n_cols, 1);
         assert!(
@@ -9591,7 +9871,7 @@ fn eval_tile_scalar_numerical<M: MatrixRows>(
 
     for tree_tile in trees.chunks(INFER_TREE_TILE) {
         for tree in tree_tile {
-            eval_numerical_tree_tile_scalar(tree, matrix, row_start, tile_out, scratch);
+            eval_numerical_tree_tile_scalar(tree, matrix, row_start, tile_out, scratch, simd_mode);
         }
     }
 
@@ -9612,12 +9892,35 @@ fn eval_tile_multi_numerical<M: MatrixRows>(
     row_start: usize,
     tile_out: &mut [f64],
     scratch: &mut ArrayTreeScratch,
+    simd_mode: PredictSimdMode,
 ) {
     let num_outputs = base_scores.len();
     let tile_rows = tile_out.len() / num_outputs;
     if tile_rows == 0 {
         return;
     }
+
+    #[cfg(target_arch = "x86_64")]
+    if trees.len() >= 2
+        && let Some((data, n_cols)) = matrix.row_major_f32()
+        && tile_rows >= ARRAY_TREE_MAX_MIN_TILE_ROWS
+        && simd_mode.has_avx512()
+        && n_cols <= predict_avx512::AVX512_MAX_GATHER_COLS
+    {
+        predict_avx512::eval_tile_multi_avx512(
+            trees,
+            base_scores,
+            post_transform,
+            raw_margin,
+            data,
+            n_cols,
+            row_start,
+            tile_out,
+            scratch,
+        );
+        return;
+    }
+
     for row_slice in tile_out.chunks_exact_mut(num_outputs) {
         row_slice.copy_from_slice(base_scores);
     }
@@ -9628,7 +9931,7 @@ fn eval_tile_multi_numerical<M: MatrixRows>(
         && n_cols <= (i32::MAX as usize) / 8
         && tile_rows > avx2_f32_l1d_sub_tile(n_cols, num_outputs)
         && tile_rows >= ARRAY_TREE_MAX_MIN_TILE_ROWS
-        && std::arch::is_x86_feature_detected!("avx2")
+        && simd_mode.has_avx2()
     {
         let sub_tile = avx2_f32_l1d_sub_tile(n_cols, num_outputs);
         assert!(
@@ -9973,6 +10276,7 @@ fn eval_tile_multi_numerical<M: MatrixRows>(
                 num_outputs,
                 out_idx,
                 scratch,
+                simd_mode,
             );
         }
     }
@@ -10001,6 +10305,7 @@ fn eval_tile_categorical<M: MatrixRows>(
     tile_out: &mut [f64],
     earliest_err_row: &AtomicUsize,
     scratch: &mut ArrayTreeScratch,
+    simd_mode: PredictSimdMode,
 ) {
     let num_outputs = base_scores.len();
     let tile_rows = tile_out.len() / num_outputs;
@@ -10048,6 +10353,7 @@ fn eval_tile_categorical<M: MatrixRows>(
                     tile_row_start,
                     &mut tile_out[..active_rows],
                     scratch,
+                    simd_mode,
                 );
             } else {
                 eval_numerical_tree_tile_multi(
@@ -10058,6 +10364,7 @@ fn eval_tile_categorical<M: MatrixRows>(
                     num_outputs,
                     tree_idx % num_outputs,
                     scratch,
+                    simd_mode,
                 );
             }
         } else {
@@ -10871,6 +11178,7 @@ fn eval_numerical_tree_tile_shared<M: MatrixRows>(
     tile_out: &mut [f64],
     num_outputs: usize,
     scratch: &mut ArrayTreeScratch,
+    simd_mode: PredictSimdMode,
 ) {
     let tile_rows = tile_out.len() / num_outputs;
     if tile_rows == 0 {
@@ -10895,39 +11203,67 @@ fn eval_numerical_tree_tile_shared<M: MatrixRows>(
         "validated numerical shared tile bounds violated"
     );
 
-    if tile_rows >= array_tree_min_tile_rows(max_depth) {
+    let simd_lanes = simd_mode.simd_f32_lanes(matrix);
+    if tile_rows >= flat_tree_min_simd_tile_rows(max_depth, tree.num_leaves(), simd_lanes) {
         let cmp_mode = tree_num_cmp_mode(tree);
         #[cfg(target_arch = "x86_64")]
-        if let Some((data, n_cols)) = matrix.row_major_f32()
-            && n_cols <= (i32::MAX as usize) / 8
-            && std::arch::is_x86_feature_detected!("avx2")
-        {
-            if max_depth <= ARRAY_TREE_MAX_DEPTH as u32 {
-                avx2_array_f32::dispatch_shared(
-                    scratch,
-                    nodes,
-                    max_depth as usize,
-                    tree_probs,
-                    data,
-                    n_cols,
-                    row_start,
-                    tile_out,
-                    num_outputs,
-                );
-            } else {
-                avx2_array_f32::dispatch_hybrid_shared(
-                    scratch,
-                    nodes,
-                    cmp_mode,
-                    tree_probs,
-                    data,
-                    n_cols,
-                    row_start,
-                    tile_out,
-                    num_outputs,
-                );
+        if let Some((data, n_cols)) = matrix.row_major_f32() {
+            if simd_mode.has_avx512() && n_cols <= predict_avx512::AVX512_MAX_GATHER_COLS {
+                if max_depth <= ARRAY_TREE_MAX_DEPTH as u32 {
+                    predict_avx512::dispatch_shared(
+                        scratch,
+                        nodes,
+                        max_depth as usize,
+                        tree_probs,
+                        data,
+                        n_cols,
+                        row_start,
+                        tile_out,
+                        num_outputs,
+                    );
+                } else {
+                    predict_avx512::dispatch_hybrid_shared(
+                        scratch,
+                        nodes,
+                        cmp_mode,
+                        tree_probs,
+                        data,
+                        n_cols,
+                        row_start,
+                        tile_out,
+                        num_outputs,
+                    );
+                }
+                return;
             }
-            return;
+            if simd_mode.has_avx2() && n_cols <= (i32::MAX as usize) / 8 {
+                if max_depth <= ARRAY_TREE_MAX_DEPTH as u32 {
+                    avx2_array_f32::dispatch_shared(
+                        scratch,
+                        nodes,
+                        max_depth as usize,
+                        tree_probs,
+                        data,
+                        n_cols,
+                        row_start,
+                        tile_out,
+                        num_outputs,
+                    );
+                } else {
+                    avx2_array_f32::dispatch_hybrid_shared(
+                        scratch,
+                        nodes,
+                        cmp_mode,
+                        tree_probs,
+                        data,
+                        n_cols,
+                        row_start,
+                        tile_out,
+                        num_outputs,
+                    );
+                }
+                return;
+            }
         }
 
         let (depth_tag, cont_mask, any_default_right) = if max_depth <= ARRAY_TREE_MAX_DEPTH as u32
@@ -11000,6 +11336,7 @@ fn any_shared_tree_uses_array_scratch(
     n_logical_trees: usize,
     stride: usize,
     tile_rows: usize,
+    simd_f32_lanes: usize,
 ) -> bool {
     if tile_rows < ARRAY_TREE_MIN_TILE_ROWS {
         return false;
@@ -11008,8 +11345,9 @@ fn any_shared_tree_uses_array_scratch(
         return (0..n_logical_trees).any(|t| trees[t * stride].max_depth() > 0);
     }
     (0..n_logical_trees).any(|t| {
-        let d = trees[t * stride].max_depth();
-        d > 0 && tile_rows >= array_tree_min_tile_rows(d)
+        let tree = &trees[t * stride];
+        let d = tree.max_depth();
+        d > 0 && tile_rows >= flat_tree_min_simd_tile_rows(d, tree.num_leaves(), simd_f32_lanes)
     })
 }
 
@@ -11100,12 +11438,38 @@ fn eval_tile_shared_numerical<M: MatrixRows>(
     row_start: usize,
     tile_out: &mut [f64],
     scratch: &mut ArrayTreeScratch,
+    simd_mode: PredictSimdMode,
 ) {
     let num_outputs = base_scores.len();
     let tile_rows = tile_out.len() / num_outputs;
     if tile_rows == 0 {
         return;
     }
+
+    #[cfg(target_arch = "x86_64")]
+    if n_logical_trees >= 2
+        && let Some((data, n_cols)) = matrix.row_major_f32()
+        && tile_rows >= ARRAY_TREE_MAX_MIN_TILE_ROWS
+        && simd_mode.has_avx512()
+        && n_cols <= predict_avx512::AVX512_MAX_GATHER_COLS
+    {
+        predict_avx512::eval_tile_shared_avx512(
+            trees,
+            n_logical_trees,
+            leaf_vectors,
+            tree_vector_offsets,
+            base_scores,
+            post_transform,
+            raw_margin,
+            data,
+            n_cols,
+            row_start,
+            tile_out,
+            scratch,
+        );
+        return;
+    }
+
     for row_slice in tile_out.chunks_exact_mut(num_outputs) {
         row_slice.copy_from_slice(base_scores);
     }
@@ -11116,7 +11480,7 @@ fn eval_tile_shared_numerical<M: MatrixRows>(
         && n_cols <= (i32::MAX as usize) / 8
         && tile_rows > avx2_f32_l1d_sub_tile(n_cols, num_outputs)
         && tile_rows >= ARRAY_TREE_MAX_MIN_TILE_ROWS
-        && std::arch::is_x86_feature_detected!("avx2")
+        && simd_mode.has_avx2()
     {
         let sub_tile = avx2_f32_l1d_sub_tile(n_cols, num_outputs);
         assert!(
@@ -11505,6 +11869,7 @@ fn eval_tile_shared_numerical<M: MatrixRows>(
             tile_out,
             num_outputs,
             scratch,
+            simd_mode,
         );
     }
 
@@ -11530,6 +11895,7 @@ fn eval_tile_shared_categorical<M: MatrixRows>(
     tile_out: &mut [f64],
     earliest_err_row: &AtomicUsize,
     scratch: &mut ArrayTreeScratch,
+    simd_mode: PredictSimdMode,
 ) {
     let num_outputs = base_scores.len();
     let tile_rows = tile_out.len() / num_outputs;
@@ -11574,6 +11940,7 @@ fn eval_tile_shared_categorical<M: MatrixRows>(
                 &mut tile_out[..active_rows * num_outputs],
                 num_outputs,
                 scratch,
+                simd_mode,
             );
         } else {
             for lr in 0..active_rows {
@@ -11784,18 +12151,18 @@ fn eval_oblivious_numerical_leaf_1<R: RowHandle>(tree: &ObliviousTree, row: R) -
 #[cfg(target_arch = "x86_64")]
 #[repr(C, align(32))]
 #[derive(Clone, Copy)]
-struct ObliviousTreeF32 {
-    thresholds: [f32; MAX_OBLIVIOUS_DEPTH],
-    features: [u32; MAX_OBLIVIOUS_DEPTH],
-    def_right: [bool; MAX_OBLIVIOUS_DEPTH],
-    depth: usize,
-    any_default_right: bool,
+pub(super) struct ObliviousTreeF32 {
+    pub(super) thresholds: [f32; MAX_OBLIVIOUS_DEPTH],
+    pub(super) features: [u32; MAX_OBLIVIOUS_DEPTH],
+    pub(super) def_right: [bool; MAX_OBLIVIOUS_DEPTH],
+    pub(super) depth: usize,
+    pub(super) any_default_right: bool,
 }
 
 #[cfg(target_arch = "x86_64")]
 impl ObliviousTreeF32 {
     #[inline]
-    const fn empty() -> Self {
+    pub(super) const fn empty() -> Self {
         Self {
             thresholds: [f32::INFINITY; MAX_OBLIVIOUS_DEPTH],
             features: [0; MAX_OBLIVIOUS_DEPTH],
@@ -11806,7 +12173,7 @@ impl ObliviousTreeF32 {
     }
 
     #[inline]
-    fn load_from_oblivious(&mut self, tree: &ObliviousTree) {
+    pub(super) fn load_from_oblivious(&mut self, tree: &ObliviousTree) {
         debug_assert!(tree.is_fast_numerical());
         let splits = tree.splits();
         let depth = splits.len();
@@ -13300,7 +13667,7 @@ unsafe fn eval_oblivious_fast_4<R: FastRowHandle>(
 /// `f64`, `Csr`, non-AVX2 targets, and wide `RowMajor<f32>`), dispatching automatically into
 /// contiguous `ColMajor<f64>` column streaming or 8-row lockstep [`FastRowHandle`] traversal.
 #[allow(unsafe_code, clippy::too_many_arguments)]
-fn eval_oblivious_tree_tile_portable<M: MatrixRows>(
+pub(super) fn eval_oblivious_tree_tile_portable<M: MatrixRows>(
     tree: &ObliviousTree,
     matrix: &M,
     row_start: usize,
@@ -13470,13 +13837,88 @@ fn eval_oblivious_tree_tile_auto<M: MatrixRows>(
     tile_out: &mut [f64],
     num_outputs: usize,
     out_idx: usize,
+    simd_mode: PredictSimdMode,
 ) {
     if tree.depth() == 0 {
         eval_oblivious_tree_tile_portable(tree, matrix, row_start, tile_out, num_outputs, out_idx);
         return;
     }
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
+    if simd_mode.has_avx512() {
+        if let Some((data, n_cols)) = matrix.row_major_f32()
+            && n_cols <= predict_avx512::AVX512_MAX_GATHER_COLS
+        {
+            let mut arr = ObliviousTreeF32::empty();
+            arr.load_from_oblivious(tree);
+            if num_outputs == 1 {
+                predict_avx512::eval_oblivious_rm_scalar(
+                    &arr,
+                    tree.leaf_values(),
+                    data,
+                    n_cols,
+                    row_start,
+                    tile_out,
+                );
+            } else if tree.leaf_vector_dim() > 1 {
+                predict_avx512::eval_oblivious_rm_vector(
+                    &arr,
+                    tree.leaf_values(),
+                    data,
+                    n_cols,
+                    row_start,
+                    tile_out,
+                    num_outputs,
+                );
+            } else {
+                predict_avx512::eval_oblivious_rm_multi_channel(
+                    &arr,
+                    tree.leaf_values(),
+                    data,
+                    n_cols,
+                    row_start,
+                    tile_out,
+                    num_outputs,
+                    out_idx,
+                );
+            }
+            return;
+        }
+        if matrix.col_major_f32_col(0).is_some() {
+            let mut arr = ObliviousTreeF32::empty();
+            arr.load_from_oblivious(tree);
+            if num_outputs == 1 {
+                predict_avx512::eval_oblivious_cm_scalar(
+                    &arr,
+                    tree.leaf_values(),
+                    matrix,
+                    row_start,
+                    tile_out,
+                );
+            } else if tree.leaf_vector_dim() > 1 {
+                predict_avx512::eval_oblivious_cm_vector(
+                    &arr,
+                    tree.leaf_values(),
+                    matrix,
+                    row_start,
+                    tile_out,
+                    num_outputs,
+                );
+            } else {
+                predict_avx512::eval_oblivious_cm_multi_channel(
+                    &arr,
+                    tree.leaf_values(),
+                    matrix,
+                    row_start,
+                    tile_out,
+                    num_outputs,
+                    out_idx,
+                );
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if simd_mode.has_avx2() {
         if let Some((data, n_cols)) = matrix.row_major_f32()
             && n_cols <= (i32::MAX as usize) / 8
         {
@@ -13553,7 +13995,7 @@ fn eval_oblivious_tree_tile_auto<M: MatrixRows>(
 }
 
 #[inline(always)]
-fn oblivious_tree_active_bytes(tree: &ObliviousTree, desc_bytes: usize) -> usize {
+pub(super) fn oblivious_tree_active_bytes(tree: &ObliviousTree, desc_bytes: usize) -> usize {
     desc_bytes.saturating_add(
         tree.leaf_values()
             .len()
@@ -13574,6 +14016,7 @@ fn eval_tile_oblivious_numerical<M: MatrixRows>(
     matrix: &M,
     row_start: usize,
     tile_out: &mut [f64],
+    simd_mode: PredictSimdMode,
 ) {
     let num_outputs = base_scores.len();
     let tile_rows = tile_out.len() / num_outputs;
@@ -13590,7 +14033,23 @@ fn eval_tile_oblivious_numerical<M: MatrixRows>(
     let is_vector = leaf_vector_dim > 1;
 
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
+    if simd_mode.has_avx512()
+        && predict_avx512::eval_tile_oblivious_avx512(
+            trees,
+            leaf_vector_dim,
+            post_transform,
+            raw_margin,
+            matrix,
+            row_start,
+            tile_out,
+            num_outputs,
+        )
+    {
+        return;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if simd_mode.has_avx2() {
         if let Some((data, n_cols)) = matrix.row_major_f32()
             && n_cols <= (i32::MAX as usize) / 8
         {
@@ -13944,6 +14403,7 @@ fn eval_tile_oblivious_categorical<M: MatrixRows>(
     global_row_start: usize,
     tile_out: &mut [f64],
     earliest_err_row: &AtomicUsize,
+    simd_mode: PredictSimdMode,
 ) {
     let num_outputs = base_scores.len();
     let tile_rows = tile_out.len() / num_outputs;
@@ -13983,6 +14443,7 @@ fn eval_tile_oblivious_categorical<M: MatrixRows>(
                 &mut tile_out[..active_rows * num_outputs],
                 num_outputs,
                 out_idx,
+                simd_mode,
             );
         } else {
             let lv = tree.leaf_values();
@@ -14109,12 +14570,35 @@ fn eval_tile_vector_flat_numerical<M: MatrixRows>(
     row_start: usize,
     tile_out: &mut [f64],
     scratch: &mut ArrayTreeScratch,
+    simd_mode: PredictSimdMode,
 ) {
     let num_outputs = base_scores.len();
     let tile_rows = tile_out.len() / num_outputs;
     if tile_rows == 0 {
         return;
     }
+
+    #[cfg(target_arch = "x86_64")]
+    if trees.len() >= 2
+        && let Some((data, n_cols)) = matrix.row_major_f32()
+        && tile_rows >= ARRAY_TREE_MAX_MIN_TILE_ROWS
+        && simd_mode.has_avx512()
+        && n_cols <= predict_avx512::AVX512_MAX_GATHER_COLS
+    {
+        predict_avx512::eval_tile_vector_flat_avx512(
+            trees,
+            base_scores,
+            post_transform,
+            raw_margin,
+            data,
+            n_cols,
+            row_start,
+            tile_out,
+            scratch,
+        );
+        return;
+    }
+
     for row_slice in tile_out.chunks_exact_mut(num_outputs) {
         row_slice.copy_from_slice(base_scores);
     }
@@ -14125,7 +14609,7 @@ fn eval_tile_vector_flat_numerical<M: MatrixRows>(
         && n_cols <= (i32::MAX as usize) / 8
         && tile_rows > avx2_f32_l1d_sub_tile(n_cols, num_outputs)
         && tile_rows >= ARRAY_TREE_MAX_MIN_TILE_ROWS
-        && std::arch::is_x86_feature_detected!("avx2")
+        && simd_mode.has_avx2()
     {
         let sub_tile = avx2_f32_l1d_sub_tile(n_cols, num_outputs);
         assert!(
@@ -14494,6 +14978,7 @@ fn eval_tile_vector_flat_numerical<M: MatrixRows>(
             tile_out,
             num_outputs,
             scratch,
+            simd_mode,
         );
     }
 
@@ -14519,6 +15004,7 @@ fn eval_tile_vector_flat_categorical<M: MatrixRows>(
     tile_out: &mut [f64],
     earliest_err_row: &AtomicUsize,
     scratch: &mut ArrayTreeScratch,
+    simd_mode: PredictSimdMode,
 ) {
     let num_outputs = base_scores.len();
     let tile_rows = tile_out.len() / num_outputs;
@@ -14560,6 +15046,7 @@ fn eval_tile_vector_flat_categorical<M: MatrixRows>(
                 &mut tile_out[..active_rows * num_outputs],
                 num_outputs,
                 scratch,
+                simd_mode,
             );
         } else {
             for lr in 0..active_rows {
@@ -14641,6 +15128,7 @@ fn eval_leaf_matrix_flat_chunk<M: MatrixRows>(
     chunk_start: usize,
     chunk: &mut [u32],
     earliest_err_row: &AtomicUsize,
+    simd_mode: PredictSimdMode,
 ) {
     let num_trees = trees.len();
     let chunk_rows = chunk.len() / num_trees;
@@ -14664,10 +15152,85 @@ fn eval_leaf_matrix_flat_chunk<M: MatrixRows>(
         }
 
         #[cfg(target_arch = "x86_64")]
+        if chunk_rows >= 16
+            && let Some((data, n_cols)) = matrix.row_major_f32()
+            && n_cols <= predict_avx512::AVX512_MAX_GATHER_COLS
+            && simd_mode.has_avx512()
+        {
+            let chunk_has_nan = predict_avx512::slice_has_nan_f32(
+                &data[chunk_start * n_cols..(chunk_start + chunk_rows) * n_cols],
+            );
+            let mut arrs = [const { FlatArrayTreeF32::empty() }; 16];
+            let mut slot_lids = [[0u32; ARRAY_TREE_MAX_LEAVES]; 16];
+            let mut depths = [0usize; 16];
+            let mut src_nodes = [0u32; ARRAY_TREE_MAX_HEAP_NODES];
+
+            let mut t_off = 0usize;
+            while t_off < num_trees {
+                let mut batch_len = 0usize;
+                let mut batch_any_dr = false;
+                while batch_len < 16 && t_off + batch_len < num_trees {
+                    let tree = &trees[t_off + batch_len];
+                    let d = tree.max_depth();
+                    if d == 0 || d > ARRAY_TREE_MAX_DEPTH as u32 {
+                        break;
+                    }
+                    let du = d as usize;
+                    let any_dr =
+                        arrs[batch_len].load_from_flat_tree(tree.nodes(), du, &mut src_nodes);
+                    populate_slot_leaf_ids_complete(
+                        tree.nodes(),
+                        du,
+                        &src_nodes,
+                        &mut slot_lids[batch_len],
+                    );
+                    depths[batch_len] = du;
+                    batch_any_dr |= any_dr;
+                    batch_len += 1;
+                }
+                if batch_len > 0 {
+                    predict_avx512::eval_rm_leaf_batch_flat(
+                        &arrs,
+                        &slot_lids,
+                        &depths,
+                        batch_len,
+                        batch_any_dr && chunk_has_nan,
+                        data,
+                        n_cols,
+                        chunk_start,
+                        chunk,
+                        num_trees,
+                        t_off,
+                    );
+                    t_off += batch_len;
+                } else {
+                    let mut p_len = 0usize;
+                    while p_len < 8 && t_off + p_len < num_trees {
+                        let d = trees[t_off + p_len].max_depth();
+                        if d >= 1 && d <= ARRAY_TREE_MAX_DEPTH as u32 {
+                            break;
+                        }
+                        p_len += 1;
+                    }
+                    eval_leaf_matrix_flat_portable_batch(
+                        &trees[t_off..t_off + p_len],
+                        matrix,
+                        chunk_start,
+                        chunk,
+                        num_trees,
+                        t_off,
+                    );
+                    t_off += p_len;
+                }
+            }
+            return;
+        }
+
+        #[cfg(target_arch = "x86_64")]
         if chunk_rows >= 32
             && let Some((data, n_cols)) = matrix.row_major_f32()
             && n_cols <= (i32::MAX as usize) / 8
-            && std::arch::is_x86_feature_detected!("avx2")
+            && simd_mode.has_avx2()
         {
             let chunk_has_nan = avx2_array_f32::slice_has_nan_f32(
                 &data[chunk_start * n_cols..(chunk_start + chunk_rows) * n_cols],
@@ -14859,6 +15422,7 @@ fn eval_leaf_matrix_oblivious_chunk<M: MatrixRows>(
     chunk_start: usize,
     chunk: &mut [u32],
     earliest_err_row: &AtomicUsize,
+    simd_mode: PredictSimdMode,
 ) {
     let num_trees = trees.len();
     let chunk_rows = chunk.len() / num_trees;
@@ -14867,7 +15431,140 @@ fn eval_leaf_matrix_oblivious_chunk<M: MatrixRows>(
     }
     if all_fast_numerical {
         #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avx2") {
+        if simd_mode.has_avx512() {
+            if let Some((data, n_cols)) = matrix.row_major_f32()
+                && n_cols <= predict_avx512::AVX512_MAX_GATHER_COLS
+            {
+                let chunk_has_nan = predict_avx512::slice_has_nan_f32(
+                    &data[chunk_start * n_cols..(chunk_start + chunk_rows) * n_cols],
+                );
+                let row_bytes = n_cols
+                    .saturating_mul(4)
+                    .saturating_add(num_trees.saturating_mul(4))
+                    .max(1);
+                let sub_tile = ((24 * 1024) / row_bytes).clamp(32, 256) & !15;
+                let mut block_arrs = [[ObliviousTreeF32::empty(); 16]; 2];
+                let mut block_lens = [0usize; 2];
+                let mut block_depths = [0usize; 2];
+                let mut block_dr = [false; 2];
+
+                let mut t_block = 0usize;
+                while t_block < num_trees {
+                    let block_trees = (num_trees - t_block).min(32);
+                    let mut n_groups = 0usize;
+                    let mut local_off = 0usize;
+                    while local_off < block_trees {
+                        let g_len = (block_trees - local_off).min(16);
+                        let mut any_dr = false;
+                        let first_depth = trees[t_block + local_off].depth();
+                        let mut uniform_depth = if (1..=8).contains(&first_depth) {
+                            first_depth
+                        } else {
+                            0
+                        };
+                        for b in 0..g_len {
+                            let tree = &trees[t_block + local_off + b];
+                            block_arrs[n_groups][b].load_from_oblivious(tree);
+                            any_dr |= block_arrs[n_groups][b].any_default_right;
+                            if tree.depth() != uniform_depth {
+                                uniform_depth = 0;
+                            }
+                        }
+                        block_lens[n_groups] = g_len;
+                        block_depths[n_groups] = uniform_depth;
+                        block_dr[n_groups] = any_dr && chunk_has_nan;
+                        n_groups += 1;
+                        local_off += g_len;
+                    }
+
+                    let mut r_off = 0usize;
+                    while r_off < chunk_rows {
+                        let r_len = (chunk_rows - r_off).min(sub_tile);
+                        let sub_leaves = &mut chunk[r_off * num_trees..(r_off + r_len) * num_trees];
+                        for g in 0..n_groups {
+                            predict_avx512::eval_rm_leaf_batch_oblivious(
+                                &block_arrs[g],
+                                block_lens[g],
+                                block_depths[g],
+                                block_dr[g],
+                                data,
+                                n_cols,
+                                chunk_start + r_off,
+                                sub_leaves,
+                                num_trees,
+                                t_block + g * 16,
+                            );
+                        }
+                        r_off += r_len;
+                    }
+                    t_block += block_trees;
+                }
+                return;
+            }
+            if matrix.col_major_f32_col(0).is_some() {
+                let row_bytes = num_trees.saturating_mul(4).max(1);
+                let sub_tile = ((24 * 1024) / row_bytes).clamp(32, 256) & !15;
+                let mut block_arrs = [[ObliviousTreeF32::empty(); 16]; 2];
+                let mut block_lens = [0usize; 2];
+                let mut block_depths = [0usize; 2];
+                let mut block_dr = [false; 2];
+
+                let mut t_block = 0usize;
+                while t_block < num_trees {
+                    let block_trees = (num_trees - t_block).min(32);
+                    let mut n_groups = 0usize;
+                    let mut local_off = 0usize;
+                    while local_off < block_trees {
+                        let g_len = (block_trees - local_off).min(16);
+                        let mut any_dr = false;
+                        let first_depth = trees[t_block + local_off].depth();
+                        let mut uniform_depth = if (1..=8).contains(&first_depth) {
+                            first_depth
+                        } else {
+                            0
+                        };
+                        for b in 0..g_len {
+                            let tree = &trees[t_block + local_off + b];
+                            block_arrs[n_groups][b].load_from_oblivious(tree);
+                            any_dr |= block_arrs[n_groups][b].any_default_right;
+                            if tree.depth() != uniform_depth {
+                                uniform_depth = 0;
+                            }
+                        }
+                        block_lens[n_groups] = g_len;
+                        block_depths[n_groups] = uniform_depth;
+                        block_dr[n_groups] = any_dr;
+                        n_groups += 1;
+                        local_off += g_len;
+                    }
+
+                    let mut r_off = 0usize;
+                    while r_off < chunk_rows {
+                        let r_len = (chunk_rows - r_off).min(sub_tile);
+                        let sub_leaves = &mut chunk[r_off * num_trees..(r_off + r_len) * num_trees];
+                        for g in 0..n_groups {
+                            predict_avx512::eval_cm_leaf_batch_oblivious(
+                                &block_arrs[g],
+                                block_lens[g],
+                                block_depths[g],
+                                block_dr[g],
+                                matrix,
+                                chunk_start + r_off,
+                                sub_leaves,
+                                num_trees,
+                                t_block + g * 16,
+                            );
+                        }
+                        r_off += r_len;
+                    }
+                    t_block += block_trees;
+                }
+                return;
+            }
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        if simd_mode.has_avx2() {
             if let Some((data, n_cols)) = matrix.row_major_f32()
                 && n_cols <= (i32::MAX as usize) / 8
             {
@@ -16033,6 +16730,8 @@ impl TreeEnsemble {
         let fast_numerical =
             self.is_fast_numerical() || trees.iter().all(FlatTree::is_fast_numerical);
         let is_vector = self.leaf_vector_dim() > 1;
+        let simd_mode = PredictSimdMode::detect();
+        let simd_lanes = simd_mode.simd_f32_lanes(matrix);
 
         if fast_numerical {
             if !is_vector && num_outputs == 1 {
@@ -16042,41 +16741,75 @@ impl TreeEnsemble {
                 if (ARRAY_TREE_MIN_TILE_ROWS..ARRAY_TREE_MAX_MIN_TILE_ROWS)
                     .contains(&effective_tile)
                     && let Some((data, n_cols)) = matrix.row_major_f32()
-                    && n_cols <= (i32::MAX as usize) / 8
-                    && std::arch::is_x86_feature_detected!("avx2")
-                    && trees.iter().any(|t| {
-                        let d = t.max_depth();
-                        d > 0
-                            && d <= ARRAY_TREE_MAX_DEPTH as u32
-                            && effective_tile >= avx2_array_f32::avx2_f32_min_tile_rows(d)
-                    })
                 {
-                    parallel_for_each_row_out_with(
-                        pool,
-                        n_rows,
-                        1,
-                        min_grain,
-                        max_chunk_rows,
-                        out,
-                        || (FlatArrayTreeF32::empty(), [0u32; ARRAY_TREE_MAX_HEAP_NODES]),
-                        |(arr, src_nodes), chunk_start, chunk| {
-                            avx2_array_f32::eval_micro_batch_scalar(
-                                trees,
-                                base_score,
-                                post_transform,
-                                raw_margin,
-                                data,
-                                n_cols,
-                                chunk_start,
-                                chunk,
-                                arr,
-                                src_nodes,
-                            );
-                        },
-                    );
-                    return Ok(());
+                    if simd_mode.has_avx512()
+                        && n_cols <= predict_avx512::AVX512_MAX_GATHER_COLS
+                        && trees.iter().any(|t| {
+                            let d = t.max_depth();
+                            d > 0
+                                && effective_tile
+                                    >= flat_tree_min_simd_tile_rows(d, t.num_leaves(), 16)
+                        })
+                    {
+                        parallel_for_each_row_out_with(
+                            pool,
+                            n_rows,
+                            1,
+                            min_grain,
+                            max_chunk_rows,
+                            out,
+                            predict_avx512::MicroBatchAvx512Scratch::new,
+                            |ms, chunk_start, chunk| {
+                                predict_avx512::eval_micro_batch_scalar(
+                                    trees,
+                                    base_score,
+                                    post_transform,
+                                    raw_margin,
+                                    data,
+                                    n_cols,
+                                    chunk_start,
+                                    chunk,
+                                    ms,
+                                );
+                            },
+                        );
+                        return Ok(());
+                    }
+                    if simd_mode.has_avx2()
+                        && n_cols <= (i32::MAX as usize) / 8
+                        && trees.iter().any(|t| {
+                            let d = t.max_depth();
+                            d > 0
+                                && effective_tile
+                                    >= flat_tree_min_simd_tile_rows(d, t.num_leaves(), 8)
+                        })
+                    {
+                        parallel_for_each_row_out_with(
+                            pool,
+                            n_rows,
+                            1,
+                            min_grain,
+                            max_chunk_rows,
+                            out,
+                            avx2_array_f32::MicroBatchAvx2Scratch::new,
+                            |ms, chunk_start, chunk| {
+                                avx2_array_f32::eval_micro_batch_scalar(
+                                    trees,
+                                    base_score,
+                                    post_transform,
+                                    raw_margin,
+                                    data,
+                                    n_cols,
+                                    chunk_start,
+                                    chunk,
+                                    ms,
+                                );
+                            },
+                        );
+                        return Ok(());
+                    }
                 }
-                if !any_tree_uses_array_scratch(trees, effective_tile) {
+                if !any_tree_uses_array_scratch(trees, effective_tile, simd_lanes) {
                     parallel_for_each_row_out_with(
                         pool,
                         n_rows,
@@ -16094,6 +16827,7 @@ impl TreeEnsemble {
                                 matrix,
                                 chunk_start,
                                 chunk,
+                                simd_mode,
                             );
                         },
                     );
@@ -16121,13 +16855,14 @@ impl TreeEnsemble {
                                 chunk_start + tile_off,
                                 tile_out,
                                 scratch,
+                                simd_mode,
                             );
                             tile_off += tile_len;
                         }
                     },
                 );
             } else if !is_vector {
-                if !any_tree_uses_array_scratch(trees, n_rows.min(max_chunk_rows)) {
+                if !any_tree_uses_array_scratch(trees, n_rows.min(max_chunk_rows), simd_lanes) {
                     parallel_for_each_row_out_with(
                         pool,
                         n_rows,
@@ -16174,13 +16909,14 @@ impl TreeEnsemble {
                                 chunk_start + tile_off,
                                 tile_out,
                                 scratch,
+                                simd_mode,
                             );
                             tile_off += tile_len;
                         }
                     },
                 );
             } else {
-                if !any_tree_uses_array_scratch(trees, n_rows.min(max_chunk_rows)) {
+                if !any_tree_uses_array_scratch(trees, n_rows.min(max_chunk_rows), simd_lanes) {
                     parallel_for_each_row_out_with(
                         pool,
                         n_rows,
@@ -16227,6 +16963,7 @@ impl TreeEnsemble {
                                 chunk_start + tile_off,
                                 tile_out,
                                 scratch,
+                                simd_mode,
                             );
                             tile_off += tile_len;
                         }
@@ -16272,6 +17009,7 @@ impl TreeEnsemble {
                             tile_out,
                             &earliest_err_row,
                             scratch,
+                            simd_mode,
                         );
                     } else {
                         eval_tile_categorical(
@@ -16285,6 +17023,7 @@ impl TreeEnsemble {
                             tile_out,
                             &earliest_err_row,
                             scratch,
+                            simd_mode,
                         );
                     }
                     tile_off += tile_len;
@@ -16333,6 +17072,7 @@ impl TreeEnsemble {
         let max_chunk_rows = row_tile.max(MAX_CHUNK_AMORTIZE_ROWS);
         let fast_numerical =
             self.is_fast_numerical() || trees.iter().all(ObliviousTree::is_fast_numerical);
+        let simd_mode = PredictSimdMode::detect();
 
         if fast_numerical {
             parallel_for_each_row_out_with(
@@ -16359,6 +17099,7 @@ impl TreeEnsemble {
                             matrix,
                             chunk_start + tile_off,
                             tile_out,
+                            simd_mode,
                         );
                         tile_off += tile_len;
                     }
@@ -16402,6 +17143,7 @@ impl TreeEnsemble {
                         global_start,
                         tile_out,
                         &earliest_err_row,
+                        simd_mode,
                     );
                     tile_off += tile_len;
                 }
@@ -16533,6 +17275,7 @@ impl TreeEnsemble {
             self.is_fast_numerical() || trees.iter().all(FlatTree::is_fast_numerical);
         let general = !fast_numerical;
         let is_vector = self.leaf_vector_dim() > 1;
+        let simd_mode = PredictSimdMode::detect();
         let earliest_err_row = AtomicUsize::new(usize::MAX);
         let tile_error = OnceLock::new();
         let max_chunk = tile_rows_cap.saturating_mul(4).max(tile_rows_cap);
@@ -16586,6 +17329,7 @@ impl TreeEnsemble {
                                 tile_out,
                                 &earliest_err_row,
                                 scratch,
+                                simd_mode,
                             );
                         } else {
                             eval_tile_categorical(
@@ -16599,6 +17343,7 @@ impl TreeEnsemble {
                                 tile_out,
                                 &earliest_err_row,
                                 scratch,
+                                simd_mode,
                             );
                         }
                     } else if !is_vector && num_outputs == 1 {
@@ -16611,6 +17356,7 @@ impl TreeEnsemble {
                             0,
                             tile_out,
                             scratch,
+                            simd_mode,
                         );
                     } else if !is_vector {
                         eval_tile_multi_numerical(
@@ -16622,6 +17368,7 @@ impl TreeEnsemble {
                             0,
                             tile_out,
                             scratch,
+                            simd_mode,
                         );
                     } else {
                         eval_tile_vector_flat_numerical(
@@ -16633,6 +17380,7 @@ impl TreeEnsemble {
                             0,
                             tile_out,
                             scratch,
+                            simd_mode,
                         );
                     }
                 }
@@ -16688,15 +17436,19 @@ impl TreeEnsemble {
         let fast_numerical =
             self.is_fast_numerical() || trees.iter().all(FlatTree::is_fast_numerical);
         let is_vector = self.leaf_vector_dim() > 1;
+        let simd_mode = PredictSimdMode::detect();
+        let row_stride_probe = linearspan_blas::l1d_tile_row_stride(view.n_cols());
+        let simd_lanes =
+            simd_mode.simd_f32_lanes_for_cols(T::as_f32_slice(&[]).is_some(), row_stride_probe);
         if fast_numerical
             && n_rows <= COL_MAJOR_MICRO_ROWS
-            && !any_tree_uses_array_scratch(trees, n_rows)
+            && !any_tree_uses_array_scratch(trees, n_rows, simd_lanes)
         {
             let num_outputs = self.num_outputs();
             let base_scores = self.base_scores();
             let post_transform = self.post_transform();
             let min_grain = infer_min_grain(n_rows, trees.len());
-            let row_stride = linearspan_blas::l1d_tile_row_stride(view.n_cols());
+            let row_stride = row_stride_probe;
             let tile_error = OnceLock::new();
             parallel_for_each_row_out_with(
                 pool,
@@ -16734,6 +17486,7 @@ impl TreeEnsemble {
                             &tile_src,
                             0,
                             chunk,
+                            simd_mode,
                         );
                     } else if !is_vector {
                         eval_tile_multi_numerical_pointer_only(
@@ -16933,6 +17686,7 @@ impl TreeEnsemble {
                 }
             };
         let earliest_err_row = AtomicUsize::new(usize::MAX);
+        let simd_mode = PredictSimdMode::detect();
 
         match self.tree_storage() {
             EnsembleTrees::Flat(trees) => {
@@ -16952,6 +17706,7 @@ impl TreeEnsemble {
                             chunk_start,
                             chunk,
                             &earliest_err_row,
+                            simd_mode,
                         );
                     },
                 );
@@ -16987,6 +17742,7 @@ impl TreeEnsemble {
                             chunk_start,
                             chunk,
                             &earliest_err_row,
+                            simd_mode,
                         );
                     },
                 );
@@ -17488,6 +18244,8 @@ impl TreeEnsemble {
         let min_grain = infer_min_grain(n_rows, n_logical_trees);
         let row_tile = matrix.preferred_row_tile(num_outputs);
         let max_chunk_rows = row_tile.max(MAX_CHUNK_AMORTIZE_ROWS);
+        let simd_mode = PredictSimdMode::detect();
+        let simd_lanes = simd_mode.simd_f32_lanes(matrix);
 
         if all_fast_numerical {
             if !any_shared_tree_uses_array_scratch(
@@ -17495,6 +18253,7 @@ impl TreeEnsemble {
                 n_logical_trees,
                 num_outputs,
                 n_rows.min(max_chunk_rows),
+                simd_lanes,
             ) {
                 parallel_for_each_row_out_with(
                     pool,
@@ -17548,6 +18307,7 @@ impl TreeEnsemble {
                             chunk_start + tile_off,
                             tile_out,
                             scratch,
+                            simd_mode,
                         );
                         tile_off += tile_len;
                     }
@@ -17594,6 +18354,7 @@ impl TreeEnsemble {
                         tile_out,
                         &earliest_err_row,
                         scratch,
+                        simd_mode,
                     );
                     tile_off += tile_len;
                 }
@@ -17650,6 +18411,7 @@ impl TreeEnsemble {
         };
 
         let general = !all_fast_numerical;
+        let simd_mode = PredictSimdMode::detect();
         let earliest_err_row = AtomicUsize::new(usize::MAX);
         let tile_error = OnceLock::new();
         let max_chunk = tile_rows_cap.saturating_mul(4).max(tile_rows_cap);
@@ -17705,6 +18467,7 @@ impl TreeEnsemble {
                             tile_out,
                             &earliest_err_row,
                             scratch,
+                            simd_mode,
                         );
                     } else {
                         eval_tile_shared_numerical(
@@ -17719,6 +18482,7 @@ impl TreeEnsemble {
                             0,
                             tile_out,
                             scratch,
+                            simd_mode,
                         );
                     }
                 }
@@ -17764,9 +18528,19 @@ impl TreeEnsemble {
         let n_rows = view.n_rows();
         let num_outputs = self.num_outputs();
         let trees = self.require_flat_scalar_trees(context)?;
+        let simd_mode = PredictSimdMode::detect();
+        let row_stride_probe = linearspan_blas::l1d_tile_row_stride(view.n_cols());
+        let simd_lanes =
+            simd_mode.simd_f32_lanes_for_cols(T::as_f32_slice(&[]).is_some(), row_stride_probe);
         if all_fast_numerical
             && n_rows <= COL_MAJOR_MICRO_ROWS
-            && !any_shared_tree_uses_array_scratch(trees, n_logical_trees, num_outputs, n_rows)
+            && !any_shared_tree_uses_array_scratch(
+                trees,
+                n_logical_trees,
+                num_outputs,
+                n_rows,
+                simd_lanes,
+            )
         {
             let base_scores = self.base_scores();
             let post_transform = self.post_transform();
@@ -19538,6 +20312,7 @@ mod tests {
             0,
             &mut empty_out,
             &mut scratch,
+            PredictSimdMode::detect(),
         );
         eval_tile_multi_numerical(
             ens_id.flat_trees().unwrap(),
@@ -19548,6 +20323,7 @@ mod tests {
             0,
             &mut empty_out,
             &mut scratch,
+            PredictSimdMode::detect(),
         );
         let empty_err = AtomicUsize::new(usize::MAX);
         eval_tile_categorical(
@@ -19561,6 +20337,7 @@ mod tests {
             &mut empty_out,
             &empty_err,
             &mut scratch,
+            PredictSimdMode::detect(),
         );
         assert_eq!(empty_err.load(Ordering::Relaxed), usize::MAX);
 
