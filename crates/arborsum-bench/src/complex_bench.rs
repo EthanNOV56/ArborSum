@@ -58,7 +58,7 @@ use arborsum_core::kernels::neumaier_sum;
 use arborsum_core::{
     CpuTopology, DEFAULT_SPIN_ITERS, HistBin, KernelBackend, LEAF_NODE_INDEX,
     StreamingRowBlockBuilder, TreeNode, TreeNodeStat, WorkloadScale, Xoshiro256PlusPlus,
-    is_avx2_available, scan_unconstrained_numerical_split,
+    is_avx2_available, is_avx512_available, scan_unconstrained_numerical_split,
 };
 use serde::{Deserialize, Serialize};
 
@@ -972,7 +972,9 @@ pub fn detect_isa_telemetry() -> IsaTelemetry {
     }
 
     let avx2_available = is_avx2_available();
-    let active_kernel_backend = if avx2_available {
+    let active_kernel_backend = if is_avx512_available() {
+        "avx512".to_string()
+    } else if avx2_available {
         "avx2".to_string()
     } else {
         "scalar".to_string()
@@ -5061,6 +5063,14 @@ sample=9.7500
     #[test]
     fn s8_digest_comparison_detects_exact_match_and_mismatch() {
         let isa = detect_isa_telemetry();
+        let expected_backend = if is_avx512_available() {
+            "avx512"
+        } else if is_avx2_available() {
+            "avx2"
+        } else {
+            "scalar"
+        };
+        assert_eq!(isa.active_kernel_backend, expected_backend);
         let base = S8CrossIsaReport {
             isa: isa.clone(),
             canaries: vec![

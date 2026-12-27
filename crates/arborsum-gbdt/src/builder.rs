@@ -71,7 +71,7 @@ use crate::split::{
     CandidateSplit, CategoricalSplitParams, DEFAULT_MAX_CAT_THRESHOLD, InteractionTracker,
     MAX_RAW_CAT_BITSET_ID, MonotoneBounds, SplitWorkspace, VectorCandidateSplit, canonicalize_zero,
     compute_leaf_weight_with_bounds, encode_raw_categorical_bitset,
-    evaluate_categorical_feature_split, evaluate_numerical_feature_split_with_bounds,
+    evaluate_categorical_feature_split, evaluate_numerical_feature_split_with_bounds_backend,
     evaluate_vector_categorical_feature_split, evaluate_vector_numerical_feature_split,
     fill_quantized_categorical_bitset_with_missing, leaf_gain_given_weight, leaf_gain_with_bounds,
     propagate_monotone_bounds, scalar_diff_cancelled, validate_monotone_constraints,
@@ -387,7 +387,7 @@ fn evaluate_numerical_feature_split_fast_max_delta_step(
 
 /// Dispatches numerical feature split evaluation, routing the `max_delta_step`-only unconstrained
 /// zero-missing path (e.g. `Poisson`) through [`evaluate_numerical_feature_split_fast_max_delta_step`]
-/// and all other regimes directly to [`evaluate_numerical_feature_split_with_bounds`].
+/// and all other regimes directly to [`evaluate_numerical_feature_split_with_bounds_backend`].
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn evaluate_numerical_feature_split_dispatch(
@@ -402,6 +402,7 @@ fn evaluate_numerical_feature_split_dispatch(
     reg: &RegularizationConfig,
     monotone_sign: i8,
     bounds: MonotoneBounds,
+    backend: KernelBackend,
 ) -> Option<CandidateSplit> {
     if reg.reg_alpha == 0.0
         && reg.reg_lambda >= 0.0
@@ -426,7 +427,7 @@ fn evaluate_numerical_feature_split_dispatch(
             );
         }
     }
-    evaluate_numerical_feature_split_with_bounds(
+    evaluate_numerical_feature_split_with_bounds_backend(
         feature,
         meta,
         hist,
@@ -438,6 +439,7 @@ fn evaluate_numerical_feature_split_dispatch(
         reg,
         monotone_sign,
         bounds,
+        backend,
     )
 }
 
@@ -2685,6 +2687,7 @@ pub struct GbdtWorkspace {
     subset_ds_indices: Vec<u32>,
     n_features: usize,
     max_threads: usize,
+    kernel_backend: KernelBackend,
     max_tree_leaves: usize,
     max_sub_depth: u8,
     active_output_idx: usize,
@@ -3527,6 +3530,9 @@ impl GbdtWorkspace {
             subset_ds_indices,
             n_features,
             max_threads,
+            kernel_backend: KernelBackend::Auto
+                .resolve()
+                .unwrap_or(KernelBackend::Scalar),
             max_tree_leaves,
             max_sub_depth: DEFAULT_MAX_HIST_SUB_DEPTH,
             active_output_idx: 0,
@@ -9491,6 +9497,7 @@ impl GbdtWorkspace {
         let tree_features = &self.tree_features_slot_ordered;
         let total_active_bins = self.total_active_bins;
         let fused_feat_mask = &self.fused_feat_mask;
+        let kernel_backend = self.kernel_backend;
 
         let n_scans = 1usize + usize::from(smaller_can_split);
         let bounds_constrained =
@@ -9568,6 +9575,7 @@ impl GbdtWorkspace {
                                 reg,
                                 mono_sign,
                                 small_node.bounds,
+                                kernel_backend,
                             ) && small_best.as_ref().is_none_or(|b| cand.is_better_than(b))
                             {
                                 small_best = Some(cand);
@@ -9620,6 +9628,7 @@ impl GbdtWorkspace {
                                 reg,
                                 mono_sign,
                                 large_node.bounds,
+                                kernel_backend,
                             ) && large_best.as_ref().is_none_or(|b| cand.is_better_than(b))
                             {
                                 large_best = Some(cand);
@@ -9826,6 +9835,7 @@ impl GbdtWorkspace {
                                         reg,
                                         mono_sign,
                                         small_node.bounds,
+                                        kernel_backend,
                                     ) && local_small_best
                                         .as_ref()
                                         .is_none_or(|b| cand.is_better_than(b))
@@ -9892,6 +9902,7 @@ impl GbdtWorkspace {
                                         reg,
                                         mono_sign,
                                         large_node.bounds,
+                                        kernel_backend,
                                     ) && local_large_best
                                         .as_ref()
                                         .is_none_or(|b| cand.is_better_than(b))
@@ -10137,6 +10148,7 @@ impl GbdtWorkspace {
         let col_metas = dataset.column_metas();
         let layout_feats = self.layout.features();
         let node_features = &self.node_features;
+        let kernel_backend = self.kernel_backend;
 
         let active_threads = if n_node_feats < PARALLEL_SPLIT_MIN_FEATURES
             || pool.num_threads() <= 1
@@ -10220,6 +10232,7 @@ impl GbdtWorkspace {
                             reg,
                             mono_sign,
                             parent_bounds,
+                            kernel_backend,
                         ) && best.as_ref().is_none_or(|b| cand.is_better_than(b))
                         {
                             best = Some(cand);
@@ -10332,6 +10345,7 @@ impl GbdtWorkspace {
                                     reg,
                                     mono_sign,
                                     parent_bounds,
+                                    kernel_backend,
                                 ) && local_best.as_ref().is_none_or(|b| cand.is_better_than(b))
                                 {
                                     local_best = Some(cand);
@@ -16759,6 +16773,7 @@ mod tests {
     use super::*;
     use crate::metrics;
     use crate::model::{FitOptions, GbdtBooster};
+    use crate::split::evaluate_numerical_feature_split_with_bounds;
     use arborsum_core::config::{
         BinningConfig, DeterminismConfig, ObjectiveSpec, ParallelismConfig, RegularizationConfig,
         TreeGrowthConfig,

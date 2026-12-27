@@ -9,20 +9,20 @@
 
 #![deny(unsafe_code)]
 
-use core::arch::x86_64::{
-    __m128d, __m256i, __m512d, __m512i, __mmask8, __mmask16, _CMP_GE_OQ, _CMP_GT_OQ, _CMP_LE_OQ,
-    _CMP_LT_OQ, _mm_add_pd, _mm_load_pd, _mm_setzero_pd, _mm_unpackhi_pd, _mm_unpacklo_pd,
-    _mm256_castpd128_pd256, _mm256_cmpeq_epi32_mask, _mm256_cmpneq_epi32_mask,
-    _mm256_insertf128_pd, _mm256_loadu_si256, _mm256_setzero_si256, _mm256_storeu_si256,
-    _mm256_sub_epi32, _mm512_add_epi32, _mm512_add_pd, _mm512_and_pd, _mm512_castpd256_pd512,
-    _mm512_castsi512_pd, _mm512_cmplt_epu32_mask, _mm512_div_pd, _mm512_insertf64x4,
-    _mm512_loadu_epi32, _mm512_loadu_pd, _mm512_maskz_sub_pd, _mm512_mul_pd, _mm512_set_epi64,
-    _mm512_set1_pd, _mm512_setzero_pd, _mm512_storeu_epi32, _mm512_storeu_pd, _mm512_sub_pd,
-};
 #[cfg(miri)]
+use core::arch::x86_64::_mm512_extractf64x4_pd;
 use core::arch::x86_64::{
-    _mm256_cmp_pd, _mm256_max_pd, _mm256_movemask_pd, _mm512_castpd512_pd256,
-    _mm512_extractf64x4_pd,
+    __m128d, __m256d, __m256i, __m512d, __m512i, __mmask8, __mmask16, _CMP_GE_OQ, _CMP_GT_OQ,
+    _CMP_LE_OQ, _CMP_LT_OQ, _mm_add_pd, _mm_cvtsd_f64, _mm_load_pd, _mm_setzero_pd,
+    _mm_unpackhi_pd, _mm_unpacklo_pd, _mm256_add_pd, _mm256_and_pd, _mm256_castpd128_pd256,
+    _mm256_cmp_pd, _mm256_cmpeq_epi32_mask, _mm256_cmpneq_epi32_mask, _mm256_div_pd,
+    _mm256_insertf128_pd, _mm256_loadu_pd, _mm256_loadu_si256, _mm256_max_pd, _mm256_movemask_pd,
+    _mm256_mul_pd, _mm256_or_pd, _mm256_set1_pd, _mm256_setzero_si256, _mm256_storeu_pd,
+    _mm256_storeu_si256, _mm256_sub_epi32, _mm256_sub_pd, _mm512_add_epi32, _mm512_add_pd,
+    _mm512_and_pd, _mm512_castpd256_pd512, _mm512_castpd512_pd256, _mm512_castsi512_pd,
+    _mm512_cmplt_epu32_mask, _mm512_div_pd, _mm512_insertf64x4, _mm512_loadu_epi32,
+    _mm512_loadu_pd, _mm512_maskz_sub_pd, _mm512_mul_pd, _mm512_set_epi64, _mm512_set1_pd,
+    _mm512_setzero_pd, _mm512_storeu_epi32, _mm512_storeu_pd, _mm512_sub_pd,
 };
 #[cfg(not(miri))]
 use core::arch::x86_64::{_mm512_cmp_pd_mask, _mm512_mask_cmp_pd_mask, _mm512_max_pd};
@@ -146,6 +146,28 @@ fn store_hist_quad(quad: &mut [HistBin; 4], v: __m512d) {
     unsafe { _mm512_storeu_pd(ptr, v) };
 }
 
+/// Loads 4 contiguous `f64` lanes (32 bytes) into a 256-bit `__m256d` register with full 32B provenance.
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[allow(unsafe_code)]
+fn load_f64x4(chunk: &[f64; 4]) -> __m256d {
+    let ptr = core::ptr::from_ref(chunk).cast::<f64>();
+    // SAFETY: `chunk` is a live shared reference to `[f64; 4]` (4 contiguous initialized `f64`
+    // values = 32 bytes with full 32B provenance); `_mm256_loadu_pd` requires 1-byte alignment.
+    unsafe { _mm256_loadu_pd(ptr) }
+}
+
+/// Stores a 256-bit `__m256d` register into 4 contiguous `f64` lanes (32 bytes) with full 32B provenance.
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[allow(unsafe_code)]
+fn store_f64x4(chunk: &mut [f64; 4], v: __m256d) {
+    let ptr = core::ptr::from_mut(chunk).cast::<f64>();
+    // SAFETY: `chunk` is a live exclusive mutable reference to `[f64; 4]` (4 contiguous writable
+    // `f64` values = 32 bytes with full 32B provenance); `_mm256_storeu_pd` requires 1-byte alignment.
+    unsafe { _mm256_storeu_pd(ptr, v) };
+}
+
 /// Loads 8 contiguous `f64` lanes (64 bytes) into a 512-bit `__m512d` register with full 64B provenance.
 #[inline]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
@@ -213,13 +235,15 @@ fn store_u32x16(chunk: &mut [u32; 16], v: __m512i) {
 }
 
 /// Single-entry `#[target_feature(enable = "avx512f,avx512dq,avx512vl")]` full-feature
-/// unconstrained numerical split scanner using 8-wide `_mm512_div_pd` with exact sequential
-/// prefix-sum associativity and `0`-ULP IEEE-754 bit identity against the safe scalar oracle.
+/// unconstrained numerical split scanner using 8-wide `_mm512_div_pd` (with 4-wide `_mm256_div_pd`
+/// and scalar fast paths for sparse-packed tails `packed <= 4`), exact sequential prefix-sum
+/// associativity, and `0`-ULP IEEE-754 bit identity against the safe scalar oracle.
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
 #[allow(clippy::too_many_arguments)]
 fn scan_unconstrained_numerical_split_avx512_inner(
     hist: &[HistBin],
     counts: &[u32],
+    start_t: usize,
     k_fin: usize,
     parent_sum: HistBin,
     parent_count: u32,
@@ -244,7 +268,7 @@ fn scan_unconstrained_numerical_split_avx512_inner(
 
     let mut fin_l_vec = _mm_setzero_pd();
     let mut fin_l_cnt = 0u32;
-    let mut t = 0usize;
+    let mut t = start_t;
 
     // Prefix fast-forward: advance over empty bins and bins staying below `eff_min_samples`,
     // stopping before the first non-empty bin reaching `eff_min_samples`.
@@ -383,6 +407,283 @@ fn scan_unconstrained_numerical_split_avx512_inner(
             if packed == 0 {
                 break;
             }
+            // Sparse-packed single candidate: evaluate directly in scalar `f64` (`0` ZMM ops,
+            // `0` 512b FP divider contention).
+            if packed == 1 {
+                let gl = _mm_cvtsd_f64(l_vecs[0]);
+                let hl = _mm_cvtsd_f64(_mm_unpackhi_pd(l_vecs[0], l_vecs[0]));
+                if child_sum_valid(gl, hl, min_child_weight) {
+                    let left_bin = HistBin {
+                        sum_grad: gl,
+                        sum_hess: hl,
+                    };
+                    let diff = HistBin::subtract(parent_sum, left_bin);
+                    let right_sum = if !check_bin_cancellation(parent_sum, left_bin, diff) {
+                        diff
+                    } else {
+                        right_sum_exact_suffix(hist, counts, usize::from(tbs[0]) + 1, k_fin)
+                    };
+                    let gr = right_sum.sum_grad;
+                    let hr = right_sum.sum_hess;
+                    if child_sum_valid(gr, hr, min_child_weight) {
+                        let dl = hl + reg_lambda;
+                        let dr = hr + reg_lambda;
+                        let g = (gl * gl) / dl + (gr * gr) / dr - parent_gain;
+                        if g > best_gain
+                            && g.is_finite()
+                            && ((dl >= 1.0 && dr >= 1.0)
+                                || ((-gl / dl).is_finite() && (-gr / dr).is_finite()))
+                        {
+                            best_gain = g;
+                            v_best_gain = _mm512_set1_pd(best_gain);
+                            best_tb = tbs[0];
+                            best_lcnt = cnts[0];
+                            best_lsum = left_bin;
+                            best_rsum = right_sum;
+                            has_best = true;
+                        }
+                    }
+                }
+                continue;
+            }
+            // Sparse-packed `2..=4` tail: evaluate with 256-bit `_mm256_div_pd` instead of
+            // 512-bit `_mm512_div_pd` to avoid 512b FP divider contention across SMT threads.
+            if packed <= 4 {
+                for j in packed..4 {
+                    l_vecs[j] = l_vecs[0];
+                }
+                let active_mask4 = (1u8 << packed) - 1;
+                let gl01 = _mm_unpacklo_pd(l_vecs[0], l_vecs[1]);
+                let hl01 = _mm_unpackhi_pd(l_vecs[0], l_vecs[1]);
+                let gl23 = _mm_unpacklo_pd(l_vecs[2], l_vecs[3]);
+                let hl23 = _mm_unpackhi_pd(l_vecs[2], l_vecs[3]);
+                let gl4 = _mm256_insertf128_pd::<1>(_mm256_castpd128_pd256(gl01), gl23);
+                let hl4 = _mm256_insertf128_pd::<1>(_mm256_castpd128_pd256(hl01), hl23);
+
+                let v_abs_mask4 = _mm512_castpd512_pd256(v_abs_mask);
+                let v_inf4 = _mm512_castpd512_pd256(v_inf);
+                let v_zero4 = _mm512_castpd512_pd256(v_zero);
+                let v_pg4 = _mm512_castpd512_pd256(v_pg);
+                let v_ph4 = _mm512_castpd512_pd256(v_ph);
+                let v_abs_pg4 = _mm512_castpd512_pd256(v_abs_pg);
+                let v_r4 = _mm512_castpd512_pd256(v_r);
+                let v_mg_sq_limit4 = _mm512_castpd512_pd256(v_mg_sq_limit);
+                let v_min_pos4 = _mm512_castpd512_pd256(v_min_pos);
+                let v_r2_safe4 = _mm512_castpd512_pd256(v_r2_safe);
+                let v_min_weight4 = _mm512_castpd512_pd256(v_min_weight);
+                let v_lambda4 = _mm512_castpd512_pd256(v_lambda);
+                let v_parent_gain4 = _mm512_castpd512_pd256(v_parent_gain);
+
+                let mut gr4 = _mm256_sub_pd(v_pg4, gl4);
+                let mut hr4 = _mm256_sub_pd(v_ph4, hl4);
+                let mut patched4 = false;
+
+                let abs_gl4 = _mm256_and_pd(gl4, v_abs_mask4);
+                let abs_gr4 = _mm256_and_pd(gr4, v_abs_mask4);
+                let m_gr_fin = _mm256_cmp_pd::<_CMP_LT_OQ>(abs_gr4, v_inf4);
+                let m_hr_fin = _mm256_cmp_pd::<_CMP_LT_OQ>(_mm256_and_pd(hr4, v_abs_mask4), v_inf4);
+                let m_hr_nonneg = _mm256_cmp_pd::<_CMP_LE_OQ>(v_zero4, hr4);
+                let m_hess_ok = _mm256_cmp_pd::<_CMP_LE_OQ>(v_ph4, _mm256_mul_pd(v_r4, hr4));
+                let mg4 = _mm256_max_pd(v_abs_pg4, abs_gl4);
+                let m_lin_ok = _mm256_cmp_pd::<_CMP_LE_OQ>(mg4, _mm256_mul_pd(v_r4, abs_gr4));
+                let m_sq_ok = _mm256_and_pd(
+                    _mm256_and_pd(
+                        _mm256_cmp_pd::<_CMP_LE_OQ>(mg4, v_mg_sq_limit4),
+                        _mm256_cmp_pd::<_CMP_GE_OQ>(hr4, v_min_pos4),
+                    ),
+                    _mm256_cmp_pd::<_CMP_LE_OQ>(
+                        _mm256_mul_pd(mg4, mg4),
+                        _mm256_mul_pd(v_r2_safe4, hr4),
+                    ),
+                );
+                let m_fast_ok = _mm256_and_pd(
+                    _mm256_and_pd(
+                        _mm256_and_pd(m_gr_fin, m_hr_fin),
+                        _mm256_and_pd(m_hr_nonneg, m_hess_ok),
+                    ),
+                    _mm256_or_pd(m_lin_ok, m_sq_ok),
+                );
+                let k_fast_ok4 = _mm256_movemask_pd(m_fast_ok) as u8;
+
+                if (k_fast_ok4 & active_mask4) != active_mask4 {
+                    let mut gl_arr = [0.0_f64; 4];
+                    let mut hl_arr = [0.0_f64; 4];
+                    let mut gr_arr = [0.0_f64; 4];
+                    let mut hr_arr = [0.0_f64; 4];
+                    store_f64x4(&mut gl_arr, gl4);
+                    store_f64x4(&mut hl_arr, hl4);
+                    store_f64x4(&mut gr_arr, gr4);
+                    store_f64x4(&mut hr_arr, hr4);
+
+                    for j in 0..packed {
+                        if (k_fast_ok4 & (1u8 << j)) != 0 {
+                            continue;
+                        }
+                        let gl = gl_arr[j];
+                        let hl = hl_arr[j];
+                        if !child_sum_valid(gl, hl, min_child_weight) {
+                            hr_arr[j] = -1.0;
+                            patched4 = true;
+                            continue;
+                        }
+                        let left_bin = HistBin {
+                            sum_grad: gl,
+                            sum_hess: hl,
+                        };
+                        let diff = HistBin {
+                            sum_grad: gr_arr[j],
+                            sum_hess: hr_arr[j],
+                        };
+                        if check_bin_cancellation(parent_sum, left_bin, diff) {
+                            let exact = right_sum_exact_suffix(
+                                hist,
+                                counts,
+                                usize::from(tbs[j]) + 1,
+                                k_fin,
+                            );
+                            gr_arr[j] = exact.sum_grad;
+                            hr_arr[j] = exact.sum_hess;
+                            patched4 = true;
+                        }
+                    }
+                    if patched4 {
+                        gr4 = load_f64x4(&gr_arr);
+                        hr4 = load_f64x4(&hr_arr);
+                    }
+                }
+
+                let m_valid4 = _mm256_and_pd(
+                    _mm256_and_pd(
+                        _mm256_and_pd(
+                            _mm256_cmp_pd::<_CMP_LT_OQ>(abs_gl4, v_inf4),
+                            _mm256_cmp_pd::<_CMP_LT_OQ>(_mm256_and_pd(hl4, v_abs_mask4), v_inf4),
+                        ),
+                        _mm256_and_pd(
+                            _mm256_cmp_pd::<_CMP_LT_OQ>(_mm256_and_pd(gr4, v_abs_mask4), v_inf4),
+                            _mm256_cmp_pd::<_CMP_LT_OQ>(_mm256_and_pd(hr4, v_abs_mask4), v_inf4),
+                        ),
+                    ),
+                    _mm256_and_pd(
+                        _mm256_and_pd(
+                            _mm256_cmp_pd::<_CMP_GT_OQ>(hl4, v_zero4),
+                            _mm256_cmp_pd::<_CMP_GE_OQ>(hl4, v_min_weight4),
+                        ),
+                        _mm256_and_pd(
+                            _mm256_cmp_pd::<_CMP_GT_OQ>(hr4, v_zero4),
+                            _mm256_cmp_pd::<_CMP_GE_OQ>(hr4, v_min_weight4),
+                        ),
+                    ),
+                );
+                let k_valid4 = active_mask4 & (_mm256_movemask_pd(m_valid4) as u8);
+                if k_valid4 == 0 {
+                    continue;
+                }
+
+                let dl4 = _mm256_add_pd(hl4, v_lambda4);
+                let dr4 = _mm256_add_pd(hr4, v_lambda4);
+                let gain4 = _mm256_sub_pd(
+                    _mm256_add_pd(
+                        _mm256_div_pd(_mm256_mul_pd(gl4, gl4), dl4),
+                        _mm256_div_pd(_mm256_mul_pd(gr4, gr4), dr4),
+                    ),
+                    v_parent_gain4,
+                );
+                let m_beats4 = _mm256_and_pd(
+                    _mm256_cmp_pd::<_CMP_LT_OQ>(_mm256_and_pd(gain4, v_abs_mask4), v_inf4),
+                    _mm256_cmp_pd::<_CMP_GT_OQ>(gain4, _mm512_castpd512_pd256(v_best_gain)),
+                );
+                let k_beats4 = k_valid4 & (_mm256_movemask_pd(m_beats4) as u8);
+
+                if k_beats4 != 0 {
+                    let mut gains4 = [0.0_f64; 4];
+                    store_f64x4(&mut gains4, gain4);
+
+                    let v_one4 = _mm256_set1_pd(1.0);
+                    let m_safe4 = _mm256_and_pd(
+                        _mm256_cmp_pd::<_CMP_GE_OQ>(dl4, v_one4),
+                        _mm256_cmp_pd::<_CMP_GE_OQ>(dr4, v_one4),
+                    );
+                    let k_safe4 = k_beats4 & (_mm256_movemask_pd(m_safe4) as u8);
+                    if k_safe4 == k_beats4 {
+                        let mut win_gain = best_gain;
+                        let mut win_j = 0usize;
+                        let mut m = k_beats4;
+                        while m != 0 {
+                            let j = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            let g = gains4[j];
+                            if g > win_gain {
+                                win_gain = g;
+                                win_j = j;
+                            }
+                        }
+                        let gl = _mm_cvtsd_f64(l_vecs[win_j]);
+                        let hl = _mm_cvtsd_f64(_mm_unpackhi_pd(l_vecs[win_j], l_vecs[win_j]));
+                        let (gr, hr) = if !patched4 {
+                            (parent_sum.sum_grad - gl, parent_sum.sum_hess - hl)
+                        } else {
+                            let mut grs = [0.0_f64; 4];
+                            let mut hrs = [0.0_f64; 4];
+                            store_f64x4(&mut grs, gr4);
+                            store_f64x4(&mut hrs, hr4);
+                            (grs[win_j], hrs[win_j])
+                        };
+                        best_gain = win_gain;
+                        best_tb = tbs[win_j];
+                        best_lcnt = cnts[win_j];
+                        best_lsum = HistBin {
+                            sum_grad: gl,
+                            sum_hess: hl,
+                        };
+                        best_rsum = HistBin {
+                            sum_grad: gr,
+                            sum_hess: hr,
+                        };
+                        has_best = true;
+                    } else {
+                        let mut gls = [0.0_f64; 4];
+                        let mut hls = [0.0_f64; 4];
+                        let mut grs = [0.0_f64; 4];
+                        let mut hrs = [0.0_f64; 4];
+                        store_f64x4(&mut gls, gl4);
+                        store_f64x4(&mut hls, hl4);
+                        store_f64x4(&mut grs, gr4);
+                        store_f64x4(&mut hrs, hr4);
+                        let mut m = k_beats4;
+                        while m != 0 {
+                            let j = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            let g = gains4[j];
+                            if g > best_gain {
+                                let gl = gls[j];
+                                let hl = hls[j];
+                                let gr = grs[j];
+                                let hr = hrs[j];
+                                let dl = hl + reg_lambda;
+                                let dr = hr + reg_lambda;
+                                if (dl >= 1.0 && dr >= 1.0)
+                                    || ((-gl / dl).is_finite() && (-gr / dr).is_finite())
+                                {
+                                    best_gain = g;
+                                    best_tb = tbs[j];
+                                    best_lcnt = cnts[j];
+                                    best_lsum = HistBin {
+                                        sum_grad: gl,
+                                        sum_hess: hl,
+                                    };
+                                    best_rsum = HistBin {
+                                        sum_grad: gr,
+                                        sum_hess: hr,
+                                    };
+                                    has_best = true;
+                                }
+                            }
+                        }
+                    }
+                    v_best_gain = _mm512_set1_pd(best_gain);
+                }
+                continue;
+            }
             for j in packed..8 {
                 l_vecs[j] = l_vecs[0];
             }
@@ -411,6 +712,7 @@ fn scan_unconstrained_numerical_split_avx512_inner(
         // 8-wide guarded `right_sum = parent_sum - left_sum`.
         let mut gr8 = _mm512_sub_pd(v_pg, gl8);
         let mut hr8 = _mm512_sub_pd(v_ph, hl8);
+        let mut patched = false;
 
         let abs_gl8 = _mm512_and_pd(gl8, v_abs_mask);
         let abs_gr8 = _mm512_and_pd(gr8, v_abs_mask);
@@ -435,7 +737,6 @@ fn scan_unconstrained_numerical_split_avx512_inner(
             store_f64x8(&mut gr_arr, gr8);
             store_f64x8(&mut hr_arr, hr8);
 
-            let mut patched = false;
             for j in 0..len {
                 if (k_fast_ok & (1u8 << j)) != 0 {
                     continue;
@@ -505,44 +806,90 @@ fn scan_unconstrained_numerical_split_avx512_inner(
         let k_beats = k_valid & k_gain_fin & cmp_pd_mask_512::<_CMP_GT_OQ>(gain8, v_best_gain);
 
         if k_beats != 0 {
+            // Spill ONLY `gains` (64 B) first to identify the winning lane; avoid spilling
+            // `gl8/hl8/gr8/hr8` (256 B) on the common `dl >= 1.0 && dr >= 1.0` path.
             let mut gains = [0.0_f64; 8];
-            let mut gls = [0.0_f64; 8];
-            let mut hls = [0.0_f64; 8];
-            let mut grs = [0.0_f64; 8];
-            let mut hrs = [0.0_f64; 8];
             store_f64x8(&mut gains, gain8);
-            store_f64x8(&mut gls, gl8);
-            store_f64x8(&mut hls, hl8);
-            store_f64x8(&mut grs, gr8);
-            store_f64x8(&mut hrs, hr8);
 
-            let mut m = k_beats;
-            while m != 0 {
-                let j = m.trailing_zeros() as usize;
-                m &= m - 1;
-                let g = gains[j];
-                if g > best_gain {
-                    let gl = gls[j];
-                    let hl = hls[j];
-                    let gr = grs[j];
-                    let hr = hrs[j];
-                    let dl = hl + reg_lambda;
-                    let dr = hr + reg_lambda;
-                    if (dl >= 1.0 && dr >= 1.0)
-                        || ((-gl / dl).is_finite() && (-gr / dr).is_finite())
-                    {
-                        best_gain = g;
-                        best_tb = tb8[j];
-                        best_lcnt = lcnt8[j];
-                        best_lsum = HistBin {
-                            sum_grad: gl,
-                            sum_hess: hl,
-                        };
-                        best_rsum = HistBin {
-                            sum_grad: gr,
-                            sum_hess: hr,
-                        };
-                        has_best = true;
+            let v_one = _mm512_set1_pd(1.0);
+            let k_safe_w = k_beats
+                & cmp_pd_mask_512::<_CMP_GE_OQ>(dl8, v_one)
+                & cmp_pd_mask_512::<_CMP_GE_OQ>(dr8, v_one);
+
+            if k_safe_w == k_beats {
+                let mut win_gain = best_gain;
+                let mut win_j = 0usize;
+                let mut m = k_beats;
+                while m != 0 {
+                    let j = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    let g = gains[j];
+                    if g > win_gain {
+                        win_gain = g;
+                        win_j = j;
+                    }
+                }
+                let gl = _mm_cvtsd_f64(l_vecs[win_j]);
+                let hl = _mm_cvtsd_f64(_mm_unpackhi_pd(l_vecs[win_j], l_vecs[win_j]));
+                let (gr, hr) = if !patched {
+                    (parent_sum.sum_grad - gl, parent_sum.sum_hess - hl)
+                } else {
+                    let mut grs = [0.0_f64; 8];
+                    let mut hrs = [0.0_f64; 8];
+                    store_f64x8(&mut grs, gr8);
+                    store_f64x8(&mut hrs, hr8);
+                    (grs[win_j], hrs[win_j])
+                };
+                best_gain = win_gain;
+                best_tb = tb8[win_j];
+                best_lcnt = lcnt8[win_j];
+                best_lsum = HistBin {
+                    sum_grad: gl,
+                    sum_hess: hl,
+                };
+                best_rsum = HistBin {
+                    sum_grad: gr,
+                    sum_hess: hr,
+                };
+                has_best = true;
+            } else {
+                let mut gls = [0.0_f64; 8];
+                let mut hls = [0.0_f64; 8];
+                let mut grs = [0.0_f64; 8];
+                let mut hrs = [0.0_f64; 8];
+                store_f64x8(&mut gls, gl8);
+                store_f64x8(&mut hls, hl8);
+                store_f64x8(&mut grs, gr8);
+                store_f64x8(&mut hrs, hr8);
+
+                let mut m = k_beats;
+                while m != 0 {
+                    let j = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    let g = gains[j];
+                    if g > best_gain {
+                        let gl = gls[j];
+                        let hl = hls[j];
+                        let gr = grs[j];
+                        let hr = hrs[j];
+                        let dl = hl + reg_lambda;
+                        let dr = hr + reg_lambda;
+                        if (dl >= 1.0 && dr >= 1.0)
+                            || ((-gl / dl).is_finite() && (-gr / dr).is_finite())
+                        {
+                            best_gain = g;
+                            best_tb = tb8[j];
+                            best_lcnt = lcnt8[j];
+                            best_lsum = HistBin {
+                                sum_grad: gl,
+                                sum_hess: hl,
+                            };
+                            best_rsum = HistBin {
+                                sum_grad: gr,
+                                sum_hess: hr,
+                            };
+                            has_best = true;
+                        }
                     }
                 }
             }
@@ -1034,6 +1381,7 @@ fn subtract_histograms_in_place_avx512_inner(
 pub(crate) fn scan_unconstrained_numerical_split_avx512(
     hist: &[HistBin],
     counts: &[u32],
+    start_t: usize,
     k_fin: usize,
     parent_sum: HistBin,
     parent_count: u32,
@@ -1043,16 +1391,18 @@ pub(crate) fn scan_unconstrained_numerical_split_avx512(
     min_child_weight: f64,
     reg_lambda: f64,
 ) -> Option<UnconstrainedSplitWinner> {
-    assert!(
+    debug_assert!(
         is_avx512_available(),
         "AVX-512 unconstrained split scanner requires runtime avx512f+avx512dq+avx512vl support"
     );
-    // SAFETY: Runtime support for avx512f+avx512dq+avx512vl on x86_64 was verified immediately
-    // above via `is_avx512_available()` (`is_x86_feature_detected!`).
+    // SAFETY: Runtime support for `avx512f+avx512dq+avx512vl` on `x86_64` was verified by
+    // `KernelBackend::resolve` via `is_avx512_available()` (`is_x86_feature_detected!`) in
+    // `histogram::scan_unconstrained_numerical_split` prior to invoking this `pub(crate)` entry.
     unsafe {
         scan_unconstrained_numerical_split_avx512_inner(
             hist,
             counts,
+            start_t,
             k_fin,
             parent_sum,
             parent_count,
@@ -2164,16 +2514,24 @@ mod tests {
             assert_eq!(st_5, expected_st, "{label}: avx512 status");
             assert_eq!(dcs, dc5, "{label}: out-of-place counts");
             for i in 0..len {
-                assert_eq!(
-                    ds[i].sum_grad.to_bits(),
-                    d5[i].sum_grad.to_bits(),
-                    "{label}: out-of-place grad[{i}]"
-                );
-                assert_eq!(
-                    ds[i].sum_hess.to_bits(),
-                    d5[i].sum_hess.to_bits(),
-                    "{label}: out-of-place hess[{i}]"
-                );
+                if cfg!(miri) && ds[i].sum_grad.is_nan() {
+                    assert!(d5[i].sum_grad.is_nan(), "{label}: out-of-place grad[{i}]");
+                } else {
+                    assert_eq!(
+                        ds[i].sum_grad.to_bits(),
+                        d5[i].sum_grad.to_bits(),
+                        "{label}: out-of-place grad[{i}]"
+                    );
+                }
+                if cfg!(miri) && ds[i].sum_hess.is_nan() {
+                    assert!(d5[i].sum_hess.is_nan(), "{label}: out-of-place hess[{i}]");
+                } else {
+                    assert_eq!(
+                        ds[i].sum_hess.to_bits(),
+                        d5[i].sum_hess.to_bits(),
+                        "{label}: out-of-place hess[{i}]"
+                    );
+                }
             }
 
             let (mut ips, mut ipcs) = (ph.clone(), pc.clone());
@@ -2188,16 +2546,24 @@ mod tests {
             assert_eq!(ip_st_5, expected_st, "{label}: in-place avx512 status");
             assert_eq!(ipcs, ipc5, "{label}: in-place counts");
             for i in 0..len {
-                assert_eq!(
-                    ips[i].sum_grad.to_bits(),
-                    ip5[i].sum_grad.to_bits(),
-                    "{label}: in-place grad[{i}]"
-                );
-                assert_eq!(
-                    ips[i].sum_hess.to_bits(),
-                    ip5[i].sum_hess.to_bits(),
-                    "{label}: in-place hess[{i}]"
-                );
+                if cfg!(miri) && ips[i].sum_grad.is_nan() {
+                    assert!(ip5[i].sum_grad.is_nan(), "{label}: in-place grad[{i}]");
+                } else {
+                    assert_eq!(
+                        ips[i].sum_grad.to_bits(),
+                        ip5[i].sum_grad.to_bits(),
+                        "{label}: in-place grad[{i}]"
+                    );
+                }
+                if cfg!(miri) && ips[i].sum_hess.is_nan() {
+                    assert!(ip5[i].sum_hess.is_nan(), "{label}: in-place hess[{i}]");
+                } else {
+                    assert_eq!(
+                        ips[i].sum_hess.to_bits(),
+                        ip5[i].sum_hess.to_bits(),
+                        "{label}: in-place hess[{i}]"
+                    );
+                }
             }
         }
 
@@ -2279,6 +2645,108 @@ mod tests {
             .unwrap_err();
             assert_eq!(err_ip_s, err_ip_5, "in-place underflow at {bad_idx}");
             assert_eq!(ip_c5, pc, "in-place underflow must not mutate counts");
+        }
+    }
+
+    #[test]
+    fn split_scan_avx512_sparse_packed_tails_1_to_4_and_subnormal_winning_lanes() {
+        // Specifically exercises `packed in 1..=4` inside `scan_unconstrained_numerical_split_avx512`
+        // (with `k_fin = 24` and `parent_count >= 2 * eff_min_samples + 4` so the inline scalar
+        // short-tail fast path in `histogram.rs` is bypassed and AVX-512 executes sparse packing).
+        for active_cuts in 1..=4usize {
+            let k_fin = 24usize;
+            let mut hist = vec![HistBin::zero(); k_fin];
+            let mut counts = vec![0u32; k_fin];
+            // Place `active_cuts` active bins spaced apart in `0..k_fin - 1` plus a tail bin at `k_fin - 1`.
+            for j in 0..active_cuts {
+                let idx = j * 3;
+                hist[idx] = HistBin {
+                    sum_grad: 2.0 + (j as f64) * 1.5,
+                    sum_hess: 1.5,
+                };
+                counts[idx] = 3;
+            }
+            hist[k_fin - 1] = HistBin {
+                sum_grad: -12.0,
+                sum_hess: 4.0,
+            };
+            counts[k_fin - 1] = 10;
+
+            let mut psum = HistBin::zero();
+            let mut pcnt = 0u32;
+            for b in 0..k_fin {
+                psum.add_assign(hist[b]);
+                pcnt += counts[b];
+            }
+            let pg = (psum.sum_grad * psum.sum_grad) / (psum.sum_hess + 1.0);
+            let ctx = format!("sparse packed={active_cuts} normal");
+            let w = assert_split_all_backends_zero_ulp(
+                &hist, &counts, k_fin, psum, pcnt, pg, 0.0, 2, 0.0, 1.0, &ctx,
+            );
+            let oracle = independent_bruteforce_suffix_split_oracle(
+                &hist, &counts, k_fin, pcnt, pg, 0.0, 2, 0.0, 1.0,
+            );
+            assert_winner_bit_exact(w, oracle, &format!("{ctx} vs oracle"));
+
+            // Cancellation trigger inside sparse-packed `1..=4` path (`+2^40 / -2^40`).
+            const BIG: f64 = (1u64 << 40) as f64;
+            let mut chist = hist.clone();
+            chist[0] = HistBin {
+                sum_grad: BIG,
+                sum_hess: BIG,
+            };
+            if active_cuts >= 2 {
+                chist[3] = HistBin {
+                    sum_grad: -BIG + 2.0,
+                    sum_hess: 1.0,
+                };
+            }
+            let mut cpsum = HistBin::zero();
+            for &h in &chist {
+                cpsum.add_assign(h);
+            }
+            let cpg = (cpsum.sum_grad * cpsum.sum_grad) / (cpsum.sum_hess + 1.0);
+            let cctx = format!("sparse packed={active_cuts} cancellation");
+            let cw = assert_split_all_backends_zero_ulp(
+                &chist, &counts, k_fin, cpsum, pcnt, cpg, 0.0, 2, 0.0, 1.0, &cctx,
+            );
+            let coracle = independent_bruteforce_suffix_split_oracle(
+                &chist, &counts, k_fin, pcnt, cpg, 0.0, 2, 0.0, 1.0,
+            );
+            assert_winner_bit_exact(cw, coracle, &format!("{cctx} vs oracle"));
+
+            // Subnormal `dl < 1.0` leaf-weight overflow mixed with finite lane inside `packed in 1..=4`.
+            let mut shist = vec![HistBin::zero(); k_fin];
+            for j in 0..active_cuts {
+                let idx = j * 3;
+                shist[idx] = if j == 0 {
+                    HistBin {
+                        sum_grad: 1e-10,
+                        sum_hess: 1e-320,
+                    }
+                } else {
+                    HistBin {
+                        sum_grad: 1.0,
+                        sum_hess: 0.25,
+                    }
+                };
+            }
+            shist[k_fin - 1] = HistBin {
+                sum_grad: -4.0,
+                sum_hess: 0.5,
+            };
+            let mut spsum = HistBin::zero();
+            for &h in &shist {
+                spsum.add_assign(h);
+            }
+            let sctx = format!("sparse packed={active_cuts} subnormal dl<1");
+            let sw = assert_split_all_backends_zero_ulp(
+                &shist, &counts, k_fin, spsum, pcnt, 0.0, 0.0, 2, 0.0, 0.0, &sctx,
+            );
+            let soracle = independent_bruteforce_suffix_split_oracle(
+                &shist, &counts, k_fin, pcnt, 0.0, 0.0, 2, 0.0, 0.0,
+            );
+            assert_winner_bit_exact(sw, soracle, &format!("{sctx} vs oracle"));
         }
     }
 }

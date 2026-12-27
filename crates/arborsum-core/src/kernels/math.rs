@@ -393,24 +393,23 @@ fn sigmoid_pair_scalar_one(x: f64) -> (f64, f64) {
 #[cfg(target_arch = "x86_64")]
 mod simd_x86_math {
     use core::arch::x86_64::{
-        __m256d, __m512d, __mmask8, _CMP_EQ_OQ, _CMP_GT_OQ, _CMP_LT_OQ, _CMP_UNORD_Q,
-        _mm256_add_epi64, _mm256_add_pd, _mm256_and_pd, _mm256_and_si256, _mm256_andnot_pd,
-        _mm256_blendv_pd, _mm256_castpd_si256, _mm256_castsi256_pd, _mm256_cmp_pd,
-        _mm256_cmpeq_epi64, _mm256_cmpgt_epi64, _mm256_div_pd, _mm256_fmadd_pd, _mm256_loadu_pd,
+        __m128d, __m256d, __m512d, __mmask8, _CMP_EQ_OQ, _CMP_GT_OQ, _CMP_LT_OQ, _CMP_UNORD_Q,
+        _mm_cvtsd_f64, _mm_storeu_pd, _mm256_add_epi64, _mm256_add_pd, _mm256_and_pd,
+        _mm256_and_si256, _mm256_andnot_pd, _mm256_blendv_pd, _mm256_castpd_si256,
+        _mm256_castpd256_pd128, _mm256_castsi256_pd, _mm256_cmp_pd, _mm256_cmpeq_epi64,
+        _mm256_cmpgt_epi64, _mm256_div_pd, _mm256_extractf128_pd, _mm256_fmadd_pd, _mm256_loadu_pd,
         _mm256_max_pd, _mm256_min_pd, _mm256_movemask_pd, _mm256_mul_pd, _mm256_or_pd,
         _mm256_set1_epi64x, _mm256_set1_pd, _mm256_slli_epi64, _mm256_srli_epi64, _mm256_storeu_pd,
         _mm256_sub_epi64, _mm256_sub_pd, _mm256_xor_pd, _mm256_xor_si256, _mm512_add_epi64,
         _mm512_add_pd, _mm512_and_si512, _mm512_andnot_pd, _mm512_castpd_si512,
-        _mm512_castsi512_pd, _mm512_cmplt_epu64_mask, _mm512_cmpneq_epi64_mask, _mm512_div_pd,
-        _mm512_fmadd_pd, _mm512_loadu_pd, _mm512_mask_blend_pd, _mm512_mask_storeu_pd,
-        _mm512_maskz_loadu_pd, _mm512_mul_pd, _mm512_or_pd, _mm512_set1_epi64, _mm512_set1_pd,
-        _mm512_slli_epi64, _mm512_srli_epi64, _mm512_storeu_pd, _mm512_sub_epi64, _mm512_sub_pd,
-        _mm512_xor_pd,
+        _mm512_castpd512_pd256, _mm512_castsi512_pd, _mm512_cmplt_epu64_mask,
+        _mm512_cmpneq_epi64_mask, _mm512_div_pd, _mm512_extractf64x4_pd, _mm512_fmadd_pd,
+        _mm512_loadu_pd, _mm512_mask_blend_pd, _mm512_maskz_loadu_pd, _mm512_mul_pd, _mm512_or_pd,
+        _mm512_set1_epi64, _mm512_set1_pd, _mm512_slli_epi64, _mm512_srli_epi64, _mm512_storeu_pd,
+        _mm512_sub_epi64, _mm512_sub_pd, _mm512_xor_pd,
     };
     #[cfg(miri)]
-    use core::arch::x86_64::{
-        _mm512_castpd256_pd512, _mm512_castpd512_pd256, _mm512_extractf64x4_pd, _mm512_insertf64x4,
-    };
+    use core::arch::x86_64::{_mm512_castpd256_pd512, _mm512_insertf64x4};
     #[cfg(not(miri))]
     use core::arch::x86_64::{_mm512_cmp_pd_mask, _mm512_max_pd, _mm512_min_pd};
 
@@ -483,14 +482,47 @@ mod simd_x86_math {
     #[inline]
     #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
     #[allow(unsafe_code)]
-    fn mask_store_f64_tail(dst_tail: &mut [f64], k_tail: __mmask8, v: __m512d) {
+    fn store_f64x4_512(chunk: &mut [f64; 4], v: __m256d) {
+        let ptr = core::ptr::from_mut(chunk).cast::<f64>();
+        // SAFETY: `chunk` is a live exclusive mutable reference to `[f64; 4]` (4 contiguous
+        // writable `f64` values = 32 bytes with full 32B provenance); `_mm256_storeu_pd` requires 1-byte alignment.
+        unsafe { _mm256_storeu_pd(ptr, v) };
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    #[allow(unsafe_code)]
+    fn store_f64x2_512(chunk: &mut [f64; 2], v: __m128d) {
+        let ptr = core::ptr::from_mut(chunk).cast::<f64>();
+        // SAFETY: `chunk` is a live exclusive mutable reference to `[f64; 2]` (2 contiguous
+        // writable `f64` values = 16 bytes with full 16B provenance); `_mm_storeu_pd` requires 1-byte alignment.
+        unsafe { _mm_storeu_pd(ptr, v) };
+    }
+
+    /// Stores `1..=7` low lanes of `v` into `dst_tail` using 100% unmasked width-decomposed
+    /// `256b (4) + 128b (2) + 64b (1)` stores, avoiding byte-strobed `_mm512_mask_storeu_pd`
+    /// store-to-load forwarding stalls on immediate scalar readbacks.
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    fn store_f64_tail_avx512(dst_tail: &mut [f64], v: __m512d) {
         debug_assert!(!dst_tail.is_empty() && dst_tail.len() < 8);
-        debug_assert_eq!(k_tail, ((1u16 << dst_tail.len()) - 1) as __mmask8);
-        let ptr = dst_tail.as_mut_ptr();
-        // SAFETY: `k_tail` enables strictly lanes `0..rem` where `rem == dst_tail.len()` (`1 <= rem < 8`),
-        // so only bytes `0..(rem * 8)` within `dst_tail`'s live allocation and provenance are written;
-        // `_mm512_mask_storeu_pd` requires 1-byte alignment.
-        unsafe { _mm512_mask_storeu_pd(ptr, k_tail, v) };
+        let (c4, rem4) = dst_tail.as_chunks_mut::<4>();
+        let (rest, half): (&mut [f64], __m256d) = if let Some(lo4) = c4.first_mut() {
+            store_f64x4_512(lo4, _mm512_castpd512_pd256(v));
+            (rem4, _mm512_extractf64x4_pd::<1>(v))
+        } else {
+            (rem4, _mm512_castpd512_pd256(v))
+        };
+        let (c2, rem2) = rest.as_chunks_mut::<2>();
+        let q = if let Some(lo2) = c2.first_mut() {
+            store_f64x2_512(lo2, _mm256_castpd256_pd128(half));
+            _mm256_extractf128_pd::<1>(half)
+        } else {
+            _mm256_castpd256_pd128(half)
+        };
+        if let Some(last) = rem2.first_mut() {
+            *last = _mm_cvtsd_f64(q);
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -1103,7 +1135,7 @@ mod simd_x86_math {
         if rem > 0 {
             let k_tail = ((1u16 << rem) - 1) as __mmask8;
             let vx = maskz_load_f64_tail(src_tail, k_tail);
-            mask_store_f64_tail(dst_tail, k_tail, exp_pd_avx512(vx));
+            store_f64_tail_avx512(dst_tail, exp_pd_avx512(vx));
         }
     }
 
@@ -1133,7 +1165,7 @@ mod simd_x86_math {
             let vu = _mm512_castpd_si512(vx);
             let ok_mask = _mm512_cmplt_epu64_mask(_mm512_sub_epi64(vu, v_min), v_span);
             if (ok_mask & k_tail) == k_tail {
-                mask_store_f64_tail(dst_tail, k_tail, ln_pd_avx512_normal(vx));
+                store_f64_tail_avx512(dst_tail, ln_pd_avx512_normal(vx));
             } else {
                 for i in 0..rem {
                     dst_tail[i] = ln_f64(src_tail[i]);
@@ -1171,7 +1203,7 @@ mod simd_x86_math {
             let lt_inf = cmp_pd_mask_512::<_CMP_LT_OQ>(vx, v_pos_inf);
             let not_neg0 = _mm512_cmpneq_epi64_mask(_mm512_castpd_si512(vx), v_sign64);
             if (gt_m1 & lt_inf & not_neg0 & k_tail) == k_tail {
-                mask_store_f64_tail(dst_tail, k_tail, ln_1p_pd_avx512_in_domain(vx));
+                store_f64_tail_avx512(dst_tail, ln_1p_pd_avx512_in_domain(vx));
             } else {
                 for i in 0..rem {
                     dst_tail[i] = ln_1p_f64(src_tail[i]);
@@ -1207,7 +1239,7 @@ mod simd_x86_math {
             let vc1 = max_pd_512(v_lo, vx);
             let v_clamped = min_pd_512(v_hi, vc1);
             let v_scaled = _mm512_mul_pd(v_scale, v_clamped);
-            mask_store_f64_tail(dst_tail, k_tail, exp_pd_avx512(v_scaled));
+            store_f64_tail_avx512(dst_tail, exp_pd_avx512(v_scaled));
         }
     }
 
@@ -1265,8 +1297,8 @@ mod simd_x86_math {
                 vp = _mm512_mask_blend_pd(nan_mask, vp, v_qnan);
                 vq = _mm512_mask_blend_pd(nan_mask, vq, v_qnan);
             }
-            mask_store_f64_tail(p_tail, k_tail, vp);
-            mask_store_f64_tail(q_tail, k_tail, vq);
+            store_f64_tail_avx512(p_tail, vp);
+            store_f64_tail_avx512(q_tail, vq);
         }
     }
 
@@ -1285,7 +1317,7 @@ mod simd_x86_math {
             let k_tail = ((1u16 << rem) - 1) as __mmask8;
             let vx = maskz_load_f64_tail(src_tail, k_tail);
             let v_diff = _mm512_sub_pd(vx, v_shift);
-            mask_store_f64_tail(dst_tail, k_tail, exp_pd_avx512(v_diff));
+            store_f64_tail_avx512(dst_tail, exp_pd_avx512(v_diff));
         }
     }
 
@@ -1429,6 +1461,7 @@ mod simd_x86_math {
 #[inline]
 pub(crate) fn exp_f64_into_resolved(src: &[f64], dst: &mut [f64], resolved: MathBackend) {
     debug_assert_eq!(src.len(), dst.len());
+    let n = src.len();
     match resolved {
         MathBackend::Scalar => {
             for (&x, d) in src.iter().zip(dst.iter_mut()) {
@@ -1436,9 +1469,27 @@ pub(crate) fn exp_f64_into_resolved(src: &[f64], dst: &mut [f64], resolved: Math
             }
         }
         #[cfg(target_arch = "x86_64")]
-        MathBackend::Avx2Fma => simd_x86_math::call_exp_avx2_fma(src, dst),
+        MathBackend::Avx2Fma => {
+            if n < 4 {
+                for (&x, d) in src.iter().zip(dst.iter_mut()) {
+                    *d = exp_f64(x);
+                }
+            } else {
+                simd_x86_math::call_exp_avx2_fma(src, dst);
+            }
+        }
         #[cfg(target_arch = "x86_64")]
-        MathBackend::Avx512 => simd_x86_math::call_exp_avx512(src, dst),
+        MathBackend::Avx512 => {
+            if n < 4 {
+                for (&x, d) in src.iter().zip(dst.iter_mut()) {
+                    *d = exp_f64(x);
+                }
+            } else if n < 8 && is_avx2_fma_available() {
+                simd_x86_math::call_exp_avx2_fma(src, dst);
+            } else {
+                simd_x86_math::call_exp_avx512(src, dst);
+            }
+        }
         #[cfg(not(target_arch = "x86_64"))]
         MathBackend::Avx2Fma | MathBackend::Avx512 => {
             for (&x, d) in src.iter().zip(dst.iter_mut()) {
@@ -1452,6 +1503,7 @@ pub(crate) fn exp_f64_into_resolved(src: &[f64], dst: &mut [f64], resolved: Math
 #[inline]
 pub(crate) fn ln_f64_into_resolved(src: &[f64], dst: &mut [f64], resolved: MathBackend) {
     debug_assert_eq!(src.len(), dst.len());
+    let n = src.len();
     match resolved {
         MathBackend::Scalar => {
             for (&x, d) in src.iter().zip(dst.iter_mut()) {
@@ -1459,9 +1511,27 @@ pub(crate) fn ln_f64_into_resolved(src: &[f64], dst: &mut [f64], resolved: MathB
             }
         }
         #[cfg(target_arch = "x86_64")]
-        MathBackend::Avx2Fma => simd_x86_math::call_ln_avx2_fma(src, dst),
+        MathBackend::Avx2Fma => {
+            if n < 4 {
+                for (&x, d) in src.iter().zip(dst.iter_mut()) {
+                    *d = ln_f64(x);
+                }
+            } else {
+                simd_x86_math::call_ln_avx2_fma(src, dst);
+            }
+        }
         #[cfg(target_arch = "x86_64")]
-        MathBackend::Avx512 => simd_x86_math::call_ln_avx512(src, dst),
+        MathBackend::Avx512 => {
+            if n < 4 {
+                for (&x, d) in src.iter().zip(dst.iter_mut()) {
+                    *d = ln_f64(x);
+                }
+            } else if n < 8 && is_avx2_fma_available() {
+                simd_x86_math::call_ln_avx2_fma(src, dst);
+            } else {
+                simd_x86_math::call_ln_avx512(src, dst);
+            }
+        }
         #[cfg(not(target_arch = "x86_64"))]
         MathBackend::Avx2Fma | MathBackend::Avx512 => {
             for (&x, d) in src.iter().zip(dst.iter_mut()) {
@@ -1475,6 +1545,7 @@ pub(crate) fn ln_f64_into_resolved(src: &[f64], dst: &mut [f64], resolved: MathB
 #[inline]
 pub(crate) fn ln_1p_f64_into_resolved(src: &[f64], dst: &mut [f64], resolved: MathBackend) {
     debug_assert_eq!(src.len(), dst.len());
+    let n = src.len();
     match resolved {
         MathBackend::Scalar => {
             for (&x, d) in src.iter().zip(dst.iter_mut()) {
@@ -1482,9 +1553,27 @@ pub(crate) fn ln_1p_f64_into_resolved(src: &[f64], dst: &mut [f64], resolved: Ma
             }
         }
         #[cfg(target_arch = "x86_64")]
-        MathBackend::Avx2Fma => simd_x86_math::call_ln_1p_avx2_fma(src, dst),
+        MathBackend::Avx2Fma => {
+            if n < 4 {
+                for (&x, d) in src.iter().zip(dst.iter_mut()) {
+                    *d = ln_1p_f64(x);
+                }
+            } else {
+                simd_x86_math::call_ln_1p_avx2_fma(src, dst);
+            }
+        }
         #[cfg(target_arch = "x86_64")]
-        MathBackend::Avx512 => simd_x86_math::call_ln_1p_avx512(src, dst),
+        MathBackend::Avx512 => {
+            if n < 4 {
+                for (&x, d) in src.iter().zip(dst.iter_mut()) {
+                    *d = ln_1p_f64(x);
+                }
+            } else if n < 8 && is_avx2_fma_available() {
+                simd_x86_math::call_ln_1p_avx2_fma(src, dst);
+            } else {
+                simd_x86_math::call_ln_1p_avx512(src, dst);
+            }
+        }
         #[cfg(not(target_arch = "x86_64"))]
         MathBackend::Avx2Fma | MathBackend::Avx512 => {
             for (&x, d) in src.iter().zip(dst.iter_mut()) {
@@ -1506,6 +1595,7 @@ pub(crate) fn exp_clamped_scaled_f64_into_resolved(
 ) {
     debug_assert_eq!(src.len(), dst.len());
     debug_assert!(!lo.is_nan() && !hi.is_nan() && lo <= hi);
+    let n = src.len();
     match resolved {
         MathBackend::Scalar => {
             for (&x, d) in src.iter().zip(dst.iter_mut()) {
@@ -1514,11 +1604,25 @@ pub(crate) fn exp_clamped_scaled_f64_into_resolved(
         }
         #[cfg(target_arch = "x86_64")]
         MathBackend::Avx2Fma => {
-            simd_x86_math::call_exp_clamped_scaled_avx2_fma(src, lo, hi, scale, dst);
+            if n < 4 {
+                for (&x, d) in src.iter().zip(dst.iter_mut()) {
+                    *d = exp_clamped_scaled_scalar_one(x, lo, hi, scale);
+                }
+            } else {
+                simd_x86_math::call_exp_clamped_scaled_avx2_fma(src, lo, hi, scale, dst);
+            }
         }
         #[cfg(target_arch = "x86_64")]
         MathBackend::Avx512 => {
-            simd_x86_math::call_exp_clamped_scaled_avx512(src, lo, hi, scale, dst);
+            if n < 4 {
+                for (&x, d) in src.iter().zip(dst.iter_mut()) {
+                    *d = exp_clamped_scaled_scalar_one(x, lo, hi, scale);
+                }
+            } else if n < 8 && is_avx2_fma_available() {
+                simd_x86_math::call_exp_clamped_scaled_avx2_fma(src, lo, hi, scale, dst);
+            } else {
+                simd_x86_math::call_exp_clamped_scaled_avx512(src, lo, hi, scale, dst);
+            }
         }
         #[cfg(not(target_arch = "x86_64"))]
         MathBackend::Avx2Fma | MathBackend::Avx512 => {
@@ -1539,6 +1643,7 @@ pub(crate) fn sigmoid_pair_f64_into_resolved(
 ) {
     debug_assert_eq!(raw_scores.len(), out_p.len());
     debug_assert_eq!(raw_scores.len(), out_q.len());
+    let n = raw_scores.len();
     match resolved {
         MathBackend::Scalar => {
             for ((&x, p), q) in raw_scores
@@ -1552,9 +1657,39 @@ pub(crate) fn sigmoid_pair_f64_into_resolved(
             }
         }
         #[cfg(target_arch = "x86_64")]
-        MathBackend::Avx2Fma => simd_x86_math::call_sigmoid_pair_avx2_fma(raw_scores, out_p, out_q),
+        MathBackend::Avx2Fma => {
+            if n < 4 {
+                for ((&x, p), q) in raw_scores
+                    .iter()
+                    .zip(out_p.iter_mut())
+                    .zip(out_q.iter_mut())
+                {
+                    let (pv, qv) = sigmoid_pair_scalar_one(x);
+                    *p = pv;
+                    *q = qv;
+                }
+            } else {
+                simd_x86_math::call_sigmoid_pair_avx2_fma(raw_scores, out_p, out_q);
+            }
+        }
         #[cfg(target_arch = "x86_64")]
-        MathBackend::Avx512 => simd_x86_math::call_sigmoid_pair_avx512(raw_scores, out_p, out_q),
+        MathBackend::Avx512 => {
+            if n < 4 {
+                for ((&x, p), q) in raw_scores
+                    .iter()
+                    .zip(out_p.iter_mut())
+                    .zip(out_q.iter_mut())
+                {
+                    let (pv, qv) = sigmoid_pair_scalar_one(x);
+                    *p = pv;
+                    *q = qv;
+                }
+            } else if n < 8 && is_avx2_fma_available() {
+                simd_x86_math::call_sigmoid_pair_avx2_fma(raw_scores, out_p, out_q);
+            } else {
+                simd_x86_math::call_sigmoid_pair_avx512(raw_scores, out_p, out_q);
+            }
+        }
         #[cfg(not(target_arch = "x86_64"))]
         MathBackend::Avx2Fma | MathBackend::Avx512 => {
             for ((&x, p), q) in raw_scores
@@ -1579,6 +1714,7 @@ pub(crate) fn exp_shifted_f64_into_resolved(
     resolved: MathBackend,
 ) {
     debug_assert_eq!(src.len(), dst.len());
+    let n = src.len();
     match resolved {
         MathBackend::Scalar => {
             for (&x, d) in src.iter().zip(dst.iter_mut()) {
@@ -1586,9 +1722,27 @@ pub(crate) fn exp_shifted_f64_into_resolved(
             }
         }
         #[cfg(target_arch = "x86_64")]
-        MathBackend::Avx2Fma => simd_x86_math::call_exp_shifted_avx2_fma(src, shift, dst),
+        MathBackend::Avx2Fma => {
+            if n < 4 {
+                for (&x, d) in src.iter().zip(dst.iter_mut()) {
+                    *d = exp_f64(x - shift);
+                }
+            } else {
+                simd_x86_math::call_exp_shifted_avx2_fma(src, shift, dst);
+            }
+        }
         #[cfg(target_arch = "x86_64")]
-        MathBackend::Avx512 => simd_x86_math::call_exp_shifted_avx512(src, shift, dst),
+        MathBackend::Avx512 => {
+            if n < 4 {
+                for (&x, d) in src.iter().zip(dst.iter_mut()) {
+                    *d = exp_f64(x - shift);
+                }
+            } else if n < 8 && is_avx2_fma_available() {
+                simd_x86_math::call_exp_shifted_avx2_fma(src, shift, dst);
+            } else {
+                simd_x86_math::call_exp_shifted_avx512(src, shift, dst);
+            }
+        }
         #[cfg(not(target_arch = "x86_64"))]
         MathBackend::Avx2Fma | MathBackend::Avx512 => {
             for (&x, d) in src.iter().zip(dst.iter_mut()) {

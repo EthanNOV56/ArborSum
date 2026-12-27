@@ -554,8 +554,8 @@ fn right_sum_guarded(
 /// `reg_alpha == 0.0 && reg_lambda >= 0.0 && max_delta_step.is_none() && path_smooth == 0.0
 ///  && monotone_sign == 0 && bounds.is_unconstrained() && miss_cnt == 0`.
 ///
-/// Delegates the full-feature scan to [`scan_unconstrained_numerical_split`] (single-entry AVX2
-/// `_mm256_div_pd` kernel on `x86_64`, `0`-ULP identical to the scalar oracle) and computes
+/// Delegates the full-feature scan to [`scan_unconstrained_numerical_split`] (single-entry SIMD
+/// kernel on `x86_64`, `0`-ULP identical to the scalar oracle) and computes
 /// `left_weight` and `right_weight` ONLY ONCE for the final winning bin.
 #[allow(clippy::too_many_arguments)]
 fn evaluate_numerical_feature_split_fast_unconstrained(
@@ -570,6 +570,7 @@ fn evaluate_numerical_feature_split_fast_unconstrained(
     gain_threshold: f64,
     growth: &TreeGrowthConfig,
     reg: &RegularizationConfig,
+    backend: KernelBackend,
 ) -> Option<CandidateSplit> {
     let winner = scan_unconstrained_numerical_split(
         hist,
@@ -582,7 +583,7 @@ fn evaluate_numerical_feature_split_fast_unconstrained(
         growth.min_child_samples,
         growth.min_child_weight,
         reg.reg_lambda,
-        KernelBackend::Auto,
+        backend,
     )
     .ok()??;
 
@@ -859,6 +860,40 @@ pub fn evaluate_numerical_feature_split_with_bounds(
     monotone_sign: i8,
     bounds: MonotoneBounds,
 ) -> Option<CandidateSplit> {
+    evaluate_numerical_feature_split_with_bounds_backend(
+        feature,
+        meta,
+        hist,
+        counts,
+        parent_sum,
+        parent_count,
+        parent_weight,
+        growth,
+        reg,
+        monotone_sign,
+        bounds,
+        KernelBackend::Auto,
+    )
+}
+
+/// Internal variant of [`evaluate_numerical_feature_split_with_bounds`] accepting a pre-resolved
+/// [`KernelBackend`] from [`crate::builder::GbdtWorkspace`] to avoid redundant per-feature
+/// backend resolution on hot unconstrained scans.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_numerical_feature_split_with_bounds_backend(
+    feature: usize,
+    meta: &FeatureColumnMeta,
+    hist: &[HistBin],
+    counts: &[u32],
+    parent_sum: HistBin,
+    parent_count: u32,
+    parent_weight: f64,
+    growth: &TreeGrowthConfig,
+    reg: &RegularizationConfig,
+    monotone_sign: i8,
+    bounds: MonotoneBounds,
+    backend: KernelBackend,
+) -> Option<CandidateSplit> {
     if !matches!(monotone_sign, -1..=1) || !bounds.is_valid() {
         return None;
     }
@@ -921,6 +956,7 @@ pub fn evaluate_numerical_feature_split_with_bounds(
             gain_threshold,
             growth,
             reg,
+            backend,
         );
     }
 
@@ -6361,6 +6397,7 @@ mod tests {
                 gain_threshold,
                 growth,
                 reg,
+                KernelBackend::Auto,
             );
             let general = evaluate_numerical_feature_split_general(
                 7,
@@ -6589,6 +6626,7 @@ mod tests {
                 64.0 * f64::EPSILON * parent_gain.abs(),
                 &growth_drift,
                 &reg_drift,
+                KernelBackend::Auto,
             )
             .expect("fast_unconstrained must accept t = 0 on 2048-row 2^40 drift case");
             assert_eq!(fast_drift.threshold_bin, 0);

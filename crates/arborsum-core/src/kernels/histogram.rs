@@ -7315,28 +7315,23 @@ pub(crate) fn right_sum_exact_suffix(
     exact
 }
 
-/// Authoritative 100% safe scalar oracle for [`scan_unconstrained_numerical_split`].
+/// Authoritative 100% safe scalar oracle for [`scan_unconstrained_numerical_split`] starting at
+/// `start_t` (where `counts[..start_t]` are all zero).
+#[inline]
 #[allow(clippy::too_many_arguments)]
-fn scan_unconstrained_numerical_split_scalar(
+fn scan_unconstrained_numerical_split_scalar_from(
     hist: &[HistBin],
     counts: &[u32],
+    start_t: usize,
     k_fin: usize,
     parent_sum: HistBin,
-    parent_count: u32,
     parent_gain: f64,
     gain_threshold: f64,
-    min_child_samples: u32,
+    eff_min_samples: u32,
+    max_left_cnt: u32,
     min_child_weight: f64,
     reg_lambda: f64,
 ) -> Option<UnconstrainedSplitWinner> {
-    let eff_min_samples = min_child_samples.max(1);
-    if parent_count
-        .checked_sub(eff_min_samples)
-        .is_none_or(|rem| rem < eff_min_samples)
-    {
-        return None;
-    }
-    let max_left_cnt = parent_count - eff_min_samples;
     let scan_len = k_fin - 1;
 
     let mut best_gain = gain_threshold;
@@ -7349,7 +7344,7 @@ fn scan_unconstrained_numerical_split_scalar(
     let mut fin_l_sum = HistBin::zero();
     let mut fin_l_cnt = 0u32;
 
-    for t in 0..scan_len {
+    for t in start_t..scan_len {
         let c = counts[t];
         if c == 0 {
             continue;
@@ -7427,14 +7422,16 @@ fn scan_unconstrained_numerical_split_scalar(
 ///
 /// # Determinism
 /// Guarantees `0`-ULP IEEE-754 bit identity across [`KernelBackend::Scalar`],
-/// [`KernelBackend::Avx2`], and [`KernelBackend::Auto`], using exact left-to-right
-/// `(gain DESC, threshold_bin ASC)` tie-breaking and exact suffix-sum recomputation whenever
-/// right-child subtraction triggers the squared-magnitude cancellation guard.
+/// [`KernelBackend::Avx2`], [`KernelBackend::Avx512`], and [`KernelBackend::Auto`], using exact
+/// left-to-right `(gain DESC, threshold_bin ASC)` tie-breaking and exact suffix-sum recomputation
+/// whenever right-child subtraction triggers the squared-magnitude cancellation guard.
 ///
 /// # Performance
-/// Performs zero heap allocations. On `x86_64` with AVX2, processes 4 non-empty candidate
-/// thresholds per vector division (`_mm256_div_pd`) with a single kernel entry per feature
-/// histogram.
+/// Performs zero heap allocations. Fast-forwards empty prefix bins inline and evaluates short
+/// remaining ranges (`scan_len - t <= 8`) or low-count leaves
+/// (`parent_count < 2 * eff_min_samples + 4`) directly in the inline scalar loop with zero
+/// atomic checks and zero SIMD register transitions. On `x86_64`, longer histograms dispatch to
+/// single-entry AVX-512 (`_mm512_div_pd`) or AVX2 (`_mm256_div_pd`) kernels.
 #[allow(clippy::too_many_arguments)]
 pub fn scan_unconstrained_numerical_split(
     hist: &[HistBin],
@@ -7450,7 +7447,6 @@ pub fn scan_unconstrained_numerical_split(
     backend: KernelBackend,
 ) -> Result<Option<UnconstrainedSplitWinner>> {
     const CTX: &str = "scan_unconstrained_numerical_split";
-    let resolved = backend.resolve()?;
     if hist.len() < k_fin {
         return Err(ArborError::ShapeMismatch {
             context: CTX,
@@ -7469,19 +7465,63 @@ pub fn scan_unconstrained_numerical_split(
         return Ok(None);
     }
 
-    let winner = match resolved {
-        KernelBackend::Scalar | KernelBackend::Auto => scan_unconstrained_numerical_split_scalar(
+    let eff_min_samples = min_child_samples.max(1);
+    let Some(max_left_cnt) = parent_count
+        .checked_sub(eff_min_samples)
+        .filter(|&rem| rem >= eff_min_samples)
+    else {
+        return Ok(None);
+    };
+
+    let scan_len = k_fin - 1;
+    let counts_scan = &counts[..scan_len];
+    let mut t = 0usize;
+    while t < scan_len && counts_scan[t] == 0 {
+        t += 1;
+    }
+    if t >= scan_len {
+        return Ok(None);
+    }
+
+    // Inline scalar fast path: zero atomic feature checks and zero SIMD/ZMM transitions when
+    // `Scalar` is requested, at most 8 candidate bins remain, or `parent_count < 2 * eff_min_samples + 4`
+    // (at most 4 feasible cuts exist in the entire histogram).
+    if matches!(backend, KernelBackend::Scalar)
+        || scan_len - t <= 8
+        || (max_left_cnt - eff_min_samples) < 4
+    {
+        return Ok(scan_unconstrained_numerical_split_scalar_from(
             hist,
             counts,
+            t,
             k_fin,
             parent_sum,
-            parent_count,
             parent_gain,
             gain_threshold,
-            min_child_samples,
+            eff_min_samples,
+            max_left_cnt,
             min_child_weight,
             reg_lambda,
-        ),
+        ));
+    }
+
+    let resolved = backend.resolve()?;
+    let winner = match resolved {
+        KernelBackend::Scalar | KernelBackend::Auto => {
+            scan_unconstrained_numerical_split_scalar_from(
+                hist,
+                counts,
+                t,
+                k_fin,
+                parent_sum,
+                parent_gain,
+                gain_threshold,
+                eff_min_samples,
+                max_left_cnt,
+                min_child_weight,
+                reg_lambda,
+            )
+        }
         KernelBackend::Avx2 => {
             #[cfg(target_arch = "x86_64")]
             {
@@ -7509,6 +7549,7 @@ pub fn scan_unconstrained_numerical_split(
                 crate::kernels::simd_avx512::scan_unconstrained_numerical_split_avx512(
                     hist,
                     counts,
+                    t,
                     k_fin,
                     parent_sum,
                     parent_count,
@@ -11711,5 +11752,82 @@ mod tests {
         .unwrap();
         assert_winner_bit_exact(ws, w5, "avx512 vs scalar split scan");
         assert_winner_bit_exact(w2, w5, "avx512 vs avx2 split scan");
+    }
+
+    #[test]
+    fn scan_unconstrained_numerical_split_empty_prefix_and_low_count_fast_paths() {
+        // 1. Empty prefix fast-forward leaving `scan_len - t <= 8` across `k_fin = 32`.
+        let k_fin = 32usize;
+        for first_active in [0usize, 20, 23, 24, 28, 30] {
+            let mut hist = vec![HistBin::zero(); k_fin];
+            let mut counts = vec![0u32; k_fin];
+            let mut psum = HistBin::zero();
+            let mut pcnt = 0u32;
+            for b in first_active..k_fin {
+                let g = if b < (first_active + k_fin) / 2 {
+                    3.0
+                } else {
+                    -3.0
+                };
+                hist[b] = HistBin {
+                    sum_grad: g,
+                    sum_hess: 1.5,
+                };
+                counts[b] = 2;
+                psum.add_assign(hist[b]);
+                pcnt += 2;
+            }
+            let pg = (psum.sum_grad * psum.sum_grad) / (psum.sum_hess + 1.0);
+            let ctx = format!("empty prefix first_active={first_active}");
+            let w = check_split_scan_backends(
+                &hist, &counts, k_fin, psum, pcnt, pg, 0.0, 2, 0.0, 1.0, &ctx,
+            );
+            let r = naive_unpruned_split_reference(
+                &hist, &counts, k_fin, psum, pcnt, pg, 0.0, 2, 0.0, 1.0,
+            );
+            assert_winner_bit_exact(w, r, &ctx);
+        }
+
+        // 2. Low-count leaf (`parent_count < 2 * eff_min_samples + 4`) with wide `k_fin = 64`.
+        let k_wide = 64usize;
+        let mut hist = vec![HistBin::zero(); k_wide];
+        let mut counts = vec![0u32; k_wide];
+        hist[2] = HistBin {
+            sum_grad: 5.0,
+            sum_hess: 2.0,
+        };
+        counts[2] = 5;
+        hist[30] = HistBin {
+            sum_grad: 2.0,
+            sum_hess: 1.0,
+        };
+        counts[30] = 2;
+        hist[63] = HistBin {
+            sum_grad: -7.0,
+            sum_hess: 3.0,
+        };
+        counts[63] = 6;
+        let psum = HistBin {
+            sum_grad: 0.0,
+            sum_hess: 6.0,
+        };
+        // parent_count = 13, min_child_samples = 5 => 13 < 2*5 + 4 = 14 (inline scalar fast path)
+        let w = check_split_scan_backends(
+            &hist,
+            &counts,
+            k_wide,
+            psum,
+            13,
+            0.0,
+            0.0,
+            5,
+            0.0,
+            1.0,
+            "low-count leaf fast path",
+        );
+        let r =
+            naive_unpruned_split_reference(&hist, &counts, k_wide, psum, 13, 0.0, 0.0, 5, 0.0, 1.0);
+        assert_winner_bit_exact(w, r, "low-count leaf fast path vs naive");
+        assert!(w.is_some());
     }
 }

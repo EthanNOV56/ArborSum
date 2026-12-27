@@ -5669,6 +5669,11 @@ fn lambdarank_idcg_from_counts(
     idcg
 }
 
+/// L1d-friendly stack pair tile length for [`accumulate_lambdarank_pairs`]:
+/// `64` pairs = `2.5 KiB` (`2 x [u32; 64] + 4 x [f64; 64]`), avoiding the `10 KiB`/query
+/// L1d SMT zeroing thrash on typical short ranking queries.
+const LAMBDARANK_PAIR_TILE: usize = 64;
+
 /// Evaluates all cross-relevance pairs for a single rank-sorted query with `HAS_SPREAD`
 /// hoisted out of the `O(m * min(m, ndcg_cut))` inner loop (`0`-ULP identical to the scalar
 /// pairwise definition).
@@ -5682,26 +5687,26 @@ fn accumulate_lambdarank_pairs<const HAS_SPREAD: bool>(
     ord_rels: &[u8],
     unit_discounts: &[f64],
     inv_idcg: f64,
+    backend: MathBackend,
     g_acc: &mut [f64],
     h_acc: &mut [f64],
 ) -> f64 {
-    let backend = MathBackend::Auto.resolve().unwrap_or(MathBackend::Scalar);
-    let mut h_tile = [0u32; MATH_TILE_LEN];
-    let mut l_tile = [0u32; MATH_TILE_LEN];
-    let mut dndcg_tile = [0.0_f64; MATH_TILE_LEN];
-    let mut ds_tile = [0.0_f64; MATH_TILE_LEN];
-    let mut p_tile = [0.0_f64; MATH_TILE_LEN];
-    let mut q_tile = [0.0_f64; MATH_TILE_LEN];
+    let mut h_tile = [0u32; LAMBDARANK_PAIR_TILE];
+    let mut l_tile = [0u32; LAMBDARANK_PAIR_TILE];
+    let mut dndcg_tile = [0.0_f64; LAMBDARANK_PAIR_TILE];
+    let mut ds_tile = [0.0_f64; LAMBDARANK_PAIR_TILE];
+    let mut p_tile = [0.0_f64; LAMBDARANK_PAIR_TILE];
+    let mut q_tile = [0.0_f64; LAMBDARANK_PAIR_TILE];
     let mut cnt = 0usize;
     let mut sum_lambdas = 0.0_f64;
 
     let flush = |n_pairs: usize,
-                 h_buf: &[u32; MATH_TILE_LEN],
-                 l_buf: &[u32; MATH_TILE_LEN],
-                 dndcg_buf: &[f64; MATH_TILE_LEN],
-                 ds_buf: &[f64; MATH_TILE_LEN],
-                 p_buf: &mut [f64; MATH_TILE_LEN],
-                 q_buf: &mut [f64; MATH_TILE_LEN],
+                 h_buf: &[u32; LAMBDARANK_PAIR_TILE],
+                 l_buf: &[u32; LAMBDARANK_PAIR_TILE],
+                 dndcg_buf: &[f64; LAMBDARANK_PAIR_TILE],
+                 ds_buf: &[f64; LAMBDARANK_PAIR_TILE],
+                 p_buf: &mut [f64; LAMBDARANK_PAIR_TILE],
+                 q_buf: &mut [f64; LAMBDARANK_PAIR_TILE],
                  g_acc: &mut [f64],
                  h_acc: &mut [f64],
                  sum_lambdas: &mut f64| {
@@ -5760,7 +5765,7 @@ fn accumulate_lambdarank_pairs<const HAS_SPREAD: bool>(
             dndcg_tile[cnt] = delta_ndcg_eff;
             ds_tile[cnt] = LAMBDARANK_SIGMA * raw_ds;
             cnt += 1;
-            if cnt == MATH_TILE_LEN {
+            if cnt == LAMBDARANK_PAIR_TILE {
                 flush(
                     cnt,
                     &h_tile,
@@ -5805,6 +5810,7 @@ fn compute_lambdarank_single_query<G: GradSample>(
     weights: Option<FloatSlice<'_>>,
     ndcg_cut: usize,
     unit_discounts: &[f64],
+    backend: MathBackend,
     dst_gh: &mut [G],
     ts: &mut LambdaRankThreadScratch,
 ) -> core::result::Result<f64, usize> {
@@ -5907,6 +5913,7 @@ fn compute_lambdarank_single_query<G: GradSample>(
             ord_rels,
             unit_discounts,
             inv_idcg,
+            backend,
             g_acc,
             h_acc,
         )
@@ -5919,6 +5926,7 @@ fn compute_lambdarank_single_query<G: GradSample>(
             ord_rels,
             unit_discounts,
             inv_idcg,
+            backend,
             g_acc,
             h_acc,
         )
@@ -6462,6 +6470,7 @@ pub fn compute_lambdarank_gradients_with_scratch_slice<G: GradSample>(
 ) -> Result<()> {
     validate_ndcg_truncation(ndcg_truncation)?;
     let ndcg_cut = ndcg_truncation as usize;
+    let backend = MathBackend::Auto.resolve().unwrap_or(MathBackend::Scalar);
     parallel_ranking_gradients_with_scratch(
         "compute_lambdarank_gradients_with_scratch",
         scores,
@@ -6481,6 +6490,7 @@ pub fn compute_lambdarank_gradients_with_scratch_slice<G: GradSample>(
                 weights,
                 ndcg_cut,
                 unit_discounts,
+                backend,
                 dst,
                 ts,
             )
