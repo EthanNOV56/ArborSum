@@ -22,11 +22,11 @@ use arborsum_core::{
 use arborsum_forest::{
     CartClassifier, CartConfig, CartRegressor, ClassificationCriterion, ExtraTreesClassifier,
     ExtraTreesConfig, ExtraTreesRegressor, ForestFitOptions, IsolationForest,
-    IsolationForestConfig, MaxFeatures, RandomForestClassifier, RandomForestConfig,
-    RandomForestRegressor, SplitStrategy, SubsampleSpec, binary_entropy_ln_split_gain,
-    binary_entropy_split_gain, binary_weighted_entropy, binary_weighted_entropy_ln,
-    multiclass_entropy_ln_split_gain, multiclass_entropy_split_gain, multiclass_weighted_entropy,
-    multiclass_weighted_entropy_ln,
+    IsolationForestConfig, KernelWeightsWorkspace, MaxFeatures, RandomForestClassifier,
+    RandomForestConfig, RandomForestRegressor, SparseKernelWeights, SplitStrategy, SubsampleSpec,
+    binary_entropy_ln_split_gain, binary_entropy_split_gain, binary_weighted_entropy,
+    binary_weighted_entropy_ln, multiclass_entropy_ln_split_gain, multiclass_entropy_split_gain,
+    multiclass_weighted_entropy, multiclass_weighted_entropy_ln,
 };
 
 #[allow(unsafe_code)]
@@ -3290,5 +3290,289 @@ fn multiclass_predict_proba_zero_alloc_counting_allocator_gate() {
             reallocs, 0,
             "K={k}: expected 0 heap reallocations in multiclass predict_proba/predict_class, got {reallocs}"
         );
+    }
+}
+
+fn assert_sparse_kw_bit_eq(a: &SparseKernelWeights, b: &SparseKernelWeights, label: &str) {
+    assert_eq!(a.n_query_rows(), b.n_query_rows(), "{label}: n_query_rows");
+    assert_eq!(a.n_train_rows(), b.n_train_rows(), "{label}: n_train_rows");
+    assert_eq!(a.indptr(), b.indptr(), "{label}: indptr");
+    assert_eq!(a.indices(), b.indices(), "{label}: indices");
+    assert_eq!(a.values().len(), b.values().len(), "{label}: values len");
+    for (i, (&va, &vb)) in a.values().iter().zip(b.values().iter()).enumerate() {
+        assert_eq!(
+            va.to_bits(),
+            vb.to_bits(),
+            "{label}: value[{i}] bit mismatch ({va} vs {vb})"
+        );
+    }
+}
+
+#[test]
+fn wp6b4_kernel_weights_workspace_zero_ulp_parity_all_layouts_batches_and_rollback() {
+    let _guard = shared_test_guard();
+    let pool1 = ThreadPool::new(1).unwrap();
+    let pool4 = ThreadPool::new(4).unwrap();
+
+    // Build dataset with 18% NaN + categorical + numerical features (`K = 3` and Regression).
+    let n_train = 320usize;
+    let n_num = 5usize;
+    let n_cat = 2usize;
+    let n_cols = n_num + n_cat;
+    let (x_tr_f64, y_mc_f64, kinds) =
+        make_multiclass_missing_data_f64(n_train, n_num, n_cat, 3, 0.18, 0x6B41_0001);
+    let y_reg_f64: Vec<f64> = y_mc_f64
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| c * 2.5 + ((i % 7) as f64) * 0.1)
+        .collect();
+    let tr_view = RowMajorView::try_new(&x_tr_f64, n_train, n_cols).unwrap();
+    let opts = ForestFitOptions::new().with_feature_kinds(&kinds);
+
+    let rf_reg = RandomForestRegressor::new(
+        RandomForestConfig::default()
+            .with_n_trees(20)
+            .with_max_depth(6)
+            .with_min_samples_leaf(3)
+            .with_leaf_membership(true)
+            .with_threads(4)
+            .with_seed(0x6B41_0002),
+    )
+    .unwrap()
+    .fit_block_f64(RowBlockView::from(tr_view), &y_reg_f64, opts)
+    .unwrap();
+
+    let rf_mc = RandomForestClassifier::new(
+        RandomForestConfig::default()
+            .with_n_trees(20)
+            .with_max_depth(6)
+            .with_min_samples_leaf(3)
+            .with_leaf_membership(true)
+            .with_threads(4)
+            .with_seed(0x6B41_0003),
+        ClassificationCriterion::Entropy,
+    )
+    .unwrap()
+    .fit_block_f64(RowBlockView::from(tr_view), &y_mc_f64, opts)
+    .unwrap();
+
+    // Generate 1024 query rows with 18% NaN + valid integer categoricals.
+    let max_q = 1024usize;
+    let (x_q_f64, _, _) =
+        make_multiclass_missing_data_f64(max_q, n_num, n_cat, 3, 0.18, 0x6B41_0004);
+    let x_q_f32: Vec<f32> = x_q_f64.iter().map(|&v| v as f32).collect();
+
+    let mut ws_reg = rf_reg.allocate_kernel_weights_workspace(max_q, 4).unwrap();
+    let mut ws_mc = rf_mc.allocate_kernel_weights_workspace(max_q, 4).unwrap();
+    let mut out_reg_into = SparseKernelWeights::empty(n_train);
+    let mut out_reg_ws = SparseKernelWeights::empty(n_train);
+    let mut out_mc_into = SparseKernelWeights::empty(n_train);
+    let mut out_mc_ws = SparseKernelWeights::empty(n_train);
+
+    // 0. Verify `SparseKernelWeights::empty`, `with_capacity`, and `clear()` 0-row invariants.
+    let empty_kw = SparseKernelWeights::empty(n_train);
+    assert_eq!(empty_kw.n_query_rows(), 0);
+    assert_eq!(empty_kw.n_train_rows(), n_train);
+    assert_eq!(empty_kw.indptr(), &[0]);
+    assert_eq!(empty_kw.nnz(), 0);
+    let mut cap_kw = SparseKernelWeights::with_capacity(16, 128, n_train);
+    assert_eq!(cap_kw, empty_kw);
+    cap_kw.clear();
+    assert_eq!(cap_kw, empty_kw);
+
+    // 1. Batch sizes `1, 17, 256, 1024, 17, 1` (tests growing & shrinking zero-memset resize too!).
+    for &nq in &[1usize, 17, 256, 1024, 17, 1] {
+        let qv = RowMajorView::try_new(&x_q_f64[..nq * n_cols], nq, n_cols).unwrap();
+        let rb = RowBlockView::from(qv);
+
+        // Regression
+        let ref_seq = rf_reg.kernel_weights_block_seq(rb).unwrap();
+        let ref_pool = rf_reg.kernel_weights_block_with_pool(rb, &pool4).unwrap();
+        assert_sparse_kw_bit_eq(&ref_seq, &ref_pool, &format!("reg nq={nq} seq vs pool4"));
+
+        rf_reg
+            .kernel_weights_block_into(rb, &mut out_reg_into, &pool4)
+            .unwrap();
+        assert_sparse_kw_bit_eq(
+            &ref_seq,
+            &out_reg_into,
+            &format!("reg nq={nq} block_into 4T"),
+        );
+
+        rf_reg
+            .kernel_weights_block_seq_into(rb, &mut out_reg_into)
+            .unwrap();
+        assert_sparse_kw_bit_eq(
+            &ref_seq,
+            &out_reg_into,
+            &format!("reg nq={nq} block_seq_into"),
+        );
+
+        rf_reg
+            .kernel_weights_block_with_workspace_into(rb, &mut ws_reg, &mut out_reg_ws, &pool4)
+            .unwrap();
+        assert_sparse_kw_bit_eq(&ref_seq, &out_reg_ws, &format!("reg nq={nq} ws_into 4T"));
+
+        rf_reg
+            .kernel_weights_block_with_workspace_into(rb, &mut ws_reg, &mut out_reg_ws, &pool1)
+            .unwrap();
+        assert_sparse_kw_bit_eq(&ref_seq, &out_reg_ws, &format!("reg nq={nq} ws_into 1T"));
+
+        rf_reg
+            .kernel_weights_block_seq_with_workspace_into(rb, &mut ws_reg, &mut out_reg_ws)
+            .unwrap();
+        assert_sparse_kw_bit_eq(&ref_seq, &out_reg_ws, &format!("reg nq={nq} ws_seq_into"));
+
+        // Multiclass (`K = 3`, `trees_stride = 3`)
+        let mc_seq = rf_mc.kernel_weights_block_seq(rb).unwrap();
+        let mc_pool = rf_mc.kernel_weights_block_with_pool(rb, &pool4).unwrap();
+        assert_sparse_kw_bit_eq(&mc_seq, &mc_pool, &format!("mc nq={nq} seq vs pool4"));
+
+        rf_mc
+            .kernel_weights_block_into(rb, &mut out_mc_into, &pool4)
+            .unwrap();
+        assert_sparse_kw_bit_eq(&mc_seq, &out_mc_into, &format!("mc nq={nq} block_into 4T"));
+
+        rf_mc
+            .kernel_weights_block_with_workspace_into(rb, &mut ws_mc, &mut out_mc_ws, &pool4)
+            .unwrap();
+        assert_sparse_kw_bit_eq(&mc_seq, &out_mc_ws, &format!("mc nq={nq} ws_into 4T"));
+    }
+
+    // 2. All 7 `RowBlockView` layouts (RowMajor f32/f64, packed & strided ColMajor f32/f64, Csr f32/f64)
+    //    on `nq = 128`.
+    let nq_lay = 128usize;
+    let q64_slice = &x_q_f64[..nq_lay * n_cols];
+    let q32_slice = &x_q_f32[..nq_lay * n_cols];
+    let rm32 = RowMajorView::try_new(q32_slice, nq_lay, n_cols).unwrap();
+    let rm64 = RowMajorView::try_new(q64_slice, nq_lay, n_cols).unwrap();
+    let (pcm32_buf, ps32) = row_major_to_strided_col_major(q32_slice, nq_lay, n_cols, 0);
+    let pcm32 = ColMajorView::try_new(&pcm32_buf, nq_lay, n_cols).unwrap();
+    assert_eq!(ps32, nq_lay);
+    let (scm32_buf, ss32) = row_major_to_strided_col_major(q32_slice, nq_lay, n_cols, 7);
+    let scm32 = ColMajorView::try_new_strided(&scm32_buf, nq_lay, n_cols, ss32).unwrap();
+    let (pcm64_buf, _) = row_major_to_strided_col_major(q64_slice, nq_lay, n_cols, 0);
+    let pcm64 = ColMajorView::try_new(&pcm64_buf, nq_lay, n_cols).unwrap();
+    let (scm64_buf, ss64) = row_major_to_strided_col_major(q64_slice, nq_lay, n_cols, 5);
+    let scm64 = ColMajorView::try_new_strided(&scm64_buf, nq_lay, n_cols, ss64).unwrap();
+    let (ip32, idx32, val32) = row_major_to_csr(q32_slice, nq_lay, n_cols);
+    let csr32 = CsrView::try_new(nq_lay, n_cols, &ip32, &idx32, &val32).unwrap();
+    let (ip64, idx64, val64) = row_major_to_csr(q64_slice, nq_lay, n_cols);
+    let csr64 = CsrView::try_new(nq_lay, n_cols, &ip64, &idx64, &val64).unwrap();
+
+    for (name, view) in [
+        ("RowMajorF32", RowBlockView::from(rm32)),
+        ("RowMajorF64", RowBlockView::from(rm64)),
+        ("ColMajorF32 packed", RowBlockView::from(pcm32)),
+        ("ColMajorF32 strided", RowBlockView::from(scm32)),
+        ("ColMajorF64 packed", RowBlockView::from(pcm64)),
+        ("ColMajorF64 strided", RowBlockView::from(scm64)),
+        ("CsrF32", RowBlockView::from(csr32)),
+        ("CsrF64", RowBlockView::from(csr64)),
+    ] {
+        let ref_kw = rf_mc.kernel_weights_block_seq(view).unwrap();
+        rf_mc
+            .kernel_weights_block_with_workspace_into(view, &mut ws_mc, &mut out_mc_ws, &pool4)
+            .unwrap();
+        assert_sparse_kw_bit_eq(&ref_kw, &out_mc_ws, &format!("layout {name} 4T"));
+        rf_mc
+            .kernel_weights_block_seq_with_workspace_into(view, &mut ws_mc, &mut out_mc_ws)
+            .unwrap();
+        assert_sparse_kw_bit_eq(&ref_kw, &out_mc_ws, &format!("layout {name} seq"));
+    }
+
+    // 3. Fail-closed upfront validation (`±Inf` & mismatched workspace) MUST NOT mutate `out`!
+    let valid_q = RowMajorView::try_new(&x_q_f64[..16 * n_cols], 16, n_cols).unwrap();
+    rf_mc
+        .kernel_weights_block_with_workspace_into(
+            RowBlockView::from(valid_q),
+            &mut ws_mc,
+            &mut out_mc_ws,
+            &pool4,
+        )
+        .unwrap();
+    let snapshot = out_mc_ws.clone();
+
+    // 3a. +Inf input leaves `out` untouched.
+    let mut inf_q = x_q_f64[..16 * n_cols].to_vec();
+    inf_q[3] = f64::INFINITY;
+    let inf_view = RowMajorView::try_new(&inf_q, 16, n_cols).unwrap();
+    assert!(matches!(
+        rf_mc.kernel_weights_block_with_workspace_into(
+            RowBlockView::from(inf_view),
+            &mut ws_mc,
+            &mut out_mc_ws,
+            &pool4,
+        ),
+        Err(ArborError::InvalidFloat { .. })
+    ));
+    assert_sparse_kw_bit_eq(&snapshot, &out_mc_ws, "+Inf must not mutate out");
+
+    // 3b. Mismatched `n_train_rows`, `n_trees`, and undersized `max_threads` leave `out` untouched.
+    let mut bad_train_ws = KernelWeightsWorkspace::try_new(n_train + 1, 20, 4).unwrap();
+    assert!(matches!(
+        rf_mc.kernel_weights_block_with_workspace_into(
+            RowBlockView::from(valid_q),
+            &mut bad_train_ws,
+            &mut out_mc_ws,
+            &pool4,
+        ),
+        Err(ArborError::ShapeMismatch { .. })
+    ));
+    assert_sparse_kw_bit_eq(
+        &snapshot,
+        &out_mc_ws,
+        "bad n_train_rows must not mutate out",
+    );
+
+    let mut bad_trees_ws = KernelWeightsWorkspace::try_new(n_train, 19, 4).unwrap();
+    assert!(matches!(
+        rf_mc.kernel_weights_block_with_workspace_into(
+            RowBlockView::from(valid_q),
+            &mut bad_trees_ws,
+            &mut out_mc_ws,
+            &pool4,
+        ),
+        Err(ArborError::ShapeMismatch { .. })
+    ));
+    assert_sparse_kw_bit_eq(&snapshot, &out_mc_ws, "bad n_trees must not mutate out");
+
+    let big_q = RowMajorView::try_new(&x_q_f64[..256 * n_cols], 256, n_cols).unwrap();
+    let mut small_threads_ws = KernelWeightsWorkspace::try_new(n_train, 20, 2).unwrap();
+    assert!(matches!(
+        rf_mc.kernel_weights_block_with_workspace_into(
+            RowBlockView::from(big_q),
+            &mut small_threads_ws,
+            &mut out_mc_ws,
+            &pool4,
+        ),
+        Err(ArborError::ShapeMismatch { .. })
+    ));
+    assert_sparse_kw_bit_eq(
+        &snapshot,
+        &out_mc_ws,
+        "small max_threads must not mutate out",
+    );
+
+    // 3c. Mid-traversal error (non-integer categorical feature) rolls back `out` to valid empty CSR.
+    let mut bad_cat_q = x_q_f64[..256 * n_cols].to_vec();
+    for r in 0..256 {
+        for c in n_num..n_cols {
+            bad_cat_q[r * n_cols + c] = 1.5;
+        }
+    }
+    let bad_cat_view = RowMajorView::try_new(&bad_cat_q, 256, n_cols).unwrap();
+    let err_res = rf_mc.kernel_weights_block_with_workspace_into(
+        RowBlockView::from(bad_cat_view),
+        &mut ws_mc,
+        &mut out_mc_ws,
+        &pool4,
+    );
+    if err_res.is_err() {
+        assert_eq!(out_mc_ws.n_query_rows(), 0);
+        assert_eq!(out_mc_ws.n_train_rows(), n_train);
+        assert_eq!(out_mc_ws.indptr(), &[0]);
+        assert!(out_mc_ws.indices().is_empty());
+        assert!(out_mc_ws.values().is_empty());
     }
 }

@@ -19,6 +19,9 @@
 
 use core::cmp::Ordering;
 
+use arborsum_core::kernels::{
+    ForestClassificationCriterion, KernelBackend, ln_f64, scan_forest_multiclass_numerical_split,
+};
 use arborsum_core::{
     ArborError, FeatureColumnMeta, FeatureKind, FloatSlice, GradHess, GradHessF64,
     GradHessPrecision, HistBin, Result, ThreadPool, Xoshiro256PlusPlus, canonicalize_f64,
@@ -75,9 +78,11 @@ pub(crate) struct ScalarNodeStats {
 pub(crate) struct SplitEvalParams {
     pub min_samples_leaf: u32,
     pub min_impurity_decrease: f64,
+    pub w_root: f64,
     pub inv_w_root: f64,
     pub cut_selection: CutSelection,
     pub allow_zero_gain_fallback: bool,
+    pub kernel_backend: KernelBackend,
 }
 
 /// Zero-allocation winning split descriptor; categorical left-bitset payload lives in
@@ -116,6 +121,7 @@ pub(crate) struct SplitEvalScratch {
     mc_left_w: Vec<f64>,
     mc_right_w: Vec<f64>,
     mc_trial_w: Vec<f64>,
+    mc_scan_scratch: Vec<f64>,
     best: Option<SplitCandidate>,
     fallback: Option<(f64, SplitCandidate)>,
 }
@@ -126,6 +132,11 @@ impl SplitEvalScratch {
         let cat_cap = max_cat_bins.max(1);
         let cat_words = cat_cap.div_ceil(64).max(1);
         let mc_cap = if num_classes >= 3 { num_classes } else { 0 };
+        let mc_scan_cap = if num_classes > 64 {
+            num_classes.saturating_mul(4)
+        } else {
+            0
+        };
         Self {
             cat_entries: Vec::with_capacity(cat_cap),
             active_bins: Vec::with_capacity(cat_cap),
@@ -138,6 +149,7 @@ impl SplitEvalScratch {
             mc_left_w: vec![0.0_f64; mc_cap],
             mc_right_w: vec![0.0_f64; mc_cap],
             mc_trial_w: vec![0.0_f64; mc_cap],
+            mc_scan_scratch: vec![0.0_f64; mc_scan_cap],
             best: None,
             fallback: None,
         }
@@ -837,34 +849,58 @@ pub fn multiclass_gini_split_gain(
     if w_l <= 0.0 || w_r <= 0.0 || w_p <= 0.0 {
         return 0.0;
     }
-    let inv_wl = 1.0 / w_l;
-    let inv_wr = 1.0 / w_r;
-    let mut sum_sq_diff = 0.0_f64;
-    for (&lw, &rw) in left_w.iter().zip(right_w.iter()) {
-        let d = lw.max(0.0) * inv_wl - rw.max(0.0) * inv_wr;
-        sum_sq_diff += d * d;
+    if w_l >= 1.0e-250 && w_r >= 1.0e-250 && w_p <= 1.0e250 && inv_w_root.is_finite() {
+        let inv_wl = 1.0 / w_l;
+        let inv_wr = 1.0 / w_r;
+        let mut sum_sq_diff = 0.0_f64;
+        for (&lw, &rw) in left_w.iter().zip(right_w.iter()) {
+            let d = lw.max(0.0) * inv_wl - rw.max(0.0) * inv_wr;
+            sum_sq_diff += d * d;
+        }
+        (((w_l / w_p) * (w_r * inv_w_root)) * sum_sq_diff).max(0.0)
+    } else {
+        let mut sum_sq_diff = 0.0_f64;
+        for (&lw, &rw) in left_w.iter().zip(right_w.iter()) {
+            let d = (lw.max(0.0) / w_l) - (rw.max(0.0) / w_r);
+            sum_sq_diff += d * d;
+        }
+        let scale = if inv_w_root.is_finite() {
+            (w_l / w_p) * (w_r * inv_w_root)
+        } else {
+            (w_l / w_p) * (w_r / w_p)
+        };
+        (scale * sum_sq_diff).max(0.0)
     }
-    (((w_l * w_r) / w_p) * sum_sq_diff * inv_w_root).max(0.0)
+}
+
+/// Unweighted multiclass natural-log Shannon entropy $H_{\ln}(W_U) = -\sum_c p_c \ln(p_c) \ge 0$
+/// matching L0 `forest_hist` (`ln_f64`, subnormal-safe `0`-ULP).
+#[inline]
+fn multiclass_unweighted_entropy_ln(class_w: &[f64], w_total: f64) -> f64 {
+    if w_total <= 0.0 || !w_total.is_finite() {
+        return 0.0;
+    }
+    let use_inv = w_total >= 1.0e-250;
+    let inv_w = if use_inv { 1.0 / w_total } else { 0.0 };
+    let mut h_ln = 0.0_f64;
+    for &wc in class_w {
+        let p = if use_inv { wc * inv_w } else { wc / w_total };
+        if wc > 0.0 && wc < w_total && p > 0.0 && p < 1.0 {
+            h_ln -= p * ln_f64(p);
+        }
+    }
+    h_ln.max(0.0)
 }
 
 /// Cancellation-free weighted multiclass base-2 Shannon entropy:
 /// $E(W_U) = -\sum_{c: W_{U,c} > 0} W_{U,c} \log_2(W_{U,c} / W_U) \ge 0.0$.
 #[inline]
 pub fn multiclass_weighted_entropy(class_w: &[f64], w_total: f64) -> f64 {
-    if w_total <= 0.0 {
+    if w_total <= 0.0 || !w_total.is_finite() {
         return 0.0;
     }
-    let inv_w = 1.0 / w_total;
-    let mut e = 0.0_f64;
-    for &wc in class_w {
-        if wc > 0.0 && wc < w_total {
-            let p = wc * inv_w;
-            if p > 0.0 && p < 1.0 {
-                e -= wc * p.log2();
-            }
-        }
-    }
-    e.max(0.0)
+    let imp = multiclass_unweighted_entropy_ln(class_w, w_total) * core::f64::consts::LOG2_E;
+    (w_total * imp).max(0.0)
 }
 
 /// Base-2 multiclass Shannon entropy weighted impurity decrease.
@@ -882,27 +918,18 @@ pub fn multiclass_entropy_split_gain(
     }
     let e_l = multiclass_weighted_entropy(left_w, w_l);
     let e_r = multiclass_weighted_entropy(right_w, w_r);
-    ((parent_entropy - e_l - e_r) * inv_w_root).max(0.0)
+    ((parent_entropy - (e_l + e_r)) * inv_w_root).max(0.0)
 }
 
 /// Cancellation-free weighted multiclass natural-log Shannon entropy (nats):
 /// $E_{\ln}(W_U) = -\sum_{c: W_{U,c} > 0} W_{U,c} \ln(W_{U,c} / W_U) \ge 0.0$.
 #[inline]
 pub fn multiclass_weighted_entropy_ln(class_w: &[f64], w_total: f64) -> f64 {
-    if w_total <= 0.0 {
+    if w_total <= 0.0 || !w_total.is_finite() {
         return 0.0;
     }
-    let inv_w = 1.0 / w_total;
-    let mut e = 0.0_f64;
-    for &wc in class_w {
-        if wc > 0.0 && wc < w_total {
-            let p = wc * inv_w;
-            if p > 0.0 && p < 1.0 {
-                e -= wc * p.ln();
-            }
-        }
-    }
-    e.max(0.0)
+    let imp = multiclass_unweighted_entropy_ln(class_w, w_total);
+    (w_total * imp).max(0.0)
 }
 
 /// Natural-log multiclass Shannon entropy weighted impurity decrease (nats).
@@ -920,7 +947,7 @@ pub fn multiclass_entropy_ln_split_gain(
     }
     let e_l = multiclass_weighted_entropy_ln(left_w, w_l);
     let e_r = multiclass_weighted_entropy_ln(right_w, w_r);
-    ((parent_entropy - e_l - e_r) * inv_w_root).max(0.0)
+    ((parent_entropy - (e_l + e_r)) * inv_w_root).max(0.0)
 }
 
 /// Maximum structure sample count (`65,536`, `512 KiB` `f64` table) for precomputing exact integer
@@ -1056,23 +1083,28 @@ pub(crate) fn multiclass_node_impurity(
     class_w: &[f64],
     w_total: f64,
 ) -> f64 {
-    if w_total <= 0.0 {
+    if w_total <= 0.0 || !w_total.is_finite() {
         return 0.0;
     }
     let imp = match criterion {
         ClassificationCriterion::Gini => {
-            let inv_w = 1.0 / w_total;
+            let use_inv = w_total >= 1.0e-250;
+            let inv_w = if use_inv { 1.0 / w_total } else { 0.0 };
             let mut sum_sq = 0.0_f64;
             for &wc in class_w {
-                let p = (wc * inv_w).clamp(0.0, 1.0);
+                let p = if use_inv {
+                    (wc * inv_w).clamp(0.0, 1.0)
+                } else {
+                    (wc / w_total).clamp(0.0, 1.0)
+                };
                 sum_sq += p * p;
             }
             (1.0 - sum_sq).max(0.0)
         }
-        ClassificationCriterion::Entropy => multiclass_weighted_entropy(class_w, w_total) / w_total,
-        ClassificationCriterion::EntropyLn => {
-            multiclass_weighted_entropy_ln(class_w, w_total) / w_total
+        ClassificationCriterion::Entropy => {
+            multiclass_unweighted_entropy_ln(class_w, w_total) * core::f64::consts::LOG2_E
         }
+        ClassificationCriterion::EntropyLn => multiclass_unweighted_entropy_ln(class_w, w_total),
     };
     canonicalize_f64(imp.max(0.0))
 }
@@ -1900,8 +1932,17 @@ fn draw_uniform_proper_subset_mask(m: usize, rng: &mut Xoshiro256PlusPlus, out_m
     }
 }
 
+#[inline]
+fn to_forest_criterion(criterion: ClassificationCriterion) -> ForestClassificationCriterion {
+    match criterion {
+        ClassificationCriterion::Gini => ForestClassificationCriterion::Gini,
+        ClassificationCriterion::Entropy => ForestClassificationCriterion::Entropy,
+        ClassificationCriterion::EntropyLn => ForestClassificationCriterion::EntropyLn,
+    }
+}
+
 /// Evaluates candidate splits for a single feature on Multiclass Classification ($K \ge 3$),
-/// returning `true` if the feature was non-constant at this node.
+/// returning `Ok(true)` if the feature was non-constant at this node.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_multiclass_feature(
     feature: u32,
@@ -1915,20 +1956,80 @@ pub(crate) fn evaluate_multiclass_feature(
     params: &SplitEvalParams,
     rng: &mut Xoshiro256PlusPlus,
     scratch: &mut SplitEvalScratch,
-) -> bool {
+) -> Result<bool> {
     let nb = usize::from(meta.num_bins);
     if nb < 2 || !is_feature_non_constant(counts, nb) {
-        return false;
+        return Ok(false);
     }
-    let parent_entropy = match criterion {
-        ClassificationCriterion::Gini => 0.0,
-        ClassificationCriterion::Entropy => multiclass_weighted_entropy(parent_cw, parent_w),
-        ClassificationCriterion::EntropyLn => multiclass_weighted_entropy_ln(parent_cw, parent_w),
-    };
 
     match meta.kind {
         FeatureKind::Numerical => {
-            evaluate_multiclass_numerical(
+            if matches!(params.cut_selection, CutSelection::Best) {
+                let k_fin = usize::from(meta.num_non_missing_bins());
+                if k_fin > 0 {
+                    let scan = scan_forest_multiclass_numerical_split(
+                        class_weights,
+                        counts,
+                        nb,
+                        k_fin,
+                        meta.missing_bin,
+                        parent_cw.len(),
+                        parent_cw,
+                        parent_w,
+                        parent_n,
+                        params.w_root,
+                        params.inv_w_root,
+                        to_forest_criterion(criterion),
+                        params.min_impurity_decrease,
+                        params.min_samples_leaf,
+                        params.allow_zero_gain_fallback,
+                        &mut scratch.mc_scan_scratch,
+                        params.kernel_backend,
+                    )?;
+                    if let Some(w) = scan.best {
+                        scratch.try_accept_numerical(
+                            SplitCandidate {
+                                feature,
+                                gain: w.gain,
+                                is_categorical: false,
+                                threshold_bin: w.threshold_bin,
+                                default_left: w.default_left,
+                                missing_bin: meta.missing_bin,
+                                cat_words: 0,
+                            },
+                            w.left_weight,
+                            w.right_weight,
+                            params,
+                        );
+                    } else if let Some(fb) = scan.fallback {
+                        scratch.try_accept_numerical(
+                            SplitCandidate {
+                                feature,
+                                gain: 0.0,
+                                is_categorical: false,
+                                threshold_bin: fb.threshold_bin,
+                                default_left: fb.default_left,
+                                missing_bin: meta.missing_bin,
+                                cat_words: 0,
+                            },
+                            fb.left_weight,
+                            fb.right_weight,
+                            params,
+                        );
+                    }
+                }
+                return Ok(true);
+            }
+            let parent_entropy = match criterion {
+                ClassificationCriterion::Gini => 0.0,
+                ClassificationCriterion::Entropy => {
+                    multiclass_weighted_entropy(parent_cw, parent_w)
+                }
+                ClassificationCriterion::EntropyLn => {
+                    multiclass_weighted_entropy_ln(parent_cw, parent_w)
+                }
+            };
+            evaluate_multiclass_numerical_extra_random(
                 feature,
                 meta,
                 class_weights,
@@ -1944,6 +2045,15 @@ pub(crate) fn evaluate_multiclass_feature(
             );
         }
         FeatureKind::Categorical { .. } => {
+            let parent_entropy = match criterion {
+                ClassificationCriterion::Gini => 0.0,
+                ClassificationCriterion::Entropy => {
+                    multiclass_weighted_entropy(parent_cw, parent_w)
+                }
+                ClassificationCriterion::EntropyLn => {
+                    multiclass_weighted_entropy_ln(parent_cw, parent_w)
+                }
+            };
             evaluate_multiclass_categorical(
                 feature,
                 meta,
@@ -1960,7 +2070,7 @@ pub(crate) fn evaluate_multiclass_feature(
             );
         }
     }
-    true
+    Ok(true)
 }
 
 /// Adds two already-validated non-negative finite per-class weight slices into `dst`.
@@ -2207,7 +2317,7 @@ fn eval_mc_split_with_missing_categorical(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn evaluate_multiclass_numerical(
+fn evaluate_multiclass_numerical_extra_random(
     feature: u32,
     meta: &FeatureColumnMeta,
     class_weights: &[f64],
@@ -2221,6 +2331,9 @@ fn evaluate_multiclass_numerical(
     rng: &mut Xoshiro256PlusPlus,
     scratch: &mut SplitEvalScratch,
 ) {
+    let CutSelection::ExtraRandom { n_random_splits } = params.cut_selection else {
+        return;
+    };
     let k_fin = usize::from(meta.num_non_missing_bins());
     if k_fin == 0 {
         return;
@@ -2252,158 +2365,85 @@ fn evaluate_multiclass_numerical(
         fin_w += w;
     }
 
-    match params.cut_selection {
-        CutSelection::Best => {
-            scratch.mc_left_w.fill(0.0);
-            let mut pref_w = 0.0_f64;
-            let mut pref_n = 0u32;
-
-            for (b, &bin_cnt) in counts.iter().enumerate().take(k_fin.saturating_sub(1)) {
-                let off = b * k;
-                for c in 0..k {
-                    let w = class_weights[off + c];
-                    scratch.mc_left_w[c] += w;
-                    pref_w += w;
-                }
-                pref_n += bin_cnt;
-                let suf_n = fin_n.saturating_sub(pref_n);
-                if pref_n == 0 || suf_n == 0 {
-                    continue;
-                }
-                let suf_w = (fin_w - pref_w).max(0.0);
-                for c in 0..k {
-                    scratch.mc_right_w[c] = (scratch.mc_fin_w[c] - scratch.mc_left_w[c]).max(0.0);
-                }
-                eval_mc_split_with_missing_numerical(
-                    feature,
-                    b as u16,
-                    meta.missing_bin,
-                    pref_n,
-                    suf_n,
-                    miss_n,
-                    pref_w,
-                    suf_w,
-                    miss_w,
-                    parent_w,
-                    parent_entropy,
-                    criterion,
-                    params,
-                    scratch,
-                );
-            }
-
-            if miss_n > 0 && fin_n >= params.min_samples_leaf && miss_n >= params.min_samples_leaf {
-                let gain = eval_multiclass_gain(
-                    criterion,
-                    parent_entropy,
-                    &scratch.mc_fin_w,
-                    fin_w,
-                    &scratch.mc_miss_w,
-                    miss_w,
-                    parent_w,
-                    params.inv_w_root,
-                );
-                scratch.try_accept_numerical(
-                    SplitCandidate {
-                        feature,
-                        gain,
-                        is_categorical: false,
-                        threshold_bin: (k_fin - 1) as u16,
-                        default_left: false,
-                        missing_bin: meta.missing_bin,
-                        cat_words: 0,
-                    },
-                    fin_w,
-                    miss_w,
-                    params,
-                );
-            }
-        }
-        CutSelection::ExtraRandom { n_random_splits } => {
-            let mut b_min = usize::MAX;
-            let mut b_max = 0usize;
-            for (b, &cnt) in counts[..k_fin].iter().enumerate() {
-                if cnt > 0 {
-                    if b_min == usize::MAX {
-                        b_min = b;
-                    }
-                    b_max = b;
-                }
-            }
+    let mut b_min = usize::MAX;
+    let mut b_max = 0usize;
+    for (b, &cnt) in counts[..k_fin].iter().enumerate() {
+        if cnt > 0 {
             if b_min == usize::MAX {
-                return;
+                b_min = b;
             }
-            if b_min == b_max {
-                if miss_n > 0
-                    && fin_n >= params.min_samples_leaf
-                    && miss_n >= params.min_samples_leaf
-                {
-                    let gain = eval_multiclass_gain(
-                        criterion,
-                        parent_entropy,
-                        &scratch.mc_fin_w,
-                        fin_w,
-                        &scratch.mc_miss_w,
-                        miss_w,
-                        parent_w,
-                        params.inv_w_root,
-                    );
-                    scratch.try_accept_numerical(
-                        SplitCandidate {
-                            feature,
-                            gain,
-                            is_categorical: false,
-                            threshold_bin: (k_fin - 1) as u16,
-                            default_left: false,
-                            missing_bin: meta.missing_bin,
-                            cat_words: 0,
-                        },
-                        fin_w,
-                        miss_w,
-                        params,
-                    );
-                }
-                return;
-            }
-
-            let span = b_max - b_min;
-            for _ in 0..n_random_splits {
-                let t_bin = b_min + rng.next_usize_below(span);
-                scratch.mc_left_w.fill(0.0);
-                let mut pref_w = 0.0_f64;
-                let mut pref_n = 0u32;
-                for (b, &bin_cnt) in counts.iter().enumerate().take(t_bin + 1).skip(b_min) {
-                    let off = b * k;
-                    for c in 0..k {
-                        let w = class_weights[off + c];
-                        scratch.mc_left_w[c] += w;
-                        pref_w += w;
-                    }
-                    pref_n += bin_cnt;
-                }
-                let suf_n = fin_n.saturating_sub(pref_n);
-                let suf_w = (fin_w - pref_w).max(0.0);
-                for c in 0..k {
-                    scratch.mc_right_w[c] = (scratch.mc_fin_w[c] - scratch.mc_left_w[c]).max(0.0);
-                }
-                eval_mc_split_with_missing_numerical(
-                    feature,
-                    t_bin as u16,
-                    meta.missing_bin,
-                    pref_n,
-                    suf_n,
-                    miss_n,
-                    pref_w,
-                    suf_w,
-                    miss_w,
-                    parent_w,
-                    parent_entropy,
-                    criterion,
-                    params,
-                    scratch,
-                );
-            }
+            b_max = b;
         }
+    }
+    if b_min == usize::MAX {
+        return;
+    }
+    if b_min == b_max {
+        if miss_n > 0 && fin_n >= params.min_samples_leaf && miss_n >= params.min_samples_leaf {
+            let gain = eval_multiclass_gain(
+                criterion,
+                parent_entropy,
+                &scratch.mc_fin_w,
+                fin_w,
+                &scratch.mc_miss_w,
+                miss_w,
+                parent_w,
+                params.inv_w_root,
+            );
+            scratch.try_accept_numerical(
+                SplitCandidate {
+                    feature,
+                    gain,
+                    is_categorical: false,
+                    threshold_bin: (k_fin - 1) as u16,
+                    default_left: false,
+                    missing_bin: meta.missing_bin,
+                    cat_words: 0,
+                },
+                fin_w,
+                miss_w,
+                params,
+            );
+        }
+        return;
+    }
+
+    let span = b_max - b_min;
+    for _ in 0..n_random_splits {
+        let t_bin = b_min + rng.next_usize_below(span);
+        scratch.mc_left_w.fill(0.0);
+        let mut pref_w = 0.0_f64;
+        let mut pref_n = 0u32;
+        for (b, &bin_cnt) in counts.iter().enumerate().take(t_bin + 1).skip(b_min) {
+            let off = b * k;
+            for c in 0..k {
+                let w = class_weights[off + c];
+                scratch.mc_left_w[c] += w;
+                pref_w += w;
+            }
+            pref_n += bin_cnt;
+        }
+        let suf_n = fin_n.saturating_sub(pref_n);
+        let suf_w = (fin_w - pref_w).max(0.0);
+        for c in 0..k {
+            scratch.mc_right_w[c] = (scratch.mc_fin_w[c] - scratch.mc_left_w[c]).max(0.0);
+        }
+        eval_mc_split_with_missing_numerical(
+            feature,
+            t_bin as u16,
+            meta.missing_bin,
+            pref_n,
+            suf_n,
+            miss_n,
+            pref_w,
+            suf_w,
+            miss_w,
+            parent_w,
+            parent_entropy,
+            criterion,
+            params,
+            scratch,
+        );
     }
 }
 

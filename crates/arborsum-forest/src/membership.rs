@@ -403,6 +403,42 @@ pub struct SparseKernelWeights {
 }
 
 impl SparseKernelWeights {
+    /// Creates a valid 0-query [`SparseKernelWeights`] (`indptr == [0]`) for `n_train_rows`.
+    #[inline]
+    pub fn empty(n_train_rows: usize) -> Self {
+        Self {
+            n_query_rows: 0,
+            n_train_rows,
+            indptr: vec![0usize],
+            indices: Vec::new(),
+            values: Vec::new(),
+        }
+    }
+
+    /// Pre-allocates CSR buffers for up to `max_query_rows` and `max_nnz` non-zeros (`indptr == [0]`).
+    #[inline]
+    pub fn with_capacity(max_query_rows: usize, max_nnz: usize, n_train_rows: usize) -> Self {
+        let mut indptr = Vec::with_capacity(max_query_rows.saturating_add(1));
+        indptr.push(0usize);
+        Self {
+            n_query_rows: 0,
+            n_train_rows,
+            indptr,
+            indices: Vec::with_capacity(max_nnz),
+            values: Vec::with_capacity(max_nnz),
+        }
+    }
+
+    /// Resets to 0 query rows (`indptr == [0]`, `nnz == 0`) while retaining allocated capacities.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.n_query_rows = 0;
+        self.indptr.clear();
+        self.indptr.push(0usize);
+        self.indices.clear();
+        self.values.clear();
+    }
+
     /// Constructs a validated [`SparseKernelWeights`] directly from raw CSR buffers.
     ///
     /// Validates `indptr.len() == n_query_rows + 1`, monotone `indptr` ending at `indices.len()`,
@@ -1629,10 +1665,755 @@ fn route_block_leaves_tree_major(
     Ok(())
 }
 
-struct BlockCsr {
+#[derive(Clone, Copy, Debug, Default)]
+struct ClaimedBlockSpan {
+    block_idx: usize,
+    row_len_start: usize,
+    row_len_count: usize,
+    nnz_start: usize,
+    nnz_len: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct BlockLookupEntry {
+    worker_tid: usize,
+    row_len_start: usize,
+    row_len_count: usize,
+    nnz_start: usize,
+    nnz_len: usize,
+    dst_nnz_offset: usize,
+}
+
+struct KernelWorkerScratch {
+    spa: KernelSpa,
+    leaf_buf: Vec<u32>,
     row_lengths: Vec<usize>,
-    indices: Vec<u32>,
-    values: Vec<f64>,
+    stage_indices: Vec<u32>,
+    stage_values: Vec<f64>,
+    claimed: Vec<ClaimedBlockSpan>,
+}
+
+/// Reusable pre-allocated per-worker SPA, leaf-ID, and staging workspace for zero-allocation
+/// sequential and parallel sparse kernel weight evaluation (`CountingAllocator == 0`).
+pub struct KernelWeightsWorkspace {
+    n_train_rows: usize,
+    n_trees: usize,
+    workers: PerThreadScratch<KernelWorkerScratch>,
+    block_lookup: Vec<BlockLookupEntry>,
+}
+
+impl core::fmt::Debug for KernelWeightsWorkspace {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("KernelWeightsWorkspace")
+            .field("n_train_rows", &self.n_train_rows)
+            .field("n_trees", &self.n_trees)
+            .field("max_threads", &self.workers.num_threads())
+            .finish()
+    }
+}
+
+impl KernelWeightsWorkspace {
+    /// Allocates a reusable kernel-weight workspace for `n_train_rows`, `n_trees`, and up to
+    /// `max_threads` worker threads with default staging capacities.
+    ///
+    /// # Errors
+    /// Returns [`ArborError::InvalidConfig`] if `n_train_rows == 0`, `n_trees == 0`, or
+    /// `max_threads == 0`.
+    pub fn try_new(n_train_rows: usize, n_trees: usize, max_threads: usize) -> Result<Self> {
+        Self::try_with_capacity(n_train_rows, n_trees, 0, 0, max_threads)
+    }
+
+    /// Allocates a reusable kernel-weight workspace pre-sized for up to `max_query_rows` queries
+    /// and `max_nnz_per_worker` staged non-zeros per worker across `max_threads` threads.
+    ///
+    /// # Errors
+    /// Returns [`ArborError::InvalidConfig`] if `n_train_rows == 0`, `n_trees == 0`, or
+    /// `max_threads == 0`, or if buffer sizing overflows `usize`.
+    pub fn try_with_capacity(
+        n_train_rows: usize,
+        n_trees: usize,
+        max_query_rows: usize,
+        max_nnz_per_worker: usize,
+        max_threads: usize,
+    ) -> Result<Self> {
+        if n_train_rows == 0 {
+            return Err(ArborError::InvalidConfig {
+                field: "n_train_rows",
+                reason: "must be >= 1, got 0".to_string(),
+            });
+        }
+        if n_trees == 0 {
+            return Err(ArborError::InvalidConfig {
+                field: "n_trees",
+                reason: "must be >= 1, got 0".to_string(),
+            });
+        }
+        if max_threads == 0 {
+            return Err(ArborError::InvalidConfig {
+                field: "max_threads",
+                reason: "must be >= 1, got 0".to_string(),
+            });
+        }
+
+        let seq_block_cap = (2_097_152 / n_trees.max(1)).clamp(16, 256);
+        let par_leaf_len =
+            64usize
+                .checked_mul(n_trees)
+                .ok_or_else(|| ArborError::InvalidConfig {
+                    field: "n_trees",
+                    reason: "leaf_buf capacity overflowed usize".to_string(),
+                })?;
+        let seq_leaf_len =
+            seq_block_cap
+                .checked_mul(n_trees)
+                .ok_or_else(|| ArborError::InvalidConfig {
+                    field: "n_trees",
+                    reason: "sequential leaf_buf capacity overflowed usize".to_string(),
+                })?;
+
+        let cap_blocks = max_query_rows
+            .div_ceil(64)
+            .max(max_threads.saturating_mul(4).saturating_add(4))
+            .max(16);
+
+        let workers = PerThreadScratch::try_new_with(max_threads, |tid| {
+            let leaf_len = if tid == 0 {
+                seq_leaf_len.max(par_leaf_len)
+            } else {
+                par_leaf_len
+            };
+            let stage_cap = if max_threads <= 1 {
+                0
+            } else {
+                max_nnz_per_worker
+            };
+            let row_len_cap = if max_threads <= 1 { 0 } else { max_query_rows };
+            let claimed_cap = if max_threads <= 1 { 0 } else { cap_blocks };
+            KernelWorkerScratch {
+                spa: KernelSpa::new(n_train_rows),
+                leaf_buf: vec![0u32; leaf_len],
+                row_lengths: Vec::with_capacity(row_len_cap),
+                stage_indices: Vec::with_capacity(stage_cap),
+                stage_values: Vec::with_capacity(stage_cap),
+                claimed: Vec::with_capacity(claimed_cap),
+            }
+        })?;
+
+        Ok(Self {
+            n_train_rows,
+            n_trees,
+            workers,
+            block_lookup: vec![BlockLookupEntry::default(); cap_blocks],
+        })
+    }
+
+    /// Pre-sizes worker SPA, leaf-routing, block-lookup, and staging buffers from `membership`
+    /// (`est_row_nnz = ((membership.nnz() / membership.total_leaves().max(1)) * n_trees).min(n_train_rows)`
+    /// + 25% headroom) so even Call #1 runs with zero reallocations on typical query blocks.
+    ///
+    /// # Errors
+    /// Propagates any [`ArborError::InvalidConfig`] from [`Self::try_with_capacity`].
+    pub fn try_for_membership(
+        membership: &ForestLeafMembership,
+        max_query_rows: usize,
+        max_threads: usize,
+    ) -> Result<Self> {
+        let n_train_rows = membership.n_train_rows();
+        let n_trees = membership.n_trees();
+        let avg_leaf_nnz = membership.nnz() / membership.total_leaves().max(1);
+        let est_row_nnz = avg_leaf_nnz.saturating_mul(n_trees).min(n_train_rows);
+        let est_row_nnz_padded = est_row_nnz
+            .saturating_add(est_row_nnz / 4)
+            .saturating_add(16)
+            .min(n_train_rows);
+        let rows_cap = if max_threads <= 1 {
+            0
+        } else if max_query_rows <= 512 {
+            max_query_rows
+        } else {
+            max_query_rows
+                .div_ceil(max_threads)
+                .saturating_mul(2)
+                .saturating_add(64)
+                .min(max_query_rows)
+        };
+        let max_nnz_per_worker = rows_cap.saturating_mul(est_row_nnz_padded);
+        Self::try_with_capacity(
+            n_train_rows,
+            n_trees,
+            max_query_rows,
+            max_nnz_per_worker,
+            max_threads,
+        )
+    }
+
+    /// Number of training rows this workspace is sized for.
+    #[inline]
+    pub fn n_train_rows(&self) -> usize {
+        self.n_train_rows
+    }
+
+    /// Number of logical trees this workspace is sized for.
+    #[inline]
+    pub fn n_trees(&self) -> usize {
+        self.n_trees
+    }
+
+    /// Maximum worker thread count pre-allocated in this workspace.
+    #[inline]
+    pub fn max_threads(&self) -> usize {
+        self.workers.num_threads()
+    }
+}
+
+impl ForestLeafMembership {
+    /// Evaluates sparse CSR forest kernel weights sequentially into reusable `out` using
+    /// pre-allocated `workspace` with zero heap allocations after warmup (or on Call #1 when
+    /// sized via [`KernelWeightsWorkspace::try_for_membership`] and
+    /// [`SparseKernelWeights::with_capacity`]).
+    ///
+    /// # Errors
+    /// Fails closed before mutating `out` on shape, stride, workspace, or `±inf` input errors;
+    /// on mid-traversal errors (e.g. non-integer categorical feature) resets `out` to an empty
+    /// valid CSR matrix before returning `Err`.
+    pub fn sparse_kernel_weights_seq_into(
+        &self,
+        ensemble: &TreeEnsemble,
+        trees_stride: usize,
+        view: RowBlockView<'_>,
+        workspace: &mut KernelWeightsWorkspace,
+        out: &mut SparseKernelWeights,
+    ) -> Result<()> {
+        eval_kernel_weights_block_with_workspace_into(
+            ensemble,
+            trees_stride,
+            Some(self),
+            view,
+            workspace,
+            out,
+            None,
+            "ForestLeafMembership::sparse_kernel_weights_seq_into",
+        )
+    }
+
+    /// Evaluates sparse CSR forest kernel weights in parallel over `pool` into reusable `out`
+    /// using pre-allocated `workspace` with zero heap allocations (`0`-ULP bit-identical to
+    /// [`Self::sparse_kernel_weights_seq_into`]).
+    ///
+    /// # Errors
+    /// Fails closed before mutating `out` on shape, stride, workspace, thread-capacity, or `±inf`
+    /// input errors; on mid-traversal errors resets `out` to an empty valid CSR matrix before
+    /// returning `Err`.
+    pub fn sparse_kernel_weights_into(
+        &self,
+        ensemble: &TreeEnsemble,
+        trees_stride: usize,
+        view: RowBlockView<'_>,
+        workspace: &mut KernelWeightsWorkspace,
+        out: &mut SparseKernelWeights,
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        eval_kernel_weights_block_with_workspace_into(
+            ensemble,
+            trees_stride,
+            Some(self),
+            view,
+            workspace,
+            out,
+            Some(pool),
+            "ForestLeafMembership::sparse_kernel_weights_into",
+        )
+    }
+}
+
+/// Allocates a [`KernelWeightsWorkspace`] from an optional fitted model's leaf membership.
+pub(crate) fn allocate_kernel_weights_workspace_for(
+    membership: Option<&ForestLeafMembership>,
+    max_query_rows: usize,
+    max_threads: usize,
+) -> Result<KernelWeightsWorkspace> {
+    let mem = require_leaf_membership(membership)?;
+    KernelWeightsWorkspace::try_for_membership(mem, max_query_rows, max_threads)
+}
+
+/// Core safe (`#![forbid(unsafe_code)]`) zero-allocation 2-pass sequential & parallel sparse
+/// kernel weight evaluator writing into reusable `out` via `workspace`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_kernel_weights_block_with_workspace_into(
+    ensemble: &TreeEnsemble,
+    trees_stride: usize,
+    membership: Option<&ForestLeafMembership>,
+    view: RowBlockView<'_>,
+    workspace: &mut KernelWeightsWorkspace,
+    out: &mut SparseKernelWeights,
+    pool: Option<&ThreadPool>,
+    context: &'static str,
+) -> Result<()> {
+    let mem = require_leaf_membership(membership)?;
+    if trees_stride == 0 {
+        return Err(ArborError::InvalidConfig {
+            field: "trees_stride",
+            reason: "must be >= 1, got 0".to_string(),
+        });
+    }
+    if view.n_cols() != ensemble.n_features() {
+        return Err(ArborError::ShapeMismatch {
+            context,
+            expected: ensemble.n_features(),
+            actual: view.n_cols(),
+        });
+    }
+    let trees = ensemble
+        .flat_trees()
+        .ok_or_else(|| ArborError::InvalidData {
+            context,
+            reason: "ForestLeafMembership requires a FlatTree ensemble".to_string(),
+        })?;
+    let n_train = mem.n_train_rows();
+    let n_trees = mem.n_trees();
+    if n_trees > 0
+        && (n_trees - 1)
+            .checked_mul(trees_stride)
+            .is_none_or(|idx| idx >= trees.len())
+    {
+        return Err(ArborError::ShapeMismatch {
+            context,
+            expected: (n_trees - 1).saturating_mul(trees_stride).saturating_add(1),
+            actual: trees.len(),
+        });
+    }
+    if workspace.n_train_rows != n_train {
+        return Err(ArborError::ShapeMismatch {
+            context,
+            expected: n_train,
+            actual: workspace.n_train_rows,
+        });
+    }
+    if workspace.n_trees != n_trees {
+        return Err(ArborError::ShapeMismatch {
+            context,
+            expected: n_trees,
+            actual: workspace.n_trees,
+        });
+    }
+
+    let n_query = view.n_rows();
+    let n_parts = match pool {
+        Some(p)
+            if p.num_threads() > 1
+                && n_query.saturating_mul(n_trees) >= PARALLEL_KERNEL_MIN_WORK =>
+        {
+            p.num_threads().min(n_query).min(MAX_KERNEL_WORKERS)
+        }
+        _ => 1,
+    };
+    if workspace.max_threads() < n_parts {
+        return Err(ArborError::ShapeMismatch {
+            context,
+            expected: n_parts,
+            actual: workspace.max_threads(),
+        });
+    }
+
+    validate_row_block_no_inf(view, pool, context)?;
+
+    if n_query == 0 {
+        out.clear();
+        out.n_train_rows = n_train;
+        return Ok(());
+    }
+
+    let denom = n_trees as f64;
+
+    if n_parts <= 1 {
+        let seq_block_rows = (2_097_152 / n_trees.max(1)).clamp(16, 256).min(n_query);
+        let w0 = workspace
+            .workers
+            .get_mut(0)
+            .ok_or_else(|| ArborError::InvalidData {
+                context,
+                reason: "KernelWeightsWorkspace has zero worker slots".to_string(),
+            })?;
+        let needed_leaf_len = seq_block_rows * n_trees;
+        if w0.leaf_buf.len() < needed_leaf_len {
+            w0.leaf_buf.resize(needed_leaf_len, 0);
+        }
+
+        let uninitialized_out = out.indices.capacity() == 0 && out.values.capacity() == 0;
+        out.n_query_rows = n_query;
+        out.n_train_rows = n_train;
+        out.indptr.clear();
+        if out.indptr.capacity() < n_query + 1 {
+            out.indptr.reserve(n_query + 1);
+        }
+        out.indptr.push(0usize);
+        out.indices.clear();
+        out.values.clear();
+
+        let mut cursor = 0usize;
+        let mut r0 = 0usize;
+        while r0 < n_query {
+            let b_len = (n_query - r0).min(seq_block_rows);
+            if let Err(e) = route_block_leaves(
+                ensemble,
+                trees,
+                trees_stride,
+                n_trees,
+                view,
+                r0,
+                b_len,
+                &mut w0.leaf_buf,
+                context,
+            ) {
+                out.clear();
+                out.n_train_rows = n_train;
+                return Err(e);
+            }
+            for local_r in 0..b_len {
+                let row_leaves = &w0.leaf_buf[local_r * n_trees..(local_r + 1) * n_trees];
+                w0.spa.accumulate_row_leaves(mem, row_leaves);
+                let row_nnz = w0
+                    .spa
+                    .emit_sorted_row(denom, &mut out.indices, &mut out.values);
+                if uninitialized_out && r0 == 0 && local_r == 0 && n_query > 1 {
+                    let est = (row_nnz + row_nnz / 4 + 16).saturating_mul(n_query - 1);
+                    out.indices.reserve(est);
+                    out.values.reserve(est);
+                }
+                cursor += row_nnz;
+                out.indptr.push(cursor);
+            }
+            r0 += b_len;
+        }
+        return Ok(());
+    }
+
+    let pool = pool.expect("n_parts > 1 requires Some(pool)");
+    // 1. SIMD-Aligned Dynamic Grain (`block_rows == 32` on `S4 1024q / 16T`).
+    let target_blocks = n_parts.saturating_mul(2);
+    let raw_block = (n_query / target_blocks).clamp(1, 64);
+    let block_rows = if raw_block >= 16 {
+        raw_block & !15
+    } else if raw_block >= 8 {
+        raw_block & !7
+    } else {
+        raw_block
+    };
+    let n_blocks = n_query.div_ceil(block_rows);
+    let needed_leaf_len = block_rows * n_trees;
+
+    for w in workspace.workers.iter_mut() {
+        w.row_lengths.clear();
+        w.stage_indices.clear();
+        w.stage_values.clear();
+        w.claimed.clear();
+        if w.leaf_buf.len() < needed_leaf_len {
+            w.leaf_buf.resize(needed_leaf_len, 0);
+        }
+    }
+
+    // 2. Lock-Free Pass 1 over `PerThreadScratch<KernelWorkerScratch>`.
+    let err_slots: [CacheLineAligned<Mutex<Option<ArborError>>>; MAX_KERNEL_WORKERS] =
+        [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_KERNEL_WORKERS];
+
+    let process_block = |w: &mut KernelWorkerScratch, b: usize| -> Result<()> {
+        let r0 = b * block_rows;
+        let b_len = (n_query - r0).min(block_rows);
+        route_block_leaves(
+            ensemble,
+            trees,
+            trees_stride,
+            n_trees,
+            view,
+            r0,
+            b_len,
+            &mut w.leaf_buf,
+            context,
+        )?;
+        let row_len_start = w.row_lengths.len();
+        let nnz_start = w.stage_indices.len();
+        for local_r in 0..b_len {
+            let row_leaves = &w.leaf_buf[local_r * n_trees..(local_r + 1) * n_trees];
+            w.spa.accumulate_row_leaves(mem, row_leaves);
+            let row_nnz = w
+                .spa
+                .emit_sorted_row(denom, &mut w.stage_indices, &mut w.stage_values);
+            w.row_lengths.push(row_nnz);
+        }
+        w.claimed.push(ClaimedBlockSpan {
+            block_idx: b,
+            row_len_start,
+            row_len_count: b_len,
+            nnz_start,
+            nnz_len: w.stage_indices.len() - nnz_start,
+        });
+        Ok(())
+    };
+
+    if workspace.workers.num_threads() >= pool.num_threads() {
+        workspace
+            .workers
+            .for_each_dynamic(pool, n_blocks, 1, |tid, w, block_range| {
+                let err_idx = tid % MAX_KERNEL_WORKERS;
+                for b in block_range {
+                    if let Err(e) = process_block(w, b) {
+                        let mut guard = err_slots[err_idx]
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if guard.is_none() {
+                            *guard = Some(e);
+                        }
+                        return;
+                    }
+                }
+            })?;
+    } else {
+        // Handle `n_parts <= workspace.max_threads() < pool.num_threads()` with zero heap allocs.
+        type WorkerSlot<'a> = CacheLineAligned<Mutex<Option<&'a mut KernelWorkerScratch>>>;
+        let worker_slots: [WorkerSlot<'_>; MAX_KERNEL_WORKERS] =
+            [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_KERNEL_WORKERS];
+        for (tid, padded) in workspace
+            .workers
+            .as_padded_mut_slice()
+            .iter_mut()
+            .enumerate()
+            .take(n_parts)
+        {
+            *worker_slots[tid]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(&mut **padded);
+        }
+        let next_block = AtomicUsize::new(0);
+        pool.broadcast_up_to(n_parts, |tid, _| {
+            let taken = worker_slots[tid]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(w) = taken {
+                loop {
+                    let b = next_block.fetch_add(1, AtomicOrdering::Relaxed);
+                    if b >= n_blocks {
+                        break;
+                    }
+                    if let Err(e) = process_block(w, b) {
+                        let mut guard = err_slots[tid]
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if guard.is_none() {
+                            *guard = Some(e);
+                        }
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    for slot in &err_slots {
+        if let Some(err) = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            out.clear();
+            out.n_train_rows = n_train;
+            return Err(err);
+        }
+    }
+
+    // 3. Prefix Sum & Zero-`memset` Resize.
+    if workspace.block_lookup.len() < n_blocks {
+        workspace
+            .block_lookup
+            .resize(n_blocks, BlockLookupEntry::default());
+    }
+    for (tid, w) in workspace.workers.iter().enumerate() {
+        for &span in &w.claimed {
+            workspace.block_lookup[span.block_idx] = BlockLookupEntry {
+                worker_tid: tid,
+                row_len_start: span.row_len_start,
+                row_len_count: span.row_len_count,
+                nnz_start: span.nnz_start,
+                nnz_len: span.nnz_len,
+                dst_nnz_offset: 0,
+            };
+        }
+    }
+
+    out.n_query_rows = n_query;
+    out.n_train_rows = n_train;
+    out.indptr.clear();
+    if out.indptr.capacity() < n_query + 1 {
+        out.indptr.reserve(n_query + 1);
+    }
+    out.indptr.push(0usize);
+
+    let mut total_nnz = 0usize;
+    for b in 0..n_blocks {
+        let entry = &mut workspace.block_lookup[b];
+        entry.dst_nnz_offset = total_nnz;
+        let w = workspace
+            .workers
+            .get(entry.worker_tid)
+            .ok_or_else(|| ArborError::InvalidData {
+                context,
+                reason: format!("missing worker slot {} for block {b}", entry.worker_tid),
+            })?;
+        let row_lens =
+            &w.row_lengths[entry.row_len_start..entry.row_len_start + entry.row_len_count];
+        for &len in row_lens {
+            total_nnz += len;
+            out.indptr.push(total_nnz);
+        }
+    }
+
+    // Resize WITHOUT calling `.clear()` first: when `total_nnz <= prev_len`, `Vec::resize`
+    // truncates in O(1) with 0 page faults and 0 bytes `memset`!
+    out.indices.resize(total_nnz, 0);
+    out.values.resize(total_nnz, 0.0);
+
+    // 4. Zero-Alloc `nnz`-Balanced Pass 2.
+    let lookup = &workspace.block_lookup[..n_blocks];
+    if total_nnz < PARALLEL_CSR_COPY_MIN_NNZ {
+        for e in lookup {
+            if e.nnz_len == 0 {
+                continue;
+            }
+            let w = workspace.workers.get(e.worker_tid).expect("valid worker");
+            out.indices[e.dst_nnz_offset..e.dst_nnz_offset + e.nnz_len]
+                .copy_from_slice(&w.stage_indices[e.nnz_start..e.nnz_start + e.nnz_len]);
+            out.values[e.dst_nnz_offset..e.dst_nnz_offset + e.nnz_len]
+                .copy_from_slice(&w.stage_values[e.nnz_start..e.nnz_start + e.nnz_len]);
+        }
+        return Ok(());
+    }
+
+    let k_waves = n_parts.min(n_blocks).min(MAX_KERNEL_WORKERS);
+    type CopyWaveSlot<'a> =
+        CacheLineAligned<Mutex<Option<(usize, usize, &'a mut [u32], &'a mut [f64])>>>;
+    let wave_slots: [CopyWaveSlot<'_>; MAX_KERNEL_WORKERS] =
+        [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_KERNEL_WORKERS];
+
+    let mut actual_waves = 0usize;
+    let mut b_start = 0usize;
+    let mut rest_idx = &mut out.indices[..total_nnz];
+    let mut rest_val = &mut out.values[..total_nnz];
+
+    for w_idx in 1..=k_waves {
+        if b_start >= n_blocks {
+            break;
+        }
+        let b_end = if w_idx == k_waves {
+            n_blocks
+        } else {
+            let target_nnz = (w_idx * total_nnz) / k_waves;
+            lookup.partition_point(|e| e.dst_nnz_offset < target_nnz)
+        };
+        if b_end <= b_start {
+            continue;
+        }
+        let wave_nnz_start = lookup[b_start].dst_nnz_offset;
+        let wave_nnz_end = if b_end < n_blocks {
+            lookup[b_end].dst_nnz_offset
+        } else {
+            total_nnz
+        };
+        let wave_len = wave_nnz_end - wave_nnz_start;
+        let (my_idx, tail_idx) = rest_idx.split_at_mut(wave_len);
+        let (my_val, tail_val) = rest_val.split_at_mut(wave_len);
+        rest_idx = tail_idx;
+        rest_val = tail_val;
+        *wave_slots[actual_waves]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((b_start, b_end, my_idx, my_val));
+        actual_waves += 1;
+        b_start = b_end;
+    }
+
+    let workers_ref = &workspace.workers;
+    pool.broadcast_up_to(actual_waves, |tid, _| {
+        let taken = wave_slots[tid]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some((bs, be, dst_idx, dst_val)) = taken {
+            let base_off = lookup[bs].dst_nnz_offset;
+            for e in &lookup[bs..be] {
+                if e.nnz_len == 0 {
+                    continue;
+                }
+                let local_off = e.dst_nnz_offset - base_off;
+                let w = workers_ref.get(e.worker_tid).expect("valid worker");
+                dst_idx[local_off..local_off + e.nnz_len]
+                    .copy_from_slice(&w.stage_indices[e.nnz_start..e.nnz_start + e.nnz_len]);
+                dst_val[local_off..local_off + e.nnz_len]
+                    .copy_from_slice(&w.stage_values[e.nnz_start..e.nnz_start + e.nnz_len]);
+            }
+        }
+    });
+
+    Ok(())
+}
+
+/// Evaluates sparse batch forest kernel weights into reusable `out` without requiring an explicit
+/// [`KernelWeightsWorkspace`], reusing `out`'s existing CSR allocations.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_kernel_weights_block_into(
+    ensemble: &TreeEnsemble,
+    trees_stride: usize,
+    membership: Option<&ForestLeafMembership>,
+    view: RowBlockView<'_>,
+    out: &mut SparseKernelWeights,
+    pool: Option<&ThreadPool>,
+    context: &'static str,
+) -> Result<()> {
+    let mem = require_leaf_membership(membership)?;
+    if trees_stride == 0 {
+        return Err(ArborError::InvalidConfig {
+            field: "trees_stride",
+            reason: "must be >= 1, got 0".to_string(),
+        });
+    }
+    if view.n_cols() != ensemble.n_features() {
+        return Err(ArborError::ShapeMismatch {
+            context,
+            expected: ensemble.n_features(),
+            actual: view.n_cols(),
+        });
+    }
+    let _ = ensemble
+        .flat_trees()
+        .ok_or_else(|| ArborError::InvalidData {
+            context,
+            reason: "ForestLeafMembership requires a FlatTree ensemble".to_string(),
+        })?;
+    let n_query = view.n_rows();
+    let n_trees = mem.n_trees();
+    let n_parts = match pool {
+        Some(p)
+            if p.num_threads() > 1
+                && n_query.saturating_mul(n_trees) >= PARALLEL_KERNEL_MIN_WORK =>
+        {
+            p.num_threads().min(n_query).min(MAX_KERNEL_WORKERS)
+        }
+        _ => 1,
+    };
+    let ws_threads = match pool {
+        Some(p) if n_parts > 1 => p.num_threads().min(MAX_KERNEL_WORKERS).max(n_parts),
+        _ => 1,
+    };
+    let mut ws = KernelWeightsWorkspace::try_for_membership(mem, n_query, ws_threads)?;
+    eval_kernel_weights_block_with_workspace_into(
+        ensemble,
+        trees_stride,
+        Some(mem),
+        view,
+        &mut ws,
+        out,
+        pool,
+        context,
+    )
 }
 
 /// Evaluates sparse batch forest kernel weights over any [`RowBlockView`] using per-worker
@@ -1648,264 +2429,15 @@ pub(crate) fn eval_kernel_weights_block(
     context: &'static str,
 ) -> Result<SparseKernelWeights> {
     let mem = require_leaf_membership(membership)?;
-    if view.n_cols() != ensemble.n_features() {
-        return Err(ArborError::ShapeMismatch {
-            context,
-            expected: ensemble.n_features(),
-            actual: view.n_cols(),
-        });
-    }
-    let trees = ensemble
-        .flat_trees()
-        .ok_or_else(|| ArborError::InvalidData {
-            context,
-            reason: "ForestLeafMembership requires a FlatTree ensemble".to_string(),
-        })?;
-
-    let n_query = view.n_rows();
-    let n_train = mem.n_train_rows();
-    let n_trees = mem.n_trees();
-    validate_row_block_no_inf(view, pool, context)?;
-    if n_query == 0 {
-        return Ok(SparseKernelWeights {
-            n_query_rows: 0,
-            n_train_rows: n_train,
-            indptr: vec![0usize],
-            indices: Vec::new(),
-            values: Vec::new(),
-        });
-    }
-
-    let n_parts = match pool {
-        Some(p)
-            if p.num_threads() > 1
-                && n_query.saturating_mul(n_trees) >= PARALLEL_KERNEL_MIN_WORK =>
-        {
-            p.num_threads().min(n_query).min(MAX_KERNEL_WORKERS)
-        }
-        _ => 1,
-    };
-
-    let denom = n_trees as f64;
-
-    if n_parts <= 1 {
-        // Amortize tree-node cache loads on 1T by routing up to 256 queries per SIMD batch
-        // (capped to keep the temporary leaf-ID buffer <= 8 MiB).
-        let seq_block_rows = (2_097_152 / n_trees.max(1)).clamp(16, 256).min(n_query);
-        let mut spa = KernelSpa::new(n_train);
-        let mut indptr = Vec::with_capacity(n_query + 1);
-        indptr.push(0usize);
-        let mut indices = Vec::new();
-        let mut values = Vec::new();
-        let mut cursor = 0usize;
-        let mut leaf_buf = vec![0u32; seq_block_rows * n_trees];
-        let mut r0 = 0usize;
-        while r0 < n_query {
-            let b_len = (n_query - r0).min(seq_block_rows);
-            route_block_leaves(
-                ensemble,
-                trees,
-                trees_stride,
-                n_trees,
-                view,
-                r0,
-                b_len,
-                &mut leaf_buf,
-                context,
-            )?;
-            for local_r in 0..b_len {
-                let row_leaves = &leaf_buf[local_r * n_trees..(local_r + 1) * n_trees];
-                spa.accumulate_row_leaves(mem, row_leaves);
-                let row_nnz = spa.emit_sorted_row(denom, &mut indices, &mut values);
-                if r0 == 0 && local_r == 0 && n_query > 1 {
-                    let est = (row_nnz + row_nnz / 4 + 16).saturating_mul(n_query - 1);
-                    indices.reserve(est);
-                    values.reserve(est);
-                }
-                cursor += row_nnz;
-                indptr.push(cursor);
-            }
-            r0 += b_len;
-        }
-
-        return Ok(SparseKernelWeights {
-            n_query_rows: n_query,
-            n_train_rows: n_train,
-            indptr,
-            indices,
-            values,
-        });
-    }
-
-    let pool = pool.expect("n_parts > 1 requires Some(pool)");
-    let target_blocks = n_parts.saturating_mul(4);
-    let raw_block = (n_query / target_blocks).clamp(1, 32);
-    // Align blocks >= 8 down to a multiple of 8 so 8-wide SIMD leaf routing runs tail-free.
-    let block_rows = if raw_block >= 8 {
-        raw_block & !7
-    } else {
-        raw_block
-    };
-    let n_blocks = n_query.div_ceil(block_rows);
-    let block_slots: Vec<Mutex<Option<BlockCsr>>> =
-        (0..n_blocks).map(|_| Mutex::new(None)).collect();
-    let err_slots: [CacheLineAligned<Mutex<Option<ArborError>>>; MAX_KERNEL_WORKERS] =
-        [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_KERNEL_WORKERS];
-    let next_block = AtomicUsize::new(0);
-
-    pool.broadcast_up_to(n_parts, |tid, _| {
-        let mut spa = KernelSpa::new(n_train);
-        let mut local_leaf_buf = vec![0u32; block_rows * n_trees];
-        let mut est_row_nnz = 0usize;
-
-        loop {
-            let b = next_block.fetch_add(1, AtomicOrdering::Relaxed);
-            if b >= n_blocks {
-                break;
-            }
-            let r0 = b * block_rows;
-            let b_len = (n_query - r0).min(block_rows);
-            let mut row_lengths = Vec::with_capacity(b_len);
-            let init_cap = if est_row_nnz > 0 {
-                (est_row_nnz + est_row_nnz / 4 + 16).saturating_mul(b_len)
-            } else {
-                0
-            };
-            let mut b_indices = Vec::with_capacity(init_cap);
-            let mut b_values = Vec::with_capacity(init_cap);
-
-            if let Err(e) = route_block_leaves(
-                ensemble,
-                trees,
-                trees_stride,
-                n_trees,
-                view,
-                r0,
-                b_len,
-                &mut local_leaf_buf,
-                context,
-            ) {
-                let mut guard = err_slots[tid]
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if guard.is_none() {
-                    *guard = Some(e);
-                }
-                return;
-            }
-            for local_r in 0..b_len {
-                let row_leaves = &local_leaf_buf[local_r * n_trees..(local_r + 1) * n_trees];
-                spa.accumulate_row_leaves(mem, row_leaves);
-                let row_nnz = spa.emit_sorted_row(denom, &mut b_indices, &mut b_values);
-                if est_row_nnz == 0 && b_len > 1 {
-                    est_row_nnz = row_nnz.max(1);
-                    let rem_est =
-                        (est_row_nnz + est_row_nnz / 4 + 16).saturating_mul(b_len - 1 - local_r);
-                    b_indices.reserve(rem_est);
-                    b_values.reserve(rem_est);
-                } else if row_nnz > est_row_nnz {
-                    est_row_nnz = row_nnz;
-                }
-                row_lengths.push(row_nnz);
-            }
-
-            *block_slots[b]
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(BlockCsr {
-                row_lengths,
-                indices: b_indices,
-                values: b_values,
-            });
-        }
-    });
-
-    for slot in err_slots.iter().take(n_parts) {
-        if let Some(err) = slot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            return Err(err);
-        }
-    }
-
-    let mut blocks = Vec::with_capacity(n_blocks);
-    let mut indptr = Vec::with_capacity(n_query + 1);
-    indptr.push(0usize);
-    let mut total_nnz = 0usize;
-    for (b, slot) in block_slots.into_iter().enumerate() {
-        let block = slot
-            .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .ok_or_else(|| ArborError::InvalidData {
-                context,
-                reason: format!("missing parallel kernel weight block {b}"),
-            })?;
-        for &len in &block.row_lengths {
-            total_nnz += len;
-            indptr.push(total_nnz);
-        }
-        blocks.push(block);
-    }
-
-    if total_nnz < PARALLEL_CSR_COPY_MIN_NNZ {
-        let mut indices = Vec::with_capacity(total_nnz);
-        let mut values = Vec::with_capacity(total_nnz);
-        for block in blocks {
-            indices.extend_from_slice(&block.indices);
-            values.extend_from_slice(&block.values);
-        }
-        return Ok(SparseKernelWeights {
-            n_query_rows: n_query,
-            n_train_rows: n_train,
-            indptr,
-            indices,
-            values,
-        });
-    }
-
-    // Dynamic parallel Pass-2 CSR scatter + parallel block deallocation: `vec![0; total_nnz]`
-    // allocates zeroed virtual pages in O(1) via `calloc`/`mmap` for large buffers, while workers
-    // dynamically claim block slices to touch/copy and drop `BlockCsr`s without P/E tail stalls.
-    let mut indices = vec![0u32; total_nnz];
-    let mut values = vec![0.0_f64; total_nnz];
-    type CopyTask<'a> = Mutex<Option<(BlockCsr, &'a mut [u32], &'a mut [f64])>>;
-    let mut copy_tasks: Vec<CopyTask<'_>> = Vec::with_capacity(n_blocks);
-    let mut rest_idx = indices.as_mut_slice();
-    let mut rest_val = values.as_mut_slice();
-    for blk in blocks {
-        let len = blk.indices.len();
-        let (my_idx, tail_idx) = rest_idx.split_at_mut(len);
-        let (my_val, tail_val) = rest_val.split_at_mut(len);
-        rest_idx = tail_idx;
-        rest_val = tail_val;
-        copy_tasks.push(Mutex::new(Some((blk, my_idx, my_val))));
-    }
-
-    let next_copy = AtomicUsize::new(0);
-    pool.broadcast_up_to(n_parts.min(n_blocks), |_tid, _| {
-        loop {
-            let b = next_copy.fetch_add(1, AtomicOrdering::Relaxed);
-            if b >= copy_tasks.len() {
-                break;
-            }
-            let taken = copy_tasks[b]
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
-            if let Some((blk, dst_idx, dst_val)) = taken {
-                dst_idx.copy_from_slice(&blk.indices);
-                dst_val.copy_from_slice(&blk.values);
-                // `blk` drops here on the worker thread, parallelizing chunk deallocation.
-            }
-        }
-    });
-
-    Ok(SparseKernelWeights {
-        n_query_rows: n_query,
-        n_train_rows: n_train,
-        indptr,
-        indices,
-        values,
-    })
+    let mut out = SparseKernelWeights::empty(mem.n_train_rows());
+    eval_kernel_weights_block_into(
+        ensemble,
+        trees_stride,
+        Some(mem),
+        view,
+        &mut out,
+        pool,
+        context,
+    )?;
+    Ok(out)
 }

@@ -14,10 +14,12 @@ use arborsum_core::{
 };
 use arborsum_forest::{
     ClassificationCriterion, ExactCustomForestBuilder, ExactCustomForestWorkspace,
-    ExactForestWorkspace, ExactSplitRule, ForestBuilderWorkspace, HonestConfig,
-    IsolationBuilderWorkspace, IsolationForest, IsolationForestConfig, MaxFeatures,
-    NodeSplitContext, NumericalSplitChoice, RandomForestClassifier, RandomForestConfig,
-    RandomForestRegressor, SortedNumericalFeature, SubsampleSpec, TreeSampleSplit,
+    ExactForestWorkspace, ExactSplitRule, FeatureHistogramView, ForestBuilderWorkspace,
+    HistogramCustomForestBuilder, HistogramNodeContext, HistogramSplitChoice, HistogramSplitKind,
+    HistogramSplitRule, HonestConfig, IdentityRelabeler, IsolationBuilderWorkspace,
+    IsolationForest, IsolationForestConfig, KernelWeightsWorkspace, MaxFeatures, NodeSplitContext,
+    NumericalSplitChoice, RandomForestClassifier, RandomForestConfig, RandomForestRegressor,
+    SortedNumericalFeature, SparseKernelWeights, SubsampleSpec, TreeSampleSplit,
 };
 
 struct CountingAllocator;
@@ -701,5 +703,433 @@ fn m7_t10_zero_heap_allocations_across_forest_builders_isolation_and_batch_infer
         });
         let sum_alpha: f64 = alpha.iter().sum();
         assert!((sum_alpha - 1.0).abs() < 1e-12);
+    }
+
+    // K. Zero-allocation `ForestBuilderWorkspace` multiclass `K = 3, 4, 7`
+    //    (`mtry = All` subtraction & `mtry = Sqrt` 1-slot, `Gini` & `Entropy`) on `1T` & `4T`.
+    for &k in &[3usize, 4, 7] {
+        let mut mc_rng = Xoshiro256PlusPlus::from_seed(0x6B40 + k as u64);
+        let mc_targets: Vec<f32> = (0..cat_synth.n_rows)
+            .map(|i| ((i + mc_rng.next_usize_below(k)) % k) as f32)
+            .collect();
+        for &(crit_name, crit) in &[
+            ("Gini", ClassificationCriterion::Gini),
+            ("Entropy", ClassificationCriterion::Entropy),
+        ] {
+            for &(mf_name, mf) in &[
+                ("mtry=All", MaxFeatures::All),
+                ("mtry=Sqrt", MaxFeatures::Sqrt),
+            ] {
+                let mut ws = ForestBuilderWorkspace::try_new_classification(
+                    &cat_ds,
+                    &cat_mappers,
+                    &mc_targets,
+                    None,
+                    crit,
+                    8,
+                    Some(7),
+                    2,
+                    2,
+                    mf,
+                    true,
+                    None,
+                    710 + k as u64,
+                    4,
+                )
+                .unwrap();
+                let l1 = assert_zero_alloc(&format!("MC K={k} {crit_name} {mf_name} 1T"), || {
+                    ws.build_trees_zero_alloc(&cat_ds, &cat_mappers, &pool1)
+                        .unwrap()
+                });
+                let l4 = assert_zero_alloc(&format!("MC K={k} {crit_name} {mf_name} 4T"), || {
+                    ws.build_trees_zero_alloc(&cat_ds, &cat_mappers, &pool4)
+                        .unwrap()
+                });
+                assert!(l1 >= 8);
+                assert_eq!(l1, l4);
+            }
+        }
+    }
+
+    // L. Zero-allocation `KernelWeightsWorkspace` & `sparse_kernel_weights_into` across:
+    //    Regression, Multiclass (`K = 4`, `trees_stride = 4`), Honest RF, `ExactCustom`,
+    //    and `HistogramCustom` on `1T` (`seq`) and `4T` (`pool`) — BOTH Call #1 (when sized via
+    //    `try_for_membership` + `SparseKernelWeights::with_capacity`) AND post-warmup!
+    {
+        let q_rows = 256usize;
+        let reg_q = RowMajorView::try_new(
+            &reg_synth.features[..q_rows * reg_synth.n_cols],
+            q_rows,
+            reg_synth.n_cols,
+        )
+        .unwrap();
+        let cat_q = RowMajorView::try_new(
+            &cat_synth.features[..q_rows * cat_synth.n_cols],
+            q_rows,
+            cat_synth.n_cols,
+        )
+        .unwrap();
+
+        // 1. Regression RF
+        let rf_reg = RandomForestRegressor::new(
+            RandomForestConfig::default()
+                .with_n_trees(16)
+                .with_max_depth(6)
+                .with_leaf_membership(true)
+                .with_threads(4)
+                .with_seed(711),
+        )
+        .unwrap()
+        .fit_row_major_f32(reg_view, &reg_synth.targets)
+        .unwrap();
+        let max_nnz_reg = q_rows * reg_synth.n_rows;
+        let mut ws_reg_call1 = KernelWeightsWorkspace::try_for_membership(
+            rf_reg.leaf_membership().unwrap(),
+            q_rows,
+            4,
+        )
+        .unwrap();
+        let mut out_reg_call1 =
+            SparseKernelWeights::with_capacity(q_rows, max_nnz_reg, reg_synth.n_rows);
+        assert_zero_alloc("RF reg kernel_weights Call #1 4T", || {
+            rf_reg
+                .kernel_weights_block_with_workspace_into(
+                    RowBlockView::from(reg_q),
+                    &mut ws_reg_call1,
+                    &mut out_reg_call1,
+                    &pool4,
+                )
+                .unwrap();
+        });
+        assert_eq!(out_reg_call1.n_query_rows(), q_rows);
+
+        let mut ws_reg_seq1 = KernelWeightsWorkspace::try_for_membership(
+            rf_reg.leaf_membership().unwrap(),
+            q_rows,
+            1,
+        )
+        .unwrap();
+        let mut out_reg_seq1 =
+            SparseKernelWeights::with_capacity(q_rows, max_nnz_reg, reg_synth.n_rows);
+        assert_zero_alloc("RF reg kernel_weights Call #1 seq", || {
+            rf_reg
+                .kernel_weights_block_seq_with_workspace_into(
+                    RowBlockView::from(reg_q),
+                    &mut ws_reg_seq1,
+                    &mut out_reg_seq1,
+                )
+                .unwrap();
+        });
+        assert_eq!(out_reg_seq1, out_reg_call1);
+
+        // Warmup + post-warmup reuse with `try_new` + `SparseKernelWeights::empty`
+        let mut ws_reg_warm = KernelWeightsWorkspace::try_new(reg_synth.n_rows, 16, 4).unwrap();
+        let mut out_reg_warm = SparseKernelWeights::empty(reg_synth.n_rows);
+        rf_reg
+            .kernel_weights_block_with_workspace_into(
+                RowBlockView::from(reg_q),
+                &mut ws_reg_warm,
+                &mut out_reg_warm,
+                &pool4,
+            )
+            .unwrap();
+        assert_zero_alloc("RF reg kernel_weights post-warmup 4T", || {
+            rf_reg
+                .kernel_weights_block_with_workspace_into(
+                    RowBlockView::from(reg_q),
+                    &mut ws_reg_warm,
+                    &mut out_reg_warm,
+                    &pool4,
+                )
+                .unwrap();
+        });
+        assert_zero_alloc("RF reg kernel_weights post-warmup seq", || {
+            rf_reg
+                .kernel_weights_block_seq_with_workspace_into(
+                    RowBlockView::from(reg_q),
+                    &mut ws_reg_warm,
+                    &mut out_reg_warm,
+                )
+                .unwrap();
+        });
+
+        // 2. Multiclass RF (`K = 4`, `trees_stride = 4`)
+        let rf_mc4 = RandomForestClassifier::new(
+            RandomForestConfig::default()
+                .with_n_trees(16)
+                .with_max_depth(6)
+                .with_leaf_membership(true)
+                .with_threads(4)
+                .with_seed(712),
+            ClassificationCriterion::Gini,
+        )
+        .unwrap()
+        .fit_quantized(&cat_ds, &cat_mappers, &cat_mc_targets, None)
+        .unwrap();
+        let mut ws_mc4 = rf_mc4.allocate_kernel_weights_workspace(q_rows, 4).unwrap();
+        let mut out_mc4 =
+            SparseKernelWeights::with_capacity(q_rows, q_rows * cat_synth.n_rows, cat_synth.n_rows);
+        assert_zero_alloc("RF MC K=4 kernel_weights Call #1 4T", || {
+            rf_mc4
+                .kernel_weights_block_with_workspace_into(
+                    RowBlockView::from(cat_q),
+                    &mut ws_mc4,
+                    &mut out_mc4,
+                    &pool4,
+                )
+                .unwrap();
+        });
+        assert_zero_alloc("RF MC K=4 kernel_weights post-warmup seq", || {
+            rf_mc4
+                .kernel_weights_block_seq_with_workspace_into(
+                    RowBlockView::from(cat_q),
+                    &mut ws_mc4,
+                    &mut out_mc4,
+                )
+                .unwrap();
+        });
+
+        // 3. Honest RF
+        let rf_hon = RandomForestRegressor::new(
+            RandomForestConfig::default()
+                .with_n_trees(16)
+                .with_max_depth(6)
+                .with_leaf_membership(true)
+                .with_honesty(HonestConfig::default())
+                .with_threads(4)
+                .with_seed(713),
+        )
+        .unwrap()
+        .fit_row_major_f32(reg_view, &reg_synth.targets)
+        .unwrap();
+        let mut ws_hon = rf_hon.allocate_kernel_weights_workspace(q_rows, 4).unwrap();
+        let mut out_hon =
+            SparseKernelWeights::with_capacity(q_rows, q_rows * reg_synth.n_rows, reg_synth.n_rows);
+        assert_zero_alloc("Honest RF kernel_weights Call #1 4T", || {
+            rf_hon
+                .kernel_weights_block_with_workspace_into(
+                    RowBlockView::from(reg_q),
+                    &mut ws_hon,
+                    &mut out_hon,
+                    &pool4,
+                )
+                .unwrap();
+        });
+        assert_zero_alloc("Honest RF kernel_weights post-warmup seq", || {
+            rf_hon
+                .kernel_weights_block_seq_with_workspace_into(
+                    RowBlockView::from(reg_q),
+                    &mut ws_hon,
+                    &mut out_hon,
+                )
+                .unwrap();
+        });
+
+        // 4. ExactCustom forest
+        struct SimpleExactRule {
+            targets: Vec<f64>,
+        }
+        impl ExactSplitRule for SimpleExactRule {
+            type Scratch = Vec<f64>;
+            type Error = &'static str;
+
+            fn make_scratch(&self, max_node_samples: usize) -> Result<Self::Scratch, Self::Error> {
+                Ok(vec![0.0; max_node_samples])
+            }
+            fn prepare_node(
+                &self,
+                _node: &NodeSplitContext<'_>,
+                _scratch: &mut Self::Scratch,
+            ) -> Result<bool, Self::Error> {
+                Ok(true)
+            }
+            fn score_feature(
+                &self,
+                node: &NodeSplitContext<'_>,
+                feature: &SortedNumericalFeature<'_>,
+                scratch: &mut Self::Scratch,
+            ) -> Result<Option<NumericalSplitChoice>, Self::Error> {
+                let n_fin = feature.finite_local_order.len();
+                let mut total_s = 0.0;
+                for i in 0..n_fin {
+                    let lp = feature.finite_local_order[i] as usize;
+                    let r = node.structure_rows[lp] as usize;
+                    total_s += self.targets[r];
+                    scratch[i] = total_s;
+                }
+                let min_l = node.min_samples_leaf as usize;
+                let mut best: Option<NumericalSplitChoice> = None;
+                let missing_left = if feature.missing_local_positions.is_empty() {
+                    None
+                } else {
+                    Some(true)
+                };
+                for &cut_u32 in feature.distinct_cut_ends {
+                    let k = cut_u32 as usize;
+                    if k < min_l || n_fin - k < min_l {
+                        continue;
+                    }
+                    let sl = scratch[k - 1];
+                    let sr = total_s - sl;
+                    let d = sl / (k as f64) - sr / ((n_fin - k) as f64);
+                    let score = (k as f64) * ((n_fin - k) as f64) * d * d / (n_fin as f64);
+                    if score > 1e-12 && best.is_none_or(|b| score > b.score) {
+                        best = Some(NumericalSplitChoice {
+                            finite_left_len: cut_u32,
+                            missing_left,
+                            score,
+                        });
+                    }
+                }
+                Ok(best)
+            }
+        }
+        let y_f64: Vec<f64> = reg_synth.targets.iter().map(|&y| f64::from(y)).collect();
+        let rows_all: Vec<u32> = (0..reg_synth.n_rows as u32).collect();
+        let exact_splits = vec![TreeSampleSplit::InBag { rows: &rows_all }; 16];
+        let exact_model = ExactCustomForestBuilder::new(16)
+            .with_max_depth(5)
+            .with_min_samples_leaf(4)
+            .with_max_features(MaxFeatures::Sqrt)
+            .with_leaf_membership(true)
+            .with_seed(714)
+            .fit_block_with_pool(
+                RowBlockView::from(reg_view),
+                &exact_splits,
+                &SimpleExactRule {
+                    targets: y_f64.clone(),
+                },
+                None,
+                Some(&y_f64),
+                &pool4,
+            )
+            .unwrap();
+        let mut ws_exact = exact_model
+            .allocate_kernel_weights_workspace(q_rows, 4)
+            .unwrap();
+        let mut out_exact =
+            SparseKernelWeights::with_capacity(q_rows, q_rows * reg_synth.n_rows, reg_synth.n_rows);
+        assert_zero_alloc("ExactCustom kernel_weights Call #1 4T", || {
+            exact_model
+                .kernel_weights_block_with_workspace_into(
+                    RowBlockView::from(reg_q),
+                    &mut ws_exact,
+                    &mut out_exact,
+                    &pool4,
+                )
+                .unwrap();
+        });
+        assert_zero_alloc("ExactCustom kernel_weights post-warmup seq", || {
+            exact_model
+                .kernel_weights_block_seq_with_workspace_into(
+                    RowBlockView::from(reg_q),
+                    &mut ws_exact,
+                    &mut out_exact,
+                )
+                .unwrap();
+        });
+
+        // 5. HistogramCustom forest
+        struct SimpleHistRule;
+        impl HistogramSplitRule for SimpleHistRule {
+            type Scratch = ();
+            type Error = &'static str;
+
+            fn make_scratch(&self, _max_feature_bins: usize) -> Result<Self::Scratch, Self::Error> {
+                Ok(())
+            }
+            fn score_histogram(
+                &self,
+                node: &HistogramNodeContext<'_>,
+                feature: &FeatureHistogramView<'_>,
+                _ctx: &(),
+                _cat_bitset_out: &mut [u64],
+                _scratch: &mut Self::Scratch,
+            ) -> Result<Option<HistogramSplitChoice>, Self::Error> {
+                let k_fin = usize::from(feature.meta.num_non_missing_bins());
+                let miss_cnt = feature
+                    .meta
+                    .missing_bin
+                    .map_or(0u32, |mb| feature.counts[usize::from(mb)]);
+                let sample_count = node.structure_rows.len() as u32;
+                let fin_cnt = sample_count.saturating_sub(miss_cnt);
+                let mut best: Option<HistogramSplitChoice> = None;
+                let mut ls = 0.0_f64;
+                let mut lw = 0.0_f64;
+                let mut lc = 0u32;
+                let tot_s = node.sum_grad;
+                let tot_w = node.sum_hess;
+                for b in 0..k_fin.saturating_sub(1) {
+                    lc += feature.counts[b];
+                    lw += feature.bins[b].sum_hess;
+                    ls += feature.bins[b].sum_grad;
+                    let rc = fin_cnt.saturating_sub(lc);
+                    let r_tot = rc + miss_cnt;
+                    let rw = tot_w - lw;
+                    if lc < node.min_samples_leaf
+                        || r_tot < node.min_samples_leaf
+                        || lw <= 0.0
+                        || rw <= 0.0
+                    {
+                        continue;
+                    }
+                    let rs = tot_s - ls;
+                    let d = ls / lw - rs / rw;
+                    let score = (lw * rw / tot_w) * d * d;
+                    if score > 1e-12 && best.is_none_or(|prev| score > prev.score) {
+                        best = Some(HistogramSplitChoice {
+                            kind: HistogramSplitKind::Numerical {
+                                threshold_bin: b as u16,
+                            },
+                            default_left: Some(false),
+                            score,
+                        });
+                    }
+                }
+                Ok(best)
+            }
+        }
+        let hist_model = HistogramCustomForestBuilder::new(16)
+            .with_max_depth(5)
+            .with_min_samples_leaf(4)
+            .with_max_features(MaxFeatures::Sqrt)
+            .with_leaf_membership(true)
+            .with_seed(715)
+            .fit_quantized_with_pool(
+                &reg_ds,
+                &reg_mappers,
+                &SimpleHistRule,
+                &IdentityRelabeler,
+                &(),
+                None,
+                None,
+                Some(&y_f64),
+                &pool4,
+            )
+            .unwrap();
+        let mut ws_hist = hist_model
+            .allocate_kernel_weights_workspace(q_rows, 4)
+            .unwrap();
+        let mut out_hist =
+            SparseKernelWeights::with_capacity(q_rows, q_rows * reg_synth.n_rows, reg_synth.n_rows);
+        assert_zero_alloc("HistogramCustom kernel_weights Call #1 4T", || {
+            hist_model
+                .kernel_weights_block_with_workspace_into(
+                    RowBlockView::from(reg_q),
+                    &mut ws_hist,
+                    &mut out_hist,
+                    &pool4,
+                )
+                .unwrap();
+        });
+        assert_zero_alloc("HistogramCustom kernel_weights post-warmup seq", || {
+            hist_model
+                .kernel_weights_block_seq_with_workspace_into(
+                    RowBlockView::from(reg_q),
+                    &mut ws_hist,
+                    &mut out_hist,
+                )
+                .unwrap();
+        });
     }
 }

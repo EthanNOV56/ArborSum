@@ -144,7 +144,9 @@ pub use isolation::{
     FittedIsolationForest, IsolationBuilderWorkspace, IsolationForest,
     anomaly_score_from_mean_path, average_path_length,
 };
-pub use membership::{ForestLeafMembership, SparseKernelWeights, WeightedQuantileWorkspace};
+pub use membership::{
+    ForestLeafMembership, KernelWeightsWorkspace, SparseKernelWeights, WeightedQuantileWorkspace,
+};
 pub use models::{
     CartClassifier, CartRegressor, ExtraTreesClassifier, ExtraTreesRegressor, FittedCartClassifier,
     FittedCartRegressor, FittedExtraTreesClassifier, FittedExtraTreesRegressor,
@@ -182,6 +184,7 @@ mod tests {
         assert_send_sync::<FittedExactCustomForest>();
         assert_send_sync::<FittedHistogramCustomForest>();
         assert_send_sync::<ForestLeafMembership>();
+        assert_send_sync::<KernelWeightsWorkspace>();
         assert_send_sync::<SparseKernelWeights>();
         assert_send_sync::<WeightedQuantileWorkspace>();
         assert_send_sync::<SamplingStrategy>();

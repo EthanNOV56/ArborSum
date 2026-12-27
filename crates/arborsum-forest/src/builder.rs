@@ -19,17 +19,20 @@
 
 use std::sync::Mutex;
 
-use arborsum_core::kernels::{axpy, neumaier_sum, scal};
+use arborsum_core::kernels::{
+    axpy, build_forest_bundle_subfeature_class_hist_indexed,
+    build_forest_column_class_hist_indexed, gather_forest_class_samples_indexed, neumaier_sum,
+    scal, subtract_forest_class_histograms_in_place,
+};
 use arborsum_core::{
     AlignedVec, ArborError, BinMapperKind, BinMappers, BundledColumn, CacheLineAligned,
-    DataPartition, DeterminismConfig, DoubleIndexBuf, ExecutionGroup, FeatureBundle, FeatureColumn,
-    FeatureColumnMeta, FeatureKind, FeatureSplit, FlatTree, FloatSlice, GradHess, GradHessF64,
-    GradHessPrecision, GradSample, HistBin, HistogramPool, KernelBackend, LEAF_NODE_INDEX,
-    LeafHistLayout, NodeRange, OrderedGradBuf, OrderedGradBufF64, PerThreadScratch, PostTransform,
-    QuantizedDataset, Result, SplitDecision, SplitKind, SubtractionStatus, ThreadPool,
-    TreeEnsemble, TreeNode, TreeNodeStat, Xoshiro256PlusPlus, build_column_histogram_indexed,
-    build_column_histogram_indexed_f64, canonicalize_f64, gather_ordered_grads,
-    gather_ordered_grads_f64, subtract_histograms_in_place,
+    DataPartition, DeterminismConfig, DoubleIndexBuf, ExecutionGroup, FeatureBundle, FeatureKind,
+    FeatureSplit, FlatTree, FloatSlice, GradHess, GradHessF64, GradHessPrecision, GradSample,
+    HistBin, HistogramPool, KernelBackend, LEAF_NODE_INDEX, LeafHistLayout, NodeRange,
+    OrderedGradBuf, OrderedGradBufF64, PerThreadScratch, PostTransform, QuantizedDataset, Result,
+    SplitDecision, SplitKind, SubtractionStatus, ThreadPool, TreeEnsemble, TreeNode, TreeNodeStat,
+    Xoshiro256PlusPlus, build_column_histogram_indexed, build_column_histogram_indexed_f64,
+    canonicalize_f64, gather_ordered_grads, gather_ordered_grads_f64, subtract_histograms_in_place,
 };
 
 use crate::config::{
@@ -325,7 +328,12 @@ impl ClassHistPool {
     }
 
     /// In-place guarded subtraction: `parent_slot -= small_slot`.
-    fn subtract_in_place(&mut self, parent_slot: usize, small_slot: usize) -> SubtractionStatus {
+    fn subtract_in_place(
+        &mut self,
+        parent_slot: usize,
+        small_slot: usize,
+        backend: KernelBackend,
+    ) -> Result<SubtractionStatus> {
         debug_assert!(parent_slot != small_slot);
         debug_assert!(parent_slot < self.num_slots && small_slot < self.num_slots);
         let k = self.num_classes;
@@ -338,51 +346,9 @@ impl ClassHistPool {
         let (p_cnt, s_cnt) =
             split_two_disjoint(&mut self.counts, bin_stride, parent_slot, small_slot);
 
-        let mut needs_recompute = false;
-        for b in 0..bin_stride {
-            let pc = p_cnt[b];
-            let sc = s_cnt[b];
-            if pc < sc {
-                return SubtractionStatus::NeedsRecompute;
-            }
-            let dc = pc - sc;
-            p_cnt[b] = dc;
-            let off = b * k;
-            if dc == 0 {
-                p_w[off..off + k].fill(0.0);
-                p_cc[off..off + k].fill(0);
-            } else {
-                for c in 0..k {
-                    let idx = off + c;
-                    let pcc = p_cc[idx];
-                    let scc = s_cc[idx];
-                    if pcc < scc {
-                        return SubtractionStatus::NeedsRecompute;
-                    }
-                    let dcc = pcc - scc;
-                    p_cc[idx] = dcc;
-                    if dcc == 0 {
-                        p_w[idx] = 0.0;
-                    } else {
-                        let pv = p_w[idx];
-                        let sv = s_w[idx];
-                        let dv = pv - sv;
-                        p_w[idx] = dv;
-                        if dv < 0.0
-                            || (pv > 0.0 && sv > 0.0 && pv.max(sv) > CANCELLATION_RATIO_LIMIT * dv)
-                        {
-                            needs_recompute = true;
-                        }
-                    }
-                }
-            }
-        }
-
-        if needs_recompute {
-            SubtractionStatus::NeedsRecompute
-        } else {
-            SubtractionStatus::Exact
-        }
+        subtract_forest_class_histograms_in_place(
+            p_w, p_cc, p_cnt, s_w, s_cc, s_cnt, bin_stride, k, backend,
+        )
     }
 }
 
@@ -710,6 +676,7 @@ struct ForestSharedContext<'a> {
     max_feature_bins: usize,
     max_cat_bins: usize,
     cat_words_cap: usize,
+    kernel_backend: KernelBackend,
 }
 
 impl<'a> ForestSharedContext<'a> {
@@ -835,6 +802,8 @@ impl<'a> ForestSharedContext<'a> {
             None => (None, None),
         };
 
+        let kernel_backend = KernelBackend::Auto.resolve()?;
+
         Ok(Self {
             dataset,
             mappers,
@@ -862,6 +831,7 @@ impl<'a> ForestSharedContext<'a> {
             max_feature_bins,
             max_cat_bins,
             cat_words_cap,
+            kernel_backend,
         })
     }
 
@@ -901,6 +871,8 @@ struct ForestWorkerWorkspace {
     mc_single_counts: Vec<u32>,
     mc_non_mfb_w: Vec<f64>,
     mc_non_mfb_cc: Vec<u32>,
+    mc_ordered_labels: Vec<u16>,
+    mc_ordered_weights: Vec<f64>,
     mc_node_cw_arena: Vec<f64>,
     mc_node_cc_arena: Vec<u32>,
     free_slots: Vec<usize>,
@@ -1022,6 +994,17 @@ impl ForestWorkerWorkspace {
             )
         };
 
+        let mc_ordered_labels = if is_mc {
+            vec![0u16; index_cap]
+        } else {
+            Vec::new()
+        };
+        let mc_ordered_weights = if is_mc && ctx.sample_weight_f64.is_some() {
+            vec![0.0_f64; index_cap]
+        } else {
+            Vec::new()
+        };
+
         let mut free_slots = Vec::with_capacity(slot_cap);
         for s in (0..slot_cap).rev() {
             free_slots.push(s);
@@ -1119,6 +1102,8 @@ impl ForestWorkerWorkspace {
             mc_single_counts,
             mc_non_mfb_w,
             mc_non_mfb_cc,
+            mc_ordered_labels,
+            mc_ordered_weights,
             mc_node_cw_arena,
             mc_node_cc_arena,
             free_slots,
@@ -1242,6 +1227,7 @@ pub struct ForestBuilderWorkspace {
     labels: Option<Vec<u16>>,
     sample_weight_f64: Option<Vec<f64>>,
     max_nodes: usize,
+    kernel_backend: KernelBackend,
     workers: PerThreadScratch<Option<ForestWorkerWorkspace>>,
     serial_pool: ThreadPool,
 }
@@ -1577,6 +1563,7 @@ impl ForestBuilderWorkspace {
             labels: ctx.labels,
             sample_weight_f64: ctx.sample_weight_f64,
             max_nodes: ctx.max_nodes,
+            kernel_backend: ctx.kernel_backend,
             workers,
             serial_pool,
         })
@@ -1637,6 +1624,7 @@ impl ForestBuilderWorkspace {
             labels: self.labels.as_deref(),
             sample_weight_f64: self.sample_weight_f64.as_deref(),
             max_nodes: self.max_nodes,
+            kernel_backend: self.kernel_backend,
         };
         let master_rng = Xoshiro256PlusPlus::from_seed(self.spec.determinism.seed);
         let n_trees = self.spec.n_trees as usize;
@@ -1723,6 +1711,7 @@ struct ForestSharedContextRef<'a> {
     labels: Option<&'a [u16]>,
     sample_weight_f64: Option<&'a [f64]>,
     max_nodes: usize,
+    kernel_backend: KernelBackend,
 }
 
 impl ForestSharedContextRef<'_> {
@@ -1845,6 +1834,7 @@ pub(crate) fn fit_forest_quantized(
         labels: owned_ctx.labels.as_deref(),
         sample_weight_f64: owned_ctx.sample_weight_f64.as_deref(),
         max_nodes: owned_ctx.max_nodes,
+        kernel_backend: owned_ctx.kernel_backend,
     };
 
     let n_trees = spec.n_trees as usize;
@@ -2403,9 +2393,11 @@ fn build_tree_into_worker_buf(
             let eval_params = SplitEvalParams {
                 min_samples_leaf: ctx.spec.min_samples_leaf,
                 min_impurity_decrease: base_min_imp,
+                w_root: root_sum_hess,
                 inv_w_root,
                 cut_selection: ctx.spec.cut_selection,
                 allow_zero_gain_fallback,
+                kernel_backend: ctx.kernel_backend,
             };
 
             // Find best split for `node_id`.
@@ -2650,7 +2642,12 @@ fn build_tree_into_worker_buf(
                         });
                     };
                     build_full_slot_histogram(ctx, ws, small_id, small_range, small_slot, pool)?;
-                    let sub_status = subtract_full_slot_in_place(ws, parent_slot, small_slot)?;
+                    let sub_status = subtract_full_slot_in_place(
+                        ws,
+                        parent_slot,
+                        small_slot,
+                        ctx.kernel_backend,
+                    )?;
                     if sub_status == SubtractionStatus::NeedsRecompute {
                         build_full_slot_histogram(
                             ctx,
@@ -3098,13 +3095,14 @@ fn subtract_full_slot_in_place(
     ws: &mut ForestWorkerWorkspace,
     parent_slot: usize,
     small_slot: usize,
+    backend: KernelBackend,
 ) -> Result<SubtractionStatus> {
     if let Some(pool) = ws.scalar_pool.as_mut() {
         let ((p_bins, p_cnts), (s_bins, s_cnts)) =
             pool.get_two_slots_and_counts_mut(parent_slot, small_slot)?;
-        subtract_histograms_in_place(p_bins, p_cnts, s_bins, s_cnts, KernelBackend::Auto)
+        subtract_histograms_in_place(p_bins, p_cnts, s_bins, s_cnts, backend)
     } else if let Some(mc_pool) = ws.mc_pool.as_mut() {
-        Ok(mc_pool.subtract_in_place(parent_slot, small_slot))
+        mc_pool.subtract_in_place(parent_slot, small_slot, backend)
     } else {
         Err(ArborError::InvalidData {
             context: "subtract_full_slot_in_place",
@@ -3286,6 +3284,26 @@ fn build_full_slot_histogram(
             });
         };
         let n_off = node_id * num_classes;
+        let _ = gather_forest_class_samples_indexed(
+            labels,
+            ctx.sample_weight_f64,
+            indices,
+            num_classes,
+            &mut ws.mc_ordered_labels[..indices.len()],
+            if ctx.sample_weight_f64.is_some() {
+                &mut ws.mc_ordered_weights[..indices.len()]
+            } else {
+                &mut []
+            },
+            &mut ws.mc_node_cw_arena[n_off..n_off + num_classes],
+            &mut ws.mc_node_cc_arena[n_off..n_off + num_classes],
+        )?;
+        let ordered_labels = &ws.mc_ordered_labels[..indices.len()];
+        let ordered_weights = if ctx.sample_weight_f64.is_some() {
+            Some(&ws.mc_ordered_weights[..indices.len()])
+        } else {
+            None
+        };
         let node_cw = &ws.mc_node_cw_arena[n_off..n_off + num_classes];
         let node_cc = &ws.mc_node_cc_arena[n_off..n_off + num_classes];
         let Some(mc_pool) = ws.mc_pool.as_mut() else {
@@ -3304,12 +3322,14 @@ fn build_full_slot_histogram(
                     let nb = usize::from(fm.num_bins);
                     let b_start = fm.slot_offset;
                     let cw_start = b_start * num_classes;
-                    build_multiclass_unbundled_column(
+                    build_forest_column_class_hist_indexed(
                         &ctx.dataset.columns()[f],
                         &ctx.dataset.column_metas()[f],
                         indices,
-                        labels,
-                        ctx.sample_weight_f64,
+                        true,
+                        ordered_labels,
+                        ordered_weights,
+                        num_classes,
                         node_cw,
                         node_cc,
                         &mut ws.mc_non_mfb_w,
@@ -3317,6 +3337,7 @@ fn build_full_slot_histogram(
                         &mut slot_w[cw_start..cw_start + nb * num_classes],
                         &mut slot_cc[cw_start..cw_start + nb * num_classes],
                         &mut slot_cnt[b_start..b_start + nb],
+                        ctx.kernel_backend,
                     )?;
                 }
                 ExecutionGroup::Bundle { bundle_id } => {
@@ -3327,12 +3348,14 @@ fn build_full_slot_histogram(
                         let nb = usize::from(fm.num_bins);
                         let b_start = fm.slot_offset;
                         let cw_start = b_start * num_classes;
-                        build_multiclass_bundled_subfeature(
+                        build_forest_bundle_subfeature_class_hist_indexed(
                             bundle,
                             sub_idx,
                             indices,
-                            labels,
-                            ctx.sample_weight_f64,
+                            true,
+                            ordered_labels,
+                            ordered_weights,
+                            num_classes,
                             node_cw,
                             node_cc,
                             &mut ws.mc_non_mfb_w,
@@ -3340,6 +3363,7 @@ fn build_full_slot_histogram(
                             &mut slot_w[cw_start..cw_start + nb * num_classes],
                             &mut slot_cc[cw_start..cw_start + nb * num_classes],
                             &mut slot_cnt[b_start..b_start + nb],
+                            ctx.kernel_backend,
                         )?;
                     }
                 }
@@ -3586,7 +3610,7 @@ fn find_best_split_from_full_slot(
                 params,
                 rng,
                 &mut ws.split_scratch,
-            );
+            )?;
         }
     }
 
@@ -3614,7 +3638,8 @@ fn find_best_split_mtry_single_slot(
     let is_mc = num_classes >= 3;
     let indices = &ws.indices.active()[range.as_range()];
 
-    // Gather ordered grads once for this node (Regression & Binary).
+    // Gather ordered grads (Regression & Binary) or ordered class labels/weights (Multiclass)
+    // once for this node.
     if !is_mc {
         match ctx.spec.grad_hess_precision {
             GradHessPrecision::F32 => {
@@ -3648,6 +3673,28 @@ fn find_best_split_mtry_single_slot(
                 let _ = og_f64.gather_from_indices(base_gh_f64, indices)?;
             }
         }
+    } else {
+        let Some(labels) = ctx.labels else {
+            return Err(ArborError::InvalidData {
+                context: "find_best_split_mtry_single_slot",
+                reason: "missing labels".to_string(),
+            });
+        };
+        let n_off = node_id * num_classes;
+        let _ = gather_forest_class_samples_indexed(
+            labels,
+            ctx.sample_weight_f64,
+            indices,
+            num_classes,
+            &mut ws.mc_ordered_labels[..indices.len()],
+            if ctx.sample_weight_f64.is_some() {
+                &mut ws.mc_ordered_weights[..indices.len()]
+            } else {
+                &mut []
+            },
+            &mut ws.mc_node_cw_arena[n_off..n_off + num_classes],
+            &mut ws.mc_node_cc_arena[n_off..n_off + num_classes],
+        )?;
     }
 
     let use_all_ordered = ctx.mtry >= n_nt;
@@ -3770,22 +3817,24 @@ fn find_best_split_mtry_single_slot(
             let ForestTask::MulticlassClassification { criterion, .. } = ctx.task else {
                 return Ok(None);
             };
-            let Some(labels) = ctx.labels else {
-                return Err(ArborError::InvalidData {
-                    context: "find_best_split_mtry_single_slot",
-                    reason: "missing labels".to_string(),
-                });
-            };
             let n_off = node_id * num_classes;
+            let ordered_labels = &ws.mc_ordered_labels[..indices.len()];
+            let ordered_weights = if ctx.sample_weight_f64.is_some() {
+                Some(&ws.mc_ordered_weights[..indices.len()])
+            } else {
+                None
+            };
             let node_cw = &ws.mc_node_cw_arena[n_off..n_off + num_classes];
             let node_cc = &ws.mc_node_cc_arena[n_off..n_off + num_classes];
             if let Some((bundle_id, sub_idx)) = ctx.dataset.feature_bundle_location(f) {
-                build_multiclass_bundled_subfeature(
+                build_forest_bundle_subfeature_class_hist_indexed(
                     &ctx.dataset.bundles()[bundle_id as usize],
                     sub_idx as usize,
                     indices,
-                    labels,
-                    ctx.sample_weight_f64,
+                    true,
+                    ordered_labels,
+                    ordered_weights,
+                    num_classes,
                     node_cw,
                     node_cc,
                     &mut ws.mc_non_mfb_w,
@@ -3793,14 +3842,17 @@ fn find_best_split_mtry_single_slot(
                     &mut ws.mc_single_weights[..nb * num_classes],
                     &mut ws.mc_single_class_counts[..nb * num_classes],
                     &mut ws.mc_single_counts[..nb],
+                    ctx.kernel_backend,
                 )?;
             } else {
-                build_multiclass_unbundled_column(
+                build_forest_column_class_hist_indexed(
                     &ctx.dataset.columns()[f],
                     meta,
                     indices,
-                    labels,
-                    ctx.sample_weight_f64,
+                    true,
+                    ordered_labels,
+                    ordered_weights,
+                    num_classes,
                     node_cw,
                     node_cc,
                     &mut ws.mc_non_mfb_w,
@@ -3808,6 +3860,7 @@ fn find_best_split_mtry_single_slot(
                     &mut ws.mc_single_weights[..nb * num_classes],
                     &mut ws.mc_single_class_counts[..nb * num_classes],
                     &mut ws.mc_single_counts[..nb],
+                    ctx.kernel_backend,
                 )?;
             }
             evaluate_multiclass_feature(
@@ -3822,7 +3875,7 @@ fn find_best_split_mtry_single_slot(
                 params,
                 rng,
                 &mut ws.split_scratch,
-            )
+            )?
         };
 
         if non_constant {
@@ -4014,431 +4067,6 @@ fn scan_sparse_sorted_scalar<G: GradSample, GetBin, Visit>(
             }
         }
     }
-}
-
-/// Two-pointer / galloping merge between strictly ascending `sparse_rows` and monotone
-/// non-decreasing `indices` for multiclass histogram accumulation.
-#[inline]
-fn scan_sparse_sorted_rows<GetBin, Visit>(
-    sparse_rows: &[u32],
-    indices: &[u32],
-    get_bin: GetBin,
-    mut visit: Visit,
-) where
-    GetBin: Fn(usize) -> u16,
-    Visit: FnMut(u16, usize),
-{
-    if indices.is_empty() || sparse_rows.is_empty() {
-        return;
-    }
-    let first_rid = indices[0];
-    let last_rid = indices[indices.len() - 1];
-    let lo = sparse_rows.partition_point(|&r| r < first_rid);
-    let hi = lo + sparse_rows[lo..].partition_point(|&r| r <= last_rid);
-    if lo == hi {
-        return;
-    }
-
-    if (hi - lo).saturating_mul(16) < indices.len() {
-        let mut cursor = 0usize;
-        for (p, &sp_row) in sparse_rows.iter().enumerate().take(hi).skip(lo) {
-            cursor += indices[cursor..].partition_point(|&r| r < sp_row);
-            if cursor >= indices.len() {
-                break;
-            }
-            if indices[cursor] == sp_row {
-                let bin = get_bin(p);
-                while cursor < indices.len() && indices[cursor] == sp_row {
-                    visit(bin, sp_row as usize);
-                    cursor += 1;
-                }
-            }
-        }
-    } else {
-        let mut i = 0usize;
-        let mut p = lo;
-        while i < indices.len() && p < hi {
-            let rid = indices[i];
-            let sp_row = sparse_rows[p];
-            if rid < sp_row {
-                i += 1;
-            } else if rid > sp_row {
-                p += 1;
-            } else {
-                visit(get_bin(p), rid as usize);
-                i += 1;
-                if i == indices.len() || indices[i] != sp_row {
-                    p += 1;
-                }
-            }
-        }
-    }
-}
-
-/// Zero-allocation multiclass histogram builder over any unbundled [`FeatureColumn`].
-#[allow(clippy::too_many_arguments)]
-fn build_multiclass_unbundled_column(
-    column: &FeatureColumn,
-    meta: &FeatureColumnMeta,
-    indices: &[u32],
-    labels: &[u16],
-    sample_weight: Option<&[f64]>,
-    node_cw: &[f64],
-    node_cc: &[u32],
-    non_mfb_w: &mut [f64],
-    non_mfb_cc: &mut [u32],
-    out_w: &mut [f64],
-    out_cc: &mut [u32],
-    out_counts: &mut [u32],
-) -> Result<()> {
-    let k = node_cw.len();
-    let nb = usize::from(meta.num_bins);
-    out_w[..nb * k].fill(0.0);
-    out_cc[..nb * k].fill(0);
-    out_counts[..nb].fill(0);
-    if indices.is_empty() {
-        return Ok(());
-    }
-
-    match column {
-        FeatureColumn::Trivial { .. } => {
-            out_w[..k].copy_from_slice(node_cw);
-            out_cc[..k].copy_from_slice(node_cc);
-            out_counts[0] = indices.len() as u32;
-        }
-        FeatureColumn::DenseU4 { packed_bins, .. } => {
-            let packed = packed_bins.as_slice();
-            for &rid in indices {
-                let r = rid as usize;
-                let byte = packed[r >> 1];
-                let b = if (r & 1) == 0 {
-                    (byte & 0x0F) as usize
-                } else {
-                    (byte >> 4) as usize
-                };
-                let c = usize::from(labels[r]);
-                let w = sample_weight.map_or(1.0_f64, |ws| ws[r]);
-                out_w[b * k + c] += w;
-                out_cc[b * k + c] += 1;
-                out_counts[b] += 1;
-            }
-        }
-        FeatureColumn::DenseU8 { bins } => {
-            let b_slice = bins.as_slice();
-            for &rid in indices {
-                let r = rid as usize;
-                let b = usize::from(b_slice[r]);
-                let c = usize::from(labels[r]);
-                let w = sample_weight.map_or(1.0_f64, |ws| ws[r]);
-                out_w[b * k + c] += w;
-                out_cc[b * k + c] += 1;
-                out_counts[b] += 1;
-            }
-        }
-        FeatureColumn::DenseU16 { bins } => {
-            let b_slice = bins.as_slice();
-            for &rid in indices {
-                let r = rid as usize;
-                let b = usize::from(b_slice[r]);
-                let c = usize::from(labels[r]);
-                let w = sample_weight.map_or(1.0_f64, |ws| ws[r]);
-                out_w[b * k + c] += w;
-                out_cc[b * k + c] += 1;
-                out_counts[b] += 1;
-            }
-        }
-        FeatureColumn::SparseU8 {
-            row_indices,
-            bins,
-            most_freq_bin,
-            ..
-        } => {
-            let mfb = usize::from(*most_freq_bin);
-            non_mfb_w.fill(0.0);
-            non_mfb_cc.fill(0);
-            let mut non_mfb_cnt = 0u32;
-            let vals = bins.as_slice();
-            scan_sparse_sorted_rows(
-                row_indices.as_slice(),
-                indices,
-                |p| u16::from(vals[p]),
-                |bin, r| {
-                    let b = usize::from(bin);
-                    let c = usize::from(labels[r]);
-                    let w = sample_weight.map_or(1.0_f64, |ws| ws[r]);
-                    out_w[b * k + c] += w;
-                    out_cc[b * k + c] += 1;
-                    out_counts[b] += 1;
-                    non_mfb_w[c] += w;
-                    non_mfb_cc[c] += 1;
-                    non_mfb_cnt += 1;
-                },
-            );
-            reconstruct_mc_mfb(
-                mfb,
-                indices,
-                labels,
-                sample_weight,
-                node_cw,
-                node_cc,
-                non_mfb_w,
-                non_mfb_cc,
-                non_mfb_cnt,
-                out_w,
-                out_cc,
-                out_counts,
-                |r| column.bin_at(r),
-            )?;
-        }
-        FeatureColumn::SparseU16 {
-            row_indices,
-            bins,
-            most_freq_bin,
-            ..
-        } => {
-            let mfb = usize::from(*most_freq_bin);
-            non_mfb_w.fill(0.0);
-            non_mfb_cc.fill(0);
-            let mut non_mfb_cnt = 0u32;
-            let vals = bins.as_slice();
-            scan_sparse_sorted_rows(
-                row_indices.as_slice(),
-                indices,
-                |p| vals[p],
-                |bin, r| {
-                    let b = usize::from(bin);
-                    let c = usize::from(labels[r]);
-                    let w = sample_weight.map_or(1.0_f64, |ws| ws[r]);
-                    out_w[b * k + c] += w;
-                    out_cc[b * k + c] += 1;
-                    out_counts[b] += 1;
-                    non_mfb_w[c] += w;
-                    non_mfb_cc[c] += 1;
-                    non_mfb_cnt += 1;
-                },
-            );
-            reconstruct_mc_mfb(
-                mfb,
-                indices,
-                labels,
-                sample_weight,
-                node_cw,
-                node_cc,
-                non_mfb_w,
-                non_mfb_cc,
-                non_mfb_cnt,
-                out_w,
-                out_cc,
-                out_counts,
-                |r| column.bin_at(r),
-            )?;
-        }
-    }
-    Ok(())
-}
-
-/// Zero-allocation multiclass histogram builder for one sub-feature inside an EFB [`FeatureBundle`].
-#[allow(clippy::too_many_arguments)]
-fn build_multiclass_bundled_subfeature(
-    bundle: &FeatureBundle,
-    sub_idx: usize,
-    indices: &[u32],
-    labels: &[u16],
-    sample_weight: Option<&[f64]>,
-    node_cw: &[f64],
-    node_cc: &[u32],
-    non_mfb_w: &mut [f64],
-    non_mfb_cc: &mut [u32],
-    out_w: &mut [f64],
-    out_cc: &mut [u32],
-    out_counts: &mut [u32],
-) -> Result<()> {
-    let sub = bundle.sub_features()[sub_idx];
-    let k = node_cw.len();
-    let nb = usize::from(sub.num_bins);
-    let mfb = usize::from(sub.most_freq_bin);
-    let lo_eb = sub.bin_offset;
-    let hi_eb = lo_eb + sub.span();
-
-    out_w[..nb * k].fill(0.0);
-    out_cc[..nb * k].fill(0);
-    out_counts[..nb].fill(0);
-    if indices.is_empty() {
-        return Ok(());
-    }
-
-    non_mfb_w.fill(0.0);
-    non_mfb_cc.fill(0);
-    let mut non_mfb_cnt = 0u32;
-
-    match bundle.column() {
-        BundledColumn::DenseU8 { bins } => {
-            let b_slice = bins.as_slice();
-            for &rid in indices {
-                let r = rid as usize;
-                let eb = u16::from(b_slice[r]);
-                if eb >= lo_eb && eb < hi_eb {
-                    let b = usize::from(sub.decode_bin(eb));
-                    let c = usize::from(labels[r]);
-                    let w = sample_weight.map_or(1.0_f64, |ws| ws[r]);
-                    out_w[b * k + c] += w;
-                    out_cc[b * k + c] += 1;
-                    out_counts[b] += 1;
-                    non_mfb_w[c] += w;
-                    non_mfb_cc[c] += 1;
-                    non_mfb_cnt += 1;
-                }
-            }
-        }
-        BundledColumn::DenseU16 { bins } => {
-            let b_slice = bins.as_slice();
-            for &rid in indices {
-                let r = rid as usize;
-                let eb = b_slice[r];
-                if eb >= lo_eb && eb < hi_eb {
-                    let b = usize::from(sub.decode_bin(eb));
-                    let c = usize::from(labels[r]);
-                    let w = sample_weight.map_or(1.0_f64, |ws| ws[r]);
-                    out_w[b * k + c] += w;
-                    out_cc[b * k + c] += 1;
-                    out_counts[b] += 1;
-                    non_mfb_w[c] += w;
-                    non_mfb_cc[c] += 1;
-                    non_mfb_cnt += 1;
-                }
-            }
-        }
-        BundledColumn::SparseU8 {
-            row_indices, bins, ..
-        } => {
-            let vals = bins.as_slice();
-            scan_sparse_sorted_rows(
-                row_indices.as_slice(),
-                indices,
-                |p| u16::from(vals[p]),
-                |eb, r| {
-                    if eb >= lo_eb && eb < hi_eb {
-                        let b = usize::from(sub.decode_bin(eb));
-                        let c = usize::from(labels[r]);
-                        let w = sample_weight.map_or(1.0_f64, |ws| ws[r]);
-                        out_w[b * k + c] += w;
-                        out_cc[b * k + c] += 1;
-                        out_counts[b] += 1;
-                        non_mfb_w[c] += w;
-                        non_mfb_cc[c] += 1;
-                        non_mfb_cnt += 1;
-                    }
-                },
-            );
-        }
-        BundledColumn::SparseU16 {
-            row_indices, bins, ..
-        } => {
-            let vals = bins.as_slice();
-            scan_sparse_sorted_rows(
-                row_indices.as_slice(),
-                indices,
-                |p| vals[p],
-                |eb, r| {
-                    if eb >= lo_eb && eb < hi_eb {
-                        let b = usize::from(sub.decode_bin(eb));
-                        let c = usize::from(labels[r]);
-                        let w = sample_weight.map_or(1.0_f64, |ws| ws[r]);
-                        out_w[b * k + c] += w;
-                        out_cc[b * k + c] += 1;
-                        out_counts[b] += 1;
-                        non_mfb_w[c] += w;
-                        non_mfb_cc[c] += 1;
-                        non_mfb_cnt += 1;
-                    }
-                },
-            );
-        }
-    }
-
-    reconstruct_mc_mfb(
-        mfb,
-        indices,
-        labels,
-        sample_weight,
-        node_cw,
-        node_cc,
-        non_mfb_w,
-        non_mfb_cc,
-        non_mfb_cnt,
-        out_w,
-        out_cc,
-        out_counts,
-        |r| bundle.bin_at_sub(r, sub_idx),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn reconstruct_mc_mfb<BinLookupFn>(
-    mfb: usize,
-    indices: &[u32],
-    labels: &[u16],
-    sample_weight: Option<&[f64]>,
-    node_cw: &[f64],
-    node_cc: &[u32],
-    non_mfb_w: &[f64],
-    non_mfb_cc: &[u32],
-    non_mfb_cnt: u32,
-    out_w: &mut [f64],
-    out_cc: &mut [u32],
-    out_counts: &mut [u32],
-    bin_at_row: BinLookupFn,
-) -> Result<()>
-where
-    BinLookupFn: Fn(usize) -> Result<u16>,
-{
-    let k = node_cw.len();
-    let mfb_count = (indices.len() as u32).saturating_sub(non_mfb_cnt);
-    out_counts[mfb] = mfb_count;
-    let off = mfb * k;
-    if mfb_count == 0 {
-        out_w[off..off + k].fill(0.0);
-        out_cc[off..off + k].fill(0);
-        return Ok(());
-    }
-    if non_mfb_cnt == 0 {
-        out_w[off..off + k].copy_from_slice(node_cw);
-        out_cc[off..off + k].copy_from_slice(node_cc);
-        return Ok(());
-    }
-
-    let mut cancelled = false;
-    for c in 0..k {
-        let dcc = node_cc[c].saturating_sub(non_mfb_cc[c]);
-        out_cc[off + c] = dcc;
-        if dcc == 0 {
-            out_w[off + c] = 0.0;
-        } else {
-            let p = node_cw[c];
-            let s = non_mfb_w[c];
-            let d = p - s;
-            out_w[off + c] = d;
-            if d < 0.0 || (p > 0.0 && s > 0.0 && p.max(s) > CANCELLATION_RATIO_LIMIT * d) {
-                cancelled = true;
-            }
-        }
-    }
-
-    if cancelled {
-        out_w[off..off + k].fill(0.0);
-        out_cc[off..off + k].fill(0);
-        for &rid in indices {
-            let r = rid as usize;
-            if usize::from(bin_at_row(r)?) == mfb {
-                let c = usize::from(labels[r]);
-                let w = sample_weight.map_or(1.0_f64, |ws| ws[r]);
-                out_w[off + c] += w;
-                out_cc[off + c] += 1;
-            }
-        }
-    }
-
-    Ok(())
 }
 
 /// Compiles DFS `ws.build_nodes` into BFS topological order (`0 < lc < rc < n_nodes`) inside

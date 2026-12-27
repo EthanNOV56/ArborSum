@@ -19,6 +19,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod forest_hist;
 pub mod histogram;
 pub mod math;
 pub mod objective;
@@ -307,6 +308,14 @@ pub fn transpose_row_to_col_widening<T: FloatElement>(
         .map_err(|e| ArborError::matrix(CTX, e))
 }
 
+pub use forest_hist::{
+    ForestClassificationCriterion, ForestNumericalFallbackWinner, ForestNumericalSplitScanResult,
+    ForestNumericalSplitWinner, build_forest_bundle_subfeature_class_hist_contiguous,
+    build_forest_bundle_subfeature_class_hist_indexed, build_forest_column_class_hist_contiguous,
+    build_forest_column_class_hist_indexed, gather_forest_class_samples_indexed,
+    reconstruct_forest_class_most_freq_bin, scan_forest_multiclass_numerical_split,
+    subtract_forest_class_histograms_in_place,
+};
 pub use histogram::{
     DENSE_U16_MAX_4BUF_BINS, FeatureHistSlotMeta, KernelBackend, LeafHistLayout, SubtractionStatus,
     UnconstrainedSplitWinner, build_column_histogram_contiguous,

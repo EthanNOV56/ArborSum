@@ -30,7 +30,9 @@ use crate::config::{
 use crate::exact::fit_forest_exact;
 use crate::impurity::{CutSelection, bitset_contains};
 use crate::membership::{
-    ForestLeafMembership, PARALLEL_KERNEL_MIN_WORK, SparseKernelWeights, eval_kernel_weights_block,
+    ForestLeafMembership, KernelWeightsWorkspace, PARALLEL_KERNEL_MIN_WORK, SparseKernelWeights,
+    allocate_kernel_weights_workspace_for, eval_kernel_weights_block,
+    eval_kernel_weights_block_into, eval_kernel_weights_block_with_workspace_into,
     eval_kernel_weights_row_into, eval_leaf_id_unchecked_inf,
 };
 use crate::sampling::{SamplingStrategy, TreeGroupProvenance};
@@ -850,6 +852,113 @@ macro_rules! impl_fitted_regressor_methods {
                     concat!($name, "::kernel_weights_block_seq"),
                 )
             }
+
+            /// Pre-allocates a reusable [`KernelWeightsWorkspace`] sized for this model's leaf
+            /// membership, up to `max_query_rows` queries, and `max_threads` worker threads.
+            ///
+            /// # Errors
+            /// Returns [`ArborError::InvalidConfig`] if `leaf_membership == false` or `max_threads == 0`.
+            pub fn allocate_kernel_weights_workspace(
+                &self,
+                max_query_rows: usize,
+                max_threads: usize,
+            ) -> Result<KernelWeightsWorkspace> {
+                allocate_kernel_weights_workspace_for(
+                    self.core.leaf_membership.as_ref(),
+                    max_query_rows,
+                    max_threads,
+                )
+            }
+
+            /// Evaluates sparse CSR kernel weights into reusable `out` using pre-allocated
+            /// `workspace` and `pool` with zero heap allocations.
+            ///
+            /// # Errors
+            /// Fails closed on missing `leaf_membership`, workspace mismatch, shape, or float errors.
+            pub fn kernel_weights_block_with_workspace_into(
+                &self,
+                view: RowBlockView<'_>,
+                workspace: &mut KernelWeightsWorkspace,
+                out: &mut SparseKernelWeights,
+                pool: &ThreadPool,
+            ) -> Result<()> {
+                eval_kernel_weights_block_with_workspace_into(
+                    &self.core.ensemble,
+                    1,
+                    self.core.leaf_membership.as_ref(),
+                    view,
+                    workspace,
+                    out,
+                    Some(pool),
+                    concat!($name, "::kernel_weights_block_with_workspace_into"),
+                )
+            }
+
+            /// Pool-free sequential sparse CSR kernel weight evaluation into reusable `out` using
+            /// pre-allocated `workspace` with zero heap allocations.
+            ///
+            /// # Errors
+            /// Fails closed on missing `leaf_membership`, workspace mismatch, shape, or float errors.
+            pub fn kernel_weights_block_seq_with_workspace_into(
+                &self,
+                view: RowBlockView<'_>,
+                workspace: &mut KernelWeightsWorkspace,
+                out: &mut SparseKernelWeights,
+            ) -> Result<()> {
+                eval_kernel_weights_block_with_workspace_into(
+                    &self.core.ensemble,
+                    1,
+                    self.core.leaf_membership.as_ref(),
+                    view,
+                    workspace,
+                    out,
+                    None,
+                    concat!($name, "::kernel_weights_block_seq_with_workspace_into"),
+                )
+            }
+
+            /// Evaluates sparse CSR kernel weights in parallel over `pool` into reusable `out`
+            /// without requiring an explicit [`KernelWeightsWorkspace`].
+            ///
+            /// # Errors
+            /// Fails closed on missing `leaf_membership`, shape, or float errors.
+            pub fn kernel_weights_block_into(
+                &self,
+                view: RowBlockView<'_>,
+                out: &mut SparseKernelWeights,
+                pool: &ThreadPool,
+            ) -> Result<()> {
+                eval_kernel_weights_block_into(
+                    &self.core.ensemble,
+                    1,
+                    self.core.leaf_membership.as_ref(),
+                    view,
+                    out,
+                    Some(pool),
+                    concat!($name, "::kernel_weights_block_into"),
+                )
+            }
+
+            /// Pool-free sequential sparse CSR kernel weight evaluation into reusable `out`
+            /// without requiring an explicit [`KernelWeightsWorkspace`].
+            ///
+            /// # Errors
+            /// Fails closed on missing `leaf_membership`, shape, or float errors.
+            pub fn kernel_weights_block_seq_into(
+                &self,
+                view: RowBlockView<'_>,
+                out: &mut SparseKernelWeights,
+            ) -> Result<()> {
+                eval_kernel_weights_block_into(
+                    &self.core.ensemble,
+                    1,
+                    self.core.leaf_membership.as_ref(),
+                    view,
+                    out,
+                    None,
+                    concat!($name, "::kernel_weights_block_seq_into"),
+                )
+            }
         }
     };
 }
@@ -1214,6 +1323,113 @@ macro_rules! impl_fitted_classifier_methods {
                     view,
                     None,
                     concat!($name, "::kernel_weights_block_seq"),
+                )
+            }
+
+            /// Pre-allocates a reusable [`KernelWeightsWorkspace`] sized for this model's leaf
+            /// membership, up to `max_query_rows` queries, and `max_threads` worker threads.
+            ///
+            /// # Errors
+            /// Returns [`ArborError::InvalidConfig`] if `leaf_membership == false` or `max_threads == 0`.
+            pub fn allocate_kernel_weights_workspace(
+                &self,
+                max_query_rows: usize,
+                max_threads: usize,
+            ) -> Result<KernelWeightsWorkspace> {
+                allocate_kernel_weights_workspace_for(
+                    self.core.leaf_membership.as_ref(),
+                    max_query_rows,
+                    max_threads,
+                )
+            }
+
+            /// Evaluates sparse CSR kernel weights into reusable `out` using pre-allocated
+            /// `workspace` and `pool` with zero heap allocations.
+            ///
+            /// # Errors
+            /// Fails closed on missing `leaf_membership`, workspace mismatch, shape, or float errors.
+            pub fn kernel_weights_block_with_workspace_into(
+                &self,
+                view: RowBlockView<'_>,
+                workspace: &mut KernelWeightsWorkspace,
+                out: &mut SparseKernelWeights,
+                pool: &ThreadPool,
+            ) -> Result<()> {
+                eval_kernel_weights_block_with_workspace_into(
+                    &self.core.ensemble,
+                    self.core.trees_stride(),
+                    self.core.leaf_membership.as_ref(),
+                    view,
+                    workspace,
+                    out,
+                    Some(pool),
+                    concat!($name, "::kernel_weights_block_with_workspace_into"),
+                )
+            }
+
+            /// Pool-free sequential sparse CSR kernel weight evaluation into reusable `out` using
+            /// pre-allocated `workspace` with zero heap allocations.
+            ///
+            /// # Errors
+            /// Fails closed on missing `leaf_membership`, workspace mismatch, shape, or float errors.
+            pub fn kernel_weights_block_seq_with_workspace_into(
+                &self,
+                view: RowBlockView<'_>,
+                workspace: &mut KernelWeightsWorkspace,
+                out: &mut SparseKernelWeights,
+            ) -> Result<()> {
+                eval_kernel_weights_block_with_workspace_into(
+                    &self.core.ensemble,
+                    self.core.trees_stride(),
+                    self.core.leaf_membership.as_ref(),
+                    view,
+                    workspace,
+                    out,
+                    None,
+                    concat!($name, "::kernel_weights_block_seq_with_workspace_into"),
+                )
+            }
+
+            /// Evaluates sparse CSR kernel weights in parallel over `pool` into reusable `out`
+            /// without requiring an explicit [`KernelWeightsWorkspace`].
+            ///
+            /// # Errors
+            /// Fails closed on missing `leaf_membership`, shape, or float errors.
+            pub fn kernel_weights_block_into(
+                &self,
+                view: RowBlockView<'_>,
+                out: &mut SparseKernelWeights,
+                pool: &ThreadPool,
+            ) -> Result<()> {
+                eval_kernel_weights_block_into(
+                    &self.core.ensemble,
+                    self.core.trees_stride(),
+                    self.core.leaf_membership.as_ref(),
+                    view,
+                    out,
+                    Some(pool),
+                    concat!($name, "::kernel_weights_block_into"),
+                )
+            }
+
+            /// Pool-free sequential sparse CSR kernel weight evaluation into reusable `out`
+            /// without requiring an explicit [`KernelWeightsWorkspace`].
+            ///
+            /// # Errors
+            /// Fails closed on missing `leaf_membership`, shape, or float errors.
+            pub fn kernel_weights_block_seq_into(
+                &self,
+                view: RowBlockView<'_>,
+                out: &mut SparseKernelWeights,
+            ) -> Result<()> {
+                eval_kernel_weights_block_into(
+                    &self.core.ensemble,
+                    self.core.trees_stride(),
+                    self.core.leaf_membership.as_ref(),
+                    view,
+                    out,
+                    None,
+                    concat!($name, "::kernel_weights_block_seq_into"),
                 )
             }
         }
