@@ -19,34 +19,42 @@ use arborsum_bench::m2_bench::{
     M2BackendMode, M2BenchConfig, M2BenchReport, M2DeterminismMode, M2Scale, M2Suite,
     render_m2_bench_markdown, run_m2_bench,
 };
+#[cfg(unix)]
+use arborsum_bench::m3_bench::M3OracleEngine;
 use arborsum_bench::m3_bench::{
-    M3_NUMERICAL_WORKLOADS, M3BackendMode, M3BenchConfig, M3BenchReport, M3OracleEngine,
-    M3OracleRunStatus, M3Scale, M3Suite, render_m3_bench_markdown, run_m3_bench_with_env,
-    run_m3_perf_worker,
+    M3_NUMERICAL_WORKLOADS, M3BackendMode, M3BenchConfig, M3BenchReport, M3OracleRunStatus,
+    M3Scale, M3Suite, render_m3_bench_markdown, run_m3_bench_with_env, run_m3_perf_worker,
 };
 use arborsum_bench::m4_bench::{
     M4BackendMode, M4BenchConfig, M4BenchReport, M4OracleEngine, M4OracleRunStatus,
-    M4OracleWorkload, M4Scale, M4Suite, render_m4_bench_markdown, run_m4_bench_with_env,
-    run_m4_perf_worker,
+    M4OracleWorkload, M4Scale, M4Suite, run_m4_bench_with_env,
 };
+#[cfg(unix)]
+use arborsum_bench::m4_bench::{render_m4_bench_markdown, run_m4_perf_worker};
 use arborsum_bench::m5_bench::{
     M5_MONOTONE_CHECK_PAIRS, M5BenchConfig, M5BenchReport, M5Engine, M5RunStatus, M5Scale, M5Suite,
-    render_m5_bench_markdown, run_m5_bench_with_env, run_m5_perf_worker,
+    run_m5_bench_with_env,
 };
+#[cfg(unix)]
+use arborsum_bench::m5_bench::{render_m5_bench_markdown, run_m5_perf_worker};
 use arborsum_bench::m6_bench::{
     M6_LGB_PARITY_TOL, M6_XGB_F32_PARITY_TOL, M6_XGB_F64_ROUNDTRIP_TOL, M6BenchConfig,
     M6BenchReport, M6LiveInteropStatus, M6Scale, M6Suite, M6TrainEngine, M6TrainRunStatus,
-    render_m6_bench_markdown, run_m6_bench_with_env, run_m6_perf_worker,
+    run_m6_bench_with_env,
 };
+#[cfg(unix)]
+use arborsum_bench::m6_bench::{render_m6_bench_markdown, run_m6_perf_worker};
 use arborsum_bench::m7_bench::{
     M7_EFFICIENCY_TOL, M7_LINEAR_PD_PARITY_TOL, M7_SHAP_DEPTHS, M7BenchConfig, M7BenchReport,
     M7Scale, M7Suite, render_m7_bench_markdown, run_m7_bench, run_m7_perf_worker,
 };
 use arborsum_bench::oracle::{
-    DEFAULT_LIGHTGBM_EXE, DEFAULT_XGBOOST_EXE, ENV_LIGHTGBM_BIN, ENV_XGBOOST_BIN, GroundTruthEval,
-    OracleCompareConfig, OracleCompareReport, OracleDiscoverySource, OracleEngine, OracleRunStatus,
+    DEFAULT_LIGHTGBM_EXE, DEFAULT_XGBOOST_EXE, ENV_LIGHTGBM_BIN, ENV_XGBOOST_BIN,
+    OracleCompareConfig, OracleCompareReport, OracleDiscoverySource, OracleRunStatus,
     categorical_feature_indices, resolve_oracle_binary_with, run_oracle_compare_with_env,
 };
+#[cfg(unix)]
+use arborsum_bench::oracle::{GroundTruthEval, OracleEngine};
 use arborsum_bench::parity::{
     compute_midranks, compute_parity, eval_binary_metrics, eval_regression_metrics,
     eval_regression_rmse,
@@ -629,6 +637,7 @@ fn missing_oracles_skip_gracefully_by_default_and_fail_when_required() {
     ));
 }
 
+#[cfg(unix)]
 #[test]
 fn end_to_end_mock_oracles_regression_and_categorical_binary_reports() {
     let tmp = TempDirGuard::new("mock_oracles");
@@ -1020,6 +1029,7 @@ fn compute_parity_handles_non_dyadic_constants_and_extreme_scales() {
     ));
 }
 
+#[cfg(unix)]
 #[test]
 fn oracle_high_bit_u64_seed_is_masked_to_signed_bounds() {
     const HIGH_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -2454,6 +2464,7 @@ fn m3_bench_micro_kernels_scalar_vs_avx2_and_sparse_vs_dense_bit_exact() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn m3_bench_oracle_parity_with_mock_oracles_and_depthwise_computes_metrics_and_parity() {
     let tmp = TempDirGuard::new("m3_mock_oracles");
@@ -3329,6 +3340,7 @@ fn m4_bench_mode_switching_cost_model_and_bit_exact_1t_vs_nt() {
     assert!(ws3.efb_lossy_exec_groups < ws3.unbundled_exec_groups);
 }
 
+#[cfg(unix)]
 #[test]
 fn m4_bench_oracle_parity_mock_oracles_perf_workers_and_json_roundtrip() {
     let tmp = TempDirGuard::new("m4_mock_oracles");
@@ -3872,6 +3884,7 @@ fn m5_bench_cli_and_config_reject_invalid_flags_without_clamping() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn m5_bench_mock_oracles_perf_workers_and_json_roundtrip() {
     let tmp = TempDirGuard::new("m5_mock_oracles");
@@ -4491,6 +4504,7 @@ fn m6_bench_cli_and_config_reject_invalid_flags_without_clamping() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn m6_t23_t24_bench_mock_bidirectional_interop_and_perf_workers() {
     let tmp = TempDirGuard::new("m6_mock_interop");
@@ -5590,6 +5604,7 @@ fn bench_rivals_discovery_precedence_validation_and_mock_driver_roundtrip() {
     ));
 
     // 3. End-to-end mock driver roundtrip (no external ML packages required in unit test).
+    #[cfg(unix)]
     let mock_py = write_executable_script(
         tmp.path(),
         "mock_python.sh",
@@ -5604,6 +5619,12 @@ cat > "$RESP" <<'EOF'
 }
 EOF
 "#,
+    );
+    #[cfg(windows)]
+    let mock_py = write_executable_script(
+        tmp.path(),
+        "mock_python.cmd",
+        "@echo off\r\n(\r\necho {\r\necho   \"versions\": {\"python\": \"3.14-mock\", \"lightgbm\": \"mock\"},\r\necho   \"gbdt\": {\"training\": [], \"exported_models\": []}\r\necho }\r\n) > \"%~3\"\r\n",
     );
     let dummy_driver = tmp.path().join("dummy_driver.py");
     fs::write(&dummy_driver, "# mock\n").expect("write dummy driver");
@@ -5646,4 +5667,22 @@ EOF
     assert!(md.contains("`multi-rmse`"));
     assert!(md.contains("`multi-quantile`"));
     assert!(md.contains("`normal-nll`"));
+}
+
+#[test]
+fn json_f64_roundtrip_preserves_halfway_markdown_rounding_bit_exact() {
+    // Regression test for `serde_json` `float_roundtrip`: without exact decimal-to-f64 parsing,
+    // 17-digit sub-halfway values like `211.77499999999998` and `31.974999999999998` (common on
+    // Windows 100ns QPC timers divided by small smoke row counts) drift up by 1 ULP on
+    // deserialization and flip `{:.2}` Markdown rendering by `0.01`.
+    for &val in &[211.774_999_999_999_98_f64, 31.974_999_999_999_998_f64] {
+        let json = serde_json::to_string(&val).expect("serialize f64");
+        let parsed: f64 = serde_json::from_str(&json).expect("deserialize f64");
+        assert_eq!(
+            parsed.to_bits(),
+            val.to_bits(),
+            "f64 bit drift across JSON roundtrip for {val} (json={json}, parsed={parsed})"
+        );
+        assert_eq!(format!("{val:.2}"), format!("{parsed:.2}"));
+    }
 }

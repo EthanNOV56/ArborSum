@@ -319,6 +319,15 @@ fn detect_compiled_simd() -> Vec<String> {
         if cfg!(target_feature = "avx512f") {
             features.push("avx512f".to_string());
         }
+        if cfg!(target_feature = "avx512dq") {
+            features.push("avx512dq".to_string());
+        }
+        if cfg!(target_feature = "avx512vl") {
+            features.push("avx512vl".to_string());
+        }
+        if cfg!(target_feature = "avx512bw") {
+            features.push("avx512bw".to_string());
+        }
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -344,6 +353,15 @@ fn detect_runtime_simd() -> Vec<String> {
         }
         if std::arch::is_x86_feature_detected!("avx512f") {
             features.push("avx512f".to_string());
+        }
+        if std::arch::is_x86_feature_detected!("avx512dq") {
+            features.push("avx512dq".to_string());
+        }
+        if std::arch::is_x86_feature_detected!("avx512vl") {
+            features.push("avx512vl".to_string());
+        }
+        if std::arch::is_x86_feature_detected!("avx512bw") {
+            features.push("avx512bw".to_string());
         }
     }
     #[cfg(target_arch = "aarch64")]
@@ -524,6 +542,23 @@ MemFree:         8123456 kB
             assert!(!text.contains("/home/"), "leaked /home/ in {text}");
             assert!(!text.contains("/Users/"), "leaked /Users/ in {text}");
             assert!(!text.contains("C:\\"), "leaked Windows path in {text}");
+        }
+
+        // SIMD feature invariants: deduplicated, non-empty names, and AVX-512 sub-extensions imply avx512f.
+        for list in [&env.runtime_simd, &env.compiled_simd] {
+            let mut dedup = list.clone();
+            dedup.sort();
+            dedup.dedup();
+            assert_eq!(dedup.len(), list.len());
+            if list
+                .iter()
+                .any(|f| matches!(f.as_str(), "avx512dq" | "avx512vl" | "avx512bw"))
+            {
+                assert!(
+                    list.iter().any(|f| f == "avx512f"),
+                    "AVX-512 sub-extension reported without avx512f: {list:?}"
+                );
+            }
         }
     }
 }

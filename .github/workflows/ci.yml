@@ -62,19 +62,19 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@v2
 
   msrv:
-    name: MSRV (Rust 1.88)
+    name: MSRV (Rust 1.89)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust 1.88 toolchain
-        uses: dtolnay/rust-toolchain@1.88
+      - name: Install Rust 1.89 toolchain
+        uses: dtolnay/rust-toolchain@1.89
 
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: msrv-1.88
+          prefix-key: msrv-1.89
 
       - name: Check production crates (default-members)
         run: cargo check --all-targets
@@ -108,6 +108,13 @@ jobs:
       - name: Run Miri (+AVX2 Strict Provenance) on AVX2 partition and histogram kernels
         env:
           RUSTFLAGS: "-C target-feature=+avx2"
+          MIRIFLAGS: "-Zmiri-strict-provenance"
+        run: |
+          cargo +nightly miri test -p arborsum-core --lib -- partition:: kernels::
+
+      - name: Run Miri (+AVX-512 Strict Provenance) on AVX-512 partition and histogram kernels
+        env:
+          RUSTFLAGS: "-C target-feature=+avx512f,+avx512dq,+avx512vl,+avx512bw,+fma"
           MIRIFLAGS: "-Zmiri-strict-provenance"
         run: |
           cargo +nightly miri test -p arborsum-core --lib -- partition:: kernels::

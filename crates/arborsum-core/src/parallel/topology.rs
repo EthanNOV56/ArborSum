@@ -15,6 +15,7 @@ const MAX_CPU_RANGE_SPAN: u32 = 4096;
 const MAX_PARSED_CPUS: usize = 65_536;
 
 /// Pure in-memory CPU descriptor used by [`CpuTopology::from_descriptors`] and unit tests.
+#[cfg_attr(not(all(target_os = "linux", not(miri))), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RawCpuDescriptor {
     /// OS logical CPU identifier.
@@ -87,6 +88,7 @@ impl CpuTopology {
 
     /// Builds a [`CpuTopology`] from in-memory CPU descriptors and an optional process affinity
     /// mask.
+    #[cfg_attr(not(all(target_os = "linux", not(miri))), allow(dead_code))]
     pub(crate) fn from_descriptors(
         online: &[RawCpuDescriptor],
         allowed_mask: Option<&[u32]>,

@@ -51,9 +51,9 @@ doc:
 deny:
     cargo deny check
 
-# Verify MSRV (Rust 1.88) compilation on production crates (workspace default-members)
+# Verify MSRV (Rust 1.89) compilation on production crates (workspace default-members)
 msrv:
-    cargo +1.88 check --all-targets
+    cargo +1.89 check --all-targets
 
 # Run Miri with strict provenance across arborsum-core library tests (excluding slow safe synthetic/MC tests)
 miri:
@@ -62,6 +62,10 @@ miri:
 # Run Miri with strict provenance and AVX2 enabled across arborsum-core partition and histogram SIMD kernels
 miri-avx2:
     RUSTFLAGS="-C target-feature=+avx2" MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p arborsum-core --lib -- partition:: kernels::
+
+# Run Miri with strict provenance and AVX-512 enabled across arborsum-core partition and histogram SIMD kernels
+miri-avx512:
+    RUSTFLAGS="-C target-feature=+avx512f,+avx512dq,+avx512vl,+avx512bw,+fma" MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p arborsum-core --lib -- partition:: kernels::
 
 # Build the optimized release benchmark and differential oracle harness
 bench-build:

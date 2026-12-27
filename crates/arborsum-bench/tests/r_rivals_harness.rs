@@ -8,13 +8,17 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use arborsum::prelude::ArborError;
 use arborsum_bench::r_rivals_bench::{
-    RRivalsBenchConfig, RRivalsBenchReport, RRivalsScale, RRivalsSuite,
-    render_r_rivals_bench_markdown, resolve_r_libs_dir_with, run_r_rivals_bench_with_env,
+    RRivalsBenchConfig, resolve_r_libs_dir_with, run_r_rivals_bench_with_env,
+};
+#[cfg(unix)]
+use arborsum_bench::r_rivals_bench::{
+    RRivalsBenchReport, RRivalsScale, RRivalsSuite, render_r_rivals_bench_markdown,
 };
 use arborsum_bench::rivals_bench::{RuntimeDiscoverySource, resolve_runtime_binary_with};
 

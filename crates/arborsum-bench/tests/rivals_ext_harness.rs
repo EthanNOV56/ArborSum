@@ -148,6 +148,7 @@ fn bench_rivals_ext_discovery_validation_and_mock_driver_roundtrip() {
 
     // 3. End-to-end mock-driver roundtrip across Scale suite (verifies det vs nondet ratio,
     //    JSON roundtrip, and GFM Markdown rendering without external Python ML wheels).
+    #[cfg(unix)]
     let mock_py = write_executable_script(
         tmp.path(),
         "mock_python.sh",
@@ -163,6 +164,12 @@ cat > "$RESP" <<'EOF'
 }
 EOF
 "#,
+    );
+    #[cfg(windows)]
+    let mock_py = write_executable_script(
+        tmp.path(),
+        "mock_python.cmd",
+        "@echo off\r\n(\r\necho {\r\necho   \"versions\": {\"python\": \"3.12-mock\", \"onnxruntime\": \"mock\", \"lleaves\": \"mock\"},\r\necho   \"inference\": null,\r\necho   \"real\": {\"california\": null, \"covtype\": null, \"unavailable\": [\"offline-mock\"]},\r\necho   \"scale\": {\"entries\": []}\r\necho }\r\n) > \"%~3\"\r\n",
     );
     let dummy_driver = tmp.path().join("dummy_ext_driver.py");
     fs::write(&dummy_driver, "# mock\n").expect("write dummy driver");
