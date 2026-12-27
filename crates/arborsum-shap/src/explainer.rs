@@ -217,12 +217,14 @@ fn set_slot<'a>(slot: &mut OutChunkSlot<'a>, val: (usize, &'a mut [f64])) {
 /// Dispatches `f(row_start, out_chunk, &mut worker_scratch)` in parallel across disjoint
 /// row-aligned dynamic tiles of `out` (`out.len() == n_rows * row_stride`) via an
 /// `AtomicUsize`-backed work-stealing cursor with zero `unsafe` and zero heap allocations.
+#[allow(clippy::too_many_arguments)]
 fn parallel_rows_with_scratch<S, F>(
     pool: &ThreadPool,
     scratch: &mut PerThreadScratch<S>,
     n_rows: usize,
     row_stride: usize,
     min_grain: usize,
+    min_tile_rows: usize,
     out: &mut [f64],
     f: F,
 ) -> Result<()>
@@ -244,10 +246,18 @@ where
         return Ok(());
     }
 
-    // Pick a small dynamic tile (<= 16 rows) targeting >= 4 tiles per worker so fast cores
-    // claim extra tiles on heterogeneous P+E CPUs without ever exceeding the zero-alloc stack cap.
+    // Pick a dynamic tile targeting >= 4 tiles per worker on large batches while honoring
+    // `min_tile_rows` to preserve tree-outer L1d tiling and avoid odd-stride 64B false sharing.
     let target_tile = (n_rows / active_threads.saturating_mul(4)).clamp(1, DYNAMIC_ROW_TILE_MAX);
-    let tile_rows = target_tile.max(n_rows.div_ceil(MAX_STACK_TILES));
+    let tile_rows = target_tile
+        .max(min_tile_rows.max(1))
+        .max(n_rows.div_ceil(MAX_STACK_TILES));
+    if tile_rows >= n_rows {
+        if let Some(ws) = scratch.get_mut(0) {
+            f(0, out, ws);
+        }
+        return Ok(());
+    }
 
     let mut slots: [OutChunkSlot<'_>; MAX_STACK_TILES] =
         [const { Mutex::new(None) }; MAX_STACK_TILES];
@@ -272,6 +282,38 @@ where
     })?;
 
     Ok(())
+}
+
+/// Computes an even, cache-line-friendly minimum dynamic tile height when `row_stride` is not a
+/// multiple of 8 `f64`s (64 B), preventing 1-row odd-stride false sharing across threads while
+/// keeping all active workers saturated.
+#[inline]
+fn shap_min_tile_rows(n_rows: usize, row_stride: usize, active_threads: usize) -> usize {
+    if (row_stride & 7) == 0 || active_threads <= 1 {
+        1
+    } else if n_rows >= active_threads.saturating_mul(4) {
+        4
+    } else if n_rows >= active_threads.saturating_mul(2) {
+        2
+    } else {
+        1
+    }
+}
+
+/// Computes the cache-line-friendly parallel tile height for pairwise interactions:
+/// `interaction_tile_rows(num_outputs, n_features).max(2)`, rounded up to even when `row_stride`
+/// is odd so adjacent tiles preserve tree-outer L1d locality and avoid 1-row odd-stride false
+/// sharing (`P = 32, K = 1 -> row_stride = 1025 -> 4` rows = 16 disjoint tiles for `n_rows = 64`).
+#[inline]
+fn interaction_parallel_tile_rows(num_outputs: usize, n_features: usize) -> usize {
+    let row_stride =
+        num_outputs.saturating_mul(n_features.saturating_mul(n_features).saturating_add(1));
+    let base = interaction_tile_rows(num_outputs, n_features).max(2);
+    if (row_stride & 1) != 0 {
+        (base + 1) & !1
+    } else {
+        base
+    }
 }
 
 /// Computes per-output sorted deduplicated active global feature lists across `trees`.
@@ -990,8 +1032,38 @@ impl TreeShapExplainer {
         }
         validate_block_no_inf(view, pool, CTX)?;
 
-        let tile_cap = interaction_tile_rows(self.num_outputs, self.n_features);
-        let mut scratch = PerThreadScratch::try_new_with(pool.num_threads(), |_| {
+        let n_rows = view.n_rows();
+        let row_stride = self.num_outputs * (self.n_features * self.n_features + 1);
+        let tile_cap = interaction_parallel_tile_rows(self.num_outputs, self.n_features);
+        let min_grain = shap_min_grain(n_rows, self.interaction_work_per_row);
+        let active_threads = pool.num_threads().min(n_rows.div_ceil(min_grain.max(1)));
+        let min_tile_rows = if active_threads <= 1 {
+            1
+        } else {
+            let per_worker = (n_rows / active_threads).max(2);
+            let capped = tile_cap.min(per_worker);
+            if (row_stride & 1) != 0 {
+                ((capped + 1) & !1).min(tile_cap)
+            } else {
+                capped
+            }
+        };
+        let n_tiles = if n_rows == 0 {
+            0
+        } else {
+            let target_tile =
+                (n_rows / active_threads.max(1).saturating_mul(4)).clamp(1, DYNAMIC_ROW_TILE_MAX);
+            let actual_tile = target_tile
+                .max(min_tile_rows)
+                .max(n_rows.div_ceil(MAX_STACK_TILES));
+            n_rows.div_ceil(actual_tile)
+        };
+        let scratch_slots = if active_threads <= 1 || n_tiles <= 1 {
+            1
+        } else {
+            pool.num_threads()
+        };
+        let mut scratch = PerThreadScratch::try_new_with(scratch_slots, |_| {
             InteractionScratch::new(
                 self.num_outputs,
                 self.n_features,
@@ -1610,6 +1682,8 @@ impl TreeShapExplainer {
             TreeShapAlgorithm::PathDependent => self.pd_work_per_row,
         };
         let min_grain = shap_min_grain(n_rows, work_per_row);
+        let active_threads = pool.num_threads().min(n_rows.div_ceil(min_grain.max(1)));
+        let min_tile_rows = shap_min_tile_rows(n_rows, row_stride, active_threads);
         let earliest_err = AtomicUsize::new(usize::MAX);
         let tile_elems = SHAP_L1_ROW_TILE * row_stride;
 
@@ -1619,6 +1693,7 @@ impl TreeShapExplainer {
             n_rows,
             row_stride,
             min_grain,
+            min_tile_rows,
             out,
             |start_row, chunk, ws| {
                 let mut cur_row = start_row;
@@ -1732,8 +1807,20 @@ impl TreeShapExplainer {
         let n_rows = matrix.n_rows();
         let row_stride = self.num_outputs * (self.n_features * self.n_features + 1);
         let min_grain = shap_min_grain(n_rows, self.interaction_work_per_row);
+        let active_threads = pool.num_threads().min(n_rows.div_ceil(min_grain.max(1)));
+        let tile_rows = interaction_parallel_tile_rows(self.num_outputs, self.n_features);
+        let min_tile_rows = if active_threads <= 1 {
+            1
+        } else {
+            let per_worker = (n_rows / active_threads).max(2);
+            let capped = tile_rows.min(per_worker);
+            if (row_stride & 1) != 0 {
+                ((capped + 1) & !1).min(tile_rows)
+            } else {
+                capped
+            }
+        };
         let earliest_err = AtomicUsize::new(usize::MAX);
-        let tile_rows = interaction_tile_rows(self.num_outputs, self.n_features);
         let tile_elems = tile_rows * row_stride;
 
         parallel_rows_with_scratch(
@@ -1742,6 +1829,7 @@ impl TreeShapExplainer {
             n_rows,
             row_stride,
             min_grain,
+            min_tile_rows,
             out,
             |start_row, chunk, ws| {
                 let mut cur_row = start_row;
@@ -2708,6 +2796,8 @@ impl InterventionalTreeShapExplainer {
         let n_rows = matrix.n_rows();
         let row_stride = self.num_outputs * (self.n_features + 1);
         let min_grain = shap_min_grain(n_rows, self.work_per_row);
+        let active_threads = pool.num_threads().min(n_rows.div_ceil(min_grain.max(1)));
+        let min_tile_rows = shap_min_tile_rows(n_rows, row_stride, active_threads);
         let earliest_err = AtomicUsize::new(usize::MAX);
         let tile_elems = SHAP_L1_ROW_TILE * row_stride;
 
@@ -2717,6 +2807,7 @@ impl InterventionalTreeShapExplainer {
             n_rows,
             row_stride,
             min_grain,
+            min_tile_rows,
             out,
             |start_row, chunk, ws| {
                 let mut cur_row = start_row;

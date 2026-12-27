@@ -3352,6 +3352,11 @@ pub(crate) fn eval_tree_linear_dispatch_ref<const LOCAL_OUT: bool, R: RowHandle>
     let tree_nq = quadrature_order_for_depth(tree.max_depth);
     let result = if matches!(cond, FeatureCondition::None) {
         let backend = resolve_shap_backend(KernelBackend::Auto);
+        let backend_nq_small = if backend == KernelBackend::Avx512 {
+            KernelBackend::Avx2
+        } else {
+            backend
+        };
         match &tree.linear_tables.fast_nodes {
             FastLinearNodes::N1(fast) => {
                 eval_flat_fast_tree::<1, LOCAL_OUT, R>(
@@ -3362,7 +3367,7 @@ pub(crate) fn eval_tree_linear_dispatch_ref<const LOCAL_OUT: bool, R: RowHandle>
                     &GL_1,
                     row,
                     phi_out,
-                    backend,
+                    KernelBackend::Scalar,
                 );
                 return Ok(());
             }
@@ -3375,7 +3380,7 @@ pub(crate) fn eval_tree_linear_dispatch_ref<const LOCAL_OUT: bool, R: RowHandle>
                     &GL_2,
                     row,
                     phi_out,
-                    backend,
+                    backend_nq_small,
                 );
                 return Ok(());
             }
@@ -3388,7 +3393,7 @@ pub(crate) fn eval_tree_linear_dispatch_ref<const LOCAL_OUT: bool, R: RowHandle>
                     &GL_4,
                     row,
                     phi_out,
-                    backend,
+                    backend_nq_small,
                 );
                 return Ok(());
             }
@@ -5020,6 +5025,7 @@ fn eval_tree_interactions_fast_const<const NQ: usize, R: RowHandle>(
     rule: &FixedGlRule<NQ>,
     p: usize,
     main_base: usize,
+    backend: KernelBackend,
     scratch: &mut InteractionScratch,
     out_k: &mut [f64],
 ) -> Result<()> {
@@ -5046,7 +5052,7 @@ fn eval_tree_interactions_fast_const<const NQ: usize, R: RowHandle>(
             rule,
             p,
             self_nested_mask: if u_t < 2 { u64::MAX } else { self_nested_mask },
-            backend: resolve_shap_backend(KernelBackend::Auto),
+            backend,
             x_local: &scratch.x_local,
             anc_gf: &mut scratch.anc_lf,
             anc_delta: &mut scratch.anc_delta,
@@ -5190,6 +5196,7 @@ fn eval_single_tree_interactions<R: RowHandle>(
     p: usize,
     dynamic_rule: Option<&DynamicGlRule>,
     row: R,
+    backend: KernelBackend,
     scratch: &mut InteractionScratch,
     row_main_off: usize,
     out_row: &mut [f64],
@@ -5211,25 +5218,54 @@ fn eval_single_tree_interactions<R: RowHandle>(
             match &tree.linear_tables.fast_nodes {
                 FastLinearNodes::N1(fast) => {
                     eval_tree_interactions_hot_dispatch::<1, R>(
-                        tree, fast, row, &GL_1, p, scratch, main_base, out_k,
+                        tree,
+                        fast,
+                        row,
+                        &GL_1,
+                        p,
+                        KernelBackend::Scalar,
+                        scratch,
+                        main_base,
+                        out_k,
                     );
                     return Ok(());
                 }
                 FastLinearNodes::N2(fast) => {
                     eval_tree_interactions_hot_dispatch::<2, R>(
-                        tree, fast, row, &GL_2, p, scratch, main_base, out_k,
+                        tree,
+                        fast,
+                        row,
+                        &GL_2,
+                        p,
+                        KernelBackend::Scalar,
+                        scratch,
+                        main_base,
+                        out_k,
                     );
                     return Ok(());
                 }
                 FastLinearNodes::N4(fast) => {
+                    let backend_nq4 = if backend == KernelBackend::Avx512 {
+                        KernelBackend::Avx2
+                    } else {
+                        backend
+                    };
                     eval_tree_interactions_hot_dispatch::<4, R>(
-                        tree, fast, row, &GL_4, p, scratch, main_base, out_k,
+                        tree,
+                        fast,
+                        row,
+                        &GL_4,
+                        p,
+                        backend_nq4,
+                        scratch,
+                        main_base,
+                        out_k,
                     );
                     return Ok(());
                 }
                 FastLinearNodes::N8(fast) => {
                     eval_tree_interactions_hot_dispatch::<8, R>(
-                        tree, fast, row, &GL_8, p, scratch, main_base, out_k,
+                        tree, fast, row, &GL_8, p, backend, scratch, main_base, out_k,
                     );
                     return Ok(());
                 }
@@ -5241,22 +5277,22 @@ fn eval_single_tree_interactions<R: RowHandle>(
             if u_t <= 64 && tree_nq <= 32 {
                 match tree_nq {
                     1 => eval_tree_interactions_fast_const::<1, R>(
-                        tree, nodes, row, &GL_1, p, main_base, scratch, out_k,
+                        tree, nodes, row, &GL_1, p, main_base, backend, scratch, out_k,
                     )?,
                     2 => eval_tree_interactions_fast_const::<2, R>(
-                        tree, nodes, row, &GL_2, p, main_base, scratch, out_k,
+                        tree, nodes, row, &GL_2, p, main_base, backend, scratch, out_k,
                     )?,
                     4 => eval_tree_interactions_fast_const::<4, R>(
-                        tree, nodes, row, &GL_4, p, main_base, scratch, out_k,
+                        tree, nodes, row, &GL_4, p, main_base, backend, scratch, out_k,
                     )?,
                     8 => eval_tree_interactions_fast_const::<8, R>(
-                        tree, nodes, row, &GL_8, p, main_base, scratch, out_k,
+                        tree, nodes, row, &GL_8, p, main_base, backend, scratch, out_k,
                     )?,
                     16 => eval_tree_interactions_fast_const::<16, R>(
-                        tree, nodes, row, &GL_16, p, main_base, scratch, out_k,
+                        tree, nodes, row, &GL_16, p, main_base, backend, scratch, out_k,
                     )?,
                     _ => eval_tree_interactions_fast_const::<32, R>(
-                        tree, nodes, row, &GL_32, p, main_base, scratch, out_k,
+                        tree, nodes, row, &GL_32, p, main_base, backend, scratch, out_k,
                     )?,
                 }
                 return Ok(());
@@ -5581,6 +5617,7 @@ fn eval_tree_interactions_hot_dispatch<const NQ: usize, R: RowHandle>(
     row: R,
     rule: &FixedGlRule<NQ>,
     p: usize,
+    backend: KernelBackend,
     scratch: &mut InteractionScratch,
     main_base: usize,
     out_k: &mut [f64],
@@ -5610,6 +5647,7 @@ fn eval_tree_interactions_hot_dispatch<const NQ: usize, R: RowHandle>(
         row,
         rule,
         p,
+        backend,
         hot_dir_cache,
         feat_o_cache,
         p_cache,
@@ -5626,6 +5664,7 @@ fn eval_tree_interactions_hot_slices<const NQ: usize, R: RowHandle>(
     row: R,
     rule: &FixedGlRule<NQ>,
     p: usize,
+    backend: KernelBackend,
     hot_dir_cache: &mut [u8],
     feat_o_cache: &mut [u64],
     p_cache: &mut [f64],
@@ -5640,7 +5679,6 @@ fn eval_tree_interactions_hot_slices<const NQ: usize, R: RowHandle>(
     for (lf, &gf) in tree.local_to_global.iter().enumerate() {
         x_local[lf] = row.feature_f64(gf as usize);
     }
-    let backend = resolve_shap_backend(KernelBackend::Auto);
     eval_linear_hot_interactions_simd::<NQ>(
         fast_nodes,
         &tree.linear_tables.internal_subtree_mask,
@@ -5667,9 +5705,9 @@ fn finalize_row_interactions(
     p: usize,
     main_row: &[f64],
     out_row: &mut [f64],
+    backend: KernelBackend,
 ) {
     let out_stride = p * p + 1;
-    let backend = resolve_shap_backend(KernelBackend::Auto);
     for (k, active) in active_feats_per_output.iter().enumerate() {
         let out_k = &mut out_row[k * out_stride..k * out_stride + p * p];
         let main_k = &main_row[k * p..(k + 1) * p];
@@ -5694,6 +5732,7 @@ pub(crate) fn eval_row_interactions<R: RowHandle>(
     let p = n_features;
     let out_stride = p * p + 1;
     let main_stride = num_outputs * p;
+    let backend = resolve_shap_backend(KernelBackend::Auto);
 
     out.fill(0.0);
     for (k, &ev) in expected_values.iter().enumerate() {
@@ -5709,6 +5748,7 @@ pub(crate) fn eval_row_interactions<R: RowHandle>(
             p,
             dynamic_rule,
             row,
+            backend,
             scratch,
             0,
             out,
@@ -5720,7 +5760,7 @@ pub(crate) fn eval_row_interactions<R: RowHandle>(
     } else {
         &scratch.main_phi_heap[..main_stride]
     };
-    finalize_row_interactions(active_feats_per_output, p, main_row, out);
+    finalize_row_interactions(active_feats_per_output, p, main_row, out, backend);
     Ok(())
 }
 
@@ -5747,6 +5787,7 @@ pub(crate) fn eval_tile_interactions<M: MatrixRows>(
     let row_stride = num_outputs * out_stride;
     let tile_rows = tile_out.len() / row_stride;
     let main_stride = num_outputs * p;
+    let backend = resolve_shap_backend(KernelBackend::Auto);
 
     tile_out.fill(0.0);
     for out_row in tile_out.chunks_exact_mut(row_stride) {
@@ -5769,6 +5810,7 @@ pub(crate) fn eval_tile_interactions<M: MatrixRows>(
                 p,
                 dynamic_rule,
                 matrix.row(global_r),
+                backend,
                 scratch,
                 local_r * main_stride,
                 out_row,
@@ -5785,7 +5827,7 @@ pub(crate) fn eval_tile_interactions<M: MatrixRows>(
     };
     for (local_r, out_row) in tile_out.chunks_exact_mut(row_stride).enumerate() {
         let main_row = &main_all[local_r * main_stride..(local_r + 1) * main_stride];
-        finalize_row_interactions(active_feats_per_output, p, main_row, out_row);
+        finalize_row_interactions(active_feats_per_output, p, main_row, out_row, backend);
     }
 
     Ok(())

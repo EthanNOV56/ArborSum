@@ -114,6 +114,11 @@ pub enum ShapFeatureCond {
 const OBLIVIOUS_EDGE_FLAG_LEFT_Z_ZERO: u8 = 1 << 0;
 const OBLIVIOUS_EDGE_FLAG_RIGHT_Z_ZERO: u8 = 1 << 1;
 
+/// Exact ancestor stack capacity for pre-flattened `LinearSimdNode<NQ>` (`NQ in {1, 2, 4, 8}`,
+/// strictly built for `max_depth <= 16`). Keeping this at `17` instead of `65` shrinks per-call
+/// stack zeroing on `NQ = 4` from `4,680 B` down to `680 B` (preventing L1d SMT thrash).
+const HOT_INTER_MAX_ANC: usize = 17;
+
 const fn expand_even_gl_simd<const HALF: usize, const FULL: usize>(
     u_half: [f64; HALF],
     w_half: [f64; HALF],
@@ -1400,7 +1405,7 @@ mod scalar {
 
     // --- PathDependent Scalar Primitives ---
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn poly_extend_hot(c_in: &[f64], m: usize, z_e: f64, c_out: &mut [f64]) {
         c_out[0] = z_e * c_in[0];
         for i in 1..=m {
@@ -1409,7 +1414,7 @@ mod scalar {
         c_out[m + 1] = c_in[m];
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn poly_extend_cold(c_in: &[f64], m: usize, z_e: f64, c_out: &mut [f64]) {
         for i in 0..=m {
             c_out[i] = z_e * c_in[i];
@@ -1417,7 +1422,7 @@ mod scalar {
         c_out[m + 1] = 0.0;
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn poly_unwind_single(c_in: &[f64], m: usize, z_old: f64, q_out: &mut [f64]) {
         if m == 0 {
             return;
@@ -1430,7 +1435,7 @@ mod scalar {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn fused_leaf_weights(
         w_next: &[f64],
@@ -1464,6 +1469,7 @@ mod scalar {
         (d_u, d_shift)
     }
 
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn accumulate_unwound_leaf_scalar(
         m: usize,
@@ -1618,8 +1624,8 @@ mod scalar {
         x_local: &'a [f64],
         p: usize,
         self_nested_mask: u64,
-        anc_gf: [usize; 65],
-        anc_delta: [[f64; NQ]; 65],
+        anc_gf: [usize; HOT_INTER_MAX_ANC],
+        anc_delta: [[f64; NQ]; HOT_INTER_MAX_ANC],
         main_k: &'a mut [f64],
         out_k: &'a mut [f64],
         hot_dir_cache: &'a mut [u8],
@@ -2847,8 +2853,8 @@ mod scalar {
                 x_local,
                 p: p_features,
                 self_nested_mask,
-                anc_gf: [0usize; 65],
-                anc_delta: [[0.0_f64; NQ]; 65],
+                anc_gf: [0usize; HOT_INTER_MAX_ANC],
+                anc_delta: [[0.0_f64; NQ]; HOT_INTER_MAX_ANC],
                 main_k,
                 out_k,
                 hot_dir_cache,
@@ -5234,8 +5240,8 @@ mod simd_x86 {
             x_local: &'a [f64],
             p: usize,
             self_nested_mask: u64,
-            anc_gf: [usize; 65],
-            anc_delta: [f64; 65 * 8],
+            anc_gf: [usize; HOT_INTER_MAX_ANC],
+            anc_delta: [[f64; NQ]; HOT_INTER_MAX_ANC],
             main_k: &'a mut [f64],
             out_k: &'a mut [f64],
             hot_dir_cache: &'a mut [u8],
@@ -5245,9 +5251,9 @@ mod simd_x86 {
 
         #[inline]
         #[target_feature(enable = "avx2,fma")]
-        fn propagate_anc_nq4_avx2(
+        fn propagate_anc_nq4_avx2<const NQ: usize>(
             anc_gf: &[usize],
-            anc_delta: &[f64],
+            anc_delta: &[[f64; NQ]],
             anc_len: usize,
             db: __m256d,
             gf: usize,
@@ -5256,10 +5262,10 @@ mod simd_x86 {
         ) {
             let mut i = 0usize;
             while i + 4 <= anc_len {
-                let p0 = _mm256_mul_pd(load_f64x4(anc_delta, i * 4), db);
-                let p1 = _mm256_mul_pd(load_f64x4(anc_delta, (i + 1) * 4), db);
-                let p2 = _mm256_mul_pd(load_f64x4(anc_delta, (i + 2) * 4), db);
-                let p3 = _mm256_mul_pd(load_f64x4(anc_delta, (i + 3) * 4), db);
+                let p0 = _mm256_mul_pd(load_f64x4(&anc_delta[i], 0), db);
+                let p1 = _mm256_mul_pd(load_f64x4(&anc_delta[i + 1], 0), db);
+                let p2 = _mm256_mul_pd(load_f64x4(&anc_delta[i + 2], 0), db);
+                let p3 = _mm256_mul_pd(load_f64x4(&anc_delta[i + 3], 0), db);
                 let dots = hsum4_batch4_exact(p0, p1, p2, p3);
                 for (lane, &v_dot) in dots.iter().enumerate() {
                     let gi = anc_gf[i + lane];
@@ -5269,7 +5275,7 @@ mod simd_x86 {
                 i += 4;
             }
             while i < anc_len {
-                let v_dot = hsum4_exact(_mm256_mul_pd(load_f64x4(anc_delta, i * 4), db));
+                let v_dot = hsum4_exact(_mm256_mul_pd(load_f64x4(&anc_delta[i], 0), db));
                 let gi = anc_gf[i];
                 out_k[gi * p + gf] += v_dot;
                 out_k[gf * p + gi] += v_dot;
@@ -5279,9 +5285,9 @@ mod simd_x86 {
 
         #[inline]
         #[target_feature(enable = "avx2,fma")]
-        fn propagate_anc_nq8_avx2(
+        fn propagate_anc_nq8_avx2<const NQ: usize>(
             anc_gf: &[usize],
-            anc_delta: &[f64],
+            anc_delta: &[[f64; NQ]],
             anc_len: usize,
             db: Q8,
             gf: usize,
@@ -5291,20 +5297,20 @@ mod simd_x86 {
             let mut i = 0usize;
             while i + 4 <= anc_len {
                 let q0 = _mm256_add_pd(
-                    _mm256_mul_pd(load_f64x4(anc_delta, i * 8), db.0),
-                    _mm256_mul_pd(load_f64x4(anc_delta, i * 8 + 4), db.1),
+                    _mm256_mul_pd(load_f64x4(&anc_delta[i], 0), db.0),
+                    _mm256_mul_pd(load_f64x4(&anc_delta[i], 4), db.1),
                 );
                 let q1 = _mm256_add_pd(
-                    _mm256_mul_pd(load_f64x4(anc_delta, (i + 1) * 8), db.0),
-                    _mm256_mul_pd(load_f64x4(anc_delta, (i + 1) * 8 + 4), db.1),
+                    _mm256_mul_pd(load_f64x4(&anc_delta[i + 1], 0), db.0),
+                    _mm256_mul_pd(load_f64x4(&anc_delta[i + 1], 4), db.1),
                 );
                 let q2 = _mm256_add_pd(
-                    _mm256_mul_pd(load_f64x4(anc_delta, (i + 2) * 8), db.0),
-                    _mm256_mul_pd(load_f64x4(anc_delta, (i + 2) * 8 + 4), db.1),
+                    _mm256_mul_pd(load_f64x4(&anc_delta[i + 2], 0), db.0),
+                    _mm256_mul_pd(load_f64x4(&anc_delta[i + 2], 4), db.1),
                 );
                 let q3 = _mm256_add_pd(
-                    _mm256_mul_pd(load_f64x4(anc_delta, (i + 3) * 8), db.0),
-                    _mm256_mul_pd(load_f64x4(anc_delta, (i + 3) * 8 + 4), db.1),
+                    _mm256_mul_pd(load_f64x4(&anc_delta[i + 3], 0), db.0),
+                    _mm256_mul_pd(load_f64x4(&anc_delta[i + 3], 4), db.1),
                 );
                 let dots = hsum4_batch4_exact(q0, q1, q2, q3);
                 for (lane, &v_dot) in dots.iter().enumerate() {
@@ -5316,8 +5322,8 @@ mod simd_x86 {
             }
             while i < anc_len {
                 let q0 = _mm256_add_pd(
-                    _mm256_mul_pd(load_f64x4(anc_delta, i * 8), db.0),
-                    _mm256_mul_pd(load_f64x4(anc_delta, i * 8 + 4), db.1),
+                    _mm256_mul_pd(load_f64x4(&anc_delta[i], 0), db.0),
+                    _mm256_mul_pd(load_f64x4(&anc_delta[i], 4), db.1),
                 );
                 let v_dot = hsum4_exact(q0);
                 let gi = anc_gf[i];
@@ -5458,7 +5464,7 @@ mod simd_x86 {
                 let p_child = _mm256_mul_pd(p_node, hot_pm);
                 let next_anc = if push_anc {
                     st.anc_gf[anc_len] = gf;
-                    store_f64x4(&mut st.anc_delta, anc_len * 4, hot_d);
+                    store_f64x4(&mut st.anc_delta[anc_len], 0, hot_d);
                     anc_len + 1
                 } else {
                     anc_len
@@ -5500,7 +5506,7 @@ mod simd_x86 {
                     let neg_inv = load_f64x4(&st.rule.neg_inv_one_minus_u, 0);
                     let next_anc = if push_anc {
                         st.anc_gf[anc_len] = gf;
-                        store_f64x4(&mut st.anc_delta, anc_len * 4, neg_inv);
+                        store_f64x4(&mut st.anc_delta[anc_len], 0, neg_inv);
                         anc_len + 1
                     } else {
                         anc_len
@@ -5692,8 +5698,8 @@ mod simd_x86 {
                 let p_child = q8_mul(p_node, hot_pm);
                 let next_anc = if push_anc {
                     st.anc_gf[anc_len] = gf;
-                    store_f64x4(&mut st.anc_delta, anc_len * 8, hot_d.0);
-                    store_f64x4(&mut st.anc_delta, anc_len * 8 + 4, hot_d.1);
+                    store_f64x4(&mut st.anc_delta[anc_len], 0, hot_d.0);
+                    store_f64x4(&mut st.anc_delta[anc_len], 4, hot_d.1);
                     anc_len + 1
                 } else {
                     anc_len
@@ -5736,8 +5742,8 @@ mod simd_x86 {
                     let neg_inv = q8_load(&st.rule.neg_inv_one_minus_u, 0);
                     let next_anc = if push_anc {
                         st.anc_gf[anc_len] = gf;
-                        store_f64x4(&mut st.anc_delta, anc_len * 8, neg_inv.0);
-                        store_f64x4(&mut st.anc_delta, anc_len * 8 + 4, neg_inv.1);
+                        store_f64x4(&mut st.anc_delta[anc_len], 0, neg_inv.0);
+                        store_f64x4(&mut st.anc_delta[anc_len], 4, neg_inv.1);
                         anc_len + 1
                     } else {
                         anc_len
@@ -5857,8 +5863,8 @@ mod simd_x86 {
                     x_local,
                     p: p_features,
                     self_nested_mask,
-                    anc_gf: [0usize; 65],
-                    anc_delta: [0.0_f64; 65 * 8],
+                    anc_gf: [0usize; HOT_INTER_MAX_ANC],
+                    anc_delta: [[0.0_f64; NQ]; HOT_INTER_MAX_ANC],
                     main_k,
                     out_k,
                     hot_dir_cache,
@@ -6018,13 +6024,13 @@ mod simd_x86 {
     // =========================================================================
     pub(super) mod avx512 {
         use core::arch::x86_64::{
-            __m128d, __m256d, __m512d, __mmask8, _mm_add_pd, _mm_fmadd_pd, _mm_fnmadd_pd,
-            _mm_loadu_pd, _mm_mul_pd, _mm_set_pd, _mm_set1_pd, _mm_storeu_pd, _mm_sub_pd,
-            _mm256_add_pd, _mm256_fmadd_pd, _mm256_fnmadd_pd, _mm256_loadu_pd,
-            _mm256_mask_storeu_pd, _mm256_maskz_loadu_pd, _mm256_mul_pd, _mm256_set_pd,
-            _mm256_set1_pd, _mm256_storeu_pd, _mm256_sub_pd, _mm512_add_pd, _mm512_castpd512_pd256,
-            _mm512_extractf64x4_pd, _mm512_fmadd_pd, _mm512_fnmadd_pd, _mm512_loadu_pd,
-            _mm512_mask_storeu_pd, _mm512_maskz_loadu_pd, _mm512_mul_pd, _mm512_set_pd,
+            __m128d, __m256d, __m512d, __mmask8, _mm_add_pd, _mm_cvtsd_f64, _mm_fmadd_pd,
+            _mm_fnmadd_pd, _mm_loadu_pd, _mm_mul_pd, _mm_set_pd, _mm_set1_pd, _mm_storeu_pd,
+            _mm_sub_pd, _mm256_add_pd, _mm256_castpd256_pd128, _mm256_extractf128_pd,
+            _mm256_fmadd_pd, _mm256_fnmadd_pd, _mm256_loadu_pd, _mm256_maskz_loadu_pd,
+            _mm256_mul_pd, _mm256_set_pd, _mm256_set1_pd, _mm256_storeu_pd, _mm256_sub_pd,
+            _mm512_add_pd, _mm512_castpd512_pd256, _mm512_extractf64x4_pd, _mm512_fmadd_pd,
+            _mm512_fnmadd_pd, _mm512_loadu_pd, _mm512_maskz_loadu_pd, _mm512_mul_pd, _mm512_set_pd,
             _mm512_set1_pd, _mm512_setzero_pd, _mm512_shuffle_f64x2, _mm512_storeu_pd,
             _mm512_sub_pd, _mm512_unpackhi_pd, _mm512_unpacklo_pd,
         };
@@ -6090,18 +6096,24 @@ mod simd_x86 {
             unsafe { _mm256_maskz_loadu_pd(mask, ptr) }
         }
 
+        /// Unmasked width-decomposed tail store (`128b + 64b`) avoiding `_mm256_mask_storeu_pd`
+        /// store-forwarding stalls on cache-line-splitting rows (e.g. `K = 3`).
         #[inline]
         #[target_feature(enable = "avx512f,avx512vl,avx512dq")]
-        #[allow(unsafe_code)]
-        fn mask_store_f64x4(s: &mut [f64], off: usize, rem: usize, v: __m256d) {
-            debug_assert!((1..=4).contains(&rem));
-            let sub = &mut s[off..off + rem];
-            let mask = ((1u16 << rem) - 1) as __mmask8;
-            let ptr = sub.as_mut_ptr();
-            // SAFETY: `mask` has only the low `rem` bits set (`mask == (1 << rem) - 1`) and
-            // `sub` has length `rem` (`off + rem <= s.len()`), so every enabled lane writes
-            // strictly within `s`'s live exclusive allocation and provenance.
-            unsafe { _mm256_mask_storeu_pd(ptr, mask, v) };
+        fn store_f64x4_tail(s: &mut [f64], off: usize, rem: usize, v: __m256d) {
+            debug_assert!((1..=3).contains(&rem));
+            let mut pos = off;
+            let tail2 = if rem >= 2 {
+                store_f64x2(s, pos, _mm256_castpd256_pd128(v));
+                pos += 2;
+                if rem == 2 {
+                    return;
+                }
+                _mm256_extractf128_pd::<1>(v)
+            } else {
+                _mm256_castpd256_pd128(v)
+            };
+            s[pos] = _mm_cvtsd_f64(tail2);
         }
 
         #[inline]
@@ -6140,18 +6152,36 @@ mod simd_x86 {
             unsafe { _mm512_maskz_loadu_pd(mask, ptr) }
         }
 
+        /// Unmasked width-decomposed tail store (`256b + 128b + 64b`) avoiding
+        /// `_mm512_mask_storeu_pd` store-forwarding stalls on cache-line-splitting rows
+        /// (e.g. `K = 7` and `rem in 1..=7` tails).
         #[inline]
         #[target_feature(enable = "avx512f,avx512vl,avx512dq")]
-        #[allow(unsafe_code)]
-        fn mask_store_f64x8(s: &mut [f64], off: usize, rem: usize, v: __m512d) {
-            debug_assert!((1..=8).contains(&rem));
-            let sub = &mut s[off..off + rem];
-            let mask = ((1u16 << rem) - 1) as __mmask8;
-            let ptr = sub.as_mut_ptr();
-            // SAFETY: `mask` has only the low `rem` bits set (`mask == (1 << rem) - 1`) and
-            // `sub` has length `rem` (`off + rem <= s.len()`), so every enabled lane writes
-            // strictly within `s`'s live exclusive allocation and provenance.
-            unsafe { _mm512_mask_storeu_pd(ptr, mask, v) };
+        fn store_f64x8_tail(s: &mut [f64], off: usize, rem: usize, v: __m512d) {
+            debug_assert!((1..=7).contains(&rem));
+            let mut pos = off;
+            let tail4 = if rem >= 4 {
+                store_f64x4(s, pos, _mm512_castpd512_pd256(v));
+                pos += 4;
+                if rem == 4 {
+                    return;
+                }
+                _mm512_extractf64x4_pd::<1>(v)
+            } else {
+                _mm512_castpd512_pd256(v)
+            };
+            let r4 = rem & 3;
+            let tail2 = if r4 >= 2 {
+                store_f64x2(s, pos, _mm256_castpd256_pd128(tail4));
+                pos += 2;
+                if r4 == 2 {
+                    return;
+                }
+                _mm256_extractf128_pd::<1>(tail4)
+            } else {
+                _mm256_castpd256_pd128(tail4)
+            };
+            s[pos] = _mm_cvtsd_f64(tail2);
         }
 
         /// Exact `((p0+p4)+(p1+p5)) + ((p2+p6)+(p3+p7))` horizontal reduction matching
@@ -6407,7 +6437,7 @@ mod simd_x86 {
             let rem = n - i;
             if rem > 0 {
                 let prod = _mm512_mul_pd(maskz_load_f64x8(a, i, rem), maskz_load_f64x8(b, i, rem));
-                mask_store_f64x8(dst, i, rem, prod);
+                store_f64x8_tail(dst, i, rem, prod);
             }
         }
 
@@ -6435,7 +6465,7 @@ mod simd_x86 {
                     _mm512_mul_pd(maskz_load_f64x8(p, i, rem), sv),
                     maskz_load_f64x8(scale_vec, i, rem),
                 );
-                mask_store_f64x8(dst, i, rem, prod);
+                store_f64x8_tail(dst, i, rem, prod);
             }
         }
 
@@ -6455,7 +6485,7 @@ mod simd_x86 {
             let rem = n - i;
             if rem > 0 {
                 let prod = _mm512_mul_pd(maskz_load_f64x8(src, i, rem), av);
-                mask_store_f64x8(dst, i, rem, prod);
+                store_f64x8_tail(dst, i, rem, prod);
             }
         }
 
@@ -6475,7 +6505,7 @@ mod simd_x86 {
             if rem > 0 {
                 let sum =
                     _mm512_add_pd(maskz_load_f64x8(dst, i, rem), maskz_load_f64x8(rhs, i, rem));
-                mask_store_f64x8(dst, i, rem, sum);
+                store_f64x8_tail(dst, i, rem, sum);
             }
         }
 
@@ -6520,7 +6550,7 @@ mod simd_x86 {
                         maskz_load_f64x4(src, 0, 3),
                         maskz_load_f64x4(dst, 0, 3),
                     );
-                    mask_store_f64x4(dst, 0, 3, r);
+                    store_f64x4_tail(dst, 0, 3, r);
                 }
                 4 => {
                     let r = _mm256_fmadd_pd(
@@ -6536,7 +6566,7 @@ mod simd_x86 {
                         maskz_load_f64x8(src, 0, 7),
                         maskz_load_f64x8(dst, 0, 7),
                     );
-                    mask_store_f64x8(dst, 0, 7, r);
+                    store_f64x8_tail(dst, 0, 7, r);
                 }
                 _ => {
                     let av = _mm512_set1_pd(alpha);
@@ -6556,7 +6586,7 @@ mod simd_x86 {
                             maskz_load_f64x8(src, k, rem),
                             maskz_load_f64x8(dst, k, rem),
                         );
-                        mask_store_f64x8(dst, k, rem, r);
+                        store_f64x8_tail(dst, k, rem, r);
                     }
                 }
             }
@@ -6580,7 +6610,7 @@ mod simd_x86 {
                         maskz_load_f64x4(vb, 0, 3),
                         _mm256_mul_pd(_mm256_set1_pd(a), maskz_load_f64x4(va, 0, 3)),
                     );
-                    mask_store_f64x4(dst, 0, 3, r);
+                    store_f64x4_tail(dst, 0, 3, r);
                 }
                 4 => {
                     let r = _mm256_fmadd_pd(
@@ -6596,7 +6626,7 @@ mod simd_x86 {
                         maskz_load_f64x8(vb, 0, 7),
                         _mm512_mul_pd(_mm512_set1_pd(a), maskz_load_f64x8(va, 0, 7)),
                     );
-                    mask_store_f64x8(dst, 0, 7, r);
+                    store_f64x8_tail(dst, 0, 7, r);
                 }
                 _ => {
                     let av = _mm512_set1_pd(a);
@@ -6618,7 +6648,7 @@ mod simd_x86 {
                             maskz_load_f64x8(vb, k, rem),
                             _mm512_mul_pd(av, maskz_load_f64x8(va, k, rem)),
                         );
-                        mask_store_f64x8(dst, k, rem, r);
+                        store_f64x8_tail(dst, k, rem, r);
                     }
                 }
             }
@@ -6642,7 +6672,7 @@ mod simd_x86 {
                 3 => {
                     let v0 = maskz_load_f64x4(v_leaf, 0, 3);
                     for (q, &ps) in p_scaled[..nq].iter().enumerate() {
-                        mask_store_f64x4(b_out, q * 3, 3, _mm256_mul_pd(_mm256_set1_pd(ps), v0));
+                        store_f64x4_tail(b_out, q * 3, 3, _mm256_mul_pd(_mm256_set1_pd(ps), v0));
                     }
                 }
                 4 => {
@@ -6654,7 +6684,7 @@ mod simd_x86 {
                 7 => {
                     let v0 = maskz_load_f64x8(v_leaf, 0, 7);
                     for (q, &ps) in p_scaled[..nq].iter().enumerate() {
-                        mask_store_f64x8(b_out, q * 7, 7, _mm512_mul_pd(_mm512_set1_pd(ps), v0));
+                        store_f64x8_tail(b_out, q * 7, 7, _mm512_mul_pd(_mm512_set1_pd(ps), v0));
                     }
                 }
                 _ => {
@@ -6697,7 +6727,7 @@ mod simd_x86 {
                         return scalar::vec_contract_quad_add_fallback(delta, b_qk, nq, 7, phi_k);
                     }
                     let updated = _mm512_add_pd(maskz_load_f64x8(phi_k, 0, 7), acc);
-                    mask_store_f64x8(phi_k, 0, 7, updated);
+                    store_f64x8_tail(phi_k, 0, 7, updated);
                     Ok(())
                 }
                 4 => {
@@ -6728,7 +6758,7 @@ mod simd_x86 {
                     if !tmp[..3].iter().all(|v| v.is_finite()) {
                         return scalar::vec_contract_quad_add_fallback(delta, b_qk, nq, 3, phi_k);
                     }
-                    mask_store_f64x4(
+                    store_f64x4_tail(
                         phi_k,
                         0,
                         3,
@@ -6788,7 +6818,7 @@ mod simd_x86 {
                                 delta, b_qk, nq, k_dim, k, phi_k,
                             );
                         }
-                        mask_store_f64x8(
+                        store_f64x8_tail(
                             phi_k,
                             k,
                             rem,
@@ -7444,7 +7474,7 @@ mod simd_x86 {
                     maskz_load_f64x8(c_in, i, rem),
                     maskz_load_f64x8(c_in, i - 1, rem),
                 );
-                mask_store_f64x8(c_out, i, rem, r);
+                store_f64x8_tail(c_out, i, rem, r);
             }
             c_out[m + 1] = c_in[m];
         }
@@ -7509,7 +7539,7 @@ mod simd_x86 {
                     let w0 = maskz_load_f64x8(w_next, i, rem);
                     let w1 = maskz_load_f64x8(w_next, i + 1, rem);
                     let cv = maskz_load_f64x8(coeffs, i, rem);
-                    mask_store_f64x8(
+                    store_f64x8_tail(
                         w_eff_out,
                         i,
                         rem,
@@ -7532,7 +7562,7 @@ mod simd_x86 {
                     let w0 = maskz_load_f64x8(w_next, i, rem);
                     let w1 = maskz_load_f64x8(w_next, i + 1, rem);
                     let cv = maskz_load_f64x8(coeffs, i, rem);
-                    mask_store_f64x8(
+                    store_f64x8_tail(
                         w_eff_out,
                         i,
                         rem,
@@ -7826,9 +7856,9 @@ mod simd_x86 {
 
         #[inline]
         #[target_feature(enable = "avx512f,avx512vl,avx512dq")]
-        fn propagate_anc_nq8_512(
+        fn propagate_anc_nq8_512<const NQ: usize>(
             anc_gf: &[usize],
-            anc_delta: &[f64],
+            anc_delta: &[[f64; NQ]],
             anc_len: usize,
             db: __m512d,
             gf: usize,
@@ -7837,10 +7867,10 @@ mod simd_x86 {
         ) {
             let mut i = 0usize;
             while i + 4 <= anc_len {
-                let p0 = _mm512_mul_pd(load_f64x8(anc_delta, i * 8), db);
-                let p1 = _mm512_mul_pd(load_f64x8(anc_delta, (i + 1) * 8), db);
-                let p2 = _mm512_mul_pd(load_f64x8(anc_delta, (i + 2) * 8), db);
-                let p3 = _mm512_mul_pd(load_f64x8(anc_delta, (i + 3) * 8), db);
+                let p0 = _mm512_mul_pd(load_f64x8(&anc_delta[i], 0), db);
+                let p1 = _mm512_mul_pd(load_f64x8(&anc_delta[i + 1], 0), db);
+                let p2 = _mm512_mul_pd(load_f64x8(&anc_delta[i + 2], 0), db);
+                let p3 = _mm512_mul_pd(load_f64x8(&anc_delta[i + 3], 0), db);
                 let q0 = _mm256_add_pd(_mm512_castpd512_pd256(p0), _mm512_extractf64x4_pd::<1>(p0));
                 let q1 = _mm256_add_pd(_mm512_castpd512_pd256(p1), _mm512_extractf64x4_pd::<1>(p1));
                 let q2 = _mm256_add_pd(_mm512_castpd512_pd256(p2), _mm512_extractf64x4_pd::<1>(p2));
@@ -7854,7 +7884,7 @@ mod simd_x86 {
                 i += 4;
             }
             while i < anc_len {
-                let v_dot = hsum8_exact(_mm512_mul_pd(load_f64x8(anc_delta, i * 8), db));
+                let v_dot = hsum8_exact(_mm512_mul_pd(load_f64x8(&anc_delta[i], 0), db));
                 let gi = anc_gf[i];
                 out_k[gi * p + gf] += v_dot;
                 out_k[gf * p + gi] += v_dot;
@@ -7949,8 +7979,8 @@ mod simd_x86 {
             x_local: &'a [f64],
             p: usize,
             self_nested_mask: u64,
-            anc_gf: [usize; 65],
-            anc_delta: [f64; 65 * 8],
+            anc_gf: [usize; HOT_INTER_MAX_ANC],
+            anc_delta: [[f64; NQ]; HOT_INTER_MAX_ANC],
             main_k: &'a mut [f64],
             out_k: &'a mut [f64],
             hot_dir_cache: &'a mut [u8],
@@ -8089,7 +8119,7 @@ mod simd_x86 {
                 let p_child = _mm512_mul_pd(p_node, hot_pm);
                 let next_anc = if push_anc {
                     st.anc_gf[anc_len] = gf;
-                    store_f64x8(&mut st.anc_delta, anc_len * 8, hot_d);
+                    store_f64x8(&mut st.anc_delta[anc_len], 0, hot_d);
                     anc_len + 1
                 } else {
                     anc_len
@@ -8131,7 +8161,7 @@ mod simd_x86 {
                     let neg_inv = load_f64x8(&st.rule.neg_inv_one_minus_u, 0);
                     let next_anc = if push_anc {
                         st.anc_gf[anc_len] = gf;
-                        store_f64x8(&mut st.anc_delta, anc_len * 8, neg_inv);
+                        store_f64x8(&mut st.anc_delta[anc_len], 0, neg_inv);
                         anc_len + 1
                     } else {
                         anc_len
@@ -8249,8 +8279,8 @@ mod simd_x86 {
                     x_local,
                     p: p_features,
                     self_nested_mask,
-                    anc_gf: [0usize; 65],
-                    anc_delta: [0.0_f64; 65 * 8],
+                    anc_gf: [0usize; HOT_INTER_MAX_ANC],
+                    anc_delta: [[0.0_f64; NQ]; HOT_INTER_MAX_ANC],
                     main_k,
                     out_k,
                     hot_dir_cache,
@@ -8419,11 +8449,11 @@ mod simd_x86 {
                     acc = _mm512_add_pd(acc, load_f64x8(row, c));
                     c += 8;
                 }
-                let rem = p - c;
-                if rem > 0 {
-                    acc = _mm512_add_pd(acc, maskz_load_f64x8(row, c, rem));
+                let mut off_sum = hsum8_exact(acc);
+                while c < p {
+                    off_sum += row[c];
+                    c += 1;
                 }
-                let off_sum = hsum8_exact(acc);
                 out_k[row_off + gi] = (main_k[gi] - off_sum) + 0.0;
             }
         }
@@ -8486,30 +8516,30 @@ pub fn eval_linear_hot_tree_simd<const NQ: usize>(
     phi_out: &mut [f64],
     backend: KernelBackend,
 ) {
+    if NQ == 1 {
+        scalar::eval_linear_hot_tree::<NQ>(
+            nodes,
+            rep_cold_quad,
+            self_nested_mask,
+            rule,
+            x_local,
+            local_out,
+            phi_out,
+        );
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     {
-        match resolve_shap_backend(backend) {
-            KernelBackend::Avx512 if is_avx512_available() => {
+        if NQ <= 4 {
+            let use_avx2 = match backend {
+                KernelBackend::Scalar => false,
+                KernelBackend::Auto | KernelBackend::Avx2 => is_shap_avx2_fma_available(),
+                KernelBackend::Avx512 => is_avx512_available() && is_shap_avx2_fma_available(),
+            };
+            if use_avx2 {
                 #[allow(unsafe_code)]
-                // SAFETY: Runtime support for avx512f+avx512vl+avx512dq on x86_64 was verified by
-                // `is_avx512_available()` immediately prior to this call.
-                unsafe {
-                    simd_x86::avx512::eval_linear_hot_tree::<NQ>(
-                        nodes,
-                        rep_cold_quad,
-                        self_nested_mask,
-                        rule,
-                        x_local,
-                        local_out,
-                        phi_out,
-                    );
-                }
-                return;
-            }
-            KernelBackend::Avx2 if is_shap_avx2_fma_available() => {
-                #[allow(unsafe_code)]
-                // SAFETY: Runtime support for avx2+fma on x86_64 was verified by
-                // `is_shap_avx2_fma_available()` immediately prior to this call.
+                // SAFETY: `is_shap_avx2_fma_available()` verified runtime AVX2+FMA support on
+                // x86_64 immediately prior to this call.
                 unsafe {
                     simd_x86::avx2::eval_linear_hot_tree::<NQ>(
                         nodes,
@@ -8523,7 +8553,44 @@ pub fn eval_linear_hot_tree_simd<const NQ: usize>(
                 }
                 return;
             }
-            _ => {}
+        } else {
+            match resolve_shap_backend(backend) {
+                KernelBackend::Avx512 => {
+                    #[allow(unsafe_code)]
+                    // SAFETY: `resolve_shap_backend` verified runtime support for
+                    // avx512f+avx512vl+avx512dq on x86_64 before returning `KernelBackend::Avx512`.
+                    unsafe {
+                        simd_x86::avx512::eval_linear_hot_tree::<NQ>(
+                            nodes,
+                            rep_cold_quad,
+                            self_nested_mask,
+                            rule,
+                            x_local,
+                            local_out,
+                            phi_out,
+                        );
+                    }
+                    return;
+                }
+                KernelBackend::Avx2 => {
+                    #[allow(unsafe_code)]
+                    // SAFETY: `resolve_shap_backend` verified runtime support for avx2+fma on
+                    // x86_64 before returning `KernelBackend::Avx2`.
+                    unsafe {
+                        simd_x86::avx2::eval_linear_hot_tree::<NQ>(
+                            nodes,
+                            rep_cold_quad,
+                            self_nested_mask,
+                            rule,
+                            x_local,
+                            local_out,
+                            phi_out,
+                        );
+                    }
+                    return;
+                }
+                _ => {}
+            }
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -8548,19 +8615,19 @@ pub fn shap_quad_hadamard_into(dst: &mut [f64], a: &[f64], b: &[f64], backend: K
     #[cfg(target_arch = "x86_64")]
     {
         match resolve_shap_backend(backend) {
-            KernelBackend::Avx512 if is_avx512_available() => {
+            KernelBackend::Avx512 => {
                 #[allow(unsafe_code)]
-                // SAFETY: Runtime support for avx512f+avx512vl+avx512dq on x86_64 was verified by
-                // `is_avx512_available()` immediately prior to this call.
+                // SAFETY: `resolve_shap_backend` verified runtime support for
+                // avx512f+avx512vl+avx512dq on x86_64 before returning `KernelBackend::Avx512`.
                 unsafe {
                     simd_x86::avx512::quad_hadamard_into(dst, a, b);
                 }
                 return;
             }
-            KernelBackend::Avx2 if is_shap_avx2_fma_available() => {
+            KernelBackend::Avx2 => {
                 #[allow(unsafe_code)]
-                // SAFETY: Runtime support for avx2+fma on x86_64 was verified by
-                // `is_shap_avx2_fma_available()` immediately prior to this call.
+                // SAFETY: `resolve_shap_backend` verified runtime support for avx2+fma on x86_64
+                // before returning `KernelBackend::Avx2`.
                 unsafe {
                     simd_x86::avx2::quad_hadamard_into(dst, a, b);
                 }
@@ -8589,19 +8656,19 @@ pub fn shap_quad_scale_mul_into(
     #[cfg(target_arch = "x86_64")]
     {
         match resolve_shap_backend(backend) {
-            KernelBackend::Avx512 if is_avx512_available() => {
+            KernelBackend::Avx512 => {
                 #[allow(unsafe_code)]
-                // SAFETY: Runtime support for avx512f+avx512vl+avx512dq on x86_64 was verified by
-                // `is_avx512_available()` immediately prior to this call.
+                // SAFETY: `resolve_shap_backend` verified runtime support for
+                // avx512f+avx512vl+avx512dq on x86_64 before returning `KernelBackend::Avx512`.
                 unsafe {
                     simd_x86::avx512::quad_scale_mul_into(dst, p, scalar, scale_vec);
                 }
                 return;
             }
-            KernelBackend::Avx2 if is_shap_avx2_fma_available() => {
+            KernelBackend::Avx2 => {
                 #[allow(unsafe_code)]
-                // SAFETY: Runtime support for avx2+fma on x86_64 was verified by
-                // `is_shap_avx2_fma_available()` immediately prior to this call.
+                // SAFETY: `resolve_shap_backend` verified runtime support for avx2+fma on x86_64
+                // before returning `KernelBackend::Avx2`.
                 unsafe {
                     simd_x86::avx2::quad_scale_mul_into(dst, p, scalar, scale_vec);
                 }
@@ -8623,19 +8690,19 @@ pub fn shap_quad_scale_into(dst: &mut [f64], alpha: f64, src: &[f64], backend: K
     #[cfg(target_arch = "x86_64")]
     {
         match resolve_shap_backend(backend) {
-            KernelBackend::Avx512 if is_avx512_available() => {
+            KernelBackend::Avx512 => {
                 #[allow(unsafe_code)]
-                // SAFETY: Runtime support for avx512f+avx512vl+avx512dq on x86_64 was verified by
-                // `is_avx512_available()` immediately prior to this call.
+                // SAFETY: `resolve_shap_backend` verified runtime support for
+                // avx512f+avx512vl+avx512dq on x86_64 before returning `KernelBackend::Avx512`.
                 unsafe {
                     simd_x86::avx512::quad_scale_into(dst, alpha, src);
                 }
                 return;
             }
-            KernelBackend::Avx2 if is_shap_avx2_fma_available() => {
+            KernelBackend::Avx2 => {
                 #[allow(unsafe_code)]
-                // SAFETY: Runtime support for avx2+fma on x86_64 was verified by
-                // `is_shap_avx2_fma_available()` immediately prior to this call.
+                // SAFETY: `resolve_shap_backend` verified runtime support for avx2+fma on x86_64
+                // before returning `KernelBackend::Avx2`.
                 unsafe {
                     simd_x86::avx2::quad_scale_into(dst, alpha, src);
                 }
@@ -8657,19 +8724,19 @@ pub fn shap_quad_add_in_place(dst: &mut [f64], rhs: &[f64], backend: KernelBacke
     #[cfg(target_arch = "x86_64")]
     {
         match resolve_shap_backend(backend) {
-            KernelBackend::Avx512 if is_avx512_available() => {
+            KernelBackend::Avx512 => {
                 #[allow(unsafe_code)]
-                // SAFETY: Runtime support for avx512f+avx512vl+avx512dq on x86_64 was verified by
-                // `is_avx512_available()` immediately prior to this call.
+                // SAFETY: `resolve_shap_backend` verified runtime support for
+                // avx512f+avx512vl+avx512dq on x86_64 before returning `KernelBackend::Avx512`.
                 unsafe {
                     simd_x86::avx512::quad_add_in_place(dst, rhs);
                 }
                 return;
             }
-            KernelBackend::Avx2 if is_shap_avx2_fma_available() => {
+            KernelBackend::Avx2 => {
                 #[allow(unsafe_code)]
-                // SAFETY: Runtime support for avx2+fma on x86_64 was verified by
-                // `is_shap_avx2_fma_available()` immediately prior to this call.
+                // SAFETY: `resolve_shap_backend` verified runtime support for avx2+fma on x86_64
+                // before returning `KernelBackend::Avx2`.
                 unsafe {
                     simd_x86::avx2::quad_add_in_place(dst, rhs);
                 }
@@ -8699,16 +8766,16 @@ pub fn shap_quad_dot_checked(delta: &[f64], b: &[f64], backend: KernelBackend) -
     #[cfg(target_arch = "x86_64")]
     {
         match resolved {
-            KernelBackend::Avx512 if is_avx512_available() => {
+            KernelBackend::Avx512 => {
                 #[allow(unsafe_code)]
-                // SAFETY: Runtime support for avx512f+avx512vl+avx512dq on x86_64 was verified by
-                // `is_avx512_available()` immediately prior to this call.
+                // SAFETY: `resolve_shap_backend_checked` verified runtime support for
+                // avx512f+avx512vl+avx512dq on x86_64 before returning `KernelBackend::Avx512`.
                 return unsafe { simd_x86::avx512::quad_dot_checked(delta, b) };
             }
-            KernelBackend::Avx2 if is_shap_avx2_fma_available() => {
+            KernelBackend::Avx2 => {
                 #[allow(unsafe_code)]
-                // SAFETY: Runtime support for avx2+fma on x86_64 was verified by
-                // `is_shap_avx2_fma_available()` immediately prior to this call.
+                // SAFETY: `resolve_shap_backend_checked` verified runtime support for avx2+fma on
+                // x86_64 before returning `KernelBackend::Avx2`.
                 return unsafe { simd_x86::avx2::quad_dot_checked(delta, b) };
             }
             _ => {}
@@ -8812,10 +8879,10 @@ pub fn eval_oblivious_linear_vec_simd(
     #[cfg(target_arch = "x86_64")]
     {
         match resolved {
-            KernelBackend::Avx512 if is_avx512_available() => {
+            KernelBackend::Avx512 => {
                 #[allow(unsafe_code)]
-                // SAFETY: Runtime support for avx512f+avx512vl+avx512dq on x86_64 was verified by
-                // `is_avx512_available()` immediately prior to this call.
+                // SAFETY: `resolve_shap_backend_checked` verified runtime support for
+                // avx512f+avx512vl+avx512dq on x86_64 before returning `KernelBackend::Avx512`.
                 return unsafe {
                     simd_x86::avx512::eval_oblivious_linear_vec(
                         view,
@@ -8827,10 +8894,10 @@ pub fn eval_oblivious_linear_vec_simd(
                     )
                 };
             }
-            KernelBackend::Avx2 if is_shap_avx2_fma_available() => {
+            KernelBackend::Avx2 => {
                 #[allow(unsafe_code)]
-                // SAFETY: Runtime support for avx2+fma on x86_64 was verified by
-                // `is_shap_avx2_fma_available()` immediately prior to this call.
+                // SAFETY: `resolve_shap_backend_checked` verified runtime support for avx2+fma on
+                // x86_64 before returning `KernelBackend::Avx2`.
                 return unsafe {
                     simd_x86::avx2::eval_oblivious_linear_vec(
                         view,
@@ -8865,19 +8932,19 @@ pub fn shap_vec_outer_init(
     #[cfg(target_arch = "x86_64")]
     {
         match resolve_shap_backend(backend) {
-            KernelBackend::Avx512 if is_avx512_available() => {
+            KernelBackend::Avx512 => {
                 #[allow(unsafe_code)]
-                // SAFETY: Runtime support for avx512f+avx512vl+avx512dq on x86_64 was verified by
-                // `is_avx512_available()` immediately prior to this call.
+                // SAFETY: `resolve_shap_backend` verified runtime support for
+                // avx512f+avx512vl+avx512dq on x86_64 before returning `KernelBackend::Avx512`.
                 unsafe {
                     simd_x86::avx512::vec_outer_init(p_scaled, v_leaf, nq, k_dim, b_out);
                 }
                 return;
             }
-            KernelBackend::Avx2 if is_shap_avx2_fma_available() => {
+            KernelBackend::Avx2 => {
                 #[allow(unsafe_code)]
-                // SAFETY: Runtime support for avx2+fma on x86_64 was verified by
-                // `is_shap_avx2_fma_available()` immediately prior to this call.
+                // SAFETY: `resolve_shap_backend` verified runtime support for avx2+fma on x86_64
+                // before returning `KernelBackend::Avx2`.
                 unsafe {
                     simd_x86::avx2::vec_outer_init(p_scaled, v_leaf, nq, k_dim, b_out);
                 }
@@ -8930,18 +8997,18 @@ pub fn shap_vec_contract_quad_add(
     #[cfg(target_arch = "x86_64")]
     {
         match resolved {
-            KernelBackend::Avx512 if is_avx512_available() => {
+            KernelBackend::Avx512 => {
                 #[allow(unsafe_code)]
-                // SAFETY: Runtime support for avx512f+avx512vl+avx512dq on x86_64 was verified by
-                // `is_avx512_available()` immediately prior to this call.
+                // SAFETY: `resolve_shap_backend_checked` verified runtime support for
+                // avx512f+avx512vl+avx512dq on x86_64 before returning `KernelBackend::Avx512`.
                 return unsafe {
                     simd_x86::avx512::vec_contract_quad_add(delta, b_qk, nq, k_dim, phi_k)
                 };
             }
-            KernelBackend::Avx2 if is_shap_avx2_fma_available() => {
+            KernelBackend::Avx2 => {
                 #[allow(unsafe_code)]
-                // SAFETY: Runtime support for avx2+fma on x86_64 was verified by
-                // `is_shap_avx2_fma_available()` immediately prior to this call.
+                // SAFETY: `resolve_shap_backend_checked` verified runtime support for avx2+fma on
+                // x86_64 before returning `KernelBackend::Avx2`.
                 return unsafe {
                     simd_x86::avx2::vec_contract_quad_add(delta, b_qk, nq, k_dim, phi_k)
                 };
@@ -8959,7 +9026,7 @@ pub fn shap_vec_contract_quad_add(
 
 /// `EXTEND_HOT`: writes `c_out[0] = z_e * c_in[0]`, `c_out[i] = z_e * c_in[i] + c_in[i - 1]`
 /// (`1 <= i <= m`), `c_out[m + 1] = c_in[m]`. Zero divisions.
-#[inline]
+#[inline(always)]
 pub fn pd_poly_extend_hot(
     c_in: &[f64],
     m: usize,
@@ -8968,22 +9035,26 @@ pub fn pd_poly_extend_hot(
     backend: KernelBackend,
 ) {
     assert!(c_in.len() > m && c_out.len() > m + 1);
+    if m < 8 {
+        scalar::poly_extend_hot(c_in, m, z_e, c_out);
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         match resolve_shap_backend(backend) {
-            KernelBackend::Avx512 if is_avx512_available() => {
+            KernelBackend::Avx512 => {
                 #[allow(unsafe_code)]
-                // SAFETY: Runtime support for avx512f+avx512vl+avx512dq on x86_64 was verified by
-                // `is_avx512_available()` immediately prior to this call.
+                // SAFETY: `resolve_shap_backend` verified runtime support for
+                // avx512f+avx512vl+avx512dq on x86_64 before returning `KernelBackend::Avx512`.
                 unsafe {
                     simd_x86::avx512::poly_extend_hot(c_in, m, z_e, c_out);
                 }
                 return;
             }
-            KernelBackend::Avx2 if is_shap_avx2_fma_available() => {
+            KernelBackend::Avx2 => {
                 #[allow(unsafe_code)]
-                // SAFETY: Runtime support for avx2+fma on x86_64 was verified by
-                // `is_shap_avx2_fma_available()` immediately prior to this call.
+                // SAFETY: `resolve_shap_backend` verified runtime support for avx2+fma on x86_64
+                // before returning `KernelBackend::Avx2`.
                 unsafe {
                     simd_x86::avx2::poly_extend_hot(c_in, m, z_e, c_out);
                 }
@@ -8999,7 +9070,7 @@ pub fn pd_poly_extend_hot(
 }
 
 /// `EXTEND_COLD`: writes `c_out[0..=m] = z_e * c_in[0..=m]`, `c_out[m + 1] = 0.0`. Zero divisions.
-#[inline]
+#[inline(always)]
 pub fn pd_poly_extend_cold(
     c_in: &[f64],
     m: usize,
@@ -9008,22 +9079,26 @@ pub fn pd_poly_extend_cold(
     backend: KernelBackend,
 ) {
     assert!(c_in.len() > m && c_out.len() > m + 1);
+    if m < 8 {
+        scalar::poly_extend_cold(c_in, m, z_e, c_out);
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         match resolve_shap_backend(backend) {
-            KernelBackend::Avx512 if is_avx512_available() => {
+            KernelBackend::Avx512 => {
                 #[allow(unsafe_code)]
-                // SAFETY: Runtime support for avx512f+avx512vl+avx512dq on x86_64 was verified by
-                // `is_avx512_available()` immediately prior to this call.
+                // SAFETY: `resolve_shap_backend` verified runtime support for
+                // avx512f+avx512vl+avx512dq on x86_64 before returning `KernelBackend::Avx512`.
                 unsafe {
                     simd_x86::avx512::poly_extend_cold(c_in, m, z_e, c_out);
                 }
                 return;
             }
-            KernelBackend::Avx2 if is_shap_avx2_fma_available() => {
+            KernelBackend::Avx2 => {
                 #[allow(unsafe_code)]
-                // SAFETY: Runtime support for avx2+fma on x86_64 was verified by
-                // `is_shap_avx2_fma_available()` immediately prior to this call.
+                // SAFETY: `resolve_shap_backend` verified runtime support for avx2+fma on x86_64
+                // before returning `KernelBackend::Avx2`.
                 unsafe {
                     simd_x86::avx2::poly_extend_cold(c_in, m, z_e, c_out);
                 }
@@ -9041,7 +9116,7 @@ pub fn pd_poly_extend_cold(
 /// Contractive division-free downward single-feature `UNWIND`:
 /// given degree-`m` (`m >= 1`) `c_in[0..=m]` and `z_old in [0, 1]`, writes degree-`(m - 1)`
 /// quotient `q_out[m - 1] = c_in[m]`, `q_out[i] = c_in[i + 1] - z_old * q_out[i + 1]`.
-#[inline]
+#[inline(always)]
 pub fn pd_poly_unwind_single(
     c_in: &[f64],
     m: usize,
@@ -9053,22 +9128,26 @@ pub fn pd_poly_unwind_single(
         return;
     }
     assert!(c_in.len() > m && q_out.len() >= m);
+    if m < 8 {
+        scalar::poly_unwind_single(c_in, m, z_old, q_out);
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         match resolve_shap_backend(backend) {
-            KernelBackend::Avx512 if is_avx512_available() => {
+            KernelBackend::Avx512 => {
                 #[allow(unsafe_code)]
-                // SAFETY: Runtime support for avx512f+avx512vl+avx512dq on x86_64 was verified by
-                // `is_avx512_available()` immediately prior to this call.
+                // SAFETY: `resolve_shap_backend` verified runtime support for
+                // avx512f+avx512vl+avx512dq on x86_64 before returning `KernelBackend::Avx512`.
                 unsafe {
                     simd_x86::avx512::poly_unwind_single(c_in, m, z_old, q_out);
                 }
                 return;
             }
-            KernelBackend::Avx2 if is_shap_avx2_fma_available() => {
+            KernelBackend::Avx2 => {
                 #[allow(unsafe_code)]
-                // SAFETY: Runtime support for avx2+fma on x86_64 was verified by
-                // `is_shap_avx2_fma_available()` immediately prior to this call.
+                // SAFETY: `resolve_shap_backend` verified runtime support for avx2+fma on x86_64
+                // before returning `KernelBackend::Avx2`.
                 unsafe {
                     simd_x86::avx2::poly_unwind_single(c_in, m, z_old, q_out);
                 }
@@ -9088,7 +9167,7 @@ pub fn pd_poly_unwind_single(
 /// `d_shift = sum_{i=0}^{m-1} w_next[i+1] * coeffs[i]`) and writes
 /// `w_eff_out[i] = a * w_next[i] + b * w_next[i + 1]` (`0 <= i < m`).
 #[allow(clippy::too_many_arguments)]
-#[inline]
+#[inline(always)]
 pub fn pd_fused_leaf_weights(
     w_next: &[f64],
     coeffs: &[f64],
@@ -9100,23 +9179,26 @@ pub fn pd_fused_leaf_weights(
     backend: KernelBackend,
 ) -> (f64, f64) {
     assert!(w_next.len() > m && coeffs.len() > m && w_eff_out.len() >= m);
+    if m < 8 {
+        return scalar::fused_leaf_weights(w_next, coeffs, m, a, b, need_shift, w_eff_out);
+    }
     #[cfg(target_arch = "x86_64")]
     {
         match resolve_shap_backend(backend) {
-            KernelBackend::Avx512 if is_avx512_available() => {
+            KernelBackend::Avx512 => {
                 #[allow(unsafe_code)]
-                // SAFETY: Runtime support for avx512f+avx512vl+avx512dq on x86_64 was verified by
-                // `is_avx512_available()` immediately prior to this call.
+                // SAFETY: `resolve_shap_backend` verified runtime support for
+                // avx512f+avx512vl+avx512dq on x86_64 before returning `KernelBackend::Avx512`.
                 return unsafe {
                     simd_x86::avx512::fused_leaf_weights(
                         w_next, coeffs, m, a, b, need_shift, w_eff_out,
                     )
                 };
             }
-            KernelBackend::Avx2 if is_shap_avx2_fma_available() => {
+            KernelBackend::Avx2 => {
                 #[allow(unsafe_code)]
-                // SAFETY: Runtime support for avx2+fma on x86_64 was verified by
-                // `is_shap_avx2_fma_available()` immediately prior to this call.
+                // SAFETY: `resolve_shap_backend` verified runtime support for avx2+fma on x86_64
+                // before returning `KernelBackend::Avx2`.
                 return unsafe {
                     simd_x86::avx2::fused_leaf_weights(
                         w_next, coeffs, m, a, b, need_shift, w_eff_out,
@@ -9135,7 +9217,7 @@ pub fn pd_fused_leaf_weights(
 /// Multi-feature parallel downward `UNWIND + DOT` (`8` hot features/pass on AVX-512,
 /// `4` on AVX2, `2` on XMM).
 #[allow(clippy::too_many_arguments)]
-#[inline]
+#[inline(always)]
 pub fn pd_accumulate_unwound_leaf_scalar(
     m: usize,
     hot_mask: u64,
@@ -9158,13 +9240,20 @@ pub fn pd_accumulate_unwound_leaf_scalar(
             && w_vec.len() >= m
             && coeffs.len() > m
     );
+    let all_mask = if m == 64 { u64::MAX } else { (1u64 << m) - 1 };
+    if m < 8 || (hot_mask & all_mask).count_ones() < 4 {
+        scalar::accumulate_unwound_leaf_scalar(
+            m, hot_mask, s_cold, scale, path_feat, path_z, w_vec, coeffs, phi,
+        );
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         match resolve_shap_backend(backend) {
-            KernelBackend::Avx512 if is_avx512_available() => {
+            KernelBackend::Avx512 => {
                 #[allow(unsafe_code)]
-                // SAFETY: Runtime support for avx512f+avx512vl+avx512dq on x86_64 was verified by
-                // `is_avx512_available()` immediately prior to this call.
+                // SAFETY: `resolve_shap_backend` verified runtime support for
+                // avx512f+avx512vl+avx512dq on x86_64 before returning `KernelBackend::Avx512`.
                 unsafe {
                     simd_x86::avx512::accumulate_unwound_leaf_scalar(
                         m, hot_mask, s_cold, scale, path_feat, path_z, w_vec, coeffs, phi,
@@ -9172,10 +9261,10 @@ pub fn pd_accumulate_unwound_leaf_scalar(
                 }
                 return;
             }
-            KernelBackend::Avx2 if is_shap_avx2_fma_available() => {
+            KernelBackend::Avx2 => {
                 #[allow(unsafe_code)]
-                // SAFETY: Runtime support for avx2+fma on x86_64 was verified by
-                // `is_shap_avx2_fma_available()` immediately prior to this call.
+                // SAFETY: `resolve_shap_backend` verified runtime support for avx2+fma on x86_64
+                // before returning `KernelBackend::Avx2`.
                 unsafe {
                     simd_x86::avx2::accumulate_unwound_leaf_scalar(
                         m, hot_mask, s_cold, scale, path_feat, path_z, w_vec, coeffs, phi,
@@ -9225,10 +9314,10 @@ pub fn pd_accumulate_unwound_leaf_vec(
     #[cfg(target_arch = "x86_64")]
     {
         match resolve_shap_backend(backend) {
-            KernelBackend::Avx512 if is_avx512_available() => {
+            KernelBackend::Avx512 => {
                 #[allow(unsafe_code)]
-                // SAFETY: Runtime support for avx512f+avx512vl+avx512dq on x86_64 was verified by
-                // `is_avx512_available()` immediately prior to this call.
+                // SAFETY: `resolve_shap_backend` verified runtime support for
+                // avx512f+avx512vl+avx512dq on x86_64 before returning `KernelBackend::Avx512`.
                 unsafe {
                     simd_x86::avx512::accumulate_unwound_leaf_vec(
                         m, hot_mask, u_cold, path_lf, path_z, w_vec, coeffs, v_leaf, k_dim,
@@ -9237,10 +9326,10 @@ pub fn pd_accumulate_unwound_leaf_vec(
                 }
                 return;
             }
-            KernelBackend::Avx2 if is_shap_avx2_fma_available() => {
+            KernelBackend::Avx2 => {
                 #[allow(unsafe_code)]
-                // SAFETY: Runtime support for avx2+fma on x86_64 was verified by
-                // `is_shap_avx2_fma_available()` immediately prior to this call.
+                // SAFETY: `resolve_shap_backend` verified runtime support for avx2+fma on x86_64
+                // before returning `KernelBackend::Avx2`.
                 unsafe {
                     simd_x86::avx2::accumulate_unwound_leaf_vec(
                         m, hot_mask, u_cold, path_lf, path_z, w_vec, coeffs, v_leaf, k_dim,
@@ -9282,36 +9371,36 @@ pub fn eval_linear_hot_interactions_simd<const NQ: usize>(
     out_k: &mut [f64],
     backend: KernelBackend,
 ) {
+    if NQ != 4 && NQ != 8 {
+        scalar::eval_linear_hot_interactions::<NQ>(
+            nodes,
+            internal_subtree_mask,
+            rep_cold_quad,
+            self_nested_mask,
+            local_to_global,
+            rule,
+            x_local,
+            p_features,
+            hot_dir_cache,
+            feat_o_cache,
+            p_cache,
+            main_k,
+            out_k,
+        );
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     {
-        match resolve_shap_backend(backend) {
-            KernelBackend::Avx512 if is_avx512_available() => {
+        if NQ <= 4 {
+            let use_avx2 = match backend {
+                KernelBackend::Scalar => false,
+                KernelBackend::Auto | KernelBackend::Avx2 => is_shap_avx2_fma_available(),
+                KernelBackend::Avx512 => is_avx512_available() && is_shap_avx2_fma_available(),
+            };
+            if use_avx2 {
                 #[allow(unsafe_code)]
-                // SAFETY: Runtime support for avx512f+avx512vl+avx512dq on x86_64 was verified by
-                // `is_avx512_available()` immediately prior to this call.
-                unsafe {
-                    simd_x86::avx512::eval_linear_hot_interactions::<NQ>(
-                        nodes,
-                        internal_subtree_mask,
-                        rep_cold_quad,
-                        self_nested_mask,
-                        local_to_global,
-                        rule,
-                        x_local,
-                        p_features,
-                        hot_dir_cache,
-                        feat_o_cache,
-                        p_cache,
-                        main_k,
-                        out_k,
-                    );
-                }
-                return;
-            }
-            KernelBackend::Avx2 if is_shap_avx2_fma_available() => {
-                #[allow(unsafe_code)]
-                // SAFETY: Runtime support for avx2+fma on x86_64 was verified by
-                // `is_shap_avx2_fma_available()` immediately prior to this call.
+                // SAFETY: `is_shap_avx2_fma_available()` verified runtime AVX2+FMA support on
+                // x86_64 immediately prior to this call.
                 unsafe {
                     simd_x86::avx2::eval_linear_hot_interactions::<NQ>(
                         nodes,
@@ -9331,7 +9420,56 @@ pub fn eval_linear_hot_interactions_simd<const NQ: usize>(
                 }
                 return;
             }
-            _ => {}
+        } else {
+            match resolve_shap_backend(backend) {
+                KernelBackend::Avx512 => {
+                    #[allow(unsafe_code)]
+                    // SAFETY: `resolve_shap_backend` verified runtime support for
+                    // avx512f+avx512vl+avx512dq on x86_64 before returning `KernelBackend::Avx512`.
+                    unsafe {
+                        simd_x86::avx512::eval_linear_hot_interactions::<NQ>(
+                            nodes,
+                            internal_subtree_mask,
+                            rep_cold_quad,
+                            self_nested_mask,
+                            local_to_global,
+                            rule,
+                            x_local,
+                            p_features,
+                            hot_dir_cache,
+                            feat_o_cache,
+                            p_cache,
+                            main_k,
+                            out_k,
+                        );
+                    }
+                    return;
+                }
+                KernelBackend::Avx2 => {
+                    #[allow(unsafe_code)]
+                    // SAFETY: `resolve_shap_backend` verified runtime support for avx2+fma on
+                    // x86_64 before returning `KernelBackend::Avx2`.
+                    unsafe {
+                        simd_x86::avx2::eval_linear_hot_interactions::<NQ>(
+                            nodes,
+                            internal_subtree_mask,
+                            rep_cold_quad,
+                            self_nested_mask,
+                            local_to_global,
+                            rule,
+                            x_local,
+                            p_features,
+                            hot_dir_cache,
+                            feat_o_cache,
+                            p_cache,
+                            main_k,
+                            out_k,
+                        );
+                    }
+                    return;
+                }
+                _ => {}
+            }
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -9385,20 +9523,20 @@ pub fn shap_inter_propagate_ancestors(
     #[cfg(target_arch = "x86_64")]
     {
         match resolve_shap_backend(backend) {
-            KernelBackend::Avx512 if is_avx512_available() => {
+            KernelBackend::Avx512 => {
                 #[allow(unsafe_code)]
-                // SAFETY: Runtime support for avx512f+avx512vl+avx512dq on x86_64 was verified by
-                // `is_avx512_available()` immediately prior to this call.
+                // SAFETY: `resolve_shap_backend` verified runtime support for
+                // avx512f+avx512vl+avx512dq on x86_64 before returning `KernelBackend::Avx512`.
                 return unsafe {
                     simd_x86::avx512::inter_propagate_ancestors(
                         anc_gf, anc_delta, anc_len, d_b, nq, gf, p, out_k,
                     )
                 };
             }
-            KernelBackend::Avx2 if is_shap_avx2_fma_available() => {
+            KernelBackend::Avx2 => {
                 #[allow(unsafe_code)]
-                // SAFETY: Runtime support for avx2+fma on x86_64 was verified by
-                // `is_shap_avx2_fma_available()` immediately prior to this call.
+                // SAFETY: `resolve_shap_backend` verified runtime support for avx2+fma on x86_64
+                // before returning `KernelBackend::Avx2`.
                 return unsafe {
                     simd_x86::avx2::inter_propagate_ancestors(
                         anc_gf, anc_delta, anc_len, d_b, nq, gf, p, out_k,
@@ -9431,19 +9569,19 @@ pub fn finalize_interactions_matrix_simd(
     #[cfg(target_arch = "x86_64")]
     {
         match resolve_shap_backend(backend) {
-            KernelBackend::Avx512 if is_avx512_available() => {
+            KernelBackend::Avx512 => {
                 #[allow(unsafe_code)]
-                // SAFETY: Runtime support for avx512f+avx512vl+avx512dq on x86_64 was verified by
-                // `is_avx512_available()` immediately prior to this call.
+                // SAFETY: `resolve_shap_backend` verified runtime support for
+                // avx512f+avx512vl+avx512dq on x86_64 before returning `KernelBackend::Avx512`.
                 unsafe {
                     simd_x86::avx512::finalize_interactions_matrix(active_feats, p, main_k, out_k);
                 }
                 return;
             }
-            KernelBackend::Avx2 if is_shap_avx2_fma_available() => {
+            KernelBackend::Avx2 => {
                 #[allow(unsafe_code)]
-                // SAFETY: Runtime support for avx2+fma on x86_64 was verified by
-                // `is_shap_avx2_fma_available()` immediately prior to this call.
+                // SAFETY: `resolve_shap_backend` verified runtime support for avx2+fma on x86_64
+                // before returning `KernelBackend::Avx2`.
                 unsafe {
                     simd_x86::avx2::finalize_interactions_matrix(active_feats, p, main_k, out_k);
                 }

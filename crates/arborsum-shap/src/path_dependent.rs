@@ -752,6 +752,22 @@ fn walk_pd_hot<const CAP: usize, const HAS_REP: bool, R: RowHandle>(
 
         let a = v_hot * z_hot + v_cold * z_cold;
         let b = v_hot;
+        if hot_mask == 0 {
+            let mut d_u = 0.0_f64;
+            let mut d_shift = 0.0_f64;
+            for i in 0..m {
+                let ci = coeffs[i];
+                d_u += w_next[i] * ci;
+                d_shift += w_next[i + 1] * ci;
+            }
+            d_u += w_next[m] * coeffs[m];
+            st.phi[n.feature as usize] += (v_hot * (1.0 - z_hot) - v_cold * z_cold) * d_u;
+            let s_cold_fused = -(a * d_u + b * d_shift);
+            for k in 0..m {
+                st.phi[st.path_feat[k] as usize] += s_cold_fused;
+            }
+            return;
+        }
         let mut w_eff = [0.0_f64; CAP];
         let (d_u, d_shift) =
             pd_fused_leaf_weights(w_next, coeffs, m, a, b, has_cold, &mut w_eff, st.backend);
@@ -762,12 +778,6 @@ fn walk_pd_hot<const CAP: usize, const HAS_REP: bool, R: RowHandle>(
         } else {
             0.0
         };
-        if hot_mask == 0 {
-            for k in 0..m {
-                st.phi[st.path_feat[k] as usize] += s_cold_fused;
-            }
-            return;
-        }
         accumulate_unwound_hot(st, m, hot_mask, s_cold_fused, 1.0, &w_eff[..m], coeffs);
         return;
     }
@@ -781,25 +791,35 @@ fn walk_pd_hot<const CAP: usize, const HAS_REP: bool, R: RowHandle>(
             } else {
                 let m_next = m + 1;
                 let w_next = st.beta_weights.row(m_next);
-                let all_hot_mask = (1u64 << m) - 1;
-                let has_cold = hot_mask != all_hot_mask;
                 let a = v_hot * z_hot;
                 let b = v_hot;
-                let mut w_eff = [0.0_f64; CAP];
-                let (d_u, d_shift) = pd_fused_leaf_weights(
-                    w_next, coeffs, m, a, b, has_cold, &mut w_eff, st.backend,
-                );
-                st.phi[n.feature as usize] += v_hot * (1.0 - z_hot) * d_u;
-                let s_cold_hot = if has_cold {
-                    -(a * d_u + b * d_shift)
-                } else {
-                    0.0
-                };
                 if hot_mask == 0 {
+                    let mut d_u = 0.0_f64;
+                    let mut d_shift = 0.0_f64;
+                    for i in 0..m {
+                        let ci = coeffs[i];
+                        d_u += w_next[i] * ci;
+                        d_shift += w_next[i + 1] * ci;
+                    }
+                    d_u += w_next[m] * coeffs[m];
+                    st.phi[n.feature as usize] += v_hot * (1.0 - z_hot) * d_u;
+                    let s_cold_hot = -(a * d_u + b * d_shift);
                     for k in 0..m {
                         st.phi[st.path_feat[k] as usize] += s_cold_hot;
                     }
                 } else {
+                    let all_hot_mask = (1u64 << m) - 1;
+                    let has_cold = hot_mask != all_hot_mask;
+                    let mut w_eff = [0.0_f64; CAP];
+                    let (d_u, d_shift) = pd_fused_leaf_weights(
+                        w_next, coeffs, m, a, b, has_cold, &mut w_eff, st.backend,
+                    );
+                    st.phi[n.feature as usize] += v_hot * (1.0 - z_hot) * d_u;
+                    let s_cold_hot = if has_cold {
+                        -(a * d_u + b * d_shift)
+                    } else {
+                        0.0
+                    };
                     accumulate_unwound_hot(st, m, hot_mask, s_cold_hot, 1.0, &w_eff[..m], coeffs);
                 }
             }
@@ -879,7 +899,11 @@ fn eval_tree_pd_hot_cap<const CAP: usize, R: RowHandle>(
         phi,
         path_feat: [0u32; CAP],
         path_z: [0.0_f64; CAP],
-        backend: resolve_shap_backend(KernelBackend::Auto),
+        backend: if CAP <= 9 {
+            KernelBackend::Scalar
+        } else {
+            resolve_shap_backend(KernelBackend::Auto)
+        },
     };
     let mut root_coeffs = [0.0_f64; CAP];
     root_coeffs[0] = 1.0;
@@ -1013,6 +1037,22 @@ fn walk_oblivious_pd_fast<const CAP: usize>(
             let has_cold = hot_mask != all_hot_mask;
             let a = v_hot * z_hot + v_cold * z_cold;
             let b = v_hot;
+            if hot_mask == 0 {
+                let mut d_u = 0.0_f64;
+                let mut d_shift = 0.0_f64;
+                for i in 0..m {
+                    let ci = coeffs[i];
+                    d_u += w_next[i] * ci;
+                    d_shift += w_next[i + 1] * ci;
+                }
+                d_u += w_next[m] * coeffs[m];
+                st.phi[feat as usize] += (v_hot * (1.0 - z_hot) - v_cold * z_cold) * d_u;
+                let s_cold_fused = -(a * d_u + b * d_shift);
+                for k in 0..m {
+                    st.phi[st.path_feat[k] as usize] += s_cold_fused;
+                }
+                return;
+            }
             let mut w_eff = [0.0_f64; CAP];
             let (d_u, d_shift) =
                 pd_fused_leaf_weights(w_next, coeffs, m, a, b, has_cold, &mut w_eff, st.backend);
@@ -1582,7 +1622,11 @@ fn eval_oblivious_pd_fast_cap<const CAP: usize, R: RowHandle>(
         phi,
         path_feat: [0u32; CAP],
         path_z: [0.0_f64; CAP],
-        backend: resolve_shap_backend(KernelBackend::Auto),
+        backend: if CAP <= 9 {
+            KernelBackend::Scalar
+        } else {
+            resolve_shap_backend(KernelBackend::Auto)
+        },
     };
     let mut root_coeffs = [0.0_f64; CAP];
     root_coeffs[0] = 1.0;
