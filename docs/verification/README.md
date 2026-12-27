@@ -2,26 +2,25 @@
 
 ArborSum treats numerical correctness, bit-exact determinism, memory safety, and verifiable CPU performance as release-gating engineering artifacts rather than informal aspirations.
 
-This pillar collects the empirical evidence, cross-ecosystem differential parity matrices, adversarial numerical boundary proofs, and reproducible `--release` benchmark protocols backing the upcoming **`v0.3.0`** / **`#24`** (`v0.3.1`) release (`master` `34618f2`).
+This pillar collects the empirical evidence, cross-ecosystem differential parity matrices, adversarial numerical boundary proofs, and reproducible `--release` benchmark protocols backing the upcoming **`v0.3.0`** release (`master` `a63b2e6`).
 
 ---
 
-## Verified Release-Gate Snapshot (`master` `34618f2`)
+## Verified Release-Gate Snapshot (`master` `a63b2e6`)
 
-- **Build & Runtime:** `git 34618f2` (clean, `master`) · `--release` (`x86_64-linux`) · `rustc 1.100.0 (0ef1bc386 2026-11-09)` · SIMD runtime=`[sse4.2, avx2, fma]`
-- **Hardware:** `Intel(R) Core(TM) Ultra 9 285H` · `16` online / `14` L3-coherent CPUs (allowed `0-15`) · `30.3 GiB` RAM · `Linux 7.0.0-56-generic` · `governor=powersave` · `smt=off`
+- **Build & Runtime:** `git a63b2e6` (clean, `master`) · `--release` (`x86_64-linux`) · `rustc 1.100.0 (0ef1bc386 2026-11-09)` / `LLVM 23.1.5` · `Ubuntu 26.04.1 LTS` / `Linux 7.0.0-56-generic` / `glibc 2.43` · SIMD runtime=`[sse4.2, avx2, fma]`
+- **Hardware:** `Intel(R) Core(TM) Ultra 9 285H` (`16C/16T`, `smt=off`: `6 P-cores @ 5.4 GHz` [48 KiB L1d / 3 MiB L2] + `8 E-cores @ 4.5 GHz` [32 KiB L1d / 2×4 MiB shared L2] + `2 LP-E cores @ 2.5 GHz` [2 MiB shared L2, outside L3]; `24 MiB` shared L3 across CPUs `0-13` = `14` L3-coherent CPUs; `30.3 GiB` RAM; `governor=powersave`, `EPP=performance`)
 - **Workspace Gates:**
   - `cargo fmt --all -- --check`: **PASS**
   - `cargo clippy --workspace --all-targets -- -D warnings`: **PASS (`0` warnings)**
-  - `cargo test --workspace`: **PASS (`646/646` passed, `0` failed, `0` ignored across all workspace suites)**
-  - `MIRIFLAGS="-Zmiri-strict-provenance" RUSTFLAGS="-C target-feature=+avx2"` on `arborsum-core --lib -- partition:: kernels:: tree::predict::`: **PASS (`67/67` passed, `0` failed)**
+  - `cargo test --workspace`: **PASS (`648/648` passed, `0` failed, `0` ignored across all workspace suites)**
+  - `MIRIFLAGS="-Zmiri-strict-provenance" RUSTFLAGS="-C target-feature=+avx2"` on `arborsum-core` (`partition:: kernels:: tree::predict::` + `compact_deep_tree_and_level6_permute_zero_ulp_oracle`): **PASS (`68/68` passed, `0` failed)**
   - `cargo package --workspace --list --offline`: **PASS**
-- **Key `#24` Measured Highlights (`34618f2`, `1T` / `14T`):**
-  - `predict_leaf_matrix_into`: `0.336 ms` `14T` (`5.04×` speedup, `119.2 Mrows/s`) · `push_pass1` `ColMajor` packed/strided `1.31 / 1.33 ms` (`6.94×–7.24×`, `RowMajor` `1.22 ms` `8.26×`)
-  - Micro-batch `B=64`: `21.63 µs` (beating `lleaves` `27.43 µs`) · `100k` offline: `2.78 ms` (`35.9 Mrows/s`, `12.4×` LightGBM)
-  - Large-scale & Covertype: `1M×32` `l2` `690.5 ms`, `binary` `nondet` `867.3 ms < det` (`901.8 ms`), `250k×64` `1T` RSS `134.2 MiB` (`-26%`); Covertype LeafWise `1,470.8 ms` (beating LightGBM `1,824.1 ms`), Oblivious Vector-Leaf `590.1 ms` (`1.72×` vs CatBoost) & `98.8–104.2 Mrows/s`
-  - Multiclass & `normal-nll`: `multiclass-softmax`/`ova` `48.5 / 47.7 ms` (beating CatBoost `53.6 / 49.7 ms`), `normal-nll` `1T` `231.0 ms` (beating CatBoost `264.0 ms`)
-  - TreeSHAP: `interventional` `10.11 / 1.23 ms` (`10.0×` `1T` / `12.9×` `14T`, `167.6×` vs `shap-cpp`), `linear-treeshap` `-27%`, `from_background_cover` `3.05×`
+- **Key Measured Highlights (`a63b2e6`, `1T` / `14T`, `repeats=3`):**
+  - **Core Predict & Binning:** `predict_leaf_matrix_into` `0.348 ms` `14T` (`115.0 Mrows/s`) · `push_pass1` `RowMajor` `1.36 ms` (`3,070 Mcells/s`), `ColMajor` packed `1.44 ms` (`2,885 Mcells/s`), `CSR` `1.20 ms` (`3,469 Mcells/s`) · `B=1` `Oblivious d=6` `0.410 µs` (`236×` vs CB) & `FlatTree` `1.456 µs` · `B=64` `21.35 µs` (beats `lleaves` `27.69 µs`) · `100k` `25.17 ms` `1T` / `3.24 ms` `14T` (`30.9 Mrows/s`) · `cal-l2`/`huber`/`quantile90` Pred `0.285–0.302 ms` (`#1`) · `cal-rf` (`d=12, 100t`) Pred `1.176–1.184 ms` (`19.9×` vs `sklearn`)
+  - **GBDT & Covertype:** `1M×32` `l2` `699.3 ms`, `binary` `804.1 ms`, `250k×64` `312.4–313.6 ms` (`1T` RSS `134.1 MiB`, `~2×–2.5×` lower than rivals); Covertype `Oblivious VL` `699.3 ms` (`1.48×` vs CB `1,038 ms`) & `66.7–79.9 Mrows/s`; Covertype `LeafWise` `1,834.8 ms` (beats LGB `1,858 ms` & XGB `2,280 ms`); `gbdt-multiclass-ova-k4` `61.19 ms` (`6.17×`); `normal-nll` `1T` `230.4 ms` (beats CB `282.2 ms`)
+  - **Forest & R Rivals (`ranger 0.18.0` / `grf 2.6.1`):** `Exact ExtraTrees` beats R `ranger` RMSE on both `8k` (`-0.83%`, `17.3×` train) and `50k` (`-1.54%`, `21.5×` train); `SparseKernelWeights` (`1k×8k, 200t`) `15.48 ms` `1T` / `3.23 ms` `14T` (`309.7 kQ/s`, **`20.21×` vs R `grf`**); Honest RF `33.9 ms` (`5.53×` train / `34.6×` pred vs `grf`); `cart-reg-hist-f64` positive `1.23×` scaling
+  - **TreeSHAP:** `linear-treeshap` `3.77 / 0.44 ms` (`1.80×` vs `shap-cpp`); `path-dependent` `4.73 / 0.54 ms` (`1.43×` vs `shap-cpp` even in $O(TLD^2)$ mode!); `interventional` (`bg=64`) `10.09 / 1.22 ms` (**`20.4×` 1T / `168.8×` 14T vs `shap-cpp`**); `interactions` `13.84 / 2.18 ms` (**`18.4×` 1T vs `shap-cpp`**); `oblivious-vl-mc4` `12.03 / 1.97 ms` (`12.7×` / `17.2×` vs CB)
 
 ---
 
@@ -42,9 +41,9 @@ Every change in ArborSum must pass the following verification layers sequentiall
 | Gate | Command | Scope & Pass Criteria |
 | --- | --- | --- |
 | **Formatting & Lint** | `just fmt-check` & `just clippy` | Rust 2024 formatting; zero compiler or Clippy warnings (`-D warnings`), including workspace `deny` lints on `unsafe_op_in_unsafe_fn`, `undocumented_unsafe_blocks`, `multiple_unsafe_ops_per_block`, `todo`, `unimplemented`, and `dbg_macro`. |
-| **Full Unit & Integration Suite** | `just test` | `646/646` tests covering unit tests, independent brute-force & adversarial numerical oracles, `Scalar == Avx2` differential tests, `1T == NT` determinism, $2^p$ Shapley coalition oracles (greedy & oblivious/vector-leaf), v1/v2/v3 codec fuzz/anti-OOM tests, and CLI harness tests across all 6 workspace crates. |
+| **Full Unit & Integration Suite** | `just test` | `648/648` tests covering unit tests, independent brute-force & adversarial numerical oracles, `Scalar == Avx2` differential tests, `1T == NT` determinism, $2^p$ Shapley coalition oracles (greedy & oblivious/vector-leaf), v1/v2/v3 codec fuzz/anti-OOM tests, and CLI harness tests across all 6 workspace crates. |
 | **Zero-Allocation Hot-Loop Audits** | `cargo test --test zero_alloc* --test shap_axioms_and_zero_alloc` | Custom `CountingAllocator` (`GlobalAlloc`) integration tests proving strictly **0 heap allocations** inside `DataPartition::split`, `TrainingScratchArena`, `GbdtWorkspace::build_next_tree_into_buffer` (including `Oblivious` and `VectorLeaf`), `ForestBuilderWorkspace`, `ExactCustomForestBuilder`, `HistogramCustomForestBuilder`, `IsolationBuilderWorkspace`, and `ShapWorkspace` batch evaluation. |
-| **Miri Strict-Provenance & AVX2 Audits** | `just miri` & `just miri-avx2` | `MIRIFLAGS="-Zmiri-strict-provenance"` across `arborsum-core` unsafe primitives (`AlignedVec`, `HistogramPool`, `PerThreadScratch`, `ThreadPool`) plus `RUSTFLAGS="-C target-feature=+avx2"` across `partition::`, `kernels::`, and `tree::predict::` (`67/67` PASS). |
+| **Miri Strict-Provenance & AVX2 Audits** | `just miri` & `just miri-avx2` | `MIRIFLAGS="-Zmiri-strict-provenance"` across `arborsum-core` unsafe primitives (`AlignedVec`, `HistogramPool`, `PerThreadScratch`, `ThreadPool`) plus `RUSTFLAGS="-C target-feature=+avx2"` across `partition::`, `kernels::`, and `tree::predict::` (`68/68` PASS). |
 | **MSRV, Docs, & Supply-Chain Audit** | `just msrv`, `just doc`, `just deny` | Clean compilation on Rust `1.88`, `RUSTDOCFLAGS="-D warnings"` zero-warning rustdoc, and `cargo-deny` license/advisory/source verification. |
 | **Topological Release Packaging** | `just publish-check` | Offline topological dry-run packaging across `arborsum-core` → `arborsum-gbdt` / `arborsum-forest` / `arborsum-shap` → `arborsum` (`publish = false` on `arborsum-bench`). |
 | **Tier-A & Cross-Ecosystem Rival Benchmarks** | `bench-v02`, `bench-rivals`, `bench-rivals-ext`, `bench-r-rivals`, `bench-m5`–`m7` | Quiet serialized `--release` `1T`/`NT` runs embedding full `RunEnvironment` provenance against LightGBM, XGBoost, CatBoost, scikit-learn, `shap`, ONNX Runtime, `lleaves`, Treelite, YDF, and optional R `ranger`/`grf`. |

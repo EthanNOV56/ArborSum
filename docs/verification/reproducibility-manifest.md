@@ -4,33 +4,39 @@ This manifest records the measured `--release` benchmark results for ArborSum's 
 
 ---
 
-## 1. Reference Environment, Provenance & Workspace Gates
+## 1. Reference Environment, Hardware Architecture & Workspace Gates
 
 - **Build & Codebase:**
-  - `git 34618f2` (clean, `master`) across all suites (`bench-v02`, `bench-rivals`, and `bench-rivals-ext` `inference`, `real`, and `scale`); `gbdt-multiclass-ova-k4` reflects the post-Pareto `ParallelClassBatcher` cost-model polish on top of `34618f2`
-  - Compiler & Profile: `rustc 1.100.0 (0ef1bc386 2026-11-09)` · `--release` (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `x86_64-linux`) · SIMD runtime=`[sse4.2, avx2, fma]`
-- **Hardware & OS:** `Intel(R) Core(TM) Ultra 9 285H` · `16` online / `14` L3-coherent CPUs (allowed `0-15`) · `30.3 GiB` RAM · `Linux 7.0.0-56-generic` · `governor=powersave` · `smt=off`
+  - `git a63b2e6` (clean, `master`) across all 6 quiet serialized `--release` benchmark suites (`bench-v02`, `bench-rivals`, `bench-r-rivals`, and `bench-rivals-ext` `inference`, `real`, `scale`; `predict-leaf-matrix-into` & `gbdt-multiclass-ova-k4` confirmed on follow-up cool spot check)
+  - Compiler & Profile: `rustc 1.100.0 (0ef1bc386 2026-11-09)` / `LLVM 23.1.5` · `--release` (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `x86_64-linux`) · SIMD runtime=`[sse4.2, avx2, fma]`
+- **Hardware & OS (Arrow Lake-H Hybrid Topology):**
+  - **CPU:** `Intel(R) Core(TM) Ultra 9 285H` (Family `6`, Model `197`, Stepping `2`, `16C/16T`, `smt=off`, `1` socket / `1` NUMA node)
+    - `6 P-cores` (CPUs `0–5`): max `5.40 GHz`, private `48 KiB` L1d / `64 KiB` L1i / `3 MiB` L2, connected to shared `24 MiB` L3
+    - `8 E-cores` (CPUs `6–13`): max `4.50 GHz`, private `32 KiB` L1d / `64 KiB` L1i, `2 × 4 MiB` shared L2 (`6–9`, `10–13`), connected to shared `24 MiB` L3 (`14` L3-coherent CPUs total)
+    - `2 LP-E cores` (CPUs `14–15`): max `2.50 GHz`, private `32 KiB` L1d / `64 KiB` L1i, `2 MiB` shared L2 (`14–15`, outside L3)
+  - **ISA Extensions:** `SSE4.1/4.2`, `AVX`, `AVX2`, `FMA`, `AVX-VNNI`, `BMI1/2`, `POPCNT`, `AES-NI`, `VAES`, `SHA-NI`, `GFNI` (no `AVX-512`)
+  - **Memory & OS:** `30.3 GiB` RAM · `Ubuntu 26.04.1 LTS` · `Linux 7.0.0-56-generic` (`PREEMPT_DYNAMIC`) · `glibc 2.43` · `scaling_governor = powersave`, `energy_performance_preference = performance`
 - **Benchmark Config:** `scale=standard`, `threads=1T / 14T`, `repeats=3` (median reported), `spin_iters=32768`, `seed=42`
-- **Rival Versions (`uv` lockfile + R):** `catboost==1.2.10`, `lightgbm==4.7.0`, `xgboost==3.4.1`, `sklearn==1.10.0`, `shap==0.54.1`, `onnxruntime==1.32.0`, `onnxmltools==1.17.0`, `skl2onnx==1.21.0`, `lleaves==1.3.0`, `llvmlite==0.44.0`, `treelite==4.8.1`, `tl2cgen==1.0.0`, `ydf==0.17.0`, `python==3.12.12`, `numpy==2.5.5`, `scipy==1.18.1`; R (`d1d51f1`): `R==4.5.2`, `ranger==0.18.0`, `grf==2.6.1`, `jsonlite==2.0.0`, `Matrix==1.7.4`
-- **Workspace Verification Gates (`34618f2`):**
+- **Rival Versions (`uv` lockfile + R):** `catboost==1.2.10`, `lightgbm==4.7.0`, `xgboost==3.4.1`, `sklearn==1.10.0`, `shap==0.54.1`, `onnxruntime==1.32.0`, `onnxmltools==1.17.0`, `skl2onnx==1.21.0`, `lleaves==1.3.0`, `llvmlite==0.44.0`, `treelite==4.8.1`, `tl2cgen==1.0.0`, `ydf==0.17.0`, `python==3.12.12`, `numpy==2.5.5`, `scipy==1.18.1`; R: `R==4.5.2`, `ranger==0.18.0`, `grf==2.6.1`, `jsonlite==2.0.0`, `Matrix==1.7.4`
+- **Workspace Verification Gates (`a63b2e6`):**
   - `cargo fmt --all -- --check`: **PASS**
   - `cargo clippy --workspace --all-targets -- -D warnings`: **PASS (`0` warnings)**
-  - `cargo test --workspace`: **PASS (`646/646` passed, `0` failed, `0` ignored across all workspace suites)**
-  - Miri (`MIRIFLAGS="-Zmiri-strict-provenance" RUSTFLAGS="-C target-feature=+avx2"` on `arborsum-core --lib -- partition:: kernels:: tree::predict::`): **PASS (`67/67` passed, `0` failed)**
+  - `cargo test --workspace`: **PASS (`648/648` passed, `0` failed, `0` ignored across all workspace suites)**
+  - Miri (`MIRIFLAGS="-Zmiri-strict-provenance" RUSTFLAGS="-C target-feature=+avx2"` on `arborsum-core` `partition:: kernels:: tree::predict::` + `compact_deep_tree_and_level6_permute_zero_ulp_oracle`): **PASS (`68/68` passed, `0` failed)**
   - `cargo package --workspace --list --offline`: **PASS**
 
-### Flagship `v0.3` / `#24` Headline Results
+### Flagship `v0.3` Headline Results (`a63b2e6`)
 
-| Highlight | Measured Result (`34618f2`) | Rival Comparison / `#24` Gain |
+| Highlight | Measured Result (`a63b2e6`) | Rival Comparison |
 | :--- | :--- | :--- |
-| **Covertype `mc-7` Oblivious Vector-Leaf (`465k×54, K=7, 25r`)** | **`590.1 ms`** (`det`, `0`-ULP) / **`702.9 ms`** (`nondet`) train `14T`; **`98.76–104.15 Mrows/s`** (`1.177 / 1.116 ms`) pred `14T` | **`1.72×`** vs CatBoost `1,013.4 ms` & **`11.9×–12.5×`** pred (`8.32 Mrows/s`) |
-| **Covertype `mc-7` LeafWise (`465k×54, K=7, 25r`)** | **`1,470.8 ms`** (`nondet`) / **`1,554.7 ms`** (`det`, `0`-ULP) train `14T`; `16.7 Mrows/s` pred | Beats LightGBM `1,824.1 ms` (`1.24×`) & XGBoost `3,731.2 ms` (`2.54×`); `-45%` vs `a5b4c10` |
-| **Micro-Batch `B = 64` & `100k` Offline Inference (`FlatTree`)** | `B = 64`: **`21.63 µs`** (`lgb`) / **`21.88 µs`** (`xgb`); `100k`: **`2.78 ms`** (`35.94 Mrows/s`) `14T` | `B = 64` beats `lleaves` (`27.43 µs`) & YDF (`42.13 µs`); `100k` is **`12.4×`** LGB & **`6.1×`** `lleaves` |
-| **Online Single-Row (`B = 1`) & `100k` (`Oblivious d=6`)** | `B = 1`: **`0.407 µs`** p50 / **`0.442 µs`** p99; `100k`: **`9.29 ms`** `1T` · **`2.14 ms`** (`46.83 Mrows/s`) `14T` | `B = 1` **`236×`** vs CatBoost (`95.85 µs`); `100k` **`2.09×`** vs CatBoost (`4.46 ms`) |
-| **`predict_leaf_matrix_into` & `push_pass1` (`bench-v02`)** | `predict_leaf_matrix_into`: **`0.336 ms`** `14T` (`119.2 Mrows/s`); `push_pass1` `cm-f32`: **`1.31 / 1.33 ms`** `14T` | **`5.04×`** NT leaf-matrix; **`6.94×–8.26×`** NT `push_pass1` (`0.992×` packed/strided) |
-| **Multiclass & `normal-nll` (`bench-rivals`)** | `multiclass-softmax`/`ova`: **`48.5 / 47.7 ms`** `14T`; `normal-nll`: **`231.0 ms`** `1T` / **`65.4 ms`** `14T` | Beats CatBoost on both `multiclass` (`53.6 / 49.7 ms`) and `normal-nll` (`264.0 / 83.9 ms`) |
-| **TreeSHAP (`interventional`, `linear`, `from_background_cover`)** | `interventional`: **`10.11 / 1.23 ms`**; `linear`: **`3.93 / 0.44 ms`**; `xgb` calib: **`1.68 / 0.24 ms`** | **`10.0×–12.9×`** (`167.6×` vs `shap-cpp`), **`-27%`** linear, **`3.05×`** calib |
-| **Large-Scale GBDT (`250k×64` & `1M×32`, `l2` & `binary`)** | **`#1` on all 4:** `1m_l2` **`690.5 ms`**, `1m_binary` **`867.3 ms`** (`nondet < det`), `250k` `1T` RSS **`134.2 MiB`** | `2.07×–2.55×` faster than CB / LGB, **`-26%`** `1T` RSS (`134–318 MiB`), `0.00e0` det delta |
+| **Covertype `mc-7` Oblivious Vector-Leaf (`465k×54, K=7, 25r`)** | **`699.3 ms`** (`det`, `0`-ULP) / **`902.4 ms`** (`nondet`) train `14T`; **`66.7–79.9 Mrows/s`** (`1.454–1.743 ms`) pred `14T` | **`1.48×`** vs CatBoost `1,038.3 ms` & **`8.4×–10.1×`** pred (`7.90 Mrows/s`) |
+| **Covertype `mc-7` LeafWise (`465k×54, K=7, 25r`)** | **`1,834.8 ms`** (`nondet`) / **`1,845.1 ms`** (`det`, `0`-ULP) train `14T`; `16.2 Mrows/s` pred | Beats LightGBM `1,858.1 ms` & XGBoost `2,280.2 ms`; `6.4×` faster pred than LGB |
+| **Micro-Batch `B = 64` & `100k` Offline Inference (`FlatTree`)** | `B = 64`: **`21.35 µs`** (`lgb`) / **`21.53 µs`** (`xgb`); `100k`: **`25.17 ms`** `1T` / **`3.24 ms`** (`30.90 Mrows/s`) `14T` | `B = 64` beats `lleaves` (`27.69 µs`) & YDF (`39.58 µs`); `100k` is **`10.7×`** LGB & **`5.1×`** `lleaves` |
+| **Online Single-Row (`B = 1`) & `100k` (`Oblivious d=6`)** | `B = 1`: **`0.410 µs`** p50 / **`0.453 µs`** p99; `100k`: **`9.59 ms`** `1T` · **`2.51 ms`** (`39.77 Mrows/s`) `14T` | `B = 1` **`236×`** vs CatBoost (`96.60 µs`); `100k` **`1.58×`** vs CatBoost (`3.96 ms`) |
+| **`SparseKernelWeights` (`1k×8k, 200t`) & `Exact ExtraTrees`** | `SparseKernelWeights`: **`15.48 ms`** `1T` / **`3.23 ms`** `14T` (**`309.7 kQ/s`**); `et-reg` `50k` RMSE **`1.22574`** | **`20.21×` vs R `grf`** (`65.26 ms`); `Exact ET` beats R `ranger` RMSE (`-1.54%`) & **`21.5×`** train |
+| **California Housing `4/4` (`cal-l2/huber/q90/rf`)** | GBDT Pred `14T`: **`0.285–0.302 ms`**; `cal-rf` (`d=12, 100t`) Train **`26.8 ms`**, Pred **`1.176 ms`** | **`#1` on BOTH train & pred across all 4 tasks** (`cal-rf` `19.9×` pred vs `sklearn`) |
+| **TreeSHAP (`linear`, `path-dep`, `interventional`, `interactions`)** | `linear` **`3.77/0.44`**, `path-dep` **`4.73/0.54`**, `interventional` **`10.09/1.22`**, `interactions` **`13.84/2.18 ms`** | Beats `shap-cpp` in ALL 4 modes (**`1.80×` / `1.43×` / `20.4×–168.8×` / `18.4×–116.5×`**) |
+| **Large-Scale GBDT (`250k×64` & `1M×32`, `l2` & `binary`)** | **`#1` on all 4:** `1m_l2` **`699.3 ms`**, `1m_binary` **`804.1 ms`**, `250k` **`312.4–313.6 ms`** (`1T` RSS **`134.1 MiB`**) | `1.8×–4.7×` faster than CB / LGB / XGB, `~2×` lower RSS (`134–319 MiB`), `0.00e0` det delta |
 
 ---
 
@@ -70,7 +76,7 @@ Packed vs. strided `ColMajorView` `1T` ratio: `f32 = 0.992x`, `f64 = 0.968x` (bo
 | `gbdt-l2-f32` / `gbdt-l2-f64` | 16384 × 32 | 24 | 231.80 / 235.88 | 42.64 / 59.39 | 5.44x / 3.97x | PASS | `GradHessPrecision::F32` / `F64` |
 | `gbdt-rf-l2` / `gbdt-dart-l2` | 16384 × 32 | 24 | 218.09 / 290.60 | 48.29 / 50.08 | 4.52x / 5.80x | PASS | `BoostingType::Rf` / `Dart` |
 | `gbdt-mape` / `gbdt-xendcg` | 16384 × 32 | 24 | 188.54 / 234.24 | 42.48 / 45.14 | 4.44x / 5.19x | PASS | `Mape` / `XeNdcg(@10)` |
-| `gbdt-multiclass-ova-k4` | 16384 × 32 | 48 | 386.87 | 86.67 | 4.46x | PASS | `MulticlassOva(K=4)` (post-Pareto `ParallelClassBatcher` cost model) |
+| `gbdt-multiclass-ova-k4` | 16384 × 32 | 48 | 377.27 | 61.19 | 6.17x | PASS | `MulticlassOva(K=4)` (post-Pareto `ParallelClassBatcher` cost model) |
 | `oblivious-d6-l2` / `oblivious-d8-l2` | 12000 × 20 | 30 | 214.69 / 642.76 | 54.50 / 118.12 | 3.94x / 5.44x | PASS | `Oblivious(6)` / `Oblivious(8)`, L2 |
 | `oblivious-d6-vl-mc7` | 12000 × 20 | 16 | 531.47 | 105.74 | 5.03x | PASS | `Oblivious(6)`, `VectorLeaf`, `K=7` |
 | `flattree-vl-mc7` | 12000 × 20 | 16 | 330.58 | 72.93 | 4.53x | PASS | `LeafWise(31, d=6)`, `VectorLeaf`, `K=7` |
@@ -100,14 +106,14 @@ Packed vs. strided `ColMajorView` `1T` ratio: `f32 = 0.992x`, `f64 = 0.968x` (bo
 | `et-reg-exact` / `et-clf-exact` (`v0.3`) | `4096 × 16`, `32t` / `128t` | 18.25 / 21.05 | 3.21 / 3.32 | 5.68x / 6.34x | `SplitStrategy::Exact`, `O(m)` min/max, `0`-ULP PASS |
 | `histogram-custom-mse` (`v0.3`) | `4096 × 16`, `32t` | 28.12 | 4.48 | 6.28x | `HistogramCustomForestBuilder` + `IdentityRelabeler` |
 | `rf-clustered-honest-paired` (`v0.3`) | `4096 × 16`, `32t` | 19.52 | 3.87 | 5.04x | `SamplingStrategy::Clustered`, `paired_group_size=2` |
-| `SparseKernelWeights` extraction | `4096 × 512`, `253,302` NNZ | 4.08 (`seq`) | 0.74 | 5.49x | `689.7 kq/s`, max RowSum err `0.00e0`, `0`-ULP PASS |
-| `weighted_quantiles_into` (`v0.3`) | `512` queries, `3` alphas, `253,302` NNZ | 3.693 (`seq`) | 0.680 | 5.43x | **`753.1 kq/s`**, `0`-ULP PASS |
-| `d12` Deep Forest Predict (`E1` guard) | `5000 × 32`, `100t`, `d=12`, `rm`/`cm` | 5.614 / 6.243 | 2.312 / 1.906 | 2.43x / 3.28x | `2.16 / 2.62 Mrows/s`, `0`-ULP PASS |
-| `explain_interactions_block_into` | `P=8/16/32`, `24t`, `d=6`, `64r` | 2.52 / 2.66 / 2.55 | 0.32 / 0.33 / 0.31 | 7.90x–8.22x | Sym `0.00e0`, Eff `2.66e-15`, `0`-ULP PASS |
-| Deep `d=72` / `d=96` Dynamic LinearSHAP | `P=32`, `8t`, `64r` | 1.98 / 2.68 | 0.30 / 0.45 | 5.99x / 6.64x | Eff `1.39e-16` / `2.22e-16`, `0`-ULP PASS |
-| `oblivious-d6-scalar` SHAP (`v0.3`) | `P=16, 32t, d=6, K=1, 256r` | 4.07 (`15.9 µs/r`) | 0.43 (`1.7 µs/r`) | 9.54x | Eff `3.55e-15`, Lin vs PD `1.15e-14`, `0`-ULP PASS |
-| `oblivious-d6-vl-mc7` SHAP (`v0.3`) | `P=16, 32t, d=6, K=7, 256r` | 10.14 (`39.6 µs/r`) | 1.56 (`6.1 µs/r`) | 6.49x | Eff `1.78e-15`, Lin vs PD `4.88e-15`, `0`-ULP PASS |
-| `flattree-vl-mc7` SHAP (`v0.3`) | `P=16, 32t, d=6, K=7, 256r` | 7.35 (`28.7 µs/r`) | 0.89 (`3.5 µs/r`) | 8.30x | Eff `2.66e-15`, Lin vs PD `4.22e-15`, `0`-ULP PASS |
+| `SparseKernelWeights` extraction | `4096 × 512`, `253,302` NNZ | **1.87** (`seq`) | **0.37** | **6.59x** | **`1,386.7 kq/s`**, max RowSum err `0.00e0`, `0`-ULP PASS |
+| `weighted_quantiles_into` (`v0.3`) | `512` queries, `3` alphas, `253,302` NNZ | 3.708 (`seq`) | 0.644 | 5.76x | **`795.3 kq/s`**, `0`-ULP PASS |
+| `d12` Deep Forest Predict (`E1` guard) | `5000 × 32`, `100t`, `d=12`, `rm`/`cm` | **5.131 / 5.919** | **1.754 / 1.908** | 3.03x / 3.20x | `2.85 / 2.62 Mrows/s`, `0`-ULP PASS |
+| `explain_interactions_block_into` | `P=8/16/32`, `24t`, `d=6`, `64r` | **1.55 / 1.62 / 1.60** | **0.61 / 0.25 / 0.25** | 2.53x–6.62x | Sym `0.00e0`, Eff `<= 4.44e-15`, `0`-ULP PASS |
+| Deep `d=72` / `d=96` Dynamic LinearSHAP | `P=32`, `8t`, `64r` | 2.05 / 2.80 | **0.26 / 0.42** | 7.85x / 6.63x | Eff `1.39e-16` / `2.22e-16`, `0`-ULP PASS |
+| `oblivious-d6-scalar` SHAP (`v0.3`) | `P=16, 32t, d=6, K=1, 256r` | 4.08 (`15.9 µs/r`) | 0.43 (`1.7 µs/r`) | 9.39x | Eff `3.55e-15`, Lin vs PD `1.20e-14`, `0`-ULP PASS |
+| `oblivious-d6-vl-mc7` SHAP (`v0.3`) | `P=16, 32t, d=6, K=7, 256r` | 10.24 (`40.0 µs/r`) | **1.26** (`4.9 µs/r`) | **8.15x** | Eff `1.78e-15`, Lin vs PD `4.88e-15`, `0`-ULP PASS |
+| `flattree-vl-mc7` SHAP (`v0.3`) | `P=16, 32t, d=6, K=7, 256r` | 7.43 (`29.0 µs/r`) | 1.16 (`4.5 µs/r`) | 6.40x | Eff `2.66e-15`, Lin vs PD `4.22e-15`, `0`-ULP PASS |
 
 ---
 
@@ -173,19 +179,19 @@ In addition to the imported LightGBM/XGBoost parity table in [Cross-Ecosystem Pa
 
 ---
 
-## 5. R Forest Rivals (`bench-r-rivals`, `d1d51f1`, `R 4.5.2`, `ranger 0.18.0`, `grf 2.6.1`)
+## 5. R Forest Rivals (`bench-r-rivals`, `a63b2e6`, `R 4.5.2`, `ranger 0.18.0`, `grf 2.6.1`)
 
 Quiet serialized `--release` run (`scale=standard`, `threads=1T / 14T`, `repeats=3`, `seed=42`):
 
 | Suite / Workload | Engine | Accuracy / Metric | Train 1T (ms) | Train 14T (ms) | 1T / 14T vs Rival | Pred / Extract 14T (ms) |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: |
-| `standard-8k` `et-reg` (`64t`) | **`arborsum-exact`** / `ranger` | RMSE **`1.12772`** (`-0.83%`) vs `1.13713` | `91.98` / `379.34` | **`17.99`** / `187.64` | **`4.12× / 10.43×`** | **`0.788`** / `6.165` (`7.8×`) |
-| `large-50k` `et-reg` (`64t`) | **`arborsum-exact`** / `ranger` | RMSE **`1.22574`** (`-1.54%`) vs `1.24486` | `573.64` / `3001.39` | **`72.79`** / `1709.95` | **`5.23× / 23.49×`** | **`0.725`** / `17.171` (`23.7×`) |
-| `large-50k` `rf-reg` (`64t`) | `arborsum-hist` / **`exact`** / `ranger` | RMSE `0.8648` / **`0.8478`** (`-6.35%`) vs `0.9053` | `479.4` / `1123` / `4728` | **`56.89`** / `131.66` / `639.65` | **`9.86× / 11.24×`** (`hist`) | `1.257` / **`0.879`** / `17.438` |
-| `large-50k` `rf-clf` (`64t`) | **`arborsum-hist`** / `exact` / `ranger` | Acc **`0.7686`** / `0.7678` vs `0.7590` | `788.7` / `1894` / `5139` | **`114.01`** / `216.35` / `680.67` | **`6.52× / 5.97×`** (`hist`) | `1.150` / **`1.050`** / `26.418` |
-| `large-50k` `et-clf` (`64t`) | `arborsum-hist` / `exact` / `ranger` | Acc `0.6738` / `0.6692` vs `0.6750` | `459.9` / `697.1` / `2870` | **`74.25`** / `103.26` / `1862.06` | **`6.24× / 25.08×`** (`hist`) | **`1.018`** / `1.513` / `25.316` |
-| `honest-rf` (`8k×16, 200t`) | `arborsum-hist` / **`exact`** / `grf` | OOB $R^2$ **`0.91542`** / `0.91375` vs `0.91543` | `324.2` / **`311.2`** / `971.3` | `61.06` / **`36.63`** / `190.07` | **`3.12× / 5.19×`** (`exact`) | `3.368` / **`2.965`** / `47.223` (`15.9×`) |
-| `SparseKernelWeights` (`1k×8k`) | **`arborsum-exact`** / `hist` / `grf` | RowSum `0.00e0`, `W*y 7.99e-15` | **`38.71`** / `39.94` / `79.55` | **`15.21`** / `15.68` / `63.50` | **`2.06× / 4.17×`** (`exact`) | **`65.73 kQ/s`** vs `15.75 kQ/s` |
+| `standard-8k` `et-reg` (`64t`) | **`arborsum-exact`** / `ranger` | RMSE **`1.12772`** (`-0.83%`) vs `1.13713` | `83.81` / `380.68` | **`12.01`** / `207.38` | **`4.54× / 17.27×`** | **`0.364`** / `5.841` (`16.0×`) |
+| `large-50k` `et-reg` (`64t`) | **`arborsum-exact`** / `ranger` | RMSE **`1.22574`** (`-1.54%`) vs `1.24486` | `525.60` / `2885.79` | **`76.34`** / `1640.83` | **`5.49× / 21.49×`** | **`0.984`** / `18.706` (`19.0×`) |
+| `large-50k` `rf-reg` (`64t`) | `arborsum-hist` / **`exact`** / `ranger` | RMSE `0.8648` / **`0.8478`** (`-6.35%`) vs `0.9053` | `435.7` / `1066` / `4345` | **`53.81`** / `123.88` / `575.20` | **`9.97× / 10.69×`** (`hist`) | `0.937` / **`0.815`** / `18.707` |
+| `large-50k` `rf-clf` (`64t`) | **`arborsum-hist`** / `exact` / `ranger` | Acc **`0.7686`** / `0.7678` vs `0.7590` | `747.7` / `1214` / `4610` | **`86.64`** / `144.47` / `672.01` | **`6.17× / 7.76×`** (`hist`) | **`1.125`** / `1.367` / `25.764` |
+| `large-50k` `et-clf` (`64t`) | `arborsum-hist` / `exact` / `ranger` | Acc `0.6738` / `0.6692` vs `0.6750` | `423.4` / `488.3` / `2815` | **`58.17`** / `76.58` / `1821.08` | **`6.65× / 31.31×`** (`hist`) | `1.313` / **`1.024`** / `26.195` |
+| `honest-rf` (`8k×16, 200t`) | `arborsum-hist` / **`exact`** / `grf` | OOB $R^2$ **`0.91542`** / `0.91375` vs `0.91543` | `298.6` / **`287.3`** / `967.8` | `39.08` / **`33.90`** / `187.61` | **`3.37× / 5.53×`** (`exact`) | **`1.313`** / `1.341` / `46.434` (`35.4×`) |
+| `SparseKernelWeights` (`1k×8k`) | **`arborsum-exact`** / `hist` / `grf` | RowSum `0.00e0`, `W*y 7.99e-15` | **`15.48`** / `15.67` / `76.57` | **`3.23`** / `3.36` / `65.26` | **`4.95× / 20.21×`** (`exact`) | **`309.72 kQ/s`** vs `15.32 kQ/s` |
 
 ---
 
