@@ -2082,9 +2082,9 @@ fn wp6b_vector_leaf_k20_two_stripe_and_k_tile_independent_oracle_zero_ulp() {
     use arborsum_gbdt::TrainingTargets;
 
     // Exercises S2 (`k20-flattree-vl`):
-    // - N = 5_000 (>= VECTOR_TWO_STRIPE_MIN_ROWS = 4_096, num_blocks = 5 >= 2)
-    // - K = 20 outputs -> nb * K * 16 = 255 * 20 * 16 = 81_600 B > eff_l1d * 3 / 4
-    //   triggering safe K_tile = 4/8 L1d channel-tiled scatter AND 2-stripe LPT sub-striping!
+    // - N = 5_000, P = 20 (> VECTOR_TWO_STRIPE_MAX_FEATS = 16), K = 20 outputs -> exercises
+    //   single-pass L0 SIMD + `most_freq_bin`-skip `build_vector_exec_group` directly without
+    //   redundant 2-stripe slot doubling.
     // - Mixed DenseU4, DenseU8, DenseU16 (max_bins=300), SparseU8, and Categorical columns.
     let n_rows = 5_000usize;
     let n_cols = 20usize;
@@ -2135,8 +2135,8 @@ fn wp6b_vector_leaf_k20_two_stripe_and_k_tile_independent_oracle_zero_ulp() {
     let (qds, mappers) =
         QuantizedDataset::from_row_major_f32(view, &kinds, &bin_cfg, &det, &pool4).unwrap();
 
-    // 1. Independent scalar 2-stripe channel-by-channel oracle for 1-stump (2-leaf) MultiRMSE
-    //    tree: shares ZERO histogram, tiling, or split-scan code with `builder.rs`!
+    // 1. Independent scalar single-pass channel-by-channel oracle for 1-stump (2-leaf) MultiRMSE
+    //    tree: shares ZERO histogram, SIMD, or split-scan code with `builder.rs`!
     let mut cfg_stump = BoostingConfig::default()
         .with_objective(ObjectiveSpec::MultiRMSE { num_targets: k_out })
         .with_multi_output_strategy(MultiOutputStrategy::VectorLeaf)
@@ -2160,10 +2160,9 @@ fn wp6b_vector_leaf_k20_two_stripe_and_k_tile_independent_oracle_zero_ulp() {
         .unwrap();
 
     // Independent oracle: compute MultiRmse f32 gradients `g = init - y, h = 1.0`, build exact
-    // 2-stripe histograms for every numerical feature via naive nested loops, and find best split.
+    // single-pass histograms for every numerical feature via naive nested loops, and find best split.
     let b_row = det.deterministic_row_block_size;
     let num_blocks = n_rows.div_ceil(b_row);
-    let mid = (num_blocks / 2) * b_row;
     let mut oracle_gh = vec![GradHess::default(); n_rows * k_out];
     let mut root_sums = vec![HistBin::zero(); k_out];
     for r in 0..n_rows {
@@ -2200,31 +2199,13 @@ fn wp6b_vector_leaf_k20_two_stripe_and_k_tile_independent_oracle_zero_ulp() {
         let nb = usize::from(meta.num_bins);
         let mut h0 = vec![HistBin::zero(); nb * k_out];
         let mut c0 = vec![0u32; nb];
-        let mut h1 = vec![HistBin::zero(); nb * k_out];
-        let mut c1 = vec![0u32; nb];
-        for r in 0..mid {
+        for r in 0..n_rows {
             let b = usize::from(qds.bin_at(r, f).unwrap());
             c0[b] += 1;
             for k in 0..k_out {
                 let gh = oracle_gh[r * k_out + k];
                 h0[b * k_out + k].sum_grad += f64::from(gh.grad);
                 h0[b * k_out + k].sum_hess += f64::from(gh.hess);
-            }
-        }
-        for r in mid..n_rows {
-            let b = usize::from(qds.bin_at(r, f).unwrap());
-            c1[b] += 1;
-            for k in 0..k_out {
-                let gh = oracle_gh[r * k_out + k];
-                h1[b * k_out + k].sum_grad += f64::from(gh.grad);
-                h1[b * k_out + k].sum_hess += f64::from(gh.hess);
-            }
-        }
-        for b in 0..nb {
-            c0[b] += c1[b];
-            for k in 0..k_out {
-                h0[b * k_out + k].sum_grad += h1[b * k_out + k].sum_grad;
-                h0[b * k_out + k].sum_hess += h1[b * k_out + k].sum_hess;
             }
         }
         let mut left_cnt = 0u32;
@@ -2318,12 +2299,74 @@ fn wp6b_vector_leaf_k20_two_stripe_and_k_tile_independent_oracle_zero_ulp() {
             }
         }
     }
+    // 3. Narrow high-row (`N = 32_768 >= VECTOR_TWO_STRIPE_MIN_ROWS`, `P = 8 <= 16`)
+    //    `VectorLeaf` 2-stripe LPT sub-striping: verify `0`-ULP `1T == 4T == 16T`.
+    let n2_rows = 32_768usize;
+    let n2_cols = 8usize;
+    let k2_out = 3usize;
+    let mut x2 = vec![0.0_f32; n2_rows * n2_cols];
+    let mut y2 = vec![0.0_f32; n2_rows * k2_out];
+    for r in 0..n2_rows {
+        let row = &mut x2[r * n2_cols..(r + 1) * n2_cols];
+        for cell in row.iter_mut() {
+            *cell = (rng.next_f64() * 8.0 - 4.0) as f32;
+        }
+        let s = f64::from(row[0]) * 0.6 - f64::from(row[1]) * 0.4 + f64::from(row[2]) * 0.2;
+        for k in 0..k2_out {
+            y2[r * k2_out + k] = (s * (k as f64 + 1.0) * 0.35) as f32;
+        }
+    }
+    let view2 = RowMajorView::try_new(&x2, n2_rows, n2_cols).unwrap();
+    let kinds2 = vec![FeatureKind::Numerical; n2_cols];
+    let (qds2, mappers2) = QuantizedDataset::from_row_major_f32(
+        view2,
+        &kinds2,
+        &BinningConfig::default(),
+        &det,
+        &pool4,
+    )
+    .unwrap();
+    let targets2 = TrainingTargets::new(&y2);
+    let mut ref_narrow_2stripe: Option<Vec<f64>> = None;
+    for (nt, pool) in [(1usize, &pool1), (4, &pool4), (16, &pool16)] {
+        let mut cfg2 = BoostingConfig::default()
+            .with_objective(ObjectiveSpec::MultiRMSE {
+                num_targets: k2_out,
+            })
+            .with_multi_output_strategy(MultiOutputStrategy::VectorLeaf)
+            .with_n_estimators(2)
+            .with_learning_rate(0.1)
+            .with_leaf_wise(7, Some(3))
+            .with_min_child_samples(20)
+            .with_reg_lambda(1.0)
+            .with_threads(nt)
+            .with_deterministic(true);
+        cfg2.determinism = det;
+
+        let mut w2 = GbdtWorkspace::try_new(&cfg2, &qds2, &mappers2, pool).unwrap();
+        w2.init_scores_vec_from_targets(&targets2, None, pool)
+            .unwrap();
+        let mut buf2 =
+            arborsum_gbdt::CompiledTreeBuffer::with_capacities_and_leaf_dim(16, 4, k2_out as u32);
+        for iter in 0..2 {
+            w2.build_next_tree_into_buffer(iter, 0, &qds2, &mappers2, &targets2, pool, &mut buf2)
+                .unwrap();
+        }
+        let sc2 = w2.scores().to_vec();
+        assert!(sc2.iter().all(|v| v.is_finite()));
+        if let Some(s0) = &ref_narrow_2stripe {
+            assert_bits_eq(s0, &sc2, &format!("vl-narrow-2stripe-32k: 1T != {nt}T"));
+        } else {
+            ref_narrow_2stripe = Some(sc2);
+        }
+    }
 }
 
 #[test]
 fn wp6b_gamma_unified_two_stripe_10k_zero_ulp_1t_4t_16t_and_adversarial_scales() {
-    // 1. S3 Gamma workload: N = 10_000 (>= 8_192, num_blocks >= 4), P = 24 (<= 64 logical
-    //    features), exercising unified `(stripe, group)` 2-stripe LPT + ping-pong partition.
+    // 1. S3 Gamma workload: N = 10_000, P = 24 (L2-resident single-pass ColWise with full SMT
+    //    threads and ping-pong partition; `70k` 2-stripe ColWise is covered in
+    //    `two_stripe_70k_rows_col_wise_det_1t_to_14t_and_unbundled_vs_lossless_efb_zero_ulp`).
     let n_rows = 10_000usize;
     let n_cols = 24usize;
     let mut rng = Xoshiro256PlusPlus::from_seed(0x6B3B_6A44_1000);
