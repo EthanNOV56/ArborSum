@@ -45,7 +45,8 @@ use arborsum_core::kernels::{
     build_column_histogram_det_block_contiguous, build_column_histogram_det_block_contiguous_f64,
     build_column_histogram_det_block_indexed, build_column_histogram_det_block_indexed_f64,
     build_column_histogram_indexed, build_column_histogram_indexed_f64, gather_ordered_grads,
-    gather_ordered_grads_f64, merge_histograms, subtract_histograms_in_place,
+    gather_ordered_grads_f64, merge_histograms, scan_vector_unconstrained_numerical_split,
+    subtract_histograms_in_place, subtract_vector_histograms_in_place,
 };
 use arborsum_core::parallel::{CacheLineAligned, CpuTopology, ThreadPool};
 use arborsum_core::partition::{DataPartition, FeatureSplit, NodeRange, SplitDecision, SplitKind};
@@ -63,8 +64,8 @@ use crate::objective::{
 use crate::oblivious::{
     CompiledObliviousTreeBuffer, ObliviousBuildWorkspace, QuantObliviousSplit,
     build_vector_exec_group, build_vector_single_feature_direct, gather_vector_ordered_grads,
-    pack_row_interleaved_grads, route_eval_block_row_oblivious, route_quantized_row_oblivious,
-    sum_vector_indexed_grads, sum_vector_ordered_grads,
+    pack_row_interleaved_grads, resolved_vector_hist_backend, route_eval_block_row_oblivious,
+    route_quantized_row_oblivious, sum_vector_indexed_grads, sum_vector_ordered_grads,
 };
 use crate::split::{
     CandidateSplit, CategoricalSplitParams, DEFAULT_MAX_CAT_THRESHOLD, InteractionTracker,
@@ -72,7 +73,7 @@ use crate::split::{
     compute_leaf_weight_with_bounds, encode_raw_categorical_bitset,
     evaluate_categorical_feature_split, evaluate_numerical_feature_split_with_bounds,
     evaluate_vector_categorical_feature_split, evaluate_vector_numerical_feature_split,
-    fill_quantized_categorical_bitset_with_missing, leaf_gain_given_weight,
+    fill_quantized_categorical_bitset_with_missing, leaf_gain_given_weight, leaf_gain_with_bounds,
     propagate_monotone_bounds, scalar_diff_cancelled, validate_monotone_constraints,
 };
 
@@ -437,6 +438,120 @@ fn evaluate_numerical_feature_split_dispatch(
         reg,
         monotone_sign,
         bounds,
+    )
+}
+
+/// Dispatches multi-output `VectorLeaf` numerical split evaluation, routing unconstrained nodes
+/// (`reg_alpha == 0`, `max_delta_step == None`, `path_smooth == 0`, `monotone_sign == 0`, all
+/// bounds unconstrained) to isolated L0 SIMD [`scan_vector_unconstrained_numerical_split`]
+/// (`0`-ULP bit-identical to [`evaluate_vector_numerical_feature_split`], zero heap allocations).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn evaluate_vector_numerical_feature_split_dispatch(
+    feature: usize,
+    meta: &FeatureColumnMeta,
+    hist: &[HistBin],
+    counts: &[u32],
+    k_outputs: usize,
+    parent_sums: &[HistBin],
+    parent_count: u32,
+    parent_weights: &[f64],
+    growth: &TreeGrowthConfig,
+    reg: &RegularizationConfig,
+    monotone_sign: i8,
+    bounds: &[MonotoneBounds],
+    backend: KernelBackend,
+    workspace: &mut SplitWorkspace,
+) -> Option<VectorCandidateSplit> {
+    if k_outputs > 0
+        && k_outputs <= 32
+        && reg.reg_alpha == 0.0
+        && reg.max_delta_step.is_none()
+        && reg.path_smooth == 0.0
+        && monotone_sign == 0
+        && bounds.len() == k_outputs
+        && bounds.iter().all(|b| b.is_unconstrained())
+    {
+        if meta.is_trivial
+            || meta.num_bins <= 1
+            || parent_sums.len() != k_outputs
+            || parent_weights.len() != k_outputs
+        {
+            return None;
+        }
+        let nb = usize::from(meta.num_bins);
+        if hist.len() < nb.checked_mul(k_outputs)? || counts.len() < nb {
+            return None;
+        }
+        let k_fin = usize::from(meta.num_non_missing_bins());
+        if k_fin == 0
+            || parent_count < growth.min_child_samples.saturating_mul(2)
+            || counts[usize::from(meta.most_freq_bin)] == parent_count
+        {
+            return None;
+        }
+        let mut parent_gains = [0.0_f64; 32];
+        let mut parent_gain_abs_sum = 0.0_f64;
+        for k in 0..k_outputs {
+            let b = bounds[k];
+            if !b.is_valid()
+                || !parent_sums[k].sum_grad.is_finite()
+                || !parent_sums[k].sum_hess.is_finite()
+                || !parent_weights[k].is_finite()
+            {
+                return None;
+            }
+            let pg = leaf_gain_with_bounds(parent_sums[k], reg, parent_weights[k], b);
+            if !pg.is_finite() {
+                return None;
+            }
+            parent_gains[k] = pg;
+            parent_gain_abs_sum += pg.abs();
+        }
+        let gain_threshold = growth
+            .min_split_gain
+            .max(64.0 * f64::EPSILON * parent_gain_abs_sum);
+        return scan_vector_unconstrained_numerical_split(
+            hist,
+            counts,
+            nb,
+            k_fin,
+            meta.has_missing,
+            k_outputs,
+            parent_sums,
+            &parent_gains[..k_outputs],
+            parent_count,
+            gain_threshold,
+            growth.min_child_samples,
+            growth.min_child_weight,
+            reg.reg_lambda,
+            backend,
+        )
+        .ok()
+        .flatten()
+        .map(|w| VectorCandidateSplit {
+            gain: w.gain,
+            feature,
+            threshold_bin: w.threshold_bin,
+            default_left: w.default_left,
+            left_count: w.left_count,
+            right_count: w.right_count,
+        });
+    }
+    evaluate_vector_numerical_feature_split(
+        feature,
+        meta,
+        hist,
+        counts,
+        k_outputs,
+        parent_sums,
+        parent_count,
+        parent_weights,
+        growth,
+        reg,
+        monotone_sign,
+        bounds,
+        workspace,
     )
 }
 
@@ -2326,6 +2441,7 @@ fn vec_queue_higher_priority(a: &VectorQueueEntry, b: &VectorQueueEntry, depth_w
 #[derive(Debug)]
 struct VectorFlatState {
     k_outputs: usize,
+    kernel_backend: KernelBackend,
     total_padded_bins: usize,
     slot_bin_stride: usize,
     slot_mgr: HistSlotManager,
@@ -2434,6 +2550,7 @@ impl VectorFlatState {
         let nk_nodes = max_nodes.saturating_mul(k_outputs);
         Ok(Self {
             k_outputs,
+            kernel_backend: resolved_vector_hist_backend(),
             total_padded_bins,
             slot_bin_stride,
             slot_mgr: HistSlotManager::new(num_slots),
@@ -12670,6 +12787,7 @@ impl GbdtWorkspace {
     ) {
         let vf = self.vector_flat.as_mut().unwrap();
         let k_outputs = vf.k_outputs;
+        let kernel_backend = vf.kernel_backend;
         let bin_stride = vf.slot_bin_stride;
         let cnt_stride = vf.total_padded_bins;
         let range = self.build_nodes[large_id].range;
@@ -12737,38 +12855,16 @@ impl GbdtWorkspace {
                         )
                     };
 
-                    let mut cancelled = false;
-                    for b in 0..nb {
-                        let sb = off + b;
-                        let Some(dc) = large_c[sb].checked_sub(small_c[sb]) else {
-                            cancelled = true;
-                            break;
-                        };
-                        large_c[sb] = dc;
-                        let bo = sb * k_outputs;
-                        if dc == 0 {
-                            large_b[bo..bo + k_outputs].fill(HistBin::zero());
-                        } else {
-                            for k in 0..k_outputs {
-                                let p_bk = large_b[bo + k];
-                                let s_bk = small_b[bo + k];
-                                let diff = HistBin::subtract(p_bk, s_bk);
-                                if scalar_diff_cancelled(p_bk, s_bk, diff) {
-                                    cancelled = true;
-                                    break;
-                                }
-                                large_b[bo + k] = diff;
-                            }
-                            if cancelled {
-                                break;
-                            }
-                        }
-                    }
-                    if cancelled {
-                        SubtractionStatus::NeedsRecompute
-                    } else {
-                        SubtractionStatus::Exact
-                    }
+                    subtract_vector_histograms_in_place(
+                        &mut large_b[off * k_outputs..(off + nb) * k_outputs],
+                        &mut large_c[off..off + nb],
+                        &small_b[off * k_outputs..(off + nb) * k_outputs],
+                        &small_c[off..off + nb],
+                        nb,
+                        k_outputs,
+                        kernel_backend,
+                    )
+                    .unwrap_or(SubtractionStatus::NeedsRecompute)
                 };
 
                 if status == SubtractionStatus::NeedsRecompute {
@@ -12941,35 +13037,17 @@ impl GbdtWorkspace {
                         let off = layout_feats[f].slot_offset;
                         let rel = off - base_off;
                         let nb = usize::from(col_metas[f].num_bins);
-                        let mut cancelled = false;
-                        for b in 0..nb {
-                            let sb = off + b;
-                            let rb = rel + b;
-                            let Some(dc) = lc_chunk[rb].checked_sub(small_c[sb]) else {
-                                cancelled = true;
-                                break;
-                            };
-                            lc_chunk[rb] = dc;
-                            let sbo = sb * k_outputs;
-                            let rbo = rb * k_outputs;
-                            if dc == 0 {
-                                lb_chunk[rbo..rbo + k_outputs].fill(HistBin::zero());
-                            } else {
-                                for k in 0..k_outputs {
-                                    let p_bk = lb_chunk[rbo + k];
-                                    let s_bk = small_b[sbo + k];
-                                    let diff = HistBin::subtract(p_bk, s_bk);
-                                    if scalar_diff_cancelled(p_bk, s_bk, diff) {
-                                        cancelled = true;
-                                        break;
-                                    }
-                                    lb_chunk[rbo + k] = diff;
-                                }
-                                if cancelled {
-                                    break;
-                                }
-                            }
-                        }
+                        let cancelled = subtract_vector_histograms_in_place(
+                            &mut lb_chunk[rel * k_outputs..(rel + nb) * k_outputs],
+                            &mut lc_chunk[rel..rel + nb],
+                            &small_b[off * k_outputs..(off + nb) * k_outputs],
+                            &small_c[off..off + nb],
+                            nb,
+                            k_outputs,
+                            kernel_backend,
+                        )
+                        .unwrap_or(SubtractionStatus::NeedsRecompute)
+                            == SubtractionStatus::NeedsRecompute;
                         if cancelled {
                             sub_cancelled_ref[f].store(true, Ordering::Relaxed);
                             any_cancelled.store(true, Ordering::Relaxed);
@@ -13071,6 +13149,7 @@ impl GbdtWorkspace {
 
         let vf = self.vector_flat.as_mut().unwrap();
         let k_outputs = vf.k_outputs;
+        let kernel_backend = vf.kernel_backend;
         let bin_stride = vf.slot_bin_stride;
         let cnt_stride = vf.total_padded_bins;
         let slot_bins = &vf.hist_bins.as_slice()[slot * bin_stride..(slot + 1) * bin_stride];
@@ -13112,7 +13191,7 @@ impl GbdtWorkspace {
 
                 let (cand_opt, is_cat) = match meta.kind {
                     FeatureKind::Numerical => (
-                        evaluate_vector_numerical_feature_split(
+                        evaluate_vector_numerical_feature_split_dispatch(
                             f,
                             meta,
                             f_bins,
@@ -13125,6 +13204,7 @@ impl GbdtWorkspace {
                             &self.effective_reg,
                             mono,
                             n_bounds,
+                            kernel_backend,
                             &mut ws,
                         ),
                         false,
@@ -13215,9 +13295,21 @@ impl GbdtWorkspace {
 
                 let res = match meta.kind {
                     FeatureKind::Numerical => Ok((
-                        evaluate_vector_numerical_feature_split(
-                            f, meta, f_bins, f_counts, k_outputs, n_sums, n_count, n_weights,
-                            growth_ref, reg_ref, mono, n_bounds, &mut ws,
+                        evaluate_vector_numerical_feature_split_dispatch(
+                            f,
+                            meta,
+                            f_bins,
+                            f_counts,
+                            k_outputs,
+                            n_sums,
+                            n_count,
+                            n_weights,
+                            growth_ref,
+                            reg_ref,
+                            mono,
+                            n_bounds,
+                            kernel_backend,
+                            &mut ws,
                         ),
                         false,
                     )),
@@ -13306,6 +13398,7 @@ impl GbdtWorkspace {
 
         let vf = self.vector_flat.as_mut().unwrap();
         let k_outputs = vf.k_outputs;
+        let kernel_backend = vf.kernel_backend;
         let bin_stride = vf.slot_bin_stride;
         let cnt_stride = vf.total_padded_bins;
         let layout_feats = self.layout.features();
@@ -13400,40 +13493,37 @@ impl GbdtWorkspace {
                     let lb_f = &mut large_b[off * k_outputs..(off + nb) * k_outputs];
                     let lc_f = &mut large_c[off..off + nb];
 
-                    let mut cancelled = false;
-                    for b in 0..nb {
-                        let Some(dc) = lc_f[b].checked_sub(sc_f[b]) else {
-                            cancelled = true;
-                            break;
-                        };
-                        lc_f[b] = dc;
-                        let bo = b * k_outputs;
-                        if dc == 0 {
-                            lb_f[bo..bo + k_outputs].fill(HistBin::zero());
-                        } else {
-                            for k in 0..k_outputs {
-                                let p_bk = lb_f[bo + k];
-                                let s_bk = sb_f[bo + k];
-                                let diff = HistBin::subtract(p_bk, s_bk);
-                                if scalar_diff_cancelled(p_bk, s_bk, diff) {
-                                    cancelled = true;
-                                    break;
-                                }
-                                lb_f[bo + k] = diff;
-                            }
-                            if cancelled {
-                                break;
-                            }
-                        }
-                    }
+                    let cancelled = subtract_vector_histograms_in_place(
+                        lb_f,
+                        lc_f,
+                        sb_f,
+                        sc_f,
+                        nb,
+                        k_outputs,
+                        kernel_backend,
+                    )
+                    .unwrap_or(SubtractionStatus::NeedsRecompute)
+                        == SubtractionStatus::NeedsRecompute;
 
                     let mono = mono_ref.get(f).copied().unwrap_or(0);
                     if small_can && sc_f[usize::from(meta.most_freq_bin)] != count_s {
                         let (cand_opt, is_cat) = match meta.kind {
                             FeatureKind::Numerical => (
-                                evaluate_vector_numerical_feature_split(
-                                    f, meta, sb_f, sc_f, k_outputs, sums_s, count_s, weights_s,
-                                    growth_ref, reg_ref, mono, bounds_s, &mut ws,
+                                evaluate_vector_numerical_feature_split_dispatch(
+                                    f,
+                                    meta,
+                                    sb_f,
+                                    sc_f,
+                                    k_outputs,
+                                    sums_s,
+                                    count_s,
+                                    weights_s,
+                                    growth_ref,
+                                    reg_ref,
+                                    mono,
+                                    bounds_s,
+                                    kernel_backend,
+                                    &mut ws,
                                 ),
                                 false,
                             ),
@@ -13461,9 +13551,21 @@ impl GbdtWorkspace {
                     } else if lc_f[usize::from(meta.most_freq_bin)] != count_l {
                         let (cand_opt, is_cat) = match meta.kind {
                             FeatureKind::Numerical => (
-                                evaluate_vector_numerical_feature_split(
-                                    f, meta, lb_f, lc_f, k_outputs, sums_l, count_l, weights_l,
-                                    growth_ref, reg_ref, mono, bounds_l, &mut ws,
+                                evaluate_vector_numerical_feature_split_dispatch(
+                                    f,
+                                    meta,
+                                    lb_f,
+                                    lc_f,
+                                    k_outputs,
+                                    sums_l,
+                                    count_l,
+                                    weights_l,
+                                    growth_ref,
+                                    reg_ref,
+                                    mono,
+                                    bounds_l,
+                                    kernel_backend,
+                                    &mut ws,
                                 ),
                                 false,
                             ),
@@ -13568,32 +13670,17 @@ impl GbdtWorkspace {
                             let lb_f = &mut lb_chunk[rel * k_outputs..(rel + nb) * k_outputs];
                             let lc_f = &mut lc_chunk[rel..rel + nb];
 
-                            let mut cancelled = false;
-                            for b in 0..nb {
-                                let Some(dc) = lc_f[b].checked_sub(sc_f[b]) else {
-                                    cancelled = true;
-                                    break;
-                                };
-                                lc_f[b] = dc;
-                                let bo = b * k_outputs;
-                                if dc == 0 {
-                                    lb_f[bo..bo + k_outputs].fill(HistBin::zero());
-                                } else {
-                                    for k in 0..k_outputs {
-                                        let p_bk = lb_f[bo + k];
-                                        let s_bk = sb_f[bo + k];
-                                        let diff = HistBin::subtract(p_bk, s_bk);
-                                        if scalar_diff_cancelled(p_bk, s_bk, diff) {
-                                            cancelled = true;
-                                            break;
-                                        }
-                                        lb_f[bo + k] = diff;
-                                    }
-                                    if cancelled {
-                                        break;
-                                    }
-                                }
-                            }
+                            let cancelled = subtract_vector_histograms_in_place(
+                                lb_f,
+                                lc_f,
+                                sb_f,
+                                sc_f,
+                                nb,
+                                k_outputs,
+                                kernel_backend,
+                            )
+                            .unwrap_or(SubtractionStatus::NeedsRecompute)
+                                == SubtractionStatus::NeedsRecompute;
                             if cancelled {
                                 sub_cancelled_ref[f].store(true, Ordering::Relaxed);
                                 any_cancelled.store(true, Ordering::Relaxed);
@@ -13607,9 +13694,20 @@ impl GbdtWorkspace {
                             if small_can && sc_f[usize::from(meta.most_freq_bin)] != count_s {
                                 let res = match meta.kind {
                                     FeatureKind::Numerical => Ok((
-                                        evaluate_vector_numerical_feature_split(
-                                            f, meta, sb_f, sc_f, k_outputs, sums_s, count_s,
-                                            weights_s, growth_ref, reg_ref, mono, bounds_s,
+                                        evaluate_vector_numerical_feature_split_dispatch(
+                                            f,
+                                            meta,
+                                            sb_f,
+                                            sc_f,
+                                            k_outputs,
+                                            sums_s,
+                                            count_s,
+                                            weights_s,
+                                            growth_ref,
+                                            reg_ref,
+                                            mono,
+                                            bounds_s,
+                                            kernel_backend,
                                             &mut ws,
                                         ),
                                         false,
@@ -13647,9 +13745,20 @@ impl GbdtWorkspace {
                             if !cancelled && lc_f[usize::from(meta.most_freq_bin)] != count_l {
                                 let res = match meta.kind {
                                     FeatureKind::Numerical => Ok((
-                                        evaluate_vector_numerical_feature_split(
-                                            f, meta, lb_f, lc_f, k_outputs, sums_l, count_l,
-                                            weights_l, growth_ref, reg_ref, mono, bounds_l,
+                                        evaluate_vector_numerical_feature_split_dispatch(
+                                            f,
+                                            meta,
+                                            lb_f,
+                                            lc_f,
+                                            k_outputs,
+                                            sums_l,
+                                            count_l,
+                                            weights_l,
+                                            growth_ref,
+                                            reg_ref,
+                                            mono,
+                                            bounds_l,
+                                            kernel_backend,
                                             &mut ws,
                                         ),
                                         false,
@@ -13793,9 +13902,21 @@ impl GbdtWorkspace {
                     let mono = mono_ref.get(f).copied().unwrap_or(0);
                     let (cand_opt, is_cat) = match meta.kind {
                         FeatureKind::Numerical => (
-                            evaluate_vector_numerical_feature_split(
-                                f, meta, dst_b, dst_c, k_outputs, sums_l, count_l, weights_l,
-                                growth_ref, reg_ref, mono, bounds_l, &mut ws,
+                            evaluate_vector_numerical_feature_split_dispatch(
+                                f,
+                                meta,
+                                dst_b,
+                                dst_c,
+                                k_outputs,
+                                sums_l,
+                                count_l,
+                                weights_l,
+                                growth_ref,
+                                reg_ref,
+                                mono,
+                                bounds_l,
+                                kernel_backend,
+                                &mut ws,
                             ),
                             false,
                         ),

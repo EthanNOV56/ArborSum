@@ -26,6 +26,7 @@ pub mod objective;
 mod simd_avx512;
 #[cfg(target_arch = "x86_64")]
 mod simd_x86;
+pub mod vector_hist;
 
 pub use linearspan_blas::scal;
 pub use linearspan_core::{inf_norm, l1_norm, l2_norm};
@@ -373,6 +374,15 @@ pub use objective::{
     validate_multiclass_targets, validate_multiclass_targets_slice, validate_non_negative_targets,
     validate_non_negative_targets_slice, validate_weights, validate_weights_slice,
     weighted_mean_f64_deterministic, xendcg_query_rng,
+};
+pub use vector_hist::{
+    VectorUnconstrainedSplitWinner, accum_vector_bundle_raw_contiguous,
+    accum_vector_bundle_raw_indexed, accumulate_oblivious_cell_unconstrained_gains,
+    build_vector_column_histogram_contiguous, build_vector_column_histogram_indexed,
+    gather_vector_grads_indexed, merge_vector_histograms_in_place, pack_vector_grads_interleaved,
+    reconstruct_vector_most_freq_bin, scan_vector_unconstrained_numerical_split,
+    subtract_vector_histograms, subtract_vector_histograms_in_place, sum_vector_grads_contiguous,
+    sum_vector_grads_indexed,
 };
 
 #[cfg(test)]
