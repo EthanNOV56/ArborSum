@@ -25,14 +25,15 @@ use core::arch::x86_64::{
     _CMP_GT_OQ, _CMP_NLE_UQ, _CMP_UNORD_Q, _mm_add_pd, _mm_cvtsi128_si32, _mm_extract_epi32,
     _mm_loadu_pd, _mm_set_pd, _mm_storeu_pd, _mm256_add_epi32, _mm256_add_pd, _mm256_and_ps,
     _mm256_and_si256, _mm256_castps_si256, _mm256_castsi256_ps, _mm256_castsi256_si128,
-    _mm256_cmp_ps, _mm256_extracti128_si256, _mm256_i32gather_pd, _mm256_i32gather_ps,
-    _mm256_loadu_pd, _mm256_loadu_ps, _mm256_loadu_si256, _mm256_maskz_mov_epi32, _mm256_or_ps,
-    _mm256_permutevar8x32_epi32, _mm256_permutevar8x32_ps, _mm256_set1_epi32, _mm256_set1_ps,
-    _mm256_setr_epi32, _mm256_setzero_ps, _mm256_setzero_si256, _mm256_slli_epi32,
-    _mm256_storeu_pd, _mm256_storeu_si256, _mm256_sub_epi32, _mm512_add_pd, _mm512_castps512_ps256,
-    _mm512_castsi512_si256, _mm512_extracti64x4_epi64, _mm512_inserti64x4, _mm512_loadu_epi32,
-    _mm512_loadu_pd, _mm512_loadu_ps, _mm512_mask_add_epi32, _mm512_mask_storeu_epi32,
-    _mm512_maskz_loadu_ps, _mm512_set1_epi32, _mm512_set1_ps, _mm512_setr_epi32, _mm512_setzero_ps,
+    _mm256_cmp_ps, _mm256_div_pd, _mm256_extracti128_si256, _mm256_i32gather_pd,
+    _mm256_i32gather_ps, _mm256_loadu_pd, _mm256_loadu_ps, _mm256_loadu_si256,
+    _mm256_maskz_mov_epi32, _mm256_or_ps, _mm256_permutevar8x32_epi32, _mm256_permutevar8x32_ps,
+    _mm256_set1_epi32, _mm256_set1_pd, _mm256_set1_ps, _mm256_setr_epi32, _mm256_setzero_ps,
+    _mm256_setzero_si256, _mm256_slli_epi32, _mm256_storeu_pd, _mm256_storeu_si256,
+    _mm256_sub_epi32, _mm512_add_pd, _mm512_castps512_ps256, _mm512_castsi512_si256, _mm512_div_pd,
+    _mm512_extracti64x4_epi64, _mm512_inserti64x4, _mm512_loadu_epi32, _mm512_loadu_pd,
+    _mm512_loadu_ps, _mm512_mask_add_epi32, _mm512_mask_storeu_epi32, _mm512_maskz_loadu_ps,
+    _mm512_set1_epi32, _mm512_set1_pd, _mm512_set1_ps, _mm512_setr_epi32, _mm512_setzero_ps,
     _mm512_setzero_si512, _mm512_shuffle_i32x4, _mm512_slli_epi32, _mm512_storeu_epi32,
     _mm512_storeu_pd, _mm512_unpackhi_epi32, _mm512_unpackhi_epi64, _mm512_unpacklo_epi32,
     _mm512_unpacklo_epi64,
@@ -40,8 +41,8 @@ use core::arch::x86_64::{
 #[cfg(not(miri))]
 use core::arch::x86_64::{
     _mm256_mmask_i32gather_ps, _mm256_permutex2var_epi32, _mm256_permutex2var_ps,
-    _mm512_cmp_ps_mask, _mm512_i32gather_epi32, _mm512_i32gather_pd, _mm512_mask_i32gather_epi32,
-    _mm512_permutex2var_epi32, _mm512_permutex2var_ps,
+    _mm512_cmp_ps_mask, _mm512_i32gather_epi32, _mm512_i32gather_pd, _mm512_mask_blend_ps,
+    _mm512_mask_i32gather_epi32, _mm512_permutex2var_epi32, _mm512_permutex2var_ps,
 };
 #[cfg(miri)]
 use core::arch::x86_64::{
@@ -49,21 +50,23 @@ use core::arch::x86_64::{
 };
 use core::mem::MaybeUninit;
 
-use crate::kernels::is_avx512_available;
+use crate::kernels::math::exp_shifted_f64_into_resolved;
+use crate::kernels::{MathBackend, is_avx512_available};
 use crate::tree::ir::{FlatTree, MAX_OBLIVIOUS_DEPTH, ObliviousTree, PostTransform, TreeNode};
 use crate::tree::predict::{
     ARRAY_TREE_INTERNAL_SLOTS, ARRAY_TREE_MAX_DEPTH, ARRAY_TREE_MAX_HEAP_NODES,
     ARRAY_TREE_MAX_LEAVES, AVX2_F32_TREE_BATCH, ArrayTreeScratch, Avx2BatchTreeMeta,
-    COMPACT_DEEP_MAX_NODES, COMPACT_FLAG_IS_LEAF, CompactNodeF32, FlatArrayTreeF32,
-    HYBRID_DENSE_FRONTIER_MIN_SLOTS, HYBRID_SUB_TILE, L1D_TREE_BATCH_BUDGET_BYTES,
-    LOCKSTEP_BURST_LEVELS, MatrixRows, NUM_CMP_LE, NUM_CMP_LT, NUM_CMP_MIXED,
-    OBLIVIOUS_AVX2_TREE_BATCH, ObliviousTreeF32, RowMajorSource, acc_shared_probs_1,
-    apply_post_transform_row, apply_post_transform_scalar, avx2_f32_l1d_sub_tile,
-    build_compact_leaf_id_nodes, build_compact_nodes, compact_deep_min_rows,
+    COL_MAJOR_TILE_MAX_COLS, COMPACT_DEEP_MAX_NODES, COMPACT_FLAG_IS_LEAF, CompactNodeF32,
+    CompiledFlatPlan, CompiledFlatTreeMeta, FLAT_TOP3_TRANSPOSE_ROWS, FUSED_SOFTMAX_BUF_F64,
+    FlatArrayTreeF32, HYBRID_DENSE_FRONTIER_MIN_SLOTS, HYBRID_SUB_TILE,
+    L1D_TREE_BATCH_BUDGET_BYTES, L2_FLAT_TRANSPOSE_TREE_BUDGET, LOCKSTEP_BURST_LEVELS, MatrixRows,
+    NUM_CMP_LE, NUM_CMP_LT, NUM_CMP_MIXED, OBLIVIOUS_AVX2_TREE_BATCH, ObliviousTreeF32,
+    RowMajorSource, acc_shared_probs_1, apply_post_transform_row, apply_post_transform_scalar,
+    avx2_f32_l1d_sub_tile, build_compact_leaf_id_nodes, build_compact_nodes, compact_deep_min_rows,
     eval_oblivious_tree_tile_portable, eval_pointer_tree_tile_scalar_auto_mode,
     finish_f32_1_leaf_node_from_internal_mode, finish_f32_4_leaf_nodes_rows_mode,
     finish_f32_8_leaf_nodes_rows_mode, finish_f32_16_leaf_nodes_rows_mode,
-    flat_tree_min_simd_tile_rows, oblivious_col_major_f32_l1d_sub_tile,
+    flat_tree_min_simd_tile_rows, fused_softmax_sub_tile_cap, oblivious_col_major_f32_l1d_sub_tile,
     oblivious_tree_active_bytes, populate_slot_leaf_ids_complete, populate_slot_leaf_ids_hybrid,
     step_compact_f32, tree_batch_active_bytes, tree_num_cmp_mode,
 };
@@ -96,6 +99,138 @@ fn cmp_ps_mask_512<const IMM8: i32>(a: __m512, b: __m512) -> __mmask16 {
         let lo = _mm256_movemask_ps(_mm256_cmp_ps::<IMM8>(a_lo, b_lo)) as u16;
         let hi = _mm256_movemask_ps(_mm256_cmp_ps::<IMM8>(a_hi, b_hi)) as u16;
         lo | (hi << 8)
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+fn mask_blend_ps_512(k: __mmask16, a: __m512, b: __m512) -> __m512 {
+    #[cfg(not(miri))]
+    {
+        _mm512_mask_blend_ps(k, a, b)
+    }
+    #[cfg(miri)]
+    {
+        let mut va = [0u32; 16];
+        let mut vb = [0u32; 16];
+        storeu_u32x16(&mut va, _mm512_castps_si512(a));
+        storeu_u32x16(&mut vb, _mm512_castps_si512(b));
+        let mut out = [0u32; 16];
+        for lane in 0..16 {
+            out[lane] = if ((k >> lane) & 1) != 0 {
+                vb[lane]
+            } else {
+                va[lane]
+            };
+        }
+        _mm512_castsi512_ps(loadu_u32x16(&out))
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+fn cmp_go_right_mask_const_512<const MIXED_DEF: bool>(
+    v: __m512,
+    thr: __m512,
+    dr: bool,
+) -> __mmask16 {
+    if MIXED_DEF && dr {
+        cmp_ps_mask_512::<_CMP_NLE_UQ>(v, thr)
+    } else {
+        cmp_ps_mask_512::<_CMP_GT_OQ>(v, thr)
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+fn cmp_go_right_mask_var_512<const MIXED_DEF: bool>(
+    v: __m512,
+    thr: __m512,
+    dr_mask: __mmask16,
+) -> __mmask16 {
+    let gt = cmp_ps_mask_512::<_CMP_GT_OQ>(v, thr);
+    if MIXED_DEF {
+        let unord = cmp_ps_mask_512::<_CMP_UNORD_Q>(v, thr);
+        gt | (unord & dr_mask)
+    } else {
+        gt
+    }
+}
+
+/// Normalizes `dst_row` in place via exact IEEE-754 division (`*v /= sum`) using 100% unmasked
+/// 512-bit (`8 f64`) -> 256-bit (`4 f64`) -> scalar division (zero `_mm512_mask_storeu_pd`,
+/// `0`-ULP identical to scalar `for v in dst_row { *v /= sum; }`).
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+fn div_row_f64_avx512(dst_row: &mut [f64], sum: f64) {
+    let v_sum8 = _mm512_set1_pd(sum);
+    let (chunks8, rem) = dst_row.as_chunks_mut::<8>();
+    for chunk in chunks8 {
+        let v = loadu_f64x8(chunk);
+        let q = _mm512_div_pd(v, v_sum8);
+        storeu_f64x8(chunk, q);
+    }
+    let mut off = 0usize;
+    if rem.len() >= 4 {
+        let v_sum4 = _mm256_set1_pd(sum);
+        let c4: &mut [f64; 4] = (&mut rem[0..4]).try_into().unwrap();
+        let v = loadu_f64x4(c4);
+        let q = _mm256_div_pd(v, v_sum4);
+        storeu_f64x4(c4, q);
+        off = 4;
+    }
+    for v in &mut rem[off..] {
+        *v /= sum;
+    }
+}
+
+/// Finalizes one L1d-accumulated vector-leaf sub-tile (`acc_buf[..sub_len * K]`) into `sub_out`
+/// with a single write pass: fused `Softmax` via `exp_shifted_f64_into_resolved` + unmasked
+/// AVX-512 IEEE division (`div_row_f64_avx512`), or L1d post-transform + contiguous copy.
+#[inline]
+#[allow(unsafe_code)]
+pub(super) fn finalize_fused_vector_subtile_avx512(
+    acc_buf: &mut [f64],
+    sub_out: &mut [f64],
+    sub_len: usize,
+    num_outputs: usize,
+    post_transform: PostTransform,
+    raw_margin: bool,
+    math_backend: MathBackend,
+) {
+    debug_assert!(is_avx512_available());
+    let total = sub_len * num_outputs;
+    debug_assert_eq!(sub_out.len(), total);
+    debug_assert!(acc_buf.len() >= total);
+    if !raw_margin && post_transform == PostTransform::Softmax {
+        for r in 0..sub_len {
+            let off = r * num_outputs;
+            let src_row = &acc_buf[off..off + num_outputs];
+            let dst_row = &mut sub_out[off..off + num_outputs];
+            let mut max_val = f64::NEG_INFINITY;
+            for &s in src_row {
+                if s > max_val {
+                    max_val = s;
+                }
+            }
+            exp_shifted_f64_into_resolved(src_row, max_val, dst_row, math_backend);
+            let mut sum = 0.0_f64;
+            for &e in dst_row.iter() {
+                sum += e;
+            }
+            if sum > 0.0 && sum.is_finite() {
+                // SAFETY: Runtime support for `avx512f+avx512dq+avx512vl` on `x86_64` was
+                // verified by caller prior to dispatch.
+                unsafe { div_row_f64_avx512(dst_row, sum) };
+            }
+        }
+    } else {
+        if !raw_margin {
+            for row in acc_buf[..total].chunks_exact_mut(num_outputs) {
+                apply_post_transform_row(post_transform, row);
+            }
+        }
+        sub_out.copy_from_slice(&acc_buf[..total]);
     }
 }
 
@@ -1389,6 +1524,290 @@ impl ArrayTables512 {
         let out_lo = _mm256_and_si256(idx_lo, self.leaf_mask_8);
         let out_hi = _mm256_and_si256(idx_hi, self.leaf_mask_8);
         combine_si256_to_si512(out_lo, out_hi)
+    }
+
+    /// Evaluates levels `3..D` (`4 <= D <= 6`) starting from 1-indexed depth-3 heap node indices
+    /// `idx_lo, idx_hi` in `8..16`, issuing dual independent 8-lane YMM gathers on `base_ptr`.
+    ///
+    /// # Safety
+    /// Caller guarantees `base_ptr` derives from a live `&[f32]` covering at least `16 * n_cols`
+    /// elements, `16 * n_cols <= i32::MAX as usize`, every materialized `arr.features < n_cols`,
+    /// and every lane of `idx_lo`/`idx_hi` lies in `8..16`.
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    #[allow(unsafe_code)]
+    unsafe fn eval_16_leaves_from_lvl3<const D: usize, const MIXED_DEF: bool>(
+        &self,
+        base_ptr: *const f32,
+        row_offsets: __m512i,
+        mut idx_lo: __m256i,
+        mut idx_hi: __m256i,
+    ) -> __m512i {
+        let row_offsets_lo = _mm512_castsi512_si256(row_offsets);
+        let row_offsets_hi = _mm512_extracti64x4_epi64::<1>(row_offsets);
+
+        if D >= 4 {
+            let fa = _mm256_permutevar8x32_epi32(self.feat8_15, idx_lo);
+            let fb = _mm256_permutevar8x32_epi32(self.feat8_15, idx_hi);
+            let ea = _mm256_add_epi32(row_offsets_lo, fa);
+            let eb = _mm256_add_epi32(row_offsets_hi, fb);
+            // SAFETY: Validated `feature < n_cols` and `base_ptr` covers 16 rows.
+            let va = unsafe { gather_f32x8(ea, base_ptr) };
+            // SAFETY: Same contract for rows `8..16`.
+            let vb = unsafe { gather_f32x8(eb, base_ptr) };
+            let ta = _mm256_permutevar8x32_ps(self.thr8_15, idx_lo);
+            let tb = _mm256_permutevar8x32_ps(self.thr8_15, idx_hi);
+            let (dra, drb) = if MIXED_DEF {
+                (
+                    _mm256_permutevar8x32_ps(self.dr8_15, idx_lo),
+                    _mm256_permutevar8x32_ps(self.dr8_15, idx_hi),
+                )
+            } else {
+                (self.thr0_8, self.thr0_8)
+            };
+            idx_lo = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx_lo),
+                cmp_go_right_256::<MIXED_DEF>(va, ta, dra),
+            );
+            idx_hi = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx_hi),
+                cmp_go_right_256::<MIXED_DEF>(vb, tb, drb),
+            );
+        }
+
+        if D >= 5 {
+            let fa = permutex2var_epi32_256(self.feat16_23, idx_lo, self.feat24_31);
+            let fb = permutex2var_epi32_256(self.feat16_23, idx_hi, self.feat24_31);
+            let ea = _mm256_add_epi32(row_offsets_lo, fa);
+            let eb = _mm256_add_epi32(row_offsets_hi, fb);
+            // SAFETY: Validated `feature < n_cols` and `base_ptr` covers 16 rows.
+            let va = unsafe { gather_f32x8(ea, base_ptr) };
+            // SAFETY: Same contract for rows `8..16`.
+            let vb = unsafe { gather_f32x8(eb, base_ptr) };
+            let ta = permutex2var_ps_256(self.thr16_23, idx_lo, self.thr24_31);
+            let tb = permutex2var_ps_256(self.thr16_23, idx_hi, self.thr24_31);
+            let (dra, drb) = if MIXED_DEF {
+                (
+                    permutex2var_ps_256(self.dr16_23, idx_lo, self.dr24_31),
+                    permutex2var_ps_256(self.dr16_23, idx_hi, self.dr24_31),
+                )
+            } else {
+                (self.thr0_8, self.thr0_8)
+            };
+            idx_lo = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx_lo),
+                cmp_go_right_256::<MIXED_DEF>(va, ta, dra),
+            );
+            idx_hi = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx_hi),
+                cmp_go_right_256::<MIXED_DEF>(vb, tb, drb),
+            );
+        }
+
+        if D == 6 {
+            let z_lo = zext_si256_to_si512(idx_lo);
+            let z_hi = zext_si256_to_si512(idx_hi);
+            let fa = _mm512_castsi512_si256(permutex2var_epi32_512(
+                self.feat32_47,
+                z_lo,
+                self.feat48_63,
+            ));
+            let fb = _mm512_castsi512_si256(permutex2var_epi32_512(
+                self.feat32_47,
+                z_hi,
+                self.feat48_63,
+            ));
+            let ea = _mm256_add_epi32(row_offsets_lo, fa);
+            let eb = _mm256_add_epi32(row_offsets_hi, fb);
+            // SAFETY: Validated `feature < n_cols` and `base_ptr` covers 16 rows.
+            let va = unsafe { gather_f32x8(ea, base_ptr) };
+            // SAFETY: Same contract for rows `8..16`.
+            let vb = unsafe { gather_f32x8(eb, base_ptr) };
+            let ta =
+                _mm512_castps512_ps256(permutex2var_ps_512(self.thr32_47, z_lo, self.thr48_63));
+            let tb =
+                _mm512_castps512_ps256(permutex2var_ps_512(self.thr32_47, z_hi, self.thr48_63));
+            let (dra, drb) = if MIXED_DEF {
+                (
+                    _mm256_castsi256_ps(_mm512_castsi512_si256(permutex2var_epi32_512(
+                        self.dr32_47,
+                        z_lo,
+                        self.dr48_63,
+                    ))),
+                    _mm256_castsi256_ps(_mm512_castsi512_si256(permutex2var_epi32_512(
+                        self.dr32_47,
+                        z_hi,
+                        self.dr48_63,
+                    ))),
+                )
+            } else {
+                (self.thr0_8, self.thr0_8)
+            };
+            idx_lo = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx_lo),
+                cmp_go_right_256::<MIXED_DEF>(va, ta, dra),
+            );
+            idx_hi = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx_hi),
+                cmp_go_right_256::<MIXED_DEF>(vb, tb, drb),
+            );
+        }
+
+        let out_lo = _mm256_and_si256(idx_lo, self.leaf_mask_8);
+        let out_hi = _mm256_and_si256(idx_hi, self.leaf_mask_8);
+        combine_si256_to_si512(out_lo, out_hi)
+    }
+
+    /// Evaluates 16 consecutive rows using gather-free contiguous loads from the L1d transposed
+    /// column-major buffer `cm_ptr` (`col_stride == vec_rows`) for levels `0..min(D, 3)`, and
+    /// hands off to `eval_16_leaves_from_lvl3` on `base_ptr` for levels `3..D` (`D >= 4`).
+    ///
+    /// # Safety
+    /// Caller guarantees:
+    /// - Upfront assert verified every materialized `arr.features[1..(1 << D)] < n_cols`.
+    /// - `cm_ptr` derives from a live `&[f32]` of length `>= n_cols * vec_rows` with `lr + 16 <= vec_rows`.
+    /// - When `D >= 4`, `base_ptr` derives from a live `&[f32]` covering `>= 16 * n_cols` elements
+    ///   and `16 * n_cols <= i32::MAX as usize`.
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    #[allow(unsafe_code)]
+    unsafe fn eval_16_leaves_top3_cm<const D: usize, const MIXED_DEF: bool>(
+        &self,
+        arr: &FlatArrayTreeF32,
+        cm_ptr: *const f32,
+        vec_rows: usize,
+        lr: usize,
+        base_ptr: *const f32,
+        row_offsets: __m512i,
+    ) -> __m512i {
+        // Level 0 (h = 1): single contiguous 512-bit column load.
+        let f1 = arr.features[1] as usize;
+        // SAFETY: Upfront assert verified every materialized arr.features[1..8] < n_cols; cm_buf
+        // was initialized for n_cols * vec_rows f32s, and lr + 16 <= vec_rows, so
+        // feat * vec_rows + lr .. + 16 lies strictly within cm_buf's live provenance.
+        let p1 = unsafe { cm_ptr.add(f1 * vec_rows + lr) };
+        let v0 = loadu_f32x16(p1);
+        let k0 = cmp_go_right_mask_const_512::<MIXED_DEF>(
+            v0,
+            _mm512_set1_ps(arr.thresholds[1]),
+            arr.def_right_mask[1] != 0,
+        );
+        if D == 1 {
+            let zero = _mm512_setzero_si512();
+            return _mm512_mask_add_epi32(zero, k0, zero, _mm512_set1_epi32(1));
+        }
+
+        // Level 1 (h = 2, 3): two contiguous column loads + 1 masked blend.
+        let f2 = arr.features[2] as usize;
+        let f3 = arr.features[3] as usize;
+        // SAFETY: Upfront assert verified arr.features[2] < n_cols and lr + 16 <= vec_rows within cm_buf.
+        let p2 = unsafe { cm_ptr.add(f2 * vec_rows + lr) };
+        let v2 = loadu_f32x16(p2);
+        let v3 = if f3 == f2 {
+            v2
+        } else {
+            // SAFETY: Upfront assert verified arr.features[3] < n_cols and lr + 16 <= vec_rows within cm_buf.
+            let p3 = unsafe { cm_ptr.add(f3 * vec_rows + lr) };
+            loadu_f32x16(p3)
+        };
+        let v1 = mask_blend_ps_512(k0, v2, v3);
+        let t_l1 = mask_blend_ps_512(
+            k0,
+            _mm512_set1_ps(arr.thresholds[2]),
+            _mm512_set1_ps(arr.thresholds[3]),
+        );
+        let dr_l1: __mmask16 = if MIXED_DEF {
+            (if arr.def_right_mask[2] != 0 { !k0 } else { 0 })
+                | (if arr.def_right_mask[3] != 0 { k0 } else { 0 })
+        } else {
+            0
+        };
+        let k1 = cmp_go_right_mask_var_512::<MIXED_DEF>(v1, t_l1, dr_l1);
+        if D == 2 {
+            let zero = _mm512_setzero_si512();
+            let s = _mm512_mask_add_epi32(zero, k0, zero, _mm512_set1_epi32(2));
+            return _mm512_mask_add_epi32(s, k1, s, _mm512_set1_epi32(1));
+        }
+
+        // Level 2 (h = 4, 5, 6, 7): four contiguous column loads + 3 binary blends.
+        let f4 = arr.features[4] as usize;
+        let f5 = arr.features[5] as usize;
+        let f6 = arr.features[6] as usize;
+        let f7 = arr.features[7] as usize;
+        // SAFETY: Upfront assert verified arr.features[4] < n_cols and lr + 16 <= vec_rows within cm_buf.
+        let p4 = unsafe { cm_ptr.add(f4 * vec_rows + lr) };
+        let v4 = loadu_f32x16(p4);
+        let v5 = if f5 == f4 {
+            v4
+        } else {
+            // SAFETY: Upfront assert verified arr.features[5] < n_cols and lr + 16 <= vec_rows within cm_buf.
+            let p5 = unsafe { cm_ptr.add(f5 * vec_rows + lr) };
+            loadu_f32x16(p5)
+        };
+        let v6 = if f6 == f4 {
+            v4
+        } else if f6 == f5 {
+            v5
+        } else {
+            // SAFETY: Upfront assert verified arr.features[6] < n_cols and lr + 16 <= vec_rows within cm_buf.
+            let p6 = unsafe { cm_ptr.add(f6 * vec_rows + lr) };
+            loadu_f32x16(p6)
+        };
+        let v7 = if f7 == f6 {
+            v6
+        } else if f7 == f4 {
+            v4
+        } else if f7 == f5 {
+            v5
+        } else {
+            // SAFETY: Upfront assert verified arr.features[7] < n_cols and lr + 16 <= vec_rows within cm_buf.
+            let p7 = unsafe { cm_ptr.add(f7 * vec_rows + lr) };
+            loadu_f32x16(p7)
+        };
+        let v45 = mask_blend_ps_512(k1, v4, v5);
+        let v67 = mask_blend_ps_512(k1, v6, v7);
+        let v2_sel = mask_blend_ps_512(k0, v45, v67);
+        let t45 = mask_blend_ps_512(
+            k1,
+            _mm512_set1_ps(arr.thresholds[4]),
+            _mm512_set1_ps(arr.thresholds[5]),
+        );
+        let t67 = mask_blend_ps_512(
+            k1,
+            _mm512_set1_ps(arr.thresholds[6]),
+            _mm512_set1_ps(arr.thresholds[7]),
+        );
+        let t_l2 = mask_blend_ps_512(k0, t45, t67);
+        let dr_l2: __mmask16 = if MIXED_DEF {
+            let dr45 = (if arr.def_right_mask[4] != 0 { !k1 } else { 0 })
+                | (if arr.def_right_mask[5] != 0 { k1 } else { 0 });
+            let dr67 = (if arr.def_right_mask[6] != 0 { !k1 } else { 0 })
+                | (if arr.def_right_mask[7] != 0 { k1 } else { 0 });
+            (dr45 & !k0) | (dr67 & k0)
+        } else {
+            0
+        };
+        let k2 = cmp_go_right_mask_var_512::<MIXED_DEF>(v2_sel, t_l2, dr_l2);
+
+        if D == 3 {
+            let zero = _mm512_setzero_si512();
+            let mut slot = _mm512_mask_add_epi32(zero, k0, zero, _mm512_set1_epi32(4));
+            slot = _mm512_mask_add_epi32(slot, k1, slot, _mm512_set1_epi32(2));
+            slot = _mm512_mask_add_epi32(slot, k2, slot, _mm512_set1_epi32(1));
+            return slot;
+        }
+
+        let mut idx = _mm512_set1_epi32(8);
+        idx = _mm512_mask_add_epi32(idx, k0, idx, _mm512_set1_epi32(4));
+        idx = _mm512_mask_add_epi32(idx, k1, idx, _mm512_set1_epi32(2));
+        idx = _mm512_mask_add_epi32(idx, k2, idx, _mm512_set1_epi32(1));
+        let idx_lo = _mm512_castsi512_si256(idx);
+        let idx_hi = _mm512_extracti64x4_epi64::<1>(idx);
+        // SAFETY: `idx_lo` and `idx_hi` hold lanes in `8..16`, and caller verified `base_ptr`
+        // covers `16 * n_cols <= i32::MAX` with every materialized `arr.features < n_cols`.
+        unsafe {
+            self.eval_16_leaves_from_lvl3::<D, MIXED_DEF>(base_ptr, row_offsets, idx_lo, idx_hi)
+        }
     }
 
     /// Evaluates 8 consecutive `RowMajor<f32>` rows across levels `0..D` (`1 <= D <= 6`) via
@@ -6019,12 +6438,18 @@ pub(super) fn eval_oblivious_cm_multi_channel<M: MatrixRows>(
 }
 
 /// 2D L1d-batched AVX-512 `16x f32` evaluator for pure-numerical [`ObliviousTree`] tiles on
-/// `RowMajor<f32>` (8-tree L1d batching) or `ColMajor<f32>` (zero-gather streaming).
-/// Returns `true` if handled via AVX-512, or `false` if caller should fall back.
+/// `RowMajor<f32>` (8-tree L1d batching) or `ColMajor<f32>` (zero-gather streaming), using
+/// precompiled `plan_trees` when available and routing vector-leaf `K <= 128` tiles through the
+/// 64-row L1d-fused accumulator / `Softmax` kernel (skipping upfront `tile_out` pre-fill).
+///
+/// Returns `true` if handled via AVX-512, or `false` if caller should fall back (leaving
+/// `tile_out` untouched so the caller can initialize `base_scores` and run fallback).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn eval_tile_oblivious_avx512<M: MatrixRows>(
     trees: &[ObliviousTree],
+    plan_trees: Option<&[ObliviousTreeF32]>,
     leaf_vector_dim: u32,
+    base_scores: &[f64],
     post_transform: PostTransform,
     raw_margin: bool,
     matrix: &M,
@@ -6038,10 +6463,38 @@ pub(super) fn eval_tile_oblivious_avx512<M: MatrixRows>(
         return false;
     }
     let is_vector = leaf_vector_dim > 1;
+    let fused_cap = if is_vector && num_outputs <= 128 {
+        fused_softmax_sub_tile_cap(num_outputs)
+    } else {
+        0
+    };
 
     if let Some((data, n_cols)) = matrix.row_major_f32()
         && n_cols <= AVX512_MAX_GATHER_COLS
     {
+        if fused_cap >= 16 {
+            eval_oblivious_vector_fused_rm_avx512(
+                trees,
+                plan_trees,
+                base_scores,
+                post_transform,
+                raw_margin,
+                data,
+                n_cols,
+                row_start,
+                tile_out,
+                num_outputs,
+                fused_cap,
+            );
+            return true;
+        }
+        if num_outputs == 1 {
+            tile_out.fill(base_scores[0]);
+        } else {
+            for row_slice in tile_out.chunks_exact_mut(num_outputs) {
+                row_slice.copy_from_slice(base_scores);
+            }
+        }
         let sub_tile = avx2_f32_l1d_sub_tile(n_cols, num_outputs);
         let mut batch_arrs = [ObliviousTreeF32::empty(); OBLIVIOUS_AVX2_TREE_BATCH];
         let mut batch_idx = [0usize; OBLIVIOUS_AVX2_TREE_BATCH];
@@ -6074,7 +6527,9 @@ pub(super) fn eval_tile_oblivious_avx512<M: MatrixRows>(
                 {
                     break;
                 }
-                batch_arrs[batch_len].load_from_oblivious(tree);
+                if plan_trees.is_none() {
+                    batch_arrs[batch_len].load_from_oblivious(tree);
+                }
                 batch_idx[batch_len] = t;
                 batch_bytes = batch_bytes.saturating_add(next_bytes);
                 batch_len += 1;
@@ -6082,19 +6537,16 @@ pub(super) fn eval_tile_oblivious_avx512<M: MatrixRows>(
             if batch_len == 1 || tile_rows <= sub_tile {
                 for b in 0..batch_len {
                     let t = batch_idx[b];
+                    let arr_ref = match plan_trees {
+                        Some(pt) => &pt[t],
+                        None => &batch_arrs[b],
+                    };
                     let lv = trees[t].leaf_values();
                     if num_outputs == 1 {
-                        eval_oblivious_rm_scalar(
-                            &batch_arrs[b],
-                            lv,
-                            data,
-                            n_cols,
-                            row_start,
-                            tile_out,
-                        );
+                        eval_oblivious_rm_scalar(arr_ref, lv, data, n_cols, row_start, tile_out);
                     } else if is_vector {
                         eval_oblivious_rm_vector(
-                            &batch_arrs[b],
+                            arr_ref,
                             lv,
                             data,
                             n_cols,
@@ -6104,7 +6556,7 @@ pub(super) fn eval_tile_oblivious_avx512<M: MatrixRows>(
                         );
                     } else {
                         eval_oblivious_rm_multi_channel(
-                            &batch_arrs[b],
+                            arr_ref,
                             lv,
                             data,
                             n_cols,
@@ -6123,10 +6575,14 @@ pub(super) fn eval_tile_oblivious_avx512<M: MatrixRows>(
                         &mut tile_out[sub_off * num_outputs..(sub_off + sub_len) * num_outputs];
                     for b in 0..batch_len {
                         let t = batch_idx[b];
+                        let arr_ref = match plan_trees {
+                            Some(pt) => &pt[t],
+                            None => &batch_arrs[b],
+                        };
                         let lv = trees[t].leaf_values();
                         if num_outputs == 1 {
                             eval_oblivious_rm_scalar(
-                                &batch_arrs[b],
+                                arr_ref,
                                 lv,
                                 data,
                                 n_cols,
@@ -6135,7 +6591,7 @@ pub(super) fn eval_tile_oblivious_avx512<M: MatrixRows>(
                             );
                         } else if is_vector {
                             eval_oblivious_rm_vector(
-                                &batch_arrs[b],
+                                arr_ref,
                                 lv,
                                 data,
                                 n_cols,
@@ -6145,7 +6601,7 @@ pub(super) fn eval_tile_oblivious_avx512<M: MatrixRows>(
                             );
                         } else {
                             eval_oblivious_rm_multi_channel(
-                                &batch_arrs[b],
+                                arr_ref,
                                 lv,
                                 data,
                                 n_cols,
@@ -6174,6 +6630,28 @@ pub(super) fn eval_tile_oblivious_avx512<M: MatrixRows>(
     }
 
     if matrix.col_major_f32_col(0).is_some() {
+        if fused_cap >= 16 {
+            eval_oblivious_vector_fused_cm_avx512(
+                trees,
+                plan_trees,
+                base_scores,
+                post_transform,
+                raw_margin,
+                matrix,
+                row_start,
+                tile_out,
+                num_outputs,
+                fused_cap,
+            );
+            return true;
+        }
+        if num_outputs == 1 {
+            tile_out.fill(base_scores[0]);
+        } else {
+            for row_slice in tile_out.chunks_exact_mut(num_outputs) {
+                row_slice.copy_from_slice(base_scores);
+            }
+        }
         let sub_tile = oblivious_col_major_f32_l1d_sub_tile(num_outputs);
         let mut batch_arrs = [ObliviousTreeF32::empty(); OBLIVIOUS_AVX2_TREE_BATCH];
         let mut batch_idx = [0usize; OBLIVIOUS_AVX2_TREE_BATCH];
@@ -6206,7 +6684,9 @@ pub(super) fn eval_tile_oblivious_avx512<M: MatrixRows>(
                 {
                     break;
                 }
-                batch_arrs[batch_len].load_from_oblivious(tree);
+                if plan_trees.is_none() {
+                    batch_arrs[batch_len].load_from_oblivious(tree);
+                }
                 batch_idx[batch_len] = t;
                 batch_bytes = batch_bytes.saturating_add(next_bytes);
                 batch_len += 1;
@@ -6214,12 +6694,16 @@ pub(super) fn eval_tile_oblivious_avx512<M: MatrixRows>(
             if batch_len == 1 || tile_rows <= sub_tile {
                 for b in 0..batch_len {
                     let t = batch_idx[b];
+                    let arr_ref = match plan_trees {
+                        Some(pt) => &pt[t],
+                        None => &batch_arrs[b],
+                    };
                     let lv = trees[t].leaf_values();
                     if num_outputs == 1 {
-                        eval_oblivious_cm_scalar(&batch_arrs[b], lv, matrix, row_start, tile_out);
+                        eval_oblivious_cm_scalar(arr_ref, lv, matrix, row_start, tile_out);
                     } else if is_vector {
                         eval_oblivious_cm_vector(
-                            &batch_arrs[b],
+                            arr_ref,
                             lv,
                             matrix,
                             row_start,
@@ -6228,7 +6712,7 @@ pub(super) fn eval_tile_oblivious_avx512<M: MatrixRows>(
                         );
                     } else {
                         eval_oblivious_cm_multi_channel(
-                            &batch_arrs[b],
+                            arr_ref,
                             lv,
                             matrix,
                             row_start,
@@ -6246,10 +6730,14 @@ pub(super) fn eval_tile_oblivious_avx512<M: MatrixRows>(
                         &mut tile_out[sub_off * num_outputs..(sub_off + sub_len) * num_outputs];
                     for b in 0..batch_len {
                         let t = batch_idx[b];
+                        let arr_ref = match plan_trees {
+                            Some(pt) => &pt[t],
+                            None => &batch_arrs[b],
+                        };
                         let lv = trees[t].leaf_values();
                         if num_outputs == 1 {
                             eval_oblivious_cm_scalar(
-                                &batch_arrs[b],
+                                arr_ref,
                                 lv,
                                 matrix,
                                 row_start + sub_off,
@@ -6257,7 +6745,7 @@ pub(super) fn eval_tile_oblivious_avx512<M: MatrixRows>(
                             );
                         } else if is_vector {
                             eval_oblivious_cm_vector(
-                                &batch_arrs[b],
+                                arr_ref,
                                 lv,
                                 matrix,
                                 row_start + sub_off,
@@ -6266,7 +6754,7 @@ pub(super) fn eval_tile_oblivious_avx512<M: MatrixRows>(
                             );
                         } else {
                             eval_oblivious_cm_multi_channel(
-                                &batch_arrs[b],
+                                arr_ref,
                                 lv,
                                 matrix,
                                 row_start + sub_off,
@@ -7817,6 +8305,2405 @@ pub(super) fn eval_cm_leaf_batch_oblivious<M: MatrixRows>(
             num_trees,
             tree_col_start,
         );
+    }
+}
+
+// ============================================================================
+// WP-6B-2: CompiledPredictPlan, Top-3 L1d Transpose & Fused Vector-Leaf Softmax
+// ============================================================================
+
+/// Unmasked 16x16 transposed leaf-ID row writer (`512b` when `batch_len == 16`, else `256b` +
+/// exact scalar slice copy — zero `_mm512_mask_storeu_epi32`).
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+fn store_transposed_leaf_rows_unmasked(
+    cols: &[__m512i; 16],
+    n_rows_to_store: usize,
+    batch_len: usize,
+    chunk_leaves: &mut [u32],
+    lr: usize,
+    num_trees: usize,
+    tree_col_start: usize,
+) {
+    if batch_len == 16 {
+        for (lane, &row_v) in cols[..n_rows_to_store].iter().enumerate() {
+            let off = (lr + lane) * num_trees + tree_col_start;
+            storeu_u32x16(
+                (&mut chunk_leaves[off..off + 16]).try_into().unwrap(),
+                row_v,
+            );
+        }
+    } else {
+        let mut tmp = [0u32; 16];
+        for (lane, &row_v) in cols[..n_rows_to_store].iter().enumerate() {
+            storeu_u32x16(&mut tmp, row_v);
+            let off = (lr + lane) * num_trees + tree_col_start;
+            chunk_leaves[off..off + batch_len].copy_from_slice(&tmp[..batch_len]);
+        }
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[inline(never)]
+#[allow(unsafe_code, clippy::too_many_arguments)]
+unsafe fn eval_rm_leaf_batch_flat_planned_impl<const MIXED_DEF: bool>(
+    arrs: &[FlatArrayTreeF32],
+    metas: &[CompiledFlatTreeMeta],
+    data: &[f32],
+    n_cols: usize,
+    row_start: usize,
+    chunk_leaves: &mut [u32],
+    num_trees: usize,
+    tree_col_start: usize,
+) {
+    let batch_len = arrs.len();
+    let chunk_rows = chunk_leaves.len() / num_trees;
+    let tile_data = &data[row_start * n_cols..(row_start + chunk_rows) * n_cols];
+    let tile_ptr = tile_data.as_ptr();
+    let row_offsets = row_offsets_16(n_cols);
+    let zero = _mm512_setzero_si512();
+
+    let tables: [ArrayTables512; 16] = core::array::from_fn(|b| {
+        if b < batch_len {
+            match metas[b].depth_tag {
+                1 => ArrayTables512::load::<1, MIXED_DEF>(&arrs[b], row_offsets),
+                2 => ArrayTables512::load::<2, MIXED_DEF>(&arrs[b], row_offsets),
+                3 => ArrayTables512::load::<3, MIXED_DEF>(&arrs[b], row_offsets),
+                4 => ArrayTables512::load::<4, MIXED_DEF>(&arrs[b], row_offsets),
+                5 => ArrayTables512::load::<5, MIXED_DEF>(&arrs[b], row_offsets),
+                _ => ArrayTables512::load::<6, MIXED_DEF>(&arrs[b], row_offsets),
+            }
+        } else {
+            ArrayTables512::load::<1, false>(&arrs[0], row_offsets)
+        }
+    });
+
+    let mut lr = 0usize;
+    let mut row_off = 0usize;
+    while lr + 16 <= chunk_rows {
+        // SAFETY: `row_off + 16 * n_cols <= tile_data.len()`.
+        let base = unsafe { tile_ptr.add(row_off) };
+        let mut cols = [zero; 16];
+        for b in 0..batch_len {
+            // SAFETY: Caller verified `16 * n_cols <= i32::MAX` and feature bounds.
+            cols[b] = unsafe {
+                eval_16_flat_lids::<MIXED_DEF>(
+                    &tables[b],
+                    &metas[b].slot_lids,
+                    metas[b].depth_tag as usize,
+                    base,
+                    row_offsets,
+                )
+            };
+        }
+        transpose_u32_16x16(&mut cols);
+        store_transposed_leaf_rows_unmasked(
+            &cols,
+            16,
+            batch_len,
+            chunk_leaves,
+            lr,
+            num_trees,
+            tree_col_start,
+        );
+        lr += 16;
+        row_off += 16 * n_cols;
+    }
+    let rem = chunk_rows - lr;
+    if rem > 0 {
+        let k_tail: __mmask16 = (1u16 << rem) - 1;
+        // SAFETY: `row_off + rem * n_cols <= tile_data.len()`.
+        let base = unsafe { tile_ptr.add(row_off) };
+        let mut cols = [zero; 16];
+        for b in 0..batch_len {
+            // SAFETY: `k_tail` enables strictly lanes `0..rem`.
+            cols[b] = unsafe {
+                eval_tail_flat_lids::<MIXED_DEF>(
+                    &tables[b],
+                    &metas[b].slot_lids,
+                    metas[b].depth_tag as usize,
+                    base,
+                    row_offsets,
+                    k_tail,
+                )
+            };
+        }
+        transpose_u32_16x16(&mut cols);
+        store_transposed_leaf_rows_unmasked(
+            &cols,
+            rem,
+            batch_len,
+            chunk_leaves,
+            lr,
+            num_trees,
+            tree_col_start,
+        );
+    }
+}
+
+#[allow(unsafe_code, clippy::too_many_arguments)]
+pub(super) fn eval_rm_leaf_batch_flat_planned(
+    arrs: &[FlatArrayTreeF32],
+    metas: &[CompiledFlatTreeMeta],
+    any_default_right: bool,
+    data: &[f32],
+    n_cols: usize,
+    row_start: usize,
+    chunk_leaves: &mut [u32],
+    num_trees: usize,
+    tree_col_start: usize,
+) {
+    assert!(is_avx512_available());
+    let batch_len = arrs.len();
+    assert!((1..=16).contains(&batch_len) && metas.len() == batch_len);
+    assert!(
+        num_trees >= 1
+            && tree_col_start + batch_len <= num_trees
+            && chunk_leaves.len().is_multiple_of(num_trees)
+    );
+    assert!(n_cols <= AVX512_MAX_GATHER_COLS);
+    let chunk_rows = chunk_leaves.len() / num_trees;
+    assert!(
+        row_start
+            .checked_add(chunk_rows)
+            .and_then(|end| end.checked_mul(n_cols))
+            .is_some_and(|n| n <= data.len())
+    );
+    for meta in metas {
+        assert!((1..=ARRAY_TREE_MAX_DEPTH as u8).contains(&meta.depth_tag));
+    }
+    if any_default_right {
+        // SAFETY: Runtime AVX-512 support and all bounds verified above.
+        unsafe {
+            eval_rm_leaf_batch_flat_planned_impl::<true>(
+                arrs,
+                metas,
+                data,
+                n_cols,
+                row_start,
+                chunk_leaves,
+                num_trees,
+                tree_col_start,
+            );
+        }
+    } else {
+        // SAFETY: Runtime AVX-512 support and all bounds verified above.
+        unsafe {
+            eval_rm_leaf_batch_flat_planned_impl::<false>(
+                arrs,
+                metas,
+                data,
+                n_cols,
+                row_start,
+                chunk_leaves,
+                num_trees,
+                tree_col_start,
+            );
+        }
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[inline(never)]
+#[allow(unsafe_code, clippy::too_many_arguments)]
+unsafe fn eval_rm_leaf_batch_oblivious_slice_impl<const D: usize, const MIXED_DEF: bool>(
+    arrs: &[ObliviousTreeF32],
+    data: &[f32],
+    n_cols: usize,
+    row_start: usize,
+    chunk_leaves: &mut [u32],
+    num_trees: usize,
+    tree_col_start: usize,
+) {
+    let batch_len = arrs.len();
+    let chunk_rows = chunk_leaves.len() / num_trees;
+    let tile_data = &data[row_start * n_cols..(row_start + chunk_rows) * n_cols];
+    let tile_ptr = tile_data.as_ptr();
+    let row_offsets_8 = row_offsets_8(n_cols);
+    let zero = _mm512_setzero_si512();
+    let stride8 = 8 * n_cols;
+
+    let mut lr = 0usize;
+    let mut row_off = 0usize;
+    while lr + 16 <= chunk_rows {
+        // SAFETY: `row_off + 16 * n_cols <= tile_data.len()`.
+        let base_lo = unsafe { tile_ptr.add(row_off) };
+        // SAFETY: `row_off + 16 * n_cols <= tile_data.len()`.
+        let base_hi = unsafe { tile_ptr.add(row_off + stride8) };
+        let mut cols = [zero; 16];
+        for b in 0..batch_len {
+            cols[b] = if D > 0 {
+                // SAFETY: Caller verified `16 * n_cols <= i32::MAX` and feature bounds.
+                unsafe {
+                    eval_oblivious_rm_16::<D, MIXED_DEF>(&arrs[b], base_lo, base_hi, row_offsets_8)
+                }
+            } else if arrs[b].depth == 0 {
+                zero
+            } else {
+                // SAFETY: Same contract.
+                unsafe {
+                    eval_oblivious_rm_16::<0, MIXED_DEF>(&arrs[b], base_lo, base_hi, row_offsets_8)
+                }
+            };
+        }
+        transpose_u32_16x16(&mut cols);
+        store_transposed_leaf_rows_unmasked(
+            &cols,
+            16,
+            batch_len,
+            chunk_leaves,
+            lr,
+            num_trees,
+            tree_col_start,
+        );
+        lr += 16;
+        row_off += 16 * n_cols;
+    }
+    let rem = chunk_rows - lr;
+    if rem > 0 {
+        let k_tail: __mmask16 = (1u16 << rem) - 1;
+        // SAFETY: `row_off + rem * n_cols <= tile_data.len()`.
+        let base = unsafe { tile_ptr.add(row_off) };
+        let mut cols = [zero; 16];
+        for b in 0..batch_len {
+            cols[b] = if D > 0 {
+                // SAFETY: `k_tail` enables strictly lanes `0..rem`.
+                unsafe {
+                    eval_oblivious_rm_tail::<D, MIXED_DEF>(
+                        &arrs[b],
+                        base,
+                        n_cols,
+                        row_offsets_8,
+                        k_tail,
+                        rem,
+                    )
+                }
+            } else if arrs[b].depth == 0 {
+                zero
+            } else {
+                // SAFETY: Same contract.
+                unsafe {
+                    eval_oblivious_rm_tail::<0, MIXED_DEF>(
+                        &arrs[b],
+                        base,
+                        n_cols,
+                        row_offsets_8,
+                        k_tail,
+                        rem,
+                    )
+                }
+            };
+        }
+        transpose_u32_16x16(&mut cols);
+        store_transposed_leaf_rows_unmasked(
+            &cols,
+            rem,
+            batch_len,
+            chunk_leaves,
+            lr,
+            num_trees,
+            tree_col_start,
+        );
+    }
+}
+
+type OblRmLeafSliceFn =
+    unsafe fn(&[ObliviousTreeF32], &[f32], usize, usize, &mut [u32], usize, usize);
+
+#[allow(unsafe_code, clippy::too_many_arguments)]
+pub(super) fn eval_rm_leaf_batch_oblivious_slice(
+    arrs: &[ObliviousTreeF32],
+    uniform_depth: usize,
+    any_default_right: bool,
+    data: &[f32],
+    n_cols: usize,
+    row_start: usize,
+    chunk_leaves: &mut [u32],
+    num_trees: usize,
+    tree_col_start: usize,
+) {
+    assert!(is_avx512_available());
+    let batch_len = arrs.len();
+    assert!((1..=16).contains(&batch_len));
+    assert!(
+        num_trees >= 1
+            && tree_col_start + batch_len <= num_trees
+            && chunk_leaves.len().is_multiple_of(num_trees)
+    );
+    assert!(n_cols <= AVX512_MAX_GATHER_COLS);
+    let chunk_rows = chunk_leaves.len() / num_trees;
+    assert!(
+        row_start
+            .checked_add(chunk_rows)
+            .and_then(|end| end.checked_mul(n_cols))
+            .is_some_and(|n| n <= data.len())
+    );
+    for arr in arrs {
+        assert!(arr.depth <= MAX_OBLIVIOUS_DEPTH);
+        if uniform_depth > 0 {
+            assert_eq!(arr.depth, uniform_depth);
+        }
+        for &feat in &arr.features[..arr.depth] {
+            assert!((feat as usize) < n_cols);
+        }
+    }
+    let f: OblRmLeafSliceFn = match (uniform_depth, any_default_right) {
+        (1, false) => eval_rm_leaf_batch_oblivious_slice_impl::<1, false>,
+        (1, true) => eval_rm_leaf_batch_oblivious_slice_impl::<1, true>,
+        (2, false) => eval_rm_leaf_batch_oblivious_slice_impl::<2, false>,
+        (2, true) => eval_rm_leaf_batch_oblivious_slice_impl::<2, true>,
+        (3, false) => eval_rm_leaf_batch_oblivious_slice_impl::<3, false>,
+        (3, true) => eval_rm_leaf_batch_oblivious_slice_impl::<3, true>,
+        (4, false) => eval_rm_leaf_batch_oblivious_slice_impl::<4, false>,
+        (4, true) => eval_rm_leaf_batch_oblivious_slice_impl::<4, true>,
+        (5, false) => eval_rm_leaf_batch_oblivious_slice_impl::<5, false>,
+        (5, true) => eval_rm_leaf_batch_oblivious_slice_impl::<5, true>,
+        (6, false) => eval_rm_leaf_batch_oblivious_slice_impl::<6, false>,
+        (6, true) => eval_rm_leaf_batch_oblivious_slice_impl::<6, true>,
+        (7, false) => eval_rm_leaf_batch_oblivious_slice_impl::<7, false>,
+        (7, true) => eval_rm_leaf_batch_oblivious_slice_impl::<7, true>,
+        (8, false) => eval_rm_leaf_batch_oblivious_slice_impl::<8, false>,
+        (8, true) => eval_rm_leaf_batch_oblivious_slice_impl::<8, true>,
+        (_, false) => eval_rm_leaf_batch_oblivious_slice_impl::<0, false>,
+        (_, true) => eval_rm_leaf_batch_oblivious_slice_impl::<0, true>,
+    };
+    // SAFETY: Runtime support for avx512f+avx512dq+avx512vl and all bounds verified above.
+    unsafe {
+        f(
+            arrs,
+            data,
+            n_cols,
+            row_start,
+            chunk_leaves,
+            num_trees,
+            tree_col_start,
+        );
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[inline(never)]
+#[allow(unsafe_code, clippy::too_many_arguments)]
+unsafe fn eval_cm_leaf_batch_oblivious_slice_impl<const D: usize, const MIXED_DEF: bool>(
+    arrs: &[ObliviousTreeF32],
+    cols_batch: &[[&[f32]; MAX_OBLIVIOUS_DEPTH]; 16],
+    chunk_leaves: &mut [u32],
+    num_trees: usize,
+    tree_col_start: usize,
+) {
+    let batch_len = arrs.len();
+    let chunk_rows = chunk_leaves.len() / num_trees;
+    let zero = _mm512_setzero_si512();
+    let mut lr = 0usize;
+    while lr + 16 <= chunk_rows {
+        let mut cols = [zero; 16];
+        for b in 0..batch_len {
+            cols[b] = if D > 0 {
+                // SAFETY: `lr + 16 <= chunk_rows == cols_batch[b][lvl].len()`.
+                unsafe { eval_oblivious_cm_16::<D, MIXED_DEF>(&arrs[b], &cols_batch[b], lr) }
+            } else if arrs[b].depth == 0 {
+                zero
+            } else {
+                // SAFETY: Same contract.
+                unsafe { eval_oblivious_cm_16::<0, MIXED_DEF>(&arrs[b], &cols_batch[b], lr) }
+            };
+        }
+        transpose_u32_16x16(&mut cols);
+        store_transposed_leaf_rows_unmasked(
+            &cols,
+            16,
+            batch_len,
+            chunk_leaves,
+            lr,
+            num_trees,
+            tree_col_start,
+        );
+        lr += 16;
+    }
+    let rem = chunk_rows - lr;
+    if rem > 0 {
+        let k_tail: __mmask16 = (1u16 << rem) - 1;
+        let mut cols = [zero; 16];
+        for b in 0..batch_len {
+            cols[b] = if D > 0 {
+                // SAFETY: `k_tail` enables strictly lanes `0..rem`.
+                unsafe {
+                    eval_oblivious_cm_tail::<D, MIXED_DEF>(&arrs[b], &cols_batch[b], lr, k_tail)
+                }
+            } else if arrs[b].depth == 0 {
+                zero
+            } else {
+                // SAFETY: Same contract.
+                unsafe {
+                    eval_oblivious_cm_tail::<0, MIXED_DEF>(&arrs[b], &cols_batch[b], lr, k_tail)
+                }
+            };
+        }
+        transpose_u32_16x16(&mut cols);
+        store_transposed_leaf_rows_unmasked(
+            &cols,
+            rem,
+            batch_len,
+            chunk_leaves,
+            lr,
+            num_trees,
+            tree_col_start,
+        );
+    }
+}
+
+type OblCmLeafSliceFn =
+    unsafe fn(&[ObliviousTreeF32], &[[&[f32]; MAX_OBLIVIOUS_DEPTH]; 16], &mut [u32], usize, usize);
+
+#[allow(unsafe_code, clippy::too_many_arguments)]
+pub(super) fn eval_cm_leaf_batch_oblivious_slice<M: MatrixRows>(
+    arrs: &[ObliviousTreeF32],
+    uniform_depth: usize,
+    any_default_right: bool,
+    matrix: &M,
+    row_start: usize,
+    chunk_leaves: &mut [u32],
+    num_trees: usize,
+    tree_col_start: usize,
+) {
+    assert!(is_avx512_available());
+    let batch_len = arrs.len();
+    assert!((1..=16).contains(&batch_len));
+    assert!(
+        num_trees >= 1
+            && tree_col_start + batch_len <= num_trees
+            && chunk_leaves.len().is_multiple_of(num_trees)
+    );
+    let chunk_rows = chunk_leaves.len() / num_trees;
+    let mut cols_batch: [[&[f32]; MAX_OBLIVIOUS_DEPTH]; 16] = [[&[]; MAX_OBLIVIOUS_DEPTH]; 16];
+    for (b, arr) in arrs.iter().enumerate() {
+        assert!(arr.depth <= MAX_OBLIVIOUS_DEPTH);
+        if uniform_depth > 0 {
+            assert_eq!(arr.depth, uniform_depth);
+        }
+        cols_batch[b] = collect_cm_cols(arr, matrix, row_start, chunk_rows);
+    }
+    let f: OblCmLeafSliceFn = match (uniform_depth, any_default_right) {
+        (1, false) => eval_cm_leaf_batch_oblivious_slice_impl::<1, false>,
+        (1, true) => eval_cm_leaf_batch_oblivious_slice_impl::<1, true>,
+        (2, false) => eval_cm_leaf_batch_oblivious_slice_impl::<2, false>,
+        (2, true) => eval_cm_leaf_batch_oblivious_slice_impl::<2, true>,
+        (3, false) => eval_cm_leaf_batch_oblivious_slice_impl::<3, false>,
+        (3, true) => eval_cm_leaf_batch_oblivious_slice_impl::<3, true>,
+        (4, false) => eval_cm_leaf_batch_oblivious_slice_impl::<4, false>,
+        (4, true) => eval_cm_leaf_batch_oblivious_slice_impl::<4, true>,
+        (5, false) => eval_cm_leaf_batch_oblivious_slice_impl::<5, false>,
+        (5, true) => eval_cm_leaf_batch_oblivious_slice_impl::<5, true>,
+        (6, false) => eval_cm_leaf_batch_oblivious_slice_impl::<6, false>,
+        (6, true) => eval_cm_leaf_batch_oblivious_slice_impl::<6, true>,
+        (7, false) => eval_cm_leaf_batch_oblivious_slice_impl::<7, false>,
+        (7, true) => eval_cm_leaf_batch_oblivious_slice_impl::<7, true>,
+        (8, false) => eval_cm_leaf_batch_oblivious_slice_impl::<8, false>,
+        (8, true) => eval_cm_leaf_batch_oblivious_slice_impl::<8, true>,
+        (_, false) => eval_cm_leaf_batch_oblivious_slice_impl::<0, false>,
+        (_, true) => eval_cm_leaf_batch_oblivious_slice_impl::<0, true>,
+    };
+    // SAFETY: Runtime AVX-512 support and all bounds verified above.
+    unsafe {
+        f(arrs, &cols_batch, chunk_leaves, num_trees, tree_col_start);
+    }
+}
+
+/// Evaluates one complete `D in 1..=6` [`FlatArrayTreeF32`] across `vec_rows` (`vec_rows % 16 == 0`)
+/// using Top-3 gather-free loads from `cm_buf` (`col_stride == vec_rows`) + levels `3..D` on `sub_data`.
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[inline(never)]
+#[allow(unsafe_code)]
+unsafe fn eval_scalar_top3_cm_const<const D: usize, const MIXED_DEF: bool>(
+    arr: &FlatArrayTreeF32,
+    cm_buf: &[f32],
+    sub_data: &[f32],
+    n_cols: usize,
+    vec_rows: usize,
+    sub_out: &mut [f64],
+) {
+    debug_assert!(vec_rows.is_multiple_of(16));
+    debug_assert!(sub_out.len() >= vec_rows);
+    let cm_ptr = cm_buf.as_ptr();
+    let sub_ptr = sub_data.as_ptr();
+    let leaves_ptr = arr.leaves.as_ptr();
+    let row_offsets = row_offsets_16(n_cols);
+    let tables = ArrayTables512::load::<D, MIXED_DEF>(arr, row_offsets);
+
+    let mut lr = 0usize;
+    let mut row_off = 0usize;
+    while lr < vec_rows {
+        // SAFETY: `row_off + 16 * n_cols <= sub_data.len()`.
+        let base = unsafe { sub_ptr.add(row_off) };
+        // SAFETY: Caller verified `arr.features < n_cols`, `cm_buf.len() >= n_cols * vec_rows`,
+        // `lr + 16 <= vec_rows`, and `16 * n_cols <= i32::MAX`.
+        let leaf_slots = unsafe {
+            tables.eval_16_leaves_top3_cm::<D, MIXED_DEF>(
+                arr,
+                cm_ptr,
+                vec_rows,
+                lr,
+                base,
+                row_offsets,
+            )
+        };
+        // SAFETY: All 16 lanes are masked to `0..(1 << D) <= arr.leaves.len()`.
+        unsafe {
+            acc_leaves_16(
+                leaves_ptr,
+                leaf_slots,
+                (&mut sub_out[lr..lr + 16]).try_into().unwrap(),
+            );
+        }
+        lr += 16;
+        row_off += 16 * n_cols;
+    }
+}
+
+type EvalScalarTop3CmFn = unsafe fn(&FlatArrayTreeF32, &[f32], &[f32], usize, usize, &mut [f64]);
+
+#[allow(unsafe_code, clippy::too_many_arguments)]
+fn eval_loaded_scalar_top3_cm(
+    arr: &FlatArrayTreeF32,
+    depth: usize,
+    mixed_def: bool,
+    cm_buf: &[f32],
+    sub_data: &[f32],
+    n_cols: usize,
+    vec_rows: usize,
+    sub_out: &mut [f64],
+) {
+    debug_assert!(is_avx512_available());
+    let f: EvalScalarTop3CmFn = match (depth, mixed_def) {
+        (1, false) => eval_scalar_top3_cm_const::<1, false>,
+        (1, true) => eval_scalar_top3_cm_const::<1, true>,
+        (2, false) => eval_scalar_top3_cm_const::<2, false>,
+        (2, true) => eval_scalar_top3_cm_const::<2, true>,
+        (3, false) => eval_scalar_top3_cm_const::<3, false>,
+        (3, true) => eval_scalar_top3_cm_const::<3, true>,
+        (4, false) => eval_scalar_top3_cm_const::<4, false>,
+        (4, true) => eval_scalar_top3_cm_const::<4, true>,
+        (5, false) => eval_scalar_top3_cm_const::<5, false>,
+        (5, true) => eval_scalar_top3_cm_const::<5, true>,
+        (_, false) => eval_scalar_top3_cm_const::<6, false>,
+        (_, true) => eval_scalar_top3_cm_const::<6, true>,
+    };
+    // SAFETY: Caller verified AVX-512 support, `arr.features < n_cols`, `cm_buf` / `sub_data`
+    // lengths, and `vec_rows % 16 == 0`.
+    unsafe { f(arr, cm_buf, sub_data, n_cols, vec_rows, sub_out) };
+}
+
+/// Evaluates one Hybrid Top-6 (`d > 6`) tree with prebuilt `CompactNodeF32` tail across
+/// `vec_rows` (`vec_rows % 16 == 0`, `vec_rows <= HYBRID_SUB_TILE`) using Top-3 gather-free
+/// loads from `cm_buf` + levels `3..6` on `sub_data`.
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[inline(never)]
+#[allow(unsafe_code, clippy::too_many_arguments)]
+unsafe fn eval_hybrid_top3_cm_compact_scalar<const MIXED_DEF: bool, const NO_NAN: bool>(
+    arr: &FlatArrayTreeF32,
+    cont_nodes: &[u32; ARRAY_TREE_MAX_LEAVES],
+    cont_mask: u64,
+    compact: &[CompactNodeF32],
+    cm_buf: &[f32],
+    sub_data: &[f32],
+    n_cols: usize,
+    vec_rows: usize,
+    sub_out: &mut [f64],
+    tile_vals: &mut [f64; HYBRID_SUB_TILE],
+    tail_rows: &mut [u16; HYBRID_SUB_TILE],
+    tail_nodes: &mut [u32; HYBRID_SUB_TILE],
+) {
+    const MASK: usize = HYBRID_SUB_TILE - 1;
+    debug_assert!(vec_rows.is_multiple_of(16) && vec_rows <= HYBRID_SUB_TILE);
+    let cm_ptr = cm_buf.as_ptr();
+    let sub_ptr = sub_data.as_ptr();
+    let leaves_ptr = arr.leaves.as_ptr();
+    let row_offsets = row_offsets_16(n_cols);
+    let tables = ArrayTables512::load::<6, MIXED_DEF>(arr, row_offsets);
+    let mut slots = [0u32; 16];
+
+    if cont_mask == u64::MAX {
+        let mut lr = 0usize;
+        let mut row_off = 0usize;
+        while lr < vec_rows {
+            // SAFETY: `row_off + 16 * n_cols <= sub_data.len()`.
+            let base = unsafe { sub_ptr.add(row_off) };
+            // SAFETY: Caller verified bounds for `cm_buf` and `sub_data`.
+            let leaf_slots = unsafe {
+                tables.eval_16_leaves_top3_cm::<6, MIXED_DEF>(
+                    arr,
+                    cm_ptr,
+                    vec_rows,
+                    lr,
+                    base,
+                    row_offsets,
+                )
+            };
+            storeu_u32x16(&mut slots, leaf_slots);
+            // SAFETY: `base` covers `16 * n_cols` live `f32`s.
+            let ptrs = unsafe { contiguous_row_ptrs16(base, n_cols) };
+            let ids: [usize; 16] = core::array::from_fn(|k| cont_nodes[slots[k] as usize] as usize);
+            // SAFETY: Every `cont_nodes[0..64]` is a validated internal node `< compact.len()`.
+            let vals = unsafe { finish_compact_16_rows::<NO_NAN, true>(compact, ids, ptrs) };
+            add_f64x16_in_place((&mut sub_out[lr..lr + 16]).try_into().unwrap(), &vals);
+            lr += 16;
+            row_off += 16 * n_cols;
+        }
+    } else if cont_mask.count_ones() >= HYBRID_DENSE_FRONTIER_MIN_SLOTS {
+        let mut lr = 0usize;
+        let mut row_off = 0usize;
+        while lr < vec_rows {
+            // SAFETY: `row_off + 16 * n_cols <= sub_data.len()`.
+            let base = unsafe { sub_ptr.add(row_off) };
+            // SAFETY: Caller verified bounds for `cm_buf` and `sub_data`.
+            let leaf_slots = unsafe {
+                tables.eval_16_leaves_top3_cm::<6, MIXED_DEF>(
+                    arr,
+                    cm_ptr,
+                    vec_rows,
+                    lr,
+                    base,
+                    row_offsets,
+                )
+            };
+            storeu_u32x16(&mut slots, leaf_slots);
+            if !any_cont_u32x16(cont_mask, &slots) {
+                // SAFETY: All 16 lanes are masked to `0..64`.
+                unsafe {
+                    acc_leaves_16(
+                        leaves_ptr,
+                        leaf_slots,
+                        (&mut sub_out[lr..lr + 16]).try_into().unwrap(),
+                    );
+                }
+            } else {
+                // SAFETY: `base` covers `16 * n_cols` live `f32`s.
+                let ptrs = unsafe { contiguous_row_ptrs16(base, n_cols) };
+                let ids: [usize; 16] =
+                    core::array::from_fn(|k| cont_nodes[slots[k] as usize] as usize);
+                // SAFETY: Every `cont_nodes[0..64]` is a validated node `< compact.len()`.
+                let vals = unsafe { finish_compact_16_rows::<NO_NAN, false>(compact, ids, ptrs) };
+                add_f64x16_in_place((&mut sub_out[lr..lr + 16]).try_into().unwrap(), &vals);
+            }
+            lr += 16;
+            row_off += 16 * n_cols;
+        }
+    } else {
+        let mut tail_count = 0usize;
+        let mut lr = 0usize;
+        let mut row_off = 0usize;
+        while lr < vec_rows {
+            // SAFETY: `row_off + 16 * n_cols <= sub_data.len()`.
+            let base = unsafe { sub_ptr.add(row_off) };
+            // SAFETY: Caller verified bounds for `cm_buf` and `sub_data`.
+            let leaf_slots = unsafe {
+                tables.eval_16_leaves_top3_cm::<6, MIXED_DEF>(
+                    arr,
+                    cm_ptr,
+                    vec_rows,
+                    lr,
+                    base,
+                    row_offsets,
+                )
+            };
+            storeu_u32x16(&mut slots, leaf_slots);
+            if !any_cont_u32x16(cont_mask, &slots) {
+                let lo8 = _mm512_castsi512_si256(leaf_slots);
+                let hi8 = _mm512_extracti64x4_epi64::<1>(leaf_slots);
+                // SAFETY: Every lane of `lo8` is masked to `0..64`.
+                let v_lo = unsafe { gather_f64x8(lo8, leaves_ptr) };
+                // SAFETY: Every lane of `hi8` is masked to `0..64`.
+                let v_hi = unsafe { gather_f64x8(hi8, leaves_ptr) };
+                storeu_f64x8((&mut tile_vals[lr..lr + 8]).try_into().unwrap(), v_lo);
+                storeu_f64x8((&mut tile_vals[lr + 8..lr + 16]).try_into().unwrap(), v_hi);
+            } else {
+                for (lane, &s) in slots.iter().enumerate() {
+                    let slot = s as usize;
+                    tile_vals[lr + lane] = arr.leaves[slot];
+                    let is_cont = ((cont_mask >> slot) & 1) as usize;
+                    tail_rows[tail_count & MASK] = (lr + lane) as u16;
+                    tail_nodes[tail_count & MASK] = cont_nodes[slot];
+                    tail_count += is_cont;
+                }
+            }
+            lr += 16;
+            row_off += 16 * n_cols;
+        }
+
+        let mut ti = 0usize;
+        while ti + 16 <= tail_count {
+            let local_rows: [usize; 16] = core::array::from_fn(|k| tail_rows[ti + k] as usize);
+            let node_ids: [usize; 16] = core::array::from_fn(|k| tail_nodes[ti + k] as usize);
+            let row_ptrs: [*const f32; 16] = core::array::from_fn(|k| {
+                // SAFETY: Every compacted `local_rows[k] < vec_rows`.
+                unsafe { sub_ptr.add(local_rows[k] * n_cols) }
+            });
+            // SAFETY: Every compacted `node_ids[k]` is a validated internal node `< compact.len()`.
+            let vals =
+                unsafe { finish_compact_16_rows::<NO_NAN, true>(compact, node_ids, row_ptrs) };
+            for k in 0..16 {
+                tile_vals[local_rows[k] & MASK] = vals[k];
+            }
+            ti += 16;
+        }
+        if ti + 8 <= tail_count {
+            let local_rows: [usize; 8] = core::array::from_fn(|k| tail_rows[ti + k] as usize);
+            let node_ids: [usize; 8] = core::array::from_fn(|k| tail_nodes[ti + k] as usize);
+            let row_ptrs: [*const f32; 8] = core::array::from_fn(|k| {
+                // SAFETY: Every compacted `local_rows[k] < vec_rows`.
+                unsafe { sub_ptr.add(local_rows[k] * n_cols) }
+            });
+            // SAFETY: Every compacted `node_ids[k]` is a validated internal node `< compact.len()`.
+            let vals =
+                unsafe { finish_compact_8_rows::<NO_NAN, true>(compact, node_ids, row_ptrs) };
+            for k in 0..8 {
+                tile_vals[local_rows[k] & MASK] = vals[k];
+            }
+            ti += 8;
+        }
+        if ti + 4 <= tail_count {
+            let local_rows: [usize; 4] = core::array::from_fn(|k| tail_rows[ti + k] as usize);
+            let node_ids: [usize; 4] = core::array::from_fn(|k| tail_nodes[ti + k] as usize);
+            let row_ptrs: [*const f32; 4] = core::array::from_fn(|k| {
+                // SAFETY: Every compacted `local_rows[k] < vec_rows`.
+                unsafe { sub_ptr.add(local_rows[k] * n_cols) }
+            });
+            // SAFETY: Every compacted `node_ids[k]` is a validated internal node `< compact.len()`.
+            let vals =
+                unsafe { finish_compact_4_rows::<NO_NAN, true>(compact, node_ids, row_ptrs) };
+            for k in 0..4 {
+                tile_vals[local_rows[k] & MASK] = vals[k];
+            }
+            ti += 4;
+        }
+        while ti < tail_count {
+            let r = tail_rows[ti] as usize;
+            // SAFETY: `r < vec_rows`.
+            let row_ptr = unsafe { sub_ptr.add(r * n_cols) };
+            // SAFETY: `tail_nodes[ti]` is a validated internal node `< compact.len()`.
+            let val = unsafe {
+                finish_compact_1_row::<NO_NAN>(compact, tail_nodes[ti] as usize, row_ptr)
+            };
+            tile_vals[r & MASK] = val;
+            ti += 1;
+        }
+
+        let mut j = 0usize;
+        while j < vec_rows {
+            let v = loadu_f64x8((&tile_vals[j..j + 8]).try_into().unwrap());
+            add_store_f64x8((&mut sub_out[j..j + 8]).try_into().unwrap(), v);
+            j += 8;
+        }
+    }
+}
+
+/// Evaluates one Hybrid Top-6 (`d > 6`) tree with `TreeNode` tail across `vec_rows`
+/// (`vec_rows % 16 == 0`, `vec_rows <= HYBRID_SUB_TILE`) using Top-3 gather-free loads from `cm_buf`.
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[inline(never)]
+#[allow(unsafe_code, clippy::too_many_arguments)]
+unsafe fn eval_hybrid_top3_cm_treenode_scalar<
+    const MIXED_DEF: bool,
+    const TAIL_CMP: u8,
+    const NO_NAN: bool,
+>(
+    arr: &FlatArrayTreeF32,
+    cont_nodes: &[u32; ARRAY_TREE_MAX_LEAVES],
+    cont_mask: u64,
+    nodes: &[TreeNode],
+    cm_buf: &[f32],
+    sub_data: &[f32],
+    n_cols: usize,
+    vec_rows: usize,
+    sub_out: &mut [f64],
+    tile_vals: &mut [f64; HYBRID_SUB_TILE],
+    tail_rows: &mut [u16; HYBRID_SUB_TILE],
+    tail_nodes: &mut [u32; HYBRID_SUB_TILE],
+) {
+    const MASK: usize = HYBRID_SUB_TILE - 1;
+    debug_assert!(vec_rows.is_multiple_of(16) && vec_rows <= HYBRID_SUB_TILE);
+    let cm_ptr = cm_buf.as_ptr();
+    let sub_ptr = sub_data.as_ptr();
+    let leaves_ptr = arr.leaves.as_ptr();
+    let row_offsets = row_offsets_16(n_cols);
+    let tables = ArrayTables512::load::<6, MIXED_DEF>(arr, row_offsets);
+    let mut slots = [0u32; 16];
+
+    if cont_mask == u64::MAX {
+        let mut lr = 0usize;
+        let mut row_off = 0usize;
+        while lr < vec_rows {
+            // SAFETY: `row_off + 16 * n_cols <= sub_data.len()`.
+            let base = unsafe { sub_ptr.add(row_off) };
+            // SAFETY: Caller verified bounds for `cm_buf` and `sub_data`.
+            let leaf_slots = unsafe {
+                tables.eval_16_leaves_top3_cm::<6, MIXED_DEF>(
+                    arr,
+                    cm_ptr,
+                    vec_rows,
+                    lr,
+                    base,
+                    row_offsets,
+                )
+            };
+            storeu_u32x16(&mut slots, leaf_slots);
+            // SAFETY: `base` covers `16 * n_cols` live `f32`s.
+            let ptrs = unsafe { contiguous_row_ptrs16(base, n_cols) };
+            let ids: [usize; 16] = core::array::from_fn(|k| cont_nodes[slots[k] as usize] as usize);
+            // SAFETY: Every `cont_nodes[0..64]` is a validated internal node `< nodes.len()`.
+            let leaves = unsafe {
+                finish_f32_16_leaf_nodes_rows_mode::<TAIL_CMP, true, NO_NAN>(nodes, ids, ptrs)
+            };
+            let vals = leaves.map(|n| n.threshold_or_value);
+            add_f64x16_in_place((&mut sub_out[lr..lr + 16]).try_into().unwrap(), &vals);
+            lr += 16;
+            row_off += 16 * n_cols;
+        }
+    } else if cont_mask.count_ones() >= HYBRID_DENSE_FRONTIER_MIN_SLOTS {
+        let mut lr = 0usize;
+        let mut row_off = 0usize;
+        while lr < vec_rows {
+            // SAFETY: `row_off + 16 * n_cols <= sub_data.len()`.
+            let base = unsafe { sub_ptr.add(row_off) };
+            // SAFETY: Caller verified bounds for `cm_buf` and `sub_data`.
+            let leaf_slots = unsafe {
+                tables.eval_16_leaves_top3_cm::<6, MIXED_DEF>(
+                    arr,
+                    cm_ptr,
+                    vec_rows,
+                    lr,
+                    base,
+                    row_offsets,
+                )
+            };
+            storeu_u32x16(&mut slots, leaf_slots);
+            if !any_cont_u32x16(cont_mask, &slots) {
+                // SAFETY: All 16 lanes are masked to `0..64`.
+                unsafe {
+                    acc_leaves_16(
+                        leaves_ptr,
+                        leaf_slots,
+                        (&mut sub_out[lr..lr + 16]).try_into().unwrap(),
+                    );
+                }
+            } else {
+                // SAFETY: `base` covers `16 * n_cols` live `f32`s.
+                let ptrs = unsafe { contiguous_row_ptrs16(base, n_cols) };
+                let ids: [usize; 16] =
+                    core::array::from_fn(|k| cont_nodes[slots[k] as usize] as usize);
+                // SAFETY: Validated nodes `< nodes.len()`.
+                let leaves = unsafe {
+                    finish_f32_16_leaf_nodes_rows_mode::<TAIL_CMP, false, NO_NAN>(nodes, ids, ptrs)
+                };
+                let vals = leaves.map(|n| n.threshold_or_value);
+                add_f64x16_in_place((&mut sub_out[lr..lr + 16]).try_into().unwrap(), &vals);
+            }
+            lr += 16;
+            row_off += 16 * n_cols;
+        }
+    } else {
+        let mut tail_count = 0usize;
+        let mut lr = 0usize;
+        let mut row_off = 0usize;
+        while lr < vec_rows {
+            // SAFETY: `row_off + 16 * n_cols <= sub_data.len()`.
+            let base = unsafe { sub_ptr.add(row_off) };
+            // SAFETY: Caller verified bounds for `cm_buf` and `sub_data`.
+            let leaf_slots = unsafe {
+                tables.eval_16_leaves_top3_cm::<6, MIXED_DEF>(
+                    arr,
+                    cm_ptr,
+                    vec_rows,
+                    lr,
+                    base,
+                    row_offsets,
+                )
+            };
+            storeu_u32x16(&mut slots, leaf_slots);
+            if !any_cont_u32x16(cont_mask, &slots) {
+                let lo8 = _mm512_castsi512_si256(leaf_slots);
+                let hi8 = _mm512_extracti64x4_epi64::<1>(leaf_slots);
+                // SAFETY: Every lane of `lo8` is masked to `0..64`.
+                let v_lo = unsafe { gather_f64x8(lo8, leaves_ptr) };
+                // SAFETY: Every lane of `hi8` is masked to `0..64`.
+                let v_hi = unsafe { gather_f64x8(hi8, leaves_ptr) };
+                storeu_f64x8((&mut tile_vals[lr..lr + 8]).try_into().unwrap(), v_lo);
+                storeu_f64x8((&mut tile_vals[lr + 8..lr + 16]).try_into().unwrap(), v_hi);
+            } else {
+                for (lane, &s) in slots.iter().enumerate() {
+                    let slot = s as usize;
+                    tile_vals[lr + lane] = arr.leaves[slot];
+                    let is_cont = ((cont_mask >> slot) & 1) as usize;
+                    tail_rows[tail_count & MASK] = (lr + lane) as u16;
+                    tail_nodes[tail_count & MASK] = cont_nodes[slot];
+                    tail_count += is_cont;
+                }
+            }
+            lr += 16;
+            row_off += 16 * n_cols;
+        }
+
+        let mut ti = 0usize;
+        while ti + 16 <= tail_count {
+            let local_rows: [usize; 16] = core::array::from_fn(|k| tail_rows[ti + k] as usize);
+            let node_ids: [usize; 16] = core::array::from_fn(|k| tail_nodes[ti + k] as usize);
+            let row_ptrs: [*const f32; 16] = core::array::from_fn(|k| {
+                // SAFETY: Every compacted `local_rows[k] < vec_rows`.
+                unsafe { sub_ptr.add(local_rows[k] * n_cols) }
+            });
+            // SAFETY: Every compacted `node_ids[k]` is a validated internal node `< nodes.len()`.
+            let leaves = unsafe {
+                finish_f32_16_leaf_nodes_rows_mode::<TAIL_CMP, true, NO_NAN>(
+                    nodes, node_ids, row_ptrs,
+                )
+            };
+            for k in 0..16 {
+                tile_vals[local_rows[k] & MASK] = leaves[k].threshold_or_value;
+            }
+            ti += 16;
+        }
+        if ti + 8 <= tail_count {
+            let local_rows: [usize; 8] = core::array::from_fn(|k| tail_rows[ti + k] as usize);
+            let node_ids: [usize; 8] = core::array::from_fn(|k| tail_nodes[ti + k] as usize);
+            let row_ptrs: [*const f32; 8] = core::array::from_fn(|k| {
+                // SAFETY: Every compacted `local_rows[k] < vec_rows`.
+                unsafe { sub_ptr.add(local_rows[k] * n_cols) }
+            });
+            // SAFETY: Validated internal nodes `< nodes.len()`.
+            let leaves = unsafe {
+                finish_f32_8_leaf_nodes_rows_mode::<TAIL_CMP, true, NO_NAN>(
+                    nodes, node_ids, row_ptrs,
+                )
+            };
+            for k in 0..8 {
+                tile_vals[local_rows[k] & MASK] = leaves[k].threshold_or_value;
+            }
+            ti += 8;
+        }
+        if ti + 4 <= tail_count {
+            let local_rows: [usize; 4] = core::array::from_fn(|k| tail_rows[ti + k] as usize);
+            let node_ids: [usize; 4] = core::array::from_fn(|k| tail_nodes[ti + k] as usize);
+            let row_ptrs: [*const f32; 4] = core::array::from_fn(|k| {
+                // SAFETY: Every compacted `local_rows[k] < vec_rows`.
+                unsafe { sub_ptr.add(local_rows[k] * n_cols) }
+            });
+            // SAFETY: Validated internal nodes `< nodes.len()`.
+            let leaves = unsafe {
+                finish_f32_4_leaf_nodes_rows_mode::<TAIL_CMP, true, NO_NAN>(
+                    nodes, node_ids, row_ptrs,
+                )
+            };
+            for k in 0..4 {
+                tile_vals[local_rows[k] & MASK] = leaves[k].threshold_or_value;
+            }
+            ti += 4;
+        }
+        while ti < tail_count {
+            let r = tail_rows[ti] as usize;
+            // SAFETY: `r < vec_rows`.
+            let row_ptr = unsafe { sub_ptr.add(r * n_cols) };
+            // SAFETY: Validated internal node `< nodes.len()`.
+            let leaf = unsafe {
+                finish_f32_1_leaf_node_from_internal_mode::<TAIL_CMP, NO_NAN>(
+                    nodes,
+                    tail_nodes[ti] as usize,
+                    row_ptr,
+                )
+            };
+            tile_vals[r & MASK] = leaf.threshold_or_value;
+            ti += 1;
+        }
+
+        let mut j = 0usize;
+        while j < vec_rows {
+            let v = loadu_f64x8((&tile_vals[j..j + 8]).try_into().unwrap());
+            add_store_f64x8((&mut sub_out[j..j + 8]).try_into().unwrap(), v);
+            j += 8;
+        }
+    }
+}
+
+/// Evaluates one Hybrid Top-6 (`d > 6`) tree using precompiled `plan.compact_arena` when
+/// available (zero per-call compaction overhead across any `tile_rows >= 8`), falling back to
+/// `eval_loaded_hybrid_scalar_mode` when `compact_opt` is `None`.
+#[allow(unsafe_code, clippy::too_many_arguments)]
+fn eval_loaded_hybrid_scalar_planned(
+    arr: &FlatArrayTreeF32,
+    cont_nodes: &[u32; ARRAY_TREE_MAX_LEAVES],
+    compact_opt: Option<&[CompactNodeF32]>,
+    cont_mask: u64,
+    any_default_right: bool,
+    no_nan: bool,
+    tail_cmp_mode: u8,
+    tree_n_features: usize,
+    nodes: &[TreeNode],
+    data: &[f32],
+    n_cols: usize,
+    row_start: usize,
+    tile_out: &mut [f64],
+    tile_vals: &mut [f64; HYBRID_SUB_TILE],
+    tail_rows: &mut [u16; HYBRID_SUB_TILE],
+    tail_nodes: &mut [u32; HYBRID_SUB_TILE],
+) {
+    if let Some(compact) = compact_opt {
+        debug_assert!(is_avx512_available());
+        let mixed_def = any_default_right && !no_nan;
+        if cont_mask == u64::MAX {
+            match (mixed_def, no_nan) {
+                // SAFETY: Runtime AVX-512 support and all bounds verified by caller.
+                (false, true) => unsafe {
+                    eval_hybrid_dense_compact_scalar::<false, true>(
+                        arr, cont_nodes, compact, data, n_cols, row_start, tile_out,
+                    );
+                },
+                // SAFETY: Same contract.
+                (false, false) => unsafe {
+                    eval_hybrid_dense_compact_scalar::<false, false>(
+                        arr, cont_nodes, compact, data, n_cols, row_start, tile_out,
+                    );
+                },
+                // SAFETY: Same contract.
+                (true, _) => unsafe {
+                    eval_hybrid_dense_compact_scalar::<true, false>(
+                        arr, cont_nodes, compact, data, n_cols, row_start, tile_out,
+                    );
+                },
+            }
+        } else if cont_mask.count_ones() >= HYBRID_DENSE_FRONTIER_MIN_SLOTS {
+            match (mixed_def, no_nan) {
+                // SAFETY: Runtime AVX-512 support and all bounds verified by caller.
+                (false, true) => unsafe {
+                    eval_hybrid_mostly_dense_compact_scalar::<false, true>(
+                        arr, cont_nodes, cont_mask, compact, data, n_cols, row_start, tile_out,
+                    );
+                },
+                // SAFETY: Same contract.
+                (false, false) => unsafe {
+                    eval_hybrid_mostly_dense_compact_scalar::<false, false>(
+                        arr, cont_nodes, cont_mask, compact, data, n_cols, row_start, tile_out,
+                    );
+                },
+                // SAFETY: Same contract.
+                (true, _) => unsafe {
+                    eval_hybrid_mostly_dense_compact_scalar::<true, false>(
+                        arr, cont_nodes, cont_mask, compact, data, n_cols, row_start, tile_out,
+                    );
+                },
+            }
+        } else {
+            match (mixed_def, no_nan) {
+                // SAFETY: Runtime AVX-512 support and all bounds verified by caller.
+                (false, true) => unsafe {
+                    eval_hybrid_sparse_compact_scalar::<false, true>(
+                        arr, cont_nodes, cont_mask, compact, data, n_cols, row_start, tile_out,
+                        tile_vals, tail_rows, tail_nodes,
+                    );
+                },
+                // SAFETY: Same contract.
+                (false, false) => unsafe {
+                    eval_hybrid_sparse_compact_scalar::<false, false>(
+                        arr, cont_nodes, cont_mask, compact, data, n_cols, row_start, tile_out,
+                        tile_vals, tail_rows, tail_nodes,
+                    );
+                },
+                // SAFETY: Same contract.
+                (true, _) => unsafe {
+                    eval_hybrid_sparse_compact_scalar::<true, false>(
+                        arr, cont_nodes, cont_mask, compact, data, n_cols, row_start, tile_out,
+                        tile_vals, tail_rows, tail_nodes,
+                    );
+                },
+            }
+        }
+        return;
+    }
+    eval_loaded_hybrid_scalar_mode(
+        arr,
+        cont_nodes,
+        cont_mask,
+        any_default_right,
+        no_nan,
+        tail_cmp_mode,
+        tree_n_features,
+        nodes,
+        data,
+        n_cols,
+        row_start,
+        tile_out,
+        tile_vals,
+        tail_rows,
+        tail_nodes,
+    );
+}
+
+/// Evaluates an L2-bounded [`CompiledFlatPlan`] tree block `[blk_start..blk_end]` across
+/// `tile_rows` using `64×P` (`P <= 64`) L1d stack transposition for gather-free Top-3 (`levels 0..=2`)
+/// evaluation and existing dual-YMM gathers for levels `3..5`.
+///
+/// Kept `#[inline(never)]` so micro-batch callers (`B < 32`) never probe the `16 KiB` `cm_buf`.
+#[inline(never)]
+#[allow(unsafe_code, clippy::too_many_arguments)]
+fn eval_flat_block_top3_transposed_avx512(
+    trees: &[FlatTree],
+    plan: &CompiledFlatPlan,
+    tree_offset: usize,
+    blk_start: usize,
+    blk_end: usize,
+    chunk_has_nan: bool,
+    data: &[f32],
+    n_cols: usize,
+    row_start: usize,
+    tile_out: &mut [f64],
+    scratch: &mut ArrayTreeScratch,
+) {
+    let tile_rows = tile_out.len();
+    let no_nan = !chunk_has_nan;
+    let mut cm_buf = [0.0f32; FLAT_TOP3_TRANSPOSE_ROWS * COL_MAJOR_TILE_MAX_COLS];
+
+    let mut sub_off = 0usize;
+    while sub_off < tile_rows {
+        let sub_len = (tile_rows - sub_off).min(FLAT_TOP3_TRANSPOSE_ROWS);
+        let vec_rows = sub_len & !15;
+        let rem = sub_len - vec_rows;
+        let sub_data_start = (row_start + sub_off) * n_cols;
+
+        if vec_rows > 0 {
+            let src_slice = &data[sub_data_start..sub_data_start + vec_rows * n_cols];
+            let cm_slice = &mut cm_buf[..vec_rows * n_cols];
+            let src_mat =
+                linearspan_core::MatRef::from_row_major_slice(src_slice, vec_rows, n_cols)
+                    .expect("validated flat Top-3 RM sub-tile shape");
+            let dst_mat =
+                linearspan_core::MatMut::from_col_major_slice_mut(cm_slice, vec_rows, n_cols)
+                    .expect("validated flat Top-3 CM stack buffer shape");
+            linearspan_blas::transpose_tile_row_to_col(src_mat, dst_mat)
+                .expect("validated flat Top-3 RM->CM stack tile transpose");
+
+            let vec_out = &mut tile_out[sub_off..sub_off + vec_rows];
+            for (blk_idx, tree) in trees[blk_start..blk_end].iter().enumerate() {
+                let plan_t = tree_offset + blk_start + blk_idx;
+                let meta = plan.meta[plan_t];
+                let d_tag = meta.depth_tag as usize;
+                if d_tag == 0 {
+                    let leaf_val = tree.nodes()[0].threshold_or_value;
+                    for acc in vec_out.iter_mut() {
+                        *acc += leaf_val;
+                    }
+                } else if d_tag <= ARRAY_TREE_MAX_DEPTH {
+                    eval_loaded_scalar_top3_cm(
+                        &plan.top6_soa[plan_t],
+                        d_tag,
+                        meta.any_top6_default_right && chunk_has_nan,
+                        cm_slice,
+                        src_slice,
+                        n_cols,
+                        vec_rows,
+                        vec_out,
+                    );
+                } else {
+                    let arr = &plan.top6_soa[plan_t];
+                    let cont_nodes = &plan.hybrid_cont_nodes[meta.hybrid_cont_idx as usize];
+                    let mixed_def = meta.any_top6_default_right && chunk_has_nan;
+                    if meta.compact_len > 0 {
+                        let c_off = meta.compact_offset as usize;
+                        let compact = &plan.compact_arena[c_off..c_off + meta.compact_len as usize];
+                        match (mixed_def, no_nan) {
+                            // SAFETY: Runtime AVX-512 support and all bounds verified by caller.
+                            (false, true) => unsafe {
+                                eval_hybrid_top3_cm_compact_scalar::<false, true>(
+                                    arr,
+                                    cont_nodes,
+                                    meta.cont_mask,
+                                    compact,
+                                    cm_slice,
+                                    src_slice,
+                                    n_cols,
+                                    vec_rows,
+                                    vec_out,
+                                    &mut scratch.tile_vals,
+                                    &mut scratch.tail_rows,
+                                    &mut scratch.tail_nodes,
+                                );
+                            },
+                            // SAFETY: Same contract.
+                            (false, false) => unsafe {
+                                eval_hybrid_top3_cm_compact_scalar::<false, false>(
+                                    arr,
+                                    cont_nodes,
+                                    meta.cont_mask,
+                                    compact,
+                                    cm_slice,
+                                    src_slice,
+                                    n_cols,
+                                    vec_rows,
+                                    vec_out,
+                                    &mut scratch.tile_vals,
+                                    &mut scratch.tail_rows,
+                                    &mut scratch.tail_nodes,
+                                );
+                            },
+                            // SAFETY: Same contract.
+                            (true, _) => unsafe {
+                                eval_hybrid_top3_cm_compact_scalar::<true, false>(
+                                    arr,
+                                    cont_nodes,
+                                    meta.cont_mask,
+                                    compact,
+                                    cm_slice,
+                                    src_slice,
+                                    n_cols,
+                                    vec_rows,
+                                    vec_out,
+                                    &mut scratch.tile_vals,
+                                    &mut scratch.tail_rows,
+                                    &mut scratch.tail_nodes,
+                                );
+                            },
+                        }
+                    } else {
+                        let nodes = tree.nodes();
+                        match (mixed_def, meta.tail_cmp_mode, no_nan) {
+                            // SAFETY: Runtime AVX-512 support and all bounds verified by caller.
+                            (false, NUM_CMP_LE, true) => unsafe {
+                                eval_hybrid_top3_cm_treenode_scalar::<false, NUM_CMP_LE, true>(
+                                    arr,
+                                    cont_nodes,
+                                    meta.cont_mask,
+                                    nodes,
+                                    cm_slice,
+                                    src_slice,
+                                    n_cols,
+                                    vec_rows,
+                                    vec_out,
+                                    &mut scratch.tile_vals,
+                                    &mut scratch.tail_rows,
+                                    &mut scratch.tail_nodes,
+                                );
+                            },
+                            // SAFETY: Same contract.
+                            (false, NUM_CMP_LE, false) => unsafe {
+                                eval_hybrid_top3_cm_treenode_scalar::<false, NUM_CMP_LE, false>(
+                                    arr,
+                                    cont_nodes,
+                                    meta.cont_mask,
+                                    nodes,
+                                    cm_slice,
+                                    src_slice,
+                                    n_cols,
+                                    vec_rows,
+                                    vec_out,
+                                    &mut scratch.tile_vals,
+                                    &mut scratch.tail_rows,
+                                    &mut scratch.tail_nodes,
+                                );
+                            },
+                            // SAFETY: Same contract.
+                            (true, NUM_CMP_LE, _) => unsafe {
+                                eval_hybrid_top3_cm_treenode_scalar::<true, NUM_CMP_LE, false>(
+                                    arr,
+                                    cont_nodes,
+                                    meta.cont_mask,
+                                    nodes,
+                                    cm_slice,
+                                    src_slice,
+                                    n_cols,
+                                    vec_rows,
+                                    vec_out,
+                                    &mut scratch.tile_vals,
+                                    &mut scratch.tail_rows,
+                                    &mut scratch.tail_nodes,
+                                );
+                            },
+                            // SAFETY: Same contract.
+                            (false, NUM_CMP_LT, true) => unsafe {
+                                eval_hybrid_top3_cm_treenode_scalar::<false, NUM_CMP_LT, true>(
+                                    arr,
+                                    cont_nodes,
+                                    meta.cont_mask,
+                                    nodes,
+                                    cm_slice,
+                                    src_slice,
+                                    n_cols,
+                                    vec_rows,
+                                    vec_out,
+                                    &mut scratch.tile_vals,
+                                    &mut scratch.tail_rows,
+                                    &mut scratch.tail_nodes,
+                                );
+                            },
+                            // SAFETY: Same contract.
+                            (false, NUM_CMP_LT, false) => unsafe {
+                                eval_hybrid_top3_cm_treenode_scalar::<false, NUM_CMP_LT, false>(
+                                    arr,
+                                    cont_nodes,
+                                    meta.cont_mask,
+                                    nodes,
+                                    cm_slice,
+                                    src_slice,
+                                    n_cols,
+                                    vec_rows,
+                                    vec_out,
+                                    &mut scratch.tile_vals,
+                                    &mut scratch.tail_rows,
+                                    &mut scratch.tail_nodes,
+                                );
+                            },
+                            // SAFETY: Same contract.
+                            (true, NUM_CMP_LT, _) => unsafe {
+                                eval_hybrid_top3_cm_treenode_scalar::<true, NUM_CMP_LT, false>(
+                                    arr,
+                                    cont_nodes,
+                                    meta.cont_mask,
+                                    nodes,
+                                    cm_slice,
+                                    src_slice,
+                                    n_cols,
+                                    vec_rows,
+                                    vec_out,
+                                    &mut scratch.tile_vals,
+                                    &mut scratch.tail_rows,
+                                    &mut scratch.tail_nodes,
+                                );
+                            },
+                            // SAFETY: Same contract.
+                            (false, _, true) => unsafe {
+                                eval_hybrid_top3_cm_treenode_scalar::<false, NUM_CMP_MIXED, true>(
+                                    arr,
+                                    cont_nodes,
+                                    meta.cont_mask,
+                                    nodes,
+                                    cm_slice,
+                                    src_slice,
+                                    n_cols,
+                                    vec_rows,
+                                    vec_out,
+                                    &mut scratch.tile_vals,
+                                    &mut scratch.tail_rows,
+                                    &mut scratch.tail_nodes,
+                                );
+                            },
+                            // SAFETY: Same contract.
+                            (false, _, false) => unsafe {
+                                eval_hybrid_top3_cm_treenode_scalar::<false, NUM_CMP_MIXED, false>(
+                                    arr,
+                                    cont_nodes,
+                                    meta.cont_mask,
+                                    nodes,
+                                    cm_slice,
+                                    src_slice,
+                                    n_cols,
+                                    vec_rows,
+                                    vec_out,
+                                    &mut scratch.tile_vals,
+                                    &mut scratch.tail_rows,
+                                    &mut scratch.tail_nodes,
+                                );
+                            },
+                            // SAFETY: Same contract.
+                            (true, _, _) => unsafe {
+                                eval_hybrid_top3_cm_treenode_scalar::<true, NUM_CMP_MIXED, false>(
+                                    arr,
+                                    cont_nodes,
+                                    meta.cont_mask,
+                                    nodes,
+                                    cm_slice,
+                                    src_slice,
+                                    n_cols,
+                                    vec_rows,
+                                    vec_out,
+                                    &mut scratch.tile_vals,
+                                    &mut scratch.tail_rows,
+                                    &mut scratch.tail_nodes,
+                                );
+                            },
+                        }
+                    }
+                }
+            }
+        }
+
+        if rem > 0 {
+            let tail_row_start = row_start + sub_off + vec_rows;
+            let rem_out = &mut tile_out[sub_off + vec_rows..sub_off + sub_len];
+            for (blk_idx, tree) in trees[blk_start..blk_end].iter().enumerate() {
+                let plan_t = tree_offset + blk_start + blk_idx;
+                let meta = plan.meta[plan_t];
+                let d_tag = meta.depth_tag as usize;
+                if d_tag == 0 {
+                    let leaf_val = tree.nodes()[0].threshold_or_value;
+                    for acc in rem_out.iter_mut() {
+                        *acc += leaf_val;
+                    }
+                } else if d_tag <= ARRAY_TREE_MAX_DEPTH {
+                    eval_loaded_scalar(
+                        &plan.top6_soa[plan_t],
+                        d_tag,
+                        meta.any_top6_default_right && chunk_has_nan,
+                        data,
+                        n_cols,
+                        tail_row_start,
+                        rem_out,
+                    );
+                } else {
+                    let compact_opt = if meta.compact_len > 0 {
+                        let c_off = meta.compact_offset as usize;
+                        Some(&plan.compact_arena[c_off..c_off + meta.compact_len as usize])
+                    } else {
+                        None
+                    };
+                    eval_loaded_hybrid_scalar_planned(
+                        &plan.top6_soa[plan_t],
+                        &plan.hybrid_cont_nodes[meta.hybrid_cont_idx as usize],
+                        compact_opt,
+                        meta.cont_mask,
+                        meta.any_top6_default_right && chunk_has_nan,
+                        no_nan,
+                        meta.tail_cmp_mode,
+                        tree.n_features(),
+                        tree.nodes(),
+                        data,
+                        n_cols,
+                        tail_row_start,
+                        rem_out,
+                        &mut scratch.tile_vals,
+                        &mut scratch.tail_rows,
+                        &mut scratch.tail_nodes,
+                    );
+                }
+            }
+        }
+
+        sub_off += sub_len;
+    }
+}
+
+/// Evaluates one scalar (`num_outputs == 1`) pure-numerical [`FlatTree`] tile on `RowMajor<f32>`
+/// directly from an immutable [`CompiledFlatPlan`] (zero per-call BFS or `CompactNodeF32` rebuild,
+/// lowering SIMD dispatch to `tile_rows >= 8` and engaging Top-3 `64×P` L1d transpose whenever
+/// an L2-resident tree block satisfies `sum(eff_top3_depth) >= n_cols`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn eval_tile_scalar_planned_avx512(
+    trees: &[FlatTree],
+    plan: &CompiledFlatPlan,
+    tree_offset: usize,
+    base_score: f64,
+    post_transform: PostTransform,
+    raw_margin: bool,
+    data: &[f32],
+    n_cols: usize,
+    row_start: usize,
+    tile_out: &mut [f64],
+    scratch: &mut ArrayTreeScratch,
+) {
+    assert!(is_avx512_available());
+    assert!(n_cols <= AVX512_MAX_GATHER_COLS);
+    let tile_rows = tile_out.len();
+    if tile_rows == 0 {
+        return;
+    }
+    tile_out.fill(base_score);
+    assert!(
+        row_start
+            .checked_add(tile_rows)
+            .and_then(|end| end.checked_mul(n_cols))
+            .is_some_and(|n| n <= data.len()),
+        "validated AVX-512 planned scalar tile row bounds violated"
+    );
+    for tree in trees {
+        if tree.max_depth() > 0 {
+            assert!(
+                tree.n_features() <= n_cols,
+                "validated AVX-512 planned scalar tile feature bounds violated"
+            );
+        }
+    }
+
+    let sub_tile = avx2_f32_l1d_sub_tile(n_cols, 1);
+    let chunk_has_nan =
+        slice_has_nan_f32(&data[row_start * n_cols..(row_start + tile_rows) * n_cols]);
+    let can_transpose_shape = (1..=COL_MAJOR_TILE_MAX_COLS).contains(&n_cols) && tile_rows >= 32;
+
+    let mut blk_start = 0usize;
+    while blk_start < trees.len() {
+        let mut blk_end = blk_start;
+        let mut blk_bytes = 0usize;
+        let mut blk_top3_sum = 0usize;
+        while blk_end < trees.len() {
+            let plan_t = tree_offset + blk_end;
+            let meta = plan.meta[plan_t];
+            let tree_bytes = if meta.depth_tag == 0 {
+                0
+            } else {
+                let tail_bytes = if meta.compact_len > 0 {
+                    (meta.compact_len as usize)
+                        .saturating_mul(core::mem::size_of::<CompactNodeF32>())
+                } else if (meta.depth_tag as usize) > ARRAY_TREE_MAX_DEPTH {
+                    trees[blk_end]
+                        .nodes()
+                        .len()
+                        .saturating_mul(core::mem::size_of::<TreeNode>())
+                } else {
+                    0
+                };
+                core::mem::size_of::<FlatArrayTreeF32>().saturating_add(tail_bytes)
+            };
+            if blk_end > blk_start
+                && blk_bytes.saturating_add(tree_bytes) > L2_FLAT_TRANSPOSE_TREE_BUDGET
+            {
+                break;
+            }
+            blk_bytes = blk_bytes.saturating_add(tree_bytes);
+            blk_top3_sum = blk_top3_sum.saturating_add(usize::from(meta.eff_top3_depth));
+            blk_end += 1;
+        }
+
+        if can_transpose_shape && blk_top3_sum >= n_cols {
+            eval_flat_block_top3_transposed_avx512(
+                trees,
+                plan,
+                tree_offset,
+                blk_start,
+                blk_end,
+                chunk_has_nan,
+                data,
+                n_cols,
+                row_start,
+                tile_out,
+                scratch,
+            );
+        } else {
+            let mut t_idx = blk_start;
+            while t_idx < blk_end {
+                let lead_meta = plan.meta[tree_offset + t_idx];
+                if lead_meta.depth_tag == 0 {
+                    let leaf_val = trees[t_idx].nodes()[0].threshold_or_value;
+                    for acc in tile_out.iter_mut() {
+                        *acc += leaf_val;
+                    }
+                    t_idx += 1;
+                    continue;
+                }
+                let mut batch_len = 0usize;
+                let mut batch_bytes = 0usize;
+                while batch_len < AVX2_F32_TREE_BATCH && t_idx + batch_len < blk_end {
+                    let local_t = t_idx + batch_len;
+                    let meta = plan.meta[tree_offset + local_t];
+                    if meta.depth_tag == 0 {
+                        break;
+                    }
+                    let next_bytes = if meta.compact_len > 0 {
+                        core::mem::size_of::<FlatArrayTreeF32>().saturating_add(
+                            (meta.compact_len as usize)
+                                .saturating_mul(core::mem::size_of::<CompactNodeF32>()),
+                        )
+                    } else {
+                        tree_batch_active_bytes(
+                            &trees[local_t],
+                            core::mem::size_of::<FlatArrayTreeF32>(),
+                            0,
+                        )
+                    };
+                    if batch_len > 0
+                        && batch_bytes.saturating_add(next_bytes) > L1D_TREE_BATCH_BUDGET_BYTES
+                    {
+                        break;
+                    }
+                    batch_bytes = batch_bytes.saturating_add(next_bytes);
+                    batch_len += 1;
+                }
+                if batch_len == 1 || tile_rows <= sub_tile {
+                    for b in 0..batch_len {
+                        let local_t = t_idx + b;
+                        let plan_t = tree_offset + local_t;
+                        let meta = plan.meta[plan_t];
+                        let d_tag = meta.depth_tag as usize;
+                        if d_tag <= ARRAY_TREE_MAX_DEPTH {
+                            eval_loaded_scalar(
+                                &plan.top6_soa[plan_t],
+                                d_tag,
+                                meta.any_top6_default_right && chunk_has_nan,
+                                data,
+                                n_cols,
+                                row_start,
+                                tile_out,
+                            );
+                        } else {
+                            let compact_opt = if meta.compact_len > 0 {
+                                let c_off = meta.compact_offset as usize;
+                                Some(&plan.compact_arena[c_off..c_off + meta.compact_len as usize])
+                            } else {
+                                None
+                            };
+                            let tree = &trees[local_t];
+                            eval_loaded_hybrid_scalar_planned(
+                                &plan.top6_soa[plan_t],
+                                &plan.hybrid_cont_nodes[meta.hybrid_cont_idx as usize],
+                                compact_opt,
+                                meta.cont_mask,
+                                meta.any_top6_default_right && chunk_has_nan,
+                                !chunk_has_nan,
+                                meta.tail_cmp_mode,
+                                tree.n_features(),
+                                tree.nodes(),
+                                data,
+                                n_cols,
+                                row_start,
+                                tile_out,
+                                &mut scratch.tile_vals,
+                                &mut scratch.tail_rows,
+                                &mut scratch.tail_nodes,
+                            );
+                        }
+                    }
+                } else {
+                    let mut sub_off = 0usize;
+                    while sub_off < tile_rows {
+                        let sub_len = (tile_rows - sub_off).min(sub_tile);
+                        let sub_out = &mut tile_out[sub_off..sub_off + sub_len];
+                        for b in 0..batch_len {
+                            let local_t = t_idx + b;
+                            let plan_t = tree_offset + local_t;
+                            let meta = plan.meta[plan_t];
+                            let d_tag = meta.depth_tag as usize;
+                            if d_tag <= ARRAY_TREE_MAX_DEPTH {
+                                eval_loaded_scalar(
+                                    &plan.top6_soa[plan_t],
+                                    d_tag,
+                                    meta.any_top6_default_right && chunk_has_nan,
+                                    data,
+                                    n_cols,
+                                    row_start + sub_off,
+                                    sub_out,
+                                );
+                            } else {
+                                let compact_opt = if meta.compact_len > 0 {
+                                    let c_off = meta.compact_offset as usize;
+                                    Some(
+                                        &plan.compact_arena
+                                            [c_off..c_off + meta.compact_len as usize],
+                                    )
+                                } else {
+                                    None
+                                };
+                                let tree = &trees[local_t];
+                                eval_loaded_hybrid_scalar_planned(
+                                    &plan.top6_soa[plan_t],
+                                    &plan.hybrid_cont_nodes[meta.hybrid_cont_idx as usize],
+                                    compact_opt,
+                                    meta.cont_mask,
+                                    meta.any_top6_default_right && chunk_has_nan,
+                                    !chunk_has_nan,
+                                    meta.tail_cmp_mode,
+                                    tree.n_features(),
+                                    tree.nodes(),
+                                    data,
+                                    n_cols,
+                                    row_start + sub_off,
+                                    sub_out,
+                                    &mut scratch.tile_vals,
+                                    &mut scratch.tail_rows,
+                                    &mut scratch.tail_nodes,
+                                );
+                            }
+                        }
+                        sub_off += sub_len;
+                    }
+                }
+                t_idx += batch_len;
+            }
+        }
+        blk_start = blk_end;
+    }
+
+    if !raw_margin {
+        apply_post_transform_scalar(post_transform, tile_out);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn eval_tile_multi_planned_avx512(
+    trees: &[FlatTree],
+    plan: &CompiledFlatPlan,
+    tree_offset: usize,
+    base_scores: &[f64],
+    post_transform: PostTransform,
+    raw_margin: bool,
+    data: &[f32],
+    n_cols: usize,
+    row_start: usize,
+    tile_out: &mut [f64],
+    scratch: &mut ArrayTreeScratch,
+) {
+    assert!(is_avx512_available());
+    assert!(n_cols <= AVX512_MAX_GATHER_COLS);
+    let num_outputs = base_scores.len();
+    let tile_rows = tile_out.len() / num_outputs;
+    if tile_rows == 0 {
+        return;
+    }
+    for row_slice in tile_out.chunks_exact_mut(num_outputs) {
+        row_slice.copy_from_slice(base_scores);
+    }
+    assert!(
+        row_start
+            .checked_add(tile_rows)
+            .and_then(|end| end.checked_mul(n_cols))
+            .is_some_and(|n| n <= data.len()),
+        "validated AVX-512 planned multi tile row bounds violated"
+    );
+    for tree in trees {
+        if tree.max_depth() > 0 {
+            assert!(
+                tree.n_features() <= n_cols,
+                "validated AVX-512 planned multi tile feature bounds violated"
+            );
+        }
+    }
+
+    let sub_tile = avx2_f32_l1d_sub_tile(n_cols, num_outputs);
+    let chunk_has_nan =
+        slice_has_nan_f32(&data[row_start * n_cols..(row_start + tile_rows) * n_cols]);
+    let mut t_idx = 0usize;
+    while t_idx < trees.len() {
+        let lead_meta = plan.meta[tree_offset + t_idx];
+        if lead_meta.depth_tag == 0 {
+            let out_idx = t_idx % num_outputs;
+            let leaf_val = trees[t_idx].nodes()[0].threshold_or_value;
+            for row_out in tile_out.chunks_exact_mut(num_outputs) {
+                row_out[out_idx] += leaf_val;
+            }
+            t_idx += 1;
+            continue;
+        }
+        let mut batch_len = 0usize;
+        let mut batch_bytes = 0usize;
+        while batch_len < AVX2_F32_TREE_BATCH && t_idx + batch_len < trees.len() {
+            let local_t = t_idx + batch_len;
+            let meta = plan.meta[tree_offset + local_t];
+            if meta.depth_tag == 0 {
+                break;
+            }
+            let next_bytes = tree_batch_active_bytes(
+                &trees[local_t],
+                core::mem::size_of::<FlatArrayTreeF32>(),
+                0,
+            );
+            if batch_len > 0 && batch_bytes.saturating_add(next_bytes) > L1D_TREE_BATCH_BUDGET_BYTES
+            {
+                break;
+            }
+            batch_bytes = batch_bytes.saturating_add(next_bytes);
+            batch_len += 1;
+        }
+        if batch_len == 1 || tile_rows <= sub_tile {
+            for b in 0..batch_len {
+                let local_t = t_idx + b;
+                let plan_t = tree_offset + local_t;
+                let meta = plan.meta[plan_t];
+                let out_idx = local_t % num_outputs;
+                let d_tag = meta.depth_tag as usize;
+                if d_tag <= ARRAY_TREE_MAX_DEPTH {
+                    eval_loaded_multi(
+                        &plan.top6_soa[plan_t],
+                        d_tag,
+                        meta.any_top6_default_right && chunk_has_nan,
+                        data,
+                        n_cols,
+                        row_start,
+                        tile_out,
+                        num_outputs,
+                        out_idx,
+                    );
+                } else {
+                    eval_loaded_hybrid_multi(
+                        &plan.top6_soa[plan_t],
+                        &plan.hybrid_cont_nodes[meta.hybrid_cont_idx as usize],
+                        meta.cont_mask,
+                        meta.any_top6_default_right && chunk_has_nan,
+                        meta.tail_cmp_mode,
+                        trees[local_t].nodes(),
+                        data,
+                        n_cols,
+                        row_start,
+                        tile_out,
+                        num_outputs,
+                        out_idx,
+                        &mut scratch.tile_vals,
+                        &mut scratch.tail_rows,
+                        &mut scratch.tail_nodes,
+                    );
+                }
+            }
+        } else {
+            let mut sub_off = 0usize;
+            while sub_off < tile_rows {
+                let sub_len = (tile_rows - sub_off).min(sub_tile);
+                let sub_out =
+                    &mut tile_out[sub_off * num_outputs..(sub_off + sub_len) * num_outputs];
+                for b in 0..batch_len {
+                    let local_t = t_idx + b;
+                    let plan_t = tree_offset + local_t;
+                    let meta = plan.meta[plan_t];
+                    let out_idx = local_t % num_outputs;
+                    let d_tag = meta.depth_tag as usize;
+                    if d_tag <= ARRAY_TREE_MAX_DEPTH {
+                        eval_loaded_multi(
+                            &plan.top6_soa[plan_t],
+                            d_tag,
+                            meta.any_top6_default_right && chunk_has_nan,
+                            data,
+                            n_cols,
+                            row_start + sub_off,
+                            sub_out,
+                            num_outputs,
+                            out_idx,
+                        );
+                    } else {
+                        eval_loaded_hybrid_multi(
+                            &plan.top6_soa[plan_t],
+                            &plan.hybrid_cont_nodes[meta.hybrid_cont_idx as usize],
+                            meta.cont_mask,
+                            meta.any_top6_default_right && chunk_has_nan,
+                            meta.tail_cmp_mode,
+                            trees[local_t].nodes(),
+                            data,
+                            n_cols,
+                            row_start + sub_off,
+                            sub_out,
+                            num_outputs,
+                            out_idx,
+                            &mut scratch.tile_vals,
+                            &mut scratch.tail_rows,
+                            &mut scratch.tail_nodes,
+                        );
+                    }
+                }
+                sub_off += sub_len;
+            }
+        }
+        t_idx += batch_len;
+    }
+    if !raw_margin {
+        for row_slice in tile_out.chunks_exact_mut(num_outputs) {
+            apply_post_transform_row(post_transform, row_slice);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn eval_tile_shared_planned_avx512(
+    trees: &[FlatTree],
+    plan: &CompiledFlatPlan,
+    n_logical_trees: usize,
+    leaf_vectors: &[f64],
+    tree_vector_offsets: &[usize],
+    base_scores: &[f64],
+    post_transform: PostTransform,
+    raw_margin: bool,
+    data: &[f32],
+    n_cols: usize,
+    row_start: usize,
+    tile_out: &mut [f64],
+    scratch: &mut ArrayTreeScratch,
+) {
+    assert!(is_avx512_available());
+    assert!(n_cols <= AVX512_MAX_GATHER_COLS);
+    let num_outputs = base_scores.len();
+    let tile_rows = tile_out.len() / num_outputs;
+    if tile_rows == 0 {
+        return;
+    }
+    for row_slice in tile_out.chunks_exact_mut(num_outputs) {
+        row_slice.copy_from_slice(base_scores);
+    }
+    assert!(
+        row_start
+            .checked_add(tile_rows)
+            .and_then(|end| end.checked_mul(n_cols))
+            .is_some_and(|n| n <= data.len()),
+        "validated AVX-512 planned shared tile row bounds violated"
+    );
+
+    let sub_tile = avx2_f32_l1d_sub_tile(n_cols, num_outputs);
+    let chunk_has_nan =
+        slice_has_nan_f32(&data[row_start * n_cols..(row_start + tile_rows) * n_cols]);
+    let mut t_idx = 0usize;
+    while t_idx < n_logical_trees {
+        let lead_plan_t = t_idx * num_outputs;
+        let lead_tree = &trees[lead_plan_t];
+        let lead_meta = plan.meta[lead_plan_t];
+        if lead_meta.depth_tag == 0 {
+            let lid = lead_tree.nodes()[0].right_child_or_leaf_id;
+            let off = tree_vector_offsets[t_idx];
+            let tree_probs =
+                &leaf_vectors[off..off + (lead_tree.num_leaves() as usize) * num_outputs];
+            for row_out in tile_out.chunks_exact_mut(num_outputs) {
+                acc_shared_probs_1(row_out, lid, tree_probs, num_outputs);
+            }
+            t_idx += 1;
+            continue;
+        }
+        let mut batch_len = 0usize;
+        let mut batch_bytes = 0usize;
+        while batch_len < AVX2_F32_TREE_BATCH && t_idx + batch_len < n_logical_trees {
+            let logical_t = t_idx + batch_len;
+            let plan_t = logical_t * num_outputs;
+            let tree = &trees[plan_t];
+            let meta = plan.meta[plan_t];
+            if meta.depth_tag == 0 {
+                break;
+            }
+            let prob_bytes = (tree.num_leaves() as usize)
+                .saturating_mul(num_outputs)
+                .saturating_mul(core::mem::size_of::<f64>());
+            let next_bytes =
+                tree_batch_active_bytes(tree, core::mem::size_of::<FlatArrayTreeF32>(), prob_bytes);
+            if batch_len > 0 && batch_bytes.saturating_add(next_bytes) > L1D_TREE_BATCH_BUDGET_BYTES
+            {
+                break;
+            }
+            assert!(
+                tree.n_features() <= n_cols,
+                "validated AVX-512 planned shared tile feature bounds violated"
+            );
+            batch_bytes = batch_bytes.saturating_add(next_bytes);
+            batch_len += 1;
+        }
+        if batch_len == 1 || tile_rows <= sub_tile {
+            for b in 0..batch_len {
+                let logical_t = t_idx + b;
+                let plan_t = logical_t * num_outputs;
+                let tree = &trees[plan_t];
+                let meta = plan.meta[plan_t];
+                let off = tree_vector_offsets[logical_t];
+                let tree_probs =
+                    &leaf_vectors[off..off + (tree.num_leaves() as usize) * num_outputs];
+                let d_tag = meta.depth_tag as usize;
+                if d_tag <= ARRAY_TREE_MAX_DEPTH {
+                    eval_loaded_shared(
+                        &plan.top6_soa[plan_t],
+                        &meta.slot_lids,
+                        d_tag,
+                        meta.any_top6_default_right && chunk_has_nan,
+                        tree_probs,
+                        data,
+                        n_cols,
+                        row_start,
+                        tile_out,
+                        num_outputs,
+                    );
+                } else {
+                    eval_loaded_hybrid_shared(
+                        &plan.top6_soa[plan_t],
+                        &plan.hybrid_cont_nodes[meta.hybrid_cont_idx as usize],
+                        &meta.slot_lids,
+                        meta.cont_mask,
+                        meta.any_top6_default_right && chunk_has_nan,
+                        meta.tail_cmp_mode,
+                        tree.nodes(),
+                        tree_probs,
+                        data,
+                        n_cols,
+                        row_start,
+                        tile_out,
+                        num_outputs,
+                        &mut scratch.tile_lids,
+                        &mut scratch.tail_rows,
+                        &mut scratch.tail_nodes,
+                    );
+                }
+            }
+        } else {
+            let mut sub_off = 0usize;
+            while sub_off < tile_rows {
+                let sub_len = (tile_rows - sub_off).min(sub_tile);
+                let sub_out =
+                    &mut tile_out[sub_off * num_outputs..(sub_off + sub_len) * num_outputs];
+                for b in 0..batch_len {
+                    let logical_t = t_idx + b;
+                    let plan_t = logical_t * num_outputs;
+                    let tree = &trees[plan_t];
+                    let meta = plan.meta[plan_t];
+                    let off = tree_vector_offsets[logical_t];
+                    let tree_probs =
+                        &leaf_vectors[off..off + (tree.num_leaves() as usize) * num_outputs];
+                    let d_tag = meta.depth_tag as usize;
+                    if d_tag <= ARRAY_TREE_MAX_DEPTH {
+                        eval_loaded_shared(
+                            &plan.top6_soa[plan_t],
+                            &meta.slot_lids,
+                            d_tag,
+                            meta.any_top6_default_right && chunk_has_nan,
+                            tree_probs,
+                            data,
+                            n_cols,
+                            row_start + sub_off,
+                            sub_out,
+                            num_outputs,
+                        );
+                    } else {
+                        eval_loaded_hybrid_shared(
+                            &plan.top6_soa[plan_t],
+                            &plan.hybrid_cont_nodes[meta.hybrid_cont_idx as usize],
+                            &meta.slot_lids,
+                            meta.cont_mask,
+                            meta.any_top6_default_right && chunk_has_nan,
+                            meta.tail_cmp_mode,
+                            tree.nodes(),
+                            tree_probs,
+                            data,
+                            n_cols,
+                            row_start + sub_off,
+                            sub_out,
+                            num_outputs,
+                            &mut scratch.tile_lids,
+                            &mut scratch.tail_rows,
+                            &mut scratch.tail_nodes,
+                        );
+                    }
+                }
+                sub_off += sub_len;
+            }
+        }
+        t_idx += batch_len;
+    }
+    if !raw_margin {
+        for row_slice in tile_out.chunks_exact_mut(num_outputs) {
+            apply_post_transform_row(post_transform, row_slice);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn eval_tile_vector_flat_planned_avx512(
+    trees: &[FlatTree],
+    plan: &CompiledFlatPlan,
+    tree_offset: usize,
+    base_scores: &[f64],
+    post_transform: PostTransform,
+    raw_margin: bool,
+    data: &[f32],
+    n_cols: usize,
+    row_start: usize,
+    tile_out: &mut [f64],
+    scratch: &mut ArrayTreeScratch,
+) {
+    assert!(is_avx512_available());
+    assert!(n_cols <= AVX512_MAX_GATHER_COLS);
+    let num_outputs = base_scores.len();
+    let tile_rows = tile_out.len() / num_outputs;
+    if tile_rows == 0 {
+        return;
+    }
+    for row_slice in tile_out.chunks_exact_mut(num_outputs) {
+        row_slice.copy_from_slice(base_scores);
+    }
+    assert!(
+        row_start
+            .checked_add(tile_rows)
+            .and_then(|end| end.checked_mul(n_cols))
+            .is_some_and(|n| n <= data.len()),
+        "validated AVX-512 planned vector-flat tile row bounds violated"
+    );
+
+    let sub_tile = avx2_f32_l1d_sub_tile(n_cols, num_outputs);
+    let chunk_has_nan =
+        slice_has_nan_f32(&data[row_start * n_cols..(row_start + tile_rows) * n_cols]);
+    let mut t_idx = 0usize;
+    while t_idx < trees.len() {
+        let lead_plan_t = tree_offset + t_idx;
+        let lead_tree = &trees[t_idx];
+        let lead_meta = plan.meta[lead_plan_t];
+        if lead_meta.depth_tag == 0 {
+            let lid = lead_tree.nodes()[0].right_child_or_leaf_id;
+            let tree_probs = lead_tree
+                .leaf_values()
+                .expect("vector-leaf FlatTree must carry leaf_values slab");
+            for row_out in tile_out.chunks_exact_mut(num_outputs) {
+                acc_shared_probs_1(row_out, lid, tree_probs, num_outputs);
+            }
+            t_idx += 1;
+            continue;
+        }
+        let mut batch_len = 0usize;
+        let mut batch_bytes = 0usize;
+        while batch_len < AVX2_F32_TREE_BATCH && t_idx + batch_len < trees.len() {
+            let local_t = t_idx + batch_len;
+            let plan_t = tree_offset + local_t;
+            let tree = &trees[local_t];
+            let meta = plan.meta[plan_t];
+            if meta.depth_tag == 0 {
+                break;
+            }
+            let prob_bytes = (tree.num_leaves() as usize)
+                .saturating_mul(num_outputs)
+                .saturating_mul(core::mem::size_of::<f64>());
+            let next_bytes =
+                tree_batch_active_bytes(tree, core::mem::size_of::<FlatArrayTreeF32>(), prob_bytes);
+            if batch_len > 0 && batch_bytes.saturating_add(next_bytes) > L1D_TREE_BATCH_BUDGET_BYTES
+            {
+                break;
+            }
+            assert!(
+                tree.n_features() <= n_cols,
+                "validated AVX-512 planned vector-flat tile feature bounds violated"
+            );
+            batch_bytes = batch_bytes.saturating_add(next_bytes);
+            batch_len += 1;
+        }
+        if batch_len == 1 || tile_rows <= sub_tile {
+            for b in 0..batch_len {
+                let local_t = t_idx + b;
+                let plan_t = tree_offset + local_t;
+                let tree = &trees[local_t];
+                let meta = plan.meta[plan_t];
+                let tree_probs = tree
+                    .leaf_values()
+                    .expect("vector-leaf FlatTree must carry leaf_values slab");
+                let d_tag = meta.depth_tag as usize;
+                if d_tag <= ARRAY_TREE_MAX_DEPTH {
+                    eval_loaded_shared(
+                        &plan.top6_soa[plan_t],
+                        &meta.slot_lids,
+                        d_tag,
+                        meta.any_top6_default_right && chunk_has_nan,
+                        tree_probs,
+                        data,
+                        n_cols,
+                        row_start,
+                        tile_out,
+                        num_outputs,
+                    );
+                } else {
+                    eval_loaded_hybrid_shared(
+                        &plan.top6_soa[plan_t],
+                        &plan.hybrid_cont_nodes[meta.hybrid_cont_idx as usize],
+                        &meta.slot_lids,
+                        meta.cont_mask,
+                        meta.any_top6_default_right && chunk_has_nan,
+                        meta.tail_cmp_mode,
+                        tree.nodes(),
+                        tree_probs,
+                        data,
+                        n_cols,
+                        row_start,
+                        tile_out,
+                        num_outputs,
+                        &mut scratch.tile_lids,
+                        &mut scratch.tail_rows,
+                        &mut scratch.tail_nodes,
+                    );
+                }
+            }
+        } else {
+            let mut sub_off = 0usize;
+            while sub_off < tile_rows {
+                let sub_len = (tile_rows - sub_off).min(sub_tile);
+                let sub_out =
+                    &mut tile_out[sub_off * num_outputs..(sub_off + sub_len) * num_outputs];
+                for b in 0..batch_len {
+                    let local_t = t_idx + b;
+                    let plan_t = tree_offset + local_t;
+                    let tree = &trees[local_t];
+                    let meta = plan.meta[plan_t];
+                    let tree_probs = tree
+                        .leaf_values()
+                        .expect("vector-leaf FlatTree must carry leaf_values slab");
+                    let d_tag = meta.depth_tag as usize;
+                    if d_tag <= ARRAY_TREE_MAX_DEPTH {
+                        eval_loaded_shared(
+                            &plan.top6_soa[plan_t],
+                            &meta.slot_lids,
+                            d_tag,
+                            meta.any_top6_default_right && chunk_has_nan,
+                            tree_probs,
+                            data,
+                            n_cols,
+                            row_start + sub_off,
+                            sub_out,
+                            num_outputs,
+                        );
+                    } else {
+                        eval_loaded_hybrid_shared(
+                            &plan.top6_soa[plan_t],
+                            &plan.hybrid_cont_nodes[meta.hybrid_cont_idx as usize],
+                            &meta.slot_lids,
+                            meta.cont_mask,
+                            meta.any_top6_default_right && chunk_has_nan,
+                            meta.tail_cmp_mode,
+                            tree.nodes(),
+                            tree_probs,
+                            data,
+                            n_cols,
+                            row_start + sub_off,
+                            sub_out,
+                            num_outputs,
+                            &mut scratch.tile_lids,
+                            &mut scratch.tail_rows,
+                            &mut scratch.tail_nodes,
+                        );
+                    }
+                }
+                sub_off += sub_len;
+            }
+        }
+        t_idx += batch_len;
+    }
+    if !raw_margin {
+        for row_slice in tile_out.chunks_exact_mut(num_outputs) {
+            apply_post_transform_row(post_transform, row_slice);
+        }
+    }
+}
+
+/// 64-row L1d-accumulated fused-`Softmax` AVX-512 evaluator for `RowMajor<f32>` vector-leaf
+/// [`ObliviousTree`] ensembles (`K <= 128`).
+///
+/// Kept `#[inline(never)]` to isolate the `16 KiB` `acc_buf` stack frame.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_oblivious_vector_fused_rm_avx512(
+    trees: &[ObliviousTree],
+    plan_trees: Option<&[ObliviousTreeF32]>,
+    base_scores: &[f64],
+    post_transform: PostTransform,
+    raw_margin: bool,
+    data: &[f32],
+    n_cols: usize,
+    row_start: usize,
+    tile_out: &mut [f64],
+    num_outputs: usize,
+    sub_cap: usize,
+) {
+    let tile_rows = tile_out.len() / num_outputs;
+    let math_backend = MathBackend::Auto.resolve().unwrap_or(MathBackend::Scalar);
+    let mut acc_buf = [0.0f64; FUSED_SOFTMAX_BUF_F64];
+    let mut fallback_arr = ObliviousTreeF32::empty();
+    let rm_src = RowMajorSource {
+        data,
+        n_rows: data.len() / n_cols,
+        n_cols,
+    };
+
+    let mut sub_off = 0usize;
+    while sub_off < tile_rows {
+        let sub_len = (tile_rows - sub_off).min(sub_cap);
+        let acc_slice = &mut acc_buf[..sub_len * num_outputs];
+        for row in acc_slice.chunks_exact_mut(num_outputs) {
+            row.copy_from_slice(base_scores);
+        }
+        for (t, tree) in trees.iter().enumerate() {
+            if tree.depth() == 0 {
+                eval_oblivious_tree_tile_portable(
+                    tree,
+                    &rm_src,
+                    row_start + sub_off,
+                    acc_slice,
+                    num_outputs,
+                    0,
+                );
+                continue;
+            }
+            let arr_ref = match plan_trees {
+                Some(pt) => &pt[t],
+                None => {
+                    fallback_arr.load_from_oblivious(tree);
+                    &fallback_arr
+                }
+            };
+            eval_oblivious_rm_vector(
+                arr_ref,
+                tree.leaf_values(),
+                data,
+                n_cols,
+                row_start + sub_off,
+                acc_slice,
+                num_outputs,
+            );
+        }
+        let sub_out = &mut tile_out[sub_off * num_outputs..(sub_off + sub_len) * num_outputs];
+        finalize_fused_vector_subtile_avx512(
+            &mut acc_buf,
+            sub_out,
+            sub_len,
+            num_outputs,
+            post_transform,
+            raw_margin,
+            math_backend,
+        );
+        sub_off += sub_len;
+    }
+}
+
+/// 64-row L1d-accumulated fused-`Softmax` AVX-512 evaluator for `ColMajor<f32>` vector-leaf
+/// [`ObliviousTree`] ensembles (`K <= 128`).
+///
+/// Kept `#[inline(never)]` to isolate the `16 KiB` `acc_buf` stack frame.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_oblivious_vector_fused_cm_avx512<M: MatrixRows>(
+    trees: &[ObliviousTree],
+    plan_trees: Option<&[ObliviousTreeF32]>,
+    base_scores: &[f64],
+    post_transform: PostTransform,
+    raw_margin: bool,
+    matrix: &M,
+    row_start: usize,
+    tile_out: &mut [f64],
+    num_outputs: usize,
+    sub_cap: usize,
+) {
+    let tile_rows = tile_out.len() / num_outputs;
+    let math_backend = MathBackend::Auto.resolve().unwrap_or(MathBackend::Scalar);
+    let mut acc_buf = [0.0f64; FUSED_SOFTMAX_BUF_F64];
+    let mut fallback_arr = ObliviousTreeF32::empty();
+
+    let mut sub_off = 0usize;
+    while sub_off < tile_rows {
+        let sub_len = (tile_rows - sub_off).min(sub_cap);
+        let acc_slice = &mut acc_buf[..sub_len * num_outputs];
+        for row in acc_slice.chunks_exact_mut(num_outputs) {
+            row.copy_from_slice(base_scores);
+        }
+        for (t, tree) in trees.iter().enumerate() {
+            if tree.depth() == 0 {
+                eval_oblivious_tree_tile_portable(
+                    tree,
+                    matrix,
+                    row_start + sub_off,
+                    acc_slice,
+                    num_outputs,
+                    0,
+                );
+                continue;
+            }
+            let arr_ref = match plan_trees {
+                Some(pt) => &pt[t],
+                None => {
+                    fallback_arr.load_from_oblivious(tree);
+                    &fallback_arr
+                }
+            };
+            eval_oblivious_cm_vector(
+                arr_ref,
+                tree.leaf_values(),
+                matrix,
+                row_start + sub_off,
+                acc_slice,
+                num_outputs,
+            );
+        }
+        let sub_out = &mut tile_out[sub_off * num_outputs..(sub_off + sub_len) * num_outputs];
+        finalize_fused_vector_subtile_avx512(
+            &mut acc_buf,
+            sub_out,
+            sub_len,
+            num_outputs,
+            post_transform,
+            raw_margin,
+            math_backend,
+        );
+        sub_off += sub_len;
     }
 }
 

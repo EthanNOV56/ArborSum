@@ -2318,7 +2318,6 @@ fn validate_ensemble_header(
 ///   (tree `t` contributes to output `t % K`).
 /// - Vector-leaf multi-output (`num_outputs == K, leaf_vector_dim == K`): `1` tree/iteration
 ///   (each tree contributes to all `K` outputs simultaneously).
-#[derive(Clone, Debug, PartialEq)]
 pub struct TreeEnsemble {
     n_features: usize,
     num_outputs: usize,
@@ -2330,6 +2329,65 @@ pub struct TreeEnsemble {
     has_categorical: bool,
     has_extended_routing: bool,
     has_zero_as_missing: bool,
+    compiled_plan: std::sync::OnceLock<Option<std::sync::Arc<super::predict::CompiledPredictPlan>>>,
+}
+
+impl Clone for TreeEnsemble {
+    fn clone(&self) -> Self {
+        let compiled_plan = match self.compiled_plan.get() {
+            Some(opt) => std::sync::OnceLock::from(opt.clone()),
+            None => std::sync::OnceLock::new(),
+        };
+        Self {
+            n_features: self.n_features,
+            num_outputs: self.num_outputs,
+            leaf_vector_dim: self.leaf_vector_dim,
+            trees_per_iteration: self.trees_per_iteration,
+            base_scores: self.base_scores.clone(),
+            post_transform: self.post_transform,
+            storage: self.storage.clone(),
+            has_categorical: self.has_categorical,
+            has_extended_routing: self.has_extended_routing,
+            has_zero_as_missing: self.has_zero_as_missing,
+            compiled_plan,
+        }
+    }
+}
+
+impl PartialEq for TreeEnsemble {
+    fn eq(&self, other: &Self) -> bool {
+        self.n_features == other.n_features
+            && self.num_outputs == other.num_outputs
+            && self.leaf_vector_dim == other.leaf_vector_dim
+            && self.trees_per_iteration == other.trees_per_iteration
+            && self.base_scores == other.base_scores
+            && self.post_transform == other.post_transform
+            && self.storage == other.storage
+            && self.has_categorical == other.has_categorical
+            && self.has_extended_routing == other.has_extended_routing
+            && self.has_zero_as_missing == other.has_zero_as_missing
+    }
+}
+
+impl core::fmt::Debug for TreeEnsemble {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TreeEnsemble")
+            .field("n_features", &self.n_features)
+            .field("num_outputs", &self.num_outputs)
+            .field("leaf_vector_dim", &self.leaf_vector_dim)
+            .field("trees_per_iteration", &self.trees_per_iteration)
+            .field("base_scores", &self.base_scores)
+            .field("post_transform", &self.post_transform)
+            .field("storage", &self.storage)
+            .field("has_categorical", &self.has_categorical)
+            .field("has_extended_routing", &self.has_extended_routing)
+            .field("has_zero_as_missing", &self.has_zero_as_missing)
+            .field(
+                "compiled_plan_cached",
+                &self.compiled_plan.get().and_then(Option::as_ref).is_some(),
+            )
+            .finish()
+    }
 }
 
 impl TreeEnsemble {
@@ -2396,6 +2454,12 @@ impl TreeEnsemble {
             has_zero_as_missing |= tree.has_zero_as_missing_splits();
         }
 
+        let compiled_plan = super::predict::maybe_prebuild_flat_plan_cell(
+            &trees,
+            n_features,
+            !has_categorical && !has_zero_as_missing,
+        );
+
         Ok(Self {
             n_features,
             num_outputs,
@@ -2407,6 +2471,7 @@ impl TreeEnsemble {
             has_categorical,
             has_extended_routing,
             has_zero_as_missing,
+            compiled_plan,
         })
     }
 
@@ -2453,6 +2518,11 @@ impl TreeEnsemble {
             has_zero_as_missing |= tree.has_zero_as_missing_splits();
         }
 
+        let compiled_plan = super::predict::maybe_prebuild_oblivious_plan_cell(
+            &trees,
+            !has_categorical && !has_zero_as_missing,
+        );
+
         Ok(Self {
             n_features,
             num_outputs,
@@ -2464,6 +2534,7 @@ impl TreeEnsemble {
             has_categorical,
             has_extended_routing,
             has_zero_as_missing,
+            compiled_plan,
         })
     }
 
@@ -2543,6 +2614,7 @@ impl TreeEnsemble {
         self.has_extended_routing |= tree.has_extended_routing();
         self.has_zero_as_missing |= tree.has_zero_as_missing_splits();
         trees.push(tree);
+        self.compiled_plan.take();
         Ok(())
     }
 
@@ -2578,6 +2650,7 @@ impl TreeEnsemble {
         self.has_extended_routing |= tree.has_extended_routing();
         self.has_zero_as_missing |= tree.has_zero_as_missing_splits();
         trees.push(tree);
+        self.compiled_plan.take();
         Ok(())
     }
 
@@ -2624,6 +2697,7 @@ impl TreeEnsemble {
                     trees.iter().any(ObliviousTree::has_zero_as_missing_splits);
             }
         }
+        self.compiled_plan.take();
         Ok(())
     }
 
@@ -2661,6 +2735,7 @@ impl TreeEnsemble {
                 tree.apply_scale_leaves_unchecked(factor);
             }
         }
+        self.compiled_plan.take();
         Ok(())
     }
 
@@ -2696,7 +2771,16 @@ impl TreeEnsemble {
                 }
             }
         }
+        self.compiled_plan.take();
         Ok(())
+    }
+
+    /// Returns the immutable lazy-cached prediction plan cell for this ensemble.
+    #[inline]
+    pub(super) fn compiled_plan_cell(
+        &self,
+    ) -> &std::sync::OnceLock<Option<std::sync::Arc<super::predict::CompiledPredictPlan>>> {
+        &self.compiled_plan
     }
 
     /// Expected input feature count (`>= 1`).

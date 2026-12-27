@@ -415,10 +415,12 @@ fn assert_bits_eq(actual: &[f64], expected: &[f64], label: &str) {
     }
 }
 
-/// Checks strict `0`-ULP bit equality for all non-transcendental paths, `<= 1` ULP parity on
+/// Checks strict `0`-ULP bit equality for all non-transcendental paths, `<= 4` ULP parity on
 /// native targets when comparing against an independent `std::f64::exp` oracle (since `math::exp_f64`
-/// is `< 0.79 ULP` from exact `e^x` and can differ from host libm by `1` ULP), and tight relative
-/// parity under Miri where transcendental `exp()` calls have intentional interpreter nondeterminism.
+/// is `< 0.79 ULP` from exact `e^x`, so `exp_f64` vs host libm differs by `<= 1.29 ULP`, and in
+/// Softmax `e_i / sum_j(e_j)` opposite-sign numerator/denominator deviations plus `0.5 ULP`
+/// division rounding give `<= 4 ULP`, while all internal paths match to strict `0` ULP), and tight
+/// relative parity under Miri where host `std::f64::exp` has intentional interpreter nondeterminism.
 fn assert_pred_eq(actual: &[f64], expected: &[f64], uses_exp_transform: bool, label: &str) {
     #[cfg(miri)]
     if uses_exp_transform {
@@ -438,8 +440,8 @@ fn assert_pred_eq(actual: &[f64], expected: &[f64], uses_exp_transform: bool, la
         for (i, (&a, &e)) in actual.iter().zip(expected).enumerate() {
             let ulp_diff = a.to_bits().abs_diff(e.to_bits());
             assert!(
-                ulp_diff <= 2,
-                "{label}: transcendental ULP mismatch ({ulp_diff} > 2) at idx={i} (actual={a:?} [0x{:016x}], expected={e:?} [0x{:016x}])",
+                ulp_diff <= 4,
+                "{label}: transcendental ULP mismatch ({ulp_diff} > 4) at idx={i} (actual={a:?} [0x{:016x}], expected={e:?} [0x{:016x}])",
                 a.to_bits(),
                 e.to_bits()
             );
@@ -2809,6 +2811,352 @@ fn deep_compact_16k_and_hybrid_leaf_matrix_zero_ulp_and_zero_alloc_oracle() {
             (allocs, reallocs),
             (0, 0),
             "deep compact predict + hybrid leaf_matrix must perform zero heap allocations"
+        );
+    }
+}
+
+/// WP-6B-2 differential oracle verifying `CompiledPredictPlan`, `FlatTree` Top-3 `64xP` L1d
+/// transpose, `B = 1` 4-tree software-pipelined traversal, mutator invalidation, and 100-call
+/// post-warmup `CountingAllocator == (0, 0)` across all layouts, depths, and batch tails.
+#[test]
+fn wp6b2_flat_top3_b1_pipelined_and_plan_lifecycle_zero_ulp_and_zero_alloc_oracle() {
+    let _guard = shared_test_guard();
+    let mut rng = Xoshiro256PlusPlus::from_seed(0x006B_2F1A_7001);
+    let pool1 = ThreadPool::new(1).unwrap();
+    let pool4 = ThreadPool::new(4).unwrap();
+
+    let batch_sizes: &[usize] = if cfg!(miri) {
+        &[1, 3, 8, 17, 33]
+    } else {
+        &[
+            1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 128, 517, 2051,
+        ]
+    };
+    let col_counts: &[usize] = if cfg!(miri) {
+        &[1, 7]
+    } else {
+        &[1, 7, 32, 64, 65]
+    };
+    let max_b = *batch_sizes.last().unwrap();
+
+    for &n_cols in col_counts {
+        let thresholds = [-1.5, -0.0, 0.0, 0.35, 1.5, f64::INFINITY];
+        let mut x32 = vec![0.0_f32; max_b * n_cols];
+        for (i, slot) in x32.iter_mut().enumerate() {
+            *slot = match i % 22 {
+                0..=3 => f32::NAN, // ~18% NaN
+                4 => -0.0_f32,
+                5 => 0.0_f32,
+                6 => f32::from_bits(1),
+                7 => -f32::from_bits(1),
+                _ => ((rng.next_f64() - 0.5) * 4.0) as f32,
+            };
+        }
+        if n_cols >= 7 {
+            for r in 0..max_b {
+                x32[r * n_cols + 2] = f32::NAN; // all-NaN column
+                x32[r * n_cols + 5] = 0.25; // constant column
+            }
+        }
+        let x64: Vec<f64> = x32.iter().map(|&v| f64::from(v)).collect();
+
+        // Include stump + d=1..=6 + d=12 + d=18 with enough trees so Top-3 transpose engages for P<=64.
+        let tree_counts: &[usize] = if cfg!(miri) {
+            &[1, 4, 7]
+        } else if n_cols == 32 {
+            &[1, 3, 4, 5, 7, 16, 64]
+        } else {
+            &[4, 24]
+        };
+
+        for &n_trees in tree_counts {
+            let depths_pool: &[usize] = &[0, 1, 2, 3, 4, 6, 12, 18];
+            let trees: Vec<FlatTree> = (0..n_trees)
+                .map(|t| {
+                    let d = depths_pool[t % depths_pool.len()];
+                    build_numerical_tree(
+                        &mut rng,
+                        n_cols,
+                        d,
+                        CmpMode::Mixed,
+                        DefaultDir::Mixed,
+                        true,
+                        &thresholds,
+                        0.15,
+                    )
+                })
+                .collect();
+            let ens =
+                TreeEnsemble::try_new(n_cols, vec![0.125], PostTransform::Identity, trees).unwrap();
+
+            let mut oracle_full = vec![0.0_f64; max_b];
+            for r in 0..max_b {
+                let row64 = &x64[r * n_cols..(r + 1) * n_cols];
+                oracle_full[r] = oracle_eval_ensemble_row(&ens, row64, true)[0];
+                let single = ens
+                    .predict_row_raw_f32(&x32[r * n_cols..(r + 1) * n_cols])
+                    .unwrap();
+                assert_eq!(
+                    single.to_bits(),
+                    oracle_full[r].to_bits(),
+                    "B=1 4-tree pipeline vs oracle mismatch P={n_cols} T={n_trees} r={r}"
+                );
+            }
+
+            let sweep_b: &[usize] = if n_trees == 64 {
+                batch_sizes
+            } else if cfg!(miri) {
+                &[1, 8, 33]
+            } else {
+                &[1, 7, 8, 16, 32, 64, 65, 517]
+            };
+            for &b in sweep_b {
+                let rm32 = RowMajorView::try_new(&x32[..b * n_cols], b, n_cols).unwrap();
+                let rm64 = RowMajorView::try_new(&x64[..b * n_cols], b, n_cols).unwrap();
+                let stride = b + 5;
+                let cm32_buf = to_col_major(&x32[..b * n_cols], b, n_cols, stride, f32::INFINITY);
+                let cm64_buf =
+                    to_col_major(&x64[..b * n_cols], b, n_cols, stride, f64::NEG_INFINITY);
+                let cm32 = ColMajorView::try_new_strided(&cm32_buf, b, n_cols, stride).unwrap();
+                let cm64 = ColMajorView::try_new_strided(&cm64_buf, b, n_cols, stride).unwrap();
+                let (ind32, idx32, val32) = to_csr_f32(&x32[..b * n_cols], b, n_cols);
+                let (ind64, idx64, val64) = to_csr_f64(&x64[..b * n_cols], b, n_cols);
+                let csr32 = CsrView::try_new(b, n_cols, &ind32, &idx32, &val32).unwrap();
+                let csr64 = CsrView::try_new(b, n_cols, &ind64, &idx64, &val64).unwrap();
+                let expected = &oracle_full[..b];
+
+                for (lname, view) in [
+                    ("rm32", RowBlockView::from(rm32)),
+                    ("rm64", RowBlockView::from(rm64)),
+                    ("cm32", RowBlockView::from(cm32)),
+                    ("cm64", RowBlockView::from(cm64)),
+                    ("csr32", RowBlockView::from(csr32)),
+                    ("csr64", RowBlockView::from(csr64)),
+                ] {
+                    let mut p_seq = vec![f64::NAN; b];
+                    let mut p_1t = vec![f64::NAN; b];
+                    let mut p_4t = vec![f64::NAN; b];
+                    ens.predict_block_seq_into(view, true, &mut p_seq).unwrap();
+                    ens.predict_block_into(view, true, &mut p_1t, &pool1)
+                        .unwrap();
+                    ens.predict_block_into(view, true, &mut p_4t, &pool4)
+                        .unwrap();
+                    let tag = format!("P={n_cols} T={n_trees} B={b} {lname}");
+                    assert_bits_eq(&p_seq, expected, &format!("{tag} seq"));
+                    assert_bits_eq(&p_1t, expected, &format!("{tag} 1T"));
+                    assert_bits_eq(&p_4t, expected, &format!("{tag} 4T"));
+                }
+            }
+        }
+    }
+
+    // Plan lifecycle: `PartialEq` cold == warm, `Clone`, and mutator invalidation parity.
+    {
+        let n_cols = 12usize;
+        let thresholds = [-1.0, 0.0, 1.0];
+        let mut ens_cold =
+            TreeEnsemble::try_empty(n_cols, vec![0.05], PostTransform::Identity).unwrap();
+        let trees: Vec<FlatTree> = (0..10)
+            .map(|i| {
+                build_numerical_tree(
+                    &mut rng,
+                    n_cols,
+                    [3, 6, 12][i % 3],
+                    CmpMode::Mixed,
+                    DefaultDir::Mixed,
+                    true,
+                    &thresholds,
+                    0.2,
+                )
+            })
+            .collect();
+        for t in &trees {
+            ens_cold.push_tree(t.clone()).unwrap();
+        }
+        let mut ens_warm = ens_cold.clone();
+        let x32: Vec<f32> = (0..64 * n_cols)
+            .map(|i| ((i * 13) % 31) as f32 * 0.1 - 1.5)
+            .collect();
+        let x64: Vec<f64> = x32.iter().map(|&v| f64::from(v)).collect();
+        let rv = RowMajorView::try_new(&x32, 64, n_cols).unwrap();
+        let mut out = vec![0.0_f64; 64];
+        ens_warm
+            .predict_row_major_f32_seq_into(rv, true, &mut out)
+            .unwrap();
+        assert_eq!(ens_cold, ens_warm);
+
+        let extra = build_numerical_tree(
+            &mut rng,
+            n_cols,
+            6,
+            CmpMode::Mixed,
+            DefaultDir::Mixed,
+            true,
+            &thresholds,
+            0.2,
+        );
+        ens_warm.push_tree(extra).unwrap();
+        ens_warm.scale_tree(2, 0.75).unwrap();
+        ens_warm.scale_all_trees(1.1).unwrap();
+        ens_warm.truncate_trees(8).unwrap();
+        ens_warm
+            .predict_row_major_f32_seq_into(rv, true, &mut out)
+            .unwrap();
+        for r in 0..64 {
+            let exp =
+                oracle_eval_ensemble_row(&ens_warm, &x64[r * n_cols..(r + 1) * n_cols], true)[0];
+            assert_eq!(
+                out[r].to_bits(),
+                exp.to_bits(),
+                "mutator invalidation row {r}"
+            );
+        }
+    }
+
+    // 100 post-warmup calls zero-alloc gate across Flat d=6, Flat d=12, range, shared, leaf_matrix.
+    #[cfg(not(miri))]
+    {
+        drop(_guard);
+        let _ex = counting_alloc::exclusive_guard();
+        const P: usize = 24;
+        const MAX_B: usize = 520;
+        let thresholds = [-1.5, -0.25, 0.0, 0.25, 1.5];
+        let x32: Vec<f32> = (0..MAX_B * P)
+            .map(|i| ((i * 29) % 41) as f32 * 0.1 - 2.0)
+            .collect();
+
+        let ens_d6 = TreeEnsemble::try_new(
+            P,
+            vec![0.1],
+            PostTransform::Identity,
+            (0..32)
+                .map(|_| {
+                    build_numerical_tree(
+                        &mut rng,
+                        P,
+                        6,
+                        CmpMode::Mixed,
+                        DefaultDir::Mixed,
+                        true,
+                        &thresholds,
+                        0.1,
+                    )
+                })
+                .collect(),
+        )
+        .unwrap();
+        let ens_d12 = TreeEnsemble::try_new(
+            P,
+            vec![0.1],
+            PostTransform::Identity,
+            (0..16)
+                .map(|_| {
+                    build_numerical_tree(
+                        &mut rng,
+                        P,
+                        12,
+                        CmpMode::Mixed,
+                        DefaultDir::Mixed,
+                        true,
+                        &thresholds,
+                        0.1,
+                    )
+                })
+                .collect(),
+        )
+        .unwrap();
+        const K_SHARED: usize = 4;
+        let n_logical = 12usize;
+        let mut shared_trees = Vec::with_capacity(n_logical * K_SHARED);
+        let mut leaf_vectors = Vec::new();
+        let mut offsets = Vec::with_capacity(n_logical);
+        for _ in 0..n_logical {
+            let base_t = build_numerical_tree(
+                &mut rng,
+                P,
+                6,
+                CmpMode::Mixed,
+                DefaultDir::Mixed,
+                true,
+                &thresholds,
+                0.1,
+            );
+            offsets.push(leaf_vectors.len());
+            for _ in 0..(base_t.num_leaves() as usize * K_SHARED) {
+                leaf_vectors.push((rng.next_f64() - 0.5) * 0.2);
+            }
+            for _ in 0..K_SHARED {
+                shared_trees.push(base_t.clone());
+            }
+        }
+        let ens_shared =
+            TreeEnsemble::try_new(P, vec![0.0; K_SHARED], PostTransform::Softmax, shared_trees)
+                .unwrap();
+
+        let mut out1 = vec![0.0_f64; MAX_B];
+        let mut out_k = vec![0.0_f64; MAX_B * K_SHARED];
+        let mut leaves_d6 = vec![0u32; MAX_B * ens_d6.num_trees()];
+        let mut leaves_d12 = vec![0u32; MAX_B * ens_d12.num_trees()];
+        let full_view = RowBlockView::from(RowMajorView::try_new(&x32, MAX_B, P).unwrap());
+
+        // Warmup outside zero-alloc gate.
+        ens_d6
+            .predict_block_into(full_view, true, &mut out1, &pool4)
+            .unwrap();
+        ens_d12
+            .predict_block_into(full_view, true, &mut out1, &pool4)
+            .unwrap();
+        ens_shared
+            .predict_shared_topology_block_into(
+                n_logical,
+                &leaf_vectors,
+                &offsets,
+                false,
+                full_view,
+                &mut out_k,
+                &pool4,
+            )
+            .unwrap();
+        ens_d12
+            .predict_leaf_matrix_seq_into(full_view, &mut leaves_d12)
+            .unwrap();
+
+        counting_alloc::reset_and_start();
+        for iter in 0..100usize {
+            let b = [8usize, 16, 32, 64, 520][iter % 5];
+            let rv = RowMajorView::try_new(&x32[..b * P], b, P).unwrap();
+            let bv = RowBlockView::from(rv);
+            ens_d6
+                .predict_block_seq_into(bv, true, &mut out1[..b])
+                .unwrap();
+            ens_d12
+                .predict_block_seq_into(bv, true, &mut out1[..b])
+                .unwrap();
+            ens_d6
+                .predict_block_with_range_seq_into(bv, 4..20, true, &mut out1[..b])
+                .unwrap();
+            ens_shared
+                .predict_shared_topology_block_seq_into(
+                    n_logical,
+                    &leaf_vectors,
+                    &offsets,
+                    false,
+                    bv,
+                    &mut out_k[..b * K_SHARED],
+                )
+                .unwrap();
+            ens_d6
+                .predict_leaf_matrix_seq_into(bv, &mut leaves_d6[..b * ens_d6.num_trees()])
+                .unwrap();
+            ens_d12
+                .predict_leaf_matrix_seq_into(bv, &mut leaves_d12[..b * ens_d12.num_trees()])
+                .unwrap();
+        }
+        let (allocs, reallocs) = counting_alloc::stop_and_read();
+        assert_eq!(
+            (allocs, reallocs),
+            (0, 0),
+            "expected (0, 0) allocs across 100 post-warmup WP-6B-2 Flat calls, got ({allocs}, {reallocs})"
         );
     }
 }
