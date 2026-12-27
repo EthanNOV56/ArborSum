@@ -41,10 +41,10 @@ use arborsum_core::rng::SplitMix64;
 use arborsum_core::tree::{ObliviousTree, PostTransform, TreeEnsemble};
 use arborsum_core::types::{FeatureKind, GradHess, GradHessF64, HistBin};
 use arborsum_gbdt::{
-    CompiledObliviousTreeBuffer, CompiledTreeBuffer, EvalScratch, EvalTargets, GammaDeviance,
-    GammaObjective, GbdtBooster, GbdtWorkspace, LeafRenewalContext, Metric, MultiPinball,
-    MultiQuantileObjective, MultiRmse, MultiRmseObjective, NormalNll, NormalNllObjective,
-    Objective, ObjectiveScratch, QuantileObjective, TrainingTargets,
+    CompiledObliviousTreeBuffer, CompiledTreeBuffer, EvalScratch, EvalSet, EvalTargets, FitOptions,
+    GammaDeviance, GammaObjective, GbdtBooster, GbdtWorkspace, LeafRenewalContext, Metric,
+    MultiPinball, MultiQuantileObjective, MultiRmse, MultiRmseObjective, NormalNll,
+    NormalNllObjective, Objective, ObjectiveScratch, QuantileObjective, TrainingTargets,
 };
 
 struct CountingAllocator;
@@ -3755,4 +3755,318 @@ fn oblivious_depth_8_pool_cells_gt_64_and_branch2_bundle_det_parity() {
             pb_nd[i]
         );
     }
+}
+
+/// Generates a deterministic S2-like dataset with `n_dense` columns containing `18% NaN` plus
+/// `n_sparse` mutually exclusive sparse columns grouped in 4-wide EFB blocks.
+fn make_nan18_efb_dataset(
+    n_rows: usize,
+    n_eval: usize,
+    n_dense: usize,
+    n_sparse: usize,
+    seed: u64,
+) -> (Vec<f32>, Vec<f32>, Vec<f64>, Vec<f64>) {
+    let n_cols = n_dense + n_sparse;
+    let total = n_rows + n_eval;
+    let mut rng = SplitMix64::new(seed);
+    let mut x = vec![0.0_f32; total * n_cols];
+    let mut sig = vec![0.0_f64; total];
+    let n_groups = n_sparse / 4;
+    for (r, sig_slot) in sig.iter_mut().enumerate() {
+        let base = r * n_cols;
+        let mut s = 0.0_f64;
+        for c in 0..n_dense {
+            if next_unit_f64(&mut rng) < 0.18 {
+                x[base + c] = f32::NAN;
+            } else {
+                let v = (next_unit_f64(&mut rng) - 0.5) * 4.0;
+                x[base + c] = v as f32;
+                if c < 6 {
+                    s += if (c & 1) == 0 { 1.1 * v } else { -0.9 * v };
+                }
+            }
+        }
+        for g in 0..n_groups {
+            if next_unit_f64(&mut rng) < 0.30 {
+                let sub = (rng.next_u64() as usize) & 3;
+                let col = n_dense + g * 4 + sub;
+                let v = (next_unit_f64(&mut rng) * 2.0 + 0.2) as f32;
+                x[base + col] = v;
+                if g < 2 {
+                    s += 0.5 * f64::from(v) * ((sub as f64) - 1.5);
+                }
+            }
+        }
+        *sig_slot = s + (next_unit_f64(&mut rng) - 0.5) * 0.4;
+    }
+    let x_tr = x[..n_rows * n_cols].to_vec();
+    let x_ev = x[n_rows * n_cols..].to_vec();
+    let s_tr = sig[..n_rows].to_vec();
+    let s_ev = sig[n_rows..].to_vec();
+    (x_tr, x_ev, s_tr, s_ev)
+}
+
+fn make_multiclass_labels_from_signal(sig: &[f64], k: usize) -> Vec<f32> {
+    sig.iter()
+        .enumerate()
+        .map(|(i, &s)| {
+            if i < k {
+                i as f32
+            } else {
+                let norm = ((s + 6.0) / 12.0).clamp(0.0, 0.999_999);
+                ((norm * (k as f64)).floor() as usize).min(k - 1) as f32
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn oblivious_separate_trees_zero_ulp_1t_2t_7t_16t_k3_k7_k20_nan18_efb() {
+    let _guard = TEST_PHASE_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let n_rows = 2_400usize;
+    let n_eval = 256usize;
+    let n_dense = 12usize;
+    let n_sparse = 12usize;
+    let n_cols = n_dense + n_sparse;
+    let (x_tr, x_ev, sig_tr, sig_ev) =
+        make_nan18_efb_dataset(n_rows, n_eval, n_dense, n_sparse, 0x5206_0001);
+    let view_tr = RowMajorView::try_new(&x_tr, n_rows, n_cols).unwrap();
+    let view_ev = RowMajorView::try_new(&x_ev, n_eval, n_cols).unwrap();
+    let kinds = vec![FeatureKind::Numerical; n_cols];
+    let binning = BinningConfig::default().with_efb(true);
+
+    let pool1 = ThreadPool::new(1).unwrap();
+    let pool2 = ThreadPool::new(2).unwrap();
+    let pool7 = ThreadPool::new(7).unwrap();
+    let pool16 = ThreadPool::new(16).unwrap();
+
+    let (qds, mappers) = QuantizedDataset::from_block(
+        RowBlockView::from(view_tr),
+        &kinds,
+        &binning,
+        &DeterminismConfig::default(),
+        &pool7,
+    )
+    .unwrap();
+    assert!(
+        qds.num_bundles() > 0,
+        "expected EFB bundles on 18% NaN + sparse dataset"
+    );
+
+    // 1. 0-ULP 1T == 2T == 7T == 16T (`det=true`) across K in {3, 7, 20} `Oblivious(6) SeparateTrees`.
+    for &k in &[3usize, 7usize, 20usize] {
+        let y_tr = make_multiclass_labels_from_signal(&sig_tr, k);
+        let y_ev = make_multiclass_labels_from_signal(&sig_ev, k);
+        let make_cfg = |threads: usize| {
+            BoostingConfig::multiclass(k as u32)
+                .with_multi_output_strategy(MultiOutputStrategy::SeparateTrees)
+                .with_oblivious(6)
+                .with_n_estimators(4)
+                .with_learning_rate(0.15)
+                .with_min_child_samples(8)
+                .with_efb(true)
+                .with_deterministic(true)
+                .with_threads(threads)
+                .with_seed(0x5206_0100 ^ (k as u64))
+        };
+
+        let fit_and_pred = |threads: usize, pool: &ThreadPool| {
+            let booster = GbdtBooster::new(make_cfg(threads)).unwrap();
+            let opts = if k == 7 {
+                FitOptions::new()
+                    .with_eval_set(EvalSet::from_block(RowBlockView::from(view_ev), &y_ev))
+            } else {
+                FitOptions::new()
+            };
+            let model = booster
+                .fit_quantized_with_pool(&qds, &mappers, &y_tr, opts, pool)
+                .unwrap();
+            let mut raw = vec![0.0_f64; n_eval * k];
+            model
+                .predict_raw_block_into(RowBlockView::from(view_ev), &mut raw, pool)
+                .unwrap();
+            let splits = model.feature_importance_split().to_vec();
+            let gains = model.feature_importance_gain().to_vec();
+            let history: Vec<f64> = model.eval_metrics().iter().map(|m| m.loss).collect();
+            (raw, splits, gains, history)
+        };
+
+        let (raw1, sp1, gn1, h1) = fit_and_pred(1, &pool1);
+        for (label, threads, pool) in [("2T", 2, &pool2), ("7T", 7, &pool7), ("16T", 16, &pool16)] {
+            let (raw_n, sp_n, gn_n, h_n) = fit_and_pred(threads, pool);
+            assert_slice_bits_eq(
+                &format!("K={k} Oblivious Sep raw 1T=={label}"),
+                &raw1,
+                &raw_n,
+            );
+            assert_eq!(sp1, sp_n, "K={k} Oblivious Sep split counts 1T!={label}");
+            assert_slice_bits_eq(
+                &format!("K={k} Oblivious Sep gains 1T=={label}"),
+                &gn1,
+                &gn_n,
+            );
+            assert_slice_bits_eq(
+                &format!("K={k} Oblivious Sep eval_history 1T=={label}"),
+                &h1,
+                &h_n,
+            );
+        }
+    }
+
+    // 2. Branch-1 `det_stripe_eligible` (`n_rows = 18_000 >= DET_STRIPE_MIN_ROWS`) exercising
+    // `accum_scalar_exec_group_raw_f32` and `accum_scalar_exec_group_raw_f64` at `level == 0`
+    // AND gated 2-pass sub-striped vs 1-pass `partition_level_cells` across `1T == 2T == 7T == 16T`.
+    let n_large = 18_000usize;
+    let (xl_tr, xl_ev, sl_tr, _) = make_nan18_efb_dataset(n_large, 128, 8, 8, 0x5206_0200);
+    let view_l_tr = RowMajorView::try_new(&xl_tr, n_large, 16).unwrap();
+    let view_l_ev = RowMajorView::try_new(&xl_ev, 128, 16).unwrap();
+    let kinds_l = vec![FeatureKind::Numerical; 16];
+    let (qds_l, mappers_l) = QuantizedDataset::from_block(
+        RowBlockView::from(view_l_tr),
+        &kinds_l,
+        &binning,
+        &DeterminismConfig::default(),
+        &pool7,
+    )
+    .unwrap();
+    assert!(qds_l.num_bundles() > 0);
+    let yl_tr = make_multiclass_labels_from_signal(&sl_tr, 3);
+    for &prec in &[GradHessPrecision::F32, GradHessPrecision::F64] {
+        let make_l_cfg = |threads: usize| {
+            let mut cfg = BoostingConfig::multiclass(3)
+                .with_multi_output_strategy(MultiOutputStrategy::SeparateTrees)
+                .with_oblivious(5)
+                .with_n_estimators(2)
+                .with_learning_rate(0.15)
+                .with_min_child_samples(10)
+                .with_efb(true)
+                .with_deterministic(true)
+                .with_threads(threads)
+                .with_seed(0x5206_0300);
+            cfg.grad_hess_precision = prec;
+            cfg
+        };
+        let m1 = GbdtBooster::new(make_l_cfg(1))
+            .unwrap()
+            .fit_quantized_with_pool(&qds_l, &mappers_l, &yl_tr, FitOptions::new(), &pool1)
+            .unwrap();
+        let mut p1 = vec![0.0_f64; 128 * 3];
+        m1.predict_raw_block_into(RowBlockView::from(view_l_ev), &mut p1, &pool1)
+            .unwrap();
+        for (label, threads, pool) in [("2T", 2, &pool2), ("7T", 7, &pool7), ("16T", 16, &pool16)] {
+            let mn = GbdtBooster::new(make_l_cfg(threads))
+                .unwrap()
+                .fit_quantized_with_pool(&qds_l, &mappers_l, &yl_tr, FitOptions::new(), pool)
+                .unwrap();
+            let mut pn = vec![0.0_f64; 128 * 3];
+            mn.predict_raw_block_into(RowBlockView::from(view_l_ev), &mut pn, pool)
+                .unwrap();
+            assert_slice_bits_eq(
+                &format!("Branch1 {prec:?} K=3 Oblivious Sep 1T=={label}"),
+                &p1,
+                &pn,
+            );
+        }
+    }
+}
+
+#[test]
+fn oblivious_separate_trees_parallel_class_batcher_zero_alloc_hot_loop() {
+    let _write_guard = TEST_PHASE_LOCK.write().unwrap_or_else(|e| e.into_inner());
+    let n_rows = 2_048usize;
+    let n_dense = 8usize;
+    let n_sparse = 8usize;
+    let n_cols = n_dense + n_sparse;
+    let k = 7usize;
+    let (x_tr, _, sig_tr, _) = make_nan18_efb_dataset(n_rows, 0, n_dense, n_sparse, 0x5206_0400);
+    let view_tr = RowMajorView::try_new(&x_tr, n_rows, n_cols).unwrap();
+    let kinds = vec![FeatureKind::Numerical; n_cols];
+    let binning = BinningConfig::default().with_efb(true);
+    let pool1 = ThreadPool::new(1).unwrap();
+    let pool16 = ThreadPool::new(16).unwrap();
+    let (qds, mappers) = QuantizedDataset::from_block(
+        RowBlockView::from(view_tr),
+        &kinds,
+        &binning,
+        &DeterminismConfig::default(),
+        &pool16,
+    )
+    .unwrap();
+    assert!(qds.num_bundles() > 0);
+    let y_tr = make_multiclass_labels_from_signal(&sig_tr, k);
+    let targets = TrainingTargets::new(&y_tr);
+
+    let cfg_16t = BoostingConfig::multiclass(k as u32)
+        .with_multi_output_strategy(MultiOutputStrategy::SeparateTrees)
+        .with_oblivious(6)
+        .with_n_estimators(4)
+        .with_learning_rate(0.1)
+        .with_min_child_samples(8)
+        .with_efb(true)
+        .with_deterministic(true)
+        .with_threads(16)
+        .with_seed(0x5206_0500);
+    let mut cfg_1t = cfg_16t.clone();
+    cfg_1t.parallelism.num_threads = Some(1);
+
+    let mut ws1 = GbdtWorkspace::try_new(&cfg_1t, &qds, &mappers, &pool1).unwrap();
+    let mut ws16 = GbdtWorkspace::try_new(&cfg_16t, &qds, &mappers, &pool16).unwrap();
+    ws1.init_scores_vec_from_targets(&targets, None, &pool1)
+        .unwrap();
+    ws16.init_scores_vec_from_targets(&targets, None, &pool16)
+        .unwrap();
+    let mut buf1 = ws1.allocate_oblivious_tree_buffer();
+    let mut buf16 = ws16.allocate_oblivious_tree_buffer();
+
+    // Warm up round 0 so TLS active-pool state is initialized prior to zero-alloc measurement.
+    for c in 0..k {
+        ws1.build_next_oblivious_tree_into_buffer(
+            0, c, &qds, &mappers, &targets, &pool1, &mut buf1,
+        )
+        .unwrap();
+        ws16.build_next_oblivious_tree_into_buffer(
+            0, c, &qds, &mappers, &targets, &pool16, &mut buf16,
+        )
+        .unwrap();
+    }
+    assert_slice_bits_eq(
+        "Oblivious Sep K=7 round 0 scores 1T==16T",
+        ws1.scores(),
+        ws16.scores(),
+    );
+
+    ALLOC_CALLS.store(0, Ordering::SeqCst);
+    REALLOC_CALLS.store(0, Ordering::SeqCst);
+    TRACKING.store(true, Ordering::SeqCst);
+    for iter in 1..4 {
+        for c in 0..k {
+            ws16.build_next_oblivious_tree_into_buffer(
+                iter, c, &qds, &mappers, &targets, &pool16, &mut buf16,
+            )
+            .unwrap();
+        }
+    }
+    TRACKING.store(false, Ordering::SeqCst);
+    let allocs = ALLOC_CALLS.load(Ordering::SeqCst);
+    let reallocs = REALLOC_CALLS.load(Ordering::SeqCst);
+    assert_eq!(
+        allocs + reallocs,
+        0,
+        "Oblivious SeparateTrees ParallelClassBatcher hot loop performed heap allocations \
+         (alloc={allocs}, realloc={reallocs})"
+    );
+
+    for iter in 1..4 {
+        for c in 0..k {
+            ws1.build_next_oblivious_tree_into_buffer(
+                iter, c, &qds, &mappers, &targets, &pool1, &mut buf1,
+            )
+            .unwrap();
+        }
+    }
+    assert_slice_bits_eq(
+        "Oblivious Sep K=7 round 1..4 scores 1T==16T",
+        ws1.scores(),
+        ws16.scores(),
+    );
 }

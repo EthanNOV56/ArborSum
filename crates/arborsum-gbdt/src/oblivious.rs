@@ -910,6 +910,229 @@ fn accum_vector_exec_group_raw<G: GradSample>(
     }
 }
 
+/// Scalar `k_outputs == 1` (`f32`) fast path for raw stripe accumulation, delegating dense
+/// single features (`DenseU4`/`DenseU8`/`DenseU16`) to the L0 4-buffer AVX2 column kernels and
+/// dense bundles (`DenseU8`/`DenseU16`) to L0 AVX2 `FeatureBundle::build_histograms_*_with_backend`
+/// (`deterministic_1buf = true`, `0`-ULP identical ascending row order). Sparse/trivial columns
+/// keep raw accumulation so `finalize_vector_exec_group_mfb` reconstructs `most_freq_bin` once
+/// after merging all stripes.
+#[allow(clippy::too_many_arguments)]
+fn accum_scalar_exec_group_raw_f32(
+    group: ExecutionGroup,
+    span: ExecGroupSpan,
+    dataset: &QuantizedDataset,
+    bundle_workspaces: &[BundleWorkspace],
+    indices: &[u32],
+    contiguous_start: Option<usize>,
+    indices_sorted: bool,
+    ordered_gh: &[GradHess],
+    group_bins: &mut [HistBin],
+    group_counts: &mut [u32],
+    backend: KernelBackend,
+) {
+    let len = indices.len();
+    match group {
+        ExecutionGroup::Single { feature } => {
+            let f = feature as usize;
+            let col = &dataset.columns()[f];
+            let meta = &dataset.column_metas()[f];
+            let nb = usize::from(meta.num_bins);
+            if len == 0 || meta.is_trivial {
+                group_bins[..nb].fill(HistBin::zero());
+                group_counts[..nb].fill(0);
+                return;
+            }
+            if matches!(
+                col,
+                FeatureColumn::DenseU4 { .. }
+                    | FeatureColumn::DenseU8 { .. }
+                    | FeatureColumn::DenseU16 { .. }
+            ) {
+                let ok = if let Some(start) = contiguous_start {
+                    build_column_histogram_contiguous(
+                        col,
+                        meta,
+                        start..start + len,
+                        ordered_gh,
+                        HistBin::zero(),
+                        &mut group_bins[..nb],
+                        &mut group_counts[..nb],
+                        backend,
+                    )
+                    .is_ok()
+                } else {
+                    build_column_histogram_indexed(
+                        col,
+                        meta,
+                        indices,
+                        ordered_gh,
+                        Some(indices_sorted),
+                        HistBin::zero(),
+                        &mut group_bins[..nb],
+                        &mut group_counts[..nb],
+                        backend,
+                    )
+                    .is_ok()
+                };
+                if ok {
+                    return;
+                }
+            }
+        }
+        ExecutionGroup::Bundle { bundle_id } => {
+            let b_idx = bundle_id as usize;
+            let bundle = &dataset.bundles()[b_idx];
+            if matches!(
+                bundle.column(),
+                BundledColumn::DenseU8 { .. } | BundledColumn::DenseU16 { .. }
+            ) {
+                let bw = &bundle_workspaces[b_idx];
+                let (lut, active_flags) = if bw.all_subs_active {
+                    (bw.base_lut.as_slice(), None)
+                } else {
+                    (
+                        bw.masked_lut.as_slice(),
+                        Some(bw.active_sub_flags.as_slice()),
+                    )
+                };
+                let mut stripe_sum = HistBin::zero();
+                for &g in &ordered_gh[..len] {
+                    g.accumulate_into(&mut stripe_sum);
+                }
+                let ok = if let Some(start) = contiguous_start {
+                    bundle
+                        .build_histograms_contiguous_with_backend(
+                            start..start + len,
+                            &ordered_gh[..len],
+                            stripe_sum,
+                            bw.slot_start,
+                            lut,
+                            active_flags,
+                            true,
+                            &mut group_bins[..span.slot_len],
+                            &mut group_counts[..span.slot_len],
+                            backend,
+                        )
+                        .is_ok()
+                } else {
+                    bundle
+                        .build_histograms_indexed_with_backend(
+                            indices,
+                            &ordered_gh[..len],
+                            Some(indices_sorted),
+                            stripe_sum,
+                            bw.slot_start,
+                            lut,
+                            active_flags,
+                            true,
+                            &mut group_bins[..span.slot_len],
+                            &mut group_counts[..span.slot_len],
+                            backend,
+                        )
+                        .is_ok()
+                };
+                if ok {
+                    return;
+                }
+            }
+        }
+    }
+    accum_vector_exec_group_raw(
+        group,
+        span,
+        dataset,
+        bundle_workspaces,
+        indices,
+        contiguous_start,
+        indices_sorted,
+        ordered_gh,
+        1,
+        group_bins,
+        group_counts,
+        backend,
+    );
+}
+
+/// Scalar `k_outputs == 1` (`f64`) fast path for raw stripe accumulation, delegating dense
+/// single features to `build_column_histogram_*_f64`.
+#[allow(clippy::too_many_arguments)]
+fn accum_scalar_exec_group_raw_f64(
+    group: ExecutionGroup,
+    span: ExecGroupSpan,
+    dataset: &QuantizedDataset,
+    bundle_workspaces: &[BundleWorkspace],
+    indices: &[u32],
+    contiguous_start: Option<usize>,
+    indices_sorted: bool,
+    ordered_gh: &[GradHessF64],
+    group_bins: &mut [HistBin],
+    group_counts: &mut [u32],
+    backend: KernelBackend,
+) {
+    let len = indices.len();
+    if let ExecutionGroup::Single { feature } = group {
+        let f = feature as usize;
+        let col = &dataset.columns()[f];
+        let meta = &dataset.column_metas()[f];
+        let nb = usize::from(meta.num_bins);
+        if len == 0 || meta.is_trivial {
+            group_bins[..nb].fill(HistBin::zero());
+            group_counts[..nb].fill(0);
+            return;
+        }
+        if matches!(
+            col,
+            FeatureColumn::DenseU4 { .. }
+                | FeatureColumn::DenseU8 { .. }
+                | FeatureColumn::DenseU16 { .. }
+        ) {
+            let ok = if let Some(start) = contiguous_start {
+                build_column_histogram_contiguous_f64(
+                    col,
+                    meta,
+                    start..start + len,
+                    ordered_gh,
+                    HistBin::zero(),
+                    &mut group_bins[..nb],
+                    &mut group_counts[..nb],
+                    backend,
+                )
+                .is_ok()
+            } else {
+                build_column_histogram_indexed_f64(
+                    col,
+                    meta,
+                    indices,
+                    ordered_gh,
+                    Some(indices_sorted),
+                    HistBin::zero(),
+                    &mut group_bins[..nb],
+                    &mut group_counts[..nb],
+                    backend,
+                )
+                .is_ok()
+            };
+            if ok {
+                return;
+            }
+        }
+    }
+    accum_vector_exec_group_raw(
+        group,
+        span,
+        dataset,
+        bundle_workspaces,
+        indices,
+        contiguous_start,
+        indices_sorted,
+        ordered_gh,
+        1,
+        group_bins,
+        group_counts,
+        backend,
+    );
+}
+
 /// Reconstructs `most_freq_bin` for all active sub-features of a [`FeatureBundle`] with `2^20`
 /// direct recompute fallback.
 #[allow(clippy::too_many_arguments)]
@@ -3739,20 +3962,36 @@ impl ObliviousBuildWorkspace {
                                     &self.ordered_gh_f32.as_slice()
                                         [(ord_off + s_lo) * k_outputs..(ord_off + s_hi) * k_outputs]
                                 };
-                                accum_vector_exec_group_raw(
-                                    group,
-                                    span,
-                                    dataset,
-                                    bundle_workspaces,
-                                    cell_idxs,
-                                    ds_contiguous.then_some(s_lo),
-                                    ds_indices_sorted,
-                                    gh,
-                                    k_outputs,
-                                    dst_b,
-                                    dst_c,
-                                    backend,
-                                );
+                                if k_outputs == 1 {
+                                    accum_scalar_exec_group_raw_f32(
+                                        group,
+                                        span,
+                                        dataset,
+                                        bundle_workspaces,
+                                        cell_idxs,
+                                        ds_contiguous.then_some(s_lo),
+                                        ds_indices_sorted,
+                                        gh,
+                                        dst_b,
+                                        dst_c,
+                                        backend,
+                                    );
+                                } else {
+                                    accum_vector_exec_group_raw(
+                                        group,
+                                        span,
+                                        dataset,
+                                        bundle_workspaces,
+                                        cell_idxs,
+                                        ds_contiguous.then_some(s_lo),
+                                        ds_indices_sorted,
+                                        gh,
+                                        k_outputs,
+                                        dst_b,
+                                        dst_c,
+                                        backend,
+                                    );
+                                }
                             }
                             GradHessPrecision::F64 => {
                                 let gh = if root_contiguous {
@@ -3761,20 +4000,36 @@ impl ObliviousBuildWorkspace {
                                     &self.ordered_gh_f64.as_slice()
                                         [(ord_off + s_lo) * k_outputs..(ord_off + s_hi) * k_outputs]
                                 };
-                                accum_vector_exec_group_raw(
-                                    group,
-                                    span,
-                                    dataset,
-                                    bundle_workspaces,
-                                    cell_idxs,
-                                    ds_contiguous.then_some(s_lo),
-                                    ds_indices_sorted,
-                                    gh,
-                                    k_outputs,
-                                    dst_b,
-                                    dst_c,
-                                    backend,
-                                );
+                                if k_outputs == 1 {
+                                    accum_scalar_exec_group_raw_f64(
+                                        group,
+                                        span,
+                                        dataset,
+                                        bundle_workspaces,
+                                        cell_idxs,
+                                        ds_contiguous.then_some(s_lo),
+                                        ds_indices_sorted,
+                                        gh,
+                                        dst_b,
+                                        dst_c,
+                                        backend,
+                                    );
+                                } else {
+                                    accum_vector_exec_group_raw(
+                                        group,
+                                        span,
+                                        dataset,
+                                        bundle_workspaces,
+                                        cell_idxs,
+                                        ds_contiguous.then_some(s_lo),
+                                        ds_indices_sorted,
+                                        gh,
+                                        k_outputs,
+                                        dst_b,
+                                        dst_c,
+                                        backend,
+                                    );
+                                }
                             }
                         }
                     }
@@ -4023,20 +4278,36 @@ impl ObliviousBuildWorkspace {
                                         &ord_gh_f32_ref[(ord_off + s_lo) * k_outputs
                                             ..(ord_off + s_hi) * k_outputs]
                                     };
-                                    accum_vector_exec_group_raw(
-                                        group,
-                                        span,
-                                        dataset,
-                                        bundle_workspaces,
-                                        cell_idxs,
-                                        ds_contiguous.then_some(s_lo),
-                                        ds_indices_sorted,
-                                        gh,
-                                        k_outputs,
-                                        dst_b,
-                                        dst_c,
-                                        backend,
-                                    );
+                                    if k_outputs == 1 {
+                                        accum_scalar_exec_group_raw_f32(
+                                            group,
+                                            span,
+                                            dataset,
+                                            bundle_workspaces,
+                                            cell_idxs,
+                                            ds_contiguous.then_some(s_lo),
+                                            ds_indices_sorted,
+                                            gh,
+                                            dst_b,
+                                            dst_c,
+                                            backend,
+                                        );
+                                    } else {
+                                        accum_vector_exec_group_raw(
+                                            group,
+                                            span,
+                                            dataset,
+                                            bundle_workspaces,
+                                            cell_idxs,
+                                            ds_contiguous.then_some(s_lo),
+                                            ds_indices_sorted,
+                                            gh,
+                                            k_outputs,
+                                            dst_b,
+                                            dst_c,
+                                            backend,
+                                        );
+                                    }
                                 }
                                 GradHessPrecision::F64 => {
                                     let gh = if root_contiguous {
@@ -4045,20 +4316,36 @@ impl ObliviousBuildWorkspace {
                                         &ord_gh_f64_ref[(ord_off + s_lo) * k_outputs
                                             ..(ord_off + s_hi) * k_outputs]
                                     };
-                                    accum_vector_exec_group_raw(
-                                        group,
-                                        span,
-                                        dataset,
-                                        bundle_workspaces,
-                                        cell_idxs,
-                                        ds_contiguous.then_some(s_lo),
-                                        ds_indices_sorted,
-                                        gh,
-                                        k_outputs,
-                                        dst_b,
-                                        dst_c,
-                                        backend,
-                                    );
+                                    if k_outputs == 1 {
+                                        accum_scalar_exec_group_raw_f64(
+                                            group,
+                                            span,
+                                            dataset,
+                                            bundle_workspaces,
+                                            cell_idxs,
+                                            ds_contiguous.then_some(s_lo),
+                                            ds_indices_sorted,
+                                            gh,
+                                            dst_b,
+                                            dst_c,
+                                            backend,
+                                        );
+                                    } else {
+                                        accum_vector_exec_group_raw(
+                                            group,
+                                            span,
+                                            dataset,
+                                            bundle_workspaces,
+                                            cell_idxs,
+                                            ds_contiguous.then_some(s_lo),
+                                            ds_indices_sorted,
+                                            gh,
+                                            k_outputs,
+                                            dst_b,
+                                            dst_c,
+                                            backend,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -4415,20 +4702,36 @@ impl ObliviousBuildWorkspace {
                                         &ord_gh_f32_ref[(ord_off + s_lo) * k_outputs
                                             ..(ord_off + s_hi) * k_outputs]
                                     };
-                                    accum_vector_exec_group_raw(
-                                        group,
-                                        span,
-                                        dataset,
-                                        bundle_workspaces,
-                                        s_idxs,
-                                        ds_contiguous.then_some(s_lo),
-                                        ds_indices_sorted,
-                                        gh,
-                                        k_outputs,
-                                        sb,
-                                        sc,
-                                        backend,
-                                    );
+                                    if k_outputs == 1 {
+                                        accum_scalar_exec_group_raw_f32(
+                                            group,
+                                            span,
+                                            dataset,
+                                            bundle_workspaces,
+                                            s_idxs,
+                                            ds_contiguous.then_some(s_lo),
+                                            ds_indices_sorted,
+                                            gh,
+                                            sb,
+                                            sc,
+                                            backend,
+                                        );
+                                    } else {
+                                        accum_vector_exec_group_raw(
+                                            group,
+                                            span,
+                                            dataset,
+                                            bundle_workspaces,
+                                            s_idxs,
+                                            ds_contiguous.then_some(s_lo),
+                                            ds_indices_sorted,
+                                            gh,
+                                            k_outputs,
+                                            sb,
+                                            sc,
+                                            backend,
+                                        );
+                                    }
                                 }
                                 GradHessPrecision::F64 => {
                                     let gh = if root_contiguous {
@@ -4437,20 +4740,36 @@ impl ObliviousBuildWorkspace {
                                         &ord_gh_f64_ref[(ord_off + s_lo) * k_outputs
                                             ..(ord_off + s_hi) * k_outputs]
                                     };
-                                    accum_vector_exec_group_raw(
-                                        group,
-                                        span,
-                                        dataset,
-                                        bundle_workspaces,
-                                        s_idxs,
-                                        ds_contiguous.then_some(s_lo),
-                                        ds_indices_sorted,
-                                        gh,
-                                        k_outputs,
-                                        sb,
-                                        sc,
-                                        backend,
-                                    );
+                                    if k_outputs == 1 {
+                                        accum_scalar_exec_group_raw_f64(
+                                            group,
+                                            span,
+                                            dataset,
+                                            bundle_workspaces,
+                                            s_idxs,
+                                            ds_contiguous.then_some(s_lo),
+                                            ds_indices_sorted,
+                                            gh,
+                                            sb,
+                                            sc,
+                                            backend,
+                                        );
+                                    } else {
+                                        accum_vector_exec_group_raw(
+                                            group,
+                                            span,
+                                            dataset,
+                                            bundle_workspaces,
+                                            s_idxs,
+                                            ds_contiguous.then_some(s_lo),
+                                            ds_indices_sorted,
+                                            gh,
+                                            k_outputs,
+                                            sb,
+                                            sc,
+                                            backend,
+                                        );
+                                    }
                                 }
                             }
                         });
@@ -5813,20 +6132,23 @@ impl ObliviousBuildWorkspace {
             return Ok(());
         }
 
-        // Target sub-stripe grain: `bag_rows / (4 * T)` floored at `PARALLEL_CELL_PART_MIN_ROWS`,
-        // widened when needed so all non-empty cells and their sub-stripes fit in ONE wave
-        // (`<= MAX_BUILD_WAVE_SLOTS = 256`) whenever `non_empty_count < MAX_BUILD_WAVE_SLOTS`.
-        let mut stripe_grain =
-            (bag_rows / (4 * pool.num_threads())).max(PARALLEL_CELL_PART_MIN_ROWS);
-        if non_empty_count < MAX_BUILD_WAVE_SLOTS {
+        // Activate 2-pass sub-striping ONLY when cell-level parallelism cannot saturate workers
+        // AND active rows exceed L2 grain (`non_empty_count < t && bag_rows >= t * 2048`);
+        // otherwise use 1-pass 1-barrier per-cell partitioning (`0`-ULP identical ascending order).
+        let t = pool.num_threads();
+        let use_sub_striping =
+            non_empty_count < t && bag_rows >= t.saturating_mul(PARALLEL_CELL_PART_MIN_ROWS);
+        let stripe_grain = if use_sub_striping && non_empty_count < MAX_BUILD_WAVE_SLOTS {
+            let mut grain = (bag_rows / (4 * t)).max(PARALLEL_CELL_PART_MIN_ROWS);
             let budget = MAX_BUILD_WAVE_SLOTS - non_empty_count;
             let min_grain_one_wave = bag_rows.div_ceil(budget).max(1);
-            if stripe_grain < min_grain_one_wave {
-                stripe_grain = min_grain_one_wave;
+            if grain < min_grain_one_wave {
+                grain = min_grain_one_wave;
             }
+            grain
         } else {
-            stripe_grain = usize::MAX;
-        }
+            usize::MAX
+        };
 
         let (active_all, scratch_all) = indices.both_mut();
         let mut rest_active = &mut active_all[..bag_rows];

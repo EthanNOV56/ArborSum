@@ -62,10 +62,11 @@ use crate::objective::{
     validate_supported_objective,
 };
 use crate::oblivious::{
-    CompiledObliviousTreeBuffer, ObliviousBuildWorkspace, QuantObliviousSplit,
-    build_vector_exec_group, build_vector_single_feature_direct, gather_vector_ordered_grads,
-    pack_row_interleaved_grads, resolved_vector_hist_backend, route_eval_block_row_oblivious,
-    route_quantized_row_oblivious, sum_vector_indexed_grads, sum_vector_ordered_grads,
+    CompiledObliviousTreeBuffer, OBLIVIOUS_HIST_POOL_BUDGET_BYTES, ObliviousBuildWorkspace,
+    QuantObliviousSplit, build_vector_exec_group, build_vector_single_feature_direct,
+    gather_vector_ordered_grads, pack_row_interleaved_grads, resolved_vector_hist_backend,
+    route_eval_block_row_oblivious, route_quantized_row_oblivious, sum_vector_indexed_grads,
+    sum_vector_ordered_grads,
 };
 use crate::split::{
     CandidateSplit, CategoricalSplitParams, DEFAULT_MAX_CAT_THRESHOLD, InteractionTracker,
@@ -592,32 +593,56 @@ const COL_FOUR_STRIPE_MAX_SLOT_BYTES: usize = 131_072;
 /// independent class trees (`1` barrier per round instead of `K * num_leaves` tiny barriers).
 const PARALLEL_CLASS_TREE_MAX_ROWS: usize = 65_536;
 
-/// Soft RAM cap (`64 MiB`) for pre-allocated parallel multi-class tree-worker arenas.
-const PARALLEL_CLASS_BATCHER_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+/// Soft RAM cap (`128 MiB`, half of `HIST_POOL_BUDGET_BYTES` / `OBLIVIOUS_HIST_POOL_BUDGET_BYTES`)
+/// for pre-allocated parallel multi-class tree-worker arenas.
+const PARALLEL_CLASS_BATCHER_BUDGET_BYTES: usize = 128 * 1024 * 1024;
 
 /// First-principles cost-model weights (nanosecond scale) comparing class-level parallelism
-/// (`ParallelClassBatcher`: `min(K, T)` threads, `1` barrier per boosting round) against
-/// feature-level parallelism (`ColWise`: `min(G_act, T)` threads, ~2 barriers per built leaf).
+/// (`ParallelClassBatcher`: `min(K, T)` class workers × `threads_per_class`, `1` round barrier)
+/// against feature-level parallelism (`ColWise`: `min(G_act, T)` threads, ~2 barriers per built leaf).
 const PARALLEL_CLASS_HIST_NS_PER_CELL: f64 = 0.5;
 const PARALLEL_CLASS_FAST_BIN_NS: f64 = 1.5;
 const PARALLEL_CLASS_GENERAL_BIN_NS: f64 = 16.0;
 const PARALLEL_CLASS_LEAF_BARRIER_NS: f64 = 16_000.0;
 
 /// First-principles cost model deciding whether class-level parallel batching
-/// (`ParallelClassBatcher`, running `K` independent `1T` class trees concurrently in one barrier
+/// (`ParallelClassBatcher`, running `K` independent class trees concurrently in one barrier
 /// epoch) beats per-tree feature-parallel `ColWise` across `n_threads`.
-///
-/// Compares wave-adjusted makespan concurrency `C_class = K / ceil(K / min(K, T))` against
-/// `C_feat = G_act / ceil(G_act / min(G_act, T))`:
-/// - Whenever `C_class >= C_feat` (e.g., `K >= T` or `K >= G_act`), class-level batching matches
-///   or exceeds feature-level concurrency while removing `~2 * L` barriers per class.
-/// - Otherwise (`C_feat > C_class`), class-level batching wins only when estimated per-leaf
-///   compute is small enough (barrier-bound) that the lost concurrency
-///   `t_leaf * (1 / C_class - 1 / C_feat)` is smaller than the per-leaf synchronization cost.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn should_enable_parallel_class_batcher(
     num_outputs: usize,
     n_threads: usize,
+    n_exec_groups: usize,
+    max_tree_leaves: usize,
+    total_group_nnz: usize,
+    fast_split_bins: usize,
+    general_split_bins: usize,
+    subsample: f64,
+    colsample_frac: f64,
+) -> bool {
+    should_enable_parallel_class_batcher_with_tpc(
+        num_outputs,
+        n_threads,
+        1,
+        n_exec_groups,
+        max_tree_leaves,
+        total_group_nnz,
+        fast_split_bins,
+        general_split_bins,
+        subsample,
+        colsample_frac,
+    )
+}
+
+/// Generalization of [`should_enable_parallel_class_batcher`] accounting for `threads_per_class`
+/// (`>= 1`) inner worker threads assigned to each concurrent class slot (e.g. `Oblivious`
+/// `SeparateTrees` with `threads_per_class = (T / K).max(1)`).
+#[allow(clippy::too_many_arguments)]
+fn should_enable_parallel_class_batcher_with_tpc(
+    num_outputs: usize,
+    n_threads: usize,
+    threads_per_class: usize,
     n_exec_groups: usize,
     max_tree_leaves: usize,
     total_group_nnz: usize,
@@ -635,7 +660,11 @@ pub(crate) fn should_enable_parallel_class_batcher(
 
     let class_workers = num_outputs.min(n_threads);
     let class_waves = num_outputs.div_ceil(class_workers);
-    let c_class = (num_outputs as f64) / (class_waves as f64);
+    let tpc = threads_per_class.max(1);
+    let inner_workers = active_groups.min(tpc);
+    let inner_waves = active_groups.div_ceil(inner_workers);
+    let inner_c = (active_groups as f64) / (inner_waves as f64);
+    let c_class = (((num_outputs as f64) / (class_waves as f64)) * inner_c).min(n_threads as f64);
 
     let feat_workers = active_groups.min(n_threads);
     let feat_waves = active_groups.div_ceil(feat_workers);
@@ -2630,13 +2659,20 @@ impl VectorFlatState {
     }
 }
 
-/// Pre-allocated single-thread worker slot for tree-level parallel `SeparateTrees` multi-class
-/// boosting rounds (`0`-ULP `1T == NT` determinism, zero iteration-loop heap allocations).
+/// Tree buffer variant owned by a [`ParallelClassSlot`] (zero unused allocations).
+#[derive(Debug)]
+enum ParallelClassTreeBuf {
+    Flat(CompiledTreeBuffer),
+    Oblivious(CompiledObliviousTreeBuffer),
+}
+
+/// Pre-allocated worker slot for tree-level parallel `SeparateTrees` multi-class boosting rounds
+/// (`0`-ULP `1T == NT` determinism, zero iteration-loop heap allocations).
 #[derive(Debug)]
 struct ParallelClassSlot {
     worker: Box<GbdtWorkspace>,
-    pool_1t: ThreadPool,
-    tree_buf: CompiledTreeBuffer,
+    pool_worker: ThreadPool,
+    tree_buf: ParallelClassTreeBuf,
     ready: bool,
 }
 
@@ -2661,6 +2697,41 @@ fn copy_compiled_tree_buffer(src: &CompiledTreeBuffer, dst: &mut CompiledTreeBuf
     dst.leaf_values.clear();
     dst.leaf_values.extend_from_slice(&src.leaf_values);
     dst.num_leaves = src.num_leaves;
+}
+
+/// Zero-allocation copy of a compiled oblivious tree buffer into caller-owned `out`.
+#[inline]
+fn copy_compiled_oblivious_tree_buffer(
+    src: &CompiledObliviousTreeBuffer,
+    dst: &mut CompiledObliviousTreeBuffer,
+) {
+    dst.depth = src.depth;
+    dst.leaf_vector_dim = src.leaf_vector_dim;
+    dst.splits.clear();
+    dst.splits.extend_from_slice(&src.splits);
+    dst.leaf_values.clear();
+    dst.leaf_values.extend_from_slice(&src.leaf_values);
+    dst.cat_bitsets.clear();
+    dst.cat_bitsets.extend_from_slice(&src.cat_bitsets);
+    dst.leaf_stats.clear();
+    dst.leaf_stats.extend_from_slice(&src.leaf_stats);
+    dst.level_split_gains.clear();
+    dst.level_split_gains
+        .extend_from_slice(&src.level_split_gains);
+}
+
+/// Zero-allocation copy of quantized oblivious split/leaf state from a parallel worker into the
+/// parent workspace (used by `eval_set` / OOB score updates).
+#[inline]
+fn copy_oblivious_quant_state(src: &ObliviousBuildWorkspace, dst: &mut ObliviousBuildWorkspace) {
+    dst.quant_splits.clear();
+    dst.quant_splits.extend_from_slice(&src.quant_splits);
+    dst.quant_cat_bitsets.clear();
+    dst.quant_cat_bitsets
+        .extend_from_slice(&src.quant_cat_bitsets);
+    dst.quant_leaf_values.clear();
+    dst.quant_leaf_values
+        .extend_from_slice(&src.quant_leaf_values);
 }
 
 /// Pre-allocated zero-iteration-allocation GBDT training workspace.
@@ -2934,7 +3005,13 @@ impl GbdtWorkspace {
         let bytes_per_slot_raw = total_padded_bins
             .saturating_mul(core::mem::size_of::<HistBin>() + core::mem::size_of::<u32>());
         let max_budget_slots = (HIST_POOL_BUDGET_BYTES / bytes_per_slot_raw.max(1)).max(64);
-        let hist_slots = max_tree_leaves.clamp(3, max_budget_slots);
+        let hist_slots = if is_oblivious {
+            // Symmetric trees use `ObliviousBuildWorkspace`'s ping-pong level buffers exclusively,
+            // so keep the unused flat `HistogramPool` at its minimal valid 1-slot sentinel.
+            1
+        } else {
+            max_tree_leaves.clamp(3, max_budget_slots)
+        };
 
         let valid_features: Vec<usize> = dataset
             .column_metas()
@@ -3395,7 +3472,12 @@ impl GbdtWorkspace {
                 )
             };
 
-        let parallel_class_cost_favorable = if !is_oblivious
+        let threads_per_class = if is_oblivious {
+            (max_threads / num_outputs.max(1)).max(1)
+        } else {
+            1
+        };
+        let parallel_class_cost_favorable = if allocate_scores
             && leaf_vector_dim == 1
             && num_outputs >= 2
             && max_threads >= 2
@@ -3423,9 +3505,10 @@ impl GbdtWorkspace {
             let total_group_nnz: usize = exec_group_profiles
                 .iter()
                 .fold(0usize, |acc, p| acc.saturating_add(p.nnz));
-            should_enable_parallel_class_batcher(
+            should_enable_parallel_class_batcher_with_tpc(
                 num_outputs,
                 max_threads,
+                threads_per_class,
                 n_exec_groups,
                 max_tree_leaves,
                 total_group_nnz,
@@ -3450,13 +3533,24 @@ impl GbdtWorkspace {
                 GradHessPrecision::F32 => core::mem::size_of::<GradHess>(),
                 GradHessPrecision::F64 => core::mem::size_of::<GradHessF64>(),
             };
-            let est_worker_bytes = hist_slots
+            let worker_hist_slots = match config.growth.policy {
+                TreeGrowthPolicy::Oblivious { depth } => {
+                    let max_hist_level_cells = 1usize << (depth.saturating_sub(1));
+                    let max_budget_cells =
+                        (OBLIVIOUS_HIST_POOL_BUDGET_BYTES / (2 * bytes_per_slot_raw).max(1)).max(2);
+                    2usize
+                        .saturating_mul(max_hist_level_cells.min(max_budget_cells).max(1))
+                        .saturating_add(1)
+                }
+                _ => hist_slots,
+            };
+            let est_worker_bytes = worker_hist_slots
                 .saturating_mul(bytes_per_slot_raw)
-                .saturating_add(total_output_len.saturating_mul(gh_b + 8))
-                .saturating_add(n_rows.saturating_mul(24));
+                .saturating_add(total_output_len.saturating_mul(gh_b))
+                .saturating_add(n_rows.saturating_mul(24 + 2 * gh_b));
             if est_worker_bytes.saturating_mul(num_outputs) <= PARALLEL_CLASS_BATCHER_BUDGET_BYTES {
                 let mut worker_cfg = config.clone();
-                worker_cfg.parallelism.num_threads = Some(1);
+                worker_cfg.parallelism.num_threads = Some(threads_per_class);
                 let init_slots: Vec<CacheLineAligned<Mutex<Option<Result<ParallelClassSlot>>>>> =
                     (0..num_outputs)
                         .map(|_| CacheLineAligned::new(Mutex::new(None)))
@@ -3469,7 +3563,7 @@ impl GbdtWorkspace {
                         if c >= num_outputs {
                             return;
                         }
-                        let res = ThreadPool::new(1).and_then(|pool_1t| {
+                        let res = ThreadPool::new(threads_per_class).and_then(|pool_worker| {
                             let worker = Self::try_new_internal(
                                 &worker_cfg,
                                 objective.clone(),
@@ -3477,13 +3571,19 @@ impl GbdtWorkspace {
                                 None,
                                 dataset,
                                 mappers,
-                                &pool_1t,
+                                &pool_worker,
                                 false,
                             )?;
-                            let tree_buf = worker.allocate_tree_buffer();
+                            let tree_buf = if is_oblivious {
+                                ParallelClassTreeBuf::Oblivious(
+                                    worker.allocate_oblivious_tree_buffer(),
+                                )
+                            } else {
+                                ParallelClassTreeBuf::Flat(worker.allocate_tree_buffer())
+                            };
                             Ok(ParallelClassSlot {
                                 worker: Box::new(worker),
-                                pool_1t,
+                                pool_worker,
                                 tree_buf,
                                 ready: false,
                             })
@@ -3909,6 +4009,9 @@ impl GbdtWorkspace {
         self.feature_gain_sums.fill(0.0);
         self.prepared_grad_iter = None;
         self.goss_active_this_iter = false;
+        if let Some(batcher) = self.parallel_class_batcher.as_mut() {
+            batcher.cached_iter = None;
+        }
         Ok(())
     }
 
@@ -5242,7 +5345,10 @@ impl GbdtWorkspace {
         if !slot.ready {
             return false;
         }
-        copy_compiled_tree_buffer(&slot.tree_buf, out);
+        let ParallelClassTreeBuf::Flat(ref flat_buf) = slot.tree_buf else {
+            return false;
+        };
+        copy_compiled_tree_buffer(flat_buf, out);
         self.quant_nodes.clear();
         self.quant_nodes.extend_from_slice(&slot.worker.quant_nodes);
         self.quant_cat_bitsets.clear();
@@ -5296,11 +5402,15 @@ impl GbdtWorkspace {
                 let mut slot_guard = slots_ref[c].lock().unwrap_or_else(|e| e.into_inner());
                 let ParallelClassSlot {
                     worker,
-                    pool_1t,
+                    pool_worker,
                     tree_buf,
                     ready,
                 } = &mut *slot_guard;
                 *ready = false;
+
+                let ParallelClassTreeBuf::Flat(flat_buf) = tree_buf else {
+                    return;
+                };
 
                 let off = c * n_rows;
                 match precision {
@@ -5318,7 +5428,15 @@ impl GbdtWorkspace {
                 worker.feature_gain_sums.fill(0.0);
 
                 match worker.build_scalar_flat_tree_after_dispatch_core(
-                    iter_idx, c, None, dataset, mappers, targets, pool_1t, tree_buf, false,
+                    iter_idx,
+                    c,
+                    None,
+                    dataset,
+                    mappers,
+                    targets,
+                    pool_worker,
+                    flat_buf,
+                    false,
                 ) {
                     Ok(()) => {
                         *ready = true;
@@ -5349,12 +5467,10 @@ impl GbdtWorkspace {
         for slot in batcher.slots.iter().take(k) {
             let slot_guard = slot.lock().unwrap_or_else(|e| e.into_inner());
             let w = &slot_guard.worker;
-            for (node, stat) in slot_guard
-                .tree_buf
-                .nodes
-                .iter()
-                .zip(slot_guard.tree_buf.stats.iter())
-            {
+            let ParallelClassTreeBuf::Flat(ref flat_buf) = slot_guard.tree_buf else {
+                continue;
+            };
+            for (node, stat) in flat_buf.nodes.iter().zip(flat_buf.stats.iter()) {
                 if !node.is_leaf() {
                     let feat = node.feature as usize;
                     self.feature_split_counts[feat] =
@@ -5480,7 +5596,9 @@ impl GbdtWorkspace {
 
         batcher.cached_iter = Some(iter_idx);
         let mut slot0 = batcher.slots[0].lock().unwrap_or_else(|e| e.into_inner());
-        copy_compiled_tree_buffer(&slot0.tree_buf, out);
+        if let ParallelClassTreeBuf::Flat(ref flat_buf) = slot0.tree_buf {
+            copy_compiled_tree_buffer(flat_buf, out);
+        }
         self.quant_nodes.clear();
         self.quant_nodes
             .extend_from_slice(&slot0.worker.quant_nodes);
@@ -11629,6 +11747,350 @@ impl GbdtWorkspace {
         pool: &ThreadPool,
         out: &mut CompiledObliviousTreeBuffer,
     ) -> Result<()> {
+        if custom_objective.is_none()
+            && !self.goss_active_this_iter
+            && pool.num_threads() >= 2
+            && self.parallel_class_batcher.is_some()
+        {
+            if output_idx > 0
+                && self.try_consume_parallel_oblivious_class_cached(iter_idx, output_idx, out)
+            {
+                return Ok(());
+            }
+            if output_idx == 0 {
+                return self.build_all_oblivious_classes_parallel_batch(
+                    iter_idx, dataset, mappers, targets, pool, out,
+                );
+            }
+            if let Some(batcher) = self.parallel_class_batcher.as_mut() {
+                batcher.cached_iter = None;
+            }
+        }
+        self.build_oblivious_tree_for_output_core(
+            iter_idx,
+            output_idx,
+            custom_objective,
+            dataset,
+            mappers,
+            targets,
+            pool,
+            out,
+            true,
+        )
+    }
+
+    /// Consumes a pre-built symmetric (`ObliviousTree`) class tree for `output_idx > 0` produced
+    /// during `output_idx == 0`'s single-barrier parallel multi-class round (`0` heap allocations).
+    fn try_consume_parallel_oblivious_class_cached(
+        &mut self,
+        iter_idx: usize,
+        output_idx: usize,
+        out: &mut CompiledObliviousTreeBuffer,
+    ) -> bool {
+        let Some(batcher) = self.parallel_class_batcher.as_mut() else {
+            return false;
+        };
+        if batcher.cached_iter != Some(iter_idx) || output_idx >= batcher.slots.len() {
+            return false;
+        }
+        let mut slot = batcher.slots[output_idx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !slot.ready {
+            return false;
+        }
+        let ParallelClassTreeBuf::Oblivious(ref ob_buf) = slot.tree_buf else {
+            return false;
+        };
+        copy_compiled_oblivious_tree_buffer(ob_buf, out);
+        if let (Some(src_ob), Some(dst_ob)) = (
+            slot.worker.oblivious_ws.as_ref(),
+            self.oblivious_ws.as_mut(),
+        ) {
+            copy_oblivious_quant_state(src_ob, dst_ob);
+        }
+        self.last_bag_rows = slot.worker.last_bag_rows;
+        slot.ready = false;
+        drop(slot);
+        if output_idx + 1 == self.num_outputs {
+            self.prepared_grad_iter = None;
+            batcher.cached_iter = None;
+        }
+        true
+    }
+
+    /// Builds all `K = num_outputs` independent `SeparateTrees` symmetric (`ObliviousTree`)
+    /// class trees for `iter_idx` concurrently across `pool` (`threads_per_class = (T / K).max(1)`
+    /// per class slot, ONE round barrier), updates feature importances and `self.scores` in strict
+    /// `0..K` order, and writes class `0` into `out` (`0`-ULP `1T == NT` identical, zero
+    /// iteration-loop heap allocations).
+    #[allow(clippy::too_many_arguments)]
+    fn build_all_oblivious_classes_parallel_batch(
+        &mut self,
+        iter_idx: usize,
+        dataset: &QuantizedDataset,
+        mappers: &BinMappers,
+        targets: &TrainingTargets<'_>,
+        pool: &ThreadPool,
+        out: &mut CompiledObliviousTreeBuffer,
+    ) -> Result<()> {
+        const CTX: &str = "GbdtWorkspace::build_all_oblivious_classes_parallel_batch";
+        self.validate_runtime_schema(CTX, dataset, mappers, pool)?;
+        let k = self.num_outputs;
+        let n_rows = self.n_rows;
+        let precision = self.config.grad_hess_precision;
+        let batcher = self.parallel_class_batcher.as_mut().unwrap();
+        batcher.cached_iter = None;
+
+        let grads_f32_ref = self.grads.as_slice();
+        let grads_f64_ref = self.grads_f64.as_slice();
+        let slots_ref = batcher.slots.as_slice();
+        let next_c = AtomicUsize::new(0);
+        let first_err_c = AtomicUsize::new(usize::MAX);
+        let first_err: Mutex<Option<ArborError>> = Mutex::new(None);
+        let eff_threads = pool.num_threads().min(k);
+
+        pool.broadcast_up_to(eff_threads, |_tid, _| {
+            loop {
+                let c = next_c.fetch_add(1, Ordering::Relaxed);
+                if c >= k {
+                    return;
+                }
+                let mut slot_guard = slots_ref[c].lock().unwrap_or_else(|e| e.into_inner());
+                let ParallelClassSlot {
+                    worker,
+                    pool_worker,
+                    tree_buf,
+                    ready,
+                } = &mut *slot_guard;
+                *ready = false;
+
+                let ParallelClassTreeBuf::Oblivious(ob_buf) = tree_buf else {
+                    return;
+                };
+
+                let off = c * n_rows;
+                match precision {
+                    GradHessPrecision::F32 => {
+                        worker.grads.as_mut_slice()[off..off + n_rows]
+                            .copy_from_slice(&grads_f32_ref[off..off + n_rows]);
+                    }
+                    GradHessPrecision::F64 => {
+                        worker.grads_f64.as_mut_slice()[off..off + n_rows]
+                            .copy_from_slice(&grads_f64_ref[off..off + n_rows]);
+                    }
+                }
+                worker.prepared_grad_iter = Some(iter_idx);
+                worker.feature_split_counts.fill(0);
+                worker.feature_gain_sums.fill(0.0);
+
+                match worker.build_oblivious_tree_for_output_core(
+                    iter_idx,
+                    c,
+                    None,
+                    dataset,
+                    mappers,
+                    targets,
+                    pool_worker,
+                    ob_buf,
+                    false,
+                ) {
+                    Ok(()) => {
+                        *ready = true;
+                    }
+                    Err(err) => {
+                        if c < first_err_c.fetch_min(c, Ordering::Relaxed) {
+                            *first_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                        }
+                        return;
+                    }
+                }
+            }
+        });
+
+        if first_err_c.load(Ordering::Relaxed) != usize::MAX {
+            return Err(take_parallel_error(first_err, CTX));
+        }
+
+        // Accumulate feature importances in strict `0..K` order and check if all `K` trees
+        // are full in-bag with sorted ascending leaf ranges for a fused single-barrier score pass.
+        let mut all_full_sorted_inbag = n_rows >= PARALLEL_INBAG_SCORE_MIN_ROWS
+            && pool.num_threads() > 1
+            && n_rows <= u32::MAX as usize
+            && k <= MAX_PARALLEL_SLOTS;
+        let mut class_depths = [0usize; MAX_PARALLEL_SLOTS];
+        for (c, slot) in batcher.slots.iter().enumerate().take(k) {
+            let slot_guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let w = &slot_guard.worker;
+            let ParallelClassTreeBuf::Oblivious(ref ob_buf) = slot_guard.tree_buf else {
+                continue;
+            };
+            if c < MAX_PARALLEL_SLOTS {
+                class_depths[c] = ob_buf.depth;
+            }
+            for (split, &gain) in ob_buf.splits.iter().zip(ob_buf.level_split_gains.iter()) {
+                let feat = split.feature as usize;
+                self.feature_split_counts[feat] = self.feature_split_counts[feat].saturating_add(1);
+                self.feature_gain_sums[feat] += gain;
+            }
+            if all_full_sorted_inbag && (w.last_bag_rows != n_rows || w.goss_active_this_iter) {
+                all_full_sorted_inbag = false;
+            }
+        }
+
+        if all_full_sorted_inbag {
+            // Fused single-barrier 64B-slab-disjoint update of ALL `K` classes in `self.scores`:
+            // touches each cache line of `self.scores` once with 1 barrier and 0 heap allocations.
+            let num_chunks = pool
+                .num_threads()
+                .saturating_mul(2)
+                .min(n_rows / 2_048)
+                .clamp(2, MAX_PARALLEL_SLOTS);
+            let slab_rows_base = n_rows.div_ceil(num_chunks).next_multiple_of(8);
+            let mut score_slots: [InBagScoreSlabSlot<'_>; MAX_PARALLEL_SLOTS] =
+                [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_PARALLEL_SLOTS];
+            let mut rest_scores: &mut [f64] = self.scores.as_mut_slice();
+            let mut row_start = 0usize;
+            let mut actual_chunks = 0usize;
+            while row_start < n_rows && actual_chunks < MAX_PARALLEL_SLOTS {
+                let remaining = n_rows - row_start;
+                let slab_len = if actual_chunks + 1 == MAX_PARALLEL_SLOTS {
+                    remaining
+                } else {
+                    remaining.min(slab_rows_base)
+                };
+                let (head, tail) = rest_scores.split_at_mut(slab_len * k);
+                *score_slots[actual_chunks]
+                    .get_mut()
+                    .unwrap_or_else(|e| e.into_inner()) =
+                    Some((row_start, row_start + slab_len, head));
+                row_start += slab_len;
+                rest_scores = tail;
+                actual_chunks += 1;
+            }
+            let mut worker_refs: [Option<&GbdtWorkspace>; MAX_PARALLEL_SLOTS] =
+                [None; MAX_PARALLEL_SLOTS];
+            for (dst, slot) in worker_refs.iter_mut().zip(batcher.slots.iter_mut()) {
+                let inner = slot.get_mut().unwrap_or_else(|e| e.into_inner());
+                *dst = Some(&inner.worker);
+            }
+            let worker_slice = &worker_refs[..k];
+            let next_slab = AtomicUsize::new(0);
+            let eff_t = pool.num_threads().min(actual_chunks);
+            pool.broadcast_up_to(eff_t, |_tid, _| {
+                loop {
+                    let sid = next_slab.fetch_add(1, Ordering::Relaxed);
+                    if sid >= actual_chunks {
+                        return;
+                    }
+                    let Some((r_lo, r_hi, score_slab)) = score_slots[sid]
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    else {
+                        continue;
+                    };
+                    let lo_u32 = r_lo as u32;
+                    let hi_u32 = r_hi as u32;
+                    for (c, w_opt) in worker_slice.iter().enumerate() {
+                        let Some(w) = *w_opt else {
+                            continue;
+                        };
+                        let Some(ob_ref) = w.oblivious_ws.as_ref() else {
+                            continue;
+                        };
+                        let active = w.arena.indices.active();
+                        let leaf_ranges = ob_ref.final_leaf_ranges(class_depths[c]);
+                        let q_leaves = ob_ref.quant_leaf_values.as_slice();
+                        for (leaf_id, range) in leaf_ranges.iter().enumerate() {
+                            let delta = q_leaves[leaf_id];
+                            if delta == 0.0 || range.len == 0 {
+                                continue;
+                            }
+                            let leaf_rows = &active[range.as_range()];
+                            if leaf_rows[leaf_rows.len() - 1] < lo_u32 || leaf_rows[0] >= hi_u32 {
+                                continue;
+                            }
+                            let start_idx = leaf_rows.partition_point(|&r| r < lo_u32);
+                            for &r_u32 in &leaf_rows[start_idx..] {
+                                if r_u32 >= hi_u32 {
+                                    break;
+                                }
+                                let local_r = (r_u32 as usize) - r_lo;
+                                score_slab[local_r * k + c] += delta;
+                            }
+                        }
+                    }
+                }
+            });
+        } else {
+            let target_scores = self.scores.as_mut_slice();
+            for (c, slot) in batcher.slots.iter().enumerate().take(k) {
+                let slot_guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                let w = &slot_guard.worker;
+                let ParallelClassTreeBuf::Oblivious(ref ob_buf) = slot_guard.tree_buf else {
+                    continue;
+                };
+                let Some(ob_ref) = w.oblivious_ws.as_ref() else {
+                    continue;
+                };
+                let bag_rows = w.last_bag_rows;
+                let active = w.arena.indices.active();
+                let leaf_ranges = ob_ref.final_leaf_ranges(ob_buf.depth);
+                let q_splits = ob_ref.quant_splits.as_slice();
+                let q_cats = ob_ref.quant_cat_bitsets.as_slice();
+                let q_leaves = ob_ref.quant_leaf_values.as_slice();
+                let ranges_sorted = !w.goss_active_this_iter;
+                accumulate_oblivious_leaves_into_scores(
+                    leaf_ranges,
+                    q_leaves,
+                    active,
+                    target_scores,
+                    n_rows,
+                    k,
+                    1,
+                    c,
+                    bag_rows,
+                    ranges_sorted,
+                    pool,
+                );
+                for &row_u32 in &active[bag_rows..n_rows] {
+                    let r = row_u32 as usize;
+                    let leaf_id = route_quantized_row_oblivious(dataset, r, q_splits, q_cats);
+                    target_scores[r * k + c] += q_leaves[leaf_id];
+                }
+            }
+        }
+
+        batcher.cached_iter = Some(iter_idx);
+        let mut slot0 = batcher.slots[0].lock().unwrap_or_else(|e| e.into_inner());
+        if let ParallelClassTreeBuf::Oblivious(ref ob_buf) = slot0.tree_buf {
+            copy_compiled_oblivious_tree_buffer(ob_buf, out);
+        }
+        if let (Some(src_ob), Some(dst_ob)) = (
+            slot0.worker.oblivious_ws.as_ref(),
+            self.oblivious_ws.as_mut(),
+        ) {
+            copy_oblivious_quant_state(src_ob, dst_ob);
+        }
+        self.last_bag_rows = slot0.worker.last_bag_rows;
+        slot0.ready = false;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_oblivious_tree_for_output_core(
+        &mut self,
+        iter_idx: usize,
+        output_idx: usize,
+        custom_objective: Option<&dyn Objective>,
+        dataset: &QuantizedDataset,
+        mappers: &BinMappers,
+        targets: &TrainingTargets<'_>,
+        pool: &ThreadPool,
+        out: &mut CompiledObliviousTreeBuffer,
+        update_scores: bool,
+    ) -> Result<()> {
         const CTX: &str = "GbdtWorkspace::build_next_oblivious_tree_into_buffer";
         if !self.is_oblivious {
             return Err(ArborError::InvalidConfig {
@@ -11668,16 +12130,20 @@ impl GbdtWorkspace {
         let num_outputs = self.num_outputs;
         let leaf_dim = self.leaf_vector_dim;
 
-        let training_scores = match self.config.boosting {
-            BoostingType::Gbdt => self.scores.as_slice(),
-            BoostingType::Rf => self.rf_init_scores.as_slice(),
-            BoostingType::Dart(_) => {
-                if self.dart_has_dropped {
-                    self.dart_fit_scores.as_slice()
-                } else {
-                    self.scores.as_slice()
+        let training_scores = if update_scores {
+            match self.config.boosting {
+                BoostingType::Gbdt => self.scores.as_slice(),
+                BoostingType::Rf => self.rf_init_scores.as_slice(),
+                BoostingType::Dart(_) => {
+                    if self.dart_has_dropped {
+                        self.dart_fit_scores.as_slice()
+                    } else {
+                        self.scores.as_slice()
+                    }
                 }
             }
+        } else {
+            &[]
         };
         let goss_mults = self
             .goss_active_this_iter
@@ -11739,6 +12205,10 @@ impl GbdtWorkspace {
             pool,
             out,
         )?;
+
+        if !update_scores {
+            return Ok(());
+        }
 
         // Update training scores: in-bag via final contiguous leaf ranges + OOB via `quant_splits`.
         let depth = out.depth;
