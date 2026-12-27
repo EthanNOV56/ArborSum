@@ -5,6 +5,12 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use arborsum_bench::complex_bench::{
+    ComplexBenchConfig, ComplexScale, DEFAULT_LOAD_SAMPLE_COUNT, DEFAULT_LOAD_SAMPLE_INTERVAL_MS,
+    DEFAULT_MAX_AVG_CPU_PCT, DEFAULT_MAX_PEAK_CPU_PCT, DEFAULT_MIN_FREE_RAM_GIB,
+    HostLoadThresholds, SMOKE_LOAD_SAMPLE_INTERVAL_MS, parse_scenario_filter,
+    render_complex_bench_markdown, run_complex_bench,
+};
 use arborsum_bench::m1_bench::{
     LeafSchedule, M1BenchConfig, M1Suite, render_m1_bench_markdown, run_m1_bench,
 };
@@ -92,6 +98,9 @@ enum Command {
     /// Run Tier-A v0.2.1 / v0.3 regression benchmarks across Binning, Core Kernels, GBDT, Forest, and SHAP.
     #[command(name = "bench-v02")]
     BenchV02(BenchV02Args),
+    /// Run Complex-Scenario Regression Suite (S1–S8) with mandatory Host-Load Pre-Flight Gate.
+    #[command(name = "bench-complex")]
+    BenchComplex(BenchComplexArgs),
     /// Run cross-ecosystem parity and 1T/NT speed benchmarks vs LightGBM, XGBoost, CatBoost, scikit-learn, and shap.
     #[command(name = "bench-rivals")]
     BenchRivals(BenchRivalsArgs),
@@ -248,6 +257,16 @@ impl From<ScaleArg> for RRivalsScale {
 }
 
 impl From<ScaleArg> for RivalsExtScale {
+    fn from(value: ScaleArg) -> Self {
+        match value {
+            ScaleArg::Smoke => Self::Smoke,
+            ScaleArg::Standard => Self::Standard,
+            ScaleArg::Full => Self::Full,
+        }
+    }
+}
+
+impl From<ScaleArg> for ComplexScale {
     fn from(value: ScaleArg) -> Self {
         match value {
             ScaleArg::Smoke => Self::Smoke,
@@ -1387,6 +1406,58 @@ struct BenchRivalsExtArgs {
     scale_worker: Option<String>,
 }
 
+#[derive(Debug, Args)]
+struct BenchComplexArgs {
+    /// Dataset & iteration scale (`--smoke` overrides this to `smoke`).
+    #[arg(long, value_enum, default_value_t = ScaleArg::Standard)]
+    scale: ScaleArg,
+    /// Scenario filter (`all`, `s1`..`s8`, comma-separated e.g. `s1,s5,s8`, or scenario slugs).
+    #[arg(long, default_value = "all")]
+    scenario: String,
+    /// Explicit N-thread count (omitted auto-detects L3-coherent cores via `CpuTopology::detect()`).
+    #[arg(long)]
+    threads: Option<usize>,
+    /// Measurement repeat count (defaults to `1` in smoke, `3` in standard, `5` in full; `0` rejected).
+    #[arg(long)]
+    repeats: Option<usize>,
+    /// Busy-wait spin iterations before OS condition-variable parking.
+    #[arg(long, default_value_t = DEFAULT_SPIN_ITERS)]
+    spin_iters: u32,
+    /// Master deterministic PRNG seed.
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    /// Fast functional sanity mode (tiny dimensions, skips long timing; marks `"valid_for_ab": false`).
+    #[arg(long, default_value_t = false)]
+    smoke: bool,
+    /// Bypass host-load abort gate for non-timed diagnostics (unconditionally marks `"valid_for_ab": false`).
+    #[arg(long, default_value_t = false)]
+    allow_loaded: bool,
+    /// Host-load gate: strict upper bound on average host CPU utilization (%).
+    #[arg(long, default_value_t = DEFAULT_MAX_AVG_CPU_PCT)]
+    max_avg_cpu_pct: f64,
+    /// Host-load gate: strict upper bound on peak host CPU utilization (%).
+    #[arg(long, default_value_t = DEFAULT_MAX_PEAK_CPU_PCT)]
+    max_peak_cpu_pct: f64,
+    /// Host-load gate: minimum required available/free physical RAM (GiB).
+    #[arg(long, default_value_t = DEFAULT_MIN_FREE_RAM_GIB)]
+    min_free_ram_gib: f64,
+    /// Host-load gate: number of CPU utilization samples to collect before timed runs.
+    #[arg(long, default_value_t = DEFAULT_LOAD_SAMPLE_COUNT)]
+    load_samples: usize,
+    /// Host-load gate: interval in ms per sample (defaults to `2000` ms timed, `500` ms in `--smoke`).
+    #[arg(long)]
+    load_interval_ms: Option<u64>,
+    /// Optional path to a saved `bench-complex` JSON report for S8 cross-ISA `0`-ULP checksum diffing.
+    #[arg(long)]
+    compare_isa_json: Option<PathBuf>,
+    /// Optional path to write structured JSON report.
+    #[arg(long)]
+    json_out: Option<PathBuf>,
+    /// Optional path to write GitHub-Flavored Markdown report.
+    #[arg(long)]
+    md_out: Option<PathBuf>,
+}
+
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Generate(args) => {
@@ -1672,6 +1743,44 @@ fn run(cli: Cli) -> Result<()> {
             };
             let report = run_v02_bench(&cfg)?;
             let md = render_v02_bench_markdown(&report);
+            print!("{md}");
+            if let Some(md_path) = &args.md_out {
+                write_text_file(&md, md_path)?;
+            }
+            if let Some(json_path) = &args.json_out {
+                write_json_file(&report, json_path)?;
+            }
+            Ok(())
+        }
+        Command::BenchComplex(args) => {
+            let scenarios = parse_scenario_filter(&args.scenario)?;
+            let scale: ComplexScale = args.scale.into();
+            let is_smoke = args.smoke || matches!(scale, ComplexScale::Smoke);
+            let sample_interval_ms = args.load_interval_ms.unwrap_or(if is_smoke {
+                SMOKE_LOAD_SAMPLE_INTERVAL_MS
+            } else {
+                DEFAULT_LOAD_SAMPLE_INTERVAL_MS
+            });
+            let cfg = ComplexBenchConfig {
+                scale,
+                scenarios,
+                threads: args.threads,
+                repeats: args.repeats,
+                spin_iters: args.spin_iters,
+                seed: args.seed,
+                smoke: args.smoke,
+                allow_loaded: args.allow_loaded,
+                load_thresholds: HostLoadThresholds {
+                    max_avg_cpu_pct: args.max_avg_cpu_pct,
+                    max_peak_cpu_pct: args.max_peak_cpu_pct,
+                    min_free_ram_gib: args.min_free_ram_gib,
+                    sample_count: args.load_samples,
+                    sample_interval_ms,
+                },
+                compare_isa_json: args.compare_isa_json,
+            };
+            let report = run_complex_bench(&cfg)?;
+            let md = render_complex_bench_markdown(&report);
             print!("{md}");
             if let Some(md_path) = &args.md_out {
                 write_text_file(&md, md_path)?;

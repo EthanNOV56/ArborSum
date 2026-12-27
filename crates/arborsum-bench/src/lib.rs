@@ -31,6 +31,12 @@
 //!   histograms, leaf routing & `*_seq_into` micro-batch sweeps, GBDT `Rf`/`Dart`/`Mape`/
 //!   `MulticlassOva`/`XeNdcg`/`F64`, Forest `Exact`/`Honest`/`Custom`/`SparseKernelWeights`, and
 //!   SHAP `explain_interactions_block_into` (`arborsum-bench bench-v02`).
+//! - [`complex_bench`]: Mandatory Host-Load Pre-Flight Gate and complex-scenario regression suite
+//!   (`S1`–`S8`) covering LLC-exceeding (`>128 MiB`) mixed GBDT, high-class `K=7,20` `VectorLeaf`
+//!   plus EFB and `18% NaN`, transcendental objectives, deep (`d=12,16`) & short-slice multiclass
+//!   forests, 4-regime inference with power-of-2 stride aliasing and leaf matrix, complex TreeSHAP,
+//!   composite streaming/continuation pipeline, and cross-ISA `0`-ULP determinism hooks
+//!   (`arborsum-bench bench-complex`).
 //! - [`rivals_bench`]: Cross-ecosystem parity and `1T`/`NT` speed harness comparing ArborSum
 //!   against LightGBM, XGBoost, CatBoost, scikit-learn, and upstream `shap`
 //!   (`arborsum-bench bench-rivals`).
@@ -47,6 +53,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod complex_bench;
 pub mod csv_io;
 pub mod env_manifest;
 pub mod m1_bench;
