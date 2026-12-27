@@ -3,11 +3,57 @@
 //! `(CAP, FEAT_CAP)` const specializations) and Single-Pass + Subtree-Pruned Pairwise Interactions
 //! (`self_nested_mask == 0` single-pass & `self_nested_mask != 0` hybrid + `STRICT_LT` routing).
 
+use core::alloc::{GlobalAlloc, Layout};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::alloc::System;
+
 use arborsum_core::{
     ColMajorView, CsrView, FlatTree, LEAF_NODE_INDEX, PostTransform, RowBlockView, RowMajorView,
     ThreadPool, TreeEnsemble, TreeNode, TreeNodeStat, Xoshiro256PlusPlus, canonicalize_f64,
 };
 use arborsum_shap::{ShapInteractionLayout, TreeShapAlgorithm, TreeShapConfig, TreeShapExplainer};
+
+struct CountingAllocator;
+
+static TRACKING: AtomicBool = AtomicBool::new(false);
+static ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+static REALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+// SAFETY: Every method delegates directly to `std::alloc::System` with identical arguments
+// after updating lock-free atomic counters.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if TRACKING.load(Ordering::Relaxed) {
+            ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+        // SAFETY: Caller upholds the `GlobalAlloc::alloc` contract for `layout`.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: Caller upholds the `GlobalAlloc::dealloc` contract for `(ptr, layout)`.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        if TRACKING.load(Ordering::Relaxed) {
+            ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+        // SAFETY: Caller upholds the `GlobalAlloc::alloc_zeroed` contract for `layout`.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if TRACKING.load(Ordering::Relaxed) {
+            REALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+        // SAFETY: Caller upholds the `GlobalAlloc::realloc` contract for `(ptr, layout, new_size)`.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: CountingAllocator = CountingAllocator;
 
 // ============================================================================
 // Independent 2^p Coalition Brute-Force Oracle (Zero Shared Helpers)
@@ -327,7 +373,6 @@ fn build_sandwich_self_nested_tree(p: usize, leaf_scale: f64) -> FlatTree {
     FlatTree::try_new(p, &nodes, Some(stats), Vec::new()).expect("sandwich tree")
 }
 
-#[test]
 fn single_pass_and_hybrid_interactions_and_pd_fast_match_2p_oracle_across_scales_and_flags() {
     let p = 8usize; // f7 is dummy across all trees
     let pool1 = ThreadPool::new(1).expect("p1");
@@ -513,7 +558,6 @@ fn single_pass_and_hybrid_interactions_and_pd_fast_match_2p_oracle_across_scales
     }
 }
 
-#[test]
 fn zero_cover_dead_branch_background_interactions_and_pd_match_2p_oracle() {
     // Tree with `stats == None` calibrated via `from_background_cover` where background rows
     // NEVER visit the right branch of root (`z_right == 0.0`), yet the dead right branch still
@@ -589,7 +633,6 @@ fn zero_cover_dead_branch_background_interactions_and_pd_match_2p_oracle() {
     }
 }
 
-#[test]
 fn pd_and_interactions_const_specialization_boundaries_depth_and_feature_counts() {
     // Exercises every `(CAP, FEAT_CAP)` specialization boundary in `path_dependent.rs`
     // (`depth in {8, 9, 16, 17, 32, 33}`, `u_t in {16, 17, 64, 65}`) and `linear.rs`
@@ -778,7 +821,6 @@ fn pd_and_interactions_const_specialization_boundaries_depth_and_feature_counts(
     }
 }
 
-#[test]
 fn hot_pd_and_fused_diff_interactions_match_2p_oracle_across_tiles_and_triple_repeats() {
     use arborsum_core::{ObliviousLeafStat, ObliviousSplit, ObliviousTree};
 
@@ -1085,4 +1127,434 @@ fn hot_pd_and_fused_diff_interactions_match_2p_oracle_across_tiles_and_triple_re
             );
         }
     }
+}
+
+/// Builds a pure-numerical scalar `FlatTree` with exact target depth `target_depth`
+/// (`NQ = 2` at depth 4, `NQ = 4` at depth 6, `NQ = 8` at depth 10), bounded internal node
+/// count (`<= 64 <= 128`), bounded active local feature count (`<= 64`), and mixed
+/// self-nested + non-self-nested splits so every fast inline interaction path is exercised.
+fn build_fast_inline_tree_for_depth(
+    rng: &mut Xoshiro256PlusPlus,
+    p: usize,
+    target_depth: usize,
+    strict_lt: bool,
+) -> FlatTree {
+    let mut nodes: Vec<TreeNode> = Vec::new();
+    let mut parents: Vec<u32> = Vec::new();
+    let mut leaf_id = 0u32;
+
+    // Pick up to `p.min(24)` distinct features spread across `0..p` (always touching boundary
+    // features `0` and `p - 1` so `P = 65` exercises high indices while keeping `u_t <= 64`).
+    let feat_pool_len = p.min(24);
+    let mut feat_pool = Vec::with_capacity(feat_pool_len);
+    feat_pool.push(0u32);
+    if p > 1 {
+        feat_pool.push((p - 1) as u32);
+    }
+    for i in 1..feat_pool_len.saturating_sub(1) {
+        let f = ((i * p) / feat_pool_len) as u32;
+        if !feat_pool.contains(&f) {
+            feat_pool.push(f);
+        }
+    }
+    while feat_pool.len() < feat_pool_len {
+        let f = (rng.next_u64() % (p as u64)) as u32;
+        if !feat_pool.contains(&f) {
+            feat_pool.push(f);
+        }
+    }
+
+    // Reserve at most 40 internal nodes while guaranteeing a spine reaching `target_depth`.
+    let mut internal_budget = 40usize;
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_rec(
+        rng: &mut Xoshiro256PlusPlus,
+        feat_pool: &[u32],
+        depth: usize,
+        target_depth: usize,
+        on_spine: bool,
+        strict_lt: bool,
+        parent: u32,
+        internal_budget: &mut usize,
+        nodes: &mut Vec<TreeNode>,
+        parents: &mut Vec<u32>,
+        leaf_id: &mut u32,
+    ) -> u32 {
+        let idx = nodes.len() as u32;
+        let force_split = on_spine && depth < target_depth;
+        let stop = !force_split
+            && (depth >= target_depth
+                || *internal_budget == 0
+                || (depth >= 2 && !rng.next_u64().is_multiple_of(3)));
+        if stop {
+            let v = (rng.next_f64() - 0.5) * 3.0;
+            nodes.push(TreeNode::leaf(v, *leaf_id, depth as u8));
+            parents.push(parent);
+            *leaf_id += 1;
+            return idx;
+        }
+        *internal_budget = internal_budget.saturating_sub(1);
+        // Mix repeated features (first 3 in pool) with distinct pool features.
+        let feat = if depth.is_multiple_of(3) {
+            feat_pool[(rng.next_u64() as usize) % feat_pool.len().min(3)]
+        } else {
+            feat_pool[(rng.next_u64() as usize) % feat_pool.len()]
+        };
+        let thresh = (rng.next_f64() - 0.5) * 2.0;
+        let def_left = (rng.next_u64() & 1) == 0;
+        nodes.push(TreeNode::leaf(0.0, 0, 0));
+        parents.push(parent);
+        let spine_left = on_spine && ((depth & 1) == 0);
+        let spine_right = on_spine && ((depth & 1) == 1);
+        let lc = build_rec(
+            rng,
+            feat_pool,
+            depth + 1,
+            target_depth,
+            spine_left,
+            strict_lt,
+            idx,
+            internal_budget,
+            nodes,
+            parents,
+            leaf_id,
+        );
+        let rc = build_rec(
+            rng,
+            feat_pool,
+            depth + 1,
+            target_depth,
+            spine_right,
+            strict_lt,
+            idx,
+            internal_budget,
+            nodes,
+            parents,
+            leaf_id,
+        );
+        nodes[idx as usize] = TreeNode::numerical_split_with_flags(
+            feat,
+            thresh,
+            lc,
+            rc,
+            def_left,
+            strict_lt,
+            false,
+            depth as u8,
+        );
+        idx
+    }
+
+    build_rec(
+        rng,
+        &feat_pool,
+        0,
+        target_depth,
+        true,
+        strict_lt,
+        LEAF_NODE_INDEX,
+        &mut internal_budget,
+        &mut nodes,
+        &mut parents,
+        &mut leaf_id,
+    );
+
+    let n = nodes.len();
+    let mut hess = vec![0.0_f64; n];
+    for i in (0..n).rev() {
+        if nodes[i].is_leaf() {
+            hess[i] = 1.0 + (rng.next_u64() % 11) as f64;
+        } else {
+            hess[i] = hess[nodes[i].left_child as usize] + hess[nodes[i].right_child() as usize];
+        }
+    }
+    let stats: Vec<TreeNodeStat> = (0..n).map(|i| stat(hess[i], parents[i])).collect();
+    FlatTree::try_new(p, &nodes, Some(stats), Vec::new()).expect("fast inline tree")
+}
+
+/// Verifies `0`-ULP `single_row == seq_1t == block_1t == block_nt` AND `CountingAllocator == 0`
+/// across the full Wave-6A Item 1 matrix:
+/// - `P in {7, 31, 32, 65}`
+/// - `n_rows in {1, 3, 7, 8, 15, 16, 63, 64, 65}`
+/// - `K in {1, 3}`
+/// - `NQ in {2, 4, 8}` (`max_depth in {4, 6, 10}`)
+///
+/// Also verifies fallback path parity when `max_internal_nodes > 128` and `n_tiles < pool.num_threads()`.
+fn fast_inline_interactions_cache_line_tiling_zero_ulp_and_zero_alloc_oracle() {
+    let pool1 = ThreadPool::new(1).expect("p1");
+    let pool4 = ThreadPool::new(4).expect("p4");
+    let pool16 = ThreadPool::new(16).expect("p16");
+    // Synchronize all newly spawned OS worker threads past Rust runtime TLS startup before
+    // enabling the global `CountingAllocator` tracker.
+    pool4.broadcast(|_, _| {});
+    pool16.broadcast(|_, _| {});
+    let mut rng = Xoshiro256PlusPlus::from_seed(0xA11C_64B0_54A9_2026);
+
+    const FEATURE_COUNTS: [usize; 4] = [7, 31, 32, 65];
+    const ROW_COUNTS: [usize; 9] = [1, 3, 7, 8, 15, 16, 63, 64, 65];
+    const OUTPUT_COUNTS: [usize; 2] = [1, 3];
+    // Depths producing quadrature orders NQ = 2 (depth 4), NQ = 4 (depth 6), NQ = 8 (depth 10).
+    const NQ_DEPTHS: [(usize, usize); 3] = [(2, 4), (4, 6), (8, 10)];
+
+    // Pre-generate max-size (`65 * 65`) input data with occasional NaNs for deterministic slicing.
+    let max_rows = *ROW_COUNTS.iter().max().expect("max rows");
+
+    for &p in &FEATURE_COUNTS {
+        let mut x_all = Vec::with_capacity(max_rows * p);
+        for r in 0..max_rows {
+            for c in 0..p {
+                if (r * 7 + c * 13).is_multiple_of(37) {
+                    x_all.push(f64::NAN);
+                } else {
+                    x_all.push((rng.next_f64() - 0.5) * 3.0);
+                }
+            }
+        }
+
+        for &k in &OUTPUT_COUNTS {
+            let base_scores: Vec<f64> = (0..k).map(|idx| 0.25 * (idx as f64 + 1.0)).collect();
+            let row_stride = k * (p * p + 1);
+            let mut single_buf = vec![0.0_f64; row_stride];
+            let mut out_seq = vec![0.0_f64; max_rows * row_stride];
+            let mut out_1t = vec![0.0_f64; max_rows * row_stride];
+            let mut out_4t = vec![0.0_f64; max_rows * row_stride];
+            let mut out_16t = vec![0.0_f64; max_rows * row_stride];
+
+            for &(nq, depth) in &NQ_DEPTHS {
+                let mut trees = Vec::with_capacity(2 * k);
+                for t in 0..(2 * k) {
+                    trees.push(build_fast_inline_tree_for_depth(
+                        &mut rng,
+                        p,
+                        depth,
+                        t % 2 == 1,
+                    ));
+                }
+                let ens =
+                    TreeEnsemble::try_new(p, base_scores.clone(), PostTransform::Identity, trees)
+                        .expect("fast inline ensemble");
+                let exp = TreeShapExplainer::new(
+                    &ens,
+                    TreeShapConfig::new().with_algorithm(TreeShapAlgorithm::Linear),
+                )
+                .expect("explainer");
+                assert_eq!(exp.max_depth() as usize, depth);
+
+                for &n_rows in &ROW_COUNTS {
+                    let x_slice = &x_all[..n_rows * p];
+                    let view = RowMajorView::try_new(x_slice, n_rows, p).expect("rm view");
+                    let buf_len = n_rows * row_stride;
+
+                    // Measure strict zero heap allocations on the fast inline path across
+                    // single-row, seq_1t, block_1t, block_4t, and block_16t!
+                    ALLOC_CALLS.store(0, Ordering::SeqCst);
+                    REALLOC_CALLS.store(0, Ordering::SeqCst);
+                    TRACKING.store(true, Ordering::SeqCst);
+
+                    exp.explain_interactions_block_seq_into(view.into(), &mut out_seq[..buf_len])
+                        .expect("seq_1t");
+                    exp.explain_interactions_block_into(
+                        view.into(),
+                        &mut out_1t[..buf_len],
+                        &pool1,
+                    )
+                    .expect("block_1t");
+                    exp.explain_interactions_block_into(
+                        view.into(),
+                        &mut out_4t[..buf_len],
+                        &pool4,
+                    )
+                    .expect("block_4t");
+                    exp.explain_interactions_block_into(
+                        view.into(),
+                        &mut out_16t[..buf_len],
+                        &pool16,
+                    )
+                    .expect("block_16t");
+
+                    // Probe single-row parity on tile boundaries (first, 7, 8, mid, last).
+                    let probe_rows: &[usize] = if n_rows <= 8 {
+                        &[0, n_rows / 2, n_rows - 1]
+                    } else {
+                        &[0, 7, 8, n_rows / 2, n_rows - 2, n_rows - 1]
+                    };
+                    for &r in probe_rows {
+                        exp.explain_interactions_row_f64_into(
+                            &x_slice[r * p..(r + 1) * p],
+                            &mut single_buf,
+                        )
+                        .expect("single_row");
+                        let base = r * row_stride;
+                        for j in 0..row_stride {
+                            assert_eq!(
+                                single_buf[j].to_bits(),
+                                out_seq[base + j].to_bits(),
+                                "single vs seq 0-ULP mismatch (P={p}, K={k}, NQ={nq}, n_rows={n_rows}, r={r}, j={j})"
+                            );
+                        }
+                    }
+
+                    TRACKING.store(false, Ordering::SeqCst);
+                    let allocs = ALLOC_CALLS.load(Ordering::SeqCst);
+                    let reallocs = REALLOC_CALLS.load(Ordering::SeqCst);
+                    assert_eq!(
+                        (allocs, reallocs),
+                        (0, 0),
+                        "fast inline ZERO-ALLOC violation (P={p}, K={k}, NQ={nq}, n_rows={n_rows}): allocs={allocs}, reallocs={reallocs}"
+                    );
+
+                    // Bit-exact `0`-ULP parity: `seq_1t == block_1t == block_4t == block_16t`.
+                    for i in 0..buf_len {
+                        let b_seq = out_seq[i].to_bits();
+                        assert_eq!(
+                            b_seq,
+                            out_1t[i].to_bits(),
+                            "seq vs 1T mismatch (P={p}, K={k}, NQ={nq}, n_rows={n_rows}, i={i})"
+                        );
+                        assert_eq!(
+                            b_seq,
+                            out_4t[i].to_bits(),
+                            "seq vs 4T mismatch (P={p}, K={k}, NQ={nq}, n_rows={n_rows}, i={i})"
+                        );
+                        assert_eq!(
+                            b_seq,
+                            out_16t[i].to_bits(),
+                            "seq vs 16T mismatch (P={p}, K={k}, NQ={nq}, n_rows={n_rows}, i={i})"
+                        );
+                    }
+                }
+
+                // Spot-check symmetry, row-sum == main SHAP, and efficiency on row 0.
+                let row0 = &x_all[..p];
+                let phi0 = exp.explain_row_f64(row0).expect("main shap");
+                let mut raw_pred = vec![0.0_f64; k];
+                ens.predict_row_raw_f64_into(row0, &mut raw_pred)
+                    .expect("raw pred");
+                let out_stride = p * p + 1;
+                for c in 0..k {
+                    let mat = &out_16t[c * out_stride..c * out_stride + p * p];
+                    let bias = out_16t[c * out_stride + p * p];
+                    let phi_c = &phi0[c * (p + 1)..(c + 1) * (p + 1)];
+                    assert_eq!(bias.to_bits(), phi_c[p].to_bits());
+                    let mut grand = bias;
+                    for i in 0..p {
+                        let mut rsum = 0.0_f64;
+                        for j in 0..p {
+                            assert_eq!(mat[i * p + j].to_bits(), mat[j * p + i].to_bits());
+                            rsum += mat[i * p + j];
+                            grand += mat[i * p + j];
+                        }
+                        assert!(
+                            (rsum - phi_c[i]).abs() <= 1e-11,
+                            "row-sum mismatch (P={p}, K={k}, NQ={nq}, c={c}, i={i}): rsum={rsum}, phi={}",
+                            phi_c[i]
+                        );
+                    }
+                    assert!(
+                        (grand - raw_pred[c]).abs() <= 1e-11,
+                        "efficiency mismatch (P={p}, K={k}, NQ={nq}, c={c}): grand={grand}, pred={}",
+                        raw_pred[c]
+                    );
+                }
+            }
+        }
+    }
+
+    // Fallback `PerThreadScratch` path (`max_internal_nodes = 140 > 128`) with
+    // `n_tiles < pool.num_threads()` (`n_rows = 16, P = 32, K = 1 -> align_rows = 8 -> n_tiles = 2 < 16`)
+    // verifying capped `scratch_slots = active_threads.min(n_tiles)` succeeds with 0-ULP parity!
+    {
+        let p = 32usize;
+        let n_internal = 140usize;
+        let n_nodes = 2 * n_internal + 1;
+        let mut nodes = Vec::with_capacity(n_nodes);
+        let mut parents = vec![LEAF_NODE_INDEX; n_nodes];
+        let mut depths = vec![0usize; n_nodes];
+        for i in 0..n_internal {
+            let lc = 2 * i + 1;
+            let rc = 2 * i + 2;
+            parents[lc] = i as u32;
+            parents[rc] = i as u32;
+            depths[lc] = depths[i] + 1;
+            depths[rc] = depths[i] + 1;
+            nodes.push(TreeNode::numerical_split(
+                (i % p) as u32,
+                ((i % 7) as f64 - 3.0) * 0.25,
+                lc as u32,
+                rc as u32,
+                i % 2 == 0,
+                depths[i] as u8,
+            ));
+        }
+        for (i, &dep) in depths.iter().enumerate().take(n_nodes).skip(n_internal) {
+            nodes.push(TreeNode::leaf(
+                ((i as f64) * 0.29).sin(),
+                (i - n_internal) as u32,
+                dep as u8,
+            ));
+        }
+        let mut hess = vec![1.0_f64; n_nodes];
+        for i in (0..n_nodes).rev() {
+            if !nodes[i].is_leaf() {
+                hess[i] =
+                    hess[nodes[i].left_child as usize] + hess[nodes[i].right_child() as usize];
+            } else {
+                hess[i] = 1.0 + (i % 5) as f64;
+            }
+        }
+        let stats: Vec<TreeNodeStat> = (0..n_nodes).map(|i| stat(hess[i], parents[i])).collect();
+        let tree = FlatTree::try_new(p, &nodes, Some(stats), Vec::new()).expect("deep fallback");
+        let ens = TreeEnsemble::try_new(p, vec![0.125], PostTransform::Identity, vec![tree])
+            .expect("fallback ens");
+        let exp = TreeShapExplainer::new(
+            &ens,
+            TreeShapConfig::new().with_algorithm(TreeShapAlgorithm::Linear),
+        )
+        .expect("fallback exp");
+
+        let n_rows = 16usize;
+        let x: Vec<f64> = (0..n_rows * p)
+            .map(|_| (rng.next_f64() - 0.5) * 2.0)
+            .collect();
+        let view = RowMajorView::try_new(&x, n_rows, p).expect("fallback view");
+        let row_stride = p * p + 1;
+        let buf_len = n_rows * row_stride;
+        let mut out_seq = vec![0.0_f64; buf_len];
+        let mut out_1t = vec![0.0_f64; buf_len];
+        let mut out_4t = vec![0.0_f64; buf_len];
+        let mut out_16t = vec![0.0_f64; buf_len];
+        exp.explain_interactions_block_seq_into(view.into(), &mut out_seq)
+            .expect("fallback seq");
+        exp.explain_interactions_block_into(view.into(), &mut out_1t, &pool1)
+            .expect("fallback 1T");
+        exp.explain_interactions_block_into(view.into(), &mut out_4t, &pool4)
+            .expect("fallback 4T");
+        exp.explain_interactions_block_into(view.into(), &mut out_16t, &pool16)
+            .expect("fallback 16T");
+        for i in 0..buf_len {
+            assert_eq!(out_seq[i].to_bits(), out_1t[i].to_bits());
+            assert_eq!(out_seq[i].to_bits(), out_4t[i].to_bits());
+            assert_eq!(out_seq[i].to_bits(), out_16t[i].to_bits());
+        }
+        let mut single = vec![0.0_f64; row_stride];
+        for r in [0usize, 7, 8, 15] {
+            exp.explain_interactions_row_f64_into(&x[r * p..(r + 1) * p], &mut single)
+                .expect("fallback single");
+            for j in 0..row_stride {
+                assert_eq!(single[j].to_bits(), out_16t[r * row_stride + j].to_bits());
+            }
+        }
+    }
+}
+
+/// Single test entry point in this `#[global_allocator]` binary so no concurrent libtest worker
+/// thread allocates while `CountingAllocator == 0` checks execute on the fast inline path.
+#[test]
+fn shap_perf_oracles_and_fast_inline_interactions_zero_alloc() {
+    single_pass_and_hybrid_interactions_and_pd_fast_match_2p_oracle_across_scales_and_flags();
+    zero_cover_dead_branch_background_interactions_and_pd_match_2p_oracle();
+    pd_and_interactions_const_specialization_boundaries_depth_and_feature_counts();
+    hot_pd_and_fused_diff_interactions_match_2p_oracle_across_tiles_and_triple_repeats();
+    fast_inline_interactions_cache_line_tiling_zero_ulp_and_zero_alloc_oracle();
 }

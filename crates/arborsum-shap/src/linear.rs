@@ -3798,51 +3798,80 @@ pub(crate) fn eval_tree_linear<R: RowHandle>(
 /// Maximum row tile size for tree-outer L1d cache blocking in pairwise interactions.
 pub(crate) const INTER_L1_TILE_MAX: usize = 8;
 
-/// Maximum internal node count backed by inline zero-allocation interaction cache buffers.
-const INTER_INLINE_INTERNAL_CAP: usize = 128;
+/// Maximum internal node count backed by stack-local zero-allocation interaction cache buffers.
+pub(crate) const INTER_INLINE_INTERNAL_CAP: usize = 128;
 
 /// Inline main-effect accumulator capacity (`8 rows * 32 features` = 2 KiB, zero `Vec` allocs).
-const INTER_INLINE_MAIN_CAP: usize = 256;
+pub(crate) const INTER_INLINE_MAIN_CAP: usize = 256;
 
-/// Computes the L1d-resident row sub-tile size for pairwise interactions (`<= 32 KiB` output
-/// working set per worker tile so output + active hot tree + scratch fit cleanly in L1d).
+/// Stack-local `p_cache` element capacity (`128 * 4 = 512` `f64`s = `4 KiB`) when `max_nq <= 4`.
+pub(crate) const INTER_INLINE_PCACHE_NQ4: usize = INTER_INLINE_INTERNAL_CAP * 4;
+
+/// Stack-local `p_cache` element capacity (`128 * 8 = 1024` `f64`s = `8 KiB`) when `max_nq == 8`.
+pub(crate) const INTER_INLINE_PCACHE_NQ8: usize = INTER_INLINE_INTERNAL_CAP * 8;
+
+/// Computes the L1d-resident inner row sub-tile size for tree-outer pairwise interactions,
+/// targeting `<= 16 KiB` (`2048` `f64`s) of active interaction matrices (`K * P^2`) per worker
+/// sub-tile so output matrices + active hot tree + worker-stack inline scratch fit cleanly inside
+/// a `32 KiB` L1d cache (`P = 32, K = 1 -> 2` rows = `16.4 KiB`).
 #[inline]
 pub(crate) fn interaction_tile_rows(num_outputs: usize, n_features: usize) -> usize {
-    let row_stride = num_outputs
-        .saturating_mul(n_features.saturating_mul(n_features).saturating_add(1))
+    let matrix_elems = num_outputs
+        .saturating_mul(n_features.saturating_mul(n_features))
         .max(1);
-    (4096 / row_stride).clamp(1, INTER_L1_TILE_MAX)
+    (2048 / matrix_elems).clamp(1, INTER_L1_TILE_MAX)
 }
 
-/// Pre-allocated per-thread workspace for zero-per-row-allocation SHAP pairwise interaction values.
+/// Tight worker-stack zero-heap workspace for pure-numerical bounded scalar `FlatTree`
+/// pairwise interactions (`all_fast_inter && max_internal_nodes <= 128 && max_nq <= 8` and
+/// `sub_tile * num_outputs * n_features <= INTER_INLINE_MAIN_CAP`).
 ///
-/// For pure-numerical bounded scalar `FlatTree` ensembles with `max_internal_nodes <= 128` and
-/// `tile_cap * num_outputs * n_features <= 256`, uses inline fixed-size buffers with **zero**
-/// per-thread heap allocations inside `InteractionScratch::new`.
+/// Instantiated inside each active worker closure with `P_CAP = INTER_INLINE_PCACHE_NQ4`
+/// (`4 KiB` `p_cache`) when `max_nq <= 4` or `P_CAP = INTER_INLINE_PCACHE_NQ8` (`8 KiB`
+/// `p_cache`) when `max_nq == 8`, bypassing `PerThreadScratch` heap allocation completely.
+pub(crate) struct FastInteractionInlineScratch<const P_CAP: usize> {
+    main_phi: [f64; INTER_INLINE_MAIN_CAP],
+    hot_dir: [u8; INTER_INLINE_INTERNAL_CAP],
+    feat_o: [u64; INTER_INLINE_INTERNAL_CAP],
+    p_cache: [f64; P_CAP],
+}
+
+impl<const P_CAP: usize> FastInteractionInlineScratch<P_CAP> {
+    /// Initializes a zeroed stack-local interaction scratch buffer with zero heap allocations.
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            main_phi: [0.0_f64; INTER_INLINE_MAIN_CAP],
+            hot_dir: [0u8; INTER_INLINE_INTERNAL_CAP],
+            feat_o: [0u64; INTER_INLINE_INTERNAL_CAP],
+            p_cache: [0.0_f64; P_CAP],
+        }
+    }
+}
+
+/// Pre-allocated per-thread fallback workspace for general SHAP pairwise interaction values
+/// (non-`all_fast_inter`, deep/wide trees with `max_internal_nodes > 128` or `max_nq > 8`,
+/// vector-leaf / oblivious / categorical ensembles, or `sub_tile * K * P > 256`).
 #[derive(Clone, Debug)]
 pub(crate) struct InteractionScratch {
     pub linear: Option<LinearScratch>,
-    pub main_phi_inline: [f64; INTER_INLINE_MAIN_CAP],
-    pub main_phi_heap: Vec<f64>,
-    pub main_phi_len: usize,
+    pub main_phi: Vec<f64>,
     pub phi_uncond: Vec<f64>,
     pub phi_in: Vec<f64>,
     pub phi_out: Vec<f64>,
     pub x_local: [f64; 64],
     pub anc_lf: [usize; 65],
     pub anc_delta: Vec<f64>,
-    pub hot_dir_inline: [u8; INTER_INLINE_INTERNAL_CAP],
-    pub feat_o_inline: [u64; INTER_INLINE_INTERNAL_CAP],
-    pub p_cache_inline: [f64; INTER_INLINE_INTERNAL_CAP * 8],
     pub go_left_cache: Vec<u8>,
     pub feat_o_cache: Vec<u64>,
     pub p_cache: Vec<f64>,
 }
 
 impl InteractionScratch {
-    /// Allocates reusable buffers for an ensemble with `num_outputs`, `n_features`, `max_depth`,
-    /// `max_nq`, `max_tree_features`, `max_internal_nodes`, `max_leaf_dim`, `tile_cap`, and
-    /// `all_fast` (true iff every non-stump tree uses pre-flattened [`FastLinearNodes`]).
+    /// Allocates reusable fallback buffers for an ensemble with `num_outputs`, `n_features`,
+    /// `max_depth`, `max_nq`, `max_tree_features`, `max_internal_nodes`, `max_leaf_dim`,
+    /// `tile_cap`, and `all_fast` (true iff every non-stump tree uses pre-flattened
+    /// [`FastLinearNodes`]).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         num_outputs: usize,
@@ -3857,34 +3886,6 @@ impl InteractionScratch {
     ) -> Self {
         let leaf_dim = max_leaf_dim.max(1);
         let main_phi_len = tile_cap.max(1) * num_outputs * n_features;
-        let main_phi_heap = if main_phi_len <= INTER_INLINE_MAIN_CAP {
-            Vec::new()
-        } else {
-            vec![0.0_f64; main_phi_len]
-        };
-        let use_inline_node_cache =
-            all_fast && max_internal_nodes <= INTER_INLINE_INTERNAL_CAP && max_nq <= 8;
-        if use_inline_node_cache {
-            return Self {
-                linear: None,
-                main_phi_inline: [0.0_f64; INTER_INLINE_MAIN_CAP],
-                main_phi_heap,
-                main_phi_len,
-                phi_uncond: Vec::new(),
-                phi_in: Vec::new(),
-                phi_out: Vec::new(),
-                x_local: [0.0_f64; 64],
-                anc_lf: [0usize; 65],
-                anc_delta: Vec::new(),
-                hot_dir_inline: [0u8; INTER_INLINE_INTERNAL_CAP],
-                feat_o_inline: [0u64; INTER_INLINE_INTERNAL_CAP],
-                p_cache_inline: [0.0_f64; INTER_INLINE_INTERNAL_CAP * 8],
-                go_left_cache: Vec::new(),
-                feat_o_cache: Vec::new(),
-                p_cache: Vec::new(),
-            };
-        }
-
         let local_cap = max_tree_features.max(1) * leaf_dim;
         let internal_cap = max_internal_nodes.max(1);
         let nq_cap = max_nq.max(1);
@@ -3901,9 +3902,7 @@ impl InteractionScratch {
         };
         Self {
             linear,
-            main_phi_inline: [0.0_f64; INTER_INLINE_MAIN_CAP],
-            main_phi_heap,
-            main_phi_len,
+            main_phi: vec![0.0_f64; main_phi_len],
             phi_uncond: if all_fast {
                 Vec::new()
             } else {
@@ -3926,21 +3925,9 @@ impl InteractionScratch {
             } else {
                 vec![0.0_f64; depth_cap * nq_cap]
             },
-            hot_dir_inline: [0u8; INTER_INLINE_INTERNAL_CAP],
-            feat_o_inline: [0u64; INTER_INLINE_INTERNAL_CAP],
-            p_cache_inline: [0.0_f64; INTER_INLINE_INTERNAL_CAP * 8],
             go_left_cache: vec![0u8; internal_cap],
             feat_o_cache: vec![0u64; internal_cap],
             p_cache: vec![0.0_f64; internal_cap * nq_cap],
-        }
-    }
-
-    #[inline(always)]
-    fn main_phi_mut(&mut self) -> &mut [f64] {
-        if self.main_phi_heap.is_empty() {
-            &mut self.main_phi_inline[..self.main_phi_len]
-        } else {
-            &mut self.main_phi_heap[..self.main_phi_len]
         }
     }
 }
@@ -5124,15 +5111,8 @@ fn eval_tree_interactions_fast_const<const NQ: usize, R: RowHandle>(
         });
     }
 
-    {
-        let main_phi = if scratch.main_phi_heap.is_empty() {
-            &mut scratch.main_phi_inline[..scratch.main_phi_len]
-        } else {
-            &mut scratch.main_phi_heap[..scratch.main_phi_len]
-        };
-        for (li, &gi_u32) in tree.local_to_global.iter().enumerate() {
-            main_phi[main_base + (gi_u32 as usize)] += scratch.phi_uncond[li];
-        }
+    for (li, &gi_u32) in tree.local_to_global.iter().enumerate() {
+        scratch.main_phi[main_base + (gi_u32 as usize)] += scratch.phi_uncond[li];
     }
 
     if u_t < 2 || self_nested_mask == 0 {
@@ -5317,15 +5297,8 @@ fn eval_single_tree_interactions<R: RowHandle>(
                     &mut scratch.phi_uncond[..u_t],
                 )?;
             }
-            {
-                let main_phi = if scratch.main_phi_heap.is_empty() {
-                    &mut scratch.main_phi_inline[..scratch.main_phi_len]
-                } else {
-                    &mut scratch.main_phi_heap[..scratch.main_phi_len]
-                };
-                for (li, &gi_u32) in tree.local_to_global.iter().enumerate() {
-                    main_phi[main_base + (gi_u32 as usize)] += scratch.phi_uncond[li];
-                }
+            for (li, &gi_u32) in tree.local_to_global.iter().enumerate() {
+                scratch.main_phi[main_base + (gi_u32 as usize)] += scratch.phi_uncond[li];
             }
 
             if u_t < 2 {
@@ -5392,18 +5365,11 @@ fn eval_single_tree_interactions<R: RowHandle>(
                     &mut scratch.phi_uncond[..total_local],
                 )?;
             }
-            {
-                let main_phi = if scratch.main_phi_heap.is_empty() {
-                    &mut scratch.main_phi_inline[..scratch.main_phi_len]
-                } else {
-                    &mut scratch.main_phi_heap[..scratch.main_phi_len]
-                };
-                for (li, &gi_u32) in tree.local_to_global.iter().enumerate() {
-                    let gi = gi_u32 as usize;
-                    let base = li * k_dim;
-                    for k in 0..k_dim {
-                        main_phi[row_main_off + k * p + gi] += scratch.phi_uncond[base + k];
-                    }
+            for (li, &gi_u32) in tree.local_to_global.iter().enumerate() {
+                let gi = gi_u32 as usize;
+                let base = li * k_dim;
+                for k in 0..k_dim {
+                    scratch.main_phi[row_main_off + k * p + gi] += scratch.phi_uncond[base + k];
                 }
             }
 
@@ -5482,16 +5448,9 @@ fn eval_single_tree_interactions<R: RowHandle>(
                     FeatureCondition::None,
                     &mut scratch.phi_uncond[..u_t],
                 )?;
-                {
-                    let main_phi = if scratch.main_phi_heap.is_empty() {
-                        &mut scratch.main_phi_inline[..scratch.main_phi_len]
-                    } else {
-                        &mut scratch.main_phi_heap[..scratch.main_phi_len]
-                    };
-                    for (li, &gi_u32) in tree.local_to_global.iter().enumerate() {
-                        main_phi[row_main_off + k * p + (gi_u32 as usize)] +=
-                            scratch.phi_uncond[li];
-                    }
+                for (li, &gi_u32) in tree.local_to_global.iter().enumerate() {
+                    scratch.main_phi[row_main_off + k * p + (gi_u32 as usize)] +=
+                        scratch.phi_uncond[li];
                 }
 
                 if u_t < 2 {
@@ -5540,18 +5499,11 @@ fn eval_single_tree_interactions<R: RowHandle>(
                         &mut scratch.phi_uncond[..total_local],
                     )?;
                 }
-                {
-                    let main_phi = if scratch.main_phi_heap.is_empty() {
-                        &mut scratch.main_phi_inline[..scratch.main_phi_len]
-                    } else {
-                        &mut scratch.main_phi_heap[..scratch.main_phi_len]
-                    };
-                    for (li, &gi_u32) in tree.local_to_global.iter().enumerate() {
-                        let gi = gi_u32 as usize;
-                        let base = li * k_dim;
-                        for k in 0..k_dim {
-                            main_phi[row_main_off + k * p + gi] += scratch.phi_uncond[base + k];
-                        }
+                for (li, &gi_u32) in tree.local_to_global.iter().enumerate() {
+                    let gi = gi_u32 as usize;
+                    let base = li * k_dim;
+                    for k in 0..k_dim {
+                        scratch.main_phi[row_main_off + k * p + gi] += scratch.phi_uncond[base + k];
                     }
                 }
 
@@ -5623,24 +5575,6 @@ fn eval_tree_interactions_hot_dispatch<const NQ: usize, R: RowHandle>(
     out_k: &mut [f64],
 ) {
     let n_int = fast.len();
-    let main_k = if scratch.main_phi_heap.is_empty() {
-        &mut scratch.main_phi_inline[main_base..main_base + p]
-    } else {
-        &mut scratch.main_phi_heap[main_base..main_base + p]
-    };
-    let (hot_dir_cache, feat_o_cache, p_cache) = if scratch.go_left_cache.is_empty() {
-        (
-            &mut scratch.hot_dir_inline[..n_int],
-            &mut scratch.feat_o_inline[..n_int],
-            &mut scratch.p_cache_inline[..n_int * NQ],
-        )
-    } else {
-        (
-            &mut scratch.go_left_cache[..n_int],
-            &mut scratch.feat_o_cache[..n_int],
-            &mut scratch.p_cache[..n_int * NQ],
-        )
-    };
     eval_tree_interactions_hot_slices::<NQ, R>(
         tree,
         fast,
@@ -5648,10 +5582,10 @@ fn eval_tree_interactions_hot_dispatch<const NQ: usize, R: RowHandle>(
         rule,
         p,
         backend,
-        hot_dir_cache,
-        feat_o_cache,
-        p_cache,
-        main_k,
+        &mut scratch.go_left_cache[..n_int],
+        &mut scratch.feat_o_cache[..n_int],
+        &mut scratch.p_cache[..n_int * NQ],
+        &mut scratch.main_phi[main_base..main_base + p],
         out_k,
     );
 }
@@ -5716,6 +5650,260 @@ fn finalize_row_interactions(
 }
 
 /// Evaluates exact conditioned Linear TreeSHAP pairwise interactions for a single row across all
+/// trees and outputs of a bounded fast-numerical scalar ensemble using a zero-heap stack-local
+/// [`FastInteractionInlineScratch`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_row_interactions_fast_inline<const P_CAP: usize, R: RowHandle>(
+    trees: &[CompiledShapTree],
+    expected_values: &[f64],
+    active_feats_per_output: &[Vec<u32>],
+    n_features: usize,
+    row: R,
+    scratch: &mut FastInteractionInlineScratch<P_CAP>,
+    out: &mut [f64],
+) {
+    let num_outputs = expected_values.len();
+    let p = n_features;
+    let out_stride = p * p + 1;
+    let main_stride = num_outputs * p;
+    let backend = resolve_shap_backend(KernelBackend::Auto);
+    let backend_nq4 = if backend == KernelBackend::Avx512 {
+        KernelBackend::Avx2
+    } else {
+        backend
+    };
+
+    out.fill(0.0);
+    for (k, &ev) in expected_values.iter().enumerate() {
+        out[k * out_stride + p * p] = ev;
+    }
+    scratch.main_phi[..main_stride].fill(0.0);
+
+    for (tree_idx, tree) in trees.iter().enumerate() {
+        if tree.local_to_global.is_empty() || tree.max_depth == 0 {
+            continue;
+        }
+        let k = tree_idx % num_outputs;
+        let k_out_off = k * out_stride;
+        let k_main_off = k * p;
+        match &tree.linear_tables.fast_nodes {
+            FastLinearNodes::N1(fast) => {
+                let n_int = fast.len();
+                eval_tree_interactions_hot_slices::<1, R>(
+                    tree,
+                    fast,
+                    row,
+                    &GL_1,
+                    p,
+                    KernelBackend::Scalar,
+                    &mut scratch.hot_dir[..n_int],
+                    &mut scratch.feat_o[..n_int],
+                    &mut scratch.p_cache[..n_int],
+                    &mut scratch.main_phi[k_main_off..k_main_off + p],
+                    &mut out[k_out_off..k_out_off + p * p],
+                );
+            }
+            FastLinearNodes::N2(fast) => {
+                let n_int = fast.len();
+                eval_tree_interactions_hot_slices::<2, R>(
+                    tree,
+                    fast,
+                    row,
+                    &GL_2,
+                    p,
+                    KernelBackend::Scalar,
+                    &mut scratch.hot_dir[..n_int],
+                    &mut scratch.feat_o[..n_int],
+                    &mut scratch.p_cache[..n_int * 2],
+                    &mut scratch.main_phi[k_main_off..k_main_off + p],
+                    &mut out[k_out_off..k_out_off + p * p],
+                );
+            }
+            FastLinearNodes::N4(fast) => {
+                let n_int = fast.len();
+                eval_tree_interactions_hot_slices::<4, R>(
+                    tree,
+                    fast,
+                    row,
+                    &GL_4,
+                    p,
+                    backend_nq4,
+                    &mut scratch.hot_dir[..n_int],
+                    &mut scratch.feat_o[..n_int],
+                    &mut scratch.p_cache[..n_int * 4],
+                    &mut scratch.main_phi[k_main_off..k_main_off + p],
+                    &mut out[k_out_off..k_out_off + p * p],
+                );
+            }
+            FastLinearNodes::N8(fast) => {
+                let n_int = fast.len();
+                eval_tree_interactions_hot_slices::<8, R>(
+                    tree,
+                    fast,
+                    row,
+                    &GL_8,
+                    p,
+                    backend,
+                    &mut scratch.hot_dir[..n_int],
+                    &mut scratch.feat_o[..n_int],
+                    &mut scratch.p_cache[..n_int * 8],
+                    &mut scratch.main_phi[k_main_off..k_main_off + p],
+                    &mut out[k_out_off..k_out_off + p * p],
+                );
+            }
+            FastLinearNodes::None => {
+                debug_assert!(
+                    false,
+                    "eval_row_interactions_fast_inline requires all_fast_inter"
+                );
+            }
+        }
+    }
+
+    finalize_row_interactions(
+        active_feats_per_output,
+        p,
+        &scratch.main_phi[..main_stride],
+        out,
+        backend,
+    );
+}
+
+/// Evaluates an L1d-resident sub-tile of rows (`tile_rows <= sub_tile`) in tree-outer order using
+/// a zero-heap worker-stack [`FastInteractionInlineScratch`], preserving strict ascending tree
+/// accumulation order (`0`-ULP identical to [`eval_row_interactions_fast_inline`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_tile_interactions_fast_inline<const P_CAP: usize, M: MatrixRows>(
+    trees: &[CompiledShapTree],
+    expected_values: &[f64],
+    active_feats_per_output: &[Vec<u32>],
+    n_features: usize,
+    matrix: &M,
+    tile_start: usize,
+    tile_out: &mut [f64],
+    scratch: &mut FastInteractionInlineScratch<P_CAP>,
+) {
+    let num_outputs = expected_values.len();
+    let p = n_features;
+    let out_stride = p * p + 1;
+    let row_stride = num_outputs * out_stride;
+    let tile_rows = tile_out.len() / row_stride;
+    let main_stride = num_outputs * p;
+    let backend = resolve_shap_backend(KernelBackend::Auto);
+    let backend_nq4 = if backend == KernelBackend::Avx512 {
+        KernelBackend::Avx2
+    } else {
+        backend
+    };
+
+    tile_out.fill(0.0);
+    for out_row in tile_out.chunks_exact_mut(row_stride) {
+        for (k, &ev) in expected_values.iter().enumerate() {
+            out_row[k * out_stride + p * p] = ev;
+        }
+    }
+    scratch.main_phi[..tile_rows * main_stride].fill(0.0);
+
+    for (tree_idx, tree) in trees.iter().enumerate() {
+        if tree.local_to_global.is_empty() || tree.max_depth == 0 {
+            continue;
+        }
+        let k = tree_idx % num_outputs;
+        let k_out_off = k * out_stride;
+        let k_main_off = k * p;
+        match &tree.linear_tables.fast_nodes {
+            FastLinearNodes::N1(fast) => {
+                let n_int = fast.len();
+                for (local_r, out_row) in tile_out.chunks_exact_mut(row_stride).enumerate() {
+                    let main_base = local_r * main_stride + k_main_off;
+                    eval_tree_interactions_hot_slices::<1, _>(
+                        tree,
+                        fast,
+                        matrix.row(tile_start + local_r),
+                        &GL_1,
+                        p,
+                        KernelBackend::Scalar,
+                        &mut scratch.hot_dir[..n_int],
+                        &mut scratch.feat_o[..n_int],
+                        &mut scratch.p_cache[..n_int],
+                        &mut scratch.main_phi[main_base..main_base + p],
+                        &mut out_row[k_out_off..k_out_off + p * p],
+                    );
+                }
+            }
+            FastLinearNodes::N2(fast) => {
+                let n_int = fast.len();
+                for (local_r, out_row) in tile_out.chunks_exact_mut(row_stride).enumerate() {
+                    let main_base = local_r * main_stride + k_main_off;
+                    eval_tree_interactions_hot_slices::<2, _>(
+                        tree,
+                        fast,
+                        matrix.row(tile_start + local_r),
+                        &GL_2,
+                        p,
+                        KernelBackend::Scalar,
+                        &mut scratch.hot_dir[..n_int],
+                        &mut scratch.feat_o[..n_int],
+                        &mut scratch.p_cache[..n_int * 2],
+                        &mut scratch.main_phi[main_base..main_base + p],
+                        &mut out_row[k_out_off..k_out_off + p * p],
+                    );
+                }
+            }
+            FastLinearNodes::N4(fast) => {
+                let n_int = fast.len();
+                for (local_r, out_row) in tile_out.chunks_exact_mut(row_stride).enumerate() {
+                    let main_base = local_r * main_stride + k_main_off;
+                    eval_tree_interactions_hot_slices::<4, _>(
+                        tree,
+                        fast,
+                        matrix.row(tile_start + local_r),
+                        &GL_4,
+                        p,
+                        backend_nq4,
+                        &mut scratch.hot_dir[..n_int],
+                        &mut scratch.feat_o[..n_int],
+                        &mut scratch.p_cache[..n_int * 4],
+                        &mut scratch.main_phi[main_base..main_base + p],
+                        &mut out_row[k_out_off..k_out_off + p * p],
+                    );
+                }
+            }
+            FastLinearNodes::N8(fast) => {
+                let n_int = fast.len();
+                for (local_r, out_row) in tile_out.chunks_exact_mut(row_stride).enumerate() {
+                    let main_base = local_r * main_stride + k_main_off;
+                    eval_tree_interactions_hot_slices::<8, _>(
+                        tree,
+                        fast,
+                        matrix.row(tile_start + local_r),
+                        &GL_8,
+                        p,
+                        backend,
+                        &mut scratch.hot_dir[..n_int],
+                        &mut scratch.feat_o[..n_int],
+                        &mut scratch.p_cache[..n_int * 8],
+                        &mut scratch.main_phi[main_base..main_base + p],
+                        &mut out_row[k_out_off..k_out_off + p * p],
+                    );
+                }
+            }
+            FastLinearNodes::None => {
+                debug_assert!(
+                    false,
+                    "eval_tile_interactions_fast_inline requires all_fast_inter"
+                );
+            }
+        }
+    }
+
+    for (local_r, out_row) in tile_out.chunks_exact_mut(row_stride).enumerate() {
+        let main_row = &scratch.main_phi[local_r * main_stride..(local_r + 1) * main_stride];
+        finalize_row_interactions(active_feats_per_output, p, main_row, out_row, backend);
+    }
+}
+
+/// Evaluates exact conditioned Linear TreeSHAP pairwise interactions for a single row across all
 /// trees and outputs of an ensemble, writing `num_outputs * (p * p + 1)` elements into `out`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_row_interactions<R: RowHandle>(
@@ -5738,7 +5926,7 @@ pub(crate) fn eval_row_interactions<R: RowHandle>(
     for (k, &ev) in expected_values.iter().enumerate() {
         out[k * out_stride + p * p] = ev;
     }
-    scratch.main_phi_mut()[..main_stride].fill(0.0);
+    scratch.main_phi[..main_stride].fill(0.0);
 
     for (tree_idx, tree) in trees.iter().enumerate() {
         eval_single_tree_interactions(
@@ -5755,12 +5943,13 @@ pub(crate) fn eval_row_interactions<R: RowHandle>(
         )?;
     }
 
-    let main_row = if scratch.main_phi_heap.is_empty() {
-        &scratch.main_phi_inline[..main_stride]
-    } else {
-        &scratch.main_phi_heap[..main_stride]
-    };
-    finalize_row_interactions(active_feats_per_output, p, main_row, out, backend);
+    finalize_row_interactions(
+        active_feats_per_output,
+        p,
+        &scratch.main_phi[..main_stride],
+        out,
+        backend,
+    );
     Ok(())
 }
 
@@ -5795,7 +5984,7 @@ pub(crate) fn eval_tile_interactions<M: MatrixRows>(
             out_row[k * out_stride + p * p] = ev;
         }
     }
-    scratch.main_phi_mut()[..tile_rows * main_stride].fill(0.0);
+    scratch.main_phi[..tile_rows * main_stride].fill(0.0);
 
     for (tree_idx, tree) in trees.iter().enumerate() {
         if tree.local_to_global.is_empty() || tree.max_depth == 0 {
@@ -5820,13 +6009,8 @@ pub(crate) fn eval_tile_interactions<M: MatrixRows>(
         }
     }
 
-    let main_all = if scratch.main_phi_heap.is_empty() {
-        &scratch.main_phi_inline[..tile_rows * main_stride]
-    } else {
-        &scratch.main_phi_heap[..tile_rows * main_stride]
-    };
     for (local_r, out_row) in tile_out.chunks_exact_mut(row_stride).enumerate() {
-        let main_row = &main_all[local_r * main_stride..(local_r + 1) * main_stride];
+        let main_row = &scratch.main_phi[local_r * main_stride..(local_r + 1) * main_stride];
         finalize_row_interactions(active_feats_per_output, p, main_row, out_row, backend);
     }
 
