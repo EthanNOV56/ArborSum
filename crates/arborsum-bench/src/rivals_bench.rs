@@ -23,17 +23,23 @@ use std::fs;
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
-use arborsum::EvalTargets;
 use arborsum::prelude::*;
-use arborsum_core::{CpuTopology, DEFAULT_SPIN_ITERS, WorkloadScale, Xoshiro256PlusPlus};
+use arborsum::{EvalTargets, QuantizedDataset};
+use arborsum_core::{
+    CpuTopology, DEFAULT_SPIN_ITERS, MathBackend, PerThreadScratch, WorkloadScale,
+    Xoshiro256PlusPlus, exp_f64_into_with_backend, ln_1p_f64_into_with_backend,
+    ln_f64_into_with_backend, sigmoid_pair_f64_into,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::env_manifest::{RunEnvironment, append_environment_markdown};
 use crate::m1_bench::TopologySummary;
-use crate::parity::{max_abs_diff_f64, median_f64, multiclass_accuracy_from_probs};
+use crate::parity::{
+    assert_f64_slice_bit_exact, max_abs_diff_f64, median_f64, multiclass_accuracy_from_probs,
+};
 
 /// Environment variable overriding Python interpreter discovery for `bench-rivals`.
 pub const ENV_BENCH_PYTHON: &str = "ARBORSUM_BENCH_PYTHON";
@@ -62,6 +68,12 @@ pub const RIVALS_SHAP_INTERVENTIONAL_F32_TOL: f64 = 1e-5;
 /// Strict parity tolerance for `f32` XGBoost `pred_contribs` / `pred_interactions`.
 pub const RIVALS_SHAP_XGB_F32_TOL: f64 = 1e-4;
 
+/// Maximum allowed ULP difference vs NumPy / SciPy libm for `kernels::math` elementary ops.
+pub const RIVALS_MATH_MAX_ULP: u64 = 2;
+
+/// Maximum allowed relative error vs NumPy / SciPy for `kernels::math` elementary ops.
+pub const RIVALS_MATH_REL_TOL: f64 = 2e-15;
+
 static WORK_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 // ============================================================================
@@ -72,15 +84,17 @@ static WORK_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RivalsSuite {
-    /// Run all three cross-ecosystem suites (`gbdt`, `forest`, `shap`).
+    /// Run all four cross-ecosystem suites (`gbdt`, `forest`, `shap`, `math`).
     #[default]
     All,
-    /// Suite 1: GBDT (13 objectives/modes + imported model inference parity vs LGB/XGB/CB).
+    /// Suite 1: GBDT (18 objectives/modes incl. `fit_continue` + imported model inference parity).
     Gbdt,
     /// Suite 2: Forest (Exact CART parity + RF/ET/IsolationForest vs scikit-learn).
     Forest,
-    /// Suite 3: TreeSHAP & Interactions (vs upstream `shap` C++, LGB `pred_contrib`, XGB).
+    /// Suite 3: TreeSHAP & Interactions (vs upstream `shap` C++, LGB, XGB, CatBoost oblivious).
     Shap,
+    /// Suite 4: Elementary Math Kernels (`kernels::math`) vs NumPy / SciPy.
+    Math,
 }
 
 impl RivalsSuite {
@@ -92,6 +106,7 @@ impl RivalsSuite {
             Self::Gbdt => "gbdt",
             Self::Forest => "forest",
             Self::Shap => "shap",
+            Self::Math => "math",
         }
     }
 
@@ -108,6 +123,11 @@ impl RivalsSuite {
     #[inline]
     const fn includes_shap(self) -> bool {
         matches!(self, Self::All | Self::Shap)
+    }
+
+    #[inline]
+    const fn includes_math(self) -> bool {
+        matches!(self, Self::All | Self::Math)
     }
 }
 
@@ -473,6 +493,32 @@ pub struct RivalsShapEntry {
     pub note: String,
 }
 
+/// Suite 4: Elementary Math Kernels (`kernels::math`) parity & throughput vs NumPy / SciPy.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RivalsMathEntry {
+    /// Kernel identifier (`"exp_f64"`, `"ln_f64"`, `"ln_1p_f64"`, `"sigmoid_pair_f64"`).
+    pub kernel: String,
+    /// Rival engine identifier (`"numpy.exp"`, `"numpy.log"`, `"numpy.log1p"`, `"scipy.special.expit"`).
+    pub rival_engine: String,
+    /// Number of `f64` elements evaluated (including adversarial `1e-50..1e13` & subnormals).
+    pub n_elems: usize,
+    /// Maximum ULP distance across all finite elements vs NumPy / SciPy.
+    pub max_ulp_diff: u64,
+    /// Maximum relative error `|a - b| / max(|b|, 1e-300)` vs NumPy / SciPy.
+    pub max_rel_diff: f64,
+    /// Whether `max_ulp_diff <= RIVALS_MATH_MAX_ULP` (or `max_rel_diff <= RIVALS_MATH_REL_TOL`)
+    /// and `0`-ULP `1T == NT` holds.
+    pub parity_pass: bool,
+    /// Strict `0`-ULP `1T == NT` determinism verification.
+    pub zero_ulp_1t_vs_nt: bool,
+    /// ArborSum 1-thread wall time in milliseconds.
+    pub arborsum_1t_ms: f64,
+    /// ArborSum N-thread wall time in milliseconds.
+    pub arborsum_nt_ms: f64,
+    /// Rival (NumPy / SciPy) 1-thread wall time in milliseconds.
+    pub rival_1t_ms: f64,
+}
+
 /// Top-level report emitted by `arborsum-bench bench-rivals`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RivalsBenchReport {
@@ -509,8 +555,11 @@ pub struct RivalsBenchReport {
     pub forest_cart_parity: Vec<RivalsCartParityEntry>,
     /// Suite 2b: Forest ensemble vs scikit-learn entries.
     pub forest_ensembles: Vec<RivalsForestEntry>,
-    /// Suite 3: TreeSHAP & Interactions vs `shap` / LGB / XGB entries.
+    /// Suite 3: TreeSHAP & Interactions vs `shap` / LGB / XGB / CatBoost entries.
     pub shap: Vec<RivalsShapEntry>,
+    /// Suite 4: Elementary math kernels (`kernels::math`) vs NumPy / SciPy entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub math_kernels: Vec<RivalsMathEntry>,
 }
 
 // ============================================================================
@@ -863,6 +912,17 @@ struct DriverRequest {
     gbdt: Option<DriverGbdtReq>,
     forest: Option<DriverForestReq>,
     shap: Option<DriverShapReq>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    math: Option<DriverMathReq>,
+}
+
+#[derive(Serialize)]
+struct DriverMathReq {
+    n_elems: usize,
+    x_exp_f64: String,
+    x_ln_f64: String,
+    x_ln1p_f64: String,
+    x_sigmoid_f64: String,
 }
 
 #[derive(Serialize)]
@@ -936,6 +996,21 @@ struct DriverResponse {
     gbdt: Option<DriverGbdtResp>,
     forest: Option<DriverForestResp>,
     shap: Option<DriverShapResp>,
+    #[serde(default)]
+    math: Option<DriverMathResp>,
+}
+
+#[derive(Deserialize)]
+struct DriverMathResp {
+    entries: Vec<DriverMathItem>,
+}
+
+#[derive(Deserialize)]
+struct DriverMathItem {
+    kernel: String,
+    rival_engine: String,
+    rival_1t_ms: f64,
+    out_path: String,
 }
 
 #[derive(Deserialize)]
@@ -1020,6 +1095,16 @@ struct DriverShapResp {
     cb_mc_shap_nt_ms: Option<f64>,
     #[serde(default)]
     shap_cb_mc_1t_ms: Option<f64>,
+    #[serde(default)]
+    cb_mc_inter_1t_ms: Option<f64>,
+    #[serde(default)]
+    cb_mc_inter_nt_ms: Option<f64>,
+    #[serde(default)]
+    cb_reg_inter_1t_ms: Option<f64>,
+    #[serde(default)]
+    cb_reg_inter_nt_ms: Option<f64>,
+    #[serde(default)]
+    shap_cb_reg_int_1t_ms: Option<f64>,
 }
 
 // ============================================================================
@@ -1045,7 +1130,7 @@ fn eval_gbdt_metric(
     };
 
     match task {
-        "l2" | "rf" | "dart" => Ok((
+        "l2" | "l2-fit-continue" | "rf" | "dart" => Ok((
             "rmse",
             false,
             Rmse.evaluate(raw_preds, &targets_reg, pool_1t)?,
@@ -1371,6 +1456,149 @@ fn evaluate_gbdt_suite(
         // Attach rival entries for this task immediately after ArborSum for clean table grouping.
         for item in rival.training.iter().filter(|r| r.task == task) {
             let rival_raw = read_f64_bin(&item.raw_pred_path, split.n_test * k_out)?;
+            let (m_name, hib, m_val) = eval_gbdt_metric(task, &rival_raw, split, pool_1t)?;
+            let base_val = arborsum_metrics.get(task).copied().unwrap_or(m_val);
+            entries.push(RivalsGbdtEntry {
+                task: task.to_string(),
+                engine: item.engine.clone(),
+                metric_name: m_name.to_string(),
+                higher_is_better: hib,
+                metric_value: m_val,
+                rel_diff_vs_arborsum_pct: rel_diff_pct(m_val, base_val),
+                train_1t_ms: item.train_1t_ms,
+                train_nt_ms: item.train_nt_ms,
+                predict_1t_ms: item.predict_1t_ms,
+                predict_nt_ms: item.predict_nt_ms,
+                note: item.note.clone(),
+            });
+        }
+    }
+
+    // 18. L2 incremental continuation (`fit_continue` vs one-shot 0-ULP + LightGBM/XGBoost).
+    {
+        let task = "l2-fit-continue";
+        let r1 = (n_est / 2).max(1);
+        let r2 = (n_est - r1).max(1);
+        let kinds = vec![FeatureKind::Numerical; split.n_cols];
+        let (qds, mappers) = QuantizedDataset::from_block(
+            RowBlockView::from(rm_tr),
+            &kinds,
+            &BinningConfig::default().with_max_bin(max_bin),
+            &DeterminismConfig::default(),
+            pool_nt,
+        )?;
+        let base_cfg = BoostingConfig::l2()
+            .with_leaf_wise(num_leaves, Some(max_depth))
+            .with_learning_rate(lr)
+            .with_max_bin(max_bin)
+            .with_reg_lambda(reg_lambda)
+            .with_min_child_samples(20)
+            .with_min_child_weight(1.0)
+            .with_seed(seed)
+            .with_deterministic(true);
+        let b1_first = GbdtBooster::new(base_cfg.clone().with_n_estimators(r1).with_threads(1))?;
+        let bnt_first = GbdtBooster::new(
+            base_cfg
+                .clone()
+                .with_n_estimators(r1)
+                .with_threads(n_threads),
+        )?;
+        let b1_cont =
+            GbdtBooster::new(base_cfg.clone().with_n_estimators(r1 + r2).with_threads(1))?;
+        let bnt_cont = GbdtBooster::new(
+            base_cfg
+                .clone()
+                .with_n_estimators(r1 + r2)
+                .with_threads(n_threads),
+        )?;
+        let oneshot = bnt_cont.fit_quantized_with_pool(
+            &qds,
+            &mappers,
+            &split.y_reg_train,
+            FitOptions::new(),
+            pool_nt,
+        )?;
+
+        let train_1t_ms = time_median_ms(warmups, repeats, || {
+            let first = b1_first.fit_quantized_with_pool(
+                &qds,
+                &mappers,
+                &split.y_reg_train,
+                FitOptions::new(),
+                pool_1t,
+            )?;
+            let m = b1_cont.fit_continue_with_options(
+                &first,
+                &qds,
+                &mappers,
+                &split.y_reg_train,
+                r2,
+                FitOptions::new(),
+            )?;
+            black_box(m.num_trees());
+            Ok(())
+        })?;
+        let mut fitted_cont: Option<GbdtModel> = None;
+        let train_nt_ms = time_median_ms(warmups, repeats, || {
+            let first = bnt_first.fit_quantized_with_pool(
+                &qds,
+                &mappers,
+                &split.y_reg_train,
+                FitOptions::new(),
+                pool_nt,
+            )?;
+            let m = bnt_cont.fit_continue_with_options(
+                &first,
+                &qds,
+                &mappers,
+                &split.y_reg_train,
+                r2,
+                FitOptions::new(),
+            )?;
+            black_box(m.num_trees());
+            fitted_cont = Some(m);
+            Ok(())
+        })?;
+        let cont_model = fitted_cont.ok_or_else(|| ArborError::InvalidData {
+            context: "bench_rivals::fit_continue",
+            reason: "missing continued model".to_string(),
+        })?;
+        let exact_oneshot = cont_model.ensemble() == oneshot.ensemble();
+
+        let mut raw_buf = vec![0.0_f64; split.n_test];
+        let pred_1t_ms = time_median_ms(warmups, repeats, || {
+            cont_model
+                .ensemble()
+                .predict_row_major_f32_into(rm_te, true, &mut raw_buf, pool_1t)?;
+            black_box(&raw_buf);
+            Ok(())
+        })?;
+        let pred_nt_ms = time_median_ms(warmups, repeats, || {
+            cont_model
+                .ensemble()
+                .predict_row_major_f32_into(rm_te, true, &mut raw_buf, pool_nt)?;
+            black_box(&raw_buf);
+            Ok(())
+        })?;
+        let (metric_name, higher_is_better, metric_value) =
+            eval_gbdt_metric(task, &raw_buf, split, pool_1t)?;
+        arborsum_metrics.insert(task.to_string(), metric_value);
+        entries.push(RivalsGbdtEntry {
+            task: task.to_string(),
+            engine: "arborsum".to_string(),
+            metric_name: metric_name.to_string(),
+            higher_is_better,
+            metric_value,
+            rel_diff_vs_arborsum_pct: 0.0,
+            train_1t_ms,
+            train_nt_ms,
+            predict_1t_ms: pred_1t_ms,
+            predict_nt_ms: pred_nt_ms,
+            note: format!("fit_continue ({r1}+{r2} rounds, 0-ULP==oneshot:{exact_oneshot})"),
+        });
+
+        for item in rival.training.iter().filter(|r| r.task == task) {
+            let rival_raw = read_f64_bin(&item.raw_pred_path, split.n_test)?;
             let (m_name, hib, m_val) = eval_gbdt_metric(task, &rival_raw, split, pool_1t)?;
             let base_val = arborsum_metrics.get(task).copied().unwrap_or(m_val);
             entries.push(RivalsGbdtEntry {
@@ -2271,10 +2499,42 @@ fn evaluate_shap_suite(
         ),
     });
 
-    // --- Multi-output Oblivious VectorLeaf (K = 4, depth = max_depth) TreeSHAP ---
+    // --- Multi-output Oblivious VectorLeaf (K = 4, depth = max_depth) TreeSHAP,
+    //     Pairwise Interactions, and Interventional TreeSHAP ---
+    let ob_entries = evaluate_oblivious_shap_cases(
+        x_train, y_mc_train, n_train, eval_block, n_eval, bg_block, n_bg, n_cols, n_trees,
+        max_depth, seed, warmups, repeats, pool_1t, pool_nt, rival,
+    )?;
+    entries.extend(ob_entries);
+
+    Ok(entries)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_oblivious_shap_cases(
+    x_train: &[f32],
+    y_mc_train: &[f32],
+    n_train: usize,
+    eval_block: RowBlockView<'_>,
+    n_eval: usize,
+    bg_block: RowBlockView<'_>,
+    n_bg: usize,
+    n_cols: usize,
+    n_trees: u32,
+    max_depth: u32,
+    seed: u64,
+    warmups: usize,
+    repeats: usize,
+    pool_1t: &ThreadPool,
+    pool_nt: &ThreadPool,
+    rival: &DriverShapResp,
+) -> arborsum::Result<Vec<RivalsShapEntry>> {
+    let stride = n_cols + 1;
+    let mut entries = Vec::with_capacity(4);
+
     // Native ObliviousTree carries exact ObliviousLeafStat (zero cover calibration needed).
-    // Verify Linear == PathDependent and multi-output Efficiency; compare timing vs CatBoost
-    // native multi-output ShapValues (1T & NT) and upstream `shap` (1T) when available.
+    // Verify Linear == PathDependent, multi-output Efficiency, pairwise Interactions axioms,
+    // and Interventional background-mean + Efficiency; compare timing vs CatBoost / shap.
     let rm_tr = RowMajorView::try_new(x_train, n_train, n_cols)?;
     let ob_mc_model = GbdtBooster::new(
         BoostingConfig::multiclass(4)
@@ -2387,7 +2647,419 @@ fn evaluate_shap_suite(
         });
     }
 
+    // --- Multi-output Oblivious VectorLeaf (K = 4) Pairwise Interactions (zero-alloc workspace) ---
+    {
+        let ob_inter_len = ShapInteractionLayout {
+            n_rows: n_eval,
+            n_features: n_cols,
+            num_outputs: 4,
+        }
+        .checked_buffer_len()?;
+        let mut ob_inter_1t = vec![0.0_f64; ob_inter_len];
+        let mut ob_inter_nt = vec![0.0_f64; ob_inter_len];
+        let mut ob_ws_1t = ob_lin_exp.allocate_interaction_workspace(1)?;
+        let mut ob_ws_nt = ob_lin_exp.allocate_interaction_workspace(pool_nt.num_threads())?;
+        let ob_inter_1t_ms = time_median_ms(warmups, repeats, || {
+            ob_lin_exp.explain_interactions_block_seq_with_workspace_into(
+                eval_block,
+                &mut ob_inter_1t,
+                &mut ob_ws_1t,
+            )?;
+            black_box(&ob_inter_1t);
+            Ok(())
+        })?;
+        let ob_inter_nt_ms = time_median_ms(warmups, repeats, || {
+            ob_lin_exp.explain_interactions_block_with_workspace_into(
+                eval_block,
+                &mut ob_inter_nt,
+                &mut ob_ws_nt,
+                pool_nt,
+            )?;
+            black_box(&ob_inter_nt);
+            Ok(())
+        })?;
+        let ob_inter_1t_nt = max_abs_diff_f64(&ob_inter_1t, &ob_inter_nt);
+        let inter_stride = n_cols * n_cols + 1;
+        let mut ob_inter_sym_err = 0.0_f64;
+        let mut ob_inter_row_err = 0.0_f64;
+        let mut ob_inter_eff_err = 0.0_f64;
+        for r in 0..n_eval {
+            for k in 0..4 {
+                let mat = &ob_inter_nt[(r * 4 + k) * inter_stride..(r * 4 + k + 1) * inter_stride];
+                let main_row = &ob_lin_1t_buf[(r * 4 + k) * stride..(r * 4 + k + 1) * stride];
+                let grand_sum: f64 = mat.iter().sum();
+                ob_inter_eff_err = ob_inter_eff_err.max((grand_sum - ob_raw_eval[r * 4 + k]).abs());
+                for i in 0..n_cols {
+                    let mut row_s = 0.0_f64;
+                    for j in 0..n_cols {
+                        row_s += mat[i * n_cols + j];
+                        if j > i {
+                            ob_inter_sym_err = ob_inter_sym_err
+                                .max((mat[i * n_cols + j] - mat[j * n_cols + i]).abs());
+                        }
+                    }
+                    ob_inter_row_err = ob_inter_row_err.max((row_s - main_row[i]).abs());
+                }
+            }
+        }
+        let ob_inter_err = ob_inter_1t_nt
+            .max(ob_inter_sym_err)
+            .max(ob_inter_row_err)
+            .max(ob_inter_eff_err);
+        let (rival_engine, rival_1t, rival_nt) = if let Some(t1) = rival.cb_mc_inter_1t_ms {
+            (
+                "catboost-shap-interactions".to_string(),
+                t1,
+                rival.cb_mc_inter_nt_ms,
+            )
+        } else if let Some(t1) = rival.cb_reg_inter_1t_ms {
+            (
+                "catboost-reg-shap-interactions".to_string(),
+                t1,
+                rival.cb_reg_inter_nt_ms,
+            )
+        } else {
+            (
+                "arborsum-axiom-oracle".to_string(),
+                ob_inter_1t_ms,
+                Some(ob_inter_nt_ms),
+            )
+        };
+        entries.push(RivalsShapEntry {
+            model_source: "arborsum-oblivious-vl-mc4".to_string(),
+            mode: "interactions".to_string(),
+            rival_engine,
+            max_abs_diff: ob_inter_err,
+            tolerance: RIVALS_SHAP_F64_TOL,
+            parity_pass: ob_inter_err <= RIVALS_SHAP_F64_TOL,
+            arborsum_1t_ms: ob_inter_1t_ms,
+            arborsum_nt_ms: ob_inter_nt_ms,
+            arborsum_cover_calib_1t_ms: None,
+            arborsum_cover_calib_nt_ms: None,
+            arborsum_total_1t_ms: None,
+            arborsum_total_nt_ms: None,
+            rival_1t_ms: rival_1t,
+            rival_nt_ms: rival_nt,
+            note: format!(
+                "K=4 d={max_depth} T={n_trees}; zero-alloc ws, sym={ob_inter_sym_err:.2e}, row_sum={ob_inter_row_err:.2e}, eff={ob_inter_eff_err:.2e}"
+            ),
+        });
+    }
+
+    // --- Multi-output Oblivious VectorLeaf (K = 4) Interventional TreeSHAP ---
+    {
+        let ob_int_exp =
+            InterventionalTreeShapExplainer::new(ob_ens, bg_block, ParallelismConfig::default())?;
+        let mut ob_int_1t = vec![0.0_f64; ob_buf_len];
+        let mut ob_int_nt = vec![0.0_f64; ob_buf_len];
+        let mut ob_iws_1t = ob_int_exp.allocate_workspace(1)?;
+        let mut ob_iws_nt = ob_int_exp.allocate_workspace(pool_nt.num_threads())?;
+        let ob_int_1t_ms = time_median_ms(warmups, repeats, || {
+            ob_int_exp.explain_block_with_workspace_into(
+                eval_block,
+                &mut ob_int_1t,
+                &mut ob_iws_1t,
+                pool_1t,
+            )?;
+            black_box(&ob_int_1t);
+            Ok(())
+        })?;
+        let ob_int_nt_ms = time_median_ms(warmups, repeats, || {
+            ob_int_exp.explain_block_with_workspace_into(
+                eval_block,
+                &mut ob_int_nt,
+                &mut ob_iws_nt,
+                pool_nt,
+            )?;
+            black_box(&ob_int_nt);
+            Ok(())
+        })?;
+        let ob_int_1t_nt = max_abs_diff_f64(&ob_int_1t, &ob_int_nt);
+        let mut bg_raw = vec![0.0_f64; n_bg * 4];
+        ob_ens.predict_block_into(bg_block, true, &mut bg_raw, pool_1t)?;
+        let mut bg_mean = [0.0_f64; 4];
+        for r in 0..n_bg {
+            for k in 0..4 {
+                bg_mean[k] += bg_raw[r * 4 + k];
+            }
+        }
+        for m in &mut bg_mean {
+            *m /= n_bg as f64;
+        }
+        let mut ob_int_eff_err = 0.0_f64;
+        let mut ob_int_bias_err = 0.0_f64;
+        for r in 0..n_eval {
+            for k in 0..4 {
+                let base = (r * 4 + k) * stride;
+                let s: f64 = ob_int_nt[base..base + stride].iter().sum();
+                ob_int_eff_err = ob_int_eff_err.max((s - ob_raw_eval[r * 4 + k]).abs());
+                ob_int_bias_err =
+                    ob_int_bias_err.max((ob_int_nt[base + n_cols] - bg_mean[k]).abs());
+            }
+        }
+        let ob_int_err = ob_int_1t_nt.max(ob_int_eff_err).max(ob_int_bias_err);
+        entries.push(RivalsShapEntry {
+            model_source: "arborsum-oblivious-vl-mc4".to_string(),
+            mode: "interventional".to_string(),
+            rival_engine: if rival.shap_cb_reg_int_1t_ms.is_some() {
+                "shap-cpp-catboost".to_string()
+            } else {
+                "arborsum-bg-efficiency-oracle".to_string()
+            },
+            max_abs_diff: ob_int_err,
+            tolerance: RIVALS_SHAP_F64_TOL,
+            parity_pass: ob_int_err <= RIVALS_SHAP_F64_TOL,
+            arborsum_1t_ms: ob_int_1t_ms,
+            arborsum_nt_ms: ob_int_nt_ms,
+            arborsum_cover_calib_1t_ms: None,
+            arborsum_cover_calib_nt_ms: None,
+            arborsum_total_1t_ms: None,
+            arborsum_total_nt_ms: None,
+            rival_1t_ms: rival.shap_cb_reg_int_1t_ms.unwrap_or(ob_int_1t_ms),
+            rival_nt_ms: None,
+            note: format!(
+                "K=4 d={max_depth} T={n_trees} bg={n_bg}; eff={ob_int_eff_err:.2e}, bias_err={ob_int_bias_err:.2e}"
+            ),
+        });
+    }
+
     Ok(entries)
+}
+
+struct MathInputs {
+    n_elems: usize,
+    x_exp: Vec<f64>,
+    x_ln: Vec<f64>,
+    x_ln1p: Vec<f64>,
+    x_sig: Vec<f64>,
+}
+
+fn generate_math_inputs(n_elems: usize, seed: u64) -> MathInputs {
+    let mut rng = Xoshiro256PlusPlus::from_seed(seed ^ 0x4D41_7468);
+    let mut x_exp = vec![0.0_f64; n_elems];
+    let mut x_ln = vec![0.0_f64; n_elems];
+    let mut x_ln1p = vec![0.0_f64; n_elems];
+    let mut x_sig = vec![0.0_f64; n_elems];
+    for i in 0..n_elems {
+        let u = rng.next_f64();
+        x_exp[i] = (u - 0.5) * 40.0;
+        x_ln[i] = (10.0_f64).powf((u - 0.5) * 20.0);
+        x_ln1p[i] = if i.is_multiple_of(4) {
+            (u - 0.5) * 1e-6
+        } else {
+            u * 100.0 - 0.99
+        };
+        x_sig[i] = (u - 0.5) * 80.0;
+    }
+    if n_elems >= 8 {
+        x_exp[0..6].copy_from_slice(&[-50.0, -1e-9, -0.0, 0.0, 1e-50, 50.0]);
+        x_ln[0..6].copy_from_slice(&[1e-50, 1e-9, 1.0, 1e8, 1e13, 5e-315]);
+        x_ln1p[0..6].copy_from_slice(&[-0.999_999, -1e-9, -0.0, 0.0, 1e-50, 1e13]);
+        x_sig[0..6].copy_from_slice(&[-500.0, -40.0, -0.0, 0.0, 40.0, 500.0]);
+    }
+    MathInputs {
+        n_elems,
+        x_exp,
+        x_ln,
+        x_ln1p,
+        x_sig,
+    }
+}
+
+fn ulp_distance_f64(a: f64, b: f64) -> u64 {
+    if a == b {
+        return 0;
+    }
+    if a.is_nan() && b.is_nan() {
+        return 0;
+    }
+    if !a.is_finite() || !b.is_finite() {
+        return u64::MAX;
+    }
+    let to_ordered = |v: f64| -> i64 {
+        let bits = v.to_bits() as i64;
+        if bits < 0 { i64::MIN - bits } else { bits }
+    };
+    to_ordered(a).abs_diff(to_ordered(b))
+}
+
+fn evaluate_math_suite(
+    inputs: &MathInputs,
+    warmups: usize,
+    repeats: usize,
+    pool_nt: &ThreadPool,
+    rival: &DriverMathResp,
+) -> arborsum::Result<Vec<RivalsMathEntry>> {
+    let n = inputs.n_elems;
+    let nt = pool_nt.num_threads();
+    let shard_len = n.div_ceil(nt);
+    let mut out_entries = Vec::with_capacity(rival.entries.len());
+
+    for item in &rival.entries {
+        let rival_vals = read_f64_bin(&item.out_path, n)?;
+        let mut arbor_1t = vec![0.0_f64; n];
+
+        let (arbor_1t_ms, arbor_nt_ms, zero_1nt) = match item.kernel.as_str() {
+            "exp_f64" | "ln_f64" | "ln_1p_f64" => {
+                type UnaryMathOp = fn(&[f64], &mut [f64], MathBackend) -> arborsum::Result<()>;
+                let (src, op): (&[f64], UnaryMathOp) = match item.kernel.as_str() {
+                    "exp_f64" => (&inputs.x_exp, exp_f64_into_with_backend),
+                    "ln_f64" => (&inputs.x_ln, ln_f64_into_with_backend),
+                    _ => (&inputs.x_ln1p, ln_1p_f64_into_with_backend),
+                };
+                let mut shards = PerThreadScratch::try_new_with(nt, |tid| {
+                    let start = (tid * shard_len).min(n);
+                    let end = (start + shard_len).min(n);
+                    vec![0.0_f64; end - start]
+                })?;
+                let t1 = time_median_ms(warmups, repeats, || {
+                    op(src, &mut arbor_1t, MathBackend::Auto)?;
+                    black_box(&arbor_1t);
+                    Ok(())
+                })?;
+                let tnt = time_median_ms(warmups, repeats, || {
+                    let err_flag = AtomicBool::new(false);
+                    shards.for_each_thread(pool_nt, |tid, dst| {
+                        let start = (tid * shard_len).min(n);
+                        let end = (start + shard_len).min(n);
+                        if start < end && op(&src[start..end], dst, MathBackend::Auto).is_err() {
+                            err_flag.store(true, Ordering::Relaxed);
+                        }
+                    })?;
+                    if err_flag.load(Ordering::Relaxed) {
+                        return Err(ArborError::InvalidData {
+                            context: "bench_rivals::math",
+                            reason: format!("parallel {} failed", item.kernel),
+                        });
+                    }
+                    black_box(shards.iter().next());
+                    Ok(())
+                })?;
+                let mut exact = true;
+                for (tid, shard) in shards.iter().enumerate() {
+                    let start = (tid * shard_len).min(n);
+                    let end = (start + shard_len).min(n);
+                    if assert_f64_slice_bit_exact(
+                        "bench_rivals::math_1nt",
+                        &arbor_1t[start..end],
+                        shard,
+                    )
+                    .is_err()
+                    {
+                        exact = false;
+                        break;
+                    }
+                }
+                (t1, tnt, exact)
+            }
+            "sigmoid_pair_f64" => {
+                let mut q_1t = vec![0.0_f64; n];
+                let mut pq_shards = PerThreadScratch::try_new_with(nt, |tid| {
+                    let start = (tid * shard_len).min(n);
+                    let end = (start + shard_len).min(n);
+                    (vec![0.0_f64; end - start], vec![0.0_f64; end - start])
+                })?;
+                let t1 = time_median_ms(warmups, repeats, || {
+                    sigmoid_pair_f64_into(
+                        &inputs.x_sig,
+                        &mut arbor_1t,
+                        &mut q_1t,
+                        MathBackend::Auto,
+                    )?;
+                    black_box((&arbor_1t, &q_1t));
+                    Ok(())
+                })?;
+                let tnt = time_median_ms(warmups, repeats, || {
+                    let err_flag = AtomicBool::new(false);
+                    pq_shards.for_each_thread(pool_nt, |tid, (p_sh, q_sh)| {
+                        let start = (tid * shard_len).min(n);
+                        let end = (start + shard_len).min(n);
+                        if start < end
+                            && sigmoid_pair_f64_into(
+                                &inputs.x_sig[start..end],
+                                p_sh,
+                                q_sh,
+                                MathBackend::Auto,
+                            )
+                            .is_err()
+                        {
+                            err_flag.store(true, Ordering::Relaxed);
+                        }
+                    })?;
+                    if err_flag.load(Ordering::Relaxed) {
+                        return Err(ArborError::InvalidData {
+                            context: "bench_rivals::math",
+                            reason: "parallel sigmoid_pair_f64 failed".to_string(),
+                        });
+                    }
+                    black_box(pq_shards.iter().next());
+                    Ok(())
+                })?;
+                let mut exact = true;
+                for (tid, (p_sh, q_sh)) in pq_shards.iter().enumerate() {
+                    let start = (tid * shard_len).min(n);
+                    let end = (start + shard_len).min(n);
+                    if assert_f64_slice_bit_exact(
+                        "bench_rivals::math_sig_p",
+                        &arbor_1t[start..end],
+                        p_sh,
+                    )
+                    .is_err()
+                        || assert_f64_slice_bit_exact(
+                            "bench_rivals::math_sig_q",
+                            &q_1t[start..end],
+                            q_sh,
+                        )
+                        .is_err()
+                    {
+                        exact = false;
+                        break;
+                    }
+                }
+                (t1, tnt, exact)
+            }
+            other => {
+                return Err(ArborError::InvalidData {
+                    context: "bench_rivals::math",
+                    reason: format!("unknown math kernel '{other}'"),
+                });
+            }
+        };
+
+        let mut max_ulp = 0u64;
+        let mut max_rel = 0.0_f64;
+        for (&a, &b) in arbor_1t.iter().zip(rival_vals.iter()) {
+            let ulp = ulp_distance_f64(a, b);
+            if ulp > max_ulp {
+                max_ulp = ulp;
+            }
+            let rel = if a == b {
+                0.0
+            } else {
+                (a - b).abs() / b.abs().max(1e-300)
+            };
+            if rel > max_rel {
+                max_rel = rel;
+            }
+        }
+        let parity_pass =
+            zero_1nt && (max_ulp <= RIVALS_MATH_MAX_ULP || max_rel <= RIVALS_MATH_REL_TOL);
+
+        out_entries.push(RivalsMathEntry {
+            kernel: item.kernel.clone(),
+            rival_engine: item.rival_engine.clone(),
+            n_elems: n,
+            max_ulp_diff: max_ulp,
+            max_rel_diff: max_rel,
+            parity_pass,
+            zero_ulp_1t_vs_nt: zero_1nt,
+            arborsum_1t_ms: arbor_1t_ms,
+            arborsum_nt_ms: arbor_nt_ms,
+            rival_1t_ms: item.rival_1t_ms,
+        });
+    }
+
+    Ok(out_entries)
 }
 
 // ============================================================================
@@ -2452,6 +3124,11 @@ pub fn run_rivals_bench_with_env(
         RivalsScale::Smoke => (400, 24, 24, 8, 10u32, 5u32),
         RivalsScale::Standard => (4_000, 256, 64, 16, 50u32, 6u32),
         RivalsScale::Full => (8_000, 512, 100, 20, 100u32, 6u32),
+    };
+    let math_n = match effective_scale {
+        RivalsScale::Smoke => 4_096usize,
+        RivalsScale::Standard => 262_144usize,
+        RivalsScale::Full => 1_048_576usize,
     };
 
     // Materialize exact binary inputs for requested suites.
@@ -2566,6 +3243,23 @@ pub fn run_rivals_bench_with_env(
         None
     };
 
+    let math_data = if cfg.suite.includes_math() {
+        Some(generate_math_inputs(math_n, cfg.seed))
+    } else {
+        None
+    };
+    let math_req = if let Some(m) = &math_data {
+        Some(DriverMathReq {
+            n_elems: m.n_elems,
+            x_exp_f64: write_f64_bin(&work_dir.path.join("math_x_exp.bin"), &m.x_exp)?,
+            x_ln_f64: write_f64_bin(&work_dir.path.join("math_x_ln.bin"), &m.x_ln)?,
+            x_ln1p_f64: write_f64_bin(&work_dir.path.join("math_x_ln1p.bin"), &m.x_ln1p)?,
+            x_sigmoid_f64: write_f64_bin(&work_dir.path.join("math_x_sig.bin"), &m.x_sig)?,
+        })
+    } else {
+        None
+    };
+
     // Invoke Python rival driver once across all requested suites.
     let req_path = work_dir.path.join("request.json");
     let resp_path = work_dir.path.join("response.json");
@@ -2578,6 +3272,7 @@ pub fn run_rivals_bench_with_env(
         gbdt: gbdt_req,
         forest: forest_req,
         shap: shap_req,
+        math: math_req,
     };
     let req_json = serde_json::to_string_pretty(&req_payload).map_err(|err| ArborError::Io {
         context: "bench_rivals::serialize_request",
@@ -2685,6 +3380,11 @@ pub fn run_rivals_bench_with_env(
         _ => Vec::new(),
     };
 
+    let math_kernels = match (&math_data, &resp.math) {
+        (Some(inputs), Some(r)) => evaluate_math_suite(inputs, warmups, repeats, &pool_nt, r)?,
+        _ => Vec::new(),
+    };
+
     Ok(RivalsBenchReport {
         arborsum_version: arborsum::VERSION.to_string(),
         suite: cfg.suite.slug().to_string(),
@@ -2703,6 +3403,7 @@ pub fn run_rivals_bench_with_env(
         forest_cart_parity,
         forest_ensembles,
         shap,
+        math_kernels,
     })
 }
 
@@ -2910,6 +3611,39 @@ pub fn render_rivals_bench_markdown(report: &RivalsBenchReport) -> String {
         out.push('\n');
     }
 
+    if !report.math_kernels.is_empty() {
+        let _ = writeln!(
+            out,
+            "## Suite 4: Elementary Math Kernels (`kernels::math`) vs NumPy / SciPy (`1T` & `{}T`)\n",
+            report.effective_threads
+        );
+        let _ = writeln!(
+            out,
+            "| Kernel | Rival | N | Max ULP | Max Rel Diff | 1T==NT | Parity | Arbor 1T (ms) | Arbor NT (ms) | Rival 1T (ms) |"
+        );
+        let _ = writeln!(
+            out,
+            "| :--- | :--- | ---: | ---: | ---: | :---: | :---: | ---: | ---: | ---: |"
+        );
+        for e in &report.math_kernels {
+            let _ = writeln!(
+                out,
+                "| `{}` | `{}` | {} | {} | {:.2e} | {} | {} | {:.3} | {:.3} | {:.3} |",
+                e.kernel,
+                e.rival_engine,
+                e.n_elems,
+                e.max_ulp_diff,
+                e.max_rel_diff,
+                if e.zero_ulp_1t_vs_nt { "PASS" } else { "FAIL" },
+                if e.parity_pass { "PASS" } else { "FAIL" },
+                e.arborsum_1t_ms,
+                e.arborsum_nt_ms,
+                e.rival_1t_ms,
+            );
+        }
+        out.push('\n');
+    }
+
     out
 }
 
@@ -2958,5 +3692,134 @@ mod tests {
         let encoded = serde_json::to_string(&split_entry).unwrap();
         let decoded: RivalsShapEntry = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, split_entry);
+    }
+
+    #[test]
+    fn p2_gap11_math_suite_and_oblivious_shap_interactions_interventional_unit_parity() {
+        let pool_1t = ThreadPool::new(1).unwrap();
+        let pool_2t = ThreadPool::new(2).unwrap();
+
+        // 1. Direct verification of `evaluate_math_suite` against pure std f64 libm references.
+        let tmp = TempWorkDir::acquire(None).unwrap();
+        let inputs = generate_math_inputs(512, 42);
+        let ref_exp: Vec<f64> = inputs.x_exp.iter().map(|&x| x.exp()).collect();
+        let ref_ln: Vec<f64> = inputs.x_ln.iter().map(|&x| x.ln()).collect();
+        let ref_ln1p: Vec<f64> = inputs.x_ln1p.iter().map(|&x| x.ln_1p()).collect();
+        let ref_sig: Vec<f64> = inputs
+            .x_sig
+            .iter()
+            .map(|&x| {
+                if x >= 0.0 {
+                    1.0 / (1.0 + (-x).exp())
+                } else {
+                    let e = x.exp();
+                    e / (1.0 + e)
+                }
+            })
+            .collect();
+        let resp = DriverMathResp {
+            entries: vec![
+                DriverMathItem {
+                    kernel: "exp_f64".to_string(),
+                    rival_engine: "std::f64::exp".to_string(),
+                    rival_1t_ms: 0.1,
+                    out_path: write_f64_bin(&tmp.path.join("exp.f64"), &ref_exp).unwrap(),
+                },
+                DriverMathItem {
+                    kernel: "ln_f64".to_string(),
+                    rival_engine: "std::f64::ln".to_string(),
+                    rival_1t_ms: 0.1,
+                    out_path: write_f64_bin(&tmp.path.join("ln.f64"), &ref_ln).unwrap(),
+                },
+                DriverMathItem {
+                    kernel: "ln_1p_f64".to_string(),
+                    rival_engine: "std::f64::ln_1p".to_string(),
+                    rival_1t_ms: 0.1,
+                    out_path: write_f64_bin(&tmp.path.join("ln1p.f64"), &ref_ln1p).unwrap(),
+                },
+                DriverMathItem {
+                    kernel: "sigmoid_pair_f64".to_string(),
+                    rival_engine: "std::f64::sigmoid".to_string(),
+                    rival_1t_ms: 0.1,
+                    out_path: write_f64_bin(&tmp.path.join("sig.f64"), &ref_sig).unwrap(),
+                },
+            ],
+        };
+        let math_entries = evaluate_math_suite(&inputs, 0, 1, &pool_2t, &resp).unwrap();
+        assert_eq!(math_entries.len(), 4);
+        for e in &math_entries {
+            assert!(
+                e.parity_pass && e.zero_ulp_1t_vs_nt,
+                "math suite failed for {}: ulp={}, rel={:e}",
+                e.kernel,
+                e.max_ulp_diff,
+                e.max_rel_diff
+            );
+        }
+
+        // 2. Direct verification of Oblivious VectorLeaf SHAP Linear, Interactions, & Interventional.
+        let split = generate_gbdt_split(200, 32, 6, 77);
+        let eval_view = RowMajorView::try_new(&split.x_test[..16 * 6], 16, 6).unwrap();
+        let bg_view = RowMajorView::try_new(&split.x_test[16 * 6..32 * 6], 16, 6).unwrap();
+        let dummy_shap_resp = DriverShapResp {
+            lgb_model_path: String::new(),
+            xgb_model_path: String::new(),
+            lgb_pred_contrib_path: String::new(),
+            lgb_pred_contrib_1t_ms: 0.0,
+            lgb_pred_contrib_nt_ms: 0.0,
+            shap_lgb_pd_path: String::new(),
+            shap_lgb_pd_1t_ms: 0.0,
+            shap_lgb_int_path: String::new(),
+            shap_lgb_int_1t_ms: 0.0,
+            shap_lgb_inter_path: String::new(),
+            shap_lgb_inter_1t_ms: 0.0,
+            xgb_pred_contribs_path: String::new(),
+            xgb_pred_contribs_1t_ms: 0.0,
+            xgb_pred_contribs_nt_ms: 0.0,
+            xgb_pred_interactions_path: String::new(),
+            xgb_pred_interactions_1t_ms: 0.0,
+            xgb_pred_interactions_nt_ms: 0.0,
+            shap_xgb_pd_path: String::new(),
+            shap_xgb_pd_1t_ms: 0.0,
+            shap_xgb_inter_path: String::new(),
+            shap_xgb_inter_1t_ms: 0.0,
+            cb_mc_shap_1t_ms: Some(1.0),
+            cb_mc_shap_nt_ms: Some(0.5),
+            shap_cb_mc_1t_ms: Some(2.0),
+            cb_mc_inter_1t_ms: Some(3.0),
+            cb_mc_inter_nt_ms: Some(1.5),
+            cb_reg_inter_1t_ms: None,
+            cb_reg_inter_nt_ms: None,
+            shap_cb_reg_int_1t_ms: Some(1.2),
+        };
+        let ob_entries = evaluate_oblivious_shap_cases(
+            &split.x_train,
+            &split.y_mc_train,
+            split.n_train,
+            RowBlockView::from(eval_view),
+            16,
+            RowBlockView::from(bg_view),
+            16,
+            6,
+            6,
+            4,
+            77,
+            0,
+            1,
+            &pool_1t,
+            &pool_2t,
+            &dummy_shap_resp,
+        )
+        .unwrap();
+        assert_eq!(ob_entries.len(), 4);
+        assert!(ob_entries.iter().any(|e| e.mode == "interactions"));
+        assert!(ob_entries.iter().any(|e| e.mode == "interventional"));
+        for e in &ob_entries {
+            assert!(
+                e.parity_pass,
+                "oblivious shap {} ({}) failed: diff={:e}",
+                e.mode, e.rival_engine, e.max_abs_diff
+            );
+        }
     }
 }

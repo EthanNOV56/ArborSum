@@ -2931,29 +2931,44 @@ fn run_s4_forest_complex(
         });
     }
 
-    // 5. SparseKernelWeights extraction + `weighted_quantiles_into` (1T seq vs NT pool).
+    // 5. SparseKernelWeights extraction (zero-alloc KernelWeightsWorkspace steady-state path) +
+    //    `weighted_quantiles_into` (1T seq vs NT pool).
     {
-        let mut kw_seq_opt = None;
+        let mut kw_ws_1t = hmnt.allocate_kernel_weights_workspace(n_queries, 1)?;
+        let mut kw_ws_nt = hmnt.allocate_kernel_weights_workspace(n_queries, nt)?;
+        let mut kw_seq = SparseKernelWeights::with_capacity(n_queries, 0, n_rows);
+        let mut kw_par = SparseKernelWeights::with_capacity(n_queries, 0, n_rows);
+        // Prime steady-state CSR capacity once before timed loop so zero-alloc Roofline is measured.
+        hmnt.kernel_weights_block_seq_with_workspace_into(
+            RowBlockView::from(rm_eval),
+            &mut kw_ws_1t,
+            &mut kw_seq,
+        )?;
+        hmnt.kernel_weights_block_with_workspace_into(
+            RowBlockView::from(rm_eval),
+            &mut kw_ws_nt,
+            &mut kw_par,
+            pool_nt,
+        )?;
+
         let kw_1t_ms = time_median_ms(warmups, repeats, || {
-            let kw = hmnt.kernel_weights_block_seq(RowBlockView::from(rm_eval))?;
-            black_box(kw.nnz());
-            kw_seq_opt = Some(kw);
+            hmnt.kernel_weights_block_seq_with_workspace_into(
+                RowBlockView::from(rm_eval),
+                &mut kw_ws_1t,
+                &mut kw_seq,
+            )?;
+            black_box(kw_seq.nnz());
             Ok(())
         })?;
-        let mut kw_par_opt = None;
         let kw_nt_ms = time_median_ms(warmups, repeats, || {
-            let kw = hmnt.kernel_weights_block_with_pool(RowBlockView::from(rm_eval), pool_nt)?;
-            black_box(kw.nnz());
-            kw_par_opt = Some(kw);
+            hmnt.kernel_weights_block_with_workspace_into(
+                RowBlockView::from(rm_eval),
+                &mut kw_ws_nt,
+                &mut kw_par,
+                pool_nt,
+            )?;
+            black_box(kw_par.nnz());
             Ok(())
-        })?;
-        let kw_seq = kw_seq_opt.ok_or_else(|| ArborError::InvalidData {
-            context: "complex_bench::s4_kw",
-            reason: "missing seq SparseKernelWeights".to_string(),
-        })?;
-        let kw_par = kw_par_opt.ok_or_else(|| ArborError::InvalidData {
-            context: "complex_bench::s4_kw",
-            reason: "missing par SparseKernelWeights".to_string(),
         })?;
         let kw_exact = kw_seq.indptr() == kw_par.indptr()
             && kw_seq.indices() == kw_par.indices()
@@ -3533,7 +3548,7 @@ fn run_s6_shap_complex(
         });
     }
 
-    // 4. Pairwise Interactions (`P = 32`).
+    // 4. Pairwise Interactions (`P = 32`, zero-alloc interaction workspace steady-state path).
     {
         let inter_view = RowMajorView::try_new(&x_ev[..n_inter_eval * p_dim], n_inter_eval, p_dim)?;
         let inter_block = RowBlockView::from(inter_view);
@@ -3545,13 +3560,24 @@ fn run_s6_shap_complex(
         .checked_buffer_len()?;
         let mut out_1t = vec![0.0_f64; buf_len];
         let mut out_nt = vec![0.0_f64; buf_len];
+        let mut ws_inter_1t = exp_lin.allocate_interaction_workspace(1)?;
+        let mut ws_inter_nt = exp_lin.allocate_interaction_workspace(nt)?;
         let t1 = time_median_ms(warmups, repeats, || {
-            exp_lin.explain_interactions_block_into(inter_block, &mut out_1t, pool_1t)?;
+            exp_lin.explain_interactions_block_seq_with_workspace_into(
+                inter_block,
+                &mut out_1t,
+                &mut ws_inter_1t,
+            )?;
             black_box(&out_1t);
             Ok(())
         })?;
         let tnt = time_median_ms(warmups, repeats, || {
-            exp_lin.explain_interactions_block_into(inter_block, &mut out_nt, pool_nt)?;
+            exp_lin.explain_interactions_block_with_workspace_into(
+                inter_block,
+                &mut out_nt,
+                &mut ws_inter_nt,
+                pool_nt,
+            )?;
             black_box(&out_nt);
             Ok(())
         })?;

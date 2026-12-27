@@ -572,6 +572,87 @@ def _run_gbdt_suite(req: dict[str, Any], work_dir: Path) -> dict[str, Any]:
         note="RMSEWithUncertainty -> (mu, 0.5*ln(var))",
     )
 
+    # 18. L2 Continuation (`fit_continue` vs LightGBM `init_model` & XGBoost `xgb_model`)
+    r1 = max(1, n_est // 2)
+    r2 = max(1, n_est - r1)
+    lgb_base_params = {
+        "objective": "regression",
+        "learning_rate": lr,
+        "num_leaves": num_leaves,
+        "max_depth": max_depth,
+        "max_bin": max_bin,
+        "lambda_l2": reg_lambda,
+        "min_data_in_leaf": 20,
+        "min_sum_hessian_in_leaf": 1.0,
+        "deterministic": True,
+        "seed": seed,
+        "verbose": -1,
+    }
+
+    def lgb_continue_once(n_threads: int) -> lgb.Booster:
+        p = dict(lgb_base_params, num_threads=n_threads)
+        ds = lgb.Dataset(x_train, label=y_reg_tr, free_raw_data=False)
+        first = lgb.train(p, ds, num_boost_round=r1)
+        return lgb.train(p, ds, num_boost_round=r2, init_model=first)
+
+    lgb_c_t1, _ = _time_median_ms(warmups, repeats, lambda: lgb_continue_once(1))
+    lgb_c_tnt, lgb_c_m = _time_median_ms(warmups, repeats, lambda: lgb_continue_once(threads_nt))
+    lgb_c_p1, _ = _time_median_ms(
+        warmups, repeats, lambda: lgb_c_m.predict(x_test, raw_score=True, num_threads=1)
+    )
+    lgb_c_pnt, lgb_c_raw = _time_median_ms(
+        warmups, repeats, lambda: lgb_c_m.predict(x_test, raw_score=True, num_threads=threads_nt)
+    )
+    record(
+        "l2-fit-continue",
+        "lightgbm",
+        lgb_c_t1,
+        lgb_c_tnt,
+        lgb_c_p1,
+        lgb_c_pnt,
+        np.asarray(lgb_c_raw, dtype=np.float64),
+        note=f"init_model ({r1}+{r2} rounds)",
+    )
+
+    xgb_base_params = {
+        "objective": "reg:squarederror",
+        "tree_method": "hist",
+        "grow_policy": "lossguide",
+        "max_leaves": num_leaves,
+        "max_depth": max_depth,
+        "max_bin": max_bin,
+        "eta": lr,
+        "reg_lambda": reg_lambda,
+        "min_child_weight": 1.0,
+        "seed": seed,
+        "verbosity": 0,
+    }
+
+    def xgb_continue_once(n_threads: int) -> xgb.Booster:
+        p = dict(xgb_base_params, nthread=n_threads)
+        dm = xgb.DMatrix(x_train, label=y_reg_tr, nthread=n_threads)
+        first = xgb.train(p, dm, num_boost_round=r1)
+        return xgb.train(p, dm, num_boost_round=r2, xgb_model=first)
+
+    xgb_c_t1, xgb_c_1t = _time_median_ms(warmups, repeats, lambda: xgb_continue_once(1))
+    xgb_c_tnt, xgb_c_nt = _time_median_ms(warmups, repeats, lambda: xgb_continue_once(threads_nt))
+    xgb_c_p1, _ = _time_median_ms(
+        warmups, repeats, lambda: xgb_c_1t.inplace_predict(x_test, predict_type="margin")
+    )
+    xgb_c_pnt, xgb_c_raw = _time_median_ms(
+        warmups, repeats, lambda: xgb_c_nt.inplace_predict(x_test, predict_type="margin")
+    )
+    record(
+        "l2-fit-continue",
+        "xgboost",
+        xgb_c_t1,
+        xgb_c_tnt,
+        xgb_c_p1,
+        xgb_c_pnt,
+        np.asarray(xgb_c_raw, dtype=np.float64),
+        note=f"xgb_model ({r1}+{r2} rounds)",
+    )
+
     return {"training": results, "exported_models": exported_models}
 
 
@@ -961,10 +1042,15 @@ def _run_shap_suite(req: dict[str, Any], work_dir: Path) -> dict[str, Any]:
     )
     shap_xgb_inter_path = _save_f64(work_dir / "shap_xgb_interactions.f64", shap_xgb_inter_flat)
 
-    # 5. Multi-output oblivious TreeSHAP timing reference (CatBoost MultiClass K=4, depth=max_depth)
+    # 5. Multi-output & scalar oblivious TreeSHAP / Interactions / Interventional timing references
     cb_mc_shap_1t_ms: float | None = None
     cb_mc_shap_nt_ms: float | None = None
     shap_cb_mc_1t_ms: float | None = None
+    cb_mc_inter_1t_ms: float | None = None
+    cb_mc_inter_nt_ms: float | None = None
+    cb_reg_inter_1t_ms: float | None = None
+    cb_reg_inter_nt_ms: float | None = None
+    shap_cb_reg_int_1t_ms: float | None = None
     if cfg.get("y_mc_train_f32"):
         import catboost as cb
 
@@ -1008,6 +1094,71 @@ def _run_shap_suite(req: dict[str, Any], work_dir: Path) -> dict[str, Any]:
             )
         except Exception:
             shap_cb_mc_1t_ms = None
+        try:
+            cb_mc_inter_1t_ms, _ = _time_median_ms(
+                warmups,
+                repeats,
+                lambda: cb_mc_model.get_feature_importance(
+                    eval_pool, type="ShapInteractionValues", thread_count=1
+                ),
+            )
+            cb_mc_inter_nt_ms, _ = _time_median_ms(
+                warmups,
+                repeats,
+                lambda: cb_mc_model.get_feature_importance(
+                    eval_pool, type="ShapInteractionValues", thread_count=threads_nt
+                ),
+            )
+        except Exception:
+            cb_mc_inter_1t_ms = None
+            cb_mc_inter_nt_ms = None
+
+        # Matched CatBoost oblivious regression model for interactions & interventional reference.
+        try:
+            cb_reg_model = cb.CatBoost(
+                {
+                    "loss_function": "RMSE",
+                    "iterations": n_trees,
+                    "depth": max_depth,
+                    "learning_rate": 0.1,
+                    "l2_leaf_reg": 1.0,
+                    "border_count": 254,
+                    "random_seed": seed,
+                    "thread_count": threads_nt,
+                    "verbose": False,
+                    "allow_writing_files": False,
+                }
+            )
+            cb_reg_model.fit(x_train, y_train)
+            try:
+                cb_reg_inter_1t_ms, _ = _time_median_ms(
+                    warmups,
+                    repeats,
+                    lambda: cb_reg_model.get_feature_importance(
+                        eval_pool, type="ShapInteractionValues", thread_count=1
+                    ),
+                )
+                cb_reg_inter_nt_ms, _ = _time_median_ms(
+                    warmups,
+                    repeats,
+                    lambda: cb_reg_model.get_feature_importance(
+                        eval_pool, type="ShapInteractionValues", thread_count=threads_nt
+                    ),
+                )
+            except Exception:
+                cb_reg_inter_1t_ms = None
+                cb_reg_inter_nt_ms = None
+            try:
+                exp_cb_int = shap.TreeExplainer(
+                    cb_reg_model, data=x_bg, feature_perturbation="interventional"
+                )
+                shap_cb_reg_int_1t_ms, _ = _time_median_ms(
+                    warmups, repeats, lambda: exp_cb_int.shap_values(x_eval)
+                )
+            except Exception:
+                shap_cb_reg_int_1t_ms = None
+        except Exception:
+            pass
 
     return {
         "lgb_model_path": str(lgb_model_path),
@@ -1034,7 +1185,80 @@ def _run_shap_suite(req: dict[str, Any], work_dir: Path) -> dict[str, Any]:
         "cb_mc_shap_1t_ms": cb_mc_shap_1t_ms,
         "cb_mc_shap_nt_ms": cb_mc_shap_nt_ms,
         "shap_cb_mc_1t_ms": shap_cb_mc_1t_ms,
+        "cb_mc_inter_1t_ms": cb_mc_inter_1t_ms,
+        "cb_mc_inter_nt_ms": cb_mc_inter_nt_ms,
+        "cb_reg_inter_1t_ms": cb_reg_inter_1t_ms,
+        "cb_reg_inter_nt_ms": cb_reg_inter_nt_ms,
+        "shap_cb_reg_int_1t_ms": shap_cb_reg_int_1t_ms,
     }
+
+
+# ============================================================================
+# Suite 4: Elementary Math Kernels (`kernels::math`) vs NumPy / SciPy
+# ============================================================================
+
+
+def _run_math_suite(req: dict[str, Any], work_dir: Path) -> dict[str, Any]:
+    cfg = req["math"]
+    n_elems = int(cfg["n_elems"])
+    warmups = int(req["warmups"])
+    repeats = int(req["repeats"])
+
+    x_exp = _load_f64(cfg["x_exp_f64"], (n_elems,))
+    x_ln = _load_f64(cfg["x_ln_f64"], (n_elems,))
+    x_ln1p = _load_f64(cfg["x_ln1p_f64"], (n_elems,))
+    x_sig = _load_f64(cfg["x_sigmoid_f64"], (n_elems,))
+
+    entries: list[dict[str, Any]] = []
+
+    def run_op(
+        kernel: str,
+        rival: str,
+        fn: Callable[[], np.ndarray],
+        filename: str,
+    ) -> None:
+        t_ms, arr = _time_median_ms(warmups, repeats, fn)
+        out_path = _save_f64(work_dir / filename, np.asarray(arr, dtype=np.float64))
+        entries.append(
+            {
+                "kernel": kernel,
+                "rival_engine": rival,
+                "rival_1t_ms": t_ms,
+                "out_path": out_path,
+            }
+        )
+
+    run_op("exp_f64", "numpy.exp", lambda: np.exp(x_exp), "math_numpy_exp.f64")
+    run_op("ln_f64", "numpy.log", lambda: np.log(x_ln), "math_numpy_ln.f64")
+    run_op("ln_1p_f64", "numpy.log1p", lambda: np.log1p(x_ln1p), "math_numpy_ln1p.f64")
+
+    try:
+        from scipy.special import expit
+
+        run_op(
+            "sigmoid_pair_f64",
+            "scipy.special.expit",
+            lambda: expit(x_sig),
+            "math_scipy_expit.f64",
+        )
+    except Exception:
+        # Fallback pure-NumPy overflow-free sigmoid when SciPy is unavailable.
+        def _np_sigmoid() -> np.ndarray:
+            pos = x_sig >= 0.0
+            out = np.empty_like(x_sig)
+            out[pos] = 1.0 / (1.0 + np.exp(-x_sig[pos]))
+            ex = np.exp(x_sig[~pos])
+            out[~pos] = ex / (1.0 + ex)
+            return out
+
+        run_op(
+            "sigmoid_pair_f64",
+            "numpy.sigmoid",
+            _np_sigmoid,
+            "math_numpy_sigmoid.f64",
+        )
+
+    return {"entries": entries}
 
 
 def main() -> int:
@@ -1055,6 +1279,8 @@ def main() -> int:
         resp["forest"] = _run_forest_suite(req, work_dir)
     if "shap" in req and req["shap"] is not None:
         resp["shap"] = _run_shap_suite(req, work_dir)
+    if "math" in req and req["math"] is not None:
+        resp["math"] = _run_math_suite(req, work_dir)
 
     resp_path.write_text(json.dumps(resp, indent=2), encoding="utf-8")
     return 0

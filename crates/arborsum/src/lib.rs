@@ -27,17 +27,19 @@
 //!   [`RandomForestClassifier`]), ExtraTrees ([`ExtraTreesRegressor`], [`ExtraTreesClassifier`],
 //!   both `Histogram` and `Exact`), continuous [`IsolationForest`], honest subsampling & leaf
 //!   pruning ([`HonestConfig`]), clustered/stratified/paired half-sample sampling
-//!   ([`SamplingStrategy`], [`TreeGroupProvenance`]), leaf membership & sparse kernel weights /
-//!   weighted order-statistic quantiles ([`ForestLeafMembership`], [`SparseKernelWeights`],
-//!   [`WeightedQuantileWorkspace`]), exact numerical splitting ([`SplitStrategy::Exact`]), and
-//!   user-supplied custom exact & quantized histogram split rules ([`ExactSplitRule`],
-//!   [`ExactCustomForestBuilder`], [`HistogramSplitRule`], [`NodeRelabeler`],
-//!   [`HistogramCustomForestBuilder`]).
+//!   ([`SamplingStrategy`], [`TreeGroupProvenance`]), leaf membership & zero-allocation sparse
+//!   kernel weights / weighted order-statistic quantiles ([`ForestLeafMembership`],
+//!   [`KernelWeightsWorkspace`], [`SparseKernelWeights`], [`WeightedQuantileWorkspace`]), exact
+//!   numerical splitting ([`SplitStrategy::Exact`]), and user-supplied custom exact & quantized
+//!   histogram split rules ([`ExactSplitRule`], [`ExactCustomForestBuilder`],
+//!   [`HistogramSplitRule`], [`NodeRelabeler`], [`HistogramCustomForestBuilder`]).
 //! - [`shap`]: L1 universal TreeSHAP explainability operating on any [`TreeEnsemble`] (both
 //!   greedy [`FlatTree`] and symmetric [`ObliviousTree`], scalar and multi-output vector-leaf) —
 //!   exact $O(T L \lceil D/2 \rceil)$ Gauss-Legendre Linear TreeSHAP, $O(T L D^2)$ division-free
-//!   Path-Dependent TreeSHAP, symmetric pairwise SHAP interactions, exact Interventional TreeSHAP,
-//!   and empirical background-cover calibration.
+//!   Path-Dependent TreeSHAP, zero-allocation symmetric pairwise SHAP interactions
+//!   ([`TreeShapExplainer::allocate_interaction_workspace`],
+//!   [`TreeShapExplainer::explain_interactions_block_with_workspace_into`]), exact Interventional
+//!   TreeSHAP, and empirical background-cover calibration.
 //!
 //! # Examples
 //!
@@ -162,10 +164,10 @@ pub use arborsum_forest::{
     ForestLeafMembership, HistogramCustomFitError, HistogramCustomForestBuilder,
     HistogramCustomForestWorkspace, HistogramNodeContext, HistogramSplitChoice, HistogramSplitKind,
     HistogramSplitRule, HonestConfig, IdentityRelabeler, IsolationForest, IsolationForestConfig,
-    MaxFeatures, NodeRelabeler, NodeSplitContext, NumericalSplitChoice, RandomForestClassifier,
-    RandomForestConfig, RandomForestRegressor, RegressionCriterion, SamplingStrategy,
-    SortedNumericalFeature, SparseKernelWeights, SplitStrategy, SubsampleSpec, TreeGroupProvenance,
-    TreeSamplePlan, TreeSampleSplit, WeightedQuantileWorkspace,
+    KernelWeightsWorkspace, MaxFeatures, NodeRelabeler, NodeSplitContext, NumericalSplitChoice,
+    RandomForestClassifier, RandomForestConfig, RandomForestRegressor, RegressionCriterion,
+    SamplingStrategy, SortedNumericalFeature, SparseKernelWeights, SplitStrategy, SubsampleSpec,
+    TreeGroupProvenance, TreeSamplePlan, TreeSampleSplit, WeightedQuantileWorkspace,
 };
 pub use arborsum_gbdt::{
     BinaryAuc, BinaryLogLoss, BuiltinMetric, EarlyStopAction, EarlyStoppingTracker, EvalFeatures,
@@ -204,15 +206,15 @@ pub mod prelude {
         HistogramCustomForestBuilder, HistogramCustomForestWorkspace, HistogramNodeContext,
         HistogramSplitChoice, HistogramSplitKind, HistogramSplitRule, HonestConfig, HuberLoss,
         IdentityRelabeler, InterventionalTreeShapExplainer, IsolationForest, IsolationForestConfig,
-        LeafRenewalContext, MAX_OBLIVIOUS_DEPTH, Mae, Mape, MapeObjective, MaxFeatures, Metric,
-        MultiOutputStrategy, MultiPinball, MultiQuantileObjective, MultiRmse, MultiRmseObjective,
-        MulticlassError, MulticlassLogLoss, MulticlassOvaLogLoss, MulticlassOvaObjective, NdcgAtK,
-        NodeRelabeler, NodeSplitContext, NormalNll, NormalNllObjective, NumericalSplitChoice,
-        Objective, ObjectiveScratch, ObjectiveSpec, ObliviousLeafStat, ObliviousSplit,
-        ObliviousTree, ParallelMode, ParallelismConfig, PoissonDeviance, PostTransform,
-        QuantileLoss, RandomForestClassifier, RandomForestConfig, RandomForestRegressor,
-        RegressionCriterion, RegularizationConfig, Rmse, RowBlockView, RowMajorView,
-        SamplingStrategy, ShapInteractionLayout, ShapOutputLayout, ShapWorkspace,
+        KernelWeightsWorkspace, LeafRenewalContext, MAX_OBLIVIOUS_DEPTH, Mae, Mape, MapeObjective,
+        MaxFeatures, Metric, MultiOutputStrategy, MultiPinball, MultiQuantileObjective, MultiRmse,
+        MultiRmseObjective, MulticlassError, MulticlassLogLoss, MulticlassOvaLogLoss,
+        MulticlassOvaObjective, NdcgAtK, NodeRelabeler, NodeSplitContext, NormalNll,
+        NormalNllObjective, NumericalSplitChoice, Objective, ObjectiveScratch, ObjectiveSpec,
+        ObliviousLeafStat, ObliviousSplit, ObliviousTree, ParallelMode, ParallelismConfig,
+        PoissonDeviance, PostTransform, QuantileLoss, RandomForestClassifier, RandomForestConfig,
+        RandomForestRegressor, RegressionCriterion, RegularizationConfig, Rmse, RowBlockView,
+        RowMajorView, SamplingStrategy, ShapInteractionLayout, ShapOutputLayout, ShapWorkspace,
         SortedNumericalFeature, SparseKernelWeights, SplitStrategy, SubsampleSpec, TargetSlice,
         ThreadPool, TrainingMemoryEstimate, TreeEnsemble, TreeGroupProvenance, TreeGrowthConfig,
         TreeGrowthPolicy, TreeSamplePlan, TreeSampleSplit, TreeShapAlgorithm, TreeShapConfig,

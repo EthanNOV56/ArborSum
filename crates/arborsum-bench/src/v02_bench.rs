@@ -46,8 +46,8 @@ use arborsum::prelude::*;
 use arborsum_core::kernels::neumaier_sum;
 use arborsum_core::{
     AlignedVec, CpuTopology, DEFAULT_SPIN_ITERS, FeatureColumn, FeatureColumnMeta, HistBin,
-    KernelBackend, LEAF_NODE_INDEX, PerThreadScratch, PostTransform, StreamingRowBlockBuilder,
-    TreeNode, TreeNodeStat, WorkloadScale, Xoshiro256PlusPlus,
+    KernelBackend, LEAF_NODE_INDEX, MathBackend, PerThreadScratch, PostTransform,
+    StreamingRowBlockBuilder, TreeNode, TreeNodeStat, WorkloadScale, Xoshiro256PlusPlus,
     build_column_histogram_det_block_contiguous, build_column_histogram_det_block_contiguous_f64,
     build_column_histogram_det_multi_block_contiguous,
     build_column_histogram_det_multi_block_contiguous_f64,
@@ -56,8 +56,10 @@ use arborsum_core::{
     build_histogram_dense_u4_contiguous_f64, build_histogram_dense_u8_contiguous,
     build_histogram_dense_u8_contiguous_f64, build_histogram_dense_u8_indexed,
     build_histogram_dense_u8_indexed_f64, build_histogram_sparse_contiguous,
-    build_histogram_sparse_contiguous_f64, is_avx2_available, merge_histograms,
-    scan_unconstrained_numerical_split,
+    build_histogram_sparse_contiguous_f64, exp_f64_into_with_backend, is_avx2_available,
+    is_avx2_fma_available, is_avx512_available, ln_1p_f64_into_with_backend,
+    ln_f64_into_with_backend, merge_histograms, scan_unconstrained_numerical_split,
+    sigmoid_pair_f64_into,
 };
 use serde::{Deserialize, Serialize};
 
@@ -428,6 +430,35 @@ pub struct V02ColMajorPredictEntry {
     pub zero_ulp_exact: bool,
 }
 
+/// Suite 2f: Elementary transcendental math kernels (`kernels::math`) Scalar vs SIMD (`1T` & `NT`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct V02MathKernelEntry {
+    /// Kernel identifier (`"exp_f64"`, `"ln_f64"`, `"ln_1p_f64"`, `"sigmoid_pair_f64"`).
+    pub kernel: String,
+    /// Number of `f64` elements processed per timed call.
+    pub n_elems: usize,
+    /// Active fast backend resolved on this host (`"avx512"`, `"avx2-fma"`, or `"scalar"`).
+    pub fast_backend: String,
+    /// 1-thread `MathBackend::Scalar` median wall time in milliseconds.
+    pub scalar_1t_ms: f64,
+    /// 1-thread active fast backend median wall time in milliseconds.
+    pub fast_1t_ms: f64,
+    /// N-thread active fast backend median wall time in milliseconds.
+    pub fast_nt_ms: f64,
+    /// 1-thread fast throughput in million values per second.
+    pub mvals_per_sec_1t: f64,
+    /// N-thread fast throughput in million values per second.
+    pub mvals_per_sec_nt: f64,
+    /// 1-thread SIMD speedup (`scalar_1t_ms / fast_1t_ms`).
+    pub simd_speedup_1t: f64,
+    /// Parallel scaling speedup (`fast_1t_ms / fast_nt_ms`).
+    pub scaling_speedup: f64,
+    /// Strict `0`-ULP equality between `Scalar` and active fast backend.
+    pub zero_ulp_scalar_vs_fast: bool,
+    /// Strict `0`-ULP equality between `1T` and `NT`.
+    pub zero_ulp_1t_vs_nt: bool,
+}
+
 /// Aggregated Suite 2 (`kernels`) report.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct V02KernelsReport {
@@ -442,6 +473,9 @@ pub struct V02KernelsReport {
     /// Large-batch `TreeEnsemble::predict_block_into` across `ColMajorView<f32|f64>` packed & strided.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub col_major_predict: Vec<V02ColMajorPredictEntry>,
+    /// Standalone `kernels::math` (`exp`/`ln`/`ln_1p`/`sigmoid_pair`) Scalar vs SIMD throughput.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub math_kernels: Vec<V02MathKernelEntry>,
 }
 
 /// Training benchmark entry shared by Suite 3 (`gbdt`) and Suite 4 (`forest`).
@@ -2161,6 +2195,229 @@ fn bench_col_major_predict_kernels(
     Ok(vec![e_rm32, e_cm32p, e_cm32s, e_rm64, e_cm64p, e_cm64s])
 }
 
+fn bench_math_kernels(
+    scale: V02Scale,
+    repeats: usize,
+    seed: u64,
+    pool_nt: &ThreadPool,
+) -> arborsum::Result<Vec<V02MathKernelEntry>> {
+    let (n_elems, inner_iters) = match scale {
+        V02Scale::Smoke => (4_096usize, 2usize),
+        V02Scale::Standard => (262_144usize, 4usize),
+        V02Scale::Full => (1_048_576usize, 4usize),
+    };
+    let warmups = usize::from(scale != V02Scale::Smoke);
+    let fast_backend_name = if is_avx512_available() {
+        "avx512"
+    } else if is_avx2_fma_available() {
+        "avx2-fma"
+    } else {
+        "scalar"
+    };
+
+    let mut rng = Xoshiro256PlusPlus::from_seed(seed ^ 0x4D41_5448);
+    let mut x_exp = vec![0.0_f64; n_elems];
+    let mut x_ln = vec![0.0_f64; n_elems];
+    let mut x_ln1p = vec![0.0_f64; n_elems];
+    let mut x_sig = vec![0.0_f64; n_elems];
+    for i in 0..n_elems {
+        let u = rng.next_f64();
+        x_exp[i] = (u - 0.5) * 40.0; // [-20, 20]
+        x_ln[i] = (10.0_f64).powf((u - 0.5) * 20.0); // [1e-10, 1e10]
+        x_ln1p[i] = if i % 4 == 0 {
+            (u - 0.5) * 1e-6 // near-zero cancellation regime
+        } else {
+            u * 100.0 - 0.99
+        };
+        x_sig[i] = (u - 0.5) * 80.0; // [-40, 40]
+    }
+    // Inject exact adversarial boundary probes at the front of each buffer.
+    if n_elems >= 8 {
+        x_exp[0..6].copy_from_slice(&[-50.0, -1e-9, -0.0, 0.0, 1e-50, 50.0]);
+        x_ln[0..6].copy_from_slice(&[1e-50, 1e-9, 1.0, 1e8, 1e13, 5e-315]);
+        x_ln1p[0..6].copy_from_slice(&[-0.999_999, -1e-9, -0.0, 0.0, 1e-50, 1e13]);
+        x_sig[0..6].copy_from_slice(&[-500.0, -40.0, -0.0, 0.0, 40.0, 500.0]);
+    }
+
+    let nt = pool_nt.num_threads();
+    let shard_len = n_elems.div_ceil(nt);
+    let mut entries = Vec::with_capacity(4);
+
+    let mut bench_unary = |name: &str,
+                           src: &[f64],
+                           op: fn(&[f64], &mut [f64], MathBackend) -> arborsum::Result<()>|
+     -> arborsum::Result<()> {
+        let mut out_scalar = vec![0.0_f64; n_elems];
+        let mut out_1t = vec![0.0_f64; n_elems];
+        let mut out_shards = PerThreadScratch::try_new_with(nt, |tid| {
+            let start = (tid * shard_len).min(n_elems);
+            let end = (start + shard_len).min(n_elems);
+            vec![0.0_f64; end - start]
+        })?;
+
+        let scalar_ms = time_median_ms(warmups, repeats, || {
+            for _ in 0..inner_iters {
+                op(src, &mut out_scalar, MathBackend::Scalar)?;
+                black_box(&out_scalar);
+            }
+            Ok(())
+        })? / (inner_iters as f64);
+
+        let fast_1t_ms = time_median_ms(warmups, repeats, || {
+            for _ in 0..inner_iters {
+                op(src, &mut out_1t, MathBackend::Auto)?;
+                black_box(&out_1t);
+            }
+            Ok(())
+        })? / (inner_iters as f64);
+
+        let fast_nt_ms = time_median_ms(warmups, repeats, || {
+            for _ in 0..inner_iters {
+                let err_flag = AtomicBool::new(false);
+                out_shards.for_each_thread(pool_nt, |tid, dst_shard| {
+                    let start = (tid * shard_len).min(n_elems);
+                    let end = (start + shard_len).min(n_elems);
+                    if start < end && op(&src[start..end], dst_shard, MathBackend::Auto).is_err() {
+                        err_flag.store(true, Ordering::Relaxed);
+                    }
+                })?;
+                if err_flag.load(Ordering::Relaxed) {
+                    return Err(ArborError::InvalidData {
+                        context: "v02_bench::math_kernels",
+                        reason: format!("parallel {name} returned error"),
+                    });
+                }
+                black_box(out_shards.iter().next());
+            }
+            Ok(())
+        })? / (inner_iters as f64);
+
+        let zero_sf =
+            assert_f64_slice_bit_exact("v02_bench::math_sf", &out_scalar, &out_1t).is_ok();
+        let mut zero_1nt = true;
+        for (tid, shard) in out_shards.iter().enumerate() {
+            let start = (tid * shard_len).min(n_elems);
+            let end = (start + shard_len).min(n_elems);
+            if assert_f64_slice_bit_exact("v02_bench::math_1nt", &out_1t[start..end], shard)
+                .is_err()
+            {
+                zero_1nt = false;
+                break;
+            }
+        }
+
+        entries.push(V02MathKernelEntry {
+            kernel: name.to_string(),
+            n_elems,
+            fast_backend: fast_backend_name.to_string(),
+            scalar_1t_ms: scalar_ms,
+            fast_1t_ms,
+            fast_nt_ms,
+            mvals_per_sec_1t: safe_ratio(n_elems as f64, fast_1t_ms * 1_000.0),
+            mvals_per_sec_nt: safe_ratio(n_elems as f64, fast_nt_ms * 1_000.0),
+            simd_speedup_1t: safe_ratio(scalar_ms, fast_1t_ms),
+            scaling_speedup: safe_ratio(fast_1t_ms, fast_nt_ms),
+            zero_ulp_scalar_vs_fast: zero_sf,
+            zero_ulp_1t_vs_nt: zero_1nt,
+        });
+        Ok(())
+    };
+
+    bench_unary("exp_f64", &x_exp, exp_f64_into_with_backend)?;
+    bench_unary("ln_f64", &x_ln, ln_f64_into_with_backend)?;
+    bench_unary("ln_1p_f64", &x_ln1p, ln_1p_f64_into_with_backend)?;
+
+    // 4th kernel: `sigmoid_pair_f64_into` (verifying both p & q 0-ULP + p + q == 1.0).
+    {
+        let mut p_s = vec![0.0_f64; n_elems];
+        let mut q_s = vec![0.0_f64; n_elems];
+        let mut p_1 = vec![0.0_f64; n_elems];
+        let mut q_1 = vec![0.0_f64; n_elems];
+        let mut pq_shards = PerThreadScratch::try_new_with(nt, |tid| {
+            let start = (tid * shard_len).min(n_elems);
+            let end = (start + shard_len).min(n_elems);
+            (vec![0.0_f64; end - start], vec![0.0_f64; end - start])
+        })?;
+
+        let scalar_ms = time_median_ms(warmups, repeats, || {
+            for _ in 0..inner_iters {
+                sigmoid_pair_f64_into(&x_sig, &mut p_s, &mut q_s, MathBackend::Scalar)?;
+                black_box((&p_s, &q_s));
+            }
+            Ok(())
+        })? / (inner_iters as f64);
+
+        let fast_1t_ms = time_median_ms(warmups, repeats, || {
+            for _ in 0..inner_iters {
+                sigmoid_pair_f64_into(&x_sig, &mut p_1, &mut q_1, MathBackend::Auto)?;
+                black_box((&p_1, &q_1));
+            }
+            Ok(())
+        })? / (inner_iters as f64);
+
+        let fast_nt_ms = time_median_ms(warmups, repeats, || {
+            for _ in 0..inner_iters {
+                let err_flag = AtomicBool::new(false);
+                pq_shards.for_each_thread(pool_nt, |tid, (p_sh, q_sh)| {
+                    let start = (tid * shard_len).min(n_elems);
+                    let end = (start + shard_len).min(n_elems);
+                    if start < end
+                        && sigmoid_pair_f64_into(&x_sig[start..end], p_sh, q_sh, MathBackend::Auto)
+                            .is_err()
+                    {
+                        err_flag.store(true, Ordering::Relaxed);
+                    }
+                })?;
+                if err_flag.load(Ordering::Relaxed) {
+                    return Err(ArborError::InvalidData {
+                        context: "v02_bench::math_kernels",
+                        reason: "parallel sigmoid_pair_f64 returned error".to_string(),
+                    });
+                }
+                black_box(pq_shards.iter().next());
+            }
+            Ok(())
+        })? / (inner_iters as f64);
+
+        let pq_unity = p_1
+            .iter()
+            .zip(q_1.iter())
+            .all(|(&p, &q)| ((p + q) - 1.0).abs() <= 1e-15);
+        let zero_sf = pq_unity
+            && assert_f64_slice_bit_exact("v02_bench::sig_p_sf", &p_s, &p_1).is_ok()
+            && assert_f64_slice_bit_exact("v02_bench::sig_q_sf", &q_s, &q_1).is_ok();
+        let mut zero_1nt = true;
+        for (tid, (p_sh, q_sh)) in pq_shards.iter().enumerate() {
+            let start = (tid * shard_len).min(n_elems);
+            let end = (start + shard_len).min(n_elems);
+            if assert_f64_slice_bit_exact("v02_bench::sig_p_1nt", &p_1[start..end], p_sh).is_err()
+                || assert_f64_slice_bit_exact("v02_bench::sig_q_1nt", &q_1[start..end], q_sh)
+                    .is_err()
+            {
+                zero_1nt = false;
+                break;
+            }
+        }
+
+        entries.push(V02MathKernelEntry {
+            kernel: "sigmoid_pair_f64".to_string(),
+            n_elems,
+            fast_backend: fast_backend_name.to_string(),
+            scalar_1t_ms: scalar_ms,
+            fast_1t_ms,
+            fast_nt_ms,
+            mvals_per_sec_1t: safe_ratio(n_elems as f64, fast_1t_ms * 1_000.0),
+            mvals_per_sec_nt: safe_ratio(n_elems as f64, fast_nt_ms * 1_000.0),
+            simd_speedup_1t: safe_ratio(scalar_ms, fast_1t_ms),
+            scaling_speedup: safe_ratio(fast_1t_ms, fast_nt_ms),
+            zero_ulp_scalar_vs_fast: zero_sf,
+            zero_ulp_1t_vs_nt: zero_1nt,
+        });
+    }
+
+    Ok(entries)
+}
+
 fn run_kernels_suite(
     scale: V02Scale,
     repeats: usize,
@@ -2217,6 +2474,7 @@ fn run_kernels_suite(
 
     let col_major_predict =
         bench_col_major_predict_kernels(ensemble, n_cols, scale, repeats, seed, pool_1t, pool_nt)?;
+    let math_kernels = bench_math_kernels(scale, repeats, seed, pool_nt)?;
 
     Ok(V02KernelsReport {
         split_scan,
@@ -2224,6 +2482,7 @@ fn run_kernels_suite(
         leaf_predict,
         micro_batch,
         col_major_predict,
+        math_kernels,
     })
 }
 
@@ -5024,6 +5283,44 @@ pub fn render_v02_bench_markdown(report: &V02BenchReport) -> String {
             }
             out.push('\n');
         }
+
+        if !k.math_kernels.is_empty() {
+            let _ = writeln!(
+                out,
+                "### 2f. Elementary Math Kernels (`kernels::math`: Scalar vs SIMD)\n"
+            );
+            let _ = writeln!(
+                out,
+                "| Kernel | N | Backend | Scalar 1T (ms) | Fast 1T (ms) | Fast NT (ms) | 1T Mvals/s | NT Mvals/s | SIMD | Scaling | 0-ULP (S==F / 1T==NT) |"
+            );
+            let _ = writeln!(
+                out,
+                "| :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |"
+            );
+            for e in &k.math_kernels {
+                let parity = if e.zero_ulp_scalar_vs_fast && e.zero_ulp_1t_vs_nt {
+                    "PASS"
+                } else {
+                    "FAIL"
+                };
+                let _ = writeln!(
+                    out,
+                    "| `{}` | {} | `{}` | {:.3} | {:.3} | {:.3} | {:.2} | {:.2} | {:.2}x | {:.2}x | {} |",
+                    e.kernel,
+                    e.n_elems,
+                    e.fast_backend,
+                    e.scalar_1t_ms,
+                    e.fast_1t_ms,
+                    e.fast_nt_ms,
+                    e.mvals_per_sec_1t,
+                    e.mvals_per_sec_nt,
+                    e.simd_speedup_1t,
+                    e.scaling_speedup,
+                    parity
+                );
+            }
+            out.push('\n');
+        }
     }
 
     if let Some(g) = &report.gbdt {
@@ -5451,6 +5748,12 @@ mod tests {
         for e in &k.col_major_predict {
             assert!(e.zero_ulp_exact, "col_major_predict {}", e.view);
             assert!(e.time_1t_ms.is_finite() && e.time_nt_ms.is_finite());
+        }
+        assert_eq!(k.math_kernels.len(), 4);
+        for e in &k.math_kernels {
+            assert!(e.zero_ulp_scalar_vs_fast, "math_kernels sf {}", e.kernel);
+            assert!(e.zero_ulp_1t_vs_nt, "math_kernels 1nt {}", e.kernel);
+            assert!(e.fast_1t_ms.is_finite() && e.fast_nt_ms.is_finite());
         }
 
         // Guard (a): Multiclass Histogram RF & ET with ~18% NaN & OOB (K = 7)

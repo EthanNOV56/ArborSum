@@ -5644,8 +5644,9 @@ EOF
     assert_eq!(report.scale, "smoke");
     assert_eq!(report.effective_threads, 2);
     assert_eq!(report.python_discovery, RuntimeDiscoverySource::CliFlag);
-    assert_eq!(report.gbdt.len(), 17);
+    assert_eq!(report.gbdt.len(), 18);
     assert!(report.gbdt.iter().all(|e| e.engine == "arborsum"));
+    assert!(report.gbdt.iter().any(|e| e.task == "l2-fit-continue"));
 
     let json = serde_json::to_string(&report).expect("serialize rivals json");
     let parsed: RivalsBenchReport = serde_json::from_str(&json).expect("deserialize rivals json");
@@ -5667,6 +5668,128 @@ EOF
     assert!(md.contains("`multi-rmse`"));
     assert!(md.contains("`multi-quantile`"));
     assert!(md.contains("`normal-nll`"));
+    assert!(md.contains("`l2-fit-continue`"));
+}
+
+#[test]
+fn p2_gap11_rivals_math_and_oss_hygiene_portable_parity() {
+    let tmp = TempDirGuard::new("p2_gap11_math");
+
+    // 1. OSS hygiene check: zero hardcoded local paths in tracked bench drivers.
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for file in [
+        manifest_dir.join("src").join("rivals_bench.rs"),
+        manifest_dir.join("src").join("v02_bench.rs"),
+        manifest_dir.join("tools").join("rival_driver.py"),
+    ] {
+        let content = fs::read_to_string(&file).expect("read tracked bench file");
+        assert!(
+            !content.contains("/home/"),
+            "hardcoded /home/ path found in {}",
+            file.display()
+        );
+        assert!(
+            !content.contains("C:\\Users\\"),
+            "hardcoded C:\\Users\\ path found in {}",
+            file.display()
+        );
+    }
+
+    // 2. Deterministic mock-driver roundtrip for `RivalsSuite::Math` (no Python required).
+    // Empty entries exercises request materialization + JSON/Markdown roundtrip cleanly on all OSes.
+    #[cfg(unix)]
+    let mock_py = write_executable_script(
+        tmp.path(),
+        "mock_math_py.sh",
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+RESP="$3"
+cat > "$RESP" <<'EOF'
+{
+  "versions": {"python": "3.12-mock", "numpy": "2.0-mock"},
+  "math": {"entries": []}
+}
+EOF
+"#,
+    );
+    #[cfg(windows)]
+    let mock_py = write_executable_script(
+        tmp.path(),
+        "mock_math_py.cmd",
+        "@echo off\r\n(\r\necho {\r\necho   \"versions\": {\"python\": \"3.12-mock\", \"numpy\": \"2.0-mock\"},\r\necho   \"math\": {\"entries\": []}\r\necho }\r\n) > \"%~3\"\r\n",
+    );
+    let dummy_driver = tmp.path().join("dummy_math_driver.py");
+    fs::write(&dummy_driver, "# mock\n").expect("write dummy math driver");
+
+    let mock_cfg = RivalsBenchConfig {
+        suite: RivalsSuite::Math,
+        scale: RivalsScale::Smoke,
+        threads: Some(2),
+        repeats: Some(1),
+        smoke: true,
+        python_bin: Some(mock_py),
+        driver_script: Some(dummy_driver),
+        ..RivalsBenchConfig::default()
+    };
+    let mock_report =
+        run_rivals_bench_with_env(&mock_cfg, None, None, None).expect("mock math rivals run");
+    assert_eq!(mock_report.suite, "math");
+    assert!(mock_report.gbdt.is_empty());
+    assert!(mock_report.math_kernels.is_empty());
+
+    // 3. Optional live NumPy / SciPy parity check (portable discovery; gracefully skipped when
+    //    no Python interpreter with NumPy is installed on the host).
+    let py_env = std::env::var_os(arborsum_bench::rivals_bench::ENV_BENCH_PYTHON);
+    let path_env = std::env::var_os("PATH");
+    let py_bin = resolve_runtime_binary_with(
+        None,
+        py_env.as_deref(),
+        path_env.as_deref(),
+        if cfg!(windows) {
+            "python.exe"
+        } else {
+            "python3"
+        },
+    )
+    .0
+    .or_else(|| resolve_runtime_binary_with(None, None, path_env.as_deref(), "python3").0);
+
+    if let Some(py) = py_bin {
+        let has_numpy = Command::new(&py)
+            .args(["-c", "import numpy"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if has_numpy {
+            let live_cfg = RivalsBenchConfig {
+                suite: RivalsSuite::Math,
+                scale: RivalsScale::Smoke,
+                threads: Some(2),
+                repeats: Some(1),
+                smoke: true,
+                python_bin: Some(py),
+                ..RivalsBenchConfig::default()
+            };
+            let live_report =
+                run_rivals_bench_with_env(&live_cfg, None, None, None).expect("live math rivals");
+            assert_eq!(live_report.math_kernels.len(), 4);
+            for e in &live_report.math_kernels {
+                assert!(
+                    e.parity_pass && e.zero_ulp_1t_vs_nt,
+                    "live math parity failed for {} vs {}: max_ulp={}, max_rel={:e}",
+                    e.kernel,
+                    e.rival_engine,
+                    e.max_ulp_diff,
+                    e.max_rel_diff
+                );
+            }
+            let md = render_rivals_bench_markdown(&live_report);
+            assert!(md.contains("## Suite 4: Elementary Math Kernels"));
+        } else {
+            eprintln!("[p2_gap11] skipping live NumPy math parity: numpy not installed");
+        }
+    } else {
+        eprintln!("[p2_gap11] skipping live NumPy math parity: no Python interpreter discovered");
+    }
 }
 
 #[test]

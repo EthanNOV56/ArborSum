@@ -306,16 +306,18 @@ fn r2_score_slice(
     }
 
     check_positive_weight_sum(sum_w)?;
+    let subnormal_weights = weights.is_some() && max_w > 0.0 && max_w < f64::MIN_POSITIVE;
     let y_mean = if min_y == max_y {
         canonicalize_zero(min_y)
     } else if (min_y > 0.0 || max_y < 0.0) && (max_y - min_y) < 0.25 * min_y.abs().max(max_y.abs())
     {
         let anchor = (0.5 * min_y + 0.5 * max_y).clamp(min_y, max_y);
-        let w_scale = if max_w > 0.0 && !(max_w * (max_y - min_y)).is_finite() {
-            max_w
-        } else {
-            1.0
-        };
+        let w_scale =
+            if subnormal_weights || (max_w > 0.0 && !(max_w * (max_y - min_y)).is_finite()) {
+                max_w
+            } else {
+                1.0
+            };
         let mut sum_wd = 0.0_f64;
         let mut sum_ws = 0.0_f64;
         for i in 0..n {
@@ -327,7 +329,7 @@ fn r2_score_slice(
             }
         }
         canonicalize_zero((anchor + sum_wd / sum_ws).clamp(min_y, max_y))
-    } else if sum_wy.is_finite() {
+    } else if !subnormal_weights && sum_wy.is_finite() {
         canonicalize_zero((sum_wy / sum_w).clamp(min_y, max_y))
     } else {
         let mut sum_wd = 0.0_f64;
@@ -343,16 +345,18 @@ fn r2_score_slice(
         canonicalize_zero((sum_wd / sum_ws).clamp(min_y, max_y))
     };
 
+    let ss_w_scale = if subnormal_weights { max_w } else { 1.0 };
     let mut ss_res = 0.0_f64;
     let mut ss_tot = 0.0_f64;
     for (i, &pred) in predictions.iter().enumerate().take(n) {
         let w = weights.map_or(1.0, |ws| canonicalize_zero(ws.at_f64(i)));
         if w > 0.0 {
+            let ws_i = w / ss_w_scale;
             let y = targets.at_f64(i);
             let r = y - pred;
             let t = y - y_mean;
-            ss_res += w * (r * r);
-            ss_tot += w * (t * t);
+            ss_res += ws_i * (r * r);
+            ss_tot += ws_i * (t * t);
         }
     }
 
@@ -5699,6 +5703,560 @@ mod tests {
                 #[cfg(miri)]
                 assert!((r1 - r4).abs() <= 1e-12);
             }
+        }
+    }
+
+    // P2 Gap #9: Independent mathematical oracle & adversarial numerical vector sweep
+    // (1e-50..1e13, subnormals, ±0.0, constant targets, zero weights, NaN/±inf & degenerate
+    // slice rejections) for standalone `*_f64` metric helpers: `r2_score_f64`,
+    // `accuracy_at_threshold_f64`, `binary_logloss_f64`, `mape_f64` (plus `mse_f64`,
+    // `rmse_f64`, `binary_logloss_from_raw_f64`, `accuracy_f64`).
+    #[test]
+    fn p2_gap9_standalone_f64_metrics_independent_oracle_and_adversarial_scales() {
+        const SCALES: [f64; 5] = [1e-50, 1e-9, 1.0, 1e8, 1e13];
+        const SUBNORMAL: f64 = 5.0e-315;
+        assert!(SUBNORMAL.is_subnormal());
+
+        // Independent mathematical oracles using pure std f64 ops (no shared kernel helpers).
+        let oracle_r2 = |preds: &[f64], y: &[f64], weights: Option<&[f64]>| -> f64 {
+            let mut max_w = 0.0_f64;
+            for i in 0..y.len() {
+                let w = weights.map_or(1.0, |ws| ws[i]);
+                if w > max_w {
+                    max_w = w;
+                }
+            }
+            let mut sum_w = 0.0_f64;
+            let mut anchor = 0.0_f64;
+            let mut has_pos = false;
+            for i in 0..y.len() {
+                let w = weights.map_or(1.0, |ws| ws[i]);
+                if w > 0.0 {
+                    if !has_pos {
+                        anchor = y[i];
+                        has_pos = true;
+                    }
+                    sum_w += w / max_w;
+                }
+            }
+            let mut sum_wd = 0.0_f64;
+            for i in 0..y.len() {
+                let w = weights.map_or(1.0, |ws| ws[i]);
+                if w > 0.0 {
+                    sum_wd += (w / max_w) * (y[i] - anchor);
+                }
+            }
+            let mean = anchor + sum_wd / sum_w;
+            let mut ss_res = 0.0_f64;
+            let mut ss_tot = 0.0_f64;
+            for i in 0..y.len() {
+                let w = weights.map_or(1.0, |ws| ws[i]);
+                if w > 0.0 {
+                    let wn = w / max_w;
+                    let r = y[i] - preds[i];
+                    let t = y[i] - mean;
+                    ss_res += wn * r * r;
+                    ss_tot += wn * t * t;
+                }
+            }
+            if ss_tot == 0.0 {
+                if ss_res == 0.0 { 1.0 } else { 0.0 }
+            } else {
+                1.0 - ss_res / ss_tot
+            }
+        };
+
+        let oracle_mape = |preds: &[f64], y: &[f64], weights: Option<&[f64]>| -> f64 {
+            let mut num = 0.0_f64;
+            let mut den = 0.0_f64;
+            for i in 0..y.len() {
+                let w = weights.map_or(1.0, |ws| ws[i]);
+                if w > 0.0 {
+                    let denom = if y[i].abs() > 1.0 { y[i].abs() } else { 1.0 };
+                    num += w * ((y[i] - preds[i]).abs() / denom);
+                    den += w;
+                }
+            }
+            num / den
+        };
+
+        let oracle_bin_ll = |probs: &[f64], y: &[f64], weights: Option<&[f64]>| -> f64 {
+            let mut num = 0.0_f64;
+            let mut den = 0.0_f64;
+            for i in 0..y.len() {
+                let w = weights.map_or(1.0, |ws| ws[i]);
+                if w > 0.0 {
+                    let pc = probs[i].clamp(1e-15, 1.0 - 1e-15);
+                    let loss = -(y[i] * pc.ln() + (1.0 - y[i]) * (1.0 - pc).ln());
+                    num += w * loss;
+                    den += w;
+                }
+            }
+            num / den
+        };
+
+        let oracle_acc = |probs: &[f64], y: &[f64], thr: f64, weights: Option<&[f64]>| -> f64 {
+            let mut ok = 0.0_f64;
+            let mut den = 0.0_f64;
+            for i in 0..y.len() {
+                let w = weights.map_or(1.0, |ws| ws[i]);
+                if w > 0.0 {
+                    if (probs[i] >= thr) == (y[i] >= 0.5) {
+                        ok += w;
+                    }
+                    den += w;
+                }
+            }
+            ok / den
+        };
+
+        // --------------------------------------------------------------------
+        // 1. r2_score_f64: extreme scales, shift invariance at ±1e13, subnormals,
+        //    ±0.0, constant targets, zero-weight masking, and error rejections.
+        // --------------------------------------------------------------------
+        let base_y = [-3.25_f64, -1.0, 0.0, 1.5, 4.75, 100.0];
+        let base_p = [-2.75_f64, -1.25, 0.25, 1.0, 4.25, -999.0];
+        let base_w = [2.0_f64, 0.5, 3.0, 1.5, 1.0, 0.0]; // last row masked by weight 0.0
+        let ref_r2_unw = oracle_r2(&base_p[..5], &base_y[..5], None);
+        let ref_r2_w = oracle_r2(&base_p, &base_y, Some(&base_w));
+
+        for &s in &SCALES {
+            let ys: Vec<f64> = base_y.iter().map(|&v| v * s).collect();
+            let ps: Vec<f64> = base_p.iter().map(|&v| v * s).collect();
+            let got_unw = r2_score_f64(&ps[..5], &ys[..5], None).unwrap();
+            assert!(
+                (got_unw - ref_r2_unw).abs() <= 1e-12,
+                "r2_score_f64 scale={s:e}: got={got_unw}, oracle={ref_r2_unw}"
+            );
+
+            for &ws in &SCALES {
+                let w_scaled: Vec<f64> = base_w.iter().map(|&w| w * ws).collect();
+                let got_w = r2_score_f64(&ps, &ys, Some(&w_scaled)).unwrap();
+                assert!(
+                    (got_w - ref_r2_w).abs() <= 1e-12,
+                    "r2_score_f64 scale={s:e} w_scale={ws:e}: got={got_w}, oracle={ref_r2_w}"
+                );
+            }
+        }
+
+        // Shift invariance on offset-dominated targets `±1e13 + signal` (and ±1e8).
+        for &offset in &[1e8_f64, -1e8, 1e13, -1e13] {
+            let y_shift: Vec<f64> = base_y.iter().map(|&v| offset + v).collect();
+            let p_shift: Vec<f64> = base_p.iter().map(|&v| offset + v).collect();
+            let got = r2_score_f64(&p_shift, &y_shift, Some(&base_w)).unwrap();
+            assert!(
+                (got - ref_r2_w).abs() <= 1e-9,
+                "r2_score_f64 offset={offset:e}: got={got}, oracle={ref_r2_w}"
+            );
+        }
+
+        // Constant targets (exact fit -> 1.0, imperfect fit -> 0.0), ±0.0, and subnormals.
+        for &c in &[-1e13_f64, -0.0, 0.0, SUBNORMAL, 1e-50, 1.0, 1e13] {
+            let y_const = [c, c, c, c];
+            assert_eq!(r2_score_f64(&y_const, &y_const, None).unwrap(), 1.0);
+            let p_off = [c + 1.0, c, c, c];
+            assert_eq!(r2_score_f64(&p_off, &y_const, None).unwrap(), 0.0);
+            // Imperfect prediction only on zero-weight row still counts as exact fit (1.0).
+            let w_mask = [0.0, 1.0, 1.0, 1.0];
+            assert_eq!(r2_score_f64(&p_off, &y_const, Some(&w_mask)).unwrap(), 1.0);
+        }
+        // Subnormal targets where `r*r` underflows to 0.0 return finite 1.0 without NaN.
+        let sub_r2 = r2_score_f64(
+            &[SUBNORMAL, -SUBNORMAL],
+            &[SUBNORMAL, 2.0 * SUBNORMAL],
+            None,
+        )
+        .unwrap();
+        assert!(sub_r2.is_finite() && sub_r2 == 1.0);
+        // Subnormal weights with normal residuals remain finite and match oracle.
+        let w_sub = [
+            SUBNORMAL,
+            2.0 * SUBNORMAL,
+            3.0 * SUBNORMAL,
+            4.0 * SUBNORMAL,
+            5.0 * SUBNORMAL,
+        ];
+        let got_sub_w = r2_score_f64(&base_p[..5], &base_y[..5], Some(&w_sub)).unwrap();
+        let ref_sub_w = oracle_r2(&base_p[..5], &base_y[..5], Some(&w_sub));
+        assert!((got_sub_w - ref_sub_w).abs() <= 1e-12);
+        // Overflow in SS_res/SS_tot is cleanly rejected (no NaN/inf leak).
+        assert!(matches!(
+            r2_score_f64(&[0.0, 1e200], &[1e200, 0.0], None),
+            Err(ArborError::InvalidData {
+                context: "metrics::r2_score",
+                ..
+            })
+        ));
+
+        // --------------------------------------------------------------------
+        // 2. mape_f64: extreme scales (1e-50..1e13), denominator guard max(1, |y|),
+        //    subnormals, ±0.0, constant targets, zero-weight rows, and rejections.
+        // --------------------------------------------------------------------
+        let mape_y_unit = [-2.5_f64, -0.5, -0.0, 0.0, SUBNORMAL, 1.0, 4.0, 1e5];
+        let mape_p_unit = [-2.0_f64, -0.25, 0.1, -0.1, 2.0 * SUBNORMAL, 1.5, 3.0, -1e9];
+        let mape_w_unit = [1.0_f64, 2.0, 0.5, 1.5, 3.0, 2.5, 1.0, 0.0]; // last row masked
+        for &s in &SCALES {
+            let ys: Vec<f64> = mape_y_unit.iter().map(|&v| v * s).collect();
+            let ps: Vec<f64> = mape_p_unit.iter().map(|&v| v * s).collect();
+            let expected_unw = oracle_mape(&ps[..7], &ys[..7], None);
+            let got_unw = mape_f64(&ps[..7], &ys[..7], None).unwrap();
+            let tol = 1e-13 * expected_unw.abs().max(1e-300);
+            assert!(
+                (got_unw - expected_unw).abs() <= tol,
+                "mape_f64 scale={s:e}: got={got_unw:e}, oracle={expected_unw:e}"
+            );
+
+            for &ws in &SCALES {
+                let w_s: Vec<f64> = mape_w_unit.iter().map(|&w| w * ws).collect();
+                let expected_w = oracle_mape(&ps, &ys, Some(&w_s));
+                let got_w = mape_f64(&ps, &ys, Some(&w_s)).unwrap();
+                let w_tol = 1e-13 * expected_w.abs().max(1e-300);
+                assert!(
+                    (got_w - expected_w).abs() <= w_tol,
+                    "mape_f64 scale={s:e} w_scale={ws:e}: got={got_w:e}, oracle={expected_w:e}"
+                );
+            }
+        }
+        // Exact predictions yield 0.0 even on constant 0.0 / -0.0 / subnormal / 1e13 targets.
+        for &c in &[-1e13_f64, -0.0, 0.0, SUBNORMAL, 1e-50, 1.0, 1e13] {
+            let yc = [c, c, c];
+            assert_eq!(mape_f64(&yc, &yc, None).unwrap(), 0.0);
+        }
+        // Subnormal weights remain finite and exact.
+        let mape_w_sub = [SUBNORMAL, 2.0 * SUBNORMAL, 0.0];
+        let got_ms = mape_f64(&[0.5, 2.0, 99.0], &[0.0, 4.0, -99.0], Some(&mape_w_sub)).unwrap();
+        let ref_ms = oracle_mape(&[0.5, 2.0, 99.0], &[0.0, 4.0, -99.0], Some(&mape_w_sub));
+        assert!((got_ms - ref_ms).abs() <= 1e-14);
+
+        // --------------------------------------------------------------------
+        // 3. binary_logloss_f64 (& binary_logloss_from_raw_f64): boundaries,
+        //    subnormals, ±0.0, constant targets, weight scales 1e-50..1e13.
+        // --------------------------------------------------------------------
+        let bl_probs = [
+            0.0_f64,
+            -0.0,
+            SUBNORMAL,
+            1e-50,
+            1e-15,
+            1e-9,
+            0.25,
+            0.5,
+            0.75,
+            1.0 - 1e-9,
+            1.0 - 1e-15,
+            1.0,
+            0.0, // zero-weight row
+        ];
+        let bl_y = [
+            0.0_f64, -0.0, 1.0, 0.0, 1.0, 0.25, 0.0, 0.5, 1.0, 0.75, 0.0, 1.0, 1.0,
+        ];
+        let bl_w = [
+            1.0_f64, 2.0, 0.5, 1.5, 0.25, 3.0, 1.0, 2.0, 1.0, 0.75, 1.25, 2.5, 0.0,
+        ];
+        let ref_bl_unw = oracle_bin_ll(&bl_probs[..12], &bl_y[..12], None);
+        let got_bl_unw = binary_logloss_f64(&bl_probs[..12], &bl_y[..12], None).unwrap();
+        assert!(
+            (got_bl_unw - ref_bl_unw).abs() <= 1e-12 * ref_bl_unw.abs().max(1.0),
+            "binary_logloss_f64 unw: got={got_bl_unw}, oracle={ref_bl_unw}"
+        );
+        let ref_bl_w = oracle_bin_ll(&bl_probs, &bl_y, Some(&bl_w));
+        for &ws in &SCALES {
+            let w_s: Vec<f64> = bl_w.iter().map(|&w| w * ws).collect();
+            let got = binary_logloss_f64(&bl_probs, &bl_y, Some(&w_s)).unwrap();
+            assert!(
+                (got - ref_bl_w).abs() <= 1e-12 * ref_bl_w.abs().max(1.0),
+                "binary_logloss_f64 w_scale={ws:e}: got={got}, oracle={ref_bl_w}"
+            );
+        }
+        // Constant targets (all 0.0 and all 1.0) + subnormal weights.
+        for &cy in &[0.0_f64, -0.0, 1.0] {
+            let y_c = [cy, cy, cy];
+            let p_c = [0.2, 0.5, 0.8];
+            let w_sub_c = [SUBNORMAL, 3.0 * SUBNORMAL, 0.0];
+            let got = binary_logloss_f64(&p_c, &y_c, Some(&w_sub_c)).unwrap();
+            let exp = oracle_bin_ll(&p_c, &y_c, Some(&w_sub_c));
+            assert!((got - exp).abs() <= 1e-13);
+        }
+        // binary_logloss_from_raw_f64 across extreme margins & weight scales.
+        let raw_f = [-500.0_f64, -40.0, -1e-9, -0.0, 0.0, 1e-50, 40.0, 500.0];
+        let raw_y = [0.0_f64, 1.0, 0.5, 0.0, 1.0, 0.25, 1.0, 0.0];
+        let raw_w = [1.0_f64, 2.0, 0.5, 1.5, 3.0, 0.25, 1.0, 2.0];
+        let oracle_raw_ll = |f: &[f64], y: &[f64], w: &[f64]| -> f64 {
+            let mut num = 0.0_f64;
+            let mut den = 0.0_f64;
+            for i in 0..f.len() {
+                if w[i] > 0.0 {
+                    let loss = (-f[i].abs()).exp().ln_1p() + f[i].max(0.0) - y[i] * f[i];
+                    num += w[i] * loss;
+                    den += w[i];
+                }
+            }
+            num / den
+        };
+        let ref_raw = oracle_raw_ll(&raw_f, &raw_y, &raw_w);
+        for &ws in &SCALES {
+            let w_s: Vec<f64> = raw_w.iter().map(|&w| w * ws).collect();
+            let got = binary_logloss_from_raw_f64(&raw_f, &raw_y, Some(&w_s)).unwrap();
+            assert!(
+                (got - ref_raw).abs() <= 1e-12 * ref_raw.abs().max(1.0),
+                "binary_logloss_from_raw_f64 w_scale={ws:e}: got={got}, oracle={ref_raw}"
+            );
+        }
+
+        // --------------------------------------------------------------------
+        // 4. accuracy_at_threshold_f64 (& accuracy_f64): exact >= boundary,
+        //    ±0.0, subnormals, extreme thresholds & weights (1e-50..1e13),
+        //    constant targets, zero weights, and rejections.
+        // --------------------------------------------------------------------
+        let acc_p = [
+            -1e13_f64, -0.0, 0.0, SUBNORMAL, 1e-50, 0.4999999, 0.5, 1e13, -1.0,
+        ];
+        let acc_y = [0.0_f64, 1.0, 0.4999999, 0.5, 0.0, 1.0, 0.5, 1.0, 1.0];
+        let acc_w = [1.0_f64, 2.0, 0.5, 3.0, 1.5, 2.5, 4.0, 1.0, 0.0]; // last row masked
+        for &thr in &[-1e13_f64, -1e8, -0.0, 0.0, SUBNORMAL, 1e-50, 0.5, 1e8, 1e13] {
+            let expected_unw = oracle_acc(&acc_p[..8], &acc_y[..8], thr, None);
+            let got_unw = accuracy_at_threshold_f64(&acc_p[..8], &acc_y[..8], thr, None).unwrap();
+            assert!(
+                (got_unw - expected_unw).abs() <= 1e-15,
+                "accuracy_at_threshold_f64 thr={thr:e}: got={got_unw}, oracle={expected_unw}"
+            );
+            let expected_w = oracle_acc(&acc_p, &acc_y, thr, Some(&acc_w));
+            for &ws in &SCALES {
+                let w_s: Vec<f64> = acc_w.iter().map(|&w| w * ws).collect();
+                let got_w = accuracy_at_threshold_f64(&acc_p, &acc_y, thr, Some(&w_s)).unwrap();
+                assert!(
+                    (got_w - expected_w).abs() <= 1e-14,
+                    "accuracy_at_threshold_f64 thr={thr:e} w_scale={ws:e}: got={got_w}, oracle={expected_w}"
+                );
+            }
+        }
+        // `accuracy_f64` matches `accuracy_at_threshold_f64(..., 0.5, ...)` bit-for-bit.
+        assert_eq!(
+            accuracy_f64(&acc_p, &acc_y, Some(&acc_w))
+                .unwrap()
+                .to_bits(),
+            accuracy_at_threshold_f64(&acc_p, &acc_y, 0.5, Some(&acc_w))
+                .unwrap()
+                .to_bits()
+        );
+        // Constant targets (all 0.0 or all 1.0) & subnormal weights.
+        for &cy in &[0.0_f64, -0.0, 1.0] {
+            let yc = [cy, cy, cy];
+            let pc = [-0.0, 0.0, SUBNORMAL];
+            let w_sub_c = [SUBNORMAL, 2.0 * SUBNORMAL, 4.0 * SUBNORMAL];
+            let got = accuracy_at_threshold_f64(&pc, &yc, 0.0, Some(&w_sub_c)).unwrap();
+            let exp = oracle_acc(&pc, &yc, 0.0, Some(&w_sub_c));
+            assert!((got - exp).abs() <= 1e-15);
+        }
+
+        // --------------------------------------------------------------------
+        // 5. mse_f64 & rmse_f64 adversarial scale parity across 1e-50..1e13.
+        // --------------------------------------------------------------------
+        for &s in &SCALES {
+            let ys: Vec<f64> = base_y.iter().map(|&v| v * s).collect();
+            let ps: Vec<f64> = base_p.iter().map(|&v| v * s).collect();
+            let mut sum_sq = 0.0_f64;
+            let mut sum_w = 0.0_f64;
+            for i in 0..ys.len() {
+                if base_w[i] > 0.0 {
+                    let d = ps[i] - ys[i];
+                    sum_sq += base_w[i] * d * d;
+                    sum_w += base_w[i];
+                }
+            }
+            let expected_mse = sum_sq / sum_w;
+            let got_mse = mse_f64(&ps, &ys, Some(&base_w)).unwrap();
+            let got_rmse = rmse_f64(&ps, &ys, Some(&base_w)).unwrap();
+            assert!((got_mse - expected_mse).abs() <= 1e-13 * expected_mse.abs().max(1e-300));
+            assert_eq!(got_rmse.to_bits(), got_mse.sqrt().to_bits());
+        }
+
+        // --------------------------------------------------------------------
+        // 6. Comprehensive degenerate / invalid input rejections across all 4 helpers.
+        // --------------------------------------------------------------------
+        // Empty slices
+        assert!(matches!(
+            r2_score_f64(&[], &[], None),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            mape_f64(&[], &[], None),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            binary_logloss_f64(&[], &[], None),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            accuracy_at_threshold_f64(&[], &[], 0.5, None),
+            Err(ArborError::InvalidData { .. })
+        ));
+
+        // Mismatched prediction / target / weight lengths
+        assert!(matches!(
+            r2_score_f64(&[1.0], &[1.0, 2.0], None),
+            Err(ArborError::ShapeMismatch { .. })
+        ));
+        assert!(matches!(
+            mape_f64(&[1.0, 2.0], &[1.0, 2.0], Some(&[1.0])),
+            Err(ArborError::ShapeMismatch { .. })
+        ));
+        assert!(matches!(
+            binary_logloss_f64(&[0.5], &[0.0, 1.0], None),
+            Err(ArborError::ShapeMismatch { .. })
+        ));
+        assert!(matches!(
+            accuracy_at_threshold_f64(&[0.5, 0.5], &[0.0, 1.0], 0.5, Some(&[1.0])),
+            Err(ArborError::ShapeMismatch { .. })
+        ));
+
+        // All-zero weights (including -0.0)
+        let z_w = [0.0_f64, -0.0];
+        assert!(matches!(
+            r2_score_f64(&[0.2, 0.8], &[0.0, 1.0], Some(&z_w)),
+            Err(ArborError::InvalidData {
+                context: "weights",
+                ..
+            })
+        ));
+        assert!(matches!(
+            mape_f64(&[0.2, 0.8], &[0.0, 1.0], Some(&z_w)),
+            Err(ArborError::InvalidData {
+                context: "weights",
+                ..
+            })
+        ));
+        assert!(matches!(
+            binary_logloss_f64(&[0.2, 0.8], &[0.0, 1.0], Some(&z_w)),
+            Err(ArborError::InvalidData {
+                context: "weights",
+                ..
+            })
+        ));
+        assert!(matches!(
+            accuracy_at_threshold_f64(&[0.2, 0.8], &[0.0, 1.0], 0.5, Some(&z_w)),
+            Err(ArborError::InvalidData {
+                context: "weights",
+                ..
+            })
+        ));
+
+        // Non-finite predictions, targets, weights (even on zero-weight rows!)
+        for &bad in &[f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            // Bad prediction on zero-weight row 0
+            assert!(matches!(
+                r2_score_f64(&[bad, 1.0], &[0.0, 1.0], Some(&[0.0, 1.0])),
+                Err(ArborError::InvalidFloat { index: 0, .. })
+            ));
+            assert!(matches!(
+                mape_f64(&[bad, 1.0], &[0.0, 1.0], Some(&[0.0, 1.0])),
+                Err(ArborError::InvalidFloat { index: 0, .. })
+            ));
+            assert!(matches!(
+                binary_logloss_f64(&[bad, 0.5], &[0.0, 1.0], Some(&[0.0, 1.0])),
+                Err(ArborError::InvalidFloat { index: 0, .. })
+            ));
+            assert!(matches!(
+                accuracy_at_threshold_f64(&[bad, 0.5], &[0.0, 1.0], 0.5, Some(&[0.0, 1.0])),
+                Err(ArborError::InvalidFloat { index: 0, .. })
+            ));
+
+            // Bad target on row 1
+            assert!(matches!(
+                r2_score_f64(&[0.5, 0.5], &[0.0, bad], Some(&[1.0, 0.0])),
+                Err(ArborError::InvalidFloat { index: 1, .. })
+            ));
+            assert!(matches!(
+                mape_f64(&[0.5, 0.5], &[0.0, bad], Some(&[1.0, 0.0])),
+                Err(ArborError::InvalidFloat { index: 1, .. })
+            ));
+            assert!(matches!(
+                binary_logloss_f64(&[0.5, 0.5], &[0.0, bad], Some(&[1.0, 0.0])),
+                Err(ArborError::InvalidFloat { index: 1, .. })
+            ));
+            assert!(matches!(
+                accuracy_at_threshold_f64(&[0.5, 0.5], &[0.0, bad], 0.5, Some(&[1.0, 0.0])),
+                Err(ArborError::InvalidFloat { index: 1, .. })
+            ));
+
+            // Bad weight on row 1
+            assert!(matches!(
+                r2_score_f64(&[0.5, 0.5], &[0.0, 1.0], Some(&[1.0, bad])),
+                Err(ArborError::InvalidFloat {
+                    context: "weights",
+                    index: 1,
+                    ..
+                })
+            ));
+            assert!(matches!(
+                mape_f64(&[0.5, 0.5], &[0.0, 1.0], Some(&[1.0, bad])),
+                Err(ArborError::InvalidFloat {
+                    context: "weights",
+                    index: 1,
+                    ..
+                })
+            ));
+            assert!(matches!(
+                binary_logloss_f64(&[0.5, 0.5], &[0.0, 1.0], Some(&[1.0, bad])),
+                Err(ArborError::InvalidFloat {
+                    context: "weights",
+                    index: 1,
+                    ..
+                })
+            ));
+            assert!(matches!(
+                accuracy_at_threshold_f64(&[0.5, 0.5], &[0.0, 1.0], 0.5, Some(&[1.0, bad])),
+                Err(ArborError::InvalidFloat {
+                    context: "weights",
+                    index: 1,
+                    ..
+                })
+            ));
+
+            // Non-finite threshold rejected cleanly
+            assert!(matches!(
+                accuracy_at_threshold_f64(&[0.5, 0.5], &[0.0, 1.0], bad, None),
+                Err(ArborError::InvalidConfig {
+                    field: "threshold",
+                    ..
+                })
+            ));
+        }
+
+        // Negative weights & out-of-domain binary probabilities / targets
+        for bad_w in [-1e-300_f64, -1.0] {
+            assert!(r2_score_f64(&[0.5], &[0.5], Some(&[bad_w])).is_err());
+            assert!(mape_f64(&[0.5], &[0.5], Some(&[bad_w])).is_err());
+            assert!(binary_logloss_f64(&[0.5], &[0.5], Some(&[bad_w])).is_err());
+            assert!(accuracy_at_threshold_f64(&[0.5], &[0.5], 0.5, Some(&[bad_w])).is_err());
+        }
+        for &bad_prob in &[-1e-15_f64, 1.0 + 1e-15] {
+            assert!(matches!(
+                binary_logloss_f64(&[bad_prob], &[0.5], None),
+                Err(ArborError::InvalidFloat {
+                    context: "probabilities",
+                    index: 0,
+                    ..
+                })
+            ));
+        }
+        for &bad_bin_y in &[-1e-15_f64, 1.0 + 1e-15] {
+            assert!(matches!(
+                binary_logloss_f64(&[0.5], &[bad_bin_y], None),
+                Err(ArborError::InvalidFloat {
+                    context: "targets",
+                    index: 0,
+                    ..
+                })
+            ));
+            assert!(matches!(
+                accuracy_at_threshold_f64(&[0.5], &[bad_bin_y], 0.5, None),
+                Err(ArborError::InvalidFloat {
+                    context: "targets",
+                    index: 0,
+                    ..
+                })
+            ));
         }
     }
 }

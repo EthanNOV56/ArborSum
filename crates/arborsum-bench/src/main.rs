@@ -1199,7 +1199,7 @@ struct BenchV02Args {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum RivalsSuiteArg {
-    /// Run all three cross-ecosystem suites (`gbdt`, `forest`, `shap`).
+    /// Run all four cross-ecosystem suites (`gbdt`, `forest`, `shap`, `math`).
     #[value(name = "all")]
     All,
     /// Suite 1: GBDT vs LightGBM, XGBoost, CatBoost + imported model exact inference parity.
@@ -1208,9 +1208,12 @@ enum RivalsSuiteArg {
     /// Suite 2: Exact CART parity + RF / ET / IsolationForest vs scikit-learn.
     #[value(name = "forest")]
     Forest,
-    /// Suite 3: TreeSHAP & Interactions vs upstream `shap`, LightGBM, and XGBoost.
+    /// Suite 3: TreeSHAP & Interactions vs upstream `shap`, LightGBM, XGBoost, and CatBoost.
     #[value(name = "shap")]
     Shap,
+    /// Suite 4: Elementary Math Kernels (`kernels::math`) vs NumPy / SciPy.
+    #[value(name = "math")]
+    Math,
 }
 
 impl From<RivalsSuiteArg> for RivalsSuite {
@@ -1220,6 +1223,7 @@ impl From<RivalsSuiteArg> for RivalsSuite {
             RivalsSuiteArg::Gbdt => Self::Gbdt,
             RivalsSuiteArg::Forest => Self::Forest,
             RivalsSuiteArg::Shap => Self::Shap,
+            RivalsSuiteArg::Math => Self::Math,
         }
     }
 }

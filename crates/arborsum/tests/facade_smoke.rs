@@ -2587,3 +2587,181 @@ fn v03_facade_oblivious_vector_leaf_objectives_continuation_and_forest_substrate
         assert!(q_par[r * 3 + 1] <= q_par[r * 3 + 2] + 1e-12);
     }
 }
+
+#[test]
+fn wave6_facade_workspace_reexports_and_zero_ulp_parity() {
+    use arborsum::prelude::*;
+
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<arborsum::KernelWeightsWorkspace>();
+    assert_send_sync::<KernelWeightsWorkspace>();
+    assert_send_sync::<SparseKernelWeights>();
+    assert_send_sync::<ShapWorkspace>();
+
+    let n_train = 64usize;
+    let n_test = 16usize;
+    let n_cols = 5usize;
+    let mut rng = Xoshiro256PlusPlus::from_seed(0x06C0_FACA_DE01);
+    let mut x_tr = vec![0.0_f32; n_train * n_cols];
+    let mut y_tr = vec![0.0_f32; n_train];
+    let mut y_mc = vec![0.0_f32; n_train];
+    for r in 0..n_train {
+        let mut s = 0.0_f64;
+        for c in 0..n_cols {
+            let v = (rng.next_f64() - 0.5) * 3.0;
+            x_tr[r * n_cols + c] = v as f32;
+            s += match c {
+                0 => 1.8 * v,
+                1 => -1.3 * v,
+                2 => 0.6 * v * v,
+                _ => 0.1 * v,
+            };
+        }
+        y_tr[r] = s as f32;
+        y_mc[r] = if s < -0.8 {
+            0.0
+        } else if s < 0.8 {
+            1.0
+        } else {
+            2.0
+        };
+    }
+    let mut x_te = vec![0.0_f32; n_test * n_cols];
+    for v in &mut x_te {
+        *v = ((rng.next_f64() - 0.5) * 3.0) as f32;
+    }
+
+    let tr_view = RowMajorView::try_new(&x_tr, n_train, n_cols).unwrap();
+    let te_view = RowMajorView::try_new(&x_te, n_test, n_cols).unwrap();
+    let pool_2t = ThreadPool::new(2).unwrap();
+
+    // 1. Forest `KernelWeightsWorkspace` + `SparseKernelWeights::with_capacity` via L2 facade.
+    let rf = RandomForestRegressor::new(
+        RandomForestConfig::default()
+            .with_n_trees(12)
+            .with_max_depth(5)
+            .with_min_samples_leaf(3)
+            .with_bootstrap(false)
+            .with_max_samples(SubsampleSpec::Fraction(0.6))
+            .with_honesty(HonestConfig::new(0.5))
+            .with_leaf_membership(true)
+            .with_threads(2)
+            .with_seed(601),
+    )
+    .unwrap()
+    .fit_row_major_f32(tr_view, &y_tr)
+    .unwrap();
+
+    let kw_ref = rf
+        .kernel_weights_block_with_pool(te_view.into(), &pool_2t)
+        .unwrap();
+    let mut kw_ws_1t: KernelWeightsWorkspace =
+        rf.allocate_kernel_weights_workspace(n_test, 1).unwrap();
+    let mut kw_ws_2t: KernelWeightsWorkspace =
+        KernelWeightsWorkspace::try_for_membership(rf.leaf_membership().unwrap(), n_test, 2)
+            .unwrap();
+    let mut kw_seq = SparseKernelWeights::with_capacity(n_test, kw_ref.nnz(), n_train);
+    let mut kw_par = SparseKernelWeights::with_capacity(n_test, kw_ref.nnz(), n_train);
+
+    rf.kernel_weights_block_seq_with_workspace_into(te_view.into(), &mut kw_ws_1t, &mut kw_seq)
+        .unwrap();
+    rf.kernel_weights_block_with_workspace_into(
+        te_view.into(),
+        &mut kw_ws_2t,
+        &mut kw_par,
+        &pool_2t,
+    )
+    .unwrap();
+
+    assert_eq!(kw_seq.indptr(), kw_ref.indptr());
+    assert_eq!(kw_seq.indices(), kw_ref.indices());
+    assert_eq!(kw_par.indptr(), kw_ref.indptr());
+    assert_eq!(kw_par.indices(), kw_ref.indices());
+    for ((&a, &b), &c) in kw_seq
+        .values()
+        .iter()
+        .zip(kw_par.values())
+        .zip(kw_ref.values())
+    {
+        assert_eq!(a.to_bits(), c.to_bits());
+        assert_eq!(b.to_bits(), c.to_bits());
+    }
+
+    // 2. TreeSHAP `allocate_interaction_workspace`, `explain_interactions_block*_with_workspace_into`,
+    //    and `explain_interactions_row_f32_into` via L2 facade on both FlatTree and Oblivious VL.
+    let flat_model = GbdtBooster::new(
+        BoostingConfig::l2()
+            .with_leaf_wise(8, Some(4))
+            .with_n_estimators(8)
+            .with_learning_rate(0.15)
+            .with_min_child_samples(4)
+            .with_deterministic(true)
+            .with_threads(2)
+            .with_seed(602),
+    )
+    .unwrap()
+    .fit_row_major_f32(tr_view, &y_tr)
+    .unwrap();
+
+    let ob_vl_model = GbdtBooster::new(
+        BoostingConfig::multiclass(3)
+            .with_oblivious(4)
+            .with_multi_output_strategy(MultiOutputStrategy::VectorLeaf)
+            .with_n_estimators(6)
+            .with_learning_rate(0.15)
+            .with_min_child_samples(4)
+            .with_deterministic(true)
+            .with_threads(2)
+            .with_seed(603),
+    )
+    .unwrap()
+    .fit_row_major_f32(tr_view, &y_mc)
+    .unwrap();
+
+    for ens in [flat_model.ensemble(), ob_vl_model.ensemble()] {
+        let k_out = ens.num_outputs();
+        let exp = TreeShapExplainer::from_ensemble(ens).unwrap();
+        let layout = ShapInteractionLayout {
+            n_rows: n_test,
+            n_features: n_cols,
+            num_outputs: k_out,
+        };
+        let buf_len = layout.checked_buffer_len().unwrap();
+        let row_stride = k_out * (n_cols * n_cols + 1);
+
+        let mut out_ref = vec![0.0_f64; buf_len];
+        let mut out_seq = vec![0.0_f64; buf_len];
+        let mut out_par = vec![0.0_f64; buf_len];
+        let mut ws_1t = exp.allocate_interaction_workspace(1).unwrap();
+        let mut ws_2t = exp.allocate_interaction_workspace(2).unwrap();
+
+        exp.explain_interactions_block_into(te_view.into(), &mut out_ref, &pool_2t)
+            .unwrap();
+        exp.explain_interactions_block_seq_with_workspace_into(
+            te_view.into(),
+            &mut out_seq,
+            &mut ws_1t,
+        )
+        .unwrap();
+        exp.explain_interactions_block_with_workspace_into(
+            te_view.into(),
+            &mut out_par,
+            &mut ws_2t,
+            &pool_2t,
+        )
+        .unwrap();
+
+        for ((&a, &b), &c) in out_seq.iter().zip(&out_par).zip(&out_ref) {
+            assert_eq!(a.to_bits(), c.to_bits());
+            assert_eq!(b.to_bits(), c.to_bits());
+        }
+
+        // Single-row f32 interaction helper matches block row 0 bit-for-bit.
+        let mut row0_f32 = vec![0.0_f64; row_stride];
+        exp.explain_interactions_row_f32_into(&x_te[..n_cols], &mut row0_f32)
+            .unwrap();
+        for (&a, &b) in row0_f32.iter().zip(&out_ref[..row_stride]) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
+}
