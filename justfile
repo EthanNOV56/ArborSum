@@ -63,9 +63,9 @@ miri:
 miri-avx2:
     RUSTFLAGS="-C target-feature=+avx2" MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p arborsum-core --lib -- partition:: kernels::
 
-# Run Miri with strict provenance and AVX-512 enabled across arborsum-core partition and histogram SIMD kernels
+# Run Miri with strict provenance and AVX-512 enabled across arborsum-core partition, histogram, math, SHAP, and prediction SIMD kernels
 miri-avx512:
-    RUSTFLAGS="-C target-feature=+avx512f,+avx512dq,+avx512vl,+avx512bw,+fma" MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p arborsum-core --lib -- partition:: kernels::
+    RUSTFLAGS="-C target-feature=+avx512f,+avx512dq,+avx512vl,+avx512bw,+fma" MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p arborsum-core --lib -- partition:: kernels:: tree::predict
 
 # Build the optimized release benchmark and differential oracle harness
 bench-build:
