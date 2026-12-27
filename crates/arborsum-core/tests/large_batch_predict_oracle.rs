@@ -2432,3 +2432,383 @@ fn compact_deep_tree_and_level6_permute_zero_ulp_oracle() {
         }
     }
 }
+
+/// Independent safe scalar oracle returning the terminal leaf ID of a [`FlatTree`].
+fn oracle_eval_tree_leaf_id(tree: &FlatTree, row: &[f64]) -> u32 {
+    let nodes = tree.nodes();
+    let mut idx = 0usize;
+    loop {
+        let node = &nodes[idx];
+        if node.is_leaf() {
+            return node.leaf_id();
+        }
+        let val = row[node.feature as usize];
+        let go_left = if val.is_nan() {
+            node.default_left()
+        } else if node.is_strict_lt() {
+            val < node.threshold()
+        } else {
+            val <= node.threshold()
+        };
+        idx = if go_left {
+            node.left_child as usize
+        } else {
+            node.right_child() as usize
+        };
+    }
+}
+
+/// Builds a validated numerical [`FlatTree`] with exact `target_depth` and exact `target_leaves`
+/// (`nodes.len() == 2 * target_leaves - 1`), supporting all frontier density regimes up to
+/// `d = 20` and `> 20,000` nodes.
+#[allow(clippy::too_many_arguments)]
+fn build_exact_sized_deep_tree(
+    rng: &mut Xoshiro256PlusPlus,
+    n_features: usize,
+    target_depth: usize,
+    target_leaves: usize,
+    cmp: CmpMode,
+    def: DefaultDir,
+    thresholds: &[f64],
+    leaf_scale: f64,
+) -> FlatTree {
+    struct Tmp {
+        is_leaf: bool,
+        feature: u32,
+        threshold: f64,
+        default_left: bool,
+        strict_lt: bool,
+        left: usize,
+        right: usize,
+        leaf_value: f64,
+        depth: usize,
+    }
+
+    let mut nodes = vec![Tmp {
+        is_leaf: true,
+        feature: 0,
+        threshold: 0.0,
+        default_left: true,
+        strict_lt: false,
+        left: 0,
+        right: 0,
+        leaf_value: 0.0,
+        depth: 0,
+    }];
+    let mut active_leaves = vec![0usize];
+    let mut split_counter = 0usize;
+    let mut reached_depth = false;
+
+    while active_leaves.len() < target_leaves {
+        // Drive one spine all the way to `target_depth` first, then expand breadth-first /
+        // pseudo-randomly so both dense (depth-6 frontier == 64) and sparse trees are covered.
+        let pick_pos = if !reached_depth {
+            active_leaves
+                .iter()
+                .enumerate()
+                .max_by_key(|&(_, &ni)| nodes[ni].depth)
+                .map(|(p, _)| p)
+                .unwrap()
+        } else {
+            let mut chosen = None;
+            for _ in 0..8 {
+                let p = (rng.next_u64() as usize) % active_leaves.len();
+                if nodes[active_leaves[p]].depth < target_depth {
+                    chosen = Some(p);
+                    break;
+                }
+            }
+            match chosen {
+                Some(p) => p,
+                None => match active_leaves
+                    .iter()
+                    .position(|&ni| nodes[ni].depth < target_depth)
+                {
+                    Some(p) => p,
+                    None => break,
+                },
+            }
+        };
+
+        let ni = active_leaves.swap_remove(pick_pos);
+        let d = nodes[ni].depth;
+        if d + 1 == target_depth {
+            reached_depth = true;
+        }
+        let left = nodes.len();
+        let right = left + 1;
+        let feat = ((rng.next_u64() as usize) % n_features) as u32;
+        let threshold = thresholds[(rng.next_u64() as usize) % thresholds.len()];
+        let default_left = match def {
+            DefaultDir::AllLeft => true,
+            DefaultDir::AllRight => false,
+            DefaultDir::Mixed => (rng.next_u64() & 1) == 0,
+        };
+        let strict_lt = match cmp {
+            CmpMode::Le => false,
+            CmpMode::Lt => true,
+            CmpMode::Mixed => (split_counter & 1) == 0,
+        };
+        split_counter += 1;
+
+        nodes[ni].is_leaf = false;
+        nodes[ni].feature = feat;
+        nodes[ni].threshold = threshold;
+        nodes[ni].default_left = default_left;
+        nodes[ni].strict_lt = strict_lt;
+        nodes[ni].left = left;
+        nodes[ni].right = right;
+
+        for _ in 0..2 {
+            nodes.push(Tmp {
+                is_leaf: true,
+                feature: 0,
+                threshold: 0.0,
+                default_left: true,
+                strict_lt: false,
+                left: 0,
+                right: 0,
+                leaf_value: (rng.next_f64() - 0.5) * 2.0 * leaf_scale,
+                depth: d + 1,
+            });
+        }
+        active_leaves.push(left);
+        active_leaves.push(right);
+    }
+
+    let mut leaf_id = 0u32;
+    let flat: Vec<TreeNode> = nodes
+        .iter()
+        .map(|n| {
+            let depth_u8 = n.depth.min(usize::from(u8::MAX)) as u8;
+            if n.is_leaf {
+                let id = leaf_id;
+                leaf_id += 1;
+                TreeNode::leaf(n.leaf_value, id, depth_u8)
+            } else {
+                TreeNode::numerical_split_with_flags(
+                    n.feature,
+                    n.threshold,
+                    n.left as u32,
+                    n.right as u32,
+                    n.default_left,
+                    n.strict_lt,
+                    false,
+                    depth_u8,
+                )
+            }
+        })
+        .collect();
+    FlatTree::try_new(n_features, &flat, None, Vec::new()).unwrap()
+}
+
+/// Verifies `0`-ULP `single == seq == 1T == NT` parity across `d in {6, 12, 15, 16, 20}` and
+/// exact node-count boundaries straddling `4095, 4096, 8179, 16384, 20000` for BOTH
+/// `predict_block_*` (RM + CM) and `predict_leaf_matrix_*` (both mixed-depth and `d > 6`-only
+/// Hybrid Top-6 + `CompactNodeF32` paths), plus zero-allocation verification.
+#[test]
+fn deep_compact_16k_and_hybrid_leaf_matrix_zero_ulp_and_zero_alloc_oracle() {
+    let _guard = shared_test_guard();
+    let mut rng = Xoshiro256PlusPlus::from_seed(0xD16C_0A9A_0007);
+    const N_COLS: usize = 24;
+    let thresholds = [
+        -2.5,
+        -1.0,
+        -0.333_333_333_333_333_3,
+        -1e-9,
+        -0.0,
+        0.0,
+        f64::from(f32::from_bits(1)),
+        0.333_333_333_333_333_3,
+        1.0,
+        2.5,
+        f64::INFINITY,
+    ];
+
+    // Full binary trees have odd node count `2 * leaves - 1`:
+    // Native covers exact boundaries 127 (d=6), 4095 (d=12), 4097 (d=12 > 4096),
+    // 8179 (d=15/et-d16 scale), 16383 (d=16 <= 16384), and 20001 (d=20 > 16384 fallback).
+    let specs: &[(usize, usize, CmpMode, DefaultDir)] = if cfg!(miri) {
+        &[
+            (6, 32, CmpMode::Le, DefaultDir::AllLeft),
+            (12, 128, CmpMode::Lt, DefaultDir::AllRight),
+            (15, 256, CmpMode::Mixed, DefaultDir::Mixed),
+            (16, 257, CmpMode::Le, DefaultDir::Mixed),
+            (20, 301, CmpMode::Mixed, DefaultDir::AllRight),
+        ]
+    } else {
+        &[
+            (6, 64, CmpMode::Le, DefaultDir::AllLeft),
+            (12, 2048, CmpMode::Le, DefaultDir::AllLeft), // 4095 nodes
+            (12, 2049, CmpMode::Lt, DefaultDir::AllRight), // 4097 nodes (> 4096)
+            (15, 4090, CmpMode::Mixed, DefaultDir::Mixed), // 8179 nodes (et-d16 size)
+            (16, 8192, CmpMode::Le, DefaultDir::Mixed),   // 16383 nodes (<= 16384 compact)
+            (20, 10_001, CmpMode::Mixed, DefaultDir::AllRight), // 20001 nodes (> 16384 fallback)
+        ]
+    };
+
+    let all_trees: Vec<FlatTree> = specs
+        .iter()
+        .map(|&(d, leaves, cmp, def)| {
+            let t = build_exact_sized_deep_tree(
+                &mut rng,
+                N_COLS,
+                d,
+                leaves,
+                cmp,
+                def,
+                &thresholds,
+                0.5,
+            );
+            assert_eq!(t.max_depth() as usize, d);
+            assert_eq!(t.nodes().len(), 2 * leaves - 1);
+            t
+        })
+        .collect();
+    let deep_only_trees: Vec<FlatTree> = all_trees
+        .iter()
+        .filter(|t| t.max_depth() > 6)
+        .cloned()
+        .collect();
+
+    let ens_mixed =
+        TreeEnsemble::try_new(N_COLS, vec![0.125], PostTransform::Identity, all_trees).unwrap();
+    let ens_deep_only = TreeEnsemble::try_new(
+        N_COLS,
+        vec![-0.25],
+        PostTransform::Identity,
+        deep_only_trees,
+    )
+    .unwrap();
+
+    let pool1 = ThreadPool::new(1).unwrap();
+    let pool4 = ThreadPool::new(if cfg!(miri) { 2 } else { 4 }).unwrap();
+
+    // Include both fallback (< compact_deep_min_rows) and compact (>= 1024) batch sizes.
+    let batch_sizes: &[usize] = if cfg!(miri) {
+        &[17, 33]
+    } else {
+        &[65, 257, 1025]
+    };
+    let max_b = *batch_sizes.iter().max().unwrap();
+
+    for &has_nan in &[false, true] {
+        let mut x32 = vec![0.0_f32; max_b * N_COLS];
+        for (idx, slot) in x32.iter_mut().enumerate() {
+            let u = rng.next_f64();
+            *slot = if has_nan && (idx % 37 == 0) {
+                f32::NAN
+            } else if idx % 19 == 0 {
+                -0.0_f32
+            } else if idx % 23 == 0 {
+                f32::from_bits(1)
+            } else {
+                ((u - 0.5) * 6.0) as f32
+            };
+        }
+        let x64: Vec<f64> = x32.iter().map(|&v| f64::from(v)).collect();
+
+        for (label, ens) in [("mixed", &ens_mixed), ("deep_only", &ens_deep_only)] {
+            let n_trees = ens.num_trees();
+            let trees = ens.flat_trees().unwrap();
+            let mut pred_oracle_full = vec![0.0_f64; max_b];
+            let mut lm_oracle_full = vec![0u32; max_b * n_trees];
+            for r in 0..max_b {
+                let row64 = &x64[r * N_COLS..(r + 1) * N_COLS];
+                pred_oracle_full[r] = oracle_eval_ensemble_row(ens, row64, true)[0];
+                for (t_idx, tree) in trees.iter().enumerate() {
+                    lm_oracle_full[r * n_trees + t_idx] = oracle_eval_tree_leaf_id(tree, row64);
+                }
+            }
+
+            for &b in batch_sizes {
+                let rm = &x32[..b * N_COLS];
+                let rv = RowMajorView::try_new(rm, b, N_COLS).unwrap();
+                let cm_buf = to_col_major(rm, b, N_COLS, b, 0.0_f32);
+                let cv = ColMajorView::try_new(&cm_buf, b, N_COLS).unwrap();
+                let pred_oracle = &pred_oracle_full[..b];
+                let lm_oracle = &lm_oracle_full[..b * n_trees];
+
+                for (layout, block) in [
+                    ("rm", RowBlockView::from(rv)),
+                    ("cm", RowBlockView::from(cv)),
+                ] {
+                    let mut p_seq = vec![f64::NAN; b];
+                    let mut p_1t = vec![f64::NAN; b];
+                    let mut p_nt = vec![f64::NAN; b];
+                    ens.predict_block_seq_into(block, true, &mut p_seq).unwrap();
+                    ens.predict_block_into(block, true, &mut p_1t, &pool1)
+                        .unwrap();
+                    ens.predict_block_into(block, true, &mut p_nt, &pool4)
+                        .unwrap();
+                    let tag = format!("{label} {layout} B={b} nan={has_nan}");
+                    assert_bits_eq(&p_seq, pred_oracle, &format!("{tag} pred seq"));
+                    assert_bits_eq(&p_1t, pred_oracle, &format!("{tag} pred 1T"));
+                    assert_bits_eq(&p_nt, pred_oracle, &format!("{tag} pred NT"));
+
+                    let mut l_seq = vec![u32::MAX; b * n_trees];
+                    let mut l_1t = vec![u32::MAX; b * n_trees];
+                    let mut l_nt = vec![u32::MAX; b * n_trees];
+                    ens.predict_leaf_matrix_seq_into(block, &mut l_seq).unwrap();
+                    ens.predict_leaf_matrix_into(block, &mut l_1t, &pool1)
+                        .unwrap();
+                    ens.predict_leaf_matrix_into(block, &mut l_nt, &pool4)
+                        .unwrap();
+                    assert_eq!(l_seq, lm_oracle, "{tag} leaf_matrix seq");
+                    assert_eq!(l_1t, lm_oracle, "{tag} leaf_matrix 1T");
+                    assert_eq!(l_nt, lm_oracle, "{tag} leaf_matrix NT");
+                }
+            }
+        }
+    }
+
+    // Zero-allocation check on deep compact + Hybrid LeafMatrix paths (`1T` and `NT`).
+    #[cfg(not(miri))]
+    {
+        drop(_guard);
+        let _ex_guard = counting_alloc::exclusive_guard();
+        let b = 1024usize;
+        let mut x32 = vec![0.0_f32; b * N_COLS];
+        for (i, slot) in x32.iter_mut().enumerate() {
+            *slot = ((i % 97) as f32 - 48.0) * 0.05;
+        }
+        let rv = RowMajorView::try_new(&x32, b, N_COLS).unwrap();
+        let block = RowBlockView::from(rv);
+        let mut out_pred = vec![0.0_f64; b];
+        let mut out_lm = vec![0u32; b * ens_deep_only.num_trees()];
+
+        // Warm pools once before starting zero-alloc counter.
+        ens_deep_only
+            .predict_block_into(block, true, &mut out_pred, &pool4)
+            .unwrap();
+        ens_deep_only
+            .predict_leaf_matrix_into(block, &mut out_lm, &pool4)
+            .unwrap();
+
+        counting_alloc::reset_and_start();
+        ens_deep_only
+            .predict_block_seq_into(block, true, &mut out_pred)
+            .unwrap();
+        ens_deep_only
+            .predict_block_into(block, true, &mut out_pred, &pool1)
+            .unwrap();
+        ens_deep_only
+            .predict_block_into(block, true, &mut out_pred, &pool4)
+            .unwrap();
+        ens_deep_only
+            .predict_leaf_matrix_seq_into(block, &mut out_lm)
+            .unwrap();
+        ens_deep_only
+            .predict_leaf_matrix_into(block, &mut out_lm, &pool1)
+            .unwrap();
+        ens_deep_only
+            .predict_leaf_matrix_into(block, &mut out_lm, &pool4)
+            .unwrap();
+        let (allocs, reallocs) = counting_alloc::stop_and_read();
+        assert_eq!(
+            (allocs, reallocs),
+            (0, 0),
+            "deep compact predict + hybrid leaf_matrix must perform zero heap allocations"
+        );
+    }
+}
