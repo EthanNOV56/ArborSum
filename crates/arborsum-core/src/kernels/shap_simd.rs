@@ -11,8 +11,8 @@
 //!     [`eval_linear_hot_tree_simd`] (`NQ in {1, 2, 4, 8}`),
 //!     [`eval_linear_hot_interactions_simd`] (`NQ in {1, 2, 4, 8}`),
 //!     [`shap_quad_hadamard_into`], [`shap_quad_scale_mul_into`], [`shap_quad_scale_into`],
-//!     [`shap_quad_add_in_place`], [`shap_vec_outer_init`], [`pd_poly_extend_cold`], and
-//!     [`shap_inter_propagate_ancestors`] for `nq in {1, 2, 4, 8}`.
+//!     [`shap_quad_add_in_place`], [`shap_quad_scale_add_in_place`], [`shap_vec_outer_init`],
+//!     [`pd_poly_extend_cold`], and [`shap_inter_propagate_ancestors`] for `nq in {1, 2, 4, 8}`.
 //!   - **`<= 1e-14` relative tolerance (FMA-fused or SIMD-width-dependent reduction order):**
 //!     [`eval_oblivious_linear_vec_simd`], [`shap_vec_contract_quad_add`] (`0`-ULP for `nq == 1`,
 //!     `<= 1e-14` relative for `nq >= 2` due to vertical SIMD FMAs),
@@ -655,392 +655,6 @@ mod scalar {
         }
     }
 
-    struct HotBatch4Ctx<'a, const NQ: usize> {
-        nodes: &'a [LinearSimdNode<NQ>],
-        rep_cold_quad: &'a [f64],
-        rule: &'a FixedGlSimdRule<NQ>,
-        x_local_batch4: &'a [[f64; 4]],
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    #[inline(always)]
-    fn eval_hot_batch4_cold<const NQ: usize, const LOCAL_OUT: bool>(
-        ctx: &HotBatch4Ctx<'_, NQ>,
-        child_id: u32,
-        leaf_val: f64,
-        z_e: f64,
-        z_zero: bool,
-        group_mask: u8,
-        feat_o: u64,
-        p_parent: &[f64; NQ],
-        b_outs: &mut [[f64; NQ]; 4],
-        phi_outs: &mut [&mut [f64]; 4],
-    ) {
-        if z_zero {
-            let mut m = group_mask;
-            while m != 0 {
-                let r = m.trailing_zeros() as usize;
-                m &= m - 1;
-                b_outs[r] = [0.0_f64; NQ];
-            }
-            return;
-        }
-        if child_id == u32::MAX {
-            let vz = leaf_val * z_e;
-            let mut b_leaf = [0.0_f64; NQ];
-            for q in 0..NQ {
-                b_leaf[q] = p_parent[q] * vz;
-            }
-            let mut m = group_mask;
-            while m != 0 {
-                let r = m.trailing_zeros() as usize;
-                m &= m - 1;
-                b_outs[r] = b_leaf;
-            }
-        } else {
-            let mut p_child = [0.0_f64; NQ];
-            for q in 0..NQ {
-                p_child[q] = p_parent[q] * z_e;
-            }
-            eval_hot_batch4_node::<NQ, LOCAL_OUT, true>(
-                ctx,
-                child_id as usize,
-                group_mask,
-                feat_o,
-                &p_child,
-                b_outs,
-                phi_outs,
-            );
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn eval_hot_batch4_node<const NQ: usize, const LOCAL_OUT: bool, const HAS_REP: bool>(
-        ctx: &HotBatch4Ctx<'_, NQ>,
-        id: usize,
-        group_mask: u8,
-        feat_o: u64,
-        p_node: &[f64; NQ],
-        b_outs: &mut [[f64; NQ]; 4],
-        phi_outs: &mut [&mut [f64]; 4],
-    ) {
-        let n = &ctx.nodes[id];
-        let lf = usize::from(n.local_feat);
-
-        if HAS_REP && ((feat_o >> lf) & 1) == 0 {
-            eval_hot_batch4_cold::<NQ, LOCAL_OUT>(
-                ctx,
-                n.child[0],
-                n.leaf_val[0],
-                n.r_child[0],
-                (n.flags & LIN_SIMD_FLAG_LEFT_Z_ZERO) != 0,
-                group_mask,
-                feat_o,
-                p_node,
-                b_outs,
-                phi_outs,
-            );
-            let mut b_right = [[0.0_f64; NQ]; 4];
-            eval_hot_batch4_cold::<NQ, LOCAL_OUT>(
-                ctx,
-                n.child[1],
-                n.leaf_val[1],
-                n.r_child[1],
-                (n.flags & LIN_SIMD_FLAG_RIGHT_Z_ZERO) != 0,
-                group_mask,
-                feat_o,
-                p_node,
-                &mut b_right,
-                phi_outs,
-            );
-            let mut m = group_mask;
-            while m != 0 {
-                let r = m.trailing_zeros() as usize;
-                m &= m - 1;
-                for q in 0..NQ {
-                    b_outs[r][q] += b_right[r][q];
-                }
-            }
-            return;
-        }
-
-        let x4 = &ctx.x_local_batch4[lf];
-        let mut go_left_mask = 0u8;
-        let mut m = group_mask;
-        while m != 0 {
-            let r = m.trailing_zeros() as usize;
-            m &= m - 1;
-            if n.eval_goes_left(x4[r]) {
-                go_left_mask |= 1u8 << r;
-            }
-        }
-        let dir_masks = [go_left_mask, group_mask & !go_left_mask];
-        let out_idx = if LOCAL_OUT { lf } else { n.feature as usize };
-        let two_leaf_unrep =
-            (!HAS_REP || n.rep_offset == u32::MAX) && (n.child[0] & n.child[1]) == u32::MAX;
-
-        for (hot_dir, &m_dir) in dir_masks.iter().enumerate() {
-            if m_dir == 0 {
-                continue;
-            }
-            let cold_dir = hot_dir ^ 1;
-            let hot_child = n.child[hot_dir];
-            let cold_child = n.child[cold_dir];
-            let hot_p_mult = &n.hot_p_mult[hot_dir];
-            let z_cold = n.r_child[cold_dir];
-            let cold_z_zero = ((n.flags >> (2 + cold_dir)) & 1) != 0;
-
-            if two_leaf_unrep {
-                let hot_val = n.leaf_val[hot_dir];
-                let mut b_val = [0.0_f64; NQ];
-                for q in 0..NQ {
-                    b_val[q] = (p_node[q] * hot_p_mult[q]) * hot_val;
-                }
-                let mut phi_delta = contract_quad_exact::<NQ>(&n.hot_delta[hot_dir], &b_val);
-                if !cold_z_zero {
-                    let vz = n.leaf_val[cold_dir] * z_cold;
-                    let mut pvz = [0.0_f64; NQ];
-                    for q in 0..NQ {
-                        let t = p_node[q] * vz;
-                        pvz[q] = t;
-                        b_val[q] += t * ctx.rule.one_minus_u[q];
-                    }
-                    phi_delta -= sum_quad_exact::<NQ>(&pvz);
-                }
-                let mut mm = m_dir;
-                while mm != 0 {
-                    let r = mm.trailing_zeros() as usize;
-                    mm &= mm - 1;
-                    b_outs[r] = b_val;
-                    phi_outs[r][out_idx] += phi_delta;
-                }
-                continue;
-            }
-
-            let mut phi_deltas = [0.0_f64; 4];
-            if hot_child == u32::MAX {
-                let hot_val = n.leaf_val[hot_dir];
-                let mut b_hot = [0.0_f64; NQ];
-                for q in 0..NQ {
-                    b_hot[q] = (p_node[q] * hot_p_mult[q]) * hot_val;
-                }
-                let d_hot = contract_quad_exact::<NQ>(&n.hot_delta[hot_dir], &b_hot);
-                let mut mm = m_dir;
-                while mm != 0 {
-                    let r = mm.trailing_zeros() as usize;
-                    mm &= mm - 1;
-                    b_outs[r] = b_hot;
-                    phi_deltas[r] = d_hot;
-                }
-            } else {
-                let mut p_child = [0.0_f64; NQ];
-                for q in 0..NQ {
-                    p_child[q] = p_node[q] * hot_p_mult[q];
-                }
-                eval_hot_batch4_node::<NQ, LOCAL_OUT, HAS_REP>(
-                    ctx,
-                    hot_child as usize,
-                    m_dir,
-                    feat_o,
-                    &p_child,
-                    b_outs,
-                    phi_outs,
-                );
-                let mut mm = m_dir;
-                while mm != 0 {
-                    let r = mm.trailing_zeros() as usize;
-                    mm &= mm - 1;
-                    phi_deltas[r] = contract_quad_exact::<NQ>(&n.hot_delta[hot_dir], &b_outs[r]);
-                }
-            }
-
-            if cold_z_zero {
-                let mut mm = m_dir;
-                while mm != 0 {
-                    let r = mm.trailing_zeros() as usize;
-                    mm &= mm - 1;
-                    phi_outs[r][out_idx] += phi_deltas[r];
-                }
-                continue;
-            }
-
-            let cold_feat_o = if HAS_REP {
-                feat_o & !(1u64 << lf)
-            } else {
-                feat_o
-            };
-
-            if !HAS_REP || n.rep_offset == u32::MAX {
-                if cold_child == u32::MAX {
-                    let vz = n.leaf_val[cold_dir] * z_cold;
-                    let mut pvz = [0.0_f64; NQ];
-                    let mut b_cold_leaf = [0.0_f64; NQ];
-                    for q in 0..NQ {
-                        let t = p_node[q] * vz;
-                        pvz[q] = t;
-                        b_cold_leaf[q] = t * ctx.rule.one_minus_u[q];
-                    }
-                    let sub_d = sum_quad_exact::<NQ>(&pvz);
-                    let mut mm = m_dir;
-                    while mm != 0 {
-                        let r = mm.trailing_zeros() as usize;
-                        mm &= mm - 1;
-                        for q in 0..NQ {
-                            b_outs[r][q] += b_cold_leaf[q];
-                        }
-                        phi_deltas[r] -= sub_d;
-                    }
-                } else {
-                    let mut p_child = [0.0_f64; NQ];
-                    for q in 0..NQ {
-                        p_child[q] = (p_node[q] * z_cold) * ctx.rule.one_minus_u[q];
-                    }
-                    let mut b_cold = [[0.0_f64; NQ]; 4];
-                    eval_hot_batch4_node::<NQ, LOCAL_OUT, HAS_REP>(
-                        ctx,
-                        cold_child as usize,
-                        m_dir,
-                        cold_feat_o,
-                        &p_child,
-                        &mut b_cold,
-                        phi_outs,
-                    );
-                    let mut mm = m_dir;
-                    while mm != 0 {
-                        let r = mm.trailing_zeros() as usize;
-                        mm &= mm - 1;
-                        phi_deltas[r] +=
-                            contract_quad_exact::<NQ>(&ctx.rule.neg_inv_one_minus_u, &b_cold[r]);
-                        for q in 0..NQ {
-                            b_outs[r][q] += b_cold[r][q];
-                        }
-                    }
-                }
-            } else {
-                let off = n.rep_offset as usize;
-                let z_new = ctx.rep_cold_quad[off] * z_cold;
-                let cold_p_scale = &ctx.rep_cold_quad[off + 1..off + 1 + NQ];
-                let delta_cold = &ctx.rep_cold_quad[off + 1 + NQ..off + 1 + 2 * NQ];
-                if cold_child == u32::MAX {
-                    let vz_new = z_new * n.leaf_val[cold_dir];
-                    let mut b_cold_leaf = [0.0_f64; NQ];
-                    for q in 0..NQ {
-                        b_cold_leaf[q] = (p_node[q] * vz_new) * cold_p_scale[q];
-                    }
-                    let add_d = contract_quad_exact::<NQ>(delta_cold, &b_cold_leaf);
-                    let mut mm = m_dir;
-                    while mm != 0 {
-                        let r = mm.trailing_zeros() as usize;
-                        mm &= mm - 1;
-                        phi_deltas[r] += add_d;
-                        for q in 0..NQ {
-                            b_outs[r][q] += b_cold_leaf[q];
-                        }
-                    }
-                } else {
-                    let mut p_child = [0.0_f64; NQ];
-                    for q in 0..NQ {
-                        p_child[q] = (p_node[q] * z_new) * cold_p_scale[q];
-                    }
-                    let mut b_cold = [[0.0_f64; NQ]; 4];
-                    eval_hot_batch4_node::<NQ, LOCAL_OUT, true>(
-                        ctx,
-                        cold_child as usize,
-                        m_dir,
-                        cold_feat_o,
-                        &p_child,
-                        &mut b_cold,
-                        phi_outs,
-                    );
-                    let mut mm = m_dir;
-                    while mm != 0 {
-                        let r = mm.trailing_zeros() as usize;
-                        mm &= mm - 1;
-                        phi_deltas[r] += contract_quad_exact::<NQ>(delta_cold, &b_cold[r]);
-                        for q in 0..NQ {
-                            b_outs[r][q] += b_cold[r][q];
-                        }
-                    }
-                }
-            }
-
-            let mut mm = m_dir;
-            while mm != 0 {
-                let r = mm.trailing_zeros() as usize;
-                mm &= mm - 1;
-                phi_outs[r][out_idx] += phi_deltas[r];
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn eval_linear_hot_tree_batch4<const NQ: usize>(
-        nodes: &[LinearSimdNode<NQ>],
-        rep_cold_quad: &[f64],
-        self_nested_mask: u64,
-        rule: &FixedGlSimdRule<NQ>,
-        x_local_batch4: &[[f64; 4]],
-        local_out: bool,
-        phi_outs: &mut [&mut [f64]; 4],
-    ) {
-        if nodes.is_empty() {
-            return;
-        }
-        let ctx = HotBatch4Ctx {
-            nodes,
-            rep_cold_quad,
-            rule,
-            x_local_batch4,
-        };
-        let mut b_roots = [[0.0_f64; NQ]; 4];
-        match (local_out, self_nested_mask != 0) {
-            (false, false) => {
-                eval_hot_batch4_node::<NQ, false, false>(
-                    &ctx,
-                    0,
-                    0x0F,
-                    u64::MAX,
-                    &rule.w,
-                    &mut b_roots,
-                    phi_outs,
-                );
-            }
-            (false, true) => {
-                eval_hot_batch4_node::<NQ, false, true>(
-                    &ctx,
-                    0,
-                    0x0F,
-                    u64::MAX,
-                    &rule.w,
-                    &mut b_roots,
-                    phi_outs,
-                );
-            }
-            (true, false) => {
-                eval_hot_batch4_node::<NQ, true, false>(
-                    &ctx,
-                    0,
-                    0x0F,
-                    u64::MAX,
-                    &rule.w,
-                    &mut b_roots,
-                    phi_outs,
-                );
-            }
-            (true, true) => {
-                eval_hot_batch4_node::<NQ, true, true>(
-                    &ctx,
-                    0,
-                    0x0F,
-                    u64::MAX,
-                    &rule.w,
-                    &mut b_roots,
-                    phi_outs,
-                );
-            }
-        }
-    }
-
     #[inline]
     pub(super) fn quad_hadamard_into(dst: &mut [f64], a: &[f64], b: &[f64]) {
         for ((d, &av), &bv) in dst.iter_mut().zip(a).zip(b) {
@@ -1066,6 +680,13 @@ mod scalar {
     pub(super) fn quad_add_in_place(dst: &mut [f64], rhs: &[f64]) {
         for (d, &rv) in dst.iter_mut().zip(rhs) {
             *d += rv;
+        }
+    }
+
+    #[inline]
+    pub(super) fn quad_scale_add_in_place(dst: &mut [f64], alpha: f64, src: &[f64]) {
+        for (d, &sv) in dst.iter_mut().zip(src) {
+            *d += sv * alpha;
         }
     }
 
@@ -3556,15 +3177,14 @@ mod simd_x86 {
     // =========================================================================
     pub(super) mod avx2 {
         use core::arch::x86_64::{
-            __m128d, __m256d, __m256i, _CMP_LE_OQ, _CMP_LT_OQ, _CMP_UNORD_Q, _mm_add_pd,
-            _mm_cvtsd_f64, _mm_fmadd_pd, _mm_fnmadd_pd, _mm_hadd_pd, _mm_loadu_pd, _mm_mul_pd,
-            _mm_set_pd, _mm_set1_pd, _mm_setzero_pd, _mm_storeu_pd, _mm_sub_pd, _mm_unpackhi_pd,
-            _mm256_add_epi8, _mm256_add_pd, _mm256_and_si256, _mm256_andnot_si256,
-            _mm256_castpd256_pd128, _mm256_castsi256_si128, _mm256_cmp_pd, _mm256_cvtepi32_pd,
-            _mm256_extractf128_pd, _mm256_fmadd_pd, _mm256_fnmadd_pd, _mm256_hadd_pd,
-            _mm256_loadu_pd, _mm256_loadu_si256, _mm256_movemask_pd, _mm256_mul_pd, _mm256_or_pd,
-            _mm256_or_si256, _mm256_permute2f128_pd, _mm256_permutevar8x32_epi32, _mm256_sad_epu8,
-            _mm256_set_pd, _mm256_set1_epi8, _mm256_set1_epi64x, _mm256_set1_pd, _mm256_setr_epi8,
+            __m128d, __m256d, __m256i, _mm_add_pd, _mm_cvtsd_f64, _mm_fmadd_pd, _mm_fnmadd_pd,
+            _mm_hadd_pd, _mm_loadu_pd, _mm_mul_pd, _mm_set_pd, _mm_set1_pd, _mm_setzero_pd,
+            _mm_storeu_pd, _mm_sub_pd, _mm_unpackhi_pd, _mm256_add_epi8, _mm256_add_pd,
+            _mm256_and_si256, _mm256_andnot_si256, _mm256_castpd256_pd128, _mm256_castsi256_si128,
+            _mm256_cvtepi32_pd, _mm256_extractf128_pd, _mm256_fmadd_pd, _mm256_fnmadd_pd,
+            _mm256_hadd_pd, _mm256_loadu_pd, _mm256_loadu_si256, _mm256_mul_pd, _mm256_or_si256,
+            _mm256_permute2f128_pd, _mm256_permutevar8x32_epi32, _mm256_sad_epu8, _mm256_set_pd,
+            _mm256_set1_epi8, _mm256_set1_epi64x, _mm256_set1_pd, _mm256_setr_epi8,
             _mm256_setr_epi32, _mm256_setzero_pd, _mm256_setzero_si256, _mm256_shuffle_epi8,
             _mm256_srli_epi16, _mm256_storeu_pd, _mm256_storeu_si256, _mm256_sub_pd,
             _mm256_unpackhi_pd, _mm256_unpacklo_pd,
@@ -3592,28 +3212,6 @@ mod simd_x86 {
             // SAFETY: `sub` has length 4 (`32` writable bytes with exclusive 32-byte provenance);
             // `_mm256_storeu_si256` requires no alignment beyond 1 byte.
             unsafe { _mm256_storeu_si256(ptr, v) };
-        }
-
-        #[inline]
-        #[target_feature(enable = "avx2,fma")]
-        pub(in crate::kernels::shap_simd) fn eval_goes_left_mask4<const NQ: usize>(
-            n: &LinearSimdNode<NQ>,
-            x4: &[f64; 4],
-            group_mask: u8,
-        ) -> u8 {
-            let vx = load_f64x4(x4, 0);
-            let vt = _mm256_set1_pd(n.threshold);
-            let cmp = if (n.flags & LIN_SIMD_FLAG_STRICT_LT) != 0 {
-                _mm256_cmp_pd::<_CMP_LT_OQ>(vx, vt)
-            } else {
-                _mm256_cmp_pd::<_CMP_LE_OQ>(vx, vt)
-            };
-            let gl = if (n.flags & LIN_SIMD_FLAG_DEFAULT_LEFT) != 0 {
-                _mm256_or_pd(cmp, _mm256_cmp_pd::<_CMP_UNORD_Q>(vx, vt))
-            } else {
-                cmp
-            };
-            (_mm256_movemask_pd(gl) as u8) & group_mask
         }
 
         #[inline]
@@ -4369,1022 +3967,6 @@ mod simd_x86 {
             }
         }
 
-        // --- (a2) 4-Row Coalesced Linear Hot Tree (`NQ in {2, 4, 8}`, zero-FMA, 0-ULP) ---
-
-        struct HotBatch4CtxAvx2<'a, const NQ: usize> {
-            nodes: &'a [LinearSimdNode<NQ>],
-            rep_cold_quad: &'a [f64],
-            rule: &'a FixedGlSimdRule<NQ>,
-            x_local_batch4: &'a [[f64; 4]],
-        }
-
-        #[target_feature(enable = "avx2,fma")]
-        #[allow(clippy::too_many_arguments)]
-        fn eval_hot_batch4_nq2_cold<const NQ: usize, const LOCAL_OUT: bool>(
-            ctx: &HotBatch4CtxAvx2<'_, NQ>,
-            child_id: u32,
-            leaf_val: f64,
-            z_e: f64,
-            z_zero: bool,
-            group_mask: u8,
-            feat_o: u64,
-            p_parent: Q2,
-            b_outs: &mut [Q2; 4],
-            phi_outs: &mut [&mut [f64]; 4],
-        ) {
-            if z_zero {
-                let z = Q2(_mm_setzero_pd());
-                let mut m = group_mask;
-                while m != 0 {
-                    let r = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    b_outs[r] = z;
-                }
-                return;
-            }
-            if child_id == u32::MAX {
-                let b_leaf = Q2(_mm_mul_pd(p_parent.0, _mm_set1_pd(leaf_val * z_e)));
-                let mut m = group_mask;
-                while m != 0 {
-                    let r = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    b_outs[r] = b_leaf;
-                }
-            } else {
-                let p_child = Q2(_mm_mul_pd(p_parent.0, _mm_set1_pd(z_e)));
-                eval_hot_batch4_nq2::<NQ, LOCAL_OUT, true>(
-                    ctx,
-                    child_id as usize,
-                    group_mask,
-                    feat_o,
-                    p_child,
-                    b_outs,
-                    phi_outs,
-                );
-            }
-        }
-
-        #[target_feature(enable = "avx2,fma")]
-        #[allow(clippy::too_many_arguments)]
-        fn eval_hot_batch4_nq2<const NQ: usize, const LOCAL_OUT: bool, const HAS_REP: bool>(
-            ctx: &HotBatch4CtxAvx2<'_, NQ>,
-            id: usize,
-            group_mask: u8,
-            feat_o: u64,
-            p_node: Q2,
-            b_outs: &mut [Q2; 4],
-            phi_outs: &mut [&mut [f64]; 4],
-        ) {
-            let n = &ctx.nodes[id];
-            let lf = usize::from(n.local_feat);
-
-            if HAS_REP && ((feat_o >> lf) & 1) == 0 {
-                eval_hot_batch4_nq2_cold::<NQ, LOCAL_OUT>(
-                    ctx,
-                    n.child[0],
-                    n.leaf_val[0],
-                    n.r_child[0],
-                    (n.flags & LIN_SIMD_FLAG_LEFT_Z_ZERO) != 0,
-                    group_mask,
-                    feat_o,
-                    p_node,
-                    b_outs,
-                    phi_outs,
-                );
-                let z = Q2(_mm_setzero_pd());
-                let mut b_right = [z; 4];
-                eval_hot_batch4_nq2_cold::<NQ, LOCAL_OUT>(
-                    ctx,
-                    n.child[1],
-                    n.leaf_val[1],
-                    n.r_child[1],
-                    (n.flags & LIN_SIMD_FLAG_RIGHT_Z_ZERO) != 0,
-                    group_mask,
-                    feat_o,
-                    p_node,
-                    &mut b_right,
-                    phi_outs,
-                );
-                let mut m = group_mask;
-                while m != 0 {
-                    let r = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    b_outs[r] = Q2(_mm_add_pd(b_outs[r].0, b_right[r].0));
-                }
-                return;
-            }
-
-            let go_left_mask = eval_goes_left_mask4(n, &ctx.x_local_batch4[lf], group_mask);
-            let dir_masks = [go_left_mask, group_mask & !go_left_mask];
-            let out_idx = if LOCAL_OUT { lf } else { n.feature as usize };
-            let omu = load_f64x2(&ctx.rule.one_minus_u, 0);
-            let two_leaf_unrep =
-                (!HAS_REP || n.rep_offset == u32::MAX) && (n.child[0] & n.child[1]) == u32::MAX;
-
-            for (hot_dir, &m_dir) in dir_masks.iter().enumerate() {
-                if m_dir == 0 {
-                    continue;
-                }
-                let cold_dir = hot_dir ^ 1;
-                let hot_child = n.child[hot_dir];
-                let cold_child = n.child[cold_dir];
-                let hot_pm = load_f64x2(&n.hot_p_mult[hot_dir], 0);
-                let hot_d = load_f64x2(&n.hot_delta[hot_dir], 0);
-                let z_cold = n.r_child[cold_dir];
-                let cold_z_zero = ((n.flags >> (2 + cold_dir)) & 1) != 0;
-
-                if two_leaf_unrep {
-                    let mut b_val = _mm_mul_pd(
-                        _mm_mul_pd(p_node.0, hot_pm),
-                        _mm_set1_pd(n.leaf_val[hot_dir]),
-                    );
-                    let mut phi_delta = hsum2_exact(_mm_mul_pd(hot_d, b_val));
-                    if !cold_z_zero {
-                        let pvz = _mm_mul_pd(p_node.0, _mm_set1_pd(n.leaf_val[cold_dir] * z_cold));
-                        b_val = _mm_add_pd(b_val, _mm_mul_pd(pvz, omu));
-                        phi_delta -= hsum2_exact(pvz);
-                    }
-                    let bv = Q2(b_val);
-                    let mut mm = m_dir;
-                    while mm != 0 {
-                        let r = mm.trailing_zeros() as usize;
-                        mm &= mm - 1;
-                        b_outs[r] = bv;
-                        phi_outs[r][out_idx] += phi_delta;
-                    }
-                    continue;
-                }
-
-                let mut phi_deltas = [0.0_f64; 4];
-                if hot_child == u32::MAX {
-                    let b_hot = _mm_mul_pd(
-                        _mm_mul_pd(p_node.0, hot_pm),
-                        _mm_set1_pd(n.leaf_val[hot_dir]),
-                    );
-                    let d_hot = hsum2_exact(_mm_mul_pd(hot_d, b_hot));
-                    let bh = Q2(b_hot);
-                    let mut mm = m_dir;
-                    while mm != 0 {
-                        let r = mm.trailing_zeros() as usize;
-                        mm &= mm - 1;
-                        b_outs[r] = bh;
-                        phi_deltas[r] = d_hot;
-                    }
-                } else {
-                    let p_child = Q2(_mm_mul_pd(p_node.0, hot_pm));
-                    eval_hot_batch4_nq2::<NQ, LOCAL_OUT, HAS_REP>(
-                        ctx,
-                        hot_child as usize,
-                        m_dir,
-                        feat_o,
-                        p_child,
-                        b_outs,
-                        phi_outs,
-                    );
-                    let mut mm = m_dir;
-                    while mm != 0 {
-                        let r = mm.trailing_zeros() as usize;
-                        mm &= mm - 1;
-                        phi_deltas[r] = hsum2_exact(_mm_mul_pd(hot_d, b_outs[r].0));
-                    }
-                }
-
-                if cold_z_zero {
-                    let mut mm = m_dir;
-                    while mm != 0 {
-                        let r = mm.trailing_zeros() as usize;
-                        mm &= mm - 1;
-                        phi_outs[r][out_idx] += phi_deltas[r];
-                    }
-                    continue;
-                }
-
-                let cold_feat_o = if HAS_REP {
-                    feat_o & !(1u64 << lf)
-                } else {
-                    feat_o
-                };
-
-                if !HAS_REP || n.rep_offset == u32::MAX {
-                    if cold_child == u32::MAX {
-                        let pvz = _mm_mul_pd(p_node.0, _mm_set1_pd(n.leaf_val[cold_dir] * z_cold));
-                        let b_cl = _mm_mul_pd(pvz, omu);
-                        let sub_d = hsum2_exact(pvz);
-                        let mut mm = m_dir;
-                        while mm != 0 {
-                            let r = mm.trailing_zeros() as usize;
-                            mm &= mm - 1;
-                            b_outs[r] = Q2(_mm_add_pd(b_outs[r].0, b_cl));
-                            phi_deltas[r] -= sub_d;
-                        }
-                    } else {
-                        let p_child =
-                            Q2(_mm_mul_pd(_mm_mul_pd(p_node.0, _mm_set1_pd(z_cold)), omu));
-                        let z = Q2(_mm_setzero_pd());
-                        let mut b_cold = [z; 4];
-                        eval_hot_batch4_nq2::<NQ, LOCAL_OUT, HAS_REP>(
-                            ctx,
-                            cold_child as usize,
-                            m_dir,
-                            cold_feat_o,
-                            p_child,
-                            &mut b_cold,
-                            phi_outs,
-                        );
-                        let neg_inv = load_f64x2(&ctx.rule.neg_inv_one_minus_u, 0);
-                        let mut mm = m_dir;
-                        while mm != 0 {
-                            let r = mm.trailing_zeros() as usize;
-                            mm &= mm - 1;
-                            phi_deltas[r] += hsum2_exact(_mm_mul_pd(neg_inv, b_cold[r].0));
-                            b_outs[r] = Q2(_mm_add_pd(b_outs[r].0, b_cold[r].0));
-                        }
-                    }
-                } else {
-                    let off = n.rep_offset as usize;
-                    let z_new = ctx.rep_cold_quad[off] * z_cold;
-                    let cps = load_f64x2(ctx.rep_cold_quad, off + 1);
-                    let dc = load_f64x2(ctx.rep_cold_quad, off + 1 + NQ);
-                    if cold_child == u32::MAX {
-                        let b_cl = _mm_mul_pd(
-                            _mm_mul_pd(p_node.0, _mm_set1_pd(z_new * n.leaf_val[cold_dir])),
-                            cps,
-                        );
-                        let add_d = hsum2_exact(_mm_mul_pd(dc, b_cl));
-                        let mut mm = m_dir;
-                        while mm != 0 {
-                            let r = mm.trailing_zeros() as usize;
-                            mm &= mm - 1;
-                            phi_deltas[r] += add_d;
-                            b_outs[r] = Q2(_mm_add_pd(b_outs[r].0, b_cl));
-                        }
-                    } else {
-                        let p_child = Q2(_mm_mul_pd(_mm_mul_pd(p_node.0, _mm_set1_pd(z_new)), cps));
-                        let z = Q2(_mm_setzero_pd());
-                        let mut b_cold = [z; 4];
-                        eval_hot_batch4_nq2::<NQ, LOCAL_OUT, true>(
-                            ctx,
-                            cold_child as usize,
-                            m_dir,
-                            cold_feat_o,
-                            p_child,
-                            &mut b_cold,
-                            phi_outs,
-                        );
-                        let mut mm = m_dir;
-                        while mm != 0 {
-                            let r = mm.trailing_zeros() as usize;
-                            mm &= mm - 1;
-                            phi_deltas[r] += hsum2_exact(_mm_mul_pd(dc, b_cold[r].0));
-                            b_outs[r] = Q2(_mm_add_pd(b_outs[r].0, b_cold[r].0));
-                        }
-                    }
-                }
-
-                let mut mm = m_dir;
-                while mm != 0 {
-                    let r = mm.trailing_zeros() as usize;
-                    mm &= mm - 1;
-                    phi_outs[r][out_idx] += phi_deltas[r];
-                }
-            }
-        }
-
-        #[target_feature(enable = "avx2,fma")]
-        #[allow(clippy::too_many_arguments)]
-        fn eval_hot_batch4_nq4_cold<const NQ: usize, const LOCAL_OUT: bool>(
-            ctx: &HotBatch4CtxAvx2<'_, NQ>,
-            child_id: u32,
-            leaf_val: f64,
-            z_e: f64,
-            z_zero: bool,
-            group_mask: u8,
-            feat_o: u64,
-            p_parent: Q4,
-            b_outs: &mut [Q4; 4],
-            phi_outs: &mut [&mut [f64]; 4],
-        ) {
-            if z_zero {
-                let z = Q4(_mm256_setzero_pd());
-                let mut m = group_mask;
-                while m != 0 {
-                    let r = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    b_outs[r] = z;
-                }
-                return;
-            }
-            if child_id == u32::MAX {
-                let b_leaf = Q4(_mm256_mul_pd(p_parent.0, _mm256_set1_pd(leaf_val * z_e)));
-                let mut m = group_mask;
-                while m != 0 {
-                    let r = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    b_outs[r] = b_leaf;
-                }
-            } else {
-                let p_child = Q4(_mm256_mul_pd(p_parent.0, _mm256_set1_pd(z_e)));
-                eval_hot_batch4_nq4::<NQ, LOCAL_OUT, true>(
-                    ctx,
-                    child_id as usize,
-                    group_mask,
-                    feat_o,
-                    p_child,
-                    b_outs,
-                    phi_outs,
-                );
-            }
-        }
-
-        #[target_feature(enable = "avx2,fma")]
-        #[allow(clippy::too_many_arguments)]
-        fn eval_hot_batch4_nq4<const NQ: usize, const LOCAL_OUT: bool, const HAS_REP: bool>(
-            ctx: &HotBatch4CtxAvx2<'_, NQ>,
-            id: usize,
-            group_mask: u8,
-            feat_o: u64,
-            p_node: Q4,
-            b_outs: &mut [Q4; 4],
-            phi_outs: &mut [&mut [f64]; 4],
-        ) {
-            let n = &ctx.nodes[id];
-            let lf = usize::from(n.local_feat);
-
-            if HAS_REP && ((feat_o >> lf) & 1) == 0 {
-                eval_hot_batch4_nq4_cold::<NQ, LOCAL_OUT>(
-                    ctx,
-                    n.child[0],
-                    n.leaf_val[0],
-                    n.r_child[0],
-                    (n.flags & LIN_SIMD_FLAG_LEFT_Z_ZERO) != 0,
-                    group_mask,
-                    feat_o,
-                    p_node,
-                    b_outs,
-                    phi_outs,
-                );
-                let z = Q4(_mm256_setzero_pd());
-                let mut b_right = [z; 4];
-                eval_hot_batch4_nq4_cold::<NQ, LOCAL_OUT>(
-                    ctx,
-                    n.child[1],
-                    n.leaf_val[1],
-                    n.r_child[1],
-                    (n.flags & LIN_SIMD_FLAG_RIGHT_Z_ZERO) != 0,
-                    group_mask,
-                    feat_o,
-                    p_node,
-                    &mut b_right,
-                    phi_outs,
-                );
-                let mut m = group_mask;
-                while m != 0 {
-                    let r = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    b_outs[r] = Q4(_mm256_add_pd(b_outs[r].0, b_right[r].0));
-                }
-                return;
-            }
-
-            let go_left_mask = eval_goes_left_mask4(n, &ctx.x_local_batch4[lf], group_mask);
-            let dir_masks = [go_left_mask, group_mask & !go_left_mask];
-            let out_idx = if LOCAL_OUT { lf } else { n.feature as usize };
-            let omu = load_f64x4(&ctx.rule.one_minus_u, 0);
-            let two_leaf_unrep =
-                (!HAS_REP || n.rep_offset == u32::MAX) && (n.child[0] & n.child[1]) == u32::MAX;
-
-            for (hot_dir, &m_dir) in dir_masks.iter().enumerate() {
-                if m_dir == 0 {
-                    continue;
-                }
-                let cold_dir = hot_dir ^ 1;
-                let hot_child = n.child[hot_dir];
-                let cold_child = n.child[cold_dir];
-                let hot_pm = load_f64x4(&n.hot_p_mult[hot_dir], 0);
-                let hot_d = load_f64x4(&n.hot_delta[hot_dir], 0);
-                let z_cold = n.r_child[cold_dir];
-                let cold_z_zero = ((n.flags >> (2 + cold_dir)) & 1) != 0;
-
-                if two_leaf_unrep {
-                    let mut b_val = _mm256_mul_pd(
-                        _mm256_mul_pd(p_node.0, hot_pm),
-                        _mm256_set1_pd(n.leaf_val[hot_dir]),
-                    );
-                    let mut phi_delta = hsum4_exact(_mm256_mul_pd(hot_d, b_val));
-                    if !cold_z_zero {
-                        let pvz =
-                            _mm256_mul_pd(p_node.0, _mm256_set1_pd(n.leaf_val[cold_dir] * z_cold));
-                        b_val = _mm256_add_pd(b_val, _mm256_mul_pd(pvz, omu));
-                        phi_delta -= hsum4_exact(pvz);
-                    }
-                    let bv = Q4(b_val);
-                    let mut mm = m_dir;
-                    while mm != 0 {
-                        let r = mm.trailing_zeros() as usize;
-                        mm &= mm - 1;
-                        b_outs[r] = bv;
-                        phi_outs[r][out_idx] += phi_delta;
-                    }
-                    continue;
-                }
-
-                let mut phi_deltas = [0.0_f64; 4];
-                if hot_child == u32::MAX {
-                    let b_hot = _mm256_mul_pd(
-                        _mm256_mul_pd(p_node.0, hot_pm),
-                        _mm256_set1_pd(n.leaf_val[hot_dir]),
-                    );
-                    let d_hot = hsum4_exact(_mm256_mul_pd(hot_d, b_hot));
-                    let bh = Q4(b_hot);
-                    let mut mm = m_dir;
-                    while mm != 0 {
-                        let r = mm.trailing_zeros() as usize;
-                        mm &= mm - 1;
-                        b_outs[r] = bh;
-                        phi_deltas[r] = d_hot;
-                    }
-                } else {
-                    let p_child = Q4(_mm256_mul_pd(p_node.0, hot_pm));
-                    eval_hot_batch4_nq4::<NQ, LOCAL_OUT, HAS_REP>(
-                        ctx,
-                        hot_child as usize,
-                        m_dir,
-                        feat_o,
-                        p_child,
-                        b_outs,
-                        phi_outs,
-                    );
-                    if m_dir == 0x0F {
-                        phi_deltas = hsum4_batch4_exact(
-                            _mm256_mul_pd(hot_d, b_outs[0].0),
-                            _mm256_mul_pd(hot_d, b_outs[1].0),
-                            _mm256_mul_pd(hot_d, b_outs[2].0),
-                            _mm256_mul_pd(hot_d, b_outs[3].0),
-                        );
-                    } else {
-                        let mut mm = m_dir;
-                        while mm != 0 {
-                            let r = mm.trailing_zeros() as usize;
-                            mm &= mm - 1;
-                            phi_deltas[r] = hsum4_exact(_mm256_mul_pd(hot_d, b_outs[r].0));
-                        }
-                    }
-                }
-
-                if cold_z_zero {
-                    let mut mm = m_dir;
-                    while mm != 0 {
-                        let r = mm.trailing_zeros() as usize;
-                        mm &= mm - 1;
-                        phi_outs[r][out_idx] += phi_deltas[r];
-                    }
-                    continue;
-                }
-
-                let cold_feat_o = if HAS_REP {
-                    feat_o & !(1u64 << lf)
-                } else {
-                    feat_o
-                };
-
-                if !HAS_REP || n.rep_offset == u32::MAX {
-                    if cold_child == u32::MAX {
-                        let pvz =
-                            _mm256_mul_pd(p_node.0, _mm256_set1_pd(n.leaf_val[cold_dir] * z_cold));
-                        let b_cl = _mm256_mul_pd(pvz, omu);
-                        let sub_d = hsum4_exact(pvz);
-                        let mut mm = m_dir;
-                        while mm != 0 {
-                            let r = mm.trailing_zeros() as usize;
-                            mm &= mm - 1;
-                            b_outs[r] = Q4(_mm256_add_pd(b_outs[r].0, b_cl));
-                            phi_deltas[r] -= sub_d;
-                        }
-                    } else {
-                        let p_child = Q4(_mm256_mul_pd(
-                            _mm256_mul_pd(p_node.0, _mm256_set1_pd(z_cold)),
-                            omu,
-                        ));
-                        let z = Q4(_mm256_setzero_pd());
-                        let mut b_cold = [z; 4];
-                        eval_hot_batch4_nq4::<NQ, LOCAL_OUT, HAS_REP>(
-                            ctx,
-                            cold_child as usize,
-                            m_dir,
-                            cold_feat_o,
-                            p_child,
-                            &mut b_cold,
-                            phi_outs,
-                        );
-                        let neg_inv = load_f64x4(&ctx.rule.neg_inv_one_minus_u, 0);
-                        if m_dir == 0x0F {
-                            let cd = hsum4_batch4_exact(
-                                _mm256_mul_pd(neg_inv, b_cold[0].0),
-                                _mm256_mul_pd(neg_inv, b_cold[1].0),
-                                _mm256_mul_pd(neg_inv, b_cold[2].0),
-                                _mm256_mul_pd(neg_inv, b_cold[3].0),
-                            );
-                            for r in 0..4 {
-                                phi_deltas[r] += cd[r];
-                                b_outs[r] = Q4(_mm256_add_pd(b_outs[r].0, b_cold[r].0));
-                            }
-                        } else {
-                            let mut mm = m_dir;
-                            while mm != 0 {
-                                let r = mm.trailing_zeros() as usize;
-                                mm &= mm - 1;
-                                phi_deltas[r] += hsum4_exact(_mm256_mul_pd(neg_inv, b_cold[r].0));
-                                b_outs[r] = Q4(_mm256_add_pd(b_outs[r].0, b_cold[r].0));
-                            }
-                        }
-                    }
-                } else {
-                    let off = n.rep_offset as usize;
-                    let z_new = ctx.rep_cold_quad[off] * z_cold;
-                    let cps = load_f64x4(ctx.rep_cold_quad, off + 1);
-                    let dc = load_f64x4(ctx.rep_cold_quad, off + 1 + NQ);
-                    if cold_child == u32::MAX {
-                        let b_cl = _mm256_mul_pd(
-                            _mm256_mul_pd(p_node.0, _mm256_set1_pd(z_new * n.leaf_val[cold_dir])),
-                            cps,
-                        );
-                        let add_d = hsum4_exact(_mm256_mul_pd(dc, b_cl));
-                        let mut mm = m_dir;
-                        while mm != 0 {
-                            let r = mm.trailing_zeros() as usize;
-                            mm &= mm - 1;
-                            phi_deltas[r] += add_d;
-                            b_outs[r] = Q4(_mm256_add_pd(b_outs[r].0, b_cl));
-                        }
-                    } else {
-                        let p_child = Q4(_mm256_mul_pd(
-                            _mm256_mul_pd(p_node.0, _mm256_set1_pd(z_new)),
-                            cps,
-                        ));
-                        let z = Q4(_mm256_setzero_pd());
-                        let mut b_cold = [z; 4];
-                        eval_hot_batch4_nq4::<NQ, LOCAL_OUT, true>(
-                            ctx,
-                            cold_child as usize,
-                            m_dir,
-                            cold_feat_o,
-                            p_child,
-                            &mut b_cold,
-                            phi_outs,
-                        );
-                        if m_dir == 0x0F {
-                            let cd = hsum4_batch4_exact(
-                                _mm256_mul_pd(dc, b_cold[0].0),
-                                _mm256_mul_pd(dc, b_cold[1].0),
-                                _mm256_mul_pd(dc, b_cold[2].0),
-                                _mm256_mul_pd(dc, b_cold[3].0),
-                            );
-                            for r in 0..4 {
-                                phi_deltas[r] += cd[r];
-                                b_outs[r] = Q4(_mm256_add_pd(b_outs[r].0, b_cold[r].0));
-                            }
-                        } else {
-                            let mut mm = m_dir;
-                            while mm != 0 {
-                                let r = mm.trailing_zeros() as usize;
-                                mm &= mm - 1;
-                                phi_deltas[r] += hsum4_exact(_mm256_mul_pd(dc, b_cold[r].0));
-                                b_outs[r] = Q4(_mm256_add_pd(b_outs[r].0, b_cold[r].0));
-                            }
-                        }
-                    }
-                }
-
-                let mut mm = m_dir;
-                while mm != 0 {
-                    let r = mm.trailing_zeros() as usize;
-                    mm &= mm - 1;
-                    phi_outs[r][out_idx] += phi_deltas[r];
-                }
-            }
-        }
-
-        #[target_feature(enable = "avx2,fma")]
-        #[allow(clippy::too_many_arguments)]
-        fn eval_hot_batch4_nq8_cold<const NQ: usize, const LOCAL_OUT: bool>(
-            ctx: &HotBatch4CtxAvx2<'_, NQ>,
-            child_id: u32,
-            leaf_val: f64,
-            z_e: f64,
-            z_zero: bool,
-            group_mask: u8,
-            feat_o: u64,
-            p_parent: Q8,
-            b_outs: &mut [Q8; 4],
-            phi_outs: &mut [&mut [f64]; 4],
-        ) {
-            if z_zero {
-                let z = Q8(_mm256_setzero_pd(), _mm256_setzero_pd());
-                let mut m = group_mask;
-                while m != 0 {
-                    let r = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    b_outs[r] = z;
-                }
-                return;
-            }
-            if child_id == u32::MAX {
-                let b_leaf = q8_scale(p_parent, leaf_val * z_e);
-                let mut m = group_mask;
-                while m != 0 {
-                    let r = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    b_outs[r] = b_leaf;
-                }
-            } else {
-                let p_child = q8_scale(p_parent, z_e);
-                eval_hot_batch4_nq8::<NQ, LOCAL_OUT, true>(
-                    ctx,
-                    child_id as usize,
-                    group_mask,
-                    feat_o,
-                    p_child,
-                    b_outs,
-                    phi_outs,
-                );
-            }
-        }
-
-        #[target_feature(enable = "avx2,fma")]
-        #[allow(clippy::too_many_arguments)]
-        fn eval_hot_batch4_nq8<const NQ: usize, const LOCAL_OUT: bool, const HAS_REP: bool>(
-            ctx: &HotBatch4CtxAvx2<'_, NQ>,
-            id: usize,
-            group_mask: u8,
-            feat_o: u64,
-            p_node: Q8,
-            b_outs: &mut [Q8; 4],
-            phi_outs: &mut [&mut [f64]; 4],
-        ) {
-            let n = &ctx.nodes[id];
-            let lf = usize::from(n.local_feat);
-
-            if HAS_REP && ((feat_o >> lf) & 1) == 0 {
-                eval_hot_batch4_nq8_cold::<NQ, LOCAL_OUT>(
-                    ctx,
-                    n.child[0],
-                    n.leaf_val[0],
-                    n.r_child[0],
-                    (n.flags & LIN_SIMD_FLAG_LEFT_Z_ZERO) != 0,
-                    group_mask,
-                    feat_o,
-                    p_node,
-                    b_outs,
-                    phi_outs,
-                );
-                let z = Q8(_mm256_setzero_pd(), _mm256_setzero_pd());
-                let mut b_right = [z; 4];
-                eval_hot_batch4_nq8_cold::<NQ, LOCAL_OUT>(
-                    ctx,
-                    n.child[1],
-                    n.leaf_val[1],
-                    n.r_child[1],
-                    (n.flags & LIN_SIMD_FLAG_RIGHT_Z_ZERO) != 0,
-                    group_mask,
-                    feat_o,
-                    p_node,
-                    &mut b_right,
-                    phi_outs,
-                );
-                let mut m = group_mask;
-                while m != 0 {
-                    let r = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    b_outs[r] = q8_add(b_outs[r], b_right[r]);
-                }
-                return;
-            }
-
-            let go_left_mask = eval_goes_left_mask4(n, &ctx.x_local_batch4[lf], group_mask);
-            let dir_masks = [go_left_mask, group_mask & !go_left_mask];
-            let out_idx = if LOCAL_OUT { lf } else { n.feature as usize };
-            let omu = q8_load(&ctx.rule.one_minus_u, 0);
-            let two_leaf_unrep =
-                (!HAS_REP || n.rep_offset == u32::MAX) && (n.child[0] & n.child[1]) == u32::MAX;
-
-            for (hot_dir, &m_dir) in dir_masks.iter().enumerate() {
-                if m_dir == 0 {
-                    continue;
-                }
-                let cold_dir = hot_dir ^ 1;
-                let hot_child = n.child[hot_dir];
-                let cold_child = n.child[cold_dir];
-                let hot_pm = q8_load(&n.hot_p_mult[hot_dir], 0);
-                let hot_d = q8_load(&n.hot_delta[hot_dir], 0);
-                let z_cold = n.r_child[cold_dir];
-                let cold_z_zero = ((n.flags >> (2 + cold_dir)) & 1) != 0;
-
-                if two_leaf_unrep {
-                    let mut b_val = q8_scale(q8_mul(p_node, hot_pm), n.leaf_val[hot_dir]);
-                    let mut phi_delta = q8_contract_exact(hot_d, b_val);
-                    if !cold_z_zero {
-                        let pvz = q8_scale(p_node, n.leaf_val[cold_dir] * z_cold);
-                        b_val = q8_add(b_val, q8_mul(pvz, omu));
-                        phi_delta -= q8_sum_exact(pvz);
-                    }
-                    let mut mm = m_dir;
-                    while mm != 0 {
-                        let r = mm.trailing_zeros() as usize;
-                        mm &= mm - 1;
-                        b_outs[r] = b_val;
-                        phi_outs[r][out_idx] += phi_delta;
-                    }
-                    continue;
-                }
-
-                let mut phi_deltas = [0.0_f64; 4];
-                if hot_child == u32::MAX {
-                    let b_hot = q8_scale(q8_mul(p_node, hot_pm), n.leaf_val[hot_dir]);
-                    let d_hot = q8_contract_exact(hot_d, b_hot);
-                    let mut mm = m_dir;
-                    while mm != 0 {
-                        let r = mm.trailing_zeros() as usize;
-                        mm &= mm - 1;
-                        b_outs[r] = b_hot;
-                        phi_deltas[r] = d_hot;
-                    }
-                } else {
-                    let p_child = q8_mul(p_node, hot_pm);
-                    eval_hot_batch4_nq8::<NQ, LOCAL_OUT, HAS_REP>(
-                        ctx,
-                        hot_child as usize,
-                        m_dir,
-                        feat_o,
-                        p_child,
-                        b_outs,
-                        phi_outs,
-                    );
-                    let mut mm = m_dir;
-                    while mm != 0 {
-                        let r = mm.trailing_zeros() as usize;
-                        mm &= mm - 1;
-                        phi_deltas[r] = q8_contract_exact(hot_d, b_outs[r]);
-                    }
-                }
-
-                if cold_z_zero {
-                    let mut mm = m_dir;
-                    while mm != 0 {
-                        let r = mm.trailing_zeros() as usize;
-                        mm &= mm - 1;
-                        phi_outs[r][out_idx] += phi_deltas[r];
-                    }
-                    continue;
-                }
-
-                let cold_feat_o = if HAS_REP {
-                    feat_o & !(1u64 << lf)
-                } else {
-                    feat_o
-                };
-
-                if !HAS_REP || n.rep_offset == u32::MAX {
-                    if cold_child == u32::MAX {
-                        let pvz = q8_scale(p_node, n.leaf_val[cold_dir] * z_cold);
-                        let b_cl = q8_mul(pvz, omu);
-                        let sub_d = q8_sum_exact(pvz);
-                        let mut mm = m_dir;
-                        while mm != 0 {
-                            let r = mm.trailing_zeros() as usize;
-                            mm &= mm - 1;
-                            b_outs[r] = q8_add(b_outs[r], b_cl);
-                            phi_deltas[r] -= sub_d;
-                        }
-                    } else {
-                        let p_child = q8_mul(q8_scale(p_node, z_cold), omu);
-                        let z = Q8(_mm256_setzero_pd(), _mm256_setzero_pd());
-                        let mut b_cold = [z; 4];
-                        eval_hot_batch4_nq8::<NQ, LOCAL_OUT, HAS_REP>(
-                            ctx,
-                            cold_child as usize,
-                            m_dir,
-                            cold_feat_o,
-                            p_child,
-                            &mut b_cold,
-                            phi_outs,
-                        );
-                        let neg_inv = q8_load(&ctx.rule.neg_inv_one_minus_u, 0);
-                        let mut mm = m_dir;
-                        while mm != 0 {
-                            let r = mm.trailing_zeros() as usize;
-                            mm &= mm - 1;
-                            phi_deltas[r] += q8_contract_exact(neg_inv, b_cold[r]);
-                            b_outs[r] = q8_add(b_outs[r], b_cold[r]);
-                        }
-                    }
-                } else {
-                    let off = n.rep_offset as usize;
-                    let z_new = ctx.rep_cold_quad[off] * z_cold;
-                    let cps = q8_load(ctx.rep_cold_quad, off + 1);
-                    let dc = q8_load(ctx.rep_cold_quad, off + 1 + NQ);
-                    if cold_child == u32::MAX {
-                        let b_cl = q8_mul(q8_scale(p_node, z_new * n.leaf_val[cold_dir]), cps);
-                        let add_d = q8_contract_exact(dc, b_cl);
-                        let mut mm = m_dir;
-                        while mm != 0 {
-                            let r = mm.trailing_zeros() as usize;
-                            mm &= mm - 1;
-                            phi_deltas[r] += add_d;
-                            b_outs[r] = q8_add(b_outs[r], b_cl);
-                        }
-                    } else {
-                        let p_child = q8_mul(q8_scale(p_node, z_new), cps);
-                        let z = Q8(_mm256_setzero_pd(), _mm256_setzero_pd());
-                        let mut b_cold = [z; 4];
-                        eval_hot_batch4_nq8::<NQ, LOCAL_OUT, true>(
-                            ctx,
-                            cold_child as usize,
-                            m_dir,
-                            cold_feat_o,
-                            p_child,
-                            &mut b_cold,
-                            phi_outs,
-                        );
-                        let mut mm = m_dir;
-                        while mm != 0 {
-                            let r = mm.trailing_zeros() as usize;
-                            mm &= mm - 1;
-                            phi_deltas[r] += q8_contract_exact(dc, b_cold[r]);
-                            b_outs[r] = q8_add(b_outs[r], b_cold[r]);
-                        }
-                    }
-                }
-
-                let mut mm = m_dir;
-                while mm != 0 {
-                    let r = mm.trailing_zeros() as usize;
-                    mm &= mm - 1;
-                    phi_outs[r][out_idx] += phi_deltas[r];
-                }
-            }
-        }
-
-        #[allow(clippy::too_many_arguments)]
-        #[target_feature(enable = "avx2,fma")]
-        pub(in crate::kernels::shap_simd) fn eval_linear_hot_tree_batch4<const NQ: usize>(
-            nodes: &[LinearSimdNode<NQ>],
-            rep_cold_quad: &[f64],
-            self_nested_mask: u64,
-            rule: &FixedGlSimdRule<NQ>,
-            x_local_batch4: &[[f64; 4]],
-            local_out: bool,
-            phi_outs: &mut [&mut [f64]; 4],
-        ) {
-            if nodes.is_empty() {
-                return;
-            }
-            let ctx = HotBatch4CtxAvx2 {
-                nodes,
-                rep_cold_quad,
-                rule,
-                x_local_batch4,
-            };
-            let has_rep = self_nested_mask != 0;
-            match NQ {
-                2 => {
-                    let p_root = Q2(load_f64x2(&rule.w, 0));
-                    let mut b_roots = [Q2(_mm_setzero_pd()); 4];
-                    match (local_out, has_rep) {
-                        (false, false) => eval_hot_batch4_nq2::<NQ, false, false>(
-                            &ctx,
-                            0,
-                            0x0F,
-                            u64::MAX,
-                            p_root,
-                            &mut b_roots,
-                            phi_outs,
-                        ),
-                        (false, true) => eval_hot_batch4_nq2::<NQ, false, true>(
-                            &ctx,
-                            0,
-                            0x0F,
-                            u64::MAX,
-                            p_root,
-                            &mut b_roots,
-                            phi_outs,
-                        ),
-                        (true, false) => eval_hot_batch4_nq2::<NQ, true, false>(
-                            &ctx,
-                            0,
-                            0x0F,
-                            u64::MAX,
-                            p_root,
-                            &mut b_roots,
-                            phi_outs,
-                        ),
-                        (true, true) => eval_hot_batch4_nq2::<NQ, true, true>(
-                            &ctx,
-                            0,
-                            0x0F,
-                            u64::MAX,
-                            p_root,
-                            &mut b_roots,
-                            phi_outs,
-                        ),
-                    }
-                }
-                4 => {
-                    let p_root = Q4(load_f64x4(&rule.w, 0));
-                    let mut b_roots = [Q4(_mm256_setzero_pd()); 4];
-                    match (local_out, has_rep) {
-                        (false, false) => eval_hot_batch4_nq4::<NQ, false, false>(
-                            &ctx,
-                            0,
-                            0x0F,
-                            u64::MAX,
-                            p_root,
-                            &mut b_roots,
-                            phi_outs,
-                        ),
-                        (false, true) => eval_hot_batch4_nq4::<NQ, false, true>(
-                            &ctx,
-                            0,
-                            0x0F,
-                            u64::MAX,
-                            p_root,
-                            &mut b_roots,
-                            phi_outs,
-                        ),
-                        (true, false) => eval_hot_batch4_nq4::<NQ, true, false>(
-                            &ctx,
-                            0,
-                            0x0F,
-                            u64::MAX,
-                            p_root,
-                            &mut b_roots,
-                            phi_outs,
-                        ),
-                        (true, true) => eval_hot_batch4_nq4::<NQ, true, true>(
-                            &ctx,
-                            0,
-                            0x0F,
-                            u64::MAX,
-                            p_root,
-                            &mut b_roots,
-                            phi_outs,
-                        ),
-                    }
-                }
-                8 => {
-                    let p_root = q8_load(&rule.w, 0);
-                    let z = _mm256_setzero_pd();
-                    let mut b_roots = [Q8(z, z); 4];
-                    match (local_out, has_rep) {
-                        (false, false) => eval_hot_batch4_nq8::<NQ, false, false>(
-                            &ctx,
-                            0,
-                            0x0F,
-                            u64::MAX,
-                            p_root,
-                            &mut b_roots,
-                            phi_outs,
-                        ),
-                        (false, true) => eval_hot_batch4_nq8::<NQ, false, true>(
-                            &ctx,
-                            0,
-                            0x0F,
-                            u64::MAX,
-                            p_root,
-                            &mut b_roots,
-                            phi_outs,
-                        ),
-                        (true, false) => eval_hot_batch4_nq8::<NQ, true, false>(
-                            &ctx,
-                            0,
-                            0x0F,
-                            u64::MAX,
-                            p_root,
-                            &mut b_roots,
-                            phi_outs,
-                        ),
-                        (true, true) => eval_hot_batch4_nq8::<NQ, true, true>(
-                            &ctx,
-                            0,
-                            0x0F,
-                            u64::MAX,
-                            p_root,
-                            &mut b_roots,
-                            phi_outs,
-                        ),
-                    }
-                }
-                _ => scalar::eval_linear_hot_tree_batch4::<NQ>(
-                    nodes,
-                    rep_cold_quad,
-                    self_nested_mask,
-                    rule,
-                    x_local_batch4,
-                    local_out,
-                    phi_outs,
-                ),
-            }
-        }
-
         // --- General-NQ Quadrature Primitives ---
 
         #[target_feature(enable = "avx2,fma")]
@@ -5481,6 +4063,32 @@ mod simd_x86 {
             }
             while i < n {
                 dst[i] += rhs[i];
+                i += 1;
+            }
+        }
+
+        #[target_feature(enable = "avx2,fma")]
+        pub(in crate::kernels::shap_simd) fn quad_scale_add_in_place(
+            dst: &mut [f64],
+            alpha: f64,
+            src: &[f64],
+        ) {
+            let n = dst.len();
+            let av4 = _mm256_set1_pd(alpha);
+            let mut i = 0usize;
+            while i + 4 <= n {
+                let prod = _mm256_mul_pd(load_f64x4(src, i), av4);
+                store_f64x4(dst, i, _mm256_add_pd(load_f64x4(dst, i), prod));
+                i += 4;
+            }
+            if i + 2 <= n {
+                let av2 = _mm_set1_pd(alpha);
+                let prod = _mm_mul_pd(load_f64x2(src, i), av2);
+                store_f64x2(dst, i, _mm_add_pd(load_f64x2(dst, i), prod));
+                i += 2;
+            }
+            while i < n {
+                dst[i] += src[i] * alpha;
                 i += 1;
             }
         }
@@ -8442,17 +7050,19 @@ mod simd_x86 {
     pub(super) mod avx512 {
         use core::arch::x86_64::{
             __m128d, __m256d, __m512d, __mmask8, _mm_add_pd, _mm_cvtsd_f64, _mm_fmadd_pd,
-            _mm_fnmadd_pd, _mm_loadu_pd, _mm_mul_pd, _mm_set_pd, _mm_set1_pd, _mm_storeu_pd,
-            _mm_sub_pd, _mm256_add_pd, _mm256_castpd256_pd128, _mm256_extractf128_pd,
-            _mm256_fmadd_pd, _mm256_fnmadd_pd, _mm256_loadu_pd, _mm256_maskz_loadu_pd,
-            _mm256_mul_pd, _mm256_set_pd, _mm256_set1_pd, _mm256_storeu_pd, _mm256_sub_pd,
-            _mm512_add_pd, _mm512_castpd512_pd256, _mm512_extractf64x4_pd, _mm512_fmadd_pd,
-            _mm512_fnmadd_pd, _mm512_loadu_pd, _mm512_maskz_loadu_pd, _mm512_mul_pd, _mm512_set_pd,
-            _mm512_set1_pd, _mm512_setzero_pd, _mm512_shuffle_f64x2, _mm512_storeu_pd,
-            _mm512_sub_pd, _mm512_unpackhi_pd, _mm512_unpacklo_pd,
+            _mm_fnmadd_pd, _mm_loadu_pd, _mm_mul_pd, _mm_set_pd, _mm_set1_pd, _mm_setzero_pd,
+            _mm_storeu_pd, _mm_sub_pd, _mm256_add_pd, _mm256_castpd128_pd256,
+            _mm256_castpd256_pd128, _mm256_extractf128_pd, _mm256_fmadd_pd, _mm256_fnmadd_pd,
+            _mm256_insertf128_pd, _mm256_loadu_pd, _mm256_maskz_loadu_pd, _mm256_mul_pd,
+            _mm256_set_pd, _mm256_set1_pd, _mm256_setzero_pd, _mm256_storeu_pd, _mm256_sub_pd,
+            _mm512_add_pd, _mm512_castpd256_pd512, _mm512_castpd512_pd256, _mm512_extractf64x4_pd,
+            _mm512_fmadd_pd, _mm512_fnmadd_pd, _mm512_insertf64x4, _mm512_loadu_pd,
+            _mm512_maskz_loadu_pd, _mm512_mul_pd, _mm512_set_pd, _mm512_set1_pd, _mm512_setzero_pd,
+            _mm512_shuffle_f64x2, _mm512_storeu_pd, _mm512_sub_pd, _mm512_unpackhi_pd,
+            _mm512_unpacklo_pd,
         };
 
-        use super::avx2::{eval_goes_left_mask4, hsum4_batch4_exact, hsum4_exact};
+        use super::avx2::{hsum4_batch4_exact, hsum4_exact};
         use super::*;
 
         #[inline]
@@ -8567,6 +7177,49 @@ mod simd_x86 {
             // `sub` has length `rem` (`off + rem <= s.len()`), so every enabled lane lies strictly
             // within `s`'s live allocation and provenance.
             unsafe { _mm512_maskz_loadu_pd(mask, ptr) }
+        }
+
+        /// Unmasked width-decomposed 4-lane tail load (`128b + 64b`, zero-extended to 4 lanes)
+        /// matching [`store_f64x8_tail`]'s lower/upper half store widths.
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512vl,avx512dq")]
+        fn load_f64x4_tail_zeroed(s: &[f64], off: usize, rem: usize) -> __m256d {
+            debug_assert!((1..=3).contains(&rem));
+            match rem {
+                1 => _mm256_insertf128_pd::<1>(
+                    _mm256_castpd128_pd256(_mm_set_pd(0.0, s[off])),
+                    _mm_setzero_pd(),
+                ),
+                2 => _mm256_insertf128_pd::<1>(
+                    _mm256_castpd128_pd256(load_f64x2(s, off)),
+                    _mm_setzero_pd(),
+                ),
+                _ => _mm256_insertf128_pd::<1>(
+                    _mm256_castpd128_pd256(load_f64x2(s, off)),
+                    _mm_set_pd(0.0, s[off + 2]),
+                ),
+            }
+        }
+
+        /// Unmasked width-decomposed tail load (`256b + 128b + 64b`, zero-extended to 8 lanes)
+        /// matching [`store_f64x8_tail`]'s exact store widths to eliminate Store-To-Load
+        /// Forwarding (STLF) stalls on `rem in 1..=7` quadrature tails (e.g. `nq = 37, rem = 5`).
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512vl,avx512dq")]
+        fn load_f64x8_tail(s: &[f64], off: usize, rem: usize) -> __m512d {
+            debug_assert!((1..=7).contains(&rem));
+            if rem >= 4 {
+                let lo4 = load_f64x4(s, off);
+                let hi4 = if rem == 4 {
+                    _mm256_setzero_pd()
+                } else {
+                    load_f64x4_tail_zeroed(s, off + 4, rem - 4)
+                };
+                _mm512_insertf64x4::<1>(_mm512_castpd256_pd512(lo4), hi4)
+            } else {
+                let lo4 = load_f64x4_tail_zeroed(s, off, rem);
+                _mm512_insertf64x4::<1>(_mm512_castpd256_pd512(lo4), _mm256_setzero_pd())
+            }
         }
 
         /// Unmasked width-decomposed tail store (`256b + 128b + 64b`) avoiding
@@ -8837,360 +7490,7 @@ mod simd_x86 {
             }
         }
 
-        // --- (a2) 4-Row Coalesced Linear Hot Tree (`NQ = 8` in ZMM; `NQ <= 4` via AVX2) ---
-
-        struct HotBatch4Ctx512<'a, const NQ: usize> {
-            nodes: &'a [LinearSimdNode<NQ>],
-            rep_cold_quad: &'a [f64],
-            rule: &'a FixedGlSimdRule<NQ>,
-            x_local_batch4: &'a [[f64; 4]],
-        }
-
-        #[target_feature(enable = "avx512f,avx512vl,avx512dq")]
-        #[allow(clippy::too_many_arguments)]
-        fn eval_hot_batch4_nq8_cold<const NQ: usize, const LOCAL_OUT: bool>(
-            ctx: &HotBatch4Ctx512<'_, NQ>,
-            child_id: u32,
-            leaf_val: f64,
-            z_e: f64,
-            z_zero: bool,
-            group_mask: u8,
-            feat_o: u64,
-            p_parent: __m512d,
-            b_outs: &mut [__m512d; 4],
-            phi_outs: &mut [&mut [f64]; 4],
-        ) {
-            if z_zero {
-                let z = _mm512_setzero_pd();
-                let mut m = group_mask;
-                while m != 0 {
-                    let r = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    b_outs[r] = z;
-                }
-                return;
-            }
-            if child_id == u32::MAX {
-                let b_leaf = _mm512_mul_pd(p_parent, _mm512_set1_pd(leaf_val * z_e));
-                let mut m = group_mask;
-                while m != 0 {
-                    let r = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    b_outs[r] = b_leaf;
-                }
-            } else {
-                let p_child = _mm512_mul_pd(p_parent, _mm512_set1_pd(z_e));
-                eval_hot_batch4_nq8::<NQ, LOCAL_OUT, true>(
-                    ctx,
-                    child_id as usize,
-                    group_mask,
-                    feat_o,
-                    p_child,
-                    b_outs,
-                    phi_outs,
-                );
-            }
-        }
-
-        #[target_feature(enable = "avx512f,avx512vl,avx512dq")]
-        #[allow(clippy::too_many_arguments)]
-        fn eval_hot_batch4_nq8<const NQ: usize, const LOCAL_OUT: bool, const HAS_REP: bool>(
-            ctx: &HotBatch4Ctx512<'_, NQ>,
-            id: usize,
-            group_mask: u8,
-            feat_o: u64,
-            p_node: __m512d,
-            b_outs: &mut [__m512d; 4],
-            phi_outs: &mut [&mut [f64]; 4],
-        ) {
-            let n = &ctx.nodes[id];
-            let lf = usize::from(n.local_feat);
-
-            if HAS_REP && ((feat_o >> lf) & 1) == 0 {
-                eval_hot_batch4_nq8_cold::<NQ, LOCAL_OUT>(
-                    ctx,
-                    n.child[0],
-                    n.leaf_val[0],
-                    n.r_child[0],
-                    (n.flags & LIN_SIMD_FLAG_LEFT_Z_ZERO) != 0,
-                    group_mask,
-                    feat_o,
-                    p_node,
-                    b_outs,
-                    phi_outs,
-                );
-                let mut b_right = [_mm512_setzero_pd(); 4];
-                eval_hot_batch4_nq8_cold::<NQ, LOCAL_OUT>(
-                    ctx,
-                    n.child[1],
-                    n.leaf_val[1],
-                    n.r_child[1],
-                    (n.flags & LIN_SIMD_FLAG_RIGHT_Z_ZERO) != 0,
-                    group_mask,
-                    feat_o,
-                    p_node,
-                    &mut b_right,
-                    phi_outs,
-                );
-                let mut m = group_mask;
-                while m != 0 {
-                    let r = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    b_outs[r] = _mm512_add_pd(b_outs[r], b_right[r]);
-                }
-                return;
-            }
-
-            let go_left_mask = eval_goes_left_mask4(n, &ctx.x_local_batch4[lf], group_mask);
-            let dir_masks = [go_left_mask, group_mask & !go_left_mask];
-            let out_idx = if LOCAL_OUT { lf } else { n.feature as usize };
-            let omu = load_f64x8(&ctx.rule.one_minus_u, 0);
-            let two_leaf_unrep =
-                (!HAS_REP || n.rep_offset == u32::MAX) && (n.child[0] & n.child[1]) == u32::MAX;
-
-            for (hot_dir, &m_dir) in dir_masks.iter().enumerate() {
-                if m_dir == 0 {
-                    continue;
-                }
-                let cold_dir = hot_dir ^ 1;
-                let hot_child = n.child[hot_dir];
-                let cold_child = n.child[cold_dir];
-                let hot_pm = load_f64x8(&n.hot_p_mult[hot_dir], 0);
-                let hot_d = load_f64x8(&n.hot_delta[hot_dir], 0);
-                let z_cold = n.r_child[cold_dir];
-                let cold_z_zero = ((n.flags >> (2 + cold_dir)) & 1) != 0;
-
-                if two_leaf_unrep {
-                    let mut b_val = _mm512_mul_pd(
-                        _mm512_mul_pd(p_node, hot_pm),
-                        _mm512_set1_pd(n.leaf_val[hot_dir]),
-                    );
-                    let mut phi_delta = hsum8_exact(_mm512_mul_pd(hot_d, b_val));
-                    if !cold_z_zero {
-                        let pvz =
-                            _mm512_mul_pd(p_node, _mm512_set1_pd(n.leaf_val[cold_dir] * z_cold));
-                        b_val = _mm512_add_pd(b_val, _mm512_mul_pd(pvz, omu));
-                        phi_delta -= hsum8_exact(pvz);
-                    }
-                    let mut mm = m_dir;
-                    while mm != 0 {
-                        let r = mm.trailing_zeros() as usize;
-                        mm &= mm - 1;
-                        b_outs[r] = b_val;
-                        phi_outs[r][out_idx] += phi_delta;
-                    }
-                    continue;
-                }
-
-                let mut phi_deltas = [0.0_f64; 4];
-                if hot_child == u32::MAX {
-                    let b_hot = _mm512_mul_pd(
-                        _mm512_mul_pd(p_node, hot_pm),
-                        _mm512_set1_pd(n.leaf_val[hot_dir]),
-                    );
-                    let d_hot = hsum8_exact(_mm512_mul_pd(hot_d, b_hot));
-                    let mut mm = m_dir;
-                    while mm != 0 {
-                        let r = mm.trailing_zeros() as usize;
-                        mm &= mm - 1;
-                        b_outs[r] = b_hot;
-                        phi_deltas[r] = d_hot;
-                    }
-                } else {
-                    let p_child = _mm512_mul_pd(p_node, hot_pm);
-                    eval_hot_batch4_nq8::<NQ, LOCAL_OUT, HAS_REP>(
-                        ctx,
-                        hot_child as usize,
-                        m_dir,
-                        feat_o,
-                        p_child,
-                        b_outs,
-                        phi_outs,
-                    );
-                    let mut mm = m_dir;
-                    while mm != 0 {
-                        let r = mm.trailing_zeros() as usize;
-                        mm &= mm - 1;
-                        phi_deltas[r] = hsum8_exact(_mm512_mul_pd(hot_d, b_outs[r]));
-                    }
-                }
-
-                if cold_z_zero {
-                    let mut mm = m_dir;
-                    while mm != 0 {
-                        let r = mm.trailing_zeros() as usize;
-                        mm &= mm - 1;
-                        phi_outs[r][out_idx] += phi_deltas[r];
-                    }
-                    continue;
-                }
-
-                let cold_feat_o = if HAS_REP {
-                    feat_o & !(1u64 << lf)
-                } else {
-                    feat_o
-                };
-
-                if !HAS_REP || n.rep_offset == u32::MAX {
-                    if cold_child == u32::MAX {
-                        let pvz =
-                            _mm512_mul_pd(p_node, _mm512_set1_pd(n.leaf_val[cold_dir] * z_cold));
-                        let b_cl = _mm512_mul_pd(pvz, omu);
-                        let sub_d = hsum8_exact(pvz);
-                        let mut mm = m_dir;
-                        while mm != 0 {
-                            let r = mm.trailing_zeros() as usize;
-                            mm &= mm - 1;
-                            b_outs[r] = _mm512_add_pd(b_outs[r], b_cl);
-                            phi_deltas[r] -= sub_d;
-                        }
-                    } else {
-                        let p_child =
-                            _mm512_mul_pd(_mm512_mul_pd(p_node, _mm512_set1_pd(z_cold)), omu);
-                        let mut b_cold = [_mm512_setzero_pd(); 4];
-                        eval_hot_batch4_nq8::<NQ, LOCAL_OUT, HAS_REP>(
-                            ctx,
-                            cold_child as usize,
-                            m_dir,
-                            cold_feat_o,
-                            p_child,
-                            &mut b_cold,
-                            phi_outs,
-                        );
-                        let neg_inv = load_f64x8(&ctx.rule.neg_inv_one_minus_u, 0);
-                        let mut mm = m_dir;
-                        while mm != 0 {
-                            let r = mm.trailing_zeros() as usize;
-                            mm &= mm - 1;
-                            phi_deltas[r] += hsum8_exact(_mm512_mul_pd(neg_inv, b_cold[r]));
-                            b_outs[r] = _mm512_add_pd(b_outs[r], b_cold[r]);
-                        }
-                    }
-                } else {
-                    let off = n.rep_offset as usize;
-                    let z_new = ctx.rep_cold_quad[off] * z_cold;
-                    let cps = load_f64x8(ctx.rep_cold_quad, off + 1);
-                    let dc = load_f64x8(ctx.rep_cold_quad, off + 1 + NQ);
-                    if cold_child == u32::MAX {
-                        let b_cl = _mm512_mul_pd(
-                            _mm512_mul_pd(p_node, _mm512_set1_pd(z_new * n.leaf_val[cold_dir])),
-                            cps,
-                        );
-                        let add_d = hsum8_exact(_mm512_mul_pd(dc, b_cl));
-                        let mut mm = m_dir;
-                        while mm != 0 {
-                            let r = mm.trailing_zeros() as usize;
-                            mm &= mm - 1;
-                            phi_deltas[r] += add_d;
-                            b_outs[r] = _mm512_add_pd(b_outs[r], b_cl);
-                        }
-                    } else {
-                        let p_child =
-                            _mm512_mul_pd(_mm512_mul_pd(p_node, _mm512_set1_pd(z_new)), cps);
-                        let mut b_cold = [_mm512_setzero_pd(); 4];
-                        eval_hot_batch4_nq8::<NQ, LOCAL_OUT, true>(
-                            ctx,
-                            cold_child as usize,
-                            m_dir,
-                            cold_feat_o,
-                            p_child,
-                            &mut b_cold,
-                            phi_outs,
-                        );
-                        let mut mm = m_dir;
-                        while mm != 0 {
-                            let r = mm.trailing_zeros() as usize;
-                            mm &= mm - 1;
-                            phi_deltas[r] += hsum8_exact(_mm512_mul_pd(dc, b_cold[r]));
-                            b_outs[r] = _mm512_add_pd(b_outs[r], b_cold[r]);
-                        }
-                    }
-                }
-
-                let mut mm = m_dir;
-                while mm != 0 {
-                    let r = mm.trailing_zeros() as usize;
-                    mm &= mm - 1;
-                    phi_outs[r][out_idx] += phi_deltas[r];
-                }
-            }
-        }
-
-        #[allow(clippy::too_many_arguments)]
-        #[target_feature(enable = "avx512f,avx512vl,avx512dq")]
-        pub(in crate::kernels::shap_simd) fn eval_linear_hot_tree_batch4<const NQ: usize>(
-            nodes: &[LinearSimdNode<NQ>],
-            rep_cold_quad: &[f64],
-            self_nested_mask: u64,
-            rule: &FixedGlSimdRule<NQ>,
-            x_local_batch4: &[[f64; 4]],
-            local_out: bool,
-            phi_outs: &mut [&mut [f64]; 4],
-        ) {
-            if nodes.is_empty() {
-                return;
-            }
-            if NQ == 8 {
-                let ctx = HotBatch4Ctx512 {
-                    nodes,
-                    rep_cold_quad,
-                    rule,
-                    x_local_batch4,
-                };
-                let p_root = load_f64x8(&rule.w, 0);
-                let mut b_roots = [_mm512_setzero_pd(); 4];
-                match (local_out, self_nested_mask != 0) {
-                    (false, false) => eval_hot_batch4_nq8::<NQ, false, false>(
-                        &ctx,
-                        0,
-                        0x0F,
-                        u64::MAX,
-                        p_root,
-                        &mut b_roots,
-                        phi_outs,
-                    ),
-                    (false, true) => eval_hot_batch4_nq8::<NQ, false, true>(
-                        &ctx,
-                        0,
-                        0x0F,
-                        u64::MAX,
-                        p_root,
-                        &mut b_roots,
-                        phi_outs,
-                    ),
-                    (true, false) => eval_hot_batch4_nq8::<NQ, true, false>(
-                        &ctx,
-                        0,
-                        0x0F,
-                        u64::MAX,
-                        p_root,
-                        &mut b_roots,
-                        phi_outs,
-                    ),
-                    (true, true) => eval_hot_batch4_nq8::<NQ, true, true>(
-                        &ctx,
-                        0,
-                        0x0F,
-                        u64::MAX,
-                        p_root,
-                        &mut b_roots,
-                        phi_outs,
-                    ),
-                }
-            } else {
-                avx2::eval_linear_hot_tree_batch4::<NQ>(
-                    nodes,
-                    rep_cold_quad,
-                    self_nested_mask,
-                    rule,
-                    x_local_batch4,
-                    local_out,
-                    phi_outs,
-                );
-            }
-        }
-
-        // --- General-NQ Quadrature Primitives (8-wide ZMM + hardware masked tail) ---
+        // --- General-NQ Quadrature Primitives (8-wide ZMM + STLF-clean width-decomposed tail) ---
 
         #[target_feature(enable = "avx512f,avx512vl,avx512dq")]
         pub(in crate::kernels::shap_simd) fn quad_hadamard_into(
@@ -9206,7 +7506,7 @@ mod simd_x86 {
             }
             let rem = n - i;
             if rem > 0 {
-                let prod = _mm512_mul_pd(maskz_load_f64x8(a, i, rem), maskz_load_f64x8(b, i, rem));
+                let prod = _mm512_mul_pd(load_f64x8_tail(a, i, rem), load_f64x8_tail(b, i, rem));
                 store_f64x8_tail(dst, i, rem, prod);
             }
         }
@@ -9232,8 +7532,8 @@ mod simd_x86 {
             let rem = n - i;
             if rem > 0 {
                 let prod = _mm512_mul_pd(
-                    _mm512_mul_pd(maskz_load_f64x8(p, i, rem), sv),
-                    maskz_load_f64x8(scale_vec, i, rem),
+                    _mm512_mul_pd(load_f64x8_tail(p, i, rem), sv),
+                    load_f64x8_tail(scale_vec, i, rem),
                 );
                 store_f64x8_tail(dst, i, rem, prod);
             }
@@ -9254,7 +7554,7 @@ mod simd_x86 {
             }
             let rem = n - i;
             if rem > 0 {
-                let prod = _mm512_mul_pd(maskz_load_f64x8(src, i, rem), av);
+                let prod = _mm512_mul_pd(load_f64x8_tail(src, i, rem), av);
                 store_f64x8_tail(dst, i, rem, prod);
             }
         }
@@ -9273,8 +7573,29 @@ mod simd_x86 {
             }
             let rem = n - i;
             if rem > 0 {
-                let sum =
-                    _mm512_add_pd(maskz_load_f64x8(dst, i, rem), maskz_load_f64x8(rhs, i, rem));
+                let sum = _mm512_add_pd(load_f64x8_tail(dst, i, rem), load_f64x8_tail(rhs, i, rem));
+                store_f64x8_tail(dst, i, rem, sum);
+            }
+        }
+
+        #[target_feature(enable = "avx512f,avx512vl,avx512dq")]
+        pub(in crate::kernels::shap_simd) fn quad_scale_add_in_place(
+            dst: &mut [f64],
+            alpha: f64,
+            src: &[f64],
+        ) {
+            let n = dst.len();
+            let av = _mm512_set1_pd(alpha);
+            let mut i = 0usize;
+            while i + 8 <= n {
+                let prod = _mm512_mul_pd(load_f64x8(src, i), av);
+                store_f64x8(dst, i, _mm512_add_pd(load_f64x8(dst, i), prod));
+                i += 8;
+            }
+            let rem = n - i;
+            if rem > 0 {
+                let prod = _mm512_mul_pd(load_f64x8_tail(src, i, rem), av);
+                let sum = _mm512_add_pd(load_f64x8_tail(dst, i, rem), prod);
                 store_f64x8_tail(dst, i, rem, sum);
             }
         }
@@ -9291,11 +7612,14 @@ mod simd_x86 {
                 acc8 = _mm512_add_pd(acc8, _mm512_mul_pd(load_f64x8(delta, i), load_f64x8(b, i)));
                 i += 8;
             }
-            let mut sum = hsum8_exact(acc8);
-            while i < n {
-                sum += delta[i] * b[i];
-                i += 1;
+            let rem = n - i;
+            if rem > 0 {
+                acc8 = _mm512_add_pd(
+                    acc8,
+                    _mm512_mul_pd(load_f64x8_tail(delta, i, rem), load_f64x8_tail(b, i, rem)),
+                );
             }
+            let sum = hsum8_exact(acc8);
             if sum.is_finite() {
                 Ok(sum)
             } else {
@@ -13110,115 +11434,6 @@ pub fn eval_linear_hot_tree_simd<const NQ: usize>(
     );
 }
 
-/// 4-row coalesced single-entry whole-tree pure-numerical Linear TreeSHAP (`NQ in {1, 2, 4, 8}`).
-///
-/// Shares top-down `(p_node, feat_o)` across active rows via a 4-bit `group_mask`, splitting
-/// only when rows diverge on a node threshold and coalescing two-leaf parents (`> 50%` of nodes).
-/// Guarantees **`0`-ULP bit identity** vs `4 × eval_linear_hot_tree_simd` across `Scalar`,
-/// `Avx2`, and `Avx512`.
-#[allow(clippy::too_many_arguments)]
-#[inline]
-pub fn eval_linear_hot_tree_batch4_simd<const NQ: usize>(
-    nodes: &[LinearSimdNode<NQ>],
-    rep_cold_quad: &[f64],
-    self_nested_mask: u64,
-    rule: &FixedGlSimdRule<NQ>,
-    x_local_batch4: &[[f64; 4]],
-    local_out: bool,
-    phi_outs: &mut [&mut [f64]; 4],
-    backend: KernelBackend,
-) {
-    if NQ == 1 {
-        scalar::eval_linear_hot_tree_batch4::<NQ>(
-            nodes,
-            rep_cold_quad,
-            self_nested_mask,
-            rule,
-            x_local_batch4,
-            local_out,
-            phi_outs,
-        );
-        return;
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        if NQ <= 4 {
-            let use_avx2 = match backend {
-                KernelBackend::Scalar => false,
-                KernelBackend::Auto | KernelBackend::Avx2 => is_shap_avx2_fma_available(),
-                KernelBackend::Avx512 => is_avx512_available() && is_shap_avx2_fma_available(),
-            };
-            if use_avx2 {
-                #[allow(unsafe_code)]
-                // SAFETY: `is_shap_avx2_fma_available()` verified runtime AVX2+FMA support on
-                // x86_64 immediately prior to this call.
-                unsafe {
-                    simd_x86::avx2::eval_linear_hot_tree_batch4::<NQ>(
-                        nodes,
-                        rep_cold_quad,
-                        self_nested_mask,
-                        rule,
-                        x_local_batch4,
-                        local_out,
-                        phi_outs,
-                    );
-                }
-                return;
-            }
-        } else {
-            match resolve_shap_backend(backend) {
-                KernelBackend::Avx512 => {
-                    #[allow(unsafe_code)]
-                    // SAFETY: `resolve_shap_backend` verified runtime support for
-                    // avx512f+avx512vl+avx512dq on x86_64 before returning `KernelBackend::Avx512`.
-                    unsafe {
-                        simd_x86::avx512::eval_linear_hot_tree_batch4::<NQ>(
-                            nodes,
-                            rep_cold_quad,
-                            self_nested_mask,
-                            rule,
-                            x_local_batch4,
-                            local_out,
-                            phi_outs,
-                        );
-                    }
-                    return;
-                }
-                KernelBackend::Avx2 => {
-                    #[allow(unsafe_code)]
-                    // SAFETY: `resolve_shap_backend` verified runtime support for avx2+fma on
-                    // x86_64 before returning `KernelBackend::Avx2`.
-                    unsafe {
-                        simd_x86::avx2::eval_linear_hot_tree_batch4::<NQ>(
-                            nodes,
-                            rep_cold_quad,
-                            self_nested_mask,
-                            rule,
-                            x_local_batch4,
-                            local_out,
-                            phi_outs,
-                        );
-                    }
-                    return;
-                }
-                _ => {}
-            }
-        }
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = backend;
-
-    scalar::eval_linear_hot_tree_batch4::<NQ>(
-        nodes,
-        rep_cold_quad,
-        self_nested_mask,
-        rule,
-        x_local_batch4,
-        local_out,
-        phi_outs,
-    );
-}
-
 /// Elementwise Hadamard product `dst[q] = a[q] * b[q]` for general-`NQ` quadrature vectors.
 ///
 /// Guarantees `0`-ULP `Scalar == Avx2 == Avx512` bit identity (non-FMA).
@@ -13369,6 +11584,48 @@ pub fn shap_quad_add_in_place(dst: &mut [f64], rhs: &[f64], backend: KernelBacke
     let _ = backend;
 
     scalar::quad_add_in_place(dst, rhs);
+}
+
+/// Computes `dst[q] += src[q] * alpha` in-place for general-`NQ` quadrature vectors (non-FMA).
+///
+/// Guarantees `0`-ULP `Scalar == Avx2 == Avx512` bit identity and bit-exact equivalence to
+/// `shap_quad_scale_into` followed by `shap_quad_add_in_place`.
+#[inline]
+pub fn shap_quad_scale_add_in_place(
+    dst: &mut [f64],
+    alpha: f64,
+    src: &[f64],
+    backend: KernelBackend,
+) {
+    assert_eq!(dst.len(), src.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        match resolve_shap_backend(backend) {
+            KernelBackend::Avx512 => {
+                #[allow(unsafe_code)]
+                // SAFETY: `resolve_shap_backend` verified runtime support for
+                // avx512f+avx512vl+avx512dq on x86_64 before returning `KernelBackend::Avx512`.
+                unsafe {
+                    simd_x86::avx512::quad_scale_add_in_place(dst, alpha, src);
+                }
+                return;
+            }
+            KernelBackend::Avx2 => {
+                #[allow(unsafe_code)]
+                // SAFETY: `resolve_shap_backend` verified runtime support for avx2+fma on x86_64
+                // before returning `KernelBackend::Avx2`.
+                unsafe {
+                    simd_x86::avx2::quad_scale_add_in_place(dst, alpha, src);
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = backend;
+
+    scalar::quad_scale_add_in_place(dst, alpha, src);
 }
 
 /// Checked general-`NQ` quadrature dot product with cold exact `kernels::dot` fallback
@@ -15191,7 +13448,16 @@ mod tests {
     fn general_nq_quad_primitives_and_adversarial_vectors() {
         let backends = available_backends();
         let mut rng = Xoshiro256PlusPlus::from_seed(0xA5A5);
-        for &nq in &[1usize, 2, 4, 8, 16, 32, 36] {
+        let nq_list: &[usize] = if cfg!(miri) {
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 15, 37]
+        } else {
+            &[
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 32, 33, 34, 35, 36, 37, 38,
+                39,
+            ]
+        };
+        let sentinel = f64::from_bits(0xDEAD_BEEF_CAFE_0077);
+        for &nq in nq_list {
             let a: Vec<f64> = (0..nq).map(|_| rng.next_f64() * 2.0 - 1.0).collect();
             let b: Vec<f64> = (0..nq).map(|_| rng.next_f64() * 2.0 - 1.0).collect();
             let s = 0.37_f64;
@@ -15200,23 +13466,29 @@ mod tests {
             let mut ref_sm = vec![0.0; nq];
             let mut ref_sc = vec![0.0; nq];
             let mut ref_add = a.clone();
+            let mut ref_sadd = a.clone();
             for q in 0..nq {
                 ref_had[q] = a[q] * b[q];
                 ref_sm[q] = (a[q] * s) * b[q];
                 ref_sc[q] = a[q] * s;
                 ref_add[q] += b[q];
+                ref_sadd[q] += b[q] * s;
             }
             let ref_dot = shap_quad_dot_checked(&a, &b, KernelBackend::Scalar).unwrap();
 
             for &backend in &backends {
-                let mut had = vec![0.0; nq];
-                let mut sm = vec![0.0; nq];
-                let mut sc = vec![0.0; nq];
-                let mut add = a.clone();
-                shap_quad_hadamard_into(&mut had, &a, &b, backend);
-                shap_quad_scale_mul_into(&mut sm, &a, s, &b, backend);
-                shap_quad_scale_into(&mut sc, s, &a, backend);
-                shap_quad_add_in_place(&mut add, &b, backend);
+                let mut had = vec![sentinel; nq + 4];
+                let mut sm = vec![sentinel; nq + 4];
+                let mut sc = vec![sentinel; nq + 4];
+                let mut add = vec![sentinel; nq + 4];
+                add[..nq].copy_from_slice(&a);
+                let mut sadd = vec![sentinel; nq + 4];
+                sadd[..nq].copy_from_slice(&a);
+                shap_quad_hadamard_into(&mut had[..nq], &a, &b, backend);
+                shap_quad_scale_mul_into(&mut sm[..nq], &a, s, &b, backend);
+                shap_quad_scale_into(&mut sc[..nq], s, &a, backend);
+                shap_quad_add_in_place(&mut add[..nq], &b, backend);
+                shap_quad_scale_add_in_place(&mut sadd[..nq], s, &b, backend);
                 let got_dot = shap_quad_dot_checked(&a, &b, backend).unwrap();
 
                 for q in 0..nq {
@@ -15224,6 +13496,14 @@ mod tests {
                     assert_eq!(sm[q].to_bits(), ref_sm[q].to_bits());
                     assert_eq!(sc[q].to_bits(), ref_sc[q].to_bits());
                     assert_eq!(add[q].to_bits(), ref_add[q].to_bits());
+                    assert_eq!(sadd[q].to_bits(), ref_sadd[q].to_bits());
+                }
+                for pad in 0..4 {
+                    assert_eq!(had[nq + pad].to_bits(), sentinel.to_bits());
+                    assert_eq!(sm[nq + pad].to_bits(), sentinel.to_bits());
+                    assert_eq!(sc[nq + pad].to_bits(), sentinel.to_bits());
+                    assert_eq!(add[nq + pad].to_bits(), sentinel.to_bits());
+                    assert_eq!(sadd[nq + pad].to_bits(), sentinel.to_bits());
                 }
                 assert!(
                     (got_dot - ref_dot).abs() <= 1e-14,
@@ -15232,7 +13512,8 @@ mod tests {
             }
         }
 
-        // Adversarial vectors: extreme scales, subnormals, overflow retry, NaN/Inf rejection.
+        // Adversarial vectors: extreme scales, subnormals, overflow retry, NaN/Inf rejection
+        // (including in `rem = 5` AVX-512 tail at `nq = 37`).
         for &scale in &[1e-50, 1e-9, 1.0, 1e8, 1e13, f64::from_bits(1)] {
             let a = [
                 scale,
@@ -15253,7 +13534,7 @@ mod tests {
                 assert!((got - ref_d).abs() <= tol);
             }
         }
-        // Overflow cancellation retry via LinearSpan fallback:
+        // Overflow cancellation retry via LinearSpan fallback (including in `rem` tail):
         for &backend in &backends {
             let d = shap_quad_dot_checked(
                 &[f64::MAX, f64::MAX, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0],
@@ -15262,6 +13543,16 @@ mod tests {
             )
             .unwrap();
             assert_eq!(d, 3.0);
+            let mut a37 = vec![0.0_f64; 37];
+            let mut b37 = vec![0.0_f64; 37];
+            a37[32] = f64::MAX;
+            a37[33] = f64::MAX;
+            a37[36] = 4.25;
+            b37[32] = 2.0;
+            b37[33] = -2.0;
+            b37[36] = 1.0;
+            assert_eq!(shap_quad_dot_checked(&a37, &b37, backend).unwrap(), 4.25);
+
             assert!(matches!(
                 shap_quad_dot_checked(&[1.0, f64::NAN], &[1.0, 1.0], backend),
                 Err(ArborError::InvalidFloat { index: 1, .. })
@@ -15269,6 +13560,12 @@ mod tests {
             assert!(matches!(
                 shap_quad_dot_checked(&[1.0, f64::INFINITY], &[1.0, 1.0], backend),
                 Err(ArborError::InvalidFloat { index: 1, .. })
+            ));
+            let mut a_nan_tail = vec![1.0_f64; 37];
+            a_nan_tail[36] = f64::NAN;
+            assert!(matches!(
+                shap_quad_dot_checked(&a_nan_tail, &vec![0.0_f64; 37], backend),
+                Err(ArborError::InvalidFloat { index: 36, .. })
             ));
         }
     }
@@ -16200,130 +14497,6 @@ mod tests {
                     }
                 }
             }
-        }
-    }
-
-    #[test]
-    fn eval_linear_hot_tree_batch4_zero_ulp_all_backends() {
-        let backends = available_backends();
-        let mut rng = Xoshiro256PlusPlus::from_seed(0xB47C_4001);
-
-        fn check_nq<const NQ: usize>(
-            depth: usize,
-            rule: &FixedGlSimdRule<NQ>,
-            backends: &[KernelBackend],
-            rng: &mut Xoshiro256PlusPlus,
-        ) {
-            let scales: &[f64] = if cfg!(miri) {
-                &[1.0, 1e-50, 1e13]
-            } else {
-                &[1e-50, 1e-9, 1.0, 1e8, 1e13, f64::MIN_POSITIVE * 0.25]
-            };
-            for &include_zero_cover in &[false, true] {
-                for &n_active in &[2usize, 6] {
-                    for &scale in scales {
-                        let built = build_synthetic_hot_tree::<NQ>(
-                            depth,
-                            n_active,
-                            8,
-                            rule,
-                            rng.next_u64(),
-                            include_zero_cover,
-                            scale,
-                        );
-                        let nodes = built.nodes;
-                        let rep_cold = built.rep_cold_quad;
-                        let self_nested = built.self_nested_mask;
-                        let local_to_global = built.local_to_global;
-                        let u_t = local_to_global.len();
-                        let p = 8usize;
-
-                        // 4 diverse rows: normal, exact threshold tie, NaNs, and opposite signs.
-                        let mut x_rows = [[0.0_f64; 8]; 4];
-                        for (r, row) in x_rows.iter_mut().enumerate() {
-                            for (c, slot) in row.iter_mut().enumerate() {
-                                *slot = if r == 2 && c % 2 == 0 {
-                                    f64::NAN
-                                } else if r == 1 && !nodes.is_empty() {
-                                    nodes[c % nodes.len()].threshold
-                                } else {
-                                    rng.next_f64() * 4.0 - 2.0
-                                };
-                            }
-                        }
-                        let mut x_local_rows = vec![vec![0.0_f64; u_t]; 4];
-                        let mut x_local_batch4 = vec![[0.0_f64; 4]; u_t];
-                        for r in 0..4 {
-                            for (lf, &gf) in local_to_global.iter().enumerate() {
-                                let v = x_rows[r][gf as usize];
-                                x_local_rows[r][lf] = v;
-                                x_local_batch4[lf][r] = v;
-                            }
-                        }
-
-                        for &local_out in &[false, true] {
-                            let out_len = if local_out { u_t } else { p };
-                            let mut ref_outs = vec![vec![0.0_f64; out_len]; 4];
-                            for r in 0..4 {
-                                eval_linear_hot_tree_simd::<NQ>(
-                                    &nodes,
-                                    &rep_cold,
-                                    self_nested,
-                                    rule,
-                                    &x_local_rows[r],
-                                    local_out,
-                                    &mut ref_outs[r],
-                                    KernelBackend::Scalar,
-                                );
-                            }
-
-                            for &backend in backends {
-                                let mut p0 = vec![0.0_f64; out_len];
-                                let mut p1 = vec![0.0_f64; out_len];
-                                let mut p2 = vec![0.0_f64; out_len];
-                                let mut p3 = vec![0.0_f64; out_len];
-                                {
-                                    let mut outs = [
-                                        p0.as_mut_slice(),
-                                        p1.as_mut_slice(),
-                                        p2.as_mut_slice(),
-                                        p3.as_mut_slice(),
-                                    ];
-                                    eval_linear_hot_tree_batch4_simd::<NQ>(
-                                        &nodes,
-                                        &rep_cold,
-                                        self_nested,
-                                        rule,
-                                        &x_local_batch4,
-                                        local_out,
-                                        &mut outs,
-                                        backend,
-                                    );
-                                }
-                                let got = [&p0, &p1, &p2, &p3];
-                                for r in 0..4 {
-                                    for c in 0..out_len {
-                                        assert_eq!(
-                                            got[r][c].to_bits(),
-                                            ref_outs[r][c].to_bits(),
-                                            "0-ULP batch4 mismatch NQ={NQ} zero_cov={include_zero_cover} n_active={n_active} scale={scale:e} local_out={local_out} backend={backend:?} r={r} c={c}"
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        check_nq::<1>(2, &GL_SIMD_1, &backends, &mut rng);
-        check_nq::<2>(4, &GL_SIMD_2, &backends, &mut rng);
-        check_nq::<4>(6, &GL_SIMD_4, &backends, &mut rng);
-        if !cfg!(miri) {
-            check_nq::<8>(9, &GL_SIMD_8, &backends, &mut rng);
-        } else {
-            check_nq::<8>(5, &GL_SIMD_8, &backends, &mut rng);
         }
     }
 

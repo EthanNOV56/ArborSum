@@ -10,11 +10,11 @@ use arborsum_core::kernels::dot;
 use arborsum_core::kernels::shap_simd::{
     FixedGlSimdRule, LIN_SIMD_FLAG_DEFAULT_LEFT, LIN_SIMD_FLAG_LEFT_Z_ZERO,
     LIN_SIMD_FLAG_RIGHT_Z_ZERO, LIN_SIMD_FLAG_STRICT_LT, LinearSimdNode, ObliviousLinearSimdView,
-    ShapFeatureCond, eval_linear_hot_interactions_simd, eval_linear_hot_tree_batch4_simd,
-    eval_linear_hot_tree_simd, eval_oblivious_linear_vec_batch4_simd,
-    eval_oblivious_linear_vec_bounded_simd, eval_oblivious_linear_vec_simd,
-    finalize_interactions_matrix_simd, resolve_shap_backend, shap_inter_propagate_ancestors,
-    shap_quad_add_in_place, shap_quad_dot_checked, shap_quad_hadamard_into, shap_quad_scale_into,
+    ShapFeatureCond, eval_linear_hot_interactions_simd, eval_linear_hot_tree_simd,
+    eval_oblivious_linear_vec_batch4_simd, eval_oblivious_linear_vec_bounded_simd,
+    eval_oblivious_linear_vec_simd, finalize_interactions_matrix_simd, resolve_shap_backend,
+    shap_inter_propagate_ancestors, shap_quad_add_in_place, shap_quad_dot_checked,
+    shap_quad_hadamard_into, shap_quad_scale_add_in_place, shap_quad_scale_into,
     shap_quad_scale_mul_into, shap_vec_contract_quad_add, shap_vec_outer_init,
 };
 use arborsum_core::{ArborError, KernelBackend, MAX_OBLIVIOUS_DEPTH, Result, TreeNode};
@@ -1059,7 +1059,6 @@ pub(crate) struct LinearScratch {
     phi_local: Vec<f64>,
     feat_o: Vec<bool>,
     stack: Vec<LinearStackFrame>,
-    x_local_batch4: Vec<[f64; 4]>,
     x_local_1: Vec<f64>,
 }
 
@@ -1096,7 +1095,6 @@ impl LinearScratch {
             phi_local,
             feat_o: vec![true; feat_cap],
             stack: vec![LinearStackFrame::EMPTY; frames],
-            x_local_batch4: vec![[0.0_f64; 4]; feat_cap],
             x_local_1: vec![0.0_f64; feat_cap],
         }
     }
@@ -1119,11 +1117,6 @@ impl LinearScratch {
     #[inline]
     pub(crate) const fn max_leaf_dim(&self) -> usize {
         self.max_leaf_dim
-    }
-
-    #[inline]
-    pub(crate) fn x_local_batch4_mut(&mut self) -> &mut [[f64; 4]] {
-        &mut self.x_local_batch4
     }
 
     #[inline]
@@ -1855,59 +1848,215 @@ fn eval_tree_linear_dynamic<const LOCAL_OUT: bool, R: RowHandle>(
                     backend,
                 );
 
-                let (left_pruned, delta_kind, mutated) = match action {
-                    EdgeAction::Prune => (true, DELTA_NONE, false),
-                    EdgeAction::VisitNoDelta { mutated_state } => {
-                        (false, DELTA_NONE, mutated_state)
+                let left_idx = node.left_child as usize;
+                let left_resolved = match action {
+                    EdgeAction::Prune => {
+                        scratch.b_buf[d_off..d_off + nq].fill(0.0);
+                        true
                     }
-                    EdgeAction::VisitWithDelta { delta_kind } => (false, delta_kind, true),
+                    EdgeAction::VisitNoDelta { mutated_state } => {
+                        if nodes[left_idx].is_leaf() {
+                            if mutated_state {
+                                scratch.feat_o[lf as usize] = saved_o;
+                            }
+                            let v = nodes[left_idx].leaf_value();
+                            shap_quad_scale_into(
+                                &mut scratch.b_buf[d_off..d_off + nq],
+                                v,
+                                &scratch.p_buf[c_off..c_off + nq],
+                                backend,
+                            );
+                            true
+                        } else {
+                            let frame = &mut scratch.stack[depth];
+                            frame.internal_id = internal_id as u32;
+                            frame.local_feat = lf;
+                            frame.global_feat = node.feature;
+                            frame.saved_o = saved_o;
+                            frame.go_left = go_left;
+                            frame.left_pruned = false;
+                            frame.child_delta_kind = DELTA_NONE;
+                            frame.child_mutated_state = mutated_state;
+                            frame.stage = 1;
+                            scratch.stack[stack_len] = LinearStackFrame {
+                                node: node.left_child,
+                                ..LinearStackFrame::EMPTY
+                            };
+                            stack_len += 1;
+                            false
+                        }
+                    }
+                    EdgeAction::VisitWithDelta { delta_kind } => {
+                        if nodes[left_idx].is_leaf() {
+                            scratch.feat_o[lf as usize] = saved_o;
+                            let v = nodes[left_idx].leaf_value();
+                            shap_quad_scale_into(
+                                &mut scratch.b_buf[d_off..d_off + nq],
+                                v,
+                                &scratch.p_buf[c_off..c_off + nq],
+                                backend,
+                            );
+                            if let Some(delta) =
+                                delta_slice_dynamic(rule, tables, internal_id, delta_kind)
+                            {
+                                let b_parent = &scratch.b_buf[d_off..d_off + nq];
+                                let out_idx = if LOCAL_OUT {
+                                    lf as usize
+                                } else {
+                                    node.feature as usize
+                                };
+                                phi_out[out_idx] +=
+                                    shap_quad_dot_checked(delta, b_parent, backend)?;
+                            }
+                            true
+                        } else {
+                            let frame = &mut scratch.stack[depth];
+                            frame.internal_id = internal_id as u32;
+                            frame.local_feat = lf;
+                            frame.global_feat = node.feature;
+                            frame.saved_o = saved_o;
+                            frame.go_left = go_left;
+                            frame.left_pruned = false;
+                            frame.child_delta_kind = delta_kind;
+                            frame.child_mutated_state = true;
+                            frame.stage = 1;
+                            scratch.stack[stack_len] = LinearStackFrame {
+                                node: node.left_child,
+                                ..LinearStackFrame::EMPTY
+                            };
+                            stack_len += 1;
+                            false
+                        }
+                    }
                 };
 
-                let frame = &mut scratch.stack[depth];
-                frame.internal_id = internal_id as u32;
-                frame.local_feat = lf;
-                frame.global_feat = node.feature;
-                frame.saved_o = saved_o;
-                frame.go_left = go_left;
-                frame.left_pruned = left_pruned;
-                frame.child_delta_kind = delta_kind;
-                frame.child_mutated_state = mutated;
-                frame.stage = 1;
+                if !left_resolved {
+                    continue;
+                }
 
-                if !left_pruned {
-                    scratch.stack[stack_len] = LinearStackFrame {
-                        node: node.left_child,
-                        ..LinearStackFrame::EMPTY
-                    };
-                    stack_len += 1;
+                // Left child resolved inline (pruned or leaf): immediately process right child.
+                let (p_head, p_tail) = scratch.p_buf.split_at_mut(c_off);
+                let p_parent = &p_head[d_off..d_off + nq];
+                let p_child = &mut p_tail[..nq];
+
+                let right_action = prepare_edge_dynamic(
+                    rule,
+                    tables,
+                    cond,
+                    internal_id,
+                    1,
+                    lf,
+                    r_right[node_idx],
+                    !go_left,
+                    saved_o,
+                    p_parent,
+                    p_child,
+                    scratch.feat_o,
+                    backend,
+                );
+
+                let right_idx = node.right_child() as usize;
+                match right_action {
+                    EdgeAction::Prune => {
+                        stack_len -= 1;
+                    }
+                    EdgeAction::VisitNoDelta { mutated_state } => {
+                        if nodes[right_idx].is_leaf() {
+                            if mutated_state {
+                                scratch.feat_o[lf as usize] = saved_o;
+                            }
+                            let v = nodes[right_idx].leaf_value();
+                            shap_quad_scale_add_in_place(
+                                &mut scratch.b_buf[d_off..d_off + nq],
+                                v,
+                                &scratch.p_buf[c_off..c_off + nq],
+                                backend,
+                            );
+                            stack_len -= 1;
+                        } else {
+                            let frame = &mut scratch.stack[depth];
+                            frame.internal_id = internal_id as u32;
+                            frame.local_feat = lf;
+                            frame.global_feat = node.feature;
+                            frame.saved_o = saved_o;
+                            frame.child_delta_kind = DELTA_NONE;
+                            frame.child_mutated_state = mutated_state;
+                            frame.stage = 2;
+                            scratch.stack[stack_len] = LinearStackFrame {
+                                node: node.right_child(),
+                                ..LinearStackFrame::EMPTY
+                            };
+                            stack_len += 1;
+                        }
+                    }
+                    EdgeAction::VisitWithDelta { delta_kind } => {
+                        if nodes[right_idx].is_leaf() {
+                            scratch.feat_o[lf as usize] = saved_o;
+                            let v = nodes[right_idx].leaf_value();
+                            if let Some(delta) =
+                                delta_slice_dynamic(rule, tables, internal_id, delta_kind)
+                            {
+                                let p_child = &scratch.p_buf[c_off..c_off + nq];
+                                let out_idx = if LOCAL_OUT {
+                                    lf as usize
+                                } else {
+                                    node.feature as usize
+                                };
+                                let prod = v * shap_quad_dot_checked(delta, p_child, backend)?;
+                                if prod.is_finite() {
+                                    phi_out[out_idx] += prod;
+                                } else {
+                                    let b_child = &mut scratch.b_buf[c_off..c_off + nq];
+                                    shap_quad_scale_into(b_child, v, p_child, backend);
+                                    phi_out[out_idx] +=
+                                        shap_quad_dot_checked(delta, b_child, backend)?;
+                                }
+                            }
+                            shap_quad_scale_add_in_place(
+                                &mut scratch.b_buf[d_off..d_off + nq],
+                                v,
+                                &scratch.p_buf[c_off..c_off + nq],
+                                backend,
+                            );
+                            stack_len -= 1;
+                        } else {
+                            let frame = &mut scratch.stack[depth];
+                            frame.internal_id = internal_id as u32;
+                            frame.local_feat = lf;
+                            frame.global_feat = node.feature;
+                            frame.saved_o = saved_o;
+                            frame.child_delta_kind = delta_kind;
+                            frame.child_mutated_state = true;
+                            frame.stage = 2;
+                            scratch.stack[stack_len] = LinearStackFrame {
+                                node: node.right_child(),
+                                ..LinearStackFrame::EMPTY
+                            };
+                            stack_len += 1;
+                        }
+                    }
                 }
             }
             1 => {
                 let c_off = (depth + 1) * stride;
                 let lf = top.local_feat;
                 let internal_id = top.internal_id as usize;
-                if !top.left_pruned {
-                    if top.child_mutated_state {
-                        scratch.feat_o[lf as usize] = top.saved_o;
-                    }
-                    if let Some(delta) =
-                        delta_slice_dynamic(rule, tables, internal_id, top.child_delta_kind)
-                    {
-                        let b_child = &scratch.b_buf[c_off..c_off + nq];
-                        let out_idx = if LOCAL_OUT {
-                            lf as usize
-                        } else {
-                            top.global_feat as usize
-                        };
-                        phi_out[out_idx] += shap_quad_dot_checked(delta, b_child, backend)?;
-                    }
-                    let (b_head, b_tail) = scratch.b_buf.split_at_mut(c_off);
-                    b_head[d_off..d_off + nq].copy_from_slice(&b_tail[..nq]);
-                } else {
-                    for slot in &mut scratch.b_buf[d_off..d_off + nq] {
-                        *slot = 0.0;
-                    }
+                if top.child_mutated_state {
+                    scratch.feat_o[lf as usize] = top.saved_o;
                 }
+                if let Some(delta) =
+                    delta_slice_dynamic(rule, tables, internal_id, top.child_delta_kind)
+                {
+                    let b_child = &scratch.b_buf[c_off..c_off + nq];
+                    let out_idx = if LOCAL_OUT {
+                        lf as usize
+                    } else {
+                        top.global_feat as usize
+                    };
+                    phi_out[out_idx] += shap_quad_dot_checked(delta, b_child, backend)?;
+                }
+                let (b_head, b_tail) = scratch.b_buf.split_at_mut(c_off);
+                b_head[d_off..d_off + nq].copy_from_slice(&b_tail[..nq]);
 
                 let (p_head, p_tail) = scratch.p_buf.split_at_mut(c_off);
                 let p_parent = &p_head[d_off..d_off + nq];
@@ -1929,31 +2078,77 @@ fn eval_tree_linear_dynamic<const LOCAL_OUT: bool, R: RowHandle>(
                     backend,
                 );
 
+                let right_idx = node.right_child() as usize;
                 match action {
                     EdgeAction::Prune => {
                         stack_len -= 1;
                     }
                     EdgeAction::VisitNoDelta { mutated_state } => {
-                        let frame = &mut scratch.stack[depth];
-                        frame.child_delta_kind = DELTA_NONE;
-                        frame.child_mutated_state = mutated_state;
-                        frame.stage = 2;
-                        scratch.stack[stack_len] = LinearStackFrame {
-                            node: node.right_child(),
-                            ..LinearStackFrame::EMPTY
-                        };
-                        stack_len += 1;
+                        if nodes[right_idx].is_leaf() {
+                            if mutated_state {
+                                scratch.feat_o[lf as usize] = top.saved_o;
+                            }
+                            let v = nodes[right_idx].leaf_value();
+                            shap_quad_scale_add_in_place(
+                                &mut scratch.b_buf[d_off..d_off + nq],
+                                v,
+                                &scratch.p_buf[c_off..c_off + nq],
+                                backend,
+                            );
+                            stack_len -= 1;
+                        } else {
+                            let frame = &mut scratch.stack[depth];
+                            frame.child_delta_kind = DELTA_NONE;
+                            frame.child_mutated_state = mutated_state;
+                            frame.stage = 2;
+                            scratch.stack[stack_len] = LinearStackFrame {
+                                node: node.right_child(),
+                                ..LinearStackFrame::EMPTY
+                            };
+                            stack_len += 1;
+                        }
                     }
                     EdgeAction::VisitWithDelta { delta_kind } => {
-                        let frame = &mut scratch.stack[depth];
-                        frame.child_delta_kind = delta_kind;
-                        frame.child_mutated_state = true;
-                        frame.stage = 2;
-                        scratch.stack[stack_len] = LinearStackFrame {
-                            node: node.right_child(),
-                            ..LinearStackFrame::EMPTY
-                        };
-                        stack_len += 1;
+                        if nodes[right_idx].is_leaf() {
+                            scratch.feat_o[lf as usize] = top.saved_o;
+                            let v = nodes[right_idx].leaf_value();
+                            if let Some(delta) =
+                                delta_slice_dynamic(rule, tables, internal_id, delta_kind)
+                            {
+                                let p_child = &scratch.p_buf[c_off..c_off + nq];
+                                let out_idx = if LOCAL_OUT {
+                                    lf as usize
+                                } else {
+                                    top.global_feat as usize
+                                };
+                                let prod = v * shap_quad_dot_checked(delta, p_child, backend)?;
+                                if prod.is_finite() {
+                                    phi_out[out_idx] += prod;
+                                } else {
+                                    let b_child = &mut scratch.b_buf[c_off..c_off + nq];
+                                    shap_quad_scale_into(b_child, v, p_child, backend);
+                                    phi_out[out_idx] +=
+                                        shap_quad_dot_checked(delta, b_child, backend)?;
+                                }
+                            }
+                            shap_quad_scale_add_in_place(
+                                &mut scratch.b_buf[d_off..d_off + nq],
+                                v,
+                                &scratch.p_buf[c_off..c_off + nq],
+                                backend,
+                            );
+                            stack_len -= 1;
+                        } else {
+                            let frame = &mut scratch.stack[depth];
+                            frame.child_delta_kind = delta_kind;
+                            frame.child_mutated_state = true;
+                            frame.stage = 2;
+                            scratch.stack[stack_len] = LinearStackFrame {
+                                node: node.right_child(),
+                                ..LinearStackFrame::EMPTY
+                            };
+                            stack_len += 1;
+                        }
                     }
                 }
             }
@@ -3345,103 +3540,6 @@ fn eval_oblivious_linear_vec_with_levels(
             phi_local,
             backend,
         )
-    }
-}
-
-/// Evaluates 4 foreground rows simultaneously on a pre-flattened pure-numerical scalar
-/// [`CompiledShapTree`] using the `group_mask: u8` coalesced L0 SIMD kernel (`0`-ULP exact
-/// vs 4× single-row, populating only `0..u_t` in `x_local_batch4` with zero stack zeroing).
-#[allow(clippy::too_many_arguments)]
-#[inline]
-pub(crate) fn eval_tree_linear_hot_batch4<const NQ: usize, R: RowHandle>(
-    fast: &[LinearHotNode<NQ>],
-    tree: &CompiledShapTree,
-    rows: [R; 4],
-    x_local_batch4: &mut [[f64; 4]],
-    phi_outs: &mut [&mut [f64]; 4],
-    backend: KernelBackend,
-) {
-    let u_t = tree.local_to_global.len();
-    if fast.is_empty() || u_t == 0 {
-        return;
-    }
-    for (lf, &gf_u32) in tree.local_to_global.iter().enumerate() {
-        let gf = gf_u32 as usize;
-        x_local_batch4[lf] = [
-            rows[0].feature_f64(gf),
-            rows[1].feature_f64(gf),
-            rows[2].feature_f64(gf),
-            rows[3].feature_f64(gf),
-        ];
-    }
-    let eff_backend = if NQ == 1 {
-        KernelBackend::Scalar
-    } else if NQ <= 4 && backend == KernelBackend::Avx512 {
-        KernelBackend::Avx2
-    } else {
-        backend
-    };
-    match NQ {
-        1 => {
-            eval_linear_hot_tree_batch4_simd::<1>(
-                match &tree.linear_tables.fast_nodes {
-                    FastLinearNodes::N1(v) => v,
-                    _ => unreachable!(),
-                },
-                &tree.linear_tables.rep_cold_quad,
-                tree.linear_tables.self_nested_mask,
-                &GL_1,
-                &x_local_batch4[..u_t],
-                false,
-                phi_outs,
-                KernelBackend::Scalar,
-            );
-        }
-        2 => {
-            eval_linear_hot_tree_batch4_simd::<2>(
-                match &tree.linear_tables.fast_nodes {
-                    FastLinearNodes::N2(v) => v,
-                    _ => unreachable!(),
-                },
-                &tree.linear_tables.rep_cold_quad,
-                tree.linear_tables.self_nested_mask,
-                &GL_2,
-                &x_local_batch4[..u_t],
-                false,
-                phi_outs,
-                eff_backend,
-            );
-        }
-        4 => {
-            eval_linear_hot_tree_batch4_simd::<4>(
-                match &tree.linear_tables.fast_nodes {
-                    FastLinearNodes::N4(v) => v,
-                    _ => unreachable!(),
-                },
-                &tree.linear_tables.rep_cold_quad,
-                tree.linear_tables.self_nested_mask,
-                &GL_4,
-                &x_local_batch4[..u_t],
-                false,
-                phi_outs,
-                eff_backend,
-            );
-        }
-        _ => {
-            eval_linear_hot_tree_batch4_simd::<8>(
-                match &tree.linear_tables.fast_nodes {
-                    FastLinearNodes::N8(v) => v,
-                    _ => unreachable!(),
-                },
-                &tree.linear_tables.rep_cold_quad,
-                tree.linear_tables.self_nested_mask,
-                &GL_8,
-                &x_local_batch4[..u_t],
-                false,
-                phi_outs,
-                eff_backend,
-            );
-        }
     }
 }
 
