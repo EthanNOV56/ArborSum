@@ -291,6 +291,24 @@ const COL_MAJOR_TILE_MAX_COLS: usize = 64;
 #[cfg(miri)]
 const COL_MAJOR_TILE_MAX_COLS: usize = 16;
 
+/// Sub-tile height for stack `RowMajor<f32> -> ColMajor<f32>` L1d transpose on narrow
+/// [`ObliviousTree`] ensembles (`64 * 64 * 4 = 16 KiB` on native; `32 * 16 * 4 = 2 KiB` on Miri).
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+const OBLIVIOUS_RM_TRANSPOSE_ROWS: usize = 64;
+#[cfg(all(target_arch = "x86_64", miri))]
+const OBLIVIOUS_RM_TRANSPOSE_ROWS: usize = 32;
+
+/// Number of [`ObliviousTreeF32`] descriptors pre-cached on the stack per transposed chunk so
+/// per-level `f64 -> f32` narrowing is paid once per chunk rather than once per 64-row sub-tile.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+const OBLIVIOUS_TRANSPOSE_ARR_CACHE: usize = 64;
+#[cfg(all(target_arch = "x86_64", miri))]
+const OBLIVIOUS_TRANSPOSE_ARR_CACHE: usize = 8;
+
+/// Stack buffer capacity for L1d `RowMajor<f32> -> ColMajor<f32>` oblivious tile transpose.
+#[cfg(target_arch = "x86_64")]
+const OBLIVIOUS_RM_TRANSPOSE_BUF_LEN: usize = OBLIVIOUS_RM_TRANSPOSE_ROWS * COL_MAJOR_TILE_MAX_COLS;
+
 /// Micro-batch stack [`ColMajorView`] transpose capacity (`16 * 65 = 1,040` elements).
 const COL_MAJOR_MICRO_BUF_LEN: usize = COL_MAJOR_MICRO_ROWS * (COL_MAJOR_TILE_MAX_COLS + 1);
 
@@ -13839,12 +13857,14 @@ fn eval_oblivious_tree_tile_auto<M: MatrixRows>(
     out_idx: usize,
     simd_mode: PredictSimdMode,
 ) {
-    if tree.depth() == 0 {
+    let tile_rows = tile_out.len() / num_outputs;
+    if tree.depth() == 0 || tile_rows < 8 {
         eval_oblivious_tree_tile_portable(tree, matrix, row_start, tile_out, num_outputs, out_idx);
         return;
     }
     #[cfg(target_arch = "x86_64")]
     if simd_mode.has_avx512() {
+        assert!(is_avx512_available());
         if let Some((data, n_cols)) = matrix.row_major_f32()
             && n_cols <= predict_avx512::AVX512_MAX_GATHER_COLS
         {
@@ -14003,6 +14023,161 @@ pub(super) fn oblivious_tree_active_bytes(tree: &ObliviousTree, desc_bytes: usiz
     )
 }
 
+/// Zero-allocation L1d stack `RowMajor<f32> -> ColMajor<f32>` transpose evaluator for narrow
+/// pure-numerical [`ObliviousTree`] ensembles (`tile_rows >= 32`, `1 <= n_cols <= 64`,
+/// `sum_t depth(t) >= 2 * n_cols`), eliminating all `RowMajor` feature gathers while preserving
+/// exact ascending tree accumulation order (`0`-ULP bit-identical to `RowMajor` & `ColMajor`).
+///
+/// Kept `#[inline(never)]` so micro-batch callers (`B < 32`) pay zero stack-probe overhead.
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_tile_oblivious_rm_transposed_f32(
+    trees: &[ObliviousTree],
+    leaf_vector_dim: u32,
+    post_transform: PostTransform,
+    raw_margin: bool,
+    data: &[f32],
+    n_cols: usize,
+    row_start: usize,
+    tile_out: &mut [f64],
+    num_outputs: usize,
+    simd_mode: PredictSimdMode,
+) {
+    let tile_rows = tile_out.len() / num_outputs;
+    let is_vector = leaf_vector_dim > 1;
+    let use_avx512 = simd_mode.has_avx512();
+    if use_avx512 {
+        assert!(is_avx512_available());
+    }
+
+    let cached_count = trees.len().min(OBLIVIOUS_TRANSPOSE_ARR_CACHE);
+    let mut cached_arrs = [ObliviousTreeF32::empty(); OBLIVIOUS_TRANSPOSE_ARR_CACHE];
+    for (t, tree) in trees.iter().take(cached_count).enumerate() {
+        if tree.depth() > 0 {
+            cached_arrs[t].load_from_oblivious(tree);
+        }
+    }
+    let mut overflow_arr = ObliviousTreeF32::empty();
+    let mut cm_buf = [0.0f32; OBLIVIOUS_RM_TRANSPOSE_BUF_LEN];
+
+    let mut sub_off = 0usize;
+    while sub_off < tile_rows {
+        let sub_len = (tile_rows - sub_off).min(OBLIVIOUS_RM_TRANSPOSE_ROWS);
+        let src_start = (row_start + sub_off) * n_cols;
+        let src_slice = &data[src_start..src_start + sub_len * n_cols];
+        let sub_out = &mut tile_out[sub_off * num_outputs..(sub_off + sub_len) * num_outputs];
+
+        if sub_len < 8 {
+            let tail_src = RowMajorSource {
+                data: src_slice,
+                n_rows: sub_len,
+                n_cols,
+            };
+            for (t, tree) in trees.iter().enumerate() {
+                eval_oblivious_tree_tile_portable(
+                    tree,
+                    &tail_src,
+                    0,
+                    sub_out,
+                    num_outputs,
+                    t % num_outputs,
+                );
+            }
+        } else {
+            let cm_slice = &mut cm_buf[..sub_len * n_cols];
+            let src_mat = linearspan_core::MatRef::from_row_major_slice(src_slice, sub_len, n_cols)
+                .expect("validated oblivious RM sub-tile shape");
+            let dst_mat =
+                linearspan_core::MatMut::from_col_major_slice_mut(cm_slice, sub_len, n_cols)
+                    .expect("validated oblivious CM stack buffer shape");
+            linearspan_blas::transpose_tile_row_to_col(src_mat, dst_mat)
+                .expect("validated oblivious RM->CM stack tile transpose");
+            let cm_src = ColMajorContigSource {
+                data: cm_slice,
+                n_rows: sub_len,
+                n_cols,
+            };
+            for (t, tree) in trees.iter().enumerate() {
+                if tree.depth() == 0 {
+                    eval_oblivious_tree_tile_portable(
+                        tree,
+                        &cm_src,
+                        0,
+                        sub_out,
+                        num_outputs,
+                        t % num_outputs,
+                    );
+                    continue;
+                }
+                let arr_ref: &ObliviousTreeF32 = if t < cached_count {
+                    &cached_arrs[t]
+                } else {
+                    overflow_arr.load_from_oblivious(tree);
+                    &overflow_arr
+                };
+                let lv = tree.leaf_values();
+                if use_avx512 {
+                    if num_outputs == 1 {
+                        predict_avx512::eval_oblivious_cm_scalar(arr_ref, lv, &cm_src, 0, sub_out);
+                    } else if is_vector {
+                        predict_avx512::eval_oblivious_cm_vector(
+                            arr_ref,
+                            lv,
+                            &cm_src,
+                            0,
+                            sub_out,
+                            num_outputs,
+                        );
+                    } else {
+                        predict_avx512::eval_oblivious_cm_multi_channel(
+                            arr_ref,
+                            lv,
+                            &cm_src,
+                            0,
+                            sub_out,
+                            num_outputs,
+                            t % num_outputs,
+                        );
+                    }
+                } else if num_outputs == 1 {
+                    avx2_oblivious_f32::eval_cm_scalar(arr_ref, lv, &cm_src, 0, sub_out);
+                } else if is_vector {
+                    avx2_oblivious_f32::eval_cm_vector(
+                        arr_ref,
+                        lv,
+                        &cm_src,
+                        0,
+                        sub_out,
+                        num_outputs,
+                    );
+                } else {
+                    avx2_oblivious_f32::eval_cm_multi_channel(
+                        arr_ref,
+                        lv,
+                        &cm_src,
+                        0,
+                        sub_out,
+                        num_outputs,
+                        t % num_outputs,
+                    );
+                }
+            }
+        }
+
+        if !raw_margin {
+            if num_outputs == 1 {
+                apply_post_transform_scalar(post_transform, sub_out);
+            } else {
+                for row_slice in sub_out.chunks_exact_mut(num_outputs) {
+                    apply_post_transform_row(post_transform, row_slice);
+                }
+            }
+        }
+        sub_off += sub_len;
+    }
+}
+
 /// Cache-tiled 2D L1d batch evaluation for a pure-numerical [`ObliviousTree`] slice (supporting
 /// scalar `K == 1`, classic multi-output `K >= 2, leaf_vector_dim == 1`, and vector-leaf
 /// `K >= 2, leaf_vector_dim == K`).
@@ -14033,105 +14208,90 @@ fn eval_tile_oblivious_numerical<M: MatrixRows>(
     let is_vector = leaf_vector_dim > 1;
 
     #[cfg(target_arch = "x86_64")]
-    if simd_mode.has_avx512()
-        && predict_avx512::eval_tile_oblivious_avx512(
-            trees,
-            leaf_vector_dim,
-            post_transform,
-            raw_margin,
-            matrix,
-            row_start,
-            tile_out,
-            num_outputs,
-        )
-    {
-        return;
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    if simd_mode.has_avx2() {
-        if let Some((data, n_cols)) = matrix.row_major_f32()
-            && n_cols <= (i32::MAX as usize) / 8
+    if tile_rows >= 8 {
+        if simd_mode.has_avx2()
+            && let Some((data, n_cols)) = matrix.row_major_f32()
+            && tile_rows >= 32
+            && n_cols > 0
+            && n_cols <= COL_MAJOR_TILE_MAX_COLS
         {
-            let sub_tile = avx2_f32_l1d_sub_tile(n_cols, num_outputs);
-            let mut batch_arrs = [ObliviousTreeF32::empty(); OBLIVIOUS_AVX2_TREE_BATCH];
-            let mut batch_idx = [0usize; OBLIVIOUS_AVX2_TREE_BATCH];
-            let mut t_idx = 0usize;
-            while t_idx < trees.len() {
-                if trees[t_idx].depth() == 0 {
-                    eval_oblivious_tree_tile_portable(
-                        &trees[t_idx],
-                        matrix,
-                        row_start,
-                        tile_out,
-                        num_outputs,
-                        t_idx % num_outputs,
-                    );
-                    t_idx += 1;
-                    continue;
-                }
-                let mut batch_len = 0usize;
-                let mut batch_bytes = 0usize;
-                while batch_len < OBLIVIOUS_AVX2_TREE_BATCH && t_idx + batch_len < trees.len() {
-                    let t = t_idx + batch_len;
-                    let tree = &trees[t];
-                    if tree.depth() == 0 {
-                        break;
+            let total_levels: usize = trees.iter().map(ObliviousTree::depth).sum();
+            if total_levels >= 2 * n_cols {
+                eval_tile_oblivious_rm_transposed_f32(
+                    trees,
+                    leaf_vector_dim,
+                    post_transform,
+                    raw_margin,
+                    data,
+                    n_cols,
+                    row_start,
+                    tile_out,
+                    num_outputs,
+                    simd_mode,
+                );
+                return;
+            }
+        }
+
+        if simd_mode.has_avx512()
+            && predict_avx512::eval_tile_oblivious_avx512(
+                trees,
+                leaf_vector_dim,
+                post_transform,
+                raw_margin,
+                matrix,
+                row_start,
+                tile_out,
+                num_outputs,
+            )
+        {
+            return;
+        }
+
+        if simd_mode.has_avx2() {
+            if let Some((data, n_cols)) = matrix.row_major_f32()
+                && n_cols <= (i32::MAX as usize) / 8
+            {
+                let sub_tile = avx2_f32_l1d_sub_tile(n_cols, num_outputs);
+                let mut batch_arrs = [ObliviousTreeF32::empty(); OBLIVIOUS_AVX2_TREE_BATCH];
+                let mut batch_idx = [0usize; OBLIVIOUS_AVX2_TREE_BATCH];
+                let mut t_idx = 0usize;
+                while t_idx < trees.len() {
+                    if trees[t_idx].depth() == 0 {
+                        eval_oblivious_tree_tile_portable(
+                            &trees[t_idx],
+                            matrix,
+                            row_start,
+                            tile_out,
+                            num_outputs,
+                            t_idx % num_outputs,
+                        );
+                        t_idx += 1;
+                        continue;
                     }
-                    let next_bytes =
-                        oblivious_tree_active_bytes(tree, core::mem::size_of::<ObliviousTreeF32>());
-                    if batch_len > 0
-                        && batch_bytes.saturating_add(next_bytes) > L1D_TREE_BATCH_BUDGET_BYTES
-                    {
-                        break;
-                    }
-                    batch_arrs[batch_len].load_from_oblivious(tree);
-                    batch_idx[batch_len] = t;
-                    batch_bytes = batch_bytes.saturating_add(next_bytes);
-                    batch_len += 1;
-                }
-                if batch_len == 1 || tile_rows <= sub_tile {
-                    for b in 0..batch_len {
-                        let t = batch_idx[b];
-                        let lv = trees[t].leaf_values();
-                        if num_outputs == 1 {
-                            avx2_oblivious_f32::eval_rm_scalar(
-                                &batch_arrs[b],
-                                lv,
-                                data,
-                                n_cols,
-                                row_start,
-                                tile_out,
-                            );
-                        } else if is_vector {
-                            avx2_oblivious_f32::eval_rm_vector(
-                                &batch_arrs[b],
-                                lv,
-                                data,
-                                n_cols,
-                                row_start,
-                                tile_out,
-                                num_outputs,
-                            );
-                        } else {
-                            avx2_oblivious_f32::eval_rm_multi_channel(
-                                &batch_arrs[b],
-                                lv,
-                                data,
-                                n_cols,
-                                row_start,
-                                tile_out,
-                                num_outputs,
-                                t % num_outputs,
-                            );
+                    let mut batch_len = 0usize;
+                    let mut batch_bytes = 0usize;
+                    while batch_len < OBLIVIOUS_AVX2_TREE_BATCH && t_idx + batch_len < trees.len() {
+                        let t = t_idx + batch_len;
+                        let tree = &trees[t];
+                        if tree.depth() == 0 {
+                            break;
                         }
+                        let next_bytes = oblivious_tree_active_bytes(
+                            tree,
+                            core::mem::size_of::<ObliviousTreeF32>(),
+                        );
+                        if batch_len > 0
+                            && batch_bytes.saturating_add(next_bytes) > L1D_TREE_BATCH_BUDGET_BYTES
+                        {
+                            break;
+                        }
+                        batch_arrs[batch_len].load_from_oblivious(tree);
+                        batch_idx[batch_len] = t;
+                        batch_bytes = batch_bytes.saturating_add(next_bytes);
+                        batch_len += 1;
                     }
-                } else {
-                    let mut sub_off = 0usize;
-                    while sub_off < tile_rows {
-                        let sub_len = (tile_rows - sub_off).min(sub_tile);
-                        let sub_out =
-                            &mut tile_out[sub_off * num_outputs..(sub_off + sub_len) * num_outputs];
+                    if batch_len == 1 || tile_rows <= sub_tile {
                         for b in 0..batch_len {
                             let t = batch_idx[b];
                             let lv = trees[t].leaf_values();
@@ -14141,8 +14301,8 @@ fn eval_tile_oblivious_numerical<M: MatrixRows>(
                                     lv,
                                     data,
                                     n_cols,
-                                    row_start + sub_off,
-                                    sub_out,
+                                    row_start,
+                                    tile_out,
                                 );
                             } else if is_vector {
                                 avx2_oblivious_f32::eval_rm_vector(
@@ -14150,8 +14310,8 @@ fn eval_tile_oblivious_numerical<M: MatrixRows>(
                                     lv,
                                     data,
                                     n_cols,
-                                    row_start + sub_off,
-                                    sub_out,
+                                    row_start,
+                                    tile_out,
                                     num_outputs,
                                 );
                             } else {
@@ -14160,107 +14320,112 @@ fn eval_tile_oblivious_numerical<M: MatrixRows>(
                                     lv,
                                     data,
                                     n_cols,
-                                    row_start + sub_off,
-                                    sub_out,
+                                    row_start,
+                                    tile_out,
                                     num_outputs,
                                     t % num_outputs,
                                 );
                             }
                         }
-                        sub_off += sub_len;
-                    }
-                }
-                t_idx += batch_len;
-            }
-            if !raw_margin {
-                if num_outputs == 1 {
-                    apply_post_transform_scalar(post_transform, tile_out);
-                } else {
-                    for row_slice in tile_out.chunks_exact_mut(num_outputs) {
-                        apply_post_transform_row(post_transform, row_slice);
-                    }
-                }
-            }
-            return;
-        }
-
-        if matrix.col_major_f32_col(0).is_some() {
-            let sub_tile = oblivious_col_major_f32_l1d_sub_tile(num_outputs);
-            let mut batch_arrs = [ObliviousTreeF32::empty(); OBLIVIOUS_AVX2_TREE_BATCH];
-            let mut batch_idx = [0usize; OBLIVIOUS_AVX2_TREE_BATCH];
-            let mut t_idx = 0usize;
-            while t_idx < trees.len() {
-                if trees[t_idx].depth() == 0 {
-                    eval_oblivious_tree_tile_portable(
-                        &trees[t_idx],
-                        matrix,
-                        row_start,
-                        tile_out,
-                        num_outputs,
-                        t_idx % num_outputs,
-                    );
-                    t_idx += 1;
-                    continue;
-                }
-                let mut batch_len = 0usize;
-                let mut batch_bytes = 0usize;
-                while batch_len < OBLIVIOUS_AVX2_TREE_BATCH && t_idx + batch_len < trees.len() {
-                    let t = t_idx + batch_len;
-                    let tree = &trees[t];
-                    if tree.depth() == 0 {
-                        break;
-                    }
-                    let next_bytes =
-                        oblivious_tree_active_bytes(tree, core::mem::size_of::<ObliviousTreeF32>());
-                    if batch_len > 0
-                        && batch_bytes.saturating_add(next_bytes) > L1D_TREE_BATCH_BUDGET_BYTES
-                    {
-                        break;
-                    }
-                    batch_arrs[batch_len].load_from_oblivious(tree);
-                    batch_idx[batch_len] = t;
-                    batch_bytes = batch_bytes.saturating_add(next_bytes);
-                    batch_len += 1;
-                }
-                if batch_len == 1 || tile_rows <= sub_tile {
-                    for b in 0..batch_len {
-                        let t = batch_idx[b];
-                        let lv = trees[t].leaf_values();
-                        if num_outputs == 1 {
-                            avx2_oblivious_f32::eval_cm_scalar(
-                                &batch_arrs[b],
-                                lv,
-                                matrix,
-                                row_start,
-                                tile_out,
-                            );
-                        } else if is_vector {
-                            avx2_oblivious_f32::eval_cm_vector(
-                                &batch_arrs[b],
-                                lv,
-                                matrix,
-                                row_start,
-                                tile_out,
-                                num_outputs,
-                            );
-                        } else {
-                            avx2_oblivious_f32::eval_cm_multi_channel(
-                                &batch_arrs[b],
-                                lv,
-                                matrix,
-                                row_start,
-                                tile_out,
-                                num_outputs,
-                                t % num_outputs,
-                            );
+                    } else {
+                        let mut sub_off = 0usize;
+                        while sub_off < tile_rows {
+                            let sub_len = (tile_rows - sub_off).min(sub_tile);
+                            let sub_out = &mut tile_out
+                                [sub_off * num_outputs..(sub_off + sub_len) * num_outputs];
+                            for b in 0..batch_len {
+                                let t = batch_idx[b];
+                                let lv = trees[t].leaf_values();
+                                if num_outputs == 1 {
+                                    avx2_oblivious_f32::eval_rm_scalar(
+                                        &batch_arrs[b],
+                                        lv,
+                                        data,
+                                        n_cols,
+                                        row_start + sub_off,
+                                        sub_out,
+                                    );
+                                } else if is_vector {
+                                    avx2_oblivious_f32::eval_rm_vector(
+                                        &batch_arrs[b],
+                                        lv,
+                                        data,
+                                        n_cols,
+                                        row_start + sub_off,
+                                        sub_out,
+                                        num_outputs,
+                                    );
+                                } else {
+                                    avx2_oblivious_f32::eval_rm_multi_channel(
+                                        &batch_arrs[b],
+                                        lv,
+                                        data,
+                                        n_cols,
+                                        row_start + sub_off,
+                                        sub_out,
+                                        num_outputs,
+                                        t % num_outputs,
+                                    );
+                                }
+                            }
+                            sub_off += sub_len;
                         }
                     }
-                } else {
-                    let mut sub_off = 0usize;
-                    while sub_off < tile_rows {
-                        let sub_len = (tile_rows - sub_off).min(sub_tile);
-                        let sub_out =
-                            &mut tile_out[sub_off * num_outputs..(sub_off + sub_len) * num_outputs];
+                    t_idx += batch_len;
+                }
+                if !raw_margin {
+                    if num_outputs == 1 {
+                        apply_post_transform_scalar(post_transform, tile_out);
+                    } else {
+                        for row_slice in tile_out.chunks_exact_mut(num_outputs) {
+                            apply_post_transform_row(post_transform, row_slice);
+                        }
+                    }
+                }
+                return;
+            }
+
+            if matrix.col_major_f32_col(0).is_some() {
+                let sub_tile = oblivious_col_major_f32_l1d_sub_tile(num_outputs);
+                let mut batch_arrs = [ObliviousTreeF32::empty(); OBLIVIOUS_AVX2_TREE_BATCH];
+                let mut batch_idx = [0usize; OBLIVIOUS_AVX2_TREE_BATCH];
+                let mut t_idx = 0usize;
+                while t_idx < trees.len() {
+                    if trees[t_idx].depth() == 0 {
+                        eval_oblivious_tree_tile_portable(
+                            &trees[t_idx],
+                            matrix,
+                            row_start,
+                            tile_out,
+                            num_outputs,
+                            t_idx % num_outputs,
+                        );
+                        t_idx += 1;
+                        continue;
+                    }
+                    let mut batch_len = 0usize;
+                    let mut batch_bytes = 0usize;
+                    while batch_len < OBLIVIOUS_AVX2_TREE_BATCH && t_idx + batch_len < trees.len() {
+                        let t = t_idx + batch_len;
+                        let tree = &trees[t];
+                        if tree.depth() == 0 {
+                            break;
+                        }
+                        let next_bytes = oblivious_tree_active_bytes(
+                            tree,
+                            core::mem::size_of::<ObliviousTreeF32>(),
+                        );
+                        if batch_len > 0
+                            && batch_bytes.saturating_add(next_bytes) > L1D_TREE_BATCH_BUDGET_BYTES
+                        {
+                            break;
+                        }
+                        batch_arrs[batch_len].load_from_oblivious(tree);
+                        batch_idx[batch_len] = t;
+                        batch_bytes = batch_bytes.saturating_add(next_bytes);
+                        batch_len += 1;
+                    }
+                    if batch_len == 1 || tile_rows <= sub_tile {
                         for b in 0..batch_len {
                             let t = batch_idx[b];
                             let lv = trees[t].leaf_values();
@@ -14269,16 +14434,16 @@ fn eval_tile_oblivious_numerical<M: MatrixRows>(
                                     &batch_arrs[b],
                                     lv,
                                     matrix,
-                                    row_start + sub_off,
-                                    sub_out,
+                                    row_start,
+                                    tile_out,
                                 );
                             } else if is_vector {
                                 avx2_oblivious_f32::eval_cm_vector(
                                     &batch_arrs[b],
                                     lv,
                                     matrix,
-                                    row_start + sub_off,
-                                    sub_out,
+                                    row_start,
+                                    tile_out,
                                     num_outputs,
                                 );
                             } else {
@@ -14286,28 +14451,67 @@ fn eval_tile_oblivious_numerical<M: MatrixRows>(
                                     &batch_arrs[b],
                                     lv,
                                     matrix,
-                                    row_start + sub_off,
-                                    sub_out,
+                                    row_start,
+                                    tile_out,
                                     num_outputs,
                                     t % num_outputs,
                                 );
                             }
                         }
-                        sub_off += sub_len;
+                    } else {
+                        let mut sub_off = 0usize;
+                        while sub_off < tile_rows {
+                            let sub_len = (tile_rows - sub_off).min(sub_tile);
+                            let sub_out = &mut tile_out
+                                [sub_off * num_outputs..(sub_off + sub_len) * num_outputs];
+                            for b in 0..batch_len {
+                                let t = batch_idx[b];
+                                let lv = trees[t].leaf_values();
+                                if num_outputs == 1 {
+                                    avx2_oblivious_f32::eval_cm_scalar(
+                                        &batch_arrs[b],
+                                        lv,
+                                        matrix,
+                                        row_start + sub_off,
+                                        sub_out,
+                                    );
+                                } else if is_vector {
+                                    avx2_oblivious_f32::eval_cm_vector(
+                                        &batch_arrs[b],
+                                        lv,
+                                        matrix,
+                                        row_start + sub_off,
+                                        sub_out,
+                                        num_outputs,
+                                    );
+                                } else {
+                                    avx2_oblivious_f32::eval_cm_multi_channel(
+                                        &batch_arrs[b],
+                                        lv,
+                                        matrix,
+                                        row_start + sub_off,
+                                        sub_out,
+                                        num_outputs,
+                                        t % num_outputs,
+                                    );
+                                }
+                            }
+                            sub_off += sub_len;
+                        }
+                    }
+                    t_idx += batch_len;
+                }
+                if !raw_margin {
+                    if num_outputs == 1 {
+                        apply_post_transform_scalar(post_transform, tile_out);
+                    } else {
+                        for row_slice in tile_out.chunks_exact_mut(num_outputs) {
+                            apply_post_transform_row(post_transform, row_slice);
+                        }
                     }
                 }
-                t_idx += batch_len;
+                return;
             }
-            if !raw_margin {
-                if num_outputs == 1 {
-                    apply_post_transform_scalar(post_transform, tile_out);
-                } else {
-                    for row_slice in tile_out.chunks_exact_mut(num_outputs) {
-                        apply_post_transform_row(post_transform, row_slice);
-                    }
-                }
-            }
-            return;
         }
     }
 
@@ -18825,7 +19029,7 @@ impl TreeEnsemble {
     /// multi-output ensembles (such as multiclass CART / Random Forest / ExtraTrees classifiers).
     ///
     /// Traverses each canonical topology tree `self.flat_trees()[t * self.num_outputs()]` (`0..n_logical_trees`)
-    /// **once** per row using the same AVX2 [`FlatArrayTreeF32`], Hybrid Top-6, and stack-transposed
+    /// **once** per row using the same AVX2 `FlatArrayTreeF32`, Hybrid Top-6, and stack-transposed
     /// [`ColMajorView`] kernels as [`Self::predict_block_seq_into`], accumulating each reached leaf's
     /// `self.num_outputs()`-element vector from
     /// `leaf_vectors[tree_vector_offsets[t] + leaf_id * self.num_outputs() ..]` in strict ascending

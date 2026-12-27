@@ -10,10 +10,11 @@
 //!   `1..=15` row-tail evaluation and Hybrid Top-6 `d > 6` continuation with optional
 //!   [`CompactNodeF32`] software prefetching isolated behind `const PREFETCH_INTRA` /
 //!   `const PREFETCH_INTER`).
-//! - [`ObliviousTreeF32`] `16x f32` kernels for `RowMajor<f32>` (8-tree L1d batching) and
-//!   `ColMajor<f32>` (zero-gather streaming), supporting scalar (`K == 1`), multi-channel, and
-//!   vector-leaf (`K = 2, 4, 3..=8, >8` masked ZMM) accumulation in strict ascending tree order
-//!   with `_mm512_add_pd` (no FMA).
+//! - [`ObliviousTreeF32`] `16x f32` kernels for `RowMajor<f32>` (8-tree L1d batching, dual-chain
+//!   `2x8` YMM gathers, unmasked 8-row YMM fast path) and `ColMajor<f32>` (zero-gather streaming),
+//!   supporting scalar (`K == 1`), multi-channel, and vector-leaf (`K = 1..=8, >8` unmasked
+//!   `512b/256b/128b/scalar`) accumulation in strict ascending tree order with `_mm512_add_pd` /
+//!   `_mm256_add_pd` / `_mm_add_pd` (no FMA, zero `_mm512_mask_storeu_pd`).
 //! - `predict_leaf_matrix` `16x16` in-register `u32` transpose for [`FlatTree`] (`d in 1..=6`)
 //!   and [`ObliviousTree`] (`RowMajor<f32>` and `ColMajor<f32>`).
 //!
@@ -27,29 +28,33 @@
 #![deny(unsafe_code)]
 
 use core::arch::x86_64::{
-    __m128d, __m256d, __m256i, __m512, __m512d, __m512i, __mmask8, __mmask16, _CMP_GT_OQ,
-    _CMP_NLE_UQ, _CMP_UNORD_Q, _mm_add_pd, _mm_loadu_pd, _mm_storeu_pd, _mm256_add_pd,
-    _mm256_loadu_pd, _mm256_storeu_pd, _mm512_add_epi32, _mm512_add_pd, _mm512_and_si512,
-    _mm512_castsi512_si256, _mm512_extracti64x4_epi64, _mm512_loadu_epi32, _mm512_loadu_pd,
-    _mm512_loadu_ps, _mm512_mask_add_epi32, _mm512_mask_storeu_epi32, _mm512_mask_storeu_pd,
-    _mm512_maskz_loadu_pd, _mm512_maskz_loadu_ps, _mm512_maskz_mov_epi32, _mm512_permutexvar_epi32,
-    _mm512_set1_epi32, _mm512_set1_ps, _mm512_setr_epi32, _mm512_setzero_ps, _mm512_setzero_si512,
-    _mm512_shuffle_i32x4, _mm512_slli_epi32, _mm512_storeu_epi32, _mm512_storeu_pd,
-    _mm512_unpackhi_epi32, _mm512_unpackhi_epi64, _mm512_unpacklo_epi32, _mm512_unpacklo_epi64,
+    __m128d, __m128i, __m256, __m256d, __m256i, __m512, __m512d, __m512i, __mmask8, __mmask16,
+    _CMP_GT_OQ, _CMP_NLE_UQ, _CMP_UNORD_Q, _mm_add_pd, _mm_cvtsi128_si32, _mm_extract_epi32,
+    _mm_loadu_pd, _mm_set_pd, _mm_storeu_pd, _mm256_add_epi32, _mm256_add_pd, _mm256_and_ps,
+    _mm256_and_si256, _mm256_castps_si256, _mm256_castsi256_ps, _mm256_castsi256_si128,
+    _mm256_cmp_ps, _mm256_extracti128_si256, _mm256_i32gather_pd, _mm256_i32gather_ps,
+    _mm256_loadu_pd, _mm256_loadu_ps, _mm256_loadu_si256, _mm256_maskz_mov_epi32, _mm256_or_ps,
+    _mm256_permutevar8x32_epi32, _mm256_permutevar8x32_ps, _mm256_set1_epi32, _mm256_set1_ps,
+    _mm256_setr_epi32, _mm256_setzero_ps, _mm256_setzero_si256, _mm256_slli_epi32,
+    _mm256_storeu_pd, _mm256_storeu_si256, _mm256_sub_epi32, _mm512_add_pd, _mm512_castps512_ps256,
+    _mm512_castsi512_si256, _mm512_extracti64x4_epi64, _mm512_inserti64x4, _mm512_loadu_epi32,
+    _mm512_loadu_pd, _mm512_loadu_ps, _mm512_mask_add_epi32, _mm512_mask_storeu_epi32,
+    _mm512_maskz_loadu_ps, _mm512_set1_epi32, _mm512_set1_ps, _mm512_setr_epi32, _mm512_setzero_ps,
+    _mm512_setzero_si512, _mm512_shuffle_i32x4, _mm512_slli_epi32, _mm512_storeu_epi32,
+    _mm512_storeu_pd, _mm512_unpackhi_epi32, _mm512_unpackhi_epi64, _mm512_unpacklo_epi32,
+    _mm512_unpacklo_epi64,
 };
 #[cfg(not(miri))]
 use core::arch::x86_64::{_MM_HINT_T0, _MM_HINT_T1, _mm_prefetch};
-#[cfg(miri)]
-use core::arch::x86_64::{
-    _mm256_cmp_ps, _mm256_movemask_ps, _mm256_storeu_si256, _mm512_castps_si512,
-    _mm512_castps512_ps256, _mm512_castsi512_ps, _mm512_extractf32x8_ps,
-};
 #[cfg(not(miri))]
 use core::arch::x86_64::{
-    _mm512_cmp_ps_mask, _mm512_i32gather_epi32, _mm512_i32gather_pd, _mm512_i32gather_ps,
-    _mm512_mask_i32gather_epi32, _mm512_mask_i32gather_pd, _mm512_mask_i32gather_ps,
-    _mm512_permutex2var_epi32, _mm512_permutex2var_ps, _mm512_permutexvar_ps, _mm512_setzero_pd,
-    _mm512_test_epi32_mask,
+    _mm256_mmask_i32gather_ps, _mm256_permutex2var_epi32, _mm256_permutex2var_ps,
+    _mm512_cmp_ps_mask, _mm512_i32gather_epi32, _mm512_i32gather_pd, _mm512_mask_i32gather_epi32,
+    _mm512_permutex2var_epi32, _mm512_permutex2var_ps,
+};
+#[cfg(miri)]
+use core::arch::x86_64::{
+    _mm256_movemask_ps, _mm512_castps_si512, _mm512_castsi512_ps, _mm512_extractf32x8_ps,
 };
 use core::mem::MaybeUninit;
 
@@ -119,37 +124,54 @@ fn cmp_ps_mask_512<const IMM8: i32>(a: __m512, b: __m512) -> __mmask16 {
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
-fn test_epi32_mask_512(a: __m512i, b: __m512i) -> __mmask16 {
+fn zext_si256_to_si512(v: __m256i) -> __m512i {
+    _mm512_inserti64x4::<0>(_mm512_setzero_si512(), v)
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+fn combine_si256_to_si512(lo: __m256i, hi: __m256i) -> __m512i {
+    _mm512_inserti64x4::<1>(zext_si256_to_si512(lo), hi)
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+fn permutex2var_epi32_256(a: __m256i, idx: __m256i, b: __m256i) -> __m256i {
     #[cfg(not(miri))]
     {
-        _mm512_test_epi32_mask(a, b)
+        _mm256_permutex2var_epi32(a, idx, b)
     }
     #[cfg(miri)]
     {
-        let mut va = [0u32; 16];
-        let mut vb = [0u32; 16];
-        storeu_u32x16(&mut va, a);
-        storeu_u32x16(&mut vb, b);
-        let mut mask = 0u16;
-        for lane in 0..16 {
-            if (va[lane] & vb[lane]) != 0 {
-                mask |= 1u16 << lane;
-            }
+        let mut va = [0u32; 8];
+        let mut vb = [0u32; 8];
+        let mut vi = [0u32; 8];
+        storeu_u32x8(&mut va, a);
+        storeu_u32x8(&mut vb, b);
+        storeu_u32x8(&mut vi, idx);
+        let mut out = [0u32; 8];
+        for lane in 0..8 {
+            let sel = (vi[lane] & 15) as usize;
+            out[lane] = if sel < 8 { va[sel] } else { vb[sel - 8] };
         }
-        mask
+        loadu_u32x8(&out)
     }
 }
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
-fn permutexvar_ps_512(idx: __m512i, a: __m512) -> __m512 {
+fn permutex2var_ps_256(a: __m256, idx: __m256i, b: __m256) -> __m256 {
     #[cfg(not(miri))]
     {
-        _mm512_permutexvar_ps(idx, a)
+        _mm256_permutex2var_ps(a, idx, b)
     }
     #[cfg(miri)]
     {
-        _mm512_castsi512_ps(_mm512_permutexvar_epi32(idx, _mm512_castps_si512(a)))
+        _mm256_castsi256_ps(permutex2var_epi32_256(
+            _mm256_castps_si256(a),
+            idx,
+            _mm256_castps_si256(b),
+        ))
     }
 }
 
@@ -255,51 +277,68 @@ unsafe fn mask_storeu_u32x16(dst: *mut u32, k: __mmask16, v: __m512i) {
 #[inline]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
 #[allow(unsafe_code)]
-unsafe fn gather_f32x16(indices: __m512i, base: *const f32) -> __m512 {
-    #[cfg(not(miri))]
-    {
-        // SAFETY: Validated `feature < n_cols`, `16 * n_cols <= i32::MAX as usize` prevents signed
-        // `i32` offset overflow, and `row_off + 16 * n_cols <= tile_data.len()` guarantees every lane
-        // addresses an initialized `f32` within `tile_data`'s provenance.
-        unsafe { _mm512_i32gather_ps::<4>(indices, base) }
-    }
-    #[cfg(miri)]
-    {
-        // Miri does not yet implement `llvm.x86.avx512.gather.dps.512`; emulate via explicit
-        // per-lane `base.offset(idx)` dereferences so Miri strictly verifies every lane's bounds,
-        // provenance, and initialization.
-        let mut idx = [0u32; 16];
-        storeu_u32x16(&mut idx, indices);
-        let mut out = [0.0f32; 16];
-        for lane in 0..16 {
-            let off = (idx[lane] as i32) as isize;
-            // SAFETY: Caller guarantees every signed `i32` offset lies within `base`'s live slice.
-            let p = unsafe { base.offset(off) };
-            // SAFETY: `p` points to an initialized `f32` within `base`'s live provenance.
-            out[lane] = unsafe { *p };
-        }
-        loadu_f32x16_arr(&out)
-    }
+fn loadu_u32x8(chunk: &[u32; 8]) -> __m256i {
+    let ptr = core::ptr::from_ref(chunk).cast::<__m256i>();
+    // SAFETY: `chunk` is a live shared reference to `[u32; 8]` (32 contiguous initialized bytes
+    // with full 32B provenance); `_mm256_loadu_si256` imposes no 32-byte alignment requirement.
+    unsafe { _mm256_loadu_si256(ptr) }
 }
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
 #[allow(unsafe_code)]
-unsafe fn mask_gather_f32x16(k: __mmask16, indices: __m512i, base: *const f32) -> __m512 {
+fn loadu_f32x8_arr(chunk: &[f32; 8]) -> __m256 {
+    let ptr = core::ptr::from_ref(chunk).cast::<f32>();
+    // SAFETY: `chunk` is a live shared reference to `[f32; 8]` (32 contiguous initialized bytes
+    // with full 32B provenance); `_mm256_loadu_ps` imposes no 32-byte alignment requirement.
+    unsafe { _mm256_loadu_ps(ptr) }
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[allow(unsafe_code)]
+fn loadu_f32x8(ptr: *const f32) -> __m256 {
+    // SAFETY: Caller guarantees `ptr` points to 8 contiguous initialized `f32` values within
+    // a live slice; `_mm256_loadu_ps` imposes no 32-byte alignment requirement.
+    unsafe { _mm256_loadu_ps(ptr) }
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[allow(unsafe_code)]
+fn storeu_u32x8(dst: &mut [u32; 8], v: __m256i) {
+    let ptr = core::ptr::from_mut(dst).cast::<__m256i>();
+    // SAFETY: `dst` is a live exclusive reference to `[u32; 8]` (32 contiguous writable bytes
+    // with full 32B provenance); `_mm256_storeu_si256` imposes no 32-byte alignment requirement.
+    unsafe { _mm256_storeu_si256(ptr, v) };
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[allow(unsafe_code)]
+unsafe fn gather_f32x8(indices: __m256i, base: *const f32) -> __m256 {
+    // SAFETY: Caller guarantees every `i32` lane in `indices` is non-negative and lies strictly
+    // within the live `&[f32]` slice from which `base` was derived.
+    unsafe { _mm256_i32gather_ps::<4>(base, indices) }
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[allow(unsafe_code)]
+unsafe fn mask_gather_f32x8(k: __mmask8, indices: __m256i, base: *const f32) -> __m256 {
     #[cfg(not(miri))]
     {
-        let zero = _mm512_setzero_ps();
-        // SAFETY: `k == (1u16 << rem) - 1` enables strictly lanes `0..rem` where `rem <= remaining
-        // rows`, and `feature < n_cols` with `16 * n_cols <= i32::MAX` ensures every enabled lane
-        // lies strictly within live slice bounds and provenance.
-        unsafe { _mm512_mask_i32gather_ps::<4>(zero, k, indices, base) }
+        let zero = _mm256_setzero_ps();
+        // SAFETY: `k` enables strictly lanes whose signed `i32` offsets lie within `base`'s live
+        // slice bounds and provenance.
+        unsafe { _mm256_mmask_i32gather_ps::<4>(zero, k, indices, base) }
     }
     #[cfg(miri)]
     {
-        let mut idx = [0u32; 16];
-        storeu_u32x16(&mut idx, indices);
-        let mut out = [0.0f32; 16];
-        for lane in 0..16 {
+        let mut idx = [0u32; 8];
+        storeu_u32x8(&mut idx, indices);
+        let mut out = [0.0f32; 8];
+        for lane in 0..8 {
             if ((k >> lane) & 1) != 0 {
                 let off = (idx[lane] as i32) as isize;
                 // SAFETY: Enabled lane in `k` lies strictly within `base`'s live slice.
@@ -308,8 +347,17 @@ unsafe fn mask_gather_f32x16(k: __mmask16, indices: __m512i, base: *const f32) -
                 out[lane] = unsafe { *p };
             }
         }
-        loadu_f32x16_arr(&out)
+        loadu_f32x8_arr(&out)
     }
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[allow(unsafe_code)]
+unsafe fn gather_f64x4(indices: __m128i, base: *const f64) -> __m256d {
+    // SAFETY: Caller guarantees every `i32` lane in `indices` lies within the live `&[f64]` leaf
+    // table from which `base` was derived.
+    unsafe { _mm256_i32gather_pd::<8>(base, indices) }
 }
 
 #[inline]
@@ -334,36 +382,6 @@ unsafe fn gather_f64x8(indices: __m256i, base: *const f64) -> __m512d {
             let p = unsafe { base.offset(idx[lane] as isize) };
             // SAFETY: `p` points to an initialized `f64` within `base`'s live provenance.
             out[lane] = unsafe { *p };
-        }
-        loadu_f64x8(&out)
-    }
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
-#[allow(unsafe_code)]
-unsafe fn mask_gather_f64x8(k: __mmask8, indices: __m256i, base: *const f64) -> __m512d {
-    #[cfg(not(miri))]
-    {
-        let zero = _mm512_setzero_pd();
-        // SAFETY: Caller guarantees every enabled lane in `k` indexes strictly within the live
-        // `&[f64]` leaf table from which `base` was derived.
-        unsafe { _mm512_mask_i32gather_pd::<8>(zero, k, indices, base) }
-    }
-    #[cfg(miri)]
-    {
-        let mut idx = [0i32; 8];
-        let idx_ptr = idx.as_mut_ptr().cast::<__m256i>();
-        // SAFETY: `idx` is a live `[i32; 8]` (32 writable bytes, full provenance).
-        unsafe { _mm256_storeu_si256(idx_ptr, indices) };
-        let mut out = [0.0f64; 8];
-        for lane in 0..8 {
-            if ((k >> lane) & 1) != 0 {
-                // SAFETY: Enabled lane in `k` lies strictly within `base`'s live `&[f64]` slice.
-                let p = unsafe { base.offset(idx[lane] as isize) };
-                // SAFETY: `p` points to an initialized `f64` within `base`'s live provenance.
-                out[lane] = unsafe { *p };
-            }
         }
         loadu_f64x8(&out)
     }
@@ -459,23 +477,89 @@ fn add_store_f64x8(dst: &mut [f64; 8], vals: __m512d) {
 #[inline]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
 #[allow(unsafe_code)]
-unsafe fn mask_add_store_f64x8(dst: *mut f64, k: __mmask8, vals: __m512d) {
-    // SAFETY: Caller guarantees every enabled lane `i` in `k` addresses an initialized `f64` at
-    // `dst.add(i)` within live exclusive slice provenance.
-    let cur = unsafe { _mm512_maskz_loadu_pd(k, dst) };
-    let sum = _mm512_add_pd(cur, vals);
-    // SAFETY: Caller guarantees every enabled lane `i` in `k` addresses a writable `f64` at
-    // `dst.add(i)` within live exclusive slice provenance.
-    unsafe { _mm512_mask_storeu_pd(dst, k, sum) };
+fn loadu_f64x4(chunk: &[f64; 4]) -> __m256d {
+    let ptr = core::ptr::from_ref(chunk).cast::<f64>();
+    // SAFETY: `chunk` is a live shared reference to `[f64; 4]` (32 contiguous initialized bytes
+    // with full 32B provenance); `_mm256_loadu_pd` imposes no 32-byte alignment requirement.
+    unsafe { _mm256_loadu_pd(ptr) }
 }
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
 #[allow(unsafe_code)]
-unsafe fn mask_store_f64x8(dst: *mut f64, k: __mmask8, vals: __m512d) {
-    // SAFETY: Caller guarantees every enabled lane `i` in `k` addresses a writable `f64` at
-    // `dst.add(i)` within live exclusive slice provenance.
-    unsafe { _mm512_mask_storeu_pd(dst, k, vals) };
+fn storeu_f64x4(dst: &mut [f64; 4], v: __m256d) {
+    let ptr = core::ptr::from_mut(dst).cast::<f64>();
+    // SAFETY: `dst` is a live exclusive reference to `[f64; 4]` (32 contiguous writable bytes
+    // with full 32B provenance); `_mm256_storeu_pd` imposes no 32-byte alignment requirement.
+    unsafe { _mm256_storeu_pd(ptr, v) };
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[allow(unsafe_code)]
+fn add_store_f64x4(dst: &mut [f64; 4], vals: __m256d) {
+    let ptr = core::ptr::from_mut(dst).cast::<f64>();
+    // SAFETY: `dst` is a live exclusive reference to `[f64; 4]` (32 contiguous bytes, full provenance).
+    let cur = unsafe { _mm256_loadu_pd(ptr) };
+    let sum = _mm256_add_pd(cur, vals);
+    // SAFETY: `dst` is a live exclusive reference to `[f64; 4]` (32 contiguous bytes, full provenance).
+    unsafe { _mm256_storeu_pd(ptr, sum) };
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[allow(unsafe_code)]
+fn loadu_f64x2(chunk: &[f64; 2]) -> __m128d {
+    let ptr = core::ptr::from_ref(chunk).cast::<f64>();
+    // SAFETY: `chunk` is a live shared reference to `[f64; 2]` (16 contiguous initialized bytes
+    // with full 16B provenance); `_mm_loadu_pd` imposes no 16-byte alignment requirement.
+    unsafe { _mm_loadu_pd(ptr) }
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[allow(unsafe_code)]
+fn storeu_f64x2(dst: &mut [f64; 2], v: __m128d) {
+    let ptr = core::ptr::from_mut(dst).cast::<f64>();
+    // SAFETY: `dst` is a live exclusive reference to `[f64; 2]` (16 contiguous writable bytes
+    // with full 16B provenance); `_mm_storeu_pd` imposes no 16-byte alignment requirement.
+    unsafe { _mm_storeu_pd(ptr, v) };
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[allow(unsafe_code)]
+fn add_store_f64x2(dst: &mut [f64; 2], vals: __m128d) {
+    let ptr = core::ptr::from_mut(dst).cast::<f64>();
+    // SAFETY: `dst` is a live exclusive reference to `[f64; 2]` (16 contiguous bytes, full provenance).
+    let cur = unsafe { _mm_loadu_pd(ptr) };
+    let sum = _mm_add_pd(cur, vals);
+    // SAFETY: `dst` is a live exclusive reference to `[f64; 2]` (16 contiguous bytes, full provenance).
+    unsafe { _mm_storeu_pd(ptr, sum) };
+}
+
+/// Accumulates `src[0..rem]` (`1 <= rem <= 7`) into `dst[0..rem]` via 100% unmasked
+/// `256b (4 f64) + 128b (2 f64) + scalar (1 f64)` operations (zero `_mm512_mask_storeu_pd`).
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+fn add_f64_tail_unmasked(dst: &mut [f64], src: &[f64]) {
+    let len = dst.len();
+    debug_assert_eq!(len, src.len());
+    debug_assert!(len < 8);
+    let mut c = 0usize;
+    if c + 4 <= len {
+        let v = loadu_f64x4((&src[c..c + 4]).try_into().unwrap());
+        add_store_f64x4((&mut dst[c..c + 4]).try_into().unwrap(), v);
+        c += 4;
+    }
+    if c + 2 <= len {
+        let v = loadu_f64x2((&src[c..c + 2]).try_into().unwrap());
+        add_store_f64x2((&mut dst[c..c + 2]).try_into().unwrap(), v);
+        c += 2;
+    }
+    if c < len {
+        dst[c] += src[c];
+    }
 }
 
 #[inline]
@@ -511,75 +595,184 @@ unsafe fn acc_leaves_16(leaves_ptr: *const f64, leaf_slots: __m512i, dst: &mut [
     add_store_f64x8((&mut dst[8..16]).try_into().unwrap(), v_hi);
 }
 
-/// Accumulates `rem` (`1..=15`) masked lanes of `leaf_slots` into `dst[0..rem]`.
+/// Accumulates 8 lanes of leaf indices (`0..leaf_table.len()`) into `dst[0..8]` via unmasked
+/// 256-bit gathers and stores (zero ZMM transition, zero masked stores).
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[allow(unsafe_code)]
+unsafe fn acc_leaves_8(leaves_ptr: *const f64, idx8: __m256i, dst: &mut [f64; 8]) {
+    let lo4 = _mm256_castsi256_si128(idx8);
+    let hi4 = _mm256_extracti128_si256::<1>(idx8);
+    // SAFETY: Every lane of `lo4` lies strictly within `leaves_ptr`'s live leaf table.
+    let v0 = unsafe { gather_f64x4(lo4, leaves_ptr) };
+    // SAFETY: Every lane of `hi4` lies strictly within `leaves_ptr`'s live leaf table.
+    let v1 = unsafe { gather_f64x4(hi4, leaves_ptr) };
+    add_store_f64x4((&mut dst[0..4]).try_into().unwrap(), v0);
+    add_store_f64x4((&mut dst[4..8]).try_into().unwrap(), v1);
+}
+
+/// Accumulates `rem` (`1..=7`) lanes of `idx8` into `dst[0..rem]` via 100% unmasked
+/// `256b (4) -> 128b (2) -> scalar (1)` operations (zero `_mm512_mask_storeu_pd`).
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[allow(unsafe_code)]
+unsafe fn acc_leaves_tail_lt8(leaves_ptr: *const f64, idx8: __m256i, rem: usize, dst: &mut [f64]) {
+    debug_assert!((1..8).contains(&rem) && dst.len() >= rem);
+    let mut off = 0usize;
+    let rem_lanes = if rem >= 4 {
+        let lo4 = _mm256_castsi256_si128(idx8);
+        // SAFETY: Lanes `0..4` of `lo4` index strictly within `leaves_ptr`'s live leaf table.
+        let v4 = unsafe { gather_f64x4(lo4, leaves_ptr) };
+        add_store_f64x4((&mut dst[0..4]).try_into().unwrap(), v4);
+        off = 4;
+        _mm256_extracti128_si256::<1>(idx8)
+    } else {
+        _mm256_castsi256_si128(idx8)
+    };
+    let tail = rem - off;
+    if tail >= 2 {
+        let s0 = _mm_cvtsi128_si32(rem_lanes) as u32 as usize;
+        let s1 = _mm_extract_epi32::<1>(rem_lanes) as u32 as usize;
+        // SAFETY: Enabled lane `off` indexes strictly within `leaves_ptr`'s live leaf table.
+        let p0 = unsafe { leaves_ptr.add(s0) };
+        // SAFETY: `p0` points to an initialized `f64` within `leaves_ptr`'s live provenance.
+        let l0 = unsafe { *p0 };
+        // SAFETY: Enabled lane `off + 1` indexes strictly within `leaves_ptr`'s live leaf table.
+        let p1 = unsafe { leaves_ptr.add(s1) };
+        // SAFETY: `p1` points to an initialized `f64` within `leaves_ptr`'s live provenance.
+        let l1 = unsafe { *p1 };
+        let v2 = _mm_set_pd(l1, l0);
+        add_store_f64x2((&mut dst[off..off + 2]).try_into().unwrap(), v2);
+        if tail == 3 {
+            let s2 = _mm_extract_epi32::<2>(rem_lanes) as u32 as usize;
+            // SAFETY: Enabled lane `off + 2` indexes strictly within `leaves_ptr`'s live leaf table.
+            let p2 = unsafe { leaves_ptr.add(s2) };
+            // SAFETY: `p2` points to an initialized `f64` within `leaves_ptr`'s live provenance.
+            dst[off + 2] += unsafe { *p2 };
+        }
+    } else if tail == 1 {
+        let s0 = _mm_cvtsi128_si32(rem_lanes) as u32 as usize;
+        // SAFETY: Enabled lane `off` indexes strictly within `leaves_ptr`'s live leaf table.
+        let p0 = unsafe { leaves_ptr.add(s0) };
+        // SAFETY: `p0` points to an initialized `f64` within `leaves_ptr`'s live provenance.
+        dst[off] += unsafe { *p0 };
+    }
+}
+
+/// Accumulates `rem` (`1..=15`) lanes of `leaf_slots` into `dst[0..rem]` via 100% unmasked
+/// `512b (8) -> 256b (4) -> 128b (2) -> scalar (1)` operations (zero `_mm512_mask_storeu_pd`).
 #[inline]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
 #[allow(unsafe_code)]
 unsafe fn acc_leaves_tail(
     leaves_ptr: *const f64,
     leaf_slots: __m512i,
-    k_tail: __mmask16,
     rem: usize,
     dst: &mut [f64],
 ) {
     debug_assert!((1..16).contains(&rem) && dst.len() >= rem);
-    let dst_ptr = dst.as_mut_ptr();
-    let k_lo = (k_tail & 0xFF) as __mmask8;
     let lo8 = _mm512_castsi512_si256(leaf_slots);
-    // SAFETY: `k_lo` enables strictly lanes `0..rem.min(8)` indexing valid leaf slots.
-    let v_lo = unsafe { mask_gather_f64x8(k_lo, lo8, leaves_ptr) };
-    // SAFETY: `k_lo` enables strictly lanes `0..rem.min(8)` within `dst[0..rem]`.
-    unsafe { mask_add_store_f64x8(dst_ptr, k_lo, v_lo) };
-    if rem > 8 {
-        let k_hi = (k_tail >> 8) as __mmask8;
-        let hi8 = _mm512_extracti64x4_epi64::<1>(leaf_slots);
-        // SAFETY: `k_hi` enables strictly lanes `0..(rem - 8)` indexing valid leaf slots.
-        let v_hi = unsafe { mask_gather_f64x8(k_hi, hi8, leaves_ptr) };
-        // SAFETY: `rem > 8` guarantees `dst_ptr.add(8)` lies strictly within `dst[0..rem]`.
-        let dst_hi = unsafe { dst_ptr.add(8) };
-        // SAFETY: `k_hi` enables strictly lanes `0..(rem - 8)` within `dst[8..rem]`.
-        unsafe { mask_add_store_f64x8(dst_hi, k_hi, v_hi) };
+    if rem >= 8 {
+        // SAFETY: Lanes `0..8` of `lo8` index strictly within `leaves_ptr`'s live leaf table.
+        let v_lo = unsafe { gather_f64x8(lo8, leaves_ptr) };
+        add_store_f64x8((&mut dst[0..8]).try_into().unwrap(), v_lo);
+        if rem > 8 {
+            let hi8 = _mm512_extracti64x4_epi64::<1>(leaf_slots);
+            // SAFETY: Lanes `0..(rem - 8)` of `hi8` index strictly within `leaves_ptr`.
+            unsafe { acc_leaves_tail_lt8(leaves_ptr, hi8, rem - 8, &mut dst[8..rem]) };
+        }
+    } else {
+        // SAFETY: Lanes `0..rem` of `lo8` index strictly within `leaves_ptr`.
+        unsafe { acc_leaves_tail_lt8(leaves_ptr, lo8, rem, &mut dst[..rem]) };
     }
 }
 
-/// Stores `rem` (`1..=15`) masked lanes of `leaf_slots` from `leaves_ptr` into `dst[0..rem]`.
+/// Stores `rem` (`1..=7`) lanes of `idx8` from `leaves_ptr` into `dst[0..rem]` via 100% unmasked
+/// `256b (4) -> 128b (2) -> scalar (1)` operations (zero `_mm512_mask_storeu_pd`).
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[allow(unsafe_code)]
+unsafe fn store_leaves_tail_lt8(
+    leaves_ptr: *const f64,
+    idx8: __m256i,
+    rem: usize,
+    dst: &mut [f64],
+) {
+    debug_assert!((1..8).contains(&rem) && dst.len() >= rem);
+    let mut off = 0usize;
+    let rem_lanes = if rem >= 4 {
+        let lo4 = _mm256_castsi256_si128(idx8);
+        // SAFETY: Lanes `0..4` of `lo4` index strictly within `leaves_ptr`'s live leaf table.
+        let v4 = unsafe { gather_f64x4(lo4, leaves_ptr) };
+        storeu_f64x4((&mut dst[0..4]).try_into().unwrap(), v4);
+        off = 4;
+        _mm256_extracti128_si256::<1>(idx8)
+    } else {
+        _mm256_castsi256_si128(idx8)
+    };
+    let tail = rem - off;
+    if tail >= 2 {
+        let s0 = _mm_cvtsi128_si32(rem_lanes) as u32 as usize;
+        let s1 = _mm_extract_epi32::<1>(rem_lanes) as u32 as usize;
+        // SAFETY: Enabled lane `off` indexes strictly within `leaves_ptr`'s live leaf table.
+        let p0 = unsafe { leaves_ptr.add(s0) };
+        // SAFETY: `p0` points to an initialized `f64` within `leaves_ptr`'s live provenance.
+        let l0 = unsafe { *p0 };
+        // SAFETY: Enabled lane `off + 1` indexes strictly within `leaves_ptr`'s live leaf table.
+        let p1 = unsafe { leaves_ptr.add(s1) };
+        // SAFETY: `p1` points to an initialized `f64` within `leaves_ptr`'s live provenance.
+        let l1 = unsafe { *p1 };
+        let v2 = _mm_set_pd(l1, l0);
+        storeu_f64x2((&mut dst[off..off + 2]).try_into().unwrap(), v2);
+        if tail == 3 {
+            let s2 = _mm_extract_epi32::<2>(rem_lanes) as u32 as usize;
+            // SAFETY: Enabled lane `off + 2` indexes strictly within `leaves_ptr`'s live leaf table.
+            let p2 = unsafe { leaves_ptr.add(s2) };
+            // SAFETY: `p2` points to an initialized `f64` within `leaves_ptr`'s live provenance.
+            dst[off + 2] = unsafe { *p2 };
+        }
+    } else if tail == 1 {
+        let s0 = _mm_cvtsi128_si32(rem_lanes) as u32 as usize;
+        // SAFETY: Enabled lane `off` indexes strictly within `leaves_ptr`'s live leaf table.
+        let p0 = unsafe { leaves_ptr.add(s0) };
+        // SAFETY: `p0` points to an initialized `f64` within `leaves_ptr`'s live provenance.
+        dst[off] = unsafe { *p0 };
+    }
+}
+
+/// Stores `rem` (`1..=15`) lanes of `leaf_slots` from `leaves_ptr` into `dst[0..rem]` via 100%
+/// unmasked `512b (8) -> 256b (4) -> 128b (2) -> scalar (1)` operations.
 #[inline]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
 #[allow(unsafe_code)]
 unsafe fn store_leaves_tail(
     leaves_ptr: *const f64,
     leaf_slots: __m512i,
-    k_tail: __mmask16,
     rem: usize,
     dst: &mut [f64],
 ) {
     debug_assert!((1..16).contains(&rem) && dst.len() >= rem);
-    let dst_ptr = dst.as_mut_ptr();
-    let k_lo = (k_tail & 0xFF) as __mmask8;
     let lo8 = _mm512_castsi512_si256(leaf_slots);
-    // SAFETY: `k_lo` enables strictly lanes `0..rem.min(8)` indexing valid leaf slots.
-    let v_lo = unsafe { mask_gather_f64x8(k_lo, lo8, leaves_ptr) };
-    // SAFETY: `k_lo` enables strictly lanes `0..rem.min(8)` within `dst[0..rem]`.
-    unsafe { mask_store_f64x8(dst_ptr, k_lo, v_lo) };
-    if rem > 8 {
-        let k_hi = (k_tail >> 8) as __mmask8;
-        let hi8 = _mm512_extracti64x4_epi64::<1>(leaf_slots);
-        // SAFETY: `k_hi` enables strictly lanes `0..(rem - 8)` indexing valid leaf slots.
-        let v_hi = unsafe { mask_gather_f64x8(k_hi, hi8, leaves_ptr) };
-        // SAFETY: `rem > 8` guarantees `dst_ptr.add(8)` lies strictly within `dst[0..rem]`.
-        let dst_hi = unsafe { dst_ptr.add(8) };
-        // SAFETY: `k_hi` enables strictly lanes `0..(rem - 8)` within `dst[8..rem]`.
-        unsafe { mask_store_f64x8(dst_hi, k_hi, v_hi) };
+    if rem >= 8 {
+        // SAFETY: Lanes `0..8` of `lo8` index strictly within `leaves_ptr`'s live leaf table.
+        let v_lo = unsafe { gather_f64x8(lo8, leaves_ptr) };
+        storeu_f64x8((&mut dst[0..8]).try_into().unwrap(), v_lo);
+        if rem > 8 {
+            let hi8 = _mm512_extracti64x4_epi64::<1>(leaf_slots);
+            // SAFETY: Lanes `0..(rem - 8)` of `hi8` index strictly within `leaves_ptr`.
+            unsafe { store_leaves_tail_lt8(leaves_ptr, hi8, rem - 8, &mut dst[8..rem]) };
+        }
+    } else {
+        // SAFETY: Lanes `0..rem` of `lo8` index strictly within `leaves_ptr`.
+        unsafe { store_leaves_tail_lt8(leaves_ptr, lo8, rem, &mut dst[..rem]) };
     }
 }
 
 /// Accumulates one vector-leaf row `dst[0..K] += leaf_values[lid * K .. (lid + 1) * K]` using
-/// specialized 128-bit (`K == 2`), 256-bit (`K == 4`), 512-bit (`K == 8`), single-ZMM masked
-/// (`K in 3..=7`), and chunked 512-bit + masked tail (`K > 8`) IEEE-754 additions (zero FMA,
-/// zero scalar channel loop, zero OOB access).
+/// 100% unmasked width-decomposed `512b (8) + 256b (4) + 128b (2) + scalar (1)` IEEE-754
+/// additions (zero `_mm512_mask_storeu_pd`, zero FMA, zero OOB access).
 #[inline]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
-#[allow(unsafe_code)]
 fn acc_vector_leaf_row_avx512(
     dst_row: &mut [f64],
     lid: u32,
@@ -590,43 +783,43 @@ fn acc_vector_leaf_row_avx512(
     let src_row = &leaf_values[base..base + num_outputs];
     debug_assert_eq!(dst_row.len(), num_outputs);
     match num_outputs {
+        1 => {
+            dst_row[0] += src_row[0];
+        }
         2 => {
-            let sp = src_row.as_ptr();
-            let dp = dst_row.as_mut_ptr();
-            // SAFETY: `src_row.len() == 2` provides 16 initialized bytes with full provenance.
-            let v: __m128d = unsafe { _mm_loadu_pd(sp) };
-            // SAFETY: `dst_row.len() == 2` provides 16 initialized bytes with full provenance.
-            let cur: __m128d = unsafe { _mm_loadu_pd(dp) };
-            let sum = _mm_add_pd(cur, v);
-            // SAFETY: `dst_row.len() == 2` provides 16 writable bytes with full provenance.
-            unsafe { _mm_storeu_pd(dp, sum) };
+            let v = loadu_f64x2(src_row.try_into().unwrap());
+            add_store_f64x2(dst_row.try_into().unwrap(), v);
+        }
+        3 => {
+            let v = loadu_f64x2((&src_row[0..2]).try_into().unwrap());
+            add_store_f64x2((&mut dst_row[0..2]).try_into().unwrap(), v);
+            dst_row[2] += src_row[2];
         }
         4 => {
-            let sp = src_row.as_ptr();
-            let dp = dst_row.as_mut_ptr();
-            // SAFETY: `src_row.len() == 4` provides 32 initialized bytes with full provenance.
-            let v: __m256d = unsafe { _mm256_loadu_pd(sp) };
-            // SAFETY: `dst_row.len() == 4` provides 32 initialized bytes with full provenance.
-            let cur: __m256d = unsafe { _mm256_loadu_pd(dp) };
-            let sum = _mm256_add_pd(cur, v);
-            // SAFETY: `dst_row.len() == 4` provides 32 writable bytes with full provenance.
-            unsafe { _mm256_storeu_pd(dp, sum) };
+            let v = loadu_f64x4(src_row.try_into().unwrap());
+            add_store_f64x4(dst_row.try_into().unwrap(), v);
+        }
+        5 => {
+            let v = loadu_f64x4((&src_row[0..4]).try_into().unwrap());
+            add_store_f64x4((&mut dst_row[0..4]).try_into().unwrap(), v);
+            dst_row[4] += src_row[4];
+        }
+        6 => {
+            let v4 = loadu_f64x4((&src_row[0..4]).try_into().unwrap());
+            add_store_f64x4((&mut dst_row[0..4]).try_into().unwrap(), v4);
+            let v2 = loadu_f64x2((&src_row[4..6]).try_into().unwrap());
+            add_store_f64x2((&mut dst_row[4..6]).try_into().unwrap(), v2);
+        }
+        7 => {
+            let v4 = loadu_f64x4((&src_row[0..4]).try_into().unwrap());
+            add_store_f64x4((&mut dst_row[0..4]).try_into().unwrap(), v4);
+            let v2 = loadu_f64x2((&src_row[4..6]).try_into().unwrap());
+            add_store_f64x2((&mut dst_row[4..6]).try_into().unwrap(), v2);
+            dst_row[6] += src_row[6];
         }
         8 => {
             let v = loadu_f64x8(src_row.try_into().unwrap());
             add_store_f64x8(dst_row.try_into().unwrap(), v);
-        }
-        3 | 5 | 6 | 7 => {
-            let k_ch: __mmask8 = ((1u16 << num_outputs) - 1) as __mmask8;
-            let sp = src_row.as_ptr();
-            let dp = dst_row.as_mut_ptr();
-            // SAFETY: `k_ch` enables strictly lanes `0..num_outputs == src_row.len()`.
-            let v = unsafe { _mm512_maskz_loadu_pd(k_ch, sp) };
-            // SAFETY: `k_ch` enables strictly lanes `0..num_outputs == dst_row.len()`.
-            unsafe { mask_add_store_f64x8(dp, k_ch, v) };
-        }
-        1 => {
-            dst_row[0] += src_row[0];
         }
         _ => {
             let mut c = 0usize;
@@ -635,15 +828,8 @@ fn acc_vector_leaf_row_avx512(
                 add_store_f64x8((&mut dst_row[c..c + 8]).try_into().unwrap(), v);
                 c += 8;
             }
-            let rem = num_outputs - c;
-            if rem > 0 {
-                let k_rem: __mmask8 = ((1u16 << rem) - 1) as __mmask8;
-                let sp = src_row[c..].as_ptr();
-                let dp = dst_row[c..].as_mut_ptr();
-                // SAFETY: `k_rem` enables strictly lanes `0..rem == src_row[c..].len()`.
-                let v = unsafe { _mm512_maskz_loadu_pd(k_rem, sp) };
-                // SAFETY: `k_rem` enables strictly lanes `0..rem == dst_row[c..].len()`.
-                unsafe { mask_add_store_f64x8(dp, k_rem, v) };
+            if c < num_outputs {
+                add_f64_tail_unmasked(&mut dst_row[c..], &src_row[c..]);
             }
         }
     }
@@ -883,37 +1069,60 @@ fn row_offsets_16(n_cols: usize) -> __m512i {
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
-fn cmp_go_right_512<const MIXED_DEF: bool>(
-    vals: __m512,
-    thr: __m512,
-    dr_vec: __m512i,
-) -> __mmask16 {
-    let k_gt = cmp_ps_mask_512::<_CMP_GT_OQ>(vals, thr);
-    if MIXED_DEF {
-        let k_nan = cmp_ps_mask_512::<_CMP_UNORD_Q>(vals, vals);
-        let k_dr = test_epi32_mask_512(dr_vec, dr_vec);
-        k_gt | (k_nan & k_dr)
-    } else {
-        k_gt
-    }
+fn row_offsets_8(n_cols: usize) -> __m256i {
+    let s = n_cols as i32;
+    _mm256_setr_epi32(0, s, 2 * s, 3 * s, 4 * s, 5 * s, 6 * s, 7 * s)
 }
 
-/// Preloaded ZMM register tables for [`FlatArrayTreeF32`] traversal (`1 <= D <= 6`).
-/// Uses at most 20 of 32 ZMM registers at `D == 6, MIXED_DEF == true` (zero register spills).
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+fn cmp_root_256<const MIXED_DEF: bool>(vals: __m256, thr: __m256, dr: bool) -> __m256i {
+    let mask = if MIXED_DEF && dr {
+        _mm256_cmp_ps::<_CMP_NLE_UQ>(vals, thr)
+    } else {
+        _mm256_cmp_ps::<_CMP_GT_OQ>(vals, thr)
+    };
+    _mm256_castps_si256(mask)
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+fn cmp_go_right_256<const MIXED_DEF: bool>(vals: __m256, thr: __m256, dr: __m256) -> __m256i {
+    let gt = _mm256_cmp_ps::<_CMP_GT_OQ>(vals, thr);
+    let mask = if MIXED_DEF {
+        let unord = _mm256_cmp_ps::<_CMP_UNORD_Q>(vals, thr);
+        _mm256_or_ps(gt, _mm256_and_ps(unord, dr))
+    } else {
+        gt
+    };
+    _mm256_castps_si256(mask)
+}
+
+/// Preloaded YMM/ZMM register tables for dual-chain `2x8` [`FlatArrayTreeF32`] traversal
+/// (`1 <= D <= 6`), issuing two independent 8-lane `_mm256_i32gather_ps` chains (`idx_lo`,
+/// `idx_hi`) with 1-op permutes at every level (`vpermd/ps` levels 1–3, `vpermt2d/ps ymm`
+/// level 4, `vpermt2d/ps zmm` level 5) and combining the 16 leaf indices for unmasked 512-bit
+/// `f64` leaf accumulation.
 struct ArrayTables512 {
-    ones: __m512i,
-    twos: __m512i,
-    leaf_mask: __m512i,
-    feat0_bcast: __m512i,
-    elem0: __m512i,
-    thr0: __m512,
+    twos_8: __m256i,
+    leaf_mask_8: __m256i,
+    feat0_bcast_8: __m256i,
+    elem0_lo: __m256i,
+    elem0_hi: __m256i,
+    thr0_8: __m256,
     dr0: bool,
-    feat0_15: __m512i,
-    thr0_15: __m512,
-    dr0_15: __m512i,
-    feat16_31: __m512i,
-    thr16_31: __m512,
-    dr16_31: __m512i,
+    feat0_7: __m256i,
+    thr0_7: __m256,
+    dr0_7: __m256,
+    feat8_15: __m256i,
+    thr8_15: __m256,
+    dr8_15: __m256,
+    feat16_23: __m256i,
+    feat24_31: __m256i,
+    thr16_23: __m256,
+    thr24_31: __m256,
+    dr16_23: __m256,
+    dr24_31: __m256,
     feat32_47: __m512i,
     feat48_63: __m512i,
     thr32_47: __m512,
@@ -929,39 +1138,73 @@ impl ArrayTables512 {
         arr: &FlatArrayTreeF32,
         row_offsets: __m512i,
     ) -> Self {
-        let zero_i = _mm512_setzero_si512();
-        let zero_f = _mm512_setzero_ps();
-        let feat0_bcast = _mm512_set1_epi32(arr.features[1] as i32);
-        let elem0 = _mm512_add_epi32(row_offsets, feat0_bcast);
-        let thr0 = _mm512_set1_ps(arr.thresholds[1]);
+        let zero_i8 = _mm256_setzero_si256();
+        let zero_f8 = _mm256_setzero_ps();
+        let zero_i16 = _mm512_setzero_si512();
+        let zero_f16 = _mm512_setzero_ps();
+        let row_offsets_lo = _mm512_castsi512_si256(row_offsets);
+        let row_offsets_hi = _mm512_extracti64x4_epi64::<1>(row_offsets);
+        let feat0_bcast_8 = _mm256_set1_epi32(arr.features[1] as i32);
+        let elem0_lo = _mm256_add_epi32(row_offsets_lo, feat0_bcast_8);
+        let elem0_hi = _mm256_add_epi32(row_offsets_hi, feat0_bcast_8);
+        let thr0_8 = _mm256_set1_ps(arr.thresholds[1]);
         let dr0 = MIXED_DEF && arr.def_right_mask[1] != 0;
 
-        let (feat0_15, thr0_15, dr0_15) = if D >= 2 {
+        let (feat0_7, thr0_7, dr0_7) = if D >= 2 {
             (
-                loadu_u32x16((&arr.features[0..16]).try_into().unwrap()),
-                loadu_f32x16_arr((&arr.thresholds[0..16]).try_into().unwrap()),
+                loadu_u32x8((&arr.features[0..8]).try_into().unwrap()),
+                loadu_f32x8_arr((&arr.thresholds[0..8]).try_into().unwrap()),
                 if MIXED_DEF {
-                    loadu_u32x16((&arr.def_right_mask[0..16]).try_into().unwrap())
+                    _mm256_castsi256_ps(loadu_u32x8(
+                        (&arr.def_right_mask[0..8]).try_into().unwrap(),
+                    ))
                 } else {
-                    zero_i
+                    zero_f8
                 },
             )
         } else {
-            (zero_i, zero_f, zero_i)
+            (zero_i8, zero_f8, zero_f8)
         };
 
-        let (feat16_31, thr16_31, dr16_31) = if D >= 5 {
+        let (feat8_15, thr8_15, dr8_15) = if D >= 4 {
             (
-                loadu_u32x16((&arr.features[16..32]).try_into().unwrap()),
-                loadu_f32x16_arr((&arr.thresholds[16..32]).try_into().unwrap()),
+                loadu_u32x8((&arr.features[8..16]).try_into().unwrap()),
+                loadu_f32x8_arr((&arr.thresholds[8..16]).try_into().unwrap()),
                 if MIXED_DEF {
-                    loadu_u32x16((&arr.def_right_mask[16..32]).try_into().unwrap())
+                    _mm256_castsi256_ps(loadu_u32x8(
+                        (&arr.def_right_mask[8..16]).try_into().unwrap(),
+                    ))
                 } else {
-                    zero_i
+                    zero_f8
                 },
             )
         } else {
-            (zero_i, zero_f, zero_i)
+            (zero_i8, zero_f8, zero_f8)
+        };
+
+        let (feat16_23, feat24_31, thr16_23, thr24_31, dr16_23, dr24_31) = if D >= 5 {
+            (
+                loadu_u32x8((&arr.features[16..24]).try_into().unwrap()),
+                loadu_u32x8((&arr.features[24..32]).try_into().unwrap()),
+                loadu_f32x8_arr((&arr.thresholds[16..24]).try_into().unwrap()),
+                loadu_f32x8_arr((&arr.thresholds[24..32]).try_into().unwrap()),
+                if MIXED_DEF {
+                    _mm256_castsi256_ps(loadu_u32x8(
+                        (&arr.def_right_mask[16..24]).try_into().unwrap(),
+                    ))
+                } else {
+                    zero_f8
+                },
+                if MIXED_DEF {
+                    _mm256_castsi256_ps(loadu_u32x8(
+                        (&arr.def_right_mask[24..32]).try_into().unwrap(),
+                    ))
+                } else {
+                    zero_f8
+                },
+            )
+        } else {
+            (zero_i8, zero_i8, zero_f8, zero_f8, zero_f8, zero_f8)
         };
 
         let (feat32_47, feat48_63, thr32_47, thr48_63, dr32_47, dr48_63) = if D == 6 {
@@ -973,32 +1216,38 @@ impl ArrayTables512 {
                 if MIXED_DEF {
                     loadu_u32x16((&arr.def_right_mask[32..48]).try_into().unwrap())
                 } else {
-                    zero_i
+                    zero_i16
                 },
                 if MIXED_DEF {
                     loadu_u32x16((&arr.def_right_mask[48..64]).try_into().unwrap())
                 } else {
-                    zero_i
+                    zero_i16
                 },
             )
         } else {
-            (zero_i, zero_i, zero_f, zero_f, zero_i, zero_i)
+            (zero_i16, zero_i16, zero_f16, zero_f16, zero_i16, zero_i16)
         };
 
         Self {
-            ones: _mm512_set1_epi32(1),
-            twos: _mm512_set1_epi32(2),
-            leaf_mask: _mm512_set1_epi32((1i32 << D) - 1),
-            feat0_bcast,
-            elem0,
-            thr0,
+            twos_8: _mm256_set1_epi32(2),
+            leaf_mask_8: _mm256_set1_epi32((1i32 << D) - 1),
+            feat0_bcast_8,
+            elem0_lo,
+            elem0_hi,
+            thr0_8,
             dr0,
-            feat0_15,
-            thr0_15,
-            dr0_15,
-            feat16_31,
-            thr16_31,
-            dr16_31,
+            feat0_7,
+            thr0_7,
+            dr0_7,
+            feat8_15,
+            thr8_15,
+            dr8_15,
+            feat16_23,
+            feat24_31,
+            thr16_23,
+            thr24_31,
+            dr16_23,
+            dr24_31,
             feat32_47,
             feat48_63,
             thr32_47,
@@ -1008,8 +1257,9 @@ impl ArrayTables512 {
         }
     }
 
-    /// Evaluates 16 consecutive `RowMajor<f32>` rows across levels `0..D` (`1 <= D <= 6`),
-    /// returning 16 terminal leaf slot indices in `0..(1 << D)`.
+    /// Evaluates 16 consecutive `RowMajor<f32>` rows across levels `0..D` (`1 <= D <= 6`) via
+    /// two independent 8-lane `_mm256_i32gather_ps` chains (`idx_lo`, `idx_hi`), returning the
+    /// combined 16 terminal leaf slot indices in `0..(1 << D)`.
     ///
     /// # Safety
     /// Caller guarantees `base_ptr` derives from a live `&[f32]` covering at least `16 * n_cols`
@@ -1022,74 +1272,412 @@ impl ArrayTables512 {
         base_ptr: *const f32,
         row_offsets: __m512i,
     ) -> __m512i {
-        // Level 0 (idx = 1 -> idx in {2, 3}).
-        // SAFETY: Validated feature < n_cols, 16 * n_cols <= i32::MAX, and base_ptr covers 16 rows.
-        let vals0 = unsafe { gather_f32x16(self.elem0, base_ptr) };
-        let k0 = if MIXED_DEF && self.dr0 {
-            cmp_ps_mask_512::<_CMP_NLE_UQ>(vals0, self.thr0)
-        } else {
-            cmp_ps_mask_512::<_CMP_GT_OQ>(vals0, self.thr0)
-        };
-        let mut idx = _mm512_mask_add_epi32(self.twos, k0, self.twos, self.ones);
+        let row_offsets_lo = _mm512_castsi512_si256(row_offsets);
+        let row_offsets_hi = _mm512_extracti64x4_epi64::<1>(row_offsets);
 
-        // Levels 1, 2, 3 (idx in 2..16): vpermd/vpermps uses idx[3:0] directly.
-        let lo_levels = if D >= 4 { 4 } else { D };
-        for _ in 1..lo_levels {
-            let feat = _mm512_permutexvar_epi32(idx, self.feat0_15);
-            let thr = permutexvar_ps_512(idx, self.thr0_15);
-            let elem = _mm512_add_epi32(row_offsets, feat);
-            // SAFETY: Validated feature < n_cols and base_ptr covers 16 rows.
-            let vals = unsafe { gather_f32x16(elem, base_ptr) };
-            let dr = if MIXED_DEF {
-                _mm512_permutexvar_epi32(idx, self.dr0_15)
+        // Level 0 (idx = 1 -> idx in {2, 3}): dual independent 8-lane YMM gathers.
+        // SAFETY: Validated `feature < n_cols`, `16 * n_cols <= i32::MAX`, `base_ptr` covers 16 rows.
+        let vals0_lo = unsafe { gather_f32x8(self.elem0_lo, base_ptr) };
+        // SAFETY: Same contract for rows `8..16`.
+        let vals0_hi = unsafe { gather_f32x8(self.elem0_hi, base_ptr) };
+        let gr0_lo = cmp_root_256::<MIXED_DEF>(vals0_lo, self.thr0_8, self.dr0);
+        let gr0_hi = cmp_root_256::<MIXED_DEF>(vals0_hi, self.thr0_8, self.dr0);
+        let mut idx_lo = _mm256_sub_epi32(self.twos_8, gr0_lo);
+        let mut idx_hi = _mm256_sub_epi32(self.twos_8, gr0_hi);
+
+        // Level 1 (idx in {2, 3}): 1-op YMM permute over [0..8].
+        if D >= 2 {
+            let fa = _mm256_permutevar8x32_epi32(self.feat0_7, idx_lo);
+            let fb = _mm256_permutevar8x32_epi32(self.feat0_7, idx_hi);
+            let ea = _mm256_add_epi32(row_offsets_lo, fa);
+            let eb = _mm256_add_epi32(row_offsets_hi, fb);
+            // SAFETY: Validated `feature < n_cols` and `base_ptr` covers 16 rows.
+            let va = unsafe { gather_f32x8(ea, base_ptr) };
+            // SAFETY: Same contract for rows `8..16`.
+            let vb = unsafe { gather_f32x8(eb, base_ptr) };
+            let ta = _mm256_permutevar8x32_ps(self.thr0_7, idx_lo);
+            let tb = _mm256_permutevar8x32_ps(self.thr0_7, idx_hi);
+            let (dra, drb) = if MIXED_DEF {
+                (
+                    _mm256_permutevar8x32_ps(self.dr0_7, idx_lo),
+                    _mm256_permutevar8x32_ps(self.dr0_7, idx_hi),
+                )
             } else {
-                self.ones
+                (self.thr0_8, self.thr0_8)
             };
-            let k_r = cmp_go_right_512::<MIXED_DEF>(vals, thr, dr);
-            let idx2 = _mm512_slli_epi32::<1>(idx);
-            idx = _mm512_mask_add_epi32(idx2, k_r, idx2, self.ones);
+            idx_lo = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx_lo),
+                cmp_go_right_256::<MIXED_DEF>(va, ta, dra),
+            );
+            idx_hi = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx_hi),
+                cmp_go_right_256::<MIXED_DEF>(vb, tb, drb),
+            );
         }
 
-        // Level 4 (idx in 16..32): vpermd/vpermps reads bits [3:0] == idx - 16 (zero sub!).
+        // Level 2 (idx in 4..8): 1-op YMM permute over [0..8].
+        if D >= 3 {
+            let fa = _mm256_permutevar8x32_epi32(self.feat0_7, idx_lo);
+            let fb = _mm256_permutevar8x32_epi32(self.feat0_7, idx_hi);
+            let ea = _mm256_add_epi32(row_offsets_lo, fa);
+            let eb = _mm256_add_epi32(row_offsets_hi, fb);
+            // SAFETY: Validated `feature < n_cols` and `base_ptr` covers 16 rows.
+            let va = unsafe { gather_f32x8(ea, base_ptr) };
+            // SAFETY: Same contract for rows `8..16`.
+            let vb = unsafe { gather_f32x8(eb, base_ptr) };
+            let ta = _mm256_permutevar8x32_ps(self.thr0_7, idx_lo);
+            let tb = _mm256_permutevar8x32_ps(self.thr0_7, idx_hi);
+            let (dra, drb) = if MIXED_DEF {
+                (
+                    _mm256_permutevar8x32_ps(self.dr0_7, idx_lo),
+                    _mm256_permutevar8x32_ps(self.dr0_7, idx_hi),
+                )
+            } else {
+                (self.thr0_8, self.thr0_8)
+            };
+            idx_lo = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx_lo),
+                cmp_go_right_256::<MIXED_DEF>(va, ta, dra),
+            );
+            idx_hi = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx_hi),
+                cmp_go_right_256::<MIXED_DEF>(vb, tb, drb),
+            );
+        }
+
+        // Level 3 (idx in 8..16): 1-op YMM permute over [8..16] (bits [2:0] == idx - 8).
+        if D >= 4 {
+            let fa = _mm256_permutevar8x32_epi32(self.feat8_15, idx_lo);
+            let fb = _mm256_permutevar8x32_epi32(self.feat8_15, idx_hi);
+            let ea = _mm256_add_epi32(row_offsets_lo, fa);
+            let eb = _mm256_add_epi32(row_offsets_hi, fb);
+            // SAFETY: Validated `feature < n_cols` and `base_ptr` covers 16 rows.
+            let va = unsafe { gather_f32x8(ea, base_ptr) };
+            // SAFETY: Same contract for rows `8..16`.
+            let vb = unsafe { gather_f32x8(eb, base_ptr) };
+            let ta = _mm256_permutevar8x32_ps(self.thr8_15, idx_lo);
+            let tb = _mm256_permutevar8x32_ps(self.thr8_15, idx_hi);
+            let (dra, drb) = if MIXED_DEF {
+                (
+                    _mm256_permutevar8x32_ps(self.dr8_15, idx_lo),
+                    _mm256_permutevar8x32_ps(self.dr8_15, idx_hi),
+                )
+            } else {
+                (self.thr0_8, self.thr0_8)
+            };
+            idx_lo = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx_lo),
+                cmp_go_right_256::<MIXED_DEF>(va, ta, dra),
+            );
+            idx_hi = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx_hi),
+                cmp_go_right_256::<MIXED_DEF>(vb, tb, drb),
+            );
+        }
+
+        // Level 4 (idx in 16..32): 1-op AVX-512VL `vpermt2d/ps ymm` (bits [3:0] == idx - 16).
         if D >= 5 {
-            let feat = _mm512_permutexvar_epi32(idx, self.feat16_31);
-            let thr = permutexvar_ps_512(idx, self.thr16_31);
-            let elem = _mm512_add_epi32(row_offsets, feat);
-            // SAFETY: Validated feature < n_cols and base_ptr covers 16 rows.
-            let vals = unsafe { gather_f32x16(elem, base_ptr) };
-            let dr = if MIXED_DEF {
-                _mm512_permutexvar_epi32(idx, self.dr16_31)
+            let fa = permutex2var_epi32_256(self.feat16_23, idx_lo, self.feat24_31);
+            let fb = permutex2var_epi32_256(self.feat16_23, idx_hi, self.feat24_31);
+            let ea = _mm256_add_epi32(row_offsets_lo, fa);
+            let eb = _mm256_add_epi32(row_offsets_hi, fb);
+            // SAFETY: Validated `feature < n_cols` and `base_ptr` covers 16 rows.
+            let va = unsafe { gather_f32x8(ea, base_ptr) };
+            // SAFETY: Same contract for rows `8..16`.
+            let vb = unsafe { gather_f32x8(eb, base_ptr) };
+            let ta = permutex2var_ps_256(self.thr16_23, idx_lo, self.thr24_31);
+            let tb = permutex2var_ps_256(self.thr16_23, idx_hi, self.thr24_31);
+            let (dra, drb) = if MIXED_DEF {
+                (
+                    permutex2var_ps_256(self.dr16_23, idx_lo, self.dr24_31),
+                    permutex2var_ps_256(self.dr16_23, idx_hi, self.dr24_31),
+                )
             } else {
-                self.ones
+                (self.thr0_8, self.thr0_8)
             };
-            let k_r = cmp_go_right_512::<MIXED_DEF>(vals, thr, dr);
-            let idx2 = _mm512_slli_epi32::<1>(idx);
-            idx = _mm512_mask_add_epi32(idx2, k_r, idx2, self.ones);
+            idx_lo = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx_lo),
+                cmp_go_right_256::<MIXED_DEF>(va, ta, dra),
+            );
+            idx_hi = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx_hi),
+                cmp_go_right_256::<MIXED_DEF>(vb, tb, drb),
+            );
         }
 
-        // Level 5 (idx in 32..64): vpermt2d/vpermt2ps reads bits [4:0] == idx - 32 (1 instruction!).
+        // Level 5 (idx in 32..64): 1-op AVX-512F `vpermt2d/ps zmm` (bits [4:0] == idx - 32)
+        // per independent 8-lane chain, issuing dual independent 8-lane YMM gathers.
         if D == 6 {
-            let feat = permutex2var_epi32_512(self.feat32_47, idx, self.feat48_63);
-            let thr = permutex2var_ps_512(self.thr32_47, idx, self.thr48_63);
-            let elem = _mm512_add_epi32(row_offsets, feat);
-            // SAFETY: Validated feature < n_cols and base_ptr covers 16 rows.
-            let vals = unsafe { gather_f32x16(elem, base_ptr) };
-            let dr = if MIXED_DEF {
-                permutex2var_epi32_512(self.dr32_47, idx, self.dr48_63)
+            let z_lo = zext_si256_to_si512(idx_lo);
+            let z_hi = zext_si256_to_si512(idx_hi);
+            let fa = _mm512_castsi512_si256(permutex2var_epi32_512(
+                self.feat32_47,
+                z_lo,
+                self.feat48_63,
+            ));
+            let fb = _mm512_castsi512_si256(permutex2var_epi32_512(
+                self.feat32_47,
+                z_hi,
+                self.feat48_63,
+            ));
+            let ea = _mm256_add_epi32(row_offsets_lo, fa);
+            let eb = _mm256_add_epi32(row_offsets_hi, fb);
+            // SAFETY: Validated `feature < n_cols` and `base_ptr` covers 16 rows.
+            let va = unsafe { gather_f32x8(ea, base_ptr) };
+            // SAFETY: Same contract for rows `8..16`.
+            let vb = unsafe { gather_f32x8(eb, base_ptr) };
+            let ta =
+                _mm512_castps512_ps256(permutex2var_ps_512(self.thr32_47, z_lo, self.thr48_63));
+            let tb =
+                _mm512_castps512_ps256(permutex2var_ps_512(self.thr32_47, z_hi, self.thr48_63));
+            let (dra, drb) = if MIXED_DEF {
+                (
+                    _mm256_castsi256_ps(_mm512_castsi512_si256(permutex2var_epi32_512(
+                        self.dr32_47,
+                        z_lo,
+                        self.dr48_63,
+                    ))),
+                    _mm256_castsi256_ps(_mm512_castsi512_si256(permutex2var_epi32_512(
+                        self.dr32_47,
+                        z_hi,
+                        self.dr48_63,
+                    ))),
+                )
             } else {
-                self.ones
+                (self.thr0_8, self.thr0_8)
             };
-            let k_r = cmp_go_right_512::<MIXED_DEF>(vals, thr, dr);
-            let idx2 = _mm512_slli_epi32::<1>(idx);
-            idx = _mm512_mask_add_epi32(idx2, k_r, idx2, self.ones);
+            idx_lo = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx_lo),
+                cmp_go_right_256::<MIXED_DEF>(va, ta, dra),
+            );
+            idx_hi = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx_hi),
+                cmp_go_right_256::<MIXED_DEF>(vb, tb, drb),
+            );
         }
 
-        _mm512_and_si512(idx, self.leaf_mask)
+        let out_lo = _mm256_and_si256(idx_lo, self.leaf_mask_8);
+        let out_hi = _mm256_and_si256(idx_hi, self.leaf_mask_8);
+        combine_si256_to_si512(out_lo, out_hi)
     }
 
-    /// Evaluates a masked `1..=15` row tail via `k_tail = (1u16 << rem) - 1` with zero scalar
-    /// fallback. Inactive lanes of `row_offsets` are zeroed so all lane indices stay within
-    /// `0..n_cols`, satisfying Miri strict bounds alongside hardware masking.
+    /// Evaluates 8 consecutive `RowMajor<f32>` rows across levels `0..D` (`1 <= D <= 6`) via
+    /// unmasked 8-lane YMM gathers.
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    #[allow(unsafe_code)]
+    unsafe fn eval_8_leaves<const D: usize, const MIXED_DEF: bool>(
+        &self,
+        base_ptr: *const f32,
+        row_offsets_8: __m256i,
+        elem0: __m256i,
+    ) -> __m256i {
+        // SAFETY: Caller guarantees `base_ptr` covers all 8 rows addressed by `elem0`.
+        let vals0 = unsafe { gather_f32x8(elem0, base_ptr) };
+        let mut idx = _mm256_sub_epi32(
+            self.twos_8,
+            cmp_root_256::<MIXED_DEF>(vals0, self.thr0_8, self.dr0),
+        );
+
+        if D >= 2 {
+            let f = _mm256_permutevar8x32_epi32(self.feat0_7, idx);
+            let e = _mm256_add_epi32(row_offsets_8, f);
+            // SAFETY: Validated `feature < n_cols` and `base_ptr` covers 8 rows.
+            let v = unsafe { gather_f32x8(e, base_ptr) };
+            let t = _mm256_permutevar8x32_ps(self.thr0_7, idx);
+            let dr = if MIXED_DEF {
+                _mm256_permutevar8x32_ps(self.dr0_7, idx)
+            } else {
+                self.thr0_8
+            };
+            idx = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx),
+                cmp_go_right_256::<MIXED_DEF>(v, t, dr),
+            );
+        }
+        if D >= 3 {
+            let f = _mm256_permutevar8x32_epi32(self.feat0_7, idx);
+            let e = _mm256_add_epi32(row_offsets_8, f);
+            // SAFETY: Validated `feature < n_cols` and `base_ptr` covers 8 rows.
+            let v = unsafe { gather_f32x8(e, base_ptr) };
+            let t = _mm256_permutevar8x32_ps(self.thr0_7, idx);
+            let dr = if MIXED_DEF {
+                _mm256_permutevar8x32_ps(self.dr0_7, idx)
+            } else {
+                self.thr0_8
+            };
+            idx = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx),
+                cmp_go_right_256::<MIXED_DEF>(v, t, dr),
+            );
+        }
+        if D >= 4 {
+            let f = _mm256_permutevar8x32_epi32(self.feat8_15, idx);
+            let e = _mm256_add_epi32(row_offsets_8, f);
+            // SAFETY: Validated `feature < n_cols` and `base_ptr` covers 8 rows.
+            let v = unsafe { gather_f32x8(e, base_ptr) };
+            let t = _mm256_permutevar8x32_ps(self.thr8_15, idx);
+            let dr = if MIXED_DEF {
+                _mm256_permutevar8x32_ps(self.dr8_15, idx)
+            } else {
+                self.thr0_8
+            };
+            idx = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx),
+                cmp_go_right_256::<MIXED_DEF>(v, t, dr),
+            );
+        }
+        if D >= 5 {
+            let f = permutex2var_epi32_256(self.feat16_23, idx, self.feat24_31);
+            let e = _mm256_add_epi32(row_offsets_8, f);
+            // SAFETY: Validated `feature < n_cols` and `base_ptr` covers 8 rows.
+            let v = unsafe { gather_f32x8(e, base_ptr) };
+            let t = permutex2var_ps_256(self.thr16_23, idx, self.thr24_31);
+            let dr = if MIXED_DEF {
+                permutex2var_ps_256(self.dr16_23, idx, self.dr24_31)
+            } else {
+                self.thr0_8
+            };
+            idx = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx),
+                cmp_go_right_256::<MIXED_DEF>(v, t, dr),
+            );
+        }
+        if D == 6 {
+            let z = zext_si256_to_si512(idx);
+            let f =
+                _mm512_castsi512_si256(permutex2var_epi32_512(self.feat32_47, z, self.feat48_63));
+            let e = _mm256_add_epi32(row_offsets_8, f);
+            // SAFETY: Validated `feature < n_cols` and `base_ptr` covers 8 rows.
+            let v = unsafe { gather_f32x8(e, base_ptr) };
+            let t = _mm512_castps512_ps256(permutex2var_ps_512(self.thr32_47, z, self.thr48_63));
+            let dr = if MIXED_DEF {
+                _mm256_castsi256_ps(_mm512_castsi512_si256(permutex2var_epi32_512(
+                    self.dr32_47,
+                    z,
+                    self.dr48_63,
+                )))
+            } else {
+                self.thr0_8
+            };
+            idx = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx),
+                cmp_go_right_256::<MIXED_DEF>(v, t, dr),
+            );
+        }
+        _mm256_and_si256(idx, self.leaf_mask_8)
+    }
+
+    /// Evaluates `1..=7` masked lanes via 8-lane YMM `mask_gather_f32x8`.
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    #[allow(unsafe_code)]
+    unsafe fn eval_tail_8_leaves<const D: usize, const MIXED_DEF: bool>(
+        &self,
+        base_ptr: *const f32,
+        row_offsets_8: __m256i,
+        k8: __mmask8,
+    ) -> __m256i {
+        let masked_offsets = _mm256_maskz_mov_epi32(k8, row_offsets_8);
+        let elem0 = _mm256_add_epi32(masked_offsets, self.feat0_bcast_8);
+        // SAFETY: `k8` enables strictly valid lanes within `base_ptr`'s live slice.
+        let vals0 = unsafe { mask_gather_f32x8(k8, elem0, base_ptr) };
+        let mut idx = _mm256_sub_epi32(
+            self.twos_8,
+            cmp_root_256::<MIXED_DEF>(vals0, self.thr0_8, self.dr0),
+        );
+
+        if D >= 2 {
+            let f = _mm256_permutevar8x32_epi32(self.feat0_7, idx);
+            let e = _mm256_add_epi32(masked_offsets, f);
+            // SAFETY: `k8` enables strictly valid lanes within `base_ptr`'s live slice.
+            let v = unsafe { mask_gather_f32x8(k8, e, base_ptr) };
+            let t = _mm256_permutevar8x32_ps(self.thr0_7, idx);
+            let dr = if MIXED_DEF {
+                _mm256_permutevar8x32_ps(self.dr0_7, idx)
+            } else {
+                self.thr0_8
+            };
+            idx = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx),
+                cmp_go_right_256::<MIXED_DEF>(v, t, dr),
+            );
+        }
+        if D >= 3 {
+            let f = _mm256_permutevar8x32_epi32(self.feat0_7, idx);
+            let e = _mm256_add_epi32(masked_offsets, f);
+            // SAFETY: `k8` enables strictly valid lanes within `base_ptr`'s live slice.
+            let v = unsafe { mask_gather_f32x8(k8, e, base_ptr) };
+            let t = _mm256_permutevar8x32_ps(self.thr0_7, idx);
+            let dr = if MIXED_DEF {
+                _mm256_permutevar8x32_ps(self.dr0_7, idx)
+            } else {
+                self.thr0_8
+            };
+            idx = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx),
+                cmp_go_right_256::<MIXED_DEF>(v, t, dr),
+            );
+        }
+        if D >= 4 {
+            let f = _mm256_permutevar8x32_epi32(self.feat8_15, idx);
+            let e = _mm256_add_epi32(masked_offsets, f);
+            // SAFETY: `k8` enables strictly valid lanes within `base_ptr`'s live slice.
+            let v = unsafe { mask_gather_f32x8(k8, e, base_ptr) };
+            let t = _mm256_permutevar8x32_ps(self.thr8_15, idx);
+            let dr = if MIXED_DEF {
+                _mm256_permutevar8x32_ps(self.dr8_15, idx)
+            } else {
+                self.thr0_8
+            };
+            idx = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx),
+                cmp_go_right_256::<MIXED_DEF>(v, t, dr),
+            );
+        }
+        if D >= 5 {
+            let f = permutex2var_epi32_256(self.feat16_23, idx, self.feat24_31);
+            let e = _mm256_add_epi32(masked_offsets, f);
+            // SAFETY: `k8` enables strictly valid lanes within `base_ptr`'s live slice.
+            let v = unsafe { mask_gather_f32x8(k8, e, base_ptr) };
+            let t = permutex2var_ps_256(self.thr16_23, idx, self.thr24_31);
+            let dr = if MIXED_DEF {
+                permutex2var_ps_256(self.dr16_23, idx, self.dr24_31)
+            } else {
+                self.thr0_8
+            };
+            idx = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx),
+                cmp_go_right_256::<MIXED_DEF>(v, t, dr),
+            );
+        }
+        if D == 6 {
+            let z = zext_si256_to_si512(idx);
+            let f =
+                _mm512_castsi512_si256(permutex2var_epi32_512(self.feat32_47, z, self.feat48_63));
+            let e = _mm256_add_epi32(masked_offsets, f);
+            // SAFETY: `k8` enables strictly valid lanes within `base_ptr`'s live slice.
+            let v = unsafe { mask_gather_f32x8(k8, e, base_ptr) };
+            let t = _mm512_castps512_ps256(permutex2var_ps_512(self.thr32_47, z, self.thr48_63));
+            let dr = if MIXED_DEF {
+                _mm256_castsi256_ps(_mm512_castsi512_si256(permutex2var_epi32_512(
+                    self.dr32_47,
+                    z,
+                    self.dr48_63,
+                )))
+            } else {
+                self.thr0_8
+            };
+            idx = _mm256_sub_epi32(
+                _mm256_slli_epi32::<1>(idx),
+                cmp_go_right_256::<MIXED_DEF>(v, t, dr),
+            );
+        }
+        _mm256_and_si256(idx, self.leaf_mask_8)
+    }
+
+    /// Evaluates a `1..=15` row tail via unmasked 8-row YMM (`rem >= 8`) + masked 8-row YMM
+    /// (`rem % 8`), returning a `__m512i` whose lanes `0..rem` hold terminal leaf slot indices.
     ///
     /// # Safety
     /// Caller guarantees `1 <= rem <= 15`, `k_tail == (1u16 << rem) - 1`, `base_ptr` covers at
@@ -1104,67 +1692,30 @@ impl ArrayTables512 {
         row_offsets: __m512i,
         k_tail: __mmask16,
     ) -> __m512i {
-        let masked_offsets = _mm512_maskz_mov_epi32(k_tail, row_offsets);
-        let elem0 = _mm512_add_epi32(masked_offsets, self.feat0_bcast);
-        // SAFETY: `k_tail` enables strictly lanes `0..rem` within `base_ptr`'s live slice.
-        let vals0 = unsafe { mask_gather_f32x16(k_tail, elem0, base_ptr) };
-        let k0 = if MIXED_DEF && self.dr0 {
-            cmp_ps_mask_512::<_CMP_NLE_UQ>(vals0, self.thr0)
+        let row_offsets_lo = _mm512_castsi512_si256(row_offsets);
+        let k_lo = (k_tail & 0xFF) as __mmask8;
+        let k_hi = (k_tail >> 8) as __mmask8;
+        if k_lo == 0xFF {
+            // SAFETY: `k_lo == 0xFF` means `rem >= 8`, so rows `0..8` are live in `base_ptr`.
+            let out_lo = unsafe {
+                self.eval_8_leaves::<D, MIXED_DEF>(base_ptr, row_offsets_lo, self.elem0_lo)
+            };
+            if k_hi != 0 {
+                let row_offsets_hi = _mm512_extracti64x4_epi64::<1>(row_offsets);
+                // SAFETY: `k_hi` enables strictly lanes `0..(rem - 8)` at rows `8..rem` in `base_ptr`.
+                let out_hi = unsafe {
+                    self.eval_tail_8_leaves::<D, MIXED_DEF>(base_ptr, row_offsets_hi, k_hi)
+                };
+                combine_si256_to_si512(out_lo, out_hi)
+            } else {
+                zext_si256_to_si512(out_lo)
+            }
         } else {
-            cmp_ps_mask_512::<_CMP_GT_OQ>(vals0, self.thr0)
-        };
-        let mut idx = _mm512_mask_add_epi32(self.twos, k0, self.twos, self.ones);
-
-        let lo_levels = if D >= 4 { 4 } else { D };
-        for _ in 1..lo_levels {
-            let feat = _mm512_permutexvar_epi32(idx, self.feat0_15);
-            let thr = permutexvar_ps_512(idx, self.thr0_15);
-            let elem = _mm512_add_epi32(masked_offsets, feat);
-            // SAFETY: `k_tail` enables strictly lanes `0..rem` within `base_ptr`'s live slice.
-            let vals = unsafe { mask_gather_f32x16(k_tail, elem, base_ptr) };
-            let dr = if MIXED_DEF {
-                _mm512_permutexvar_epi32(idx, self.dr0_15)
-            } else {
-                self.ones
-            };
-            let k_r = cmp_go_right_512::<MIXED_DEF>(vals, thr, dr);
-            let idx2 = _mm512_slli_epi32::<1>(idx);
-            idx = _mm512_mask_add_epi32(idx2, k_r, idx2, self.ones);
+            // SAFETY: `k_lo` enables strictly lanes `0..rem` within `base_ptr`.
+            let out_lo =
+                unsafe { self.eval_tail_8_leaves::<D, MIXED_DEF>(base_ptr, row_offsets_lo, k_lo) };
+            zext_si256_to_si512(out_lo)
         }
-
-        if D >= 5 {
-            let feat = _mm512_permutexvar_epi32(idx, self.feat16_31);
-            let thr = permutexvar_ps_512(idx, self.thr16_31);
-            let elem = _mm512_add_epi32(masked_offsets, feat);
-            // SAFETY: `k_tail` enables strictly lanes `0..rem` within `base_ptr`'s live slice.
-            let vals = unsafe { mask_gather_f32x16(k_tail, elem, base_ptr) };
-            let dr = if MIXED_DEF {
-                _mm512_permutexvar_epi32(idx, self.dr16_31)
-            } else {
-                self.ones
-            };
-            let k_r = cmp_go_right_512::<MIXED_DEF>(vals, thr, dr);
-            let idx2 = _mm512_slli_epi32::<1>(idx);
-            idx = _mm512_mask_add_epi32(idx2, k_r, idx2, self.ones);
-        }
-
-        if D == 6 {
-            let feat = permutex2var_epi32_512(self.feat32_47, idx, self.feat48_63);
-            let thr = permutex2var_ps_512(self.thr32_47, idx, self.thr48_63);
-            let elem = _mm512_add_epi32(masked_offsets, feat);
-            // SAFETY: `k_tail` enables strictly lanes `0..rem` within `base_ptr`'s live slice.
-            let vals = unsafe { mask_gather_f32x16(k_tail, elem, base_ptr) };
-            let dr = if MIXED_DEF {
-                permutex2var_epi32_512(self.dr32_47, idx, self.dr48_63)
-            } else {
-                self.ones
-            };
-            let k_r = cmp_go_right_512::<MIXED_DEF>(vals, thr, dr);
-            let idx2 = _mm512_slli_epi32::<1>(idx);
-            idx = _mm512_mask_add_epi32(idx2, k_r, idx2, self.ones);
-        }
-
-        _mm512_and_si512(idx, self.leaf_mask)
     }
 }
 
@@ -1488,8 +2039,8 @@ unsafe fn eval_tile_scalar_inlined<const D: usize, const MIXED_DEF: bool>(
         // SAFETY: `k_tail` enables strictly lanes `0..rem` within `tile_data[row_off..]`.
         let leaf_slots =
             unsafe { tables.eval_tail_leaves::<D, MIXED_DEF>(base, row_offsets, k_tail) };
-        // SAFETY: `k_tail` enables strictly lanes `0..rem` within `tile_out[lr..]`.
-        unsafe { acc_leaves_tail(leaves_ptr, leaf_slots, k_tail, rem, &mut tile_out[lr..]) };
+        // SAFETY: Lanes `0..rem` index valid leaf slots and `tile_out[lr..]` has length `rem`.
+        unsafe { acc_leaves_tail(leaves_ptr, leaf_slots, rem, &mut tile_out[lr..]) };
     }
 }
 
@@ -1643,7 +2194,7 @@ pub(super) fn eval_loaded_scalar(
     row_start: usize,
     tile_out: &mut [f64],
 ) {
-    assert!(is_avx512_available());
+    debug_assert!(is_avx512_available());
     assert!((1..=ARRAY_TREE_MAX_DEPTH).contains(&depth));
     assert!(n_cols <= AVX512_MAX_GATHER_COLS);
     assert!(
@@ -1683,7 +2234,7 @@ pub(super) fn eval_loaded_multi(
     num_outputs: usize,
     out_idx: usize,
 ) {
-    assert!(is_avx512_available());
+    debug_assert!(is_avx512_available());
     assert!((1..=ARRAY_TREE_MAX_DEPTH).contains(&depth));
     assert!(n_cols <= AVX512_MAX_GATHER_COLS);
     assert!(
@@ -1728,7 +2279,7 @@ pub(super) fn eval_loaded_shared(
     tile_out: &mut [f64],
     num_outputs: usize,
 ) {
-    assert!(is_avx512_available());
+    debug_assert!(is_avx512_available());
     assert!((1..=ARRAY_TREE_MAX_DEPTH).contains(&depth));
     assert!(n_cols <= AVX512_MAX_GATHER_COLS);
     assert!(num_outputs >= 2 && tile_out.len().is_multiple_of(num_outputs));
@@ -1920,8 +2471,8 @@ unsafe fn eval_hybrid_mostly_dense_compact_scalar<
             unsafe { tables.eval_tail_leaves::<6, MIXED_DEF>(base, row_offsets, k_tail) };
         storeu_u32x16(&mut slots, leaf_slots);
         if !any_cont_u32x16_prefix(cont_mask, &slots, rem) {
-            // SAFETY: `k_tail` enables strictly lanes `0..rem` within `tile_out[lr..]`.
-            unsafe { acc_leaves_tail(leaves_ptr, leaf_slots, k_tail, rem, &mut tile_out[lr..]) };
+            // SAFETY: Lanes `0..rem` index valid leaf slots and `tile_out[lr..]` has length `rem`.
+            unsafe { acc_leaves_tail(leaves_ptr, leaf_slots, rem, &mut tile_out[lr..]) };
         } else {
             for ti in 0..rem {
                 let slot = slots[ti] as usize;
@@ -2016,9 +2567,9 @@ unsafe fn eval_hybrid_sparse_compact_scalar<
                 unsafe { tables.eval_tail_leaves::<6, MIXED_DEF>(base, row_offsets, k_tail) };
             storeu_u32x16(&mut slots, leaf_slots);
             if !any_cont_u32x16_prefix(cont_mask, &slots, rem) {
-                // SAFETY: `k_tail` enables strictly lanes `0..rem` within `tile_vals[lr..lr+rem]`.
+                // SAFETY: Lanes `0..rem` index valid leaf slots and `tile_vals[lr..]` covers `rem`.
                 unsafe {
-                    store_leaves_tail(leaves_ptr, leaf_slots, k_tail, rem, &mut tile_vals[lr..]);
+                    store_leaves_tail(leaves_ptr, leaf_slots, rem, &mut tile_vals[lr..]);
                 }
             } else {
                 for (lane, &s) in slots[..rem].iter().enumerate() {
@@ -2099,15 +2650,8 @@ unsafe fn eval_hybrid_sparse_compact_scalar<
             add_store_f64x8((&mut dst_sub[j..j + 8]).try_into().unwrap(), v);
             j += 8;
         }
-        let rem_j = sub_len - j;
-        if rem_j > 0 {
-            let k_rem: __mmask8 = ((1u16 << rem_j) - 1) as __mmask8;
-            let sp = tile_vals[j..].as_ptr();
-            let dp = dst_sub[j..].as_mut_ptr();
-            // SAFETY: `k_rem` enables strictly lanes `0..rem_j <= tile_vals[j..].len()`.
-            let v = unsafe { _mm512_maskz_loadu_pd(k_rem, sp) };
-            // SAFETY: `k_rem` enables strictly lanes `0..rem_j == dst_sub[j..].len()`.
-            unsafe { mask_add_store_f64x8(dp, k_rem, v) };
+        if j < sub_len {
+            add_f64_tail_unmasked(&mut dst_sub[j..], &tile_vals[j..sub_len]);
         }
         sub_off += sub_len;
     }
@@ -2305,8 +2849,8 @@ unsafe fn eval_hybrid_subtile_vals<
             unsafe { tables.eval_tail_leaves::<6, MIXED_DEF>(base, row_offsets, k_tail) };
         storeu_u32x16(&mut slots, leaf_slots);
         if !any_cont_u32x16_prefix(cont_mask, &slots, rem) {
-            // SAFETY: `k_tail` enables strictly lanes `0..rem` within `tile_vals[lr..]`.
-            unsafe { store_leaves_tail(leaves_ptr, leaf_slots, k_tail, rem, &mut tile_vals[lr..]) };
+            // SAFETY: Lanes `0..rem` index valid leaf slots and `tile_vals[lr..]` covers `rem`.
+            unsafe { store_leaves_tail(leaves_ptr, leaf_slots, rem, &mut tile_vals[lr..]) };
         } else {
             for (lane, &s) in slots[..rem].iter().enumerate() {
                 let slot = s as usize;
@@ -2550,8 +3094,8 @@ unsafe fn eval_hybrid_mostly_dense_scalar<
             unsafe { tables.eval_tail_leaves::<6, MIXED_DEF>(base, row_offsets, k_tail) };
         storeu_u32x16(&mut slots, leaf_slots);
         if !any_cont_u32x16_prefix(cont_mask, &slots, rem) {
-            // SAFETY: `k_tail` enables strictly lanes `0..rem` within `tile_out[lr..]`.
-            unsafe { acc_leaves_tail(leaves_ptr, leaf_slots, k_tail, rem, &mut tile_out[lr..]) };
+            // SAFETY: Lanes `0..rem` index valid leaf slots and `tile_out[lr..]` has length `rem`.
+            unsafe { acc_leaves_tail(leaves_ptr, leaf_slots, rem, &mut tile_out[lr..]) };
         } else {
             for ti in 0..rem {
                 let slot = slots[ti] as usize;
@@ -2630,15 +3174,8 @@ unsafe fn eval_hybrid_sparse_scalar<
             add_store_f64x8((&mut dst_sub[j..j + 8]).try_into().unwrap(), v);
             j += 8;
         }
-        let rem_j = sub_len - j;
-        if rem_j > 0 {
-            let k_rem: __mmask8 = ((1u16 << rem_j) - 1) as __mmask8;
-            let sp = tile_vals[j..].as_ptr();
-            let dp = dst_sub[j..].as_mut_ptr();
-            // SAFETY: `k_rem` enables strictly lanes `0..rem_j <= tile_vals[j..].len()`.
-            let v = unsafe { _mm512_maskz_loadu_pd(k_rem, sp) };
-            // SAFETY: `k_rem` enables strictly lanes `0..rem_j == dst_sub[j..].len()`.
-            unsafe { mask_add_store_f64x8(dp, k_rem, v) };
+        if j < sub_len {
+            add_f64_tail_unmasked(&mut dst_sub[j..], &tile_vals[j..sub_len]);
         }
         sub_off += sub_len;
     }
@@ -2771,7 +3308,7 @@ fn eval_loaded_hybrid_scalar_mode<const PREFETCH_INTRA: bool, const PREFETCH_INT
     tail_rows: &mut [u16; HYBRID_SUB_TILE],
     tail_nodes: &mut [u32; HYBRID_SUB_TILE],
 ) {
-    assert!(is_avx512_available());
+    debug_assert!(is_avx512_available());
     assert!(n_cols <= AVX512_MAX_GATHER_COLS);
     assert!(
         row_start
@@ -2947,7 +3484,7 @@ pub(super) fn eval_loaded_hybrid_multi(
     tail_rows: &mut [u16; HYBRID_SUB_TILE],
     tail_nodes: &mut [u32; HYBRID_SUB_TILE],
 ) {
-    assert!(is_avx512_available());
+    debug_assert!(is_avx512_available());
     assert!(n_cols <= AVX512_MAX_GATHER_COLS);
     assert!(
         num_outputs >= 2 && out_idx < num_outputs && tile_out.len().is_multiple_of(num_outputs)
@@ -3165,7 +3702,7 @@ pub(super) fn eval_loaded_hybrid_shared(
     tail_rows: &mut [u16; HYBRID_SUB_TILE],
     tail_nodes: &mut [u32; HYBRID_SUB_TILE],
 ) {
-    assert!(is_avx512_available());
+    debug_assert!(is_avx512_available());
     assert!(n_cols <= AVX512_MAX_GATHER_COLS);
     assert!(num_outputs >= 2 && tile_out.len().is_multiple_of(num_outputs));
     let tile_rows = tile_out.len() / num_outputs;
@@ -3219,6 +3756,7 @@ pub(super) fn dispatch_scalar(
     row_start: usize,
     tile_out: &mut [f64],
 ) {
+    assert!(is_avx512_available());
     let any_dr = scratch
         .tree_f32
         .load_from_flat_tree(nodes, max_depth, &mut scratch.src_nodes);
@@ -3244,6 +3782,7 @@ pub(super) fn dispatch_hybrid_scalar(
     row_start: usize,
     tile_out: &mut [f64],
 ) {
+    assert!(is_avx512_available());
     let (cont_mask, any_dr) = scratch
         .tree_f32
         .load_from_flat_tree_hybrid(nodes, &mut scratch.src_nodes);
@@ -3283,6 +3822,7 @@ pub(super) fn dispatch_multi(
     num_outputs: usize,
     out_idx: usize,
 ) {
+    assert!(is_avx512_available());
     let any_dr = scratch
         .tree_f32
         .load_from_flat_tree(nodes, max_depth, &mut scratch.src_nodes);
@@ -3311,6 +3851,7 @@ pub(super) fn dispatch_hybrid_multi(
     num_outputs: usize,
     out_idx: usize,
 ) {
+    assert!(is_avx512_available());
     let (cont_mask, any_dr) = scratch
         .tree_f32
         .load_from_flat_tree_hybrid(nodes, &mut scratch.src_nodes);
@@ -3349,6 +3890,7 @@ pub(super) fn dispatch_shared(
     tile_out: &mut [f64],
     num_outputs: usize,
 ) {
+    assert!(is_avx512_available());
     let any_dr = scratch
         .tree_f32
         .load_from_flat_tree(nodes, max_depth, &mut scratch.src_nodes);
@@ -3379,6 +3921,7 @@ pub(super) fn dispatch_hybrid_shared(
     tile_out: &mut [f64],
     num_outputs: usize,
 ) {
+    assert!(is_avx512_available());
     let (cont_mask, any_dr) = scratch
         .tree_f32
         .load_from_flat_tree_hybrid(nodes, &mut scratch.src_nodes);
@@ -4782,24 +5325,88 @@ fn cmp_oblivious_level_512<const MIXED_DEF: bool>(
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+fn cmp_oblivious_level_256<const MIXED_DEF: bool>(vals: __m256, thr: __m256, dr: bool) -> __m256i {
+    let mask = if MIXED_DEF && dr {
+        _mm256_cmp_ps::<_CMP_NLE_UQ>(vals, thr)
+    } else {
+        _mm256_cmp_ps::<_CMP_GT_OQ>(vals, thr)
+    };
+    _mm256_castps_si256(mask)
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
 #[allow(unsafe_code)]
 unsafe fn eval_oblivious_rm_16<const D: usize, const MIXED_DEF: bool>(
     arr: &ObliviousTreeF32,
-    base: *const f32,
-    row_offsets: __m512i,
+    base_lo: *const f32,
+    base_hi: *const f32,
+    row_offsets_8: __m256i,
 ) -> __m512i {
-    let ones = _mm512_set1_epi32(1);
-    let mut idx = _mm512_setzero_si512();
+    let mut idx_lo = _mm256_setzero_si256();
+    let mut idx_hi = _mm256_setzero_si256();
     let depth = if D > 0 { D } else { arr.depth };
     for lvl in 0..depth {
-        let feat_v = _mm512_set1_epi32(arr.features[lvl] as i32);
-        let offs = _mm512_add_epi32(row_offsets, feat_v);
-        // SAFETY: Validated `feature < n_cols`, `16 * n_cols <= i32::MAX`, and `base` covers 16 rows.
-        let vals = unsafe { gather_f32x16(offs, base) };
-        let thr = _mm512_set1_ps(arr.thresholds[lvl]);
-        let k_r = cmp_oblivious_level_512::<MIXED_DEF>(vals, thr, arr.def_right[lvl]);
-        let idx2 = _mm512_slli_epi32::<1>(idx);
-        idx = _mm512_mask_add_epi32(idx2, k_r, idx2, ones);
+        let feat_v = _mm256_set1_epi32(arr.features[lvl] as i32);
+        let offs = _mm256_add_epi32(row_offsets_8, feat_v);
+        // SAFETY: Validated `feature < n_cols`, `8 * n_cols <= i32::MAX`, and `base_lo` covers 8 rows.
+        let vals_lo = unsafe { gather_f32x8(offs, base_lo) };
+        // SAFETY: Same contract for `base_hi` covering rows `8..16`.
+        let vals_hi = unsafe { gather_f32x8(offs, base_hi) };
+        let thr = _mm256_set1_ps(arr.thresholds[lvl]);
+        let dr = arr.def_right[lvl];
+        let gr_lo = cmp_oblivious_level_256::<MIXED_DEF>(vals_lo, thr, dr);
+        let gr_hi = cmp_oblivious_level_256::<MIXED_DEF>(vals_hi, thr, dr);
+        idx_lo = _mm256_sub_epi32(_mm256_slli_epi32::<1>(idx_lo), gr_lo);
+        idx_hi = _mm256_sub_epi32(_mm256_slli_epi32::<1>(idx_hi), gr_hi);
+    }
+    combine_si256_to_si512(idx_lo, idx_hi)
+}
+
+/// Evaluates 8 consecutive `RowMajor<f32>` rows via unmasked 8-lane YMM gathers (zero ZMM
+/// transition, zero masked gathers).
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[allow(unsafe_code)]
+unsafe fn eval_oblivious_rm_8<const D: usize, const MIXED_DEF: bool>(
+    arr: &ObliviousTreeF32,
+    base: *const f32,
+    row_offsets_8: __m256i,
+) -> __m256i {
+    let mut idx = _mm256_setzero_si256();
+    let depth = if D > 0 { D } else { arr.depth };
+    for lvl in 0..depth {
+        let feat_v = _mm256_set1_epi32(arr.features[lvl] as i32);
+        let offs = _mm256_add_epi32(row_offsets_8, feat_v);
+        // SAFETY: Validated `feature < n_cols`, `8 * n_cols <= i32::MAX`, and `base` covers 8 rows.
+        let vals = unsafe { gather_f32x8(offs, base) };
+        let thr = _mm256_set1_ps(arr.thresholds[lvl]);
+        let gr = cmp_oblivious_level_256::<MIXED_DEF>(vals, thr, arr.def_right[lvl]);
+        idx = _mm256_sub_epi32(_mm256_slli_epi32::<1>(idx), gr);
+    }
+    idx
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[allow(unsafe_code)]
+unsafe fn eval_oblivious_rm_tail_8<const D: usize, const MIXED_DEF: bool>(
+    arr: &ObliviousTreeF32,
+    base: *const f32,
+    row_offsets_8: __m256i,
+    k8: __mmask8,
+) -> __m256i {
+    let masked_offsets = _mm256_maskz_mov_epi32(k8, row_offsets_8);
+    let mut idx = _mm256_setzero_si256();
+    let depth = if D > 0 { D } else { arr.depth };
+    for lvl in 0..depth {
+        let feat_v = _mm256_set1_epi32(arr.features[lvl] as i32);
+        let offs = _mm256_add_epi32(masked_offsets, feat_v);
+        // SAFETY: `k8` enables strictly lanes `0..rem` within `base`'s live slice.
+        let vals = unsafe { mask_gather_f32x8(k8, offs, base) };
+        let thr = _mm256_set1_ps(arr.thresholds[lvl]);
+        let gr = cmp_oblivious_level_256::<MIXED_DEF>(vals, thr, arr.def_right[lvl]);
+        idx = _mm256_sub_epi32(_mm256_slli_epi32::<1>(idx), gr);
     }
     idx
 }
@@ -4810,22 +5417,54 @@ unsafe fn eval_oblivious_rm_16<const D: usize, const MIXED_DEF: bool>(
 unsafe fn eval_oblivious_rm_tail<const D: usize, const MIXED_DEF: bool>(
     arr: &ObliviousTreeF32,
     base: *const f32,
-    row_offsets: __m512i,
+    n_cols: usize,
+    row_offsets_8: __m256i,
     k_tail: __mmask16,
+    rem: usize,
 ) -> __m512i {
-    let ones = _mm512_set1_epi32(1);
-    let masked_offsets = _mm512_maskz_mov_epi32(k_tail, row_offsets);
-    let mut idx = _mm512_setzero_si512();
+    if rem >= 8 {
+        // SAFETY: `rem >= 8` guarantees `base` covers at least `8 * n_cols` live `f32`s.
+        let lo8 = unsafe { eval_oblivious_rm_8::<D, MIXED_DEF>(arr, base, row_offsets_8) };
+        if rem > 8 {
+            let k_hi = (k_tail >> 8) as __mmask8;
+            // SAFETY: `rem > 8` guarantees `base.add(8 * n_cols)` lies inside the live slice.
+            let base_hi = unsafe { base.add(8 * n_cols) };
+            // SAFETY: `k_hi` enables strictly lanes `0..(rem - 8)` within `base_hi`.
+            let hi8 = unsafe {
+                eval_oblivious_rm_tail_8::<D, MIXED_DEF>(arr, base_hi, row_offsets_8, k_hi)
+            };
+            combine_si256_to_si512(lo8, hi8)
+        } else {
+            zext_si256_to_si512(lo8)
+        }
+    } else {
+        let k_lo = (k_tail & 0xFF) as __mmask8;
+        // SAFETY: `k_lo` enables strictly lanes `0..rem` within `base`.
+        let lo8 =
+            unsafe { eval_oblivious_rm_tail_8::<D, MIXED_DEF>(arr, base, row_offsets_8, k_lo) };
+        zext_si256_to_si512(lo8)
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[allow(unsafe_code)]
+unsafe fn eval_oblivious_cm_8<const D: usize, const MIXED_DEF: bool>(
+    arr: &ObliviousTreeF32,
+    cols: &[&[f32]; MAX_OBLIVIOUS_DEPTH],
+    lr: usize,
+) -> __m256i {
+    let mut idx = _mm256_setzero_si256();
     let depth = if D > 0 { D } else { arr.depth };
     for lvl in 0..depth {
-        let feat_v = _mm512_set1_epi32(arr.features[lvl] as i32);
-        let offs = _mm512_add_epi32(masked_offsets, feat_v);
-        // SAFETY: `k_tail` enables strictly lanes `0..rem` within `base`'s live slice.
-        let vals = unsafe { mask_gather_f32x16(k_tail, offs, base) };
-        let thr = _mm512_set1_ps(arr.thresholds[lvl]);
-        let k_r = cmp_oblivious_level_512::<MIXED_DEF>(vals, thr, arr.def_right[lvl]);
-        let idx2 = _mm512_slli_epi32::<1>(idx);
-        idx = _mm512_mask_add_epi32(idx2, k_r, idx2, ones);
+        let col = cols[lvl];
+        debug_assert!(lr + 8 <= col.len());
+        // SAFETY: Caller guarantees `lr + 8 <= cols[lvl].len()`.
+        let ptr = unsafe { col.as_ptr().add(lr) };
+        let vals = loadu_f32x8(ptr);
+        let thr = _mm256_set1_ps(arr.thresholds[lvl]);
+        let gr = cmp_oblivious_level_256::<MIXED_DEF>(vals, thr, arr.def_right[lvl]);
+        idx = _mm256_sub_epi32(_mm256_slli_epi32::<1>(idx), gr);
     }
     idx
 }
@@ -4896,15 +5535,19 @@ unsafe fn eval_oblivious_rm_scalar_impl<const D: usize, const MIXED_DEF: bool>(
     let tile_data = &data[row_start * n_cols..(row_start + tile_rows) * n_cols];
     let tile_ptr = tile_data.as_ptr();
     let leaf_ptr = leaf_values.as_ptr();
-    let row_offsets = row_offsets_16(n_cols);
+    let row_offsets_8 = row_offsets_8(n_cols);
+    let stride8 = 8 * n_cols;
 
     let mut lr = 0usize;
     let mut row_off = 0usize;
     while lr + 16 <= tile_rows {
         // SAFETY: `row_off + 16 * n_cols <= tile_data.len()`.
-        let base = unsafe { tile_ptr.add(row_off) };
+        let base_lo = unsafe { tile_ptr.add(row_off) };
+        // SAFETY: `row_off + 16 * n_cols <= tile_data.len()`.
+        let base_hi = unsafe { tile_ptr.add(row_off + stride8) };
         // SAFETY: Caller verified `16 * n_cols <= i32::MAX` and `arr.features < n_cols`.
-        let idx = unsafe { eval_oblivious_rm_16::<D, MIXED_DEF>(arr, base, row_offsets) };
+        let idx =
+            unsafe { eval_oblivious_rm_16::<D, MIXED_DEF>(arr, base_lo, base_hi, row_offsets_8) };
         // SAFETY: Every lane is in `0..(1 << arr.depth) <= leaf_values.len()`.
         unsafe {
             acc_leaves_16(
@@ -4916,15 +5559,32 @@ unsafe fn eval_oblivious_rm_scalar_impl<const D: usize, const MIXED_DEF: bool>(
         lr += 16;
         row_off += 16 * n_cols;
     }
+    if lr + 8 <= tile_rows {
+        // SAFETY: `row_off + 8 * n_cols <= tile_data.len()`.
+        let base = unsafe { tile_ptr.add(row_off) };
+        // SAFETY: Caller verified `8 * n_cols <= i32::MAX` and `arr.features < n_cols`.
+        let idx8 = unsafe { eval_oblivious_rm_8::<D, MIXED_DEF>(arr, base, row_offsets_8) };
+        // SAFETY: Every lane is in `0..(1 << arr.depth) <= leaf_values.len()`.
+        unsafe {
+            acc_leaves_8(
+                leaf_ptr,
+                idx8,
+                (&mut tile_out[lr..lr + 8]).try_into().unwrap(),
+            )
+        };
+        lr += 8;
+        row_off += stride8;
+    }
     let rem = tile_rows - lr;
     if rem > 0 {
-        let k_tail: __mmask16 = (1u16 << rem) - 1;
+        let k8: __mmask8 = ((1u16 << rem) - 1) as __mmask8;
         // SAFETY: `row_off + rem * n_cols <= tile_data.len()`.
         let base = unsafe { tile_ptr.add(row_off) };
-        // SAFETY: `k_tail` enables strictly lanes `0..rem`.
-        let idx = unsafe { eval_oblivious_rm_tail::<D, MIXED_DEF>(arr, base, row_offsets, k_tail) };
-        // SAFETY: `k_tail` enables strictly lanes `0..rem` within `tile_out[lr..]`.
-        unsafe { acc_leaves_tail(leaf_ptr, idx, k_tail, rem, &mut tile_out[lr..]) };
+        // SAFETY: `k8` enables strictly lanes `0..rem`.
+        let idx8 =
+            unsafe { eval_oblivious_rm_tail_8::<D, MIXED_DEF>(arr, base, row_offsets_8, k8) };
+        // SAFETY: Lanes `0..rem` index valid leaf slots and `tile_out[lr..]` has length `rem`.
+        unsafe { acc_leaves_tail_lt8(leaf_ptr, idx8, rem, &mut tile_out[lr..]) };
     }
 }
 
@@ -4943,16 +5603,20 @@ unsafe fn eval_oblivious_rm_vector_impl<const D: usize, const MIXED_DEF: bool>(
     let tile_rows = tile_out.len() / num_outputs;
     let tile_data = &data[row_start * n_cols..(row_start + tile_rows) * n_cols];
     let tile_ptr = tile_data.as_ptr();
-    let row_offsets = row_offsets_16(n_cols);
+    let row_offsets_8 = row_offsets_8(n_cols);
+    let stride8 = 8 * n_cols;
     let mut lids = [0u32; 16];
 
     let mut lr = 0usize;
     let mut row_off = 0usize;
     while lr + 16 <= tile_rows {
         // SAFETY: `row_off + 16 * n_cols <= tile_data.len()`.
-        let base = unsafe { tile_ptr.add(row_off) };
+        let base_lo = unsafe { tile_ptr.add(row_off) };
+        // SAFETY: `row_off + 16 * n_cols <= tile_data.len()`.
+        let base_hi = unsafe { tile_ptr.add(row_off + stride8) };
         // SAFETY: Caller verified `16 * n_cols <= i32::MAX` and `arr.features < n_cols`.
-        let idx = unsafe { eval_oblivious_rm_16::<D, MIXED_DEF>(arr, base, row_offsets) };
+        let idx =
+            unsafe { eval_oblivious_rm_16::<D, MIXED_DEF>(arr, base_lo, base_hi, row_offsets_8) };
         storeu_u32x16(&mut lids, idx);
         acc_vector_leaf_rows_avx512(
             &mut tile_out[lr * num_outputs..(lr + 16) * num_outputs],
@@ -4963,14 +5627,30 @@ unsafe fn eval_oblivious_rm_vector_impl<const D: usize, const MIXED_DEF: bool>(
         lr += 16;
         row_off += 16 * n_cols;
     }
+    if lr + 8 <= tile_rows {
+        // SAFETY: `row_off + 8 * n_cols <= tile_data.len()`.
+        let base = unsafe { tile_ptr.add(row_off) };
+        // SAFETY: Caller verified `8 * n_cols <= i32::MAX` and `arr.features < n_cols`.
+        let idx8 = unsafe { eval_oblivious_rm_8::<D, MIXED_DEF>(arr, base, row_offsets_8) };
+        storeu_u32x8((&mut lids[..8]).try_into().unwrap(), idx8);
+        acc_vector_leaf_rows_avx512(
+            &mut tile_out[lr * num_outputs..(lr + 8) * num_outputs],
+            &lids[..8],
+            leaf_values,
+            num_outputs,
+        );
+        lr += 8;
+        row_off += stride8;
+    }
     let rem = tile_rows - lr;
     if rem > 0 {
-        let k_tail: __mmask16 = (1u16 << rem) - 1;
+        let k8: __mmask8 = ((1u16 << rem) - 1) as __mmask8;
         // SAFETY: `row_off + rem * n_cols <= tile_data.len()`.
         let base = unsafe { tile_ptr.add(row_off) };
-        // SAFETY: `k_tail` enables strictly lanes `0..rem`.
-        let idx = unsafe { eval_oblivious_rm_tail::<D, MIXED_DEF>(arr, base, row_offsets, k_tail) };
-        storeu_u32x16(&mut lids, idx);
+        // SAFETY: `k8` enables strictly lanes `0..rem`.
+        let idx8 =
+            unsafe { eval_oblivious_rm_tail_8::<D, MIXED_DEF>(arr, base, row_offsets_8, k8) };
+        storeu_u32x8((&mut lids[..8]).try_into().unwrap(), idx8);
         acc_vector_leaf_rows_avx512(
             &mut tile_out[lr * num_outputs..(lr + rem) * num_outputs],
             &lids[..rem],
@@ -4996,16 +5676,20 @@ unsafe fn eval_oblivious_rm_multi_channel_impl<const MIXED_DEF: bool>(
     let tile_rows = tile_out.len() / num_outputs;
     let tile_data = &data[row_start * n_cols..(row_start + tile_rows) * n_cols];
     let tile_ptr = tile_data.as_ptr();
-    let row_offsets = row_offsets_16(n_cols);
+    let row_offsets_8 = row_offsets_8(n_cols);
+    let stride8 = 8 * n_cols;
     let mut lids = [0u32; 16];
 
     let mut lr = 0usize;
     let mut row_off = 0usize;
     while lr + 16 <= tile_rows {
         // SAFETY: `row_off + 16 * n_cols <= tile_data.len()`.
-        let base = unsafe { tile_ptr.add(row_off) };
+        let base_lo = unsafe { tile_ptr.add(row_off) };
+        // SAFETY: `row_off + 16 * n_cols <= tile_data.len()`.
+        let base_hi = unsafe { tile_ptr.add(row_off + stride8) };
         // SAFETY: Caller verified `16 * n_cols <= i32::MAX` and `arr.features < n_cols`.
-        let idx = unsafe { eval_oblivious_rm_16::<0, MIXED_DEF>(arr, base, row_offsets) };
+        let idx =
+            unsafe { eval_oblivious_rm_16::<0, MIXED_DEF>(arr, base_lo, base_hi, row_offsets_8) };
         storeu_u32x16(&mut lids, idx);
         for (lane, &lid) in lids.iter().enumerate() {
             tile_out[(lr + lane) * num_outputs + out_idx] += leaf_values[lid as usize];
@@ -5013,14 +5697,27 @@ unsafe fn eval_oblivious_rm_multi_channel_impl<const MIXED_DEF: bool>(
         lr += 16;
         row_off += 16 * n_cols;
     }
+    if lr + 8 <= tile_rows {
+        // SAFETY: `row_off + 8 * n_cols <= tile_data.len()`.
+        let base = unsafe { tile_ptr.add(row_off) };
+        // SAFETY: Caller verified `8 * n_cols <= i32::MAX` and `arr.features < n_cols`.
+        let idx8 = unsafe { eval_oblivious_rm_8::<0, MIXED_DEF>(arr, base, row_offsets_8) };
+        storeu_u32x8((&mut lids[..8]).try_into().unwrap(), idx8);
+        for (lane, &lid) in lids[..8].iter().enumerate() {
+            tile_out[(lr + lane) * num_outputs + out_idx] += leaf_values[lid as usize];
+        }
+        lr += 8;
+        row_off += stride8;
+    }
     let rem = tile_rows - lr;
     if rem > 0 {
-        let k_tail: __mmask16 = (1u16 << rem) - 1;
+        let k8: __mmask8 = ((1u16 << rem) - 1) as __mmask8;
         // SAFETY: `row_off + rem * n_cols <= tile_data.len()`.
         let base = unsafe { tile_ptr.add(row_off) };
-        // SAFETY: `k_tail` enables strictly lanes `0..rem`.
-        let idx = unsafe { eval_oblivious_rm_tail::<0, MIXED_DEF>(arr, base, row_offsets, k_tail) };
-        storeu_u32x16(&mut lids, idx);
+        // SAFETY: `k8` enables strictly lanes `0..rem`.
+        let idx8 =
+            unsafe { eval_oblivious_rm_tail_8::<0, MIXED_DEF>(arr, base, row_offsets_8, k8) };
+        storeu_u32x8((&mut lids[..8]).try_into().unwrap(), idx8);
         for (lane, &lid) in lids[..rem].iter().enumerate() {
             tile_out[(lr + lane) * num_outputs + out_idx] += leaf_values[lid as usize];
         }
@@ -5052,13 +5749,26 @@ unsafe fn eval_oblivious_cm_scalar_impl<const D: usize, const MIXED_DEF: bool>(
         }
         lr += 16;
     }
+    if lr + 8 <= tile_rows {
+        // SAFETY: `lr + 8 <= tile_rows == cols[lvl].len()`.
+        let idx8 = unsafe { eval_oblivious_cm_8::<D, MIXED_DEF>(arr, cols, lr) };
+        // SAFETY: Every lane is in `0..(1 << arr.depth) <= leaf_values.len()`.
+        unsafe {
+            acc_leaves_8(
+                leaf_ptr,
+                idx8,
+                (&mut tile_out[lr..lr + 8]).try_into().unwrap(),
+            )
+        };
+        lr += 8;
+    }
     let rem = tile_rows - lr;
     if rem > 0 {
         let k_tail: __mmask16 = (1u16 << rem) - 1;
         // SAFETY: `k_tail` enables strictly lanes `0..rem == cols[lvl].len() - lr`.
         let idx = unsafe { eval_oblivious_cm_tail::<D, MIXED_DEF>(arr, cols, lr, k_tail) };
-        // SAFETY: `k_tail` enables strictly lanes `0..rem` within `tile_out[lr..]`.
-        unsafe { acc_leaves_tail(leaf_ptr, idx, k_tail, rem, &mut tile_out[lr..]) };
+        // SAFETY: Lanes `0..rem` index valid leaf slots and `tile_out[lr..]` has length `rem`.
+        unsafe { acc_leaves_tail(leaf_ptr, idx, rem, &mut tile_out[lr..]) };
     }
 }
 
@@ -5086,6 +5796,18 @@ unsafe fn eval_oblivious_cm_vector_impl<const D: usize, const MIXED_DEF: bool>(
             num_outputs,
         );
         lr += 16;
+    }
+    if lr + 8 <= tile_rows {
+        // SAFETY: `lr + 8 <= tile_rows == cols[lvl].len()`.
+        let idx8 = unsafe { eval_oblivious_cm_8::<D, MIXED_DEF>(arr, cols, lr) };
+        storeu_u32x8((&mut lids[..8]).try_into().unwrap(), idx8);
+        acc_vector_leaf_rows_avx512(
+            &mut tile_out[lr * num_outputs..(lr + 8) * num_outputs],
+            &lids[..8],
+            leaf_values,
+            num_outputs,
+        );
+        lr += 8;
     }
     let rem = tile_rows - lr;
     if rem > 0 {
@@ -5124,6 +5846,15 @@ unsafe fn eval_oblivious_cm_multi_channel_impl<const MIXED_DEF: bool>(
             tile_out[(lr + lane) * num_outputs + out_idx] += leaf_values[lid as usize];
         }
         lr += 16;
+    }
+    if lr + 8 <= tile_rows {
+        // SAFETY: `lr + 8 <= tile_rows == cols[lvl].len()`.
+        let idx8 = unsafe { eval_oblivious_cm_8::<0, MIXED_DEF>(arr, cols, lr) };
+        storeu_u32x8((&mut lids[..8]).try_into().unwrap(), idx8);
+        for (lane, &lid) in lids[..8].iter().enumerate() {
+            tile_out[(lr + lane) * num_outputs + out_idx] += leaf_values[lid as usize];
+        }
+        lr += 8;
     }
     let rem = tile_rows - lr;
     if rem > 0 {
@@ -5169,7 +5900,7 @@ pub(super) fn eval_oblivious_rm_scalar(
     row_start: usize,
     tile_out: &mut [f64],
 ) {
-    assert!(is_avx512_available());
+    debug_assert!(is_avx512_available());
     assert!((1..=MAX_OBLIVIOUS_DEPTH).contains(&arr.depth));
     assert!(leaf_values.len() >= (1usize << arr.depth));
     assert!(n_cols <= AVX512_MAX_GATHER_COLS);
@@ -5217,7 +5948,7 @@ pub(super) fn eval_oblivious_rm_vector(
     tile_out: &mut [f64],
     num_outputs: usize,
 ) {
-    assert!(is_avx512_available());
+    debug_assert!(is_avx512_available());
     assert!((1..=MAX_OBLIVIOUS_DEPTH).contains(&arr.depth));
     assert!(num_outputs >= 2 && tile_out.len().is_multiple_of(num_outputs));
     assert!(leaf_values.len() >= (1usize << arr.depth) * num_outputs);
@@ -5278,7 +6009,7 @@ pub(super) fn eval_oblivious_rm_multi_channel(
     num_outputs: usize,
     out_idx: usize,
 ) {
-    assert!(is_avx512_available());
+    debug_assert!(is_avx512_available());
     assert!((1..=MAX_OBLIVIOUS_DEPTH).contains(&arr.depth));
     assert!(
         num_outputs >= 2 && out_idx < num_outputs && tile_out.len().is_multiple_of(num_outputs)
@@ -5334,7 +6065,7 @@ pub(super) fn eval_oblivious_cm_scalar<M: MatrixRows>(
     row_start: usize,
     tile_out: &mut [f64],
 ) {
-    assert!(is_avx512_available());
+    debug_assert!(is_avx512_available());
     assert!((1..=MAX_OBLIVIOUS_DEPTH).contains(&arr.depth));
     assert!(leaf_values.len() >= (1usize << arr.depth));
     let cols = collect_cm_cols(arr, matrix, row_start, tile_out.len());
@@ -5372,7 +6103,7 @@ pub(super) fn eval_oblivious_cm_vector<M: MatrixRows>(
     tile_out: &mut [f64],
     num_outputs: usize,
 ) {
-    assert!(is_avx512_available());
+    debug_assert!(is_avx512_available());
     assert!((1..=MAX_OBLIVIOUS_DEPTH).contains(&arr.depth));
     assert!(num_outputs >= 2 && tile_out.len().is_multiple_of(num_outputs));
     assert!(leaf_values.len() >= (1usize << arr.depth) * num_outputs);
@@ -5413,7 +6144,7 @@ pub(super) fn eval_oblivious_cm_multi_channel<M: MatrixRows>(
     num_outputs: usize,
     out_idx: usize,
 ) {
-    assert!(is_avx512_available());
+    debug_assert!(is_avx512_available());
     assert!((1..=MAX_OBLIVIOUS_DEPTH).contains(&arr.depth));
     assert!(
         num_outputs >= 2 && out_idx < num_outputs && tile_out.len().is_multiple_of(num_outputs)
@@ -5462,7 +6193,11 @@ pub(super) fn eval_tile_oblivious_avx512<M: MatrixRows>(
     tile_out: &mut [f64],
     num_outputs: usize,
 ) -> bool {
+    assert!(is_avx512_available());
     let tile_rows = tile_out.len() / num_outputs;
+    if tile_rows < 8 {
+        return false;
+    }
     let is_vector = leaf_vector_dim > 1;
 
     if let Some((data, n_cols)) = matrix.row_major_f32()
@@ -6004,24 +6739,31 @@ unsafe fn eval_rm_leaf_batch_oblivious_impl<const D: usize, const MIXED_DEF: boo
     let chunk_rows = chunk_leaves.len() / num_trees;
     let tile_data = &data[row_start * n_cols..(row_start + chunk_rows) * n_cols];
     let tile_ptr = tile_data.as_ptr();
-    let row_offsets = row_offsets_16(n_cols);
+    let row_offsets_8 = row_offsets_8(n_cols);
+    let stride8 = 8 * n_cols;
     let zero = _mm512_setzero_si512();
 
     let mut lr = 0usize;
     let mut row_off = 0usize;
     while lr + 16 <= chunk_rows {
         // SAFETY: `row_off + 16 * n_cols <= tile_data.len()`.
-        let base = unsafe { tile_ptr.add(row_off) };
+        let base_lo = unsafe { tile_ptr.add(row_off) };
+        // SAFETY: `row_off + 16 * n_cols <= tile_data.len()`.
+        let base_hi = unsafe { tile_ptr.add(row_off + stride8) };
         let mut cols = [zero; 16];
         for b in 0..batch_len {
             cols[b] = if D > 0 {
                 // SAFETY: Caller verified `16 * n_cols <= i32::MAX` and `arrs[b].features < n_cols`.
-                unsafe { eval_oblivious_rm_16::<D, MIXED_DEF>(&arrs[b], base, row_offsets) }
+                unsafe {
+                    eval_oblivious_rm_16::<D, MIXED_DEF>(&arrs[b], base_lo, base_hi, row_offsets_8)
+                }
             } else if arrs[b].depth == 0 {
                 zero
             } else {
                 // SAFETY: Same contract.
-                unsafe { eval_oblivious_rm_16::<0, MIXED_DEF>(&arrs[b], base, row_offsets) }
+                unsafe {
+                    eval_oblivious_rm_16::<0, MIXED_DEF>(&arrs[b], base_lo, base_hi, row_offsets_8)
+                }
             };
         }
         transpose_u32_16x16(&mut cols);
@@ -6050,14 +6792,28 @@ unsafe fn eval_rm_leaf_batch_oblivious_impl<const D: usize, const MIXED_DEF: boo
             cols[b] = if D > 0 {
                 // SAFETY: `k_tail` enables strictly lanes `0..rem`.
                 unsafe {
-                    eval_oblivious_rm_tail::<D, MIXED_DEF>(&arrs[b], base, row_offsets, k_tail)
+                    eval_oblivious_rm_tail::<D, MIXED_DEF>(
+                        &arrs[b],
+                        base,
+                        n_cols,
+                        row_offsets_8,
+                        k_tail,
+                        rem,
+                    )
                 }
             } else if arrs[b].depth == 0 {
                 zero
             } else {
                 // SAFETY: Same contract.
                 unsafe {
-                    eval_oblivious_rm_tail::<0, MIXED_DEF>(&arrs[b], base, row_offsets, k_tail)
+                    eval_oblivious_rm_tail::<0, MIXED_DEF>(
+                        &arrs[b],
+                        base,
+                        n_cols,
+                        row_offsets_8,
+                        k_tail,
+                        rem,
+                    )
                 }
             };
         }
@@ -7315,5 +8071,131 @@ mod tests {
         let short_tree = build_controlled_flat_tree(&mut rng, n_cols, 3, 2, 0, 0, 1.0, 1);
         prefetch_tree_top_l2(short_tree.nodes());
         prefetch_tree_top_l2(trees[0].nodes());
+    }
+
+    #[test]
+    fn avx512_oblivious_rm_transpose_and_unmasked_tails_zero_ulp_parity() {
+        let mut rng = SplitMix64::new(0xA512_72A0_0005);
+        // Narrow `n_cols = 8` so `total_levels >= 2 * n_cols` (`16`) triggers L1d RM->CM stack
+        // transpose for `B >= 32`, while `single_tree` (`total_levels = 4 < 16`) exercises the
+        // non-transposed dual-chain `eval_oblivious_rm_16` + unmasked 8-row `eval_oblivious_rm_8`
+        // + `eval_oblivious_rm_tail_8` paths on the exact same batch sizes (including under Miri).
+        let n_cols = 8usize;
+        let ks: &[usize] = if cfg!(miri) {
+            &[1, 3, 5, 6, 7, 11]
+        } else {
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 13, 15]
+        };
+        let batch_sizes: &[usize] = if cfg!(miri) {
+            &[1, 7, 8, 9, 15, 33]
+        } else {
+            &[1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 65, 129]
+        };
+        let max_b = *batch_sizes.iter().max().unwrap();
+        let rm_full = gen_adversarial_f32_matrix(&mut rng, max_b, n_cols, true);
+
+        let mut modes = Vec::new();
+        if cfg!(miri) {
+            if is_avx512_available() {
+                modes.push(PredictSimdMode::Avx512);
+            } else if std::arch::is_x86_feature_detected!("avx2") {
+                modes.push(PredictSimdMode::Avx2);
+            } else {
+                modes.push(PredictSimdMode::Scalar);
+            }
+        } else {
+            modes.push(PredictSimdMode::Scalar);
+            if std::arch::is_x86_feature_detected!("avx2") {
+                modes.push(PredictSimdMode::Avx2);
+            }
+            if is_avx512_available() {
+                modes.push(PredictSimdMode::Avx512);
+            }
+        }
+
+        let scales = [1e-50_f64, 1e-9, 1.0, 1e8, 1e13];
+        for &k in ks {
+            let base_scores: Vec<f64> = (0..k).map(|c| (c as f64) * 0.05 - 0.1).collect();
+            // Ensemble 1: `total_levels = 0 + 4*5 = 20 >= 2 * 8` (exercises RM->CM transpose + depth-0 mix).
+            let transposed_trees: Vec<ObliviousTree> = [0usize, 4, 4, 4, 4, 4]
+                .iter()
+                .enumerate()
+                .map(|(i, &d)| {
+                    build_controlled_oblivious_tree(
+                        &mut rng,
+                        n_cols,
+                        d,
+                        (i % 3) as u8,
+                        (i % 3) as u8,
+                        scales[i % scales.len()],
+                        k,
+                    )
+                })
+                .collect();
+            let ens_transposed = TreeEnsemble::from_oblivious(
+                n_cols,
+                base_scores.clone(),
+                PostTransform::Identity,
+                k as u32,
+                transposed_trees,
+            )
+            .unwrap();
+
+            // Ensemble 2: `total_levels = 4 < 2 * 8` (exercises direct RM dual-chain & YMM-8 paths).
+            let direct_trees = vec![build_controlled_oblivious_tree(
+                &mut rng,
+                n_cols,
+                4,
+                2,
+                2,
+                scales[k % scales.len()],
+                k,
+            )];
+            let ens_direct = TreeEnsemble::from_oblivious(
+                n_cols,
+                base_scores,
+                PostTransform::Identity,
+                k as u32,
+                direct_trees,
+            )
+            .unwrap();
+
+            for (label, ens) in [
+                ("transposed_rm", &ens_transposed),
+                ("direct_rm", &ens_direct),
+            ] {
+                let mut oracle_full = vec![0.0_f64; max_b * k];
+                for r in 0..max_b {
+                    ens.predict_row_raw_f32_into(
+                        &rm_full[r * n_cols..(r + 1) * n_cols],
+                        &mut oracle_full[r * k..(r + 1) * k],
+                    )
+                    .unwrap();
+                }
+                for &b in batch_sizes {
+                    let rm = &rm_full[..b * n_cols];
+                    let oracle = &oracle_full[..b * k];
+                    let v_rm = RowMajorView::try_new(rm, b, n_cols).unwrap();
+                    let (cm_p, _, _) = rm_to_cm_packed_and_strided(rm, b, n_cols);
+                    let v_cm = ColMajorView::try_new(&cm_p, b, n_cols).unwrap();
+                    for &mode in &modes {
+                        with_forced_simd_mode(mode, || {
+                            for (layout, block) in [
+                                ("rm", RowBlockView::from(v_rm)),
+                                ("cm", RowBlockView::from(v_cm)),
+                            ] {
+                                let mut out = vec![f64::NAN; b * k];
+                                ens.predict_block_seq_into(block, true, &mut out).unwrap();
+                                assert_f64_bits_eq(
+                                    &out,
+                                    oracle,
+                                    &format!("{label} K={k} B={b} {layout} {mode:?}"),
+                                );
+                            }
+                        });
+                    }
+                }
+            }
+        }
     }
 }
