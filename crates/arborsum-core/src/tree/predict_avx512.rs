@@ -10710,7 +10710,8 @@ fn eval_oblivious_vector_fused_cm_avx512<M: MatrixRows>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dataset::{ColMajorView, RowBlockView, RowMajorView};
+    use crate::dataset::{ColMajorView, CsrView, RowBlockView, RowMajorView};
+    use crate::error::ArborError;
     use crate::parallel::ThreadPool;
     use crate::rng::SplitMix64;
     use crate::tree::ir::{ObliviousSplit, TreeEnsemble};
@@ -11881,6 +11882,1271 @@ mod tests {
                             }
                         });
                     }
+                }
+            }
+        }
+    }
+
+    fn ordered_f64_bits(x: f64) -> u64 {
+        let bits = x.to_bits();
+        if (bits >> 63) != 0 {
+            !bits
+        } else {
+            bits ^ (1u64 << 63)
+        }
+    }
+
+    fn ulp_distance_f64(a: f64, b: f64) -> u64 {
+        if a == b {
+            return 0;
+        }
+        ordered_f64_bits(a).abs_diff(ordered_f64_bits(b))
+    }
+
+    fn assert_f64_matches_std_exp_oracle(got: &[f64], expected: &[f64], ctx: &str) {
+        assert_eq!(got.len(), expected.len(), "{ctx}: length mismatch");
+        for (i, (&g, &e)) in got.iter().zip(expected).enumerate() {
+            assert!(
+                g.is_finite() && e.is_finite(),
+                "{ctx}: non-finite value at idx {i}: got={g:?} expected={e:?}"
+            );
+            #[cfg(not(miri))]
+            {
+                let ulp = ulp_distance_f64(g, e);
+                assert!(
+                    ulp <= 4,
+                    "{ctx}: std::f64::exp oracle mismatch at idx {i}: got={g:?} expected={e:?} ulp={ulp}"
+                );
+            }
+            #[cfg(miri)]
+            {
+                if e == 0.0 {
+                    assert_eq!(
+                        g, 0.0,
+                        "{ctx}: Miri std::f64::exp oracle mismatch at idx {i}: got={g:?} expected=0.0"
+                    );
+                } else {
+                    let ulp = ulp_distance_f64(g, e);
+                    let rel = (g - e).abs() / e.abs();
+                    assert!(
+                        ulp <= 4 || rel <= 1e-12,
+                        "{ctx}: Miri std::f64::exp oracle mismatch at idx {i}: got={g:?} expected={e:?} ulp={ulp} rel={rel:e}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn rm_to_cm_strided_with_inf_padding(
+        rm: &[f32],
+        n_rows: usize,
+        n_cols: usize,
+    ) -> (Vec<f32>, usize) {
+        let stride = n_rows + 4;
+        let mut strided = vec![f32::INFINITY; stride * n_cols];
+        for c in 0..n_cols {
+            for r in 0..n_rows {
+                strided[c * stride + r] = rm[r * n_cols + c];
+            }
+            strided[c * stride + n_rows] = f32::INFINITY;
+            strided[c * stride + n_rows + 1] = f32::NEG_INFINITY;
+            strided[c * stride + n_rows + 2] = f32::NAN;
+            strided[c * stride + n_rows + 3] = f32::NEG_INFINITY;
+        }
+        (strided, stride)
+    }
+
+    fn rm_to_csr_f32_and_f64(
+        rm: &[f32],
+        n_rows: usize,
+        n_cols: usize,
+    ) -> (Vec<usize>, Vec<u32>, Vec<f32>, Vec<f64>) {
+        let mut indptr = Vec::with_capacity(n_rows + 1);
+        let mut indices = Vec::new();
+        let mut vals_f32 = Vec::new();
+        let mut vals_f64 = Vec::new();
+        indptr.push(0);
+        for r in 0..n_rows {
+            for c in 0..n_cols {
+                let v = rm[r * n_cols + c];
+                // Omit exact +0.0 so CSR is genuinely sparse while preserving explicit -0.0 and NaN.
+                if v.to_bits() != 0.0_f32.to_bits() {
+                    indices.push(c as u32);
+                    vals_f32.push(v);
+                    vals_f64.push(f64::from(v));
+                }
+            }
+            indptr.push(indices.len());
+        }
+        (indptr, indices, vals_f32, vals_f64)
+    }
+
+    /// Generates an adversarial `f32` feature matrix with `~18% NaN`, explicit `±0.0`,
+    /// sparse `+0.0` runs (including an all-zero CSR row), subnormals, and extreme magnitudes.
+    fn gen_p2_gap10_adversarial_matrix(
+        rng: &mut SplitMix64,
+        n_rows: usize,
+        n_cols: usize,
+    ) -> Vec<f32> {
+        let mut out = vec![0.0_f32; n_rows * n_cols];
+        for r in 0..n_rows {
+            if r == 5 {
+                // Keep row 5 all +0.0 to exercise an empty CSR row (`indptr[5] == indptr[6]`).
+                continue;
+            }
+            for c in 0..n_cols {
+                let roll = rng.next_u64() % 100;
+                let v = if roll < 18 {
+                    f32::NAN
+                } else if roll < 38 {
+                    0.0_f32
+                } else if roll < 45 {
+                    -0.0_f32
+                } else if roll < 49 {
+                    f32::from_bits(1)
+                } else if roll < 53 {
+                    -f32::from_bits(1)
+                } else if roll < 56 {
+                    f32::MIN_POSITIVE
+                } else if roll < 59 {
+                    -f32::MIN_POSITIVE
+                } else if roll < 62 {
+                    1e-30_f32
+                } else if roll < 65 {
+                    1e12_f32
+                } else {
+                    (((rng.next_u64() as f64) / (u64::MAX as f64)) * 3.0 - 1.5) as f32
+                };
+                out[r * n_cols + c] = v;
+            }
+        }
+        // Seed row 0 with explicit NaN, -0.0, +0.0, and finite values so B = 1 exercises all of them.
+        if n_rows >= 1 && n_cols >= 6 {
+            out[0] = f32::NAN;
+            out[1] = -0.0_f32;
+            out[2] = 0.0_f32;
+            out[3] = f32::from_bits(1);
+            out[4] = -0.35_f32;
+            out[5] = 0.65_f32;
+        }
+        // Deterministically drive feature 0 on rows 1..=8 (skipping empty CSR row 5, using row 9)
+        // across [-0.9, +0.9] so all 8 leaves of build_feature0_extreme_flat_tree are visited.
+        let probe_f0 = [
+            -0.9_f32, -0.6_f32, -0.35_f32, -0.1_f32, 0.1_f32, 0.35_f32, 0.6_f32, 0.9_f32,
+        ];
+        let probe_rows = [1usize, 2, 3, 4, 6, 7, 8, 9];
+        for (&r, &val) in probe_rows.iter().zip(&probe_f0) {
+            if r < n_rows {
+                out[r * n_cols] = val;
+            }
+        }
+        // Deterministically cover all 8 octants of features (0, 4, 5) on rows 10..18 so all 8
+        // leaves of build_3feat_extreme_obl are visited even at Miri's max_b = 33.
+        for oct in 0..8usize {
+            let r = 10 + oct;
+            if r < n_rows && n_cols > 5 {
+                out[r * n_cols] = if (oct & 4) == 0 { -0.4_f32 } else { 0.4_f32 };
+                out[r * n_cols + 4] = if (oct & 2) == 0 { -0.4_f32 } else { 0.4_f32 };
+                out[r * n_cols + 5] = if (oct & 1) == 0 { -0.4_f32 } else { 0.4_f32 };
+            }
+        }
+        out
+    }
+
+    fn independent_std_exp_post_transform(
+        post_transform: PostTransform,
+        k: usize,
+        raw: &[f64],
+    ) -> Vec<f64> {
+        let mut out = raw.to_vec();
+        match post_transform {
+            PostTransform::Identity => {}
+            PostTransform::Sigmoid => {
+                for v in &mut out {
+                    let x = *v;
+                    *v = if x >= 0.0 {
+                        1.0 / (1.0 + (-x).exp())
+                    } else {
+                        let e = x.exp();
+                        e / (1.0 + e)
+                    };
+                }
+            }
+            PostTransform::Exp => {
+                for v in &mut out {
+                    *v = v.clamp(-500.0, 500.0).exp();
+                }
+            }
+            PostTransform::Softmax => {
+                for row in out.chunks_exact_mut(k) {
+                    let mut max_v = f64::NEG_INFINITY;
+                    for &s in row.iter() {
+                        if s > max_v {
+                            max_v = s;
+                        }
+                    }
+                    let mut sum = 0.0_f64;
+                    for s in row.iter_mut() {
+                        let e = (*s - max_v).exp();
+                        *s = e;
+                        sum += e;
+                    }
+                    if sum > 0.0 && sum.is_finite() {
+                        for s in row.iter_mut() {
+                            *s /= sum;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn independent_flat_oracle(
+        trees: &[FlatTree],
+        base_scores: &[f64],
+        post_transform: PostTransform,
+        rm: &[f32],
+        n_rows: usize,
+        n_cols: usize,
+    ) -> (Vec<f64>, Vec<f64>) {
+        let k = base_scores.len();
+        let mut raw = vec![0.0_f64; n_rows * k];
+        for r in 0..n_rows {
+            let row = &rm[r * n_cols..(r + 1) * n_cols];
+            let acc = &mut raw[r * k..(r + 1) * k];
+            acc.copy_from_slice(base_scores);
+            for (t_idx, tree) in trees.iter().enumerate() {
+                let nodes = tree.nodes();
+                let mut idx = 0usize;
+                loop {
+                    let node = &nodes[idx];
+                    if node.is_leaf() {
+                        if let Some(lvs) = tree.leaf_values() {
+                            let lid = node.right_child_or_leaf_id as usize;
+                            for c in 0..k {
+                                acc[c] += lvs[lid * k + c];
+                            }
+                        } else {
+                            let out_idx = t_idx % k;
+                            acc[out_idx] += node.threshold_or_value;
+                        }
+                        break;
+                    }
+                    let x = f64::from(row[node.feature as usize]);
+                    let go_left = if x.is_nan() {
+                        node.default_left()
+                    } else if node.is_strict_lt() {
+                        x < node.threshold_or_value
+                    } else {
+                        x <= node.threshold_or_value
+                    };
+                    idx = if go_left {
+                        node.left_child as usize
+                    } else {
+                        node.right_child_or_leaf_id as usize
+                    };
+                }
+            }
+        }
+        let transformed = independent_std_exp_post_transform(post_transform, k, &raw);
+        (raw, transformed)
+    }
+
+    fn independent_oblivious_oracle(
+        trees: &[ObliviousTree],
+        base_scores: &[f64],
+        post_transform: PostTransform,
+        rm: &[f32],
+        n_rows: usize,
+        n_cols: usize,
+    ) -> (Vec<f64>, Vec<f64>) {
+        let k = base_scores.len();
+        let mut raw = vec![0.0_f64; n_rows * k];
+        for r in 0..n_rows {
+            let row = &rm[r * n_cols..(r + 1) * n_cols];
+            let acc = &mut raw[r * k..(r + 1) * k];
+            acc.copy_from_slice(base_scores);
+            for (t_idx, tree) in trees.iter().enumerate() {
+                let mut leaf_idx = 0usize;
+                for split in tree.splits() {
+                    let x = f64::from(row[split.feature as usize]);
+                    let go_left = if x.is_nan() {
+                        split.default_left()
+                    } else if split.is_strict_lt() {
+                        x < split.threshold
+                    } else {
+                        x <= split.threshold
+                    };
+                    leaf_idx = (leaf_idx << 1) | usize::from(!go_left);
+                }
+                let lvs = tree.leaf_values();
+                let vd = tree.leaf_vector_dim() as usize;
+                if vd > 1 {
+                    for c in 0..k {
+                        acc[c] += lvs[leaf_idx * vd + c];
+                    }
+                } else {
+                    let out_idx = t_idx % k;
+                    acc[out_idx] += lvs[leaf_idx];
+                }
+            }
+        }
+        let transformed = independent_std_exp_post_transform(post_transform, k, &raw);
+        (raw, transformed)
+    }
+
+    /// Builds a balanced depth-3 (8-leaf) feature-0 partition tree (`FlatTree`) whose 8 leaves
+    /// deterministically emit the supplied `leaf_values` (of length `8 * vector_dim`), with
+    /// mixed `default_left` and `strict_lt` flags.
+    fn build_feature0_extreme_flat_tree(
+        n_cols: usize,
+        vector_dim: usize,
+        leaf_values: &[f64],
+    ) -> FlatTree {
+        assert_eq!(leaf_values.len(), 8 * vector_dim);
+        // Binary heap layout 0..15: internal nodes 0..7, leaves 7..15.
+        let thresholds = [0.0, -0.5, 0.5, -0.75, -0.25, 0.25, 0.75];
+        let mut nodes = Vec::with_capacity(15);
+        for (i, &thr) in thresholds.iter().enumerate() {
+            let depth = if i == 0 {
+                0u8
+            } else if i <= 2 {
+                1u8
+            } else {
+                2u8
+            };
+            let def_left = i % 2 == 0;
+            let strict_lt = i % 2 == 1;
+            nodes.push(TreeNode::numerical_split_with_flags(
+                0,
+                thr,
+                (2 * i + 1) as u32,
+                (2 * i + 2) as u32,
+                def_left,
+                strict_lt,
+                false,
+                depth,
+            ));
+        }
+        for (leaf_id, chunk) in leaf_values.chunks_exact(vector_dim).enumerate() {
+            let scalar_v = if vector_dim > 1 { 0.0 } else { chunk[0] };
+            nodes.push(TreeNode::leaf(scalar_v, leaf_id as u32, 3));
+        }
+        if vector_dim > 1 {
+            FlatTree::try_new_vector(
+                n_cols,
+                &nodes,
+                vector_dim as u32,
+                Some(leaf_values),
+                None,
+                Vec::new(),
+            )
+            .unwrap()
+        } else {
+            FlatTree::try_new(n_cols, &nodes, None, Vec::new()).unwrap()
+        }
+    }
+
+    /// Replaces every leaf value in `tree` with zero (preserving topology and `d > 6` traversal)
+    /// so pairing with an extreme-logit tree exercises both `d <= 6` and `d > 6` compiled-plan
+    /// paths while preserving exact extreme logits `{-1000.0, 0.0, +1000.0, 1e-50, 1e13}`.
+    fn zero_flat_tree_leaves(tree: &FlatTree, n_cols: usize, vector_dim: usize) -> FlatTree {
+        let mut nodes = tree.nodes().to_vec();
+        let mut n_leaves = 0usize;
+        for node in &mut nodes {
+            if node.is_leaf() {
+                node.threshold_or_value = 0.0;
+                n_leaves += 1;
+            }
+        }
+        if vector_dim > 1 {
+            let zeros = vec![0.0_f64; n_leaves * vector_dim];
+            FlatTree::try_new_vector(
+                n_cols,
+                &nodes,
+                vector_dim as u32,
+                Some(&zeros),
+                None,
+                Vec::new(),
+            )
+            .unwrap()
+        } else {
+            FlatTree::try_new(n_cols, &nodes, None, Vec::new()).unwrap()
+        }
+    }
+
+    /// Builds a depth-3 (8-leaf) oblivious tree partitioning feature 0 across `[-0.5, 0.0, 0.5]`
+    /// with mixed `default_left`/`strict_lt`, emitting `leaf_values` (`8 * vector_dim`).
+    fn build_feature0_extreme_oblivious_tree(
+        n_cols: usize,
+        vector_dim: usize,
+        leaf_values: &[f64],
+    ) -> ObliviousTree {
+        assert_eq!(leaf_values.len(), 8 * vector_dim);
+        let splits = [
+            ObliviousSplit::numerical_with_flags(0, 0.0, true, false, false),
+            ObliviousSplit::numerical_with_flags(0, -0.5, false, true, false),
+            ObliviousSplit::numerical_with_flags(0, 0.5, true, true, false),
+        ];
+        ObliviousTree::try_new(
+            n_cols,
+            &splits,
+            leaf_values,
+            vector_dim as u32,
+            Vec::new(),
+            None,
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn p2_gap10_predict_simd_mode_transforms_and_csr_zero_ulp() {
+        let mut rng = SplitMix64::new(0xA512_6A10_0010);
+        let n_cols = 12usize;
+        let pool_1t = ThreadPool::new(1).unwrap();
+        let pool_4t = ThreadPool::new(4).unwrap();
+
+        let batch_sizes: &[usize] = if cfg!(miri) {
+            &[1, 7, 16, 33]
+        } else {
+            &[1, 7, 16, 33, 64]
+        };
+        let max_b = *batch_sizes.iter().max().unwrap();
+
+        let rm_full = gen_p2_gap10_adversarial_matrix(&mut rng, max_b, n_cols);
+        let nan_count = rm_full.iter().filter(|v| v.is_nan()).count();
+        let nan_pct = (nan_count as f64) * 100.0 / (rm_full.len() as f64);
+        assert!(
+            (12.0..=25.0).contains(&nan_pct),
+            "expected ~18% NaN density, got {nan_pct:.2}% ({nan_count}/{})",
+            rm_full.len()
+        );
+
+        let mut modes = Vec::new();
+        if cfg!(miri) {
+            if is_avx512_available() {
+                modes.push(PredictSimdMode::Avx512);
+            } else if std::arch::is_x86_feature_detected!("avx2") {
+                modes.push(PredictSimdMode::Avx2);
+            } else {
+                modes.push(PredictSimdMode::Scalar);
+            }
+        } else {
+            modes.push(PredictSimdMode::Scalar);
+            if std::arch::is_x86_feature_detected!("avx2") {
+                modes.push(PredictSimdMode::Avx2);
+            }
+            if is_avx512_available() {
+                modes.push(PredictSimdMode::Avx512);
+            }
+        }
+
+        // Helper closure verifying:
+        // - 0-ULP parity across PredictSimdMode::{Scalar, Avx2, Avx512}
+        // - 0-ULP parity across Seq == 1T == 4T
+        // - 0-ULP parity across RowMajor<f32> == ColMajor_strided<f32> (with ±inf padding)
+        //   == Csr<f32> == Csr<f64>
+        //   (Note: under Miri, `PostTransform::Exp` calls `std::f64::exp` to which Miri injects
+        //   intentional per-call transcendental ULP noise; `Sigmoid` and `Softmax` use pure
+        //   IEEE-754 `kernels::math::exp_*` and remain strictly 0-ULP even under Miri. Under
+        //   Miri, `Exp` verifies strict 0-ULP on raw margins plus <= 1e-12 rel / <= 4 ULP on
+        //   transformed outputs; on native, EVERY transform including `Exp` enforces 0-ULP.)
+        // - Independent pure-std::f64::exp mathematical oracle parity (<= 4 ULP native, 1e-12 rel Miri)
+        let verify_ensemble = |name: &str,
+                               ens: &TreeEnsemble,
+                               post_transform: PostTransform,
+                               k: usize,
+                               oracle_full: &[f64],
+                               sizes: &[usize]| {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                assert!(
+                    ens.compiled_plan_arc().is_some(),
+                    "{name}: expected compiled prediction plan to be active on AVX2+"
+                );
+            }
+            let miri_libm_exp = cfg!(miri) && post_transform == PostTransform::Exp;
+            let assert_parity = |got: &[f64], reference: &[f64], ctx: &str| {
+                if miri_libm_exp {
+                    assert_f64_matches_std_exp_oracle(got, reference, ctx);
+                } else {
+                    assert_f64_bits_eq(got, reference, ctx);
+                }
+            };
+            let max_size = *sizes.iter().max().unwrap();
+            for &b in sizes {
+                let rm = &rm_full[..b * n_cols];
+                let oracle = &oracle_full[..b * k];
+                let v_rm = RowMajorView::try_new(rm, b, n_cols).unwrap();
+                let (cm_s, stride) = rm_to_cm_strided_with_inf_padding(rm, b, n_cols);
+                let v_cm_s = ColMajorView::try_new_strided(&cm_s, b, n_cols, stride).unwrap();
+                let (indptr, indices, vals_f32, vals_f64) = rm_to_csr_f32_and_f64(rm, b, n_cols);
+                let v_csr_f32 = CsrView::try_new(b, n_cols, &indptr, &indices, &vals_f32).unwrap();
+                let v_csr_f64 = CsrView::try_new(b, n_cols, &indptr, &indices, &vals_f64).unwrap();
+
+                let layouts = [
+                    ("rm_f32", RowBlockView::from(v_rm)),
+                    ("cm_strided_f32", RowBlockView::from(v_cm_s)),
+                    ("csr_f32", RowBlockView::from(v_csr_f32)),
+                    ("csr_f64", RowBlockView::from(v_csr_f64)),
+                ];
+
+                // Establish exact Scalar + rm_f32 + seq baseline for strict 0-ULP cross-ISA/layout/thread parity.
+                let mut scalar_ref = vec![f64::NAN; b * k];
+                with_forced_simd_mode(PredictSimdMode::Scalar, || {
+                    ens.predict_block_seq_into(RowBlockView::from(v_rm), false, &mut scalar_ref)
+                        .unwrap();
+                });
+                assert_f64_matches_std_exp_oracle(
+                    &scalar_ref,
+                    oracle,
+                    &format!("{name} B={b} Scalar rm_f32 seq vs std::f64::exp oracle"),
+                );
+
+                // Under Miri, also lock down strict 0-ULP raw-margin parity for PostTransform::Exp.
+                let scalar_raw_ref = if miri_libm_exp {
+                    let mut raw = vec![f64::NAN; b * k];
+                    with_forced_simd_mode(PredictSimdMode::Scalar, || {
+                        ens.predict_block_seq_into(RowBlockView::from(v_rm), true, &mut raw)
+                            .unwrap();
+                    });
+                    Some(raw)
+                } else {
+                    None
+                };
+
+                for &mode in &modes {
+                    with_forced_simd_mode(mode, || {
+                        for &(layout, block) in &layouts {
+                            let mut out = vec![f64::NAN; b * k];
+                            ens.predict_block_seq_into(block, false, &mut out).unwrap();
+                            assert_parity(
+                                &out,
+                                &scalar_ref,
+                                &format!("{name} B={b} {layout} {mode:?} seq"),
+                            );
+
+                            if let Some(raw_ref) = &scalar_raw_ref {
+                                out.fill(f64::NAN);
+                                ens.predict_block_seq_into(block, true, &mut out).unwrap();
+                                assert_f64_bits_eq(
+                                    &out,
+                                    raw_ref,
+                                    &format!("{name} B={b} {layout} {mode:?} seq raw"),
+                                );
+                            }
+
+                            // Under Miri, run 1T/4T thread-pool checks at max_size on rm_f32 &
+                            // csr_f32 (avoiding redundant Miri thread-barrier overhead while
+                            // testing seq on all 4 layouts & all B in {1, 7, 16, 33}); native
+                            // runs 1T & 4T for every (B, layout, mode).
+                            let run_par = !cfg!(miri)
+                                || (b == max_size && (layout == "rm_f32" || layout == "csr_f32"));
+                            if run_par {
+                                out.fill(f64::NAN);
+                                ens.predict_block_into(block, false, &mut out, &pool_1t)
+                                    .unwrap();
+                                assert_parity(
+                                    &out,
+                                    &scalar_ref,
+                                    &format!("{name} B={b} {layout} {mode:?} 1T"),
+                                );
+
+                                out.fill(f64::NAN);
+                                ens.predict_block_into(block, false, &mut out, &pool_4t)
+                                    .unwrap();
+                                assert_parity(
+                                    &out,
+                                    &scalar_ref,
+                                    &format!("{name} B={b} {layout} {mode:?} 4T"),
+                                );
+                            }
+                        }
+                    });
+                }
+            }
+        };
+
+        // --------------------------------------------------------------------
+        // Part 1: Moderate + Adversarial (NaN / ±0.0 / mixed default_left & strict_lt)
+        // Ensembles across ALL non-identity transforms, FlatTree (d <= 6 & d > 6) and
+        // ObliviousTree (including fused Softmax K = 7).
+        // --------------------------------------------------------------------
+        let flat_depths_k1: &[(u32, usize)] = if cfg!(miri) {
+            &[(5, 16), (8, 25)]
+        } else {
+            &[(0, 1), (3, 6), (6, 48), (8, 31), (10, 63)]
+        };
+        let obl_depths_k1: &[usize] = if cfg!(miri) {
+            &[0, 4]
+        } else {
+            &[0, 3, 5, 6, 7]
+        };
+
+        // 1a. FlatTree Sigmoid (K = 1, d <= 6 & d > 6).
+        {
+            let trees: Vec<FlatTree> = flat_depths_k1
+                .iter()
+                .enumerate()
+                .map(|(i, &(d, nl))| {
+                    build_controlled_flat_tree(
+                        &mut rng,
+                        n_cols,
+                        nl,
+                        d,
+                        (i % 3) as u8,
+                        (i % 3) as u8,
+                        1.4,
+                        1,
+                    )
+                })
+                .collect();
+            let base = vec![0.25];
+            let (_, oracle_full) = independent_flat_oracle(
+                &trees,
+                &base,
+                PostTransform::Sigmoid,
+                &rm_full,
+                max_b,
+                n_cols,
+            );
+            let ens = TreeEnsemble::try_new(n_cols, base, PostTransform::Sigmoid, trees).unwrap();
+            verify_ensemble(
+                "flat_sigmoid_k1",
+                &ens,
+                PostTransform::Sigmoid,
+                1,
+                &oracle_full,
+                batch_sizes,
+            );
+        }
+
+        // 1b. FlatTree Exp (K = 1, d <= 6 & d > 6).
+        {
+            let trees: Vec<FlatTree> = flat_depths_k1
+                .iter()
+                .enumerate()
+                .map(|(i, &(d, nl))| {
+                    build_controlled_flat_tree(
+                        &mut rng,
+                        n_cols,
+                        nl,
+                        d,
+                        (i % 3) as u8,
+                        (i % 3) as u8,
+                        1.1,
+                        1,
+                    )
+                })
+                .collect();
+            let base = vec![-0.3];
+            let (_, oracle_full) =
+                independent_flat_oracle(&trees, &base, PostTransform::Exp, &rm_full, max_b, n_cols);
+            let ens = TreeEnsemble::try_new(n_cols, base, PostTransform::Exp, trees).unwrap();
+            verify_ensemble(
+                "flat_exp_k1",
+                &ens,
+                PostTransform::Exp,
+                1,
+                &oracle_full,
+                batch_sizes,
+            );
+        }
+
+        // 1c. FlatTree Softmax classic multi-output (K = 4, d <= 6 & d > 6).
+        {
+            let k = 4usize;
+            let specs: &[(u32, usize)] = if cfg!(miri) {
+                &[(3, 6), (6, 20), (8, 25), (5, 12)]
+            } else {
+                &[
+                    (3, 6),
+                    (6, 40),
+                    (8, 31),
+                    (9, 48),
+                    (4, 12),
+                    (5, 24),
+                    (7, 31),
+                    (10, 63),
+                ]
+            };
+            let trees: Vec<FlatTree> = specs
+                .iter()
+                .enumerate()
+                .map(|(i, &(d, nl))| {
+                    build_controlled_flat_tree(
+                        &mut rng,
+                        n_cols,
+                        nl,
+                        d,
+                        (i % 3) as u8,
+                        (i % 3) as u8,
+                        1.3,
+                        1,
+                    )
+                })
+                .collect();
+            let base = vec![-0.4, 0.0, 0.35, 0.8];
+            let (_, oracle_full) = independent_flat_oracle(
+                &trees,
+                &base,
+                PostTransform::Softmax,
+                &rm_full,
+                max_b,
+                n_cols,
+            );
+            let ens = TreeEnsemble::try_new(n_cols, base, PostTransform::Softmax, trees).unwrap();
+            verify_ensemble(
+                "flat_softmax_classic_k4",
+                &ens,
+                PostTransform::Softmax,
+                k,
+                &oracle_full,
+                batch_sizes,
+            );
+        }
+
+        // 1d. FlatTree Softmax VectorLeaf (K = 7, d <= 6 & d > 6).
+        {
+            let k = 7usize;
+            let trees: Vec<FlatTree> = flat_depths_k1
+                .iter()
+                .enumerate()
+                .map(|(i, &(d, nl))| {
+                    build_controlled_flat_tree(
+                        &mut rng,
+                        n_cols,
+                        nl,
+                        d,
+                        (i % 3) as u8,
+                        (i % 3) as u8,
+                        1.25,
+                        k,
+                    )
+                })
+                .collect();
+            let base = vec![-0.6, -0.3, 0.0, 0.15, 0.35, 0.55, 0.9];
+            let (_, oracle_full) = independent_flat_oracle(
+                &trees,
+                &base,
+                PostTransform::Softmax,
+                &rm_full,
+                max_b,
+                n_cols,
+            );
+            let ens = TreeEnsemble::try_new(n_cols, base, PostTransform::Softmax, trees).unwrap();
+            verify_ensemble(
+                "flat_softmax_vector_k7",
+                &ens,
+                PostTransform::Softmax,
+                k,
+                &oracle_full,
+                batch_sizes,
+            );
+        }
+
+        // 1e. ObliviousTree Sigmoid (K = 1).
+        {
+            let trees: Vec<ObliviousTree> = obl_depths_k1
+                .iter()
+                .enumerate()
+                .map(|(i, &d)| {
+                    build_controlled_oblivious_tree(
+                        &mut rng,
+                        n_cols,
+                        d,
+                        (i % 3) as u8,
+                        (i % 3) as u8,
+                        1.4,
+                        1,
+                    )
+                })
+                .collect();
+            let base = vec![-0.15];
+            let (_, oracle_full) = independent_oblivious_oracle(
+                &trees,
+                &base,
+                PostTransform::Sigmoid,
+                &rm_full,
+                max_b,
+                n_cols,
+            );
+            let ens = TreeEnsemble::from_oblivious(n_cols, base, PostTransform::Sigmoid, 1, trees)
+                .unwrap();
+            verify_ensemble(
+                "oblivious_sigmoid_k1",
+                &ens,
+                PostTransform::Sigmoid,
+                1,
+                &oracle_full,
+                batch_sizes,
+            );
+        }
+
+        // 1f. ObliviousTree Exp (K = 1).
+        {
+            let trees: Vec<ObliviousTree> = obl_depths_k1
+                .iter()
+                .enumerate()
+                .map(|(i, &d)| {
+                    build_controlled_oblivious_tree(
+                        &mut rng,
+                        n_cols,
+                        d,
+                        (i % 3) as u8,
+                        (i % 3) as u8,
+                        1.1,
+                        1,
+                    )
+                })
+                .collect();
+            let base = vec![0.2];
+            let (_, oracle_full) = independent_oblivious_oracle(
+                &trees,
+                &base,
+                PostTransform::Exp,
+                &rm_full,
+                max_b,
+                n_cols,
+            );
+            let ens =
+                TreeEnsemble::from_oblivious(n_cols, base, PostTransform::Exp, 1, trees).unwrap();
+            verify_ensemble(
+                "oblivious_exp_k1",
+                &ens,
+                PostTransform::Exp,
+                1,
+                &oracle_full,
+                batch_sizes,
+            );
+        }
+
+        // 1g. ObliviousTree Softmax classic multi-output (K = 4).
+        {
+            let k = 4usize;
+            let depths: &[usize] = if cfg!(miri) {
+                &[0, 3, 5, 4]
+            } else {
+                &[0, 2, 4, 6, 3, 5, 6, 7]
+            };
+            let trees: Vec<ObliviousTree> = depths
+                .iter()
+                .enumerate()
+                .map(|(i, &d)| {
+                    build_controlled_oblivious_tree(
+                        &mut rng,
+                        n_cols,
+                        d,
+                        (i % 3) as u8,
+                        (i % 3) as u8,
+                        1.3,
+                        1,
+                    )
+                })
+                .collect();
+            let base = vec![-0.5, -0.1, 0.25, 0.7];
+            let (_, oracle_full) = independent_oblivious_oracle(
+                &trees,
+                &base,
+                PostTransform::Softmax,
+                &rm_full,
+                max_b,
+                n_cols,
+            );
+            let ens = TreeEnsemble::from_oblivious(n_cols, base, PostTransform::Softmax, 1, trees)
+                .unwrap();
+            verify_ensemble(
+                "oblivious_softmax_classic_k4",
+                &ens,
+                PostTransform::Softmax,
+                k,
+                &oracle_full,
+                batch_sizes,
+            );
+        }
+
+        // 1h. ObliviousTree Fused Softmax VectorLeaf (K = 7).
+        {
+            let k = 7usize;
+            let depths: &[usize] = if cfg!(miri) {
+                &[0, 4]
+            } else {
+                &[0, 3, 5, 6, 6, 7]
+            };
+            let trees: Vec<ObliviousTree> = depths
+                .iter()
+                .enumerate()
+                .map(|(i, &d)| {
+                    build_controlled_oblivious_tree(
+                        &mut rng,
+                        n_cols,
+                        d,
+                        (i % 3) as u8,
+                        (i % 3) as u8,
+                        1.2,
+                        k,
+                    )
+                })
+                .collect();
+            let base = vec![-0.7, -0.4, -0.1, 0.0, 0.2, 0.5, 0.85];
+            let (_, oracle_full) = independent_oblivious_oracle(
+                &trees,
+                &base,
+                PostTransform::Softmax,
+                &rm_full,
+                max_b,
+                n_cols,
+            );
+            let ens =
+                TreeEnsemble::from_oblivious(n_cols, base, PostTransform::Softmax, k as u32, trees)
+                    .unwrap();
+            verify_ensemble(
+                "oblivious_softmax_fused_k7",
+                &ens,
+                PostTransform::Softmax,
+                k,
+                &oracle_full,
+                batch_sizes,
+            );
+        }
+
+        // --------------------------------------------------------------------
+        // Part 2: Explicit Extreme Logits (`-1000.0`, `0.0`, `+1000.0`, `1e-50`, `1e13`)
+        // across Sigmoid, Exp, Softmax (classic K = 4 & VectorLeaf K = 7) for both
+        // FlatTree (d <= 6 + d > 6) and ObliviousTree (including fused Softmax K = 7).
+        // --------------------------------------------------------------------
+        let extreme_sizes: &[usize] = if cfg!(miri) { &[33] } else { batch_sizes };
+        let required_extreme_logits = [-1000.0_f64, 0.0, 1000.0, 1e-50, 1e13];
+        let assert_contains_extreme_logits = |raw: &[f64], ctx: &str| {
+            for &target in &required_extreme_logits {
+                assert!(
+                    raw.iter().any(|&v| v.to_bits() == target.to_bits()),
+                    "{ctx}: raw margins did not hit required extreme logit {target:?}"
+                );
+            }
+        };
+
+        let extreme_k1_leaves = [-1000.0_f64, 0.0, 1000.0, 1e-50, 1e13, -1e13, -0.0, 2.25];
+        // Depth-8 zero-leaf FlatTree so every extreme-logit FlatTree ensemble exercises BOTH
+        // d <= 6 (d = 3) and d > 6 (d = 8) compiled-plan paths without perturbing exact logits.
+        let deep_zero_k1 = zero_flat_tree_leaves(
+            &build_controlled_flat_tree(&mut rng, n_cols, 31, 8, 2, 2, 1.0, 1),
+            n_cols,
+            1,
+        );
+        let deep_zero_k7 = zero_flat_tree_leaves(
+            &build_controlled_flat_tree(&mut rng, n_cols, 31, 8, 2, 2, 1.0, 7),
+            n_cols,
+            7,
+        );
+
+        // 2a. Extreme FlatTree Sigmoid & Exp (K = 1).
+        for &(label, transform) in &[
+            ("extreme_flat_sigmoid_k1", PostTransform::Sigmoid),
+            ("extreme_flat_exp_k1", PostTransform::Exp),
+        ] {
+            let trees = vec![
+                build_feature0_extreme_flat_tree(n_cols, 1, &extreme_k1_leaves),
+                deep_zero_k1.clone(),
+            ];
+            let base = vec![0.0];
+            let (raw_full, oracle_full) =
+                independent_flat_oracle(&trees, &base, transform, &rm_full, max_b, n_cols);
+            assert_contains_extreme_logits(&raw_full, label);
+            let ens = TreeEnsemble::try_new(n_cols, base, transform, trees).unwrap();
+            verify_ensemble(label, &ens, transform, 1, &oracle_full, extreme_sizes);
+        }
+
+        // 2b. Extreme ObliviousTree Sigmoid & Exp (K = 1).
+        // Split across 3 distinct features (0, 4, 5) with mixed default_left/strict_lt so all 8
+        // leaves are reachable and every extreme logit {-1000.0, 0.0, +1000.0, 1e-50, 1e13} is hit.
+        let build_3feat_extreme_obl = |vector_dim: usize, leaf_values: &[f64]| -> ObliviousTree {
+            let splits = [
+                ObliviousSplit::numerical_with_flags(0, 0.0, true, false, false),
+                ObliviousSplit::numerical_with_flags(4, 0.0, false, true, false),
+                ObliviousSplit::numerical_with_flags(5, 0.0, true, true, false),
+            ];
+            ObliviousTree::try_new(
+                n_cols,
+                &splits,
+                leaf_values,
+                vector_dim as u32,
+                Vec::new(),
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        for &(label, transform) in &[
+            ("extreme_oblivious_sigmoid_k1", PostTransform::Sigmoid),
+            ("extreme_oblivious_exp_k1", PostTransform::Exp),
+        ] {
+            let trees = vec![
+                build_3feat_extreme_obl(1, &extreme_k1_leaves),
+                build_controlled_oblivious_tree(&mut rng, n_cols, 4, 2, 2, 0.0, 1),
+            ];
+            let base = vec![0.0];
+            let (raw_full, oracle_full) =
+                independent_oblivious_oracle(&trees, &base, transform, &rm_full, max_b, n_cols);
+            assert_contains_extreme_logits(&raw_full, label);
+            let ens = TreeEnsemble::from_oblivious(n_cols, base, transform, 1, trees).unwrap();
+            verify_ensemble(label, &ens, transform, 1, &oracle_full, extreme_sizes);
+        }
+
+        // 2c. Extreme Softmax classic multi-output (K = 4): FlatTree (d <= 6 + d > 6) & ObliviousTree.
+        let extreme_k4_ch0 = [-1000.0, 1e13, 0.0, -1000.0, 1000.0, 1e-50, -2.5, 0.0];
+        let extreme_k4_ch1 = [
+            0.0,
+            1e13 - 1.5,
+            -0.0,
+            -1000.0,
+            1000.0,
+            -1000.0,
+            -0.5,
+            1000.0,
+        ];
+        let extreme_k4_ch2 = [1000.0, -1000.0, 1e-50, -1000.0, 1000.0, 0.0, 0.75, 1e13];
+        let extreme_k4_ch3 = [1e-50, 0.0, -1e-50, -1000.0, 1000.0, 1e13, 2.0, -1000.0];
+        {
+            let trees = vec![
+                build_feature0_extreme_flat_tree(n_cols, 1, &extreme_k4_ch0),
+                build_feature0_extreme_flat_tree(n_cols, 1, &extreme_k4_ch1),
+                build_feature0_extreme_flat_tree(n_cols, 1, &extreme_k4_ch2),
+                build_feature0_extreme_flat_tree(n_cols, 1, &extreme_k4_ch3),
+                deep_zero_k1.clone(),
+                deep_zero_k1.clone(),
+                deep_zero_k1.clone(),
+                deep_zero_k1.clone(),
+            ];
+            let base = vec![0.0; 4];
+            let (raw_full, oracle_full) = independent_flat_oracle(
+                &trees,
+                &base,
+                PostTransform::Softmax,
+                &rm_full,
+                max_b,
+                n_cols,
+            );
+            assert_contains_extreme_logits(&raw_full, "extreme_flat_softmax_classic_k4");
+            let ens = TreeEnsemble::try_new(n_cols, base, PostTransform::Softmax, trees).unwrap();
+            verify_ensemble(
+                "extreme_flat_softmax_classic_k4",
+                &ens,
+                PostTransform::Softmax,
+                4,
+                &oracle_full,
+                extreme_sizes,
+            );
+        }
+        {
+            let trees = vec![
+                build_3feat_extreme_obl(1, &extreme_k4_ch0),
+                build_3feat_extreme_obl(1, &extreme_k4_ch1),
+                build_3feat_extreme_obl(1, &extreme_k4_ch2),
+                build_3feat_extreme_obl(1, &extreme_k4_ch3),
+            ];
+            let base = vec![0.0; 4];
+            let (raw_full, oracle_full) = independent_oblivious_oracle(
+                &trees,
+                &base,
+                PostTransform::Softmax,
+                &rm_full,
+                max_b,
+                n_cols,
+            );
+            assert_contains_extreme_logits(&raw_full, "extreme_oblivious_softmax_classic_k4");
+            let ens = TreeEnsemble::from_oblivious(n_cols, base, PostTransform::Softmax, 1, trees)
+                .unwrap();
+            verify_ensemble(
+                "extreme_oblivious_softmax_classic_k4",
+                &ens,
+                PostTransform::Softmax,
+                4,
+                &oracle_full,
+                extreme_sizes,
+            );
+        }
+
+        // 2d. Extreme Softmax VectorLeaf (K = 7): FlatTree (d <= 6 + d > 6) & Fused ObliviousTree.
+        let extreme_k7_leaves: Vec<f64> = [
+            [-1000.0, 0.0, 1000.0, 1e-50, 1e13, -1e13, -0.0],
+            [1e13, 1e13 - 1.0, 1e13 - 2.5, -1000.0, 0.0, 1e-50, 1000.0],
+            [
+                -1000.0, -1000.0, -1000.0, -1000.0, -1000.0, -1000.0, -1000.0,
+            ],
+            [1000.0, 1000.0, 1000.0, 1000.0, 1000.0, 1000.0, 1000.0],
+            [0.0, -0.0, 1e-50, -1e-50, 0.0, 1e-50, -0.0],
+            [-3.0, -1.5, -0.25, 0.0, 0.5, 1.25, 2.75],
+            [1e13, 1e13, 1e13, 1e13, 1e13, 1e13, 1e13],
+            [-500.0, -100.0, -10.0, 0.0, 10.0, 100.0, 500.0],
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        {
+            let trees = vec![
+                build_feature0_extreme_flat_tree(n_cols, 7, &extreme_k7_leaves),
+                deep_zero_k7,
+            ];
+            let base = vec![0.0; 7];
+            let (raw_full, oracle_full) = independent_flat_oracle(
+                &trees,
+                &base,
+                PostTransform::Softmax,
+                &rm_full,
+                max_b,
+                n_cols,
+            );
+            assert_contains_extreme_logits(&raw_full, "extreme_flat_softmax_vector_k7");
+            let ens = TreeEnsemble::try_new(n_cols, base, PostTransform::Softmax, trees).unwrap();
+            verify_ensemble(
+                "extreme_flat_softmax_vector_k7",
+                &ens,
+                PostTransform::Softmax,
+                7,
+                &oracle_full,
+                extreme_sizes,
+            );
+        }
+        {
+            let trees = vec![
+                build_3feat_extreme_obl(7, &extreme_k7_leaves),
+                build_controlled_oblivious_tree(&mut rng, n_cols, 4, 2, 2, 0.0, 7),
+            ];
+            let base = vec![0.0; 7];
+            let (raw_full, oracle_full) = independent_oblivious_oracle(
+                &trees,
+                &base,
+                PostTransform::Softmax,
+                &rm_full,
+                max_b,
+                n_cols,
+            );
+            assert_contains_extreme_logits(&raw_full, "extreme_oblivious_softmax_fused_k7");
+            let ens = TreeEnsemble::from_oblivious(n_cols, base, PostTransform::Softmax, 7, trees)
+                .unwrap();
+            verify_ensemble(
+                "extreme_oblivious_softmax_fused_k7",
+                &ens,
+                PostTransform::Softmax,
+                7,
+                &oracle_full,
+                extreme_sizes,
+            );
+        }
+
+        // --------------------------------------------------------------------
+        // Part 3: Explicit `±inf` Error Rejection Parity Across Modes, Layouts,
+        // and Thread Counts (`Seq == 1T == 4T`, `Scalar == Avx2 == Avx512`).
+        // --------------------------------------------------------------------
+        let inf_flat_ens = TreeEnsemble::try_new(
+            n_cols,
+            vec![0.0],
+            PostTransform::Sigmoid,
+            vec![
+                build_feature0_extreme_flat_tree(n_cols, 1, &extreme_k1_leaves),
+                deep_zero_k1,
+            ],
+        )
+        .unwrap();
+        let inf_obl_ens = TreeEnsemble::from_oblivious(
+            n_cols,
+            vec![0.0; 7],
+            PostTransform::Softmax,
+            7,
+            vec![build_feature0_extreme_oblivious_tree(
+                n_cols,
+                7,
+                &extreme_k7_leaves,
+            )],
+        )
+        .unwrap();
+
+        struct InfCase {
+            name: &'static str,
+            first: (usize, usize, f32),
+            second: (usize, usize, f32),
+        }
+        let b_inf = max_b;
+        let inf_cases = [
+            InfCase {
+                name: "pos_inf_first",
+                first: (7, 4, f32::INFINITY),
+                second: (29, 9, f32::NEG_INFINITY),
+            },
+            InfCase {
+                name: "neg_inf_first",
+                first: (3, 2, f32::NEG_INFINITY),
+                second: (21, 11, f32::INFINITY),
+            },
+        ];
+        for case in &inf_cases {
+            let case_name = case.name;
+            let (r0, c0, v0) = case.first;
+            let (r1, c1, v1) = case.second;
+            let mut rm_bad = rm_full[..b_inf * n_cols].to_vec();
+            rm_bad[r0 * n_cols + c0] = v0;
+            rm_bad[r1 * n_cols + c1] = v1;
+
+            let v_rm = RowMajorView::try_new(&rm_bad, b_inf, n_cols).unwrap();
+            let (cm_s, stride) = rm_to_cm_strided_with_inf_padding(&rm_bad, b_inf, n_cols);
+            let v_cm_s = ColMajorView::try_new_strided(&cm_s, b_inf, n_cols, stride).unwrap();
+            let (indptr, indices, vals_f32, vals_f64) =
+                rm_to_csr_f32_and_f64(&rm_bad, b_inf, n_cols);
+            let v_csr_f32 = CsrView::try_new(b_inf, n_cols, &indptr, &indices, &vals_f32).unwrap();
+            let v_csr_f64 = CsrView::try_new(b_inf, n_cols, &indptr, &indices, &vals_f64).unwrap();
+
+            let layouts = [
+                ("rm_f32", RowBlockView::from(v_rm)),
+                ("cm_strided_f32", RowBlockView::from(v_cm_s)),
+                ("csr_f32", RowBlockView::from(v_csr_f32)),
+                ("csr_f64", RowBlockView::from(v_csr_f64)),
+            ];
+            let expected_index = r0 * n_cols + c0;
+            let expected_val_bits = f64::from(v0).to_bits();
+
+            for (ens_name, ens, k) in [
+                ("flat_sigmoid", &inf_flat_ens, 1usize),
+                ("oblivious_softmax_k7", &inf_obl_ens, 7usize),
+            ] {
+                for &mode in &modes {
+                    with_forced_simd_mode(mode, || {
+                        for &(layout, block) in &layouts {
+                            let mut out = vec![0.0_f64; b_inf * k];
+                            let mut checks: Vec<(&str, crate::error::Result<()>)> =
+                                vec![("seq", ens.predict_block_seq_into(block, false, &mut out))];
+                            if !cfg!(miri) || layout == "rm_f32" || layout == "csr_f32" {
+                                checks.push((
+                                    "1T",
+                                    ens.predict_block_into(block, false, &mut out, &pool_1t),
+                                ));
+                                checks.push((
+                                    "4T",
+                                    ens.predict_block_into(block, false, &mut out, &pool_4t),
+                                ));
+                            }
+
+                            for (exec, res) in checks {
+                                match res {
+                                    Err(ArborError::InvalidFloat { index, value, .. }) => {
+                                        assert_eq!(
+                                            index, expected_index,
+                                            "{case_name} {ens_name} {layout} {mode:?} {exec}: wrong earliest inf index"
+                                        );
+                                        assert_eq!(
+                                            value.to_bits(),
+                                            expected_val_bits,
+                                            "{case_name} {ens_name} {layout} {mode:?} {exec}: wrong inf sign/bits"
+                                        );
+                                    }
+                                    other => panic!(
+                                        "{case_name} {ens_name} {layout} {mode:?} {exec}: expected Err(ArborError::InvalidFloat), got {other:?}"
+                                    ),
+                                }
+                            }
+                        }
+                    });
                 }
             }
         }
