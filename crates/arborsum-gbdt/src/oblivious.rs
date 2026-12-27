@@ -25,7 +25,9 @@ use arborsum_core::binning::{BinMapperKind, BinMappers};
 use arborsum_core::config::{
     BoostingConfig, DeterminismConfig, GradHessPrecision, RegularizationConfig, TreeGrowthConfig,
 };
-use arborsum_core::dataset::{ExecutionGroup, FeatureColumn, FeatureColumnMeta, QuantizedDataset};
+use arborsum_core::dataset::{
+    BundledColumn, ExecutionGroup, FeatureColumn, FeatureColumnMeta, QuantizedDataset,
+};
 use arborsum_core::error::{ArborError, Result};
 use arborsum_core::kernels::{
     KernelBackend, LeafHistLayout, SubtractionStatus, accum_vector_bundle_raw_contiguous,
@@ -195,6 +197,24 @@ pub(crate) fn pack_row_interleaved_grads<G: GradSample>(
     out_row_gh: &mut [G],
     pool: &ThreadPool,
 ) {
+    pack_row_interleaved_grads_with_backend(
+        class_major,
+        n_rows,
+        k_outputs,
+        out_row_gh,
+        pool,
+        resolved_vector_hist_backend(),
+    );
+}
+
+fn pack_row_interleaved_grads_with_backend<G: GradSample>(
+    class_major: &[G],
+    n_rows: usize,
+    k_outputs: usize,
+    out_row_gh: &mut [G],
+    pool: &ThreadPool,
+    backend: KernelBackend,
+) {
     debug_assert_eq!(class_major.len(), n_rows * k_outputs);
     debug_assert_eq!(out_row_gh.len(), n_rows * k_outputs);
     if k_outputs == 1 {
@@ -213,7 +233,6 @@ pub(crate) fn pack_row_interleaved_grads<G: GradSample>(
     };
 
     if parts <= 1 {
-        let backend = resolved_vector_hist_backend();
         let _ = pack_vector_grads_interleaved(class_major, n_rows, k_outputs, out_row_gh, backend);
         return;
     }
@@ -322,12 +341,29 @@ pub(crate) fn gather_vector_ordered_grads<G: GradSample>(
     out_ordered: &mut [G],
     pool: &ThreadPool,
 ) {
+    gather_vector_ordered_grads_with_backend(
+        row_gh,
+        indices,
+        k_outputs,
+        out_ordered,
+        pool,
+        resolved_vector_hist_backend(),
+    );
+}
+
+fn gather_vector_ordered_grads_with_backend<G: GradSample>(
+    row_gh: &[G],
+    indices: &[u32],
+    k_outputs: usize,
+    out_ordered: &mut [G],
+    pool: &ThreadPool,
+    backend: KernelBackend,
+) {
     let n = indices.len();
     debug_assert_eq!(out_ordered.len(), n * k_outputs);
     if n == 0 {
         return;
     }
-    let backend = resolved_vector_hist_backend();
     let total_items = n.saturating_mul(k_outputs);
     let parts = if total_items < PARALLEL_PACK_MIN_ITEMS || pool.num_threads() <= 1 {
         1
@@ -383,6 +419,27 @@ pub(crate) fn sum_vector_ordered_grads<G: GradSample>(
     block_size: usize,
     pool: &ThreadPool,
 ) {
+    sum_vector_ordered_grads_with_backend(
+        ordered_gh,
+        len,
+        k_outputs,
+        out_sums,
+        block_size,
+        pool,
+        resolved_vector_hist_backend(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sum_vector_ordered_grads_with_backend<G: GradSample>(
+    ordered_gh: &[G],
+    len: usize,
+    k_outputs: usize,
+    out_sums: &mut [HistBin],
+    block_size: usize,
+    pool: &ThreadPool,
+    backend: KernelBackend,
+) {
     debug_assert_eq!(ordered_gh.len(), len * k_outputs);
     debug_assert_eq!(out_sums.len(), k_outputs);
     out_sums.fill(HistBin::zero());
@@ -390,7 +447,6 @@ pub(crate) fn sum_vector_ordered_grads<G: GradSample>(
         return;
     }
 
-    let backend = resolved_vector_hist_backend();
     let bs = block_size.max(32);
     let num_blocks = len.div_ceil(bs);
 
@@ -448,6 +504,27 @@ pub(crate) fn sum_vector_indexed_grads<G: GradSample>(
     block_size: usize,
     pool: &ThreadPool,
 ) {
+    sum_vector_indexed_grads_with_backend(
+        row_gh,
+        indices,
+        k_outputs,
+        out_sums,
+        block_size,
+        pool,
+        resolved_vector_hist_backend(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sum_vector_indexed_grads_with_backend<G: GradSample>(
+    row_gh: &[G],
+    indices: &[u32],
+    k_outputs: usize,
+    out_sums: &mut [HistBin],
+    block_size: usize,
+    pool: &ThreadPool,
+    backend: KernelBackend,
+) {
     let len = indices.len();
     debug_assert_eq!(out_sums.len(), k_outputs);
     out_sums.fill(HistBin::zero());
@@ -455,7 +532,6 @@ pub(crate) fn sum_vector_indexed_grads<G: GradSample>(
         return;
     }
 
-    let backend = resolved_vector_hist_backend();
     let bs = block_size.max(32);
     let num_blocks = len.div_ceil(bs);
 
@@ -507,7 +583,8 @@ pub(crate) fn sum_vector_indexed_grads<G: GradSample>(
 /// subtracting non-`mfb` bins from `cell_sums[0..K]`, returning `NeedsRecompute` on `2^20`
 /// cancellation or underflow.
 #[inline]
-pub(crate) fn reconstruct_vector_most_freq_bin(
+#[allow(clippy::too_many_arguments)]
+fn reconstruct_vector_most_freq_bin_with_backend(
     hist: &mut [HistBin],
     counts: &mut [u32],
     nb: usize,
@@ -515,16 +592,10 @@ pub(crate) fn reconstruct_vector_most_freq_bin(
     k_outputs: usize,
     cell_sums: &[HistBin],
     cell_count: u32,
+    backend: KernelBackend,
 ) -> SubtractionStatus {
     reconstruct_vector_most_freq_bin_l0(
-        hist,
-        counts,
-        nb,
-        mfb,
-        k_outputs,
-        cell_sums,
-        cell_count,
-        resolved_vector_hist_backend(),
+        hist, counts, nb, mfb, k_outputs, cell_sums, cell_count, backend,
     )
     .unwrap_or(SubtractionStatus::NeedsRecompute)
 }
@@ -544,13 +615,41 @@ pub(crate) fn build_vector_single_feature_direct<G: GradSample>(
     hist: &mut [HistBin],
     counts: &mut [u32],
 ) {
+    build_vector_single_feature_direct_with_backend(
+        col,
+        meta,
+        indices,
+        contiguous_start,
+        indices_sorted,
+        ordered_gh,
+        k_outputs,
+        cell_sums,
+        hist,
+        counts,
+        resolved_vector_hist_backend(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_vector_single_feature_direct_with_backend<G: GradSample>(
+    col: &FeatureColumn,
+    meta: &FeatureColumnMeta,
+    indices: &[u32],
+    contiguous_start: Option<usize>,
+    indices_sorted: bool,
+    ordered_gh: &[G],
+    k_outputs: usize,
+    cell_sums: &[HistBin],
+    hist: &mut [HistBin],
+    counts: &mut [u32],
+    backend: KernelBackend,
+) {
     let nb = usize::from(meta.num_bins);
     if indices.is_empty() || meta.is_trivial {
         hist[..nb * k_outputs].fill(HistBin::zero());
         counts[..nb].fill(0);
         return;
     }
-    let backend = resolved_vector_hist_backend();
     if let Some(start) = contiguous_start {
         let _ = build_vector_column_histogram_contiguous(
             col,
@@ -599,13 +698,48 @@ pub(crate) fn build_vector_exec_group<G: GradSample>(
     group_bins: &mut [HistBin],
     group_counts: &mut [u32],
 ) {
+    build_vector_exec_group_with_backend(
+        group,
+        span,
+        dataset,
+        layout,
+        bundle_workspaces,
+        indices,
+        contiguous_start,
+        indices_sorted,
+        ordered_gh,
+        k_outputs,
+        cell_sums,
+        group_bins,
+        group_counts,
+        resolved_vector_hist_backend(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_vector_exec_group_with_backend<G: GradSample>(
+    group: ExecutionGroup,
+    span: ExecGroupSpan,
+    dataset: &QuantizedDataset,
+    layout: &LeafHistLayout,
+    bundle_workspaces: &[BundleWorkspace],
+    indices: &[u32],
+    contiguous_start: Option<usize>,
+    indices_sorted: bool,
+    ordered_gh: &[G],
+    k_outputs: usize,
+    cell_sums: &[HistBin],
+    group_bins: &mut [HistBin],
+    group_counts: &mut [u32],
+    backend: KernelBackend,
+) {
     let len = indices.len();
     match group {
         ExecutionGroup::Single { feature } => {
             let f = feature as usize;
             let col = &dataset.columns()[f];
             let meta = &dataset.column_metas()[f];
-            build_vector_single_feature_direct(
+            build_vector_single_feature_direct_with_backend(
                 col,
                 meta,
                 indices,
@@ -616,6 +750,7 @@ pub(crate) fn build_vector_exec_group<G: GradSample>(
                 cell_sums,
                 group_bins,
                 group_counts,
+                backend,
             );
         }
         ExecutionGroup::Bundle { bundle_id } => {
@@ -627,7 +762,6 @@ pub(crate) fn build_vector_exec_group<G: GradSample>(
             } else {
                 bw.masked_lut.as_slice()
             };
-            let backend = resolved_vector_hist_backend();
             if let Some(start) = contiguous_start {
                 let _ = accum_vector_bundle_raw_contiguous(
                     bundle.column(),
@@ -672,6 +806,7 @@ pub(crate) fn build_vector_exec_group<G: GradSample>(
                 cell_sums,
                 group_bins,
                 group_counts,
+                backend,
             );
         }
     }
@@ -693,9 +828,9 @@ fn accum_vector_exec_group_raw<G: GradSample>(
     k_outputs: usize,
     group_bins: &mut [HistBin],
     group_counts: &mut [u32],
+    backend: KernelBackend,
 ) {
     let len = indices.len();
-    let backend = resolved_vector_hist_backend();
     match group {
         ExecutionGroup::Single { feature } => {
             let f = feature as usize;
@@ -792,6 +927,7 @@ fn finalize_vector_bundle_mfb<G: GradSample>(
     cell_sums: &[HistBin],
     group_bins: &mut [HistBin],
     group_counts: &mut [u32],
+    backend: KernelBackend,
 ) {
     let len = indices.len();
     let layout_feats = layout.features();
@@ -807,11 +943,11 @@ fn finalize_vector_bundle_mfb<G: GradSample>(
         let mfb = usize::from(meta.most_freq_bin);
         let sub_bins = &mut group_bins[rel_off * k_outputs..(rel_off + nb) * k_outputs];
         let sub_counts = &mut group_counts[rel_off..rel_off + nb];
-        if reconstruct_vector_most_freq_bin(
-            sub_bins, sub_counts, nb, mfb, k_outputs, cell_sums, len as u32,
+        if reconstruct_vector_most_freq_bin_with_backend(
+            sub_bins, sub_counts, nb, mfb, k_outputs, cell_sums, len as u32, backend,
         ) == SubtractionStatus::NeedsRecompute
         {
-            build_vector_single_feature_direct(
+            build_vector_single_feature_direct_with_backend(
                 &dataset.columns()[sf],
                 meta,
                 indices,
@@ -822,6 +958,7 @@ fn finalize_vector_bundle_mfb<G: GradSample>(
                 cell_sums,
                 sub_bins,
                 sub_counts,
+                backend,
             );
         }
     }
@@ -843,6 +980,7 @@ fn finalize_vector_exec_group_mfb<G: GradSample>(
     cell_sums: &[HistBin],
     group_bins: &mut [HistBin],
     group_counts: &mut [u32],
+    backend: KernelBackend,
 ) {
     let len = indices.len();
     if len == 0 {
@@ -861,7 +999,7 @@ fn finalize_vector_exec_group_mfb<G: GradSample>(
                 }
                 FeatureColumn::SparseU8 { most_freq_bin, .. } => {
                     let mfb = usize::from(*most_freq_bin);
-                    if reconstruct_vector_most_freq_bin(
+                    if reconstruct_vector_most_freq_bin_with_backend(
                         &mut group_bins[..nb * k_outputs],
                         &mut group_counts[..nb],
                         nb,
@@ -869,9 +1007,10 @@ fn finalize_vector_exec_group_mfb<G: GradSample>(
                         k_outputs,
                         cell_sums,
                         len as u32,
+                        backend,
                     ) == SubtractionStatus::NeedsRecompute
                     {
-                        build_vector_single_feature_direct(
+                        build_vector_single_feature_direct_with_backend(
                             col,
                             meta,
                             indices,
@@ -882,12 +1021,13 @@ fn finalize_vector_exec_group_mfb<G: GradSample>(
                             cell_sums,
                             &mut group_bins[..nb * k_outputs],
                             &mut group_counts[..nb],
+                            backend,
                         );
                     }
                 }
                 FeatureColumn::SparseU16 { most_freq_bin, .. } => {
                     let mfb = usize::from(*most_freq_bin);
-                    if reconstruct_vector_most_freq_bin(
+                    if reconstruct_vector_most_freq_bin_with_backend(
                         &mut group_bins[..nb * k_outputs],
                         &mut group_counts[..nb],
                         nb,
@@ -895,9 +1035,10 @@ fn finalize_vector_exec_group_mfb<G: GradSample>(
                         k_outputs,
                         cell_sums,
                         len as u32,
+                        backend,
                     ) == SubtractionStatus::NeedsRecompute
                     {
-                        build_vector_single_feature_direct(
+                        build_vector_single_feature_direct_with_backend(
                             col,
                             meta,
                             indices,
@@ -908,6 +1049,7 @@ fn finalize_vector_exec_group_mfb<G: GradSample>(
                             cell_sums,
                             &mut group_bins[..nb * k_outputs],
                             &mut group_counts[..nb],
+                            backend,
                         );
                     }
                 }
@@ -930,13 +1072,16 @@ fn finalize_vector_exec_group_mfb<G: GradSample>(
                 cell_sums,
                 group_bins,
                 group_counts,
+                backend,
             );
         }
     }
 }
 
 /// Scalar `K == 1` fast path using existing `arborsum_core::kernels::build_column_histogram_*`
-/// for single-feature execution groups (reusing AVX2 / 4-buffer stack unrolling).
+/// for single-feature execution groups and L0 AVX2 `FeatureBundle::build_histograms_*_with_backend`
+/// (`try_build_bundle_hist_dense_u{8,16}_{contiguous,indexed}_avx2`, `deterministic_1buf = true`,
+/// `0`-ULP exact) for `DenseU8`/`DenseU16` bundles.
 #[allow(clippy::too_many_arguments)]
 fn build_scalar_exec_group_f32(
     group: ExecutionGroup,
@@ -951,44 +1096,96 @@ fn build_scalar_exec_group_f32(
     cell_sum: HistBin,
     group_bins: &mut [HistBin],
     group_counts: &mut [u32],
+    backend: KernelBackend,
 ) {
-    if let ExecutionGroup::Single { feature } = group {
-        let f = feature as usize;
-        let col = &dataset.columns()[f];
-        let meta = &dataset.column_metas()[f];
-        let nb = usize::from(meta.num_bins);
-        if let Some(start) = contiguous_start {
-            if build_column_histogram_contiguous(
+    match group {
+        ExecutionGroup::Single { feature } => {
+            let f = feature as usize;
+            let col = &dataset.columns()[f];
+            let meta = &dataset.column_metas()[f];
+            let nb = usize::from(meta.num_bins);
+            if let Some(start) = contiguous_start {
+                if build_column_histogram_contiguous(
+                    col,
+                    meta,
+                    start..start + indices.len(),
+                    ordered_gh,
+                    cell_sum,
+                    &mut group_bins[..nb],
+                    &mut group_counts[..nb],
+                    backend,
+                )
+                .is_ok()
+                {
+                    return;
+                }
+            } else if build_column_histogram_indexed(
                 col,
                 meta,
-                start..start + indices.len(),
+                indices,
                 ordered_gh,
+                Some(indices_sorted),
                 cell_sum,
                 &mut group_bins[..nb],
                 &mut group_counts[..nb],
-                KernelBackend::Auto,
+                backend,
             )
             .is_ok()
             {
                 return;
             }
-        } else if build_column_histogram_indexed(
-            col,
-            meta,
-            indices,
-            ordered_gh,
-            Some(indices_sorted),
-            cell_sum,
-            &mut group_bins[..nb],
-            &mut group_counts[..nb],
-            KernelBackend::Auto,
-        )
-        .is_ok()
-        {
-            return;
+        }
+        ExecutionGroup::Bundle { bundle_id } => {
+            let b_idx = bundle_id as usize;
+            let bundle = &dataset.bundles()[b_idx];
+            if matches!(
+                bundle.column(),
+                BundledColumn::DenseU8 { .. } | BundledColumn::DenseU16 { .. }
+            ) {
+                let bw = &bundle_workspaces[b_idx];
+                let (lut, active_flags) = if bw.all_subs_active {
+                    (bw.base_lut.as_slice(), None)
+                } else {
+                    (
+                        bw.masked_lut.as_slice(),
+                        Some(bw.active_sub_flags.as_slice()),
+                    )
+                };
+                let res = if let Some(start) = contiguous_start {
+                    bundle.build_histograms_contiguous_with_backend(
+                        start..start + indices.len(),
+                        ordered_gh,
+                        cell_sum,
+                        bw.slot_start,
+                        lut,
+                        active_flags,
+                        true,
+                        &mut group_bins[..span.slot_len],
+                        &mut group_counts[..span.slot_len],
+                        backend,
+                    )
+                } else {
+                    bundle.build_histograms_indexed_with_backend(
+                        indices,
+                        ordered_gh,
+                        Some(indices_sorted),
+                        cell_sum,
+                        bw.slot_start,
+                        lut,
+                        active_flags,
+                        true,
+                        &mut group_bins[..span.slot_len],
+                        &mut group_counts[..span.slot_len],
+                        backend,
+                    )
+                };
+                if res.is_ok() {
+                    return;
+                }
+            }
         }
     }
-    build_vector_exec_group(
+    build_vector_exec_group_with_backend(
         group,
         span,
         dataset,
@@ -1002,6 +1199,7 @@ fn build_scalar_exec_group_f32(
         &[cell_sum],
         group_bins,
         group_counts,
+        backend,
     );
 }
 
@@ -1020,6 +1218,7 @@ fn build_scalar_exec_group_f64(
     cell_sum: HistBin,
     group_bins: &mut [HistBin],
     group_counts: &mut [u32],
+    backend: KernelBackend,
 ) {
     if let ExecutionGroup::Single { feature } = group {
         let f = feature as usize;
@@ -1035,7 +1234,7 @@ fn build_scalar_exec_group_f64(
                 cell_sum,
                 &mut group_bins[..nb],
                 &mut group_counts[..nb],
-                KernelBackend::Auto,
+                backend,
             )
             .is_ok()
             {
@@ -1050,14 +1249,14 @@ fn build_scalar_exec_group_f64(
             cell_sum,
             &mut group_bins[..nb],
             &mut group_counts[..nb],
-            KernelBackend::Auto,
+            backend,
         )
         .is_ok()
         {
             return;
         }
     }
-    build_vector_exec_group(
+    build_vector_exec_group_with_backend(
         group,
         span,
         dataset,
@@ -1071,6 +1270,7 @@ fn build_scalar_exec_group_f64(
         &[cell_sum],
         group_bins,
         group_counts,
+        backend,
     );
 }
 
@@ -1078,7 +1278,7 @@ fn build_scalar_exec_group_f64(
 /// `dc == 0 => zero all K` and `2^20` cancellation check on every `(bin, k)`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn subtract_vector_feature_guarded(
+fn subtract_vector_feature_guarded_with_backend(
     parent_bins: &[HistBin],
     parent_counts: &[u32],
     built_bins: &[HistBin],
@@ -1087,6 +1287,7 @@ pub(crate) fn subtract_vector_feature_guarded(
     k_outputs: usize,
     dst_bins: &mut [HistBin],
     dst_counts: &mut [u32],
+    backend: KernelBackend,
 ) -> SubtractionStatus {
     subtract_vector_histograms(
         parent_bins,
@@ -1097,7 +1298,7 @@ pub(crate) fn subtract_vector_feature_guarded(
         k_outputs,
         dst_bins,
         dst_counts,
-        resolved_vector_hist_backend(),
+        backend,
     )
     .unwrap_or(SubtractionStatus::NeedsRecompute)
 }
@@ -1474,6 +1675,7 @@ fn evaluate_oblivious_numerical_feature(
     growth: &TreeGrowthConfig,
     reg: &RegularizationConfig,
     monotone_sign: i8,
+    backend: KernelBackend,
     scratch: &mut ObliviousSplitThreadScratch,
 ) -> Option<LevelSplitCandidate> {
     if meta.is_trivial || meta.num_bins <= 1 {
@@ -1552,7 +1754,7 @@ fn evaluate_oblivious_numerical_feature(
             growth,
             reg.reg_lambda,
             gain_threshold,
-            resolved_vector_hist_backend(),
+            backend,
             scratch,
         );
     }
@@ -2436,6 +2638,8 @@ pub(crate) struct ObliviousBuildWorkspace {
     group_work_per_1k_rows: Vec<u32>,
     /// Precomputed fixed bin-reconstruction work (bundle `total_bins`) for each `ExecutionGroup`.
     group_fixed_bins: Vec<u32>,
+    /// Cached resolved L0 histogram kernel backend (`Avx512 -> Avx2 -> Scalar`).
+    kernel_backend: KernelBackend,
 }
 
 /// Estimates per-task work for LPT scheduling from effective-NNZ row density and fixed bundle bins.
@@ -2631,6 +2835,7 @@ impl ObliviousBuildWorkspace {
             sub_cancelled_parents: (0..pool_cells).map(|_| AtomicBool::new(false)).collect(),
             group_work_per_1k_rows,
             group_fixed_bins,
+            kernel_backend: resolved_vector_hist_backend(),
         })
     }
 
@@ -2646,18 +2851,20 @@ impl ObliviousBuildWorkspace {
         pool: &ThreadPool,
     ) {
         let k = self.k_outputs;
+        let backend = self.kernel_backend;
         match precision {
             GradHessPrecision::F32 => {
                 if k == 1 {
                     let src = &grads_f32[output_idx * n_rows..(output_idx + 1) * n_rows];
                     self.row_gh_f32.as_mut_slice().copy_from_slice(src);
                 } else {
-                    pack_row_interleaved_grads(
+                    pack_row_interleaved_grads_with_backend(
                         grads_f32,
                         n_rows,
                         k,
                         self.row_gh_f32.as_mut_slice(),
                         pool,
+                        backend,
                     );
                 }
             }
@@ -2666,12 +2873,13 @@ impl ObliviousBuildWorkspace {
                     let src = &grads_f64[output_idx * n_rows..(output_idx + 1) * n_rows];
                     self.row_gh_f64.as_mut_slice().copy_from_slice(src);
                 } else {
-                    pack_row_interleaved_grads(
+                    pack_row_interleaved_grads_with_backend(
                         grads_f64,
                         n_rows,
                         k,
                         self.row_gh_f64.as_mut_slice(),
                         pool,
+                        backend,
                     );
                 }
             }
@@ -2741,46 +2949,51 @@ impl ObliviousBuildWorkspace {
 
         // Compute exact root cell sum across `0..k_outputs`.
         let active_root = &indices.active()[..bag_rows];
+        let backend = self.kernel_backend;
         match precision {
             GradHessPrecision::F32 => {
                 if root_contiguous {
-                    sum_vector_ordered_grads(
+                    sum_vector_ordered_grads_with_backend(
                         &self.row_gh_f32.as_slice()[..bag_rows * k_outputs],
                         bag_rows,
                         k_outputs,
                         &mut self.cell_sums[..k_outputs],
                         block_size,
                         pool,
+                        backend,
                     );
                 } else {
-                    sum_vector_indexed_grads(
+                    sum_vector_indexed_grads_with_backend(
                         self.row_gh_f32.as_slice(),
                         active_root,
                         k_outputs,
                         &mut self.cell_sums[..k_outputs],
                         block_size,
                         pool,
+                        backend,
                     );
                 }
             }
             GradHessPrecision::F64 => {
                 if root_contiguous {
-                    sum_vector_ordered_grads(
+                    sum_vector_ordered_grads_with_backend(
                         &self.row_gh_f64.as_slice()[..bag_rows * k_outputs],
                         bag_rows,
                         k_outputs,
                         &mut self.cell_sums[..k_outputs],
                         block_size,
                         pool,
+                        backend,
                     );
                 } else {
-                    sum_vector_indexed_grads(
+                    sum_vector_indexed_grads_with_backend(
                         self.row_gh_f64.as_slice(),
                         active_root,
                         k_outputs,
                         &mut self.cell_sums[..k_outputs],
                         block_size,
                         pool,
+                        backend,
                     );
                 }
             }
@@ -3360,29 +3573,32 @@ impl ObliviousBuildWorkspace {
                     }
                 }
             } else {
+                let backend = self.kernel_backend;
                 for &c in &self.build_cells {
                     let range = self.cell_ranges[c];
                     let off = self.build_cell_ordered_off[c];
                     let idxs = &active_indices[range.as_range()];
                     match precision {
                         GradHessPrecision::F32 => {
-                            gather_vector_ordered_grads(
+                            gather_vector_ordered_grads_with_backend(
                                 self.row_gh_f32.as_slice(),
                                 idxs,
                                 k_outputs,
                                 &mut self.ordered_gh_f32.as_mut_slice()
                                     [off * k_outputs..(off + range.len) * k_outputs],
                                 pool,
+                                backend,
                             );
                         }
                         GradHessPrecision::F64 => {
-                            gather_vector_ordered_grads(
+                            gather_vector_ordered_grads_with_backend(
                                 self.row_gh_f64.as_slice(),
                                 idxs,
                                 k_outputs,
                                 &mut self.ordered_gh_f64.as_mut_slice()
                                     [off * k_outputs..(off + range.len) * k_outputs],
                                 pool,
+                                backend,
                             );
                         }
                     }
@@ -3390,6 +3606,7 @@ impl ObliviousBuildWorkspace {
             }
         }
 
+        let backend = self.kernel_backend;
         // Split ping-pong buffers cleanly into `(prev_bins, prev_counts)` and `(curr_bins, curr_counts)`.
         let (prev_bins, prev_counts, curr_bins, curr_counts) = if prev_in_a {
             (
@@ -3534,6 +3751,7 @@ impl ObliviousBuildWorkspace {
                                     k_outputs,
                                     dst_b,
                                     dst_c,
+                                    backend,
                                 );
                             }
                             GradHessPrecision::F64 => {
@@ -3555,6 +3773,7 @@ impl ObliviousBuildWorkspace {
                                     k_outputs,
                                     dst_b,
                                     dst_c,
+                                    backend,
                                 );
                             }
                         }
@@ -3592,7 +3811,7 @@ impl ObliviousBuildWorkspace {
                             }
                             ExecutionGroup::Bundle { .. } => span.slot_len,
                         };
-                        let merge_backend = resolved_vector_hist_backend();
+                        let merge_backend = backend;
                         for s_idx in 1..sc {
                             let rel_slot = (sb + (s_idx - 1)) - num_cells;
                             let src_b = &scratch_bins[rel_slot * cell_bin_stride
@@ -3633,6 +3852,7 @@ impl ObliviousBuildWorkspace {
                                     c_sums,
                                     dst_b,
                                     dst_c,
+                                    backend,
                                 );
                             }
                             GradHessPrecision::F64 => {
@@ -3656,6 +3876,7 @@ impl ObliviousBuildWorkspace {
                                     c_sums,
                                     dst_b,
                                     dst_c,
+                                    backend,
                                 );
                             }
                         }
@@ -3814,6 +4035,7 @@ impl ObliviousBuildWorkspace {
                                         k_outputs,
                                         dst_b,
                                         dst_c,
+                                        backend,
                                     );
                                 }
                                 GradHessPrecision::F64 => {
@@ -3835,6 +4057,7 @@ impl ObliviousBuildWorkspace {
                                         k_outputs,
                                         dst_b,
                                         dst_c,
+                                        backend,
                                     );
                                 }
                             }
@@ -3944,7 +4167,7 @@ impl ObliviousBuildWorkspace {
                                 }
                                 ExecutionGroup::Bundle { .. } => span.slot_len,
                             };
-                            let merge_backend = resolved_vector_hist_backend();
+                            let merge_backend = backend;
                             for s_idx in 1..sc {
                                 let rel_slot = (sb + (s_idx - 1)) - num_cells;
                                 let src_b = &scratch_bins_ro[rel_slot * cell_bin_stride
@@ -3994,6 +4217,7 @@ impl ObliviousBuildWorkspace {
                                         c_sums,
                                         dst_b,
                                         dst_c,
+                                        backend,
                                     );
                                 }
                                 GradHessPrecision::F64 => {
@@ -4017,6 +4241,7 @@ impl ObliviousBuildWorkspace {
                                         c_sums,
                                         dst_b,
                                         dst_c,
+                                        backend,
                                     );
                                 }
                             }
@@ -4076,9 +4301,10 @@ impl ObliviousBuildWorkspace {
                                         c_sums[0],
                                         dst_bins,
                                         dst_counts,
+                                        backend,
                                     );
                                 } else {
-                                    build_vector_exec_group(
+                                    build_vector_exec_group_with_backend(
                                         group,
                                         span,
                                         dataset,
@@ -4092,6 +4318,7 @@ impl ObliviousBuildWorkspace {
                                         c_sums,
                                         dst_bins,
                                         dst_counts,
+                                        backend,
                                     );
                                 }
                             }
@@ -4116,9 +4343,10 @@ impl ObliviousBuildWorkspace {
                                         c_sums[0],
                                         dst_bins,
                                         dst_counts,
+                                        backend,
                                     );
                                 } else {
-                                    build_vector_exec_group(
+                                    build_vector_exec_group_with_backend(
                                         group,
                                         span,
                                         dataset,
@@ -4132,6 +4360,7 @@ impl ObliviousBuildWorkspace {
                                         c_sums,
                                         dst_bins,
                                         dst_counts,
+                                        backend,
                                     );
                                 }
                             }
@@ -4198,6 +4427,7 @@ impl ObliviousBuildWorkspace {
                                         k_outputs,
                                         sb,
                                         sc,
+                                        backend,
                                     );
                                 }
                                 GradHessPrecision::F64 => {
@@ -4219,13 +4449,14 @@ impl ObliviousBuildWorkspace {
                                         k_outputs,
                                         sb,
                                         sc,
+                                        backend,
                                     );
                                 }
                             }
                         });
 
                         // Merge stripes in strict ascending order (`0..wave_len`).
-                        let merge_backend = resolved_vector_hist_backend();
+                        let merge_backend = backend;
                         for slot in self.thread_scratch.iter().take(wave_len) {
                             let ts = slot.lock().unwrap_or_else(|e| e.into_inner());
                             let sb = &ts.stripe_bins.as_slice()[..active_bins * k_outputs];
@@ -4266,6 +4497,7 @@ impl ObliviousBuildWorkspace {
                                 c_sums,
                                 dst_bins,
                                 dst_counts,
+                                backend,
                             );
                         }
                         GradHessPrecision::F64 => {
@@ -4289,6 +4521,7 @@ impl ObliviousBuildWorkspace {
                                 c_sums,
                                 dst_bins,
                                 dst_counts,
+                                backend,
                             );
                         }
                     }
@@ -4338,9 +4571,10 @@ impl ObliviousBuildWorkspace {
                                         c_sums[0],
                                         dst_bins,
                                         dst_counts,
+                                        backend,
                                     );
                                 } else {
-                                    build_vector_exec_group(
+                                    build_vector_exec_group_with_backend(
                                         group,
                                         span,
                                         dataset,
@@ -4354,6 +4588,7 @@ impl ObliviousBuildWorkspace {
                                         c_sums,
                                         dst_bins,
                                         dst_counts,
+                                        backend,
                                     );
                                 }
                             }
@@ -4378,9 +4613,10 @@ impl ObliviousBuildWorkspace {
                                         c_sums[0],
                                         dst_bins,
                                         dst_counts,
+                                        backend,
                                     );
                                 } else {
-                                    build_vector_exec_group(
+                                    build_vector_exec_group_with_backend(
                                         group,
                                         span,
                                         dataset,
@@ -4394,6 +4630,7 @@ impl ObliviousBuildWorkspace {
                                         c_sums,
                                         dst_bins,
                                         dst_counts,
+                                        backend,
                                     );
                                 }
                             }
@@ -4548,9 +4785,10 @@ impl ObliviousBuildWorkspace {
                                             c_sums[0],
                                             dst_bins,
                                             dst_counts,
+                                            backend,
                                         );
                                     } else {
-                                        build_vector_exec_group(
+                                        build_vector_exec_group_with_backend(
                                             group,
                                             span,
                                             dataset,
@@ -4564,6 +4802,7 @@ impl ObliviousBuildWorkspace {
                                             c_sums,
                                             dst_bins,
                                             dst_counts,
+                                            backend,
                                         );
                                     }
                                 }
@@ -4588,9 +4827,10 @@ impl ObliviousBuildWorkspace {
                                             c_sums[0],
                                             dst_bins,
                                             dst_counts,
+                                            backend,
                                         );
                                     } else {
-                                        build_vector_exec_group(
+                                        build_vector_exec_group_with_backend(
                                             group,
                                             span,
                                             dataset,
@@ -4604,6 +4844,7 @@ impl ObliviousBuildWorkspace {
                                             c_sums,
                                             dst_bins,
                                             dst_counts,
+                                            backend,
                                         );
                                     }
                                 }
@@ -4702,7 +4943,7 @@ impl ObliviousBuildWorkspace {
                             for &f in level_feats_ref {
                                 let off = layout_feats[f].slot_offset;
                                 let nb = usize::from(col_metas[f].num_bins);
-                                if subtract_vector_feature_guarded(
+                                if subtract_vector_feature_guarded_with_backend(
                                     &parent_b[off * k_outputs..(off + nb) * k_outputs],
                                     &parent_c[off..off + nb],
                                     &smaller_b[off * k_outputs..(off + nb) * k_outputs],
@@ -4711,6 +4952,7 @@ impl ObliviousBuildWorkspace {
                                     k_outputs,
                                     &mut larger_b[off * k_outputs..(off + nb) * k_outputs],
                                     &mut larger_c[off..off + nb],
+                                    backend,
                                 ) == SubtractionStatus::NeedsRecompute
                                 {
                                     p_cancelled = true;
@@ -4773,7 +5015,7 @@ impl ObliviousBuildWorkspace {
                         for &f in &self.level_features {
                             let off = layout_feats[f].slot_offset;
                             let nb = usize::from(dataset.column_metas()[f].num_bins);
-                            if subtract_vector_feature_guarded(
+                            if subtract_vector_feature_guarded_with_backend(
                                 &parent_b[off * k_outputs..(off + nb) * k_outputs],
                                 &parent_c[off..off + nb],
                                 &smaller_b[off * k_outputs..(off + nb) * k_outputs],
@@ -4782,6 +5024,7 @@ impl ObliviousBuildWorkspace {
                                 k_outputs,
                                 &mut larger_b[off * k_outputs..(off + nb) * k_outputs],
                                 &mut larger_c[off..off + nb],
+                                backend,
                             ) == SubtractionStatus::NeedsRecompute
                             {
                                 if !gathered_larger_for_fallback {
@@ -4794,22 +5037,28 @@ impl ObliviousBuildWorkspace {
                                         }
                                     }
                                     match precision {
-                                        GradHessPrecision::F32 => gather_vector_ordered_grads(
-                                            self.row_gh_f32.as_slice(),
-                                            larger_idxs,
-                                            k_outputs,
-                                            &mut self.ordered_gh_f32.as_mut_slice()
-                                                [..larger_range.len * k_outputs],
-                                            pool,
-                                        ),
-                                        GradHessPrecision::F64 => gather_vector_ordered_grads(
-                                            self.row_gh_f64.as_slice(),
-                                            larger_idxs,
-                                            k_outputs,
-                                            &mut self.ordered_gh_f64.as_mut_slice()
-                                                [..larger_range.len * k_outputs],
-                                            pool,
-                                        ),
+                                        GradHessPrecision::F32 => {
+                                            gather_vector_ordered_grads_with_backend(
+                                                self.row_gh_f32.as_slice(),
+                                                larger_idxs,
+                                                k_outputs,
+                                                &mut self.ordered_gh_f32.as_mut_slice()
+                                                    [..larger_range.len * k_outputs],
+                                                pool,
+                                                backend,
+                                            )
+                                        }
+                                        GradHessPrecision::F64 => {
+                                            gather_vector_ordered_grads_with_backend(
+                                                self.row_gh_f64.as_slice(),
+                                                larger_idxs,
+                                                k_outputs,
+                                                &mut self.ordered_gh_f64.as_mut_slice()
+                                                    [..larger_range.len * k_outputs],
+                                                pool,
+                                                backend,
+                                            )
+                                        }
                                     }
                                     gathered_larger_for_fallback = true;
                                 }
@@ -4821,32 +5070,38 @@ impl ObliviousBuildWorkspace {
                                     larger_idxs
                                 };
                                 match precision {
-                                    GradHessPrecision::F32 => build_vector_single_feature_direct(
-                                        col,
-                                        meta,
-                                        ds_larger,
-                                        None,
-                                        ds_indices_sorted,
-                                        &self.ordered_gh_f32.as_slice()
-                                            [..larger_range.len * k_outputs],
-                                        k_outputs,
-                                        larger_sums,
-                                        &mut larger_b[off * k_outputs..(off + nb) * k_outputs],
-                                        &mut larger_c[off..off + nb],
-                                    ),
-                                    GradHessPrecision::F64 => build_vector_single_feature_direct(
-                                        col,
-                                        meta,
-                                        ds_larger,
-                                        None,
-                                        ds_indices_sorted,
-                                        &self.ordered_gh_f64.as_slice()
-                                            [..larger_range.len * k_outputs],
-                                        k_outputs,
-                                        larger_sums,
-                                        &mut larger_b[off * k_outputs..(off + nb) * k_outputs],
-                                        &mut larger_c[off..off + nb],
-                                    ),
+                                    GradHessPrecision::F32 => {
+                                        build_vector_single_feature_direct_with_backend(
+                                            col,
+                                            meta,
+                                            ds_larger,
+                                            None,
+                                            ds_indices_sorted,
+                                            &self.ordered_gh_f32.as_slice()
+                                                [..larger_range.len * k_outputs],
+                                            k_outputs,
+                                            larger_sums,
+                                            &mut larger_b[off * k_outputs..(off + nb) * k_outputs],
+                                            &mut larger_c[off..off + nb],
+                                            backend,
+                                        )
+                                    }
+                                    GradHessPrecision::F64 => {
+                                        build_vector_single_feature_direct_with_backend(
+                                            col,
+                                            meta,
+                                            ds_larger,
+                                            None,
+                                            ds_indices_sorted,
+                                            &self.ordered_gh_f64.as_slice()
+                                                [..larger_range.len * k_outputs],
+                                            k_outputs,
+                                            larger_sums,
+                                            &mut larger_b[off * k_outputs..(off + nb) * k_outputs],
+                                            &mut larger_c[off..off + nb],
+                                            backend,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -4914,7 +5169,7 @@ impl ObliviousBuildWorkspace {
                         let fm = layout_feats[f];
                         let off = fm.slot_offset;
                         let nb = usize::from(dataset.column_metas()[f].num_bins);
-                        let status = subtract_vector_feature_guarded(
+                        let status = subtract_vector_feature_guarded_with_backend(
                             &parent_b[off * k_outputs..(off + nb) * k_outputs],
                             &parent_c[off..off + nb],
                             &smaller_b[off * k_outputs..(off + nb) * k_outputs],
@@ -4923,6 +5178,7 @@ impl ObliviousBuildWorkspace {
                             k_outputs,
                             &mut larger_b[off * k_outputs..(off + nb) * k_outputs],
                             &mut larger_c[off..off + nb],
+                            backend,
                         );
                         if status == SubtractionStatus::NeedsRecompute {
                             // Recompute ONLY `(f, larger)` directly from rows on `2^20` cancellation.
@@ -4936,22 +5192,28 @@ impl ObliviousBuildWorkspace {
                                     }
                                 }
                                 match precision {
-                                    GradHessPrecision::F32 => gather_vector_ordered_grads(
-                                        self.row_gh_f32.as_slice(),
-                                        larger_idxs,
-                                        k_outputs,
-                                        &mut self.ordered_gh_f32.as_mut_slice()
-                                            [..larger_range.len * k_outputs],
-                                        pool,
-                                    ),
-                                    GradHessPrecision::F64 => gather_vector_ordered_grads(
-                                        self.row_gh_f64.as_slice(),
-                                        larger_idxs,
-                                        k_outputs,
-                                        &mut self.ordered_gh_f64.as_mut_slice()
-                                            [..larger_range.len * k_outputs],
-                                        pool,
-                                    ),
+                                    GradHessPrecision::F32 => {
+                                        gather_vector_ordered_grads_with_backend(
+                                            self.row_gh_f32.as_slice(),
+                                            larger_idxs,
+                                            k_outputs,
+                                            &mut self.ordered_gh_f32.as_mut_slice()
+                                                [..larger_range.len * k_outputs],
+                                            pool,
+                                            backend,
+                                        )
+                                    }
+                                    GradHessPrecision::F64 => {
+                                        gather_vector_ordered_grads_with_backend(
+                                            self.row_gh_f64.as_slice(),
+                                            larger_idxs,
+                                            k_outputs,
+                                            &mut self.ordered_gh_f64.as_mut_slice()
+                                                [..larger_range.len * k_outputs],
+                                            pool,
+                                            backend,
+                                        )
+                                    }
                                 }
                                 gathered_larger_for_fallback = true;
                             }
@@ -4963,30 +5225,38 @@ impl ObliviousBuildWorkspace {
                                 larger_idxs
                             };
                             match precision {
-                                GradHessPrecision::F32 => build_vector_single_feature_direct(
-                                    col,
-                                    meta,
-                                    ds_larger,
-                                    None,
-                                    ds_indices_sorted,
-                                    &self.ordered_gh_f32.as_slice()[..larger_range.len * k_outputs],
-                                    k_outputs,
-                                    larger_sums,
-                                    &mut larger_b[off * k_outputs..(off + nb) * k_outputs],
-                                    &mut larger_c[off..off + nb],
-                                ),
-                                GradHessPrecision::F64 => build_vector_single_feature_direct(
-                                    col,
-                                    meta,
-                                    ds_larger,
-                                    None,
-                                    ds_indices_sorted,
-                                    &self.ordered_gh_f64.as_slice()[..larger_range.len * k_outputs],
-                                    k_outputs,
-                                    larger_sums,
-                                    &mut larger_b[off * k_outputs..(off + nb) * k_outputs],
-                                    &mut larger_c[off..off + nb],
-                                ),
+                                GradHessPrecision::F32 => {
+                                    build_vector_single_feature_direct_with_backend(
+                                        col,
+                                        meta,
+                                        ds_larger,
+                                        None,
+                                        ds_indices_sorted,
+                                        &self.ordered_gh_f32.as_slice()
+                                            [..larger_range.len * k_outputs],
+                                        k_outputs,
+                                        larger_sums,
+                                        &mut larger_b[off * k_outputs..(off + nb) * k_outputs],
+                                        &mut larger_c[off..off + nb],
+                                        backend,
+                                    )
+                                }
+                                GradHessPrecision::F64 => {
+                                    build_vector_single_feature_direct_with_backend(
+                                        col,
+                                        meta,
+                                        ds_larger,
+                                        None,
+                                        ds_indices_sorted,
+                                        &self.ordered_gh_f64.as_slice()
+                                            [..larger_range.len * k_outputs],
+                                        k_outputs,
+                                        larger_sums,
+                                        &mut larger_b[off * k_outputs..(off + nb) * k_outputs],
+                                        &mut larger_c[off..off + nb],
+                                        backend,
+                                    )
+                                }
                             }
                         }
                     }
@@ -5022,6 +5292,7 @@ impl ObliviousBuildWorkspace {
         let cell_bin_stride = self.cell_bin_stride;
         let cell_cnt_stride = self.total_padded_bins;
         let k_outputs = self.k_outputs;
+        let backend = self.kernel_backend;
         let n_feats = self.level_features.len();
         let layout_feats = layout.features();
         let col_metas = dataset.column_metas();
@@ -5055,6 +5326,7 @@ impl ObliviousBuildWorkspace {
                             growth,
                             reg,
                             mono,
+                            backend,
                             &mut ts,
                         )
                     }
@@ -5153,6 +5425,7 @@ impl ObliviousBuildWorkspace {
                             growth,
                             reg,
                             mono,
+                            backend,
                             &mut ts,
                         )
                     }
@@ -5236,6 +5509,7 @@ impl ObliviousBuildWorkspace {
         pool: &ThreadPool,
     ) -> Option<LevelSplitCandidate> {
         let k_outputs = self.k_outputs;
+        let backend = self.kernel_backend;
         let n_non_empty = self.non_empty_cells.len();
         if n_non_empty == 0 {
             return None;
@@ -5261,21 +5535,23 @@ impl ObliviousBuildWorkspace {
                 }
             }
             match precision {
-                GradHessPrecision::F32 => gather_vector_ordered_grads(
+                GradHessPrecision::F32 => gather_vector_ordered_grads_with_backend(
                     self.row_gh_f32.as_slice(),
                     idxs,
                     k_outputs,
                     &mut self.ordered_gh_f32.as_mut_slice()
                         [off * k_outputs..(off + range.len) * k_outputs],
                     pool,
+                    backend,
                 ),
-                GradHessPrecision::F64 => gather_vector_ordered_grads(
+                GradHessPrecision::F64 => gather_vector_ordered_grads_with_backend(
                     self.row_gh_f64.as_slice(),
                     idxs,
                     k_outputs,
                     &mut self.ordered_gh_f64.as_mut_slice()
                         [off * k_outputs..(off + range.len) * k_outputs],
                     pool,
+                    backend,
                 ),
             }
         }
@@ -5335,7 +5611,7 @@ impl ObliviousBuildWorkspace {
                 let dst_b = &mut f_bins[ci * nb * k_outputs..(ci + 1) * nb * k_outputs];
                 let dst_c = &mut f_counts[ci * nb..(ci + 1) * nb];
                 match precision {
-                    GradHessPrecision::F32 => build_vector_single_feature_direct(
+                    GradHessPrecision::F32 => build_vector_single_feature_direct_with_backend(
                         col,
                         meta,
                         idxs,
@@ -5347,8 +5623,9 @@ impl ObliviousBuildWorkspace {
                         c_sums,
                         dst_b,
                         dst_c,
+                        backend,
                     ),
-                    GradHessPrecision::F64 => build_vector_single_feature_direct(
+                    GradHessPrecision::F64 => build_vector_single_feature_direct_with_backend(
                         col,
                         meta,
                         idxs,
@@ -5360,6 +5637,7 @@ impl ObliviousBuildWorkspace {
                         c_sums,
                         dst_b,
                         dst_c,
+                        backend,
                     ),
                 }
             }
@@ -5384,6 +5662,7 @@ impl ObliviousBuildWorkspace {
                         growth,
                         reg,
                         mono,
+                        backend,
                         &mut ts,
                     )
                 }
@@ -6037,24 +6316,27 @@ impl ObliviousBuildWorkspace {
 
                 // Both children non-empty: sum smaller child directly, derive larger child via
                 // cancellation-guarded `parent - smaller` (recomputing directly on `2^20` trigger).
+                let backend = self.kernel_backend;
                 let left_smaller = n_l <= n_r;
                 let (small_range, large_range) = if left_smaller { (lr, rr) } else { (rr, lr) };
                 match precision {
-                    GradHessPrecision::F32 => sum_vector_indexed_grads(
+                    GradHessPrecision::F32 => sum_vector_indexed_grads_with_backend(
                         self.row_gh_f32.as_slice(),
                         &active_indices[small_range.as_range()],
                         k_outputs,
                         &mut self.tmp_sum_a,
                         block_size,
                         pool,
+                        backend,
                     ),
-                    GradHessPrecision::F64 => sum_vector_indexed_grads(
+                    GradHessPrecision::F64 => sum_vector_indexed_grads_with_backend(
                         self.row_gh_f64.as_slice(),
                         &active_indices[small_range.as_range()],
                         k_outputs,
                         &mut self.tmp_sum_a,
                         block_size,
                         pool,
+                        backend,
                     ),
                 }
 
@@ -6071,21 +6353,23 @@ impl ObliviousBuildWorkspace {
                 }
                 if need_large_recompute {
                     match precision {
-                        GradHessPrecision::F32 => sum_vector_indexed_grads(
+                        GradHessPrecision::F32 => sum_vector_indexed_grads_with_backend(
                             self.row_gh_f32.as_slice(),
                             &active_indices[large_range.as_range()],
                             k_outputs,
                             &mut self.tmp_sum_b,
                             block_size,
                             pool,
+                            backend,
                         ),
-                        GradHessPrecision::F64 => sum_vector_indexed_grads(
+                        GradHessPrecision::F64 => sum_vector_indexed_grads_with_backend(
                             self.row_gh_f64.as_slice(),
                             &active_indices[large_range.as_range()],
                             k_outputs,
                             &mut self.tmp_sum_b,
                             block_size,
                             pool,
+                            backend,
                         ),
                     }
                 }

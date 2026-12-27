@@ -18,7 +18,8 @@ use crate::error::{ArborError, Result};
 use crate::kernels::histogram::{
     CANCELLATION_MG_SQ_LIMIT, CANCELLATION_R2_SAFE, CANCELLATION_RATIO_LIMIT, KernelBackend,
     SubtractionStatus, check_bin_cancellation, check_bin_cancellation_exact, count_overflow_error,
-    invalid_bin_error, oob_row_error, unpack_u4_nibble,
+    invalid_bin_error, merge_histograms, oob_row_error, subtract_histograms,
+    subtract_histograms_in_place, unpack_u4_nibble,
 };
 use crate::types::{GradHess, GradHessF64, GradSample, HistBin};
 
@@ -1770,10 +1771,10 @@ mod simd_avx2 {
         __m128d, __m128i, __m256d, __m256i, _CMP_GE_OQ, _CMP_GT_OQ, _CMP_LE_OQ, _CMP_LT_OQ,
         _mm_add_pd, _mm_castsi128_ps, _mm_cvtps_pd, _mm_load_pd, _mm_loadl_epi64, _mm_loadu_ps,
         _mm_loadu_si128, _mm_setzero_pd, _mm_store_pd, _mm_storel_epi64, _mm_storeu_si128,
-        _mm256_add_epi32, _mm256_add_pd, _mm256_and_pd, _mm256_andnot_pd, _mm256_castpd_si256,
-        _mm256_castsi256_pd, _mm256_cmp_pd, _mm256_cvtps_pd, _mm256_div_pd, _mm256_loadu_pd,
-        _mm256_loadu_si256, _mm256_max_pd, _mm256_movemask_pd, _mm256_mul_pd, _mm256_or_pd,
-        _mm256_permute2f128_pd, _mm256_set1_pd, _mm256_setzero_pd, _mm256_storeu_pd,
+        _mm_sub_pd, _mm256_add_epi32, _mm256_add_pd, _mm256_and_pd, _mm256_andnot_pd,
+        _mm256_castpd_si256, _mm256_castsi256_pd, _mm256_cmp_pd, _mm256_cvtps_pd, _mm256_div_pd,
+        _mm256_loadu_pd, _mm256_loadu_si256, _mm256_max_pd, _mm256_movemask_pd, _mm256_mul_pd,
+        _mm256_or_pd, _mm256_permute2f128_pd, _mm256_set1_pd, _mm256_setzero_pd, _mm256_storeu_pd,
         _mm256_storeu_si256, _mm256_sub_pd, _mm256_unpackhi_pd, _mm256_unpacklo_pd,
     };
     use core::ops::Range;
@@ -2856,6 +2857,10 @@ mod simd_avx2 {
         counts[mfb] = mfb_cnt;
         let mfb_off = mfb * k_outputs;
         if mfb_cnt == 0 {
+            if k_outputs == 1 {
+                store_hist_1(&mut hist[mfb], _mm_setzero_pd());
+                return SubtractionStatus::Exact;
+            }
             let z = _mm256_setzero_pd();
             let mut k = 0usize;
             while k + 2 <= k_outputs {
@@ -2865,6 +2870,25 @@ mod simd_avx2 {
             if k < k_outputs {
                 store_hist_1(&mut hist[mfb_off + k], _mm_setzero_pd());
             }
+            return SubtractionStatus::Exact;
+        }
+        if k_outputs == 1 {
+            let mut s = _mm_setzero_pd();
+            for (b, &c) in counts.iter().enumerate().take(nb) {
+                if b != mfb && c > 0 {
+                    s = _mm_add_pd(s, load_hist_1(&hist[b]));
+                }
+            }
+            let p = load_hist_1(&cell_sums[0]);
+            let d = _mm_sub_pd(p, s);
+            let mut s_bin = HistBin::zero();
+            let mut d_bin = HistBin::zero();
+            store_hist_1(&mut s_bin, s);
+            store_hist_1(&mut d_bin, d);
+            if super::check_bin_cancellation(cell_sums[0], s_bin, d_bin) {
+                return SubtractionStatus::NeedsRecompute;
+            }
+            hist[mfb] = d_bin;
             return SubtractionStatus::Exact;
         }
 
@@ -5173,15 +5197,17 @@ mod simd_avx2 {
 #[cfg(target_arch = "x86_64")]
 mod simd_avx512 {
     use core::arch::x86_64::{
-        __m128d, __m128i, __m256, __m256d, __m512d, __m512i, __mmask8, _CMP_GE_OQ, _CMP_GT_OQ,
-        _CMP_LE_OQ, _CMP_LT_OQ, _mm_add_pd, _mm_castsi128_ps, _mm_cvtps_pd, _mm_load_pd,
-        _mm_loadl_epi64, _mm_loadu_ps, _mm_setzero_pd, _mm_store_pd, _mm256_add_pd,
-        _mm256_cvtps_pd, _mm256_loadu_pd, _mm256_loadu_ps, _mm256_mask_storeu_ps,
-        _mm256_maskz_loadu_ps, _mm256_setzero_pd, _mm256_storeu_pd, _mm256_storeu_ps,
-        _mm512_add_epi32, _mm512_add_pd, _mm512_andnot_pd, _mm512_div_pd, _mm512_loadu_pd,
-        _mm512_loadu_si512, _mm512_mask_storeu_pd, _mm512_maskz_loadu_pd, _mm512_mul_pd,
-        _mm512_set_epi64, _mm512_set1_pd, _mm512_setzero_pd, _mm512_storeu_pd, _mm512_storeu_si512,
-        _mm512_sub_pd,
+        __m128, __m128d, __m128i, __m256, __m256d, __m512d, __m512i, __mmask8, _CMP_GE_OQ,
+        _CMP_GT_OQ, _CMP_LE_OQ, _CMP_LT_OQ, _mm_add_pd, _mm_castsi128_ps, _mm_cvtps_pd,
+        _mm_load_pd, _mm_loadl_epi64, _mm_loadu_ps, _mm_setzero_pd, _mm_store_pd, _mm_storeu_ps,
+        _mm_sub_pd, _mm256_add_pd, _mm256_and_pd, _mm256_andnot_pd, _mm256_castpd256_pd128,
+        _mm256_cmp_pd, _mm256_cvtps_pd, _mm256_div_pd, _mm256_loadu_pd, _mm256_loadu_ps,
+        _mm256_max_pd, _mm256_movemask_pd, _mm256_mul_pd, _mm256_or_pd, _mm256_set1_pd,
+        _mm256_setzero_pd, _mm256_storeu_pd, _mm256_storeu_ps, _mm256_sub_pd, _mm512_add_epi32,
+        _mm512_add_pd, _mm512_andnot_pd, _mm512_castpd512_pd256, _mm512_div_pd,
+        _mm512_extractf64x4_pd, _mm512_loadu_pd, _mm512_loadu_si512, _mm512_maskz_loadu_pd,
+        _mm512_mul_pd, _mm512_set_epi64, _mm512_set1_pd, _mm512_setzero_pd, _mm512_storeu_pd,
+        _mm512_storeu_si512, _mm512_sub_pd,
     };
     #[cfg(not(miri))]
     use core::arch::x86_64::{
@@ -5189,10 +5215,7 @@ mod simd_avx512 {
         _mm512_permutex2var_pd,
     };
     #[cfg(miri)]
-    use core::arch::x86_64::{
-        _mm256_castps256_ps128, _mm256_cmp_pd, _mm256_extractf128_ps, _mm256_max_pd,
-        _mm256_movemask_pd, _mm512_castpd512_pd256, _mm512_extractf64x4_pd, _mm512_insertf64x4,
-    };
+    use core::arch::x86_64::{_mm256_castps256_ps128, _mm256_extractf128_ps, _mm512_insertf64x4};
     use core::ops::Range;
 
     use super::{
@@ -5285,24 +5308,70 @@ mod simd_avx512 {
         unsafe { _mm512_maskz_loadu_pd(mask, ptr) }
     }
 
+    /// Stores `n_bins` (`1..=3`) low `HistBin`s of `v` using strictly unmasked 256-bit
+    /// (`store_hist_2`) and 128-bit (`store_hist_1`) stores (zero `_mm512_mask_storeu_pd`
+    /// store-forwarding stalls).
     #[inline]
     #[target_feature(enable = "avx512f,avx512vl,avx512dq")]
-    #[allow(unsafe_code)]
-    fn mask_store_hist(
-        slice: &mut [HistBin],
-        off: usize,
+    fn store_hist_tail(slice: &mut [HistBin], off: usize, n_bins: usize, v: __m512d) {
+        debug_assert!((1..=3).contains(&n_bins));
+        let lo = _mm512_castpd512_pd256(v);
+        match n_bins {
+            1 => {
+                store_hist_1(&mut slice[off], _mm256_castpd256_pd128(lo));
+            }
+            2 => {
+                store_hist_2(slice, off, lo);
+            }
+            _ => {
+                store_hist_2(slice, off, lo);
+                let hi = _mm512_extractf64x4_pd::<1>(v);
+                store_hist_1(&mut slice[off + 2], _mm256_castpd256_pd128(hi));
+            }
+        }
+    }
+
+    /// Zeroes `n_bins` (`1..=3`) contiguous `HistBin`s with unmasked 256-bit / 128-bit stores.
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512vl,avx512dq")]
+    fn zero_hist_tail(slice: &mut [HistBin], off: usize, n_bins: usize) {
+        debug_assert!((1..=3).contains(&n_bins));
+        if n_bins >= 2 {
+            store_hist_2(slice, off, _mm256_setzero_pd());
+            if n_bins == 3 {
+                store_hist_1(&mut slice[off + 2], _mm_setzero_pd());
+            }
+        } else {
+            store_hist_1(&mut slice[off], _mm_setzero_pd());
+        }
+    }
+
+    /// Adds `n_bins` (`1..=3`) contiguous `HistBin`s from `src[src_off..]` into `dst[dst_off..]`
+    /// using strictly unmasked 256-bit / 128-bit loads and stores.
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512vl,avx512dq")]
+    fn add_hist_tail(
+        dst: &mut [HistBin],
+        dst_off: usize,
+        src: &[HistBin],
+        src_off: usize,
         n_bins: usize,
-        mask: __mmask8,
-        v: __m512d,
     ) {
-        debug_assert!(n_bins <= 4);
-        debug_assert_eq!(mask, ((1u16 << (2 * n_bins)) - 1) as __mmask8);
-        let sub = &mut slice[off..off + n_bins];
-        let ptr = sub.as_mut_ptr().cast::<f64>();
-        // SAFETY: `mask` has only the low `2 * n_bins` bits set and `sub` spans `n_bins` live
-        // writable `HistBin`s (`2 * n_bins` `f64`s), so every enabled lane lies strictly within
-        // `sub`'s live allocation and provenance.
-        unsafe { _mm512_mask_storeu_pd(ptr, mask, v) };
+        debug_assert!((1..=3).contains(&n_bins));
+        if n_bins >= 2 {
+            let sum = _mm256_add_pd(load_hist_2(dst, dst_off), load_hist_2(src, src_off));
+            store_hist_2(dst, dst_off, sum);
+            if n_bins == 3 {
+                let s1 = _mm_add_pd(
+                    load_hist_1(&dst[dst_off + 2]),
+                    load_hist_1(&src[src_off + 2]),
+                );
+                store_hist_1(&mut dst[dst_off + 2], s1);
+            }
+        } else {
+            let s1 = _mm_add_pd(load_hist_1(&dst[dst_off]), load_hist_1(&src[src_off]));
+            store_hist_1(&mut dst[dst_off], s1);
+        }
     }
 
     #[inline]
@@ -5358,14 +5427,21 @@ mod simd_avx512 {
     #[inline]
     #[target_feature(enable = "avx512f,avx512vl,avx512dq")]
     #[allow(unsafe_code)]
-    fn maskz_load_gh_f32_3_widen(slice: &[GradHess], off: usize) -> __m512d {
-        let sub = &slice[off..off + 3];
+    fn load_gh_f32_ps2(slice: &[GradHess], off: usize) -> __m128 {
+        let sub = &slice[off..off + 2];
         let ptr = sub.as_ptr().cast::<f32>();
-        // SAFETY: mask `0x3F` has only the low 6 bits set (`6 * 4 = 24` bytes) and `sub` spans
-        // 3 live initialized `GradHess` elements (24 bytes), so every enabled lane lies strictly
-        // within `sub`'s live allocation and provenance.
-        let v = unsafe { _mm256_maskz_loadu_ps(0x3F, ptr) };
-        cvtps_pd_512(v)
+        // SAFETY: `sub` spans 2 initialized `GradHess` elements (4 `f32`s = 16B provenance).
+        unsafe { _mm_loadu_ps(ptr) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512vl,avx512dq")]
+    #[allow(unsafe_code)]
+    fn store_gh_f32_ps2(slice: &mut [GradHess], off: usize, v: __m128) {
+        let sub = &mut slice[off..off + 2];
+        let ptr = sub.as_mut_ptr().cast::<f32>();
+        // SAFETY: `sub` spans 2 writable `GradHess` elements (4 `f32`s = 16B provenance).
+        unsafe { _mm_storeu_ps(ptr, v) };
     }
 
     #[inline]
@@ -5391,30 +5467,19 @@ mod simd_avx512 {
     #[inline]
     #[target_feature(enable = "avx512f,avx512vl,avx512dq")]
     #[allow(unsafe_code)]
-    fn maskz_load_gh_f32_ps3(slice: &[GradHess], off: usize) -> __m256 {
-        let sub = &slice[off..off + 3];
-        let ptr = sub.as_ptr().cast::<f32>();
-        // SAFETY: mask `0x3F` enables strictly 6 `f32`s (24B) within `sub`'s 3 `GradHess` (24B) provenance.
-        unsafe { _mm256_maskz_loadu_ps(0x3F, ptr) }
-    }
-
-    #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,avx512dq")]
-    #[allow(unsafe_code)]
-    fn mask_store_gh_f32_ps3(slice: &mut [GradHess], off: usize, v: __m256) {
-        let sub = &mut slice[off..off + 3];
-        let ptr = sub.as_mut_ptr().cast::<f32>();
-        // SAFETY: mask `0x3F` enables strictly 6 `f32`s (24B) within `sub`'s 3 `GradHess` (24B) provenance.
-        unsafe { _mm256_mask_storeu_ps(ptr, 0x3F, v) };
-    }
-
-    #[inline]
-    #[target_feature(enable = "avx512f,avx512vl,avx512dq")]
-    #[allow(unsafe_code)]
     fn load_gh_f64_1(gh: &GradHessF64) -> __m128d {
         let ptr = core::ptr::from_ref(gh).cast::<f64>();
         // SAFETY: `gh` is a live 16-byte aligned shared reference to `GradHessF64` (16B provenance).
         unsafe { _mm_load_pd(ptr) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512vl,avx512dq")]
+    #[allow(unsafe_code)]
+    fn store_gh_f64_1(gh: &mut GradHessF64, v: __m128d) {
+        let ptr = core::ptr::from_mut(gh).cast::<f64>();
+        // SAFETY: `gh` is a live 16-byte aligned exclusive reference to `GradHessF64` (16B provenance).
+        unsafe { _mm_store_pd(ptr, v) };
     }
 
     #[inline]
@@ -5425,6 +5490,16 @@ mod simd_avx512 {
         let ptr = sub.as_ptr().cast::<f64>();
         // SAFETY: `sub` spans 2 initialized `GradHessF64` elements (32B provenance).
         unsafe { _mm256_loadu_pd(ptr) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512vl,avx512dq")]
+    #[allow(unsafe_code)]
+    fn store_gh_f64_2(slice: &mut [GradHessF64], off: usize, v: __m256d) {
+        let sub = &mut slice[off..off + 2];
+        let ptr = sub.as_mut_ptr().cast::<f64>();
+        // SAFETY: `sub` spans 2 writable `GradHessF64` elements (32B provenance).
+        unsafe { _mm256_storeu_pd(ptr, v) };
     }
 
     #[inline]
@@ -5450,21 +5525,19 @@ mod simd_avx512 {
     #[inline]
     #[target_feature(enable = "avx512f,avx512vl,avx512dq")]
     #[allow(unsafe_code)]
-    fn maskz_load_gh_f64_3(slice: &[GradHessF64], off: usize) -> __m512d {
-        let sub = &slice[off..off + 3];
-        let ptr = sub.as_ptr().cast::<f64>();
-        // SAFETY: mask `0x3F` enables strictly 6 `f64`s (48B) within `sub`'s 3 `GradHessF64` (48B) provenance.
-        unsafe { _mm512_maskz_loadu_pd(0x3F, ptr) }
+    fn load_f64x4(src: &[f64; 4]) -> __m256d {
+        let ptr = src.as_ptr();
+        // SAFETY: `src` is a live shared array of 4 `f64`s (32B provenance).
+        unsafe { _mm256_loadu_pd(ptr) }
     }
 
     #[inline]
     #[target_feature(enable = "avx512f,avx512vl,avx512dq")]
     #[allow(unsafe_code)]
-    fn mask_store_gh_f64_3(slice: &mut [GradHessF64], off: usize, v: __m512d) {
-        let sub = &mut slice[off..off + 3];
-        let ptr = sub.as_mut_ptr().cast::<f64>();
-        // SAFETY: mask `0x3F` enables strictly 6 `f64`s (48B) within `sub`'s 3 `GradHessF64` (48B) provenance.
-        unsafe { _mm512_mask_storeu_pd(ptr, 0x3F, v) };
+    fn store_f64x4(dst: &mut [f64; 4], v: __m256d) {
+        let ptr = dst.as_mut_ptr();
+        // SAFETY: `dst` is a live mutable array of 4 `f64`s (32B writable provenance).
+        unsafe { _mm256_storeu_pd(ptr, v) };
     }
 
     #[inline]
@@ -5642,8 +5715,11 @@ mod simd_avx512 {
         match k_outputs {
             3 => {
                 for (pos, &r) in indices.iter().enumerate() {
-                    let v = maskz_load_gh_f32_ps3(row_gh, (r as usize) * 3);
-                    mask_store_gh_f32_ps3(out_ordered, pos * 3, v);
+                    let s = (r as usize) * 3;
+                    let d = pos * 3;
+                    let v01 = load_gh_f32_ps2(row_gh, s);
+                    store_gh_f32_ps2(out_ordered, d, v01);
+                    out_ordered[d + 2] = row_gh[s + 2];
                 }
             }
             4 => {
@@ -5657,9 +5733,10 @@ mod simd_avx512 {
                     let s = (r as usize) * 7;
                     let d = pos * 7;
                     let v0 = load_gh_f32_ps4(row_gh, s);
-                    let v1 = maskz_load_gh_f32_ps3(row_gh, s + 4);
+                    let v1 = load_gh_f32_ps2(row_gh, s + 4);
                     store_gh_f32_ps4(out_ordered, d, v0);
-                    mask_store_gh_f32_ps3(out_ordered, d + 4, v1);
+                    store_gh_f32_ps2(out_ordered, d + 4, v1);
+                    out_ordered[d + 6] = row_gh[s + 6];
                 }
             }
             _ => super::simd_avx2::gather_f32(row_gh, indices, k_outputs, out_ordered),
@@ -5676,8 +5753,12 @@ mod simd_avx512 {
         match k_outputs {
             3 => {
                 for (pos, &r) in indices.iter().enumerate() {
-                    let v = maskz_load_gh_f64_3(row_gh, (r as usize) * 3);
-                    mask_store_gh_f64_3(out_ordered, pos * 3, v);
+                    let s = (r as usize) * 3;
+                    let d = pos * 3;
+                    let v01 = load_gh_f64_2(row_gh, s);
+                    let v2 = load_gh_f64_1(&row_gh[s + 2]);
+                    store_gh_f64_2(out_ordered, d, v01);
+                    store_gh_f64_1(&mut out_ordered[d + 2], v2);
                 }
             }
             4 => {
@@ -5691,9 +5772,11 @@ mod simd_avx512 {
                     let s = (r as usize) * 7;
                     let d = pos * 7;
                     let v0 = load_gh_f64_4(row_gh, s);
-                    let v1 = maskz_load_gh_f64_3(row_gh, s + 4);
+                    let v1 = load_gh_f64_2(row_gh, s + 4);
+                    let v2 = load_gh_f64_1(&row_gh[s + 6]);
                     store_gh_f64_4(out_ordered, d, v0);
-                    mask_store_gh_f64_3(out_ordered, d + 4, v1);
+                    store_gh_f64_2(out_ordered, d + 4, v1);
+                    store_gh_f64_1(&mut out_ordered[d + 6], v2);
                 }
             }
             _ => super::simd_avx2::gather_f64(row_gh, indices, k_outputs, out_ordered),
@@ -5737,12 +5820,17 @@ mod simd_avx512 {
                     store_hist_2(out_sums, 0, _mm256_add_pd(cur, a0));
                 }
                 3 => {
-                    let mut a = _mm512_setzero_pd();
+                    let mut a01 = _mm256_setzero_pd();
+                    let mut a2 = _mm_setzero_pd();
                     for pos in s..e {
-                        a = _mm512_add_pd(a, maskz_load_gh_f32_3_widen(ordered_gh, pos * 3));
+                        let off = pos * 3;
+                        a01 = _mm256_add_pd(a01, load_gh_f32_2_widen(ordered_gh, off));
+                        a2 = _mm_add_pd(a2, load_gh_f32_1_widen(&ordered_gh[off + 2]));
                     }
-                    let cur = maskz_load_hist(out_sums, 0, 3, 0x3F);
-                    mask_store_hist(out_sums, 0, 3, 0x3F, _mm512_add_pd(cur, a));
+                    let c01 = load_hist_2(out_sums, 0);
+                    let c2 = load_hist_1(&out_sums[2]);
+                    store_hist_2(out_sums, 0, _mm256_add_pd(c01, a01));
+                    store_hist_1(&mut out_sums[2], _mm_add_pd(c2, a2));
                 }
                 4 => {
                     let mut a = _mm512_setzero_pd();
@@ -5753,17 +5841,21 @@ mod simd_avx512 {
                     store_hist_4(out_sums, 0, _mm512_add_pd(cur, a));
                 }
                 7 => {
-                    let mut a0 = _mm512_setzero_pd();
-                    let mut a1 = _mm512_setzero_pd();
+                    let mut a03 = _mm512_setzero_pd();
+                    let mut a45 = _mm256_setzero_pd();
+                    let mut a6 = _mm_setzero_pd();
                     for pos in s..e {
                         let off = pos * 7;
-                        a0 = _mm512_add_pd(a0, load_gh_f32_4_widen(ordered_gh, off));
-                        a1 = _mm512_add_pd(a1, maskz_load_gh_f32_3_widen(ordered_gh, off + 4));
+                        a03 = _mm512_add_pd(a03, load_gh_f32_4_widen(ordered_gh, off));
+                        a45 = _mm256_add_pd(a45, load_gh_f32_2_widen(ordered_gh, off + 4));
+                        a6 = _mm_add_pd(a6, load_gh_f32_1_widen(&ordered_gh[off + 6]));
                     }
-                    let c0 = load_hist_4(out_sums, 0);
-                    let c1 = maskz_load_hist(out_sums, 4, 3, 0x3F);
-                    store_hist_4(out_sums, 0, _mm512_add_pd(c0, a0));
-                    mask_store_hist(out_sums, 4, 3, 0x3F, _mm512_add_pd(c1, a1));
+                    let c03 = load_hist_4(out_sums, 0);
+                    let c45 = load_hist_2(out_sums, 4);
+                    let c6 = load_hist_1(&out_sums[6]);
+                    store_hist_4(out_sums, 0, _mm512_add_pd(c03, a03));
+                    store_hist_2(out_sums, 4, _mm256_add_pd(c45, a45));
+                    store_hist_1(&mut out_sums[6], _mm_add_pd(c6, a6));
                 }
                 _ => {
                     let mut k = 0usize;
@@ -5781,15 +5873,17 @@ mod simd_avx512 {
                     }
                     let rem = k_outputs - k;
                     if rem == 3 {
-                        let mut acc = _mm512_setzero_pd();
+                        let mut a01 = _mm256_setzero_pd();
+                        let mut a2 = _mm_setzero_pd();
                         for pos in s..e {
-                            acc = _mm512_add_pd(
-                                acc,
-                                maskz_load_gh_f32_3_widen(ordered_gh, pos * k_outputs + k),
-                            );
+                            let off = pos * k_outputs + k;
+                            a01 = _mm256_add_pd(a01, load_gh_f32_2_widen(ordered_gh, off));
+                            a2 = _mm_add_pd(a2, load_gh_f32_1_widen(&ordered_gh[off + 2]));
                         }
-                        let cur = maskz_load_hist(out_sums, k, 3, 0x3F);
-                        mask_store_hist(out_sums, k, 3, 0x3F, _mm512_add_pd(cur, acc));
+                        let c01 = load_hist_2(out_sums, k);
+                        let c2 = load_hist_1(&out_sums[k + 2]);
+                        store_hist_2(out_sums, k, _mm256_add_pd(c01, a01));
+                        store_hist_1(&mut out_sums[k + 2], _mm_add_pd(c2, a2));
                     } else if rem == 2 {
                         let mut acc = _mm256_setzero_pd();
                         for pos in s..e {
@@ -5845,12 +5939,17 @@ mod simd_avx512 {
             }
             let rem = k_outputs - k;
             if rem == 3 {
-                let mut acc = _mm512_setzero_pd();
+                let mut a01 = _mm256_setzero_pd();
+                let mut a2 = _mm_setzero_pd();
                 for pos in s..e {
-                    acc = _mm512_add_pd(acc, maskz_load_gh_f64_3(ordered_gh, pos * k_outputs + k));
+                    let off = pos * k_outputs + k;
+                    a01 = _mm256_add_pd(a01, load_gh_f64_2(ordered_gh, off));
+                    a2 = _mm_add_pd(a2, load_gh_f64_1(&ordered_gh[off + 2]));
                 }
-                let cur = maskz_load_hist(out_sums, k, 3, 0x3F);
-                mask_store_hist(out_sums, k, 3, 0x3F, _mm512_add_pd(cur, acc));
+                let c01 = load_hist_2(out_sums, k);
+                let c2 = load_hist_1(&out_sums[k + 2]);
+                store_hist_2(out_sums, k, _mm256_add_pd(c01, a01));
+                store_hist_1(&mut out_sums[k + 2], _mm_add_pd(c2, a2));
             } else if rem == 2 {
                 let mut acc = _mm256_setzero_pd();
                 for pos in s..e {
@@ -5889,12 +5988,17 @@ mod simd_avx512 {
             let e = (s + bs).min(len);
             match k_outputs {
                 3 => {
-                    let mut a = _mm512_setzero_pd();
+                    let mut a01 = _mm256_setzero_pd();
+                    let mut a2 = _mm_setzero_pd();
                     for &r in &indices[s..e] {
-                        a = _mm512_add_pd(a, maskz_load_gh_f32_3_widen(row_gh, (r as usize) * 3));
+                        let off = (r as usize) * 3;
+                        a01 = _mm256_add_pd(a01, load_gh_f32_2_widen(row_gh, off));
+                        a2 = _mm_add_pd(a2, load_gh_f32_1_widen(&row_gh[off + 2]));
                     }
-                    let cur = maskz_load_hist(out_sums, 0, 3, 0x3F);
-                    mask_store_hist(out_sums, 0, 3, 0x3F, _mm512_add_pd(cur, a));
+                    let c01 = load_hist_2(out_sums, 0);
+                    let c2 = load_hist_1(&out_sums[2]);
+                    store_hist_2(out_sums, 0, _mm256_add_pd(c01, a01));
+                    store_hist_1(&mut out_sums[2], _mm_add_pd(c2, a2));
                 }
                 4 => {
                     let mut a = _mm512_setzero_pd();
@@ -5905,17 +6009,21 @@ mod simd_avx512 {
                     store_hist_4(out_sums, 0, _mm512_add_pd(cur, a));
                 }
                 7 => {
-                    let mut a0 = _mm512_setzero_pd();
-                    let mut a1 = _mm512_setzero_pd();
+                    let mut a03 = _mm512_setzero_pd();
+                    let mut a45 = _mm256_setzero_pd();
+                    let mut a6 = _mm_setzero_pd();
                     for &r in &indices[s..e] {
                         let off = (r as usize) * 7;
-                        a0 = _mm512_add_pd(a0, load_gh_f32_4_widen(row_gh, off));
-                        a1 = _mm512_add_pd(a1, maskz_load_gh_f32_3_widen(row_gh, off + 4));
+                        a03 = _mm512_add_pd(a03, load_gh_f32_4_widen(row_gh, off));
+                        a45 = _mm256_add_pd(a45, load_gh_f32_2_widen(row_gh, off + 4));
+                        a6 = _mm_add_pd(a6, load_gh_f32_1_widen(&row_gh[off + 6]));
                     }
-                    let c0 = load_hist_4(out_sums, 0);
-                    let c1 = maskz_load_hist(out_sums, 4, 3, 0x3F);
-                    store_hist_4(out_sums, 0, _mm512_add_pd(c0, a0));
-                    mask_store_hist(out_sums, 4, 3, 0x3F, _mm512_add_pd(c1, a1));
+                    let c03 = load_hist_4(out_sums, 0);
+                    let c45 = load_hist_2(out_sums, 4);
+                    let c6 = load_hist_1(&out_sums[6]);
+                    store_hist_4(out_sums, 0, _mm512_add_pd(c03, a03));
+                    store_hist_2(out_sums, 4, _mm256_add_pd(c45, a45));
+                    store_hist_1(&mut out_sums[6], _mm_add_pd(c6, a6));
                 }
                 _ => {
                     let mut k = 0usize;
@@ -5933,15 +6041,17 @@ mod simd_avx512 {
                     }
                     let rem = k_outputs - k;
                     if rem == 3 {
-                        let mut acc = _mm512_setzero_pd();
+                        let mut a01 = _mm256_setzero_pd();
+                        let mut a2 = _mm_setzero_pd();
                         for &r in &indices[s..e] {
-                            acc = _mm512_add_pd(
-                                acc,
-                                maskz_load_gh_f32_3_widen(row_gh, (r as usize) * k_outputs + k),
-                            );
+                            let off = (r as usize) * k_outputs + k;
+                            a01 = _mm256_add_pd(a01, load_gh_f32_2_widen(row_gh, off));
+                            a2 = _mm_add_pd(a2, load_gh_f32_1_widen(&row_gh[off + 2]));
                         }
-                        let cur = maskz_load_hist(out_sums, k, 3, 0x3F);
-                        mask_store_hist(out_sums, k, 3, 0x3F, _mm512_add_pd(cur, acc));
+                        let c01 = load_hist_2(out_sums, k);
+                        let c2 = load_hist_1(&out_sums[k + 2]);
+                        store_hist_2(out_sums, k, _mm256_add_pd(c01, a01));
+                        store_hist_1(&mut out_sums[k + 2], _mm_add_pd(c2, a2));
                     } else if rem == 2 {
                         let mut acc = _mm256_setzero_pd();
                         for &r in &indices[s..e] {
@@ -5998,15 +6108,17 @@ mod simd_avx512 {
             }
             let rem = k_outputs - k;
             if rem == 3 {
-                let mut acc = _mm512_setzero_pd();
+                let mut a01 = _mm256_setzero_pd();
+                let mut a2 = _mm_setzero_pd();
                 for &r in &indices[s..e] {
-                    acc = _mm512_add_pd(
-                        acc,
-                        maskz_load_gh_f64_3(row_gh, (r as usize) * k_outputs + k),
-                    );
+                    let off = (r as usize) * k_outputs + k;
+                    a01 = _mm256_add_pd(a01, load_gh_f64_2(row_gh, off));
+                    a2 = _mm_add_pd(a2, load_gh_f64_1(&row_gh[off + 2]));
                 }
-                let cur = maskz_load_hist(out_sums, k, 3, 0x3F);
-                mask_store_hist(out_sums, k, 3, 0x3F, _mm512_add_pd(cur, acc));
+                let c01 = load_hist_2(out_sums, k);
+                let c2 = load_hist_1(&out_sums[k + 2]);
+                store_hist_2(out_sums, k, _mm256_add_pd(c01, a01));
+                store_hist_1(&mut out_sums[k + 2], _mm_add_pd(c2, a2));
             } else if rem == 2 {
                 let mut acc = _mm256_setzero_pd();
                 for &r in &indices[s..e] {
@@ -6068,10 +6180,13 @@ mod simd_avx512 {
         off: usize,
     ) {
         counts[bin] += 1;
-        let g = maskz_load_gh_f32_3_widen(gh, off);
+        let g01 = load_gh_f32_2_widen(gh, off);
+        let g2 = load_gh_f32_1_widen(&gh[off + 2]);
         let bo = bin * 3;
-        let h = maskz_load_hist(hist, bo, 3, 0x3F);
-        mask_store_hist(hist, bo, 3, 0x3F, _mm512_add_pd(h, g));
+        let h01 = load_hist_2(hist, bo);
+        let h2 = load_hist_1(&hist[bo + 2]);
+        store_hist_2(hist, bo, _mm256_add_pd(h01, g01));
+        store_hist_1(&mut hist[bo + 2], _mm_add_pd(h2, g2));
     }
 
     #[inline]
@@ -6100,13 +6215,16 @@ mod simd_avx512 {
         off: usize,
     ) {
         counts[bin] += 1;
-        let g0 = load_gh_f32_4_widen(gh, off);
-        let g1 = maskz_load_gh_f32_3_widen(gh, off + 4);
+        let g03 = load_gh_f32_4_widen(gh, off);
+        let g45 = load_gh_f32_2_widen(gh, off + 4);
+        let g6 = load_gh_f32_1_widen(&gh[off + 6]);
         let bo = bin * 7;
-        let h0 = load_hist_4(hist, bo);
-        let h1 = maskz_load_hist(hist, bo + 4, 3, 0x3F);
-        store_hist_4(hist, bo, _mm512_add_pd(h0, g0));
-        mask_store_hist(hist, bo + 4, 3, 0x3F, _mm512_add_pd(h1, g1));
+        let h03 = load_hist_4(hist, bo);
+        let h45 = load_hist_2(hist, bo + 4);
+        let h6 = load_hist_1(&hist[bo + 6]);
+        store_hist_4(hist, bo, _mm512_add_pd(h03, g03));
+        store_hist_2(hist, bo + 4, _mm256_add_pd(h45, g45));
+        store_hist_1(&mut hist[bo + 6], _mm_add_pd(h6, g6));
     }
 
     #[inline]
@@ -6130,9 +6248,12 @@ mod simd_avx512 {
         }
         let rem = k_outputs - k;
         if rem == 3 {
-            let g = maskz_load_gh_f32_3_widen(gh, off + k);
-            let h = maskz_load_hist(hist, bo + k, 3, 0x3F);
-            mask_store_hist(hist, bo + k, 3, 0x3F, _mm512_add_pd(h, g));
+            let g01 = load_gh_f32_2_widen(gh, off + k);
+            let g2 = load_gh_f32_1_widen(&gh[off + k + 2]);
+            let h01 = load_hist_2(hist, bo + k);
+            let h2 = load_hist_1(&hist[bo + k + 2]);
+            store_hist_2(hist, bo + k, _mm256_add_pd(h01, g01));
+            store_hist_1(&mut hist[bo + k + 2], _mm_add_pd(h2, g2));
         } else if rem == 2 {
             let g = load_gh_f32_2_widen(gh, off + k);
             let h = load_hist_2(hist, bo + k);
@@ -6185,9 +6306,12 @@ mod simd_avx512 {
         }
         let rem = k_outputs - k;
         if rem == 3 {
-            let g = maskz_load_gh_f64_3(gh, off + k);
-            let h = maskz_load_hist(hist, bo + k, 3, 0x3F);
-            mask_store_hist(hist, bo + k, 3, 0x3F, _mm512_add_pd(h, g));
+            let g01 = load_gh_f64_2(gh, off + k);
+            let g2 = load_gh_f64_1(&gh[off + k + 2]);
+            let h01 = load_hist_2(hist, bo + k);
+            let h2 = load_hist_1(&hist[bo + k + 2]);
+            store_hist_2(hist, bo + k, _mm256_add_pd(h01, g01));
+            store_hist_1(&mut hist[bo + k + 2], _mm_add_pd(h2, g2));
         } else if rem == 2 {
             let g = load_gh_f64_2(gh, off + k);
             let h = load_hist_2(hist, bo + k);
@@ -6260,6 +6384,10 @@ mod simd_avx512 {
         counts[mfb] = mfb_cnt;
         let mfb_off = mfb * k_outputs;
         if mfb_cnt == 0 {
+            if k_outputs == 1 {
+                store_hist_1(&mut hist[mfb], _mm_setzero_pd());
+                return SubtractionStatus::Exact;
+            }
             let z = _mm512_setzero_pd();
             let mut k = 0usize;
             while k + 4 <= k_outputs {
@@ -6268,9 +6396,27 @@ mod simd_avx512 {
             }
             let rem = k_outputs - k;
             if rem > 0 {
-                let m = ((1u16 << (2 * rem)) - 1) as __mmask8;
-                mask_store_hist(hist, mfb_off + k, rem, m, z);
+                zero_hist_tail(hist, mfb_off + k, rem);
             }
+            return SubtractionStatus::Exact;
+        }
+        if k_outputs == 1 {
+            let mut s = _mm_setzero_pd();
+            for (b, &c) in counts.iter().enumerate().take(nb) {
+                if b != mfb && c > 0 {
+                    s = _mm_add_pd(s, load_hist_1(&hist[b]));
+                }
+            }
+            let p = load_hist_1(&cell_sums[0]);
+            let d = _mm_sub_pd(p, s);
+            let mut s_bin = HistBin::zero();
+            let mut d_bin = HistBin::zero();
+            store_hist_1(&mut s_bin, s);
+            store_hist_1(&mut d_bin, d);
+            if super::check_bin_cancellation(cell_sums[0], s_bin, d_bin) {
+                return SubtractionStatus::NeedsRecompute;
+            }
+            hist[mfb] = d_bin;
             return SubtractionStatus::Exact;
         }
 
@@ -6352,12 +6498,12 @@ mod simd_avx512 {
             if lo_bins == 4 {
                 store_hist_4(hist, mfb_off + k_base, d_lo);
             } else {
-                mask_store_hist(hist, mfb_off + k_base, lo_bins, lo_mask, d_lo);
+                store_hist_tail(hist, mfb_off + k_base, lo_bins, d_lo);
             }
             if hi_bins == 4 {
                 store_hist_4(hist, mfb_off + k_base + 4, d_hi);
             } else if hi_bins > 0 {
-                mask_store_hist(hist, mfb_off + k_base + 4, hi_bins, hi_mask, d_hi);
+                store_hist_tail(hist, mfb_off + k_base + 4, hi_bins, d_hi);
             }
             k_base += n;
         }
@@ -7435,12 +7581,7 @@ mod simd_avx512 {
         }
         let rem = total - i;
         if rem > 0 {
-            let m = ((1u16 << (2 * rem)) - 1) as __mmask8;
-            let sum = _mm512_add_pd(
-                maskz_load_hist(dst_bins, i, rem, m),
-                maskz_load_hist(src_bins, i, rem, m),
-            );
-            mask_store_hist(dst_bins, i, rem, m, sum);
+            add_hist_tail(dst_bins, i, src_bins, i, rem);
         }
         Ok(())
     }
@@ -7514,12 +7655,12 @@ mod simd_avx512 {
         if lo_bins == 4 {
             store_hist_4(out, off, d_lo);
         } else {
-            mask_store_hist(out, off, lo_bins, lo_mask, d_lo);
+            store_hist_tail(out, off, lo_bins, d_lo);
         }
         if hi_bins == 4 {
             store_hist_4(out, off + 4, d_hi);
         } else if hi_bins > 0 {
-            mask_store_hist(out, off + 4, hi_bins, hi_mask, d_hi);
+            store_hist_tail(out, off + 4, hi_bins, d_hi);
         }
         true
     }
@@ -7590,12 +7731,12 @@ mod simd_avx512 {
         if lo_bins == 4 {
             store_hist_4(parent_io, off, d_lo);
         } else {
-            mask_store_hist(parent_io, off, lo_bins, lo_mask, d_lo);
+            store_hist_tail(parent_io, off, lo_bins, d_lo);
         }
         if hi_bins == 4 {
             store_hist_4(parent_io, off + 4, d_hi);
         } else if hi_bins > 0 {
-            mask_store_hist(parent_io, off + 4, hi_bins, hi_mask, d_hi);
+            store_hist_tail(parent_io, off + 4, hi_bins, d_hi);
         }
         true
     }
@@ -7627,8 +7768,7 @@ mod simd_avx512 {
                 }
                 let rem = k_outputs - k;
                 if rem > 0 {
-                    let m = ((1u16 << (2 * rem)) - 1) as __mmask8;
-                    mask_store_hist(out_bins, off + k, rem, m, z);
+                    zero_hist_tail(out_bins, off + k, rem);
                 }
             } else {
                 let mut k = 0usize;
@@ -7668,8 +7808,7 @@ mod simd_avx512 {
                 }
                 let rem = k_outputs - k;
                 if rem > 0 {
-                    let m = ((1u16 << (2 * rem)) - 1) as __mmask8;
-                    mask_store_hist(parent_io_bins, off + k, rem, m, z);
+                    zero_hist_tail(parent_io_bins, off + k, rem);
                 }
             } else {
                 let mut k = 0usize;
@@ -8320,12 +8459,7 @@ mod simd_avx512 {
                 }
                 let rem = k_outputs - k;
                 if rem > 0 {
-                    let m = ((1u16 << (2 * rem)) - 1) as __mmask8;
-                    let s = _mm512_add_pd(
-                        maskz_load_hist(&left_sums, k, rem, m),
-                        maskz_load_hist(hist, bo + k, rem, m),
-                    );
-                    mask_store_hist(&mut left_sums, k, rem, m, s);
+                    add_hist_tail(&mut left_sums, k, hist, bo + k, rem);
                 }
                 fin_l_cnt = fin_l_cnt.saturating_add(c);
                 if fin_l_cnt < eff_min_samples {
@@ -8364,12 +8498,7 @@ mod simd_avx512 {
                 }
                 let rem = k_outputs - k;
                 if rem > 0 {
-                    let m = ((1u16 << (2 * rem)) - 1) as __mmask8;
-                    let s = _mm512_add_pd(
-                        maskz_load_hist(&left_sums, k, rem, m),
-                        maskz_load_hist(hist, bo + k, rem, m),
-                    );
-                    mask_store_hist(&mut left_sums, k, rem, m, s);
+                    add_hist_tail(&mut left_sums, k, hist, bo + k, rem);
                 }
                 fin_l_cnt = fin_l_cnt.saturating_add(c);
                 if fin_l_cnt == 0 || fin_l_cnt >= total_fin_cnt {
@@ -8522,6 +8651,140 @@ mod simd_avx512 {
         }
     }
 
+    /// 4-wide 256-bit fast non-cancellation proof (`1` = guaranteed OK) for partial flushes
+    /// (`cnt * K <= 4`) without ZMM transitions or 512-bit divider pressure.
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512vl,avx512dq")]
+    fn fast_cancel_ok_4_256(
+        pg: __m256d,
+        ph: __m256d,
+        bg: __m256d,
+        dg: __m256d,
+        dh: __m256d,
+    ) -> i32 {
+        let sign_mask = _mm256_set1_pd(-0.0);
+        let inf = _mm256_set1_pd(f64::INFINITY);
+        let zero = _mm256_setzero_pd();
+        let ratio = _mm256_set1_pd(CANCELLATION_RATIO_LIMIT);
+        let r2_safe = _mm256_set1_pd(CANCELLATION_R2_SAFE);
+        let mg_lim = _mm256_set1_pd(CANCELLATION_MG_SQ_LIMIT);
+        let min_pos = _mm256_set1_pd(f64::MIN_POSITIVE);
+
+        let abs_dg = _mm256_andnot_pd(sign_mask, dg);
+        let abs_dh = _mm256_andnot_pd(sign_mask, dh);
+        let fin_ok = _mm256_and_pd(
+            _mm256_cmp_pd::<_CMP_LT_OQ>(abs_dg, inf),
+            _mm256_cmp_pd::<_CMP_LT_OQ>(abs_dh, inf),
+        );
+        let hess_nonneg = _mm256_cmp_pd::<_CMP_GE_OQ>(dh, zero);
+        let hess_ratio_ok = _mm256_cmp_pd::<_CMP_LE_OQ>(ph, _mm256_mul_pd(ratio, dh));
+
+        let mg = _mm256_max_pd(
+            _mm256_andnot_pd(sign_mask, pg),
+            _mm256_andnot_pd(sign_mask, bg),
+        );
+        let grad_lin_ok = _mm256_cmp_pd::<_CMP_LE_OQ>(mg, _mm256_mul_pd(ratio, abs_dg));
+        let grad_sq_ok = _mm256_and_pd(
+            _mm256_and_pd(
+                _mm256_cmp_pd::<_CMP_LE_OQ>(mg, mg_lim),
+                _mm256_cmp_pd::<_CMP_GE_OQ>(dh, min_pos),
+            ),
+            _mm256_cmp_pd::<_CMP_LE_OQ>(_mm256_mul_pd(mg, mg), _mm256_mul_pd(r2_safe, dh)),
+        );
+        let ok = _mm256_and_pd(
+            _mm256_and_pd(fin_ok, hess_nonneg),
+            _mm256_and_pd(hess_ratio_ok, _mm256_or_pd(grad_lin_ok, grad_sq_ok)),
+        );
+        _mm256_movemask_pd(ok)
+    }
+
+    /// 4-wide 256-bit non-FMA gain evaluator (`0`-ULP exact) for partial flushes (`cnt * K <= 4`).
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512vl,avx512dq")]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_4_lanes_gain_256(
+        gl: __m256d,
+        hl: __m256d,
+        gr: __m256d,
+        hr: __m256d,
+        p_gain: __m256d,
+        active_mask: i32,
+        min_child_weight: f64,
+        reg_lambda: f64,
+    ) -> (i32, [f64; 4]) {
+        let sign_mask = _mm256_set1_pd(-0.0);
+        let inf = _mm256_set1_pd(f64::INFINITY);
+        let zero = _mm256_setzero_pd();
+        let min_w = _mm256_set1_pd(min_child_weight);
+        let lam = _mm256_set1_pd(reg_lambda);
+
+        let fin_l = _mm256_and_pd(
+            _mm256_cmp_pd::<_CMP_LT_OQ>(_mm256_andnot_pd(sign_mask, gl), inf),
+            _mm256_cmp_pd::<_CMP_LT_OQ>(_mm256_andnot_pd(sign_mask, hl), inf),
+        );
+        let fin_r = _mm256_and_pd(
+            _mm256_cmp_pd::<_CMP_LT_OQ>(_mm256_andnot_pd(sign_mask, gr), inf),
+            _mm256_cmp_pd::<_CMP_LT_OQ>(_mm256_andnot_pd(sign_mask, hr), inf),
+        );
+        let h_ok = _mm256_and_pd(
+            _mm256_and_pd(
+                _mm256_cmp_pd::<_CMP_GT_OQ>(hl, zero),
+                _mm256_cmp_pd::<_CMP_GT_OQ>(hr, zero),
+            ),
+            _mm256_and_pd(
+                _mm256_cmp_pd::<_CMP_GE_OQ>(hl, min_w),
+                _mm256_cmp_pd::<_CMP_GE_OQ>(hr, min_w),
+            ),
+        );
+        let dl = _mm256_add_pd(hl, lam);
+        let dr = _mm256_add_pd(hr, lam);
+        let d_ok = _mm256_and_pd(
+            _mm256_cmp_pd::<_CMP_GT_OQ>(dl, zero),
+            _mm256_cmp_pd::<_CMP_GT_OQ>(dr, zero),
+        );
+        let mut valid_mask = _mm256_movemask_pd(_mm256_and_pd(
+            _mm256_and_pd(fin_l, fin_r),
+            _mm256_and_pd(h_ok, d_ok),
+        )) & active_mask;
+        if valid_mask == 0 {
+            return (0, [0.0; 4]);
+        }
+
+        let tiny = _mm256_set1_pd(1e-150);
+        let tiny_mask = _mm256_movemask_pd(_mm256_or_pd(
+            _mm256_cmp_pd::<_CMP_LT_OQ>(dl, tiny),
+            _mm256_cmp_pd::<_CMP_LT_OQ>(dr, tiny),
+        )) & valid_mask;
+        if tiny_mask != 0 {
+            let mut gl_a = [0.0; 4];
+            let mut dl_a = [0.0; 4];
+            let mut gr_a = [0.0; 4];
+            let mut dr_a = [0.0; 4];
+            store_f64x4(&mut gl_a, gl);
+            store_f64x4(&mut dl_a, dl);
+            store_f64x4(&mut gr_a, gr);
+            store_f64x4(&mut dr_a, dr);
+            for lane in 0..4 {
+                if ((tiny_mask >> lane) & 1) != 0
+                    && (!(-gl_a[lane] / dl_a[lane]).is_finite()
+                        || !(-gr_a[lane] / dr_a[lane]).is_finite())
+                {
+                    valid_mask &= !(1 << lane);
+                }
+            }
+            if valid_mask == 0 {
+                return (0, [0.0; 4]);
+            }
+        }
+
+        let lg = _mm256_div_pd(_mm256_mul_pd(gl, gl), dl);
+        let rg = _mm256_div_pd(_mm256_mul_pd(gr, gr), dr);
+        let dg = _mm256_sub_pd(_mm256_add_pd(lg, rg), p_gain);
+        let mut dg_a = [0.0; 4];
+        store_f64x4(&mut dg_a, dg);
+        (valid_mask, dg_a)
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx512f,avx512vl,avx512dq")]
     fn accumulate_oblivious_cell_packed<const K: usize, const PACK: usize>(
@@ -8549,9 +8812,6 @@ mod simd_avx512 {
                 p_gain_arr[s * K + ch] = parent_gains[ch];
             }
         }
-        let pg_rep = load_f64x8(&pg_arr);
-        let ph_rep = load_f64x8(&ph_arr);
-        let p_gain_rep = load_f64x8(&p_gain_arr);
 
         let mut ls = [HistBin::zero(); K];
         let mut nl = 0u32;
@@ -8574,7 +8834,135 @@ mod simd_avx512 {
                      prev_dg: &mut [f64; K],
                      prev_vm: &mut u8,
                      have_cached: &mut bool| {
-            let active = ((1u16 << (cnt * K)) - 1) as __mmask8;
+            let n_lanes = cnt * K;
+            if K == 1 && cnt == 1 {
+                let t_idx = b_t[0];
+                let l_bin = HistBin {
+                    sum_grad: b_gl[0],
+                    sum_hess: b_hl[0],
+                };
+                let p_ch = parent_sums[0];
+                let diff = HistBin::subtract(p_ch, l_bin);
+                let r_bin = if !super::check_bin_cancellation(p_ch, l_bin, diff) {
+                    diff
+                } else {
+                    vector_right_sum_exact_suffix(c_bin, c_cnt, 1, 0, t_idx + 1, k_fin, None)
+                };
+                if let Some(dg_val) = super::eval_channel_unconstrained_delta(
+                    l_bin,
+                    r_bin,
+                    parent_gains[0],
+                    min_child_weight,
+                    reg_lambda,
+                ) {
+                    bin_split_any[t_idx] = 1;
+                    bin_gains[t_idx] += dg_val;
+                    prev_dg[0] = dg_val;
+                    *prev_vm = 1;
+                } else {
+                    prev_dg[0] = 0.0;
+                    *prev_vm = 0;
+                }
+                *have_cached = true;
+                return;
+            }
+            if n_lanes <= 4 {
+                let active4 = (1i32 << n_lanes) - 1;
+                let pg4 = load_f64x4(&[pg_arr[0], pg_arr[1], pg_arr[2], pg_arr[3]]);
+                let ph4 = load_f64x4(&[ph_arr[0], ph_arr[1], ph_arr[2], ph_arr[3]]);
+                let p_gain4 =
+                    load_f64x4(&[p_gain_arr[0], p_gain_arr[1], p_gain_arr[2], p_gain_arr[3]]);
+                let gl4 = load_f64x4(&[b_gl[0], b_gl[1], b_gl[2], b_gl[3]]);
+                let hl4 = load_f64x4(&[b_hl[0], b_hl[1], b_hl[2], b_hl[3]]);
+                let mut gr4 = _mm256_sub_pd(pg4, gl4);
+                let mut hr4 = _mm256_sub_pd(ph4, hl4);
+                let ok4 = fast_cancel_ok_4_256(pg4, ph4, gl4, gr4, hr4);
+                let bad4 = (!ok4) & active4;
+                if bad4 != 0 {
+                    let mut gr_a = [0.0; 4];
+                    let mut hr_a = [0.0; 4];
+                    store_f64x4(&mut gr_a, gr4);
+                    store_f64x4(&mut hr_a, hr4);
+                    let mut fixed = false;
+                    for (slot, &t_slot) in b_t.iter().enumerate().take(cnt) {
+                        for (ch, &p_ch) in parent_sums.iter().enumerate().take(K) {
+                            let lane = slot * K + ch;
+                            if ((bad4 >> lane) & 1) != 0 {
+                                let l_bin = HistBin {
+                                    sum_grad: b_gl[lane],
+                                    sum_hess: b_hl[lane],
+                                };
+                                let d_bin = HistBin {
+                                    sum_grad: gr_a[lane],
+                                    sum_hess: hr_a[lane],
+                                };
+                                if check_bin_cancellation_exact(p_ch, l_bin, d_bin) {
+                                    let exact = vector_right_sum_exact_suffix(
+                                        c_bin,
+                                        c_cnt,
+                                        K,
+                                        ch,
+                                        t_slot + 1,
+                                        k_fin,
+                                        None,
+                                    );
+                                    gr_a[lane] = exact.sum_grad;
+                                    hr_a[lane] = exact.sum_hess;
+                                    fixed = true;
+                                }
+                            }
+                        }
+                    }
+                    if fixed {
+                        gr4 = load_f64x4(&gr_a);
+                        hr4 = load_f64x4(&hr_a);
+                    }
+                }
+                let (vm4, dg4) = eval_4_lanes_gain_256(
+                    gl4,
+                    hl4,
+                    gr4,
+                    hr4,
+                    p_gain4,
+                    active4,
+                    min_child_weight,
+                    reg_lambda,
+                );
+                let vm = vm4 as u8;
+                for slot in 0..cnt {
+                    let m = (vm >> (slot * K)) & slot_mask;
+                    let t_idx = b_t[slot];
+                    if m != 0 {
+                        bin_split_any[t_idx] = 1;
+                        let mut acc = bin_gains[t_idx];
+                        if m == slot_mask {
+                            for ch in 0..K {
+                                acc += dg4[slot * K + ch];
+                            }
+                        } else {
+                            for ch in 0..K {
+                                if ((m >> ch) & 1) != 0 {
+                                    acc += dg4[slot * K + ch];
+                                }
+                            }
+                        }
+                        bin_gains[t_idx] = acc;
+                    }
+                    if slot + 1 == cnt {
+                        for ch in 0..K {
+                            prev_dg[ch] = dg4[slot * K + ch];
+                        }
+                        *prev_vm = m;
+                        *have_cached = true;
+                    }
+                }
+                return;
+            }
+
+            let pg_rep = load_f64x8(&pg_arr);
+            let ph_rep = load_f64x8(&ph_arr);
+            let p_gain_rep = load_f64x8(&p_gain_arr);
+            let active = ((1u16 << n_lanes) - 1) as __mmask8;
             let gl = load_f64x8(b_gl);
             let hl = load_f64x8(b_hl);
             let mut gr = _mm512_sub_pd(pg_rep, gl);
@@ -9941,6 +10329,15 @@ pub fn merge_vector_histograms_in_place(
     if nb == 0 {
         return Ok(());
     }
+    if k_outputs == 1 {
+        return merge_histograms(
+            &mut dst_bins[..nb],
+            &mut dst_counts[..nb],
+            &src_bins[..nb],
+            &src_counts[..nb],
+            resolved,
+        );
+    }
 
     #[cfg(target_arch = "x86_64")]
     match resolved {
@@ -9969,6 +10366,15 @@ pub fn merge_vector_histograms_in_place(
     merge_vector_histograms_in_place_scalar(
         dst_bins, dst_counts, src_bins, src_counts, nb, k_outputs,
     )
+}
+
+#[inline]
+fn counts_ge_all(parent_counts: &[u32], built_counts: &[u32]) -> bool {
+    let mut underflow = false;
+    for (&p, &b) in parent_counts.iter().zip(built_counts.iter()) {
+        underflow |= p < b;
+    }
+    !underflow
 }
 
 /// Out-of-place `2^20`-guarded multi-output histogram subtraction (`out = parent - built`).
@@ -10032,6 +10438,25 @@ pub fn subtract_vector_histograms(
     }
     if nb == 0 {
         return Ok(SubtractionStatus::Exact);
+    }
+    if k_outputs == 1 {
+        if !counts_ge_all(&parent_counts[..nb], &built_counts[..nb]) {
+            return Ok(SubtractionStatus::NeedsRecompute);
+        }
+        return Ok(
+            match subtract_histograms(
+                &parent_bins[..nb],
+                &parent_counts[..nb],
+                &built_bins[..nb],
+                &built_counts[..nb],
+                &mut out_bins[..nb],
+                &mut out_counts[..nb],
+                resolved,
+            ) {
+                Ok(status) => status,
+                Err(_) => SubtractionStatus::NeedsRecompute,
+            },
+        );
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -10130,6 +10555,23 @@ pub fn subtract_vector_histograms_in_place(
     }
     if nb == 0 {
         return Ok(SubtractionStatus::Exact);
+    }
+    if k_outputs == 1 {
+        if !counts_ge_all(&parent_in_out_counts[..nb], &built_counts[..nb]) {
+            return Ok(SubtractionStatus::NeedsRecompute);
+        }
+        return Ok(
+            match subtract_histograms_in_place(
+                &mut parent_in_out_bins[..nb],
+                &mut parent_in_out_counts[..nb],
+                &built_bins[..nb],
+                &built_counts[..nb],
+                resolved,
+            ) {
+                Ok(status) => status,
+                Err(_) => SubtractionStatus::NeedsRecompute,
+            },
+        );
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -11891,6 +12333,273 @@ mod tests {
                         bg[t].to_bits(),
                         ref_bg[t].to_bits(),
                         "oblivious gain K={k} t={t} {bk:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn oracle_k1_fast_paths_and_partial_flush_regimes_0_ulp() {
+        let mut rng = Xoshiro256PlusPlus::from_seed(0x3A_001);
+        let backends = available_backends();
+
+        // 1) k_outputs == 1 short-circuits: merge, subtract out-of-place/in-place (exact,
+        //    cancellation, underflow), and 128-bit reconstruct_mfb across unaligned nb lengths.
+        for &nb in &[1usize, 2, 3, 4, 7, 8, 9, 15, 16, 17, 33] {
+            let mut p_bins = vec![HistBin::zero(); nb];
+            let mut b_bins = vec![HistBin::zero(); nb];
+            let mut p_cnt = vec![0u32; nb];
+            let mut b_cnt = vec![0u32; nb];
+            for i in 0..nb {
+                let c_b = (rng.next_u64() % 7) as u32;
+                let c_d = if i % 4 == 0 {
+                    0
+                } else {
+                    ((rng.next_u64() % 5) + 1) as u32
+                };
+                b_cnt[i] = c_b;
+                p_cnt[i] = c_b + c_d;
+                b_bins[i] = HistBin {
+                    sum_grad: (rng.next_f64() - 0.5) * 4.0,
+                    sum_hess: rng.next_f64() * 2.0 + 0.1,
+                };
+                p_bins[i] = HistBin {
+                    sum_grad: b_bins[i].sum_grad + (rng.next_f64() - 0.5) * 4.0,
+                    sum_hess: b_bins[i].sum_hess + rng.next_f64() * 2.0 + 0.2,
+                };
+            }
+
+            // Merge k == 1
+            let mut ref_mb = p_bins.clone();
+            let mut ref_mc = p_cnt.clone();
+            merge_vector_histograms_in_place(
+                &mut ref_mb,
+                &mut ref_mc,
+                &b_bins,
+                &b_cnt,
+                nb,
+                1,
+                KernelBackend::Scalar,
+            )
+            .unwrap();
+            for &bk in &backends {
+                let mut mb = p_bins.clone();
+                let mut mc = p_cnt.clone();
+                merge_vector_histograms_in_place(&mut mb, &mut mc, &b_bins, &b_cnt, nb, 1, bk)
+                    .unwrap();
+                assert_eq!(mc, ref_mc, "k=1 merge cnt nb={nb} {bk:?}");
+                assert_hist_bit_exact(&mb, &ref_mb, &format!("k=1 merge nb={nb} {bk:?}"));
+            }
+
+            // Subtract out-of-place & in-place k == 1
+            let (exp_st, exp_b, exp_c) =
+                oracle_subtract_naive(&p_bins, &p_cnt, &b_bins, &b_cnt, nb, 1);
+            for &bk in &backends {
+                let mut ob = vec![HistBin::zero(); nb];
+                let mut oc = vec![0u32; nb];
+                let st = subtract_vector_histograms(
+                    &p_bins, &p_cnt, &b_bins, &b_cnt, nb, 1, &mut ob, &mut oc, bk,
+                )
+                .unwrap();
+                assert_eq!(st, exp_st, "k=1 sub nb={nb} {bk:?}");
+                if exp_st == SubtractionStatus::Exact {
+                    assert_eq!(oc, exp_c);
+                    assert_hist_bit_exact(&ob, &exp_b, &format!("k=1 sub nb={nb} {bk:?}"));
+                }
+
+                let mut iob = p_bins.clone();
+                let mut ioc = p_cnt.clone();
+                let st_ip = subtract_vector_histograms_in_place(
+                    &mut iob, &mut ioc, &b_bins, &b_cnt, nb, 1, bk,
+                )
+                .unwrap();
+                assert_eq!(st_ip, exp_st, "k=1 sub_ip nb={nb} {bk:?}");
+                if exp_st == SubtractionStatus::Exact {
+                    assert_eq!(ioc, exp_c);
+                    assert_hist_bit_exact(&iob, &exp_b, &format!("k=1 sub_ip nb={nb} {bk:?}"));
+                }
+            }
+
+            // Count underflow k == 1 must return Ok(NeedsRecompute)
+            let mut uf_bc = p_cnt.clone();
+            uf_bc[nb - 1] = p_cnt[nb - 1].saturating_add(1);
+            for &bk in &backends {
+                let mut ob = vec![HistBin::zero(); nb];
+                let mut oc = vec![0u32; nb];
+                let st = subtract_vector_histograms(
+                    &p_bins, &p_cnt, &b_bins, &uf_bc, nb, 1, &mut ob, &mut oc, bk,
+                )
+                .unwrap();
+                assert_eq!(st, SubtractionStatus::NeedsRecompute, "k=1 uf {bk:?}");
+
+                let mut iob = p_bins.clone();
+                let mut ioc = p_cnt.clone();
+                let st_ip = subtract_vector_histograms_in_place(
+                    &mut iob, &mut ioc, &b_bins, &uf_bc, nb, 1, bk,
+                )
+                .unwrap();
+                assert_eq!(st_ip, SubtractionStatus::NeedsRecompute, "k=1 uf_ip {bk:?}");
+            }
+
+            // reconstruct_vector_most_freq_bin k == 1 (exact & mfb_cnt == 0)
+            let mfb = nb / 2;
+            let mut total_cnt = 0u32;
+            let mut total_sum = HistBin::zero();
+            let mut base_h = p_bins.clone();
+            let mut base_c = p_cnt.clone();
+            for i in 0..nb {
+                if i != mfb {
+                    total_cnt += base_c[i];
+                    if base_c[i] > 0 {
+                        total_sum.add_assign(base_h[i]);
+                    }
+                }
+            }
+            base_h[mfb] = HistBin::zero();
+            base_c[mfb] = 0;
+            // Exact case (`mfb_cnt > 0`)
+            let cell_sum_exact = [HistBin {
+                sum_grad: total_sum.sum_grad + 2.5,
+                sum_hess: total_sum.sum_hess + 3.0,
+            }];
+            let mut ref_h = base_h.clone();
+            let mut ref_c = base_c.clone();
+            let ref_st = reconstruct_vector_most_freq_bin(
+                &mut ref_h,
+                &mut ref_c,
+                nb,
+                mfb,
+                1,
+                &cell_sum_exact,
+                total_cnt + 2,
+                KernelBackend::Scalar,
+            )
+            .unwrap();
+            for &bk in &backends {
+                let mut h = base_h.clone();
+                let mut c = base_c.clone();
+                let st = reconstruct_vector_most_freq_bin(
+                    &mut h,
+                    &mut c,
+                    nb,
+                    mfb,
+                    1,
+                    &cell_sum_exact,
+                    total_cnt + 2,
+                    bk,
+                )
+                .unwrap();
+                assert_eq!(st, ref_st, "k=1 mfb exact nb={nb} {bk:?}");
+                if ref_st == SubtractionStatus::Exact {
+                    assert_eq!(c, ref_c);
+                    assert_hist_bit_exact(&h, &ref_h, &format!("k=1 mfb exact nb={nb} {bk:?}"));
+                }
+
+                // Zero-count mfb case (`mfb_cnt == 0`)
+                let mut hz = base_h.clone();
+                let mut cz = base_c.clone();
+                hz[mfb] = HistBin {
+                    sum_grad: 9.0,
+                    sum_hess: 9.0,
+                };
+                let stz = reconstruct_vector_most_freq_bin(
+                    &mut hz,
+                    &mut cz,
+                    nb,
+                    mfb,
+                    1,
+                    &[total_sum],
+                    total_cnt,
+                    bk,
+                )
+                .unwrap();
+                assert_eq!(stz, SubtractionStatus::Exact);
+                assert_eq!(cz[mfb], 0);
+                assert_eq!(hz[mfb].sum_grad.to_bits(), 0.0_f64.to_bits());
+                assert_eq!(hz[mfb].sum_hess.to_bits(), 0.0_f64.to_bits());
+            }
+        }
+
+        // 2) Oblivious cell K=1 packed flush regimes: cnt == 1 (scalar), cnt in 2..=4 (256b),
+        //    and cnt in 5..=8 (512b), including 2^40 cancellation fallback in every flush size!
+        for run_len in 1usize..=9 {
+            let k_fin = run_len + 4;
+            let n_cuts = k_fin - 1;
+            let mut c_bin = vec![HistBin::zero(); k_fin];
+            let mut c_cnt = vec![0u32; k_fin];
+            let lvl_cnt = vec![1u32; n_cuts];
+            let mut p_sum = HistBin::zero();
+            let mut cell_count = 0u32;
+            let big = (1u64 << 40) as f64;
+            // Populate `run_len` consecutive bins (separated by an empty bin at `run_len`)
+            // plus two trailing bins so `cnt == run_len` flushes on the empty bin hole!
+            for b in 0..k_fin {
+                if b == run_len {
+                    continue;
+                }
+                c_cnt[b] = 2;
+                cell_count += 2;
+                let g = if b == 0 {
+                    big
+                } else if b == 1 {
+                    -big + 0.25
+                } else {
+                    (rng.next_f64() - 0.5) * 6.0
+                };
+                c_bin[b] = HistBin {
+                    sum_grad: g,
+                    sum_hess: rng.next_f64() * 2.0 + 0.5,
+                };
+                p_sum.add_assign(c_bin[b]);
+            }
+            let p_gain = [(p_sum.sum_grad * p_sum.sum_grad) / (p_sum.sum_hess + 1.0)];
+
+            let mut ref_bg = vec![0.0_f64; n_cuts];
+            let mut ref_any = vec![0u8; n_cuts];
+            accumulate_oblivious_cell_unconstrained_gains(
+                &c_bin,
+                &c_cnt,
+                &lvl_cnt,
+                k_fin,
+                1,
+                cell_count,
+                &[p_sum],
+                &p_gain,
+                2,
+                1e-3,
+                1.0,
+                &mut ref_bg,
+                &mut ref_any,
+                KernelBackend::Scalar,
+            )
+            .unwrap();
+            for &bk in &backends {
+                let mut bg = vec![0.0_f64; n_cuts];
+                let mut any = vec![0u8; n_cuts];
+                accumulate_oblivious_cell_unconstrained_gains(
+                    &c_bin,
+                    &c_cnt,
+                    &lvl_cnt,
+                    k_fin,
+                    1,
+                    cell_count,
+                    &[p_sum],
+                    &p_gain,
+                    2,
+                    1e-3,
+                    1.0,
+                    &mut bg,
+                    &mut any,
+                    bk,
+                )
+                .unwrap();
+                assert_eq!(any, ref_any, "k=1 flush run_len={run_len} {bk:?}");
+                for t in 0..n_cuts {
+                    assert_eq!(
+                        bg[t].to_bits(),
+                        ref_bg[t].to_bits(),
+                        "k=1 flush run_len={run_len} t={t} {bk:?}"
                     );
                 }
             }
