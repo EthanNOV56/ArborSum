@@ -896,9 +896,29 @@ fn poisson_independent_oracle_adversarial_scales_and_1t_4t_14t_zero_ulp() {
         .unwrap();
 
         for i in 0..n {
+            let (sg, sh) = arborsum_core::poisson_grad_hess_f64(targets[i], scores[i]);
+            assert_eq!(
+                gh1[i].grad.to_bits(),
+                sg.to_bits(),
+                "0-ULP batch==scalar grad scale={scale:e} i={i}"
+            );
+            assert_eq!(
+                gh1[i].hess.to_bits(),
+                sh.to_bits(),
+                "0-ULP batch==scalar hess scale={scale:e} i={i}"
+            );
             let (_, og, oh) = independent_poisson_sample_oracle(targets[i], scores[i]);
-            assert_eq!(gh1[i].grad.to_bits(), og.to_bits(), "scale={scale:e} i={i}");
-            assert_eq!(gh1[i].hess.to_bits(), oh.to_bits(), "scale={scale:e} i={i}");
+            let mu_ulp = (oh.next_up() - oh).max(f64::from_bits(1));
+            assert!(
+                (gh1[i].grad - og).abs() <= 2.0 * mu_ulp,
+                "grad vs libm oracle mismatch scale={scale:e} i={i}: got {} vs {og} (mu_ulp={mu_ulp:e})",
+                gh1[i].grad
+            );
+            assert!(
+                gh1[i].hess.to_bits().abs_diff(oh.to_bits()) <= 1,
+                "hess vs libm oracle mismatch scale={scale:e} i={i}: got {} vs {oh}",
+                gh1[i].hess
+            );
             assert_eq!(gh1[i].grad.to_bits(), gh4[i].grad.to_bits());
             assert_eq!(gh1[i].hess.to_bits(), gh4[i].hess.to_bits());
             assert_eq!(gh1[i].grad.to_bits(), gh14[i].grad.to_bits());
@@ -962,9 +982,15 @@ fn poisson_independent_oracle_adversarial_scales_and_1t_4t_14t_zero_ulp() {
                 assert_eq!(wgh1[i].grad.to_bits(), 0.0_f64.to_bits());
                 assert_eq!(wgh1[i].hess.to_bits(), 0.0_f64.to_bits());
             } else {
+                let (sg, sh) = arborsum_core::poisson_grad_hess_f64(targets[i], scores[i]);
+                assert_eq!(wgh1[i].grad.to_bits(), (sg * weights[i]).to_bits());
+                assert_eq!(wgh1[i].hess.to_bits(), (sh * weights[i]).to_bits());
                 let (_, og, oh) = independent_poisson_sample_oracle(targets[i], scores[i]);
-                assert_eq!(wgh1[i].grad.to_bits(), (og * weights[i]).to_bits());
-                assert_eq!(wgh1[i].hess.to_bits(), (oh * weights[i]).to_bits());
+                let w_og = og * weights[i];
+                let w_oh = oh * weights[i];
+                let w_mu_ulp = (w_oh.next_up() - w_oh).max(f64::from_bits(1));
+                assert!((wgh1[i].grad - w_og).abs() <= 2.0 * w_mu_ulp);
+                assert!(wgh1[i].hess.to_bits().abs_diff(w_oh.to_bits()) <= 2);
             }
             assert_eq!(wgh1[i].grad.to_bits(), wgh14[i].grad.to_bits());
             assert_eq!(wgh1[i].hess.to_bits(), wgh14[i].hess.to_bits());

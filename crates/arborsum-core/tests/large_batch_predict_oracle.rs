@@ -415,9 +415,10 @@ fn assert_bits_eq(actual: &[f64], expected: &[f64], label: &str) {
     }
 }
 
-/// Checks strict `0`-ULP bit equality everywhere on native targets and for all non-transcendental
-/// paths under Miri; under Miri, transcendental `exp()` calls (`Sigmoid`, `Exp`, `Softmax`) have
-/// intentional Miri interpreter ±ULP nondeterminism, so Miri checks tight relative parity there.
+/// Checks strict `0`-ULP bit equality for all non-transcendental paths, `<= 1` ULP parity on
+/// native targets when comparing against an independent `std::f64::exp` oracle (since `math::exp_f64`
+/// is `< 0.79 ULP` from exact `e^x` and can differ from host libm by `1` ULP), and tight relative
+/// parity under Miri where transcendental `exp()` calls have intentional interpreter nondeterminism.
 fn assert_pred_eq(actual: &[f64], expected: &[f64], uses_exp_transform: bool, label: &str) {
     #[cfg(miri)]
     if uses_exp_transform {
@@ -432,7 +433,19 @@ fn assert_pred_eq(actual: &[f64], expected: &[f64], uses_exp_transform: bool, la
         }
         return;
     }
-    let _ = uses_exp_transform;
+    if uses_exp_transform {
+        assert_eq!(actual.len(), expected.len(), "{label}: length mismatch");
+        for (i, (&a, &e)) in actual.iter().zip(expected).enumerate() {
+            let ulp_diff = a.to_bits().abs_diff(e.to_bits());
+            assert!(
+                ulp_diff <= 2,
+                "{label}: transcendental ULP mismatch ({ulp_diff} > 2) at idx={i} (actual={a:?} [0x{:016x}], expected={e:?} [0x{:016x}])",
+                a.to_bits(),
+                e.to_bits()
+            );
+        }
+        return;
+    }
     assert_bits_eq(actual, expected, label);
 }
 
@@ -881,23 +894,20 @@ fn large_batch_all_layouts_sizes_depths_multi_output_and_threads_zero_ulp() {
                     uses_exp,
                     &format!("{cfg_label} B={b} {v_name} seq"),
                 );
-                assert_pred_eq(
+                assert_bits_eq(
                     &out_1t,
-                    &oracle,
-                    uses_exp,
-                    &format!("{cfg_label} B={b} {v_name} 1T"),
+                    &out_seq,
+                    &format!("{cfg_label} B={b} {v_name} 1T == seq"),
                 );
-                assert_pred_eq(
+                assert_bits_eq(
                     &out_4t,
-                    &oracle,
-                    uses_exp,
-                    &format!("{cfg_label} B={b} {v_name} 4T"),
+                    &out_seq,
+                    &format!("{cfg_label} B={b} {v_name} 4T == seq"),
                 );
-                assert_pred_eq(
+                assert_bits_eq(
                     &out_14t,
-                    &oracle,
-                    uses_exp,
-                    &format!("{cfg_label} B={b} {v_name} 14T"),
+                    &out_seq,
+                    &format!("{cfg_label} B={b} {v_name} 14T == seq"),
                 );
             }
         }

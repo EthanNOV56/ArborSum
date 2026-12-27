@@ -20,6 +20,7 @@
 #![deny(unsafe_code)]
 
 pub mod histogram;
+pub mod math;
 pub mod objective;
 #[cfg(target_arch = "x86_64")]
 mod simd_avx512;
@@ -325,6 +326,12 @@ pub use histogram::{
     build_histogram_sparse_indexed_f64, gather_ordered_grads, gather_ordered_grads_f64,
     is_avx512_available, merge_histograms, reconstruct_most_freq_bin_from_hist,
     scan_unconstrained_numerical_split, subtract_histograms, subtract_histograms_in_place,
+};
+pub use math::{
+    MATH_TILE_LEN, MathBackend, exp_clamped_scaled_f64_into, exp_f64, exp_f64_into,
+    exp_f64_into_with_backend, exp_shifted_f64_into, is_avx2_fma_available, ln_1p_f64,
+    ln_1p_f64_into, ln_1p_f64_into_with_backend, ln_f64, ln_f64_into, ln_f64_into_with_backend,
+    sigmoid_pair_f64_into,
 };
 pub use objective::{
     BINARY_INIT_PROB_EPS, BINARY_LOGLOSS_HESS_FLOOR, GLM_HESS_FLOOR, LAMBDARANK_MAX_RELEVANCE,

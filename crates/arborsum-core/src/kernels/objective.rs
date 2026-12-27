@@ -26,6 +26,11 @@ use crate::binning::canonicalize_f64;
 use crate::config::DeterminismConfig;
 use crate::dataset::{check_slice_shape, validate_finite_slice_f32, validate_finite_slice_f64};
 use crate::error::{ArborError, Result};
+use crate::kernels::math::{
+    MATH_TILE_LEN, MathBackend, exp_clamped_scaled_f64_into_resolved, exp_f64,
+    exp_f64_into_resolved, exp_m1_minus_x_small_f64, exp_shifted_f64_into_resolved, ln_1p_f64,
+    ln_1p_f64_into_resolved, ln_f64, ln_f64_into_resolved, sigmoid_pair_f64_into_resolved,
+};
 use crate::parallel::{CacheLineAligned, ThreadPool};
 use crate::rng::{SplitMix64, Xoshiro256PlusPlus};
 use crate::types::{FloatSlice, GradHess, GradSample};
@@ -127,9 +132,9 @@ const HUBER_INIT_MAX_ITERS: usize = 128;
 #[inline]
 pub fn sigmoid_f64(raw_score: f64) -> f64 {
     if raw_score >= 0.0 {
-        1.0 / (1.0 + (-raw_score).exp())
+        1.0 / (1.0 + exp_f64(-raw_score))
     } else {
-        let e = raw_score.exp();
+        let e = exp_f64(raw_score);
         e / (1.0 + e)
     }
 }
@@ -139,11 +144,11 @@ pub fn sigmoid_f64(raw_score: f64) -> f64 {
 #[inline]
 pub fn sigmoid_pair_f64(raw_score: f64) -> (f64, f64) {
     if raw_score >= 0.0 {
-        let e = (-raw_score).exp();
+        let e = exp_f64(-raw_score);
         let denom = 1.0 + e;
         (1.0 / denom, e / denom)
     } else {
-        let e = raw_score.exp();
+        let e = exp_f64(raw_score);
         let denom = 1.0 + e;
         (e / denom, 1.0 / denom)
     }
@@ -155,9 +160,9 @@ pub fn sigmoid_pair_f64(raw_score: f64) -> (f64, f64) {
 #[inline]
 pub fn binary_logloss_sample(target: f64, raw_score: f64) -> f64 {
     if raw_score >= 0.0 {
-        (1.0 - target) * raw_score + (-raw_score).exp().ln_1p()
+        (1.0 - target) * raw_score + ln_1p_f64(exp_f64(-raw_score))
     } else {
-        (-target) * raw_score + raw_score.exp().ln_1p()
+        (-target) * raw_score + ln_1p_f64(exp_f64(raw_score))
     }
 }
 
@@ -268,7 +273,7 @@ pub fn huber_grad_hess_f64(target: f64, raw_score: f64, delta: f64) -> (f64, f64
 #[inline]
 pub fn poisson_loss_sample(target: f64, raw_score: f64) -> f64 {
     let f_c = raw_score.clamp(-POISSON_SCORE_CLAMP, POISSON_SCORE_CLAMP);
-    f_c.exp() - target * f_c
+    exp_f64(f_c) - target * f_c
 }
 
 /// Unweighted `(grad, hess)` in `f64` for clamped log-link Poisson regression:
@@ -276,7 +281,7 @@ pub fn poisson_loss_sample(target: f64, raw_score: f64) -> f64 {
 #[inline]
 pub fn poisson_grad_hess_f64(target: f64, raw_score: f64) -> (f64, f64) {
     let f_c = raw_score.clamp(-POISSON_SCORE_CLAMP, POISSON_SCORE_CLAMP);
-    let mu = f_c.exp();
+    let mu = exp_f64(f_c);
     (mu - target, mu.max(GLM_HESS_FLOOR))
 }
 
@@ -286,7 +291,7 @@ pub fn tweedie_loss_sample(target: f64, raw_score: f64, variance_power: f64) -> 
     let f_c = raw_score.clamp(-TWEEDIE_SCORE_CLAMP, TWEEDIE_SCORE_CLAMP);
     let a = 1.0 - variance_power;
     let b = 2.0 - variance_power;
-    -target * (a * f_c).exp() / a + (b * f_c).exp() / b
+    -target * exp_f64(a * f_c) / a + exp_f64(b * f_c) / b
 }
 
 /// Unweighted `(grad, hess)` in `f64` for clamped log-link Tweedie regression (`1 < p < 2`):
@@ -297,8 +302,8 @@ pub fn tweedie_grad_hess_f64(target: f64, raw_score: f64, variance_power: f64) -
     let f_c = raw_score.clamp(-TWEEDIE_SCORE_CLAMP, TWEEDIE_SCORE_CLAMP);
     let a = 1.0 - variance_power;
     let b = 2.0 - variance_power;
-    let e1 = (a * f_c).exp();
-    let e2 = (b * f_c).exp();
+    let e1 = exp_f64(a * f_c);
+    let e2 = exp_f64(b * f_c);
     let grad = -target * e1 + e2;
     let hess = (-target * a * e1 + b * e2).max(GLM_HESS_FLOOR);
     (grad, hess)
@@ -308,19 +313,35 @@ pub fn tweedie_grad_hess_f64(target: f64, raw_score: f64, variance_power: f64) -
 #[inline]
 pub fn gamma_loss_sample(target: f64, raw_score: f64) -> f64 {
     let f_c = raw_score.clamp(-GAMMA_SCORE_CLAMP, GAMMA_SCORE_CLAMP);
-    target * (-f_c).exp() + f_c
+    target * exp_f64(-f_c) + f_c
+}
+
+/// Evaluates Gamma unit deviance `2 * (y * exp(-f_c) - 1 - (ln(y) - f_c)) >= 0.0` from
+/// precomputed `ln_y = ln_f64(target)` and `exp_neg_fc = exp_f64(-f_c)`, matching
+/// [`gamma_deviance_sample`] to `0` ULPs for L1d-tiled metric evaluation.
+#[inline]
+pub fn gamma_deviance_from_ln_exp(target: f64, f_c: f64, ln_y: f64, exp_neg_fc: f64) -> f64 {
+    let u = ln_y - f_c;
+    let term = if u.abs() < 0.5 {
+        exp_m1_minus_x_small_f64(u)
+    } else {
+        target * exp_neg_fc - 1.0 - u
+    };
+    (2.0 * term).max(0.0)
 }
 
 /// Per-sample clamped log-link Gamma unit deviance `2 * (y * exp(-f_c) - 1 - (ln(y) - f_c)) >= 0.0`
-/// for `y > 0.0`, using `exp_m1(u) - u` near `u = ln(y) - f_c == 0` to eliminate cancellation.
+/// for `y > 0.0`, evaluating `exp_m1(u) - u` via a direct Taylor polynomial for `|u| < 0.5` to
+/// eliminate cancellation.
 #[inline]
 pub fn gamma_deviance_sample(target: f64, raw_score: f64) -> f64 {
     let f_c = raw_score.clamp(-GAMMA_SCORE_CLAMP, GAMMA_SCORE_CLAMP);
-    let u = target.ln() - f_c;
-    let term = if u.abs() < 1.0 {
-        u.exp_m1() - u
+    let ln_y = ln_f64(target);
+    let u = ln_y - f_c;
+    let term = if u.abs() < 0.5 {
+        exp_m1_minus_x_small_f64(u)
     } else {
-        target * (-f_c).exp() - 1.0 - u
+        target * exp_f64(-f_c) - 1.0 - u
     };
     (2.0 * term).max(0.0)
 }
@@ -330,7 +351,7 @@ pub fn gamma_deviance_sample(target: f64, raw_score: f64) -> f64 {
 #[inline]
 pub fn gamma_grad_hess_f64(target: f64, raw_score: f64) -> (f64, f64) {
     let f_c = raw_score.clamp(-GAMMA_SCORE_CLAMP, GAMMA_SCORE_CLAMP);
-    let ratio = target * (-f_c).exp();
+    let ratio = target * exp_f64(-f_c);
     (1.0 - ratio, ratio.max(GLM_HESS_FLOOR))
 }
 
@@ -339,7 +360,7 @@ pub fn gamma_grad_hess_f64(target: f64, raw_score: f64) -> (f64, f64) {
 #[inline]
 pub fn normal_nll_loss_sample(target: f64, mu: f64, log_sigma: f64) -> f64 {
     let s_c = log_sigma.clamp(NORMAL_NLL_LOG_SIGMA_MIN, NORMAL_NLL_LOG_SIGMA_MAX);
-    let inv_sigma = (-s_c).exp();
+    let inv_sigma = exp_f64(-s_c);
     let z = (mu - target) * inv_sigma;
     HALF_LN_2PI + s_c + 0.5 * z * z
 }
@@ -349,8 +370,8 @@ pub fn normal_nll_loss_sample(target: f64, mu: f64, log_sigma: f64) -> f64 {
 #[inline]
 pub fn normal_nll_grad_hess_f64(target: f64, mu: f64, log_sigma: f64) -> ((f64, f64), (f64, f64)) {
     let s_c = log_sigma.clamp(NORMAL_NLL_LOG_SIGMA_MIN, NORMAL_NLL_LOG_SIGMA_MAX);
-    let inv_sigma = (-s_c).exp();
-    let inv_var = (-2.0 * s_c).exp();
+    let inv_sigma = exp_f64(-s_c);
+    let inv_var = exp_f64(-2.0 * s_c);
     let r = mu - target;
     let z = r * inv_sigma;
     let z2 = z * z;
@@ -376,7 +397,7 @@ fn multiclass_softmax_row_stats(row_scores: &[f64]) -> (f64, usize, f64, f64) {
     let mut sum_non_argmax = 0.0_f64;
     for (k, &s) in row_scores.iter().enumerate() {
         if k != argmax_k {
-            sum_non_argmax += (s - max_score).exp();
+            sum_non_argmax += exp_f64(s - max_score);
         }
     }
     let z = 1.0 + sum_non_argmax;
@@ -389,13 +410,13 @@ fn multiclass_softmax_row_stats(row_scores: &[f64]) -> (f64, usize, f64, f64) {
 pub fn multiclass_softmax_loss_sample(row_scores: &[f64], true_class: usize) -> f64 {
     let (max_score, argmax_k, sum_non_argmax, z) = multiclass_softmax_row_stats(row_scores);
     if true_class == argmax_k {
-        sum_non_argmax.ln_1p()
+        ln_1p_f64(sum_non_argmax)
     } else {
         let f_true = row_scores[true_class];
         if f_true == max_score {
-            z.ln()
+            ln_f64(z)
         } else {
-            z.ln() + (max_score - f_true)
+            ln_f64(z) + (max_score - f_true)
         }
     }
 }
@@ -415,7 +436,7 @@ fn multiclass_class_grad_hess_from_stats(
     let (p_k, q_k) = if k == argmax_k {
         (1.0 / z, sum_non_argmax / z)
     } else {
-        let e_k = (score_k - max_score).exp();
+        let e_k = exp_f64(score_k - max_score);
         (e_k / z, (z - e_k) / z)
     };
     let grad = if k == true_class { -q_k } else { p_k };
@@ -423,7 +444,7 @@ fn multiclass_class_grad_hess_from_stats(
     (grad, hess)
 }
 
-/// Computes `(argmax_k, sum_non_argmax, z)` while caching `exp_buf[k] = (s_k - max_score).exp()`
+/// Computes `(argmax_k, sum_non_argmax, z)` while caching `exp_buf[k] = exp_f64(s_k - max_score)`
 /// for all `k != argmax_k` (`row_scores.len() <= MAX_STACK_CLASSES`), delivering `0`-ULP
 /// bit-identity with [`multiclass_softmax_row_stats`] + [`multiclass_class_grad_hess_from_stats`]
 /// in a single `exp` pass.
@@ -444,7 +465,7 @@ fn multiclass_softmax_row_stats_cached(
     let mut sum_non_argmax = 0.0_f64;
     for (k, &s) in row_scores.iter().enumerate() {
         if k != argmax_k {
-            let e_k = (s - max_score).exp();
+            let e_k = exp_f64(s - max_score);
             exp_buf[k] = e_k;
             sum_non_argmax += e_k;
         }
@@ -1671,7 +1692,7 @@ pub fn binary_logloss_init_score_slice(
     let q_bar = sum_w1my / sum_w;
     let p_c = p_bar.clamp(BINARY_INIT_PROB_EPS, 1.0 - BINARY_INIT_PROB_EPS);
     let q_c = q_bar.clamp(BINARY_INIT_PROB_EPS, 1.0 - BINARY_INIT_PROB_EPS);
-    let init = (p_c / q_c).ln();
+    let init = ln_f64(p_c / q_c);
     if !init.is_finite() {
         return Err(ArborError::InvalidData {
             context: "binary_logloss_init_score",
@@ -1932,8 +1953,8 @@ impl ScalarFloat for f64 {
     }
 }
 
-/// Evaluates an unweighted Poisson gradient chunk `[start .. start + dst_chunk.len())` with
-/// `0`-ULP exact adjacent-score `exp` caching (zero `FloatSlice` or enum dispatch in the inner loop).
+/// Evaluates an L1d-tiled unweighted Poisson gradient chunk `[start .. start + dst_chunk.len())`
+/// with tile-level constant-score fast check and SIMD `exp_clamped_scaled_f64_into` (`0` heap allocs).
 #[inline]
 fn eval_poisson_grad_chunk_unweighted<G: GradSample, Y: ScalarFloat>(
     scores: &[f64],
@@ -1941,41 +1962,62 @@ fn eval_poisson_grad_chunk_unweighted<G: GradSample, Y: ScalarFloat>(
     start: usize,
     dst_chunk: &mut [G],
 ) -> core::result::Result<(), usize> {
-    let mut has_prev = false;
-    let mut prev_bits = 0u64;
-    let mut prev_mu = 0.0_f64;
-    let mut prev_hess = 0.0_f64;
+    let backend = MathBackend::Auto.resolve().unwrap_or(MathBackend::Scalar);
+    let mut mu_tile = [0.0_f64; MATH_TILE_LEN];
+    let mut off = 0usize;
+    let total = dst_chunk.len();
+    while off < total {
+        let m = (total - off).min(MATH_TILE_LEN);
+        let tile_start = start + off;
+        let tile_scores = &scores[tile_start..tile_start + m];
+        let tile_dst = &mut dst_chunk[off..off + m];
 
-    for (local_i, dst) in dst_chunk.iter_mut().enumerate() {
-        let idx = start + local_i;
-        let y64 = targets[idx].to_f64();
-        let f = scores[idx];
-        if !y64.is_finite() || y64 < 0.0 || !f.is_finite() {
-            return Err(idx);
-        }
-        let f_bits = f.to_bits();
-        let (mu, hess) = if has_prev && f_bits == prev_bits {
-            (prev_mu, prev_hess)
+        let f0 = tile_scores[0];
+        let f0_bits = f0.to_bits();
+        if f0.is_finite() && tile_scores[1..].iter().all(|&f| f.to_bits() == f0_bits) {
+            let mu = exp_f64(f0.clamp(-POISSON_SCORE_CLAMP, POISSON_SCORE_CLAMP));
+            let hess = mu.max(GLM_HESS_FLOOR);
+            for (j, dst) in tile_dst.iter_mut().enumerate() {
+                let idx = tile_start + j;
+                let y64 = targets[idx].to_f64();
+                if !y64.is_finite() || y64 < 0.0 {
+                    return Err(idx);
+                }
+                let Some(gh) = G::from_f64_checked(mu - y64, hess) else {
+                    return Err(idx);
+                };
+                *dst = gh;
+            }
         } else {
-            let f_c = f.clamp(-POISSON_SCORE_CLAMP, POISSON_SCORE_CLAMP);
-            let m = f_c.exp();
-            let h = m.max(GLM_HESS_FLOOR);
-            has_prev = true;
-            prev_bits = f_bits;
-            prev_mu = m;
-            prev_hess = h;
-            (m, h)
-        };
-        let Some(gh) = G::from_f64_checked(mu - y64, hess) else {
-            return Err(idx);
-        };
-        *dst = gh;
+            exp_clamped_scaled_f64_into_resolved(
+                tile_scores,
+                -POISSON_SCORE_CLAMP,
+                POISSON_SCORE_CLAMP,
+                1.0,
+                &mut mu_tile[..m],
+                backend,
+            );
+            for (j, dst) in tile_dst.iter_mut().enumerate() {
+                let idx = tile_start + j;
+                let y64 = targets[idx].to_f64();
+                let f = tile_scores[j];
+                if !y64.is_finite() || y64 < 0.0 || !f.is_finite() {
+                    return Err(idx);
+                }
+                let mu = mu_tile[j];
+                let Some(gh) = G::from_f64_checked(mu - y64, mu.max(GLM_HESS_FLOOR)) else {
+                    return Err(idx);
+                };
+                *dst = gh;
+            }
+        }
+        off += m;
     }
     Ok(())
 }
 
-/// Evaluates a weighted Poisson gradient chunk `[start .. start + dst_chunk.len())` with
-/// `0`-ULP exact adjacent-score `exp` caching, returning the chunk's sample weight sum.
+/// Evaluates an L1d-tiled weighted Poisson gradient chunk `[start .. start + dst_chunk.len())`
+/// returning the chunk's sample weight sum (`0` heap allocs).
 #[inline]
 fn eval_poisson_grad_chunk_weighted<G: GradSample, Y: ScalarFloat, W: ScalarFloat>(
     scores: &[f64],
@@ -1984,42 +2026,268 @@ fn eval_poisson_grad_chunk_weighted<G: GradSample, Y: ScalarFloat, W: ScalarFloa
     start: usize,
     dst_chunk: &mut [G],
 ) -> core::result::Result<f64, usize> {
-    let mut has_prev = false;
-    let mut prev_bits = 0u64;
-    let mut prev_mu = 0.0_f64;
-    let mut prev_hess = 0.0_f64;
+    let backend = MathBackend::Auto.resolve().unwrap_or(MathBackend::Scalar);
+    let mut mu_tile = [0.0_f64; MATH_TILE_LEN];
     let mut local_w = 0.0_f64;
+    let mut off = 0usize;
+    let total = dst_chunk.len();
+    while off < total {
+        let m = (total - off).min(MATH_TILE_LEN);
+        let tile_start = start + off;
+        let tile_scores = &scores[tile_start..tile_start + m];
+        let tile_dst = &mut dst_chunk[off..off + m];
 
-    for (local_i, dst) in dst_chunk.iter_mut().enumerate() {
-        let idx = start + local_i;
-        let y64 = targets[idx].to_f64();
-        let f = scores[idx];
-        let w64 = weights[idx].to_f64();
-        if !y64.is_finite() || y64 < 0.0 || !f.is_finite() || !w64.is_finite() || w64 < 0.0 {
-            return Err(idx);
-        }
-        if w64 == 0.0 {
-            *dst = G::default();
-            continue;
-        }
-        let f_bits = f.to_bits();
-        let (mu, hess) = if has_prev && f_bits == prev_bits {
-            (prev_mu, prev_hess)
+        let f0 = tile_scores[0];
+        let f0_bits = f0.to_bits();
+        if f0.is_finite() && tile_scores[1..].iter().all(|&f| f.to_bits() == f0_bits) {
+            let mu = exp_f64(f0.clamp(-POISSON_SCORE_CLAMP, POISSON_SCORE_CLAMP));
+            let hess = mu.max(GLM_HESS_FLOOR);
+            for (j, dst) in tile_dst.iter_mut().enumerate() {
+                let idx = tile_start + j;
+                let y64 = targets[idx].to_f64();
+                let w64 = weights[idx].to_f64();
+                if !y64.is_finite() || y64 < 0.0 || !w64.is_finite() || w64 < 0.0 {
+                    return Err(idx);
+                }
+                if w64 == 0.0 {
+                    *dst = G::default();
+                    continue;
+                }
+                let Some(gh) = G::from_f64_checked((mu - y64) * w64, hess * w64) else {
+                    return Err(idx);
+                };
+                *dst = gh;
+                local_w += w64;
+            }
         } else {
-            let f_c = f.clamp(-POISSON_SCORE_CLAMP, POISSON_SCORE_CLAMP);
-            let m = f_c.exp();
-            let h = m.max(GLM_HESS_FLOOR);
-            has_prev = true;
-            prev_bits = f_bits;
-            prev_mu = m;
-            prev_hess = h;
-            (m, h)
-        };
-        let Some(gh) = G::from_f64_checked((mu - y64) * w64, hess * w64) else {
-            return Err(idx);
-        };
-        *dst = gh;
-        local_w += w64;
+            exp_clamped_scaled_f64_into_resolved(
+                tile_scores,
+                -POISSON_SCORE_CLAMP,
+                POISSON_SCORE_CLAMP,
+                1.0,
+                &mut mu_tile[..m],
+                backend,
+            );
+            for (j, dst) in tile_dst.iter_mut().enumerate() {
+                let idx = tile_start + j;
+                let y64 = targets[idx].to_f64();
+                let f = tile_scores[j];
+                let w64 = weights[idx].to_f64();
+                if !y64.is_finite() || y64 < 0.0 || !f.is_finite() || !w64.is_finite() || w64 < 0.0
+                {
+                    return Err(idx);
+                }
+                if w64 == 0.0 {
+                    *dst = G::default();
+                    continue;
+                }
+                let mu = mu_tile[j];
+                let Some(gh) = G::from_f64_checked((mu - y64) * w64, mu.max(GLM_HESS_FLOOR) * w64)
+                else {
+                    return Err(idx);
+                };
+                *dst = gh;
+                local_w += w64;
+            }
+        }
+        off += m;
+    }
+    Ok(local_w)
+}
+
+/// Evaluates an L1d-tiled Gamma gradient chunk (`0` heap allocs, `0`-ULP parity).
+#[inline]
+fn eval_gamma_grad_chunk<G: GradSample, Y: ScalarFloat>(
+    scores: &[f64],
+    targets: &[Y],
+    weights: Option<FloatSlice<'_>>,
+    start: usize,
+    dst_chunk: &mut [G],
+) -> core::result::Result<f64, usize> {
+    let backend = MathBackend::Auto.resolve().unwrap_or(MathBackend::Scalar);
+    let mut exp_tile = [0.0_f64; MATH_TILE_LEN];
+    let mut local_w = 0.0_f64;
+    let mut off = 0usize;
+    let total = dst_chunk.len();
+    while off < total {
+        let m = (total - off).min(MATH_TILE_LEN);
+        let tile_start = start + off;
+        let tile_scores = &scores[tile_start..tile_start + m];
+        let tile_dst = &mut dst_chunk[off..off + m];
+
+        exp_clamped_scaled_f64_into_resolved(
+            tile_scores,
+            -GAMMA_SCORE_CLAMP,
+            GAMMA_SCORE_CLAMP,
+            -1.0,
+            &mut exp_tile[..m],
+            backend,
+        );
+        for (j, dst) in tile_dst.iter_mut().enumerate() {
+            let idx = tile_start + j;
+            let y64 = targets[idx].to_f64();
+            let f = tile_scores[j];
+            if !y64.is_finite() || y64 <= 0.0 || !f.is_finite() {
+                return Err(idx);
+            }
+            let w64 = match weights {
+                Some(ws) => {
+                    let w = ws.at_f64(idx);
+                    if !w.is_finite() || w < 0.0 {
+                        return Err(idx);
+                    }
+                    if w == 0.0 {
+                        *dst = G::default();
+                        continue;
+                    }
+                    w
+                }
+                None => 1.0,
+            };
+            let ratio = y64 * exp_tile[j];
+            let raw_g = 1.0 - ratio;
+            let raw_h = ratio.max(GLM_HESS_FLOOR);
+            let Some(gh) = G::from_f64_checked(raw_g * w64, raw_h * w64) else {
+                return Err(idx);
+            };
+            *dst = gh;
+            local_w += w64;
+        }
+        off += m;
+    }
+    Ok(local_w)
+}
+
+/// Evaluates an L1d-tiled Tweedie gradient chunk (`0` heap allocs, `0`-ULP parity).
+#[inline]
+fn eval_tweedie_grad_chunk<G: GradSample, Y: ScalarFloat>(
+    variance_power: f64,
+    scores: &[f64],
+    targets: &[Y],
+    weights: Option<FloatSlice<'_>>,
+    start: usize,
+    dst_chunk: &mut [G],
+) -> core::result::Result<f64, usize> {
+    let backend = MathBackend::Auto.resolve().unwrap_or(MathBackend::Scalar);
+    let a = 1.0 - variance_power;
+    let b = 2.0 - variance_power;
+    let mut e1_tile = [0.0_f64; MATH_TILE_LEN];
+    let mut e2_tile = [0.0_f64; MATH_TILE_LEN];
+    let mut local_w = 0.0_f64;
+    let mut off = 0usize;
+    let total = dst_chunk.len();
+    while off < total {
+        let m = (total - off).min(MATH_TILE_LEN);
+        let tile_start = start + off;
+        let tile_scores = &scores[tile_start..tile_start + m];
+        let tile_dst = &mut dst_chunk[off..off + m];
+
+        exp_clamped_scaled_f64_into_resolved(
+            tile_scores,
+            -TWEEDIE_SCORE_CLAMP,
+            TWEEDIE_SCORE_CLAMP,
+            a,
+            &mut e1_tile[..m],
+            backend,
+        );
+        exp_clamped_scaled_f64_into_resolved(
+            tile_scores,
+            -TWEEDIE_SCORE_CLAMP,
+            TWEEDIE_SCORE_CLAMP,
+            b,
+            &mut e2_tile[..m],
+            backend,
+        );
+        for (j, dst) in tile_dst.iter_mut().enumerate() {
+            let idx = tile_start + j;
+            let y64 = targets[idx].to_f64();
+            let f = tile_scores[j];
+            if !y64.is_finite() || y64 < 0.0 || !f.is_finite() {
+                return Err(idx);
+            }
+            let w64 = match weights {
+                Some(ws) => {
+                    let w = ws.at_f64(idx);
+                    if !w.is_finite() || w < 0.0 {
+                        return Err(idx);
+                    }
+                    if w == 0.0 {
+                        *dst = G::default();
+                        continue;
+                    }
+                    w
+                }
+                None => 1.0,
+            };
+            let e1 = e1_tile[j];
+            let e2 = e2_tile[j];
+            let raw_g = -y64 * e1 + e2;
+            let raw_h = (-y64 * a * e1 + b * e2).max(GLM_HESS_FLOOR);
+            let Some(gh) = G::from_f64_checked(raw_g * w64, raw_h * w64) else {
+                return Err(idx);
+            };
+            *dst = gh;
+            local_w += w64;
+        }
+        off += m;
+    }
+    Ok(local_w)
+}
+
+/// Evaluates an L1d-tiled BinaryLogLoss gradient chunk via `sigmoid_pair_f64_into` (`0` heap allocs).
+#[inline]
+fn eval_binary_grad_chunk<G: GradSample, Y: ScalarFloat>(
+    scores: &[f64],
+    targets: &[Y],
+    weights: Option<FloatSlice<'_>>,
+    start: usize,
+    dst_chunk: &mut [G],
+) -> core::result::Result<f64, usize> {
+    let backend = MathBackend::Auto.resolve().unwrap_or(MathBackend::Scalar);
+    let mut p_tile = [0.0_f64; MATH_TILE_LEN];
+    let mut q_tile = [0.0_f64; MATH_TILE_LEN];
+    let mut local_w = 0.0_f64;
+    let mut off = 0usize;
+    let total = dst_chunk.len();
+    while off < total {
+        let m = (total - off).min(MATH_TILE_LEN);
+        let tile_start = start + off;
+        let tile_scores = &scores[tile_start..tile_start + m];
+        let tile_dst = &mut dst_chunk[off..off + m];
+
+        sigmoid_pair_f64_into_resolved(tile_scores, &mut p_tile[..m], &mut q_tile[..m], backend);
+        for (j, dst) in tile_dst.iter_mut().enumerate() {
+            let idx = tile_start + j;
+            let y64 = targets[idx].to_f64();
+            let f = tile_scores[j];
+            if !y64.is_finite() || !(0.0..=1.0).contains(&y64) || !f.is_finite() {
+                return Err(idx);
+            }
+            let w64 = match weights {
+                Some(ws) => {
+                    let w = ws.at_f64(idx);
+                    if !w.is_finite() || w < 0.0 {
+                        return Err(idx);
+                    }
+                    if w == 0.0 {
+                        *dst = G::default();
+                        continue;
+                    }
+                    w
+                }
+                None => 1.0,
+            };
+            let p = p_tile[j];
+            let q = q_tile[j];
+            let raw_g = (1.0 - y64) * p - y64 * q;
+            let raw_h = (p * q).max(BINARY_LOGLOSS_HESS_FLOOR);
+            let Some(gh) = G::from_f64_checked(raw_g * w64, raw_h * w64) else {
+                return Err(idx);
+            };
+            *dst = gh;
+            local_w += w64;
+        }
+        off += m;
     }
     Ok(local_w)
 }
@@ -2033,19 +2301,38 @@ fn eval_grad_chunk_typed<G: GradSample, Y: ScalarFloat>(
     start: usize,
     dst_chunk: &mut [G],
 ) -> core::result::Result<f64, usize> {
-    if matches!(kind, GradObjective::Poisson) {
-        return match weights {
-            None => {
-                eval_poisson_grad_chunk_unweighted(scores, targets, start, dst_chunk)?;
-                Ok(dst_chunk.len() as f64)
-            }
-            Some(FloatSlice::F32(ws)) => {
-                eval_poisson_grad_chunk_weighted(scores, targets, ws, start, dst_chunk)
-            }
-            Some(FloatSlice::F64(ws)) => {
-                eval_poisson_grad_chunk_weighted(scores, targets, ws, start, dst_chunk)
-            }
-        };
+    match kind {
+        GradObjective::Poisson => {
+            return match weights {
+                None => {
+                    eval_poisson_grad_chunk_unweighted(scores, targets, start, dst_chunk)?;
+                    Ok(dst_chunk.len() as f64)
+                }
+                Some(FloatSlice::F32(ws)) => {
+                    eval_poisson_grad_chunk_weighted(scores, targets, ws, start, dst_chunk)
+                }
+                Some(FloatSlice::F64(ws)) => {
+                    eval_poisson_grad_chunk_weighted(scores, targets, ws, start, dst_chunk)
+                }
+            };
+        }
+        GradObjective::Gamma => {
+            return eval_gamma_grad_chunk(scores, targets, weights, start, dst_chunk);
+        }
+        GradObjective::Tweedie { variance_power } => {
+            return eval_tweedie_grad_chunk(
+                variance_power,
+                scores,
+                targets,
+                weights,
+                start,
+                dst_chunk,
+            );
+        }
+        GradObjective::BinaryLogLoss => {
+            return eval_binary_grad_chunk(scores, targets, weights, start, dst_chunk);
+        }
+        _ => {}
     }
 
     match weights {
@@ -2106,8 +2393,7 @@ fn eval_grad_chunk<G: GradSample>(
     }
 }
 
-/// Evaluates an unweighted Poisson loss block `[start .. end)` with `0`-ULP exact adjacent-score
-/// `exp` caching.
+/// Evaluates an L1d-tiled unweighted Poisson loss block `[start .. end)` (`0` heap allocs).
 #[inline]
 fn eval_poisson_loss_block_unweighted<Y: ScalarFloat>(
     scores: &[f64],
@@ -2115,37 +2401,51 @@ fn eval_poisson_loss_block_unweighted<Y: ScalarFloat>(
     start: usize,
     end: usize,
 ) -> core::result::Result<(f64, f64, f64), usize> {
+    let backend = MathBackend::Auto.resolve().unwrap_or(MathBackend::Scalar);
+    let mut mu_tile = [0.0_f64; MATH_TILE_LEN];
     let mut b_loss = 0.0_f64;
-    let mut has_prev = false;
-    let mut prev_bits = 0u64;
-    let mut prev_f_c = 0.0_f64;
-    let mut prev_mu = 0.0_f64;
-
-    for (offset, &f) in scores[start..end].iter().enumerate() {
-        let i = start + offset;
-        let y64 = targets[i].to_f64();
-        if !y64.is_finite() || y64 < 0.0 || !f.is_finite() {
-            return Err(i);
-        }
-        let f_bits = f.to_bits();
-        let (f_c, mu) = if has_prev && f_bits == prev_bits {
-            (prev_f_c, prev_mu)
+    let mut tile_start = start;
+    while tile_start < end {
+        let m = (end - tile_start).min(MATH_TILE_LEN);
+        let tile_scores = &scores[tile_start..tile_start + m];
+        let f0 = tile_scores[0];
+        let f0_bits = f0.to_bits();
+        if f0.is_finite() && tile_scores[1..].iter().all(|&f| f.to_bits() == f0_bits) {
+            let f_c = f0.clamp(-POISSON_SCORE_CLAMP, POISSON_SCORE_CLAMP);
+            let mu = exp_f64(f_c);
+            for j in 0..m {
+                let i = tile_start + j;
+                let y64 = targets[i].to_f64();
+                if !y64.is_finite() || y64 < 0.0 {
+                    return Err(i);
+                }
+                b_loss += mu - y64 * f_c;
+            }
         } else {
-            let fc = f.clamp(-POISSON_SCORE_CLAMP, POISSON_SCORE_CLAMP);
-            let m = fc.exp();
-            has_prev = true;
-            prev_bits = f_bits;
-            prev_f_c = fc;
-            prev_mu = m;
-            (fc, m)
-        };
-        b_loss += mu - y64 * f_c;
+            exp_clamped_scaled_f64_into_resolved(
+                tile_scores,
+                -POISSON_SCORE_CLAMP,
+                POISSON_SCORE_CLAMP,
+                1.0,
+                &mut mu_tile[..m],
+                backend,
+            );
+            for (j, &f) in tile_scores.iter().enumerate() {
+                let i = tile_start + j;
+                let y64 = targets[i].to_f64();
+                if !y64.is_finite() || y64 < 0.0 || !f.is_finite() {
+                    return Err(i);
+                }
+                let f_c = f.clamp(-POISSON_SCORE_CLAMP, POISSON_SCORE_CLAMP);
+                b_loss += mu_tile[j] - y64 * f_c;
+            }
+        }
+        tile_start += m;
     }
     Ok((b_loss, (end - start) as f64, 0.0))
 }
 
-/// Evaluates a weighted Poisson loss block `[start .. end)` with `0`-ULP exact adjacent-score
-/// `exp` caching.
+/// Evaluates an L1d-tiled weighted Poisson loss block `[start .. end)` (`0` heap allocs).
 #[inline]
 fn eval_poisson_loss_block_weighted<Y: ScalarFloat, W: ScalarFloat>(
     scores: &[f64],
@@ -2154,36 +2454,226 @@ fn eval_poisson_loss_block_weighted<Y: ScalarFloat, W: ScalarFloat>(
     start: usize,
     end: usize,
 ) -> core::result::Result<(f64, f64, f64), usize> {
+    let backend = MathBackend::Auto.resolve().unwrap_or(MathBackend::Scalar);
+    let mut mu_tile = [0.0_f64; MATH_TILE_LEN];
     let mut b_loss = 0.0_f64;
     let mut b_w = 0.0_f64;
-    let mut has_prev = false;
-    let mut prev_bits = 0u64;
-    let mut prev_f_c = 0.0_f64;
-    let mut prev_mu = 0.0_f64;
+    let mut tile_start = start;
+    while tile_start < end {
+        let m = (end - tile_start).min(MATH_TILE_LEN);
+        let tile_scores = &scores[tile_start..tile_start + m];
+        let f0 = tile_scores[0];
+        let f0_bits = f0.to_bits();
+        if f0.is_finite() && tile_scores[1..].iter().all(|&f| f.to_bits() == f0_bits) {
+            let f_c = f0.clamp(-POISSON_SCORE_CLAMP, POISSON_SCORE_CLAMP);
+            let mu = exp_f64(f_c);
+            for j in 0..m {
+                let i = tile_start + j;
+                let y64 = targets[i].to_f64();
+                let w64 = weights[i].to_f64();
+                if !y64.is_finite() || y64 < 0.0 || !w64.is_finite() || w64 < 0.0 {
+                    return Err(i);
+                }
+                if w64 > 0.0 {
+                    b_loss += w64 * (mu - y64 * f_c);
+                    b_w += w64;
+                }
+            }
+        } else {
+            exp_clamped_scaled_f64_into_resolved(
+                tile_scores,
+                -POISSON_SCORE_CLAMP,
+                POISSON_SCORE_CLAMP,
+                1.0,
+                &mut mu_tile[..m],
+                backend,
+            );
+            for (j, &f) in tile_scores.iter().enumerate() {
+                let i = tile_start + j;
+                let y64 = targets[i].to_f64();
+                let w64 = weights[i].to_f64();
+                if !y64.is_finite() || y64 < 0.0 || !f.is_finite() || !w64.is_finite() || w64 < 0.0
+                {
+                    return Err(i);
+                }
+                if w64 > 0.0 {
+                    let f_c = f.clamp(-POISSON_SCORE_CLAMP, POISSON_SCORE_CLAMP);
+                    b_loss += w64 * (mu_tile[j] - y64 * f_c);
+                    b_w += w64;
+                }
+            }
+        }
+        tile_start += m;
+    }
+    Ok((b_loss, b_w, 0.0))
+}
 
-    for (offset, &f) in scores[start..end].iter().enumerate() {
-        let i = start + offset;
-        let y64 = targets[i].to_f64();
-        let w64 = weights[i].to_f64();
-        if !y64.is_finite() || y64 < 0.0 || !f.is_finite() || !w64.is_finite() || w64 < 0.0 {
-            return Err(i);
-        }
-        if w64 > 0.0 {
-            let f_bits = f.to_bits();
-            let (f_c, mu) = if has_prev && f_bits == prev_bits {
-                (prev_f_c, prev_mu)
-            } else {
-                let fc = f.clamp(-POISSON_SCORE_CLAMP, POISSON_SCORE_CLAMP);
-                let m = fc.exp();
-                has_prev = true;
-                prev_bits = f_bits;
-                prev_f_c = fc;
-                prev_mu = m;
-                (fc, m)
+/// Evaluates an L1d-tiled Gamma loss block `[start .. end)` (`0` heap allocs).
+#[inline]
+fn eval_gamma_loss_block<Y: ScalarFloat>(
+    scores: &[f64],
+    targets: &[Y],
+    weights: Option<FloatSlice<'_>>,
+    start: usize,
+    end: usize,
+) -> core::result::Result<(f64, f64, f64), usize> {
+    let backend = MathBackend::Auto.resolve().unwrap_or(MathBackend::Scalar);
+    let mut exp_tile = [0.0_f64; MATH_TILE_LEN];
+    let mut b_loss = 0.0_f64;
+    let mut b_w = 0.0_f64;
+    let mut tile_start = start;
+    while tile_start < end {
+        let m = (end - tile_start).min(MATH_TILE_LEN);
+        let tile_scores = &scores[tile_start..tile_start + m];
+        exp_clamped_scaled_f64_into_resolved(
+            tile_scores,
+            -GAMMA_SCORE_CLAMP,
+            GAMMA_SCORE_CLAMP,
+            -1.0,
+            &mut exp_tile[..m],
+            backend,
+        );
+        for (j, &f) in tile_scores.iter().enumerate() {
+            let i = tile_start + j;
+            let y64 = targets[i].to_f64();
+            if !y64.is_finite() || y64 <= 0.0 || !f.is_finite() {
+                return Err(i);
+            }
+            let w64 = match weights {
+                Some(ws) => {
+                    let w = ws.at_f64(i);
+                    if !w.is_finite() || w < 0.0 {
+                        return Err(i);
+                    }
+                    w
+                }
+                None => 1.0,
             };
-            b_loss += w64 * (mu - y64 * f_c);
-            b_w += w64;
+            if w64 > 0.0 {
+                let f_c = f.clamp(-GAMMA_SCORE_CLAMP, GAMMA_SCORE_CLAMP);
+                b_loss += w64 * (y64 * exp_tile[j] + f_c);
+                b_w += w64;
+            }
         }
+        tile_start += m;
+    }
+    Ok((b_loss, b_w, 0.0))
+}
+
+/// Evaluates an L1d-tiled Tweedie loss block `[start .. end)` (`0` heap allocs).
+#[inline]
+fn eval_tweedie_loss_block<Y: ScalarFloat>(
+    variance_power: f64,
+    scores: &[f64],
+    targets: &[Y],
+    weights: Option<FloatSlice<'_>>,
+    start: usize,
+    end: usize,
+) -> core::result::Result<(f64, f64, f64), usize> {
+    let backend = MathBackend::Auto.resolve().unwrap_or(MathBackend::Scalar);
+    let a = 1.0 - variance_power;
+    let b = 2.0 - variance_power;
+    let mut e1_tile = [0.0_f64; MATH_TILE_LEN];
+    let mut e2_tile = [0.0_f64; MATH_TILE_LEN];
+    let mut b_loss = 0.0_f64;
+    let mut b_w = 0.0_f64;
+    let mut tile_start = start;
+    while tile_start < end {
+        let m = (end - tile_start).min(MATH_TILE_LEN);
+        let tile_scores = &scores[tile_start..tile_start + m];
+        exp_clamped_scaled_f64_into_resolved(
+            tile_scores,
+            -TWEEDIE_SCORE_CLAMP,
+            TWEEDIE_SCORE_CLAMP,
+            a,
+            &mut e1_tile[..m],
+            backend,
+        );
+        exp_clamped_scaled_f64_into_resolved(
+            tile_scores,
+            -TWEEDIE_SCORE_CLAMP,
+            TWEEDIE_SCORE_CLAMP,
+            b,
+            &mut e2_tile[..m],
+            backend,
+        );
+        for (j, &f) in tile_scores.iter().enumerate() {
+            let i = tile_start + j;
+            let y64 = targets[i].to_f64();
+            if !y64.is_finite() || y64 < 0.0 || !f.is_finite() {
+                return Err(i);
+            }
+            let w64 = match weights {
+                Some(ws) => {
+                    let w = ws.at_f64(i);
+                    if !w.is_finite() || w < 0.0 {
+                        return Err(i);
+                    }
+                    w
+                }
+                None => 1.0,
+            };
+            if w64 > 0.0 {
+                b_loss += w64 * (-y64 * e1_tile[j] / a + e2_tile[j] / b);
+                b_w += w64;
+            }
+        }
+        tile_start += m;
+    }
+    Ok((b_loss, b_w, 0.0))
+}
+
+/// Evaluates an L1d-tiled BinaryLogLoss block `[start .. end)` (`0` heap allocs, `0`-ULP parity).
+#[inline]
+fn eval_binary_loss_block<Y: ScalarFloat>(
+    scores: &[f64],
+    targets: &[Y],
+    weights: Option<FloatSlice<'_>>,
+    start: usize,
+    end: usize,
+) -> core::result::Result<(f64, f64, f64), usize> {
+    let backend = MathBackend::Auto.resolve().unwrap_or(MathBackend::Scalar);
+    let mut neg_abs_tile = [0.0_f64; MATH_TILE_LEN];
+    let mut exp_tile = [0.0_f64; MATH_TILE_LEN];
+    let mut ln1p_tile = [0.0_f64; MATH_TILE_LEN];
+    let mut b_loss = 0.0_f64;
+    let mut b_w = 0.0_f64;
+    let mut tile_start = start;
+    while tile_start < end {
+        let m = (end - tile_start).min(MATH_TILE_LEN);
+        let tile_scores = &scores[tile_start..tile_start + m];
+        for (j, &f) in tile_scores.iter().enumerate() {
+            neg_abs_tile[j] = f64::from_bits(f.to_bits() | 0x8000_0000_0000_0000);
+        }
+        exp_f64_into_resolved(&neg_abs_tile[..m], &mut exp_tile[..m], backend);
+        ln_1p_f64_into_resolved(&exp_tile[..m], &mut ln1p_tile[..m], backend);
+        for (j, &f) in tile_scores.iter().enumerate() {
+            let i = tile_start + j;
+            let y64 = targets[i].to_f64();
+            if !y64.is_finite() || !(0.0..=1.0).contains(&y64) || !f.is_finite() {
+                return Err(i);
+            }
+            let w64 = match weights {
+                Some(ws) => {
+                    let w = ws.at_f64(i);
+                    if !w.is_finite() || w < 0.0 {
+                        return Err(i);
+                    }
+                    w
+                }
+                None => 1.0,
+            };
+            if w64 > 0.0 {
+                let sample = if f >= 0.0 {
+                    (1.0 - y64) * f + ln1p_tile[j]
+                } else {
+                    (-y64) * f + ln1p_tile[j]
+                };
+                b_loss += w64 * sample;
+                b_w += w64;
+            }
+        }
+        tile_start += m;
     }
     Ok((b_loss, b_w, 0.0))
 }
@@ -2197,16 +2687,28 @@ fn eval_scalar_loss_block_typed<Y: ScalarFloat>(
     start: usize,
     end: usize,
 ) -> core::result::Result<(f64, f64, f64), usize> {
-    if matches!(kind, GradObjective::Poisson) {
-        return match weights {
-            None => eval_poisson_loss_block_unweighted(scores, targets, start, end),
-            Some(FloatSlice::F32(ws)) => {
-                eval_poisson_loss_block_weighted(scores, targets, ws, start, end)
-            }
-            Some(FloatSlice::F64(ws)) => {
-                eval_poisson_loss_block_weighted(scores, targets, ws, start, end)
-            }
-        };
+    match kind {
+        GradObjective::Poisson => {
+            return match weights {
+                None => eval_poisson_loss_block_unweighted(scores, targets, start, end),
+                Some(FloatSlice::F32(ws)) => {
+                    eval_poisson_loss_block_weighted(scores, targets, ws, start, end)
+                }
+                Some(FloatSlice::F64(ws)) => {
+                    eval_poisson_loss_block_weighted(scores, targets, ws, start, end)
+                }
+            };
+        }
+        GradObjective::Gamma => {
+            return eval_gamma_loss_block(scores, targets, weights, start, end);
+        }
+        GradObjective::Tweedie { variance_power } => {
+            return eval_tweedie_loss_block(variance_power, scores, targets, weights, start, end);
+        }
+        GradObjective::BinaryLogLoss => {
+            return eval_binary_loss_block(scores, targets, weights, start, end);
+        }
+        _ => {}
     }
 
     let mut b_loss = 0.0_f64;
@@ -3534,7 +4036,7 @@ fn log_link_init_score_slice(
         });
     }
     let mean_y = sum_wy / sum_w;
-    let init = mean_y.ln();
+    let init = ln_f64(mean_y);
     if !init.is_finite() {
         return Err(ArborError::InvalidData {
             context: fn_ctx,
@@ -3768,7 +4270,7 @@ pub fn multiclass_softmax_init_scores_slice(
     let mut sum_log = 0.0_f64;
     for (dst, &cw) in log_priors.iter_mut().zip(&class_weights) {
         let pi = (cw / sum_w).max(MULTICLASS_INIT_PROB_EPS);
-        let l = pi.ln();
+        let l = ln_f64(pi);
         *dst = l;
         sum_log += l;
     }
@@ -3983,7 +4485,7 @@ pub fn multiclass_ova_init_scores(
     for k in 0..k_total {
         let p_c = (pos_weights[k] / sum_w).clamp(BINARY_INIT_PROB_EPS, 1.0 - BINARY_INIT_PROB_EPS);
         let q_c = (neg_weights[k] / sum_w).clamp(BINARY_INIT_PROB_EPS, 1.0 - BINARY_INIT_PROB_EPS);
-        let init_k = (p_c / q_c).ln();
+        let init_k = ln_f64(p_c / q_c);
         if !init_k.is_finite() {
             return Err(ArborError::InvalidData {
                 context: CTX,
@@ -4087,6 +4589,337 @@ impl MulticlassGradKind {
     }
 }
 
+/// Maximum number of classes batched across rows into a single `MATH_TILE_LEN = 256` logit tile
+/// (`K <= 32 => B_rows = 256 / K >= 8`, avoiding short-slice SIMD dispatch cliffs).
+const MC_ROW_BATCH_MAX_K: usize = 32;
+
+/// Maximum rows per softmax/OVA batch tile (`MATH_TILE_LEN / 3 = 85`, plus 1 safety headroom).
+const MC_MAX_BATCH_ROWS: usize = MATH_TILE_LEN / 3 + 1;
+
+/// L1d-tiled chunk evaluator for `MulticlassSoftmax` gradients (`0` heap allocations, `0`-ULP
+/// bit-identity with [`multiclass_softmax_row_grad_hess_f64`], Anti-`ls#37` multi-row batching
+/// for `K <= 32` and `exp_shifted_f64_into_resolved` for `K > 32`).
+#[allow(clippy::too_many_arguments)]
+fn eval_multiclass_softmax_chunk<G: GradSample>(
+    start_row: usize,
+    len: usize,
+    k_base: usize,
+    batch_k: usize,
+    k_total: usize,
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    slices: &mut [Option<&mut [G]>],
+) -> core::result::Result<f64, usize> {
+    let backend = MathBackend::Auto.resolve().unwrap_or(MathBackend::Scalar);
+    let k_f64 = k_total as f64;
+    let mut local_w = 0.0_f64;
+
+    if k_total <= MC_ROW_BATCH_MAX_K {
+        let max_rows = (MATH_TILE_LEN / k_total).clamp(1, MC_MAX_BATCH_ROWS);
+        let mut diff_tile = [0.0_f64; MATH_TILE_LEN];
+        let mut exp_tile = [0.0_f64; MATH_TILE_LEN];
+        let mut argmax_tile = [0u8; MC_MAX_BATCH_ROWS];
+        let mut y_tile = [0u8; MC_MAX_BATCH_ROWS];
+        let mut w_tile = [0.0_f64; MC_MAX_BATCH_ROWS];
+
+        let mut local_off = 0usize;
+        while local_off < len {
+            let m_rows = (len - local_off).min(max_rows);
+            let tile_row_start = start_row + local_off;
+
+            for r in 0..m_rows {
+                let row = tile_row_start + r;
+                let y64 = targets.at_f64(row);
+                if !y64.is_finite() || y64 < 0.0 || y64 >= k_f64 || y64.fract() != 0.0 {
+                    return Err(row);
+                }
+                let row_scores = &scores[row * k_total..(row + 1) * k_total];
+                if row_scores.iter().any(|&s| !s.is_finite()) {
+                    return Err(row);
+                }
+                let w64 = match weights {
+                    Some(ws) => {
+                        let w = ws.at_f64(row);
+                        if !w.is_finite() || w < 0.0 {
+                            return Err(row);
+                        }
+                        w
+                    }
+                    None => 1.0,
+                };
+                y_tile[r] = y64 as u8;
+                w_tile[r] = w64;
+
+                let mut max_score = f64::NEG_INFINITY;
+                let mut argmax_k = 0usize;
+                for (k, &s) in row_scores.iter().enumerate() {
+                    if s > max_score {
+                        max_score = s;
+                        argmax_k = k;
+                    }
+                }
+                argmax_tile[r] = argmax_k as u8;
+                let base_idx = r * k_total;
+                for k in 0..k_total {
+                    diff_tile[base_idx + k] = row_scores[k] - max_score;
+                }
+            }
+
+            let total_logits = m_rows * k_total;
+            exp_f64_into_resolved(
+                &diff_tile[..total_logits],
+                &mut exp_tile[..total_logits],
+                backend,
+            );
+
+            for r in 0..m_rows {
+                let local_r = local_off + r;
+                let row = tile_row_start + r;
+                let w64 = w_tile[r];
+                if w64 == 0.0 {
+                    for s_opt in slices.iter_mut().take(batch_k) {
+                        if let Some(dst) = s_opt.as_deref_mut() {
+                            dst[local_r] = G::default();
+                        }
+                    }
+                    continue;
+                }
+                local_w += w64;
+
+                let argmax_k = argmax_tile[r] as usize;
+                let true_class = y_tile[r] as usize;
+                let row_exp = &exp_tile[r * k_total..(r + 1) * k_total];
+                let mut sum_non_argmax = 0.0_f64;
+                for (k, &e_k) in row_exp.iter().enumerate() {
+                    if k != argmax_k {
+                        sum_non_argmax += e_k;
+                    }
+                }
+                let z = 1.0 + sum_non_argmax;
+                for (offset_k, s_opt) in slices.iter_mut().take(batch_k).enumerate() {
+                    let k = k_base + offset_k;
+                    let (raw_g, raw_h) = multiclass_class_grad_hess_from_cached(
+                        row_exp[k],
+                        k,
+                        true_class,
+                        argmax_k,
+                        sum_non_argmax,
+                        z,
+                    );
+                    let Some(gh) = G::from_f64_checked(raw_g * w64, raw_h * w64) else {
+                        return Err(row);
+                    };
+                    if let Some(dst) = s_opt.as_deref_mut() {
+                        dst[local_r] = gh;
+                    }
+                }
+            }
+
+            local_off += m_rows;
+        }
+    } else {
+        let mut exp_tile = [0.0_f64; MATH_TILE_LEN];
+        let mut batch_exp = [0.0_f64; MAX_STACK_CLASSES];
+
+        for local_r in 0..len {
+            let row = start_row + local_r;
+            let y64 = targets.at_f64(row);
+            if !y64.is_finite() || y64 < 0.0 || y64 >= k_f64 || y64.fract() != 0.0 {
+                return Err(row);
+            }
+            let true_class = y64 as usize;
+            let row_scores = &scores[row * k_total..(row + 1) * k_total];
+            if row_scores.iter().any(|&s| !s.is_finite()) {
+                return Err(row);
+            }
+            let w64 = match weights {
+                Some(ws) => {
+                    let w = ws.at_f64(row);
+                    if !w.is_finite() || w < 0.0 {
+                        return Err(row);
+                    }
+                    if w == 0.0 {
+                        for s_opt in slices.iter_mut().take(batch_k) {
+                            if let Some(dst) = s_opt.as_deref_mut() {
+                                dst[local_r] = G::default();
+                            }
+                        }
+                        continue;
+                    }
+                    w
+                }
+                None => 1.0,
+            };
+            local_w += w64;
+
+            let mut max_score = f64::NEG_INFINITY;
+            let mut argmax_k = 0usize;
+            for (k, &s) in row_scores.iter().enumerate() {
+                if s > max_score {
+                    max_score = s;
+                    argmax_k = k;
+                }
+            }
+
+            let mut sum_non_argmax = 0.0_f64;
+            let mut k_off = 0usize;
+            while k_off < k_total {
+                let m_k = (k_total - k_off).min(MATH_TILE_LEN);
+                exp_shifted_f64_into_resolved(
+                    &row_scores[k_off..k_off + m_k],
+                    max_score,
+                    &mut exp_tile[..m_k],
+                    backend,
+                );
+                for (j, &e_j) in exp_tile.iter().enumerate().take(m_k) {
+                    let k = k_off + j;
+                    if k != argmax_k {
+                        sum_non_argmax += e_j;
+                    }
+                }
+                k_off += m_k;
+            }
+            let z = 1.0 + sum_non_argmax;
+
+            exp_shifted_f64_into_resolved(
+                &row_scores[k_base..k_base + batch_k],
+                max_score,
+                &mut batch_exp[..batch_k],
+                backend,
+            );
+            for (offset_k, s_opt) in slices.iter_mut().take(batch_k).enumerate() {
+                let k = k_base + offset_k;
+                let (raw_g, raw_h) = multiclass_class_grad_hess_from_cached(
+                    batch_exp[offset_k],
+                    k,
+                    true_class,
+                    argmax_k,
+                    sum_non_argmax,
+                    z,
+                );
+                let Some(gh) = G::from_f64_checked(raw_g * w64, raw_h * w64) else {
+                    return Err(row);
+                };
+                if let Some(dst) = s_opt.as_deref_mut() {
+                    dst[local_r] = gh;
+                }
+            }
+        }
+    }
+
+    Ok(local_w)
+}
+
+/// L1d-tiled chunk evaluator for `MulticlassOva` gradients via `sigmoid_pair_f64_into_resolved`
+/// (`0` heap allocations, `0`-ULP bit-identity with `binary_logloss_grad_hess_f64`).
+#[allow(clippy::too_many_arguments)]
+fn eval_multiclass_ova_chunk<G: GradSample>(
+    start_row: usize,
+    len: usize,
+    k_base: usize,
+    batch_k: usize,
+    k_total: usize,
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    slices: &mut [Option<&mut [G]>],
+) -> core::result::Result<f64, usize> {
+    let backend = MathBackend::Auto.resolve().unwrap_or(MathBackend::Scalar);
+    let k_f64 = k_total as f64;
+    let max_rows = (MATH_TILE_LEN / batch_k).clamp(1, MC_MAX_BATCH_ROWS);
+    let mut score_tile = [0.0_f64; MATH_TILE_LEN];
+    let mut p_tile = [0.0_f64; MATH_TILE_LEN];
+    let mut q_tile = [0.0_f64; MATH_TILE_LEN];
+    let mut y_tile = [0usize; MC_MAX_BATCH_ROWS];
+    let mut w_tile = [0.0_f64; MC_MAX_BATCH_ROWS];
+    let contiguous_full = k_base == 0 && batch_k == k_total;
+
+    let mut local_w = 0.0_f64;
+    let mut local_off = 0usize;
+    while local_off < len {
+        let m_rows = (len - local_off).min(max_rows);
+        let tile_row_start = start_row + local_off;
+
+        for r in 0..m_rows {
+            let row = tile_row_start + r;
+            let y64 = targets.at_f64(row);
+            if !y64.is_finite() || y64 < 0.0 || y64 >= k_f64 || y64.fract() != 0.0 {
+                return Err(row);
+            }
+            let row_scores = &scores[row * k_total..(row + 1) * k_total];
+            if row_scores.iter().any(|&s| !s.is_finite()) {
+                return Err(row);
+            }
+            let w64 = match weights {
+                Some(ws) => {
+                    let w = ws.at_f64(row);
+                    if !w.is_finite() || w < 0.0 {
+                        return Err(row);
+                    }
+                    w
+                }
+                None => 1.0,
+            };
+            y_tile[r] = y64 as usize;
+            w_tile[r] = w64;
+            if !contiguous_full {
+                let dst_base = r * batch_k;
+                score_tile[dst_base..dst_base + batch_k]
+                    .copy_from_slice(&row_scores[k_base..k_base + batch_k]);
+            }
+        }
+
+        let total_elems = m_rows * batch_k;
+        let src_slice = if contiguous_full {
+            &scores[tile_row_start * k_total..(tile_row_start + m_rows) * k_total]
+        } else {
+            &score_tile[..total_elems]
+        };
+        sigmoid_pair_f64_into_resolved(
+            src_slice,
+            &mut p_tile[..total_elems],
+            &mut q_tile[..total_elems],
+            backend,
+        );
+
+        for r in 0..m_rows {
+            let local_r = local_off + r;
+            let row = tile_row_start + r;
+            let w64 = w_tile[r];
+            if w64 == 0.0 {
+                for s_opt in slices.iter_mut().take(batch_k) {
+                    if let Some(dst) = s_opt.as_deref_mut() {
+                        dst[local_r] = G::default();
+                    }
+                }
+                continue;
+            }
+            local_w += w64;
+            let true_class = y_tile[r];
+            let base = r * batch_k;
+            for (offset_k, s_opt) in slices.iter_mut().take(batch_k).enumerate() {
+                let k = k_base + offset_k;
+                let z = if k == true_class { 1.0 } else { 0.0 };
+                let p = p_tile[base + offset_k];
+                let q = q_tile[base + offset_k];
+                let raw_g = (1.0 - z) * p - z * q;
+                let raw_h = (p * q).max(BINARY_LOGLOSS_HESS_FLOOR);
+                let Some(gh) = G::from_f64_checked(raw_g * w64, raw_h * w64) else {
+                    return Err(row);
+                };
+                if let Some(dst) = s_opt.as_deref_mut() {
+                    dst[local_r] = gh;
+                }
+            }
+        }
+
+        local_off += m_rows;
+    }
+
+    Ok(local_w)
+}
+
 fn compute_multiclass_gradients_impl<G: GradSample>(
     kind: MulticlassGradKind,
     scores: &[f64],
@@ -4101,7 +4934,6 @@ fn compute_multiclass_gradients_impl<G: GradSample>(
     validate_num_classes(num_classes)?;
     let n = validate_non_empty_targets(ctx, targets)?;
     let k_total = num_classes as usize;
-    let k_f64 = f64::from(num_classes);
     check_slice_shape(ctx, scores.len(), n, k_total)?;
     check_slice_shape(ctx, out_gh.len(), n, k_total)?;
     validate_optional_weights_len(weights, n)?;
@@ -4116,134 +4948,61 @@ fn compute_multiclass_gradients_impl<G: GradSample>(
     };
 
     if parts <= 1 {
+        let mut remaining_out = out_gh;
+        let mut k_base = 0usize;
         let mut sum_w = 0.0_f64;
-        let mut exp_buf = [0.0_f64; MAX_STACK_CLASSES];
-        for row in 0..n {
-            let y64 = targets.at_f64(row);
-            if !y64.is_finite() || y64 < 0.0 || y64 >= k_f64 || y64.fract() != 0.0 {
-                return Err(diagnose_multiclass_error(
-                    ctx,
-                    targets_ctx,
+        while k_base < k_total {
+            let batch_k = (k_total - k_base).min(MAX_STACK_CLASSES);
+            let (batch_out, next_out) = remaining_out.split_at_mut(batch_k * n);
+            remaining_out = next_out;
+            let mut slices: [Option<&mut [G]>; MAX_STACK_CLASSES] =
+                [const { None }; MAX_STACK_CLASSES];
+            for (offset_k, class_slice) in batch_out.chunks_exact_mut(n).enumerate() {
+                slices[offset_k] = Some(class_slice);
+            }
+            let res = match kind {
+                MulticlassGradKind::Softmax => eval_multiclass_softmax_chunk(
+                    0,
+                    n,
+                    k_base,
+                    batch_k,
+                    k_total,
                     scores,
                     targets,
                     weights,
-                    num_classes,
-                    row,
-                ));
-            }
-            let true_class = y64 as usize;
-            let row_scores = &scores[row * k_total..(row + 1) * k_total];
-            if row_scores.iter().any(|&s| !s.is_finite()) {
-                return Err(diagnose_multiclass_error(
-                    ctx,
-                    targets_ctx,
+                    &mut slices,
+                ),
+                MulticlassGradKind::Ova => eval_multiclass_ova_chunk(
+                    0,
+                    n,
+                    k_base,
+                    batch_k,
+                    k_total,
                     scores,
                     targets,
                     weights,
-                    num_classes,
-                    row,
-                ));
-            }
-            let w64 = match weights {
-                Some(ws) => {
-                    let w = ws.at_f64(row);
-                    if !w.is_finite() || w < 0.0 {
-                        return Err(diagnose_multiclass_error(
-                            ctx,
-                            targets_ctx,
-                            scores,
-                            targets,
-                            weights,
-                            num_classes,
-                            row,
-                        ));
-                    }
-                    if w == 0.0 {
-                        for k in 0..k_total {
-                            out_gh[k * n + row] = G::default();
-                        }
-                        continue;
-                    }
-                    w
-                }
-                None => 1.0,
+                    &mut slices,
+                ),
             };
-            sum_w += w64;
-
-            match kind {
-                MulticlassGradKind::Softmax => {
-                    if k_total <= MAX_STACK_CLASSES {
-                        let (argmax_k, sum_non_argmax, z) =
-                            multiclass_softmax_row_stats_cached(row_scores, &mut exp_buf);
-                        for k in 0..k_total {
-                            let (raw_g, raw_h) = multiclass_class_grad_hess_from_cached(
-                                exp_buf[k],
-                                k,
-                                true_class,
-                                argmax_k,
-                                sum_non_argmax,
-                                z,
-                            );
-                            let Some(gh) = G::from_f64_checked(raw_g * w64, raw_h * w64) else {
-                                return Err(diagnose_multiclass_error(
-                                    ctx,
-                                    targets_ctx,
-                                    scores,
-                                    targets,
-                                    weights,
-                                    num_classes,
-                                    row,
-                                ));
-                            };
-                            out_gh[k * n + row] = gh;
-                        }
-                    } else {
-                        let (max_score, argmax_k, sum_non_argmax, z) =
-                            multiclass_softmax_row_stats(row_scores);
-                        for (k, &s_k) in row_scores.iter().enumerate() {
-                            let (raw_g, raw_h) = multiclass_class_grad_hess_from_stats(
-                                s_k,
-                                k,
-                                true_class,
-                                max_score,
-                                argmax_k,
-                                sum_non_argmax,
-                                z,
-                            );
-                            let Some(gh) = G::from_f64_checked(raw_g * w64, raw_h * w64) else {
-                                return Err(diagnose_multiclass_error(
-                                    ctx,
-                                    targets_ctx,
-                                    scores,
-                                    targets,
-                                    weights,
-                                    num_classes,
-                                    row,
-                                ));
-                            };
-                            out_gh[k * n + row] = gh;
-                        }
+            match res {
+                Ok(w) => {
+                    if k_base == 0 {
+                        sum_w = w;
                     }
                 }
-                MulticlassGradKind::Ova => {
-                    for (k, &s_k) in row_scores.iter().enumerate() {
-                        let z = if k == true_class { 1.0 } else { 0.0 };
-                        let (raw_g, raw_h) = binary_logloss_grad_hess_f64(z, s_k);
-                        let Some(gh) = G::from_f64_checked(raw_g * w64, raw_h * w64) else {
-                            return Err(diagnose_multiclass_error(
-                                ctx,
-                                targets_ctx,
-                                scores,
-                                targets,
-                                weights,
-                                num_classes,
-                                row,
-                            ));
-                        };
-                        out_gh[k * n + row] = gh;
-                    }
+                Err(bad_row) => {
+                    return Err(diagnose_multiclass_error(
+                        ctx,
+                        targets_ctx,
+                        scores,
+                        targets,
+                        weights,
+                        num_classes,
+                        bad_row,
+                    ));
                 }
             }
+            k_base += batch_k;
         }
         if weights.is_some() && (!sum_w.is_finite() || sum_w <= 0.0) {
             return Err(ArborError::InvalidData {
@@ -4293,10 +5052,8 @@ fn compute_multiclass_gradients_impl<G: GradSample>(
 
         let next_chunk = AtomicUsize::new(0);
         let first_err = AtomicUsize::new(usize::MAX);
-        let use_stack_exp_cache = k_total <= MAX_STACK_CLASSES;
         let eff_threads = pool.num_threads().min(parts);
         pool.broadcast_up_to(eff_threads, |_tid, _| {
-            let mut exp_buf = [0.0_f64; MAX_STACK_CLASSES];
             loop {
                 let chunk_idx = next_chunk.fetch_add(1, Ordering::Relaxed);
                 if chunk_idx >= parts {
@@ -4309,135 +5066,44 @@ fn compute_multiclass_gradients_impl<G: GradSample>(
                 else {
                     continue;
                 };
-                // Chunks are ordered strictly ascending by `start_row`, so once
-                // `start_row >= first_err`, no remaining chunk can contain an earlier error.
                 if start_row >= first_err.load(Ordering::Relaxed) {
                     return;
                 }
-                let mut local_w = 0.0_f64;
-                let mut had_err = false;
-                for local_r in 0..len {
-                    let row = start_row + local_r;
-                    let y64 = targets.at_f64(row);
-                    if !y64.is_finite() || y64 < 0.0 || y64 >= k_f64 || y64.fract() != 0.0 {
-                        first_err.fetch_min(row, Ordering::Relaxed);
-                        had_err = true;
-                        break;
+                let res = match kind {
+                    MulticlassGradKind::Softmax => eval_multiclass_softmax_chunk(
+                        start_row,
+                        len,
+                        k_base,
+                        batch_k,
+                        k_total,
+                        scores,
+                        targets,
+                        weights,
+                        &mut slices,
+                    ),
+                    MulticlassGradKind::Ova => eval_multiclass_ova_chunk(
+                        start_row,
+                        len,
+                        k_base,
+                        batch_k,
+                        k_total,
+                        scores,
+                        targets,
+                        weights,
+                        &mut slices,
+                    ),
+                };
+                match res {
+                    Ok(local_w) => {
+                        *weight_sums[chunk_idx]
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = local_w;
                     }
-                    let true_class = y64 as usize;
-                    let row_scores = &scores[row * k_total..(row + 1) * k_total];
-                    if row_scores.iter().any(|&s| !s.is_finite()) {
-                        first_err.fetch_min(row, Ordering::Relaxed);
-                        had_err = true;
-                        break;
-                    }
-                    let w64 = match weights {
-                        Some(ws) => {
-                            let w = ws.at_f64(row);
-                            if !w.is_finite() || w < 0.0 {
-                                first_err.fetch_min(row, Ordering::Relaxed);
-                                had_err = true;
-                                break;
-                            }
-                            if w == 0.0 {
-                                for s_opt in slices.iter_mut().take(batch_k) {
-                                    if let Some(dst) = s_opt.as_deref_mut() {
-                                        dst[local_r] = G::default();
-                                    }
-                                }
-                                continue;
-                            }
-                            w
-                        }
-                        None => 1.0,
-                    };
-                    local_w += w64;
-
-                    match kind {
-                        MulticlassGradKind::Softmax => {
-                            if use_stack_exp_cache {
-                                let (argmax_k, sum_non_argmax, z) =
-                                    multiclass_softmax_row_stats_cached(row_scores, &mut exp_buf);
-                                for (offset_k, s_opt) in slices.iter_mut().take(batch_k).enumerate()
-                                {
-                                    let k = k_base + offset_k;
-                                    let (raw_g, raw_h) = multiclass_class_grad_hess_from_cached(
-                                        exp_buf[k],
-                                        k,
-                                        true_class,
-                                        argmax_k,
-                                        sum_non_argmax,
-                                        z,
-                                    );
-                                    let Some(gh) = G::from_f64_checked(raw_g * w64, raw_h * w64)
-                                    else {
-                                        first_err.fetch_min(row, Ordering::Relaxed);
-                                        had_err = true;
-                                        break;
-                                    };
-                                    if let Some(dst) = s_opt.as_deref_mut() {
-                                        dst[local_r] = gh;
-                                    }
-                                }
-                                if had_err {
-                                    break;
-                                }
-                            } else {
-                                let (max_score, argmax_k, sum_non_argmax, z) =
-                                    multiclass_softmax_row_stats(row_scores);
-                                for (offset_k, s_opt) in slices.iter_mut().take(batch_k).enumerate()
-                                {
-                                    let k = k_base + offset_k;
-                                    let (raw_g, raw_h) = multiclass_class_grad_hess_from_stats(
-                                        row_scores[k],
-                                        k,
-                                        true_class,
-                                        max_score,
-                                        argmax_k,
-                                        sum_non_argmax,
-                                        z,
-                                    );
-                                    let Some(gh) = G::from_f64_checked(raw_g * w64, raw_h * w64)
-                                    else {
-                                        first_err.fetch_min(row, Ordering::Relaxed);
-                                        had_err = true;
-                                        break;
-                                    };
-                                    if let Some(dst) = s_opt.as_deref_mut() {
-                                        dst[local_r] = gh;
-                                    }
-                                }
-                                if had_err {
-                                    break;
-                                }
-                            }
-                        }
-                        MulticlassGradKind::Ova => {
-                            for (offset_k, s_opt) in slices.iter_mut().take(batch_k).enumerate() {
-                                let k = k_base + offset_k;
-                                let z = if k == true_class { 1.0 } else { 0.0 };
-                                let (raw_g, raw_h) = binary_logloss_grad_hess_f64(z, row_scores[k]);
-                                let Some(gh) = G::from_f64_checked(raw_g * w64, raw_h * w64) else {
-                                    first_err.fetch_min(row, Ordering::Relaxed);
-                                    had_err = true;
-                                    break;
-                                };
-                                if let Some(dst) = s_opt.as_deref_mut() {
-                                    dst[local_r] = gh;
-                                }
-                            }
-                            if had_err {
-                                break;
-                            }
-                        }
+                    Err(bad_row) => {
+                        first_err.fetch_min(bad_row, Ordering::Relaxed);
+                        return;
                     }
                 }
-                if had_err {
-                    return;
-                }
-                *weight_sums[chunk_idx]
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = local_w;
             }
         });
 
@@ -4505,51 +5171,33 @@ fn compute_multiclass_gradients_for_class_impl<G: GradSample>(
     }
     validate_optional_weights_len(weights, n)?;
 
-    let k_f64 = f64::from(num_classes);
-    let eval_row = |row: usize| -> Option<(G, f64)> {
-        let y64 = targets.at_f64(row);
-        if !y64.is_finite() || y64 < 0.0 || y64 >= k_f64 || y64.fract() != 0.0 {
-            return None;
+    let eval_chunk = |start: usize, dst_chunk: &mut [G]| -> core::result::Result<f64, usize> {
+        let len = dst_chunk.len();
+        let mut single: [Option<&mut [G]>; 1] = [Some(dst_chunk)];
+        match kind {
+            MulticlassGradKind::Softmax => eval_multiclass_softmax_chunk(
+                start,
+                len,
+                output_idx,
+                1,
+                k_total,
+                scores,
+                targets,
+                weights,
+                &mut single,
+            ),
+            MulticlassGradKind::Ova => eval_multiclass_ova_chunk(
+                start,
+                len,
+                output_idx,
+                1,
+                k_total,
+                scores,
+                targets,
+                weights,
+                &mut single,
+            ),
         }
-        let true_class = y64 as usize;
-        let row_scores = &scores[row * k_total..(row + 1) * k_total];
-        if row_scores.iter().any(|&s| !s.is_finite()) {
-            return None;
-        }
-        let w64 = match weights {
-            Some(ws) => {
-                let w = ws.at_f64(row);
-                if !w.is_finite() || w < 0.0 {
-                    return None;
-                }
-                if w == 0.0 {
-                    return Some((G::default(), 0.0));
-                }
-                w
-            }
-            None => 1.0,
-        };
-        let (raw_g, raw_h) = match kind {
-            MulticlassGradKind::Softmax => {
-                let (max_score, argmax_k, sum_non_argmax, z) =
-                    multiclass_softmax_row_stats(row_scores);
-                multiclass_class_grad_hess_from_stats(
-                    row_scores[output_idx],
-                    output_idx,
-                    true_class,
-                    max_score,
-                    argmax_k,
-                    sum_non_argmax,
-                    z,
-                )
-            }
-            MulticlassGradKind::Ova => {
-                let z = if output_idx == true_class { 1.0 } else { 0.0 };
-                binary_logloss_grad_hess_f64(z, row_scores[output_idx])
-            }
-        };
-        let gh = G::from_f64_checked(raw_g * w64, raw_h * w64)?;
-        Some((gh, w64))
     };
 
     let parts = if n < PARALLEL_MIN_ROWS || pool.num_threads() <= 1 {
@@ -4561,22 +5209,9 @@ fn compute_multiclass_gradients_for_class_impl<G: GradSample>(
     };
 
     if parts <= 1 {
-        let mut sum_w = 0.0_f64;
-        for (row, dst) in out_gh.iter_mut().enumerate() {
-            let Some((gh, w64)) = eval_row(row) else {
-                return Err(diagnose_multiclass_error(
-                    ctx,
-                    targets_ctx,
-                    scores,
-                    targets,
-                    weights,
-                    num_classes,
-                    row,
-                ));
-            };
-            *dst = gh;
-            sum_w += w64;
-        }
+        let sum_w = eval_chunk(0, out_gh).map_err(|row| {
+            diagnose_multiclass_error(ctx, targets_ctx, scores, targets, weights, num_classes, row)
+        })?;
         if weights.is_some() && (!sum_w.is_finite() || sum_w <= 0.0) {
             return Err(ArborError::InvalidData {
                 context: "weights",
@@ -4609,21 +5244,14 @@ fn compute_multiclass_gradients_for_class_impl<G: GradSample>(
             && let Some((start, dst_chunk)) =
                 slots[tid].lock().unwrap_or_else(|e| e.into_inner()).take()
         {
-            let mut local_w = 0.0_f64;
-            for (local_i, dst) in dst_chunk.iter_mut().enumerate() {
-                let row = start + local_i;
-                match eval_row(row) {
-                    Some((gh, w64)) => {
-                        *dst = gh;
-                        local_w += w64;
-                    }
-                    None => {
-                        first_err.fetch_min(row, Ordering::Relaxed);
-                        return;
-                    }
+            match eval_chunk(start, dst_chunk) {
+                Ok(local_w) => {
+                    *weight_sums[tid].lock().unwrap_or_else(|e| e.into_inner()) = local_w;
+                }
+                Err(row) => {
+                    first_err.fetch_min(row, Ordering::Relaxed);
                 }
             }
-            *weight_sums[tid].lock().unwrap_or_else(|e| e.into_inner()) = local_w;
         }
     });
 
@@ -5057,9 +5685,53 @@ fn accumulate_lambdarank_pairs<const HAS_SPREAD: bool>(
     g_acc: &mut [f64],
     h_acc: &mut [f64],
 ) -> f64 {
+    let backend = MathBackend::Auto.resolve().unwrap_or(MathBackend::Scalar);
+    let mut h_tile = [0u32; MATH_TILE_LEN];
+    let mut l_tile = [0u32; MATH_TILE_LEN];
+    let mut dndcg_tile = [0.0_f64; MATH_TILE_LEN];
+    let mut ds_tile = [0.0_f64; MATH_TILE_LEN];
+    let mut p_tile = [0.0_f64; MATH_TILE_LEN];
+    let mut q_tile = [0.0_f64; MATH_TILE_LEN];
+    let mut cnt = 0usize;
     let mut sum_lambdas = 0.0_f64;
+
+    let flush = |n_pairs: usize,
+                 h_buf: &[u32; MATH_TILE_LEN],
+                 l_buf: &[u32; MATH_TILE_LEN],
+                 dndcg_buf: &[f64; MATH_TILE_LEN],
+                 ds_buf: &[f64; MATH_TILE_LEN],
+                 p_buf: &mut [f64; MATH_TILE_LEN],
+                 q_buf: &mut [f64; MATH_TILE_LEN],
+                 g_acc: &mut [f64],
+                 h_acc: &mut [f64],
+                 sum_lambdas: &mut f64| {
+        sigmoid_pair_f64_into_resolved(
+            &ds_buf[..n_pairs],
+            &mut p_buf[..n_pairs],
+            &mut q_buf[..n_pairs],
+            backend,
+        );
+        for k in 0..n_pairs {
+            let h_idx = h_buf[k] as usize;
+            let l_idx = l_buf[k] as usize;
+            let delta_ndcg_eff = dndcg_buf[k];
+            let p_hl = p_buf[k];
+            let q_hl = q_buf[k];
+            let lambda = -LAMBDARANK_SIGMA * q_hl * delta_ndcg_eff;
+            let curv = LAMBDARANK_SIGMA
+                * LAMBDARANK_SIGMA
+                * (p_hl * q_hl).max(GLM_HESS_FLOOR)
+                * delta_ndcg_eff;
+            g_acc[h_idx] += lambda;
+            g_acc[l_idx] -= lambda;
+            h_acc[h_idx] += curv;
+            h_acc[l_idx] += curv;
+            *sum_lambdas += 2.0 * lambda.abs();
+        }
+    };
+
     for r_a in 0..outer_limit {
-        let a = order[r_a] as usize;
+        let a = order[r_a];
         let y_a = ord_rels[r_a];
         let s_a = ord_scores[r_a];
         let d_a = unit_discounts[r_a];
@@ -5069,7 +5741,7 @@ fn accumulate_lambdarank_pairs<const HAS_SPREAD: bool>(
             if y_a == y_b {
                 continue;
             }
-            let b = order[r_b] as usize;
+            let b = order[r_b];
             let s_b = ord_scores[r_b];
             let gain_b = LAMBDARANK_GAIN_TABLE[y_b as usize];
             let (h_idx, l_idx, gain_diff, raw_ds) = if y_a > y_b {
@@ -5083,19 +5755,41 @@ fn accumulate_lambdarank_pairs<const HAS_SPREAD: bool>(
             } else {
                 delta_ndcg
             };
-            let ds = LAMBDARANK_SIGMA * raw_ds;
-            let (p_hl, q_hl) = sigmoid_pair_f64(ds);
-            let lambda = -LAMBDARANK_SIGMA * q_hl * delta_ndcg_eff;
-            let curv = LAMBDARANK_SIGMA
-                * LAMBDARANK_SIGMA
-                * (p_hl * q_hl).max(GLM_HESS_FLOOR)
-                * delta_ndcg_eff;
-            g_acc[h_idx] += lambda;
-            g_acc[l_idx] -= lambda;
-            h_acc[h_idx] += curv;
-            h_acc[l_idx] += curv;
-            sum_lambdas += 2.0 * lambda.abs();
+            h_tile[cnt] = h_idx;
+            l_tile[cnt] = l_idx;
+            dndcg_tile[cnt] = delta_ndcg_eff;
+            ds_tile[cnt] = LAMBDARANK_SIGMA * raw_ds;
+            cnt += 1;
+            if cnt == MATH_TILE_LEN {
+                flush(
+                    cnt,
+                    &h_tile,
+                    &l_tile,
+                    &dndcg_tile,
+                    &ds_tile,
+                    &mut p_tile,
+                    &mut q_tile,
+                    g_acc,
+                    h_acc,
+                    &mut sum_lambdas,
+                );
+                cnt = 0;
+            }
         }
+    }
+    if cnt > 0 {
+        flush(
+            cnt,
+            &h_tile,
+            &l_tile,
+            &dndcg_tile,
+            &ds_tile,
+            &mut p_tile,
+            &mut q_tile,
+            g_acc,
+            h_acc,
+            &mut sum_lambdas,
+        );
     }
     sum_lambdas
 }
@@ -5233,7 +5927,7 @@ fn compute_lambdarank_single_query<G: GradSample>(
     // Cancellation-free per-query L1-log normalization `log2(1 + S) / S` via `ln_1p`,
     // matching LightGBM / XGBoost while remaining smooth and accurate down to subnormal `S`.
     let norm_factor = if sum_lambdas > 0.0 {
-        (sum_lambdas.ln_1p() / sum_lambdas) / core::f64::consts::LN_2
+        (ln_1p_f64(sum_lambdas) / sum_lambdas) / core::f64::consts::LN_2
     } else {
         1.0 / core::f64::consts::LN_2
     };
@@ -5331,13 +6025,12 @@ fn compute_xendcg_single_query<G: GradSample>(
     let t_cur = &mut ts.h_acc[..m];
     let t_next = &mut ts.aux_acc[..m];
 
+    let backend = MathBackend::Auto.resolve().unwrap_or(MathBackend::Scalar);
+    exp_shifted_f64_into_resolved(q_scores, s_max, e_buf, backend);
+    e_buf[argmax_k] = 1.0;
     let mut s_other_e = 0.0_f64;
-    for j in 0..m {
-        if j == argmax_k {
-            e_buf[j] = 1.0;
-        } else {
-            let ej = (q_scores[j] - s_max).exp();
-            e_buf[j] = ej;
+    for (j, &ej) in e_buf.iter().enumerate() {
+        if j != argmax_k {
             s_other_e += ej;
         }
     }
@@ -5377,7 +6070,7 @@ fn compute_xendcg_single_query<G: GradSample>(
         let mut s_second_sum = 0.0_f64;
         for (j, &s) in q_scores.iter().enumerate() {
             if j != argmax_k {
-                s_second_sum += (s - s_second).exp();
+                s_second_sum += exp_f64(s - s_second);
             }
         }
         Some((s_second, s_second_sum))
@@ -5403,7 +6096,9 @@ fn compute_xendcg_single_query<G: GradSample>(
                 let rho_i = e_i / z;
                 let q_i = (z - e_i) / z;
                 let w_tail_i = match tail_shift {
-                    Some((s_second, s_second_sum)) => (q_scores[i] - s_second).exp() / s_second_sum,
+                    Some((s_second, s_second_sum)) => {
+                        exp_f64(q_scores[i] - s_second) / s_second_sum
+                    }
                     None => e_i / s_other_e,
                 };
                 u[i] = v_star * w_tail_i + rho_i * (s_other_v - v[i] / q_i);
@@ -6227,26 +6922,366 @@ pub fn eval_binary_logloss_raw(
     )
 }
 
+/// Evaluates an L1d-tiled `MulticlassSoftmax` loss block `[start .. end)` (`0` heap allocs,
+/// `0`-ULP parity with [`multiclass_softmax_loss_sample`]).
+fn eval_multiclass_softmax_loss_block(
+    raw_scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    k_total: usize,
+    start: usize,
+    end: usize,
+) -> core::result::Result<(f64, f64, f64), usize> {
+    let backend = MathBackend::Auto.resolve().unwrap_or(MathBackend::Scalar);
+    let k_f64 = k_total as f64;
+    let mut b_loss = 0.0_f64;
+    let mut b_w = 0.0_f64;
+
+    if k_total <= MC_ROW_BATCH_MAX_K {
+        let max_rows = (MATH_TILE_LEN / k_total).clamp(1, MC_MAX_BATCH_ROWS);
+        let mut diff_tile = [0.0_f64; MATH_TILE_LEN];
+        let mut exp_tile = [0.0_f64; MATH_TILE_LEN];
+        let mut max_tile = [0.0_f64; MC_MAX_BATCH_ROWS];
+        let mut argmax_tile = [0u8; MC_MAX_BATCH_ROWS];
+        let mut y_tile = [0u8; MC_MAX_BATCH_ROWS];
+        let mut w_tile = [0.0_f64; MC_MAX_BATCH_ROWS];
+        let mut ln1p_in = [0.0_f64; MC_MAX_BATCH_ROWS];
+        let mut ln1p_out = [0.0_f64; MC_MAX_BATCH_ROWS];
+        let mut ln1p_row = [0u8; MC_MAX_BATCH_ROWS];
+        let mut ln_in = [0.0_f64; MC_MAX_BATCH_ROWS];
+        let mut ln_out = [0.0_f64; MC_MAX_BATCH_ROWS];
+        let mut ln_row = [0u8; MC_MAX_BATCH_ROWS];
+        let mut row_loss = [0.0_f64; MC_MAX_BATCH_ROWS];
+
+        let mut tile_row = start;
+        while tile_row < end {
+            let m_rows = (end - tile_row).min(max_rows);
+            for r in 0..m_rows {
+                let row = tile_row + r;
+                let y64 = targets.at_f64(row);
+                if !y64.is_finite() || y64 < 0.0 || y64 >= k_f64 || y64.fract() != 0.0 {
+                    return Err(row);
+                }
+                let row_scores = &raw_scores[row * k_total..(row + 1) * k_total];
+                if row_scores.iter().any(|&s| !s.is_finite()) {
+                    return Err(row);
+                }
+                let w64 = match weights {
+                    Some(ws) => {
+                        let w = ws.at_f64(row);
+                        if !w.is_finite() || w < 0.0 {
+                            return Err(row);
+                        }
+                        w
+                    }
+                    None => 1.0,
+                };
+                y_tile[r] = y64 as u8;
+                w_tile[r] = w64;
+
+                let mut max_score = f64::NEG_INFINITY;
+                let mut argmax_k = 0usize;
+                for (k, &s) in row_scores.iter().enumerate() {
+                    if s > max_score {
+                        max_score = s;
+                        argmax_k = k;
+                    }
+                }
+                max_tile[r] = max_score;
+                argmax_tile[r] = argmax_k as u8;
+                let base_idx = r * k_total;
+                for k in 0..k_total {
+                    diff_tile[base_idx + k] = row_scores[k] - max_score;
+                }
+            }
+
+            let total_logits = m_rows * k_total;
+            exp_f64_into_resolved(
+                &diff_tile[..total_logits],
+                &mut exp_tile[..total_logits],
+                backend,
+            );
+
+            let mut n_ln1p = 0usize;
+            let mut n_ln = 0usize;
+            for r in 0..m_rows {
+                if w_tile[r] <= 0.0 {
+                    continue;
+                }
+                let argmax_k = argmax_tile[r] as usize;
+                let true_class = y_tile[r] as usize;
+                let row_exp = &exp_tile[r * k_total..(r + 1) * k_total];
+                let mut sum_non_argmax = 0.0_f64;
+                for (k, &e_k) in row_exp.iter().enumerate() {
+                    if k != argmax_k {
+                        sum_non_argmax += e_k;
+                    }
+                }
+                if true_class == argmax_k {
+                    ln1p_in[n_ln1p] = sum_non_argmax;
+                    ln1p_row[n_ln1p] = r as u8;
+                    n_ln1p += 1;
+                } else {
+                    ln_in[n_ln] = 1.0 + sum_non_argmax;
+                    ln_row[n_ln] = r as u8;
+                    n_ln += 1;
+                }
+            }
+            if n_ln1p > 0 {
+                ln_1p_f64_into_resolved(&ln1p_in[..n_ln1p], &mut ln1p_out[..n_ln1p], backend);
+                for j in 0..n_ln1p {
+                    row_loss[ln1p_row[j] as usize] = ln1p_out[j];
+                }
+            }
+            if n_ln > 0 {
+                ln_f64_into_resolved(&ln_in[..n_ln], &mut ln_out[..n_ln], backend);
+                for j in 0..n_ln {
+                    let r = ln_row[j] as usize;
+                    let row = tile_row + r;
+                    let true_class = y_tile[r] as usize;
+                    let f_true = raw_scores[row * k_total + true_class];
+                    let max_score = max_tile[r];
+                    row_loss[r] = if f_true == max_score {
+                        ln_out[j]
+                    } else {
+                        ln_out[j] + (max_score - f_true)
+                    };
+                }
+            }
+
+            for r in 0..m_rows {
+                let w64 = w_tile[r];
+                if w64 > 0.0 {
+                    b_loss += w64 * row_loss[r];
+                    b_w += w64;
+                }
+            }
+
+            tile_row += m_rows;
+        }
+    } else {
+        let mut exp_tile = [0.0_f64; MATH_TILE_LEN];
+        for row in start..end {
+            let y64 = targets.at_f64(row);
+            if !y64.is_finite() || y64 < 0.0 || y64 >= k_f64 || y64.fract() != 0.0 {
+                return Err(row);
+            }
+            let true_class = y64 as usize;
+            let row_scores = &raw_scores[row * k_total..(row + 1) * k_total];
+            if row_scores.iter().any(|&s| !s.is_finite()) {
+                return Err(row);
+            }
+            let w64 = match weights {
+                Some(ws) => {
+                    let w = ws.at_f64(row);
+                    if !w.is_finite() || w < 0.0 {
+                        return Err(row);
+                    }
+                    w
+                }
+                None => 1.0,
+            };
+            if w64 > 0.0 {
+                let mut max_score = f64::NEG_INFINITY;
+                let mut argmax_k = 0usize;
+                for (k, &s) in row_scores.iter().enumerate() {
+                    if s > max_score {
+                        max_score = s;
+                        argmax_k = k;
+                    }
+                }
+                let mut sum_non_argmax = 0.0_f64;
+                let mut k_off = 0usize;
+                while k_off < k_total {
+                    let m_k = (k_total - k_off).min(MATH_TILE_LEN);
+                    exp_shifted_f64_into_resolved(
+                        &row_scores[k_off..k_off + m_k],
+                        max_score,
+                        &mut exp_tile[..m_k],
+                        backend,
+                    );
+                    for (j, &e_j) in exp_tile.iter().enumerate().take(m_k) {
+                        if k_off + j != argmax_k {
+                            sum_non_argmax += e_j;
+                        }
+                    }
+                    k_off += m_k;
+                }
+                let sample = if true_class == argmax_k {
+                    ln_1p_f64(sum_non_argmax)
+                } else {
+                    let z = 1.0 + sum_non_argmax;
+                    let f_true = row_scores[true_class];
+                    if f_true == max_score {
+                        ln_f64(z)
+                    } else {
+                        ln_f64(z) + (max_score - f_true)
+                    }
+                };
+                b_loss += w64 * sample;
+                b_w += w64;
+            }
+        }
+    }
+
+    Ok((b_loss, b_w, 0.0))
+}
+
+/// Evaluates an L1d-tiled `MulticlassOva` loss block `[start .. end)` (`0` heap allocs,
+/// `0`-ULP parity with [`multiclass_ova_loss_sample`]).
+fn eval_multiclass_ova_loss_block(
+    raw_scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    k_total: usize,
+    start: usize,
+    end: usize,
+) -> core::result::Result<(f64, f64, f64), usize> {
+    let backend = MathBackend::Auto.resolve().unwrap_or(MathBackend::Scalar);
+    let k_f64 = k_total as f64;
+    let mut neg_abs_tile = [0.0_f64; MATH_TILE_LEN];
+    let mut exp_tile = [0.0_f64; MATH_TILE_LEN];
+    let mut ln1p_tile = [0.0_f64; MATH_TILE_LEN];
+    let mut b_loss = 0.0_f64;
+    let mut b_w = 0.0_f64;
+
+    if k_total <= MATH_TILE_LEN {
+        let max_rows = (MATH_TILE_LEN / k_total).clamp(1, MC_MAX_BATCH_ROWS);
+        let mut y_tile = [0usize; MC_MAX_BATCH_ROWS];
+        let mut w_tile = [0.0_f64; MC_MAX_BATCH_ROWS];
+        let mut tile_row = start;
+        while tile_row < end {
+            let m_rows = (end - tile_row).min(max_rows);
+            for r in 0..m_rows {
+                let row = tile_row + r;
+                let y64 = targets.at_f64(row);
+                if !y64.is_finite() || y64 < 0.0 || y64 >= k_f64 || y64.fract() != 0.0 {
+                    return Err(row);
+                }
+                let row_scores = &raw_scores[row * k_total..(row + 1) * k_total];
+                if row_scores.iter().any(|&s| !s.is_finite()) {
+                    return Err(row);
+                }
+                let w64 = match weights {
+                    Some(ws) => {
+                        let w = ws.at_f64(row);
+                        if !w.is_finite() || w < 0.0 {
+                            return Err(row);
+                        }
+                        w
+                    }
+                    None => 1.0,
+                };
+                y_tile[r] = y64 as usize;
+                w_tile[r] = w64;
+            }
+            let total_logits = m_rows * k_total;
+            let flat_scores = &raw_scores[tile_row * k_total..(tile_row + m_rows) * k_total];
+            for (j, &s) in flat_scores.iter().enumerate() {
+                neg_abs_tile[j] = f64::from_bits(s.to_bits() | 0x8000_0000_0000_0000);
+            }
+            exp_f64_into_resolved(
+                &neg_abs_tile[..total_logits],
+                &mut exp_tile[..total_logits],
+                backend,
+            );
+            ln_1p_f64_into_resolved(
+                &exp_tile[..total_logits],
+                &mut ln1p_tile[..total_logits],
+                backend,
+            );
+
+            for r in 0..m_rows {
+                let w64 = w_tile[r];
+                if w64 > 0.0 {
+                    let true_class = y_tile[r];
+                    let base = r * k_total;
+                    let mut sum = 0.0_f64;
+                    for k in 0..k_total {
+                        let s = flat_scores[base + k];
+                        let z = if k == true_class { 1.0 } else { 0.0 };
+                        let term = if s >= 0.0 {
+                            (1.0 - z) * s + ln1p_tile[base + k]
+                        } else {
+                            (-z) * s + ln1p_tile[base + k]
+                        };
+                        sum += term;
+                    }
+                    b_loss += w64 * sum;
+                    b_w += w64;
+                }
+            }
+            tile_row += m_rows;
+        }
+    } else {
+        for row in start..end {
+            let y64 = targets.at_f64(row);
+            if !y64.is_finite() || y64 < 0.0 || y64 >= k_f64 || y64.fract() != 0.0 {
+                return Err(row);
+            }
+            let true_class = y64 as usize;
+            let row_scores = &raw_scores[row * k_total..(row + 1) * k_total];
+            if row_scores.iter().any(|&s| !s.is_finite()) {
+                return Err(row);
+            }
+            let w64 = match weights {
+                Some(ws) => {
+                    let w = ws.at_f64(row);
+                    if !w.is_finite() || w < 0.0 {
+                        return Err(row);
+                    }
+                    w
+                }
+                None => 1.0,
+            };
+            if w64 > 0.0 {
+                let mut sum = 0.0_f64;
+                let mut k_off = 0usize;
+                while k_off < k_total {
+                    let m_k = (k_total - k_off).min(MATH_TILE_LEN);
+                    let chunk = &row_scores[k_off..k_off + m_k];
+                    for (j, &s) in chunk.iter().enumerate() {
+                        neg_abs_tile[j] = f64::from_bits(s.to_bits() | 0x8000_0000_0000_0000);
+                    }
+                    exp_f64_into_resolved(&neg_abs_tile[..m_k], &mut exp_tile[..m_k], backend);
+                    ln_1p_f64_into_resolved(&exp_tile[..m_k], &mut ln1p_tile[..m_k], backend);
+                    for j in 0..m_k {
+                        let k = k_off + j;
+                        let s = chunk[j];
+                        let z = if k == true_class { 1.0 } else { 0.0 };
+                        sum += if s >= 0.0 {
+                            (1.0 - z) * s + ln1p_tile[j]
+                        } else {
+                            (-z) * s + ln1p_tile[j]
+                        };
+                    }
+                    k_off += m_k;
+                }
+                b_loss += w64 * sum;
+                b_w += w64;
+            }
+        }
+    }
+
+    Ok((b_loss, b_w, 0.0))
+}
+
 #[allow(clippy::too_many_arguments)]
-fn eval_multiclass_loss_impl<F>(
+fn eval_multiclass_loss_tiled(
     context: &'static str,
     targets_context: &'static str,
+    kind: MulticlassGradKind,
     raw_scores: &[f64],
     targets: FloatSlice<'_>,
     weights: Option<FloatSlice<'_>>,
     num_classes: u32,
     determinism: &DeterminismConfig,
     pool: &ThreadPool,
-    sample_loss: F,
-) -> Result<f64>
-where
-    F: Fn(&[f64], usize) -> f64 + Sync,
-{
+) -> Result<f64> {
     determinism.validate()?;
     validate_num_classes(num_classes)?;
     let n = validate_non_empty_targets(context, targets)?;
     let k_total = num_classes as usize;
-    let k_f64 = f64::from(num_classes);
     check_slice_shape(context, raw_scores.len(), n, k_total)?;
     validate_optional_weights_len(weights, n)?;
 
@@ -6254,37 +7289,13 @@ where
         n,
         determinism.deterministic_row_block_size,
         pool,
-        |start, end| {
-            let mut b_loss = 0.0_f64;
-            let mut b_w = 0.0_f64;
-            for row in start..end {
-                let y64 = targets.at_f64(row);
-                if !y64.is_finite() || y64 < 0.0 || y64 >= k_f64 || y64.fract() != 0.0 {
-                    return Err(row);
-                }
-                let true_class = y64 as usize;
-                let row_scores = &raw_scores[row * k_total..(row + 1) * k_total];
-                if row_scores.iter().any(|&s| !s.is_finite()) {
-                    return Err(row);
-                }
-                match weights {
-                    Some(ws) => {
-                        let w64 = ws.at_f64(row);
-                        if !w64.is_finite() || w64 < 0.0 {
-                            return Err(row);
-                        }
-                        if w64 > 0.0 {
-                            b_loss += w64 * sample_loss(row_scores, true_class);
-                            b_w += w64;
-                        }
-                    }
-                    None => {
-                        b_loss += sample_loss(row_scores, true_class);
-                        b_w += 1.0;
-                    }
-                }
+        |start, end| match kind {
+            MulticlassGradKind::Softmax => eval_multiclass_softmax_loss_block(
+                raw_scores, targets, weights, k_total, start, end,
+            ),
+            MulticlassGradKind::Ova => {
+                eval_multiclass_ova_loss_block(raw_scores, targets, weights, k_total, start, end)
             }
-            Ok((b_loss, b_w, 0.0))
         },
         |bad_row| {
             diagnose_multiclass_error(
@@ -6325,16 +7336,16 @@ pub fn eval_multiclass_softmax_loss_slice(
     determinism: &DeterminismConfig,
     pool: &ThreadPool,
 ) -> Result<f64> {
-    eval_multiclass_loss_impl(
+    eval_multiclass_loss_tiled(
         "eval_multiclass_softmax_loss",
         "MulticlassSoftmax::targets",
+        MulticlassGradKind::Softmax,
         raw_scores,
         targets,
         weights,
         num_classes,
         determinism,
         pool,
-        multiclass_softmax_loss_sample,
     )
 }
 
@@ -6370,16 +7381,16 @@ pub fn eval_multiclass_ova_loss(
     determinism: &DeterminismConfig,
     pool: &ThreadPool,
 ) -> Result<f64> {
-    eval_multiclass_loss_impl(
+    eval_multiclass_loss_tiled(
         "eval_multiclass_ova_loss",
         "MulticlassOva::targets",
+        MulticlassGradKind::Ova,
         raw_scores,
         targets,
         weights,
         num_classes,
         determinism,
         pool,
-        multiclass_ova_loss_sample,
     )
 }
 
@@ -6778,7 +7789,7 @@ pub fn gamma_init_score_slice(
         determinism.deterministic_row_block_size,
         pool,
     )?;
-    let init = canonicalize_f64(mean_y.ln());
+    let init = canonicalize_f64(ln_f64(mean_y));
     if !init.is_finite() {
         return Err(ArborError::InvalidData {
             context: CTX,
@@ -7816,8 +8827,8 @@ pub fn normal_nll_init_scores_slice(
         },
     )?;
 
-    let min_var = (2.0 * NORMAL_NLL_LOG_SIGMA_MIN).exp();
-    let max_var = (2.0 * NORMAL_NLL_LOG_SIGMA_MAX).exp();
+    let min_var = exp_f64(2.0 * NORMAL_NLL_LOG_SIGMA_MIN);
+    let max_var = exp_f64(2.0 * NORMAL_NLL_LOG_SIGMA_MAX);
 
     let log_sigma0 = if sum_w_sq.is_finite() && sum_w.is_finite() && sum_w > 0.0 {
         let var = sum_w_sq / sum_w;
@@ -7827,7 +8838,7 @@ pub fn normal_nll_init_scores_slice(
             NORMAL_NLL_LOG_SIGMA_MAX
         } else {
             canonicalize_f64(
-                (0.5 * var.ln()).clamp(NORMAL_NLL_LOG_SIGMA_MIN, NORMAL_NLL_LOG_SIGMA_MAX),
+                (0.5 * ln_f64(var)).clamp(NORMAL_NLL_LOG_SIGMA_MIN, NORMAL_NLL_LOG_SIGMA_MAX),
             )
         }
     } else {
@@ -7876,7 +8887,7 @@ pub fn normal_nll_init_scores_slice(
         let log_s = if var_s <= 0.0 {
             NORMAL_NLL_LOG_SIGMA_MIN
         } else {
-            (0.5 * var_s.ln() - inv_d.ln())
+            (0.5 * ln_f64(var_s) - ln_f64(inv_d))
                 .clamp(NORMAL_NLL_LOG_SIGMA_MIN, NORMAL_NLL_LOG_SIGMA_MAX)
         };
         canonicalize_f64(log_s)
@@ -7913,40 +8924,79 @@ pub fn compute_normal_nll_gradients_slice<G: GradSample>(
 
     let eval_chunk =
         |start: usize, dst_mu: &mut [G], dst_ls: &mut [G]| -> core::result::Result<f64, usize> {
+            let backend = MathBackend::Auto.resolve().unwrap_or(MathBackend::Scalar);
+            let mut ls_tile = [0.0_f64; MATH_TILE_LEN];
+            let mut inv_sigma_tile = [0.0_f64; MATH_TILE_LEN];
+            let mut inv_var_tile = [0.0_f64; MATH_TILE_LEN];
             let mut sum_w = 0.0_f64;
-            for local_i in 0..dst_mu.len() {
-                let row = start + local_i;
-                let mu = scores[2 * row];
-                let ls = scores[2 * row + 1];
-                let y = targets.at_f64(row);
-                if !mu.is_finite() || !ls.is_finite() || !y.is_finite() {
-                    return Err(row);
+            let total = dst_mu.len();
+            let mut off = 0usize;
+            while off < total {
+                let m = (total - off).min(MATH_TILE_LEN);
+                let tile_start = start + off;
+                for j in 0..m {
+                    ls_tile[j] = scores[2 * (tile_start + j) + 1];
                 }
-                let w = match weights {
-                    Some(ws) => {
-                        let wv = ws.at_f64(row);
-                        if !wv.is_finite() || wv < 0.0 {
-                            return Err(row);
-                        }
-                        wv
+                exp_clamped_scaled_f64_into_resolved(
+                    &ls_tile[..m],
+                    NORMAL_NLL_LOG_SIGMA_MIN,
+                    NORMAL_NLL_LOG_SIGMA_MAX,
+                    -1.0,
+                    &mut inv_sigma_tile[..m],
+                    backend,
+                );
+                exp_clamped_scaled_f64_into_resolved(
+                    &ls_tile[..m],
+                    NORMAL_NLL_LOG_SIGMA_MIN,
+                    NORMAL_NLL_LOG_SIGMA_MAX,
+                    -2.0,
+                    &mut inv_var_tile[..m],
+                    backend,
+                );
+                for j in 0..m {
+                    let local_i = off + j;
+                    let row = tile_start + j;
+                    let mu = scores[2 * row];
+                    let ls = ls_tile[j];
+                    let y = targets.at_f64(row);
+                    if !mu.is_finite() || !ls.is_finite() || !y.is_finite() {
+                        return Err(row);
                     }
-                    None => 1.0,
-                };
-                if w == 0.0 {
-                    dst_mu[local_i] = G::default();
-                    dst_ls[local_i] = G::default();
-                } else {
-                    let ((g_mu, h_mu), (g_s, h_s)) = normal_nll_grad_hess_f64(y, mu, ls);
-                    let Some(gh_mu) = G::from_f64_checked(g_mu * w, h_mu * w) else {
-                        return Err(row);
+                    let w = match weights {
+                        Some(ws) => {
+                            let wv = ws.at_f64(row);
+                            if !wv.is_finite() || wv < 0.0 {
+                                return Err(row);
+                            }
+                            wv
+                        }
+                        None => 1.0,
                     };
-                    let Some(gh_ls) = G::from_f64_checked(g_s * w, h_s * w) else {
-                        return Err(row);
-                    };
-                    dst_mu[local_i] = gh_mu;
-                    dst_ls[local_i] = gh_ls;
-                    sum_w += w;
+                    if w == 0.0 {
+                        dst_mu[local_i] = G::default();
+                        dst_ls[local_i] = G::default();
+                    } else {
+                        let inv_sigma = inv_sigma_tile[j];
+                        let inv_var = inv_var_tile[j];
+                        let r = mu - y;
+                        let z = r * inv_sigma;
+                        let z2 = z * z;
+                        let g_mu = r * inv_var;
+                        let h_mu = inv_var.max(NORMAL_NLL_MU_HESS_FLOOR);
+                        let g_s = 1.0 - z2;
+                        let h_s = (2.0 * z2).max(NORMAL_NLL_LOG_SIGMA_HESS_FLOOR);
+                        let Some(gh_mu) = G::from_f64_checked(g_mu * w, h_mu * w) else {
+                            return Err(row);
+                        };
+                        let Some(gh_ls) = G::from_f64_checked(g_s * w, h_s * w) else {
+                            return Err(row);
+                        };
+                        dst_mu[local_i] = gh_mu;
+                        dst_ls[local_i] = gh_ls;
+                        sum_w += w;
+                    }
                 }
+                off += m;
             }
             Ok(sum_w)
         };
@@ -8111,36 +9161,65 @@ pub fn compute_normal_nll_gradients_for_output_slice<G: GradSample>(
     };
 
     let eval_chunk = |start: usize, dst: &mut [G]| -> core::result::Result<f64, usize> {
+        let backend = MathBackend::Auto.resolve().unwrap_or(MathBackend::Scalar);
+        let mut ls_tile = [0.0_f64; MATH_TILE_LEN];
+        let mut exp_tile = [0.0_f64; MATH_TILE_LEN];
         let mut sum_w = 0.0_f64;
-        for (local_i, slot) in dst.iter_mut().enumerate() {
-            let row = start + local_i;
-            let mu = scores[2 * row];
-            let ls = scores[2 * row + 1];
-            let y = targets.at_f64(row);
-            if !mu.is_finite() || !ls.is_finite() || !y.is_finite() {
-                return Err(row);
+        let total = dst.len();
+        let mut off = 0usize;
+        while off < total {
+            let m = (total - off).min(MATH_TILE_LEN);
+            let tile_start = start + off;
+            for j in 0..m {
+                ls_tile[j] = scores[2 * (tile_start + j) + 1];
             }
-            let w = match weights {
-                Some(ws) => {
-                    let wv = ws.at_f64(row);
-                    if !wv.is_finite() || wv < 0.0 {
-                        return Err(row);
-                    }
-                    wv
-                }
-                None => 1.0,
-            };
-            if w == 0.0 {
-                *slot = G::default();
-            } else {
-                let (gh_mu, gh_ls) = normal_nll_grad_hess_f64(y, mu, ls);
-                let (g_raw, h_raw) = if output_idx == 0 { gh_mu } else { gh_ls };
-                let Some(gh) = G::from_f64_checked(g_raw * w, h_raw * w) else {
+            let scale = if output_idx == 0 { -2.0 } else { -1.0 };
+            exp_clamped_scaled_f64_into_resolved(
+                &ls_tile[..m],
+                NORMAL_NLL_LOG_SIGMA_MIN,
+                NORMAL_NLL_LOG_SIGMA_MAX,
+                scale,
+                &mut exp_tile[..m],
+                backend,
+            );
+            for j in 0..m {
+                let row = tile_start + j;
+                let mu = scores[2 * row];
+                let ls = ls_tile[j];
+                let y = targets.at_f64(row);
+                if !mu.is_finite() || !ls.is_finite() || !y.is_finite() {
                     return Err(row);
+                }
+                let w = match weights {
+                    Some(ws) => {
+                        let wv = ws.at_f64(row);
+                        if !wv.is_finite() || wv < 0.0 {
+                            return Err(row);
+                        }
+                        wv
+                    }
+                    None => 1.0,
                 };
-                *slot = gh;
-                sum_w += w;
+                if w == 0.0 {
+                    dst[off + j] = G::default();
+                } else {
+                    let r = mu - y;
+                    let (g_raw, h_raw) = if output_idx == 0 {
+                        let inv_var = exp_tile[j];
+                        (r * inv_var, inv_var.max(NORMAL_NLL_MU_HESS_FLOOR))
+                    } else {
+                        let z = r * exp_tile[j];
+                        let z2 = z * z;
+                        (1.0 - z2, (2.0 * z2).max(NORMAL_NLL_LOG_SIGMA_HESS_FLOOR))
+                    };
+                    let Some(gh) = G::from_f64_checked(g_raw * w, h_raw * w) else {
+                        return Err(row);
+                    };
+                    dst[off + j] = gh;
+                    sum_w += w;
+                }
             }
+            off += m;
         }
         Ok(sum_w)
     };
@@ -8283,29 +9362,51 @@ pub fn eval_normal_nll_loss_slice(
         determinism.deterministic_row_block_size,
         pool,
         |start, end| {
+            let backend = MathBackend::Auto.resolve().unwrap_or(MathBackend::Scalar);
+            let mut ls_tile = [0.0_f64; MATH_TILE_LEN];
+            let mut inv_sigma_tile = [0.0_f64; MATH_TILE_LEN];
             let mut b_loss = 0.0_f64;
             let mut b_w = 0.0_f64;
-            for i in start..end {
-                let y = targets.at_f64(i);
-                let mu = scores[2 * i];
-                let ls = scores[2 * i + 1];
-                if !y.is_finite() || !mu.is_finite() || !ls.is_finite() {
-                    return Err(i);
+            let mut tile_start = start;
+            while tile_start < end {
+                let m = (end - tile_start).min(MATH_TILE_LEN);
+                for j in 0..m {
+                    ls_tile[j] = scores[2 * (tile_start + j) + 1];
                 }
-                let w = match weights {
-                    Some(ws) => {
-                        let wv = ws.at_f64(i);
-                        if !wv.is_finite() || wv < 0.0 {
-                            return Err(i);
-                        }
-                        wv
+                exp_clamped_scaled_f64_into_resolved(
+                    &ls_tile[..m],
+                    NORMAL_NLL_LOG_SIGMA_MIN,
+                    NORMAL_NLL_LOG_SIGMA_MAX,
+                    -1.0,
+                    &mut inv_sigma_tile[..m],
+                    backend,
+                );
+                for j in 0..m {
+                    let i = tile_start + j;
+                    let y = targets.at_f64(i);
+                    let mu = scores[2 * i];
+                    let ls = ls_tile[j];
+                    if !y.is_finite() || !mu.is_finite() || !ls.is_finite() {
+                        return Err(i);
                     }
-                    None => 1.0,
-                };
-                if w > 0.0 {
-                    b_loss += w * normal_nll_loss_sample(y, mu, ls);
-                    b_w += w;
+                    let w = match weights {
+                        Some(ws) => {
+                            let wv = ws.at_f64(i);
+                            if !wv.is_finite() || wv < 0.0 {
+                                return Err(i);
+                            }
+                            wv
+                        }
+                        None => 1.0,
+                    };
+                    if w > 0.0 {
+                        let s_c = ls.clamp(NORMAL_NLL_LOG_SIGMA_MIN, NORMAL_NLL_LOG_SIGMA_MAX);
+                        let z = (mu - y) * inv_sigma_tile[j];
+                        b_loss += w * (HALF_LN_2PI + s_c + 0.5 * z * z);
+                        b_w += w;
+                    }
                 }
+                tile_start += m;
             }
             Ok((b_loss, b_w, 0.0))
         },

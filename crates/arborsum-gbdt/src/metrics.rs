@@ -14,14 +14,16 @@ use std::sync::Mutex;
 use arborsum_core::config::ObjectiveSpec;
 use arborsum_core::dataset::check_slice_shape;
 use arborsum_core::error::{ArborError, Result};
+use arborsum_core::kernels::math::{
+    MATH_TILE_LEN, MathBackend, exp_clamped_scaled_f64_into, exp_f64, exp_f64_into_with_backend,
+    exp_shifted_f64_into, ln_1p_f64, ln_1p_f64_into_with_backend, ln_f64, ln_f64_into_with_backend,
+};
 use arborsum_core::kernels::objective::{
-    gamma_deviance_sample, normal_nll_loss_sample, quantile_loss_sample,
-    validate_multi_quantile_alphas, validate_multi_rmse_targets_slice,
-    validate_strictly_positive_targets_slice,
+    GAMMA_SCORE_CLAMP, HALF_LN_2PI, NORMAL_NLL_LOG_SIGMA_MAX, NORMAL_NLL_LOG_SIGMA_MIN,
+    gamma_deviance_from_ln_exp, quantile_loss_sample, validate_multi_quantile_alphas,
+    validate_multi_rmse_targets_slice, validate_strictly_positive_targets_slice,
 };
-use arborsum_core::kernels::{
-    BINARY_INIT_PROB_EPS, binary_logloss_sample, mape_loss_sample, multiclass_ova_loss_sample,
-};
+use arborsum_core::kernels::{BINARY_INIT_PROB_EPS, binary_logloss_sample, mape_loss_sample};
 use arborsum_core::parallel::{CacheLineAligned, ThreadPool};
 use arborsum_core::types::FloatSlice;
 
@@ -495,7 +497,7 @@ fn binary_logloss_slice(
         };
         if w > 0.0 {
             let p_c = p.clamp(BINARY_INIT_PROB_EPS, 1.0 - BINARY_INIT_PROB_EPS);
-            let sample_loss = -(y * p_c.ln() + (1.0 - y) * (1.0 - p_c).ln());
+            let sample_loss = -(y * ln_f64(p_c) + (1.0 - y) * ln_f64(1.0 - p_c));
             sum_loss += w * sample_loss;
             sum_w += w;
         }
@@ -1539,24 +1541,104 @@ impl Metric for PoissonDeviance {
         eval: &EvalTargets<'_>,
         pool: &ThreadPool,
     ) -> Result<f64> {
-        eval_weighted_scalar_loss(
-            "PoissonDeviance::evaluate",
-            self.name(),
-            raw_scores,
-            eval,
+        const CTX: &str = "PoissonDeviance::evaluate";
+        reject_metric_groups(eval, self.name())?;
+        let n = validate_eval_header(CTX, raw_scores, eval, 1)?;
+        let backend = MathBackend::Auto.resolve()?;
+
+        let (sum_loss, sum_w) = metric_wave_reduce_2(
+            n,
+            METRIC_BLOCK_SIZE,
+            METRIC_PARALLEL_MIN_ROWS,
             pool,
-            ScalarTargetDomain::NonNegative,
-            |y, f| {
-                let f_c = f.clamp(-POISSON_DEVIANCE_SCORE_CLAMP, POISSON_DEVIANCE_SCORE_CLAMP);
-                let mu = f_c.exp();
-                let term = if y > 0.0 {
-                    y * (y.ln() - f_c) - (y - mu)
-                } else {
-                    mu
-                };
-                (2.0 * term).max(0.0)
+            |start, end| {
+                let mut mu_tile = [0.0_f64; MATH_TILE_LEN];
+                let mut y_pos_tile = [1.0_f64; MATH_TILE_LEN];
+                let mut ln_y_tile = [0.0_f64; MATH_TILE_LEN];
+                let mut b_loss = 0.0_f64;
+                let mut b_w = 0.0_f64;
+                let mut tile_start = start;
+                while tile_start < end {
+                    let m = (end - tile_start).min(MATH_TILE_LEN);
+                    let tile_scores = &raw_scores[tile_start..tile_start + m];
+                    let _ = exp_clamped_scaled_f64_into(
+                        tile_scores,
+                        -POISSON_DEVIANCE_SCORE_CLAMP,
+                        POISSON_DEVIANCE_SCORE_CLAMP,
+                        1.0,
+                        &mut mu_tile[..m],
+                        backend,
+                    );
+                    let mut any_pos = false;
+                    for (j, y_slot) in y_pos_tile.iter_mut().enumerate().take(m) {
+                        let y = eval.targets.at_f64(tile_start + j);
+                        if y.is_finite() && y > 0.0 {
+                            *y_slot = y;
+                            any_pos = true;
+                        } else {
+                            *y_slot = 1.0;
+                        }
+                    }
+                    if any_pos {
+                        let _ = ln_f64_into_with_backend(
+                            &y_pos_tile[..m],
+                            &mut ln_y_tile[..m],
+                            backend,
+                        );
+                    }
+                    for (j, &f) in tile_scores.iter().enumerate() {
+                        let i = tile_start + j;
+                        let y = eval.targets.at_f64(i);
+                        if !ScalarTargetDomain::NonNegative.accepts(y) || !f.is_finite() {
+                            return Err(i);
+                        }
+                        let w = match eval.weights {
+                            Some(ws) => {
+                                let wv = ws.at_f64(i);
+                                if !wv.is_finite() || wv < 0.0 {
+                                    return Err(i);
+                                }
+                                wv
+                            }
+                            None => 1.0,
+                        };
+                        if w > 0.0 {
+                            let f_c = f
+                                .clamp(-POISSON_DEVIANCE_SCORE_CLAMP, POISSON_DEVIANCE_SCORE_CLAMP);
+                            let mu = mu_tile[j];
+                            let term = if y > 0.0 {
+                                y * (ln_y_tile[j] - f_c) - (y - mu)
+                            } else {
+                                mu
+                            };
+                            b_loss += w * (2.0 * term).max(0.0);
+                            b_w += w;
+                        }
+                    }
+                    tile_start += m;
+                }
+                Ok((b_loss, b_w))
             },
-        )
+            |bad_idx| {
+                diagnose_scalar_eval_error(
+                    CTX,
+                    raw_scores,
+                    eval,
+                    bad_idx,
+                    ScalarTargetDomain::NonNegative,
+                )
+            },
+        )?;
+
+        check_positive_weight_sum(sum_w)?;
+        let val = sum_loss / sum_w;
+        if !val.is_finite() {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!("computed metric value is non-finite: {val}"),
+            });
+        }
+        Ok(val)
     }
 }
 
@@ -1613,31 +1695,96 @@ impl Metric for TweedieDeviance {
         eval: &EvalTargets<'_>,
         pool: &ThreadPool,
     ) -> Result<f64> {
+        const CTX: &str = "TweedieDeviance::evaluate";
+        reject_metric_groups(eval, self.name())?;
+        let n = validate_eval_header(CTX, raw_scores, eval, 1)?;
+        let backend = MathBackend::Auto.resolve()?;
         let p = self.variance_power;
         let one_minus_p = 1.0 - p;
         let two_minus_p = 2.0 - p;
         let denom_a = one_minus_p * two_minus_p;
-        eval_weighted_scalar_loss(
-            "TweedieDeviance::evaluate",
-            self.name(),
-            raw_scores,
-            eval,
+
+        let (sum_loss, sum_w) = metric_wave_reduce_2(
+            n,
+            METRIC_BLOCK_SIZE,
+            METRIC_PARALLEL_MIN_ROWS,
             pool,
-            ScalarTargetDomain::NonNegative,
-            |y, f| {
-                let f_c = f.clamp(-TWEEDIE_DEVIANCE_SCORE_CLAMP, TWEEDIE_DEVIANCE_SCORE_CLAMP);
-                let (a, b) = if y > 0.0 {
-                    (
-                        y.powf(two_minus_p) / denom_a,
-                        y * (one_minus_p * f_c).exp() / one_minus_p,
-                    )
-                } else {
-                    (0.0, 0.0)
-                };
-                let c = (two_minus_p * f_c).exp() / two_minus_p;
-                (2.0 * (a - b + c)).max(0.0)
+            |start, end| {
+                let mut e1_tile = [0.0_f64; MATH_TILE_LEN];
+                let mut e2_tile = [0.0_f64; MATH_TILE_LEN];
+                let mut b_loss = 0.0_f64;
+                let mut b_w = 0.0_f64;
+                let mut tile_start = start;
+                while tile_start < end {
+                    let m = (end - tile_start).min(MATH_TILE_LEN);
+                    let tile_scores = &raw_scores[tile_start..tile_start + m];
+                    let _ = exp_clamped_scaled_f64_into(
+                        tile_scores,
+                        -TWEEDIE_DEVIANCE_SCORE_CLAMP,
+                        TWEEDIE_DEVIANCE_SCORE_CLAMP,
+                        one_minus_p,
+                        &mut e1_tile[..m],
+                        backend,
+                    );
+                    let _ = exp_clamped_scaled_f64_into(
+                        tile_scores,
+                        -TWEEDIE_DEVIANCE_SCORE_CLAMP,
+                        TWEEDIE_DEVIANCE_SCORE_CLAMP,
+                        two_minus_p,
+                        &mut e2_tile[..m],
+                        backend,
+                    );
+                    for (j, &f) in tile_scores.iter().enumerate() {
+                        let i = tile_start + j;
+                        let y = eval.targets.at_f64(i);
+                        if !ScalarTargetDomain::NonNegative.accepts(y) || !f.is_finite() {
+                            return Err(i);
+                        }
+                        let w = match eval.weights {
+                            Some(ws) => {
+                                let wv = ws.at_f64(i);
+                                if !wv.is_finite() || wv < 0.0 {
+                                    return Err(i);
+                                }
+                                wv
+                            }
+                            None => 1.0,
+                        };
+                        if w > 0.0 {
+                            let (a, b) = if y > 0.0 {
+                                (y.powf(two_minus_p) / denom_a, y * e1_tile[j] / one_minus_p)
+                            } else {
+                                (0.0, 0.0)
+                            };
+                            let c = e2_tile[j] / two_minus_p;
+                            b_loss += w * (2.0 * (a - b + c)).max(0.0);
+                            b_w += w;
+                        }
+                    }
+                    tile_start += m;
+                }
+                Ok((b_loss, b_w))
             },
-        )
+            |bad_idx| {
+                diagnose_scalar_eval_error(
+                    CTX,
+                    raw_scores,
+                    eval,
+                    bad_idx,
+                    ScalarTargetDomain::NonNegative,
+                )
+            },
+        )?;
+
+        check_positive_weight_sum(sum_w)?;
+        let val = sum_loss / sum_w;
+        if !val.is_finite() {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!("computed metric value is non-finite: {val}"),
+            });
+        }
+        Ok(val)
     }
 }
 
@@ -1673,15 +1820,83 @@ impl Metric for BinaryLogLoss {
         eval: &EvalTargets<'_>,
         pool: &ThreadPool,
     ) -> Result<f64> {
-        eval_weighted_scalar_loss(
-            "BinaryLogLoss::evaluate",
-            self.name(),
-            raw_scores,
-            eval,
+        const CTX: &str = "BinaryLogLoss::evaluate";
+        reject_metric_groups(eval, self.name())?;
+        let n = validate_eval_header(CTX, raw_scores, eval, 1)?;
+        let backend = MathBackend::Auto.resolve()?;
+
+        let (sum_loss, sum_w) = metric_wave_reduce_2(
+            n,
+            METRIC_BLOCK_SIZE,
+            METRIC_PARALLEL_MIN_ROWS,
             pool,
-            ScalarTargetDomain::UnitInterval,
-            binary_logloss_sample,
-        )
+            |start, end| {
+                let mut neg_abs_tile = [0.0_f64; MATH_TILE_LEN];
+                let mut exp_tile = [0.0_f64; MATH_TILE_LEN];
+                let mut ln1p_tile = [0.0_f64; MATH_TILE_LEN];
+                let mut b_loss = 0.0_f64;
+                let mut b_w = 0.0_f64;
+                let mut tile_start = start;
+                while tile_start < end {
+                    let m = (end - tile_start).min(MATH_TILE_LEN);
+                    let tile_scores = &raw_scores[tile_start..tile_start + m];
+                    for (j, &f) in tile_scores.iter().enumerate() {
+                        neg_abs_tile[j] = f64::from_bits(f.to_bits() | 0x8000_0000_0000_0000);
+                    }
+                    let _ =
+                        exp_f64_into_with_backend(&neg_abs_tile[..m], &mut exp_tile[..m], backend);
+                    let _ =
+                        ln_1p_f64_into_with_backend(&exp_tile[..m], &mut ln1p_tile[..m], backend);
+                    for (j, &f) in tile_scores.iter().enumerate() {
+                        let i = tile_start + j;
+                        let y = eval.targets.at_f64(i);
+                        if !ScalarTargetDomain::UnitInterval.accepts(y) || !f.is_finite() {
+                            return Err(i);
+                        }
+                        let w = match eval.weights {
+                            Some(ws) => {
+                                let wv = ws.at_f64(i);
+                                if !wv.is_finite() || wv < 0.0 {
+                                    return Err(i);
+                                }
+                                wv
+                            }
+                            None => 1.0,
+                        };
+                        if w > 0.0 {
+                            let sample = if f >= 0.0 {
+                                (1.0 - y) * f + ln1p_tile[j]
+                            } else {
+                                (-y) * f + ln1p_tile[j]
+                            };
+                            b_loss += w * sample;
+                            b_w += w;
+                        }
+                    }
+                    tile_start += m;
+                }
+                Ok((b_loss, b_w))
+            },
+            |bad_idx| {
+                diagnose_scalar_eval_error(
+                    CTX,
+                    raw_scores,
+                    eval,
+                    bad_idx,
+                    ScalarTargetDomain::UnitInterval,
+                )
+            },
+        )?;
+
+        check_positive_weight_sum(sum_w)?;
+        let val = sum_loss / sum_w;
+        if !val.is_finite() {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!("computed metric value is non-finite: {val}"),
+            });
+        }
+        Ok(val)
     }
 }
 
@@ -2084,29 +2299,8 @@ where
     Ok(val)
 }
 
-#[inline]
-fn multiclass_row_logloss(row_scores: &[f64], true_class: usize) -> f64 {
-    let mut max_s = f64::NEG_INFINITY;
-    for &s in row_scores {
-        if s > max_s {
-            max_s = s;
-        }
-    }
-    let mut sum_other = 0.0_f64;
-    for (m, &s) in row_scores.iter().enumerate() {
-        if m != true_class {
-            sum_other += (s - max_s).exp();
-        }
-    }
-    let f_true = row_scores[true_class];
-    if f_true == max_s {
-        // Exact `ln(1 + sum_other)` avoiding `(1 + eps) - 1` precision loss when true class dominates.
-        sum_other.ln_1p()
-    } else {
-        let z = (f_true - max_s).exp() + sum_other;
-        (z.ln() - (f_true - max_s)).max(0.0)
-    }
-}
+const METRIC_MC_ROW_BATCH_MAX_K: usize = 32;
+const METRIC_MC_MAX_BATCH_ROWS: usize = MATH_TILE_LEN / 3 + 1;
 
 impl Metric for MulticlassLogLoss {
     #[inline]
@@ -2135,18 +2329,220 @@ impl Metric for MulticlassLogLoss {
         eval: &EvalTargets<'_>,
         pool: &ThreadPool,
     ) -> Result<f64> {
-        eval_weighted_multiclass_metric(
-            MulticlassMetricCtx {
-                targets: "MulticlassLogLoss::targets",
-                eval: "MulticlassLogLoss::evaluate",
-                metric: self.name(),
-            },
-            self.num_classes,
-            raw_scores,
-            eval,
+        const CTX: &str = "MulticlassLogLoss::evaluate";
+        reject_metric_groups(eval, self.name())?;
+        let k_total = self.num_classes;
+        let n = validate_eval_header(CTX, raw_scores, eval, k_total)?;
+        let backend = MathBackend::Auto.resolve()?;
+
+        let (sum_loss, sum_w) = metric_wave_reduce_2(
+            n,
+            METRIC_BLOCK_SIZE,
+            METRIC_PARALLEL_MIN_ROWS,
             pool,
-            multiclass_row_logloss,
-        )
+            |start, end| {
+                let mut b_loss = 0.0_f64;
+                let mut b_w = 0.0_f64;
+                if k_total <= METRIC_MC_ROW_BATCH_MAX_K {
+                    let max_rows = (MATH_TILE_LEN / k_total).clamp(1, METRIC_MC_MAX_BATCH_ROWS);
+                    let mut diff_tile = [0.0_f64; MATH_TILE_LEN];
+                    let mut exp_tile = [0.0_f64; MATH_TILE_LEN];
+                    let mut max_tile = [0.0_f64; METRIC_MC_MAX_BATCH_ROWS];
+                    let mut y_tile = [0u8; METRIC_MC_MAX_BATCH_ROWS];
+                    let mut w_tile = [0.0_f64; METRIC_MC_MAX_BATCH_ROWS];
+                    let mut ln1p_in = [0.0_f64; METRIC_MC_MAX_BATCH_ROWS];
+                    let mut ln1p_out = [0.0_f64; METRIC_MC_MAX_BATCH_ROWS];
+                    let mut ln1p_row = [0u8; METRIC_MC_MAX_BATCH_ROWS];
+                    let mut ln_in = [0.0_f64; METRIC_MC_MAX_BATCH_ROWS];
+                    let mut ln_out = [0.0_f64; METRIC_MC_MAX_BATCH_ROWS];
+                    let mut ln_row = [0u8; METRIC_MC_MAX_BATCH_ROWS];
+                    let mut row_loss = [0.0_f64; METRIC_MC_MAX_BATCH_ROWS];
+
+                    let mut tile_row = start;
+                    while tile_row < end {
+                        let m_rows = (end - tile_row).min(max_rows);
+                        for r in 0..m_rows {
+                            let i = tile_row + r;
+                            let Some(true_class) =
+                                parse_class_label(eval.targets.at_f64(i), k_total)
+                            else {
+                                return Err(i);
+                            };
+                            let w64 = match eval.weights {
+                                Some(ws) => {
+                                    let w = ws.at_f64(i);
+                                    if !w.is_finite() || w < 0.0 {
+                                        return Err(i);
+                                    }
+                                    canonicalize_zero(w)
+                                }
+                                None => 1.0,
+                            };
+                            let row_scores = &raw_scores[i * k_total..(i + 1) * k_total];
+                            if row_scores.iter().any(|s| !s.is_finite()) {
+                                return Err(i);
+                            }
+                            let mut max_s = f64::NEG_INFINITY;
+                            for &s in row_scores {
+                                if s > max_s {
+                                    max_s = s;
+                                }
+                            }
+                            y_tile[r] = true_class as u8;
+                            w_tile[r] = w64;
+                            max_tile[r] = max_s;
+                            let base = r * k_total;
+                            for k in 0..k_total {
+                                diff_tile[base + k] = row_scores[k] - max_s;
+                            }
+                        }
+
+                        let total_logits = m_rows * k_total;
+                        let _ = exp_f64_into_with_backend(
+                            &diff_tile[..total_logits],
+                            &mut exp_tile[..total_logits],
+                            backend,
+                        );
+
+                        let mut n_ln1p = 0usize;
+                        let mut n_ln = 0usize;
+                        for r in 0..m_rows {
+                            if w_tile[r] <= 0.0 {
+                                continue;
+                            }
+                            let true_class = y_tile[r] as usize;
+                            let row_exp = &exp_tile[r * k_total..(r + 1) * k_total];
+                            let mut sum_other = 0.0_f64;
+                            for (m, &e_m) in row_exp.iter().enumerate() {
+                                if m != true_class {
+                                    sum_other += e_m;
+                                }
+                            }
+                            let i = tile_row + r;
+                            let f_true = raw_scores[i * k_total + true_class];
+                            if f_true == max_tile[r] {
+                                ln1p_in[n_ln1p] = sum_other;
+                                ln1p_row[n_ln1p] = r as u8;
+                                n_ln1p += 1;
+                            } else {
+                                ln_in[n_ln] = row_exp[true_class] + sum_other;
+                                ln_row[n_ln] = r as u8;
+                                n_ln += 1;
+                            }
+                        }
+                        if n_ln1p > 0 {
+                            let _ = ln_1p_f64_into_with_backend(
+                                &ln1p_in[..n_ln1p],
+                                &mut ln1p_out[..n_ln1p],
+                                backend,
+                            );
+                            for j in 0..n_ln1p {
+                                row_loss[ln1p_row[j] as usize] = ln1p_out[j];
+                            }
+                        }
+                        if n_ln > 0 {
+                            let _ = ln_f64_into_with_backend(
+                                &ln_in[..n_ln],
+                                &mut ln_out[..n_ln],
+                                backend,
+                            );
+                            for j in 0..n_ln {
+                                let r = ln_row[j] as usize;
+                                let i = tile_row + r;
+                                let true_class = y_tile[r] as usize;
+                                let f_true = raw_scores[i * k_total + true_class];
+                                row_loss[r] = (ln_out[j] - (f_true - max_tile[r])).max(0.0);
+                            }
+                        }
+                        for r in 0..m_rows {
+                            let w64 = w_tile[r];
+                            if w64 > 0.0 {
+                                b_loss += w64 * row_loss[r];
+                                b_w += w64;
+                            }
+                        }
+                        tile_row += m_rows;
+                    }
+                } else {
+                    let mut exp_tile = [0.0_f64; MATH_TILE_LEN];
+                    for i in start..end {
+                        let Some(true_class) = parse_class_label(eval.targets.at_f64(i), k_total)
+                        else {
+                            return Err(i);
+                        };
+                        let w64 = match eval.weights {
+                            Some(ws) => {
+                                let w = ws.at_f64(i);
+                                if !w.is_finite() || w < 0.0 {
+                                    return Err(i);
+                                }
+                                canonicalize_zero(w)
+                            }
+                            None => 1.0,
+                        };
+                        let row_scores = &raw_scores[i * k_total..(i + 1) * k_total];
+                        if row_scores.iter().any(|s| !s.is_finite()) {
+                            return Err(i);
+                        }
+                        if w64 > 0.0 {
+                            let mut max_s = f64::NEG_INFINITY;
+                            for &s in row_scores {
+                                if s > max_s {
+                                    max_s = s;
+                                }
+                            }
+                            let mut sum_other = 0.0_f64;
+                            let mut k_off = 0usize;
+                            while k_off < k_total {
+                                let m_k = (k_total - k_off).min(MATH_TILE_LEN);
+                                let _ = exp_shifted_f64_into(
+                                    &row_scores[k_off..k_off + m_k],
+                                    max_s,
+                                    &mut exp_tile[..m_k],
+                                    backend,
+                                );
+                                for (j, &e_j) in exp_tile.iter().enumerate().take(m_k) {
+                                    if k_off + j != true_class {
+                                        sum_other += e_j;
+                                    }
+                                }
+                                k_off += m_k;
+                            }
+                            let f_true = row_scores[true_class];
+                            let loss = if f_true == max_s {
+                                ln_1p_f64(sum_other)
+                            } else {
+                                let z = exp_f64(f_true - max_s) + sum_other;
+                                (ln_f64(z) - (f_true - max_s)).max(0.0)
+                            };
+                            b_loss += w64 * loss;
+                            b_w += w64;
+                        }
+                    }
+                }
+                Ok((b_loss, b_w))
+            },
+            |bad_row| {
+                diagnose_multiclass_error(
+                    "MulticlassLogLoss::targets",
+                    CTX,
+                    raw_scores,
+                    eval,
+                    k_total,
+                    bad_row,
+                )
+            },
+        )?;
+
+        check_positive_weight_sum(sum_w)?;
+        let val = sum_loss / sum_w;
+        if !val.is_finite() {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!("computed multiclass metric is non-finite: {val}"),
+            });
+        }
+        Ok(val)
     }
 }
 
@@ -2212,18 +2608,171 @@ impl Metric for MulticlassOvaLogLoss {
         eval: &EvalTargets<'_>,
         pool: &ThreadPool,
     ) -> Result<f64> {
-        eval_weighted_multiclass_metric(
-            MulticlassMetricCtx {
-                targets: "MulticlassOvaLogLoss::targets",
-                eval: "MulticlassOvaLogLoss::evaluate",
-                metric: self.name(),
-            },
-            self.num_classes,
-            raw_scores,
-            eval,
+        const CTX: &str = "MulticlassOvaLogLoss::evaluate";
+        reject_metric_groups(eval, self.name())?;
+        let k_total = self.num_classes;
+        let n = validate_eval_header(CTX, raw_scores, eval, k_total)?;
+        let backend = MathBackend::Auto.resolve()?;
+
+        let (sum_loss, sum_w) = metric_wave_reduce_2(
+            n,
+            METRIC_BLOCK_SIZE,
+            METRIC_PARALLEL_MIN_ROWS,
             pool,
-            multiclass_ova_loss_sample,
-        )
+            |start, end| {
+                let mut neg_abs_tile = [0.0_f64; MATH_TILE_LEN];
+                let mut exp_tile = [0.0_f64; MATH_TILE_LEN];
+                let mut ln1p_tile = [0.0_f64; MATH_TILE_LEN];
+                let mut b_loss = 0.0_f64;
+                let mut b_w = 0.0_f64;
+                if k_total <= MATH_TILE_LEN {
+                    let max_rows = (MATH_TILE_LEN / k_total).clamp(1, METRIC_MC_MAX_BATCH_ROWS);
+                    let mut y_tile = [0usize; METRIC_MC_MAX_BATCH_ROWS];
+                    let mut w_tile = [0.0_f64; METRIC_MC_MAX_BATCH_ROWS];
+                    let mut tile_row = start;
+                    while tile_row < end {
+                        let m_rows = (end - tile_row).min(max_rows);
+                        for r in 0..m_rows {
+                            let i = tile_row + r;
+                            let Some(true_class) =
+                                parse_class_label(eval.targets.at_f64(i), k_total)
+                            else {
+                                return Err(i);
+                            };
+                            let w64 = match eval.weights {
+                                Some(ws) => {
+                                    let w = ws.at_f64(i);
+                                    if !w.is_finite() || w < 0.0 {
+                                        return Err(i);
+                                    }
+                                    canonicalize_zero(w)
+                                }
+                                None => 1.0,
+                            };
+                            let row_scores = &raw_scores[i * k_total..(i + 1) * k_total];
+                            if row_scores.iter().any(|s| !s.is_finite()) {
+                                return Err(i);
+                            }
+                            y_tile[r] = true_class;
+                            w_tile[r] = w64;
+                        }
+                        let total_logits = m_rows * k_total;
+                        let flat_scores =
+                            &raw_scores[tile_row * k_total..(tile_row + m_rows) * k_total];
+                        for (j, &s) in flat_scores.iter().enumerate() {
+                            neg_abs_tile[j] = f64::from_bits(s.to_bits() | 0x8000_0000_0000_0000);
+                        }
+                        let _ = exp_f64_into_with_backend(
+                            &neg_abs_tile[..total_logits],
+                            &mut exp_tile[..total_logits],
+                            backend,
+                        );
+                        let _ = ln_1p_f64_into_with_backend(
+                            &exp_tile[..total_logits],
+                            &mut ln1p_tile[..total_logits],
+                            backend,
+                        );
+                        for r in 0..m_rows {
+                            let w64 = w_tile[r];
+                            if w64 > 0.0 {
+                                let true_class = y_tile[r];
+                                let base = r * k_total;
+                                let mut sum = 0.0_f64;
+                                for k in 0..k_total {
+                                    let s = flat_scores[base + k];
+                                    let z = if k == true_class { 1.0 } else { 0.0 };
+                                    sum += if s >= 0.0 {
+                                        (1.0 - z) * s + ln1p_tile[base + k]
+                                    } else {
+                                        (-z) * s + ln1p_tile[base + k]
+                                    };
+                                }
+                                b_loss += w64 * sum;
+                                b_w += w64;
+                            }
+                        }
+                        tile_row += m_rows;
+                    }
+                } else {
+                    for i in start..end {
+                        let Some(true_class) = parse_class_label(eval.targets.at_f64(i), k_total)
+                        else {
+                            return Err(i);
+                        };
+                        let w64 = match eval.weights {
+                            Some(ws) => {
+                                let w = ws.at_f64(i);
+                                if !w.is_finite() || w < 0.0 {
+                                    return Err(i);
+                                }
+                                canonicalize_zero(w)
+                            }
+                            None => 1.0,
+                        };
+                        let row_scores = &raw_scores[i * k_total..(i + 1) * k_total];
+                        if row_scores.iter().any(|s| !s.is_finite()) {
+                            return Err(i);
+                        }
+                        if w64 > 0.0 {
+                            let mut sum = 0.0_f64;
+                            let mut k_off = 0usize;
+                            while k_off < k_total {
+                                let m_k = (k_total - k_off).min(MATH_TILE_LEN);
+                                let chunk = &row_scores[k_off..k_off + m_k];
+                                for (j, &s) in chunk.iter().enumerate() {
+                                    neg_abs_tile[j] =
+                                        f64::from_bits(s.to_bits() | 0x8000_0000_0000_0000);
+                                }
+                                let _ = exp_f64_into_with_backend(
+                                    &neg_abs_tile[..m_k],
+                                    &mut exp_tile[..m_k],
+                                    backend,
+                                );
+                                let _ = ln_1p_f64_into_with_backend(
+                                    &exp_tile[..m_k],
+                                    &mut ln1p_tile[..m_k],
+                                    backend,
+                                );
+                                for j in 0..m_k {
+                                    let k = k_off + j;
+                                    let s = chunk[j];
+                                    let z = if k == true_class { 1.0 } else { 0.0 };
+                                    sum += if s >= 0.0 {
+                                        (1.0 - z) * s + ln1p_tile[j]
+                                    } else {
+                                        (-z) * s + ln1p_tile[j]
+                                    };
+                                }
+                                k_off += m_k;
+                            }
+                            b_loss += w64 * sum;
+                            b_w += w64;
+                        }
+                    }
+                }
+                Ok((b_loss, b_w))
+            },
+            |bad_row| {
+                diagnose_multiclass_error(
+                    "MulticlassOvaLogLoss::targets",
+                    CTX,
+                    raw_scores,
+                    eval,
+                    k_total,
+                    bad_row,
+                )
+            },
+        )?;
+
+        check_positive_weight_sum(sum_w)?;
+        let val = sum_loss / sum_w;
+        if !val.is_finite() {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!("computed multiclass metric is non-finite: {val}"),
+            });
+        }
+        Ok(val)
     }
 }
 
@@ -2817,15 +3366,90 @@ impl Metric for GammaDeviance {
         eval: &EvalTargets<'_>,
         pool: &ThreadPool,
     ) -> Result<f64> {
-        eval_weighted_scalar_loss(
-            "GammaDeviance::evaluate",
-            self.name(),
-            raw_scores,
-            eval,
+        const CTX: &str = "GammaDeviance::evaluate";
+        reject_metric_groups(eval, self.name())?;
+        let n = validate_eval_header(CTX, raw_scores, eval, 1)?;
+        let backend = MathBackend::Auto.resolve()?;
+
+        let (sum_loss, sum_w) = metric_wave_reduce_2(
+            n,
+            METRIC_BLOCK_SIZE,
+            METRIC_PARALLEL_MIN_ROWS,
             pool,
-            ScalarTargetDomain::StrictlyPositive,
-            gamma_deviance_sample,
-        )
+            |start, end| {
+                let mut exp_neg_tile = [0.0_f64; MATH_TILE_LEN];
+                let mut y_tile = [1.0_f64; MATH_TILE_LEN];
+                let mut ln_y_tile = [0.0_f64; MATH_TILE_LEN];
+                let mut b_loss = 0.0_f64;
+                let mut b_w = 0.0_f64;
+                let mut tile_start = start;
+                while tile_start < end {
+                    let m = (end - tile_start).min(MATH_TILE_LEN);
+                    let tile_scores = &raw_scores[tile_start..tile_start + m];
+                    let _ = exp_clamped_scaled_f64_into(
+                        tile_scores,
+                        -GAMMA_SCORE_CLAMP,
+                        GAMMA_SCORE_CLAMP,
+                        -1.0,
+                        &mut exp_neg_tile[..m],
+                        backend,
+                    );
+                    for (j, y_slot) in y_tile.iter_mut().enumerate().take(m) {
+                        let y = eval.targets.at_f64(tile_start + j);
+                        *y_slot = if y.is_finite() && y > 0.0 { y } else { 1.0 };
+                    }
+                    let _ = ln_f64_into_with_backend(&y_tile[..m], &mut ln_y_tile[..m], backend);
+                    for (j, &f) in tile_scores.iter().enumerate() {
+                        let i = tile_start + j;
+                        let y = eval.targets.at_f64(i);
+                        if !ScalarTargetDomain::StrictlyPositive.accepts(y) || !f.is_finite() {
+                            return Err(i);
+                        }
+                        let w = match eval.weights {
+                            Some(ws) => {
+                                let wv = ws.at_f64(i);
+                                if !wv.is_finite() || wv < 0.0 {
+                                    return Err(i);
+                                }
+                                wv
+                            }
+                            None => 1.0,
+                        };
+                        if w > 0.0 {
+                            let f_c = f.clamp(-GAMMA_SCORE_CLAMP, GAMMA_SCORE_CLAMP);
+                            b_loss += w * gamma_deviance_from_ln_exp(
+                                y,
+                                f_c,
+                                ln_y_tile[j],
+                                exp_neg_tile[j],
+                            );
+                            b_w += w;
+                        }
+                    }
+                    tile_start += m;
+                }
+                Ok((b_loss, b_w))
+            },
+            |bad_idx| {
+                diagnose_scalar_eval_error(
+                    CTX,
+                    raw_scores,
+                    eval,
+                    bad_idx,
+                    ScalarTargetDomain::StrictlyPositive,
+                )
+            },
+        )?;
+
+        check_positive_weight_sum(sum_w)?;
+        let val = sum_loss / sum_w;
+        if !val.is_finite() {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!("computed metric value is non-finite: {val}"),
+            });
+        }
+        Ok(val)
     }
 }
 
@@ -3156,6 +3780,7 @@ impl Metric for NormalNll {
         const CTX: &str = "NormalNll::evaluate";
         reject_metric_groups(eval, self.name())?;
         let n = validate_eval_header(CTX, raw_scores, eval, 2)?;
+        let backend = MathBackend::Auto.resolve()?;
 
         let (sum_loss, sum_w) = metric_wave_reduce_2(
             n,
@@ -3163,29 +3788,50 @@ impl Metric for NormalNll {
             METRIC_PARALLEL_MIN_ROWS,
             pool,
             |start, end| {
+                let mut ls_tile = [0.0_f64; MATH_TILE_LEN];
+                let mut inv_sigma_tile = [0.0_f64; MATH_TILE_LEN];
                 let mut b_loss = 0.0_f64;
                 let mut b_w = 0.0_f64;
-                for i in start..end {
-                    let y = eval.targets.at_f64(i);
-                    let mu = raw_scores[2 * i];
-                    let ls = raw_scores[2 * i + 1];
-                    if !y.is_finite() || !mu.is_finite() || !ls.is_finite() {
-                        return Err(i);
+                let mut tile_start = start;
+                while tile_start < end {
+                    let m = (end - tile_start).min(MATH_TILE_LEN);
+                    for (j, ls_slot) in ls_tile.iter_mut().enumerate().take(m) {
+                        *ls_slot = raw_scores[2 * (tile_start + j) + 1];
                     }
-                    let w = match eval.weights {
-                        Some(ws) => {
-                            let wv = ws.at_f64(i);
-                            if !wv.is_finite() || wv < 0.0 {
-                                return Err(i);
-                            }
-                            wv
+                    let _ = exp_clamped_scaled_f64_into(
+                        &ls_tile[..m],
+                        NORMAL_NLL_LOG_SIGMA_MIN,
+                        NORMAL_NLL_LOG_SIGMA_MAX,
+                        -1.0,
+                        &mut inv_sigma_tile[..m],
+                        backend,
+                    );
+                    for j in 0..m {
+                        let i = tile_start + j;
+                        let y = eval.targets.at_f64(i);
+                        let mu = raw_scores[2 * i];
+                        let ls = ls_tile[j];
+                        if !y.is_finite() || !mu.is_finite() || !ls.is_finite() {
+                            return Err(i);
                         }
-                        None => 1.0,
-                    };
-                    if w > 0.0 {
-                        b_loss += w * normal_nll_loss_sample(y, mu, ls);
-                        b_w += w;
+                        let w = match eval.weights {
+                            Some(ws) => {
+                                let wv = ws.at_f64(i);
+                                if !wv.is_finite() || wv < 0.0 {
+                                    return Err(i);
+                                }
+                                wv
+                            }
+                            None => 1.0,
+                        };
+                        if w > 0.0 {
+                            let s_c = ls.clamp(NORMAL_NLL_LOG_SIGMA_MIN, NORMAL_NLL_LOG_SIGMA_MAX);
+                            let z = (mu - y) * inv_sigma_tile[j];
+                            b_loss += w * (HALF_LN_2PI + s_c + 0.5 * z * z);
+                            b_w += w;
+                        }
                     }
+                    tile_start += m;
                 }
                 Ok((b_loss, b_w))
             },

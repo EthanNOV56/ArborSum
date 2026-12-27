@@ -324,7 +324,19 @@ fn assert_pred_eq(actual: &[f64], expected: &[f64], uses_exp_transform: bool, la
         }
         return;
     }
-    let _ = uses_exp_transform;
+    if uses_exp_transform {
+        assert_eq!(actual.len(), expected.len(), "{label}: length mismatch");
+        for (i, (&a, &e)) in actual.iter().zip(expected).enumerate() {
+            let ulp_diff = a.to_bits().abs_diff(e.to_bits());
+            assert!(
+                ulp_diff <= 2,
+                "{label}: transcendental ULP mismatch ({ulp_diff} > 2) at idx={i} (actual={a:?} [0x{:016x}], expected={e:?} [0x{:016x}])",
+                a.to_bits(),
+                e.to_bits()
+            );
+        }
+        return;
+    }
     assert_bits_eq(actual, expected, label);
 }
 
