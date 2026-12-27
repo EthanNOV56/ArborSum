@@ -6766,4 +6766,1439 @@ mod tests {
             );
         }
     }
+
+    // ========================================================================
+    // Direct Independent Brute-Force Oracles for Vector-Leaf Split Evaluators
+    // (P1 Gap #7 — ZERO shared helpers with production split code!)
+    // ========================================================================
+
+    /// Pure mathematical L1/L2/max_delta_step/path_smooth/monotone leaf weight (independent oracle).
+    #[allow(clippy::too_many_arguments)]
+    fn oracle_vec_leaf_weight(
+        g: f64,
+        h: f64,
+        cnt: u32,
+        reg_alpha: f64,
+        reg_lambda: f64,
+        max_delta_step: Option<f64>,
+        path_smooth: f64,
+        parent_w: Option<f64>,
+        bmin: f64,
+        bmax: f64,
+    ) -> f64 {
+        let denom = h + reg_lambda;
+        let sg = if g > reg_alpha {
+            g - reg_alpha
+        } else if g < -reg_alpha {
+            g + reg_alpha
+        } else {
+            0.0
+        };
+        let w_raw = if denom <= 0.0 { 0.0 } else { -sg / denom };
+        let w_c = match max_delta_step {
+            Some(s) => w_raw.clamp(-s, s),
+            None => w_raw,
+        };
+        let w_s = match parent_w {
+            Some(pw) if path_smooth > 0.0 => {
+                let c = f64::from(cnt);
+                (c * w_c + path_smooth * pw) / (c + path_smooth)
+            }
+            _ => w_c,
+        };
+        let w_b = if bmin == f64::NEG_INFINITY && bmax == f64::INFINITY || !w_s.is_finite() {
+            w_s
+        } else {
+            w_s.clamp(bmin, bmax)
+        };
+        if w_b == 0.0 { 0.0 } else { w_b }
+    }
+
+    /// Pure mathematical `-2 * obj(w)` leaf score (independent oracle).
+    fn oracle_vec_leaf_score(
+        g: f64,
+        h: f64,
+        w: f64,
+        reg_alpha: f64,
+        reg_lambda: f64,
+        unconstrained: bool,
+    ) -> f64 {
+        if unconstrained {
+            let denom = h + reg_lambda;
+            if denom <= 0.0 {
+                return 0.0;
+            }
+            let sg = if g > reg_alpha {
+                g - reg_alpha
+            } else if g < -reg_alpha {
+                g + reg_alpha
+            } else {
+                0.0
+            };
+            (sg * sg) / denom
+        } else {
+            -(2.0 * g * w + (h + reg_lambda) * w * w + 2.0 * reg_alpha * w.abs())
+        }
+    }
+
+    /// Completely independent unpruned brute-force oracle for `evaluate_vector_numerical_feature_split`.
+    /// Directly sums left and right bins from scratch (never using subtraction or fast-path shortcuts).
+    #[allow(clippy::too_many_arguments)]
+    fn oracle_bruteforce_vector_numerical(
+        feature: usize,
+        meta: &FeatureColumnMeta,
+        hist: &[HistBin],
+        counts: &[u32],
+        k_outputs: usize,
+        parent_sums: &[HistBin],
+        parent_count: u32,
+        parent_weights: &[f64],
+        growth: &TreeGrowthConfig,
+        reg: &RegularizationConfig,
+        monotone_sign: i8,
+        bounds: &[MonotoneBounds],
+    ) -> Option<VectorCandidateSplit> {
+        let nb = usize::from(meta.num_bins);
+        let k_fin = usize::from(meta.num_non_missing_bins());
+        let miss_bin = if meta.has_missing { Some(nb - 1) } else { None };
+        let miss_cnt = miss_bin.map_or(0, |mb| counts[mb]);
+        let total_fin_cnt = parent_count.saturating_sub(miss_cnt);
+
+        let mut parent_gains = Vec::with_capacity(k_outputs);
+        let mut pg_abs = 0.0_f64;
+        for k in 0..k_outputs {
+            let b = bounds[k];
+            let unc = b.min == f64::NEG_INFINITY
+                && b.max == f64::INFINITY
+                && reg.max_delta_step.is_none()
+                && reg.path_smooth == 0.0;
+            let pg = oracle_vec_leaf_score(
+                parent_sums[k].sum_grad,
+                parent_sums[k].sum_hess,
+                parent_weights[k],
+                reg.reg_alpha,
+                reg.reg_lambda,
+                unc,
+            );
+            parent_gains.push(pg);
+            pg_abs += pg.abs();
+        }
+        let gain_thr = growth.min_split_gain.max(64.0 * f64::EPSILON * pg_abs);
+
+        let mut best: Option<VectorCandidateSplit> = None;
+
+        let mut try_split = |tb: u16, dl: bool, left_bins: &[usize], right_bins: &[usize]| {
+            let l_cnt: u32 = left_bins.iter().map(|&b| counts[b]).sum();
+            let r_cnt: u32 = right_bins.iter().map(|&b| counts[b]).sum();
+            if l_cnt < growth.min_child_samples || r_cnt < growth.min_child_samples {
+                return;
+            }
+            let mut total_gain = 0.0_f64;
+            let mut any_valid = false;
+            for k in 0..k_outputs {
+                let mut lg_sum = 0.0_f64;
+                let mut lh_sum = 0.0_f64;
+                for &b in left_bins {
+                    if counts[b] > 0 {
+                        lg_sum += hist[b * k_outputs + k].sum_grad;
+                        lh_sum += hist[b * k_outputs + k].sum_hess;
+                    }
+                }
+                let mut rg_sum = 0.0_f64;
+                let mut rh_sum = 0.0_f64;
+                for &b in right_bins {
+                    if counts[b] > 0 {
+                        rg_sum += hist[b * k_outputs + k].sum_grad;
+                        rh_sum += hist[b * k_outputs + k].sum_hess;
+                    }
+                }
+                if !lg_sum.is_finite()
+                    || !lh_sum.is_finite()
+                    || !rg_sum.is_finite()
+                    || !rh_sum.is_finite()
+                    || lh_sum <= 0.0
+                    || rh_sum <= 0.0
+                    || lh_sum < growth.min_child_weight
+                    || rh_sum < growth.min_child_weight
+                {
+                    continue;
+                }
+                let b = bounds[k];
+                let wl = oracle_vec_leaf_weight(
+                    lg_sum,
+                    lh_sum,
+                    l_cnt,
+                    reg.reg_alpha,
+                    reg.reg_lambda,
+                    reg.max_delta_step,
+                    reg.path_smooth,
+                    Some(parent_weights[k]),
+                    b.min,
+                    b.max,
+                );
+                let wr = oracle_vec_leaf_weight(
+                    rg_sum,
+                    rh_sum,
+                    r_cnt,
+                    reg.reg_alpha,
+                    reg.reg_lambda,
+                    reg.max_delta_step,
+                    reg.path_smooth,
+                    Some(parent_weights[k]),
+                    b.min,
+                    b.max,
+                );
+                if !wl.is_finite() || !wr.is_finite() {
+                    continue;
+                }
+                if (monotone_sign == 1 && wl > wr) || (monotone_sign == -1 && wl < wr) {
+                    return;
+                }
+                let unc = b.min == f64::NEG_INFINITY
+                    && b.max == f64::INFINITY
+                    && reg.max_delta_step.is_none()
+                    && reg.path_smooth == 0.0;
+                let jl =
+                    oracle_vec_leaf_score(lg_sum, lh_sum, wl, reg.reg_alpha, reg.reg_lambda, unc);
+                let jr =
+                    oracle_vec_leaf_score(rg_sum, rh_sum, wr, reg.reg_alpha, reg.reg_lambda, unc);
+                total_gain += jl + jr - parent_gains[k];
+                any_valid = true;
+            }
+            if !any_valid || !total_gain.is_finite() || total_gain <= gain_thr {
+                return;
+            }
+            let cand = VectorCandidateSplit {
+                gain: total_gain,
+                feature,
+                threshold_bin: tb,
+                default_left: dl,
+                left_count: l_cnt,
+                right_count: r_cnt,
+            };
+            let better = match best {
+                None => true,
+                Some(b_cur) => {
+                    if cand.gain != b_cur.gain {
+                        cand.gain > b_cur.gain
+                    } else {
+                        (cand.feature, cand.threshold_bin, !cand.default_left)
+                            < (b_cur.feature, b_cur.threshold_bin, !b_cur.default_left)
+                    }
+                }
+            };
+            if better {
+                best = Some(cand);
+            }
+        };
+
+        for t in 0..k_fin.saturating_sub(1) {
+            if counts[t] == 0 {
+                continue;
+            }
+            let fin_l: Vec<usize> = (0..=t).collect();
+            let fin_r: Vec<usize> = (t + 1..k_fin).collect();
+            let fin_l_cnt: u32 = fin_l.iter().map(|&b| counts[b]).sum();
+            if fin_l_cnt == 0 || fin_l_cnt >= total_fin_cnt {
+                continue;
+            }
+            if miss_cnt == 0 {
+                let r_cnt = parent_count - fin_l_cnt;
+                try_split(t as u16, fin_l_cnt >= r_cnt, &fin_l, &fin_r);
+            } else {
+                let mb = miss_bin.unwrap();
+                let mut l_dl = fin_l.clone();
+                l_dl.push(mb);
+                try_split(t as u16, true, &l_dl, &fin_r);
+                let mut r_dr = fin_r;
+                r_dr.push(mb);
+                try_split(t as u16, false, &fin_l, &r_dr);
+            }
+        }
+        if miss_cnt > 0 && total_fin_cnt > 0 {
+            let mb = miss_bin.unwrap();
+            let all_fin: Vec<usize> = (0..k_fin).collect();
+            try_split((k_fin - 1) as u16, false, &all_fin, &[mb]);
+        }
+        best
+    }
+
+    #[test]
+    fn vector_numerical_split_independent_bruteforce_oracle_regularization_scales_and_errors() {
+        use arborsum_core::rng::Xoshiro256PlusPlus;
+        let mut rng = Xoshiro256PlusPlus::from_seed(0xEC70_9001);
+
+        // 1. Exhaustive sweep across K in {1, 2, 3, 4, 5, 7, 11, 17} (hitting specialized
+        //    unconstrained fast paths K in {2,3,4,7}, generic K<=16, and general K>16),
+        //    with and without ~18% NaN missing bin, plus L1/L2/max_delta_step/path_smooth/monotone.
+        let reg_configs = [
+            RegularizationConfig {
+                reg_lambda: 1.0,
+                ..RegularizationConfig::default()
+            },
+            RegularizationConfig {
+                reg_alpha: 1.5,
+                reg_lambda: 2.0,
+                max_delta_step: Some(0.6),
+                path_smooth: 5.0,
+                ..RegularizationConfig::default()
+            },
+            RegularizationConfig {
+                reg_alpha: 0.25,
+                reg_lambda: 0.0,
+                max_delta_step: None,
+                path_smooth: 3.0,
+                ..RegularizationConfig::default()
+            },
+        ];
+
+        for &k_outputs in &[1usize, 2, 3, 4, 5, 7, 11, 17] {
+            for &has_missing in &[false, true] {
+                let nb = if has_missing { 13usize } else { 12usize };
+                let k_fin = if has_missing { nb - 1 } else { nb };
+                let meta = numerical_meta(nb as u16, has_missing);
+
+                let mut hist = vec![HistBin::zero(); nb * k_outputs];
+                let mut counts = vec![0u32; nb];
+                let mut parent_sums = vec![HistBin::zero(); k_outputs];
+                let mut parent_count = 0u32;
+
+                // ~18% NaN missing bin when `has_missing == true`.
+                let total_rows = 200u32;
+                let miss_rows = if has_missing { 36u32 } else { 0u32 }; // 18%
+                let fin_rows = total_rows - miss_rows;
+                for b in 0..k_fin {
+                    if b == 3 {
+                        continue; // empty interior bin
+                    }
+                    let c = (fin_rows / (k_fin as u32 - 1)).max(2);
+                    counts[b] = c;
+                    parent_count += c;
+                    for k in 0..k_outputs {
+                        let sign = if b < k_fin / 2 { -1.0 } else { 1.0 };
+                        let g =
+                            sign * (1.0 + 0.5 * (k as f64)) * (0.4 + rng.next_f64()) * f64::from(c);
+                        let h = (0.5 + rng.next_f64()) * f64::from(c);
+                        hist[b * k_outputs + k] = HistBin {
+                            sum_grad: g,
+                            sum_hess: h,
+                        };
+                        parent_sums[k].add_assign(hist[b * k_outputs + k]);
+                    }
+                }
+                if has_missing {
+                    let mb = nb - 1;
+                    counts[mb] = miss_rows;
+                    parent_count += miss_rows;
+                    for k in 0..k_outputs {
+                        let g = (rng.next_f64() * 4.0 - 2.0) * f64::from(miss_rows);
+                        let h = (0.5 + rng.next_f64()) * f64::from(miss_rows);
+                        hist[mb * k_outputs + k] = HistBin {
+                            sum_grad: g,
+                            sum_hess: h,
+                        };
+                        parent_sums[k].add_assign(hist[mb * k_outputs + k]);
+                    }
+                }
+
+                let growth = permissive_growth(4, 1e-3);
+                let mut ws = SplitWorkspace::with_max_bins_and_outputs(nb, k_outputs);
+
+                for (r_idx, reg) in reg_configs.iter().enumerate() {
+                    let mono_signs: &[i8] = if r_idx == 1 { &[-1, 0, 1] } else { &[0] };
+                    for &mono in mono_signs {
+                        let bounds: Vec<MonotoneBounds> = if mono != 0 {
+                            (0..k_outputs)
+                                .map(|k| {
+                                    if k % 2 == 0 {
+                                        MonotoneBounds::try_new(-0.8, 0.8).unwrap()
+                                    } else {
+                                        MonotoneBounds::UNCONSTRAINED
+                                    }
+                                })
+                                .collect()
+                        } else {
+                            vec![MonotoneBounds::UNCONSTRAINED; k_outputs]
+                        };
+                        let parent_weights: Vec<f64> = (0..k_outputs)
+                            .map(|k| {
+                                oracle_vec_leaf_weight(
+                                    parent_sums[k].sum_grad,
+                                    parent_sums[k].sum_hess,
+                                    parent_count,
+                                    reg.reg_alpha,
+                                    reg.reg_lambda,
+                                    reg.max_delta_step,
+                                    0.0,
+                                    None,
+                                    bounds[k].min,
+                                    bounds[k].max,
+                                )
+                            })
+                            .collect();
+
+                        let got = evaluate_vector_numerical_feature_split(
+                            3,
+                            &meta,
+                            &hist,
+                            &counts,
+                            k_outputs,
+                            &parent_sums,
+                            parent_count,
+                            &parent_weights,
+                            &growth,
+                            reg,
+                            mono,
+                            &bounds,
+                            &mut ws,
+                        );
+                        let expected = oracle_bruteforce_vector_numerical(
+                            3,
+                            &meta,
+                            &hist,
+                            &counts,
+                            k_outputs,
+                            &parent_sums,
+                            parent_count,
+                            &parent_weights,
+                            &growth,
+                            reg,
+                            mono,
+                            &bounds,
+                        );
+                        match (got, expected) {
+                            (None, None) => {}
+                            (Some(g), Some(e)) => {
+                                assert_eq!(
+                                    g.threshold_bin, e.threshold_bin,
+                                    "vec num threshold mismatch K={k_outputs} miss={has_missing} reg={r_idx} mono={mono}"
+                                );
+                                assert_eq!(g.default_left, e.default_left);
+                                assert_eq!(g.left_count, e.left_count);
+                                assert_eq!(g.right_count, e.right_count);
+                                let tol = 1e-12 * e.gain.abs().max(1.0);
+                                assert!(
+                                    (g.gain - e.gain).abs() <= tol,
+                                    "vec num gain mismatch K={k_outputs} miss={has_missing} reg={r_idx} mono={mono}: {} vs {}",
+                                    g.gain,
+                                    e.gain
+                                );
+                            }
+                            other => panic!(
+                                "vec num Some/None mismatch K={k_outputs} miss={has_missing} reg={r_idx} mono={mono}: {other:?}"
+                            ),
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Pure `{all finite} vs {NaN}` isolation when finite bins are flat and missing bin differs.
+        {
+            let k_outputs = 4usize;
+            let meta = numerical_meta(4, true); // 3 finite bins + 1 missing bin
+            let mut hist = vec![HistBin::zero(); 4 * k_outputs];
+            let counts = [20u32, 30, 32, 18]; // 18% missing
+            let mut parent_sums = vec![HistBin::zero(); k_outputs];
+            for b in 0..3 {
+                for k in 0..k_outputs {
+                    hist[b * k_outputs + k] = HistBin {
+                        sum_grad: f64::from(counts[b]) * (1.0 + k as f64),
+                        sum_hess: f64::from(counts[b]),
+                    };
+                    parent_sums[k].add_assign(hist[b * k_outputs + k]);
+                }
+            }
+            for k in 0..k_outputs {
+                hist[3 * k_outputs + k] = HistBin {
+                    sum_grad: -18.0 * (5.0 + k as f64),
+                    sum_hess: 18.0,
+                };
+                parent_sums[k].add_assign(hist[3 * k_outputs + k]);
+            }
+            let reg = RegularizationConfig::default();
+            let growth = permissive_growth(5, 0.0);
+            let bounds = vec![MonotoneBounds::UNCONSTRAINED; k_outputs];
+            let pws: Vec<f64> = parent_sums
+                .iter()
+                .map(|s| -s.sum_grad / (s.sum_hess + reg.reg_lambda))
+                .collect();
+            let mut ws = SplitWorkspace::with_max_bins_and_outputs(4, k_outputs);
+            let got = evaluate_vector_numerical_feature_split(
+                0,
+                &meta,
+                &hist,
+                &counts,
+                k_outputs,
+                &parent_sums,
+                100,
+                &pws,
+                &growth,
+                &reg,
+                0,
+                &bounds,
+                &mut ws,
+            )
+            .unwrap();
+            let exp = oracle_bruteforce_vector_numerical(
+                0,
+                &meta,
+                &hist,
+                &counts,
+                k_outputs,
+                &parent_sums,
+                100,
+                &pws,
+                &growth,
+                &reg,
+                0,
+                &bounds,
+            )
+            .unwrap();
+            assert_eq!(got.threshold_bin, 2);
+            assert!(!got.default_left);
+            assert_eq!(got.left_count, 82);
+            assert_eq!(got.right_count, 18);
+            assert!((got.gain - exp.gain).abs() <= 1e-12 * exp.gain.abs());
+        }
+
+        // 3. Adversarial extreme scales `1e-50..1e13` + `1e12 vs 1.0` cancellation + subnormal denom.
+        for &scale in &[1e-50_f64, 1e-9, 1.0, 1e8, 1e13] {
+            let k_outputs = 3usize;
+            let meta = numerical_meta(4, false);
+            let counts = [10u32, 10, 10, 10];
+            let mut hist = vec![HistBin::zero(); 4 * k_outputs];
+            let mut parent_sums = vec![HistBin::zero(); k_outputs];
+            for b in 0..4 {
+                let sign = if b < 2 { -1.0 } else { 1.0 };
+                for k in 0..k_outputs {
+                    hist[b * k_outputs + k] = HistBin {
+                        sum_grad: sign * scale * (1.0 + 0.5 * (k as f64)),
+                        sum_hess: scale.max(1e-30) * (1.0 + 0.25 * (k as f64)),
+                    };
+                    parent_sums[k].add_assign(hist[b * k_outputs + k]);
+                }
+            }
+            let reg = RegularizationConfig {
+                reg_lambda: 0.0,
+                ..RegularizationConfig::default()
+            };
+            let growth = permissive_growth(2, 0.0);
+            let bounds = vec![MonotoneBounds::UNCONSTRAINED; k_outputs];
+            let pws: Vec<f64> = parent_sums
+                .iter()
+                .map(|s| -s.sum_grad / s.sum_hess)
+                .collect();
+            let mut ws = SplitWorkspace::with_max_bins_and_outputs(4, k_outputs);
+            let got = evaluate_vector_numerical_feature_split(
+                0,
+                &meta,
+                &hist,
+                &counts,
+                k_outputs,
+                &parent_sums,
+                40,
+                &pws,
+                &growth,
+                &reg,
+                0,
+                &bounds,
+                &mut ws,
+            )
+            .unwrap();
+            let exp = oracle_bruteforce_vector_numerical(
+                0,
+                &meta,
+                &hist,
+                &counts,
+                k_outputs,
+                &parent_sums,
+                40,
+                &pws,
+                &growth,
+                &reg,
+                0,
+                &bounds,
+            )
+            .unwrap();
+            assert_eq!(got.threshold_bin, exp.threshold_bin);
+            assert!(got.gain.is_finite() && got.gain > 0.0);
+            let tol = 1e-12 * exp.gain.abs().max(1e-300);
+            assert!((got.gain - exp.gain).abs() <= tol);
+        }
+
+        // 4. Fail-closed invalid inputs returning `None`.
+        {
+            let meta = numerical_meta(4, false);
+            let hist = vec![
+                HistBin {
+                    sum_grad: 1.0,
+                    sum_hess: 1.0,
+                };
+                8
+            ];
+            let counts = [5u32; 4];
+            let psum = [HistBin {
+                sum_grad: 4.0,
+                sum_hess: 4.0,
+            }; 2];
+            let pws = [-1.0_f64; 2];
+            let bounds = [MonotoneBounds::UNCONSTRAINED; 2];
+            let growth = permissive_growth(2, 0.0);
+            let reg = RegularizationConfig::default();
+            let mut ws = SplitWorkspace::with_max_bins_and_outputs(4, 2);
+
+            // k_outputs == 0
+            assert!(
+                evaluate_vector_numerical_feature_split(
+                    0,
+                    &meta,
+                    &hist,
+                    &counts,
+                    0,
+                    &[],
+                    20,
+                    &[],
+                    &growth,
+                    &reg,
+                    0,
+                    &[],
+                    &mut ws
+                )
+                .is_none()
+            );
+            // Invalid monotone_sign
+            assert!(
+                evaluate_vector_numerical_feature_split(
+                    0, &meta, &hist, &counts, 2, &psum, 20, &pws, &growth, &reg, 2, &bounds,
+                    &mut ws
+                )
+                .is_none()
+            );
+            // Shape mismatch on parent_sums / hist / counts
+            assert!(
+                evaluate_vector_numerical_feature_split(
+                    0,
+                    &meta,
+                    &hist[..4],
+                    &counts,
+                    2,
+                    &psum,
+                    20,
+                    &pws,
+                    &growth,
+                    &reg,
+                    0,
+                    &bounds,
+                    &mut ws
+                )
+                .is_none()
+            );
+            // Degenerate zero-width bounds on all outputs
+            let closed_bounds = [MonotoneBounds::try_new(0.5, 0.5).unwrap(); 2];
+            assert!(
+                evaluate_vector_numerical_feature_split(
+                    0,
+                    &meta,
+                    &hist,
+                    &counts,
+                    2,
+                    &psum,
+                    20,
+                    &pws,
+                    &growth,
+                    &reg,
+                    0,
+                    &closed_bounds,
+                    &mut ws
+                )
+                .is_none()
+            );
+            // Non-finite parent_sum
+            let nan_psum = [
+                HistBin {
+                    sum_grad: f64::NAN,
+                    sum_hess: 4.0,
+                },
+                psum[1],
+            ];
+            assert!(
+                evaluate_vector_numerical_feature_split(
+                    0, &meta, &hist, &counts, 2, &nan_psum, 20, &pws, &growth, &reg, 0, &bounds,
+                    &mut ws
+                )
+                .is_none()
+            );
+        }
+    }
+
+    /// Independent unpruned brute-force oracle for `evaluate_vector_categorical_feature_split`.
+    /// Covers both the one-hot regime (`k_act <= max_cat_to_onehot`) and dominant-output Fisher
+    /// projection regime (`k_act > max_cat_to_onehot`), directly summing left/right bins from
+    /// scratch without any production helper calls.
+    #[allow(clippy::too_many_arguments)]
+    fn oracle_bruteforce_vector_categorical(
+        feature: usize,
+        meta: &FeatureColumnMeta,
+        hist: &[HistBin],
+        counts: &[u32],
+        k_outputs: usize,
+        parent_sums: &[HistBin],
+        parent_count: u32,
+        parent_weights: &[f64],
+        growth: &TreeGrowthConfig,
+        reg: &RegularizationConfig,
+        cat_params: CategoricalSplitParams,
+        bounds: &[MonotoneBounds],
+    ) -> Option<(VectorCandidateSplit, Vec<u16>)> {
+        let nb = usize::from(meta.num_bins);
+        let k_non_missing = usize::from(meta.num_non_missing_bins());
+        let miss_bin = if meta.has_missing {
+            Some(meta.missing_bin.map_or(nb - 1, usize::from))
+        } else {
+            None
+        };
+        let miss_cnt = miss_bin.map_or(0, |mb| counts[mb]);
+        let eff_min = growth.min_child_samples.max(cat_params.min_data_per_group);
+        let eff_lambda = reg.reg_lambda + reg.cat_l2;
+
+        let mut active: Vec<usize> = (0..k_non_missing).filter(|&b| counts[b] > 0).collect();
+        let k_act = active.len();
+        if k_act == 0 || (k_act == 1 && (miss_cnt == 0 || !cat_params.allow_missing_branch)) {
+            return None;
+        }
+        let active_cnt: u32 = active.iter().map(|&b| counts[b]).sum();
+
+        let mut parent_gains = Vec::with_capacity(k_outputs);
+        let mut pg_abs = 0.0_f64;
+        for k in 0..k_outputs {
+            let b = bounds[k];
+            let unc = b.min == f64::NEG_INFINITY
+                && b.max == f64::INFINITY
+                && reg.max_delta_step.is_none()
+                && reg.path_smooth == 0.0;
+            let pw_eval = if reg.cat_l2 > 0.0 {
+                oracle_vec_leaf_weight(
+                    parent_sums[k].sum_grad,
+                    parent_sums[k].sum_hess,
+                    parent_count,
+                    reg.reg_alpha,
+                    eff_lambda,
+                    reg.max_delta_step,
+                    0.0,
+                    None,
+                    b.min,
+                    b.max,
+                )
+            } else {
+                parent_weights[k]
+            };
+            let pg = oracle_vec_leaf_score(
+                parent_sums[k].sum_grad,
+                parent_sums[k].sum_hess,
+                pw_eval,
+                reg.reg_alpha,
+                eff_lambda,
+                unc,
+            );
+            parent_gains.push(pg);
+            pg_abs += pg.abs();
+        }
+        let gain_thr = growth.min_split_gain.max(64.0 * f64::EPSILON * pg_abs);
+
+        let mut best: Option<(VectorCandidateSplit, Vec<u16>)> = None;
+
+        let mut eval_partition = |cut_rank: u16,
+                                  dl: bool,
+                                  left_non_miss: &[usize],
+                                  left_bins_all: &[usize],
+                                  right_bins_all: &[usize]| {
+            let l_cnt: u32 = left_bins_all.iter().map(|&b| counts[b]).sum();
+            let r_cnt: u32 = right_bins_all.iter().map(|&b| counts[b]).sum();
+            if l_cnt < eff_min || r_cnt < eff_min {
+                return;
+            }
+            let mut total_gain = 0.0_f64;
+            let mut any_valid = false;
+            for k in 0..k_outputs {
+                let mut lg = 0.0_f64;
+                let mut lh = 0.0_f64;
+                for &b in left_bins_all {
+                    lg += hist[b * k_outputs + k].sum_grad;
+                    lh += hist[b * k_outputs + k].sum_hess;
+                }
+                let mut rg = 0.0_f64;
+                let mut rh = 0.0_f64;
+                for &b in right_bins_all {
+                    rg += hist[b * k_outputs + k].sum_grad;
+                    rh += hist[b * k_outputs + k].sum_hess;
+                }
+                if !lg.is_finite()
+                    || !lh.is_finite()
+                    || !rg.is_finite()
+                    || !rh.is_finite()
+                    || lh <= 0.0
+                    || rh <= 0.0
+                    || lh < growth.min_child_weight
+                    || rh < growth.min_child_weight
+                {
+                    continue;
+                }
+                let b = bounds[k];
+                let wl = oracle_vec_leaf_weight(
+                    lg,
+                    lh,
+                    l_cnt,
+                    reg.reg_alpha,
+                    eff_lambda,
+                    reg.max_delta_step,
+                    reg.path_smooth,
+                    Some(parent_weights[k]),
+                    b.min,
+                    b.max,
+                );
+                let wr = oracle_vec_leaf_weight(
+                    rg,
+                    rh,
+                    r_cnt,
+                    reg.reg_alpha,
+                    eff_lambda,
+                    reg.max_delta_step,
+                    reg.path_smooth,
+                    Some(parent_weights[k]),
+                    b.min,
+                    b.max,
+                );
+                if !wl.is_finite() || !wr.is_finite() {
+                    continue;
+                }
+                let unc = b.min == f64::NEG_INFINITY
+                    && b.max == f64::INFINITY
+                    && reg.max_delta_step.is_none()
+                    && reg.path_smooth == 0.0;
+                let jl = oracle_vec_leaf_score(lg, lh, wl, reg.reg_alpha, eff_lambda, unc);
+                let jr = oracle_vec_leaf_score(rg, rh, wr, reg.reg_alpha, eff_lambda, unc);
+                total_gain += jl + jr - parent_gains[k];
+                any_valid = true;
+            }
+            if !any_valid || !total_gain.is_finite() || total_gain <= gain_thr {
+                return;
+            }
+            let cand = VectorCandidateSplit {
+                gain: total_gain,
+                feature,
+                threshold_bin: cut_rank,
+                default_left: dl,
+                left_count: l_cnt,
+                right_count: r_cnt,
+            };
+            let better = match &best {
+                None => true,
+                Some((b_cur, _)) => {
+                    if cand.gain != b_cur.gain {
+                        cand.gain > b_cur.gain
+                    } else {
+                        (cand.feature, cand.threshold_bin, !cand.default_left)
+                            < (b_cur.feature, b_cur.threshold_bin, !b_cur.default_left)
+                    }
+                }
+            };
+            if better {
+                let mut lb: Vec<u16> = left_non_miss.iter().map(|&b| b as u16).collect();
+                lb.sort_unstable();
+                best = Some((cand, lb));
+            }
+        };
+
+        if k_act <= reg.max_cat_to_onehot as usize {
+            for (idx, &b) in active.iter().enumerate() {
+                let others: Vec<usize> = active
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, _)| j != idx)
+                    .map(|(_, &x)| x)
+                    .collect();
+                let mut r_no_dl = others.clone();
+                if miss_cnt > 0 {
+                    r_no_dl.push(miss_bin.unwrap());
+                }
+                eval_partition(b as u16, false, &[b], &[b], &r_no_dl);
+                if miss_cnt > 0 {
+                    eval_partition(b as u16, true, &[b], &[b, miss_bin.unwrap()], &others);
+                }
+            }
+            if cat_params.allow_missing_branch && miss_cnt > 0 && active_cnt > 0 {
+                let mb = miss_bin.unwrap();
+                eval_partition(mb as u16, true, &[], &[mb], &active);
+            }
+        } else {
+            let mut best_k = 0usize;
+            let mut best_score = f64::NEG_INFINITY;
+            for k in 0..k_outputs {
+                let mut sc = 0.0_f64;
+                for &b in &active {
+                    let hb = hist[b * k_outputs + k];
+                    let d = hb.sum_hess + reg.cat_smooth;
+                    if d > 0.0 {
+                        sc += (hb.sum_grad * hb.sum_grad) / d;
+                    }
+                }
+                if sc > best_score {
+                    best_score = sc;
+                    best_k = k;
+                }
+            }
+            active.sort_by(|&a, &b| {
+                let ra = {
+                    let hb = hist[a * k_outputs + best_k];
+                    let d = hb.sum_hess + reg.cat_smooth;
+                    let r = if d > 0.0 { hb.sum_grad / d } else { 0.0 };
+                    if r == 0.0 { 0.0 } else { r }
+                };
+                let rb = {
+                    let hb = hist[b * k_outputs + best_k];
+                    let d = hb.sum_hess + reg.cat_smooth;
+                    let r = if d > 0.0 { hb.sum_grad / d } else { 0.0 };
+                    if r == 0.0 { 0.0 } else { r }
+                };
+                ra.total_cmp(&rb).then_with(|| a.cmp(&b))
+            });
+
+            if cat_params.allow_missing_branch && miss_cnt > 0 && active_cnt > 0 {
+                let mb = miss_bin.unwrap();
+                eval_partition(0, true, &[], &[mb], &active);
+            }
+
+            let max_thr = cat_params.max_cat_threshold as usize;
+            let scan_all = k_act - 1 <= max_thr;
+            let left_cuts = max_thr / 2;
+            let right_cuts = max_thr - left_cuts;
+
+            for p in 1..k_act {
+                if !(scan_all || p <= left_cuts || (k_act - p) <= right_cuts) {
+                    continue;
+                }
+                let left_s = &active[..p];
+                let right_s = &active[p..];
+                let mut r_no_dl = right_s.to_vec();
+                if miss_cnt > 0 {
+                    r_no_dl.push(miss_bin.unwrap());
+                }
+                eval_partition(p as u16, false, left_s, left_s, &r_no_dl);
+                if miss_cnt > 0 {
+                    let mut l_dl = left_s.to_vec();
+                    l_dl.push(miss_bin.unwrap());
+                    eval_partition(p as u16, true, left_s, &l_dl, right_s);
+                }
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn vector_categorical_split_bruteforce_bitmask_projection_scales_and_errors() {
+        use arborsum_core::rng::Xoshiro256PlusPlus;
+        let mut rng = Xoshiro256PlusPlus::from_seed(0xCA7E_9002);
+
+        let make_cat_meta = |num_bins: u16, has_missing: bool| FeatureColumnMeta {
+            kind: FeatureKind::Categorical {
+                cardinality: u32::from(num_bins),
+            },
+            num_bins,
+            default_bin: 0,
+            most_freq_bin: 0,
+            missing_bin: has_missing.then_some(num_bins - 1),
+            has_missing,
+            is_trivial: num_bins <= 1,
+            sparse_rate: 0.0,
+        };
+
+        // 1. Exact 2^B bitmask enumeration optimality verification for B <= 12 (B in {4, 8, 12})
+        //    on collinear multi-output gradients (proving dominant-output Fisher sorting finds the
+        //    globally optimal subset among all 2^{B-1}-1 partitions!).
+        for &b_cats in &[4usize, 8, 12] {
+            let k_outputs = 3usize;
+            let meta = make_cat_meta(b_cats as u16, false);
+            let mut hist = vec![HistBin::zero(); b_cats * k_outputs];
+            let mut counts = vec![0u32; b_cats];
+            let mut parent_sums = vec![HistBin::zero(); k_outputs];
+            let mut parent_count = 0u32;
+            let k_scales = [1.0_f64, -2.5, 0.75];
+            for b in 0..b_cats {
+                let c = 5 + (b as u32 % 4);
+                counts[b] = c;
+                parent_count += c;
+                let base_r = rng.next_f64() * 4.0 - 2.0;
+                let h = 1.0 + rng.next_f64() * 3.0;
+                for k in 0..k_outputs {
+                    hist[b * k_outputs + k] = HistBin {
+                        sum_grad: base_r * k_scales[k] * h,
+                        sum_hess: h,
+                    };
+                    parent_sums[k].add_assign(hist[b * k_outputs + k]);
+                }
+            }
+            let reg = RegularizationConfig {
+                reg_lambda: 1.0,
+                cat_l2: 2.0,
+                cat_smooth: 0.0,
+                max_cat_to_onehot: 1, // force Fisher projection regime
+                ..RegularizationConfig::default()
+            };
+            let growth = permissive_growth(2, 0.0);
+            let cat_params = CategoricalSplitParams::new(2, 32);
+            let bounds = vec![MonotoneBounds::UNCONSTRAINED; k_outputs];
+            let pws: Vec<f64> = parent_sums
+                .iter()
+                .map(|s| -s.sum_grad / (s.sum_hess + reg.reg_lambda))
+                .collect();
+            let mut ws = SplitWorkspace::with_max_bins_and_outputs(b_cats, k_outputs);
+
+            let got = evaluate_vector_categorical_feature_split(
+                2,
+                &meta,
+                &hist,
+                &counts,
+                k_outputs,
+                &parent_sums,
+                parent_count,
+                &pws,
+                &growth,
+                &reg,
+                cat_params,
+                0,
+                &bounds,
+                &mut ws,
+            )
+            .unwrap()
+            .unwrap();
+
+            // Exhaustive 2^{B-1}-1 bitmask enumeration oracle:
+            let eff_lambda = reg.reg_lambda + reg.cat_l2;
+            let parent_gain: f64 = parent_sums
+                .iter()
+                .map(|s| (s.sum_grad * s.sum_grad) / (s.sum_hess + eff_lambda))
+                .sum();
+            let mut best_bitmask_gain = f64::NEG_INFINITY;
+            for mask in 1u32..(1u32 << (b_cats - 1)) {
+                let mut l_cnt = 0u32;
+                for (b, &c) in counts.iter().enumerate() {
+                    if ((mask >> b) & 1) != 0 {
+                        l_cnt += c;
+                    }
+                }
+                let r_cnt = parent_count - l_cnt;
+                if l_cnt < 2 || r_cnt < 2 {
+                    continue;
+                }
+                let mut tot = 0.0_f64;
+                for k in 0..k_outputs {
+                    let (mut lg, mut lh, mut rg, mut rh) = (0.0, 0.0, 0.0, 0.0);
+                    for b in 0..b_cats {
+                        let hb = hist[b * k_outputs + k];
+                        if ((mask >> b) & 1) != 0 {
+                            lg += hb.sum_grad;
+                            lh += hb.sum_hess;
+                        } else {
+                            rg += hb.sum_grad;
+                            rh += hb.sum_hess;
+                        }
+                    }
+                    tot += (lg * lg) / (lh + eff_lambda) + (rg * rg) / (rh + eff_lambda);
+                }
+                let gain = tot - parent_gain;
+                if gain > best_bitmask_gain {
+                    best_bitmask_gain = gain;
+                }
+            }
+            assert!(
+                (got.gain - best_bitmask_gain).abs() <= 1e-11 * best_bitmask_gain.abs().max(1.0),
+                "B={b_cats} Fisher gain {} != global 2^B bitmask optimum {}",
+                got.gain,
+                best_bitmask_gain
+            );
+        }
+
+        // 2. Full parity sweep across BOTH one-hot (`B <= max_cat_to_onehot`), `B <= 12` Fisher,
+        //    AND `B > 12` (`B in {13, 18, 40}` including `max_cat_threshold` truncation) with
+        //    independent `K`-output projections, L1/L2/cat_l2/cat_smooth/max_delta_step/path_smooth,
+        //    18% NaN missing bin, and quantized bitset verification.
+        let reg_variants = [
+            RegularizationConfig {
+                reg_lambda: 1.0,
+                cat_l2: 4.0,
+                cat_smooth: 5.0,
+                max_cat_to_onehot: 4,
+                ..RegularizationConfig::default()
+            },
+            RegularizationConfig {
+                reg_alpha: 1.25,
+                reg_lambda: 2.0,
+                cat_l2: 3.0,
+                cat_smooth: 2.0,
+                max_delta_step: Some(0.75),
+                path_smooth: 6.0,
+                max_cat_to_onehot: 2,
+                ..RegularizationConfig::default()
+            },
+        ];
+
+        for &(b_non_miss, has_missing, max_thr) in &[
+            (3usize, false, 32u32),
+            (4, true, 32),   // one-hot with 18% NaN
+            (9, true, 32),   // B <= 12 Fisher with 18% NaN
+            (13, false, 32), // B > 12 K-coordinate dominant-output Fisher
+            (18, true, 10),  // B > 12 with `max_cat_threshold` prefix/suffix cap + 18% NaN
+            (40, true, 16),  // high-cardinality B > 12 + 18% NaN
+        ] {
+            for &k_outputs in &[2usize, 4, 7] {
+                let nb = b_non_miss + usize::from(has_missing);
+                let meta = make_cat_meta(nb as u16, has_missing);
+                let mut hist = vec![HistBin::zero(); nb * k_outputs];
+                let mut counts = vec![0u32; nb];
+                let mut parent_sums = vec![HistBin::zero(); k_outputs];
+                let mut parent_count = 0u32;
+
+                let mut active_rows = 0u32;
+                for b in 0..b_non_miss {
+                    if b_non_miss >= 8 && b == 2 {
+                        continue; // inactive empty bin
+                    }
+                    let c = 4 + ((b as u32 * 3) % 7);
+                    counts[b] = c;
+                    active_rows += c;
+                    parent_count += c;
+                    for k in 0..k_outputs {
+                        let g =
+                            (rng.next_f64() * 6.0 - 3.0) * f64::from(c) * (1.0 + 0.3 * k as f64);
+                        let h = (0.5 + rng.next_f64()) * f64::from(c);
+                        hist[b * k_outputs + k] = HistBin {
+                            sum_grad: g,
+                            sum_hess: h,
+                        };
+                        parent_sums[k].add_assign(hist[b * k_outputs + k]);
+                    }
+                }
+                if has_missing {
+                    let mb = nb - 1;
+                    // ~18% missing
+                    let miss_c = ((active_rows as f64) * 0.22).round().max(4.0) as u32;
+                    counts[mb] = miss_c;
+                    parent_count += miss_c;
+                    for k in 0..k_outputs {
+                        let g = (rng.next_f64() * 8.0 - 4.0) * f64::from(miss_c);
+                        let h = (0.5 + rng.next_f64()) * f64::from(miss_c);
+                        hist[mb * k_outputs + k] = HistBin {
+                            sum_grad: g,
+                            sum_hess: h,
+                        };
+                        parent_sums[k].add_assign(hist[mb * k_outputs + k]);
+                    }
+                }
+
+                let growth = permissive_growth(3, 1e-3);
+                let cat_params = CategoricalSplitParams {
+                    min_data_per_group: 4,
+                    max_cat_threshold: max_thr,
+                    allow_missing_branch: true,
+                };
+                let bounds = vec![MonotoneBounds::UNCONSTRAINED; k_outputs];
+                let mut ws = SplitWorkspace::with_max_bins_and_outputs(nb, k_outputs);
+
+                for (r_idx, reg) in reg_variants.iter().enumerate() {
+                    let pws: Vec<f64> = (0..k_outputs)
+                        .map(|k| {
+                            oracle_vec_leaf_weight(
+                                parent_sums[k].sum_grad,
+                                parent_sums[k].sum_hess,
+                                parent_count,
+                                reg.reg_alpha,
+                                reg.reg_lambda,
+                                reg.max_delta_step,
+                                0.0,
+                                None,
+                                bounds[k].min,
+                                bounds[k].max,
+                            )
+                        })
+                        .collect();
+
+                    let got = evaluate_vector_categorical_feature_split(
+                        5,
+                        &meta,
+                        &hist,
+                        &counts,
+                        k_outputs,
+                        &parent_sums,
+                        parent_count,
+                        &pws,
+                        &growth,
+                        reg,
+                        cat_params,
+                        0,
+                        &bounds,
+                        &mut ws,
+                    )
+                    .unwrap();
+                    let expected = oracle_bruteforce_vector_categorical(
+                        5,
+                        &meta,
+                        &hist,
+                        &counts,
+                        k_outputs,
+                        &parent_sums,
+                        parent_count,
+                        &pws,
+                        &growth,
+                        reg,
+                        cat_params,
+                        &bounds,
+                    );
+                    match (got, expected) {
+                        (None, None) => {
+                            assert!(ws.cat_left_bins().is_empty());
+                            assert!(ws.quant_left_bitset().is_empty());
+                        }
+                        (Some(g), Some((e, exp_left_bins))) => {
+                            assert_eq!(
+                                g.threshold_bin, e.threshold_bin,
+                                "vec cat threshold_bin mismatch B={b_non_miss} K={k_outputs} reg={r_idx}"
+                            );
+                            assert_eq!(g.default_left, e.default_left);
+                            assert_eq!(g.left_count, e.left_count);
+                            assert_eq!(g.right_count, e.right_count);
+                            let tol = 1e-11 * e.gain.abs().max(1.0);
+                            assert!(
+                                (g.gain - e.gain).abs() <= tol,
+                                "vec cat gain mismatch B={b_non_miss} K={k_outputs} reg={r_idx}: {} vs {}",
+                                g.gain,
+                                e.gain
+                            );
+                            assert_eq!(ws.cat_left_bins(), exp_left_bins.as_slice());
+                            // Verify quantized bitset matches `exp_left_bins` + `default_left` on every bin!
+                            let bits = ws.quant_left_bitset();
+                            for b in 0..nb {
+                                let in_bitset = ((bits[b >> 6] >> (b & 63)) & 1) != 0;
+                                let expected_in = if Some(b as u16) == meta.missing_bin {
+                                    g.default_left
+                                } else {
+                                    exp_left_bins.binary_search(&(b as u16)).is_ok()
+                                };
+                                assert_eq!(
+                                    in_bitset, expected_in,
+                                    "bitset mismatch at bin={b} B={b_non_miss} K={k_outputs}"
+                                );
+                            }
+                        }
+                        other => panic!(
+                            "vec cat Some/None mismatch B={b_non_miss} K={k_outputs} reg={r_idx}: {other:?}"
+                        ),
+                    }
+                }
+            }
+        }
+
+        // 3. Adversarial scales `1e-50..1e13` + `1e12 vs 1.0` cancellation guard on categorical vector split.
+        for &scale in &[1e-50_f64, 1e-9, 1.0, 1e8, 1e13] {
+            let b_cats = 6usize;
+            let k_outputs = 3usize;
+            let meta = make_cat_meta(b_cats as u16, false);
+            let counts = [6u32; 6];
+            let mut hist = vec![HistBin::zero(); b_cats * k_outputs];
+            let mut parent_sums = vec![HistBin::zero(); k_outputs];
+            for b in 0..b_cats {
+                let sign = if b % 2 == 0 { -1.0 } else { 1.0 };
+                for k in 0..k_outputs {
+                    hist[b * k_outputs + k] = HistBin {
+                        sum_grad: sign * scale * (1.0 + 0.5 * k as f64),
+                        sum_hess: scale.max(1e-30) * (1.0 + 0.25 * k as f64),
+                    };
+                    parent_sums[k].add_assign(hist[b * k_outputs + k]);
+                }
+            }
+            let reg = RegularizationConfig {
+                reg_lambda: 0.0,
+                cat_l2: 0.0,
+                cat_smooth: 0.0,
+                max_cat_to_onehot: 2,
+                ..RegularizationConfig::default()
+            };
+            let growth = permissive_growth(2, 0.0);
+            let cat_params = CategoricalSplitParams::new(2, 32);
+            let bounds = vec![MonotoneBounds::UNCONSTRAINED; k_outputs];
+            let pws: Vec<f64> = parent_sums
+                .iter()
+                .map(|s| -s.sum_grad / s.sum_hess)
+                .collect();
+            let mut ws = SplitWorkspace::with_max_bins_and_outputs(b_cats, k_outputs);
+            let got = evaluate_vector_categorical_feature_split(
+                0,
+                &meta,
+                &hist,
+                &counts,
+                k_outputs,
+                &parent_sums,
+                36,
+                &pws,
+                &growth,
+                &reg,
+                cat_params,
+                0,
+                &bounds,
+                &mut ws,
+            )
+            .unwrap()
+            .unwrap();
+            let (exp, exp_bins) = oracle_bruteforce_vector_categorical(
+                0,
+                &meta,
+                &hist,
+                &counts,
+                k_outputs,
+                &parent_sums,
+                36,
+                &pws,
+                &growth,
+                &reg,
+                cat_params,
+                &bounds,
+            )
+            .unwrap();
+            assert!(got.gain.is_finite() && got.gain > 0.0);
+            assert_eq!(ws.cat_left_bins(), exp_bins.as_slice());
+            let tol = 1e-11 * exp.gain.abs().max(1e-300);
+            assert!((got.gain - exp.gain).abs() <= tol);
+        }
+
+        // 4. Fail-closed error paths.
+        {
+            let k_outputs = 2usize;
+            let cat_meta = make_cat_meta(4, false);
+            let num_meta = numerical_meta(4, false);
+            let hist = vec![
+                HistBin {
+                    sum_grad: 1.0,
+                    sum_hess: 1.0,
+                };
+                8
+            ];
+            let counts = [5u32; 4];
+            let psum = [HistBin {
+                sum_grad: 4.0,
+                sum_hess: 4.0,
+            }; 2];
+            let pws = [-1.0_f64; 2];
+            let bounds = [MonotoneBounds::UNCONSTRAINED; 2];
+            let growth = permissive_growth(2, 0.0);
+            let reg = RegularizationConfig::default();
+            let cat_params = CategoricalSplitParams::default();
+            let mut ws = SplitWorkspace::with_max_bins_and_outputs(4, 2);
+
+            // Wrong FeatureKind -> Err(InvalidConfig { field: "feature_kind", .. })
+            assert!(matches!(
+                evaluate_vector_categorical_feature_split(
+                    0, &num_meta, &hist, &counts, k_outputs, &psum, 20, &pws, &growth, &reg,
+                    cat_params, 0, &bounds, &mut ws
+                ),
+                Err(ArborError::InvalidConfig {
+                    field: "feature_kind",
+                    ..
+                })
+            ));
+            // Non-zero monotone constraint on categorical -> Err(InvalidConfig { field: "monotone_constraints", .. })
+            assert!(matches!(
+                evaluate_vector_categorical_feature_split(
+                    0, &cat_meta, &hist, &counts, k_outputs, &psum, 20, &pws, &growth, &reg,
+                    cat_params, 1, &bounds, &mut ws
+                ),
+                Err(ArborError::InvalidConfig {
+                    field: "monotone_constraints",
+                    ..
+                })
+            ));
+            // Invalid CategoricalSplitParams -> Err(InvalidConfig)
+            assert!(matches!(
+                evaluate_vector_categorical_feature_split(
+                    0,
+                    &cat_meta,
+                    &hist,
+                    &counts,
+                    k_outputs,
+                    &psum,
+                    20,
+                    &pws,
+                    &growth,
+                    &reg,
+                    CategoricalSplitParams {
+                        min_data_per_group: 0,
+                        ..cat_params
+                    },
+                    0,
+                    &bounds,
+                    &mut ws
+                ),
+                Err(ArborError::InvalidConfig {
+                    field: "min_data_per_group",
+                    ..
+                })
+            ));
+            assert!(matches!(
+                evaluate_vector_categorical_feature_split(
+                    0,
+                    &cat_meta,
+                    &hist,
+                    &counts,
+                    k_outputs,
+                    &psum,
+                    20,
+                    &pws,
+                    &growth,
+                    &reg,
+                    CategoricalSplitParams {
+                        max_cat_threshold: 0,
+                        ..cat_params
+                    },
+                    0,
+                    &bounds,
+                    &mut ws
+                ),
+                Err(ArborError::InvalidConfig {
+                    field: "max_cat_threshold",
+                    ..
+                })
+            ));
+            // Negative Hessian bin -> Ok(None) cleanly
+            let mut neg_hist = hist.clone();
+            neg_hist[0].sum_hess = -1.0;
+            assert!(
+                evaluate_vector_categorical_feature_split(
+                    0, &cat_meta, &neg_hist, &counts, k_outputs, &psum, 20, &pws, &growth, &reg,
+                    cat_params, 0, &bounds, &mut ws
+                )
+                .unwrap()
+                .is_none()
+            );
+            // Zero outputs -> Ok(None) cleanly
+            assert!(
+                evaluate_vector_categorical_feature_split(
+                    0,
+                    &cat_meta,
+                    &hist,
+                    &counts,
+                    0,
+                    &[],
+                    20,
+                    &[],
+                    &growth,
+                    &reg,
+                    cat_params,
+                    0,
+                    &[],
+                    &mut ws
+                )
+                .unwrap()
+                .is_none()
+            );
+        }
+    }
 }

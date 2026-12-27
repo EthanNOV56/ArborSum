@@ -6,12 +6,26 @@
 //! # Guarantees
 //! - **Single-entry `#[target_feature]` regions** for whole-tree flat and oblivious walks
 //!   to avoid per-edge `vzeroupper` / ABI overhead.
-//! - **`0`-ULP `Scalar == Avx2 == Avx512`** bit identity on [`eval_linear_hot_tree_simd`]
-//!   (`NQ in {1, 2, 4, 8}`) and [`eval_linear_hot_interactions_simd`] (`NQ in {1, 2, 4, 8}`).
+//! - **Cross-ISA numerical parity contract (`Scalar` vs `AVX2+FMA` vs `AVX-512`):**
+//!   - **Strict `0`-ULP bit identity (zero-FMA, identical lane reduction tree):**
+//!     [`eval_linear_hot_tree_simd`] (`NQ in {1, 2, 4, 8}`),
+//!     [`eval_linear_hot_interactions_simd`] (`NQ in {1, 2, 4, 8}`),
+//!     [`shap_quad_hadamard_into`], [`shap_quad_scale_mul_into`], [`shap_quad_scale_into`],
+//!     [`shap_quad_add_in_place`], [`shap_vec_outer_init`], [`pd_poly_extend_cold`], and
+//!     [`shap_inter_propagate_ancestors`] for `nq in {1, 2, 4, 8}`.
+//!   - **`<= 1e-14` relative tolerance (FMA-fused or SIMD-width-dependent reduction order):**
+//!     [`eval_oblivious_linear_vec_simd`], [`shap_vec_contract_quad_add`] (`0`-ULP for `nq == 1`,
+//!     `<= 1e-14` relative for `nq >= 2` due to vertical SIMD FMAs),
+//!     [`shap_quad_dot_checked`] (`0`-ULP `Scalar == Avx2`, `<= 1e-14` relative vs `Avx512`
+//!     8-wide reduction), [`pd_poly_extend_hot`], [`pd_poly_unwind_single`],
+//!     [`pd_fused_leaf_weights`], [`pd_accumulate_unwound_leaf_scalar`],
+//!     [`pd_accumulate_unwound_leaf_vec`] (hardware FMA for `m >= 8`; `0`-ULP for `m < 8`),
+//!     [`shap_inter_propagate_ancestors`] (`nq >= 16`), and active diagonal recovery in
+//!     [`finalize_interactions_matrix_simd`] (4-wide AVX2 vs 8-wide AVX-512 row sum).
 //! - **Output-contiguous `[q * k_dim + k]`** vector-leaf layouts with `K in {2, 3, 4, 7}`
 //!   register specializations (including `K = 7` in a single `0x7F`-masked AVX-512 ZMM).
-//! - **Bit-exact `0.00e0` symmetry** (`out[i * p + j].to_bits() == out[j * p + i].to_bits()`)
-//!   and exact `+0.0` (`to_bits() == 0`) on inactive dummy features in
+//! - **Bit-exact `0.00e0` symmetry** (`out[i * p + j].to_bits() == out[j * p + i].to_bits()`),
+//!   `0`-ULP off-diagonals, and exact `+0.0` (`to_bits() == 0`) on inactive dummy features in
 //!   [`finalize_interactions_matrix_simd`].
 //! - **Strict Miri Provenance** (`-Zmiri-strict-provenance`) with zero out-of-bounds tail
 //!   overhangs and at most ONE unsafe operation per `unsafe` block.
@@ -8608,6 +8622,8 @@ pub fn eval_linear_hot_tree_simd<const NQ: usize>(
 }
 
 /// Elementwise Hadamard product `dst[q] = a[q] * b[q]` for general-`NQ` quadrature vectors.
+///
+/// Guarantees `0`-ULP `Scalar == Avx2 == Avx512` bit identity (non-FMA).
 #[inline]
 pub fn shap_quad_hadamard_into(dst: &mut [f64], a: &[f64], b: &[f64], backend: KernelBackend) {
     assert_eq!(dst.len(), a.len());
@@ -8643,6 +8659,8 @@ pub fn shap_quad_hadamard_into(dst: &mut [f64], a: &[f64], b: &[f64], backend: K
 }
 
 /// Computes `dst[q] = (p[q] * scalar) * scale_vec[q]` for general-`NQ` quadrature vectors.
+///
+/// Guarantees `0`-ULP `Scalar == Avx2 == Avx512` bit identity (non-FMA).
 #[inline]
 pub fn shap_quad_scale_mul_into(
     dst: &mut [f64],
@@ -8684,6 +8702,8 @@ pub fn shap_quad_scale_mul_into(
 }
 
 /// Computes `dst[q] = src[q] * alpha` for general-`NQ` quadrature vectors.
+///
+/// Guarantees `0`-ULP `Scalar == Avx2 == Avx512` bit identity (non-FMA).
 #[inline]
 pub fn shap_quad_scale_into(dst: &mut [f64], alpha: f64, src: &[f64], backend: KernelBackend) {
     assert_eq!(dst.len(), src.len());
@@ -8718,6 +8738,8 @@ pub fn shap_quad_scale_into(dst: &mut [f64], alpha: f64, src: &[f64], backend: K
 }
 
 /// Computes `dst[q] += rhs[q]` in-place for general-`NQ` or `[q * k_dim + k]` vectors.
+///
+/// Guarantees `0`-ULP `Scalar == Avx2 == Avx512` bit identity (non-FMA).
 #[inline]
 pub fn shap_quad_add_in_place(dst: &mut [f64], rhs: &[f64], backend: KernelBackend) {
     assert_eq!(dst.len(), rhs.len());
@@ -8753,6 +8775,9 @@ pub fn shap_quad_add_in_place(dst: &mut [f64], rhs: &[f64], backend: KernelBacke
 
 /// Checked general-`NQ` quadrature dot product with cold exact `kernels::dot` fallback
 /// on overflow or non-finite inputs.
+///
+/// Cross-ISA contract: `0`-ULP `Scalar == Avx2` (4-wide non-FMA reduction tree) and
+/// `<= 1e-14` relative vs `Avx512` (8-wide reduction tree).
 #[inline]
 pub fn shap_quad_dot_checked(delta: &[f64], b: &[f64], backend: KernelBackend) -> Result<f64> {
     if delta.len() != b.len() {
@@ -8796,6 +8821,9 @@ pub fn shap_quad_dot_checked(delta: &[f64], b: &[f64], backend: KernelBackend) -
 /// (`len >= (depth + 2) * nq * k_dim`) and accumulates into `phi_local[0 .. u_t * k_dim]`.
 /// Specializes `k_dim in {2, 3, 4, 7}` (including `k_dim = 7` in a single `0x7F`-masked ZMM)
 /// plus general `k_dim`.
+///
+/// Cross-ISA contract: `<= 1e-14` relative tolerance across `Scalar`, `Avx2`, and `Avx512`
+/// due to hardware FMA fusion in vertical quadrature contraction and output-vector updates.
 pub fn eval_oblivious_linear_vec_simd(
     view: &ObliviousLinearSimdView<'_>,
     k_dim: usize,
@@ -8919,6 +8947,8 @@ pub fn eval_oblivious_linear_vec_simd(
 }
 
 /// Computes `b_out[q * k_dim + k] = p_scaled[q] * v_leaf[k]` (`0 <= q < nq`, `0 <= k < k_dim`).
+///
+/// Guarantees `0`-ULP `Scalar == Avx2 == Avx512` bit identity (non-FMA).
 #[inline]
 pub fn shap_vec_outer_init(
     p_scaled: &[f64],
@@ -8961,6 +8991,10 @@ pub fn shap_vec_outer_init(
 
 /// Contracts `phi_k[0..k_dim] += sum_{q=0}^{nq-1} delta[q] * b_qk[q * k_dim + k]` via vertical
 /// SIMD FMAs with zero horizontal shuffles and cold per-channel checked `kernels::dot` fallback.
+///
+/// Cross-ISA contract: `0`-ULP for `nq == 1`; `<= 1e-14` relative tolerance across `Scalar`,
+/// `Avx2`, and `Avx512` for `nq >= 2` due to vertical FMA fusion (`_mm256_fmadd_pd` /
+/// `_mm512_fmadd_pd`).
 #[inline]
 pub fn shap_vec_contract_quad_add(
     delta: &[f64],
@@ -9026,6 +9060,9 @@ pub fn shap_vec_contract_quad_add(
 
 /// `EXTEND_HOT`: writes `c_out[0] = z_e * c_in[0]`, `c_out[i] = z_e * c_in[i] + c_in[i - 1]`
 /// (`1 <= i <= m`), `c_out[m + 1] = c_in[m]`. Zero divisions.
+///
+/// Cross-ISA contract: `0`-ULP for `m < 8`; `<= 1e-14` relative tolerance across `Scalar`,
+/// `Avx2`, and `Avx512` for `m >= 8` due to hardware FMA fusion.
 #[inline(always)]
 pub fn pd_poly_extend_hot(
     c_in: &[f64],
@@ -9070,6 +9107,8 @@ pub fn pd_poly_extend_hot(
 }
 
 /// `EXTEND_COLD`: writes `c_out[0..=m] = z_e * c_in[0..=m]`, `c_out[m + 1] = 0.0`. Zero divisions.
+///
+/// Guarantees `0`-ULP `Scalar == Avx2 == Avx512` bit identity (non-FMA).
 #[inline(always)]
 pub fn pd_poly_extend_cold(
     c_in: &[f64],
@@ -9116,6 +9155,9 @@ pub fn pd_poly_extend_cold(
 /// Contractive division-free downward single-feature `UNWIND`:
 /// given degree-`m` (`m >= 1`) `c_in[0..=m]` and `z_old in [0, 1]`, writes degree-`(m - 1)`
 /// quotient `q_out[m - 1] = c_in[m]`, `q_out[i] = c_in[i + 1] - z_old * q_out[i + 1]`.
+///
+/// Cross-ISA contract: `0`-ULP for `m < 8`; `<= 1e-14` relative tolerance across `Scalar`,
+/// `Avx2`, and `Avx512` for `m >= 8` due to hardware FMA fusion.
 #[inline(always)]
 pub fn pd_poly_unwind_single(
     c_in: &[f64],
@@ -9166,6 +9208,9 @@ pub fn pd_poly_unwind_single(
 /// `(d_u, d_shift)` (`d_u = sum_{i=0}^m w_next[i] * coeffs[i]`,
 /// `d_shift = sum_{i=0}^{m-1} w_next[i+1] * coeffs[i]`) and writes
 /// `w_eff_out[i] = a * w_next[i] + b * w_next[i + 1]` (`0 <= i < m`).
+///
+/// Cross-ISA contract: `0`-ULP for `m < 8`; `<= 1e-14` relative tolerance across `Scalar`,
+/// `Avx2`, and `Avx512` for `m >= 8` due to hardware FMA fusion and SIMD reduction width.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub fn pd_fused_leaf_weights(
@@ -9216,6 +9261,9 @@ pub fn pd_fused_leaf_weights(
 
 /// Multi-feature parallel downward `UNWIND + DOT` (`8` hot features/pass on AVX-512,
 /// `4` on AVX2, `2` on XMM).
+///
+/// Cross-ISA contract: `0`-ULP when `m < 8` or `< 4` hot features; `<= 1e-14` relative tolerance
+/// across `Scalar`, `Avx2`, and `Avx512` otherwise due to hardware FMA fusion (`fnmadd`/`fmadd`).
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub fn pd_accumulate_unwound_leaf_scalar(
@@ -9285,6 +9333,9 @@ pub fn pd_accumulate_unwound_leaf_scalar(
 
 /// Multi-output `VectorLeaf` (`k_dim >= 2`) counterpart accumulating `u_k * v_leaf[0..k_dim]`
 /// into contiguous `phi_local[lf * k_dim .. + k_dim]`.
+///
+/// Cross-ISA contract: `<= 1e-14` relative tolerance across `Scalar`, `Avx2`, and `Avx512`
+/// due to hardware FMA fusion in unwind recurrence and output accumulation.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub fn pd_accumulate_unwound_leaf_vec(
@@ -9353,6 +9404,9 @@ pub fn pd_accumulate_unwound_leaf_vec(
 
 /// Single-entry pre-flattened Step-1 + Step-2 pairwise interactions walk for pure-numerical
 /// [`crate::FlatTree`] (`NQ in {1, 2, 4, 8}`).
+///
+/// Guarantees `0`-ULP `Scalar == Avx2 == Avx512` bit identity (zero-FMA, identical lane
+/// reduction tree).
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub fn eval_linear_hot_interactions_simd<const NQ: usize>(
@@ -9497,6 +9551,9 @@ pub fn eval_linear_hot_interactions_simd<const NQ: usize>(
 /// Contracts `d_b[0..nq]` against `anc_len` ancestors `anc_delta[i * nq .. (i + 1) * nq]`
 /// (4 ancestors per pass) and updates `out_k[gi * p + gf] += v` and `out_k[gf * p + gi] += v`.
 /// Returns `false` if any contraction produces a non-finite value.
+///
+/// Cross-ISA contract: `0`-ULP `Scalar == Avx2 == Avx512` for `nq in {1, 2, 4, 8}`;
+/// `<= 1e-14` relative for `nq >= 16` due to 4-wide (AVX2) vs 8-wide (AVX-512) reduction order.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub fn shap_inter_propagate_ancestors(
@@ -9555,8 +9612,10 @@ pub fn shap_inter_propagate_ancestors(
 /// Symmetrizes `out_k[0 .. p * p]` and populates active diagonals
 /// `out_k[gi * p + gi] = main_k[gi] - sum_{gj != gi} out_k[gi * p + gj]`.
 ///
-/// Guarantees bit-exact symmetry (`out_k[i * p + j].to_bits() == out_k[j * p + i].to_bits()`)
-/// and exact `+0.0` (`to_bits() == 0`) on inactive dummy features.
+/// Guarantees bit-exact symmetry (`out_k[i * p + j].to_bits() == out_k[j * p + i].to_bits()`),
+/// `0`-ULP off-diagonals across all ISAs, and exact `+0.0` (`to_bits() == 0`) on inactive dummy
+/// features. Active diagonal entries match within `<= 1e-14` relative across `Scalar`, `Avx2`,
+/// and `Avx512` due to 4-wide vs 8-wide row-sum reduction order.
 #[inline]
 pub fn finalize_interactions_matrix_simd(
     active_feats: &[u32],

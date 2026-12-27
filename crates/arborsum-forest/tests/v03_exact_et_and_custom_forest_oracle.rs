@@ -17,6 +17,8 @@ use core::convert::Infallible;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::alloc::System;
 
+use std::collections::BTreeSet;
+
 use arborsum_core::{
     ArborError, BinningConfig, ColMajorView, DeterminismConfig, FeatureKind, FlatTree, FloatSlice,
     GradHessPrecision, QuantizedDataset, RowBlockView, RowMajorView, ThreadPool, WeightSlice,
@@ -30,11 +32,8 @@ use arborsum_forest::{
     HistogramNodeContext, HistogramSplitChoice, HistogramSplitKind, HistogramSplitRule,
     HonestConfig, IdentityRelabeler, MaxFeatures, NodeRelabeler, NodeSplitContext,
     NumericalSplitChoice, RandomForestClassifier, RandomForestConfig, RandomForestRegressor,
-    SortedNumericalFeature, SplitStrategy, TreeSampleSplit, binary_entropy_ln_split_gain,
-    binary_entropy_split_gain, binary_gini_split_gain, binary_weighted_entropy,
-    binary_weighted_entropy_ln, bitset_contains, mse_split_gain, multiclass_entropy_ln_split_gain,
-    multiclass_entropy_split_gain, multiclass_gini_split_gain, multiclass_weighted_entropy,
-    multiclass_weighted_entropy_ln,
+    SamplingStrategy, SortedNumericalFeature, SplitStrategy, SubsampleSpec, TreeSamplePlan,
+    TreeSampleSplit, mse_split_gain,
 };
 
 struct CountingAllocator;
@@ -168,7 +167,8 @@ fn eval_split_direction(tree: &FlatTree, node_idx: usize, row: &[f64]) -> bool {
             if word_idx >= words {
                 node.default_left()
             } else {
-                bitset_contains(&tree.cat_bitsets()[start..start + words], code)
+                let word = tree.cat_bitsets()[start + word_idx];
+                ((word >> (code & 63)) & 1) != 0
             }
         }
     } else if raw.is_nan() {
@@ -293,64 +293,79 @@ fn verify_exact_et_tree_against_raw_oracle(
                 }
             }
 
-            // Independently recompute split gain directly from raw `left_rows` and `right_rows`.
+            // Independently recompute split gain directly from raw `rows`, `left_rows`, and
+            // `right_rows` using pure first-principles mathematical impurity formulas
+            // (ZERO shared `impurity.rs` helper calls).
             let wl: f64 = left_rows.iter().map(|&r| w_of(r)).sum();
             let wr: f64 = right_rows.iter().map(|&r| w_of(r)).sum();
             let expected_gain = if num_classes == 1 {
-                let y_mean_node = rows.iter().map(|&r| w_of(r) * y[r]).sum::<f64>() / wp;
-                let sl: f64 = left_rows
-                    .iter()
-                    .map(|&r| w_of(r) * (y[r] - y_mean_node))
-                    .sum();
-                let sr: f64 = right_rows
-                    .iter()
-                    .map(|&r| w_of(r) * (y[r] - y_mean_node))
-                    .sum();
-                mse_split_gain(sl, wl, sr, wr, wp, inv_w_root)
-            } else if num_classes == 2 {
-                let s1_l: f64 = left_rows.iter().map(|&r| w_of(r) * y[r]).sum();
-                let s1_r: f64 = right_rows.iter().map(|&r| w_of(r) * y[r]).sum();
-                let s1_p = s1_l + s1_r;
-                match criterion.unwrap() {
-                    ClassificationCriterion::Gini => {
-                        binary_gini_split_gain(s1_l, wl, s1_r, wr, wp, inv_w_root)
+                let mean_of = |rs: &[usize], wt: f64| -> f64 {
+                    if wt > 0.0 {
+                        rs.iter().map(|&r| w_of(r) * y[r]).sum::<f64>() / wt
+                    } else {
+                        0.0
                     }
-                    ClassificationCriterion::Entropy => {
-                        let pe = binary_weighted_entropy(s1_p, wp);
-                        binary_entropy_split_gain(pe, s1_l, wl, s1_r, wr, inv_w_root)
-                    }
-                    ClassificationCriterion::EntropyLn => {
-                        let pe = binary_weighted_entropy_ln(s1_p, wp);
-                        binary_entropy_ln_split_gain(pe, s1_l, wl, s1_r, wr, inv_w_root)
-                    }
-                }
+                };
+                let var_weighted = |rs: &[usize], mu: f64| -> f64 {
+                    rs.iter()
+                        .map(|&r| {
+                            let d = y[r] - mu;
+                            w_of(r) * d * d
+                        })
+                        .sum()
+                };
+                let mu_p = mean_of(&rows, wp);
+                let mu_l = mean_of(&left_rows, wl);
+                let mu_r = mean_of(&right_rows, wr);
+                let sse_p = var_weighted(&rows, mu_p);
+                let sse_l = var_weighted(&left_rows, mu_l);
+                let sse_r = var_weighted(&right_rows, mu_r);
+                (sse_p - sse_l - sse_r) * inv_w_root
             } else {
-                let mut lcw = vec![0.0_f64; num_classes];
-                let mut rcw = vec![0.0_f64; num_classes];
-                let mut pcw = vec![0.0_f64; num_classes];
-                for &r in &left_rows {
-                    let c = y[r] as usize;
-                    lcw[c] += w_of(r);
-                    pcw[c] += w_of(r);
-                }
-                for &r in &right_rows {
-                    let c = y[r] as usize;
-                    rcw[c] += w_of(r);
-                    pcw[c] += w_of(r);
-                }
-                match criterion.unwrap() {
-                    ClassificationCriterion::Gini => {
-                        multiclass_gini_split_gain(&lcw, wl, &rcw, wr, wp, inv_w_root)
+                let weighted_impurity = |rs: &[usize], wt: f64, crit: ClassificationCriterion| {
+                    if wt <= 0.0 {
+                        return 0.0;
                     }
-                    ClassificationCriterion::Entropy => {
-                        let pe = multiclass_weighted_entropy(&pcw, wp);
-                        multiclass_entropy_split_gain(pe, &lcw, wl, &rcw, wr, inv_w_root)
+                    let mut cw = vec![0.0_f64; num_classes];
+                    for &r in rs {
+                        cw[y[r] as usize] += w_of(r);
                     }
-                    ClassificationCriterion::EntropyLn => {
-                        let pe = multiclass_weighted_entropy_ln(&pcw, wp);
-                        multiclass_entropy_ln_split_gain(pe, &lcw, wl, &rcw, wr, inv_w_root)
+                    match crit {
+                        ClassificationCriterion::Gini => {
+                            let mut sum_p2 = 0.0_f64;
+                            for &wc in &cw {
+                                let p = wc / wt;
+                                sum_p2 += p * p;
+                            }
+                            wt * (1.0 - sum_p2)
+                        }
+                        ClassificationCriterion::Entropy => {
+                            let mut ent = 0.0_f64;
+                            for &wc in &cw {
+                                if wc > 0.0 {
+                                    let p = wc / wt;
+                                    ent -= wc * p.log2();
+                                }
+                            }
+                            ent
+                        }
+                        ClassificationCriterion::EntropyLn => {
+                            let mut ent = 0.0_f64;
+                            for &wc in &cw {
+                                if wc > 0.0 {
+                                    let p = wc / wt;
+                                    ent -= wc * p.ln();
+                                }
+                            }
+                            ent
+                        }
                     }
-                }
+                };
+                let crit = criterion.unwrap();
+                let imp_p = weighted_impurity(&rows, wp, crit);
+                let imp_l = weighted_impurity(&left_rows, wl, crit);
+                let imp_r = weighted_impurity(&right_rows, wr, crit);
+                (imp_p - imp_l - imp_r) * inv_w_root
             };
             let gtol = 1e-10 * expected_gain.abs().max(1.0);
             assert!(
@@ -1340,7 +1355,6 @@ fn build_bruteforce_relabeled_oracle(
         .collect();
 
     let mut best: Option<(f64, u32, u16, bool)> = None;
-    let inv_wr = 1.0 / root_w;
 
     for f in 0..qds.n_features() {
         let meta = &qds.column_metas()[f];
@@ -1375,7 +1389,13 @@ fn build_bruteforce_relabeled_oracle(
             if (pn as usize) >= min_leaf && (sn as usize) >= min_leaf {
                 let sg = fin_g - pg;
                 let sw_r = (fin_w - pw).max(0.0);
-                let sc = mse_split_gain(pg, pw, sg, sw_r, sw, inv_wr);
+                // Pure first-principles factored MSE split gain (zero `impurity.rs` calls).
+                let sc = if pw > 0.0 && sw_r > 0.0 && sw > 0.0 {
+                    let d = pg / pw - sg / sw_r;
+                    (pw * sw_r) / (sw * root_w) * d * d
+                } else {
+                    0.0
+                };
                 if sc > 0.0 {
                     let dl = pn >= sn;
                     let replace = match best {
@@ -2205,6 +2225,858 @@ fn run_opt_forest_packed_mult_mc_kernel_bitset_and_hist_cart_oracles() {
     }
 }
 
+// ============================================================================
+// P1 Gap #8: Multi-Channel (C = 3) + EFB-Bundled + Clustered/Stratified +
+// paired_group_size Independent Brute-Force Oracle for HistogramCustomForestBuilder
+// ============================================================================
+
+/// Read-only multi-channel (`C = 3`) payload passed as `&Ctx` to `NodeRelabeler` and
+/// `HistogramSplitRule`.
+struct MultiChannelCtx {
+    /// Per-row `C = 3` outcome channels (`len == n_rows`).
+    channels: Vec<[f64; 3]>,
+    /// Fixed channel prior weights (`C = 3`).
+    channel_weights: [f64; 3],
+}
+
+/// Pure multi-channel node-local relabeler (`C = 3`, `IS_NODE_INVARIANT = false`):
+/// at each node computes each channel's node-local weighted mean and variance, adapts channel
+/// mixing weights `alpha_c(node) = w_c / (1.0 + var_c(node))`, and writes the composite
+/// centered pseudo-target `z_i = sum_{c=0}^2 alpha_c(node) * (Y_{i,c} - mu_{node,c})`.
+struct MultiChannelNodeRelabeler;
+
+impl MultiChannelNodeRelabeler {
+    fn compute_node_targets(
+        rows: &[u32],
+        weights: &[f64],
+        ctx: &MultiChannelCtx,
+        out: &mut [f64],
+    ) -> bool {
+        let mut sw = 0.0_f64;
+        let mut sum_c = [0.0_f64; 3];
+        for (&r, &w) in rows.iter().zip(weights.iter()) {
+            sw += w;
+            let yc = ctx.channels[r as usize];
+            for c in 0..3 {
+                sum_c[c] += w * yc[c];
+            }
+        }
+        if sw <= 0.0 {
+            return false;
+        }
+        let mu = [sum_c[0] / sw, sum_c[1] / sw, sum_c[2] / sw];
+        let mut var_c = [0.0_f64; 3];
+        for (&r, &w) in rows.iter().zip(weights.iter()) {
+            let yc = ctx.channels[r as usize];
+            for c in 0..3 {
+                let d = yc[c] - mu[c];
+                var_c[c] += w * d * d;
+            }
+        }
+        let mut alpha = [0.0_f64; 3];
+        for c in 0..3 {
+            alpha[c] = ctx.channel_weights[c] / (1.0 + var_c[c] / sw);
+        }
+        for (dst, &r) in out.iter_mut().zip(rows.iter()) {
+            let yc = ctx.channels[r as usize];
+            *dst = alpha[0] * (yc[0] - mu[0])
+                + alpha[1] * (yc[1] - mu[1])
+                + alpha[2] * (yc[2] - mu[2]);
+        }
+        true
+    }
+}
+
+impl NodeRelabeler<MultiChannelCtx> for MultiChannelNodeRelabeler {
+    // Explicitly rely on default `IS_NODE_INVARIANT = false` (must bypass subtraction!).
+    type Scratch = ();
+    type Error = Infallible;
+
+    fn make_scratch(&self, _max_node_samples: usize) -> Result<Self::Scratch, Self::Error> {
+        Ok(())
+    }
+
+    fn relabel_node(
+        &self,
+        node: &NodeSplitContext<'_>,
+        ctx: &MultiChannelCtx,
+        out_pseudo_targets: &mut [f64],
+        _scratch: &mut Self::Scratch,
+    ) -> Result<bool, Self::Error> {
+        Ok(Self::compute_node_targets(
+            node.structure_rows,
+            node.structure_weights,
+            ctx,
+            out_pseudo_targets,
+        ))
+    }
+}
+
+/// Pure first-principles numerical + missing-aware histogram split rule (zero `impurity.rs` calls).
+struct PureNumericalMultiChannelHistRule;
+
+#[inline]
+fn pure_mse_gain(gl: f64, wl: f64, gr: f64, wr: f64, wp: f64, inv_wr: f64) -> f64 {
+    if wl <= 0.0 || wr <= 0.0 || wp <= 0.0 {
+        return 0.0;
+    }
+    let d = gl / wl - gr / wr;
+    ((wl * wr) / wp) * inv_wr * d * d
+}
+
+impl HistogramSplitRule<MultiChannelCtx> for PureNumericalMultiChannelHistRule {
+    type Scratch = ();
+    type Error = Infallible;
+
+    fn make_scratch(&self, _max_bins: usize) -> Result<Self::Scratch, Self::Error> {
+        Ok(())
+    }
+
+    fn score_histogram(
+        &self,
+        node: &HistogramNodeContext<'_>,
+        feature: &FeatureHistogramView<'_>,
+        _ctx: &MultiChannelCtx,
+        _cat_bitset_out: &mut [u64],
+        _scratch: &mut Self::Scratch,
+    ) -> Result<Option<HistogramSplitChoice>, Self::Error> {
+        let meta = feature.meta;
+        let k_fin = usize::from(meta.num_non_missing_bins());
+        let min_leaf = node.min_samples_leaf;
+        let wp = node.sum_hess;
+        let inv_wr = node.inv_root_weight;
+
+        let (miss_g, miss_w, miss_n) = match meta.missing_bin {
+            Some(mb) if meta.has_missing => {
+                let b = usize::from(mb);
+                (
+                    feature.bins[b].sum_grad,
+                    feature.bins[b].sum_hess,
+                    feature.counts[b],
+                )
+            }
+            _ => (0.0, 0.0, 0),
+        };
+        let mut fin_g = 0.0_f64;
+        let mut fin_w = 0.0_f64;
+        let mut fin_n = 0u32;
+        for b in 0..k_fin {
+            fin_g += feature.bins[b].sum_grad;
+            fin_w += feature.bins[b].sum_hess;
+            fin_n += feature.counts[b];
+        }
+
+        let mut best: Option<(f64, u16, bool)> = None;
+        let mut consider = |sc: f64, tb: u16, dl: bool| {
+            if sc > 0.0 {
+                let replace = match best {
+                    None => true,
+                    Some((bs, btb, bdl)) => {
+                        if sc != bs {
+                            sc > bs
+                        } else if tb != btb {
+                            tb < btb
+                        } else {
+                            dl && !bdl
+                        }
+                    }
+                };
+                if replace {
+                    best = Some((sc, tb, dl));
+                }
+            }
+        };
+
+        let mut pref_g = 0.0_f64;
+        let mut pref_w = 0.0_f64;
+        let mut pref_n = 0u32;
+        for b in 0..k_fin.saturating_sub(1) {
+            pref_g += feature.bins[b].sum_grad;
+            pref_w += feature.bins[b].sum_hess;
+            pref_n += feature.counts[b];
+            if feature.counts[b] == 0 {
+                continue;
+            }
+            let suf_n = fin_n - pref_n;
+            if pref_n == 0 || suf_n == 0 {
+                continue;
+            }
+            let suf_g = fin_g - pref_g;
+            let suf_w = (fin_w - pref_w).max(0.0);
+            if miss_n > 0 {
+                if pref_n + miss_n >= min_leaf && suf_n >= min_leaf {
+                    let sc =
+                        pure_mse_gain(pref_g + miss_g, pref_w + miss_w, suf_g, suf_w, wp, inv_wr);
+                    consider(sc, b as u16, true);
+                }
+                if pref_n >= min_leaf && suf_n + miss_n >= min_leaf {
+                    let sc =
+                        pure_mse_gain(pref_g, pref_w, suf_g + miss_g, suf_w + miss_w, wp, inv_wr);
+                    consider(sc, b as u16, false);
+                }
+            } else if pref_n >= min_leaf && suf_n >= min_leaf {
+                let sc = pure_mse_gain(pref_g, pref_w, suf_g, suf_w, wp, inv_wr);
+                consider(sc, b as u16, pref_n >= suf_n);
+            }
+        }
+        if miss_n > 0 && fin_n >= min_leaf && miss_n >= min_leaf {
+            let sc = pure_mse_gain(fin_g, fin_w, miss_g, miss_w, wp, inv_wr);
+            consider(sc, (k_fin - 1) as u16, false);
+        }
+
+        Ok(best.map(|(score, tb, dl)| HistogramSplitChoice {
+            kind: HistogramSplitKind::Numerical { threshold_bin: tb },
+            default_left: Some(dl),
+            score,
+        }))
+    }
+}
+
+/// Independent brute-force recursive oracle for multi-channel (`C = 3`) + EFB-bundled +
+/// Honest (`I_1` / `I_2`) quantized trees (recomputes multi-channel relabeling & raw per-bin
+/// histograms from scratch at every node via `qds.bin_at`).
+#[derive(Clone, Debug)]
+struct MultiChannelOracleNode {
+    is_leaf: bool,
+    feature: u32,
+    threshold_bin: u16,
+    default_left: bool,
+    score: f64,
+    leaf_value: f64,
+    left: Option<Box<MultiChannelOracleNode>>,
+    right: Option<Box<MultiChannelOracleNode>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_bruteforce_multichannel_oracle(
+    qds: &QuantizedDataset,
+    ctx: &MultiChannelCtx,
+    leaf_targets: &[f64],
+    struct_rows: &[u32],
+    est_rows: &[u32],
+    weights: &[f64],
+    root_w: f64,
+    n_trees: usize,
+    depth: u32,
+    max_depth: u32,
+    min_leaf: usize,
+) -> MultiChannelOracleNode {
+    let compute_leaf_val = |erows: &[u32]| -> f64 {
+        let mut sw = 0.0_f64;
+        let mut sy = 0.0_f64;
+        for &r in erows {
+            let ru = r as usize;
+            sw += weights[ru];
+            sy += weights[ru] * leaf_targets[ru];
+        }
+        let mean = if sw > 0.0 { sy / sw } else { 0.0 };
+        mean / (n_trees as f64)
+    };
+
+    let sw: f64 = struct_rows.iter().map(|&r| weights[r as usize]).sum();
+    if depth >= max_depth || struct_rows.len() < min_leaf * 2 || sw <= 0.0 {
+        return MultiChannelOracleNode {
+            is_leaf: true,
+            feature: 0,
+            threshold_bin: 0,
+            default_left: true,
+            score: 0.0,
+            leaf_value: compute_leaf_val(est_rows),
+            left: None,
+            right: None,
+        };
+    }
+
+    let s_weights: Vec<f64> = struct_rows.iter().map(|&r| weights[r as usize]).collect();
+    let mut z = vec![0.0_f64; struct_rows.len()];
+    if !MultiChannelNodeRelabeler::compute_node_targets(struct_rows, &s_weights, ctx, &mut z) {
+        return MultiChannelOracleNode {
+            is_leaf: true,
+            feature: 0,
+            threshold_bin: 0,
+            default_left: true,
+            score: 0.0,
+            leaf_value: compute_leaf_val(est_rows),
+            left: None,
+            right: None,
+        };
+    }
+
+    let inv_wr = 1.0 / root_w;
+    let mut best: Option<(f64, u32, u16, bool)> = None;
+
+    for f in 0..qds.n_features() {
+        let meta = &qds.column_metas()[f];
+        if meta.is_trivial {
+            continue;
+        }
+        let nb = usize::from(meta.num_bins);
+        let k_fin = usize::from(meta.num_non_missing_bins());
+        let mut bg = vec![0.0_f64; nb];
+        let mut bw = vec![0.0_f64; nb];
+        let mut bc = vec![0u32; nb];
+        for (i, &r) in struct_rows.iter().enumerate() {
+            let b = usize::from(qds.bin_at(r as usize, f).unwrap());
+            let w = weights[r as usize];
+            bg[b] += w * z[i];
+            bw[b] += w;
+            bc[b] += 1;
+        }
+        let (miss_g, miss_w, miss_n) = match meta.missing_bin {
+            Some(mb) if meta.has_missing => {
+                let m = usize::from(mb);
+                (bg[m], bw[m], bc[m])
+            }
+            _ => (0.0, 0.0, 0),
+        };
+        let fin_g: f64 = bg[..k_fin].iter().sum();
+        let fin_w: f64 = bw[..k_fin].iter().sum();
+        let fin_n: u32 = bc[..k_fin].iter().sum();
+
+        let mut try_cand = |sc: f64, tb: u16, dl: bool| {
+            if sc > 0.0 {
+                let replace = match best {
+                    None => true,
+                    Some((bs, bf, btb, bdl)) => {
+                        if sc != bs {
+                            sc > bs
+                        } else if (f as u32) != bf {
+                            (f as u32) < bf
+                        } else if tb != btb {
+                            tb < btb
+                        } else {
+                            dl && !bdl
+                        }
+                    }
+                };
+                if replace {
+                    best = Some((sc, f as u32, tb, dl));
+                }
+            }
+        };
+
+        let mut pg = 0.0_f64;
+        let mut pw = 0.0_f64;
+        let mut pn = 0u32;
+        for b in 0..k_fin.saturating_sub(1) {
+            pg += bg[b];
+            pw += bw[b];
+            pn += bc[b];
+            if bc[b] == 0 {
+                continue;
+            }
+            let sn = fin_n - pn;
+            if pn == 0 || sn == 0 {
+                continue;
+            }
+            let sg = fin_g - pg;
+            let sw_r = (fin_w - pw).max(0.0);
+            if miss_n > 0 {
+                if (pn + miss_n) as usize >= min_leaf && (sn as usize) >= min_leaf {
+                    try_cand(
+                        pure_mse_gain(pg + miss_g, pw + miss_w, sg, sw_r, sw, inv_wr),
+                        b as u16,
+                        true,
+                    );
+                }
+                if (pn as usize) >= min_leaf && (sn + miss_n) as usize >= min_leaf {
+                    try_cand(
+                        pure_mse_gain(pg, pw, sg + miss_g, sw_r + miss_w, sw, inv_wr),
+                        b as u16,
+                        false,
+                    );
+                }
+            } else if (pn as usize) >= min_leaf && (sn as usize) >= min_leaf {
+                try_cand(
+                    pure_mse_gain(pg, pw, sg, sw_r, sw, inv_wr),
+                    b as u16,
+                    pn >= sn,
+                );
+            }
+        }
+        if miss_n > 0 && (fin_n as usize) >= min_leaf && (miss_n as usize) >= min_leaf {
+            try_cand(
+                pure_mse_gain(fin_g, fin_w, miss_g, miss_w, sw, inv_wr),
+                (k_fin - 1) as u16,
+                false,
+            );
+        }
+    }
+
+    let Some((score, feat, tb, dl)) = best else {
+        return MultiChannelOracleNode {
+            is_leaf: true,
+            feature: 0,
+            threshold_bin: 0,
+            default_left: true,
+            score: 0.0,
+            leaf_value: compute_leaf_val(est_rows),
+            left: None,
+            right: None,
+        };
+    };
+
+    let meta = &qds.column_metas()[feat as usize];
+    let mb = if meta.has_missing {
+        meta.missing_bin
+    } else {
+        None
+    };
+    let route_left = |r: u32| -> bool {
+        let b = qds.bin_at(r as usize, feat as usize).unwrap();
+        if mb == Some(b) { dl } else { b <= tb }
+    };
+
+    let mut sl_rows = Vec::new();
+    let mut sr_rows = Vec::new();
+    for &r in struct_rows {
+        if route_left(r) {
+            sl_rows.push(r);
+        } else {
+            sr_rows.push(r);
+        }
+    }
+    let mut el_rows = Vec::new();
+    let mut er_rows = Vec::new();
+    for &r in est_rows {
+        if route_left(r) {
+            el_rows.push(r);
+        } else {
+            er_rows.push(r);
+        }
+    }
+
+    let left = build_bruteforce_multichannel_oracle(
+        qds,
+        ctx,
+        leaf_targets,
+        &sl_rows,
+        &el_rows,
+        weights,
+        root_w,
+        n_trees,
+        depth + 1,
+        max_depth,
+        min_leaf,
+    );
+    let right = build_bruteforce_multichannel_oracle(
+        qds,
+        ctx,
+        leaf_targets,
+        &sr_rows,
+        &er_rows,
+        weights,
+        root_w,
+        n_trees,
+        depth + 1,
+        max_depth,
+        min_leaf,
+    );
+
+    // Phase-2 honest empty-leaf pruning: collapse splits whose estimation child has 0 weight.
+    let wl_est: f64 = el_rows.iter().map(|&r| weights[r as usize]).sum();
+    let wr_est: f64 = er_rows.iter().map(|&r| weights[r as usize]).sum();
+    let empty_l = el_rows.is_empty() || wl_est <= 0.0;
+    let empty_r = er_rows.is_empty() || wr_est <= 0.0;
+    if empty_l && empty_r {
+        return MultiChannelOracleNode {
+            is_leaf: true,
+            feature: 0,
+            threshold_bin: 0,
+            default_left: true,
+            score: 0.0,
+            leaf_value: 0.0,
+            left: None,
+            right: None,
+        };
+    }
+    if empty_l {
+        return right;
+    }
+    if empty_r {
+        return left;
+    }
+
+    MultiChannelOracleNode {
+        is_leaf: false,
+        feature: feat,
+        threshold_bin: tb,
+        default_left: dl,
+        score,
+        leaf_value: 0.0,
+        left: Some(Box::new(left)),
+        right: Some(Box::new(right)),
+    }
+}
+
+fn verify_multichannel_tree_matches_oracle(
+    label: &str,
+    tree: &FlatTree,
+    mappers: &arborsum_core::BinMappers,
+    node_idx: usize,
+    oracle: &MultiChannelOracleNode,
+) {
+    let n = &tree.nodes()[node_idx];
+    assert_eq!(
+        n.is_leaf(),
+        oracle.is_leaf,
+        "{label}: leaf mismatch at {node_idx}"
+    );
+    if oracle.is_leaf {
+        let tol = 1e-11 * oracle.leaf_value.abs().max(1.0);
+        assert!(
+            (n.leaf_value() - oracle.leaf_value).abs() <= tol,
+            "{label}: leaf value mismatch at {node_idx}: got {}, expected {}",
+            n.leaf_value(),
+            oracle.leaf_value
+        );
+    } else {
+        assert_eq!(
+            n.feature, oracle.feature,
+            "{label}: feature mismatch at {node_idx}"
+        );
+        let expected_thresh = mappers[oracle.feature as usize]
+            .numerical_upper_bounds()
+            .unwrap()[usize::from(oracle.threshold_bin)];
+        assert_eq!(
+            n.threshold().to_bits(),
+            expected_thresh.to_bits(),
+            "{label}: threshold mismatch at {node_idx}"
+        );
+        assert_eq!(
+            n.default_left(),
+            oracle.default_left,
+            "{label}: default_left mismatch at {node_idx}"
+        );
+        let stat = &tree.stats().unwrap()[node_idx];
+        assert!(
+            (stat.split_gain - oracle.score).abs() <= 1e-11 * oracle.score.abs().max(1.0),
+            "{label}: split gain mismatch at {node_idx}: got {}, expected {}",
+            stat.split_gain,
+            oracle.score
+        );
+        verify_multichannel_tree_matches_oracle(
+            label,
+            tree,
+            mappers,
+            n.left_child as usize,
+            oracle.left.as_ref().unwrap(),
+        );
+        verify_multichannel_tree_matches_oracle(
+            label,
+            tree,
+            mappers,
+            n.right_child() as usize,
+            oracle.right.as_ref().unwrap(),
+        );
+    }
+}
+
+fn run_histogram_custom_multichannel_efb_clustered_stratified_paired_oracle() {
+    let n_rows = 320usize;
+    let n_cols = 8usize;
+    let mut rng = Xoshiro256PlusPlus::from_seed(0xC3EF_B501);
+    let mut x = vec![0.0_f64; n_rows * n_cols];
+    let mut channels = vec![[0.0_f64; 3]; n_rows];
+    let mut leaf_targets = vec![0.0_f64; n_rows];
+    let mut w = vec![0.0_f64; n_rows];
+    let mut cluster_ids = vec![0u32; n_rows];
+    let mut strata = vec![0u32; n_rows];
+
+    // 32 clusters (10 rows each) and 4 strata (80 rows each); columns 3..8 are mutually exclusive
+    // sparse indicators guaranteed to be packed into EFB bundles!
+    for r in 0..n_rows {
+        let x0 = if r % 17 == 0 {
+            f64::NAN
+        } else {
+            rng.next_f64() * 4.0 - 2.0
+        };
+        let x1 = rng.next_f64() * 4.0 - 2.0;
+        let x2 = rng.next_f64() * 4.0 - 2.0;
+        x[r * n_cols] = x0;
+        x[r * n_cols + 1] = x1;
+        x[r * n_cols + 2] = x2;
+        let active_sparse = r % 5;
+        for j in 0..5 {
+            x[r * n_cols + 3 + j] = if j == active_sparse {
+                1.0 + 0.5 * ((r / 5) % 3) as f64
+            } else {
+                0.0
+            };
+        }
+
+        let x0e = if x0.is_nan() { 1.5 } else { x0 };
+        let s_sig = if active_sparse < 2 { 2.5 } else { -1.5 };
+        // C = 3 correlated + contrasting channels driving node-dependent variance-adaptive weights:
+        let y0 = 2.5 * x0e + 1.5 * s_sig + 0.3 * x1;
+        let y1 = -1.8 * x1 + 2.0 * (if x0e > 0.0 { 1.0 } else { -1.0 }) + 0.8 * x2;
+        let y2 = 1.2 * x2 * x2 - 0.9 * s_sig + 0.5 * x0e;
+        channels[r] = [y0, y1, y2];
+        leaf_targets[r] = 0.5 * y0 + 0.3 * y1 + 0.2 * y2;
+        w[r] = 0.4 + 1.6 * rng.next_f64();
+        cluster_ids[r] = (r / 10) as u32;
+        strata[r] = (r % 4) as u32;
+    }
+
+    let ctx = MultiChannelCtx {
+        channels,
+        channel_weights: [1.0, 0.75, 0.5],
+    };
+    let view = RowMajorView::try_new(&x, n_rows, n_cols).unwrap();
+    let pool1 = ThreadPool::new(1).unwrap();
+    let pool4 = ThreadPool::new(4).unwrap();
+    pool4.broadcast(|_, _| {});
+    let kinds = vec![FeatureKind::Numerical; n_cols];
+    let (qds, mappers) = QuantizedDataset::from_block(
+        RowBlockView::from(view),
+        &kinds,
+        &BinningConfig::default(),
+        &DeterminismConfig::default(),
+        &pool1,
+    )
+    .unwrap();
+    assert!(
+        !qds.bundles().is_empty(),
+        "dataset must produce genuine EFB bundles to exercise bundled HistogramCustomForestBuilder"
+    );
+
+    let strategies = [
+        (
+            "Clustered",
+            SamplingStrategy::Clustered {
+                cluster_ids: cluster_ids.clone(),
+            },
+        ),
+        (
+            "Stratified",
+            SamplingStrategy::Stratified {
+                strata: strata.clone(),
+            },
+        ),
+    ];
+
+    for (tag, strategy) in &strategies {
+        let n_trees = 6u32;
+        let paired_group_size = Some(2usize);
+        let honesty = Some(HonestConfig::new(0.5));
+        let seed = 8842u64;
+
+        let builder = HistogramCustomForestBuilder::new(n_trees)
+            .with_max_depth(4)
+            .with_min_samples_leaf(4)
+            .with_max_features(MaxFeatures::All)
+            .with_bootstrap(false)
+            .with_max_samples(Some(SubsampleSpec::Fraction(0.45)))
+            .with_honesty(honesty)
+            .with_paired_group_size(paired_group_size)
+            .with_grad_hess_precision(GradHessPrecision::F64)
+            .with_leaf_membership(true)
+            .with_seed(seed);
+
+        let fit_1t = builder
+            .fit_quantized_with_pool(
+                &qds,
+                &mappers,
+                &PureNumericalMultiChannelHistRule,
+                &MultiChannelNodeRelabeler,
+                &ctx,
+                Some(WeightSlice::from_f64(&w)),
+                Some(strategy),
+                Some(&leaf_targets),
+                &pool1,
+            )
+            .unwrap();
+        let fit_4t = builder
+            .fit_quantized_with_pool(
+                &qds,
+                &mappers,
+                &PureNumericalMultiChannelHistRule,
+                &MultiChannelNodeRelabeler,
+                &ctx,
+                Some(WeightSlice::from_f64(&w)),
+                Some(strategy),
+                Some(&leaf_targets),
+                &pool4,
+            )
+            .unwrap();
+
+        assert_trees_bit_exact(
+            &format!("HistCustom C=3 EFB {tag}+paired 1T vs 4T"),
+            fit_1t.ensemble().flat_trees().unwrap(),
+            fit_4t.ensemble().flat_trees().unwrap(),
+        );
+        assert_f64_bit_exact(
+            &format!("HistCustom C=3 EFB {tag}+paired preds 1T vs 4T"),
+            &fit_1t.predict_row_major_f64(view).unwrap(),
+            &fit_4t.predict_row_major_f64(view).unwrap(),
+        );
+        assert_eq!(fit_1t.leaf_membership(), fit_4t.leaf_membership());
+
+        // Materialize the exact `TreeSamplePlan` and verify:
+        // (a) `fit_quantized_with_plan_pool` matches `fit_quantized_with_pool` to 0 ULP,
+        // (b) `TreeGroupProvenance` matches & every tree's I_1/I_2 lies inside its outer half-sample,
+        // (c) Clustered has zero cluster overlap across I_1/I_2; Stratified preserves all 4 strata,
+        // (d) EVERY tree matches our completely independent brute-force recursive C=3 oracle!
+        let plan = TreeSamplePlan::generate(
+            n_rows,
+            n_trees,
+            false,
+            Some(SubsampleSpec::Fraction(0.45)),
+            honesty,
+            strategy,
+            paired_group_size,
+            seed,
+        )
+        .unwrap();
+        let fit_plan = builder
+            .fit_quantized_with_plan_pool(
+                &qds,
+                &mappers,
+                &plan,
+                &PureNumericalMultiChannelHistRule,
+                &MultiChannelNodeRelabeler,
+                &ctx,
+                Some(WeightSlice::from_f64(&w)),
+                Some(&leaf_targets),
+                &pool4,
+            )
+            .unwrap();
+        assert_trees_bit_exact(
+            &format!("HistCustom C=3 EFB {tag}+paired direct vs plan"),
+            fit_1t.ensemble().flat_trees().unwrap(),
+            fit_plan.ensemble().flat_trees().unwrap(),
+        );
+
+        let prov = fit_1t
+            .group_provenance()
+            .expect("paired_group_size must populate TreeGroupProvenance");
+        assert_eq!(prov, fit_plan.group_provenance().unwrap());
+        assert_eq!(prov.paired_group_size(), 2);
+        assert_eq!(prov.n_groups(), (n_trees as usize) / 2);
+
+        let splits = plan.as_sample_splits();
+        let trees = fit_1t.ensemble().flat_trees().unwrap();
+        for (t, split) in splits.iter().enumerate() {
+            let TreeSampleSplit::Honest {
+                structure_rows,
+                estimation_rows,
+            } = split
+            else {
+                panic!("expected Honest split");
+            };
+            let outer: BTreeSet<u32> = prov
+                .tree_outer_half_sample(t)
+                .unwrap()
+                .iter()
+                .copied()
+                .collect();
+            for &r in *structure_rows {
+                assert!(
+                    outer.contains(&r),
+                    "{tag} tree {t}: structure row {r} outside group outer half-sample"
+                );
+            }
+            for &r in *estimation_rows {
+                assert!(
+                    outer.contains(&r),
+                    "{tag} tree {t}: estimation row {r} outside group outer half-sample"
+                );
+            }
+
+            match strategy {
+                SamplingStrategy::Clustered { cluster_ids } => {
+                    let c1: BTreeSet<u32> = structure_rows
+                        .iter()
+                        .map(|&r| cluster_ids[r as usize])
+                        .collect();
+                    let c2: BTreeSet<u32> = estimation_rows
+                        .iter()
+                        .map(|&r| cluster_ids[r as usize])
+                        .collect();
+                    assert!(
+                        c1.is_disjoint(&c2),
+                        "Clustered Honest tree {t} leaked clusters across I_1 and I_2"
+                    );
+                }
+                SamplingStrategy::Stratified { strata } => {
+                    let s1: BTreeSet<u32> =
+                        structure_rows.iter().map(|&r| strata[r as usize]).collect();
+                    let s2: BTreeSet<u32> = estimation_rows
+                        .iter()
+                        .map(|&r| strata[r as usize])
+                        .collect();
+                    assert_eq!(s1.len(), 4, "Stratified I_1 missing strata on tree {t}");
+                    assert_eq!(s2.len(), 4, "Stratified I_2 missing strata on tree {t}");
+                }
+                SamplingStrategy::Uniform => unreachable!(),
+            }
+
+            let root_w: f64 = structure_rows.iter().map(|&r| w[r as usize]).sum();
+            let oracle_root = build_bruteforce_multichannel_oracle(
+                &qds,
+                &ctx,
+                &leaf_targets,
+                structure_rows,
+                estimation_rows,
+                &w,
+                root_w,
+                n_trees as usize,
+                0,
+                4,
+                4,
+            );
+            assert!(
+                !oracle_root.is_leaf,
+                "{tag} tree {t} should split non-trivially"
+            );
+            verify_multichannel_tree_matches_oracle(
+                &format!("HistCustom C=3 EFB {tag} tree {t}"),
+                &trees[t],
+                &mappers,
+                0,
+                &oracle_root,
+            );
+        }
+
+        // Zero-alloc gate (`CountingAllocator == 0`) & strict subtraction-bypass proof on EFB + C=3
+        // + Clustered/Stratified + paired_group_size + `mtry = Sqrt`!
+        let mut ws = HistogramCustomForestWorkspace::try_new(
+            builder.with_max_features(MaxFeatures::Sqrt),
+            &qds,
+            &mappers,
+            &PureNumericalMultiChannelHistRule,
+            &MultiChannelNodeRelabeler,
+            Some(WeightSlice::from_f64(&w)),
+            Some(strategy),
+            Some(&leaf_targets),
+            4,
+            &pool4,
+        )
+        .unwrap();
+        assert!(!ws.uses_histogram_subtraction());
+        let l1 = assert_zero_alloc(&format!("HistCustom C=3 EFB {tag}+paired 1T"), || {
+            ws.build_trees_zero_alloc(
+                &PureNumericalMultiChannelHistRule,
+                &MultiChannelNodeRelabeler,
+                &ctx,
+                &pool1,
+            )
+            .unwrap()
+        });
+        let l4 = assert_zero_alloc(&format!("HistCustom C=3 EFB {tag}+paired 4T"), || {
+            ws.build_trees_zero_alloc(
+                &PureNumericalMultiChannelHistRule,
+                &MultiChannelNodeRelabeler,
+                &ctx,
+                &pool4,
+            )
+            .unwrap()
+        });
+        assert_eq!(l1, l4);
+        assert!(l1 > n_trees as usize);
+    }
+}
+
 #[test]
 fn v03_exact_et_and_custom_forest_oracle_suite() {
     run_exact_extratrees_independent_oracle_determinism_and_adversarial_scales();
@@ -2212,4 +3084,5 @@ fn v03_exact_et_and_custom_forest_oracle_suite() {
     run_non_invariant_node_relabeler_strictly_bypasses_subtraction_and_matches_oracle_zero_ulp();
     run_exact_custom_forest_generic_ctx_determinism_and_zero_alloc();
     run_opt_forest_packed_mult_mc_kernel_bitset_and_hist_cart_oracles();
+    run_histogram_custom_multichannel_efb_clustered_stratified_paired_oracle();
 }
