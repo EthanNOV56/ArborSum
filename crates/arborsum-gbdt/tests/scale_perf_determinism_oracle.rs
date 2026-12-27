@@ -1823,3 +1823,694 @@ fn parallel_class_batcher_multiclass_zero_ulp_1t_4t_14t_and_eval_set_parity() {
         }
     }
 }
+
+#[test]
+fn wp6b_row_tiled_col_wise_and_ping_pong_zero_ulp_1t_4t_16t_and_efb_parity() {
+    use arborsum_core::config::GradHessPrecision;
+
+    // 1. Mixed DenseU4 / DenseU8 / DenseU16 (max_bins=300) / SparseU8 / EFB one-hots / Categorical
+    //    with ~18% NaNs and N = 20_480 (> DET_COL_ROW_TILE = 16_384).
+    let n_rows = 20_480usize;
+    let n_cols = 40usize;
+    let mut rng = Xoshiro256PlusPlus::from_seed(0x6B3A_2048_0040);
+    let mut x = vec![0.0_f32; n_rows * n_cols];
+    let mut y = vec![0.0_f32; n_rows];
+    let mut kinds = vec![FeatureKind::Numerical; n_cols];
+    kinds[38] = FeatureKind::Categorical { cardinality: 12 };
+    kinds[39] = FeatureKind::Categorical { cardinality: 8 };
+
+    for r in 0..n_rows {
+        let row = &mut x[r * n_cols..(r + 1) * n_cols];
+        let mut signal = 0.0_f64;
+        // Cols 0..4: DenseU4 (10 discrete levels + occasional NaN).
+        for (c, cell) in row.iter_mut().enumerate().take(4) {
+            if rng.next_u64() % 100 < 18 {
+                *cell = f32::NAN;
+            } else {
+                let v = (rng.next_u64() % 10) as f32;
+                *cell = v;
+                signal += f64::from(v) * 0.15 * if c % 2 == 0 { 1.0 } else { -1.0 };
+            }
+        }
+        // Cols 4..12: DenseU8 / DenseU16 continuous with ~18% NaN.
+        for (c, cell) in row.iter_mut().enumerate().take(12).skip(4) {
+            if rng.next_u64() % 100 < 18 {
+                *cell = f32::NAN;
+            } else {
+                let v = (rng.next_f64() * 20.0 - 10.0) as f32;
+                *cell = v;
+                signal += f64::from(v) * (0.25 - 0.03 * (c as f64));
+            }
+        }
+        // Cols 12..18: SparseU8 (> 90% zero).
+        for cell in row.iter_mut().take(18).skip(12) {
+            if rng.next_u64() % 16 < 1 {
+                let v = (rng.next_f64() * 5.0 + 0.5) as f32;
+                *cell = v;
+                signal += f64::from(v) * 0.4;
+            }
+        }
+        // Cols 18..38: 20 mutually-exclusive one-hot columns (bundled into dense EFB bundles).
+        let oh_a = (rng.next_u64() % 10) as usize;
+        row[18 + oh_a] = 1.0;
+        let oh_b = (rng.next_u64() % 10) as usize;
+        row[28 + oh_b] = 1.0;
+        signal += (oh_a as f64) * 0.11 - (oh_b as f64) * 0.09;
+        // Cols 38..40: Categorical.
+        let cat0 = (rng.next_u64() % 12) as f32;
+        let cat1 = (rng.next_u64() % 8) as f32;
+        row[38] = cat0;
+        row[39] = cat1;
+        signal += if cat0 < 5.0 { 0.8 } else { -0.5 } + f64::from(cat1) * 0.1;
+        y[r] = (signal + (rng.next_f64() - 0.5) * 0.5) as f32;
+    }
+
+    let view = RowMajorView::try_new(&x, n_rows, n_cols).unwrap();
+    let det = DeterminismConfig {
+        seed: 202_661,
+        deterministic: true,
+        deterministic_row_block_size: 2048,
+    };
+    let pool1 = ThreadPool::new(1).unwrap();
+    let pool4 = ThreadPool::new(4).unwrap();
+    let pool16 = ThreadPool::new(16).unwrap();
+
+    let bin_unbundled = BinningConfig {
+        max_bin: 300,
+        enable_efb: false,
+        ..BinningConfig::default()
+    };
+    let bin_efb = BinningConfig {
+        enable_efb: true,
+        max_efb_conflict_rate: 0.0,
+        ..bin_unbundled
+    };
+
+    let (qds_unb, map_unb) =
+        QuantizedDataset::from_row_major_f32(view, &kinds, &bin_unbundled, &det, &pool4).unwrap();
+    let (qds_efb, map_efb) =
+        QuantizedDataset::from_row_major_f32(view, &kinds, &bin_efb, &det, &pool4).unwrap();
+
+    for (label, mode, precision, subsample) in [
+        (
+            "colwise-f32-full",
+            ParallelMode::ForceColWise,
+            GradHessPrecision::F32,
+            1.0_f64,
+        ),
+        (
+            "colwise-f32-sub75",
+            ParallelMode::ForceColWise,
+            GradHessPrecision::F32,
+            0.75_f64,
+        ),
+        (
+            "auto-f64-full",
+            ParallelMode::Auto,
+            GradHessPrecision::F64,
+            1.0_f64,
+        ),
+    ] {
+        let mut ref_unb_m: Option<GbdtModel> = None;
+        let mut ref_unb_p: Option<Vec<f64>> = None;
+        for (nt, pool) in [(1usize, &pool1), (4, &pool4), (16, &pool16)] {
+            let mut cfg = BoostingConfig::default()
+                .with_objective(ObjectiveSpec::L2)
+                .with_n_estimators(3)
+                .with_learning_rate(0.1)
+                .with_leaf_wise(31, Some(6))
+                .with_min_child_samples(20)
+                .with_reg_lambda(1.0)
+                .with_threads(nt)
+                .with_parallel_mode(mode)
+                .with_grad_hess_precision(precision)
+                .with_deterministic(true);
+            cfg.subsample = subsample;
+            cfg.determinism = det;
+
+            let m_unb = GbdtBooster::new(cfg.clone())
+                .unwrap()
+                .fit_quantized_with_pool(&qds_unb, &map_unb, &y, FitOptions::default(), pool)
+                .unwrap();
+            let p_unb = m_unb.predict_row_major_f32(view).unwrap();
+
+            let m_efb = GbdtBooster::new(cfg)
+                .unwrap()
+                .fit_quantized_with_pool(&qds_efb, &map_efb, &y, FitOptions::default(), pool)
+                .unwrap();
+            let p_efb = m_efb.predict_row_major_f32(view).unwrap();
+
+            // 0-ULP Unbundled == Lossless EFB at N = 20_480 > 16_384!
+            assert_eq!(
+                m_unb.ensemble(),
+                m_efb.ensemble(),
+                "{label} ({nt}T): Unbundled != Lossless EFB ensemble"
+            );
+            assert_bits_eq(
+                &p_unb,
+                &p_efb,
+                &format!("{label} ({nt}T): Unbundled != Lossless EFB preds"),
+            );
+
+            if let (Some(m0), Some(p0)) = (&ref_unb_m, &ref_unb_p) {
+                assert_eq!(
+                    m0.ensemble(),
+                    m_unb.ensemble(),
+                    "{label}: 1T != {nt}T ensemble"
+                );
+                assert_bits_eq(p0, &p_unb, &format!("{label}: 1T != {nt}T preds"));
+            } else {
+                ref_unb_m = Some(m_unb);
+                ref_unb_p = Some(p_unb);
+            }
+        }
+    }
+
+    // 2. Wide P = 72 (> 256 KiB slot) at N = 20_480 directly exercising `build_row_tiled_col_wise`
+    //    in BOTH `deterministic = true` (1T == 4T == 16T) and `deterministic = false` (same-T 0-ULP).
+    let n_wide_cols = 72usize;
+    let mut x_wide = vec![0.0_f32; n_rows * n_wide_cols];
+    let mut y_wide = vec![0.0_f32; n_rows];
+    for (r, y_slot) in y_wide.iter_mut().enumerate().take(n_rows) {
+        let base = r * n_wide_cols;
+        let mut s = 0.0_f64;
+        for c in 0..n_wide_cols {
+            let v = (rng.next_f64() * 12.0 - 6.0) as f32;
+            x_wide[base + c] = v;
+            if c < 8 {
+                s += f64::from(v) * if c % 2 == 0 { 0.3 } else { -0.25 };
+            }
+        }
+        *y_slot = s as f32;
+    }
+    let wide_view = RowMajorView::try_new(&x_wide, n_rows, n_wide_cols).unwrap();
+    let wide_kinds = vec![FeatureKind::Numerical; n_wide_cols];
+    let (qds_wide, map_wide) = QuantizedDataset::from_row_major_f32(
+        wide_view,
+        &wide_kinds,
+        &BinningConfig::default(),
+        &det,
+        &pool4,
+    )
+    .unwrap();
+
+    let mut det_ref: Option<Vec<f64>> = None;
+    for (nt, pool) in [(1usize, &pool1), (4, &pool4), (16, &pool16)] {
+        let mut cfg = BoostingConfig::default()
+            .with_objective(ObjectiveSpec::L2)
+            .with_n_estimators(3)
+            .with_learning_rate(0.1)
+            .with_leaf_wise(15, Some(5))
+            .with_min_child_samples(20)
+            .with_threads(nt)
+            .with_parallel_mode(ParallelMode::Auto)
+            .with_deterministic(true);
+        cfg.determinism = det;
+        let m = GbdtBooster::new(cfg)
+            .unwrap()
+            .fit_quantized_with_pool(&qds_wide, &map_wide, &y_wide, FitOptions::default(), pool)
+            .unwrap();
+        let p = m.predict_row_major_f32(wide_view).unwrap();
+        if let Some(p0) = &det_ref {
+            assert_bits_eq(p0, &p, &format!("wide72 row-tiled det: 1T != {nt}T"));
+        } else {
+            det_ref = Some(p);
+        }
+    }
+
+    // Non-deterministic mode: same-thread-count 0-ULP determinism + close numerical parity to det.
+    for (nt, pool) in [(4usize, &pool4), (16, &pool16)] {
+        let mut cfg = BoostingConfig::default()
+            .with_objective(ObjectiveSpec::L2)
+            .with_n_estimators(3)
+            .with_learning_rate(0.1)
+            .with_leaf_wise(15, Some(5))
+            .with_min_child_samples(20)
+            .with_threads(nt)
+            .with_parallel_mode(ParallelMode::ForceColWise)
+            .with_deterministic(false);
+        cfg.determinism.seed = det.seed;
+        cfg.determinism.deterministic_row_block_size = det.deterministic_row_block_size;
+
+        let m_a = GbdtBooster::new(cfg.clone())
+            .unwrap()
+            .fit_quantized_with_pool(&qds_wide, &map_wide, &y_wide, FitOptions::default(), pool)
+            .unwrap();
+        let m_b = GbdtBooster::new(cfg)
+            .unwrap()
+            .fit_quantized_with_pool(&qds_wide, &map_wide, &y_wide, FitOptions::default(), pool)
+            .unwrap();
+        let p_a = m_a.predict_row_major_f32(wide_view).unwrap();
+        let p_b = m_b.predict_row_major_f32(wide_view).unwrap();
+        assert_bits_eq(&p_a, &p_b, &format!("wide72 row-tiled nondet {nt}T repeat"));
+        let max_diff = p_a
+            .iter()
+            .zip(det_ref.as_ref().unwrap().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_diff < 1e-8,
+            "wide72 row-tiled nondet {nt}T diverged from det: max_diff={max_diff:.3e}"
+        );
+    }
+}
+
+#[test]
+fn wp6b_vector_leaf_k20_two_stripe_and_k_tile_independent_oracle_zero_ulp() {
+    use arborsum_core::config::{GradHessPrecision, MultiOutputStrategy};
+    use arborsum_core::types::{GradHess, HistBin};
+    use arborsum_gbdt::TrainingTargets;
+
+    // Exercises S2 (`k20-flattree-vl`):
+    // - N = 5_000 (>= VECTOR_TWO_STRIPE_MIN_ROWS = 4_096, num_blocks = 5 >= 2)
+    // - K = 20 outputs -> nb * K * 16 = 255 * 20 * 16 = 81_600 B > eff_l1d * 3 / 4
+    //   triggering safe K_tile = 4/8 L1d channel-tiled scatter AND 2-stripe LPT sub-striping!
+    // - Mixed DenseU4, DenseU8, DenseU16 (max_bins=300), SparseU8, and Categorical columns.
+    let n_rows = 5_000usize;
+    let n_cols = 20usize;
+    let k_out = 20usize;
+    let mut rng = Xoshiro256PlusPlus::from_seed(0x6B20_F1A7_5000);
+    let mut x = vec![0.0_f32; n_rows * n_cols];
+    let mut y = vec![0.0_f32; n_rows * k_out];
+    let mut kinds = vec![FeatureKind::Numerical; n_cols];
+    kinds[18] = FeatureKind::Categorical { cardinality: 10 };
+    kinds[19] = FeatureKind::Categorical { cardinality: 6 };
+
+    for r in 0..n_rows {
+        let row = &mut x[r * n_cols..(r + 1) * n_cols];
+        for cell in row.iter_mut().take(4) {
+            *cell = (rng.next_u64() % 12) as f32; // DenseU4
+        }
+        for cell in row.iter_mut().take(14).skip(4) {
+            *cell = (rng.next_f64() * 10.0 - 5.0) as f32; // DenseU8 / DenseU16
+        }
+        for cell in row.iter_mut().take(18).skip(14) {
+            if rng.next_u64() % 14 < 1 {
+                *cell = (rng.next_f64() * 4.0 + 1.0) as f32; // SparseU8
+            }
+        }
+        row[18] = (rng.next_u64() % 10) as f32;
+        row[19] = (rng.next_u64() % 6) as f32;
+        let base_s = f64::from(row[4]) * 0.7 - f64::from(row[5]) * 0.5 + f64::from(row[0]) * 0.2;
+        for k in 0..k_out {
+            let phase = (k as f64 + 1.0) * 0.17;
+            y[r * k_out + k] = (base_s * phase.cos() + f64::from(row[6]) * phase.sin()) as f32;
+        }
+    }
+
+    let view = RowMajorView::try_new(&x, n_rows, n_cols).unwrap();
+    let det = DeterminismConfig {
+        seed: 202_620,
+        deterministic: true,
+        deterministic_row_block_size: 1024,
+    };
+    let pool1 = ThreadPool::new(1).unwrap();
+    let pool4 = ThreadPool::new(4).unwrap();
+    let pool16 = ThreadPool::new(16).unwrap();
+
+    let bin_cfg = BinningConfig {
+        max_bin: 300,
+        ..BinningConfig::default()
+    };
+    let (qds, mappers) =
+        QuantizedDataset::from_row_major_f32(view, &kinds, &bin_cfg, &det, &pool4).unwrap();
+
+    // 1. Independent scalar 2-stripe channel-by-channel oracle for 1-stump (2-leaf) MultiRMSE
+    //    tree: shares ZERO histogram, tiling, or split-scan code with `builder.rs`!
+    let mut cfg_stump = BoostingConfig::default()
+        .with_objective(ObjectiveSpec::MultiRMSE { num_targets: k_out })
+        .with_multi_output_strategy(MultiOutputStrategy::VectorLeaf)
+        .with_n_estimators(1)
+        .with_learning_rate(1.0)
+        .with_leaf_wise(2, Some(1))
+        .with_min_child_samples(20)
+        .with_reg_lambda(1.0)
+        .with_threads(4)
+        .with_deterministic(true);
+    cfg_stump.determinism = det;
+
+    let mut ws = GbdtWorkspace::try_new(&cfg_stump, &qds, &mappers, &pool4).unwrap();
+    let targets = TrainingTargets::new(&y);
+    ws.init_scores_vec_from_targets(&targets, None, &pool4)
+        .unwrap();
+    let init_scores = ws.scores().to_vec();
+    let mut tree_buf =
+        arborsum_gbdt::CompiledTreeBuffer::with_capacities_and_leaf_dim(8, 4, k_out as u32);
+    ws.build_next_tree_into_buffer(0, 0, &qds, &mappers, &targets, &pool4, &mut tree_buf)
+        .unwrap();
+
+    // Independent oracle: compute MultiRmse f32 gradients `g = init - y, h = 1.0`, build exact
+    // 2-stripe histograms for every numerical feature via naive nested loops, and find best split.
+    let b_row = det.deterministic_row_block_size;
+    let num_blocks = n_rows.div_ceil(b_row);
+    let mid = (num_blocks / 2) * b_row;
+    let mut oracle_gh = vec![GradHess::default(); n_rows * k_out];
+    let mut root_sums = vec![HistBin::zero(); k_out];
+    for r in 0..n_rows {
+        for k in 0..k_out {
+            let g = (init_scores[r * k_out + k] - f64::from(y[r * k_out + k])) as f32;
+            let gh = GradHess::new(g, 1.0_f32);
+            oracle_gh[r * k_out + k] = gh;
+        }
+    }
+    for blk in 0..num_blocks {
+        let s = blk * b_row;
+        let e = (s + b_row).min(n_rows);
+        for k in 0..k_out {
+            let mut bsum = HistBin::zero();
+            for r in s..e {
+                let gh = oracle_gh[r * k_out + k];
+                bsum.sum_grad += f64::from(gh.grad);
+                bsum.sum_hess += f64::from(gh.hess);
+            }
+            root_sums[k].sum_grad += bsum.sum_grad;
+            root_sums[k].sum_hess += bsum.sum_hess;
+        }
+    }
+    let lambda = 1.0_f64;
+    let root_obj: f64 = root_sums
+        .iter()
+        .map(|s| (s.sum_grad * s.sum_grad) / (s.sum_hess + lambda))
+        .sum();
+    let mut oracle_best_gain = 0.0_f64;
+    let mut oracle_best_feat = usize::MAX;
+    let mut oracle_best_thr = 0u16;
+    for f in 0..18 {
+        let meta = &qds.column_metas()[f];
+        let nb = usize::from(meta.num_bins);
+        let mut h0 = vec![HistBin::zero(); nb * k_out];
+        let mut c0 = vec![0u32; nb];
+        let mut h1 = vec![HistBin::zero(); nb * k_out];
+        let mut c1 = vec![0u32; nb];
+        for r in 0..mid {
+            let b = usize::from(qds.bin_at(r, f).unwrap());
+            c0[b] += 1;
+            for k in 0..k_out {
+                let gh = oracle_gh[r * k_out + k];
+                h0[b * k_out + k].sum_grad += f64::from(gh.grad);
+                h0[b * k_out + k].sum_hess += f64::from(gh.hess);
+            }
+        }
+        for r in mid..n_rows {
+            let b = usize::from(qds.bin_at(r, f).unwrap());
+            c1[b] += 1;
+            for k in 0..k_out {
+                let gh = oracle_gh[r * k_out + k];
+                h1[b * k_out + k].sum_grad += f64::from(gh.grad);
+                h1[b * k_out + k].sum_hess += f64::from(gh.hess);
+            }
+        }
+        for b in 0..nb {
+            c0[b] += c1[b];
+            for k in 0..k_out {
+                h0[b * k_out + k].sum_grad += h1[b * k_out + k].sum_grad;
+                h0[b * k_out + k].sum_hess += h1[b * k_out + k].sum_hess;
+            }
+        }
+        let mut left_cnt = 0u32;
+        let mut left_sum = vec![HistBin::zero(); k_out];
+        for b in 0..nb.saturating_sub(1) {
+            left_cnt += c0[b];
+            let right_cnt = (n_rows as u32) - left_cnt;
+            for k in 0..k_out {
+                left_sum[k].sum_grad += h0[b * k_out + k].sum_grad;
+                left_sum[k].sum_hess += h0[b * k_out + k].sum_hess;
+            }
+            if left_cnt < 20 || right_cnt < 20 {
+                continue;
+            }
+            let mut gain_num = 0.0_f64;
+            for k in 0..k_out {
+                let lg = left_sum[k].sum_grad;
+                let lh = left_sum[k].sum_hess;
+                let rg = root_sums[k].sum_grad - lg;
+                let rh = root_sums[k].sum_hess - lh;
+                gain_num += (lg * lg) / (lh + lambda) + (rg * rg) / (rh + lambda);
+            }
+            let gain = 0.5 * (gain_num - root_obj);
+            if gain > oracle_best_gain {
+                oracle_best_gain = gain;
+                oracle_best_feat = f;
+                oracle_best_thr = b as u16;
+            }
+        }
+    }
+    let root_node = tree_buf.nodes[0];
+    assert_eq!(
+        root_node.feature as usize, oracle_best_feat,
+        "K=20 VectorLeaf stump split feature != independent 2-stripe scalar oracle"
+    );
+    let actual_thr_f64 = root_node.threshold();
+    let oracle_thr_f64 = mappers
+        .get(oracle_best_feat)
+        .unwrap()
+        .numerical_upper_bounds()
+        .unwrap()[usize::from(oracle_best_thr)];
+    assert_eq!(
+        actual_thr_f64.to_bits(),
+        oracle_thr_f64.to_bits(),
+        "K=20 VectorLeaf stump threshold != independent 2-stripe scalar oracle"
+    );
+
+    // 2. Full multi-tree 0-ULP 1T == 4T == 16T across F32/F64 & full/subsampled + nondet repeat.
+    for (label, precision, subsample) in [
+        ("vl-k20-f32-full", GradHessPrecision::F32, 1.0_f64),
+        ("vl-k20-f32-sub80", GradHessPrecision::F32, 0.8_f64),
+        ("vl-k20-f64-full", GradHessPrecision::F64, 1.0_f64),
+    ] {
+        let mut ref_scores: Option<Vec<f64>> = None;
+        for (nt, pool) in [(1usize, &pool1), (4, &pool4), (16, &pool16)] {
+            let mut cfg = BoostingConfig::default()
+                .with_objective(ObjectiveSpec::MultiRMSE { num_targets: k_out })
+                .with_multi_output_strategy(MultiOutputStrategy::VectorLeaf)
+                .with_n_estimators(4)
+                .with_learning_rate(0.1)
+                .with_leaf_wise(15, Some(5))
+                .with_min_child_samples(20)
+                .with_reg_lambda(1.0)
+                .with_threads(nt)
+                .with_grad_hess_precision(precision)
+                .with_deterministic(true);
+            cfg.subsample = subsample;
+            cfg.determinism = det;
+
+            let mut w = GbdtWorkspace::try_new(&cfg, &qds, &mappers, pool).unwrap();
+            w.init_scores_vec_from_targets(&targets, None, pool)
+                .unwrap();
+            let mut buf = arborsum_gbdt::CompiledTreeBuffer::with_capacities_and_leaf_dim(
+                32,
+                4,
+                k_out as u32,
+            );
+            for iter in 0..4 {
+                w.build_next_tree_into_buffer(iter, 0, &qds, &mappers, &targets, pool, &mut buf)
+                    .unwrap();
+            }
+            let sc = w.scores().to_vec();
+            assert!(
+                sc.iter().all(|v| v.is_finite()),
+                "{label} ({nt}T): non-finite score"
+            );
+            if let Some(s0) = &ref_scores {
+                assert_bits_eq(s0, &sc, &format!("{label}: 1T != {nt}T scores"));
+            } else {
+                ref_scores = Some(sc);
+            }
+        }
+    }
+}
+
+#[test]
+fn wp6b_gamma_unified_two_stripe_10k_zero_ulp_1t_4t_16t_and_adversarial_scales() {
+    // 1. S3 Gamma workload: N = 10_000 (>= 8_192, num_blocks >= 4), P = 24 (<= 64 logical
+    //    features), exercising unified `(stripe, group)` 2-stripe LPT + ping-pong partition.
+    let n_rows = 10_000usize;
+    let n_cols = 24usize;
+    let mut rng = Xoshiro256PlusPlus::from_seed(0x6B3B_6A44_1000);
+    let mut x = vec![0.0_f32; n_rows * n_cols];
+    let mut y = vec![0.0_f32; n_rows];
+
+    for (r, y_slot) in y.iter_mut().enumerate().take(n_rows) {
+        let base = r * n_cols;
+        let mut eta = 0.0_f64;
+        for c in 0..n_cols {
+            let v = (rng.next_f64() * 4.0 - 2.0) as f32;
+            x[base + c] = v;
+            if c < 6 {
+                eta += f64::from(v) * if c % 2 == 0 { 0.25 } else { -0.2 };
+            }
+        }
+        let mu = eta.clamp(-3.0, 3.0).exp();
+        let jitter = 0.7 + 0.6 * rng.next_f64();
+        *y_slot = (mu * jitter).max(1e-3) as f32;
+    }
+
+    let view = RowMajorView::try_new(&x, n_rows, n_cols).unwrap();
+    let kinds = vec![FeatureKind::Numerical; n_cols];
+    let det = DeterminismConfig {
+        seed: 202_633,
+        deterministic: true,
+        deterministic_row_block_size: 2048,
+    };
+    let pool1 = ThreadPool::new(1).unwrap();
+    let pool4 = ThreadPool::new(4).unwrap();
+    let pool16 = ThreadPool::new(16).unwrap();
+
+    let (qds, mappers) =
+        QuantizedDataset::from_row_major_f32(view, &kinds, &BinningConfig::default(), &det, &pool4)
+            .unwrap();
+
+    for (label, subsample) in [("gamma-10k-full", 1.0_f64), ("gamma-10k-sub80", 0.8_f64)] {
+        let mut ref_m: Option<GbdtModel> = None;
+        let mut ref_p: Option<Vec<f64>> = None;
+        for (nt, pool) in [(1usize, &pool1), (4, &pool4), (16, &pool16)] {
+            let mut cfg = BoostingConfig::default()
+                .with_objective(ObjectiveSpec::Gamma)
+                .with_n_estimators(5)
+                .with_learning_rate(0.08)
+                .with_leaf_wise(31, Some(6))
+                .with_min_child_samples(20)
+                .with_reg_lambda(1.0)
+                .with_threads(nt)
+                .with_parallel_mode(ParallelMode::Auto)
+                .with_deterministic(true);
+            cfg.subsample = subsample;
+            cfg.determinism = det;
+
+            let m = GbdtBooster::new(cfg)
+                .unwrap()
+                .fit_quantized_with_pool(&qds, &mappers, &y, FitOptions::default(), pool)
+                .unwrap();
+            let p = m.predict_row_major_f32(view).unwrap();
+            assert!(
+                p.iter().all(|v| v.is_finite() && *v > 0.0),
+                "{label} ({nt}T): non-finite or non-positive Gamma prediction"
+            );
+            if let (Some(m0), Some(p0)) = (&ref_m, &ref_p) {
+                assert_eq!(m0.ensemble(), m.ensemble(), "{label}: 1T != {nt}T ensemble");
+                assert_bits_eq(p0, &p, &format!("{label}: 1T != {nt}T preds"));
+            } else {
+                ref_m = Some(m);
+                ref_p = Some(p);
+            }
+        }
+
+        // Non-deterministic same-thread-count 0-ULP determinism.
+        let mut cfg_nd = BoostingConfig::default()
+            .with_objective(ObjectiveSpec::Gamma)
+            .with_n_estimators(5)
+            .with_learning_rate(0.08)
+            .with_leaf_wise(31, Some(6))
+            .with_min_child_samples(20)
+            .with_reg_lambda(1.0)
+            .with_threads(16)
+            .with_parallel_mode(ParallelMode::Auto)
+            .with_deterministic(false);
+        cfg_nd.subsample = subsample;
+        cfg_nd.determinism.seed = det.seed;
+        cfg_nd.determinism.deterministic_row_block_size = det.deterministic_row_block_size;
+        let m_nd1 = GbdtBooster::new(cfg_nd.clone())
+            .unwrap()
+            .fit_quantized_with_pool(&qds, &mappers, &y, FitOptions::default(), &pool16)
+            .unwrap();
+        let m_nd2 = GbdtBooster::new(cfg_nd)
+            .unwrap()
+            .fit_quantized_with_pool(&qds, &mappers, &y, FitOptions::default(), &pool16)
+            .unwrap();
+        assert_bits_eq(
+            &m_nd1.predict_row_major_f32(view).unwrap(),
+            &m_nd2.predict_row_major_f32(view).unwrap(),
+            &format!("{label}: nondet 16T repeat"),
+        );
+    }
+
+    // 2. Adversarial numerical scales (1e-50, 1e-9, 1.0, 1e8, 1e13, ±2^40 cancellation, ±0.0,
+    //    subnormals, constant & all-NaN columns) on L2 across 1T == 4T == 16T.
+    let adv_n = 1_024usize;
+    let adv_p = 12usize;
+    let mut adv_x = vec![0.0_f32; adv_n * adv_p];
+    for r in 0..adv_n {
+        let row = &mut adv_x[r * adv_p..(r + 1) * adv_p];
+        row[0] = f32::NAN; // all-NaN column
+        row[1] = 42.0; // constant column
+        row[2] = if r % 2 == 0 { -0.0 } else { 0.0 };
+        row[3] = f32::from_bits(1 + (r as u32 % 7)); // subnormals
+        for cell in row.iter_mut().take(adv_p).skip(4) {
+            *cell = if rng.next_u64() % 10 < 1 {
+                f32::NAN
+            } else {
+                (rng.next_f64() * 6.0 - 3.0) as f32
+            };
+        }
+    }
+    let adv_view = RowMajorView::try_new(&adv_x, adv_n, adv_p).unwrap();
+    let adv_kinds = vec![FeatureKind::Numerical; adv_p];
+    let adv_det = DeterminismConfig {
+        seed: 9001,
+        deterministic: true,
+        deterministic_row_block_size: 256,
+    };
+    let (adv_qds, adv_map) = QuantizedDataset::from_row_major_f32(
+        adv_view,
+        &adv_kinds,
+        &BinningConfig::default(),
+        &adv_det,
+        &pool4,
+    )
+    .unwrap();
+
+    for &scale in &[1e-50_f64, 1e-9, 1.0, 1e8, 1e13] {
+        let mut adv_y = vec![0.0_f64; adv_n];
+        for (r, slot) in adv_y.iter_mut().enumerate() {
+            let base = if r == 0 {
+                (1u64 << 40) as f64
+            } else if r == 1 {
+                -((1u64 << 40) as f64)
+            } else {
+                (r as f64 % 11.0) - 5.0
+            };
+            *slot = if scale >= 1e8 {
+                ((r as f64 % 11.0) - 5.0) * scale
+            } else {
+                base * scale
+            };
+        }
+        let targets = arborsum_gbdt::TrainingTargets::new_f64(&adv_y);
+        let mut ref_sc: Option<Vec<f64>> = None;
+        for (nt, pool) in [(1usize, &pool1), (4, &pool4), (16, &pool16)] {
+            let mut cfg = BoostingConfig::default()
+                .with_objective(ObjectiveSpec::L2)
+                .with_n_estimators(3)
+                .with_learning_rate(0.1)
+                .with_leaf_wise(15, Some(4))
+                .with_min_child_samples(8)
+                .with_threads(nt)
+                .with_grad_hess_precision(arborsum_core::config::GradHessPrecision::F64)
+                .with_deterministic(true);
+            cfg.determinism = adv_det;
+            let mut ws = GbdtWorkspace::try_new(&cfg, &adv_qds, &adv_map, pool).unwrap();
+            ws.init_scores_from_targets(&targets, None, pool).unwrap();
+            let mut buf = arborsum_gbdt::CompiledTreeBuffer::with_max_leaves(32);
+            for iter in 0..3 {
+                ws.build_next_tree_into_buffer(
+                    iter, 0, &adv_qds, &adv_map, &targets, pool, &mut buf,
+                )
+                .unwrap();
+            }
+            let sc = ws.scores().to_vec();
+            assert!(
+                sc.iter().all(|v| v.is_finite()),
+                "adversarial scale {scale:e} ({nt}T): non-finite score"
+            );
+            if let Some(s0) = &ref_sc {
+                assert_bits_eq(
+                    s0,
+                    &sc,
+                    &format!("adversarial scale {scale:e}: 1T != {nt}T"),
+                );
+            } else {
+                ref_sc = Some(sc);
+            }
+        }
+    }
+}

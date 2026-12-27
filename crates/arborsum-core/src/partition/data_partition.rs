@@ -298,6 +298,41 @@ impl DataPartition {
         determinism: &DeterminismConfig,
         pool: &ThreadPool,
     ) -> Result<(NodeRange, NodeRange)> {
+        let (left_r, right_r, out_side) =
+            self.split_with_side(indices, range, 0, column, decision, determinism, pool)?;
+        if out_side != 0 {
+            parallel_copy_back(indices, range, pool);
+        }
+        Ok((left_r, right_r))
+    }
+
+    /// Ping-pong counterpart to [`Self::split`] operating directly on buffer side `src_side`
+    /// (`0` = `indices.active()`, `1` = `indices.scratch()`), eliminating the parallel Pass-3
+    /// copy-back and one barrier per non-degenerate parallel split.
+    ///
+    /// Returns `(left_range, right_range, dst_side)` where `dst_side` (`0` or `1`) identifies the
+    /// buffer side holding the partitioned child indices:
+    /// - Empty, trivial, serial, or degenerate (all-left / all-right) splits return `src_side`
+    ///   (zero extra writes on degenerate parallel splits).
+    /// - Non-degenerate parallel splits scatter `src[range] -> dst[range]` and return
+    ///   `src_side ^ 1` with zero copy-back.
+    #[allow(clippy::too_many_arguments)]
+    pub fn split_with_side(
+        &mut self,
+        indices: &mut DoubleIndexBuf,
+        range: NodeRange,
+        src_side: u8,
+        column: PartitionColumn<'_>,
+        decision: SplitDecision<'_>,
+        determinism: &DeterminismConfig,
+        pool: &ThreadPool,
+    ) -> Result<(NodeRange, NodeRange, u8)> {
+        if src_side > 1 {
+            return Err(ArborError::InvalidConfig {
+                field: "src_side",
+                reason: format!("must be 0 or 1, got {src_side}"),
+            });
+        }
         let use_avx2 = resolve_use_avx2(self.backend)?;
         determinism.validate()?;
         column.validate()?;
@@ -331,13 +366,17 @@ impl DataPartition {
             return Ok((
                 NodeRange::new(range.start, 0),
                 NodeRange::new(range.start, 0),
+                src_side,
             ));
         }
 
         if let PartitionColumn::Trivial { .. } = column {
-            let _ =
-                scan_indices_bounds_and_sorted(&indices.active()[range.as_range()], self.num_rows)?;
-            return Ok(degenerate_ranges(range, decision.eval_bin(0)));
+            let _ = scan_indices_bounds_and_sorted(
+                &side_slice(indices, src_side)[range.as_range()],
+                self.num_rows,
+            )?;
+            let (l, r) = degenerate_ranges(range, decision.eval_bin(0));
+            return Ok((l, r, src_side));
         }
 
         #[cfg(not(miri))]
@@ -368,13 +407,19 @@ impl DataPartition {
             || (!determinism.deterministic && range.len <= FAST_SERIAL_THRESHOLD);
 
         if run_serial {
-            return split_serial(indices, range, column, decision, use_avx2);
+            let (l, r) =
+                split_serial_on_side(indices, range, src_side, column, decision, use_avx2)?;
+            return Ok((l, r, src_side));
         }
 
         if determinism.deterministic {
-            self.split_parallel_deterministic(indices, range, column, decision, pool, use_avx2)
+            self.split_parallel_deterministic_with_side(
+                indices, range, src_side, column, decision, pool, use_avx2,
+            )
         } else {
-            self.split_parallel_fast(indices, range, column, decision, pool, use_avx2)
+            self.split_parallel_fast_with_side(
+                indices, range, src_side, column, decision, pool, use_avx2,
+            )
         }
     }
 
@@ -394,16 +439,46 @@ impl DataPartition {
         self.split(indices, range, column, split.decision, determinism, pool)
     }
 
-    /// Order-preserving two-pass parallel prefix-sum split (`1T == NT` bit-for-bit identical).
-    fn split_parallel_deterministic(
+    /// Ping-pong convenience bridge partitioning buffer side `src_side` (`0` or `1`) of
+    /// `indices` directly against `split.feature` of a [`QuantizedDataset`], returning
+    /// `(left_range, right_range, dst_side)` with zero copy-back on parallel splits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn split_feature_with_side(
         &mut self,
         indices: &mut DoubleIndexBuf,
         range: NodeRange,
+        src_side: u8,
+        dataset: &QuantizedDataset,
+        split: FeatureSplit<'_>,
+        determinism: &DeterminismConfig,
+        pool: &ThreadPool,
+    ) -> Result<(NodeRange, NodeRange, u8)> {
+        let column = dataset.partition_column(split.feature)?;
+        self.split_with_side(
+            indices,
+            range,
+            src_side,
+            column,
+            split.decision,
+            determinism,
+            pool,
+        )
+    }
+
+    /// Order-preserving two-pass parallel prefix-sum split (`1T == NT` bit-for-bit identical)
+    /// reading from `src_side` and scattering into `src_side ^ 1` (or returning `src_side` on
+    /// degenerate all-left/all-right splits with zero writes).
+    #[allow(clippy::too_many_arguments)]
+    fn split_parallel_deterministic_with_side(
+        &mut self,
+        indices: &mut DoubleIndexBuf,
+        range: NodeRange,
+        src_side: u8,
         column: PartitionColumn<'_>,
         decision: SplitDecision<'_>,
         pool: &ThreadPool,
         use_avx2: bool,
-    ) -> Result<(NodeRange, NodeRange)> {
+    ) -> Result<(NodeRange, NodeRange, u8)> {
         let num_blocks = range.len.div_ceil(DECISION_BLOCK_ROWS);
         let lut = build_column_u8_lut(column, decision);
         let err_sentinel = AtomicU64::new(NO_ERR_SENTINEL);
@@ -416,7 +491,7 @@ impl DataPartition {
 
         // Pass 1: Dynamically claim 512-row blocks and populate cache-line-aligned decision bitmaps.
         {
-            let active_range = &indices.active()[range.as_range()];
+            let src_range = &side_slice(indices, src_side)[range.as_range()];
             let decision_blocks = &self.decision_blocks[..num_blocks];
             let block_left_counts = &self.block_left_counts[..num_blocks];
 
@@ -427,7 +502,7 @@ impl DataPartition {
                     }
                     let row_start = b * DECISION_BLOCK_ROWS;
                     let row_end = (row_start + DECISION_BLOCK_ROWS).min(range.len);
-                    let slice = &active_range[row_start..row_end];
+                    let slice = &src_range[row_start..row_end];
                     match eval_block_dispatch(slice, column, decision, &lut, use_avx2) {
                         Ok((words, left_cnt)) => {
                             store_decision_block(&decision_blocks[b], &words);
@@ -460,19 +535,20 @@ impl DataPartition {
             total_left += usize::from(cnt.load(Ordering::Relaxed));
         }
         if total_left == 0 || total_left == range.len {
-            return Ok(degenerate_ranges(range, total_left == range.len));
+            let (l, r) = degenerate_ranges(range, total_left == range.len);
+            return Ok((l, r, src_side));
         }
 
         let total_right = range.len - total_left;
         let parts = pool.num_threads().min(num_blocks).min(MAX_SCATTER_SLOTS);
 
-        // Pass 2: Pre-split `&mut scratch[range]` into `parts` disjoint super-ranges in strict
+        // Pass 2: Pre-split `&mut dst[range]` into `parts` disjoint super-ranges in strict
         // ascending block order `0..num_blocks` and scatter in parallel with zero allocations.
         {
-            let (active_all, scratch_all) = indices.active_and_scratch_mut();
-            let active_range = &active_all[range.as_range()];
-            let scratch_range = &mut scratch_all[range.as_range()];
-            let (mut rem_left, mut rem_right) = scratch_range.split_at_mut(total_left);
+            let (src_all, dst_all) = side_slices_mut(indices, src_side);
+            let src_range = &src_all[range.as_range()];
+            let dst_range = &mut dst_all[range.as_range()];
+            let (mut rem_left, mut rem_right) = dst_range.split_at_mut(total_left);
 
             let slots: [CacheLineAligned<Mutex<Option<DetScatterSlot<'_>>>>; MAX_SCATTER_SLOTS] =
                 [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_SCATTER_SLOTS];
@@ -508,7 +584,7 @@ impl DataPartition {
             let decision_blocks = &self.decision_blocks[..num_blocks];
             let block_left_counts = &self.block_left_counts[..num_blocks];
 
-            pool.broadcast(|tid, _| {
+            pool.broadcast_up_to(parts, |tid, _| {
                 if tid < parts
                     && let Some(task) = slots[tid].lock().unwrap_or_else(|e| e.into_inner()).take()
                 {
@@ -516,7 +592,7 @@ impl DataPartition {
                     for b in task.block_start..task.block_end {
                         let row_start = b * DECISION_BLOCK_ROWS;
                         let row_end = (row_start + DECISION_BLOCK_ROWS).min(range.len);
-                        let slice = &active_range[row_start..row_end];
+                        let slice = &src_range[row_start..row_end];
                         let words = load_decision_block(&decision_blocks[b]);
                         let block_left = usize::from(block_left_counts[b].load(Ordering::Relaxed));
                         compress_block_dispatch(slice, &words, block_left, &mut cursor, use_avx2);
@@ -527,27 +603,26 @@ impl DataPartition {
             });
         }
 
-        parallel_copy_back(indices, range, pool);
-
         Ok((
             NodeRange::new(range.start, total_left),
             NodeRange::new(range.start + total_left, total_right),
+            src_side ^ 1,
         ))
     }
 
-    /// Hybrid-locality unordered parallel split (`deterministic = false`).
-    ///
-    /// Workers dynamically claim `4,096`-row (`8 * 512`) chunks in Pass 1 and scatter their
-    /// own L2-warm claimed chunks directly into disjoint per-thread output segments in Pass 2.
-    fn split_parallel_fast(
+    /// Hybrid-locality unordered parallel split (`deterministic = false`) reading from `src_side`
+    /// and scattering into `src_side ^ 1` (or returning `src_side` on degenerate splits).
+    #[allow(clippy::too_many_arguments)]
+    fn split_parallel_fast_with_side(
         &mut self,
         indices: &mut DoubleIndexBuf,
         range: NodeRange,
+        src_side: u8,
         column: PartitionColumn<'_>,
         decision: SplitDecision<'_>,
         pool: &ThreadPool,
         use_avx2: bool,
-    ) -> Result<(NodeRange, NodeRange)> {
+    ) -> Result<(NodeRange, NodeRange, u8)> {
         let num_threads = pool.num_threads();
         let num_blocks = range.len.div_ceil(DECISION_BLOCK_ROWS);
         let num_chunks = num_blocks.div_ceil(FAST_CHUNK_BLOCKS);
@@ -560,7 +635,7 @@ impl DataPartition {
 
         // Pass 1: Dynamic chunk claiming with per-thread chunk recording (zero heap allocations).
         {
-            let active_range = &indices.active()[range.as_range()];
+            let src_range = &side_slice(indices, src_side)[range.as_range()];
             let decision_blocks = &self.decision_blocks[..num_blocks];
             let block_left_counts = &self.block_left_counts[..num_blocks];
 
@@ -581,7 +656,7 @@ impl DataPartition {
                         for b in b_start..b_end {
                             let row_start = b * DECISION_BLOCK_ROWS;
                             let row_end = (row_start + DECISION_BLOCK_ROWS).min(range.len);
-                            let slice = &active_range[row_start..row_end];
+                            let slice = &src_range[row_start..row_end];
                             match eval_block_dispatch(slice, column, decision, &lut, use_avx2) {
                                 Ok((words, left_cnt)) => {
                                     store_decision_block(&decision_blocks[b], &words);
@@ -621,18 +696,19 @@ impl DataPartition {
             total_left += state.left_total;
         }
         if total_left == 0 || total_left == range.len {
-            return Ok(degenerate_ranges(range, total_left == range.len));
+            let (l, r) = degenerate_ranges(range, total_left == range.len);
+            return Ok((l, r, src_side));
         }
 
         let total_right = range.len - total_left;
 
         // Pass 2: Each worker scatters its own Pass-1 claimed chunks into disjoint slices of
-        // `scratch[range]` in waves of up to `MAX_SCATTER_SLOTS` (1 wave for <= 64 threads).
+        // `dst[range]` in waves of up to `MAX_SCATTER_SLOTS` (1 wave for <= 64 threads).
         {
-            let (active_all, scratch_all) = indices.active_and_scratch_mut();
-            let active_range = &active_all[range.as_range()];
-            let scratch_range = &mut scratch_all[range.as_range()];
-            let (mut rem_left, mut rem_right) = scratch_range.split_at_mut(total_left);
+            let (src_all, dst_all) = side_slices_mut(indices, src_side);
+            let src_range = &src_all[range.as_range()];
+            let dst_range = &mut dst_all[range.as_range()];
+            let (mut rem_left, mut rem_right) = dst_range.split_at_mut(total_left);
 
             let decision_blocks = &self.decision_blocks[..num_blocks];
             let block_left_counts = &self.block_left_counts[..num_blocks];
@@ -678,7 +754,7 @@ impl DataPartition {
                             for b in b_start..b_end {
                                 let row_start = b * DECISION_BLOCK_ROWS;
                                 let row_end = (row_start + DECISION_BLOCK_ROWS).min(range.len);
-                                let slice = &active_range[row_start..row_end];
+                                let slice = &src_range[row_start..row_end];
                                 let words = load_decision_block(&decision_blocks[b]);
                                 let block_left =
                                     usize::from(block_left_counts[b].load(Ordering::Relaxed));
@@ -700,12 +776,30 @@ impl DataPartition {
             }
         }
 
-        parallel_copy_back(indices, range, pool);
-
         Ok((
             NodeRange::new(range.start, total_left),
             NodeRange::new(range.start + total_left, total_right),
+            src_side ^ 1,
         ))
+    }
+}
+
+#[inline]
+fn side_slice(indices: &DoubleIndexBuf, side: u8) -> &[u32] {
+    if side == 0 {
+        indices.active()
+    } else {
+        indices.scratch()
+    }
+}
+
+#[inline]
+fn side_slices_mut(indices: &mut DoubleIndexBuf, src_side: u8) -> (&mut [u32], &mut [u32]) {
+    let (side0, side1) = indices.both_mut();
+    if src_side == 0 {
+        (side0, side1)
+    } else {
+        (side1, side0)
     }
 }
 
@@ -755,17 +849,18 @@ fn build_column_u8_lut(column: PartitionColumn<'_>, decision: SplitDecision<'_>)
     }
 }
 
-/// Serial single-pass in-place-left / scratch-right partition with zero barrier overhead.
-fn split_serial(
+/// Serial single-pass in-place-left / scratch-right partition on `src_side` with zero barrier overhead.
+fn split_serial_on_side(
     indices: &mut DoubleIndexBuf,
     range: NodeRange,
+    src_side: u8,
     column: PartitionColumn<'_>,
     decision: SplitDecision<'_>,
     use_avx2: bool,
 ) -> Result<(NodeRange, NodeRange)> {
-    let (active_all, scratch_all) = indices.both_mut();
-    let active = &mut active_all[range.as_range()];
-    let scratch = &mut scratch_all[range.as_range()];
+    let (src_all, dst_all) = side_slices_mut(indices, src_side);
+    let active = &mut src_all[range.as_range()];
+    let scratch = &mut dst_all[range.as_range()];
 
     match column {
         PartitionColumn::Trivial { .. } => Ok(degenerate_ranges(range, decision.eval_bin(0))),
@@ -3286,6 +3381,194 @@ mod tests {
                     .unwrap();
                 assert_eq!((l1, r1), (l4, r4));
                 assert_eq!(idx1.active(), idx4.active());
+            }
+        }
+    }
+
+    #[test]
+    fn split_with_side_ping_pong_depth_0_to_10_matches_naive_retain_oracle() {
+        // Exercises `DataPartition::split_with_side` alternating `side 0 <-> side 1` across
+        // depth 0..10 (including degenerate all-left and all-right splits, invalid `src_side`,
+        // serial + parallel, det + fast, Scalar + Avx2) against an independent `Vec::retain`
+        // oracle with zero shared helpers.
+        let n: usize = if cfg!(miri) { 160 } else { 24_576 };
+        let det = DeterminismConfig {
+            seed: 42,
+            deterministic: true,
+            deterministic_row_block_size: if cfg!(miri) { 32 } else { 2048 },
+        };
+        let fast = DeterminismConfig {
+            seed: 42,
+            deterministic: false,
+            deterministic_row_block_size: det.deterministic_row_block_size,
+        };
+        let pool4 = ThreadPool::new(4).unwrap();
+        let bins = make_dense_bins(n, 256, 0x91A9_9046_0001);
+        let col = PartitionColumn::DenseU8 {
+            bins: &bins,
+            num_bins: 256,
+        };
+        let backends: Vec<PartitionBackend> = if is_avx2_available() {
+            vec![PartitionBackend::Scalar, PartitionBackend::Avx2]
+        } else {
+            vec![PartitionBackend::Scalar]
+        };
+
+        // Reject invalid `src_side > 1`.
+        {
+            let mut part = DataPartition::try_new(n, 4).unwrap();
+            let mut idx = DoubleIndexBuf::try_new(n).unwrap();
+            let dec = SplitDecision {
+                kind: SplitKind::Numerical { threshold: 127 },
+                missing_bin: None,
+                default_left: true,
+            };
+            assert!(matches!(
+                part.split_with_side(&mut idx, part.root_range(), 2, col, dec, &det, &pool4),
+                Err(ArborError::InvalidConfig {
+                    field: "src_side",
+                    ..
+                })
+            ));
+        }
+
+        // Split thresholds covering normal, degenerate all-left (255), and degenerate all-right
+        // (categorical empty bitset) across 10 depths.
+        let empty_cat = [0u64; 4];
+        let mut thresholds: Vec<(bool, u16)> = Vec::new();
+        for depth in 0..10u16 {
+            match depth {
+                2 => thresholds.push((false, 255)), // degenerate all-left
+                5 => thresholds.push((true, 0)),    // degenerate all-right (empty cat bitset)
+                _ => thresholds.push((false, 128u16.wrapping_sub(depth * 9))),
+            }
+        }
+
+        for &backend in &backends {
+            for (is_det, cfg) in [(true, &det), (false, &fast)] {
+                let mut part = DataPartition::try_new(n, 4).unwrap().with_backend(backend);
+                let mut idx = DoubleIndexBuf::try_new(n).unwrap();
+
+                // Active leaves tracked as `(NodeRange, buf_side, oracle_vec)`.
+                let mut leaves: Vec<(NodeRange, u8, Vec<u32>)> =
+                    vec![(part.root_range(), 0, (0..n as u32).collect())];
+                let mut saw_side_1 = false;
+
+                for (depth, &(is_empty_cat, th)) in thresholds.iter().enumerate() {
+                    let dec = if is_empty_cat {
+                        SplitDecision {
+                            kind: SplitKind::CategoricalBitset {
+                                left_bitset: &empty_cat,
+                            },
+                            missing_bin: None,
+                            default_left: false,
+                        }
+                    } else {
+                        SplitDecision {
+                            kind: SplitKind::Numerical { threshold: th },
+                            missing_bin: None,
+                            default_left: true,
+                        }
+                    };
+
+                    // Split the largest current leaf to exercise both parallel (> threshold)
+                    // and serial (<= threshold) ping-pong transitions across depth 0..10.
+                    let target_pos = leaves
+                        .iter()
+                        .enumerate()
+                        .max_by_key(|(_, (r, _, _))| r.len)
+                        .map(|(i, _)| i)
+                        .unwrap();
+                    let (range, src_side, oracle_ids) = leaves.remove(target_pos);
+                    let (l_r, r_r, dst_side) = part
+                        .split_with_side(&mut idx, range, src_side, col, dec, cfg, &pool4)
+                        .unwrap();
+                    if dst_side == 1 {
+                        saw_side_1 = true;
+                    }
+
+                    // Independent `Vec::retain` oracle.
+                    let mut exp_left = oracle_ids.clone();
+                    exp_left.retain(|&rid| {
+                        let b = u16::from(bins[rid as usize]);
+                        if is_empty_cat { false } else { b <= th }
+                    });
+                    let mut exp_right = oracle_ids;
+                    exp_right.retain(|&rid| {
+                        let b = u16::from(bins[rid as usize]);
+                        if is_empty_cat { true } else { b > th }
+                    });
+
+                    assert_eq!(l_r.len, exp_left.len(), "depth {depth} left len");
+                    assert_eq!(r_r.len, exp_right.len(), "depth {depth} right len");
+                    if is_empty_cat || th == 255 {
+                        assert_eq!(
+                            dst_side, src_side,
+                            "degenerate split at depth {depth} must stay on src_side with 0 writes"
+                        );
+                    }
+
+                    let dst_buf = if dst_side == 0 {
+                        idx.active()
+                    } else {
+                        idx.scratch()
+                    };
+                    let got_left = &dst_buf[l_r.as_range()];
+                    let got_right = &dst_buf[r_r.as_range()];
+                    if is_det {
+                        assert_eq!(
+                            got_left,
+                            exp_left.as_slice(),
+                            "det depth {depth} {backend:?} left exact order"
+                        );
+                        assert_eq!(
+                            got_right,
+                            exp_right.as_slice(),
+                            "det depth {depth} {backend:?} right exact order"
+                        );
+                    } else {
+                        let mut gl = got_left.to_vec();
+                        let mut gr = got_right.to_vec();
+                        let mut el = exp_left.clone();
+                        let mut er = exp_right.clone();
+                        gl.sort_unstable();
+                        gr.sort_unstable();
+                        el.sort_unstable();
+                        er.sort_unstable();
+                        assert_eq!(gl, el, "fast depth {depth} {backend:?} left multiset");
+                        assert_eq!(gr, er, "fast depth {depth} {backend:?} right multiset");
+                    }
+
+                    if l_r.len > 0 {
+                        leaves.push((l_r, dst_side, exp_left));
+                    }
+                    if r_r.len > 0 {
+                        leaves.push((r_r, dst_side, exp_right));
+                    }
+                }
+                assert!(
+                    saw_side_1,
+                    "expected at least one parallel ping-pong flip to side 1 (is_det={is_det}, {backend:?})"
+                );
+
+                // Verify ALL remaining leaves still hold their exact uncorrupted indices on their
+                // recorded `buf_side` after 10 levels of alternating splits!
+                for (r, side, exp) in &leaves {
+                    let buf = if *side == 0 {
+                        idx.active()
+                    } else {
+                        idx.scratch()
+                    };
+                    if is_det {
+                        assert_eq!(&buf[r.as_range()], exp.as_slice());
+                    } else {
+                        let mut got = buf[r.as_range()].to_vec();
+                        let mut want = exp.clone();
+                        got.sort_unstable();
+                        want.sort_unstable();
+                        assert_eq!(got, want);
+                    }
+                }
             }
         }
     }
