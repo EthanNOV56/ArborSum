@@ -1761,6 +1761,345 @@ fn accumulate_oblivious_cell_unconstrained_gains_scalar(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn accumulate_oblivious_cell_unconstrained_gains_with_missing_scalar(
+    c_bin: &[HistBin],
+    c_cnt: &[u32],
+    level_bin_cnt: &[u32],
+    k_fin: usize,
+    k_outputs: usize,
+    cell_count: u32,
+    parent_sums: &[HistBin],
+    parent_gains: &[f64],
+    min_child_samples: u32,
+    min_child_weight: f64,
+    reg_lambda: f64,
+    bin_gains_dl: &mut [f64],
+    bin_split_any_dl: &mut [u8],
+    bin_gains_dr: &mut [f64],
+    bin_split_any_dr: &mut [u8],
+) {
+    let eff_min_samples = min_child_samples.max(1);
+    if k_fin == 0 || cell_count < eff_min_samples.saturating_mul(2) {
+        return;
+    }
+    let mb = k_fin;
+    let c_miss_cnt = c_cnt[mb];
+    let Some(c_fin_cnt) = cell_count.checked_sub(c_miss_cnt) else {
+        return;
+    };
+    if c_fin_cnt < eff_min_samples {
+        return;
+    }
+    let n_cuts = k_fin - 1;
+    let last_fin = k_fin - 1;
+
+    // Process channels in zero-allocation 16-channel tiles in strict ascending `k_base` order,
+    // preserving exact `(((bin_gains_d[t] + dg_0) + dg_1) + ... + dg_{K-1})` associativity.
+    let mut k_base = 0usize;
+    while k_base < k_outputs {
+        let chunk_k = (k_outputs - k_base).min(16);
+        let mut fin_nl = 0u32;
+        let mut fin_l_sum = [HistBin::zero(); 16];
+        let mut miss_bins = [HistBin::zero(); 16];
+        let miss_off = mb * k_outputs + k_base;
+        miss_bins[..chunk_k].copy_from_slice(&c_bin[miss_off..miss_off + chunk_k]);
+        let mut exhausted_right = false;
+
+        if c_miss_cnt == 0 {
+            let mut prev_dg = [0.0_f64; 16];
+            let mut prev_valid = [false; 16];
+            let mut prev_any = false;
+            let mut have_cached = false;
+
+            for t in 0..n_cuts {
+                let cnt = c_cnt[t];
+                if cnt > 0 {
+                    fin_nl = fin_nl.saturating_add(cnt);
+                    let b_off = t * k_outputs + k_base;
+                    for j in 0..chunk_k {
+                        fin_l_sum[j].add_assign(c_bin[b_off + j]);
+                    }
+                    have_cached = false;
+                    if fin_nl < eff_min_samples {
+                        continue;
+                    }
+                    let Some(nr) = cell_count.checked_sub(fin_nl) else {
+                        exhausted_right = true;
+                        break;
+                    };
+                    if nr < eff_min_samples {
+                        exhausted_right = true;
+                        break;
+                    }
+                } else {
+                    if level_bin_cnt[t] == 0 || fin_nl < eff_min_samples {
+                        continue;
+                    }
+                    if have_cached {
+                        if prev_any {
+                            bin_split_any_dl[t] = 1;
+                            bin_split_any_dr[t] = 1;
+                            let mut acc_dl = bin_gains_dl[t];
+                            let mut acc_dr = bin_gains_dr[t];
+                            for j in 0..chunk_k {
+                                if prev_valid[j] {
+                                    acc_dl += prev_dg[j];
+                                    acc_dr += prev_dg[j];
+                                }
+                            }
+                            bin_gains_dl[t] = acc_dl;
+                            bin_gains_dr[t] = acc_dr;
+                        }
+                        continue;
+                    }
+                }
+
+                let mut any_k = false;
+                let mut acc_dl = bin_gains_dl[t];
+                let mut acc_dr = bin_gains_dr[t];
+                for j in 0..chunk_k {
+                    let k = k_base + j;
+                    let ls = fin_l_sum[j];
+                    let ps = parent_sums[k];
+                    let diff = HistBin::subtract(ps, ls);
+                    let rs = if !check_bin_cancellation(ps, ls, diff) {
+                        diff
+                    } else {
+                        vector_right_sum_exact_suffix(
+                            c_bin,
+                            c_cnt,
+                            k_outputs,
+                            k,
+                            t + 1,
+                            k_fin,
+                            None,
+                        )
+                    };
+                    if let Some(dg) = eval_channel_unconstrained_delta(
+                        ls,
+                        rs,
+                        parent_gains[k],
+                        min_child_weight,
+                        reg_lambda,
+                    ) {
+                        prev_dg[j] = dg;
+                        prev_valid[j] = true;
+                        any_k = true;
+                        acc_dl += dg;
+                        acc_dr += dg;
+                    } else {
+                        prev_valid[j] = false;
+                    }
+                }
+                prev_any = any_k;
+                have_cached = true;
+                if any_k {
+                    bin_split_any_dl[t] = 1;
+                    bin_split_any_dr[t] = 1;
+                    bin_gains_dl[t] = acc_dl;
+                    bin_gains_dr[t] = acc_dr;
+                }
+            }
+        } else {
+            let mut prev_dg_dl = [0.0_f64; 16];
+            let mut prev_valid_dl = [false; 16];
+            let mut prev_any_dl = false;
+            let mut have_cached_dl = false;
+
+            let mut prev_dg_dr = [0.0_f64; 16];
+            let mut prev_valid_dr = [false; 16];
+            let mut prev_any_dr = false;
+            let mut have_cached_dr = false;
+
+            for t in 0..n_cuts {
+                let cnt = c_cnt[t];
+                if cnt > 0 {
+                    fin_nl = fin_nl.saturating_add(cnt);
+                    let b_off = t * k_outputs + k_base;
+                    for j in 0..chunk_k {
+                        fin_l_sum[j].add_assign(c_bin[b_off + j]);
+                    }
+                    have_cached_dl = false;
+                    have_cached_dr = false;
+                } else if level_bin_cnt[t] == 0 {
+                    continue;
+                }
+
+                let Some(nr_dr) = cell_count.checked_sub(fin_nl) else {
+                    exhausted_right = true;
+                    break;
+                };
+                if nr_dr < eff_min_samples {
+                    exhausted_right = true;
+                    break;
+                }
+
+                // Direction 1: `default_left = true` (`l_sum = fin_l_sum + miss_bin`).
+                let nl_dl = fin_nl.saturating_add(c_miss_cnt);
+                if nl_dl >= eff_min_samples
+                    && cell_count
+                        .checked_sub(nl_dl)
+                        .is_some_and(|nr_dl| nr_dl >= eff_min_samples)
+                {
+                    if have_cached_dl {
+                        if prev_any_dl {
+                            bin_split_any_dl[t] = 1;
+                            let mut acc = bin_gains_dl[t];
+                            for j in 0..chunk_k {
+                                if prev_valid_dl[j] {
+                                    acc += prev_dg_dl[j];
+                                }
+                            }
+                            bin_gains_dl[t] = acc;
+                        }
+                    } else {
+                        let mut any_k = false;
+                        let mut acc = bin_gains_dl[t];
+                        for j in 0..chunk_k {
+                            let k = k_base + j;
+                            let mut ls = fin_l_sum[j];
+                            ls.add_assign(miss_bins[j]);
+                            let ps = parent_sums[k];
+                            let diff = HistBin::subtract(ps, ls);
+                            let rs = if !check_bin_cancellation(ps, ls, diff) {
+                                diff
+                            } else {
+                                vector_right_sum_exact_suffix(
+                                    c_bin,
+                                    c_cnt,
+                                    k_outputs,
+                                    k,
+                                    t + 1,
+                                    k_fin,
+                                    None,
+                                )
+                            };
+                            if let Some(dg) = eval_channel_unconstrained_delta(
+                                ls,
+                                rs,
+                                parent_gains[k],
+                                min_child_weight,
+                                reg_lambda,
+                            ) {
+                                prev_dg_dl[j] = dg;
+                                prev_valid_dl[j] = true;
+                                any_k = true;
+                                acc += dg;
+                            } else {
+                                prev_valid_dl[j] = false;
+                            }
+                        }
+                        prev_any_dl = any_k;
+                        have_cached_dl = true;
+                        if any_k {
+                            bin_split_any_dl[t] = 1;
+                            bin_gains_dl[t] = acc;
+                        }
+                    }
+                }
+
+                // Direction 2: `default_left = false` (`l_sum = fin_l_sum`, missing goes Right).
+                if fin_nl >= eff_min_samples {
+                    if have_cached_dr {
+                        if prev_any_dr {
+                            bin_split_any_dr[t] = 1;
+                            let mut acc = bin_gains_dr[t];
+                            for j in 0..chunk_k {
+                                if prev_valid_dr[j] {
+                                    acc += prev_dg_dr[j];
+                                }
+                            }
+                            bin_gains_dr[t] = acc;
+                        }
+                    } else {
+                        let mut any_k = false;
+                        let mut acc = bin_gains_dr[t];
+                        for j in 0..chunk_k {
+                            let k = k_base + j;
+                            let ls = fin_l_sum[j];
+                            let ps = parent_sums[k];
+                            let diff = HistBin::subtract(ps, ls);
+                            let rs = if !check_bin_cancellation(ps, ls, diff) {
+                                diff
+                            } else {
+                                vector_right_sum_exact_suffix(
+                                    c_bin,
+                                    c_cnt,
+                                    k_outputs,
+                                    k,
+                                    t + 1,
+                                    k_fin,
+                                    Some(miss_bins[j]),
+                                )
+                            };
+                            if let Some(dg) = eval_channel_unconstrained_delta(
+                                ls,
+                                rs,
+                                parent_gains[k],
+                                min_child_weight,
+                                reg_lambda,
+                            ) {
+                                prev_dg_dr[j] = dg;
+                                prev_valid_dr[j] = true;
+                                any_k = true;
+                                acc += dg;
+                            } else {
+                                prev_valid_dr[j] = false;
+                            }
+                        }
+                        prev_any_dr = any_k;
+                        have_cached_dr = true;
+                        if any_k {
+                            bin_split_any_dr[t] = 1;
+                            bin_gains_dr[t] = acc;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Boundary `{all finite} vs {NaN}` cut at `last_fin = k_fin - 1`, `default_left = false`.
+        if !exhausted_right {
+            let cnt = c_cnt[last_fin];
+            if cnt > 0 {
+                fin_nl = fin_nl.saturating_add(cnt);
+                let b_off = last_fin * k_outputs + k_base;
+                for j in 0..chunk_k {
+                    fin_l_sum[j].add_assign(c_bin[b_off + j]);
+                }
+            }
+            if fin_nl >= eff_min_samples
+                && cell_count
+                    .checked_sub(fin_nl)
+                    .is_some_and(|nr| nr >= eff_min_samples)
+            {
+                let mut any_k = false;
+                let mut acc = bin_gains_dr[last_fin];
+                for j in 0..chunk_k {
+                    let k = k_base + j;
+                    if let Some(dg) = eval_channel_unconstrained_delta(
+                        fin_l_sum[j],
+                        miss_bins[j],
+                        parent_gains[k],
+                        min_child_weight,
+                        reg_lambda,
+                    ) {
+                        any_k = true;
+                        acc += dg;
+                    }
+                }
+                if any_k {
+                    bin_split_any_dr[last_fin] = 1;
+                    bin_gains_dr[last_fin] = acc;
+                }
+            }
+        }
+
+        k_base += chunk_k;
+    }
+}
+
 // ============================================================================
 // x86_64 AVX2 Kernels (Zero-FMA Exact 0-ULP, Strict Provenance)
 // ============================================================================
@@ -5185,6 +5524,682 @@ mod simd_avx2 {
                     bin_gains[t] = acc;
                 }
             }
+            k_base += n;
+        }
+    }
+
+    /// Single 1..=4-channel YMM tile pass for oblivious cell-outer scanning with missing values.
+    /// Also invoked by `simd_avx512` for `n <= 4` tail tiles (e.g. channels `16..20` of `K = 20`)
+    /// to avoid half-empty 512-bit divides while preserving `0`-ULP parity.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2")]
+    pub(super) fn accumulate_oblivious_cell_tile4_with_missing(
+        c_bin: &[HistBin],
+        c_cnt: &[u32],
+        level_bin_cnt: &[u32],
+        k_fin: usize,
+        k_outputs: usize,
+        k_base: usize,
+        n: usize,
+        cell_count: u32,
+        c_miss_cnt: u32,
+        parent_sums: &[HistBin],
+        parent_gains: &[f64],
+        eff_min_samples: u32,
+        min_child_weight: f64,
+        reg_lambda: f64,
+        bin_gains_dl: &mut [f64],
+        bin_split_any_dl: &mut [u8],
+        bin_gains_dr: &mut [f64],
+        bin_split_any_dr: &mut [u8],
+    ) {
+        let mb = k_fin;
+        let n_cuts = k_fin - 1;
+        let last_fin = k_fin - 1;
+        let miss_base = mb * k_outputs;
+        let active = (1i32 << n) - 1;
+        let (pg, ph) = load_hist_soa4_partial(parent_sums, k_base, n);
+        let p_gain = load_f64_partial4(parent_gains, k_base, n);
+        let (mg, mh) = load_hist_soa4_partial(c_bin, miss_base + k_base, n);
+        let mut gl = _mm256_setzero_pd();
+        let mut hl = _mm256_setzero_pd();
+        let mut fin_nl = 0u32;
+        let mut exhausted_right = false;
+
+        if c_miss_cnt == 0 {
+            let mut prev_dg = [0.0_f64; 4];
+            let mut prev_vm = 0i32;
+            let mut have_cached = false;
+
+            for t in 0..n_cuts {
+                let cnt = c_cnt[t];
+                if cnt > 0 {
+                    fin_nl = fin_nl.saturating_add(cnt);
+                    let (bg, bh) = load_hist_soa4_partial(c_bin, t * k_outputs + k_base, n);
+                    gl = _mm256_add_pd(gl, bg);
+                    hl = _mm256_add_pd(hl, bh);
+                    have_cached = false;
+                    if fin_nl < eff_min_samples {
+                        continue;
+                    }
+                    let Some(nr) = cell_count.checked_sub(fin_nl) else {
+                        exhausted_right = true;
+                        break;
+                    };
+                    if nr < eff_min_samples {
+                        exhausted_right = true;
+                        break;
+                    }
+                } else {
+                    if level_bin_cnt[t] == 0 || fin_nl < eff_min_samples {
+                        continue;
+                    }
+                    if have_cached {
+                        if prev_vm != 0 {
+                            bin_split_any_dl[t] = 1;
+                            bin_split_any_dr[t] = 1;
+                            let (acc_dl, _) =
+                                sum_masked_4(bin_gains_dl[t], prev_vm, active, &prev_dg, n);
+                            let (acc_dr, _) =
+                                sum_masked_4(bin_gains_dr[t], prev_vm, active, &prev_dg, n);
+                            bin_gains_dl[t] = acc_dl;
+                            bin_gains_dr[t] = acc_dr;
+                        }
+                        continue;
+                    }
+                }
+
+                let (vm, dg) = eval_4_channels_guarded(
+                    gl,
+                    hl,
+                    pg,
+                    ph,
+                    p_gain,
+                    active,
+                    n,
+                    c_bin,
+                    c_cnt,
+                    k_outputs,
+                    k_base,
+                    t + 1,
+                    k_fin,
+                    None,
+                    min_child_weight,
+                    reg_lambda,
+                );
+                prev_dg = dg;
+                prev_vm = vm;
+                have_cached = true;
+                if vm != 0 {
+                    bin_split_any_dl[t] = 1;
+                    bin_split_any_dr[t] = 1;
+                    let (acc_dl, _) = sum_masked_4(bin_gains_dl[t], vm, active, &dg, n);
+                    let (acc_dr, _) = sum_masked_4(bin_gains_dr[t], vm, active, &dg, n);
+                    bin_gains_dl[t] = acc_dl;
+                    bin_gains_dr[t] = acc_dr;
+                }
+            }
+        } else {
+            let mut prev_dg_dl = [0.0_f64; 4];
+            let mut prev_vm_dl = 0i32;
+            let mut have_cached_dl = false;
+            let mut prev_dg_dr = [0.0_f64; 4];
+            let mut prev_vm_dr = 0i32;
+            let mut have_cached_dr = false;
+
+            for t in 0..n_cuts {
+                let cnt = c_cnt[t];
+                if cnt > 0 {
+                    fin_nl = fin_nl.saturating_add(cnt);
+                    let (bg, bh) = load_hist_soa4_partial(c_bin, t * k_outputs + k_base, n);
+                    gl = _mm256_add_pd(gl, bg);
+                    hl = _mm256_add_pd(hl, bh);
+                    have_cached_dl = false;
+                    have_cached_dr = false;
+                } else if level_bin_cnt[t] == 0 {
+                    continue;
+                }
+
+                let Some(nr_dr) = cell_count.checked_sub(fin_nl) else {
+                    exhausted_right = true;
+                    break;
+                };
+                if nr_dr < eff_min_samples {
+                    exhausted_right = true;
+                    break;
+                }
+
+                let nl_dl = fin_nl.saturating_add(c_miss_cnt);
+                if nl_dl >= eff_min_samples
+                    && cell_count
+                        .checked_sub(nl_dl)
+                        .is_some_and(|nr_dl| nr_dl >= eff_min_samples)
+                {
+                    if have_cached_dl {
+                        if prev_vm_dl != 0 {
+                            bin_split_any_dl[t] = 1;
+                            let (acc, _) =
+                                sum_masked_4(bin_gains_dl[t], prev_vm_dl, active, &prev_dg_dl, n);
+                            bin_gains_dl[t] = acc;
+                        }
+                    } else {
+                        let (vm, dg) = eval_4_channels_guarded(
+                            _mm256_add_pd(gl, mg),
+                            _mm256_add_pd(hl, mh),
+                            pg,
+                            ph,
+                            p_gain,
+                            active,
+                            n,
+                            c_bin,
+                            c_cnt,
+                            k_outputs,
+                            k_base,
+                            t + 1,
+                            k_fin,
+                            None,
+                            min_child_weight,
+                            reg_lambda,
+                        );
+                        prev_dg_dl = dg;
+                        prev_vm_dl = vm;
+                        have_cached_dl = true;
+                        if vm != 0 {
+                            bin_split_any_dl[t] = 1;
+                            let (acc, _) = sum_masked_4(bin_gains_dl[t], vm, active, &dg, n);
+                            bin_gains_dl[t] = acc;
+                        }
+                    }
+                }
+
+                if fin_nl >= eff_min_samples {
+                    if have_cached_dr {
+                        if prev_vm_dr != 0 {
+                            bin_split_any_dr[t] = 1;
+                            let (acc, _) =
+                                sum_masked_4(bin_gains_dr[t], prev_vm_dr, active, &prev_dg_dr, n);
+                            bin_gains_dr[t] = acc;
+                        }
+                    } else {
+                        let (vm, dg) = eval_4_channels_guarded(
+                            gl,
+                            hl,
+                            pg,
+                            ph,
+                            p_gain,
+                            active,
+                            n,
+                            c_bin,
+                            c_cnt,
+                            k_outputs,
+                            k_base,
+                            t + 1,
+                            k_fin,
+                            Some(miss_base),
+                            min_child_weight,
+                            reg_lambda,
+                        );
+                        prev_dg_dr = dg;
+                        prev_vm_dr = vm;
+                        have_cached_dr = true;
+                        if vm != 0 {
+                            bin_split_any_dr[t] = 1;
+                            let (acc, _) = sum_masked_4(bin_gains_dr[t], vm, active, &dg, n);
+                            bin_gains_dr[t] = acc;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !exhausted_right {
+            let cnt = c_cnt[last_fin];
+            if cnt > 0 {
+                fin_nl = fin_nl.saturating_add(cnt);
+                let (bg, bh) = load_hist_soa4_partial(c_bin, last_fin * k_outputs + k_base, n);
+                gl = _mm256_add_pd(gl, bg);
+                hl = _mm256_add_pd(hl, bh);
+            }
+            if fin_nl >= eff_min_samples
+                && cell_count
+                    .checked_sub(fin_nl)
+                    .is_some_and(|nr| nr >= eff_min_samples)
+            {
+                let (vm, dg) =
+                    eval_4_lanes_gain(gl, hl, mg, mh, p_gain, active, min_child_weight, reg_lambda);
+                if vm != 0 {
+                    bin_split_any_dr[last_fin] = 1;
+                    let (acc, _) = sum_masked_4(bin_gains_dr[last_fin], vm, active, &dg, n);
+                    bin_gains_dr[last_fin] = acc;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2")]
+    pub(super) fn accumulate_oblivious_cell_gains_with_missing(
+        c_bin: &[HistBin],
+        c_cnt: &[u32],
+        level_bin_cnt: &[u32],
+        k_fin: usize,
+        k_outputs: usize,
+        cell_count: u32,
+        parent_sums: &[HistBin],
+        parent_gains: &[f64],
+        min_child_samples: u32,
+        min_child_weight: f64,
+        reg_lambda: f64,
+        bin_gains_dl: &mut [f64],
+        bin_split_any_dl: &mut [u8],
+        bin_gains_dr: &mut [f64],
+        bin_split_any_dr: &mut [u8],
+    ) {
+        let eff_min_samples = min_child_samples.max(1);
+        if k_fin == 0 || cell_count < eff_min_samples.saturating_mul(2) {
+            return;
+        }
+        let mb = k_fin;
+        let c_miss_cnt = c_cnt[mb];
+        let Some(c_fin_cnt) = cell_count.checked_sub(c_miss_cnt) else {
+            return;
+        };
+        if c_fin_cnt < eff_min_samples {
+            return;
+        }
+        if k_outputs == 1 {
+            super::accumulate_oblivious_cell_unconstrained_gains_with_missing_scalar(
+                c_bin,
+                c_cnt,
+                level_bin_cnt,
+                k_fin,
+                1,
+                cell_count,
+                parent_sums,
+                parent_gains,
+                min_child_samples,
+                min_child_weight,
+                reg_lambda,
+                bin_gains_dl,
+                bin_split_any_dl,
+                bin_gains_dr,
+                bin_split_any_dr,
+            );
+            return;
+        }
+
+        if k_outputs == 7 {
+            let n_cuts = k_fin - 1;
+            let last_fin = k_fin - 1;
+            let miss_base = mb * 7;
+            let (pg0, ph0) = load_hist_soa4_partial(parent_sums, 0, 4);
+            let (pg1, ph1) = load_hist_soa4_partial(parent_sums, 4, 3);
+            let p_gain0 = load_f64_partial4(parent_gains, 0, 4);
+            let p_gain1 = load_f64_partial4(parent_gains, 4, 3);
+            let (mg0, mh0) = load_hist_soa4_partial(c_bin, miss_base, 4);
+            let (mg1, mh1) = load_hist_soa4_partial(c_bin, miss_base + 4, 3);
+            let mut gl0 = _mm256_setzero_pd();
+            let mut hl0 = _mm256_setzero_pd();
+            let mut gl1 = _mm256_setzero_pd();
+            let mut hl1 = _mm256_setzero_pd();
+            let mut fin_nl = 0u32;
+            let mut exhausted_right = false;
+
+            if c_miss_cnt == 0 {
+                let mut prev_dg0 = [0.0_f64; 4];
+                let mut prev_dg1 = [0.0_f64; 4];
+                let mut prev_vm0 = 0i32;
+                let mut prev_vm1 = 0i32;
+                let mut have_cached = false;
+
+                for t in 0..n_cuts {
+                    let cnt = c_cnt[t];
+                    if cnt > 0 {
+                        fin_nl = fin_nl.saturating_add(cnt);
+                        let bo = t * 7;
+                        let (bg0, bh0) = load_hist_soa4_partial(c_bin, bo, 4);
+                        let (bg1, bh1) = load_hist_soa4_partial(c_bin, bo + 4, 3);
+                        gl0 = _mm256_add_pd(gl0, bg0);
+                        hl0 = _mm256_add_pd(hl0, bh0);
+                        gl1 = _mm256_add_pd(gl1, bg1);
+                        hl1 = _mm256_add_pd(hl1, bh1);
+                        have_cached = false;
+                        if fin_nl < eff_min_samples {
+                            continue;
+                        }
+                        let Some(nr) = cell_count.checked_sub(fin_nl) else {
+                            exhausted_right = true;
+                            break;
+                        };
+                        if nr < eff_min_samples {
+                            exhausted_right = true;
+                            break;
+                        }
+                    } else {
+                        if level_bin_cnt[t] == 0 || fin_nl < eff_min_samples {
+                            continue;
+                        }
+                        if have_cached {
+                            if (prev_vm0 | prev_vm1) != 0 {
+                                bin_split_any_dl[t] = 1;
+                                bin_split_any_dr[t] = 1;
+                                let (acc_dl, _) =
+                                    sum_masked_4(bin_gains_dl[t], prev_vm0, 0x0F, &prev_dg0, 4);
+                                let (acc_dl, _) =
+                                    sum_masked_4(acc_dl, prev_vm1, 0x07, &prev_dg1, 3);
+                                let (acc_dr, _) =
+                                    sum_masked_4(bin_gains_dr[t], prev_vm0, 0x0F, &prev_dg0, 4);
+                                let (acc_dr, _) =
+                                    sum_masked_4(acc_dr, prev_vm1, 0x07, &prev_dg1, 3);
+                                bin_gains_dl[t] = acc_dl;
+                                bin_gains_dr[t] = acc_dr;
+                            }
+                            continue;
+                        }
+                    }
+
+                    let (vm0, dg0) = eval_4_channels_guarded(
+                        gl0,
+                        hl0,
+                        pg0,
+                        ph0,
+                        p_gain0,
+                        0x0F,
+                        4,
+                        c_bin,
+                        c_cnt,
+                        7,
+                        0,
+                        t + 1,
+                        k_fin,
+                        None,
+                        min_child_weight,
+                        reg_lambda,
+                    );
+                    let (vm1, dg1) = eval_4_channels_guarded(
+                        gl1,
+                        hl1,
+                        pg1,
+                        ph1,
+                        p_gain1,
+                        0x07,
+                        3,
+                        c_bin,
+                        c_cnt,
+                        7,
+                        4,
+                        t + 1,
+                        k_fin,
+                        None,
+                        min_child_weight,
+                        reg_lambda,
+                    );
+                    prev_dg0 = dg0;
+                    prev_dg1 = dg1;
+                    prev_vm0 = vm0;
+                    prev_vm1 = vm1;
+                    have_cached = true;
+                    if (vm0 | vm1) != 0 {
+                        bin_split_any_dl[t] = 1;
+                        bin_split_any_dr[t] = 1;
+                        let (acc_dl, _) = sum_masked_4(bin_gains_dl[t], vm0, 0x0F, &dg0, 4);
+                        let (acc_dl, _) = sum_masked_4(acc_dl, vm1, 0x07, &dg1, 3);
+                        let (acc_dr, _) = sum_masked_4(bin_gains_dr[t], vm0, 0x0F, &dg0, 4);
+                        let (acc_dr, _) = sum_masked_4(acc_dr, vm1, 0x07, &dg1, 3);
+                        bin_gains_dl[t] = acc_dl;
+                        bin_gains_dr[t] = acc_dr;
+                    }
+                }
+            } else {
+                let mut prev_dg0_dl = [0.0_f64; 4];
+                let mut prev_dg1_dl = [0.0_f64; 4];
+                let mut prev_vm0_dl = 0i32;
+                let mut prev_vm1_dl = 0i32;
+                let mut have_cached_dl = false;
+
+                let mut prev_dg0_dr = [0.0_f64; 4];
+                let mut prev_dg1_dr = [0.0_f64; 4];
+                let mut prev_vm0_dr = 0i32;
+                let mut prev_vm1_dr = 0i32;
+                let mut have_cached_dr = false;
+
+                for t in 0..n_cuts {
+                    let cnt = c_cnt[t];
+                    if cnt > 0 {
+                        fin_nl = fin_nl.saturating_add(cnt);
+                        let bo = t * 7;
+                        let (bg0, bh0) = load_hist_soa4_partial(c_bin, bo, 4);
+                        let (bg1, bh1) = load_hist_soa4_partial(c_bin, bo + 4, 3);
+                        gl0 = _mm256_add_pd(gl0, bg0);
+                        hl0 = _mm256_add_pd(hl0, bh0);
+                        gl1 = _mm256_add_pd(gl1, bg1);
+                        hl1 = _mm256_add_pd(hl1, bh1);
+                        have_cached_dl = false;
+                        have_cached_dr = false;
+                    } else if level_bin_cnt[t] == 0 {
+                        continue;
+                    }
+
+                    let Some(nr_dr) = cell_count.checked_sub(fin_nl) else {
+                        exhausted_right = true;
+                        break;
+                    };
+                    if nr_dr < eff_min_samples {
+                        exhausted_right = true;
+                        break;
+                    }
+
+                    let nl_dl = fin_nl.saturating_add(c_miss_cnt);
+                    if nl_dl >= eff_min_samples
+                        && cell_count
+                            .checked_sub(nl_dl)
+                            .is_some_and(|nr_dl| nr_dl >= eff_min_samples)
+                    {
+                        if have_cached_dl {
+                            if (prev_vm0_dl | prev_vm1_dl) != 0 {
+                                bin_split_any_dl[t] = 1;
+                                let (acc, _) = sum_masked_4(
+                                    bin_gains_dl[t],
+                                    prev_vm0_dl,
+                                    0x0F,
+                                    &prev_dg0_dl,
+                                    4,
+                                );
+                                let (acc, _) =
+                                    sum_masked_4(acc, prev_vm1_dl, 0x07, &prev_dg1_dl, 3);
+                                bin_gains_dl[t] = acc;
+                            }
+                        } else {
+                            let (vm0, dg0) = eval_4_channels_guarded(
+                                _mm256_add_pd(gl0, mg0),
+                                _mm256_add_pd(hl0, mh0),
+                                pg0,
+                                ph0,
+                                p_gain0,
+                                0x0F,
+                                4,
+                                c_bin,
+                                c_cnt,
+                                7,
+                                0,
+                                t + 1,
+                                k_fin,
+                                None,
+                                min_child_weight,
+                                reg_lambda,
+                            );
+                            let (vm1, dg1) = eval_4_channels_guarded(
+                                _mm256_add_pd(gl1, mg1),
+                                _mm256_add_pd(hl1, mh1),
+                                pg1,
+                                ph1,
+                                p_gain1,
+                                0x07,
+                                3,
+                                c_bin,
+                                c_cnt,
+                                7,
+                                4,
+                                t + 1,
+                                k_fin,
+                                None,
+                                min_child_weight,
+                                reg_lambda,
+                            );
+                            prev_dg0_dl = dg0;
+                            prev_dg1_dl = dg1;
+                            prev_vm0_dl = vm0;
+                            prev_vm1_dl = vm1;
+                            have_cached_dl = true;
+                            if (vm0 | vm1) != 0 {
+                                bin_split_any_dl[t] = 1;
+                                let (acc, _) = sum_masked_4(bin_gains_dl[t], vm0, 0x0F, &dg0, 4);
+                                let (acc, _) = sum_masked_4(acc, vm1, 0x07, &dg1, 3);
+                                bin_gains_dl[t] = acc;
+                            }
+                        }
+                    }
+
+                    if fin_nl >= eff_min_samples {
+                        if have_cached_dr {
+                            if (prev_vm0_dr | prev_vm1_dr) != 0 {
+                                bin_split_any_dr[t] = 1;
+                                let (acc, _) = sum_masked_4(
+                                    bin_gains_dr[t],
+                                    prev_vm0_dr,
+                                    0x0F,
+                                    &prev_dg0_dr,
+                                    4,
+                                );
+                                let (acc, _) =
+                                    sum_masked_4(acc, prev_vm1_dr, 0x07, &prev_dg1_dr, 3);
+                                bin_gains_dr[t] = acc;
+                            }
+                        } else {
+                            let (vm0, dg0) = eval_4_channels_guarded(
+                                gl0,
+                                hl0,
+                                pg0,
+                                ph0,
+                                p_gain0,
+                                0x0F,
+                                4,
+                                c_bin,
+                                c_cnt,
+                                7,
+                                0,
+                                t + 1,
+                                k_fin,
+                                Some(miss_base),
+                                min_child_weight,
+                                reg_lambda,
+                            );
+                            let (vm1, dg1) = eval_4_channels_guarded(
+                                gl1,
+                                hl1,
+                                pg1,
+                                ph1,
+                                p_gain1,
+                                0x07,
+                                3,
+                                c_bin,
+                                c_cnt,
+                                7,
+                                4,
+                                t + 1,
+                                k_fin,
+                                Some(miss_base),
+                                min_child_weight,
+                                reg_lambda,
+                            );
+                            prev_dg0_dr = dg0;
+                            prev_dg1_dr = dg1;
+                            prev_vm0_dr = vm0;
+                            prev_vm1_dr = vm1;
+                            have_cached_dr = true;
+                            if (vm0 | vm1) != 0 {
+                                bin_split_any_dr[t] = 1;
+                                let (acc, _) = sum_masked_4(bin_gains_dr[t], vm0, 0x0F, &dg0, 4);
+                                let (acc, _) = sum_masked_4(acc, vm1, 0x07, &dg1, 3);
+                                bin_gains_dr[t] = acc;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !exhausted_right {
+                let cnt = c_cnt[last_fin];
+                if cnt > 0 {
+                    fin_nl = fin_nl.saturating_add(cnt);
+                    let bo = last_fin * 7;
+                    let (bg0, bh0) = load_hist_soa4_partial(c_bin, bo, 4);
+                    let (bg1, bh1) = load_hist_soa4_partial(c_bin, bo + 4, 3);
+                    gl0 = _mm256_add_pd(gl0, bg0);
+                    hl0 = _mm256_add_pd(hl0, bh0);
+                    gl1 = _mm256_add_pd(gl1, bg1);
+                    hl1 = _mm256_add_pd(hl1, bh1);
+                }
+                if fin_nl >= eff_min_samples
+                    && cell_count
+                        .checked_sub(fin_nl)
+                        .is_some_and(|nr| nr >= eff_min_samples)
+                {
+                    let (vm0, dg0) = eval_4_lanes_gain(
+                        gl0,
+                        hl0,
+                        mg0,
+                        mh0,
+                        p_gain0,
+                        0x0F,
+                        min_child_weight,
+                        reg_lambda,
+                    );
+                    let (vm1, dg1) = eval_4_lanes_gain(
+                        gl1,
+                        hl1,
+                        mg1,
+                        mh1,
+                        p_gain1,
+                        0x07,
+                        min_child_weight,
+                        reg_lambda,
+                    );
+                    if (vm0 | vm1) != 0 {
+                        bin_split_any_dr[last_fin] = 1;
+                        let (acc, _) = sum_masked_4(bin_gains_dr[last_fin], vm0, 0x0F, &dg0, 4);
+                        let (acc, _) = sum_masked_4(acc, vm1, 0x07, &dg1, 3);
+                        bin_gains_dr[last_fin] = acc;
+                    }
+                }
+            }
+            return;
+        }
+
+        // General AVX2 cell-outer loop: 4-channel YMM tiles in strict ascending `k_base` order.
+        let mut k_base = 0usize;
+        while k_base < k_outputs {
+            let n = (k_outputs - k_base).min(4);
+            accumulate_oblivious_cell_tile4_with_missing(
+                c_bin,
+                c_cnt,
+                level_bin_cnt,
+                k_fin,
+                k_outputs,
+                k_base,
+                n,
+                cell_count,
+                c_miss_cnt,
+                parent_sums,
+                parent_gains,
+                eff_min_samples,
+                min_child_weight,
+                reg_lambda,
+                bin_gains_dl,
+                bin_split_any_dl,
+                bin_gains_dr,
+                bin_split_any_dr,
+            );
             k_base += n;
         }
     }
@@ -9323,6 +10338,1392 @@ mod simd_avx512 {
             k_base += n;
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,avx512vl,avx512dq")]
+    fn accumulate_oblivious_cell_k7_with_missing(
+        c_bin: &[HistBin],
+        c_cnt: &[u32],
+        level_bin_cnt: &[u32],
+        k_fin: usize,
+        cell_count: u32,
+        c_miss_cnt: u32,
+        parent_sums: &[HistBin],
+        parent_gains: &[f64],
+        eff_min_samples: u32,
+        min_child_weight: f64,
+        reg_lambda: f64,
+        bin_gains_dl: &mut [f64],
+        bin_split_any_dl: &mut [u8],
+        bin_gains_dr: &mut [f64],
+        bin_split_any_dr: &mut [u8],
+    ) {
+        let mb = k_fin;
+        let n_cuts = k_fin - 1;
+        let last_fin = k_fin - 1;
+        let miss_base = mb * 7;
+        let (pg, ph) = load_hist_soa8(parent_sums, 0, 7);
+        let p_gain = load_f64_partial8(parent_gains, 0, 7);
+        let (mg, mh) = load_hist_soa8(c_bin, miss_base, 7);
+        let mut gl = _mm512_setzero_pd();
+        let mut hl = _mm512_setzero_pd();
+        let mut fin_nl = 0u32;
+        let mut exhausted_right = false;
+
+        if c_miss_cnt == 0 {
+            let mut prev_dg = [0.0_f64; 8];
+            let mut prev_vm: __mmask8 = 0;
+            let mut have_cached = false;
+
+            for t in 0..n_cuts {
+                let cnt = c_cnt[t];
+                if cnt > 0 {
+                    fin_nl = fin_nl.saturating_add(cnt);
+                    let (bg, bh) = load_hist_soa8(c_bin, t * 7, 7);
+                    gl = _mm512_add_pd(gl, bg);
+                    hl = _mm512_add_pd(hl, bh);
+                    have_cached = false;
+                    if fin_nl < eff_min_samples {
+                        continue;
+                    }
+                    let Some(nr) = cell_count.checked_sub(fin_nl) else {
+                        exhausted_right = true;
+                        break;
+                    };
+                    if nr < eff_min_samples {
+                        exhausted_right = true;
+                        break;
+                    }
+                } else {
+                    if level_bin_cnt[t] == 0 || fin_nl < eff_min_samples {
+                        continue;
+                    }
+                    if have_cached {
+                        if prev_vm != 0 {
+                            bin_split_any_dl[t] = 1;
+                            bin_split_any_dr[t] = 1;
+                            let (acc_dl, _) =
+                                sum_masked_8(bin_gains_dl[t], prev_vm, 0x7F, &prev_dg, 7);
+                            let (acc_dr, _) =
+                                sum_masked_8(bin_gains_dr[t], prev_vm, 0x7F, &prev_dg, 7);
+                            bin_gains_dl[t] = acc_dl;
+                            bin_gains_dr[t] = acc_dr;
+                        }
+                        continue;
+                    }
+                }
+
+                let (vm, dg) = eval_8_channels_guarded(
+                    gl,
+                    hl,
+                    pg,
+                    ph,
+                    p_gain,
+                    0x7F,
+                    7,
+                    c_bin,
+                    c_cnt,
+                    7,
+                    0,
+                    t + 1,
+                    k_fin,
+                    None,
+                    min_child_weight,
+                    reg_lambda,
+                );
+                prev_dg = dg;
+                prev_vm = vm;
+                have_cached = true;
+                if vm != 0 {
+                    bin_split_any_dl[t] = 1;
+                    bin_split_any_dr[t] = 1;
+                    let (acc_dl, _) = sum_masked_8(bin_gains_dl[t], vm, 0x7F, &dg, 7);
+                    let (acc_dr, _) = sum_masked_8(bin_gains_dr[t], vm, 0x7F, &dg, 7);
+                    bin_gains_dl[t] = acc_dl;
+                    bin_gains_dr[t] = acc_dr;
+                }
+            }
+        } else {
+            let mut prev_dg_dl = [0.0_f64; 8];
+            let mut prev_vm_dl: __mmask8 = 0;
+            let mut have_cached_dl = false;
+            let mut prev_dg_dr = [0.0_f64; 8];
+            let mut prev_vm_dr: __mmask8 = 0;
+            let mut have_cached_dr = false;
+
+            for t in 0..n_cuts {
+                let cnt = c_cnt[t];
+                if cnt > 0 {
+                    fin_nl = fin_nl.saturating_add(cnt);
+                    let (bg, bh) = load_hist_soa8(c_bin, t * 7, 7);
+                    gl = _mm512_add_pd(gl, bg);
+                    hl = _mm512_add_pd(hl, bh);
+                    have_cached_dl = false;
+                    have_cached_dr = false;
+                } else if level_bin_cnt[t] == 0 {
+                    continue;
+                }
+
+                let Some(nr_dr) = cell_count.checked_sub(fin_nl) else {
+                    exhausted_right = true;
+                    break;
+                };
+                if nr_dr < eff_min_samples {
+                    exhausted_right = true;
+                    break;
+                }
+
+                let nl_dl = fin_nl.saturating_add(c_miss_cnt);
+                if nl_dl >= eff_min_samples
+                    && cell_count
+                        .checked_sub(nl_dl)
+                        .is_some_and(|nr_dl| nr_dl >= eff_min_samples)
+                {
+                    if have_cached_dl {
+                        if prev_vm_dl != 0 {
+                            bin_split_any_dl[t] = 1;
+                            let (acc, _) =
+                                sum_masked_8(bin_gains_dl[t], prev_vm_dl, 0x7F, &prev_dg_dl, 7);
+                            bin_gains_dl[t] = acc;
+                        }
+                    } else {
+                        let (vm, dg) = eval_8_channels_guarded(
+                            _mm512_add_pd(gl, mg),
+                            _mm512_add_pd(hl, mh),
+                            pg,
+                            ph,
+                            p_gain,
+                            0x7F,
+                            7,
+                            c_bin,
+                            c_cnt,
+                            7,
+                            0,
+                            t + 1,
+                            k_fin,
+                            None,
+                            min_child_weight,
+                            reg_lambda,
+                        );
+                        prev_dg_dl = dg;
+                        prev_vm_dl = vm;
+                        have_cached_dl = true;
+                        if vm != 0 {
+                            bin_split_any_dl[t] = 1;
+                            let (acc, _) = sum_masked_8(bin_gains_dl[t], vm, 0x7F, &dg, 7);
+                            bin_gains_dl[t] = acc;
+                        }
+                    }
+                }
+
+                if fin_nl >= eff_min_samples {
+                    if have_cached_dr {
+                        if prev_vm_dr != 0 {
+                            bin_split_any_dr[t] = 1;
+                            let (acc, _) =
+                                sum_masked_8(bin_gains_dr[t], prev_vm_dr, 0x7F, &prev_dg_dr, 7);
+                            bin_gains_dr[t] = acc;
+                        }
+                    } else {
+                        let (vm, dg) = eval_8_channels_guarded(
+                            gl,
+                            hl,
+                            pg,
+                            ph,
+                            p_gain,
+                            0x7F,
+                            7,
+                            c_bin,
+                            c_cnt,
+                            7,
+                            0,
+                            t + 1,
+                            k_fin,
+                            Some(miss_base),
+                            min_child_weight,
+                            reg_lambda,
+                        );
+                        prev_dg_dr = dg;
+                        prev_vm_dr = vm;
+                        have_cached_dr = true;
+                        if vm != 0 {
+                            bin_split_any_dr[t] = 1;
+                            let (acc, _) = sum_masked_8(bin_gains_dr[t], vm, 0x7F, &dg, 7);
+                            bin_gains_dr[t] = acc;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !exhausted_right {
+            let cnt = c_cnt[last_fin];
+            if cnt > 0 {
+                fin_nl = fin_nl.saturating_add(cnt);
+                let (bg, bh) = load_hist_soa8(c_bin, last_fin * 7, 7);
+                gl = _mm512_add_pd(gl, bg);
+                hl = _mm512_add_pd(hl, bh);
+            }
+            if fin_nl >= eff_min_samples
+                && cell_count
+                    .checked_sub(fin_nl)
+                    .is_some_and(|nr| nr >= eff_min_samples)
+            {
+                let (vm, dg) =
+                    eval_8_lanes_gain(gl, hl, mg, mh, p_gain, 0x7F, min_child_weight, reg_lambda);
+                if vm != 0 {
+                    bin_split_any_dr[last_fin] = 1;
+                    let (acc, _) = sum_masked_8(bin_gains_dr[last_fin], vm, 0x7F, &dg, 7);
+                    bin_gains_dr[last_fin] = acc;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,avx512vl,avx512dq")]
+    fn accumulate_oblivious_cell_packed_with_missing<const K: usize, const PACK: usize>(
+        c_bin: &[HistBin],
+        c_cnt: &[u32],
+        level_bin_cnt: &[u32],
+        k_fin: usize,
+        cell_count: u32,
+        c_miss_cnt: u32,
+        parent_sums: &[HistBin],
+        parent_gains: &[f64],
+        eff_min_samples: u32,
+        min_child_weight: f64,
+        reg_lambda: f64,
+        bin_gains_dl: &mut [f64],
+        bin_split_any_dl: &mut [u8],
+        bin_gains_dr: &mut [f64],
+        bin_split_any_dr: &mut [u8],
+    ) {
+        let mb = k_fin;
+        let n_cuts = k_fin - 1;
+        let last_fin = k_fin - 1;
+        let miss_base = mb * K;
+
+        let mut pg_arr = [0.0_f64; 8];
+        let mut ph_arr = [0.0_f64; 8];
+        let mut p_gain_arr = [0.0_f64; 8];
+        for s in 0..PACK {
+            for ch in 0..K {
+                pg_arr[s * K + ch] = parent_sums[ch].sum_grad;
+                ph_arr[s * K + ch] = parent_sums[ch].sum_hess;
+                p_gain_arr[s * K + ch] = parent_gains[ch];
+            }
+        }
+        let mut miss_bins = [HistBin::zero(); K];
+        miss_bins.copy_from_slice(&c_bin[miss_base..miss_base + K]);
+
+        let mut ls = [HistBin::zero(); K];
+        let mut fin_nl = 0u32;
+        let mut state_gen = 0usize;
+        let mut exhausted_right = false;
+
+        let mut prev_dg_dl = [0.0_f64; K];
+        let mut prev_vm_dl = 0u8;
+        let mut have_cached_dl = false;
+        let mut prev_dg_dr = [0.0_f64; K];
+        let mut prev_vm_dr = 0u8;
+        let mut have_cached_dr = false;
+
+        let slot_mask = ((1u16 << K) - 1) as u8;
+        let no_missing = c_miss_cnt == 0;
+
+        let mut b_len = 0usize;
+        let mut b_t = [0usize; PACK];
+        let mut b_is_dr = [false; PACK];
+        let mut b_gen = [0usize; PACK];
+        let mut b_gl = [0.0_f64; 8];
+        let mut b_hl = [0.0_f64; 8];
+
+        let apply_slot = |t_idx: usize,
+                          is_dr: bool,
+                          slot_gen: usize,
+                          cur_gen: usize,
+                          m: u8,
+                          slot_dg: &[f64],
+                          bin_gains_dl: &mut [f64],
+                          bin_split_any_dl: &mut [u8],
+                          bin_gains_dr: &mut [f64],
+                          bin_split_any_dr: &mut [u8],
+                          prev_dg_dl: &mut [f64; K],
+                          prev_vm_dl: &mut u8,
+                          have_cached_dl: &mut bool,
+                          prev_dg_dr: &mut [f64; K],
+                          prev_vm_dr: &mut u8,
+                          have_cached_dr: &mut bool| {
+            if no_missing {
+                if m != 0 {
+                    bin_split_any_dl[t_idx] = 1;
+                    bin_split_any_dr[t_idx] = 1;
+                    let mut acc_dl = bin_gains_dl[t_idx];
+                    let mut acc_dr = bin_gains_dr[t_idx];
+                    if m == slot_mask {
+                        for &v in slot_dg.iter().take(K) {
+                            acc_dl += v;
+                            acc_dr += v;
+                        }
+                    } else {
+                        for (ch, &v) in slot_dg.iter().enumerate().take(K) {
+                            if ((m >> ch) & 1) != 0 {
+                                acc_dl += v;
+                                acc_dr += v;
+                            }
+                        }
+                    }
+                    bin_gains_dl[t_idx] = acc_dl;
+                    bin_gains_dr[t_idx] = acc_dr;
+                }
+                if slot_gen == cur_gen {
+                    prev_dg_dl[..K].copy_from_slice(&slot_dg[..K]);
+                    *prev_vm_dl = m;
+                    *have_cached_dl = true;
+                }
+            } else if !is_dr {
+                if m != 0 {
+                    bin_split_any_dl[t_idx] = 1;
+                    let mut acc = bin_gains_dl[t_idx];
+                    if m == slot_mask {
+                        for &v in slot_dg.iter().take(K) {
+                            acc += v;
+                        }
+                    } else {
+                        for (ch, &v) in slot_dg.iter().enumerate().take(K) {
+                            if ((m >> ch) & 1) != 0 {
+                                acc += v;
+                            }
+                        }
+                    }
+                    bin_gains_dl[t_idx] = acc;
+                }
+                if slot_gen == cur_gen {
+                    prev_dg_dl[..K].copy_from_slice(&slot_dg[..K]);
+                    *prev_vm_dl = m;
+                    *have_cached_dl = true;
+                }
+            } else {
+                if m != 0 {
+                    bin_split_any_dr[t_idx] = 1;
+                    let mut acc = bin_gains_dr[t_idx];
+                    if m == slot_mask {
+                        for &v in slot_dg.iter().take(K) {
+                            acc += v;
+                        }
+                    } else {
+                        for (ch, &v) in slot_dg.iter().enumerate().take(K) {
+                            if ((m >> ch) & 1) != 0 {
+                                acc += v;
+                            }
+                        }
+                    }
+                    bin_gains_dr[t_idx] = acc;
+                }
+                if slot_gen == cur_gen {
+                    prev_dg_dr[..K].copy_from_slice(&slot_dg[..K]);
+                    *prev_vm_dr = m;
+                    *have_cached_dr = true;
+                }
+            }
+        };
+
+        let flush = |cnt: usize,
+                     cur_gen: usize,
+                     b_t: &[usize; PACK],
+                     b_is_dr: &[bool; PACK],
+                     b_gen: &[usize; PACK],
+                     b_gl: &[f64; 8],
+                     b_hl: &[f64; 8],
+                     bin_gains_dl: &mut [f64],
+                     bin_split_any_dl: &mut [u8],
+                     bin_gains_dr: &mut [f64],
+                     bin_split_any_dr: &mut [u8],
+                     prev_dg_dl: &mut [f64; K],
+                     prev_vm_dl: &mut u8,
+                     have_cached_dl: &mut bool,
+                     prev_dg_dr: &mut [f64; K],
+                     prev_vm_dr: &mut u8,
+                     have_cached_dr: &mut bool| {
+            let n_lanes = cnt * K;
+            if K == 1 && cnt == 1 {
+                let t_idx = b_t[0];
+                let is_dr = b_is_dr[0];
+                let l_bin = HistBin {
+                    sum_grad: b_gl[0],
+                    sum_hess: b_hl[0],
+                };
+                let p_ch = parent_sums[0];
+                let diff = HistBin::subtract(p_ch, l_bin);
+                let r_miss = (!no_missing && is_dr).then_some(miss_bins[0]);
+                let r_bin = if !super::check_bin_cancellation(p_ch, l_bin, diff) {
+                    diff
+                } else {
+                    vector_right_sum_exact_suffix(c_bin, c_cnt, 1, 0, t_idx + 1, k_fin, r_miss)
+                };
+                let (m, dg_arr) = if let Some(dg_val) = super::eval_channel_unconstrained_delta(
+                    l_bin,
+                    r_bin,
+                    parent_gains[0],
+                    min_child_weight,
+                    reg_lambda,
+                ) {
+                    (1u8, [dg_val])
+                } else {
+                    (0u8, [0.0])
+                };
+                apply_slot(
+                    t_idx,
+                    is_dr,
+                    b_gen[0],
+                    cur_gen,
+                    m,
+                    &dg_arr,
+                    bin_gains_dl,
+                    bin_split_any_dl,
+                    bin_gains_dr,
+                    bin_split_any_dr,
+                    prev_dg_dl,
+                    prev_vm_dl,
+                    have_cached_dl,
+                    prev_dg_dr,
+                    prev_vm_dr,
+                    have_cached_dr,
+                );
+                return;
+            }
+            if n_lanes <= 4 {
+                let active4 = (1i32 << n_lanes) - 1;
+                let pg4 = load_f64x4(&[pg_arr[0], pg_arr[1], pg_arr[2], pg_arr[3]]);
+                let ph4 = load_f64x4(&[ph_arr[0], ph_arr[1], ph_arr[2], ph_arr[3]]);
+                let p_gain4 =
+                    load_f64x4(&[p_gain_arr[0], p_gain_arr[1], p_gain_arr[2], p_gain_arr[3]]);
+                let gl4 = load_f64x4(&[b_gl[0], b_gl[1], b_gl[2], b_gl[3]]);
+                let hl4 = load_f64x4(&[b_hl[0], b_hl[1], b_hl[2], b_hl[3]]);
+                let mut gr4 = _mm256_sub_pd(pg4, gl4);
+                let mut hr4 = _mm256_sub_pd(ph4, hl4);
+                let ok4 = fast_cancel_ok_4_256(pg4, ph4, gl4, gr4, hr4);
+                let bad4 = (!ok4) & active4;
+                if bad4 != 0 {
+                    let mut gr_a = [0.0; 4];
+                    let mut hr_a = [0.0; 4];
+                    store_f64x4(&mut gr_a, gr4);
+                    store_f64x4(&mut hr_a, hr4);
+                    let mut fixed = false;
+                    for (slot, &t_slot) in b_t.iter().enumerate().take(cnt) {
+                        let is_dr = b_is_dr[slot];
+                        for (ch, &p_ch) in parent_sums.iter().enumerate().take(K) {
+                            let lane = slot * K + ch;
+                            if ((bad4 >> lane) & 1) != 0 {
+                                let l_bin = HistBin {
+                                    sum_grad: b_gl[lane],
+                                    sum_hess: b_hl[lane],
+                                };
+                                let d_bin = HistBin {
+                                    sum_grad: gr_a[lane],
+                                    sum_hess: hr_a[lane],
+                                };
+                                if check_bin_cancellation_exact(p_ch, l_bin, d_bin) {
+                                    let r_miss = (!no_missing && is_dr).then_some(miss_bins[ch]);
+                                    let exact = vector_right_sum_exact_suffix(
+                                        c_bin,
+                                        c_cnt,
+                                        K,
+                                        ch,
+                                        t_slot + 1,
+                                        k_fin,
+                                        r_miss,
+                                    );
+                                    gr_a[lane] = exact.sum_grad;
+                                    hr_a[lane] = exact.sum_hess;
+                                    fixed = true;
+                                }
+                            }
+                        }
+                    }
+                    if fixed {
+                        gr4 = load_f64x4(&gr_a);
+                        hr4 = load_f64x4(&hr_a);
+                    }
+                }
+                let (vm4, dg4) = eval_4_lanes_gain_256(
+                    gl4,
+                    hl4,
+                    gr4,
+                    hr4,
+                    p_gain4,
+                    active4,
+                    min_child_weight,
+                    reg_lambda,
+                );
+                let vm = vm4 as u8;
+                for slot in 0..cnt {
+                    let m = (vm >> (slot * K)) & slot_mask;
+                    apply_slot(
+                        b_t[slot],
+                        b_is_dr[slot],
+                        b_gen[slot],
+                        cur_gen,
+                        m,
+                        &dg4[slot * K..slot * K + K],
+                        bin_gains_dl,
+                        bin_split_any_dl,
+                        bin_gains_dr,
+                        bin_split_any_dr,
+                        prev_dg_dl,
+                        prev_vm_dl,
+                        have_cached_dl,
+                        prev_dg_dr,
+                        prev_vm_dr,
+                        have_cached_dr,
+                    );
+                }
+                return;
+            }
+
+            let pg_rep = load_f64x8(&pg_arr);
+            let ph_rep = load_f64x8(&ph_arr);
+            let p_gain_rep = load_f64x8(&p_gain_arr);
+            let active = ((1u16 << n_lanes) - 1) as __mmask8;
+            let gl = load_f64x8(b_gl);
+            let hl = load_f64x8(b_hl);
+            let mut gr = _mm512_sub_pd(pg_rep, gl);
+            let mut hr = _mm512_sub_pd(ph_rep, hl);
+            let ok = fast_cancel_ok_8(pg_rep, ph_rep, gl, gr, hr);
+            let bad = (!ok) & active;
+            if bad != 0 {
+                let mut gr_a = [0.0; 8];
+                let mut hr_a = [0.0; 8];
+                store_f64x8(&mut gr_a, gr);
+                store_f64x8(&mut hr_a, hr);
+                let mut fixed = false;
+                for (slot, &t_slot) in b_t.iter().enumerate().take(cnt) {
+                    let is_dr = b_is_dr[slot];
+                    for (ch, &p_ch) in parent_sums.iter().enumerate().take(K) {
+                        let lane = slot * K + ch;
+                        if ((bad >> lane) & 1) != 0 {
+                            let l_bin = HistBin {
+                                sum_grad: b_gl[lane],
+                                sum_hess: b_hl[lane],
+                            };
+                            let d_bin = HistBin {
+                                sum_grad: gr_a[lane],
+                                sum_hess: hr_a[lane],
+                            };
+                            if check_bin_cancellation_exact(p_ch, l_bin, d_bin) {
+                                let r_miss = (!no_missing && is_dr).then_some(miss_bins[ch]);
+                                let exact = vector_right_sum_exact_suffix(
+                                    c_bin,
+                                    c_cnt,
+                                    K,
+                                    ch,
+                                    t_slot + 1,
+                                    k_fin,
+                                    r_miss,
+                                );
+                                gr_a[lane] = exact.sum_grad;
+                                hr_a[lane] = exact.sum_hess;
+                                fixed = true;
+                            }
+                        }
+                    }
+                }
+                if fixed {
+                    gr = load_f64x8(&gr_a);
+                    hr = load_f64x8(&hr_a);
+                }
+            }
+            let (vm, dg) = eval_8_lanes_gain(
+                gl,
+                hl,
+                gr,
+                hr,
+                p_gain_rep,
+                active,
+                min_child_weight,
+                reg_lambda,
+            );
+            for slot in 0..cnt {
+                let m = (vm >> (slot * K)) & slot_mask;
+                apply_slot(
+                    b_t[slot],
+                    b_is_dr[slot],
+                    b_gen[slot],
+                    cur_gen,
+                    m,
+                    &dg[slot * K..slot * K + K],
+                    bin_gains_dl,
+                    bin_split_any_dl,
+                    bin_gains_dr,
+                    bin_split_any_dr,
+                    prev_dg_dl,
+                    prev_vm_dl,
+                    have_cached_dl,
+                    prev_dg_dr,
+                    prev_vm_dr,
+                    have_cached_dr,
+                );
+            }
+        };
+
+        if no_missing {
+            for t in 0..n_cuts {
+                let cnt = c_cnt[t];
+                if cnt > 0 {
+                    fin_nl = fin_nl.saturating_add(cnt);
+                    let bo = t * K;
+                    for ch in 0..K {
+                        ls[ch].add_assign(c_bin[bo + ch]);
+                    }
+                    state_gen += 1;
+                    have_cached_dl = false;
+                    if fin_nl < eff_min_samples {
+                        continue;
+                    }
+                    let Some(nr) = cell_count.checked_sub(fin_nl) else {
+                        exhausted_right = true;
+                        break;
+                    };
+                    if nr < eff_min_samples {
+                        exhausted_right = true;
+                        break;
+                    }
+                    b_t[b_len] = t;
+                    b_is_dr[b_len] = false;
+                    b_gen[b_len] = state_gen;
+                    for ch in 0..K {
+                        b_gl[b_len * K + ch] = ls[ch].sum_grad;
+                        b_hl[b_len * K + ch] = ls[ch].sum_hess;
+                    }
+                    b_len += 1;
+                    if b_len == PACK {
+                        flush(
+                            PACK,
+                            state_gen,
+                            &b_t,
+                            &b_is_dr,
+                            &b_gen,
+                            &b_gl,
+                            &b_hl,
+                            bin_gains_dl,
+                            bin_split_any_dl,
+                            bin_gains_dr,
+                            bin_split_any_dr,
+                            &mut prev_dg_dl,
+                            &mut prev_vm_dl,
+                            &mut have_cached_dl,
+                            &mut prev_dg_dr,
+                            &mut prev_vm_dr,
+                            &mut have_cached_dr,
+                        );
+                        b_len = 0;
+                    }
+                } else {
+                    if level_bin_cnt[t] == 0 || fin_nl < eff_min_samples {
+                        continue;
+                    }
+                    if b_len > 0 {
+                        flush(
+                            b_len,
+                            state_gen,
+                            &b_t,
+                            &b_is_dr,
+                            &b_gen,
+                            &b_gl,
+                            &b_hl,
+                            bin_gains_dl,
+                            bin_split_any_dl,
+                            bin_gains_dr,
+                            bin_split_any_dr,
+                            &mut prev_dg_dl,
+                            &mut prev_vm_dl,
+                            &mut have_cached_dl,
+                            &mut prev_dg_dr,
+                            &mut prev_vm_dr,
+                            &mut have_cached_dr,
+                        );
+                        b_len = 0;
+                    }
+                    if have_cached_dl && prev_vm_dl != 0 {
+                        bin_split_any_dl[t] = 1;
+                        bin_split_any_dr[t] = 1;
+                        let mut acc_dl = bin_gains_dl[t];
+                        let mut acc_dr = bin_gains_dr[t];
+                        if prev_vm_dl == slot_mask {
+                            for &v in &prev_dg_dl {
+                                acc_dl += v;
+                                acc_dr += v;
+                            }
+                        } else {
+                            for (ch, &v) in prev_dg_dl.iter().enumerate() {
+                                if ((prev_vm_dl >> ch) & 1) != 0 {
+                                    acc_dl += v;
+                                    acc_dr += v;
+                                }
+                            }
+                        }
+                        bin_gains_dl[t] = acc_dl;
+                        bin_gains_dr[t] = acc_dr;
+                    }
+                }
+            }
+        } else {
+            for t in 0..n_cuts {
+                let cnt = c_cnt[t];
+                if cnt > 0 {
+                    fin_nl = fin_nl.saturating_add(cnt);
+                    let bo = t * K;
+                    for ch in 0..K {
+                        ls[ch].add_assign(c_bin[bo + ch]);
+                    }
+                    state_gen += 1;
+                    have_cached_dl = false;
+                    have_cached_dr = false;
+                } else if level_bin_cnt[t] == 0 {
+                    continue;
+                }
+
+                let Some(nr_dr) = cell_count.checked_sub(fin_nl) else {
+                    exhausted_right = true;
+                    break;
+                };
+                if nr_dr < eff_min_samples {
+                    exhausted_right = true;
+                    break;
+                }
+
+                let nl_dl = fin_nl.saturating_add(c_miss_cnt);
+                let dl_ok = nl_dl >= eff_min_samples
+                    && cell_count
+                        .checked_sub(nl_dl)
+                        .is_some_and(|nr_dl| nr_dl >= eff_min_samples);
+                let dr_ok = fin_nl >= eff_min_samples;
+
+                if cnt == 0 && b_len > 0 {
+                    flush(
+                        b_len,
+                        state_gen,
+                        &b_t,
+                        &b_is_dr,
+                        &b_gen,
+                        &b_gl,
+                        &b_hl,
+                        bin_gains_dl,
+                        bin_split_any_dl,
+                        bin_gains_dr,
+                        bin_split_any_dr,
+                        &mut prev_dg_dl,
+                        &mut prev_vm_dl,
+                        &mut have_cached_dl,
+                        &mut prev_dg_dr,
+                        &mut prev_vm_dr,
+                        &mut have_cached_dr,
+                    );
+                    b_len = 0;
+                }
+
+                if dl_ok {
+                    if cnt == 0 && have_cached_dl {
+                        if prev_vm_dl != 0 {
+                            bin_split_any_dl[t] = 1;
+                            let mut acc = bin_gains_dl[t];
+                            if prev_vm_dl == slot_mask {
+                                for &v in &prev_dg_dl {
+                                    acc += v;
+                                }
+                            } else {
+                                for (ch, &v) in prev_dg_dl.iter().enumerate() {
+                                    if ((prev_vm_dl >> ch) & 1) != 0 {
+                                        acc += v;
+                                    }
+                                }
+                            }
+                            bin_gains_dl[t] = acc;
+                        }
+                    } else {
+                        b_t[b_len] = t;
+                        b_is_dr[b_len] = false;
+                        b_gen[b_len] = state_gen;
+                        for ch in 0..K {
+                            b_gl[b_len * K + ch] = ls[ch].sum_grad + miss_bins[ch].sum_grad;
+                            b_hl[b_len * K + ch] = ls[ch].sum_hess + miss_bins[ch].sum_hess;
+                        }
+                        b_len += 1;
+                        if b_len == PACK {
+                            flush(
+                                PACK,
+                                state_gen,
+                                &b_t,
+                                &b_is_dr,
+                                &b_gen,
+                                &b_gl,
+                                &b_hl,
+                                bin_gains_dl,
+                                bin_split_any_dl,
+                                bin_gains_dr,
+                                bin_split_any_dr,
+                                &mut prev_dg_dl,
+                                &mut prev_vm_dl,
+                                &mut have_cached_dl,
+                                &mut prev_dg_dr,
+                                &mut prev_vm_dr,
+                                &mut have_cached_dr,
+                            );
+                            b_len = 0;
+                        }
+                    }
+                }
+
+                if dr_ok {
+                    if cnt == 0 && have_cached_dr {
+                        if prev_vm_dr != 0 {
+                            bin_split_any_dr[t] = 1;
+                            let mut acc = bin_gains_dr[t];
+                            if prev_vm_dr == slot_mask {
+                                for &v in &prev_dg_dr {
+                                    acc += v;
+                                }
+                            } else {
+                                for (ch, &v) in prev_dg_dr.iter().enumerate() {
+                                    if ((prev_vm_dr >> ch) & 1) != 0 {
+                                        acc += v;
+                                    }
+                                }
+                            }
+                            bin_gains_dr[t] = acc;
+                        }
+                    } else {
+                        b_t[b_len] = t;
+                        b_is_dr[b_len] = true;
+                        b_gen[b_len] = state_gen;
+                        for ch in 0..K {
+                            b_gl[b_len * K + ch] = ls[ch].sum_grad;
+                            b_hl[b_len * K + ch] = ls[ch].sum_hess;
+                        }
+                        b_len += 1;
+                        if b_len == PACK {
+                            flush(
+                                PACK,
+                                state_gen,
+                                &b_t,
+                                &b_is_dr,
+                                &b_gen,
+                                &b_gl,
+                                &b_hl,
+                                bin_gains_dl,
+                                bin_split_any_dl,
+                                bin_gains_dr,
+                                bin_split_any_dr,
+                                &mut prev_dg_dl,
+                                &mut prev_vm_dl,
+                                &mut have_cached_dl,
+                                &mut prev_dg_dr,
+                                &mut prev_vm_dr,
+                                &mut have_cached_dr,
+                            );
+                            b_len = 0;
+                        }
+                    }
+                }
+            }
+        }
+
+        if b_len > 0 {
+            flush(
+                b_len,
+                state_gen,
+                &b_t,
+                &b_is_dr,
+                &b_gen,
+                &b_gl,
+                &b_hl,
+                bin_gains_dl,
+                bin_split_any_dl,
+                bin_gains_dr,
+                bin_split_any_dr,
+                &mut prev_dg_dl,
+                &mut prev_vm_dl,
+                &mut have_cached_dl,
+                &mut prev_dg_dr,
+                &mut prev_vm_dr,
+                &mut have_cached_dr,
+            );
+        }
+
+        // Boundary `{all finite} vs {NaN}` cut at `last_fin = k_fin - 1`, `default_left = false`.
+        if !exhausted_right {
+            let cnt = c_cnt[last_fin];
+            if cnt > 0 {
+                fin_nl = fin_nl.saturating_add(cnt);
+                let bo = last_fin * K;
+                for ch in 0..K {
+                    ls[ch].add_assign(c_bin[bo + ch]);
+                }
+            }
+            if fin_nl >= eff_min_samples
+                && cell_count
+                    .checked_sub(fin_nl)
+                    .is_some_and(|nr| nr >= eff_min_samples)
+            {
+                if K == 1 {
+                    if let Some(dg_val) = super::eval_channel_unconstrained_delta(
+                        ls[0],
+                        miss_bins[0],
+                        parent_gains[0],
+                        min_child_weight,
+                        reg_lambda,
+                    ) {
+                        bin_split_any_dr[last_fin] = 1;
+                        bin_gains_dr[last_fin] += dg_val;
+                    }
+                } else {
+                    let mut gl_a = [0.0_f64; 4];
+                    let mut hl_a = [0.0_f64; 4];
+                    let mut gr_a = [0.0_f64; 4];
+                    let mut hr_a = [0.0_f64; 4];
+                    let mut pg_a = [0.0_f64; 4];
+                    for ch in 0..K {
+                        gl_a[ch] = ls[ch].sum_grad;
+                        hl_a[ch] = ls[ch].sum_hess;
+                        gr_a[ch] = miss_bins[ch].sum_grad;
+                        hr_a[ch] = miss_bins[ch].sum_hess;
+                        pg_a[ch] = parent_gains[ch];
+                    }
+                    let active4 = (1i32 << K) - 1;
+                    let (vm4, dg4) = eval_4_lanes_gain_256(
+                        load_f64x4(&gl_a),
+                        load_f64x4(&hl_a),
+                        load_f64x4(&gr_a),
+                        load_f64x4(&hr_a),
+                        load_f64x4(&pg_a),
+                        active4,
+                        min_child_weight,
+                        reg_lambda,
+                    );
+                    if vm4 != 0 {
+                        bin_split_any_dr[last_fin] = 1;
+                        let mut acc = bin_gains_dr[last_fin];
+                        for (ch, &v) in dg4.iter().enumerate().take(K) {
+                            if ((vm4 >> ch) & 1) != 0 {
+                                acc += v;
+                            }
+                        }
+                        bin_gains_dr[last_fin] = acc;
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,avx512vl,avx512dq")]
+    pub(super) fn accumulate_oblivious_cell_gains_with_missing(
+        c_bin: &[HistBin],
+        c_cnt: &[u32],
+        level_bin_cnt: &[u32],
+        k_fin: usize,
+        k_outputs: usize,
+        cell_count: u32,
+        parent_sums: &[HistBin],
+        parent_gains: &[f64],
+        min_child_samples: u32,
+        min_child_weight: f64,
+        reg_lambda: f64,
+        bin_gains_dl: &mut [f64],
+        bin_split_any_dl: &mut [u8],
+        bin_gains_dr: &mut [f64],
+        bin_split_any_dr: &mut [u8],
+    ) {
+        let eff_min_samples = min_child_samples.max(1);
+        if k_fin == 0 || cell_count < eff_min_samples.saturating_mul(2) {
+            return;
+        }
+        let mb = k_fin;
+        let c_miss_cnt = c_cnt[mb];
+        let Some(c_fin_cnt) = cell_count.checked_sub(c_miss_cnt) else {
+            return;
+        };
+        if c_fin_cnt < eff_min_samples {
+            return;
+        }
+
+        match k_outputs {
+            1 => {
+                accumulate_oblivious_cell_packed_with_missing::<1, 8>(
+                    c_bin,
+                    c_cnt,
+                    level_bin_cnt,
+                    k_fin,
+                    cell_count,
+                    c_miss_cnt,
+                    parent_sums,
+                    parent_gains,
+                    eff_min_samples,
+                    min_child_weight,
+                    reg_lambda,
+                    bin_gains_dl,
+                    bin_split_any_dl,
+                    bin_gains_dr,
+                    bin_split_any_dr,
+                );
+                return;
+            }
+            2 => {
+                accumulate_oblivious_cell_packed_with_missing::<2, 4>(
+                    c_bin,
+                    c_cnt,
+                    level_bin_cnt,
+                    k_fin,
+                    cell_count,
+                    c_miss_cnt,
+                    parent_sums,
+                    parent_gains,
+                    eff_min_samples,
+                    min_child_weight,
+                    reg_lambda,
+                    bin_gains_dl,
+                    bin_split_any_dl,
+                    bin_gains_dr,
+                    bin_split_any_dr,
+                );
+                return;
+            }
+            3 => {
+                accumulate_oblivious_cell_packed_with_missing::<3, 2>(
+                    c_bin,
+                    c_cnt,
+                    level_bin_cnt,
+                    k_fin,
+                    cell_count,
+                    c_miss_cnt,
+                    parent_sums,
+                    parent_gains,
+                    eff_min_samples,
+                    min_child_weight,
+                    reg_lambda,
+                    bin_gains_dl,
+                    bin_split_any_dl,
+                    bin_gains_dr,
+                    bin_split_any_dr,
+                );
+                return;
+            }
+            4 => {
+                accumulate_oblivious_cell_packed_with_missing::<4, 2>(
+                    c_bin,
+                    c_cnt,
+                    level_bin_cnt,
+                    k_fin,
+                    cell_count,
+                    c_miss_cnt,
+                    parent_sums,
+                    parent_gains,
+                    eff_min_samples,
+                    min_child_weight,
+                    reg_lambda,
+                    bin_gains_dl,
+                    bin_split_any_dl,
+                    bin_gains_dr,
+                    bin_split_any_dr,
+                );
+                return;
+            }
+            7 => {
+                accumulate_oblivious_cell_k7_with_missing(
+                    c_bin,
+                    c_cnt,
+                    level_bin_cnt,
+                    k_fin,
+                    cell_count,
+                    c_miss_cnt,
+                    parent_sums,
+                    parent_gains,
+                    eff_min_samples,
+                    min_child_weight,
+                    reg_lambda,
+                    bin_gains_dl,
+                    bin_split_any_dl,
+                    bin_gains_dr,
+                    bin_split_any_dr,
+                );
+                return;
+            }
+            _ => {}
+        }
+
+        // General AVX-512 cell-outer loop: 8-channel ZMM tiles for `n >= 5`, delegating `n <= 4`
+        // tails (e.g. `16..20` of `K = 20`) to 256-bit YMM for 100% divider lane utilization.
+        let n_cuts = k_fin - 1;
+        let last_fin = k_fin - 1;
+        let miss_base = mb * k_outputs;
+        let mut k_base = 0usize;
+        while k_base < k_outputs {
+            let n = (k_outputs - k_base).min(8);
+            if n <= 4 {
+                super::simd_avx2::accumulate_oblivious_cell_tile4_with_missing(
+                    c_bin,
+                    c_cnt,
+                    level_bin_cnt,
+                    k_fin,
+                    k_outputs,
+                    k_base,
+                    n,
+                    cell_count,
+                    c_miss_cnt,
+                    parent_sums,
+                    parent_gains,
+                    eff_min_samples,
+                    min_child_weight,
+                    reg_lambda,
+                    bin_gains_dl,
+                    bin_split_any_dl,
+                    bin_gains_dr,
+                    bin_split_any_dr,
+                );
+                k_base += n;
+                continue;
+            }
+
+            let active = ((1u16 << n) - 1) as __mmask8;
+            let (pg, ph) = load_hist_soa8(parent_sums, k_base, n);
+            let p_gain = load_f64_partial8(parent_gains, k_base, n);
+            let (mg, mh) = load_hist_soa8(c_bin, miss_base + k_base, n);
+            let mut gl = _mm512_setzero_pd();
+            let mut hl = _mm512_setzero_pd();
+            let mut fin_nl = 0u32;
+            let mut exhausted_right = false;
+
+            if c_miss_cnt == 0 {
+                let mut prev_dg = [0.0_f64; 8];
+                let mut prev_vm: __mmask8 = 0;
+                let mut have_cached = false;
+
+                for t in 0..n_cuts {
+                    let cnt = c_cnt[t];
+                    if cnt > 0 {
+                        fin_nl = fin_nl.saturating_add(cnt);
+                        let (bg, bh) = load_hist_soa8(c_bin, t * k_outputs + k_base, n);
+                        gl = _mm512_add_pd(gl, bg);
+                        hl = _mm512_add_pd(hl, bh);
+                        have_cached = false;
+                        if fin_nl < eff_min_samples {
+                            continue;
+                        }
+                        let Some(nr) = cell_count.checked_sub(fin_nl) else {
+                            exhausted_right = true;
+                            break;
+                        };
+                        if nr < eff_min_samples {
+                            exhausted_right = true;
+                            break;
+                        }
+                    } else {
+                        if level_bin_cnt[t] == 0 || fin_nl < eff_min_samples {
+                            continue;
+                        }
+                        if have_cached {
+                            if prev_vm != 0 {
+                                bin_split_any_dl[t] = 1;
+                                bin_split_any_dr[t] = 1;
+                                let (acc_dl, _) =
+                                    sum_masked_8(bin_gains_dl[t], prev_vm, active, &prev_dg, n);
+                                let (acc_dr, _) =
+                                    sum_masked_8(bin_gains_dr[t], prev_vm, active, &prev_dg, n);
+                                bin_gains_dl[t] = acc_dl;
+                                bin_gains_dr[t] = acc_dr;
+                            }
+                            continue;
+                        }
+                    }
+
+                    let (vm, dg) = eval_8_channels_guarded(
+                        gl,
+                        hl,
+                        pg,
+                        ph,
+                        p_gain,
+                        active,
+                        n,
+                        c_bin,
+                        c_cnt,
+                        k_outputs,
+                        k_base,
+                        t + 1,
+                        k_fin,
+                        None,
+                        min_child_weight,
+                        reg_lambda,
+                    );
+                    prev_dg = dg;
+                    prev_vm = vm;
+                    have_cached = true;
+                    if vm != 0 {
+                        bin_split_any_dl[t] = 1;
+                        bin_split_any_dr[t] = 1;
+                        let (acc_dl, _) = sum_masked_8(bin_gains_dl[t], vm, active, &dg, n);
+                        let (acc_dr, _) = sum_masked_8(bin_gains_dr[t], vm, active, &dg, n);
+                        bin_gains_dl[t] = acc_dl;
+                        bin_gains_dr[t] = acc_dr;
+                    }
+                }
+            } else {
+                let mut prev_dg_dl = [0.0_f64; 8];
+                let mut prev_vm_dl: __mmask8 = 0;
+                let mut have_cached_dl = false;
+                let mut prev_dg_dr = [0.0_f64; 8];
+                let mut prev_vm_dr: __mmask8 = 0;
+                let mut have_cached_dr = false;
+
+                for t in 0..n_cuts {
+                    let cnt = c_cnt[t];
+                    if cnt > 0 {
+                        fin_nl = fin_nl.saturating_add(cnt);
+                        let (bg, bh) = load_hist_soa8(c_bin, t * k_outputs + k_base, n);
+                        gl = _mm512_add_pd(gl, bg);
+                        hl = _mm512_add_pd(hl, bh);
+                        have_cached_dl = false;
+                        have_cached_dr = false;
+                    } else if level_bin_cnt[t] == 0 {
+                        continue;
+                    }
+
+                    let Some(nr_dr) = cell_count.checked_sub(fin_nl) else {
+                        exhausted_right = true;
+                        break;
+                    };
+                    if nr_dr < eff_min_samples {
+                        exhausted_right = true;
+                        break;
+                    }
+
+                    let nl_dl = fin_nl.saturating_add(c_miss_cnt);
+                    if nl_dl >= eff_min_samples
+                        && cell_count
+                            .checked_sub(nl_dl)
+                            .is_some_and(|nr_dl| nr_dl >= eff_min_samples)
+                    {
+                        if have_cached_dl {
+                            if prev_vm_dl != 0 {
+                                bin_split_any_dl[t] = 1;
+                                let (acc, _) = sum_masked_8(
+                                    bin_gains_dl[t],
+                                    prev_vm_dl,
+                                    active,
+                                    &prev_dg_dl,
+                                    n,
+                                );
+                                bin_gains_dl[t] = acc;
+                            }
+                        } else {
+                            let (vm, dg) = eval_8_channels_guarded(
+                                _mm512_add_pd(gl, mg),
+                                _mm512_add_pd(hl, mh),
+                                pg,
+                                ph,
+                                p_gain,
+                                active,
+                                n,
+                                c_bin,
+                                c_cnt,
+                                k_outputs,
+                                k_base,
+                                t + 1,
+                                k_fin,
+                                None,
+                                min_child_weight,
+                                reg_lambda,
+                            );
+                            prev_dg_dl = dg;
+                            prev_vm_dl = vm;
+                            have_cached_dl = true;
+                            if vm != 0 {
+                                bin_split_any_dl[t] = 1;
+                                let (acc, _) = sum_masked_8(bin_gains_dl[t], vm, active, &dg, n);
+                                bin_gains_dl[t] = acc;
+                            }
+                        }
+                    }
+
+                    if fin_nl >= eff_min_samples {
+                        if have_cached_dr {
+                            if prev_vm_dr != 0 {
+                                bin_split_any_dr[t] = 1;
+                                let (acc, _) = sum_masked_8(
+                                    bin_gains_dr[t],
+                                    prev_vm_dr,
+                                    active,
+                                    &prev_dg_dr,
+                                    n,
+                                );
+                                bin_gains_dr[t] = acc;
+                            }
+                        } else {
+                            let (vm, dg) = eval_8_channels_guarded(
+                                gl,
+                                hl,
+                                pg,
+                                ph,
+                                p_gain,
+                                active,
+                                n,
+                                c_bin,
+                                c_cnt,
+                                k_outputs,
+                                k_base,
+                                t + 1,
+                                k_fin,
+                                Some(miss_base),
+                                min_child_weight,
+                                reg_lambda,
+                            );
+                            prev_dg_dr = dg;
+                            prev_vm_dr = vm;
+                            have_cached_dr = true;
+                            if vm != 0 {
+                                bin_split_any_dr[t] = 1;
+                                let (acc, _) = sum_masked_8(bin_gains_dr[t], vm, active, &dg, n);
+                                bin_gains_dr[t] = acc;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !exhausted_right {
+                let cnt = c_cnt[last_fin];
+                if cnt > 0 {
+                    fin_nl = fin_nl.saturating_add(cnt);
+                    let (bg, bh) = load_hist_soa8(c_bin, last_fin * k_outputs + k_base, n);
+                    gl = _mm512_add_pd(gl, bg);
+                    hl = _mm512_add_pd(hl, bh);
+                }
+                if fin_nl >= eff_min_samples
+                    && cell_count
+                        .checked_sub(fin_nl)
+                        .is_some_and(|nr| nr >= eff_min_samples)
+                {
+                    let (vm, dg) = eval_8_lanes_gain(
+                        gl,
+                        hl,
+                        mg,
+                        mh,
+                        p_gain,
+                        active,
+                        min_child_weight,
+                        reg_lambda,
+                    );
+                    if vm != 0 {
+                        bin_split_any_dr[last_fin] = 1;
+                        let (acc, _) = sum_masked_8(bin_gains_dr[last_fin], vm, active, &dg, n);
+                        bin_gains_dr[last_fin] = acc;
+                    }
+                }
+            }
+
+            k_base += n;
+        }
+    }
 }
 
 // ============================================================================
@@ -10895,6 +13296,195 @@ pub fn accumulate_oblivious_cell_unconstrained_gains(
         reg_lambda,
         bin_gains,
         bin_split_any,
+    );
+    Ok(())
+}
+
+/// Cell-outer L1d/L2-resident per-cell gain accumulator for `ObliviousTree` `VectorLeaf`
+/// unconstrained numerical split scanning when `meta.has_missing == true` (`nb == k_fin + 1`,
+/// missing bin at index `mb = k_fin`).
+///
+/// In a single pass over cell `c`'s `(k_fin + 1) * k_outputs` histogram:
+/// - Accumulates interior `default_left = true` split gain deltas for `t in 0..(k_fin - 1)` into
+///   `bin_gains_dl[t]` and sets `bin_split_any_dl[t] = 1`.
+/// - Accumulates interior `default_left = false` split gain deltas for `t in 0..(k_fin - 1)` into
+///   `bin_gains_dr[t]` and sets `bin_split_any_dr[t] = 1`.
+/// - Accumulates the `{all finite} vs {NaN}` boundary cut (`threshold_bin = k_fin - 1`,
+///   `default_left = false`) into `bin_gains_dr[k_fin - 1]` and sets `bin_split_any_dr[k_fin - 1] = 1`.
+#[allow(clippy::too_many_arguments)]
+pub fn accumulate_oblivious_cell_unconstrained_gains_with_missing(
+    c_bin: &[HistBin],
+    c_cnt: &[u32],
+    level_bin_cnt: &[u32],
+    k_fin: usize,
+    k_outputs: usize,
+    cell_count: u32,
+    parent_sums: &[HistBin],
+    parent_gains: &[f64],
+    min_child_samples: u32,
+    min_child_weight: f64,
+    reg_lambda: f64,
+    bin_gains_dl: &mut [f64],
+    bin_split_any_dl: &mut [u8],
+    bin_gains_dr: &mut [f64],
+    bin_split_any_dr: &mut [u8],
+    backend: KernelBackend,
+) -> Result<()> {
+    const CTX: &str = "accumulate_oblivious_cell_unconstrained_gains_with_missing";
+    let resolved = backend.resolve()?;
+    validate_k_outputs(k_outputs)?;
+    if parent_sums.len() < k_outputs {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: k_outputs,
+            actual: parent_sums.len(),
+        });
+    }
+    if parent_gains.len() < k_outputs {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: k_outputs,
+            actual: parent_gains.len(),
+        });
+    }
+    if k_fin == 0 {
+        return Ok(());
+    }
+    let nb = k_fin
+        .checked_add(1)
+        .ok_or_else(|| ArborError::InvalidData {
+            context: CTX,
+            reason: "k_fin + 1 overflow".to_string(),
+        })?;
+    let n_cuts = k_fin - 1;
+    let expected_bins = checked_mul_len(CTX, nb, k_outputs)?;
+    if c_bin.len() < expected_bins {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: expected_bins,
+            actual: c_bin.len(),
+        });
+    }
+    if c_cnt.len() < nb {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: nb,
+            actual: c_cnt.len(),
+        });
+    }
+    if level_bin_cnt.len() < n_cuts {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: n_cuts,
+            actual: level_bin_cnt.len(),
+        });
+    }
+    if bin_gains_dl.len() < n_cuts {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: n_cuts,
+            actual: bin_gains_dl.len(),
+        });
+    }
+    if bin_split_any_dl.len() < n_cuts {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: n_cuts,
+            actual: bin_split_any_dl.len(),
+        });
+    }
+    if bin_gains_dr.len() < k_fin {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: k_fin,
+            actual: bin_gains_dr.len(),
+        });
+    }
+    if bin_split_any_dr.len() < k_fin {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: k_fin,
+            actual: bin_split_any_dr.len(),
+        });
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    match resolved {
+        KernelBackend::Avx512 => {
+            #[allow(unsafe_code)]
+            // SAFETY: Runtime support for avx512f+avx512vl+avx512dq on x86_64 was verified by
+            // `KernelBackend::resolve` immediately prior to this call, and all slice length
+            // invariants (`c_bin >= (k_fin + 1) * k_outputs`, `c_cnt >= k_fin + 1`,
+            // `level_bin_cnt >= k_fin - 1`, `parent_sums/parent_gains >= k_outputs`,
+            // `bin_gains_dl/bin_split_any_dl >= k_fin - 1`, `bin_gains_dr/bin_split_any_dr >= k_fin`)
+            // were validated above.
+            unsafe {
+                simd_avx512::accumulate_oblivious_cell_gains_with_missing(
+                    c_bin,
+                    c_cnt,
+                    level_bin_cnt,
+                    k_fin,
+                    k_outputs,
+                    cell_count,
+                    parent_sums,
+                    parent_gains,
+                    min_child_samples,
+                    min_child_weight,
+                    reg_lambda,
+                    bin_gains_dl,
+                    bin_split_any_dl,
+                    bin_gains_dr,
+                    bin_split_any_dr,
+                );
+            }
+            return Ok(());
+        }
+        KernelBackend::Avx2 => {
+            #[allow(unsafe_code)]
+            // SAFETY: Runtime support for avx2 on x86_64 was verified by
+            // `KernelBackend::resolve` immediately prior to this call, and all slice length
+            // invariants were validated above.
+            unsafe {
+                simd_avx2::accumulate_oblivious_cell_gains_with_missing(
+                    c_bin,
+                    c_cnt,
+                    level_bin_cnt,
+                    k_fin,
+                    k_outputs,
+                    cell_count,
+                    parent_sums,
+                    parent_gains,
+                    min_child_samples,
+                    min_child_weight,
+                    reg_lambda,
+                    bin_gains_dl,
+                    bin_split_any_dl,
+                    bin_gains_dr,
+                    bin_split_any_dr,
+                );
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let _ = resolved;
+    accumulate_oblivious_cell_unconstrained_gains_with_missing_scalar(
+        c_bin,
+        c_cnt,
+        level_bin_cnt,
+        k_fin,
+        k_outputs,
+        cell_count,
+        parent_sums,
+        parent_gains,
+        min_child_samples,
+        min_child_weight,
+        reg_lambda,
+        bin_gains_dl,
+        bin_split_any_dl,
+        bin_gains_dr,
+        bin_split_any_dr,
     );
     Ok(())
 }
@@ -12805,6 +15395,156 @@ mod tests {
                         ref_bg[t].to_bits(),
                         "k=1 flush run_len={run_len} t={t} {bk:?}"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn oblivious_cell_with_missing_packed_flush_and_traps_zero_ulp() {
+        let mut rng = Xoshiro256PlusPlus::from_seed(0x6B01_2026);
+        let mut backends = vec![KernelBackend::Scalar, KernelBackend::Auto];
+        if KernelBackend::Avx2.resolve().is_ok() {
+            backends.push(KernelBackend::Avx2);
+        }
+        if KernelBackend::Avx512.resolve().is_ok() {
+            backends.push(KernelBackend::Avx512);
+        }
+
+        let big = (1u64 << 40) as f64;
+        for &k in &[1usize, 2, 3, 4, 7, 12] {
+            for &k_fin in &[1usize, 2, 7, 11] {
+                let nb = k_fin + 1;
+                let n_cuts = k_fin - 1;
+                for &miss_mode in &[0usize, 1, 2] {
+                    let mut c_bin = vec![HistBin::zero(); nb * k];
+                    let mut c_cnt = vec![0u32; nb];
+                    let mut lvl_cnt = vec![1u32; n_cuts];
+                    if n_cuts >= 4 {
+                        lvl_cnt[2] = 0;
+                    }
+                    let mut p_sums = vec![HistBin::zero(); k];
+                    let mut cell_count = 0u32;
+
+                    for b in 0..k_fin {
+                        // Exercise Trap A (leading empty bins) and Trap B (trailing empty bins).
+                        if (miss_mode == 1 && b == 0 && k_fin >= 3)
+                            || (miss_mode == 2 && b + 1 == k_fin && k_fin >= 3)
+                            || (n_cuts >= 4 && b == 2)
+                        {
+                            continue;
+                        }
+                        let c = 3u32;
+                        c_cnt[b] = c;
+                        cell_count += c;
+                        for ch in 0..k {
+                            let g = if b == 0 && ch == 0 {
+                                1.0
+                            } else {
+                                (rng.next_f64() - 0.5) * 4.0
+                            };
+                            let h = rng.next_f64() * 1.5 + 0.25;
+                            c_bin[b * k + ch] = HistBin {
+                                sum_grad: g,
+                                sum_hess: h,
+                            };
+                            p_sums[ch].add_assign(c_bin[b * k + ch]);
+                        }
+                    }
+                    if miss_mode > 0 {
+                        let mc = 4u32;
+                        c_cnt[k_fin] = mc;
+                        cell_count += mc;
+                        for ch in 0..k {
+                            let g = if miss_mode == 2 && ch == k / 2 {
+                                big
+                            } else {
+                                (rng.next_f64() - 0.5) * 4.0
+                            };
+                            let h = rng.next_f64() * 1.5 + 0.5;
+                            c_bin[k_fin * k + ch] = HistBin {
+                                sum_grad: g,
+                                sum_hess: h,
+                            };
+                            p_sums[ch].add_assign(c_bin[k_fin * k + ch]);
+                        }
+                    }
+                    let p_gains: Vec<f64> = p_sums
+                        .iter()
+                        .map(|p| (p.sum_grad * p.sum_grad) / (p.sum_hess + 1.0))
+                        .collect();
+
+                    let mut ref_dl = vec![0.0_f64; n_cuts];
+                    let mut ref_any_dl = vec![0u8; n_cuts];
+                    let mut ref_dr = vec![0.0_f64; k_fin];
+                    let mut ref_any_dr = vec![0u8; k_fin];
+                    accumulate_oblivious_cell_unconstrained_gains_with_missing(
+                        &c_bin,
+                        &c_cnt,
+                        &lvl_cnt,
+                        k_fin,
+                        k,
+                        cell_count,
+                        &p_sums,
+                        &p_gains,
+                        2,
+                        1e-3,
+                        1.0,
+                        &mut ref_dl,
+                        &mut ref_any_dl,
+                        &mut ref_dr,
+                        &mut ref_any_dr,
+                        KernelBackend::Scalar,
+                    )
+                    .unwrap();
+
+                    for &bk in &backends[1..] {
+                        let mut dl = vec![0.0_f64; n_cuts];
+                        let mut any_dl = vec![0u8; n_cuts];
+                        let mut dr = vec![0.0_f64; k_fin];
+                        let mut any_dr = vec![0u8; k_fin];
+                        accumulate_oblivious_cell_unconstrained_gains_with_missing(
+                            &c_bin,
+                            &c_cnt,
+                            &lvl_cnt,
+                            k_fin,
+                            k,
+                            cell_count,
+                            &p_sums,
+                            &p_gains,
+                            2,
+                            1e-3,
+                            1.0,
+                            &mut dl,
+                            &mut any_dl,
+                            &mut dr,
+                            &mut any_dr,
+                            bk,
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            any_dl, ref_any_dl,
+                            "with_missing any_dl K={k} k_fin={k_fin} mode={miss_mode} {bk:?}"
+                        );
+                        assert_eq!(
+                            any_dr, ref_any_dr,
+                            "with_missing any_dr K={k} k_fin={k_fin} mode={miss_mode} {bk:?}"
+                        );
+                        for t in 0..n_cuts {
+                            assert_eq!(
+                                dl[t].to_bits(),
+                                ref_dl[t].to_bits(),
+                                "with_missing dl K={k} k_fin={k_fin} mode={miss_mode} t={t} {bk:?}"
+                            );
+                        }
+                        for t in 0..k_fin {
+                            assert_eq!(
+                                dr[t].to_bits(),
+                                ref_dr[t].to_bits(),
+                                "with_missing dr K={k} k_fin={k_fin} mode={miss_mode} t={t} {bk:?}"
+                            );
+                        }
+                    }
                 }
             }
         }

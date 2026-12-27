@@ -20,6 +20,7 @@
 //!   `±0.0`, `+2^40 / 1.0 / -2^40` drift, `NaN`, `±inf`)
 //! - `0`-ULP IEEE-754 bit-exact parity across `Scalar`, `Auto`, `Avx2`, and `Avx512`.
 
+use arborsum_core::kernels::vector_hist::accumulate_oblivious_cell_unconstrained_gains_with_missing;
 use arborsum_core::{
     AlignedVec, ArborError, BundledColumn, FeatureColumn, FeatureColumnMeta, FeatureKind, GradHess,
     GradHessF64, GradSample, HistBin, INACTIVE_BUNDLE_BIN_SLOT, KernelBackend, SubtractionStatus,
@@ -2001,4 +2002,1235 @@ fn oracle_scan_and_oblivious_cell_adversarial_scales_and_2_40_drift() {
         assert_eq!(any, vec![0u8; 3]);
         assert!(bg.iter().all(|v| v.to_bits() == 0));
     }
+}
+
+// ============================================================================
+// 6. WP-6B-1: accumulate_oblivious_cell_unconstrained_gains_with_missing
+//    Independent raw-f64 brute-force multi-cell oracle (ZERO shared helpers,
+//    both .sqrt() guarded 0-ULP bit-exact mode & pure unsubtracted suffix mode)
+// ============================================================================
+
+/// Completely standalone multi-cell raw-`f64` oracle for
+/// [`accumulate_oblivious_cell_unconstrained_gains_with_missing`].
+///
+/// Zero helpers are shared with production code: no `HistBin::subtract`, no
+/// `check_bin_cancellation`, and no `have_cached` carry-forward shortcut.
+/// - When `use_guarded_subtraction == true`: evaluates `diff = parent - left` with the exact
+///   `.sqrt()` 3-trigger guard (`oracle_exact_cancelled`), verifying **`0`-ULP `to_bits()` parity**
+///   against `Scalar`/`Auto`/`Avx2`/`Avx512` on every `bin_gains_{dl,dr}[t]` and
+///   `bin_split_any_{dl,dr}[t]`.
+/// - When `use_guarded_subtraction == false`: sums left prefixes and right suffixes purely from
+///   scratch with ZERO subtraction, verifying cancellation immunity on `+2^40 / 1.0 / -2^40` and
+///   `+2^40`-in-`missing_bin` adversarial vectors.
+#[allow(clippy::too_many_arguments)]
+fn oracle_oblivious_level_with_missing_bruteforce(
+    cells_bin: &[Vec<HistBin>],
+    cells_cnt: &[Vec<u32>],
+    cells_parent_sums: &[Vec<HistBin>],
+    cells_parent_gains: &[Vec<f64>],
+    cells_count: &[u32],
+    level_bin_cnt: &[u32],
+    k_fin: usize,
+    k_outputs: usize,
+    min_child_samples: u32,
+    min_child_weight: f64,
+    reg_lambda: f64,
+    init_dl: &[f64],
+    init_any_dl: &[u8],
+    init_dr: &[f64],
+    init_any_dr: &[u8],
+    use_guarded_subtraction: bool,
+) -> (Vec<f64>, Vec<u8>, Vec<f64>, Vec<u8>) {
+    let n_cuts = k_fin.saturating_sub(1);
+    let mut gains_dl = init_dl[..n_cuts].to_vec();
+    let mut any_dl = init_any_dl[..n_cuts].to_vec();
+    let mut gains_dr = init_dr[..k_fin].to_vec();
+    let mut any_dr = init_any_dr[..k_fin].to_vec();
+    let eff_min = min_child_samples.max(1);
+    if k_fin == 0 {
+        return (gains_dl, any_dl, gains_dr, any_dr);
+    }
+    let mb = k_fin;
+
+    let eval_chan = |lg: f64, lh: f64, rg: f64, rh: f64, pg: f64| -> Option<f64> {
+        if !lg.is_finite()
+            || !lh.is_finite()
+            || !rg.is_finite()
+            || !rh.is_finite()
+            || lh <= 0.0
+            || rh <= 0.0
+            || lh < min_child_weight
+            || rh < min_child_weight
+        {
+            return None;
+        }
+        let dl = lh + reg_lambda;
+        let dr = rh + reg_lambda;
+        if dl <= 0.0 || dr <= 0.0 {
+            return None;
+        }
+        if (dl < 1e-150 && !(-lg / dl).is_finite()) || (dr < 1e-150 && !(-rg / dr).is_finite()) {
+            return None;
+        }
+        Some((lg * lg) / dl + (rg * rg) / dr - pg)
+    };
+
+    for c in 0..cells_bin.len() {
+        let cell_count = cells_count[c];
+        if cell_count < eff_min.saturating_mul(2) {
+            continue;
+        }
+        let c_bin = &cells_bin[c];
+        let c_cnt = &cells_cnt[c];
+        let p_sums = &cells_parent_sums[c];
+        let p_gains = &cells_parent_gains[c];
+        let c_miss_cnt = c_cnt[mb];
+
+        // Interior cuts `t in 0..n_cuts`.
+        for t in 0..n_cuts {
+            if c_cnt[t] == 0 && level_bin_cnt[t] == 0 {
+                continue;
+            }
+            let fin_nl: u32 = c_cnt[..=t].iter().copied().sum();
+
+            // Direction 1: `default_left = true`.
+            let nl_dl = fin_nl.saturating_add(c_miss_cnt);
+            if nl_dl >= eff_min
+                && cell_count
+                    .checked_sub(nl_dl)
+                    .is_some_and(|nr_dl| nr_dl >= eff_min)
+            {
+                let mut any_k = false;
+                let mut acc = gains_dl[t];
+                for k in 0..k_outputs {
+                    let mut lg = 0.0_f64;
+                    let mut lh = 0.0_f64;
+                    for b in 0..=t {
+                        if c_cnt[b] > 0 {
+                            lg += c_bin[b * k_outputs + k].sum_grad;
+                            lh += c_bin[b * k_outputs + k].sum_hess;
+                        }
+                    }
+                    if c_miss_cnt > 0 {
+                        lg += c_bin[mb * k_outputs + k].sum_grad;
+                        lh += c_bin[mb * k_outputs + k].sum_hess;
+                    }
+                    let (rg, rh) = if use_guarded_subtraction {
+                        let p = p_sums[k];
+                        let l_bin = HistBin {
+                            sum_grad: lg,
+                            sum_hess: lh,
+                        };
+                        let diff = HistBin {
+                            sum_grad: p.sum_grad - lg,
+                            sum_hess: p.sum_hess - lh,
+                        };
+                        if !oracle_exact_cancelled(p, l_bin, diff) {
+                            (diff.sum_grad, diff.sum_hess)
+                        } else {
+                            let mut sg = 0.0_f64;
+                            let mut sh = 0.0_f64;
+                            for b in (t + 1)..k_fin {
+                                if c_cnt[b] > 0 {
+                                    sg += c_bin[b * k_outputs + k].sum_grad;
+                                    sh += c_bin[b * k_outputs + k].sum_hess;
+                                }
+                            }
+                            (sg, sh)
+                        }
+                    } else {
+                        let mut sg = 0.0_f64;
+                        let mut sh = 0.0_f64;
+                        for b in (t + 1)..k_fin {
+                            if c_cnt[b] > 0 {
+                                sg += c_bin[b * k_outputs + k].sum_grad;
+                                sh += c_bin[b * k_outputs + k].sum_hess;
+                            }
+                        }
+                        (sg, sh)
+                    };
+                    if let Some(dg) = eval_chan(lg, lh, rg, rh, p_gains[k]) {
+                        acc += dg;
+                        any_k = true;
+                    }
+                }
+                if any_k {
+                    any_dl[t] = 1;
+                    gains_dl[t] = acc;
+                }
+            }
+
+            // Direction 2: `default_left = false`.
+            if fin_nl >= eff_min
+                && cell_count
+                    .checked_sub(fin_nl)
+                    .is_some_and(|nr_dr| nr_dr >= eff_min)
+            {
+                let mut any_k = false;
+                let mut acc = gains_dr[t];
+                for k in 0..k_outputs {
+                    let mut lg = 0.0_f64;
+                    let mut lh = 0.0_f64;
+                    for b in 0..=t {
+                        if c_cnt[b] > 0 {
+                            lg += c_bin[b * k_outputs + k].sum_grad;
+                            lh += c_bin[b * k_outputs + k].sum_hess;
+                        }
+                    }
+                    let (rg, rh) = if use_guarded_subtraction {
+                        let p = p_sums[k];
+                        let l_bin = HistBin {
+                            sum_grad: lg,
+                            sum_hess: lh,
+                        };
+                        let diff = HistBin {
+                            sum_grad: p.sum_grad - lg,
+                            sum_hess: p.sum_hess - lh,
+                        };
+                        if !oracle_exact_cancelled(p, l_bin, diff) {
+                            (diff.sum_grad, diff.sum_hess)
+                        } else {
+                            let mut sg = 0.0_f64;
+                            let mut sh = 0.0_f64;
+                            for b in (t + 1)..k_fin {
+                                if c_cnt[b] > 0 {
+                                    sg += c_bin[b * k_outputs + k].sum_grad;
+                                    sh += c_bin[b * k_outputs + k].sum_hess;
+                                }
+                            }
+                            if c_miss_cnt > 0 {
+                                sg += c_bin[mb * k_outputs + k].sum_grad;
+                                sh += c_bin[mb * k_outputs + k].sum_hess;
+                            }
+                            (sg, sh)
+                        }
+                    } else {
+                        let mut sg = 0.0_f64;
+                        let mut sh = 0.0_f64;
+                        for b in (t + 1)..k_fin {
+                            if c_cnt[b] > 0 {
+                                sg += c_bin[b * k_outputs + k].sum_grad;
+                                sh += c_bin[b * k_outputs + k].sum_hess;
+                            }
+                        }
+                        if c_miss_cnt > 0 {
+                            sg += c_bin[mb * k_outputs + k].sum_grad;
+                            sh += c_bin[mb * k_outputs + k].sum_hess;
+                        }
+                        (sg, sh)
+                    };
+                    if let Some(dg) = eval_chan(lg, lh, rg, rh, p_gains[k]) {
+                        acc += dg;
+                        any_k = true;
+                    }
+                }
+                if any_k {
+                    any_dr[t] = 1;
+                    gains_dr[t] = acc;
+                }
+            }
+        }
+
+        // Boundary `{all finite} vs {NaN}` cut (`last_fin = k_fin - 1`, `default_left = false`).
+        let last_fin = k_fin - 1;
+        let fin_nl: u32 = c_cnt[..k_fin].iter().copied().sum();
+        if fin_nl >= eff_min
+            && cell_count
+                .checked_sub(fin_nl)
+                .is_some_and(|nr| nr >= eff_min)
+        {
+            let mut any_k = false;
+            let mut acc = gains_dr[last_fin];
+            for k in 0..k_outputs {
+                let mut lg = 0.0_f64;
+                let mut lh = 0.0_f64;
+                for b in 0..k_fin {
+                    if c_cnt[b] > 0 {
+                        lg += c_bin[b * k_outputs + k].sum_grad;
+                        lh += c_bin[b * k_outputs + k].sum_hess;
+                    }
+                }
+                let rg = c_bin[mb * k_outputs + k].sum_grad;
+                let rh = c_bin[mb * k_outputs + k].sum_hess;
+                if let Some(dg) = eval_chan(lg, lh, rg, rh, p_gains[k]) {
+                    acc += dg;
+                    any_k = true;
+                }
+            }
+            if any_k {
+                any_dr[last_fin] = 1;
+                gains_dr[last_fin] = acc;
+            }
+        }
+    }
+
+    (gains_dl, any_dl, gains_dr, any_dr)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assert_oblivious_with_missing_matches_oracle(
+    label: &str,
+    cells_bin: &[Vec<HistBin>],
+    cells_cnt: &[Vec<u32>],
+    cells_parent_sums: &[Vec<HistBin>],
+    cells_parent_gains: &[Vec<f64>],
+    cells_count: &[u32],
+    level_bin_cnt: &[u32],
+    k_fin: usize,
+    k_outputs: usize,
+    min_child_samples: u32,
+    min_child_weight: f64,
+    reg_lambda: f64,
+    init_dl: &[f64],
+    init_any_dl: &[u8],
+    init_dr: &[f64],
+    init_any_dr: &[u8],
+    backends: &[KernelBackend],
+    check_unsubtracted_tol: Option<f64>,
+) {
+    let n_cuts = k_fin.saturating_sub(1);
+    let (oracle_dl, oracle_any_dl, oracle_dr, oracle_any_dr) =
+        oracle_oblivious_level_with_missing_bruteforce(
+            cells_bin,
+            cells_cnt,
+            cells_parent_sums,
+            cells_parent_gains,
+            cells_count,
+            level_bin_cnt,
+            k_fin,
+            k_outputs,
+            min_child_samples,
+            min_child_weight,
+            reg_lambda,
+            init_dl,
+            init_any_dl,
+            init_dr,
+            init_any_dr,
+            true,
+        );
+
+    for &bk in backends {
+        let mut dl = init_dl[..n_cuts].to_vec();
+        let mut any_dl = init_any_dl[..n_cuts].to_vec();
+        let mut dr = init_dr[..k_fin].to_vec();
+        let mut any_dr = init_any_dr[..k_fin].to_vec();
+        for c in 0..cells_bin.len() {
+            accumulate_oblivious_cell_unconstrained_gains_with_missing(
+                &cells_bin[c],
+                &cells_cnt[c],
+                level_bin_cnt,
+                k_fin,
+                k_outputs,
+                cells_count[c],
+                &cells_parent_sums[c],
+                &cells_parent_gains[c],
+                min_child_samples,
+                min_child_weight,
+                reg_lambda,
+                &mut dl,
+                &mut any_dl,
+                &mut dr,
+                &mut any_dr,
+                bk,
+            )
+            .unwrap();
+        }
+        assert_eq!(any_dl, oracle_any_dl, "{label} any_dl mismatch on {bk:?}");
+        assert_eq!(any_dr, oracle_any_dr, "{label} any_dr mismatch on {bk:?}");
+        for t in 0..n_cuts {
+            assert_eq!(
+                dl[t].to_bits(),
+                oracle_dl[t].to_bits(),
+                "{label} 0-ULP dl[{t}] mismatch on {bk:?}: got={} oracle={}",
+                dl[t],
+                oracle_dl[t]
+            );
+        }
+        for t in 0..k_fin {
+            assert_eq!(
+                dr[t].to_bits(),
+                oracle_dr[t].to_bits(),
+                "{label} 0-ULP dr[{t}] mismatch on {bk:?}: got={} oracle={}",
+                dr[t],
+                oracle_dr[t]
+            );
+        }
+    }
+
+    if let Some(rel_tol) = check_unsubtracted_tol {
+        let (pure_dl, pure_any_dl, pure_dr, pure_any_dr) =
+            oracle_oblivious_level_with_missing_bruteforce(
+                cells_bin,
+                cells_cnt,
+                cells_parent_sums,
+                cells_parent_gains,
+                cells_count,
+                level_bin_cnt,
+                k_fin,
+                k_outputs,
+                min_child_samples,
+                min_child_weight,
+                reg_lambda,
+                init_dl,
+                init_any_dl,
+                init_dr,
+                init_any_dr,
+                false,
+            );
+        assert_eq!(
+            oracle_any_dl, pure_any_dl,
+            "{label} guarded vs unsubtracted any_dl mismatch"
+        );
+        assert_eq!(
+            oracle_any_dr, pure_any_dr,
+            "{label} guarded vs unsubtracted any_dr mismatch"
+        );
+        for t in 0..n_cuts {
+            let tol = rel_tol * oracle_dl[t].abs().max(pure_dl[t].abs()).max(1e-300);
+            assert!(
+                (oracle_dl[t] - pure_dl[t]).abs() <= tol,
+                "{label} unsubtracted dl[{t}] drift: guarded={} pure={} tol={tol:e}",
+                oracle_dl[t],
+                pure_dl[t]
+            );
+        }
+        for t in 0..k_fin {
+            let tol = rel_tol * oracle_dr[t].abs().max(pure_dr[t].abs()).max(1e-300);
+            assert!(
+                (oracle_dr[t] - pure_dr[t]).abs() <= tol,
+                "{label} unsubtracted dr[{t}] drift: guarded={} pure={} tol={tol:e}",
+                oracle_dr[t],
+                pure_dr[t]
+            );
+        }
+    }
+}
+
+#[test]
+fn oracle_oblivious_with_missing_sweep_cells_k_and_k_fin_zero_ulp() {
+    let mut rng = Xoshiro256PlusPlus::from_seed(0x6B01_0001);
+    let backends = available_backends();
+
+    #[cfg(not(miri))]
+    let ks = [1usize, 2, 3, 4, 5, 7, 8, 9, 15, 20, 35];
+    #[cfg(miri)]
+    let ks = [1usize, 2, 3, 4, 5, 7, 9, 12];
+
+    #[cfg(not(miri))]
+    let cell_counts = [1usize, 8, 32];
+    #[cfg(miri)]
+    let cell_counts = [1usize, 3];
+
+    #[cfg(not(miri))]
+    let k_fins = [1usize, 2, 5, 19, 64];
+    #[cfg(miri)]
+    let k_fins = [1usize, 2, 5, 11];
+
+    for (ki, &k) in ks.iter().enumerate() {
+        for (ci, &n_cells) in cell_counts.iter().enumerate() {
+            for (fi, &k_fin) in k_fins.iter().enumerate() {
+                // Under Miri, keep full coverage of every K, every k_fin, and multi-cell
+                // combinations while avoiding redundant cartesian repeats.
+                #[cfg(miri)]
+                if ci > 0 && (ki + fi) % 2 == 1 {
+                    continue;
+                }
+                let _ = (ki, ci, fi);
+
+                let nb = k_fin + 1;
+                let n_cuts = k_fin - 1;
+                let mut cells_bin = Vec::with_capacity(n_cells);
+                let mut cells_cnt = Vec::with_capacity(n_cells);
+                let mut cells_ps = Vec::with_capacity(n_cells);
+                let mut cells_pg = Vec::with_capacity(n_cells);
+                let mut cells_n = Vec::with_capacity(n_cells);
+                let mut level_bin_cnt = vec![0u32; n_cuts];
+                let reg_lambda = 1.0_f64;
+
+                for c in 0..n_cells {
+                    let mut c_bin = vec![HistBin::zero(); nb * k];
+                    let mut c_cnt = vec![0u32; nb];
+                    let mut p_sums = vec![HistBin::zero(); k];
+                    let mut cell_n = 0u32;
+
+                    // Mix cell regimes:
+                    // - cell 0: ~18% NaN
+                    // - cell % 5 == 1: NaN-free (`c_miss_cnt == 0`)
+                    // - cell % 5 == 2: all-NaN (`c_fin_cnt == 0`)
+                    // - others: ~18% NaN with sparse finite holes
+                    let all_nan_cell = n_cells > 1 && c % 5 == 2;
+                    let nan_free_cell = n_cells > 1 && c % 5 == 1;
+
+                    if !all_nan_cell {
+                        for b in 0..k_fin {
+                            // Leave occasional global empty bins and per-cell holes.
+                            if k_fin >= 5 && b == k_fin / 2 {
+                                continue;
+                            }
+                            if k_fin >= 5 && ((b + c) % 4 == 1) {
+                                continue;
+                            }
+                            let cnt = ((rng.next_u64() % 6) + 2) as u32;
+                            c_cnt[b] = cnt;
+                            cell_n += cnt;
+                            if b < n_cuts {
+                                level_bin_cnt[b] = level_bin_cnt[b].saturating_add(cnt);
+                            }
+                            for ch in 0..k {
+                                let g = (rng.next_f64() * 2.0 - 1.0) * 3.0;
+                                let h = rng.next_f64() * 1.5 + 0.25;
+                                c_bin[b * k + ch] = HistBin {
+                                    sum_grad: g,
+                                    sum_hess: h,
+                                };
+                                p_sums[ch].sum_grad += g;
+                                p_sums[ch].sum_hess += h;
+                            }
+                        }
+                    }
+
+                    if !nan_free_cell {
+                        // ~18% NaN (or >= 3 samples so boundary / dl / dr are active).
+                        let mc = if all_nan_cell {
+                            8u32
+                        } else {
+                            (cell_n / 5).max(3)
+                        };
+                        c_cnt[k_fin] = mc;
+                        cell_n += mc;
+                        for ch in 0..k {
+                            let g = (rng.next_f64() * 2.0 - 1.0) * 3.0;
+                            let h = rng.next_f64() * 1.5 + 0.25;
+                            c_bin[k_fin * k + ch] = HistBin {
+                                sum_grad: g,
+                                sum_hess: h,
+                            };
+                            p_sums[ch].sum_grad += g;
+                            p_sums[ch].sum_hess += h;
+                        }
+                    }
+
+                    let p_gains: Vec<f64> = p_sums
+                        .iter()
+                        .map(|p| (p.sum_grad * p.sum_grad) / (p.sum_hess + reg_lambda))
+                        .collect();
+                    cells_bin.push(c_bin);
+                    cells_cnt.push(c_cnt);
+                    cells_ps.push(p_sums);
+                    cells_pg.push(p_gains);
+                    cells_n.push(cell_n);
+                }
+
+                let init_dl: Vec<f64> = (0..n_cuts).map(|t| (t as f64) * 0.0625).collect();
+                let init_any_dl = vec![0u8; n_cuts];
+                let init_dr: Vec<f64> = (0..k_fin).map(|t| (t as f64) * 0.03125).collect();
+                let init_any_dr = vec![0u8; k_fin];
+
+                assert_oblivious_with_missing_matches_oracle(
+                    &format!("sweep K={k} cells={n_cells} k_fin={k_fin}"),
+                    &cells_bin,
+                    &cells_cnt,
+                    &cells_ps,
+                    &cells_pg,
+                    &cells_n,
+                    &level_bin_cnt,
+                    k_fin,
+                    k,
+                    2,
+                    1e-3,
+                    reg_lambda,
+                    &init_dl,
+                    &init_any_dl,
+                    &init_dr,
+                    &init_any_dr,
+                    &backends,
+                    Some(1e-10),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn oracle_oblivious_with_missing_traps_cancellation_scales_and_errors() {
+    let mut rng = Xoshiro256PlusPlus::from_seed(0x6B01_0002);
+    let backends = available_backends();
+    let big = (1u64 << 40) as f64;
+
+    // 1. All-NaN entire level (`c_fin_cnt == 0` in every cell) -> zero splits emitted.
+    for &k in &[1usize, 4, 7, 20] {
+        let k_fin = 5usize;
+        let nb = k_fin + 1;
+        let n_cuts = k_fin - 1;
+        let mut c_bin = vec![HistBin::zero(); nb * k];
+        let mut c_cnt = vec![0u32; nb];
+        c_cnt[k_fin] = 10;
+        let mut p_sums = vec![HistBin::zero(); k];
+        for ch in 0..k {
+            c_bin[k_fin * k + ch] = HistBin {
+                sum_grad: 2.5,
+                sum_hess: 1.5,
+            };
+            p_sums[ch] = c_bin[k_fin * k + ch];
+        }
+        let p_gains: Vec<f64> = p_sums
+            .iter()
+            .map(|p| (p.sum_grad * p.sum_grad) / (p.sum_hess + 1.0))
+            .collect();
+        assert_oblivious_with_missing_matches_oracle(
+            &format!("all-NaN level K={k}"),
+            &[c_bin],
+            &[c_cnt],
+            &[p_sums],
+            &[p_gains],
+            &[10],
+            &vec![1u32; n_cuts],
+            k_fin,
+            k,
+            2,
+            0.0,
+            1.0,
+            &vec![0.0; n_cuts],
+            &vec![0u8; n_cuts],
+            &vec![0.0; k_fin],
+            &vec![0u8; k_fin],
+            &backends,
+            Some(0.0),
+        );
+    }
+
+    // 2. Single-finite-bin + NaN (`k_fin == 1, nb == 2`) where boundary `t = 0, dr` MUST fire!
+    for &k in &[1usize, 2, 3, 4, 7, 20] {
+        let mut c_bin = vec![HistBin::zero(); 2 * k];
+        let c_cnt = vec![6u32, 5u32];
+        let mut p_sums = vec![HistBin::zero(); k];
+        for ch in 0..k {
+            c_bin[ch] = HistBin {
+                sum_grad: 4.0 + ch as f64,
+                sum_hess: 2.0,
+            };
+            c_bin[k + ch] = HistBin {
+                sum_grad: -3.5 - ch as f64,
+                sum_hess: 1.5,
+            };
+            p_sums[ch] = HistBin {
+                sum_grad: c_bin[ch].sum_grad + c_bin[k + ch].sum_grad,
+                sum_hess: c_bin[ch].sum_hess + c_bin[k + ch].sum_hess,
+            };
+        }
+        let p_gains: Vec<f64> = p_sums
+            .iter()
+            .map(|p| (p.sum_grad * p.sum_grad) / (p.sum_hess + 1.0))
+            .collect();
+        let mut dr = vec![0.0_f64; 1];
+        let mut any_dr = vec![0u8; 1];
+        accumulate_oblivious_cell_unconstrained_gains_with_missing(
+            &c_bin,
+            &c_cnt,
+            &[],
+            1,
+            k,
+            11,
+            &p_sums,
+            &p_gains,
+            2,
+            0.0,
+            1.0,
+            &mut [],
+            &mut [],
+            &mut dr,
+            &mut any_dr,
+            KernelBackend::Scalar,
+        )
+        .unwrap();
+        assert_eq!(any_dr, vec![1u8], "k_fin==1 boundary must fire for K={k}");
+        assert!(dr[0] > 0.0, "k_fin==1 boundary gain must be > 0 for K={k}");
+        assert_oblivious_with_missing_matches_oracle(
+            &format!("k_fin==1 boundary K={k}"),
+            &[c_bin],
+            &[c_cnt],
+            &[p_sums],
+            &[p_gains],
+            &[11],
+            &[],
+            1,
+            k,
+            2,
+            0.0,
+            1.0,
+            &[],
+            &[],
+            &[0.0],
+            &[0],
+            &backends,
+            Some(0.0),
+        );
+    }
+
+    // 3. Trap A (leading empty bins `c_cnt[0]==0, c_cnt[1]==0` with `level_bin_cnt>0` &
+    //    `c_miss_cnt >= eff_min`), Trap B (`fin_nl == c_fin_cnt` `dr`-valid before `n_cuts`),
+    //    and multi-hole carry-forward across packed flush lengths `1..=8`.
+    for &k in &[1usize, 2, 3, 4, 7, 12] {
+        for run_len in 1usize..=8 {
+            // Layout: [0: empty (Trap A), 1: empty (Trap A cache), 2..2+run_len: active,
+            //          2+run_len: empty hole, 3+run_len: active (reaches c_fin_cnt -> Trap B),
+            //          4+run_len: empty (Trap B cache), 5+run_len: empty (last_fin)]
+            let k_fin = 6 + run_len;
+            let nb = k_fin + 1;
+            let n_cuts = k_fin - 1;
+            let mut c_bin = vec![HistBin::zero(); nb * k];
+            let mut c_cnt = vec![0u32; nb];
+            let lvl_cnt = vec![1u32; n_cuts];
+            let mut p_sums = vec![HistBin::zero(); k];
+            let mut cell_n = 0u32;
+
+            for b in 2..(2 + run_len) {
+                c_cnt[b] = 2;
+                cell_n += 2;
+                for ch in 0..k {
+                    let g = (rng.next_f64() - 0.5) * 5.0;
+                    let h = rng.next_f64() + 0.5;
+                    c_bin[b * k + ch] = HistBin {
+                        sum_grad: g,
+                        sum_hess: h,
+                    };
+                    p_sums[ch].sum_grad += g;
+                    p_sums[ch].sum_hess += h;
+                }
+            }
+            let b_trap_b = 3 + run_len;
+            c_cnt[b_trap_b] = 2;
+            cell_n += 2;
+            for ch in 0..k {
+                let g = (rng.next_f64() - 0.5) * 5.0;
+                let h = rng.next_f64() + 0.5;
+                c_bin[b_trap_b * k + ch] = HistBin {
+                    sum_grad: g,
+                    sum_hess: h,
+                };
+                p_sums[ch].sum_grad += g;
+                p_sums[ch].sum_hess += h;
+            }
+            c_cnt[k_fin] = 4; // >= eff_min_samples = 2 -> activates BOTH Trap A & Trap B!
+            cell_n += 4;
+            for ch in 0..k {
+                let g = (rng.next_f64() - 0.5) * 5.0;
+                let h = rng.next_f64() + 0.5;
+                c_bin[k_fin * k + ch] = HistBin {
+                    sum_grad: g,
+                    sum_hess: h,
+                };
+                p_sums[ch].sum_grad += g;
+                p_sums[ch].sum_hess += h;
+            }
+            let p_gains: Vec<f64> = p_sums
+                .iter()
+                .map(|p| (p.sum_grad * p.sum_grad) / (p.sum_hess + 1.0))
+                .collect();
+
+            assert_oblivious_with_missing_matches_oracle(
+                &format!("TrapA+TrapB+holes K={k} run_len={run_len}"),
+                &[c_bin],
+                &[c_cnt],
+                &[p_sums],
+                &[p_gains],
+                &[cell_n],
+                &lvl_cnt,
+                k_fin,
+                k,
+                2,
+                0.0,
+                1.0,
+                &vec![0.0; n_cuts],
+                &vec![0u8; n_cuts],
+                &vec![0.0; k_fin],
+                &vec![0u8; k_fin],
+                &backends,
+                Some(1e-10),
+            );
+        }
+    }
+
+    // 4. Adversarial cancellation:
+    //    (A) `+2^40 / 1.0 / -2^40` in finite bins
+    //    (B) `+2^40` in `missing_bin` with `1.0` in finite bins (directly proves no `+mb - mb` drift!)
+    //    (C) Single-channel `k_bad` outlier in `K = 7` and `K = 20`
+    #[cfg(not(miri))]
+    let cancel_ks = [1usize, 2, 4, 7, 20];
+    #[cfg(miri)]
+    let cancel_ks = [1usize, 4, 7, 12];
+
+    for &k in &cancel_ks {
+        let k_fin = 8usize;
+        let nb = k_fin + 1;
+        let n_cuts = k_fin - 1;
+        let c_cnt = vec![2u32, 2, 0, 2, 2, 0, 2, 2, 3];
+        let lvl_cnt = vec![1u32; n_cuts];
+        let cell_n: u32 = c_cnt.iter().sum();
+
+        for &mode in &["finite_2_40", "missing_2_40"] {
+            let mut c_bin = vec![HistBin::zero(); nb * k];
+            let mut p_sums = vec![HistBin::zero(); k];
+            let k_bad = k / 2;
+            let fin_vals = [big, -big, 0.0, 1.0, -3.5, 0.0, 2.25, -0.75];
+            for b in 0..k_fin {
+                for ch in 0..k {
+                    let g = if mode == "finite_2_40" && ch == k_bad {
+                        fin_vals[b]
+                    } else if mode == "missing_2_40" && ch == k_bad {
+                        if c_cnt[b] > 0 { 1.0 } else { 0.0 }
+                    } else if c_cnt[b] > 0 {
+                        (b as f64) - 3.0
+                    } else {
+                        0.0
+                    };
+                    let h = if c_cnt[b] > 0 { 1.0 } else { 0.0 };
+                    c_bin[b * k + ch] = HistBin {
+                        sum_grad: g,
+                        sum_hess: h,
+                    };
+                    if c_cnt[b] > 0 {
+                        p_sums[ch].sum_grad += g;
+                        p_sums[ch].sum_hess += h;
+                    }
+                }
+            }
+            for ch in 0..k {
+                let g = if mode == "missing_2_40" && ch == k_bad {
+                    big
+                } else {
+                    -1.25
+                };
+                let h = 1.5;
+                c_bin[k_fin * k + ch] = HistBin {
+                    sum_grad: g,
+                    sum_hess: h,
+                };
+                p_sums[ch].sum_grad += g;
+                p_sums[ch].sum_hess += h;
+            }
+            let p_gains: Vec<f64> = p_sums
+                .iter()
+                .map(|p| (p.sum_grad * p.sum_grad) / (p.sum_hess + 1.0))
+                .collect();
+
+            assert_oblivious_with_missing_matches_oracle(
+                &format!("cancel {mode} K={k} k_bad={k_bad}"),
+                &[c_bin],
+                std::slice::from_ref(&c_cnt),
+                &[p_sums],
+                &[p_gains],
+                &[cell_n],
+                &lvl_cnt,
+                k_fin,
+                k,
+                2,
+                0.0,
+                1.0,
+                &vec![0.0; n_cuts],
+                &vec![0u8; n_cuts],
+                &vec![0.0; k_fin],
+                &vec![0u8; k_fin],
+                &backends,
+                Some(1e-10),
+            );
+        }
+    }
+
+    // 5. Extreme numerical scales (`1e-50`, `1e-9`, `1.0`, `1e8`, `1e13`), subnormal
+    //    `f64::MIN_POSITIVE * 0.25` (`dl < 1e-150` guard), `±0.0`, and `NaN`/`±Inf` rejection.
+    let scales = [1e-50_f64, 1e-9, 1.0, 1e8, 1e13, f64::MIN_POSITIVE * 0.25];
+    for &scale in &scales {
+        for &k in &[1usize, 4, 7, 12] {
+            let k_fin = 6usize;
+            let nb = k_fin + 1;
+            let n_cuts = k_fin - 1;
+            let c_cnt = vec![2u32, 0, 2, 2, 2, 2, 3];
+            let lvl_cnt = vec![1u32; n_cuts];
+            let cell_n: u32 = c_cnt.iter().sum();
+            let mut c_bin = vec![HistBin::zero(); nb * k];
+            let mut p_sums = vec![HistBin::zero(); k];
+            for b in 0..nb {
+                for ch in 0..k {
+                    if c_cnt[b] == 0 {
+                        c_bin[b * k + ch] = HistBin {
+                            sum_grad: -0.0,
+                            sum_hess: 0.0,
+                        };
+                    } else {
+                        let g = (rng.next_f64() * 2.0 - 1.0) * scale;
+                        let h = (rng.next_f64() * 0.9 + 0.1) * scale;
+                        c_bin[b * k + ch] = HistBin {
+                            sum_grad: g,
+                            sum_hess: h,
+                        };
+                        p_sums[ch].sum_grad += g;
+                        p_sums[ch].sum_hess += h;
+                    }
+                }
+            }
+            let reg_lambda = if scale < 1e-150 { 0.0 } else { 1e-2 * scale };
+            let p_gains: Vec<f64> = p_sums
+                .iter()
+                .map(|p| {
+                    let d = p.sum_hess + reg_lambda;
+                    if d > 0.0 && (-p.sum_grad / d).is_finite() {
+                        (p.sum_grad * p.sum_grad) / d
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            assert_oblivious_with_missing_matches_oracle(
+                &format!("scale={scale:e} K={k}"),
+                &[c_bin],
+                &[c_cnt],
+                &[p_sums],
+                &[p_gains],
+                &[cell_n],
+                &lvl_cnt,
+                k_fin,
+                k,
+                2,
+                0.0,
+                reg_lambda,
+                &vec![0.0; n_cuts],
+                &vec![0u8; n_cuts],
+                &vec![0.0; k_fin],
+                &vec![0u8; k_fin],
+                &backends,
+                Some(1e-10),
+            );
+        }
+    }
+
+    // NaN / +/-Inf channels must be cleanly skipped without emitting NaN or poisoning valid channels.
+    let k = 4usize;
+    let k_fin = 4usize;
+    let nb = k_fin + 1;
+    let n_cuts = k_fin - 1;
+    let mut bad_bin = vec![
+        HistBin {
+            sum_grad: 1.5,
+            sum_hess: 1.0,
+        };
+        nb * k
+    ];
+    bad_bin[0].sum_grad = f64::NAN;
+    bad_bin[k + 1].sum_grad = f64::INFINITY;
+    bad_bin[2 * k + 2].sum_grad = f64::NEG_INFINITY;
+    let bad_cnt = vec![2u32; nb];
+    let bad_ps = vec![
+        HistBin {
+            sum_grad: f64::NAN,
+            sum_hess: 5.0,
+        },
+        HistBin {
+            sum_grad: f64::INFINITY,
+            sum_hess: 5.0,
+        },
+        HistBin {
+            sum_grad: f64::NEG_INFINITY,
+            sum_hess: 5.0,
+        },
+        HistBin {
+            sum_grad: 7.5,
+            sum_hess: 5.0,
+        },
+    ];
+    let bad_pg = vec![0.0, 0.0, 0.0, (7.5 * 7.5) / 6.0];
+    assert_oblivious_with_missing_matches_oracle(
+        "nonfinite channel isolation K=4",
+        &[bad_bin],
+        &[bad_cnt],
+        &[bad_ps],
+        &[bad_pg],
+        &[10],
+        &vec![1u32; n_cuts],
+        k_fin,
+        k,
+        2,
+        0.0,
+        1.0,
+        &vec![0.0; n_cuts],
+        &vec![0u8; n_cuts],
+        &vec![0.0; k_fin],
+        &vec![0u8; k_fin],
+        &backends,
+        None,
+    );
+
+    // 6. Shape-mismatch & validation contract tests.
+    let ps3 = [HistBin::zero(); 3];
+    let pg3 = [0.0; 3];
+    let hb_ok = vec![HistBin::zero(); 4 * 3];
+    let cnt_ok = vec![1u32; 4];
+    let lvl_ok = vec![1u32; 2];
+    let mut dl_ok = vec![0.0; 2];
+    let mut any_dl_ok = vec![0u8; 2];
+    let mut dr_ok = vec![0.0; 3];
+    let mut any_dr_ok = vec![0u8; 3];
+
+    // k_outputs == 0 -> InvalidConfig
+    assert!(matches!(
+        accumulate_oblivious_cell_unconstrained_gains_with_missing(
+            &hb_ok,
+            &cnt_ok,
+            &lvl_ok,
+            3,
+            0,
+            4,
+            &ps3,
+            &pg3,
+            1,
+            0.0,
+            1.0,
+            &mut dl_ok,
+            &mut any_dl_ok,
+            &mut dr_ok,
+            &mut any_dr_ok,
+            KernelBackend::Scalar,
+        ),
+        Err(ArborError::InvalidConfig {
+            field: "k_outputs",
+            ..
+        })
+    ));
+
+    // k_fin == 0 -> Ok(()) after checking parent_sums & parent_gains
+    assert!(
+        accumulate_oblivious_cell_unconstrained_gains_with_missing(
+            &[],
+            &[],
+            &[],
+            0,
+            3,
+            0,
+            &ps3,
+            &pg3,
+            1,
+            0.0,
+            1.0,
+            &mut [],
+            &mut [],
+            &mut [],
+            &mut [],
+            KernelBackend::Scalar,
+        )
+        .is_ok()
+    );
+    assert!(matches!(
+        accumulate_oblivious_cell_unconstrained_gains_with_missing(
+            &[],
+            &[],
+            &[],
+            0,
+            3,
+            0,
+            &ps3[..2],
+            &pg3,
+            1,
+            0.0,
+            1.0,
+            &mut [],
+            &mut [],
+            &mut [],
+            &mut [],
+            KernelBackend::Scalar,
+        ),
+        Err(ArborError::ShapeMismatch { .. })
+    ));
+    assert!(matches!(
+        accumulate_oblivious_cell_unconstrained_gains_with_missing(
+            &[],
+            &[],
+            &[],
+            0,
+            3,
+            0,
+            &ps3,
+            &pg3[..2],
+            1,
+            0.0,
+            1.0,
+            &mut [],
+            &mut [],
+            &mut [],
+            &mut [],
+            KernelBackend::Scalar,
+        ),
+        Err(ArborError::ShapeMismatch { .. })
+    ));
+
+    // k_fin + 1 overflow -> InvalidData
+    assert!(matches!(
+        accumulate_oblivious_cell_unconstrained_gains_with_missing(
+            &hb_ok,
+            &cnt_ok,
+            &lvl_ok,
+            usize::MAX,
+            3,
+            4,
+            &ps3,
+            &pg3,
+            1,
+            0.0,
+            1.0,
+            &mut dl_ok,
+            &mut any_dl_ok,
+            &mut dr_ok,
+            &mut any_dr_ok,
+            KernelBackend::Scalar,
+        ),
+        Err(ArborError::InvalidData { .. })
+    ));
+
+    // Short c_bin, c_cnt, level_bin_cnt, bin_gains_dl, bin_split_any_dl, bin_gains_dr, bin_split_any_dr
+    assert!(matches!(
+        accumulate_oblivious_cell_unconstrained_gains_with_missing(
+            &hb_ok[..11],
+            &cnt_ok,
+            &lvl_ok,
+            3,
+            3,
+            4,
+            &ps3,
+            &pg3,
+            1,
+            0.0,
+            1.0,
+            &mut dl_ok,
+            &mut any_dl_ok,
+            &mut dr_ok,
+            &mut any_dr_ok,
+            KernelBackend::Scalar,
+        ),
+        Err(ArborError::ShapeMismatch { .. })
+    ));
+    assert!(matches!(
+        accumulate_oblivious_cell_unconstrained_gains_with_missing(
+            &hb_ok,
+            &cnt_ok[..3],
+            &lvl_ok,
+            3,
+            3,
+            4,
+            &ps3,
+            &pg3,
+            1,
+            0.0,
+            1.0,
+            &mut dl_ok,
+            &mut any_dl_ok,
+            &mut dr_ok,
+            &mut any_dr_ok,
+            KernelBackend::Scalar,
+        ),
+        Err(ArborError::ShapeMismatch { .. })
+    ));
+    assert!(matches!(
+        accumulate_oblivious_cell_unconstrained_gains_with_missing(
+            &hb_ok,
+            &cnt_ok,
+            &lvl_ok[..1],
+            3,
+            3,
+            4,
+            &ps3,
+            &pg3,
+            1,
+            0.0,
+            1.0,
+            &mut dl_ok,
+            &mut any_dl_ok,
+            &mut dr_ok,
+            &mut any_dr_ok,
+            KernelBackend::Scalar,
+        ),
+        Err(ArborError::ShapeMismatch { .. })
+    ));
+    assert!(matches!(
+        accumulate_oblivious_cell_unconstrained_gains_with_missing(
+            &hb_ok,
+            &cnt_ok,
+            &lvl_ok,
+            3,
+            3,
+            4,
+            &ps3,
+            &pg3,
+            1,
+            0.0,
+            1.0,
+            &mut dl_ok[..1],
+            &mut any_dl_ok,
+            &mut dr_ok,
+            &mut any_dr_ok,
+            KernelBackend::Scalar,
+        ),
+        Err(ArborError::ShapeMismatch { .. })
+    ));
+    assert!(matches!(
+        accumulate_oblivious_cell_unconstrained_gains_with_missing(
+            &hb_ok,
+            &cnt_ok,
+            &lvl_ok,
+            3,
+            3,
+            4,
+            &ps3,
+            &pg3,
+            1,
+            0.0,
+            1.0,
+            &mut dl_ok,
+            &mut any_dl_ok[..1],
+            &mut dr_ok,
+            &mut any_dr_ok,
+            KernelBackend::Scalar,
+        ),
+        Err(ArborError::ShapeMismatch { .. })
+    ));
+    assert!(matches!(
+        accumulate_oblivious_cell_unconstrained_gains_with_missing(
+            &hb_ok,
+            &cnt_ok,
+            &lvl_ok,
+            3,
+            3,
+            4,
+            &ps3,
+            &pg3,
+            1,
+            0.0,
+            1.0,
+            &mut dl_ok,
+            &mut any_dl_ok,
+            &mut dr_ok[..2],
+            &mut any_dr_ok,
+            KernelBackend::Scalar,
+        ),
+        Err(ArborError::ShapeMismatch { .. })
+    ));
+    assert!(matches!(
+        accumulate_oblivious_cell_unconstrained_gains_with_missing(
+            &hb_ok,
+            &cnt_ok,
+            &lvl_ok,
+            3,
+            3,
+            4,
+            &ps3,
+            &pg3,
+            1,
+            0.0,
+            1.0,
+            &mut dl_ok,
+            &mut any_dl_ok,
+            &mut dr_ok,
+            &mut any_dr_ok[..2],
+            KernelBackend::Scalar,
+        ),
+        Err(ArborError::ShapeMismatch { .. })
+    ));
 }

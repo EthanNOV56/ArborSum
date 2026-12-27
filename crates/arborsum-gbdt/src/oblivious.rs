@@ -29,6 +29,7 @@ use arborsum_core::dataset::{
     BundledColumn, ExecutionGroup, FeatureColumn, FeatureColumnMeta, QuantizedDataset,
 };
 use arborsum_core::error::{ArborError, Result};
+use arborsum_core::kernels::vector_hist::accumulate_oblivious_cell_unconstrained_gains_with_missing;
 use arborsum_core::kernels::{
     KernelBackend, LeafHistLayout, SubtractionStatus, accum_vector_bundle_raw_contiguous,
     accum_vector_bundle_raw_indexed, accumulate_oblivious_cell_unconstrained_gains,
@@ -1541,6 +1542,10 @@ struct ObliviousSplitThreadScratch {
     bin_gains: Vec<f64>,
     /// Per-bin non-empty valid-cell split marker (`0`/`1`) for cell-outer numerical scanning.
     bin_split_any: Vec<u8>,
+    /// Per-bin accumulated `default_left = false` (plus boundary `{all finite} vs {NaN}`) gain sum.
+    bin_gains_dr: Vec<f64>,
+    /// Per-bin non-empty valid-cell `default_left = false` split marker (`0`/`1`).
+    bin_split_any_dr: Vec<u8>,
     cat_entries: Vec<CatBinEntry>,
     cat_agg_sums: Vec<HistBin>,
     cat_cell_active_sums: Vec<HistBin>,
@@ -1567,6 +1572,8 @@ impl ObliviousSplitThreadScratch {
             level_bin_cnt: vec![0u32; max_feature_bins],
             bin_gains: vec![0.0_f64; max_feature_bins],
             bin_split_any: vec![0u8; max_feature_bins],
+            bin_gains_dr: vec![0.0_f64; max_feature_bins],
+            bin_split_any_dr: vec![0u8; max_feature_bins],
             cat_entries: Vec::with_capacity(max_feature_bins),
             cat_agg_sums: vec![HistBin::zero(); max_feature_bins.saturating_mul(k_outputs)],
             cat_cell_active_sums: vec![HistBin::zero(); ck],
@@ -1614,6 +1621,19 @@ enum ObliviousCatWinnerKind {
     FisherPrefix(usize),
 }
 
+/// Optional per-cell missing-bin addend added on-the-fly to `left_cnts`/`left_sums` inside
+/// [`eval_level_candidate_gain`] so finite prefix sums in `scratch.left_sums` are never mutated
+/// in place via `+ miss_bin` / `- miss_bin` (preventing catastrophic `2^40` cancellation drift).
+#[derive(Clone, Copy)]
+struct MissingLeftAddend<'a> {
+    cell_bins: &'a [HistBin],
+    cell_counts: &'a [u32],
+    cell_bin_stride: usize,
+    cell_cnt_stride: usize,
+    slot_off: usize,
+    miss_bin: usize,
+}
+
 /// Evaluates the exact multi-cell, multi-output gain sum `sum_{c, k} DeltaGain(c, k)` for a
 /// single candidate split across `non_empty_cells` (strictly per `#54` Part 2.3).
 #[inline]
@@ -1628,6 +1648,7 @@ fn eval_level_candidate_gain<F>(
     parent_gains: &[f64],
     left_cnts: &[u32],
     left_sums: &[HistBin],
+    miss_left: Option<MissingLeftAddend<'_>>,
     eff_min_samples: u32,
     growth: &TreeGrowthConfig,
     eff_reg: &RegularizationConfig,
@@ -1642,7 +1663,10 @@ where
     let mut total_right = 0u64;
     for &c in non_empty_cells {
         let n_c = cell_ranges[c].len as u32;
-        let nl = left_cnts[c];
+        let mc = miss_left.map_or(0, |m| {
+            m.cell_counts[c * m.cell_cnt_stride + m.slot_off + m.miss_bin]
+        });
+        let nl = left_cnts[c].saturating_add(mc);
         let nr = n_c.saturating_sub(nl);
         total_left += u64::from(nl);
         total_right += u64::from(nr);
@@ -1668,7 +1692,10 @@ where
         let min_child_weight = growth.min_child_weight;
         for &c in non_empty_cells {
             let n_c = cell_ranges[c].len as u32;
-            let nl = left_cnts[c];
+            let mc = miss_left.map_or(0, |m| {
+                m.cell_counts[c * m.cell_cnt_stride + m.slot_off + m.miss_bin]
+            });
+            let nl = left_cnts[c].saturating_add(mc);
             let Some(nr) = n_c.checked_sub(nl) else {
                 continue;
             };
@@ -1678,7 +1705,15 @@ where
             let ck_base = c * k_outputs;
             for k in 0..k_outputs {
                 let ck = ck_base + k;
-                let l_sum = left_sums[ck];
+                let mut l_sum = left_sums[ck];
+                if mc > 0
+                    && let Some(m) = miss_left
+                {
+                    l_sum.add_assign(
+                        m.cell_bins
+                            [c * m.cell_bin_stride + (m.slot_off + m.miss_bin) * k_outputs + k],
+                    );
+                }
                 let r_sum = right_sum_fn(c, k, l_sum);
                 if !l_sum.sum_grad.is_finite()
                     || !l_sum.sum_hess.is_finite()
@@ -1717,7 +1752,10 @@ where
 
     for &c in non_empty_cells {
         let n_c = cell_ranges[c].len as u32;
-        let nl = left_cnts[c];
+        let mc = miss_left.map_or(0, |m| {
+            m.cell_counts[c * m.cell_cnt_stride + m.slot_off + m.miss_bin]
+        });
+        let nl = left_cnts[c].saturating_add(mc);
         let Some(nr) = n_c.checked_sub(nl) else {
             continue;
         };
@@ -1727,7 +1765,14 @@ where
         let ck_base = c * k_outputs;
         for k in 0..k_outputs {
             let ck = ck_base + k;
-            let l_sum = left_sums[ck];
+            let mut l_sum = left_sums[ck];
+            if mc > 0
+                && let Some(m) = miss_left
+            {
+                l_sum.add_assign(
+                    m.cell_bins[c * m.cell_bin_stride + (m.slot_off + m.miss_bin) * k_outputs + k],
+                );
+            }
             let r_sum = right_sum_fn(c, k, l_sum);
             if !l_sum.sum_grad.is_finite()
                 || !l_sum.sum_hess.is_finite()
@@ -1878,6 +1923,157 @@ fn evaluate_oblivious_numerical_fast_unconstrained(
     best
 }
 
+/// Cell-outer L1d/L2-resident unconstrained numerical level-split scanner for columns with
+/// missing values (`total_miss_cnt > 0`), dispatching to isolated L0 SIMD
+/// (`accumulate_oblivious_cell_unconstrained_gains_with_missing`) for every `k_outputs >= 1`.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_oblivious_numerical_fast_unconstrained_with_missing(
+    feature: usize,
+    slot_off: usize,
+    k_fin: usize,
+    k_outputs: usize,
+    total_samples: u64,
+    total_fin_cnt: u64,
+    total_miss_cnt: u32,
+    cell_bins: &[HistBin],
+    cell_counts: &[u32],
+    cell_bin_stride: usize,
+    cell_cnt_stride: usize,
+    non_empty_cells: &[usize],
+    cell_ranges: &[NodeRange],
+    cell_sums: &[HistBin],
+    growth: &TreeGrowthConfig,
+    reg_lambda: f64,
+    gain_threshold: f64,
+    backend: KernelBackend,
+    scratch: &mut ObliviousSplitThreadScratch,
+) -> Option<LevelSplitCandidate> {
+    if k_fin == 0 || total_fin_cnt == 0 {
+        return None;
+    }
+
+    let n_cuts = k_fin - 1;
+    let nb = k_fin + 1;
+    let eff_min_samples = growth.min_child_samples;
+    let min_child_weight = growth.min_child_weight;
+    let two_min_samples = eff_min_samples.saturating_mul(2);
+
+    let bin_gains_dl = &mut scratch.bin_gains[..n_cuts];
+    let bin_split_any_dl = &mut scratch.bin_split_any[..n_cuts];
+    let bin_gains_dr = &mut scratch.bin_gains_dr[..k_fin];
+    let bin_split_any_dr = &mut scratch.bin_split_any_dr[..k_fin];
+    let level_bin_cnt = &scratch.level_bin_cnt[..n_cuts];
+    let parent_gains = &scratch.parent_gains;
+    bin_gains_dl.fill(0.0);
+    bin_split_any_dl.fill(0);
+    bin_gains_dr.fill(0.0);
+    bin_split_any_dr.fill(0);
+
+    for &c in non_empty_cells {
+        let n_c = cell_ranges[c].len as u32;
+        if n_c < two_min_samples {
+            continue;
+        }
+        let ck_base = c * k_outputs;
+        let c_cnt =
+            &cell_counts[c * cell_cnt_stride + slot_off..c * cell_cnt_stride + slot_off + nb];
+        let c_bin = &cell_bins[c * cell_bin_stride + slot_off * k_outputs
+            ..c * cell_bin_stride + (slot_off + nb) * k_outputs];
+        let _ = accumulate_oblivious_cell_unconstrained_gains_with_missing(
+            c_bin,
+            c_cnt,
+            level_bin_cnt,
+            k_fin,
+            k_outputs,
+            n_c,
+            &cell_sums[ck_base..ck_base + k_outputs],
+            &parent_gains[ck_base..ck_base + k_outputs],
+            eff_min_samples,
+            min_child_weight,
+            reg_lambda,
+            bin_gains_dl,
+            bin_split_any_dl,
+            bin_gains_dr,
+            bin_split_any_dr,
+            backend,
+        );
+    }
+
+    let min_s = u64::from(eff_min_samples);
+    let miss_u64 = u64::from(total_miss_cnt);
+    let mut best: Option<LevelSplitCandidate> = None;
+    let mut fin_l_total = 0u64;
+
+    for t in 0..n_cuts {
+        let lvl_c = level_bin_cnt[t];
+        if lvl_c == 0 {
+            continue;
+        }
+        fin_l_total += u64::from(lvl_c);
+        if fin_l_total == 0 || fin_l_total >= total_fin_cnt {
+            continue;
+        }
+        let tb = t as u16;
+
+        // Direction 1: `default_left = true`.
+        let total_l_dl = fin_l_total + miss_u64;
+        let total_r_dl = total_samples.saturating_sub(total_l_dl);
+        if total_l_dl >= min_s && total_r_dl >= min_s && bin_split_any_dl[t] != 0 {
+            let gain = bin_gains_dl[t];
+            if gain.is_finite() && gain > gain_threshold {
+                let cand = LevelSplitCandidate {
+                    gain,
+                    feature,
+                    threshold_bin: tb,
+                    default_left: true,
+                    is_categorical: false,
+                };
+                if best.as_ref().is_none_or(|b| cand.is_better_than(b)) {
+                    best = Some(cand);
+                }
+            }
+        }
+
+        // Direction 2: `default_left = false`.
+        let total_r_dr = total_samples.saturating_sub(fin_l_total);
+        if fin_l_total >= min_s && total_r_dr >= min_s && bin_split_any_dr[t] != 0 {
+            let gain = bin_gains_dr[t];
+            if gain.is_finite() && gain > gain_threshold {
+                let cand = LevelSplitCandidate {
+                    gain,
+                    feature,
+                    threshold_bin: tb,
+                    default_left: false,
+                    is_categorical: false,
+                };
+                if best.as_ref().is_none_or(|b| cand.is_better_than(b)) {
+                    best = Some(cand);
+                }
+            }
+        }
+    }
+
+    // Boundary `{all finite} vs {NaN}` split at `last_fin = k_fin - 1`, `default_left = false`.
+    let last_fin = k_fin - 1;
+    if total_fin_cnt >= min_s && miss_u64 >= min_s && bin_split_any_dr[last_fin] != 0 {
+        let gain = bin_gains_dr[last_fin];
+        if gain.is_finite() && gain > gain_threshold {
+            let cand = LevelSplitCandidate {
+                gain,
+                feature,
+                threshold_bin: last_fin as u16,
+                default_left: false,
+                is_categorical: false,
+            };
+            if best.as_ref().is_none_or(|b| cand.is_better_than(b)) {
+                best = Some(cand);
+            }
+        }
+    }
+
+    best
+}
+
 /// Evaluates all numerical split thresholds for one feature `f` across `non_empty_cells` using
 /// cached per-cell histograms (`cell_bins[c * cell_bin_stride + (slot_off + b) * K + k]`).
 #[allow(clippy::too_many_arguments)]
@@ -1949,24 +2145,46 @@ fn evaluate_oblivious_numerical_feature(
     };
     let total_fin_cnt = total_samples.saturating_sub(u64::from(total_miss_cnt));
 
-    // Fast L1d-resident cell-outer unconstrained path (`0`-ULP bit-identical to general path).
-    if total_miss_cnt == 0
-        && reg.reg_alpha == 0.0
+    // Fast L1d/L2-resident cell-outer unconstrained path (`0`-ULP bit-identical to general path).
+    let is_fast_unconstrained = reg.reg_alpha == 0.0
         && reg.max_delta_step.is_none()
         && reg.path_smooth == 0.0
         && monotone_sign == 0
         && non_empty_cells.iter().all(|&c| {
             let ck_base = c * k_outputs;
             (0..k_outputs).all(|k| cell_bounds[ck_base + k].is_unconstrained())
-        })
-    {
-        return evaluate_oblivious_numerical_fast_unconstrained(
+        });
+    if is_fast_unconstrained {
+        if total_miss_cnt == 0 {
+            return evaluate_oblivious_numerical_fast_unconstrained(
+                feature,
+                slot_off,
+                k_fin,
+                k_outputs,
+                total_samples,
+                total_fin_cnt,
+                cell_bins,
+                cell_counts,
+                cell_bin_stride,
+                cell_cnt_stride,
+                non_empty_cells,
+                cell_ranges,
+                cell_sums,
+                growth,
+                reg.reg_lambda,
+                gain_threshold,
+                backend,
+                scratch,
+            );
+        }
+        return evaluate_oblivious_numerical_fast_unconstrained_with_missing(
             feature,
             slot_off,
             k_fin,
             k_outputs,
             total_samples,
             total_fin_cnt,
+            total_miss_cnt,
             cell_bins,
             cell_counts,
             cell_bin_stride,
@@ -2025,6 +2243,7 @@ fn evaluate_oblivious_numerical_feature(
                 &scratch.parent_gains,
                 &scratch.left_cnts,
                 &scratch.left_sums,
+                None,
                 growth.min_child_samples,
                 growth,
                 reg,
@@ -2059,18 +2278,16 @@ fn evaluate_oblivious_numerical_feature(
                 }
             }
         } else if let Some(mb) = miss_bin_idx {
-            // Direction 1: `default_left = true` (temporarily add missing bin to `left_cnts/left_sums`).
-            for &c in non_empty_cells {
-                let mc = cell_counts[c * cell_cnt_stride + slot_off + mb];
-                if mc > 0 {
-                    scratch.left_cnts[c] = scratch.left_cnts[c].saturating_add(mc);
-                    let src_off = c * cell_bin_stride + (slot_off + mb) * k_outputs;
-                    let dst_off = c * k_outputs;
-                    for k in 0..k_outputs {
-                        scratch.left_sums[dst_off + k].add_assign(cell_bins[src_off + k]);
-                    }
-                }
-            }
+            // Direction 1: `default_left = true` (add missing bin on-the-fly without mutating
+            // finite-only `scratch.left_sums`, preventing `+mb - mb` cancellation drift).
+            let miss_addend = MissingLeftAddend {
+                cell_bins,
+                cell_counts,
+                cell_bin_stride,
+                cell_cnt_stride,
+                slot_off,
+                miss_bin: mb,
+            };
             if let Some(gain) = eval_level_candidate_gain(
                 non_empty_cells,
                 k_outputs,
@@ -2081,6 +2298,7 @@ fn evaluate_oblivious_numerical_feature(
                 &scratch.parent_gains,
                 &scratch.left_cnts,
                 &scratch.left_sums,
+                Some(miss_addend),
                 growth.min_child_samples,
                 growth,
                 reg,
@@ -2114,21 +2332,6 @@ fn evaluate_oblivious_numerical_feature(
                     best = Some(cand);
                 }
             }
-            // Restore finite-only `left_cnts/left_sums` cleanly before Direction 2.
-            for &c in non_empty_cells {
-                let mc = cell_counts[c * cell_cnt_stride + slot_off + mb];
-                if mc > 0 {
-                    scratch.left_cnts[c] -= mc;
-                    let src_off = c * cell_bin_stride + (slot_off + mb) * k_outputs;
-                    let dst_off = c * k_outputs;
-                    for k in 0..k_outputs {
-                        scratch.left_sums[dst_off + k] = HistBin::subtract(
-                            scratch.left_sums[dst_off + k],
-                            cell_bins[src_off + k],
-                        );
-                    }
-                }
-            }
 
             // Direction 2: `default_left = false` (missing goes Right).
             if let Some(gain) = eval_level_candidate_gain(
@@ -2141,6 +2344,7 @@ fn evaluate_oblivious_numerical_feature(
                 &scratch.parent_gains,
                 &scratch.left_cnts,
                 &scratch.left_sums,
+                None,
                 growth.min_child_samples,
                 growth,
                 reg,
@@ -2209,6 +2413,7 @@ fn evaluate_oblivious_numerical_feature(
             &scratch.parent_gains,
             &scratch.left_cnts,
             &scratch.left_sums,
+            None,
             growth.min_child_samples,
             growth,
             reg,
@@ -2389,6 +2594,7 @@ fn evaluate_oblivious_categorical_feature(
                 &scratch.parent_gains,
                 &scratch.left_cnts,
                 &scratch.left_sums,
+                None,
                 eff_min_samples,
                 growth,
                 &cat_reg,
@@ -2435,17 +2641,14 @@ fn evaluate_oblivious_categorical_feature(
             if total_miss_cnt > 0
                 && let Some(mb) = miss_bin_idx
             {
-                for &c in non_empty_cells {
-                    let mc = cell_counts[c * cell_cnt_stride + slot_off + mb];
-                    if mc > 0 {
-                        scratch.left_cnts[c] = scratch.left_cnts[c].saturating_add(mc);
-                        let src = c * cell_bin_stride + (slot_off + mb) * k_outputs;
-                        let dst = c * k_outputs;
-                        for k in 0..k_outputs {
-                            scratch.left_sums[dst + k].add_assign(cell_bins[src + k]);
-                        }
-                    }
-                }
+                let miss_addend = MissingLeftAddend {
+                    cell_bins,
+                    cell_counts,
+                    cell_bin_stride,
+                    cell_cnt_stride,
+                    slot_off,
+                    miss_bin: mb,
+                };
                 if let Some(gain) = eval_level_candidate_gain(
                     non_empty_cells,
                     k_outputs,
@@ -2456,6 +2659,7 @@ fn evaluate_oblivious_categorical_feature(
                     &scratch.parent_gains,
                     &scratch.left_cnts,
                     &scratch.left_sums,
+                    Some(miss_addend),
                     eff_min_samples,
                     growth,
                     &cat_reg,
@@ -2523,6 +2727,7 @@ fn evaluate_oblivious_categorical_feature(
                 &scratch.parent_gains,
                 &scratch.left_cnts,
                 &scratch.left_sums,
+                None,
                 eff_min_samples,
                 growth,
                 &cat_reg,
@@ -2603,6 +2808,7 @@ fn evaluate_oblivious_categorical_feature(
                 &scratch.parent_gains,
                 &scratch.left_cnts,
                 &scratch.left_sums,
+                None,
                 eff_min_samples,
                 growth,
                 &cat_reg,
@@ -2664,6 +2870,7 @@ fn evaluate_oblivious_categorical_feature(
                 &scratch.parent_gains,
                 &scratch.left_cnts,
                 &scratch.left_sums,
+                None,
                 eff_min_samples,
                 growth,
                 &cat_reg,
@@ -2704,21 +2911,19 @@ fn evaluate_oblivious_categorical_feature(
                 }
             }
 
-            // Direction 2: `default_left = true` when `total_miss_cnt > 0`.
+            // Direction 2: `default_left = true` when `total_miss_cnt > 0` (add missing on-the-fly
+            // without mutating `scratch.left_sums` to eliminate `+mb - mb` cancellation drift).
             if total_miss_cnt > 0
                 && let Some(mb) = miss_bin_idx
             {
-                for &c in non_empty_cells {
-                    let mc = cell_counts[c * cell_cnt_stride + slot_off + mb];
-                    if mc > 0 {
-                        scratch.left_cnts[c] = scratch.left_cnts[c].saturating_add(mc);
-                        let src = c * cell_bin_stride + (slot_off + mb) * k_outputs;
-                        let dst = c * k_outputs;
-                        for k in 0..k_outputs {
-                            scratch.left_sums[dst + k].add_assign(cell_bins[src + k]);
-                        }
-                    }
-                }
+                let miss_addend = MissingLeftAddend {
+                    cell_bins,
+                    cell_counts,
+                    cell_bin_stride,
+                    cell_cnt_stride,
+                    slot_off,
+                    miss_bin: mb,
+                };
                 if let Some(gain) = eval_level_candidate_gain(
                     non_empty_cells,
                     k_outputs,
@@ -2729,6 +2934,7 @@ fn evaluate_oblivious_categorical_feature(
                     &scratch.parent_gains,
                     &scratch.left_cnts,
                     &scratch.left_sums,
+                    Some(miss_addend),
                     eff_min_samples,
                     growth,
                     &cat_reg,
@@ -2761,18 +2967,6 @@ fn evaluate_oblivious_categorical_feature(
                     };
                     if best.as_ref().is_none_or(|(bw, _)| cand.is_better_than(bw)) {
                         best = Some((cand, ObliviousCatWinnerKind::FisherPrefix(p)));
-                    }
-                }
-                for &c in non_empty_cells {
-                    let mc = cell_counts[c * cell_cnt_stride + slot_off + mb];
-                    if mc > 0 {
-                        scratch.left_cnts[c] -= mc;
-                        let src = c * cell_bin_stride + (slot_off + mb) * k_outputs;
-                        let dst = c * k_outputs;
-                        for k in 0..k_outputs {
-                            scratch.left_sums[dst + k] =
-                                HistBin::subtract(scratch.left_sums[dst + k], cell_bins[src + k]);
-                        }
                     }
                 }
             }

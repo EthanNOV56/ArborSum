@@ -1113,7 +1113,11 @@ fn brute_force_oblivious_tree_oracle(
                 for k in 0..k_outputs {
                     let ck = c * k_outputs + k;
                     let (bmin, bmax) = cell_bounds[ck];
-                    let w_eval = if is_cat && reg.cat_l2 > 0.0 {
+                    let unconstrained_local = eff_reg.max_delta_step.is_none()
+                        && eff_reg.path_smooth == 0.0
+                        && !bmin.is_finite()
+                        && !bmax.is_finite();
+                    let w_eval = if unconstrained_local || (is_cat && reg.cat_l2 > 0.0) {
                         oracle_leaf_weight(cell_sums[ck], nc, &eff_reg, None, bmin, bmax)
                     } else {
                         cell_weights[ck]
@@ -1586,8 +1590,11 @@ fn verify_oblivious_tree_against_oracle(
         let allowed_gain_err = (tol * exp.gain.abs().max(1.0)).max(gain_abs_tol);
         assert!(
             (g_gain - exp.gain).abs() <= allowed_gain_err,
-            "{label} level {lvl}: gain mismatch got {g_gain} vs oracle {} (allowed={allowed_gain_err})",
-            exp.gain
+            "{label} level {lvl}: gain mismatch got {g_gain} vs oracle {} (allowed={allowed_gain_err}) feat={} tb={} dl={}",
+            exp.gain,
+            exp.feature,
+            exp.threshold_bin,
+            exp.default_left
         );
     }
     assert_eq!(tree.leaf_values().len(), oracle.leaf_values.len());
@@ -4069,4 +4076,452 @@ fn oblivious_separate_trees_parallel_class_batcher_zero_alloc_hot_loop() {
         ws1.scores(),
         ws16.scores(),
     );
+}
+
+// ============================================================================
+// WP-6B-1: Oblivious VectorLeaf + NaN Fused SIMD Split-Scan & 2^40 Cancellation Fix
+// ============================================================================
+
+#[test]
+fn wp6b1_oblivious_vector_nan18_oracle_cancellation_and_determinism() {
+    let _guard = TEST_PHASE_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let pool1 = ThreadPool::new(1).unwrap();
+    let pool4 = ThreadPool::new(4).unwrap();
+    let pool14 = ThreadPool::new(14).unwrap();
+    let det = det_cfg(0x6B01_A001);
+
+    // Dataset featuring:
+    // - cols 0..3: continuous numerical columns with ~18% NaN
+    // - col 4: single-finite-value + NaN column (`k_fin == 1, nb == 2`)
+    // - col 5: all-NaN column (`is_trivial`, 0 finite bins)
+    // - col 6: continuous numerical column with 18% NaN carrying a `+2^40`-weighted missing row
+    let n_rows = 240usize;
+    let n_cols = 7usize;
+    let mut rng = SplitMix64::new(0x6B01_A002);
+    let mut x = vec![0.0_f32; n_rows * n_cols];
+    for r in 0..n_rows {
+        let row = &mut x[r * n_cols..(r + 1) * n_cols];
+        for cell in row.iter_mut().take(4) {
+            *cell = if next_unit_f64(&mut rng) < 0.18 {
+                f32::NAN
+            } else {
+                ((next_unit_f64(&mut rng) - 0.5) * 6.0) as f32
+            };
+        }
+        // Single-finite-value + NaN (`k_fin == 1, nb == 2`)
+        row[4] = if r % 4 == 0 { f32::NAN } else { 1.0_f32 };
+        // All-NaN column
+        row[5] = f32::NAN;
+        // Numerical column with explicit missing row at r == 0 (for 2^40 outlier test) + 18% NaN
+        row[6] = if r == 0 || next_unit_f64(&mut rng) < 0.18 {
+            f32::NAN
+        } else {
+            ((next_unit_f64(&mut rng) - 0.5) * 8.0) as f32
+        };
+    }
+
+    let kinds = vec![FeatureKind::Numerical; n_cols];
+    let binning = BinningConfig {
+        max_bin: 32,
+        min_data_in_bin: 2,
+        enable_efb: false,
+        ..BinningConfig::default()
+    };
+    let view = RowMajorView::try_new(&x, n_rows, n_cols).unwrap();
+    let (ds, mappers) =
+        QuantizedDataset::from_row_major_f32(view, &kinds, &binning, &det, &pool4).unwrap();
+    assert_eq!(
+        ds.column_meta(4).unwrap().num_non_missing_bins(),
+        1,
+        "col 4 must be single-finite-bin + NaN (k_fin == 1)"
+    );
+    assert!(ds.column_meta(4).unwrap().has_missing);
+
+    // 1. End-to-end Oblivious(6) vs standalone `brute_force_oblivious_tree_oracle` across
+    //    K in {1, 2, 3, 4, 7, 20} (unconstrained fast path with 18% NaN, k_fin==1, all-NaN)
+    //    AND 0-ULP `1T == 4T == 14T` (`deterministic = true`).
+    for &k in &[1usize, 2, 3, 4, 7, 20] {
+        let mut y = vec![0.0_f64; n_rows * k];
+        for r in 0..n_rows {
+            let x0 = if x[r * n_cols].is_nan() {
+                1.5
+            } else {
+                f64::from(x[r * n_cols])
+            };
+            let x1 = if x[r * n_cols + 1].is_nan() {
+                -2.0
+            } else {
+                f64::from(x[r * n_cols + 1])
+            };
+            let x4_miss = if x[r * n_cols + 4].is_nan() {
+                2.5
+            } else {
+                -0.5
+            };
+            for ch in 0..k {
+                let phase = ((ch + 1) as f64) * 0.37;
+                y[r * k + ch] = (phase.cos() * x0 + phase.sin() * x1)
+                    + (if ch % 2 == 0 { x4_miss } else { -0.5 * x4_miss });
+            }
+        }
+        let objective = if k == 1 {
+            ObjectiveSpec::L2
+        } else {
+            ObjectiveSpec::MultiRMSE { num_targets: k }
+        };
+        let make_cfg = |threads: usize, depth: usize| BoostingConfig {
+            objective: objective.clone(),
+            multi_output_strategy: MultiOutputStrategy::VectorLeaf,
+            n_estimators: 2,
+            learning_rate: 0.2,
+            growth: TreeGrowthConfig {
+                policy: TreeGrowthPolicy::Oblivious { depth },
+                min_child_samples: 3,
+                min_child_weight: 0.1,
+                min_split_gain: 0.0,
+            },
+            regularization: RegularizationConfig {
+                reg_lambda: 1.0,
+                ..RegularizationConfig::default()
+            },
+            grad_hess_precision: GradHessPrecision::F64,
+            determinism: det,
+            parallelism: ParallelismConfig {
+                num_threads: Some(threads),
+                mode: ParallelMode::Auto,
+            },
+            ..BoostingConfig::default()
+        };
+
+        let tt = TrainingTargets::new_f64(&y);
+        let cfg_4t = make_cfg(4, 6);
+        let mut ws4 = GbdtWorkspace::try_new(&cfg_4t, &ds, &mappers, &pool4).unwrap();
+        let base = ws4.init_scores_vec_from_targets(&tt, None, &pool4).unwrap();
+        ws4.prepare_iteration_gradients(0, &tt, &pool4).unwrap();
+        let mut grads_cm = vec![GradHessF64::default(); n_rows * k];
+        for ch in 0..k {
+            for r in 0..n_rows {
+                grads_cm[ch * n_rows + r] = GradHessF64 {
+                    grad: base[ch] - y[r * k + ch],
+                    hess: 1.0,
+                };
+            }
+        }
+        let oracle = brute_force_oblivious_tree_oracle(
+            &ds,
+            &grads_cm,
+            k,
+            6,
+            &cfg_4t.growth,
+            &cfg_4t.regularization,
+            cfg_4t.learning_rate,
+            &[],
+            None,
+        );
+        let mut buf4 = CompiledObliviousTreeBuffer::with_capacities(6, k as u32, 0);
+        let tree4 = ws4
+            .build_next_oblivious_tree(0, 0, &ds, &mappers, &tt, &pool4, &mut buf4)
+            .unwrap();
+        verify_oblivious_tree_against_oracle(
+            &format!("WP-6B-1 unconstrained 18%-NaN K={k}"),
+            &tree4,
+            &oracle,
+            &mappers,
+            1e-11,
+            0.0,
+        );
+
+        // Strict `0`-ULP `1T == 4T == 14T` determinism across 2 boosting rounds.
+        let cfg_1t = make_cfg(1, 6);
+        let cfg_14t = make_cfg(14, 6);
+        let mut ws1 = GbdtWorkspace::try_new(&cfg_1t, &ds, &mappers, &pool1).unwrap();
+        let mut ws14 = GbdtWorkspace::try_new(&cfg_14t, &ds, &mappers, &pool14).unwrap();
+        ws1.init_scores_vec_from_targets(&tt, None, &pool1).unwrap();
+        ws14.init_scores_vec_from_targets(&tt, None, &pool14)
+            .unwrap();
+        let mut buf1 = ws1.allocate_oblivious_tree_buffer();
+        let mut buf14 = ws14.allocate_oblivious_tree_buffer();
+        ws1.build_next_oblivious_tree_into_buffer(0, 0, &ds, &mappers, &tt, &pool1, &mut buf1)
+            .unwrap();
+        ws14.build_next_oblivious_tree_into_buffer(0, 0, &ds, &mappers, &tt, &pool14, &mut buf14)
+            .unwrap();
+        ws1.build_next_oblivious_tree_into_buffer(1, 0, &ds, &mappers, &tt, &pool1, &mut buf1)
+            .unwrap();
+        ws4.build_next_oblivious_tree_into_buffer(1, 0, &ds, &mappers, &tt, &pool4, &mut buf4)
+            .unwrap();
+        ws14.build_next_oblivious_tree_into_buffer(1, 0, &ds, &mappers, &tt, &pool14, &mut buf14)
+            .unwrap();
+        assert_slice_bits_eq(
+            &format!("WP-6B-1 K={k} Oblivious(6) NaN18 1T==4T"),
+            ws1.scores(),
+            ws4.scores(),
+        );
+        assert_slice_bits_eq(
+            &format!("WP-6B-1 K={k} Oblivious(6) NaN18 1T==14T"),
+            ws1.scores(),
+            ws14.scores(),
+        );
+    }
+
+    // 2. Single-finite-bin + NaN boundary cut (`k_fin == 1, nb == 2`) isolated dataset:
+    //    only col 4 has signal, verifying `{all finite} vs {NaN}` (`t = 0, default_left = false`)
+    //    wins cleanly and matches `brute_force_oblivious_tree_oracle`.
+    {
+        let k = 7usize;
+        let x_single: Vec<f32> = (0..n_rows)
+            .map(|r| if r % 3 == 0 { f32::NAN } else { 2.0_f32 })
+            .collect();
+        let v_single = RowMajorView::try_new(&x_single, n_rows, 1).unwrap();
+        let (ds_s, map_s) = QuantizedDataset::from_row_major_f32(
+            v_single,
+            &[FeatureKind::Numerical],
+            &binning,
+            &det,
+            &pool4,
+        )
+        .unwrap();
+        assert_eq!(ds_s.column_meta(0).unwrap().num_non_missing_bins(), 1);
+        assert!(ds_s.column_meta(0).unwrap().has_missing);
+
+        let mut y_s = vec![0.0_f64; n_rows * k];
+        for r in 0..n_rows {
+            let val = if r % 3 == 0 { 5.0 } else { -2.5 };
+            for ch in 0..k {
+                y_s[r * k + ch] = val * ((ch + 1) as f64);
+            }
+        }
+        let cfg_s = BoostingConfig {
+            objective: ObjectiveSpec::MultiRMSE { num_targets: k },
+            multi_output_strategy: MultiOutputStrategy::VectorLeaf,
+            n_estimators: 1,
+            learning_rate: 0.25,
+            growth: TreeGrowthConfig {
+                policy: TreeGrowthPolicy::Oblivious { depth: 2 },
+                min_child_samples: 3,
+                min_child_weight: 0.1,
+                min_split_gain: 0.0,
+            },
+            regularization: RegularizationConfig {
+                reg_lambda: 1.0,
+                ..RegularizationConfig::default()
+            },
+            grad_hess_precision: GradHessPrecision::F64,
+            determinism: det,
+            parallelism: ParallelismConfig {
+                num_threads: Some(4),
+                mode: ParallelMode::Auto,
+            },
+            ..BoostingConfig::default()
+        };
+        let tt_s = TrainingTargets::new_f64(&y_s);
+        let mut ws_s = GbdtWorkspace::try_new(&cfg_s, &ds_s, &map_s, &pool4).unwrap();
+        let base_s = ws_s
+            .init_scores_vec_from_targets(&tt_s, None, &pool4)
+            .unwrap();
+        ws_s.prepare_iteration_gradients(0, &tt_s, &pool4).unwrap();
+        let mut grads_s = vec![GradHessF64::default(); n_rows * k];
+        for ch in 0..k {
+            for r in 0..n_rows {
+                grads_s[ch * n_rows + r] = GradHessF64 {
+                    grad: base_s[ch] - y_s[r * k + ch],
+                    hess: 1.0,
+                };
+            }
+        }
+        let oracle_s = brute_force_oblivious_tree_oracle(
+            &ds_s,
+            &grads_s,
+            k,
+            2,
+            &cfg_s.growth,
+            &cfg_s.regularization,
+            cfg_s.learning_rate,
+            &[],
+            None,
+        );
+        let mut buf_s = CompiledObliviousTreeBuffer::with_capacities(2, k as u32, 0);
+        let tree_s = ws_s
+            .build_next_oblivious_tree(0, 0, &ds_s, &map_s, &tt_s, &pool4, &mut buf_s)
+            .unwrap();
+        assert_eq!(tree_s.depth(), 1);
+        assert!(!tree_s.splits()[0].default_left());
+        verify_oblivious_tree_against_oracle(
+            "WP-6B-1 k_fin==1 boundary K=7",
+            &tree_s,
+            &oracle_s,
+            &map_s,
+            1e-11,
+            0.0,
+        );
+    }
+
+    // 3. `+2^40` missing-row weight outlier: verifies BOTH the new unconstrained L0 fast path AND
+    //    the constrained fallback (`L1`, `path_smooth`, `max_delta_step`, `monotone_constraints`)
+    //    match `brute_force_oblivious_tree_oracle` with zero `+mb - mb` finite prefix erasure!
+    {
+        let k = 7usize;
+        let big_w = (1u64 << 40) as f64;
+        let mut w_out = vec![1.0_f64; n_rows];
+        w_out[0] = big_w; // row 0 is NaN on col 6!
+        let mut y_out = vec![0.0_f64; n_rows * k];
+        for r in 0..n_rows {
+            let v6 = if x[r * n_cols + 6].is_nan() {
+                0.75
+            } else {
+                f64::from(x[r * n_cols + 6])
+            };
+            for ch in 0..k {
+                // Strong clean finite signal on col 6 (`v6 > 0`) plus a huge outlier on missing row 0.
+                y_out[r * k + ch] = if r == 0 {
+                    2.0 + (ch as f64) * 0.1
+                } else {
+                    (if v6 > 0.0 { 1.5 } else { -1.5 }) * ((ch as f64) * 0.25 + 1.0)
+                };
+            }
+        }
+        let tt_out = TrainingTargets::new_f64(&y_out).with_weights_f64(&w_out);
+
+        let configs: [(&str, RegularizationConfig, Vec<i8>); 2] = [
+            (
+                "WP-6B-1 2^40-missing unconstrained K=7",
+                RegularizationConfig {
+                    reg_lambda: 1.0,
+                    ..RegularizationConfig::default()
+                },
+                Vec::new(),
+            ),
+            (
+                "WP-6B-1 2^40-missing constrained L1+smooth+mds+mono K=7",
+                RegularizationConfig {
+                    reg_alpha: 0.25,
+                    reg_lambda: 1.5,
+                    path_smooth: 2.0,
+                    max_delta_step: Some(3.0),
+                    ..RegularizationConfig::default()
+                },
+                vec![0, 0, 0, 0, 0, 0, 1],
+            ),
+        ];
+
+        for (label, reg_c, mono_c) in configs {
+            let mut cfg_c = BoostingConfig {
+                objective: ObjectiveSpec::MultiRMSE { num_targets: k },
+                multi_output_strategy: MultiOutputStrategy::VectorLeaf,
+                n_estimators: 1,
+                learning_rate: 0.2,
+                growth: TreeGrowthConfig {
+                    policy: TreeGrowthPolicy::Oblivious { depth: 4 },
+                    min_child_samples: 3,
+                    min_child_weight: 0.1,
+                    min_split_gain: 0.0,
+                },
+                regularization: reg_c,
+                grad_hess_precision: GradHessPrecision::F64,
+                determinism: det,
+                parallelism: ParallelismConfig {
+                    num_threads: Some(4),
+                    mode: ParallelMode::Auto,
+                },
+                ..BoostingConfig::default()
+            };
+            if !mono_c.is_empty() {
+                cfg_c.monotone_constraints = Some(mono_c.clone());
+            }
+            let mut ws_c = GbdtWorkspace::try_new(&cfg_c, &ds, &mappers, &pool4).unwrap();
+            let base_c = ws_c
+                .init_scores_vec_from_targets(&tt_out, None, &pool4)
+                .unwrap();
+            ws_c.prepare_iteration_gradients(0, &tt_out, &pool4)
+                .unwrap();
+            let mut grads_c = vec![GradHessF64::default(); n_rows * k];
+            for ch in 0..k {
+                for r in 0..n_rows {
+                    grads_c[ch * n_rows + r] = GradHessF64 {
+                        grad: w_out[r] * (base_c[ch] - y_out[r * k + ch]),
+                        hess: w_out[r],
+                    };
+                }
+            }
+            let oracle_c = brute_force_oblivious_tree_oracle(
+                &ds,
+                &grads_c,
+                k,
+                4,
+                &cfg_c.growth,
+                &cfg_c.regularization,
+                cfg_c.learning_rate,
+                &mono_c,
+                None,
+            );
+            let mut buf_c = CompiledObliviousTreeBuffer::with_capacities(4, k as u32, 0);
+            let tree_c = ws_c
+                .build_next_oblivious_tree(0, 0, &ds, &mappers, &tt_out, &pool4, &mut buf_c)
+                .unwrap();
+            verify_oblivious_tree_against_oracle(label, &tree_c, &oracle_c, &mappers, 1e-9, 1e-6);
+        }
+    }
+}
+
+#[test]
+fn wp6b1_oblivious_vector_nan18_zero_alloc_hot_loop() {
+    let _write_guard = TEST_PHASE_LOCK.write().unwrap_or_else(|e| e.into_inner());
+    let n_rows = 1_024usize;
+    let n_dense = 8usize;
+    let n_sparse = 4usize;
+    let n_cols = n_dense + n_sparse;
+    let (x_tr, _, sig_tr, _) = make_nan18_efb_dataset(n_rows, 0, n_dense, n_sparse, 0x6B01_B001);
+    let view_tr = RowMajorView::try_new(&x_tr, n_rows, n_cols).unwrap();
+    let kinds = vec![FeatureKind::Numerical; n_cols];
+    let binning = BinningConfig::default().with_efb(true);
+    let pool4 = ThreadPool::new(4).unwrap();
+    let (qds, mappers) = QuantizedDataset::from_block(
+        RowBlockView::from(view_tr),
+        &kinds,
+        &binning,
+        &DeterminismConfig::default(),
+        &pool4,
+    )
+    .unwrap();
+
+    for &k in &[7usize, 20usize] {
+        let y_tr = make_multiclass_labels_from_signal(&sig_tr, k);
+        let targets = TrainingTargets::new(&y_tr);
+        let cfg = BoostingConfig::multiclass(k as u32)
+            .with_multi_output_strategy(MultiOutputStrategy::VectorLeaf)
+            .with_oblivious(6)
+            .with_n_estimators(4)
+            .with_learning_rate(0.1)
+            .with_min_child_samples(8)
+            .with_efb(true)
+            .with_deterministic(true)
+            .with_threads(4)
+            .with_seed(0x6B01_B100 ^ (k as u64));
+
+        let mut ws = GbdtWorkspace::try_new(&cfg, &qds, &mappers, &pool4).unwrap();
+        ws.init_scores_vec_from_targets(&targets, None, &pool4)
+            .unwrap();
+        let mut buf = ws.allocate_oblivious_tree_buffer();
+
+        // Warm up round 0 before enabling strict zero-allocation tracking.
+        ws.build_next_oblivious_tree_into_buffer(0, 0, &qds, &mappers, &targets, &pool4, &mut buf)
+            .unwrap();
+
+        ALLOC_CALLS.store(0, Ordering::SeqCst);
+        REALLOC_CALLS.store(0, Ordering::SeqCst);
+        TRACKING.store(true, Ordering::SeqCst);
+        for iter in 1..4 {
+            ws.build_next_oblivious_tree_into_buffer(
+                iter, 0, &qds, &mappers, &targets, &pool4, &mut buf,
+            )
+            .unwrap();
+        }
+        TRACKING.store(false, Ordering::SeqCst);
+        let allocs = ALLOC_CALLS.load(Ordering::SeqCst);
+        let reallocs = REALLOC_CALLS.load(Ordering::SeqCst);
+        assert_eq!(
+            allocs + reallocs,
+            0,
+            "WP-6B-1 Oblivious(6) VectorLeaf NaN18 K={k} hot loop allocated (alloc={allocs}, realloc={reallocs})"
+        );
+    }
 }
