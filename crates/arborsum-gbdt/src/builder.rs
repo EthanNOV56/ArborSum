@@ -2943,31 +2943,33 @@ impl GbdtWorkspace {
             min_active_features,
         );
 
-        let materialize_row_major = if train_rows_owned.is_some() {
-            // Zero-copy row-subset training avoids materializing an `N_full`-row RowMajor table;
-            // deterministic col-wise multi-block matches row-wise to `0` ULP.
-            false
-        } else {
-            match config.parallelism.mode {
-                ParallelMode::ForceColWise => false,
-                ParallelMode::ForceRowWise => n_exec_groups > 0,
-                ParallelMode::Auto => {
-                    if config.determinism.deterministic {
-                        max_threads > 1 && auto_row_wise_family
-                    } else {
-                        let max_nondet_groups = (2 * max_threads).max(ROW_WISE_MAX_AUTO_GROUPS);
-                        max_threads > 1
-                            && n_rows >= ROW_WISE_AUTO_MIN_ROWS
-                            && bytes_per_slot_raw <= ROW_WISE_MAX_HIST_BYTES
-                            && (bytes_per_slot_raw <= ROW_WISE_L1D_HIST_BYTES
-                                || min_active_groups < max_threads)
-                            && min_active_groups > 0
-                            && min_active_groups <= max_nondet_groups
-                            && min_active_features <= max_nondet_groups
+        let materialize_row_major = !is_oblivious
+            && leaf_vector_dim == 1
+            && if train_rows_owned.is_some() {
+                // Zero-copy row-subset training avoids materializing an `N_full`-row RowMajor table;
+                // deterministic col-wise multi-block matches row-wise to `0` ULP.
+                false
+            } else {
+                match config.parallelism.mode {
+                    ParallelMode::ForceColWise => false,
+                    ParallelMode::ForceRowWise => n_exec_groups > 0,
+                    ParallelMode::Auto => {
+                        if config.determinism.deterministic {
+                            max_threads > 1 && auto_row_wise_family
+                        } else {
+                            let max_nondet_groups = (2 * max_threads).max(ROW_WISE_MAX_AUTO_GROUPS);
+                            max_threads > 1
+                                && n_rows >= ROW_WISE_AUTO_MIN_ROWS
+                                && bytes_per_slot_raw <= ROW_WISE_MAX_HIST_BYTES
+                                && (bytes_per_slot_raw <= ROW_WISE_L1D_HIST_BYTES
+                                    || min_active_groups < max_threads)
+                                && min_active_groups > 0
+                                && min_active_groups <= max_nondet_groups
+                                && min_active_features <= max_nondet_groups
+                        }
                     }
                 }
-            }
-        };
+            };
 
         let row_major_bin = if materialize_row_major {
             Some(dataset.build_row_major_bin(&layout, config.binning.sparse_threshold, pool)?)
@@ -3229,6 +3231,7 @@ impl GbdtWorkspace {
                 config.grad_hess_precision,
                 &layout,
                 &exec_group_spans,
+                dataset,
                 max_feature_bins_all,
                 max_threads,
             )?),

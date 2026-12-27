@@ -61,9 +61,10 @@ pub const NORMAL_NLL_LOG_SIGMA_MAX: f64 = 15.0;
 /// Minimum unscaled location curvature floor (`1e-16`) for `NormalNLL` (`exp(-30) > 1e-16`).
 pub const NORMAL_NLL_MU_HESS_FLOOR: f64 = GLM_HESS_FLOOR;
 
-/// Minimum unscaled log-scale curvature floor (`1e-2`) for `NormalNLL`, bounding `z = 0` unshrunk
-/// Newton steps to `-100.0` while staying exact (`2 * z^2`) for all `|z| >= 0.070711`.
-pub const NORMAL_NLL_LOG_SIGMA_HESS_FLOOR: f64 = 1e-2;
+/// Minimum unscaled log-scale curvature floor (`2.0`) for `NormalNLL`: exact Gaussian log-scale
+/// Fisher information `I_ss = E[2 * Z^2] = 2.0`, forming the positive-definite Fisher-observed
+/// majorizing curvature `max(2 * z^2, 2.0)` with global monotone descent for all `z`.
+pub const NORMAL_NLL_LOG_SIGMA_HESS_FLOOR: f64 = 2.0;
 
 /// Constant `0.5 * ln(2 * pi)` for exact Gaussian negative log-likelihood evaluation.
 pub const HALF_LN_2PI: f64 = 0.918_938_533_204_672_7;

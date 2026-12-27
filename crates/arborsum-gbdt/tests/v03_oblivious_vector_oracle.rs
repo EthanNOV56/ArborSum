@@ -33,7 +33,8 @@ use arborsum_core::dataset::{QuantizedDataset, RowBlockView, RowMajorView};
 use arborsum_core::error::{ArborError, Result};
 use arborsum_core::kernels::objective::{
     GAMMA_SCORE_CLAMP, HALF_LN_2PI, NORMAL_NLL_LOG_SIGMA_HESS_FLOOR, NORMAL_NLL_LOG_SIGMA_MAX,
-    NORMAL_NLL_LOG_SIGMA_MIN, NORMAL_NLL_MU_HESS_FLOOR, gamma_loss_sample, normal_nll_loss_sample,
+    NORMAL_NLL_LOG_SIGMA_MIN, NORMAL_NLL_MU_HESS_FLOOR, gamma_loss_sample,
+    normal_nll_grad_hess_f64, normal_nll_loss_sample,
 };
 use arborsum_core::parallel::ThreadPool;
 use arborsum_core::rng::SplitMix64;
@@ -41,7 +42,7 @@ use arborsum_core::tree::{ObliviousTree, PostTransform, TreeEnsemble};
 use arborsum_core::types::{FeatureKind, GradHess, GradHessF64, HistBin};
 use arborsum_gbdt::{
     CompiledObliviousTreeBuffer, CompiledTreeBuffer, EvalScratch, EvalTargets, GammaDeviance,
-    GammaObjective, GbdtWorkspace, LeafRenewalContext, Metric, MultiPinball,
+    GammaObjective, GbdtBooster, GbdtWorkspace, LeafRenewalContext, Metric, MultiPinball,
     MultiQuantileObjective, MultiRmse, MultiRmseObjective, NormalNll, NormalNllObjective,
     Objective, ObjectiveScratch, QuantileObjective, TrainingTargets,
 };
@@ -773,8 +774,51 @@ fn normal_nll_objective_metric_fd_stability_and_determinism() {
                 <= 1e-7 * h_s_raw.abs().max(1.0)
         );
         let z = (mu - y[i]) * (-s).exp();
-        if z.abs() >= 0.08 {
+        if z.abs() > 1.0 {
             assert!((h_s_raw - fd_h_s).abs() <= 1e-7 * h_s_raw.abs().max(1.0));
+        } else {
+            assert_eq!(h_s_raw.to_bits(), 2.0_f64.to_bits());
+        }
+    }
+
+    // Explicit Fisher-Observed majorizing curvature & global monotone descent theorem:
+    // For |z| <= 1.0, h_s == 2.0 (0 ULP); for every z, unregularized step `-g_s / h_s`
+    // satisfies `normal_nll_loss_sample(y, mu, s - g_s / h_s) <= normal_nll_loss_sample(y, mu, s)`.
+    assert_eq!(NORMAL_NLL_LOG_SIGMA_HESS_FLOOR.to_bits(), 2.0_f64.to_bits());
+    for &s in &[-3.0_f64, -0.5, 0.0, 0.7, 2.5] {
+        let sigma = s.exp();
+        for &z_mag in &[0.0_f64, 1e-8, 0.1, 0.5, 0.99, 1.0, 1.5, 5.0, 50.0] {
+            for &sign in &[-1.0_f64, 1.0] {
+                let z = sign * z_mag;
+                let mu = 1.25_f64;
+                let y_val = mu - z * sigma;
+                let ((_g_mu, _h_mu), (g_s_raw, h_s_raw)) = normal_nll_grad_hess_f64(y_val, mu, s);
+                if z_mag <= 1.0 {
+                    assert_eq!(
+                        h_s_raw.to_bits(),
+                        2.0_f64.to_bits(),
+                        "expected Fisher floor 2.0 for z={z}, s={s}, got {h_s_raw}"
+                    );
+                } else {
+                    assert!(
+                        (h_s_raw - 2.0 * z * z).abs() <= 1e-12 * h_s_raw,
+                        "expected observed 2*z^2 for z={z}, s={s}, got {h_s_raw}"
+                    );
+                }
+                let step = -g_s_raw / h_s_raw;
+                let l_before = normal_nll_loss_sample(y_val, mu, s);
+                let l_after = normal_nll_loss_sample(y_val, mu, s + step);
+                assert!(
+                    l_after <= l_before + 1e-15,
+                    "global monotone descent violated at z={z}, s={s}: {l_after} > {l_before}"
+                );
+                if (z * z - 1.0).abs() > 1e-12 {
+                    assert!(
+                        l_after < l_before,
+                        "expected strict descent at z={z}, s={s}: {l_after} >= {l_before}"
+                    );
+                }
+            }
         }
     }
 
@@ -1337,6 +1381,11 @@ fn brute_force_oblivious_tree_oracle(
         } else {
             monotone_constraints.get(win.feature).copied().unwrap_or(0)
         };
+        let eff_min_samples = if win.is_categorical {
+            growth.min_child_samples.max(reg.min_data_per_group)
+        } else {
+            growth.min_child_samples
+        };
 
         let mut next_cells = Vec::with_capacity(num_cells * 2);
         let mut next_sums = vec![HistBin::zero(); num_cells * 2 * k_outputs];
@@ -1394,48 +1443,60 @@ fn brute_force_oblivious_tree_oracle(
                     next_weights[rk] = pw;
                     next_bounds[lk] = (bmin, bmax);
                     next_bounds[rk] = (bmin, bmax);
-                } else if nl == 0 || nr == 0 {
-                    let left_empty = nl == 0;
-                    let w_non =
-                        oracle_leaf_weight(cell_sums[pk], np, &eff_reg, Some(pw), bmin, bmax);
-                    let w_emp = if eff_reg.path_smooth > 0.0 {
-                        pw.clamp(bmin, bmax)
-                    } else {
-                        0.0_f64.clamp(bmin, bmax)
-                    };
-                    let (mut wl, mut wr) = if left_empty {
-                        (w_emp, w_non)
-                    } else {
-                        (w_non, w_emp)
-                    };
-                    if (mono_sign == 1 && wl > wr) || (mono_sign == -1 && wl < wr) {
-                        if left_empty {
-                            wl = wr;
-                        } else {
-                            wr = wl;
-                        }
-                    }
-                    let (bl, br) = oracle_propagate_bounds(bmin, bmax, mono_sign, wl, wr);
-                    next_weights[lk] = wl;
-                    next_weights[rk] = wr;
-                    next_bounds[lk] = bl;
-                    next_bounds[rk] = br;
                 } else {
-                    let mut wl =
-                        oracle_leaf_weight(next_sums[lk], nl, &eff_reg, Some(pw), bmin, bmax);
-                    let mut wr =
-                        oracle_leaf_weight(next_sums[rk], nr, &eff_reg, Some(pw), bmin, bmax);
-                    if (mono_sign == 1 && wl > wr) || (mono_sign == -1 && wl < wr) {
-                        let wp =
-                            oracle_leaf_weight(cell_sums[pk], np, &eff_reg, Some(pw), bmin, bmax);
-                        wl = wp;
-                        wr = wp;
+                    let sl = next_sums[lk];
+                    let sr = next_sums[rk];
+                    let child_inadmissible = nl == 0
+                        || nr == 0
+                        || nl < eff_min_samples
+                        || nr < eff_min_samples
+                        || !sl.sum_grad.is_finite()
+                        || !sl.sum_hess.is_finite()
+                        || !sr.sum_grad.is_finite()
+                        || !sr.sum_hess.is_finite()
+                        || sl.sum_hess <= 0.0
+                        || sr.sum_hess <= 0.0
+                        || sl.sum_hess < growth.min_child_weight
+                        || sr.sum_hess < growth.min_child_weight;
+                    if child_inadmissible {
+                        let ps = cell_sums[pk];
+                        let w_pool = if np >= eff_min_samples.max(1)
+                            && ps.sum_grad.is_finite()
+                            && ps.sum_hess.is_finite()
+                            && ps.sum_hess > 0.0
+                            && ps.sum_hess >= growth.min_child_weight
+                        {
+                            oracle_leaf_weight(ps, np, &eff_reg, Some(pw), bmin, bmax)
+                        } else {
+                            oracle_canonicalize_zero(pw.clamp(bmin, bmax))
+                        };
+                        let (bl, br) =
+                            oracle_propagate_bounds(bmin, bmax, mono_sign, w_pool, w_pool);
+                        next_weights[lk] = w_pool;
+                        next_weights[rk] = w_pool;
+                        next_bounds[lk] = bl;
+                        next_bounds[rk] = br;
+                    } else {
+                        let mut wl = oracle_leaf_weight(sl, nl, &eff_reg, Some(pw), bmin, bmax);
+                        let mut wr = oracle_leaf_weight(sr, nr, &eff_reg, Some(pw), bmin, bmax);
+                        if (mono_sign == 1 && wl > wr) || (mono_sign == -1 && wl < wr) {
+                            let wp = oracle_leaf_weight(
+                                cell_sums[pk],
+                                np,
+                                &eff_reg,
+                                Some(pw),
+                                bmin,
+                                bmax,
+                            );
+                            wl = wp;
+                            wr = wp;
+                        }
+                        let (bl, br) = oracle_propagate_bounds(bmin, bmax, mono_sign, wl, wr);
+                        next_weights[lk] = wl;
+                        next_weights[rk] = wr;
+                        next_bounds[lk] = bl;
+                        next_bounds[rk] = br;
                     }
-                    let (bl, br) = oracle_propagate_bounds(bmin, bmax, mono_sign, wl, wr);
-                    next_weights[lk] = wl;
-                    next_weights[rk] = wr;
-                    next_bounds[lk] = bl;
-                    next_bounds[rk] = br;
                 }
             }
 
@@ -3243,6 +3304,455 @@ fn independent_bruteforce_vector_flattree_root_split_oracle_numerical_and_catego
             "vector FlatTree leaf[{idx}]: got {} vs oracle {}",
             lv[idx],
             oracle.leaf_values[idx]
+        );
+    }
+}
+
+fn sample_standard_normal(rng: &mut SplitMix64) -> f64 {
+    let u1 = ((rng.next_u64() >> 11) as f64 * (1.0 / ((1u64 << 53) as f64))).max(1e-15);
+    let u2 = (rng.next_u64() >> 11) as f64 * (1.0 / ((1u64 << 53) as f64));
+    (-2.0 * u1.ln()).sqrt() * (2.0 * core::f64::consts::PI * u2).cos()
+}
+
+fn mean_normal_nll(y: &[f64], raw_preds: &[f64]) -> f64 {
+    let n = y.len();
+    assert_eq!(raw_preds.len(), 2 * n);
+    let mut sum = 0.0_f64;
+    for i in 0..n {
+        sum += normal_nll_loss_sample(y[i], raw_preds[2 * i], raw_preds[2 * i + 1]);
+    }
+    sum / (n as f64)
+}
+
+#[test]
+fn normal_nll_oblivious_vector_leaf_matches_separate_trees_and_scale_equivariance() {
+    let _guard = TEST_PHASE_LOCK.read().unwrap();
+    let n_train = 4_000usize;
+    let n_test = 1_000usize;
+    let n_total = n_train + n_test;
+    let n_cols = 6usize;
+
+    let mut rng = SplitMix64::new(0x24B0_BEEF_CAFE_0001);
+    let mut x_all = vec![0.0_f32; n_total * n_cols];
+    let mut y_homo = vec![0.0_f64; n_total];
+    let mut y_hetero = vec![0.0_f64; n_total];
+    for r in 0..n_total {
+        for c in 0..n_cols {
+            let u = ((rng.next_u64() >> 11) as f64 * (1.0 / ((1u64 << 53) as f64))) * 2.0 - 1.0;
+            x_all[r * n_cols + c] = u as f32;
+        }
+        let x0 = x_all[r * n_cols] as f64;
+        let x1 = x_all[r * n_cols + 1] as f64;
+        let x2 = x_all[r * n_cols + 2] as f64;
+        let signal = 1.8 * x0 + 0.35 * x0 * x0 - 1.4 * x1 + 0.9 * x2.sin();
+        let eps_h = sample_standard_normal(&mut rng);
+        let eps_v = sample_standard_normal(&mut rng);
+        y_homo[r] = signal + 0.35 * eps_h;
+        let sigma_x = (-1.2 + 0.8 * x0).exp();
+        y_hetero[r] = signal + sigma_x * eps_v;
+    }
+
+    let x_train = RowMajorView::try_new(&x_all[..n_train * n_cols], n_train, n_cols).unwrap();
+    let x_test = RowMajorView::try_new(&x_all[n_train * n_cols..], n_test, n_cols).unwrap();
+    let y_homo_train = &y_homo[..n_train];
+    let y_homo_test = &y_homo[n_train..];
+    let y_hetero_train = &y_hetero[..n_train];
+    let y_hetero_test = &y_hetero[n_train..];
+
+    let base_reg = RegularizationConfig {
+        reg_lambda: 1.0,
+        ..RegularizationConfig::default()
+    };
+    let det_1t = DeterminismConfig {
+        deterministic: true,
+        ..DeterminismConfig::default()
+    };
+
+    // 1. Homoscedastic parity: Oblivious(6) VectorLeaf vs SeparateTrees (`<= SeparateTrees + 0.015`).
+    let cfg_ob_vl = BoostingConfig {
+        objective: ObjectiveSpec::NormalNLL,
+        multi_output_strategy: MultiOutputStrategy::VectorLeaf,
+        n_estimators: 80,
+        learning_rate: 0.1,
+        growth: TreeGrowthConfig {
+            policy: TreeGrowthPolicy::Oblivious { depth: 6 },
+            min_child_samples: 20,
+            min_child_weight: 1.0,
+            min_split_gain: 0.0,
+        },
+        regularization: base_reg,
+        determinism: det_1t,
+        parallelism: ParallelismConfig {
+            num_threads: Some(4),
+            mode: ParallelMode::Auto,
+        },
+        ..BoostingConfig::default()
+    };
+    let mut cfg_ob_sep = cfg_ob_vl.clone();
+    cfg_ob_sep.multi_output_strategy = MultiOutputStrategy::SeparateTrees;
+    let mut cfg_lw_sep = cfg_ob_sep.clone();
+    cfg_lw_sep.growth.policy = TreeGrowthPolicy::LeafWise {
+        num_leaves: 64,
+        max_depth: Some(6),
+    };
+
+    let model_ob_vl = GbdtBooster::new(cfg_ob_vl.clone())
+        .unwrap()
+        .fit_block_f64(RowBlockView::RowMajorF32(x_train), y_homo_train)
+        .unwrap();
+    let model_ob_sep = GbdtBooster::new(cfg_ob_sep)
+        .unwrap()
+        .fit_block_f64(RowBlockView::RowMajorF32(x_train), y_homo_train)
+        .unwrap();
+    let model_lw_sep = GbdtBooster::new(cfg_lw_sep)
+        .unwrap()
+        .fit_block_f64(RowBlockView::RowMajorF32(x_train), y_homo_train)
+        .unwrap();
+
+    let mut pred_ob_vl = vec![0.0_f64; 2 * n_test];
+    let mut pred_ob_sep = vec![0.0_f64; 2 * n_test];
+    let mut pred_lw_sep = vec![0.0_f64; 2 * n_test];
+    let pool4 = ThreadPool::new(4).unwrap();
+    model_ob_vl
+        .ensemble()
+        .predict_block_into(
+            RowBlockView::RowMajorF32(x_test),
+            true,
+            &mut pred_ob_vl,
+            &pool4,
+        )
+        .unwrap();
+    model_ob_sep
+        .ensemble()
+        .predict_block_into(
+            RowBlockView::RowMajorF32(x_test),
+            true,
+            &mut pred_ob_sep,
+            &pool4,
+        )
+        .unwrap();
+    model_lw_sep
+        .ensemble()
+        .predict_block_into(
+            RowBlockView::RowMajorF32(x_test),
+            true,
+            &mut pred_lw_sep,
+            &pool4,
+        )
+        .unwrap();
+
+    let nll_ob_vl = mean_normal_nll(y_homo_test, &pred_ob_vl);
+    let nll_ob_sep = mean_normal_nll(y_homo_test, &pred_ob_sep);
+    let nll_lw_sep = mean_normal_nll(y_homo_test, &pred_lw_sep);
+    eprintln!(
+        "NormalNLL homoscedastic test NLL: Oblivious(6) VectorLeaf={nll_ob_vl:.6}, \
+         Oblivious(6) SeparateTrees={nll_ob_sep:.6}, LeafWise SeparateTrees={nll_lw_sep:.6}"
+    );
+    assert!(
+        nll_ob_vl <= nll_ob_sep + 0.015,
+        "Oblivious(6) VectorLeaf test NLL ({nll_ob_vl:.6}) exceeded Oblivious SeparateTrees ({nll_ob_sep:.6}) + 0.015"
+    );
+    assert!(
+        nll_ob_vl <= nll_lw_sep + 0.015,
+        "Oblivious(6) VectorLeaf test NLL ({nll_ob_vl:.6}) exceeded LeafWise SeparateTrees ({nll_lw_sep:.6}) + 0.015"
+    );
+
+    // 2. Heteroscedastic: Oblivious(6) VectorLeaf must recover spatially varying log_sigma(x)
+    // and beat constant-sigma homoscedastic baseline by >= 0.20 nats!
+    let model_het = GbdtBooster::new(cfg_ob_vl.clone())
+        .unwrap()
+        .fit_block_f64(RowBlockView::RowMajorF32(x_train), y_hetero_train)
+        .unwrap();
+    let mut pred_het_train = vec![0.0_f64; 2 * n_train];
+    let mut pred_het_test = vec![0.0_f64; 2 * n_test];
+    model_het
+        .ensemble()
+        .predict_block_into(
+            RowBlockView::RowMajorF32(x_train),
+            true,
+            &mut pred_het_train,
+            &pool4,
+        )
+        .unwrap();
+    model_het
+        .ensemble()
+        .predict_block_into(
+            RowBlockView::RowMajorF32(x_test),
+            true,
+            &mut pred_het_test,
+            &pool4,
+        )
+        .unwrap();
+    let nll_het = mean_normal_nll(y_hetero_test, &pred_het_test);
+    // Constant-sigma baseline using the fitted mu(x) and global residual MLE variance on train.
+    let train_mse: f64 = (0..n_train)
+        .map(|i| {
+            let r = pred_het_train[2 * i] - y_hetero_train[i];
+            r * r
+        })
+        .sum::<f64>()
+        / (n_train as f64);
+    let const_log_sigma = 0.5 * train_mse.max(1e-30).ln();
+    let mut pred_const_sigma = pred_het_test.clone();
+    for i in 0..n_test {
+        pred_const_sigma[2 * i + 1] = const_log_sigma;
+    }
+    let nll_const_sigma = mean_normal_nll(y_hetero_test, &pred_const_sigma);
+    eprintln!(
+        "NormalNLL heteroscedastic test NLL: Oblivious(6) VectorLeaf={nll_het:.6}, \
+         const-sigma baseline={nll_const_sigma:.6} (gain={:.6} nats)",
+        nll_const_sigma - nll_het
+    );
+    assert!(
+        nll_het + 0.20 <= nll_const_sigma,
+        "Heteroscedastic Oblivious(6) VectorLeaf ({nll_het:.6}) failed to beat const-sigma baseline ({nll_const_sigma:.6}) by >= 0.20 nats"
+    );
+
+    // 3. 0-ULP 1T == 4T determinism on NormalNLL Oblivious(6) VectorLeaf.
+    let mut cfg_1t = cfg_ob_vl.clone();
+    cfg_1t.n_estimators = 12;
+    cfg_1t.parallelism.num_threads = Some(1);
+    let mut cfg_4t = cfg_1t.clone();
+    cfg_4t.parallelism.num_threads = Some(4);
+    let m1 = GbdtBooster::new(cfg_1t)
+        .unwrap()
+        .fit_block_f64(RowBlockView::RowMajorF32(x_train), y_hetero_train)
+        .unwrap();
+    let m4 = GbdtBooster::new(cfg_4t)
+        .unwrap()
+        .fit_block_f64(RowBlockView::RowMajorF32(x_train), y_hetero_train)
+        .unwrap();
+    let pool1 = ThreadPool::new(1).unwrap();
+    let mut p1 = vec![0.0_f64; 2 * n_test];
+    let mut p4 = vec![0.0_f64; 2 * n_test];
+    m1.ensemble()
+        .predict_block_into(RowBlockView::RowMajorF32(x_test), true, &mut p1, &pool1)
+        .unwrap();
+    m4.ensemble()
+        .predict_block_into(RowBlockView::RowMajorF32(x_test), true, &mut p4, &pool4)
+        .unwrap();
+    for i in 0..p1.len() {
+        assert_eq!(
+            p1[i].to_bits(),
+            p4[i].to_bits(),
+            "NormalNLL Oblivious(6) VectorLeaf 1T != 4T at idx {i}: {} vs {}",
+            p1[i],
+            p4[i]
+        );
+    }
+
+    // 4. Finite non-NaN convergence across adversarial target scales `1e-50..1e13`.
+    let n_sc = 256usize;
+    let x_sc = RowMajorView::try_new(&x_all[..n_sc * n_cols], n_sc, n_cols).unwrap();
+    for &scale in &[1e-50_f64, 1e-9, 1.0, 1e8, 1e13] {
+        let y_sc: Vec<f64> = y_homo[..n_sc].iter().map(|&v| v * scale).collect();
+        let mut cfg_sc = cfg_ob_vl.clone();
+        cfg_sc.n_estimators = 8;
+        cfg_sc.growth.min_child_samples = 8;
+        cfg_sc.growth.min_child_weight = 1e-30;
+        let m_sc = GbdtBooster::new(cfg_sc)
+            .unwrap()
+            .fit_block_f64(RowBlockView::RowMajorF32(x_sc), &y_sc)
+            .unwrap();
+        let mut p_sc = vec![0.0_f64; 2 * n_sc];
+        m_sc.ensemble()
+            .predict_block_into(RowBlockView::RowMajorF32(x_sc), true, &mut p_sc, &pool4)
+            .unwrap();
+        assert!(
+            p_sc.iter().all(|v| v.is_finite()),
+            "non-finite prediction at scale={scale}"
+        );
+    }
+}
+
+#[test]
+fn oblivious_depth_8_pool_cells_gt_64_and_branch2_bundle_det_parity() {
+    let _guard = TEST_PHASE_LOCK.read().unwrap();
+    let pool1 = ThreadPool::new(1).unwrap();
+    let pool4 = ThreadPool::new(4).unwrap();
+
+    // Regression test A: Oblivious(8) (`pool_cells = 128 > 64`) with `n_rows = 20_000`
+    // (`>= DET_STRIPE_MIN_ROWS`) and `G_act = 1` -> at level 5 (`num_cells = 32`),
+    // `next_scratch_slot` exceeds 64 (former OOB panic in `slot_info`/`slot_list`).
+    let n_rows = 20_000usize;
+    let mut x1 = vec![0.0_f32; n_rows];
+    let mut y1 = vec![0.0_f64; n_rows];
+    for r in 0..n_rows {
+        let v = ((r * 97 + 13) % 1000) as f32 / 1000.0;
+        x1[r] = v;
+        y1[r] = (v as f64 - 0.5).powi(2) * 4.0 + (v as f64 * 12.0).sin();
+    }
+    let view1 = RowMajorView::try_new(&x1, n_rows, 1).unwrap();
+    let cfg_d8_det_1t = BoostingConfig {
+        objective: ObjectiveSpec::L2,
+        n_estimators: 3,
+        learning_rate: 0.1,
+        growth: TreeGrowthConfig {
+            policy: TreeGrowthPolicy::Oblivious { depth: 8 },
+            min_child_samples: 4,
+            min_child_weight: 1e-3,
+            min_split_gain: 0.0,
+        },
+        determinism: DeterminismConfig {
+            deterministic: true,
+            ..DeterminismConfig::default()
+        },
+        parallelism: ParallelismConfig {
+            num_threads: Some(1),
+            mode: ParallelMode::Auto,
+        },
+        ..BoostingConfig::default()
+    };
+    let mut cfg_d8_det_4t = cfg_d8_det_1t.clone();
+    cfg_d8_det_4t.parallelism.num_threads = Some(4);
+    let mut cfg_d8_nondet_4t = cfg_d8_det_4t.clone();
+    cfg_d8_nondet_4t.determinism.deterministic = false;
+
+    let m_d8_1t = GbdtBooster::new(cfg_d8_det_1t)
+        .unwrap()
+        .fit_block_f64(RowBlockView::RowMajorF32(view1), &y1)
+        .unwrap();
+    let m_d8_4t = GbdtBooster::new(cfg_d8_det_4t)
+        .unwrap()
+        .fit_block_f64(RowBlockView::RowMajorF32(view1), &y1)
+        .unwrap();
+    let m_d8_nondet = GbdtBooster::new(cfg_d8_nondet_4t)
+        .unwrap()
+        .fit_block_f64(RowBlockView::RowMajorF32(view1), &y1)
+        .unwrap();
+
+    let mut p_d8_1t = vec![0.0_f64; n_rows];
+    let mut p_d8_4t = vec![0.0_f64; n_rows];
+    let mut p_d8_nondet = vec![0.0_f64; n_rows];
+    m_d8_1t
+        .ensemble()
+        .predict_block_into(RowBlockView::RowMajorF32(view1), true, &mut p_d8_1t, &pool1)
+        .unwrap();
+    m_d8_4t
+        .ensemble()
+        .predict_block_into(RowBlockView::RowMajorF32(view1), true, &mut p_d8_4t, &pool4)
+        .unwrap();
+    m_d8_nondet
+        .ensemble()
+        .predict_block_into(
+            RowBlockView::RowMajorF32(view1),
+            true,
+            &mut p_d8_nondet,
+            &pool4,
+        )
+        .unwrap();
+    for i in 0..n_rows {
+        assert_eq!(
+            p_d8_1t[i].to_bits(),
+            p_d8_4t[i].to_bits(),
+            "Oblivious(8) det 1T != 4T at row {i}"
+        );
+        assert!(p_d8_nondet[i].is_finite());
+    }
+
+    // Regression test B: EFB Bundle + Sparse + Dense features on `n_rows = 20_000` with
+    // `Oblivious(6)` `VectorLeaf` (`K = 3`), verifying `0`-ULP `1T == 4T` determinism across
+    // Branch 1, Branch 2 (Bundle parallelization at `level = d - 1`), Branch 3, LPT density
+    // weights, and 2-pass sub-striped `partition_level_cells`.
+    let n_cols = 8usize;
+    let k = 3usize;
+    let mut xb = vec![0.0_f32; n_rows * n_cols];
+    let mut yb = vec![0.0_f64; n_rows * k];
+    for r in 0..n_rows {
+        let d0 = ((r * 31 + 7) % 200) as f32 / 200.0;
+        let d1 = ((r * 53 + 11) % 200) as f32 / 200.0;
+        xb[r * n_cols] = d0;
+        xb[r * n_cols + 1] = d1;
+        // Columns 2..=5: mutually exclusive sparse one-hot columns -> packed into EFB Bundle!
+        let active_oh = r % 20;
+        if active_oh < 4 {
+            xb[r * n_cols + 2 + active_oh] = 1.0;
+        }
+        // Column 6: 5% NNZ standalone sparse column
+        if r % 20 == 7 {
+            xb[r * n_cols + 6] = ((r % 13) + 1) as f32;
+        }
+        // Column 7: dense
+        xb[r * n_cols + 7] = ((r * 19) % 100) as f32 / 100.0;
+
+        let oh_sig = if active_oh < 4 {
+            (active_oh as f64 + 1.0) * 0.5
+        } else {
+            0.0
+        };
+        yb[r * k] = 2.0 * d0 as f64 - 1.5 * d1 as f64 + oh_sig;
+        yb[r * k + 1] = -d0 as f64 + 2.2 * d1 as f64 - 0.7 * oh_sig;
+        yb[r * k + 2] = (d0 * d1) as f64 + 0.3 * xb[r * n_cols + 6] as f64;
+    }
+    let view_b = RowMajorView::try_new(&xb, n_rows, n_cols).unwrap();
+    let cfg_b_1t = BoostingConfig {
+        objective: ObjectiveSpec::MultiRMSE { num_targets: k },
+        multi_output_strategy: MultiOutputStrategy::VectorLeaf,
+        n_estimators: 3,
+        learning_rate: 0.15,
+        growth: TreeGrowthConfig {
+            policy: TreeGrowthPolicy::Oblivious { depth: 6 },
+            min_child_samples: 10,
+            min_child_weight: 1e-3,
+            min_split_gain: 0.0,
+        },
+        binning: BinningConfig {
+            enable_efb: true,
+            ..BinningConfig::default()
+        },
+        determinism: DeterminismConfig {
+            deterministic: true,
+            ..DeterminismConfig::default()
+        },
+        parallelism: ParallelismConfig {
+            num_threads: Some(1),
+            mode: ParallelMode::Auto,
+        },
+        ..BoostingConfig::default()
+    };
+    let mut cfg_b_4t = cfg_b_1t.clone();
+    cfg_b_4t.parallelism.num_threads = Some(4);
+    let mut cfg_b_nondet = cfg_b_4t.clone();
+    cfg_b_nondet.determinism.deterministic = false;
+
+    let mb1 = GbdtBooster::new(cfg_b_1t)
+        .unwrap()
+        .fit_block_f64(RowBlockView::RowMajorF32(view_b), &yb)
+        .unwrap();
+    let mb4 = GbdtBooster::new(cfg_b_4t)
+        .unwrap()
+        .fit_block_f64(RowBlockView::RowMajorF32(view_b), &yb)
+        .unwrap();
+    let mb_nd = GbdtBooster::new(cfg_b_nondet)
+        .unwrap()
+        .fit_block_f64(RowBlockView::RowMajorF32(view_b), &yb)
+        .unwrap();
+
+    let mut pb1 = vec![0.0_f64; n_rows * k];
+    let mut pb4 = vec![0.0_f64; n_rows * k];
+    let mut pb_nd = vec![0.0_f64; n_rows * k];
+    mb1.ensemble()
+        .predict_block_into(RowBlockView::RowMajorF32(view_b), true, &mut pb1, &pool1)
+        .unwrap();
+    mb4.ensemble()
+        .predict_block_into(RowBlockView::RowMajorF32(view_b), true, &mut pb4, &pool4)
+        .unwrap();
+    mb_nd
+        .ensemble()
+        .predict_block_into(RowBlockView::RowMajorF32(view_b), true, &mut pb_nd, &pool4)
+        .unwrap();
+    for i in 0..pb1.len() {
+        assert_eq!(
+            pb1[i].to_bits(),
+            pb4[i].to_bits(),
+            "Oblivious(6) Bundle VectorLeaf det 1T != 4T at idx {i}"
+        );
+        assert!(pb_nd[i].is_finite());
+        assert!(
+            (pb1[i] - pb_nd[i]).abs() <= 1e-6 * pb1[i].abs().max(1.0),
+            "Oblivious(6) Bundle VectorLeaf nondet diverged at idx {i}: {} vs {}",
+            pb1[i],
+            pb_nd[i]
         );
     }
 }

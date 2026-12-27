@@ -3863,6 +3863,24 @@ pub(crate) struct ObliviousBuildWorkspace {
     tmp_sum_b: Vec<HistBin>,
     /// Per-parent cancellation flags for parallel Step-B subtraction (`len == pool_cells`).
     sub_cancelled_parents: Vec<AtomicBool>,
+    /// Precomputed effective work per 1024 rows for each `ExecutionGroup` (for LPT scheduling).
+    group_work_per_1k_rows: Vec<u32>,
+    /// Precomputed fixed bin-reconstruction work (bundle `total_bins`) for each `ExecutionGroup`.
+    group_fixed_bins: Vec<u32>,
+}
+
+/// Estimates per-task work for LPT scheduling from effective-NNZ row density and fixed bundle bins.
+#[inline]
+fn estimate_group_task_weight(
+    cell_rows: usize,
+    eff_per_1k: u32,
+    fixed_bins: u32,
+    k_outputs: usize,
+) -> u64 {
+    let row_work = ((cell_rows as u64).saturating_mul(u64::from(eff_per_1k)) >> 10)
+        .saturating_mul(k_outputs as u64);
+    let bin_work = u64::from(fixed_bins).saturating_mul(k_outputs as u64);
+    row_work.saturating_add(bin_work)
 }
 
 impl ObliviousBuildWorkspace {
@@ -3875,6 +3893,7 @@ impl ObliviousBuildWorkspace {
         precision: GradHessPrecision,
         layout: &LeafHistLayout,
         exec_group_spans: &[ExecGroupSpan],
+        dataset: &QuantizedDataset,
         max_feature_bins: usize,
         max_threads: usize,
     ) -> Result<Self> {
@@ -3972,6 +3991,35 @@ impl ObliviousBuildWorkspace {
         let ck_max = max_leaves.saturating_mul(k_outputs);
         let max_cat_words = max_feature_bins.div_ceil(64).max(1);
 
+        let ds_rows = dataset.n_rows().max(1);
+        let columns = dataset.columns();
+        let bundles = dataset.bundles();
+        let exec_groups = dataset.execution_groups();
+        let mut group_work_per_1k_rows = Vec::with_capacity(exec_groups.len());
+        let mut group_fixed_bins = Vec::with_capacity(exec_groups.len());
+        for &group in exec_groups {
+            let (eff_per_1k, fixed_bins) = match group {
+                ExecutionGroup::Single { feature } => {
+                    let col = &columns[feature as usize];
+                    let eff = match col {
+                        FeatureColumn::SparseU8 { .. } | FeatureColumn::SparseU16 { .. } => {
+                            let col_nnz = col.nnz();
+                            ((col_nnz.saturating_mul(1024)).div_ceil(ds_rows)).clamp(16, 1024)
+                                as u32
+                        }
+                        _ => 1024,
+                    };
+                    (eff, 0u32)
+                }
+                ExecutionGroup::Bundle { bundle_id } => {
+                    let bundle = &bundles[bundle_id as usize];
+                    (1536u32, u32::from(bundle.total_bins()))
+                }
+            };
+            group_work_per_1k_rows.push(eff_per_1k);
+            group_fixed_bins.push(fixed_bins);
+        }
+
         Ok(Self {
             target_depth: d,
             k_outputs,
@@ -4012,6 +4060,8 @@ impl ObliviousBuildWorkspace {
             tmp_sum_a: vec![HistBin::zero(); k_outputs],
             tmp_sum_b: vec![HistBin::zero(); k_outputs],
             sub_cancelled_parents: (0..pool_cells).map(|_| AtomicBool::new(false)).collect(),
+            group_work_per_1k_rows,
+            group_fixed_bins,
         })
     }
 
@@ -4423,10 +4473,20 @@ impl ObliviousBuildWorkspace {
             } else {
                 *effective_reg
             };
+            let eff_min_samples = if winner.is_categorical {
+                config
+                    .growth
+                    .min_child_samples
+                    .max(effective_reg.min_data_per_group)
+            } else {
+                config.growth.min_child_samples
+            };
             self.advance_level_cell_stats(
                 num_cells,
                 precision,
                 block_size,
+                eff_min_samples,
+                config.growth.min_child_weight,
                 &eff_reg_level,
                 win_mono,
                 indices.active(),
@@ -4782,9 +4842,13 @@ impl ObliviousBuildWorkspace {
         // Under `deterministic == true`, stripe eligibility & count MUST NOT depend on
         // `pool.num_threads()` so `1T`, `4T`, and `14T` accumulate and merge the exact same
         // stripes in the exact same order (`0` ULP).
+        // Under `deterministic == false`, stripe ONLY when `total_units < 2 * pool.num_threads()`
+        // with work-proportional `target_s = (2 * T).div_ceil(total_units)` so `l >= 2` skips
+        // extra scratch-slot zero/merge barriers and executes single-barrier Branch 3.
         let n_build_cells = self.build_cells.len();
         let total_units = n_active_groups.saturating_mul(n_build_cells);
-        let free_slots = self.pool_cells.saturating_sub(num_cells);
+        let usable_pool_slots = self.pool_cells.min(MAX_BUILD_WAVE_SLOTS);
+        let free_slots = usable_pool_slots.saturating_sub(num_cells);
         let det_stripe_eligible = if determinism.deterministic {
             k_outputs <= 16
                 && total_units > 0
@@ -4794,26 +4858,29 @@ impl ObliviousBuildWorkspace {
             k_outputs <= 16
                 && pool.num_threads() > 1
                 && total_units > 0
-                && total_units < 32usize.max(2 * pool.num_threads())
+                && total_units < 2 * pool.num_threads()
                 && total_build_rows >= DET_STRIPE_MIN_ROWS
         };
 
         if det_stripe_eligible
             && free_slots >= n_build_cells
-            && n_build_cells <= MAX_OBLIVIOUS_SLOTS
+            && n_build_cells <= MAX_BUILD_WAVE_SLOTS
         {
             // Unused-slot multi-stripe parallel build for BOTH `Single` and `Bundle` groups!
             // Stripe 0 of build cell `c` writes directly into `curr_bins[c]`; stripes `1..s_cnt`
             // write into unused pool slots `num_cells..`, so all `(cell, group, stripe)` tasks
             // execute in ONE LPT-balanced parallel wave followed by ONE parallel merge wave!
             let max_s_by_slots = (free_slots / n_build_cells) + 1;
-            let target_s = 64usize
-                .div_ceil(total_units)
-                .clamp(2, 6)
-                .min(max_s_by_slots);
+            let target_s = if determinism.deterministic {
+                64usize.div_ceil(total_units)
+            } else {
+                (2 * pool.num_threads()).div_ceil(total_units)
+            }
+            .clamp(2, 6)
+            .min(max_s_by_slots);
 
-            let mut cell_s_cnt = [1usize; MAX_OBLIVIOUS_SLOTS];
-            let mut cell_scratch_base = [0usize; MAX_OBLIVIOUS_SLOTS];
+            let mut cell_s_cnt = [1usize; MAX_BUILD_WAVE_SLOTS];
+            let mut cell_scratch_base = [0usize; MAX_BUILD_WAVE_SLOTS];
             let mut next_scratch_slot = num_cells;
             for (ci, &c) in self.build_cells.iter().enumerate() {
                 let r_len = self.cell_ranges[c].len;
@@ -4829,12 +4896,12 @@ impl ObliviousBuildWorkspace {
 
             // Build table mapping every active slot -> `(build_cell_idx, stripe_idx)`.
             let total_used_slots = next_scratch_slot;
-            let mut slot_info = [(usize::MAX, 0usize); MAX_OBLIVIOUS_SLOTS];
-            let mut slot_list = [0usize; MAX_OBLIVIOUS_SLOTS];
+            let mut slot_info = [(u16::MAX, 0u16); MAX_BUILD_WAVE_SLOTS];
+            let mut slot_list = [0u16; MAX_BUILD_WAVE_SLOTS];
             let mut n_slot_list = 0usize;
             for (ci, &c) in self.build_cells.iter().enumerate() {
-                slot_info[c] = (ci, 0);
-                slot_list[n_slot_list] = c;
+                slot_info[c] = (ci as u16, 0);
+                slot_list[n_slot_list] = c as u16;
                 n_slot_list += 1;
             }
             for (ci, &_c) in self.build_cells.iter().enumerate() {
@@ -4842,8 +4909,8 @@ impl ObliviousBuildWorkspace {
                 let sb = cell_scratch_base[ci];
                 for s_idx in 1..sc {
                     let s_slot = sb + (s_idx - 1);
-                    slot_info[s_slot] = (ci, s_idx);
-                    slot_list[n_slot_list] = s_slot;
+                    slot_info[s_slot] = (ci as u16, s_idx as u16);
+                    slot_list[n_slot_list] = s_slot as u16;
                     n_slot_list += 1;
                 }
             }
@@ -4851,8 +4918,11 @@ impl ObliviousBuildWorkspace {
             // followed by sequential scratch slots `num_cells..total_used_slots`)!
 
             if pool.num_threads() <= 1 {
-                for &s_slot in &slot_list[..n_slot_list] {
-                    let (ci, s_idx) = slot_info[s_slot];
+                for &s_slot_u16 in &slot_list[..n_slot_list] {
+                    let s_slot = usize::from(s_slot_u16);
+                    let (ci_u16, s_idx_u16) = slot_info[s_slot];
+                    let ci = usize::from(ci_u16);
+                    let s_idx = usize::from(s_idx_u16);
                     let c = self.build_cells[ci];
                     let sc = cell_s_cnt[ci];
                     let range = self.cell_ranges[c];
@@ -5033,13 +5103,15 @@ impl ObliviousBuildWorkspace {
                     let mut wave_slots: [CacheLineAligned<Mutex<Option<StripeBuildUnit<'_>>>>;
                         MAX_BUILD_WAVE_SLOTS] =
                         [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_BUILD_WAVE_SLOTS];
-                    let mut weights = [0usize; MAX_BUILD_WAVE_SLOTS];
+                    let mut weights = [0u64; MAX_BUILD_WAVE_SLOTS];
                     let mut order = [0u16; MAX_BUILD_WAVE_SLOTS];
                     let mut wave_len = 0usize;
 
                     while s_cursor < n_slot_list && wave_len < MAX_BUILD_WAVE_SLOTS {
-                        let s_slot = slot_list[s_cursor];
-                        let (ci, s_idx) = slot_info[s_slot];
+                        let s_slot = usize::from(slot_list[s_cursor]);
+                        let (ci_u16, s_idx_u16) = slot_info[s_slot];
+                        let ci = usize::from(ci_u16);
+                        let s_idx = usize::from(s_idx_u16);
                         if grp_cursor == 0 {
                             let skip_slots = s_slot - prev_slot;
                             let (_, ab) = rest_bins.split_at_mut(skip_slots * cell_bin_stride);
@@ -5055,7 +5127,10 @@ impl ObliviousBuildWorkspace {
                         }
                         let c = self.build_cells[ci];
                         let r_len = self.cell_ranges[c].len;
-                        let s_rows = r_len.div_ceil(cell_s_cnt[ci]).max(1);
+                        let s_len_step = r_len.div_ceil(cell_s_cnt[ci]).max(1);
+                        let s_lo = (s_idx * s_len_step).min(r_len);
+                        let s_hi = ((s_idx + 1) * s_len_step).min(r_len);
+                        let s_rows = s_hi - s_lo;
 
                         while grp_cursor < n_active_groups && wave_len < MAX_BUILD_WAVE_SLOTS {
                             let g_idx = active_exec_groups[grp_cursor] as usize;
@@ -5069,15 +5144,16 @@ impl ObliviousBuildWorkspace {
                             within_slot_counts = tc;
                             within_slot_pos = span.slot_start + span.slot_len;
 
-                            let g_mult = match execution_groups[g_idx] {
-                                ExecutionGroup::Bundle { .. } => 3,
-                                ExecutionGroup::Single { .. } => 2,
-                            };
                             *wave_slots[wave_len]
                                 .get_mut()
                                 .unwrap_or_else(|e| e.into_inner()) =
                                 Some((ci, s_idx, g_idx, gb, gc));
-                            weights[wave_len] = s_rows.saturating_mul(g_mult);
+                            weights[wave_len] = estimate_group_task_weight(
+                                s_rows,
+                                self.group_work_per_1k_rows[g_idx],
+                                self.group_fixed_bins[g_idx],
+                                k_outputs,
+                            );
                             order[wave_len] = wave_len as u16;
                             wave_len += 1;
                             grp_cursor += 1;
@@ -5367,8 +5443,10 @@ impl ObliviousBuildWorkspace {
                     });
                 }
             }
-        } else if det_stripe_eligible {
-            // Fixed-block deterministic stripe parallelization per `(cell, group)` (`0`-ULP `1T == NT`).
+        } else if determinism.deterministic && det_stripe_eligible {
+            // Fixed-block deterministic stripe parallelization per `(cell, group)` (`0`-ULP `1T == NT`)
+            // for BOTH `Single` and `Bundle` groups when `free_slots < n_build_cells`.
+            // Under `nondet`, this branch is bypassed so execution falls through to parallel Branch 3.
             let bs = determinism.deterministic_row_block_size.max(32);
             let stripe_len = bs.saturating_mul(16).max(bs);
             let wave_width = pool.num_threads().min(self.thread_scratch.len()).max(1);
@@ -5393,8 +5471,8 @@ impl ObliviousBuildWorkspace {
                     let dst_counts = &mut curr_counts[c * cell_cnt_stride + span.slot_start
                         ..c * cell_cnt_stride + span.slot_start + span.slot_len];
 
-                    if num_stripes <= 1 || matches!(group, ExecutionGroup::Bundle { .. }) {
-                        // Single stripe or bundle: build sequentially in one shot.
+                    if num_stripes <= 1 {
+                        // Single stripe: build sequentially in one shot.
                         match precision {
                             GradHessPrecision::F32 => {
                                 let gh = if root_contiguous {
@@ -5480,16 +5558,17 @@ impl ObliviousBuildWorkspace {
                         continue;
                     }
 
-                    // Multi-stripe deterministic parallel build for Single column (`num_stripes >= 2`).
-                    let ExecutionGroup::Single { feature } = group else {
-                        unreachable!()
+                    // Multi-stripe deterministic parallel build for BOTH `Single` and `Bundle`
+                    // (`num_stripes >= 2`): accumulate raw stripes into per-thread scratch,
+                    // merge in strict ascending stripe order, and finalize `most_freq_bin` once.
+                    let active_bins = match group {
+                        ExecutionGroup::Single { feature } => {
+                            usize::from(dataset.column_metas()[feature as usize].num_bins)
+                        }
+                        ExecutionGroup::Bundle { .. } => span.slot_len,
                     };
-                    let f = feature as usize;
-                    let col = &dataset.columns()[f];
-                    let meta = &dataset.column_metas()[f];
-                    let nb = usize::from(meta.num_bins);
-                    dst_bins[..nb * k_outputs].fill(HistBin::zero());
-                    dst_counts[..nb].fill(0);
+                    dst_bins[..active_bins * k_outputs].fill(HistBin::zero());
+                    dst_counts[..active_bins].fill(0);
 
                     let mut wave_start = 0usize;
                     while wave_start < num_stripes {
@@ -5507,7 +5586,6 @@ impl ObliviousBuildWorkspace {
                             let s_idx = wave_start + tid;
                             let s_lo = s_idx * stripe_len;
                             let s_hi = (s_lo + stripe_len).min(range.len);
-                            let s_len = s_hi - s_lo;
                             let s_idxs = &cell_idxs[s_lo..s_hi];
                             let mut ts = thread_scratch_ref[tid]
                                 .lock()
@@ -5517,10 +5595,8 @@ impl ObliviousBuildWorkspace {
                                 stripe_counts,
                                 ..
                             } = &mut *ts;
-                            let sb = &mut stripe_bins.as_mut_slice()[..nb * k_outputs];
-                            let sc = &mut stripe_counts.as_mut_slice()[..nb];
-                            // Note: compute stripe-local sum for sparse `most_freq_bin` reconstruction.
-                            let mut local_sums = [HistBin::zero(); 16];
+                            let sb = &mut stripe_bins.as_mut_slice()[..active_bins * k_outputs];
+                            let sc = &mut stripe_counts.as_mut_slice()[..active_bins];
                             match precision {
                                 GradHessPrecision::F32 => {
                                     let gh = if root_contiguous {
@@ -5529,28 +5605,16 @@ impl ObliviousBuildWorkspace {
                                         &ord_gh_f32_ref[(ord_off + s_lo) * k_outputs
                                             ..(ord_off + s_hi) * k_outputs]
                                     };
-                                    if matches!(
-                                        col,
-                                        FeatureColumn::SparseU8 { .. }
-                                            | FeatureColumn::SparseU16 { .. }
-                                    ) && k_outputs <= 16
-                                    {
-                                        for pos in 0..s_len {
-                                            for k in 0..k_outputs {
-                                                gh[pos * k_outputs + k]
-                                                    .accumulate_into(&mut local_sums[k]);
-                                            }
-                                        }
-                                    }
-                                    build_vector_single_feature_direct(
-                                        col,
-                                        meta,
+                                    accum_vector_exec_group_raw(
+                                        group,
+                                        span,
+                                        dataset,
+                                        bundle_workspaces,
                                         s_idxs,
                                         ds_contiguous.then_some(s_lo),
                                         ds_indices_sorted,
                                         gh,
                                         k_outputs,
-                                        &local_sums[..k_outputs.min(16)],
                                         sb,
                                         sc,
                                     );
@@ -5562,28 +5626,16 @@ impl ObliviousBuildWorkspace {
                                         &ord_gh_f64_ref[(ord_off + s_lo) * k_outputs
                                             ..(ord_off + s_hi) * k_outputs]
                                     };
-                                    if matches!(
-                                        col,
-                                        FeatureColumn::SparseU8 { .. }
-                                            | FeatureColumn::SparseU16 { .. }
-                                    ) && k_outputs <= 16
-                                    {
-                                        for pos in 0..s_len {
-                                            for k in 0..k_outputs {
-                                                gh[pos * k_outputs + k]
-                                                    .accumulate_into(&mut local_sums[k]);
-                                            }
-                                        }
-                                    }
-                                    build_vector_single_feature_direct(
-                                        col,
-                                        meta,
+                                    accum_vector_exec_group_raw(
+                                        group,
+                                        span,
+                                        dataset,
+                                        bundle_workspaces,
                                         s_idxs,
                                         ds_contiguous.then_some(s_lo),
                                         ds_indices_sorted,
                                         gh,
                                         k_outputs,
-                                        &local_sums[..k_outputs.min(16)],
                                         sb,
                                         sc,
                                     );
@@ -5594,9 +5646,9 @@ impl ObliviousBuildWorkspace {
                         // Merge stripes in strict ascending order (`0..wave_len`).
                         for slot in self.thread_scratch.iter().take(wave_len) {
                             let ts = slot.lock().unwrap_or_else(|e| e.into_inner());
-                            let sb = &ts.stripe_bins.as_slice()[..nb * k_outputs];
-                            let sc = &ts.stripe_counts.as_slice()[..nb];
-                            for b in 0..nb {
+                            let sb = &ts.stripe_bins.as_slice()[..active_bins * k_outputs];
+                            let sc = &ts.stripe_counts.as_slice()[..active_bins];
+                            for b in 0..active_bins {
                                 if sc[b] > 0 {
                                     dst_counts[b] += sc[b];
                                     let off = b * k_outputs;
@@ -5607,6 +5659,56 @@ impl ObliviousBuildWorkspace {
                             }
                         }
                         wave_start += wave_len;
+                    }
+
+                    // Finalize `most_freq_bin` once on merged raw bins (`0`-ULP identical to `1T`).
+                    match precision {
+                        GradHessPrecision::F32 => {
+                            let gh = if root_contiguous {
+                                &self.row_gh_f32.as_slice()[..range.len * k_outputs]
+                            } else {
+                                &self.ordered_gh_f32.as_slice()
+                                    [ord_off * k_outputs..(ord_off + range.len) * k_outputs]
+                            };
+                            finalize_vector_exec_group_mfb(
+                                group,
+                                span,
+                                dataset,
+                                layout,
+                                bundle_workspaces,
+                                cell_idxs,
+                                ds_contiguous.then_some(0),
+                                ds_indices_sorted,
+                                gh,
+                                k_outputs,
+                                c_sums,
+                                dst_bins,
+                                dst_counts,
+                            );
+                        }
+                        GradHessPrecision::F64 => {
+                            let gh = if root_contiguous {
+                                &self.row_gh_f64.as_slice()[..range.len * k_outputs]
+                            } else {
+                                &self.ordered_gh_f64.as_slice()
+                                    [ord_off * k_outputs..(ord_off + range.len) * k_outputs]
+                            };
+                            finalize_vector_exec_group_mfb(
+                                group,
+                                span,
+                                dataset,
+                                layout,
+                                bundle_workspaces,
+                                cell_idxs,
+                                ds_contiguous.then_some(0),
+                                ds_indices_sorted,
+                                gh,
+                                k_outputs,
+                                c_sums,
+                                dst_bins,
+                                dst_counts,
+                            );
+                        }
                     }
                 }
             }
@@ -5736,7 +5838,7 @@ impl ObliviousBuildWorkspace {
                     let mut wave_slots: [CacheLineAligned<Mutex<Option<BuildUnit<'_>>>>;
                         MAX_BUILD_WAVE_SLOTS] =
                         [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_BUILD_WAVE_SLOTS];
-                    let mut weights = [0usize; MAX_BUILD_WAVE_SLOTS];
+                    let mut weights = [0u64; MAX_BUILD_WAVE_SLOTS];
                     let mut order = [0u16; MAX_BUILD_WAVE_SLOTS];
                     let mut wave_len = 0usize;
 
@@ -5771,14 +5873,15 @@ impl ObliviousBuildWorkspace {
                             within_cell_counts = tc;
                             within_cell_slot_pos = span.slot_start + span.slot_len;
 
-                            let g_mult = match execution_groups[g_idx] {
-                                ExecutionGroup::Bundle { .. } => 3,
-                                ExecutionGroup::Single { .. } => 2,
-                            };
                             *wave_slots[wave_len]
                                 .get_mut()
                                 .unwrap_or_else(|e| e.into_inner()) = Some((c, g_idx, gb, gc));
-                            weights[wave_len] = c_rows.saturating_mul(g_mult);
+                            weights[wave_len] = estimate_group_task_weight(
+                                c_rows,
+                                self.group_work_per_1k_rows[g_idx],
+                                self.group_fixed_bins[g_idx],
+                                k_outputs,
+                            );
                             order[wave_len] = wave_len as u16;
                             wave_len += 1;
                             grp_cursor += 1;
@@ -6788,14 +6891,9 @@ impl ObliviousBuildWorkspace {
         let mut order_preserving_det = *determinism;
         order_preserving_det.deterministic = true;
 
-        // When `num_cells < pool.num_threads().min(8)` (e.g. levels 0, 1, 2 on wide thread pools)
-        // or single-threaded / small bag, use `DataPartition::split_feature` (full-width parallel
-        // per cell) instead of starving threads on `num_cells` cells.
-        let min_cells_for_cell_par = pool.num_threads().clamp(4, 8);
-        if num_cells < min_cells_for_cell_par
-            || pool.num_threads() <= 1
-            || bag_rows < PARALLEL_CELL_PART_MIN_ROWS
-        {
+        // Keep the fast `num_cells == 1` path (full-width parallel via `DataPartition::split_feature`)
+        // as well as single-threaded or small-bag levels unchanged.
+        if num_cells <= 1 || pool.num_threads() <= 1 || bag_rows < PARALLEL_CELL_PART_MIN_ROWS {
             for c in 0..num_cells {
                 let r = self.cell_ranges[c];
                 if r.len == 0 {
@@ -6823,9 +6921,9 @@ impl ObliviousBuildWorkspace {
             return Ok(());
         }
 
-        // Parallel cell-level partition in ONE barrier epoch per wave (`<= MAX_OBLIVIOUS_SLOTS`
-        // cells per wave), LPT-sorted by descending cell size, 100% order-preserving
-        // (`0`-ULP `1T == NT`) and `#![forbid(unsafe_code)]`.
+        // 100% safe, zero-alloc, order-preserving 2-pass sub-striped multi-cell partition
+        // (`#![forbid(unsafe_code)]`, `0`-ULP `1T == NT`). Saturates all `1..N` threads across
+        // `num_cells >= 2` and skewed cells while preserving exact ascending row order.
         let col = dataset.partition_column(feature)?;
         let num_bins = col.num_bins();
         decision.validate(num_bins)?;
@@ -6839,190 +6937,294 @@ impl ObliviousBuildWorkspace {
             }
         }
 
+        let non_empty_count = self
+            .cell_ranges
+            .iter()
+            .take(num_cells)
+            .filter(|r| r.len > 0)
+            .count();
+        if non_empty_count == 0 {
+            for c in 0..num_cells {
+                let r = self.cell_ranges[c];
+                self.next_cell_ranges[2 * c] = NodeRange::new(r.start, 0);
+                self.next_cell_ranges[2 * c + 1] = NodeRange::new(r.start, 0);
+            }
+            return Ok(());
+        }
+
+        // Target sub-stripe grain: `bag_rows / (4 * T)` floored at `PARALLEL_CELL_PART_MIN_ROWS`,
+        // widened when needed so all non-empty cells and their sub-stripes fit in ONE wave
+        // (`<= MAX_BUILD_WAVE_SLOTS = 256`) whenever `non_empty_count < MAX_BUILD_WAVE_SLOTS`.
+        let mut stripe_grain =
+            (bag_rows / (4 * pool.num_threads())).max(PARALLEL_CELL_PART_MIN_ROWS);
+        if non_empty_count < MAX_BUILD_WAVE_SLOTS {
+            let budget = MAX_BUILD_WAVE_SLOTS - non_empty_count;
+            let min_grain_one_wave = bag_rows.div_ceil(budget).max(1);
+            if stripe_grain < min_grain_one_wave {
+                stripe_grain = min_grain_one_wave;
+            }
+        } else {
+            stripe_grain = usize::MAX;
+        }
+
         let (active_all, scratch_all) = indices.both_mut();
         let mut rest_active = &mut active_all[..bag_rows];
         let mut rest_scratch = &mut scratch_all[..bag_rows];
+        let raw_col = &dataset.columns()[feature];
         let mut cursor = 0usize;
 
-        type CellPartSlot<'a> =
-            CacheLineAligned<Mutex<Option<(usize, &'a mut [u32], &'a mut [u32])>>>;
-        let mut left_counts_wave = [0usize; MAX_OBLIVIOUS_SLOTS];
-
         while cursor < num_cells {
-            let mut slots: [CellPartSlot<'_>; MAX_OBLIVIOUS_SLOTS] =
-                [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_OBLIVIOUS_SLOTS];
-            let mut wave_cells = [0usize; MAX_OBLIVIOUS_SLOTS];
-            let mut cell_lens = [0usize; MAX_OBLIVIOUS_SLOTS];
-            let mut order = [0u8; MAX_OBLIVIOUS_SLOTS];
-            let mut wave_len = 0usize;
+            let mut wave_cell_ids = [0usize; MAX_BUILD_WAVE_SLOTS];
+            let mut wave_cell_stripe_start = [0u16; MAX_BUILD_WAVE_SLOTS];
+            let mut wave_cell_stripe_cnt = [0u16; MAX_BUILD_WAVE_SLOTS];
+            let mut stripe_lens = [0usize; MAX_BUILD_WAVE_SLOTS];
+            let mut order = [0u16; MAX_BUILD_WAVE_SLOTS];
+            let mut n_wave_cells = 0usize;
+            let mut n_stripes = 0usize;
+            let mut wave_rows = 0usize;
 
-            while cursor < num_cells && wave_len < MAX_OBLIVIOUS_SLOTS {
+            while cursor < num_cells {
                 let c = cursor;
                 let r = self.cell_ranges[c];
-                cursor += 1;
                 if r.len == 0 {
                     self.next_cell_ranges[2 * c] = NodeRange::new(r.start, 0);
                     self.next_cell_ranges[2 * c + 1] = NodeRange::new(r.start, 0);
+                    cursor += 1;
                     continue;
                 }
-                let (ha, ta) = rest_active.split_at_mut(r.len);
-                let (hs, ts) = rest_scratch.split_at_mut(r.len);
-                rest_active = ta;
-                rest_scratch = ts;
-                *slots[wave_len].get_mut().unwrap_or_else(|e| e.into_inner()) = Some((c, ha, hs));
-                wave_cells[wave_len] = c;
-                cell_lens[wave_len] = r.len;
-                order[wave_len] = wave_len as u8;
-                wave_len += 1;
+                let s_cnt = r.len.div_ceil(stripe_grain).max(1);
+                if n_stripes + s_cnt > MAX_BUILD_WAVE_SLOTS {
+                    break;
+                }
+                wave_cell_ids[n_wave_cells] = c;
+                wave_cell_stripe_start[n_wave_cells] = n_stripes as u16;
+                wave_cell_stripe_cnt[n_wave_cells] = s_cnt as u16;
+                n_wave_cells += 1;
+                wave_rows += r.len;
+
+                let step = r.len.div_ceil(s_cnt).max(1);
+                let mut rem = r.len;
+                for _ in 0..s_cnt {
+                    let sub_len = rem.min(step);
+                    stripe_lens[n_stripes] = sub_len;
+                    order[n_stripes] = n_stripes as u16;
+                    n_stripes += 1;
+                    rem -= sub_len;
+                }
+                cursor += 1;
             }
 
-            if wave_len == 0 {
+            if n_stripes == 0 {
                 break;
             }
-            // LPT insertion sort by descending cell length so largest cells start first.
-            for i in 1..wave_len {
+
+            let (wave_active, tail_active) = rest_active.split_at_mut(wave_rows);
+            let (wave_scratch, tail_scratch) = rest_scratch.split_at_mut(wave_rows);
+            rest_active = tail_active;
+            rest_scratch = tail_scratch;
+
+            // LPT insertion sort by descending sub-stripe length so largest slices start first.
+            for i in 1..n_stripes {
                 let key = order[i];
-                let kl = cell_lens[usize::from(key)];
+                let kl = stripe_lens[usize::from(key)];
                 let mut j = i;
-                while j > 0 && cell_lens[usize::from(order[j - 1])] < kl {
+                while j > 0 && stripe_lens[usize::from(order[j - 1])] < kl {
                     order[j] = order[j - 1];
                     j -= 1;
                 }
                 order[j] = key;
             }
 
-            let out_left_cnt: [CacheLineAligned<AtomicUsize>; MAX_OBLIVIOUS_SLOTS] =
-                [const { CacheLineAligned::new(AtomicUsize::new(0)) }; MAX_OBLIVIOUS_SLOTS];
-            let next_u = AtomicUsize::new(0);
-            let eff_t = pool.num_threads().min(wave_len);
-            let order_slice = &order[..wave_len];
-            let raw_col = &dataset.columns()[feature];
-            let bundles_ref = dataset.bundles();
+            let eff_t = pool.num_threads().min(n_stripes);
+            let order_slice = &order[..n_stripes];
+            let mut stripe_left_cnt = [0usize; MAX_BUILD_WAVE_SLOTS];
 
-            pool.broadcast_up_to(eff_t, |_tid, _| {
-                loop {
-                    let pos = next_u.fetch_add(1, Ordering::Relaxed);
-                    if pos >= wave_len {
-                        return;
-                    }
-                    let u = usize::from(order_slice[pos]);
-                    let Some((_c, act, scr)) =
-                        slots[u].lock().unwrap_or_else(|e| e.into_inner()).take()
-                    else {
-                        continue;
-                    };
-                    let n = act.len();
-                    let mut l_pos = 0usize;
-                    let mut r_pos = n;
-                    match raw_col {
-                        FeatureColumn::DenseU8 { bins } if use_u8_lut => {
-                            for &row_u32 in act.iter() {
-                                let ds_row = match train_rows {
-                                    Some(tr) => tr[row_u32 as usize] as usize,
-                                    None => row_u32 as usize,
-                                };
-                                let b = usize::from(bins[ds_row]);
-                                if u8_lut[b] != 0 {
-                                    scr[l_pos] = row_u32;
-                                    l_pos += 1;
-                                } else {
-                                    r_pos -= 1;
-                                    scr[r_pos] = row_u32;
-                                }
-                            }
-                        }
-                        FeatureColumn::SparseU8 {
-                            row_indices,
-                            bins,
-                            most_freq_bin,
-                            ..
-                        } if use_u8_lut
-                            && train_rows.is_none()
-                            && act.windows(2).all(|w| w[0] < w[1]) =>
-                        {
-                            let mfb_left = u8_lut[usize::from(*most_freq_bin)] != 0;
-                            let mut sp = if let Some(&first_r) = act.first() {
-                                row_indices.partition_point(|&sr| sr < first_r)
-                            } else {
-                                0
-                            };
-                            for &row_u32 in act.iter() {
-                                if sp < row_indices.len() && row_indices[sp] < row_u32 {
-                                    let next = sp + 1;
-                                    if next < row_indices.len() && row_indices[next] < row_u32 {
-                                        sp += row_indices[sp..].partition_point(|&sr| sr < row_u32);
-                                    } else {
-                                        sp = next;
-                                    }
-                                }
-                                let goes_left =
-                                    if sp < row_indices.len() && row_indices[sp] == row_u32 {
-                                        let gl = u8_lut[usize::from(bins[sp])] != 0;
-                                        sp += 1;
-                                        gl
-                                    } else {
-                                        mfb_left
-                                    };
-                                if goes_left {
-                                    scr[l_pos] = row_u32;
-                                    l_pos += 1;
-                                } else {
-                                    r_pos -= 1;
-                                    scr[r_pos] = row_u32;
-                                }
-                            }
-                        }
-                        _ => {
-                            let _ = bundles_ref;
-                            for &row_u32 in act.iter() {
-                                let ds_row = match train_rows {
-                                    Some(tr) => tr[row_u32 as usize] as usize,
-                                    None => row_u32 as usize,
-                                };
-                                let b = dataset.bin_at(ds_row, feature).unwrap_or(0);
-                                let goes_left = if use_u8_lut {
-                                    u8_lut[usize::from(b)] != 0
-                                } else {
-                                    decision.eval_bin(b)
-                                };
-                                if goes_left {
-                                    scr[l_pos] = row_u32;
-                                    l_pos += 1;
-                                } else {
-                                    r_pos -= 1;
-                                    scr[r_pos] = row_u32;
-                                }
-                            }
-                        }
-                    }
-                    // Restore ascending order in the right half (`scr[l_pos..n]` was filled from back).
-                    scr[l_pos..n].reverse();
-                    act.copy_from_slice(scr);
-                    out_left_cnt[u].store(l_pos, Ordering::Relaxed);
+            if n_stripes == n_wave_cells {
+                // Fast 1-barrier path when every non-empty cell fits in 1 stripe (`S_c == 1`).
+                type SingleCellSlot<'a> =
+                    CacheLineAligned<Mutex<Option<(&'a mut [u32], &'a mut [u32])>>>;
+                let mut slots: [SingleCellSlot<'_>; MAX_BUILD_WAVE_SLOTS] =
+                    [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_BUILD_WAVE_SLOTS];
+                let mut cur_act: &mut [u32] = wave_active;
+                let mut cur_scr: &mut [u32] = wave_scratch;
+                for u in 0..n_stripes {
+                    let len = stripe_lens[u];
+                    let (ha, ta) = cur_act.split_at_mut(len);
+                    let (hs, ts) = cur_scr.split_at_mut(len);
+                    cur_act = ta;
+                    cur_scr = ts;
+                    *slots[u].get_mut().unwrap_or_else(|e| e.into_inner()) = Some((ha, hs));
                 }
-            });
 
-            for u in 0..wave_len {
-                left_counts_wave[u] = out_left_cnt[u].load(Ordering::Relaxed);
-                let c = wave_cells[u];
-                let r = self.cell_ranges[c];
-                let nl = left_counts_wave[u];
-                let nr = r.len - nl;
-                self.next_cell_ranges[2 * c] = NodeRange::new(r.start, nl);
-                self.next_cell_ranges[2 * c + 1] = NodeRange::new(r.start + nl, nr);
+                let out_left_cnt: [CacheLineAligned<AtomicUsize>; MAX_BUILD_WAVE_SLOTS] =
+                    [const { CacheLineAligned::new(AtomicUsize::new(0)) }; MAX_BUILD_WAVE_SLOTS];
+                let next_u = AtomicUsize::new(0);
+                pool.broadcast_up_to(eff_t, |_tid, _| {
+                    loop {
+                        let pos = next_u.fetch_add(1, Ordering::Relaxed);
+                        if pos >= n_stripes {
+                            return;
+                        }
+                        let u = usize::from(order_slice[pos]);
+                        let Some((act, scr)) =
+                            slots[u].lock().unwrap_or_else(|e| e.into_inner()).take()
+                        else {
+                            continue;
+                        };
+                        let l_pos = partition_slice_into_scratch(
+                            act, scr, raw_col, feature, train_rows, dataset, &decision, use_u8_lut,
+                            &u8_lut,
+                        );
+                        act.copy_from_slice(scr);
+                        out_left_cnt[u].store(l_pos, Ordering::Relaxed);
+                    }
+                });
+
+                for wc in 0..n_wave_cells {
+                    let c = wave_cell_ids[wc];
+                    let r = self.cell_ranges[c];
+                    let nl = out_left_cnt[wc].load(Ordering::Relaxed);
+                    self.next_cell_ranges[2 * c] = NodeRange::new(r.start, nl);
+                    self.next_cell_ranges[2 * c + 1] = NodeRange::new(r.start + nl, r.len - nl);
+                }
+            } else {
+                // 2-pass sub-striped path:
+                // Pass 1 (1 barrier, LPT-ordered): partition each sub-stripe into `wave_scratch`
+                // with ascending left rows in `0..l_cnt` and ascending right rows in `l_cnt..sub_len`.
+                {
+                    type Pass1Slot<'a> =
+                        CacheLineAligned<Mutex<Option<(&'a [u32], &'a mut [u32])>>>;
+                    let mut pass1_slots: [Pass1Slot<'_>; MAX_BUILD_WAVE_SLOTS] =
+                        [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_BUILD_WAVE_SLOTS];
+                    let wave_active_ro: &[u32] = &*wave_active;
+                    let mut cur_scr: &mut [u32] = wave_scratch;
+                    let mut off = 0usize;
+                    for u in 0..n_stripes {
+                        let sub_len = stripe_lens[u];
+                        let sub_act = &wave_active_ro[off..off + sub_len];
+                        let (sub_scr, tail_scr) = cur_scr.split_at_mut(sub_len);
+                        cur_scr = tail_scr;
+                        off += sub_len;
+                        *pass1_slots[u].get_mut().unwrap_or_else(|e| e.into_inner()) =
+                            Some((sub_act, sub_scr));
+                    }
+
+                    let out_left_cnt: [CacheLineAligned<AtomicUsize>; MAX_BUILD_WAVE_SLOTS] =
+                        [const { CacheLineAligned::new(AtomicUsize::new(0)) };
+                            MAX_BUILD_WAVE_SLOTS];
+                    let next_u = AtomicUsize::new(0);
+                    pool.broadcast_up_to(eff_t, |_tid, _| {
+                        loop {
+                            let pos = next_u.fetch_add(1, Ordering::Relaxed);
+                            if pos >= n_stripes {
+                                return;
+                            }
+                            let u = usize::from(order_slice[pos]);
+                            let Some((sub_act, sub_scr)) = pass1_slots[u]
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take()
+                            else {
+                                continue;
+                            };
+                            let l_pos = partition_slice_into_scratch(
+                                sub_act, sub_scr, raw_col, feature, train_rows, dataset, &decision,
+                                use_u8_lut, &u8_lut,
+                            );
+                            out_left_cnt[u].store(l_pos, Ordering::Relaxed);
+                        }
+                    });
+
+                    for u in 0..n_stripes {
+                        stripe_left_cnt[u] = out_left_cnt[u].load(Ordering::Relaxed);
+                    }
+                }
+
+                // Prefix offset scan + Pass 2 (1 barrier): copy each sub-stripe's ascending left
+                // and right halves into exact disjoint destination slices inside `wave_active`.
+                {
+                    type CopyUnit<'a> = (&'a [u32], &'a [u32], &'a mut [u32], &'a mut [u32]);
+                    let mut pass2_slots: [CacheLineAligned<Mutex<Option<CopyUnit<'_>>>>;
+                        MAX_BUILD_WAVE_SLOTS] =
+                        [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_BUILD_WAVE_SLOTS];
+                    let wave_scratch_ro: &[u32] = &*wave_scratch;
+                    let mut cur_act: &mut [u32] = wave_active;
+                    let mut scr_off = 0usize;
+
+                    for wc in 0..n_wave_cells {
+                        let c = wave_cell_ids[wc];
+                        let r = self.cell_ranges[c];
+                        let s_start = usize::from(wave_cell_stripe_start[wc]);
+                        let s_cnt = usize::from(wave_cell_stripe_cnt[wc]);
+                        let mut cell_total_left = 0usize;
+                        for &lc in &stripe_left_cnt[s_start..s_start + s_cnt] {
+                            cell_total_left += lc;
+                        }
+                        self.next_cell_ranges[2 * c] = NodeRange::new(r.start, cell_total_left);
+                        self.next_cell_ranges[2 * c + 1] =
+                            NodeRange::new(r.start + cell_total_left, r.len - cell_total_left);
+
+                        let (cell_act, tail_act) = cur_act.split_at_mut(r.len);
+                        cur_act = tail_act;
+                        let (mut cell_dst_l, mut cell_dst_r) =
+                            cell_act.split_at_mut(cell_total_left);
+
+                        for u in s_start..s_start + s_cnt {
+                            let sub_len = stripe_lens[u];
+                            let l_cnt = stripe_left_cnt[u];
+                            let r_cnt = sub_len - l_cnt;
+                            let src_l = &wave_scratch_ro[scr_off..scr_off + l_cnt];
+                            let src_r = &wave_scratch_ro[scr_off + l_cnt..scr_off + sub_len];
+                            scr_off += sub_len;
+                            let (dst_l, tail_l) = cell_dst_l.split_at_mut(l_cnt);
+                            let (dst_r, tail_r) = cell_dst_r.split_at_mut(r_cnt);
+                            cell_dst_l = tail_l;
+                            cell_dst_r = tail_r;
+                            *pass2_slots[u].get_mut().unwrap_or_else(|e| e.into_inner()) =
+                                Some((src_l, src_r, dst_l, dst_r));
+                        }
+                    }
+
+                    let next_u2 = AtomicUsize::new(0);
+                    pool.broadcast_up_to(eff_t, |_tid, _| {
+                        loop {
+                            let pos = next_u2.fetch_add(1, Ordering::Relaxed);
+                            if pos >= n_stripes {
+                                return;
+                            }
+                            let u = usize::from(order_slice[pos]);
+                            let Some((src_l, src_r, dst_l, dst_r)) = pass2_slots[u]
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take()
+                            else {
+                                continue;
+                            };
+                            if !src_l.is_empty() {
+                                dst_l.copy_from_slice(src_l);
+                            }
+                            if !src_r.is_empty() {
+                                dst_r.copy_from_slice(src_r);
+                            }
+                        }
+                    });
+                }
             }
         }
         Ok(())
     }
 
     /// Advances exact `(cell_sums, cell_weights, cell_bounds)` from `num_cells` parents to
-    /// `2 * num_cells` MSB-first children (`2^20` cancellation-guarded).
+    /// `2 * num_cells` MSB-first children (`2^20` cancellation-guarded) using split-gain-consistent
+    /// ancestor pooling for inadmissible or empty symmetric children.
     #[allow(clippy::too_many_arguments)]
     fn advance_level_cell_stats(
         &mut self,
         num_cells: usize,
         precision: GradHessPrecision,
         block_size: usize,
+        eff_min_samples: u32,
+        min_child_weight: f64,
         eff_reg: &RegularizationConfig,
         monotone_sign: i8,
         active_indices: &[u32],
@@ -7031,9 +7233,11 @@ impl ObliviousBuildWorkspace {
         let k_outputs = self.k_outputs;
         let bs = block_size.max(32);
 
+        // Step 1: Compute exact partitioned child `(sum_grad, sum_hess)` into `next_cell_sums`.
         // When `num_cells >= 4` and `pool.num_threads() > 1`, compute all smaller-child exact
         // block-ordered vector sums in ONE LPT-sorted parallel wave (`0`-ULP `1T == NT`, zero
         // heap allocs) instead of calling `sum_vector_indexed_grads` serially per cell!
+        let mut used_parallel_sums = false;
         if num_cells >= 4 && pool.num_threads() > 1 && k_outputs <= 16 {
             let mut total_small = 0usize;
             for c in 0..num_cells {
@@ -7044,6 +7248,7 @@ impl ObliviousBuildWorkspace {
                 }
             }
             if total_small.saturating_mul(k_outputs) >= 4_096 {
+                used_parallel_sums = true;
                 let mut rest_sums = &mut self.next_cell_sums[..2 * num_cells * k_outputs];
                 let mut c_cursor = 0usize;
 
@@ -7193,101 +7398,129 @@ impl ObliviousBuildWorkspace {
                     });
                 }
 
-                // Finish weights & monotone bounds (cheap O(num_cells * K) scalar loop).
+                // Populate `next_cell_sums` for empty/degenerate cells skipped by the parallel wave.
                 for c in 0..num_cells {
                     let p_base = c * k_outputs;
-                    let l_idx = 2 * c;
-                    let r_idx = 2 * c + 1;
-                    let l_base = l_idx * k_outputs;
-                    let r_base = r_idx * k_outputs;
-                    let n_p = self.cell_ranges[c].len as u32;
-                    let n_l = self.next_cell_ranges[l_idx].len as u32;
-                    let n_r = self.next_cell_ranges[r_idx].len as u32;
-
+                    let l_base = (2 * c) * k_outputs;
+                    let r_base = (2 * c + 1) * k_outputs;
+                    let n_p = self.cell_ranges[c].len;
+                    let n_l = self.next_cell_ranges[2 * c].len;
+                    let n_r = self.next_cell_ranges[2 * c + 1].len;
                     if n_p == 0 {
                         self.next_cell_sums[l_base..l_base + k_outputs].fill(HistBin::zero());
                         self.next_cell_sums[r_base..r_base + k_outputs].fill(HistBin::zero());
-                        for k in 0..k_outputs {
-                            let pw = self.cell_weights[p_base + k];
-                            let pb = self.cell_bounds[p_base + k];
-                            self.next_cell_weights[l_base + k] = pw;
-                            self.next_cell_weights[r_base + k] = pw;
-                            self.next_cell_bounds[l_base + k] = pb;
-                            self.next_cell_bounds[r_base + k] = pb;
-                        }
-                        continue;
-                    }
-                    if n_l == 0 || n_r == 0 {
-                        let left_empty = n_l == 0;
-                        for k in 0..k_outputs {
-                            let p_sum = self.cell_sums[p_base + k];
-                            let pw = self.cell_weights[p_base + k];
-                            let pb = self.cell_bounds[p_base + k];
-                            let w_non_empty =
-                                compute_leaf_weight_with_bounds(p_sum, n_p, eff_reg, Some(pw), pb);
-                            let w_empty_raw = if eff_reg.path_smooth > 0.0 {
-                                pb.clamp(pw)
-                            } else {
-                                pb.clamp(0.0)
-                            };
-                            let (mut wl, mut wr) = if left_empty {
-                                (w_empty_raw, w_non_empty)
-                            } else {
-                                (w_non_empty, w_empty_raw)
-                            };
-                            if (monotone_sign == 1 && wl > wr) || (monotone_sign == -1 && wl < wr) {
-                                if left_empty {
-                                    wl = wr;
-                                } else {
-                                    wr = wl;
-                                }
-                            }
-                            let (bl, br) = pb.propagate(monotone_sign, wl, wr)?;
-                            if left_empty {
-                                self.next_cell_sums[l_base + k] = HistBin::zero();
-                                self.next_cell_sums[r_base + k] = p_sum;
-                            } else {
-                                self.next_cell_sums[l_base + k] = p_sum;
-                                self.next_cell_sums[r_base + k] = HistBin::zero();
-                            }
-                            self.next_cell_weights[l_base + k] = wl;
-                            self.next_cell_weights[r_base + k] = wr;
-                            self.next_cell_bounds[l_base + k] = bl;
-                            self.next_cell_bounds[r_base + k] = br;
-                        }
-                        continue;
-                    }
-                    for k in 0..k_outputs {
-                        let sum_l = self.next_cell_sums[l_base + k];
-                        let sum_r = self.next_cell_sums[r_base + k];
-                        let pw = self.cell_weights[p_base + k];
-                        let pb = self.cell_bounds[p_base + k];
-                        let mut wl =
-                            compute_leaf_weight_with_bounds(sum_l, n_l, eff_reg, Some(pw), pb);
-                        let mut wr =
-                            compute_leaf_weight_with_bounds(sum_r, n_r, eff_reg, Some(pw), pb);
-                        if (monotone_sign == 1 && wl > wr) || (monotone_sign == -1 && wl < wr) {
-                            let w_pool = compute_leaf_weight_with_bounds(
-                                self.cell_sums[p_base + k],
-                                n_p,
-                                eff_reg,
-                                Some(pw),
-                                pb,
-                            );
-                            wl = w_pool;
-                            wr = w_pool;
-                        }
-                        let (bl, br) = pb.propagate(monotone_sign, wl, wr)?;
-                        self.next_cell_weights[l_base + k] = wl;
-                        self.next_cell_weights[r_base + k] = wr;
-                        self.next_cell_bounds[l_base + k] = bl;
-                        self.next_cell_bounds[r_base + k] = br;
+                    } else if n_l == 0 {
+                        self.next_cell_sums[l_base..l_base + k_outputs].fill(HistBin::zero());
+                        self.next_cell_sums[r_base..r_base + k_outputs]
+                            .copy_from_slice(&self.cell_sums[p_base..p_base + k_outputs]);
+                    } else if n_r == 0 {
+                        self.next_cell_sums[l_base..l_base + k_outputs]
+                            .copy_from_slice(&self.cell_sums[p_base..p_base + k_outputs]);
+                        self.next_cell_sums[r_base..r_base + k_outputs].fill(HistBin::zero());
                     }
                 }
-                return Ok(());
             }
         }
 
+        if !used_parallel_sums {
+            for c in 0..num_cells {
+                let p_base = c * k_outputs;
+                let l_idx = 2 * c;
+                let r_idx = 2 * c + 1;
+                let l_base = l_idx * k_outputs;
+                let r_base = r_idx * k_outputs;
+                let n_p = self.cell_ranges[c].len;
+                let lr = self.next_cell_ranges[l_idx];
+                let rr = self.next_cell_ranges[r_idx];
+                let n_l = lr.len;
+                let n_r = rr.len;
+
+                if n_p == 0 {
+                    self.next_cell_sums[l_base..l_base + k_outputs].fill(HistBin::zero());
+                    self.next_cell_sums[r_base..r_base + k_outputs].fill(HistBin::zero());
+                    continue;
+                }
+                if n_l == 0 {
+                    self.next_cell_sums[l_base..l_base + k_outputs].fill(HistBin::zero());
+                    self.next_cell_sums[r_base..r_base + k_outputs]
+                        .copy_from_slice(&self.cell_sums[p_base..p_base + k_outputs]);
+                    continue;
+                }
+                if n_r == 0 {
+                    self.next_cell_sums[l_base..l_base + k_outputs]
+                        .copy_from_slice(&self.cell_sums[p_base..p_base + k_outputs]);
+                    self.next_cell_sums[r_base..r_base + k_outputs].fill(HistBin::zero());
+                    continue;
+                }
+
+                // Both children non-empty: sum smaller child directly, derive larger child via
+                // cancellation-guarded `parent - smaller` (recomputing directly on `2^20` trigger).
+                let left_smaller = n_l <= n_r;
+                let (small_range, large_range) = if left_smaller { (lr, rr) } else { (rr, lr) };
+                match precision {
+                    GradHessPrecision::F32 => sum_vector_indexed_grads(
+                        self.row_gh_f32.as_slice(),
+                        &active_indices[small_range.as_range()],
+                        k_outputs,
+                        &mut self.tmp_sum_a,
+                        block_size,
+                        pool,
+                    ),
+                    GradHessPrecision::F64 => sum_vector_indexed_grads(
+                        self.row_gh_f64.as_slice(),
+                        &active_indices[small_range.as_range()],
+                        k_outputs,
+                        &mut self.tmp_sum_a,
+                        block_size,
+                        pool,
+                    ),
+                }
+
+                let mut need_large_recompute = false;
+                for k in 0..k_outputs {
+                    let p_sum = self.cell_sums[p_base + k];
+                    let s_sum = self.tmp_sum_a[k];
+                    let diff = HistBin::subtract(p_sum, s_sum);
+                    if scalar_diff_cancelled(p_sum, s_sum, diff) {
+                        need_large_recompute = true;
+                        break;
+                    }
+                    self.tmp_sum_b[k] = diff;
+                }
+                if need_large_recompute {
+                    match precision {
+                        GradHessPrecision::F32 => sum_vector_indexed_grads(
+                            self.row_gh_f32.as_slice(),
+                            &active_indices[large_range.as_range()],
+                            k_outputs,
+                            &mut self.tmp_sum_b,
+                            block_size,
+                            pool,
+                        ),
+                        GradHessPrecision::F64 => sum_vector_indexed_grads(
+                            self.row_gh_f64.as_slice(),
+                            &active_indices[large_range.as_range()],
+                            k_outputs,
+                            &mut self.tmp_sum_b,
+                            block_size,
+                            pool,
+                        ),
+                    }
+                }
+
+                for k in 0..k_outputs {
+                    let (sum_l, sum_r) = if left_smaller {
+                        (self.tmp_sum_a[k], self.tmp_sum_b[k])
+                    } else {
+                        (self.tmp_sum_b[k], self.tmp_sum_a[k])
+                    };
+                    self.next_cell_sums[l_base + k] = sum_l;
+                    self.next_cell_sums[r_base + k] = sum_r;
+                }
+            }
+        }
+
+        // Step 2: Unified split-gain-consistent weights & monotone bounds update across all `(c, k)`.
         for c in 0..num_cells {
             let p_base = c * k_outputs;
             let l_idx = 2 * c;
@@ -7295,146 +7528,24 @@ impl ObliviousBuildWorkspace {
             let l_base = l_idx * k_outputs;
             let r_base = r_idx * k_outputs;
             let n_p = self.cell_ranges[c].len as u32;
-            let lr = self.next_cell_ranges[l_idx];
-            let rr = self.next_cell_ranges[r_idx];
-            let n_l = lr.len as u32;
-            let n_r = rr.len as u32;
-
-            if n_p == 0 {
-                self.next_cell_sums[l_base..l_base + k_outputs].fill(HistBin::zero());
-                self.next_cell_sums[r_base..r_base + k_outputs].fill(HistBin::zero());
-                for k in 0..k_outputs {
-                    let pw = self.cell_weights[p_base + k];
-                    let pb = self.cell_bounds[p_base + k];
-                    self.next_cell_weights[l_base + k] = pw;
-                    self.next_cell_weights[r_base + k] = pw;
-                    self.next_cell_bounds[l_base + k] = pb;
-                    self.next_cell_bounds[r_base + k] = pb;
-                }
-                continue;
-            }
-
-            if n_l == 0 || n_r == 0 {
-                let left_empty = n_l == 0;
-                for k in 0..k_outputs {
-                    let p_sum = self.cell_sums[p_base + k];
-                    let pw = self.cell_weights[p_base + k];
-                    let pb = self.cell_bounds[p_base + k];
-                    let w_non_empty =
-                        compute_leaf_weight_with_bounds(p_sum, n_p, eff_reg, Some(pw), pb);
-                    let w_empty_raw = if eff_reg.path_smooth > 0.0 {
-                        pb.clamp(pw)
-                    } else {
-                        pb.clamp(0.0)
-                    };
-                    let (mut wl, mut wr) = if left_empty {
-                        (w_empty_raw, w_non_empty)
-                    } else {
-                        (w_non_empty, w_empty_raw)
-                    };
-                    if (monotone_sign == 1 && wl > wr) || (monotone_sign == -1 && wl < wr) {
-                        if left_empty {
-                            wl = wr;
-                        } else {
-                            wr = wl;
-                        }
-                    }
-                    let (bl, br) = pb.propagate(monotone_sign, wl, wr)?;
-                    if left_empty {
-                        self.next_cell_sums[l_base + k] = HistBin::zero();
-                        self.next_cell_sums[r_base + k] = p_sum;
-                    } else {
-                        self.next_cell_sums[l_base + k] = p_sum;
-                        self.next_cell_sums[r_base + k] = HistBin::zero();
-                    }
-                    self.next_cell_weights[l_base + k] = wl;
-                    self.next_cell_weights[r_base + k] = wr;
-                    self.next_cell_bounds[l_base + k] = bl;
-                    self.next_cell_bounds[r_base + k] = br;
-                }
-                continue;
-            }
-
-            // Both children non-empty: sum smaller child directly, derive larger child via
-            // cancellation-guarded `parent - smaller` (recomputing directly on `2^20` trigger).
-            let left_smaller = n_l <= n_r;
-            let (small_range, large_range) = if left_smaller { (lr, rr) } else { (rr, lr) };
-            match precision {
-                GradHessPrecision::F32 => sum_vector_indexed_grads(
-                    self.row_gh_f32.as_slice(),
-                    &active_indices[small_range.as_range()],
-                    k_outputs,
-                    &mut self.tmp_sum_a,
-                    block_size,
-                    pool,
-                ),
-                GradHessPrecision::F64 => sum_vector_indexed_grads(
-                    self.row_gh_f64.as_slice(),
-                    &active_indices[small_range.as_range()],
-                    k_outputs,
-                    &mut self.tmp_sum_a,
-                    block_size,
-                    pool,
-                ),
-            }
-
-            let mut need_large_recompute = false;
-            for k in 0..k_outputs {
-                let p_sum = self.cell_sums[p_base + k];
-                let s_sum = self.tmp_sum_a[k];
-                let diff = HistBin::subtract(p_sum, s_sum);
-                if scalar_diff_cancelled(p_sum, s_sum, diff) {
-                    need_large_recompute = true;
-                    break;
-                }
-                self.tmp_sum_b[k] = diff;
-            }
-            if need_large_recompute {
-                match precision {
-                    GradHessPrecision::F32 => sum_vector_indexed_grads(
-                        self.row_gh_f32.as_slice(),
-                        &active_indices[large_range.as_range()],
-                        k_outputs,
-                        &mut self.tmp_sum_b,
-                        block_size,
-                        pool,
-                    ),
-                    GradHessPrecision::F64 => sum_vector_indexed_grads(
-                        self.row_gh_f64.as_slice(),
-                        &active_indices[large_range.as_range()],
-                        k_outputs,
-                        &mut self.tmp_sum_b,
-                        block_size,
-                        pool,
-                    ),
-                }
-            }
+            let n_l = self.next_cell_ranges[l_idx].len as u32;
+            let n_r = self.next_cell_ranges[r_idx].len as u32;
 
             for k in 0..k_outputs {
-                let (sum_l, sum_r) = if left_smaller {
-                    (self.tmp_sum_a[k], self.tmp_sum_b[k])
-                } else {
-                    (self.tmp_sum_b[k], self.tmp_sum_a[k])
-                };
-                self.next_cell_sums[l_base + k] = sum_l;
-                self.next_cell_sums[r_base + k] = sum_r;
-
-                let pw = self.cell_weights[p_base + k];
-                let pb = self.cell_bounds[p_base + k];
-                let mut wl = compute_leaf_weight_with_bounds(sum_l, n_l, eff_reg, Some(pw), pb);
-                let mut wr = compute_leaf_weight_with_bounds(sum_r, n_r, eff_reg, Some(pw), pb);
-                if (monotone_sign == 1 && wl > wr) || (monotone_sign == -1 && wl < wr) {
-                    let w_pool = compute_leaf_weight_with_bounds(
-                        self.cell_sums[p_base + k],
-                        n_p,
-                        eff_reg,
-                        Some(pw),
-                        pb,
-                    );
-                    wl = w_pool;
-                    wr = w_pool;
-                }
-                let (bl, br) = pb.propagate(monotone_sign, wl, wr)?;
+                let (wl, wr, bl, br) = compute_oblivious_child_weights_and_bounds(
+                    self.cell_sums[p_base + k],
+                    n_p,
+                    self.next_cell_sums[l_base + k],
+                    n_l,
+                    self.next_cell_sums[r_base + k],
+                    n_r,
+                    eff_min_samples,
+                    min_child_weight,
+                    eff_reg,
+                    self.cell_weights[p_base + k],
+                    self.cell_bounds[p_base + k],
+                    monotone_sign,
+                )?;
                 self.next_cell_weights[l_base + k] = wl;
                 self.next_cell_weights[r_base + k] = wr;
                 self.next_cell_bounds[l_base + k] = bl;
@@ -7600,4 +7711,369 @@ pub(crate) fn route_eval_block_row_oblivious(
         idx = (idx << 1) | usize::from(!goes_left);
     }
     idx
+}
+
+/// Stable single-slice partition kernel: writes ascending left-going rows to `scr[0..l_pos]`
+/// and ascending right-going rows to `scr[l_pos..act.len()]`, returning `l_pos`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn partition_slice_into_scratch(
+    act: &[u32],
+    scr: &mut [u32],
+    raw_col: &FeatureColumn,
+    feature: usize,
+    train_rows: Option<&[u32]>,
+    dataset: &QuantizedDataset,
+    decision: &SplitDecision<'_>,
+    use_u8_lut: bool,
+    u8_lut: &[u8; 256],
+) -> usize {
+    let n = act.len();
+    let mut l_pos = 0usize;
+    let mut r_pos = n;
+    match raw_col {
+        FeatureColumn::DenseU8 { bins } if use_u8_lut => {
+            for &row_u32 in act.iter() {
+                let ds_row = match train_rows {
+                    Some(tr) => tr[row_u32 as usize] as usize,
+                    None => row_u32 as usize,
+                };
+                let b = usize::from(bins[ds_row]);
+                if u8_lut[b] != 0 {
+                    scr[l_pos] = row_u32;
+                    l_pos += 1;
+                } else {
+                    r_pos -= 1;
+                    scr[r_pos] = row_u32;
+                }
+            }
+        }
+        FeatureColumn::SparseU8 {
+            row_indices,
+            bins,
+            most_freq_bin,
+            ..
+        } if use_u8_lut && train_rows.is_none() && act.windows(2).all(|w| w[0] < w[1]) => {
+            let mfb_left = u8_lut[usize::from(*most_freq_bin)] != 0;
+            let mut sp = if let Some(&first_r) = act.first() {
+                row_indices.partition_point(|&sr| sr < first_r)
+            } else {
+                0
+            };
+            for &row_u32 in act.iter() {
+                if sp < row_indices.len() && row_indices[sp] < row_u32 {
+                    let next = sp + 1;
+                    if next < row_indices.len() && row_indices[next] < row_u32 {
+                        sp += row_indices[sp..].partition_point(|&sr| sr < row_u32);
+                    } else {
+                        sp = next;
+                    }
+                }
+                let goes_left = if sp < row_indices.len() && row_indices[sp] == row_u32 {
+                    let gl = u8_lut[usize::from(bins[sp])] != 0;
+                    sp += 1;
+                    gl
+                } else {
+                    mfb_left
+                };
+                if goes_left {
+                    scr[l_pos] = row_u32;
+                    l_pos += 1;
+                } else {
+                    r_pos -= 1;
+                    scr[r_pos] = row_u32;
+                }
+            }
+        }
+        _ => {
+            for &row_u32 in act.iter() {
+                let ds_row = match train_rows {
+                    Some(tr) => tr[row_u32 as usize] as usize,
+                    None => row_u32 as usize,
+                };
+                let b = dataset.bin_at(ds_row, feature).unwrap_or(0);
+                let goes_left = if use_u8_lut {
+                    u8_lut[usize::from(b)] != 0
+                } else {
+                    decision.eval_bin(b)
+                };
+                if goes_left {
+                    scr[l_pos] = row_u32;
+                    l_pos += 1;
+                } else {
+                    r_pos -= 1;
+                    scr[r_pos] = row_u32;
+                }
+            }
+        }
+    }
+    // Restore ascending order in the right half (`scr[l_pos..n]` was filled from back).
+    scr[l_pos..n].reverse();
+    l_pos
+}
+
+/// Unified split-gain-consistent child leaf weight & monotone bound computation for symmetric
+/// oblivious cells. When either child is empty or fails `eff_min_samples`/`min_child_weight`,
+/// both children pool at the best admissible ancestor estimate (matching `eval_level_candidate_gain`,
+/// which scores such cells at `0.0` split gain).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn compute_oblivious_child_weights_and_bounds(
+    p_sum: HistBin,
+    n_p: u32,
+    sum_l: HistBin,
+    n_l: u32,
+    sum_r: HistBin,
+    n_r: u32,
+    eff_min_samples: u32,
+    min_child_weight: f64,
+    eff_reg: &RegularizationConfig,
+    pw: f64,
+    pb: MonotoneBounds,
+    monotone_sign: i8,
+) -> Result<(f64, f64, MonotoneBounds, MonotoneBounds)> {
+    // Case 1: parent cell is already empty.
+    if n_p == 0 {
+        return Ok((pw, pw, pb, pb));
+    }
+
+    // Case 2: inadmissible or degenerate child split -> pool at admissible ancestor estimate.
+    let child_inadmissible = n_l == 0
+        || n_r == 0
+        || n_l < eff_min_samples
+        || n_r < eff_min_samples
+        || !sum_l.sum_grad.is_finite()
+        || !sum_l.sum_hess.is_finite()
+        || !sum_r.sum_grad.is_finite()
+        || !sum_r.sum_hess.is_finite()
+        || sum_l.sum_hess <= 0.0
+        || sum_r.sum_hess <= 0.0
+        || sum_l.sum_hess < min_child_weight
+        || sum_r.sum_hess < min_child_weight;
+
+    if child_inadmissible {
+        let w_pool = if n_p >= eff_min_samples.max(1)
+            && p_sum.sum_grad.is_finite()
+            && p_sum.sum_hess.is_finite()
+            && p_sum.sum_hess > 0.0
+            && p_sum.sum_hess >= min_child_weight
+        {
+            compute_leaf_weight_with_bounds(p_sum, n_p, eff_reg, Some(pw), pb)
+        } else {
+            canonicalize_zero(pb.clamp(pw))
+        };
+        let (bl, br) = pb.propagate(monotone_sign, w_pool, w_pool)?;
+        return Ok((w_pool, w_pool, bl, br));
+    }
+
+    // Case 3: both children admissible.
+    let mut wl = compute_leaf_weight_with_bounds(sum_l, n_l, eff_reg, Some(pw), pb);
+    let mut wr = compute_leaf_weight_with_bounds(sum_r, n_r, eff_reg, Some(pw), pb);
+    if (monotone_sign == 1 && wl > wr) || (monotone_sign == -1 && wl < wr) {
+        let w_pool = compute_leaf_weight_with_bounds(p_sum, n_p, eff_reg, Some(pw), pb);
+        wl = w_pool;
+        wr = w_pool;
+    }
+    let (bl, br) = pb.propagate(monotone_sign, wl, wr)?;
+    Ok((wl, wr, bl, br))
+}
+
+#[cfg(test)]
+mod partition_tests {
+    use super::*;
+    use arborsum_core::config::BinningConfig;
+    use arborsum_core::dataset::RowMajorView;
+    use arborsum_core::parallel::ThreadPool;
+    use arborsum_core::types::FeatureKind;
+
+    #[test]
+    fn partition_level_cells_sub_striped_preserves_sorted_order_and_1t_eq_nt() {
+        let n_rows = 24_000usize;
+        let n_cols = 3usize;
+        let mut data = vec![0.0_f32; n_rows * n_cols];
+        for r in 0..n_rows {
+            // Feature 0: dense numerical
+            data[r * n_cols] = ((r * 37 + 13) % 100) as f32;
+            // Feature 1: sparse (~6% non-zero -> SparseU8)
+            data[r * n_cols + 1] = if r % 17 == 0 {
+                ((r * 11) % 31 + 1) as f32
+            } else {
+                0.0
+            };
+            // Feature 2: dense with NaNs
+            data[r * n_cols + 2] = if r % 23 == 0 {
+                f32::NAN
+            } else {
+                ((r * 7) % 50) as f32
+            };
+        }
+        let view = RowMajorView::try_new(&data, n_rows, n_cols).unwrap();
+        let kinds = [FeatureKind::Numerical; 3];
+        let det = DeterminismConfig::default();
+        let pool1 = ThreadPool::new(1).unwrap();
+        let pool4 = ThreadPool::new(4).unwrap();
+        let pool8 = ThreadPool::new(8).unwrap();
+        let (ds, _mappers) = QuantizedDataset::from_row_major_f32(
+            view,
+            &kinds,
+            &BinningConfig::default(),
+            &det,
+            &pool1,
+        )
+        .unwrap();
+        let layout = ds.build_leaf_hist_layout().unwrap();
+        let spans: Vec<ExecGroupSpan> = ds
+            .execution_groups()
+            .iter()
+            .map(|g| match *g {
+                ExecutionGroup::Single { feature } => {
+                    let fm = layout.feature_meta(feature as usize).unwrap();
+                    ExecGroupSpan {
+                        slot_start: fm.slot_offset,
+                        slot_len: fm.padded_bins,
+                    }
+                }
+                ExecutionGroup::Bundle { bundle_id } => {
+                    let (slot_start, slot_len, _) = ds.bundles()[bundle_id as usize]
+                        .build_group_rel_slot_lut(&layout)
+                        .unwrap();
+                    ExecGroupSpan {
+                        slot_start,
+                        slot_len,
+                    }
+                }
+            })
+            .collect();
+        let max_bins = ds
+            .column_metas()
+            .iter()
+            .map(|m| usize::from(m.num_bins))
+            .max()
+            .unwrap_or(1);
+
+        // Test across multiple `num_cells` regimes (including skewed cells and `num_cells = 256`
+        // multi-wave boundary!).
+        for &num_cells in &[2usize, 4, 8, 16, 64, 128, 256] {
+            let depth = ((num_cells * 2).ilog2() as usize).max(1);
+            // Skewed partition of `0..n_rows` across `num_cells`: cell 0 gets ~65% of rows,
+            // remaining cells get small chunks + some empty cells.
+            let mut ranges = vec![NodeRange::new(0, 0); num_cells];
+            let big = (n_rows * 65) / 100;
+            ranges[0] = NodeRange::new(0, big);
+            let mut pos = big;
+            let rem_cells = num_cells - 1;
+            let rem_rows = n_rows - big;
+            for (c, slot) in ranges.iter_mut().enumerate().skip(1) {
+                let len = if c == num_cells - 1 {
+                    n_rows - pos
+                } else if c % 5 == 0 {
+                    0
+                } else {
+                    (rem_rows / rem_cells.max(1)).min(n_rows - pos)
+                };
+                *slot = NodeRange::new(pos, len);
+                pos += len;
+            }
+            assert_eq!(pos, n_rows);
+
+            for &(feat, default_left) in &[(0usize, true), (1, false), (2, true), (2, false)] {
+                let meta = ds.column_meta(feat).unwrap();
+                let thresh = (meta.num_bins / 2).saturating_sub(1);
+                let q_words = usize::from(meta.num_bins).div_ceil(64);
+                let mut ref_active: Option<Vec<u32>> = None;
+                let mut ref_next: Option<Vec<NodeRange>> = None;
+
+                for pool in [&pool1, &pool4, &pool8] {
+                    let mut ws = ObliviousBuildWorkspace::try_new(
+                        depth,
+                        1,
+                        n_rows,
+                        n_cols,
+                        GradHessPrecision::F32,
+                        &layout,
+                        &spans,
+                        &ds,
+                        max_bins,
+                        pool.num_threads(),
+                    )
+                    .unwrap();
+                    ws.cell_ranges[..num_cells].copy_from_slice(&ranges);
+                    let mut idx_buf = DoubleIndexBuf::try_new(n_rows).unwrap();
+                    idx_buf.reset_identity();
+                    let mut part = DataPartition::try_new(n_rows, pool.num_threads()).unwrap();
+
+                    ws.partition_level_cells(
+                        num_cells,
+                        n_rows,
+                        feat,
+                        false,
+                        thresh,
+                        q_words,
+                        meta.missing_bin,
+                        default_left,
+                        None,
+                        &ds,
+                        &det,
+                        &mut idx_buf,
+                        &mut part,
+                        pool,
+                    )
+                    .unwrap();
+
+                    let next_r = ws.next_cell_ranges[..2 * num_cells].to_vec();
+                    let active = idx_buf.active()[..n_rows].to_vec();
+
+                    // Verify every child cell is strictly ascending and satisfies the split predicate.
+                    let mut total_check = 0usize;
+                    let dec = SplitDecision {
+                        kind: SplitKind::Numerical { threshold: thresh },
+                        missing_bin: meta.missing_bin,
+                        default_left,
+                    };
+                    for c in 0..num_cells {
+                        let lr = next_r[2 * c];
+                        let rr = next_r[2 * c + 1];
+                        assert_eq!(lr.start, ranges[c].start);
+                        assert_eq!(rr.start, ranges[c].start + lr.len);
+                        assert_eq!(lr.len + rr.len, ranges[c].len);
+                        total_check += lr.len + rr.len;
+                        let l_slice = &active[lr.as_range()];
+                        let r_slice = &active[rr.as_range()];
+                        assert!(
+                            l_slice.windows(2).all(|w| w[0] < w[1]),
+                            "left child not strictly ascending: num_cells={num_cells}, feat={feat}, c={c}, T={}",
+                            pool.num_threads()
+                        );
+                        assert!(
+                            r_slice.windows(2).all(|w| w[0] < w[1]),
+                            "right child not strictly ascending: num_cells={num_cells}, feat={feat}, c={c}, T={}",
+                            pool.num_threads()
+                        );
+                        for &row in l_slice {
+                            let b = ds.bin_at(row as usize, feat).unwrap();
+                            assert!(dec.eval_bin(b));
+                        }
+                        for &row in r_slice {
+                            let b = ds.bin_at(row as usize, feat).unwrap();
+                            assert!(!dec.eval_bin(b));
+                        }
+                    }
+                    assert_eq!(total_check, n_rows);
+
+                    if let Some(ref ra) = ref_active {
+                        assert_eq!(
+                            &active,
+                            ra,
+                            "1T != {}T active_indices mismatch for num_cells={num_cells}, feat={feat}",
+                            pool.num_threads()
+                        );
+                        assert_eq!(&next_r, ref_next.as_ref().unwrap());
+                    } else {
+                        ref_active = Some(active);
+                        ref_next = Some(next_r);
+                    }
+                }
+            }
+        }
+    }
 }
