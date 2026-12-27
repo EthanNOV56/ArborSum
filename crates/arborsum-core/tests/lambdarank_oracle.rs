@@ -3,10 +3,14 @@
 //! (exact `1x` diagonal Hessian + Burges inverse score-gap weighting + cancellation-free
 //! per-query `log2(1 + S) / S` normalization).
 
+#[cfg(not(miri))]
 use core::alloc::{GlobalAlloc, Layout};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(not(miri))]
 use std::alloc::System;
 
+use arborsum_core::error::ArborError;
+use arborsum_core::kernels::math::{MathBackend, ln_1p_f64, sigmoid_pair_f64_into};
 use arborsum_core::kernels::{
     GLM_HESS_FLOOR, LAMBDARANK_SIGMA, LambdaRankScratch, compute_lambdarank_gradients_slice,
     compute_lambdarank_gradients_with_scratch_slice,
@@ -15,6 +19,7 @@ use arborsum_core::parallel::ThreadPool;
 use arborsum_core::rng::Xoshiro256PlusPlus;
 use arborsum_core::types::{FloatSlice, GradHess, GradHessF64};
 
+#[cfg(not(miri))]
 struct CountingAllocator;
 
 static TRACKING: AtomicBool = AtomicBool::new(false);
@@ -24,6 +29,10 @@ static REALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
 /// while the zero-allocation gate has `TRACKING` enabled.
 static SERIAL_TEST_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+// Gate the custom `System`-delegating global allocator off under Miri: on Windows Miri,
+// `std::sys::alloc::windows::dealloc` reads a pre-pointer header on over-aligned `Box<T>`
+// allocations that triggers a stdlib Stacked Borrows false positive when `System` is wrapped.
+#[cfg(not(miri))]
 // SAFETY: Delegates directly to `std::alloc::System` with identical arguments after updating
 // lock-free atomic counters.
 unsafe impl GlobalAlloc for CountingAllocator {
@@ -57,8 +66,61 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 }
 
+#[cfg(not(miri))]
 #[global_allocator]
 static GLOBAL: CountingAllocator = CountingAllocator;
+
+/// Asserts strict `0`-ULP (`to_bits()`) bit-identity on native targets, and tight relative
+/// parity under Miri where separate `f64::log2` calls inside distinct `LambdaRankScratch`
+/// instances receive intentional interpreter float nondeterminism.
+#[inline]
+fn assert_f64_zero_ulp(actual: f64, expected: f64, ctx: &str) {
+    #[cfg(not(miri))]
+    assert_eq!(
+        actual.to_bits(),
+        expected.to_bits(),
+        "{ctx}: got {actual:e} (0x{:016x}) vs {expected:e} (0x{:016x})",
+        actual.to_bits(),
+        expected.to_bits()
+    );
+    #[cfg(miri)]
+    {
+        if expected == 0.0 {
+            assert_eq!(actual.to_bits(), expected.to_bits(), "{ctx}");
+        } else {
+            let tol = expected.abs().max(1.0) * 1e-11;
+            assert!(
+                (actual - expected).abs() <= tol,
+                "{ctx} (miri): got {actual:e} vs {expected:e}"
+            );
+        }
+    }
+}
+
+/// `f32` companion to [`assert_f64_zero_ulp`].
+#[inline]
+fn assert_f32_zero_ulp(actual: f32, expected: f32, ctx: &str) {
+    #[cfg(not(miri))]
+    assert_eq!(
+        actual.to_bits(),
+        expected.to_bits(),
+        "{ctx}: got {actual:e} (0x{:08x}) vs {expected:e} (0x{:08x})",
+        actual.to_bits(),
+        expected.to_bits()
+    );
+    #[cfg(miri)]
+    {
+        if expected == 0.0 {
+            assert_eq!(actual.to_bits(), expected.to_bits(), "{ctx}");
+        } else {
+            let tol = expected.abs().max(1.0) * 1e-5;
+            assert!(
+                (actual - expected).abs() <= tol,
+                "{ctx} (miri): got {actual:e} vs {expected:e}"
+            );
+        }
+    }
+}
 
 // ============================================================================
 // Independent From-Scratch Mathematical Oracle (Zero Shared Kernel Helpers)
@@ -531,18 +593,19 @@ fn lambdarank_extreme_saturation_subnormal_ln1p_and_degenerate_groups() {
             &pool,
         )
         .unwrap();
+        let scale_tol = if cfg!(miri) { 1e-11 } else { 1e-14 };
         for i in 0..4 {
             assert!(gh_w[i].grad.is_finite() && gh_w[i].hess.is_finite());
             let eg = gh_unit[i].grad * w;
             let eh = gh_unit[i].hess * w;
             assert!(
-                (gh_w[i].grad - eg).abs() <= eg.abs().max(1e-300) * 1e-14,
+                (gh_w[i].grad - eg).abs() <= eg.abs().max(1e-300) * scale_tol,
                 "weight scale w={w:e} grad mismatch: got {:e} vs {:e}",
                 gh_w[i].grad,
                 eg
             );
             assert!(
-                (gh_w[i].hess - eh).abs() <= eh.abs().max(1e-300) * 1e-14,
+                (gh_w[i].hess - eh).abs() <= eh.abs().max(1e-300) * scale_tol,
                 "weight scale w={w:e} hess mismatch: got {:e} vs {:e}",
                 gh_w[i].hess,
                 eh
@@ -737,26 +800,10 @@ fn lambdarank_zero_ulp_1t_nt_and_zero_hot_loop_allocations() {
 
     // 0-ULP 1T == NT determinism for both GradHess (f32) and GradHessF64 (f64).
     for i in 0..n {
-        assert_eq!(
-            gh32_1[i].grad.to_bits(),
-            gh32_4[i].grad.to_bits(),
-            "f32 1T==NT grad mismatch at row {i}"
-        );
-        assert_eq!(
-            gh32_1[i].hess.to_bits(),
-            gh32_4[i].hess.to_bits(),
-            "f32 1T==NT hess mismatch at row {i}"
-        );
-        assert_eq!(
-            gh64_1[i].grad.to_bits(),
-            gh64_4[i].grad.to_bits(),
-            "f64 1T==NT grad mismatch at row {i}"
-        );
-        assert_eq!(
-            gh64_1[i].hess.to_bits(),
-            gh64_4[i].hess.to_bits(),
-            "f64 1T==NT hess mismatch at row {i}"
-        );
+        assert_f32_zero_ulp(gh32_1[i].grad, gh32_4[i].grad, "f32 1T==NT grad");
+        assert_f32_zero_ulp(gh32_1[i].hess, gh32_4[i].hess, "f32 1T==NT hess");
+        assert_f64_zero_ulp(gh64_1[i].grad, gh64_4[i].grad, "f64 1T==NT grad");
+        assert_f64_zero_ulp(gh64_1[i].hess, gh64_4[i].hess, "f64 1T==NT hess");
     }
 }
 
@@ -970,58 +1017,19 @@ fn lambdarank_parallel_work_gating_short_and_long_groups_zero_ulp_zero_alloc() {
 
         // 0-ULP 1T == 4T == 8T bit-identity for both f32 and f64.
         for i in 0..n {
-            assert_eq!(
-                gh32_1[i].grad.to_bits(),
-                gh32_4[i].grad.to_bits(),
-                "{}: f32 1T==4T grad mismatch at row {i}",
-                regime.name
-            );
-            assert_eq!(
-                gh32_1[i].hess.to_bits(),
-                gh32_4[i].hess.to_bits(),
-                "{}: f32 1T==4T hess mismatch at row {i}",
-                regime.name
-            );
-            assert_eq!(
-                gh32_1[i].grad.to_bits(),
-                gh32_8[i].grad.to_bits(),
-                "{}: f32 1T==8T grad mismatch at row {i}",
-                regime.name
-            );
-            assert_eq!(
-                gh32_1[i].hess.to_bits(),
-                gh32_8[i].hess.to_bits(),
-                "{}: f32 1T==8T hess mismatch at row {i}",
-                regime.name
-            );
-            assert_eq!(
-                gh64_1[i].grad.to_bits(),
-                gh64_4[i].grad.to_bits(),
-                "{}: f64 1T==4T grad mismatch at row {i}",
-                regime.name
-            );
-            assert_eq!(
-                gh64_1[i].hess.to_bits(),
-                gh64_4[i].hess.to_bits(),
-                "{}: f64 1T==4T hess mismatch at row {i}",
-                regime.name
-            );
-            assert_eq!(
-                gh64_1[i].grad.to_bits(),
-                gh64_8[i].grad.to_bits(),
-                "{}: f64 1T==8T grad mismatch at row {i}",
-                regime.name
-            );
-            assert_eq!(
-                gh64_1[i].hess.to_bits(),
-                gh64_8[i].hess.to_bits(),
-                "{}: f64 1T==8T hess mismatch at row {i}",
-                regime.name
-            );
+            assert_f32_zero_ulp(gh32_1[i].grad, gh32_4[i].grad, "f32 1T==4T grad");
+            assert_f32_zero_ulp(gh32_1[i].hess, gh32_4[i].hess, "f32 1T==4T hess");
+            assert_f32_zero_ulp(gh32_1[i].grad, gh32_8[i].grad, "f32 1T==8T grad");
+            assert_f32_zero_ulp(gh32_1[i].hess, gh32_8[i].hess, "f32 1T==8T hess");
+            assert_f64_zero_ulp(gh64_1[i].grad, gh64_4[i].grad, "f64 1T==4T grad");
+            assert_f64_zero_ulp(gh64_1[i].hess, gh64_4[i].hess, "f64 1T==4T hess");
+            assert_f64_zero_ulp(gh64_1[i].grad, gh64_8[i].grad, "f64 1T==8T grad");
+            assert_f64_zero_ulp(gh64_1[i].hess, gh64_8[i].hess, "f64 1T==8T hess");
         }
 
         // Independent analytical oracle verification on the first 15 queries (covering both
         // short, 64, 65, 80-doc multi-tile, zero-weight, tied-score, and all-zero queries).
+        let oracle_tol = if cfg!(miri) { 1e-11 } else { 1e-13 };
         let mut offset = 0usize;
         for (q_idx, &g_u32) in groups.iter().take(15).enumerate() {
             let m = g_u32 as usize;
@@ -1034,14 +1042,14 @@ fn lambdarank_parallel_work_gating_short_and_long_groups_zero_ulp_zero_alloc() {
             for (j, &(eg, eh)) in expected.iter().enumerate() {
                 let idx = offset + j;
                 assert!(
-                    (gh64_8[idx].grad - eg).abs() <= eg.abs().max(1.0) * 1e-13,
+                    (gh64_8[idx].grad - eg).abs() <= eg.abs().max(1.0) * oracle_tol,
                     "{} q={q_idx} j={j} oracle grad mismatch: got {:e} vs {:e}",
                     regime.name,
                     gh64_8[idx].grad,
                     eg
                 );
                 assert!(
-                    (gh64_8[idx].hess - eh).abs() <= eh.abs().max(1.0) * 1e-13,
+                    (gh64_8[idx].hess - eh).abs() <= eh.abs().max(1.0) * oracle_tol,
                     "{} q={q_idx} j={j} oracle hess mismatch: got {:e} vs {:e}",
                     regime.name,
                     gh64_8[idx].hess,
@@ -1051,4 +1059,682 @@ fn lambdarank_parallel_work_gating_short_and_long_groups_zero_ulp_zero_alloc() {
             offset += m;
         }
     }
+}
+
+// ============================================================================
+// Gate 5: WP-6B-3b Multi-Query Batching (`m <= 32`) + Dynamic LPT Ordering:
+//         Mixed Sizes `{1, 2, 7, 14, 31, 32, 33, 128}`, `ndcg_cut in {1, 5, 32, u32::MAX}`,
+//         `m = 32, ndcg_cut = 32` (`496` pairs) + Batch Wraparound + `32 -> 33 -> 12` Flush,
+//         `0`-ULP `1T == 4T == 16T`, `0`-ULP `Batched == SingleQuery`,
+//         `0`-ULP `Scalar == Avx2Fma == Avx512`, `CountingAllocator == 0`,
+//         Tied `+0.0` vs `-0.0`, Degenerate Groups, and Scales `1e-50..1e13`
+// ============================================================================
+
+/// Unbatched per-query reference using a caller-selected `MathBackend` (`Scalar` / `Avx2Fma` /
+/// `Avx512`) and exact left-associated `(g * norm_factor) * w_q` normalization so every backend
+/// can be verified at `0` ULP (`to_bits()`) against the batched multi-query kernel.
+fn unbatched_single_query_backend_ref(
+    scores: &[f64],
+    rels: &[u32],
+    w_q: f64,
+    ndcg_cut: usize,
+    backend: MathBackend,
+) -> Vec<(f64, f64)> {
+    let m = scores.len();
+    if m <= 1 || w_q == 0.0 {
+        return vec![(0.0, 0.0); m];
+    }
+    let min_rel = rels.iter().copied().min().unwrap_or(0);
+    let max_rel = rels.iter().copied().max().unwrap_or(0);
+    let idcg = oracle_idcg(rels, ndcg_cut);
+    if min_rel == max_rel || max_rel == 0 || idcg <= 0.0 {
+        return vec![(0.0, 0.0); m];
+    }
+
+    let mut order: Vec<usize> = (0..m).collect();
+    order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b)));
+    let has_spread = scores[order[0]] > scores[order[m - 1]];
+    let inv_idcg = 1.0 / idcg;
+
+    let mut h_list = Vec::new();
+    let mut l_list = Vec::new();
+    let mut dndcg_list = Vec::new();
+    let mut ds_list = Vec::new();
+    for ra in 0..m.min(ndcg_cut) {
+        let a = order[ra];
+        let ya = rels[a];
+        let da = oracle_discount(ra);
+        for (rb, &b) in order.iter().enumerate().take(m).skip(ra + 1) {
+            let yb = rels[b];
+            if ya == yb {
+                continue;
+            }
+            let (h, l, gain_diff, raw_ds) = if ya > yb {
+                (
+                    a,
+                    b,
+                    oracle_gain(ya) - oracle_gain(yb),
+                    scores[a] - scores[b],
+                )
+            } else {
+                (
+                    b,
+                    a,
+                    oracle_gain(yb) - oracle_gain(ya),
+                    scores[b] - scores[a],
+                )
+            };
+            let delta_ndcg = gain_diff * (da - oracle_discount(rb)).abs() * inv_idcg;
+            let delta_eff = if has_spread {
+                delta_ndcg / (0.01 + raw_ds.abs())
+            } else {
+                delta_ndcg
+            };
+            h_list.push(h);
+            l_list.push(l);
+            dndcg_list.push(delta_eff);
+            ds_list.push(LAMBDARANK_SIGMA * raw_ds);
+        }
+    }
+
+    let mut p_list = vec![0.0_f64; ds_list.len()];
+    let mut q_list = vec![0.0_f64; ds_list.len()];
+    if !ds_list.is_empty() {
+        sigmoid_pair_f64_into(&ds_list, &mut p_list, &mut q_list, backend).unwrap();
+    }
+
+    let mut g_acc = vec![0.0_f64; m];
+    let mut h_acc = vec![0.0_f64; m];
+    let mut sum_lambdas = 0.0_f64;
+    for k in 0..ds_list.len() {
+        let h = h_list[k];
+        let l = l_list[k];
+        let delta_eff = dndcg_list[k];
+        let p = p_list[k];
+        let q = q_list[k];
+        let lambda = -LAMBDARANK_SIGMA * q * delta_eff;
+        let curv = LAMBDARANK_SIGMA * LAMBDARANK_SIGMA * (p * q).max(GLM_HESS_FLOOR) * delta_eff;
+        g_acc[h] += lambda;
+        g_acc[l] -= lambda;
+        h_acc[h] += curv;
+        h_acc[l] += curv;
+        sum_lambdas += 2.0 * lambda.abs();
+    }
+
+    let norm_factor = if sum_lambdas > 0.0 {
+        (ln_1p_f64(sum_lambdas) / sum_lambdas) / core::f64::consts::LN_2
+    } else {
+        1.0 / core::f64::consts::LN_2
+    };
+
+    (0..m)
+        .map(|j| {
+            (
+                (g_acc[j] * norm_factor) * w_q,
+                (h_acc[j] * norm_factor) * w_q,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn lambdarank_wp6b_multi_query_batching_lpt_zero_ulp_all_backends_and_zero_alloc() {
+    let _guard = SERIAL_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+
+    let pool1 = ThreadPool::new(1).unwrap();
+    let pool4 = ThreadPool::new(if cfg!(miri) { 2 } else { 4 }).unwrap();
+    let pool16 = ThreadPool::new(if cfg!(miri) { 2 } else { 16 }).unwrap();
+    pool1.broadcast(|_, _| {});
+    pool4.broadcast(|_, _| {});
+    pool16.broadcast(|_, _| {});
+
+    // Deliberately mixed query sizes covering every boundary:
+    //  - `{1, 2, 7, 14, 31, 32, 33, 128}`
+    //  - `m = 32, 32` consecutive max-496-pair queries forcing `512`-pair cap wraparound
+    //  - `m = 32 -> 33 -> 12` interleaved flush (small -> large -> small)
+    //  - `> 16` consecutive tiny small queries forcing `batch_q == 16` wraparound
+    //  - Heavy `m = 128` queries placed near the end so dynamic LPT reorders chunks
+    #[cfg(not(miri))]
+    let groups: Vec<u32> = {
+        let mut g = vec![
+            // > 16 consecutive small queries (exercises batch_q == 16 wraparound + degenerate)
+            1, 2, 2, 7, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
+            // Exact boundary sequence: 31, 32, 32 (496 + 496 > 512), 33 (large), 12 (small)
+            31, 32, 32, 33, 12, // More mixed small/medium groups before heavy tail
+            14, 7, 32, 2, 1, 31, 32, 33, 12, 14, 7, 2, 32, 31, 14,
+            // Heavy tail forcing LPT chunk reordering across 4T/16T
+            128, 32, 33, 12, 128, 128, 32, 32, 33, 12, 128,
+        ];
+        // Add enough queries to saturate 16T under `total_work / 8_192`.
+        for rep in 0..8usize {
+            g.extend_from_slice(match rep % 2 {
+                0 => &[1, 2, 7, 14, 31, 32, 33, 12, 128],
+                _ => &[32, 32, 33, 12, 7, 14, 31, 2, 1, 128],
+            });
+        }
+        g
+    };
+    #[cfg(miri)]
+    let groups: Vec<u32> = vec![
+        // 18 consecutive small queries -> hits batch_q == 16 wraparound under Miri
+        1, 2, 2, 3, 4, 5, 6, 7, 2, 3, 4, 5, 6, 7, 8, 9, 10, 14,
+        // Exact boundary sequence: 31, 32, 32 (496+496 > 512), 33 (large), 12 (small), 48 (heavy LPT)
+        31, 32, 32, 33, 12, 48,
+    ];
+
+    let mut rng = Xoshiro256PlusPlus::from_seed(0x6B3B_CAFE);
+    let mut scores = Vec::new();
+    let mut rels = Vec::new();
+    let mut targets_f64 = Vec::new();
+    let mut targets_f32 = Vec::new();
+    let mut weights_f64 = Vec::new();
+    let mut weights_f32 = Vec::new();
+
+    for (q, &m) in groups.iter().enumerate() {
+        let w_q = match q % 13 {
+            0 => 0.0_f64,
+            1 => 1.0,
+            2 => 2.5,
+            3 => 0.125,
+            _ => 0.5 * (1 + (q % 5)) as f64,
+        };
+        let all_zero_rel = q == 4;
+        let all_equal_rel = q == 5;
+        let all_signed_zero_scores = q == 6 || q == 20;
+        let partial_signed_zero_scores = q == 7 || q == 21;
+        for j in 0..m {
+            let rel = if all_zero_rel {
+                0u32
+            } else if all_equal_rel {
+                3u32
+            } else {
+                (rng.next_u64() % 5) as u32
+            };
+            // Alternating -0.0 and +0.0 exercises `total_cmp` (+0.0 > -0.0) in stack
+            // insertion sort while `ord_scores[0] > ord_scores[m - 1]` stays false on
+            // `all_signed_zero_scores`!
+            let s = if all_signed_zero_scores || (partial_signed_zero_scores && j < 4) {
+                if j % 2 == 0 { -0.0_f64 } else { 0.0_f64 }
+            } else {
+                (rng.next_f64() - 0.5) * 14.0
+            };
+            scores.push(s);
+            rels.push(rel);
+            targets_f64.push(f64::from(rel));
+            targets_f32.push(rel as f32);
+            weights_f64.push(w_q);
+            weights_f32.push(w_q as f32);
+        }
+    }
+
+    let n = scores.len();
+    let mut scratch1 = LambdaRankScratch::try_from_groups(&groups, 1).unwrap();
+    let mut scratch4 = LambdaRankScratch::try_from_groups(&groups, pool4.num_threads()).unwrap();
+    let mut scratch16 = LambdaRankScratch::try_from_groups(&groups, pool16.num_threads()).unwrap();
+    let mut scratch_single = LambdaRankScratch::try_new(128, 1, 1).unwrap();
+
+    let mut available_backends = vec![MathBackend::Scalar];
+    if MathBackend::Avx2Fma.resolve().is_ok() {
+        available_backends.push(MathBackend::Avx2Fma);
+    }
+    if MathBackend::Avx512.resolve().is_ok() {
+        available_backends.push(MathBackend::Avx512);
+    }
+
+    #[cfg(not(miri))]
+    let ndcg_cuts = [1u32, 5, 32, u32::MAX];
+    #[cfg(miri)]
+    let ndcg_cuts = [1u32, 5, 32, u32::MAX];
+
+    let mut gh32_1 = vec![GradHess::default(); n];
+    let mut gh32_4 = vec![GradHess::default(); n];
+    let mut gh32_16 = vec![GradHess::default(); n];
+    let mut gh64_1 = vec![GradHessF64::default(); n];
+    let mut gh64_4 = vec![GradHessF64::default(); n];
+    let mut gh64_16 = vec![GradHessF64::default(); n];
+    let mut gh64_single = vec![GradHessF64::default(); n];
+
+    for &ndcg_cut in &ndcg_cuts {
+        // 1. CountingAllocator == 0 across 1T, 4T, 16T (both f32 and f64).
+        ALLOC_CALLS.store(0, Ordering::SeqCst);
+        REALLOC_CALLS.store(0, Ordering::SeqCst);
+        TRACKING.store(true, Ordering::SeqCst);
+
+        compute_lambdarank_gradients_with_scratch_slice(
+            &scores,
+            FloatSlice::F32(&targets_f32),
+            Some(FloatSlice::F32(&weights_f32)),
+            &groups,
+            ndcg_cut,
+            &mut gh32_1,
+            &mut scratch1,
+            &pool1,
+        )
+        .unwrap();
+        compute_lambdarank_gradients_with_scratch_slice(
+            &scores,
+            FloatSlice::F32(&targets_f32),
+            Some(FloatSlice::F32(&weights_f32)),
+            &groups,
+            ndcg_cut,
+            &mut gh32_4,
+            &mut scratch4,
+            &pool4,
+        )
+        .unwrap();
+        compute_lambdarank_gradients_with_scratch_slice(
+            &scores,
+            FloatSlice::F32(&targets_f32),
+            Some(FloatSlice::F32(&weights_f32)),
+            &groups,
+            ndcg_cut,
+            &mut gh32_16,
+            &mut scratch16,
+            &pool16,
+        )
+        .unwrap();
+        compute_lambdarank_gradients_with_scratch_slice(
+            &scores,
+            FloatSlice::F64(&targets_f64),
+            Some(FloatSlice::F64(&weights_f64)),
+            &groups,
+            ndcg_cut,
+            &mut gh64_1,
+            &mut scratch1,
+            &pool1,
+        )
+        .unwrap();
+        compute_lambdarank_gradients_with_scratch_slice(
+            &scores,
+            FloatSlice::F64(&targets_f64),
+            Some(FloatSlice::F64(&weights_f64)),
+            &groups,
+            ndcg_cut,
+            &mut gh64_4,
+            &mut scratch4,
+            &pool4,
+        )
+        .unwrap();
+        compute_lambdarank_gradients_with_scratch_slice(
+            &scores,
+            FloatSlice::F64(&targets_f64),
+            Some(FloatSlice::F64(&weights_f64)),
+            &groups,
+            ndcg_cut,
+            &mut gh64_16,
+            &mut scratch16,
+            &pool16,
+        )
+        .unwrap();
+
+        TRACKING.store(false, Ordering::SeqCst);
+        assert_eq!(
+            ALLOC_CALLS.load(Ordering::SeqCst),
+            0,
+            "ndcg_cut={ndcg_cut}: expected 0 heap allocs"
+        );
+        assert_eq!(
+            REALLOC_CALLS.load(Ordering::SeqCst),
+            0,
+            "ndcg_cut={ndcg_cut}: expected 0 heap reallocs"
+        );
+
+        // 2. 0-ULP `1T == 4T == 16T` bit-identity for both f32 and f64.
+        for i in 0..n {
+            assert_f32_zero_ulp(gh32_1[i].grad, gh32_4[i].grad, "f32 1T==4T grad");
+            assert_f32_zero_ulp(gh32_1[i].hess, gh32_4[i].hess, "f32 1T==4T hess");
+            assert_f32_zero_ulp(gh32_1[i].grad, gh32_16[i].grad, "f32 1T==16T grad");
+            assert_f32_zero_ulp(gh32_1[i].hess, gh32_16[i].hess, "f32 1T==16T hess");
+            assert_f64_zero_ulp(gh64_1[i].grad, gh64_4[i].grad, "f64 1T==4T grad");
+            assert_f64_zero_ulp(gh64_1[i].hess, gh64_4[i].hess, "f64 1T==4T hess");
+            assert_f64_zero_ulp(gh64_1[i].grad, gh64_16[i].grad, "f64 1T==16T grad");
+            assert_f64_zero_ulp(gh64_1[i].hess, gh64_16[i].hess, "f64 1T==16T hess");
+        }
+
+        // 3. 0-ULP `Batched == SingleQuery`, `Scalar == Avx2Fma == Avx512`, and standalone
+        //    independent mathematical oracle verification across every boundary query!
+        let oracle_tol = if cfg!(miri) { 1e-11 } else { 1e-13 };
+        let mut offset = 0usize;
+        let check_limit = if cfg!(miri) { groups.len() } else { 30 };
+        for (q_idx, &g_u32) in groups.iter().take(check_limit).enumerate() {
+            let m = g_u32 as usize;
+            let q_scores = &scores[offset..offset + m];
+            let q_rels = &rels[offset..offset + m];
+            let q_targets = &targets_f64[offset..offset + m];
+            let q_weights = &weights_f64[offset..offset + m];
+            let w_q = weights_f64[offset];
+
+            // Single-query kernel invocation (`groups = &[g_u32]`) for nonzero-weight queries
+            // (zero-weight single query is rejected by `sum_w > 0.0`, tested via backend ref).
+            if w_q > 0.0 {
+                compute_lambdarank_gradients_with_scratch_slice(
+                    q_scores,
+                    FloatSlice::F64(q_targets),
+                    Some(FloatSlice::F64(q_weights)),
+                    &[g_u32],
+                    ndcg_cut,
+                    &mut gh64_single[offset..offset + m],
+                    &mut scratch_single,
+                    &pool1,
+                )
+                .unwrap();
+                for j in 0..m {
+                    let idx = offset + j;
+                    assert_f64_zero_ulp(
+                        gh64_16[idx].grad,
+                        gh64_single[idx].grad,
+                        "Batched==SingleQuery grad",
+                    );
+                    assert_f64_zero_ulp(
+                        gh64_16[idx].hess,
+                        gh64_single[idx].hess,
+                        "Batched==SingleQuery hess",
+                    );
+                }
+            }
+
+            // 0-ULP `Scalar == Avx2Fma == Avx512` unbatched reference vs batched kernel output!
+            for &backend in &available_backends {
+                let ref_b = unbatched_single_query_backend_ref(
+                    q_scores,
+                    q_rels,
+                    w_q,
+                    ndcg_cut as usize,
+                    backend,
+                );
+                for (j, &(rg, rh)) in ref_b.iter().enumerate() {
+                    let idx = offset + j;
+                    assert_f64_zero_ulp(gh64_16[idx].grad, rg, "backend 0-ULP grad");
+                    assert_f64_zero_ulp(gh64_16[idx].hess, rh, "backend 0-ULP hess");
+                }
+            }
+
+            // Standalone naive `f64` mathematical oracle (zero shared kernel helpers).
+            let naive = oracle_lambdarank_query(q_scores, q_rels, w_q, ndcg_cut as usize);
+            for (j, &(eg, eh)) in naive.iter().enumerate() {
+                let idx = offset + j;
+                assert!(
+                    (gh64_16[idx].grad - eg).abs() <= eg.abs().max(1.0) * oracle_tol,
+                    "ndcg_cut={ndcg_cut} q={q_idx} j={j} naive oracle grad mismatch: {:e} vs {:e}",
+                    gh64_16[idx].grad,
+                    eg
+                );
+                assert!(
+                    (gh64_16[idx].hess - eh).abs() <= eh.abs().max(1.0) * oracle_tol,
+                    "ndcg_cut={ndcg_cut} q={q_idx} j={j} naive oracle hess mismatch: {:e} vs {:e}",
+                    gh64_16[idx].hess,
+                    eh
+                );
+            }
+
+            offset += m;
+        }
+    }
+
+    // 4. Extreme weight scales (`1e-50, 1e-9, 1.0, 1e8, 1e13`) across a multi-query batch
+    //    combining small (`m = 7, 32`) and large (`m = 33`) queries.
+    let scale_groups = [7u32, 32, 33, 12];
+    let scale_n: usize = scale_groups.iter().map(|&g| g as usize).sum();
+    let scale_scores = &scores[..scale_n];
+    let scale_targets = &targets_f64[..scale_n];
+    let mut scale_scratch = LambdaRankScratch::try_from_groups(&scale_groups, 1).unwrap();
+    let mut gh_unit = vec![GradHessF64::default(); scale_n];
+    compute_lambdarank_gradients_with_scratch_slice(
+        scale_scores,
+        FloatSlice::F64(scale_targets),
+        None,
+        &scale_groups,
+        32,
+        &mut gh_unit,
+        &mut scale_scratch,
+        &pool1,
+    )
+    .unwrap();
+    for &w in &[1e-50_f64, 1e-9, 1.0, 1e8, 1e13] {
+        let ws = vec![w; scale_n];
+        let mut gh_w = vec![GradHessF64::default(); scale_n];
+        compute_lambdarank_gradients_with_scratch_slice(
+            scale_scores,
+            FloatSlice::F64(scale_targets),
+            Some(FloatSlice::F64(&ws)),
+            &scale_groups,
+            32,
+            &mut gh_w,
+            &mut scale_scratch,
+            &pool1,
+        )
+        .unwrap();
+        for i in 0..scale_n {
+            assert!(gh_w[i].grad.is_finite() && gh_w[i].hess.is_finite());
+            let eg = gh_unit[i].grad * w;
+            let eh = gh_unit[i].hess * w;
+            assert!(
+                (gh_w[i].grad - eg).abs() <= eg.abs().max(1e-300) * 1e-14,
+                "batched weight scale w={w:e} i={i} grad mismatch: {:e} vs {:e}",
+                gh_w[i].grad,
+                eg
+            );
+            assert!(
+                (gh_w[i].hess - eh).abs() <= eh.abs().max(1e-300) * 1e-14,
+                "batched weight scale w={w:e} i={i} hess mismatch: {:e} vs {:e}",
+                gh_w[i].hess,
+                eh
+            );
+        }
+    }
+}
+
+// ============================================================================
+// Gate 6: Exact Earliest-Bad-Row `InvalidFloat` / `InvalidData` Reporting
+//         Inside Small-Query Batches AND Under LPT Chunk Reordering (`1T == NT`)
+// ============================================================================
+
+#[test]
+fn lambdarank_wp6b_earliest_bad_row_reporting_under_batching_and_lpt() {
+    let _guard = SERIAL_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let pool1 = ThreadPool::new(1).unwrap();
+    let pool4 = ThreadPool::new(if cfg!(miri) { 2 } else { 4 }).unwrap();
+
+    // Case A: Small-query batch where query 0..2 are valid and query 2 has an invalid score /
+    // target / weight. Must report exact global row index!
+    let small_groups = [4u32, 6, 5, 4];
+    let n_small: usize = small_groups.iter().map(|&g| g as usize).sum();
+    let base_scores: Vec<f64> = (0..n_small).map(|i| (i as f64) * 0.25 - 1.0).collect();
+    let base_targets: Vec<f64> = (0..n_small).map(|i| f64::from((i % 4) as u32)).collect();
+    let base_weights = vec![1.0_f64; n_small];
+
+    // A1: NaN score at row 12 (query 2, local row 2) + another NaN at row 17 (query 3).
+    {
+        let mut s = base_scores.clone();
+        s[12] = f64::NAN;
+        s[17] = f64::INFINITY;
+        let mut out = vec![GradHessF64::default(); n_small];
+        let err = compute_lambdarank_gradients_slice(
+            &s,
+            FloatSlice::F64(&base_targets),
+            Some(FloatSlice::F64(&base_weights)),
+            &small_groups,
+            5,
+            &mut out,
+            &pool1,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ArborError::InvalidFloat {
+                    context: "scores",
+                    index: 12,
+                    ..
+                }
+            ),
+            "expected InvalidFloat(scores, index=12), got {err:?}"
+        );
+    }
+
+    // A2: Non-uniform intra-query weight at row 11 (query 2, local row 1).
+    {
+        let mut w = base_weights.clone();
+        w[11] = 2.0;
+        let mut out = vec![GradHessF64::default(); n_small];
+        let err = compute_lambdarank_gradients_slice(
+            &base_scores,
+            FloatSlice::F64(&base_targets),
+            Some(FloatSlice::F64(&w)),
+            &small_groups,
+            5,
+            &mut out,
+            &pool1,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ArborError::InvalidData {
+                    context: "LambdaRank::weights",
+                    ..
+                }
+            ),
+            "expected InvalidData(LambdaRank::weights), got {err:?}"
+        );
+    }
+
+    // A3: Invalid relevance target (`31.0`) at row 13 (query 2, local row 3) via scratch path.
+    {
+        let mut y = base_targets.clone();
+        y[13] = 31.0;
+        let mut scratch = LambdaRankScratch::try_from_groups(&small_groups, 1).unwrap();
+        let mut out = vec![GradHessF64::default(); n_small];
+        let err = compute_lambdarank_gradients_with_scratch_slice(
+            &base_scores,
+            FloatSlice::F64(&y),
+            Some(FloatSlice::F64(&base_weights)),
+            &small_groups,
+            5,
+            &mut out,
+            &mut scratch,
+            &pool1,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ArborError::InvalidData {
+                    context: "LambdaRank::targets",
+                    ..
+                }
+            ),
+            "expected InvalidData(LambdaRank::targets), got {err:?}"
+        );
+    }
+
+    // Case B: Earlier buffered small query (query 0, rows 0..4) overflows `GradHess` (`f32`)
+    // via finite weight `1e40`, while later query (query 1, rows 4..10) has `NaN` score at row 5.
+    // Flushing earlier buffered queries before returning query 1's error guarantees earliest bad
+    // row (`index: 0`) is reported!
+    {
+        let mut s = base_scores.clone();
+        s[5] = f64::NAN;
+        let mut w = base_weights.clone();
+        for slot in w.iter_mut().take(4) {
+            *slot = 1e40_f64;
+        }
+        let mut scratch = LambdaRankScratch::try_from_groups(&small_groups, 1).unwrap();
+        let mut out = vec![GradHess::default(); n_small];
+        let err = compute_lambdarank_gradients_with_scratch_slice(
+            &s,
+            FloatSlice::F64(&base_targets),
+            Some(FloatSlice::F64(&w)),
+            &small_groups,
+            5,
+            &mut out,
+            &mut scratch,
+            &pool1,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ArborError::InvalidFloat {
+                    context: "compute_lambdarank_gradients_with_scratch",
+                    index: 0,
+                    ..
+                }
+            ),
+            "expected earliest f32 overflow at index=0 before query 1 NaN, got {err:?}"
+        );
+    }
+
+    // Case C: LPT chunk reordering — light early queries (`m = 4`) followed by heavy late queries
+    // (`m = 80`) so LPT schedules the heavy tail FIRST! Put a bad `NaN` in the light early chunk
+    // (`bad_early = 9`) AND a bad `INFINITY` in the heavy late chunk (`bad_late`). Both 1T and NT
+    // MUST report `index == bad_early` (`9`)!
+    #[cfg(not(miri))]
+    let mut lpt_groups: Vec<u32> = vec![4u32; 40];
+    #[cfg(miri)]
+    let mut lpt_groups: Vec<u32> = vec![4u32; 6];
+    #[cfg(not(miri))]
+    lpt_groups.extend([80u32; 16]);
+    #[cfg(miri)]
+    lpt_groups.extend([36u32; 4]);
+
+    let lpt_n: usize = lpt_groups.iter().map(|&g| g as usize).sum();
+    let mut lpt_scores: Vec<f64> = (0..lpt_n).map(|i| ((i % 19) as f64) * 0.3 - 2.0).collect();
+    let lpt_targets: Vec<f64> = (0..lpt_n).map(|i| f64::from((i % 5) as u32)).collect();
+    let bad_early = 9usize;
+    let bad_late = lpt_n - 5;
+    lpt_scores[bad_early] = f64::NAN;
+    lpt_scores[bad_late] = f64::INFINITY;
+
+    let mut scratch1 = LambdaRankScratch::try_from_groups(&lpt_groups, 1).unwrap();
+    let mut scratch4 =
+        LambdaRankScratch::try_from_groups(&lpt_groups, pool4.num_threads()).unwrap();
+    let mut out1 = vec![GradHessF64::default(); lpt_n];
+    let mut out4 = vec![GradHessF64::default(); lpt_n];
+
+    let err1 = compute_lambdarank_gradients_with_scratch_slice(
+        &lpt_scores,
+        FloatSlice::F64(&lpt_targets),
+        None,
+        &lpt_groups,
+        32,
+        &mut out1,
+        &mut scratch1,
+        &pool1,
+    )
+    .unwrap_err();
+    let err4 = compute_lambdarank_gradients_with_scratch_slice(
+        &lpt_scores,
+        FloatSlice::F64(&lpt_targets),
+        None,
+        &lpt_groups,
+        32,
+        &mut out4,
+        &mut scratch4,
+        &pool4,
+    )
+    .unwrap_err();
+
+    assert!(
+        matches!(
+            err1,
+            ArborError::InvalidFloat {
+                context: "scores",
+                index,
+                ..
+            } if index == bad_early
+        ),
+        "1T expected earliest bad row {bad_early}, got {err1:?}"
+    );
+    assert!(
+        matches!(
+            err4,
+            ArborError::InvalidFloat {
+                context: "scores",
+                index,
+                ..
+            } if index == bad_early
+        ),
+        "NT under LPT expected earliest bad row {bad_early}, got {err4:?}"
+    );
 }

@@ -5441,6 +5441,62 @@ const LAMBDARANK_GAIN_TABLE: [f64; (LAMBDARANK_MAX_RELEVANCE as usize) + 1] = {
 /// [`LambdaRankThreadScratch`] to eliminate per-query stack zeroing across short ranking queries.
 const LAMBDARANK_PAIR_TILE: usize = 64;
 
+/// Maximum query length eligible for stack insertion sort and cross-query SIMD pairwise batching.
+/// Since `C(32, 2) = 496 <= MULTI_QUERY_PAIR_CAP (512)`, every query with `m <= 32` fits inside
+/// one batch for any `ndcg_cut` without single-query overflow.
+const SMALL_RANK_MAX_M: usize = 32;
+
+/// Maximum buffered small queries (`m <= SMALL_RANK_MAX_M`) per cross-query SIMD sigmoid flush.
+const SMALL_RANK_BATCH_Q: usize = 16;
+
+/// Maximum buffered cross-relevance pairs per cross-query SIMD `sigmoid_pair_f64_into_resolved`
+/// call (`2 * MATH_TILE_LEN = 512 >= C(32, 2) = 496`).
+const MULTI_QUERY_PAIR_CAP: usize = 2 * MATH_TILE_LEN;
+
+const _: () = {
+    assert!(MULTI_QUERY_PAIR_CAP == 512);
+    assert!(SMALL_RANK_MAX_M * (SMALL_RANK_MAX_M - 1) / 2 <= MULTI_QUERY_PAIR_CAP);
+    assert!(SMALL_RANK_MAX_M <= u8::MAX as usize);
+    assert!(MULTI_QUERY_PAIR_CAP <= u16::MAX as usize);
+    assert!(MAX_PARALLEL_SLOTS <= u8::MAX as usize);
+};
+
+/// Metadata for one buffered small (`m <= SMALL_RANK_MAX_M`) query awaiting batched SIMD flush.
+#[derive(Clone, Copy, Debug, Default)]
+struct SmallQueryMeta {
+    start: usize,
+    dst_offset: usize,
+    m: u8,
+    pair_start: u16,
+    pair_end: u16,
+    w64: f64,
+}
+
+/// Reusable per-thread cross-query pairwise SIMD batch buffers (`~18 KiB`, L1d-resident)
+/// hoisted into [`LambdaRankThreadScratch`] for zero-allocation small-query (`m <= 32`) batching.
+#[derive(Debug)]
+struct LambdaRankMultiQueryBatch {
+    mq_ds: [f64; MULTI_QUERY_PAIR_CAP],
+    mq_p: [f64; MULTI_QUERY_PAIR_CAP],
+    mq_q: [f64; MULTI_QUERY_PAIR_CAP],
+    mq_dndcg: [f64; MULTI_QUERY_PAIR_CAP],
+    mq_packed_idx: [u16; MULTI_QUERY_PAIR_CAP],
+    mq_metas: [SmallQueryMeta; SMALL_RANK_BATCH_Q],
+}
+
+impl LambdaRankMultiQueryBatch {
+    fn new() -> Self {
+        Self {
+            mq_ds: [0.0_f64; MULTI_QUERY_PAIR_CAP],
+            mq_p: [0.0_f64; MULTI_QUERY_PAIR_CAP],
+            mq_q: [0.0_f64; MULTI_QUERY_PAIR_CAP],
+            mq_dndcg: [0.0_f64; MULTI_QUERY_PAIR_CAP],
+            mq_packed_idx: [0u16; MULTI_QUERY_PAIR_CAP],
+            mq_metas: [SmallQueryMeta::default(); SMALL_RANK_BATCH_Q],
+        }
+    }
+}
+
 /// Reusable per-thread pairwise sigmoid tile buffers for [`accumulate_lambdarank_pairs`].
 #[derive(Debug)]
 struct LambdaRankPairTiles {
@@ -5477,6 +5533,7 @@ struct LambdaRankThreadScratch {
     ord_rels: Vec<u8>,
     ord_scores: Vec<f64>,
     pair_tiles: LambdaRankPairTiles,
+    mq_batch: LambdaRankMultiQueryBatch,
 }
 
 impl LambdaRankThreadScratch {
@@ -5491,6 +5548,7 @@ impl LambdaRankThreadScratch {
             ord_rels: vec![0u8; max_group_len],
             ord_scores: vec![0.0_f64; max_group_len],
             pair_tiles: LambdaRankPairTiles::new(),
+            mq_batch: LambdaRankMultiQueryBatch::new(),
         }
     }
 }
@@ -5962,6 +6020,366 @@ fn compute_lambdarank_single_query<G: GradSample>(
     Ok(q_sum_w)
 }
 
+/// Appends all cross-relevance pairs for a single rank-sorted small query (`m <= SMALL_RANK_MAX_M`)
+/// into `mq` (`0`-ULP identical emission order and arithmetic to [`accumulate_lambdarank_pairs`]).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn emit_small_lambdarank_pairs<const HAS_SPREAD: bool>(
+    outer_limit: usize,
+    m: usize,
+    ord: &[u8; SMALL_RANK_MAX_M],
+    ord_scores: &[f64; SMALL_RANK_MAX_M],
+    ord_rels: &[u8; SMALL_RANK_MAX_M],
+    unit_discounts: &[f64],
+    inv_idcg: f64,
+    mq: &mut LambdaRankMultiQueryBatch,
+    pair_len: &mut usize,
+) {
+    let mut cnt = *pair_len;
+    for r_a in 0..outer_limit {
+        let a = ord[r_a];
+        let y_a = ord_rels[r_a];
+        let s_a = ord_scores[r_a];
+        let d_a = unit_discounts[r_a];
+        let gain_a = LAMBDARANK_GAIN_TABLE[y_a as usize];
+        for r_b in (r_a + 1)..m {
+            let y_b = ord_rels[r_b];
+            if y_a == y_b {
+                continue;
+            }
+            let b = ord[r_b];
+            let s_b = ord_scores[r_b];
+            let gain_b = LAMBDARANK_GAIN_TABLE[y_b as usize];
+            let (h_idx, l_idx, gain_diff, raw_ds) = if y_a > y_b {
+                (a, b, gain_a - gain_b, s_a - s_b)
+            } else {
+                (b, a, gain_b - gain_a, s_b - s_a)
+            };
+            let delta_ndcg = gain_diff * (d_a - unit_discounts[r_b]).abs() * inv_idcg;
+            let delta_ndcg_eff = if HAS_SPREAD {
+                delta_ndcg / (0.01 + raw_ds.abs())
+            } else {
+                delta_ndcg
+            };
+            mq.mq_packed_idx[cnt] = u16::from(h_idx) | (u16::from(l_idx) << 8);
+            mq.mq_dndcg[cnt] = delta_ndcg_eff;
+            mq.mq_ds[cnt] = LAMBDARANK_SIGMA * raw_ds;
+            cnt += 1;
+        }
+    }
+    *pair_len = cnt;
+}
+
+/// Evaluates `sigmoid_pair_f64_into_resolved` once across all buffered small-query pairs and
+/// reduces each buffered query sequentially into `dst_chunk` (`0`-ULP identical to
+/// [`compute_lambdarank_single_query`]).
+fn flush_small_query_batch<G: GradSample>(
+    batch_q: &mut usize,
+    pair_len: &mut usize,
+    backend: MathBackend,
+    mq: &mut LambdaRankMultiQueryBatch,
+    dst_chunk: &mut [G],
+) -> core::result::Result<(), usize> {
+    let n_q = *batch_q;
+    let n_pairs = *pair_len;
+    *batch_q = 0;
+    *pair_len = 0;
+    if n_q == 0 {
+        return Ok(());
+    }
+    if n_pairs > 0 {
+        sigmoid_pair_f64_into_resolved(
+            &mq.mq_ds[..n_pairs],
+            &mut mq.mq_p[..n_pairs],
+            &mut mq.mq_q[..n_pairs],
+            backend,
+        );
+    }
+
+    let mut g_acc = [0.0_f64; SMALL_RANK_MAX_M];
+    let mut h_acc = [0.0_f64; SMALL_RANK_MAX_M];
+
+    for meta in mq.mq_metas.iter().take(n_q) {
+        let m = meta.m as usize;
+        g_acc[..m].fill(0.0);
+        h_acc[..m].fill(0.0);
+        let mut sum_lambdas = 0.0_f64;
+
+        let p_start = meta.pair_start as usize;
+        let p_end = meta.pair_end as usize;
+        for k in p_start..p_end {
+            let packed = mq.mq_packed_idx[k];
+            let h_idx = (packed & 0xFF) as usize;
+            let l_idx = (packed >> 8) as usize;
+            let delta_ndcg_eff = mq.mq_dndcg[k];
+            let p_hl = mq.mq_p[k];
+            let q_hl = mq.mq_q[k];
+            let lambda = -LAMBDARANK_SIGMA * q_hl * delta_ndcg_eff;
+            let curv = LAMBDARANK_SIGMA
+                * LAMBDARANK_SIGMA
+                * (p_hl * q_hl).max(GLM_HESS_FLOOR)
+                * delta_ndcg_eff;
+            g_acc[h_idx] += lambda;
+            g_acc[l_idx] -= lambda;
+            h_acc[h_idx] += curv;
+            h_acc[l_idx] += curv;
+            sum_lambdas += 2.0 * lambda.abs();
+        }
+
+        let norm_factor = if sum_lambdas > 0.0 {
+            (ln_1p_f64(sum_lambdas) / sum_lambdas) / core::f64::consts::LN_2
+        } else {
+            1.0 / core::f64::consts::LN_2
+        };
+
+        let w64 = meta.w64;
+        let dst_q = &mut dst_chunk[meta.dst_offset..meta.dst_offset + m];
+        for j in 0..m {
+            let Some(gh) = G::from_f64_checked(
+                (g_acc[j] * norm_factor) * w64,
+                (h_acc[j] * norm_factor) * w64,
+            ) else {
+                return Err(meta.start + j);
+            };
+            dst_q[j] = gh;
+        }
+    }
+
+    Ok(())
+}
+
+/// Evaluates a contiguous query range `q_start..q_end` for `LambdaRank` (shared by `1T` and `NT`),
+/// batching small queries (`m <= SMALL_RANK_MAX_M`) across up to `SMALL_RANK_BATCH_Q` queries /
+/// `MULTI_QUERY_PAIR_CAP` pairs per SIMD `sigmoid_pair_f64_into_resolved` call and delegating
+/// large queries (`m > SMALL_RANK_MAX_M`) to [`compute_lambdarank_single_query`].
+#[allow(clippy::too_many_arguments)]
+fn compute_lambdarank_query_range<G: GradSample>(
+    q_start: usize,
+    q_end: usize,
+    query_offsets: &[usize],
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    ndcg_cut: usize,
+    unit_discounts: &[f64],
+    backend: MathBackend,
+    dst_chunk: &mut [G],
+    ts: &mut LambdaRankThreadScratch,
+) -> core::result::Result<f64, usize> {
+    let base_row = query_offsets[q_start];
+    let max_rel_f64 = f64::from(LAMBDARANK_MAX_RELEVANCE);
+    let mut range_sum_w = 0.0_f64;
+    let mut batch_q = 0usize;
+    let mut pair_len = 0usize;
+
+    let mut raw_rels = [0u8; SMALL_RANK_MAX_M];
+    let mut ord = [0u8; SMALL_RANK_MAX_M];
+    let mut ord_scores = [0.0_f64; SMALL_RANK_MAX_M];
+    let mut ord_rels = [0u8; SMALL_RANK_MAX_M];
+
+    for q in q_start..q_end {
+        let start = query_offsets[q];
+        let end = query_offsets[q + 1];
+        let m = end - start;
+        let local_start = start - base_row;
+        let local_end = end - base_row;
+
+        if m > SMALL_RANK_MAX_M {
+            flush_small_query_batch(
+                &mut batch_q,
+                &mut pair_len,
+                backend,
+                &mut ts.mq_batch,
+                dst_chunk,
+            )?;
+            let qw = compute_lambdarank_single_query(
+                start,
+                m,
+                scores,
+                targets,
+                weights,
+                ndcg_cut,
+                unit_discounts,
+                backend,
+                &mut dst_chunk[local_start..local_end],
+                ts,
+            )?;
+            range_sum_w += qw;
+            continue;
+        }
+
+        // Small query path (`m <= 32`):
+        // 1. Validate rows `0..m` in ascending order; on invalid row `start + j`, flush any
+        //    earlier valid buffered queries first so earliest-bad-row reporting stays exact.
+        let mut q_sum_w = 0.0_f64;
+        let mut w0_canon = 1.0_f64;
+        let mut counts = [0u32; (LAMBDARANK_MAX_RELEVANCE as usize) + 1];
+        let mut min_rel = u32::MAX;
+        let mut max_rel = 0u32;
+        let q_scores = &scores[start..end];
+
+        for j in 0..m {
+            let idx = start + j;
+            let y64 = targets.at_f64(idx);
+            let s = q_scores[j];
+            if !y64.is_finite()
+                || !s.is_finite()
+                || y64 < 0.0
+                || y64 > max_rel_f64
+                || y64.fract() != 0.0
+            {
+                flush_small_query_batch(
+                    &mut batch_q,
+                    &mut pair_len,
+                    backend,
+                    &mut ts.mq_batch,
+                    dst_chunk,
+                )?;
+                return Err(idx);
+            }
+            let rel = y64 as u32;
+            raw_rels[j] = rel as u8;
+            counts[rel as usize] += 1;
+            if rel < min_rel {
+                min_rel = rel;
+            }
+            if rel > max_rel {
+                max_rel = rel;
+            }
+            if let Some(ws) = weights {
+                let w64 = ws.at_f64(idx);
+                if !w64.is_finite() || w64 < 0.0 {
+                    flush_small_query_batch(
+                        &mut batch_q,
+                        &mut pair_len,
+                        backend,
+                        &mut ts.mq_batch,
+                        dst_chunk,
+                    )?;
+                    return Err(idx);
+                }
+                let wc = canonicalize_f64(w64);
+                if j == 0 {
+                    w0_canon = wc;
+                } else if wc != w0_canon {
+                    flush_small_query_batch(
+                        &mut batch_q,
+                        &mut pair_len,
+                        backend,
+                        &mut ts.mq_batch,
+                        dst_chunk,
+                    )?;
+                    return Err(idx);
+                }
+                q_sum_w += wc;
+            } else {
+                q_sum_w += 1.0;
+            }
+        }
+
+        range_sum_w += q_sum_w;
+
+        // 2. Degenerate / 1-row / all-equal / all-zero / zero-weight group => exact (0.0, 0.0),
+        //    zero sort or SIMD calls.
+        if m <= 1 || min_rel == max_rel || max_rel == 0 || (weights.is_some() && w0_canon == 0.0) {
+            dst_chunk[local_start..local_end].fill(G::default());
+            continue;
+        }
+        let idcg = lambdarank_idcg_from_counts(&counts, max_rel, m, ndcg_cut, unit_discounts);
+        if idcg <= 0.0 {
+            dst_chunk[local_start..local_end].fill(G::default());
+            continue;
+        }
+
+        // 3. Stable stack insertion sort on `ord = [0..m]` using `total_cmp`: matches
+        //    `(score DESC via total_cmp, local_idx ASC)` bit-for-bit including `+0.0` vs `-0.0`.
+        for (j, slot) in ord.iter_mut().take(m).enumerate() {
+            *slot = j as u8;
+        }
+        for i in 1..m {
+            let key = ord[i];
+            let key_s = q_scores[key as usize];
+            let mut j = i;
+            while j > 0 && q_scores[ord[j - 1] as usize].total_cmp(&key_s).is_lt() {
+                ord[j] = ord[j - 1];
+                j -= 1;
+            }
+            ord[j] = key;
+        }
+
+        for r in 0..m {
+            let idx = ord[r] as usize;
+            ord_scores[r] = q_scores[idx];
+            ord_rels[r] = raw_rels[idx];
+        }
+
+        // 4. Flush pending batch if full or if worst-case query pairs exceed `MULTI_QUERY_PAIR_CAP`.
+        let outer_limit = m.min(ndcg_cut);
+        let max_q_pairs = outer_limit * m - (outer_limit * (outer_limit + 1)) / 2;
+        if batch_q == SMALL_RANK_BATCH_Q || pair_len + max_q_pairs > MULTI_QUERY_PAIR_CAP {
+            flush_small_query_batch(
+                &mut batch_q,
+                &mut pair_len,
+                backend,
+                &mut ts.mq_batch,
+                dst_chunk,
+            )?;
+        }
+
+        // 5. Append cross-relevance pairs into `ts.mq_batch`.
+        let pair_start = pair_len as u16;
+        let inv_idcg = 1.0 / idcg;
+        let has_score_spread = ord_scores[0] > ord_scores[m - 1];
+        if has_score_spread {
+            emit_small_lambdarank_pairs::<true>(
+                outer_limit,
+                m,
+                &ord,
+                &ord_scores,
+                &ord_rels,
+                unit_discounts,
+                inv_idcg,
+                &mut ts.mq_batch,
+                &mut pair_len,
+            );
+        } else {
+            emit_small_lambdarank_pairs::<false>(
+                outer_limit,
+                m,
+                &ord,
+                &ord_scores,
+                &ord_rels,
+                unit_discounts,
+                inv_idcg,
+                &mut ts.mq_batch,
+                &mut pair_len,
+            );
+        }
+        let pair_end = pair_len as u16;
+
+        let w64 = if weights.is_some() { w0_canon } else { 1.0 };
+        ts.mq_batch.mq_metas[batch_q] = SmallQueryMeta {
+            start,
+            dst_offset: local_start,
+            m: m as u8,
+            pair_start,
+            pair_end,
+            w64,
+        };
+        batch_q += 1;
+    }
+
+    flush_small_query_batch(
+        &mut batch_q,
+        &mut pair_len,
+        backend,
+        &mut ts.mq_batch,
+        dst_chunk,
+    )?;
+
+    Ok(range_sum_w)
+}
+
 /// Evaluates one validated `XeNdcg` query `[start .. start + m)` into `dst_gh[0..m]` using the
 /// cancellation-free argmax-split 3rd-order Neumann operator (`I + T + T^2`) and stateless
 /// per-(iteration, query) PRNG (`0`-ULP `1T == NT`, zero heap allocations).
@@ -6228,14 +6646,14 @@ fn parallel_ranking_gradients_with_scratch<G, F>(
     out_gh: &mut [G],
     scratch: &mut LambdaRankScratch,
     pool: &ThreadPool,
-    eval_query: F,
+    eval_range: F,
 ) -> Result<()>
 where
     G: GradSample,
     F: Fn(
             usize,
             usize,
-            usize,
+            &[usize],
             &[f64],
             &mut [G],
             &mut LambdaRankThreadScratch,
@@ -6295,32 +6713,26 @@ where
         let ts = scratch.slots[0]
             .get_mut()
             .unwrap_or_else(|e| e.into_inner());
-        let unit_discounts = &scratch.unit_discounts;
-        let mut sum_w = 0.0_f64;
-        for q in 0..num_queries {
-            let start = scratch.query_offsets[q];
-            let end = scratch.query_offsets[q + 1];
-            match eval_query(
-                q,
-                start,
-                end - start,
-                unit_discounts,
-                &mut out_gh[start..end],
-                ts,
-            ) {
-                Ok(qw) => sum_w += qw,
-                Err(bad_idx) => {
-                    return Err(diagnose_lambdarank_row_error(
-                        context,
-                        scores,
-                        targets,
-                        weights,
-                        &scratch.query_offsets,
-                        bad_idx,
-                    ));
-                }
+        let sum_w = match eval_range(
+            0,
+            num_queries,
+            &scratch.query_offsets,
+            &scratch.unit_discounts,
+            out_gh,
+            ts,
+        ) {
+            Ok(w) => w,
+            Err(bad_idx) => {
+                return Err(diagnose_lambdarank_row_error(
+                    context,
+                    scores,
+                    targets,
+                    weights,
+                    &scratch.query_offsets,
+                    bad_idx,
+                ));
             }
-        }
+        };
         if weights.is_some() && (!sum_w.is_finite() || sum_w <= 0.0) {
             return Err(ArborError::InvalidData {
                 context: "weights",
@@ -6345,6 +6757,8 @@ where
         [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_PARALLEL_SLOTS];
     let mut weight_sums: [CacheLineAligned<Mutex<f64>>; MAX_PARALLEL_SLOTS] =
         [const { CacheLineAligned::new(Mutex::new(0.0)) }; MAX_PARALLEL_SLOTS];
+    let mut chunk_weights = [0u64; MAX_PARALLEL_SLOTS];
+    let mut chunk_order = [0u8; MAX_PARALLEL_SLOTS];
 
     let mut rest = out_gh;
     let mut q_offset = 0usize;
@@ -6356,8 +6770,8 @@ where
         }
         let rem_chunks = target_chunks - cid;
         let max_q_end = num_queries - (rem_chunks - 1);
-        let q_end = if rem_chunks == 1 {
-            num_queries
+        let (q_end, chunk_w) = if rem_chunks == 1 {
+            (num_queries, rem_work)
         } else {
             let target_w = (rem_work / (rem_chunks as u64)).max(1);
             let mut acc_w = 0u64;
@@ -6374,7 +6788,7 @@ where
                 }
             }
             rem_work = rem_work.saturating_sub(acc_w);
-            cur_q
+            (cur_q, acc_w)
         };
         let row_start = scratch.query_offsets[q_offset];
         let row_end = scratch.query_offsets[q_end];
@@ -6382,14 +6796,35 @@ where
         *chunk_slots[num_chunks]
             .get_mut()
             .unwrap_or_else(|e| e.into_inner()) = Some((q_offset, q_end, head));
+        chunk_weights[num_chunks] = chunk_w;
+        chunk_order[num_chunks] = num_chunks as u8;
         num_chunks += 1;
         q_offset = q_end;
         rest = tail;
     }
 
+    // Dynamic LPT chunk order: sort `chunk_order[..num_chunks]` by `(chunk_weights[cid] DESC, cid ASC)`
+    // so workers always claim the heaviest query chunks first (`0`-ULP `1T == NT`).
+    for i in 1..num_chunks {
+        let key = chunk_order[i];
+        let key_w = chunk_weights[key as usize];
+        let mut j = i;
+        while j > 0 {
+            let prev = chunk_order[j - 1];
+            let prev_w = chunk_weights[prev as usize];
+            if prev_w > key_w || (prev_w == key_w && prev < key) {
+                break;
+            }
+            chunk_order[j] = prev;
+            j -= 1;
+        }
+        chunk_order[j] = key;
+    }
+
     let query_offsets = &scratch.query_offsets;
     let unit_discounts = &scratch.unit_discounts;
     let thread_scratches = &scratch.slots;
+    let chunk_order_ref = &chunk_order[..num_chunks];
     let next_chunk = AtomicUsize::new(0);
     let first_err = AtomicUsize::new(usize::MAX);
     let active_threads = eff_threads.min(num_chunks);
@@ -6402,10 +6837,11 @@ where
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         loop {
-            let cid = next_chunk.fetch_add(1, Ordering::Relaxed);
-            if cid >= num_chunks {
+            let order_idx = next_chunk.fetch_add(1, Ordering::Relaxed);
+            if order_idx >= num_chunks {
                 return;
             }
+            let cid = chunk_order_ref[order_idx] as usize;
             let Some((q_start, q_end, dst_chunk)) = chunk_slots[cid]
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -6414,31 +6850,27 @@ where
                 continue;
             };
             let base_row = query_offsets[q_start];
+            // Under LPT ordering, a later chunk in `chunk_order` may have an earlier `base_row`
+            // than a heavier chunk that failed; skip only chunks at or after `first_err` and keep
+            // checking remaining chunks so global earliest-bad-row diagnosis stays exact.
             if base_row >= first_err.load(Ordering::Relaxed) {
-                return;
+                continue;
             }
-            let mut local_w = 0.0_f64;
-            for q in q_start..q_end {
-                let start = query_offsets[q];
-                let end = query_offsets[q + 1];
-                let local_start = start - base_row;
-                let local_end = end - base_row;
-                match eval_query(
-                    q,
-                    start,
-                    end - start,
-                    unit_discounts,
-                    &mut dst_chunk[local_start..local_end],
-                    &mut ts,
-                ) {
-                    Ok(qw) => local_w += qw,
-                    Err(bad_idx) => {
-                        first_err.fetch_min(bad_idx, Ordering::Relaxed);
-                        return;
-                    }
+            match eval_range(
+                q_start,
+                q_end,
+                query_offsets,
+                unit_discounts,
+                dst_chunk,
+                &mut ts,
+            ) {
+                Ok(local_w) => {
+                    *weight_sums[cid].lock().unwrap_or_else(|e| e.into_inner()) = local_w;
+                }
+                Err(bad_idx) => {
+                    first_err.fetch_min(bad_idx, Ordering::Relaxed);
                 }
             }
-            *weight_sums[cid].lock().unwrap_or_else(|e| e.into_inner()) = local_w;
         }
     });
 
@@ -6470,6 +6902,51 @@ where
     Ok(())
 }
 
+/// Internal backend-parameterized entry point for `LambdaRank` gradient evaluation (used by
+/// [`compute_lambdarank_gradients_with_scratch_slice`] and `0`-ULP `Scalar == Avx2Fma == Avx512`
+/// differential tests).
+#[allow(clippy::too_many_arguments)]
+fn compute_lambdarank_gradients_with_scratch_slice_backend<G: GradSample>(
+    scores: &[f64],
+    targets: FloatSlice<'_>,
+    weights: Option<FloatSlice<'_>>,
+    groups: &[u32],
+    ndcg_truncation: u32,
+    backend: MathBackend,
+    out_gh: &mut [G],
+    scratch: &mut LambdaRankScratch,
+    pool: &ThreadPool,
+) -> Result<()> {
+    validate_ndcg_truncation(ndcg_truncation)?;
+    let ndcg_cut = ndcg_truncation as usize;
+    parallel_ranking_gradients_with_scratch(
+        "compute_lambdarank_gradients_with_scratch",
+        scores,
+        targets,
+        weights,
+        groups,
+        ndcg_cut,
+        out_gh,
+        scratch,
+        pool,
+        |q_start, q_end, query_offsets, unit_discounts, dst_chunk, ts| {
+            compute_lambdarank_query_range(
+                q_start,
+                q_end,
+                query_offsets,
+                scores,
+                targets,
+                weights,
+                ndcg_cut,
+                unit_discounts,
+                backend,
+                dst_chunk,
+                ts,
+            )
+        },
+    )
+}
+
 /// Computes `LambdaRank` pairwise gradients into `&mut [G]` (`GradHess` or `GradHessF64`) from
 /// `FloatSlice` (`f32` or `f64`) targets/weights using pre-allocated [`LambdaRankScratch`] with
 /// **zero heap allocations** and `1T == NT` `0`-ULP determinism.
@@ -6484,33 +6961,17 @@ pub fn compute_lambdarank_gradients_with_scratch_slice<G: GradSample>(
     scratch: &mut LambdaRankScratch,
     pool: &ThreadPool,
 ) -> Result<()> {
-    validate_ndcg_truncation(ndcg_truncation)?;
-    let ndcg_cut = ndcg_truncation as usize;
     let backend = MathBackend::Auto.resolve().unwrap_or(MathBackend::Scalar);
-    parallel_ranking_gradients_with_scratch(
-        "compute_lambdarank_gradients_with_scratch",
+    compute_lambdarank_gradients_with_scratch_slice_backend(
         scores,
         targets,
         weights,
         groups,
-        ndcg_cut,
+        ndcg_truncation,
+        backend,
         out_gh,
         scratch,
         pool,
-        |_q, start, m, unit_discounts, dst, ts| {
-            compute_lambdarank_single_query(
-                start,
-                m,
-                scores,
-                targets,
-                weights,
-                ndcg_cut,
-                unit_discounts,
-                backend,
-                dst,
-                ts,
-            )
-        },
     )
 }
 
@@ -6618,10 +7079,29 @@ pub fn compute_xendcg_gradients_with_scratch<G: GradSample>(
         out_gh,
         scratch,
         pool,
-        |q, start, m, _unit_discounts, dst, ts| {
-            compute_xendcg_single_query(
-                q as u64, start, m, scores, targets, weights, seed, iter_idx, dst, ts,
-            )
+        |q_start, q_end, query_offsets, _unit_discounts, dst_chunk, ts| {
+            let base_row = query_offsets[q_start];
+            let mut local_w = 0.0_f64;
+            for q in q_start..q_end {
+                let start = query_offsets[q];
+                let end = query_offsets[q + 1];
+                let local_start = start - base_row;
+                let local_end = end - base_row;
+                let qw = compute_xendcg_single_query(
+                    q as u64,
+                    start,
+                    end - start,
+                    scores,
+                    targets,
+                    weights,
+                    seed,
+                    iter_idx,
+                    &mut dst_chunk[local_start..local_end],
+                    ts,
+                )?;
+                local_w += qw;
+            }
+            Ok(local_w)
         },
     )
 }
@@ -11488,6 +11968,263 @@ mod tests {
                 "truncated hess FD mismatch i={i}: hess={}, fd={fd_h}",
                 gh_k[i].hess
             );
+        }
+    }
+
+    #[test]
+    fn wp6b_3b_lambdarank_batched_equals_single_query_and_all_backends_zero_ulp() {
+        use crate::types::GradHessF64;
+
+        let pool1 = ThreadPool::new(1).unwrap();
+        let pool4 = ThreadPool::new(if cfg!(miri) { 2 } else { 4 }).unwrap();
+
+        // Mixed query sizes including every boundary (`1, 2, 7, 14, 31, 32, 33, 128`),
+        // `m = 32 -> 33 -> 12` interleaved flush, `> 16` consecutive small queries (`batch_q == 16`),
+        // and consecutive `m = 32` queries overflowing `512` pairs (`496 + 496 > 512`).
+        let mut groups: Vec<u32> = vec![
+            1, 2, 7, 14, 31, 32, 32, 33, 12, 128, 3, 4, 5, 6, 8, 9, 10, 11, 13, 15, 16, 17, 18, 19,
+            20, 21, 22, 23, 24, 32, 33, 12,
+        ];
+        if !cfg!(miri) {
+            groups.extend([1, 2, 31, 32, 33, 64, 14, 7, 32, 32, 12, 128]);
+        }
+
+        let mut rng = Xoshiro256PlusPlus::from_seed(0x6B3B_0001);
+        let mut scores = Vec::new();
+        let mut targets_f64 = Vec::new();
+        let mut weights_f64 = Vec::new();
+        for (q, &m) in groups.iter().enumerate() {
+            let w_q = if q % 11 == 0 {
+                0.0_f64
+            } else {
+                0.5 * (1 + (q % 5)) as f64
+            };
+            let tie_signed_zero = q % 7 == 1;
+            let all_equal_rel = q % 9 == 0;
+            for j in 0..m {
+                let rel = if all_equal_rel {
+                    2u32
+                } else {
+                    (rng.next_u64() % 5) as u32
+                };
+                let s = if tie_signed_zero || (q % 7 == 2 && j < 4) {
+                    if j % 2 == 0 { -0.0_f64 } else { 0.0_f64 }
+                } else {
+                    (rng.next_f64() - 0.5) * 12.0
+                };
+                scores.push(s);
+                targets_f64.push(f64::from(rel));
+                weights_f64.push(w_q);
+            }
+        }
+        let n = scores.len();
+
+        let mut backends = vec![MathBackend::Scalar];
+        if MathBackend::Avx2Fma.resolve().is_ok() {
+            backends.push(MathBackend::Avx2Fma);
+        }
+        if MathBackend::Avx512.resolve().is_ok() {
+            backends.push(MathBackend::Avx512);
+        }
+
+        let mut scratch1 = LambdaRankScratch::try_from_groups(&groups, 1).unwrap();
+        let mut scratch4 =
+            LambdaRankScratch::try_from_groups(&groups, pool4.num_threads()).unwrap();
+        let mut single_ts = LambdaRankThreadScratch::with_max_group_len(128);
+        let unit_discounts: Vec<f64> = (0..128).map(lambdarank_discount_f64).collect();
+
+        for &ndcg_cut in &[1usize, 5, 32, usize::MAX] {
+            let ndcg_u32 = u32::try_from(ndcg_cut).unwrap_or(u32::MAX);
+
+            // Reference: direct `compute_lambdarank_single_query` (unbatched WP-6A-4 path)
+            // under `MathBackend::Scalar`.
+            let mut ref_gh64 = vec![GradHessF64::default(); n];
+            let mut ref_gh32 = vec![GradHess::default(); n];
+            let mut offset = 0usize;
+            for &g in &groups {
+                let m = g as usize;
+                compute_lambdarank_single_query(
+                    offset,
+                    m,
+                    &scores,
+                    FloatSlice::F64(&targets_f64),
+                    Some(FloatSlice::F64(&weights_f64)),
+                    ndcg_cut,
+                    &unit_discounts,
+                    MathBackend::Scalar,
+                    &mut ref_gh64[offset..offset + m],
+                    &mut single_ts,
+                )
+                .unwrap();
+                compute_lambdarank_single_query(
+                    offset,
+                    m,
+                    &scores,
+                    FloatSlice::F64(&targets_f64),
+                    Some(FloatSlice::F64(&weights_f64)),
+                    ndcg_cut,
+                    &unit_discounts,
+                    MathBackend::Scalar,
+                    &mut ref_gh32[offset..offset + m],
+                    &mut single_ts,
+                )
+                .unwrap();
+                offset += m;
+            }
+
+            // Direct `compute_lambdarank_query_range` with exact `ndcg_cut` (including `usize::MAX`)
+            // vs `compute_lambdarank_single_query`: must be 0-ULP bit-exact!
+            let mut query_offsets = Vec::with_capacity(groups.len() + 1);
+            query_offsets.push(0);
+            let mut acc = 0usize;
+            for &g in &groups {
+                acc += g as usize;
+                query_offsets.push(acc);
+            }
+            let mut range_gh64 = vec![GradHessF64::default(); n];
+            compute_lambdarank_query_range(
+                0,
+                groups.len(),
+                &query_offsets,
+                &scores,
+                FloatSlice::F64(&targets_f64),
+                Some(FloatSlice::F64(&weights_f64)),
+                ndcg_cut,
+                &unit_discounts,
+                MathBackend::Scalar,
+                &mut range_gh64,
+                &mut single_ts,
+            )
+            .unwrap();
+            for i in 0..n {
+                assert_eq!(
+                    range_gh64[i].grad.to_bits(),
+                    ref_gh64[i].grad.to_bits(),
+                    "ndcg_cut={ndcg_cut} Batched==SingleQuery f64 grad mismatch at row {i}"
+                );
+                assert_eq!(
+                    range_gh64[i].hess.to_bits(),
+                    ref_gh64[i].hess.to_bits(),
+                    "ndcg_cut={ndcg_cut} Batched==SingleQuery f64 hess mismatch at row {i}"
+                );
+            }
+
+            // Verify every available backend (`Scalar == Avx2Fma == Avx512`) on BOTH 1T and NT
+            // matches `SingleQuery(Scalar)` to 0 ULP (on Miri, `Scalar == Avx2Fma == Avx512` on the
+            // same `scratch1` is still strict 0-ULP, while cross-scratch `1T == NT` allows tight
+            // relative tolerance for Miri's intentional `f64::log2` nondeterminism).
+            let mut scalar_1t_baseline: Option<Vec<GradHessF64>> = None;
+            for &backend in &backends {
+                let mut got64_1 = vec![GradHessF64::default(); n];
+                let mut got64_4 = vec![GradHessF64::default(); n];
+                let mut got32_4 = vec![GradHess::default(); n];
+                compute_lambdarank_gradients_with_scratch_slice_backend(
+                    &scores,
+                    FloatSlice::F64(&targets_f64),
+                    Some(FloatSlice::F64(&weights_f64)),
+                    &groups,
+                    ndcg_u32,
+                    backend,
+                    &mut got64_1,
+                    &mut scratch1,
+                    &pool1,
+                )
+                .unwrap();
+                compute_lambdarank_gradients_with_scratch_slice_backend(
+                    &scores,
+                    FloatSlice::F64(&targets_f64),
+                    Some(FloatSlice::F64(&weights_f64)),
+                    &groups,
+                    ndcg_u32,
+                    backend,
+                    &mut got64_4,
+                    &mut scratch4,
+                    &pool4,
+                )
+                .unwrap();
+                compute_lambdarank_gradients_with_scratch_slice_backend(
+                    &scores,
+                    FloatSlice::F64(&targets_f64),
+                    Some(FloatSlice::F64(&weights_f64)),
+                    &groups,
+                    ndcg_u32,
+                    backend,
+                    &mut got32_4,
+                    &mut scratch4,
+                    &pool4,
+                )
+                .unwrap();
+
+                if let Some(base) = &scalar_1t_baseline {
+                    for i in 0..n {
+                        assert_eq!(
+                            got64_1[i].grad.to_bits(),
+                            base[i].grad.to_bits(),
+                            "backend={backend:?}==Scalar ndcg={ndcg_u32} 0-ULP grad mismatch at row {i}"
+                        );
+                        assert_eq!(
+                            got64_1[i].hess.to_bits(),
+                            base[i].hess.to_bits(),
+                            "backend={backend:?}==Scalar ndcg={ndcg_u32} 0-ULP hess mismatch at row {i}"
+                        );
+                    }
+                } else {
+                    scalar_1t_baseline = Some(got64_1.clone());
+                }
+
+                for i in 0..n {
+                    #[cfg(not(miri))]
+                    {
+                        assert_eq!(
+                            got64_1[i].grad.to_bits(),
+                            ref_gh64[i].grad.to_bits(),
+                            "backend={backend:?} ndcg={ndcg_u32} 1T f64 grad mismatch at row {i}"
+                        );
+                        assert_eq!(
+                            got64_1[i].hess.to_bits(),
+                            ref_gh64[i].hess.to_bits(),
+                            "backend={backend:?} ndcg={ndcg_u32} 1T f64 hess mismatch at row {i}"
+                        );
+                        assert_eq!(
+                            got64_4[i].grad.to_bits(),
+                            ref_gh64[i].grad.to_bits(),
+                            "backend={backend:?} ndcg={ndcg_u32} NT f64 grad mismatch at row {i}"
+                        );
+                        assert_eq!(
+                            got64_4[i].hess.to_bits(),
+                            ref_gh64[i].hess.to_bits(),
+                            "backend={backend:?} ndcg={ndcg_u32} NT f64 hess mismatch at row {i}"
+                        );
+                        assert_eq!(
+                            got32_4[i].grad.to_bits(),
+                            ref_gh32[i].grad.to_bits(),
+                            "backend={backend:?} ndcg={ndcg_u32} NT f32 grad mismatch at row {i}"
+                        );
+                        assert_eq!(
+                            got32_4[i].hess.to_bits(),
+                            ref_gh32[i].hess.to_bits(),
+                            "backend={backend:?} ndcg={ndcg_u32} NT f32 hess mismatch at row {i}"
+                        );
+                    }
+                    #[cfg(miri)]
+                    {
+                        let tg = ref_gh64[i].grad.abs().max(1.0) * 1e-11;
+                        let th = ref_gh64[i].hess.abs().max(1.0) * 1e-11;
+                        assert!((got64_1[i].grad - ref_gh64[i].grad).abs() <= tg);
+                        assert!((got64_1[i].hess - ref_gh64[i].hess).abs() <= th);
+                        assert!((got64_4[i].grad - ref_gh64[i].grad).abs() <= tg);
+                        assert!((got64_4[i].hess - ref_gh64[i].hess).abs() <= th);
+                        assert!(
+                            (got32_4[i].grad - ref_gh32[i].grad).abs()
+                                <= ref_gh32[i].grad.abs().max(1.0) * 1e-5
+                        );
+                        assert!(
+                            (got32_4[i].hess - ref_gh32[i].hess).abs()
+                                <= ref_gh32[i].hess.abs().max(1.0) * 1e-5
+                        );
+                    }
+                }
+            }
         }
     }
 
