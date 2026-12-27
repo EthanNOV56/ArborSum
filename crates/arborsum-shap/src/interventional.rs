@@ -24,6 +24,11 @@
 //!   A bit-sliced population-count histogram classifies all 64 background rows by exact `n_pos(b)`
 //!   in `O(r)` bitwise ops (`popcnt` = `u64::count_ones()`), eliminating per-background-row loops.
 
+#[cfg(test)]
+use arborsum_core::kernels::shap_simd::resolve_shap_popcnt_backend;
+use arborsum_core::kernels::shap_simd::{
+    ShapPopcntBackend, interventional_leaf_bitmask_weights_simd,
+};
 use arborsum_core::{
     ArborError, FlatTree, MAX_OBLIVIOUS_DEPTH, ObliviousSplit, ObliviousTree, Result, TreeNode,
 };
@@ -418,6 +423,7 @@ pub(crate) struct IntScratchRef<'a> {
     pub deep_cnt: &'a mut [u64],
     pub deep_nz_cnt: &'a mut [u64],
     pub deep_nz_wpos: &'a mut [f64],
+    pub deep_pos_sums: &'a mut [f64],
     pub deep_stack: &'a mut [DeepIntFrame],
 }
 
@@ -438,6 +444,7 @@ pub(crate) struct InterventionalScratch {
     deep_cnt: Vec<u64>,
     deep_nz_cnt: Vec<u64>,
     deep_nz_wpos: Vec<f64>,
+    deep_pos_sums: Vec<f64>,
     deep_stack: Vec<DeepIntFrame>,
 }
 
@@ -455,6 +462,7 @@ impl InterventionalScratch {
             deep_cnt,
             deep_nz_cnt,
             deep_nz_wpos,
+            deep_pos_sums,
             deep_stack,
         ) = if max_depth > INT_STACK_MAX_DEPTH {
             (
@@ -466,10 +474,12 @@ impl InterventionalScratch {
                 vec![0u64; max_depth + 1],
                 vec![0u64; max_depth],
                 vec![0.0_f64; max_depth],
+                vec![0.0_f64; max_depth],
                 vec![DeepIntFrame::EMPTY; max_depth + 1],
             )
         } else {
             (
+                Vec::new(),
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
@@ -496,6 +506,7 @@ impl InterventionalScratch {
             deep_cnt,
             deep_nz_cnt,
             deep_nz_wpos,
+            deep_pos_sums,
             deep_stack,
         }
     }
@@ -529,6 +540,7 @@ impl InterventionalScratch {
             deep_cnt: &mut self.deep_cnt,
             deep_nz_cnt: &mut self.deep_nz_cnt,
             deep_nz_wpos: &mut self.deep_nz_wpos,
+            deep_pos_sums: &mut self.deep_pos_sums,
             deep_stack: &mut self.deep_stack,
         }
     }
@@ -556,8 +568,9 @@ fn add_leaf_contrib<const VECTOR: bool>(
     }
 }
 
-/// Bit-sliced `popcnt` histogram fallback for `r >= 3` positive-candidate features, kept out-of-line
-/// so recursive DFS frames stay compact in L1i and registers.
+/// Bit-sliced `popcnt` histogram fallback for `r >= 3` positive-candidate features, delegating to
+/// the isolated L0 SIMD kernel (`avx512vpopcntdq` / AVX2 `pshufb` / `Scalar`) with `O(1)`
+/// contiguous diagonal Beta-Binomial slices and `0`-ULP parity.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn accumulate_leaf_bitmask_general<const VECTOR: bool, const CAP: usize, const CNT_CAP: usize>(
@@ -573,66 +586,52 @@ fn accumulate_leaf_bitmask_general<const VECTOR: bool, const CAP: usize, const C
     leaf_dim: usize,
     inv_m: f64,
     beta_weights: &BetaWeightTable,
+    popcnt_backend: ShapPopcntBackend,
     phi_local: &mut [f64],
 ) {
+    let pos_beta = &beta_weights.diag_row(n_neg)[..r];
+    let neg_beta: &[f64] = if n_neg > 0 {
+        &beta_weights.diag_row(n_neg - 1)[..=r]
+    } else {
+        &[]
+    };
     let mut cnt = [0u64; CNT_CAP];
-    cnt[0] = alive_mask;
-    for (i, &pi) in pos_masks.iter().enumerate().take(r) {
-        let not_pi = !pi;
-        cnt[i + 1] = cnt[i] & pi;
-        for c in (1..=i).rev() {
-            cnt[c] = (cnt[c] & not_pi) | (cnt[c - 1] & pi);
-        }
-        cnt[0] &= not_pi;
-    }
-
-    if n_neg > 0 {
-        let mut neg_sum = 0.0_f64;
-        for (c, &mask_c) in cnt.iter().enumerate().take(r + 1) {
-            let k = mask_c.count_ones();
-            if k > 0 {
-                neg_sum += (k as f64) * beta_weights.row(c + n_neg)[c];
-            }
-        }
-        if neg_sum != 0.0 {
-            let w_neg = -neg_sum * inv_m;
-            let mut iter = neg_slots_mask;
-            while iter != 0 {
-                let s = iter.trailing_zeros() as usize;
-                iter &= iter - 1;
-                add_leaf_contrib::<VECTOR>(
-                    phi_local,
-                    path_lf[s] as usize,
-                    w_neg,
-                    scalar_val,
-                    v_slice,
-                    leaf_dim,
-                );
-            }
-        }
-    }
-
-    // Hoist non-zero count masks and their positive Shapley weights once across all `i in 0..r`.
     let mut nz_cnt = [0u64; CAP];
     let mut nz_wpos = [0.0_f64; CAP];
-    let mut nz_len = 0usize;
-    for (c, &mask_c) in cnt.iter().enumerate().take(r + 1).skip(1) {
-        if mask_c != 0 {
-            nz_cnt[nz_len] = mask_c;
-            nz_wpos[nz_len] = beta_weights.row(c + n_neg)[c - 1];
-            nz_len += 1;
+    let mut pos_sums = [0.0_f64; CAP];
+
+    let neg_sum = interventional_leaf_bitmask_weights_simd(
+        alive_mask,
+        r,
+        &pos_masks[..r],
+        neg_beta,
+        pos_beta,
+        &mut cnt[..=r],
+        &mut nz_cnt[..r],
+        &mut nz_wpos[..r],
+        &mut pos_sums[..r],
+        popcnt_backend,
+    );
+
+    if n_neg > 0 && neg_sum != 0.0 {
+        let w_neg = -neg_sum * inv_m;
+        let mut iter = neg_slots_mask;
+        while iter != 0 {
+            let s = iter.trailing_zeros() as usize;
+            iter &= iter - 1;
+            add_leaf_contrib::<VECTOR>(
+                phi_local,
+                path_lf[s] as usize,
+                w_neg,
+                scalar_val,
+                v_slice,
+                leaf_dim,
+            );
         }
     }
 
     for i in 0..r {
-        let pi = pos_masks[i];
-        let mut pos_sum = 0.0_f64;
-        for j in 0..nz_len {
-            let k = (nz_cnt[j] & pi).count_ones();
-            if k > 0 {
-                pos_sum += (k as f64) * nz_wpos[j];
-            }
-        }
+        let pos_sum = pos_sums[i];
         if pos_sum != 0.0 {
             let w_pos = pos_sum * inv_m;
             add_leaf_contrib::<VECTOR>(
@@ -664,6 +663,7 @@ fn accumulate_leaf_bitmask<const VECTOR: bool, const CAP: usize, const CNT_CAP: 
     leaf_dim: usize,
     inv_m: f64,
     beta_weights: &BetaWeightTable,
+    popcnt_backend: ShapPopcntBackend,
     phi_local: &mut [f64],
 ) {
     debug_assert!(alive_mask != 0 && path_len >= 1 && path_len <= CAP && CNT_CAP == CAP + 1);
@@ -808,6 +808,7 @@ fn accumulate_leaf_bitmask<const VECTOR: bool, const CAP: usize, const CNT_CAP: 
         leaf_dim,
         inv_m,
         beta_weights,
+        popcnt_backend,
         phi_local,
     );
 }
@@ -823,6 +824,7 @@ struct FlatIntCtx<'a> {
     beta_weights: &'a BetaWeightTable,
     inv_m: f64,
     leaf_dim: usize,
+    popcnt_backend: ShapPopcntBackend,
 }
 
 /// Mutable path state passed by single pointer across recursive `FlatTree` DFS frames.
@@ -912,6 +914,7 @@ fn dfs_flat_bitmask<
                     ctx.leaf_dim,
                     ctx.inv_m,
                     ctx.beta_weights,
+                    ctx.popcnt_backend,
                     state.phi_local,
                 );
             } else if !dfs_flat_bitmask::<VECTOR, PURE_NUM, CAP, CNT_CAP>(
@@ -958,6 +961,7 @@ fn dfs_flat_bitmask<
                     ctx.leaf_dim,
                     ctx.inv_m,
                     ctx.beta_weights,
+                    ctx.popcnt_backend,
                     state.phi_local,
                 );
             } else if !dfs_flat_bitmask::<VECTOR, PURE_NUM, CAP, CNT_CAP>(
@@ -1015,6 +1019,7 @@ fn dfs_flat_bitmask<
                     ctx.leaf_dim,
                     ctx.inv_m,
                     ctx.beta_weights,
+                    ctx.popcnt_backend,
                     state.phi_local,
                 );
             } else if !dfs_flat_bitmask::<VECTOR, PURE_NUM, CAP, CNT_CAP>(
@@ -1063,6 +1068,7 @@ fn dfs_flat_bitmask<
                     ctx.leaf_dim,
                     ctx.inv_m,
                     ctx.beta_weights,
+                    ctx.popcnt_backend,
                     state.phi_local,
                 );
             } else if !dfs_flat_bitmask::<VECTOR, PURE_NUM, CAP, CNT_CAP>(
@@ -1096,6 +1102,7 @@ fn run_flat_chunks_cap<const VECTOR: bool, const CAP: usize, const CNT_CAP: usiz
     leaf_dim: usize,
     inv_m: f64,
     beta_weights: &BetaWeightTable,
+    popcnt_backend: ShapPopcntBackend,
     u_t: usize,
     phi_len: usize,
     scratch: &mut IntScratchRef<'_>,
@@ -1127,6 +1134,7 @@ fn run_flat_chunks_cap<const VECTOR: bool, const CAP: usize, const CNT_CAP: usiz
             beta_weights,
             inv_m,
             leaf_dim,
+            popcnt_backend,
         };
         let ok = if pure_numerical {
             dfs_flat_bitmask::<VECTOR, true, CAP, CNT_CAP>(&ctx, &mut state, 0, init_mask, 0, 0)
@@ -1143,7 +1151,8 @@ fn run_flat_chunks_cap<const VECTOR: bool, const CAP: usize, const CNT_CAP: usiz
     Ok(())
 }
 
-/// Arbitrary-depth (`max_depth > 64`) leaf accumulation using pre-allocated scratch slices.
+/// Arbitrary-depth (`max_depth > 64`) leaf accumulation using pre-allocated scratch slices
+/// and the isolated L0 SIMD bitmask popcnt kernel.
 #[allow(clippy::too_many_arguments)]
 fn accumulate_leaf_bitmask_deep<const VECTOR: bool>(
     alive_mask: u64,
@@ -1153,6 +1162,7 @@ fn accumulate_leaf_bitmask_deep<const VECTOR: bool>(
     leaf_dim: usize,
     inv_m: f64,
     beta_weights: &BetaWeightTable,
+    popcnt_backend: ShapPopcntBackend,
     scratch: &mut IntScratchRef<'_>,
 ) {
     let mut n_neg = 0usize;
@@ -1174,60 +1184,48 @@ fn accumulate_leaf_bitmask_deep<const VECTOR: bool>(
         return;
     }
 
-    scratch.deep_cnt[0] = alive_mask;
-    for i in 0..r {
-        let pi = scratch.deep_pos_masks[i];
-        let not_pi = !pi;
-        scratch.deep_cnt[i + 1] = scratch.deep_cnt[i] & pi;
-        for c in (1..=i).rev() {
-            scratch.deep_cnt[c] = (scratch.deep_cnt[c] & not_pi) | (scratch.deep_cnt[c - 1] & pi);
+    let pos_beta: &[f64] = if r > 0 {
+        &beta_weights.diag_row(n_neg)[..r]
+    } else {
+        &[]
+    };
+    let neg_beta: &[f64] = if n_neg > 0 {
+        &beta_weights.diag_row(n_neg - 1)[..=r]
+    } else {
+        &[]
+    };
+
+    let neg_sum = interventional_leaf_bitmask_weights_simd(
+        alive_mask,
+        r,
+        &scratch.deep_pos_masks[..r],
+        neg_beta,
+        pos_beta,
+        &mut scratch.deep_cnt[..=r],
+        &mut scratch.deep_nz_cnt[..r],
+        &mut scratch.deep_nz_wpos[..r],
+        &mut scratch.deep_pos_sums[..r],
+        popcnt_backend,
+    );
+
+    if n_neg > 0 && neg_sum != 0.0 {
+        let w_neg = -neg_sum * inv_m;
+        for s in 0..path_len {
+            if !scratch.deep_x_ok[s] {
+                add_leaf_contrib::<VECTOR>(
+                    scratch.phi_local,
+                    scratch.deep_path_lf[s] as usize,
+                    w_neg,
+                    scalar_val,
+                    v_slice,
+                    leaf_dim,
+                );
+            }
         }
-        scratch.deep_cnt[0] &= not_pi;
     }
 
-    if n_neg > 0 {
-        let mut neg_sum = 0.0_f64;
-        for (c, &mask_c) in scratch.deep_cnt.iter().enumerate().take(r + 1) {
-            let k = mask_c.count_ones();
-            if k > 0 {
-                neg_sum += (k as f64) * beta_weights.row(c + n_neg)[c];
-            }
-        }
-        if neg_sum != 0.0 {
-            let w_neg = -neg_sum * inv_m;
-            for s in 0..path_len {
-                if !scratch.deep_x_ok[s] {
-                    add_leaf_contrib::<VECTOR>(
-                        scratch.phi_local,
-                        scratch.deep_path_lf[s] as usize,
-                        w_neg,
-                        scalar_val,
-                        v_slice,
-                        leaf_dim,
-                    );
-                }
-            }
-        }
-    }
-
-    let mut nz_len = 0usize;
-    for c in 1..=r {
-        let mc = scratch.deep_cnt[c];
-        if mc != 0 {
-            scratch.deep_nz_cnt[nz_len] = mc;
-            scratch.deep_nz_wpos[nz_len] = beta_weights.row(c + n_neg)[c - 1];
-            nz_len += 1;
-        }
-    }
     for i in 0..r {
-        let pi = scratch.deep_pos_masks[i];
-        let mut pos_sum = 0.0_f64;
-        for j in 0..nz_len {
-            let k = (scratch.deep_nz_cnt[j] & pi).count_ones();
-            if k > 0 {
-                pos_sum += (k as f64) * scratch.deep_nz_wpos[j];
-            }
-        }
+        let pos_sum = scratch.deep_pos_sums[i];
         if pos_sum != 0.0 {
             let w_pos = pos_sum * inv_m;
             add_leaf_contrib::<VECTOR>(
@@ -1255,6 +1253,7 @@ fn eval_flat_bitmask_deep<const VECTOR: bool>(
     leaf_dim: usize,
     inv_m: f64,
     beta_weights: &BetaWeightTable,
+    popcnt_backend: ShapPopcntBackend,
     scratch: &mut IntScratchRef<'_>,
 ) -> Result<()> {
     let mut stack_len = 1usize;
@@ -1346,6 +1345,7 @@ fn eval_flat_bitmask_deep<const VECTOR: bool>(
                             leaf_dim,
                             inv_m,
                             beta_weights,
+                            popcnt_backend,
                             scratch,
                         );
                     } else {
@@ -1387,6 +1387,7 @@ fn eval_flat_bitmask_deep<const VECTOR: bool>(
                             leaf_dim,
                             inv_m,
                             beta_weights,
+                            popcnt_backend,
                             scratch,
                         );
                     } else {
@@ -1426,6 +1427,7 @@ struct OblIntCtx<'a> {
     beta_weights: &'a BetaWeightTable,
     inv_m: f64,
     leaf_dim: usize,
+    popcnt_backend: ShapPopcntBackend,
 }
 
 /// Mutable path state for single-pass bitmask `ObliviousTree` DFS (`depth <= 16`).
@@ -1464,6 +1466,7 @@ fn dfs_oblivious_bitmask<const VECTOR: bool>(
             ctx.leaf_dim,
             ctx.inv_m,
             ctx.beta_weights,
+            ctx.popcnt_backend,
             state.phi_local,
         );
         return;
@@ -1595,6 +1598,7 @@ fn eval_tree_interventional_impl<const VECTOR: bool, R: RowHandle>(
     row: R,
     n_bg: usize,
     beta_weights: &BetaWeightTable,
+    popcnt_backend: ShapPopcntBackend,
     scratch: &mut IntScratchRef<'_>,
     out_stride: usize,
     out_buf: &mut [f64],
@@ -1640,6 +1644,7 @@ fn eval_tree_interventional_impl<const VECTOR: bool, R: RowHandle>(
                     leaf_dim,
                     inv_m,
                     beta_weights,
+                    popcnt_backend,
                     u_t,
                     phi_len,
                     scratch,
@@ -1656,6 +1661,7 @@ fn eval_tree_interventional_impl<const VECTOR: bool, R: RowHandle>(
                     leaf_dim,
                     inv_m,
                     beta_weights,
+                    popcnt_backend,
                     u_t,
                     phi_len,
                     scratch,
@@ -1672,6 +1678,7 @@ fn eval_tree_interventional_impl<const VECTOR: bool, R: RowHandle>(
                     leaf_dim,
                     inv_m,
                     beta_weights,
+                    popcnt_backend,
                     u_t,
                     phi_len,
                     scratch,
@@ -1697,6 +1704,7 @@ fn eval_tree_interventional_impl<const VECTOR: bool, R: RowHandle>(
                         leaf_dim,
                         inv_m,
                         beta_weights,
+                        popcnt_backend,
                         scratch,
                     )?;
                 }
@@ -1763,6 +1771,7 @@ fn eval_tree_interventional_impl<const VECTOR: bool, R: RowHandle>(
                     beta_weights,
                     inv_m,
                     leaf_dim,
+                    popcnt_backend,
                 };
                 dfs_oblivious_bitmask::<VECTOR>(&ctx, &mut state, 0, 0, init_mask, 0, 0);
             }
@@ -1790,6 +1799,32 @@ fn eval_tree_interventional_impl<const VECTOR: bool, R: RowHandle>(
 /// accumulating attributions into `phi[0..n_features]`.
 #[allow(clippy::too_many_arguments)]
 #[inline]
+pub(crate) fn eval_tree_interventional_with_backend<R: RowHandle>(
+    tree: &IntCompiledTree,
+    row: R,
+    n_bg: usize,
+    beta_weights: &BetaWeightTable,
+    popcnt_backend: ShapPopcntBackend,
+    scratch: &mut IntScratchRef<'_>,
+    phi: &mut [f64],
+) -> Result<()> {
+    debug_assert_eq!(tree.leaf_dim, 1);
+    eval_tree_interventional_impl::<false, R>(
+        tree,
+        row,
+        n_bg,
+        beta_weights,
+        popcnt_backend,
+        scratch,
+        0,
+        phi,
+    )
+}
+
+/// Evaluates exact scalar (`V == 1`) Interventional TreeSHAP resolving popcount backend once.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+#[inline]
 pub(crate) fn eval_tree_interventional<R: RowHandle>(
     tree: &IntCompiledTree,
     row: R,
@@ -1798,8 +1833,16 @@ pub(crate) fn eval_tree_interventional<R: RowHandle>(
     scratch: &mut IntScratchRef<'_>,
     phi: &mut [f64],
 ) -> Result<()> {
-    debug_assert_eq!(tree.leaf_dim, 1);
-    eval_tree_interventional_impl::<false, R>(tree, row, n_bg, beta_weights, scratch, 0, phi)
+    let popcnt_backend = resolve_shap_popcnt_backend(ShapPopcntBackend::Auto);
+    eval_tree_interventional_with_backend(
+        tree,
+        row,
+        n_bg,
+        beta_weights,
+        popcnt_backend,
+        scratch,
+        phi,
+    )
 }
 
 /// Evaluates exact single-pass multi-output (`V == K >= 2`) Interventional TreeSHAP for `tree`
@@ -1807,11 +1850,12 @@ pub(crate) fn eval_tree_interventional<R: RowHandle>(
 /// in 64-row bitmask chunks, accumulating attributions into `out_row[k * out_stride + feat]`.
 #[allow(clippy::too_many_arguments)]
 #[inline]
-pub(crate) fn eval_tree_interventional_vec<R: RowHandle>(
+pub(crate) fn eval_tree_interventional_vec_with_backend<R: RowHandle>(
     tree: &IntCompiledTree,
     row: R,
     n_bg: usize,
     beta_weights: &BetaWeightTable,
+    popcnt_backend: ShapPopcntBackend,
     scratch: &mut IntScratchRef<'_>,
     out_stride: usize,
     out_row: &mut [f64],
@@ -1822,6 +1866,7 @@ pub(crate) fn eval_tree_interventional_vec<R: RowHandle>(
         row,
         n_bg,
         beta_weights,
+        popcnt_backend,
         scratch,
         out_stride,
         out_row,

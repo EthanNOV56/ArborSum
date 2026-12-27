@@ -4,10 +4,12 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
+use arborsum_core::kernels::shap_simd::{
+    ShapPopcntBackend, resolve_shap_backend, resolve_shap_popcnt_backend,
+};
 use arborsum_core::{
-    ArborError, ColMajorView, EnsembleTrees, FloatElement, ObliviousTree, ParallelismConfig,
+    ArborError, ColMajorView, EnsembleTrees, KernelBackend, ObliviousTree, ParallelismConfig,
     PerThreadScratch, Result, RowBlockView, RowMajorView, ThreadPool, TreeEnsemble,
-    validate_row_block_no_inf,
 };
 
 use crate::config::{
@@ -16,8 +18,8 @@ use crate::config::{
 };
 use crate::interventional::{
     INT_STACK_MAX_DEPTH, INT_STACK_MAX_FEATS, INT_VEC_STACK_MAX_DIM, INT_VEC_STACK_MAX_FEATS,
-    IntCompiledTree, IntScratchRef, InterventionalScratch, eval_tree_interventional,
-    eval_tree_interventional_vec,
+    IntCompiledTree, IntScratchRef, InterventionalScratch,
+    eval_tree_interventional_vec_with_backend, eval_tree_interventional_with_backend,
 };
 use crate::linear::{
     DynamicGlRule, FastInteractionInlineScratch, FastLinearNodes, INTER_INLINE_INTERNAL_CAP,
@@ -25,20 +27,24 @@ use crate::linear::{
     LINEAR_STACK_MAX_DEPTH, LINEAR_STACK_MAX_FEATS, LINEAR_STACK_MAX_NQ,
     LINEAR_VEC_STACK_MAX_DEPTH, LINEAR_VEC_STACK_MAX_DIM, LINEAR_VEC_STACK_MAX_FEATS,
     LINEAR_VEC_STACK_MAX_NQ, LinearScratch, LinearScratchRef, LinearStackFrame,
-    compute_dynamic_gl_rule, eval_row_interactions, eval_row_interactions_fast_inline,
-    eval_tile_interactions, eval_tile_interactions_fast_inline, eval_tree_linear_ref,
+    compute_dynamic_gl_rule, eval_oblivious_linear_vec_batch4,
+    eval_oblivious_linear_vec_with_backend, eval_row_interactions,
+    eval_row_interactions_fast_inline, eval_tile_interactions, eval_tile_interactions_fast_inline,
+    eval_tree_linear_hot_batch4, eval_tree_linear_hot_single, eval_tree_linear_ref,
     eval_tree_linear_vec_ref, interaction_tile_rows, quadrature_order_for_depth,
 };
 use crate::path_dependent::{
     PD_STACK_MAX_DEPTH, PathDependentScratch, PdScratchRef, PdStackEntry,
-    eval_tree_path_dependent_ref, eval_tree_path_dependent_vec_ref,
+    eval_oblivious_pd_fast_batch8, eval_oblivious_pd_vec_batch8, eval_tree_path_dependent_ref,
+    eval_tree_path_dependent_vec_ref, eval_tree_pd_hot_batch8, eval_tree_pd_hot_with_backend,
 };
 use crate::routing::{
-    BetaWeightTable, ColMajorContigSource, ColMajorStridedSource, CompiledShapTree, CsrSource,
-    MatrixRows, RowHandle, RowMajorSource, compile_oblivious_from_leaf_counts,
-    compile_oblivious_from_stats, compile_tree_from_leaf_counts, compile_tree_from_stats,
-    route_row_to_leaf, route_row_to_oblivious_leaf, try_count_flat_numerical_hits,
-    try_count_oblivious_numerical_hits, validate_block_no_inf, validate_single_row_no_inf,
+    BetaWeightTable, ColMajorContigSource, ColMajorStridedSource, CompiledShapTree,
+    CompiledTreeKind, CsrSource, MatrixRows, RowHandle, RowMajorSource, ShapFloat,
+    compile_oblivious_from_leaf_counts, compile_oblivious_from_stats,
+    compile_tree_from_leaf_counts, compile_tree_from_stats, route_row_to_leaf,
+    route_row_to_oblivious_leaf, try_count_flat_numerical_hits, try_count_oblivious_numerical_hits,
+    validate_block_no_inf, validate_single_row_no_inf,
 };
 
 /// Stack-allocated dynamic tile slot capacity (zero heap allocations for any batch size).
@@ -92,11 +98,14 @@ struct ShapWorkerScratch {
     linear: Option<LinearScratch>,
     path_dependent: Option<PathDependentScratch>,
     interventional: Option<InterventionalScratch>,
+    interactions: Option<Box<InteractionScratch>>,
 }
 
 /// Pre-allocated per-thread scratch workspace guaranteeing **zero heap allocations** during
 /// single-row and multi-thread batch TreeSHAP evaluation via
-/// [`TreeShapExplainer::explain_block_with_workspace_into`] and
+/// [`TreeShapExplainer::explain_block_with_workspace_into`],
+/// [`TreeShapExplainer::explain_interactions_block_with_workspace_into`],
+/// [`TreeShapExplainer::explain_interactions_block_seq_with_workspace_into`], and
 /// [`InterventionalTreeShapExplainer::explain_block_with_workspace_into`].
 #[derive(Clone, Debug)]
 pub struct ShapWorkspace {
@@ -108,6 +117,12 @@ pub struct ShapWorkspace {
     supports_linear: bool,
     supports_path_dependent: bool,
     supports_interventional: bool,
+    supports_interactions: bool,
+    inter_n_features: usize,
+    inter_num_outputs: usize,
+    inter_max_internal_nodes: usize,
+    inter_main_phi_cap: usize,
+    inter_has_general_fallback: bool,
     scratch: PerThreadScratch<ShapWorkerScratch>,
 }
 
@@ -135,6 +150,7 @@ impl ShapWorkspace {
             )),
             path_dependent: None,
             interventional: None,
+            interactions: None,
         })?;
         Ok(Self {
             max_threads,
@@ -145,6 +161,12 @@ impl ShapWorkspace {
             supports_linear: true,
             supports_path_dependent: false,
             supports_interventional: false,
+            supports_interactions: false,
+            inter_n_features: 0,
+            inter_num_outputs: 0,
+            inter_max_internal_nodes: 0,
+            inter_main_phi_cap: 0,
+            inter_has_general_fallback: false,
             scratch,
         })
     }
@@ -154,6 +176,7 @@ impl ShapWorkspace {
             linear: None,
             path_dependent: Some(PathDependentScratch::new(max_depth)),
             interventional: None,
+            interactions: None,
         })?;
         Ok(Self {
             max_threads,
@@ -164,6 +187,12 @@ impl ShapWorkspace {
             supports_linear: false,
             supports_path_dependent: true,
             supports_interventional: false,
+            supports_interactions: false,
+            inter_n_features: 0,
+            inter_num_outputs: 0,
+            inter_max_internal_nodes: 0,
+            inter_main_phi_cap: 0,
+            inter_has_general_fallback: false,
             scratch,
         })
     }
@@ -183,6 +212,7 @@ impl ShapWorkspace {
                 max_tree_features,
                 leaf_dim,
             )),
+            interactions: None,
         })?;
         Ok(Self {
             max_threads,
@@ -193,6 +223,65 @@ impl ShapWorkspace {
             supports_linear: false,
             supports_path_dependent: false,
             supports_interventional: true,
+            supports_interactions: false,
+            inter_n_features: 0,
+            inter_num_outputs: 0,
+            inter_max_internal_nodes: 0,
+            inter_main_phi_cap: 0,
+            inter_has_general_fallback: false,
+            scratch,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_interactions(
+        max_threads: usize,
+        num_outputs: usize,
+        n_features: usize,
+        max_depth: usize,
+        max_nq: usize,
+        max_tree_features: usize,
+        max_internal_nodes: usize,
+        max_leaf_dim: usize,
+        sub_tile: usize,
+        all_fast_inter: bool,
+    ) -> Result<Self> {
+        let leaf_dim = max_leaf_dim.max(1);
+        let tile_cap = sub_tile.max(1);
+        let main_phi_cap = tile_cap
+            .saturating_mul(num_outputs)
+            .saturating_mul(n_features);
+        let scratch = PerThreadScratch::try_new_with(max_threads, |_| ShapWorkerScratch {
+            linear: None,
+            path_dependent: None,
+            interventional: None,
+            interactions: Some(Box::new(InteractionScratch::new(
+                num_outputs,
+                n_features,
+                max_depth,
+                max_nq,
+                max_tree_features,
+                max_internal_nodes,
+                leaf_dim,
+                tile_cap,
+                all_fast_inter,
+            ))),
+        })?;
+        Ok(Self {
+            max_threads,
+            max_depth,
+            max_nq: max_nq.max(1),
+            max_tree_features,
+            max_leaf_dim: leaf_dim,
+            supports_linear: false,
+            supports_path_dependent: false,
+            supports_interventional: false,
+            supports_interactions: true,
+            inter_n_features: n_features,
+            inter_num_outputs: num_outputs,
+            inter_max_internal_nodes: max_internal_nodes,
+            inter_main_phi_cap: main_phi_cap,
+            inter_has_general_fallback: !all_fast_inter,
             scratch,
         })
     }
@@ -724,6 +813,26 @@ impl TreeShapExplainer {
         }
     }
 
+    /// Pre-allocates a reusable [`ShapWorkspace`] sized for `max_threads` worker threads for
+    /// zero-allocation pairwise interaction explanations via
+    /// [`Self::explain_interactions_block_with_workspace_into`] and
+    /// [`Self::explain_interactions_block_seq_with_workspace_into`].
+    pub fn allocate_interaction_workspace(&self, max_threads: usize) -> Result<ShapWorkspace> {
+        let sub_tile = interaction_tile_rows(self.num_outputs, self.n_features);
+        ShapWorkspace::new_interactions(
+            max_threads,
+            self.num_outputs,
+            self.n_features,
+            self.max_depth,
+            self.max_nq,
+            self.max_tree_features,
+            self.max_internal_nodes,
+            self.leaf_vector_dim,
+            sub_tile,
+            self.all_fast_inter,
+        )
+    }
+
     /// Single-row zero-allocation TreeSHAP explanation for an `f32` row into `out`
     /// (`len == num_outputs() * (n_features() + 1)`).
     pub fn explain_row_f32_into(&self, row: &[f32], out: &mut [f64]) -> Result<()> {
@@ -783,7 +892,6 @@ impl TreeShapExplainer {
         const CTX: &str = "TreeShapExplainer::explain_block_with_workspace_into";
         self.validate_batch_shapes(view.n_rows(), view.n_cols(), out.len(), CTX)?;
         self.validate_workspace(workspace, pool.num_threads(), CTX)?;
-        validate_block_no_inf(view, pool, CTX)?;
 
         match view {
             RowBlockView::RowMajorF32(v) => {
@@ -883,6 +991,73 @@ impl TreeShapExplainer {
                 <= INTER_INLINE_MAIN_CAP
     }
 
+    /// Exact conditioned Linear TreeSHAP pairwise interaction values for a single `f32` row
+    /// written into `out` (`len == num_outputs() * (n_features() * n_features() + 1)`).
+    pub fn explain_interactions_row_f32_into(&self, row: &[f32], out: &mut [f64]) -> Result<()> {
+        const CTX: &str = "TreeShapExplainer::explain_interactions_row_f32_into";
+        validate_single_row_no_inf(row, self.n_features, CTX)?;
+        let expected_len = ShapInteractionLayout {
+            n_rows: 1,
+            n_features: self.n_features,
+            num_outputs: self.num_outputs,
+        }
+        .checked_buffer_len()?;
+        if out.len() != expected_len {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: expected_len,
+                actual: out.len(),
+            });
+        }
+        if self.can_use_fast_interaction_inline(1) {
+            if self.max_nq <= 4 {
+                let mut scratch = FastInteractionInlineScratch::<INTER_INLINE_PCACHE_NQ4>::new();
+                eval_row_interactions_fast_inline(
+                    &self.trees,
+                    &self.expected_values,
+                    &self.active_feats_per_output,
+                    self.n_features,
+                    row,
+                    &mut scratch,
+                    out,
+                );
+            } else {
+                let mut scratch = FastInteractionInlineScratch::<INTER_INLINE_PCACHE_NQ8>::new();
+                eval_row_interactions_fast_inline(
+                    &self.trees,
+                    &self.expected_values,
+                    &self.active_feats_per_output,
+                    self.n_features,
+                    row,
+                    &mut scratch,
+                    out,
+                );
+            }
+            return Ok(());
+        }
+        let mut scratch = InteractionScratch::new(
+            self.num_outputs,
+            self.n_features,
+            self.max_depth,
+            self.max_nq,
+            self.max_tree_features,
+            self.max_internal_nodes,
+            self.leaf_vector_dim,
+            1,
+            self.all_fast_inter,
+        );
+        eval_row_interactions(
+            &self.trees,
+            &self.expected_values,
+            &self.active_feats_per_output,
+            self.n_features,
+            self.dynamic_rule.as_ref(),
+            row,
+            &mut scratch,
+            out,
+        )
+    }
+
     /// Exact conditioned Linear TreeSHAP pairwise interaction values for a single `f64` row
     /// written into `out` (`len == num_outputs() * (n_features() * n_features() + 1)`).
     pub fn explain_interactions_row_f64_into(&self, row: &[f64], out: &mut [f64]) -> Result<()> {
@@ -950,6 +1125,131 @@ impl TreeShapExplainer {
         )
     }
 
+    /// Exact sequential zero-thread-pool, **strictly zero-heap-allocation** conditioned Linear
+    /// TreeSHAP pairwise interaction values for a batch matrix written into `out`
+    /// (`len == view.n_rows() * num_outputs() * (n_features()^2 + 1)`) using a pre-allocated
+    /// interaction [`ShapWorkspace`] from [`Self::allocate_interaction_workspace`].
+    pub fn explain_interactions_block_seq_with_workspace_into(
+        &self,
+        view: RowBlockView<'_>,
+        out: &mut [f64],
+        workspace: &mut ShapWorkspace,
+    ) -> Result<()> {
+        const CTX: &str = "TreeShapExplainer::explain_interactions_block_seq_with_workspace_into";
+        self.validate_interaction_batch_shapes(view.n_rows(), view.n_cols(), out.len(), CTX)?;
+        self.validate_interaction_workspace(workspace, 1, CTX)?;
+
+        match view {
+            RowBlockView::RowMajorF32(v) => {
+                let src = RowMajorSource {
+                    data: v.data(),
+                    n_rows: v.n_rows(),
+                    n_cols: v.n_cols(),
+                };
+                self.eval_interactions_matrix_seq_with_workspace(&src, out, workspace, CTX)
+            }
+            RowBlockView::RowMajorF64(v) => {
+                let src = RowMajorSource {
+                    data: v.data(),
+                    n_rows: v.n_rows(),
+                    n_cols: v.n_cols(),
+                };
+                self.eval_interactions_matrix_seq_with_workspace(&src, out, workspace, CTX)
+            }
+            RowBlockView::ColMajorF32(v) => {
+                self.eval_interactions_col_major_seq_with_workspace(v, out, workspace, CTX)
+            }
+            RowBlockView::ColMajorF64(v) => {
+                self.eval_interactions_col_major_seq_with_workspace(v, out, workspace, CTX)
+            }
+            RowBlockView::CsrF32(v) => {
+                let src = CsrSource {
+                    n_rows: v.n_rows(),
+                    base: v.base_offset(),
+                    indptr: v.indptr(),
+                    indices: v.indices(),
+                    values: v.values(),
+                };
+                self.eval_interactions_matrix_seq_with_workspace(&src, out, workspace, CTX)
+            }
+            RowBlockView::CsrF64(v) => {
+                let src = CsrSource {
+                    n_rows: v.n_rows(),
+                    base: v.base_offset(),
+                    indptr: v.indptr(),
+                    indices: v.indices(),
+                    values: v.values(),
+                };
+                self.eval_interactions_matrix_seq_with_workspace(&src, out, workspace, CTX)
+            }
+        }
+    }
+
+    /// Strictly zero-heap-allocation parallel batch conditioned Linear TreeSHAP pairwise
+    /// interaction values written into `out`
+    /// (`len == view.n_rows() * num_outputs() * (n_features()^2 + 1)`) using a pre-allocated
+    /// interaction [`ShapWorkspace`] from [`Self::allocate_interaction_workspace`] and
+    /// [`ThreadPool`].
+    ///
+    /// Guarantees `0`-ULP bit identity across `single_row == seq == batch_1t == batch_nt` and
+    /// across all 6 `RowBlockView` layouts.
+    pub fn explain_interactions_block_with_workspace_into(
+        &self,
+        view: RowBlockView<'_>,
+        out: &mut [f64],
+        workspace: &mut ShapWorkspace,
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        const CTX: &str = "TreeShapExplainer::explain_interactions_block_with_workspace_into";
+        self.validate_interaction_batch_shapes(view.n_rows(), view.n_cols(), out.len(), CTX)?;
+        self.validate_interaction_workspace(workspace, pool.num_threads(), CTX)?;
+
+        match view {
+            RowBlockView::RowMajorF32(v) => {
+                let src = RowMajorSource {
+                    data: v.data(),
+                    n_rows: v.n_rows(),
+                    n_cols: v.n_cols(),
+                };
+                self.eval_interactions_matrix_with_workspace(&src, out, workspace, pool, CTX)
+            }
+            RowBlockView::RowMajorF64(v) => {
+                let src = RowMajorSource {
+                    data: v.data(),
+                    n_rows: v.n_rows(),
+                    n_cols: v.n_cols(),
+                };
+                self.eval_interactions_matrix_with_workspace(&src, out, workspace, pool, CTX)
+            }
+            RowBlockView::ColMajorF32(v) => {
+                self.eval_interactions_col_major_with_workspace(v, out, workspace, pool, CTX)
+            }
+            RowBlockView::ColMajorF64(v) => {
+                self.eval_interactions_col_major_with_workspace(v, out, workspace, pool, CTX)
+            }
+            RowBlockView::CsrF32(v) => {
+                let src = CsrSource {
+                    n_rows: v.n_rows(),
+                    base: v.base_offset(),
+                    indptr: v.indptr(),
+                    indices: v.indices(),
+                    values: v.values(),
+                };
+                self.eval_interactions_matrix_with_workspace(&src, out, workspace, pool, CTX)
+            }
+            RowBlockView::CsrF64(v) => {
+                let src = CsrSource {
+                    n_rows: v.n_rows(),
+                    base: v.base_offset(),
+                    indptr: v.indptr(),
+                    indices: v.indices(),
+                    values: v.values(),
+                };
+                self.eval_interactions_matrix_with_workspace(&src, out, workspace, pool, CTX)
+            }
+        }
+    }
+
     /// Exact sequential zero-thread-pool conditioned Linear TreeSHAP pairwise interaction values
     /// for a batch matrix written into `out`
     /// (`len == view.n_rows() * num_outputs() * (n_features()^2 + 1)`) with zero per-row heap
@@ -960,27 +1260,7 @@ impl TreeShapExplainer {
         out: &mut [f64],
     ) -> Result<()> {
         const CTX: &str = "TreeShapExplainer::explain_interactions_block_seq_into";
-        if view.n_cols() != self.n_features {
-            return Err(ArborError::ShapeMismatch {
-                context: CTX,
-                expected: self.n_features,
-                actual: view.n_cols(),
-            });
-        }
-        let expected_len = ShapInteractionLayout {
-            n_rows: view.n_rows(),
-            n_features: self.n_features,
-            num_outputs: self.num_outputs,
-        }
-        .checked_buffer_len()?;
-        if out.len() != expected_len {
-            return Err(ArborError::ShapeMismatch {
-                context: CTX,
-                expected: expected_len,
-                actual: out.len(),
-            });
-        }
-        validate_row_block_no_inf(view, None, CTX)?;
+        self.validate_interaction_batch_shapes(view.n_rows(), view.n_cols(), out.len(), CTX)?;
 
         match view {
             RowBlockView::RowMajorF32(v) => {
@@ -1035,27 +1315,7 @@ impl TreeShapExplainer {
         pool: &ThreadPool,
     ) -> Result<()> {
         const CTX: &str = "TreeShapExplainer::explain_interactions_block_into";
-        if view.n_cols() != self.n_features {
-            return Err(ArborError::ShapeMismatch {
-                context: CTX,
-                expected: self.n_features,
-                actual: view.n_cols(),
-            });
-        }
-        let expected_len = ShapInteractionLayout {
-            n_rows: view.n_rows(),
-            n_features: self.n_features,
-            num_outputs: self.num_outputs,
-        }
-        .checked_buffer_len()?;
-        if out.len() != expected_len {
-            return Err(ArborError::ShapeMismatch {
-                context: CTX,
-                expected: expected_len,
-                actual: out.len(),
-            });
-        }
-        validate_block_no_inf(view, pool, CTX)?;
+        self.validate_interaction_batch_shapes(view.n_rows(), view.n_cols(), out.len(), CTX)?;
 
         match view {
             RowBlockView::RowMajorF32(v) => {
@@ -1132,6 +1392,98 @@ impl TreeShapExplainer {
                 context,
                 expected,
                 actual: out_len,
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_interaction_batch_shapes(
+        &self,
+        n_rows: usize,
+        n_cols: usize,
+        out_len: usize,
+        context: &'static str,
+    ) -> Result<()> {
+        if n_cols != self.n_features {
+            return Err(ArborError::ShapeMismatch {
+                context,
+                expected: self.n_features,
+                actual: n_cols,
+            });
+        }
+        let expected_len = ShapInteractionLayout {
+            n_rows,
+            n_features: self.n_features,
+            num_outputs: self.num_outputs,
+        }
+        .checked_buffer_len()?;
+        if out_len != expected_len {
+            return Err(ArborError::ShapeMismatch {
+                context,
+                expected: expected_len,
+                actual: out_len,
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_interaction_workspace(
+        &self,
+        workspace: &ShapWorkspace,
+        required_threads: usize,
+        context: &'static str,
+    ) -> Result<()> {
+        if workspace.max_threads < required_threads {
+            return Err(ArborError::ShapeMismatch {
+                context,
+                expected: required_threads,
+                actual: workspace.max_threads,
+            });
+        }
+        if !workspace.supports_interactions {
+            return Err(ArborError::InvalidData {
+                context,
+                reason: "workspace was not allocated for TreeSHAP interactions (use TreeShapExplainer::allocate_interaction_workspace)"
+                    .to_string(),
+            });
+        }
+        let sub_tile = interaction_tile_rows(self.num_outputs, self.n_features);
+        let req_main_phi = sub_tile
+            .saturating_mul(self.num_outputs)
+            .saturating_mul(self.n_features);
+        if workspace.inter_n_features != self.n_features
+            || workspace.inter_num_outputs != self.num_outputs
+            || workspace.inter_main_phi_cap < req_main_phi
+            || workspace.max_depth < self.max_depth
+            || workspace.max_nq < self.max_nq
+            || workspace.max_tree_features < self.max_tree_features
+            || workspace.inter_max_internal_nodes < self.max_internal_nodes
+            || workspace.max_leaf_dim < self.leaf_vector_dim
+            || (!workspace.inter_has_general_fallback && !self.all_fast_inter)
+        {
+            return Err(ArborError::InvalidData {
+                context,
+                reason: format!(
+                    "interaction workspace capacity (n_features={}, num_outputs={}, main_phi_cap={}, max_depth={}, max_nq={}, max_tree_features={}, max_internal_nodes={}, max_leaf_dim={}, general_fallback={}) is incompatible with explainer ({}, {}, {}, {}, {}, {}, {}, {}, {})",
+                    workspace.inter_n_features,
+                    workspace.inter_num_outputs,
+                    workspace.inter_main_phi_cap,
+                    workspace.max_depth,
+                    workspace.max_nq,
+                    workspace.max_tree_features,
+                    workspace.inter_max_internal_nodes,
+                    workspace.max_leaf_dim,
+                    workspace.inter_has_general_fallback,
+                    self.n_features,
+                    self.num_outputs,
+                    req_main_phi,
+                    self.max_depth,
+                    self.max_nq,
+                    self.max_tree_features,
+                    self.max_internal_nodes,
+                    self.leaf_vector_dim,
+                    !self.all_fast_inter,
+                ),
             });
         }
         Ok(())
@@ -1428,7 +1780,7 @@ impl TreeShapExplainer {
         Ok(())
     }
 
-    fn eval_col_major_with_workspace<T: FloatElement>(
+    fn eval_col_major_with_workspace<T: ShapFloat>(
         &self,
         view: ColMajorView<'_, T>,
         out: &mut [f64],
@@ -1440,11 +1792,158 @@ impl TreeShapExplainer {
             let src = ColMajorContigSource {
                 data,
                 n_rows: view.n_rows(),
+                n_cols: view.n_cols(),
             };
             self.eval_matrix_with_workspace(&src, out, workspace, pool, context)
         } else {
             let src = ColMajorStridedSource { view };
             self.eval_matrix_with_workspace(&src, out, workspace, pool, context)
+        }
+    }
+
+    fn eval_single_row_with_worker_scratch<R: RowHandle>(
+        &self,
+        row: R,
+        out_row: &mut [f64],
+        ws: &mut ShapWorkerScratch,
+    ) -> Result<()> {
+        self.init_row_out(out_row);
+        if self.trees.is_empty() {
+            return Ok(());
+        }
+        let stride = self.n_features + 1;
+        let is_vector = self.leaf_vector_dim > 1;
+        match self.resolved_algorithm() {
+            TreeShapAlgorithm::Auto | TreeShapAlgorithm::Linear => {
+                let Some(lin_scratch) = ws.linear.as_mut() else {
+                    return Err(ArborError::InvalidData {
+                        context: "TreeShapExplainer::eval_single_row_with_worker_scratch",
+                        reason: "workspace missing linear scratch".to_string(),
+                    });
+                };
+                let mut sref = lin_scratch.as_ref_mut();
+                if !is_vector {
+                    for (t_idx, tree) in self.trees.iter().enumerate() {
+                        let k = t_idx % self.num_outputs;
+                        let phi = &mut out_row[k * stride..k * stride + self.n_features];
+                        eval_tree_linear_ref(
+                            tree,
+                            row,
+                            self.dynamic_rule.as_ref(),
+                            &mut sref,
+                            phi,
+                        )?;
+                    }
+                } else {
+                    for tree in &self.trees {
+                        eval_tree_linear_vec_ref(
+                            tree,
+                            row,
+                            self.dynamic_rule.as_ref(),
+                            &mut sref,
+                            stride,
+                            out_row,
+                        )?;
+                    }
+                }
+            }
+            TreeShapAlgorithm::PathDependent => {
+                let Some(pd_scratch) = ws.path_dependent.as_mut() else {
+                    return Err(ArborError::InvalidData {
+                        context: "TreeShapExplainer::eval_single_row_with_worker_scratch",
+                        reason: "workspace missing path-dependent scratch".to_string(),
+                    });
+                };
+                let mut sref = pd_scratch.as_ref_mut();
+                if !is_vector {
+                    for (t_idx, tree) in self.trees.iter().enumerate() {
+                        let k = t_idx % self.num_outputs;
+                        let phi = &mut out_row[k * stride..k * stride + self.n_features];
+                        eval_tree_path_dependent_ref(
+                            tree,
+                            row,
+                            &self.beta_weights,
+                            &mut sref,
+                            phi,
+                        )?;
+                    }
+                } else {
+                    for tree in &self.trees {
+                        eval_tree_path_dependent_vec_ref(
+                            tree,
+                            row,
+                            &self.beta_weights,
+                            &mut sref,
+                            stride,
+                            out_row,
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn eval_linear_hot_tile<const NQ: usize, M: MatrixRows>(
+        fast: &[arborsum_core::kernels::shap_simd::LinearSimdNode<NQ>],
+        tree: &CompiledShapTree,
+        matrix: &M,
+        tile_start: usize,
+        tile_out: &mut [f64],
+        row_stride: usize,
+        k_off: usize,
+        n_features: usize,
+        lin_scratch: &mut LinearScratch,
+        backend: KernelBackend,
+        earliest_cat_err: &AtomicUsize,
+    ) {
+        let mut chunks = tile_out.chunks_exact_mut(4 * row_stride);
+        let mut local_r = 0usize;
+        {
+            let x_batch4 = lin_scratch.x_local_batch4_mut();
+            for batch4 in &mut chunks {
+                let global_r = tile_start + local_r;
+                if global_r >= earliest_cat_err.load(Ordering::Relaxed) {
+                    return;
+                }
+                let (r0, rest) = batch4.split_at_mut(row_stride);
+                let (r1, rest) = rest.split_at_mut(row_stride);
+                let (r2, r3) = rest.split_at_mut(row_stride);
+                let mut phis = [
+                    &mut r0[k_off..k_off + n_features],
+                    &mut r1[k_off..k_off + n_features],
+                    &mut r2[k_off..k_off + n_features],
+                    &mut r3[k_off..k_off + n_features],
+                ];
+                let rows = [
+                    matrix.row(global_r),
+                    matrix.row(global_r + 1),
+                    matrix.row(global_r + 2),
+                    matrix.row(global_r + 3),
+                ];
+                eval_tree_linear_hot_batch4(fast, tree, rows, x_batch4, &mut phis, backend);
+                local_r += 4;
+            }
+        }
+        let rem = chunks.into_remainder();
+        if !rem.is_empty() {
+            let x_local_1 = lin_scratch.x_local_1_mut();
+            for (j, out_row) in rem.chunks_exact_mut(row_stride).enumerate() {
+                let global_r = tile_start + local_r + j;
+                if global_r >= earliest_cat_err.load(Ordering::Relaxed) {
+                    break;
+                }
+                eval_tree_linear_hot_single(
+                    fast,
+                    tree,
+                    matrix.row(global_r),
+                    x_local_1,
+                    &mut out_row[k_off..k_off + n_features],
+                    backend,
+                );
+            }
         }
     }
 
@@ -1457,7 +1956,7 @@ impl TreeShapExplainer {
         tile_start: usize,
         tile_out: &mut [f64],
         ws: &mut ShapWorkerScratch,
-        earliest_err: &AtomicUsize,
+        earliest_cat_err: &AtomicUsize,
     ) {
         let row_stride = self.num_outputs * (self.n_features + 1);
         for out_row in tile_out.chunks_exact_mut(row_stride) {
@@ -1467,90 +1966,199 @@ impl TreeShapExplainer {
             return;
         }
         let stride = self.n_features + 1;
+        let n_features = self.n_features;
         let is_vector = self.leaf_vector_dim > 1;
+        let backend = resolve_shap_backend(KernelBackend::Auto);
+
         match self.resolved_algorithm() {
             TreeShapAlgorithm::Auto | TreeShapAlgorithm::Linear => {
                 let Some(lin_scratch) = ws.linear.as_mut() else {
-                    earliest_err.fetch_min(tile_start, Ordering::Relaxed);
+                    earliest_cat_err.fetch_min(tile_start, Ordering::Relaxed);
                     return;
                 };
                 debug_assert!(lin_scratch.max_depth() >= self.max_depth);
                 debug_assert!(lin_scratch.max_nq() >= self.max_nq);
                 debug_assert!(lin_scratch.max_tree_features() >= self.max_tree_features);
                 debug_assert!(lin_scratch.max_leaf_dim() >= self.leaf_vector_dim);
-                let mut sref = lin_scratch.as_ref_mut();
                 if !is_vector {
-                    if self.num_outputs == 1 {
-                        for tree in &self.trees {
-                            for (local_r, out_row) in
-                                tile_out.chunks_exact_mut(row_stride).enumerate()
-                            {
-                                let global_r = tile_start + local_r;
-                                if global_r >= earliest_err.load(Ordering::Relaxed) {
-                                    break;
-                                }
-                                let phi = &mut out_row[..self.n_features];
-                                if eval_tree_linear_ref(
-                                    tree,
-                                    matrix.row(global_r),
-                                    self.dynamic_rule.as_ref(),
-                                    &mut sref,
-                                    phi,
-                                )
-                                .is_err()
-                                {
-                                    earliest_err.fetch_min(global_r, Ordering::Relaxed);
-                                    break;
-                                }
-                            }
+                    for (t_idx, tree) in self.trees.iter().enumerate() {
+                        if tile_start >= earliest_cat_err.load(Ordering::Relaxed) {
+                            break;
                         }
-                    } else {
-                        for (t_idx, tree) in self.trees.iter().enumerate() {
-                            let k = t_idx % self.num_outputs;
-                            let k_off = k * stride;
-                            for (local_r, out_row) in
-                                tile_out.chunks_exact_mut(row_stride).enumerate()
-                            {
-                                let global_r = tile_start + local_r;
-                                if global_r >= earliest_err.load(Ordering::Relaxed) {
-                                    break;
-                                }
-                                let phi = &mut out_row[k_off..k_off + self.n_features];
-                                if eval_tree_linear_ref(
-                                    tree,
-                                    matrix.row(global_r),
-                                    self.dynamic_rule.as_ref(),
-                                    &mut sref,
-                                    phi,
-                                )
-                                .is_err()
+                        let k_off = if self.num_outputs == 1 {
+                            0
+                        } else {
+                            (t_idx % self.num_outputs) * stride
+                        };
+                        match &tree.linear_tables.fast_nodes {
+                            FastLinearNodes::N1(fast) => Self::eval_linear_hot_tile(
+                                fast,
+                                tree,
+                                matrix,
+                                tile_start,
+                                tile_out,
+                                row_stride,
+                                k_off,
+                                n_features,
+                                lin_scratch,
+                                backend,
+                                earliest_cat_err,
+                            ),
+                            FastLinearNodes::N2(fast) => Self::eval_linear_hot_tile(
+                                fast,
+                                tree,
+                                matrix,
+                                tile_start,
+                                tile_out,
+                                row_stride,
+                                k_off,
+                                n_features,
+                                lin_scratch,
+                                backend,
+                                earliest_cat_err,
+                            ),
+                            FastLinearNodes::N4(fast) => Self::eval_linear_hot_tile(
+                                fast,
+                                tree,
+                                matrix,
+                                tile_start,
+                                tile_out,
+                                row_stride,
+                                k_off,
+                                n_features,
+                                lin_scratch,
+                                backend,
+                                earliest_cat_err,
+                            ),
+                            FastLinearNodes::N8(fast) => Self::eval_linear_hot_tile(
+                                fast,
+                                tree,
+                                matrix,
+                                tile_start,
+                                tile_out,
+                                row_stride,
+                                k_off,
+                                n_features,
+                                lin_scratch,
+                                backend,
+                                earliest_cat_err,
+                            ),
+                            FastLinearNodes::None => {
+                                let mut sref = lin_scratch.as_ref_mut();
+                                for (local_r, out_row) in
+                                    tile_out.chunks_exact_mut(row_stride).enumerate()
                                 {
-                                    earliest_err.fetch_min(global_r, Ordering::Relaxed);
-                                    break;
+                                    let global_r = tile_start + local_r;
+                                    if global_r >= earliest_cat_err.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                    let phi = &mut out_row[k_off..k_off + n_features];
+                                    if eval_tree_linear_ref(
+                                        tree,
+                                        matrix.row(global_r),
+                                        self.dynamic_rule.as_ref(),
+                                        &mut sref,
+                                        phi,
+                                    )
+                                    .is_err()
+                                    {
+                                        earliest_cat_err.fetch_min(global_r, Ordering::Relaxed);
+                                        break;
+                                    }
                                 }
                             }
                         }
                     }
                 } else {
                     for tree in &self.trees {
-                        for (local_r, out_row) in tile_out.chunks_exact_mut(row_stride).enumerate()
-                        {
-                            let global_r = tile_start + local_r;
-                            if global_r >= earliest_err.load(Ordering::Relaxed) {
-                                break;
+                        if tile_start >= earliest_cat_err.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if matches!(
+                            &tree.kind,
+                            CompiledTreeKind::Oblivious { depth, .. } if *depth >= 1
+                        ) {
+                            let (b_aux, phi_local) = lin_scratch.b_aux_and_phi_local_mut();
+                            let mut chunks = tile_out.chunks_exact_mut(4 * row_stride);
+                            let mut local_r = 0usize;
+                            let mut hit_err = false;
+                            for batch4 in &mut chunks {
+                                let global_r = tile_start + local_r;
+                                if global_r >= earliest_cat_err.load(Ordering::Relaxed) {
+                                    hit_err = true;
+                                    break;
+                                }
+                                let (r0, rest) = batch4.split_at_mut(row_stride);
+                                let (r1, rest) = rest.split_at_mut(row_stride);
+                                let (r2, r3) = rest.split_at_mut(row_stride);
+                                let mut out_rows = [r0, r1, r2, r3];
+                                let rows = [
+                                    matrix.row(global_r),
+                                    matrix.row(global_r + 1),
+                                    matrix.row(global_r + 2),
+                                    matrix.row(global_r + 3),
+                                ];
+                                if let Err((bad_lane, _)) = eval_oblivious_linear_vec_batch4(
+                                    tree,
+                                    rows,
+                                    b_aux,
+                                    phi_local,
+                                    stride,
+                                    &mut out_rows,
+                                    backend,
+                                ) {
+                                    earliest_cat_err
+                                        .fetch_min(global_r + bad_lane, Ordering::Relaxed);
+                                    hit_err = true;
+                                    break;
+                                }
+                                local_r += 4;
                             }
-                            if eval_tree_linear_vec_ref(
-                                tree,
-                                matrix.row(global_r),
-                                self.dynamic_rule.as_ref(),
-                                &mut sref,
-                                stride,
-                                out_row,
-                            )
-                            .is_err()
+                            if !hit_err {
+                                let rem = chunks.into_remainder();
+                                for (j, out_row) in rem.chunks_exact_mut(row_stride).enumerate() {
+                                    let global_r = tile_start + local_r + j;
+                                    if global_r >= earliest_cat_err.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                    if eval_oblivious_linear_vec_with_backend(
+                                        tree,
+                                        matrix.row(global_r),
+                                        b_aux,
+                                        phi_local,
+                                        stride,
+                                        out_row,
+                                        backend,
+                                    )
+                                    .is_err()
+                                    {
+                                        earliest_cat_err.fetch_min(global_r, Ordering::Relaxed);
+                                        break;
+                                    }
+                                }
+                            }
+                        } else {
+                            let mut sref = lin_scratch.as_ref_mut();
+                            for (local_r, out_row) in
+                                tile_out.chunks_exact_mut(row_stride).enumerate()
                             {
-                                earliest_err.fetch_min(global_r, Ordering::Relaxed);
-                                break;
+                                let global_r = tile_start + local_r;
+                                if global_r >= earliest_cat_err.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                if eval_tree_linear_vec_ref(
+                                    tree,
+                                    matrix.row(global_r),
+                                    self.dynamic_rule.as_ref(),
+                                    &mut sref,
+                                    stride,
+                                    out_row,
+                                )
+                                .is_err()
+                                {
+                                    earliest_cat_err.fetch_min(global_r, Ordering::Relaxed);
+                                    break;
+                                }
                             }
                         }
                     }
@@ -1558,48 +2166,164 @@ impl TreeShapExplainer {
             }
             TreeShapAlgorithm::PathDependent => {
                 let Some(pd_scratch) = ws.path_dependent.as_mut() else {
-                    earliest_err.fetch_min(tile_start, Ordering::Relaxed);
+                    earliest_cat_err.fetch_min(tile_start, Ordering::Relaxed);
                     return;
                 };
                 debug_assert!(pd_scratch.max_depth() >= self.max_depth);
                 let mut sref = pd_scratch.as_ref_mut();
                 if !is_vector {
-                    if self.num_outputs == 1 {
-                        for tree in &self.trees {
-                            for (local_r, out_row) in
-                                tile_out.chunks_exact_mut(row_stride).enumerate()
-                            {
+                    for (t_idx, tree) in self.trees.iter().enumerate() {
+                        if tile_start >= earliest_cat_err.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let k_off = if self.num_outputs == 1 {
+                            0
+                        } else {
+                            (t_idx % self.num_outputs) * stride
+                        };
+                        if !tree.fast_pd.nodes.is_empty() {
+                            let mut chunks = tile_out.chunks_exact_mut(8 * row_stride);
+                            let mut local_r = 0usize;
+                            let mut hit_err = false;
+                            for batch8 in &mut chunks {
                                 let global_r = tile_start + local_r;
-                                if global_r >= earliest_err.load(Ordering::Relaxed) {
+                                if global_r >= earliest_cat_err.load(Ordering::Relaxed) {
+                                    hit_err = true;
                                     break;
                                 }
-                                let phi = &mut out_row[..self.n_features];
-                                if eval_tree_path_dependent_ref(
-                                    tree,
+                                let (r0, rest) = batch8.split_at_mut(row_stride);
+                                let (r1, rest) = rest.split_at_mut(row_stride);
+                                let (r2, rest) = rest.split_at_mut(row_stride);
+                                let (r3, rest) = rest.split_at_mut(row_stride);
+                                let (r4, rest) = rest.split_at_mut(row_stride);
+                                let (r5, rest) = rest.split_at_mut(row_stride);
+                                let (r6, r7) = rest.split_at_mut(row_stride);
+                                let mut phis = [
+                                    &mut r0[k_off..k_off + n_features],
+                                    &mut r1[k_off..k_off + n_features],
+                                    &mut r2[k_off..k_off + n_features],
+                                    &mut r3[k_off..k_off + n_features],
+                                    &mut r4[k_off..k_off + n_features],
+                                    &mut r5[k_off..k_off + n_features],
+                                    &mut r6[k_off..k_off + n_features],
+                                    &mut r7[k_off..k_off + n_features],
+                                ];
+                                let rows = [
                                     matrix.row(global_r),
+                                    matrix.row(global_r + 1),
+                                    matrix.row(global_r + 2),
+                                    matrix.row(global_r + 3),
+                                    matrix.row(global_r + 4),
+                                    matrix.row(global_r + 5),
+                                    matrix.row(global_r + 6),
+                                    matrix.row(global_r + 7),
+                                ];
+                                eval_tree_pd_hot_batch8(
+                                    tree,
+                                    rows,
                                     &self.beta_weights,
-                                    &mut sref,
-                                    phi,
-                                )
-                                .is_err()
-                                {
-                                    earliest_err.fetch_min(global_r, Ordering::Relaxed);
-                                    break;
+                                    &mut phis,
+                                    backend,
+                                );
+                                local_r += 8;
+                            }
+                            if !hit_err {
+                                let rem = chunks.into_remainder();
+                                for (j, out_row) in rem.chunks_exact_mut(row_stride).enumerate() {
+                                    let global_r = tile_start + local_r + j;
+                                    if global_r >= earliest_cat_err.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                    eval_tree_pd_hot_with_backend(
+                                        tree,
+                                        matrix.row(global_r),
+                                        &self.beta_weights,
+                                        &mut out_row[k_off..k_off + n_features],
+                                        backend,
+                                    );
                                 }
                             }
-                        }
-                    } else {
-                        for (t_idx, tree) in self.trees.iter().enumerate() {
-                            let k = t_idx % self.num_outputs;
-                            let k_off = k * stride;
+                        } else if tree.fast_pd.oblivious_bounded && tree.max_depth >= 1 {
+                            let mut chunks = tile_out.chunks_exact_mut(8 * row_stride);
+                            let mut local_r = 0usize;
+                            let mut hit_err = false;
+                            for batch8 in &mut chunks {
+                                let global_r = tile_start + local_r;
+                                if global_r >= earliest_cat_err.load(Ordering::Relaxed) {
+                                    hit_err = true;
+                                    break;
+                                }
+                                let (r0, rest) = batch8.split_at_mut(row_stride);
+                                let (r1, rest) = rest.split_at_mut(row_stride);
+                                let (r2, rest) = rest.split_at_mut(row_stride);
+                                let (r3, rest) = rest.split_at_mut(row_stride);
+                                let (r4, rest) = rest.split_at_mut(row_stride);
+                                let (r5, rest) = rest.split_at_mut(row_stride);
+                                let (r6, r7) = rest.split_at_mut(row_stride);
+                                let mut phis = [
+                                    &mut r0[k_off..k_off + n_features],
+                                    &mut r1[k_off..k_off + n_features],
+                                    &mut r2[k_off..k_off + n_features],
+                                    &mut r3[k_off..k_off + n_features],
+                                    &mut r4[k_off..k_off + n_features],
+                                    &mut r5[k_off..k_off + n_features],
+                                    &mut r6[k_off..k_off + n_features],
+                                    &mut r7[k_off..k_off + n_features],
+                                ];
+                                let rows = [
+                                    matrix.row(global_r),
+                                    matrix.row(global_r + 1),
+                                    matrix.row(global_r + 2),
+                                    matrix.row(global_r + 3),
+                                    matrix.row(global_r + 4),
+                                    matrix.row(global_r + 5),
+                                    matrix.row(global_r + 6),
+                                    matrix.row(global_r + 7),
+                                ];
+                                if let Err((bad_lane, _)) = eval_oblivious_pd_fast_batch8(
+                                    tree,
+                                    rows,
+                                    &self.beta_weights,
+                                    &mut phis,
+                                    backend,
+                                ) {
+                                    earliest_cat_err
+                                        .fetch_min(global_r + bad_lane, Ordering::Relaxed);
+                                    hit_err = true;
+                                    break;
+                                }
+                                local_r += 8;
+                            }
+                            if !hit_err {
+                                let rem = chunks.into_remainder();
+                                for (j, out_row) in rem.chunks_exact_mut(row_stride).enumerate() {
+                                    let global_r = tile_start + local_r + j;
+                                    if global_r >= earliest_cat_err.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                    if eval_tree_path_dependent_ref(
+                                        tree,
+                                        matrix.row(global_r),
+                                        &self.beta_weights,
+                                        &mut sref,
+                                        &mut out_row[k_off..k_off + n_features],
+                                    )
+                                    .is_err()
+                                    {
+                                        earliest_cat_err.fetch_min(global_r, Ordering::Relaxed);
+                                        break;
+                                    }
+                                }
+                            }
+                        } else {
                             for (local_r, out_row) in
                                 tile_out.chunks_exact_mut(row_stride).enumerate()
                             {
                                 let global_r = tile_start + local_r;
-                                if global_r >= earliest_err.load(Ordering::Relaxed) {
+                                if global_r >= earliest_cat_err.load(Ordering::Relaxed) {
                                     break;
                                 }
-                                let phi = &mut out_row[k_off..k_off + self.n_features];
+                                let phi = &mut out_row[k_off..k_off + n_features];
                                 if eval_tree_path_dependent_ref(
                                     tree,
                                     matrix.row(global_r),
@@ -1609,7 +2333,7 @@ impl TreeShapExplainer {
                                 )
                                 .is_err()
                                 {
-                                    earliest_err.fetch_min(global_r, Ordering::Relaxed);
+                                    earliest_cat_err.fetch_min(global_r, Ordering::Relaxed);
                                     break;
                                 }
                             }
@@ -1617,24 +2341,99 @@ impl TreeShapExplainer {
                     }
                 } else {
                     for tree in &self.trees {
-                        for (local_r, out_row) in tile_out.chunks_exact_mut(row_stride).enumerate()
-                        {
-                            let global_r = tile_start + local_r;
-                            if global_r >= earliest_err.load(Ordering::Relaxed) {
-                                break;
+                        if tile_start >= earliest_cat_err.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if matches!(
+                            &tree.kind,
+                            CompiledTreeKind::Oblivious { depth, .. } if *depth >= 1
+                        ) {
+                            let mut chunks = tile_out.chunks_exact_mut(8 * row_stride);
+                            let mut local_r = 0usize;
+                            let mut hit_err = false;
+                            for batch8 in &mut chunks {
+                                let global_r = tile_start + local_r;
+                                if global_r >= earliest_cat_err.load(Ordering::Relaxed) {
+                                    hit_err = true;
+                                    break;
+                                }
+                                let (r0, rest) = batch8.split_at_mut(row_stride);
+                                let (r1, rest) = rest.split_at_mut(row_stride);
+                                let (r2, rest) = rest.split_at_mut(row_stride);
+                                let (r3, rest) = rest.split_at_mut(row_stride);
+                                let (r4, rest) = rest.split_at_mut(row_stride);
+                                let (r5, rest) = rest.split_at_mut(row_stride);
+                                let (r6, r7) = rest.split_at_mut(row_stride);
+                                let mut out_rows = [r0, r1, r2, r3, r4, r5, r6, r7];
+                                let rows = [
+                                    matrix.row(global_r),
+                                    matrix.row(global_r + 1),
+                                    matrix.row(global_r + 2),
+                                    matrix.row(global_r + 3),
+                                    matrix.row(global_r + 4),
+                                    matrix.row(global_r + 5),
+                                    matrix.row(global_r + 6),
+                                    matrix.row(global_r + 7),
+                                ];
+                                if let Err((bad_lane, _)) = eval_oblivious_pd_vec_batch8(
+                                    tree,
+                                    rows,
+                                    &self.beta_weights,
+                                    &mut sref,
+                                    stride,
+                                    &mut out_rows,
+                                    backend,
+                                ) {
+                                    earliest_cat_err
+                                        .fetch_min(global_r + bad_lane, Ordering::Relaxed);
+                                    hit_err = true;
+                                    break;
+                                }
+                                local_r += 8;
                             }
-                            if eval_tree_path_dependent_vec_ref(
-                                tree,
-                                matrix.row(global_r),
-                                &self.beta_weights,
-                                &mut sref,
-                                stride,
-                                out_row,
-                            )
-                            .is_err()
+                            if !hit_err {
+                                let rem = chunks.into_remainder();
+                                for (j, out_row) in rem.chunks_exact_mut(row_stride).enumerate() {
+                                    let global_r = tile_start + local_r + j;
+                                    if global_r >= earliest_cat_err.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                    if eval_tree_path_dependent_vec_ref(
+                                        tree,
+                                        matrix.row(global_r),
+                                        &self.beta_weights,
+                                        &mut sref,
+                                        stride,
+                                        out_row,
+                                    )
+                                    .is_err()
+                                    {
+                                        earliest_cat_err.fetch_min(global_r, Ordering::Relaxed);
+                                        break;
+                                    }
+                                }
+                            }
+                        } else {
+                            for (local_r, out_row) in
+                                tile_out.chunks_exact_mut(row_stride).enumerate()
                             {
-                                earliest_err.fetch_min(global_r, Ordering::Relaxed);
-                                break;
+                                let global_r = tile_start + local_r;
+                                if global_r >= earliest_cat_err.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                if eval_tree_path_dependent_vec_ref(
+                                    tree,
+                                    matrix.row(global_r),
+                                    &self.beta_weights,
+                                    &mut sref,
+                                    stride,
+                                    out_row,
+                                )
+                                .is_err()
+                                {
+                                    earliest_cat_err.fetch_min(global_r, Ordering::Relaxed);
+                                    break;
+                                }
                             }
                         }
                     }
@@ -1660,7 +2459,8 @@ impl TreeShapExplainer {
         let min_grain = shap_min_grain(n_rows, work_per_row);
         let active_threads = pool.num_threads().min(n_rows.div_ceil(min_grain.max(1)));
         let min_tile_rows = shap_min_tile_rows(n_rows, row_stride, active_threads);
-        let earliest_err = AtomicUsize::new(usize::MAX);
+        let earliest_inf_row = AtomicUsize::new(usize::MAX);
+        let earliest_cat_err = AtomicUsize::new(usize::MAX);
         let tile_elems = SHAP_L1_ROW_TILE * row_stride;
 
         parallel_rows_with_scratch(
@@ -1672,9 +2472,24 @@ impl TreeShapExplainer {
             min_tile_rows,
             out,
             |start_row, chunk, ws| {
+                let chunk_rows = chunk.len() / row_stride;
+                // Barrier-fused ±Inf validation: NEVER gated on `earliest_cat_err` so ±Inf
+                // always takes deterministic precedence over later/earlier categorical errors.
+                if !matrix.validate_rows_no_inf(
+                    start_row,
+                    start_row + chunk_rows,
+                    &earliest_inf_row,
+                ) {
+                    return;
+                }
+                if start_row >= earliest_cat_err.load(Ordering::Relaxed) {
+                    return;
+                }
                 let mut cur_row = start_row;
                 for sub_chunk in chunk.chunks_mut(tile_elems) {
-                    if cur_row >= earliest_err.load(Ordering::Relaxed) {
+                    if cur_row >= earliest_inf_row.load(Ordering::Relaxed)
+                        || cur_row >= earliest_cat_err.load(Ordering::Relaxed)
+                    {
                         break;
                     }
                     let sub_rows = sub_chunk.len() / row_stride;
@@ -1683,26 +2498,346 @@ impl TreeShapExplainer {
                         cur_row,
                         sub_chunk,
                         ws,
-                        &earliest_err,
+                        &earliest_cat_err,
                     );
                     cur_row += sub_rows;
                 }
             },
         )?;
 
-        let failed_row = earliest_err.load(Ordering::Relaxed);
-        if failed_row != usize::MAX {
-            let mut scratch_out = vec![0.0_f64; row_stride];
-            if let Err(err) =
-                self.explain_single_row_no_alloc(matrix.row(failed_row), &mut scratch_out)
-            {
-                return Err(attach_row_context(err, failed_row, context));
-            }
+        let inf_row = earliest_inf_row.load(Ordering::Relaxed);
+        if inf_row != usize::MAX
+            && let Some((col, val)) = matrix.first_inf_in_row(inf_row)
+        {
+            return Err(ArborError::InvalidFloat {
+                context,
+                index: inf_row * self.n_features + col,
+                value: val,
+            });
+        }
+
+        let failed_row = earliest_cat_err.load(Ordering::Relaxed);
+        if failed_row != usize::MAX
+            && let Some(ws) = workspace.scratch.get_mut(0)
+            && let Err(err) = self.eval_single_row_with_worker_scratch(
+                matrix.row(failed_row),
+                &mut out[..row_stride],
+                ws,
+            )
+        {
+            return Err(attach_row_context(err, failed_row, context));
         }
         Ok(())
     }
 
-    fn eval_interactions_col_major_seq<T: FloatElement>(
+    fn eval_interactions_col_major_seq_with_workspace<T: ShapFloat>(
+        &self,
+        view: ColMajorView<'_, T>,
+        out: &mut [f64],
+        workspace: &mut ShapWorkspace,
+        context: &'static str,
+    ) -> Result<()> {
+        if let Some(data) = view.contiguous_data() {
+            let src = ColMajorContigSource {
+                data,
+                n_rows: view.n_rows(),
+                n_cols: view.n_cols(),
+            };
+            self.eval_interactions_matrix_seq_with_workspace(&src, out, workspace, context)
+        } else {
+            let src = ColMajorStridedSource { view };
+            self.eval_interactions_matrix_seq_with_workspace(&src, out, workspace, context)
+        }
+    }
+
+    fn eval_interactions_matrix_seq_with_workspace<M: MatrixRows>(
+        &self,
+        matrix: &M,
+        out: &mut [f64],
+        workspace: &mut ShapWorkspace,
+        context: &'static str,
+    ) -> Result<()> {
+        let n_rows = matrix.n_rows();
+        if n_rows == 0 {
+            return Ok(());
+        }
+        let earliest_inf_row = AtomicUsize::new(usize::MAX);
+        if !matrix.validate_rows_no_inf(0, n_rows, &earliest_inf_row) {
+            let inf_row = earliest_inf_row.load(Ordering::Relaxed);
+            if let Some((col, val)) = matrix.first_inf_in_row(inf_row) {
+                return Err(ArborError::InvalidFloat {
+                    context,
+                    index: inf_row * self.n_features + col,
+                    value: val,
+                });
+            }
+        }
+
+        let row_stride = self.num_outputs * (self.n_features * self.n_features + 1);
+        let sub_tile = interaction_tile_rows(self.num_outputs, self.n_features);
+        let sub_tile_elems = sub_tile * row_stride;
+
+        if self.can_use_fast_interaction_inline(sub_tile) {
+            if self.max_nq <= 4 {
+                let mut scratch = FastInteractionInlineScratch::<INTER_INLINE_PCACHE_NQ4>::new();
+                let mut cur_row = 0usize;
+                for sub_chunk in out.chunks_mut(sub_tile_elems) {
+                    let sub_rows = sub_chunk.len() / row_stride;
+                    eval_tile_interactions_fast_inline(
+                        &self.trees,
+                        &self.expected_values,
+                        &self.active_feats_per_output,
+                        self.n_features,
+                        matrix,
+                        cur_row,
+                        sub_chunk,
+                        &mut scratch,
+                    );
+                    cur_row += sub_rows;
+                }
+            } else {
+                let mut scratch = FastInteractionInlineScratch::<INTER_INLINE_PCACHE_NQ8>::new();
+                let mut cur_row = 0usize;
+                for sub_chunk in out.chunks_mut(sub_tile_elems) {
+                    let sub_rows = sub_chunk.len() / row_stride;
+                    eval_tile_interactions_fast_inline(
+                        &self.trees,
+                        &self.expected_values,
+                        &self.active_feats_per_output,
+                        self.n_features,
+                        matrix,
+                        cur_row,
+                        sub_chunk,
+                        &mut scratch,
+                    );
+                    cur_row += sub_rows;
+                }
+            }
+            return Ok(());
+        }
+
+        let Some(ws) = workspace
+            .scratch
+            .get_mut(0)
+            .and_then(|s| s.interactions.as_deref_mut())
+        else {
+            return Err(ArborError::InvalidData {
+                context,
+                reason: "interaction workspace missing worker scratch slot 0".to_string(),
+            });
+        };
+        let mut cur_row = 0usize;
+        for sub_chunk in out.chunks_mut(sub_tile_elems) {
+            let sub_rows = sub_chunk.len() / row_stride;
+            if let Err((bad_row, err)) = eval_tile_interactions(
+                &self.trees,
+                &self.expected_values,
+                &self.active_feats_per_output,
+                self.n_features,
+                self.dynamic_rule.as_ref(),
+                matrix,
+                cur_row,
+                sub_chunk,
+                ws,
+            ) {
+                return Err(attach_row_context(err, bad_row, context));
+            }
+            cur_row += sub_rows;
+        }
+        Ok(())
+    }
+
+    fn eval_interactions_col_major_with_workspace<T: ShapFloat>(
+        &self,
+        view: ColMajorView<'_, T>,
+        out: &mut [f64],
+        workspace: &mut ShapWorkspace,
+        pool: &ThreadPool,
+        context: &'static str,
+    ) -> Result<()> {
+        if let Some(data) = view.contiguous_data() {
+            let src = ColMajorContigSource {
+                data,
+                n_rows: view.n_rows(),
+                n_cols: view.n_cols(),
+            };
+            self.eval_interactions_matrix_with_workspace(&src, out, workspace, pool, context)
+        } else {
+            let src = ColMajorStridedSource { view };
+            self.eval_interactions_matrix_with_workspace(&src, out, workspace, pool, context)
+        }
+    }
+
+    fn eval_interactions_matrix_with_workspace<M: MatrixRows>(
+        &self,
+        matrix: &M,
+        out: &mut [f64],
+        workspace: &mut ShapWorkspace,
+        pool: &ThreadPool,
+        context: &'static str,
+    ) -> Result<()> {
+        let n_rows = matrix.n_rows();
+        if n_rows == 0 {
+            return Ok(());
+        }
+        let row_stride = self.num_outputs * (self.n_features * self.n_features + 1);
+        let sub_tile = interaction_tile_rows(self.num_outputs, self.n_features);
+        let sub_tile_elems = sub_tile * row_stride;
+        let min_grain = shap_min_grain(n_rows, self.interaction_work_per_row);
+        let active_threads = pool.num_threads().min(n_rows.div_ceil(min_grain.max(1)));
+        let align_rows = interaction_cache_line_align_rows(row_stride);
+
+        let outer_tile_rows = if active_threads <= 1 {
+            n_rows
+        } else {
+            let target_tile =
+                (n_rows / active_threads.saturating_mul(4)).clamp(1, DYNAMIC_ROW_TILE_MAX);
+            target_tile
+                .max(align_rows)
+                .max(n_rows.div_ceil(MAX_STACK_TILES))
+                .next_multiple_of(align_rows)
+        };
+        let n_tiles = n_rows.div_ceil(outer_tile_rows);
+        let workers = active_threads.min(n_tiles);
+
+        if self.can_use_fast_interaction_inline(sub_tile) {
+            return if self.max_nq <= 4 {
+                self.eval_interactions_matrix_fast_inline::<INTER_INLINE_PCACHE_NQ4, M>(
+                    matrix,
+                    out,
+                    pool,
+                    row_stride,
+                    outer_tile_rows,
+                    sub_tile_elems,
+                    n_tiles,
+                    workers,
+                    context,
+                )
+            } else {
+                self.eval_interactions_matrix_fast_inline::<INTER_INLINE_PCACHE_NQ8, M>(
+                    matrix,
+                    out,
+                    pool,
+                    row_stride,
+                    outer_tile_rows,
+                    sub_tile_elems,
+                    n_tiles,
+                    workers,
+                    context,
+                )
+            };
+        }
+
+        if workers <= 1 {
+            return self
+                .eval_interactions_matrix_seq_with_workspace(matrix, out, workspace, context);
+        }
+
+        let earliest_inf_row = AtomicUsize::new(usize::MAX);
+        let earliest_cat_err = AtomicUsize::new(usize::MAX);
+
+        {
+            let mut slots: [OutChunkSlot<'_>; MAX_STACK_TILES] =
+                [const { Mutex::new(None) }; MAX_STACK_TILES];
+            let mut rest: &mut [f64] = &mut *out;
+            let mut row_offset = 0usize;
+            let mut tile_idx = 0usize;
+            while row_offset < n_rows {
+                let chunk_rows = outer_tile_rows.min(n_rows - row_offset);
+                let (head, tail) = rest.split_at_mut(chunk_rows * row_stride);
+                set_slot(&mut slots[tile_idx], (row_offset, head));
+                row_offset += chunk_rows;
+                rest = tail;
+                tile_idx += 1;
+            }
+            debug_assert_eq!(tile_idx, n_tiles);
+
+            workspace.scratch.for_each_dynamic(
+                pool,
+                n_tiles,
+                1,
+                |_tid, worker_ws, tile_range| {
+                    let Some(ws) = worker_ws.interactions.as_deref_mut() else {
+                        earliest_cat_err.fetch_min(0, Ordering::Relaxed);
+                        return;
+                    };
+                    for idx in tile_range {
+                        if let Some((start_row, chunk)) = take_slot(&slots[idx]) {
+                            let chunk_rows = chunk.len() / row_stride;
+                            if !matrix.validate_rows_no_inf(
+                                start_row,
+                                start_row + chunk_rows,
+                                &earliest_inf_row,
+                            ) {
+                                continue;
+                            }
+                            if start_row >= earliest_cat_err.load(Ordering::Relaxed) {
+                                continue;
+                            }
+                            let mut cur_row = start_row;
+                            for sub_chunk in chunk.chunks_mut(sub_tile_elems) {
+                                if cur_row >= earliest_inf_row.load(Ordering::Relaxed)
+                                    || cur_row >= earliest_cat_err.load(Ordering::Relaxed)
+                                {
+                                    break;
+                                }
+                                let sub_rows = sub_chunk.len() / row_stride;
+                                if let Err((bad_row, _)) = eval_tile_interactions(
+                                    &self.trees,
+                                    &self.expected_values,
+                                    &self.active_feats_per_output,
+                                    self.n_features,
+                                    self.dynamic_rule.as_ref(),
+                                    matrix,
+                                    cur_row,
+                                    sub_chunk,
+                                    ws,
+                                ) {
+                                    earliest_cat_err.fetch_min(bad_row, Ordering::Relaxed);
+                                    break;
+                                }
+                                cur_row += sub_rows;
+                            }
+                        }
+                    }
+                },
+            )?;
+        }
+
+        let inf_row = earliest_inf_row.load(Ordering::Relaxed);
+        if inf_row != usize::MAX
+            && let Some((col, val)) = matrix.first_inf_in_row(inf_row)
+        {
+            return Err(ArborError::InvalidFloat {
+                context,
+                index: inf_row * self.n_features + col,
+                value: val,
+            });
+        }
+
+        let failed_row = earliest_cat_err.load(Ordering::Relaxed);
+        if failed_row != usize::MAX
+            && let Some(ws) = workspace
+                .scratch
+                .get_mut(0)
+                .and_then(|s| s.interactions.as_deref_mut())
+            && let Err(err) = eval_row_interactions(
+                &self.trees,
+                &self.expected_values,
+                &self.active_feats_per_output,
+                self.n_features,
+                self.dynamic_rule.as_ref(),
+                matrix.row(failed_row),
+                ws,
+                &mut out[..row_stride],
+            )
+        {
+            return Err(attach_row_context(err, failed_row, context));
+        }
+        Ok(())
+    }
+
+    fn eval_interactions_col_major_seq<T: ShapFloat>(
         &self,
         view: ColMajorView<'_, T>,
         out: &mut [f64],
@@ -1712,6 +2847,7 @@ impl TreeShapExplainer {
             let src = ColMajorContigSource {
                 data,
                 n_rows: view.n_rows(),
+                n_cols: view.n_cols(),
             };
             self.eval_interactions_matrix_seq(&src, out, context)
         } else {
@@ -1729,6 +2865,17 @@ impl TreeShapExplainer {
         let n_rows = matrix.n_rows();
         if n_rows == 0 {
             return Ok(());
+        }
+        let earliest_inf_row = AtomicUsize::new(usize::MAX);
+        if !matrix.validate_rows_no_inf(0, n_rows, &earliest_inf_row) {
+            let inf_row = earliest_inf_row.load(Ordering::Relaxed);
+            if let Some((col, val)) = matrix.first_inf_in_row(inf_row) {
+                return Err(ArborError::InvalidFloat {
+                    context,
+                    index: inf_row * self.n_features + col,
+                    value: val,
+                });
+            }
         }
         let row_stride = self.num_outputs * (self.n_features * self.n_features + 1);
         let sub_tile = interaction_tile_rows(self.num_outputs, self.n_features);
@@ -1805,7 +2952,7 @@ impl TreeShapExplainer {
         Ok(())
     }
 
-    fn eval_interactions_col_major<T: FloatElement>(
+    fn eval_interactions_col_major<T: ShapFloat>(
         &self,
         view: ColMajorView<'_, T>,
         out: &mut [f64],
@@ -1816,6 +2963,7 @@ impl TreeShapExplainer {
             let src = ColMajorContigSource {
                 data,
                 n_rows: view.n_rows(),
+                n_cols: view.n_cols(),
             };
             self.eval_interactions_matrix(&src, out, pool, context)
         } else {
@@ -1835,8 +2983,21 @@ impl TreeShapExplainer {
         sub_tile_elems: usize,
         n_tiles: usize,
         workers: usize,
-    ) {
+        context: &'static str,
+    ) -> Result<()> {
+        let n_rows = matrix.n_rows();
+        let earliest_inf_row = AtomicUsize::new(usize::MAX);
         if workers <= 1 {
+            if !matrix.validate_rows_no_inf(0, n_rows, &earliest_inf_row) {
+                let inf_row = earliest_inf_row.load(Ordering::Relaxed);
+                if let Some((col, val)) = matrix.first_inf_in_row(inf_row) {
+                    return Err(ArborError::InvalidFloat {
+                        context,
+                        index: inf_row * self.n_features + col,
+                        value: val,
+                    });
+                }
+            }
             let mut scratch = FastInteractionInlineScratch::<P_CAP>::new();
             let mut cur_row = 0usize;
             for sub_chunk in out.chunks_mut(sub_tile_elems) {
@@ -1853,10 +3014,9 @@ impl TreeShapExplainer {
                 );
                 cur_row += sub_rows;
             }
-            return;
+            return Ok(());
         }
 
-        let n_rows = matrix.n_rows();
         let mut slots: [OutChunkSlot<'_>; MAX_STACK_TILES] =
             [const { Mutex::new(None) }; MAX_STACK_TILES];
         let mut rest = out;
@@ -1881,8 +3041,19 @@ impl TreeShapExplainer {
                     break;
                 }
                 if let Some((start_row, chunk)) = take_slot(&slots[idx]) {
+                    let chunk_rows = chunk.len() / row_stride;
+                    if !matrix.validate_rows_no_inf(
+                        start_row,
+                        start_row + chunk_rows,
+                        &earliest_inf_row,
+                    ) {
+                        continue;
+                    }
                     let mut cur_row = start_row;
                     for sub_chunk in chunk.chunks_mut(sub_tile_elems) {
+                        if cur_row >= earliest_inf_row.load(Ordering::Relaxed) {
+                            break;
+                        }
                         let sub_rows = sub_chunk.len() / row_stride;
                         eval_tile_interactions_fast_inline(
                             &self.trees,
@@ -1899,6 +3070,18 @@ impl TreeShapExplainer {
                 }
             }
         });
+
+        let inf_row = earliest_inf_row.load(Ordering::Relaxed);
+        if inf_row != usize::MAX
+            && let Some((col, val)) = matrix.first_inf_in_row(inf_row)
+        {
+            return Err(ArborError::InvalidFloat {
+                context,
+                index: inf_row * self.n_features + col,
+                value: val,
+            });
+        }
+        Ok(())
     }
 
     fn eval_interactions_matrix<M: MatrixRows>(
@@ -1933,7 +3116,7 @@ impl TreeShapExplainer {
         let workers = active_threads.min(n_tiles);
 
         if self.can_use_fast_interaction_inline(sub_tile) {
-            if self.max_nq <= 4 {
+            return if self.max_nq <= 4 {
                 self.eval_interactions_matrix_fast_inline::<INTER_INLINE_PCACHE_NQ4, M>(
                     matrix,
                     out,
@@ -1943,7 +3126,8 @@ impl TreeShapExplainer {
                     sub_tile_elems,
                     n_tiles,
                     workers,
-                );
+                    context,
+                )
             } else {
                 self.eval_interactions_matrix_fast_inline::<INTER_INLINE_PCACHE_NQ8, M>(
                     matrix,
@@ -1954,42 +3138,13 @@ impl TreeShapExplainer {
                     sub_tile_elems,
                     n_tiles,
                     workers,
-                );
-            }
-            return Ok(());
+                    context,
+                )
+            };
         }
 
         if workers <= 1 {
-            let mut ws = InteractionScratch::new(
-                self.num_outputs,
-                self.n_features,
-                self.max_depth,
-                self.max_nq,
-                self.max_tree_features,
-                self.max_internal_nodes,
-                self.leaf_vector_dim,
-                sub_tile,
-                self.all_fast_inter,
-            );
-            let mut cur_row = 0usize;
-            for sub_chunk in out.chunks_mut(sub_tile_elems) {
-                let sub_rows = sub_chunk.len() / row_stride;
-                if let Err((bad_row, err)) = eval_tile_interactions(
-                    &self.trees,
-                    &self.expected_values,
-                    &self.active_feats_per_output,
-                    self.n_features,
-                    self.dynamic_rule.as_ref(),
-                    matrix,
-                    cur_row,
-                    sub_chunk,
-                    &mut ws,
-                ) {
-                    return Err(attach_row_context(err, bad_row, context));
-                }
-                cur_row += sub_rows;
-            }
-            return Ok(());
+            return self.eval_interactions_matrix_seq(matrix, out, context);
         }
 
         let scratch_slots = workers;
@@ -2023,7 +3178,8 @@ impl TreeShapExplainer {
         debug_assert_eq!(tile_idx, n_tiles);
 
         let next_tile = AtomicUsize::new(0);
-        let earliest_err = AtomicUsize::new(usize::MAX);
+        let earliest_inf_row = AtomicUsize::new(usize::MAX);
+        let earliest_cat_err = AtomicUsize::new(usize::MAX);
         pool.broadcast_up_to(workers, |tid, _active| {
             let Some(ws_mutex) = scratch.get(tid) else {
                 return;
@@ -2038,9 +3194,22 @@ impl TreeShapExplainer {
                     break;
                 }
                 if let Some((start_row, chunk)) = take_slot(&slots[idx]) {
+                    let chunk_rows = chunk.len() / row_stride;
+                    if !matrix.validate_rows_no_inf(
+                        start_row,
+                        start_row + chunk_rows,
+                        &earliest_inf_row,
+                    ) {
+                        continue;
+                    }
+                    if start_row >= earliest_cat_err.load(Ordering::Relaxed) {
+                        continue;
+                    }
                     let mut cur_row = start_row;
                     for sub_chunk in chunk.chunks_mut(sub_tile_elems) {
-                        if cur_row >= earliest_err.load(Ordering::Relaxed) {
+                        if cur_row >= earliest_inf_row.load(Ordering::Relaxed)
+                            || cur_row >= earliest_cat_err.load(Ordering::Relaxed)
+                        {
                             break;
                         }
                         let sub_rows = sub_chunk.len() / row_stride;
@@ -2055,7 +3224,7 @@ impl TreeShapExplainer {
                             sub_chunk,
                             &mut ws,
                         ) {
-                            earliest_err.fetch_min(bad_row, Ordering::Relaxed);
+                            earliest_cat_err.fetch_min(bad_row, Ordering::Relaxed);
                             break;
                         }
                         cur_row += sub_rows;
@@ -2064,7 +3233,18 @@ impl TreeShapExplainer {
             }
         });
 
-        let failed_row = earliest_err.load(Ordering::Relaxed);
+        let inf_row = earliest_inf_row.load(Ordering::Relaxed);
+        if inf_row != usize::MAX
+            && let Some((col, val)) = matrix.first_inf_in_row(inf_row)
+        {
+            return Err(ArborError::InvalidFloat {
+                context,
+                index: inf_row * self.n_features + col,
+                value: val,
+            });
+        }
+
+        let failed_row = earliest_cat_err.load(Ordering::Relaxed);
         if failed_row != usize::MAX {
             let mut tmp = vec![0.0_f64; row_stride];
             let mut local_ws = InteractionScratch::new(
@@ -2193,7 +3373,7 @@ fn count_and_compile_trees<M: MatrixRows>(
     Ok(())
 }
 
-fn count_and_compile_col_major<T: FloatElement>(
+fn count_and_compile_col_major<T: ShapFloat>(
     raw_trees: &[arborsum_core::FlatTree],
     view: ColMajorView<'_, T>,
     pool: &ThreadPool,
@@ -2204,6 +3384,7 @@ fn count_and_compile_col_major<T: FloatElement>(
         let src = ColMajorContigSource {
             data,
             n_rows: view.n_rows(),
+            n_cols: view.n_cols(),
         };
         count_and_compile_trees(raw_trees, &src, pool, context, out)
     } else {
@@ -2311,7 +3492,7 @@ fn count_and_compile_oblivious_trees<M: MatrixRows>(
     Ok(())
 }
 
-fn count_and_compile_oblivious_col_major<T: FloatElement>(
+fn count_and_compile_oblivious_col_major<T: ShapFloat>(
     raw_trees: &[ObliviousTree],
     view: ColMajorView<'_, T>,
     pool: &ThreadPool,
@@ -2322,6 +3503,7 @@ fn count_and_compile_oblivious_col_major<T: FloatElement>(
         let src = ColMajorContigSource {
             data,
             n_rows: view.n_rows(),
+            n_cols: view.n_cols(),
         };
         count_and_compile_oblivious_trees(raw_trees, &src, pool, context, out)
     } else {
@@ -2594,7 +3776,6 @@ impl InterventionalTreeShapExplainer {
         const CTX: &str = "InterventionalTreeShapExplainer::explain_block_with_workspace_into";
         self.validate_batch_shapes(view.n_rows(), view.n_cols(), out.len(), CTX)?;
         self.validate_workspace(workspace, pool.num_threads(), CTX)?;
-        validate_block_no_inf(view, pool, CTX)?;
 
         match view {
             RowBlockView::RowMajorF32(v) => {
@@ -2776,6 +3957,7 @@ impl InterventionalTreeShapExplainer {
         }
         let stride = self.n_features + 1;
         let is_vector = self.leaf_vector_dim > 1;
+        let popcnt_backend = resolve_shap_popcnt_backend(ShapPopcntBackend::Auto);
         if !is_vector
             && self.max_depth <= INT_STACK_MAX_DEPTH
             && self.max_tree_features <= INT_STACK_MAX_FEATS
@@ -2792,6 +3974,7 @@ impl InterventionalTreeShapExplainer {
                 deep_z_ok: &mut [],
                 deep_pos_lf: &mut [],
                 deep_pos_masks: &mut [],
+                deep_pos_sums: &mut [],
                 deep_cnt: &mut [],
                 deep_nz_cnt: &mut [],
                 deep_nz_wpos: &mut [],
@@ -2800,7 +3983,15 @@ impl InterventionalTreeShapExplainer {
             for (t_idx, tree) in self.trees.iter().enumerate() {
                 let k = t_idx % self.num_outputs;
                 let phi = &mut out_row[k * stride..k * stride + self.n_features];
-                eval_tree_interventional(tree, row, self.n_bg, &self.beta_weights, &mut sref, phi)?;
+                eval_tree_interventional_with_backend(
+                    tree,
+                    row,
+                    self.n_bg,
+                    &self.beta_weights,
+                    popcnt_backend,
+                    &mut sref,
+                    phi,
+                )?;
             }
         } else if is_vector
             && self.max_depth <= INT_STACK_MAX_DEPTH
@@ -2819,17 +4010,19 @@ impl InterventionalTreeShapExplainer {
                 deep_z_ok: &mut [],
                 deep_pos_lf: &mut [],
                 deep_pos_masks: &mut [],
+                deep_pos_sums: &mut [],
                 deep_cnt: &mut [],
                 deep_nz_cnt: &mut [],
                 deep_nz_wpos: &mut [],
                 deep_stack: &mut [],
             };
             for tree in &self.trees {
-                eval_tree_interventional_vec(
+                eval_tree_interventional_vec_with_backend(
                     tree,
                     row,
                     self.n_bg,
                     &self.beta_weights,
+                    popcnt_backend,
                     &mut sref,
                     stride,
                     out_row,
@@ -2846,22 +4039,24 @@ impl InterventionalTreeShapExplainer {
                 for (t_idx, tree) in self.trees.iter().enumerate() {
                     let k = t_idx % self.num_outputs;
                     let phi = &mut out_row[k * stride..k * stride + self.n_features];
-                    eval_tree_interventional(
+                    eval_tree_interventional_with_backend(
                         tree,
                         row,
                         self.n_bg,
                         &self.beta_weights,
+                        popcnt_backend,
                         &mut sref,
                         phi,
                     )?;
                 }
             } else {
                 for tree in &self.trees {
-                    eval_tree_interventional_vec(
+                    eval_tree_interventional_vec_with_backend(
                         tree,
                         row,
                         self.n_bg,
                         &self.beta_weights,
+                        popcnt_backend,
                         &mut sref,
                         stride,
                         out_row,
@@ -2872,7 +4067,57 @@ impl InterventionalTreeShapExplainer {
         Ok(())
     }
 
-    fn eval_col_major_with_workspace<T: FloatElement>(
+    fn eval_single_row_with_worker_scratch<R: RowHandle>(
+        &self,
+        row: R,
+        out_row: &mut [f64],
+        ws: &mut ShapWorkerScratch,
+    ) -> Result<()> {
+        self.init_row_out(out_row);
+        if self.trees.is_empty() {
+            return Ok(());
+        }
+        let Some(int_scratch) = ws.interventional.as_mut() else {
+            return Err(ArborError::InvalidData {
+                context: "InterventionalTreeShapExplainer::eval_single_row_with_worker_scratch",
+                reason: "workspace missing interventional scratch".to_string(),
+            });
+        };
+        let stride = self.n_features + 1;
+        let popcnt_backend = resolve_shap_popcnt_backend(ShapPopcntBackend::Auto);
+        let mut sref = int_scratch.as_ref_mut();
+        if self.leaf_vector_dim == 1 {
+            for (t_idx, tree) in self.trees.iter().enumerate() {
+                let k = t_idx % self.num_outputs;
+                let phi = &mut out_row[k * stride..k * stride + self.n_features];
+                eval_tree_interventional_with_backend(
+                    tree,
+                    row,
+                    self.n_bg,
+                    &self.beta_weights,
+                    popcnt_backend,
+                    &mut sref,
+                    phi,
+                )?;
+            }
+        } else {
+            for tree in &self.trees {
+                eval_tree_interventional_vec_with_backend(
+                    tree,
+                    row,
+                    self.n_bg,
+                    &self.beta_weights,
+                    popcnt_backend,
+                    &mut sref,
+                    stride,
+                    out_row,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn eval_col_major_with_workspace<T: ShapFloat>(
         &self,
         view: ColMajorView<'_, T>,
         out: &mut [f64],
@@ -2884,6 +4129,7 @@ impl InterventionalTreeShapExplainer {
             let src = ColMajorContigSource {
                 data,
                 n_rows: view.n_rows(),
+                n_cols: view.n_cols(),
             };
             self.eval_matrix_with_workspace(&src, out, workspace, pool, context)
         } else {
@@ -2898,7 +4144,7 @@ impl InterventionalTreeShapExplainer {
         tile_start: usize,
         tile_out: &mut [f64],
         ws: &mut ShapWorkerScratch,
-        earliest_err: &AtomicUsize,
+        earliest_cat_err: &AtomicUsize,
     ) {
         let row_stride = self.num_outputs * (self.n_features + 1);
         for out_row in tile_out.chunks_exact_mut(row_stride) {
@@ -2908,34 +4154,36 @@ impl InterventionalTreeShapExplainer {
             return;
         }
         let Some(int_scratch) = ws.interventional.as_mut() else {
-            earliest_err.fetch_min(tile_start, Ordering::Relaxed);
+            earliest_cat_err.fetch_min(tile_start, Ordering::Relaxed);
             return;
         };
         debug_assert!(int_scratch.max_depth() >= self.max_depth);
         debug_assert!(int_scratch.max_tree_features() >= self.max_tree_features);
         debug_assert!(int_scratch.max_leaf_dim() >= self.leaf_vector_dim);
         let stride = self.n_features + 1;
+        let popcnt_backend = resolve_shap_popcnt_backend(ShapPopcntBackend::Auto);
         let mut sref = int_scratch.as_ref_mut();
         if self.leaf_vector_dim == 1 {
             if self.num_outputs == 1 {
                 for tree in &self.trees {
                     for (local_r, out_row) in tile_out.chunks_exact_mut(row_stride).enumerate() {
                         let global_r = tile_start + local_r;
-                        if global_r >= earliest_err.load(Ordering::Relaxed) {
+                        if global_r >= earliest_cat_err.load(Ordering::Relaxed) {
                             break;
                         }
                         let phi = &mut out_row[..self.n_features];
-                        if eval_tree_interventional(
+                        if eval_tree_interventional_with_backend(
                             tree,
                             matrix.row(global_r),
                             self.n_bg,
                             &self.beta_weights,
+                            popcnt_backend,
                             &mut sref,
                             phi,
                         )
                         .is_err()
                         {
-                            earliest_err.fetch_min(global_r, Ordering::Relaxed);
+                            earliest_cat_err.fetch_min(global_r, Ordering::Relaxed);
                             break;
                         }
                     }
@@ -2946,21 +4194,22 @@ impl InterventionalTreeShapExplainer {
                     let k_off = k * stride;
                     for (local_r, out_row) in tile_out.chunks_exact_mut(row_stride).enumerate() {
                         let global_r = tile_start + local_r;
-                        if global_r >= earliest_err.load(Ordering::Relaxed) {
+                        if global_r >= earliest_cat_err.load(Ordering::Relaxed) {
                             break;
                         }
                         let phi = &mut out_row[k_off..k_off + self.n_features];
-                        if eval_tree_interventional(
+                        if eval_tree_interventional_with_backend(
                             tree,
                             matrix.row(global_r),
                             self.n_bg,
                             &self.beta_weights,
+                            popcnt_backend,
                             &mut sref,
                             phi,
                         )
                         .is_err()
                         {
-                            earliest_err.fetch_min(global_r, Ordering::Relaxed);
+                            earliest_cat_err.fetch_min(global_r, Ordering::Relaxed);
                             break;
                         }
                     }
@@ -2970,21 +4219,22 @@ impl InterventionalTreeShapExplainer {
             for tree in &self.trees {
                 for (local_r, out_row) in tile_out.chunks_exact_mut(row_stride).enumerate() {
                     let global_r = tile_start + local_r;
-                    if global_r >= earliest_err.load(Ordering::Relaxed) {
+                    if global_r >= earliest_cat_err.load(Ordering::Relaxed) {
                         break;
                     }
-                    if eval_tree_interventional_vec(
+                    if eval_tree_interventional_vec_with_backend(
                         tree,
                         matrix.row(global_r),
                         self.n_bg,
                         &self.beta_weights,
+                        popcnt_backend,
                         &mut sref,
                         stride,
                         out_row,
                     )
                     .is_err()
                     {
-                        earliest_err.fetch_min(global_r, Ordering::Relaxed);
+                        earliest_cat_err.fetch_min(global_r, Ordering::Relaxed);
                         break;
                     }
                 }
@@ -3005,7 +4255,8 @@ impl InterventionalTreeShapExplainer {
         let min_grain = shap_min_grain(n_rows, self.work_per_row);
         let active_threads = pool.num_threads().min(n_rows.div_ceil(min_grain.max(1)));
         let min_tile_rows = shap_min_tile_rows(n_rows, row_stride, active_threads);
-        let earliest_err = AtomicUsize::new(usize::MAX);
+        let earliest_inf_row = AtomicUsize::new(usize::MAX);
+        let earliest_cat_err = AtomicUsize::new(usize::MAX);
         let tile_elems = SHAP_L1_ROW_TILE * row_stride;
 
         parallel_rows_with_scratch(
@@ -3017,9 +4268,22 @@ impl InterventionalTreeShapExplainer {
             min_tile_rows,
             out,
             |start_row, chunk, ws| {
+                let chunk_rows = chunk.len() / row_stride;
+                if !matrix.validate_rows_no_inf(
+                    start_row,
+                    start_row + chunk_rows,
+                    &earliest_inf_row,
+                ) {
+                    return;
+                }
+                if start_row >= earliest_cat_err.load(Ordering::Relaxed) {
+                    return;
+                }
                 let mut cur_row = start_row;
                 for sub_chunk in chunk.chunks_mut(tile_elems) {
-                    if cur_row >= earliest_err.load(Ordering::Relaxed) {
+                    if cur_row >= earliest_inf_row.load(Ordering::Relaxed)
+                        || cur_row >= earliest_cat_err.load(Ordering::Relaxed)
+                    {
                         break;
                     }
                     let sub_rows = sub_chunk.len() / row_stride;
@@ -3028,21 +4292,34 @@ impl InterventionalTreeShapExplainer {
                         cur_row,
                         sub_chunk,
                         ws,
-                        &earliest_err,
+                        &earliest_cat_err,
                     );
                     cur_row += sub_rows;
                 }
             },
         )?;
 
-        let failed_row = earliest_err.load(Ordering::Relaxed);
-        if failed_row != usize::MAX {
-            let mut scratch_out = vec![0.0_f64; row_stride];
-            if let Err(err) =
-                self.explain_single_row_no_alloc(matrix.row(failed_row), &mut scratch_out)
-            {
-                return Err(attach_row_context(err, failed_row, context));
-            }
+        let inf_row = earliest_inf_row.load(Ordering::Relaxed);
+        if inf_row != usize::MAX
+            && let Some((col, val)) = matrix.first_inf_in_row(inf_row)
+        {
+            return Err(ArborError::InvalidFloat {
+                context,
+                index: inf_row * self.n_features + col,
+                value: val,
+            });
+        }
+
+        let failed_row = earliest_cat_err.load(Ordering::Relaxed);
+        if failed_row != usize::MAX
+            && let Some(ws) = workspace.scratch.get_mut(0)
+            && let Err(err) = self.eval_single_row_with_worker_scratch(
+                matrix.row(failed_row),
+                &mut out[..row_stride],
+                ws,
+            )
+        {
+            return Err(attach_row_context(err, failed_row, context));
         }
         Ok(())
     }

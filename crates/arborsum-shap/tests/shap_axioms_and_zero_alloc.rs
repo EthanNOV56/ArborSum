@@ -2527,6 +2527,465 @@ fn m7_t19_zero_alloc_and_zero_ulp_determinism() {
     }
 }
 
+/// Spec-6B-5 fused `validate_block_no_inf` adversarial matrix:
+/// - All 6 `RowBlockView` variants (`RowMajorF32/F64`, contiguous & strided `ColMajorF32/F64`,
+///   normal & sliced `CsrF32/F64`)
+/// - `±Inf` in dummy unused columns and on empty ensembles (`num_trees() == 0`)
+/// - Multiple `±Inf` cells (`1T == 2T == 8T` lexicographically earliest `(row, col)` parity)
+/// - `1T` `±Inf` leaves caller output buffer completely untouched
+/// - Mixed row-5 fractional categorical error + row-50 `±Inf`: `InvalidFloat` at row 50 wins
+///   deterministically across `1T == 2T == 8T` and `ShapWorkspace` recovers cleanly with `0`-ULP
+///   accuracy on the next valid call.
+fn wp6b5_fused_inf_validation_and_mixed_error_precedence_matrix() {
+    let pool1 = ThreadPool::new(1).expect("p1");
+    let pool2 = ThreadPool::new(2).expect("p2");
+    let pool8 = ThreadPool::new(8).expect("p8");
+    let pools = [&pool1, &pool2, &pool8];
+
+    // 1. Empty ensemble (`num_trees() == 0`) must still reject `±Inf` across all explainers.
+    {
+        let p = 6usize;
+        let n_rows = 32usize;
+        let empty = TreeEnsemble::try_new(p, vec![1.5], PostTransform::Identity, Vec::new())
+            .expect("empty");
+        let bg_data = vec![0.0_f64; 4 * p];
+        let bg_view = RowMajorView::try_new(&bg_data, 4, p).expect("bg");
+        let lin = TreeShapExplainer::new(
+            &empty,
+            TreeShapConfig::new().with_algorithm(TreeShapAlgorithm::Linear),
+        )
+        .expect("empty lin");
+        let pd = TreeShapExplainer::new(
+            &empty,
+            TreeShapConfig::new().with_algorithm(TreeShapAlgorithm::PathDependent),
+        )
+        .expect("empty pd");
+        let int_exp = InterventionalTreeShapExplainer::new(
+            &empty,
+            bg_view.into(),
+            ParallelismConfig {
+                num_threads: Some(1),
+                ..ParallelismConfig::default()
+            },
+        )
+        .expect("empty int");
+
+        let mut x = vec![1.0_f64; n_rows * p];
+        x[19 * p + 4] = f64::NEG_INFINITY;
+        x[7 * p + 5] = f64::INFINITY;
+        let view = RowMajorView::try_new(&x, n_rows, p).expect("view");
+        let sentinel = 12345.6789_f64;
+        let mut out_main = vec![sentinel; n_rows * (p + 1)];
+        let mut out_inter = vec![sentinel; n_rows * (p * p + 1)];
+
+        let mut ws_lin = lin.allocate_workspace(8).expect("ws lin");
+        let mut ws_pd = pd.allocate_workspace(8).expect("ws pd");
+        let mut ws_int = int_exp.allocate_workspace(8).expect("ws int");
+        let mut ws_inter = lin.allocate_interaction_workspace(8).expect("ws inter");
+
+        for &pool in &pools {
+            let err_l = lin
+                .explain_block_with_workspace_into(view.into(), &mut out_main, &mut ws_lin, pool)
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err_l,
+                    ArborError::InvalidFloat { index, value, .. }
+                        if index == 7 * p + 5 && value == f64::INFINITY
+                ),
+                "empty lin err={err_l:?}"
+            );
+            let err_p = pd
+                .explain_block_with_workspace_into(view.into(), &mut out_main, &mut ws_pd, pool)
+                .unwrap_err();
+            assert!(matches!(
+                err_p,
+                ArborError::InvalidFloat { index, .. } if index == 7 * p + 5
+            ));
+            let err_i = int_exp
+                .explain_block_with_workspace_into(view.into(), &mut out_main, &mut ws_int, pool)
+                .unwrap_err();
+            assert!(matches!(
+                err_i,
+                ArborError::InvalidFloat { index, .. } if index == 7 * p + 5
+            ));
+            let err_ix = lin
+                .explain_interactions_block_with_workspace_into(
+                    view.into(),
+                    &mut out_inter,
+                    &mut ws_inter,
+                    pool,
+                )
+                .unwrap_err();
+            assert!(matches!(
+                err_ix,
+                ArborError::InvalidFloat { index, .. } if index == 7 * p + 5
+            ));
+        }
+        // On 1T (all empty-ensemble calls run active_threads==1), `out` must stay untouched!
+        assert!(out_main.iter().all(|&v| v.to_bits() == sentinel.to_bits()));
+        assert!(out_inter.iter().all(|&v| v.to_bits() == sentinel.to_bits()));
+    }
+
+    // 2. Non-empty ensemble with a categorical split on feature 0, numerical split on feature 1,
+    //    and DUMMY unused features 2..7 (`p = 8`).
+    let p = 8usize;
+    let mut rng = Xoshiro256PlusPlus::from_seed(0x6B50_1234);
+    let trees: Vec<FlatTree> = (0..16)
+        .map(|_| build_random_tree(&mut rng, p, &[0, 1], &[0], 4, true, true))
+        .collect();
+    let ens = TreeEnsemble::try_new(p, vec![0.25], PostTransform::Identity, trees).expect("ens");
+    let mut bg_rm = vec![0.0_f64; 16 * p];
+    for r in 0..16 {
+        bg_rm[r * p] = (r % 4) as f64;
+        bg_rm[r * p + 1] = (r as f64 - 8.0) * 0.25;
+        for c in 2..p {
+            bg_rm[r * p + c] = (c as f64) * 0.1;
+        }
+    }
+    let bg_view = RowMajorView::try_new(&bg_rm, 16, p).expect("bg");
+
+    let lin = TreeShapExplainer::new(
+        &ens,
+        TreeShapConfig::new().with_algorithm(TreeShapAlgorithm::Linear),
+    )
+    .expect("lin");
+    let pd = TreeShapExplainer::new(
+        &ens,
+        TreeShapConfig::new().with_algorithm(TreeShapAlgorithm::PathDependent),
+    )
+    .expect("pd");
+    let int_exp = InterventionalTreeShapExplainer::new(
+        &ens,
+        bg_view.into(),
+        ParallelismConfig {
+            num_threads: Some(2),
+            ..ParallelismConfig::default()
+        },
+    )
+    .expect("int");
+
+    let mut ws_lin = lin.allocate_workspace(8).expect("ws lin");
+    let mut ws_pd = pd.allocate_workspace(8).expect("ws pd");
+    let mut ws_int = int_exp.allocate_workspace(8).expect("ws int");
+    let mut ws_inter = lin.allocate_interaction_workspace(8).expect("ws inter");
+
+    let n_rows = 80usize;
+    let mut valid_f64 = vec![0.0_f64; n_rows * p];
+    for r in 0..n_rows {
+        valid_f64[r * p] = (r % 4) as f64;
+        valid_f64[r * p + 1] = ((r as f64) - 40.0) * 0.05;
+        for c in 2..p {
+            valid_f64[r * p + c] = ((r + c) % 7) as f64 * 0.25;
+        }
+    }
+    let valid_view = RowMajorView::try_new(&valid_f64, n_rows, p).expect("valid view");
+    let mut ref_lin = vec![0.0_f64; n_rows * (p + 1)];
+    let mut ref_pd = vec![0.0_f64; n_rows * (p + 1)];
+    let mut ref_int = vec![0.0_f64; n_rows * (p + 1)];
+    let mut ref_inter = vec![0.0_f64; n_rows * (p * p + 1)];
+    lin.explain_block_into(valid_view.into(), &mut ref_lin, &pool1)
+        .expect("ref lin");
+    pd.explain_block_into(valid_view.into(), &mut ref_pd, &pool1)
+        .expect("ref pd");
+    int_exp
+        .explain_block_into(valid_view.into(), &mut ref_int, &pool1)
+        .expect("ref int");
+    lin.explain_interactions_block_into(valid_view.into(), &mut ref_inter, &pool1)
+        .expect("ref inter");
+
+    // Helper to build all 6 RowBlockView layouts (plus strided ColMajor & sliced Csr) from an f64 matrix
+    // and assert every explainer rejects with `InvalidFloat { index == expected_idx, value == expected_val }`
+    // across 1T, 2T, and 8T.
+    let assert_all_views_and_modes_err =
+        |mat_f64: &[f64],
+         expected_idx: usize,
+         expected_val: f64,
+         ws_lin: &mut arborsum_shap::ShapWorkspace,
+         ws_pd: &mut arborsum_shap::ShapWorkspace,
+         ws_int: &mut arborsum_shap::ShapWorkspace,
+         ws_inter: &mut arborsum_shap::ShapWorkspace| {
+            let mat_f32: Vec<f32> = mat_f64.iter().map(|&v| v as f32).collect();
+            let rm64 = RowMajorView::try_new(mat_f64, n_rows, p).expect("rm64");
+            let rm32 = RowMajorView::try_new(&mat_f32, n_rows, p).expect("rm32");
+
+            // Contiguous ColMajor
+            let mut cm64_buf = vec![0.0_f64; n_rows * p];
+            let mut cm32_buf = vec![0.0_f32; n_rows * p];
+            for r in 0..n_rows {
+                for c in 0..p {
+                    cm64_buf[c * n_rows + r] = mat_f64[r * p + c];
+                    cm32_buf[c * n_rows + r] = mat_f32[r * p + c];
+                }
+            }
+            let cm64_contig = ColMajorView::try_new(&cm64_buf, n_rows, p).expect("cm64c");
+            let cm32_contig = ColMajorView::try_new(&cm32_buf, n_rows, p).expect("cm32c");
+
+            // Strided ColMajor with poisoned padding (must NEVER be read!)
+            let stride = n_rows + 5;
+            let mut cm64_strided_buf = vec![f64::INFINITY; stride * p];
+            let mut cm32_strided_buf = vec![f32::NEG_INFINITY; stride * p];
+            for r in 0..n_rows {
+                for c in 0..p {
+                    cm64_strided_buf[c * stride + r] = mat_f64[r * p + c];
+                    cm32_strided_buf[c * stride + r] = mat_f32[r * p + c];
+                }
+            }
+            let cm64_strided =
+                ColMajorView::try_new_strided(&cm64_strided_buf, n_rows, p, stride).expect("cm64s");
+            let cm32_strided =
+                ColMajorView::try_new_strided(&cm32_strided_buf, n_rows, p, stride).expect("cm32s");
+
+            // Normal & sliced CSR (prepend 2 poisoned rows and slice them off!)
+            let mut indptr = vec![0usize; n_rows + 3];
+            let mut idx_vec = Vec::new();
+            let mut val64 = Vec::new();
+            let mut val32 = Vec::new();
+            for _ in 0..2 {
+                idx_vec.push(0u32);
+                val64.push(f64::NEG_INFINITY);
+                val32.push(f32::NEG_INFINITY);
+            }
+            indptr[1] = 1;
+            indptr[2] = 2;
+            for r in 0..n_rows {
+                for c in 0..p {
+                    let v = mat_f64[r * p + c];
+                    if v != 0.0 || v.is_nan() {
+                        idx_vec.push(c as u32);
+                        val64.push(v);
+                        val32.push(v as f32);
+                    }
+                }
+                indptr[r + 3] = idx_vec.len();
+            }
+            let csr64_full =
+                CsrView::try_new(n_rows + 2, p, &indptr, &idx_vec, &val64).expect("csr64");
+            let csr32_full =
+                CsrView::try_new(n_rows + 2, p, &indptr, &idx_vec, &val32).expect("csr32");
+            let csr64_sliced = csr64_full.slice_rows(2..n_rows + 2).expect("csr64s");
+            let csr32_sliced = csr32_full.slice_rows(2..n_rows + 2).expect("csr32s");
+
+            let views: [RowBlockView<'_>; 8] = [
+                rm64.into(),
+                rm32.into(),
+                cm64_contig.into(),
+                cm32_contig.into(),
+                cm64_strided.into(),
+                cm32_strided.into(),
+                csr64_sliced.into(),
+                csr32_sliced.into(),
+            ];
+
+            let sentinel = -9876.54321_f64;
+            let mut out_main = vec![sentinel; n_rows * (p + 1)];
+            let mut out_inter = vec![sentinel; n_rows * (p * p + 1)];
+
+            for (v_idx, &view) in views.iter().enumerate() {
+                // Sequential interaction paths (`seq` & `seq_with_workspace`) must reject and leave out untouched!
+                out_inter.fill(sentinel);
+                let e_seq = lin
+                    .explain_interactions_block_seq_into(view, &mut out_inter)
+                    .unwrap_err();
+                assert!(
+                    matches!(
+                        e_seq,
+                        ArborError::InvalidFloat { index, value, .. }
+                            if index == expected_idx && value == expected_val
+                    ),
+                    "view={v_idx} seq err={e_seq:?}"
+                );
+                assert!(out_inter.iter().all(|&v| v.to_bits() == sentinel.to_bits()));
+
+                let e_seq_ws = lin
+                    .explain_interactions_block_seq_with_workspace_into(
+                        view,
+                        &mut out_inter,
+                        ws_inter,
+                    )
+                    .unwrap_err();
+                assert!(
+                    matches!(
+                        e_seq_ws,
+                        ArborError::InvalidFloat { index, value, .. }
+                            if index == expected_idx && value == expected_val
+                    ),
+                    "view={v_idx} seq_ws err={e_seq_ws:?}"
+                );
+                assert!(out_inter.iter().all(|&v| v.to_bits() == sentinel.to_bits()));
+
+                for (p_idx, &pool) in pools.iter().enumerate() {
+                    out_main.fill(sentinel);
+                    let e_l = lin
+                        .explain_block_with_workspace_into(view, &mut out_main, ws_lin, pool)
+                        .unwrap_err();
+                    assert!(
+                        matches!(
+                            e_l,
+                            ArborError::InvalidFloat { index, value, .. }
+                                if index == expected_idx && value == expected_val
+                        ),
+                        "view={v_idx} pool={p_idx} lin err={e_l:?}"
+                    );
+                    if p_idx == 0 {
+                        assert!(
+                            out_main.iter().all(|&v| v.to_bits() == sentinel.to_bits()),
+                            "1T lin must leave out untouched on ±Inf"
+                        );
+                    }
+
+                    out_main.fill(sentinel);
+                    let e_p = pd
+                        .explain_block_with_workspace_into(view, &mut out_main, ws_pd, pool)
+                        .unwrap_err();
+                    assert!(
+                        matches!(
+                            e_p,
+                            ArborError::InvalidFloat { index, value, .. }
+                                if index == expected_idx && value == expected_val
+                        ),
+                        "view={v_idx} pool={p_idx} pd err={e_p:?}"
+                    );
+                    if p_idx == 0 {
+                        assert!(
+                            out_main.iter().all(|&v| v.to_bits() == sentinel.to_bits()),
+                            "1T pd must leave out untouched on ±Inf"
+                        );
+                    }
+
+                    out_main.fill(sentinel);
+                    let e_i = int_exp
+                        .explain_block_with_workspace_into(view, &mut out_main, ws_int, pool)
+                        .unwrap_err();
+                    assert!(
+                        matches!(
+                            e_i,
+                            ArborError::InvalidFloat { index, value, .. }
+                                if index == expected_idx && value == expected_val
+                        ),
+                        "view={v_idx} pool={p_idx} int err={e_i:?}"
+                    );
+                    if p_idx == 0 {
+                        assert!(
+                            out_main.iter().all(|&v| v.to_bits() == sentinel.to_bits()),
+                            "1T int must leave out untouched on ±Inf"
+                        );
+                    }
+
+                    out_inter.fill(sentinel);
+                    let e_ix = lin
+                        .explain_interactions_block_with_workspace_into(
+                            view,
+                            &mut out_inter,
+                            ws_inter,
+                            pool,
+                        )
+                        .unwrap_err();
+                    assert!(
+                        matches!(
+                            e_ix,
+                            ArborError::InvalidFloat { index, value, .. }
+                                if index == expected_idx && value == expected_val
+                        ),
+                        "view={v_idx} pool={p_idx} inter_ws err={e_ix:?}"
+                    );
+                    if p_idx == 0 {
+                        assert!(
+                            out_inter.iter().all(|&v| v.to_bits() == sentinel.to_bits()),
+                            "1T inter_ws must leave out untouched on ±Inf"
+                        );
+                    }
+
+                    let e_ix_plain = lin
+                        .explain_interactions_block_into(view, &mut out_inter, pool)
+                        .unwrap_err();
+                    assert!(
+                        matches!(
+                            e_ix_plain,
+                            ArborError::InvalidFloat { index, value, .. }
+                                if index == expected_idx && value == expected_val
+                        ),
+                        "view={v_idx} pool={p_idx} inter_plain err={e_ix_plain:?}"
+                    );
+                }
+            }
+        };
+
+    // Case A: Multiple ±Inf cells in DUMMY unused columns (`col 6` and `col 4` at row 12,
+    // `col 7` and `col 3` at row 41) -> earliest `(row=12, col=4)` must win across all views & threads!
+    {
+        let mut mat = valid_f64.clone();
+        mat[41 * p + 7] = f64::INFINITY;
+        mat[41 * p + 3] = f64::NEG_INFINITY;
+        mat[12 * p + 6] = f64::INFINITY;
+        mat[12 * p + 4] = f64::NEG_INFINITY;
+        assert_all_views_and_modes_err(
+            &mat,
+            12 * p + 4,
+            f64::NEG_INFINITY,
+            &mut ws_lin,
+            &mut ws_pd,
+            &mut ws_int,
+            &mut ws_inter,
+        );
+    }
+
+    // Case B: Mixed row-5 fractional categorical error (`x[5, 0] = 1.5`) + row-50 `±Inf` in dummy
+    // column (`x[50, 6] = +Inf`): `InvalidFloat` at `(50, 6)` MUST win deterministically across
+    // 1T == 2T == 8T AND all 8 view layouts!
+    {
+        let mut mat = valid_f64.clone();
+        mat[5 * p] = 1.5; // invalid fractional categorical at row 5
+        mat[50 * p + 6] = f64::INFINITY; // ±Inf at later row 50 (dummy column!)
+        assert_all_views_and_modes_err(
+            &mat,
+            50 * p + 6,
+            f64::INFINITY,
+            &mut ws_lin,
+            &mut ws_pd,
+            &mut ws_int,
+            &mut ws_inter,
+        );
+    }
+
+    // Case C: Workspace recovery check — immediately reuse ALL 4 workspaces on valid data and
+    // verify exact 0-ULP bit identity against `ref_*`!
+    {
+        let mut out_l = vec![0.0_f64; ref_lin.len()];
+        let mut out_p = vec![0.0_f64; ref_pd.len()];
+        let mut out_i = vec![0.0_f64; ref_int.len()];
+        let mut out_ix = vec![0.0_f64; ref_inter.len()];
+
+        lin.explain_block_with_workspace_into(valid_view.into(), &mut out_l, &mut ws_lin, &pool8)
+            .expect("recover lin");
+        pd.explain_block_with_workspace_into(valid_view.into(), &mut out_p, &mut ws_pd, &pool8)
+            .expect("recover pd");
+        int_exp
+            .explain_block_with_workspace_into(valid_view.into(), &mut out_i, &mut ws_int, &pool8)
+            .expect("recover int");
+        lin.explain_interactions_block_with_workspace_into(
+            valid_view.into(),
+            &mut out_ix,
+            &mut ws_inter,
+            &pool8,
+        )
+        .expect("recover inter");
+
+        for i in 0..ref_lin.len() {
+            assert_eq!(out_l[i].to_bits(), ref_lin[i].to_bits(), "lin recover[{i}]");
+            assert_eq!(out_p[i].to_bits(), ref_pd[i].to_bits(), "pd recover[{i}]");
+            assert_eq!(out_i[i].to_bits(), ref_int[i].to_bits(), "int recover[{i}]");
+        }
+        for i in 0..ref_inter.len() {
+            assert_eq!(
+                out_ix[i].to_bits(),
+                ref_inter[i].to_bits(),
+                "inter recover[{i}]"
+            );
+        }
+    }
+}
+
 /// Single test entry point in this `#[global_allocator]` binary so no concurrent libtest worker
 /// thread allocates while `M7-T19` measures exact zero-allocation invariants.
 #[test]
@@ -2540,4 +2999,5 @@ fn m7_t11_through_t19_shap_axioms_oracles_and_zero_alloc() {
     m7_t17_repeated_feature_extreme_z_torture();
     m7_t18_depth_sweep_and_extended_routing_codecs();
     m7_t19_zero_alloc_and_zero_ulp_determinism();
+    wp6b5_fused_inf_validation_and_mixed_error_precedence_matrix();
 }

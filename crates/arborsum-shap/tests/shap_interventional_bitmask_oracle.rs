@@ -1192,4 +1192,113 @@ fn bitmask_interventional_matches_naive_and_2p_oracles_across_chunks_scales_and_
         (0, 0),
         "fast Linear tiled hot path must perform zero heap allocations"
     );
+
+    // Spec-6B-5: Verify interventional vpopcntq / AVX2 pshufb / scalar parity across tail batch
+    // sizes `{1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 63, 64, 65}` AND deep `D = 72` zero-alloc
+    // (`deep_pos_sums` scratch + hoisted popcnt backend).
+    {
+        let pool_8t = ThreadPool::new(8).unwrap();
+        let p_deep = 12usize;
+        let depth = 72usize;
+        let n_nodes = 2 * depth + 1;
+        let mut nodes = Vec::with_capacity(n_nodes);
+        for d in 0..depth {
+            let idx = (2 * d) as u32;
+            nodes.push(TreeNode::numerical_split(
+                (d % p_deep) as u32,
+                ((d % 9) as f64 - 4.0) * 0.25,
+                idx + 1,
+                idx + 2,
+                (d & 1) == 0,
+                d.min(255) as u8,
+            ));
+            nodes.push(TreeNode::leaf(
+                ((d as f64) * 0.17).sin() * 2.0,
+                d as u32,
+                (d + 1).min(255) as u8,
+            ));
+        }
+        nodes.push(TreeNode::leaf(1.25, depth as u32, depth.min(255) as u8));
+        let deep_tree = FlatTree::try_new(p_deep, &nodes, None, Vec::new()).unwrap();
+        let deep_ens =
+            TreeEnsemble::try_new(p_deep, vec![0.1], PostTransform::Identity, vec![deep_tree])
+                .unwrap();
+
+        let n_bg_deep = 70usize;
+        let mut bg_deep = vec![0.0_f64; n_bg_deep * p_deep];
+        for v in &mut bg_deep {
+            *v = (rng.next_f64() - 0.5) * 3.0;
+        }
+        let bg_deep_view = RowMajorView::try_new(&bg_deep, n_bg_deep, p_deep).unwrap();
+        let deep_int = InterventionalTreeShapExplainer::new(
+            &deep_ens,
+            bg_deep_view.into(),
+            ParallelismConfig {
+                num_threads: Some(4),
+                ..ParallelismConfig::default()
+            },
+        )
+        .unwrap();
+        let mut ws_deep = deep_int.allocate_workspace(8).unwrap();
+
+        for &n_rows in &[1usize, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 63, 64, 65] {
+            let mut x_batch = vec![0.0_f64; n_rows * p_deep];
+            for v in &mut x_batch {
+                *v = (rng.next_f64() - 0.5) * 3.0;
+            }
+            let view = RowMajorView::try_new(&x_batch, n_rows, p_deep).unwrap();
+            let stride = p_deep + 1;
+            let mut out_1t = vec![0.0_f64; n_rows * stride];
+            let mut out_4t = vec![0.0_f64; n_rows * stride];
+            let mut out_8t = vec![0.0_f64; n_rows * stride];
+
+            ALLOC_CALLS.store(0, Ordering::SeqCst);
+            REALLOC_CALLS.store(0, Ordering::SeqCst);
+            TRACKING.store(true, Ordering::SeqCst);
+            deep_int
+                .explain_block_with_workspace_into(view.into(), &mut out_1t, &mut ws_deep, &pool_1t)
+                .unwrap();
+            deep_int
+                .explain_block_with_workspace_into(view.into(), &mut out_4t, &mut ws_deep, &pool_4t)
+                .unwrap();
+            deep_int
+                .explain_block_with_workspace_into(view.into(), &mut out_8t, &mut ws_deep, &pool_8t)
+                .unwrap();
+            TRACKING.store(false, Ordering::SeqCst);
+            assert_eq!(
+                (
+                    ALLOC_CALLS.load(Ordering::SeqCst),
+                    REALLOC_CALLS.load(Ordering::SeqCst)
+                ),
+                (0, 0),
+                "deep D=72 interventional workspace must perform zero heap allocations (n_rows={n_rows})"
+            );
+
+            for i in 0..out_1t.len() {
+                assert_eq!(out_1t[i].to_bits(), out_4t[i].to_bits());
+                assert_eq!(out_1t[i].to_bits(), out_8t[i].to_bits());
+            }
+
+            // Spot-check single-row 0-ULP parity and independent naive oracle on first & last row.
+            let mut single = vec![0.0_f64; stride];
+            for r in [0usize, n_rows - 1] {
+                let row = &x_batch[r * p_deep..(r + 1) * p_deep];
+                deep_int.explain_row_f64_into(row, &mut single).unwrap();
+                for j in 0..stride {
+                    assert_eq!(single[j].to_bits(), out_8t[r * stride + j].to_bits());
+                }
+                if n_rows <= 9 {
+                    let naive = naive_interventional_ensemble(&deep_ens, row, &bg_deep, n_bg_deep);
+                    for j in 0..stride {
+                        assert!(
+                            (single[j] - naive[j]).abs() <= 1e-11,
+                            "D=72 naive mismatch n_rows={n_rows} r={r} j={j}: got {}, naive {}",
+                            single[j],
+                            naive[j]
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

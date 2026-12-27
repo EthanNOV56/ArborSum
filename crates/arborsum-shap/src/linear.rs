@@ -10,11 +10,12 @@ use arborsum_core::kernels::dot;
 use arborsum_core::kernels::shap_simd::{
     FixedGlSimdRule, LIN_SIMD_FLAG_DEFAULT_LEFT, LIN_SIMD_FLAG_LEFT_Z_ZERO,
     LIN_SIMD_FLAG_RIGHT_Z_ZERO, LIN_SIMD_FLAG_STRICT_LT, LinearSimdNode, ObliviousLinearSimdView,
-    ShapFeatureCond, eval_linear_hot_interactions_simd, eval_linear_hot_tree_simd,
-    eval_oblivious_linear_vec_simd, finalize_interactions_matrix_simd, resolve_shap_backend,
-    shap_inter_propagate_ancestors, shap_quad_add_in_place, shap_quad_dot_checked,
-    shap_quad_hadamard_into, shap_quad_scale_into, shap_quad_scale_mul_into,
-    shap_vec_contract_quad_add, shap_vec_outer_init,
+    ShapFeatureCond, eval_linear_hot_interactions_simd, eval_linear_hot_tree_batch4_simd,
+    eval_linear_hot_tree_simd, eval_oblivious_linear_vec_batch4_simd,
+    eval_oblivious_linear_vec_bounded_simd, eval_oblivious_linear_vec_simd,
+    finalize_interactions_matrix_simd, resolve_shap_backend, shap_inter_propagate_ancestors,
+    shap_quad_add_in_place, shap_quad_dot_checked, shap_quad_hadamard_into, shap_quad_scale_into,
+    shap_quad_scale_mul_into, shap_vec_contract_quad_add, shap_vec_outer_init,
 };
 use arborsum_core::{ArborError, KernelBackend, MAX_OBLIVIOUS_DEPTH, Result, TreeNode};
 
@@ -399,6 +400,12 @@ pub(crate) struct LinearEdgeTables {
     /// Compact per-internal-node `u64` subtree feature bitmask aligned 1-to-1 with `fast_nodes`
     /// (`len == num_internal` when `fast_nodes` is active, empty otherwise).
     pub internal_subtree_mask: Vec<u64>,
+    /// Per-tree precomputed dynamic Gauss-Legendre rule when `nq > 32` (`max_depth > 64`),
+    /// eliminating hot-path `compute_dynamic_gl_rule` heap allocations on heterogeneous deep ensembles.
+    pub dynamic_rule: Option<DynamicGlRule>,
+    /// Compile-time certificate that `|leaf_values| <= 1e100`, `|hot_quad| <= 1e100`, and
+    /// `|rep_cold_quad| <= 1e100` (unlocking zero-spill bounded AVX-512 oblivious vector-leaf walks).
+    pub bounded_finite: bool,
 }
 
 /// Precomputes division-free Gauss-Legendre edge quadrature tables for a compiled tree.
@@ -415,7 +422,11 @@ pub(crate) fn precompute_linear_edge_tables(
     }
 
     let nq = quadrature_order_for_depth(max_depth);
-    let dyn_rule_storage;
+    let dyn_rule_opt: Option<DynamicGlRule> = if nq > 32 {
+        Some(compute_dynamic_gl_rule(nq))
+    } else {
+        None
+    };
     let (u, omu): (&[f64], &[f64]) = match nq {
         1 => (&GL_1.u, &GL_1.one_minus_u),
         2 => (&GL_2.u, &GL_2.one_minus_u),
@@ -424,8 +435,8 @@ pub(crate) fn precompute_linear_edge_tables(
         16 => (&GL_16.u, &GL_16.one_minus_u),
         32 => (&GL_32.u, &GL_32.one_minus_u),
         _ => {
-            dyn_rule_storage = compute_dynamic_gl_rule(nq);
-            (&dyn_rule_storage.u, &dyn_rule_storage.one_minus_u)
+            let r = dyn_rule_opt.as_ref().expect("nq > 32 dynamic rule");
+            (&r.u, &r.one_minus_u)
         }
     };
 
@@ -639,6 +650,8 @@ pub(crate) fn precompute_linear_edge_tables(
         rep_cold_quad,
         fast_nodes,
         internal_subtree_mask,
+        dynamic_rule: dyn_rule_opt,
+        bounded_finite: false,
     }
 }
 
@@ -650,6 +663,7 @@ pub(crate) fn precompute_oblivious_linear_edge_tables(
     r_right: &[f64],
     level_local_feat: &[u32],
     num_local_feats: usize,
+    leaf_values: &[f64],
 ) -> LinearEdgeTables {
     if depth == 0 || r_left.is_empty() {
         return LinearEdgeTables::default();
@@ -760,6 +774,14 @@ pub(crate) fn precompute_oblivious_linear_edge_tables(
         seen_mask |= bit;
     }
 
+    let bounded_finite = leaf_values
+        .iter()
+        .all(|v| v.is_finite() && v.abs() <= 1e100)
+        && hot_quad.iter().all(|v| v.is_finite() && v.abs() <= 1e100)
+        && rep_cold_quad
+            .iter()
+            .all(|v| v.is_finite() && v.abs() <= 1e100);
+
     LinearEdgeTables {
         nq,
         num_internal,
@@ -772,6 +794,8 @@ pub(crate) fn precompute_oblivious_linear_edge_tables(
         rep_cold_quad,
         fast_nodes: FastLinearNodes::None,
         internal_subtree_mask: Vec::new(),
+        dynamic_rule: None,
+        bounded_finite,
     }
 }
 
@@ -1035,6 +1059,8 @@ pub(crate) struct LinearScratch {
     phi_local: Vec<f64>,
     feat_o: Vec<bool>,
     stack: Vec<LinearStackFrame>,
+    x_local_batch4: Vec<[f64; 4]>,
+    x_local_1: Vec<f64>,
 }
 
 impl LinearScratch {
@@ -1053,8 +1079,8 @@ impl LinearScratch {
         let leaf_dim = max_leaf_dim.max(1);
         let (b_aux, phi_local) = if leaf_dim > 1 {
             (
-                vec![0.0_f64; (frames + 1) * stride * leaf_dim],
-                vec![0.0_f64; feat_cap * leaf_dim],
+                vec![0.0_f64; 4 * (frames + 1) * stride * leaf_dim],
+                vec![0.0_f64; 4 * feat_cap * leaf_dim],
             )
         } else {
             (Vec::new(), Vec::new())
@@ -1070,6 +1096,8 @@ impl LinearScratch {
             phi_local,
             feat_o: vec![true; feat_cap],
             stack: vec![LinearStackFrame::EMPTY; frames],
+            x_local_batch4: vec![[0.0_f64; 4]; feat_cap],
+            x_local_1: vec![0.0_f64; feat_cap],
         }
     }
 
@@ -1091,6 +1119,21 @@ impl LinearScratch {
     #[inline]
     pub(crate) const fn max_leaf_dim(&self) -> usize {
         self.max_leaf_dim
+    }
+
+    #[inline]
+    pub(crate) fn x_local_batch4_mut(&mut self) -> &mut [[f64; 4]] {
+        &mut self.x_local_batch4
+    }
+
+    #[inline]
+    pub(crate) fn x_local_1_mut(&mut self) -> &mut [f64] {
+        &mut self.x_local_1
+    }
+
+    #[inline]
+    pub(crate) fn b_aux_and_phi_local_mut(&mut self) -> (&mut [f64], &mut [f64]) {
+        (&mut self.b_aux, &mut self.phi_local)
     }
 
     #[inline]
@@ -3282,15 +3325,341 @@ fn eval_oblivious_linear_vec_with_levels(
         FeatureCondition::NotInS(cf) => ShapFeatureCond::NotInS(cf),
     };
     let backend = resolve_shap_backend(KernelBackend::Auto);
-    eval_oblivious_linear_vec_simd(
+    if matches!(simd_cond, ShapFeatureCond::None) && ov.linear_tables.bounded_finite {
+        eval_oblivious_linear_vec_bounded_simd(
+            &simd_view,
+            k_dim,
+            true,
+            level_go_left,
+            b_aux_buf,
+            phi_local,
+            backend,
+        )
+    } else {
+        eval_oblivious_linear_vec_simd(
+            &simd_view,
+            k_dim,
+            level_go_left,
+            simd_cond,
+            b_aux_buf,
+            phi_local,
+            backend,
+        )
+    }
+}
+
+/// Evaluates 4 foreground rows simultaneously on a pre-flattened pure-numerical scalar
+/// [`CompiledShapTree`] using the `group_mask: u8` coalesced L0 SIMD kernel (`0`-ULP exact
+/// vs 4× single-row, populating only `0..u_t` in `x_local_batch4` with zero stack zeroing).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn eval_tree_linear_hot_batch4<const NQ: usize, R: RowHandle>(
+    fast: &[LinearHotNode<NQ>],
+    tree: &CompiledShapTree,
+    rows: [R; 4],
+    x_local_batch4: &mut [[f64; 4]],
+    phi_outs: &mut [&mut [f64]; 4],
+    backend: KernelBackend,
+) {
+    let u_t = tree.local_to_global.len();
+    if fast.is_empty() || u_t == 0 {
+        return;
+    }
+    for (lf, &gf_u32) in tree.local_to_global.iter().enumerate() {
+        let gf = gf_u32 as usize;
+        x_local_batch4[lf] = [
+            rows[0].feature_f64(gf),
+            rows[1].feature_f64(gf),
+            rows[2].feature_f64(gf),
+            rows[3].feature_f64(gf),
+        ];
+    }
+    let eff_backend = if NQ == 1 {
+        KernelBackend::Scalar
+    } else if NQ <= 4 && backend == KernelBackend::Avx512 {
+        KernelBackend::Avx2
+    } else {
+        backend
+    };
+    match NQ {
+        1 => {
+            eval_linear_hot_tree_batch4_simd::<1>(
+                match &tree.linear_tables.fast_nodes {
+                    FastLinearNodes::N1(v) => v,
+                    _ => unreachable!(),
+                },
+                &tree.linear_tables.rep_cold_quad,
+                tree.linear_tables.self_nested_mask,
+                &GL_1,
+                &x_local_batch4[..u_t],
+                false,
+                phi_outs,
+                KernelBackend::Scalar,
+            );
+        }
+        2 => {
+            eval_linear_hot_tree_batch4_simd::<2>(
+                match &tree.linear_tables.fast_nodes {
+                    FastLinearNodes::N2(v) => v,
+                    _ => unreachable!(),
+                },
+                &tree.linear_tables.rep_cold_quad,
+                tree.linear_tables.self_nested_mask,
+                &GL_2,
+                &x_local_batch4[..u_t],
+                false,
+                phi_outs,
+                eff_backend,
+            );
+        }
+        4 => {
+            eval_linear_hot_tree_batch4_simd::<4>(
+                match &tree.linear_tables.fast_nodes {
+                    FastLinearNodes::N4(v) => v,
+                    _ => unreachable!(),
+                },
+                &tree.linear_tables.rep_cold_quad,
+                tree.linear_tables.self_nested_mask,
+                &GL_4,
+                &x_local_batch4[..u_t],
+                false,
+                phi_outs,
+                eff_backend,
+            );
+        }
+        _ => {
+            eval_linear_hot_tree_batch4_simd::<8>(
+                match &tree.linear_tables.fast_nodes {
+                    FastLinearNodes::N8(v) => v,
+                    _ => unreachable!(),
+                },
+                &tree.linear_tables.rep_cold_quad,
+                tree.linear_tables.self_nested_mask,
+                &GL_8,
+                &x_local_batch4[..u_t],
+                false,
+                phi_outs,
+                eff_backend,
+            );
+        }
+    }
+}
+
+/// Evaluates a single foreground row on a pre-flattened pure-numerical scalar [`CompiledShapTree`]
+/// using hoisted `backend` and pre-allocated `x_local_buf` (zero 512 B stack zeroing).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn eval_tree_linear_hot_single<const NQ: usize, R: RowHandle>(
+    fast: &[LinearHotNode<NQ>],
+    tree: &CompiledShapTree,
+    row: R,
+    x_local_buf: &mut [f64],
+    phi_out: &mut [f64],
+    backend: KernelBackend,
+) {
+    let u_t = tree.local_to_global.len();
+    if fast.is_empty() || u_t == 0 {
+        return;
+    }
+    for (lf, &gf) in tree.local_to_global.iter().enumerate() {
+        x_local_buf[lf] = row.feature_f64(gf as usize);
+    }
+    let eff_backend = if NQ == 1 {
+        KernelBackend::Scalar
+    } else if NQ <= 4 && backend == KernelBackend::Avx512 {
+        KernelBackend::Avx2
+    } else {
+        backend
+    };
+    match &tree.linear_tables.fast_nodes {
+        FastLinearNodes::N1(v) => eval_linear_hot_tree_simd::<1>(
+            v,
+            &tree.linear_tables.rep_cold_quad,
+            tree.linear_tables.self_nested_mask,
+            &GL_1,
+            &x_local_buf[..u_t],
+            false,
+            phi_out,
+            KernelBackend::Scalar,
+        ),
+        FastLinearNodes::N2(v) => eval_linear_hot_tree_simd::<2>(
+            v,
+            &tree.linear_tables.rep_cold_quad,
+            tree.linear_tables.self_nested_mask,
+            &GL_2,
+            &x_local_buf[..u_t],
+            false,
+            phi_out,
+            eff_backend,
+        ),
+        FastLinearNodes::N4(v) => eval_linear_hot_tree_simd::<4>(
+            v,
+            &tree.linear_tables.rep_cold_quad,
+            tree.linear_tables.self_nested_mask,
+            &GL_4,
+            &x_local_buf[..u_t],
+            false,
+            phi_out,
+            eff_backend,
+        ),
+        FastLinearNodes::N8(v) => eval_linear_hot_tree_simd::<8>(
+            v,
+            &tree.linear_tables.rep_cold_quad,
+            tree.linear_tables.self_nested_mask,
+            &GL_8,
+            &x_local_buf[..u_t],
+            false,
+            phi_out,
+            eff_backend,
+        ),
+        FastLinearNodes::None => {}
+    }
+}
+
+/// Evaluates 4 foreground rows simultaneously on a multi-output (`V == K >= 2`) [`ObliviousTree`]
+/// via the coalesced L0 SIMD kernel (unlocking the zero-spill `K_PAD = 8` AVX-512 register path
+/// when `bounded_finite && k_dim == 7 && depth <= 8`), returning `Err((lane_idx, err))` on the
+/// earliest failing row in `0..4`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn eval_oblivious_linear_vec_batch4<R: RowHandle>(
+    tree: &CompiledShapTree,
+    rows: [R; 4],
+    b_scratch_batch4: &mut [f64],
+    phi_local_4: &mut [f64],
+    out_stride: usize,
+    out_rows: &mut [&mut [f64]; 4],
+    backend: KernelBackend,
+) -> core::result::Result<(), (usize, ArborError)> {
+    let u_t = tree.local_to_global.len();
+    if tree.max_depth == 0 || u_t == 0 {
+        return Ok(());
+    }
+    let CompiledTreeKind::Oblivious {
+        depth,
+        splits,
+        level_local_feat,
+        leaf_values,
+    } = &tree.kind
+    else {
+        unreachable!("eval_oblivious_linear_vec_batch4 requires Oblivious tree");
+    };
+    let mut level_go_left_batch4 = [[false; MAX_OBLIVIOUS_DEPTH]; 4];
+    for r in 0..4 {
+        if let Err(err) = eval_oblivious_levels_goes_left(
+            splits,
+            &tree.cat_bitsets,
+            rows[r],
+            &mut level_go_left_batch4[r],
+        ) {
+            return Err((r, err));
+        }
+    }
+    let k_dim = tree.leaf_dim;
+    let total_local = u_t * k_dim;
+    phi_local_4[..4 * total_local].fill(0.0);
+    let (p0, rest) = phi_local_4[..4 * total_local].split_at_mut(total_local);
+    let (p1, rest) = rest.split_at_mut(total_local);
+    let (p2, p3) = rest.split_at_mut(total_local);
+    let mut phi_locals = [p0, p1, p2, p3];
+
+    let simd_view = ObliviousLinearSimdView {
+        depth: *depth,
+        level_local_feat,
+        leaf_values,
+        r_left: &tree.r_left,
+        r_right: &tree.r_right,
+        node_flags: &tree.linear_tables.node_flags,
+        hot_quad: &tree.linear_tables.hot_quad,
+        rep_offset: &tree.linear_tables.rep_offset,
+        rep_cold_quad: &tree.linear_tables.rep_cold_quad,
+    };
+    if let Err(err) = eval_oblivious_linear_vec_batch4_simd(
         &simd_view,
         k_dim,
-        level_go_left,
-        simd_cond,
-        b_aux_buf,
-        phi_local,
+        tree.linear_tables.bounded_finite,
+        &level_go_left_batch4,
+        b_scratch_batch4,
+        &mut phi_locals,
         backend,
-    )
+    ) {
+        return Err((0, err));
+    }
+
+    for r in 0..4 {
+        let pl = &phi_locals[r];
+        let out_r = &mut out_rows[r];
+        for (lf, &gf_u32) in tree.local_to_global.iter().enumerate() {
+            let gf = gf_u32 as usize;
+            let base = lf * k_dim;
+            for k in 0..k_dim {
+                out_r[k * out_stride + gf] += pl[base + k];
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Evaluates a single foreground row on a multi-output (`V == K >= 2`) [`ObliviousTree`] with
+/// hoisted `backend` and compile-time `bounded_finite` fast path.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn eval_oblivious_linear_vec_with_backend<R: RowHandle>(
+    tree: &CompiledShapTree,
+    row: R,
+    b_aux: &mut [f64],
+    phi_local: &mut [f64],
+    out_stride: usize,
+    out_row: &mut [f64],
+    backend: KernelBackend,
+) -> Result<()> {
+    let u_t = tree.local_to_global.len();
+    if tree.max_depth == 0 || u_t == 0 {
+        return Ok(());
+    }
+    let CompiledTreeKind::Oblivious {
+        depth,
+        splits,
+        level_local_feat,
+        leaf_values,
+    } = &tree.kind
+    else {
+        unreachable!("eval_oblivious_linear_vec_with_backend requires Oblivious tree");
+    };
+    let mut level_go_left = [false; MAX_OBLIVIOUS_DEPTH];
+    eval_oblivious_levels_goes_left(splits, &tree.cat_bitsets, row, &mut level_go_left)?;
+    let k_dim = tree.leaf_dim;
+    let total_local = u_t * k_dim;
+    let pl = &mut phi_local[..total_local];
+    pl.fill(0.0);
+    let simd_view = ObliviousLinearSimdView {
+        depth: *depth,
+        level_local_feat,
+        leaf_values,
+        r_left: &tree.r_left,
+        r_right: &tree.r_right,
+        node_flags: &tree.linear_tables.node_flags,
+        hot_quad: &tree.linear_tables.hot_quad,
+        rep_offset: &tree.linear_tables.rep_offset,
+        rep_cold_quad: &tree.linear_tables.rep_cold_quad,
+    };
+    eval_oblivious_linear_vec_bounded_simd(
+        &simd_view,
+        k_dim,
+        tree.linear_tables.bounded_finite,
+        &level_go_left,
+        b_aux,
+        pl,
+        backend,
+    )?;
+    for (lf, &gf_u32) in tree.local_to_global.iter().enumerate() {
+        let gf = gf_u32 as usize;
+        let base = lf * k_dim;
+        for k in 0..k_dim {
+            out_row[k * out_stride + gf] += pl[base + k];
+        }
+    }
+    Ok(())
 }
 
 /// Dispatches exact scalar (`V == 1`) Gauss-Legendre Linear TreeSHAP for `tree` (`Flat` or
@@ -3432,7 +3801,12 @@ pub(crate) fn eval_tree_linear_dispatch_ref<const LOCAL_OUT: bool, R: RowHandle>
                 &view, row, &GL_32, cond, scratch, phi_out,
             ),
             _ => {
-                if let Some(rule) = dynamic_rule.filter(|r| r.u.len() == tree_nq) {
+                if let Some(rule) = tree
+                    .linear_tables
+                    .dynamic_rule
+                    .as_ref()
+                    .or_else(|| dynamic_rule.filter(|r| r.u.len() == tree_nq))
+                {
                     eval_tree_linear_dynamic::<LOCAL_OUT, R>(
                         &view, row, rule, cond, scratch, phi_out,
                     )
@@ -3465,7 +3839,12 @@ pub(crate) fn eval_tree_linear_dispatch_ref<const LOCAL_OUT: bool, R: RowHandle>
                 &view, row, &GL_32, cond, scratch, phi_out,
             ),
             _ => {
-                if let Some(rule) = dynamic_rule.filter(|r| r.u.len() == tree_nq) {
+                if let Some(rule) = tree
+                    .linear_tables
+                    .dynamic_rule
+                    .as_ref()
+                    .or_else(|| dynamic_rule.filter(|r| r.u.len() == tree_nq))
+                {
                     eval_tree_linear_dynamic::<LOCAL_OUT, R>(
                         &view, row, rule, cond, scratch, phi_out,
                     )
@@ -3599,7 +3978,12 @@ fn eval_tree_linear_vec_local_ref<R: RowHandle>(
                 phi_local,
             ),
             _ => {
-                if let Some(rule) = dynamic_rule.filter(|r| r.u.len() == tree_nq) {
+                if let Some(rule) = tree
+                    .linear_tables
+                    .dynamic_rule
+                    .as_ref()
+                    .or_else(|| dynamic_rule.filter(|r| r.u.len() == tree_nq))
+                {
                     eval_tree_linear_flat_vec_dynamic(
                         &view,
                         leaf_values,
@@ -3688,7 +4072,12 @@ fn eval_tree_linear_vec_local_ref<R: RowHandle>(
                 phi_local,
             ),
             _ => {
-                if let Some(rule) = dynamic_rule.filter(|r| r.u.len() == tree_nq) {
+                if let Some(rule) = tree
+                    .linear_tables
+                    .dynamic_rule
+                    .as_ref()
+                    .or_else(|| dynamic_rule.filter(|r| r.u.len() == tree_nq))
+                {
                     eval_tree_linear_flat_vec_dynamic(
                         &view,
                         leaf_values,
@@ -3859,8 +4248,6 @@ pub(crate) struct InteractionScratch {
     pub phi_uncond: Vec<f64>,
     pub phi_in: Vec<f64>,
     pub phi_out: Vec<f64>,
-    pub x_local: [f64; 64],
-    pub anc_lf: [usize; 65],
     pub anc_delta: Vec<f64>,
     pub go_left_cache: Vec<u8>,
     pub feat_o_cache: Vec<u64>,
@@ -3918,8 +4305,6 @@ impl InteractionScratch {
             } else {
                 vec![0.0_f64; local_cap]
             },
-            x_local: [0.0_f64; 64],
-            anc_lf: [0usize; 65],
             anc_delta: if all_fast {
                 Vec::new()
             } else {
@@ -5022,9 +5407,11 @@ fn eval_tree_interactions_fast_const<const NQ: usize, R: RowHandle>(
     let self_nested_mask = view.linear_tables.self_nested_mask;
     scratch.phi_uncond[..u_t].fill(0.0);
 
+    let mut x_local = [0.0_f64; 64];
     for (lf, &gf) in view.local_to_global.iter().enumerate() {
-        scratch.x_local[lf] = row.feature_f64(gf as usize);
+        x_local[lf] = row.feature_f64(gf as usize);
     }
+    let mut anc_lf = [0usize; 65];
 
     let p_root = rule.w;
     let mut b_root = [0.0_f64; NQ];
@@ -5040,8 +5427,8 @@ fn eval_tree_interactions_fast_const<const NQ: usize, R: RowHandle>(
             p,
             self_nested_mask: if u_t < 2 { u64::MAX } else { self_nested_mask },
             backend,
-            x_local: &scratch.x_local,
-            anc_gf: &mut scratch.anc_lf,
+            x_local: &x_local,
+            anc_gf: &mut anc_lf,
             anc_delta: &mut scratch.anc_delta,
             phi_uncond: &mut scratch.phi_uncond[..u_t],
             out_k,

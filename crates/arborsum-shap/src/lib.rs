@@ -21,9 +21,12 @@
 //!   unscaled-polynomial Path-Dependent TreeSHAP (Lundberg et al., 2020) with repeated-feature
 //!   `UNWIND + EXTEND`, immutable per-depth stack frames, and zero divisions by `zero_fraction`
 //!   (`z_k`).
-//! - **Conditioned Pairwise Interactions** ([`TreeShapExplainer::explain_interactions_block_into`]):
+//! - **Conditioned Pairwise Interactions** ([`TreeShapExplainer::explain_interactions_block_into`],
+//!   [`TreeShapExplainer::explain_interactions_block_with_workspace_into`],
+//!   [`TreeShapExplainer::allocate_interaction_workspace`]):
 //!   Symmetric `p x p` SHAP interaction matrices whose row sums equal main attributions and whose
-//!   grand sum plus bias recovers exact raw ensemble predictions.
+//!   grand sum plus bias recovers exact raw ensemble predictions, with strictly zero-heap-allocation
+//!   workspace execution across all tree geometries.
 //! - **Exact Interventional TreeSHAP & Empirical Background Cover**
 //!   ([`InterventionalTreeShapExplainer`], [`TreeShapExplainer::from_background_cover`]): Exact
 //!   interventional marginalization (`v_x(S) = (1 / M) sum_m f(x_S, z^(m)_{~S})`) and empirical

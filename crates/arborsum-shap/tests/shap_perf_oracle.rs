@@ -8,8 +8,9 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::alloc::System;
 
 use arborsum_core::{
-    ColMajorView, CsrView, FlatTree, LEAF_NODE_INDEX, PostTransform, RowBlockView, RowMajorView,
-    ThreadPool, TreeEnsemble, TreeNode, TreeNodeStat, Xoshiro256PlusPlus, canonicalize_f64,
+    ArborError, ColMajorView, CsrView, FlatTree, LEAF_NODE_INDEX, ObliviousLeafStat,
+    ObliviousSplit, ObliviousTree, PostTransform, RowBlockView, RowMajorView, ThreadPool,
+    TreeEnsemble, TreeNode, TreeNodeStat, Xoshiro256PlusPlus, canonicalize_f64,
 };
 use arborsum_shap::{ShapInteractionLayout, TreeShapAlgorithm, TreeShapConfig, TreeShapExplainer};
 
@@ -1548,6 +1549,947 @@ fn fast_inline_interactions_cache_line_tiling_zero_ulp_and_zero_alloc_oracle() {
     }
 }
 
+/// Builds a deterministic caterpillar `FlatTree` of exact depth `depth`.
+fn build_caterpillar_flat_tree(p: usize, depth: usize, seed: u64) -> FlatTree {
+    let mut rng = Xoshiro256PlusPlus::from_seed(seed);
+    let n_nodes = 2 * depth + 1;
+    let mut nodes = Vec::with_capacity(n_nodes);
+    let mut stats = Vec::with_capacity(n_nodes);
+    for d in 0..depth {
+        let idx = (2 * d) as u32;
+        nodes.push(TreeNode::numerical_split(
+            (d % p) as u32,
+            (rng.next_f64() - 0.5) * 2.0,
+            idx + 1,
+            idx + 2,
+            (d & 1) == 0,
+            d.min(255) as u8,
+        ));
+        stats.push(TreeNodeStat {
+            sum_hess: 1.0,
+            base_value: 0.0,
+            split_gain: 0.2,
+            sample_count: 1,
+            parent: if d == 0 { LEAF_NODE_INDEX } else { idx - 2 },
+        });
+        let lv = (rng.next_f64() - 0.5) * 2.0;
+        let sh = 1.0 + rng.next_f64() * 8.0;
+        nodes.push(TreeNode::leaf(lv, d as u32, (d + 1).min(255) as u8));
+        stats.push(TreeNodeStat {
+            sum_hess: sh,
+            base_value: lv,
+            split_gain: 0.0,
+            sample_count: 5,
+            parent: idx,
+        });
+    }
+    let last_lv = (rng.next_f64() - 0.5) * 2.0;
+    nodes.push(TreeNode::leaf(last_lv, depth as u32, depth.min(255) as u8));
+    stats.push(TreeNodeStat {
+        sum_hess: 3.0,
+        base_value: last_lv,
+        split_gain: 0.0,
+        sample_count: 3,
+        parent: (2 * (depth - 1)) as u32,
+    });
+    for i in (0..n_nodes).rev() {
+        if !nodes[i].is_leaf() {
+            let lc = nodes[i].left_child as usize;
+            let rc = nodes[i].right_child() as usize;
+            stats[i].sum_hess = stats[lc].sum_hess + stats[rc].sum_hess;
+            stats[i].sample_count = stats[lc].sample_count + stats[rc].sample_count;
+        }
+    }
+    FlatTree::try_new(p, &nodes, Some(stats), Vec::new()).expect("caterpillar")
+}
+
+/// Builds a deterministic `ObliviousTree` of depth `depth` and `leaf_dim` outputs (optionally with
+/// repeated features across levels).
+fn build_test_oblivious_tree(
+    rng: &mut Xoshiro256PlusPlus,
+    p: usize,
+    depth: usize,
+    leaf_dim: usize,
+    repeat_feats: bool,
+) -> ObliviousTree {
+    let mut splits = Vec::with_capacity(depth);
+    for d in 0..depth {
+        let feat = if repeat_feats {
+            (d % 3.min(p)) as u32
+        } else {
+            (d % p) as u32
+        };
+        let thr = (rng.next_f64() - 0.5) * 2.0;
+        splits.push(ObliviousSplit::numerical(feat, thr, (d & 1) == 0));
+    }
+    let n_leaves = 1usize << depth;
+    let mut leaf_values = Vec::with_capacity(n_leaves * leaf_dim);
+    let mut stats = Vec::with_capacity(n_leaves);
+    for _ in 0..n_leaves {
+        for _ in 0..leaf_dim {
+            leaf_values.push((rng.next_f64() - 0.5) * 3.0);
+        }
+        let sh = 1.0 + rng.next_f64() * 10.0;
+        stats.push(ObliviousLeafStat {
+            sum_hess: sh,
+            sample_count: sh as u32 + 1,
+        });
+    }
+    ObliviousTree::try_new(
+        p,
+        &splits,
+        &leaf_values,
+        leaf_dim as u32,
+        Vec::new(),
+        Some(stats),
+        None,
+    )
+    .expect("oblivious tree")
+}
+
+/// Builds a deterministic multi-output `VectorLeaf` `FlatTree` (`leaf_dim == k_dim >= 2`).
+fn build_vector_flat_tree(
+    rng: &mut Xoshiro256PlusPlus,
+    p: usize,
+    depth: usize,
+    k_dim: usize,
+) -> FlatTree {
+    let n_internal = (1usize << depth) - 1;
+    let n_leaves = 1usize << depth;
+    let n_nodes = n_internal + n_leaves;
+    let mut nodes = Vec::with_capacity(n_nodes);
+    let mut stats = vec![stat(0.0, LEAF_NODE_INDEX); n_nodes];
+    let mut leaf_values = Vec::with_capacity(n_leaves * k_dim);
+    for (u, st_slot) in stats.iter_mut().enumerate().take(n_nodes) {
+        let d = (usize::BITS - (u + 1).leading_zeros() - 1) as u8;
+        let parent = if u == 0 {
+            LEAF_NODE_INDEX
+        } else {
+            ((u - 1) / 2) as u32
+        };
+        if u < n_internal {
+            nodes.push(TreeNode::numerical_split(
+                (u % p) as u32,
+                (rng.next_f64() - 0.5) * 2.0,
+                (2 * u + 1) as u32,
+                (2 * u + 2) as u32,
+                (u & 1) == 0,
+                d,
+            ));
+            st_slot.parent = parent;
+        } else {
+            let lid = (u - n_internal) as u32;
+            nodes.push(TreeNode::leaf(0.0, lid, d));
+            for _ in 0..k_dim {
+                leaf_values.push((rng.next_f64() - 0.5) * 2.5);
+            }
+            *st_slot = stat(1.0 + rng.next_f64() * 8.0, parent);
+        }
+    }
+    for u in (0..n_internal).rev() {
+        stats[u].sum_hess = stats[2 * u + 1].sum_hess + stats[2 * u + 2].sum_hess;
+    }
+    FlatTree::try_new_vector(
+        p,
+        &nodes,
+        k_dim as u32,
+        Some(&leaf_values),
+        Some(stats),
+        Vec::new(),
+    )
+    .expect("vector flat tree")
+}
+
+/// Spec-6B-5 Breakthrough 1 verification:
+/// - `CountingAllocator == (0, 0)` on `explain_interactions_block_with_workspace_into` (1T & 4T),
+///   `explain_interactions_block_seq_with_workspace_into`, and `explain_interactions_row_f32_into`
+///   across small inline trees, large `max_internal_nodes = 140 > 128` trees, categorical splits,
+///   `ObliviousTree` (scalar & `K = 3`), `VectorLeaf` `FlatTree` (`K = 3`), AND heterogeneous
+///   deep `d = 68` + `d = 72` trees (`nq = 34` and `nq = 36` in the same ensemble!).
+/// - `validate_interaction_workspace` rejection contracts.
+fn wp6b5_interaction_workspace_zero_alloc_and_heterogeneous_deep_trees() {
+    let mut rng = Xoshiro256PlusPlus::from_seed(0x6B51_CAFE);
+    let pool1 = ThreadPool::new(1).expect("p1");
+    let pool4 = ThreadPool::new(4).expect("p4");
+
+    // Helper: assert `(0, 0)` allocs/reallocs on seq_with_workspace, 1T with_workspace, 4T with_workspace
+    // and exact 0-ULP parity across seq == 1T == 4T == single row.
+    let check_zero_alloc_interactions = |label: &str,
+                                         exp: &TreeShapExplainer,
+                                         x_f64: &[f64],
+                                         n_rows: usize| {
+        let p = exp.n_features();
+        let k_out = exp.num_outputs();
+        let row_stride = k_out * (p * p + 1);
+        let x_f32: Vec<f32> = x_f64.iter().map(|&v| v as f32).collect();
+        let view64 = RowMajorView::try_new(x_f64, n_rows, p).expect("v64");
+        let view32 = RowMajorView::try_new(&x_f32, n_rows, p).expect("v32");
+
+        let mut ws = exp
+            .allocate_interaction_workspace(4)
+            .expect("alloc inter ws");
+        let mut out_seq = vec![0.0_f64; n_rows * row_stride];
+        let mut out_1t = vec![0.0_f64; n_rows * row_stride];
+        let mut out_4t = vec![0.0_f64; n_rows * row_stride];
+        let mut out_f32_4t = vec![0.0_f64; n_rows * row_stride];
+
+        // Warm up thread pool before enabling CountingAllocator.
+        exp.explain_interactions_block_with_workspace_into(
+            view64.into(),
+            &mut out_4t,
+            &mut ws,
+            &pool4,
+        )
+        .expect("warmup");
+
+        ALLOC_CALLS.store(0, Ordering::SeqCst);
+        REALLOC_CALLS.store(0, Ordering::SeqCst);
+        TRACKING.store(true, Ordering::SeqCst);
+        exp.explain_interactions_block_seq_with_workspace_into(
+            view64.into(),
+            &mut out_seq,
+            &mut ws,
+        )
+        .expect("seq ws");
+        exp.explain_interactions_block_with_workspace_into(
+            view64.into(),
+            &mut out_1t,
+            &mut ws,
+            &pool1,
+        )
+        .expect("1t ws");
+        exp.explain_interactions_block_with_workspace_into(
+            view64.into(),
+            &mut out_4t,
+            &mut ws,
+            &pool4,
+        )
+        .expect("4t ws");
+        exp.explain_interactions_block_with_workspace_into(
+            view32.into(),
+            &mut out_f32_4t,
+            &mut ws,
+            &pool4,
+        )
+        .expect("f32 4t ws");
+        TRACKING.store(false, Ordering::SeqCst);
+
+        assert_eq!(
+            (
+                ALLOC_CALLS.load(Ordering::SeqCst),
+                REALLOC_CALLS.load(Ordering::SeqCst)
+            ),
+            (0, 0),
+            "{label}: explain_interactions_*_with_workspace_into must perform zero heap allocations"
+        );
+
+        for i in 0..out_seq.len() {
+            assert_eq!(
+                out_seq[i].to_bits(),
+                out_1t[i].to_bits(),
+                "{label}: seq != 1T at {i}"
+            );
+            assert_eq!(
+                out_seq[i].to_bits(),
+                out_4t[i].to_bits(),
+                "{label}: seq != 4T at {i}"
+            );
+        }
+
+        // Verify `explain_interactions_row_f32_into` matches batch `f32` row 0 bit-for-bit!
+        let mut single_f32 = vec![0.0_f64; row_stride];
+        exp.explain_interactions_row_f32_into(&x_f32[..p], &mut single_f32)
+            .expect("single f32");
+        for j in 0..row_stride {
+            assert_eq!(
+                single_f32[j].to_bits(),
+                out_f32_4t[j].to_bits(),
+                "{label}: single_f32 != batch_f32 at {j}"
+            );
+        }
+    };
+
+    // 1. Small inline fast trees (`max_internal_nodes <= 128`) + zero-alloc `explain_interactions_row_f32_into`.
+    let fast_ens = {
+        let p = 8usize;
+        let t1 = build_sandwich_self_nested_tree(p, 1.0);
+        let t2 = build_caterpillar_flat_tree(p, 6, 0x1111);
+        TreeEnsemble::try_new(p, vec![0.25], PostTransform::Identity, vec![t1, t2]).expect("fast")
+    };
+    let fast_exp = TreeShapExplainer::new(
+        &fast_ens,
+        TreeShapConfig::new().with_algorithm(TreeShapAlgorithm::Linear),
+    )
+    .expect("fast exp");
+    let x_fast: Vec<f64> = (0..32 * 8).map(|_| (rng.next_f64() - 0.5) * 3.0).collect();
+    check_zero_alloc_interactions("small_inline_fast", &fast_exp, &x_fast, 32);
+    {
+        let x_row_f32: [f32; 8] = [0.1, -0.5, 0.25, 1.1, -0.9, 0.0, 0.4, -0.2];
+        let mut out_row = [0.0_f64; 8 * 8 + 1];
+        ALLOC_CALLS.store(0, Ordering::SeqCst);
+        REALLOC_CALLS.store(0, Ordering::SeqCst);
+        TRACKING.store(true, Ordering::SeqCst);
+        fast_exp
+            .explain_interactions_row_f32_into(&x_row_f32, &mut out_row)
+            .expect("fast single f32");
+        TRACKING.store(false, Ordering::SeqCst);
+        assert_eq!(
+            (
+                ALLOC_CALLS.load(Ordering::SeqCst),
+                REALLOC_CALLS.load(Ordering::SeqCst)
+            ),
+            (0, 0),
+            "explain_interactions_row_f32_into on fast inline path must perform zero heap allocations"
+        );
+    }
+
+    // 2. Large/general tree (`max_internal_nodes = 140 > 128`).
+    let large_ens = {
+        let p = 12usize;
+        let n_internal = 140usize;
+        let n_nodes = 2 * n_internal + 1;
+        let mut nodes = Vec::with_capacity(n_nodes);
+        let mut parents = vec![LEAF_NODE_INDEX; n_nodes];
+        let mut depths = vec![0usize; n_nodes];
+        for i in 0..n_internal {
+            let lc = 2 * i + 1;
+            let rc = 2 * i + 2;
+            parents[lc] = i as u32;
+            parents[rc] = i as u32;
+            depths[lc] = depths[i] + 1;
+            depths[rc] = depths[i] + 1;
+            nodes.push(TreeNode::numerical_split(
+                (i % p) as u32,
+                ((i % 7) as f64 - 3.0) * 0.25,
+                lc as u32,
+                rc as u32,
+                (i & 1) == 0,
+                depths[i] as u8,
+            ));
+        }
+        for (i, &dep) in depths.iter().enumerate().take(n_nodes).skip(n_internal) {
+            nodes.push(TreeNode::leaf(
+                ((i as f64) * 0.23).sin(),
+                (i - n_internal) as u32,
+                dep as u8,
+            ));
+        }
+        let mut hess = vec![1.0_f64; n_nodes];
+        for i in (0..n_nodes).rev() {
+            if !nodes[i].is_leaf() {
+                hess[i] =
+                    hess[nodes[i].left_child as usize] + hess[nodes[i].right_child() as usize];
+            }
+        }
+        let stats: Vec<TreeNodeStat> = (0..n_nodes).map(|i| stat(hess[i], parents[i])).collect();
+        let tree = FlatTree::try_new(p, &nodes, Some(stats), Vec::new()).expect("large");
+        TreeEnsemble::try_new(p, vec![0.1], PostTransform::Identity, vec![tree]).expect("large ens")
+    };
+    let large_exp = TreeShapExplainer::new(
+        &large_ens,
+        TreeShapConfig::new().with_algorithm(TreeShapAlgorithm::Linear),
+    )
+    .expect("large exp");
+    let x_large: Vec<f64> = (0..24 * 12).map(|_| (rng.next_f64() - 0.5) * 2.0).collect();
+    check_zero_alloc_interactions("large_140_nodes", &large_exp, &x_large, 24);
+
+    // 3. Categorical splits (`CAT_RIGHT_BITSET` + `STRICT_LT` + `ZERO_AS_MISSING`).
+    let cat_ens = {
+        let p = 8usize;
+        let t = build_non_self_nested_opposite_branch_tree(p, 1.0, 1.0, 2.0);
+        TreeEnsemble::try_new(p, vec![-0.5], PostTransform::Identity, vec![t]).expect("cat ens")
+    };
+    let cat_exp = TreeShapExplainer::new(
+        &cat_ens,
+        TreeShapConfig::new().with_algorithm(TreeShapAlgorithm::Linear),
+    )
+    .expect("cat exp");
+    let mut x_cat = vec![0.0_f64; 24 * 8];
+    for r in 0..24 {
+        for c in 0..8 {
+            x_cat[r * 8 + c] = if c == 6 {
+                (r % 4) as f64
+            } else {
+                (rng.next_f64() - 0.5) * 3.0
+            };
+        }
+    }
+    check_zero_alloc_interactions("categorical_general", &cat_exp, &x_cat, 24);
+
+    // 4. ObliviousTree scalar & VectorLeaf K = 3.
+    let obl_s_ens = TreeEnsemble::from_oblivious(
+        8,
+        vec![0.0],
+        PostTransform::Identity,
+        1,
+        vec![
+            build_test_oblivious_tree(&mut rng, 8, 5, 1, false),
+            build_test_oblivious_tree(&mut rng, 8, 5, 1, true),
+        ],
+    )
+    .expect("obl s");
+    let obl_s_exp = TreeShapExplainer::new(
+        &obl_s_ens,
+        TreeShapConfig::new().with_algorithm(TreeShapAlgorithm::Linear),
+    )
+    .expect("obl s exp");
+    check_zero_alloc_interactions("oblivious_scalar", &obl_s_exp, &x_fast, 32);
+
+    let obl_v_ens = TreeEnsemble::from_oblivious(
+        8,
+        vec![0.1, -0.2, 0.3],
+        PostTransform::Identity,
+        3,
+        vec![
+            build_test_oblivious_tree(&mut rng, 8, 5, 3, false),
+            build_test_oblivious_tree(&mut rng, 8, 4, 3, true),
+        ],
+    )
+    .expect("obl v");
+    let obl_v_exp = TreeShapExplainer::new(
+        &obl_v_ens,
+        TreeShapConfig::new().with_algorithm(TreeShapAlgorithm::Linear),
+    )
+    .expect("obl v exp");
+    check_zero_alloc_interactions("oblivious_vector_k3", &obl_v_exp, &x_fast[..24 * 8], 24);
+
+    // 5. VectorLeaf FlatTree K = 3.
+    let flat_v_ens = TreeEnsemble::try_new_with_leaf_dim(
+        8,
+        vec![0.2, 0.0, -0.3],
+        PostTransform::Identity,
+        3,
+        vec![
+            build_vector_flat_tree(&mut rng, 8, 4, 3),
+            build_vector_flat_tree(&mut rng, 8, 3, 3),
+        ],
+    )
+    .expect("flat v");
+    let flat_v_exp = TreeShapExplainer::new(
+        &flat_v_ens,
+        TreeShapConfig::new().with_algorithm(TreeShapAlgorithm::Linear),
+    )
+    .expect("flat v exp");
+    check_zero_alloc_interactions("flat_vector_k3", &flat_v_exp, &x_fast[..24 * 8], 24);
+
+    // 6. HETEROGENEOUS DEEP TREES (`d = 68` -> `nq = 34` AND `d = 72` -> `nq = 36` in the SAME ensemble!):
+    //    Verifies `LinearEdgeTables::dynamic_rule` eliminates the hidden per-row `DynamicGlRule`
+    //    allocation in BOTH `explain_block_with_workspace_into` AND `explain_interactions_block_with_workspace_into`!
+    {
+        let p = 8usize;
+        let t68 = build_caterpillar_flat_tree(p, 68, 0x6800);
+        let t72 = build_caterpillar_flat_tree(p, 72, 0x7200);
+        let het_ens = TreeEnsemble::try_new(p, vec![0.5], PostTransform::Identity, vec![t68, t72])
+            .expect("het deep ens");
+        let het_lin = TreeShapExplainer::new(
+            &het_ens,
+            TreeShapConfig::new().with_algorithm(TreeShapAlgorithm::Linear),
+        )
+        .expect("het lin");
+        let het_pd = TreeShapExplainer::new(
+            &het_ens,
+            TreeShapConfig::new().with_algorithm(TreeShapAlgorithm::PathDependent),
+        )
+        .expect("het pd");
+
+        let n_rows = 12usize;
+        let x_het: Vec<f64> = (0..n_rows * p)
+            .map(|_| (rng.next_f64() - 0.5) * 2.0)
+            .collect();
+        let view_het = RowMajorView::try_new(&x_het, n_rows, p).expect("het view");
+
+        // Zero-alloc main SHAP on heterogeneous deep trees!
+        let mut ws_main = het_lin.allocate_workspace(4).expect("het main ws");
+        let mut out_lin = vec![0.0_f64; n_rows * (p + 1)];
+        let mut out_pd = vec![0.0_f64; n_rows * (p + 1)];
+        het_lin
+            .explain_block_with_workspace_into(view_het.into(), &mut out_lin, &mut ws_main, &pool4)
+            .expect("warmup het main");
+        ALLOC_CALLS.store(0, Ordering::SeqCst);
+        REALLOC_CALLS.store(0, Ordering::SeqCst);
+        TRACKING.store(true, Ordering::SeqCst);
+        het_lin
+            .explain_block_with_workspace_into(view_het.into(), &mut out_lin, &mut ws_main, &pool4)
+            .expect("het main zero alloc");
+        TRACKING.store(false, Ordering::SeqCst);
+        assert_eq!(
+            (
+                ALLOC_CALLS.load(Ordering::SeqCst),
+                REALLOC_CALLS.load(Ordering::SeqCst)
+            ),
+            (0, 0),
+            "heterogeneous d=68+d=72 Linear main SHAP must perform zero heap allocations"
+        );
+        het_pd
+            .explain_block_into(view_het.into(), &mut out_pd, &pool1)
+            .expect("het pd");
+        for i in 0..out_lin.len() {
+            assert!(
+                (out_lin[i] - out_pd[i]).abs() <= 1e-10,
+                "het d=68+d=72 Linear vs PD mismatch at {i}: {} vs {}",
+                out_lin[i],
+                out_pd[i]
+            );
+        }
+
+        // Zero-alloc pairwise interactions on heterogeneous deep trees!
+        check_zero_alloc_interactions("heterogeneous_d68_d72", &het_lin, &x_het, n_rows);
+    }
+
+    // 7. `validate_interaction_workspace` rejection contracts.
+    {
+        let p = 8usize;
+        let view = RowMajorView::try_new(&x_fast[..4 * p], 4, p).expect("v");
+        let mut out = vec![0.0_f64; 4 * (p * p + 1)];
+
+        // (a) Non-interaction workspace (from `allocate_workspace`) rejected with `InvalidData`.
+        let mut main_ws = fast_exp.allocate_workspace(4).expect("main ws");
+        assert!(matches!(
+            fast_exp.explain_interactions_block_with_workspace_into(
+                view.into(),
+                &mut out,
+                &mut main_ws,
+                &pool4
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert!(matches!(
+            fast_exp.explain_interactions_block_seq_with_workspace_into(
+                view.into(),
+                &mut out,
+                &mut main_ws
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+
+        // (b) Undersized `max_threads` rejected with `ShapeMismatch`.
+        let mut ws_1t = fast_exp.allocate_interaction_workspace(1).expect("ws 1t");
+        assert!(matches!(
+            fast_exp.explain_interactions_block_with_workspace_into(
+                view.into(),
+                &mut out,
+                &mut ws_1t,
+                &pool4
+            ),
+            Err(ArborError::ShapeMismatch {
+                expected: 4,
+                actual: 1,
+                ..
+            })
+        ));
+
+        // (c) Mismatched `n_features` / `num_outputs` rejected with `InvalidData`.
+        let mut ws_large = large_exp
+            .allocate_interaction_workspace(4)
+            .expect("ws large");
+        assert!(matches!(
+            fast_exp.explain_interactions_block_with_workspace_into(
+                view.into(),
+                &mut out,
+                &mut ws_large,
+                &pool4
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+        let mut ws_vec = obl_v_exp.allocate_interaction_workspace(4).expect("ws vec");
+        assert!(matches!(
+            fast_exp.explain_interactions_block_with_workspace_into(
+                view.into(),
+                &mut out,
+                &mut ws_vec,
+                &pool4
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+
+        // (d) `all_fast_inter` workspace passed to general (categorical) explainer rejected with `InvalidData`.
+        let mut ws_fast = fast_exp.allocate_interaction_workspace(4).expect("ws fast");
+        assert!(matches!(
+            cat_exp.explain_interactions_block_with_workspace_into(
+                view.into(),
+                &mut out,
+                &mut ws_fast,
+                &pool4
+            ),
+            Err(ArborError::InvalidData { .. })
+        ));
+    }
+}
+
+/// Spec-6B-5 Breakthrough 3 verification:
+/// `0`-ULP `single_row == seq == batch_1t == batch_4t == batch_8t` across ALL batch tail sizes
+/// `{1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 63, 64, 65, 256}` for:
+/// - `Linear` scalar `FlatTree` (`NQ in {1, 2, 4, 8}`)
+/// - `Linear` `Oblivious(6) VectorLeaf K=7` (**S8 Canary 4** — preserving exact `0`-ULP parity!)
+/// - `PathDependent` scalar `FlatTree` (with & without repeated features)
+/// - `PathDependent` scalar `Oblivious(6)`
+/// - `PathDependent` `Oblivious(6) VectorLeaf K=7`
+/// - `Interactions` (`f32` & `f64`).
+fn wp6b5_batch4_batch8_tail_sizes_zero_ulp_and_s8_canary4() {
+    let mut rng = Xoshiro256PlusPlus::from_seed(0x6B53_BEEF);
+    let pool1 = ThreadPool::new(1).expect("p1");
+    let pool4 = ThreadPool::new(4).expect("p4");
+    let pool8 = ThreadPool::new(8).expect("p8");
+    let batch_sizes = [1usize, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 63, 64, 65, 256];
+
+    // 1. Scalar FlatTree ensemble spanning NQ in {1, 2, 4, 8} (depths 2, 4, 7, 14) with repeats.
+    let p_flat = 10usize;
+    let flat_trees = vec![
+        build_caterpillar_flat_tree(p_flat, 2, 0xA001),
+        build_caterpillar_flat_tree(p_flat, 4, 0xA002),
+        build_caterpillar_flat_tree(p_flat, 7, 0xA003),
+        build_caterpillar_flat_tree(p_flat, 14, 0xA004),
+        build_sandwich_self_nested_tree(p_flat, 1.0),
+    ];
+    let flat_ens = TreeEnsemble::try_new(p_flat, vec![0.125], PostTransform::Identity, flat_trees)
+        .expect("flat ens");
+    let flat_lin = TreeShapExplainer::new(
+        &flat_ens,
+        TreeShapConfig::new().with_algorithm(TreeShapAlgorithm::Linear),
+    )
+    .expect("flat lin");
+    let flat_pd = TreeShapExplainer::new(
+        &flat_ens,
+        TreeShapConfig::new().with_algorithm(TreeShapAlgorithm::PathDependent),
+    )
+    .expect("flat pd");
+    let mut ws_fl = flat_lin.allocate_workspace(8).expect("ws fl");
+    let mut ws_fp = flat_pd.allocate_workspace(8).expect("ws fp");
+    let mut ws_fi = flat_lin.allocate_interaction_workspace(8).expect("ws fi");
+
+    // 2. S8 Canary 4: `Oblivious(6) VectorLeaf K = 7` (both Linear and PathDependent).
+    let p_obl = 12usize;
+    let k_can = 7usize;
+    let obl_vl_trees: Vec<ObliviousTree> = (0..6)
+        .map(|i| build_test_oblivious_tree(&mut rng, p_obl, 6, k_can, i % 2 == 1))
+        .collect();
+    let obl_vl_ens = TreeEnsemble::from_oblivious(
+        p_obl,
+        vec![0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7],
+        PostTransform::Identity,
+        k_can as u32,
+        obl_vl_trees,
+    )
+    .expect("s8 canary 4 ens");
+    let obl_vl_lin = TreeShapExplainer::new(
+        &obl_vl_ens,
+        TreeShapConfig::new().with_algorithm(TreeShapAlgorithm::Linear),
+    )
+    .expect("s8 canary 4 lin");
+    let obl_vl_pd = TreeShapExplainer::new(
+        &obl_vl_ens,
+        TreeShapConfig::new().with_algorithm(TreeShapAlgorithm::PathDependent),
+    )
+    .expect("s8 canary 4 pd");
+    let mut ws_ovl = obl_vl_lin.allocate_workspace(8).expect("ws ovl");
+    let mut ws_ovp = obl_vl_pd.allocate_workspace(8).expect("ws ovp");
+
+    // 3. Scalar Oblivious(6) PathDependent & Linear.
+    let obl_s_trees: Vec<ObliviousTree> = (0..6)
+        .map(|i| build_test_oblivious_tree(&mut rng, p_obl, 6, 1, i % 2 == 1))
+        .collect();
+    let obl_s_ens =
+        TreeEnsemble::from_oblivious(p_obl, vec![-0.25], PostTransform::Identity, 1, obl_s_trees)
+            .expect("obl s ens");
+    let obl_s_pd = TreeShapExplainer::new(
+        &obl_s_ens,
+        TreeShapConfig::new().with_algorithm(TreeShapAlgorithm::PathDependent),
+    )
+    .expect("obl s pd");
+    let mut ws_osp = obl_s_pd.allocate_workspace(8).expect("ws osp");
+
+    // Generate max-sized 256-row matrices once.
+    let x_flat_256: Vec<f64> = (0..256 * p_flat)
+        .map(|i| {
+            if i % 31 == 0 {
+                f64::NAN
+            } else {
+                (rng.next_f64() - 0.5) * 4.0
+            }
+        })
+        .collect();
+    let x_flat_f32_256: Vec<f32> = x_flat_256.iter().map(|&v| v as f32).collect();
+    let x_obl_256: Vec<f64> = (0..256 * p_obl)
+        .map(|i| {
+            if i % 37 == 0 {
+                f64::NAN
+            } else {
+                (rng.next_f64() - 0.5) * 4.0
+            }
+        })
+        .collect();
+
+    for &n_rows in &batch_sizes {
+        let vf = RowMajorView::try_new(&x_flat_256[..n_rows * p_flat], n_rows, p_flat).expect("vf");
+        let vf32 = RowMajorView::try_new(&x_flat_f32_256[..n_rows * p_flat], n_rows, p_flat)
+            .expect("vf32");
+        let vo = RowMajorView::try_new(&x_obl_256[..n_rows * p_obl], n_rows, p_obl).expect("vo");
+
+        // (a) FlatTree Linear (4-row SIMD batch4 + remainder)
+        {
+            let stride = p_flat + 1;
+            let mut o1 = vec![0.0_f64; n_rows * stride];
+            let mut o4 = vec![0.0_f64; n_rows * stride];
+            let mut o8 = vec![0.0_f64; n_rows * stride];
+            flat_lin
+                .explain_block_with_workspace_into(vf.into(), &mut o1, &mut ws_fl, &pool1)
+                .expect("fl 1t");
+            flat_lin
+                .explain_block_with_workspace_into(vf.into(), &mut o4, &mut ws_fl, &pool4)
+                .expect("fl 4t");
+            flat_lin
+                .explain_block_with_workspace_into(vf.into(), &mut o8, &mut ws_fl, &pool8)
+                .expect("fl 8t");
+            for i in 0..o1.len() {
+                assert_eq!(
+                    o1[i].to_bits(),
+                    o4[i].to_bits(),
+                    "fl 1T!=4T n={n_rows} i={i}"
+                );
+                assert_eq!(
+                    o1[i].to_bits(),
+                    o8[i].to_bits(),
+                    "fl 1T!=8T n={n_rows} i={i}"
+                );
+            }
+            let mut single = vec![0.0_f64; stride];
+            for r in [0usize, n_rows / 2, n_rows - 1] {
+                flat_lin
+                    .explain_row_f64_into(&x_flat_256[r * p_flat..(r + 1) * p_flat], &mut single)
+                    .expect("fl single");
+                for j in 0..stride {
+                    assert_eq!(
+                        single[j].to_bits(),
+                        o8[r * stride + j].to_bits(),
+                        "fl single!=8T n={n_rows} r={r} j={j}"
+                    );
+                }
+            }
+        }
+
+        // (b) FlatTree PathDependent (8-row batch8 + remainder)
+        {
+            let stride = p_flat + 1;
+            let mut o1 = vec![0.0_f64; n_rows * stride];
+            let mut o4 = vec![0.0_f64; n_rows * stride];
+            let mut o8 = vec![0.0_f64; n_rows * stride];
+            flat_pd
+                .explain_block_with_workspace_into(vf.into(), &mut o1, &mut ws_fp, &pool1)
+                .expect("fp 1t");
+            flat_pd
+                .explain_block_with_workspace_into(vf.into(), &mut o4, &mut ws_fp, &pool4)
+                .expect("fp 4t");
+            flat_pd
+                .explain_block_with_workspace_into(vf.into(), &mut o8, &mut ws_fp, &pool8)
+                .expect("fp 8t");
+            for i in 0..o1.len() {
+                assert_eq!(
+                    o1[i].to_bits(),
+                    o4[i].to_bits(),
+                    "fp 1T!=4T n={n_rows} i={i}"
+                );
+                assert_eq!(
+                    o1[i].to_bits(),
+                    o8[i].to_bits(),
+                    "fp 1T!=8T n={n_rows} i={i}"
+                );
+            }
+            let mut single = vec![0.0_f64; stride];
+            for r in [0usize, n_rows / 2, n_rows - 1] {
+                flat_pd
+                    .explain_row_f64_into(&x_flat_256[r * p_flat..(r + 1) * p_flat], &mut single)
+                    .expect("fp single");
+                for j in 0..stride {
+                    assert_eq!(
+                        single[j].to_bits(),
+                        o8[r * stride + j].to_bits(),
+                        "fp single!=8T n={n_rows} r={r} j={j}"
+                    );
+                }
+            }
+        }
+
+        // (c) S8 Canary 4: Oblivious(6) VectorLeaf K=7 Linear (K_PAD=8 ZMM batch4 + remainder) & PathDependent (batch8 + remainder)
+        {
+            let row_stride = k_can * (p_obl + 1);
+            let mut ol1 = vec![0.0_f64; n_rows * row_stride];
+            let mut ol4 = vec![0.0_f64; n_rows * row_stride];
+            let mut ol8 = vec![0.0_f64; n_rows * row_stride];
+            let mut op1 = vec![0.0_f64; n_rows * row_stride];
+            let mut op4 = vec![0.0_f64; n_rows * row_stride];
+            let mut op8 = vec![0.0_f64; n_rows * row_stride];
+            obl_vl_lin
+                .explain_block_with_workspace_into(vo.into(), &mut ol1, &mut ws_ovl, &pool1)
+                .expect("ovl 1t");
+            obl_vl_lin
+                .explain_block_with_workspace_into(vo.into(), &mut ol4, &mut ws_ovl, &pool4)
+                .expect("ovl 4t");
+            obl_vl_lin
+                .explain_block_with_workspace_into(vo.into(), &mut ol8, &mut ws_ovl, &pool8)
+                .expect("ovl 8t");
+            obl_vl_pd
+                .explain_block_with_workspace_into(vo.into(), &mut op1, &mut ws_ovp, &pool1)
+                .expect("ovp 1t");
+            obl_vl_pd
+                .explain_block_with_workspace_into(vo.into(), &mut op4, &mut ws_ovp, &pool4)
+                .expect("ovp 4t");
+            obl_vl_pd
+                .explain_block_with_workspace_into(vo.into(), &mut op8, &mut ws_ovp, &pool8)
+                .expect("ovp 8t");
+            for i in 0..ol1.len() {
+                assert_eq!(
+                    ol1[i].to_bits(),
+                    ol4[i].to_bits(),
+                    "canary4 lin 1T!=4T n={n_rows} i={i}"
+                );
+                assert_eq!(
+                    ol1[i].to_bits(),
+                    ol8[i].to_bits(),
+                    "canary4 lin 1T!=8T n={n_rows} i={i}"
+                );
+                assert_eq!(
+                    op1[i].to_bits(),
+                    op4[i].to_bits(),
+                    "canary4 pd 1T!=4T n={n_rows} i={i}"
+                );
+                assert_eq!(
+                    op1[i].to_bits(),
+                    op8[i].to_bits(),
+                    "canary4 pd 1T!=8T n={n_rows} i={i}"
+                );
+                assert!(
+                    (ol8[i] - op8[i]).abs() <= 1e-11,
+                    "canary4 lin!=pd n={n_rows} i={i}: {} vs {}",
+                    ol8[i],
+                    op8[i]
+                );
+            }
+            let mut single_l = vec![0.0_f64; row_stride];
+            let mut single_p = vec![0.0_f64; row_stride];
+            for r in [0usize, n_rows / 2, n_rows - 1] {
+                let row = &x_obl_256[r * p_obl..(r + 1) * p_obl];
+                obl_vl_lin
+                    .explain_row_f64_into(row, &mut single_l)
+                    .expect("ovl single");
+                obl_vl_pd
+                    .explain_row_f64_into(row, &mut single_p)
+                    .expect("ovp single");
+                for j in 0..row_stride {
+                    assert_eq!(
+                        single_l[j].to_bits(),
+                        ol8[r * row_stride + j].to_bits(),
+                        "canary4 lin single!=8T n={n_rows} r={r} j={j}"
+                    );
+                    assert_eq!(
+                        single_p[j].to_bits(),
+                        op8[r * row_stride + j].to_bits(),
+                        "canary4 pd single!=8T n={n_rows} r={r} j={j}"
+                    );
+                }
+            }
+        }
+
+        // (d) Scalar Oblivious(6) PathDependent (8-row batch8 + remainder)
+        {
+            let stride = p_obl + 1;
+            let mut o1 = vec![0.0_f64; n_rows * stride];
+            let mut o4 = vec![0.0_f64; n_rows * stride];
+            let mut o8 = vec![0.0_f64; n_rows * stride];
+            obl_s_pd
+                .explain_block_with_workspace_into(vo.into(), &mut o1, &mut ws_osp, &pool1)
+                .expect("osp 1t");
+            obl_s_pd
+                .explain_block_with_workspace_into(vo.into(), &mut o4, &mut ws_osp, &pool4)
+                .expect("osp 4t");
+            obl_s_pd
+                .explain_block_with_workspace_into(vo.into(), &mut o8, &mut ws_osp, &pool8)
+                .expect("osp 8t");
+            for i in 0..o1.len() {
+                assert_eq!(
+                    o1[i].to_bits(),
+                    o4[i].to_bits(),
+                    "osp 1T!=4T n={n_rows} i={i}"
+                );
+                assert_eq!(
+                    o1[i].to_bits(),
+                    o8[i].to_bits(),
+                    "osp 1T!=8T n={n_rows} i={i}"
+                );
+            }
+            let mut single = vec![0.0_f64; stride];
+            for r in [0usize, n_rows / 2, n_rows - 1] {
+                obl_s_pd
+                    .explain_row_f64_into(&x_obl_256[r * p_obl..(r + 1) * p_obl], &mut single)
+                    .expect("osp single");
+                for j in 0..stride {
+                    assert_eq!(
+                        single[j].to_bits(),
+                        o8[r * stride + j].to_bits(),
+                        "osp single!=8T n={n_rows} r={r} j={j}"
+                    );
+                }
+            }
+        }
+
+        // (e) Interactions f32 & f64 (`single_row == seq == batch_1t == batch_4t == batch_8t`)
+        if n_rows <= 65 {
+            let row_stride = p_flat * p_flat + 1;
+            let mut iseq = vec![0.0_f64; n_rows * row_stride];
+            let mut i1 = vec![0.0_f64; n_rows * row_stride];
+            let mut i4 = vec![0.0_f64; n_rows * row_stride];
+            let mut i8 = vec![0.0_f64; n_rows * row_stride];
+            flat_lin
+                .explain_interactions_block_seq_with_workspace_into(
+                    vf32.into(),
+                    &mut iseq,
+                    &mut ws_fi,
+                )
+                .expect("if32 seq");
+            flat_lin
+                .explain_interactions_block_with_workspace_into(
+                    vf32.into(),
+                    &mut i1,
+                    &mut ws_fi,
+                    &pool1,
+                )
+                .expect("if32 1t");
+            flat_lin
+                .explain_interactions_block_with_workspace_into(
+                    vf32.into(),
+                    &mut i4,
+                    &mut ws_fi,
+                    &pool4,
+                )
+                .expect("if32 4t");
+            flat_lin
+                .explain_interactions_block_with_workspace_into(
+                    vf32.into(),
+                    &mut i8,
+                    &mut ws_fi,
+                    &pool8,
+                )
+                .expect("if32 8t");
+            for i in 0..iseq.len() {
+                assert_eq!(iseq[i].to_bits(), i1[i].to_bits());
+                assert_eq!(iseq[i].to_bits(), i4[i].to_bits());
+                assert_eq!(iseq[i].to_bits(), i8[i].to_bits());
+            }
+            let mut single_f32 = vec![0.0_f64; row_stride];
+            for r in [0usize, n_rows - 1] {
+                flat_lin
+                    .explain_interactions_row_f32_into(
+                        &x_flat_f32_256[r * p_flat..(r + 1) * p_flat],
+                        &mut single_f32,
+                    )
+                    .expect("if32 single");
+                for j in 0..row_stride {
+                    assert_eq!(single_f32[j].to_bits(), i8[r * row_stride + j].to_bits());
+                }
+            }
+        }
+    }
+}
+
 /// Single test entry point in this `#[global_allocator]` binary so no concurrent libtest worker
 /// thread allocates while `CountingAllocator == 0` checks execute on the fast inline path.
 #[test]
@@ -1557,4 +2499,6 @@ fn shap_perf_oracles_and_fast_inline_interactions_zero_alloc() {
     pd_and_interactions_const_specialization_boundaries_depth_and_feature_counts();
     hot_pd_and_fused_diff_interactions_match_2p_oracle_across_tiles_and_triple_repeats();
     fast_inline_interactions_cache_line_tiling_zero_ulp_and_zero_alloc_oracle();
+    wp6b5_interaction_workspace_zero_alloc_and_heterogeneous_deep_trees();
+    wp6b5_batch4_batch8_tail_sizes_zero_ulp_and_s8_canary4();
 }

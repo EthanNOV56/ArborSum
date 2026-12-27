@@ -1,11 +1,33 @@
 //! Exact 6-flag `TreeNode` routing parity, upfront `±inf` validation, zero-copy matrix
 //! row readers, bottom-up cover conservation, and overflow-free Beta-Binomial Shapley weights.
 
+use core::sync::atomic::{AtomicUsize, Ordering};
+
 use arborsum_core::{
     ArborError, ColMajorView, FlatTree, FloatElement, MAX_OBLIVIOUS_DEPTH, ObliviousSplit,
     ObliviousTree, Result, RowBlockView, ThreadPool, TreeNode, canonicalize_f64,
     validate_row_block_no_inf, validate_slice_no_inf,
 };
+
+/// Internal sealed float trait providing branchless bitwise `±Inf` detection (`true` iff `±Inf`,
+/// `false` for all finite numbers and all `NaN`s) that auto-vectorizes cleanly over slices.
+pub(crate) trait ShapFloat: FloatElement {
+    fn is_inf_bits(self) -> bool;
+}
+
+impl ShapFloat for f32 {
+    #[inline(always)]
+    fn is_inf_bits(self) -> bool {
+        (self.to_bits() & 0x7FFF_FFFF) == 0x7F80_0000
+    }
+}
+
+impl ShapFloat for f64 {
+    #[inline(always)]
+    fn is_inf_bits(self) -> bool {
+        (self.to_bits() & 0x7FFF_FFFF_FFFF_FFFF) == 0x7FF0_0000_0000_0000
+    }
+}
 
 use crate::config::CoverSource;
 use crate::linear::{
@@ -26,7 +48,7 @@ impl<T: FloatElement> RowHandle for &[T] {
 }
 
 /// Zero-copy row-major matrix adapter.
-pub(crate) struct RowMajorSource<'a, T: FloatElement> {
+pub(crate) struct RowMajorSource<'a, T: ShapFloat> {
     pub data: &'a [T],
     pub n_rows: usize,
     pub n_cols: usize,
@@ -34,13 +56,13 @@ pub(crate) struct RowMajorSource<'a, T: FloatElement> {
 
 /// Zero-copy contiguous column-major row handle.
 #[derive(Clone, Copy)]
-pub(crate) struct ColMajorContigRow<'a, T: FloatElement> {
+pub(crate) struct ColMajorContigRow<'a, T: ShapFloat> {
     data: &'a [T],
     stride: usize,
     row: usize,
 }
 
-impl<T: FloatElement> RowHandle for ColMajorContigRow<'_, T> {
+impl<T: ShapFloat> RowHandle for ColMajorContigRow<'_, T> {
     #[inline(always)]
     fn feature_f64(self, feat: usize) -> f64 {
         self.data[feat * self.stride + self.row].to_f64()
@@ -48,19 +70,20 @@ impl<T: FloatElement> RowHandle for ColMajorContigRow<'_, T> {
 }
 
 /// Zero-copy contiguous column-major matrix adapter.
-pub(crate) struct ColMajorContigSource<'a, T: FloatElement> {
+pub(crate) struct ColMajorContigSource<'a, T: ShapFloat> {
     pub data: &'a [T],
     pub n_rows: usize,
+    pub n_cols: usize,
 }
 
 /// Zero-copy strided column-major row handle.
 #[derive(Clone, Copy)]
-pub(crate) struct ColMajorStridedRow<'a, T: FloatElement> {
+pub(crate) struct ColMajorStridedRow<'a, T: ShapFloat> {
     view: ColMajorView<'a, T>,
     row: usize,
 }
 
-impl<T: FloatElement> RowHandle for ColMajorStridedRow<'_, T> {
+impl<T: ShapFloat> RowHandle for ColMajorStridedRow<'_, T> {
     #[inline(always)]
     fn feature_f64(self, feat: usize) -> f64 {
         self.view
@@ -70,18 +93,18 @@ impl<T: FloatElement> RowHandle for ColMajorStridedRow<'_, T> {
 }
 
 /// Zero-copy strided column-major matrix adapter.
-pub(crate) struct ColMajorStridedSource<'a, T: FloatElement> {
+pub(crate) struct ColMajorStridedSource<'a, T: ShapFloat> {
     pub view: ColMajorView<'a, T>,
 }
 
 /// Zero-copy CSR sparse row handle.
 #[derive(Clone, Copy)]
-pub(crate) struct CsrRowHandle<'a, T: FloatElement> {
+pub(crate) struct CsrRowHandle<'a, T: ShapFloat> {
     cols: &'a [u32],
     vals: &'a [T],
 }
 
-impl<T: FloatElement> RowHandle for CsrRowHandle<'_, T> {
+impl<T: ShapFloat> RowHandle for CsrRowHandle<'_, T> {
     #[inline(always)]
     fn feature_f64(self, feat: usize) -> f64 {
         let target = feat as u32;
@@ -93,7 +116,7 @@ impl<T: FloatElement> RowHandle for CsrRowHandle<'_, T> {
 }
 
 /// Zero-copy CSR sparse matrix adapter.
-pub(crate) struct CsrSource<'a, T: FloatElement> {
+pub(crate) struct CsrSource<'a, T: ShapFloat> {
     pub n_rows: usize,
     pub base: usize,
     pub indptr: &'a [usize],
@@ -101,7 +124,8 @@ pub(crate) struct CsrSource<'a, T: FloatElement> {
     pub values: &'a [T],
 }
 
-/// Matrix abstraction providing `O(1)` zero-allocation [`RowHandle`]s.
+/// Matrix abstraction providing `O(1)` zero-allocation [`RowHandle`]s and barrier-fused `±Inf`
+/// row-range validation across all columns (including dummy columns and empty ensembles).
 pub(crate) trait MatrixRows: Sync {
     type Row<'r>: RowHandle
     where
@@ -109,9 +133,22 @@ pub(crate) trait MatrixRows: Sync {
 
     fn n_rows(&self) -> usize;
     fn row(&self, r: usize) -> Self::Row<'_>;
+
+    /// Validates all columns in `start_row..end_row` for absence of `±Inf`, updating
+    /// `earliest_inf_row` with the smallest failing row index and returning `true` iff every row
+    /// in `start_row..end_row` is verified free of `±Inf` (and no strictly earlier row failed).
+    fn validate_rows_no_inf(
+        &self,
+        start_row: usize,
+        end_row: usize,
+        earliest_inf_row: &AtomicUsize,
+    ) -> bool;
+
+    /// Returns the lexicographically earliest `(col, value)` containing `±Inf` in `row`.
+    fn first_inf_in_row(&self, row: usize) -> Option<(usize, f64)>;
 }
 
-impl<T: FloatElement> MatrixRows for RowMajorSource<'_, T> {
+impl<T: ShapFloat> MatrixRows for RowMajorSource<'_, T> {
     type Row<'r>
         = &'r [T]
     where
@@ -127,9 +164,42 @@ impl<T: FloatElement> MatrixRows for RowMajorSource<'_, T> {
         let start = r * self.n_cols;
         &self.data[start..start + self.n_cols]
     }
+
+    #[inline]
+    fn validate_rows_no_inf(
+        &self,
+        start_row: usize,
+        end_row: usize,
+        earliest_inf_row: &AtomicUsize,
+    ) -> bool {
+        for r in start_row..end_row {
+            if r >= earliest_inf_row.load(Ordering::Relaxed) {
+                return false;
+            }
+            let start = r * self.n_cols;
+            let row_slice = &self.data[start..start + self.n_cols];
+            if row_slice.iter().any(|&x| x.is_inf_bits()) {
+                earliest_inf_row.fetch_min(r, Ordering::Relaxed);
+                return false;
+            }
+        }
+        true
+    }
+
+    #[cold]
+    fn first_inf_in_row(&self, row: usize) -> Option<(usize, f64)> {
+        let start = row * self.n_cols;
+        let row_slice = &self.data[start..start + self.n_cols];
+        for (col, &v) in row_slice.iter().enumerate() {
+            if v.is_inf_bits() {
+                return Some((col, v.to_f64()));
+            }
+        }
+        None
+    }
 }
 
-impl<T: FloatElement> MatrixRows for ColMajorContigSource<'_, T> {
+impl<T: ShapFloat> MatrixRows for ColMajorContigSource<'_, T> {
     type Row<'r>
         = ColMajorContigRow<'r, T>
     where
@@ -148,9 +218,51 @@ impl<T: FloatElement> MatrixRows for ColMajorContigSource<'_, T> {
             row: r,
         }
     }
+
+    #[inline]
+    fn validate_rows_no_inf(
+        &self,
+        start_row: usize,
+        end_row: usize,
+        earliest_inf_row: &AtomicUsize,
+    ) -> bool {
+        let cap = earliest_inf_row.load(Ordering::Relaxed);
+        if start_row >= cap {
+            return false;
+        }
+        let mut local_limit = end_row.min(cap) - start_row;
+        let mut found = false;
+        for c in 0..self.n_cols {
+            let col_base = c * self.n_rows + start_row;
+            let slice = &self.data[col_base..col_base + local_limit];
+            if let Some(off) = slice.iter().position(|&x| x.is_inf_bits()) {
+                local_limit = off;
+                found = true;
+                if local_limit == 0 {
+                    break;
+                }
+            }
+        }
+        if found {
+            earliest_inf_row.fetch_min(start_row + local_limit, Ordering::Relaxed);
+            return false;
+        }
+        end_row <= cap
+    }
+
+    #[cold]
+    fn first_inf_in_row(&self, row: usize) -> Option<(usize, f64)> {
+        for c in 0..self.n_cols {
+            let v = self.data[c * self.n_rows + row];
+            if v.is_inf_bits() {
+                return Some((c, v.to_f64()));
+            }
+        }
+        None
+    }
 }
 
-impl<T: FloatElement> MatrixRows for ColMajorStridedSource<'_, T> {
+impl<T: ShapFloat> MatrixRows for ColMajorStridedSource<'_, T> {
     type Row<'r>
         = ColMajorStridedRow<'r, T>
     where
@@ -168,9 +280,54 @@ impl<T: FloatElement> MatrixRows for ColMajorStridedSource<'_, T> {
             row: r,
         }
     }
+
+    #[inline]
+    fn validate_rows_no_inf(
+        &self,
+        start_row: usize,
+        end_row: usize,
+        earliest_inf_row: &AtomicUsize,
+    ) -> bool {
+        let cap = earliest_inf_row.load(Ordering::Relaxed);
+        if start_row >= cap {
+            return false;
+        }
+        let mut local_limit = end_row.min(cap) - start_row;
+        let mut found = false;
+        let n_cols = self.view.n_cols();
+        for c in 0..n_cols {
+            if let Ok(slice) = self.view.col_slice(c, start_row..start_row + local_limit)
+                && let Some(off) = slice.iter().position(|&x| x.is_inf_bits())
+            {
+                local_limit = off;
+                found = true;
+                if local_limit == 0 {
+                    break;
+                }
+            }
+        }
+        if found {
+            earliest_inf_row.fetch_min(start_row + local_limit, Ordering::Relaxed);
+            return false;
+        }
+        end_row <= cap
+    }
+
+    #[cold]
+    fn first_inf_in_row(&self, row: usize) -> Option<(usize, f64)> {
+        let n_cols = self.view.n_cols();
+        for c in 0..n_cols {
+            if let Ok(v) = self.view.get(row, c)
+                && v.is_inf_bits()
+            {
+                return Some((c, v.to_f64()));
+            }
+        }
+        None
+    }
 }
 
-impl<T: FloatElement> MatrixRows for CsrSource<'_, T> {
+impl<T: ShapFloat> MatrixRows for CsrSource<'_, T> {
     type Row<'r>
         = CsrRowHandle<'r, T>
     where
@@ -189,6 +346,47 @@ impl<T: FloatElement> MatrixRows for CsrSource<'_, T> {
             cols: &self.indices[start..end],
             vals: &self.values[start..end],
         }
+    }
+
+    #[inline]
+    fn validate_rows_no_inf(
+        &self,
+        start_row: usize,
+        end_row: usize,
+        earliest_inf_row: &AtomicUsize,
+    ) -> bool {
+        for r in start_row..end_row {
+            if r >= earliest_inf_row.load(Ordering::Relaxed) {
+                return false;
+            }
+            let start = self.indptr[r] - self.base;
+            let end = self.indptr[r + 1] - self.base;
+            if self.values[start..end].iter().any(|&x| x.is_inf_bits()) {
+                earliest_inf_row.fetch_min(r, Ordering::Relaxed);
+                return false;
+            }
+        }
+        true
+    }
+
+    #[cold]
+    fn first_inf_in_row(&self, row: usize) -> Option<(usize, f64)> {
+        let start = self.indptr[row] - self.base;
+        let end = self.indptr[row + 1] - self.base;
+        let cols = &self.indices[start..end];
+        let vals = &self.values[start..end];
+        let mut best: Option<(usize, f64)> = None;
+        for (&col_u32, &v) in cols.iter().zip(vals) {
+            if v.is_inf_bits() {
+                let col = col_u32 as usize;
+                match best {
+                    None => best = Some((col, v.to_f64())),
+                    Some((best_col, _)) if col < best_col => best = Some((col, v.to_f64())),
+                    _ => {}
+                }
+            }
+        }
+        best
     }
 }
 
@@ -967,6 +1165,7 @@ fn compile_oblivious_with_leaf_covers(
         &r_right,
         &level_local_feat,
         local_to_global.len(),
+        lv,
     );
     let oblivious_bounded =
         leaf_dim == 1 && depth >= 1 && lv.iter().all(|v| v.is_finite() && v.abs() <= 1e150);
@@ -1190,10 +1389,14 @@ pub(crate) fn compile_tree_from_leaf_counts(
 pub(crate) struct BetaWeightTable {
     max_m: usize,
     weights: Vec<f64>,
+    diag_weights: Vec<f64>,
+    diag_offsets: Vec<usize>,
 }
 
 impl BetaWeightTable {
-    /// Builds the exact symmetric table for all `1 <= m <= max_m` without factorial overflow.
+    /// Builds the exact symmetric table for all `1 <= m <= max_m` without factorial overflow,
+    /// plus contiguous diagonal slices `diag_row(rem)[d] = W_{d + rem + 1}(d)` for `O(1)`
+    /// zero-gather interventional leaf weight borrows.
     pub(crate) fn new(max_m: usize) -> Self {
         let total = max_m.saturating_mul(max_m.saturating_add(1)) / 2;
         let mut weights = vec![0.0_f64; total];
@@ -1210,7 +1413,23 @@ impl BetaWeightTable {
                 row[m - 2 - i] = val;
             }
         }
-        Self { max_m, weights }
+        let mut diag_offsets = Vec::with_capacity(max_m);
+        let mut diag_weights = Vec::with_capacity(total);
+        for rem in 0..max_m {
+            diag_offsets.push(diag_weights.len());
+            let len = max_m - rem;
+            for d in 0..len {
+                let m = d + rem + 1;
+                let base = m * (m - 1) / 2;
+                diag_weights.push(weights[base + d]);
+            }
+        }
+        Self {
+            max_m,
+            weights,
+            diag_weights,
+            diag_offsets,
+        }
     }
 
     /// Returns the weight row `W_m[0..m]` for `1 <= m <= self.max_m`.
@@ -1219,6 +1438,16 @@ impl BetaWeightTable {
         debug_assert!(m >= 1 && m <= self.max_m);
         let base = m * (m - 1) / 2;
         &self.weights[base..base + m]
+    }
+
+    /// Returns the contiguous diagonal slice `diag_row(rem)[d] == self.row(d + rem + 1)[d]`
+    /// for `rem in 0..self.max_m` and `d in 0..(self.max_m - rem)`.
+    #[inline(always)]
+    pub(crate) fn diag_row(&self, rem: usize) -> &[f64] {
+        debug_assert!(rem < self.max_m);
+        let start = self.diag_offsets[rem];
+        let len = self.max_m - rem;
+        &self.diag_weights[start..start + len]
     }
 }
 
