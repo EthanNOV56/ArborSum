@@ -2306,3 +2306,119 @@ fn micro_batch_no_nan_and_mixed_default_zero_ulp_oracle() {
         }
     }
 }
+
+#[test]
+fn compact_deep_tree_and_level6_permute_zero_ulp_oracle() {
+    let _guard = shared_test_guard();
+    let mut rng = Xoshiro256PlusPlus::from_seed(0xC0FA_C712_0001);
+    const N_COLS: usize = 32;
+    let adversarial_thresholds = [
+        -f64::from(f32::MAX) * 2.0,
+        f64::from(f32::MIN),
+        -1.5,
+        -0.333_333_333_333_333_3,
+        -1e-50,
+        -0.0,
+        0.0,
+        1e-50,
+        f64::from(f32::from_bits(1)),
+        0.333_333_333_333_333_3,
+        1.5,
+        f64::from(f32::MAX),
+        f64::from(f32::MAX) * 2.0,
+        f64::INFINITY,
+    ];
+
+    // Build a mixed-depth ensemble covering:
+    // - Complete d=6 (all 64 Level-6 slots across 32..40, 40..48, 48..56, 56..64)
+    // - Dense, mostly-dense, and sparse d=7..=12 trees exercising both CompactNodeF32
+    //   and TreeNode NO_NAN fallback paths across LE, LT, MIXED, and mixed default_left.
+    let mut trees = Vec::new();
+    for (i, &(depth, skewed)) in [
+        (6usize, false),
+        (6, true),
+        (7, false),
+        (8, false),
+        (8, true),
+        (10, true),
+        (12, true),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let cmp = match i % 3 {
+            0 => CmpMode::Le,
+            1 => CmpMode::Lt,
+            _ => CmpMode::Mixed,
+        };
+        let def = match i % 3 {
+            0 => DefaultDir::AllLeft,
+            1 => DefaultDir::AllRight,
+            _ => DefaultDir::Mixed,
+        };
+        trees.push(build_numerical_tree(
+            &mut rng,
+            N_COLS,
+            depth,
+            cmp,
+            def,
+            skewed,
+            &adversarial_thresholds,
+            0.25,
+        ));
+    }
+    let ens = TreeEnsemble::try_new(N_COLS, vec![-0.125], PostTransform::Identity, trees).unwrap();
+    let pool1 = ThreadPool::new(1).unwrap();
+    let pool4 = ThreadPool::new(4).unwrap();
+
+    #[cfg(miri)]
+    let batch_sizes: &[usize] = &[16, 33];
+    #[cfg(not(miri))]
+    let batch_sizes: &[usize] = &[32, 64, 128, 1024, 2100];
+
+    let max_b = *batch_sizes.last().unwrap();
+    for has_nan in [false, true] {
+        let mut x32 = vec![0.0_f32; max_b * N_COLS];
+        for (idx, slot) in x32.iter_mut().enumerate() {
+            let u = rng.next_f64();
+            *slot = if has_nan && (idx % 43 == 0) {
+                f32::NAN
+            } else if idx % 17 == 0 {
+                -0.0_f32
+            } else if idx % 23 == 0 {
+                f32::from_bits(1)
+            } else if idx % 29 == 0 {
+                -f32::from_bits(1)
+            } else if idx % 31 == 0 {
+                f32::MAX
+            } else if idx % 37 == 0 {
+                f32::MIN
+            } else {
+                ((u - 0.5) * 4.0) as f32
+            };
+        }
+        let x64: Vec<f64> = x32.iter().map(|&v| f64::from(v)).collect();
+
+        for &b in batch_sizes {
+            let mut oracle = vec![0.0_f64; b];
+            for r in 0..b {
+                oracle[r] =
+                    oracle_eval_ensemble_row(&ens, &x64[r * N_COLS..(r + 1) * N_COLS], false)[0];
+            }
+            let rv = RowMajorView::try_new(&x32[..b * N_COLS], b, N_COLS).unwrap();
+            let mut out_seq = vec![0.0_f64; b];
+            let mut out_1t = vec![0.0_f64; b];
+            let mut out_4t = vec![0.0_f64; b];
+            ens.predict_block_seq_into(RowBlockView::from(rv), false, &mut out_seq)
+                .unwrap();
+            ens.predict_block_into(RowBlockView::from(rv), false, &mut out_1t, &pool1)
+                .unwrap();
+            ens.predict_block_into(RowBlockView::from(rv), false, &mut out_4t, &pool4)
+                .unwrap();
+            let tag = format!("compact_deep_l6 B={b} has_nan={has_nan}");
+            assert_bits_eq(&out_seq, &oracle, &format!("{tag} seq"));
+            assert_bits_eq(&out_1t, &oracle, &format!("{tag} 1T"));
+            assert_bits_eq(&out_4t, &oracle, &format!("{tag} 4T"));
+        }
+    }
+}
