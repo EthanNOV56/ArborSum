@@ -2678,6 +2678,466 @@ mod tests {
     }
 
     #[test]
+    fn exp_clamped_scaled_f64_into_dd_oracle_and_boundaries() {
+        let backends = available_backends();
+        let first_inf = f64::from_bits(0x4086_2E42_FEFA_39F0);
+        let underflow_zero = -745.133_219_101_941_3_f64;
+
+        let base_xs = vec![
+            -1e13,
+            -1e8,
+            -750.0,
+            -746.0,
+            -745.133_219_101_941_3,
+            -745.133_219_101_941_2,
+            -720.0,
+            -708.396_418_532_264_2,
+            -708.396_418_532_264_1,
+            -700.0,
+            -50.0_f64.next_down(),
+            -50.0,
+            -50.0_f64.next_up(),
+            -15.0,
+            -1.0,
+            -1e-9,
+            -1e-50,
+            -f64::MIN_POSITIVE,
+            -f64::from_bits(1),
+            -0.0,
+            0.0,
+            f64::from_bits(1),
+            f64::MIN_POSITIVE,
+            1e-50,
+            1e-9,
+            1.0,
+            15.0,
+            50.0_f64.next_down(),
+            50.0,
+            50.0_f64.next_up(),
+            700.0,
+            f64::from_bits(0x4086_2E42_FEFA_39EF),
+            first_inf,
+            750.0,
+            1e8,
+            1e13,
+            f64::MAX,
+            f64::MIN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            f64::from_bits(0x7FF0_0000_0000_0001),
+            f64::from_bits(0xFFF8_1234_5678_9ABC),
+        ];
+
+        // Cover Poisson, Gamma, Tweedie (dyadic & non-dyadic), NormalNLL, extreme ±750 bounds,
+        // point clamp (lo == hi), and negative/tiny scales.
+        let configs: [(f64, f64, f64, bool); 8] = [
+            (-50.0, 50.0, 1.0, true),   // Poisson
+            (-500.0, 500.0, 1.0, true), // Wide Poisson
+            (-50.0, 50.0, -1.0, true),  // Gamma
+            (-50.0, 50.0, 0.5, true),   // Tweedie p = 1.5 (2 - p)
+            (-50.0, 50.0, -0.5, true),  // Tweedie p = 1.5 (1 - p)
+            (-50.0, 50.0, 0.7, false),  // Tweedie p = 1.3 (non-dyadic)
+            (-750.0, 750.0, 1.0, true), // Overflow + subnormal gradual underflow
+            (-3.25, -3.25, -2.0, true), // Point clamp lo == hi
+        ];
+
+        for &(lo, hi, scale, is_dyadic) in &configs {
+            let mut xs = base_xs.clone();
+            xs.push(lo.next_down());
+            xs.push(lo);
+            xs.push(lo.next_up());
+            xs.push(hi.next_down());
+            xs.push(hi);
+            xs.push(hi.next_up());
+            let n = xs.len();
+
+            let mut ref_scalar = vec![0.0; n];
+            exp_clamped_scaled_f64_into(&xs, lo, hi, scale, &mut ref_scalar, MathBackend::Scalar)
+                .unwrap();
+
+            for (i, (&x, &got)) in xs.iter().zip(ref_scalar.iter()).enumerate() {
+                if x.is_nan() {
+                    assert_eq!(
+                        got.to_bits(),
+                        QNAN_F64.to_bits(),
+                        "exp_clamped_scaled NaN mismatch at i={i}"
+                    );
+                    continue;
+                }
+                let clamped = x.clamp(lo, hi);
+                let arg = scale * clamped;
+                if arg >= first_inf {
+                    assert_eq!(got.to_bits(), f64::INFINITY.to_bits());
+                } else if arg <= underflow_zero {
+                    assert_eq!(got.to_bits(), 0.0_f64.to_bits());
+                } else {
+                    let exact = oracle_exp_dd(arg);
+                    let ulp = ulp_err_dd(got, exact);
+                    assert!(
+                        ulp <= 1.0,
+                        "exp_clamped_scaled(x={x:e}, [{lo},{hi}], s={scale}): got={got:e}, exact=({:e},{:e}), err={ulp} ULP",
+                        exact.hi,
+                        exact.lo
+                    );
+                    if is_dyadic && clamped.is_finite() {
+                        let prod = Dd::two_prod(scale, clamped);
+                        if prod.lo == 0.0 {
+                            let ulp2 = ulp_err_dd(got, oracle_exp_dd(prod.hi));
+                            assert!(ulp2 <= 1.0);
+                        }
+                    }
+                }
+            }
+
+            // 0-ULP Scalar == Avx2Fma == Avx512 across all available backends & tail lengths
+            for &bk in &backends {
+                let mut got = vec![0.0; n];
+                exp_clamped_scaled_f64_into(&xs, lo, hi, scale, &mut got, bk).unwrap();
+                for i in 0..n {
+                    assert_eq!(
+                        got[i].to_bits(),
+                        ref_scalar[i].to_bits(),
+                        "exp_clamped_scaled backend {bk:?} mismatch at i={i} (lo={lo}, hi={hi}, s={scale})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exp_shifted_f64_into_dd_oracle_and_boundaries() {
+        let backends = available_backends();
+        let first_inf = f64::from_bits(0x4086_2E42_FEFA_39F0);
+        let underflow_zero = -745.133_219_101_941_3_f64;
+
+        let shifts = [
+            0.0_f64,
+            -0.0,
+            3.25,
+            -700.0,
+            700.0,
+            1e-50,
+            1e-9,
+            1e8,
+            1e13,
+            f64::MIN_POSITIVE,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        let deltas = [
+            -750.0_f64,
+            -746.0,
+            -745.133_219_101_941_3,
+            -745.133_219_101_941_2,
+            -720.0,
+            -708.396_418_532_264_2,
+            -708.396_418_532_264_1,
+            -700.0,
+            -50.0,
+            -1.0,
+            -1e-9,
+            -1e-50,
+            -f64::from_bits(1),
+            -0.0,
+            0.0,
+            f64::from_bits(1),
+            1e-50,
+            1e-9,
+            1.0,
+            50.0,
+            700.0,
+            f64::from_bits(0x4086_2E42_FEFA_39EF),
+            first_inf,
+            750.0,
+        ];
+
+        for &shift in &shifts {
+            let mut xs = vec![
+                -1e13,
+                -1e8,
+                -1.0,
+                -1e-9,
+                -1e-50,
+                -f64::from_bits(1),
+                -0.0,
+                0.0,
+                f64::from_bits(1),
+                f64::MIN_POSITIVE,
+                1e-50,
+                1e-9,
+                1.0,
+                1e8,
+                1e13,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NAN,
+                f64::from_bits(0x7FF0_0000_0000_0001),
+                f64::from_bits(0xFFF8_1234_5678_9ABC),
+            ];
+            if shift.is_finite() {
+                for &d in &deltas {
+                    xs.push(shift + d);
+                }
+            }
+            let n = xs.len();
+
+            let mut ref_scalar = vec![0.0; n];
+            exp_shifted_f64_into(&xs, shift, &mut ref_scalar, MathBackend::Scalar).unwrap();
+
+            for (i, (&x, &got)) in xs.iter().zip(ref_scalar.iter()).enumerate() {
+                let diff = x - shift;
+                if diff.is_nan() {
+                    assert_eq!(
+                        got.to_bits(),
+                        QNAN_F64.to_bits(),
+                        "exp_shifted NaN mismatch at i={i} x={x:e} shift={shift:e}"
+                    );
+                } else if diff >= first_inf {
+                    assert_eq!(
+                        got.to_bits(),
+                        f64::INFINITY.to_bits(),
+                        "exp_shifted +inf mismatch at i={i} diff={diff:e}"
+                    );
+                } else if diff <= underflow_zero {
+                    assert_eq!(
+                        got.to_bits(),
+                        0.0_f64.to_bits(),
+                        "exp_shifted underflow 0.0 mismatch at i={i} diff={diff:e}"
+                    );
+                } else {
+                    let exact = oracle_exp_dd(diff);
+                    let ulp = ulp_err_dd(got, exact);
+                    assert!(
+                        ulp <= 1.0,
+                        "exp_shifted(x={x:e}, shift={shift:e}, diff={diff:e}): got={got:e}, exact=({:e},{:e}), err={ulp} ULP",
+                        exact.hi,
+                        exact.lo
+                    );
+                }
+            }
+
+            // 0-ULP Scalar == Avx2Fma == Avx512 across all available backends
+            for &bk in &backends {
+                let mut got = vec![0.0; n];
+                exp_shifted_f64_into(&xs, shift, &mut got, bk).unwrap();
+                for i in 0..n {
+                    assert_eq!(
+                        got[i].to_bits(),
+                        ref_scalar[i].to_bits(),
+                        "exp_shifted backend {bk:?} mismatch at i={i} shift={shift:e}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sigmoid_pair_f64_into_dd_oracle_and_boundaries() {
+        let backends = available_backends();
+        let underflow_zero = 745.133_219_101_941_3_f64;
+
+        let mut xs = vec![
+            0.0,
+            -0.0,
+            f64::from_bits(1),
+            -f64::from_bits(1),
+            f64::from_bits(0x000F_FFFF_FFFF_FFFF),
+            -f64::from_bits(0x000F_FFFF_FFFF_FFFF),
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            1e-50,
+            -1e-50,
+            1e-16,
+            -1e-16,
+            1e-9,
+            -1e-9,
+            1e-4,
+            -1e-4,
+            0.25,
+            -0.25,
+            0.5,
+            -0.5,
+            1.0,
+            -1.0,
+            2.5,
+            -2.5,
+            10.0,
+            -10.0,
+            36.0,
+            -36.0,
+            37.0,
+            -37.0,
+            50.0,
+            -50.0,
+            100.0,
+            -100.0,
+            500.0,
+            -500.0,
+            700.0,
+            -700.0,
+            708.396_418_532_264_1,
+            -708.396_418_532_264_1,
+            708.396_418_532_264_2,
+            -708.396_418_532_264_2,
+            720.0,
+            -720.0,
+            744.0,
+            -744.0,
+            745.133_219_101_941_2,
+            -745.133_219_101_941_2,
+            underflow_zero,
+            -underflow_zero,
+            746.0,
+            -746.0,
+            1e8,
+            -1e8,
+            1e13,
+            -1e13,
+            f64::MAX,
+            f64::MIN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            f64::from_bits(0x7FF0_0000_0000_0001),
+            f64::from_bits(0xFFF8_1234_5678_9ABC),
+        ];
+
+        // Dense sweep across [-40, 40] (trimmed under Miri so 3-mode Miri stays fast).
+        #[cfg(not(miri))]
+        let sweep_steps = 400i32;
+        #[cfg(miri)]
+        let sweep_steps = 24i32;
+        for s in -sweep_steps..=sweep_steps {
+            xs.push(f64::from(s) * 0.1);
+        }
+
+        let n = xs.len();
+        let mut ref_p = vec![0.0; n];
+        let mut ref_q = vec![0.0; n];
+        sigmoid_pair_f64_into(&xs, &mut ref_p, &mut ref_q, MathBackend::Scalar).unwrap();
+
+        // Explicit IEEE boundary contracts
+        assert_eq!(ref_p[0].to_bits(), 0.5_f64.to_bits());
+        assert_eq!(ref_q[0].to_bits(), 0.5_f64.to_bits());
+        assert_eq!(ref_p[1].to_bits(), 0.5_f64.to_bits());
+        assert_eq!(ref_q[1].to_bits(), 0.5_f64.to_bits());
+
+        // Check +/-700 minority tail preservation (no 1.0 - p catastrophic cancellation)
+        let (mut p_ext, mut q_ext) = ([0.0; 4], [0.0; 4]);
+        sigmoid_pair_f64_into(
+            &[700.0, -700.0, 720.0, -720.0],
+            &mut p_ext,
+            &mut q_ext,
+            MathBackend::Scalar,
+        )
+        .unwrap();
+        assert_eq!(p_ext[0], 1.0);
+        assert!(q_ext[0] > 0.0 && q_ext[0] < 1e-300);
+        assert!(p_ext[1] > 0.0 && p_ext[1] < 1e-300);
+        assert_eq!(q_ext[1], 1.0);
+        assert_eq!(p_ext[2], 1.0);
+        assert!(q_ext[2] > 0.0 && q_ext[2] < f64::MIN_POSITIVE); // positive subnormal tail
+        assert!(p_ext[3] > 0.0 && p_ext[3] < f64::MIN_POSITIVE);
+        assert_eq!(q_ext[3], 1.0);
+
+        for (i, ((&x, &p), &q)) in xs.iter().zip(ref_p.iter()).zip(ref_q.iter()).enumerate() {
+            if x.is_nan() {
+                assert_eq!(p.to_bits(), QNAN_F64.to_bits(), "sigmoid NaN p at i={i}");
+                assert_eq!(q.to_bits(), QNAN_F64.to_bits(), "sigmoid NaN q at i={i}");
+                continue;
+            }
+            // Partition of unity: `maj = RN(1 / RN(1 + e))` and `min = RN(e / RN(1 + e))` satisfy
+            // `(1 + e) / (1 + e + delta_d) = 1 - delta_d / (1 + e)` with `|delta_d| <= 2^-53` plus
+            // at most 0.5 ULP from the division, so `p + q` is strictly within 1 ULP of `1.0`
+            // (`1.0_f64.next_down() <= p + q <= 1.0_f64.next_up()`, i.e. `|p + q - 1.0| <= f64::EPSILON`),
+            // and bit-exact `1.0` whenever `x == ±0.0` or `|x| >= 38.0` (`1 + e == 1`).
+            assert!(
+                (0.0..=1.0).contains(&p) && (0.0..=1.0).contains(&q),
+                "sigmoid out of [0,1] at x={x:e}: p={p:e} q={q:e}"
+            );
+            let sum = p + q;
+            assert!(
+                (1.0_f64.next_down()..=1.0_f64.next_up()).contains(&sum),
+                "sigmoid p + q not within 1 ULP of 1.0 at x={x:e}: p={p:.17e} q={q:.17e} sum={sum:.17e}"
+            );
+            if x == 0.0 || x.abs() >= 38.0 {
+                assert_eq!(sum, 1.0, "sigmoid p + q != 1.0 at x={x:e}: sum={sum:.17e}");
+            }
+
+            // Exact odd symmetry: sigmoid(-x) == 1 - sigmoid(x) bit-for-bit
+            let (mut np, mut nq) = ([0.0; 1], [0.0; 1]);
+            sigmoid_pair_f64_into(&[-x], &mut np, &mut nq, MathBackend::Scalar).unwrap();
+            assert_eq!(
+                np[0].to_bits(),
+                q.to_bits(),
+                "sigmoid symmetry p(-x)==q(x) at x={x:e}"
+            );
+            assert_eq!(
+                nq[0].to_bits(),
+                p.to_bits(),
+                "sigmoid symmetry q(-x)==p(x) at x={x:e}"
+            );
+
+            // Independent 106-bit Double-Double oracle accuracy (<= 2.0 ULP everywhere!)
+            let ax = x.abs();
+            if ax >= underflow_zero {
+                if x < 0.0 {
+                    assert_eq!(p.to_bits(), 0.0_f64.to_bits());
+                    assert_eq!(q.to_bits(), 1.0_f64.to_bits());
+                } else {
+                    assert_eq!(p.to_bits(), 1.0_f64.to_bits());
+                    assert_eq!(q.to_bits(), 0.0_f64.to_bits());
+                }
+            } else {
+                let e_dd = oracle_exp_dd(-ax);
+                let denom_dd = Dd::ONE.add(e_dd);
+                let maj_dd = Dd::ONE.div(denom_dd);
+                let min_dd = e_dd.div(denom_dd);
+                let (p_dd, q_dd) = if x < 0.0 {
+                    (min_dd, maj_dd)
+                } else {
+                    (maj_dd, min_dd)
+                };
+                let ulp_p = ulp_err_dd(p, p_dd);
+                let ulp_q = ulp_err_dd(q, q_dd);
+                assert!(
+                    ulp_p <= 2.0,
+                    "sigmoid_pair p({x:e}): got={p:.17e}, oracle=({:e},{:e}), err={ulp_p} ULP",
+                    p_dd.hi,
+                    p_dd.lo
+                );
+                assert!(
+                    ulp_q <= 2.0,
+                    "sigmoid_pair q({x:e}): got={q:.17e}, oracle=({:e},{:e}), err={ulp_q} ULP",
+                    q_dd.hi,
+                    q_dd.lo
+                );
+            }
+        }
+
+        // 0-ULP Scalar == Avx2Fma == Avx512 across all available backends & unaligned tails
+        for &bk in &backends {
+            let mut got_p = vec![0.0; n];
+            let mut got_q = vec![0.0; n];
+            sigmoid_pair_f64_into(&xs, &mut got_p, &mut got_q, bk).unwrap();
+            for i in 0..n {
+                assert_eq!(
+                    got_p[i].to_bits(),
+                    ref_p[i].to_bits(),
+                    "sigmoid_pair p backend {bk:?} mismatch at i={i}"
+                );
+                assert_eq!(
+                    got_q[i].to_bits(),
+                    ref_q[i].to_bits(),
+                    "sigmoid_pair q backend {bk:?} mismatch at i={i}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn math_validation_and_backend_resolution_errors() {
         let mut dst = [0.0; 2];
         assert!(matches!(

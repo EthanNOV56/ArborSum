@@ -10944,6 +10944,179 @@ mod tests {
     // Independent Naive Scalar Oracles (ZERO Shared Helpers per #15 §3.2)
     // ========================================================================
 
+    /// Independent naive fixed-block (`block_size.max(32)`) `f64` sum oracle (ZERO shared helpers).
+    fn oracle_sum_fixed_block_naive<G: GradSample>(
+        ordered_gh: &[G],
+        len: usize,
+        k_outputs: usize,
+        block_size: usize,
+    ) -> Vec<HistBin> {
+        let mut out = vec![HistBin::zero(); k_outputs];
+        if len == 0 {
+            return out;
+        }
+        let bs = block_size.max(32);
+        let mut start = 0usize;
+        while start < len {
+            let end = (start + bs).min(len);
+            let mut blk = vec![HistBin::zero(); k_outputs];
+            for pos in start..end {
+                for k in 0..k_outputs {
+                    let (g, h) = ordered_gh[pos * k_outputs + k].to_f64_pair();
+                    blk[k].sum_grad += g;
+                    blk[k].sum_hess += h;
+                }
+            }
+            for k in 0..k_outputs {
+                out[k].sum_grad += blk[k].sum_grad;
+                out[k].sum_hess += blk[k].sum_hess;
+            }
+            start = end;
+        }
+        out
+    }
+
+    /// Independent naive `reconstruct_vector_most_freq_bin` oracle using exact `.sqrt()` guard.
+    fn oracle_reconstruct_mfb_naive(
+        hist: &[HistBin],
+        counts: &[u32],
+        nb: usize,
+        mfb: usize,
+        k_outputs: usize,
+        cell_sums: &[HistBin],
+        cell_count: u32,
+    ) -> (SubtractionStatus, Vec<HistBin>, Vec<u32>) {
+        let mut out_h = hist[..nb * k_outputs].to_vec();
+        let mut out_c = counts[..nb].to_vec();
+        let mut other_cnt = 0u64;
+        for (b, &c) in counts.iter().enumerate().take(nb) {
+            if b != mfb {
+                other_cnt += u64::from(c);
+            }
+        }
+        if other_cnt > u64::from(cell_count) {
+            return (SubtractionStatus::NeedsRecompute, out_h, out_c);
+        }
+        let mfb_cnt = cell_count - other_cnt as u32;
+        out_c[mfb] = mfb_cnt;
+        if mfb_cnt == 0 {
+            for k in 0..k_outputs {
+                out_h[mfb * k_outputs + k] = HistBin::zero();
+            }
+            return (SubtractionStatus::Exact, out_h, out_c);
+        }
+        for k in 0..k_outputs {
+            let mut og = 0.0_f64;
+            let mut oh = 0.0_f64;
+            for (b, &c) in counts.iter().enumerate().take(nb) {
+                if b != mfb && c > 0 {
+                    og += hist[b * k_outputs + k].sum_grad;
+                    oh += hist[b * k_outputs + k].sum_hess;
+                }
+            }
+            let p = cell_sums[k];
+            let dg = p.sum_grad - og;
+            let dh = p.sum_hess - oh;
+            let cancelled = !dg.is_finite()
+                || !dh.is_finite()
+                || dh < 0.0
+                || (p.sum_hess > 0.0 && p.sum_hess > 1_048_576.0 * dh)
+                || p.sum_grad.abs().max(og.abs()) > 1_048_576.0 * dg.abs().max(dh.max(0.0).sqrt());
+            if cancelled {
+                return (SubtractionStatus::NeedsRecompute, out_h, out_c);
+            }
+            out_h[mfb * k_outputs + k] = HistBin {
+                sum_grad: dg,
+                sum_hess: dh,
+            };
+        }
+        (SubtractionStatus::Exact, out_h, out_c)
+    }
+
+    /// Independent unpruned brute-force prefix+suffix oracle for
+    /// `accumulate_oblivious_cell_unconstrained_gains` (ZERO carry-forward, ZERO subtraction).
+    #[allow(clippy::too_many_arguments)]
+    fn oracle_oblivious_cell_naive(
+        c_bin: &[HistBin],
+        c_cnt: &[u32],
+        level_bin_cnt: &[u32],
+        k_fin: usize,
+        k_outputs: usize,
+        cell_count: u32,
+        parent_gains: &[f64],
+        min_child_samples: u32,
+        min_child_weight: f64,
+        reg_lambda: f64,
+    ) -> (Vec<f64>, Vec<u8>) {
+        let n_cuts = k_fin.saturating_sub(1);
+        let mut gains = vec![0.0_f64; n_cuts];
+        let mut any = vec![0u8; n_cuts];
+        let eff_min = min_child_samples.max(1);
+        if n_cuts == 0 || cell_count < eff_min.saturating_mul(2) {
+            return (gains, any);
+        }
+        for t in 0..n_cuts {
+            if c_cnt[t] == 0 && level_bin_cnt[t] == 0 {
+                continue;
+            }
+            let nl: u32 = c_cnt[..=t].iter().copied().sum();
+            let Some(nr) = cell_count.checked_sub(nl) else {
+                continue;
+            };
+            if nl < eff_min || nr < eff_min {
+                continue;
+            }
+            let mut any_k = false;
+            let mut acc = 0.0_f64;
+            for k in 0..k_outputs {
+                let mut lg = 0.0_f64;
+                let mut lh = 0.0_f64;
+                for b in 0..=t {
+                    if c_cnt[b] > 0 {
+                        lg += c_bin[b * k_outputs + k].sum_grad;
+                        lh += c_bin[b * k_outputs + k].sum_hess;
+                    }
+                }
+                let mut rg = 0.0_f64;
+                let mut rh = 0.0_f64;
+                for b in (t + 1)..k_fin {
+                    if c_cnt[b] > 0 {
+                        rg += c_bin[b * k_outputs + k].sum_grad;
+                        rh += c_bin[b * k_outputs + k].sum_hess;
+                    }
+                }
+                if !lg.is_finite()
+                    || !lh.is_finite()
+                    || !rg.is_finite()
+                    || !rh.is_finite()
+                    || lh <= 0.0
+                    || rh <= 0.0
+                    || lh < min_child_weight
+                    || rh < min_child_weight
+                {
+                    continue;
+                }
+                let dl = lh + reg_lambda;
+                let dr = rh + reg_lambda;
+                if dl <= 0.0 || dr <= 0.0 {
+                    continue;
+                }
+                if (dl < 1e-150 && !(-lg / dl).is_finite())
+                    || (dr < 1e-150 && !(-rg / dr).is_finite())
+                {
+                    continue;
+                }
+                acc += (lg * lg) / dl + (rg * rg) / dr - parent_gains[k];
+                any_k = true;
+            }
+            if any_k {
+                any[t] = 1;
+                gains[t] = acc;
+            }
+        }
+        (gains, any)
+    }
+
     /// Independent naive row-by-row `f64` accumulation oracle over `0..n`.
     fn oracle_accum_naive<G: GradSample>(
         bins_per_row: &[usize],
@@ -11451,14 +11624,15 @@ mod tests {
                     assert_hist_bit_exact(&h, &exp_h16, &format!("DenseU16 K={k} n={n} {bk:?}"));
                 }
 
-                // 4) SparseU8 & SparseU16 (mfb = 2, ~20% non-mfb) — compare Scalar == Avx2 == Avx512
-                //    (and raw mode without MFB reconstruction == exact oracle!).
+                // 4) SparseU8 & SparseU16 (mfb = 2, ~20% non-mfb) — verify against independent
+                //    unpruned naive dense-materialized row-by-row oracle AND 0-ULP Scalar==Avx2==Avx512.
                 let nb_sp = 29usize;
                 let mfb = 2usize;
                 let mut sp_rows_v = Vec::new();
                 let mut sp_bins8_v = Vec::new();
                 let mut sp_bins16_v = Vec::new();
-                for r in 0..total_rows {
+                let mut dense_sp_bins = vec![mfb; total_rows];
+                for (r, slot) in dense_sp_bins.iter_mut().enumerate().take(total_rows) {
                     if rng.next_u64().is_multiple_of(5) {
                         let mut b = (rng.next_u64() as usize) % nb_sp;
                         if b == mfb {
@@ -11467,6 +11641,7 @@ mod tests {
                         sp_rows_v.push(r as u32);
                         sp_bins8_v.push(b as u8);
                         sp_bins16_v.push(b as u16);
+                        *slot = b;
                     }
                 }
                 let mut sp_rows_a = AlignedVec::<u32, 64>::try_zeroed(sp_rows_v.len()).unwrap();
@@ -11491,38 +11666,37 @@ mod tests {
                 let meta_sp = make_meta(nb_sp as u16, mfb as u16, false);
                 let sorted_idx: Vec<u32> = (0..n as u32).collect();
 
-                let mut ref_h8 = vec![HistBin::zero(); nb_sp * k];
-                let mut ref_c8 = vec![0u32; nb_sp];
-                build_vector_column_histogram_contiguous(
-                    &col_sp8,
-                    &meta_sp,
-                    0..n,
-                    &ordered_f32,
+                // Independent unpruned naive oracle on materialized dense bins
+                let (naive_sp_h, naive_sp_c) =
+                    oracle_accum_naive(&dense_sp_bins[..n], &ordered_f32, nb_sp, k);
+                // Independent raw non-mfb + reconstruct oracle (exact 0-ULP for non-cancelled MFB)
+                let mut raw_non_mfb_h = naive_sp_h.clone();
+                let mut raw_non_mfb_c = naive_sp_c.clone();
+                raw_non_mfb_c[mfb] = 0;
+                for ch in 0..k {
+                    raw_non_mfb_h[mfb * k + ch] = HistBin::zero();
+                }
+                let (mfb_st, exp_sp_h, exp_sp_c) = oracle_reconstruct_mfb_naive(
+                    &raw_non_mfb_h,
+                    &raw_non_mfb_c,
+                    nb_sp,
+                    mfb,
                     k,
                     &cell_sums_32,
-                    true,
-                    &mut ref_h8,
-                    &mut ref_c8,
-                    KernelBackend::Scalar,
-                )
-                .unwrap();
-
-                let mut ref_h16 = vec![HistBin::zero(); nb_sp * k];
-                let mut ref_c16 = vec![0u32; nb_sp];
-                build_vector_column_histogram_indexed(
-                    &col_sp16,
-                    &meta_sp,
-                    &sorted_idx,
-                    true,
-                    &ordered_f32,
-                    k,
-                    &cell_sums_32,
-                    true,
-                    &mut ref_h16,
-                    &mut ref_c16,
-                    KernelBackend::Scalar,
-                )
-                .unwrap();
+                    n as u32,
+                );
+                let expected_sp_h = if mfb_st == SubtractionStatus::Exact {
+                    &exp_sp_h
+                } else {
+                    &naive_sp_h
+                };
+                let expected_sp_c = if mfb_st == SubtractionStatus::Exact {
+                    &exp_sp_c
+                } else {
+                    &naive_sp_c
+                };
+                let sum_abs_g: f64 = ordered_f32.iter().map(|gh| f64::from(gh.grad).abs()).sum();
+                let sum_abs_h: f64 = ordered_f32.iter().map(|gh| f64::from(gh.hess).abs()).sum();
 
                 for &bk in &backends {
                     let mut h = vec![HistBin::zero(); nb_sp * k];
@@ -11540,8 +11714,24 @@ mod tests {
                         bk,
                     )
                     .unwrap();
-                    assert_eq!(c, ref_c8);
-                    assert_hist_bit_exact(&h, &ref_h8, &format!("SparseU8 K={k} n={n} {bk:?}"));
+                    assert_eq!(c, *expected_sp_c);
+                    assert_hist_bit_exact(
+                        &h,
+                        expected_sp_h,
+                        &format!("SparseU8 K={k} n={n} {bk:?}"),
+                    );
+                    for ch in 0..k {
+                        let got_mfb = h[mfb * k + ch];
+                        let true_mfb = naive_sp_h[mfb * k + ch];
+                        assert!(
+                            (got_mfb.sum_grad - true_mfb.sum_grad).abs()
+                                <= 1e-11 * sum_abs_g.max(1.0)
+                        );
+                        assert!(
+                            (got_mfb.sum_hess - true_mfb.sum_hess).abs()
+                                <= 1e-11 * sum_abs_h.max(1.0)
+                        );
+                    }
 
                     build_vector_column_histogram_indexed(
                         &col_sp16,
@@ -11557,8 +11747,12 @@ mod tests {
                         bk,
                     )
                     .unwrap();
-                    assert_eq!(c, ref_c16);
-                    assert_hist_bit_exact(&h, &ref_h16, &format!("SparseU16 K={k} n={n} {bk:?}"));
+                    assert_eq!(c, *expected_sp_c);
+                    assert_hist_bit_exact(
+                        &h,
+                        expected_sp_h,
+                        &format!("SparseU16 K={k} n={n} {bk:?}"),
+                    );
                 }
 
                 // 5) Bundle (DenseU8 + SparseU16) vs naive oracle
@@ -11668,33 +11862,15 @@ mod tests {
                     assert_eq!(out, ref_gath, "gather f32 K={k} n={n} {bk:?}");
                 }
 
-                // Fixed-block sum parity (Scalar == Avx2 == Avx512)
-                let mut ref_sc = vec![HistBin::zero(); k];
-                sum_vector_grads_contiguous(
-                    &ref_pack,
-                    n,
-                    k,
-                    32,
-                    &mut ref_sc,
-                    KernelBackend::Scalar,
-                )
-                .unwrap();
-                let mut ref_si = vec![HistBin::zero(); k];
-                sum_vector_grads_indexed(
-                    &ref_pack,
-                    &idxs,
-                    k,
-                    32,
-                    &mut ref_si,
-                    KernelBackend::Scalar,
-                )
-                .unwrap();
+                // Fixed-block sum against independent naive oracle (0-ULP across Scalar/Avx2/Avx512)
+                let exp_sc = oracle_sum_fixed_block_naive(&ref_pack, n, k, 32);
+                let exp_si = oracle_sum_fixed_block_naive(&ref_gath, n, k, 32);
                 for &bk in &backends {
                     let mut sc = vec![HistBin::zero(); k];
                     sum_vector_grads_contiguous(&ref_pack, n, k, 32, &mut sc, bk).unwrap();
                     assert_hist_bit_exact(
                         &sc,
-                        &ref_sc,
+                        &exp_sc,
                         &format!("sum_contig f32 K={k} n={n} {bk:?}"),
                     );
 
@@ -11702,7 +11878,7 @@ mod tests {
                     sum_vector_grads_indexed(&ref_pack, &idxs, k, 32, &mut si, bk).unwrap();
                     assert_hist_bit_exact(
                         &si,
-                        &ref_si,
+                        &exp_si,
                         &format!("sum_indexed f32 K={k} n={n} {bk:?}"),
                     );
                 }
@@ -12299,6 +12475,9 @@ mod tests {
                 .map(|p| (p.sum_grad * p.sum_grad) / (p.sum_hess + 1.0))
                 .collect();
 
+            let (oracle_bg, oracle_any) = oracle_oblivious_cell_naive(
+                &c_bin, &c_cnt, &lvl_cnt, k_fin, k, cell_count, &p_gains, 2, 1e-3, 1.0,
+            );
             let mut ref_bg = vec![0.0_f64; n_cuts];
             let mut ref_any = vec![0u8; n_cuts];
             accumulate_oblivious_cell_unconstrained_gains(
@@ -12318,6 +12497,19 @@ mod tests {
                 KernelBackend::Scalar,
             )
             .unwrap();
+            assert_eq!(
+                ref_any, oracle_any,
+                "oblivious any vs independent oracle K={k}"
+            );
+            for t in 0..n_cuts {
+                let scale = oracle_bg[t].abs().max(1.0);
+                assert!(
+                    (ref_bg[t] - oracle_bg[t]).abs() <= 1e-11 * scale,
+                    "oblivious gain vs independent oracle K={k} t={t}: got={} oracle={}",
+                    ref_bg[t],
+                    oracle_bg[t]
+                );
+            }
 
             for &bk in &backends {
                 let mut bg = vec![0.0_f64; n_cuts];
@@ -12327,7 +12519,7 @@ mod tests {
                     1.0, &mut bg, &mut any, bk,
                 )
                 .unwrap();
-                assert_eq!(any, ref_any, "oblivious any K={k} {bk:?}");
+                assert_eq!(any, oracle_any, "oblivious any K={k} {bk:?}");
                 for t in 0..n_cuts {
                     assert_eq!(
                         bg[t].to_bits(),
@@ -12458,24 +12650,20 @@ mod tests {
             }
             base_h[mfb] = HistBin::zero();
             base_c[mfb] = 0;
-            // Exact case (`mfb_cnt > 0`)
+            // Exact case (`mfb_cnt > 0`) against independent naive MFB oracle
             let cell_sum_exact = [HistBin {
                 sum_grad: total_sum.sum_grad + 2.5,
                 sum_hess: total_sum.sum_hess + 3.0,
             }];
-            let mut ref_h = base_h.clone();
-            let mut ref_c = base_c.clone();
-            let ref_st = reconstruct_vector_most_freq_bin(
-                &mut ref_h,
-                &mut ref_c,
+            let (exp_mfb_st, exp_mfb_h, exp_mfb_c) = oracle_reconstruct_mfb_naive(
+                &base_h,
+                &base_c,
                 nb,
                 mfb,
                 1,
                 &cell_sum_exact,
                 total_cnt + 2,
-                KernelBackend::Scalar,
-            )
-            .unwrap();
+            );
             for &bk in &backends {
                 let mut h = base_h.clone();
                 let mut c = base_c.clone();
@@ -12490,10 +12678,10 @@ mod tests {
                     bk,
                 )
                 .unwrap();
-                assert_eq!(st, ref_st, "k=1 mfb exact nb={nb} {bk:?}");
-                if ref_st == SubtractionStatus::Exact {
-                    assert_eq!(c, ref_c);
-                    assert_hist_bit_exact(&h, &ref_h, &format!("k=1 mfb exact nb={nb} {bk:?}"));
+                assert_eq!(st, exp_mfb_st, "k=1 mfb exact nb={nb} {bk:?}");
+                if exp_mfb_st == SubtractionStatus::Exact {
+                    assert_eq!(c, exp_mfb_c);
+                    assert_hist_bit_exact(&h, &exp_mfb_h, &format!("k=1 mfb exact nb={nb} {bk:?}"));
                 }
 
                 // Zero-count mfb case (`mfb_cnt == 0`)
@@ -12555,6 +12743,9 @@ mod tests {
             }
             let p_gain = [(p_sum.sum_grad * p_sum.sum_grad) / (p_sum.sum_hess + 1.0)];
 
+            let (oracle_bg, oracle_any) = oracle_oblivious_cell_naive(
+                &c_bin, &c_cnt, &lvl_cnt, k_fin, 1, cell_count, &p_gain, 2, 1e-3, 1.0,
+            );
             let mut ref_bg = vec![0.0_f64; n_cuts];
             let mut ref_any = vec![0u8; n_cuts];
             accumulate_oblivious_cell_unconstrained_gains(
@@ -12574,6 +12765,19 @@ mod tests {
                 KernelBackend::Scalar,
             )
             .unwrap();
+            assert_eq!(
+                ref_any, oracle_any,
+                "k=1 flush oracle any run_len={run_len}"
+            );
+            for t in 0..n_cuts {
+                let scale = oracle_bg[t].abs().max(1.0);
+                assert!(
+                    (ref_bg[t] - oracle_bg[t]).abs() <= 1e-10 * scale,
+                    "k=1 flush oracle gain run_len={run_len} t={t}: got={} oracle={}",
+                    ref_bg[t],
+                    oracle_bg[t]
+                );
+            }
             for &bk in &backends {
                 let mut bg = vec![0.0_f64; n_cuts];
                 let mut any = vec![0u8; n_cuts];
@@ -12594,7 +12798,7 @@ mod tests {
                     bk,
                 )
                 .unwrap();
-                assert_eq!(any, ref_any, "k=1 flush run_len={run_len} {bk:?}");
+                assert_eq!(any, oracle_any, "k=1 flush run_len={run_len} {bk:?}");
                 for t in 0..n_cuts {
                     assert_eq!(
                         bg[t].to_bits(),

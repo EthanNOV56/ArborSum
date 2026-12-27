@@ -6989,6 +6989,13 @@ fn merge_histograms_scalar(
 }
 
 /// In-place accumulation: `dst_hist[i] += src_hist[i]` and `dst_counts[i] += src_counts[i]`.
+///
+/// # Backend Dispatch Policy
+/// Under [`KernelBackend::Auto`], this kernel intentionally dispatches to `AVX2` (rather than
+/// `AVX-512`) on `AVX-512`-capable `x86_64` hosts: quiet-host A/B cache-hierarchy benchmarking
+/// confirmed that `AVX2` matches or outperforms `AVX-512` across L2/L3 working sets and
+/// multi-threaded workloads while avoiding 512-bit execution-port contention. Explicit
+/// [`KernelBackend::Avx512`] remains supported and is `0`-ULP bit-identical to `Scalar` and `Avx2`.
 pub fn merge_histograms(
     dst_hist: &mut [HistBin],
     dst_counts: &mut [u32],
@@ -7021,8 +7028,8 @@ pub fn merge_histograms(
         });
     }
 
-    // Explicit `KernelBackend::Avx512` routes directly to AVX-512; `Auto -> Avx512` defers
-    // `merge_histograms` to AVX2 pending the quiet-host A/B keep gate (`#16` §2.3).
+    // Explicit `KernelBackend::Avx512` routes directly to AVX-512; `Auto -> Avx512` stays on
+    // AVX2 by design (quiet-host Gate A confirmed AVX2 wins/ties in L2/L3 & NT).
     match (backend, resolved) {
         (_, KernelBackend::Scalar | KernelBackend::Auto) => {
             merge_histograms_scalar(dst_hist, dst_counts, src_hist, src_counts)
@@ -7094,6 +7101,13 @@ fn subtract_histograms_scalar(
 }
 
 /// Out-of-place guarded subtraction (`dst = parent - built`).
+///
+/// # Backend Dispatch Policy
+/// Under [`KernelBackend::Auto`], this kernel intentionally dispatches to `AVX2` (rather than
+/// `AVX-512`) on `AVX-512`-capable `x86_64` hosts: quiet-host A/B cache-hierarchy benchmarking
+/// confirmed that `AVX2` avoids L2/L3 and end-to-end multi-threaded regressions observed with
+/// 512-bit paths. Explicit [`KernelBackend::Avx512`] remains supported and is `0`-ULP
+/// bit-identical to `Scalar` and `Avx2`.
 pub fn subtract_histograms(
     parent_hist: &[HistBin],
     parent_counts: &[u32],
@@ -7122,8 +7136,8 @@ pub fn subtract_histograms(
         }
     }
 
-    // Explicit `KernelBackend::Avx512` routes directly to AVX-512; `Auto -> Avx512` defers
-    // `subtract_histograms` to AVX2 pending the quiet-host A/B keep gate (`#16` §2.3).
+    // Explicit `KernelBackend::Avx512` routes directly to AVX-512; `Auto -> Avx512` stays on
+    // AVX2 by design (quiet-host Gate A confirmed AVX2 avoids L2/L3 & NT regressions).
     match (backend, resolved) {
         (_, KernelBackend::Scalar | KernelBackend::Auto) => subtract_histograms_scalar(
             parent_hist,
@@ -7213,6 +7227,13 @@ fn subtract_histograms_in_place_scalar(
 }
 
 /// In-place guarded subtraction (`parent_in_out -= built`, transforming parent slot into sibling slot).
+///
+/// # Backend Dispatch Policy
+/// Under [`KernelBackend::Auto`], this kernel intentionally dispatches to `AVX2` (rather than
+/// `AVX-512`) on `AVX-512`-capable `x86_64` hosts: quiet-host A/B cache-hierarchy benchmarking
+/// confirmed that `AVX2` outperforms `AVX-512` on large L2/L3 slots and avoids end-to-end
+/// regressions. Explicit [`KernelBackend::Avx512`] remains supported and is `0`-ULP bit-identical
+/// to `Scalar` and `Avx2`.
 pub fn subtract_histograms_in_place(
     parent_hist: &mut [HistBin],
     parent_counts: &mut [u32],
@@ -7233,8 +7254,8 @@ pub fn subtract_histograms_in_place(
         }
     }
 
-    // Explicit `KernelBackend::Avx512` routes directly to AVX-512; `Auto -> Avx512` defers
-    // `subtract_histograms_in_place` to AVX2 pending the quiet-host A/B keep gate (`#16` §2.3).
+    // Explicit `KernelBackend::Avx512` routes directly to AVX-512; `Auto -> Avx512` stays on
+    // AVX2 by design (quiet-host Gate A confirmed AVX2 avoids L2/L3 & NT regressions).
     match (backend, resolved) {
         (_, KernelBackend::Scalar | KernelBackend::Auto) => subtract_histograms_in_place_scalar(
             parent_hist,

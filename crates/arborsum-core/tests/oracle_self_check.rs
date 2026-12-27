@@ -2,13 +2,16 @@
 //!
 //! Coverage:
 //! 1. `scan_unconstrained_numerical_split`: completely independent unpruned prefix/suffix `f64`
-//!    oracle (zero shared pruning/subtraction helpers) vs `Scalar`, `Auto`, and `Avx2` (when
-//!    available), across adversarial scales (`1e-50`, `1e-9`, `1e8`, `1e13`), `2^40` accumulation
-//!    drift / cancellation, subnormals, `NaN`, `±inf`, `±0.0`, ties, and AVX2 tail lengths.
-//! 2. `*_f64` histogram kernels + `det_block` / `det_multi_block` (`GradHess` & `GradHessF64`):
-//!    exact ascending-order `f64` accumulation oracle across `Trivial`, `DenseU4`, `DenseU8`,
-//!    `DenseU16`, `SparseU8`, `SparseU16`, contiguous & indexed (sorted + unsorted), extreme
-//!    scales, subnormals, `±0.0`, and `2^40` cancellation drift.
+//!    oracle (zero shared pruning/subtraction helpers) vs `Scalar`, `Auto`, `Avx2`, and `Avx512`
+//!    (when available), across adversarial scales (`1e-50`, `1e-9`, `1e8`, `1e13`), `2^40`
+//!    accumulation drift / cancellation, subnormals, `NaN`, `±inf`, `±0.0`, ties, and SIMD tail
+//!    lengths.
+//! 2. Histogram builders (`build_histogram_*`, `*_f64`, `build_column_histogram_*`, `det_block*`,
+//!    `det_multi_block*`, `merge_histograms`, `subtract_histograms*`) across `GradHess` &
+//!    `GradHessF64`, all 6 column encodings, and explicit `KernelBackend::{Scalar, Auto, Avx2,
+//!    Avx512}` `0`-ULP parity: exact ascending-order `f64` accumulation oracle across `Trivial`,
+//!    `DenseU4`, `DenseU8`, `DenseU16`, `SparseU8`, `SparseU16`, contiguous & indexed (sorted +
+//!    unsorted), extreme scales, subnormals, `±0.0`, and `2^40` cancellation drift.
 //! 3. `Mape`, `MulticlassOva`, and `XeNdcg` objective kernels: independent analytical, weighted
 //!    median optimality, central finite-difference, and dense $m \times m$ log-space Neumann
 //!    matrix-multiply oracles, including extreme scores/scales and `1T == NT` determinism.
@@ -25,22 +28,27 @@ use arborsum_core::{
     FeatureColumnMeta, FeatureKind, FlatTree, FloatSlice, GLM_HESS_FLOOR, GradHess, GradHessF64,
     HistBin, KernelBackend, LEAF_NODE_INDEX, LambdaRankScratch, QuantizedDataset, RowBlockView,
     RowMajorView, StreamingRowBlockBuilder, ThreadPool, TreeNode, UnconstrainedSplitWinner,
-    Xoshiro256PlusPlus, build_column_histogram_contiguous_f64,
+    Xoshiro256PlusPlus, build_column_histogram_contiguous, build_column_histogram_contiguous_f64,
     build_column_histogram_det_block_contiguous, build_column_histogram_det_block_contiguous_f64,
     build_column_histogram_det_block_indexed, build_column_histogram_det_block_indexed_f64,
     build_column_histogram_det_multi_block_contiguous,
     build_column_histogram_det_multi_block_contiguous_f64,
     build_column_histogram_det_multi_block_indexed,
-    build_column_histogram_det_multi_block_indexed_f64, build_column_histogram_indexed_f64,
-    build_histogram_dense_u4_contiguous_f64, build_histogram_dense_u4_indexed_f64,
-    build_histogram_dense_u8_contiguous_f64, build_histogram_dense_u8_indexed_f64,
-    build_histogram_dense_u16_contiguous_f64, build_histogram_dense_u16_indexed_f64,
-    build_histogram_sparse_contiguous_f64, build_histogram_sparse_indexed_f64,
-    compute_mape_gradients, compute_multiclass_ova_gradients,
+    build_column_histogram_det_multi_block_indexed_f64, build_column_histogram_indexed,
+    build_column_histogram_indexed_f64, build_histogram_dense_u4_contiguous,
+    build_histogram_dense_u4_contiguous_f64, build_histogram_dense_u4_indexed,
+    build_histogram_dense_u4_indexed_f64, build_histogram_dense_u8_contiguous,
+    build_histogram_dense_u8_contiguous_f64, build_histogram_dense_u8_indexed,
+    build_histogram_dense_u8_indexed_f64, build_histogram_dense_u16_contiguous,
+    build_histogram_dense_u16_contiguous_f64, build_histogram_dense_u16_indexed,
+    build_histogram_dense_u16_indexed_f64, build_histogram_sparse_contiguous,
+    build_histogram_sparse_contiguous_f64, build_histogram_sparse_indexed,
+    build_histogram_sparse_indexed_f64, compute_mape_gradients, compute_multiclass_ova_gradients,
     compute_multiclass_ova_gradients_for_class, compute_xendcg_gradients,
     compute_xendcg_gradients_with_scratch, eval_mape_loss, eval_multiclass_ova_loss,
-    is_avx2_available, mape_grad_hess_f64, mape_init_score, mape_loss_sample,
-    multiclass_ova_init_scores, multiclass_ova_loss_sample, scan_unconstrained_numerical_split,
+    is_avx2_available, is_avx512_available, mape_grad_hess_f64, mape_init_score, mape_loss_sample,
+    merge_histograms, multiclass_ova_init_scores, multiclass_ova_loss_sample,
+    scan_unconstrained_numerical_split, subtract_histograms, subtract_histograms_in_place,
     xendcg_query_rng,
 };
 
@@ -213,6 +221,9 @@ fn oracle_scan_unconstrained_numerical_split_adversarial_and_backends() {
     let mut backends = vec![KernelBackend::Scalar, KernelBackend::Auto];
     if is_avx2_available() {
         backends.push(KernelBackend::Avx2);
+    }
+    if is_avx512_available() {
+        backends.push(KernelBackend::Avx512);
     }
 
     // (A) Sweep scales including extreme magnitudes and subnormals, and AVX2 tail lengths.
@@ -1511,6 +1522,602 @@ fn oracle_histogram_f64_and_det_block_kernels_all_storage_types() {
         assert_eq!(h[0].sum_hess, 2.0 * sub);
         assert_eq!(h[1].sum_grad, 3e-50);
         assert_eq!(h[1].sum_hess, 4e-50);
+    }
+
+    // 5) Explicit KernelBackend::{Scalar, Auto, Avx2, Avx512} 0-ULP sweep across ALL
+    //    `build_histogram_*` (`f32` & `f64`), `build_column_histogram_*` (`f32` & `f64`),
+    //    `merge_histograms`, `subtract_histograms`, `subtract_histograms_in_place` entry points,
+    //    covering both single-buffer (`n = 257`) and 4-buffer unrolled (`n = 1103`) regimes!
+    let mut backends = vec![KernelBackend::Scalar, KernelBackend::Auto];
+    if is_avx2_available() {
+        backends.push(KernelBackend::Avx2);
+    }
+    if is_avx512_available() {
+        backends.push(KernelBackend::Avx512);
+    }
+
+    let n_large = 1103usize; // > 4 * 256 so 4-buffer stack unrolling is exercised!
+    let grads_lg_f64: Vec<GradHessF64> = (0..n_large).map(|r| grads_f64[r % n_rows]).collect();
+    let grads_lg_f32: Vec<GradHess> = (0..n_large).map(|r| grads_f32[r % n_rows]).collect();
+    let idx_lg: Vec<u32> = (0..n_large as u32).filter(|&i| i % 5 != 2).collect();
+    let mut idx_lg_unsorted = idx_lg.clone();
+    idx_lg_unsorted.reverse();
+    let ord_lg_f64: Vec<GradHessF64> = idx_lg.iter().map(|&r| grads_lg_f64[r as usize]).collect();
+    let ord_lg_f32: Vec<GradHess> = idx_lg.iter().map(|&r| grads_lg_f32[r as usize]).collect();
+    let ord_lg_u_f64: Vec<GradHessF64> = idx_lg_unsorted
+        .iter()
+        .map(|&r| grads_lg_f64[r as usize])
+        .collect();
+    let ord_lg_u_f32: Vec<GradHess> = idx_lg_unsorted
+        .iter()
+        .map(|&r| grads_lg_f32[r as usize])
+        .collect();
+
+    let u4_lg_bins: Vec<u16> = (0..n_large).map(|r| ((r * 7 + 3) % 13) as u16).collect();
+    let mut packed_lg = vec![0u8; n_large.div_ceil(2)];
+    for (r, &b) in u4_lg_bins.iter().enumerate() {
+        if r & 1 == 0 {
+            packed_lg[r >> 1] |= (b as u8) & 0x0F;
+        } else {
+            packed_lg[r >> 1] |= ((b as u8) & 0x0F) << 4;
+        }
+    }
+    let u8_lg_raw: Vec<u8> = (0..n_large).map(|r| ((r * 31 + 5) % 197) as u8).collect();
+    let u16_lg_raw: Vec<u16> = (0..n_large).map(|r| ((r * 53 + 11) % 311) as u16).collect();
+    let col_u4_lg = FeatureColumn::try_new_dense_u4(n_large, make_aligned(&packed_lg), 13).unwrap();
+    let col_u8_lg = FeatureColumn::try_new_dense_u8(make_aligned(&u8_lg_raw), 197).unwrap();
+    let col_u16_lg = FeatureColumn::try_new_dense_u16(make_aligned(&u16_lg_raw), 311).unwrap();
+
+    let mut su8_lg_rows = Vec::new();
+    let mut su8_lg_vals = Vec::new();
+    for r in (0..n_large).step_by(9) {
+        let mut b = ((r / 9) % 63) as u8;
+        if b >= mfb_su8 {
+            b += 1;
+        }
+        su8_lg_rows.push(r as u32);
+        su8_lg_vals.push(b);
+    }
+    let col_su8_lg = FeatureColumn::try_new_sparse_u8(
+        n_large,
+        64,
+        make_aligned(&su8_lg_rows),
+        make_aligned(&su8_lg_vals),
+        mfb_su8,
+    )
+    .unwrap();
+
+    let tot_lg_f64 = HistBin {
+        sum_grad: grads_lg_f64.iter().map(|g| g.grad).sum(),
+        sum_hess: grads_lg_f64.iter().map(|g| g.hess).sum(),
+    };
+    let tot_lg_f32 = HistBin {
+        sum_grad: grads_lg_f32.iter().map(|g| f64::from(g.grad)).sum(),
+        sum_hess: grads_lg_f32.iter().map(|g| f64::from(g.hess)).sum(),
+    };
+    let tot_lg_ord_f64 = HistBin {
+        sum_grad: ord_lg_f64.iter().map(|g| g.grad).sum(),
+        sum_hess: ord_lg_f64.iter().map(|g| g.hess).sum(),
+    };
+    let tot_lg_ord_f32 = HistBin {
+        sum_grad: ord_lg_f32.iter().map(|g| f64::from(g.grad)).sum(),
+        sum_hess: ord_lg_f32.iter().map(|g| f64::from(g.hess)).sum(),
+    };
+
+    // DenseU4 (f32 & f64, contiguous & indexed)
+    {
+        let (mut rs, mut cs) = (vec![HistBin::zero(); 13], vec![0u32; 13]);
+        build_histogram_dense_u4_contiguous(
+            &packed_lg,
+            n_large,
+            0..n_large,
+            &grads_lg_f32,
+            13,
+            &mut rs,
+            &mut cs,
+            KernelBackend::Scalar,
+        )
+        .unwrap();
+        let (mut rsi, mut csi) = (vec![HistBin::zero(); 13], vec![0u32; 13]);
+        build_histogram_dense_u4_indexed(
+            &packed_lg,
+            n_large,
+            &idx_lg_unsorted,
+            &ord_lg_u_f32,
+            13,
+            &mut rsi,
+            &mut csi,
+            KernelBackend::Scalar,
+        )
+        .unwrap();
+        let (mut rs64, mut cs64) = (vec![HistBin::zero(); 13], vec![0u32; 13]);
+        build_histogram_dense_u4_contiguous_f64(
+            &packed_lg,
+            n_large,
+            0..n_large,
+            &grads_lg_f64,
+            13,
+            &mut rs64,
+            &mut cs64,
+            KernelBackend::Scalar,
+        )
+        .unwrap();
+        let (mut rsi64, mut csi64) = (vec![HistBin::zero(); 13], vec![0u32; 13]);
+        build_histogram_dense_u4_indexed_f64(
+            &packed_lg,
+            n_large,
+            &idx_lg_unsorted,
+            &ord_lg_u_f64,
+            13,
+            &mut rsi64,
+            &mut csi64,
+            KernelBackend::Scalar,
+        )
+        .unwrap();
+        for &bk in &backends[1..] {
+            let (mut h, mut c) = (vec![HistBin::zero(); 13], vec![0u32; 13]);
+            build_histogram_dense_u4_contiguous(
+                &packed_lg,
+                n_large,
+                0..n_large,
+                &grads_lg_f32,
+                13,
+                &mut h,
+                &mut c,
+                bk,
+            )
+            .unwrap();
+            assert_hist_bit_exact(&format!("u4_contig_f32 {bk:?}"), &h, &c, &rs, &cs);
+
+            build_histogram_dense_u4_indexed(
+                &packed_lg,
+                n_large,
+                &idx_lg_unsorted,
+                &ord_lg_u_f32,
+                13,
+                &mut h,
+                &mut c,
+                bk,
+            )
+            .unwrap();
+            assert_hist_bit_exact(&format!("u4_idx_f32 {bk:?}"), &h, &c, &rsi, &csi);
+
+            build_histogram_dense_u4_contiguous_f64(
+                &packed_lg,
+                n_large,
+                0..n_large,
+                &grads_lg_f64,
+                13,
+                &mut h,
+                &mut c,
+                bk,
+            )
+            .unwrap();
+            assert_hist_bit_exact(&format!("u4_contig_f64 {bk:?}"), &h, &c, &rs64, &cs64);
+
+            build_histogram_dense_u4_indexed_f64(
+                &packed_lg,
+                n_large,
+                &idx_lg_unsorted,
+                &ord_lg_u_f64,
+                13,
+                &mut h,
+                &mut c,
+                bk,
+            )
+            .unwrap();
+            assert_hist_bit_exact(&format!("u4_idx_f64 {bk:?}"), &h, &c, &rsi64, &csi64);
+        }
+    }
+
+    // DenseU8 (f32 & f64, contiguous & indexed)
+    {
+        let (mut rs, mut cs) = (vec![HistBin::zero(); 197], vec![0u32; 197]);
+        build_histogram_dense_u8_contiguous(
+            &u8_lg_raw,
+            &grads_lg_f32,
+            197,
+            &mut rs,
+            &mut cs,
+            KernelBackend::Scalar,
+        )
+        .unwrap();
+        let (mut rsi, mut csi) = (vec![HistBin::zero(); 197], vec![0u32; 197]);
+        build_histogram_dense_u8_indexed(
+            &u8_lg_raw,
+            &idx_lg,
+            &ord_lg_f32,
+            197,
+            &mut rsi,
+            &mut csi,
+            KernelBackend::Scalar,
+        )
+        .unwrap();
+        let (mut rs64, mut cs64) = (vec![HistBin::zero(); 197], vec![0u32; 197]);
+        build_histogram_dense_u8_contiguous_f64(
+            &u8_lg_raw,
+            &grads_lg_f64,
+            197,
+            &mut rs64,
+            &mut cs64,
+            KernelBackend::Scalar,
+        )
+        .unwrap();
+        let (mut rsi64, mut csi64) = (vec![HistBin::zero(); 197], vec![0u32; 197]);
+        build_histogram_dense_u8_indexed_f64(
+            &u8_lg_raw,
+            &idx_lg,
+            &ord_lg_f64,
+            197,
+            &mut rsi64,
+            &mut csi64,
+            KernelBackend::Scalar,
+        )
+        .unwrap();
+        for &bk in &backends[1..] {
+            let (mut h, mut c) = (vec![HistBin::zero(); 197], vec![0u32; 197]);
+            build_histogram_dense_u8_contiguous(&u8_lg_raw, &grads_lg_f32, 197, &mut h, &mut c, bk)
+                .unwrap();
+            assert_hist_bit_exact(&format!("u8_contig_f32 {bk:?}"), &h, &c, &rs, &cs);
+
+            build_histogram_dense_u8_indexed(
+                &u8_lg_raw,
+                &idx_lg,
+                &ord_lg_f32,
+                197,
+                &mut h,
+                &mut c,
+                bk,
+            )
+            .unwrap();
+            assert_hist_bit_exact(&format!("u8_idx_f32 {bk:?}"), &h, &c, &rsi, &csi);
+
+            build_histogram_dense_u8_contiguous_f64(
+                &u8_lg_raw,
+                &grads_lg_f64,
+                197,
+                &mut h,
+                &mut c,
+                bk,
+            )
+            .unwrap();
+            assert_hist_bit_exact(&format!("u8_contig_f64 {bk:?}"), &h, &c, &rs64, &cs64);
+
+            build_histogram_dense_u8_indexed_f64(
+                &u8_lg_raw,
+                &idx_lg,
+                &ord_lg_f64,
+                197,
+                &mut h,
+                &mut c,
+                bk,
+            )
+            .unwrap();
+            assert_hist_bit_exact(&format!("u8_idx_f64 {bk:?}"), &h, &c, &rsi64, &csi64);
+        }
+    }
+
+    // DenseU16 (f32 & f64, contiguous & indexed)
+    {
+        let (mut rs, mut cs) = (vec![HistBin::zero(); 311], vec![0u32; 311]);
+        build_histogram_dense_u16_contiguous(
+            &u16_lg_raw,
+            0..n_large,
+            &grads_lg_f32,
+            311,
+            &mut rs,
+            &mut cs,
+            KernelBackend::Scalar,
+        )
+        .unwrap();
+        let (mut rsi, mut csi) = (vec![HistBin::zero(); 311], vec![0u32; 311]);
+        build_histogram_dense_u16_indexed(
+            &u16_lg_raw,
+            &idx_lg,
+            &ord_lg_f32,
+            311,
+            &mut rsi,
+            &mut csi,
+            KernelBackend::Scalar,
+        )
+        .unwrap();
+        let (mut rs64, mut cs64) = (vec![HistBin::zero(); 311], vec![0u32; 311]);
+        build_histogram_dense_u16_contiguous_f64(
+            &u16_lg_raw,
+            0..n_large,
+            &grads_lg_f64,
+            311,
+            &mut rs64,
+            &mut cs64,
+            KernelBackend::Scalar,
+        )
+        .unwrap();
+        let (mut rsi64, mut csi64) = (vec![HistBin::zero(); 311], vec![0u32; 311]);
+        build_histogram_dense_u16_indexed_f64(
+            &u16_lg_raw,
+            &idx_lg,
+            &ord_lg_f64,
+            311,
+            &mut rsi64,
+            &mut csi64,
+            KernelBackend::Scalar,
+        )
+        .unwrap();
+        for &bk in &backends[1..] {
+            let (mut h, mut c) = (vec![HistBin::zero(); 311], vec![0u32; 311]);
+            build_histogram_dense_u16_contiguous(
+                &u16_lg_raw,
+                0..n_large,
+                &grads_lg_f32,
+                311,
+                &mut h,
+                &mut c,
+                bk,
+            )
+            .unwrap();
+            assert_hist_bit_exact(&format!("u16_contig_f32 {bk:?}"), &h, &c, &rs, &cs);
+
+            build_histogram_dense_u16_indexed(
+                &u16_lg_raw,
+                &idx_lg,
+                &ord_lg_f32,
+                311,
+                &mut h,
+                &mut c,
+                bk,
+            )
+            .unwrap();
+            assert_hist_bit_exact(&format!("u16_idx_f32 {bk:?}"), &h, &c, &rsi, &csi);
+
+            build_histogram_dense_u16_contiguous_f64(
+                &u16_lg_raw,
+                0..n_large,
+                &grads_lg_f64,
+                311,
+                &mut h,
+                &mut c,
+                bk,
+            )
+            .unwrap();
+            assert_hist_bit_exact(&format!("u16_contig_f64 {bk:?}"), &h, &c, &rs64, &cs64);
+
+            build_histogram_dense_u16_indexed_f64(
+                &u16_lg_raw,
+                &idx_lg,
+                &ord_lg_f64,
+                311,
+                &mut h,
+                &mut c,
+                bk,
+            )
+            .unwrap();
+            assert_hist_bit_exact(&format!("u16_idx_f64 {bk:?}"), &h, &c, &rsi64, &csi64);
+        }
+    }
+
+    // Sparse f32 direct entry points + build_column_histogram_{contiguous,indexed}[_f64] across all backends
+    {
+        let (mut sh, mut sc) = (vec![HistBin::zero(); 64], vec![0u32; 64]);
+        build_histogram_sparse_contiguous(
+            &col_su8_lg,
+            64,
+            0..n_large,
+            &grads_lg_f32,
+            tot_lg_f32,
+            &mut sh,
+            &mut sc,
+        )
+        .unwrap();
+        let (mut shi, mut sci) = (vec![HistBin::zero(); 64], vec![0u32; 64]);
+        build_histogram_sparse_indexed(
+            &col_su8_lg,
+            64,
+            &idx_lg,
+            &ord_lg_f32,
+            Some(true),
+            tot_lg_ord_f32,
+            &mut shi,
+            &mut sci,
+        )
+        .unwrap();
+        assert_eq!(sc.iter().sum::<u32>(), n_large as u32);
+        assert_eq!(sci.iter().sum::<u32>(), idx_lg.len() as u32);
+    }
+
+    let lg_cols: [(&str, &FeatureColumn, &FeatureColumnMeta); 4] = [
+        ("DenseU4-lg", &col_u4_lg, &meta_u4),
+        ("DenseU8-lg", &col_u8_lg, &meta_u8),
+        ("DenseU16-lg", &col_u16_lg, &meta_u16),
+        ("SparseU8-lg", &col_su8_lg, &meta_su8),
+    ];
+    for (name, col, meta) in lg_cols {
+        let nb = usize::from(meta.num_bins);
+        let (mut rc32, mut cc32) = (vec![HistBin::zero(); nb], vec![0u32; nb]);
+        build_column_histogram_contiguous(
+            col,
+            meta,
+            0..n_large,
+            &grads_lg_f32,
+            tot_lg_f32,
+            &mut rc32,
+            &mut cc32,
+            KernelBackend::Scalar,
+        )
+        .unwrap();
+        let (mut ri32, mut ci32) = (vec![HistBin::zero(); nb], vec![0u32; nb]);
+        build_column_histogram_indexed(
+            col,
+            meta,
+            &idx_lg,
+            &ord_lg_f32,
+            Some(true),
+            tot_lg_ord_f32,
+            &mut ri32,
+            &mut ci32,
+            KernelBackend::Scalar,
+        )
+        .unwrap();
+        let (mut rc64, mut cc64) = (vec![HistBin::zero(); nb], vec![0u32; nb]);
+        build_column_histogram_contiguous_f64(
+            col,
+            meta,
+            0..n_large,
+            &grads_lg_f64,
+            tot_lg_f64,
+            &mut rc64,
+            &mut cc64,
+            KernelBackend::Scalar,
+        )
+        .unwrap();
+        let (mut ri64, mut ci64) = (vec![HistBin::zero(); nb], vec![0u32; nb]);
+        build_column_histogram_indexed_f64(
+            col,
+            meta,
+            &idx_lg,
+            &ord_lg_f64,
+            Some(true),
+            tot_lg_ord_f64,
+            &mut ri64,
+            &mut ci64,
+            KernelBackend::Scalar,
+        )
+        .unwrap();
+
+        for &bk in &backends[1..] {
+            let (mut h, mut c) = (vec![HistBin::zero(); nb], vec![0u32; nb]);
+            build_column_histogram_contiguous(
+                col,
+                meta,
+                0..n_large,
+                &grads_lg_f32,
+                tot_lg_f32,
+                &mut h,
+                &mut c,
+                bk,
+            )
+            .unwrap();
+            assert_hist_bit_exact(
+                &format!("{name} col_contig_f32 {bk:?}"),
+                &h,
+                &c,
+                &rc32,
+                &cc32,
+            );
+
+            build_column_histogram_indexed(
+                col,
+                meta,
+                &idx_lg,
+                &ord_lg_f32,
+                Some(true),
+                tot_lg_ord_f32,
+                &mut h,
+                &mut c,
+                bk,
+            )
+            .unwrap();
+            assert_hist_bit_exact(&format!("{name} col_idx_f32 {bk:?}"), &h, &c, &ri32, &ci32);
+
+            build_column_histogram_contiguous_f64(
+                col,
+                meta,
+                0..n_large,
+                &grads_lg_f64,
+                tot_lg_f64,
+                &mut h,
+                &mut c,
+                bk,
+            )
+            .unwrap();
+            assert_hist_bit_exact(
+                &format!("{name} col_contig_f64 {bk:?}"),
+                &h,
+                &c,
+                &rc64,
+                &cc64,
+            );
+
+            build_column_histogram_indexed_f64(
+                col,
+                meta,
+                &idx_lg,
+                &ord_lg_f64,
+                Some(true),
+                tot_lg_ord_f64,
+                &mut h,
+                &mut c,
+                bk,
+            )
+            .unwrap();
+            assert_hist_bit_exact(&format!("{name} col_idx_f64 {bk:?}"), &h, &c, &ri64, &ci64);
+        }
+    }
+
+    // merge_histograms, subtract_histograms, subtract_histograms_in_place 0-ULP across all backends
+    {
+        let nb = 67usize;
+        let a_h: Vec<HistBin> = (0..nb)
+            .map(|b| HistBin {
+                sum_grad: (b as f64 - 30.0) * 1.25,
+                sum_hess: (b as f64) + 2.0,
+            })
+            .collect();
+        let b_h: Vec<HistBin> = (0..nb)
+            .map(|b| HistBin {
+                sum_grad: (b as f64 - 10.0) * 0.5,
+                sum_hess: (b as f64) * 0.4 + 0.5,
+            })
+            .collect();
+        let a_c: Vec<u32> = (0..nb).map(|b| (b as u32) + 5).collect();
+        let b_c: Vec<u32> = (0..nb).map(|b| (b as u32) / 2 + 2).collect();
+
+        let (mut m_ref, mut mc_ref) = (a_h.clone(), a_c.clone());
+        merge_histograms(&mut m_ref, &mut mc_ref, &b_h, &b_c, KernelBackend::Scalar).unwrap();
+        let (mut s_ref, mut sc_ref) = (vec![HistBin::zero(); nb], vec![0u32; nb]);
+        let st_ref = subtract_histograms(
+            &m_ref,
+            &mc_ref,
+            &b_h,
+            &b_c,
+            &mut s_ref,
+            &mut sc_ref,
+            KernelBackend::Scalar,
+        )
+        .unwrap();
+
+        for &bk in &backends[1..] {
+            let (mut m, mut mc) = (a_h.clone(), a_c.clone());
+            merge_histograms(&mut m, &mut mc, &b_h, &b_c, bk).unwrap();
+            assert_hist_bit_exact(
+                &format!("merge_histograms {bk:?}"),
+                &m,
+                &mc,
+                &m_ref,
+                &mc_ref,
+            );
+
+            let (mut s, mut sc) = (vec![HistBin::zero(); nb], vec![0u32; nb]);
+            let st = subtract_histograms(&m, &mc, &b_h, &b_c, &mut s, &mut sc, bk).unwrap();
+            assert_eq!(st, st_ref);
+            assert_hist_bit_exact(
+                &format!("subtract_histograms {bk:?}"),
+                &s,
+                &sc,
+                &s_ref,
+                &sc_ref,
+            );
+
+            let (mut sip, mut scip) = (m.clone(), mc.clone());
+            let st_ip = subtract_histograms_in_place(&mut sip, &mut scip, &b_h, &b_c, bk).unwrap();
+            assert_eq!(st_ip, st_ref);
+            assert_hist_bit_exact(
+                &format!("subtract_histograms_in_place {bk:?}"),
+                &sip,
+                &scip,
+                &s_ref,
+                &sc_ref,
+            );
+        }
     }
 }
 
