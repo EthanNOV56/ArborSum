@@ -22,6 +22,8 @@
 pub mod histogram;
 pub mod objective;
 #[cfg(target_arch = "x86_64")]
+mod simd_avx512;
+#[cfg(target_arch = "x86_64")]
 mod simd_x86;
 
 pub use linearspan_blas::scal;

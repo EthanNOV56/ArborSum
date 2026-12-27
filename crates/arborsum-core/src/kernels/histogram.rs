@@ -7021,11 +7021,25 @@ pub fn merge_histograms(
         });
     }
 
-    match resolved {
-        KernelBackend::Scalar | KernelBackend::Auto => {
+    // Explicit `KernelBackend::Avx512` routes directly to AVX-512; `Auto -> Avx512` defers
+    // `merge_histograms` to AVX2 pending the quiet-host A/B keep gate (`#16` §2.3).
+    match (backend, resolved) {
+        (_, KernelBackend::Scalar | KernelBackend::Auto) => {
             merge_histograms_scalar(dst_hist, dst_counts, src_hist, src_counts)
         }
-        KernelBackend::Avx2 | KernelBackend::Avx512 => {
+        (KernelBackend::Avx512, KernelBackend::Avx512) => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                crate::kernels::simd_avx512::merge_histograms_avx512(
+                    dst_hist, dst_counts, src_hist, src_counts,
+                )
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                unreachable!("KernelBackend::resolve rejects Avx512 on non-x86_64 targets")
+            }
+        }
+        (_, KernelBackend::Avx2 | KernelBackend::Avx512) => {
             #[cfg(target_arch = "x86_64")]
             {
                 crate::kernels::simd_x86::merge_histograms_avx2(
@@ -7108,8 +7122,10 @@ pub fn subtract_histograms(
         }
     }
 
-    match resolved {
-        KernelBackend::Scalar | KernelBackend::Auto => subtract_histograms_scalar(
+    // Explicit `KernelBackend::Avx512` routes directly to AVX-512; `Auto -> Avx512` defers
+    // `subtract_histograms` to AVX2 pending the quiet-host A/B keep gate (`#16` §2.3).
+    match (backend, resolved) {
+        (_, KernelBackend::Scalar | KernelBackend::Auto) => subtract_histograms_scalar(
             parent_hist,
             parent_counts,
             built_hist,
@@ -7117,7 +7133,24 @@ pub fn subtract_histograms(
             dst_hist,
             dst_counts,
         ),
-        KernelBackend::Avx2 | KernelBackend::Avx512 => {
+        (KernelBackend::Avx512, KernelBackend::Avx512) => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                crate::kernels::simd_avx512::subtract_histograms_avx512(
+                    parent_hist,
+                    parent_counts,
+                    built_hist,
+                    built_counts,
+                    dst_hist,
+                    dst_counts,
+                )
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                unreachable!("KernelBackend::resolve rejects Avx512 on non-x86_64 targets")
+            }
+        }
+        (_, KernelBackend::Avx2 | KernelBackend::Avx512) => {
             #[cfg(target_arch = "x86_64")]
             {
                 crate::kernels::simd_x86::subtract_histograms_avx2(
@@ -7200,14 +7233,31 @@ pub fn subtract_histograms_in_place(
         }
     }
 
-    match resolved {
-        KernelBackend::Scalar | KernelBackend::Auto => subtract_histograms_in_place_scalar(
+    // Explicit `KernelBackend::Avx512` routes directly to AVX-512; `Auto -> Avx512` defers
+    // `subtract_histograms_in_place` to AVX2 pending the quiet-host A/B keep gate (`#16` §2.3).
+    match (backend, resolved) {
+        (_, KernelBackend::Scalar | KernelBackend::Auto) => subtract_histograms_in_place_scalar(
             parent_hist,
             parent_counts,
             built_hist,
             built_counts,
         ),
-        KernelBackend::Avx2 | KernelBackend::Avx512 => {
+        (KernelBackend::Avx512, KernelBackend::Avx512) => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                crate::kernels::simd_avx512::subtract_histograms_in_place_avx512(
+                    parent_hist,
+                    parent_counts,
+                    built_hist,
+                    built_counts,
+                )
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                unreachable!("KernelBackend::resolve rejects Avx512 on non-x86_64 targets")
+            }
+        }
+        (_, KernelBackend::Avx2 | KernelBackend::Avx512) => {
             #[cfg(target_arch = "x86_64")]
             {
                 crate::kernels::simd_x86::subtract_histograms_in_place_avx2(
@@ -7432,7 +7482,7 @@ pub fn scan_unconstrained_numerical_split(
             min_child_weight,
             reg_lambda,
         ),
-        KernelBackend::Avx2 | KernelBackend::Avx512 => {
+        KernelBackend::Avx2 => {
             #[cfg(target_arch = "x86_64")]
             {
                 crate::kernels::simd_x86::scan_unconstrained_numerical_split_avx2(
@@ -7451,6 +7501,27 @@ pub fn scan_unconstrained_numerical_split(
             #[cfg(not(target_arch = "x86_64"))]
             {
                 unreachable!("KernelBackend::resolve rejects Avx2 on non-x86_64 targets")
+            }
+        }
+        KernelBackend::Avx512 => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                crate::kernels::simd_avx512::scan_unconstrained_numerical_split_avx512(
+                    hist,
+                    counts,
+                    k_fin,
+                    parent_sum,
+                    parent_count,
+                    parent_gain,
+                    gain_threshold,
+                    min_child_samples,
+                    min_child_weight,
+                    reg_lambda,
+                )
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                unreachable!("KernelBackend::resolve rejects Avx512 on non-x86_64 targets")
             }
         }
     };
@@ -10783,6 +10854,23 @@ mod tests {
             )
             .unwrap();
             assert_winner_bit_exact(scalar, avx2, &format!("{ctx} (Avx2 vs Scalar)"));
+        }
+        if is_avx512_available() {
+            let avx512 = scan_unconstrained_numerical_split(
+                hist,
+                counts,
+                k_fin,
+                parent_sum,
+                parent_count,
+                parent_gain,
+                gain_threshold,
+                min_child_samples,
+                min_child_weight,
+                reg_lambda,
+                KernelBackend::Avx512,
+            )
+            .unwrap();
+            assert_winner_bit_exact(scalar, avx512, &format!("{ctx} (Avx512 vs Scalar)"));
         }
         scalar
     }
