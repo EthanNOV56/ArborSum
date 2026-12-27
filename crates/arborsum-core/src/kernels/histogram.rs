@@ -47,10 +47,26 @@ pub(crate) const CANCELLATION_MG_SQ_LIMIT: f64 = 1.0e150;
 /// (`4 * 384 * 20 B = 30.0 KiB < 32 KiB` L1d).
 pub const DENSE_U16_MAX_4BUF_BINS: usize = 384;
 
+/// Returns `true` when the executing `x86_64` CPU supports AVX-512 Foundation, Doubleword/Quadword,
+/// and Vector Length extensions (`avx512f && avx512dq && avx512vl`) at runtime.
+#[inline]
+pub fn is_avx512_available() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512dq")
+            && std::arch::is_x86_feature_detected!("avx512vl")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 /// Execution backend selector for histogram and objective micro-kernels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum KernelBackend {
-    /// Automatically dispatches to `Avx2` on `x86_64` when supported at runtime, else `Scalar`.
+    /// Automatically dispatches to `Avx512` -> `Avx2` -> `Scalar` at runtime on `x86_64`.
     #[default]
     Auto,
     /// Forces the 100% safe scalar reference implementation.
@@ -58,16 +74,21 @@ pub enum KernelBackend {
     /// Explicitly requires the `x86_64` AVX2 implementation (returns [`ArborError::InvalidConfig`]
     /// if runtime AVX2 is unavailable).
     Avx2,
+    /// Explicitly requires the `x86_64` AVX-512 (`avx512f + avx512dq + avx512vl`) implementation
+    /// (returns [`ArborError::InvalidConfig`] if runtime AVX-512 is unavailable).
+    Avx512,
 }
 
 impl KernelBackend {
-    /// Resolves `Auto` to a concrete backend (`Avx2` when available, else `Scalar`) and validates
-    /// explicit `Avx2` availability.
+    /// Resolves `Auto` to a concrete backend (`Avx512` -> `Avx2` -> `Scalar`) and validates
+    /// explicit `Avx2`/`Avx512` availability.
     #[inline]
     pub fn resolve(self) -> Result<Self> {
         match self {
             Self::Auto => {
-                if is_avx2_available() {
+                if is_avx512_available() {
+                    Ok(Self::Avx512)
+                } else if is_avx2_available() {
                     Ok(Self::Avx2)
                 } else {
                     Ok(Self::Scalar)
@@ -81,6 +102,17 @@ impl KernelBackend {
                     Err(ArborError::InvalidConfig {
                         field: "backend",
                         reason: "KernelBackend::Avx2 requested, but runtime AVX2 is unavailable"
+                            .to_string(),
+                    })
+                }
+            }
+            Self::Avx512 => {
+                if is_avx512_available() {
+                    Ok(Self::Avx512)
+                } else {
+                    Err(ArborError::InvalidConfig {
+                        field: "backend",
+                        reason: "KernelBackend::Avx512 requested, but runtime AVX-512 (avx512f+avx512dq+avx512vl) is unavailable"
                             .to_string(),
                     })
                 }
@@ -1474,7 +1506,7 @@ pub fn build_histogram_dense_u4_contiguous(
             out_hist,
             out_counts,
         ),
-        KernelBackend::Avx2 => {
+        KernelBackend::Avx2 | KernelBackend::Avx512 => {
             #[cfg(target_arch = "x86_64")]
             {
                 crate::kernels::simd_x86::build_histogram_dense_u4_contiguous_avx2(
@@ -1577,7 +1609,7 @@ pub fn build_histogram_dense_u4_indexed(
             out_hist,
             out_counts,
         ),
-        KernelBackend::Avx2 => {
+        KernelBackend::Avx2 | KernelBackend::Avx512 => {
             #[cfg(target_arch = "x86_64")]
             {
                 crate::kernels::simd_x86::build_histogram_dense_u4_indexed_avx2(
@@ -2106,7 +2138,7 @@ pub fn build_histogram_dense_u16_contiguous(
         KernelBackend::Scalar | KernelBackend::Auto => build_histogram_dense_u16_contiguous_scalar(
             slice, grads, num_bins, out_hist, out_counts,
         ),
-        KernelBackend::Avx2 => {
+        KernelBackend::Avx2 | KernelBackend::Avx512 => {
             #[cfg(target_arch = "x86_64")]
             {
                 crate::kernels::simd_x86::build_histogram_dense_u16_contiguous_avx2(
@@ -2180,7 +2212,7 @@ pub fn build_histogram_dense_u16_indexed(
             out_hist,
             out_counts,
         ),
-        KernelBackend::Avx2 => {
+        KernelBackend::Avx2 | KernelBackend::Avx512 => {
             #[cfg(target_arch = "x86_64")]
             {
                 crate::kernels::simd_x86::build_histogram_dense_u16_indexed_avx2(
@@ -2375,7 +2407,7 @@ pub fn build_histogram_dense_u8_contiguous(
         KernelBackend::Scalar | KernelBackend::Auto => {
             build_histogram_dense_u8_contiguous_scalar(bins, grads, num_bins, out_hist, out_counts)
         }
-        KernelBackend::Avx2 => {
+        KernelBackend::Avx2 | KernelBackend::Avx512 => {
             #[cfg(target_arch = "x86_64")]
             {
                 crate::kernels::simd_x86::build_histogram_dense_u8_contiguous_avx2(
@@ -2447,7 +2479,7 @@ pub fn build_histogram_dense_u8_indexed(
             out_hist,
             out_counts,
         ),
-        KernelBackend::Avx2 => {
+        KernelBackend::Avx2 | KernelBackend::Avx512 => {
             #[cfg(target_arch = "x86_64")]
             {
                 crate::kernels::simd_x86::build_histogram_dense_u8_indexed_avx2(
@@ -6779,7 +6811,7 @@ pub(crate) fn try_build_bundle_hist_dense_u8_contiguous_avx2(
     group_counts: &mut [u32],
 ) -> Result<bool> {
     #[cfg(target_arch = "x86_64")]
-    if resolved == KernelBackend::Avx2 {
+    if matches!(resolved, KernelBackend::Avx2 | KernelBackend::Avx512) {
         super::simd_x86::build_bundle_hist_dense_u8_contiguous_avx2(
             context,
             bins,
@@ -6821,7 +6853,7 @@ pub(crate) fn try_build_bundle_hist_dense_u16_contiguous_avx2(
     group_counts: &mut [u32],
 ) -> Result<bool> {
     #[cfg(target_arch = "x86_64")]
-    if resolved == KernelBackend::Avx2 {
+    if matches!(resolved, KernelBackend::Avx2 | KernelBackend::Avx512) {
         super::simd_x86::build_bundle_hist_dense_u16_contiguous_avx2(
             context,
             bins,
@@ -6863,7 +6895,7 @@ pub(crate) fn try_build_bundle_hist_dense_u8_indexed_avx2(
     group_counts: &mut [u32],
 ) -> Result<bool> {
     #[cfg(target_arch = "x86_64")]
-    if resolved == KernelBackend::Avx2 {
+    if matches!(resolved, KernelBackend::Avx2 | KernelBackend::Avx512) {
         super::simd_x86::build_bundle_hist_dense_u8_indexed_avx2(
             context,
             bins,
@@ -6908,7 +6940,7 @@ pub(crate) fn try_build_bundle_hist_dense_u16_indexed_avx2(
     group_counts: &mut [u32],
 ) -> Result<bool> {
     #[cfg(target_arch = "x86_64")]
-    if resolved == KernelBackend::Avx2 {
+    if matches!(resolved, KernelBackend::Avx2 | KernelBackend::Avx512) {
         super::simd_x86::build_bundle_hist_dense_u16_indexed_avx2(
             context,
             bins,
@@ -6993,7 +7025,7 @@ pub fn merge_histograms(
         KernelBackend::Scalar | KernelBackend::Auto => {
             merge_histograms_scalar(dst_hist, dst_counts, src_hist, src_counts)
         }
-        KernelBackend::Avx2 => {
+        KernelBackend::Avx2 | KernelBackend::Avx512 => {
             #[cfg(target_arch = "x86_64")]
             {
                 crate::kernels::simd_x86::merge_histograms_avx2(
@@ -7085,7 +7117,7 @@ pub fn subtract_histograms(
             dst_hist,
             dst_counts,
         ),
-        KernelBackend::Avx2 => {
+        KernelBackend::Avx2 | KernelBackend::Avx512 => {
             #[cfg(target_arch = "x86_64")]
             {
                 crate::kernels::simd_x86::subtract_histograms_avx2(
@@ -7175,7 +7207,7 @@ pub fn subtract_histograms_in_place(
             built_hist,
             built_counts,
         ),
-        KernelBackend::Avx2 => {
+        KernelBackend::Avx2 | KernelBackend::Avx512 => {
             #[cfg(target_arch = "x86_64")]
             {
                 crate::kernels::simd_x86::subtract_histograms_in_place_avx2(
@@ -7400,7 +7432,7 @@ pub fn scan_unconstrained_numerical_split(
             min_child_weight,
             reg_lambda,
         ),
-        KernelBackend::Avx2 => {
+        KernelBackend::Avx2 | KernelBackend::Avx512 => {
             #[cfg(target_arch = "x86_64")]
             {
                 crate::kernels::simd_x86::scan_unconstrained_numerical_split_avx2(
@@ -11336,5 +11368,260 @@ mod tests {
             );
             assert_winner_bit_exact(w, r, &format!("sweep naive k_fin={k_fin}"));
         }
+    }
+
+    #[test]
+    fn kernel_backend_avx512_resolution_and_parity_with_avx2_and_scalar() {
+        assert_eq!(
+            KernelBackend::Scalar.resolve().unwrap(),
+            KernelBackend::Scalar
+        );
+        if is_avx512_available() {
+            assert!(is_avx2_available());
+            assert_eq!(
+                KernelBackend::Auto.resolve().unwrap(),
+                KernelBackend::Avx512
+            );
+            assert_eq!(
+                KernelBackend::Avx512.resolve().unwrap(),
+                KernelBackend::Avx512
+            );
+            assert_eq!(KernelBackend::Avx2.resolve().unwrap(), KernelBackend::Avx2);
+        } else {
+            assert!(matches!(
+                KernelBackend::Avx512.resolve(),
+                Err(ArborError::InvalidConfig {
+                    field: "backend",
+                    ..
+                })
+            ));
+            let expected = if is_avx2_available() {
+                KernelBackend::Avx2
+            } else {
+                KernelBackend::Scalar
+            };
+            assert_eq!(KernelBackend::Auto.resolve().unwrap(), expected);
+            return;
+        }
+
+        // Verify 0-ULP parity of KernelBackend::Avx512 against Scalar and Avx2 across
+        // dense u4/u8/u16 histogram builders, merge, guarded subtraction, and split scan.
+        let n = 131usize;
+        let mut rng = Xoshiro256PlusPlus::from_seed(0xA512_0001);
+        let grads: Vec<GradHess> = (0..n)
+            .map(|_| {
+                GradHess::new(
+                    (rng.next_f64() - 0.5) as f32 * 4.0,
+                    rng.next_f64() as f32 + 0.1,
+                )
+            })
+            .collect();
+
+        // DenseU8
+        let bins_u8: Vec<u8> = (0..n).map(|_| rng.next_usize_below(32) as u8).collect();
+        let (mut hs, mut cs) = (vec![HistBin::zero(); 32], vec![0u32; 32]);
+        let (mut h2, mut c2) = (vec![HistBin::zero(); 32], vec![0u32; 32]);
+        let (mut h5, mut c5) = (vec![HistBin::zero(); 32], vec![0u32; 32]);
+        build_histogram_dense_u8_contiguous(
+            &bins_u8,
+            &grads,
+            32,
+            &mut hs,
+            &mut cs,
+            KernelBackend::Scalar,
+        )
+        .unwrap();
+        build_histogram_dense_u8_contiguous(
+            &bins_u8,
+            &grads,
+            32,
+            &mut h2,
+            &mut c2,
+            KernelBackend::Avx2,
+        )
+        .unwrap();
+        build_histogram_dense_u8_contiguous(
+            &bins_u8,
+            &grads,
+            32,
+            &mut h5,
+            &mut c5,
+            KernelBackend::Avx512,
+        )
+        .unwrap();
+        assert_eq!(cs, c5);
+        assert_eq!(c2, c5);
+        for i in 0..32 {
+            assert_eq!(hs[i].sum_grad.to_bits(), h5[i].sum_grad.to_bits());
+            assert_eq!(hs[i].sum_hess.to_bits(), h5[i].sum_hess.to_bits());
+            assert_eq!(h2[i].sum_grad.to_bits(), h5[i].sum_grad.to_bits());
+            assert_eq!(h2[i].sum_hess.to_bits(), h5[i].sum_hess.to_bits());
+        }
+
+        // DenseU4
+        let packed_u4: Vec<u8> = (0..n.div_ceil(2))
+            .map(|idx| {
+                let lo = (rng.next_usize_below(16) as u8) & 0x0F;
+                let hi = if 2 * idx + 1 < n {
+                    (rng.next_usize_below(16) as u8) & 0x0F
+                } else {
+                    0
+                };
+                lo | (hi << 4)
+            })
+            .collect();
+        let (mut u4s, mut cu4s) = (vec![HistBin::zero(); 16], vec![0u32; 16]);
+        let (mut u45, mut cu45) = (vec![HistBin::zero(); 16], vec![0u32; 16]);
+        build_histogram_dense_u4_contiguous(
+            &packed_u4,
+            n,
+            0..n,
+            &grads,
+            16,
+            &mut u4s,
+            &mut cu4s,
+            KernelBackend::Scalar,
+        )
+        .unwrap();
+        build_histogram_dense_u4_contiguous(
+            &packed_u4,
+            n,
+            0..n,
+            &grads,
+            16,
+            &mut u45,
+            &mut cu45,
+            KernelBackend::Avx512,
+        )
+        .unwrap();
+        assert_eq!(cu4s, cu45);
+        for i in 0..16 {
+            assert_eq!(u4s[i].sum_grad.to_bits(), u45[i].sum_grad.to_bits());
+            assert_eq!(u4s[i].sum_hess.to_bits(), u45[i].sum_hess.to_bits());
+        }
+
+        // DenseU16
+        let bins_u16: Vec<u16> = (0..n).map(|_| rng.next_usize_below(64) as u16).collect();
+        let (mut u16s, mut cu16s) = (vec![HistBin::zero(); 64], vec![0u32; 64]);
+        let (mut u165, mut cu165) = (vec![HistBin::zero(); 64], vec![0u32; 64]);
+        build_histogram_dense_u16_contiguous(
+            &bins_u16,
+            0..n,
+            &grads,
+            64,
+            &mut u16s,
+            &mut cu16s,
+            KernelBackend::Scalar,
+        )
+        .unwrap();
+        build_histogram_dense_u16_contiguous(
+            &bins_u16,
+            0..n,
+            &grads,
+            64,
+            &mut u165,
+            &mut cu165,
+            KernelBackend::Avx512,
+        )
+        .unwrap();
+        assert_eq!(cu16s, cu165);
+        for i in 0..64 {
+            assert_eq!(u16s[i].sum_grad.to_bits(), u165[i].sum_grad.to_bits());
+            assert_eq!(u16s[i].sum_hess.to_bits(), u165[i].sum_hess.to_bits());
+        }
+
+        // Merge + Subtract + Split scan
+        let mut ms = hs.clone();
+        let mut mcs = cs.clone();
+        let mut m5 = h5.clone();
+        let mut mc5 = c5.clone();
+        merge_histograms(&mut ms, &mut mcs, &hs, &cs, KernelBackend::Scalar).unwrap();
+        merge_histograms(&mut m5, &mut mc5, &h5, &c5, KernelBackend::Avx512).unwrap();
+        assert_eq!(mcs, mc5);
+        for i in 0..32 {
+            assert_eq!(ms[i].sum_grad.to_bits(), m5[i].sum_grad.to_bits());
+            assert_eq!(ms[i].sum_hess.to_bits(), m5[i].sum_hess.to_bits());
+        }
+
+        let (mut ss, mut scs) = (vec![HistBin::zero(); 32], vec![0u32; 32]);
+        let (mut s5, mut sc5) = (vec![HistBin::zero(); 32], vec![0u32; 32]);
+        let st_s = subtract_histograms(
+            &ms,
+            &mcs,
+            &hs,
+            &cs,
+            &mut ss,
+            &mut scs,
+            KernelBackend::Scalar,
+        )
+        .unwrap();
+        let st_5 = subtract_histograms(
+            &m5,
+            &mc5,
+            &h5,
+            &c5,
+            &mut s5,
+            &mut sc5,
+            KernelBackend::Avx512,
+        )
+        .unwrap();
+        assert_eq!(st_s, st_5);
+        assert_eq!(scs, sc5);
+        for i in 0..32 {
+            assert_eq!(ss[i].sum_grad.to_bits(), s5[i].sum_grad.to_bits());
+            assert_eq!(ss[i].sum_hess.to_bits(), s5[i].sum_hess.to_bits());
+        }
+
+        let mut psum = HistBin::zero();
+        let mut pcnt = 0u32;
+        for i in 0..32 {
+            psum.add_assign(hs[i]);
+            pcnt += cs[i];
+        }
+        let pgain = (psum.sum_grad * psum.sum_grad) / (psum.sum_hess + 1.0);
+        let ws = scan_unconstrained_numerical_split(
+            &hs,
+            &cs,
+            32,
+            psum,
+            pcnt,
+            pgain,
+            0.0,
+            2,
+            1e-3,
+            1.0,
+            KernelBackend::Scalar,
+        )
+        .unwrap();
+        let w2 = scan_unconstrained_numerical_split(
+            &hs,
+            &cs,
+            32,
+            psum,
+            pcnt,
+            pgain,
+            0.0,
+            2,
+            1e-3,
+            1.0,
+            KernelBackend::Avx2,
+        )
+        .unwrap();
+        let w5 = scan_unconstrained_numerical_split(
+            &hs,
+            &cs,
+            32,
+            psum,
+            pcnt,
+            pgain,
+            0.0,
+            2,
+            1e-3,
+            1.0,
+            KernelBackend::Avx512,
+        )
+        .unwrap();
+        assert_winner_bit_exact(ws, w5, "avx512 vs scalar split scan");
+        assert_winner_bit_exact(w2, w5, "avx512 vs avx2 split scan");
     }
 }
