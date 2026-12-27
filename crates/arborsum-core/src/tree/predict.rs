@@ -607,6 +607,74 @@ impl CompiledPredictPlan {
     }
 }
 
+/// Process-cached copy of the host's physical-core, SMT, and L1d cache hierarchy for
+/// zero-allocation inference gating (`0` heap allocations on hot paths, `AGENTS.md` §1.5).
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy)]
+struct PredictCacheTopology {
+    physical_cores: usize,
+    smt_threads_per_core: usize,
+    l1d_bytes_per_core: usize,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl PredictCacheTopology {
+    #[inline]
+    fn get() -> Self {
+        static CACHED: OnceLock<PredictCacheTopology> = OnceLock::new();
+        *CACHED.get_or_init(|| {
+            let topo = crate::parallel::CpuTopology::detect();
+            Self {
+                physical_cores: topo.physical_cores(),
+                smt_threads_per_core: topo.smt_threads_per_core(),
+                l1d_bytes_per_core: topo.l1d_bytes_per_core(),
+            }
+        })
+    }
+
+    #[inline]
+    const fn effective_l1d_per_thread(self, active_threads: usize) -> usize {
+        let phys = if self.physical_cores == 0 {
+            1
+        } else {
+            self.physical_cores
+        };
+        if active_threads <= phys {
+            self.l1d_bytes_per_core
+        } else {
+            let ways = active_threads.div_ceil(phys);
+            let smt = if ways > self.smt_threads_per_core {
+                self.smt_threads_per_core
+            } else {
+                ways
+            };
+            self.l1d_bytes_per_core / if smt == 0 { 1 } else { smt }
+        }
+    }
+}
+
+/// First-principles L1d/SMT gate for `FlatTree` Top-3 (`64×P`) stack transpose: enables transpose
+/// only when `active_threads` does not oversubscribe physical cores (no 2-way SMT L1d thrash) and
+/// `cm_slice + src_slice + acc_buf` fits comfortably within 75% of per-thread L1d capacity.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(super) fn flat_top3_transpose_l1d_allowed(active_threads: usize, n_cols: usize) -> bool {
+    if !(1..=COL_MAJOR_TILE_MAX_COLS).contains(&n_cols) {
+        return false;
+    }
+    let topo = PredictCacheTopology::get();
+    if active_threads > topo.physical_cores {
+        return false;
+    }
+    let eff_l1d = topo.effective_l1d_per_thread(active_threads);
+    let working_set = 2usize
+        .saturating_mul(FLAT_TOP3_TRANSPOSE_ROWS)
+        .saturating_mul(n_cols)
+        .saturating_mul(core::mem::size_of::<f32>())
+        .saturating_add(FLAT_TOP3_TRANSPOSE_ROWS.saturating_mul(core::mem::size_of::<f64>()));
+    working_set <= (eff_l1d.saturating_mul(3)) / 4
+}
+
 /// Pre-initializes `TreeEnsemble::compiled_plan` during batch construction
 /// (`TreeEnsemble::try_new_with_leaf_dim`) when the flat ensemble is non-empty, pure-numerical,
 /// running on `x86_64` AVX2+, and its `d > 6` compact-tail node count is L2-bounded
@@ -617,6 +685,8 @@ pub(super) fn maybe_prebuild_flat_plan_cell(
     n_features: usize,
     fast_numerical: bool,
 ) -> OnceLock<Option<Arc<CompiledPredictPlan>>> {
+    #[cfg(target_arch = "x86_64")]
+    let _ = PredictCacheTopology::get();
     #[cfg(target_arch = "x86_64")]
     if fast_numerical && !trees.is_empty() && std::arch::is_x86_feature_detected!("avx2") {
         let mut compact_nodes = 0usize;
@@ -655,9 +725,9 @@ pub(super) fn maybe_prebuild_oblivious_plan_cell(
 /// Sub-tile height for stack `RowMajor<f32> -> ColMajor<f32>` L1d transpose on narrow
 /// [`ObliviousTree`] ensembles (`64 * 64 * 4 = 16 KiB` on native; `32 * 16 * 4 = 2 KiB` on Miri).
 #[cfg(all(target_arch = "x86_64", not(miri)))]
-const OBLIVIOUS_RM_TRANSPOSE_ROWS: usize = 64;
+pub(super) const OBLIVIOUS_RM_TRANSPOSE_ROWS: usize = 64;
 #[cfg(all(target_arch = "x86_64", miri))]
-const OBLIVIOUS_RM_TRANSPOSE_ROWS: usize = 32;
+pub(super) const OBLIVIOUS_RM_TRANSPOSE_ROWS: usize = 32;
 
 /// Number of [`ObliviousTreeF32`] descriptors pre-cached on the stack per transposed chunk so
 /// per-level `f64 -> f32` narrowing is paid once per chunk rather than once per 64-row sub-tile.
@@ -2360,6 +2430,133 @@ fn acc_shared_probs_8(out_8: &mut [f64], lids: &[u32; 8], tree_probs: &[f64], nu
     }
 }
 
+/// Reusable per-worker scratch for `CompiledFlatPlan` hybrid `d > 6` scalar/multi evaluation
+/// (`896 B` native vs `4,736 B` for full [`ArrayTreeScratch`]).
+#[cfg(target_arch = "x86_64")]
+struct PlannedFlatHybridScratch {
+    tile_vals: [f64; HYBRID_SUB_TILE],
+    tail_rows: [u16; HYBRID_SUB_TILE],
+    tail_nodes: [u32; HYBRID_SUB_TILE],
+}
+
+#[cfg(target_arch = "x86_64")]
+impl PlannedFlatHybridScratch {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            tile_vals: [0.0; HYBRID_SUB_TILE],
+            tail_rows: [0; HYBRID_SUB_TILE],
+            tail_nodes: [0; HYBRID_SUB_TILE],
+        }
+    }
+
+    #[inline]
+    fn as_ref_mut(&mut self) -> HybridScalarScratchRef<'_> {
+        HybridScalarScratchRef {
+            tile_vals: &mut self.tile_vals,
+            tail_rows: &mut self.tail_rows,
+            tail_nodes: &mut self.tail_nodes,
+        }
+    }
+}
+
+/// Reusable per-worker scratch for `CompiledFlatPlan` hybrid `d > 6` shared/vector-leaf
+/// evaluation (`640 B` native vs `4,736 B` for full [`ArrayTreeScratch`]).
+#[cfg(target_arch = "x86_64")]
+struct PlannedFlatSharedScratch {
+    tile_lids: [u32; HYBRID_SUB_TILE],
+    tail_rows: [u16; HYBRID_SUB_TILE],
+    tail_nodes: [u32; HYBRID_SUB_TILE],
+}
+
+#[cfg(target_arch = "x86_64")]
+impl PlannedFlatSharedScratch {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            tile_lids: [0; HYBRID_SUB_TILE],
+            tail_rows: [0; HYBRID_SUB_TILE],
+            tail_nodes: [0; HYBRID_SUB_TILE],
+        }
+    }
+
+    #[inline]
+    fn as_ref_mut(&mut self) -> HybridSharedScratchRef<'_> {
+        HybridSharedScratchRef {
+            tile_lids: &mut self.tile_lids,
+            tail_rows: &mut self.tail_rows,
+            tail_nodes: &mut self.tail_nodes,
+        }
+    }
+}
+
+/// Borrowed mutable view over the `896 B` hybrid scalar compaction buffers.
+#[cfg(target_arch = "x86_64")]
+pub(super) struct HybridScalarScratchRef<'a> {
+    pub(super) tile_vals: &'a mut [f64; HYBRID_SUB_TILE],
+    pub(super) tail_rows: &'a mut [u16; HYBRID_SUB_TILE],
+    pub(super) tail_nodes: &'a mut [u32; HYBRID_SUB_TILE],
+}
+
+#[cfg(target_arch = "x86_64")]
+impl HybridScalarScratchRef<'_> {
+    #[inline]
+    pub(super) fn reborrow(&mut self) -> HybridScalarScratchRef<'_> {
+        HybridScalarScratchRef {
+            tile_vals: self.tile_vals,
+            tail_rows: self.tail_rows,
+            tail_nodes: self.tail_nodes,
+        }
+    }
+}
+
+/// Borrowed mutable view over the `640 B` hybrid shared/vector-leaf compaction buffers.
+#[cfg(target_arch = "x86_64")]
+pub(super) struct HybridSharedScratchRef<'a> {
+    pub(super) tile_lids: &'a mut [u32; HYBRID_SUB_TILE],
+    pub(super) tail_rows: &'a mut [u16; HYBRID_SUB_TILE],
+    pub(super) tail_nodes: &'a mut [u32; HYBRID_SUB_TILE],
+}
+
+/// Worker-hoisted L1d scratch for narrow `RowMajor<f32> -> ColMajor<f32>` [`ObliviousTree`]
+/// evaluation (`16.5 KiB` native), avoiding per-chunk Windows `__chkstk` probes and dead stack
+/// RFO stores across dynamic parallel chunks.
+#[cfg(target_arch = "x86_64")]
+struct ObliviousTransposeScratch {
+    cm_buf: [f32; OBLIVIOUS_RM_TRANSPOSE_BUF_LEN],
+    acc_k1: [f64; OBLIVIOUS_RM_TRANSPOSE_ROWS],
+}
+
+#[cfg(target_arch = "x86_64")]
+impl ObliviousTransposeScratch {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            cm_buf: [0.0; OBLIVIOUS_RM_TRANSPOSE_BUF_LEN],
+            acc_k1: [0.0; OBLIVIOUS_RM_TRANSPOSE_ROWS],
+        }
+    }
+}
+
+/// Worker-hoisted L1d scratch for narrow `RowMajor<f32>` fused vector-leaf [`ObliviousTree`]
+/// evaluation (`32 KiB` native), initialized once per worker thread.
+#[cfg(target_arch = "x86_64")]
+struct ObliviousFusedVectorScratch {
+    cm_buf: [f32; OBLIVIOUS_RM_TRANSPOSE_BUF_LEN],
+    acc_buf: [f64; FUSED_SOFTMAX_BUF_F64],
+}
+
+#[cfg(target_arch = "x86_64")]
+impl ObliviousFusedVectorScratch {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            cm_buf: [0.0; OBLIVIOUS_RM_TRANSPOSE_BUF_LEN],
+            acc_buf: [0.0; FUSED_SOFTMAX_BUF_F64],
+        }
+    }
+}
+
 /// Reusable per-worker stack scratch holding [`FlatArrayTree`], [`FlatArrayTreeF32`], its BFS
 /// node-index mapping, slot leaf-ID mapping, and Hybrid Top-6 sparse-tail compaction buffers so
 /// successive trees overwrite only active slots with zero per-tree stack zeroing or heap allocation.
@@ -2388,6 +2585,26 @@ impl ArrayTreeScratch {
             tile_lids: [0; HYBRID_SUB_TILE],
             tail_rows: [0; HYBRID_SUB_TILE],
             tail_nodes: [0; HYBRID_SUB_TILE],
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn as_hybrid_scalar_ref(&mut self) -> HybridScalarScratchRef<'_> {
+        HybridScalarScratchRef {
+            tile_vals: &mut self.tile_vals,
+            tail_rows: &mut self.tail_rows,
+            tail_nodes: &mut self.tail_nodes,
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn as_hybrid_shared_ref(&mut self) -> HybridSharedScratchRef<'_> {
+        HybridSharedScratchRef {
+            tile_lids: &mut self.tile_lids,
+            tail_rows: &mut self.tail_rows,
+            tail_nodes: &mut self.tail_nodes,
         }
     }
 
@@ -3700,6 +3917,21 @@ fn parallel_for_each_row_slice_with<T: Send, S, Init, F>(
             f(&mut state, start_row, chunk);
         }
     });
+}
+
+/// Returns the exact number of active worker threads that [`parallel_for_each_row_slice_with`]
+/// will launch for `(pool, n_rows, min_grain)`.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn effective_active_threads(pool: Option<&ThreadPool>, n_rows: usize, min_grain: usize) -> usize {
+    if n_rows == 0 {
+        return 1;
+    }
+    let max_parts = n_rows.div_ceil(min_grain.max(1));
+    match pool {
+        Some(p) if p.num_threads() > 1 && max_parts > 1 => p.num_threads().min(max_parts),
+        _ => 1,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10326,15 +10558,18 @@ mod avx2_array_f32 {
         blk_start: usize,
         blk_end: usize,
         chunk_has_nan: bool,
+        init_base_score: Option<f64>,
+        fused_post_transform: Option<PostTransform>,
         data: &[f32],
         n_cols: usize,
         row_start: usize,
         tile_out: &mut [f64],
-        scratch: &mut ArrayTreeScratch,
+        cm_buf: &mut [f32; FLAT_TOP3_TRANSPOSE_ROWS * COL_MAJOR_TILE_MAX_COLS],
+        mut hybrid_scratch: Option<HybridScalarScratchRef<'_>>,
     ) {
         let tile_rows = tile_out.len();
         let no_nan = !chunk_has_nan;
-        let mut cm_buf = [0.0f32; FLAT_TOP3_TRANSPOSE_ROWS * COL_MAJOR_TILE_MAX_COLS];
+        let mut acc_buf = [0.0f64; FLAT_TOP3_TRANSPOSE_ROWS];
 
         let mut sub_off = 0usize;
         while sub_off < tile_rows {
@@ -10342,6 +10577,14 @@ mod avx2_array_f32 {
             let vec_rows = sub_len & !7;
             let rem = sub_len - vec_rows;
             let sub_data_start = (row_start + sub_off) * n_cols;
+
+            let sub_dst: &mut [f64] = if let Some(base_score) = init_base_score {
+                let s = &mut acc_buf[..sub_len];
+                s.fill(base_score);
+                s
+            } else {
+                &mut tile_out[sub_off..sub_off + sub_len]
+            };
 
             if vec_rows > 0 {
                 let src_slice = &data[sub_data_start..sub_data_start + vec_rows * n_cols];
@@ -10355,7 +10598,7 @@ mod avx2_array_f32 {
                 linearspan_blas::transpose_tile_row_to_col(src_mat, dst_mat)
                     .expect("validated flat Top-3 RM->CM stack tile transpose");
 
-                let vec_out = &mut tile_out[sub_off..sub_off + vec_rows];
+                let vec_out = &mut sub_dst[..vec_rows];
                 for (blk_idx, tree) in trees[blk_start..blk_end].iter().enumerate() {
                     let plan_t = tree_offset + blk_start + blk_idx;
                     let meta = plan.meta[plan_t];
@@ -10377,6 +10620,9 @@ mod avx2_array_f32 {
                             vec_out,
                         );
                     } else {
+                        let hs = hybrid_scratch
+                            .as_mut()
+                            .expect("deep planned flat tree requires HybridScalarScratchRef");
                         let arr = &plan.top6_soa[plan_t];
                         let cont_nodes = &plan.hybrid_cont_nodes[meta.hybrid_cont_idx as usize];
                         let mixed_def = meta.any_top6_default_right && chunk_has_nan;
@@ -10397,9 +10643,9 @@ mod avx2_array_f32 {
                                         n_cols,
                                         vec_rows,
                                         vec_out,
-                                        &mut scratch.tile_vals,
-                                        &mut scratch.tail_rows,
-                                        &mut scratch.tail_nodes,
+                                        hs.tile_vals,
+                                        hs.tail_rows,
+                                        hs.tail_nodes,
                                     );
                                 },
                                 // SAFETY: Same contract.
@@ -10414,9 +10660,9 @@ mod avx2_array_f32 {
                                         n_cols,
                                         vec_rows,
                                         vec_out,
-                                        &mut scratch.tile_vals,
-                                        &mut scratch.tail_rows,
-                                        &mut scratch.tail_nodes,
+                                        hs.tile_vals,
+                                        hs.tail_rows,
+                                        hs.tail_nodes,
                                     );
                                 },
                                 // SAFETY: Same contract.
@@ -10431,9 +10677,9 @@ mod avx2_array_f32 {
                                         n_cols,
                                         vec_rows,
                                         vec_out,
-                                        &mut scratch.tile_vals,
-                                        &mut scratch.tail_rows,
-                                        &mut scratch.tail_nodes,
+                                        hs.tile_vals,
+                                        hs.tail_rows,
+                                        hs.tail_nodes,
                                     );
                                 },
                             }
@@ -10452,9 +10698,9 @@ mod avx2_array_f32 {
                                         n_cols,
                                         vec_rows,
                                         vec_out,
-                                        &mut scratch.tile_vals,
-                                        &mut scratch.tail_rows,
-                                        &mut scratch.tail_nodes,
+                                        hs.tile_vals,
+                                        hs.tail_rows,
+                                        hs.tail_nodes,
                                     );
                                 },
                                 // SAFETY: Same contract.
@@ -10469,9 +10715,9 @@ mod avx2_array_f32 {
                                         n_cols,
                                         vec_rows,
                                         vec_out,
-                                        &mut scratch.tile_vals,
-                                        &mut scratch.tail_rows,
-                                        &mut scratch.tail_nodes,
+                                        hs.tile_vals,
+                                        hs.tail_rows,
+                                        hs.tail_nodes,
                                     );
                                 },
                                 // SAFETY: Same contract.
@@ -10486,9 +10732,9 @@ mod avx2_array_f32 {
                                         n_cols,
                                         vec_rows,
                                         vec_out,
-                                        &mut scratch.tile_vals,
-                                        &mut scratch.tail_rows,
-                                        &mut scratch.tail_nodes,
+                                        hs.tile_vals,
+                                        hs.tail_rows,
+                                        hs.tail_nodes,
                                     );
                                 },
                                 // SAFETY: Same contract.
@@ -10503,9 +10749,9 @@ mod avx2_array_f32 {
                                         n_cols,
                                         vec_rows,
                                         vec_out,
-                                        &mut scratch.tile_vals,
-                                        &mut scratch.tail_rows,
-                                        &mut scratch.tail_nodes,
+                                        hs.tile_vals,
+                                        hs.tail_rows,
+                                        hs.tail_nodes,
                                     );
                                 },
                                 // SAFETY: Same contract.
@@ -10520,9 +10766,9 @@ mod avx2_array_f32 {
                                         n_cols,
                                         vec_rows,
                                         vec_out,
-                                        &mut scratch.tile_vals,
-                                        &mut scratch.tail_rows,
-                                        &mut scratch.tail_nodes,
+                                        hs.tile_vals,
+                                        hs.tail_rows,
+                                        hs.tail_nodes,
                                     );
                                 },
                                 // SAFETY: Same contract.
@@ -10537,9 +10783,9 @@ mod avx2_array_f32 {
                                         n_cols,
                                         vec_rows,
                                         vec_out,
-                                        &mut scratch.tile_vals,
-                                        &mut scratch.tail_rows,
-                                        &mut scratch.tail_nodes,
+                                        hs.tile_vals,
+                                        hs.tail_rows,
+                                        hs.tail_nodes,
                                     );
                                 },
                                 // SAFETY: Same contract.
@@ -10554,9 +10800,9 @@ mod avx2_array_f32 {
                                         n_cols,
                                         vec_rows,
                                         vec_out,
-                                        &mut scratch.tile_vals,
-                                        &mut scratch.tail_rows,
-                                        &mut scratch.tail_nodes,
+                                        hs.tile_vals,
+                                        hs.tail_rows,
+                                        hs.tail_nodes,
                                     );
                                 },
                                 // SAFETY: Same contract.
@@ -10575,9 +10821,9 @@ mod avx2_array_f32 {
                                         n_cols,
                                         vec_rows,
                                         vec_out,
-                                        &mut scratch.tile_vals,
-                                        &mut scratch.tail_rows,
-                                        &mut scratch.tail_nodes,
+                                        hs.tile_vals,
+                                        hs.tail_rows,
+                                        hs.tail_nodes,
                                     );
                                 },
                                 // SAFETY: Same contract.
@@ -10592,9 +10838,9 @@ mod avx2_array_f32 {
                                         n_cols,
                                         vec_rows,
                                         vec_out,
-                                        &mut scratch.tile_vals,
-                                        &mut scratch.tail_rows,
-                                        &mut scratch.tail_nodes,
+                                        hs.tile_vals,
+                                        hs.tail_rows,
+                                        hs.tail_nodes,
                                     );
                                 },
                             }
@@ -10605,7 +10851,7 @@ mod avx2_array_f32 {
 
             if rem > 0 {
                 let tail_row_start = row_start + sub_off + vec_rows;
-                let rem_out = &mut tile_out[sub_off + vec_rows..sub_off + sub_len];
+                let rem_out = &mut sub_dst[vec_rows..sub_len];
                 for (blk_idx, tree) in trees[blk_start..blk_end].iter().enumerate() {
                     let plan_t = tree_offset + blk_start + blk_idx;
                     let meta = plan.meta[plan_t];
@@ -10626,6 +10872,9 @@ mod avx2_array_f32 {
                             rem_out,
                         );
                     } else {
+                        let hs = hybrid_scratch
+                            .as_mut()
+                            .expect("deep planned flat tree requires HybridScalarScratchRef");
                         let compact_opt = if meta.compact_len > 0 {
                             let c_off = meta.compact_offset as usize;
                             Some(&plan.compact_arena[c_off..c_off + meta.compact_len as usize])
@@ -10646,16 +10895,60 @@ mod avx2_array_f32 {
                             n_cols,
                             tail_row_start,
                             rem_out,
-                            &mut scratch.tile_vals,
-                            &mut scratch.tail_rows,
-                            &mut scratch.tail_nodes,
+                            hs.tile_vals,
+                            hs.tail_rows,
+                            hs.tail_nodes,
                         );
                     }
                 }
             }
 
+            if init_base_score.is_some() {
+                let acc_slice = &mut acc_buf[..sub_len];
+                if let Some(pt) = fused_post_transform {
+                    apply_post_transform_scalar(pt, acc_slice);
+                }
+                tile_out[sub_off..sub_off + sub_len].copy_from_slice(acc_slice);
+            }
+
             sub_off += sub_len;
         }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_flat_block_top3_transposed_stack_cm_avx2(
+        trees: &[FlatTree],
+        plan: &CompiledFlatPlan,
+        tree_offset: usize,
+        blk_start: usize,
+        blk_end: usize,
+        chunk_has_nan: bool,
+        init_base_score: Option<f64>,
+        fused_post_transform: Option<PostTransform>,
+        data: &[f32],
+        n_cols: usize,
+        row_start: usize,
+        tile_out: &mut [f64],
+        hybrid_scratch: Option<HybridScalarScratchRef<'_>>,
+    ) {
+        let mut cm_buf = [0.0f32; FLAT_TOP3_TRANSPOSE_ROWS * COL_MAJOR_TILE_MAX_COLS];
+        eval_flat_block_top3_transposed_avx2(
+            trees,
+            plan,
+            tree_offset,
+            blk_start,
+            blk_end,
+            chunk_has_nan,
+            init_base_score,
+            fused_post_transform,
+            data,
+            n_cols,
+            row_start,
+            tile_out,
+            &mut cm_buf,
+            hybrid_scratch,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10670,7 +10963,9 @@ mod avx2_array_f32 {
         n_cols: usize,
         row_start: usize,
         tile_out: &mut [f64],
-        scratch: &mut ArrayTreeScratch,
+        active_threads: usize,
+        mut cm_buf: Option<&mut [f32; FLAT_TOP3_TRANSPOSE_ROWS * COL_MAJOR_TILE_MAX_COLS]>,
+        mut hybrid_scratch: Option<HybridScalarScratchRef<'_>>,
     ) {
         assert!(std::arch::is_x86_feature_detected!("avx2"));
         assert!(n_cols <= (i32::MAX as usize) / 8);
@@ -10678,7 +10973,6 @@ mod avx2_array_f32 {
         if tile_rows == 0 {
             return;
         }
-        tile_out.fill(base_score);
         assert!(
             row_start
                 .checked_add(tile_rows)
@@ -10699,8 +10993,10 @@ mod avx2_array_f32 {
         let chunk_has_nan =
             slice_has_nan_f32(&data[row_start * n_cols..(row_start + tile_rows) * n_cols]);
         let can_transpose_shape =
-            (1..=COL_MAJOR_TILE_MAX_COLS).contains(&n_cols) && tile_rows >= 32;
+            tile_rows >= 32 && flat_top3_transpose_l1d_allowed(active_threads, n_cols);
 
+        let mut tile_initialized = false;
+        let mut post_transform_done = false;
         let mut blk_start = 0usize;
         while blk_start < trees.len() {
             let mut blk_end = blk_start;
@@ -10736,20 +11032,56 @@ mod avx2_array_f32 {
             }
 
             if can_transpose_shape && blk_top3_sum >= n_cols {
-                eval_flat_block_top3_transposed_avx2(
-                    trees,
-                    plan,
-                    tree_offset,
-                    blk_start,
-                    blk_end,
-                    chunk_has_nan,
-                    data,
-                    n_cols,
-                    row_start,
-                    tile_out,
-                    scratch,
-                );
+                let init_base = (!tile_initialized).then_some(base_score);
+                let fused_pt = (!tile_initialized && blk_end == trees.len() && !raw_margin)
+                    .then_some(post_transform);
+                if let Some(buf) = cm_buf.as_deref_mut() {
+                    eval_flat_block_top3_transposed_avx2(
+                        trees,
+                        plan,
+                        tree_offset,
+                        blk_start,
+                        blk_end,
+                        chunk_has_nan,
+                        init_base,
+                        fused_pt,
+                        data,
+                        n_cols,
+                        row_start,
+                        tile_out,
+                        buf,
+                        hybrid_scratch
+                            .as_mut()
+                            .map(HybridScalarScratchRef::reborrow),
+                    );
+                } else {
+                    eval_flat_block_top3_transposed_stack_cm_avx2(
+                        trees,
+                        plan,
+                        tree_offset,
+                        blk_start,
+                        blk_end,
+                        chunk_has_nan,
+                        init_base,
+                        fused_pt,
+                        data,
+                        n_cols,
+                        row_start,
+                        tile_out,
+                        hybrid_scratch
+                            .as_mut()
+                            .map(HybridScalarScratchRef::reborrow),
+                    );
+                }
+                tile_initialized = true;
+                if fused_pt.is_some() {
+                    post_transform_done = true;
+                }
             } else {
+                if !tile_initialized {
+                    tile_out.fill(base_score);
+                    tile_initialized = true;
+                }
                 let mut t_idx = blk_start;
                 while t_idx < blk_end {
                     let lead_meta = plan.meta[tree_offset + t_idx];
@@ -10806,6 +11138,9 @@ mod avx2_array_f32 {
                                     tile_out,
                                 );
                             } else {
+                                let hs = hybrid_scratch.as_mut().expect(
+                                    "deep planned flat tree requires HybridScalarScratchRef",
+                                );
                                 let compact_opt = if meta.compact_len > 0 {
                                     let c_off = meta.compact_offset as usize;
                                     Some(
@@ -10830,9 +11165,9 @@ mod avx2_array_f32 {
                                     n_cols,
                                     row_start,
                                     tile_out,
-                                    &mut scratch.tile_vals,
-                                    &mut scratch.tail_rows,
-                                    &mut scratch.tail_nodes,
+                                    hs.tile_vals,
+                                    hs.tail_rows,
+                                    hs.tail_nodes,
                                 );
                             }
                         }
@@ -10857,6 +11192,9 @@ mod avx2_array_f32 {
                                         sub_out,
                                     );
                                 } else {
+                                    let hs = hybrid_scratch.as_mut().expect(
+                                        "deep planned flat tree requires HybridScalarScratchRef",
+                                    );
                                     let compact_opt = if meta.compact_len > 0 {
                                         let c_off = meta.compact_offset as usize;
                                         Some(
@@ -10881,9 +11219,9 @@ mod avx2_array_f32 {
                                         n_cols,
                                         row_start + sub_off,
                                         sub_out,
-                                        &mut scratch.tile_vals,
-                                        &mut scratch.tail_rows,
-                                        &mut scratch.tail_nodes,
+                                        hs.tile_vals,
+                                        hs.tail_rows,
+                                        hs.tail_nodes,
                                     );
                                 }
                             }
@@ -10896,7 +11234,10 @@ mod avx2_array_f32 {
             blk_start = blk_end;
         }
 
-        if !raw_margin {
+        if !tile_initialized {
+            tile_out.fill(base_score);
+        }
+        if !raw_margin && !post_transform_done {
             apply_post_transform_scalar(post_transform, tile_out);
         }
     }
@@ -10913,7 +11254,7 @@ mod avx2_array_f32 {
         n_cols: usize,
         row_start: usize,
         tile_out: &mut [f64],
-        scratch: &mut ArrayTreeScratch,
+        mut hybrid_scratch: Option<HybridScalarScratchRef<'_>>,
     ) {
         assert!(std::arch::is_x86_feature_detected!("avx2"));
         assert!(n_cols <= (i32::MAX as usize) / 8);
@@ -10996,6 +11337,9 @@ mod avx2_array_f32 {
                             out_idx,
                         );
                     } else {
+                        let hs = hybrid_scratch
+                            .as_mut()
+                            .expect("deep planned flat tree requires HybridScalarScratchRef");
                         eval_loaded_hybrid_multi(
                             &plan.top6_soa[plan_t],
                             &plan.hybrid_cont_nodes[meta.hybrid_cont_idx as usize],
@@ -11009,9 +11353,9 @@ mod avx2_array_f32 {
                             tile_out,
                             num_outputs,
                             out_idx,
-                            &mut scratch.tile_vals,
-                            &mut scratch.tail_rows,
-                            &mut scratch.tail_nodes,
+                            hs.tile_vals,
+                            hs.tail_rows,
+                            hs.tail_nodes,
                         );
                     }
                 }
@@ -11040,6 +11384,9 @@ mod avx2_array_f32 {
                                 out_idx,
                             );
                         } else {
+                            let hs = hybrid_scratch
+                                .as_mut()
+                                .expect("deep planned flat tree requires HybridScalarScratchRef");
                             eval_loaded_hybrid_multi(
                                 &plan.top6_soa[plan_t],
                                 &plan.hybrid_cont_nodes[meta.hybrid_cont_idx as usize],
@@ -11053,9 +11400,9 @@ mod avx2_array_f32 {
                                 sub_out,
                                 num_outputs,
                                 out_idx,
-                                &mut scratch.tile_vals,
-                                &mut scratch.tail_rows,
-                                &mut scratch.tail_nodes,
+                                hs.tile_vals,
+                                hs.tail_rows,
+                                hs.tail_nodes,
                             );
                         }
                     }
@@ -11085,7 +11432,7 @@ mod avx2_array_f32 {
         n_cols: usize,
         row_start: usize,
         tile_out: &mut [f64],
-        scratch: &mut ArrayTreeScratch,
+        mut hybrid_scratch: Option<HybridSharedScratchRef<'_>>,
     ) {
         assert!(std::arch::is_x86_feature_detected!("avx2"));
         assert!(n_cols <= (i32::MAX as usize) / 8);
@@ -11183,6 +11530,9 @@ mod avx2_array_f32 {
                             num_outputs,
                         );
                     } else {
+                        let hs = hybrid_scratch
+                            .as_mut()
+                            .expect("deep planned shared tree requires HybridSharedScratchRef");
                         eval_loaded_hybrid_shared(
                             &plan.top6_soa[plan_t],
                             &plan.hybrid_cont_nodes[meta.hybrid_cont_idx as usize],
@@ -11197,9 +11547,9 @@ mod avx2_array_f32 {
                             row_start,
                             tile_out,
                             num_outputs,
-                            &mut scratch.tile_lids,
-                            &mut scratch.tail_rows,
-                            &mut scratch.tail_nodes,
+                            hs.tile_lids,
+                            hs.tail_rows,
+                            hs.tail_nodes,
                         );
                     }
                 }
@@ -11235,6 +11585,9 @@ mod avx2_array_f32 {
                                 num_outputs,
                             );
                         } else {
+                            let hs = hybrid_scratch
+                                .as_mut()
+                                .expect("deep planned shared tree requires HybridSharedScratchRef");
                             eval_loaded_hybrid_shared(
                                 &plan.top6_soa[plan_t],
                                 &plan.hybrid_cont_nodes[meta.hybrid_cont_idx as usize],
@@ -11249,9 +11602,9 @@ mod avx2_array_f32 {
                                 row_start + sub_off,
                                 sub_out,
                                 num_outputs,
-                                &mut scratch.tile_lids,
-                                &mut scratch.tail_rows,
-                                &mut scratch.tail_nodes,
+                                hs.tile_lids,
+                                hs.tail_rows,
+                                hs.tail_nodes,
                             );
                         }
                     }
@@ -11279,7 +11632,7 @@ mod avx2_array_f32 {
         n_cols: usize,
         row_start: usize,
         tile_out: &mut [f64],
-        scratch: &mut ArrayTreeScratch,
+        mut hybrid_scratch: Option<HybridSharedScratchRef<'_>>,
     ) {
         assert!(std::arch::is_x86_feature_detected!("avx2"));
         assert!(n_cols <= (i32::MAX as usize) / 8);
@@ -11371,6 +11724,9 @@ mod avx2_array_f32 {
                             num_outputs,
                         );
                     } else {
+                        let hs = hybrid_scratch.as_mut().expect(
+                            "deep planned vector-flat tree requires HybridSharedScratchRef",
+                        );
                         eval_loaded_hybrid_shared(
                             &plan.top6_soa[plan_t],
                             &plan.hybrid_cont_nodes[meta.hybrid_cont_idx as usize],
@@ -11385,9 +11741,9 @@ mod avx2_array_f32 {
                             row_start,
                             tile_out,
                             num_outputs,
-                            &mut scratch.tile_lids,
-                            &mut scratch.tail_rows,
-                            &mut scratch.tail_nodes,
+                            hs.tile_lids,
+                            hs.tail_rows,
+                            hs.tail_nodes,
                         );
                     }
                 }
@@ -11420,6 +11776,9 @@ mod avx2_array_f32 {
                                 num_outputs,
                             );
                         } else {
+                            let hs = hybrid_scratch.as_mut().expect(
+                                "deep planned vector-flat tree requires HybridSharedScratchRef",
+                            );
                             eval_loaded_hybrid_shared(
                                 &plan.top6_soa[plan_t],
                                 &plan.hybrid_cont_nodes[meta.hybrid_cont_idx as usize],
@@ -11434,9 +11793,9 @@ mod avx2_array_f32 {
                                 row_start + sub_off,
                                 sub_out,
                                 num_outputs,
-                                &mut scratch.tile_lids,
-                                &mut scratch.tail_rows,
-                                &mut scratch.tail_nodes,
+                                hs.tile_lids,
+                                hs.tail_rows,
+                                hs.tail_nodes,
                             );
                         }
                     }
@@ -18323,10 +18682,10 @@ pub(super) fn oblivious_tree_active_bytes(tree: &ObliviousTree, desc_bytes: usiz
 /// vector-leaf [`ObliviousTree`] ensembles on `RowMajor<f32>` (`tile_rows >= 32`,
 /// `1 <= n_cols <= 64`, `sum_t depth(t) >= 2 * n_cols`, `K <= 128`).
 ///
-/// Skips upfront `tile_out` `base_scores` pre-fill entirely: accumulates all `T` trees into a
-/// stack-pinned `16 KiB` L1d `acc_buf` (`3.5 KiB` active for `64 × 7`), then writes `sub_out`
-/// once via fused `exp_shifted_f64_into_resolved` + unmasked SIMD division (or L1d post-transform
-/// + single copy). Kept `#[inline(never)]` to isolate the `32 KiB` (`cm_buf + acc_buf`) stack frame.
+/// Reuses worker-hoisted `cm_buf` and `acc_buf` (zero per-chunk stack zeroing / `__chkstk`),
+/// skips upfront `tile_out` `base_scores` pre-fill entirely, accumulates all `T` trees in L1d,
+/// and writes `sub_out` once via fused `exp_shifted_f64_into_resolved` + unmasked SIMD division
+/// (or L1d post-transform + single copy).
 #[cfg(target_arch = "x86_64")]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -18343,6 +18702,7 @@ fn eval_tile_oblivious_rm_transposed_fused_vector_f32(
     num_outputs: usize,
     sub_cap: usize,
     simd_mode: PredictSimdMode,
+    scratch: &mut ObliviousFusedVectorScratch,
 ) {
     let tile_rows = tile_out.len() / num_outputs;
     let use_avx512 = simd_mode.has_avx512();
@@ -18351,8 +18711,6 @@ fn eval_tile_oblivious_rm_transposed_fused_vector_f32(
     }
     let math_backend = MathBackend::Auto.resolve().unwrap_or(MathBackend::Scalar);
     let mut overflow_arr = ObliviousTreeF32::empty();
-    let mut cm_buf = [0.0f32; OBLIVIOUS_RM_TRANSPOSE_BUF_LEN];
-    let mut acc_buf = [0.0f64; FUSED_SOFTMAX_BUF_F64];
     let step_cap = sub_cap.min(OBLIVIOUS_RM_TRANSPOSE_ROWS);
 
     let mut sub_off = 0usize;
@@ -18360,7 +18718,7 @@ fn eval_tile_oblivious_rm_transposed_fused_vector_f32(
         let sub_len = (tile_rows - sub_off).min(step_cap);
         let src_start = (row_start + sub_off) * n_cols;
         let src_slice = &data[src_start..src_start + sub_len * n_cols];
-        let acc_slice = &mut acc_buf[..sub_len * num_outputs];
+        let acc_slice = &mut scratch.acc_buf[..sub_len * num_outputs];
         for row in acc_slice.chunks_exact_mut(num_outputs) {
             row.copy_from_slice(base_scores);
         }
@@ -18375,7 +18733,7 @@ fn eval_tile_oblivious_rm_transposed_fused_vector_f32(
                 eval_oblivious_tree_tile_portable(tree, &tail_src, 0, acc_slice, num_outputs, 0);
             }
         } else {
-            let cm_slice = &mut cm_buf[..sub_len * n_cols];
+            let cm_slice = &mut scratch.cm_buf[..sub_len * n_cols];
             let src_mat = linearspan_core::MatRef::from_row_major_slice(src_slice, sub_len, n_cols)
                 .expect("validated oblivious RM sub-tile shape");
             let dst_mat =
@@ -18426,7 +18784,7 @@ fn eval_tile_oblivious_rm_transposed_fused_vector_f32(
         let sub_out = &mut tile_out[sub_off * num_outputs..(sub_off + sub_len) * num_outputs];
         if use_avx512 {
             predict_avx512::finalize_fused_vector_subtile_avx512(
-                &mut acc_buf,
+                &mut scratch.acc_buf,
                 sub_out,
                 sub_len,
                 num_outputs,
@@ -18436,7 +18794,7 @@ fn eval_tile_oblivious_rm_transposed_fused_vector_f32(
             );
         } else {
             finalize_fused_vector_subtile_avx2(
-                &mut acc_buf,
+                &mut scratch.acc_buf,
                 sub_out,
                 sub_len,
                 num_outputs,
@@ -18449,18 +18807,19 @@ fn eval_tile_oblivious_rm_transposed_fused_vector_f32(
     }
 }
 
-/// Zero-allocation L1d stack `RowMajor<f32> -> ColMajor<f32>` transpose evaluator for narrow
-/// pure-numerical [`ObliviousTree`] ensembles (`tile_rows >= 32`, `1 <= n_cols <= 64`,
-/// `sum_t depth(t) >= 2 * n_cols`), eliminating all `RowMajor` feature gathers while preserving
-/// exact ascending tree accumulation order (`0`-ULP bit-identical to `RowMajor` & `ColMajor`).
+/// Zero-allocation L1d `RowMajor<f32> -> ColMajor<f32>` transpose evaluator for precompiled
+/// pure-numerical [`ObliviousTree`] ensembles (`plan_trees` present; zero `cached_arrs` stack
+/// allocation!).
 ///
-/// Kept `#[inline(never)]` so micro-batch callers (`B < 32`) pay zero stack-probe overhead.
+/// For `num_outputs == 1`, skips upfront `tile_out.fill(base_scores[0])` entirely: accumulates
+/// all `T` trees into worker-hoisted L1d `scratch.acc_k1[..sub_len]`, applies `post_transform`
+/// in L1d when `!raw_margin`, and copies to `sub_out` **once**.
 #[cfg(target_arch = "x86_64")]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn eval_tile_oblivious_rm_transposed_f32(
+fn eval_tile_oblivious_rm_transposed_planned_f32(
     trees: &[ObliviousTree],
-    plan_trees: Option<&[ObliviousTreeF32]>,
+    plan_trees: &[ObliviousTreeF32],
     leaf_vector_dim: u32,
     base_scores: &[f64],
     post_transform: PostTransform,
@@ -18471,6 +18830,7 @@ fn eval_tile_oblivious_rm_transposed_f32(
     tile_out: &mut [f64],
     num_outputs: usize,
     simd_mode: PredictSimdMode,
+    scratch: &mut ObliviousTransposeScratch,
 ) {
     let tile_rows = tile_out.len() / num_outputs;
     let is_vector = leaf_vector_dim > 1;
@@ -18479,30 +18839,6 @@ fn eval_tile_oblivious_rm_transposed_f32(
         assert!(is_avx512_available());
     }
 
-    if num_outputs == 1 {
-        tile_out.fill(base_scores[0]);
-    } else {
-        for row_slice in tile_out.chunks_exact_mut(num_outputs) {
-            row_slice.copy_from_slice(base_scores);
-        }
-    }
-
-    let cached_count = if plan_trees.is_some() {
-        0
-    } else {
-        trees.len().min(OBLIVIOUS_TRANSPOSE_ARR_CACHE)
-    };
-    let mut cached_arrs = [ObliviousTreeF32::empty(); OBLIVIOUS_TRANSPOSE_ARR_CACHE];
-    if plan_trees.is_none() {
-        for (t, tree) in trees.iter().take(cached_count).enumerate() {
-            if tree.depth() > 0 {
-                cached_arrs[t].load_from_oblivious(tree);
-            }
-        }
-    }
-    let mut overflow_arr = ObliviousTreeF32::empty();
-    let mut cm_buf = [0.0f32; OBLIVIOUS_RM_TRANSPOSE_BUF_LEN];
-
     let mut sub_off = 0usize;
     while sub_off < tile_rows {
         let sub_len = (tile_rows - sub_off).min(OBLIVIOUS_RM_TRANSPOSE_ROWS);
@@ -18510,62 +18846,125 @@ fn eval_tile_oblivious_rm_transposed_f32(
         let src_slice = &data[src_start..src_start + sub_len * n_cols];
         let sub_out = &mut tile_out[sub_off * num_outputs..(sub_off + sub_len) * num_outputs];
 
-        if sub_len < 8 {
-            let tail_src = RowMajorSource {
-                data: src_slice,
-                n_rows: sub_len,
-                n_cols,
-            };
-            for (t, tree) in trees.iter().enumerate() {
-                eval_oblivious_tree_tile_portable(
-                    tree,
-                    &tail_src,
-                    0,
-                    sub_out,
-                    num_outputs,
-                    t % num_outputs,
-                );
+        if num_outputs == 1 {
+            let acc_slice = &mut scratch.acc_k1[..sub_len];
+            acc_slice.fill(base_scores[0]);
+            if sub_len < 8 {
+                let tail_src = RowMajorSource {
+                    data: src_slice,
+                    n_rows: sub_len,
+                    n_cols,
+                };
+                for tree in trees {
+                    eval_oblivious_tree_tile_portable(tree, &tail_src, 0, acc_slice, 1, 0);
+                }
+            } else {
+                let cm_slice = &mut scratch.cm_buf[..sub_len * n_cols];
+                let src_mat =
+                    linearspan_core::MatRef::from_row_major_slice(src_slice, sub_len, n_cols)
+                        .expect("validated oblivious RM sub-tile shape");
+                let dst_mat =
+                    linearspan_core::MatMut::from_col_major_slice_mut(cm_slice, sub_len, n_cols)
+                        .expect("validated oblivious CM stack buffer shape");
+                linearspan_blas::transpose_tile_row_to_col(src_mat, dst_mat)
+                    .expect("validated oblivious RM->CM stack tile transpose");
+                let cm_src = ColMajorContigSource {
+                    data: cm_slice,
+                    n_rows: sub_len,
+                    n_cols,
+                };
+                for (t, tree) in trees.iter().enumerate() {
+                    if tree.depth() == 0 {
+                        eval_oblivious_tree_tile_portable(tree, &cm_src, 0, acc_slice, 1, 0);
+                        continue;
+                    }
+                    let arr_ref = &plan_trees[t];
+                    let lv = tree.leaf_values();
+                    if use_avx512 {
+                        predict_avx512::eval_oblivious_cm_scalar(
+                            arr_ref, lv, &cm_src, 0, acc_slice,
+                        );
+                    } else {
+                        avx2_oblivious_f32::eval_cm_scalar(arr_ref, lv, &cm_src, 0, acc_slice);
+                    }
+                }
             }
+            if !raw_margin {
+                apply_post_transform_scalar(post_transform, acc_slice);
+            }
+            sub_out.copy_from_slice(acc_slice);
         } else {
-            let cm_slice = &mut cm_buf[..sub_len * n_cols];
-            let src_mat = linearspan_core::MatRef::from_row_major_slice(src_slice, sub_len, n_cols)
-                .expect("validated oblivious RM sub-tile shape");
-            let dst_mat =
-                linearspan_core::MatMut::from_col_major_slice_mut(cm_slice, sub_len, n_cols)
-                    .expect("validated oblivious CM stack buffer shape");
-            linearspan_blas::transpose_tile_row_to_col(src_mat, dst_mat)
-                .expect("validated oblivious RM->CM stack tile transpose");
-            let cm_src = ColMajorContigSource {
-                data: cm_slice,
-                n_rows: sub_len,
-                n_cols,
-            };
-            for (t, tree) in trees.iter().enumerate() {
-                if tree.depth() == 0 {
+            for row_slice in sub_out.chunks_exact_mut(num_outputs) {
+                row_slice.copy_from_slice(base_scores);
+            }
+            if sub_len < 8 {
+                let tail_src = RowMajorSource {
+                    data: src_slice,
+                    n_rows: sub_len,
+                    n_cols,
+                };
+                for (t, tree) in trees.iter().enumerate() {
                     eval_oblivious_tree_tile_portable(
                         tree,
-                        &cm_src,
+                        &tail_src,
                         0,
                         sub_out,
                         num_outputs,
                         t % num_outputs,
                     );
-                    continue;
                 }
-                let arr_ref: &ObliviousTreeF32 = if let Some(pt) = plan_trees {
-                    &pt[t]
-                } else if t < cached_count {
-                    &cached_arrs[t]
-                } else {
-                    overflow_arr.load_from_oblivious(tree);
-                    &overflow_arr
+            } else {
+                let cm_slice = &mut scratch.cm_buf[..sub_len * n_cols];
+                let src_mat =
+                    linearspan_core::MatRef::from_row_major_slice(src_slice, sub_len, n_cols)
+                        .expect("validated oblivious RM sub-tile shape");
+                let dst_mat =
+                    linearspan_core::MatMut::from_col_major_slice_mut(cm_slice, sub_len, n_cols)
+                        .expect("validated oblivious CM stack buffer shape");
+                linearspan_blas::transpose_tile_row_to_col(src_mat, dst_mat)
+                    .expect("validated oblivious RM->CM stack tile transpose");
+                let cm_src = ColMajorContigSource {
+                    data: cm_slice,
+                    n_rows: sub_len,
+                    n_cols,
                 };
-                let lv = tree.leaf_values();
-                if use_avx512 {
-                    if num_outputs == 1 {
-                        predict_avx512::eval_oblivious_cm_scalar(arr_ref, lv, &cm_src, 0, sub_out);
+                for (t, tree) in trees.iter().enumerate() {
+                    if tree.depth() == 0 {
+                        eval_oblivious_tree_tile_portable(
+                            tree,
+                            &cm_src,
+                            0,
+                            sub_out,
+                            num_outputs,
+                            t % num_outputs,
+                        );
+                        continue;
+                    }
+                    let arr_ref = &plan_trees[t];
+                    let lv = tree.leaf_values();
+                    if use_avx512 {
+                        if is_vector {
+                            predict_avx512::eval_oblivious_cm_vector(
+                                arr_ref,
+                                lv,
+                                &cm_src,
+                                0,
+                                sub_out,
+                                num_outputs,
+                            );
+                        } else {
+                            predict_avx512::eval_oblivious_cm_multi_channel(
+                                arr_ref,
+                                lv,
+                                &cm_src,
+                                0,
+                                sub_out,
+                                num_outputs,
+                                t % num_outputs,
+                            );
+                        }
                     } else if is_vector {
-                        predict_avx512::eval_oblivious_cm_vector(
+                        avx2_oblivious_f32::eval_cm_vector(
                             arr_ref,
                             lv,
                             &cm_src,
@@ -18574,7 +18973,7 @@ fn eval_tile_oblivious_rm_transposed_f32(
                             num_outputs,
                         );
                     } else {
-                        predict_avx512::eval_oblivious_cm_multi_channel(
+                        avx2_oblivious_f32::eval_cm_multi_channel(
                             arr_ref,
                             lv,
                             &cm_src,
@@ -18584,35 +18983,211 @@ fn eval_tile_oblivious_rm_transposed_f32(
                             t % num_outputs,
                         );
                     }
-                } else if num_outputs == 1 {
-                    avx2_oblivious_f32::eval_cm_scalar(arr_ref, lv, &cm_src, 0, sub_out);
-                } else if is_vector {
-                    avx2_oblivious_f32::eval_cm_vector(
-                        arr_ref,
-                        lv,
-                        &cm_src,
-                        0,
-                        sub_out,
-                        num_outputs,
-                    );
-                } else {
-                    avx2_oblivious_f32::eval_cm_multi_channel(
-                        arr_ref,
-                        lv,
-                        &cm_src,
+                }
+            }
+            if !raw_margin {
+                for row_slice in sub_out.chunks_exact_mut(num_outputs) {
+                    apply_post_transform_row(post_transform, row_slice);
+                }
+            }
+        }
+        sub_off += sub_len;
+    }
+}
+
+/// Uncached fallback (`plan_trees.is_none()`) for narrow pure-numerical [`ObliviousTree`]
+/// `RowMajor<f32> -> ColMajor<f32>` transpose evaluation. Isolated in its own `#[inline(never)]`
+/// frame so the planned path never allocates or touches `cached_arrs` (`10.24 KiB`).
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_tile_oblivious_rm_transposed_uncached_f32(
+    trees: &[ObliviousTree],
+    leaf_vector_dim: u32,
+    base_scores: &[f64],
+    post_transform: PostTransform,
+    raw_margin: bool,
+    data: &[f32],
+    n_cols: usize,
+    row_start: usize,
+    tile_out: &mut [f64],
+    num_outputs: usize,
+    simd_mode: PredictSimdMode,
+    scratch: &mut ObliviousTransposeScratch,
+) {
+    let tile_rows = tile_out.len() / num_outputs;
+    let is_vector = leaf_vector_dim > 1;
+    let use_avx512 = simd_mode.has_avx512();
+    if use_avx512 {
+        assert!(is_avx512_available());
+    }
+
+    let cached_count = trees.len().min(OBLIVIOUS_TRANSPOSE_ARR_CACHE);
+    let mut cached_arrs = [ObliviousTreeF32::empty(); OBLIVIOUS_TRANSPOSE_ARR_CACHE];
+    for (t, tree) in trees.iter().take(cached_count).enumerate() {
+        if tree.depth() > 0 {
+            cached_arrs[t].load_from_oblivious(tree);
+        }
+    }
+    let mut overflow_arr = ObliviousTreeF32::empty();
+
+    let mut sub_off = 0usize;
+    while sub_off < tile_rows {
+        let sub_len = (tile_rows - sub_off).min(OBLIVIOUS_RM_TRANSPOSE_ROWS);
+        let src_start = (row_start + sub_off) * n_cols;
+        let src_slice = &data[src_start..src_start + sub_len * n_cols];
+        let sub_out = &mut tile_out[sub_off * num_outputs..(sub_off + sub_len) * num_outputs];
+
+        if num_outputs == 1 {
+            let acc_slice = &mut scratch.acc_k1[..sub_len];
+            acc_slice.fill(base_scores[0]);
+            if sub_len < 8 {
+                let tail_src = RowMajorSource {
+                    data: src_slice,
+                    n_rows: sub_len,
+                    n_cols,
+                };
+                for tree in trees {
+                    eval_oblivious_tree_tile_portable(tree, &tail_src, 0, acc_slice, 1, 0);
+                }
+            } else {
+                let cm_slice = &mut scratch.cm_buf[..sub_len * n_cols];
+                let src_mat =
+                    linearspan_core::MatRef::from_row_major_slice(src_slice, sub_len, n_cols)
+                        .expect("validated oblivious RM sub-tile shape");
+                let dst_mat =
+                    linearspan_core::MatMut::from_col_major_slice_mut(cm_slice, sub_len, n_cols)
+                        .expect("validated oblivious CM stack buffer shape");
+                linearspan_blas::transpose_tile_row_to_col(src_mat, dst_mat)
+                    .expect("validated oblivious RM->CM stack tile transpose");
+                let cm_src = ColMajorContigSource {
+                    data: cm_slice,
+                    n_rows: sub_len,
+                    n_cols,
+                };
+                for (t, tree) in trees.iter().enumerate() {
+                    if tree.depth() == 0 {
+                        eval_oblivious_tree_tile_portable(tree, &cm_src, 0, acc_slice, 1, 0);
+                        continue;
+                    }
+                    let arr_ref: &ObliviousTreeF32 = if t < cached_count {
+                        &cached_arrs[t]
+                    } else {
+                        overflow_arr.load_from_oblivious(tree);
+                        &overflow_arr
+                    };
+                    let lv = tree.leaf_values();
+                    if use_avx512 {
+                        predict_avx512::eval_oblivious_cm_scalar(
+                            arr_ref, lv, &cm_src, 0, acc_slice,
+                        );
+                    } else {
+                        avx2_oblivious_f32::eval_cm_scalar(arr_ref, lv, &cm_src, 0, acc_slice);
+                    }
+                }
+            }
+            if !raw_margin {
+                apply_post_transform_scalar(post_transform, acc_slice);
+            }
+            sub_out.copy_from_slice(acc_slice);
+        } else {
+            for row_slice in sub_out.chunks_exact_mut(num_outputs) {
+                row_slice.copy_from_slice(base_scores);
+            }
+            if sub_len < 8 {
+                let tail_src = RowMajorSource {
+                    data: src_slice,
+                    n_rows: sub_len,
+                    n_cols,
+                };
+                for (t, tree) in trees.iter().enumerate() {
+                    eval_oblivious_tree_tile_portable(
+                        tree,
+                        &tail_src,
                         0,
                         sub_out,
                         num_outputs,
                         t % num_outputs,
                     );
                 }
-            }
-        }
-
-        if !raw_margin {
-            if num_outputs == 1 {
-                apply_post_transform_scalar(post_transform, sub_out);
             } else {
+                let cm_slice = &mut scratch.cm_buf[..sub_len * n_cols];
+                let src_mat =
+                    linearspan_core::MatRef::from_row_major_slice(src_slice, sub_len, n_cols)
+                        .expect("validated oblivious RM sub-tile shape");
+                let dst_mat =
+                    linearspan_core::MatMut::from_col_major_slice_mut(cm_slice, sub_len, n_cols)
+                        .expect("validated oblivious CM stack buffer shape");
+                linearspan_blas::transpose_tile_row_to_col(src_mat, dst_mat)
+                    .expect("validated oblivious RM->CM stack tile transpose");
+                let cm_src = ColMajorContigSource {
+                    data: cm_slice,
+                    n_rows: sub_len,
+                    n_cols,
+                };
+                for (t, tree) in trees.iter().enumerate() {
+                    if tree.depth() == 0 {
+                        eval_oblivious_tree_tile_portable(
+                            tree,
+                            &cm_src,
+                            0,
+                            sub_out,
+                            num_outputs,
+                            t % num_outputs,
+                        );
+                        continue;
+                    }
+                    let arr_ref: &ObliviousTreeF32 = if t < cached_count {
+                        &cached_arrs[t]
+                    } else {
+                        overflow_arr.load_from_oblivious(tree);
+                        &overflow_arr
+                    };
+                    let lv = tree.leaf_values();
+                    if use_avx512 {
+                        if is_vector {
+                            predict_avx512::eval_oblivious_cm_vector(
+                                arr_ref,
+                                lv,
+                                &cm_src,
+                                0,
+                                sub_out,
+                                num_outputs,
+                            );
+                        } else {
+                            predict_avx512::eval_oblivious_cm_multi_channel(
+                                arr_ref,
+                                lv,
+                                &cm_src,
+                                0,
+                                sub_out,
+                                num_outputs,
+                                t % num_outputs,
+                            );
+                        }
+                    } else if is_vector {
+                        avx2_oblivious_f32::eval_cm_vector(
+                            arr_ref,
+                            lv,
+                            &cm_src,
+                            0,
+                            sub_out,
+                            num_outputs,
+                        );
+                    } else {
+                        avx2_oblivious_f32::eval_cm_multi_channel(
+                            arr_ref,
+                            lv,
+                            &cm_src,
+                            0,
+                            sub_out,
+                            num_outputs,
+                            t % num_outputs,
+                        );
+                    }
+                }
+            }
+            if !raw_margin {
                 for row_slice in sub_out.chunks_exact_mut(num_outputs) {
                     apply_post_transform_row(post_transform, row_slice);
                 }
@@ -18652,48 +19227,8 @@ fn eval_tile_oblivious_numerical<M: MatrixRows>(
         } else {
             0
         };
-        if simd_mode.has_avx2()
-            && let Some((data, n_cols)) = matrix.row_major_f32()
-            && tile_rows >= 32
-            && n_cols > 0
-            && n_cols <= COL_MAJOR_TILE_MAX_COLS
-        {
-            let total_levels: usize = trees.iter().map(ObliviousTree::depth).sum();
-            if total_levels >= 2 * n_cols {
-                if fused_cap >= 16 {
-                    eval_tile_oblivious_rm_transposed_fused_vector_f32(
-                        trees,
-                        plan_trees,
-                        base_scores,
-                        post_transform,
-                        raw_margin,
-                        data,
-                        n_cols,
-                        row_start,
-                        tile_out,
-                        num_outputs,
-                        fused_cap,
-                        simd_mode,
-                    );
-                } else {
-                    eval_tile_oblivious_rm_transposed_f32(
-                        trees,
-                        plan_trees,
-                        leaf_vector_dim,
-                        base_scores,
-                        post_transform,
-                        raw_margin,
-                        data,
-                        n_cols,
-                        row_start,
-                        tile_out,
-                        num_outputs,
-                        simd_mode,
-                    );
-                }
-                return;
-            }
-        }
+        let use_fused_vector = fused_cap >= 16
+            && (tile_rows > fused_cap || (!raw_margin && post_transform == PostTransform::Softmax));
 
         if simd_mode.has_avx512()
             && predict_avx512::eval_tile_oblivious_avx512(
@@ -18716,7 +19251,7 @@ fn eval_tile_oblivious_numerical<M: MatrixRows>(
             if let Some((data, n_cols)) = matrix.row_major_f32()
                 && n_cols <= (i32::MAX as usize) / 8
             {
-                if fused_cap >= 16 {
+                if use_fused_vector {
                     avx2_oblivious_f32::eval_oblivious_vector_fused_rm_avx2(
                         trees,
                         plan_trees,
@@ -18740,54 +19275,22 @@ fn eval_tile_oblivious_numerical<M: MatrixRows>(
                     }
                 }
                 let sub_tile = avx2_f32_l1d_sub_tile(n_cols, num_outputs);
-                let mut batch_arrs = [ObliviousTreeF32::empty(); OBLIVIOUS_AVX2_TREE_BATCH];
-                let mut batch_idx = [0usize; OBLIVIOUS_AVX2_TREE_BATCH];
-                let mut t_idx = 0usize;
-                while t_idx < trees.len() {
-                    if trees[t_idx].depth() == 0 {
-                        eval_oblivious_tree_tile_portable(
-                            &trees[t_idx],
-                            matrix,
-                            row_start,
-                            tile_out,
-                            num_outputs,
-                            t_idx % num_outputs,
-                        );
-                        t_idx += 1;
-                        continue;
-                    }
-                    let mut batch_len = 0usize;
-                    let mut batch_bytes = 0usize;
-                    while batch_len < OBLIVIOUS_AVX2_TREE_BATCH && t_idx + batch_len < trees.len() {
-                        let t = t_idx + batch_len;
-                        let tree = &trees[t];
-                        if tree.depth() == 0 {
-                            break;
-                        }
-                        let next_bytes = oblivious_tree_active_bytes(
-                            tree,
-                            core::mem::size_of::<ObliviousTreeF32>(),
-                        );
-                        if batch_len > 0
-                            && batch_bytes.saturating_add(next_bytes) > L1D_TREE_BATCH_BUDGET_BYTES
-                        {
-                            break;
-                        }
-                        if plan_trees.is_none() {
-                            batch_arrs[batch_len].load_from_oblivious(tree);
-                        }
-                        batch_idx[batch_len] = t;
-                        batch_bytes = batch_bytes.saturating_add(next_bytes);
-                        batch_len += 1;
-                    }
-                    if batch_len == 1 || tile_rows <= sub_tile {
-                        for b in 0..batch_len {
-                            let t = batch_idx[b];
-                            let arr_ref = match plan_trees {
-                                Some(pt) => &pt[t],
-                                None => &batch_arrs[b],
-                            };
-                            let lv = trees[t].leaf_values();
+                if let Some(pt) = plan_trees {
+                    if tile_rows <= sub_tile {
+                        for (t, tree) in trees.iter().enumerate() {
+                            if tree.depth() == 0 {
+                                eval_oblivious_tree_tile_portable(
+                                    tree,
+                                    matrix,
+                                    row_start,
+                                    tile_out,
+                                    num_outputs,
+                                    t % num_outputs,
+                                );
+                                continue;
+                            }
+                            let arr_ref = &pt[t];
+                            let lv = tree.leaf_values();
                             if num_outputs == 1 {
                                 avx2_oblivious_f32::eval_rm_scalar(
                                     arr_ref, lv, data, n_cols, row_start, tile_out,
@@ -18816,26 +19319,50 @@ fn eval_tile_oblivious_numerical<M: MatrixRows>(
                             }
                         }
                     } else {
-                        let mut sub_off = 0usize;
-                        while sub_off < tile_rows {
-                            let sub_len = (tile_rows - sub_off).min(sub_tile);
-                            let sub_out = &mut tile_out
-                                [sub_off * num_outputs..(sub_off + sub_len) * num_outputs];
-                            for b in 0..batch_len {
-                                let t = batch_idx[b];
-                                let arr_ref = match plan_trees {
-                                    Some(pt) => &pt[t],
-                                    None => &batch_arrs[b],
-                                };
+                        let mut t_idx = 0usize;
+                        while t_idx < trees.len() {
+                            if trees[t_idx].depth() == 0 {
+                                eval_oblivious_tree_tile_portable(
+                                    &trees[t_idx],
+                                    matrix,
+                                    row_start,
+                                    tile_out,
+                                    num_outputs,
+                                    t_idx % num_outputs,
+                                );
+                                t_idx += 1;
+                                continue;
+                            }
+                            let mut batch_len = 0usize;
+                            let mut batch_bytes = 0usize;
+                            while batch_len < OBLIVIOUS_AVX2_TREE_BATCH
+                                && t_idx + batch_len < trees.len()
+                            {
+                                let t = t_idx + batch_len;
+                                let tree = &trees[t];
+                                if tree.depth() == 0 {
+                                    break;
+                                }
+                                let next_bytes = oblivious_tree_active_bytes(
+                                    tree,
+                                    core::mem::size_of::<ObliviousTreeF32>(),
+                                );
+                                if batch_len > 0
+                                    && batch_bytes.saturating_add(next_bytes)
+                                        > L1D_TREE_BATCH_BUDGET_BYTES
+                                {
+                                    break;
+                                }
+                                batch_bytes = batch_bytes.saturating_add(next_bytes);
+                                batch_len += 1;
+                            }
+                            if batch_len == 1 {
+                                let t = t_idx;
+                                let arr_ref = &pt[t];
                                 let lv = trees[t].leaf_values();
                                 if num_outputs == 1 {
                                     avx2_oblivious_f32::eval_rm_scalar(
-                                        arr_ref,
-                                        lv,
-                                        data,
-                                        n_cols,
-                                        row_start + sub_off,
-                                        sub_out,
+                                        arr_ref, lv, data, n_cols, row_start, tile_out,
                                     );
                                 } else if is_vector {
                                     avx2_oblivious_f32::eval_rm_vector(
@@ -18843,8 +19370,8 @@ fn eval_tile_oblivious_numerical<M: MatrixRows>(
                                         lv,
                                         data,
                                         n_cols,
-                                        row_start + sub_off,
-                                        sub_out,
+                                        row_start,
+                                        tile_out,
                                         num_outputs,
                                     );
                                 } else {
@@ -18853,17 +19380,181 @@ fn eval_tile_oblivious_numerical<M: MatrixRows>(
                                         lv,
                                         data,
                                         n_cols,
-                                        row_start + sub_off,
-                                        sub_out,
+                                        row_start,
+                                        tile_out,
+                                        num_outputs,
+                                        t % num_outputs,
+                                    );
+                                }
+                            } else {
+                                let mut sub_off = 0usize;
+                                while sub_off < tile_rows {
+                                    let sub_len = (tile_rows - sub_off).min(sub_tile);
+                                    let sub_out = &mut tile_out
+                                        [sub_off * num_outputs..(sub_off + sub_len) * num_outputs];
+                                    for b in 0..batch_len {
+                                        let t = t_idx + b;
+                                        let arr_ref = &pt[t];
+                                        let lv = trees[t].leaf_values();
+                                        if num_outputs == 1 {
+                                            avx2_oblivious_f32::eval_rm_scalar(
+                                                arr_ref,
+                                                lv,
+                                                data,
+                                                n_cols,
+                                                row_start + sub_off,
+                                                sub_out,
+                                            );
+                                        } else if is_vector {
+                                            avx2_oblivious_f32::eval_rm_vector(
+                                                arr_ref,
+                                                lv,
+                                                data,
+                                                n_cols,
+                                                row_start + sub_off,
+                                                sub_out,
+                                                num_outputs,
+                                            );
+                                        } else {
+                                            avx2_oblivious_f32::eval_rm_multi_channel(
+                                                arr_ref,
+                                                lv,
+                                                data,
+                                                n_cols,
+                                                row_start + sub_off,
+                                                sub_out,
+                                                num_outputs,
+                                                t % num_outputs,
+                                            );
+                                        }
+                                    }
+                                    sub_off += sub_len;
+                                }
+                            }
+                            t_idx += batch_len;
+                        }
+                    }
+                } else {
+                    let mut batch_arrs = [ObliviousTreeF32::empty(); OBLIVIOUS_AVX2_TREE_BATCH];
+                    let mut batch_idx = [0usize; OBLIVIOUS_AVX2_TREE_BATCH];
+                    let mut t_idx = 0usize;
+                    while t_idx < trees.len() {
+                        if trees[t_idx].depth() == 0 {
+                            eval_oblivious_tree_tile_portable(
+                                &trees[t_idx],
+                                matrix,
+                                row_start,
+                                tile_out,
+                                num_outputs,
+                                t_idx % num_outputs,
+                            );
+                            t_idx += 1;
+                            continue;
+                        }
+                        let mut batch_len = 0usize;
+                        let mut batch_bytes = 0usize;
+                        while batch_len < OBLIVIOUS_AVX2_TREE_BATCH
+                            && t_idx + batch_len < trees.len()
+                        {
+                            let t = t_idx + batch_len;
+                            let tree = &trees[t];
+                            if tree.depth() == 0 {
+                                break;
+                            }
+                            let next_bytes = oblivious_tree_active_bytes(
+                                tree,
+                                core::mem::size_of::<ObliviousTreeF32>(),
+                            );
+                            if batch_len > 0
+                                && batch_bytes.saturating_add(next_bytes)
+                                    > L1D_TREE_BATCH_BUDGET_BYTES
+                            {
+                                break;
+                            }
+                            batch_arrs[batch_len].load_from_oblivious(tree);
+                            batch_idx[batch_len] = t;
+                            batch_bytes = batch_bytes.saturating_add(next_bytes);
+                            batch_len += 1;
+                        }
+                        if batch_len == 1 || tile_rows <= sub_tile {
+                            for b in 0..batch_len {
+                                let t = batch_idx[b];
+                                let arr_ref = &batch_arrs[b];
+                                let lv = trees[t].leaf_values();
+                                if num_outputs == 1 {
+                                    avx2_oblivious_f32::eval_rm_scalar(
+                                        arr_ref, lv, data, n_cols, row_start, tile_out,
+                                    );
+                                } else if is_vector {
+                                    avx2_oblivious_f32::eval_rm_vector(
+                                        arr_ref,
+                                        lv,
+                                        data,
+                                        n_cols,
+                                        row_start,
+                                        tile_out,
+                                        num_outputs,
+                                    );
+                                } else {
+                                    avx2_oblivious_f32::eval_rm_multi_channel(
+                                        arr_ref,
+                                        lv,
+                                        data,
+                                        n_cols,
+                                        row_start,
+                                        tile_out,
                                         num_outputs,
                                         t % num_outputs,
                                     );
                                 }
                             }
-                            sub_off += sub_len;
+                        } else {
+                            let mut sub_off = 0usize;
+                            while sub_off < tile_rows {
+                                let sub_len = (tile_rows - sub_off).min(sub_tile);
+                                let sub_out = &mut tile_out
+                                    [sub_off * num_outputs..(sub_off + sub_len) * num_outputs];
+                                for b in 0..batch_len {
+                                    let t = batch_idx[b];
+                                    let arr_ref = &batch_arrs[b];
+                                    let lv = trees[t].leaf_values();
+                                    if num_outputs == 1 {
+                                        avx2_oblivious_f32::eval_rm_scalar(
+                                            arr_ref,
+                                            lv,
+                                            data,
+                                            n_cols,
+                                            row_start + sub_off,
+                                            sub_out,
+                                        );
+                                    } else if is_vector {
+                                        avx2_oblivious_f32::eval_rm_vector(
+                                            arr_ref,
+                                            lv,
+                                            data,
+                                            n_cols,
+                                            row_start + sub_off,
+                                            sub_out,
+                                            num_outputs,
+                                        );
+                                    } else {
+                                        avx2_oblivious_f32::eval_rm_multi_channel(
+                                            arr_ref,
+                                            lv,
+                                            data,
+                                            n_cols,
+                                            row_start + sub_off,
+                                            sub_out,
+                                            num_outputs,
+                                            t % num_outputs,
+                                        );
+                                    }
+                                }
+                                sub_off += sub_len;
+                            }
                         }
+                        t_idx += batch_len;
                     }
-                    t_idx += batch_len;
                 }
                 if !raw_margin {
                     if num_outputs == 1 {
@@ -18878,7 +19569,7 @@ fn eval_tile_oblivious_numerical<M: MatrixRows>(
             }
 
             if matrix.col_major_f32_col(0).is_some() {
-                if fused_cap >= 16 {
+                if use_fused_vector {
                     avx2_oblivious_f32::eval_oblivious_vector_fused_cm_avx2(
                         trees,
                         plan_trees,
@@ -18894,6 +19585,55 @@ fn eval_tile_oblivious_numerical<M: MatrixRows>(
                     return;
                 }
                 if num_outputs == 1 {
+                    let total_tree_bytes: usize = trees
+                        .iter()
+                        .map(|t| {
+                            oblivious_tree_active_bytes(t, core::mem::size_of::<ObliviousTreeF32>())
+                        })
+                        .fold(0usize, usize::saturating_add);
+                    if total_tree_bytes <= L2_FLAT_TRANSPOSE_TREE_BUDGET {
+                        let mut acc_k1 = [0.0f64; OBLIVIOUS_RM_TRANSPOSE_ROWS];
+                        let mut fallback_arr = ObliviousTreeF32::empty();
+                        let mut sub_off = 0usize;
+                        while sub_off < tile_rows {
+                            let sub_len = (tile_rows - sub_off).min(OBLIVIOUS_RM_TRANSPOSE_ROWS);
+                            let acc_slice = &mut acc_k1[..sub_len];
+                            acc_slice.fill(base_scores[0]);
+                            for (t, tree) in trees.iter().enumerate() {
+                                if tree.depth() == 0 {
+                                    eval_oblivious_tree_tile_portable(
+                                        tree,
+                                        matrix,
+                                        row_start + sub_off,
+                                        acc_slice,
+                                        1,
+                                        0,
+                                    );
+                                    continue;
+                                }
+                                let arr_ref = match plan_trees {
+                                    Some(pt) => &pt[t],
+                                    None => {
+                                        fallback_arr.load_from_oblivious(tree);
+                                        &fallback_arr
+                                    }
+                                };
+                                avx2_oblivious_f32::eval_cm_scalar(
+                                    arr_ref,
+                                    tree.leaf_values(),
+                                    matrix,
+                                    row_start + sub_off,
+                                    acc_slice,
+                                );
+                            }
+                            if !raw_margin {
+                                apply_post_transform_scalar(post_transform, acc_slice);
+                            }
+                            tile_out[sub_off..sub_off + sub_len].copy_from_slice(acc_slice);
+                            sub_off += sub_len;
+                        }
+                        return;
+                    }
                     tile_out.fill(base_scores[0]);
                 } else {
                     for row_slice in tile_out.chunks_exact_mut(num_outputs) {
@@ -18901,54 +19641,22 @@ fn eval_tile_oblivious_numerical<M: MatrixRows>(
                     }
                 }
                 let sub_tile = oblivious_col_major_f32_l1d_sub_tile(num_outputs);
-                let mut batch_arrs = [ObliviousTreeF32::empty(); OBLIVIOUS_AVX2_TREE_BATCH];
-                let mut batch_idx = [0usize; OBLIVIOUS_AVX2_TREE_BATCH];
-                let mut t_idx = 0usize;
-                while t_idx < trees.len() {
-                    if trees[t_idx].depth() == 0 {
-                        eval_oblivious_tree_tile_portable(
-                            &trees[t_idx],
-                            matrix,
-                            row_start,
-                            tile_out,
-                            num_outputs,
-                            t_idx % num_outputs,
-                        );
-                        t_idx += 1;
-                        continue;
-                    }
-                    let mut batch_len = 0usize;
-                    let mut batch_bytes = 0usize;
-                    while batch_len < OBLIVIOUS_AVX2_TREE_BATCH && t_idx + batch_len < trees.len() {
-                        let t = t_idx + batch_len;
-                        let tree = &trees[t];
-                        if tree.depth() == 0 {
-                            break;
-                        }
-                        let next_bytes = oblivious_tree_active_bytes(
-                            tree,
-                            core::mem::size_of::<ObliviousTreeF32>(),
-                        );
-                        if batch_len > 0
-                            && batch_bytes.saturating_add(next_bytes) > L1D_TREE_BATCH_BUDGET_BYTES
-                        {
-                            break;
-                        }
-                        if plan_trees.is_none() {
-                            batch_arrs[batch_len].load_from_oblivious(tree);
-                        }
-                        batch_idx[batch_len] = t;
-                        batch_bytes = batch_bytes.saturating_add(next_bytes);
-                        batch_len += 1;
-                    }
-                    if batch_len == 1 || tile_rows <= sub_tile {
-                        for b in 0..batch_len {
-                            let t = batch_idx[b];
-                            let arr_ref = match plan_trees {
-                                Some(pt) => &pt[t],
-                                None => &batch_arrs[b],
-                            };
-                            let lv = trees[t].leaf_values();
+                if let Some(pt) = plan_trees {
+                    if tile_rows <= sub_tile {
+                        for (t, tree) in trees.iter().enumerate() {
+                            if tree.depth() == 0 {
+                                eval_oblivious_tree_tile_portable(
+                                    tree,
+                                    matrix,
+                                    row_start,
+                                    tile_out,
+                                    num_outputs,
+                                    t % num_outputs,
+                                );
+                                continue;
+                            }
+                            let arr_ref = &pt[t];
+                            let lv = tree.leaf_values();
                             if num_outputs == 1 {
                                 avx2_oblivious_f32::eval_cm_scalar(
                                     arr_ref, lv, matrix, row_start, tile_out,
@@ -18975,33 +19683,58 @@ fn eval_tile_oblivious_numerical<M: MatrixRows>(
                             }
                         }
                     } else {
-                        let mut sub_off = 0usize;
-                        while sub_off < tile_rows {
-                            let sub_len = (tile_rows - sub_off).min(sub_tile);
-                            let sub_out = &mut tile_out
-                                [sub_off * num_outputs..(sub_off + sub_len) * num_outputs];
-                            for b in 0..batch_len {
-                                let t = batch_idx[b];
-                                let arr_ref = match plan_trees {
-                                    Some(pt) => &pt[t],
-                                    None => &batch_arrs[b],
-                                };
+                        let mut t_idx = 0usize;
+                        while t_idx < trees.len() {
+                            if trees[t_idx].depth() == 0 {
+                                eval_oblivious_tree_tile_portable(
+                                    &trees[t_idx],
+                                    matrix,
+                                    row_start,
+                                    tile_out,
+                                    num_outputs,
+                                    t_idx % num_outputs,
+                                );
+                                t_idx += 1;
+                                continue;
+                            }
+                            let mut batch_len = 0usize;
+                            let mut batch_bytes = 0usize;
+                            while batch_len < OBLIVIOUS_AVX2_TREE_BATCH
+                                && t_idx + batch_len < trees.len()
+                            {
+                                let t = t_idx + batch_len;
+                                let tree = &trees[t];
+                                if tree.depth() == 0 {
+                                    break;
+                                }
+                                let next_bytes = oblivious_tree_active_bytes(
+                                    tree,
+                                    core::mem::size_of::<ObliviousTreeF32>(),
+                                );
+                                if batch_len > 0
+                                    && batch_bytes.saturating_add(next_bytes)
+                                        > L1D_TREE_BATCH_BUDGET_BYTES
+                                {
+                                    break;
+                                }
+                                batch_bytes = batch_bytes.saturating_add(next_bytes);
+                                batch_len += 1;
+                            }
+                            if batch_len == 1 {
+                                let t = t_idx;
+                                let arr_ref = &pt[t];
                                 let lv = trees[t].leaf_values();
                                 if num_outputs == 1 {
                                     avx2_oblivious_f32::eval_cm_scalar(
-                                        arr_ref,
-                                        lv,
-                                        matrix,
-                                        row_start + sub_off,
-                                        sub_out,
+                                        arr_ref, lv, matrix, row_start, tile_out,
                                     );
                                 } else if is_vector {
                                     avx2_oblivious_f32::eval_cm_vector(
                                         arr_ref,
                                         lv,
                                         matrix,
-                                        row_start + sub_off,
-                                        sub_out,
+                                        row_start,
+                                        tile_out,
                                         num_outputs,
                                     );
                                 } else {
@@ -19009,17 +19742,173 @@ fn eval_tile_oblivious_numerical<M: MatrixRows>(
                                         arr_ref,
                                         lv,
                                         matrix,
-                                        row_start + sub_off,
-                                        sub_out,
+                                        row_start,
+                                        tile_out,
+                                        num_outputs,
+                                        t % num_outputs,
+                                    );
+                                }
+                            } else {
+                                let mut sub_off = 0usize;
+                                while sub_off < tile_rows {
+                                    let sub_len = (tile_rows - sub_off).min(sub_tile);
+                                    let sub_out = &mut tile_out
+                                        [sub_off * num_outputs..(sub_off + sub_len) * num_outputs];
+                                    for b in 0..batch_len {
+                                        let t = t_idx + b;
+                                        let arr_ref = &pt[t];
+                                        let lv = trees[t].leaf_values();
+                                        if num_outputs == 1 {
+                                            avx2_oblivious_f32::eval_cm_scalar(
+                                                arr_ref,
+                                                lv,
+                                                matrix,
+                                                row_start + sub_off,
+                                                sub_out,
+                                            );
+                                        } else if is_vector {
+                                            avx2_oblivious_f32::eval_cm_vector(
+                                                arr_ref,
+                                                lv,
+                                                matrix,
+                                                row_start + sub_off,
+                                                sub_out,
+                                                num_outputs,
+                                            );
+                                        } else {
+                                            avx2_oblivious_f32::eval_cm_multi_channel(
+                                                arr_ref,
+                                                lv,
+                                                matrix,
+                                                row_start + sub_off,
+                                                sub_out,
+                                                num_outputs,
+                                                t % num_outputs,
+                                            );
+                                        }
+                                    }
+                                    sub_off += sub_len;
+                                }
+                            }
+                            t_idx += batch_len;
+                        }
+                    }
+                } else {
+                    let mut batch_arrs = [ObliviousTreeF32::empty(); OBLIVIOUS_AVX2_TREE_BATCH];
+                    let mut batch_idx = [0usize; OBLIVIOUS_AVX2_TREE_BATCH];
+                    let mut t_idx = 0usize;
+                    while t_idx < trees.len() {
+                        if trees[t_idx].depth() == 0 {
+                            eval_oblivious_tree_tile_portable(
+                                &trees[t_idx],
+                                matrix,
+                                row_start,
+                                tile_out,
+                                num_outputs,
+                                t_idx % num_outputs,
+                            );
+                            t_idx += 1;
+                            continue;
+                        }
+                        let mut batch_len = 0usize;
+                        let mut batch_bytes = 0usize;
+                        while batch_len < OBLIVIOUS_AVX2_TREE_BATCH
+                            && t_idx + batch_len < trees.len()
+                        {
+                            let t = t_idx + batch_len;
+                            let tree = &trees[t];
+                            if tree.depth() == 0 {
+                                break;
+                            }
+                            let next_bytes = oblivious_tree_active_bytes(
+                                tree,
+                                core::mem::size_of::<ObliviousTreeF32>(),
+                            );
+                            if batch_len > 0
+                                && batch_bytes.saturating_add(next_bytes)
+                                    > L1D_TREE_BATCH_BUDGET_BYTES
+                            {
+                                break;
+                            }
+                            batch_arrs[batch_len].load_from_oblivious(tree);
+                            batch_idx[batch_len] = t;
+                            batch_bytes = batch_bytes.saturating_add(next_bytes);
+                            batch_len += 1;
+                        }
+                        if batch_len == 1 || tile_rows <= sub_tile {
+                            for b in 0..batch_len {
+                                let t = batch_idx[b];
+                                let arr_ref = &batch_arrs[b];
+                                let lv = trees[t].leaf_values();
+                                if num_outputs == 1 {
+                                    avx2_oblivious_f32::eval_cm_scalar(
+                                        arr_ref, lv, matrix, row_start, tile_out,
+                                    );
+                                } else if is_vector {
+                                    avx2_oblivious_f32::eval_cm_vector(
+                                        arr_ref,
+                                        lv,
+                                        matrix,
+                                        row_start,
+                                        tile_out,
+                                        num_outputs,
+                                    );
+                                } else {
+                                    avx2_oblivious_f32::eval_cm_multi_channel(
+                                        arr_ref,
+                                        lv,
+                                        matrix,
+                                        row_start,
+                                        tile_out,
                                         num_outputs,
                                         t % num_outputs,
                                     );
                                 }
                             }
-                            sub_off += sub_len;
+                        } else {
+                            let mut sub_off = 0usize;
+                            while sub_off < tile_rows {
+                                let sub_len = (tile_rows - sub_off).min(sub_tile);
+                                let sub_out = &mut tile_out
+                                    [sub_off * num_outputs..(sub_off + sub_len) * num_outputs];
+                                for b in 0..batch_len {
+                                    let t = batch_idx[b];
+                                    let arr_ref = &batch_arrs[b];
+                                    let lv = trees[t].leaf_values();
+                                    if num_outputs == 1 {
+                                        avx2_oblivious_f32::eval_cm_scalar(
+                                            arr_ref,
+                                            lv,
+                                            matrix,
+                                            row_start + sub_off,
+                                            sub_out,
+                                        );
+                                    } else if is_vector {
+                                        avx2_oblivious_f32::eval_cm_vector(
+                                            arr_ref,
+                                            lv,
+                                            matrix,
+                                            row_start + sub_off,
+                                            sub_out,
+                                            num_outputs,
+                                        );
+                                    } else {
+                                        avx2_oblivious_f32::eval_cm_multi_channel(
+                                            arr_ref,
+                                            lv,
+                                            matrix,
+                                            row_start + sub_off,
+                                            sub_out,
+                                            num_outputs,
+                                            t % num_outputs,
+                                        );
+                                    }
+                                }
+                                sub_off += sub_len;
+                            }
                         }
+                        t_idx += batch_len;
                     }
-                    t_idx += batch_len;
                 }
                 if !raw_margin {
                     if num_outputs == 1 {
@@ -19119,6 +20008,277 @@ fn eval_tile_oblivious_numerical<M: MatrixRows>(
             }
         }
     }
+}
+
+/// Worker-hoisted Top-3 L1d transpose launcher for scalar planned [`FlatTree`] batches
+/// (`n_rows >= 32`, `flat_top3_transpose_l1d_allowed(active_threads, n_cols)`). Kept
+/// `#[inline(never)]` so micro-batches (`B < 32`) and SMT runs never probe the `16 KiB` `cm_buf`.
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_flat_scalar_planned_top3_into(
+    trees: &[FlatTree],
+    plan: &CompiledFlatPlan,
+    tree_offset: usize,
+    base_score: f64,
+    post_transform: PostTransform,
+    raw_margin: bool,
+    data: &[f32],
+    n_cols: usize,
+    n_rows: usize,
+    min_grain: usize,
+    max_chunk_rows: usize,
+    active_threads: usize,
+    has_deep_trees: bool,
+    use_avx512: bool,
+    out: &mut [f64],
+    pool: Option<&ThreadPool>,
+) {
+    if has_deep_trees {
+        parallel_for_each_row_out_with(
+            pool,
+            n_rows,
+            1,
+            min_grain,
+            max_chunk_rows,
+            out,
+            || {
+                (
+                    [0.0f32; FLAT_TOP3_TRANSPOSE_ROWS * COL_MAJOR_TILE_MAX_COLS],
+                    PlannedFlatHybridScratch::new(),
+                )
+            },
+            |(cm_buf, hs), chunk_start, chunk| {
+                let mut tile_off = 0usize;
+                while tile_off < chunk.len() {
+                    let tile_len = (chunk.len() - tile_off).min(max_chunk_rows);
+                    let tile_out = &mut chunk[tile_off..tile_off + tile_len];
+                    if use_avx512 {
+                        predict_avx512::eval_tile_scalar_planned_avx512(
+                            trees,
+                            plan,
+                            tree_offset,
+                            base_score,
+                            post_transform,
+                            raw_margin,
+                            data,
+                            n_cols,
+                            chunk_start + tile_off,
+                            tile_out,
+                            active_threads,
+                            Some(cm_buf),
+                            Some(hs.as_ref_mut()),
+                        );
+                    } else {
+                        avx2_array_f32::eval_tile_scalar_planned_avx2(
+                            trees,
+                            plan,
+                            tree_offset,
+                            base_score,
+                            post_transform,
+                            raw_margin,
+                            data,
+                            n_cols,
+                            chunk_start + tile_off,
+                            tile_out,
+                            active_threads,
+                            Some(cm_buf),
+                            Some(hs.as_ref_mut()),
+                        );
+                    }
+                    tile_off += tile_len;
+                }
+            },
+        );
+    } else {
+        parallel_for_each_row_out_with(
+            pool,
+            n_rows,
+            1,
+            min_grain,
+            max_chunk_rows,
+            out,
+            || [0.0f32; FLAT_TOP3_TRANSPOSE_ROWS * COL_MAJOR_TILE_MAX_COLS],
+            |cm_buf, chunk_start, chunk| {
+                let mut tile_off = 0usize;
+                while tile_off < chunk.len() {
+                    let tile_len = (chunk.len() - tile_off).min(max_chunk_rows);
+                    let tile_out = &mut chunk[tile_off..tile_off + tile_len];
+                    if use_avx512 {
+                        predict_avx512::eval_tile_scalar_planned_avx512(
+                            trees,
+                            plan,
+                            tree_offset,
+                            base_score,
+                            post_transform,
+                            raw_margin,
+                            data,
+                            n_cols,
+                            chunk_start + tile_off,
+                            tile_out,
+                            active_threads,
+                            Some(cm_buf),
+                            None,
+                        );
+                    } else {
+                        avx2_array_f32::eval_tile_scalar_planned_avx2(
+                            trees,
+                            plan,
+                            tree_offset,
+                            base_score,
+                            post_transform,
+                            raw_margin,
+                            data,
+                            n_cols,
+                            chunk_start + tile_off,
+                            tile_out,
+                            active_threads,
+                            Some(cm_buf),
+                            None,
+                        );
+                    }
+                    tile_off += tile_len;
+                }
+            },
+        );
+    }
+}
+
+/// Worker-hoisted narrow `RowMajor<f32>` transposed launcher for [`ObliviousTree`] ensembles
+/// (`n_rows >= 32`, `1 <= n_cols <= 64`, `sum_t depth(t) >= 2 * n_cols`), initializing
+/// [`ObliviousTransposeScratch`] once per worker thread. Kept `#[inline(never)]` so micro-batches
+/// (`B < 32`) never probe the `16.5 KiB` scratch frame.
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_oblivious_rm_transposed_batched_into(
+    trees: &[ObliviousTree],
+    plan_trees: Option<&[ObliviousTreeF32]>,
+    leaf_vector_dim: u32,
+    base_scores: &[f64],
+    post_transform: PostTransform,
+    raw_margin: bool,
+    data: &[f32],
+    n_cols: usize,
+    n_rows: usize,
+    num_outputs: usize,
+    min_grain: usize,
+    max_chunk_rows: usize,
+    simd_mode: PredictSimdMode,
+    out: &mut [f64],
+    pool: Option<&ThreadPool>,
+) {
+    parallel_for_each_row_out_with(
+        pool,
+        n_rows,
+        num_outputs,
+        min_grain,
+        max_chunk_rows,
+        out,
+        ObliviousTransposeScratch::new,
+        |scratch, chunk_start, chunk| {
+            let chunk_rows = chunk.len() / num_outputs;
+            let mut tile_off = 0usize;
+            while tile_off < chunk_rows {
+                let tile_len = (chunk_rows - tile_off).min(max_chunk_rows);
+                let tile_out =
+                    &mut chunk[tile_off * num_outputs..(tile_off + tile_len) * num_outputs];
+                if let Some(pt) = plan_trees {
+                    eval_tile_oblivious_rm_transposed_planned_f32(
+                        trees,
+                        pt,
+                        leaf_vector_dim,
+                        base_scores,
+                        post_transform,
+                        raw_margin,
+                        data,
+                        n_cols,
+                        chunk_start + tile_off,
+                        tile_out,
+                        num_outputs,
+                        simd_mode,
+                        scratch,
+                    );
+                } else {
+                    eval_tile_oblivious_rm_transposed_uncached_f32(
+                        trees,
+                        leaf_vector_dim,
+                        base_scores,
+                        post_transform,
+                        raw_margin,
+                        data,
+                        n_cols,
+                        chunk_start + tile_off,
+                        tile_out,
+                        num_outputs,
+                        simd_mode,
+                        scratch,
+                    );
+                }
+                tile_off += tile_len;
+            }
+        },
+    );
+}
+
+/// Worker-hoisted narrow `RowMajor<f32>` fused-vector launcher for [`ObliviousTree`] ensembles
+/// (`n_rows > fused_cap` or `!raw_margin && Softmax`), initializing [`ObliviousFusedVectorScratch`]
+/// once per worker thread. Kept `#[inline(never)]` so non-fused callers never probe the `32 KiB`
+/// scratch frame.
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_oblivious_rm_transposed_fused_vector_batched_into(
+    trees: &[ObliviousTree],
+    plan_trees: Option<&[ObliviousTreeF32]>,
+    base_scores: &[f64],
+    post_transform: PostTransform,
+    raw_margin: bool,
+    data: &[f32],
+    n_cols: usize,
+    n_rows: usize,
+    num_outputs: usize,
+    fused_cap: usize,
+    min_grain: usize,
+    max_chunk_rows: usize,
+    simd_mode: PredictSimdMode,
+    out: &mut [f64],
+    pool: Option<&ThreadPool>,
+) {
+    parallel_for_each_row_out_with(
+        pool,
+        n_rows,
+        num_outputs,
+        min_grain,
+        max_chunk_rows,
+        out,
+        ObliviousFusedVectorScratch::new,
+        |scratch, chunk_start, chunk| {
+            let chunk_rows = chunk.len() / num_outputs;
+            let mut tile_off = 0usize;
+            while tile_off < chunk_rows {
+                let tile_len = (chunk_rows - tile_off).min(max_chunk_rows);
+                let tile_out =
+                    &mut chunk[tile_off * num_outputs..(tile_off + tile_len) * num_outputs];
+                eval_tile_oblivious_rm_transposed_fused_vector_f32(
+                    trees,
+                    plan_trees,
+                    base_scores,
+                    post_transform,
+                    raw_margin,
+                    data,
+                    n_cols,
+                    chunk_start + tile_off,
+                    tile_out,
+                    num_outputs,
+                    fused_cap,
+                    simd_mode,
+                    scratch,
+                );
+                tile_off += tile_len;
+            }
+        },
+    );
 }
 
 /// Evaluates an [`ObliviousTree`] slice containing at least one categorical or `ZERO_AS_MISSING`
@@ -22246,111 +23406,239 @@ impl TreeEnsemble {
 
         if fast_numerical {
             #[cfg(target_arch = "x86_64")]
-            if n_rows >= 8
+            if (n_rows >= ARRAY_TREE_MIN_TILE_ROWS || (!has_deep_trees && n_rows >= 8))
                 && simd_lanes > 0
                 && let Some((data, n_cols)) = matrix.row_major_f32()
                 && let Some(plan) = self.compiled_flat_plan(simd_mode)
             {
                 let use_avx512 =
                     simd_mode.has_avx512() && n_cols <= predict_avx512::AVX512_MAX_GATHER_COLS;
+                let active_threads = effective_active_threads(pool, n_rows, min_grain);
                 if !is_vector && num_outputs == 1 {
                     let base_score = base_scores[0];
-                    parallel_for_each_row_out_with(
-                        pool,
-                        n_rows,
-                        1,
-                        min_grain,
-                        max_chunk_rows,
-                        out,
-                        ArrayTreeScratch::new,
-                        |scratch, chunk_start, chunk| {
-                            let mut tile_off = 0usize;
-                            while tile_off < chunk.len() {
-                                let tile_len = (chunk.len() - tile_off).min(max_chunk_rows);
-                                let tile_out = &mut chunk[tile_off..tile_off + tile_len];
-                                if use_avx512 {
-                                    predict_avx512::eval_tile_scalar_planned_avx512(
-                                        trees,
-                                        plan,
-                                        tree_offset,
-                                        base_score,
-                                        post_transform,
-                                        raw_margin,
-                                        data,
-                                        n_cols,
-                                        chunk_start + tile_off,
-                                        tile_out,
-                                        scratch,
-                                    );
-                                } else {
-                                    avx2_array_f32::eval_tile_scalar_planned_avx2(
-                                        trees,
-                                        plan,
-                                        tree_offset,
-                                        base_score,
-                                        post_transform,
-                                        raw_margin,
-                                        data,
-                                        n_cols,
-                                        chunk_start + tile_off,
-                                        tile_out,
-                                        scratch,
-                                    );
+                    if n_rows >= 32 && flat_top3_transpose_l1d_allowed(active_threads, n_cols) {
+                        eval_flat_scalar_planned_top3_into(
+                            trees,
+                            plan,
+                            tree_offset,
+                            base_score,
+                            post_transform,
+                            raw_margin,
+                            data,
+                            n_cols,
+                            n_rows,
+                            min_grain,
+                            max_chunk_rows,
+                            active_threads,
+                            has_deep_trees,
+                            use_avx512,
+                            out,
+                            pool,
+                        );
+                    } else if has_deep_trees {
+                        parallel_for_each_row_out_with(
+                            pool,
+                            n_rows,
+                            1,
+                            min_grain,
+                            max_chunk_rows,
+                            out,
+                            PlannedFlatHybridScratch::new,
+                            |hs, chunk_start, chunk| {
+                                let mut tile_off = 0usize;
+                                while tile_off < chunk.len() {
+                                    let tile_len = (chunk.len() - tile_off).min(max_chunk_rows);
+                                    let tile_out = &mut chunk[tile_off..tile_off + tile_len];
+                                    if use_avx512 {
+                                        predict_avx512::eval_tile_scalar_planned_avx512(
+                                            trees,
+                                            plan,
+                                            tree_offset,
+                                            base_score,
+                                            post_transform,
+                                            raw_margin,
+                                            data,
+                                            n_cols,
+                                            chunk_start + tile_off,
+                                            tile_out,
+                                            active_threads,
+                                            None,
+                                            Some(hs.as_ref_mut()),
+                                        );
+                                    } else {
+                                        avx2_array_f32::eval_tile_scalar_planned_avx2(
+                                            trees,
+                                            plan,
+                                            tree_offset,
+                                            base_score,
+                                            post_transform,
+                                            raw_margin,
+                                            data,
+                                            n_cols,
+                                            chunk_start + tile_off,
+                                            tile_out,
+                                            active_threads,
+                                            None,
+                                            Some(hs.as_ref_mut()),
+                                        );
+                                    }
+                                    tile_off += tile_len;
                                 }
-                                tile_off += tile_len;
-                            }
-                        },
-                    );
+                            },
+                        );
+                    } else {
+                        parallel_for_each_row_out_with(
+                            pool,
+                            n_rows,
+                            1,
+                            min_grain,
+                            max_chunk_rows,
+                            out,
+                            || (),
+                            |_, chunk_start, chunk| {
+                                let mut tile_off = 0usize;
+                                while tile_off < chunk.len() {
+                                    let tile_len = (chunk.len() - tile_off).min(max_chunk_rows);
+                                    let tile_out = &mut chunk[tile_off..tile_off + tile_len];
+                                    if use_avx512 {
+                                        predict_avx512::eval_tile_scalar_planned_avx512(
+                                            trees,
+                                            plan,
+                                            tree_offset,
+                                            base_score,
+                                            post_transform,
+                                            raw_margin,
+                                            data,
+                                            n_cols,
+                                            chunk_start + tile_off,
+                                            tile_out,
+                                            active_threads,
+                                            None,
+                                            None,
+                                        );
+                                    } else {
+                                        avx2_array_f32::eval_tile_scalar_planned_avx2(
+                                            trees,
+                                            plan,
+                                            tree_offset,
+                                            base_score,
+                                            post_transform,
+                                            raw_margin,
+                                            data,
+                                            n_cols,
+                                            chunk_start + tile_off,
+                                            tile_out,
+                                            active_threads,
+                                            None,
+                                            None,
+                                        );
+                                    }
+                                    tile_off += tile_len;
+                                }
+                            },
+                        );
+                    }
                 } else if !is_vector {
-                    parallel_for_each_row_out_with(
-                        pool,
-                        n_rows,
-                        num_outputs,
-                        min_grain,
-                        max_chunk_rows,
-                        out,
-                        ArrayTreeScratch::new,
-                        |scratch, chunk_start, chunk| {
-                            let chunk_rows = chunk.len() / num_outputs;
-                            let mut tile_off = 0usize;
-                            while tile_off < chunk_rows {
-                                let tile_len = (chunk_rows - tile_off).min(max_chunk_rows);
-                                let tile_out = &mut chunk
-                                    [tile_off * num_outputs..(tile_off + tile_len) * num_outputs];
-                                if use_avx512 {
-                                    predict_avx512::eval_tile_multi_planned_avx512(
-                                        trees,
-                                        plan,
-                                        tree_offset,
-                                        base_scores,
-                                        post_transform,
-                                        raw_margin,
-                                        data,
-                                        n_cols,
-                                        chunk_start + tile_off,
-                                        tile_out,
-                                        scratch,
-                                    );
-                                } else {
-                                    avx2_array_f32::eval_tile_multi_planned_avx2(
-                                        trees,
-                                        plan,
-                                        tree_offset,
-                                        base_scores,
-                                        post_transform,
-                                        raw_margin,
-                                        data,
-                                        n_cols,
-                                        chunk_start + tile_off,
-                                        tile_out,
-                                        scratch,
-                                    );
+                    if has_deep_trees {
+                        parallel_for_each_row_out_with(
+                            pool,
+                            n_rows,
+                            num_outputs,
+                            min_grain,
+                            max_chunk_rows,
+                            out,
+                            PlannedFlatHybridScratch::new,
+                            |hs, chunk_start, chunk| {
+                                let chunk_rows = chunk.len() / num_outputs;
+                                let mut tile_off = 0usize;
+                                while tile_off < chunk_rows {
+                                    let tile_len = (chunk_rows - tile_off).min(max_chunk_rows);
+                                    let tile_out = &mut chunk[tile_off * num_outputs
+                                        ..(tile_off + tile_len) * num_outputs];
+                                    if use_avx512 {
+                                        predict_avx512::eval_tile_multi_planned_avx512(
+                                            trees,
+                                            plan,
+                                            tree_offset,
+                                            base_scores,
+                                            post_transform,
+                                            raw_margin,
+                                            data,
+                                            n_cols,
+                                            chunk_start + tile_off,
+                                            tile_out,
+                                            Some(hs.as_ref_mut()),
+                                        );
+                                    } else {
+                                        avx2_array_f32::eval_tile_multi_planned_avx2(
+                                            trees,
+                                            plan,
+                                            tree_offset,
+                                            base_scores,
+                                            post_transform,
+                                            raw_margin,
+                                            data,
+                                            n_cols,
+                                            chunk_start + tile_off,
+                                            tile_out,
+                                            Some(hs.as_ref_mut()),
+                                        );
+                                    }
+                                    tile_off += tile_len;
                                 }
-                                tile_off += tile_len;
-                            }
-                        },
-                    );
-                } else {
+                            },
+                        );
+                    } else {
+                        parallel_for_each_row_out_with(
+                            pool,
+                            n_rows,
+                            num_outputs,
+                            min_grain,
+                            max_chunk_rows,
+                            out,
+                            || (),
+                            |_, chunk_start, chunk| {
+                                let chunk_rows = chunk.len() / num_outputs;
+                                let mut tile_off = 0usize;
+                                while tile_off < chunk_rows {
+                                    let tile_len = (chunk_rows - tile_off).min(max_chunk_rows);
+                                    let tile_out = &mut chunk[tile_off * num_outputs
+                                        ..(tile_off + tile_len) * num_outputs];
+                                    if use_avx512 {
+                                        predict_avx512::eval_tile_multi_planned_avx512(
+                                            trees,
+                                            plan,
+                                            tree_offset,
+                                            base_scores,
+                                            post_transform,
+                                            raw_margin,
+                                            data,
+                                            n_cols,
+                                            chunk_start + tile_off,
+                                            tile_out,
+                                            None,
+                                        );
+                                    } else {
+                                        avx2_array_f32::eval_tile_multi_planned_avx2(
+                                            trees,
+                                            plan,
+                                            tree_offset,
+                                            base_scores,
+                                            post_transform,
+                                            raw_margin,
+                                            data,
+                                            n_cols,
+                                            chunk_start + tile_off,
+                                            tile_out,
+                                            None,
+                                        );
+                                    }
+                                    tile_off += tile_len;
+                                }
+                            },
+                        );
+                    }
+                } else if has_deep_trees {
                     parallel_for_each_row_out_with(
                         pool,
                         n_rows,
@@ -22358,8 +23646,8 @@ impl TreeEnsemble {
                         min_grain,
                         max_chunk_rows,
                         out,
-                        ArrayTreeScratch::new,
-                        |scratch, chunk_start, chunk| {
+                        PlannedFlatSharedScratch::new,
+                        |hs, chunk_start, chunk| {
                             let chunk_rows = chunk.len() / num_outputs;
                             let mut tile_off = 0usize;
                             while tile_off < chunk_rows {
@@ -22378,7 +23666,7 @@ impl TreeEnsemble {
                                         n_cols,
                                         chunk_start + tile_off,
                                         tile_out,
-                                        scratch,
+                                        Some(hs.as_ref_mut()),
                                     );
                                 } else {
                                     avx2_array_f32::eval_tile_vector_flat_planned_avx2(
@@ -22392,7 +23680,56 @@ impl TreeEnsemble {
                                         n_cols,
                                         chunk_start + tile_off,
                                         tile_out,
-                                        scratch,
+                                        Some(hs.as_ref_mut()),
+                                    );
+                                }
+                                tile_off += tile_len;
+                            }
+                        },
+                    );
+                } else {
+                    parallel_for_each_row_out_with(
+                        pool,
+                        n_rows,
+                        num_outputs,
+                        min_grain,
+                        max_chunk_rows,
+                        out,
+                        || (),
+                        |_, chunk_start, chunk| {
+                            let chunk_rows = chunk.len() / num_outputs;
+                            let mut tile_off = 0usize;
+                            while tile_off < chunk_rows {
+                                let tile_len = (chunk_rows - tile_off).min(max_chunk_rows);
+                                let tile_out = &mut chunk
+                                    [tile_off * num_outputs..(tile_off + tile_len) * num_outputs];
+                                if use_avx512 {
+                                    predict_avx512::eval_tile_vector_flat_planned_avx512(
+                                        trees,
+                                        plan,
+                                        tree_offset,
+                                        base_scores,
+                                        post_transform,
+                                        raw_margin,
+                                        data,
+                                        n_cols,
+                                        chunk_start + tile_off,
+                                        tile_out,
+                                        None,
+                                    );
+                                } else {
+                                    avx2_array_f32::eval_tile_vector_flat_planned_avx2(
+                                        trees,
+                                        plan,
+                                        tree_offset,
+                                        base_scores,
+                                        post_transform,
+                                        raw_margin,
+                                        data,
+                                        n_cols,
+                                        chunk_start + tile_off,
+                                        tile_out,
+                                        None,
                                     );
                                 }
                                 tile_off += tile_len;
@@ -22755,6 +24092,64 @@ impl TreeEnsemble {
             } else {
                 None
             };
+            #[cfg(target_arch = "x86_64")]
+            if simd_mode.has_avx2()
+                && n_rows >= 32
+                && let Some((data, n_cols)) = matrix.row_major_f32()
+                && n_cols > 0
+                && n_cols <= COL_MAJOR_TILE_MAX_COLS
+            {
+                let total_levels: usize = trees.iter().map(ObliviousTree::depth).sum();
+                if total_levels >= 2 * n_cols {
+                    let is_vector = leaf_vector_dim > 1;
+                    let fused_cap = if is_vector && num_outputs <= 128 {
+                        fused_softmax_sub_tile_cap(num_outputs)
+                    } else {
+                        0
+                    };
+                    let use_fused_vector = fused_cap >= 16
+                        && (n_rows > fused_cap
+                            || (!raw_margin && post_transform == PostTransform::Softmax));
+                    if use_fused_vector {
+                        eval_oblivious_rm_transposed_fused_vector_batched_into(
+                            trees,
+                            plan_trees,
+                            base_scores,
+                            post_transform,
+                            raw_margin,
+                            data,
+                            n_cols,
+                            n_rows,
+                            num_outputs,
+                            fused_cap,
+                            min_grain,
+                            max_chunk_rows,
+                            simd_mode,
+                            out,
+                            pool,
+                        );
+                    } else {
+                        eval_oblivious_rm_transposed_batched_into(
+                            trees,
+                            plan_trees,
+                            leaf_vector_dim,
+                            base_scores,
+                            post_transform,
+                            raw_margin,
+                            data,
+                            n_cols,
+                            n_rows,
+                            num_outputs,
+                            min_grain,
+                            max_chunk_rows,
+                            simd_mode,
+                            out,
+                            pool,
+                        );
+                    }
+                    return Ok(());
+                }
+            }
             #[cfg(not(target_arch = "x86_64"))]
             let _ = tree_offset;
             parallel_for_each_row_out_with(
@@ -22965,14 +24360,20 @@ impl TreeEnsemble {
         let is_vector = self.leaf_vector_dim() > 1;
         let simd_mode = PredictSimdMode::detect();
         #[cfg(target_arch = "x86_64")]
+        let has_deep_trees = trees
+            .iter()
+            .any(|t| t.max_depth() > ARRAY_TREE_MAX_DEPTH as u32);
+        #[cfg(target_arch = "x86_64")]
         let compiled_plan = if fast_numerical
-            && n_rows >= 8
+            && (n_rows >= ARRAY_TREE_MIN_TILE_ROWS || (!has_deep_trees && n_rows >= 8))
             && simd_mode.simd_f32_lanes_for_cols(T::as_f32_slice(&[]).is_some(), row_stride) > 0
         {
             self.compiled_flat_plan(simd_mode)
         } else {
             None
         };
+        #[cfg(target_arch = "x86_64")]
+        let active_threads = effective_active_threads(pool, n_rows, min_grain);
         #[cfg(not(target_arch = "x86_64"))]
         let _ = tree_offset;
         let earliest_err_row = AtomicUsize::new(usize::MAX);
@@ -23036,7 +24437,9 @@ impl TreeEnsemble {
                                     f32_stride,
                                     0,
                                     tile_out,
-                                    scratch,
+                                    active_threads,
+                                    None,
+                                    Some(scratch.as_hybrid_scalar_ref()),
                                 );
                             } else {
                                 avx2_array_f32::eval_tile_scalar_planned_avx2(
@@ -23050,7 +24453,9 @@ impl TreeEnsemble {
                                     f32_stride,
                                     0,
                                     tile_out,
-                                    scratch,
+                                    active_threads,
+                                    None,
+                                    Some(scratch.as_hybrid_scalar_ref()),
                                 );
                             }
                         } else if !is_vector {
@@ -23066,7 +24471,7 @@ impl TreeEnsemble {
                                     f32_stride,
                                     0,
                                     tile_out,
-                                    scratch,
+                                    Some(scratch.as_hybrid_scalar_ref()),
                                 );
                             } else {
                                 avx2_array_f32::eval_tile_multi_planned_avx2(
@@ -23080,7 +24485,7 @@ impl TreeEnsemble {
                                     f32_stride,
                                     0,
                                     tile_out,
-                                    scratch,
+                                    Some(scratch.as_hybrid_scalar_ref()),
                                 );
                             }
                         } else if use_avx512 {
@@ -23095,7 +24500,7 @@ impl TreeEnsemble {
                                 f32_stride,
                                 0,
                                 tile_out,
-                                scratch,
+                                Some(scratch.as_hybrid_shared_ref()),
                             );
                         } else {
                             avx2_array_f32::eval_tile_vector_flat_planned_avx2(
@@ -23109,7 +24514,7 @@ impl TreeEnsemble {
                                 f32_stride,
                                 0,
                                 tile_out,
-                                scratch,
+                                Some(scratch.as_hybrid_shared_ref()),
                             );
                         }
                         continue;
@@ -23264,8 +24669,12 @@ impl TreeEnsemble {
         let simd_lanes =
             simd_mode.simd_f32_lanes_for_cols(T::as_f32_slice(&[]).is_some(), row_stride_probe);
         #[cfg(target_arch = "x86_64")]
+        let has_deep_trees = trees
+            .iter()
+            .any(|t| t.max_depth() > ARRAY_TREE_MAX_DEPTH as u32);
+        #[cfg(target_arch = "x86_64")]
         let has_planned_simd = fast_numerical
-            && n_rows >= 8
+            && (n_rows >= ARRAY_TREE_MIN_TILE_ROWS || (!has_deep_trees && n_rows >= 8))
             && simd_lanes > 0
             && self.compiled_flat_plan(simd_mode).is_some();
         #[cfg(not(target_arch = "x86_64"))]
@@ -24283,65 +25692,123 @@ impl TreeEnsemble {
 
         if all_fast_numerical {
             #[cfg(target_arch = "x86_64")]
-            if n_rows >= 8
+            let has_deep_trees = (0..n_logical_trees)
+                .any(|lt| trees[lt * num_outputs].max_depth() > ARRAY_TREE_MAX_DEPTH as u32);
+            #[cfg(target_arch = "x86_64")]
+            if (n_rows >= ARRAY_TREE_MIN_TILE_ROWS || (!has_deep_trees && n_rows >= 8))
                 && simd_lanes > 0
                 && let Some((data, n_cols)) = matrix.row_major_f32()
                 && let Some(plan) = self.compiled_flat_plan(simd_mode)
             {
                 let use_avx512 =
                     simd_mode.has_avx512() && n_cols <= predict_avx512::AVX512_MAX_GATHER_COLS;
-                parallel_for_each_row_out_with(
-                    pool,
-                    n_rows,
-                    num_outputs,
-                    min_grain,
-                    max_chunk_rows,
-                    out,
-                    ArrayTreeScratch::new,
-                    |scratch, chunk_start, chunk| {
-                        let chunk_rows = chunk.len() / num_outputs;
-                        let mut tile_off = 0usize;
-                        while tile_off < chunk_rows {
-                            let tile_len = (chunk_rows - tile_off).min(max_chunk_rows);
-                            let tile_out = &mut chunk
-                                [tile_off * num_outputs..(tile_off + tile_len) * num_outputs];
-                            if use_avx512 {
-                                predict_avx512::eval_tile_shared_planned_avx512(
-                                    trees,
-                                    plan,
-                                    n_logical_trees,
-                                    leaf_vectors,
-                                    tree_vector_offsets,
-                                    base_scores,
-                                    post_transform,
-                                    raw_margin,
-                                    data,
-                                    n_cols,
-                                    chunk_start + tile_off,
-                                    tile_out,
-                                    scratch,
-                                );
-                            } else {
-                                avx2_array_f32::eval_tile_shared_planned_avx2(
-                                    trees,
-                                    plan,
-                                    n_logical_trees,
-                                    leaf_vectors,
-                                    tree_vector_offsets,
-                                    base_scores,
-                                    post_transform,
-                                    raw_margin,
-                                    data,
-                                    n_cols,
-                                    chunk_start + tile_off,
-                                    tile_out,
-                                    scratch,
-                                );
+                if has_deep_trees {
+                    parallel_for_each_row_out_with(
+                        pool,
+                        n_rows,
+                        num_outputs,
+                        min_grain,
+                        max_chunk_rows,
+                        out,
+                        PlannedFlatSharedScratch::new,
+                        |hs, chunk_start, chunk| {
+                            let chunk_rows = chunk.len() / num_outputs;
+                            let mut tile_off = 0usize;
+                            while tile_off < chunk_rows {
+                                let tile_len = (chunk_rows - tile_off).min(max_chunk_rows);
+                                let tile_out = &mut chunk
+                                    [tile_off * num_outputs..(tile_off + tile_len) * num_outputs];
+                                if use_avx512 {
+                                    predict_avx512::eval_tile_shared_planned_avx512(
+                                        trees,
+                                        plan,
+                                        n_logical_trees,
+                                        leaf_vectors,
+                                        tree_vector_offsets,
+                                        base_scores,
+                                        post_transform,
+                                        raw_margin,
+                                        data,
+                                        n_cols,
+                                        chunk_start + tile_off,
+                                        tile_out,
+                                        Some(hs.as_ref_mut()),
+                                    );
+                                } else {
+                                    avx2_array_f32::eval_tile_shared_planned_avx2(
+                                        trees,
+                                        plan,
+                                        n_logical_trees,
+                                        leaf_vectors,
+                                        tree_vector_offsets,
+                                        base_scores,
+                                        post_transform,
+                                        raw_margin,
+                                        data,
+                                        n_cols,
+                                        chunk_start + tile_off,
+                                        tile_out,
+                                        Some(hs.as_ref_mut()),
+                                    );
+                                }
+                                tile_off += tile_len;
                             }
-                            tile_off += tile_len;
-                        }
-                    },
-                );
+                        },
+                    );
+                } else {
+                    parallel_for_each_row_out_with(
+                        pool,
+                        n_rows,
+                        num_outputs,
+                        min_grain,
+                        max_chunk_rows,
+                        out,
+                        || (),
+                        |_, chunk_start, chunk| {
+                            let chunk_rows = chunk.len() / num_outputs;
+                            let mut tile_off = 0usize;
+                            while tile_off < chunk_rows {
+                                let tile_len = (chunk_rows - tile_off).min(max_chunk_rows);
+                                let tile_out = &mut chunk
+                                    [tile_off * num_outputs..(tile_off + tile_len) * num_outputs];
+                                if use_avx512 {
+                                    predict_avx512::eval_tile_shared_planned_avx512(
+                                        trees,
+                                        plan,
+                                        n_logical_trees,
+                                        leaf_vectors,
+                                        tree_vector_offsets,
+                                        base_scores,
+                                        post_transform,
+                                        raw_margin,
+                                        data,
+                                        n_cols,
+                                        chunk_start + tile_off,
+                                        tile_out,
+                                        None,
+                                    );
+                                } else {
+                                    avx2_array_f32::eval_tile_shared_planned_avx2(
+                                        trees,
+                                        plan,
+                                        n_logical_trees,
+                                        leaf_vectors,
+                                        tree_vector_offsets,
+                                        base_scores,
+                                        post_transform,
+                                        raw_margin,
+                                        data,
+                                        n_cols,
+                                        chunk_start + tile_off,
+                                        tile_out,
+                                        None,
+                                    );
+                                }
+                                tile_off += tile_len;
+                            }
+                        },
+                    );
+                }
                 return Ok(());
             }
             if !any_shared_tree_uses_array_scratch(
