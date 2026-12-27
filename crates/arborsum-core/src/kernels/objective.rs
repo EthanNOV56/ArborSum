@@ -125,6 +125,14 @@ const PARALLEL_MIN_QUERIES: usize = 32;
 #[cfg(miri)]
 const PARALLEL_MIN_QUERIES: usize = 4;
 
+/// Minimum ranking work units (`sum_q m_q * min(m_q, work_cap)`) per worker thread before
+/// waking additional workers in `parallel_ranking_gradients_with_scratch`, keeping per-worker
+/// compute well above fork-join barrier latency across arbitrary thread counts.
+#[cfg(not(miri))]
+const PARALLEL_RANKING_WORK_PER_THREAD: u64 = 8_192;
+#[cfg(miri)]
+const PARALLEL_RANKING_WORK_PER_THREAD: u64 = 32;
+
 /// Maximum safeguarded Newton-bisection iterations for `Huber` M-estimator initialization.
 const HUBER_INIT_MAX_ITERS: usize = 128;
 
@@ -5428,6 +5436,35 @@ const LAMBDARANK_GAIN_TABLE: [f64; (LAMBDARANK_MAX_RELEVANCE as usize) + 1] = {
     tbl
 };
 
+/// L1d-friendly pair tile length for [`accumulate_lambdarank_pairs`]:
+/// `64` pairs = `2.56 KiB` (`2 x [u32; 64] + 4 x [f64; 64]`), hoisted into
+/// [`LambdaRankThreadScratch`] to eliminate per-query stack zeroing across short ranking queries.
+const LAMBDARANK_PAIR_TILE: usize = 64;
+
+/// Reusable per-thread pairwise sigmoid tile buffers for [`accumulate_lambdarank_pairs`].
+#[derive(Debug)]
+struct LambdaRankPairTiles {
+    h_tile: [u32; LAMBDARANK_PAIR_TILE],
+    l_tile: [u32; LAMBDARANK_PAIR_TILE],
+    dndcg_tile: [f64; LAMBDARANK_PAIR_TILE],
+    ds_tile: [f64; LAMBDARANK_PAIR_TILE],
+    p_tile: [f64; LAMBDARANK_PAIR_TILE],
+    q_tile: [f64; LAMBDARANK_PAIR_TILE],
+}
+
+impl LambdaRankPairTiles {
+    fn new() -> Self {
+        Self {
+            h_tile: [0u32; LAMBDARANK_PAIR_TILE],
+            l_tile: [0u32; LAMBDARANK_PAIR_TILE],
+            dndcg_tile: [0.0_f64; LAMBDARANK_PAIR_TILE],
+            ds_tile: [0.0_f64; LAMBDARANK_PAIR_TILE],
+            p_tile: [0.0_f64; LAMBDARANK_PAIR_TILE],
+            q_tile: [0.0_f64; LAMBDARANK_PAIR_TILE],
+        }
+    }
+}
+
 /// Per-thread reusable scratch arrays for zero-allocation `LambdaRank` and `XeNdcg` query evaluation.
 #[derive(Debug)]
 struct LambdaRankThreadScratch {
@@ -5439,6 +5476,7 @@ struct LambdaRankThreadScratch {
     raw_rels: Vec<u8>,
     ord_rels: Vec<u8>,
     ord_scores: Vec<f64>,
+    pair_tiles: LambdaRankPairTiles,
 }
 
 impl LambdaRankThreadScratch {
@@ -5452,6 +5490,7 @@ impl LambdaRankThreadScratch {
             raw_rels: vec![0u8; max_group_len],
             ord_rels: vec![0u8; max_group_len],
             ord_scores: vec![0.0_f64; max_group_len],
+            pair_tiles: LambdaRankPairTiles::new(),
         }
     }
 }
@@ -5669,11 +5708,6 @@ fn lambdarank_idcg_from_counts(
     idcg
 }
 
-/// L1d-friendly stack pair tile length for [`accumulate_lambdarank_pairs`]:
-/// `64` pairs = `2.5 KiB` (`2 x [u32; 64] + 4 x [f64; 64]`), avoiding the `10 KiB`/query
-/// L1d SMT zeroing thrash on typical short ranking queries.
-const LAMBDARANK_PAIR_TILE: usize = 64;
-
 /// Evaluates all cross-relevance pairs for a single rank-sorted query with `HAS_SPREAD`
 /// hoisted out of the `O(m * min(m, ndcg_cut))` inner loop (`0`-ULP identical to the scalar
 /// pairwise definition).
@@ -5688,40 +5722,30 @@ fn accumulate_lambdarank_pairs<const HAS_SPREAD: bool>(
     unit_discounts: &[f64],
     inv_idcg: f64,
     backend: MathBackend,
+    tiles: &mut LambdaRankPairTiles,
     g_acc: &mut [f64],
     h_acc: &mut [f64],
 ) -> f64 {
-    let mut h_tile = [0u32; LAMBDARANK_PAIR_TILE];
-    let mut l_tile = [0u32; LAMBDARANK_PAIR_TILE];
-    let mut dndcg_tile = [0.0_f64; LAMBDARANK_PAIR_TILE];
-    let mut ds_tile = [0.0_f64; LAMBDARANK_PAIR_TILE];
-    let mut p_tile = [0.0_f64; LAMBDARANK_PAIR_TILE];
-    let mut q_tile = [0.0_f64; LAMBDARANK_PAIR_TILE];
     let mut cnt = 0usize;
     let mut sum_lambdas = 0.0_f64;
 
     let flush = |n_pairs: usize,
-                 h_buf: &[u32; LAMBDARANK_PAIR_TILE],
-                 l_buf: &[u32; LAMBDARANK_PAIR_TILE],
-                 dndcg_buf: &[f64; LAMBDARANK_PAIR_TILE],
-                 ds_buf: &[f64; LAMBDARANK_PAIR_TILE],
-                 p_buf: &mut [f64; LAMBDARANK_PAIR_TILE],
-                 q_buf: &mut [f64; LAMBDARANK_PAIR_TILE],
+                 tiles: &mut LambdaRankPairTiles,
                  g_acc: &mut [f64],
                  h_acc: &mut [f64],
                  sum_lambdas: &mut f64| {
         sigmoid_pair_f64_into_resolved(
-            &ds_buf[..n_pairs],
-            &mut p_buf[..n_pairs],
-            &mut q_buf[..n_pairs],
+            &tiles.ds_tile[..n_pairs],
+            &mut tiles.p_tile[..n_pairs],
+            &mut tiles.q_tile[..n_pairs],
             backend,
         );
         for k in 0..n_pairs {
-            let h_idx = h_buf[k] as usize;
-            let l_idx = l_buf[k] as usize;
-            let delta_ndcg_eff = dndcg_buf[k];
-            let p_hl = p_buf[k];
-            let q_hl = q_buf[k];
+            let h_idx = tiles.h_tile[k] as usize;
+            let l_idx = tiles.l_tile[k] as usize;
+            let delta_ndcg_eff = tiles.dndcg_tile[k];
+            let p_hl = tiles.p_tile[k];
+            let q_hl = tiles.q_tile[k];
             let lambda = -LAMBDARANK_SIGMA * q_hl * delta_ndcg_eff;
             let curv = LAMBDARANK_SIGMA
                 * LAMBDARANK_SIGMA
@@ -5760,41 +5784,19 @@ fn accumulate_lambdarank_pairs<const HAS_SPREAD: bool>(
             } else {
                 delta_ndcg
             };
-            h_tile[cnt] = h_idx;
-            l_tile[cnt] = l_idx;
-            dndcg_tile[cnt] = delta_ndcg_eff;
-            ds_tile[cnt] = LAMBDARANK_SIGMA * raw_ds;
+            tiles.h_tile[cnt] = h_idx;
+            tiles.l_tile[cnt] = l_idx;
+            tiles.dndcg_tile[cnt] = delta_ndcg_eff;
+            tiles.ds_tile[cnt] = LAMBDARANK_SIGMA * raw_ds;
             cnt += 1;
             if cnt == LAMBDARANK_PAIR_TILE {
-                flush(
-                    cnt,
-                    &h_tile,
-                    &l_tile,
-                    &dndcg_tile,
-                    &ds_tile,
-                    &mut p_tile,
-                    &mut q_tile,
-                    g_acc,
-                    h_acc,
-                    &mut sum_lambdas,
-                );
+                flush(cnt, tiles, g_acc, h_acc, &mut sum_lambdas);
                 cnt = 0;
             }
         }
     }
     if cnt > 0 {
-        flush(
-            cnt,
-            &h_tile,
-            &l_tile,
-            &dndcg_tile,
-            &ds_tile,
-            &mut p_tile,
-            &mut q_tile,
-            g_acc,
-            h_acc,
-            &mut sum_lambdas,
-        );
+        flush(cnt, tiles, g_acc, h_acc, &mut sum_lambdas);
     }
     sum_lambdas
 }
@@ -5904,6 +5906,7 @@ fn compute_lambdarank_single_query<G: GradSample>(
     // (`lambdarank_norm = true`) and XGBoost (`lambdarank_normalization = true`).
     let has_score_spread = ord_scores[0] > ord_scores[m - 1];
     let outer_limit = m.min(ndcg_cut);
+    let pair_tiles = &mut ts.pair_tiles;
     let sum_lambdas = if has_score_spread {
         accumulate_lambdarank_pairs::<true>(
             outer_limit,
@@ -5914,6 +5917,7 @@ fn compute_lambdarank_single_query<G: GradSample>(
             unit_discounts,
             inv_idcg,
             backend,
+            pair_tiles,
             g_acc,
             h_acc,
         )
@@ -5927,6 +5931,7 @@ fn compute_lambdarank_single_query<G: GradSample>(
             unit_discounts,
             inv_idcg,
             backend,
+            pair_tiles,
             g_acc,
             h_acc,
         )
@@ -6253,16 +6258,29 @@ where
         });
     }
     validate_optional_weights_len(weights, n)?;
-    let _max_group_len = scratch.populate_offsets(groups, n)?;
+    let max_group_len = scratch.populate_offsets(groups, n)?;
 
     let num_queries = groups.len();
-    let eff_threads = if num_queries < PARALLEL_MIN_QUERIES || pool.num_threads() <= 1 {
-        1
+    let (eff_threads, total_work) = if num_queries < PARALLEL_MIN_QUERIES || pool.num_threads() <= 1
+    {
+        (1, 0u64)
     } else {
-        pool.num_threads()
+        let mut total_work = 0u64;
+        for &g in groups {
+            let m = g as usize;
+            let w = (m as u64).saturating_mul(m.min(work_cap).max(1) as u64);
+            total_work = total_work.saturating_add(w.max(1));
+        }
+        let work_threads = usize::try_from(total_work / PARALLEL_RANKING_WORK_PER_THREAD)
+            .unwrap_or(usize::MAX)
+            .max(1);
+        let eff = pool
+            .num_threads()
             .min(num_queries)
             .min(scratch.max_threads)
-            .clamp(1, MAX_PARALLEL_SLOTS)
+            .min(work_threads)
+            .clamp(1, MAX_PARALLEL_SLOTS);
+        (eff, total_work)
     };
 
     if eff_threads > scratch.max_threads {
@@ -6274,7 +6292,9 @@ where
     }
 
     if eff_threads <= 1 {
-        let mut ts = scratch.slots[0].lock().unwrap_or_else(|e| e.into_inner());
+        let ts = scratch.slots[0]
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner());
         let unit_discounts = &scratch.unit_discounts;
         let mut sum_w = 0.0_f64;
         for q in 0..num_queries {
@@ -6286,7 +6306,7 @@ where
                 end - start,
                 unit_discounts,
                 &mut out_gh[start..end],
-                &mut ts,
+                ts,
             ) {
                 Ok(qw) => sum_w += qw,
                 Err(bad_idx) => {
@@ -6310,24 +6330,20 @@ where
         return Ok(());
     }
 
-    // Partition queries into up to `min(eff_threads * 4, num_queries, MAX_PARALLEL_SLOTS)`
-    // dynamic work-balanced chunks weighted by per-query pairwise cost `m * min(m, work_cap)`.
-    // Dynamic claiming via `AtomicUsize` eliminates P/E-core and uneven-group stragglers while
-    // writing strictly disjoint query slices (`0`-ULP `1T == NT`).
+    // Partition queries into dynamic work-balanced chunks weighted by per-query pairwise cost
+    // `m * min(m, work_cap)`. Short queries (`max_group_len <= 64`) have low per-query variance
+    // and use `2` chunks/worker to cut chunk-claim lock traffic in half; long queries use `4`
+    // chunks/worker to absorb P/E-core and uneven-group stragglers while writing strictly
+    // disjoint query slices (`0`-ULP `1T == NT`).
+    let chunks_per_worker = if max_group_len <= 64 { 2 } else { 4 };
     let target_chunks = eff_threads
-        .saturating_mul(4)
+        .saturating_mul(chunks_per_worker)
         .min(num_queries)
         .clamp(1, MAX_PARALLEL_SLOTS);
-    let mut total_work = 0u64;
-    for &g in groups {
-        let m = g as usize;
-        let w = (m as u64).saturating_mul(m.min(work_cap).max(1) as u64);
-        total_work = total_work.saturating_add(w.max(1));
-    }
 
-    let chunk_slots: [RankingChunkSlot<'_, G>; MAX_PARALLEL_SLOTS] =
+    let mut chunk_slots: [RankingChunkSlot<'_, G>; MAX_PARALLEL_SLOTS] =
         [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_PARALLEL_SLOTS];
-    let weight_sums: [CacheLineAligned<Mutex<f64>>; MAX_PARALLEL_SLOTS] =
+    let mut weight_sums: [CacheLineAligned<Mutex<f64>>; MAX_PARALLEL_SLOTS] =
         [const { CacheLineAligned::new(Mutex::new(0.0)) }; MAX_PARALLEL_SLOTS];
 
     let mut rest = out_gh;
@@ -6364,7 +6380,7 @@ where
         let row_end = scratch.query_offsets[q_end];
         let (head, tail) = rest.split_at_mut(row_end - row_start);
         *chunk_slots[num_chunks]
-            .lock()
+            .get_mut()
             .unwrap_or_else(|e| e.into_inner()) = Some((q_offset, q_end, head));
         num_chunks += 1;
         q_offset = q_end;
@@ -6440,8 +6456,8 @@ where
 
     if weights.is_some() {
         let mut sum_w = 0.0_f64;
-        for w_slot in weight_sums.iter().take(num_chunks) {
-            sum_w += *w_slot.lock().unwrap_or_else(|e| e.into_inner());
+        for w_slot in weight_sums.iter_mut().take(num_chunks) {
+            sum_w += *w_slot.get_mut().unwrap_or_else(|e| e.into_inner());
         }
         if !sum_w.is_finite() || sum_w <= 0.0 {
             return Err(ArborError::InvalidData {

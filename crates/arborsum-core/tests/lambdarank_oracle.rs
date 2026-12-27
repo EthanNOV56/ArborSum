@@ -759,3 +759,296 @@ fn lambdarank_zero_ulp_1t_nt_and_zero_hot_loop_allocations() {
         );
     }
 }
+
+// ============================================================================
+// Gate 4: High-Work Parallel Dispatch (`max_group_len <= 64` 2 chunks/worker
+//         AND `max_group_len > 64` 4 chunks/worker + multi-tile scratch reuse),
+//         0-ULP `1T == 4T == 8T`, Independent Oracle Parity, and 0 Heap Allocs
+// ============================================================================
+
+#[test]
+fn lambdarank_parallel_work_gating_short_and_long_groups_zero_ulp_zero_alloc() {
+    let _guard = SERIAL_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let pool1 = ThreadPool::new(1).unwrap();
+    let pool4 = ThreadPool::new(if cfg!(miri) { 2 } else { 4 }).unwrap();
+    let pool8 = ThreadPool::new(if cfg!(miri) { 2 } else { 8 }).unwrap();
+    pool1.broadcast(|_, _| {});
+    pool4.broadcast(|_, _| {});
+    pool8.broadcast(|_, _| {});
+
+    struct Regime {
+        name: &'static str,
+        groups: Vec<u32>,
+        ndcg_cut: u32,
+    }
+
+    // Regime A: `max_group_len = 20 <= 64` (2 chunks/worker) with `total_work > 75_000`
+    //           (waking up to 8 workers under `total_work / 8_192`).
+    // Regime B: `max_group_len = 80 > 64` (4 chunks/worker) with `total_work > 90_000`
+    //           and queries emitting > 64 pairs (multiple `LAMBDARANK_PAIR_TILE` flushes
+    //           reusing hoisted `LambdaRankThreadScratch::pair_tiles` across queries).
+    #[cfg(not(miri))]
+    let regimes = [
+        Regime {
+            name: "short_groups_le_64",
+            groups: (0..600)
+                .map(|q| match q % 6 {
+                    0 => 1u32,
+                    1 => 4,
+                    2 => 8,
+                    3 => 12,
+                    4 => 16,
+                    _ => 20,
+                })
+                .collect(),
+            ndcg_cut: 30,
+        },
+        Regime {
+            name: "long_groups_gt_64",
+            groups: (0..64)
+                .map(|q| match q % 5 {
+                    0 => 1u32,
+                    1 => 12,
+                    2 => 64,
+                    3 => 65,
+                    _ => 80,
+                })
+                .collect(),
+            ndcg_cut: 30,
+        },
+    ];
+    #[cfg(miri)]
+    let regimes = [
+        Regime {
+            name: "short_groups_le_64",
+            groups: vec![1, 4, 8, 12, 16, 20, 10, 6],
+            ndcg_cut: 10,
+        },
+        Regime {
+            name: "long_groups_gt_64",
+            groups: vec![1, 8, 65, 10, 12, 4, 66, 8],
+            ndcg_cut: 10,
+        },
+    ];
+
+    let mut rng = Xoshiro256PlusPlus::from_seed(0xC0DE_6A04);
+    for regime in &regimes {
+        let groups = &regime.groups;
+        let mut scores = Vec::new();
+        let mut rels = Vec::new();
+        let mut targets_f64 = Vec::new();
+        let mut targets_f32 = Vec::new();
+        let mut weights_f64 = Vec::new();
+        let mut weights_f32 = Vec::new();
+
+        for (q, &m) in groups.iter().enumerate() {
+            let w_q = if q % 11 == 0 {
+                0.0_f64
+            } else {
+                0.5 * (1 + (q % 4)) as f64
+            };
+            let all_tied = q % 9 == 0;
+            let all_zero = q % 13 == 0;
+            for _ in 0..m {
+                let rel = if all_zero {
+                    0u32
+                } else {
+                    (rng.next_u64() % 5) as u32
+                };
+                let s = if all_tied {
+                    0.25
+                } else {
+                    (rng.next_f64() - 0.5) * 10.0
+                };
+                scores.push(s);
+                rels.push(rel);
+                targets_f64.push(f64::from(rel));
+                targets_f32.push(rel as f32);
+                weights_f64.push(w_q);
+                weights_f32.push(w_q as f32);
+            }
+        }
+
+        let n = scores.len();
+        let mut scratch1 = LambdaRankScratch::try_from_groups(groups, 1).unwrap();
+        let mut scratch4 = LambdaRankScratch::try_from_groups(groups, pool4.num_threads()).unwrap();
+        let mut scratch8 = LambdaRankScratch::try_from_groups(groups, pool8.num_threads()).unwrap();
+
+        let mut gh32_1 = vec![GradHess::default(); n];
+        let mut gh32_4 = vec![GradHess::default(); n];
+        let mut gh32_8 = vec![GradHess::default(); n];
+        let mut gh64_1 = vec![GradHessF64::default(); n];
+        let mut gh64_4 = vec![GradHessF64::default(); n];
+        let mut gh64_8 = vec![GradHessF64::default(); n];
+
+        ALLOC_CALLS.store(0, Ordering::SeqCst);
+        REALLOC_CALLS.store(0, Ordering::SeqCst);
+        TRACKING.store(true, Ordering::SeqCst);
+
+        for _ in 0..2 {
+            compute_lambdarank_gradients_with_scratch_slice(
+                &scores,
+                FloatSlice::F32(&targets_f32),
+                Some(FloatSlice::F32(&weights_f32)),
+                groups,
+                regime.ndcg_cut,
+                &mut gh32_1,
+                &mut scratch1,
+                &pool1,
+            )
+            .unwrap();
+            compute_lambdarank_gradients_with_scratch_slice(
+                &scores,
+                FloatSlice::F32(&targets_f32),
+                Some(FloatSlice::F32(&weights_f32)),
+                groups,
+                regime.ndcg_cut,
+                &mut gh32_4,
+                &mut scratch4,
+                &pool4,
+            )
+            .unwrap();
+            compute_lambdarank_gradients_with_scratch_slice(
+                &scores,
+                FloatSlice::F32(&targets_f32),
+                Some(FloatSlice::F32(&weights_f32)),
+                groups,
+                regime.ndcg_cut,
+                &mut gh32_8,
+                &mut scratch8,
+                &pool8,
+            )
+            .unwrap();
+            compute_lambdarank_gradients_with_scratch_slice(
+                &scores,
+                FloatSlice::F64(&targets_f64),
+                Some(FloatSlice::F64(&weights_f64)),
+                groups,
+                regime.ndcg_cut,
+                &mut gh64_1,
+                &mut scratch1,
+                &pool1,
+            )
+            .unwrap();
+            compute_lambdarank_gradients_with_scratch_slice(
+                &scores,
+                FloatSlice::F64(&targets_f64),
+                Some(FloatSlice::F64(&weights_f64)),
+                groups,
+                regime.ndcg_cut,
+                &mut gh64_4,
+                &mut scratch4,
+                &pool4,
+            )
+            .unwrap();
+            compute_lambdarank_gradients_with_scratch_slice(
+                &scores,
+                FloatSlice::F64(&targets_f64),
+                Some(FloatSlice::F64(&weights_f64)),
+                groups,
+                regime.ndcg_cut,
+                &mut gh64_8,
+                &mut scratch8,
+                &pool8,
+            )
+            .unwrap();
+        }
+
+        TRACKING.store(false, Ordering::SeqCst);
+        assert_eq!(
+            ALLOC_CALLS.load(Ordering::SeqCst),
+            0,
+            "{}: expected 0 heap allocs",
+            regime.name
+        );
+        assert_eq!(
+            REALLOC_CALLS.load(Ordering::SeqCst),
+            0,
+            "{}: expected 0 heap reallocs",
+            regime.name
+        );
+
+        // 0-ULP 1T == 4T == 8T bit-identity for both f32 and f64.
+        for i in 0..n {
+            assert_eq!(
+                gh32_1[i].grad.to_bits(),
+                gh32_4[i].grad.to_bits(),
+                "{}: f32 1T==4T grad mismatch at row {i}",
+                regime.name
+            );
+            assert_eq!(
+                gh32_1[i].hess.to_bits(),
+                gh32_4[i].hess.to_bits(),
+                "{}: f32 1T==4T hess mismatch at row {i}",
+                regime.name
+            );
+            assert_eq!(
+                gh32_1[i].grad.to_bits(),
+                gh32_8[i].grad.to_bits(),
+                "{}: f32 1T==8T grad mismatch at row {i}",
+                regime.name
+            );
+            assert_eq!(
+                gh32_1[i].hess.to_bits(),
+                gh32_8[i].hess.to_bits(),
+                "{}: f32 1T==8T hess mismatch at row {i}",
+                regime.name
+            );
+            assert_eq!(
+                gh64_1[i].grad.to_bits(),
+                gh64_4[i].grad.to_bits(),
+                "{}: f64 1T==4T grad mismatch at row {i}",
+                regime.name
+            );
+            assert_eq!(
+                gh64_1[i].hess.to_bits(),
+                gh64_4[i].hess.to_bits(),
+                "{}: f64 1T==4T hess mismatch at row {i}",
+                regime.name
+            );
+            assert_eq!(
+                gh64_1[i].grad.to_bits(),
+                gh64_8[i].grad.to_bits(),
+                "{}: f64 1T==8T grad mismatch at row {i}",
+                regime.name
+            );
+            assert_eq!(
+                gh64_1[i].hess.to_bits(),
+                gh64_8[i].hess.to_bits(),
+                "{}: f64 1T==8T hess mismatch at row {i}",
+                regime.name
+            );
+        }
+
+        // Independent analytical oracle verification on the first 15 queries (covering both
+        // short, 64, 65, 80-doc multi-tile, zero-weight, tied-score, and all-zero queries).
+        let mut offset = 0usize;
+        for (q_idx, &g_u32) in groups.iter().take(15).enumerate() {
+            let m = g_u32 as usize;
+            let expected = oracle_lambdarank_query(
+                &scores[offset..offset + m],
+                &rels[offset..offset + m],
+                weights_f64[offset],
+                regime.ndcg_cut as usize,
+            );
+            for (j, &(eg, eh)) in expected.iter().enumerate() {
+                let idx = offset + j;
+                assert!(
+                    (gh64_8[idx].grad - eg).abs() <= eg.abs().max(1.0) * 1e-13,
+                    "{} q={q_idx} j={j} oracle grad mismatch: got {:e} vs {:e}",
+                    regime.name,
+                    gh64_8[idx].grad,
+                    eg
+                );
+                assert!(
+                    (gh64_8[idx].hess - eh).abs() <= eh.abs().max(1.0) * 1e-13,
+                    "{} q={q_idx} j={j} oracle hess mismatch: got {:e} vs {:e}",
+                    regime.name,
+                    gh64_8[idx].hess,
+                    eh
+                );
+            }
+            offset += m;
+        }
+    }
+}
