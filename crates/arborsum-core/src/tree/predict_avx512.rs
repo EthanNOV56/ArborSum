@@ -60,9 +60,9 @@ use crate::tree::predict::{
     FlatArrayTreeF32, HYBRID_DENSE_FRONTIER_MIN_SLOTS, HYBRID_SUB_TILE, HybridScalarScratchRef,
     HybridSharedScratchRef, L1D_TREE_BATCH_BUDGET_BYTES, L2_FLAT_TRANSPOSE_TREE_BUDGET,
     LOCKSTEP_BURST_LEVELS, MatrixRows, NUM_CMP_LE, NUM_CMP_LT, NUM_CMP_MIXED,
-    OBLIVIOUS_AVX2_TREE_BATCH, OBLIVIOUS_RM_TRANSPOSE_ROWS, ObliviousTreeF32, RowMajorSource,
-    acc_shared_probs_1, apply_post_transform_row, apply_post_transform_scalar,
-    avx2_f32_l1d_sub_tile, build_compact_leaf_id_nodes, build_compact_nodes, compact_deep_min_rows,
+    OBLIVIOUS_AVX2_TREE_BATCH, ObliviousTreeF32, RowMajorSource, acc_shared_probs_1,
+    apply_post_transform_row, apply_post_transform_scalar, avx2_f32_l1d_sub_tile,
+    build_compact_leaf_id_nodes, build_compact_nodes, compact_deep_min_rows,
     eval_oblivious_tree_tile_portable, eval_pointer_tree_tile_scalar_auto_mode,
     finish_f32_1_leaf_node_from_internal_mode, finish_f32_4_leaf_nodes_rows_mode,
     finish_f32_8_leaf_nodes_rows_mode, finish_f32_16_leaf_nodes_rows_mode,
@@ -6799,53 +6799,6 @@ pub(super) fn eval_tile_oblivious_avx512<M: MatrixRows>(
             return true;
         }
         if num_outputs == 1 {
-            let total_tree_bytes: usize = trees
-                .iter()
-                .map(|t| oblivious_tree_active_bytes(t, core::mem::size_of::<ObliviousTreeF32>()))
-                .fold(0usize, usize::saturating_add);
-            if total_tree_bytes <= L2_FLAT_TRANSPOSE_TREE_BUDGET {
-                let mut acc_k1 = [0.0f64; OBLIVIOUS_RM_TRANSPOSE_ROWS];
-                let mut fallback_arr = ObliviousTreeF32::empty();
-                let mut sub_off = 0usize;
-                while sub_off < tile_rows {
-                    let sub_len = (tile_rows - sub_off).min(OBLIVIOUS_RM_TRANSPOSE_ROWS);
-                    let acc_slice = &mut acc_k1[..sub_len];
-                    acc_slice.fill(base_scores[0]);
-                    for (t, tree) in trees.iter().enumerate() {
-                        if tree.depth() == 0 {
-                            eval_oblivious_tree_tile_portable(
-                                tree,
-                                matrix,
-                                row_start + sub_off,
-                                acc_slice,
-                                1,
-                                0,
-                            );
-                            continue;
-                        }
-                        let arr_ref = match plan_trees {
-                            Some(pt) => &pt[t],
-                            None => {
-                                fallback_arr.load_from_oblivious(tree);
-                                &fallback_arr
-                            }
-                        };
-                        eval_oblivious_cm_scalar(
-                            arr_ref,
-                            tree.leaf_values(),
-                            matrix,
-                            row_start + sub_off,
-                            acc_slice,
-                        );
-                    }
-                    if !raw_margin {
-                        apply_post_transform_scalar(post_transform, acc_slice);
-                    }
-                    tile_out[sub_off..sub_off + sub_len].copy_from_slice(acc_slice);
-                    sub_off += sub_len;
-                }
-                return true;
-            }
             tile_out.fill(base_scores[0]);
         } else {
             for row_slice in tile_out.chunks_exact_mut(num_outputs) {

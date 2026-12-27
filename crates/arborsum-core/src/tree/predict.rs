@@ -675,6 +675,37 @@ pub(super) fn flat_top3_transpose_l1d_allowed(active_threads: usize, n_cols: usi
     working_set <= (eff_l1d.saturating_mul(3)) / 4
 }
 
+/// First-principles L1d/SMT gate for non-fused `ObliviousTree` (`64×P`) stack transpose:
+/// enables transpose only when `active_threads` does not oversubscribe physical cores (avoiding
+/// 2-way SMT L1d eviction and store-port contention) and `cm_slice + src_slice + acc_buf` fits
+/// comfortably within 75% of per-thread L1d capacity.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn oblivious_rm_transpose_l1d_allowed(
+    active_threads: usize,
+    n_cols: usize,
+    num_outputs: usize,
+) -> bool {
+    if !(1..=COL_MAJOR_TILE_MAX_COLS).contains(&n_cols) {
+        return false;
+    }
+    let topo = PredictCacheTopology::get();
+    if active_threads > topo.physical_cores {
+        return false;
+    }
+    let eff_l1d = topo.effective_l1d_per_thread(active_threads);
+    let working_set = 2usize
+        .saturating_mul(OBLIVIOUS_RM_TRANSPOSE_ROWS)
+        .saturating_mul(n_cols)
+        .saturating_mul(core::mem::size_of::<f32>())
+        .saturating_add(
+            OBLIVIOUS_RM_TRANSPOSE_ROWS
+                .saturating_mul(num_outputs.max(1))
+                .saturating_mul(core::mem::size_of::<f64>()),
+        );
+    working_set <= (eff_l1d.saturating_mul(3)) / 4
+}
+
 /// Pre-initializes `TreeEnsemble::compiled_plan` during batch construction
 /// (`TreeEnsemble::try_new_with_leaf_dim`) when the flat ensemble is non-empty, pure-numerical,
 /// running on `x86_64` AVX2+, and its `d > 6` compact-tail node count is L2-bounded
@@ -714,6 +745,8 @@ pub(super) fn maybe_prebuild_oblivious_plan_cell(
     fast_numerical: bool,
 ) -> OnceLock<Option<Arc<CompiledPredictPlan>>> {
     #[cfg(target_arch = "x86_64")]
+    let _ = PredictCacheTopology::get();
+    #[cfg(target_arch = "x86_64")]
     if fast_numerical && !trees.is_empty() && std::arch::is_x86_feature_detected!("avx2") {
         return OnceLock::from(CompiledPredictPlan::try_build_oblivious(trees));
     }
@@ -725,9 +758,9 @@ pub(super) fn maybe_prebuild_oblivious_plan_cell(
 /// Sub-tile height for stack `RowMajor<f32> -> ColMajor<f32>` L1d transpose on narrow
 /// [`ObliviousTree`] ensembles (`64 * 64 * 4 = 16 KiB` on native; `32 * 16 * 4 = 2 KiB` on Miri).
 #[cfg(all(target_arch = "x86_64", not(miri)))]
-pub(super) const OBLIVIOUS_RM_TRANSPOSE_ROWS: usize = 64;
+const OBLIVIOUS_RM_TRANSPOSE_ROWS: usize = 64;
 #[cfg(all(target_arch = "x86_64", miri))]
-pub(super) const OBLIVIOUS_RM_TRANSPOSE_ROWS: usize = 32;
+const OBLIVIOUS_RM_TRANSPOSE_ROWS: usize = 32;
 
 /// Number of [`ObliviousTreeF32`] descriptors pre-cached on the stack per transposed chunk so
 /// per-level `f64 -> f32` narrowing is paid once per chunk rather than once per 64-row sub-tile.
@@ -19585,55 +19618,6 @@ fn eval_tile_oblivious_numerical<M: MatrixRows>(
                     return;
                 }
                 if num_outputs == 1 {
-                    let total_tree_bytes: usize = trees
-                        .iter()
-                        .map(|t| {
-                            oblivious_tree_active_bytes(t, core::mem::size_of::<ObliviousTreeF32>())
-                        })
-                        .fold(0usize, usize::saturating_add);
-                    if total_tree_bytes <= L2_FLAT_TRANSPOSE_TREE_BUDGET {
-                        let mut acc_k1 = [0.0f64; OBLIVIOUS_RM_TRANSPOSE_ROWS];
-                        let mut fallback_arr = ObliviousTreeF32::empty();
-                        let mut sub_off = 0usize;
-                        while sub_off < tile_rows {
-                            let sub_len = (tile_rows - sub_off).min(OBLIVIOUS_RM_TRANSPOSE_ROWS);
-                            let acc_slice = &mut acc_k1[..sub_len];
-                            acc_slice.fill(base_scores[0]);
-                            for (t, tree) in trees.iter().enumerate() {
-                                if tree.depth() == 0 {
-                                    eval_oblivious_tree_tile_portable(
-                                        tree,
-                                        matrix,
-                                        row_start + sub_off,
-                                        acc_slice,
-                                        1,
-                                        0,
-                                    );
-                                    continue;
-                                }
-                                let arr_ref = match plan_trees {
-                                    Some(pt) => &pt[t],
-                                    None => {
-                                        fallback_arr.load_from_oblivious(tree);
-                                        &fallback_arr
-                                    }
-                                };
-                                avx2_oblivious_f32::eval_cm_scalar(
-                                    arr_ref,
-                                    tree.leaf_values(),
-                                    matrix,
-                                    row_start + sub_off,
-                                    acc_slice,
-                                );
-                            }
-                            if !raw_margin {
-                                apply_post_transform_scalar(post_transform, acc_slice);
-                            }
-                            tile_out[sub_off..sub_off + sub_len].copy_from_slice(acc_slice);
-                            sub_off += sub_len;
-                        }
-                        return;
-                    }
                     tile_out.fill(base_scores[0]);
                 } else {
                     for row_slice in tile_out.chunks_exact_mut(num_outputs) {
@@ -24128,7 +24112,10 @@ impl TreeEnsemble {
                             out,
                             pool,
                         );
-                    } else {
+                        return Ok(());
+                    }
+                    let active_threads = effective_active_threads(pool, n_rows, min_grain);
+                    if oblivious_rm_transpose_l1d_allowed(active_threads, n_cols, num_outputs) {
                         eval_oblivious_rm_transposed_batched_into(
                             trees,
                             plan_trees,
@@ -24146,8 +24133,8 @@ impl TreeEnsemble {
                             out,
                             pool,
                         );
+                        return Ok(());
                     }
-                    return Ok(());
                 }
             }
             #[cfg(not(target_arch = "x86_64"))]
