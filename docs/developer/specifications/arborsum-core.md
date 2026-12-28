@@ -1,6 +1,6 @@
 # Specification: `arborsum-core` (L0)
 
-- **Crate:** `crates/arborsum-core` (`version = "0.2.1"`, `edition = "2024"`, `rust-version = "1.88"`)
+- **Crate:** `crates/arborsum-core` (`version = "0.3.0"`, `edition = "2024"`, `rust-version = "1.89"`)
 - **Dependencies:** `linearspan-core` and `linearspan-blas` (`0.1.4`) with runtime SIMD dispatch, no Rayon or native BLAS
 - **Safety Policy:** `#![deny(unsafe_code)]` at crate root; scoped `#[allow(unsafe_code)]` strictly limited to `arena/{scratch,zeroable}.rs`, `parallel/pool.rs`, `partition/simd_x86.rs`, `kernels/simd_x86.rs`, and `tree/predict.rs` (see [ADR-001](../decisions/ADR-001-zero-dep-core-and-unsafe-isolation.md)).
 

@@ -1,6 +1,6 @@
 # ArborSum Documentation
 
-Welcome to the living documentation for **ArborSum** (`v0.2.1`) — a pure-Rust, CPU-first suite for histogram GBDT, CART/Random Forest/ExtraTrees/Isolation Forest ensembles, exact TreeSHAP interpretability, high-throughput CPU inference, and LightGBM/XGBoost model interoperability.
+Welcome to the living documentation for **ArborSum** (`v0.3.0`) — a pure-Rust, CPU-first suite for histogram GBDT, CART/Random Forest/ExtraTrees/Isolation Forest ensembles, exact TreeSHAP interpretability, high-throughput CPU inference, and LightGBM/XGBoost model interoperability.
 
 The documentation is structured into **three pillars**, each serving a distinct audience and engineering purpose:
 
@@ -24,7 +24,7 @@ Practical tutorials, recipes, and integration patterns for Rust application deve
 
 Empirical evidence, cross-framework parity matrices, adversarial numerical boundary proofs, and reproducible benchmark commands.
 
-- [**Verification Overview**](verification/README.md) — Testing gates (`cargo test`, `clippy`, `doc`, `deny`, MSRV 1.88, Miri + AVX2 Miri, zero-allocation allocator audits, $2^p$ brute-force Shapley oracles, and `publish-check`).
+- [**Verification Overview**](verification/README.md) — Testing gates (`cargo test`, `clippy`, `doc`, `deny`, MSRV 1.89, Miri + AVX2/AVX-512 Miri, zero-allocation allocator audits, $2^p$ brute-force Shapley oracles, and `publish-check`).
 - [**Cross-Ecosystem Parity**](verification/cross-ecosystem-parity.md) — Live bidirectional LightGBM v4 `.txt` and XGBoost v3.5.0 `.json` prediction parity (`<= 1e-12` / `<= 1e-5` `f32`), 9-objective training convergence parity, Fisher categorical parity, and TreeSHAP axiom proofs.
 - [**Adversarial Numerical Boundaries**](verification/adversarial-numerical-boundaries.md) — Documented catalogue of IEEE-754, cancellation, routing, categorical, EFB, quantile-renewal, forest-impurity, and TreeSHAP corner cases neutralized in ArborSum.
 - [**Reproducibility Manifest**](verification/reproducibility-manifest.md) — Exact `--release` benchmark tables (measured M5 & M6 results at 6T P-core and 14T hybrid topologies, plus M7 benchmark suite protocol), hardware PMU counters (`perf stat`), and reproduction recipes.

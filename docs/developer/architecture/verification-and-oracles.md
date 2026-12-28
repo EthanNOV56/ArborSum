@@ -14,7 +14,7 @@ Workspace-level lints in [`Cargo.toml`](../../../Cargo.toml) enforce at compile 
 - `clippy::multiple_unsafe_ops_per_block = "deny"`
 - `clippy::dbg_macro = "deny"`, `clippy::todo = "deny"`, `clippy::unimplemented = "deny"`
 - Crate-level `#![forbid(unsafe_code)]` on all L1/L2 crates and `#![deny(unsafe_code)]` on `arborsum-core`.
-- Rustdoc link integrity (`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`), MSRV (`cargo +1.88 check --all-targets`), and supply-chain policy (`cargo deny check` via [`deny.toml`](../../../deny.toml)).
+- Rustdoc link integrity (`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`), MSRV (`cargo +1.89 check --all-targets`), and supply-chain policy (`cargo deny check` via [`deny.toml`](../../../deny.toml)).
 
 ### Layer 2: Miri Strict-Provenance & AVX2 UB Audits
 All unsafe primitives inside `arborsum-core` are executed under Miri with strict pointer provenance (`-Zmiri-strict-provenance`):

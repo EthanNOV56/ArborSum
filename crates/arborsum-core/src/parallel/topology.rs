@@ -586,7 +586,7 @@ fn parse_strict_u32(s: &str) -> Option<u32> {
 
 /// Parses a Linux sysfs cache size string such as `"32K"`, `"512K"`, `"1M"`, `"2048K"`, or
 /// raw byte count `"32768"` into bytes.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(all(target_os = "linux", not(miri))), allow(dead_code))]
 pub(crate) fn parse_cache_size_bytes(raw: &str) -> Option<usize> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {

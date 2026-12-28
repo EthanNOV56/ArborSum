@@ -6,7 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-28
+
 ### Breaking Changes
+
+- **MSRV bumped to Rust `1.89`:** Required for stable runtime-dispatched `x86_64` AVX-512 intrinsics (`avx512f`, `avx512dq`, `avx512vl`, `avx512bw`, `avx512vpopcntdq`).
 
 - **`ObjectiveSpec` is now `!Copy` (`Clone` only):** Adding `ObjectiveSpec::MultiQuantile { alphas: Vec<f64> }` carries an owned `Vec<f64>`, so `ObjectiveSpec` derives `Clone` instead of `Copy`. Callers that previously relied on implicit copies should pass `&ObjectiveSpec` or call `.clone()`.
 - **`TreeEnsemble` homogeneous storage accessors:** `TreeEnsemble` now stores homogeneous flat or symmetric oblivious trees (`EnsembleTrees`). Direct slice access via `trees()` is replaced by `TreeEnsemble::flat_trees() -> Option<&[FlatTree]>`, `TreeEnsemble::oblivious_trees() -> Option<&[ObliviousTree]>`, and `TreeEnsemble::tree_storage() -> EnsembleTrees<'_>`.
@@ -16,10 +20,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
-- **L0 Oblivious Trees, Vector-Leaf IR, Predict & v3 Codecs (`arborsum-core`):**
+- **L0 Oblivious Trees, Vector-Leaf IR, Predict, AVX-512 Kernels & v3 Codecs (`arborsum-core`, `#25`):**
+  - Upgraded `linearspan-core` and `linearspan-blas` to `0.1.6` (portable AVX-512 BLAS-1/transpose, short-slice dispatch fixes, and `Tree-16` deterministic reductions).
   - Added compact symmetric `ObliviousTree` (`depth <= MAX_OBLIVIOUS_DEPTH = 16`, MSB-first level bit indexing), 32-byte `ObliviousSplit`, and `ObliviousLeafStat` alongside a cold `FlatTree::leaf_values` slab (`TreeNode` remains exactly 32 bytes unchanged) and homogeneous `TreeEnsemble` (`EnsembleTrees`, `trees_per_iteration()`).
   - Added `TreeGrowthPolicy::Oblivious { depth }`, `MultiOutputStrategy::{SeparateTrees, VectorLeaf}`, and zero-copy row-subset quantization (`QuantizedDataset::build_subset`).
-  - Added branchless scalar & AVX2 `ObliviousTree` and vector-leaf prediction, ensemble-wide `predict_leaf_matrix*`, and non-mutating prefix/range prediction (`predict_block_with_range*`).
+  - Added runtime-dispatched AVX-512 (`KernelBackend::Avx512`, `is_avx512_available()`) and isolated L0 safe zero-allocation SIMD modules (`kernels::math`, `kernels::simd_avx512`, `kernels::vector_hist`, `kernels::forest_hist`, `kernels::shap_simd` with runtime-gated `avx512vpopcntdq`) preserving `#![forbid(unsafe_code)]` across all L1/L2 crates and zero `_mm512_mask_storeu_{pd,epi32}` store-forwarding hazards.
+  - Added portable 3-tier `CpuTopology` discovery (Linux sysfs, architectural `x86_64` CPUID SMT & L1d/L2 cache discovery, and universal fallback) cached via `OnceLock`.
+  - Added branchless scalar, AVX2, and `16x f32` AVX-512 `FlatTree` & `ObliviousTree` / vector-leaf prediction, `OnceLock<Option<Arc<CompiledPredictPlan>>>` (`32 MiB` cap), ensemble-wide `predict_leaf_matrix*`, and non-mutating prefix/range prediction (`predict_block_with_range*`).
   - Upgraded `.arbor` binary and RFC-8259 JSON codecs to v3 (with v1/v2 backward-compatible decode and checked anti-OOM pre-allocation) plus oblivious/vector-leaf interop guards for LightGBM `.txt` and XGBoost `.json`.
 - **L1 GBDT Oblivious/Vector-Leaf Training, Multi-Output Objectives, Continuation & Custom Substrate (`arborsum-gbdt`):**
   - Implemented symmetric `Oblivious` and `FlatTree` `VectorLeaf` trainers with `2^20`-guarded histogram subtraction, `0`-ULP `1T == NT` determinism, and zero hot-loop allocations.
@@ -29,29 +36,32 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Added `SplitStrategy::Exact` support for `ExtraTreesRegressor` and `ExtraTreesClassifier` (`O(m)` per-feature min/max random thresholds).
   - Added node-level `NodeRelabeler` + `IdentityRelabeler` + generic `&Ctx: Sync` and quantized custom forest building (`HistogramSplitRule`, `HistogramCustomForestBuilder`, `HistogramCustomForestWorkspace`, `FittedHistogramCustomForest`).
   - Added `SamplingStrategy` (bootstrap, subsample, stratified, and clustered/paired half-sample `paired_group_size`) with `TreeGroupProvenance`.
-  - Added zero-allocation CSR weighted order-statistic queries (`SparseKernelWeights::weighted_quantiles_into[_with_workspace]`, `WeightedQuantileWorkspace`).
-- **L1 TreeSHAP Multi-Output & Oblivious Support (`arborsum-shap`):**
+  - Added zero-allocation CSR weighted order-statistic queries (`SparseKernelWeights::weighted_quantiles_into[_with_workspace]`, `WeightedQuantileWorkspace`) and reusable `KernelWeightsWorkspace` (`allocate_kernel_weights_workspace`, `kernel_weights_block{_seq}_with_workspace_into`, `SparseKernelWeights::{empty, with_capacity, clear}`).
+- **L1 TreeSHAP Multi-Output, Oblivious & Zero-Alloc Interaction Workspaces (`arborsum-shap`):**
   - Extended `TreeShapExplainer` (`Linear`, `PathDependent`, pairwise interactions) and `InterventionalTreeShapExplainer` to native multi-output vector-leaf `FlatTree`s and symmetric `ObliviousTree`s, including exact `0.5 / 0.5` zero-cover handling for empty symmetric cells.
+  - Added reusable interaction workspaces (`TreeShapExplainer::{allocate_interaction_workspace, explain_interactions_block_with_workspace_into, explain_interactions_block_seq_with_workspace_into, explain_interactions_row_f32_into}`) and barrier-fused `validate_block_no_inf` with strict earliest-`(row, col)` precedence.
 - **L2 Facade, Independent Oracles & Cross-Ecosystem Benchmark Harnesses (`arborsum`, `arborsum-bench`):**
-  - Re-exported all `v0.3` L0/L1 types, enums, traits, and modules (`histogram_custom`, `sampling`) at top-level `arborsum::` and in `arborsum::prelude`.
-  - Added independent brute-force and adversarial numerical oracle test suites across core, GBDT, forest, and SHAP.
-  - Added portable cross-ecosystem benchmark harnesses (`bench-v02`, `bench-rivals`, `bench-r-rivals`, `bench-rivals-ext`), a tracked `uv` Python rival lockfile, and embedded `RunEnvironment` hardware/git provenance manifests in all benchmark reports.
+  - Re-exported all `v0.3` L0/L1 types, enums, traits, workspaces (`KernelWeightsWorkspace`), and modules (`histogram_custom`, `sampling`) at top-level `arborsum::` and in `arborsum::prelude`.
+  - Added full independent brute-force, double-double elementary math, `PredictSimdMode`, and adversarial numerical oracle suites across core, GBDT, forest, and SHAP plus 3-mode Miri strict-provenance verification (`miri`, `miri-avx2`, `miri-avx512`).
+  - Added the `bench-complex` S1–S8 complex-scenario regression suite with a mandatory portable Host-Load Pre-Flight Gate (`linux-procfs` / `windows-cim`), plus cross-ecosystem benchmark harnesses (`bench-v02`, `bench-rivals`, `bench-r-rivals`, `bench-rivals-ext`), a tracked `uv` Python rival lockfile, and embedded `RunEnvironment` hardware/SIMD/git provenance manifests in all benchmark reports.
   - Codified the portability & anti-overfitting red line (`AGENTS.md` §1.5) and 3-tier oracle/benchmark governance (`AGENTS.md` §5).
 
 ### Performance
 
-- **LinearSpan `0.1.5` & Forest Impurity Fast Path (`arborsum-core`, `arborsum-forest`):**
-  - Upgraded `linearspan-core` and `linearspan-blas` to `0.1.5` and added inline short-slice scalar class-weight accumulation in `arborsum-forest::impurity` (`M1`) with regression guards (`M2`).
-  - Accelerated exact `Entropy` / `EntropyLn` split evaluation with certified touched-class `x * ln(x)` caching.
+- **LinearSpan `0.1.6` & AVX-512 / L1d-Tiled Kernels (`arborsum-core`, `#25`):**
+  - Upgraded `linearspan-core` and `linearspan-blas` to `0.1.6` and added self-contained L1d-tiled `kernels::math` (`exp_f64`, `ln_f64`, `ln_1p_f64`, `exp_clamped_scaled_f64_into`, `exp_shifted_f64_into`, `sigmoid_pair_f64_into`; `<= 1.0 ULP` vs 106-bit double-double oracle, `0`-ULP `Scalar == Avx2Fma == Avx512`) wired across all transcendental GBDT objectives and metrics.
+  - Added AVX-512 `8x f64` unconstrained numerical split scanning (`simd_avx512::scan_unconstrained_numerical_split_avx512`), isolated L0 AVX2/AVX-512 `vector_hist` (including cell-outer missing-value split scan), L0 `forest_hist` multiclass histogram + Gini/Entropy SIMD split scan, and L0 `shap_simd` quadrature + runtime-gated `avx512vpopcntdq` / AVX2 `pshufb` interventional popcount kernels.
+  - Added inline short-slice scalar class-weight accumulation in `arborsum-forest::impurity` (`M1`) with regression guards (`M2`) and certified touched-class `x * ln(x)` caching for exact `Entropy` / `EntropyLn` split evaluation.
 - **Parallel Runtime, SIMD Histograms, Streaming Quantization & CPU Inference (`arborsum-core`, `#24`):**
   - Upgraded `ThreadPool` to `DEFAULT_SPIN_ITERS = 32_768` with three-phase adaptive spin/yield/park backoff, 128-byte `CachePadded` per-worker `done_epoch` lines, and selective pool dispatch.
   - Added zero-fault `DenseF32` reservoir buffering and parallel tiled Pass-1 ingestion in `binning/reservoir.rs`, accelerating `push_pass1` `6.94×–8.26×` at `14T` (`1.31 ms` `ColMajor` packed/strided, `1.22 ms` `RowMajor`, `0.992×` packed/strided parity) and cutting `250k×64` `1T` peak RSS `26%` (`182 -> 134 MiB`).
-  - Accelerated CPU inference with guided dynamic dispatch, 1-indexed unrolled `FlatArrayTree`, 2D L1d-tiled AVX2 `f32` inference, AVX2 Top-6 hybrid spill + compact `<128` path, stack-resident `16B` `CompactNodeF32` deep-tree (`d >= 12`) representation, branchless `narrow_threshold_f64_to_f32_le_const` + Level-6 AVX2 `vpermd`/`vpermps` (eliminating hardware gathers), work-proportional small-row parallel dispatch (`infer_flat_min_grain`), `NO_NAN` AVX2 micro-batch `FlatTree` prediction (`B=64` `21.63 µs`, beating `lleaves` `27.43 µs`; `100k` offline `2.78 ms` / `35.9 Mrows/s`, `+33%` NT), parallel 8×8 batched `u32`-transpose `predict_leaf_matrix_into` (`0.336 ms` `14T`, `5.04×` speedup, `119.2 Mrows/s`), chunk-amortized tree batching, native `f32` `ColMajor` predict, shared-topology multiclass predict, adaptive L1d tree batching, and accelerated `STRICT_LT` evaluation.
+  - Accelerated CPU inference with `CompiledPredictPlan` (`OnceLock`, `32 MiB` cap), AVX-512 `16x f32` dual-chain `2×8` YMM-gather `FlatTree` & `ObliviousTree` kernels, `FlatTree` Top-3 `64×P` L1d stack transpose, `B = 1` 4-tree software-pipelined traversal, `Oblivious` `VectorLeaf` 64-row L1d-fused `Softmax`, `16×16` in-register `u32`-transpose `predict_leaf_matrix_into` with Hybrid Top-6 `d > 6` routing, unlocked `16,384`-node `CompactNodeF32` + 16-way deep tails, node-proportional `flat_tree_min_simd_tile_rows`, and guided dynamic dispatch (`0`-ULP `Scalar == Avx2 == Avx512` and `single == seq == 1T == NT`).
+  - Accelerated GBDT histogram & partitioning primitives with SMT-aware 2-buf/4-buf `HistAccumBufs`, L2 row-tiled multi-column `ColWise` (`16,384`-row tiles), ping-pong `DoubleIndexBuf` (`split_with_side`), fused `gather_ordered_grads_and_block_totals`, and `LambdaRank` LPT multi-query `m <= 32` SIMD batching (`512`-pair stack tile).
   - Fixed indexed AVX2 histogram store-forwarding stalls and added prefetch + `u4` spills and a `u4 f64` fast path.
-- **GBDT Training & Multi-Output Scaling (`arborsum-gbdt`, `#24`):**
-  - Accelerated EFB multiclass training, wide reservoir quantization, quantile leaf renewal, Poisson split/`exp` kernels, LambdaRank `14T` scaling, `ForceRowWise` deterministic merge, and cost-aware GBDT thread scaling.
-  - Unified 2-stripe and 4-stripe `ColWise` histogram accumulation across deterministic and non-deterministic paths with an L1d `Auto` threshold (`1M×32` `binary` `nondet` `867.3 ms < det`, `1M×32` `l2` `690.5 ms`, Covertype LeafWise `1,470.8 ms` beating LightGBM `1,824.1 ms`), added a first-principles cost-modeled `ParallelClassBatcher` for barrier-bound `SeparateTrees` multi-class rounds (`48.5 / 47.7 ms` beating CatBoost `53.6 / 49.7 ms`), and specialized `Oblivious` `K`-output kernels (Covertype `Oblivious` Vector-Leaf `590.1 ms` `1.72×` vs CatBoost & `98.8–104.2 Mrows/s`; `normal-nll` `1T` `231.0 ms` beating CatBoost `264.0 ms`).
-  - Parallelized `VectorFlatState` histogram building, fused subtraction + split scanning, `MultiQuantile` leaf renewal, and L1d-tiled score updates (`4.9×–7.3×` `14T` speedup on `flattree-vl-mc7` and `MultiRMSE`/`MultiQuantile`/`NormalNLL`).
+- **GBDT Training & Multi-Output Scaling (`arborsum-gbdt`, `#24`, `#25`):**
+  - Closed `#24` `Oblivious` `nondet` scaling and `NormalNLL` `VectorLeaf` accuracy residuals: separated `det`/`nondet` stripe thresholds, added effective-NNZ LPT task weights, fixed `pool_cells > 64` build-wave slot bounds (`MAX_BUILD_WAVE_SLOTS = 256`), enabled `ParallelClassBatcher` for `Oblivious` `SeparateTrees`, and unified `NormalNLL` log-sigma Hessian floor (`NORMAL_NLL_LOG_SIGMA_HESS_FLOOR = 2.0` Fisher–Observed majorizer) with split-gain-consistent ancestor pooling.
+  - Accelerated EFB multiclass training, wide reservoir quantization, quantile leaf renewal, Poisson split/`exp` kernels, LambdaRank scaling, `ForceRowWise` deterministic merge, and cost-aware GBDT thread scaling.
+  - Unified 2-stripe and 4-stripe `ColWise` histogram accumulation across deterministic and non-deterministic paths with an L1d `Auto` threshold, added `ParallelClassBatcher` for barrier-bound `SeparateTrees` multi-class rounds, and wired isolated L0 AVX2/AVX-512 `vector_hist` kernels into `Oblivious` and `FlatTree` `VectorLeaf` trainers.
 - **Forest Kernel Weights, CART & Exact RF/ET (`arborsum-forest`):**
   - Replaced per-query sorting and serial CSR concatenation in `ForestLeafMembership::kernel_weights_into` with a two-level hierarchical bitset SPA (`KernelSpa`), dynamic work-stealing over 8-aligned query blocks, and parallel Pass-2 CSR scatter (`2.2×–2.5×` `1T` and `4.2×–6.1×` `14T` faster on `1k×8k, 200t`, `17.5×–20.9×` vs R `grf`).
   - Added work-proportional thread sizing (`hist_cart_node_threads` and `cart_one_shot_pool`) to single-tree Histogram CART (eliminating negative `0.95×` `14T` scaling on `4096×16`).
@@ -64,7 +74,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 
 - **Exact CART Parallel Scratch Bounds (`#22`, `arborsum-forest`):** Aligned Exact CART parallel scratch bounds and added work-proportional thread sizing.
+- **Oblivious Missing-Value `2^40` Cancellation & `pool_cells > 64` Bounds (`arborsum-gbdt`):** Eliminated in-place `+mb / -mb` catastrophic cancellation on `default_left = true` scans via `MissingLeftAddend` and expanded build-wave slot tracking to `MAX_BUILD_WAVE_SLOTS = 256` (`u16`) for deep `Oblivious(8)` pools.
+- **Subnormal Precision Guards (`arborsum-gbdt`, `arborsum-forest`):** Hardened `r2_score_slice` subnormal-weight normalization and fixed subnormal `1.0 / w_l` scaling in multiclass forest impurity gain functions.
 - **LambdaRank Numerical Formulation (`arborsum-gbdt`):** Corrected LambdaRank to exact 1× diagonal Hessian, Burges score-gap weighting, and `ln_1p` query normalization.
+- **Windows CI Portability & Bit-Exact JSON Float Roundtrip (`arborsum-core`, `arborsum-bench`):** Enabled `serde_json` `float_roundtrip` eliminating 1-ULP sub-halfway Markdown formatting drift across JSON deserialization, added portable Windows `.cmd` mock scripts, and resolved all Windows-only `clippy -D warnings` sites.
 - **Benchmark Harness Accuracy & Diagnostics (`arborsum-bench`):** Eliminated a `serde_json` 1-ULP midpoint test flake in `bench_v02`, accounted for upstream `shap` C++ `f32` interventional kernels while gating ArborSum `f64` efficiency, split XGBoost SHAP cover-calibration timing from pure explanation timing, and matched `normal-nll` topology to `Oblivious(6)` `VectorLeaf` against CatBoost `RMSEWithUncertainty`.
 
 ## [0.2.1] - 2026-12-20
