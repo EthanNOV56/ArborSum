@@ -21,7 +21,6 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::alloc::System;
-use std::sync::RwLock;
 
 use arborsum_core::binning::{BinMapperKind, BinMappers};
 use arborsum_core::config::{
@@ -52,9 +51,6 @@ struct CountingAllocator;
 static TRACKING: AtomicBool = AtomicBool::new(false);
 static ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
 static REALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
-/// Coordinates normal parallel tests (`read()`) with global allocation counting (`write()`),
-/// ensuring zero cross-test interference while still capturing all worker-thread allocations.
-static TEST_PHASE_LOCK: RwLock<()> = RwLock::new(());
 
 // SAFETY: Every method delegates directly to `std::alloc::System` with identical arguments
 // after updating lock-free atomic counters.
@@ -142,9 +138,7 @@ fn assert_gh64_bits_eq(label: &str, a: &[GradHessF64], b: &[GradHessF64]) {
 // 1. Gamma + GammaDeviance: FD (<= 1e-7), fail-closed y <= 0, 1T == NT
 // ============================================================================
 
-#[test]
 fn gamma_objective_and_metric_fd_validation_and_determinism() {
-    let _guard = TEST_PHASE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let pool1 = ThreadPool::new(1).unwrap();
     let pool4 = ThreadPool::new(4).unwrap();
     let det = det_cfg(101);
@@ -284,9 +278,7 @@ fn gamma_objective_and_metric_fd_validation_and_determinism() {
 // 2. MultiRMSE + MultiRmse: FD (<= 1e-7), 0-ULP scalar L2 parity, 1T == NT
 // ============================================================================
 
-#[test]
 fn multi_rmse_objective_and_metric_fd_and_determinism() {
-    let _guard = TEST_PHASE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let pool1 = ThreadPool::new(1).unwrap();
     let pool4 = ThreadPool::new(4).unwrap();
     let det = det_cfg(202);
@@ -461,9 +453,7 @@ fn independent_weighted_quantile_oracle(
     if w == 0.0 { 0.0 } else { w }
 }
 
-#[test]
 fn multi_quantile_objective_metric_fd_renewal_and_determinism() {
-    let _guard = TEST_PHASE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let pool1 = ThreadPool::new(1).unwrap();
     let pool4 = ThreadPool::new(4).unwrap();
     let det = det_cfg(303);
@@ -685,9 +675,7 @@ fn multi_quantile_objective_metric_fd_renewal_and_determinism() {
 // 4. NormalNLL + NormalNll: FD (<= 1e-7), clamping, Hessian floors, 1e-50..1e13
 // ============================================================================
 
-#[test]
 fn normal_nll_objective_metric_fd_stability_and_determinism() {
-    let _guard = TEST_PHASE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let pool1 = ThreadPool::new(1).unwrap();
     let pool4 = ThreadPool::new(4).unwrap();
     let det = det_cfg(404);
@@ -1627,9 +1615,7 @@ fn verify_oblivious_tree_against_oracle(
     }
 }
 
-#[test]
 fn independent_bruteforce_oblivious_level_split_oracle_scalar_and_vector() {
-    let _guard = TEST_PHASE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let pool1 = ThreadPool::new(1).unwrap();
     let pool4 = ThreadPool::new(4).unwrap();
     let det = det_cfg(505);
@@ -2122,9 +2108,7 @@ fn independent_bruteforce_oblivious_level_split_oracle_scalar_and_vector() {
 // 6. Vector-Leaf FlatTree & Oblivious MultiQuantile / NormalNLL / Softmax
 // ============================================================================
 
-#[test]
 fn vector_leaf_flattree_and_oblivious_all_v03_objectives() {
-    let _guard = TEST_PHASE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let pool4 = ThreadPool::new(4).unwrap();
     let det = det_cfg(606);
 
@@ -2739,9 +2723,7 @@ impl Metric for CustomAuxPairMetric {
     }
 }
 
-#[test]
 fn custom_objective_and_metric_substrate_hooks_contract() {
-    let _guard = TEST_PHASE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let pool = ThreadPool::new(2).unwrap();
     let det = det_cfg(707);
 
@@ -2837,10 +2819,8 @@ fn custom_objective_and_metric_substrate_hooks_contract() {
 // 8. 0-ULP 1T == 4T == 14T Determinism + CountingAllocator == 0 Hot-Loop Gate
 // ============================================================================
 
-#[test]
 fn zero_ulp_determinism_1t_4t_14t_and_zero_alloc_hot_loop() {
     // Exclusive lock guarantees no other test thread allocates during `TRACKING = true`.
-    let _write_guard = TEST_PHASE_LOCK.write().unwrap_or_else(|e| e.into_inner());
 
     let pool1 = ThreadPool::new(1).unwrap();
     let pool4 = ThreadPool::new(4).unwrap();
@@ -3159,9 +3139,7 @@ fn zero_ulp_determinism_1t_4t_14t_and_zero_alloc_hot_loop() {
     );
 }
 
-#[test]
 fn independent_bruteforce_vector_flattree_root_split_oracle_numerical_and_categorical() {
-    let _guard = TEST_PHASE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let pool4 = ThreadPool::new(4).unwrap();
     let det = det_cfg(909);
 
@@ -3331,9 +3309,7 @@ fn mean_normal_nll(y: &[f64], raw_preds: &[f64]) -> f64 {
     sum / (n as f64)
 }
 
-#[test]
 fn normal_nll_oblivious_vector_leaf_matches_separate_trees_and_scale_equivariance() {
-    let _guard = TEST_PHASE_LOCK.read().unwrap();
     let n_train = 4_000usize;
     let n_test = 1_000usize;
     let n_total = n_train + n_test;
@@ -3572,9 +3548,7 @@ fn normal_nll_oblivious_vector_leaf_matches_separate_trees_and_scale_equivarianc
     }
 }
 
-#[test]
 fn oblivious_depth_8_pool_cells_gt_64_and_branch2_bundle_det_parity() {
-    let _guard = TEST_PHASE_LOCK.read().unwrap();
     let pool1 = ThreadPool::new(1).unwrap();
     let pool4 = ThreadPool::new(4).unwrap();
 
@@ -3827,9 +3801,7 @@ fn make_multiclass_labels_from_signal(sig: &[f64], k: usize) -> Vec<f32> {
         .collect()
 }
 
-#[test]
 fn oblivious_separate_trees_zero_ulp_1t_2t_7t_16t_k3_k7_k20_nan18_efb() {
-    let _guard = TEST_PHASE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let n_rows = 2_400usize;
     let n_eval = 256usize;
     let n_dense = 12usize;
@@ -3977,9 +3949,7 @@ fn oblivious_separate_trees_zero_ulp_1t_2t_7t_16t_k3_k7_k20_nan18_efb() {
     }
 }
 
-#[test]
 fn oblivious_separate_trees_parallel_class_batcher_zero_alloc_hot_loop() {
-    let _write_guard = TEST_PHASE_LOCK.write().unwrap_or_else(|e| e.into_inner());
     let n_rows = 2_048usize;
     let n_dense = 8usize;
     let n_sparse = 8usize;
@@ -4084,9 +4054,7 @@ fn oblivious_separate_trees_parallel_class_batcher_zero_alloc_hot_loop() {
 // WP-6B-1: Oblivious VectorLeaf + NaN Fused SIMD Split-Scan & 2^40 Cancellation Fix
 // ============================================================================
 
-#[test]
 fn wp6b1_oblivious_vector_nan18_oracle_cancellation_and_determinism() {
-    let _guard = TEST_PHASE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let pool1 = ThreadPool::new(1).unwrap();
     let pool4 = ThreadPool::new(4).unwrap();
     let pool14 = ThreadPool::new(14).unwrap();
@@ -4464,9 +4432,7 @@ fn wp6b1_oblivious_vector_nan18_oracle_cancellation_and_determinism() {
     }
 }
 
-#[test]
 fn wp6b1_oblivious_vector_nan18_zero_alloc_hot_loop() {
-    let _write_guard = TEST_PHASE_LOCK.write().unwrap_or_else(|e| e.into_inner());
     let n_rows = 1_024usize;
     let n_dense = 8usize;
     let n_sparse = 4usize;
@@ -4528,4 +4494,25 @@ fn wp6b1_oblivious_vector_nan18_zero_alloc_hot_loop() {
             "WP-6B-1 Oblivious(6) VectorLeaf NaN18 K={k} hot loop allocated (alloc={allocs}, realloc={reallocs})"
         );
     }
+}
+
+/// Single #[test] entry point in this #[global_allocator] binary so libtest never
+/// spawns or tears down concurrent test-runner threads while CountingAllocator is tracking.
+#[test]
+fn v03_oblivious_vector_oracle_and_zero_alloc_suite() {
+    gamma_objective_and_metric_fd_validation_and_determinism();
+    multi_rmse_objective_and_metric_fd_and_determinism();
+    multi_quantile_objective_metric_fd_renewal_and_determinism();
+    normal_nll_objective_metric_fd_stability_and_determinism();
+    independent_bruteforce_oblivious_level_split_oracle_scalar_and_vector();
+    vector_leaf_flattree_and_oblivious_all_v03_objectives();
+    custom_objective_and_metric_substrate_hooks_contract();
+    zero_ulp_determinism_1t_4t_14t_and_zero_alloc_hot_loop();
+    independent_bruteforce_vector_flattree_root_split_oracle_numerical_and_categorical();
+    normal_nll_oblivious_vector_leaf_matches_separate_trees_and_scale_equivariance();
+    oblivious_depth_8_pool_cells_gt_64_and_branch2_bundle_det_parity();
+    oblivious_separate_trees_zero_ulp_1t_2t_7t_16t_k3_k7_k20_nan18_efb();
+    oblivious_separate_trees_parallel_class_batcher_zero_alloc_hot_loop();
+    wp6b1_oblivious_vector_nan18_oracle_cancellation_and_determinism();
+    wp6b1_oblivious_vector_nan18_zero_alloc_hot_loop();
 }

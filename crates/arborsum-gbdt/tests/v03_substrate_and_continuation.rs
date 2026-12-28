@@ -33,7 +33,6 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::alloc::System;
-use std::sync::RwLock;
 
 use arborsum_core::config::{
     BoostingConfig, DartConfig, DeterminismConfig, GossConfig, GradHessPrecision,
@@ -59,7 +58,6 @@ struct CountingAllocator;
 static TRACKING: AtomicBool = AtomicBool::new(false);
 static ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
 static REALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
-static TEST_PHASE_LOCK: RwLock<()> = RwLock::new(());
 
 // SAFETY: Every method delegates directly to `std::alloc::System` with identical arguments
 // after updating lock-free atomic counters.
@@ -364,9 +362,7 @@ fn assert_models_bit_exact(orig: &GbdtModel, other: &GbdtModel, label: &str) {
 // 1. #20 FitOptions::with_train_rows & EvalFeatures::QuantizedSubset Oracle
 // ============================================================================
 
-#[test]
 fn train_rows_and_quantized_subset_match_slice_rows_0_ulp_and_fail_closed() {
-    let _guard = TEST_PHASE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let ds = build_mixed_dataset(360, 0xC2B_0001);
     let view = RowMajorView::try_new(&ds.x_f32, ds.n_rows, ds.n_cols).unwrap();
 
@@ -733,9 +729,7 @@ fn train_rows_and_quantized_subset_match_slice_rows_0_ulp_and_fail_closed() {
 // 2. #20 GbdtBooster::fit_continue (`50 + 50 == 100` 0-ULP + Fail-Closed)
 // ============================================================================
 
-#[test]
 fn fit_continue_50_plus_50_equals_100_0_ulp_across_all_modes_and_fail_closed() {
-    let _guard = TEST_PHASE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let ds = build_mixed_dataset(260, 0xC2B_0002);
     let view = RowMajorView::try_new(&ds.x_f32, ds.n_rows, ds.n_cols).unwrap();
     let pool4 = ThreadPool::new(4).unwrap();
@@ -1167,9 +1161,7 @@ fn fit_continue_50_plus_50_equals_100_0_ulp_across_all_modes_and_fail_closed() {
 // 3. #20 GbdtModel::predict_leaf_matrix_* & predict_block_with_range_*
 // ============================================================================
 
-#[test]
 fn gbdt_model_leaf_matrix_and_range_predict_oracles_and_zero_alloc() {
-    let _guard = TEST_PHASE_LOCK.write().unwrap_or_else(|e| e.into_inner());
     let ds = build_mixed_dataset(200, 0xC2B_0003);
     let view_f32 = RowMajorView::try_new(&ds.x_f32, ds.n_rows, ds.n_cols).unwrap();
     let view_f64 = RowMajorView::try_new(&ds.x_f64, ds.n_rows, ds.n_cols).unwrap();
@@ -1738,9 +1730,7 @@ impl Metric for RankWeightedSortingMetric {
     }
 }
 
-#[test]
 fn custom_objective_fail_closed_eval_guard_zero_alloc_and_fit_continue() {
-    let _guard = TEST_PHASE_LOCK.write().unwrap_or_else(|e| e.into_inner());
     let ds = build_mixed_dataset(220, 0xC2B_0004);
     let view = RowMajorView::try_new(&ds.x_f32, ds.n_rows, ds.n_cols).unwrap();
     let pool1 = ThreadPool::new(1).unwrap();
@@ -1997,9 +1987,7 @@ fn custom_objective_fail_closed_eval_guard_zero_alloc_and_fit_continue() {
 // 5. GBDT `.arbor` v3 & JSON v3 Codecs + v1/v2 Backward-Compat + Interop
 // ============================================================================
 
-#[test]
 fn gbdt_v3_codecs_roundtrip_v1_v2_backward_compat_and_interop() {
-    let _guard = TEST_PHASE_LOCK.read().unwrap_or_else(|e| e.into_inner());
     assert_eq!(GBDT_SECTION_VERSION, 3);
     assert_eq!(GBDT_MODEL_JSON_VERSION, 3);
 
@@ -2317,4 +2305,15 @@ fn gbdt_v3_codecs_roundtrip_v1_v2_backward_compat_and_interop() {
         encode_arbor_with_gbdt_section(legacy_model.ensemble(), Some(sec3_v1.as_slice()));
     let dec_v1_bin = GbdtModel::from_arbor_bytes(&v1_arbor).unwrap();
     assert_models_bit_exact(&legacy_model, &dec_v1_bin, "legacy binary v1 decode");
+}
+
+/// Single #[test] entry point in this #[global_allocator] binary so libtest never
+/// spawns or tears down concurrent test-runner threads while CountingAllocator is tracking.
+#[test]
+fn v03_substrate_continuation_and_zero_alloc_suite() {
+    train_rows_and_quantized_subset_match_slice_rows_0_ulp_and_fail_closed();
+    fit_continue_50_plus_50_equals_100_0_ulp_across_all_modes_and_fail_closed();
+    gbdt_model_leaf_matrix_and_range_predict_oracles_and_zero_alloc();
+    custom_objective_fail_closed_eval_guard_zero_alloc_and_fit_continue();
+    gbdt_v3_codecs_roundtrip_v1_v2_backward_compat_and_interop();
 }

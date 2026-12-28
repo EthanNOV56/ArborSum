@@ -34,14 +34,12 @@ mod counting_alloc {
     use core::alloc::{GlobalAlloc, Layout};
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::alloc::System;
-    use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
     pub(super) struct CountingAllocator;
 
     static TRACKING: AtomicBool = AtomicBool::new(false);
     static ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
     static REALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
-    static ALLOC_LOCK: RwLock<()> = RwLock::new(());
 
     // SAFETY: Delegates directly to `std::alloc::System` with identical arguments after updating
     // lock-free atomic allocation counters.
@@ -79,14 +77,6 @@ mod counting_alloc {
     #[global_allocator]
     static GLOBAL: CountingAllocator = CountingAllocator;
 
-    pub(super) fn shared_guard() -> RwLockReadGuard<'static, ()> {
-        ALLOC_LOCK.read().unwrap_or_else(|e| e.into_inner())
-    }
-
-    pub(super) fn exclusive_guard() -> RwLockWriteGuard<'static, ()> {
-        ALLOC_LOCK.write().unwrap_or_else(|e| e.into_inner())
-    }
-
     pub(super) fn reset_and_start() {
         ALLOC_CALLS.store(0, Ordering::SeqCst);
         REALLOC_CALLS.store(0, Ordering::SeqCst);
@@ -100,10 +90,6 @@ mod counting_alloc {
             REALLOC_CALLS.load(Ordering::SeqCst),
         )
     }
-}
-
-fn shared_test_guard() -> impl Drop {
-    counting_alloc::shared_guard()
 }
 
 fn lcg_next(state: &mut u64) -> f64 {
@@ -271,9 +257,7 @@ fn verify_huygens_split_gains(
 // #4 (Forest): Native f64 targets, weights, precision, invariance & determinism
 // =========================================================================
 
-#[test]
 fn f64_offset_1e13_invariance_cart_and_rf_with_oob() {
-    let _guard = shared_test_guard();
     const N: usize = 4096;
     const COLS: usize = 6;
     let (x, y_raw) = make_reg_data_f64(N, COLS, 0x4401);
@@ -390,9 +374,7 @@ fn f64_offset_1e13_invariance_cart_and_rf_with_oob() {
     );
 }
 
-#[test]
 fn f64_micro_scale_1e_9_and_1e_50_equivariance() {
-    let _guard = shared_test_guard();
     let (x, y_unit) = make_reg_data_f64(512, 4, 0x5502);
     let view = RowMajorView::try_new(&x, 512, 4).unwrap();
 
@@ -451,9 +433,7 @@ fn f64_micro_scale_1e_9_and_1e_50_equivariance() {
     }
 }
 
-#[test]
 fn f64_extreme_weights_rejection_and_deep_tree_stability() {
-    let _guard = shared_test_guard();
     let (x, y) = make_reg_data_f64(256, 4, 0x6603);
     let view = RowMajorView::try_new(&x, 256, 4).unwrap();
     let block = RowBlockView::from(view);
@@ -585,9 +565,7 @@ fn f64_extreme_weights_rejection_and_deep_tree_stability() {
     }
 }
 
-#[test]
 fn f64_integer_weight_equals_row_replicated_cart_reg_bin_and_multiclass() {
-    let _guard = shared_test_guard();
     let n_base = 80usize;
     let n_cols = 4usize;
     let mut rng = 0x7704u64;
@@ -729,9 +707,7 @@ fn f64_integer_weight_equals_row_replicated_cart_reg_bin_and_multiclass() {
     );
 }
 
-#[test]
 fn f64_zero_ulp_1t_vs_4t_determinism_rf_and_et() {
-    let _guard = shared_test_guard();
     let (x, y_reg) = make_reg_data_f64(320, 6, 0x8805);
     let (_, y_clf) = make_clf_data_f64(320, 6, 3, 0x8805);
     let w: Vec<f64> = (0..320).map(|i| 0.5 + (i % 5) as f64 * 0.35).collect();
@@ -849,9 +825,7 @@ fn f64_zero_ulp_1t_vs_4t_determinism_rf_and_et() {
 // #17 (Forest): Pool-free sequential prediction across all 7 models & 7 layouts
 // =========================================================================
 
-#[test]
 fn seq_predict_zero_ulp_parity_all_seven_models_and_layouts() {
-    let _guard = shared_test_guard();
     let n_rows = 96usize;
     let n_cols = 4usize;
     let (x64, y_reg) = make_reg_data_f64(n_rows, n_cols, 0x1717);
@@ -1136,9 +1110,7 @@ fn seq_predict_zero_ulp_parity_all_seven_models_and_layouts() {
 // #18.1: max_depth = Some(0..=64) across all 4 families (reject Some(65))
 // =========================================================================
 
-#[test]
 fn parity_18_1_max_depth_zero_and_65_rejection() {
-    let _guard = shared_test_guard();
     let (x, y_reg) = make_reg_data_f64(64, 3, 0x1801);
     let (_, y_clf) = make_clf_data_f64(64, 3, 2, 0x1801);
     let view = RowMajorView::try_new(&x, 64, 3).unwrap();
@@ -1265,9 +1237,7 @@ fn parity_18_1_max_depth_zero_and_65_rejection() {
 // #18.2: !bootstrap OOB & 0-OOB NaN semantics
 // =========================================================================
 
-#[test]
 fn parity_18_2_non_bootstrap_oob_and_zero_oob_nan() {
-    let _guard = shared_test_guard();
     let (x, y_reg) = make_reg_data_f64(128, 4, 0x1802);
     let (_, y_clf) = make_clf_data_f64(128, 4, 3, 0x1802);
     let view = RowMajorView::try_new(&x, 128, 4).unwrap();
@@ -1396,9 +1366,7 @@ fn parity_18_2_non_bootstrap_oob_and_zero_oob_nan() {
 // #18.3a & #18.3b: Single-class binary folds & opt-in soft_binary_targets
 // =========================================================================
 
-#[test]
 fn parity_18_3_single_class_binary_and_soft_binary_targets() {
-    let _guard = shared_test_guard();
     let (x, _) = make_reg_data_f64(48, 3, 0x1803);
     let view = RowMajorView::try_new(&x, 48, 3).unwrap();
     let all_zero = vec![0.0_f64; 48];
@@ -1572,9 +1540,7 @@ fn parity_18_3_single_class_binary_and_soft_binary_targets() {
 // #18.4: ClassificationCriterion::EntropyLn exact ln(2) scaling
 // =========================================================================
 
-#[test]
 fn parity_18_4_entropy_ln_exact_ln2_scaling() {
-    let _guard = shared_test_guard();
     let ln2 = std::f64::consts::LN_2;
 
     let h2 = binary_weighted_entropy(3.5, 10.0);
@@ -1658,9 +1624,7 @@ fn parity_18_4_entropy_ln_exact_ln2_scaling() {
 // #18.5: Opt-in zero_gain_balanced_tiebreak (2D XOR & constant guards)
 // =========================================================================
 
-#[test]
 fn parity_18_5_zero_gain_balanced_tiebreak_xor_and_constant_guards() {
-    let _guard = shared_test_guard();
     let x_xor = vec![0.0_f64, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0];
     let y_xor = vec![0.0_f64, 1.0, 1.0, 0.0];
     let view = RowMajorView::try_new(&x_xor, 4, 2).unwrap();
@@ -1777,9 +1741,7 @@ fn parity_18_5_zero_gain_balanced_tiebreak_xor_and_constant_guards() {
 // #18.6 & #18.7: node_impurities, fit_*_with_pool, into_ensemble across all 7 families
 // =========================================================================
 
-#[test]
 fn parity_18_6_and_18_7_impurities_with_pool_and_into_ensemble() {
-    let _guard = shared_test_guard();
     let (x, y_reg) = make_reg_data_f64(128, 4, 0x1867);
     let (_, y_clf) = make_clf_data_f64(128, 4, 3, 0x1867);
     let view = RowMajorView::try_new(&x, 128, 4).unwrap();
@@ -1976,9 +1938,7 @@ fn parity_18_6_and_18_7_impurities_with_pool_and_into_ensemble() {
     assert_eq!(iso_a.into_ensemble().num_trees(), 8);
 }
 
-#[test]
 fn audit_p0_1_f32_leaf_membership_zero_ulp_parity_and_pure_constant_leaf_impurity() {
-    let _guard = shared_test_guard();
     let n_rows = 128usize;
     let n_cols = 4usize;
     let (x, y_reg_raw) = make_reg_data_f64(n_rows, n_cols, 0xA001);
@@ -2456,9 +2416,7 @@ fn independent_oracle_best_depth1_split(
     best
 }
 
-#[test]
 fn multiclass_hist_missing_independent_scalar_oracle_k2_k3_k7_k32() {
-    let _guard = shared_test_guard();
     let pool = ThreadPool::new(2).unwrap();
     let bin_cfg = BinningConfig {
         max_bin: 32,
@@ -2577,9 +2535,7 @@ fn multiclass_hist_missing_independent_scalar_oracle_k2_k3_k7_k32() {
     }
 }
 
-#[test]
 fn multiclass_hist_rf_and_et_missing_nan_zero_ulp_determinism_k2_k3_k7_k32() {
-    let _guard = shared_test_guard();
     for &k in &[2usize, 3, 7, 32] {
         let n_rows = if k == 32 { 384 } else { 256 };
         let (x, y, kinds) =
@@ -2695,9 +2651,7 @@ fn multiclass_hist_rf_and_et_missing_nan_zero_ulp_determinism_k2_k3_k7_k32() {
     }
 }
 
-#[test]
 fn multiclass_hist_missing_adversarial_weight_scales_1e_50_1e13_and_subnormals() {
-    let _guard = shared_test_guard();
     for &k in &[3usize, 7, 32] {
         let n_rows = if k == 32 { 320 } else { 224 };
         let (x, y, kinds) =
@@ -2979,9 +2933,7 @@ fn make_k_class_data_f64(
     (x, y)
 }
 
-#[test]
 fn multiclass_predict_proba_independent_naive_scalar_oracle_all_layouts_and_threads() {
-    let _guard = shared_test_guard();
     let pool1 = ThreadPool::new(1).unwrap();
     let pool4 = ThreadPool::new(4).unwrap();
     let pool14 = ThreadPool::new(14).unwrap();
@@ -3209,9 +3161,7 @@ fn multiclass_predict_proba_independent_naive_scalar_oracle_all_layouts_and_thre
     }
 }
 
-#[test]
 fn multiclass_predict_proba_zero_alloc_counting_allocator_gate() {
-    let _exclusive = counting_alloc::exclusive_guard();
     let pool1 = ThreadPool::new(1).unwrap();
     let pool4 = ThreadPool::new(4).unwrap();
     pool1.broadcast(|_, _| {});
@@ -3308,9 +3258,7 @@ fn assert_sparse_kw_bit_eq(a: &SparseKernelWeights, b: &SparseKernelWeights, lab
     }
 }
 
-#[test]
 fn wp6b4_kernel_weights_workspace_zero_ulp_parity_all_layouts_batches_and_rollback() {
-    let _guard = shared_test_guard();
     let pool1 = ThreadPool::new(1).unwrap();
     let pool4 = ThreadPool::new(4).unwrap();
 
@@ -3575,4 +3523,29 @@ fn wp6b4_kernel_weights_workspace_zero_ulp_parity_all_layouts_batches_and_rollba
         assert!(out_mc_ws.indices().is_empty());
         assert!(out_mc_ws.values().is_empty());
     }
+}
+
+/// Single #[test] entry point in this #[global_allocator] binary so libtest never
+/// spawns or tears down concurrent test-runner threads while CountingAllocator is tracking.
+#[test]
+fn forest_f64_parity_and_zero_alloc_suite() {
+    f64_offset_1e13_invariance_cart_and_rf_with_oob();
+    f64_micro_scale_1e_9_and_1e_50_equivariance();
+    f64_extreme_weights_rejection_and_deep_tree_stability();
+    f64_integer_weight_equals_row_replicated_cart_reg_bin_and_multiclass();
+    f64_zero_ulp_1t_vs_4t_determinism_rf_and_et();
+    seq_predict_zero_ulp_parity_all_seven_models_and_layouts();
+    parity_18_1_max_depth_zero_and_65_rejection();
+    parity_18_2_non_bootstrap_oob_and_zero_oob_nan();
+    parity_18_3_single_class_binary_and_soft_binary_targets();
+    parity_18_4_entropy_ln_exact_ln2_scaling();
+    parity_18_5_zero_gain_balanced_tiebreak_xor_and_constant_guards();
+    parity_18_6_and_18_7_impurities_with_pool_and_into_ensemble();
+    audit_p0_1_f32_leaf_membership_zero_ulp_parity_and_pure_constant_leaf_impurity();
+    multiclass_hist_missing_independent_scalar_oracle_k2_k3_k7_k32();
+    multiclass_hist_rf_and_et_missing_nan_zero_ulp_determinism_k2_k3_k7_k32();
+    multiclass_hist_missing_adversarial_weight_scales_1e_50_1e13_and_subnormals();
+    multiclass_predict_proba_independent_naive_scalar_oracle_all_layouts_and_threads();
+    multiclass_predict_proba_zero_alloc_counting_allocator_gate();
+    wp6b4_kernel_weights_workspace_zero_ulp_parity_all_layouts_batches_and_rollback();
 }

@@ -31,7 +31,6 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::cmp::Ordering as CmpOrdering;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::alloc::System;
-use std::sync::RwLock;
 
 use arborsum_core::{
     ArborError, ColMajorView, CsrView, FeatureKind, FloatSlice, RowBlockView, RowMajorView,
@@ -48,10 +47,6 @@ struct CountingAllocator;
 static TRACKING: AtomicBool = AtomicBool::new(false);
 static ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
 static REALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
-
-/// Serializes the `CountingAllocator` zero-alloc test against sibling parallel `#[test]` threads
-/// so background test threads cannot perturb global allocation counters while `TRACKING` is active.
-static ALLOC_TEST_GATE: RwLock<()> = RwLock::new(());
 
 // SAFETY: Every method forwards identical arguments directly to `std::alloc::System` after
 // updating lock-free atomic counters.
@@ -675,10 +670,7 @@ fn assert_flat_tree_matches_brute(
 // 1. P0 Bug #22 Reproduction: `p < T` (e.g. p=8, T=9/14/16; p=1..4, T=8)
 // ============================================================================
 
-#[test]
 fn issue_22_p_lt_threads_multi_depth_cart_and_1tree_rf_zero_ulp() {
-    let _guard = ALLOC_TEST_GATE.read().unwrap_or_else(|e| e.into_inner());
-
     // 4,096 rows x 8 cols guarantees active_t = 8 at root for Regression and Classification,
     // tapering 8 -> 5 -> 3 -> 2 -> 1 down the tree levels while T = 9, 14, 16, 72 > p = 8.
     let n_rows = 4_096usize;
@@ -970,10 +962,7 @@ fn issue_22_p_lt_threads_multi_depth_cart_and_1tree_rf_zero_ulp() {
 // 2. P0 Bug #22 Reproduction: `T = 72 > 64` (Workers 64..72 Active & Tapering)
 // ============================================================================
 
-#[test]
 fn issue_22_gt_64_threads_t72_no_worker_truncation_or_stale_leak() {
-    let _guard = ALLOC_TEST_GATE.read().unwrap_or_else(|e| e.into_inner());
-
     let pool1 = ThreadPool::new(1).unwrap();
     let pool14 = ThreadPool::new(14).unwrap();
     let pool64 = ThreadPool::new(64).unwrap();
@@ -1114,10 +1103,7 @@ fn issue_22_gt_64_threads_t72_no_worker_truncation_or_stale_leak() {
 // 3. Independent Brute-Force Scalar Recursive CART Oracle Parity (1T..72T)
 // ============================================================================
 
-#[test]
 fn independent_brute_force_cart_oracle_matches_across_views_and_thread_counts() {
-    let _guard = ALLOC_TEST_GATE.read().unwrap_or_else(|e| e.into_inner());
-
     // Use 320 rows (> MIN_PARALLEL_CART_NODE_SAMPLES = 256) x 10 cols with NaNs, ties, and weights
     // so multi-threaded parallel CART (`EntropyLn` K=4 => active_t = 10 on T >= 10) is exercised
     // directly against the unpruned brute-force recursive scalar oracle!
@@ -1326,10 +1312,7 @@ fn independent_brute_force_cart_oracle_matches_across_views_and_thread_counts() 
 //    Constant / All-NaN Columns, Categorical + Numerical, `±inf` Rejection)
 // ============================================================================
 
-#[test]
 fn adversarial_numerical_vectors_and_constant_nan_columns_1t_eq_nt() {
-    let _guard = ALLOC_TEST_GATE.read().unwrap_or_else(|e| e.into_inner());
-
     let pool1 = ThreadPool::new(1).unwrap();
     let pool9 = ThreadPool::new(9).unwrap();
     let pool14 = ThreadPool::new(14).unwrap();
@@ -1490,10 +1473,7 @@ fn adversarial_numerical_vectors_and_constant_nan_columns_1t_eq_nt() {
 // 5. CountingAllocator == 0 & Cross-Pool Reuse Torture on ExactForestWorkspace
 // ============================================================================
 
-#[test]
 fn exact_forest_workspace_zero_alloc_across_72t_to_1t_pool_switches() {
-    let _exclusive = ALLOC_TEST_GATE.write().unwrap_or_else(|e| e.into_inner());
-
     let pool1 = ThreadPool::new(1).unwrap();
     let pool4 = ThreadPool::new(4).unwrap();
     let pool9 = ThreadPool::new(9).unwrap();
@@ -1671,10 +1651,7 @@ fn exact_forest_workspace_zero_alloc_across_72t_to_1t_pool_switches() {
 //    Weighted & Unweighted, Ties, NaN Missingness, Categorical `m > 8`
 // ============================================================================
 
-#[test]
 fn exact_entropy_and_entropy_ln_independent_oracle_k2_k3_k4_k7_k16() {
-    let _guard = ALLOC_TEST_GATE.read().unwrap_or_else(|e| e.into_inner());
-
     let pool1 = ThreadPool::new(1).unwrap();
     let pool4 = ThreadPool::new(4).unwrap();
     let pool14 = ThreadPool::new(14).unwrap();
@@ -1897,10 +1874,7 @@ fn exact_entropy_and_entropy_ln_independent_oracle_k2_k3_k4_k7_k16() {
 //    Exact-Tie Survivor Replay, `0`-ULP `1T == NT`
 // ============================================================================
 
-#[test]
 fn exact_entropy_adversarial_weight_scales_subnormals_and_2p40_cancellation_oracle() {
-    let _guard = ALLOC_TEST_GATE.read().unwrap_or_else(|e| e.into_inner());
-
     let pool1 = ThreadPool::new(1).unwrap();
     let pool14 = ThreadPool::new(14).unwrap();
 
@@ -2258,10 +2232,7 @@ fn exact_entropy_adversarial_weight_scales_subnormals_and_2p40_cancellation_orac
 //    across Unweighted (`K=2, K=16`) and Weighted (`K=7`, `2^40` + Cat + NaN)
 // ============================================================================
 
-#[test]
 fn exact_entropy_workspace_zero_alloc_weighted_unweighted_k2_k4_k16() {
-    let _exclusive = ALLOC_TEST_GATE.write().unwrap_or_else(|e| e.into_inner());
-
     let pool1 = ThreadPool::new(1).unwrap();
     let pool4 = ThreadPool::new(4).unwrap();
     let pool14 = ThreadPool::new(14).unwrap();
@@ -2424,4 +2395,18 @@ fn exact_entropy_workspace_zero_alloc_weighted_unweighted_k2_k4_k16() {
         assert_eq!(l1, l14);
         assert!(l1 >= 8);
     }
+}
+
+/// Single #[test] entry point in this #[global_allocator] binary so libtest never
+/// spawns or tears down concurrent test-runner threads while CountingAllocator is tracking.
+#[test]
+fn exact_cart_parallel_oracle_and_zero_alloc_suite() {
+    issue_22_p_lt_threads_multi_depth_cart_and_1tree_rf_zero_ulp();
+    issue_22_gt_64_threads_t72_no_worker_truncation_or_stale_leak();
+    independent_brute_force_cart_oracle_matches_across_views_and_thread_counts();
+    adversarial_numerical_vectors_and_constant_nan_columns_1t_eq_nt();
+    exact_forest_workspace_zero_alloc_across_72t_to_1t_pool_switches();
+    exact_entropy_and_entropy_ln_independent_oracle_k2_k3_k4_k7_k16();
+    exact_entropy_adversarial_weight_scales_subnormals_and_2p40_cancellation_oracle();
+    exact_entropy_workspace_zero_alloc_weighted_unweighted_k2_k4_k16();
 }

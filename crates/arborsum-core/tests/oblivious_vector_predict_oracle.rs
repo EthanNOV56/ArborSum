@@ -28,14 +28,12 @@ mod counting_alloc {
     use core::alloc::{GlobalAlloc, Layout};
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::alloc::System;
-    use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
     pub(super) struct CountingAllocator;
 
     static TRACKING: AtomicBool = AtomicBool::new(false);
     static ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
     static REALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
-    static ALLOC_LOCK: RwLock<()> = RwLock::new(());
 
     // SAFETY: Every method delegates directly to `std::alloc::System` with identical arguments
     // after updating lock-free atomic counters.
@@ -73,14 +71,6 @@ mod counting_alloc {
     #[global_allocator]
     static GLOBAL: CountingAllocator = CountingAllocator;
 
-    pub(super) fn shared_guard() -> RwLockReadGuard<'static, ()> {
-        ALLOC_LOCK.read().unwrap_or_else(|e| e.into_inner())
-    }
-
-    pub(super) fn exclusive_guard() -> RwLockWriteGuard<'static, ()> {
-        ALLOC_LOCK.write().unwrap_or_else(|e| e.into_inner())
-    }
-
     pub(super) fn reset_and_start() {
         ALLOC_CALLS.store(0, Ordering::SeqCst);
         REALLOC_CALLS.store(0, Ordering::SeqCst);
@@ -94,22 +84,6 @@ mod counting_alloc {
             REALLOC_CALLS.load(Ordering::SeqCst),
         )
     }
-}
-
-#[cfg(not(miri))]
-fn shared_test_guard() -> impl Drop {
-    counting_alloc::shared_guard()
-}
-
-#[cfg(miri)]
-struct NoopGuard;
-#[cfg(miri)]
-impl Drop for NoopGuard {
-    fn drop(&mut self) {}
-}
-#[cfg(miri)]
-fn shared_test_guard() -> NoopGuard {
-    NoopGuard
 }
 
 /// Independent safe scalar oracle computing the MSB-first leaf ID of an [`ObliviousTree`].
@@ -598,9 +572,7 @@ fn build_vector_flat_tree(
 /// scalar + classic multi-output + vector-leaf modes, all 4 `PostTransform`s, all 6 `RowBlockView`
 /// layouts (including strided `ColMajor` with `±inf` padding), `0`-ULP `single == seq == 1T ==
 /// 4T == 14T == oracle`, AND `0`-ULP parity against `to_flat_tree()` conversion!
-#[test]
 fn oblivious_all_depths_dims_layouts_and_threads_zero_ulp_oracle() {
-    let _guard = shared_test_guard();
     let mut rng = Xoshiro256PlusPlus::from_seed(0x0B11_F105_0000_0001_u64);
     const N_COLS: usize = 12;
     let thresholds = vec![
@@ -881,9 +853,7 @@ fn oblivious_all_depths_dims_layouts_and_threads_zero_ulp_oracle() {
 /// `ZERO_AS_MISSING`, `CAT_RIGHT_BITSET`), adversarial `f32`/`f64` Galois narrowing boundaries
 /// (`1e-50..1e13`, subnormals, `-0.0`, `+inf` thresholds, all-`NaN` columns), empty symmetric cells,
 /// and deterministic earliest-row `±inf` & fractional-categorical error reporting!
-#[test]
 fn oblivious_adversarial_flags_narrowing_and_errors_oracle() {
-    let _guard = shared_test_guard();
     let pool1 = ThreadPool::new(1).unwrap();
     let pool4 = ThreadPool::new(if cfg!(miri) { 2 } else { 4 }).unwrap();
 
@@ -1209,9 +1179,7 @@ fn oblivious_adversarial_flags_narrowing_and_errors_oracle() {
 /// Verifies vector-leaf `FlatTree` (`K in {2, 4, 7}`) across depths `0..=10`, categorical +
 /// numerical trees, all 6 `RowBlockView` layouts (including strided & wide `ColMajor`), and
 /// `0`-ULP `single == seq == 1T == 4T == 14T == oracle`.
-#[test]
 fn vector_leaf_flat_tree_all_dims_depths_layouts_and_threads_zero_ulp_oracle() {
-    let _guard = shared_test_guard();
     let mut rng = Xoshiro256PlusPlus::from_seed(0xF1A7_7EC7_0000_0003_u64);
     let pool1 = ThreadPool::new(1).unwrap();
     let pool4 = ThreadPool::new(if cfg!(miri) { 2 } else { 4 }).unwrap();
@@ -1383,9 +1351,7 @@ fn vector_leaf_flat_tree_all_dims_depths_layouts_and_threads_zero_ulp_oracle() {
 /// `TreeEnsemble::predict_block_with_range_{seq_,}into` across `Flat` (scalar & vector-leaf)
 /// and `Oblivious` (scalar & vector-leaf), matching `to_flat_tree()` and `truncate_trees(k)`
 /// to `0` ULP!
-#[test]
 fn issue20_predict_leaf_matrix_and_range_zero_ulp_oracle() {
-    let _guard = shared_test_guard();
     let mut rng = Xoshiro256PlusPlus::from_seed(0x0020_1EAF_2A96_0004_u64);
     let pool1 = ThreadPool::new(1).unwrap();
     let pool4 = ThreadPool::new(if cfg!(miri) { 2 } else { 4 }).unwrap();
@@ -1733,9 +1699,7 @@ fn issue20_predict_leaf_matrix_and_range_zero_ulp_oracle() {
 /// `ObliviousTree`, vector-leaf `FlatTree`, `predict_leaf_matrix_*`, and
 /// `predict_block_with_range_*` sequential & parallel hot paths!
 #[cfg(not(miri))]
-#[test]
 fn oblivious_vector_and_issue20_zero_alloc_gate() {
-    let _guard = counting_alloc::exclusive_guard();
     let mut rng = Xoshiro256PlusPlus::from_seed(0x0000_0000_A110_C005_u64);
     const N_COLS: usize = 16;
     const N_ROWS: usize = 520;
@@ -1893,9 +1857,7 @@ fn oblivious_vector_and_issue20_zero_alloc_gate() {
     );
 }
 
-#[test]
 fn predict_leaf_matrix_batched_transpose_all_layouts_and_counts_zero_ulp_oracle() {
-    let _guard = shared_test_guard();
     let mut rng = Xoshiro256PlusPlus::from_seed(0x0024_1EA7_F001);
     const N_COLS: usize = 12;
     #[cfg(miri)]
@@ -2068,9 +2030,7 @@ fn predict_leaf_matrix_batched_transpose_all_layouts_and_counts_zero_ulp_oracle(
 /// `Softmax` (`K in {1, 3, 4, 7, 20, 35}`, extreme logits, `raw_margin in {true, false}`, all
 /// 6 `RowBlockView`s, `Oblivious == to_flat_tree()`), mutator invalidation, and 100-call
 /// post-warmup `CountingAllocator == (0, 0)` across `B in {8, 16, 32, 64, 520}`.
-#[test]
 fn wp6b2_oblivious_fused_softmax_plan_invalidation_and_zero_alloc_oracle() {
-    let _guard = shared_test_guard();
     let mut rng = Xoshiro256PlusPlus::from_seed(0x006B_20B1_CAFE);
     let pool1 = ThreadPool::new(1).unwrap();
     let pool4 = ThreadPool::new(4).unwrap();
@@ -2347,8 +2307,6 @@ fn wp6b2_oblivious_fused_softmax_plan_invalidation_and_zero_alloc_oracle() {
     // 100 post-warmup calls zero-alloc gate across Oblivious K=1, K=7 fused Softmax, K=35 fused Softmax.
     #[cfg(not(miri))]
     {
-        drop(_guard);
-        let _ex = counting_alloc::exclusive_guard();
         const P: usize = 16;
         const MAX_B: usize = 520;
         let thresholds = [-1.5, -0.5, 0.0, 0.5, 1.5];
@@ -2472,4 +2430,18 @@ fn wp6b2_oblivious_fused_softmax_plan_invalidation_and_zero_alloc_oracle() {
             "expected (0, 0) allocs across 100 post-warmup WP-6B-2 Oblivious calls, got ({allocs}, {reallocs})"
         );
     }
+}
+
+/// Single #[test] entry point in this #[global_allocator] binary so libtest never
+/// spawns or tears down concurrent test-runner threads while CountingAllocator is tracking.
+#[test]
+fn oblivious_vector_predict_oracle_and_zero_alloc_suite() {
+    oblivious_all_depths_dims_layouts_and_threads_zero_ulp_oracle();
+    oblivious_adversarial_flags_narrowing_and_errors_oracle();
+    vector_leaf_flat_tree_all_dims_depths_layouts_and_threads_zero_ulp_oracle();
+    issue20_predict_leaf_matrix_and_range_zero_ulp_oracle();
+    #[cfg(not(miri))]
+    oblivious_vector_and_issue20_zero_alloc_gate();
+    predict_leaf_matrix_batched_transpose_all_layouts_and_counts_zero_ulp_oracle();
+    wp6b2_oblivious_fused_softmax_plan_invalidation_and_zero_alloc_oracle();
 }

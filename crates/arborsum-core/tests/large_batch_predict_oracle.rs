@@ -36,14 +36,12 @@ mod counting_alloc {
     use core::alloc::{GlobalAlloc, Layout};
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::alloc::System;
-    use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
     pub(super) struct CountingAllocator;
 
     static TRACKING: AtomicBool = AtomicBool::new(false);
     static ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
     static REALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
-    static ALLOC_LOCK: RwLock<()> = RwLock::new(());
 
     // SAFETY: Every method delegates directly to `std::alloc::System` with identical arguments
     // after updating lock-free atomic counters.
@@ -81,14 +79,6 @@ mod counting_alloc {
     #[global_allocator]
     static GLOBAL: CountingAllocator = CountingAllocator;
 
-    pub(super) fn shared_guard() -> RwLockReadGuard<'static, ()> {
-        ALLOC_LOCK.read().unwrap_or_else(|e| e.into_inner())
-    }
-
-    pub(super) fn exclusive_guard() -> RwLockWriteGuard<'static, ()> {
-        ALLOC_LOCK.write().unwrap_or_else(|e| e.into_inner())
-    }
-
     pub(super) fn reset_and_start() {
         ALLOC_CALLS.store(0, Ordering::SeqCst);
         REALLOC_CALLS.store(0, Ordering::SeqCst);
@@ -102,22 +92,6 @@ mod counting_alloc {
             REALLOC_CALLS.load(Ordering::SeqCst),
         )
     }
-}
-
-#[cfg(not(miri))]
-fn shared_test_guard() -> impl Drop {
-    counting_alloc::shared_guard()
-}
-
-#[cfg(miri)]
-struct NoopGuard;
-#[cfg(miri)]
-impl Drop for NoopGuard {
-    fn drop(&mut self) {}
-}
-#[cfg(miri)]
-fn shared_test_guard() -> NoopGuard {
-    NoopGuard
 }
 
 /// Independent safe scalar oracle traversing a single [`FlatTree`] from first principles.
@@ -507,9 +481,7 @@ fn to_csr_f64(rm: &[f64], n_rows: usize, n_cols: usize) -> (Vec<usize>, Vec<u32>
 /// EVERY tricky IEEE-754 boundary (`±f32::MAX`, `±f32::MIN_POSITIVE`, `±f32::from_bits(1)`,
 /// `-0.0`, `+0.0`, `±1e-50`, `±1e13`, `±f64::MAX`, `+inf`, midpoints between consecutive `f32`
 /// values, `NaN`, and `LE`/`LT`/`MIXED` × `default_left`/`default_right`/`mixed`) at `0` ULP.
-#[test]
 fn large_batch_f32_threshold_narrowing_adversarial_zero_ulp_oracle() {
-    let _guard = shared_test_guard();
     let anchors: &[f32] = &[
         -f32::MAX,
         -1.0e8_f32,
@@ -658,9 +630,7 @@ fn large_batch_f32_threshold_narrowing_adversarial_zero_ulp_oracle() {
 /// variants + strided `ColMajor` (`±inf` in padding), multi-output `K = 1, 4`, all post-transforms,
 /// depths `0..=12`, and non-tile-aligned batch sizes including `B = 1, 63, 64, 65, 95, 96, 97,
 /// 1000, 10003`.
-#[test]
 fn large_batch_all_layouts_sizes_depths_multi_output_and_threads_zero_ulp() {
-    let _guard = shared_test_guard();
     let mut rng = Xoshiro256PlusPlus::from_seed(0x000C_AFEB_EEF1_0003_u64);
     const N_COLS: usize = 12;
     let thresholds: Vec<f64> = vec![
@@ -918,9 +888,7 @@ fn large_batch_all_layouts_sizes_depths_multi_output_and_threads_zero_ulp() {
 
 /// Verifies deterministic earliest-row error reporting (`±inf` and fractional categorical values)
 /// under guided dynamic parallel chunking across `seq`, `1T`, `4T`, and `14T`.
-#[test]
 fn large_batch_guided_dynamic_earliest_error_determinism() {
-    let _guard = shared_test_guard();
     const N_COLS: usize = 6;
     let n_rows: usize = if cfg!(miri) { 97 } else { 5003 };
     let mut x = vec![1.0_f32; n_rows * N_COLS];
@@ -1194,9 +1162,7 @@ fn build_controlled_frontier_hybrid_tree(
 /// frontier regimes (`64/64` complete, `48..63` high-density RF/ET, `1..47` sparse + `d = 260`
 /// exceeding `u8::MAX`), `-0.0` sign-bit preservation on `RowMajorF32` and `ColMajorF32` (packed &
 /// strided), narrow (`32`), boundary (`64`), and wide (`68`) `ColMajorView<f32|f64>`, and `Csr`.
-#[test]
 fn large_batch_deep_hybrid_three_frontier_regimes_neg_zero_and_col_major_f32_zero_ulp() {
-    let _guard = shared_test_guard();
     let mut rng = Xoshiro256PlusPlus::from_seed(0x00A3_D12F_32C0_0105_u64);
     let thresholds: Vec<f64> = vec![
         -2.5,
@@ -1474,9 +1440,7 @@ fn large_batch_deep_hybrid_three_frontier_regimes_neg_zero_and_col_major_f32_zer
 /// and sparse frontiers), native `f32`/`f64` stack-transposed `ColMajorView` (micro, medium, and
 /// L2-striped batches), wide `ColMajorView`, and `CsrView`.
 #[cfg(not(miri))]
-#[test]
 fn large_batch_deep_hybrid_and_col_major_zero_alloc_gate() {
-    let _exclusive = counting_alloc::exclusive_guard();
     let mut rng = Xoshiro256PlusPlus::from_seed(0x00A3_0A11_0C00_0001_u64);
     let thresholds = [-1.5, -0.25, 0.0, 0.5, 1.75, f64::INFINITY];
 
@@ -1890,9 +1854,7 @@ fn build_full_balanced_tree(
 /// - all layouts (`RowMajor`, packed & strided `ColMajor`, `Csr`; `f32` & `f64`),
 /// - crossover batch sizes (`1, 7, 16, 32, 48, 64, 96, 128, 129, 512, 2051`),
 /// - `-0.0` sign-bit preservation and categorical earliest-row error determinism.
-#[test]
 fn large_batch_shared_topology_and_large_tree_adaptive_batch_zero_ulp_oracle() {
-    let _guard = shared_test_guard();
     let mut rng = Xoshiro256PlusPlus::from_seed(0xB101_54A7_E001_u64);
     let thresholds = [-2.0, -0.5, -0.0, 0.0, 0.5, 1.5, f64::INFINITY];
     const N_COLS: usize = 16;
@@ -2231,9 +2193,7 @@ fn large_batch_shared_topology_and_large_tree_adaptive_batch_zero_ulp_oracle() {
     }
 }
 
-#[test]
 fn micro_batch_no_nan_and_mixed_default_zero_ulp_oracle() {
-    let _guard = shared_test_guard();
     let mut rng = Xoshiro256PlusPlus::from_seed(0x0024_B326_4001);
     const N_COLS: usize = 32;
     let adversarial_thresholds = [
@@ -2319,9 +2279,7 @@ fn micro_batch_no_nan_and_mixed_default_zero_ulp_oracle() {
     }
 }
 
-#[test]
 fn compact_deep_tree_and_level6_permute_zero_ulp_oracle() {
-    let _guard = shared_test_guard();
     let mut rng = Xoshiro256PlusPlus::from_seed(0xC0FA_C712_0001);
     const N_COLS: usize = 32;
     let adversarial_thresholds = [
@@ -2608,9 +2566,7 @@ fn build_exact_sized_deep_tree(
 /// exact node-count boundaries straddling `4095, 4096, 8179, 16384, 20000` for BOTH
 /// `predict_block_*` (RM + CM) and `predict_leaf_matrix_*` (both mixed-depth and `d > 6`-only
 /// Hybrid Top-6 + `CompactNodeF32` paths), plus zero-allocation verification.
-#[test]
 fn deep_compact_16k_and_hybrid_leaf_matrix_zero_ulp_and_zero_alloc_oracle() {
-    let _guard = shared_test_guard();
     let mut rng = Xoshiro256PlusPlus::from_seed(0xD16C_0A9A_0007);
     const N_COLS: usize = 24;
     let thresholds = [
@@ -2769,8 +2725,6 @@ fn deep_compact_16k_and_hybrid_leaf_matrix_zero_ulp_and_zero_alloc_oracle() {
     // Zero-allocation check on deep compact + Hybrid LeafMatrix paths (`1T` and `NT`).
     #[cfg(not(miri))]
     {
-        drop(_guard);
-        let _ex_guard = counting_alloc::exclusive_guard();
         let b = 1024usize;
         let mut x32 = vec![0.0_f32; b * N_COLS];
         for (i, slot) in x32.iter_mut().enumerate() {
@@ -2820,9 +2774,7 @@ fn deep_compact_16k_and_hybrid_leaf_matrix_zero_ulp_and_zero_alloc_oracle() {
 /// WP-6B-2 differential oracle verifying `CompiledPredictPlan`, `FlatTree` Top-3 `64xP` L1d
 /// transpose, `B = 1` 4-tree software-pipelined traversal, mutator invalidation, and 100-call
 /// post-warmup `CountingAllocator == (0, 0)` across all layouts, depths, and batch tails.
-#[test]
 fn wp6b2_flat_top3_b1_pipelined_and_plan_lifecycle_zero_ulp_and_zero_alloc_oracle() {
-    let _guard = shared_test_guard();
     let mut rng = Xoshiro256PlusPlus::from_seed(0x006B_2F1A_7001);
     let pool1 = ThreadPool::new(1).unwrap();
     let pool4 = ThreadPool::new(4).unwrap();
@@ -3020,8 +2972,6 @@ fn wp6b2_flat_top3_b1_pipelined_and_plan_lifecycle_zero_ulp_and_zero_alloc_oracl
     // 100 post-warmup calls zero-alloc gate across Flat d=6, Flat d=12, range, shared, leaf_matrix.
     #[cfg(not(miri))]
     {
-        drop(_guard);
-        let _ex = counting_alloc::exclusive_guard();
         const P: usize = 24;
         const MAX_B: usize = 520;
         let thresholds = [-1.5, -0.25, 0.0, 0.25, 1.5];
@@ -3163,4 +3113,21 @@ fn wp6b2_flat_top3_b1_pipelined_and_plan_lifecycle_zero_ulp_and_zero_alloc_oracl
             "expected (0, 0) allocs across 100 post-warmup WP-6B-2 Flat calls, got ({allocs}, {reallocs})"
         );
     }
+}
+
+/// Single #[test] entry point in this #[global_allocator] binary so libtest never
+/// spawns or tears down concurrent test-runner threads while CountingAllocator is tracking.
+#[test]
+fn large_batch_predict_oracle_and_zero_alloc_suite() {
+    large_batch_f32_threshold_narrowing_adversarial_zero_ulp_oracle();
+    large_batch_all_layouts_sizes_depths_multi_output_and_threads_zero_ulp();
+    large_batch_guided_dynamic_earliest_error_determinism();
+    large_batch_deep_hybrid_three_frontier_regimes_neg_zero_and_col_major_f32_zero_ulp();
+    #[cfg(not(miri))]
+    large_batch_deep_hybrid_and_col_major_zero_alloc_gate();
+    large_batch_shared_topology_and_large_tree_adaptive_batch_zero_ulp_oracle();
+    micro_batch_no_nan_and_mixed_default_zero_ulp_oracle();
+    compact_deep_tree_and_level6_permute_zero_ulp_oracle();
+    deep_compact_16k_and_hybrid_leaf_matrix_zero_ulp_and_zero_alloc_oracle();
+    wp6b2_flat_top3_b1_pipelined_and_plan_lifecycle_zero_ulp_and_zero_alloc_oracle();
 }

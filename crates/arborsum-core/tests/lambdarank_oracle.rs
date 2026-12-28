@@ -25,9 +25,6 @@ struct CountingAllocator;
 static TRACKING: AtomicBool = AtomicBool::new(false);
 static ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
 static REALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
-/// Serializes tests in this binary so concurrent tests cannot trigger `CountingAllocator`
-/// while the zero-allocation gate has `TRACKING` enabled.
-static SERIAL_TEST_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 // Gate the custom `System`-delegating global allocator off under Miri: on Windows Miri,
 // `std::sys::alloc::windows::dealloc` reads a pre-pointer header on over-aligned `Box<T>`
@@ -266,9 +263,7 @@ fn eval_frozen_potential(s: &[f64], frozen_pairs: &[(usize, usize, f64)]) -> f64
 // Gate 1: Local Tangent Surrogate Potential Central FD (`f32 <= 1e-6`, `f64 <= 1e-10`)
 // ============================================================================
 
-#[test]
 fn lambdarank_local_tangent_surrogate_central_fd_f32_and_f64() {
-    let _guard = SERIAL_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let pool = ThreadPool::new(1).unwrap();
 
     struct FdScenario {
@@ -466,9 +461,7 @@ fn lambdarank_local_tangent_surrogate_central_fd_f32_and_f64() {
 //         Top-K Truncation, Extreme Weights, and Subnormal `sum_lambdas`
 // ============================================================================
 
-#[test]
 fn lambdarank_extreme_saturation_subnormal_ln1p_and_degenerate_groups() {
-    let _guard = SERIAL_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let pool = ThreadPool::new(1).unwrap();
 
     // 1. Extreme score saturation: Δs ∈ {45.0, 100.0, 735.0 (subnormal), 744.0 (deep subnormal), 1000.0, 1e150}
@@ -668,9 +661,7 @@ fn lambdarank_extreme_saturation_subnormal_ln1p_and_degenerate_groups() {
 // Gate 3: 0-ULP `1T == NT` Determinism + `CountingAllocator == 0` Hot-Loop Check
 // ============================================================================
 
-#[test]
 fn lambdarank_zero_ulp_1t_nt_and_zero_hot_loop_allocations() {
-    let _guard = SERIAL_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let pool1 = ThreadPool::new(1).unwrap();
     let pool4 = ThreadPool::new(if cfg!(miri) { 2 } else { 4 }).unwrap();
     // Warm up worker thread TLS before measuring allocations.
@@ -813,9 +804,7 @@ fn lambdarank_zero_ulp_1t_nt_and_zero_hot_loop_allocations() {
 //         0-ULP `1T == 4T == 8T`, Independent Oracle Parity, and 0 Heap Allocs
 // ============================================================================
 
-#[test]
 fn lambdarank_parallel_work_gating_short_and_long_groups_zero_ulp_zero_alloc() {
-    let _guard = SERIAL_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let pool1 = ThreadPool::new(1).unwrap();
     let pool4 = ThreadPool::new(if cfg!(miri) { 2 } else { 4 }).unwrap();
     let pool8 = ThreadPool::new(if cfg!(miri) { 2 } else { 8 }).unwrap();
@@ -1177,10 +1166,7 @@ fn unbatched_single_query_backend_ref(
         .collect()
 }
 
-#[test]
 fn lambdarank_wp6b_multi_query_batching_lpt_zero_ulp_all_backends_and_zero_alloc() {
-    let _guard = SERIAL_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-
     let pool1 = ThreadPool::new(1).unwrap();
     let pool4 = ThreadPool::new(if cfg!(miri) { 2 } else { 4 }).unwrap();
     let pool16 = ThreadPool::new(if cfg!(miri) { 2 } else { 16 }).unwrap();
@@ -1529,9 +1515,7 @@ fn lambdarank_wp6b_multi_query_batching_lpt_zero_ulp_all_backends_and_zero_alloc
 //         Inside Small-Query Batches AND Under LPT Chunk Reordering (`1T == NT`)
 // ============================================================================
 
-#[test]
 fn lambdarank_wp6b_earliest_bad_row_reporting_under_batching_and_lpt() {
-    let _guard = SERIAL_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let pool1 = ThreadPool::new(1).unwrap();
     let pool4 = ThreadPool::new(if cfg!(miri) { 2 } else { 4 }).unwrap();
 
@@ -1737,4 +1721,16 @@ fn lambdarank_wp6b_earliest_bad_row_reporting_under_batching_and_lpt() {
         ),
         "NT under LPT expected earliest bad row {bad_early}, got {err4:?}"
     );
+}
+
+/// Single #[test] entry point in this #[global_allocator] binary so libtest never
+/// spawns or tears down concurrent test-runner threads while CountingAllocator is tracking.
+#[test]
+fn lambdarank_oracle_and_zero_alloc_suite() {
+    lambdarank_local_tangent_surrogate_central_fd_f32_and_f64();
+    lambdarank_extreme_saturation_subnormal_ln1p_and_degenerate_groups();
+    lambdarank_zero_ulp_1t_nt_and_zero_hot_loop_allocations();
+    lambdarank_parallel_work_gating_short_and_long_groups_zero_ulp_zero_alloc();
+    lambdarank_wp6b_multi_query_batching_lpt_zero_ulp_all_backends_and_zero_alloc();
+    lambdarank_wp6b_earliest_bad_row_reporting_under_batching_and_lpt();
 }
