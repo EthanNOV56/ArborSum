@@ -1,6 +1,8 @@
 # Reproducibility Manifest & Verified Benchmarks
 
-This manifest records the measured `--release` benchmark results for ArborSum's upcoming **`v0.3.0`** / **`#24`** (`v0.3.1`) release alongside the exact `RunEnvironment` provenance, CI/Miri verification gates, and reproduction commands. Every number below comes directly from quiet, serialized `--release` benchmark runs with zero extrapolation.
+This manifest records the measured `--release` benchmark results for ArborSum **`v0.3.0`** alongside exact `RunEnvironment` provenance, CI/Miri verification gates, and reproduction commands. Every number below comes directly from quiet, serialized `--release` benchmark runs with zero extrapolation.
+
+> **Cross-Platform Summary:** Sections 1–5 below record the complete **`x86_64` Linux AVX2** cross-ecosystem rival baseline (`a63b2e6` / `34618f2` on `Intel Core Ultra 9 285H`, `14` L3-coherent CPUs). For the **`x86_64` Windows AVX-512** `v0.3.0` `bench-complex` S1–S8 Roofline progression (`5d10812` → `258f2bf` → `c9be954`) and quiet-host `LinearSpan 0.1.5 → 0.1.6` A/B results on `AMD Ryzen 7 7800X3D` (`729/729` tests, MSRV `1.89`, 3-mode Miri `+avx512vpopcntdq`), see [**Benchmarks & Hardware Provenance (`docs/BENCHMARKS.md`)**](../BENCHMARKS.md).
 
 ---
 

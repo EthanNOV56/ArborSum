@@ -1,10 +1,10 @@
 # Model Interoperability Codecs & Branchless CPU Inference
 
-Covers `arborsum_core::io::{binary, json, lightgbm, xgboost}`, `arborsum_gbdt::io`, and `arborsum_core::tree::{ir, predict}`.
+Covers `arborsum_core::io::{binary, json, lightgbm, xgboost}`, `arborsum_gbdt::io`, and `arborsum_core::tree::{ir, predict, predict_avx512}`.
 
 ---
 
-## 1. Native Codecs: `.arbor` v1 Binary & Strict RFC-8259 JSON
+## 1. Native Codecs: `.arbor` v3 Binary & Strict RFC-8259 JSON v3 (v1/v2 Backward-Compatible)
 
 ### 1.1 `.arbor` v1 Binary Wire Layout (`io/binary.rs`)
 Every multi-byte integer and IEEE-754 `f64` (`to_bits()`) is serialized in explicit little-endian order for cross-architecture (`x86_64` ↔ `aarch64`) `0`-ULP fidelity:
@@ -64,15 +64,15 @@ Faithfully maps every audited XGBoost C++ JSON invariant:
 
 ---
 
-## 3. Branchless Hybrid Top-6 & Cache-Tiled CPU Inference (`tree/predict.rs`)
+## 3. Branchless AVX-512 / AVX2 / Scalar & `CompiledPredictPlan` CPU Inference (`tree/{predict,predict_avx512}.rs`)
 
-Inference in `arborsum-core::tree` enforces `#![deny(unsafe_code)]`, with `tree/ir.rs` 100% safe Rust and targeted, audited `#[allow(unsafe_code)]` inner-loop indexing confined strictly to `tree/predict.rs` (verified to `0`-ULP against a safe scalar oracle and under Miri strict-provenance per `AGENTS.md` §3). It achieves up to `6.22` IPC on P-cores with `0`-ULP `single == seq == 1T == NT` parity:
+Inference in `arborsum-core::tree` enforces `#![deny(unsafe_code)]`, with `tree/ir.rs` 100% safe Rust and targeted, audited `#[allow(unsafe_code)]` confined strictly to `tree/{mod,predict,predict_avx512}.rs` (zero `_mm512_mask_storeu_{pd,epi32}` store-forwarding hazards; verified to `0`-ULP against a safe scalar oracle and under 3-mode Miri strict provenance per `AGENTS.md` §3). It sustains `0`-ULP `single == seq == 1T == NT` and `Scalar == Avx2 == Avx512` parity:
 
 1. **Upfront deterministic `±inf` validation:** Scans input views once (in parallel above `16,384` cells) and reports the lexicographically earliest `(row, col)` infinity via `ArborError::InvalidFloat`.
-2. **Cache-tiled outer loop (`INFER_ROW_TILE = 64`, `INFER_TREE_TILE = 32`):** Keeps output accumulators and active tree nodes hot in L1d/L2 while preserving strict sequential tree summation `(((base_score + tree_0) + tree_1) + ... + tree_{T-1})` per row.
-3. **Specialized kernels dispatched per tree:**
-   - **Constant stump fast path (`max_depth == 0`):** Adds scalar leaf value across the row tile without branching (`259.3 Mrows/s` on 200 stumps at 6T).
-   - **Portable stack-resident branchless `FlatArrayTree<6>`:** For standard numerical trees with `max_depth <= 6` and tile height $\ge 16$, materializes a complete binary heap array on the stack (`63` internal slots + `64` leaf slots; shallow leaves are replicated down to depth 6 as dummy self-routing nodes). Traverses 8 rows simultaneously with **zero data-dependent branches** (`idx = 2 * idx + 1 + usize::from(!go_left)`), allowing out-of-order CPUs to sustain `4.6–5.3` IPC and `3.75–8.89 Mrows/s`.
-   - **Portable Hybrid Top-6 `FlatArrayTree` + sparse tail (`max_depth > 6`, numerical, standard):** Runs the branchless Top-6 `FlatArrayTree` over all rows in a 64-row L1d sub-tile, immediately resolves rows terminating at depth $\le 6$, and compacts only the remaining deeper-path rows into stack-resident sparse tail queues finished by 8-row/4-row interleaved ILP (falling back directly to 8-row deep ILP on small tiles).
+2. **Eagerly Cached `CompiledPredictPlan` (`OnceLock<Option<Arc<CompiledPredictPlan>>>`, `32 MiB` cap):** Precomputes read-only SoA `FlatArrayTreeF32` (Top-6) + `16 B` `CompactNodeF32` (up to `16,384` nodes/tree) or narrowed `ObliviousTreeF32` descriptors during `TreeEnsemble` construction (zero cold-call inference allocations), eliminating per-call BFS table rebuilds on micro-batches `B ∈ {8, 32, 64}`.
+3. **Specialized kernels dispatched per geometry & ISA:**
+   - **Constant stump fast path (`max_depth == 0`):** Adds scalar leaf value across the row tile without branching.
+   - **Single-row (`B = 1`) 4-tree software-pipelined traversal:** Steps 4 independent trees in lockstep to overlap L2 `TreeNode` loads across core MSHRs.
+   - **AVX-512 `16x f32` dual-chain `2×8` YMM-gather & AVX2/scalar `FlatTree` / Hybrid Top-6 (`predict_avx512.rs`):** Keeps `D <= 6` tables resident in ZMM registers (`vpermd`/`vpermps` L1–L4, single-instruction `vpermt2d`/`vpermt2ps` L5), runs two independent 8-lane `_mm256_i32gather_ps` chains feeding unmasked width-decomposed (`512b → 256b → 128b → 64b`) `f64` leaf accumulation, applies `CpuTopology`-gated Top-3 `64×P` L1d stack transpose (`flat_top3_transpose_l1d_allowed`), routes `d > 6` via node-proportional `flat_tree_min_simd_tile_rows` + 16-way `CompactNodeF32` tails, and accelerates `predict_leaf_matrix*` via 4-stage `16×16` ZMM in-register `u32` transpose (including Hybrid Top-6 for `d > 6`).
+   - **Symmetric `ObliviousTree` & `VectorLeaf`:** Zero-gather 2D L1d-batched `ColMajor` streaming (avoiding 64-entry L1 DTLB collapse on `ld = 65536`), SMT-gated `64×P` L1d RowMajor→ColMajor stack transpose (`oblivious_rm_transpose_l1d_allowed`), and 64-row L1d-fused `Softmax` for multi-output `VectorLeaf`.
    - **Mixed categorical / extended routing kernel:** Evaluates left/right categorical bitsets, `FLAG_STRICT_LT`, and `FLAG_ZERO_AS_MISSING` with exact parity.
-4. **Zero-allocation `ColMajorView` stack-tile transpose:** For narrow column-major inputs (`n_cols <= 64`), transposes row tiles (`64..=256` rows) into an odd-strided L1d-resident stack buffer (`~32.5 KiB`, avoiding 4K aliasing and L1d set conflicts) before invoking the row-major `FlatArrayTree<6>` / Hybrid Top-6 kernel.

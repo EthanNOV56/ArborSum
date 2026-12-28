@@ -11,7 +11,7 @@
 
 Today you can quantize dense, sparse, or row-subset data, train leaf-wise, depth-wise, and symmetric oblivious (`ObliviousTree`) histogram GBDT models — with both separate-tree and multi-output vector-leaf layouts — across sixteen built-in objectives (including `Gamma`, `MultiRMSE`, `MultiQuantile`, and `NormalNLL`) plus a hardened custom objective/metric substrate with `Gbdt`/`Rf`/`Dart` boosting modes, `fit_continue` continuation, zero-copy `with_train_rows`, native `f32`/`f64` targets and gradient precision, Fisher categorical partitioning, GOSS, monotone and interaction constraints, incremental `rtol` early stopping, and pre-flight memory estimation, fit CART, Random Forest, ExtraTrees (both histogram and exact splitters), and continuous Isolation Forest ensembles (honest subsampling, clustered/stratified/paired half-sample `SamplingStrategy`, leaf-membership sparse kernel weights with CSR `weighted_quantiles_into`, custom exact and quantized histogram split builders with `NodeRelabeler`, `Gini`/`Entropy`/`EntropyLn`, exact OOB scoring, node impurities, and MDI importances), compute exact Path-Dependent, Gauss-Legendre Linear, pairwise-interaction, and Interventional TreeSHAP explanations across any greedy or oblivious, scalar or multi-output ensemble, run single-row, batched, leaf-matrix, range-prefix, or pool-free sequential CPU inference, and serialize or exchange models via zero-dependency `.arbor` v3 binary, RFC-8259 JSON v3 (v1/v2 backward-compatible), LightGBM `.txt`, and XGBoost `.json` codecs.
 
-[Documentation](docs/README.md) · [User Guide](docs/user-guide/README.md) · [Verification](docs/verification/README.md) · [Architecture](docs/ARCHITECTURE.md) · [Changelog](CHANGELOG.md) · [Engineering guidelines](AGENTS.md) · [Brand assets](assets/README.md)
+[Documentation](docs/README.md) · [User Guide](docs/user-guide/README.md) · [Benchmarks](docs/BENCHMARKS.md) · [Verification](docs/verification/README.md) · [Architecture](docs/ARCHITECTURE.md) · [Changelog](CHANGELOG.md) · [Engineering guidelines](AGENTS.md) · [Brand assets](assets/README.md)
 
 ## A classification tree for the logo
 
@@ -97,7 +97,7 @@ The default build covers the production crates. The workspace tests also cover t
 
 ## Development and benchmarks
 
-The [justfile](justfile) provides shortcuts for local checks and benchmarks. Install [just](https://github.com/casey/just) to use them.
+See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for measured cross-platform (`x86_64` Linux AVX2 & `x86_64` Windows AVX-512) benchmark results and hardware provenance. The [justfile](justfile) provides shortcuts for local checks and benchmarks. Install [just](https://github.com/casey/just) to use them.
 
 ```sh
 just --list
@@ -130,7 +130,8 @@ just bench-oracle --workload all --scale smoke --threads 4 --require-oracles
 | Check, test, or lint the workspace | `just check`, `just test`, `just clippy` |
 | Build documentation | `just doc` |
 | Audit dependencies, check MSRV, or dry-run workspace publishing | `just deny`, `just msrv`, `just publish-check` |
-| Check core logic and AVX2 partition and histogram kernels under Miri | `just miri`, `just miri-avx2` |
+| Check core logic and AVX2/AVX-512 kernels under Miri | `just miri`, `just miri-avx2`, `just miri-avx512` |
+| Run the S1–S8 complex-scenario regression suite (with Host-Load Gate) | `cargo run --release -p arborsum-bench -- bench-complex --scale standard` |
 | Build the benchmark binary | `just bench-build` |
 
 </details>

@@ -8,9 +8,10 @@ Covers `arborsum_core::parallel`, `arborsum_core::arena`, and `arborsum_core::pa
 
 Modern hybrid desktop and mobile CPUs combine high-frequency P-cores and E-cores sharing an L3 ring alongside low-power off-ring cores lacking L3 cache. Naively sizing a barrier thread pool to `std::thread::available_parallelism()` places worker threads on off-ring cores whose coherence latency inflates every fork-join barrier by an order of magnitude.
 
-On Linux, `CpuTopology::detect()` reads `/sys/devices/system/cpu/` cache-topology sysfs descriptors intersected with the process CPU affinity mask (`sched_getaffinity`):
-- Partitions allowed CPUs into `l3_coherent_cpus` (cores attached to the primary shared L3 domain) and `off_ring_cpus`.
-- `default_num_threads()` defaults to `l3_coherent_cpus.len()` (e.g., `14` on a 16-CPU hybrid host with 2 off-ring low-power CPUs), while explicit `ParallelismConfig::num_threads = Some(n)` is always honored verbatim without silent clamping.
+`CpuTopology::detect()` uses a portable 3-tier discovery hierarchy:
+1. **Linux sysfs + affinity (`sched_getaffinity`):** Reads `/sys/devices/system/cpu/` cache-topology sysfs descriptors, partitioning allowed CPUs into `l3_coherent_cpus` and `off_ring_cpus` (`default_num_threads()` defaults to `l3_coherent_cpus.len()`).
+2. **`x86_64` CPUID (Windows / non-sysfs):** Queries standard CPUID leaves (`0x0B`/`0x1F` SMT topology and `0x04`/`0x8000001D` L1d/L2 cache geometry) to determine physical core count and per-thread effective L1d/L2 capacity under 2-way SMT (driving portable L1d/L2 tiling gates without hardcoded core counts).
+3. **Portable fallback:** Uses `std::thread::available_parallelism()` and conservative L1d/L2 defaults. Explicit `ParallelismConfig::num_threads = Some(n)` is always honored verbatim without silent clamping.
 
 ---
 
@@ -20,7 +21,7 @@ Tree boosting executes thousands of microsecond-scale fork-join epochs per secon
 
 `ThreadPool` uses:
 - **Zero-allocation scoped dispatch:** A type-erased `RawJob { ctx: *const (), run_worker: unsafe fn(*const (), usize) }` is published into an atomic epoch slot with an `EpochGuard` RAII barrier ensuring worker completion (and panic propagation) before the caller's stack frame exits.
-- **Spin-then-park synchronization:** Workers busy-spin with `core::hint::spin_loop()` for `DEFAULT_SPIN_ITERS = 2048` iterations (`4` under Miri) between epochs before parking on a condvar/mutex, delivering sub-microsecond hot wake-ups without burning idle CPU when quiescent.
+- **Three-phase adaptive-backoff synchronization:** Workers spin with `core::hint::spin_loop()` for `DEFAULT_SPIN_ITERS = 32_768` iterations (`4` under Miri), then cooperatively `yield_now`, before parking on a condvar/mutex, with 128-byte `CachePadded` per-worker `done_epoch` lines eliminating shared atomic cache-line bouncing.
 - **Three scheduling primitives:**
   - `for_each_range(len, min_grain, f)` — balanced static contiguous subranges.
   - `for_each_dynamic(len, chunk_size, f)` — atomic fetch-add dynamic work claiming (used for LPT histogram scheduling and tree-parallel forest builds).
@@ -33,7 +34,7 @@ Tree boosting executes thousands of microsecond-scale fork-join epochs per secon
 
 - `AlignedVec<T, ALIGN>` delegates allocation, growth and destruction to `linearspan_core::AlignedVec`. ArborSum checks alignment at compile time (64 bytes by default), enforces its `isize::MAX` length limit even for zero-sized types and restricts zero-initialization to its sealed `Zeroable` types.
 - **`HistogramPool`:** Stores all leaf histogram slots in two contiguous 64-byte aligned buffers (`bins: AlignedVec<HistBin, 64>` and `counts: AlignedVec<u32, 64>`) with per-slot strides rounded to multiples of 16 bins (`256 B` for `HistBin`, `64 B` for `u32`). Safe disjoint mutable access (`get_two_slots_mut`, `get_three_slots_for_subtract`) validates distinct indices upfront before returning non-overlapping slices.
-- **`DoubleIndexBuf`:** Holds two 64-byte aligned `u32` arrays (`active` and `scratch`) of length `num_rows`. Leaf `NodeRange { start, len }` describes a contiguous subrange in `active`; partitioning scatters left and right children into `scratch[start..end]` and copies back or swaps without allocating.
+- **`DoubleIndexBuf`:** Holds two 64-byte aligned `u32` arrays (`active` and `scratch`) of length `num_rows`. Leaf `NodeRange { start, len }` describes a contiguous subrange in `active`; ping-pong partitioning scatters left and right children directly into the alternate buffer without redundant third-pass copy-back barriers.
 - **`OrderedGradBuf`:** Gathers `GradHess` sequentially for the active leaf's row indices (`ordered[i] = all_gh[active[start + i]]`), turning random memory gathers inside every feature's histogram kernel into a single linear pass amortized across all features.
 
 ---

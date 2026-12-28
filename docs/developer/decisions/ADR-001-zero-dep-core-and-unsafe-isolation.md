@@ -1,6 +1,6 @@
 # ADR-001: Pure-Rust Core & Strict `unsafe` Isolation
 
-- **Status:** Accepted in 0.1.0, amended in 0.1.2/0.2.0 for LinearSpan storage/vector kernels, and amended in 0.2.1 for audited inner-loop indexing in `tree/predict.rs` under the 5-gate policy in `AGENTS.md` §3.
+- **Status:** Accepted in 0.1.0, amended in 0.1.2/0.2.0 for LinearSpan storage/vector kernels, amended in 0.2.1 for audited inner-loop indexing in `tree/predict.rs`, and amended in `0.3.0` for LinearSpan `0.1.6` + isolated L0 runtime-dispatched AVX-512 / L1d-tiled SIMD kernels (keeping all L1/L2 crates `#![forbid(unsafe_code)]`) under the 5-gate policy in `AGENTS.md` §3.
 - **Scope:** Workspace-wide (`arborsum-core`, `arborsum-gbdt`, `arborsum-forest`, `arborsum-shap`, `arborsum`)
 
 ---
@@ -18,15 +18,22 @@ Tree-model libraries in systems languages often accumulate deep transitive depen
 1. The production graph admits two pure Rust dependencies through `arborsum-core`. `linearspan-core` owns aligned allocation, dense views and structural CSR validation. `linearspan-blas` provides vector kernels and the widening transpose. Both use registry releases with no solver or threading dependencies. The original 0.1.0 decision to keep these implementations in-tree is superseded. The benchmark harness retains its own development dependencies.
 2. **Strict `unsafe` quarantine:**
    - Every L1 and L2 crate enforces `#![forbid(unsafe_code)]`.
-   - `arborsum-core` enforces `#![deny(unsafe_code)]` at crate root, permitting scoped `#[allow(unsafe_code)]` blocks ONLY inside six audited low-level files (governed by the five gates in [`AGENTS.md`](../../../AGENTS.md) §3):
+   - `arborsum-core` enforces `#![deny(unsafe_code)]` at crate root, permitting scoped `#[allow(unsafe_code)]` blocks ONLY inside 13 audited low-level files (governed by the five gates in [`AGENTS.md`](../../../AGENTS.md) §3, with zero `_mm512_mask_storeu_{pd,epi32}` store-forwarding hazards):
      1. `crates/arborsum-core/src/arena/scratch.rs` (disjoint mutable histogram slot & per-thread scratch slice borrows)
      2. `crates/arborsum-core/src/arena/zeroable.rs` (audited LinearSpan zero-initialization implementations)
-     3. `crates/arborsum-core/src/parallel/pool.rs` (scoped spin-then-park worker dispatch)
+     3. `crates/arborsum-core/src/parallel/pool.rs` (scoped adaptive-backoff spin-then-park worker dispatch)
      4. `crates/arborsum-core/src/partition/simd_x86.rs` (`x86_64` AVX2 8-wide LUT-compress partitioning)
      5. `crates/arborsum-core/src/kernels/simd_x86.rs` (`x86_64` AVX2 histogram accumulation, squared-guard subtraction, and unconstrained numerical split scanning)
-     6. `crates/arborsum-core/src/tree/predict.rs` (validated unchecked inner-loop indexing for portable Hybrid Top-6 `FlatArrayTree` + sparse tail & 8-row ILP inference)
+     6. `crates/arborsum-core/src/kernels/simd_avx512.rs` (`x86_64` AVX-512 `8x f64` unconstrained numerical split scanning, merge, and guarded subtraction)
+     7. `crates/arborsum-core/src/kernels/math.rs` (L1d-tiled `exp_f64`/`ln_f64`/`ln_1p_f64`/fused `sigmoid_pair` AVX2+FMA & AVX-512 elementary math)
+     8. `crates/arborsum-core/src/kernels/vector_hist.rs` (isolated L0 multi-output `VectorLeaf` histogram, guarded subtract, and cell-outer missing-value split-scan SIMD kernels)
+     9. `crates/arborsum-core/src/kernels/forest_hist.rs` (isolated L0 multiclass Random Forest histogram & Gini/Entropy SIMD kernels)
+     10. `crates/arborsum-core/src/kernels/shap_simd.rs` (isolated L0 TreeSHAP quadrature, polynomial, and runtime-gated `avx512vpopcntdq` / AVX2 `pshufb` interventional popcount kernels)
+     11. `crates/arborsum-core/src/tree/mod.rs` (audited `CompiledPredictPlan` / `predict` module visibility boundary)
+     12. `crates/arborsum-core/src/tree/predict.rs` (validated unchecked inner-loop indexing for portable Hybrid Top-6 `FlatArrayTree`, `CompactNodeF32`, `ObliviousTree`, and AVX2 batch inference)
+     13. `crates/arborsum-core/src/tree/predict_avx512.rs` (`x86_64` AVX-512 `16x f32` dual-chain `2×8` YMM-gather inference, `16×16` `u32` leaf-matrix transpose, and unmasked width-decomposed tails)
    - Every remaining module in `arborsum-core` (`binning`, `config`, `dataset`, `error`, `io`, `rng`, `synthetic`, `tree/ir.rs`, `types`, `parallel/padded.rs`, `parallel/topology.rs`, `partition/scalar.rs`, `kernels/histogram.rs`, `kernels/objective.rs`) is 100% safe Rust.
-3. **Mandatory soundness gates:** Workspace lints deny `unsafe_op_in_unsafe_fn`, `clippy::undocumented_unsafe_blocks`, and `clippy::multiple_unsafe_ops_per_block`. Every SIMD kernel has a 100% safe scalar oracle tested to `0`-ULP bit identity, and `just miri` / `just miri-avx2` verify strict provenance across all unsafe primitives.
+3. **Mandatory soundness gates:** Workspace lints deny `unsafe_op_in_unsafe_fn`, `clippy::undocumented_unsafe_blocks`, and `clippy::multiple_unsafe_ops_per_block`. Every SIMD kernel has an independent safe scalar oracle tested to `0`-ULP (or provable `<= 1.0 ULP` / `<= 1e-14` for FMA/elementary math), and `just miri` / `just miri-avx2` / `just miri-avx512` verify strict provenance across all unsafe primitives.
 
 ## Consequences
 

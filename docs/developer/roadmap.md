@@ -1,6 +1,6 @@
 # ArborSum Phased Roadmap & Future GPU Architecture
 
-This roadmap charts ArborSum's progression from unified **`v0.3.0`** (complete on `master` `a5b4c10`) toward its target bar: **the most complete, accurate, fastest, and most ergonomic general-purpose tree-model foundation in Rust, with portable and datacenter GPU backend support**.
+This roadmap charts ArborSum's progression from unified **`v0.3.0`** toward its target bar: **the most complete, accurate, fastest, and most ergonomic general-purpose tree-model foundation in Rust, with portable and datacenter GPU backend support**.
 
 Every item respects the engineering invariants in [`AGENTS.md`](../../AGENTS.md):
 - **Acyclic layers:** `arborsum-core` (L0) $\to$ `arborsum-gbdt` / `arborsum-forest` / `arborsum-shap` (L1) $\to$ `arborsum` (L2) $\to$ `arborsum-bench` (dev).
@@ -14,7 +14,7 @@ Every item respects the engineering invariants in [`AGENTS.md`](../../AGENTS.md)
 
 | Phase | Target | Status | Theme & Headline Deliverables |
 | :---: | :---: | :---: | :--- |
-| **Unified `v0.3`** | `v0.3.0` | **Completed (`a5b4c10`)** | **Oblivious & Vector-Leaf IR, Multi-Output GBDT, Extensible Forest Substrates & Multi-Output SHAP:** `ObliviousTree` (32B `ObliviousSplit`, MSB-first, `D <= 16`), cold `FlatTree::leaf_values` slab, homogeneous `TreeEnsemble` (`trees_per_iteration`), `.arbor`/JSON v3 (v1/v2 backward-compatible), `predict_leaf_matrix*` & `predict_block_with_range*`, `Gamma`/`MultiRmse`/`MultiQuantile`/`NormalNll`, `with_train_rows`, `fit_continue`, custom `Objective`/`Metric` substrate hardening (`validate_config`, `ObjectiveScratch`/`EvalScratch`, `#19` fail-closed `EvalSet` guard), `SplitStrategy::Exact` ExtraTrees, `#21` forest substrates (`NodeRelabeler`, `HistogramCustomForestBuilder`, `SamplingStrategy` clustered/stratified/paired + `TreeGroupProvenance`, `SparseKernelWeights::weighted_quantiles_into`), multi-output/oblivious TreeSHAP, LinearSpan `0.1.5`, and CPU perf phases (`DEFAULT_SPIN_ITERS = 32_768`, AVX2 Top-6 hybrid spill, parallelized `VectorFlatState` & `Oblivious` Vector-Leaf) |
+| **Unified `v0.3`** | `v0.3.0` | **Completed** | **MSRV `1.89`, LinearSpan `0.1.6`, Runtime AVX-512, Oblivious & Vector-Leaf IR, Extensible Forest Substrates & Multi-Output SHAP:** Runtime-dispatched `x86_64` AVX-512 (`kernels::math`, `simd_avx512`, `vector_hist`, `forest_hist`, `shap_simd` with `avx512vpopcntdq`, `16x f32` `predict_avx512`, zero masked stores), `CompiledPredictPlan` (`OnceLock`, `32 MiB` cap), Top-3 L1d transpose, `B=1` 4-tree pipeline, Oblivious fused `Softmax`, portable CPUID/sysfs `CpuTopology`, L2 row-tiled `ColWise`, ping-pong `DoubleIndexBuf`, `ObliviousTree` (`D <= 16`), cold `FlatTree::leaf_values` slab, homogeneous `TreeEnsemble`, `.arbor`/JSON v3, `predict_leaf_matrix*` & `predict_block_with_range*`, `Gamma`/`MultiRmse`/`MultiQuantile`/`NormalNll`, `with_train_rows`, `fit_continue`, `#19` custom substrate, `SplitStrategy::Exact` ExtraTrees, `#21` forest substrates (`NodeRelabeler`, `HistogramCustomForestBuilder`, `SamplingStrategy`, `KernelWeightsWorkspace`, CSR `weighted_quantiles_into`), multi-output/oblivious TreeSHAP + reusable interaction workspaces, and `bench-complex` S1–S8 with Host-Load Pre-Flight Gate |
 | **Phase 2** | `v0.4` | **Next** | **Ergonomics, Extended Objectives/Metrics, Ordered CTR & `aarch64` NEON:** Built-in `cv()`, `refit` leaf decay, multi-`EvalSet`, `Fair`/`Focal`/`Expectile` objectives, `PrAuc`/`R2`/`F1`/`MCC`/`Brier` metrics, `MVS` / `colsample_bylevel` / `subsample_freq` / GBDT `extra_trees`, `cover`/`total_gain` & OOB permutation MDA / Nembrini corrected MDI, interventional SHAP link transforms, single-pass Quadrature SHAP interactions, ordered categorical target statistics (CTR), `linear_tree` ridge leaves, `aarch64` NEON SIMD |
 | **Phase 3** | `v0.5` | **Planned** | **Fast Serving, Oblique/Extended Forests & Universal Interop:** v-QuickScorer bitvector + cache-oblivious vEB deep-tree inference, Extended Isolation Forest (EIF) & SPORF sparse oblique splits, `MAE`/`Poisson` general forest criteria, XGBoost UBJ, ONNX `TreeEnsemble` v5, Treelite IR, optional L2 `serde`/Arrow/Polars/`ndarray`/mmap adapters |
 | **Phase 4** | `v0.6` | **Planned** | **L0 GPU-Readiness & Portable CubeCL / CUDA Backend:** Zero-dep L0 `HistogramBackend` trait, `FixedHistBin` (`i64`) + `GradientQuantizer` scalar oracle, ELLPACK bit-packed byte export, `#[repr(C)]` flat IR guarantees, `arborsum-gpu-cubecl` (CUDA/ROCm/Metal/Vulkan) + optional `arborsum-gpu-cuda` (`cudarc` + PTX) |
@@ -22,9 +22,11 @@ Every item respects the engineering invariants in [`AGENTS.md`](../../AGENTS.md)
 
 ---
 
-## Completed Scope: Unified `v0.3.0` (`master` `a5b4c10`)
+## Completed Scope: Unified `v0.3.0`
 
-All Unified `v0.3` deliverables (Waves C1a–C1d, C2a–C2b, C3, C4a, and C4-perf) plus LinearSpan `0.1.5` and CPU performance Phases A/B/B.1 have landed and passed all CI (`640/640` tests across `49` suites, `0` warnings), Miri `+avx2` (`67/67`), and quiet `--release` cross-ecosystem rival gates:
+All Unified `v0.3.0` deliverables (Waves C1–C4, `#19`/`#20`/`#21`/`#22`/`#24`/`#25`, LinearSpan `0.1.6`, MSRV `1.89`, and Roofline Waves 1–6D) have landed and passed all CI (`729/729` tests, `0` warnings across `clippy`/`doc`/`+1.89`), 3-mode Miri strict provenance (`miri`, `miri-avx2`, `miri-avx512` with `+avx512vpopcntdq`, `0` UB), 11/11 public-API independent oracles, and quiet-host `--release` `bench-complex` S1–S8 & cross-ecosystem rival gates:
+
+- [x] **Runtime-Dispatched AVX-512 & L1d-Tiled L0 SIMD (`#25`, Waves 1–6D):** `KernelBackend::Avx512` / `is_avx512_available()`, self-contained `kernels::math` (`<= 1.0 ULP` vs 106-bit double-double oracle), `simd_avx512` `8x f64` split-scan, isolated L0 `vector_hist` (incl. cell-outer missing-value scan), `forest_hist`, `shap_simd` (`avx512vpopcntdq`), `16x f32` `predict_avx512` with zero `_mm512_mask_storeu_{pd,epi32}` store-forwarding hazards, `CompiledPredictPlan` (`OnceLock`, `32 MiB` cap), Top-3 L1d transpose, `B=1` 4-tree pipeline, Oblivious fused `Softmax`, portable CPUID/sysfs `CpuTopology`, L2 row-tiled `ColWise`, ping-pong `DoubleIndexBuf`, `LambdaRank` multi-query SIMD, `KernelWeightsWorkspace`, reusable TreeSHAP interaction workspaces, and `bench-complex` S1–S8 with mandatory Host-Load Pre-Flight Gate.
 
 - [x] **L0 Oblivious & Vector-Leaf IR, Predict & v3 Codecs (Waves C1a–C1c):** `ObliviousTree` (32B `ObliviousSplit`, MSB-first, `depth <= 16`, `ObliviousLeafStat`), cold `FlatTree::leaf_values` slab (`TreeNode` 32B unchanged), homogeneous `TreeEnsemble` (`EnsembleTrees`, `flat_trees()`, `oblivious_trees()`, `tree_storage()`, `trees_per_iteration()`), `QuantizedDataset::build_subset`, branchless scalar/AVX2 oblivious & vector-leaf prediction, `predict_leaf_matrix*`, `predict_block_with_range*`, and `.arbor`/JSON v3 codecs (v1/v2 backward-compatible decode).
 - [x] **L1 GBDT `Oblivious` & `VectorLeaf` Training, New Objectives & Custom Substrate (Waves C2a–C2b & C4-perf):** Fully parallelized `VectorFlatState` and unused-slot multi-stripe `Oblivious` Vector-Leaf trainers, `Gamma` (`y <= 0` fail-closed), `MultiRmse`, `MultiQuantile`, `NormalNll`, `FitOptions::with_train_rows`, `GbdtBooster::fit_continue`, `Objective::validate_config`, reusable `ObjectiveScratch` / `EvalScratch` / `LeafRenewalContext`, `row_indices` in `TrainingTargets`/`EvalTargets`, and `#19` fail-closed `EvalSet` metric guard.
@@ -73,7 +75,7 @@ Pure-Rust GPU compute presents a fundamental trade-off between **multi-vendor po
 | **`CubeCL`** (Burn ecosystem) | CUDA, ROCm/HIP, Metal, Vulkan, WebGPU | Single-source Rust kernels (`#[cube]`), shared memory & plane/warp ops, autotuning, stable `rustc` | Fast-moving API; slight abstraction overhead vs. hand-tuned PTX | **Primary portable GPU backend** (`arborsum-gpu-cubecl`) |
 | **`cudarc` + PTX/CUDA** | NVIDIA CUDA only | Maximum Hopper/Blackwell throughput, native `i64`/`f64` atomics, CUB radix sort, multi-GPU NCCL | Requires CUDA toolkit/driver; NVIDIA-only | **Optional peak-NVIDIA backend** (`arborsum-gpu-cuda`) |
 | **`wgpu` (WGSL)** | Vulkan/Metal/DX12/WebGPU | Rock-solid portability incl. WASM | Core WGSL lacks `i64`/`f64` and `atomic<f32>` | **Deferred / WASM inference only** |
-| **`rust-gpu`** | Vulkan SPIR-V | Rust shaders | Nightly `rustc` lock-in conflicts with MSRV `1.88` | **Not adopted** |
+| **`rust-gpu`** | Vulkan SPIR-V | Rust shaders | Nightly `rustc` lock-in conflicts with MSRV `1.89` | **Not adopted** |
 
 ### Solving GPU Determinism & Portable Atomics Simultaneously: Fixed-Point Gradient Quantization
 
@@ -117,7 +119,7 @@ Focus: Production-scale resource bounds, extreme-scale memory/bandwidth optimiza
 | Priority | Item | Target Crate(s) | Rival Reference | Acceptance & Verification Gate |
 | :---: | :--- | :--- | :--- | :--- |
 | **P1** | **Runtime Resource Guards** (`timeout`, Linux cgroup v1/v2 `memory_limit`) | `arborsum-gbdt`, `arborsum` | Perpetual (`timeout`, `memory_limit`), CatBoost (`used_ram_limit`) | Hard memory/time bounds honored cleanly via structured `ArborError` without silent truncation or OOM kills; opinionated AutoML/zero-tuning heuristics stay downstream. |
-| **P1** | **Quantized `int8`/`int16` CPU Histograms** (stochastic rounding) & **AVX-512 / WASM SIMD128** kernels | `arborsum-core`, `arborsum-gbdt` | LightGBM (`use_quantized_grad`), oneDAL | Opt-in mode; `0`-ULP scalar oracle parity for deterministic PRNG rounding; measured 1.5–3× histogram speedup on wide/tall workloads. |
+| **P1** | **Quantized `int8`/`int16` CPU Histograms** (stochastic rounding) & **WASM SIMD128** kernels | `arborsum-core`, `arborsum-gbdt` | LightGBM (`use_quantized_grad`), oneDAL | Opt-in mode; `0`-ULP scalar oracle parity for deterministic PRNG rounding; measured 1.5–3× histogram speedup on wide/tall workloads. |
 | **P1** | **FIL-Style GPU Batch Inference & GPU TreeSHAP** (dense/sparse BFS `FlatTree` upload, warp-packed path Shapley) | `arborsum-gpu-*`, `arborsum-shap` | RAPIDS cuML FIL, `GPUTreeSHAP` | `<= 1e-12` (`f64`) / `<= 1e-5` (`f32`) parity vs. CPU inference and exact CPU TreeSHAP; end-to-end (H2D+compute+D2H) and device-resident throughput benchmarks. |
 | **P2** | **External-Memory / Disk-Paged Quantized Training** | `arborsum-core`, `arborsum-gbdt` | XGBoost `ExtMemQuantileDMatrix` | Trains `10M+`-row datasets under strict RAM caps (`< 2 GiB` RSS) with bit-identical splits to in-memory `QuantizedDataset`. |
 
@@ -125,6 +127,6 @@ Focus: Production-scale resource bounds, extreme-scale memory/bandwidth optimiza
 
 ## Related Documents
 
-- [**Ecosystem Coverage & Competitive Capability Matrix**](ecosystem-coverage.md) — Current `v0.3.0` (`master` `a5b4c10`) ground-truth comparison across 7 domains.
+- [**Ecosystem Coverage & Competitive Capability Matrix**](ecosystem-coverage.md) — Current `v0.3.0` ground-truth comparison across 7 domains.
 - [**Benchmark & Numerical Parity Plan**](benchmark-plan.md) — Concrete datasets, stress tests, parity tolerances, and hardware PMU protocol for gating every phase above.
 - [**Verification & Differential Oracle Architecture**](architecture/verification-and-oracles.md) — Testing hierarchy and Miri/oracle contracts.

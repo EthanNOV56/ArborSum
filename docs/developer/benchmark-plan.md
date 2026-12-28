@@ -1,6 +1,6 @@
 # Benchmark & Numerical Parity Plan
 
-This document specifies ArborSum's comprehensive benchmarking, cross-ecosystem accuracy parity, and hardware-counter verification plan. It builds directly on the existing `arborsum-bench` harness (`bench-v02`, `bench-rivals`, `bench-rivals-ext`, `bench-r-rivals`, `bench-m1`–`bench-m7`, live C++ LightGBM v4 and XGBoost v3.5.0 differential oracles, and the hybrid-PMU `perf stat` runner) documented in [`verification/reproducibility-manifest.md`](../verification/reproducibility-manifest.md) and [`architecture/verification-and-oracles.md`](architecture/verification-and-oracles.md).
+This document specifies ArborSum's comprehensive benchmarking, cross-ecosystem accuracy parity, and hardware-counter verification plan. It builds directly on the existing `arborsum-bench` harness (`bench-complex` S1–S8 with Host-Load Pre-Flight Gate, `bench-v02`, `bench-rivals`, `bench-rivals-ext`, `bench-r-rivals`, `bench-m1`–`bench-m7`, live C++ LightGBM v4 and XGBoost v3.5.0 differential oracles, and the hybrid-PMU `perf stat` runner) documented in [`docs/BENCHMARKS.md`](../BENCHMARKS.md), [`verification/reproducibility-manifest.md`](../verification/reproducibility-manifest.md), and [`architecture/verification-and-oracles.md`](architecture/verification-and-oracles.md).
 
 ---
 
@@ -8,6 +8,7 @@ This document specifies ArborSum's comprehensive benchmarking, cross-ecosystem a
 
 `arborsum-bench` provides:
 - **Embedded `RunEnvironment` Provenance:** Every Markdown and JSON benchmark report records git commit/branch, `rustc` version, runtime SIMD feature flags, CPU model, online vs. L3-coherent CPUs, RAM, kernel, CPU governor, SMT state, and exact rival library versions.
+- **Complex-Scenario Regression Suite & Host-Load Pre-Flight Gate (`bench-complex`):** Eight composite stress scenarios (S1 LLC-exceeding `>128 MiB` `300k×256` mixed GBDT defeating `96 MiB` 3D V-Cache masking; S2 `K=7,20` + `18% NaN` `Oblivious`/`FlatTree` `VectorLeaf` vs `SeparateTrees`; S3 transcendental/log-link objectives; S4 deep `d=12,16` forests, short-slice `K=3,7` multiclass RF, `Honest`, `HistogramCustom`, `KernelWeightsWorkspace`, `weighted_quantiles_into`; S5 4-regime inference + `ColMajor` `65536`/`65537` stride aliasing + `LeafMatrix`; S6 TreeSHAP mix incl. reusable interaction workspace & `d=72`; S7 end-to-end composite pipeline; S8 5-canary `0`-ULP cross-ISA consistency hook). Before any timed run, a portable pre-flight gate (`linux-procfs` / `windows-cim`) enforces `avg CPU < 15%`, `max CPU < 25%`, and `free RAM >= 6 GiB` (aborting busy hosts unless `--allow-loaded` marks `"valid_for_ab": false`).
 - **Deterministic Synthetic Milestones (`bench-m1`–`bench-m7`) & Tier-A Regression Suite (`bench-v02`):** Five canonical workloads (`DenseRegression`, `DenseBinary`, `StreamingQuantPanel`, `WideSparseEfb`, `CategoricalRich`) plus all `v0.2` and `v0.3` Tier-A regression suites.
 - **Portable Cross-Ecosystem Rival Harnesses** (see [`crates/arborsum-bench/tools/README.md`](../../crates/arborsum-bench/tools/README.md) for the tracked `uv` Python lockfile, optional R setup, and C++ oracle build):
   - `arborsum-bench bench-rivals` + [`crates/arborsum-bench/tools/rival_driver.py`](../../crates/arborsum-bench/tools/rival_driver.py) — GBDT (16 objectives/modes incl. `Gamma`, `MultiRMSE`, `MultiQuantile`, `NormalNLL`), Forest (Exact CART / RF / Exact & Hist ExtraTrees / Isolation Forest), and TreeSHAP/interactions (greedy + `oblivious-vl-mc4`) parity & `1T`/`NT` speed vs. LightGBM, XGBoost, CatBoost, scikit-learn, and upstream `shap`.
@@ -22,7 +23,7 @@ Per [`AGENTS.md`](../../AGENTS.md) §4–§5, benchmark and oracle obligations f
 - **Tier B (Mandatory Composite/Property Oracle, No Standalone Bench):** Cross-feature contracts (`L1`/`Quantile`/`Mape`/`MultiQuantile` leaf renewal × monotone × `path_smooth`, early stopping `0`-tree baseline & unexhausted patience, scale equivariance, `HonestConfig` × custom rules × `SamplingStrategy` × OOB/kernel weights, fail-closed `#19` `EvalSet` guard, memory estimators).
 - **Tier C (Unit/Smoke Tests Only):** Fluent config builders, accessors, `into_ensemble`, and L2 `arborsum` facade re-exports.
 
-Completed `v0.2` & `v0.3` Tier-A checklist (verified in `bench-v02`, `bench-rivals`, and `bench-rivals-ext` on `master` `a5b4c10`):
+Completed `v0.2` & `v0.3.0` Tier-A checklist (verified across `bench-complex`, `bench-v02`, `bench-rivals`, and `bench-rivals-ext`):
 - [x] **Data & Binning (`1T` & `NT`):** Packed vs. strided `ColMajorView` `push_pass1` alongside `RowMajorView` and `CsrView`.
 - [x] **Core Kernels & Predict (`1T` & `NT`):** `scan_unconstrained_numerical_split`, `*_f64` histogram kernels, `det_block` / `det_multi_block`, `FlatTree::predict_leaf_*` / `visit_leaf_block_seq`, `*_seq_into` vs. parallel micro-batch crossover (`B ∈ {1, 8, 32, 64}`), `Oblivious(6/8)` & `VectorLeaf` `RowMajor`/`ColMajor` predict, `predict_leaf_matrix_into`, and `predict_block_with_range_into`.
 - [x] **GBDT (`1T` & `NT`):** `BoostingType::{Rf, Dart}`, `Mape`, `MulticlassOva`, `XeNdcg`, `GradHessPrecision::F64`, `Oblivious(6/8)`, `Oblivious` & `FlatTree` `VectorLeaf` (`mc7`), `Gamma`, `MultiRmse`, `MultiQuantile`, `NormalNll`, `with_train_rows` + `fit_continue`, Covertype `mc-7` Oblivious Vector-Leaf, and `250k×64` / `1M×32` scaling.
@@ -67,7 +68,7 @@ Inference is benchmarked across four operating regimes (implemented in `bench-ri
 | Regime | Batch Size (`B`) | Protocol & Metrics | Key Architectural Target |
 | :--- | :---: | :--- | :--- |
 | **1. Single-Row Online (Warm & Cold)** | `B = 1` | `p50`, `p95`, `p99`, `p99.9` latency (ns/µs) over `>= 10k`–`100k` queries. **Warm:** L1/L2-resident model. **Cold:** LLC flush (`>= 2× LLC` buffer, 64–128 MiB) between queries. | `ObliviousTree` bit-index (`0.406 µs` p50), `FlatArrayTree<6>`, pool-free `predict_row_*` |
-| **2. Micro-Batch Real-Time Serving** | `B ∈ {8, 32, 64}` | Latency distribution + `Mrows/s`. Compare `*_seq_into` vs. `ThreadPool` to map exact crossover batch size `B_crossover`. | AVX2 Top-6 hybrid spill + compact `<128` path, `ObliviousTree`, native `f32` `ColMajor` |
+| **2. Micro-Batch Real-Time Serving** | `B ∈ {8, 32, 64}` | Latency distribution + `Mrows/s`. Compare `*_seq_into` vs. `ThreadPool` to map exact crossover batch size `B_crossover`. | `CompiledPredictPlan` (`OnceLock`, `32 MiB` cap), AVX-512 `16x f32` / AVX2 Top-6 hybrid spill + Top-3 L1d transpose, `ObliviousTree`, native `f32` `ColMajor` |
 | **3. Large-Batch Offline Throughput** | `B ∈ {10k, 100k, 1M}` | Sustained `Mrows/s`, cycles/tree-node, peak RSS. For GPU, measure both **device-resident** and **H2D + Compute + D2H** end-to-end. | Multi-threaded 2D L1d-tiled traversal, `ObliviousTree`, future v-QuickScorer / vEB / GPU FIL |
 | **4. Model Footprint & Startup** | N/A | Serialized size (`.arbor` v3 vs. `.txt`/`.json`/`.ubj`/ONNX), deserialize time (µs/ms), and in-memory bytes/node. | Compact `FlatTree` / `ObliviousTree`, anti-OOM validation, future zero-copy `.arbor` mmap |
 
@@ -154,7 +155,8 @@ When `arborsum-gpu-cubecl` (and optional `arborsum-gpu-cuda`) land in Phase 4, e
 
 ## Related Documents
 
-- [**Ecosystem Coverage & Competitive Capability Matrix**](ecosystem-coverage.md) — Current `v0.3.0` (`master` `a5b4c10`) baseline across all 7 domains.
+- [**Benchmarks & Hardware Provenance**](../BENCHMARKS.md) — Hardware-separated `v0.3.0` Linux AVX2 rival & Windows AVX-512 `bench-complex` summary.
+- [**Ecosystem Coverage & Competitive Capability Matrix**](ecosystem-coverage.md) — Current `v0.3.0` baseline across all 7 domains.
 - [**Phased Roadmap & Future GPU Architecture**](roadmap.md) — Completed `v0.3` scope and prioritized `v0.4+` acceptance gates.
 - [**Reproducibility Manifest**](../verification/reproducibility-manifest.md) — Verified `v0.3` `--release` benchmark tables and reproduction commands.
 - [**Verification & Differential Oracle Architecture**](architecture/verification-and-oracles.md) — Unit/property/Miri/oracle testing layers.

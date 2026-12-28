@@ -33,21 +33,22 @@
 
 ## 2. Public Explainers & Workspaces (`explainer`)
 
-### `ShapWorkspace`
-- Pre-allocated per-thread scratch container (`max_threads(&self) -> usize`) allocated via `TreeShapExplainer::allocate_workspace` or `InterventionalTreeShapExplainer::allocate_workspace`.
-- Guarantees **0 heap allocations** during single-row and multi-threaded batch SHAP evaluation (verified by `crates/arborsum-shap/tests/shap_axioms_and_zero_alloc.rs`).
+### `ShapWorkspace` & Reusable Interaction Workspaces
+- Pre-allocated per-thread scratch container (`max_threads(&self) -> usize`) allocated via `TreeShapExplainer::allocate_workspace` or `InterventionalTreeShapExplainer::allocate_workspace`, plus reusable interaction workspaces allocated via `TreeShapExplainer::allocate_interaction_workspace`.
+- Guarantees **0 heap allocations** during single-row and multi-threaded batch SHAP & pairwise interaction evaluation (verified by `crates/arborsum-shap/tests/shap_axioms_and_zero_alloc.rs`).
 
 ### `TreeShapExplainer`
 - **Constructors:**
-  - `new(ensemble: &TreeEnsemble, config: TreeShapConfig) -> Result<Self>` (requires valid `TreeNodeStat` covers on every tree; rejects `stats == None` with `ArborError::InvalidData`).
+  - `new(ensemble: &TreeEnsemble, config: TreeShapConfig) -> Result<Self>` (supports greedy `FlatTree` & symmetric `ObliviousTree`, scalar & multi-output vector-leaf; requires valid `TreeNodeStat` / `ObliviousLeafStat` covers on every tree; rejects `stats == None` with `ArborError::InvalidData`).
   - `from_ensemble(ensemble: &TreeEnsemble) -> Result<Self>` (uses `TreeShapConfig::default()`).
-  - `from_background_cover(ensemble: &TreeEnsemble, background: RowBlockView<'_>, config: TreeShapConfig, pool: &ThreadPool) -> Result<Self>` (routes `background` through `ensemble` to calibrate empirical bottom-up covers, enabling $O(T L D)$ Linear TreeSHAP on `stats == None` ensembles such as imported XGBoost `.json` models).
-- **Accessors:** `n_features`, `num_outputs`, `num_trees`, `max_depth`, `config`, `expected_values`, `allocate_workspace`.
+  - `from_background_cover(ensemble: &TreeEnsemble, background: RowBlockView<'_>, config: TreeShapConfig, pool: &ThreadPool) -> Result<Self>` (8-row branchless calibration routing `background` through `ensemble` to compute empirical bottom-up covers, enabling $O(T L D)$ Linear TreeSHAP on `stats == None` ensembles such as imported XGBoost `.json` models).
+- **Accessors:** `n_features`, `num_outputs`, `num_trees`, `max_depth`, `config`, `expected_values`, `allocate_workspace`, `allocate_interaction_workspace`.
 - **Main Attribution Methods:**
   - Single-row: `explain_row_f32_into`, `explain_row_f64_into`, `explain_row_f32`, `explain_row_f64`.
-  - Batch: `explain_block_with_workspace_into` (zero-alloc), `explain_block_into`, `explain_block`, `explain_row_major_f32`.
+  - Batch: `explain_block_with_workspace_into` (zero-alloc, barrier-fused `validate_block_no_inf`), `explain_block_into`, `explain_block`, `explain_row_major_f32`.
 - **Pairwise Interaction Methods:**
-  - `explain_interactions_row_f64_into`, `explain_interactions_block_into`, `explain_interactions_block`.
+  - `explain_interactions_row_f32_into`, `explain_interactions_row_f64_into`, `explain_interactions_block_with_workspace_into` (zero-alloc), `explain_interactions_block_seq_with_workspace_into` (pool-free zero-alloc), `explain_interactions_block_into`, `explain_interactions_block`.
+- **Isolated L0 SIMD:** Delegates fixed-width `f64` quadrature, polynomial `extend`/`unwind`, and runtime-gated `avx512vpopcntdq` / AVX2 `pshufb` interventional popcount kernels to `arborsum_core::kernels::shap_simd` while keeping `arborsum-shap` `#![forbid(unsafe_code)]`.
 
 ### `InterventionalTreeShapExplainer`
 - **Constructor:** `new(ensemble: &TreeEnsemble, background: RowBlockView<'_>, parallelism: ParallelismConfig) -> Result<Self>` (works on any `TreeEnsemble`, including `stats == None`; rejects empty or `±inf` background matrices upfront).

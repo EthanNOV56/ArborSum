@@ -1,6 +1,6 @@
 # Histogram SIMD Kernels & GBDT Objectives / Split Finding
 
-Covers `arborsum_core::kernels::{histogram, objective, simd_x86}` and `arborsum_gbdt::{objective, split, builder, metrics}`.
+Covers `arborsum_core::kernels::{histogram, math, objective, simd_x86, simd_avx512, vector_hist}` and `arborsum_gbdt::{objective, split, builder, oblivious, metrics}`.
 
 ---
 
@@ -29,12 +29,12 @@ For every non-empty bin (`diff_count > 0`), subtraction checks three cancellatio
 
 In AVX2 (`simd_x86.rs`), trigger (3) avoids `vsqrtsd` on the hot path by testing the provably safe squared inequality `mg * mg <= CANCELLATION_R2_SAFE * diff_h` (where `CANCELLATION_R2_SAFE = R^2 * 0.999_999_999` and `mg <= 1e150`), achieving **`9.98x` speedup (`123.59 GB/s`)** over scalar with `0`-ULP parity. If ANY bin trips the guard, `subtract_histograms_in_place` returns `SubtractionStatus::NeedsRecompute` and `GbdtWorkspace` recomputes that leaf directly from rows.
 
-### 1.4 LPT Dynamic Work-Stealing, Fused Epochs & Score Slabs
-In column-wise mode, `GbdtWorkspace` profiles each `ExecutionGroup`'s scan cost once (`ExecGroupCostProfile`), sorts active groups in Longest Processing Time (LPT) descending order into 64-byte cache-line-aligned `HistWorkUnit` descriptors, and claims them dynamically across `ThreadPool` with `O(1)` skips for empty sparse leaves/blocks and constant leaves. For pure-`ColWise` / wide `Auto` runs under `deterministic = true`, each unbundled feature executes single-pass native 4-buffer AVX2 accumulation (`FourBufAccum`), while histogram subtraction + split evaluation are fused into a single lock-free barrier epoch and parallel score updates scatter across 64-byte-slab-disjoint ranges. Multiclass Softmax caches per-row `(s_k - max).exp()` values across classes and reduces across rows via single-epoch dynamic work-stealing (`wave_reduce_3`).
+### 1.4 LPT Dynamic Work-Stealing, L2-Tiled `ColWise`, `VectorLeaf`, & L1d-Tiled `kernels::math`
+In column-wise mode, `GbdtWorkspace` profiles each `ExecutionGroup`'s scan cost once (`ExecGroupCostProfile`), sorts active groups in Longest Processing Time (LPT) descending order into 64-byte cache-line-aligned `HistWorkUnit` descriptors, and claims them dynamically across `ThreadPool` with `O(1)` skips for empty sparse leaves/blocks and constant leaves. Wide LLC-exceeding workloads use **L2 row-tiled multi-column `ColWise`** (`16,384`-row tiles reusing `(grad, idx)` across columns) paired with **`CpuTopology`-gated SMT 2-buffer fallback** when effective L1d per SMT thread drops below `FourBufAccum`'s working set, plus ping-pong `DoubleIndexBuf` eliminating copy-back barriers. Multi-output `VectorLeaf` (`FlatTree` and `ObliviousTree`, including cell-outer missing-value split scanning) delegates to isolated L0 AVX-512/AVX2 `kernels::vector_hist` with zero `_mm512_mask_storeu_pd` stalls. All transcendental GBDT objectives and metrics (`Poisson`, `Gamma`, `Tweedie`, `NormalNLL`, `Binary`, `MulticlassOva`, `MulticlassSoftmax`, `LambdaRank`, `XeNdcg`) execute over self-contained `256`-element L1d-tiled `kernels::math` (`exp_f64`, `ln_f64`, `ln_1p_f64`, `exp_clamped_scaled_f64_into`, `exp_shifted_f64_into`, `sigmoid_pair_f64_into`; `<= 1.0 ULP` vs 106-bit double-double oracle, `0`-ULP `Scalar == Avx2Fma == Avx512`).
 
 ---
 
-## 2. All Twelve GBDT Objectives, Boosting Modes & Leaf Renewal (`kernels::objective`, `gbdt::objective`)
+## 2. All Sixteen GBDT Objectives, Boosting Modes & Leaf Renewal (`kernels::objective`, `gbdt::objective`)
 
 | Objective | Sample Gradient $g_i$ | Sample Hessian $h_i$ | PostTransform / Notes |
 | --- | --- | --- | --- |
@@ -44,11 +44,15 @@ In column-wise mode, `GbdtWorkspace` profiles each `ExecutionGroup`'s scan cost 
 | `Huber { delta }` | $\text{clamp}(r_i, -\delta, \delta)$ | $\mathbf{1}[|r_i| \le \delta]$ | `Identity`; scale-relative Huber init-score Newton/bisection solver |
 | `Quantile { alpha }` | $(1 - \alpha)\mathbf{1}[r_i > 0] - \alpha\mathbf{1}[r_i < 0]$ | $1$ | `Identity`; exact regularized weighted $\alpha$-quantile leaf renewal |
 | `Poisson { max_delta_step }` | $e^{\hat{f}_i} - y_i$ | $\max(e^{\hat{f}_i}, 10^{-16})$ | `Exp`; $\hat{f}_i = \operatorname{clamp}(f_i, -50, 50)$ |
+| `Gamma { max_delta_step }` | $1 - y_i e^{-\hat{f}_i}$ | $\max(y_i e^{-\hat{f}_i}, 10^{-16})$ | `Exp`; fail-closed `y <= 0.0` rejection, $\hat{f}_i \in [-50, 50]$ |
 | `Tweedie { variance_power = p }` | $-y_i e^{(1-p)\hat{f}_i} + e^{(2-p)\hat{f}_i}$ | $\max((2-p)e^{(2-p)\hat{f}_i} - (1-p)y_i e^{(1-p)\hat{f}_i}, 10^{-16})$ | `Exp`; $p \in (1, 2)$, $\hat{f}_i \in [-50, 50]$ |
+| `MultiRmse { K }` | $f_{i,k} - y_{i,k}$ | $1$ | `Identity`; `SeparateTrees` & `VectorLeaf` multi-output regression |
+| `MultiQuantile { alphas }` | $(1 - \alpha_k)\mathbf{1}[r_{i,k} > 0] - \alpha_k\mathbf{1}[r_{i,k} < 0]$ | $1$ | `Identity`; per-channel regularized weighted quantile leaf renewal |
+| `NormalNll` | $g_\mu = (\mu - y)e^{-2s}$, $g_s = 1 - z^2$ | $h_\mu = \max(e^{-2s}, 10^{-16})$, $h_s = \max(2 z^2, 2.0)$ | `Identity` ($K = 2$); global-monotone-descent Fisher–Observed majorizer (`NORMAL_NLL_LOG_SIGMA_HESS_FLOOR = 2.0`) |
 | `BinaryLogLoss` | $\sigma(f_i) - y_i$ | $\max(\sigma(f_i)(1 - \sigma(f_i)), 10^{-16})$ | `Sigmoid`; branch-split overflow-free `sigmoid_pair_f64` |
 | `MulticlassSoftmax { K }` | $p_{i,k} - \mathbf{1}[y_i = k]$ | $\max(2 p_{i,k}(1 - p_{i,k}), 10^{-16})$ | `Softmax`; max-shifted log-sum-exp |
 | `MulticlassOva { K }` | $\sigma(f_{i,k}) - \mathbf{1}[y_i = k]$ | $\max(\sigma(f_{i,k})(1 - \sigma(f_{i,k})), 10^{-16})$ | `Sigmoid` ($K \ge 3$); fixed-block dual `(pos, neg)` wave init, `0`-ULP $K$-binary parity |
-| `LambdaRank { k }` | $\sum_{y_i > y_j} \lambda_{ij} |\Delta \text{NDCG}_{ij}|$ | $\sum_{y_i > y_j} 2 \rho_{ij}(1 - \rho_{ij}) |\Delta \text{NDCG}_{ij}|$ | `Identity`; $G(y) = 2^y - 1$ ($y \le 30$), reusable `LambdaRankScratch` |
+| `LambdaRank { k }` | $\sum_{y_i > y_j} \lambda_{ij} |\Delta \text{NDCG}_{ij}|$ | $\sum_{y_i > y_j} 2 \rho_{ij}(1 - \rho_{ij}) |\Delta \text{NDCG}_{ij}|$ | `Identity`; $G(y) = 2^y - 1$ ($y \le 30$), multi-query LPT & small-query SIMD batching |
 | `XeNdcg { k }` | Argmax-split 3rd-order Neumann operator $(I + T + T^2) t^{(1)}$ | $\rho_i(1 - \rho_i)$ | `Identity`; tail-softmax underflow shift, stateless `1T == NT` `xendcg_query_rng` |
 
 ### Boosting Modes (`BoostingType::{Gbdt, Rf, Dart}`)
@@ -70,7 +74,7 @@ Let $T_\alpha(G) = \operatorname{sign}(G)\max(|G| - \alpha, 0)$. The unconstrain
 $$w_{\text{smooth}} = \frac{n \cdot w_{\text{clamp}} + \text{path\_smooth} \cdot w_{\text{parent}}}{n + \text{path\_smooth}}.$$
 When any clamp or smoothing shifts $w$ away from $w^*$, split gain evaluates the exact quadratic objective rather than $T_\alpha(G)^2 / (H + \lambda)$:
 $$J(G, H, w) = -\bigl(2 G w + (H + \lambda) w^2 + 2 \alpha |w|\bigr), \qquad \text{gain} = J_L + J_R - J_P.$$
-Candidates are accepted only if finite and strictly exceeding `min_split_gain.max(64 * f64::EPSILON * |J_P|)`, ranked by total order `(gain DESC, feature ASC, threshold_bin ASC, default_left DESC)`. For the unconstrained numerical common path (`reg_alpha == 0.0`, no `max_delta_step`, `path_smooth == 0.0`, no monotone constraints, and zero missing values), `evaluate_numerical_feature_split_with_bounds` delegates the full-feature scan to `arborsum_core::kernels::scan_unconstrained_numerical_split` — a single-entry AVX2 `_mm256_div_pd` kernel computing 4 candidate thresholds per vector division with `0`-ULP `Scalar == Avx2` and `fast_unconstrained == general` bit identity (evaluating child leaf weights only once for the winning bin).
+Candidates are accepted only if finite and strictly exceeding `min_split_gain.max(64 * f64::EPSILON * |J_P|)`, ranked by total order `(gain DESC, feature ASC, threshold_bin ASC, default_left DESC)`. For the unconstrained numerical common path (`reg_alpha == 0.0`, no `max_delta_step`, `path_smooth == 0.0`, no monotone constraints, and zero missing values), `evaluate_numerical_feature_split_with_bounds` delegates the full-feature scan to `arborsum_core::kernels::scan_unconstrained_numerical_split` — dispatching runtime AVX-512 `8x f64` (`simd_avx512.rs`), AVX2 `4x f64` (`simd_x86.rs`), or inline scalar for sparse prefixes / low-count leaves, with `0`-ULP `Scalar == Avx2 == Avx512` and `fast_unconstrained == general` bit identity (evaluating child leaf weights only once for the winning bin).
 
 ### 3.2 Exact Fisher Optimal Categorical Partitioning & Complement-Aware Bitsets
 For categorical features:

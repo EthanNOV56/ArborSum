@@ -244,7 +244,7 @@ fn detect_anomalies(x: RowMajorView<'_, f32>) -> Result<Vec<bool>> {
 | --- | --- | --- | --- |
 | Any ArborSum model or LightGBM `.txt` import (has `TreeNodeStat`) | `TreeShapExplainer::from_ensemble` (`TreeShapAlgorithm::Auto` -> `PathDependent` for `max_depth <= 1`, `Linear` for `max_depth >= 2`) | $O(T L \lceil D / 2 \rceil)$ | Positive-weight Gauss-Legendre quadrature ($\kappa = 1.0$) with precomputed division-free edge tables & dynamic row tiling |
 | Explicit Lundberg Alg. 2 reference | `TreeShapConfig::new().with_algorithm(TreeShapAlgorithm::PathDependent)` | $O(T L D^2)$ | Division-by-`zero_fraction`-free unscaled polynomials |
-| Pairwise SHAP interactions $\Phi_{i,j}(x)$ | `TreeShapExplainer::explain_interactions_block_into` | $O(T U_f L \lceil D / 2 \rceil)$ | Output layout `n_rows * K * (p * p + 1)` |
+| Pairwise SHAP interactions $\Phi_{i,j}(x)$ | `TreeShapExplainer::explain_interactions_block_with_workspace_into` (or `_seq_with_workspace_into` / `explain_interactions_row_f32_into`) | $O(T U_f L \lceil D / 2 \rceil)$ | Zero-alloc via `allocate_interaction_workspace`; output layout `n_rows * K * (p * p + 1)` |
 | Interventional background attribution or XGBoost `.json` (`stats == None`) | `InterventionalTreeShapExplainer::new` | $O(M \cdot T \cdot L)$ | Exact Lundberg Alg. 3 over reference background $Z$ |
 | Fast $O(T L D)$ Path-Dependent Linear TreeSHAP on `stats == None` imports | `TreeShapExplainer::from_background_cover` | $O(T L \lceil D / 2 \rceil)$ | Calibrates exact empirical node covers from background $Z$ |
 
@@ -297,7 +297,9 @@ fn predict_zero_alloc(
 - For caller-thread batch inference without a thread pool, every layout (`RowMajorView`, `ColMajorView`, `CsrView`, `RowBlockView`) supports allocation-free `*_seq_into` methods across `TreeEnsemble`, `GbdtModel`, and all 7 fitted `arborsum-forest` models (e.g., `model.predict_row_major_f64_seq_into(view, false, &mut out)?`). All `*_seq_into` paths match `ThreadPool::new(1)` to `0` ULP.
 - For leaf-ID routing without a thread pool, `FlatTree::predict_leaf_block_seq_into` and `FlatTree::visit_leaf_block_seq` route any `RowBlockView` (including strided `ColMajorView`) to dense leaf IDs in `0..num_leaves()` with `O(1)` node lookup via `FlatTree::leaf_node_indices()`.
 - Single-row inference (`predict_row_f32` / `predict_row_f64`), sequential batch inference, 1-thread batch inference, and N-thread batch inference are guaranteed **`0`-ULP bit-identical**.
-- Standard numerical trees automatically execute via the portable stack-resident branchless `FlatArrayTree<6>` 8-row kernel (for `max_depth <= 6`) or Hybrid Top-6 `FlatArrayTree` + sparse tail / 8-row interleaved ILP (for `max_depth > 6`); narrow `ColMajorView` inputs automatically transpose through an L1d stack tile.
+- Pure-numerical `FlatTree` and `ObliviousTree` ensembles automatically build a read-only `CompiledPredictPlan` (`OnceLock`, `32 MiB` cap) during `TreeEnsemble` construction (zero cold-call inference allocations), automatically dispatching runtime AVX-512 `16x f32` dual-chain `2×8` YMM-gather / Top-3 L1d transpose / `B=1` 4-tree pipelined / Oblivious L1d-fused `Softmax` kernels, AVX2, or safe scalar fallbacks.
+- For repeated forest kernel-weight queries with zero per-call allocation, allocate a `KernelWeightsWorkspace` via `model.allocate_kernel_weights_workspace(pool.num_threads())` and call `kernel_weights_block_with_workspace_into` / `kernel_weights_block_seq_with_workspace_into`, then evaluate order statistics zero-alloc via `SparseKernelWeights::weighted_quantiles_into_with_workspace`.
+- For complex-scenario performance verification on your own machine, run `cargo run --release -p arborsum-bench -- bench-complex --scale standard` (guarded by the portable Host-Load Pre-Flight Gate; see [Benchmarks](../BENCHMARKS.md)).
 
 ---
 
@@ -307,8 +309,8 @@ All codecs are 100% pure Rust with zero external dependencies:
 
 | Format | Methods | Round-Trip Guarantee |
 | --- | --- | --- |
-| Native `.arbor` v1 binary | `to_arbor_bytes` / `from_arbor_bytes` / `save_arbor` / `load_arbor` | `0`-ULP bit-exact, IEEE CRC-32 verified, anti-OOM checked. `GbdtModel` `.arbor` files can also be loaded directly as `TreeEnsemble`. |
-| Native RFC-8259 JSON | `to_json_string` / `from_json_str` | `0`-ULP bit-exact shortest `f64`, lossless 16-hex `u64` seeds & categorical bitsets. |
+| Native `.arbor` v3 binary | `to_arbor_bytes` / `from_arbor_bytes` / `save_arbor` / `load_arbor` | `0`-ULP bit-exact (v1/v2 backward-compatible decode), IEEE CRC-32 verified, anti-OOM checked. `GbdtModel` `.arbor` files can also be loaded directly as `TreeEnsemble`. |
+| Native RFC-8259 JSON v3 | `to_json_string` / `from_json_str` | `0`-ULP bit-exact shortest `f64` (v1/v2 backward-compatible decode), lossless 16-hex `u64` seeds & categorical bitsets. |
 | LightGBM v4 `.txt` | `TreeEnsemble::from_lightgbm_text` / `to_lightgbm_text` (also `GbdtModel::to_lightgbm_text`) | Exact bidirectional parity (`<= 1e-12` vs live C++ LightGBM). |
 | XGBoost v3.5.0 `.json` | `TreeEnsemble::from_xgboost_json` / `to_xgboost_json` (also `GbdtModel::to_xgboost_json`) | Exact bidirectional parity (`<= 1e-5` vs live C++ XGBoost `f32` predictor; `0.0` `f64` self-round-trip). |
 
@@ -340,5 +342,5 @@ ArborSum rejects invalid parameters and degenerate inputs upfront rather than cl
 
 ## Next Steps
 
-- Inspect live C++ parity and measured benchmarks in [Verification & Benchmarks](../verification/README.md).
+- Inspect cross-platform benchmark results & hardware provenance in [Benchmarks](../BENCHMARKS.md) and live C++ parity in [Verification & Benchmarks](../verification/README.md).
 - Dive into crate contracts and mathematical algorithms in the [Developer Reference](../developer/README.md).
