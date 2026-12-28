@@ -3569,7 +3569,7 @@ pub fn solve_regularized_weighted_quantile_in_place(
                 }
                 s_prev = s_after;
             }
-            found.unwrap_or_else(|| (threshold - s_prev) / params.reg_lambda)
+            found.unwrap_or((threshold - s_prev) / params.reg_lambda)
         }
     };
 

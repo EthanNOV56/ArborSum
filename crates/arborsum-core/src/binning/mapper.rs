@@ -1252,7 +1252,7 @@ impl BinMapper {
             (0u16, 0u16, 1.0)
         } else {
             let cat0_bin = lookup.get(0);
-            let default_bin = cat0_bin.unwrap_or_else(|| missing_bin.unwrap_or(0));
+            let default_bin = cat0_bin.or(missing_bin).unwrap_or(0);
             let (argmax_bin, max_count) = argmax_smallest_index(&bin_counts);
             let max_rate = (max_count as f64) / (sampled_rows as f64);
             let most_freq_bin = if cat0_bin.is_some()
