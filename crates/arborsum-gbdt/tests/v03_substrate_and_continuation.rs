@@ -372,6 +372,8 @@ fn train_rows_and_quantized_subset_match_slice_rows_0_ulp_and_fail_closed() {
 
     let pool1 = ThreadPool::new(1).unwrap();
     let pool4 = ThreadPool::new(4).unwrap();
+    // Synchronize newly spawned worker threads past runtime TLS startup before zero-alloc checks.
+    pool4.broadcast(|_, _| {});
     let det = DeterminismConfig {
         seed: 4242,
         deterministic: true,
@@ -1199,6 +1201,8 @@ fn gbdt_model_leaf_matrix_and_range_predict_oracles_and_zero_alloc() {
 
     let pool1 = ThreadPool::new(1).unwrap();
     let pool4 = ThreadPool::new(4).unwrap();
+    // Synchronize newly spawned worker threads past runtime TLS startup before zero-alloc checks.
+    pool4.broadcast(|_, _| {});
 
     // Fit 4 distinct ensemble topologies:
     // (a) Classic scalar FlatTree (BinaryLogLoss)
@@ -1741,6 +1745,8 @@ fn custom_objective_fail_closed_eval_guard_zero_alloc_and_fit_continue() {
     let view = RowMajorView::try_new(&ds.x_f32, ds.n_rows, ds.n_cols).unwrap();
     let pool1 = ThreadPool::new(1).unwrap();
     let pool4 = ThreadPool::new(4).unwrap();
+    // Synchronize newly spawned worker threads past runtime TLS startup before zero-alloc checks.
+    pool4.broadcast(|_, _| {});
     let det = DeterminismConfig {
         seed: 5555,
         deterministic: true,

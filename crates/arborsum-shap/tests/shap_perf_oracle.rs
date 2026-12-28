@@ -1711,6 +1711,9 @@ fn wp6b5_interaction_workspace_zero_alloc_and_heterogeneous_deep_trees() {
     let mut rng = Xoshiro256PlusPlus::from_seed(0x6B51_CAFE);
     let pool1 = ThreadPool::new(1).expect("p1");
     let pool4 = ThreadPool::new(4).expect("p4");
+    // Synchronize newly spawned OS worker threads past runtime TLS startup before any
+    // `CountingAllocator` zero-allocation gate.
+    pool4.broadcast(|_, _| {});
 
     // Helper: assert `(0, 0)` allocs/reallocs on seq_with_workspace, 1T with_workspace, 4T with_workspace
     // and exact 0-ULP parity across seq == 1T == 4T == single row.

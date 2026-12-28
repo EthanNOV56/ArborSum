@@ -2146,6 +2146,10 @@ fn test_adversarial_scales_determinism_all_views_and_zero_alloc() {
     let pool1 = ThreadPool::new(1).expect("1T");
     let pool4 = ThreadPool::new(4).expect("4T");
     let pool14 = ThreadPool::new(14).expect("14T");
+    // Synchronize newly spawned OS worker threads past runtime TLS startup before
+    // enabling `CountingAllocator` tracking.
+    pool4.broadcast(|_, _| {});
+    pool14.broadcast(|_, _| {});
 
     let bg6_data: Vec<f64> = x_f64[..4 * p_det].to_vec();
     let bg6_view = RowMajorView::try_new(&bg6_data, 4, p_det).unwrap();

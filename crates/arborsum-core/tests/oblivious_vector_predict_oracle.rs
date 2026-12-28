@@ -1821,6 +1821,8 @@ fn oblivious_vector_and_issue20_zero_alloc_gate() {
     .unwrap();
 
     let pool4 = ThreadPool::new(4).unwrap();
+    // Synchronize newly spawned worker threads past runtime TLS startup before zero-alloc checks.
+    pool4.broadcast(|_, _| {});
     let mut out1 = vec![0.0_f64; N_ROWS];
     let mut out4 = vec![0.0_f64; N_ROWS * 4];
     let mut out7 = vec![0.0_f64; N_ROWS * 7];
@@ -2072,6 +2074,8 @@ fn wp6b2_oblivious_fused_softmax_plan_invalidation_and_zero_alloc_oracle() {
     let mut rng = Xoshiro256PlusPlus::from_seed(0x006B_20B1_CAFE);
     let pool1 = ThreadPool::new(1).unwrap();
     let pool4 = ThreadPool::new(4).unwrap();
+    // Synchronize newly spawned worker threads past runtime TLS startup before zero-alloc checks.
+    pool4.broadcast(|_, _| {});
 
     let batch_sizes: &[usize] = if cfg!(miri) {
         &[1, 7, 8, 17, 33]

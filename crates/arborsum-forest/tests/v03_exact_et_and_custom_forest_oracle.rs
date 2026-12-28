@@ -1903,6 +1903,8 @@ fn run_exact_custom_forest_generic_ctx_determinism_and_zero_alloc() {
 fn run_opt_forest_packed_mult_mc_kernel_bitset_and_hist_cart_oracles() {
     let pool1 = ThreadPool::new(1).unwrap();
     let pool4 = ThreadPool::new(4).unwrap();
+    // Synchronize newly spawned worker threads past runtime TLS startup before zero-alloc checks.
+    pool4.broadcast(|_, _| {});
     let mut rng = Xoshiro256PlusPlus::from_seed(0xF05E_5701);
 
     // 1. Multiclass Exact RF + Exact ExtraTrees with `bootstrap = true` (`packed_mult`),

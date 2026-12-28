@@ -2685,6 +2685,8 @@ fn deep_compact_16k_and_hybrid_leaf_matrix_zero_ulp_and_zero_alloc_oracle() {
 
     let pool1 = ThreadPool::new(1).unwrap();
     let pool4 = ThreadPool::new(if cfg!(miri) { 2 } else { 4 }).unwrap();
+    // Synchronize newly spawned worker threads past runtime TLS startup before zero-alloc checks.
+    pool4.broadcast(|_, _| {});
 
     // Include both fallback (< compact_deep_min_rows) and compact (>= 1024) batch sizes.
     let batch_sizes: &[usize] = if cfg!(miri) {
@@ -2824,6 +2826,8 @@ fn wp6b2_flat_top3_b1_pipelined_and_plan_lifecycle_zero_ulp_and_zero_alloc_oracl
     let mut rng = Xoshiro256PlusPlus::from_seed(0x006B_2F1A_7001);
     let pool1 = ThreadPool::new(1).unwrap();
     let pool4 = ThreadPool::new(4).unwrap();
+    // Synchronize newly spawned worker threads past runtime TLS startup before zero-alloc checks.
+    pool4.broadcast(|_, _| {});
 
     let batch_sizes: &[usize] = if cfg!(miri) {
         &[1, 3, 8, 17, 33]

@@ -3991,6 +3991,8 @@ fn oblivious_separate_trees_parallel_class_batcher_zero_alloc_hot_loop() {
     let binning = BinningConfig::default().with_efb(true);
     let pool1 = ThreadPool::new(1).unwrap();
     let pool16 = ThreadPool::new(16).unwrap();
+    // Synchronize newly spawned worker threads past runtime TLS startup before zero-alloc checks.
+    pool16.broadcast(|_, _| {});
     let (qds, mappers) = QuantizedDataset::from_block(
         RowBlockView::from(view_tr),
         &kinds,
@@ -4474,6 +4476,8 @@ fn wp6b1_oblivious_vector_nan18_zero_alloc_hot_loop() {
     let kinds = vec![FeatureKind::Numerical; n_cols];
     let binning = BinningConfig::default().with_efb(true);
     let pool4 = ThreadPool::new(4).unwrap();
+    // Synchronize newly spawned worker threads past runtime TLS startup before zero-alloc checks.
+    pool4.broadcast(|_, _| {});
     let (qds, mappers) = QuantizedDataset::from_block(
         RowBlockView::from(view_tr),
         &kinds,

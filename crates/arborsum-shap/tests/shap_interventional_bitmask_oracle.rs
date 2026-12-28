@@ -1198,6 +1198,9 @@ fn bitmask_interventional_matches_naive_and_2p_oracles_across_chunks_scales_and_
     // (`deep_pos_sums` scratch + hoisted popcnt backend).
     {
         let pool_8t = ThreadPool::new(8).unwrap();
+        // Synchronize newly spawned OS worker threads past runtime TLS startup before
+        // enabling `CountingAllocator` tracking.
+        pool_8t.broadcast(|_, _| {});
         let p_deep = 12usize;
         let depth = 72usize;
         let n_nodes = 2 * depth + 1;
