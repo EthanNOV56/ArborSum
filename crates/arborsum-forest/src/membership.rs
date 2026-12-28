@@ -1349,6 +1349,11 @@ pub(crate) fn eval_kernel_weights_row_into<T: FloatElement>(
 /// Minimum total CSR non-zeros before parallelizing Pass-2 CSR copy & chunk deallocation.
 const PARALLEL_CSR_COPY_MIN_NNZ: usize = 8_192;
 
+/// Combined staging-element budget (`4M * 12 B = 48 MiB`) below which every worker slot is
+/// equalized to full `total_nnz` (or worst-case `max_query_rows * max_row_nnz_bound`) so
+/// arbitrary dynamic work-stealing skew can never trigger `alloc`/`realloc` post-warmup.
+const MAX_EQUALIZED_STAGE_ELEMS_TOTAL: usize = 4_194_304;
+
 /// Routes `b_len` query rows starting at `r0` into row-major `leaf_ids[..b_len * n_trees]`.
 ///
 /// For dense row-major inputs with `trees_stride == 1`, delegates to `arborsum-core`'s 8-wide
@@ -1820,24 +1825,47 @@ impl KernelWeightsWorkspace {
     ) -> Result<Self> {
         let n_train_rows = membership.n_train_rows();
         let n_trees = membership.n_trees();
-        let avg_leaf_nnz = membership.nnz() / membership.total_leaves().max(1);
-        let est_row_nnz = avg_leaf_nnz.saturating_mul(n_trees).min(n_train_rows);
-        let est_row_nnz_padded = est_row_nnz
-            .saturating_add(est_row_nnz / 4)
-            .saturating_add(16)
-            .min(n_train_rows);
-        let rows_cap = if max_threads <= 1 {
+        let mut max_row_nnz_bound = 0usize;
+        for t in 0..n_trees {
+            let l_start = membership.tree_leaf_offsets[t];
+            let l_end = membership.tree_leaf_offsets[t + 1];
+            let mut tree_max = 0usize;
+            for g in l_start..l_end {
+                let leaf_len = membership.leaf_indptr[g + 1] - membership.leaf_indptr[g];
+                if leaf_len > tree_max {
+                    tree_max = leaf_len;
+                }
+            }
+            max_row_nnz_bound = max_row_nnz_bound.saturating_add(tree_max).min(n_train_rows);
+            if max_row_nnz_bound == n_train_rows {
+                break;
+            }
+        }
+        let max_nnz_per_worker = if max_threads <= 1 {
             0
-        } else if max_query_rows <= 512 {
-            max_query_rows
         } else {
-            max_query_rows
-                .div_ceil(max_threads)
-                .saturating_mul(2)
-                .saturating_add(64)
-                .min(max_query_rows)
+            let worst_total_nnz = max_query_rows.saturating_mul(max_row_nnz_bound);
+            if worst_total_nnz.saturating_mul(max_threads) <= MAX_EQUALIZED_STAGE_ELEMS_TOTAL {
+                worst_total_nnz
+            } else {
+                let avg_leaf_nnz = membership.nnz().div_ceil(membership.total_leaves().max(1));
+                let est_row_nnz = avg_leaf_nnz.saturating_mul(n_trees).min(n_train_rows);
+                let est_row_nnz_padded = est_row_nnz
+                    .saturating_add(est_row_nnz / 4)
+                    .saturating_add(16)
+                    .min(max_row_nnz_bound);
+                let rows_cap = if max_query_rows <= 512 {
+                    max_query_rows
+                } else {
+                    max_query_rows
+                        .div_ceil(max_threads)
+                        .saturating_mul(2)
+                        .saturating_add(64)
+                        .min(max_query_rows)
+                };
+                rows_cap.saturating_mul(est_row_nnz_padded)
+            }
         };
-        let max_nnz_per_worker = rows_cap.saturating_mul(est_row_nnz_padded);
         Self::try_with_capacity(
             n_train_rows,
             n_trees,
@@ -2102,13 +2130,27 @@ pub(crate) fn eval_kernel_weights_block_with_workspace_into(
     let n_blocks = n_query.div_ceil(block_rows);
     let needed_leaf_len = block_rows * n_trees;
 
-    for w in workspace.workers.iter_mut() {
+    let eq_workers = if workspace.workers.num_threads() >= pool.num_threads() {
+        pool.num_threads()
+    } else {
+        n_parts
+    };
+    let mut cap_before = [(0usize, 0usize, 0usize, 0usize); MAX_KERNEL_WORKERS];
+    for (tid, w) in workspace.workers.iter_mut().enumerate() {
         w.row_lengths.clear();
         w.stage_indices.clear();
         w.stage_values.clear();
         w.claimed.clear();
         if w.leaf_buf.len() < needed_leaf_len {
             w.leaf_buf.resize(needed_leaf_len, 0);
+        }
+        if tid < eq_workers && tid < MAX_KERNEL_WORKERS {
+            cap_before[tid] = (
+                w.claimed.capacity(),
+                w.row_lengths.capacity(),
+                w.stage_indices.capacity(),
+                w.stage_values.capacity(),
+            );
         }
     }
 
@@ -2249,9 +2291,13 @@ pub(crate) fn eval_kernel_weights_block_with_workspace_into(
     out.indptr.push(0usize);
 
     let mut total_nnz = 0usize;
+    let mut max_block_nnz = 0usize;
     for b in 0..n_blocks {
         let entry = &mut workspace.block_lookup[b];
         entry.dst_nnz_offset = total_nnz;
+        if entry.nnz_len > max_block_nnz {
+            max_block_nnz = entry.nnz_len;
+        }
         let w = workspace
             .workers
             .get(entry.worker_tid)
@@ -2285,73 +2331,129 @@ pub(crate) fn eval_kernel_weights_block_with_workspace_into(
             out.values[e.dst_nnz_offset..e.dst_nnz_offset + e.nnz_len]
                 .copy_from_slice(&w.stage_values[e.nnz_start..e.nnz_start + e.nnz_len]);
         }
-        return Ok(());
-    }
+    } else {
+        let k_waves = n_parts.min(n_blocks).min(MAX_KERNEL_WORKERS);
+        type CopyWaveSlot<'a> =
+            CacheLineAligned<Mutex<Option<(usize, usize, &'a mut [u32], &'a mut [f64])>>>;
+        let wave_slots: [CopyWaveSlot<'_>; MAX_KERNEL_WORKERS] =
+            [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_KERNEL_WORKERS];
 
-    let k_waves = n_parts.min(n_blocks).min(MAX_KERNEL_WORKERS);
-    type CopyWaveSlot<'a> =
-        CacheLineAligned<Mutex<Option<(usize, usize, &'a mut [u32], &'a mut [f64])>>>;
-    let wave_slots: [CopyWaveSlot<'_>; MAX_KERNEL_WORKERS] =
-        [const { CacheLineAligned::new(Mutex::new(None)) }; MAX_KERNEL_WORKERS];
+        let mut actual_waves = 0usize;
+        let mut b_start = 0usize;
+        let mut rest_idx = &mut out.indices[..total_nnz];
+        let mut rest_val = &mut out.values[..total_nnz];
 
-    let mut actual_waves = 0usize;
-    let mut b_start = 0usize;
-    let mut rest_idx = &mut out.indices[..total_nnz];
-    let mut rest_val = &mut out.values[..total_nnz];
-
-    for w_idx in 1..=k_waves {
-        if b_start >= n_blocks {
-            break;
+        for w_idx in 1..=k_waves {
+            if b_start >= n_blocks {
+                break;
+            }
+            let b_end = if w_idx == k_waves {
+                n_blocks
+            } else {
+                let target_nnz = (w_idx * total_nnz) / k_waves;
+                lookup.partition_point(|e| e.dst_nnz_offset < target_nnz)
+            };
+            if b_end <= b_start {
+                continue;
+            }
+            let wave_nnz_start = lookup[b_start].dst_nnz_offset;
+            let wave_nnz_end = if b_end < n_blocks {
+                lookup[b_end].dst_nnz_offset
+            } else {
+                total_nnz
+            };
+            let wave_len = wave_nnz_end - wave_nnz_start;
+            let (my_idx, tail_idx) = rest_idx.split_at_mut(wave_len);
+            let (my_val, tail_val) = rest_val.split_at_mut(wave_len);
+            rest_idx = tail_idx;
+            rest_val = tail_val;
+            *wave_slots[actual_waves]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some((b_start, b_end, my_idx, my_val));
+            actual_waves += 1;
+            b_start = b_end;
         }
-        let b_end = if w_idx == k_waves {
-            n_blocks
-        } else {
-            let target_nnz = (w_idx * total_nnz) / k_waves;
-            lookup.partition_point(|e| e.dst_nnz_offset < target_nnz)
-        };
-        if b_end <= b_start {
-            continue;
-        }
-        let wave_nnz_start = lookup[b_start].dst_nnz_offset;
-        let wave_nnz_end = if b_end < n_blocks {
-            lookup[b_end].dst_nnz_offset
-        } else {
-            total_nnz
-        };
-        let wave_len = wave_nnz_end - wave_nnz_start;
-        let (my_idx, tail_idx) = rest_idx.split_at_mut(wave_len);
-        let (my_val, tail_val) = rest_val.split_at_mut(wave_len);
-        rest_idx = tail_idx;
-        rest_val = tail_val;
-        *wave_slots[actual_waves]
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some((b_start, b_end, my_idx, my_val));
-        actual_waves += 1;
-        b_start = b_end;
-    }
 
-    let workers_ref = &workspace.workers;
-    pool.broadcast_up_to(actual_waves, |tid, _| {
-        let taken = wave_slots[tid]
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some((bs, be, dst_idx, dst_val)) = taken {
-            let base_off = lookup[bs].dst_nnz_offset;
-            for e in &lookup[bs..be] {
-                if e.nnz_len == 0 {
-                    continue;
+        let workers_ref = &workspace.workers;
+        pool.broadcast_up_to(actual_waves, |tid, _| {
+            let taken = wave_slots[tid]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some((bs, be, dst_idx, dst_val)) = taken {
+                let base_off = lookup[bs].dst_nnz_offset;
+                for e in &lookup[bs..be] {
+                    if e.nnz_len == 0 {
+                        continue;
+                    }
+                    let local_off = e.dst_nnz_offset - base_off;
+                    let w = workers_ref.get(e.worker_tid).expect("valid worker");
+                    dst_idx[local_off..local_off + e.nnz_len]
+                        .copy_from_slice(&w.stage_indices[e.nnz_start..e.nnz_start + e.nnz_len]);
+                    dst_val[local_off..local_off + e.nnz_len]
+                        .copy_from_slice(&w.stage_values[e.nnz_start..e.nnz_start + e.nnz_len]);
                 }
-                let local_off = e.dst_nnz_offset - base_off;
-                let w = workers_ref.get(e.worker_tid).expect("valid worker");
-                dst_idx[local_off..local_off + e.nnz_len]
-                    .copy_from_slice(&w.stage_indices[e.nnz_start..e.nnz_start + e.nnz_len]);
-                dst_val[local_off..local_off + e.nnz_len]
-                    .copy_from_slice(&w.stage_values[e.nnz_start..e.nnz_start + e.nnz_len]);
+            }
+        });
+    }
+
+    // 5. If any worker grew during Pass 1 (e.g. warmup on `KernelWeightsWorkspace::try_new` or
+    //    a larger query batch), equalize all active worker slots to a uniform high-water mark so
+    //    subsequent dynamic work-stealing calls never trigger `alloc`/`realloc` due to skew.
+    let mut any_worker_grew = false;
+    let mut max_worker_nnz = 0usize;
+    for (tid, w) in workspace.workers.iter().enumerate().take(eq_workers) {
+        if w.stage_indices.len() > max_worker_nnz {
+            max_worker_nnz = w.stage_indices.len();
+        }
+        if tid < MAX_KERNEL_WORKERS {
+            let after = (
+                w.claimed.capacity(),
+                w.row_lengths.capacity(),
+                w.stage_indices.capacity(),
+                w.stage_values.capacity(),
+            );
+            if after != cap_before[tid] {
+                any_worker_grew = true;
+            }
+        } else {
+            any_worker_grew = true;
+        }
+    }
+    if any_worker_grew {
+        let target_stage_cap =
+            if total_nnz.saturating_mul(eq_workers) <= MAX_EQUALIZED_STAGE_ELEMS_TOTAL {
+                total_nnz
+            } else {
+                max_worker_nnz
+                    .max(
+                        total_nnz
+                            .div_ceil(eq_workers)
+                            .saturating_mul(2)
+                            .saturating_add(max_block_nnz),
+                    )
+                    .min(total_nnz)
+            };
+        for w in workspace.workers.iter_mut().take(eq_workers) {
+            w.claimed.clear();
+            w.row_lengths.clear();
+            w.stage_indices.clear();
+            w.stage_values.clear();
+            if w.claimed.capacity() < n_blocks {
+                w.claimed.reserve(n_blocks);
+            }
+            if w.row_lengths.capacity() < n_query {
+                w.row_lengths.reserve(n_query);
+            }
+            if w.stage_indices.capacity() < target_stage_cap {
+                w.stage_indices.reserve(target_stage_cap);
+            }
+            if w.stage_values.capacity() < target_stage_cap {
+                w.stage_values.reserve(target_stage_cap);
             }
         }
-    });
+    }
 
     Ok(())
 }
